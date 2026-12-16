@@ -134,7 +134,7 @@ impl ParsedHttpRequest {
     }
 }
 
-pub(super) fn error(err: &ControlError) -> HttpOut {
+pub fn error(err: &ControlError) -> HttpOut {
     let status = match err.code {
         ErrorCode::Transport => 503,
         code => code.http_status(),
@@ -371,17 +371,4 @@ fn sql_type(name: &str) -> &str {
         "UTF8" => "VARCHAR",
         other => other,
     }
-}
-
-#[test]
-fn compact_error_bounds_escaped_utf8_and_preserves_the_hint() {
-    let text = "錯\"\\\t".repeat(384);
-    let hint = "値\"".repeat(50);
-    let err = ControlError::invalid_sql(format!("{text}. Did you mean '{hint}'?"));
-    let response = error(&err);
-    assert!(response.body.len() < 1024);
-    let body: Value = serde_json::from_slice(&response.body).unwrap();
-    let message = body["error"]["message"].as_str().unwrap();
-    assert!(!message.is_empty() && text.starts_with(message));
-    assert_eq!(body["error"]["suggestions"], json!([hint]));
 }

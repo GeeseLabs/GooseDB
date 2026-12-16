@@ -22,7 +22,7 @@ use crate::planning::PreparedStatement;
 
 /// Compare parallel work saved against the scheduling/exchange overhead of each barrier.
 /// Both sides of the inequality are expressed in equivalent local scan bytes.
-fn pays_for_exchange(
+pub fn pays_for_exchange(
     bytes: u64,
     threshold: u64,
     local_drivers: usize,
@@ -64,17 +64,17 @@ fn exchange_barriers(plan: &LogicalPlan) -> usize {
 /// The provisioning target is stable while the execution width depends on idle
 /// capacity at admission. Unknown split counts never justify borrowing workers.
 #[derive(Clone, Default)]
-pub(super) struct WorkerDemand {
+pub struct WorkerDemand {
     pub cold: usize,
     warm_limit: usize,
-    pub(super) fanout: goose_exec::planner::FanoutEstimate,
+    pub fanout: goose_exec::planner::FanoutEstimate,
     bytes: u64,
     local_drivers: usize,
     barriers: usize,
 }
 
 impl WorkerDemand {
-    pub(super) fn new(
+    pub fn new(
         cold: usize,
         bytes: u64,
         splits: Option<usize>,
@@ -92,7 +92,7 @@ impl WorkerDemand {
                 .min(splits.unwrap_or(0)),
         }
     }
-    pub(super) fn warm_width(
+    pub fn warm_width(
         &self,
         cfg: &PoolConfig,
         workers: &[WorkerEntry],
@@ -392,19 +392,5 @@ impl ControlPlane {
             estimated_scan_bytes: est_bytes,
             recommended_routing: routing,
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::pays_for_exchange;
-
-    #[test]
-    fn routing_requires_parallel_work_to_cover_stage_costs() {
-        assert!(!pays_for_exchange(1_000, 64, 4, 4, 0));
-        assert!(pays_for_exchange(256, 64, 4, 8, 0));
-        assert!(!pays_for_exchange(256, 64, 4, 8, 2));
-        assert!(pays_for_exchange(1024, 64, 4, 8, 2));
-        assert!(pays_for_exchange(32, 1, 8, 1, 3));
     }
 }

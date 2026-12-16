@@ -78,7 +78,7 @@ impl ControlPlane {
 
 pub(crate) type FileStamp = (String, u64, u64);
 
-fn file_stamp(path: PathBuf) -> exn::Result<(String, u64, u64), ControlError> {
+pub fn file_stamp(path: PathBuf) -> exn::Result<(String, u64, u64), ControlError> {
     let (len, version) = goose_io::caching::file_version(&path).map_err(ControlError::from_io)?;
     Ok((path.to_string_lossy().into_owned(), len, version))
 }
@@ -152,7 +152,7 @@ pub(crate) fn parquet_stamps(
 }
 /// Version probes a refresh keeps in flight at once, derived from
 /// `HostIoScheduler::object_capacity()`.
-fn stamp_probe_concurrency() -> usize {
+pub fn stamp_probe_concurrency() -> usize {
     (goose_vector::io_scheduler::HostIoScheduler::current().object_capacity() / 2).clamp(16, 128)
 }
 
@@ -169,7 +169,7 @@ pub(crate) fn parquet_location_stamps(
 
 /// Stamps `locations` in sorted order, or `None` when a remote object has no version. The
 /// remote objects are read through one store, opened for the first of them.
-fn location_stamps(
+pub fn location_stamps(
     locations: &[String],
     open_store: impl FnOnce(&str) -> exn::Result<Arc<dyn goose_io::ObjectStore>, ControlError>,
 ) -> exn::Result<Option<Vec<FileStamp>>, ControlError> {
@@ -375,98 +375,5 @@ impl ControlCatalog {
                     .map(Some)
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::atomic::Ordering;
-
-    use bytes::Bytes;
-    use goose_io::BoxFuture;
-    use goose_io::IoError;
-    use goose_io::ObjectStore;
-
-    use super::location_stamps;
-    use super::stamp_probe_concurrency;
-
-    /// Versions `s3://fixture/part-<n>` as length `n` and version `10 * n`, leaving part 13
-    /// unversioned. Each probe yields once so concurrent probes overlap.
-    #[derive(Default)]
-    struct VersionedStore {
-        in_flight: AtomicUsize,
-        peak: AtomicUsize,
-        probes: AtomicUsize,
-    }
-
-    impl ObjectStore for VersionedStore {
-        fn version<'a>(
-            &'a self,
-            key: &'a str,
-        ) -> BoxFuture<'a, exn::Result<Option<(u64, u64)>, IoError>> {
-            Box::pin(async move {
-                self.probes.fetch_add(1, Ordering::Relaxed);
-                let now = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
-                self.peak.fetch_max(now, Ordering::AcqRel);
-                tokio::task::yield_now().await;
-                self.in_flight.fetch_sub(1, Ordering::AcqRel);
-                let n: u64 = key.rsplit('-').next().unwrap().parse().unwrap();
-                Ok((n != 13).then_some((n, 10 * n)))
-            })
-        }
-
-        fn file_len<'a>(&'a self, _: &'a str) -> BoxFuture<'a, exn::Result<u64, IoError>> {
-            Box::pin(async { Ok(0) })
-        }
-
-        fn get_range<'a>(
-            &'a self,
-            _: &'a str,
-            _: u64,
-            _: usize,
-        ) -> BoxFuture<'a, exn::Result<Bytes, IoError>> {
-            Box::pin(async { Ok(Bytes::new()) })
-        }
-    }
-
-    #[test]
-    fn remote_location_stamps_probe_concurrently_and_stay_sorted() {
-        let dir = std::env::temp_dir().join(goose_io::new_run_id());
-        std::fs::create_dir_all(&dir).unwrap();
-        let local = dir.join("local.parquet");
-        std::fs::write(&local, b"fixture").unwrap();
-        let local = local.to_string_lossy().into_owned();
-        let part = |n: u64| format!("s3://fixture/part-{n}");
-
-        let parts = (0..150).rev().filter(|&n| n != 13);
-        let mut locations: Vec<String> = parts.clone().map(part).collect();
-        locations.insert(40, local.clone());
-        let store = Arc::new(VersionedStore::default());
-        let opened = Arc::clone(&store);
-        let stamps = location_stamps(&locations, |_| Ok(opened as Arc<dyn ObjectStore>))
-            .unwrap()
-            .unwrap();
-        let mut expected: Vec<_> = parts.map(|n| (part(n), n, 10 * n)).collect();
-        expected.push(super::file_stamp(local.clone().into()).unwrap());
-        expected.sort();
-        assert_eq!(stamps, expected);
-        assert_eq!(
-            store.peak.load(Ordering::Acquire),
-            stamp_probe_concurrency()
-        );
-        assert_eq!(store.in_flight.load(Ordering::Acquire), 0);
-
-        // One unversioned object makes the whole listing unstamped.
-        locations.push(part(13));
-        let store = Arc::new(VersionedStore::default());
-        let opened = Arc::clone(&store);
-        assert_eq!(
-            location_stamps(&locations, |_| Ok(opened as Arc<dyn ObjectStore>)).unwrap(),
-            None
-        );
-        assert_eq!(store.probes.load(Ordering::Relaxed), 150);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -87,7 +87,7 @@ impl Drop for DiskResult {
     }
 }
 
-pub(super) struct Results {
+pub struct Results {
     pub(super) remote: Option<Arc<OpenDalObjectStore>>,
     directory: Option<PathBuf>,
     directory_lock: Option<Arc<File>>,
@@ -154,7 +154,7 @@ impl Results {
             )),
         }
     }
-    pub(super) fn writer(&self, id: &str, schema: &Schema, force: bool) -> ResultWriter {
+    pub fn writer(&self, id: &str, schema: &Schema, force: bool) -> ResultWriter {
         ResultWriter {
             id: id.into(),
             schema: schema.clone(),
@@ -203,7 +203,7 @@ impl Results {
         self.views.lock().retain_jobs(|id| store.contains(id));
     }
 
-    pub(super) fn discard(&self, id: &str) {
+    pub fn discard(&self, id: &str) {
         self.files.lock().remove(id);
         if let Some(store) = self.remote.clone() {
             let uri = result_uri(&store, id);
@@ -286,7 +286,7 @@ impl Results {
         });
         Ok((ResultData::from_inline(out_schema, out_batches), total_rows))
     }
-    pub(super) fn open(&self, r: &JobRecord) -> Result<ResultData, PageError> {
+    pub fn open(&self, r: &JobRecord) -> Result<ResultData, PageError> {
         if r.state != JobState::Succeeded {
             return Err(PageError::Io("Results are not ready".into()));
         }
@@ -326,7 +326,7 @@ impl Results {
         Ok(ResultData { schema, storage })
     }
 
-    fn cached(&self, id: &str) -> Option<Arc<Vec<RowVector>>> {
+    pub fn cached(&self, id: &str) -> Option<Arc<Vec<RowVector>>> {
         let mut cache = self.cache.lock();
         let pos = cache.entries.iter().position(|e| e.id == id)?;
         let entry = cache.entries.remove(pos)?;
@@ -734,7 +734,7 @@ fn result_uri(store: &OpenDalObjectStore, id: &str) -> String {
 }
 
 /// Batches belong to the attempt until finish publishes the completed result.
-pub(super) struct ResultWriter {
+pub struct ResultWriter {
     id: String,
     schema: Schema,
     remote: Option<Arc<OpenDalObjectStore>>,
@@ -768,7 +768,7 @@ impl SpillWriter {
 }
 
 impl ResultWriter {
-    pub(super) fn rows(&self) -> usize {
+    pub fn rows(&self) -> usize {
         self.rows
     }
 
@@ -827,7 +827,7 @@ impl ResultWriter {
         Ok(())
     }
 
-    pub(super) fn push(&mut self, batch: RowVector) -> exn::Result<(), ControlError> {
+    pub fn push(&mut self, batch: RowVector) -> exn::Result<(), ControlError> {
         if batch.active_rows() == 0 {
             return Ok(());
         }
@@ -854,7 +854,7 @@ impl ResultWriter {
         Ok(())
     }
 
-    pub(super) fn finish(mut self, results: &Results) -> exn::Result<Option<String>, ControlError> {
+    pub fn finish(mut self, results: &Results) -> exn::Result<Option<String>, ControlError> {
         let mut uri = None;
         if self.spill.is_none() && (self.force || self.remote.is_some() && !self.schema.is_empty())
         {
@@ -950,7 +950,7 @@ enum Storage {
     Inline(Arc<Vec<RowVector>>),
     Parquet(Box<ParquetTableSource>, Option<Arc<DiskResult>>),
 }
-pub(crate) struct ResultData {
+pub struct ResultData {
     pub schema: Arc<Schema>,
     storage: Storage,
 }
@@ -1033,7 +1033,7 @@ fn normalize_null_columns(batch: &mut RowVector, schema: Arc<Schema>) {
 }
 
 impl ResultData {
-    pub(super) fn from_inline(schema: Arc<Schema>, batches: Arc<Vec<RowVector>>) -> Self {
+    pub fn from_inline(schema: Arc<Schema>, batches: Arc<Vec<RowVector>>) -> Self {
         Self {
             schema,
             storage: Storage::Inline(batches),
@@ -1057,7 +1057,7 @@ impl ResultData {
         }
     }
 
-    pub(super) fn into_table_source(
+    pub fn into_table_source(
         self,
         alias: String,
         stage_budget: &mut usize,
@@ -1164,16 +1164,4 @@ impl ResultData {
         }
         Ok(())
     }
-}
-
-#[test]
-fn forced_spill_requires_storage_even_for_empty_results() {
-    let results = Results::memory(128, 1024);
-    let schema = Schema::new(vec![Field::new("n", DataType::Int64, false)]);
-    let err = results
-        .writer("job_empty", &schema, true)
-        .finish(&results)
-        .unwrap_err();
-    assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
-    assert!(results.cached("job_empty").is_none());
 }

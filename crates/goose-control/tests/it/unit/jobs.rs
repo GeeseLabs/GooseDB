@@ -12,9 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use serde_json::json;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
-use super::*;
+use goose_control::ControlError;
+use goose_control::ControlPlane;
+use goose_control::jobs::*;
+use parking_lot::Mutex;
+use serde_json::Value;
+use serde_json::json;
 
 #[test]
 fn job_ids_are_monotonic_crockford_ulids() {
@@ -24,7 +33,7 @@ fn job_ids_are_monotonic_crockford_ulids() {
         assert!(is_valid_job_id(&id));
         assert_eq!(id.len(), 30);
         let ulid = id.strip_prefix("job_").unwrap();
-        assert!(ulid.bytes().all(|b| CROCKFORD.contains(&b)));
+        assert!(ulid.bytes().all(|b| CROCKFORD_FOR_TEST.contains(&b)));
         assert!(id.as_bytes()[4] <= b'7');
         assert!(id > previous);
         previous = id;
@@ -40,7 +49,7 @@ fn script_statements_have_distinct_history_cursors() {
         .unwrap();
     let history = &control.history;
     let newest = history.list(1).pop().unwrap();
-    let older = history.page(2, None, Some(&newest.query_id));
+    let older = history.page_for_test(2, None, Some(&newest.query_id));
     assert_eq!(older.len(), 1);
     assert!(older[0].query_id < newest.query_id);
     assert_eq!(
@@ -56,7 +65,7 @@ fn retained_input_stage_budget_counts_aliases_and_keeps_spill_local() {
     let record = c.jobs.store.get(&id).unwrap();
     let source = |budget: &mut usize| {
         c.jobs
-            .results
+            .results_for_test()
             .open(&record)
             .unwrap()
             .into_table_source("prior".into(), budget)
@@ -93,7 +102,7 @@ fn retained_input_stage_budget_counts_aliases_and_keeps_spill_local() {
     let mut unlimited = usize::MAX;
     let source = disk
         .jobs
-        .results
+        .results_for_test()
         .open(&record)
         .unwrap()
         .into_table_source("prior".into(), &mut unlimited);
@@ -104,7 +113,7 @@ fn retained_input_stage_budget_counts_aliases_and_keeps_spill_local() {
 fn history_and_catalog_display_redact_embedded_credentials() {
     let raw = "https://user:sample-password@example.test/objects/secret.parquet?view=sample-value";
     let req = JobRequest::sql(format!("SELECT * FROM '{raw}'"));
-    let history = JobRecord::new(new_job_id(), &req).sql;
+    let history = JobRecord::new_for_test(new_job_id(), &req).sql;
     assert!(history.contains("secret.parquet"));
     assert!(!history.contains("sample-password"));
     assert!(!history.contains("sample-value"));
@@ -188,12 +197,12 @@ fn failed_jobs_publish_the_original_error_code() {
     request.idempotency_key = Some("typed-failure-fixture".into());
     let (record, new) = control
         .jobs
-        .reserve(&control, &request, |_| Ok(()))
+        .reserve_for_test(&control, &request, |_| Ok(()))
         .unwrap();
     assert!(new.is_some());
     control
         .jobs
-        .run(&control, &record.job_id, request.clone(), None, true)
+        .run_for_test(&control, &record.job_id, request.clone(), None, true)
         .unwrap_err();
     let record = control.jobs.store.get(&record.job_id).unwrap();
     assert_eq!(record.state, JobState::Failed);
@@ -214,11 +223,11 @@ fn failed_job_locations_refer_to_the_original_parameterized_script() {
     request.params.insert("bad".into(), json!("wrong type 错"));
     let (record, _reservation) = control
         .jobs
-        .reserve(&control, &request, |_| Ok(()))
+        .reserve_for_test(&control, &request, |_| Ok(()))
         .unwrap();
     control
         .jobs
-        .run(&control, &record.job_id, request, None, false)
+        .run_for_test(&control, &record.job_id, request, None, false)
         .unwrap_err();
     let site = control
         .jobs
@@ -291,14 +300,16 @@ fn timeouts_during_admission_survive_cancellation_and_cleanup() {
     let jobs = &control.jobs;
     for state in [JobState::Queued, JobState::Provisioning] {
         let req = JobRequest::sql("select 1");
-        let (job, reservation) = jobs.reserve(&control, &req, |_| Ok(())).unwrap();
+        let (job, reservation) = jobs.reserve_for_test(&control, &req, |_| Ok(())).unwrap();
         let id = &job.job_id;
-        jobs.waiting(id, 1, state).unwrap();
-        jobs.stop(id, StopReason::Timeout).unwrap();
+        jobs.waiting_for_test(id, 1, state).unwrap();
+        jobs.stop_timeout_for_test(id).unwrap();
         let stopped = jobs.cancel_job(id).unwrap();
         assert_eq!(stopped.state, JobState::Failed);
         assert_eq!(stopped.error_code.as_deref(), Some("timeout"));
-        let error = jobs.run(&control, id, req, None, false).unwrap_err();
+        let error = jobs
+            .run_for_test(&control, id, req, None, false)
+            .unwrap_err();
         assert_eq!(error.code, goose_ir::ErrorCode::Timeout);
         drop(reservation);
         assert_eq!(jobs.active_job_count(), 0);
@@ -311,7 +322,7 @@ fn cancelling_queued_or_provisioning_work_prevents_execution() {
     let c = ControlPlane::new(Default::default());
     for state in [JobState::Queued, JobState::Provisioning] {
         let req = JobRequest::sql("select 1");
-        let (mut j, new) = c.jobs.reserve(&c, &req, |_| Ok(())).unwrap();
+        let (mut j, new) = c.jobs.reserve_for_test(&c, &req, |_| Ok(())).unwrap();
         assert!(new.is_some());
         j.state = state;
         c.jobs.store.update(&j).unwrap();
@@ -321,10 +332,10 @@ fn cancelling_queued_or_provisioning_work_prevents_execution() {
         );
         assert_eq!(
             c.jobs
-                .run(&c, &j.job_id, req, None, true)
+                .run_for_test(&c, &j.job_id, req, None, true)
                 .unwrap_err()
                 .message,
-            CANCELLED
+            CANCELLED_FOR_TEST
         );
         assert!(c.history.list(1).is_empty());
         assert_eq!(
@@ -375,7 +386,7 @@ fn inline_lru_and_spill_page_boundaries() {
     assert_eq!(failed.state, JobState::Failed);
     assert!(failed.result_uri.is_none());
     let response = c.execute_sql(sql, None).unwrap();
-    let returned = crate::batches_to_json_rows(&response.schema, &response.batches, 9000).1;
+    let returned = goose_control::batches_to_json_rows(&response.schema, &response.batches, 9000).1;
     drop(c);
 
     // When `scratch_dir` is explicitly configured, spills write `.parquet` files to
@@ -421,7 +432,7 @@ fn inline_lru_and_spill_page_boundaries() {
         );
     }
     // The job can be evicted while an HTTP reader still owns the file.
-    let reader = c_disk.jobs.results.open(&disk_rec).unwrap();
+    let reader = c_disk.jobs.results_for_test().open(&disk_rec).unwrap();
     c_disk.jobs.execute(&c_disk, "select 1", None).unwrap();
     assert!(c_disk.jobs.store.get(&disk_rec.job_id).is_none());
     assert!(std::path::Path::new(disk_path).exists());
@@ -432,7 +443,7 @@ fn inline_lru_and_spill_page_boundaries() {
     // writer must remove only its own partial file, even for the same job id.
     let mut abandoned = c_disk
         .jobs
-        .results
+        .results_for_test()
         .writer("job_42", &disk_resp.schema, true);
     abandoned.push(disk_resp.batches[0].clone()).unwrap();
     let empty =
@@ -443,11 +454,16 @@ fn inline_lru_and_spill_page_boundaries() {
             ));
     let mut no_rows = c_disk
         .jobs
-        .results
+        .results_for_test()
         .writer("job_43", &disk_resp.schema, false);
     no_rows.push(empty.clone()).unwrap();
-    assert!(no_rows.finish(&c_disk.jobs.results).unwrap().is_none());
-    c_disk.jobs.results.discard("job_43");
+    assert!(
+        no_rows
+            .finish(c_disk.jobs.results_for_test())
+            .unwrap()
+            .is_none()
+    );
+    c_disk.jobs.results_for_test().discard("job_43");
     abandoned.push(empty).unwrap();
     assert_eq!(abandoned.rows(), disk_resp.batches[0].active_rows());
     let partials = || {
@@ -462,18 +478,18 @@ fn inline_lru_and_spill_page_boundaries() {
     // Saved data that loses publication to a timeout or cancellation is discarded.
     let uri = c_disk
         .jobs
-        .results
+        .results_for_test()
         .save("job_42", &disk_resp, true, &AtomicBool::new(false))
         .unwrap()
         .unwrap();
     drop(abandoned);
     assert_eq!(partials(), 0);
     assert!(std::path::Path::new(&uri).is_file());
-    c_disk.jobs.results.discard("job_42");
+    c_disk.jobs.results_for_test().discard("job_42");
     assert!(!std::path::Path::new(&uri).exists());
     let outstanding = c_disk
         .jobs
-        .results
+        .results_for_test()
         .save("job_43", &disk_resp, true, &AtomicBool::new(false))
         .unwrap()
         .unwrap();
@@ -511,7 +527,7 @@ fn register_int_table(
 
 #[test]
 fn ordered_parallel_project_with_duplicate_labels_keeps_all_9000_rows_in_order() {
-    let control = ControlPlane::new(crate::ControlPlaneConfig {
+    let control = ControlPlane::new(goose_control::ControlPlaneConfig {
         num_threads: 16,
         ..Default::default()
     });
@@ -540,7 +556,7 @@ fn scratch_directory_has_one_owner_and_rejects_linked_entries() {
     let results = root.join("results");
     std::fs::create_dir(&root).unwrap();
     symlink(root.join("missing"), &results).unwrap();
-    let open = || super::results::Results::new(Some(&root), 128, 1024);
+    let open = || goose_control::jobs::results::Results::new(Some(&root), 128, 1024);
     assert!(open().is_err());
     std::fs::remove_file(&results).unwrap();
     std::fs::create_dir(&results).unwrap();
@@ -564,24 +580,29 @@ fn scratch_directory_has_one_owner_and_rejects_linked_entries() {
 #[test]
 fn preflight_counts_toward_quota_and_failed_binding_releases_the_key() {
     let mut control = ControlPlane::new(Default::default());
-    Arc::make_mut(&mut control.principal).quota.max_concurrency = Some(1);
+    Arc::make_mut(control.principal_mut_for_test())
+        .quota
+        .max_concurrency = Some(1);
     let mut request = JobRequest::sql("select 1");
     request.idempotency_key = Some("preflight".into());
     let jobs = &control.jobs;
-    let failure = jobs.reserve(&control, &request, |_| {
+    let failure = jobs.reserve_for_test(&control, &request, |_| {
         assert_eq!(jobs.active_job_count(), 1);
         assert!(jobs.store.list(None, 1).is_empty());
         let other = JobRequest::sql("select 2");
-        let rejected = jobs.reserve(&control, &other, |_| -> exn::Result<(), ControlError> {
-            panic!("bound a second query while the first held the only slot");
-        });
+        let rejected =
+            jobs.reserve_for_test(&control, &other, |_| -> exn::Result<(), ControlError> {
+                panic!("bound a second query while the first held the only slot");
+            });
         assert!(matches!(rejected, Err(error) if error.code == goose_ir::ErrorCode::QuotaExceeded));
         Err::<(), _>(ControlError::invalid_sql("preflight failed").into())
     });
     assert!(matches!(failure, Err(error) if error.code == goose_ir::ErrorCode::InvalidSql));
     assert_eq!(jobs.active_job_count(), 0);
     assert!(jobs.store.list(None, 1).is_empty());
-    let (record, running) = jobs.reserve(&control, &request, |_| Ok(())).unwrap();
+    let (record, running) = jobs
+        .reserve_for_test(&control, &request, |_| Ok(()))
+        .unwrap();
     assert!(running.is_some());
     let replay = jobs.submit(control.clone(), request).unwrap();
     assert_eq!(replay.job_id, record.job_id);
@@ -591,7 +612,10 @@ fn preflight_counts_toward_quota_and_failed_binding_releases_the_key() {
 fn abandoned_reservation_finishes_job_and_releases_its_slot() {
     let control = ControlPlane::new(Default::default());
     let req = JobRequest::sql("select 1");
-    let (record, reservation) = control.jobs.reserve(&control, &req, |_| Ok(())).unwrap();
+    let (record, reservation) = control
+        .jobs
+        .reserve_for_test(&control, &req, |_| Ok(()))
+        .unwrap();
     assert_eq!(control.jobs.active_job_count(), 1);
     drop(reservation);
     assert_eq!(control.jobs.active_job_count(), 0);
@@ -603,15 +627,18 @@ fn abandoned_reservation_finishes_job_and_releases_its_slot() {
 
 #[tokio::test]
 async fn live_waiter_wakes_when_queued_work_is_cancelled_or_dropped() {
-    use super::format::Format;
-    use super::live::Attachment;
+    use goose_control::jobs::format::Format;
+    use goose_control::jobs::live::Attachment;
 
     let control = ControlPlane::new(Default::default());
     for cancel in [true, false] {
         let mut req = JobRequest::sql("select 1");
         req.result_mode = Some("stream_arrow".into());
-        let (record, reservation) = control.jobs.reserve(&control, &req, |_| Ok(())).unwrap();
-        let cursor = control.jobs.live_output(&record.job_id).unwrap();
+        let (record, reservation) = control
+            .jobs
+            .reserve_for_test(&control, &req, |_| Ok(()))
+            .unwrap();
+        let cursor = control.jobs.live_output_for_test(&record.job_id).unwrap();
         if cancel {
             control.jobs.cancel_job(&record.job_id).unwrap();
         }
@@ -656,8 +683,8 @@ fn job_caps_respect_the_host_snapshot_overlay_and_submission_during_preflight() 
         req.limits.max_inflight_reads = std::num::NonZeroU32::new(submission);
         let (_, reservation) = control
             .jobs
-            .reserve(session, &req, |_| {
-                let _scope = session.enter_inspection_limits(None);
+            .reserve_for_test(session, &req, |_| {
+                let _scope = session.enter_inspection_limits_for_test(None);
                 let budget = goose_vector::ScanByteBudget::current();
                 let limits = budget.read_limits().unwrap();
                 assert_eq!(limits.max_inflight.unwrap().get(), expected);
@@ -675,23 +702,25 @@ fn job_caps_respect_the_host_snapshot_overlay_and_submission_during_preflight() 
 #[test]
 fn cancelled_queued_job_keeps_its_concurrency_slot_until_cleanup() {
     let mut control = ControlPlane::new(Default::default());
-    Arc::make_mut(&mut control.principal).quota.max_concurrency = Some(1);
+    Arc::make_mut(control.principal_mut_for_test())
+        .quota
+        .max_concurrency = Some(1);
     let jobs = &control.jobs;
     let req = JobRequest::sql("select 1");
-    let (record, reservation) = jobs.reserve(&control, &req, |_| Ok(())).unwrap();
+    let (record, reservation) = jobs.reserve_for_test(&control, &req, |_| Ok(())).unwrap();
     assert_eq!(
         jobs.cancel_job(&record.job_id).unwrap().state,
         JobState::Cancelled
     );
     // The worker that owns the reservation has not released it yet.
     assert_eq!(jobs.active_job_count(), 1);
-    let rejected = jobs.reserve(&control, &JobRequest::sql("select 2"), |_| Ok(()));
+    let rejected = jobs.reserve_for_test(&control, &JobRequest::sql("select 2"), |_| Ok(()));
     assert!(matches!(rejected, Err(error) if error.code == goose_ir::ErrorCode::QuotaExceeded));
     assert_eq!(
-        jobs.run(&control, &record.job_id, req, None, true)
+        jobs.run_for_test(&control, &record.job_id, req, None, true)
             .unwrap_err()
             .message,
-        CANCELLED
+        CANCELLED_FOR_TEST
     );
     drop(reservation);
     assert_eq!(jobs.active_job_count(), 0);
@@ -699,7 +728,7 @@ fn cancelled_queued_job_keeps_its_concurrency_slot_until_cleanup() {
     assert_eq!(published.state, JobState::Cancelled);
     assert!(published.started_at_ms.is_none());
     let (_, admitted) = jobs
-        .reserve(&control, &JobRequest::sql("select 3"), |_| Ok(()))
+        .reserve_for_test(&control, &JobRequest::sql("select 3"), |_| Ok(()))
         .unwrap();
     assert!(admitted.is_some());
 }
@@ -827,11 +856,11 @@ fn pre_body_credential_check_mirrors_route_authorization() {
         cluster_auth: token("cluster-secret").unwrap().into(),
         ..Default::default()
     };
-    assert!(cluster_only.may_authenticate(true, Some(&cluster)));
-    assert!(!cluster_only.may_authenticate(true, Some(&client)));
-    assert!(!cluster_only.may_authenticate(true, Some("Bearer guessed")));
-    assert!(!cluster_only.may_authenticate(true, None));
-    assert!(cluster_only.may_authenticate(false, None));
+    assert!(cluster_only.may_authenticate_for_test(true, Some(&cluster)));
+    assert!(!cluster_only.may_authenticate_for_test(true, Some(&client)));
+    assert!(!cluster_only.may_authenticate_for_test(true, Some("Bearer guessed")));
+    assert!(!cluster_only.may_authenticate_for_test(true, None));
+    assert!(cluster_only.may_authenticate_for_test(false, None));
 
     // Client token and cluster token never stand in for each other.
     let both = AuthState {
@@ -839,19 +868,19 @@ fn pre_body_credential_check_mirrors_route_authorization() {
         cluster_auth: token("cluster-secret").unwrap().into(),
         ..Default::default()
     };
-    assert!(both.may_authenticate(false, Some(&client)));
-    assert!(!both.may_authenticate(false, Some(&cluster)));
-    assert!(!both.may_authenticate(false, Some("Bearer ")));
-    assert!(both.may_authenticate(true, Some(&cluster)));
-    assert!(!both.may_authenticate(true, Some(&client)));
+    assert!(both.may_authenticate_for_test(false, Some(&client)));
+    assert!(!both.may_authenticate_for_test(false, Some(&cluster)));
+    assert!(!both.may_authenticate_for_test(false, Some("Bearer ")));
+    assert!(both.may_authenticate_for_test(true, Some(&cluster)));
+    assert!(!both.may_authenticate_for_test(true, Some(&client)));
 
     // Without a cluster token, internal routes follow whether client auth is configured.
     let client_only = AuthState {
         auth: token("client-secret"),
         ..Default::default()
     };
-    assert!(!client_only.may_authenticate(true, Some(&client)));
-    assert!(AuthState::default().may_authenticate(true, None));
+    assert!(!client_only.may_authenticate_for_test(true, Some(&client)));
+    assert!(AuthState::default().may_authenticate_for_test(true, None));
 
     // A signed token is verified after the body arrives, but internal routes still need the
     // cluster token and the cluster token is not a client credential.
@@ -867,15 +896,15 @@ fn pre_body_credential_check_mirrors_route_authorization() {
         cluster_auth: token("cluster-secret").unwrap().into(),
         ..Default::default()
     };
-    assert!(jwt.may_authenticate(false, Some("Bearer header.payload.signature")));
-    assert!(!jwt.may_authenticate(false, None));
-    assert!(!jwt.may_authenticate(true, Some("Bearer header.payload.signature")));
-    assert!(jwt.may_authenticate(true, Some(&cluster)));
+    assert!(jwt.may_authenticate_for_test(false, Some("Bearer header.payload.signature")));
+    assert!(!jwt.may_authenticate_for_test(false, None));
+    assert!(!jwt.may_authenticate_for_test(true, Some("Bearer header.payload.signature")));
+    assert!(jwt.may_authenticate_for_test(true, Some(&cluster)));
     let jwt_without_cluster = AuthState {
         cluster_auth: Default::default(),
         ..jwt
     };
-    assert!(!jwt_without_cluster.may_authenticate(true, Some(&cluster)));
+    assert!(!jwt_without_cluster.may_authenticate_for_test(true, Some(&cluster)));
 
     let mut table = goose_io::auth::StaticTokens::default();
     table
@@ -886,8 +915,8 @@ fn pre_body_credential_check_mirrors_route_authorization() {
         cluster_auth: token("cluster-secret").unwrap().into(),
         ..Default::default()
     };
-    assert!(table.may_authenticate(false, Some(&client)));
-    assert!(!table.may_authenticate(false, Some(&cluster)));
+    assert!(table.may_authenticate_for_test(false, Some(&client)));
+    assert!(!table.may_authenticate_for_test(false, Some(&cluster)));
 }
 
 #[tokio::test]
@@ -910,7 +939,7 @@ async fn unattached_stream_releases_its_slot() {
         .await
         .unwrap();
     assert_eq!(done.state, JobState::Cancelled);
-    assert_eq!(done.error.as_deref(), Some(UNATTACHED));
+    assert_eq!(done.error.as_deref(), Some(UNATTACHED_FOR_TEST));
     assert_eq!(done.error_code.as_deref(), Some("cancelled"));
     assert_eq!(c.jobs.active_job_count(), 0);
     c.jobs.execute(&c, "select 2", None).unwrap();
@@ -941,22 +970,22 @@ dataset="market""#
         control.reload_server(None, &spec, auth).unwrap();
     };
     reload("first-client", &["first-worker"], "original");
-    let request = control.request_snapshot();
+    let request = control.request_snapshot_for_test();
     reload("next-client", &["next-worker", "first-worker"], "updated");
     assert!(
         request
-            .auth_state()
-            .may_authenticate(false, Some("Bearer first-client"))
+            .auth_state_for_test()
+            .may_authenticate_for_test(false, Some("Bearer first-client"))
     );
     assert!(
         !control
-            .auth_state()
-            .may_authenticate(false, Some("Bearer first-client"))
+            .auth_state_for_test()
+            .may_authenticate_for_test(false, Some("Bearer first-client"))
     );
     assert!(
         request
             .session_overlay()
-            .operator_runtime()
+            .operator_runtime_for_test()
             .mounts()
             .get("original")
             .is_some()
@@ -964,13 +993,13 @@ dataset="market""#
     assert!(
         control
             .session_overlay()
-            .operator_runtime()
+            .operator_runtime_for_test()
             .mounts()
             .get("updated")
             .is_some()
     );
     assert_eq!(
-        control.cluster.rpc_auth(),
+        control.cluster.rpc_auth_for_test(),
         Some(RpcAuthToken::new("next-worker").with_additional(["first-worker"]))
     );
 }
@@ -1003,10 +1032,10 @@ fn workspace_limits_only_tighten_host_and_submission() {
             "workspace": {"version": 1, "limits": limits(workspace)}
         }))
         .unwrap();
-        let session = JobManager::session_for_request(&control, &mut req);
+        let session = JobManager::session_for_request_for_test(&control, &mut req);
         let (_, reservation) = control
             .jobs
-            .reserve(&session, &req, |_| {
+            .reserve_for_test(&session, &req, |_| {
                 let budget = goose_vector::ScanByteBudget::current();
                 assert_eq!(budget.remaining(), Some(expected * 50));
                 assert_eq!(
@@ -1034,4 +1063,48 @@ fn workspace_preserves_json_for_strict_decoding() {
     }))
     .unwrap();
     assert_eq!(request.workspace.unwrap().limits.timeout_ms, Some(1));
+}
+
+#[test]
+fn default_input_limit_scales_with_memory_capacity() {
+    for (capacity, limit) in [
+        (Some(64 << 20), 16 << 20),
+        (Some(256 << 20), 32 << 20),
+        (Some(512 << 20), 64 << 20),
+        (Some(2 << 30), DEFAULT_MAX_INPUT_BYTES),
+        (None, DEFAULT_MAX_INPUT_BYTES),
+    ] {
+        let _guard = goose_ir::GlobalContext::isolated()
+            .cgroup_memory_limit_bytes(capacity)
+            .build()
+            .enter();
+        assert_eq!(JobOptions::default().max_input_bytes, limit);
+    }
+}
+
+mod simulated_ids {
+    use goose_ir::GlobalContext;
+    use goose_ir::runtime::SimRuntime;
+
+    #[test]
+    fn simulated_job_ids_replay_by_seed_and_sort_by_creation() {
+        let ids = |seed| {
+            let context = GlobalContext::isolated()
+                .simulation(SimRuntime::from_seed(seed))
+                .build();
+            let _entered = context.enter();
+            (0..4)
+                .map(|_| goose_control::jobs::new_job_id())
+                .collect::<Vec<_>>()
+        };
+        let first = ids(5);
+        assert_eq!(first, ids(5));
+        assert_ne!(first, ids(6));
+        assert!(first.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(
+            first
+                .iter()
+                .all(|id| goose_control::jobs::is_valid_job_id(id))
+        );
+    }
 }

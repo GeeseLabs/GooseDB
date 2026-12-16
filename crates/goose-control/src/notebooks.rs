@@ -33,8 +33,6 @@ use std::time::UNIX_EPOCH;
 use goose_io::IcebergTableSource;
 use goose_io::ParquetTableSource;
 use goose_io::TableSource;
-#[cfg(test)]
-use goose_io::workspace::WorkspaceSpec;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::json;
@@ -969,9 +967,53 @@ pub(crate) async fn route(
     }
 }
 
-#[cfg(test)]
-mod tests;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub mod test_support {
+    use super::*;
 
-#[cfg(test)]
-#[path = "../tests/it/common/mock_s3.rs"]
-pub mod mock_s3;
+    pub const MAX_NOTEBOOK_BYTES: usize = super::MAX_NOTEBOOK_BYTES;
+    pub const MAX_CHECK_VERSIONS: usize = super::MAX_CHECK_VERSIONS;
+    pub const MAX_CONCURRENT_VERSION_CHECKS: usize = super::MAX_CONCURRENT_VERSION_CHECKS;
+
+    pub fn acquire_version_check_slot() -> Option<impl Drop> {
+        super::VersionCheckSlot::acquire()
+    }
+
+    pub fn abandons_on_disconnect(req: &ParsedHttpRequest) -> bool {
+        super::abandons_on_disconnect(req)
+    }
+
+    pub fn collect_source_versions(
+        control: &ControlPlane,
+        referenced_tables: &[String],
+        exclude_aliases: &BTreeSet<String>,
+    ) -> Vec<SourceVersionDto> {
+        super::collect_source_versions(control, referenced_tables, exclude_aliases)
+    }
+
+    pub fn check_source_versions(
+        control: &ControlPlane,
+        workspace: Option<&goose_io::workspace::WorkspaceSpec>,
+        previous: &[SourceVersionDto],
+        cancel: &AtomicBool,
+    ) -> exn::Result<Vec<SourceVersionDriftDto>, ControlError> {
+        super::check_source_versions(control, workspace, previous, cancel)
+    }
+
+    pub fn probe_notebook_title(file: impl Read) -> Option<String> {
+        super::probe_notebook_title(file)
+    }
+
+    pub fn read_notebook_text(file: impl Read, name: &str) -> exn::Result<String, ControlError> {
+        super::read_notebook_text(file, name)
+    }
+
+    pub fn list_notebooks(dir: &Path) -> exn::Result<Vec<NotebookMetaDto>, ControlError> {
+        super::safe_fs::list_notebooks(dir)
+    }
+
+    pub fn read_notebook(dir: &Path, name: &str) -> exn::Result<(String, u64, u64), ControlError> {
+        super::safe_fs::read_notebook(dir, name)
+    }
+}

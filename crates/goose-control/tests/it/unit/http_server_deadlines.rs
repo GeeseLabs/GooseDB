@@ -12,6 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use goose_control::ControlError;
+use goose_control::ControlPlane;
+use goose_control::http_protocol::HttpOut;
+use goose_control::http_protocol::ParsedHttpRequest;
+use goose_control::http_protocol::read_http_request;
+use goose_control::http_server::HttpControlServer;
+use goose_control::http_server::request_timeout_ms_for_test;
+use goose_control::http_server::route_request_for_test;
+use serde_json::json;
+use tokio::net::TcpStream;
 fn req(method: &str, path: impl Into<String>) -> ParsedHttpRequest {
     ParsedHttpRequest {
         method: method.into(),
@@ -28,17 +42,17 @@ async fn test_request(mut req: ParsedHttpRequest, control: &ControlPlane) -> Htt
     req.headers.insert("host".into(), "localhost".into());
     req.headers
         .insert("content-type".into(), "application/json".into());
-    route_request(req, ([127, 0, 0, 1], 80).into(), control).await
+    route_request_for_test(req, ([127, 0, 0, 1], 80).into(), control).await
 }
 
 #[tokio::test]
 async fn read_only_blocks_workspace_and_notebook_mutations_even_for_operators() {
     let control = ControlPlane::new(Default::default())
         .with_job_store(
-            Arc::new(crate::MemoryJobStore::new(4)),
-            crate::JobOptions {
+            Arc::new(goose_control::MemoryJobStore::new(4)),
+            goose_control::JobOptions {
                 read_only: true,
-                auth: Some(crate::BearerToken::new("fixture".into()).unwrap()),
+                auth: Some(goose_control::BearerToken::new("fixture".into()).unwrap()),
                 ..Default::default()
             },
         )
@@ -72,10 +86,10 @@ async fn read_only_blocks_workspace_and_notebook_mutations_even_for_operators() 
 async fn authenticated_requests_check_origin_and_json_media_type() {
     let control = ControlPlane::new(Default::default())
         .with_job_store(
-            Arc::new(crate::MemoryJobStore::new(4)),
-            crate::JobOptions {
-                auth: Some(crate::BearerToken::new("fixture".into()).unwrap()),
-                cluster_auth: crate::BearerToken::new("worker-fixture".into())
+            Arc::new(goose_control::MemoryJobStore::new(4)),
+            goose_control::JobOptions {
+                auth: Some(goose_control::BearerToken::new("fixture".into()).unwrap()),
+                cluster_auth: goose_control::BearerToken::new("worker-fixture".into())
                     .unwrap()
                     .into(),
                 ..Default::default()
@@ -140,7 +154,7 @@ async fn authenticated_requests_check_origin_and_json_media_type() {
         let mut r = req(method, path);
         r.headers = headers;
         assert_eq!(
-            route_request(r, ([127, 0, 0, 1], 80).into(), &control)
+            route_request_for_test(r, ([127, 0, 0, 1], 80).into(), &control)
                 .await
                 .status,
             status
@@ -213,16 +227,14 @@ async fn http_error_and_failed_job_emit_redacted_error_detail() {
     assert_eq!(record["error_detail"]["context"]["query_id"], job_id);
 }
 
-use super::*;
-
 #[tokio::test]
 async fn trusted_headers_bind_job_records_and_live_telemetry() {
     let plain = ControlPlane::new(Default::default());
     let secured = ControlPlane::new(Default::default())
         .with_job_store(
-            Arc::new(crate::MemoryJobStore::new(64)),
-            crate::JobOptions {
-                auth: Some(crate::BearerToken::new("fixture".into()).unwrap()),
+            Arc::new(goose_control::MemoryJobStore::new(64)),
+            goose_control::JobOptions {
+                auth: Some(goose_control::BearerToken::new("fixture".into()).unwrap()),
                 ..Default::default()
             },
         )
@@ -349,7 +361,7 @@ fn utilization_is_live_and_releases_refs_on_errors_and_cancellation() {
         control.cluster.begin_query()
     };
     let active = (hold(&a), hold(&b));
-    let rows = crate::metrics::tenant_utilizations(&control.cluster);
+    let rows = goose_control::metrics::tenant_utilizations(&control.cluster);
     assert_eq!(
         rows.iter()
             .map(|r| r.effective_share_pct)
@@ -370,7 +382,7 @@ fn utilization_is_live_and_releases_refs_on_errors_and_cancellation() {
         goose_ir::ErrorCode::Cancelled
     );
     assert!(
-        crate::metrics::tenant_utilizations(&ctrl.cluster)
+        goose_control::metrics::tenant_utilizations(&ctrl.cluster)
             .iter()
             .all(|r| r.active_queries == 0)
     );
@@ -391,7 +403,7 @@ async fn cors_is_opt_in_and_health_exposes_only_probe_fields() {
     let response = test_request(make_request("OPTIONS", "https://ui.example"), &default).await;
     assert_eq!(response.status, 403);
     assert!(response.extra_headers.is_empty());
-    let configured = ControlPlane::new(crate::ControlPlaneConfig {
+    let configured = ControlPlane::new(goose_control::ControlPlaneConfig {
         cors_allow_origins: vec!["https://ui.example".into()],
         ..Default::default()
     });
@@ -438,7 +450,7 @@ async fn server_ingress_enforces_local_and_http_location_policy() {
     let path = csv.to_str().unwrap();
     let default = ControlPlane::new(Default::default());
     assert!(default.inspect_source(path).is_err());
-    let control = ControlPlane::new(crate::ControlPlaneConfig {
+    let control = ControlPlane::new(goose_control::ControlPlaneConfig {
         allowed_local_roots: vec![csv.clone()],
         ..Default::default()
     });
@@ -499,8 +511,8 @@ async fn job_rejects_retired_workspace_sql_before_reservation() {
 fn header_and_body_share_the_shortest_request_timeout() {
     let mut r = req("POST", "");
     r.headers.insert("x-goose-timeout-ms".into(), "7".into());
-    assert_eq!(request_timeout_ms(&r, Some(2500)), Some(7));
-    assert_eq!(request_timeout_ms(&r, Some(2)), Some(2));
+    assert_eq!(request_timeout_ms_for_test(&r, Some(2500)), Some(7));
+    assert_eq!(request_timeout_ms_for_test(&r, Some(2)), Some(2));
 }
 
 #[tokio::test]
@@ -518,20 +530,20 @@ async fn provisioning_plan_requires_an_active_pool_and_its_original_coordinator(
     let pool = control
         .cluster
         .start_pool(
-            crate::PoolConfig {
+            goose_control::PoolConfig {
                 min_workers: 1,
                 max_workers: 2,
                 ..Default::default()
             },
             "local".into(),
-            Box::new(crate::ManualProvisioner),
+            Box::new(goose_control::ManualProvisioner),
         )
         .unwrap();
     assert_eq!(
         test_request(request(Some("other")), &control).await.status,
         409
     );
-    let id = &control.jobs.coordinator_id;
+    let id = control.jobs.coordinator_id();
     let clock = |ms| {
         goose_ir::GlobalContext::isolated()
             .fixed_time(std::time::UNIX_EPOCH + Duration::from_millis(ms))
@@ -556,7 +568,7 @@ async fn provisioning_plan_requires_an_active_pool_and_its_original_coordinator(
     assert!(
         response
             .extra_headers
-            .contains(&("X-Goose-Coordinator-Id".into(), id.clone()))
+            .contains(&("X-Goose-Coordinator-Id".into(), id.to_owned()))
     );
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&response.body).unwrap(),
@@ -612,7 +624,7 @@ async fn idle_clients_leave_room_for_worker_bootstrap_and_channel() {
     let mut server = HttpControlServer::bind("127.0.0.1:0", ControlPlane::new(Default::default()))
         .await
         .unwrap();
-    server.max_external_connections = 2;
+    server.set_max_external_connections_for_test(2);
     let addr = server.local_addr();
     let (shutdown, guard) = asyncband::shutdown::new();
     let task = tokio::spawn(server.serve(guard.watch()));

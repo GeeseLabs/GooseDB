@@ -34,7 +34,7 @@ use super::results::ResultData;
 use crate::ControlError;
 
 const MAX_RESULT_FILTERS: usize = 64;
-pub(super) const MAX_VIEW_CACHE_ENTRIES: usize = 16;
+pub const MAX_VIEW_CACHE_ENTRIES: usize = 16;
 const MICROS_PER_DAY_I64: i64 = 86_400_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -91,21 +91,21 @@ pub struct ResultQueryRequest {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) struct ViewCacheKey {
-    pub(super) job_id: String,
-    pub(super) filters: Vec<(usize, ResultFilterOp, Option<String>)>,
-    pub(super) sort: Option<(usize, SortDirection)>,
+pub struct ViewCacheKey {
+    pub job_id: String,
+    pub filters: Vec<(usize, ResultFilterOp, Option<String>)>,
+    pub sort: Option<(usize, SortDirection)>,
 }
 
-pub(super) struct CachedView {
-    pub(super) key: ViewCacheKey,
-    pub(super) schema: Arc<Schema>,
-    pub(super) batches: Arc<Vec<RowVector>>,
-    pub(super) total_rows: usize,
-    pub(super) bytes: usize,
+pub struct CachedView {
+    pub key: ViewCacheKey,
+    pub schema: Arc<Schema>,
+    pub batches: Arc<Vec<RowVector>>,
+    pub total_rows: usize,
+    pub bytes: usize,
 }
 
-pub(super) struct ViewCache {
+pub struct ViewCache {
     entries: VecDeque<CachedView>,
     bytes: usize,
     max_entries: usize,
@@ -113,7 +113,7 @@ pub(super) struct ViewCache {
 }
 
 impl ViewCache {
-    pub(super) fn new(max_entries: usize, max_bytes: usize) -> Self {
+    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
             entries: VecDeque::new(),
             bytes: 0,
@@ -122,10 +122,7 @@ impl ViewCache {
         }
     }
 
-    pub(super) fn get(
-        &mut self,
-        key: &ViewCacheKey,
-    ) -> Option<(Arc<Schema>, Arc<Vec<RowVector>>, usize)> {
+    pub fn get(&mut self, key: &ViewCacheKey) -> Option<(Arc<Schema>, Arc<Vec<RowVector>>, usize)> {
         let pos = self.entries.iter().position(|e| &e.key == key)?;
         let entry = self.entries.remove(pos)?;
         let result = (
@@ -137,7 +134,7 @@ impl ViewCache {
         Some(result)
     }
 
-    pub(super) fn insert(&mut self, entry: CachedView) {
+    pub fn insert(&mut self, entry: CachedView) {
         if entry.bytes > self.max_bytes || self.max_entries == 0 {
             return;
         }
@@ -158,7 +155,7 @@ impl ViewCache {
         self.entries.push_back(entry);
     }
 
-    pub(super) fn remove_job(&mut self, job_id: &str) {
+    pub fn remove_job(&mut self, job_id: &str) {
         self.retain_jobs(|id| id != job_id);
     }
 
@@ -170,13 +167,21 @@ impl ViewCache {
             .fold(0usize, |acc, e| acc.saturating_add(e.bytes));
     }
 
-    #[cfg(test)]
-    pub(super) fn len(&self) -> usize {
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub fn len(&self) -> usize {
         self.entries.len()
     }
 
-    #[cfg(test)]
-    pub(super) fn bytes(&self) -> usize {
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub fn bytes(&self) -> usize {
         self.bytes
     }
 }
@@ -203,7 +208,7 @@ struct CompiledSort {
     direction: SortDirection,
 }
 
-pub(super) struct CompiledView {
+pub struct CompiledView {
     pub(super) cache_key: ViewCacheKey,
     filters: Vec<CompiledFilter>,
     sort: Option<CompiledSort>,
@@ -369,7 +374,7 @@ fn compile_filter_value(
     Ok(Some(compiled))
 }
 
-pub(super) fn compile_view(
+pub fn compile_view(
     job_id: &str,
     schema: &Schema,
     filters: &[ResultFilterSpec],
@@ -555,14 +560,14 @@ fn cmp_sort_scalars(a: &ScalarValue, b: &ScalarValue, direction: SortDirection) 
     }
 }
 
-pub(super) struct MaterializedView {
+pub struct MaterializedView {
     pub(super) schema: Arc<Schema>,
     pub(super) batches: Arc<Vec<RowVector>>,
     pub(super) total_rows: usize,
     pub(super) bytes: usize,
 }
 
-pub(super) fn execute_view(
+pub fn execute_view(
     data: ResultData,
     compiled: &CompiledView,
     source_total_rows: usize,
@@ -683,122 +688,4 @@ pub(super) fn execute_view(
         total_rows: matched_rows,
         bytes,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use goose_ir::Field;
-    use goose_vector::Vector;
-
-    use super::*;
-
-    fn sample_entry(job_id: &str, filter_id: usize, bytes: usize) -> CachedView {
-        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
-        CachedView {
-            key: ViewCacheKey {
-                job_id: job_id.into(),
-                filters: vec![(0, ResultFilterOp::Eq, Some(filter_id.to_string()))],
-                sort: None,
-            },
-            schema,
-            batches: Arc::new(Vec::new()),
-            total_rows: 1,
-            bytes,
-        }
-    }
-
-    #[test]
-    fn view_cache_enforces_max_entries_and_lru_order() {
-        let mut cache = ViewCache::new(MAX_VIEW_CACHE_ENTRIES, 1024 * 1024);
-        for i in 0..MAX_VIEW_CACHE_ENTRIES {
-            cache.insert(sample_entry("job_1", i, 100));
-        }
-        assert_eq!(cache.len(), MAX_VIEW_CACHE_ENTRIES);
-        assert_eq!(cache.bytes(), MAX_VIEW_CACHE_ENTRIES * 100);
-
-        // Touch entry 0 so entry 1 becomes the LRU victim.
-        let key0 = sample_entry("job_1", 0, 100).key;
-        assert!(cache.get(&key0).is_some());
-
-        // Insert 10 more distinct views beyond MAX_VIEW_CACHE_ENTRIES.
-        for i in MAX_VIEW_CACHE_ENTRIES..(MAX_VIEW_CACHE_ENTRIES + 10) {
-            cache.insert(sample_entry("job_1", i, 100));
-            assert!(cache.len() <= MAX_VIEW_CACHE_ENTRIES);
-            assert!(cache.bytes() <= MAX_VIEW_CACHE_ENTRIES * 100);
-        }
-        assert_eq!(cache.len(), MAX_VIEW_CACHE_ENTRIES);
-        // Entry 0 was refreshed before inserts 16..26, so entries 1..=10 were evicted while 0
-        // stays!
-        assert!(cache.get(&key0).is_some());
-        for evicted in 1..=10 {
-            let k = sample_entry("job_1", evicted, 100).key;
-            assert!(
-                cache.get(&k).is_none(),
-                "expected LRU eviction of {evicted}"
-            );
-        }
-    }
-
-    #[test]
-    fn view_cache_enforces_max_bytes_and_skips_oversized_entries() {
-        let mut cache = ViewCache::new(16, 1000);
-        for i in 0..5 {
-            cache.insert(sample_entry("job_1", i, 400));
-            assert!(cache.bytes() <= 1000);
-        }
-        assert_eq!(cache.len(), 2);
-        assert_eq!(cache.bytes(), 800);
-
-        // Single entry exceeding max_bytes must be ignored without clearing existing entries.
-        cache.insert(sample_entry("job_1", 99, 1500));
-        assert_eq!(cache.len(), 2);
-        assert_eq!(cache.bytes(), 800);
-
-        // Removing a job frees its cached bytes.
-        cache.insert(sample_entry("job_2", 0, 150));
-        assert_eq!(cache.bytes(), 950);
-        cache.remove_job("job_1");
-        assert_eq!(cache.len(), 1);
-        assert_eq!(cache.bytes(), 150);
-    }
-
-    #[test]
-    fn execute_view_rejects_rows_and_bytes_exceeding_limits() {
-        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
-        let scalars: Vec<ScalarValue> = (1..=5).map(ScalarValue::Int64).collect();
-        let col = Vector::from_scalars(&DataType::Int64, &scalars).unwrap();
-        let batch = RowVector::new(Arc::clone(&schema), vec![col]).unwrap();
-        let batch_bytes = batch.approx_memory_bytes();
-        let compiled = compile_view(
-            "job_7",
-            &schema,
-            &[],
-            Some(&ResultSortSpec {
-                column_index: Some(0),
-                column: None,
-                direction: SortDirection::Desc,
-            }),
-        )
-        .unwrap();
-
-        let data_rows = ResultData::from_inline(Arc::clone(&schema), Arc::new(vec![batch.clone()]));
-        let row_err = execute_view(data_rows, &compiled, 5, Some(batch_bytes), 3, 1024 * 1024)
-            .err()
-            .expect("must reject over row limit");
-        assert!(
-            row_err.message.contains("5 rows") && row_err.message.contains("3 rows"),
-            "unexpected row limit message: {}",
-            row_err.message
-        );
-
-        let data_bytes = ResultData::from_inline(Arc::clone(&schema), Arc::new(vec![batch]));
-        let byte_err = execute_view(data_bytes, &compiled, 5, None, 100, 1)
-            .err()
-            .expect("must reject over byte limit");
-        assert!(
-            byte_err.message.contains("byte limit (1 bytes)"),
-            "unexpected byte limit message: {}",
-            byte_err.message
-        );
-    }
 }

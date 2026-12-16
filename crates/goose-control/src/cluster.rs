@@ -1110,448 +1110,122 @@ pub fn estimate_physical_scan_bytes(
     bytes
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub fn monotonic_now_ns_for_test() -> u64 {
+    monotonic_now_ns()
+}
 
-    #[test]
-    fn worker_liveness_follows_virtual_time_under_a_simulation() {
-        let runtime = goose_ir::runtime::SimRuntime::from_seed(3);
-        let context = goose_ir::GlobalContext::isolated()
-            .simulation(runtime.clone())
-            .build();
-        let _entered = context.enter();
-        let state = ClusterState::new(0);
-        let worker = state
-            .start_worker_registration("w".into(), "addr".into(), None, (2, 2), 7, None)
-            .unwrap();
-        state.finish_worker_registration(&worker).unwrap();
-        assert_eq!(state.evict_stale_workers(), 0);
-        assert_eq!(state.healthy_workers().len(), 1);
-        runtime.advance_by(duration_ns(state.stale_timeout()) + 1);
-        assert!(state.healthy_workers().is_empty());
-        assert_eq!(state.evict_stale_workers(), 1);
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub fn duration_ns_for_test(duration: std::time::Duration) -> u64 {
+    duration_ns(duration)
+}
+
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+impl ClusterState {
+    pub fn set_worker_generation_for_test(&self, generation: u64) {
+        self.worker_generation.store(generation, Ordering::Relaxed);
     }
 
-    #[test]
-    fn drain_samples_never_order_against_heartbeats_by_host_time_under_a_simulation() {
-        use goose_exec::distributed::cluster::WorkerActivityObserver;
-        let runtime = goose_ir::runtime::SimRuntime::from_seed(11);
-        let context = goose_ir::GlobalContext::isolated()
-            .simulation(runtime.clone())
-            .build();
-        let _entered = context.enter();
-        let state = ClusterState::new(0);
-        let worker = state
-            .start_worker_registration("w".into(), "addr".into(), None, (2, 2), 7, None)
-            .unwrap();
-        let worker = state.finish_worker_registration(&worker).unwrap();
-        let load = || state.healthy_workers()[0].active_tasks;
-        state
-            .heartbeat_generation("w", Some(worker.generation), 2, None)
-            .unwrap();
-        // However late on the host clock the sample started, it does not replace the
-        // heartbeat's load.
-        let late = Instant::now() + std::time::Duration::from_secs(3600);
-        state.observe("addr", 7, late, 0);
-        assert_eq!(load(), 2);
-        runtime.advance_by(1_000);
-        state
-            .heartbeat_generation("w", Some(worker.generation), 0, None)
-            .unwrap();
-        assert_eq!(load(), 0);
-        state.observe("addr", 7, late, 5);
-        assert_eq!(load(), 0);
+    pub fn drain_if_idle_for_test(&self, w: &WorkerEntry, ttl: std::time::Duration) {
+        self.drain_if_idle(w, ttl);
     }
 
-    #[test]
-    fn idle_eviction_follows_virtual_time_under_a_simulation() {
-        let runtime = goose_ir::runtime::SimRuntime::from_seed(5);
-        let context = goose_ir::GlobalContext::isolated()
-            .simulation(runtime.clone())
-            .build();
-        let _entered = context.enter();
-        let state = ClusterState::new(0);
-        let worker = state
-            .start_worker_registration("w".into(), "addr".into(), None, (2, 2), 7, None)
-            .unwrap();
-        let worker = state.finish_worker_registration(&worker).unwrap();
-        let ttl = std::time::Duration::from_millis(500);
-        let worker_state = || state.list_workers()[0].state;
-
-        runtime.advance_by(duration_ns(ttl) - 1);
-        state.drain_if_idle(&worker, ttl);
-        assert_eq!(worker_state(), WorkerLifecycleState::Healthy);
-
-        // Busy heartbeats clear the idle stamp; becoming idle again restarts it.
-        state
-            .heartbeat_generation("w", Some(worker.generation), 1, None)
-            .unwrap();
-        runtime.advance_by(duration_ns(ttl));
-        state.drain_if_idle(&worker, ttl);
-        assert_eq!(worker_state(), WorkerLifecycleState::Healthy);
-        state
-            .heartbeat_generation("w", Some(worker.generation), 0, None)
-            .unwrap();
-        runtime.advance_by(duration_ns(ttl) - 1);
-        state.drain_if_idle(&worker, ttl);
-        assert_eq!(worker_state(), WorkerLifecycleState::Healthy);
-
-        runtime.advance_by(1);
-        state.drain_if_idle(&worker, ttl);
-        assert_eq!(worker_state(), WorkerLifecycleState::Draining);
+    pub fn registration_snapshot_for_test(&self, worker_id: &str) -> Option<WorkerEntry> {
+        self.registration_snapshot(worker_id)
     }
 
-    #[test]
-    fn routing_estimate_charges_projected_and_filter_columns_once_per_cte() {
-        use goose_ir::DataType;
-        use goose_ir::Field;
-        use goose_ir::ScalarValue;
-        use goose_ir::Schema;
-        use goose_ir::TableScanSpec;
-        use goose_ir::col;
-        use goose_ir::lit;
-        use goose_vector::RowVector;
-        use goose_vector::Vector;
-        let schema = Schema::new(
-            ["k", "v", "unused"]
-                .map(|n| Field::new(n, DataType::Int64, false))
-                .to_vec(),
-        );
-        let col_vec = Vector::from_scalars(
-            &DataType::Int64,
-            &(0..500).map(ScalarValue::Int64).collect::<Vec<_>>(),
+    pub fn start_worker_registration_for_test(
+        &self,
+        worker_id: String,
+        rpc_addr: String,
+        http_addr: Option<String>,
+        capacity: (usize, usize),
+        instance_id: u64,
+        observed_generation: Option<u64>,
+    ) -> exn::Result<WorkerEntry, ControlError> {
+        self.start_worker_registration(
+            worker_id,
+            rpc_addr,
+            http_addr,
+            capacity,
+            instance_id,
+            observed_generation,
         )
-        .unwrap();
-        let batch = RowVector::new(Arc::new(schema.clone()), vec![col_vec; 3]).unwrap();
-        let source = goose_io::MemoryTableSource::new("t", schema.clone(), vec![batch]);
-        let catalog = HashMap::from([("t".to_owned(), Arc::new(source) as Arc<dyn TableSource>)]);
-        // Repeated aggregates become one materialized scan before admission.
-        let control = crate::ControlPlane::new(Default::default());
-        control
-            .catalog
-            .register_custom_table("t", Arc::clone(&catalog["t"]));
-        let aggregate = "SELECT k, SUM(v) FROM t GROUP BY k";
-        let cap = control.explain_sql(aggregate).unwrap().estimated_scan_bytes;
-        assert!(cap > 0);
-        let repeated = format!("{aggregate} UNION ALL {aggregate}");
-        let (admitted, _) = control
-            .admission_plan(&repeated, &Default::default(), Some(cap), None)
-            .unwrap();
-        assert_eq!(admitted.prepared.bytes(), cap);
-        assert!(
-            control
-                .admission_plan(&repeated, &Default::default(), Some(cap - 1), None)
-                .is_err()
-        );
-        let mut spec = TableScanSpec::new("t", schema.clone());
-        let size = |spec: &TableScanSpec| {
-            estimate_logical_scan_bytes(&LogicalPlan::TableScan(spec.clone()), &catalog)
-        };
-        let full = size(&spec);
-        spec.projection = Some(vec![1]);
-        let projected = size(&spec);
-        assert!(projected < full);
-        spec.filters = vec![col("k").eq(lit(5i64))];
-        let pruned = size(&spec);
-        assert!(0 < pruned && pruned < projected);
-        spec.projection = Some(vec![0, 1]);
-        assert_eq!(size(&spec), pruned);
-        let cte_ref = LogicalPlan::CteRef {
-            id: 1,
-            schema: spec.projected_schema(),
-        };
-        let dup = LogicalPlan::WithCtes {
-            ctes: vec![goose_ir::CteDef {
-                materialized: false,
-                id: 1,
-                plan: LogicalPlan::TableScan(spec.clone()),
-            }],
-            body: Box::new(LogicalPlan::Union {
-                inputs: vec![cte_ref.clone(), cte_ref],
-                all: true,
-                schema: schema.clone(),
-            }),
-        };
-        assert_eq!(estimate_logical_scan_bytes(&dup, &catalog), pruned);
-        let independent_scopes = LogicalPlan::Union {
-            inputs: vec![dup.clone(), dup],
-            all: true,
-            schema: schema.clone(),
-        };
-        assert_eq!(
-            estimate_logical_scan_bytes(&independent_scopes, &catalog),
-            2 * pruned
-        );
-        assert_eq!(
-            crate::pool::split_count(&independent_scopes, &catalog, 1024),
-            Some(2)
-        );
-        let phys_ref = PhysicalPlan::CteRef {
-            id: 1,
-            schema: spec.projected_schema(),
-            partitioning: None,
-        };
-        assert_eq!(
-            estimate_physical_scan_bytes(
-                &PhysicalPlan::WithCtes {
-                    ctes: vec![goose_exec::planner::PhysicalCteDef {
-                        id: 1,
-                        plan: PhysicalPlan::Scan { spec },
-                    }],
-                    body: Box::new(PhysicalPlan::Union {
-                        inputs: vec![phys_ref.clone(), phys_ref],
-                        schema,
-                    }),
-                },
-                &catalog
-            ),
-            pruned
-        );
     }
 
-    #[test]
-    fn failover_counts_missing_and_previously_evicted_workers() {
-        let state = ClusterState::new(1);
-        let worker = goose_exec::distributed::WorkerNode::start(
-            "127.0.0.1:0",
-            goose_exec::ExecutionConfig::default(),
+    pub fn finish_worker_registration_for_test(
+        &self,
+        worker: &WorkerEntry,
+    ) -> exn::Result<WorkerEntry, ControlError> {
+        self.finish_worker_registration(worker)
+    }
+
+    pub fn invalidate_worker_for_test(&self, worker: &WorkerEntry) -> bool {
+        self.invalidate_worker(worker)
+    }
+
+    pub fn lease_warm_workers_for_test(&self) -> impl Drop + '_ {
+        self.lease_warm_workers()
+    }
+
+    pub fn rpc_auth_for_test(&self) -> Option<goose_exec::distributed::transport::RpcAuthToken> {
+        self.rpc_auth()
+    }
+
+    pub fn evict_unreachable_workers_for_test(&self, addrs: &[String]) -> usize {
+        self.evict_unreachable_workers(addrs)
+    }
+
+    pub fn heartbeat_generation_for_test(
+        &self,
+        worker_id: &str,
+        generation: Option<u64>,
+        active_tasks: usize,
+        cpu_cores: Option<usize>,
+    ) -> exn::Result<WorkerEntry, ControlError> {
+        self.heartbeat_generation(worker_id, generation, active_tasks, cpu_cores)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Test bridge mirroring private heartbeat_with_cache_at"
+    )]
+    pub fn heartbeat_with_cache_at_for_test(
+        &self,
+        worker_id: &str,
+        generation: Option<u64>,
+        active_tasks: usize,
+        cpu_cores: Option<usize>,
+        cache: Option<goose_io::caching::CacheStats>,
+        now: Instant,
+        now_ns: u64,
+    ) -> exn::Result<WorkerEntry, ControlError> {
+        self.heartbeat_with_cache_at(
+            worker_id,
+            generation,
+            active_tasks,
+            cpu_cores,
+            cache,
+            HeartbeatAt { now, now_ns },
         )
-        .unwrap();
-        let healthy = worker.addr();
-        let offline = "127.0.0.1:9000".to_owned();
-        for (name, addr) in [("healthy", &healthy), ("offline", &offline)] {
-            let entry = state
-                .start_worker_registration(name.into(), addr.clone(), None, (1, 1), 1, None)
-                .unwrap();
-            let entry = state.finish_worker_registration(&entry).unwrap();
-            if name == "offline" {
-                assert!(state.invalidate_worker(&entry));
-            }
-        }
-
-        assert_eq!(
-            state.evict_unreachable_workers(std::slice::from_ref(&healthy)),
-            0
-        );
-        assert_eq!(
-            state.evict_unreachable_workers(&[
-                healthy,
-                "127.0.0.1:0".into(),
-                offline.clone(),
-                offline,
-            ]),
-            2
-        );
-        assert_eq!(state.healthy_workers()[0].worker_id, "healthy");
     }
 
-    #[test]
-    fn heartbeats_use_the_same_liveness_rule_as_worker_listing() {
-        let state = ClusterState::new(1);
-        let entry = state
-            .start_worker_registration(
-                "worker".into(),
-                "127.0.0.1:9001".into(),
-                None,
-                (1, 1),
-                1,
-                None,
-            )
-            .unwrap();
-        state.finish_worker_registration(&entry).unwrap();
-        state.drain_worker("worker").unwrap();
-        let expired = Instant::now() + state.stale_timeout() + std::time::Duration::from_secs(1);
-        let expired_ns = monotonic_now_ns() + duration_ns(state.stale_timeout()) + 1_000_000_000;
-        assert!(
-            state
-                .heartbeat_with_cache_at(
-                    "worker",
-                    Some(entry.generation),
-                    0,
-                    None,
-                    None,
-                    HeartbeatAt {
-                        now: expired,
-                        now_ns: expired_ns
-                    }
-                )
-                .is_err()
-        );
+    pub fn drain_worker_generation_for_test(
+        &self,
+        worker_id: &str,
+        generation: Option<u64>,
+    ) -> exn::Result<WorkerEntry, ControlError> {
+        self.drain_worker_generation(worker_id, generation)
     }
 
-    #[test]
-    fn replacement_of_a_draining_instance_fences_delayed_messages() {
-        let state = ClusterState::new(1);
-        // Two adjacent registrations share the same JavaScript Number at this magnitude.
-        state.worker_generation.store(1 << 53, Ordering::Relaxed);
-        let join = |instance_id, generation| {
-            state.start_worker_registration(
-                "reused".into(),
-                "127.0.0.1:9000".into(),
-                None,
-                (4, 4),
-                instance_id,
-                generation,
-            )
-        };
-        let first = state
-            .finish_worker_registration(&join(81, None).unwrap())
-            .unwrap();
-        state
-            .drain_worker_generation("reused", Some(first.generation))
-            .unwrap();
-        assert!(join(81, Some(first.generation)).is_err());
-        let next = state
-            .finish_worker_registration(&join(82, Some(first.generation)).unwrap())
-            .unwrap();
-        assert!(join(81, Some(first.generation)).is_err());
-        assert!(
-            state
-                .heartbeat_generation("reused", Some(first.generation), 1, None)
-                .is_err()
-        );
-        assert!(
-            state
-                .drain_worker_generation("reused", Some(first.generation))
-                .is_err()
-        );
-        assert!(!state.invalidate_worker(&first));
-        assert_eq!(state.healthy_workers()[0].generation, next.generation);
-        let response = serde_json::to_value(state.snapshot("coordinator")).unwrap();
-        let current = &response["workers"][0];
-        assert_eq!(current["generation"], "9007199254740993");
-        let decoded: ClusterSnapshot = serde_json::from_value(response).unwrap();
-        assert_eq!(decoded.workers[0].generation, next.generation);
+    pub fn evict_stale_workers_at_for_test(&self, now_ns: u64) -> usize {
+        self.evict_stale_workers_at(now_ns)
     }
 
-    #[test]
-    fn drain_activity_cannot_replace_a_newer_heartbeat_or_another_instance() {
-        use goose_exec::distributed::cluster::WorkerActivityObserver;
-        let state = ClusterState::new(0);
-        let worker = state
-            .start_worker_registration("w".into(), "addr".into(), None, (2, 2), 7, None)
-            .unwrap();
-        state.finish_worker_registration(&worker).unwrap();
-        let old = Instant::now();
-        let hb_at = old + std::time::Duration::from_secs(1);
-        let after_hb = hb_at + std::time::Duration::from_millis(10);
-        state
-            .heartbeat_with_cache_at(
-                "w",
-                Some(worker.generation),
-                2,
-                None,
-                None,
-                HeartbeatAt {
-                    now: hb_at,
-                    now_ns: monotonic_now_ns() + 1_000_000_000,
-                },
-            )
-            .unwrap();
-        let load = || state.healthy_workers()[0].active_tasks;
-        state.observe("addr", 7, old, 0);
-        state.observe("addr", 8, after_hb, 0);
-        assert_eq!(load(), 2);
-        state.observe("addr", 7, after_hb, 1);
-        assert_eq!(load(), 1);
-        let after_drain = Instant::now() + std::time::Duration::from_secs(2);
-        state.observe("addr", 7, after_drain, 0);
-        assert_eq!(load(), 0);
-    }
-
-    #[test]
-    fn a_worker_must_finish_sync_and_heartbeat_its_current_registration() {
-        let state = ClusterState::new(1);
-        let start = || {
-            state
-                .start_worker_registration(
-                    "w1".into(),
-                    "127.0.0.1:9000".into(),
-                    None,
-                    (4, 4),
-                    1,
-                    state
-                        .registration_snapshot("w1")
-                        .map(|entry| entry.generation),
-                )
-                .unwrap()
-        };
-        let first = start();
-        assert!(state.healthy_workers().is_empty());
-        state
-            .heartbeat_generation("w1", Some(first.generation), 0, None)
-            .unwrap();
-        assert!(state.healthy_workers().is_empty());
-        assert!(
-            state
-                .start_worker_registration(
-                    "w2".into(),
-                    first.rpc_addr.clone(),
-                    None,
-                    (1, 1),
-                    2,
-                    None
-                )
-                .is_err()
-        );
-
-        let first = state.finish_worker_registration(&first).unwrap();
-        assert_eq!(state.healthy_workers().len(), 1);
-        state.invalidate_worker(&first);
-        assert!(
-            state
-                .heartbeat_generation("w1", Some(first.generation), 0, None)
-                .is_err()
-        );
-        assert!(state.healthy_workers().is_empty());
-
-        let second = start();
-        assert_ne!(first.generation, second.generation);
-        assert!(state.finish_worker_registration(&first).is_err());
-        assert!(
-            state
-                .drain_worker_generation("w1", Some(first.generation))
-                .is_err()
-        );
-        assert!(
-            state
-                .heartbeat_generation("w1", Some(first.generation), 0, None)
-                .is_err()
-        );
-        state.finish_worker_registration(&second).unwrap();
-
-        state
-            .drain_worker_generation("w1", Some(second.generation))
-            .unwrap();
-        assert!(
-            state
-                .start_worker_registration(
-                    "w1".into(),
-                    second.rpc_addr.clone(),
-                    None,
-                    (1, 1),
-                    1,
-                    Some(second.generation)
-                )
-                .is_err()
-        );
-        let entry = state
-            .heartbeat_generation("w1", Some(second.generation), 2, None)
-            .unwrap();
-        assert_eq!(entry.state, WorkerLifecycleState::Draining);
-        assert_eq!(entry.active_tasks, 2);
-        assert!(state.healthy_workers().is_empty());
-
-        assert_eq!(
-            state.evict_stale_workers_at(monotonic_now_ns() + 60_000_000_000),
-            1
-        );
-        assert!(
-            state
-                .heartbeat_generation("w1", Some(second.generation), 0, None)
-                .is_err()
-        );
-        assert_eq!(state.list_workers()[0].state, WorkerLifecycleState::Offline);
+    pub fn stale_timeout_for_test(&self) -> std::time::Duration {
+        self.stale_timeout()
     }
 }

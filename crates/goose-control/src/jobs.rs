@@ -12,10 +12,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub mod format;
+#[cfg(not(feature = "test-utils"))]
 pub(crate) mod format;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub mod live;
+#[cfg(not(feature = "test-utils"))]
 pub(crate) mod live;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub mod results;
+#[cfg(not(feature = "test-utils"))]
 mod results;
 mod store;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub mod view;
+#[cfg(not(feature = "test-utils"))]
 pub(crate) mod view;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -2254,44 +2270,85 @@ fn bind_params_mapped<'a>(
     .map_err(ControlError::from_sql)
 }
 
-#[test]
-fn default_input_limit_scales_with_memory_capacity() {
-    for (capacity, limit) in [
-        (Some(64 << 20), 16 << 20),
-        (Some(256 << 20), 32 << 20),
-        (Some(512 << 20), 64 << 20),
-        (Some(2 << 30), DEFAULT_MAX_INPUT_BYTES),
-        (None, DEFAULT_MAX_INPUT_BYTES),
-    ] {
-        let _guard = goose_ir::GlobalContext::isolated()
-            .cgroup_memory_limit_bytes(capacity)
-            .build()
-            .enter();
-        assert_eq!(JobOptions::default().max_input_bytes, limit);
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub const CROCKFORD_FOR_TEST: &[u8; 32] = CROCKFORD;
+
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub const UNATTACHED_FOR_TEST: &str = UNATTACHED;
+
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub const CANCELLED_FOR_TEST: &str = CANCELLED;
+
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+impl AuthState {
+    pub fn may_authenticate_for_test(&self, internal: bool, header: Option<&str>) -> bool {
+        self.may_authenticate(internal, header)
     }
 }
 
-#[cfg(test)]
-mod tests;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+impl JobRecord {
+    pub fn new_for_test(id: String, q: &JobRequest) -> Self {
+        Self::new(id, q)
+    }
+}
 
-#[cfg(test)]
-mod simulated_ids {
-    use goose_ir::GlobalContext;
-    use goose_ir::runtime::SimRuntime;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+impl JobManager {
+    pub fn results_for_test(&self) -> &results::Results {
+        &self.results
+    }
 
-    #[test]
-    fn simulated_job_ids_replay_by_seed_and_sort_by_creation() {
-        let ids = |seed| {
-            let context = GlobalContext::isolated()
-                .simulation(SimRuntime::from_seed(seed))
-                .build();
-            let _entered = context.enter();
-            (0..4).map(|_| super::new_job_id()).collect::<Vec<_>>()
-        };
-        let first = ids(5);
-        assert_eq!(first, ids(5));
-        assert_ne!(first, ids(6));
-        assert!(first.windows(2).all(|pair| pair[0] < pair[1]));
-        assert!(first.iter().all(|id| super::is_valid_job_id(id)));
+    pub fn live_output_for_test(&self, id: &str) -> Option<Arc<live::LiveArrow>> {
+        self.live_output(id)
+    }
+
+    pub fn waiting_for_test(
+        &self,
+        id: &str,
+        need: usize,
+        state: JobState,
+    ) -> exn::Result<(), ControlError> {
+        self.waiting(id, need, state)
+    }
+
+    pub fn stop_timeout_for_test(&self, id: &str) -> exn::Result<JobRecord, ControlError> {
+        self.stop(id, StopReason::Timeout)
+    }
+
+    pub fn session_for_request_for_test(
+        control: &ControlPlane,
+        req: &mut JobRequest,
+    ) -> ControlPlane {
+        Self::session_for_request(control, req)
+    }
+
+    pub fn reserve_for_test<T, F>(
+        self: &Arc<Self>,
+        control: &ControlPlane,
+        req: &JobRequest,
+        prepare: F,
+    ) -> exn::Result<(JobRecord, Option<(impl Drop + use<T, F>, T)>), ControlError>
+    where
+        F: FnOnce(&mut JobRecord) -> exn::Result<T, ControlError>,
+    {
+        self.reserve(control, req, prepare)
+    }
+
+    pub fn run_for_test(
+        &self,
+        control: &ControlPlane,
+        id: &str,
+        req: JobRequest,
+        max_rows: Option<usize>,
+        capture_final_read: bool,
+    ) -> exn::Result<crate::QueryExecutionResponse, ControlError> {
+        self.run(control, id, req, max_rows, capture_final_read)
     }
 }
