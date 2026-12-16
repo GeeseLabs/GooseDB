@@ -474,10 +474,10 @@ fn open_sample_scan(
     query: &str,
 ) -> exn::Result<Arc<dyn TableSource>, goose_io::IoError> {
     use goose_io::IoError;
-    use goose_io::SampleMetadataSource;
-    use goose_io::SampleTableSource;
-    use goose_io::sample::DEFAULT_SAMPLE_SEED;
-    use goose_io::sample::SampleDataset;
+    use goose_sample::DEFAULT_SAMPLE_SEED;
+    use goose_sample::SampleDataset;
+    use goose_sample::SampleMetadataSource;
+    use goose_sample::SampleTableSource;
 
     let mut args = BTreeMap::new();
     if !query.is_empty() {

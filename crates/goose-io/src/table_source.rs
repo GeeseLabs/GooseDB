@@ -433,7 +433,8 @@ pub fn source_format_name(source: &dyn TableSource) -> &'static str {
         }
     } else if source.is::<crate::MemoryTableSource>() {
         "memory"
-    } else if source.is::<crate::SampleTableSource>() || source.is::<crate::SampleMetadataSource>()
+    } else if source.is::<goose_sample::SampleTableSource>()
+        || source.is::<goose_sample::SampleMetadataSource>()
     {
         "sample"
     } else {

@@ -19,12 +19,12 @@
 use std::thread;
 
 use goose_exec::ExecutionConfig;
-use goose_io::sample::lookup_sample_query;
 use goose_ir::GlobalContext;
 use goose_ir::variant::parse_json;
 use goose_optimizer::Optimizer;
 use goose_optimizer::verify::Phase;
 use goose_optimizer::verify::verify_plan;
+use goose_sample::lookup_sample_query;
 use goose_sql::SqlStatement;
 use goose_sql::sql_to_plan;
 

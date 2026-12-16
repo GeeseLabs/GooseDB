@@ -22,12 +22,12 @@ use goose_ir::DataType;
 use goose_ir::days_from_civil;
 use goose_vector::AlignedBuffer;
 use goose_vector::FlatVector;
+use goose_vector::IoError;
 use goose_vector::MutableBuffer;
 use goose_vector::StringViewBuilder;
 use goose_vector::Vector;
 
 use super::random;
-use crate::IoError;
 
 const REGION: u64 = 1;
 const NATION: u64 = 2;

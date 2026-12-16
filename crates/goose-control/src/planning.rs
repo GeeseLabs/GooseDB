@@ -179,7 +179,7 @@ impl SchemaProvider for ControlSchemaProvider<'_> {
         self.session.default_table_format().or_else(|| {
             self.warehouse_location
                 .filter(|loc| {
-                    !goose_io::is_sample_uri(loc) && goose_io::goose_db::is_goose_location(loc)
+                    !goose_sample::is_sample_uri(loc) && goose_io::goose_db::is_goose_location(loc)
                 })
                 .map(|_| SinkFormat::Goose)
         })
@@ -225,7 +225,7 @@ impl SchemaProvider for ControlSchemaProvider<'_> {
         }
         if let Some(loc) = self
             .warehouse_location
-            .filter(|loc| !goose_io::is_sample_uri(loc))
+            .filter(|loc| !goose_sample::is_sample_uri(loc))
         {
             if self.default_table_format() == Some(SinkFormat::Goose) {
                 return Some(loc.to_owned());

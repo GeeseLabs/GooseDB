@@ -509,14 +509,14 @@ impl SchemaProvider for SessionContext {
         dataset: &str,
         query_nr: i32,
     ) -> exn::Result<&'static str, goose_sql::SqlError> {
-        goose_io::sample::lookup_sample_query(dataset, query_nr).map_err(io_to_sql)
+        goose_sample::lookup_sample_query(dataset, query_nr).map_err(io_to_sql)
     }
 
     fn sample_dataset_tables(
         &self,
         dataset: &str,
     ) -> exn::Result<Option<&'static [&'static str]>, goose_sql::SqlError> {
-        goose_io::sample::sample_dataset_tables(dataset)
+        goose_sample::sample_dataset_tables(dataset)
             .map(Some)
             .map_err(io_to_sql)
     }

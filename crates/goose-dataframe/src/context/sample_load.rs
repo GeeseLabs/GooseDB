@@ -17,9 +17,6 @@
 use std::collections::HashMap;
 
 use goose_io::TableSource;
-use goose_io::sample::DEFAULT_SAMPLE_SEED;
-use goose_io::sample::SampleDataset;
-use goose_io::sample::SampleTableSource;
 use goose_ir::ErrorCode;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
@@ -27,6 +24,9 @@ use goose_ir::SinkFormat;
 use goose_ir::SinkSpec;
 use goose_ir::SinkWriteMode;
 use goose_ir::TableScanSpec;
+use goose_sample::DEFAULT_SAMPLE_SEED;
+use goose_sample::SampleDataset;
+use goose_sample::SampleTableSource;
 use goose_sql::SampleLoadSpec;
 use goose_sql::SchemaProvider;
 use goose_sql::SqlStatement;
@@ -98,7 +98,7 @@ impl SessionContext {
         }
         let dataset = SampleDataset::parse(&spec.dataset).map_err(DataFrameError::from_io)?;
         let sf = spec.scale_factor.unwrap_or_else(|| dataset.default_sf());
-        goose_io::sample::validate_scale_factor(sf).map_err(DataFrameError::from_io)?;
+        goose_sample::validate_scale_factor(sf).map_err(DataFrameError::from_io)?;
         let sf = if sf == 0.0 { 0.0 } else { sf };
         let seed = spec.seed.unwrap_or(DEFAULT_SAMPLE_SEED);
         let selected = selected_tables(dataset, spec.tables.as_deref())?;

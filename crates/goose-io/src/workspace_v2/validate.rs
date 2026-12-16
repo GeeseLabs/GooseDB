@@ -334,7 +334,7 @@ impl WorkspaceSpec {
             match catalog {
                 CatalogSpec::Sample { sf, .. } => {
                     if let Some(sf) = sf {
-                        crate::sample::validate_scale_factor(*sf)?;
+                        goose_sample::validate_scale_factor(*sf)?;
                     }
                 }
                 CatalogSpec::Remote { compute } => {

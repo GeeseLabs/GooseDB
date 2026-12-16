@@ -42,6 +42,7 @@ goose-function = { workspace = true }
 goose-io = { workspace = true }
 goose-ir = { workspace = true }
 goose-optimizer = { workspace = true }
+goose-sample = { workspace = true }
 goose-sql = { workspace = true }
 goose-vector = { workspace = true }
 parking_lot = { workspace = true }

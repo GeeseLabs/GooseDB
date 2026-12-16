@@ -20,6 +20,7 @@ use goose_ir::VariantBuilder;
 use goose_vector::AlignedBuffer;
 use goose_vector::BinaryViewBuilder;
 use goose_vector::FlatVector;
+use goose_vector::IoError;
 use goose_vector::MutableBuffer;
 use goose_vector::StringViewBuilder;
 use goose_vector::VariantVectorBuilder;
@@ -27,7 +28,6 @@ use goose_vector::Vector;
 
 use super::SampleDataset;
 use super::random;
-use crate::IoError;
 
 pub(super) const TELEMETRY_TABLES: &[&str] = &["users", "sessions", "events"];
 pub(super) const MARKET_TABLES: &[&str] = &["instruments", "quotes", "trades"];
@@ -531,8 +531,8 @@ mod tests {
     use goose_vector::TableSource;
 
     use super::*;
-    use crate::sample::DEFAULT_SAMPLE_SEED;
-    use crate::sample::SampleTableSource;
+    use crate::DEFAULT_SAMPLE_SEED;
+    use crate::SampleTableSource;
 
     fn morsel_rows(
         source: &dyn TableSource,
@@ -556,9 +556,7 @@ mod tests {
             .flat_map(|morsel| morsel_rows(&source, morsel, 251))
             .collect();
         let encoded = source.encode_stage_source(&[]).unwrap().unwrap();
-        let worker =
-            crate::stage_scan::decode_stage_source(table, source.schema(), &encoded, Vec::new())
-                .unwrap();
+        let worker = crate::decode_stage_source(table, &encoded).unwrap();
         let (splits, _) = worker.plan_morsels(None, &[], 317).unwrap();
         // Read each worker split independently in reverse order and compare with its
         // exact offset in the scan above, using another batch size.

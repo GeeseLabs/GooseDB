@@ -30,6 +30,7 @@ use goose_ir::Schema;
 use goose_ir::sample_bits;
 use goose_vector::CustomMorsel;
 use goose_vector::FlatVector;
+use goose_vector::IoError;
 use goose_vector::IoMorsel;
 use goose_vector::MutableBuffer;
 use goose_vector::QueryDeadline;
@@ -42,10 +43,79 @@ use goose_vector::Vector;
 use serde::Deserialize;
 use serde::Serialize;
 
-use crate::HttpUrlPolicy;
-use crate::IoError;
-use crate::stage_scan::IoStageScanPayload;
-use crate::stage_scan::encode_io_stage_scan;
+/// Wire format version shared with `goose-io`'s stage scan envelope.
+pub const STAGE_SCAN_FORMAT_VERSION: u8 = 1;
+/// Dedicated stage scan kind byte for self-contained `goose-sample` descriptors.
+pub const SAMPLE_STAGE_SCAN_KIND: u8 = 2;
+const STAGE_HEADER_LEN: usize = 3;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+enum SampleStagePayload {
+    Sample(SampleStageScan),
+    SampleMetadata(SampleMetadataStageScan),
+}
+
+fn encode_sample_stage_scan(payload: &SampleStagePayload) -> Result<Vec<u8>, IoError> {
+    let json = serde_json::to_vec(payload).map_err(|e| {
+        exn::Exn::new(IoError::internal(format!(
+            "Failed to serialize sample stage scan descriptor: {e}"
+        )))
+    })?;
+    let json_len = u32::try_from(json.len())
+        .map_err(|_| IoError::overflow("Sample stage scan JSON exceeds 4 GiB wire limit"))?;
+    let mut out = Vec::with_capacity(STAGE_HEADER_LEN + 4 + json.len());
+    out.extend_from_slice(&[STAGE_SCAN_FORMAT_VERSION, SAMPLE_STAGE_SCAN_KIND, 0]);
+    out.extend_from_slice(&json_len.to_le_bytes());
+    out.extend_from_slice(&json);
+    Ok(out)
+}
+
+/// Decodes a sample stage scan body (the bytes after the 3-byte stage scan header).
+pub fn decode_stage_source_body(name: &str, body: &[u8]) -> Result<Arc<dyn TableSource>, IoError> {
+    let Some((len_bytes, rest)) = body.split_first_chunk::<4>() else {
+        exn::bail!(IoError::data_corruption(
+            "Truncated sample stage scan payload"
+        ));
+    };
+    let json_len = u32::from_le_bytes(*len_bytes) as usize;
+    if json_len != rest.len() {
+        exn::bail!(IoError::data_corruption(
+            "Invalid sample stage scan payload length"
+        ));
+    }
+    let payload: SampleStagePayload = serde_json::from_slice(rest).map_err(|e| {
+        exn::Exn::new(IoError::data_corruption(format!(
+            "Invalid sample stage scan JSON payload: {e}"
+        )))
+    })?;
+    match payload {
+        SampleStagePayload::Sample(scan) => {
+            Ok(Arc::new(SampleTableSource::from_stage(name, scan)?))
+        }
+        SampleStagePayload::SampleMetadata(scan) => {
+            Ok(Arc::new(SampleMetadataSource::from_stage(name, scan)))
+        }
+    }
+}
+
+/// Decodes a full sample stage scan payload including its 3-byte stage scan header.
+pub fn decode_stage_source(name: &str, payload: &[u8]) -> Result<Arc<dyn TableSource>, IoError> {
+    let Some((&[version, kind, _policy], body)) = payload.split_first_chunk::<STAGE_HEADER_LEN>()
+    else {
+        exn::bail!(IoError::data_corruption(
+            "Truncated sample stage scan header"
+        ));
+    };
+    if version != STAGE_SCAN_FORMAT_VERSION {
+        exn::bail!(IoError::data_corruption(format!(
+            "Unsupported stage scan format version {version}"
+        )));
+    }
+    if kind != SAMPLE_STAGE_SCAN_KIND {
+        exn::bail!(IoError::data_corruption("Invalid sample stage scan kind"));
+    }
+    decode_stage_source_body(name, body)
+}
 
 pub const DEFAULT_SAMPLE_SEED: u64 = 0x5450_4348_3230_3236;
 pub const MAX_SAMPLE_SCALE_FACTOR: f64 = 1_000.0;
@@ -194,7 +264,7 @@ impl SampleMountSpec {
         Self::from_mount_options(location, [])
     }
 
-    pub(crate) fn from_mount_options<'a>(
+    pub fn from_mount_options<'a>(
         source: &'a str,
         options: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> Result<Self, IoError> {
@@ -682,11 +752,9 @@ macro_rules! sample_source {
             }
 
             fn encode_stage_source(&self, _filters: &[Expr]) -> Result<Option<Vec<u8>>, IoError> {
-                Ok(Some(encode_io_stage_scan(
-                    &IoStageScanPayload::$wire(self.scan.to_owned()),
-                    &[],
-                    HttpUrlPolicy::BlockMetadataAndLinkLocal,
-                )?))
+                Ok(Some(encode_sample_stage_scan(&SampleStagePayload::$wire(
+                    self.scan.to_owned(),
+                ))?))
             }
 
             fn plan_morsels(
@@ -837,10 +905,9 @@ mod tests {
             );
         }
         let payload = source.encode_stage_source(&[]).unwrap().unwrap();
-        assert_eq!(payload[0], 1);
-        let worker =
-            crate::stage_scan::decode_stage_source("orders", source.schema(), &payload, Vec::new())
-                .unwrap();
+        assert_eq!(payload[0], STAGE_SCAN_FORMAT_VERSION);
+        assert_eq!(payload[1], SAMPLE_STAGE_SCAN_KIND);
+        let worker = decode_stage_source("orders", &payload).unwrap();
         let (on_worker, _) = worker.plan_morsels(Some(&[0]), &[], 14).unwrap();
         let expected = source.read_morsel(&morsels[2], 7).unwrap();
         let mut actual = Vec::new();
@@ -857,7 +924,7 @@ mod tests {
                 .map(|i| expected[0].columns[0].get_scalar(i))
                 .collect::<Vec<_>>()
         );
-        assert_eq!(crate::source_format_name(worker.as_ref()), "sample");
+        assert!(worker.as_any().is::<SampleTableSource>());
     }
 
     fn metadata_rows(source: &SampleMetadataSource) -> Vec<Vec<goose_ir::ScalarValue>> {
@@ -919,13 +986,7 @@ mod tests {
     fn metadata_preserves_order_and_projection_on_workers() {
         let source = SampleMetadataSource::queries("queries", None);
         let descriptor = source.encode_stage_source(&[]).unwrap().unwrap();
-        let worker = crate::stage_scan::decode_stage_source(
-            source.name(),
-            source.schema(),
-            &descriptor,
-            Vec::new(),
-        )
-        .unwrap();
+        let worker = decode_stage_source(source.name(), &descriptor).unwrap();
         assert_eq!(
             worker
                 .estimated_row_count()

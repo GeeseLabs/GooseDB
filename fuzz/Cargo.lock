@@ -1166,6 +1166,7 @@ dependencies = [
  "goose-io",
  "goose-ir",
  "goose-optimizer",
+ "goose-sample",
  "goose-sql",
  "goose-vector",
  "libc",
@@ -1186,6 +1187,7 @@ dependencies = [
  "goose-io",
  "goose-ir",
  "goose-optimizer",
+ "goose-sample",
  "goose-sql",
  "goose-vector",
  "parking_lot 0.13.0",
@@ -1285,6 +1287,7 @@ dependencies = [
  "goose-iceberg-spec",
  "goose-ir",
  "goose-parquet",
+ "goose-sample",
  "goose-vector",
  "http",
  "icu_normalizer",
@@ -1351,6 +1354,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "goose-sample"
+version = "0.1.0"
+dependencies = [
+ "exn",
+ "goose-ir",
+ "goose-vector",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "goose-sql"
 version = "0.1.0"
 dependencies = [
@@ -1372,6 +1386,7 @@ dependencies = [
  "goose-function",
  "goose-io",
  "goose-ir",
+ "goose-sample",
  "goose-sql",
  "goose-vector",
  "stacksafe",
