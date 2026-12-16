@@ -19,6 +19,22 @@ mod binary_variant;
 mod legacy;
 mod nested_projection;
 
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub mod test_utils {
+    pub use super::binary_variant::Dictionary;
+    pub use super::binary_variant::decode_value;
+    pub use super::nested_projection::StructFilter;
+    pub use super::nested_projection::StructFilters;
+    pub use super::nested_projection::project_leaves;
+    pub use super::nested_projection::static_filters;
+    use super::*;
+
+    pub fn arrow_map_key_to_string(keys: &dyn Array, row: usize) -> exn::Result<String, IoError> {
+        super::arrow_map_key_to_string(keys, row, None)
+    }
+}
+
 use std::sync::Arc;
 use std::sync::OnceLock;
 
@@ -1503,24 +1519,4 @@ fn encode_serde_json(
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn numeric_map_keys_preserve_their_display_value() {
-        let decimal = arrow_array::Decimal128Array::from(vec![12345])
-            .with_precision_and_scale(6, 2)
-            .unwrap();
-        for (array, expected) in [
-            (&decimal as &dyn Array, "123.45"),
-            (&arrow_array::Date32Array::from(vec![0]), "1970-01-01"),
-            (&arrow_array::StringViewArray::from(vec!["abc"]), "abc"),
-            (&arrow_array::UInt16Array::from(vec![65535]), "65535"),
-            (&arrow_array::Float64Array::from(vec![-1.5]), "-1.5"),
-        ] {
-            assert_eq!(arrow_map_key_to_string(array, 0, None).unwrap(), expected);
-        }
-    }
 }

@@ -19,6 +19,10 @@ use bytes::Bytes;
 use goose_ir::ScalarValue;
 use goose_ir::col;
 use goose_ir::lit;
+use goose_parquet::ParquetReadOptions;
+use goose_parquet::ParquetReader;
+use goose_parquet::decoder::test_utils::thrift_scan::FastPageScanner;
+use goose_parquet::decoder::test_utils::thrift_scan::RawPageKind;
 use parquet::basic::Encoding;
 use parquet::column::page::CompressedPage;
 use parquet::column::page::Page;
@@ -33,11 +37,6 @@ use parquet::file::writer::SerializedPageWriter;
 use parquet::file::writer::TrackedWrite;
 use parquet::schema::parser::parse_message_type;
 use parquet::schema::types::SchemaDescriptor;
-
-use super::thrift_scan::FastPageScanner;
-use super::thrift_scan::RawPageKind;
-use crate::ParquetReadOptions;
-use crate::ParquetReader;
 
 const ROWS: [[i64; 2]; 5] = [[1, 10], [7, 20], [7, 30], [2, 40], [7, 50]];
 

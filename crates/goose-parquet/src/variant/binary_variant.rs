@@ -192,13 +192,13 @@ fn text(bytes: &[u8]) -> Result<&str, IoError> {
     std::str::from_utf8(bytes).map_err(|_| invalid())
 }
 
-struct Dictionary<'a> {
+pub struct Dictionary<'a> {
     widths: usize,
     offsets: &'a [u8],
     strings: &'a [u8],
 }
 impl<'a> Dictionary<'a> {
-    fn read(mut bytes: &'a [u8]) -> Result<Self, IoError> {
+    pub fn read(mut bytes: &'a [u8]) -> Result<Self, IoError> {
         let [header] = word(&mut bytes)?;
         if header & 15 != 1 {
             return Err(invalid());
@@ -224,7 +224,7 @@ impl<'a> Dictionary<'a> {
             strings: bytes,
         })
     }
-    fn key(&self, id: usize) -> Result<&str, IoError> {
+    pub fn key(&self, id: usize) -> Result<&str, IoError> {
         let pos = id.checked_mul(self.widths).ok_or_else(invalid)?;
         let pair = self
             .offsets
@@ -248,7 +248,7 @@ fn offsets<'a>(bytes: &mut &'a [u8], n: usize, width: usize) -> Result<&'a [u8],
     )
 }
 
-fn decode_value(
+pub fn decode_value(
     mut bytes: &[u8],
     keys: &Dictionary<'_>,
     out: &mut VariantBuilder,
@@ -377,30 +377,4 @@ fn primitive(kind: u8, bytes: &mut &[u8], out: &mut VariantBuilder) -> exn::Resu
         _ => return Err(invalid().into()),
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn arrays_validate_offsets_and_preserve_json_null() {
-        let keys = Dictionary::read(&[1, 0]).unwrap();
-        assert!(Dictionary::read(&[1, 0, 0]).unwrap().key(0).is_err());
-        let mut builder = VariantBuilder::new();
-        decode_value(&[3, 3, 0, 1, 2, 4, 0, 4, 5, b'x'], &keys, &mut builder, 0).unwrap();
-        assert_eq!(
-            builder.finish().unwrap().to_json_string(),
-            r#"[null,true,"x"]"#
-        );
-        for bad in [
-            &[3, 2, 0, 4, 2, 0, 0][..],
-            &[2, 1, 9, 0, 1, 0],
-            &[3, 2, 0, 0, 0],
-            &[20, 1],
-            &[5, 0xff],
-        ] {
-            assert!(decode_value(bad, &keys, &mut VariantBuilder::new(), 0).is_err());
-        }
-    }
 }

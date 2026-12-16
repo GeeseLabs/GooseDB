@@ -463,6 +463,3 @@ impl<R: ChunkRangeReader + Length + Send + Sync + 'static> FlatGroup<'_, R> {
         .map_err(IoError::from_vector)
     }
 }
-
-#[cfg(test)]
-mod tests;

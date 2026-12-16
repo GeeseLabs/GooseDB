@@ -1670,6 +1670,7 @@ dependencies = [
  "exn",
  "goose-function",
  "goose-ir",
+ "goose-parquet",
  "goose-vector",
  "parking_lot 0.13.0",
  "parquet",

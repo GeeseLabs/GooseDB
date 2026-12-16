@@ -17,8 +17,8 @@ use super::*;
 
 /// Fused dense RLE/Bit-Packing unpack + raw fixed-width dictionary gather (`valid_bm.is_none()`,
 /// `active_rows.is_none()`), writing directly into `sink` without touching `rle_buf`.
-#[cfg(test)]
-pub(super) fn gather_rle_raw_dict_dense<T: FixedLe>(
+#[cfg(feature = "test-utils")]
+pub fn gather_rle_raw_dict_dense<T: FixedLe>(
     data: &[u8],
     bit_width: u8,
     total_rows: usize,
@@ -69,7 +69,7 @@ macro_rules! dispatch_sink {
 /// Helper to push a slice of active rows from raw fixed-width PLAIN or raw fixed-width
 /// RLE_DICTIONARY directly into a `TypedSink`.
 /// Batched writer into `MutableBuffer<i128>` for single-pass integer-backed DECIMAL gather.
-struct DecimalSink {
+pub struct DecimalSink {
     out: MutableBuffer<i128>,
     stage: [i128; 64],
     stage_len: usize,
@@ -78,7 +78,7 @@ struct DecimalSink {
 }
 
 impl DecimalSink {
-    fn with_capacity(cap: usize, precision: u8, scale: i8) -> Self {
+    pub fn with_capacity(cap: usize, precision: u8, scale: i8) -> Self {
         Self {
             out: MutableBuffer::with_capacity(cap),
             stage: [0; 64],
@@ -107,11 +107,15 @@ impl DecimalSink {
         self.out.extend_from_slice(slice);
     }
 
-    fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.out.len() + self.stage_len
     }
 
-    fn finish(mut self) -> Vector {
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn finish(mut self) -> Vector {
         if self.stage_len > 0 {
             self.out.extend_from_slice(&self.stage[..self.stage_len]);
             self.stage_len = 0;
@@ -127,7 +131,7 @@ impl DecimalSink {
 
 fn flush_decimal_sink(sink: &mut Option<DecimalSink>, plain_pieces: &mut Vec<Vector>) {
     if let Some(s) = sink.take()
-        && s.len() > 0
+        && !s.is_empty()
     {
         plain_pieces.push(s.finish());
     }
@@ -357,7 +361,7 @@ fn gather_rle_raw_dict_page_generic<S: RawDictSink>(
     clippy::too_many_arguments,
     reason = "Fused decimal dictionary gather shares page bounds and scratch buffers"
 )]
-fn gather_rle_raw_decimal_page(
+pub fn gather_rle_raw_decimal_page(
     raw_dict_buf: &[u8],
     is_i64: bool,
     precision: u8,
@@ -1130,7 +1134,7 @@ fn gather_payload_column_from_chunk(
                                 );
                             }
 
-                            if seg_sink.len() > 0 {
+                            if !seg_sink.is_empty() {
                                 emitted_so_far += seg_sink.len();
                                 plain_pieces.push(seg_sink.finish(None, dt));
                             }
@@ -1224,7 +1228,7 @@ fn gather_payload_column_from_chunk(
                                 &mut scratch.rle_buf,
                                 &mut seg_sink,
                             )?;
-                            if seg_sink.len() > 0 {
+                            if !seg_sink.is_empty() {
                                 emitted_so_far += seg_sink.len();
                                 plain_pieces.push(seg_sink.finish());
                             }
@@ -1509,198 +1513,4 @@ fn gather_payload_column_from_chunk(
     }
 
     Ok(Some(concat_pieces(plain_pieces, dt)?))
-}
-
-#[cfg(test)]
-mod raw_decimal_tests {
-    use super::*;
-
-    fn encode_rle_bitpacked(ids: &[u32], bw: u8) -> Vec<u8> {
-        let mut out = Vec::new();
-        let groups = ids.len().div_ceil(8);
-        let mut header = ((groups as u32) << 1) | 1;
-        loop {
-            let mut byte = (header & 0x7F) as u8;
-            header >>= 7;
-            if header != 0 {
-                byte |= 0x80;
-            }
-            out.push(byte);
-            if header == 0 {
-                break;
-            }
-        }
-        let mut bit_buf = 0u64;
-        let mut bits = 0u32;
-        for g in 0..groups {
-            for j in 0..8 {
-                let v = ids.get(g * 8 + j).copied().unwrap_or(0);
-                bit_buf |= u64::from(v) << bits;
-                bits += u32::from(bw);
-                while bits >= 8 {
-                    out.push(bit_buf as u8);
-                    bit_buf >>= 8;
-                    bits -= 8;
-                }
-            }
-        }
-        if bits > 0 {
-            out.push(bit_buf as u8);
-        }
-        out
-    }
-
-    #[test]
-    fn gather_rle_raw_decimal_page_dense_sparse_full_and_precision_bounds() {
-        // i64 dict with 4 entries; entry 3 overflows DECIMAL(5, 2) (limit 100_000).
-        let dict_vals: [i64; 4] = [-99_999, 0, 42_500, 100_000];
-        let raw_i64: Vec<u8> = dict_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let count = 100usize;
-        let ids: Vec<u32> = (0..count)
-            .map(|i| if i == 50 { 3 } else { (i % 3) as u32 })
-            .collect();
-        let rle = encode_rle_bitpacked(&ids, 2);
-        let mut rle_buf = Vec::new();
-
-        // 1. Dense selection excluding overflowing row 50 must succeed and match exact i128 values.
-        let dense_rows: Vec<u32> = (0..count).filter(|&i| i != 50).map(|i| i as u32).collect();
-        let mut sink = DecimalSink::with_capacity(dense_rows.len(), 5, 2);
-        gather_rle_raw_decimal_page(
-            &raw_i64,
-            true,
-            5,
-            2,
-            &rle,
-            2,
-            count,
-            0,
-            0,
-            0,
-            count,
-            Some(&dense_rows),
-            &mut rle_buf,
-            &mut sink,
-        )
-        .unwrap();
-        let vec = sink.finish();
-        assert_eq!(vec.len(), dense_rows.len());
-        for (pos, &row) in dense_rows.iter().enumerate() {
-            assert_eq!(
-                vec.get_scalar(pos),
-                ScalarValue::Decimal128(i128::from(dict_vals[ids[row as usize] as usize]), 5, 2)
-            );
-        }
-
-        // 2. Sparse selection (< 25%) excluding row 50 succeeds; including row 50 errors.
-        let sparse_ok = vec![0u32, 7, 22, 99];
-        let mut sink_ok = DecimalSink::with_capacity(sparse_ok.len(), 5, 2);
-        gather_rle_raw_decimal_page(
-            &raw_i64,
-            true,
-            5,
-            2,
-            &rle,
-            2,
-            count,
-            0,
-            0,
-            0,
-            count,
-            Some(&sparse_ok),
-            &mut rle_buf,
-            &mut sink_ok,
-        )
-        .unwrap();
-        let v_ok = sink_ok.finish();
-        for (pos, &row) in sparse_ok.iter().enumerate() {
-            assert_eq!(
-                v_ok.get_scalar(pos),
-                ScalarValue::Decimal128(i128::from(dict_vals[ids[row as usize] as usize]), 5, 2)
-            );
-        }
-
-        let sparse_bad = vec![0u32, 50, 99];
-        let mut sink_bad = DecimalSink::with_capacity(sparse_bad.len(), 5, 2);
-        assert!(
-            gather_rle_raw_decimal_page(
-                &raw_i64,
-                true,
-                5,
-                2,
-                &rle,
-                2,
-                count,
-                0,
-                0,
-                0,
-                count,
-                Some(&sparse_bad),
-                &mut rle_buf,
-                &mut sink_bad,
-            )
-            .is_err()
-        );
-
-        // 3. Safe precision (precision >= 19 for i64, >= 10 for i32) accepts full physical range.
-        let extreme_i64 = [i64::MIN, 0, i64::MAX];
-        let raw_ext: Vec<u8> = extreme_i64.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let rle_ext = encode_rle_bitpacked(&[0, 1, 2], 2);
-        let mut sink_ext = DecimalSink::with_capacity(3, 19, 0);
-        gather_rle_raw_decimal_page(
-            &raw_ext,
-            true,
-            19,
-            0,
-            &rle_ext,
-            2,
-            3,
-            0,
-            0,
-            0,
-            3,
-            None,
-            &mut rle_buf,
-            &mut sink_ext,
-        )
-        .unwrap();
-        let v_ext = sink_ext.finish();
-        for (i, &v) in extreme_i64.iter().enumerate() {
-            assert_eq!(
-                v_ext.get_scalar(i),
-                ScalarValue::Decimal128(i128::from(v), 19, 0)
-            );
-        }
-
-        // 4. i32-backed decimal with medium selection (~50%) and precision check.
-        let i32_vals: [i32; 3] = [-999, 0, 999];
-        let raw_i32: Vec<u8> = i32_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let i32_ids: Vec<u32> = (0..64).map(|i| (i % 3) as u32).collect();
-        let rle_i32 = encode_rle_bitpacked(&i32_ids, 2);
-        let med_rows: Vec<u32> = (0..64).step_by(2).map(|i| i as u32).collect();
-        let mut sink_i32 = DecimalSink::with_capacity(med_rows.len(), 3, 1);
-        gather_rle_raw_decimal_page(
-            &raw_i32,
-            false,
-            3,
-            1,
-            &rle_i32,
-            2,
-            64,
-            0,
-            0,
-            0,
-            64,
-            Some(&med_rows),
-            &mut rle_buf,
-            &mut sink_i32,
-        )
-        .unwrap();
-        let v_i32 = sink_i32.finish();
-        for (pos, &row) in med_rows.iter().enumerate() {
-            assert_eq!(
-                v_i32.get_scalar(pos),
-                ScalarValue::Decimal128(i128::from(i32_vals[i32_ids[row as usize] as usize]), 3, 1)
-            );
-        }
-    }
 }

@@ -14,7 +14,7 @@
 
 use super::*;
 
-pub(super) trait FixedLe: Copy + Default + Send + Sync + 'static {
+pub trait FixedLe: Copy + Default + Send + Sync + 'static {
     const SIZE: usize;
 
     fn from_le_slice(bytes: &[u8]) -> Self;
@@ -104,15 +104,15 @@ impl FixedLe for f64 {
 /// Batched writer into `MutableBuffer<T>` using a 64-element stack staging array so
 /// `MutableBuffer::extend_from_slice` is called once per 64 elements instead of `reserve(1)` per
 /// element.
-pub(super) struct BufferedSink<T: FixedLe> {
+pub struct BufferedSink<T: FixedLe> {
     out: MutableBuffer<T>,
     stage: [T; 64],
     stage_len: usize,
-    pub(super) discard: bool,
+    pub discard: bool,
 }
 
 impl<T: FixedLe> BufferedSink<T> {
-    pub(super) fn with_capacity(cap: usize) -> Self {
+    pub fn with_capacity(cap: usize) -> Self {
         Self {
             out: MutableBuffer::with_capacity(cap.min(65_536)),
             stage: [T::default(); 64],
@@ -166,11 +166,15 @@ impl<T: FixedLe> BufferedSink<T> {
         T::extend_le(&mut self.out, &raw[..count * T::SIZE]);
     }
 
-    pub(super) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.out.len() + self.stage_len
     }
 
-    pub(super) fn finish(mut self, nulls: Option<Bitmap>, dt: &DataType) -> Vector {
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn finish(mut self, nulls: Option<Bitmap>, dt: &DataType) -> Vector {
         if self.stage_len > 0 {
             self.out.extend_from_slice(&self.stage[..self.stage_len]);
             self.stage_len = 0;
@@ -179,7 +183,7 @@ impl<T: FixedLe> BufferedSink<T> {
     }
 }
 
-pub(super) enum TypedSink {
+pub enum TypedSink {
     I32(BufferedSink<i32>),
     I64(BufferedSink<i64>),
     F32(BufferedSink<f32>),
@@ -199,11 +203,7 @@ impl TypedSink {
         }
     }
 
-    pub(super) fn with_capacity_or_discard(
-        dt: &DataType,
-        cap: usize,
-        keep_values: bool,
-    ) -> Option<Self> {
+    pub fn with_capacity_or_discard(dt: &DataType, cap: usize, keep_values: bool) -> Option<Self> {
         if keep_values {
             Self::with_capacity(dt, cap)
         } else {
@@ -219,12 +219,21 @@ impl TypedSink {
         }
     }
 
-    pub(super) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         match self {
             Self::I32(s) => s.len(),
             Self::I64(s) => s.len(),
             Self::F32(s) => s.len(),
             Self::F64(s) => s.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::I32(s) => s.is_empty(),
+            Self::I64(s) => s.is_empty(),
+            Self::F32(s) => s.is_empty(),
+            Self::F64(s) => s.is_empty(),
         }
     }
 
@@ -253,7 +262,7 @@ impl TypedSink {
         }
     }
 
-    pub(super) fn finish(self, nulls: Option<Bitmap>, dt: &DataType) -> Vector {
+    pub fn finish(self, nulls: Option<Bitmap>, dt: &DataType) -> Vector {
         match self {
             Self::I32(s) => s.finish(nulls, dt),
             Self::I64(s) => s.finish(nulls, dt),

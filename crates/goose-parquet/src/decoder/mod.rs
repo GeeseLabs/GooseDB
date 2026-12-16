@@ -23,8 +23,106 @@ mod gather;
 mod page_cursor;
 mod sink;
 pub(crate) mod thrift_scan;
-#[cfg(test)]
-mod zero_value_pages;
+
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub mod test_utils {
+    pub const MAX_NATIVE_PAGE_BYTES: usize = super::MAX_NATIVE_PAGE_BYTES;
+
+    pub mod compiled_pred {
+        pub use super::super::compiled_pred::CompiledFloat;
+        pub use super::super::compiled_pred::CompiledI32;
+        pub use super::super::compiled_pred::CompiledI64;
+        pub use super::super::compiled_pred::CompiledInt;
+        pub use super::super::compiled_pred::CompiledIntKey;
+        pub use super::super::compiled_pred::CompiledPreds;
+        pub use super::super::compiled_pred::FloatAtom;
+        pub use super::super::compiled_pred::IntAtom;
+        pub use super::super::compiled_pred::dict_word_is_set;
+        pub use super::super::compiled_pred::eval_compiled_on_raw_dict;
+    }
+
+    pub mod decimal {
+        pub use super::super::decimal::Coefficient;
+        pub use super::super::decimal::decode;
+        pub use super::super::decimal::dense_integer;
+        pub use super::super::decimal::gather_nullable_integer;
+        pub use super::super::decimal::gather_selected_integer;
+        pub use super::super::decimal::project_coefficients;
+        pub use super::super::decimal::widen_cached;
+    }
+
+    pub mod dictionary_bytes {
+        pub use super::super::dictionary_bytes::eval_plain_bytes;
+        pub use super::super::dictionary_bytes::payload_offsets;
+    }
+
+    pub mod filter {
+        pub use super::super::filter::filter_plain_page_in_place;
+        pub use super::super::filter::filter_rle_active_with;
+        pub use super::super::filter::filter_rle_all_pass;
+        pub use super::super::filter::filter_rle_dict_dense;
+        pub use super::super::filter::filter_rle_nullable_with;
+        pub use super::super::filter::restore_packed_positions;
+    }
+
+    pub mod gather {
+        pub use super::super::gather::DecimalSink;
+        pub use super::super::gather::gather_rle_raw_decimal_page;
+        pub use super::super::gather::gather_rle_raw_dict_dense;
+    }
+
+    pub mod page_cursor {
+        pub use super::super::page_cursor::ChunkPageCursor;
+        pub use super::super::page_cursor::DataPageWindow;
+        pub use super::super::page_cursor::DictBytes;
+        pub use super::super::page_cursor::DictMode;
+        pub use super::super::page_cursor::DictionaryValues;
+        pub use super::super::page_cursor::PageStep;
+        pub use super::super::page_cursor::PendingDict;
+        pub use super::super::page_cursor::decode_plain_or_rle_page;
+    }
+
+    pub mod rle_bitpack {
+        pub use super::super::rle_bitpack::IdBlock;
+        pub use super::super::rle_bitpack::ParsedDataPage;
+        pub use super::super::rle_bitpack::append_dense_dict_ids;
+        pub use super::super::rle_bitpack::attach_nulls_if_any;
+        pub use super::super::rle_bitpack::check_dict_id;
+        pub use super::super::rle_bitpack::decode_def_levels_1;
+        pub use super::super::rle_bitpack::decode_dict_ids;
+        pub use super::super::rle_bitpack::decode_plain_values;
+        pub use super::super::rle_bitpack::decode_rle_bool_values;
+        pub use super::super::rle_bitpack::decode_rle_hybrid_u32;
+        pub use super::super::rle_bitpack::dense_text_page;
+        pub use super::super::rle_bitpack::expand_plain_with_nulls;
+        pub use super::super::rle_bitpack::gather_plain_utf8;
+        pub use super::super::rle_bitpack::unpack8_const;
+        pub use super::super::rle_bitpack::unpack32_full;
+        pub use super::super::rle_bitpack::visit_dict_range;
+        pub use super::super::rle_bitpack::visit_rle_sparse;
+    }
+
+    pub mod sink {
+        pub use super::super::sink::BufferedSink;
+        pub use super::super::sink::FixedLe;
+        pub use super::super::sink::TypedSink;
+    }
+
+    pub mod thrift_scan {
+        pub use super::super::thrift_scan::FastPageError;
+        pub use super::super::thrift_scan::FastPageScanner;
+        pub use super::super::thrift_scan::RawPage;
+        pub use super::super::thrift_scan::RawPageKind;
+        pub use super::super::thrift_scan::decompress_raw_page;
+        pub use super::super::thrift_scan::parse_raw_data_page;
+        pub use super::super::thrift_scan::read_snappy_len;
+        pub use super::super::thrift_scan::read_thrift_field_header;
+        pub use super::super::thrift_scan::read_thrift_i32;
+        pub use super::super::thrift_scan::skip_thrift_value;
+        pub use super::super::thrift_scan::snappy_decompress_into;
+    }
+}
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -45,12 +143,8 @@ use compiled_pred::rf_bitset_i64;
 pub use filter::dictionary_may_match;
 pub use filter::filter_column_morsel;
 pub use filter::filter_column_morsel_with_loader;
-#[cfg(test)]
-use filter::filter_rle_dict_dense;
 pub use gather::gather_payload_column;
 pub use gather::gather_payload_column_with_loader;
-#[cfg(test)]
-use gather::gather_rle_raw_dict_dense;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
@@ -109,16 +203,6 @@ use thrift_scan::FastPageScanner;
 use thrift_scan::RawPageKind;
 use thrift_scan::decompress_raw_page;
 use thrift_scan::parse_raw_data_page;
-#[cfg(test)]
-use thrift_scan::read_snappy_len;
-#[cfg(test)]
-use thrift_scan::read_thrift_field_header;
-#[cfg(test)]
-use thrift_scan::read_thrift_i32;
-#[cfg(test)]
-use thrift_scan::skip_thrift_value;
-#[cfg(test)]
-use thrift_scan::snappy_decompress_into;
 
 use crate::ChunkRangeReader;
 use crate::ColumnChunkSlice;

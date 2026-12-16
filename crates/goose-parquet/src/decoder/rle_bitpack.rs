@@ -108,7 +108,7 @@ fn load_word(src: &[u8]) -> u64 {
 /// Unpacks 8 `BW`-bit values from `src` (which MUST have `src.len() >= BW`).
 /// Uses wide register loads (`u64`/`u128`) and compile-time constant shifts.
 #[inline(always)]
-fn unpack8_const<const BW: usize>(src: &[u8]) -> [u32; 8] {
+pub fn unpack8_const<const BW: usize>(src: &[u8]) -> [u32; 8] {
     let mask = u32::MAX >> (32 - BW);
     if matches!(BW, 8 | 16 | 32) {
         let bytes = src.first_chunk::<BW>().unwrap();
@@ -188,7 +188,7 @@ macro_rules! dispatch_bw {
 /// Uses single wide register loads for common narrow widths (`1, 2, 4, 6, 8`) to avoid
 /// per-8-row `load_word` bounds checks on hot dictionary pages.
 #[inline(always)]
-fn unpack32_full<const BW: usize>(src: &[u8]) -> [u32; 32] {
+pub fn unpack32_full<const BW: usize>(src: &[u8]) -> [u32; 32] {
     match BW {
         1 => {
             let w = u32::from_le_bytes([src[0], src[1], src[2], src[3]]);
@@ -400,7 +400,7 @@ fn visit_hybrid_runs(
     Ok(())
 }
 
-pub(super) enum IdBlock<'a> {
+pub enum IdBlock<'a> {
     Repeated(u32, usize),
     Values(&'a [u32]),
 }
@@ -452,7 +452,7 @@ fn visit_ids_range<const CHECK: bool>(
 
 /// Visits dictionary IDs in `local_start..local_end.min(total_rows)`, validating
 /// `id < dict_len` before emitting whenever `bit_width` can encode out-of-range IDs.
-pub(super) fn visit_dict_range(
+pub fn visit_dict_range(
     data: &[u8],
     width: u8,
     total_rows: usize,
@@ -653,7 +653,7 @@ fn append_dense_packed_run<const BW: usize, const CHECK: bool>(
     clippy::too_many_arguments,
     reason = "Page decoding uses morsel-relative selections and row-group-relative page bounds"
 )]
-pub(super) fn append_dense_dict_ids(
+pub fn append_dense_dict_ids(
     data: &[u8],
     bit_width: u8,
     count: usize,
@@ -713,7 +713,7 @@ fn err_dict_id_oob(id: u32, dict_len: usize) -> exn::Exn<IoError> {
 }
 
 #[inline(always)]
-pub(super) fn check_dict_id(id: u32, dict_len: usize) -> exn::Result<usize, IoError> {
+pub fn check_dict_id(id: u32, dict_len: usize) -> exn::Result<usize, IoError> {
     let index = id as usize;
     if index < dict_len {
         Ok(index)
@@ -722,7 +722,7 @@ pub(super) fn check_dict_id(id: u32, dict_len: usize) -> exn::Result<usize, IoEr
     }
 }
 
-pub(super) fn decode_dict_ids(
+pub fn decode_dict_ids(
     data: &[u8],
     bit_width: u8,
     count: usize,
@@ -742,7 +742,7 @@ pub(super) fn decode_dict_ids(
     clippy::too_many_arguments,
     reason = "The decoder passes page bounds and output buffers without allocating a context"
 )]
-pub(super) fn visit_rle_sparse(
+pub fn visit_rle_sparse(
     data: &[u8],
     bit_width: u8,
     total_rows: usize,
@@ -1065,7 +1065,7 @@ fn decode_rle_bitpack_1_bitmap(data: &[u8], count: usize) -> exn::Result<(usize,
 }
 
 /// Fast Parquet 1-bit definition level decoder (`max_def == 1`).
-pub(super) fn decode_def_levels_1(
+pub fn decode_def_levels_1(
     data: &[u8],
     count: usize,
     _scratch: &mut Vec<u32>,
@@ -1103,7 +1103,7 @@ pub(super) fn decode_def_levels_1(
     Ok((non_null, Some(bitmap)))
 }
 
-pub(super) fn decode_rle_bool_values(
+pub fn decode_rle_bool_values(
     buf: &[u8],
     count: usize,
     _scratch: &mut Vec<u32>,
@@ -1135,7 +1135,7 @@ pub(super) fn decode_rle_bool_values(
     }))
 }
 
-pub(super) fn decode_plain_values(
+pub fn decode_plain_values(
     buf: &[u8],
     count: usize,
     dt: &DataType,
@@ -1241,7 +1241,7 @@ pub(super) fn decode_plain_values(
 
 /// PLAIN text lengths and UTF-8 must be valid even for rejected rows, but only
 /// requested rows need StringViews and backing bytes. Targets are page-local.
-pub(super) fn gather_plain_utf8(
+pub fn gather_plain_utf8(
     buf: &[u8],
     rows: usize,
     valid: Option<&Bitmap>,
@@ -1369,7 +1369,7 @@ pub(super) fn plain_text_views(
 /// Keep the decompression allocation only when at least half of its capacity
 /// backs out-of-line views. Otherwise compact only the already-validated
 /// out-of-line payloads into an exact-sized buffer without re-parsing UTF-8.
-pub(super) fn dense_text_page(
+pub fn dense_text_page(
     page: &mut Vec<u8>,
     values: std::ops::Range<usize>,
     rows: usize,
@@ -1428,12 +1428,12 @@ fn decode_plain_fixed<T: FixedLe>(
     Ok(sink.finish(None, dt))
 }
 
-pub(super) struct ParsedDataPage<'a> {
-    pub(super) page_rows: usize,
-    pub(super) non_null_count: usize,
-    pub(super) valid_bm: Option<Bitmap>,
-    pub(super) encoding: Encoding,
-    pub(super) values_buf: &'a [u8],
+pub struct ParsedDataPage<'a> {
+    pub page_rows: usize,
+    pub non_null_count: usize,
+    pub valid_bm: Option<Bitmap>,
+    pub encoding: Encoding,
+    pub values_buf: &'a [u8],
 }
 
 #[inline]
@@ -1456,7 +1456,7 @@ fn scatter_valid<T: Copy + Default + Send + Sync + 'static>(
     Ok(out.freeze())
 }
 
-pub(super) fn expand_plain_with_nulls(
+pub fn expand_plain_with_nulls(
     dense_non_null: &Vector,
     valid_bm: &Bitmap,
     page_rows: usize,
@@ -1540,7 +1540,7 @@ pub(super) fn expand_plain_with_nulls(
     }
 }
 
-pub(super) fn attach_nulls_if_any(vec: Vector, nulls: Option<Bitmap>) -> Vector {
+pub fn attach_nulls_if_any(vec: Vector, nulls: Option<Bitmap>) -> Vector {
     match (vec, nulls) {
         (Vector::Flat(flat), Some(nb)) => Vector::Flat(flat.with_validity(Some(nb))),
         (vec, _) => vec,
@@ -1550,6 +1550,3 @@ pub(super) fn attach_nulls_if_any(vec: Vector, nulls: Option<Bitmap>) -> Vector 
 // ============================================================================
 // In-place PLAIN & Lazy-Dict typed filtering helpers
 // ============================================================================
-
-#[cfg(test)]
-mod tests;

@@ -40,15 +40,15 @@ fn convert(value: i128, ty: &DataType) -> Option<ScalarValue> {
     }
 }
 
-struct Shift<'a> {
-    column: &'a Expr,
-    delta: i128,
-    arithmetic_type: &'a DataType,
-    bound: i128,
-    comparison: BinaryOp,
+pub struct Shift<'a> {
+    pub column: &'a Expr,
+    pub delta: i128,
+    pub arithmetic_type: &'a DataType,
+    pub bound: i128,
+    pub comparison: BinaryOp,
 }
 impl<'a> Shift<'a> {
-    fn parse(expr: &'a Expr) -> Option<Self> {
+    pub fn parse(expr: &'a Expr) -> Option<Self> {
         use Expr::*;
         let BinaryExpr {
             left, op, right, ..
@@ -85,7 +85,7 @@ impl<'a> Shift<'a> {
         })
     }
 
-    fn invert(
+    pub fn invert(
         &self,
         lo: &ScalarValue,
         hi: &ScalarValue,
@@ -137,61 +137,4 @@ pub(super) fn at_row_group(
         idx,
         shift.invert(bounds.min.as_ref()?, bounds.max.as_ref()?, data_type)?,
     ))
-}
-
-#[cfg(test)]
-mod tests {
-    use goose_ir::binary;
-    use goose_ir::col;
-    use goose_ir::lit;
-
-    use super::*;
-
-    #[test]
-    fn bounds_must_prove_both_endpoints_and_the_inverse_representable() {
-        let e = binary(
-            lit(5i64),
-            BinaryOp::Lt,
-            binary(col("k"), BinaryOp::Add, lit(2i64)),
-        );
-        let mut s = Shift::parse(&e).unwrap();
-        s.arithmetic_type = &DataType::Int64;
-        assert!(matches!(
-            s.invert(
-                &ScalarValue::Int64(-8),
-                &ScalarValue::Int64(9),
-                &DataType::Int64
-            ),
-            Some(EarlyPredicate::Cmp {
-                op: BinaryOp::Gt,
-                lit: ScalarValue::Int64(3)
-            })
-        ));
-        assert!(
-            s.invert(
-                &ScalarValue::Int64(0),
-                &ScalarValue::Int64(i64::MAX),
-                &DataType::Int64
-            )
-            .is_none()
-        );
-        s.delta = -2;
-        assert!(
-            s.invert(
-                &ScalarValue::Int64(i64::MIN),
-                &ScalarValue::Int64(0),
-                &DataType::Int64
-            )
-            .is_none()
-        );
-        s.bound = i128::from(i64::MAX);
-        assert!(
-            s.invert(
-                &ScalarValue::Int64(0),
-                &ScalarValue::Int64(10),
-                &DataType::Int64
-            )
-            .is_none()
-        );
-    }
 }

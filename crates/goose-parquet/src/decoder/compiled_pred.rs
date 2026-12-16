@@ -198,7 +198,7 @@ pub(super) fn rf_bitset_i64(v: i64, min: i64, span: u64, bitset: &ExactBitset) -
     bitset.might_contain_offset(off)
 }
 
-pub(super) trait CompiledIntKey: FixedLe + Copy + Ord + Eq + Hash {
+pub trait CompiledIntKey: FixedLe + Copy + Ord + Eq + Hash {
     type Span: Copy + Ord;
     const MIN_I128: i128;
     const MAX_I128: i128;
@@ -295,7 +295,7 @@ fn collect_int_set<T: CompiledIntKey>(vals: &[ScalarValue]) -> Option<Vec<T>> {
     Some(set)
 }
 
-pub(super) enum IntAtom<'a, T: CompiledIntKey> {
+pub enum IntAtom<'a, T: CompiledIntKey> {
     RfBitset {
         min: T,
         span: T::Span,
@@ -362,7 +362,7 @@ impl<'a, T: CompiledIntKey> IntAtom<'a, T> {
     }
 }
 
-pub(super) enum CompiledInt<'a, T: CompiledIntKey> {
+pub enum CompiledInt<'a, T: CompiledIntKey> {
     AlwaysTrue,
     AlwaysFalse,
     SingleRfBitset {
@@ -386,11 +386,11 @@ pub(super) enum CompiledInt<'a, T: CompiledIntKey> {
     Multi(Vec<IntAtom<'a, T>>),
 }
 
-pub(super) type CompiledI32<'a> = CompiledInt<'a, i32>;
-pub(super) type CompiledI64<'a> = CompiledInt<'a, i64>;
+pub type CompiledI32<'a> = CompiledInt<'a, i32>;
+pub type CompiledI64<'a> = CompiledInt<'a, i64>;
 
 impl<'a, T: CompiledIntKey> CompiledInt<'a, T> {
-    pub(super) fn compile(preds: &'a [EarlyPredicate]) -> Option<Self> {
+    pub fn compile(preds: &'a [EarlyPredicate]) -> Option<Self> {
         if let Some((lo, hi)) = integer_bounds(preds, T::MIN_I128, T::MAX_I128, |v| {
             T::scalar_to_i64(v).map(i128::from)
         }) {
@@ -537,7 +537,7 @@ impl<'a, T: CompiledIntKey> CompiledInt<'a, T> {
     }
 }
 
-pub(super) enum FloatAtom<T> {
+pub enum FloatAtom<T> {
     Cmp { op: BinaryOp, lit: T },
     Between { lo: T, hi: T },
     InSet(Vec<T>),
@@ -554,7 +554,7 @@ impl<T: Copy + Ord> FloatAtom<T> {
     }
 }
 
-pub(super) enum CompiledFloat<T> {
+pub enum CompiledFloat<T> {
     AlwaysTrue,
     AlwaysFalse,
     SingleBetween { lo: T, hi: T },
@@ -625,7 +625,7 @@ fn compile_float<T: Ord>(
     Some(CompiledFloat::Multi(atoms))
 }
 
-pub(super) enum CompiledPreds<'a> {
+pub enum CompiledPreds<'a> {
     I32(CompiledI32<'a>),
     I64(CompiledI64<'a>),
     F32(CompiledFloat<goose_vector::OrderedF32>),
@@ -670,7 +670,7 @@ fn integer_bounds(
 }
 
 impl<'a> CompiledPreds<'a> {
-    pub(super) fn compile(dt: &DataType, preds: &'a [EarlyPredicate]) -> Option<Self> {
+    pub fn compile(dt: &DataType, preds: &'a [EarlyPredicate]) -> Option<Self> {
         match dt {
             DataType::Int32 | DataType::Date32 => CompiledI32::compile(preds).map(Self::I32),
             DataType::Int64 | DataType::TimestampMicros => {
@@ -846,7 +846,7 @@ fn eval_float_on_raw_dict<T: FixedLe, K: Copy + Ord>(
 /// Evaluates a compiled predicate directly over raw fixed-width little-endian dictionary bytes,
 /// populating `words` (`ceil(num_values / 64)` u64 words) and returning the number of matching
 /// entries.
-pub(super) fn eval_compiled_on_raw_dict(
+pub fn eval_compiled_on_raw_dict(
     compiled: &CompiledPreds<'_>,
     raw_buf: &[u8],
     num_values: usize,
@@ -873,7 +873,7 @@ pub(super) fn eval_compiled_on_raw_dict(
 }
 
 #[inline(always)]
-pub(super) fn dict_word_is_set(words: &[u64], dict_len: usize, id: u32) -> bool {
+pub fn dict_word_is_set(words: &[u64], dict_len: usize, id: u32) -> bool {
     let idx = id as usize;
     idx < dict_len && ((words[idx >> 6] >> (idx & 63)) & 1) != 0
 }
@@ -886,50 +886,4 @@ pub(super) fn dict_word_is_set(words: &[u64], dict_len: usize, id: u32) -> bool 
 pub(super) fn dict_word_is_set_checked(words: &[u64], id: u32) -> bool {
     let idx = id as usize;
     ((words[idx >> 6] >> (idx & 63)) & 1) != 0
-}
-
-#[cfg(test)]
-mod range_tests {
-    use super::*;
-    #[test]
-    fn intersect_integer_bounds_before_decoding() {
-        let cmp = |op, n| EarlyPredicate::Cmp {
-            op,
-            lit: ScalarValue::Int64(n),
-        };
-        let p = [
-            cmp(BinaryOp::GtEq, 3),
-            cmp(BinaryOp::Lt, 9),
-            cmp(BinaryOp::Gt, 4),
-        ];
-        assert!(matches!(
-            CompiledI32::compile(&p),
-            Some(CompiledI32::SingleBetween { lo: 5, hi: 8 })
-        ));
-        assert!(matches!(
-            CompiledI64::compile(&p),
-            Some(CompiledI64::SingleBetween { lo: 5, hi: 8 })
-        ));
-        for p in [
-            [cmp(BinaryOp::Gt, i64::MAX), cmp(BinaryOp::LtEq, i64::MAX)],
-            [cmp(BinaryOp::Lt, i64::MIN), cmp(BinaryOp::GtEq, i64::MIN)],
-        ] {
-            assert!(matches!(
-                CompiledI64::compile(&p),
-                Some(CompiledI64::AlwaysFalse)
-            ));
-        }
-        let p = [
-            cmp(BinaryOp::Gt, i32::MAX as i64),
-            cmp(BinaryOp::LtEq, i64::MAX),
-        ];
-        assert!(matches!(
-            CompiledI32::compile(&p),
-            Some(CompiledI32::AlwaysFalse)
-        ));
-        assert!(matches!(
-            CompiledI64::compile(&p),
-            Some(CompiledI64::SingleBetween { .. })
-        ));
-    }
 }
