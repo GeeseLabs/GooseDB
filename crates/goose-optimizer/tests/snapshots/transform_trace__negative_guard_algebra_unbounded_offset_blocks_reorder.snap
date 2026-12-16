@@ -1,0 +1,34 @@
+---
+source: crates/goose-optimizer/tests/transform_trace.rs
+expression: rendered
+---
+== Initial Logical Plan == [verify: ok]
+Join (Inner): on=[mk = sk], filter=(bv = (sv + 1))
+│ facts: fallible, not_null=[bk, mk, sk], equiv=[[bk, mk, sk]]
+├─ Join (Inner): on=[bk = mk]
+│  │ facts: not_null=[bk, mk], equiv=[[bk, mk]]
+│  ├─ TableScan: big projection=[*]
+│  └─ TableScan: mid projection=[*]
+└─ TableScan: small projection=[*]
+
+== Optimization Passes ==
+[join-reorder iter 1] JoinReorder (unchanged) -- why-not: current join order already selected as lowest cost
+(0 passes modified the plan)
+
+== Join Search Trace ==
+join path=abandoned reason=fallible join expression
+join component=0 path=two-table leaves=2
+leaf id=0 table=big base=100000 rows=100000 base_evidence=exact(catalog):point=100000 rows_evidence=exact(catalog):point=100000
+leaf id=1 table=mid base=5000 rows=5000 base_evidence=exact(catalog):point=5000 rows_evidence=exact(catalog):point=5000
+edge left=0 right=1 keys=bk=mk
+join estimate basis=0 mask=3 assumed_domain=5000 capped_floor=100000 floor_source=default:max-base-selectivity risk=909450.8852984438 risk_source=risk:unknown-key-multiplicity upper=500000000 upper_source=bound:input-row-product
+chosen tree=(0,1)
+
+== Final Logical Plan == [verify: ok]
+Join (Inner): on=[mk = sk], filter=(bv = (sv + 1))
+│ facts: fallible, not_null=[bk, mk, sk], equiv=[[bk, mk, sk]]
+├─ Join (Inner): on=[bk = mk]
+│  │ facts: not_null=[bk, mk], equiv=[[bk, mk]]
+│  ├─ TableScan: big projection=[*]
+│  └─ TableScan: mid projection=[*]
+└─ TableScan: small projection=[*]

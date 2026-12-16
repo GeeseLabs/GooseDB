@@ -1,0 +1,52 @@
+---
+source: crates/goose-optimizer/tests/transform_trace.rs
+expression: rendered
+---
+== Initial Logical Plan == [verify: ok]
+Join (Inner): on=[mk = sk], filter=(bv = (sv + 1))
+│ facts: fallible, not_null=[bk, mk, sk], equiv=[[bk, mk, sk]]
+├─ Join (Inner): on=[bk = mk]
+│  │ facts: not_null=[bk, mk], equiv=[[bk, mk]]
+│  ├─ TableScan: big projection=[*]
+│  └─ TableScan: mid projection=[*]
+└─ TableScan: small projection=[*]
+
+== Optimization Passes ==
+[join-reorder iter 1] JoinReorder (APPLIED) [verify: ok]
+Join (Inner): on=[bk = mk], filter=(bv = (sv + 1))
+│ facts: fallible, not_null=[bk, mk, sk], equiv=[[bk, mk, sk]]
+├─ TableScan: big projection=[*]
+└─ Join (Inner): on=[mk = sk]
+   │ facts: not_null=[mk, sk], equiv=[[mk, sk]]
+   ├─ TableScan: mid projection=[*]
+   └─ TableScan: small projection=[*]
+
+== Join Search Trace ==
+join component=0 path=dynamic-programming leaves=3
+leaf id=0 table=big base=100000 rows=100000 base_evidence=exact(catalog):point=100000 rows_evidence=exact(catalog):point=100000
+leaf id=1 table=mid base=5000 rows=5000 base_evidence=exact(catalog):point=5000 rows_evidence=exact(catalog):point=5000
+leaf id=2 table=small base=50 rows=50 base_evidence=exact(catalog):point=50 rows_evidence=exact(catalog):point=50
+edge left=0 right=1 keys=bk=mk
+edge left=1 right=2 keys=mk=sk
+edge left=0 right=2 keys=bv=(sv + 1)
+join estimate basis=0 mask=3 assumed_domain=50 capped_floor=100000 floor_source=default:max-base-selectivity risk=44992053.36996345 risk_source=risk:unknown-key-multiplicity upper=500000000 upper_source=bound:input-row-product
+join estimate basis=0 mask=5 assumed_domain=50 capped_floor=100000 floor_source=default:max-base-selectivity risk=449920.53369963454 risk_source=risk:unknown-key-multiplicity upper=5000000 upper_source=bound:input-row-product
+join estimate basis=0 mask=6 assumed_domain=50 capped_floor=5000 floor_source=default:max-base-selectivity risk=22496.026684981727 risk_source=risk:unknown-key-multiplicity upper=250000 upper_source=bound:input-row-product
+subset mask=1 rows=100000 source=exact(catalog):point=100000
+subset mask=2 rows=5000 source=exact(catalog):point=5000
+subset mask=3 rows=44992053.36996345 source=risk:unknown-key-multiplicity
+subset mask=4 rows=50 source=exact(catalog):point=50
+subset mask=5 rows=449920.53369963454 source=risk:unknown-key-multiplicity
+subset mask=6 rows=22496.026684981727 source=risk:unknown-key-multiplicity
+subset mask=7 rows=33744040.027472585 source=risk:unknown-key-multiplicity
+candidate basis=0 tree=(0,(1,2)) cost=33933537.62754127
+chosen tree=(0,(1,2))
+
+== Final Logical Plan == [verify: ok]
+Join (Inner): on=[bk = mk], filter=(bv = (sv + 1))
+│ facts: fallible, not_null=[bk, mk, sk], equiv=[[bk, mk, sk]]
+├─ TableScan: big projection=[*]
+└─ Join (Inner): on=[mk = sk]
+   │ facts: not_null=[mk, sk], equiv=[[mk, sk]]
+   ├─ TableScan: mid projection=[*]
+   └─ TableScan: small projection=[*]

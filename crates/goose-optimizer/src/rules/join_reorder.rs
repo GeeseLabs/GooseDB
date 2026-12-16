@@ -15,7 +15,6 @@
 mod equivalent;
 mod partitioned;
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ops::Range;
@@ -31,9 +30,7 @@ use goose_ir::Transformed;
 use goose_ir::col_ref;
 use goose_ir::combine_conjunction;
 use goose_ir::map_plan_children;
-use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::NumericBound;
-use goose_ir::properties::checked_integer_bound;
 use goose_ir::properties::expr_numeric_bound;
 use goose_ir::properties::expr_supports_numeric_bound;
 use goose_ir::split_conjunction;
@@ -764,38 +761,19 @@ impl<'a> JoinRegion<'a> {
     }
 }
 
-struct Connectivity(Vec<usize>);
-
-impl Connectivity {
-    fn new(n: usize) -> Self {
-        Self((0..n).collect())
-    }
-
-    fn root(&mut self, mut i: usize) -> usize {
-        while self.0[i] != i {
-            self.0[i] = self.0[self.0[i]];
-            i = self.0[i];
-        }
-        i
-    }
-
-    fn extend(&mut self, edges: &[EquiEdge]) {
-        for edge in edges {
-            let a = self.root(edge.left_leaf);
-            let b = self.root(edge.right_leaf);
-            self.0[b] = a;
-        }
-    }
-}
-
 /// Keep leaf order within each search so that masks and tie breaks are stable.
 fn components(n: usize, edges: Vec<EquiEdge>) -> Vec<(Vec<usize>, Vec<EquiEdge>)> {
-    let mut connectivity = Connectivity::new(n);
-    connectivity.extend(&edges);
+    let mut eq = crate::algebra::EquivClasses::new();
+    for i in 0..n {
+        eq.add(i);
+    }
+    for edge in &edges {
+        eq.union(edge.left_leaf, edge.right_leaf);
+    }
     let mut group = vec![usize::MAX; n];
     let mut result = Vec::new();
     for i in 0..n {
-        let root = connectivity.root(i);
+        let root = eq.find(i);
         if group[root] == usize::MAX {
             group[root] = result.len();
             result.push((Vec::new(), Vec::new()));
@@ -814,100 +792,6 @@ fn components(n: usize, edges: Vec<EquiEdge>) -> Vec<(Vec<usize>, Vec<EquiEdge>)
         result[g].1.push(edge);
     }
     result
-}
-
-/// One immutable join region and CTE scope. Pointers are identity keys only.
-/// Bounds include misses so repeated operands never expand a projection twice.
-struct LeafBounds<'a> {
-    stats: Option<&'a dyn StatisticsProvider>,
-    ctes: &'a HashMap<u64, &'a LogicalPlan>,
-    slots: RefCell<HashMap<(*const LogicalPlan, usize), Option<NumericBound>>>,
-    properties: RefCell<HashMap<*const LogicalPlan, LogicalProperties>>,
-}
-
-impl<'a> LeafBounds<'a> {
-    fn new(
-        stats: Option<&'a dyn StatisticsProvider>,
-        ctes: &'a HashMap<u64, &'a LogicalPlan>,
-    ) -> Self {
-        Self {
-            stats,
-            ctes,
-            slots: RefCell::default(),
-            properties: RefCell::default(),
-        }
-    }
-
-    // Derive each unary wrapper from the cached input, so an N-deep projection
-    // chain needs N derivations even when no logical domain is available.
-    #[stacksafe::stacksafe]
-    fn prepare_properties(
-        plan: &LogicalPlan,
-        cache: &mut HashMap<*const LogicalPlan, LogicalProperties>,
-    ) {
-        let key = std::ptr::from_ref(plan);
-        if cache.contains_key(&key) {
-            return;
-        }
-        let facts = match plan {
-            LogicalPlan::Project { input, .. }
-            | LogicalPlan::Filter { input, .. }
-            | LogicalPlan::Sort { input, .. }
-            | LogicalPlan::Limit { input, .. } => {
-                Self::prepare_properties(input, cache);
-                LogicalProperties::from_children(
-                    plan,
-                    vec![cache[&std::ptr::from_ref(input.as_ref())].clone()],
-                )
-            }
-            _ => LogicalProperties::derive(plan),
-        };
-        cache.insert(key, facts);
-    }
-
-    fn column(&self, plan: &'a LogicalPlan, slot: usize) -> Option<NumericBound> {
-        let key = (std::ptr::from_ref(plan), slot);
-        if let Some(bound) = self.slots.borrow().get(&key) {
-            return *bound;
-        }
-        // Recursive references cannot prove their own bounds.
-        self.slots.borrow_mut().insert(key, None);
-        let bound = self.compute(plan, slot);
-        self.slots.borrow_mut().insert(key, bound);
-        bound
-    }
-
-    #[stacksafe::stacksafe]
-    fn compute(&self, plan: &'a LogicalPlan, slot: usize) -> Option<NumericBound> {
-        if let LogicalPlan::TableScan(scan) = plan {
-            let schema = scan.projected_schema();
-            let field = schema.fields.get(slot)?;
-            let (lo, hi) = self.stats?.integer_bounds(&scan.table_name, &field.name)?;
-            return checked_integer_bound(lo, hi, &field.data_type);
-        }
-        {
-            let mut cache = self.properties.borrow_mut();
-            Self::prepare_properties(plan, &mut cache);
-            if let Some(bound) = cache[&std::ptr::from_ref(plan)]
-                .domain(slot)
-                .and_then(|d| d.to_numeric_bound())
-            {
-                return Some(bound);
-            }
-        }
-        match plan {
-            LogicalPlan::Project { input, exprs, .. } => {
-                expr_numeric_bound(exprs.get(slot)?, &input.schema_ref(), false, &|i| {
-                    self.column(input, i)
-                })
-            }
-            LogicalPlan::Filter { input, .. }
-            | LogicalPlan::Sort { input, .. }
-            | LogicalPlan::Limit { input, .. } => self.column(input, slot),
-            LogicalPlan::CteRef { id, .. } => self.column(self.ctes.get(id)?, slot),
-            _ => None,
-        }
-    }
 }
 
 fn covered_by(predicate: &Expr, schema: &Schema) -> bool {
@@ -1540,7 +1424,13 @@ fn region_candidate(
                     .all(|e| expr_supports_numeric_bound(e, &schema, false))
         };
         let mut residuals = Vec::new();
-        let mut connectivity = std::cell::LazyCell::new(|| Connectivity::new(leaf_refs.len()));
+        let mut connectivity = std::cell::LazyCell::new(|| {
+            let mut eq = crate::algebra::EquivClasses::new();
+            for i in 0..leaf_refs.len() {
+                eq.add(i);
+            }
+            eq
+        });
         let mut through = 0;
         for residual in raw_filter_refs {
             let parts = split_conjunction(residual.predicate.clone());
@@ -1554,14 +1444,16 @@ fn region_candidate(
             if residual.node != root {
                 // Postorder edges from earlier siblings are disjoint. This prefix
                 // includes the current join's edges but no ancestor equalities.
-                connectivity.extend(&edges[through..residual.edge_count]);
+                for edge in &edges[through..residual.edge_count] {
+                    connectivity.union(edge.left_leaf, edge.right_leaf);
+                }
                 through = residual.edge_count;
                 for part in &parts {
                     let mut refs = HashSet::new();
                     part.referenced_column_ids(&mut refs);
                     let mut groups = refs
                         .iter()
-                        .filter_map(|key| owners.get(key).map(|&i| connectivity.root(i)));
+                        .filter_map(|key| owners.get(key).map(|&i| connectivity.find(i)));
                     if let Some(first) = groups.next()
                         && groups.any(|g| g != first)
                     {
@@ -1584,7 +1476,7 @@ fn region_candidate(
         }
 
         // Only structurally eligible regions can reach the statistics provider.
-        let bounds = LeafBounds::new(stats, cte_plans);
+        let bounds = crate::algebra::BoundLookup::new(stats, cte_plans);
         let safe = |expr: &Expr, owner: usize| {
             let leaf = leaf_refs[owner];
             expr.is_infallible()
