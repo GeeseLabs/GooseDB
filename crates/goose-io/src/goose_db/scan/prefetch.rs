@@ -12,31 +12,42 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(test)]
 use std::collections::HashMap;
+#[cfg(test)]
 use std::sync::Arc;
+#[cfg(test)]
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use exn::Result;
 use goose_format::predicate::EarlyPredicate;
+#[cfg(test)]
 use goose_ir::Schema;
 
 use super::GooseFilterStage;
+#[cfg(test)]
 use super::GooseTableSource;
+#[cfg(test)]
 use super::SharedColMeta;
+#[cfg(test)]
 use super::SharedStripeMeta;
 use super::extract_ordered_i128_bounds;
 use super::scalar_to_ordered_i128;
 use crate::IoError;
 use crate::goose_db::catalog;
+#[cfg(test)]
 use crate::goose_db::fsst::FsstTable;
+#[cfg(test)]
 use crate::goose_db::paged::PageIndex;
 use crate::goose_db::paged::PagedColumnMeta;
+#[cfg(test)]
 use crate::goose_db::paged::decode_dict_vector;
 use crate::goose_db::skip_index::predicates_reject_nulls;
 use crate::goose_db::stripe;
 use crate::goose_db::stripe::BlockSpan;
 use crate::goose_db::stripe::ColumnChunkMeta;
+#[cfg(test)]
 use crate::pread::ColumnChunkSlice;
 
 /// Validates that a paged column's data and its optional dict/FSST/Zstd dict spans exactly tile
@@ -217,6 +228,7 @@ pub(super) fn estimate_col_selectivity(
     col_sel
 }
 
+#[cfg(test)]
 impl GooseTableSource {
     /// Loads any uncached `Paged` column metadata for `col_indices` into `shared` using a single
     /// coalesced range read, returning shared handles for all requested paged columns.
@@ -247,6 +259,7 @@ impl GooseTableSource {
     /// `local_col -> needed_cols[local_col]` when consulting cross-stripe `prefetched` chunks.
     /// A column that one of `stages` filters also loads its page-level dictionary bitmap when
     /// `wanted_page_dict_mask` allows.
+    #[cfg(test)]
     #[expect(
         clippy::too_many_arguments,
         reason = "Maps local morsel column slots to physical stripe column indices for prefetched chunks"

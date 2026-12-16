@@ -546,7 +546,6 @@ impl GooseDb {
             stats_cache: (0..col_count).map(|_| OnceLock::new()).collect(),
             ndv_cache: (0..col_count).map(|_| OnceLock::new()).collect(),
             sorted_bounds_cache: (0..col_count).map(|_| OnceLock::new()).collect(),
-            scratch_pool: parking_lot::Mutex::new(Vec::new()),
         })
     }
 

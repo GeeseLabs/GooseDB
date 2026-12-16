@@ -17,7 +17,6 @@ pub(crate) mod cursor;
 mod local_uring;
 pub(super) mod packed_exec;
 mod prefetch;
-mod read;
 mod stats;
 mod table_source;
 
@@ -55,6 +54,7 @@ use super::paged::PageDecodeScratch;
 use super::paged::PageIndex;
 use super::paged::V2StripeDecomp;
 use super::root::LocationReader;
+#[cfg(test)]
 use super::stripe::ColumnChunkMeta;
 use super::stripe::READ_BATCH_ROWS;
 use super::write::GooseWriteOptions;
@@ -235,7 +235,6 @@ pub struct GooseTableSource {
     pub(super) stats_cache: Vec<OnceLock<Option<goose_ir::ColumnStatistics>>>,
     pub(super) ndv_cache: Vec<OnceLock<Option<CachedNdv>>>,
     pub(super) sorted_bounds_cache: Vec<OnceLock<Option<SortedStripeBounds>>>,
-    pub(super) scratch_pool: parking_lot::Mutex<Vec<(PageDecodeScratch, V2StripeDecomp)>>,
 }
 
 /// Immutable per-column stripe metadata (`PGI1` page index, dictionary, FSST table, and raw
@@ -735,7 +734,6 @@ impl GooseTableSource {
             stats_cache: (0..col_count).map(|_| OnceLock::new()).collect(),
             ndv_cache: (0..col_count).map(|_| OnceLock::new()).collect(),
             sorted_bounds_cache: (0..col_count).map(|_| OnceLock::new()).collect(),
-            scratch_pool: parking_lot::Mutex::new(Vec::new()),
         })
     }
 
@@ -756,6 +754,7 @@ impl GooseTableSource {
         Ok(can_prune_with_filters(filters, &self.schema, &stats))
     }
 
+    #[cfg(test)]
     pub(super) fn morsel_columns(&self, gm: &GooseMorsel) -> Result<Vec<ColumnChunkMeta>, IoError> {
         let sv = gm
             .catalog
@@ -777,12 +776,17 @@ impl GooseTableSource {
         let gm = morsel
             .downcast_custom::<GooseMorsel>()
             .ok_or_else(|| IoError::data_corruption("Expected a Goose morsel"))?;
-        let columns = self.morsel_columns(gm)?;
         let mut batches = Vec::new();
-        self.read_v2_stripe_streaming(gm, &columns, READ_BATCH_ROWS, max_window_bytes, &mut |b| {
-            batches.push(b);
-            Ok(true)
-        })?;
+        crate::TableSource::read_morsel_streaming(
+            self,
+            morsel,
+            READ_BATCH_ROWS,
+            max_window_bytes,
+            &mut |b| {
+                batches.push(b);
+                Ok(true)
+            },
+        )?;
         if batches.len() <= 1 {
             return Ok(batches
                 .pop()

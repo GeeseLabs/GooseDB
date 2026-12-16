@@ -469,30 +469,30 @@ impl TableSource for GooseTableSource {
         let gm = morsel
             .downcast_custom::<GooseMorsel>()
             .ok_or_else(|| IoError::data_corruption("Expected a Goose morsel"))?;
-        if gm.delete_positions.is_some() || gm.pushed_agg.is_some() {
-            // Position deletes and pushed aggregates are applied by the morsel cursor.
-            let mut cursor = super::cursor::open_goose_morsel_cursor(
-                morsel,
-                None,
-                None,
-                batch_size,
-                max_window_bytes,
-            )?
-            .ok_or_else(|| IoError::internal("Goose morsel has no cursor"))?;
-            loop {
-                match cursor.poll_next_batch()? {
-                    MorselPoll::Batch(batch) => {
-                        if !on_batch(batch)? {
-                            return Ok(());
-                        }
+        if gm.location != self.location {
+            exn::bail!(IoError::data_corruption(
+                "Goose morsel belongs to another database"
+            ));
+        }
+        let mut cursor = super::cursor::open_goose_morsel_cursor(
+            morsel,
+            None,
+            None,
+            batch_size,
+            max_window_bytes,
+        )?
+        .ok_or_else(|| IoError::internal("Goose morsel has no cursor"))?;
+        loop {
+            match cursor.poll_next_batch()? {
+                MorselPoll::Batch(batch) => {
+                    if !on_batch(batch)? {
+                        return Ok(());
                     }
-                    MorselPoll::PendingIo { signal, observed } => wait_for_io(&signal, observed)?,
-                    MorselPoll::Done => return Ok(()),
                 }
+                MorselPoll::PendingIo { signal, observed } => wait_for_io(&signal, observed)?,
+                MorselPoll::Done => return Ok(()),
             }
         }
-        let columns = self.morsel_columns(gm)?;
-        self.read_v2_stripe_streaming(gm, &columns, batch_size, max_window_bytes, on_batch)
     }
 
     fn scan_tail_rows(&self, split: &IoMorsel) -> usize {
@@ -749,7 +749,6 @@ impl GooseTableSource {
             stats_cache: (0..col_count).map(|_| OnceLock::new()).collect(),
             ndv_cache: (0..col_count).map(|_| OnceLock::new()).collect(),
             sorted_bounds_cache: (0..col_count).map(|_| OnceLock::new()).collect(),
-            scratch_pool: parking_lot::Mutex::new(Vec::new()),
         })
     }
 
