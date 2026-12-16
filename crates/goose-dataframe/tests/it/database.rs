@@ -12,7 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::*;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+
+use goose_dataframe::*;
+use goose_io::workspace::CatalogSpec;
+use goose_io::workspace::TrustPosture;
+use goose_io::workspace::WorkspaceSpec;
+use goose_ir::ErrorCode;
+use goose_ir::GlobalContext;
+use goose_ir::ScalarValue;
+use goose_ir::TenantTag;
 
 fn rows(session: &Session, sql: &str) -> Vec<Vec<ScalarValue>> {
     session
@@ -52,39 +64,6 @@ fn binding_errors_locate_the_original_script_after_parameter_substitution() {
 }
 
 #[test]
-fn parameter_binding_borrows_plain_statements_and_validates_names() {
-    let arg = ("x", ScalarValue::Int64(42));
-    let sql = "SELECT 1";
-    assert!(matches!(
-        bind_params(sql, &[]).unwrap().sql,
-        std::borrow::Cow::Borrowed(_)
-    ));
-    assert!(matches!(
-        bind_params(sql, std::slice::from_ref(&arg)).unwrap().sql,
-        std::borrow::Cow::Borrowed(_)
-    ));
-    assert!(bind_params(sql, &[arg.clone(), arg]).is_err());
-    assert!(bind_params(sql, &[("", ScalarValue::Int64(42))]).is_err());
-    for sql in ["SELECT $missing", "SELECT :missing"] {
-        assert!(
-            bind_params(sql, &[])
-                .unwrap_err()
-                .to_string()
-                .contains("Missing parameter")
-        );
-    }
-    let session = Database::open(":memory:", Default::default())
-        .unwrap()
-        .session(Default::default())
-        .unwrap();
-    assert!(session.query("SELECT 'unterminated", &[]).is_err());
-    assert_eq!(
-        rows(&session, "SELECT 1; SELECT '$x;:x' -- $x"),
-        [vec![ScalarValue::Utf8("$x;:x".into())]]
-    );
-}
-
-#[test]
 fn apply_workspace_enters_the_database_runtime_from_a_plain_thread() {
     let db = Database::open(":memory:", Default::default()).unwrap();
     let session = Arc::new(db.session(Default::default()).unwrap());
@@ -105,78 +84,6 @@ fn apply_workspace_enters_the_database_runtime_from_a_plain_thread() {
     .join()
     .unwrap();
     assert_eq!(mounts(&session.workspace()), expected);
-}
-
-#[test]
-fn table_budget_follows_catalog_changes() {
-    let limit = 64 << 20;
-    let db = Database::open(":memory:", Default::default()).unwrap();
-    let unlimited = db.session(Default::default()).unwrap();
-    assert_eq!(unlimited.remaining_table_bytes(), None);
-    let s = db
-        .session(SessionOptions {
-            memory_limit_bytes: Some(limit),
-            ..Default::default()
-        })
-        .unwrap();
-    assert_eq!(s.progress().phase, "idle");
-    assert_eq!(s.remaining_table_bytes(), Some(limit));
-    rows(
-        &s,
-        "CREATE TEMP TABLE kept AS SELECT * FROM sample.tpch.nation",
-    );
-    let retained = s.remaining_table_bytes().unwrap();
-    assert!(retained < limit, "{retained}");
-    assert_eq!(s.progress().phase, "succeeded");
-    rows(&s, "DROP TABLE kept");
-    assert_eq!(s.remaining_table_bytes(), Some(limit));
-    assert!(s.query("SELECT * FROM missing_table", &[]).is_err());
-    assert_eq!(s.remaining_table_bytes(), Some(limit));
-}
-
-#[test]
-fn writable_sessions_inherit_the_database_workspace_posture() {
-    for allow_local_paths in [false, true] {
-        let db = Database::open(
-            ":memory:",
-            DatabaseOptions {
-                allow_local_paths,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let session = db.session(SessionOptions::default()).unwrap();
-        assert_eq!(
-            matches!(session.posture, TrustPosture::TrustedHost),
-            allow_local_paths
-        );
-        assert_eq!(rows(&session, "SELECT 1"), [vec![ScalarValue::Int64(1)]]);
-    }
-}
-
-#[test]
-fn explicit_directory_mount_survives_restricted_workspace_updates() {
-    let root = std::env::temp_dir().join(goose_io::new_run_id());
-    std::fs::create_dir(&root).unwrap();
-    std::fs::write(root.join("orders.csv"), "id\n7\n").unwrap();
-    let db = Database::open(
-        root.to_str().unwrap(),
-        DatabaseOptions {
-            allowed_local_roots: vec![root.clone()],
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let session = db.session(Default::default()).unwrap();
-    assert!(matches!(session.posture, TrustPosture::RemoteUntrusted));
-    session
-        .apply_workspace_text("[defaults]\nuse='main'")
-        .unwrap();
-    assert_eq!(
-        rows(&session, "SELECT id FROM orders"),
-        [vec![ScalarValue::Int64(7)]]
-    );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -524,286 +431,6 @@ fn embedded_eager_results_preserve_progress_and_literal_arguments() {
 }
 
 #[test]
-fn context_sessions_preserve_the_database_tenant_and_read_only_posture() {
-    let tenant = TenantTag::new("baseline", 310).unwrap();
-    let ctx = SessionContext::new()
-        .with_tenant(tenant.clone())
-        .with_read_only(true);
-    let db = Database::from_context(ctx);
-    let session = db.session(Default::default()).unwrap();
-    assert!(
-        session
-            .apply_workspace_text(
-                r#"[catalogs.local]
-type="directory"
-uri="/tmp"
-read_only=false"#
-            )
-            .is_err()
-    );
-    assert_eq!(session.ctx.lock().tenant(), &tenant);
-    let other = db
-        .session(SessionOptions {
-            tenant_id: Some("analytics".into()),
-            ..Default::default()
-        })
-        .unwrap();
-    assert_eq!(other.ctx.lock().tenant().id(), "analytics");
-}
-
-#[test]
-fn embedded_open_validates_directory_and_cache_options() {
-    for settings in [
-        goose_io::CacheSettings {
-            cache_dir: Some(PathBuf::new()),
-            ..Default::default()
-        },
-        goose_io::CacheSettings {
-            cache_block_bytes: 0,
-            ..Default::default()
-        },
-    ] {
-        assert!(
-            Database::open(
-                "",
-                DatabaseOptions {
-                    cache_settings: Some(settings),
-                    ..Default::default()
-                }
-            )
-            .is_err()
-        );
-    }
-    let root = std::env::temp_dir();
-    let db = Database::open(
-        "",
-        DatabaseOptions {
-            allow_local_paths: false,
-            allowed_local_roots: vec![root.clone()],
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert!(
-        db.baseline
-            .lock()
-            .location_policy()
-            .local
-            .check_path(&root)
-            .is_err()
-    );
-    let db = Database::open(
-        "",
-        DatabaseOptions {
-            allowed_local_roots: vec![root.clone()],
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert!(
-        db.baseline
-            .lock()
-            .location_policy()
-            .local
-            .check_path(&root)
-            .is_ok()
-    );
-}
-
-#[test]
-fn instance_cache_records_parquet_hits_and_closes_on_last_handle() {
-    use std::io::Read;
-    use std::io::Write;
-    use std::net::TcpListener;
-
-    let root = std::env::temp_dir().join(goose_io::new_run_id());
-    std::fs::create_dir_all(&root).unwrap();
-    let db = Database::open(
-        "",
-        DatabaseOptions {
-            scratch_dir: Some(root.join("scratch")),
-            cache_settings: Some(goose_io::CacheSettings {
-                cache_dir: Some(root.join("scratch").join("cache")),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let global = db.global.clone();
-    let stats = || {
-        let _scope = global.enter();
-        goose_io::caching::process_stats()
-    };
-    let path = root.join("data.parquet");
-    let session = db.session(Default::default()).unwrap();
-    rows(
-        &session,
-        &format!(
-            "COPY (SELECT 6 AS n) TO '{}' (FORMAT PARQUET)",
-            path.display()
-        ),
-    );
-    // 1. Local Parquet reads bypass the remote process object cache (no L1/L2 open or hits).
-    let initial = stats().unwrap();
-    for _ in 0..2 {
-        assert_eq!(
-            rows(
-                &session,
-                &format!("SELECT sum(n) FROM read_parquet('{}')", path.display())
-            ),
-            vec![vec![ScalarValue::Int64(6)]]
-        );
-    }
-    let after_local = stats().unwrap();
-    assert_eq!(after_local.startup_mode, "Unopened");
-    assert_eq!(after_local.l1_hits, initial.l1_hits);
-    assert_eq!(after_local.l2_hits, initial.l2_hits);
-    assert_eq!(after_local.peak_disk_bytes, 0);
-
-    // 2. Remote HTTP Parquet reads populate and hit the instance-scoped object cache.
-    let payload = Arc::new(std::fs::read(&path).unwrap());
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_bg = Arc::clone(&stop);
-    let payload_bg = Arc::clone(&payload);
-    let server = std::thread::spawn(move || {
-        while !stop_bg.load(Ordering::Relaxed) {
-            match listener.accept() {
-                Ok((mut sock, _)) => {
-                    let _ = sock.set_nonblocking(false);
-                    let mut buf = [0u8; 4096];
-                    let n = sock.read(&mut buf).unwrap_or(0);
-                    if n == 0 {
-                        continue;
-                    }
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let method = req
-                        .lines()
-                        .next()
-                        .and_then(|l| l.split_whitespace().next())
-                        .unwrap_or("GET");
-                    let range = req.lines().find_map(|line| {
-                        let (k, v) = line.split_once(':')?;
-                        k.eq_ignore_ascii_case("range")
-                            .then(|| v.trim().strip_prefix("bytes="))
-                            .flatten()
-                    });
-                    let total = payload_bg.len();
-                    if method == "HEAD" {
-                        let hdr = format!(
-                            "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
-                        );
-                        let _ = sock.write_all(hdr.as_bytes());
-                    } else if let Some((s, e)) = range.and_then(|r| r.split_once('-')) {
-                        let start = s.parse::<usize>().unwrap_or(0);
-                        let end = e
-                            .parse::<usize>()
-                            .unwrap_or(total.saturating_sub(1))
-                            .min(total.saturating_sub(1));
-                        let slice = &payload_bg[start..=end];
-                        let hdr = format!(
-                            "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            slice.len()
-                        );
-                        let _ = sock.write_all(hdr.as_bytes());
-                        let _ = sock.write_all(slice);
-                    } else {
-                        let hdr = format!(
-                            "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
-                        );
-                        let _ = sock.write_all(hdr.as_bytes());
-                        let _ = sock.write_all(&payload_bg);
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                Err(_) => break,
-            }
-        }
-    });
-
-    let url = format!("http://{addr}/data.parquet");
-    let query = || {
-        assert_eq!(
-            rows(
-                &session,
-                &format!("SELECT sum(n) FROM read_parquet('{url}')")
-            ),
-            vec![vec![ScalarValue::Int64(6)]]
-        );
-    };
-    query();
-    {
-        let _scope = global.enter();
-        goose_io::run_io(async {
-            goose_io::caching::process_cache()
-                .unwrap()
-                .wait_for_scan_refills()
-                .await;
-        });
-    }
-    let cold = stats().unwrap();
-    query();
-    let warm = stats().unwrap();
-    assert!(warm.l1_hits + warm.l2_hits > cold.l1_hits + cold.l2_hits);
-
-    stop.store(true, Ordering::Relaxed);
-    let _ = server.join();
-    drop((session, db));
-    assert!(stats().is_none());
-    std::fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn database_cache_lifetime_and_query_cancellation_are_instance_local() {
-    let dir = std::env::temp_dir().join(goose_io::new_run_id());
-    std::fs::create_dir_all(&dir).unwrap();
-    let open = |name| {
-        Database::open(
-            "",
-            DatabaseOptions {
-                scratch_dir: Some(dir.join(name)),
-                cache_settings: Some(goose_io::CacheSettings {
-                    cache_dir: Some(dir.join(name).join("cache")),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-        )
-        .unwrap()
-    };
-    let a = open("a");
-    let b = open("b");
-    let cache = |db: &Database| {
-        let _scope = db.global.enter();
-        goose_io::caching::process_cache().unwrap()
-    };
-    assert!(!Arc::ptr_eq(&cache(&a), &cache(&b)));
-    let live = b.session(Default::default()).unwrap();
-    let other = b.session(Default::default()).unwrap();
-    drop(a);
-    assert!(Arc::ptr_eq(&cache(&b), &cache(&live.db)));
-    drop(b);
-    let mut stream = live
-        .query("SELECT * FROM sample.tpch.lineitem", &[])
-        .unwrap();
-    std::thread::scope(|scope| {
-        scope.spawn(|| live.cancel());
-        scope.spawn(|| assert_eq!(rows(&other, "SELECT 42").len(), 1));
-    });
-    assert_eq!(stream.next_batch().unwrap_err().code, ErrorCode::Cancelled);
-    assert_eq!(live.progress().phase, "cancelled");
-    assert_eq!(rows(&live, "SELECT 1").len(), 1);
-    assert_eq!(live.progress().phase, "succeeded");
-    drop((live, other, stream));
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
 fn remote_placement_resolves_sources_without_opening_catalogs() {
     let db = Database::open(":memory:", Default::default()).unwrap();
     let session = db.session(Default::default()).unwrap();
@@ -984,4 +611,396 @@ compute="sg""#,
             )
             .is_err()
     );
+}
+
+#[test]
+fn context_sessions_preserve_the_database_tenant_and_read_only_posture() {
+    let tenant = TenantTag::new("baseline", 310).unwrap();
+    let ctx = SessionContext::new()
+        .with_tenant(tenant.clone())
+        .with_read_only(true);
+    let db = Database::from_context(ctx);
+    let session = db.session(Default::default()).unwrap();
+    assert!(
+        session
+            .apply_workspace_text(
+                r#"[catalogs.local]
+type="directory"
+uri="/tmp"
+read_only=false"#
+            )
+            .is_err()
+    );
+    assert_eq!(&session.tenant_for_test(), &tenant);
+    let other = db
+        .session(SessionOptions {
+            tenant_id: Some("analytics".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(other.tenant_for_test().id(), "analytics");
+}
+
+#[test]
+fn embedded_open_validates_directory_and_cache_options() {
+    for settings in [
+        goose_io::CacheSettings {
+            cache_dir: Some(PathBuf::new()),
+            ..Default::default()
+        },
+        goose_io::CacheSettings {
+            cache_block_bytes: 0,
+            ..Default::default()
+        },
+    ] {
+        assert!(
+            Database::open(
+                "",
+                DatabaseOptions {
+                    cache_settings: Some(settings),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+    }
+    let root = std::env::temp_dir();
+    let db = Database::open(
+        "",
+        DatabaseOptions {
+            allow_local_paths: false,
+            allowed_local_roots: vec![root.clone()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        db.baseline_location_policy_for_test()
+            .local
+            .check_path(&root)
+            .is_err()
+    );
+    let db = Database::open(
+        "",
+        DatabaseOptions {
+            allowed_local_roots: vec![root.clone()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        db.baseline_location_policy_for_test()
+            .local
+            .check_path(&root)
+            .is_ok()
+    );
+}
+
+#[test]
+fn parameter_binding_borrows_plain_statements_and_validates_names() {
+    let arg = ("x", ScalarValue::Int64(42));
+    let sql = "SELECT 1";
+    assert!(matches!(
+        bind_params_for_test(sql, &[]).unwrap(),
+        std::borrow::Cow::Borrowed(_)
+    ));
+    assert!(matches!(
+        bind_params_for_test(sql, std::slice::from_ref(&arg)).unwrap(),
+        std::borrow::Cow::Borrowed(_)
+    ));
+    assert!(bind_params_for_test(sql, &[arg.clone(), arg]).is_err());
+    assert!(bind_params_for_test(sql, &[("", ScalarValue::Int64(42))]).is_err());
+    for sql in ["SELECT $missing", "SELECT :missing"] {
+        assert!(
+            bind_params_for_test(sql, &[])
+                .unwrap_err()
+                .to_string()
+                .contains("Missing parameter")
+        );
+    }
+    let session = Database::open(":memory:", Default::default())
+        .unwrap()
+        .session(Default::default())
+        .unwrap();
+    assert!(session.query("SELECT 'unterminated", &[]).is_err());
+    assert_eq!(
+        session
+            .query("SELECT 1; SELECT '$x;:x' -- $x", &[])
+            .unwrap()
+            .collect_with_profile()
+            .unwrap()
+            .0
+            .iter()
+            .flat_map(|b| (0..b.num_rows).map(move |i| b.get_row(i)))
+            .collect::<Vec<_>>(),
+        [vec![ScalarValue::Utf8("$x;:x".into())]]
+    );
+}
+
+#[test]
+fn table_budget_follows_catalog_changes() {
+    let limit = 64 << 20;
+    let db = Database::open(":memory:", Default::default()).unwrap();
+    let unlimited = db.session(Default::default()).unwrap();
+    assert_eq!(unlimited.remaining_table_bytes_for_test(), None);
+    let s = db
+        .session(SessionOptions {
+            memory_limit_bytes: Some(limit),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(s.progress().phase, "idle");
+    assert_eq!(s.remaining_table_bytes_for_test(), Some(limit));
+    rows(
+        &s,
+        "CREATE TEMP TABLE kept AS SELECT * FROM sample.tpch.nation",
+    );
+    let retained = s.remaining_table_bytes_for_test().unwrap();
+    assert!(retained < limit, "{retained}");
+    assert_eq!(s.progress().phase, "succeeded");
+    rows(&s, "DROP TABLE kept");
+    assert_eq!(s.remaining_table_bytes_for_test(), Some(limit));
+    assert!(s.query("SELECT * FROM missing_table", &[]).is_err());
+    assert_eq!(s.remaining_table_bytes_for_test(), Some(limit));
+}
+
+#[test]
+fn writable_sessions_inherit_the_database_workspace_posture() {
+    for allow_local_paths in [false, true] {
+        let db = Database::open(
+            ":memory:",
+            DatabaseOptions {
+                allow_local_paths,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let session = db.session(SessionOptions::default()).unwrap();
+        assert_eq!(
+            matches!(session.posture_for_test(), TrustPosture::TrustedHost),
+            allow_local_paths
+        );
+        assert_eq!(rows(&session, "SELECT 1"), [vec![ScalarValue::Int64(1)]]);
+    }
+}
+
+#[test]
+fn instance_cache_records_parquet_hits_and_closes_on_last_handle() {
+    use std::io::Read;
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    let root = std::env::temp_dir().join(goose_io::new_run_id());
+    std::fs::create_dir_all(&root).unwrap();
+    let db = Database::open(
+        "",
+        DatabaseOptions {
+            scratch_dir: Some(root.join("scratch")),
+            cache_settings: Some(goose_io::CacheSettings {
+                cache_dir: Some(root.join("scratch").join("cache")),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let global = db.global_for_test().clone();
+    let stats = || {
+        let _scope = global.enter();
+        goose_io::caching::process_stats()
+    };
+    let path = root.join("data.parquet");
+    let session = db.session(Default::default()).unwrap();
+    rows(
+        &session,
+        &format!(
+            "COPY (SELECT 6 AS n) TO '{}' (FORMAT PARQUET)",
+            path.display()
+        ),
+    );
+    // 1. Local Parquet reads bypass the remote process object cache (no L1/L2 open or hits).
+    let initial = stats().unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            rows(
+                &session,
+                &format!("SELECT sum(n) FROM read_parquet('{}')", path.display())
+            ),
+            vec![vec![ScalarValue::Int64(6)]]
+        );
+    }
+    let after_local = stats().unwrap();
+    assert_eq!(after_local.startup_mode, "Unopened");
+    assert_eq!(after_local.l1_hits, initial.l1_hits);
+    assert_eq!(after_local.l2_hits, initial.l2_hits);
+    assert_eq!(after_local.peak_disk_bytes, 0);
+
+    // 2. Remote HTTP Parquet reads populate and hit the instance-scoped object cache.
+    let payload = Arc::new(std::fs::read(&path).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let payload_bg = Arc::clone(&payload);
+    let server = std::thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut sock, _)) => {
+                    let _ = sock.set_nonblocking(false);
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        continue;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let method = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().next())
+                        .unwrap_or("GET");
+                    let range = req.lines().find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("range")
+                            .then(|| v.trim().strip_prefix("bytes="))
+                            .flatten()
+                    });
+                    let total = payload_bg.len();
+                    if method == "HEAD" {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = sock.write_all(hdr.as_bytes());
+                    } else if let Some((s, e)) = range.and_then(|r| r.split_once('-')) {
+                        let start = s.parse::<usize>().unwrap_or(0);
+                        let end = e
+                            .parse::<usize>()
+                            .unwrap_or(total.saturating_sub(1))
+                            .min(total.saturating_sub(1));
+                        let slice = &payload_bg[start..=end];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes());
+                        let _ = sock.write_all(slice);
+                    } else {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = sock.write_all(hdr.as_bytes());
+                        let _ = sock.write_all(&payload_bg);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let url = format!("http://{addr}/data.parquet");
+    let query = || {
+        assert_eq!(
+            rows(
+                &session,
+                &format!("SELECT sum(n) FROM read_parquet('{url}')")
+            ),
+            vec![vec![ScalarValue::Int64(6)]]
+        );
+    };
+    query();
+    {
+        let _scope = global.enter();
+        goose_io::run_io(async {
+            goose_io::caching::process_cache()
+                .unwrap()
+                .wait_for_scan_refills()
+                .await;
+        });
+    }
+    let cold = stats().unwrap();
+    query();
+    let warm = stats().unwrap();
+    assert!(warm.l1_hits + warm.l2_hits > cold.l1_hits + cold.l2_hits);
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server.join();
+    drop((session, db));
+    assert!(stats().is_none());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn database_cache_lifetime_and_query_cancellation_are_instance_local() {
+    let dir = std::env::temp_dir().join(goose_io::new_run_id());
+    std::fs::create_dir_all(&dir).unwrap();
+    let open = |name| {
+        Database::open(
+            "",
+            DatabaseOptions {
+                scratch_dir: Some(dir.join(name)),
+                cache_settings: Some(goose_io::CacheSettings {
+                    cache_dir: Some(dir.join(name).join("cache")),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let a = open("a");
+    let b = open("b");
+    let cache = |db: &Database| {
+        let _scope = db.global_for_test().enter();
+        goose_io::caching::process_cache().unwrap()
+    };
+    assert!(!Arc::ptr_eq(&cache(&a), &cache(&b)));
+    let live = b.session(Default::default()).unwrap();
+    let other = b.session(Default::default()).unwrap();
+    drop(a);
+    assert!(Arc::ptr_eq(&cache(&b), &cache(live.database_for_test())));
+    drop(b);
+    let mut stream = live
+        .query("SELECT * FROM sample.tpch.lineitem", &[])
+        .unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| live.cancel());
+        scope.spawn(|| assert_eq!(rows(&other, "SELECT 42").len(), 1));
+    });
+    assert_eq!(stream.next_batch().unwrap_err().code, ErrorCode::Cancelled);
+    assert_eq!(live.progress().phase, "cancelled");
+    assert_eq!(rows(&live, "SELECT 1").len(), 1);
+    assert_eq!(live.progress().phase, "succeeded");
+    drop((live, other, stream));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn explicit_directory_mount_survives_restricted_workspace_updates() {
+    let root = std::env::temp_dir().join(goose_io::new_run_id());
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("orders.csv"), "id\n7\n").unwrap();
+    let db = Database::open(
+        root.to_str().unwrap(),
+        DatabaseOptions {
+            allowed_local_roots: vec![root.clone()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let session = db.session(Default::default()).unwrap();
+    assert!(matches!(
+        session.posture_for_test(),
+        TrustPosture::RemoteUntrusted
+    ));
+    session
+        .apply_workspace_text("[defaults]\nuse='main'")
+        .unwrap();
+    assert_eq!(
+        rows(&session, "SELECT id FROM orders"),
+        [vec![ScalarValue::Int64(7)]]
+    );
+    std::fs::remove_dir_all(root).unwrap();
 }

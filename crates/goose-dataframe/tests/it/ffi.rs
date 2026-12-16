@@ -12,6 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::ffi::CStr;
+use std::ffi::CString;
+use std::ffi::c_char;
+use std::ffi::c_int;
+use std::ptr;
+use std::sync::Arc;
+
+use goose_dataframe::*;
+use parking_lot::Mutex;
+
 #[test]
 fn arrow_stream_slots_have_defined_ownership_after_validation_errors() {
     let mut input = goose_io::export_arrow_stream(goose_ir::Schema::empty(), vec![]);
@@ -41,8 +51,6 @@ fn arrow_stream_slots_have_defined_ownership_after_validation_errors() {
     // SAFETY: The API initializes the slot before returning an error.
     assert!(unsafe { output.assume_init() }.is_released());
 }
-
-use super::*;
 
 #[test]
 fn c_query_exports_empty_dynamic_pivot() {
@@ -84,252 +92,6 @@ fn c_query_exports_empty_dynamic_pivot() {
         }
         goose_session_close(handle);
     }
-}
-
-#[test]
-fn c_query_reports_a_panicking_table_source() {
-    struct PanickingSource;
-
-    impl goose_io::TableSource for PanickingSource {
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
-        fn name(&self) -> &str {
-            "panicking"
-        }
-        fn schema(&self) -> &goose_ir::Schema {
-            panic!("schema discovery panic")
-        }
-        fn estimated_size_bytes(&self) -> Option<u64> {
-            None
-        }
-        fn plan_morsels(
-            &self,
-            _: Option<&[usize]>,
-            _: &[goose_ir::Expr],
-            _: usize,
-        ) -> exn::Result<(Vec<goose_io::IoMorsel>, goose_io::ScanPlanStats), goose_io::IoError>
-        {
-            unreachable!()
-        }
-        fn read_morsel(
-            &self,
-            _: &goose_io::IoMorsel,
-            _: usize,
-        ) -> exn::Result<Vec<goose_vector::RowVector>, goose_io::IoError> {
-            unreachable!()
-        }
-    }
-
-    let mut ctx = crate::SessionContext::new();
-    ctx.register_table("panicking", Arc::new(PanickingSource));
-    let mut db = GooseDatabase(Database::from_context(ctx));
-    let mut output = ArrowArrayStream::empty();
-    // SAFETY: The handle is live and output is writable throughout the calls.
-    unsafe {
-        let handle = goose_session_open(&mut db, ptr::null(), ptr::null_mut());
-        assert_eq!(
-            goose_session_query_arrow_stream(
-                handle,
-                c"SELECT * FROM panicking".as_ptr(),
-                ptr::null(),
-                ptr::null(),
-                &mut output
-            ),
-            -1
-        );
-        assert!(
-            CStr::from_ptr(goose_session_last_error(handle))
-                .to_str()
-                .unwrap()
-                .contains("schema discovery panic")
-        );
-        assert!(output.is_released());
-        assert_eq!((*handle).session.progress().phase, "failed");
-        assert_eq!(
-            goose_session_query_arrow_stream(
-                handle,
-                c"SELECT 1".as_ptr(),
-                ptr::null(),
-                ptr::null(),
-                &mut output
-            ),
-            0
-        );
-        drop(output);
-        goose_session_close(handle);
-    }
-}
-
-#[test]
-fn progress_never_waits_for_a_statement_that_holds_the_catalog() {
-    use std::sync::mpsc;
-    use std::time::Duration;
-
-    use goose_io::IoMorsel;
-    use goose_io::MemoryTableSource;
-    use goose_io::ScanPlanStats;
-    use goose_io::TableSource;
-    use goose_ir::DataType;
-    use goose_ir::Expr;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
-    use goose_ir::Schema;
-    use goose_vector::RowVector;
-    use goose_vector::Vector;
-
-    /// Parks the first morsel read until the test releases it.
-    struct GatedSource {
-        inner: MemoryTableSource,
-        entered: Mutex<Option<mpsc::Sender<()>>>,
-        release: Mutex<mpsc::Receiver<()>>,
-    }
-    impl TableSource for GatedSource {
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
-        fn name(&self) -> &str {
-            self.inner.name()
-        }
-        fn schema(&self) -> &Schema {
-            self.inner.schema()
-        }
-        fn estimated_size_bytes(&self) -> Option<u64> {
-            self.inner.estimated_size_bytes()
-        }
-        fn plan_morsels(
-            &self,
-            projection: Option<&[usize]>,
-            filters: &[Expr],
-            morsel_size: usize,
-        ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), goose_io::IoError> {
-            self.inner.plan_morsels(projection, filters, morsel_size)
-        }
-        fn read_morsel(
-            &self,
-            morsel: &IoMorsel,
-            batch_size: usize,
-        ) -> exn::Result<Vec<RowVector>, goose_io::IoError> {
-            if let Some(entered) = self.entered.lock().take() {
-                entered.send(()).unwrap();
-                self.release
-                    .lock()
-                    .recv_timeout(Duration::from_secs(60))
-                    .unwrap();
-            }
-            self.inner.read_morsel(morsel, batch_size)
-        }
-    }
-
-    const PROBES: usize = 2_000;
-    let limit: u64 = 64 << 20;
-    let schema = Schema::new(vec![Field::new("n", DataType::Int64, false)]);
-    let values = (0..128).map(ScalarValue::Int64).collect::<Vec<_>>();
-    let batch = RowVector::new(
-        Arc::new(schema.clone()),
-        vec![Vector::from_scalars(&DataType::Int64, &values).unwrap()],
-    )
-    .unwrap();
-    let (entered_tx, entered_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel();
-    let mut ctx = crate::SessionContext::new();
-    ctx.register_table(
-        "gated",
-        Arc::new(GatedSource {
-            inner: MemoryTableSource::new("gated", schema, vec![batch]),
-            entered: Mutex::new(Some(entered_tx)),
-            release: Mutex::new(release_rx),
-        }),
-    );
-    let mut db = GooseDatabase(Database::from_context(ctx));
-    let opts = GooseSessionOptions {
-        struct_size: std::mem::size_of::<GooseSessionOptions>(),
-        memory_limit_bytes: limit,
-        num_threads: 1,
-        read_only: 0,
-        tenant_id: ptr::null(),
-    };
-    let read = |handle: *const GooseSession| {
-        let mut out = GooseProgress {
-            struct_size: std::mem::size_of::<GooseProgress>() as u32,
-            phase: u32::MAX,
-            current_stage: 0,
-            total_stages: 0,
-            splits_done: 0,
-            splits_total: 0,
-            rows_scanned: 0,
-            bytes_scanned: 0,
-            spilled_bytes: 0,
-            remaining_table_bytes: 0,
-        };
-        // SAFETY: The handle is live, and out is an initialized, writable GooseProgress.
-        assert_eq!(unsafe { goose_session_progress(handle, &mut out) }, 0);
-        out
-    };
-    // SAFETY: The database and options outlive the call.
-    let handle = unsafe { goose_session_open(&mut db, &opts, ptr::null_mut()) };
-    assert!(!handle.is_null());
-    let before = read(handle);
-    assert_eq!((before.phase, before.remaining_table_bytes), (0, limit));
-
-    // Raw handles are not Send; each thread rebuilds the pointer from its address.
-    let address = handle as usize;
-    let (status, probes) = std::thread::scope(|scope| {
-        let statement = scope.spawn(move || {
-            let mut output = ArrowArrayStream::empty();
-            // SAFETY: The handle stays live until the scope ends, and output is writable.
-            let status = unsafe {
-                goose_session_query_arrow_stream(
-                    address as *mut GooseSession,
-                    c"CREATE TEMP TABLE copied AS SELECT n FROM gated".as_ptr(),
-                    ptr::null(),
-                    ptr::null(),
-                    &mut output,
-                )
-            };
-            drop(output);
-            status
-        });
-        entered_rx.recv_timeout(Duration::from_secs(60)).unwrap();
-        let (probe_tx, probe_rx) = mpsc::channel();
-        scope.spawn(move || {
-            let handle = address as *const GooseSession;
-            // SAFETY: The handle stays live until the scope ends.
-            let session = unsafe { &(*handle).session };
-            let busy = session.statement_holds_catalog();
-            let mut seen = Vec::with_capacity(PROBES);
-            for _ in 0..PROBES {
-                let p = read(handle);
-                seen.push((p.phase, p.current_stage, p.remaining_table_bytes));
-                assert_eq!(session.progress().phase, "running");
-            }
-            let busy = busy && session.statement_holds_catalog();
-            probe_tx.send((busy, seen)).unwrap();
-        });
-        // A reader that waits for the statement cannot finish before the release below.
-        let probes = probe_rx.recv_timeout(Duration::from_secs(30));
-        release_tx.send(()).unwrap();
-        (statement.join().unwrap(), probes)
-    });
-    let (busy, seen) = probes.expect("progress readers waited for the running statement");
-    assert_eq!(status, 0);
-    assert!(
-        busy,
-        "the statement released its locks before the probes ran"
-    );
-    assert_eq!(seen.len(), PROBES);
-    assert!(
-        seen.iter()
-            .all(|&(phase, stage, remaining)| phase == 2 && stage >= 1 && remaining == limit),
-        "{:?}",
-        &seen[..4]
-    );
-
-    let after = read(handle);
-    assert_eq!(after.phase, 3);
-    assert!(after.remaining_table_bytes < limit);
-    // SAFETY: No other call uses the handle.
-    unsafe { goose_session_close(handle) };
 }
 
 #[test]
@@ -685,7 +447,7 @@ fn concurrent_sessions_on_one_database_keep_their_own_tables_and_errors() {
 
 #[test]
 fn c_header_declares_every_exported_symbol() {
-    let ffi_src = include_str!("../ffi.rs");
+    let ffi_src = include_str!("../../src/ffi.rs");
     let header = include_str!("../../include/goose.h");
 
     assert!(header.contains("#ifndef ARROW_C_DATA_INTERFACE"));
@@ -798,6 +560,252 @@ fn ffi_session_last_error_json_preserves_structured_report_and_clears_on_success
 }
 
 #[test]
+fn c_query_reports_a_panicking_table_source() {
+    struct PanickingSource;
+
+    impl goose_io::TableSource for PanickingSource {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn name(&self) -> &str {
+            "panicking"
+        }
+        fn schema(&self) -> &goose_ir::Schema {
+            panic!("schema discovery panic")
+        }
+        fn estimated_size_bytes(&self) -> Option<u64> {
+            None
+        }
+        fn plan_morsels(
+            &self,
+            _: Option<&[usize]>,
+            _: &[goose_ir::Expr],
+            _: usize,
+        ) -> exn::Result<(Vec<goose_io::IoMorsel>, goose_io::ScanPlanStats), goose_io::IoError>
+        {
+            unreachable!()
+        }
+        fn read_morsel(
+            &self,
+            _: &goose_io::IoMorsel,
+            _: usize,
+        ) -> exn::Result<Vec<goose_vector::RowVector>, goose_io::IoError> {
+            unreachable!()
+        }
+    }
+
+    let mut ctx = SessionContext::new();
+    ctx.register_table("panicking", Arc::new(PanickingSource));
+    let mut db = GooseDatabase::from_database_for_test(Database::from_context(ctx));
+    let mut output = ArrowArrayStream::empty();
+    // SAFETY: The handle is live and output is writable throughout the calls.
+    unsafe {
+        let handle = goose_session_open(&mut db, ptr::null(), ptr::null_mut());
+        assert_eq!(
+            goose_session_query_arrow_stream(
+                handle,
+                c"SELECT * FROM panicking".as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                &mut output
+            ),
+            -1
+        );
+        assert!(
+            CStr::from_ptr(goose_session_last_error(handle))
+                .to_str()
+                .unwrap()
+                .contains("schema discovery panic")
+        );
+        assert!(output.is_released());
+        assert_eq!((*handle).session_for_test().progress().phase, "failed");
+        assert_eq!(
+            goose_session_query_arrow_stream(
+                handle,
+                c"SELECT 1".as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                &mut output
+            ),
+            0
+        );
+        drop(output);
+        goose_session_close(handle);
+    }
+}
+
+#[test]
+fn progress_never_waits_for_a_statement_that_holds_the_catalog() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use goose_io::IoMorsel;
+    use goose_io::MemoryTableSource;
+    use goose_io::ScanPlanStats;
+    use goose_io::TableSource;
+    use goose_ir::DataType;
+    use goose_ir::Expr;
+    use goose_ir::Field;
+    use goose_ir::ScalarValue;
+    use goose_ir::Schema;
+    use goose_vector::RowVector;
+    use goose_vector::Vector;
+
+    /// Parks the first morsel read until the test releases it.
+    struct GatedSource {
+        inner: MemoryTableSource,
+        entered: Mutex<Option<mpsc::Sender<()>>>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+    impl TableSource for GatedSource {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+        fn schema(&self) -> &Schema {
+            self.inner.schema()
+        }
+        fn estimated_size_bytes(&self) -> Option<u64> {
+            self.inner.estimated_size_bytes()
+        }
+        fn plan_morsels(
+            &self,
+            projection: Option<&[usize]>,
+            filters: &[Expr],
+            morsel_size: usize,
+        ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), goose_io::IoError> {
+            self.inner.plan_morsels(projection, filters, morsel_size)
+        }
+        fn read_morsel(
+            &self,
+            morsel: &IoMorsel,
+            batch_size: usize,
+        ) -> exn::Result<Vec<RowVector>, goose_io::IoError> {
+            if let Some(entered) = self.entered.lock().take() {
+                entered.send(()).unwrap();
+                self.release
+                    .lock()
+                    .recv_timeout(Duration::from_secs(60))
+                    .unwrap();
+            }
+            self.inner.read_morsel(morsel, batch_size)
+        }
+    }
+
+    const PROBES: usize = 2_000;
+    let limit: u64 = 64 << 20;
+    let schema = Schema::new(vec![Field::new("n", DataType::Int64, false)]);
+    let values = (0..128).map(ScalarValue::Int64).collect::<Vec<_>>();
+    let batch = RowVector::new(
+        Arc::new(schema.clone()),
+        vec![Vector::from_scalars(&DataType::Int64, &values).unwrap()],
+    )
+    .unwrap();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let mut ctx = SessionContext::new();
+    ctx.register_table(
+        "gated",
+        Arc::new(GatedSource {
+            inner: MemoryTableSource::new("gated", schema, vec![batch]),
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(release_rx),
+        }),
+    );
+    let mut db = GooseDatabase::from_database_for_test(Database::from_context(ctx));
+    let opts = GooseSessionOptions {
+        struct_size: std::mem::size_of::<GooseSessionOptions>(),
+        memory_limit_bytes: limit,
+        num_threads: 1,
+        read_only: 0,
+        tenant_id: ptr::null(),
+    };
+    let read = |handle: *const GooseSession| {
+        let mut out = GooseProgress {
+            struct_size: std::mem::size_of::<GooseProgress>() as u32,
+            phase: u32::MAX,
+            current_stage: 0,
+            total_stages: 0,
+            splits_done: 0,
+            splits_total: 0,
+            rows_scanned: 0,
+            bytes_scanned: 0,
+            spilled_bytes: 0,
+            remaining_table_bytes: 0,
+        };
+        // SAFETY: The handle is live, and out is an initialized, writable GooseProgress.
+        assert_eq!(unsafe { goose_session_progress(handle, &mut out) }, 0);
+        out
+    };
+    // SAFETY: The database and options outlive the call.
+    let handle = unsafe { goose_session_open(&mut db, &opts, ptr::null_mut()) };
+    assert!(!handle.is_null());
+    let before = read(handle);
+    assert_eq!((before.phase, before.remaining_table_bytes), (0, limit));
+
+    // Raw handles are not Send; each thread rebuilds the pointer from its address.
+    let address = handle as usize;
+    let (status, probes) = std::thread::scope(|scope| {
+        let statement = scope.spawn(move || {
+            let mut output = ArrowArrayStream::empty();
+            // SAFETY: The handle stays live until the scope ends, and output is writable.
+            let status = unsafe {
+                goose_session_query_arrow_stream(
+                    address as *mut GooseSession,
+                    c"CREATE TEMP TABLE copied AS SELECT n FROM gated".as_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    &mut output,
+                )
+            };
+            drop(output);
+            status
+        });
+        entered_rx.recv_timeout(Duration::from_secs(60)).unwrap();
+        let (probe_tx, probe_rx) = mpsc::channel();
+        scope.spawn(move || {
+            let handle = address as *const GooseSession;
+            // SAFETY: The handle stays live until the scope ends.
+            let session = unsafe { (*handle).session_for_test() };
+            let busy = session.statement_holds_catalog_for_test();
+            let mut seen = Vec::with_capacity(PROBES);
+            for _ in 0..PROBES {
+                let p = read(handle);
+                seen.push((p.phase, p.current_stage, p.remaining_table_bytes));
+                assert_eq!(session.progress().phase, "running");
+            }
+            let busy = busy && session.statement_holds_catalog_for_test();
+            probe_tx.send((busy, seen)).unwrap();
+        });
+        // A reader that waits for the statement cannot finish before the release below.
+        let probes = probe_rx.recv_timeout(Duration::from_secs(30));
+        release_tx.send(()).unwrap();
+        (statement.join().unwrap(), probes)
+    });
+    let (busy, seen) = probes.expect("progress readers waited for the running statement");
+    assert_eq!(status, 0);
+    assert!(
+        busy,
+        "the statement released its locks before the probes ran"
+    );
+    assert_eq!(seen.len(), PROBES);
+    assert!(
+        seen.iter()
+            .all(|&(phase, stage, remaining)| phase == 2 && stage >= 1 && remaining == limit),
+        "{:?}",
+        &seen[..4]
+    );
+
+    let after = read(handle);
+    assert_eq!(after.phase, 3);
+    assert!(after.remaining_table_bytes < limit);
+    // SAFETY: No other call uses the handle.
+    unsafe { goose_session_close(handle) };
+}
+
+#[test]
 fn options_and_progress_support_prefix_compatible_abi_evolution() {
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -822,9 +830,9 @@ fn options_and_progress_support_prefix_compatible_abi_evolution() {
     };
     // SAFETY: v1_opts is initialized for its declared struct_size bytes.
     let extended = unsafe {
-        options::<ExtendedSessionOptions>(
+        ffi::read_options_for_test::<ExtendedSessionOptions>(
             (&raw const v1_opts).cast::<ExtendedSessionOptions>(),
-            V1_SESSION_OPTIONS_SIZE,
+            ffi::V1_SESSION_OPTIONS_SIZE_FOR_TEST,
         )
     }
     .unwrap()

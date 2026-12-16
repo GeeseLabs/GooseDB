@@ -529,81 +529,23 @@ fn open_sample_scan(
     Ok(source)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::sql_fixture::SqlFixture;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub fn scan_uri_key_for_test(
+    format: &str,
+    location: &str,
+    options: &BTreeMap<String, String>,
+) -> exn::Result<String, goose_io::IoError> {
+    scan_uri_key(format, location, options)
+}
 
-    #[test]
-    fn ndjson_scan_uri_supports_filename_and_error_options() {
-        let path = std::env::temp_dir().join(format!("{}.ndjson", goose_io::new_run_id()));
-        std::fs::write(&path, b"{\"value\":7}\ninvalid\n").unwrap();
-        let location = path.to_str().unwrap();
-        let options = BTreeMap::from([
-            ("filename".into(), "true".into()),
-            ("ignore_errors".into(), "true".into()),
-        ]);
-        let uri = scan_uri_key("ndjson", location, &options).unwrap();
-        let session = SessionContext::new();
-        let batches = session.fixture_table(&uri).unwrap().collect().unwrap();
-        assert_eq!(batches.iter().map(|batch| batch.num_rows).sum::<usize>(), 1);
-        assert_eq!(
-            batches[0].get_row(0),
-            [
-                goose_ir::ScalarValue::Int64(7),
-                goose_ir::ScalarValue::Utf8(location.to_owned())
-            ]
-        );
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn csv_sql_options_preserve_codes_and_pad_short_rows() {
-        let path = std::env::temp_dir().join(format!("{}.csv", goose_io::new_run_id()));
-        std::fs::write(&path, b"code,label\n001,\"a\\\"b\"\n002\n").unwrap();
-        let sql = format!(
-            r"SELECT code, label FROM read_csv('{}', header=true, all_varchar=true, sample_size=1, escape='\\', null_padding=true) ORDER BY code",
-            path.display()
-        );
-        let ctx = SessionContext::new();
-        let batches = ctx.fixture_query(&sql).unwrap().collect().unwrap();
-        let rows: Vec<_> = batches
-            .iter()
-            .flat_map(|b| (0..b.num_rows).map(|i| b.get_row(i)))
-            .collect();
-        use goose_ir::ScalarValue;
-        assert_eq!(
-            rows,
-            [
-                vec![
-                    ScalarValue::Utf8("001".into()),
-                    ScalarValue::Utf8("a\"b".into())
-                ],
-                vec![
-                    ScalarValue::Utf8("002".into()),
-                    ScalarValue::Null(goose_ir::DataType::Utf8)
-                ],
-            ]
-        );
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn bare_names_do_not_probe_the_current_directory() {
-        let existing = "Cargo.toml";
-        assert!(std::path::Path::new(existing).is_file());
-        for session in [
-            SessionContext::new(),
-            SessionContext::new()
-                .with_location_policy(goose_io::LocationPolicy::confined(Vec::new())),
-        ] {
-            for name in [existing, "events", "missing-fixture-name"] {
-                assert!(
-                    session.inspect_adhoc_location(name).unwrap().is_none(),
-                    "{name}"
-                );
-            }
-            assert!(session.inspect_adhoc_location("./Cargo.toml").is_err());
-        }
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+impl SessionContext {
+    pub fn inspect_adhoc_location_for_test(
+        &self,
+        name: &str,
+    ) -> exn::Result<Option<Arc<dyn TableSource>>, goose_io::IoError> {
+        self.inspect_adhoc_location(name)
     }
 }

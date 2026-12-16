@@ -12,12 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
+use goose_dataframe::*;
+use goose_io::IoError;
+use goose_io::TableSource;
+use goose_io::iceberg::rest_client::TableIdentifier;
 use goose_io::workspace::TrustPosture;
+use goose_io::workspace::WorkspaceSpec;
+use goose_ir::ScalarValue;
+use goose_ir::Schema;
 
-use super::*;
+use crate::WorkspaceTestExt;
 use crate::sql_fixture::SqlFixture;
 
 fn scalar(output: SqlOutput) -> ScalarValue {
@@ -43,7 +51,7 @@ stage_execution_mode = "batch""#,
         .unwrap();
     let mut child = session.fork().with_restricted_runtime(true);
     child
-        .edit_workspace(
+        .edit_restricted_workspace(
             r#"[defaults]
 stage_execution_mode = "interactive""#,
         )
@@ -51,7 +59,7 @@ stage_execution_mode = "interactive""#,
     assert_eq!(child.config().stage_execution_mode, Interactive);
     assert!(
         child
-            .edit_workspace(
+            .edit_restricted_workspace(
                 r#"[defaults]
 stage_execution_mode = "stream""#
             )
@@ -67,62 +75,6 @@ stage_execution_mode = "stream""#
         .unwrap();
     assert_eq!(session.config().stage_execution_mode, Auto);
     assert_eq!(child.config().stage_execution_mode, Batch);
-}
-
-#[test]
-fn operator_storage_credentials_follow_mount_authority_in_confined_sessions() {
-    let mut baseline = SessionContext::new();
-    baseline
-        .edit_workspace(
-            r#"[auth.warehouse]
-type="s3"
-access_key_id.literal="warehouse-id"
-secret_access_key.literal="warehouse-key"
-[auth.delegated]
-type="s3"
-access_key_id.literal="scoped-id"
-secret_access_key.literal="scoped-key"
-scope="s3://archive/delegated"
-[catalogs.warehouse]
-type="directory"
-uri="s3://archive/root"
-read_only=false"#,
-        )
-        .unwrap();
-    let mut session = baseline.fork().with_restricted_runtime(true);
-    session.set_location_policy(goose_io::LocationPolicy::confined(Vec::new()));
-    session
-        .edit_workspace(
-            r#"[catalogs.client]
-type="directory"
-uri="s3://archive/root"
-read_only=false"#,
-        )
-        .unwrap();
-    let runtime = session.runtime_context();
-    let root = "s3://archive/root/chunk.parquet";
-    assert!(
-        session
-            .mount_credentials(runtime.mounts().get("warehouse").unwrap(), root)
-            .unwrap()
-            .for_location_now(root)
-            .is_some()
-    );
-    assert!(
-        session
-            .mount_credentials(runtime.mounts().get("client").unwrap(), root)
-            .unwrap()
-            .is_empty()
-    );
-    assert!(session.credentials_for_location(root).unwrap().is_empty());
-    let delegated = "s3://archive/delegated/chunk.parquet";
-    assert!(
-        session
-            .credentials_for_location(delegated)
-            .unwrap()
-            .for_location_now(delegated)
-            .is_some()
-    );
 }
 
 #[test]
@@ -378,10 +330,10 @@ auth='host'"#,
 type='bearer'
 token.file='/tmp/some-file'"#,
     ] {
-        assert!(session.edit_workspace(invalid).is_err());
+        assert!(session.edit_restricted_workspace(invalid).is_err());
     }
     session
-        .edit_workspace(
+        .edit_restricted_workspace(
             r#"[auth.client]
 type='bearer'
 token.literal="sample-client-value"
@@ -493,6 +445,164 @@ read_only=false"#,
 }
 
 #[test]
+fn workspace_query_budgets_intersect_the_host_and_ambient_limits() {
+    use goose_io::workspace::TrustPosture;
+    use goose_io::workspace::WorkspaceFormat;
+    use goose_io::workspace::parse_str;
+    use goose_vector::ScanByteBudget;
+    let mut ctx = SessionContext::new();
+    let budget = ScanByteBudget::tracked(Some(100));
+    budget
+        .set_read_limits(goose_vector::ReadLimits {
+            max_inflight: std::num::NonZeroU32::new(4),
+            ..Default::default()
+        })
+        .unwrap();
+    ctx.set_scan_byte_budget_for_test(budget);
+    for (requested, expected) in [(200, 100), (50, 50)] {
+        let spec = parse_str(
+            &format!("version: 1\nlimits: {{max_scan_bytes: {requested}, max_inflight_reads: 8}}"),
+            WorkspaceFormat::Yaml,
+        )
+        .unwrap();
+        ctx.apply_workspace(&spec, TrustPosture::TrustedHost)
+            .unwrap();
+        let limits = ctx.runtime_context().workspace_limits();
+        let budget = ctx.workspace_budget_for_test(&limits).unwrap();
+        assert_eq!(budget.remaining(), Some(expected));
+        assert_eq!(budget.read_limits().unwrap().max_inflight.unwrap().get(), 4);
+        let _scope = ScanByteBudget::tracked(Some(10)).enter();
+        assert_eq!(
+            ctx.workspace_budget_for_test(&limits).unwrap().remaining(),
+            Some(10)
+        );
+    }
+}
+
+#[test]
+fn workspace_scopes_charge_the_ambient_ledger_and_remote_reader() {
+    use goose_vector::ScanByteBudget;
+
+    let remote = Arc::new(AtomicUsize::new(0));
+    let bytes = remote.clone();
+    let ambient = ScanByteBudget::tracked(Some(100)).with_remote_charge(Some(Arc::new(move |n| {
+        bytes.fetch_add(n, Ordering::Relaxed);
+        Ok(())
+    })));
+    let _caller = ambient.enter();
+    let ctx = SessionContext::new();
+    let limits = goose_io::workspace::WorkspaceLimits {
+        max_scan_bytes: Some(60),
+        ..Default::default()
+    };
+    for (cap, remaining) in [(60, 40), (40, 0)] {
+        let child = ctx.workspace_budget_for_test(&limits).unwrap();
+        let _scope = child.enter();
+        assert_eq!(child.remaining(), Some(cap));
+        assert_eq!(ambient.remaining(), Some(cap + remaining));
+        ScanByteBudget::current().charge(cap as usize).unwrap();
+        assert_eq!(child.remaining(), Some(0));
+        assert!(child.charge(1).is_err());
+        assert_eq!(ambient.remaining(), Some(remaining));
+        assert_eq!(remote.load(Ordering::Relaxed), (100 - remaining) as usize);
+    }
+}
+
+#[test]
+fn external_storage_protects_equivalent_remote_keys_and_directory_prefixes() {
+    use goose_io::workspace::TrustPosture;
+    use goose_io::workspace::WorkspaceFormat;
+    use goose_io::workspace::parse_str;
+
+    let mut session = SessionContext::new();
+    session
+        .register_format_driver(Arc::new(CountingDriver::default()))
+        .unwrap();
+    let workspace = parse_str(
+        "version: 1\ntables: {saved: {uri: 's3://corp/data/region.counting'}}",
+        WorkspaceFormat::Yaml,
+    )
+    .unwrap();
+    session
+        .apply_workspace(&workspace, TrustPosture::TrustedHost)
+        .unwrap();
+    for target in [
+        "s3a://corp/data/region.counting",
+        "s3://corp/d%61ta",
+        "s3://corp/data/region.counting/part.parquet",
+    ] {
+        let error = session
+            .validate_write_location_for_test(target)
+            .unwrap_err();
+        assert!(
+            error.message.contains("Workspace relation is read-only"),
+            "{error}"
+        );
+    }
+    session
+        .validate_write_location_for_test("s3://corp/data/region.counting-more")
+        .unwrap();
+}
+
+#[test]
+fn operator_storage_credentials_follow_mount_authority_in_confined_sessions() {
+    let mut baseline = SessionContext::new();
+    baseline
+        .apply_workspace_text(
+            r#"[auth.warehouse]
+type="s3"
+access_key_id.literal="warehouse-id"
+secret_access_key.literal="warehouse-key"
+[auth.delegated]
+type="s3"
+access_key_id.literal="scoped-id"
+secret_access_key.literal="scoped-key"
+scope="s3://archive/delegated"
+[catalogs.warehouse]
+type="directory"
+uri="s3://archive/root"
+read_only=false"#,
+            goose_io::workspace::TrustPosture::TrustedHost,
+        )
+        .unwrap();
+    let mut session = baseline.fork().with_restricted_runtime(true);
+    session.set_location_policy(goose_io::LocationPolicy::confined(Vec::new()));
+    session
+        .apply_workspace_text(
+            r#"[catalogs.client]
+type="directory"
+uri="s3://archive/root"
+read_only=false"#,
+            goose_io::workspace::TrustPosture::RemoteUntrusted,
+        )
+        .unwrap();
+    let runtime = session.runtime_context();
+    let root = "s3://archive/root/chunk.parquet";
+    assert!(
+        session
+            .mount_credentials_for_test(runtime.mounts().get("warehouse").unwrap(), root)
+            .unwrap()
+            .for_location_now(root)
+            .is_some()
+    );
+    assert!(
+        session
+            .mount_credentials_for_test(runtime.mounts().get("client").unwrap(), root)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(session.credentials_for_location(root).unwrap().is_empty());
+    let delegated = "s3://archive/delegated/chunk.parquet";
+    assert!(
+        session
+            .credentials_for_location(delegated)
+            .unwrap()
+            .for_location_now(delegated)
+            .is_some()
+    );
+}
+
+#[test]
 fn workspace_credentials_defaults_and_mount_authority() {
     use goose_io::workspace::TrustPosture;
     use goose_io::workspace::WorkspaceFormat;
@@ -533,9 +643,14 @@ catalogs:
         24
     );
     let store = runtime.mounts().get("store").unwrap();
-    let creds = ctx.mount_credentials(store, "s3://bucket/root/x").unwrap();
+    let creds = ctx
+        .mount_credentials_for_test(store, "s3://bucket/root/x")
+        .unwrap();
     assert!(!creds.is_empty());
-    assert!(ctx.mount_credentials(store, "s3://bucket/other").is_err());
+    assert!(
+        ctx.mount_credentials_for_test(store, "s3://bucket/other")
+            .is_err()
+    );
     let lake = runtime.mounts().get("lake").unwrap();
     assert_eq!(lake.prefix.as_deref(), Some("ref"));
     lake.rest_client(runtime.secrets()).unwrap();
@@ -550,104 +665,4 @@ catalogs:
             .apply_workspace(&spec, TrustPosture::TrustedHost)
             .is_err()
     );
-}
-
-#[test]
-fn workspace_query_budgets_intersect_the_host_and_ambient_limits() {
-    use goose_io::workspace::TrustPosture;
-    use goose_io::workspace::WorkspaceFormat;
-    use goose_io::workspace::parse_str;
-    use goose_vector::ScanByteBudget;
-    let mut ctx = SessionContext::new();
-    ctx.config.scan_byte_budget = ScanByteBudget::tracked(Some(100));
-    ctx.config
-        .scan_byte_budget
-        .set_read_limits(goose_vector::ReadLimits {
-            max_inflight: std::num::NonZeroU32::new(4),
-            ..Default::default()
-        })
-        .unwrap();
-    for (requested, expected) in [(200, 100), (50, 50)] {
-        let spec = parse_str(
-            &format!("version: 1\nlimits: {{max_scan_bytes: {requested}, max_inflight_reads: 8}}"),
-            WorkspaceFormat::Yaml,
-        )
-        .unwrap();
-        ctx.apply_workspace(&spec, TrustPosture::TrustedHost)
-            .unwrap();
-        let limits = ctx.runtime_context().workspace_limits();
-        let budget = ctx.workspace_budget(&limits, None, None).unwrap();
-        assert_eq!(budget.remaining(), Some(expected));
-        assert_eq!(budget.read_limits().unwrap().max_inflight.unwrap().get(), 4);
-        let _scope = ScanByteBudget::tracked(Some(10)).enter();
-        assert_eq!(
-            ctx.workspace_budget(&limits, None, None)
-                .unwrap()
-                .remaining(),
-            Some(10)
-        );
-    }
-}
-
-#[test]
-fn workspace_scopes_charge_the_ambient_ledger_and_remote_reader() {
-    use goose_vector::ScanByteBudget;
-
-    let remote = Arc::new(AtomicUsize::new(0));
-    let bytes = remote.clone();
-    let ambient = ScanByteBudget::tracked(Some(100)).with_remote_charge(Some(Arc::new(move |n| {
-        bytes.fetch_add(n, Ordering::Relaxed);
-        Ok(())
-    })));
-    let _caller = ambient.enter();
-    let ctx = SessionContext::new();
-    let limits = goose_io::workspace::WorkspaceLimits {
-        max_scan_bytes: Some(60),
-        ..Default::default()
-    };
-    for (cap, remaining) in [(60, 40), (40, 0)] {
-        let child = ctx.workspace_budget(&limits, None, None).unwrap();
-        let _scope = child.enter();
-        assert_eq!(child.remaining(), Some(cap));
-        assert_eq!(ambient.remaining(), Some(cap + remaining));
-        ScanByteBudget::current().charge(cap as usize).unwrap();
-        assert_eq!(child.remaining(), Some(0));
-        assert!(child.charge(1).is_err());
-        assert_eq!(ambient.remaining(), Some(remaining));
-        assert_eq!(remote.load(Ordering::Relaxed), (100 - remaining) as usize);
-    }
-}
-
-#[test]
-fn external_storage_protects_equivalent_remote_keys_and_directory_prefixes() {
-    use goose_io::workspace::TrustPosture;
-    use goose_io::workspace::WorkspaceFormat;
-    use goose_io::workspace::parse_str;
-
-    let mut session = SessionContext::new();
-    session
-        .register_format_driver(Arc::new(CountingDriver::default()))
-        .unwrap();
-    let workspace = parse_str(
-        "version: 1\ntables: {saved: {uri: 's3://corp/data/region.counting'}}",
-        WorkspaceFormat::Yaml,
-    )
-    .unwrap();
-    session
-        .apply_workspace(&workspace, TrustPosture::TrustedHost)
-        .unwrap();
-    for target in [
-        "s3a://corp/data/region.counting",
-        "s3://corp/d%61ta",
-        "s3://corp/data/region.counting/part.parquet",
-    ] {
-        let error = session.validate_write_location(target).unwrap_err();
-        assert!(
-            error.message.contains("Workspace relation is read-only"),
-            "{error}"
-        );
-    }
-    session
-        .validate_write_location("s3://corp/data/region.counting-more")
-        .unwrap();
 }

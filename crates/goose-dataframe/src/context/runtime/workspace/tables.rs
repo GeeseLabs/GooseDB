@@ -205,67 +205,16 @@ impl SessionContext {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use goose_ir::ScalarValue;
-
-    use super::*;
-    use crate::SqlOutput;
-
-    #[test]
-    fn explicit_parquet_readers_preserve_worker_configuration_with_and_without_hive() {
-        let dir = tempfile::tempdir().unwrap();
-        let partition = dir.path().join("part=7");
-        std::fs::create_dir(&partition).unwrap();
-        let mut session = SessionContext::new();
-        let SqlOutput::Rows {
-            schema, batches, ..
-        } = session.execute_etl_sql("SELECT 42 AS id").unwrap()
-        else {
-            panic!("expected rows")
-        };
-        goose_io::write_parquet_file(&partition.join("data.parquet"), &schema, &batches, 1)
-            .unwrap();
-        let locations = [dir.path().display().to_string()];
-        let grants = vec![(
-            locations[0].clone(),
-            vec![("client.region".into(), "test".into())],
-            None,
-        )];
-        let credentials = StorageCredentials::from_wire_entries(grants.clone()).unwrap();
-        for hive_partitioning in [true, false] {
-            let local = session
-                .external_source(
-                    "events",
-                    &TableFormatSpec::Parquet { hive_partitioning },
-                    &locations,
-                    credentials.clone(),
-                )
-                .unwrap();
-            assert_eq!(local.storage_credentials_wire(), grants);
-            assert_eq!(
-                local.schema().fields().iter().any(|f| f.name == "part"),
-                hive_partitioning
-            );
-            let payload = local.encode_stage_source(&[]).unwrap().unwrap();
-            let worker = goose_io::stage_scan::decode_stage_source(
-                "events",
-                local.schema(),
-                &payload,
-                local.storage_credentials_wire(),
-            )
-            .unwrap();
-            assert_eq!(worker.storage_credentials_wire(), grants);
-            assert_eq!(worker.schema(), local.schema());
-            for reader in [local, worker] {
-                session.register_table("events", reader);
-                let SqlOutput::Rows { batches, .. } =
-                    session.execute_etl_sql("SELECT id FROM events").unwrap()
-                else {
-                    panic!("expected rows")
-                };
-                assert_eq!(batches[0].get_row(0), vec![ScalarValue::Int64(42)]);
-            }
-        }
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+impl SessionContext {
+    pub fn external_source_for_test(
+        &self,
+        name: &str,
+        format: &TableFormatSpec,
+        locations: &[String],
+        credentials: StorageCredentials,
+    ) -> exn::Result<Arc<dyn TableSource>, IoError> {
+        self.external_source(name, format, locations, credentials)
     }
 }

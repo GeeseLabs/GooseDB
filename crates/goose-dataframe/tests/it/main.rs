@@ -12,11 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod allocator;
 mod arrow_c_ffi;
+mod context;
 mod cooperative_scan;
+mod database;
+mod ddl;
 mod distributed_exchange;
 mod external_spill;
+mod ffi;
 mod format_spi;
+mod internals;
 #[path = "../../../goose-test-utils/src/sql_fixture.rs"]
 pub mod sql_fixture;
 #[path = "../../../goose-test-utils/src/test_dir.rs"]
@@ -24,6 +35,30 @@ mod test_dir;
 
 mod parquet_extrema;
 mod parquet_fixture;
+mod runtime;
+mod sample_load;
+mod session_metadata;
+
+pub(crate) trait WorkspaceTestExt {
+    fn edit_workspace(&mut self, text: &str) -> exn::Result<(), goose_dataframe::DataFrameError>;
+    fn edit_restricted_workspace(
+        &mut self,
+        text: &str,
+    ) -> exn::Result<(), goose_dataframe::DataFrameError>;
+}
+
+impl WorkspaceTestExt for goose_dataframe::SessionContext {
+    fn edit_workspace(&mut self, text: &str) -> exn::Result<(), goose_dataframe::DataFrameError> {
+        self.apply_workspace_text(text, goose_io::workspace::TrustPosture::TrustedHost)
+    }
+
+    fn edit_restricted_workspace(
+        &mut self,
+        text: &str,
+    ) -> exn::Result<(), goose_dataframe::DataFrameError> {
+        self.apply_workspace_text(text, goose_io::workspace::TrustPosture::RemoteUntrusted)
+    }
+}
 
 fn fixture_output(
     ctx: &goose_dataframe::SessionContext,
