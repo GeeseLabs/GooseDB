@@ -61,7 +61,7 @@ use super::equivalence::Enforced;
 use super::equivalence::join_exprs_safe;
 use crate::OptimizerRule;
 
-/// Pushes predicates down through `Project`, `SubqueryAlias`, `Aggregate` (group keys only),
+/// Pushes predicates down through `Project`, `Aggregate` (group keys only),
 /// `Join` (respecting outer-join semantics and extracting equijoin keys), and into
 /// `TableScan.filters`.
 pub struct PredicatePushdown;
@@ -690,8 +690,7 @@ pub(super) fn existing_filter_nodes(mut plan: &LogicalPlan) -> usize {
     let mut total = 0usize;
     loop {
         match plan {
-            LogicalPlan::SubqueryAlias { input, .. }
-            | LogicalPlan::Project { input, .. }
+            LogicalPlan::Project { input, .. }
             | LogicalPlan::Distinct { input }
             | LogicalPlan::Sort { input, .. }
             | LogicalPlan::Window { input, .. }
@@ -2024,15 +2023,6 @@ fn push_filter_through(
             let next_known = keep.is_empty().then_some(existing);
             Ok((Transformed::yes(wrap_filter(input, keep)), next_known))
         }
-        LogicalPlan::SubqueryAlias {
-            input: sub_input,
-            alias,
-            ..
-        } => {
-            let stripped = strip_qualifier(predicate, alias)?;
-            push_child_filter_tracked(sub_input, vec![stripped], analysis);
-            Ok((Transformed::yes(input), known_child_nodes))
-        }
         LogicalPlan::Aggregate {
             default_groups,
             input: agg_input,
@@ -2690,20 +2680,6 @@ fn legacy_join_side(
         (true, true) => JoinSide::Both,
         _ => JoinSide::Neither,
     }
-}
-
-fn strip_qualifier(expr: Expr, alias: &str) -> Result<Expr, IrError> {
-    let res = goose_ir::transform_expr_up_infallible(expr, &mut |mut node| match &mut node {
-        Expr::Column {
-            qualifier: q @ Some(_),
-            ..
-        } if q.as_deref() == Some(alias) => {
-            *q = None;
-            Transformed::yes(node)
-        }
-        _ => Transformed::no(node),
-    });
-    Ok(res.data)
 }
 
 /// Extract common conjuncts so a join key present in every OR arm can become a hash key.
@@ -5204,37 +5180,25 @@ mod tests {
                 Field::new("s", DataType::Utf8, false),
             ]),
         };
-        let fallible_left = LogicalPlan::SubqueryAlias {
-            input: Box::new(LogicalPlan::Project {
-                input: Box::new(bad_vals),
-                exprs: vec![
-                    col_typed(None, "x", DataType::Int64),
-                    col_typed(None, "y", DataType::Int64),
-                    Expr::Cast {
-                        expr: Box::new(col_typed(None, "s", DataType::Utf8)),
-                        data_type: DataType::Int64,
-                    }
-                    .alias("n"),
-                ],
-                schema: Schema::new(vec![
-                    Field::new("x", DataType::Int64, false),
-                    Field::new("y", DataType::Int64, false),
-                    Field::new("n", DataType::Int64, true),
-                ]),
-            }),
-            alias: "l".into(),
+        let fallible_left = LogicalPlan::Project {
+            input: Box::new(bad_vals),
+            exprs: vec![
+                col_typed(None, "x", DataType::Int64),
+                col_typed(None, "y", DataType::Int64),
+                Expr::Cast {
+                    expr: Box::new(col_typed(None, "s", DataType::Utf8)),
+                    data_type: DataType::Int64,
+                }
+                .alias("n"),
+            ],
             schema: Schema::new(vec![
                 Field::new("x", DataType::Int64, false).with_qualifier("l"),
                 Field::new("y", DataType::Int64, false).with_qualifier("l"),
                 Field::new("n", DataType::Int64, true).with_qualifier("l"),
             ]),
         };
-        let right_vals = LogicalPlan::SubqueryAlias {
-            input: Box::new(LogicalPlan::Values {
-                rows: vec![vec![ScalarValue::Int64(5)], vec![ScalarValue::Int64(6)]],
-                schema: Schema::new(vec![Field::new("k", DataType::Int64, false)]),
-            }),
-            alias: "r".into(),
+        let right_vals = LogicalPlan::Values {
+            rows: vec![vec![ScalarValue::Int64(5)], vec![ScalarValue::Int64(6)]],
             schema: Schema::new(vec![
                 Field::new("k", DataType::Int64, false).with_qualifier("r"),
             ]),

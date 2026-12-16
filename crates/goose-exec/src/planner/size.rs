@@ -292,7 +292,7 @@ pub(super) struct PlanSizer<'a> {
     catalog: &'a HashMap<String, Arc<dyn TableSource>>,
     stats: Option<&'a dyn goose_ir::StatisticsProvider>,
     ctes: HashMap<u64, PlanSizeEstimate>,
-    cte_partitionings: HashMap<u64, Option<Partitioning>>,
+    cte_partitionings: HashMap<u64, (Schema, Option<Partitioning>)>,
     parent_exchange_benefit: Option<u64>,
     pub(super) search: properties::Search,
 }
@@ -484,11 +484,52 @@ impl<'a> PlanSizer<'a> {
         let est = self.size(plan);
         self.ctes.insert(id, est);
     }
-    pub fn record_cte_partitioning(&mut self, id: u64, partitioning: Option<Partitioning>) {
-        self.cte_partitionings.insert(id, partitioning);
+    pub fn record_cte_partitioning(
+        &mut self,
+        id: u64,
+        schema: Schema,
+        partitioning: Option<Partitioning>,
+    ) {
+        self.cte_partitionings.insert(id, (schema, partitioning));
     }
-    pub fn cte_partitioning(&self, id: u64) -> Option<Partitioning> {
-        self.cte_partitionings.get(&id).cloned().flatten()
+    pub fn cte_partitioning(&self, id: u64, consumer_schema: &Schema) -> Option<Partitioning> {
+        let (producer_schema, part) = self.cte_partitionings.get(&id)?;
+        let part = part.as_ref()?;
+        match part {
+            Partitioning::Hash(keys, n) => {
+                if producer_schema == consumer_schema {
+                    return Some(Partitioning::Hash(keys.clone(), *n));
+                }
+                let slots =
+                    goose_ir::properties::cte_replay_slots(producer_schema, consumer_schema);
+                let mut producer_to_consumer = vec![None; producer_schema.len()];
+                for (consumer_idx, src) in slots.into_iter().enumerate() {
+                    if let Some(producer_idx) = src {
+                        producer_to_consumer[producer_idx] = Some(consumer_idx);
+                    }
+                }
+                let remapped: Option<Vec<Expr>> = keys
+                    .iter()
+                    .map(|key| {
+                        goose_ir::transform_expr_up_opt(key.clone(), &mut |e| {
+                            if matches!(e, Expr::Column { .. }) {
+                                let p_slot =
+                                    goose_ir::properties::column_slot(&e, producer_schema)?;
+                                let c_slot = producer_to_consumer.get(p_slot).copied().flatten()?;
+                                Some(goose_ir::Transformed::yes(col_ref(
+                                    consumer_schema.field(c_slot),
+                                )))
+                            } else {
+                                Some(goose_ir::Transformed::no(e))
+                            }
+                        })
+                        .map(|t| t.data)
+                    })
+                    .collect();
+                remapped.map(|keys| Partitioning::Hash(keys, *n))
+            }
+            other => Some(other.clone()),
+        }
     }
     fn overlay(&self) -> cardinality::CatalogStatsOverlay<'a> {
         cardinality::CatalogStatsOverlay::new(self.catalog, self.stats)
@@ -749,9 +790,9 @@ impl<'a> PlanSizer<'a> {
                 LogicalPlan::Limit { fetch: Some(n), .. } | LogicalPlan::TopN { fetch: n, .. } => {
                     return Some(*n as u64);
                 }
-                LogicalPlan::Project { input, .. }
-                | LogicalPlan::Filter { input, .. }
-                | LogicalPlan::SubqueryAlias { input, .. } => plan = input,
+                LogicalPlan::Project { input, .. } | LogicalPlan::Filter { input, .. } => {
+                    plan = input
+                }
                 _ => return None,
             }
         }
@@ -811,9 +852,7 @@ impl<'a> PlanSizer<'a> {
                 let c = self.size(input);
                 reshape(c, c.est_rows, &input.schema(), schema)
             }
-            LogicalPlan::Sort { input, .. } | LogicalPlan::SubqueryAlias { input, .. } => {
-                self.size(input)
-            }
+            LogicalPlan::Sort { input, .. } => self.size(input),
             LogicalPlan::TopN { input, .. }
             | LogicalPlan::Limit { input, .. }
             | LogicalPlan::Distinct { input } => {

@@ -75,7 +75,6 @@ std::thread_local! {
 
 #[derive(Default, PartialEq, Eq, Hash)]
 struct SubqueryIdentity {
-    aliases: Vec<String>,
     names: Vec<(Option<String>, String)>,
     schemas: Vec<Vec<FieldIdentity>>,
     literals: Vec<LiteralEncoding>,
@@ -141,10 +140,6 @@ impl SubqueryIdentity {
             | LogicalPlan::SetOperation { schema, .. }
             | LogicalPlan::Union { schema, .. }
             | LogicalPlan::EmptyRelation { schema, .. } => self.fields(&schema.fields),
-            LogicalPlan::SubqueryAlias { alias, schema, .. } => {
-                self.aliases.push(alias.clone());
-                self.fields(&schema.fields);
-            }
             LogicalPlan::TableScan(spec) => self.fields(&spec.projected_schema().fields),
             LogicalPlan::Unnest { fields, .. } => self.fields(fields),
             LogicalPlan::WithCtes { .. }

@@ -225,6 +225,31 @@ pub fn cte_replay_slots(producer: &Schema, consumer: &Schema) -> Vec<Option<usiz
     if producer == consumer {
         return (0..consumer.len()).map(Some).collect();
     }
+    if producer.len() == consumer.len()
+        && producer.fields.iter().zip(&consumer.fields).all(|(p, c)| {
+            c.column_id().is_bound()
+                && p.name == c.name
+                && p.data_type == c.data_type
+                && p.nullable == c.nullable
+        })
+    {
+        let fresh = if producer.len() <= 16 {
+            consumer
+                .fields
+                .iter()
+                .all(|c| producer.index_of_id(c.column_id()).is_none())
+        } else {
+            let producer_ids: std::collections::HashSet<_> =
+                producer.fields.iter().filter_map(|f| f.id).collect();
+            consumer
+                .fields
+                .iter()
+                .all(|c| !producer_ids.contains(&c.column_id()))
+        };
+        if fresh {
+            return (0..consumer.len()).map(Some).collect();
+        }
+    }
     let index = SchemaSlotIndex::new(producer);
     let mut slots = Vec::with_capacity(consumer.len());
     let mut first = vec![None; producer.len()];
@@ -1243,7 +1268,6 @@ impl LogicalProperties {
             TableScan(_) => Self::default(),
             CteRef { .. } => Self::default(),
             WithCtes { .. } => children.last().unwrap_or_default(),
-            SubqueryAlias { .. } => next(),
             Project {
                 input,
                 exprs,
@@ -1553,7 +1577,6 @@ fn node_is_infallible(plan: &LogicalPlan, input_schemas: &[&Schema]) -> bool {
         LogicalPlan::Values { .. }
         | LogicalPlan::EmptyRelation { .. }
         | LogicalPlan::Limit { .. }
-        | LogicalPlan::SubqueryAlias { .. }
         | LogicalPlan::Distinct { .. }
         | LogicalPlan::WithCtes { .. } => true,
         LogicalPlan::Filter { predicate, .. } => predicate.is_infallible(),

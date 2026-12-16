@@ -388,11 +388,9 @@ fn exact_column_bound(
                 None
             }
         }
-        Sort { input, .. }
-        | Distinct { input }
-        | SubqueryAlias { input, .. }
-        | Limit { input, .. }
-        | TopN { input, .. } => child(input, index, cache),
+        Sort { input, .. } | Distinct { input } | Limit { input, .. } | TopN { input, .. } => {
+            child(input, index, cache)
+        }
         Join {
             left,
             right,
@@ -800,13 +798,8 @@ mod tests {
                 schema: schema.clone(),
             }),
         };
-        let alias = LogicalPlan::SubqueryAlias {
-            input: Box::new(cte),
-            alias: "q".into(),
-            schema,
-        };
         let sorted = LogicalPlan::Sort {
-            input: Box::new(alias),
+            input: Box::new(cte),
             exprs: vec![],
         };
         let distinct = LogicalPlan::Distinct {

@@ -85,21 +85,15 @@ fn push_node(mut node: LogicalPlan, scope: &CteScope) -> Transformed<LogicalPlan
         } => {
             let bound = skip.saturating_add(*fetch);
             let mut child = input.as_mut();
-            loop {
-                match child {
-                    LogicalPlan::SubqueryAlias { input, .. } => child = input,
-                    LogicalPlan::Project { input, exprs, .. } => {
-                        let schema = input.schema_ref();
-                        if !exprs
-                            .iter()
-                            .all(|e| goose_function::expr_is_infallible(e, Some(&schema)))
-                        {
-                            return Transformed::no(node);
-                        }
-                        child = input;
-                    }
-                    _ => break,
+            while let LogicalPlan::Project { input, exprs, .. } = child {
+                let schema = input.schema_ref();
+                if !exprs
+                    .iter()
+                    .all(|e| goose_function::expr_is_infallible(e, Some(&schema)))
+                {
+                    return Transformed::no(node);
                 }
+                child = input;
             }
             match child {
                 LogicalPlan::TableScan(spec)
@@ -182,20 +176,6 @@ fn push_order(
     let mut keys = std::borrow::Cow::Borrowed(keys);
     loop {
         let mapped = match child {
-            LogicalPlan::SubqueryAlias {
-                input,
-                schema,
-                alias,
-            } => {
-                let mapped = remap(
-                    &keys,
-                    &schema.with_qualifier(alias.as_str()),
-                    &input.schema_ref(),
-                    Some,
-                );
-                child = input;
-                mapped
-            }
             LogicalPlan::Project {
                 input,
                 exprs,
@@ -394,14 +374,7 @@ mod tests {
                 schema: schema.clone(),
             };
             tree = LogicalPlan::Union {
-                inputs: vec![
-                    LogicalPlan::SubqueryAlias {
-                        input: Box::new(project),
-                        alias: format!("u{i}"),
-                        schema: schema.clone(),
-                    },
-                    scan(&format!("leaf{i}")),
-                ],
+                inputs: vec![project, scan(&format!("leaf{i}"))],
                 schema,
                 all: true,
             };

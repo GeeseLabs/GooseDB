@@ -46,7 +46,6 @@ use crate::rules::predicate_pushdown::factor_common_conjuncts;
 
 fn take_lateral_projection(plan: &mut LogicalPlan) -> Option<(LogicalPlan, Vec<Expr>)> {
     match plan {
-        LogicalPlan::SubqueryAlias { input, .. } => take_lateral_projection(input),
         LogicalPlan::Project { input, exprs, .. } if exprs.iter().any(has_outer) => {
             Some((input.take(), std::mem::take(exprs)))
         }
@@ -344,9 +343,7 @@ impl Rewrite {
             {
                 self.pull_preserving_join(*join_type, left, right, on, filter, schema)
             }
-            LogicalPlan::SubqueryAlias { input, .. } | LogicalPlan::Sort { input, .. } => {
-                self.pull(input.take(), outputs)
-            }
+            LogicalPlan::Sort { input, .. } => self.pull(input.take(), outputs),
             LogicalPlan::WithCtes { ctes, body } => {
                 if ctes.iter().any(|c| {
                     c.plan

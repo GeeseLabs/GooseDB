@@ -36,7 +36,7 @@ use crate::planner::properties::input_layout_requirement;
 /// Layouts of the exchange outputs selected by this execution. An inlined
 /// producer has no entry: its operators are visited in the consuming fragment.
 pub(super) struct Layouts {
-    sources: Mutex<HashMap<u64, Distribution>>,
+    sources: Mutex<HashMap<u64, (Option<goose_ir::Schema>, Distribution)>>,
     observer: Option<crate::config::DispatchObserver>,
     execution: u64,
     pub(super) reject: bool,
@@ -53,12 +53,15 @@ impl Layouts {
     }
 
     pub(super) fn promoted(&self, id: u64) {
-        self.sources.lock().insert(id, Distribution::Broadcast);
+        self.sources
+            .lock()
+            .insert(id, (None, Distribution::Broadcast));
     }
 
     pub(super) fn publish(&self, id: u64, part: &Partitioning, plan: &P) {
-        let layout = Distribution::from_partition(part, &plan.schema_ref());
-        self.sources.lock().insert(id, layout);
+        let schema = plan.schema();
+        let layout = Distribution::from_partition(part, &schema);
+        self.sources.lock().insert(id, (Some(schema), layout));
     }
 
     pub(super) fn check(
@@ -145,15 +148,24 @@ impl Layouts {
             bool,
         ) -> Result<(), DistributedError>,
     ) -> Result<Distribution, DistributedError> {
-        if let P::ExchangeSource { exchange_id, .. } = plan {
-            return self
+        if let P::ExchangeSource {
+            exchange_id,
+            schema,
+            ..
+        } = plan
+        {
+            let (producer_schema, dist) = self
                 .sources
                 .lock()
                 .get(exchange_id)
                 .cloned()
                 .ok_or_else(|| {
                     DistributedError::internal(format!("Missing exchange layout {exchange_id}"))
-                });
+                })?;
+            return Ok(match producer_schema {
+                Some(ref producer) => dist.remap_for_consumer(producer, schema),
+                None => dist,
+            });
         }
         if matches!(plan, P::OrderedProducer { .. }) {
             return Ok(Distribution::Single);

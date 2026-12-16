@@ -290,3 +290,152 @@ fn with_ctes_facts_tree_renders_and_propagates_cte_properties() {
     assert!(tree.contains("const={x=7}"), "{tree}");
     assert!(tree.contains("not_null=[x]"), "{tree}");
 }
+
+#[test]
+fn positive_cte_ref_ssa_self_join_equivalence_snapshot() {
+    let cte_plan = bound_scan(
+        "t",
+        &[
+            (1, "k", DataType::Int64, true),
+            (2, "v", DataType::Int64, true),
+        ],
+    );
+    let c1_schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, true)
+            .with_id(ColumnId(10))
+            .with_qualifier("c1"),
+        Field::new("v", DataType::Int64, true)
+            .with_id(ColumnId(11))
+            .with_qualifier("c1"),
+    ]);
+    let c2_schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, true)
+            .with_id(ColumnId(20))
+            .with_qualifier("c2"),
+        Field::new("v", DataType::Int64, true)
+            .with_id(ColumnId(21))
+            .with_qualifier("c2"),
+    ]);
+    let c1 = LogicalPlan::CteRef {
+        id: 1,
+        schema: c1_schema.clone(),
+    };
+    let c2 = LogicalPlan::CteRef {
+        id: 1,
+        schema: c2_schema.clone(),
+    };
+    let c1_k = col_with_id(ColumnId(10), Some("c1".into()), "k", DataType::Int64);
+    let c2_k = col_with_id(ColumnId(20), Some("c2".into()), "k", DataType::Int64);
+    let c2_v = col_with_id(ColumnId(21), Some("c2".into()), "v", DataType::Int64);
+    let join = LogicalPlan::Join {
+        left: Box::new(c1),
+        right: Box::new(c2),
+        join_type: JoinType::Inner,
+        on: vec![(c1_k.clone(), c2_k)],
+        filter: None,
+        schema: c1_schema.merge(&c2_schema),
+    };
+    let filtered = LogicalPlan::Filter {
+        input: Box::new(join),
+        predicate: c1_k.clone().eq(lit(7_i64)),
+    };
+    let body = LogicalPlan::Project {
+        input: Box::new(filtered),
+        exprs: vec![c1_k, c2_v],
+        schema: Schema::new(vec![
+            Field::new("k", DataType::Int64, true)
+                .with_id(ColumnId(10))
+                .with_qualifier("c1"),
+            Field::new("v", DataType::Int64, true)
+                .with_id(ColumnId(21))
+                .with_qualifier("c2"),
+        ]),
+    };
+    let plan = LogicalPlan::WithCtes {
+        ctes: vec![CteDef {
+            id: 1,
+            plan: cte_plan,
+            materialized: true,
+        }],
+        body: Box::new(body),
+    };
+
+    let options = TraceOptions::default().with_facts(true).with_verify(true);
+    let result = Optimizer::new()
+        .optimize_with_trace_options(plan, None, &options)
+        .unwrap();
+    assert!(!result.has_verify_errors(), "unexpected verify failure");
+
+    let rendered = result.render_trace(&options);
+    assert!(rendered.contains("EquivalencePropagation (APPLIED) [verify: ok]"));
+    assert!(rendered.contains("const={k=7}"));
+    insta::assert_snapshot!("positive_cte_ref_ssa_self_join_equivalence", rendered);
+}
+
+#[test]
+fn negative_guard_cte_ref_ssa_isolated_unfiltered_sibling_snapshot() {
+    let cte_plan = bound_scan(
+        "t",
+        &[
+            (1, "k", DataType::Int64, false),
+            (2, "v", DataType::Int64, true),
+        ],
+    );
+    let c1_schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, false).with_id(ColumnId(10)),
+        Field::new("v", DataType::Int64, true).with_id(ColumnId(11)),
+    ]);
+    let c2_schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, false).with_id(ColumnId(20)),
+        Field::new("v", DataType::Int64, true).with_id(ColumnId(21)),
+    ]);
+    let c1 = LogicalPlan::CteRef {
+        id: 1,
+        schema: c1_schema.clone(),
+    };
+    let c2 = LogicalPlan::CteRef {
+        id: 1,
+        schema: c2_schema,
+    };
+    let c1_v = col_with_id(ColumnId(11), None, "v", DataType::Int64);
+    let filtered_c1 = LogicalPlan::Filter {
+        input: Box::new(c1),
+        predicate: c1_v.gt(lit(100_i64)),
+    };
+    let union = LogicalPlan::Union {
+        inputs: vec![filtered_c1, c2],
+        all: true,
+        schema: c1_schema,
+    };
+    let plan = LogicalPlan::WithCtes {
+        ctes: vec![CteDef {
+            id: 1,
+            plan: cte_plan,
+            materialized: true,
+        }],
+        body: Box::new(union),
+    };
+
+    let options = TraceOptions::default()
+        .with_facts(true)
+        .with_verify(true)
+        .with_all_passes(true)
+        .with_why_not("PredicatePushdown");
+    let result = Optimizer::new()
+        .optimize_with_trace_options(plan, None, &options)
+        .unwrap();
+    assert!(!result.has_verify_errors(), "unexpected verify failure");
+
+    // CTE definition must remain unfiltered because the second CteRef consumer has no filter.
+    let LogicalPlan::WithCtes { ctes, .. } = &result.plan else {
+        panic!("expected WithCtes, got:\n{}", result.plan.display_tree());
+    };
+    assert!(
+        matches!(ctes[0].plan, LogicalPlan::TableScan(ref ts) if ts.filters.is_empty()),
+        "filtered sibling must not leak predicate into shared CTE definition:\n{}",
+        result.plan.display_tree()
+    );
+
+    let rendered = result.render_trace(&options);
+    insta::assert_snapshot!("negative_guard_cte_ref_ssa_isolated_sibling", rendered);
+}

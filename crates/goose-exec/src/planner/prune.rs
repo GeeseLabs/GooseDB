@@ -201,10 +201,52 @@ fn bypass_column_project<'a>(
     }
 }
 
+fn remap_cte_partitioning(
+    partitioning: &mut Option<Partitioning>,
+    local: &Schema,
+    shared: &Schema,
+    slots: Option<&[usize]>,
+) {
+    let Some(Partitioning::Hash(keys, _)) = partitioning.as_mut() else {
+        return;
+    };
+    let remapped: Option<Vec<Expr>> = keys
+        .iter()
+        .map(|key| {
+            goose_ir::transform_expr_up_opt(key.clone(), &mut |e| {
+                if matches!(e, Expr::Column { .. }) {
+                    let local_slot = goose_ir::properties::column_slot(&e, local)?;
+                    let shared_slot = match slots {
+                        Some(map) => *map.get(local_slot)?,
+                        None => goose_ir::properties::column_slot(
+                            &col_ref(local.field(local_slot)),
+                            shared,
+                        )?,
+                    };
+                    Some(goose_ir::Transformed::yes(col_ref(
+                        shared.field(shared_slot),
+                    )))
+                } else {
+                    Some(goose_ir::Transformed::no(e))
+                }
+            })
+            .map(|t| t.data)
+        })
+        .collect();
+    match remapped {
+        Some(new_keys) => *keys = new_keys,
+        None => *partitioning = None,
+    }
+}
+
 #[stacksafe::stacksafe]
 fn restore_cte_layouts(plan: &mut PhysicalPlan, layouts: &HashMap<u64, RestoredCteLayout>) {
     match plan {
-        PhysicalPlan::CteRef { id, schema, .. } => {
+        PhysicalPlan::CteRef {
+            id,
+            schema,
+            partitioning,
+        } => {
             if let Some(layout) = layouts.get(id)
                 && layout.shared != *schema
             {
@@ -239,6 +281,7 @@ fn restore_cte_layouts(plan: &mut PhysicalPlan, layouts: &HashMap<u64, RestoredC
                         return;
                     }
                     let local = std::mem::replace(schema, shared.clone());
+                    remap_cte_partitioning(partitioning, &local, shared, Some(&slots));
                     let exprs = slots
                         .into_iter()
                         .zip(&local.fields)
@@ -258,6 +301,7 @@ fn restore_cte_layouts(plan: &mut PhysicalPlan, layouts: &HashMap<u64, RestoredC
                     };
                 } else {
                     let local = std::mem::replace(schema, shared.clone());
+                    remap_cte_partitioning(partitioning, &local, shared, None);
                     project_layout(plan, local);
                 }
             }

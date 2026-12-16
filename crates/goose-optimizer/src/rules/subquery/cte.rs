@@ -27,7 +27,6 @@ use goose_ir::transform_plan_up;
 use super::Rewrite;
 use super::dependent::DependentJoin;
 use super::has_parent_reference;
-use super::restore;
 use crate::rules::bindings::wrap_filter;
 
 #[derive(Clone)]
@@ -113,7 +112,33 @@ fn bind_consumers(
             })?;
             predicates.push(adjusted.data);
         }
-        return Ok(restore(wrap_filter(source, predicates), schema.clone()));
+        let filtered = wrap_filter(source, predicates);
+        if filtered.schema() == *schema {
+            return Ok(filtered);
+        }
+        let exprs: Vec<Expr> = schema
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let direct = goose_ir::col_ref(f);
+                if goose_ir::properties::column_slot(&direct, &cte.schema).is_some() {
+                    direct
+                } else {
+                    let src = goose_ir::col_ref(cte.schema.field(i));
+                    if src.output_name() == f.name {
+                        src
+                    } else {
+                        src.alias(&f.name)
+                    }
+                }
+            })
+            .collect();
+        return Ok(LogicalPlan::Project {
+            input: Box::new(filtered),
+            exprs,
+            schema: schema.clone(),
+        });
     }
     Ok(transform_plan_exprs(node, &mut |expr| {
         transform_expr_up(expr, &mut |mut e| match &mut e {

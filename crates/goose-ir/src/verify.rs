@@ -322,7 +322,6 @@ fn label(plan: &LogicalPlan) -> String {
         LogicalPlan::Distinct { .. } => "Distinct".into(),
         LogicalPlan::SetOperation { op, .. } => format!("SetOperation({op:?})"),
         LogicalPlan::Union { .. } => "Union".into(),
-        LogicalPlan::SubqueryAlias { alias, .. } => format!("SubqueryAlias({alias})"),
         LogicalPlan::Values { .. } => "Values".into(),
         LogicalPlan::EmptyRelation { .. } => "EmptyRelation".into(),
         LogicalPlan::Sink { .. } => "Sink".into(),
@@ -635,9 +634,6 @@ impl<'a> Verifier<'a> {
                     }
                 }
                 self.same_schema(schema, &derived)
-            }
-            LogicalPlan::SubqueryAlias { input, schema, .. } => {
-                self.same_schema(schema, &input.schema())
             }
             LogicalPlan::Values { schema, rows } => self.values(schema, rows),
             LogicalPlan::Unnest {
