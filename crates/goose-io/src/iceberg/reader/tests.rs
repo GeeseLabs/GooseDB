@@ -137,12 +137,19 @@ fn day_int_and_date_manifests_share_bounds_and_delete_keys() {
     )
     .unwrap();
     let mut bytes = std::fs::read(&path).unwrap();
-    let annotation = br#", "logicalType": "date""#;
-    let start = bytes
-        .windows(annotation.len())
-        .position(|w| w == annotation)
-        .unwrap();
-    bytes[start..start + annotation.len()].fill(b' ');
+    let (start, len) = [
+        br#", "logicalType": "date""#.as_slice(),
+        br#""logicalType":"date","#.as_slice(),
+    ]
+    .into_iter()
+    .find_map(|pat| {
+        bytes
+            .windows(pat.len())
+            .position(|w| w == pat)
+            .map(|s| (s, pat.len()))
+    })
+    .unwrap();
+    bytes[start..start + len].fill(b' ');
     std::fs::write(path, bytes).unwrap();
 
     let legacy = open();
@@ -1969,13 +1976,87 @@ fn negative_manifest_row_counts_round_trip_through_avro_as_incomplete_until_pars
     table.manifest_list[idx].added_rows_count = Some(-1);
     let metadata = crate::IcebergTableMetadata::load_from_table_dir(dir.path()).unwrap();
     let snapshot = &metadata.snapshots[0];
-    write_manifest_list_with_meta(
-        &resolve_iceberg_path(dir.path(), &snapshot.manifest_list),
-        &table.manifest_list,
-        2,
-        snapshot.snapshot_id,
-        snapshot.parent_snapshot_id,
-        snapshot.sequence_number,
+    // Write a manifest list fixture carrying an invalid negative `added_rows_count` (-1)
+    // (the production writer rejects negative row counts).
+    let schema = r#"{
+        "type": "record",
+        "name": "manifest_file",
+        "fields": [
+            {"name": "manifest_path", "type": "string"},
+            {"name": "manifest_length", "type": "long"},
+            {"name": "partition_spec_id", "type": "int"},
+            {"name": "content", "type": "int"},
+            {"name": "sequence_number", "type": "long"},
+            {"name": "min_sequence_number", "type": "long"},
+            {"name": "added_snapshot_id", "type": "long"},
+            {"name": "added_files_count", "type": "int"},
+            {"name": "existing_files_count", "type": "int"},
+            {"name": "deleted_files_count", "type": "int"},
+            {"name": "added_rows_count", "type": "long"},
+            {"name": "existing_rows_count", "type": "long"},
+            {"name": "deleted_rows_count", "type": "long"},
+            {"name": "partitions", "type": ["null", {
+                "type": "array",
+                "items": {
+                    "type": "record",
+                    "name": "r508",
+                    "fields": [
+                        {"name": "contains_null", "type": "boolean"},
+                        {"name": "contains_nan", "type": ["null", "boolean"]},
+                        {"name": "lower_bound", "type": ["null", "bytes"]},
+                        {"name": "upper_bound", "type": ["null", "bytes"]}
+                    ]
+                }
+            }]}
+        ]
+    }"#;
+    let m = &table.manifest_list[idx];
+    let mut body = Vec::new();
+    crate::iceberg::manifest::test_ocf::write_avro_bytes(&mut body, m.manifest_path.as_bytes());
+    crate::iceberg::manifest::test_ocf::write_varint(&mut body, m.manifest_length);
+    crate::iceberg::manifest::test_ocf::write_varint(&mut body, i64::from(m.partition_spec_id));
+    crate::iceberg::manifest::test_ocf::write_varint(&mut body, i64::from(m.content));
+    crate::iceberg::manifest::test_ocf::write_varint(&mut body, m.sequence_number);
+    crate::iceberg::manifest::test_ocf::write_varint(&mut body, m.min_sequence_number);
+    crate::iceberg::manifest::test_ocf::write_varint(&mut body, m.added_snapshot_id);
+    crate::iceberg::manifest::test_ocf::write_varint(&mut body, i64::from(m.added_files_count));
+    crate::iceberg::manifest::test_ocf::write_varint(&mut body, i64::from(m.existing_files_count));
+    crate::iceberg::manifest::test_ocf::write_varint(&mut body, i64::from(m.deleted_files_count));
+    crate::iceberg::manifest::test_ocf::write_varint(&mut body, m.added_rows_count.unwrap());
+    crate::iceberg::manifest::test_ocf::write_varint(&mut body, m.existing_rows_count.unwrap_or(0));
+    crate::iceberg::manifest::test_ocf::write_varint(&mut body, m.deleted_rows_count);
+    match &m.partitions {
+        None => crate::iceberg::manifest::test_ocf::write_varint(&mut body, 0),
+        Some(parts) => {
+            crate::iceberg::manifest::test_ocf::write_varint(&mut body, 1);
+            if !parts.is_empty() {
+                crate::iceberg::manifest::test_ocf::write_varint(&mut body, parts.len() as i64);
+                for p in parts {
+                    body.push(u8::from(p.contains_null));
+                    match p.contains_nan {
+                        None => crate::iceberg::manifest::test_ocf::write_varint(&mut body, 0),
+                        Some(b) => {
+                            crate::iceberg::manifest::test_ocf::write_varint(&mut body, 1);
+                            body.push(u8::from(b));
+                        }
+                    }
+                    for bound in [&p.lower_bound, &p.upper_bound] {
+                        match bound {
+                            None => crate::iceberg::manifest::test_ocf::write_varint(&mut body, 0),
+                            Some(b) => {
+                                crate::iceberg::manifest::test_ocf::write_varint(&mut body, 1);
+                                crate::iceberg::manifest::test_ocf::write_avro_bytes(&mut body, b);
+                            }
+                        }
+                    }
+                }
+            }
+            crate::iceberg::manifest::test_ocf::write_varint(&mut body, 0);
+        }
+    }
+    std::fs::write(
+        resolve_iceberg_path(dir.path(), &snapshot.manifest_list),
+        crate::iceberg::manifest::test_ocf::write_test_ocf(schema, &[], 1, &body),
     )
     .unwrap();
 

@@ -108,6 +108,7 @@ pub(crate) fn transform_value(
 }
 
 pub(super) fn partition_hash(value: &ScalarValue) -> Option<u32> {
+    use goose_iceberg_spec::transform::murmur3;
     let hash = match value {
         ScalarValue::Int32(value) | ScalarValue::Date32(value) => {
             murmur3(&i64::from(*value).to_le_bytes())
@@ -123,33 +124,6 @@ pub(super) fn partition_hash(value: &ScalarValue) -> Option<u32> {
         _ => return None,
     };
     Some(hash)
-}
-
-fn murmur3(input: &[u8]) -> u32 {
-    fn mix(value: u32) -> u32 {
-        value
-            .wrapping_mul(0xcc9e_2d51)
-            .rotate_left(15)
-            .wrapping_mul(0x1b87_3593)
-    }
-    let (words, tail) = input.as_chunks::<4>();
-    let mut hash = 0u32;
-    for word in words {
-        hash ^= mix(u32::from_le_bytes(*word));
-        hash = hash
-            .rotate_left(13)
-            .wrapping_mul(5)
-            .wrapping_add(0xe654_6b64);
-    }
-    let mut rest = [0; 4];
-    rest[..tail.len()].copy_from_slice(tail);
-    hash ^= mix(u32::from_le_bytes(rest));
-    hash ^= input.len() as u32;
-    hash ^= hash >> 16;
-    hash = hash.wrapping_mul(0x85eb_ca6b);
-    hash ^= hash >> 13;
-    hash = hash.wrapping_mul(0xc2b2_ae35);
-    hash ^ (hash >> 16)
 }
 
 /// Keep partition fields typed in the sink and use Iceberg transform names on the wire.

@@ -1380,36 +1380,26 @@ fn v1_append_reconstructs_missing_manifest_file_and_row_counts() {
     );
     let prior = crate::iceberg::manifest::read_manifest_list(&ml_path).unwrap();
     assert_eq!(prior.len(), 1);
-    let v1_schema = crate::iceberg::avro::AvroSchema::parse_str(
-        r#"{
-            "type": "record",
-            "name": "manifest_file",
-            "fields": [
-                {"name": "manifest_path", "type": "string"},
-                {"name": "manifest_length", "type": "long"},
-                {"name": "partition_spec_id", "type": "int"}
-            ]
-        }"#,
-    )
-    .unwrap();
-    let mut avro_writer = crate::iceberg::avro::AvroWriter::new(&v1_schema);
-    avro_writer
-        .append_value(crate::iceberg::avro::AvroValue::Record(vec![
-            (
-                "manifest_path".into(),
-                crate::iceberg::avro::AvroValue::String(prior[0].manifest_path.clone()),
-            ),
-            (
-                "manifest_length".into(),
-                crate::iceberg::avro::AvroValue::Long(prior[0].manifest_length),
-            ),
-            (
-                "partition_spec_id".into(),
-                crate::iceberg::avro::AvroValue::Int(prior[0].partition_spec_id),
-            ),
-        ]))
-        .unwrap();
-    let raw_v1_list = avro_writer.into_inner().unwrap();
+    let v1_schema = r#"{
+        "type": "record",
+        "name": "manifest_file",
+        "fields": [
+            {"name": "manifest_path", "type": "string"},
+            {"name": "manifest_length", "type": "long"},
+            {"name": "partition_spec_id", "type": "int"}
+        ]
+    }"#;
+    let mut body = Vec::new();
+    crate::iceberg::manifest::test_ocf::write_avro_bytes(
+        &mut body,
+        prior[0].manifest_path.as_bytes(),
+    );
+    crate::iceberg::manifest::test_ocf::write_varint(&mut body, prior[0].manifest_length);
+    crate::iceberg::manifest::test_ocf::write_varint(
+        &mut body,
+        i64::from(prior[0].partition_spec_id),
+    );
+    let raw_v1_list = crate::iceberg::manifest::test_ocf::write_test_ocf(v1_schema, &[], 1, &body);
     std::fs::write(&ml_path, raw_v1_list).unwrap();
     let legacy = serde_json::json!({
         "format-version": 1,
@@ -1544,61 +1534,40 @@ fn v1_append_reconstructs_missing_deleted_rows_count_when_deleted_files_present(
     std::fs::write(&manifest_path, rewritten_manifest).unwrap();
 
     // Write a v1 manifest list with all counters present EXCEPT `deleted_rows_count`.
-    let v1_schema = crate::iceberg::avro::AvroSchema::parse_str(
-        r#"{
-            "type": "record",
-            "name": "manifest_file",
-            "fields": [
-                {"name": "manifest_path", "type": "string"},
-                {"name": "manifest_length", "type": "long"},
-                {"name": "partition_spec_id", "type": "int"},
-                {"name": "added_files_count", "type": "int"},
-                {"name": "existing_files_count", "type": "int"},
-                {"name": "deleted_files_count", "type": "int"},
-                {"name": "added_rows_count", "type": "long"},
-                {"name": "existing_rows_count", "type": "long"}
-            ]
-        }"#,
+    let v1_schema = r#"{
+        "type": "record",
+        "name": "manifest_file",
+        "fields": [
+            {"name": "manifest_path", "type": "string"},
+            {"name": "manifest_length", "type": "long"},
+            {"name": "partition_spec_id", "type": "int"},
+            {"name": "added_files_count", "type": "int"},
+            {"name": "existing_files_count", "type": "int"},
+            {"name": "deleted_files_count", "type": "int"},
+            {"name": "added_rows_count", "type": "long"},
+            {"name": "existing_rows_count", "type": "long"}
+        ]
+    }"#;
+    let mut body = Vec::new();
+    crate::iceberg::manifest::test_ocf::write_avro_bytes(
+        &mut body,
+        prior[0].manifest_path.as_bytes(),
+    );
+    crate::iceberg::manifest::test_ocf::write_varint(&mut body, manifest_len);
+    crate::iceberg::manifest::test_ocf::write_varint(
+        &mut body,
+        i64::from(prior[0].partition_spec_id),
+    );
+    crate::iceberg::manifest::test_ocf::write_varint(&mut body, 1);
+    crate::iceberg::manifest::test_ocf::write_varint(&mut body, 0);
+    crate::iceberg::manifest::test_ocf::write_varint(&mut body, 1);
+    crate::iceberg::manifest::test_ocf::write_varint(&mut body, 1);
+    crate::iceberg::manifest::test_ocf::write_varint(&mut body, 0);
+    std::fs::write(
+        &ml_path,
+        crate::iceberg::manifest::test_ocf::write_test_ocf(v1_schema, &[], 1, &body),
     )
     .unwrap();
-    let mut avro_writer = crate::iceberg::avro::AvroWriter::new(&v1_schema);
-    avro_writer
-        .append_value(crate::iceberg::avro::AvroValue::Record(vec![
-            (
-                "manifest_path".into(),
-                crate::iceberg::avro::AvroValue::String(prior[0].manifest_path.clone()),
-            ),
-            (
-                "manifest_length".into(),
-                crate::iceberg::avro::AvroValue::Long(manifest_len),
-            ),
-            (
-                "partition_spec_id".into(),
-                crate::iceberg::avro::AvroValue::Int(prior[0].partition_spec_id),
-            ),
-            (
-                "added_files_count".into(),
-                crate::iceberg::avro::AvroValue::Int(1),
-            ),
-            (
-                "existing_files_count".into(),
-                crate::iceberg::avro::AvroValue::Int(0),
-            ),
-            (
-                "deleted_files_count".into(),
-                crate::iceberg::avro::AvroValue::Int(1),
-            ),
-            (
-                "added_rows_count".into(),
-                crate::iceberg::avro::AvroValue::Long(1),
-            ),
-            (
-                "existing_rows_count".into(),
-                crate::iceberg::avro::AvroValue::Long(0),
-            ),
-        ]))
-        .unwrap();
-    std::fs::write(&ml_path, avro_writer.into_inner().unwrap()).unwrap();
     let legacy = serde_json::json!({
         "format-version": 1,
         "table-uuid": "11111111-2222-3333-4444-555555555555",

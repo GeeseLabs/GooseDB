@@ -117,7 +117,7 @@ fastant = "0.1"
 fastrace = { version = "0.7", features = ["enable"] }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 futures-core = "0.3"
-goose-iceberg-spec = { git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "f3c27ec843cc9392a6073b2b6c4357261630a05a", version = "0.1.0" }
+goose-iceberg-spec = { git = "https://github.com/GeeseLabs/goose-iceberg.git", rev = "2141474c9369b84ee2450bc74db49c1296ed743d", version = "0.1.0" }
 hashcrew = { version = "0.3", features = ["xxhash"] }
 http = "1"
 icu_normalizer = { version = "2", default-features = false, features = [
