@@ -13,16 +13,69 @@
 // limitations under the License.
 
 use goose_ir::DataType;
+use goose_ir::Expr;
 use goose_ir::Field;
+use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
+use goose_ir::StatisticsProvider;
 use goose_ir::TableScanSpec;
+use goose_ir::TableStatistics;
 use goose_ir::col;
 use goose_ir::lit;
+use goose_optimizer::Optimizer;
 
-use super::*;
-use crate::test_utils::MockStats;
-use crate::test_utils::inner_join;
+#[derive(Default)]
+struct MockStats {
+    rows: Vec<(&'static str, u64)>,
+    ndvs: Vec<(&'static str, &'static str, u64)>,
+}
+
+impl MockStats {
+    fn rows(rows: impl Into<Vec<(&'static str, u64)>>) -> Self {
+        Self {
+            rows: rows.into(),
+            ..Self::default()
+        }
+    }
+
+    fn with_ndvs(mut self, ndvs: impl Into<Vec<(&'static str, &'static str, u64)>>) -> Self {
+        self.ndvs = ndvs.into();
+        self
+    }
+}
+
+impl StatisticsProvider for MockStats {
+    fn table_stats(&self, table: &str) -> Option<TableStatistics> {
+        let (_, rows) = self.rows.iter().find(|(name, _)| *name == table)?;
+        Some(TableStatistics {
+            num_rows: Some(goose_ir::stats::Estimate::Exact {
+                value: *rows,
+                source: goose_ir::stats::Provenance::Catalog,
+            }),
+            ..TableStatistics::default()
+        })
+    }
+
+    fn column_distinct_count(&self, table: &str, column: &str) -> Option<u64> {
+        self.ndvs
+            .iter()
+            .find(|(t, c, _)| *t == table && *c == column)
+            .map(|(_, _, ndv)| *ndv)
+    }
+}
+
+fn inner_join(left: LogicalPlan, right: LogicalPlan, on: Vec<(Expr, Expr)>) -> LogicalPlan {
+    let schema = left.schema().merge(&right.schema());
+    LogicalPlan::Join {
+        left: Box::new(left),
+        right: Box::new(right),
+        schema,
+        join_type: JoinType::Inner,
+        on,
+        filter: None,
+    }
+}
 
 fn orders_schema() -> Schema {
     Schema::new(vec![
@@ -247,7 +300,7 @@ fn test_cost_based_join_reorder_star_schema_and_outer_safety() {
         .unwrap();
     assert_eq!(
         res.join_trace,
-        include_str!("tests/star_join.trace").replace("\r\n", "\n")
+        include_str!("star_join.trace").replace("\r\n", "\n")
     );
     assert!(
         res.join_subsets
@@ -261,7 +314,8 @@ fn test_cost_based_join_reorder_star_schema_and_outer_safety() {
     );
     assert!(
         res.trace.iter().any(|step| {
-            step.rule_name == "FinalProjectionPruning" && step.iteration < optimizer.max_iterations
+            step.rule_name == "FinalProjectionPruning"
+                && step.iteration < optimizer.max_iterations()
         }),
         "join reordering and projection pruning must converge"
     );

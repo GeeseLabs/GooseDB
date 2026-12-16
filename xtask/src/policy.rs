@@ -1796,13 +1796,26 @@ fn test_module_paths(path: &str, source: &str) -> Vec<String> {
     found
 }
 
+fn check_src_snapshot_path(path: &str) -> Result<(), String> {
+    if path.contains("/src/") && (path.ends_with(".snap") || path.contains("/snapshots/")) {
+        return Err(format!(
+            "{path}: snapshot files must live under crate tests/ rather than src/"
+        ));
+    }
+    Ok(())
+}
+
 fn check_repository() -> Result<(), String> {
     if std::path::Path::new("docs/rfcs").exists() {
         return Err("Clean-sheet source must not include docs/rfcs".to_owned());
     }
     let mut sources = Vec::new();
     for path in git_files(&["--cached", "--others", "--exclude-standard", "--", "crates"])? {
-        if path.ends_with(".rs") && std::path::Path::new(&path).exists() {
+        if !std::path::Path::new(&path).exists() {
+            continue;
+        }
+        check_src_snapshot_path(&path)?;
+        if path.ends_with(".rs") {
             let source =
                 std::fs::read_to_string(&path).map_err(|error| format!("{path}: {error}"))?;
             sources.push((path, source));
@@ -2640,6 +2653,25 @@ mod tests {
             "xtask/src/policy.rs",
         ] {
             assert!(!counts_unmanaged(path, false), "{path}");
+        }
+    }
+
+    #[test]
+    fn rejects_snapshots_under_crate_src_directories() {
+        for bad in [
+            "crates/goose-optimizer/src/snapshots/foo.snap",
+            "crates/goose-optimizer/src/rules/join_reorder/snapshots/bar.snap",
+            "crates/goose-sql/src/syntax/parser/snapshots/baz.snap",
+            "crates/goose-ir/src/inline.snap",
+        ] {
+            assert!(check_src_snapshot_path(bad).is_err(), "{bad}");
+        }
+        for good in [
+            "crates/goose-optimizer/tests/snapshots/foo.snap",
+            "crates/goose-sql/tests/snapshots/bar.snap",
+            "tests/optimizer/pushdown.snap",
+        ] {
+            assert!(check_src_snapshot_path(good).is_ok(), "{good}");
         }
     }
 }
