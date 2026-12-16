@@ -1053,6 +1053,47 @@ impl CachingObjectStore {
         .await
     }
 
+    fn inspect_lease(
+        &self,
+        key: &str,
+        namespace: Option<&str>,
+    ) -> (
+        Option<ObjectReadMetadata>,
+        Option<ObjectReadMetadata>,
+        Option<LeaseProbe>,
+    ) {
+        if key.len() > MAX_LEASE_PATH_BYTES {
+            return (None, None, None);
+        }
+        let ttl = self.version_lease_ttl(key).unwrap_or(Duration::ZERO);
+        let key = Self::lease_key(key, namespace);
+        let leases = self.leases.lock();
+        let (mut hit, mut guess) = (None, None);
+        if let Some(lease) = leases
+            .entries
+            .get(&key)
+            // An unversioned observation only fences older probes. Never use it
+            // to satisfy a metadata lookup or to read cached bytes.
+            .filter(|lease| lease.metadata.version.is_some())
+        {
+            if lease.published.elapsed() < lease.ttl.min(ttl) {
+                hit = Some(lease.metadata);
+            } else {
+                guess = Some(lease.metadata);
+            }
+        }
+        (
+            hit,
+            guess,
+            Some(LeaseProbe {
+                key,
+                ttl,
+                sampled: Instant::now(),
+                generation: leases.generation,
+            }),
+        )
+    }
+
     async fn metadata_after_authorization(
         &self,
         key: &str,
@@ -1060,7 +1101,7 @@ impl CachingObjectStore {
         reuse_lease: bool,
         origin: impl Future<Output = exn::Result<Option<ObjectReadMetadata>, IoError>>,
     ) -> exn::Result<(Option<ObjectReadMetadata>, bool), IoError> {
-        let (hit, probe) = self.observation_probe(key, namespace);
+        let (hit, _, probe) = self.inspect_lease(key, namespace);
         if let Some(metadata) = hit.filter(|_| reuse_lease) {
             return Ok((Some(metadata), true));
         }
@@ -1076,43 +1117,8 @@ impl CachingObjectStore {
         key: &str,
         namespace: Option<&str>,
     ) -> (Option<ObjectReadMetadata>, Option<LeaseProbe>) {
-        let (hit, probe) = self.observation_probe(key, namespace);
+        let (hit, _, probe) = self.inspect_lease(key, namespace);
         (hit, probe.filter(|probe| !probe.ttl.is_zero()))
-    }
-
-    /// Like [`Self::lease_probe`], but also returns a probe with a zero TTL for an object
-    /// whose store grants no lease. Publishing it records the observed version, which never
-    /// satisfies a metadata lookup but lets a later cached read look up its blocks under that
-    /// version and confirm it with one request after its reads.
-    fn observation_probe(
-        &self,
-        key: &str,
-        namespace: Option<&str>,
-    ) -> (Option<ObjectReadMetadata>, Option<LeaseProbe>) {
-        if key.len() > MAX_LEASE_PATH_BYTES {
-            return (None, None);
-        }
-        let ttl = self.version_lease_ttl(key).unwrap_or(Duration::ZERO);
-        let key = Self::lease_key(key, namespace);
-        let leases = self.leases.lock();
-        let hit = leases
-            .entries
-            .get(&key)
-            // An unversioned observation only fences older probes. Never use it
-            // to satisfy a metadata lookup or to read cached bytes.
-            .filter(|lease| {
-                lease.metadata.version.is_some() && lease.published.elapsed() < lease.ttl.min(ttl)
-            })
-            .map(|lease| lease.metadata);
-        (
-            hit,
-            Some(LeaseProbe {
-                key,
-                ttl,
-                sampled: Instant::now(),
-                generation: leases.generation,
-            }),
-        )
     }
 
     fn publish_lease(&self, probe: LeaseProbe, metadata: ObjectReadMetadata) {
@@ -1166,24 +1172,6 @@ impl CachingObjectStore {
         };
         self.metadata_after_authorization(key, namespace, reuse_lease, origin)
             .await
-    }
-
-    /// The last versioned observation of `key` when it is not a live lease. A cached read
-    /// may look up its blocks under it, but must confirm the version before it returns.
-    fn version_guess(&self, key: &str, namespace: Option<&str>) -> Option<ObjectReadMetadata> {
-        if key.len() > MAX_LEASE_PATH_BYTES {
-            return None;
-        }
-        let ttl = self.version_lease_ttl(key).unwrap_or(Duration::ZERO);
-        let key = Self::lease_key(key, namespace);
-        let leases = self.leases.lock();
-        leases
-            .entries
-            .get(&key)
-            .filter(|lease| {
-                lease.metadata.version.is_some() && lease.published.elapsed() >= lease.ttl.min(ttl)
-            })
-            .map(|lease| lease.metadata)
     }
 
     /// Probes the origin after a cached read's block reads and reports whether the object
@@ -1351,7 +1339,7 @@ impl CachingObjectStore {
         // one range read and one version probe instead of a probe on each side of the read.
         let guess = pinned
             .is_none()
-            .then(|| self.version_guess(obj_key, namespace))
+            .then(|| self.inspect_lease(obj_key, namespace).1)
             .flatten()
             .filter(|metadata| {
                 required_end <= metadata.length && ranges.iter().any(|range| range.len > 0)
@@ -1734,19 +1722,6 @@ impl ObjectStore for CachingObjectStore {
         })
     }
 
-    fn try_read_suffix<'a>(
-        &'a self,
-        key: &'a str,
-        max_bytes: usize,
-    ) -> BoxFuture<'a, exn::Result<Option<(u64, Bytes)>, IoError>> {
-        Box::pin(async move {
-            Ok(self
-                .try_read_suffix_with_metadata(key, max_bytes)
-                .await?
-                .map(|(meta, bytes)| (meta.length, bytes)))
-        })
-    }
-
     fn try_read_suffix_with_metadata<'a>(
         &'a self,
         key: &'a str,
@@ -1806,38 +1781,20 @@ impl ObjectStore for CachingObjectStore {
         opts: CoalesceOptions,
         planned_bytes: u64,
     ) -> BoxFuture<'a, exn::Result<Vec<Bytes>, IoError>> {
-        if !self.allow_scan_fill {
+        let fits = planned_bytes <= self.scan.config.storage().capacity_bytes();
+        let local_replay = self.inner.supports_local_replay();
+        if !self.allow_scan_fill || ranges.is_empty() || (fits && local_replay) {
             return self.get_ranges_coalesced(key, ranges, opts);
         }
-        if planned_bytes <= self.scan.config.storage().capacity_bytes()
-            && !self.inner.supports_local_replay()
-        {
+        if !local_replay {
+            let mode = if fits {
+                RefillMode::WorkingSet
+            } else {
+                RefillMode::Bypass
+            };
             return Box::pin(crate::object_store::before_deadline(
                 crate::object_store::io_deadline(),
-                self.read_cached(
-                    key,
-                    ranges,
-                    opts,
-                    CacheHint::ScanColumn,
-                    None,
-                    RefillMode::WorkingSet,
-                ),
-            ));
-        }
-        if planned_bytes <= self.scan.config.storage().capacity_bytes() || ranges.is_empty() {
-            return self.get_ranges_coalesced(key, ranges, opts);
-        }
-        if !self.inner.supports_local_replay() {
-            return Box::pin(crate::object_store::before_deadline(
-                crate::object_store::io_deadline(),
-                self.read_cached(
-                    key,
-                    ranges,
-                    opts,
-                    CacheHint::ScanColumn,
-                    None,
-                    RefillMode::Bypass,
-                ),
+                self.read_cached(key, ranges, opts, CacheHint::ScanColumn, None, mode),
             ));
         }
         // A local bulk scan larger than the data tier cycles it on every pass.

@@ -595,39 +595,17 @@ pub(crate) fn reassemble_span_into_outputs(
     stripes: &[(u64, Bytes)],
     outputs: &mut [Bytes],
 ) -> exn::Result<(), IoError> {
-    if stripes.len() == 1 {
-        let (s_start, ref buf) = stripes[0];
-        for &(orig_idx, r_start, r_end) in &span.members {
-            let rel_s = (r_start - s_start) as usize;
-            let rel_e = (r_end - s_start) as usize;
-            if rel_e > buf.len() {
-                exn::bail!(IoError::transport(
-                    "ObjectStore stripe does not cover the requested range"
-                ));
-            }
-            outputs[orig_idx] = buf.slice(rel_s..rel_e);
-        }
-        return Ok(());
-    }
-
     for &(orig_idx, r_start, r_end) in &span.members {
-        // Fast path: check if range lies entirely inside one stripe -> zero-copy Bytes::slice
-        let mut single_slice = None;
-        for (s_start, s_buf) in stripes {
+        // Fast path: range lies entirely inside one stripe -> zero-copy Bytes::slice.
+        if let Some(slice) = stripes.iter().find_map(|(s_start, s_buf)| {
             let s_end = *s_start + s_buf.len() as u64;
-            if r_start >= *s_start && r_end <= s_end {
-                let rel_s = (r_start - *s_start) as usize;
-                let rel_e = (r_end - *s_start) as usize;
-                single_slice = Some(s_buf.slice(rel_s..rel_e));
-                break;
-            }
-        }
-        if let Some(slice) = single_slice {
+            (r_start >= *s_start && r_end <= s_end)
+                .then(|| s_buf.slice((r_start - *s_start) as usize..(r_end - *s_start) as usize))
+        }) {
             outputs[orig_idx] = slice;
             continue;
         }
-
-        // Cross-stripe path: copy exact overlapping portions into one contiguous buffer
+        // Cross-stripe path: copy exact overlapping portions into one contiguous buffer.
         let total_len = (r_end - r_start) as usize;
         let mut merged = Vec::with_capacity(total_len);
         for (s_start, s_buf) in stripes {
@@ -935,32 +913,24 @@ pub trait ObjectStore: Send + Sync {
     /// from one response. Returning None selects the ordinary metadata and range path.
     fn try_read_suffix<'a>(
         &'a self,
-        _key: &'a str,
-        _max_bytes: usize,
+        key: &'a str,
+        max_bytes: usize,
     ) -> BoxFuture<'a, exn::Result<Option<(u64, Bytes)>, IoError>> {
-        Box::pin(async { Ok(None) })
+        Box::pin(async move {
+            Ok(self
+                .try_read_suffix_with_metadata(key, max_bytes)
+                .await?
+                .map(|(meta, bytes)| (meta.length, bytes)))
+        })
     }
 
     /// As above, with the stable version from the same response when supplied by the store.
     fn try_read_suffix_with_metadata<'a>(
         &'a self,
-        key: &'a str,
-        max_bytes: usize,
+        _key: &'a str,
+        _max_bytes: usize,
     ) -> BoxFuture<'a, exn::Result<Option<(ObjectReadMetadata, Bytes)>, IoError>> {
-        Box::pin(async move {
-            Ok(self
-                .try_read_suffix(key, max_bytes)
-                .await?
-                .map(|(length, bytes)| {
-                    (
-                        ObjectReadMetadata {
-                            length,
-                            version: None,
-                        },
-                        bytes,
-                    )
-                }))
-        })
+        Box::pin(async { Ok(None) })
     }
 
     fn file_len<'a>(&'a self, key: &'a str) -> BoxFuture<'a, exn::Result<u64, IoError>>;

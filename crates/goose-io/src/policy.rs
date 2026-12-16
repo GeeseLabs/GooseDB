@@ -320,9 +320,7 @@ impl LocationPolicy {
                 "Stdin requires an enabled SQL session"
             ));
         }
-        if location.split_once("://").is_some_and(|(scheme, _)| {
-            scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
-        }) {
+        if crate::opendal_store::uri::is_http_uri(location) {
             self.http.validate_http_url(location)?;
         }
         Ok(())

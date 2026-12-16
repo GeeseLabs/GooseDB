@@ -460,17 +460,45 @@ impl MorselPrefetchHubInner {
             || plan.skip.get(&slot_id).is_some_and(|check| check())
     }
 
+    fn is_speculative_halted(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire) || self.speculative_stopped.load(Ordering::Acquire)
+    }
+
+    fn commit_speculative_slot(
+        self: &Arc<Self>,
+        next_guard: &mut usize,
+        slot_id: usize,
+        window: OwnedSemaphorePermit,
+        bytes: OwnedSemaphorePermit,
+        cols: Vec<(usize, u64, usize)>,
+    ) {
+        // A cutoff may have tightened while the permits were taken.
+        if self.skips_speculatively(*next_guard, slot_id) {
+            drop((bytes, window));
+            *next_guard += 1;
+            return;
+        }
+        let mut state = self.slots[slot_id].state.lock();
+        self.start_slot(
+            slot_id,
+            &mut state,
+            Some(SlotPermits {
+                _window: window,
+                _bytes: bytes,
+            }),
+            cols,
+        );
+        *next_guard += 1;
+    }
+
     fn pump_ready_window(self: &Arc<Self>) {
         let Some(mut next_guard) = self.next_speculative_slot.try_lock() else {
             return;
         };
         while let Some(slot_id) = self.speculative_slot(*next_guard) {
-            if self.cancelled.load(Ordering::Acquire)
-                || self.speculative_stopped.load(Ordering::Acquire)
-            {
+            if self.is_speculative_halted() {
                 break;
             }
-            let slot = &self.slots[slot_id];
             if self.skips_speculatively(*next_guard, slot_id) {
                 *next_guard += 1;
                 continue;
@@ -484,23 +512,7 @@ impl MorselPrefetchHubInner {
                 drop(window);
                 break;
             };
-            // A cutoff may have tightened while the permits were taken.
-            if self.skips_speculatively(*next_guard, slot_id) {
-                drop((bytes, window));
-                *next_guard += 1;
-                continue;
-            }
-            let mut state = slot.state.lock();
-            self.start_slot(
-                slot_id,
-                &mut state,
-                Some(SlotPermits {
-                    _window: window,
-                    _bytes: bytes,
-                }),
-                cols,
-            );
-            *next_guard += 1;
+            self.commit_speculative_slot(&mut next_guard, slot_id, window, bytes, cols);
         }
     }
 
@@ -686,6 +698,25 @@ impl MorselPrefetchHubInner {
             .collect())
     }
 
+    fn try_slot_locked(
+        self: &Arc<Self>,
+        slot_id: usize,
+        state: &mut SlotState,
+    ) -> exn::Result<Option<Option<Arc<Chunks>>>, IoError> {
+        if matches!(*state, SlotState::Pending) {
+            let cols = self.plans[slot_id].resolve_columns();
+            self.start_slot(slot_id, state, None, cols);
+        }
+        match &*state {
+            SlotState::Complete { result, .. } => result
+                .clone()
+                .map(|chunks| Some(Some(chunks)))
+                .map_err(exn::Exn::new),
+            SlotState::Pending | SlotState::Released => Ok(Some(None)),
+            SlotState::InFlight { .. } => Ok(None),
+        }
+    }
+
     fn get_slot_blocking(
         self: &Arc<Self>,
         slot_id: usize,
@@ -696,29 +727,19 @@ impl MorselPrefetchHubInner {
             .ok_or_else(|| IoError::transport(format!("Unknown prefetch slot {slot_id}")))?;
         let mut state = slot.state.lock();
         loop {
-            match &*state {
-                SlotState::Complete { result, .. } => {
-                    return result.clone().map(Some).map_err(exn::Exn::new);
+            if let Some(out) = self.try_slot_locked(slot_id, &mut state)? {
+                return Ok(out);
+            }
+            match self.deadline.remaining_ms() {
+                Some(0) => exn::bail!(IoError::new(
+                    goose_ir::ErrorCode::Cancelled,
+                    "Prefetch deadline expired"
+                )),
+                Some(ms) => {
+                    slot.cvar
+                        .wait_for(&mut state, std::time::Duration::from_millis(ms));
                 }
-                SlotState::Released => return Ok(None),
-                SlotState::Pending => {
-                    let cols = self.plans[slot_id].resolve_columns();
-                    self.start_slot(slot_id, &mut state, None, cols);
-                    if matches!(*state, SlotState::Pending) {
-                        return Ok(None);
-                    }
-                }
-                SlotState::InFlight { .. } => match self.deadline.remaining_ms() {
-                    Some(0) => exn::bail!(IoError::new(
-                        goose_ir::ErrorCode::Cancelled,
-                        "Prefetch deadline expired"
-                    )),
-                    Some(ms) => {
-                        slot.cvar
-                            .wait_for(&mut state, std::time::Duration::from_millis(ms));
-                    }
-                    None => slot.cvar.wait(&mut state),
-                },
+                None => slot.cvar.wait(&mut state),
             }
         }
     }
@@ -880,12 +901,9 @@ impl MorselPrefetchHub {
                     let Some(slot_id) = driver_inner.speculative_slot(position) else {
                         break;
                     };
-                    if driver_inner.cancelled.load(Ordering::Acquire)
-                        || driver_inner.speculative_stopped.load(Ordering::Acquire)
-                    {
+                    if driver_inner.is_speculative_halted() {
                         break;
                     }
-                    let slot = &driver_inner.slots[slot_id];
                     if driver_inner.skips_speculatively(position, slot_id) {
                         let mut g = driver_inner.next_speculative_slot.lock();
                         if *g == position {
@@ -900,37 +918,15 @@ impl MorselPrefetchHub {
                     let bytes = Arc::clone(&driver_inner.byte_sem)
                         .acquire_owned(byte_permits)
                         .await;
-                    if driver_inner.cancelled.load(Ordering::Acquire)
-                        || driver_inner.speculative_stopped.load(Ordering::Acquire)
-                    {
+                    if driver_inner.is_speculative_halted() {
                         break;
                     }
                     let mut g = driver_inner.next_speculative_slot.lock();
                     if *g != position {
-                        drop(g);
-                        drop(bytes);
-                        drop(window);
+                        drop((g, bytes, window));
                         continue;
                     }
-                    // A cutoff may have tightened while this waited for its permits.
-                    if driver_inner.skips_speculatively(position, slot_id) {
-                        *g += 1;
-                        drop(g);
-                        drop(bytes);
-                        drop(window);
-                        continue;
-                    }
-                    let mut state = slot.state.lock();
-                    driver_inner.start_slot(
-                        slot_id,
-                        &mut state,
-                        Some(SlotPermits {
-                            _window: window,
-                            _bytes: bytes,
-                        }),
-                        cols,
-                    );
-                    *g += 1;
+                    driver_inner.commit_speculative_slot(&mut g, slot_id, window, bytes, cols);
                 }
             })
         });
@@ -1061,43 +1057,20 @@ impl PrefetchMorselTicket {
             .ok_or_else(|| IoError::transport(format!("Unknown prefetch slot {}", self.slot_id)))?;
         let observed = goose_vector::IoWakeSignal::generation(inner.wake_signal.as_ref());
         let mut state = slot.state.lock();
-        match &*state {
-            SlotState::Complete { result, .. } => result
-                .clone()
-                .map(|chunks| crate::io_channel::PollAsyncSlot::Ready(Some(chunks)))
-                .map_err(exn::Exn::new),
-            SlotState::Released => Ok(crate::io_channel::PollAsyncSlot::Ready(None)),
-            SlotState::Pending => {
-                let cols = inner.plans[self.slot_id].resolve_columns();
-                inner.start_slot(self.slot_id, &mut state, None, cols);
-                match &*state {
-                    SlotState::Pending | SlotState::Released => {
-                        Ok(crate::io_channel::PollAsyncSlot::Ready(None))
-                    }
-                    SlotState::Complete { result, .. } => result
-                        .clone()
-                        .map(|chunks| crate::io_channel::PollAsyncSlot::Ready(Some(chunks)))
-                        .map_err(exn::Exn::new),
-                    SlotState::InFlight { .. } => Ok(crate::io_channel::PollAsyncSlot::Pending {
-                        signal: Arc::clone(&inner.wake_signal)
-                            as Arc<dyn goose_vector::IoWakeSignal>,
-                        observed,
-                    }),
-                }
-            }
-            SlotState::InFlight { .. } => {
-                if inner.deadline.remaining_ms() == Some(0) {
-                    exn::bail!(IoError::new(
-                        goose_ir::ErrorCode::Cancelled,
-                        "Prefetch deadline expired"
-                    ));
-                }
-                Ok(crate::io_channel::PollAsyncSlot::Pending {
-                    signal: Arc::clone(&inner.wake_signal) as Arc<dyn goose_vector::IoWakeSignal>,
-                    observed,
-                })
-            }
+        let was_pending = matches!(*state, SlotState::Pending);
+        if let Some(out) = inner.try_slot_locked(self.slot_id, &mut state)? {
+            return Ok(crate::io_channel::PollAsyncSlot::Ready(out));
         }
+        if !was_pending && inner.deadline.remaining_ms() == Some(0) {
+            exn::bail!(IoError::new(
+                goose_ir::ErrorCode::Cancelled,
+                "Prefetch deadline expired"
+            ));
+        }
+        Ok(crate::io_channel::PollAsyncSlot::Pending {
+            signal: Arc::clone(&inner.wake_signal) as Arc<dyn goose_vector::IoWakeSignal>,
+            observed,
+        })
     }
 
     pub fn get_chunks(&self) -> exn::Result<Arc<HashMap<usize, ColumnChunkSlice>>, IoError> {

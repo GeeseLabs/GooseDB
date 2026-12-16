@@ -498,9 +498,7 @@ pub fn open_any_location_with_registry(
     let http_magic_probe = non_glob
         && !is_dir
         && candidates.has_magic_probe()
-        && clean.split_once("://").is_some_and(|(scheme, _)| {
-            scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
-        });
+        && opendal_store::uri::is_http_uri(clean);
 
     // Iceberg accepts explicit .json metadata as well as table directories.
     if non_glob && (!http_magic_probe || clean.to_ascii_lowercase().ends_with(".json")) {

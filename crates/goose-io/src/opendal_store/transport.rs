@@ -529,6 +529,17 @@ struct AdmittedBody<S> {
     permit: Option<ObjectIoPermit>,
     bytes: u64,
 }
+impl<S> AdmittedBody<S> {
+    fn release(&mut self, completed_ok: bool) {
+        if let Some(mut sample) = self.sample.take() {
+            sample.success =
+                completed_ok && self.expected_bytes.is_none_or(|len| len == sample.bytes);
+        }
+        self.inflight.take();
+        self.permit.take();
+    }
+}
+
 impl<S: Stream<Item = opendal::Result<Buffer>> + Unpin> Stream for AdmittedBody<S> {
     type Item = opendal::Result<Buffer>;
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -538,8 +549,7 @@ impl<S: Stream<Item = opendal::Result<Buffer>> + Unpin> Stream for AdmittedBody<
         if let Some(stop) = self.stop.as_mut()
             && let Poll::Ready(error) = stop.as_mut().poll(cx)
         {
-            self.inflight.take();
-            self.permit.take();
+            self.release(false);
             return Poll::Ready(Some(Err(error)));
         }
         let next = Pin::new(&mut self.stream).poll_next(cx);
@@ -552,8 +562,7 @@ impl<S: Stream<Item = opendal::Result<Buffer>> + Unpin> Stream for AdmittedBody<
                 if std::future::Future::poll(idle.as_mut(), cx).is_pending() {
                     return Poll::Pending;
                 }
-                self.inflight.take();
-                self.permit.take();
+                self.release(false);
                 return Poll::Ready(Some(Err(transfer_timeout(self.retry_safe))));
             }
             Poll::Ready(Some(Ok(buffer))) => {
@@ -574,12 +583,7 @@ impl<S: Stream<Item = opendal::Result<Buffer>> + Unpin> Stream for AdmittedBody<
             }
             Poll::Ready(_) => {
                 let ok = matches!(next, Poll::Ready(None)) && self.successful;
-                if let Some(mut sample) = self.sample.take() {
-                    sample.success =
-                        ok && self.expected_bytes.is_none_or(|len| len == sample.bytes);
-                }
-                self.inflight.take();
-                self.permit.take();
+                self.release(ok);
             }
         }
         self.idle = None;
