@@ -150,13 +150,17 @@ pub(super) fn conjunction_fraction(
             remaining.push(term);
         }
     }
-    let mut covered: HashSet<_> = columns.keys().map(|&idx| schema.field(idx).key()).collect();
+    let mut covered: HashSet<_> = columns
+        .keys()
+        .map(|&idx| schema.field(idx).column_id())
+        .filter(|id| id.is_bound())
+        .collect();
     let mut used_stats = !columns.is_empty();
     let mut other = 1.0;
     let mut source = None;
     for term in &remaining {
         let mut refs = HashSet::new();
-        term.referenced_keys_in(schema, &mut refs);
+        term.referenced_ids_in(schema, &mut refs);
         if let Some((fraction, origin)) = refs
             .is_disjoint(&covered)
             .then(|| disjoint_branch_fraction(term, schema, column_stats, frequency))
@@ -488,8 +492,8 @@ mod tests {
 
     #[test]
     fn mixed_disjunctions_require_disjoint_arms_and_statistics() {
-        let a = Field::new("a", DataType::Int64, true);
-        let b = Field::new("b", DataType::Int64, true);
+        let a = Field::new("a", DataType::Int64, true).with_id(goose_types::next_column_id());
+        let b = Field::new("b", DataType::Int64, true).with_id(goose_types::next_column_id());
         let schema = Schema::new(vec![a.clone(), b.clone()]);
         let eq = |f, v: i64| binary(col_ref(f), BinaryOp::Eq, crate::lit(v));
         let arm = |key| binary(eq(&a, key), BinaryOp::And, eq(&b, 1));
@@ -525,7 +529,7 @@ mod tests {
             None
         );
         // Works inside a multi-conjunct filter when other conjuncts touch disjoint columns.
-        let c = Field::new("c", DataType::Int64, true);
+        let c = Field::new("c", DataType::Int64, true).with_id(goose_types::next_column_id());
         let wide_schema = Schema::new(vec![a.clone(), b.clone(), c.clone()]);
         let combined = with_frequency(
             &[eq(&c, 5), expr(2)],

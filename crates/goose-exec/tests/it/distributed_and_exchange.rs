@@ -136,6 +136,8 @@ fn test_distributed_in_process_and_tcp_cluster_equivalence() {
         exprs: vec![SortExpr::new(col("l_flag"), true, false)],
     };
 
+    let logical = goose_ir::test_support::bind_test_plan(logical);
+
     // 1. Local
     let cfg_local = ExecutionConfig::default()
         .with_num_drivers(4)

@@ -408,7 +408,9 @@ mod tests {
             assert_eq!(leaves, DEPTH + 1, "{}", once.display_tree());
             assert!(!LimitPushdown.optimize(once).unwrap().1);
             let optimizer = crate::Optimizer::new();
-            let optimized = optimizer.optimize(root).unwrap();
+            let optimized = optimizer
+                .optimize(goose_ir::test_support::bind_test_plan(root))
+                .unwrap();
             assert_eq!(optimizer.optimize(optimized.clone()).unwrap(), optimized);
         }
     }

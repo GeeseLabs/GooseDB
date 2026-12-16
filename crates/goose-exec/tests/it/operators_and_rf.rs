@@ -163,6 +163,7 @@ fn test_exact_rf_semi_join_elision_and_edge_cases() {
             aggr_exprs: vec![sum(col("val"))],
             schema: Schema::new(vec![Field::new("SUM(val)", DataType::Int64, true)]),
         };
+        let plan = goose_ir::test_support::bind_test_plan(plan);
         let physical = PhysicalPlanner::new(&cfg, &cat).plan(&plan).unwrap();
         let (batches, profile) =
             execute_physical_plan(&physical, &ExecutionContext::local(&cfg, &cat)).unwrap();
@@ -209,6 +210,7 @@ fn test_exact_rf_semi_join_elision_and_edge_cases() {
         aggr_exprs: vec![sum(col("val"))],
         schema: out_d.clone(),
     };
+    let plan_d = goose_ir::test_support::bind_test_plan(plan_d);
     let phys_d = PhysicalPlanner::new(&cfg, &cat).plan(&plan_d).unwrap();
     let (bs_d, prof_d) =
         execute_physical_plan(&phys_d, &ExecutionContext::local(&cfg, &cat)).unwrap();
@@ -287,16 +289,18 @@ fn test_exact_filter_stripping_and_filter_only_column_pruning() {
         Field::new("id", DataType::Int32, false),
         Field::new("price", DataType::Int64, false),
     ]);
-    let make_plan = |tbl: &str, pred: Expr| LogicalPlan::Project {
-        input: Box::new(LogicalPlan::Filter {
-            input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
-                tbl,
-                schema.clone(),
-            ))),
-            predicate: pred,
-        }),
-        exprs: vec![col("id"), col("price")],
-        schema: proj_schema.clone(),
+    let make_plan = |tbl: &str, pred: Expr| {
+        goose_ir::test_support::bind_test_plan(LogicalPlan::Project {
+            input: Box::new(LogicalPlan::Filter {
+                input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
+                    tbl,
+                    schema.clone(),
+                ))),
+                predicate: pred,
+            }),
+            exprs: vec![col("id"), col("price")],
+            schema: proj_schema.clone(),
+        })
     };
 
     let phys_pq = PhysicalPlanner::new(&cfg, &cat)
@@ -379,6 +383,7 @@ fn test_exact_filter_stripping_and_filter_only_column_pruning() {
         aggr_exprs: vec![count_star()],
         schema: cnt_schema,
     };
+    let plan_cnt = goose_ir::test_support::bind_test_plan(plan_cnt);
     let phys_cnt = PhysicalPlanner::new(&cfg, &cat).plan(&plan_cnt).unwrap();
     assert!(phys_cnt.display_tree().contains("projection=[]"));
     let (bc, _) = execute_physical_plan(&phys_cnt, &ExecutionContext::local(&cfg, &cat)).unwrap();
@@ -760,6 +765,8 @@ fn custom_morsel_table_source_executes_without_goose_io() {
         ]),
     };
 
+    let logical = goose_ir::test_support::bind_test_plan(logical);
+
     let local_cfg = ExecutionConfig::default()
         .with_num_drivers(2)
         .with_morsel_size(50);
@@ -993,18 +1000,21 @@ fn ranked_unique_join_payload_is_recovered_for_the_winning_group() {
 }
 
 #[test]
-fn deferred_rank_preserves_qualified_columns_without_ids_with_the_same_name() {
+fn deferred_rank_preserves_qualified_columns_with_the_same_name() {
     use goose_ir::SortExpr;
-    use goose_ir::qualified_col;
+    use goose_ir::col_ref;
+    use goose_ir::next_column_id;
     let _host = goose_ir::GlobalContext::isolated().build().enter();
-    let key = |name| Field::new(name, DataType::Int64, false);
+    let key = |name| Field::new(name, DataType::Int64, false).with_id(next_column_id());
     let metric = |qualifier| key("metric").with_qualifier(qualifier);
-    let fs = Schema::new(vec![key("fk"), metric("f")]);
-    let ds = Schema::new(vec![
-        key("id"),
-        metric("d"),
-        Field::new("label", DataType::Utf8, false),
-    ]);
+    let fk = key("fk");
+    let f_metric = metric("f");
+    let id = key("id");
+    let d_metric = metric("d");
+    let label = Field::new("label", DataType::Utf8, false).with_id(next_column_id());
+    let a_metric = metric("a");
+    let fs = Schema::new(vec![fk.clone(), f_metric]);
+    let ds = Schema::new(vec![id.clone(), d_metric.clone(), label.clone()]);
     let joined = fs.merge(&ds);
     let fact = PhysicalPlan::Values {
         schema: fs,
@@ -1027,13 +1037,13 @@ fn deferred_rank_preserves_qualified_columns_without_ids_with_the_same_name() {
     };
     let ranked = PhysicalPlan::TopN {
         fetch: 1,
-        exprs: vec![SortExpr::new(qualified_col("a", "metric"), false, false)],
+        exprs: vec![SortExpr::new(col_ref(&a_metric), false, false)],
         input: Box::new(PhysicalPlan::HashAgg {
             input: Box::new(PhysicalPlan::HashJoin {
                 left: Box::new(fact),
                 right: Box::new(dim),
                 join_type: JoinType::Inner,
-                on: vec![(col("fk"), col("id"))],
+                on: vec![(col_ref(&fk), col_ref(&id))],
                 null_equals_null: vec![],
                 filter: None,
                 output_projection: None,
@@ -1041,16 +1051,11 @@ fn deferred_rank_preserves_qualified_columns_without_ids_with_the_same_name() {
                 schema: joined,
             }),
             mode: HashAggMode::Single,
-            group_exprs: vec![col("fk"), qualified_col("d", "metric"), col("label")],
-            aggr_exprs: vec![sum(qualified_col("d", "metric"))],
+            group_exprs: vec![col_ref(&fk), col_ref(&d_metric), col_ref(&label)],
+            aggr_exprs: vec![sum(col_ref(&d_metric))],
             default_key_positions: vec![],
             default_groups: vec![],
-            schema: Schema::new(vec![
-                key("fk"),
-                metric("d"),
-                Field::new("label", DataType::Utf8, false),
-                metric("a"),
-            ]),
+            schema: Schema::new(vec![fk, d_metric, label, a_metric]),
         }),
     };
     let (rows, profile) = execute_physical_plan(

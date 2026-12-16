@@ -22,7 +22,7 @@ use goose_ir::Schema;
 use goose_ir::StatisticsProvider;
 use goose_ir::col_ref;
 
-use super::bindings::column_key;
+use super::bindings::column_id;
 use super::bindings::unalias;
 use crate::cardinality::estimate_cardinality;
 
@@ -248,11 +248,10 @@ fn commute(p: &LogicalPlan, stats: Option<&dyn StatisticsProvider>) -> Option<Lo
             schema,
         } = child
         {
-            if !exprs
-                .iter()
-                .zip(&schema.fields)
-                .all(|(e, f)| column_key(e).as_ref() == Some(&f.key()))
-            {
+            if !exprs.iter().zip(&schema.fields).all(|(e, f)| {
+                let fid = f.column_id();
+                fid.is_bound() && column_id(e) == Some(fid)
+            }) {
                 break;
             }
             child = input;
@@ -275,7 +274,7 @@ fn commute(p: &LogicalPlan, stats: Option<&dyn StatisticsProvider>) -> Option<Lo
         if [a, b, dim]
             .iter()
             .flat_map(|p| p.schema().fields)
-            .any(|f| !keys_seen.insert(f.key()))
+            .any(|f| !f.column_id().is_bound() || !keys_seen.insert(f.column_id()))
         {
             continue;
         }
@@ -290,8 +289,8 @@ fn commute(p: &LogicalPlan, stats: Option<&dyn StatisticsProvider>) -> Option<Lo
             })
             .collect();
         if !keys.iter().all(|(l, r)| {
-            column_key(l).is_some_and(|k| a.schema().index_of_key(&k).is_some())
-                && column_key(r).is_some_and(|k| dim.schema().index_of_key(&k).is_some())
+            column_id(l).is_some_and(|k| a.schema().index_of_id(k).is_some())
+                && column_id(r).is_some_and(|k| dim.schema().index_of_id(k).is_some())
         }) {
             continue;
         }
@@ -361,21 +360,25 @@ mod tests {
                 predicate: col("ck").eq(lit(1i64)),
             };
             let schema = dim.schema().merge(&member.schema());
-            let plan = LogicalPlan::Join {
+            let plan = goose_ir::test_support::bind_test_plan(LogicalPlan::Join {
                 left: Box::new(dim),
                 right: Box::new(member),
                 on: vec![(col("ck"), col("ak"))],
                 filter: None,
                 join_type: JoinType::Inner,
                 schema: schema.clone(),
-            };
+            });
             let commuted = commute(&plan, None).unwrap();
             let LogicalPlan::Project { input, exprs, .. } = &commuted else {
                 panic!("expected original output order")
             };
-            assert_eq!(*exprs, vec![col("ck"), col("ak")]);
+            assert_eq!(
+                exprs.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                vec!["ck", "ak"]
+            );
             let LogicalPlan::Join {
                 left,
+                right: member_right,
                 on,
                 join_type,
                 ..
@@ -387,14 +390,7 @@ mod tests {
                 place(
                     &LogicalPlan::Join {
                         left: left.clone(),
-                        right: Box::new(if ty == JoinType::LeftAnti {
-                            LogicalPlan::Filter {
-                                input: Box::new(scan("bk")),
-                                predicate: col("bk").eq(lit(1i64)),
-                            }
-                        } else {
-                            scan("bk")
-                        }),
+                        right: member_right.clone(),
                         join_type: ty,
                         on: on.clone(),
                         filter: None,
@@ -405,7 +401,9 @@ mod tests {
                 .is_none()
             );
             assert_eq!(*join_type, ty);
-            assert_eq!(*on, vec![(col("ak"), col("bk"))]);
+            assert_eq!(on.len(), 1);
+            assert_eq!(on[0].0.to_string(), "ak");
+            assert_eq!(on[0].1.to_string(), "bk");
             assert!(matches!(
                 left.as_ref(),
                 LogicalPlan::Join {

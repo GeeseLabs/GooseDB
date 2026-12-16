@@ -22,7 +22,6 @@ mod tests;
 use std::sync::Arc;
 
 use fastant::Instant;
-use goose_ir::ColumnKey;
 use goose_ir::DataType;
 use goose_ir::JoinType;
 use goose_vector::Vector;
@@ -122,11 +121,8 @@ pub(in crate::engine) fn decode_all(
 fn reads_slot(expr: &Expr, schema: &Schema, slot: usize) -> bool {
     let field = schema.field(slot);
     let mut keys = HashSet::new();
-    expr.referenced_keys_in(schema, &mut keys);
-    keys.contains(&field.key())
-        || keys
-            .iter()
-            .any(|key| matches!(key, ColumnKey::Name(name) if *name == field.name))
+    expr.referenced_ids_in(schema, &mut keys);
+    keys.contains(&field.column_id())
         || expr.any_expr(&mut |e| matches!(e, Expr::Column { name, .. } if *name == field.name))
 }
 
@@ -261,10 +257,10 @@ pub(super) fn prepare(
             .iter()
             .filter(|e| bare_column_index(e, &input).is_none()),
     ) {
-        expr.referenced_keys_in(&input, &mut referenced);
+        expr.referenced_ids_in(&input, &mut referenced);
     }
-    for key in &referenced {
-        if input.index_of_key(key).is_none() {
+    for &key in &referenced {
+        if input.index_of_id(key).is_none() {
             return Vec::new();
         }
     }
@@ -328,7 +324,7 @@ pub(super) fn prepare(
                 continue;
             };
             let field = input.field(input_slot);
-            if referenced.contains(&field.key())
+            if referenced.contains(&field.column_id())
                 || bare_column_index(&goose_ir::col_ref(field), &input) != Some(input_slot)
             {
                 continue;

@@ -710,7 +710,9 @@ mod tests {
             name,
             Schema::new(
                 cols.iter()
-                    .map(|(c, dt)| Field::new(*c, dt.clone(), true))
+                    .map(|(c, dt)| {
+                        Field::new(*c, dt.clone(), true).with_id(goose_ir::next_column_id())
+                    })
                     .collect(),
             ),
         ))
@@ -718,14 +720,14 @@ mod tests {
 
     fn inner_join(left: LogicalPlan, right: LogicalPlan, lk: &str, rk: &str) -> LogicalPlan {
         let schema = left.schema().merge(&right.schema());
-        LogicalPlan::Join {
+        goose_ir::test_support::bind_test_plan(LogicalPlan::Join {
             left: Box::new(left),
             right: Box::new(right),
             join_type: JoinType::Inner,
             on: vec![(col(lk), col(rk))],
             filter: None,
             schema,
-        }
+        })
     }
 
     fn collect_scan_names(plan: &LogicalPlan, out: &mut Vec<String>) {
@@ -1694,14 +1696,14 @@ mod tests {
             } else {
                 inner_bad_order.schema()
             };
-            let plan = LogicalPlan::Join {
+            let plan = goose_ir::test_support::bind_test_plan(LogicalPlan::Join {
                 left: Box::new(inner_bad_order.clone()),
                 right: Box::new(r_left.clone()),
                 join_type: parent_kind,
                 on: vec![(col("k1"), col("rl_k"))],
                 filter: None,
                 schema: parent_schema,
-            };
+            });
             let (reordered, _) = rule_no_bcast.search(plan, Some(&stats), None).unwrap();
             let LogicalPlan::Join { left: outer_l, .. } = &reordered else {
                 panic!("expected outer {parent_kind:?} join");
@@ -1737,14 +1739,14 @@ mod tests {
             filter: None,
             schema: through_tiny_schema.clone(),
         };
-        let wrapped_anti = LogicalPlan::Join {
+        let wrapped_anti = goose_ir::test_support::bind_test_plan(LogicalPlan::Join {
             left: Box::new(through_tiny),
             right: Box::new(r_left.clone()),
             join_type: JoinType::LeftAnti,
             on: vec![(col("k1"), col("rl_k"))],
             filter: None,
             schema: through_tiny_schema,
-        };
+        });
         let (reordered_through, _) = rule_with_bcast
             .search(wrapped_anti, Some(&stats), None)
             .unwrap();
@@ -1775,14 +1777,14 @@ mod tests {
         //    d1 ON k1 must join d1 FIRST to reuse the incoming Hash([k1]) layout of the LeftJoin
         //    leaf.
         let left_leaf_schema = fact.schema().merge(&r_left.schema());
-        let left_leaf = LogicalPlan::Join {
+        let left_leaf = goose_ir::test_support::bind_test_plan(LogicalPlan::Join {
             left: Box::new(fact),
             right: Box::new(r_left),
             join_type: JoinType::Left,
             on: vec![(col("k1"), col("rl_k"))],
             filter: None,
             schema: left_leaf_schema,
-        };
+        });
         let cx_dist = Context {
             stats: Some(&stats),
             pool: rule_no_bcast,

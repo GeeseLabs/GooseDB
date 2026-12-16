@@ -46,7 +46,7 @@ use goose_ir::split_conjunction;
 use goose_ir::transform_expr_up;
 
 use super::bindings::ExprKey;
-use super::bindings::column_key;
+use super::bindings::column_id;
 use super::bindings::map_columns;
 use super::bindings::positional_key;
 use super::bindings::resolved_col_ref;
@@ -98,7 +98,8 @@ fn resolved_slot(e: &Expr, schema: &Schema) -> Option<usize> {
     let i = slot(e, schema)?;
     let f = schema.fields.get(i)?;
     resolved_col_ref(schema, i)?;
-    (f.key() == column_key(e)?).then_some(i)
+    let fid = f.column_id();
+    (fid.is_bound() && Some(fid) == column_id(e)).then_some(i)
 }
 
 fn bound(e: &Expr, s: &goose_ir::Schema) -> Option<Expr> {
@@ -972,7 +973,7 @@ fn constraints(plan: &LogicalPlan, key: usize, bare_only: bool) -> Vec<Expr> {
 }
 fn rename_constraint(p: Expr, target: &Expr) -> Expr {
     transform_expr_up(p, &mut |e| {
-        Ok(if column_key(&e).is_some() {
+        Ok(if column_id(&e).is_some() {
             Transformed::yes(target.clone())
         } else {
             Transformed::no(e)
@@ -5014,9 +5015,14 @@ mod tests {
         };
         let inferred = split_conjunction(predicate.clone());
         assert_eq!(inferred.len(), N);
-        assert!(inferred.iter().all(
-            |p| matches!(p, Expr::BinaryExpr {left, op: BinaryOp::NotEq, ..} if **left == col("z"))
-        ));
+        assert!(inferred.iter().all(|p| matches!(
+            p,
+            Expr::BinaryExpr {
+                left,
+                op: BinaryOp::NotEq,
+                ..
+            } if left.to_string() == "z"
+        )));
     }
 
     #[test]
@@ -5038,18 +5044,20 @@ mod tests {
         for existing in [0, N] {
             let mut target = TableScanSpec::new(
                 "r",
-                Schema::new(vec![Field::new("k", DataType::Int64, true)]),
+                Schema::new(vec![
+                    Field::new("k", DataType::Int64, true).with_qualifier("r"),
+                ]),
             );
             target.filters = (1..=existing as i64)
                 .map(|v| col("k").neq(lit(-v)))
                 .collect();
-            let join = crate::test_utils::join(
+            let join = goose_ir::test_support::bind_test_plan(crate::test_utils::join(
                 source.clone(),
                 LogicalPlan::TableScan(target),
                 JoinType::Left,
                 vec![(key("v", "x"), key("r", "k"))],
                 None,
-            );
+            ));
             TEST_KEY_INTERVALS.with(|c| c.set(0));
             TEST_PUSH_IMPLIED_CALLS.with(|c| c.set(0));
             TEST_IMPLIED_PUSHDOWNS.with(|c| c.set(0));
@@ -5110,9 +5118,13 @@ mod tests {
 
     #[test]
     fn domain_predicates_require_unique_slot_round_trips() {
-        let field = |q: &str| Field::new("x", DataType::Int64, false).with_qualifier(q);
+        let field = |q: &str| {
+            Field::new("x", DataType::Int64, false)
+                .with_qualifier(q)
+                .with_id(goose_ir::next_column_id())
+        };
         let schema = Schema::new(vec![field("l"), field("r")]);
-        let r = goose_ir::qualified_col("r", "x");
+        let r = col_ref(schema.field(1));
         let pred = r.clone().eq(lit(1i64)).or(r.eq(lit(3i64)));
         let (index, domain) = ProvenDomain::from_predicate(&pred, &schema).unwrap();
         assert_eq!(index, 1);
@@ -5127,7 +5139,7 @@ mod tests {
                 .iter()
                 .all(|p| constrained_column(p, &schema) == Some(index))
         );
-        let ambiguous = Schema::new(vec![field("r"), field("r")]);
+        let ambiguous = Schema::new(vec![schema.field(1).clone(), schema.field(1).clone()]);
         assert!(goose_ir::stats::scan_bounds(&emitted[0], &ambiguous).is_empty());
         for i in 0..2 {
             assert!(domain_to_predicates(&ambiguous, i, &domain).is_empty());
@@ -5146,7 +5158,8 @@ mod tests {
             ["c", "d"]
                 .map(|n| Field::new(n, DataType::Boolean, false))
                 .to_vec(),
-        );
+        )
+        .with_global_ids();
         let c = col_ref(schema.field(0));
         let d = col_ref(schema.field(1));
         let both = c.clone().and(d.clone());
@@ -5280,7 +5293,9 @@ mod tests {
     fn projected_inequality_reaches_a_fixed_point() {
         let t = LogicalPlan::TableScan(TableScanSpec::new(
             "t",
-            Schema::new(vec![Field::new("s", DataType::Utf8, true)]),
+            Schema::new(vec![
+                Field::new("s", DataType::Utf8, true).with_id(goose_ir::next_column_id()),
+            ]),
         ));
         let q = project(
             t,
@@ -5482,8 +5497,8 @@ mod tests {
         };
         let join = inner_join(grouped, scan("u", &["b", "c"]), vec![(col("a"), col("b"))]);
         let out = infer(filter(join, col("c").gt(col("b"))));
-        assert!(out.any_expr(&mut |e| e == &col("b").gte(lit(1i64))));
-        assert!(out.any_expr(&mut |e| e == &col("c").gt(lit(1i64))));
+        assert!(out.any_expr(&mut |e| e.to_string() == "(b >= 1)"));
+        assert!(out.any_expr(&mut |e| e.to_string() == "(c > 1)"));
     }
 
     #[test]
@@ -5494,15 +5509,16 @@ mod tests {
             .and(col("c").gte(col("d")))
             .and(col("d").gt(lit(5i64)));
         let out = infer(filter(scan("t", &["a", "b", "c", "d"]), chain));
-        assert!(out.any_expr(&mut |e| e == &col("a").lt(lit(10i64))));
-        assert!(out.any_expr(&mut |e| e == &col("c").gt(lit(5i64))));
+        assert!(out.any_expr(&mut |e| e.to_string() == "(a < 10)"));
+        assert!(out.any_expr(&mut |e| e.to_string() == "(c > 5)"));
         let floats = LogicalPlan::TableScan(TableScanSpec::new(
             "t",
             Schema::new(
                 ["a", "b"]
                     .map(|k| Field::new(k, DataType::Float64, true))
                     .to_vec(),
-            ),
+            )
+            .with_global_ids(),
         ));
         for pred in [
             col("a").eq(col("b")).and(col("b").eq(lit(-0.0f64))),
@@ -5517,7 +5533,9 @@ mod tests {
     fn widening_equality_checks_each_literal() {
         let narrow = LogicalPlan::TableScan(TableScanSpec::new(
             "s",
-            Schema::new(vec![Field::new("x", DataType::Int32, true)]),
+            Schema::new(vec![
+                Field::new("x", DataType::Int32, true).with_id(goose_ir::next_column_id()),
+            ]),
         ));
         let input = inner_join(
             narrow,
@@ -5528,10 +5546,10 @@ mod tests {
             input.clone(),
             col("y").gte(lit(3i64)).and(col("y").lt(lit(8i64))),
         ));
-        assert!(out.any_expr(&mut |e| e == &col("x").gte(lit(3i32))));
-        assert!(out.any_expr(&mut |e| e == &col("x").lt(lit(8i32))));
+        assert!(out.any_expr(&mut |e| e.to_string() == "(x >= 3)"));
+        assert!(out.any_expr(&mut |e| e.to_string() == "(x < 8)"));
         let out = infer(filter(input.clone(), col("x").gt(lit(2i32))));
-        assert!(out.any_expr(&mut |e| e == &col("y").gt(lit(2i64))));
+        assert!(out.any_expr(&mut |e| e.to_string() == "(y > 2)"));
         let p = filter(input, col("y").lt(lit(i64::MAX)));
         assert_eq!(infer(p.clone()), p);
     }
@@ -5615,14 +5633,17 @@ mod tests {
             negated: false,
         });
         let plan = crate::Optimizer::new()
-            .optimize(LogicalPlan::Filter {
-                input: Box::new(input),
-                predicate: pred,
-            })
+            .optimize(goose_ir::test_support::bind_test_plan(
+                LogicalPlan::Filter {
+                    input: Box::new(input),
+                    predicate: pred,
+                },
+            ))
             .unwrap();
         fn verify(plan: &LogicalPlan) {
             if let LogicalPlan::TableScan(spec) = plan {
-                assert!(spec.filters.contains(&col(&spec.table_name).gte(lit(6i64))));
+                let expected = format!("({} >= 6)", spec.table_name);
+                assert!(spec.filters.iter().any(|e| e.to_string() == expected));
                 assert!(
                     spec.filters
                         .iter()
@@ -5664,7 +5685,7 @@ mod tests {
             join_type: JoinType::Inner,
             filter: None,
         };
-        let agg = LogicalPlan::Aggregate {
+        let agg = goose_ir::test_support::bind_test_plan(LogicalPlan::Aggregate {
             input: Box::new(joined),
             group_exprs: vec![col("d_year"), col("s_item_sk")],
             aggr_exprs: vec![goose_ir::sum(col("s_amt"))],
@@ -5674,7 +5695,7 @@ mod tests {
                 Field::new("s_item_sk", DataType::Int32, false),
                 Field::new("SUM(s_amt)", DataType::Int64, true),
             ]),
-        };
+        });
         let optimized = crate::Optimizer::new().optimize(agg).unwrap();
         let mut saw_agg = false;
         let mut saw_const_year = false;
@@ -5832,12 +5853,16 @@ mod tests {
         let v_a = LogicalPlan::TableScan(TableScanSpec::new(
             "va",
             Schema::new(vec![
-                Field::new("a", DataType::Variant, false).with_qualifier("qa"),
+                Field::new("a", DataType::Variant, false)
+                    .with_qualifier("qa")
+                    .with_id(goose_ir::next_column_id()),
             ]),
         ));
         let v_b = LogicalPlan::TableScan(TableScanSpec::new(
             "vb",
-            Schema::new(vec![Field::new("b", DataType::Variant, false)]),
+            Schema::new(vec![
+                Field::new("b", DataType::Variant, false).with_id(goose_ir::next_column_id()),
+            ]),
         ));
         let v_lit = lit(ScalarValue::Variant(
             goose_ir::variant::VariantValue::decimal128(10, 1),
@@ -5891,7 +5916,10 @@ mod tests {
             ],
             schema: exp_schema,
         };
-        let exp_plan = filter(expand, col("k").lt(col("v")).and(col("v").lte(lit(5i64))));
+        let exp_plan = goose_ir::test_support::bind_test_plan(filter(
+            expand,
+            col("k").lt(col("v")).and(col("v").lte(lit(5i64))),
+        ));
         crate::assert_converges(&exp_plan);
         let opt_exp = crate::Optimizer::new().optimize(exp_plan).unwrap();
         let mut pushed_to_child = false;
@@ -5904,7 +5932,7 @@ mod tests {
         {
             pushed_to_child = split_conjunction(predicate.clone())
                 .iter()
-                .any(|p| p == &col("x").lt(lit(5i64)));
+                .any(|p| p.to_string() == "(x < 5)");
         }
         assert!(
             pushed_to_child,
@@ -5948,14 +5976,14 @@ mod tests {
         );
         let lim_rhs = scan("ar", &["j"]);
         let lim_join_schema = lim_inner.schema().merge(&lim_rhs.schema());
-        let lim_join = LogicalPlan::Join {
+        let lim_join = goose_ir::test_support::bind_test_plan(LogicalPlan::Join {
             left: Box::new(lim_inner),
             right: Box::new(lim_rhs),
             join_type: JoinType::Inner,
             on: vec![(col("k"), col("j"))],
             filter: None,
             schema: lim_join_schema,
-        };
+        });
         let (lim_out, lim_changed) = EquivalencePropagation.optimize(lim_join).unwrap();
         assert!(lim_changed);
         let LogicalPlan::Filter { predicate, .. } = &lim_out else {
@@ -5964,7 +5992,7 @@ mod tests {
         assert!(
             split_conjunction(predicate.clone())
                 .iter()
-                .any(|p| p == &col("j").lte(lit(5i64)))
+                .any(|p| p.to_string() == "(j <= 5)")
         );
 
         // Malformed Expand schema (Float64 literal for Int64 output) must not collapse on
@@ -6278,7 +6306,9 @@ mod tests {
                 col("x").lt(col("y")).and(col("x").gt(lit(i))),
             );
         }
-        let (_, nested_dist_changed) = EquivalencePropagation.optimize(nested_dist).unwrap();
+        let (_, nested_dist_changed) = EquivalencePropagation
+            .optimize(goose_ir::test_support::bind_test_plan(nested_dist))
+            .unwrap();
         assert!(nested_dist_changed);
 
         // 200 nested Filter(Distinct(prev), x = y AND x <> i) rooted at Filter(x IS NOT NULL, Scan)
@@ -6353,18 +6383,18 @@ mod tests {
                 filter: None,
             }),
         };
-        let leak_join = LogicalPlan::Join {
+        let leak_join = goose_ir::test_support::bind_test_plan(LogicalPlan::Join {
             schema: leak_l.schema().merge(&leak_rhs.schema()),
             left: Box::new(filter(leak_l, col_ref(&leak_a_field).neq(lit(1i64)))),
             right: Box::new(leak_rhs),
             join_type: JoinType::Inner,
             on: vec![(col_ref(&leak_a_field), col_ref(&leak_y_field))],
             filter: None,
-        };
+        });
         let (leak_out, leak_changed) = EquivalencePropagation.optimize(leak_join).unwrap();
         assert!(
             leak_changed
-                && matches!(&leak_out, LogicalPlan::Filter { predicate, .. } if predicate.any_expr(&mut |e| e == &col_ref(&leak_y_field).neq(lit(1i64)))),
+                && matches!(&leak_out, LogicalPlan::Filter { predicate, .. } if predicate.any_expr(&mut |e| e.to_string() == "(y != 1)")),
             "dropped slot A.y <> 1 must not suppress inferring B.y <> 1: {leak_out}"
         );
 
@@ -6634,7 +6664,7 @@ mod tests {
         let (mix_out, mix_changed) = EquivalencePropagation.optimize(mix_plan).unwrap();
         assert!(mix_changed);
         assert!(
-            mix_out.any_expr(&mut |e| e == &col("x").lt(lit(5i64))),
+            mix_out.any_expr(&mut |e| e.to_string() == "(x < 5)"),
             "expected `x < 5i64` despite non-transferable Int32 literal: {mix_out}"
         );
     }
@@ -7188,14 +7218,14 @@ mod tests {
         )
         .unwrap();
         let alt_join_schema = alt_left.schema().merge(&alt_aliases.schema());
-        let alt_join = LogicalPlan::Join {
+        let alt_join = goose_ir::test_support::bind_test_plan(LogicalPlan::Join {
             left: Box::new(alt_left),
             right: Box::new(alt_aliases),
             join_type: JoinType::Inner,
             on: vec![],
             filter: Some(alt_eqs),
             schema: alt_join_schema,
-        };
+        });
         TEST_IMPLIES_CALLS.with(|c| c.set(0));
         let (_, alt_changed) = EquivalencePropagation.optimize(alt_join).unwrap();
         assert!(!alt_changed);

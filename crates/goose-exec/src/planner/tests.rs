@@ -17,6 +17,7 @@ use goose_io::IoMorsel;
 use goose_io::ScanPlanStats;
 use goose_ir::SetOp;
 use goose_ir::lit;
+use goose_ir::test_support::bind_test_plan;
 use goose_vector::RowVector;
 
 use super::*;
@@ -129,27 +130,34 @@ fn join(l: L, r: L, kind: JoinType) -> L {
 }
 #[test]
 fn join_reorder_projects_prune_dead_columns_and_preserve_fallible_evaluation() {
+    let input_schema = fields(&["a", "b", "c"]).with_global_ids();
+    let reordered_schema = fields(&["x", "y", "dead"]).with_global_ids();
+    let projected_schema = fields(&["kept", "unused", "checked"]).with_global_ids();
     let input = PhysicalPlan::Values {
         rows: vec![],
-        schema: fields(&["a", "b", "c"]),
+        schema: input_schema.clone(),
     };
     let reordered = PhysicalPlan::Project {
         input: Box::new(input),
-        exprs: vec![col("b"), col("a"), col("c")],
-        schema: fields(&["x", "y", "dead"]),
+        exprs: vec![
+            col_ref(input_schema.field(1)),
+            col_ref(input_schema.field(0)),
+            col_ref(input_schema.field(2)),
+        ],
+        schema: reordered_schema.clone(),
     };
     let mut projected = PhysicalPlan::Project {
         input: Box::new(reordered),
         exprs: vec![
-            col("y"),
-            col("dead"),
-            goose_ir::cast(col("x"), DataType::Int8),
+            col_ref(reordered_schema.field(1)),
+            col_ref(reordered_schema.field(2)),
+            goose_ir::cast(col_ref(reordered_schema.field(0)), DataType::Int8),
         ],
-        schema: fields(&["kept", "unused", "checked"]),
+        schema: projected_schema.clone(),
     };
     prune_join_outputs(
         &mut projected,
-        &HashSet::from([fields(&["kept"]).field(0).key()]),
+        &HashSet::from([projected_schema.field(0).column_id()]),
         &HashMap::new(),
     );
     let PhysicalPlan::Project {
@@ -161,10 +169,13 @@ fn join_reorder_projects_prune_dead_columns_and_preserve_fallible_evaluation() {
         unreachable!()
     };
     assert!(matches!(*input, PhysicalPlan::Values { .. }));
-    assert_eq!(schema, fields(&["kept", "checked"]));
+    assert!(schema.same_layout(&fields(&["kept", "checked"])));
     assert_eq!(
         exprs,
-        vec![col("a"), goose_ir::cast(col("b"), DataType::Int8)]
+        vec![
+            col_ref(input_schema.field(0)),
+            goose_ir::cast(col_ref(input_schema.field(1)), DataType::Int8)
+        ]
     );
 }
 
@@ -255,11 +266,11 @@ fn union_topn_maps_by_slot_and_keeps_final_order() {
         };
         PhysicalPlanner::new(&cfg, &catalog)
             .plan_for_workers(
-                &L::TopN {
+                &bind_test_plan(L::TopN {
                     input: Box::new(input),
                     exprs: vec![SortExpr::new(key, false, true)],
                     fetch: 16,
-                },
+                }),
                 1,
             )
             .unwrap()
@@ -274,19 +285,30 @@ fn union_topn_maps_by_slot_and_keeps_final_order() {
         panic!("expected global top n")
     };
     assert_eq!(fetch, 16);
-    assert_eq!(exprs, vec![SortExpr::new(col("v"), false, true)]);
+    assert_eq!(
+        exprs,
+        vec![SortExpr::new(col_ref(input.schema().field(1)), false, true)]
+    );
     let PhysicalPlan::Union { inputs, .. } = *input else {
         panic!("expected union")
     };
     assert_eq!(inputs.len(), 2);
     for (branch, expected) in inputs.iter().zip(["b", "a"]) {
         let PhysicalPlan::TopN {
-            exprs, fetch: 16, ..
+            input: branch_in,
+            exprs,
+            fetch: 16,
+            ..
         } = branch
         else {
             panic!("expected local top n")
         };
-        assert_eq!(*exprs, vec![SortExpr::new(col(expected), false, true)]);
+        let expected_field = branch_in.schema().field(1).clone();
+        assert_eq!(expected_field.name, expected);
+        assert_eq!(
+            *exprs,
+            vec![SortExpr::new(col_ref(&expected_field), false, true)]
+        );
     }
     for plan in [
         build(None, col("v"), None),
@@ -327,9 +349,16 @@ fn union_topn_maps_by_slot_and_keeps_final_order() {
         };
         for (branch, name) in inputs.iter().zip(["b", "a"]) {
             match branch {
-                PhysicalPlan::TopN { exprs, .. } => {
+                PhysicalPlan::TopN {
+                    input: branch_in,
+                    exprs,
+                    ..
+                } => {
                     assert!(expected);
-                    assert_eq!(*exprs, vec![SortExpr::new(col(name), false, true)]);
+                    let schema = branch_in.schema();
+                    let f = schema.field(1);
+                    assert_eq!(f.name, name);
+                    assert_eq!(*exprs, vec![SortExpr::new(col_ref(f), false, true)]);
                 }
                 _ => assert!(!expected),
             }
@@ -455,6 +484,7 @@ fn symmetric_broadcast_preserves_schema_collisions_and_outer_rows() {
         if let L::Join { filter, .. } = &mut logical {
             *filter = Some(col("k").eq(lit(2i64)))
         }
+        let logical = bind_test_plan(logical);
         let p = PhysicalPlanner::new(&cfg, &catalog).plan(&logical).unwrap();
         assert_eq!(p.schema(), logical.schema());
         assert!(matches!(&p, PhysicalPlan::Project { .. }));
@@ -497,7 +527,11 @@ fn broadcast_requires_cost_asymmetry_and_sees_reduced_subtrees() {
     let scan = L::TableScan(TableScanSpec::new("t", source.clone()));
     let planner = PhysicalPlanner::new(&cfg, &catalog);
     let equal = planner
-        .plan(&join(scan.clone(), scan.clone(), JoinType::Inner))
+        .plan(&bind_test_plan(join(
+            scan.clone(),
+            scan.clone(),
+            JoinType::Inner,
+        )))
         .unwrap();
     assert_eq!(
         equal
@@ -516,7 +550,7 @@ fn broadcast_requires_cost_asymmetry_and_sees_reduced_subtrees() {
     let joined = join(small, values("v", &[3, 5]), JoinType::Inner);
     let joined_schema = joined.schema();
     let p = planner
-        .plan(&L::WithCtes {
+        .plan(&bind_test_plan(L::WithCtes {
             ctes: vec![goose_ir::CteDef {
                 materialized: false,
                 id: 4,
@@ -530,7 +564,7 @@ fn broadcast_requires_cost_asymmetry_and_sees_reduced_subtrees() {
                 },
                 JoinType::Left,
             )),
-        })
+        }))
         .unwrap();
     let PhysicalPlan::WithCtes { body, .. } = p else {
         panic!("expected WithCtes")
@@ -935,7 +969,10 @@ fn runtime_filters_reach_broadcast_probes_and_equivalent_sibling_builds() {
         {
             *schema = fields(&["fk"])
         }
-        let plan = PhysicalPlanner::new(&cfg, &catalog).plan(&logical).unwrap();
+        let logical = bind_test_plan(logical);
+        let plan = PhysicalPlanner::new(&cfg, &catalog)
+            .plan(&bind_test_plan(logical))
+            .unwrap();
         assert!(
             plan.display_tree()
                 .contains("ShuffleExchangeExec: Broadcast")
@@ -1142,12 +1179,12 @@ fn aggregate_window_reuses_hash_but_default_rows_need_the_full_key() {
             output_name: "rn".into(),
             data_type: DataType::Int64,
         };
-        let window = L::Window {
+        let window = bind_test_plan(L::Window {
             schema: WindowExpr::stage_schema(std::slice::from_ref(&win), None, &schema).unwrap(),
             window_exprs: vec![win],
             input: Box::new(agg),
             partition_limit: None,
-        };
+        });
         let p = planner.plan(&window).unwrap();
         assert_eq!(
             p.display_tree()
@@ -1194,6 +1231,7 @@ fn aligned_small_aggregates_and_cte_references_join_without_replication() {
             1,
         ),
     ] {
+        let logical = bind_test_plan(logical);
         let p = PhysicalPlanner::new(&cfg, &catalog).plan(&logical).unwrap();
         let tree = p.display_tree();
         assert_eq!(
@@ -1281,7 +1319,7 @@ fn window_preference_maps_aliases_and_assigns_explicit_default_owners_over_tcp()
                         output_name: "rank".into(),
                         data_type: DataType::Int64,
                     };
-                    let logical = L::Window {
+                    let logical = bind_test_plan(L::Window {
                         input: Box::new(proj),
                         schema: WindowExpr::stage_schema(
                             std::slice::from_ref(&win),
@@ -1291,7 +1329,7 @@ fn window_preference_maps_aliases_and_assigns_explicit_default_owners_over_tcp()
                         .unwrap(),
                         window_exprs: vec![win],
                         partition_limit: None,
-                    };
+                    });
                     let p = PhysicalPlanner::new(&cfg, &stats).plan(&logical).unwrap();
                     assert_eq!(
                         p.display_tree()
@@ -1383,7 +1421,7 @@ fn orients_local_builds_by_outer_cost_and_inner_memory_pressure() {
             bytes: 1_600_000,
         }),
     );
-    let mut logical = L::Join {
+    let logical = L::Join {
         left: Box::new(L::TableScan(TableScanSpec::new(
             "small_l",
             l_schema.clone(),
@@ -1394,6 +1432,7 @@ fn orients_local_builds_by_outer_cost_and_inner_memory_pressure() {
         filter: None,
         schema: l_schema.merge(&r_schema),
     };
+    let mut logical = bind_test_plan(logical);
     let cfg = ExecutionConfig::default();
     let plan = PhysicalPlanner::new(&cfg, &stats).plan(&logical).unwrap();
     let tree = plan.display_tree();
@@ -1442,7 +1481,7 @@ fn local_filtered_groups_price_the_retained_payload_in_both_orientations() {
             ),
             rows: (0..4).map(|i| vec![ScalarValue::Int64(i); width]).collect(),
         };
-        let logical = join(groups.clone(), peer, JoinType::Inner);
+        let logical = bind_test_plan(join(groups.clone(), peer, JoinType::Inner));
         let plan = planner.plan(&logical).unwrap();
         assert_eq!(plan.schema(), logical.schema());
         assert!(
@@ -1848,7 +1887,7 @@ fn distinct_set_operations_lower_to_parallel_null_safe_joins_while_bag_ops_stay_
             all: false,
             schema: out2.clone(),
         };
-        let plan = planner.plan(&outer).unwrap();
+        let plan = planner.plan(&bind_test_plan(outer)).unwrap();
         let mut joins = 0usize;
         let mut distincts = 0usize;
         let mut setops = 0usize;
@@ -2177,7 +2216,7 @@ fn tiny_dimension_join_stays_broadcast_across_worker_widths() {
     // overhead, build * (w - 1) exceeds lbytes + rbytes at w = 8.
     let nation = values("k", &(0..25).collect::<Vec<_>>());
     let region = values("k", &[0, 1, 2, 3, 4]);
-    let logical = join(nation, region, JoinType::Inner);
+    let logical = bind_test_plan(join(nation, region, JoinType::Inner));
     for num_workers in [2, 4, 8, 16, 64] {
         let cfg = ExecutionConfig::default()
             .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers });
@@ -2365,7 +2404,7 @@ fn filtered_superset_pk_join_does_not_broadcast_while_base_scan_broadcasts() {
         filter: None,
         schema: outer_schema,
     };
-    let plan = planner.plan(&outer).unwrap();
+    let plan = planner.plan(&bind_test_plan(outer)).unwrap();
     let tree = plan.display_tree();
     assert_eq!(
         tree.matches("ShuffleExchangeExec: Broadcast").count(),
@@ -2395,7 +2434,10 @@ fn filtered_superset_pk_join_does_not_broadcast_while_base_scan_broadcasts() {
         filter: None,
         schema: item_join_schema,
     };
-    let item_tree = planner.plan(&item_join).unwrap().display_tree();
+    let item_tree = planner
+        .plan(&bind_test_plan(item_join))
+        .unwrap()
+        .display_tree();
     assert_eq!(
         item_tree.matches("ShuffleExchangeExec: Broadcast").count(),
         1,
@@ -2485,7 +2527,7 @@ fn multi_key_join_aligns_on_preferred_high_ndv_subset_and_elides_agg_exchange() 
         default_groups: vec![],
         schema: agg_schema.clone(),
     };
-    let tree = planner.plan(&agg).unwrap().display_tree();
+    let tree = planner.plan(&bind_test_plan(agg)).unwrap().display_tree();
     assert!(
         tree.contains("HashAggExec (Single)"),
         "expected co-located Single HashAgg:\n{tree}"
@@ -2529,7 +2571,10 @@ fn multi_key_join_aligns_on_preferred_high_ndv_subset_and_elides_agg_exchange() 
         default_groups: vec![],
         schema: agg_schema,
     };
-    let low_tree = planner.plan(&low_ndv_agg).unwrap().display_tree();
+    let low_tree = planner
+        .plan(&bind_test_plan(low_ndv_agg))
+        .unwrap()
+        .display_tree();
     assert!(
         low_tree.contains("ShuffleExchangeExec: Hash([ss_ticket, ss_year], 8)"),
         "low-NDV key must not be used as join hash subset:\n{low_tree}"
@@ -2654,7 +2699,9 @@ fn shared_cte_union_infers_join_key_preference_and_colocates_self_join() {
 
     let cfg = ExecutionConfig::default()
         .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 8 });
-    let plan = PhysicalPlanner::new(&cfg, &catalog).plan(&logical).unwrap();
+    let plan = PhysicalPlanner::new(&cfg, &catalog)
+        .plan(&bind_test_plan(logical))
+        .unwrap();
     let tree = plan.display_tree();
     assert_eq!(
         tree.matches("ShuffleExchangeExec: Hash([s_cid], 8)")
@@ -2713,7 +2760,10 @@ fn window_partition_limit_pushes_partial_prefix_before_exchange() {
         partition_limit: Some(10),
         schema: out_schema.clone(),
     };
-    let tree = planner.plan(&bounded).unwrap().display_tree();
+    let tree = planner
+        .plan(&bind_test_plan(bounded))
+        .unwrap()
+        .display_tree();
     assert!(
         tree.contains("WindowExec (Partial)")
             && tree.contains("ShuffleExchangeExec: Hash([cat], 8)"),
@@ -2732,7 +2782,10 @@ fn window_partition_limit_pushes_partial_prefix_before_exchange() {
         partition_limit: None,
         schema: out_schema.clone(),
     };
-    let unbounded_tree = planner.plan(&unbounded).unwrap().display_tree();
+    let unbounded_tree = planner
+        .plan(&bind_test_plan(unbounded))
+        .unwrap()
+        .display_tree();
     assert!(
         !unbounded_tree.contains("WindowExec (Partial)"),
         "unbounded window must not push partial window:\n{unbounded_tree}"
@@ -2757,7 +2810,7 @@ fn window_partition_limit_pushes_partial_prefix_before_exchange() {
         partition_limit: Some(10),
         schema: mixed_schema,
     };
-    let mixed_tree = planner.plan(&mixed).unwrap().display_tree();
+    let mixed_tree = planner.plan(&bind_test_plan(mixed)).unwrap().display_tree();
     assert!(
         !mixed_tree.contains("WindowExec (Partial)"),
         "non-rank window stage must not push partial window:\n{mixed_tree}"
@@ -2902,7 +2955,9 @@ fn distributed_prefix_rollup_splits_lower_rollup_from_upper_final_merge() {
 
     let cfg = ExecutionConfig::default()
         .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 8 });
-    let plan = PhysicalPlanner::new(&cfg, &catalog).plan(&agg).unwrap();
+    let plan = PhysicalPlanner::new(&cfg, &catalog)
+        .plan(&bind_test_plan(agg.clone()))
+        .unwrap();
     let tree = plan.display_tree();
     assert!(
         tree.contains("WithCtesExec")
@@ -2932,7 +2987,9 @@ fn distributed_prefix_rollup_splits_lower_rollup_from_upper_final_merge() {
         partition_limit: Some(5),
         schema: win_schema,
     };
-    let pruned_plan = PhysicalPlanner::new(&cfg, &catalog).plan(&win).unwrap();
+    let pruned_plan = PhysicalPlanner::new(&cfg, &catalog)
+        .plan(&bind_test_plan(win))
+        .unwrap();
     let pruned_tree = pruned_plan.display_tree();
     assert!(
         !pruned_tree.contains("WithCtesExec")
@@ -2988,7 +3045,7 @@ fn distributed_prefix_rollup_splits_lower_rollup_from_upper_final_merge() {
         schema: proj_schema.merge(&Schema::new(vec![Field::new("rk", DataType::Int64, false)])),
     };
     let fallible_tree = PhysicalPlanner::new(&cfg, &catalog)
-        .plan(&fallible_win)
+        .plan(&bind_test_plan(fallible_win))
         .unwrap()
         .display_tree();
     assert!(
@@ -3078,7 +3135,9 @@ fn distributed_mixed_and_multi_distinct_aggregates_use_three_stage_plan() {
 
     let cfg = ExecutionConfig::default()
         .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 8 });
-    let plan = PhysicalPlanner::new(&cfg, &catalog).plan(&agg).unwrap();
+    let plan = PhysicalPlanner::new(&cfg, &catalog)
+        .plan(&bind_test_plan(agg.clone()))
+        .unwrap();
     let tree = plan.display_tree();
     assert!(
         !tree.contains("HashAggExec (Single)")
@@ -3223,7 +3282,7 @@ fn small_preserved_semi_join_builds_the_preserved_rows() {
     // Without a broadcast, both inputs are hash partitioned on the join key.
     distributed.broadcast_threshold_bytes = 0;
     for cfg in [&local, &distributed] {
-        let logical = semi(None);
+        let logical = bind_test_plan(semi(None));
         let plan = PhysicalPlanner::new(cfg, &catalog).plan(&logical).unwrap();
         let tree = plan.display_tree();
         assert!(tree.contains("HashJoinExec (RightSemi)"), "{tree}");
@@ -3233,7 +3292,7 @@ fn small_preserved_semi_join_builds_the_preserved_rows() {
         // A residual keeps the original orientation.
         let filter = goose_ir::binary(col("lv"), BinaryOp::Lt, col("rv"));
         let plan = PhysicalPlanner::new(cfg, &catalog)
-            .plan(&semi(Some(filter)))
+            .plan(&bind_test_plan(semi(Some(filter))))
             .unwrap();
         let tree = plan.display_tree();
         assert!(!tree.contains("RightSemi"), "{tree}");
@@ -3375,18 +3434,18 @@ fn local_inner_join_flips_wide_right_subtree_onto_narrow_left_build() {
     };
     let right_sub = LogicalPlan::TableScan(TableScanSpec::new("wide_t", right_schema.clone()));
     let top_schema = left_schema.merge(&right_schema);
-    let logical = LogicalPlan::Join {
+    let logical = bind_test_plan(LogicalPlan::Join {
         left: Box::new(left_proj),
         right: Box::new(right_sub),
         join_type: JoinType::Inner,
         on: vec![(col("lk"), col("rk"))],
         filter: None,
         schema: top_schema.clone(),
-    };
+    });
 
     let cfg = ExecutionConfig::default().with_num_drivers(2);
     let plan = PhysicalPlanner::new(&cfg, &catalog).plan(&logical).unwrap();
-    assert_eq!(plan.schema(), top_schema);
+    assert_eq!(plan.schema(), logical.schema());
     // Flipping wraps the swapped HashJoin in a Project restoring the original column order,
     // with wide_t on the probe (left) side and narrow_t on the build (right) side.
     let PhysicalPlan::Project { input, .. } = &plan else {
@@ -3547,7 +3606,7 @@ fn int64_float_join_repartitions_on_double_casts_without_false_matches() {
                     (col("lk"), col("rk")),
                 )
             };
-            let logical = logical_join(left, right, join_type, vec![on], None);
+            let logical = bind_test_plan(logical_join(left, right, join_type, vec![on], None));
             let local_plan = PhysicalPlanner::new(&local, &catalog)
                 .plan(&logical)
                 .unwrap();
@@ -3647,13 +3706,13 @@ fn int64_float_join_repartitions_on_double_casts_without_false_matches() {
             memory_table("id_r", &id_r_schema, vec![r_vals]),
         ),
     ]);
-    let raw_join = logical_join(
+    let raw_join = bind_test_plan(logical_join(
         scan("raw_l", &raw_l_schema),
         scan("raw_r", &raw_r_schema),
         JoinType::Inner,
         vec![(col("k"), col("k"))],
         None,
-    );
+    ));
     let raw_local = PhysicalPlanner::new(&local, &same_name_catalog)
         .plan(&raw_join)
         .unwrap();
@@ -3672,13 +3731,13 @@ fn int64_float_join_repartitions_on_double_casts_without_false_matches() {
         sorted_rows(&raw_local, &local, &same_name_catalog),
     );
 
-    let id_join = logical_join(
+    let id_join = bind_test_plan(logical_join(
         scan("id_l", &id_l_schema),
         scan("id_r", &id_r_schema),
         JoinType::Inner,
         vec![(col("k"), col("k"))],
         None,
-    );
+    ));
     let id_dist = PhysicalPlanner::new(&distributed, &same_name_catalog)
         .plan(&id_join)
         .unwrap();
@@ -3738,7 +3797,13 @@ fn non_equi_joins_broadcast_the_smaller_input() {
         (JoinType::Right, &large, &small, gt(), Some("large")),
         (JoinType::Full, &small, &large, lt(), None),
     ] {
-        let logical = logical_join(left.clone(), right.clone(), join_type, vec![], filter);
+        let logical = bind_test_plan(logical_join(
+            left.clone(),
+            right.clone(),
+            join_type,
+            vec![],
+            filter,
+        ));
         let plan = PhysicalPlanner::new(&distributed, &catalog)
             .plan(&logical)
             .unwrap();
@@ -3957,8 +4022,8 @@ fn filtered_distinct_aggregates_plan_in_distributed_phases() {
 
 #[test]
 fn partial_before_join_counts_unmatched_input_keys() {
-    let fact = fields(&["k", "value"]);
-    let dim = fields(&["id", "label"]);
+    let fact = fields(&["k", "value"]).with_global_ids();
+    let dim = fields(&["id", "label"]).with_global_ids();
     let input = PhysicalPlan::HashJoin {
         left: Box::new(PhysicalPlan::Scan {
             spec: TableScanSpec::new("fact", fact.clone()),
@@ -3969,7 +4034,7 @@ fn partial_before_join_counts_unmatched_input_keys() {
         schema: fact.merge(&dim),
         build_side: BuildSide::Right,
         join_type: JoinType::Inner,
-        on: vec![(col("k"), col("id"))],
+        on: vec![(col_ref(fact.field(0)), col_ref(dim.field(0)))],
         filter: None,
         null_equals_null: vec![],
         output_projection: None,
@@ -3995,8 +4060,8 @@ fn partial_before_join_counts_unmatched_input_keys() {
         for workers in [1, 4] {
             let plan = eager::plan(
                 &input,
-                &[col("label")],
-                &[goose_ir::sum(col("value"))],
+                &[col_ref(dim.field(1))],
+                &[goose_ir::sum(col_ref(fact.field(1)))],
                 &input.schema(),
                 workers,
                 &catalog,
@@ -4286,12 +4351,14 @@ fn local_partial_declines_large_group_table_before_tiny_dict_dimension() {
         Field::new("d_year", DataType::Int32, false),
         Field::new("d_moy", DataType::Int32, false),
         Field::new("ss_sales_price", DataType::Decimal(18, 2), true),
-    ]);
+    ])
+    .with_global_ids();
     let store_schema = Schema::new(vec![
         Field::new("s_store_sk", DataType::Int32, false),
         Field::new("s_store_name", DataType::Utf8, true),
         Field::new("s_company_name", DataType::Utf8, true),
-    ]);
+    ])
+    .with_global_ids();
     let input = PhysicalPlan::HashJoin {
         left: Box::new(PhysicalPlan::Scan {
             spec: TableScanSpec::new("fact", fact_schema.clone()),
@@ -4302,7 +4369,10 @@ fn local_partial_declines_large_group_table_before_tiny_dict_dimension() {
         schema: fact_schema.merge(&store_schema),
         build_side: BuildSide::Right,
         join_type: JoinType::Inner,
-        on: vec![(col("ss_store_sk"), col("s_store_sk"))],
+        on: vec![(
+            col_ref(fact_schema.field(0)),
+            col_ref(store_schema.field(0)),
+        )],
         filter: None,
         null_equals_null: vec![],
         output_projection: None,
@@ -4312,7 +4382,7 @@ fn local_partial_declines_large_group_table_before_tiny_dict_dimension() {
             "fact".into(),
             Arc::new(MockTable {
                 name: "fact",
-                schema: fact_schema,
+                schema: fact_schema.clone(),
                 rows: 675_000_000,
                 bytes: 675_000_000 * 64,
                 ndvs: vec![
@@ -4329,7 +4399,7 @@ fn local_partial_declines_large_group_table_before_tiny_dict_dimension() {
             "store".into(),
             Arc::new(MockTable {
                 name: "store",
-                schema: store_schema,
+                schema: store_schema.clone(),
                 rows: 1_002,
                 bytes: 1_002 * 68,
                 ndvs: vec![
@@ -4341,25 +4411,25 @@ fn local_partial_declines_large_group_table_before_tiny_dict_dimension() {
             }) as Arc<dyn TableSource>,
         ),
     ]);
-    let sum_price = goose_ir::sum(col("ss_sales_price"));
+    let sum_price = goose_ir::sum(col_ref(fact_schema.field(5)));
 
     // High-cardinality DS47 shape: local mode declines pushing Partial below 1,002-row store.
     let wide_groups = vec![
-        col("i_category"),
-        col("i_brand"),
-        col("s_store_name"),
-        col("s_company_name"),
-        col("d_year"),
-        col("d_moy"),
+        col_ref(fact_schema.field(1)),
+        col_ref(fact_schema.field(2)),
+        col_ref(store_schema.field(1)),
+        col_ref(store_schema.field(2)),
+        col_ref(fact_schema.field(3)),
+        col_ref(fact_schema.field(4)),
     ];
     let wide_out = Schema::new(vec![
-        Field::new("i_category", DataType::Utf8, true),
-        Field::new("i_brand", DataType::Utf8, true),
-        Field::new("s_store_name", DataType::Utf8, true),
-        Field::new("s_company_name", DataType::Utf8, true),
-        Field::new("d_year", DataType::Int32, false),
-        Field::new("d_moy", DataType::Int32, false),
-        Field::new("sum_sales", DataType::Decimal(38, 2), true),
+        fact_schema.field(1).clone(),
+        fact_schema.field(2).clone(),
+        store_schema.field(1).clone(),
+        store_schema.field(2).clone(),
+        fact_schema.field(3).clone(),
+        fact_schema.field(4).clone(),
+        Field::new("sum_sales", DataType::Decimal(38, 2), true).with_id(goose_ir::next_column_id()),
     ]);
     assert!(
         eager::plan(
@@ -4392,11 +4462,14 @@ fn local_partial_declines_large_group_table_before_tiny_dict_dimension() {
     );
 
     // Low-cardinality grouping (`1002 * 3 = 3,006 <= 262,144`) still pushes Partial locally.
-    let small_groups = vec![col("s_store_name"), col("d_year")];
+    let small_groups = vec![
+        col_ref(store_schema.field(1)),
+        col_ref(fact_schema.field(3)),
+    ];
     let small_out = Schema::new(vec![
-        Field::new("s_store_name", DataType::Utf8, true),
-        Field::new("d_year", DataType::Int32, false),
-        Field::new("sum_sales", DataType::Decimal(38, 2), true),
+        store_schema.field(1).clone(),
+        fact_schema.field(3).clone(),
+        Field::new("sum_sales", DataType::Decimal(38, 2), true).with_id(goose_ir::next_column_id()),
     ]);
     assert!(
         eager::plan(
@@ -4514,6 +4587,7 @@ fn distributed_hash_repartition_flips_smaller_left_onto_build_with_parity() {
             )],
             None,
         );
+        let join = bind_test_plan(join);
         let plan_1w = PhysicalPlanner::new(&cfg_local, &catalog)
             .plan_for_workers(&join, 1)
             .unwrap();
@@ -4563,6 +4637,7 @@ fn distributed_hash_repartition_flips_smaller_left_onto_build_with_parity() {
         )],
         None,
     );
+    let natural = bind_test_plan(natural);
     let plan_nat = PhysicalPlanner::new(&cfg_dist, &catalog)
         .plan_for_workers(&natural, 4)
         .unwrap();
@@ -4712,6 +4787,7 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
                 .merge(&base_schema.with_qualifier("b")),
         }),
     };
+    let self_join_logical = bind_test_plan(self_join_logical);
     let plan_1w = PhysicalPlanner::new(&cfg_1w, &catalog)
         .plan(&self_join_logical)
         .unwrap();
@@ -4799,6 +4875,7 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
         }
     }
 
+    let subset_logical = bind_test_plan(subset_logical);
     let sub_1w = PhysicalPlanner::new_with_stats(&cfg_1w, &catalog, Some(&NdvStats))
         .plan(&subset_logical)
         .unwrap();
@@ -4911,6 +4988,7 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
             schema: k1_pair_proj_schema.merge(&big_k2_schema),
         }),
     };
+    let weighted_logical = bind_test_plan(weighted_logical);
     let weighted_4w = PhysicalPlanner::new(&cfg_4w_no_bcast, &catalog)
         .plan(&weighted_logical)
         .unwrap();
@@ -4953,6 +5031,7 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
                 .merge(&big_schema.with_qualifier("f2")),
         }),
     };
+    let filtered_logical = bind_test_plan(filtered_logical);
     let filtered_4w = PhysicalPlanner::new(&cfg_4w_no_bcast, &catalog)
         .plan(&filtered_logical)
         .unwrap();
@@ -5010,6 +5089,7 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
             schema: big_schema.merge(&small_schema).merge(&small_schema),
         }),
     };
+    let shared_bcast_logical = bind_test_plan(shared_bcast_logical);
     let bcast_1w = PhysicalPlanner::new(&cfg_1w, &catalog)
         .plan(&shared_bcast_logical)
         .unwrap();
@@ -5046,6 +5126,7 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
                 .merge(&small_schema.with_qualifier("build_cte")),
         }),
     };
+    let unsafe_bcast_logical = bind_test_plan(unsafe_bcast_logical);
     let unsafe_1w = PhysicalPlanner::new(&cfg_1w, &catalog)
         .plan(&unsafe_bcast_logical)
         .unwrap();
@@ -5110,6 +5191,7 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
             schema: big_schema.merge(&small_schema).merge(&small_schema),
         }),
     };
+    let filtered_bcast_logical = bind_test_plan(filtered_bcast_logical);
     let fb_1w = PhysicalPlanner::new(&cfg_1w, &catalog)
         .plan(&filtered_bcast_logical)
         .unwrap();
@@ -5183,6 +5265,7 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
                 .merge(&small_schema),
         }),
     };
+    let hashed_bcast_logical = bind_test_plan(hashed_bcast_logical);
     let hb_1w = PhysicalPlanner::new(&cfg_1w, &catalog)
         .plan(&hashed_bcast_logical)
         .unwrap();
@@ -5244,6 +5327,7 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
             schema: base_schema.merge(&big_schema).merge(&skew_agg_schema),
         }),
     };
+    let skew_logical = bind_test_plan(skew_logical);
     let skew_4w = PhysicalPlanner::new_with_stats(&cfg_4w_no_bcast, &catalog, Some(&NdvStats))
         .plan(&skew_logical)
         .unwrap();
@@ -5351,7 +5435,9 @@ fn ssa_cte_ref_prune_remaps_hash_partitioning_for_verify() {
         .with_num_drivers(1)
         .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 4 });
     cfg.broadcast_threshold_bytes = 0;
-    let plan = PhysicalPlanner::new(&cfg, &catalog).plan(&logical).unwrap();
+    let plan = PhysicalPlanner::new(&cfg, &catalog)
+        .plan(&bind_test_plan(logical))
+        .unwrap();
     plan.verify_for_workers(4).unwrap_or_else(|e| {
         panic!(
             "SSA CteRef partitioning remap failed verify: {e}\n{}",

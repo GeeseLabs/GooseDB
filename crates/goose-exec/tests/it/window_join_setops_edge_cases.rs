@@ -106,7 +106,8 @@ struct Outcome {
 
 fn execute(logical: &LogicalPlan, catalog: &Catalog, mode: Mode) -> Outcome {
     let cfg = mode.config();
-    let plan = match PhysicalPlanner::new(&cfg, catalog).plan(logical) {
+    let logical = goose_ir::test_support::bind_test_plan(logical.clone());
+    let plan = match PhysicalPlanner::new(&cfg, catalog).plan(&logical) {
         Ok(plan) => plan,
         Err(e) => {
             return Outcome {

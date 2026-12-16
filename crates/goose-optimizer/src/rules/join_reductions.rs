@@ -18,7 +18,7 @@ use std::collections::HashSet;
 
 use goose_ir::AggFunc;
 use goose_ir::BinaryOp;
-use goose_ir::ColumnKey;
+use goose_ir::ColumnId;
 use goose_ir::Expr;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
@@ -33,7 +33,7 @@ use goose_ir::split_conjunction;
 use goose_ir::transform_plan_down_infallible;
 use goose_ir::transform_plan_up;
 
-use super::bindings::column_key;
+use super::bindings::column_id;
 use super::bindings::unalias;
 use crate::OptimizerRule;
 
@@ -143,8 +143,18 @@ fn pull_scalar_cross_above_aggregate(
     };
     let ms = main.schema();
     let ss = scalar.schema();
-    let main_keys: HashSet<ColumnKey> = ms.fields.iter().map(|f| f.key()).collect();
-    let scalar_keys: HashSet<ColumnKey> = ss.fields.iter().map(|f| f.key()).collect();
+    let main_keys: HashSet<ColumnId> = ms
+        .fields
+        .iter()
+        .map(|f| f.column_id())
+        .filter(|id| id.is_bound())
+        .collect();
+    let scalar_keys: HashSet<ColumnId> = ss
+        .fields
+        .iter()
+        .map(|f| f.column_id())
+        .filter(|id| id.is_bound())
+        .collect();
     if main_keys.len() != ms.len()
         || scalar_keys.len() != ss.len()
         || !main_keys.is_disjoint(&scalar_keys)
@@ -155,7 +165,7 @@ fn pull_scalar_cross_above_aggregate(
 
     for g in group_exprs {
         let mut refs = HashSet::new();
-        g.referenced_keys_in(&combined, &mut refs);
+        g.referenced_ids_in(&combined, &mut refs);
         if refs.iter().any(|k| scalar_keys.contains(k)) {
             return None;
         }
@@ -173,7 +183,7 @@ fn pull_scalar_cross_above_aggregate(
     for (idx, a) in aggr_exprs.iter().enumerate() {
         let out_field = schema.field(group_exprs.len() + idx);
         let mut refs = HashSet::new();
-        a.referenced_keys_in(&combined, &mut refs);
+        a.referenced_ids_in(&combined, &mut refs);
         let touches_main = refs.iter().any(|k| main_keys.contains(k));
         let touches_scalar = refs.iter().any(|k| scalar_keys.contains(k));
         if !touches_scalar {
@@ -279,7 +289,7 @@ fn reduce(input: &LogicalPlan, predicate: &Expr) -> Option<LogicalPlan> {
         .fields
         .iter()
         .chain(&rs.fields)
-        .map(|f| f.key())
+        .map(|f| f.column_id())
         .collect::<HashSet<_>>()
         .len()
         != ls.len() + rs.len()
@@ -337,7 +347,10 @@ fn reduce(input: &LogicalPlan, predicate: &Expr) -> Option<LogicalPlan> {
             if matches!(input, LogicalPlan::Join { .. }) && on.is_empty() && rs.len() == 1 =>
         {
             let field = schema.fields.last()?;
-            let field_key = field.key();
+            let field_id = field.column_id();
+            if !field_id.is_bound() {
+                return None;
+            }
             let (i, key) = predicates.iter().enumerate().find_map(|(i, p)| {
                 let Expr::BinaryExpr {
                     left,
@@ -349,8 +362,8 @@ fn reduce(input: &LogicalPlan, predicate: &Expr) -> Option<LogicalPlan> {
                     return None;
                 };
                 for (a, b) in [(left, right), (right, left)] {
-                    if column_key(b).as_ref() == Some(&field_key)
-                        && column_key(a).is_some_and(|k| ls.index_of_key(&k).is_some())
+                    if column_id(b) == Some(field_id)
+                        && column_id(a).is_some_and(|k| ls.index_of_id(k).is_some())
                         && a.data_type(&ls).ok()? == field.data_type
                     {
                         return Some((i, (**a).clone()));
@@ -415,16 +428,17 @@ mod tests {
         let left = scan(&["lk"]);
         let right = scan(&["rk", "rv"]);
         let schema = left.schema().merge(&right.schema());
-        let join = LogicalPlan::Join {
+        let join = goose_ir::test_support::bind_test_plan(LogicalPlan::Join {
             left: Box::new(left),
             right: Box::new(right),
             on: vec![(col("lk"), col("rk"))],
             filter: None,
             join_type: JoinType::Left,
-            schema: schema.clone(),
-        };
-        assert!(reduce(&join, &Expr::IsNull(Box::new(col("rv")))).is_none());
-        let anti = reduce(&join, &Expr::IsNull(Box::new(col("rk")))).unwrap();
+            schema,
+        });
+        let schema = join.schema();
+        assert!(reduce(&join, &Expr::IsNull(Box::new(col_ref(schema.field(2))))).is_none());
+        let anti = reduce(&join, &Expr::IsNull(Box::new(col_ref(schema.field(1))))).unwrap();
         assert_eq!(anti.schema(), schema);
         let LogicalPlan::Project { input, exprs, .. } = &anti else {
             panic!("expected null-extension projection")
@@ -469,7 +483,7 @@ mod tests {
             on: vec![],
             filter: None,
         };
-        let agg = LogicalPlan::Aggregate {
+        let agg = goose_ir::test_support::bind_test_plan(LogicalPlan::Aggregate {
             input: Box::new(cross),
             group_exprs: vec![col("cust_sk")],
             aggr_exprs: vec![goose_ir::sum(col("amt")), goose_ir::max(col("cmax"))],
@@ -479,7 +493,7 @@ mod tests {
                 Field::new("SUM(amt)", DataType::Int64, true),
                 Field::new("MAX(cmax)", DataType::Int64, true),
             ]),
-        };
+        });
         let (out, changed) = JoinReductions.optimize(agg).unwrap();
         assert!(changed);
         let LogicalPlan::Project { input, .. } = &out else {
@@ -520,14 +534,17 @@ mod tests {
             }
         };
         let right = left_join(scan("r"), scan("payload"), "r", "payload");
-        let mut join = left_join(scan("l"), right, "l", "r");
-        let check = Expr::IsNull(Box::new(col("payload")));
+        let mut join =
+            goose_ir::test_support::bind_test_plan(left_join(scan("l"), right, "l", "r"));
+        let r_col = col_ref(join.schema().field(1));
+        let payload_col = col_ref(join.schema().field(2));
+        let check = Expr::IsNull(Box::new(payload_col));
         assert!(reduce(&join, &check).is_none());
-        assert!(reduce(&join, &Expr::IsNull(Box::new(col("r")))).is_some());
+        assert!(reduce(&join, &Expr::IsNull(Box::new(r_col.clone()))).is_some());
         if let LogicalPlan::Join { on, .. } = &mut join {
             on.clear();
         }
-        assert!(reduce(&join, &Expr::IsNull(Box::new(col("r")))).is_none());
+        assert!(reduce(&join, &Expr::IsNull(Box::new(r_col))).is_none());
     }
 
     #[test]

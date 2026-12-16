@@ -761,7 +761,7 @@ impl Rewrite {
                 "Subquery requires exactly one output column",
             ));
         }
-        let out_col = original.fields.first().map(Field::key);
+        let out_col = original.fields.first().map(Field::column_id);
         if let (None, Kind::Scalar, LogicalPlan::Project { input, exprs, .. }) =
             (&deep_keys, kind, &inner)
         {
@@ -834,7 +834,7 @@ impl Rewrite {
                 inner_schema
                     .fields
                     .iter()
-                    .position(|f| Some(f.key()) == out_col)
+                    .position(|f| Some(f.column_id()) == out_col)
                     .ok_or_else(|| IrError::invalid_plan("Missing subquery result column"))?,
             )
         } else {

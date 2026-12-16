@@ -1,0 +1,82 @@
+---
+source: crates/goose-optimizer/tests/transform_trace.rs
+expression: rendered
+---
+== Initial Logical Plan == [verify: ok]
+Project: [k, v]
+│ facts: not_null=[k]
+└─ Filter: (v = 10)
+   │ facts: const={v#2=10}, not_null=[k#1, v#2, k#3], equiv=[[k#1, k#3]]
+   └─ Join (Inner): on=[k = k]
+      │ facts: not_null=[k#1, k#3], equiv=[[k#1, k#3]]
+      ├─ TableScan: a projection=[*]
+      └─ TableScan: b projection=[*]
+
+== Optimization Passes ==
+[main iter 0] PredicatePushdown (APPLIED) [verify: ok]
+Project: [k, v]
+│ facts: not_null=[k]
+└─ Join (Inner): on=[k = k]
+   │ facts: const={v#2=10}, not_null=[k#1, v#2, k#3], equiv=[[k#1, k#3]]
+   ├─ Filter: (v = 10)
+   │  │ facts: const={v=10}, not_null=[v]
+   │  └─ TableScan: a projection=[*], filters=[(v = 10)]
+   └─ TableScan: b projection=[*]
+[main iter 0] ProjectionPruning (APPLIED) [verify: ok]
+Project: [k, v]
+│ facts: not_null=[k]
+└─ Join (Inner): on=[k = k]
+   │ facts: const={v#2=10}, not_null=[k#1, v#2, k#3], equiv=[[k#1, k#3]]
+   ├─ Filter: (v = 10)
+   │  │ facts: const={v=10}, not_null=[v]
+   │  └─ TableScan: a projection=[k, v], filters=[(v = 10)]
+   └─ TableScan: b projection=[k, v]
+[join-reorder iter 2] JoinReorder (APPLIED) [verify: ok]
+Project: [k, v]
+│ facts: not_null=[k]
+└─ Project: [k, v, k, v]
+   │ facts: const={v#2=10}, not_null=[k#1, v#2, k#3], equiv=[[k#1, k#3]]
+   └─ Join (Inner): on=[k = k]
+      │ facts: const={v#2=10}, not_null=[k#3, k#1, v#2], equiv=[[k#3, k#1]]
+      ├─ TableScan: b projection=[k, v]
+      └─ Filter: (v = 10)
+         │ facts: const={v=10}, not_null=[v]
+         └─ TableScan: a projection=[k, v], filters=[(v = 10)]
+[post-layout iter 3] FinalProjectionPruning (APPLIED) [verify: ok]
+Project: [k, v]
+│ facts: not_null=[k]
+└─ Project: [k, v]
+   │ facts: not_null=[k]
+   └─ Join (Inner): on=[k = k]
+      │ facts: const={v#2=10}, not_null=[k#3, k#1, v#2], equiv=[[k#3, k#1]]
+      ├─ TableScan: b projection=[k, v]
+      └─ Filter: (v = 10)
+         │ facts: const={v=10}, not_null=[v]
+         └─ TableScan: a projection=[k, v], filters=[(v = 10)]
+[post-layout iter 3] RedundantElimination (APPLIED) [verify: ok]
+Project: [k, v]
+│ facts: not_null=[k]
+└─ Join (Inner): on=[k = k]
+   │ facts: const={v#2=10}, not_null=[k#3, k#1, v#2], equiv=[[k#3, k#1]]
+   ├─ TableScan: b projection=[k, v]
+   └─ Filter: (v = 10)
+      │ facts: const={v=10}, not_null=[v]
+      └─ TableScan: a projection=[k, v], filters=[(v = 10)]
+
+== Join Search Trace ==
+join component=0 path=two-table leaves=2
+leaf id=0 table=a base=10000 rows=500 base_evidence=stats(default:base-rows):point=10000 rows_evidence=stats(default:predicate-selectivity):point=500
+leaf id=1 table=b base=10000 rows=10000 base_evidence=stats(default:base-rows):point=10000 rows_evidence=stats(default:base-rows):point=10000
+edge left=0 right=1 keys=k=k
+join estimate basis=0 mask=3 assumed_domain=10000 capped_floor=500 floor_source=default:max-base-selectivity risk=4893.803018022191 risk_source=risk:unknown-key-multiplicity upper=unknown
+chosen tree=(1,0)
+
+== Final Logical Plan == [verify: ok]
+Project: [k, v]
+│ facts: not_null=[k]
+└─ Join (Inner): on=[k = k]
+   │ facts: const={v#2=10}, not_null=[k#3, k#1, v#2], equiv=[[k#3, k#1]]
+   ├─ TableScan: b projection=[k, v]
+   └─ Filter: (v = 10)
+      │ facts: const={v=10}, not_null=[v]
+      └─ TableScan: a projection=[k, v], filters=[(v = 10)]

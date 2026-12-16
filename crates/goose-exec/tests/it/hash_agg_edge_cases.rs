@@ -118,9 +118,10 @@ fn collect(batches: &[RowVector], schema: &Schema) -> Vec<Row> {
 
 fn execute(logical: &LogicalPlan, catalog: &Catalog, mode: Mode) -> Outcome {
     let cfg = mode.config();
+    let logical = goose_ir::test_support::bind_test_plan(logical.clone());
     let schema = logical.schema();
     let collect = |batches: &[RowVector]| collect(batches, &schema);
-    let plan = match PhysicalPlanner::new(&cfg, catalog).plan(logical) {
+    let plan = match PhysicalPlanner::new(&cfg, catalog).plan(&logical) {
         Ok(plan) => plan,
         Err(e) => {
             return Outcome {
@@ -1769,7 +1770,8 @@ fn cancellation_while_replaying_a_spill_releases_every_reservation() {
         vec![Agg::new(AggFunc::Count, "v").distinct()],
         vec![Agg::string_agg("k", ",").order_by("o", true)],
     ] {
-        let logical = Query::new("t", &schema, &["k"], aggs).plan();
+        let logical =
+            goose_ir::test_support::bind_test_plan(Query::new("t", &schema, &["k"], aggs).plan());
         let cfg = Mode::Tight(0).config();
         let plan = PhysicalPlanner::new(&cfg, &data.catalog)
             .plan(&logical)

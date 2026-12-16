@@ -18,7 +18,6 @@ use goose_ir::AsofJoinType;
 use goose_ir::AsofMatchOp;
 use goose_ir::BinaryOp;
 use goose_ir::ColumnId;
-use goose_ir::ColumnKey;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
@@ -216,8 +215,8 @@ impl SqlBinder<'_> {
         let right_schema = right.schema();
         let uses_only = |expr: &Expr, schema: &Schema| {
             let mut keys = HashSet::new();
-            expr.referenced_column_keys(&mut keys);
-            !keys.is_empty() && keys.iter().all(|key| schema.index_of_key(key).is_some())
+            expr.referenced_column_ids(&mut keys);
+            !keys.is_empty() && keys.iter().all(|&key| schema.index_of_id(key).is_some())
         };
         let (left_time, right_time, match_op) =
             if uses_only(lhs, &left_schema) && uses_only(rhs, &right_schema) {
@@ -304,16 +303,8 @@ impl SqlBinder<'_> {
             cols: combined_cols,
         };
 
-        let left_key_set: HashSet<ColumnKey> = left_scope
-            .cols
-            .iter()
-            .map(|c| ColumnKey::from_column(c.id, &c.ir_name))
-            .collect();
-        let right_key_set: HashSet<ColumnKey> = right_scope
-            .cols
-            .iter()
-            .map(|c| ColumnKey::from_column(c.id, &c.ir_name))
-            .collect();
+        let left_key_set: HashSet<ColumnId> = left_scope.cols.iter().map(|c| c.id).collect();
+        let right_key_set: HashSet<ColumnId> = right_scope.cols.iter().map(|c| c.id).collect();
 
         let natural;
         let constraint = if matches!(constraint, JoinConstraint::Natural) {
@@ -456,12 +447,11 @@ impl SqlBinder<'_> {
         for (name, l, r) in using {
             let mut l_keys = HashSet::new();
             let mut r_keys = HashSet::new();
-            l.referenced_column_keys(&mut l_keys);
-            r.referenced_column_keys(&mut r_keys);
+            l.referenced_column_ids(&mut l_keys);
+            r.referenced_column_ids(&mut r_keys);
             let mut hidden = true;
             for c in &mut scope.cols {
-                let ck = ColumnKey::from_column(c.id, &c.ir_name);
-                if l_keys.contains(&ck) || r_keys.contains(&ck) {
+                if l_keys.contains(&c.id) || r_keys.contains(&c.id) {
                     c.qualified_only = true;
                     hidden &= c.hidden;
                 }
@@ -546,8 +536,8 @@ pub(super) fn is_lateral(factor: &TableFactor) -> bool {
 
 fn extract_join_eq(
     expr: &Expr,
-    left_cols: &HashSet<ColumnKey>,
-    right_cols: &HashSet<ColumnKey>,
+    left_cols: &HashSet<ColumnId>,
+    right_cols: &HashSet<ColumnId>,
 ) -> Option<(Expr, Expr)> {
     let Expr::BinaryExpr {
         left,
@@ -560,8 +550,8 @@ fn extract_join_eq(
     };
     let mut lr = HashSet::new();
     let mut rr = HashSet::new();
-    left.referenced_column_keys(&mut lr);
-    right.referenced_column_keys(&mut rr);
+    left.referenced_column_ids(&mut lr);
+    right.referenced_column_ids(&mut rr);
     if lr.is_empty() || rr.is_empty() {
         return None;
     }

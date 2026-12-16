@@ -439,3 +439,131 @@ fn negative_guard_cte_ref_ssa_isolated_unfiltered_sibling_snapshot() {
     let rendered = result.render_trace(&options);
     insta::assert_snapshot!("negative_guard_cte_ref_ssa_isolated_sibling", rendered);
 }
+
+#[test]
+fn positive_same_name_distinct_column_ids_pushdown_and_pruning_snapshot() {
+    let left = bound_scan(
+        "a",
+        &[
+            (1, "k", DataType::Int64, false),
+            (2, "v", DataType::Int64, true),
+            (5, "unused_a", DataType::Int64, true),
+        ],
+    );
+    let right = bound_scan(
+        "b",
+        &[
+            (3, "k", DataType::Int64, false),
+            (4, "v", DataType::Int64, true),
+            (6, "unused_b", DataType::Int64, true),
+        ],
+    );
+    let a_k = col_with_id(ColumnId(1), None, "k", DataType::Int64);
+    let a_v = col_with_id(ColumnId(2), None, "v", DataType::Int64);
+    let b_k = col_with_id(ColumnId(3), None, "k", DataType::Int64);
+    let b_v = col_with_id(ColumnId(4), None, "v", DataType::Int64);
+    let join = LogicalPlan::Join {
+        left: Box::new(left.clone()),
+        right: Box::new(right.clone()),
+        join_type: JoinType::Inner,
+        on: vec![(a_k.clone(), b_k)],
+        filter: None,
+        schema: left.schema().merge(&right.schema()),
+    };
+    let filtered = LogicalPlan::Filter {
+        input: Box::new(join),
+        predicate: a_v.eq(lit(10_i64)),
+    };
+    let projected = LogicalPlan::Project {
+        input: Box::new(filtered),
+        exprs: vec![a_k, b_v],
+        schema: Schema::new(vec![
+            Field::new("k", DataType::Int64, false).with_id(ColumnId(1)),
+            Field::new("v", DataType::Int64, true).with_id(ColumnId(4)),
+        ]),
+    };
+
+    let options = TraceOptions::default().with_facts(true).with_verify(true);
+    let result = Optimizer::new()
+        .optimize_with_trace_options(projected, None, &options)
+        .unwrap();
+    assert!(!result.has_verify_errors(), "unexpected verify failure");
+
+    let rendered = result.render_trace(&options);
+    assert!(rendered.contains("PredicatePushdown (APPLIED) [verify: ok]"));
+    assert!(rendered.contains("ProjectionPruning (APPLIED) [verify: ok]"));
+    insta::assert_snapshot!(
+        "positive_same_name_distinct_column_ids_pushdown_and_pruning",
+        rendered
+    );
+}
+
+#[test]
+fn negative_guard_same_name_distinct_column_ids_left_join_snapshot() {
+    let left = bound_scan(
+        "a",
+        &[
+            (1, "k", DataType::Int64, false),
+            (2, "v", DataType::Int64, false),
+        ],
+    );
+    let right = bound_scan(
+        "b",
+        &[
+            (3, "k", DataType::Int64, false),
+            (4, "v", DataType::Int64, true),
+        ],
+    );
+    let a_k = col_with_id(ColumnId(1), None, "k", DataType::Int64);
+    let b_k = col_with_id(ColumnId(3), None, "k", DataType::Int64);
+    let b_v = col_with_id(ColumnId(4), None, "v", DataType::Int64);
+    let join_schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, false).with_id(ColumnId(1)),
+        Field::new("v", DataType::Int64, false).with_id(ColumnId(2)),
+        Field::new("k", DataType::Int64, true).with_id(ColumnId(3)),
+        Field::new("v", DataType::Int64, true).with_id(ColumnId(4)),
+    ]);
+    let join = LogicalPlan::Join {
+        left: Box::new(left),
+        right: Box::new(right),
+        join_type: JoinType::Left,
+        on: vec![(a_k.clone(), b_k)],
+        filter: None,
+        schema: join_schema,
+    };
+    let filtered = LogicalPlan::Filter {
+        input: Box::new(join),
+        predicate: goose_ir::is_null(b_v.clone()),
+    };
+    let projected = LogicalPlan::Project {
+        input: Box::new(filtered),
+        exprs: vec![a_k, b_v],
+        schema: Schema::new(vec![
+            Field::new("k", DataType::Int64, false).with_id(ColumnId(1)),
+            Field::new("v", DataType::Int64, true).with_id(ColumnId(4)),
+        ]),
+    };
+
+    let options = TraceOptions::default()
+        .with_facts(true)
+        .with_verify(true)
+        .with_why_not("JoinReductions");
+    let result = Optimizer::new()
+        .optimize_with_trace_options(projected, None, &options)
+        .unwrap();
+    assert!(!result.has_verify_errors(), "unexpected verify failure");
+    // b.v#4 IS NULL must NOT be folded to false using a.v#2's non-nullability despite identical
+    // name "v".
+    assert!(
+        !matches!(result.plan, LogicalPlan::EmptyRelation { .. }),
+        "must not confuse b.v#4 with non-null a.v#2:\n{}",
+        result.plan.display_tree()
+    );
+
+    let rendered = result.render_trace(&options);
+    assert!(rendered.contains("JoinReductions (unchanged) -- why-not:"));
+    insta::assert_snapshot!(
+        "negative_guard_same_name_distinct_column_ids_left_join",
+        rendered
+    );
+}

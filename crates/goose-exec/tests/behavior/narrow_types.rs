@@ -183,7 +183,8 @@ fn execute(
     catalog: &Catalog,
     config: &ExecutionConfig,
 ) -> exn::Result<Vec<Row>, ExecError> {
-    let physical = PhysicalPlanner::new(config, catalog).plan(plan)?;
+    let bound = goose_ir::test_support::bind_test_plan(plan.clone());
+    let physical = PhysicalPlanner::new(config, catalog).plan(&bound)?;
     let (batches, _) = execute_physical_plan(&physical, &ExecutionContext::local(config, catalog))?;
     Ok(batches
         .iter()

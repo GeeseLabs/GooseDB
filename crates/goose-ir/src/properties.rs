@@ -149,12 +149,8 @@ impl<'a> SchemaSlotIndex<'a> {
         self.schema
     }
 
-    pub fn first_by_key(&self, key: &crate::ColumnKey) -> Option<usize> {
-        match key {
-            crate::ColumnKey::Id(id) => self.by_id.get(id),
-            crate::ColumnKey::Name(name) => self.by_name.get(name.as_str()),
-        }
-        .map(|s| s.first)
+    pub fn first_by_id(&self, id: goose_types::ColumnId) -> Option<usize> {
+        self.by_id.get(&id).map(|s| s.first)
     }
 
     fn lookup(

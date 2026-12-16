@@ -18,13 +18,14 @@ use std::hash::Hash;
 use std::hash::Hasher;
 use std::sync::Arc;
 
-use crate::ColumnKey;
-use crate::error::IrError;
+use goose_common::error::IrError;
+use goose_types::ColumnId;
+use goose_types::DataType;
+use goose_types::Field;
+use goose_types::Schema;
+use goose_value::ScalarValue;
+
 use crate::expr::Expr;
-use crate::types::DataType;
-use crate::types::Field;
-use crate::types::ScalarValue;
-use crate::types::Schema;
 
 #[derive(
     Debug, Clone, PartialEq, Eq, Hash, Default, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
@@ -582,25 +583,28 @@ impl JoinType {
         on: &[(Expr, Expr)],
         filter: Option<&Expr>,
         times: Option<(&Expr, &Expr)>,
-        required: &HashSet<ColumnKey>,
-    ) -> (HashSet<ColumnKey>, HashSet<ColumnKey>) {
+        required: &HashSet<ColumnId>,
+    ) -> (HashSet<ColumnId>, HashSet<ColumnId>) {
         let mut join_req = required.clone();
         if self == JoinType::Single {
-            join_req.insert(rs.field(0).key());
+            let id = rs.field(0).column_id();
+            if id.is_bound() {
+                join_req.insert(id);
+            }
         }
         for (l, r) in on.iter().map(|(l, r)| (l, r)).chain(times) {
-            l.referenced_keys_in(ls, &mut join_req);
-            r.referenced_keys_in(rs, &mut join_req);
+            l.referenced_ids_in(ls, &mut join_req);
+            r.referenced_ids_in(rs, &mut join_req);
         }
         if let Some(f) = filter {
-            f.referenced_keys_in(&ls.merge(rs), &mut join_req);
+            f.referenced_ids_in(&ls.merge(rs), &mut join_req);
         }
         let available = |schema: &Schema| {
             schema
                 .fields
                 .iter()
-                .map(|f| f.key())
-                .filter(|key| join_req.contains(key))
+                .map(|f| f.column_id())
+                .filter(|id| id.is_bound() && join_req.contains(id))
                 .collect()
         };
         (available(ls), available(rs))
@@ -1143,13 +1147,18 @@ pub fn validate_unnest(
     let mut keys = input
         .fields
         .iter()
-        .map(Field::key)
+        .map(Field::column_id)
+        .filter(|id| id.is_bound())
         .collect::<std::collections::HashSet<_>>();
     for (expr, field) in exprs.iter().zip(fields) {
         if !matches!(expr.data_type(input)?, DataType::Variant | DataType::Null) {
             return Err(IrError::type_mismatch("UNNEST expects a VARIANT array"));
         }
-        if field.data_type != DataType::Variant || !field.nullable || !keys.insert(field.key()) {
+        let id = field.column_id();
+        if field.data_type != DataType::Variant
+            || !field.nullable
+            || (id.is_bound() && !keys.insert(id))
+        {
             return Err(IrError::invalid_plan(
                 "Invalid or duplicate UNNEST output field",
             ));
@@ -1158,7 +1167,7 @@ pub fn validate_unnest(
     if let Some(ordinal) = fields.get(exprs.len())
         && (ordinal.data_type != DataType::Int64
             || ordinal.nullable != outer_on.is_some()
-            || !keys.insert(ordinal.key()))
+            || (ordinal.column_id().is_bound() && !keys.insert(ordinal.column_id())))
     {
         return Err(IrError::invalid_plan(
             "Invalid or duplicate UNNEST ordinality field",
@@ -1259,14 +1268,14 @@ impl LogicalPlan {
         });
     }
 
-    /// Collect authoritative [`crate::types::ColumnKey`] references to a given enclosing query,
+    /// Collect authoritative bound [`ColumnId`] references to a given enclosing query,
     /// resolving unbound outer references against `schema`.
     #[stacksafe::stacksafe]
-    pub fn outer_reference_keys_in(
+    pub fn outer_reference_ids_in(
         &self,
         depth: usize,
         schema: &Schema,
-        out: &mut std::collections::HashSet<crate::types::ColumnKey>,
+        out: &mut std::collections::HashSet<ColumnId>,
     ) {
         self.any_expr(&mut |e| {
             match e {
@@ -1277,18 +1286,17 @@ impl LogicalPlan {
                     depth: d,
                     ..
                 } if *d == depth => {
-                    let key = schema
+                    let resolved = schema
                         .resolve_column(*id, qualifier.as_deref(), name)
-                        .map_or_else(
-                            || crate::types::ColumnKey::from_column(*id, name),
-                            |idx| schema.field(idx).key(),
-                        );
-                    out.insert(key);
+                        .map_or(*id, |idx| schema.field(idx).column_id());
+                    if resolved.is_bound() {
+                        out.insert(resolved);
+                    }
                 }
                 Expr::ScalarSubquery(p)
                 | Expr::Exists { subquery: p, .. }
                 | Expr::InSubquery { subquery: p, .. } => {
-                    p.outer_reference_keys_in(depth + 1, schema, out)
+                    p.outer_reference_ids_in(depth + 1, schema, out)
                 }
                 _ => {}
             }
@@ -1296,24 +1304,20 @@ impl LogicalPlan {
         });
     }
 
-    /// Collect authoritative [`crate::types::ColumnKey`] references to a given enclosing query,
+    /// Collect authoritative bound [`ColumnId`] references to a given enclosing query,
     /// respecting nested lexical scopes.
     #[stacksafe::stacksafe]
-    pub fn outer_reference_keys(
-        &self,
-        depth: usize,
-        out: &mut std::collections::HashSet<crate::types::ColumnKey>,
-    ) {
+    pub fn outer_reference_ids(&self, depth: usize, out: &mut std::collections::HashSet<ColumnId>) {
         self.any_expr(&mut |e| {
             match e {
-                Expr::OuterColumn {
-                    id, name, depth: d, ..
-                } if *d == depth => {
-                    out.insert(crate::types::ColumnKey::from_column(*id, name));
+                Expr::OuterColumn { id, depth: d, .. } if *d == depth => {
+                    if id.is_bound() {
+                        out.insert(*id);
+                    }
                 }
                 Expr::ScalarSubquery(p)
                 | Expr::Exists { subquery: p, .. }
-                | Expr::InSubquery { subquery: p, .. } => p.outer_reference_keys(depth + 1, out),
+                | Expr::InSubquery { subquery: p, .. } => p.outer_reference_ids(depth + 1, out),
                 _ => {}
             }
             false
