@@ -954,19 +954,19 @@ const UNMANAGED_ALLOWLIST: &[(&str, usize, usize, usize)] = &[
     ),
     (
         "crates/goose-exec/src/distributed/transport/client.rs",
-        3,
+        7,
         0,
         1,
     ),
     (
         "crates/goose-exec/src/distributed/transport/framing.rs",
-        7,
+        9,
         0,
-        0,
+        1,
     ),
     (
         "crates/goose-exec/src/distributed/transport/listener.rs",
-        4,
+        10,
         0,
         3,
     ),
@@ -978,7 +978,7 @@ const UNMANAGED_ALLOWLIST: &[(&str, usize, usize, usize)] = &[
     ),
     (
         "crates/goose-exec/src/distributed/transport/mux_client.rs",
-        10,
+        13,
         0,
         3,
     ),

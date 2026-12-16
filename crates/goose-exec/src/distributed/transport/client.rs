@@ -623,8 +623,9 @@ fn exchange_payload_typed_timed(
     let scope = ConnectionScope::current(credit_scope);
     // One deadline bounds writing the request and reading its reply. Each frame of a
     // result stream gets its own timeout instead.
-    let deadline = Instant::now() + timeout;
-    let write_deadline = deadline.min(Instant::now() + write_timeout);
+    let now = Instant::now();
+    let deadline = now + timeout;
+    let write_deadline = deadline.min(now + write_timeout);
     let (mut pooled, reused, since) =
         pool.send_request(addr, &scope, payload, &[], write_deadline)?;
     let result = (|| loop {
