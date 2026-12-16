@@ -39,7 +39,7 @@ use crate::io_scheduler::WeightedIoLimiter;
 use crate::io_scheduler::acquire_wire;
 use crate::io_scheduler::inherited_read;
 
-pub(super) fn retry_after(headers: &http::HeaderMap) -> Option<Duration> {
+pub fn retry_after(headers: &http::HeaderMap) -> Option<Duration> {
     let text = headers
         .get(http::header::RETRY_AFTER)?
         .to_str()
@@ -87,7 +87,7 @@ enum RetryWindow {
     Exhausted,
 }
 impl ScheduledTransport {
-    pub(super) fn new(
+    pub fn new(
         inner: HttpTransporter,
         store: &super::OpenDalObjectStore,
         store_scope: &str,
@@ -118,7 +118,7 @@ impl ScheduledTransport {
         }
     }
 }
-fn deadline_expired() -> opendal::Error {
+pub fn deadline_expired() -> opendal::Error {
     opendal::Error::new(opendal::ErrorKind::Unexpected, "Storage deadline expired").set_source(
         crate::IoError::new(goose_ir::ErrorCode::Cancelled, "Storage deadline expired"),
     )
@@ -167,7 +167,7 @@ impl ScheduledTransport {
         }
     }
 }
-type Interrupted = Pin<Box<dyn Future<Output = opendal::Error> + Send + Sync>>;
+pub type Interrupted = Pin<Box<dyn Future<Output = opendal::Error> + Send + Sync>>;
 
 fn interruption(
     cancel: Option<Arc<AtomicBool>>,
@@ -210,7 +210,7 @@ async fn stopped(stop: &mut Option<Interrupted>) -> opendal::Error {
     }
 }
 
-async fn write_failure(
+pub async fn write_failure(
     status: http::StatusCode,
     detail: String,
     delay: Duration,
@@ -592,44 +592,6 @@ impl<S: Stream<Item = opendal::Result<Buffer>> + Unpin> Stream for AdmittedBody<
                 Poll::Ready(Some(Err(e.set_permanent())))
             }
             other => other,
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use goose_ir::ErrorCode;
-
-    use super::*;
-
-    #[tokio::test(start_paused = true)]
-    async fn write_cooldown_keeps_the_http_error_when_time_runs_out() {
-        for (remaining, interrupt, expected) in [
-            (0, None, ErrorCode::QuotaExceeded),
-            (
-                2000,
-                Some(opendal::Error::new(
-                    opendal::ErrorKind::Unexpected,
-                    "cancelled",
-                )),
-                ErrorCode::Cancelled,
-            ),
-            (2000, Some(deadline_expired()), ErrorCode::QuotaExceeded),
-            (2000, None, ErrorCode::Transport),
-        ] {
-            let mut stop: Option<Interrupted> =
-                interrupt.map(|err| Box::pin(async move { err }) as Interrupted);
-            let error = write_failure(
-                http::StatusCode::SERVICE_UNAVAILABLE,
-                "busy".into(),
-                Duration::from_secs(1),
-                goose_vector::QueryDeadline::after_ms(Some(remaining)),
-                &mut stop,
-            )
-            .await;
-            let error = crate::opendal_store::map_opendal_error(error, "write", "manifest");
-            assert!(error.message.contains("503") && error.message.contains("busy"));
-            assert_eq!(error.code, expected);
         }
     }
 }

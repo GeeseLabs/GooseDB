@@ -44,7 +44,7 @@ use crate::local_io::AdmittedFile;
 use crate::parquet_writer::to_arrow_schema_with_field_ids;
 
 mod budget;
-mod parallel;
+pub(crate) mod parallel;
 
 pub(crate) use budget::ParquetMemory;
 

@@ -1,0 +1,792 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::fs;
+use std::path::Path;
+
+use goose_io::workspace::TrustPosture::*;
+use goose_io::workspace::WorkspaceFormat::*;
+use goose_io::workspace::*;
+use serde_json::Value;
+use serde_json::json;
+use tempfile::tempdir;
+
+const WORKSPACE: &str = r#"version: 1
+defaults: {database: lake, timezone: UTC, stage_execution_mode: auto, read_only: true}
+limits: {max_scan_bytes: 50 GiB, timeout_ms: 1000, max_inflight_reads: 3}
+auth:
+  store:
+    type: s3
+    access_key_id: {env: ID}
+    secret_access_key: {file: keys/secret}
+    session_token: {literal: private-token}
+  ambient: {type: aws_chain, profile: demo}
+  role: {type: oidc_sts, role_arn: arn, region: us-east-1}
+  google: {type: gcs, credential_file: keys/creds}
+  blob: {type: azure, account_name: user, sas_token: {literal: private-sas}}
+  api: {type: bearer, token: {literal: private-bearer}}
+  oauth:
+    type: oauth2
+    client_id: {literal: private-id}
+    client_secret: {env: SECRET}
+    token_url: https://id.example/token
+  pass: {type: passthrough}
+catalogs:
+  lake: {type: iceberg_rest, uri: https://lake.example, auth: api, limits: {max_scan_bytes: 512 MiB}}
+  local: {type: directory, uri: data}
+  demo: {type: sample, dataset: market, sf: 0.5, seed: 22}
+  custom: {type: plugin, driver: ext, options: {modes: [1, 2], flag: true}}
+tables:
+  events:
+    uri:
+      - a.csv
+      - b.csv
+    format: {type: csv, delimiter: ",", header: false, compression: gzip}
+    description: "true"
+  parts: {uri: 's3://bucket/*', auth: store, format: {type: parquet, hive_partitioning: true}}
+  texts: {uri: data.tsv, format: tsv}
+  lines: {uri: data.jsonl, format: jsonl}
+  rows: {uri: records, format: avro}
+  snapshots: {uri: log, format: {type: iceberg, snapshot_id: 12}}
+  db: {uri: b.goose, format: goose}
+  custom: {uri: some, format: {type: plugin, driver: test, options: {nested: {k: v}}}}
+views:
+  report:
+    sql: |
+      SELECT *
+      FROM events
+    description: >-
+      example
+      view
+profiles:
+  dev:
+    auth: {api: {token: {literal: private-profile}}}
+    views: {report: null}
+"#;
+
+fn parse(src: &str) -> WorkspaceSpec {
+    parse_str(src, Yaml).unwrap()
+}
+
+#[test]
+fn all_codecs_preserve_resources_and_scalar_types() {
+    let spec = parse(WORKSPACE);
+    assert_eq!(spec.limits.max_scan_bytes, Some(50 << 30));
+    assert_eq!(spec.views["report"].sql, "SELECT *\nFROM events\n");
+    assert_eq!(
+        spec.views["report"].description.as_deref(),
+        Some("example view")
+    );
+    assert!(spec.tables["events"].read_only);
+    assert_eq!(spec.tables["events"].description.as_deref(), Some("true"));
+    assert_eq!(spec.defaults.database.as_deref(), Some("lake"));
+    spec.validate(TrustedHost).unwrap();
+    for format in [Toml, Yaml, Json] {
+        let text = to_string(&spec, format).unwrap();
+        assert_eq!(parse_str(&text, format).unwrap(), spec, "{format:?}");
+    }
+}
+
+#[test]
+fn tagged_secret_maps_and_normalized_bytes_have_a_single_digest() {
+    let toml = r#"version = 1
+[auth.key]
+type = "bearer"
+token = {env = "TOKEN"}
+[limits]
+max_scan_bytes = "512 MiB"
+"#;
+    let yaml = "version: 1\nlimits: {max_scan_bytes: 536870912}\nauth:\n  key:\n    type: bearer\n    token:\n      env: TOKEN\n";
+    let json = r#"{"version":1,"auth":{"key":{"token":{"env":"TOKEN"},"type":"bearer"}},"limits":{"max_scan_bytes":"512MiB"}}"#;
+    let spec = parse(yaml);
+    for (text, format) in [(toml, Toml), (json, Json)] {
+        let other = parse_str(text, format).unwrap();
+        assert_eq!(spec, other);
+        assert_eq!(spec.canonical_digest(), other.canonical_digest());
+    }
+    assert_eq!(spec.canonical_digest().len(), 64);
+    assert_ne!(
+        spec.canonical_digest(),
+        parse(&yaml.replace("TOKEN", "KEY")).canonical_digest()
+    );
+}
+
+#[test]
+fn rejects_unknown_keys_versions_and_invalid_values() {
+    for key in [
+        "tenant",
+        "tenant_id",
+        "tenant_weight",
+        "threads",
+        "memory_limit",
+        "scratch_dir",
+        "cache_other",
+    ] {
+        assert!(parse_str(&format!("version: 1\ndefaults: {{{key}: 1}}"), Yaml).is_err());
+    }
+    for src in ["version: 2", "version: 3", "version: null"] {
+        assert!(
+            parse_str(src, Yaml)
+                .unwrap_err()
+                .message
+                .contains("version 1")
+        );
+    }
+    for body in [
+        "limits: {max_scan_bytes: 18446744073709551615 GiB}",
+        "defaults: {use: x, database: y}",
+        "auth: {k: {type: aws_chain, sources: []}}",
+        "auth: {k: {type: bearer, token: {file: x, env: X}}}",
+        "catalogs: {s: {type: sample, dataset: imaginary}}",
+        "tables: {t: {uri: p, format: {type: auto, typo: 0}}}",
+        "profiles: {p: {profiles: {}}}",
+        "profiles: {p: {tables: {t: {remove: true, uri: x}}}}",
+    ] {
+        assert!(
+            parse_str(&format!("version: 1\n{body}"), Yaml).is_err(),
+            "{body}"
+        );
+    }
+    for body in [
+        "limits: {timeout_ms: 0}",
+        "tables: {t: {uri: p, limits: {max_scan_bytes: 0}}}",
+        "catalogs: {c: {type: directory, uri: p, limits: {max_inflight_reads: 0}}}",
+        "tables: {t: {uri: p, auth: missing}}",
+        "tables: {t: {uri: []}}",
+        "catalogs: {c: {type: directory, uri: a, auth: missing}}",
+        "views: {'': {sql: 'select 1'}}",
+        "defaults: {stage_execution_mode: fast}",
+        "catalogs: {s: {type: sample, dataset: tpch, sf: -1}}",
+    ] {
+        assert!(
+            parse(&format!("version: 1\n{body}"))
+                .validate(TrustedHost)
+                .is_err(),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn discovery_and_bare_file_sniffing() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    assert_eq!(discover_in_dir(root).unwrap(), None);
+    let file = root.join("Goosefile");
+    for (text, format) in [
+        (" # hi\nversion = 1", Toml),
+        (" # hi\n---\nversion: 1", Yaml),
+        (" {\"version\":1}", Json),
+    ] {
+        fs::write(&file, text).unwrap();
+        assert_eq!(WorkspaceFormat::from_path(&file).unwrap(), format);
+        assert_eq!(discover_in_dir(root).unwrap().unwrap(), file);
+        load_from_path(&file, None, TrustedHost).unwrap();
+    }
+    for suffix in ["toml", "json", "yaml", "yml"] {
+        fs::write(file.with_extension(suffix), "").unwrap();
+        assert!(
+            discover_in_dir(root)
+                .unwrap_err()
+                .message
+                .contains("Multiple")
+        );
+    }
+}
+
+#[test]
+fn mixed_includes_anchor_declared_paths_before_overlay() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let sub = root.join("config");
+    fs::create_dir(&sub).unwrap();
+    fs::write(
+        sub.join("base.yaml"),
+        r#"version: 1
+defaults: {use: b, timezone: UTC}
+auth:
+  api: {type: bearer, token: {file: api.key}}
+  g: {type: gcs, credential_file: account.json}
+catalogs:
+  local: {type: directory, uri: data, auth: api}
+tables:
+  t: {uri: [one, two], auth: api}
+views: {v: {sql: 'select 1'}}
+profiles:
+  dev:
+    tables: {t: {auth: none}, x: {uri: added}}
+    catalogs: {local: {auth: none}}
+    views: {v: null}
+    auth: {api: {remove: true}}
+    limits: {timeout_ms: 10}
+"#,
+    )
+    .unwrap();
+    let file = root.join("Goosefile.toml");
+    fs::write(
+        &file,
+        r#"version = 1
+include = ["config/base.yaml"]
+defaults = {use = "a"}
+catalogs.a = {type = "sample", dataset = "tpch"}
+limits = {max_inflight_reads = 3}
+tables.main = {uri = "data.csv", auth = "g"}
+profiles.prod.auth.api.token = {file = "override"}
+"#,
+    )
+    .unwrap();
+    let base = load_from_path(&file, None, TrustedHost).unwrap().spec;
+    assert!(
+        matches!(&base.auth["api"],AuthSpec::Bearer{token:SecretValue::File(p)} if *p==sub.join("api.key"))
+    );
+    assert!(
+        matches!(&base.auth["g"],AuthSpec::Gcs{credential_file:Some(p),..} if *p==sub.join("account.json"))
+    );
+    let prod = load_from_path(&file, Some("prod"), TrustedHost)
+        .unwrap()
+        .spec;
+    assert!(
+        matches!(&prod.auth["api"],AuthSpec::Bearer{token:SecretValue::File(p)} if *p==root.join("override"))
+    );
+    let dev = load_from_path(&file, Some("dev"), TrustedHost)
+        .unwrap()
+        .spec;
+    assert!(dev.include.is_empty() && dev.profiles.is_empty());
+    assert!(dev.views.is_empty() && !dev.auth.contains_key("api"));
+    assert_eq!(dev.tables["t"].auth, None);
+    assert!(
+        matches!(&dev.catalogs["local"],CatalogSpec::Directory{auth:None,uri,..} if Path::new(uri)==sub.join("data"))
+    );
+    for (key, index, path) in [
+        ("t", 0, sub.join("one")),
+        ("t", 1, sub.join("two")),
+        ("x", 0, sub.join("added")),
+        ("main", 0, root.join("data.csv")),
+    ] {
+        assert_eq!(Path::new(&dev.tables[key].uri.as_ref()[index]), path);
+    }
+    assert_eq!(dev.limits.timeout_ms, Some(10));
+    assert_eq!(dev.limits.max_inflight_reads, Some(3));
+    assert_eq!(dev.defaults.timezone.as_deref(), Some("UTC"));
+    assert_eq!(dev.defaults.database.as_deref(), Some("a"));
+    assert!(load_from_path(&file, Some("missing"), TrustedHost).is_err());
+}
+
+#[test]
+fn includes_reject_cycles_and_duplicate_names_in_every_section() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("root.json");
+    let other = dir.path().join("other.json");
+    fs::write(&root, r#"{"version":1,"include":["other.json"]}"#).unwrap();
+    fs::write(&other, r#"{"version":1,"include":["./root.json"]}"#).unwrap();
+    assert!(
+        load_from_path(&root, None, TrustedHost)
+            .unwrap_err()
+            .message
+            .contains("cycle")
+    );
+    let spec = json!(parse(WORKSPACE));
+    for key in ["auth", "catalogs", "tables", "views", "profiles"] {
+        let mut value = json!({"version":1,key:spec[key]});
+        fs::write(&other, value.to_string()).unwrap();
+        value["include"] = json!(["other.json"]);
+        fs::write(&root, value.to_string()).unwrap();
+        let err = load_from_path(&root, None, TrustedHost).unwrap_err();
+        assert!(err.message.contains(&format!("Duplicate {key}.")), "{err}");
+    }
+}
+
+#[test]
+fn project_confines_read_only_files_and_checks_includes_before_reading() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("project");
+    fs::create_dir(&root).unwrap();
+    let file = root.join("Goosefile.yml");
+    let posture = UntrustedProject { root: root.clone() };
+    let run = |body: &str| {
+        fs::write(&file, format!("version: 1\n{body}")).unwrap();
+        load_from_path(&file, None, posture.clone())
+    };
+    run("catalogs: {s: {type: sample, dataset: telemetry}}\ntables: {t: {uri: data/p}}\nviews: {v: {sql: 'select 1'}}").unwrap();
+    for body in [
+        "include: [../missing.json]",
+        "tables: {t: {uri: [data, ../secret]}}",
+        "tables: {t: {uri: sub/../data}}",
+        "tables: {t: {uri: data, read_only: false}}",
+        "tables: {t: {uri: 'file:///outside'}}",
+        "catalogs: {c: {type: directory, uri: ../outside}}",
+        "catalogs: {c: {type: iceberg_rest, uri: https://lake.example, auth: x}}",
+        "auth: {a: {type: passthrough}}",
+    ] {
+        let err = run(body).unwrap_err();
+        assert!(
+            err.message.contains("Review the Goosefile") && err.message.contains("-w"),
+            "{err}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dir.path(), root.join("escape")).unwrap();
+        for body in [
+            "include: [escape/missing.toml]",
+            "tables: {t: {uri: escape/missing}}",
+            "tables: {t: {uri: 'escape/*.csv'}}",
+        ] {
+            assert!(
+                run(body)
+                    .unwrap_err()
+                    .message
+                    .contains("Review the Goosefile")
+            );
+        }
+    }
+}
+
+#[test]
+fn host_credential_sources_are_inert_until_explicitly_trusted() {
+    for item in [
+        "{type: bearer, token: {env: TOKEN}}",
+        "{type: bearer, token: {file: key}}",
+        "{type: aws_chain}",
+        "{type: gcs, credential_file: key.json}",
+        "{type: azure, account_name: x, access_key: {file: secret}}",
+        "{type: oauth2, client_id: {literal: id}, client_secret: {env: KEY}, token_url: https://id.example}",
+    ] {
+        let spec = parse(&format!("version: 1\nauth:\n  k: {item}"));
+        spec.validate(TrustedHost).unwrap();
+        assert!(spec.validate(RemoteUntrusted).is_err());
+        let err = spec
+            .validate(UntrustedProject { root: ".".into() })
+            .unwrap_err();
+        assert!(err.message.contains("Review the Goosefile"));
+    }
+}
+
+#[test]
+fn remote_accepts_ephemeral_and_delegated_auth_and_checks_all_endpoints() {
+    let good = r#"version: 1
+auth:
+  token: {type: bearer, token: {literal: ephemeral}}
+  user: {type: passthrough, token_exchange_uri: 'https://exchange.example'}
+  role: {type: oidc_sts, role_arn: arn, region: us-east-1, sts_endpoint: 'https://identity.example'}
+catalogs: {c: {type: iceberg_rest, uri: 'https://lake.example', auth: user}}
+tables: {t: {uri: ['https://data.example/x', s3://store/obj], auth: role}}
+"#;
+    assert!(parse(good).validate(RemoteUntrusted).unwrap().is_empty());
+    for bad in [
+        "http://public.example",
+        "https://127.0.0.1",
+        "https://10.0.0.1",
+        "https://172.16.0.1",
+        "https://192.168.1.1",
+        "https://100.64.0.1",
+        "https://169.254.169.254",
+        "https://metadata.google.internal",
+        "https://[::1]",
+        "https://[fc00::1]",
+        "https://[fe80::1]",
+        "https://[::ffff:127.0.0.1]",
+    ] {
+        for target in ["exchange", "identity", "lake", "data"] {
+            let src = good.replace(&format!("https://{target}.example"), bad);
+            assert!(
+                parse(&src).validate(RemoteUntrusted).is_err(),
+                "{target} {bad}"
+            );
+        }
+    }
+    for body in [
+        "tables: {t: {uri: '/local'}}",
+        "catalogs: {c: {type: directory, uri: 'file:///etc'}}",
+        "auth: {k: {type: azure, account_name: x, endpoint: https://localhost}}",
+        "auth: {k: {type: s3, access_key_id: {literal: id}, secret_access_key: {literal: key}, endpoint: https://localhost}}",
+        "auth: {k: {type: oauth2, client_id: {literal: id}, client_secret: {literal: key}, token_url: https://localhost}}",
+    ] {
+        assert!(
+            parse(&format!("version: 1\n{body}"))
+                .validate(RemoteUntrusted)
+                .is_err(),
+            "{body}"
+        );
+    }
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("Goosefile");
+    fs::write(&file, "version: 1\ninclude: [missing.yml]").unwrap();
+    assert_eq!(
+        load_from_path(&file, None, RemoteUntrusted)
+            .unwrap_err()
+            .code,
+        goose_ir::ErrorCode::AccessDenied
+    );
+}
+
+#[test]
+fn literal_warnings_redaction_and_diffs_do_not_disclose_values() {
+    let spec = parse(WORKSPACE);
+    let warnings = spec.validate(TrustedHost).unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.path == "auth.api" && w.message.contains("Plaintext"))
+    );
+    let redacted = spec.redacted();
+    let rendered = to_string(&redacted, Json).unwrap();
+    assert!(!rendered.contains("private-"));
+    assert!(!format!("{spec:?} {warnings:?}").contains("private-"));
+    assert!(
+        rendered.contains("***") && rendered.contains("keys/secret") && rendered.contains("SECRET")
+    );
+    let mut next = parse(&WORKSPACE.replace("private-token", "private-replacement"));
+    next.defaults.read_only = None;
+    next.limits.timeout_ms = Some(99);
+    next.views.clear();
+    next.catalogs.clear();
+    next.tables
+        .insert("extra".into(), spec.tables["db"].clone());
+    let changes = diff(&spec, &next);
+    let display = changes.to_string();
+    for line in [
+        "- defaults.read_only",
+        "~ limits.timeout_ms",
+        "~ auth.store",
+        "- catalogs.demo",
+        "+ tables.extra",
+        "- views.report",
+    ] {
+        assert!(display.lines().any(|l| l == line), "{display}");
+    }
+    assert!(!display.contains("private-"));
+    assert!(diff(&spec, &spec).changes.is_empty());
+    let malformed = "version: 1\nauth: {x: {type: bearer, token: private-bearer}}";
+    assert!(
+        !parse_str(malformed, Yaml)
+            .unwrap_err()
+            .message
+            .contains("private-bearer")
+    );
+}
+
+#[test]
+fn draft_schema_is_closed_and_all_references_resolve() {
+    fn check(root: &Value, v: &Value) {
+        match v {
+            Value::Object(obj) => {
+                if let Some(reference) = obj.get("$ref") {
+                    let path = reference.as_str().unwrap().strip_prefix('#').unwrap();
+                    assert!(root.pointer(path).is_some(), "{path}");
+                }
+                for child in obj.values() {
+                    check(root, child);
+                }
+            }
+            Value::Array(items) => {
+                for child in items {
+                    check(root, child);
+                }
+            }
+            _ => {}
+        }
+    }
+    let schema = json_schema();
+    assert_eq!(
+        schema["$schema"],
+        "https://json-schema.org/draft/2020-12/schema"
+    );
+    assert_eq!(schema["properties"]["version"]["const"], 1);
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(
+        schema["$defs"]["AuthSpec"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .len(),
+        8
+    );
+    assert_eq!(
+        schema["$defs"]["CatalogSpec"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .len(),
+        7
+    );
+    assert_eq!(
+        schema["$defs"]["ProfileOverlay"]["additionalProperties"],
+        false
+    );
+    check(&schema, &schema);
+}
+
+#[test]
+fn rejects_duplicate_keys_non_finite_floats_and_inactive_profile_typos() {
+    // Nested duplicate keys in JSON and YAML must fail rather than silently overwrite.
+    let dup_json = r#"{"version":1,"limits":{"timeout_ms":10,"timeout_ms":20}}"#;
+    assert!(parse_str(dup_json, Json).is_err());
+    let dup_yaml = "version: 1\nlimits:\n  timeout_ms: 10\n  timeout_ms: 20\n";
+    assert!(parse_str(dup_yaml, Yaml).is_err());
+
+    // Non-finite TOML/YAML floats must fail rather than turning into JSON null (None).
+    let nan_toml =
+        "version = 1\n[catalogs.demo]\ntype = \"sample\"\ndataset = \"tpch\"\nsf = nan\n";
+    assert!(parse_str(nan_toml, Toml).is_err());
+    let inf_toml =
+        "version = 1\n[catalogs.demo]\ntype = \"sample\"\ndataset = \"tpch\"\nsf = inf\n";
+    assert!(parse_str(inf_toml, Toml).is_err());
+    let nan_yaml =
+        "version: 1\ncatalogs:\n  demo:\n    type: sample\n    dataset: tpch\n    sf: .nan\n";
+    assert!(parse_str(nan_yaml, Yaml).is_err());
+
+    // Unknown fields in inactive profile patches must fail at parse time.
+    let typo_profile = "version: 1\nprofiles:\n  unused:\n    views:\n      v:\n        sql: SELECT 1\n        bogus: 1\n";
+    assert!(parse_str(typo_profile, Yaml).is_err());
+
+    // `auth = "none"` must not be accepted on resources without an `auth` field.
+    let view_auth_none = "version: 1\nviews:\n  v:\n    sql: SELECT 1\nprofiles:\n  p:\n    views:\n      v:\n        auth: none\n";
+    assert!(parse_str(view_auth_none, Yaml).is_err());
+    let sample_auth_none = "version: 1\ncatalogs:\n  s:\n    type: sample\n    dataset: tpch\nprofiles:\n  p:\n    catalogs:\n      s:\n        auth: none\n";
+    assert!(
+        parse_str(sample_auth_none, Yaml)
+            .unwrap()
+            .resolve_profile(Some("p"))
+            .is_err()
+    );
+}
+
+#[test]
+fn yaml_edge_cases_flow_sniff_large_toml_bytes_and_diff_includes_profiles() {
+    // Extensionless flow YAML `{version: 1}` must sniff as YAML, not JSON.
+    assert_eq!(WorkspaceFormat::sniff("{version: 1}"), Yaml);
+    assert_eq!(WorkspaceFormat::sniff(r#"{"version": 1}"#), Json);
+
+    // YAML 1.2 Norway-problem scalars stay strings; non-string map keys fail.
+    let norway = "version: 1\ndefaults:\n  timezone: NO\nviews:\n  v:\n    sql: SELECT 1\n    description: yes\n  w:\n    sql: SELECT 2\n    description: on\n";
+    let parsed = parse_str(norway, Yaml).unwrap();
+    assert_eq!(parsed.defaults.timezone.as_deref(), Some("NO"));
+    assert_eq!(parsed.views["v"].description.as_deref(), Some("yes"));
+    assert_eq!(parsed.views["w"].description.as_deref(), Some("on"));
+    let non_string_key = "version: 1\nviews:\n  123:\n    sql: SELECT 1\n";
+    assert!(parse_str(non_string_key, Yaml).is_err());
+
+    // Byte sizes above i64::MAX must round-trip cleanly through TOML, YAML, and JSON.
+    let mut big = WorkspaceSpec::default();
+    big.limits.max_scan_bytes = Some(u64::MAX);
+    for fmt in [Toml, Yaml, Json] {
+        let rendered = to_string(&big, fmt).unwrap();
+        let reparsed = parse_str(&rendered, fmt).unwrap();
+        assert_eq!(reparsed.limits.max_scan_bytes, Some(u64::MAX), "{fmt:?}");
+    }
+
+    // Diff must capture both `include` and `profiles` changes.
+    let mut a = WorkspaceSpec::default();
+    a.include.push("a.toml".into());
+    let mut b = a.clone();
+    b.include[0] = "b.toml".into();
+    b.include.push("c.yaml".into());
+    b.profiles.insert("prod".into(), ProfileOverlay::default());
+    let d = diff(&a, &b).to_string();
+    assert!(d.lines().any(|l| l == "~ include.0"), "{d}");
+    assert!(d.lines().any(|l| l == "+ include.1"), "{d}");
+    assert!(d.lines().any(|l| l == "+ profiles.prod"), "{d}");
+}
+
+#[test]
+fn structural_errors_identify_the_invalid_view_field_without_values() {
+    for (view, field) in [
+        ("{sql: 42}", "sql"),
+        ("{description: private-value}", "sql"),
+        (
+            "{sql: 'SELECT 1', description: [private-value]}",
+            "description",
+        ),
+    ] {
+        let src = format!("version: 1\nviews:\n  good: {{sql: 'SELECT 1'}}\n  报表: {view}");
+        let error = parse_str(&src, Yaml).unwrap_err();
+        assert!(
+            error.message.contains(&format!("views.报表.{field}")),
+            "{error}"
+        );
+        assert!(!error.message.contains("private-value"));
+        assert!(!error.message.contains("42"));
+    }
+    let error = parse_str(r#"{"version":1,"views":{"report":{"sql":false}}}"#, Json).unwrap_err();
+    assert!(error.message.contains("views.report.sql"), "{error}");
+}
+
+#[test]
+fn profile_view_errors_include_the_active_declaration_path() {
+    for base in ["", "views: {report: {sql: 'SELECT 1'}}"] {
+        let src = format!(
+            "version: 1\n{base}\nprofiles:\n  prod:\n    views:\n      report:\n        sql: 42"
+        );
+        let error = parse_str(&src, Yaml)
+            .unwrap()
+            .resolve_profile(Some("prod"))
+            .unwrap_err();
+        assert!(
+            error.message.contains("profiles.prod.views.report.sql"),
+            "{error}"
+        );
+        assert!(!error.message.contains("42"));
+    }
+}
+
+#[test]
+fn parquet_format_defaults_hive_partitioning_to_true() {
+    let spec = parse(
+        r#"
+version: 1
+tables:
+  shorthand: {uri: 'data/*.parquet', format: parquet}
+  explicit_default: {uri: 'data/*.parquet', format: {type: parquet}}
+  explicit_off: {uri: 'data/*.parquet', format: {type: parquet, hive_partitioning: false}}
+"#,
+    );
+    assert_eq!(
+        spec.tables["shorthand"].format,
+        TableFormatSpec::Parquet {
+            hive_partitioning: true
+        }
+    );
+    assert_eq!(
+        spec.tables["explicit_default"].format,
+        TableFormatSpec::Parquet {
+            hive_partitioning: true
+        }
+    );
+    assert_eq!(
+        spec.tables["explicit_off"].format,
+        TableFormatSpec::Parquet {
+            hive_partitioning: false
+        }
+    );
+}
+
+#[test]
+fn catalog_roles_and_remote_compute_enforce_trust_posture() {
+    let roles_spec = parse(
+        r#"
+version: 1
+catalogs:
+  finance:
+    type: directory
+    uri: s3://bucket/finance
+    allow_roles: [analyst]
+    write_roles: [accountant]
+"#,
+    );
+    roles_spec.validate(TrustedHost).unwrap();
+    assert_eq!(roles_spec.catalogs["finance"].allow_roles(), ["analyst"]);
+    assert_eq!(roles_spec.catalogs["finance"].write_roles(), ["accountant"]);
+    assert!(roles_spec.validate(RemoteUntrusted).is_err());
+
+    let remote_spec = parse(
+        r#"
+version: 1
+catalogs:
+  prod: {type: remote, compute: sg-1}
+defaults:
+  use: prod.sales
+"#,
+    );
+    remote_spec.validate(TrustedHost).unwrap();
+    assert_eq!(remote_spec.catalogs["prod"].compute(), Some("sg-1"));
+    assert!(remote_spec.validate(RemoteUntrusted).is_err());
+
+    let bad_remote = parse("version: 1\ncatalogs:\n  prod: {type: remote, compute: 'bad name'}\n");
+    assert!(bad_remote.validate(TrustedHost).is_err());
+}
+
+#[test]
+fn optional_version_and_catalog_inference() {
+    let spec = parse_str(
+        r#"[catalogs.lake]
+uri="./lake"
+"#,
+        Toml,
+    )
+    .unwrap();
+    assert_eq!(spec.version, 1);
+    assert!(matches!(
+        spec.catalogs["lake"],
+        goose_io::workspace::CatalogSpec::Directory { .. }
+    ));
+    assert!(parse_str("[catalogs.db]\nuri='data.goose'", Toml).is_err());
+    assert!(parse_str("[catalogs.lake]\nuri='s3://bucket/path'", Toml).is_err());
+}
+
+#[test]
+fn local_file_extensions_require_an_explicit_catalog_type() {
+    for uri in [
+        "./orders.parquet",
+        "data.csv",
+        "events.json",
+        "dir.x/report.csv",
+    ] {
+        let input = format!("[catalogs.data]\nuri = '{uri}'");
+        assert!(parse_str(&input, Toml).is_err(), "{uri}");
+    }
+    for uri in ["./orders.parquet/", "dir.x/data", "./lake", ".hidden"] {
+        let input = format!("[catalogs.data]\nuri = '{uri}'");
+        assert!(matches!(
+            parse_str(&input, Toml).unwrap().catalogs["data"],
+            CatalogSpec::Directory { .. }
+        ));
+    }
+}
+
+#[test]
+fn origins_follow_include_order_and_only_the_active_profile() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("base.toml"),
+        r#"
+[defaults]
+database="lake"
+timezone="UTC"
+[catalogs.lake]
+uri="./lake"
+description="historical"
+[auth.storage]
+type="bearer"
+token.env="SOURCE_TOKEN"
+[profiles.dev.catalogs.lake]
+description="testing"
+[profiles.dev.auth.storage]
+token.file="token.txt"
+[views.removed]
+sql="select 1"
+[profiles.dev.views.removed]
+remove=true
+"#,
+    )
+    .unwrap();
+    let file = dir.path().join("main.toml");
+    fs::write(
+        &file,
+        "include=['base.toml']\n[defaults]\ntimezone='Asia/Shanghai'",
+    )
+    .unwrap();
+    let (loaded, sources) = load_with_sources(&file, Some("dev"), TrustedHost).unwrap();
+    assert_eq!(sources["/version"], "default");
+    assert!(sources["/defaults/use"].ends_with("base.toml"));
+    assert!(sources["/defaults/timezone"].ends_with("main.toml"));
+    assert_eq!(sources["/catalogs/lake/type"], "inferred from uri");
+    assert!(sources["/catalogs/lake/description"].ends_with("base.toml (profile dev)"));
+    assert!(sources["/auth/storage/token/file"].ends_with("base.toml (profile dev)"));
+    assert!(!sources.contains_key("/auth/storage/token/env"));
+    assert!(!sources.contains_key("/views/removed/sql"));
+    assert_eq!(
+        json!(loaded.spec)["catalogs"]["lake"]["description"],
+        "testing"
+    );
+    assert!(loaded.spec.profiles.is_empty());
+}

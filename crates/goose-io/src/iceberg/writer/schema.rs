@@ -83,7 +83,7 @@ pub fn resolve_existing_iceberg_write_format(
 
 /// Resolve the exact schema staged files will commit. The execution types alone
 /// cannot distinguish time from long or timestamps with and without a time zone.
-pub(crate) fn resolve_iceberg_write_layout_location(
+pub fn resolve_iceberg_write_layout_location(
     location: &str,
     schema: &Schema,
     write_mode: SinkWriteMode,
@@ -195,7 +195,7 @@ pub(super) fn evolve_overwrite_schema(
     Ok(new_ice_schema)
 }
 
-pub(super) fn evolve_overwrite_partition_spec(
+pub fn evolve_overwrite_partition_spec(
     updated: &mut IcebergTableMetadata,
     active_schema: &IcebergSchema,
     partition_by: &[String],
@@ -302,7 +302,7 @@ pub(super) fn ir_schema_to_iceberg(
     })
 }
 
-pub(super) fn build_partition_spec(
+pub fn build_partition_spec(
     schema: &IcebergSchema,
     partition_by: &[String],
     partitions: &[PartitionConfig],
@@ -408,8 +408,8 @@ pub(super) fn validate_inherited_schema(
     Ok(())
 }
 
-#[cfg(test)]
-pub(crate) fn iceberg_schema_for_write(
+#[cfg(feature = "test-utils")]
+pub fn iceberg_schema_for_write(
     schema: &Schema,
     field_ids: &[i32],
 ) -> exn::Result<IcebergSchema, IoError> {

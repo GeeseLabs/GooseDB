@@ -432,7 +432,7 @@ pub(super) fn build_snapshot_artifacts(
     Ok((state.metadata, result))
 }
 
-pub(crate) fn compute_partition_summaries(
+pub fn compute_partition_summaries(
     schema: &IcebergSchema,
     part_spec: Option<&PartitionSpec>,
     entries: &[ManifestEntry],

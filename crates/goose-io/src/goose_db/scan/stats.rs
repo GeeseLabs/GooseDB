@@ -229,10 +229,7 @@ impl GooseTableSource {
         })
     }
 
-    pub(in crate::goose_db) fn sorted_stripe_bounds(
-        &self,
-        index: usize,
-    ) -> Option<&SortedStripeBounds> {
+    pub(crate) fn sorted_stripe_bounds(&self, index: usize) -> Option<&SortedStripeBounds> {
         self.sorted_bounds_cache
             .get(index)?
             .get_or_init(|| self.compute_sorted_stripe_bounds(index))

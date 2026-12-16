@@ -67,7 +67,7 @@ fn temporal_types(schema: &IcebergSchema) -> HashMap<i32, String> {
         .collect()
 }
 
-pub(crate) fn validate_precomputed_footer_stats(
+pub fn validate_precomputed_footer_stats(
     stats: &ParquetFooterStats,
     ice_schema: &IcebergSchema,
 ) -> exn::Result<(), IoError> {
@@ -246,7 +246,7 @@ fn compute_parquet_footer_stats_from_metadata(
 
 /// Iceberg statistics of a staged data file, read from its Parquet footer or `.goose` catalog
 /// as its extension indicates.
-pub(crate) fn compute_data_file_stats(
+pub fn compute_data_file_stats(
     path: &Path,
     schema: &Schema,
     ice_schema: &IcebergSchema,
@@ -284,7 +284,7 @@ pub(crate) fn compute_goose_file_stats(
 /// Each stored column must carry the field ID of a column of `ice_schema` with the type the
 /// commit expects; row lineage columns are skipped. Iceberg value counts include nulls, so
 /// every column reports `record_count` values.
-pub(crate) fn goose_file_stats(
+pub fn goose_file_stats(
     record_count: u64,
     file_schema: &Schema,
     columns: &[(u32, u64, ColumnStats)],

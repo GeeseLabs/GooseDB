@@ -66,7 +66,7 @@ impl FileRead for HostFiles {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) enum Target {
+pub enum Target {
     Sts,
     Container,
     Imds,
@@ -74,7 +74,7 @@ pub(super) enum Target {
 }
 
 impl Target {
-    pub(super) fn permits(self, method: &http::Method, uri: &http::Uri) -> bool {
+    pub fn permits(self, method: &http::Method, uri: &http::Uri) -> bool {
         let Some(authority) = uri.authority() else {
             return false;
         };

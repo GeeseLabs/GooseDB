@@ -12,13 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub(super) mod coalesce;
+pub(crate) mod coalesce;
 pub(crate) mod cursor;
 mod local_uring;
-pub(super) mod packed_exec;
-mod prefetch;
+pub(crate) mod packed_exec;
+pub(crate) mod prefetch;
 mod stats;
-mod table_source;
+pub(crate) mod table_source;
 
 use std::any::Any;
 use std::sync::Arc;
@@ -40,10 +40,6 @@ use serde::Serialize;
 pub(crate) use self::local_uring::open_goose_morsel_cursor_with_driver;
 pub(crate) use self::local_uring::prefetch_goose_morsel;
 pub(crate) use self::local_uring::read_goose_morsel_streaming_with_driver;
-#[cfg(test)]
-pub(super) use self::prefetch::check_coalesce_whole_col;
-#[cfg(test)]
-pub(super) use self::prefetch::slice_coalesced_paged_col;
 use super::GooseFileView;
 use super::catalog;
 use super::catalog::MergedColumnSummary;
@@ -67,7 +63,7 @@ pub(crate) struct GooseStageFileEntry {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct GooseStageScan {
+pub struct GooseStageScan {
     pub(super) pre_pruned: usize,
     pub(super) files: Vec<GooseStageFileEntry>,
 }
@@ -113,7 +109,7 @@ pub(super) struct CachedNdv {
 
 /// Cached per-column monotonic stripe bounds for O(log S) binary-search stripe pruning on
 /// ordered integer, date, timestamp, and decimal columns.
-pub(super) struct SortedStripeBounds {
+pub struct SortedStripeBounds {
     mins: Vec<i128>,
     maxs: Vec<i128>,
     prefix_pages: Vec<u64>,
@@ -247,24 +243,24 @@ pub struct GooseTableSource {
 /// Immutable per-column stripe metadata (`PGI1` page index, dictionary, FSST table, and raw
 /// Zstd dictionary bytes) shared across sub-stripe morsels of the same split stripe so each
 /// split stripe reads and decodes its metadata exactly once.
-pub(super) struct SharedColMeta {
+pub struct SharedColMeta {
     pub(super) index: PageIndex,
-    pub(super) dict: Option<goose_vector::Vector>,
+    pub dict: Option<goose_vector::Vector>,
     pub(super) fsst: Option<Arc<FsstTable>>,
     pub(super) raw_zdict: Option<Bytes>,
     pub(super) narrow_decimal_i64: bool,
     /// Optional whole-column data slice prefetched once on unfiltered sub-stripe scans so all
     /// morsels of a split stripe share a single coalesced I/O without per-morsel syscalls.
-    pub(super) prefetched_data: Option<Bytes>,
+    pub prefetched_data: Option<Bytes>,
     /// The chunk's page-level dictionary bitmap, verified against its checksum. Loaded with the
     /// rest of this metadata only for a column filtered by predicates that reject NULL (see
     /// `prefetch::wanted_page_dict_mask`).
     pub(super) page_dict_masks: Option<Bytes>,
 }
 
-pub(super) struct SharedStripeMeta {
-    pub(super) cols: parking_lot::Mutex<Vec<Option<Arc<SharedColMeta>>>>,
-    pub(super) remaining_morsels: std::sync::atomic::AtomicUsize,
+pub struct SharedStripeMeta {
+    pub cols: parking_lot::Mutex<Vec<Option<Arc<SharedColMeta>>>>,
+    pub remaining_morsels: std::sync::atomic::AtomicUsize,
 }
 
 impl std::fmt::Debug for SharedStripeMeta {
@@ -289,7 +285,7 @@ impl std::fmt::Debug for GooseMorselSourceCtx {
 
 #[derive(Debug)]
 pub(super) struct GooseMorselLease {
-    pub(super) shared_meta: Option<Arc<SharedStripeMeta>>,
+    pub shared_meta: Option<Arc<SharedStripeMeta>>,
     pub(super) prefetch: Option<Arc<PrefetchMorselTicket>>,
     released: AtomicBool,
 }
@@ -359,12 +355,12 @@ pub(super) struct GoosePushedAggPlan {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct GooseMorsel {
+pub struct GooseMorsel {
     pub(super) source_ctx: Arc<GooseMorselSourceCtx>,
     pub(super) location: String,
     pub(super) file: Arc<GooseFileView>,
     pub(super) stripe_idx: usize,
-    pub(super) stripe_id: u64,
+    pub stripe_id: u64,
     pub(super) stripe_row_offset: u64,
     pub(super) delete_positions: Option<Arc<roaring::RoaringTreemap>>,
     /// Full row count of the backing stripe (used for page-index validation).
@@ -374,7 +370,7 @@ pub(crate) struct GooseMorsel {
     /// Optional sub-stripe `[start_page, end_page)` range for page-level parallel morsel
     /// splitting.
     pub(super) page_range: Option<(usize, usize)>,
-    pub(in crate::goose_db) shared_meta: Option<Arc<SharedStripeMeta>>,
+    pub shared_meta: Option<Arc<SharedStripeMeta>>,
     /// Refcounted shared metadata + prefetch ticket lease across derived morsel clones.
     pub(super) lease: Arc<GooseMorselLease>,
     pub(super) estimated_bytes: u64,
@@ -447,7 +443,7 @@ impl GooseMorsel {
 }
 
 /// Attaches a file-level Iceberg position-delete / Puffin DV bitmap to a `.goose` morsel.
-pub(crate) fn with_goose_delete_positions(
+pub fn with_goose_delete_positions(
     morsel: &IoMorsel,
     delete_positions: Arc<roaring::RoaringTreemap>,
 ) -> Option<IoMorsel> {
@@ -655,7 +651,7 @@ impl GooseTableSource {
         self.scan_metrics.snapshot()
     }
 
-    pub(super) fn total_stripes(&self) -> usize {
+    pub(crate) fn total_stripes(&self) -> usize {
         self.files.iter().map(|f| f.file.num_stripes()).sum()
     }
 
@@ -674,7 +670,7 @@ impl GooseTableSource {
         None
     }
 
-    pub(super) fn stripe_at(&self, global_idx: usize) -> Result<catalog::StripeView<'_>, IoError> {
+    pub(crate) fn stripe_at(&self, global_idx: usize) -> Result<catalog::StripeView<'_>, IoError> {
         let (f, local_idx) = self
             .locate_global_stripe(global_idx)
             .ok_or_else(|| IoError::data_corruption("Goose stripe index out of range"))?;

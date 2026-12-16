@@ -40,7 +40,7 @@ const REMOTE_SCHEMES: &[&str] = &[
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) enum ParsedScheme {
+pub enum ParsedScheme {
     S3 {
         bucket: String,
     },
@@ -65,12 +65,12 @@ pub(super) enum ParsedScheme {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ParsedLocation {
-    pub(super) scheme: ParsedScheme,
+pub struct ParsedLocation {
+    pub scheme: ParsedScheme,
     /// Relative key passed to the OpenDAL operator (no leading `/`, percent-decoded).
-    pub(super) rel_key: String,
+    pub rel_key: String,
     /// Canonical URI prefix used for reconstructing full URIs from `list()`.
-    pub(super) base_uri: String,
+    pub base_uri: String,
 }
 
 /// Returns true when `location` uses a remote cloud/HTTP object-storage URI scheme.
@@ -145,8 +145,8 @@ pub fn local_path_from_location(location: &str) -> exn::Result<PathBuf, IoError>
     Ok(PathBuf::from(location))
 }
 
-#[cfg(any(windows, test))]
-fn strip_windows_file_uri_leading_slash(decoded: String) -> String {
+#[cfg(any(windows, feature = "test-utils"))]
+pub fn strip_windows_file_uri_leading_slash(decoded: String) -> String {
     let bytes = decoded.as_bytes();
     if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
         if bytes.len() == 3 {
@@ -159,7 +159,7 @@ fn strip_windows_file_uri_leading_slash(decoded: String) -> String {
     decoded
 }
 
-fn split_fs_root_and_rel(raw: &str, key: &str) -> exn::Result<(String, String), IoError> {
+pub fn split_fs_root_and_rel(raw: &str, key: &str) -> exn::Result<(String, String), IoError> {
     // Handle Windows verbatim / device namespaces explicitly.
     if let Some(rest) = raw.strip_prefix(r"\\?\") {
         if let Some(unc) = strip_scheme_ci(rest, r"UNC\") {
@@ -280,7 +280,7 @@ fn decode_cloud_rel_key(raw_rel: &str, full_uri: &str) -> exn::Result<String, Io
     Ok(out)
 }
 
-pub(super) fn parse_location(key: &str) -> exn::Result<ParsedLocation, IoError> {
+pub fn parse_location(key: &str) -> exn::Result<ParsedLocation, IoError> {
     if key.is_empty() {
         exn::bail!(IoError::invalid_sql("Object storage key must not be empty"));
     }
@@ -591,83 +591,4 @@ pub(crate) fn percent_encode_uri_path(raw: &str) -> String {
         }
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::split_fs_root_and_rel;
-    use super::strip_windows_file_uri_leading_slash;
-
-    #[test]
-    fn windows_file_uri_leading_slash_strips_drive_prefix_only() {
-        assert_eq!(
-            strip_windows_file_uri_leading_slash("/C:/Users/test/events".to_owned()),
-            "C:/Users/test/events"
-        );
-        assert_eq!(
-            strip_windows_file_uri_leading_slash("/d:".to_owned()),
-            "d:/"
-        );
-        assert_eq!(
-            strip_windows_file_uri_leading_slash("/tmp/events".to_owned()),
-            "/tmp/events"
-        );
-    }
-
-    #[test]
-    fn split_fs_root_and_rel_handles_unix_windows_drive_verbatim_and_unc() {
-        assert_eq!(
-            split_fs_root_and_rel("/tmp/shuffle/seg-0.bin", "/tmp/shuffle/seg-0.bin").unwrap(),
-            ("/".to_owned(), "tmp/shuffle/seg-0.bin".to_owned())
-        );
-        assert_eq!(
-            split_fs_root_and_rel(
-                r"C:\Users\RUNNER~1\AppData\Local\Temp\seg-0.bin",
-                r"C:\Users\RUNNER~1\AppData\Local\Temp\seg-0.bin"
-            )
-            .unwrap(),
-            (
-                "C:/".to_owned(),
-                "Users/RUNNER~1/AppData/Local/Temp/seg-0.bin".to_owned()
-            )
-        );
-        assert_eq!(
-            split_fs_root_and_rel(
-                "d:/work/table/part-0.parquet",
-                "d:/work/table/part-0.parquet"
-            )
-            .unwrap(),
-            ("D:/".to_owned(), "work/table/part-0.parquet".to_owned())
-        );
-        assert_eq!(
-            split_fs_root_and_rel(
-                r"\\?\c:\work\table\part-0.parquet",
-                r"\\?\c:\work\table\part-0.parquet"
-            )
-            .unwrap(),
-            ("C:/".to_owned(), "work/table/part-0.parquet".to_owned())
-        );
-        assert_eq!(
-            split_fs_root_and_rel(
-                r"\\server\share\dir\file.parquet",
-                r"\\server\share\dir\file.parquet"
-            )
-            .unwrap(),
-            (r"\\server\share\".to_owned(), "dir/file.parquet".to_owned())
-        );
-        assert_eq!(
-            split_fs_root_and_rel(
-                r"\\?\UNC\server\share\dir\file.parquet",
-                r"\\?\UNC\server\share\dir\file.parquet"
-            )
-            .unwrap(),
-            (r"\\server\share\".to_owned(), "dir/file.parquet".to_owned())
-        );
-        assert!(split_fs_root_and_rel(r"\\server", r"\\server").is_err());
-        assert!(split_fs_root_and_rel(r"\\?\Volume{1234}\a", r"\\?\Volume{1234}\a").is_err());
-        assert!(split_fs_root_and_rel(r"\\.\PhysicalDrive0", r"\\.\PhysicalDrive0").is_err());
-        assert!(split_fs_root_and_rel(r"C:\D:\escape", r"C:\D:\escape").is_err());
-        assert!(split_fs_root_and_rel("C:", "C:").is_err());
-        assert!(split_fs_root_and_rel("C:relative", "C:relative").is_err());
-    }
 }

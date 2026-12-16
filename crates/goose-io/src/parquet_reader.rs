@@ -12,15 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod bloom;
+pub(crate) mod bloom;
 pub(crate) mod cursor;
 mod local_snapshot;
-mod metadata;
+pub(crate) mod metadata;
 pub(crate) mod morsel;
 pub(crate) mod page_index;
 mod planning;
-#[cfg(test)]
-mod tests;
 
 use std::any::Any;
 use std::borrow::Cow;
@@ -100,8 +98,8 @@ pub struct CachedParquetFile {
     pub reader: Option<Arc<SerializedFileReader<PreadFile>>>,
     pub metadata: Arc<ParquetMetaData>,
     pub footer_bytes: Option<bytes::Bytes>,
-    tail_bytes: Option<bytes::Bytes>,
-    index_cache: Arc<PageIndexCache>,
+    pub(crate) tail_bytes: Option<bytes::Bytes>,
+    pub(crate) index_cache: Arc<PageIndexCache>,
     arrow_cache: Option<Arc<crate::parquet_variant::ArrowScanCache>>,
     pub(crate) stats_types: Arc<[DataType]>,
     pub(crate) col_rg_stats: Arc<[OnceLock<Vec<Option<ColumnStats>>>]>,
@@ -273,7 +271,7 @@ impl CachedParquetFile {
         Ok(())
     }
 
-    fn plan_pages(
+    pub(crate) fn plan_pages(
         &self,
         rg_idx: usize,
         projection: &[usize],
@@ -356,15 +354,28 @@ impl CachedParquetFile {
 /// count, and each worker reads just the footers of the files it plans.
 const MAX_STAGE_INLINE_FOOTER_BYTES: usize = 8 << 20;
 
-struct LazyParquetFile {
-    path: PathBuf,
-    key: String,
-    /// Object length recorded at planning time, so a deferred footer read needs no size probe.
-    known_size: Option<u64>,
-    /// Footer row count recorded at planning time; bounds rows before the footer loads.
-    known_rows: Option<u64>,
-    loaded: OnceLock<CachedParquetFile>,
+pub(crate) mod test_internal {
+    use super::*;
+
+    pub struct LazyParquetFile {
+        pub path: PathBuf,
+        pub key: String,
+        /// Object length recorded at planning time, so a deferred footer read needs no size probe.
+        pub known_size: Option<u64>,
+        /// Footer row count recorded at planning time; bounds rows before the footer loads.
+        pub known_rows: Option<u64>,
+        pub loaded: OnceLock<CachedParquetFile>,
+    }
+
+    #[derive(Clone, Default)]
+    pub struct ColumnEstimates {
+        pub(super) ndv: OnceLock<Option<DistinctCounts>>,
+        pub(super) frequencies: OnceLock<Option<Arc<[FrequencyBand]>>>,
+        pub(super) bounds: OnceLock<Option<goose_ir::ColumnStatistics>>,
+    }
 }
+pub(crate) use test_internal::ColumnEstimates;
+pub(crate) use test_internal::LazyParquetFile;
 
 #[derive(Debug)]
 struct PlannedParquetMorsel {
@@ -483,13 +494,6 @@ impl crate::table_source::CustomMorsel for PlannedParquetMorsel {
     }
 }
 
-#[derive(Clone, Default)]
-struct ColumnEstimates {
-    ndv: OnceLock<Option<DistinctCounts>>,
-    frequencies: OnceLock<Option<Arc<[FrequencyBand]>>>,
-    bounds: OnceLock<Option<goose_ir::ColumnStatistics>>,
-}
-
 #[derive(Clone, Copy)]
 struct DistinctCounts {
     including_null: Estimate<u64>,
@@ -512,13 +516,13 @@ pub struct ParquetTableSource {
     schema: Schema,
     visible_schema: Option<Schema>,
     hive: HivePartitionSpec,
-    files: Vec<CachedParquetFile>,
-    lazy_files: Vec<LazyParquetFile>,
-    total_rows: Estimate<u64>,
+    pub(crate) files: Vec<CachedParquetFile>,
+    pub(crate) lazy_files: Vec<LazyParquetFile>,
+    pub(crate) total_rows: Estimate<u64>,
     total_bytes: u64,
     column_estimates: Vec<ColumnEstimates>,
-    object_store: Option<Arc<dyn ObjectStore>>,
-    object_store_opts: ObjectStoreScanOptions,
+    pub(crate) object_store: Option<Arc<dyn ObjectStore>>,
+    pub(crate) object_store_opts: ObjectStoreScanOptions,
     storage_credentials: crate::credentials::StorageCredentials,
     pre_pruned_files: usize,
     /// First position of each file key across `files` then `lazy_files`, built on first lookup.
@@ -754,7 +758,7 @@ impl ParquetTableSource {
         )
     }
 
-    fn open_expanded(
+    pub(crate) fn open_expanded(
         name: impl Into<String>,
         expanded: &[ExpandedFile],
         listed_sizes: &HashMap<String, u64>,
@@ -1805,7 +1809,35 @@ impl MorselBatchCursor for FilteredCursor {
     }
 }
 
-fn open_scan_cursor(
+#[cfg(feature = "test-utils")]
+pub(crate) fn synthetic_parquet_table_source(cached: CachedParquetFile) -> ParquetTableSource {
+    let schema = cached.file_schema.clone();
+    let total = cached.total_rows;
+    ParquetTableSource {
+        name: "synthetic".to_string(),
+        paths: vec![],
+        keys: vec!["synthetic.parquet".to_string()],
+        column_estimates: vec![ColumnEstimates::default(); schema.len()],
+        physical_schema: schema.clone(),
+        schema,
+        visible_schema: None,
+        hive: HivePartitionSpec::default(),
+        files: vec![cached],
+        lazy_files: vec![],
+        total_rows: Estimate::Exact {
+            value: total,
+            source: Provenance::ParquetFooter,
+        },
+        total_bytes: 0,
+        object_store: None,
+        object_store_opts: Default::default(),
+        storage_credentials: Default::default(),
+        pre_pruned_files: 0,
+        file_slots: Default::default(),
+    }
+}
+
+pub(crate) fn open_scan_cursor(
     morsel: &IoMorsel,
     prefetched: Option<HashMap<usize, ColumnChunkSlice>>,
     ring: Option<Arc<parking_lot::Mutex<crate::uring::PooledUring>>>,
@@ -1831,7 +1863,7 @@ fn open_scan_cursor(
 }
 
 impl ParquetTableSource {
-    fn partition_tests(
+    pub(crate) fn partition_tests(
         &self,
         filters: &[Expr],
         runtime: &[RuntimeFilter],
@@ -3041,8 +3073,3 @@ pub(super) fn requested_columns(
     indices.dedup();
     indices
 }
-
-#[cfg(test)]
-mod endpoint_tests;
-#[cfg(test)]
-mod worker_file_tests;

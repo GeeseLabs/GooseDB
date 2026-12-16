@@ -83,7 +83,7 @@ pub trait SpillSpaceReclaimer: Send + Sync {
 }
 
 /// Deterministic I/O fault injection hooks compiled only under tests or `test-utils`.
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(feature = "test-utils")]
 #[doc(hidden)]
 pub trait SpillFaultHook: Send + Sync {
     /// Called before writing `len` bytes at `offset` in `path`.
@@ -621,7 +621,7 @@ pub struct SpillGovernor {
     policy: SpillCapacityPolicy,
     probe: Arc<dyn SpillVolumeProbe>,
     state: Mutex<GovernorState>,
-    #[cfg(any(test, feature = "test-utils"))]
+    #[cfg(feature = "test-utils")]
     fault_hook: Mutex<Option<Arc<dyn SpillFaultHook>>>,
 }
 
@@ -642,7 +642,7 @@ impl SpillGovernor {
                 reclaimers: Vec::new(),
                 queries: Vec::new(),
             }),
-            #[cfg(any(test, feature = "test-utils"))]
+            #[cfg(feature = "test-utils")]
             fault_hook: Mutex::new(None),
         }
     }
@@ -769,13 +769,13 @@ impl SpillGovernor {
         }
     }
 
-    #[cfg(any(test, feature = "test-utils"))]
+    #[cfg(feature = "test-utils")]
     #[doc(hidden)]
     pub fn set_fault_hook(&self, hook: Option<Arc<dyn SpillFaultHook>>) {
         *self.fault_hook.lock() = hook;
     }
 
-    #[cfg(any(test, feature = "test-utils"))]
+    #[cfg(feature = "test-utils")]
     pub(crate) fn fault_hook(&self) -> Option<Arc<dyn SpillFaultHook>> {
         self.fault_hook.lock().clone()
     }
@@ -1281,7 +1281,7 @@ impl SpillGovernor {
     }
 
     pub(crate) fn unlink_path(&self, path: &Path) -> std::io::Result<()> {
-        #[cfg(any(test, feature = "test-utils"))]
+        #[cfg(feature = "test-utils")]
         if let Some(hook) = self.fault_hook() {
             hook.before_unlink(path)?;
         }

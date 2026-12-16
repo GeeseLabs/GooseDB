@@ -26,15 +26,13 @@
 mod batch;
 mod commit;
 mod create;
-mod prepare;
-mod publish;
+pub(crate) mod prepare;
+pub(crate) mod publish;
 mod remote;
-mod schema;
-mod snapshot;
+pub(crate) mod schema;
+pub(crate) mod snapshot;
 pub(crate) use snapshot::validate_staged_partition_map;
-mod stats;
-#[cfg(test)]
-mod tests;
+pub(crate) mod stats;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -50,8 +48,6 @@ pub(crate) use self::publish::load_existing_metadata_version;
 pub(crate) use self::publish::move_file;
 pub(crate) use self::publish::write_metadata_and_hint;
 pub(crate) use self::publish::write_remote_metadata_and_hint;
-#[cfg(test)]
-pub(crate) use self::schema::iceberg_schema_for_write;
 pub use self::schema::resolve_existing_iceberg_write_format;
 pub(crate) use self::schema::resolve_iceberg_write_layout_location;
 pub(crate) use self::snapshot::compute_partition_summaries;
@@ -78,7 +74,7 @@ pub(super) fn allocate_snapshot_id(
 
 const MAX_SNAPSHOT_ID_DRAWS: usize = 64;
 
-fn allocate_snapshot_id_with(
+pub(crate) fn allocate_snapshot_id_with(
     metadata: Option<&IcebergTableMetadata>,
     mut retry_id: Option<i64>,
     mut draw: impl FnMut() -> exn::Result<i64, IoError>,

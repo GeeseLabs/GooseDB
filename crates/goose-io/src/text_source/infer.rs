@@ -478,7 +478,7 @@ fn temporal_or_decimal(raw: &str, dt: &DataType) -> Option<u128> {
 /// unused values. Wider magnitudes, exponents, null markers and calendar edge cases
 /// continue through the same conversion used for projected fields.
 #[inline]
-pub(super) fn csv_value_fits(raw: &[u8], dt: &DataType) -> bool {
+pub fn csv_value_fits(raw: &[u8], dt: &DataType) -> bool {
     let digits = raw.strip_prefix(b"-").unwrap_or(raw);
     let width = match dt {
         DataType::Int8 | DataType::UInt8 => 2,
@@ -512,7 +512,7 @@ pub(super) fn csv_value_fits(raw: &[u8], dt: &DataType) -> bool {
 }
 
 /// Passing no binary scratch validates a skipped field without materializing its bytes.
-pub(super) fn csv_word(
+pub fn csv_word(
     raw: &str,
     dt: &DataType,
     options: &TextScanOptions,
@@ -538,7 +538,7 @@ pub(super) fn csv_word(
 #[derive(serde::Deserialize)]
 pub(super) struct JsonText<'a>(#[serde(borrow)] pub(super) Cow<'a, str>);
 
-pub(super) fn json_word(
+pub fn json_word(
     raw: &str,
     dt: &DataType,
     binary: Option<&mut Vec<u8>>,
@@ -569,7 +569,7 @@ pub(super) fn json_word(
     })
 }
 
-fn parse_iso_timestamp_micros(raw: &str) -> Option<i64> {
+pub fn parse_iso_timestamp_micros(raw: &str) -> Option<i64> {
     let s = raw.trim();
     if s.len() < 19 || (!s.contains('T') && !s.contains(' ')) {
         return None;
@@ -601,18 +601,4 @@ fn parse_iso_timestamp_micros(raw: &str) -> Option<i64> {
         + i128::from(time.second());
     let seconds = i128::from(days) * 86_400 + secs_of_day;
     i64::try_from(seconds * 1_000_000 + i128::from(time.subsec_nanosecond() / 1000)).ok()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn timestamp_text_round_trips_at_microsecond_limits() {
-        for micros in [i64::MIN, -1, 0, 120_000, i64::MAX] {
-            let text = goose_ir::format_timestamp_micros(micros);
-            assert_eq!(parse_iso_timestamp_micros(&text), Some(micros));
-        }
-        assert_eq!(parse_iso_timestamp_micros("+294247-02-30 04:00:54"), None);
-    }
 }

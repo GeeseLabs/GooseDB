@@ -33,11 +33,11 @@ use reqsign_core::Error;
 use reqsign_core::ProvideCredential;
 use reqsign_core::Signer;
 
-use super::host::Target;
+pub use super::host::Target;
 use super::host::context;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Source {
+pub enum Source {
     Env,
     WebIdentity,
     Profile,
@@ -47,7 +47,7 @@ pub(crate) enum Source {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct Role {
+pub struct Role {
     pub arn: String,
     pub external_id: Option<String>,
     pub session_name: Option<String>,
@@ -157,7 +157,7 @@ async fn profile_chain(
 }
 
 #[derive(Clone)]
-pub(crate) struct Chain {
+pub struct Chain {
     pub sources: Vec<Source>,
     pub profile: Option<String>,
     pub region: String,
@@ -247,23 +247,23 @@ impl Chain {
 }
 
 #[derive(Clone)]
-pub(crate) struct Lease {
+pub struct Lease {
     pub value: Credential,
     pub generation: u64,
 }
 
 #[derive(Default)]
-struct State {
+pub struct State {
     active: Option<Lease>,
     next_refresh: i64,
     generation: u64,
 }
 
-pub(crate) struct Contexts {
-    pub(super) sts: Context,
-    pub(super) container: Context,
-    pub(super) imds: Context,
-    pub(super) aliyun_ecs: Context,
+pub struct Contexts {
+    pub sts: Context,
+    pub container: Context,
+    pub imds: Context,
+    pub aliyun_ecs: Context,
 }
 
 impl Contexts {
@@ -280,12 +280,12 @@ impl Contexts {
     }
 }
 
-pub(crate) struct Resolver {
+pub struct Resolver {
     pub config: Chain,
-    ctx: Contexts,
+    pub ctx: Contexts,
     now: Box<dyn Fn() -> i64 + Send + Sync>,
     cached: parking_lot::RwLock<Option<(Lease, i64)>>,
-    state: asyncband::mutex::Mutex<State>,
+    pub state: asyncband::mutex::Mutex<State>,
 }
 
 impl Resolver {
@@ -299,8 +299,8 @@ impl Resolver {
         }
     }
 
-    #[cfg(any(test, feature = "credential-test-fixtures"))]
-    pub(super) fn with_clock(mut self, now: impl Fn() -> i64 + Send + Sync + 'static) -> Self {
+    #[cfg(feature = "credential-test-fixtures")]
+    pub fn with_clock(mut self, now: impl Fn() -> i64 + Send + Sync + 'static) -> Self {
         self.now = Box::new(now);
         self
     }
@@ -321,10 +321,7 @@ impl Resolver {
         self.get_with_clock(&self.now).await
     }
 
-    pub(super) async fn get_with_clock(
-        &self,
-        now_ms: impl Fn() -> i64,
-    ) -> reqsign_core::Result<Lease> {
+    pub async fn get_with_clock(&self, now_ms: impl Fn() -> i64) -> reqsign_core::Result<Lease> {
         if let Some(lease) = self.try_get_cached_with_clock(&now_ms) {
             return Ok(lease);
         }
@@ -375,14 +372,14 @@ impl Resolver {
     }
 }
 
-pub(crate) fn expiry(c: &Credential) -> i64 {
+pub fn expiry(c: &Credential) -> i64 {
     c.expires_in.map_or(i64::MAX, |t| {
         t.as_second().saturating_mul(1000) + i64::from(t.subsec_nanosecond()) / 1_000_000
     })
 }
 
 impl Source {
-    pub(crate) fn parse(name: &str) -> Option<Self> {
+    pub fn parse(name: &str) -> Option<Self> {
         match name {
             "aliyun_ecs" => Some(Self::AliyunEcs),
             "env" => Some(Self::Env),
@@ -394,6 +391,3 @@ impl Source {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

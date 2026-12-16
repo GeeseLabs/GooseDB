@@ -107,7 +107,7 @@ struct NicSchedule {
 }
 
 /// Serializes NIC transfer reservations against one monotonic virtual clock.
-pub(super) struct AsyncTokenBucket {
+pub struct AsyncTokenBucket {
     bytes_per_sec: f64,
     state: Mutex<NicSchedule>,
 }
@@ -147,7 +147,7 @@ impl Drop for NicReservation<'_> {
 }
 
 impl AsyncTokenBucket {
-    pub(super) fn new(total_bandwidth_mb_s: f64) -> Self {
+    pub fn new(total_bandwidth_mb_s: f64) -> Self {
         Self {
             bytes_per_sec: total_bandwidth_mb_s.max(0.0) * BYTES_PER_MB,
             state: Mutex::new(NicSchedule {
@@ -157,7 +157,7 @@ impl AsyncTokenBucket {
         }
     }
 
-    pub(super) async fn transfer(&self, bytes: usize) -> exn::Result<(), IoError> {
+    pub async fn transfer(&self, bytes: usize) -> exn::Result<(), IoError> {
         if self.bytes_per_sec <= 0.0 || bytes == 0 {
             return Ok(());
         }

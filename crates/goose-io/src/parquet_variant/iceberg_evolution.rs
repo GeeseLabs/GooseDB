@@ -20,8 +20,8 @@ use arrow_schema::DataType;
 use arrow_schema::Field;
 use arrow_schema::Schema as ArrowSchema;
 use goose_ir::VariantValue;
-pub(super) use goose_parquet::variant::Child;
-pub(super) use goose_parquet::variant::Layout;
+pub use goose_parquet::variant::Child;
+pub use goose_parquet::variant::Layout;
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use serde_json::Value;
 

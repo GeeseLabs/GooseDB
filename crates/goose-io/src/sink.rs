@@ -13,14 +13,12 @@
 // limitations under the License.
 
 mod hive;
-mod lock;
+pub(crate) mod lock;
 pub use lock::commit_custom_local_directory;
 pub use lock::commit_custom_single_file;
 mod dataset;
 pub use dataset::validate_sample_target;
 mod parquet;
-#[cfg(test)]
-mod tests;
 mod text;
 
 use std::collections::BTreeMap;
@@ -352,7 +350,7 @@ impl SinkConfig {
         }
     }
 
-    fn goose_write_options(&self) -> GooseWriteOptions {
+    pub(crate) fn goose_write_options(&self) -> GooseWriteOptions {
         self.goose_options.clone().unwrap_or_else(|| {
             let options = goose_ir::SinkOptions {
                 // Native writers use their own default stripe and column chunk sizes.
@@ -1021,42 +1019,62 @@ struct ActivePartWriter {
     partition_values: Vec<(String, Option<String>)>,
 }
 
-/// Bytes a `.goose` part's destination keeps in memory until the part is closed.
-trait RetainedOutput {
-    fn retained_bytes(&self) -> usize;
-}
-
-impl RetainedOutput for File {
-    fn retained_bytes(&self) -> usize {
-        0
-    }
-}
-
-impl RetainedOutput for Cursor<Vec<u8>> {
-    fn retained_bytes(&self) -> usize {
-        self.get_ref().capacity()
-    }
-}
-
 /// Copies of a stripe's rows alive while it is encoded: the buffered input slices, the
 /// concatenated stripe, and its encoded pages.
-const GOOSE_STRIPE_ENCODE_COPIES: usize = 3;
+pub(crate) const GOOSE_STRIPE_ENCODE_COPIES: usize = 3;
 
-/// Query-pool charge for one `.goose` part: its schema and column summaries, one catalog entry
-/// per flushed stripe, the rows buffered for the next stripe with the copies made while encoding
-/// them, and the encoded bytes of a part staged in memory for upload.
-struct GooseMemory {
-    resize: SinkMemoryReservation,
-    fixed: usize,
-    stripe_footer: usize,
-    target_work: usize,
-    held: usize,
-    /// Encoding grew the in-memory output past what the pool could still grant.
-    over_budget: bool,
+pub(crate) mod test_internal {
+    use super::*;
+
+    /// Bytes a `.goose` part's destination keeps in memory until the part is closed.
+    pub trait RetainedOutput {
+        fn retained_bytes(&self) -> usize;
+    }
+
+    impl RetainedOutput for File {
+        fn retained_bytes(&self) -> usize {
+            0
+        }
+    }
+
+    impl RetainedOutput for Cursor<Vec<u8>> {
+        fn retained_bytes(&self) -> usize {
+            self.get_ref().capacity()
+        }
+    }
+
+    /// Query-pool charge for one `.goose` part: its schema and column summaries, one catalog entry
+    /// per flushed stripe, the rows buffered for the next stripe with the copies made while
+    /// encoding them, and the encoded bytes of a part staged in memory for upload.
+    pub struct GooseMemory {
+        pub(super) resize: SinkMemoryReservation,
+        pub fixed: usize,
+        pub(super) stripe_footer: usize,
+        pub(super) target_work: usize,
+        pub(super) held: usize,
+        /// Encoding grew the in-memory output past what the pool could still grant.
+        pub(super) over_budget: bool,
+    }
+
+    /// What determines the Iceberg write layout the drivers of one sink run resolve.
+    #[derive(PartialEq, Eq)]
+    pub struct IcebergLayoutKey {
+        pub run_id: String,
+        pub target: String,
+        pub write_mode: SinkWriteMode,
+        pub requested: Option<IcebergDataFormat>,
+        pub base_spec_id: Option<i32>,
+        pub base_table_uuid: Option<Box<str>>,
+        pub temporal_columns: BTreeMap<String, IcebergTemporalType>,
+        pub schema: Schema,
+    }
 }
+pub(crate) use test_internal::GooseMemory;
+pub(crate) use test_internal::IcebergLayoutKey;
+pub(crate) use test_internal::RetainedOutput;
 
 impl GooseMemory {
-    fn new(make: &SinkMemoryReservations, schema: &Schema) -> exn::Result<Self, IoError> {
+    pub fn new(make: &SinkMemoryReservations, schema: &Schema) -> exn::Result<Self, IoError> {
         let mut resize = (make.create)();
         // Schema, column summaries with their distinct-count sketches, and footer workspace.
         let fixed = schema.fields.iter().fold(2 * 1024usize, |sum, f| {
@@ -1075,18 +1093,18 @@ impl GooseMemory {
     }
 
     /// Catalog entries and in-memory output, which grow with every flushed stripe.
-    fn encoded<W: RetainedOutput>(&self, fragment: &GooseFragment<W>) -> usize {
+    pub fn encoded<W: RetainedOutput>(&self, fragment: &GooseFragment<W>) -> usize {
         fragment
             .stripe_count()
             .saturating_mul(self.stripe_footer)
             .saturating_add(fragment.output().retained_bytes())
     }
 
-    fn retained<W: RetainedOutput>(&self, fragment: &GooseFragment<W>) -> usize {
+    pub fn retained<W: RetainedOutput>(&self, fragment: &GooseFragment<W>) -> usize {
         self.fixed.saturating_add(self.encoded(fragment))
     }
 
-    fn charge(&mut self, bytes: usize) -> exn::Result<(), IoError> {
+    pub fn charge(&mut self, bytes: usize) -> exn::Result<(), IoError> {
         (self.resize)(bytes)?;
         self.held = bytes;
         Ok(())
@@ -1110,7 +1128,7 @@ impl GooseMemory {
     /// part, then stops early so the caller rolls the part when `allow_roll`, and finally
     /// narrows the rows written at once before failing with the pool's error. With
     /// `allow_roll` it also stops once `should_roll` holds.
-    fn write<W: Seek + Write + RetainedOutput>(
+    pub fn write<W: Seek + Write + RetainedOutput>(
         &mut self,
         fragment: &mut GooseFragment<W>,
         batch: &RowVector,
@@ -1193,7 +1211,7 @@ impl GooseMemory {
         Ok(offset)
     }
 
-    fn flush<W: Seek + Write + RetainedOutput>(
+    pub fn flush<W: Seek + Write + RetainedOutput>(
         &mut self,
         fragment: &mut GooseFragment<W>,
         allow_roll: bool,
@@ -1205,7 +1223,7 @@ impl GooseMemory {
 
     /// Close a directory shard before its catalog and in-memory output exceed the soft
     /// working target, or once they outgrow the pool.
-    fn should_roll<W: RetainedOutput>(&self, fragment: &GooseFragment<W>) -> bool {
+    pub fn should_roll<W: RetainedOutput>(&self, fragment: &GooseFragment<W>) -> bool {
         self.over_budget
             || self.encoded(fragment) > self.target_work.max(self.stripe_footer.saturating_mul(4))
     }
@@ -1245,19 +1263,6 @@ pub struct DriverSinkWriter {
 /// Most Iceberg write layouts a process keeps for the drivers of running sinks.
 const SHARED_ICEBERG_WRITE_LAYOUTS: usize = 64;
 
-/// What determines the Iceberg write layout the drivers of one sink run resolve.
-#[derive(PartialEq, Eq)]
-struct IcebergLayoutKey {
-    run_id: String,
-    target: String,
-    write_mode: SinkWriteMode,
-    requested: Option<IcebergDataFormat>,
-    base_spec_id: Option<i32>,
-    base_table_uuid: Option<Box<str>>,
-    temporal_columns: BTreeMap<String, IcebergTemporalType>,
-    schema: Schema,
-}
-
 type IcebergWriteLayout = (Arc<IcebergSchema>, IcebergDataFormat);
 type IcebergLayoutSlot = Arc<parking_lot::Mutex<Option<IcebergWriteLayout>>>;
 
@@ -1270,7 +1275,7 @@ static ICEBERG_WRITE_LAYOUTS: parking_lot::Mutex<
 /// Resolves the layout for `key` once per sink run. Concurrent drivers of the run wait for the
 /// first resolution, and a failed one is retried by the next driver. A writer without a
 /// shared run ID resolves its own layout.
-fn shared_iceberg_write_layout(
+pub(crate) fn shared_iceberg_write_layout(
     key: Option<IcebergLayoutKey>,
     resolve: impl FnOnce() -> exn::Result<IcebergWriteLayout, IoError>,
 ) -> exn::Result<IcebergWriteLayout, IoError> {
@@ -2446,321 +2451,4 @@ fn commit_iceberg(
         format_version: Some(commit_res.format_version),
         encode_reports,
     })
-}
-
-#[cfg(test)]
-mod goose_memory_tests {
-    use std::sync::atomic::AtomicUsize;
-
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
-    use goose_vector::Vector;
-
-    use super::*;
-
-    /// One reservation of a test pool; dropping it returns its bytes.
-    struct Charge {
-        used: Arc<AtomicUsize>,
-        bytes: usize,
-        limit: usize,
-    }
-
-    impl Charge {
-        fn resize(&mut self, bytes: usize) -> exn::Result<(), IoError> {
-            let others = self.used.load(Ordering::Acquire) - self.bytes;
-            if others.saturating_add(bytes) > self.limit {
-                exn::bail!(IoError::new(
-                    ErrorCode::MemoryLimitExceeded,
-                    "test pool exhausted"
-                ));
-            }
-            self.used.store(others + bytes, Ordering::Release);
-            self.bytes = bytes;
-            Ok(())
-        }
-    }
-
-    impl Drop for Charge {
-        fn drop(&mut self) {
-            self.used.fetch_sub(self.bytes, Ordering::AcqRel);
-        }
-    }
-
-    /// A pool of `limit` bytes and the bytes its reservations currently hold.
-    fn pool(limit: usize, target_work_bytes: usize) -> (SinkMemoryReservations, Arc<AtomicUsize>) {
-        let used = Arc::new(AtomicUsize::new(0));
-        let shared = Arc::clone(&used);
-        let create = Arc::new(move || -> SinkMemoryReservation {
-            let mut charge = Charge {
-                used: Arc::clone(&shared),
-                bytes: 0,
-                limit,
-            };
-            Box::new(move |bytes| charge.resize(bytes))
-        });
-        let reservations = SinkMemoryReservations {
-            create,
-            target_work_bytes,
-        };
-        (reservations, used)
-    }
-
-    fn schema() -> Schema {
-        Schema::new(vec![
-            Field::new("p", DataType::Int64, false),
-            Field::new("v", DataType::Int64, false),
-        ])
-    }
-
-    /// 8,192 rows of partition `p` whose values do not compress.
-    fn rows(p: i64, seed: u64) -> RowVector {
-        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
-        let values: Vec<i64> = (0..8_192)
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                state as i64
-            })
-            .collect();
-        let columns = vec![
-            Vector::new_constant(ScalarValue::Int64(p), values.len()),
-            Vector::from_scalars(
-                &DataType::Int64,
-                &values
-                    .into_iter()
-                    .map(ScalarValue::Int64)
-                    .collect::<Vec<_>>(),
-            )
-            .unwrap(),
-        ];
-        RowVector::new(Arc::new(schema()), columns).unwrap()
-    }
-
-    fn in_memory_part(schema: &Schema) -> GooseFragment<Cursor<Vec<u8>>> {
-        GooseFragment::new(
-            Cursor::new(Vec::new()),
-            schema,
-            &GooseWriteOptions::default(),
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn goose_bytes_part_charges_buffered_stripe_and_output_then_releases() {
-        let schema = schema();
-        let (make, used) = pool(usize::MAX / 2, 64 << 20);
-        let mut part = in_memory_part(&schema);
-        let mut memory = GooseMemory::new(&make, &schema).unwrap();
-        assert_eq!(used.load(Ordering::Acquire), memory.fixed);
-
-        let batch = rows(1, 1);
-        let written = memory
-            .write(&mut part, &batch, true, &mut || Ok(false))
-            .unwrap();
-        assert_eq!(written, batch.num_rows);
-        // The buffered stripe is charged with the copies made while encoding it.
-        assert_eq!(part.pending_bytes(), 8_192 * 16);
-        assert_eq!(
-            used.load(Ordering::Acquire),
-            memory.retained(&part) + 8_192 * 16 * GOOSE_STRIPE_ENCODE_COPIES
-        );
-
-        memory.flush(&mut part, true).unwrap();
-        let output = part.output().retained_bytes();
-        assert!(output >= 8_192 * 8);
-        assert_eq!(used.load(Ordering::Acquire), memory.retained(&part));
-        assert!(memory.retained(&part) >= output);
-
-        drop(memory);
-        assert_eq!(used.load(Ordering::Acquire), 0);
-        let (_, rows_written, _) = part.finish().unwrap();
-        assert_eq!(rows_written, 8_192);
-    }
-
-    #[test]
-    fn goose_bytes_part_rolls_or_fails_cleanly_when_the_pool_is_tight() {
-        let schema = schema();
-        let limit = 1 << 20;
-        let (make, used) = pool(limit, 64 << 20);
-        let mut part = in_memory_part(&schema);
-        let mut memory = GooseMemory::new(&make, &schema).unwrap();
-
-        // A shard writes until its encoded output fills the pool, then asks to roll.
-        let mut written = 0;
-        for seed in 1.. {
-            let batch = rows(0, seed);
-            let n = memory
-                .write(&mut part, &batch, true, &mut || Ok(false))
-                .unwrap();
-            written += n;
-            assert!(used.load(Ordering::Acquire) <= limit);
-            if n < batch.num_rows || memory.should_roll(&part) {
-                break;
-            }
-            assert!(seed < 64, "a full part never asked to roll");
-        }
-        assert!(part.stripe_count() > 0);
-
-        // A single-file target cannot roll, so it fails with the pool's error instead.
-        let error = (1..64)
-            .find_map(|seed| {
-                memory
-                    .write(&mut part, &rows(0, 100 + seed), false, &mut || Ok(false))
-                    .err()
-            })
-            .expect("the pool must run out");
-        assert_eq!(error.code, ErrorCode::MemoryLimitExceeded);
-        assert!(used.load(Ordering::Acquire) <= limit);
-        drop(memory);
-        assert_eq!(used.load(Ordering::Acquire), 0);
-        assert!(written > 0);
-    }
-
-    #[test]
-    fn partitioned_goose_sink_closes_the_largest_part_under_pool_pressure() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("table");
-        let schema = schema();
-        let mut config = SinkConfig::new(&target);
-        config.format = SinkFormat::Iceberg;
-        config.partition_by = vec!["p".into()];
-        let config = config.with_iceberg_data_format(IcebergDataFormat::Goose);
-        // Eight partitions each buffer a 128 KiB stripe charged three times: 3 MiB in all.
-        let limit = 2 << 20;
-        let (make, used) = pool(limit, 64 << 20);
-        let stage = staging_dir_for(&target, &new_run_id());
-        let mut writer =
-            DriverSinkWriter::new(config.clone(), schema.clone(), stage, 0, 0).unwrap();
-        writer.set_memory_reservations(make);
-        for round in 0..4 {
-            for p in 0..8 {
-                writer
-                    .write_batch(&rows(p, round * 8 + p as u64 + 1))
-                    .unwrap();
-                assert!(used.load(Ordering::Acquire) <= limit);
-            }
-        }
-        let outcome = writer.finish().unwrap();
-        assert_eq!(used.load(Ordering::Acquire), 0);
-        assert_eq!(outcome.rows_written, 4 * 8 * 8_192);
-        assert!(
-            outcome.staged_files.len() > 8,
-            "pressure closes parts early"
-        );
-        let summary = commit_sink(&config, &schema, vec![outcome]).unwrap();
-        assert_eq!(summary.rows_written, 4 * 8 * 8_192);
-    }
-
-    #[test]
-    fn open_part_writer_relieves_pressure_when_headroom_is_below_goose_fixed_charge() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("table");
-        let schema = schema();
-        let mut config = SinkConfig::new(&target);
-        config.format = SinkFormat::Iceberg;
-        config.partition_by = vec!["p".into()];
-        let config = config.with_iceberg_data_format(IcebergDataFormat::Goose);
-
-        let (probe_make, _) = pool(64 << 20, 64 << 20);
-        let fixed = GooseMemory::new(&probe_make, &schema).unwrap().fixed;
-        // Leave strictly less than `fixed` bytes of headroom after partition 0 buffers one batch.
-        let one_part_charge = fixed + 8_192 * 16 * GOOSE_STRIPE_ENCODE_COPIES;
-        let limit = one_part_charge + fixed / 2;
-        let (make, used) = pool(limit, 64 << 20);
-
-        let stage = staging_dir_for(&target, &new_run_id());
-        let mut writer =
-            DriverSinkWriter::new(config.clone(), schema.clone(), stage.clone(), 0, 0).unwrap();
-        writer.set_memory_reservations(make);
-
-        writer.write_batch(&rows(0, 1)).unwrap();
-        assert_eq!(used.load(Ordering::Acquire), one_part_charge);
-        assert!(limit - used.load(Ordering::Acquire) < fixed);
-
-        // Opening partition 1 must close partition 0 first rather than failing or leaking a file.
-        writer.write_batch(&rows(1, 2)).unwrap();
-        assert!(used.load(Ordering::Acquire) <= limit);
-
-        let outcome = writer.finish().unwrap();
-        assert_eq!(used.load(Ordering::Acquire), 0);
-        assert_eq!(outcome.rows_written, 2 * 8_192);
-        assert_eq!(outcome.staged_files.len(), 2);
-        for staged in &outcome.staged_files {
-            assert!(
-                staged.bytes_written > 0,
-                "no empty local part file should be created"
-            );
-        }
-
-        let summary = commit_sink(&config, &schema, vec![outcome]).unwrap();
-        assert_eq!(summary.rows_written, 2 * 8_192);
-    }
-}
-
-#[cfg(test)]
-mod iceberg_layout_tests {
-    use std::sync::Barrier;
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::atomic::Ordering;
-
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::Schema;
-
-    use super::IcebergLayoutKey;
-    use super::shared_iceberg_write_layout;
-    use crate::error::IoError;
-    use crate::iceberg::metadata::IcebergDataFormat;
-    use crate::new_run_id;
-    use crate::sink::SinkWriteMode;
-
-    fn key(run_id: &str) -> Option<IcebergLayoutKey> {
-        Some(IcebergLayoutKey {
-            run_id: run_id.to_owned(),
-            target: "s3://fixture/table".to_owned(),
-            write_mode: SinkWriteMode::Append,
-            requested: None,
-            temporal_columns: Default::default(),
-            base_spec_id: None,
-            base_table_uuid: None,
-            schema: Schema::new(vec![Field::new("id", DataType::Int64, false)]),
-        })
-    }
-
-    #[test]
-    fn drivers_of_one_run_resolve_the_iceberg_layout_once() {
-        const DRIVERS: usize = 16;
-        let run_id = new_run_id();
-        let resolutions = AtomicUsize::new(0);
-        let start = Barrier::new(DRIVERS);
-        let resolve = || {
-            resolutions.fetch_add(1, Ordering::Relaxed);
-            let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
-            let ice = crate::iceberg::writer::iceberg_schema_for_write(&schema, &[1])?;
-            Ok((std::sync::Arc::new(ice), IcebergDataFormat::Goose))
-        };
-        std::thread::scope(|scope| {
-            for _ in 0..DRIVERS {
-                scope.spawn(|| {
-                    start.wait();
-                    let layout = shared_iceberg_write_layout(key(&run_id), resolve).unwrap();
-                    assert_eq!(layout.0.fields[0].id, 1);
-                    assert_eq!(layout.1, IcebergDataFormat::Goose);
-                });
-            }
-        });
-        assert_eq!(resolutions.load(Ordering::Relaxed), 1);
-
-        // A failed resolution is retried, and a writer without a run ID resolves its own.
-        let failing = new_run_id();
-        let fail = || Err(IoError::transport("fixture metadata unavailable").into());
-        assert!(shared_iceberg_write_layout(key(&failing), fail).is_err());
-        shared_iceberg_write_layout(key(&failing), resolve).unwrap();
-        shared_iceberg_write_layout(key(&failing), resolve).unwrap();
-        shared_iceberg_write_layout(None, resolve).unwrap();
-        shared_iceberg_write_layout(key(""), resolve).unwrap();
-        assert_eq!(resolutions.load(Ordering::Relaxed), 4);
-    }
 }

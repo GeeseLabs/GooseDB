@@ -464,7 +464,7 @@ pub(super) fn validate_iceberg_write_options(
 
 impl IcebergTableMetadata {
     /// A removed spec can hold the highest ID ever assigned to a partition field.
-    pub(super) fn last_partition_id(&self) -> exn::Result<i32, IoError> {
+    pub(crate) fn last_partition_id(&self) -> exn::Result<i32, IoError> {
         let recorded = self
             .extra
             .get("last-partition-id")

@@ -127,7 +127,7 @@ thread_local! {
 }
 
 /// Keeps the publication lock held until its directory entry is removed.
-pub(crate) struct SinkTargetLock {
+pub struct SinkTargetLock {
     path: PathBuf,
     thread_bound: PhantomData<Rc<()>>,
 }
@@ -180,7 +180,7 @@ pub(super) fn lock_dataset_target(config: &SinkConfig) -> exn::Result<SinkTarget
     Ok(guard)
 }
 
-pub(crate) fn lock_sink_target(target: &Path) -> exn::Result<SinkTargetLock, IoError> {
+pub fn lock_sink_target(target: &Path) -> exn::Result<SinkTargetLock, IoError> {
     let target = crate::policy::absolute_write_path(target)?;
     reject_target_symlink(&target)?;
     let parent = target

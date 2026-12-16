@@ -78,7 +78,7 @@ pub(super) struct ResolvedDeletes {
 /// Canonical equality-delete key value supporting `Eq` + `Hash` across all Goose scalar
 /// types, with Iceberg equality-delete semantics (`Null == Null`, canonical float bit equality).
 #[derive(Debug, Clone)]
-pub(super) enum EqKeyValue<'a> {
+pub enum EqKeyValue<'a> {
     Null,
     Bool(bool),
     Int32(i32),
@@ -132,14 +132,14 @@ impl Hash for EqKeyValue<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(feature = "test-utils")]
 thread_local! {
-    pub(super) static ROW_KEY_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub static ROW_KEY_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl<'a> EqKeyValue<'a> {
     fn from_row(vector: &'a Vector, row: usize) -> Self {
-        #[cfg(test)]
+        #[cfg(feature = "test-utils")]
         ROW_KEY_READS.set(ROW_KEY_READS.get() + 1);
         if let Vector::Flat(flat) = vector {
             if flat.is_null(row) {
@@ -187,7 +187,7 @@ impl<'a> EqKeyValue<'a> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) enum CanonicalPartitionValue {
+pub enum CanonicalPartitionValue {
     None,
     Int64(i64),
     Float64(u64),
@@ -209,7 +209,7 @@ impl CanonicalPartitionValue {
 
 pub(super) type PartitionBucketKey = (i32, Vec<(String, CanonicalPartitionValue)>);
 
-pub(super) fn partition_bucket_key(
+pub fn partition_bucket_key(
     spec_id: i32,
     partition: &HashMap<String, Option<ScalarValue>>,
 ) -> PartitionBucketKey {
@@ -346,13 +346,13 @@ impl<'a> SurvivingDataIndex<'a> {
 }
 
 #[derive(Debug)]
-pub(crate) struct EqualityDeleteSet {
-    pub(super) equality_ids: Vec<i32>,
-    pub(super) deleted_keys: TableSet<Vec<EqKeyValue<'static>>>,
+pub struct EqualityDeleteSet {
+    pub equality_ids: Vec<i32>,
+    pub deleted_keys: TableSet<Vec<EqKeyValue<'static>>>,
 }
 
 #[derive(Debug)]
-pub(crate) struct BoundEqualityDelete {
+pub struct BoundEqualityDelete {
     pub(super) table_col_indices: Vec<usize>,
     sets: Vec<Arc<EqualityDeleteSet>>,
 }
@@ -676,7 +676,7 @@ impl LazyDeleteCache {
     }
 }
 
-pub(super) fn bind_equality_deletes(
+pub fn bind_equality_deletes(
     source: &IcebergTableSource,
     raw_eq_deletes: Option<&Arc<Vec<Arc<EqualityDeleteSet>>>>,
 ) -> exn::Result<(Schema, Vec<IcebergField>, Vec<BoundEqualityDelete>), IoError> {

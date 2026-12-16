@@ -100,6 +100,10 @@ io-uring = { workspace = true }
 
 [dev-dependencies]
 clap = { workspace = true }
+goose-io = { workspace = true, features = [
+  "credential-test-fixtures",
+  "test-utils",
+] }
 num-integer = { workspace = true }
 rand = { workspace = true }
 rand_pcg = { workspace = true }

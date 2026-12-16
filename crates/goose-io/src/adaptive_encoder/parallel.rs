@@ -202,7 +202,7 @@ impl ParallelGroups {
 }
 
 impl AdaptiveParquetWriter {
-    pub(crate) fn prepare_shared_batch(
+    pub fn prepare_shared_batch(
         &mut self,
         batch: &RowVector,
     ) -> exn::Result<Option<SinkEncodeTask>, IoError> {
@@ -279,76 +279,5 @@ impl AdaptiveParquetWriter {
             GroupFile::Memory(f) => f.into_inner().map(Output::Memory),
         }
         .map_err(|e| exn::Exn::new(parquet_error(e)))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use arrow_array::Int64Array;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
-    use goose_vector::Vector;
-    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-
-    use super::*;
-
-    fn setup() -> (RowVector, AdaptiveParquetWriter) {
-        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
-        let values = (0..9).map(ScalarValue::Int64).collect::<Vec<_>>();
-        let vector = Vector::from_scalars(&DataType::Int64, &values).unwrap();
-        let config = AdaptiveEncoderConfig {
-            row_group_rows_override: Some(2),
-            ..Default::default()
-        };
-        let writer = AdaptiveParquetWriter::new_in_memory(&schema, config, None).unwrap();
-        (RowVector::new(schema, vec![vector]).unwrap(), writer)
-    }
-
-    #[test]
-    fn reverse_start_keeps_row_groups_in_arrival_order() {
-        let (batch, mut writer) = setup();
-        let first = writer
-            .prepare_shared_batch(&batch.slice(0, 5))
-            .unwrap()
-            .unwrap();
-        let second = writer
-            .prepare_shared_batch(&batch.slice(5, 4))
-            .unwrap()
-            .unwrap();
-        std::thread::scope(|scope| {
-            let later = scope.spawn(second);
-            first().unwrap();
-            later.join().unwrap().unwrap();
-        });
-        let (bytes, summary) = writer.finish_to_vec().unwrap();
-        assert_eq!(summary.rows_written, 9);
-        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes)).unwrap();
-        assert_eq!(reader.metadata().num_row_groups(), 5);
-        let mut actual = Vec::new();
-        for rb in reader.build().unwrap() {
-            let rb = rb.unwrap();
-            let col = rb.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
-            actual.extend_from_slice(col.values());
-        }
-        assert_eq!(actual, (0..9).collect::<Vec<_>>());
-    }
-
-    #[test]
-    fn abandoned_group_wakes_later_writers_and_blocks_publication() {
-        let (batch, mut writer) = setup();
-        let first = writer
-            .prepare_shared_batch(&batch.slice(0, 2))
-            .unwrap()
-            .unwrap();
-        let second = writer
-            .prepare_shared_batch(&batch.slice(2, 2))
-            .unwrap()
-            .unwrap();
-        std::thread::scope(|scope| {
-            let later = scope.spawn(second);
-            drop(first);
-            assert!(later.join().unwrap().is_err());
-        });
-        assert!(writer.finish_to_vec().is_err());
     }
 }

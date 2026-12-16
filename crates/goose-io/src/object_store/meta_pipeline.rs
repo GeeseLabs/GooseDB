@@ -247,7 +247,7 @@ impl<Job> Future for StagedPopFuture<'_, Job> {
 /// before low-priority jobs (e.g. Stage 2 Parquet footers), streaming raw results
 /// over a bounded channel to CPU decode workers. Newly discovered child jobs passed
 /// to `enqueue_low` immediately wake async I/O workers while Stage 1 continues.
-pub(crate) fn run_staged_interleaved_pipeline<Ctx, Job, Raw, FetchFn, DecodeFn>(
+pub fn run_staged_interleaved_pipeline<Ctx, Job, Raw, FetchFn, DecodeFn>(
     ctx: Ctx,
     initial_high: Vec<Job>,
     initial_low: Vec<Job>,

@@ -47,7 +47,7 @@ use crate::object_store::meta_pipeline::run_interleaved_fetch_decode;
 use crate::pread::PreadFile;
 use crate::stats::ColumnStats;
 
-pub(super) fn load_remote_files<'a>(
+pub fn load_remote_files<'a>(
     store: &Arc<dyn ObjectStore>,
     keys: impl ExactSizeIterator<Item = &'a str> + Send,
     listed_sizes: &std::collections::HashMap<String, u64>,
@@ -235,13 +235,13 @@ pub(super) fn load_local_files_parallel_with(
 /// Resident BYTE_ARRAY size statistics count the decoded bytes, excluding length
 /// prefixes and nulls. Together with lexicographic bounds they constrain NDV.
 #[derive(Default)]
-pub(super) struct ByteDomain<'a> {
+pub struct ByteDomain<'a> {
     bounds: Option<(&'a [u8], &'a [u8])>,
     rows: u64,
     bytes: u64,
 }
 impl<'a> ByteDomain<'a> {
-    pub(super) fn add(mut self, stats: &'a ColumnStats, rows: u64, bytes: i64) -> Option<Self> {
+    pub fn add(mut self, stats: &'a ColumnStats, rows: u64, bytes: i64) -> Option<Self> {
         fn as_bytes(v: &ScalarValue) -> Option<&[u8]> {
             match v {
                 ScalarValue::Utf8(s) => Some(s.as_bytes()),
@@ -262,7 +262,7 @@ impl<'a> ByteDomain<'a> {
         Some(self)
     }
 
-    pub(super) fn ndv(self) -> Option<u64> {
+    pub fn ndv(self) -> Option<u64> {
         let (lo, hi) = self.bounds?;
         let prefix = lo.iter().zip(hi).take_while(|(a, b)| a == b).count();
         // All values have the common prefix. When lo extends it, every value
@@ -300,7 +300,7 @@ fn read_local_parquet_metadata_with_scratch(
     read_local_parquet_metadata_with_prefetch(pread, path, scratch, LOCAL_FOOTER_PREFETCH_BYTES)
 }
 
-pub(super) fn read_local_parquet_metadata_with_prefetch(
+pub fn read_local_parquet_metadata_with_prefetch(
     pread: &PreadFile,
     path: &Path,
     scratch: &mut Vec<u8>,
@@ -348,9 +348,9 @@ fn load_local_parquet_file(
     Ok(file)
 }
 
-/// [`load_single_parquet_file_with`] without interrupts.
-#[cfg(test)]
-pub(super) fn load_single_parquet_file(
+/// Loads a single Parquet file without interrupts.
+#[cfg(feature = "test-utils")]
+pub fn load_single_parquet_file(
     key: &str,
     store: Option<&Arc<dyn ObjectStore>>,
     known_size: Option<u64>,
@@ -421,7 +421,7 @@ fn footer_exactness(
     clippy::too_many_arguments,
     reason = "CachedParquetFile construction aggregates file paths, handles, metadata, and stats"
 )]
-pub(super) fn build_cached_parquet_file(
+pub fn build_cached_parquet_file(
     path: PathBuf,
     key: String,
     pread: Option<PreadFile>,

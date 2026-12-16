@@ -30,7 +30,7 @@
 
 /// User-selectable local Parquet I/O backend mode (`GOOSE_LOCAL_IO`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LocalIoMode {
+pub enum LocalIoMode {
     /// Use `io_uring` on Linux: `O_DIRECT` for large cold files (`>= 8 MiB` when the page-cache
     /// probe reports not resident and the filesystem supports `O_DIRECT`), buffered `io_uring`
     /// for small or warm files, and automatic fallback to `PreadFile` if `io_uring` is disabled.
@@ -60,35 +60,35 @@ impl LocalIoMode {
 
 /// A single requested column-chunk byte range within a local Parquet file.
 #[cfg_attr(
-    all(not(target_os = "linux"), not(test)),
+    all(not(target_os = "linux"), not(feature = "test-utils")),
     expect(
         dead_code,
         reason = "Range fields are consumed by the Linux io_uring backend"
     )
 )]
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct ColumnRangeReq {
-    pub(crate) col_idx: usize,
-    pub(crate) start: u64,
-    pub(crate) len: usize,
+pub struct ColumnRangeReq {
+    pub col_idx: usize,
+    pub start: u64,
+    pub len: usize,
 }
 
 /// Coalesced physical disk span covering one or more [`ColumnRangeReq`]s.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", feature = "test-utils"))]
 #[derive(Debug, Clone)]
-struct CoalescedSpan {
-    start: u64,
-    len: usize,
+pub struct CoalescedSpan {
+    pub start: u64,
+    pub len: usize,
     /// `(col_idx, rel_offset_in_span, col_len)` for zero-copy `Bytes::slice` extraction.
-    slices: Vec<(usize, usize, usize)>,
+    pub slices: Vec<(usize, usize, usize)>,
 }
 
-const COALESCE_MAX_GAP_BYTES: u64 = 16 * 1024;
-const DIRECT_ALIGN: usize = 4096;
+pub const COALESCE_MAX_GAP_BYTES: u64 = 16 * 1024;
+pub const DIRECT_ALIGN: usize = 4096;
 
 /// Every coalesced span can add a partial block at either end. Each additional
 /// column either starts another span or adds at most one coalescing gap.
-pub(crate) fn local_read_budget(bytes: u64, columns: usize) -> u64 {
+pub fn local_read_budget(bytes: u64, columns: usize) -> u64 {
     if bytes == 0 || columns == 0 {
         return bytes;
     }
@@ -98,13 +98,13 @@ pub(crate) fn local_read_budget(bytes: u64, columns: usize) -> u64 {
         .saturating_add(((columns - 1) as u64).saturating_mul(COALESCE_MAX_GAP_BYTES.max(padding)))
 }
 
-#[cfg(any(target_os = "linux", test))]
-const COALESCE_MAX_SPAN_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(any(target_os = "linux", feature = "test-utils"))]
+pub const COALESCE_MAX_SPAN_BYTES: usize = 4 * 1024 * 1024;
 /// Single chunks above this cap bypass `io_uring` pooling and fall back to `PreadFile`.
-#[cfg(any(target_os = "linux", test))]
-const MAX_URING_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+#[cfg(any(target_os = "linux", feature = "test-utils"))]
+pub const MAX_URING_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 /// Minimum file size for `Auto` mode to consider `O_DIRECT` (keeps small dimension tables cached).
-pub(crate) const DIRECT_MIN_FILE_BYTES: u64 = 8 * 1024 * 1024;
+pub const DIRECT_MIN_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Whether an `io_uring_setup` failure with OS error `errno` holds for the life of the process.
 ///
@@ -112,13 +112,13 @@ pub(crate) const DIRECT_MIN_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// `EACCES`) never change while the process runs. Locked-memory or descriptor pressure (`ENOMEM`,
 /// `EMFILE`, `ENFILE`) can clear, so those fail only the current checkout.
 #[cfg(target_os = "linux")]
-fn is_permanent_uring_unavailable_errno(errno: i32) -> bool {
+pub fn is_permanent_uring_unavailable_errno(errno: i32) -> bool {
     matches!(errno, libc::ENOSYS | libc::EPERM | libc::EACCES)
 }
 
 /// Coalesces nearby column ranges into contiguous spans while respecting the span cap.
-#[cfg(any(target_os = "linux", test))]
-fn coalesce_column_ranges(
+#[cfg(any(target_os = "linux", feature = "test-utils"))]
+pub fn coalesce_column_ranges(
     mut reqs: Vec<ColumnRangeReq>,
     gap_limit: u64,
 ) -> (Vec<CoalescedSpan>, Vec<ColumnRangeReq>) {
@@ -164,7 +164,7 @@ fn coalesce_column_ranges(
 }
 
 #[cfg(target_os = "linux")]
-mod imp {
+pub mod imp {
     use std::alloc::Layout;
     use std::alloc::alloc;
     use std::alloc::dealloc;
@@ -214,7 +214,7 @@ mod imp {
 
     /// Whether an earlier `io_uring_setup` or opcode probe proved `io_uring` unusable for the
     /// rest of the process. Local scans then read through `PreadFile`.
-    pub(crate) fn uring_unavailable() -> bool {
+    pub fn uring_unavailable() -> bool {
         URING_UNAVAILABLE.load(Ordering::Relaxed)
     }
 
@@ -427,7 +427,7 @@ mod imp {
         false
     }
 
-    pub(super) fn select_probe_offset(file_len: u64, hint_offset: u64) -> u64 {
+    pub fn select_probe_offset(file_len: u64, hint_offset: u64) -> u64 {
         const EDGE_MARGIN: u64 = 1024 * 1024;
         if hint_offset >= EDGE_MARGIN && file_len.saturating_sub(hint_offset) > EDGE_MARGIN {
             hint_offset
@@ -445,12 +445,12 @@ mod imp {
     /// observe a warm page and fall back to synchronous `pread`. Dropped when the scan finishes
     /// so later warm queries re-probe freshly.
     #[derive(Clone, Default)]
-    pub(crate) struct ScanStrategyCache {
+    pub struct ScanStrategyCache {
         entries: Arc<Mutex<HashMap<(u64, u64), FileIoStrategy>>>,
     }
 
     impl ScanStrategyCache {
-        pub(crate) fn new() -> Self {
+        pub fn new() -> Self {
             Self::default()
         }
 
@@ -475,8 +475,8 @@ mod imp {
             self.probe_and_record_with_cacheable(file, hint_offset, probe_page_cold)
         }
 
-        #[cfg(test)]
-        pub(crate) fn probe_and_record_with(
+        #[cfg(feature = "test-utils")]
+        pub fn probe_and_record_with(
             &self,
             file: &PreadFile,
             hint_offset: u64,
@@ -532,7 +532,7 @@ mod imp {
             (strategy, false)
         }
 
-        pub(crate) fn downgrade_direct(&self, fid: (u64, u64)) {
+        pub fn downgrade_direct(&self, fid: (u64, u64)) {
             self.entries
                 .lock()
                 .insert(fid, FileIoStrategy::BufferedUring);
@@ -544,7 +544,7 @@ mod imp {
     pub(crate) struct BatchId(u64);
 
     /// Handle returned by [`PooledUring::submit_batch`] to reap or discard the batch later.
-    pub(crate) struct UringBatchHandle {
+    pub struct UringBatchHandle {
         batch_id: BatchId,
         file: PreadFile,
         file_len: u64,
@@ -602,7 +602,7 @@ mod imp {
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(crate) enum FileIoStrategy {
+    pub enum FileIoStrategy {
         DirectUring,
         BufferedUring,
         BypassToPread,
@@ -610,7 +610,7 @@ mod imp {
 
     /// Exclusive single-owner `io_uring` instance. `Send` because no `SINGLE_ISSUER` flag is set
     /// and every mutation goes through `&mut self`.
-    pub(crate) struct LocalUring {
+    pub struct LocalUring {
         ring: IoUring,
         slots: Vec<SlotEntry>,
         in_flight: usize,
@@ -1005,7 +1005,7 @@ mod imp {
         }
 
         /// Submits coalesced column reads for `file` without waiting for completions.
-        pub(crate) fn submit_batch(
+        pub fn submit_batch(
             &mut self,
             file: &PreadFile,
             reqs: Vec<ColumnRangeReq>,
@@ -1265,7 +1265,7 @@ mod imp {
         /// Waits for every span in `handle` to complete and slices out each column chunk with
         /// zero copies. If `include_deferred` is `true`, any deferred ranges are loaded via
         /// `PreadFile` so all originally requested columns are guaranteed present.
-        pub(crate) fn reap_batch(
+        pub fn reap_batch(
             &mut self,
             handle: UringBatchHandle,
             include_deferred: bool,
@@ -1395,7 +1395,7 @@ mod imp {
 
         /// Cancels and drains any still-in-flight SQEs belonging to `handle` so its DMA buffers
         /// and file descriptors are released only after the kernel is finished with them.
-        pub(crate) fn discard_batch(&mut self, handle: UringBatchHandle) {
+        pub fn discard_batch(&mut self, handle: UringBatchHandle) {
             self.cancel_and_drain_slots(&handle.slot_indices, handle.batch_id);
         }
 
@@ -1514,17 +1514,17 @@ mod imp {
     }
 
     /// Checkout guard returning a [`LocalUring`] to the bounded process pool on drop.
-    pub(crate) struct PooledUring {
+    pub struct PooledUring {
         inner: Option<LocalUring>,
     }
 
     impl PooledUring {
-        #[cfg(test)]
-        pub(crate) fn acquire_with_mode(mode: LocalIoMode) -> Option<Self> {
+        #[cfg(feature = "test-utils")]
+        pub fn acquire_with_mode(mode: LocalIoMode) -> Option<Self> {
             Self::acquire_with_mode_and_cache(mode, None)
         }
 
-        pub(crate) fn acquire_with_mode_and_cache(
+        pub fn acquire_with_mode_and_cache(
             mode: LocalIoMode,
             shared_strategy_cache: Option<ScanStrategyCache>,
         ) -> Option<Self> {
@@ -1538,13 +1538,13 @@ mod imp {
             LocalUring::try_new(mode, shared_strategy_cache).map(|ring| Self { inner: Some(ring) })
         }
 
-        pub(crate) fn should_use_uring(&mut self, file: &PreadFile, first_offset: u64) -> bool {
+        pub fn should_use_uring(&mut self, file: &PreadFile, first_offset: u64) -> bool {
             self.inner.as_mut().is_some_and(|r| {
                 r.strategy_for(file, first_offset) != FileIoStrategy::BypassToPread
             })
         }
 
-        pub(crate) fn submit_batch(
+        pub fn submit_batch(
             &mut self,
             file: &PreadFile,
             reqs: Vec<ColumnRangeReq>,
@@ -1557,7 +1557,7 @@ mod imp {
                 .submit_batch(file, reqs, speculative, budget_bytes)
         }
 
-        pub(crate) fn reap_batch(
+        pub fn reap_batch(
             &mut self,
             handle: UringBatchHandle,
             include_deferred: bool,
@@ -1568,7 +1568,7 @@ mod imp {
                 .reap_batch(handle, include_deferred)
         }
 
-        pub(crate) fn read_ranges_blocking(
+        pub fn read_ranges_blocking(
             &mut self,
             file: &PreadFile,
             reqs: Vec<ColumnRangeReq>,
@@ -1581,7 +1581,7 @@ mod imp {
                 .read_ranges_blocking_budgeted(file, reqs, budget_bytes, include_deferred)
         }
 
-        pub(crate) fn discard_batch(&mut self, handle: UringBatchHandle) {
+        pub fn discard_batch(&mut self, handle: UringBatchHandle) {
             if let Some(ring) = self.inner.as_mut() {
                 ring.discard_batch(handle);
             }
@@ -1616,10 +1616,10 @@ mod imp {
     use crate::pread::PreadFile;
 
     #[derive(Clone)]
-    pub(crate) struct ScanStrategyCache;
+    pub struct ScanStrategyCache;
 
     impl ScanStrategyCache {
-        pub(crate) fn new() -> Self {
+        pub fn new() -> Self {
             Self
         }
 
@@ -1628,27 +1628,27 @@ mod imp {
         }
     }
 
-    pub(crate) struct UringBatchHandle;
-    pub(crate) struct PooledUring;
+    pub struct UringBatchHandle;
+    pub struct PooledUring;
 
     /// `io_uring` is Linux-only, so local scans always read through `PreadFile`.
-    pub(crate) fn uring_unavailable() -> bool {
+    pub fn uring_unavailable() -> bool {
         true
     }
 
     impl PooledUring {
-        pub(crate) fn acquire_with_mode_and_cache(
+        pub fn acquire_with_mode_and_cache(
             _mode: LocalIoMode,
             _shared_strategy_cache: Option<ScanStrategyCache>,
         ) -> Option<Self> {
             None
         }
 
-        pub(crate) fn should_use_uring(&mut self, _file: &PreadFile, _first_offset: u64) -> bool {
+        pub fn should_use_uring(&mut self, _file: &PreadFile, _first_offset: u64) -> bool {
             false
         }
 
-        pub(crate) fn submit_batch(
+        pub fn submit_batch(
             &mut self,
             _file: &PreadFile,
             _reqs: Vec<ColumnRangeReq>,
@@ -1658,7 +1658,7 @@ mod imp {
             unreachable!("PooledUring is never constructed on non-Linux targets")
         }
 
-        pub(crate) fn reap_batch(
+        pub fn reap_batch(
             &mut self,
             _handle: UringBatchHandle,
             _include_deferred: bool,
@@ -1666,7 +1666,7 @@ mod imp {
             unreachable!("PooledUring is never constructed on non-Linux targets")
         }
 
-        pub(crate) fn read_ranges_blocking(
+        pub fn read_ranges_blocking(
             &mut self,
             _file: &PreadFile,
             _reqs: Vec<ColumnRangeReq>,
@@ -1676,14 +1676,11 @@ mod imp {
             unreachable!("PooledUring is never constructed on non-Linux targets")
         }
 
-        pub(crate) fn discard_batch(&mut self, _handle: UringBatchHandle) {}
+        pub fn discard_batch(&mut self, _handle: UringBatchHandle) {}
     }
 }
 
-pub(crate) use imp::PooledUring;
-pub(crate) use imp::ScanStrategyCache;
-pub(crate) use imp::UringBatchHandle;
-pub(crate) use imp::uring_unavailable;
-
-#[cfg(test)]
-mod tests;
+pub use imp::PooledUring;
+pub use imp::ScanStrategyCache;
+pub use imp::UringBatchHandle;
+pub use imp::uring_unavailable;

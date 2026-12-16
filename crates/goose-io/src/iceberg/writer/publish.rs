@@ -29,8 +29,8 @@ use crate::opendal_store::redact_uri;
 use crate::sink::new_run_id;
 
 #[derive(Default)]
-pub(crate) struct CommitArtifacts {
-    pub(crate) paths: Vec<PathBuf>,
+pub struct CommitArtifacts {
+    pub paths: Vec<PathBuf>,
 }
 
 impl CommitArtifacts {
@@ -40,7 +40,7 @@ impl CommitArtifacts {
     /// Artifacts under `table_dir` may sit in directories created by this commit
     /// (`data/snap-*/k=v/`), so every directory between an artifact and `table_dir`
     /// is synced as well: each sync persists the entry of the level below it.
-    pub(in crate::iceberg) fn sync(&self, table_dir: &Path) -> exn::Result<(), IoError> {
+    pub fn sync(&self, table_dir: &Path) -> exn::Result<(), IoError> {
         let mut dirs = HashSet::new();
         for path in &self.paths {
             crate::local_io::sync_file(path).map_err(|e| crate::local_access_error(path, e))?;
@@ -69,7 +69,7 @@ impl Drop for CommitArtifacts {
     }
 }
 
-pub(crate) fn load_existing_metadata_version(
+pub fn load_existing_metadata_version(
     table_dir: &Path,
 ) -> exn::Result<Option<(u64, PathBuf, IcebergTableMetadata)>, IoError> {
     let meta_dir = table_dir.join("metadata");
@@ -164,7 +164,7 @@ pub(super) fn serialize_iceberg_metadata_json(
     })
 }
 
-pub(crate) fn write_metadata_and_hint(
+pub fn write_metadata_and_hint(
     meta_dir: &Path,
     version: u64,
     metadata: &IcebergTableMetadata,
@@ -204,7 +204,7 @@ pub(crate) fn write_metadata_and_hint(
     Ok(())
 }
 
-pub(crate) fn move_file(src: &Path, dst: &Path) -> exn::Result<(), IoError> {
+pub fn move_file(src: &Path, dst: &Path) -> exn::Result<(), IoError> {
     let device =
         crate::local_io::Device::for_parent(dst).map_err(|e| crate::local_access_error(dst, e))?;
     let _publish = device.acquire(0)?;

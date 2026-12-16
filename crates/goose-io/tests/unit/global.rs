@@ -1,0 +1,138 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::sync::Arc;
+
+use goose_io::test_utils::global::*;
+use goose_ir::GlobalContext;
+
+#[test]
+fn uncertain_upload_cleanup_handoff_uses_run_prefixes() {
+    let io = IoGlobalContext::default();
+    io.retain_uncertain_uploads([
+        "s3://bucket/table/data/staged-run/partition=one/a.parquet",
+        "s3://bucket/table/data/staged-run/partition=two/b.parquet",
+        "s3://bucket/table/data/compact-7-run/c.parquet",
+        "s3://bucket/table/data/commit-compact-7-run/d.parquet",
+        "s3://bucket/table/metadata/attempt.avro",
+    ]);
+    assert!(!io.take_uncertain_uploads("s3://bucket/table/data/staged-run2"));
+    assert!(io.take_uncertain_uploads("s3://bucket/table/data/staged-run"));
+    assert!(!io.take_uncertain_uploads("s3://bucket/table/data/staged-run"));
+    assert!(io.take_uncertain_uploads("s3://bucket/table/data/compact-7-run/"));
+    assert!(!io.take_uncertain_uploads("s3://bucket/table/data/commit-compact-7-run"));
+    assert!(!io.take_uncertain_uploads("s3://bucket/table/metadata"));
+}
+
+#[test]
+fn saturated_cleanup_handoff_recovers_after_the_retention_window() {
+    let io = IoGlobalContext::default();
+    let ids = (0..=MAX_UNCERTAIN_PUBLISHES)
+        .map(|index| format!("s3://bucket/table/data/staged-{index}/part.parquet"))
+        .collect::<Vec<_>>();
+    io.retain_uncertain_uploads(ids.iter().map(String::as_str));
+    let unknown = "s3://bucket/another/data/staged-normal";
+    assert!(io.take_uncertain_uploads(unknown));
+
+    {
+        let mut pending = io.uncertain_publishes_ref().lock();
+        assert_eq!(pending.prefixes.len(), MAX_UNCERTAIN_PUBLISHES);
+        let saturated_at = pending.saturated_at.unwrap();
+        pending.expire(saturated_at + UNCERTAIN_PUBLISH_HANDOFF_TTL);
+        assert!(pending.prefixes.is_empty());
+    }
+    assert!(!io.take_uncertain_uploads(unknown));
+}
+
+#[test]
+fn io_bridge_keeps_the_environment_on_every_poll() {
+    let ambient = GlobalContext::current();
+    let isolated = GlobalContext::isolated()
+        .env("IO_FIXTURE", "override")
+        .build();
+    let task = {
+        let _context = isolated.enter();
+        assert_eq!(
+            goose_io::run_io(async { GlobalContext::current().env_var("IO_FIXTURE") }).as_deref(),
+            Some("override")
+        );
+        goose_io::test_utils::object_store::spawn_io(async {
+            tokio::task::yield_now().await;
+            GlobalContext::current().env_var("IO_FIXTURE")
+        })
+    };
+    assert!(Arc::ptr_eq(&GlobalContext::current(), &ambient));
+    assert_eq!(
+        goose_io::run_io(async move { task.await.unwrap() }).as_deref(),
+        Some("override")
+    );
+}
+
+#[test]
+fn io_bridge_restores_tenant_after_each_poll() {
+    use goose_ir::TenantTag;
+    let tag = TenantTag::new("io/scope", 750).unwrap();
+    let outer = TenantTag::current();
+    let future = {
+        let _scope = tag.enter();
+        assert_eq!(goose_io::run_io(async { TenantTag::current() }), tag);
+        goose_io::test_utils::object_store::spawn_io(async {
+            let before = TenantTag::current();
+            tokio::task::yield_now().await;
+            (before, TenantTag::current())
+        })
+    };
+    assert_eq!(TenantTag::current(), outer);
+    assert_eq!(
+        goose_io::run_io(async move { future.await.unwrap() }),
+        (tag.clone(), tag)
+    );
+    assert_eq!(TenantTag::current(), outer);
+}
+
+#[test]
+fn io_bridge_rejects_calls_from_async_runtime_threads() {
+    let join = goose_io::test_utils::object_store::spawn_io(async {
+        goose_io::run_io(async { 42_usize })
+    });
+    let err = goose_io::run_io(join);
+    assert!(
+        err.is_err(),
+        "calling run_io from an async goose-io task must panic"
+    );
+}
+
+#[test]
+fn forked_hosts_share_the_executor_but_not_prefetch_state() {
+    let process = IoGlobalContext::current();
+    let first = GlobalContext::isolated().build();
+    let other = GlobalContext::isolated().build();
+    let first_services = {
+        let _context = first.enter();
+        IoGlobalContext::current()
+    };
+    let other_services = {
+        let _context = other.enter();
+        IoGlobalContext::current()
+    };
+    assert!(Arc::ptr_eq(&process.runtime(), &first_services.runtime()));
+    assert!(Arc::ptr_eq(
+        &first_services.runtime(),
+        &other_services.runtime()
+    ));
+    assert!(!Arc::ptr_eq(
+        first_services.io_semaphore_ref(),
+        other_services.io_semaphore_ref()
+    ));
+}

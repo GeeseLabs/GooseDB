@@ -56,15 +56,13 @@ use crate::text_stream::TextCompression;
 use crate::text_stream::TextRecords;
 use crate::text_stream::read_prefix;
 
-mod column;
-mod csv;
+pub(crate) mod column;
+pub(crate) mod csv;
 mod csv_scan;
 mod document;
-mod infer;
-mod jsonl;
+pub(crate) mod infer;
+pub(crate) mod jsonl;
 mod sample;
-#[cfg(test)]
-mod tests;
 
 use csv::CsvCursor;
 use csv::CsvRecord;
@@ -80,7 +78,7 @@ use jsonl::read_jsonl_aligned_stripe;
 
 /// Default byte-range stripe size for parallel CSV/TSV/JSONL scans (16 MiB).
 pub const DEFAULT_TEXT_STRIPE_BYTES: u64 = 16 * 1024 * 1024;
-const SCHEMA_INFER_MAX_RECORDS: usize = 8192;
+pub(crate) const SCHEMA_INFER_MAX_RECORDS: usize = 8192;
 const SCHEMA_INFER_SAMPLE_BYTES: usize = 2 * 1024 * 1024;
 const STDIN_MAX_BYTES: usize = 64 * 1024 * 1024;
 const CSV_SCAN_CHUNK_BYTES: usize = 2 * 1024 * 1024;
@@ -166,7 +164,7 @@ pub fn is_stdin_location(location: &str) -> bool {
         .is_ok_and(|resolved| is_stdin_path(&resolved))
 }
 
-fn capture_input(reader: impl Read, limit: usize) -> exn::Result<Arc<[u8]>, IoError> {
+pub(crate) fn capture_input(reader: impl Read, limit: usize) -> exn::Result<Arc<[u8]>, IoError> {
     let (bytes, truncated) = read_prefix(reader, limit)?;
     if truncated {
         exn::bail!(IoError::new(
@@ -282,7 +280,7 @@ pub struct TextMorsel {
     buffered_text: Option<bytes::Bytes>,
     // Completed record spanning the preceding positional read, if any.
     csv_prefix: Option<bytes::Bytes>,
-    options: Arc<TextScanOptions>,
+    pub(crate) options: Arc<TextScanOptions>,
     file_col_count: usize,
     csv_positions: Arc<[Option<usize>]>,
     pub physical_schema: Schema,
@@ -463,17 +461,17 @@ struct TextFileEntry {
 /// Streaming, parallel RFC 4180 CSV/TSV and NDJSON/JSONL [`TableSource`].
 pub struct TextTableSource {
     name: String,
-    options: Arc<TextScanOptions>,
+    pub(crate) options: Arc<TextScanOptions>,
     format: TextFormat,
     keys: Vec<String>,
-    stdin: Option<Arc<[u8]>>,
+    pub(crate) stdin: Option<Arc<[u8]>>,
     files: Vec<TextFileEntry>,
     physical_schema: Schema,
     schema: Schema,
     visible_schema: Option<Schema>,
     hive: HivePartitionSpec,
-    stripe_bytes: u64,
-    store: Option<Arc<dyn ObjectStore>>,
+    pub(crate) stripe_bytes: u64,
+    pub(crate) store: Option<Arc<dyn ObjectStore>>,
     storage_credentials: StorageCredentials,
     pre_pruned_files: usize,
 }
@@ -514,8 +512,8 @@ impl TextTableSource {
     }
 
     /// Captures a bounded input once so schema discovery and scans can replay it independently.
-    #[cfg(test)]
-    fn open_reader(
+    #[cfg(feature = "test-utils")]
+    pub(crate) fn open_reader(
         name: impl Into<String>,
         reader: impl Read,
         format: Option<TextFormat>,
@@ -566,7 +564,7 @@ impl TextTableSource {
         Self::open_input_bytes(name, bytes.clone(), format, options)
     }
 
-    fn open_input_bytes(
+    pub(crate) fn open_input_bytes(
         name: impl Into<String>,
         bytes: Arc<[u8]>,
         format: Option<TextFormat>,
@@ -652,9 +650,24 @@ impl TextTableSource {
         Self::open_locations(name, locations, StorageCredentials::default())
     }
 
+    #[cfg(feature = "test-utils")]
+    pub(crate) fn files_len(&self) -> usize {
+        self.files.len()
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub(crate) fn first_file_key(&self) -> &str {
+        &self.files[0].key
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub(crate) fn set_first_file_key(&mut self, key: String) {
+        self.files[0].key = key;
+    }
+
     /// Overrides the byte-range stripe size used to split files across parallel morsels.
-    #[cfg(test)]
-    fn with_stripe_bytes(mut self, stripe_bytes: u64) -> Self {
+    #[cfg(feature = "test-utils")]
+    pub(crate) fn with_stripe_bytes(mut self, stripe_bytes: u64) -> Self {
         self.stripe_bytes = stripe_bytes.max(1);
         self
     }
@@ -2008,7 +2021,7 @@ fn resolve_compression(
     Ok(compression)
 }
 
-fn open_text_file(
+pub(crate) fn open_text_file(
     key: &str,
     store: Option<&Arc<dyn ObjectStore>>,
     len: u64,
@@ -2035,7 +2048,7 @@ fn read_sample_prefix(
     Ok((raw, file_len > max_bytes as u64))
 }
 
-fn read_byte_range(
+pub(crate) fn read_byte_range(
     key: &str,
     store: Option<&Arc<dyn ObjectStore>>,
     start: u64,

@@ -69,7 +69,7 @@ impl goose_vector::IoWakeSignal for AsyncIoSignal {
     }
 }
 
-pub(crate) enum PollAsyncSlot<T> {
+pub enum PollAsyncSlot<T> {
     Ready(T),
     Pending {
         signal: Arc<dyn goose_vector::IoWakeSignal>,
@@ -115,7 +115,7 @@ impl<T: Send + 'static> AsyncIoFutureSlot<T> {
         }
     }
 
-    pub(crate) fn poll(&self) -> PollAsyncSlot<T> {
+    pub fn poll(&self) -> PollAsyncSlot<T> {
         let observed = goose_vector::IoWakeSignal::generation(self.signal.as_ref());
         if let Some(outcome) = self.result.lock().take() {
             match outcome {
@@ -138,10 +138,10 @@ impl<T> Drop for AsyncIoFutureSlot<T> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct IoChannelClosed;
+pub struct IoChannelClosed;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum IoTryRecvError {
+pub enum IoTryRecvError {
     Empty,
     Disconnected,
 }
@@ -222,24 +222,24 @@ pub fn io_oneshot<T>() -> (IoOneshotSender<T>, IoOneshotReceiver<T>) {
     )
 }
 
-struct ProducerWaiter {
+pub struct ProducerWaiter {
     id: u64,
     waker: Waker,
 }
 
-struct State<T> {
+pub struct State<T> {
     items: VecDeque<T>,
     capacity: usize,
     senders: usize,
     receivers: usize,
     closed: bool,
     next_waiter_id: u64,
-    producer_waiters: VecDeque<ProducerWaiter>,
+    pub producer_waiters: VecDeque<ProducerWaiter>,
     aborts: Vec<AbortHandle>,
 }
 
-struct Shared<T> {
-    state: Mutex<State<T>>,
+pub struct Shared<T> {
+    pub state: Mutex<State<T>>,
     ready: Condvar,
 }
 
@@ -272,7 +272,7 @@ impl<T> Shared<T> {
     }
 }
 
-pub(crate) struct IoSender<T> {
+pub struct IoSender<T> {
     shared: Arc<Shared<T>>,
 }
 
@@ -304,7 +304,7 @@ impl<T> IoSender<T> {
         state.closed || state.receivers == 0
     }
 
-    pub(crate) fn send(&self, item: T) -> IoSendFuture<'_, T> {
+    pub fn send(&self, item: T) -> IoSendFuture<'_, T> {
         IoSendFuture {
             shared: &self.shared,
             item: Some(item),
@@ -313,7 +313,7 @@ impl<T> IoSender<T> {
     }
 }
 
-pub(crate) struct IoSendFuture<'a, T> {
+pub struct IoSendFuture<'a, T> {
     shared: &'a Shared<T>,
     item: Option<T>,
     waiter_id: Option<u64>,
@@ -385,8 +385,8 @@ impl<T> Drop for IoSendFuture<'_, T> {
     }
 }
 
-pub(crate) struct IoReceiver<T> {
-    shared: Arc<Shared<T>>,
+pub struct IoReceiver<T> {
+    pub shared: Arc<Shared<T>>,
 }
 
 impl<T> Clone for IoReceiver<T> {
@@ -412,7 +412,7 @@ impl<T> Drop for IoReceiver<T> {
 }
 
 impl<T> IoReceiver<T> {
-    pub(crate) fn attach_abort(&self, abort: AbortHandle) {
+    pub fn attach_abort(&self, abort: AbortHandle) {
         let abort_now = {
             let mut state = self.shared.state.lock();
             if state.closed || state.receivers == 0 {
@@ -444,7 +444,7 @@ impl<T> IoReceiver<T> {
         state.items.is_empty() && (state.closed || state.senders == 0)
     }
 
-    pub(crate) fn try_recv(&self) -> Result<T, IoTryRecvError> {
+    pub fn try_recv(&self) -> Result<T, IoTryRecvError> {
         let mut state = self.shared.state.lock();
         if let Some((item, wake)) = Self::pop_locked(&mut state) {
             drop(state);
@@ -460,7 +460,7 @@ impl<T> IoReceiver<T> {
         }
     }
 
-    pub(crate) fn recv_blocking(&self) -> Option<T> {
+    pub fn recv_blocking(&self) -> Option<T> {
         let mut state = self.shared.state.lock();
         loop {
             if let Some((item, wake)) = Self::pop_locked(&mut state) {
@@ -478,7 +478,7 @@ impl<T> IoReceiver<T> {
     }
 }
 
-pub(crate) fn bounded_io_channel<T>(capacity: usize) -> (IoSender<T>, IoReceiver<T>) {
+pub fn bounded_io_channel<T>(capacity: usize) -> (IoSender<T>, IoReceiver<T>) {
     let shared = Arc::new(Shared {
         state: Mutex::new(State {
             items: VecDeque::with_capacity(capacity.clamp(1, 256)),
@@ -498,124 +498,4 @@ pub(crate) fn bounded_io_channel<T>(capacity: usize) -> (IoSender<T>, IoReceiver
         },
         IoReceiver { shared },
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::atomic::AtomicBool;
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::atomic::Ordering;
-    use std::time::Duration;
-
-    use super::*;
-    use crate::object_store::spawn_io;
-
-    struct DropFlag(Arc<AtomicBool>);
-    impl Drop for DropFlag {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Release);
-        }
-    }
-
-    #[test]
-    fn bounded_backpressure_and_drop_auto_abort() {
-        let (tx, rx) = bounded_io_channel::<(usize, DropFlag)>(2);
-        let produced = Arc::new(AtomicUsize::new(0));
-        let task_dropped = Arc::new(AtomicBool::new(false));
-        let item_dropped = Arc::new(AtomicBool::new(false));
-
-        let produced_c = Arc::clone(&produced);
-        let task_dropped_c = Arc::clone(&task_dropped);
-        let item_dropped_c = Arc::clone(&item_dropped);
-
-        let handle = spawn_io(async move {
-            let _task_guard = DropFlag(task_dropped_c);
-            for i in 0..100 {
-                if tx
-                    .send((i, DropFlag(Arc::clone(&item_dropped_c))))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-                produced_c.fetch_add(1, Ordering::AcqRel);
-            }
-        });
-        rx.attach_abort(handle.abort_handle());
-
-        // After item 0 is consumed, wait for the producer to park on item 3.
-        let (first, _) = rx.recv_blocking().expect("first item");
-        assert_eq!(first, 0);
-        let deadline = fastant::Instant::now() + Duration::from_secs(2);
-        while rx.shared.state.lock().producer_waiters.is_empty() {
-            assert!(fastant::Instant::now() < deadline, "producer did not park");
-            std::thread::yield_now();
-        }
-        assert_eq!(produced.load(Ordering::Acquire), 3);
-
-        // Dropping rx must drain buffered items AND abort the parked producer task immediately.
-        item_dropped.store(false, Ordering::Release);
-        drop(rx);
-
-        let deadline = fastant::Instant::now() + Duration::from_secs(2);
-        while !task_dropped.load(Ordering::Acquire) {
-            assert!(
-                fastant::Instant::now() < deadline,
-                "producer task was not aborted on IoReceiver drop"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(
-            item_dropped.load(Ordering::Acquire),
-            "buffered items must be dropped immediately when IoReceiver drops"
-        );
-    }
-
-    struct FlagWake(AtomicBool);
-    impl std::task::Wake for FlagWake {
-        fn wake(self: Arc<Self>) {
-            self.0.store(true, Ordering::Release);
-        }
-        fn wake_by_ref(self: &Arc<Self>) {
-            self.0.store(true, Ordering::Release);
-        }
-    }
-
-    #[test]
-    fn cancelled_woken_producer_relays_wakeup_to_next_waiter() {
-        let (tx, rx) = bounded_io_channel::<usize>(1);
-        let wake_init = Arc::new(FlagWake(AtomicBool::new(false)));
-        let waker_init = Waker::from(Arc::clone(&wake_init));
-        let mut cx_init = Context::from_waker(&waker_init);
-
-        let mut f0 = tx.send(10);
-        assert_eq!(Pin::new(&mut f0).poll(&mut cx_init), Poll::Ready(Ok(())));
-        drop(f0);
-
-        let wake_a = Arc::new(FlagWake(AtomicBool::new(false)));
-        let waker_a = Waker::from(Arc::clone(&wake_a));
-        let mut cx_a = Context::from_waker(&waker_a);
-        let mut fut_a = tx.send(20);
-        assert_eq!(Pin::new(&mut fut_a).poll(&mut cx_a), Poll::Pending);
-
-        let wake_b = Arc::new(FlagWake(AtomicBool::new(false)));
-        let waker_b = Waker::from(Arc::clone(&wake_b));
-        let mut cx_b = Context::from_waker(&waker_b);
-        let mut fut_b = tx.send(30);
-        assert_eq!(Pin::new(&mut fut_b).poll(&mut cx_b), Poll::Pending);
-
-        // Consuming item 10 pops producer A from producer_waiters and wakes A (leaving [B]).
-        assert_eq!(rx.try_recv(), Ok(10));
-        assert!(wake_a.0.load(Ordering::Acquire));
-        assert!(!wake_b.0.load(Ordering::Acquire));
-
-        // Cancel/drop A before it is polled again: A must relay the freed-slot wakeup to B.
-        drop(fut_a);
-        assert!(
-            wake_b.0.load(Ordering::Acquire),
-            "dropping woken-but-unpolled producer A must relay wakeup to queued producer B"
-        );
-        assert_eq!(Pin::new(&mut fut_b).poll(&mut cx_b), Poll::Ready(Ok(())));
-        assert_eq!(rx.try_recv(), Ok(30));
-    }
 }

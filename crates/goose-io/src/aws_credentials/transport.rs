@@ -32,12 +32,12 @@ use reqsign_core::SignRequest;
 
 use super::chain::Resolver;
 
-pub(crate) struct WorkloadTransport {
+pub struct WorkloadTransport {
     pub inner: HttpTransporter,
     pub resolver: Arc<Resolver>,
 }
 
-pub(super) struct SavedBody(pub(super) Option<Buffer>);
+pub struct SavedBody(pub Option<Buffer>);
 impl Stream for SavedBody {
     type Item = opendal::Result<Buffer>;
     fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -55,7 +55,7 @@ fn auth_failure() -> opendal::Error {
 #[derive(Clone, Copy)]
 struct SignedGeneration(u64);
 
-pub(crate) struct SigningTransport {
+pub struct SigningTransport {
     pub inner: HttpTransporter,
     pub resolver: Arc<Resolver>,
 }

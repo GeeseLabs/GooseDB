@@ -268,7 +268,7 @@ impl IcebergRestClient {
         &self.base_url
     }
 
-    async fn resolve_bearer_token(
+    pub(crate) async fn resolve_bearer_token(
         &self,
         failed_token: Option<&str>,
     ) -> exn::Result<(Option<String>, bool), IoError> {
@@ -548,7 +548,7 @@ impl IcebergRestClient {
     }
 }
 
-fn derive_table_prefix(location: &str) -> Option<String> {
+pub(crate) fn derive_table_prefix(location: &str) -> Option<String> {
     if crate::is_remote_uri(location) {
         let trimmed = location.trim_end_matches('/');
         if let Some((parent, _file)) = trimmed.rsplit_once('/') {
@@ -590,7 +590,7 @@ fn iceberg_error_detail(body: &[u8]) -> Option<String> {
     Some(safe.chars().filter(|c| !c.is_control()).take(256).collect())
 }
 
-fn normalize_metadata_location(location: &str) -> exn::Result<String, IoError> {
+pub(crate) fn normalize_metadata_location(location: &str) -> exn::Result<String, IoError> {
     if location.is_empty() || location.contains(['?', '#', '\0']) {
         exn::bail!(IoError::invalid_sql(
             "Invalid characters in Iceberg metadata location"
@@ -652,203 +652,4 @@ fn read_bearer_file(path: &std::path::Path) -> exn::Result<String, IoError> {
         exn::bail!(IoError::auth_required("Invalid catalog token file"));
     }
     Ok(token.trim().to_owned())
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::atomic::Ordering;
-
-    use super::*;
-
-    #[test]
-    fn iceberg_metadata_locations_accept_remote_uris_and_local_file_uris() {
-        #[cfg(unix)]
-        {
-            assert_eq!(
-                normalize_metadata_location("file://localhost/tmp/ice%20berg.json").unwrap(),
-                "/tmp/ice berg.json"
-            );
-            assert_eq!(
-                normalize_metadata_location("/tmp/plain path.json").unwrap(),
-                "/tmp/plain path.json"
-            );
-        }
-        #[cfg(windows)]
-        {
-            assert_eq!(
-                normalize_metadata_location("file://localhost/C:/tmp/ice%20berg.json").unwrap(),
-                "C:/tmp/ice berg.json"
-            );
-            assert_eq!(
-                normalize_metadata_location("C:/tmp/plain path.json").unwrap(),
-                "C:/tmp/plain path.json"
-            );
-        }
-        assert_eq!(
-            normalize_metadata_location("s3://catalog/warehouse/tbl/metadata/v1.metadata.json")
-                .unwrap(),
-            "s3://catalog/warehouse/tbl/metadata/v1.metadata.json"
-        );
-        assert_eq!(
-            normalize_metadata_location("gs://bucket/tbl/metadata/v1.metadata.json").unwrap(),
-            "gs://bucket/tbl/metadata/v1.metadata.json"
-        );
-        assert_eq!(
-            derive_table_prefix("s3://catalog/warehouse/tbl/metadata/v1.metadata.json").as_deref(),
-            Some("s3://catalog/warehouse/tbl")
-        );
-        assert!(normalize_metadata_location("file://other-host/tmp/metadata.json").is_err());
-        assert!(normalize_metadata_location("relative/metadata.json").is_err());
-        assert!(normalize_metadata_location("s3://catalog/../escape.json").is_err());
-    }
-
-    #[tokio::test]
-    async fn oauth_client_credentials_refreshes_on_expiry_and_401() {
-        use tokio::io::AsyncReadExt;
-        use tokio::io::AsyncWriteExt;
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let token_issuance = Arc::new(AtomicUsize::new(0));
-        let token_issuance_bg = Arc::clone(&token_issuance);
-
-        let server = tokio::spawn(async move {
-            // 1. First POST /v1/oauth/tokens -> tok-1 (expires_in=600)
-            // 2. GET /v1/config with tok-1 -> 401 (forces refresh!)
-            // 3. Second POST /v1/oauth/tokens -> tok-2 (expires_in=0 -> immediately expired!)
-            // 4. Retry GET /v1/config with tok-2 -> 200 OK
-            // 5. Next GET /v1/config -> tok-2 expired, triggers 3rd POST /v1/oauth/tokens -> tok-3
-            // 6. GET /v1/config with tok-3 -> 200 OK
-            for _ in 0..6 {
-                let (mut sock, _) = listener.accept().await.unwrap();
-                let mut buf = vec![0u8; 4096];
-                let n = sock.read(&mut buf).await.unwrap();
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let first_line = req.lines().next().unwrap_or("");
-                let (status, body) = if first_line.starts_with("POST /v1/oauth/tokens ") {
-                    assert!(req.contains("grant_type=client_credentials"));
-                    assert!(req.contains("client_id=goose-client"));
-                    assert!(req.contains("client_secret=super-secret"));
-                    let seq = token_issuance_bg.fetch_add(1, Ordering::SeqCst) + 1;
-                    let exp = if seq == 2 { 0 } else { 600 };
-                    (
-                        200,
-                        format!(r#"{{"access_token":"tok-{seq}","expires_in":{exp}}}"#),
-                    )
-                } else if first_line.starts_with("GET /v1/config ") {
-                    if req.contains("Bearer tok-1") {
-                        (401, r#"{"error":"expired"}"#.to_owned())
-                    } else if req.contains("Bearer tok-2") || req.contains("Bearer tok-3") {
-                        (200, r#"{"defaults":{},"overrides":{}}"#.to_owned())
-                    } else {
-                        (401, r#"{"error":"missing token"}"#.to_owned())
-                    }
-                } else {
-                    (404, r#"{"error":"not found"}"#.to_owned())
-                };
-                let resp = format!(
-                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                sock.write_all(resp.as_bytes()).await.unwrap();
-                sock.shutdown().await.unwrap();
-            }
-        });
-
-        let client = IcebergRestClient::new(format!("http://{addr}"))
-            .with_oauth_client_credentials("goose-client", "super-secret", Some("catalog".into()));
-        // First call gets tok-1, receives 401, refreshes to tok-2, succeeds.
-        let cfg1 = client.get_config().await.unwrap();
-        assert!(cfg1.defaults.is_empty());
-        assert_eq!(token_issuance.load(Ordering::SeqCst), 2);
-        // Second call sees tok-2 has expires_in=0, proactively refreshes to tok-3, succeeds.
-        let cfg2 = client.get_config().await.unwrap();
-        assert!(cfg2.defaults.is_empty());
-        assert_eq!(token_issuance.load(Ordering::SeqCst), 3);
-
-        server.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn oauth_401_stampede_dedup_and_large_expires_in_clamp() {
-        use tokio::io::AsyncReadExt;
-        use tokio::io::AsyncWriteExt;
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let token_issuance = Arc::new(AtomicUsize::new(0));
-        let token_issuance_bg = Arc::clone(&token_issuance);
-        let barrier = Arc::new(asyncband::event::ManualResetEvent::new());
-        let first_wave = Arc::new(AtomicUsize::new(0));
-        let first_wave_bg = Arc::clone(&first_wave);
-        let barrier_bg = Arc::clone(&barrier);
-
-        let server = tokio::spawn(async move {
-            // Serve requests until 4 concurrent callers complete (1 initial token + 4x 401 + 1
-            // deduplicated refresh token + 4x 200 = 10 requests).
-            for _ in 0..10 {
-                let (mut sock, _) = listener.accept().await.unwrap();
-                let token_cnt = Arc::clone(&token_issuance_bg);
-                let wave = Arc::clone(&first_wave_bg);
-                let notify = Arc::clone(&barrier_bg);
-                tokio::spawn(async move {
-                    let mut buf = vec![0u8; 4096];
-                    let n = sock.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let first_line = req.lines().next().unwrap_or("");
-                    let (status, body) = if first_line.starts_with("POST /v1/oauth/tokens ") {
-                        let seq = token_cnt.fetch_add(1, Ordering::SeqCst) + 1;
-                        // Return u64::MAX on refresh to prove Instant addition never overflows.
-                        let exp = if seq == 1 { 600u64 } else { u64::MAX };
-                        (
-                            200,
-                            format!(r#"{{"access_token":"tok-{seq}","expires_in":{exp}}}"#),
-                        )
-                    } else if first_line.starts_with("GET /v1/config ") {
-                        if req.contains("Bearer tok-1") {
-                            // Synchronize all 4 callers so all 4 hit 401 simultaneously!
-                            if wave.fetch_add(1, Ordering::SeqCst) + 1 == 4 {
-                                notify.set();
-                            } else {
-                                notify.wait().await;
-                            }
-                            (401, r#"{"error":"rotated"}"#.to_owned())
-                        } else if req.contains("Bearer tok-2") {
-                            (200, r#"{"defaults":{},"overrides":{}}"#.to_owned())
-                        } else {
-                            (401, r#"{"error":"unexpected"}"#.to_owned())
-                        }
-                    } else {
-                        (404, r#"{"error":"not found"}"#.to_owned())
-                    };
-                    let resp = format!(
-                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                    let _ = sock.shutdown().await;
-                });
-            }
-        });
-
-        let client = IcebergRestClient::new(format!("http://{addr}"))
-            .with_oauth_client_credentials("goose-client", "super-secret", None);
-        // Prime tok-1 first so all 4 concurrent callers share it and hit 401 together.
-        let (tok, _) = client.resolve_bearer_token(None).await.unwrap();
-        assert_eq!(tok.as_deref(), Some("tok-1"));
-
-        let mut handles = Vec::new();
-        for _ in 0..4 {
-            let c = client.clone();
-            handles.push(tokio::spawn(async move { c.get_config().await }));
-        }
-        for h in handles {
-            let cfg = h.await.unwrap().unwrap();
-            assert!(cfg.defaults.is_empty());
-        }
-        // Only ONE refresh after the 4 simultaneous 401s (total = 1 initial + 1 refresh = 2)!
-        assert_eq!(token_issuance.load(Ordering::SeqCst), 2);
-        server.await.unwrap();
-    }
 }

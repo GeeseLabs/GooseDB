@@ -228,7 +228,7 @@ pub(super) fn validate_morsel_projection(
     Ok(())
 }
 
-pub(super) fn dictionary_first_range(
+pub fn dictionary_first_range(
     column: &parquet::file::metadata::ColumnChunkMetaData,
     dt: &DataType,
     file_len: u64,
@@ -316,7 +316,7 @@ pub(super) fn select_local_prefetch_ranges(
 
 /// Plans non-blocking `io_uring` column-chunk prefetch ranges for a local [`ParquetMorsel`].
 /// Returns `None` for non-local, nested, empty, or page-indexed morsels.
-pub(crate) fn plan_local_morsel_prefetch<'a>(
+pub fn plan_local_morsel_prefetch<'a>(
     morsel: &'a ParquetMorsel,
     pages: Option<&PageScanPlan>,
 ) -> Option<(&'a PreadFile, Vec<crate::uring::ColumnRangeReq>)> {

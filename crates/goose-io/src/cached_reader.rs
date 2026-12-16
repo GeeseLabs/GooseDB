@@ -156,7 +156,7 @@ impl CachedObjectReader {
         self
     }
 
-    pub(crate) fn without_scan_byte_budget(mut self) -> Self {
+    pub fn without_scan_byte_budget(mut self) -> Self {
         self.scan_budget = ScanBudgetMode::Disabled;
         self
     }
@@ -703,7 +703,7 @@ impl CachedChunkReader {
 
     /// A page header and its body are requested separately by the structural reader.
     /// Keep at most one buffer-sized column chunk for those two reads.
-    pub(crate) fn with_small_chunks(mut self, ranges: impl Iterator<Item = ByteRange>) -> Self {
+    pub fn with_small_chunks(mut self, ranges: impl Iterator<Item = ByteRange>) -> Self {
         let max_len = self.reader.read_options.stream_buffer_bytes.max(1);
         let mut ranges: Vec<_> = ranges
             .filter(|r| {
@@ -761,6 +761,3 @@ impl ChunkReader for CachedChunkReader {
         .map_err(|error| ParquetError::External(Box::new((*error).clone())))
     }
 }
-
-#[cfg(test)]
-mod tests;

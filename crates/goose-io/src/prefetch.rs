@@ -363,45 +363,51 @@ impl RgSlot {
     }
 }
 
-struct MorselPrefetchHubInner {
-    scan_budget: goose_vector::ScanByteBudget,
-    tenant: goose_ir::TenantTag,
-    memory: Option<goose_vector::ContainerMemory>,
-    io: Arc<crate::IoGlobalContext>,
-    deadline: goose_vector::QueryDeadline,
-    store: Arc<dyn ObjectStore>,
-    opts: ObjectStoreScanOptions,
-    plans: Vec<RgPrefetchPlan>,
-    planned_bytes: AtomicU64,
-    full_planned_bytes: AtomicU64,
-    slots: Vec<RgSlot>,
-    cancelled: AtomicBool,
-    speculative_stopped: AtomicBool,
-    window_sem: Arc<Semaphore>,
-    byte_sem: Arc<Semaphore>,
-    byte_unit: usize,
-    byte_cap: usize,
-    io_sem: Arc<Semaphore>,
-    global_io_sem: Arc<Semaphore>,
-    /// Position in the speculative order of the next slot to read ahead.
-    next_speculative_slot: Mutex<usize>,
-    speculative_plan: OnceLock<SpeculativePlan>,
-    wake_signal: Arc<crate::io_channel::AsyncIoSignal>,
-    driver_handle: OnceLock<JoinHandle<()>>,
-}
+pub(crate) mod test_internal {
+    use super::*;
 
-/// The order in which read-ahead visits slots, and per-slot checks that skip a slot whose
-/// rows a consumer has already ruled out, such as a row group dominated by a TopN cutoff.
-/// Read-ahead visits the planned slots first, then every other slot in planning order. The
-/// plan holds only the slots a consumer listed, however large the hub.
-struct SpeculativePlan {
-    order: Vec<usize>,
-    planned: HashSet<usize>,
-    skip: HashMap<usize, goose_vector::SplitSkipCheck>,
+    pub struct MorselPrefetchHubInner {
+        pub(super) scan_budget: goose_vector::ScanByteBudget,
+        pub(super) tenant: goose_ir::TenantTag,
+        pub(super) memory: Option<goose_vector::ContainerMemory>,
+        pub(super) io: Arc<crate::IoGlobalContext>,
+        pub(super) deadline: goose_vector::QueryDeadline,
+        pub(super) store: Arc<dyn ObjectStore>,
+        pub(super) opts: ObjectStoreScanOptions,
+        pub plans: Vec<RgPrefetchPlan>,
+        pub planned_bytes: AtomicU64,
+        pub full_planned_bytes: AtomicU64,
+        pub(super) slots: Vec<RgSlot>,
+        pub(super) cancelled: AtomicBool,
+        pub speculative_stopped: AtomicBool,
+        pub window_sem: Arc<Semaphore>,
+        pub(super) byte_sem: Arc<Semaphore>,
+        pub(super) byte_unit: usize,
+        pub(super) byte_cap: usize,
+        pub io_sem: Arc<Semaphore>,
+        pub(super) global_io_sem: Arc<Semaphore>,
+        /// Position in the speculative order of the next slot to read ahead.
+        pub next_speculative_slot: Mutex<usize>,
+        pub speculative_plan: OnceLock<SpeculativePlan>,
+        pub(super) wake_signal: Arc<crate::io_channel::AsyncIoSignal>,
+        pub driver_handle: OnceLock<JoinHandle<()>>,
+    }
+
+    /// The order in which read-ahead visits slots, and per-slot checks that skip a slot whose
+    /// rows a consumer has already ruled out, such as a row group dominated by a TopN cutoff.
+    /// Read-ahead visits the planned slots first, then every other slot in planning order. The
+    /// plan holds only the slots a consumer listed, however large the hub.
+    pub struct SpeculativePlan {
+        pub order: Vec<usize>,
+        pub planned: HashSet<usize>,
+        pub skip: HashMap<usize, goose_vector::SplitSkipCheck>,
+    }
 }
+pub(crate) use test_internal::MorselPrefetchHubInner;
+pub(crate) use test_internal::SpeculativePlan;
 
 struct FetchGuard {
-    inner: Arc<MorselPrefetchHubInner>,
+    pub(crate) inner: Arc<MorselPrefetchHubInner>,
     slot: usize,
     permits: Option<SlotPermits>,
     finished: bool,
@@ -434,7 +440,7 @@ impl MorselPrefetchHubInner {
 
     /// The slot read ahead at `position`: planning order unless a plan puts its slots
     /// first.
-    fn speculative_slot(&self, position: usize) -> Option<usize> {
+    pub fn speculative_slot(&self, position: usize) -> Option<usize> {
         let position = match self.speculative_plan.get() {
             Some(plan) if position < plan.order.len() => return Some(plan.order[position]),
             Some(plan) => position - plan.order.len(),
@@ -445,7 +451,7 @@ impl MorselPrefetchHubInner {
 
     /// Whether read-ahead should pass over `slot_id` at `position`: no morsel remains, the
     /// plan already visited it, or its consumer has ruled out every row of it.
-    fn skips_speculatively(&self, position: usize, slot_id: usize) -> bool {
+    pub fn skips_speculatively(&self, position: usize, slot_id: usize) -> bool {
         if self.slots[slot_id]
             .remaining_morsels
             .load(Ordering::Acquire)
@@ -491,7 +497,7 @@ impl MorselPrefetchHubInner {
         *next_guard += 1;
     }
 
-    fn pump_ready_window(self: &Arc<Self>) {
+    pub fn pump_ready_window(self: &Arc<Self>) {
         let Some(mut next_guard) = self.next_speculative_slot.try_lock() else {
             return;
         };
@@ -633,7 +639,7 @@ impl MorselPrefetchHubInner {
             .await
     }
 
-    async fn fetch(
+    pub async fn fetch(
         &self,
         slot_id: usize,
         cols: &[(usize, u64, usize)],
@@ -771,7 +777,7 @@ impl MorselPrefetchHubInner {
 /// Dropping the last `Arc<MorselPrefetchHub>` immediately cancels the background tokio
 /// driver and aborts all in-flight prefetch futures (e.g. on `LIMIT` early termination).
 pub struct MorselPrefetchHub {
-    inner: Arc<MorselPrefetchHubInner>,
+    pub(crate) inner: Arc<MorselPrefetchHubInner>,
 }
 
 impl fmt::Debug for MorselPrefetchHub {
@@ -804,7 +810,7 @@ impl MorselPrefetchHub {
         Self::with_global_io_sem(store, opts, plans, global_io_semaphore())
     }
 
-    fn with_global_io_sem(
+    pub(crate) fn with_global_io_sem(
         store: Arc<dyn ObjectStore>,
         opts: ObjectStoreScanOptions,
         plans: Vec<RgPrefetchPlan>,
@@ -851,7 +857,7 @@ impl MorselPrefetchHub {
     /// while its check in `skip` holds. Slots missing from `order` follow in planning
     /// order. Only the first plan, set before the hub is armed, applies. The plan's size
     /// follows `order`, not the hub's.
-    fn plan_speculation(
+    pub(crate) fn plan_speculation(
         &self,
         order: Vec<usize>,
         skip: HashMap<usize, goose_vector::SplitSkipCheck>,
@@ -874,7 +880,7 @@ impl MorselPrefetchHub {
         });
     }
 
-    fn arm(&self) {
+    pub(crate) fn arm(&self) {
         self.inner.driver_handle.get_or_init(|| {
             let inner = &self.inner;
             let (planned_bytes, full_planned_bytes) = inner
@@ -973,7 +979,7 @@ impl Drop for MorselPrefetchHub {
 /// Guarantees slot memory & backpressure permits are released whether the morsel is read
 /// normally, fails partway, or is dropped unread (e.g. `LIMIT` early exit or shard filtering).
 pub struct PrefetchMorselTicket {
-    hub: Arc<MorselPrefetchHub>,
+    pub(crate) hub: Arc<MorselPrefetchHub>,
     slot_id: usize,
     touched: AtomicBool,
     released: AtomicBool,
@@ -1078,7 +1084,7 @@ impl PrefetchMorselTicket {
         self.hub.get_slot_chunks(self.slot_id)
     }
 
-    #[cfg(test)]
+    #[cfg(feature = "test-utils")]
     pub(crate) fn try_get_chunks(&self) -> exn::Result<Option<Arc<Chunks>>, IoError> {
         self.touched.store(true, Ordering::Release);
         self.arm();
@@ -1121,6 +1127,3 @@ impl Drop for PrefetchMorselTicket {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;
