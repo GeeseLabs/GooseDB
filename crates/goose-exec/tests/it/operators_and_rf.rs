@@ -812,7 +812,7 @@ fn custom_morsel_table_source_executes_without_goose_io() {
 }
 
 #[test]
-fn spilled_membership_checks_late_duplicates_before_eliding_inner_join() {
+fn spilled_inner_join_preserves_nulls_and_late_duplicates() {
     use goose_io::DiskSpillRuntime;
     use goose_io::ParquetTableSource;
     use goose_io::write_parquet_file;
@@ -851,7 +851,7 @@ fn spilled_membership_checks_late_duplicates_before_eliding_inner_join() {
             spec: TableScanSpec::new(name, schema.clone()),
         })
     };
-    for (last, expected, elided) in [(null.clone(), 2, true), (42i64.into(), 3, false)] {
+    for (last, expected) in [(null.clone(), 2), (42i64.into(), 3)] {
         let mut batches = base.clone();
         batches.push(make_batch(&build, vec![vec![null.clone(), last]]));
         let catalog = HashMap::from([
@@ -883,7 +883,7 @@ fn spilled_membership_checks_late_duplicates_before_eliding_inner_join() {
             expected
         );
         assert!(profile.spilled_bytes > 0);
-        assert_eq!(profile.format_tree().contains("elided-exact-rf"), elided);
+        assert!(!profile.format_tree().contains("elided-exact-rf"));
         assert_eq!(pool.reserved_bytes(), 0);
     }
 }

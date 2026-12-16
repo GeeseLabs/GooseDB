@@ -1025,12 +1025,6 @@ const UNMANAGED_ALLOWLIST: &[(&str, usize, usize, usize)] = &[
         0,
     ),
     (
-        "crates/goose-exec/src/engine/pipeline/join_build.rs",
-        1,
-        0,
-        0,
-    ),
-    (
         "crates/goose-exec/src/engine/pipeline/scheduling.rs",
         0,
         0,
