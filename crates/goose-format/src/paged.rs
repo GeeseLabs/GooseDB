@@ -114,19 +114,23 @@ impl PagedColumnMeta {
         matches!(dt, DataType::Decimal(..)) && self.physical_type == PhysicalType::Int64
     }
     pub fn validate(&self, end: u64) -> Result<(), IoError> {
+        self.validate_range(DATA_START, end)
+    }
+
+    pub fn validate_range(&self, data_start: u64, end: u64) -> Result<(), IoError> {
         if self.page_count == 0
-            || self.data_offset < DATA_START
+            || self.data_offset < data_start
             || self
                 .data_offset
                 .checked_add(self.data_len)
                 .is_none_or(|e| e > end)
         {
             exn::bail!(IoError::data_corruption(
-                "Invalid Goose v2 paged column bounds"
+                "Invalid Goose paged column bounds"
             ));
         }
         let check_span = |span: &BlockSpan, label: &str| -> Result<(), IoError> {
-            if span.offset < DATA_START
+            if span.offset < data_start
                 || span.compressed_len == 0
                 || span.uncompressed_len == 0
                 || span
@@ -135,7 +139,7 @@ impl PagedColumnMeta {
                     .is_none_or(|e| e > end)
             {
                 exn::bail!(IoError::data_corruption(format!(
-                    "Invalid Goose v2 {label} span"
+                    "Invalid Goose {label} span"
                 )));
             }
             Ok(())

@@ -584,8 +584,8 @@ impl CatalogSegmentRef {
 // Counts are checked again against the validated vectors before materialization.
 const PREFIX: usize = 16;
 const MAX_TABLES: usize = 65_536;
-const MAX_STRIPES: usize = 1_048_576;
-const MAX_FIELDS: usize = 131_072;
+pub(crate) const MAX_STRIPES: usize = 1_048_576;
+pub(crate) const MAX_FIELDS: usize = 131_072;
 
 #[derive(Clone, Debug)]
 pub struct VerifiedSegment {
@@ -659,7 +659,7 @@ impl VerifiedSegment {
     }
 }
 
-fn invalid_archive(e: Error) -> IoError {
+pub(crate) fn invalid_archive(e: Error) -> IoError {
     IoError::data_corruption(format!("Invalid Goose catalog archive: {e}"))
 }
 
@@ -929,7 +929,7 @@ impl MergedColumnSummary {
         self.recompute_exact_distinct();
     }
 
-    fn encode(&self) -> Result<TableColumnSummary, IoError> {
+    pub(crate) fn encode(&self) -> Result<TableColumnSummary, IoError> {
         Ok(TableColumnSummary {
             null_count: self.null_count,
             storage_bytes: self.storage_bytes,
@@ -1101,6 +1101,7 @@ impl CatalogView {
             num_stripes,
             stripe_idx: local_idx,
             num_columns: batch.num_columns.to_native() as usize,
+            data_start: DATA_START,
             committed_end: run.committed_end,
             ordered_skip_indexes: seg.ordered_skip_indexes,
         })
@@ -1175,11 +1176,34 @@ pub struct StripeView<'a> {
     num_stripes: usize,
     stripe_idx: usize,
     num_columns: usize,
+    pub data_start: u64,
     pub committed_end: u64,
     ordered_skip_indexes: bool,
 }
 
 impl<'a> StripeView<'a> {
+    pub(crate) fn new(
+        batch: &'a ArchivedStripeBatch,
+        stripe_idx: usize,
+        data_start: u64,
+        committed_end: u64,
+        ordered_skip_indexes: bool,
+    ) -> Result<Self, IoError> {
+        let num_stripes = batch.stripe_ids.len();
+        if stripe_idx >= num_stripes {
+            exn::bail!(IoError::data_corruption("Goose stripe index out of bounds"));
+        }
+        Ok(Self {
+            batch,
+            num_stripes,
+            stripe_idx,
+            num_columns: batch.num_columns.to_native() as usize,
+            data_start,
+            committed_end,
+            ordered_skip_indexes,
+        })
+    }
+
     #[inline]
     pub fn stripe_id(&self) -> u64 {
         self.batch.stripe_ids[self.stripe_idx].to_native()
@@ -1207,6 +1231,7 @@ impl<'a> StripeView<'a> {
             batch: self.batch,
             chunk_idx,
             stripe_rows: self.num_rows(),
+            data_start: self.data_start,
             committed_end: self.committed_end,
             ordered_skip_indexes: self.ordered_skip_indexes,
         })
@@ -1253,7 +1278,7 @@ fn sorted_spans(spans: &[ArchivedIndexedBlockSpan], chunks: usize) -> bool {
     })
 }
 
-fn batch_skip_indexes_sorted(batch: &ArchivedStripeBatch) -> bool {
+pub(crate) fn batch_skip_indexes_sorted(batch: &ArchivedStripeBatch) -> bool {
     let chunks = batch
         .stripe_ids
         .len()
@@ -1283,11 +1308,12 @@ fn advisory_span(
     spans: &[ArchivedIndexedBlockSpan],
     chunk_idx: u32,
     max_len: usize,
+    data_start: u64,
     committed_end: u64,
 ) -> Option<BlockSpan> {
     let span = find_indexed_span(spans, chunk_idx)?;
     let len = span.compressed_len;
-    (span.offset >= DATA_START
+    (span.offset >= data_start
         && len == span.uncompressed_len
         && (1..=max_len).contains(&(len as usize))
         && span
@@ -1302,6 +1328,7 @@ pub struct ColumnChunkView<'a> {
     batch: &'a ArchivedStripeBatch,
     chunk_idx: usize,
     stripe_rows: u64,
+    data_start: u64,
     committed_end: u64,
     ordered_skip_indexes: bool,
 }
@@ -1382,6 +1409,7 @@ impl<'a> ColumnChunkView<'a> {
             &self.batch.page_dict_mask_spans,
             self.chunk_idx_u32(),
             MAX_PAGE_DICT_MASK_BYTES,
+            self.data_start,
             self.committed_end,
         )
     }
@@ -1396,6 +1424,7 @@ impl<'a> ColumnChunkView<'a> {
             &self.batch.bloom_spans,
             self.chunk_idx_u32(),
             MAX_BLOOM_FILTER_BYTES,
+            self.data_start,
             self.committed_end,
         )
     }
@@ -1425,7 +1454,7 @@ impl<'a> ColumnChunkView<'a> {
             page_dict_masks: None,
             bloom_filter: None,
         };
-        meta.validate(self.committed_end)?;
+        meta.validate_range(self.data_start, self.committed_end)?;
         Ok(meta)
     }
     pub fn validate_for_field(&self, field: &goose_ir::Field) -> Result<(), IoError> {
@@ -1515,7 +1544,10 @@ pub fn validate_minmax_bounds(
     Ok(())
 }
 
-fn validate_stripe_batch(b: &ArchivedStripeBatch, cols: usize) -> Result<(usize, u64), IoError> {
+pub(crate) fn validate_stripe_batch(
+    b: &ArchivedStripeBatch,
+    cols: usize,
+) -> Result<(usize, u64), IoError> {
     let s = b.stripe_ids.len();
     if b.stripe_rows.len() != s || b.num_columns.to_native() as usize != cols {
         exn::bail!(IoError::data_corruption(
@@ -1661,7 +1693,7 @@ fn parse_table_location(
     })
 }
 
-fn decode_summaries(
+pub(crate) fn decode_summaries(
     summaries: &[ArchivedTableColumnSummary],
     schema: &Schema,
     rows: u64,
@@ -1889,7 +1921,10 @@ impl OwnedCatalog {
     }
 }
 
-fn encode_stripes(num_columns: usize, stripes: &[StripeMeta]) -> Result<StripeBatch, IoError> {
+pub(crate) fn encode_stripes(
+    num_columns: usize,
+    stripes: &[StripeMeta],
+) -> Result<StripeBatch, IoError> {
     let s = stripes.len();
     let n = s
         .checked_mul(num_columns)
