@@ -49,9 +49,7 @@ use super::encode::IntLikeFill;
 use super::encode::IntLikeKind;
 use super::fastlanes::FlCmp;
 use super::fastlanes::FlPredicate;
-use super::fastlanes::FlSummary;
 use super::fastlanes::PackedLanes;
-use super::fastlanes::aggregate_fastlanes_1024_i64;
 use super::fastlanes::decode_fastlanes_1024;
 use super::fastlanes::eval_fastlanes_1024_cmp_bitmap;
 use super::fastlanes::fastlanes_packed_len;
@@ -288,19 +286,6 @@ impl IntLikeFill for PforSelected<'_> {
     }
 }
 
-/// Decodes a whole PFOR page body into caller-supplied reusable `Vec<i64>` scratch without
-/// allocating an `AlignedBuffer` or `Vector`.
-pub fn decode_pfor_i64_slice(
-    body: &[u8],
-    num_rows: usize,
-    out: &mut Vec<i64>,
-    conv: impl Fn(i64) -> i64 + Copy,
-) -> Result<(), IoError> {
-    let page = PforPage::parse(body, num_rows)?;
-    out.resize(num_rows, 0);
-    PforRows(page).fill(out, conv)
-}
-
 /// Decodes a whole PFOR page body into a flat vector of `kind`.
 pub fn decode_pfor_to_vector(
     body: &[u8],
@@ -474,29 +459,6 @@ pub fn eval_pfor_predicates(
     };
     let keep = need_output_vector && sel.active_count() > 0;
     Ok((sel, keep.then_some(vec)))
-}
-
-/// `(count, sum, min, max)` of the valid values of a PFOR page body, computed on the packed
-/// lanes with exception rows folded in from their patched values.
-pub fn aggregate_pfor_i64(
-    body: &[u8],
-    num_rows: usize,
-    nulls: Option<&Bitmap>,
-) -> Result<FlSummary, IoError> {
-    let page = PforPage::parse(body, num_rows)?;
-    let mut lane_rows = MutableBitmap::with_capacity(num_rows);
-    lane_rows.append_range(nulls, num_rows);
-    for (row, _) in page.exceptions() {
-        lane_rows.unset(row);
-    }
-    let lane_rows = lane_rows.freeze();
-    let mut summary = aggregate_fastlanes_1024_i64(page.lanes, page.base, Some(&lane_rows));
-    for (row, delta) in page.exceptions() {
-        if nulls.is_none_or(|v| v.is_set(row)) {
-            summary.push(page.value(delta));
-        }
-    }
-    Ok(summary)
 }
 
 #[cfg(test)]
@@ -781,31 +743,6 @@ mod tests {
     }
 
     #[test]
-    fn aggregates_fold_patched_exceptions() {
-        for n in ROW_COUNTS {
-            let vals = values(n, 40, -77, n as u64);
-            let validity = every_third_null(n);
-            for nulls in [None, Some(&validity)] {
-                let bytes = body(&vals, nulls);
-                let mut want = FlSummary::default();
-                for (i, &v) in vals.iter().enumerate() {
-                    if nulls.is_none_or(|b| b.is_set(i)) {
-                        want.push(v);
-                    }
-                }
-                assert_eq!(aggregate_pfor_i64(&bytes, n, nulls).unwrap(), want, "n {n}");
-            }
-        }
-        let vals = outlier_page();
-        let summary = aggregate_pfor_i64(&body(&vals, None), vals.len(), None).unwrap();
-        assert_eq!(summary.max, Some(i64::MAX / 2));
-        assert_eq!(
-            summary.sum,
-            vals.iter().map(|&v| i128::from(v)).sum::<i128>()
-        );
-    }
-
-    #[test]
     fn corrupt_and_truncated_bodies_fail_without_panicking() {
         let n = 1_500;
         let mut vals = values(n, 20, 3, 17);
@@ -835,7 +772,6 @@ mod tests {
                 let _ = decode_pfor_to_vector(body, n, IntLikeKind::Int32, None);
                 let _ = decode_pfor_selected(body, n, &rows, IntLikeKind::Int16, None);
                 let _ = eval_pfor_predicates(body, n, IntLikeKind::Int64, None, &preds, None, true);
-                let _ = aggregate_pfor_i64(body, n, None);
             }
         }
         let mut bad_rows = bytes.clone();

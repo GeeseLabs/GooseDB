@@ -36,7 +36,6 @@
 
 use exn::Result;
 use goose_ir::BinaryOp;
-use goose_vector::Bitmap;
 use goose_vector::MutableBitmap;
 use goose_vector::MutableBuffer;
 
@@ -436,85 +435,6 @@ pub fn eval_fastlanes_1024_cmp_bitmap(
     bits
 }
 
-/// Fixed-width summary of the valid values of a page.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct FlSummary {
-    pub count: u64,
-    pub sum: i128,
-    pub min: Option<i64>,
-    pub max: Option<i64>,
-}
-
-impl FlSummary {
-    /// Folds one more valid value into the summary.
-    pub fn push(&mut self, v: i64) {
-        self.count += 1;
-        self.sum += i128::from(v);
-        self.min = Some(self.min.map_or(v, |m| m.min(v)));
-        self.max = Some(self.max.map_or(v, |m| m.max(v)));
-    }
-}
-
-/// Computes `(count, sum, min, max)` of `base + delta` over the values whose `valid` bit is set
-/// (all values when `valid` is `None`) directly from the packed lanes.
-pub fn aggregate_fastlanes_1024_i64(
-    lanes: PackedLanes<'_>,
-    base: i64,
-    valid: Option<&Bitmap>,
-) -> FlSummary {
-    debug_assert!(valid.is_none_or(|v| v.len() == lanes.len()));
-    let valid_bits = |start: usize, width: usize| -> u64 {
-        let all = low_bits_mask(width as u8);
-        valid.map_or(all, |v| (v.get_word(start / 64) >> (start % 64)) & all)
-    };
-    // Sixteen deltas of at most 59 bits cannot overflow a `u64` row sum.
-    let narrow = lanes.bit_width() <= 59;
-    let mut count = 0u64;
-    let mut delta_sum = 0u128;
-    let mut min_d = u64::MAX;
-    let mut max_d = 0u64;
-    lanes.for_each_run(|start, row| {
-        let bits = valid_bits(start, FL_LANES);
-        if bits == 0 {
-            return;
-        }
-        let mut kept = [0u64; FL_LANES];
-        let mut lo = u64::MAX;
-        let mut hi = 0u64;
-        for ((k, &d), l) in kept.iter_mut().zip(row).zip(0..) {
-            let keep = (bits >> l) & 1 == 1;
-            *k = if keep { d } else { 0 };
-            lo = lo.min(if keep { d } else { u64::MAX });
-            hi = hi.max(*k);
-        }
-        delta_sum += if narrow {
-            u128::from(kept.iter().sum::<u64>())
-        } else {
-            kept.iter().map(|&d| u128::from(d)).sum()
-        };
-        count += u64::from(bits.count_ones());
-        min_d = min_d.min(lo);
-        max_d = max_d.max(hi);
-    });
-    lanes.for_each_tail(|i, d| {
-        if valid_bits(i, 1) == 1 {
-            count += 1;
-            delta_sum += u128::from(d);
-            min_d = min_d.min(d);
-            max_d = max_d.max(d);
-        }
-    });
-    if count == 0 {
-        return FlSummary::default();
-    }
-    FlSummary {
-        count,
-        sum: i128::from(count as i64) * i128::from(base) + delta_sum as i128,
-        min: Some(add_base(base, min_d)),
-        max: Some(add_base(base, max_d)),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -664,37 +584,6 @@ mod tests {
                             assert_eq!(bits.is_set(i), pred.matches(v), "{pred:?} bw {bw} n {n}");
                         }
                     }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn aggregates_match_decoded_values() {
-        for bw in [0u8, 5, 31, 54, 60, 64] {
-            for n in ROW_COUNTS {
-                let vals = deltas(n, bw, 3);
-                let bytes = packed(&vals, bw);
-                let lanes = PackedLanes::new(&bytes, n, bw).unwrap();
-                // Writers pick `base` as the page minimum, so `base + delta` never wraps.
-                let base = if bw == 64 { i64::MIN } else { -7 };
-                let mut validity = MutableBitmap::with_capacity(n);
-                for i in 0..n {
-                    validity.push(i % 5 != 2);
-                }
-                let validity = validity.freeze();
-                for valid in [None, Some(&validity)] {
-                    let mut want = FlSummary::default();
-                    for (i, &d) in vals.iter().enumerate() {
-                        if valid.is_none_or(|v| v.is_set(i)) {
-                            want.push(add_base(base, d));
-                        }
-                    }
-                    assert_eq!(
-                        aggregate_fastlanes_1024_i64(lanes, base, valid),
-                        want,
-                        "bw {bw} n {n}"
-                    );
                 }
             }
         }

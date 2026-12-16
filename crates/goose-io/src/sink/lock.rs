@@ -627,6 +627,57 @@ fn replace_directory(target: &Path, replacement: &Path) -> std::io::Result<()> {
 
 /// Publishes one custom output file using a filesystem rename or a single object write.
 /// For an empty result, the driver supplies a complete empty-format representation.
+fn validate_single_file_commit(
+    config: &SinkConfig,
+    single_label: &str,
+    staged_len: usize,
+    target_display: &dyn std::fmt::Display,
+) -> exn::Result<(), IoError> {
+    if !config.partition_by.is_empty() {
+        exn::bail!(IoError::data_corruption(format!(
+            "Cannot use PARTITION BY with a single {single_label} file target; use a directory path"
+        )));
+    }
+    if config.write_mode == SinkWriteMode::Append {
+        let suffix = if config.format == SinkFormat::Parquet {
+            "; use a directory target or Iceberg format"
+        } else {
+            "; use a directory target"
+        };
+        exn::bail!(IoError::data_corruption(format!(
+            "Cannot APPEND to a single {single_label} file{suffix}"
+        )));
+    }
+    if staged_len > 1 {
+        exn::bail!(IoError::internal(format!(
+            "Cannot commit {staged_len} staged files to single-file target '{target_display}'"
+        )));
+    }
+    Ok(())
+}
+
+fn single_file_commit_summary(
+    config: &SinkConfig,
+    target_path: PathBuf,
+    rows_written: u64,
+    bytes_written: u64,
+    encode_reports: Vec<ParquetEncodeReport>,
+) -> SinkCommitSummary {
+    SinkCommitSummary {
+        output_files: vec![target_path.clone()],
+        target_path,
+        format: config.format,
+        custom_driver: config.custom_driver.clone(),
+        write_mode: config.write_mode,
+        rows_written,
+        files_written: 1,
+        bytes_written,
+        snapshot_id: None,
+        format_version: None,
+        encode_reports,
+    }
+}
+
 pub fn commit_custom_single_file(
     config: &SinkConfig,
     files: Vec<StagedDataFile>,
@@ -665,23 +716,7 @@ pub fn commit_custom_single_file(
     let (parent, target_file) = path
         .rsplit_once('/')
         .ok_or_else(|| IoError::invalid_sql("A remote single-file sink needs an object key"))?;
-    if !owned.partition_by.is_empty() {
-        return Err(exn::Exn::new(IoError::data_corruption(format!(
-            "Cannot use PARTITION BY with a single {label} file target; use a directory path"
-        ))));
-    }
-    if owned.write_mode == SinkWriteMode::Append {
-        return Err(exn::Exn::new(IoError::data_corruption(format!(
-            "Cannot APPEND to a single {label} file; use a directory target"
-        ))));
-    }
-    if files.len() > 1 {
-        return Err(exn::Exn::new(IoError::internal(format!(
-            "Cannot commit {} staged files to single-file target '{}'",
-            files.len(),
-            redact_uri(trimmed)
-        ))));
-    }
+    validate_single_file_commit(&owned, label, files.len(), &redact_uri(trimmed))?;
     let prefix = format!("{scheme}://{parent}/.goose-staged-");
     let mut staged_files = Vec::with_capacity(files.len());
     for mut file in files {
@@ -826,39 +861,18 @@ pub(super) fn commit_local_single_file(
         .credentials
         .location_policy()
         .check_contained_write_path(target)?;
-    if !config.partition_by.is_empty() {
-        return Err(exn::Exn::new(IoError::data_corruption(format!(
-            "Cannot use PARTITION BY with a single {single_label} file target; use a directory path"
-        ))));
-    }
-    if config.write_mode == SinkWriteMode::Append {
-        let suffix = if config.format == SinkFormat::Parquet {
-            "; use a directory target or Iceberg format"
-        } else {
-            "; use a directory target"
-        };
-        return Err(exn::Exn::new(IoError::data_corruption(format!(
-            "Cannot APPEND to a single {single_label} file{suffix}"
-        ))));
-    }
+    validate_single_file_commit(config, single_label, staged_files.len(), &target.display())?;
     if config.write_mode == SinkWriteMode::ErrorIfExists && target.exists() {
-        return Err(exn::Exn::new(IoError::cas_conflict(format!(
+        exn::bail!(IoError::cas_conflict(format!(
             "Target file already exists: {}",
             target.display()
-        ))));
+        )));
     }
     if target.is_dir() {
-        return Err(exn::Exn::new(IoError::data_corruption(format!(
+        exn::bail!(IoError::data_corruption(format!(
             "Target single-file path is an existing directory: {}",
             target.display()
-        ))));
-    }
-    if staged_files.len() > 1 {
-        return Err(exn::Exn::new(IoError::internal(format!(
-            "Cannot commit {} staged files to single-file target '{}'",
-            staged_files.len(),
-            target.display()
-        ))));
+        )));
     }
     if let Some(file) = staged_files.first() {
         validate_relative_file(Path::new(&file.relative_path))?;
@@ -878,19 +892,13 @@ pub(super) fn commit_local_single_file(
         } else {
             Vec::new()
         };
-        return Ok(SinkCommitSummary {
-            target_path: target.clone(),
-            format: config.format,
-            custom_driver: config.custom_driver.clone(),
-            write_mode: config.write_mode,
-            rows_written: sf.rows_written,
-            files_written: 1,
-            bytes_written: sf.bytes_written,
-            output_files: vec![target.clone()],
-            snapshot_id: None,
-            format_version: None,
+        return Ok(single_file_commit_summary(
+            config,
+            target.clone(),
+            sf.rows_written,
+            sf.bytes_written,
             encode_reports,
-        });
+        ));
     }
     let tmp_path = target.with_extension(format!(
         "tmp-{}.{}",
@@ -900,19 +908,13 @@ pub(super) fn commit_local_single_file(
     let _cleanup = SingleFileCleanup(&tmp_path);
     let (bytes_written, encode_reports) = write_empty(&tmp_path)?;
     publish_single_file(config.write_mode, &tmp_path, target)?;
-    Ok(SinkCommitSummary {
-        target_path: target.clone(),
-        format: config.format,
-        custom_driver: config.custom_driver.clone(),
-        write_mode: config.write_mode,
-        rows_written: 0,
-        files_written: 1,
+    Ok(single_file_commit_summary(
+        config,
+        target.clone(),
+        0,
         bytes_written,
-        output_files: vec![target.clone()],
-        snapshot_id: None,
-        format_version: None,
         encode_reports,
-    })
+    ))
 }
 
 pub(super) struct RemoteSingleFileCommit<'a> {
@@ -929,30 +931,12 @@ pub(super) fn commit_remote_single_file(
     mut ctx: RemoteSingleFileCommit<'_>,
     write_empty: impl FnOnce() -> exn::Result<(Vec<u8>, Vec<ParquetEncodeReport>), IoError>,
 ) -> exn::Result<SinkCommitSummary, IoError> {
-    if !config.partition_by.is_empty() {
-        return Err(exn::Exn::new(IoError::data_corruption(format!(
-            "Cannot use PARTITION BY with a single {} file target; use a directory path",
-            ctx.single_label
-        ))));
-    }
-    if config.write_mode == SinkWriteMode::Append {
-        let suffix = if config.format == SinkFormat::Parquet {
-            "; use a directory target or Iceberg format"
-        } else {
-            "; use a directory target"
-        };
-        return Err(exn::Exn::new(IoError::data_corruption(format!(
-            "Cannot APPEND to a single {} file{suffix}",
-            ctx.single_label
-        ))));
-    }
-    if ctx.staged_files.len() > 1 {
-        return Err(exn::Exn::new(IoError::internal(format!(
-            "Cannot commit {} staged files to single-file target '{}'",
-            ctx.staged_files.len(),
-            redact_uri(ctx.target_location)
-        ))));
-    }
+    validate_single_file_commit(
+        config,
+        ctx.single_label,
+        ctx.staged_files.len(),
+        &redact_uri(ctx.target_location),
+    )?;
     if let Some(sf) = ctx.staged_files.into_iter().next() {
         let bytes_written =
             publish_remote_single_file(ctx.store, config.write_mode, ctx.trimmed, &sf)?;
@@ -962,19 +946,13 @@ pub(super) fn commit_remote_single_file(
         } else {
             Vec::new()
         };
-        return Ok(SinkCommitSummary {
-            target_path: PathBuf::from(ctx.trimmed),
-            format: config.format,
-            custom_driver: config.custom_driver.clone(),
-            write_mode: config.write_mode,
-            rows_written: sf.rows_written,
-            files_written: 1,
+        return Ok(single_file_commit_summary(
+            config,
+            PathBuf::from(ctx.trimmed),
+            sf.rows_written,
             bytes_written,
-            output_files: vec![PathBuf::from(ctx.trimmed)],
-            snapshot_id: None,
-            format_version: None,
             encode_reports,
-        });
+        ));
     }
     let (bytes, encode_reports) = write_empty()?;
     let bytes_written = bytes.len() as u64;
@@ -986,19 +964,13 @@ pub(super) fn commit_remote_single_file(
         crate::run_io(async move { st.write_all(&trimmed, bytes).await })?;
     }
     ctx.remote_artifacts.disarm();
-    Ok(SinkCommitSummary {
-        target_path: PathBuf::from(ctx.trimmed),
-        format: config.format,
-        custom_driver: config.custom_driver.clone(),
-        write_mode: config.write_mode,
-        rows_written: 0,
-        files_written: 1,
+    Ok(single_file_commit_summary(
+        config,
+        PathBuf::from(ctx.trimmed),
+        0,
         bytes_written,
-        output_files: vec![PathBuf::from(ctx.trimmed)],
-        snapshot_id: None,
-        format_version: None,
         encode_reports,
-    })
+    ))
 }
 
 struct CommitStagingDirectory<'a>(&'a Path);
