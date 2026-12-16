@@ -352,7 +352,7 @@ impl ColumnarAccs {
         )
     }
 
-    pub(in crate::operators::hash_agg) fn emit_columns(
+    pub(in crate::operators) fn emit_columns(
         &self,
         start: usize,
         len: usize,

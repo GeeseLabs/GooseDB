@@ -17,7 +17,7 @@
 use super::*;
 
 #[derive(Default)]
-pub(in super::super) struct StringArena {
+pub(in crate::operators) struct StringArena {
     pub(in super::super) buffers: Vec<StringBuffer>,
     pub(in super::super) tail: Vec<u8>,
     /// Shared input `Arc<Vec<StringBuffer>>` groups adopted zero-copy from
@@ -159,7 +159,7 @@ impl StringArena {
     /// Called once per batch (not per row). Returns `Some(base)` when out-of-line
     /// views from `input_buffers` can be stored via `rebase(view, base)` with zero
     /// byte copies.
-    pub(in super::super) fn headroom(pool: Option<&crate::MemoryPool>) -> usize {
+    pub(in crate::operators) fn headroom(pool: Option<&crate::MemoryPool>) -> usize {
         pool.filter(|p| p.is_bounded())
             .map_or(usize::MAX, |p| p.available_bytes() / 4)
     }

@@ -71,7 +71,7 @@ pub(super) enum Words {
     Wide(Vec<U192>),
 }
 
-pub(super) struct Packed {
+pub(in crate::operators) struct Packed {
     layout: Layout,
     words: Words,
 }
@@ -255,7 +255,7 @@ impl Layout {
     /// packed words and hashes remain invariant across batches, drivers and spills.
     /// Restricts 2-column schemas to <= 64 bits so 2-column Int32 pairs keep the
     /// narrower u64 layout and pair hash path when non-null.
-    pub(super) fn static_fixed(types: &[DataType]) -> Option<Self> {
+    pub(in crate::operators) fn static_fixed(types: &[DataType]) -> Option<Self> {
         if types.len() < 2 {
             return None;
         }
@@ -746,7 +746,7 @@ impl Packed {
             }
     }
 
-    pub(super) fn empty_static(layout: Layout) -> Self {
+    pub(in crate::operators) fn empty_static(layout: Layout) -> Self {
         Self::empty(layout)
     }
 
@@ -779,13 +779,13 @@ impl Packed {
             Words::Wide(v) => append(v, &self.layout, n, readers),
         }
     }
-    pub(super) fn compatible(&self, other: &Self) -> bool {
+    pub(in crate::operators) fn compatible(&self, other: &Self) -> bool {
         self.layout == other.layout
     }
     pub(super) fn empty_like(&self) -> Self {
         Self::empty(self.layout.clone())
     }
-    pub(super) fn len(&self) -> usize {
+    pub(in crate::operators) fn len(&self) -> usize {
         match &self.words {
             Words::Small(w) => w.len(),
             Words::Large(w) => w.len(),
@@ -799,7 +799,7 @@ impl Packed {
             Words::Wide(w) => w.reserve(extra),
         }
     }
-    pub(super) fn equal(&self, i: usize, other: &Self, j: usize) -> bool {
+    pub(in crate::operators) fn equal(&self, i: usize, other: &Self, j: usize) -> bool {
         match (&self.words, &other.words) {
             (Words::Small(a), Words::Small(b)) => a[i] == b[j],
             (Words::Large(a), Words::Large(b)) => a[i] == b[j],
@@ -809,7 +809,7 @@ impl Packed {
     }
 
     #[inline]
-    pub(super) fn small_words(&self) -> Option<&[u64]> {
+    pub(in crate::operators) fn small_words(&self) -> Option<&[u64]> {
         match &self.words {
             Words::Small(words) => Some(words.as_slice()),
             _ => None,
@@ -856,7 +856,7 @@ impl Packed {
             _ => Self::empty(layout),
         }
     }
-    pub(super) fn batch_static(
+    pub(in crate::operators) fn batch_static(
         layout: Layout,
         readers: &[KeyColReader<'_>],
         n: usize,
@@ -888,7 +888,7 @@ impl Packed {
             }
         }
     }
-    pub(super) fn batch(
+    pub(in crate::operators) fn batch(
         tables: &[GenericAggTable],
         readers: &[KeyColReader<'_>],
         n: usize,
@@ -939,7 +939,7 @@ pub(super) fn fill_static_hashes_with_scratch(
 }
 
 impl GenericAggTable {
-    pub(super) fn probe_batch(
+    pub(in crate::operators) fn probe_batch(
         &mut self,
         batch: Option<&Packed>,
         readers: &[KeyColReader<'_>],

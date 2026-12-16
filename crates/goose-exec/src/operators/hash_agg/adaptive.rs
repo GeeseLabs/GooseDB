@@ -193,16 +193,8 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
     }
 
     pub(super) fn new_local(cfg: &K::Config, specs: Arc<Vec<AggSpec>>) -> Self {
-        Self::new_local_with_cap(cfg, specs, 64)
-    }
-
-    pub(super) fn new_local_with_cap(
-        cfg: &K::Config,
-        specs: Arc<Vec<AggSpec>>,
-        init_cap: usize,
-    ) -> Self {
         Self::Local {
-            table: AggHashTable::with_config(cfg, specs, init_cap),
+            table: AggHashTable::with_config(cfg, specs, 64),
             hash_buf: Vec::new(),
             gids_buf: Vec::new(),
             rows_seen: 0,
@@ -493,7 +485,7 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
     }
 }
 
-pub(super) fn estimate_remaining_groups(
+pub(in crate::operators) fn estimate_remaining_groups(
     added: usize,
     first_rows: usize,
     remaining_rows: usize,
@@ -507,7 +499,10 @@ pub(super) fn estimate_remaining_groups(
 }
 
 /// Keep the same base and donor order across local, partitioned and radix merges.
-pub(super) fn take_largest<T>(inputs: &mut Vec<T>, group_count: impl Fn(&T) -> usize) -> Option<T> {
+pub(in crate::operators) fn take_largest<T>(
+    inputs: &mut Vec<T>,
+    group_count: impl Fn(&T) -> usize,
+) -> Option<T> {
     let (index, _) = inputs
         .iter()
         .enumerate()

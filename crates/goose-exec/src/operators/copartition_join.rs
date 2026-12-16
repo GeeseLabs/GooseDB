@@ -40,34 +40,34 @@ use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
 use parking_lot::Mutex;
 
-use super::adaptive::AdaptiveState;
-use super::adaptive::DriverAggState;
-use super::exec::HashAggExec;
-use super::exec::est_agg_entry_bytes;
-use super::exec::est_table_logical_entry_bytes;
-use super::packed;
-use super::shared::PartitionPiece;
-use super::shared::RadixFinalizeStats;
-use super::shared::SavedLocal;
-use super::shared::fill_row_hashes;
-use super::shared::pre_adopt_partition_utf8_slabs;
-use super::shared::split_locals_parallel;
-use super::shared::update_accs_from_stage;
-use super::slot::AggSpec;
-use super::slot::HashAggMode;
-use super::table::AggHashTable;
-use super::table::GenericAggTable;
-use super::table::GroupKeyStore;
-use super::table::I64AggTable;
-use super::table::I64KeyStore;
-use super::table::KeyColReader;
-use super::table::ResolvedKeyVec;
-use super::table::RowKeyStore;
-use super::table::StoredKeyCol;
-use super::table::StringArena;
-use super::table::Utf8AggTable;
-use super::table::Utf8KeyStore;
-use super::table::integral_group_key;
+use super::hash_agg::adaptive::AdaptiveState;
+use super::hash_agg::adaptive::DriverAggState;
+use super::hash_agg::exec::HashAggExec;
+use super::hash_agg::exec::est_agg_entry_bytes;
+use super::hash_agg::exec::est_table_logical_entry_bytes;
+use super::hash_agg::packed;
+use super::hash_agg::shared::PartitionPiece;
+use super::hash_agg::shared::RadixFinalizeStats;
+use super::hash_agg::shared::SavedLocal;
+use super::hash_agg::shared::fill_row_hashes;
+use super::hash_agg::shared::pre_adopt_partition_utf8_slabs;
+use super::hash_agg::shared::split_locals_parallel;
+use super::hash_agg::shared::update_accs_from_stage;
+use super::hash_agg::slot::AggSpec;
+use super::hash_agg::slot::HashAggMode;
+use super::hash_agg::table::AggHashTable;
+use super::hash_agg::table::GenericAggTable;
+use super::hash_agg::table::GroupKeyStore;
+use super::hash_agg::table::I64AggTable;
+use super::hash_agg::table::I64KeyStore;
+use super::hash_agg::table::KeyColReader;
+use super::hash_agg::table::ResolvedKeyVec;
+use super::hash_agg::table::RowKeyStore;
+use super::hash_agg::table::StoredKeyCol;
+use super::hash_agg::table::StringArena;
+use super::hash_agg::table::Utf8AggTable;
+use super::hash_agg::table::Utf8KeyStore;
+use super::hash_agg::table::integral_group_key;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
@@ -450,13 +450,17 @@ fn finalize_side_partition<K, P, F>(
 where
     K: GroupKeyStore,
     P: Fn(&mut AggHashTable<K>, &[PartitionPiece]),
-    F: Fn(&mut AggHashTable<K>, &mut Vec<u32>, PartitionPiece) -> super::shared::StagePart,
+    F: Fn(
+        &mut AggHashTable<K>,
+        &mut Vec<u32>,
+        PartitionPiece,
+    ) -> super::hash_agg::shared::StagePart,
 {
     let t0 = Instant::now();
     let SidePartition { mut locals, stages } = part;
     let total_staged: usize = stages.iter().map(|s| s.part.num_rows).sum();
     let p1_raw_groups: usize = locals.iter().map(|t| t.num_groups).sum();
-    let mut tbl = super::adaptive::take_largest(&mut locals, |table| table.num_groups)
+    let mut tbl = super::hash_agg::adaptive::take_largest(&mut locals, |table| table.num_groups)
         .unwrap_or_else(|| AggHashTable::with_config(cfg, Arc::clone(specs), 16));
     for mut other in locals {
         tbl.merge_from(&mut other, charge)?;
@@ -548,7 +552,7 @@ where
         consumed_rows = consumed_rows.saturating_add(n);
         if !extrapolated && (!piece_final_stage || seen_pieces >= 1) {
             extrapolated = true;
-            let extra = super::adaptive::estimate_remaining_groups(
+            let extra = super::hash_agg::adaptive::estimate_remaining_groups(
                 tbl.num_groups - groups_before,
                 n,
                 total_staged.saturating_sub(consumed_rows),
