@@ -90,6 +90,43 @@ pub struct DispatchObserver {
     pub emit: fn(&str, u64, DispatchEvent<'_>),
 }
 
+/// Distribution chosen for a hash join between two distributed inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JoinDistribution {
+    /// Compare broadcast and repartition exchange costs.
+    #[default]
+    CostBased,
+    /// Replicate the smaller input whenever the join type allows replicating it.
+    BroadcastSmaller,
+    /// Hash-partition both inputs whenever the join has hashable keys.
+    Repartition,
+}
+
+/// Aggregation phases chosen for a grouped aggregate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AggregatePhases {
+    /// Choose from the input distribution and the estimated exchange bytes.
+    #[default]
+    CostBased,
+    /// Gather each group's raw rows on one owner and aggregate them once.
+    Single,
+    /// Reduce rows to partial states before merging them, whenever every aggregate is
+    /// decomposable, including on one worker.
+    Split,
+}
+
+/// Diagnostic overrides for physical planning. The default keeps every cost-based choice.
+/// Other values force a legal alternative so tests can compare query results across plans.
+/// They are not tuning settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PlanOverrides {
+    pub join_distribution: JoinDistribution,
+    /// Reverse the build and probe inputs of each hash join whose inputs can swap without
+    /// changing how the join is distributed.
+    pub flip_join_build: bool,
+    pub aggregate_phases: AggregatePhases,
+}
+
 #[derive(Debug, Clone)]
 pub struct ExecutionConfig {
     /// Correlate an external job with each distributed execution, including restarts.
@@ -148,6 +185,8 @@ pub struct ExecutionConfig {
     pub distributed_worker_cores: Option<usize>,
     /// Optional git commit identifier emitted in execution flow sampling headers.
     pub build_commit: Option<String>,
+    /// Diagnostic physical planning overrides.
+    pub plan_overrides: PlanOverrides,
 }
 
 // Overpartition each driver so skewed hash buckets can be scheduled independently.
@@ -239,6 +278,7 @@ impl Default for ExecutionConfig {
             query_hash: None,
             distributed_worker_cores: None,
             build_commit: None,
+            plan_overrides: PlanOverrides::default(),
         }
     }
 }
@@ -372,8 +412,11 @@ impl ExecutionConfig {
     }
 
     /// Dynamic broadcast threshold capped by the configured stage/query memory
-    /// pool and cluster worker width.
+    /// pool and cluster worker width. Forced repartitioning disables broadcasts.
     pub fn effective_broadcast_threshold_bytes(&self, workers: usize) -> u64 {
+        if self.plan_overrides.join_distribution == JoinDistribution::Repartition {
+            return 0;
+        }
         let mem_limit = self
             .remote_stage_memory_limit_bytes
             .or(self.memory_limit_bytes)
