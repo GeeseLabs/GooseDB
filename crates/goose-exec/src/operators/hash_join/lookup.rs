@@ -822,6 +822,7 @@ impl Lookup {
         }
     }
 
+    #[cfg(feature = "test-utils")]
     pub fn unique_direct_info(&self) -> Option<(u64, &[u32], DataType)> {
         match self.storage {
             Storage::Direct { min, .. } if self.next.is_empty() => {

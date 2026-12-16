@@ -1108,10 +1108,9 @@ impl HashAggExec {
                 &flat_holder
             }
         };
-        let FlatVector::Utf8 { views, nulls, .. } = flat else {
+        let FlatVector::Utf8 { nulls, .. } = flat else {
             unreachable!()
         };
-        let v_slice = views.as_slice();
         match adaptive {
             AdaptiveState::Local {
                 table,
@@ -1120,14 +1119,6 @@ impl HashAggExec {
                 rows_seen,
             } => {
                 *rows_seen += active_n;
-                if active_indices.is_empty()
-                    && nulls.is_none()
-                    && self.fast_paths.enabled(FastPath::AggUtf8Inline)
-                    && table.try_inline_groups(v_slice, gids_buf)
-                {
-                    self.fast_paths.record(FastPath::AggUtf8Inline);
-                    return values_in.update_accs(&mut table.accs, gids_buf, active_indices);
-                }
                 hash_buf.resize(num_rows, 0);
                 hash_vector(key_vec, hash_buf, false);
                 table.probe_utf8_batch(
