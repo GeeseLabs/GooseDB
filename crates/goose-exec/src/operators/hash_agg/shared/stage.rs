@@ -87,7 +87,7 @@ pub(super) fn remap_view(mut v: StringView, remap: &[u32]) -> StringView {
 }
 
 /// Columnar staging buffer for one radix partition of one driver.
-pub(in super::super) enum StageCol {
+pub(in crate::operators) enum StageCol {
     Values(ColumnBuilder),
     // The driver adopts each source slab once across all radix partitions.
     Views {
@@ -197,7 +197,10 @@ impl StageCol {
         Ok(())
     }
 
-    pub(in super::super) fn into_vector(self, slabs: Option<&Arc<Vec<StringBuffer>>>) -> Vector {
+    pub(in crate::operators) fn into_vector(
+        self,
+        slabs: Option<&Arc<Vec<StringBuffer>>>,
+    ) -> Vector {
         match self {
             Self::Values(builder) => builder.finish(),
             Self::Views {
@@ -244,7 +247,7 @@ pub(in super::super) fn radix_stage_needs_hashes(key_types: &[DataType]) -> bool
             .any(|dt| matches!(dt, DataType::Utf8 | DataType::Binary | DataType::Variant))
 }
 
-pub(in super::super) fn fill_row_hashes(
+pub(in crate::operators) fn fill_row_hashes(
     part: &mut StagePart,
     packed: Option<&packed::Packed>,
     has_static_layout: bool,
@@ -264,12 +267,12 @@ pub(in super::super) fn fill_row_hashes(
     hashes
 }
 
-pub(in super::super) struct StagePart {
+pub(in crate::operators) struct StagePart {
     pub(super) charge: Option<MemoryReservation>,
-    pub(in super::super) num_rows: usize,
-    pub(in super::super) hashes: Vec<u64>,
-    pub(in super::super) key_cols: Vec<StageCol>,
-    pub(in super::super) arg_cols: Vec<Option<StageCol>>,
+    pub(in crate::operators) num_rows: usize,
+    pub(in crate::operators) hashes: Vec<u64>,
+    pub(in crate::operators) key_cols: Vec<StageCol>,
+    pub(in crate::operators) arg_cols: Vec<Option<StageCol>>,
 }
 
 impl StagePart {
@@ -286,40 +289,27 @@ impl StagePart {
     }
 
     pub(super) fn new(key_types: &[DataType], arg_types: &[Option<DataType>]) -> Self {
-        Self::with_capacity(key_types, arg_types, false, 0)
-    }
-
-    pub(super) fn with_capacity(
-        key_types: &[DataType],
-        arg_types: &[Option<DataType>],
-        store_hashes: bool,
-        cap: usize,
-    ) -> Self {
         Self {
             charge: None,
             num_rows: 0,
-            hashes: if store_hashes {
-                Vec::with_capacity(cap)
-            } else {
-                Vec::new()
-            },
+            hashes: Vec::new(),
             key_cols: key_types
                 .iter()
-                .map(|dt| StageCol::with_capacity(dt, cap))
+                .map(|dt| StageCol::with_capacity(dt, 0))
                 .collect(),
             arg_cols: arg_types
                 .iter()
-                .map(|opt| opt.as_ref().map(|dt| StageCol::with_capacity(dt, cap)))
+                .map(|opt| opt.as_ref().map(|dt| StageCol::with_capacity(dt, 0)))
                 .collect(),
         }
     }
 }
 
-pub(in super::super) struct PartitionPiece {
-    pub(in super::super) part: StagePart,
-    pub(in super::super) final_stage: bool,
-    pub(in super::super) key_utf8_bufs: Arc<Vec<Option<Arc<Vec<StringBuffer>>>>>,
-    pub(in super::super) arg_utf8_bufs: Arc<Vec<Option<Arc<Vec<StringBuffer>>>>>,
+pub(in crate::operators) struct PartitionPiece {
+    pub(in crate::operators) part: StagePart,
+    pub(in crate::operators) final_stage: bool,
+    pub(in crate::operators) key_utf8_bufs: Arc<Vec<Option<Arc<Vec<StringBuffer>>>>>,
+    pub(in crate::operators) arg_utf8_bufs: Arc<Vec<Option<Arc<Vec<StringBuffer>>>>>,
 }
 
 impl PartitionPiece {
@@ -375,9 +365,9 @@ impl PartitionPiece {
 }
 
 pub(crate) struct DriverRadixStage {
-    pub(in super::super) saved_local: Option<SavedLocal>,
+    pub(in crate::operators) saved_local: Option<SavedLocal>,
     pub(super) saved_local_bytes: usize,
-    pub(in super::super) local_rows_seen: usize,
+    pub(in crate::operators) local_rows_seen: usize,
     pub(super) num_partitions: usize,
     pub(super) store_hashes: bool,
     pub(super) single_null_route: bool,
@@ -456,7 +446,7 @@ impl DriverRadixStage {
         }
     }
 
-    pub(in super::super) fn into_pieces(self) -> impl Iterator<Item = (usize, PartitionPiece)> {
+    pub(in crate::operators) fn into_pieces(self) -> impl Iterator<Item = (usize, PartitionPiece)> {
         let freeze = |cols: Vec<Option<DriverUtf8Slabs>>| {
             Arc::new(
                 cols.into_iter()
@@ -758,7 +748,7 @@ pub(super) fn scatter_column(
 
 /// Pre-adopts any `StringBuffer` slab shared across multiple drivers in a partition so
 /// even driver 0's out-of-line strings never copy bytes into `StringArena::tail`.
-pub(in super::super) fn pre_adopt_partition_utf8_slabs(
+pub(in crate::operators) fn pre_adopt_partition_utf8_slabs(
     arena: &mut StringArena,
     pieces: &[PartitionPiece],
     col_idx: usize,

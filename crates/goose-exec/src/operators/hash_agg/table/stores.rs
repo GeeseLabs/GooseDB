@@ -21,9 +21,9 @@ use super::*;
 
 pub(crate) struct I64KeyStore {
     key_type: DataType,
-    pub(in super::super) keys: Vec<i64>,
+    pub(in crate::operators) keys: Vec<i64>,
     index_origin: i64,
-    pub(in super::super) index: Vec<u32>,
+    pub(in crate::operators) index: Vec<u32>,
     next_index_check: usize,
     null_group: Option<u32>,
 }
@@ -67,7 +67,7 @@ impl I64KeyStore {
         }
     }
     #[inline]
-    pub(in super::super) fn index_slot(&self, key: i64) -> usize {
+    pub(in crate::operators) fn index_slot(&self, key: i64) -> usize {
         usize::try_from(key.wrapping_sub(self.index_origin) as u64).unwrap_or(usize::MAX)
     }
 
@@ -202,7 +202,7 @@ impl GroupKeyStore for I64KeyStore {
     }
 }
 
-pub(in super::super) fn integral_group_key(dt: &DataType) -> bool {
+pub(in crate::operators) fn integral_group_key(dt: &DataType) -> bool {
     dt.is_integer() || matches!(dt, DataType::Date32 | DataType::TimestampMicros)
 }
 
@@ -240,7 +240,7 @@ pub(in super::super) fn integer_group_ids<K: Copy + Eq>(
 }
 
 impl I64AggTable {
-    pub(in super::super) fn probe_integer_batch(
+    pub(in crate::operators) fn probe_integer_batch(
         &mut self,
         flat: &FlatVector,
         hashes: Option<&[u64]>,
@@ -345,8 +345,8 @@ impl I64AggTable {
 // ---- Utf8KeyStore ----------------------------------------------------------
 
 pub(crate) struct Utf8KeyStore {
-    pub(in super::super) views: Vec<StringView>,
-    pub(in super::super) arena: StringArena,
+    pub(in crate::operators) views: Vec<StringView>,
+    pub(in crate::operators) arena: StringArena,
     null_group: Option<u32>,
 }
 
@@ -567,7 +567,7 @@ impl Utf8AggTable {
             .find_or_insert_null(&mut self.num_groups, &mut self.hashes, &mut self.accs)
     }
 
-    pub(in super::super) fn probe_utf8_batch(
+    pub(in crate::operators) fn probe_utf8_batch(
         &mut self,
         flat: &FlatVector,
         hashes: &[u64],
@@ -644,11 +644,11 @@ impl Utf8AggTable {
 pub(crate) struct RowKeyStore {
     pub(in super::super) dictionaries: [Weak<FlatVector>; 2],
     pub(in super::super) pair_groups: Vec<u32>,
-    pub(in super::super) key_cols: Vec<StoredKeyCol>,
+    pub(in crate::operators) key_cols: Vec<StoredKeyCol>,
     pub(in super::super) key_types: Vec<DataType>,
-    pub(in super::super) compare_order: Vec<usize>,
-    pub(in super::super) packed: Option<packed::Packed>,
-    pub(in super::super) batch_scratch: Option<packed::Packed>,
+    pub(in crate::operators) compare_order: Vec<usize>,
+    pub(in crate::operators) packed: Option<packed::Packed>,
+    pub(in crate::operators) batch_scratch: Option<packed::Packed>,
 }
 
 impl RowKeyStore {
@@ -686,7 +686,7 @@ impl RowKeyStore {
             .collect()
     }
 
-    pub(in super::super) fn prepare_batch_readers(
+    pub(in crate::operators) fn prepare_batch_readers(
         &mut self,
         readers: &[KeyColReader<'_>],
         headroom: usize,

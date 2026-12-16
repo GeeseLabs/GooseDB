@@ -1062,14 +1062,14 @@ const UNMANAGED_ALLOWLIST: &[(&str, usize, usize, usize)] = &[
     ("crates/goose-exec/src/engine/witness.rs", 2, 0, 0),
     ("crates/goose-exec/src/engine/witness/stacked.rs", 2, 0, 0),
     ("crates/goose-exec/src/flow.rs", 1, 0, 1),
-    ("crates/goose-exec/src/operators/expand.rs", 1, 0, 0),
-    ("crates/goose-exec/src/operators/filter.rs", 1, 0, 0),
     (
-        "crates/goose-exec/src/operators/hash_agg/copartition_join.rs",
+        "crates/goose-exec/src/operators/copartition_join.rs",
         2,
         0,
         0,
     ),
+    ("crates/goose-exec/src/operators/expand.rs", 1, 0, 0),
+    ("crates/goose-exec/src/operators/filter.rs", 1, 0, 0),
     ("crates/goose-exec/src/operators/hash_agg/exec.rs", 2, 0, 0),
     ("crates/goose-exec/src/operators/hash_agg/spill.rs", 3, 0, 0),
     (

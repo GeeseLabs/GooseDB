@@ -38,10 +38,10 @@ use goose_vector::VariantSlice;
 use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
 
-pub(super) use self::arena::*;
-pub(super) use self::key_col::*;
+pub(in crate::operators) use self::arena::*;
+pub(in crate::operators) use self::key_col::*;
 pub(crate) use self::stores::GenericAggTable;
-pub(super) use self::stores::*;
+pub(in crate::operators) use self::stores::*;
 use super::packed;
 use super::probe;
 use super::slot::AggSpec;
@@ -139,12 +139,12 @@ pub(super) fn slot_hash(hash: u64) -> u64 {
 }
 
 pub(crate) struct AggHashTable<K: GroupKeyStore> {
-    pub(super) slots: Vec<u32>,
-    pub(super) hashes: Vec<u64>,
+    pub(in crate::operators) slots: Vec<u32>,
+    pub(in crate::operators) hashes: Vec<u64>,
     pub(crate) num_groups: usize,
-    pub(super) rehash_count: u64,
-    pub(super) keys: K,
-    pub(super) accs: ColumnarAccs,
+    pub(in crate::operators) rehash_count: u64,
+    pub(in crate::operators) keys: K,
+    pub(in crate::operators) accs: ColumnarAccs,
 }
 
 impl<K: GroupKeyStore> AggHashTable<K> {
@@ -170,7 +170,11 @@ impl<K: GroupKeyStore> AggHashTable<K> {
             .saturating_add(accs_bytes)
     }
 
-    pub(super) fn with_config(cfg: &K::Config, specs: Arc<Vec<AggSpec>>, init_cap: usize) -> Self {
+    pub(in crate::operators) fn with_config(
+        cfg: &K::Config,
+        specs: Arc<Vec<AggSpec>>,
+        init_cap: usize,
+    ) -> Self {
         let cap = init_cap.max(16).next_power_of_two();
         Self {
             slots: vec![u32::MAX; cap],
@@ -185,7 +189,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
     /// The value whose low bits select a group's home slot. Every probe and
     /// rehash of this table must derive both slot and tag from it.
     #[inline(always)]
-    pub(super) fn slot_key(hash: u64) -> u64 {
+    pub(in crate::operators) fn slot_key(hash: u64) -> u64 {
         if K::MIX_SLOTS { slot_hash(hash) } else { hash }
     }
 
@@ -193,7 +197,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
     // factor. String keys use its remaining bits to reject a probe before
     // touching the out-of-line group hash or string descriptor.
     #[inline]
-    pub(super) fn slot_bits(mask: usize, key: u64) -> (u32, u32) {
+    pub(in crate::operators) fn slot_bits(mask: usize, key: u64) -> (u32, u32) {
         let ids = if K::TAG_SLOTS { mask as u32 } else { u32::MAX };
         (ids, (key >> 32) as u32 & !ids)
     }
@@ -347,7 +351,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         )
     }
 
-    pub(super) fn reserve_for_additional(&mut self, extra: usize) {
+    pub(in crate::operators) fn reserve_for_additional(&mut self, extra: usize) {
         if extra == 0 {
             return;
         }
@@ -370,7 +374,7 @@ impl<K: GroupKeyStore> AggHashTable<K> {
         self.accs.reserve(extra);
     }
 
-    pub(super) fn merge_from(
+    pub(in crate::operators) fn merge_from(
         &mut self,
         other: &mut Self,
         retained: &mut crate::memory_pool::MemoryReservation,
