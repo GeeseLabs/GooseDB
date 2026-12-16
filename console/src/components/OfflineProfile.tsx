@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
+import { fmtBytes } from "../lib/format";
+import { endpointLabel, summarizeShuffle } from "../lib/shuffleHeatmap";
 import type { CriticalPath, ProfileNodeDto, TaskAttempt, TaskStage } from "../types";
 import { ProfileDag } from "./ProfileDag";
 import { ShuffleHeatmap } from "./ShuffleHeatmap";
-import { endpointLabel, summarizeShuffle } from "../lib/shuffleHeatmap";
 
 interface Details { operator_id?: string; input_rows?: number; output_rows?: number; pipeline?: number; driver?: number }
 interface Bucket { count: number; states: Record<string, number> }
@@ -100,10 +101,53 @@ function firstVisible(bars: Bar[], start: number) {
   return low;
 }
 
+function useContainerWidth(ref: React.RefObject<HTMLDivElement | null>): number {
+  const [pixels, setPixels] = useState(800);
+  useEffect(() => {
+    if (!ref.current) return;
+    const observer = new ResizeObserver(([entry]) => setPixels(Math.max(1, Math.floor(entry.contentRect.width))));
+    observer.observe(ref.current);
+    return () => observer.disconnect();
+  }, [ref]);
+  return pixels;
+}
+
+function ZoomToolbar({ extent, window: [start, end], setWindow, label, panLabel }: {
+  extent: number; window: [number, number]; setWindow: (next: [number, number]) => void; label: string; panLabel: string;
+}) {
+  const duration = end - start;
+  const zoom = (factor: number) => {
+    const size = Math.min(extent, Math.max(duration * factor, extent / 1_000_000));
+    const left = Math.max(0, Math.min(extent - size, start + (duration - size) / 2));
+    setWindow([left, left + size]);
+  };
+  return <div className="offline-tools">
+    <button type="button" onClick={() => zoom(0.5)}>Zoom in</button>
+    <button type="button" disabled={duration >= extent} onClick={() => zoom(2)}>Zoom out</button>
+    <button type="button" disabled={duration >= extent} onClick={() => setWindow([0, extent])}>Reset</button>
+    <span>{label}</span>
+    {duration < extent && <input type="range" aria-label={panLabel} min="0" max={extent - duration} step="any" value={start}
+      onChange={(e) => { const left = Number(e.target.value); setWindow([left, left + duration]); }} />}
+  </div>;
+}
+
+function ActiveOperatorsTable({ title, operators }: { title: string; operators: ActiveOperator[] }) {
+  if (operators.length === 0) return null;
+  return <>
+    <h4>{title}</h4>
+    <table className="goose-table">
+      <thead><tr><th>Operator</th><th>Phase</th><th>State</th><th>Instance</th><th>Active threads</th></tr></thead>
+      <tbody>{operators.map((op, i) => <tr key={i}>
+        <td>{op.operator}</td><td>{op.phase ?? "–"}</td><td>{op.state}</td><td>{op.operator_id ?? "–"}</td><td>{op.threads}</td>
+      </tr>)}</tbody>
+    </table>
+  </>;
+}
+
 function ProfileChart({ chart, onSelect, focus }: { chart: Chart; onSelect: (s: Selection) => void; focus?: Focus }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const container = useRef<HTMLDivElement>(null);
-  const [pixels, setPixels] = useState(800);
+  const pixels = useContainerWidth(container);
   const [window, setWindow] = useState<[number, number]>([0, chart.extent]);
   const [selected, setSelected] = useState<{ lane: string; bar: Bar } | null>(null);
   const [start, end] = window;
@@ -111,13 +155,6 @@ function ProfileChart({ chart, onSelect, focus }: { chart: Chart; onSelect: (s: 
   const margin = Math.min(190, Math.floor(pixels * .28));
   const plotWidth = Math.max(1, pixels - margin);
   const height = chart.lanes.length * laneHeight;
-
-  useEffect(() => {
-    if (!container.current) return;
-    const observer = new ResizeObserver(([entry]) => setPixels(Math.max(1, Math.floor(entry.contentRect.width))));
-    observer.observe(container.current);
-    return () => observer.disconnect();
-  }, []);
 
   useEffect(() => {
     const el = canvas.current;
@@ -170,25 +207,12 @@ function ProfileChart({ chart, onSelect, focus }: { chart: Chart; onSelect: (s: 
     const bar = lane.bars[firstVisible(lane.bars, time)];
     return bar && bar.start <= time ? { lane: lane.name, bar } : null;
   }
-  function zoom(factor: number) {
-    const size = Math.min(chart.extent, Math.max(duration * factor, chart.extent / 1_000_000));
-    const left = Math.max(0, Math.min(chart.extent - size, start + (duration - size) / 2));
-    setWindow([left, left + size]);
-  }
 
   return <section className="offline-chart">
     <h2>{chart.title}</h2>
     {chart.extent > 0 && chart.lanes.length ? <>
-      <div className="offline-tools">
-        <button type="button" onClick={() => zoom(.5)}>Zoom in</button>
-        <button type="button" disabled={duration >= chart.extent} onClick={() => zoom(2)}>Zoom out</button>
-        <button type="button" disabled={duration >= chart.extent} onClick={() => setWindow([0, chart.extent])}>Reset</button>
-        <span>{start.toLocaleString()}–{end.toLocaleString()} {chart.unit}</span>
-        {duration < chart.extent && <input type="range" aria-label={`Pan ${chart.title}`} min="0" max={chart.extent - duration} step="any" value={start} onChange={(e) => {
-          const left = Number(e.target.value);
-          setWindow([left, left + duration]);
-        }} />}
-      </div>
+      <ZoomToolbar extent={chart.extent} window={window} setWindow={setWindow}
+        label={`${start.toLocaleString()}–${end.toLocaleString()} ${chart.unit}`} panLabel={`Pan ${chart.title}`} />
       <div ref={container} className="offline-lanes">
         <canvas ref={canvas} style={{ width: "100%", height }} aria-label={chart.title}
           onMouseMove={(event) => setSelected(hit(event))}
@@ -341,13 +365,6 @@ function StageTails({stage}: {stage: TaskStage}) {
   </details>;
 }
 
-function fmtBytes(bytes: number | null | undefined) {
-  if (bytes == null) return "–";
-  const gib = bytes / (1024 * 1024 * 1024);
-  if (gib >= 1) return `${gib.toFixed(2)} GiB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
-}
-
 const memSeries: { key: keyof MemoryPoint; label: string; color: string }[] = [
   { key: "rss_bytes", label: "OS RSS", color: "#18181b" },
   { key: "resident_bytes", label: "jemalloc resident", color: "#2563eb" },
@@ -359,7 +376,7 @@ const memSeries: { key: keyof MemoryPoint; label: string; color: string }[] = [
 function MemoryTimeline({ memory }: { memory: MemoryReport }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const container = useRef<HTMLDivElement>(null);
-  const [pixels, setPixels] = useState(800);
+  const pixels = useContainerWidth(container);
   const [window, setWindow] = useState<[number, number]>([0, memory.extent_us]);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [start, end] = window;
@@ -382,13 +399,6 @@ function MemoryTimeline({ memory }: { memory: MemoryReport }) {
       s.retained_bytes ?? 0,
     ]),
   );
-
-  useEffect(() => {
-    if (!container.current) return;
-    const observer = new ResizeObserver(([entry]) => setPixels(Math.max(1, Math.floor(entry.contentRect.width))));
-    observer.observe(container.current);
-    return () => observer.disconnect();
-  }, []);
 
   useEffect(() => {
     const el = canvas.current;
@@ -501,12 +511,6 @@ function MemoryTimeline({ memory }: { memory: MemoryReport }) {
     return best;
   }
 
-  function zoom(factor: number) {
-    const size = Math.min(memory.extent_us, Math.max(duration * factor, memory.extent_us / 1_000_000));
-    const left = Math.max(0, Math.min(memory.extent_us - size, start + (duration - size) / 2));
-    setWindow([left, left + size]);
-  }
-
   const hovered = hoverIdx != null ? memory.samples[hoverIdx] : null;
   const peak = memory.peak_rss;
 
@@ -532,16 +536,8 @@ function MemoryTimeline({ memory }: { memory: MemoryReport }) {
       </span>}
     </div>
     {memory.samples.length > 0 && memory.extent_us > 0 && <>
-      <div className="offline-tools">
-        <button type="button" onClick={() => zoom(.5)}>Zoom in</button>
-        <button type="button" disabled={duration >= memory.extent_us} onClick={() => zoom(2)}>Zoom out</button>
-        <button type="button" disabled={duration >= memory.extent_us} onClick={() => setWindow([0, memory.extent_us])}>Reset</button>
-        <span>{(start / 1000).toFixed(1)}–{(end / 1000).toFixed(1)} ms</span>
-        {duration < memory.extent_us && <input type="range" aria-label="Pan Memory timeline" min="0" max={memory.extent_us - duration} step="any" value={start} onChange={(e) => {
-          const left = Number(e.target.value);
-          setWindow([left, left + duration]);
-        }} />}
-      </div>
+      <ZoomToolbar extent={memory.extent_us} window={window} setWindow={setWindow}
+        label={`${(start / 1000).toFixed(1)}–${(end / 1000).toFixed(1)} ms`} panLabel="Pan Memory timeline" />
       <div ref={container}>
         <canvas ref={canvas} style={{ width: "100%", height }} aria-label="Memory timeline"
           onMouseMove={(e) => setHoverIdx(nearest(e))}
@@ -565,24 +561,10 @@ function MemoryTimeline({ memory }: { memory: MemoryReport }) {
           <tr><th>jemalloc retained (virtual)</th><td>{fmtBytes(peak.breakdown.retained_bytes)}</td><td>Virtual address space retained for reuse (<code>stats.retained</code>, not necessarily RSS)</td></tr>
         </tbody>
       </table>
-      {peak.active_operators.length > 0 && <>
-        <h4>Active operators at peak RSS ({(peak.t_us / 1000).toFixed(1)} ms)</h4>
-        <table className="goose-table">
-          <thead><tr><th>Operator</th><th>Phase</th><th>State</th><th>Instance</th><th>Active threads</th></tr></thead>
-          <tbody>{peak.active_operators.map((op, i) => <tr key={i}>
-            <td>{op.operator}</td><td>{op.phase ?? "–"}</td><td>{op.state}</td><td>{op.operator_id ?? "–"}</td><td>{op.threads}</td>
-          </tr>)}</tbody>
-        </table>
-      </>}
-      {memory.peak_allocated && memory.peak_allocated.t_us !== peak.t_us && memory.peak_allocated.active_operators.length > 0 && <>
-        <h4>Active operators at peak jemalloc allocated ({(memory.peak_allocated.t_us / 1000).toFixed(1)} ms, {fmtBytes(memory.peak_allocated.allocated_bytes)})</h4>
-        <table className="goose-table">
-          <thead><tr><th>Operator</th><th>Phase</th><th>State</th><th>Instance</th><th>Active threads</th></tr></thead>
-          <tbody>{memory.peak_allocated.active_operators.map((op, i) => <tr key={i}>
-            <td>{op.operator}</td><td>{op.phase ?? "–"}</td><td>{op.state}</td><td>{op.operator_id ?? "–"}</td><td>{op.threads}</td>
-          </tr>)}</tbody>
-        </table>
-      </>}
+      <ActiveOperatorsTable title={`Active operators at peak RSS (${(peak.t_us / 1000).toFixed(1)} ms)`} operators={peak.active_operators} />
+      {memory.peak_allocated && memory.peak_allocated.t_us !== peak.t_us && (
+        <ActiveOperatorsTable title={`Active operators at peak jemalloc allocated (${(memory.peak_allocated.t_us / 1000).toFixed(1)} ms, ${fmtBytes(memory.peak_allocated.allocated_bytes)})`} operators={memory.peak_allocated.active_operators} />
+      )}
     </details>}
   </section>;
 }

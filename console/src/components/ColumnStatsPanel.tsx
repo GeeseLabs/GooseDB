@@ -1,22 +1,12 @@
 import { X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { api } from "../api";
-import { fmtNum, formatNumericText, isNumericDataType } from "../lib/format";
+import { columnTypeGlyph, fmtNum, formatNumericText } from "../lib/format";
 import { computeColumnStats, type ColumnQuickStats } from "../lib/sql";
 import type { ColumnStatsDto, FieldDto, JobColumnStatsResponse, ResultFilterSpec } from "../types";
 
 interface NormalizedColStat extends ColumnQuickStats {
   distinctCapped?: boolean;
-}
-
-function typeGlyph(rawType: string): string {
-  const label = rawType.toLowerCase();
-  if (isNumericDataType(rawType)) return "123";
-  if (/^(utf8|string|varchar|char|text|largeutf8)/.test(label)) return "Aa";
-  if (/^bool/.test(label)) return "T/F";
-  if (/^(date|time|timestamp|interval|duration)/.test(label)) return "◷";
-  if (/^(struct|list|map|json|array|union)/.test(label)) return "{}";
-  return "·";
 }
 
 function fmtEdge(n: number): string {
@@ -216,7 +206,7 @@ export function ColumnStatsPanel({
             <div key={col.name} className="col-stat-card">
               <div className="col-stat-head">
                 <span className="col-type-icon" aria-hidden="true">
-                  {typeGlyph(col.data_type)}
+                  {columnTypeGlyph(col.data_type)}
                 </span>
                 <span className="col-stat-name" title={col.name}>
                   {col.name}

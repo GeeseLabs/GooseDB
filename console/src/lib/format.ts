@@ -225,6 +225,27 @@ export function isNumericDataType(rawType: string | null | undefined): boolean {
   );
 }
 
+export function columnTypeGlyph(rawType: string): string {
+  const label = rawType.toLowerCase();
+  if (isNumericDataType(rawType)) return "123";
+  if (/^(utf8|string|varchar|char|text|largeutf8)/.test(label)) return "Aa";
+  if (/^bool/.test(label)) return "T/F";
+  if (/^(date|time|timestamp|interval|duration)/.test(label)) return "◷";
+  if (/^(struct|list|map|json|array|union|variant)/.test(label)) return "{}";
+  return "·";
+}
+
+export function downloadBlob(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
 const PLAIN_NUMERIC_RE = /^([+-]?)(\d+)(?:\.(\d+))?$/;
 const SCI_OR_SPECIAL_NUMERIC_RE = /^([+-]?(?:\d+(?:\.\d*)?|\.\d+)[eE][+-]?\d+|NaN|[+-]?Infinity)$/;
 

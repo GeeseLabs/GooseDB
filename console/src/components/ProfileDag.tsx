@@ -15,10 +15,21 @@ import { extractExchangeId, heatStrokeColor, summarizeShuffle } from "../lib/shu
 import type { JobRecord, ProfileNodeDto, RboTraceDto } from "../types";
 import { ShuffleHeatmap } from "./ShuffleHeatmap";
 
-export function HighlightedSql({ sql, wrap = true }: { sql: string; wrap?: boolean }) {
+export function HighlightedSql({
+  sql,
+  wrap = true,
+  className,
+}: {
+  sql: string;
+  wrap?: boolean;
+  className?: string;
+}) {
   const spans = tokenizeSql(sql);
   return (
-    <pre className="plan-pre" style={wrap ? { whiteSpace: "pre-wrap", wordBreak: "break-word" } : undefined}>
+    <pre
+      className={className ? `plan-pre ${className}` : "plan-pre"}
+      style={wrap ? { whiteSpace: "pre-wrap", wordBreak: "break-word" } : undefined}
+    >
       {spans.map((s, i) =>
         s.cls ? (
           <span key={i} className={s.cls}>
@@ -377,17 +388,20 @@ function OperatorDetailPane({ entry, rootWall }: { entry: EnrichedNode; rootWall
   );
 }
 
-function FragmentAttemptsTable({ job }: { job?: JobRecord | null }) {
+export function FragmentAttemptsTable({ job, framed = false }: { job?: JobRecord | null; framed?: boolean }) {
   const attempts = job?.progress?.fragment_attempts ?? [];
   if (attempts.length === 0) {
     return (
-      <div className="p-6 text-center text-[12px]" style={{ color: "var(--ink-3)" }}>
+      <div className={framed ? "text-[12px]" : "p-6 text-center text-[12px]"} style={{ color: "var(--ink-3)" }}>
         Executed locally on coordinator (no distributed fragment attempts recorded).
       </div>
     );
   }
   return (
-    <div className="min-w-0 flex-1 overflow-auto">
+    <div
+      className={framed ? "overflow-x-auto rounded" : "min-w-0 flex-1 overflow-auto"}
+      style={framed ? { border: "1px solid var(--border-soft)" } : undefined}
+    >
       <table className="goose-table">
         <thead>
           <tr>

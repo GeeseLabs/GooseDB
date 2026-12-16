@@ -13,8 +13,8 @@ import {
   X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, ApiError } from "../api";
-import { fmtBytes, fmtMs, fmtNum, isTerminalJobState, quoteIdent, tokenizeSql } from "../lib/format";
+import { api } from "../api";
+import { fmtBytes, fmtMs, fmtNum, isTerminalJobState, quoteIdent } from "../lib/format";
 import {
   buildDescribeSql,
   buildPreviewSql,
@@ -37,6 +37,7 @@ import {
   type TableSummaryTarget,
 } from "../lib/tableSummary";
 import type { JobRecord, TableMaintenanceReport } from "../types";
+import { HighlightedSql } from "./ProfileDag";
 import { ResultGrid } from "./ResultGrid";
 
 type SummaryTab = "profile" | "preview" | "definition";
@@ -368,7 +369,7 @@ export function TableSummaryPanel({
       } catch (err) {
         if (!active || epochRef.current !== myEpoch) return;
         if (err instanceof DOMException && err.name === "AbortError") return;
-        const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : String(err);
+        const msg = err instanceof Error ? err.message : String(err);
         setSummarizeError(msg);
       } finally {
         if (active && epochRef.current === myEpoch) {
@@ -410,7 +411,7 @@ export function TableSummaryPanel({
       } catch (err) {
         if (!active || epochRef.current !== myEpoch) return;
         if (err instanceof DOMException && err.name === "AbortError") return;
-        const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : String(err);
+        const msg = err instanceof Error ? err.message : String(err);
         setPreviewError(msg);
       } finally {
         if (active && epochRef.current === myEpoch) {
@@ -595,29 +596,25 @@ export function TableSummaryPanel({
     () => buildTableDefinitionSql(target, schemaFields),
     [target, schemaFields],
   );
-  const definitionTokens = useMemo(() => tokenizeSql(definitionSql), [definitionSql]);
 
-  const handleCopyName = () => {
-    const text = quoteIdent(target.fq);
+  const copyWithFeedback = (text: string, setCopied: (v: boolean) => void, message: string) => {
     navigator.clipboard.writeText(text).then(
       () => {
-        setCopiedName(true);
-        onToast(`Copied ${text}`);
-        window.setTimeout(() => setCopiedName(false), 1500);
+        setCopied(true);
+        onToast(message);
+        window.setTimeout(() => setCopied(false), 1500);
       },
       () => onToast("Copy unavailable", "warn"),
     );
   };
 
+  const handleCopyName = () => {
+    const text = quoteIdent(target.fq);
+    copyWithFeedback(text, setCopiedName, `Copied ${text}`);
+  };
+
   const handleCopyDdl = () => {
-    navigator.clipboard.writeText(definitionSql).then(
-      () => {
-        setCopiedDdl(true);
-        onToast("Copied table definition SQL");
-        window.setTimeout(() => setCopiedDdl(false), 1500);
-      },
-      () => onToast("Copy unavailable", "warn"),
-    );
+    copyWithFeedback(definitionSql, setCopiedDdl, "Copied table definition SQL");
   };
 
   const handleRefresh = () => {
@@ -1164,17 +1161,7 @@ export function TableSummaryPanel({
                   {copiedDdl ? "Copied" : "Copy DDL"}
                 </button>
               </div>
-              <pre className="plan-pre ts-ddl-pre">
-                {definitionTokens.map((tok, i) =>
-                  tok.cls ? (
-                    <span key={i} className={tok.cls}>
-                      {tok.text}
-                    </span>
-                  ) : (
-                    tok.text
-                  ),
-                )}
-              </pre>
+              <HighlightedSql sql={definitionSql} wrap={false} className="ts-ddl-pre" />
             </div>
 
             {/* Storage & Iceberg Snapshot Summary (when available) */}

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError } from "../../api";
 import { makeEditorIssue } from "../../lib/editorIssue";
-import { isTerminalJobState } from "../../lib/format";
+import { downloadBlob, isTerminalJobState } from "../../lib/format";
 import {
   analyzeNotebook,
   buildCellInputs,
@@ -55,18 +55,6 @@ interface UseSqlNotebookArgs {
   onRenameTab: (id: string, nextTitle: string) => void;
   onJobFinished: () => void;
   onToast: (msg: string, tone?: "ok" | "warn" | "err") => void;
-}
-
-function downloadNotebookFile(filename: string, content: string) {
-  const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  URL.revokeObjectURL(url);
 }
 
 export function useSqlNotebook({
@@ -376,7 +364,7 @@ export function useSqlNotebook({
             allSucceeded = false;
             break;
           }
-          const msg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : String(err);
+          const msg = err instanceof Error ? err.message : String(err);
           const errCode = err instanceof ApiError ? err.code ?? (err.status === 410 ? "EXPIRED" : null) : null;
           const errState: NotebookCellState = {
             ...(liveStates[targetCell.id] ?? defaultCellState()),
@@ -471,7 +459,7 @@ export function useSqlNotebook({
       workspace,
       cells: allNotebookCells,
     });
-    downloadNotebookFile(filename, content);
+    downloadBlob(new Blob([content], { type: "text/plain;charset=utf-8" }), filename);
     onToast(`Exported ${filename}`, "ok");
   }
 
