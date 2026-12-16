@@ -799,6 +799,10 @@ fn run_fuzz_batch(seed_base: u64, count: usize) {
         count < 10 || stats.transformed_plans > 0,
         "expected optimizer to transform at least one plan across {count} seeds"
     );
+    assert_eq!(
+        stats.non_fixpoint_plans, 0,
+        "expected strict 1-pass fixpoint convergence across all {count} seeds (base={seed_base})"
+    );
     eprintln!(
         "sql_metamorphic_fuzzer passed: seeds={}, rows={}, errs={}, transformed={}, non_fixpoint={}, oracle={}, metamorphic={}, 4d={}, families={:?}",
         stats.total,

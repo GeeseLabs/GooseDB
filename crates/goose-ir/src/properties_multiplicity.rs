@@ -13,7 +13,10 @@
 // limitations under the License.
 
 //! Upper and lower row counts and candidate keys proven by relational multiplicity.
+use std::collections::BTreeSet;
+
 use super::LogicalProperties as Facts;
+use super::MAX_FUNCTIONAL_DEPS;
 use super::equal_key_slots;
 use super::is_substitutable_eq_type;
 use super::non_null_domain;
@@ -38,8 +41,37 @@ fn tighter(a: Option<usize>, b: Option<usize>) -> Option<usize> {
     }
 }
 
-fn append_side(out: &mut Facts, side: Facts, offset: usize, nullable: bool) {
+fn append_side(out: &mut Facts, side: Facts, offset: usize, side_width: usize, nullable: bool) {
+    out.functional_deps
+        .append_shifted(&side.functional_deps, offset, nullable, |s| {
+            side.is_non_null(s)
+        });
     if nullable {
+        // Non-null equivalences survive on a NULL-padded side as IS NOT DISTINCT FROM FDs:
+        // matched rows agree on non-null values and padded rows agree on (NULL, NULL).
+        for class in &side.equivalences {
+            if class.len() > 1 && out.functional_deps.len() < MAX_FUNCTIONAL_DEPS {
+                for idx in 0..class.len() {
+                    let from = offset + class[idx];
+                    let to = offset + class[(idx + 1) % class.len()];
+                    out.functional_deps.insert(vec![from], vec![to]);
+                }
+            }
+        }
+        // A non-empty candidate unique key with at least one proven non-null column also
+        // determines every column of the NULL-padded side.
+        if side_width > 0 {
+            let all_side: Vec<usize> = (offset..offset + side_width).collect();
+            for key in side.unique_keys.iter() {
+                if out.functional_deps.len() >= MAX_FUNCTIONAL_DEPS {
+                    break;
+                }
+                if !key.is_empty() && key.iter().any(|&s| side.is_non_null(s)) {
+                    let det = key.iter().map(|&s| offset + s).collect();
+                    out.functional_deps.insert(det, all_side.clone());
+                }
+            }
+        }
         for (i, d) in side.domains {
             out.record_domain(offset + i, nullable_domain(&d));
         }
@@ -159,6 +191,13 @@ pub(super) fn join(
                 let d = r.domain_or_all(i, &field.data_type);
                 l.record_domain(ls.len() + i, if nullable { nullable_domain(&d) } else { d });
             }
+            if residual.is_none() && schema.len() > ls.len() {
+                let lk: Vec<_> = equal_key_slots(on, &[], ls, rs).map(|(a, _)| a).collect();
+                if lk.len() == on.len() {
+                    l.functional_deps
+                        .insert(lk, (ls.len()..schema.len()).collect());
+                }
+            }
             return l;
         }
         Full => {
@@ -166,8 +205,8 @@ pub(super) fn join(
                 min_rows: l.min_rows.max(r.min_rows),
                 ..Facts::default()
             };
-            append_side(&mut out, l, 0, true);
-            append_side(&mut out, r, ls.len(), true);
+            append_side(&mut out, l, 0, ls.len(), true);
+            append_side(&mut out, r, ls.len(), rs.len(), true);
             return out;
         }
         _ => {}
@@ -214,20 +253,65 @@ pub(super) fn join(
         max_rows,
         ..Facts::default()
     };
-    append_side(&mut result, l, 0, kind == Right);
-    append_side(&mut result, r, ls.len(), kind == Left);
-    if matches!(kind, Inner | Cross) {
-        for (a, b) in lk.into_iter().zip(rk) {
-            result.add_equivalence(a, ls.len() + b, &ls.field(a).data_type);
+    append_side(&mut result, l, 0, ls.len(), kind == Right);
+    append_side(&mut result, r, ls.len(), rs.len(), kind == Left);
+    match kind {
+        Inner | Cross => {
+            if one_right && !rs.is_empty() {
+                result
+                    .functional_deps
+                    .insert(lk.clone(), (ls.len()..ls.len() + rs.len()).collect());
+            }
+            if one_left && !ls.is_empty() {
+                result.functional_deps.insert(
+                    rk.iter().map(|&i| ls.len() + i).collect(),
+                    (0..ls.len()).collect(),
+                );
+            }
+            for (a, b) in lk.into_iter().zip(rk) {
+                result.add_equivalence(a, ls.len() + b, &ls.field(a).data_type);
+            }
+            if let Some(pred) = residual {
+                result.apply_filter_predicate(pred, &ls.merge(rs));
+            } else {
+                result.propagate_equivalences();
+            }
         }
-        if let Some(pred) = residual {
-            result.apply_filter_predicate(pred, &ls.merge(rs));
-        } else {
-            result.propagate_equivalences();
+        Left if one_right && residual.is_none() && !rs.is_empty() => {
+            result
+                .functional_deps
+                .insert(lk, (ls.len()..ls.len() + rs.len()).collect());
         }
+        Right if one_left && residual.is_none() && !ls.is_empty() => {
+            result.functional_deps.insert(
+                rk.iter().map(|&i| ls.len() + i).collect(),
+                (0..ls.len()).collect(),
+            );
+        }
+        _ => {}
     }
     result.set_candidate_keys(keys);
     result
+}
+
+fn determinant_separates_branches(det: &[usize], live: &[&Facts], schema: &Schema) -> bool {
+    if det.is_empty() {
+        return false;
+    }
+    for i in 0..live.len() {
+        for j in (i + 1)..live.len() {
+            let disjoint = det.iter().any(|&slot| {
+                let dt = &schema.field(slot).data_type;
+                let di = live[i].domain_or_all(slot, dt);
+                let dj = live[j].domain_or_all(slot, dt);
+                di.intersect(&dj).is_empty()
+            });
+            if !disjoint {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 pub(super) fn union(inputs: impl Iterator<Item = Facts>, schema: &Schema) -> Facts {
@@ -245,16 +329,77 @@ pub(super) fn union(inputs: impl Iterator<Item = Facts>, schema: &Schema) -> Fac
         max_rows,
         ..Facts::default()
     };
+    let live: Vec<&Facts> = inputs.iter().filter(|p| !p.is_contradictory()).collect();
     for (i, f) in schema.fields.iter().enumerate() {
         let dt = &f.data_type;
-        let domain = super::union_domains(
-            dt,
-            inputs
-                .iter()
-                .filter(|p| !p.is_contradictory())
-                .map(|p| p.domain_or_all(i, dt)),
-        );
+        let domain = super::union_domains(dt, live.iter().map(|p| p.domain_or_all(i, dt)));
         out.record_domain(i, domain);
+    }
+    match live.as_slice() {
+        [] => {}
+        [only] => {
+            out.equivalences = only.equivalences.clone();
+            out.functional_deps = only.functional_deps.clone();
+        }
+        branches => {
+            // Preserve equalities that hold across every live branch.
+            for class in &branches[0].equivalences {
+                for idx_a in 0..class.len() {
+                    let a = class[idx_a];
+                    let dt = &schema.field(a).data_type;
+                    if !is_substitutable_eq_type(dt) {
+                        continue;
+                    }
+                    for &b in &class[idx_a + 1..] {
+                        if branches[1..].iter().all(|other| {
+                            other
+                                .equivalence_class(a)
+                                .is_some_and(|c| c.binary_search(&b).is_ok())
+                        }) {
+                            out.add_equivalence(a, b, dt);
+                        }
+                    }
+                }
+            }
+            if !out.equivalences.is_empty() {
+                out.propagate_equivalences();
+            }
+            // Arbitrary FDs are NOT closed under UNION ALL unless every pair of live branches
+            // has strictly disjoint domains on at least one determinant slot.
+            let mut candidates: Vec<Vec<usize>> = branches[0]
+                .functional_deps
+                .iter()
+                .map(|fd| fd.determinant.clone())
+                .chain(branches[0].unique_keys.iter().map(<[usize]>::to_vec))
+                .chain(branches[0].constants.keys().map(|&slot| vec![slot]))
+                .collect();
+            candidates.sort_unstable();
+            candidates.dedup();
+            for det in &candidates {
+                if out.functional_deps.len() >= MAX_FUNCTIONAL_DEPS {
+                    break;
+                }
+                if !determinant_separates_branches(det, branches, schema) {
+                    continue;
+                }
+                let mut common: BTreeSet<usize> =
+                    branches[0].fd_closure_with_width(det, schema.len());
+                for branch in &branches[1..] {
+                    let other = branch.fd_closure_with_width(det, schema.len());
+                    common.retain(|slot| other.contains(slot));
+                    if common.len() <= det.len() {
+                        break;
+                    }
+                }
+                for &d in det {
+                    common.remove(&d);
+                }
+                if !common.is_empty() {
+                    out.functional_deps
+                        .insert(det.clone(), common.into_iter().collect());
+                }
+            }
+        }
     }
     out
 }

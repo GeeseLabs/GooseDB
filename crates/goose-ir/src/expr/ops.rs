@@ -227,6 +227,98 @@ macro_rules! scalar_functions {
     };
 }
 
+impl ScalarFunc {
+    /// Returns true when repeated evaluations with identical argument values are guaranteed
+    /// to yield identical outputs (independent of row order, batch boundaries, or external state).
+    pub const fn is_deterministic(self) -> bool {
+        match self {
+            Self::Unnest | Self::SamplePriority => false,
+            Self::Upper
+            | Self::Lower
+            | Self::Length
+            | Self::Abs
+            | Self::Coalesce
+            | Self::ExtractYear
+            | Self::Substring
+            | Self::Concat
+            | Self::ConcatStrict
+            | Self::Like
+            | Self::Round
+            | Self::NullIf
+            | Self::DateAdd
+            | Self::ExtractMonth
+            | Self::ExtractDay
+            | Self::ParseJson
+            | Self::TryParseJson
+            | Self::ToJson
+            | Self::VariantGet
+            | Self::VariantGetStr
+            | Self::VariantGetField
+            | Self::VariantGetFieldStr
+            | Self::JsonExtract
+            | Self::JsonExtractString
+            | Self::DateParse
+            | Self::FromUnixtime
+            | Self::JsonExtractScalar
+            | Self::VariantTypeof
+            | Self::MakeArray
+            | Self::MakeMap
+            | Self::ArrayElement
+            | Self::ArraySlice
+            | Self::StringSplit
+            | Self::GenerateSeries
+            | Self::Range
+            | Self::TypeOf
+            | Self::DateBin
+            | Self::TimeBucket
+            | Self::ArrayLength
+            | Self::ObjectKeys
+            | Self::IsNullValue
+            | Self::DateTrunc
+            | Self::DateDiff
+            | Self::DatePart
+            | Self::ExtractEpoch
+            | Self::Strftime
+            | Self::Strptime
+            | Self::TryStrptime
+            | Self::Trim
+            | Self::Ltrim
+            | Self::Rtrim
+            | Self::Replace
+            | Self::SplitPart
+            | Self::StartsWith
+            | Self::EndsWith
+            | Self::Contains
+            | Self::Strpos
+            | Self::Lpad
+            | Self::Rpad
+            | Self::Reverse
+            | Self::Left
+            | Self::Right
+            | Self::Repeat
+            | Self::ConcatWs
+            | Self::RegexpMatches
+            | Self::RegexpExtract
+            | Self::RegexpReplace
+            | Self::Floor
+            | Self::Ceil
+            | Self::Trunc
+            | Self::Power
+            | Self::Sqrt
+            | Self::Exp
+            | Self::Ln
+            | Self::Log10
+            | Self::Log2
+            | Self::Sign
+            | Self::Greatest
+            | Self::Least
+            | Self::OctetLength
+            | Self::Hex
+            | Self::Unhex => true,
+        }
+    }
+}
+
 scalar_functions! {
     Upper => "UPPER",
     Lower => "LOWER",
