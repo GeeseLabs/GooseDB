@@ -512,7 +512,7 @@ impl<'a> PhysicalPlanner<'a> {
             }),
             LogicalPlan::Filter { input, predicate } => {
                 let inp = self.plan_with_preference(input, num_workers, sizes, preferred)?;
-                Ok(self.push_filter_into_scan(inp, predicate))
+                Ok(self.elide_exact_scan_filters(inp, predicate))
             }
             LogicalPlan::Project {
                 input,
@@ -749,32 +749,101 @@ impl<'a> PhysicalPlanner<'a> {
         })
     }
 
-    fn push_filter_into_scan(&self, inp: PhysicalPlan, predicate: &Expr) -> PhysicalPlan {
-        let PhysicalPlan::Scan { mut spec } = inp else {
+    /// Elide `FilterExec` conjuncts that the optimizer already pushed into `spec.filters`
+    /// and that the concrete `TableSource` guarantees to evaluate exactly inside
+    /// `MorselScanExec`. Never mutates `spec.filters` and never elides filters above a
+    /// limited scan (`spec.limit.is_some()`), because `LIMIT -> FILTER` is not equivalent
+    /// to `FILTER -> LIMIT`.
+    fn elide_exact_scan_filters(&self, inp: PhysicalPlan, predicate: &Expr) -> PhysicalPlan {
+        let PhysicalPlan::Scan { spec } = inp else {
             return PhysicalPlan::Filter {
                 input: Box::new(inp),
                 predicate: predicate.clone(),
             };
         };
+        if spec.limit.is_some() || spec.filters.is_empty() {
+            return PhysicalPlan::Filter {
+                input: Box::new(PhysicalPlan::Scan { spec }),
+                predicate: predicate.clone(),
+            };
+        }
         let Some(ts) = self.catalog.get(&spec.table_name) else {
             return PhysicalPlan::Filter {
                 input: Box::new(PhysicalPlan::Scan { spec }),
                 predicate: predicate.clone(),
             };
         };
+        let full_schema = &spec.schema;
+        let output_schema = spec
+            .projection
+            .as_ref()
+            .and_then(|indices| full_schema.project(indices).ok());
+        let scan_slots_match = |expr: &Expr| -> bool {
+            let (Some(projected), Some(indices)) =
+                (output_schema.as_ref(), spec.projection.as_deref())
+            else {
+                return true;
+            };
+            !expr.any_expr(&mut |node| {
+                matches!(node, Expr::Column { .. })
+                    && goose_ir::properties::column_slot(node, projected)
+                        .and_then(|i| indices.get(i))
+                        .is_none_or(|&scan_i| {
+                            goose_ir::properties::column_slot(node, full_schema) != Some(scan_i)
+                        })
+            })
+        };
+        let normalize_in_scan = |expr: &Expr| -> Option<Expr> {
+            let mut ok = true;
+            let normalized =
+                goose_ir::transform_expr_up_infallible(expr.clone(), &mut |node| match &node {
+                    Expr::Alias { expr, .. } => goose_ir::Transformed::yes((**expr).clone()),
+                    Expr::Column {
+                        id,
+                        qualifier,
+                        name,
+                        data_type,
+                    } => match full_schema.resolve_column(*id, qualifier.as_deref(), name) {
+                        Some(slot) => goose_ir::Transformed::yes(Expr::Column {
+                            id: ColumnId(slot as u32 + 1),
+                            qualifier: None,
+                            name: full_schema.field(slot).name.clone(),
+                            data_type: data_type.clone(),
+                        }),
+                        None => {
+                            ok = false;
+                            goose_ir::Transformed::no(node)
+                        }
+                    },
+                    _ => goose_ir::Transformed::no(node),
+                })
+                .data;
+            ok.then_some(normalized)
+        };
+        let exact_pushed: Vec<Expr> = spec
+            .filters
+            .iter()
+            .filter(|pushed| ts.supports_exact_filter(pushed))
+            .filter_map(normalize_in_scan)
+            .collect();
+        if exact_pushed.is_empty() {
+            return PhysicalPlan::Filter {
+                input: Box::new(PhysicalPlan::Scan { spec }),
+                predicate: predicate.clone(),
+            };
+        }
         let mut residual = Vec::new();
-        let mut stripped_any = false;
+        let mut elided_any = false;
         for c in split_conjunction(predicate.clone()) {
-            if ts.supports_exact_filter(&c) {
-                if !spec.filters.contains(&c) {
-                    spec.filters.push(c);
-                }
-                stripped_any = true;
+            let covered = scan_slots_match(&c)
+                && normalize_in_scan(&c).is_some_and(|norm| exact_pushed.contains(&norm));
+            if covered {
+                elided_any = true;
             } else {
                 residual.push(c);
             }
         }
-        if !stripped_any {
+        if !elided_any {
             return PhysicalPlan::Filter {
                 input: Box::new(PhysicalPlan::Scan { spec }),
                 predicate: predicate.clone(),
