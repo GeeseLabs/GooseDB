@@ -25,7 +25,7 @@ pub(super) struct SpillCursor<'a> {
 }
 
 impl<'a> SpillCursor<'a> {
-    pub(super) fn new(stage: &'a WindowStage<'a>, run: &'a IndexedRun) -> Self {
+    pub fn new(stage: &'a WindowStage<'a>, run: &'a IndexedRun) -> Self {
         Self {
             run,
             stage,
@@ -61,7 +61,7 @@ impl<'a> SpillCursor<'a> {
         Ok((position - start, true))
     }
 
-    pub(super) fn batch(&self) -> &RowVector {
+    pub fn batch(&self) -> &RowVector {
         self.batch.as_ref().expect("cursor positioned")
     }
 }
@@ -156,7 +156,7 @@ impl WindowStage<'_> {
         Ok(SelectivityVector::from_bitmap(bits.freeze()))
     }
 
-    pub(super) fn eval_value(
+    pub fn eval_value(
         &self,
         batch: &RowVector,
         expr: &Expr,
@@ -206,11 +206,7 @@ pub(super) struct KeyCursor<'a> {
 }
 
 impl<'a> KeyCursor<'a> {
-    pub(super) fn new(
-        stage: &'a WindowStage<'a>,
-        run: &'a IndexedRun,
-        keys: &'a [SortExpr],
-    ) -> Self {
+    pub fn new(stage: &'a WindowStage<'a>, run: &'a IndexedRun, keys: &'a [SortExpr]) -> Self {
         Self {
             compiled: CompiledKeys::sort(keys, &stage.input_schema),
             keys,
@@ -220,7 +216,7 @@ impl<'a> KeyCursor<'a> {
         }
     }
 
-    fn position(&mut self, row: usize) -> exn::Result<usize, ExecError> {
+    pub fn position(&mut self, row: usize) -> exn::Result<usize, ExecError> {
         if !self.input.span.contains(&row) {
             self.values.clear();
             self.memory.clear();
@@ -300,7 +296,7 @@ pub(super) fn scalar_bytes(value: &ScalarValue) -> usize {
     })
 }
 
-pub(super) fn input_allocations(batch: &RowVector) -> goose_ir::hash::TableSet<usize> {
+pub fn input_allocations(batch: &RowVector) -> goose_ir::hash::TableSet<usize> {
     let mut seen = goose_ir::hash::TableSet::default();
     batch.visit_allocations(|id, _| {
         seen.insert(id);
@@ -318,7 +314,7 @@ pub(super) fn vector_bytes(value: &Vector, seen: &mut goose_ir::hash::TableSet<u
     bytes
 }
 
-pub(super) struct ValueCursor<'a> {
+pub struct ValueCursor<'a> {
     input: SpillCursor<'a>,
     expr: Option<(&'a Expr, &'a PreparedValue)>,
     filter: Option<(&'a Expr, &'a PreparedFilter)>,
@@ -328,7 +324,7 @@ pub(super) struct ValueCursor<'a> {
 }
 
 impl<'a> ValueCursor<'a> {
-    pub(super) fn new(
+    pub fn new(
         stage: &'a WindowStage<'a>,
         run: &'a IndexedRun,
         expr: Option<(&'a Expr, &'a PreparedValue)>,
@@ -344,7 +340,7 @@ impl<'a> ValueCursor<'a> {
         }
     }
 
-    pub(super) fn get(&mut self, row: usize) -> exn::Result<ScalarValue, ExecError> {
+    pub fn get(&mut self, row: usize) -> exn::Result<ScalarValue, ExecError> {
         if !self.input.span.contains(&row) {
             self.values = None;
             self.selected = None;
@@ -400,7 +396,7 @@ pub(super) struct OrderedWindow<'a, 'out> {
 }
 
 impl<'a, 'out> OrderedWindow<'a, 'out> {
-    pub(super) fn new(
+    pub fn new(
         stage: &'a WindowStage<'a>,
         run: &'a IndexedRun,
         partition_by: &'a [SortExpr],

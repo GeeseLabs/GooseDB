@@ -34,7 +34,7 @@ pub struct DriverUsage {
     pub runnable: usize,
 }
 
-struct Pending {
+pub struct Pending {
     since: u64,
     state: &'static str,
     deadline: u64,

@@ -94,7 +94,7 @@ pub(super) fn scatter_partition_rows(
     }
 }
 
-pub(crate) enum AdaptiveState<K: GroupKeyStore> {
+pub enum AdaptiveState<K: GroupKeyStore> {
     Local {
         table: AggHashTable<K>,
         hash_buf: Vec<u64>,
@@ -125,11 +125,11 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
         }
     }
 
-    pub(crate) fn approx_memory_bytes(&self) -> usize {
+    pub fn approx_memory_bytes(&self) -> usize {
         self.approx_memory_bytes_dedup(&mut SharedSlabs::default())
     }
 
-    pub(super) fn approx_memory_bytes_dedup(&self, slabs: &mut SharedSlabs) -> usize {
+    pub fn approx_memory_bytes_dedup(&self, slabs: &mut SharedSlabs) -> usize {
         match self {
             Self::Local {
                 table,
@@ -286,7 +286,7 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
         }
     }
 
-    fn promote_if_needed(&mut self, num_partitions: usize, threshold: usize) {
+    pub fn promote_if_needed(&mut self, num_partitions: usize, threshold: usize) {
         if num_partitions <= 1 {
             return;
         }
@@ -296,7 +296,7 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
         }
     }
 
-    fn force_promote(&mut self, num_partitions: usize) {
+    pub fn force_promote(&mut self, num_partitions: usize) {
         if self.is_partitioned() {
             return;
         }
@@ -329,7 +329,7 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
     /// Expands an already-`Partitioned` state to a larger power-of-two `target_partitions`
     /// by splitting each existing partition independently into `target_partitions / old_parts`
     /// sub-partitions, dropping each old partition immediately to bound peak memory.
-    fn repartition_to(&mut self, target_partitions: usize) {
+    pub fn repartition_to(&mut self, target_partitions: usize) {
         let Self::Partitioned {
             partitions,
             part_rows,
@@ -372,7 +372,7 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
         }
     }
 
-    fn mark_radix_decided(&mut self) {
+    pub fn mark_radix_decided(&mut self) {
         if let Self::Partitioned { radix_decided, .. } = self {
             *radix_decided = true;
         }
@@ -569,18 +569,12 @@ macro_rules! on_adaptive {
 }
 
 impl DriverAggState {
-    pub(crate) fn charge_to(
-        &self,
-        reservation: &mut MemoryReservation,
-    ) -> exn::Result<(), ExecError> {
+    pub fn charge_to(&self, reservation: &mut MemoryReservation) -> exn::Result<(), ExecError> {
         let (private, slabs) = self.memory_breakdown();
         reservation.resize_state(private, slabs)
     }
 
-    pub(crate) fn finish_ingest(
-        &mut self,
-        driver: &mut MemoryReservation,
-    ) -> exn::Result<(), ExecError> {
+    pub fn finish_ingest(&mut self, driver: &mut MemoryReservation) -> exn::Result<(), ExecError> {
         match self {
             Self::Radix(s) => return s.finish_ingest(driver),
             Self::Global { .. } => return Ok(()),
@@ -593,7 +587,7 @@ impl DriverAggState {
         Ok(())
     }
 
-    pub(crate) fn memory_breakdown(&self) -> (usize, SharedSlabs) {
+    pub fn memory_breakdown(&self) -> (usize, SharedSlabs) {
         let mut slabs = SharedSlabs::default();
         let total = match self {
             Self::Utf8(s) => s.approx_memory_bytes_dedup(&mut slabs),
@@ -604,7 +598,7 @@ impl DriverAggState {
         (total.saturating_sub(slabs.values().sum()), slabs)
     }
 
-    pub(crate) fn approx_memory_bytes(&self) -> usize {
+    pub fn approx_memory_bytes(&self) -> usize {
         match self {
             Self::Global { accs, .. } => accs.approx_memory_bytes(),
             Self::Radix(s) => s.approx_memory_bytes(),
@@ -685,28 +679,28 @@ impl DriverAggState {
         }
     }
 
-    pub(super) fn promote_if_needed(&mut self, num_partitions: usize, threshold: usize) {
+    pub fn promote_if_needed(&mut self, num_partitions: usize, threshold: usize) {
         match self {
             Self::Global { .. } | Self::Radix(_) => {}
             other => on_adaptive!(other, s => s.promote_if_needed(num_partitions, threshold)),
         }
     }
 
-    pub(super) fn force_promote(&mut self, num_partitions: usize) {
+    pub fn force_promote(&mut self, num_partitions: usize) {
         match self {
             Self::Global { .. } | Self::Radix(_) => {}
             other => on_adaptive!(other, s => s.force_promote(num_partitions)),
         }
     }
 
-    pub(super) fn repartition_to(&mut self, target_partitions: usize) {
+    pub fn repartition_to(&mut self, target_partitions: usize) {
         match self {
             Self::Global { .. } | Self::Radix(_) => {}
             other => on_adaptive!(other, s => s.repartition_to(target_partitions)),
         }
     }
 
-    pub(super) fn mark_radix_decided(&mut self) {
+    pub fn mark_radix_decided(&mut self) {
         match self {
             Self::Global { .. } | Self::Radix(_) => {}
             other => on_adaptive!(other, s => s.mark_radix_decided()),

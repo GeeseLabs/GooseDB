@@ -32,13 +32,13 @@ use crate::error::ExecError;
 use crate::operators::hash_agg::count_distinct::DistinctCounts;
 
 pub struct ColumnarAccs {
-    pub(in crate::operators::hash_agg) cols: Vec<TypedAccCol>,
+    pub cols: Vec<TypedAccCol>,
     pub(in crate::operators::hash_agg) specs: Arc<Vec<AggSpec>>,
-    pub(in crate::operators::hash_agg) decimal_pairs: Vec<(usize, usize)>,
+    pub decimal_pairs: Vec<(usize, usize)>,
 }
 
 impl ColumnarAccs {
-    pub(in crate::operators::hash_agg) fn new(specs: Arc<Vec<AggSpec>>) -> Self {
+    pub fn new(specs: Arc<Vec<AggSpec>>) -> Self {
         Self::with_columns(specs, TypedAccCol::new)
     }
 
@@ -63,7 +63,7 @@ impl ColumnarAccs {
     }
 
     #[inline]
-    pub(in crate::operators::hash_agg) fn push_group(&mut self) {
+    pub fn push_group(&mut self) {
         for (col, spec) in self.cols.iter_mut().zip(self.specs.iter()) {
             col.push_default(spec);
         }
@@ -76,19 +76,14 @@ impl ColumnarAccs {
     }
 
     #[inline]
-    pub(in crate::operators::hash_agg) fn merge_group_from(
-        &mut self,
-        dst_gid: usize,
-        src: &ColumnarAccs,
-        src_gid: usize,
-    ) {
+    pub fn merge_group_from(&mut self, dst_gid: usize, src: &ColumnarAccs, src_gid: usize) {
         for (dst_col, src_col) in self.cols.iter_mut().zip(src.cols.iter()) {
             dst_col.merge_entry_from(dst_gid, src_col, src_gid);
         }
     }
 
     /// Partial state columns are either flat or constant for the input batch.
-    pub(in crate::operators::hash_agg) fn merge_partials(
+    pub fn merge_partials(
         &mut self,
         gids: &[u32],
         selected: &[usize],
@@ -322,7 +317,7 @@ impl ColumnarAccs {
         Ok(())
     }
 
-    pub(in crate::operators::hash_agg) fn approx_memory_bytes(&self) -> usize {
+    pub fn approx_memory_bytes(&self) -> usize {
         let pair_bytes = self
             .decimal_pairs
             .capacity()
@@ -336,7 +331,7 @@ impl ColumnarAccs {
         )
     }
 
-    pub(in crate::operators) fn emit_columns(
+    pub fn emit_columns(
         &self,
         start: usize,
         len: usize,

@@ -840,9 +840,10 @@ impl ExecutionProfile {
     }
 }
 
-mod analysis_tree;
-mod cardinality;
+pub(crate) mod analysis_tree;
+pub(crate) mod cardinality;
 pub mod shuffle;
 pub mod tails;
+pub(crate) mod tails_critical_path;
 pub use cardinality::CardinalityProfile;
 pub use cardinality::CardinalitySummary;

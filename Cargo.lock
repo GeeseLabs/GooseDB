@@ -1519,6 +1519,7 @@ dependencies = [
  "exn",
  "fastant",
  "goose-dataframe",
+ "goose-exec",
  "goose-function",
  "goose-io",
  "goose-ir",

@@ -59,7 +59,7 @@ pub(super) fn spill_slices(
     Ok(())
 }
 
-pub(super) fn materialize_slice(slice: &RowVector) -> exn::Result<RowVector, ExecError> {
+pub fn materialize_slice(slice: &RowVector) -> exn::Result<RowVector, ExecError> {
     let indices = slice.selection.as_ref().map_or_else(
         || (0..slice.num_rows).map(|i| i as u32).collect(),
         |selection| selection.to_indices(),
@@ -67,10 +67,7 @@ pub(super) fn materialize_slice(slice: &RowVector) -> exn::Result<RowVector, Exe
     materialize_rows(slice, &indices)
 }
 
-pub(super) fn materialize_rows(
-    slice: &RowVector,
-    indices: &[u32],
-) -> exn::Result<RowVector, ExecError> {
+pub fn materialize_rows(slice: &RowVector, indices: &[u32]) -> exn::Result<RowVector, ExecError> {
     let columns = slice
         .columns
         .iter()
@@ -241,9 +238,9 @@ pub(super) fn materialize_rows(
         .map_err(ExecError::from_vector)
 }
 
-pub(super) struct SpillRun {
-    pub(super) reader: Box<dyn SpillFileReader>,
-    pub(super) rows: usize,
+pub struct SpillRun {
+    pub reader: Box<dyn SpillFileReader>,
+    pub rows: usize,
     pub(super) bytes: usize,
 }
 
@@ -267,11 +264,7 @@ impl SpillRun {
     // Once a child has succeeded everywhere it can safely be recomputed
     // block by block while checking its parent.
     #[stacksafe::stacksafe]
-    pub(super) fn validate_key(
-        &self,
-        stage: &WindowStage<'_>,
-        key: &Expr,
-    ) -> exn::Result<(), ExecError> {
+    pub fn validate_key(&self, stage: &WindowStage<'_>, key: &Expr) -> exn::Result<(), ExecError> {
         let ops = sort::count_fallible_ops(key, &stage.input_schema);
         if ops == 0 {
             return Ok(());
@@ -379,7 +372,7 @@ impl WindowStage<'_> {
     }
 }
 
-pub(super) struct RunWriter<'a> {
+pub struct RunWriter<'a> {
     writer: Box<dyn SpillFileWriter>,
     stage: &'a WindowStage<'a>,
     pub(super) rows: usize,
@@ -387,7 +380,7 @@ pub(super) struct RunWriter<'a> {
 }
 
 impl<'a> RunWriter<'a> {
-    pub(super) fn new(stage: &'a WindowStage<'a>, tag: &str) -> exn::Result<Self, ExecError> {
+    pub fn new(stage: &'a WindowStage<'a>, tag: &str) -> exn::Result<Self, ExecError> {
         let runtime = stage
             .runtime
             .as_ref()
@@ -402,7 +395,7 @@ impl<'a> RunWriter<'a> {
         })
     }
 
-    pub(super) fn write(&mut self, batch: &RowVector) -> exn::Result<(), ExecError> {
+    pub fn write(&mut self, batch: &RowVector) -> exn::Result<(), ExecError> {
         if batch.active_rows() != 0 {
             self.stage.check()?;
             let bytes = self.writer.write_batch(batch).map_err(ExecError::from_io)?;
@@ -413,7 +406,7 @@ impl<'a> RunWriter<'a> {
         Ok(())
     }
 
-    pub(super) fn finish(self) -> exn::Result<SpillRun, ExecError> {
+    pub fn finish(self) -> exn::Result<SpillRun, ExecError> {
         Ok(SpillRun {
             reader: self.writer.finish().map_err(ExecError::from_io)?,
             rows: self.rows,
@@ -422,7 +415,7 @@ impl<'a> RunWriter<'a> {
     }
 }
 
-pub(super) struct WindowPartitionWriters<'a> {
+pub struct WindowPartitionWriters<'a> {
     stage: &'a WindowStage<'a>,
     writers: Vec<Mutex<Option<RunWriter<'a>>>>,
     first_hash: Option<u64>,
@@ -431,7 +424,7 @@ pub(super) struct WindowPartitionWriters<'a> {
 }
 
 impl<'a> WindowPartitionWriters<'a> {
-    pub(super) fn new(stage: &'a WindowStage<'a>) -> Self {
+    pub fn new(stage: &'a WindowStage<'a>) -> Self {
         Self {
             stage,
             writers: (0..stage.config.num_drivers.clamp(8, 64).next_power_of_two())
@@ -443,7 +436,7 @@ impl<'a> WindowPartitionWriters<'a> {
         }
     }
 
-    pub(super) fn ingest(
+    pub fn ingest(
         &mut self,
         batch: RowVector,
         keys: &[Expr],
@@ -570,7 +563,7 @@ impl<'a> WindowPartitionWriters<'a> {
         Ok(())
     }
 
-    pub(super) fn finish(self) -> exn::Result<(Vec<SpillRun>, bool), ExecError> {
+    pub fn finish(self) -> exn::Result<(Vec<SpillRun>, bool), ExecError> {
         let parts = self
             .writers
             .into_iter()
@@ -584,21 +577,21 @@ impl<'a> WindowPartitionWriters<'a> {
 // Cache by window position so SQL equality cannot merge signed zeros or
 // distinct NaN payloads across partition cursor restarts.
 #[derive(Default)]
-pub(super) struct WindowPrograms {
-    pub(super) argument: PreparedValue,
+pub struct WindowPrograms {
+    pub argument: PreparedValue,
     pub(super) offset: PreparedValue,
     pub(super) range: PreparedValue,
     pub(super) filter: PreparedFilter,
 }
 
-pub(super) struct IndexedRun {
-    pub(super) programs: Vec<WindowPrograms>,
+pub struct IndexedRun {
+    pub programs: Vec<WindowPrograms>,
     pub(super) run: SpillRun,
-    pub(super) ends: Vec<usize>,
+    pub ends: Vec<usize>,
     _memory: MemoryReservation,
 }
 
-pub(super) fn sort_spill_reader_streaming(
+pub fn sort_spill_reader_streaming(
     stage: &WindowStage<'_>,
     run: SpillRun,
     mut order: Vec<SortExpr>,

@@ -32,21 +32,21 @@ use super::*;
 pub(super) type FilterId = usize;
 
 #[derive(Debug, Clone)]
-pub(super) struct CompiledFilter {
+pub struct CompiledFilter {
     source: Block,
     pub nodes: Vec<FilterNode>,
     pub root: FilterId,
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct FilterNode {
+pub struct FilterNode {
     pub cost: usize,
     infallible: bool,
     pub plan: Plan,
 }
 
 #[derive(Debug, Clone)]
-pub(super) enum Plan {
+pub enum Plan {
     And(Vec<FilterId>),
     Or(Vec<FilterId>),
     Leaf {
@@ -58,7 +58,7 @@ pub(super) enum Plan {
 
 // Copy just the dependency schedule. The kernels, matchers and nested blocks
 // stay shared with projection. Recount uses for the narrower evaluation scope.
-fn schedule(block: &DagBlock, outputs: &[NodeId]) -> Block {
+pub fn schedule(block: &DagBlock, outputs: &[NodeId]) -> Block {
     let mut needed = BTreeSet::new();
     let mut pending = outputs.to_vec();
     while let Some(id) = pending.pop() {
@@ -90,7 +90,7 @@ struct BorrowedAllocs<'a> {
 }
 
 impl<'a> BorrowedAllocs<'a> {
-    fn new(frame: Frame<'a>, slots: &'a [usize], active: Option<&SelectivityVector>) -> Self {
+    pub fn new(frame: Frame<'a>, slots: &'a [usize], active: Option<&SelectivityVector>) -> Self {
         Self {
             frame,
             slots,
@@ -106,7 +106,7 @@ impl<'a> BorrowedAllocs<'a> {
         }
     }
 
-    fn contains(self, ptr: usize) -> bool {
+    pub fn contains(self, ptr: usize) -> bool {
         !goose_vector::eval_memory::is_active()
             || self.active == Some(ptr)
             || self.caller == Some(ptr)
@@ -123,7 +123,7 @@ impl<'a> BorrowedAllocs<'a> {
 
 // Selections can alias only validity and Boolean values. Check their backing
 // allocations on demand, including slices, without indexing payload buffers.
-pub(super) fn borrows_bitmap(frame: Frame<'_>, slots: &[usize], ptr: usize) -> bool {
+pub fn borrows_bitmap(frame: Frame<'_>, slots: &[usize], ptr: usize) -> bool {
     let same = |bitmap: &goose_vector::Bitmap| {
         let mut found = false;
         bitmap.visit_allocation(&mut |id, _| found |= id == ptr);
@@ -166,7 +166,7 @@ fn pair_owned_selection_bytes(
     }
 }
 
-fn admit(bytes: usize) -> exn::Result<EvalScratchGuard, ExecError> {
+pub fn admit(bytes: usize) -> exn::Result<EvalScratchGuard, ExecError> {
     let mut scratch = EvalScratchGuard::default();
     scratch
         .try_reserve_total(bytes)
@@ -174,7 +174,7 @@ fn admit(bytes: usize) -> exn::Result<EvalScratchGuard, ExecError> {
     Ok(scratch)
 }
 
-fn selection(
+pub fn selection(
     bytes: usize,
     build: impl FnOnce() -> exn::Result<SelectivityVector, ExecError>,
 ) -> exn::Result<SelectivityVector, ExecError> {
@@ -186,7 +186,7 @@ fn selection(
     Ok(out)
 }
 
-fn empty(n: usize) -> exn::Result<SelectivityVector, ExecError> {
+pub fn empty(n: usize) -> exn::Result<SelectivityVector, ExecError> {
     selection(bitmap_bytes(n), || Ok(SelectivityVector::empty(n)))
 }
 
@@ -202,7 +202,7 @@ fn scalar_selection(
     }
 }
 
-fn compare(
+pub fn compare(
     lhs: &Vector,
     op: BinaryOp,
     rhs: &Vector,
@@ -365,8 +365,8 @@ impl CompiledFilter {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn root_node(&self) -> &FilterNode {
+    #[cfg(feature = "test-utils")]
+    pub fn root_node(&self) -> &FilterNode {
         &self.nodes[self.root]
     }
 
@@ -380,7 +380,7 @@ impl CompiledFilter {
     }
 
     #[stacksafe::stacksafe]
-    fn build(nodes: &mut Vec<FilterNode>, block: &Block, id: NodeId) -> FilterId {
+    pub fn build(nodes: &mut Vec<FilterNode>, block: &Block, id: NodeId) -> FilterId {
         let node = &block.nodes[id];
         let infallible = node.infallible;
         let general = |count: usize| count.saturating_add(15);

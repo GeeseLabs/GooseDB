@@ -37,6 +37,9 @@ pub(crate) mod testing {
 }
 mod spill_arbiter;
 pub(crate) mod spill_buffer;
+#[doc(hidden)]
+#[cfg(feature = "test-utils")]
+pub mod test_utils;
 pub use config::ExecutionConfig;
 pub use config::ExecutionMode;
 pub use config::ShuffleMode;

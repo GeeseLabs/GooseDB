@@ -39,7 +39,7 @@ pub(super) struct FrameState<'a> {
 }
 
 impl<'a> FrameState<'a> {
-    pub(super) fn new(
+    pub fn new(
         stage: &'a WindowStage<'a>,
         run: &'a IndexedRun,
         expr: &'a WindowExpr,

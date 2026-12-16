@@ -37,7 +37,7 @@ use crate::operators::hash_agg::numeric::WideDecimal;
 
 impl AggSpec {
     /// Number of flat state columns produced in `HashAggMode::Partial` for this spec.
-    pub(crate) fn partial_col_count(&self) -> usize {
+    pub fn partial_col_count(&self) -> usize {
         if !self.order_by.is_empty() {
             return 1;
         }
@@ -177,10 +177,7 @@ impl AggSpec {
 
     /// Finalizes one aggregate's partial-state columns 1:1 into its final output column
     /// when each row already represents a unique final group.
-    pub(in crate::operators::hash_agg) fn finalize_partial_column(
-        &self,
-        states: &[Vector],
-    ) -> exn::Result<Vector, ExecError> {
+    pub fn finalize_partial_column(&self, states: &[Vector]) -> exn::Result<Vector, ExecError> {
         if states.len() == 1 && !self.func.uses_moments() && !self.has_signed_sum_state() {
             return Ok(states[0].clone());
         }

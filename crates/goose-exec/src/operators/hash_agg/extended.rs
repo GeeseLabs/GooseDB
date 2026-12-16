@@ -73,7 +73,7 @@ pub struct ExtendedAgg {
 }
 
 impl ExtendedAgg {
-    pub(super) fn new(spec: &AggSpec) -> Self {
+    pub fn new(spec: &AggSpec) -> Self {
         let state = match spec.func {
             f if f.uses_moments() => State::Moments(Moments::default()),
             AggFunc::AnyValue | AggFunc::BoolAnd | AggFunc::BoolOr => State::Value(None),
@@ -293,13 +293,13 @@ impl ExtendedAgg {
                 self.overflow = disc.allocated() > MAX_VALUE_BYTES;
             }
             State::Ordered(slot) => {
-                #[cfg(test)]
+                #[cfg(feature = "test-utils")]
                 super::filtered::arg_stats::record(|s| s.scalar_at += 1);
                 let Some(order) = extra.map(|v| v.scalar_at(row)).filter(|v| !v.is_null()) else {
                     return;
                 };
                 if wins(self.func, slot, &order) {
-                    #[cfg(test)]
+                    #[cfg(feature = "test-utils")]
                     super::filtered::arg_stats::record(|s| s.scalar_at += 1);
                     let value = value.scalar_at(row);
                     if !value.is_null() {
@@ -361,7 +361,7 @@ impl ExtendedAgg {
         *slot = Some((value, order));
     }
 
-    pub(super) fn add(&mut self, value: &ScalarValue, extra: Option<&ScalarValue>) {
+    pub fn add(&mut self, value: &ScalarValue, extra: Option<&ScalarValue>) {
         if self.overflow || (value.is_null() && self.func != AggFunc::ArrayAgg) {
             return;
         }
@@ -454,7 +454,7 @@ impl ExtendedAgg {
         }
     }
 
-    pub(super) fn merge(&mut self, other: &Self) {
+    pub fn merge(&mut self, other: &Self) {
         self.overflow |= other.overflow;
         if self.overflow {
             return;
@@ -650,7 +650,7 @@ impl ExtendedAgg {
         Ok(())
     }
 
-    pub(super) fn partial(&self, spec: &AggSpec) -> exn::Result<Vec<ScalarValue>, ExecError> {
+    pub fn partial(&self, spec: &AggSpec) -> exn::Result<Vec<ScalarValue>, ExecError> {
         self.check_size()?;
         Ok(match &self.state {
             State::Moments(m) => vec![ScalarValue::Binary(m.encode())],
@@ -687,7 +687,7 @@ impl ExtendedAgg {
         Ok(())
     }
 
-    pub(super) fn finish(&self, dt: &DataType) -> exn::Result<ScalarValue, ExecError> {
+    pub fn finish(&self, dt: &DataType) -> exn::Result<ScalarValue, ExecError> {
         self.check_size()?;
         let null = || ScalarValue::Null(dt.clone());
         Ok(match &self.state {
@@ -770,7 +770,7 @@ fn decided(func: AggFunc, value: &ScalarValue) -> bool {
     )
 }
 
-fn wins(func: AggFunc, slot: &Option<(ScalarValue, ScalarValue)>, order: &ScalarValue) -> bool {
+pub fn wins(func: AggFunc, slot: &Option<(ScalarValue, ScalarValue)>, order: &ScalarValue) -> bool {
     slot.as_ref().is_none_or(|(_, current)| {
         if func == AggFunc::ArgMin {
             order < current

@@ -135,18 +135,18 @@ impl BatchTransform {
 
 /// Immutable CTE output. Each reference owns only its cursors and schema.
 /// Resident slots retain their original pool reservations and disk extents are shared.
-pub(crate) struct ReplayableBatches {
+pub struct ReplayableBatches {
     parts: Vec<BatchCursor>,
     rows: usize,
     batches: usize,
 }
 
 impl ReplayableBatches {
-    pub(crate) fn num_rows(&self) -> usize {
+    pub fn num_rows(&self) -> usize {
         self.rows
     }
 
-    pub(crate) fn reader(&self, schema: Arc<Schema>) -> BatchStream {
+    pub fn reader(&self, schema: Arc<Schema>) -> BatchStream {
         BatchStream {
             segments: RwLock::new(
                 self.parts
@@ -169,7 +169,7 @@ impl ReplayableBatches {
 /// Driver-safe queue. Reservations are owned by occupied memory slots and remain live
 /// when streams are concatenated. The lock covers claiming an index, never reading it.
 #[derive(Default)]
-pub(crate) struct BatchStream {
+pub struct BatchStream {
     segments: RwLock<VecDeque<(Segment, BatchTransform)>>,
     batches: usize,
     rows: usize,
@@ -177,7 +177,7 @@ pub(crate) struct BatchStream {
 }
 
 impl BatchStream {
-    pub(crate) fn concat(streams: impl IntoIterator<Item = Self>) -> Self {
+    pub fn concat(streams: impl IntoIterator<Item = Self>) -> Self {
         let mut segments = VecDeque::new();
         let mut batches = 0usize;
         let mut rows = 0usize;
@@ -203,8 +203,8 @@ impl BatchStream {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn from_references(batches: Vec<RowVector>) -> Self {
+    #[cfg(feature = "test-utils")]
+    pub fn from_references(batches: Vec<RowVector>) -> Self {
         let rows = batches.iter().map(RowVector::active_rows).sum();
         let count = batches.len();
         let memory = batches
@@ -238,7 +238,7 @@ impl BatchStream {
         buffer.finish()
     }
 
-    pub(crate) fn into_replayable(
+    pub fn into_replayable(
         self,
         buffer: SpillableBatchBuffer,
         check: CheckCancelled<'_>,
@@ -284,7 +284,7 @@ impl BatchStream {
 
     /// Divide resident input into contiguous ranges. Moving the occupied slots
     /// transfers their reservations; concatenating driver outputs restores order.
-    pub(crate) fn into_ordered_ranges(self, drivers: usize) -> Vec<Self> {
+    pub fn into_ordered_ranges(self, drivers: usize) -> Vec<Self> {
         if drivers <= 1
             || self.batches <= 1
             || self
@@ -328,7 +328,7 @@ impl BatchStream {
         ranges
     }
 
-    pub(crate) fn from_pull(next: PullBatch) -> Self {
+    pub fn from_pull(next: PullBatch) -> Self {
         Self {
             segments: RwLock::new(VecDeque::from([(
                 Segment::Pull(Mutex::new(next)),
@@ -343,7 +343,7 @@ impl BatchStream {
 
     /// Creates a pull stream whose producer callback is `Sync` and can be polled
     /// concurrently by multiple drivers with known batch/row counts.
-    pub(crate) fn from_shared_pull(next: SharedPullBatch, batches: usize, rows: usize) -> Self {
+    pub fn from_shared_pull(next: SharedPullBatch, batches: usize, rows: usize) -> Self {
         Self {
             segments: RwLock::new(VecDeque::from([(
                 Segment::SharedPull(next),
@@ -355,11 +355,11 @@ impl BatchStream {
         }
     }
 
-    pub(crate) fn num_batches(&self) -> usize {
+    pub fn num_batches(&self) -> usize {
         self.batches
     }
 
-    pub(crate) fn num_rows(&self) -> usize {
+    pub fn num_rows(&self) -> usize {
         self.rows
     }
 
@@ -370,7 +370,7 @@ impl BatchStream {
             .any(|(segment, _)| matches!(segment, Segment::Pull(_) | Segment::SharedPull(_)))
     }
 
-    pub(crate) fn has_disk_segments(&self) -> bool {
+    pub fn has_disk_segments(&self) -> bool {
         self.segments.read().iter().any(|(segment, _)| {
             matches!(
                 segment,
@@ -389,7 +389,7 @@ impl BatchStream {
 
     /// Lazily appends a constant scalar column to every yielded batch without
     /// compacting, copying, or buffering the stream.
-    pub(crate) fn with_appended_constant(
+    pub fn with_appended_constant(
         mut self,
         schema: Arc<Schema>,
         value: ScalarValue,
@@ -403,13 +403,13 @@ impl BatchStream {
         self
     }
 
-    pub(crate) fn next_batch(&self) -> exn::Result<Option<RowVector>, ExecError> {
+    pub fn next_batch(&self) -> exn::Result<Option<RowVector>, ExecError> {
         Ok(self
             .next_charged_batch(None, "BatchStream")?
             .map(|(batch, _)| batch))
     }
 
-    pub(crate) fn next_charged_batch(
+    pub fn next_charged_batch(
         &self,
         pool: Option<Arc<MemoryPool>>,
         label: &'static str,
@@ -417,7 +417,7 @@ impl BatchStream {
         self.next_charged_batch_checking(pool, label, &|| Ok(()))
     }
 
-    pub(crate) fn next_charged_batch_checking(
+    pub fn next_charged_batch_checking(
         &self,
         pool: Option<Arc<MemoryPool>>,
         label: &'static str,
@@ -460,7 +460,7 @@ impl BatchStream {
 
     /// Borrow the backing vector allocations for parallel replay, leaving the live
     /// reservations with the stream. Disk and pull segments use sequential replay.
-    pub(crate) fn memory_batches(&self) -> Option<Vec<RowVector>> {
+    pub fn memory_batches(&self) -> Option<Vec<RowVector>> {
         let segments = self.segments.read();
         let mut result = Vec::new();
         for (segment, seg_transform) in segments.iter() {
@@ -485,7 +485,7 @@ impl BatchStream {
 
     /// Replays share a read guard so concurrent visitors can pread independently.
     /// Destructive consumers wait until every visitor releases the live reservations.
-    pub(crate) fn visit_batches(
+    pub fn visit_batches(
         &self,
         pool: Option<&Arc<MemoryPool>>,
         mut visit: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
@@ -603,7 +603,7 @@ impl BatchStream {
         }
     }
 
-    pub(crate) fn into_batches(self) -> exn::Result<Vec<RowVector>, ExecError> {
+    pub fn into_batches(self) -> exn::Result<Vec<RowVector>, ExecError> {
         let mut out = Vec::with_capacity(self.num_batches());
         while let Some(batch) = self.next_batch()? {
             out.push(batch);
@@ -637,7 +637,7 @@ pub(crate) fn spill_working_bytes(reader: &dyn SpillFileReader, copies: usize) -
     )
 }
 
-pub(crate) enum PartitionResult<T> {
+pub enum PartitionResult<T> {
     Complete(BatchStream),
     Retry(T),
 }
@@ -646,7 +646,7 @@ pub(crate) enum PartitionResult<T> {
 /// the next partition as they finish. Oversized partitions and unknown reader
 /// sizes use the serial path, as do retries that need the full remaining budget.
 /// A retry must return its input before committing any output.
-pub(crate) fn finish_spill_partitions<T: Send + Sync>(
+pub fn finish_spill_partitions<T: Send + Sync>(
     partitions: Vec<T>,
     drivers: usize,
     pool: Option<&MemoryPool>,
@@ -709,7 +709,7 @@ pub(crate) fn finish_spill_partitions<T: Send + Sync>(
     Ok(BatchStream::concat(streams.into_iter().flatten()))
 }
 
-pub(crate) fn charge_batch(
+pub fn charge_batch(
     batch: &RowVector,
     pool: Option<Arc<MemoryPool>>,
     label: &'static str,
@@ -727,7 +727,7 @@ pub(crate) fn charge_batch(
     Ok(reservation)
 }
 
-pub(crate) fn try_precharge_batch(
+pub fn try_precharge_batch(
     batch: &RowVector,
     pool: Option<Arc<MemoryPool>>,
     label: &'static str,
@@ -778,7 +778,7 @@ fn batch_private_bytes(batch: &RowVector) -> usize {
         .saturating_add(batch.columns.capacity().saturating_mul(size_of::<Vector>()))
 }
 
-pub(crate) struct SpillableBatchBuffer {
+pub struct SpillableBatchBuffer {
     pool: Option<Arc<MemoryPool>>,
     runtime: Option<Arc<dyn SpillRuntime>>,
     metrics: Arc<OperatorMetrics>,
@@ -798,7 +798,7 @@ impl SpillableBatchBuffer {
         pool.is_bounded().then(|| (pool.limit_bytes() / 4).max(1))
     }
 
-    pub(crate) fn new(
+    pub fn new(
         pool: Option<Arc<MemoryPool>>,
         runtime: Option<Arc<dyn SpillRuntime>>,
         metrics: Arc<OperatorMetrics>,
@@ -823,23 +823,23 @@ impl SpillableBatchBuffer {
         }
     }
 
-    pub(crate) fn spill_output(mut self, force: bool) -> Self {
+    pub fn spill_output(mut self, force: bool) -> Self {
         if force && self.soft_limit.is_some() {
             self.soft_limit = Some(0);
         }
         self
     }
 
-    pub(crate) fn split_budget(mut self, drivers: usize) -> Self {
+    pub fn split_budget(mut self, drivers: usize) -> Self {
         self.soft_limit = self.soft_limit.map(|limit| (limit / drivers.max(1)).max(1));
         self
     }
 
-    pub(crate) fn is_spilling(&self) -> bool {
+    pub fn is_spilling(&self) -> bool {
         self.writer.is_some()
     }
 
-    pub(crate) fn soft_limit_headroom(&self) -> usize {
+    pub fn soft_limit_headroom(&self) -> usize {
         if self.writer.is_some() {
             return 0;
         }
@@ -851,7 +851,7 @@ impl SpillableBatchBuffer {
         self.runtime.is_some()
     }
 
-    pub(crate) fn pool(&self) -> Option<Arc<MemoryPool>> {
+    pub fn pool(&self) -> Option<Arc<MemoryPool>> {
         self.pool.clone()
     }
 
@@ -859,13 +859,13 @@ impl SpillableBatchBuffer {
         self.label
     }
 
-    pub(crate) fn push(&mut self, batch: RowVector) -> exn::Result<(), ExecError> {
+    pub fn push(&mut self, batch: RowVector) -> exn::Result<(), ExecError> {
         self.push_with_charge(batch, None)
     }
 
     /// Appends a batch whose `MemoryReservation` was pre-charged off-lock via
     /// [`try_precharge_batch`], preserving identical soft-limit and spill semantics.
-    pub(crate) fn push_precharged(
+    pub fn push_precharged(
         &mut self,
         batch: RowVector,
         precharged: Option<(usize, MemoryReservation)>,
@@ -999,7 +999,7 @@ impl SpillableBatchBuffer {
         Ok(())
     }
 
-    pub(crate) fn finish(self) -> exn::Result<BatchStream, ExecError> {
+    pub fn finish(self) -> exn::Result<BatchStream, ExecError> {
         let mut segments = VecDeque::new();
         if !self.in_memory.is_empty() {
             segments.push_back((Segment::Memory(self.in_memory), BatchTransform::default()));
@@ -1023,788 +1023,5 @@ impl SpillableBatchBuffer {
             rows: self.rows,
             transform: BatchTransform::default(),
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use goose_io::DiskSpillRuntime;
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
-    use parking_lot::Mutex;
-
-    use super::*;
-    use crate::spill_arbiter::SpillConsumer;
-
-    impl SpillConsumer for Mutex<MemoryReservation> {
-        fn reclaimable_bytes(&self) -> usize {
-            self.lock().releasable_charge()
-        }
-
-        fn spill(
-            &self,
-            _work: &mut crate::spill_arbiter::SpillWork,
-        ) -> exn::Result<usize, ExecError> {
-            let mut reservation = self.lock();
-            let freed = reservation.releasable_charge();
-            reservation.clear();
-            Ok(freed)
-        }
-    }
-
-    fn batch(start: i64, rows: usize) -> RowVector {
-        let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
-        let values: Vec<_> = (start..start + rows as i64)
-            .map(ScalarValue::Int64)
-            .collect();
-        let column = Vector::from_scalars(&DataType::Int64, &values).unwrap();
-        RowVector::new_with_rows(schema, vec![column], rows).unwrap()
-    }
-
-    #[test]
-    fn concurrent_visitors_share_resident_reservations_without_advancing_stream() {
-        use std::sync::mpsc;
-        use std::time::Duration;
-        let stream = BatchStream::from_references(vec![batch(42, 1)]);
-        std::thread::scope(|scope| {
-            let (entered, visiting) = mpsc::channel();
-            let mut waiters = Vec::new();
-            for _ in 0..2 {
-                let (release, wait) = mpsc::channel();
-                waiters.push(release);
-                let entered = entered.clone();
-                let stream = &stream;
-                scope.spawn(move || {
-                    stream
-                        .visit_batches(None, |row| {
-                            assert_eq!(row.get_row(0), [ScalarValue::Int64(42)]);
-                            entered.send(()).unwrap();
-                            wait.recv().unwrap();
-                            Ok(())
-                        })
-                        .unwrap();
-                });
-            }
-            let both = (0..2).all(|_| visiting.recv_timeout(Duration::from_secs(5)).is_ok());
-            for release in waiters {
-                release.send(()).unwrap();
-            }
-            assert!(both);
-        });
-        assert_eq!(
-            stream.next_batch().unwrap().unwrap().get_row(0),
-            [ScalarValue::Int64(42)]
-        );
-    }
-
-    #[test]
-    fn replay_cursors_share_reservations_and_cancel_before_claiming_a_frame() {
-        let pool = MemoryPool::new(16 * 1024);
-        let runtime = Arc::new(DiskSpillRuntime::new(std::env::temp_dir()));
-        let metrics = OperatorMetrics::new_arc();
-        let buffer = || {
-            SpillableBatchBuffer::new(
-                Some(pool.clone()),
-                Some(runtime.clone()),
-                metrics.clone(),
-                "Cte",
-            )
-        };
-        let source = BatchStream::from_pull(Box::new({
-            let mut i = 0;
-            move |_| {
-                i += 1;
-                Ok((i <= 64).then(|| batch(i, 64)))
-            }
-        }));
-        let stored = source.into_replayable(buffer(), &|| Ok(())).unwrap();
-        let held = pool.reserved_bytes();
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "alias",
-            DataType::Int64,
-            false,
-        )]));
-        let readers = [stored.reader(schema.clone()), stored.reader(schema.clone())];
-        assert_eq!(pool.reserved_bytes(), held);
-        assert_eq!(metrics.snapshot().spill_files, 1);
-        assert!(readers[0].memory_batches().is_none());
-        drop(stored);
-        for i in 1..=64 {
-            for reader in &readers {
-                if i == 60 {
-                    let err = reader
-                        .next_charged_batch_checking(Some(pool.clone()), "Cte", &|| {
-                            Err(ExecError::cancelled("cancel replay").into())
-                        })
-                        .err()
-                        .unwrap();
-                    assert_eq!(err.code, ErrorCode::Cancelled);
-                }
-                let (row, _charge) = reader
-                    .next_charged_batch(Some(pool.clone()), "Cte")
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(row.schema, schema);
-                assert_eq!(row.get_row(0), [ScalarValue::Int64(i)]);
-            }
-        }
-        assert_eq!(pool.reserved_bytes(), 0);
-        assert_eq!(metrics.snapshot().spill_files, 1);
-    }
-
-    #[test]
-    fn disk_replay_spills_largest_consumer_and_delivers_each_claimed_frame_once() {
-        let pool = MemoryPool::new(16 * 1024);
-        let child = pool.child(12 * 1024);
-        let runtime = Arc::new(DiskSpillRuntime::new(std::env::temp_dir()));
-        let buffer = || {
-            SpillableBatchBuffer::new(
-                Some(pool.clone()),
-                Some(runtime.clone()),
-                OperatorMetrics::new_arc(),
-                "Cte",
-            )
-        };
-        let mut output = buffer().spill_output(true);
-        output.push(batch(17, 1)).unwrap();
-        output.push(batch(42, 1)).unwrap();
-        let stored = output
-            .finish()
-            .unwrap()
-            .into_replayable(buffer(), &|| Ok(()))
-            .unwrap();
-        let reader = stored.reader(batch(0, 1).schema);
-        assert!(reader.has_disk_segments());
-
-        let small = Arc::new(Mutex::new(MemoryReservation::new(
-            Some(pool.clone()),
-            "small",
-        )));
-        let large = Arc::new(Mutex::new(MemoryReservation::new(
-            Some(child.clone()),
-            "large",
-        )));
-        small.lock().try_grow(4 * 1024).unwrap();
-        large.lock().try_grow(12 * 1024).unwrap();
-        let small_registration = pool.spill_arbiter.register(&small);
-        let large_registration = child.spill_arbiter.register(&large);
-        for expected in [17, 42] {
-            let (row, _charge) = reader.next_charged_batch(None, "Replay").unwrap().unwrap();
-            assert_eq!(row.get_row(0), [ScalarValue::Int64(expected)]);
-        }
-        assert!(reader.next_batch().unwrap().is_none());
-        assert_eq!(large.lock().bytes(), 0);
-        assert_eq!(small.lock().bytes(), 4 * 1024);
-        assert_eq!(pool.reserved_bytes(), 4 * 1024);
-
-        // Two drivers claim different frames from the same stream under pressure.
-        large.lock().try_grow(12 * 1024).unwrap();
-        let reader = stored.reader(batch(0, 1).schema);
-        let start = std::sync::Barrier::new(2);
-        let mut values = std::thread::scope(|scope| {
-            let read_one = || {
-                start.wait();
-                let batch = reader.next_batch().unwrap().unwrap();
-                match batch.column(0).get_scalar(0) {
-                    ScalarValue::Int64(value) => value,
-                    value => panic!("unexpected replay value {value:?}"),
-                }
-            };
-            let first = scope.spawn(read_one);
-            let second = scope.spawn(read_one);
-            [first.join().unwrap(), second.join().unwrap()]
-        });
-        values.sort_unstable();
-        assert_eq!(values, [17, 42]);
-        assert!(reader.next_batch().unwrap().is_none());
-        assert_eq!(pool.reserved_bytes(), 4 * 1024);
-
-        drop((large_registration, small_registration));
-        large.lock().try_grow(12 * 1024).unwrap();
-        let reader = stored.reader(batch(0, 1).schema);
-        let error = reader.next_batch().unwrap_err();
-        assert_eq!(error.code, ErrorCode::MemoryLimitExceeded);
-        assert_eq!(pool.reserved_bytes(), pool.limit_bytes());
-    }
-
-    #[test]
-    fn disk_backed_operator_output_arbitrates_without_a_cte() {
-        let parent = MemoryPool::new(32 * 1024);
-        let first = MemoryPool::for_execution(Some(&parent), None);
-        let runtime = Arc::new(DiskSpillRuntime::new(std::env::temp_dir()));
-        let mut buffer = SpillableBatchBuffer::new(
-            Some(first.clone()),
-            Some(runtime),
-            OperatorMetrics::new_arc(),
-            "Rollup output",
-        )
-        .spill_output(true);
-        buffer.push(batch(42, 1)).unwrap();
-        let stream = buffer.finish().unwrap();
-        let victim = Arc::new(Mutex::new(MemoryReservation::new(
-            Some(first.clone()),
-            "victim",
-        )));
-        victim.lock().try_grow(parent.limit_bytes()).unwrap();
-        let _registration = first.spill_arbiter.register(&victim);
-        assert_eq!(
-            stream
-                .next_charged_batch(Some(first.clone()), "Rollup")
-                .unwrap()
-                .unwrap()
-                .0
-                .get_row(0),
-            [ScalarValue::Int64(42)]
-        );
-        assert_eq!(victim.lock().bytes(), 0);
-        assert_eq!(parent.reserved_bytes(), 0);
-    }
-
-    #[test]
-    fn resident_replay_exposes_only_remaining_batches_with_reader_schema() {
-        let schema = batch(0, 1).schema;
-        let source = BatchStream::from_references(vec![batch(0, 1), batch(1, 1)]);
-        let buffer = SpillableBatchBuffer::new(None, None, OperatorMetrics::new_arc(), "Cte");
-        let stored = source.into_replayable(buffer, &|| Ok(())).unwrap();
-        let alias = Arc::new(Schema::new(vec![Field::new(
-            "alias",
-            DataType::Int64,
-            false,
-        )]));
-        let reader = stored.reader(alias.clone());
-        reader.next_batch().unwrap().unwrap();
-        let remaining = reader.memory_batches().unwrap();
-        assert_eq!(remaining.len(), 1);
-        assert_eq!(remaining[0].schema, alias);
-        assert_eq!(remaining[0].get_row(0), [ScalarValue::Int64(1)]);
-        assert_eq!(stored.reader(schema).memory_batches().unwrap().len(), 2);
-    }
-
-    #[test]
-    fn cancelled_pull_materialization_releases_cached_memory_and_scratch() {
-        let pool = MemoryPool::new(16 * 1024);
-        let runtime = Arc::new(DiskSpillRuntime::new(std::env::temp_dir()));
-        let dir = runtime.query_dir().to_path_buf();
-        let metrics = OperatorMetrics::new_arc();
-        let buffer = SpillableBatchBuffer::new(
-            Some(pool.clone()),
-            Some(runtime),
-            metrics.clone(),
-            "CancelledCte",
-        );
-        let source = BatchStream::from_pull(Box::new(|_| Ok(Some(batch(0, 128)))));
-        let checks = std::cell::Cell::new(0);
-        let err = source
-            .into_replayable(buffer, &|| {
-                checks.set(checks.get() + 1);
-                if checks.get() == 24 {
-                    return Err(ExecError::cancelled("cancel materialization").into());
-                }
-                Ok(())
-            })
-            .err()
-            .unwrap();
-        assert_eq!(err.code, ErrorCode::Cancelled);
-        assert_eq!(metrics.snapshot().spill_files, 1);
-        assert_eq!(pool.reserved_bytes(), 0);
-        assert!(!dir.exists());
-    }
-
-    #[test]
-    fn ordered_ranges_preserve_batch_order_and_transfer_live_reservations() {
-        let pool = MemoryPool::new(8192);
-        let mut buffer = SpillableBatchBuffer::new(
-            Some(pool.clone()),
-            None,
-            OperatorMetrics::new_arc(),
-            "OrderedInput",
-        );
-        for i in 0..7 {
-            buffer.push(batch(i, 1)).unwrap();
-        }
-        let stream = buffer.finish().unwrap();
-        let held = pool.reserved_bytes();
-        let ranges = stream.into_ordered_ranges(3);
-        assert_eq!(
-            ranges.iter().map(BatchStream::num_rows).collect::<Vec<_>>(),
-            [3, 3, 1]
-        );
-        assert_eq!(pool.reserved_bytes(), held);
-        let values = BatchStream::concat(ranges)
-            .into_batches()
-            .unwrap()
-            .into_iter()
-            .map(|b| b.column(0).get_scalar(0))
-            .collect::<Vec<_>>();
-        assert_eq!(values, (0..7).map(ScalarValue::Int64).collect::<Vec<_>>());
-        assert_eq!(pool.reserved_bytes(), 0);
-    }
-
-    #[test]
-    fn spill_partitions_preserve_order_and_retry_only_after_releasing_scratch() {
-        use std::sync::atomic::AtomicUsize;
-        use std::sync::atomic::Ordering;
-        let pool = MemoryPool::new(128);
-        let attempts = (0..6).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>();
-        let seen = finish_spill_partitions(
-            (0..6).collect(),
-            4,
-            Some(&pool),
-            |i| match i {
-                0 => None,
-                4 => Some(128),
-                _ => Some(32),
-            },
-            |i, parallel| {
-                let previous = attempts[i].fetch_add(1, Ordering::Relaxed);
-                if parallel {
-                    assert!(matches!(i, 1 | 2 | 3 | 5));
-                    let mut scratch = MemoryReservation::new(Some(pool.clone()), "partition");
-                    scratch.try_grow(32)?;
-                    if i == 2 {
-                        return Ok(PartitionResult::Retry(i));
-                    }
-                } else {
-                    assert!(matches!(i, 0 | 4) || (i == 2 && previous == 1));
-                    assert_eq!(pool.reserved_bytes(), 0);
-                }
-                Ok(PartitionResult::Complete(BatchStream::from_references(
-                    vec![batch(i as i64, 1)],
-                )))
-            },
-        )
-        .unwrap()
-        .into_batches()
-        .unwrap();
-        assert_eq!(attempts[2].load(Ordering::Relaxed), 2);
-        for (i, row) in seen.iter().enumerate() {
-            assert_eq!(row.get_row(0), vec![ScalarValue::Int64(i as i64)]);
-        }
-        assert_eq!(seen.len(), 6);
-        assert_eq!(pool.reserved_bytes(), 0);
-    }
-
-    #[test]
-    fn concatenation_and_forwarding_keep_shared_slabs_reserved_until_last_owner() {
-        let data = batch(0, 128);
-        let pool = MemoryPool::new(16 * 1024);
-        let metrics = OperatorMetrics::new_arc();
-        let make = || {
-            let mut buffer = SpillableBatchBuffer::new(
-                Some(Arc::clone(&pool)),
-                None,
-                Arc::clone(&metrics),
-                "TestBuffer",
-            );
-            buffer.push(data.clone()).unwrap();
-            buffer.finish().unwrap()
-        };
-        let first = make();
-        let single_charge = pool.reserved_bytes();
-        let second = make();
-        let both_charged = pool.reserved_bytes();
-        assert!(both_charged < single_charge * 2);
-        let concatenated = BatchStream::concat([first, second]);
-        assert_eq!(pool.reserved_bytes(), both_charged);
-
-        let (_, charge) = concatenated
-            .next_charged_batch(Some(Arc::clone(&pool)), "TestConsumer")
-            .unwrap()
-            .unwrap();
-        assert_eq!(pool.reserved_bytes(), both_charged);
-        drop(charge);
-        assert_eq!(pool.reserved_bytes(), single_charge);
-        assert!(concatenated.next_batch().unwrap().is_some());
-        assert_eq!(pool.reserved_bytes(), 0);
-    }
-
-    #[test]
-    fn collecting_drivers_share_the_spillable_memory_budget() {
-        let pool = MemoryPool::new(32 * 1024);
-        let runtime = Arc::new(DiskSpillRuntime::new(std::env::temp_dir()));
-        let metrics = OperatorMetrics::new_arc();
-        let mut streams = Vec::new();
-        for driver in 0..4 {
-            let mut buffer = SpillableBatchBuffer::new(
-                Some(pool.clone()),
-                Some(runtime.clone()),
-                metrics.clone(),
-                "ParallelCollect",
-            )
-            .split_budget(4);
-            buffer.push(batch(driver, 128)).unwrap();
-            buffer.push(batch(driver, 128)).unwrap();
-            streams.push(buffer.finish().unwrap());
-        }
-        let stream = BatchStream::concat(streams);
-        assert_eq!(stream.num_rows(), 1024);
-        assert_eq!(metrics.snapshot().spill_files, 4);
-        assert!(pool.reserved_bytes() <= pool.limit_bytes() / 4);
-        let total: usize = stream
-            .into_batches()
-            .unwrap()
-            .iter()
-            .map(RowVector::active_rows)
-            .sum();
-        assert_eq!(total, 1024);
-        assert_eq!(pool.reserved_bytes(), 0);
-    }
-
-    #[test]
-    fn auto_spill_keeps_queue_order_and_cleans_files() {
-        let pool = MemoryPool::new(4 * 1024);
-        let runtime = Arc::new(DiskSpillRuntime::new(std::env::temp_dir()));
-        let dir = runtime.query_dir().to_path_buf();
-        let metrics = OperatorMetrics::new_arc();
-        let mut buffer = SpillableBatchBuffer::new(
-            Some(Arc::clone(&pool)),
-            Some(runtime.clone()),
-            Arc::clone(&metrics),
-            "Timeline",
-        );
-        buffer.push(batch(1, 1)).unwrap();
-        buffer.push(batch(2, 512)).unwrap();
-        buffer.push(batch(514, 1)).unwrap();
-        let stream = buffer.finish().unwrap();
-        assert_eq!(stream.num_rows(), 514);
-        assert_eq!(stream.num_batches(), 3);
-        assert_eq!(metrics.snapshot().spill_files, 1);
-        assert!(metrics.snapshot().spilled_bytes > 0);
-        assert!(pool.reserved_bytes() > 0);
-        for expected in [1, 2, 514] {
-            let batch = stream.next_batch().unwrap().unwrap();
-            assert_eq!(batch.column(0).get_scalar(0), ScalarValue::Int64(expected));
-        }
-        assert!(stream.next_batch().unwrap().is_none());
-        assert_eq!(pool.reserved_bytes(), 0);
-        drop(stream);
-        drop(runtime);
-        assert!(!dir.exists());
-    }
-
-    #[test]
-    fn precharged_push_preserves_soft_limit_spill_order_and_zeroes_pool() {
-        let pool = MemoryPool::new(4 * 1024);
-        let runtime = Arc::new(DiskSpillRuntime::new(std::env::temp_dir()));
-        let dir = runtime.query_dir().to_path_buf();
-        let metrics = OperatorMetrics::new_arc();
-        let mut buffer = SpillableBatchBuffer::new(
-            Some(Arc::clone(&pool)),
-            Some(runtime.clone()),
-            Arc::clone(&metrics),
-            "Precharged",
-        );
-
-        let b1 = batch(10, 1);
-        let p1 =
-            try_precharge_batch(&b1, Some(Arc::clone(&pool)), "Precharged", true, None).unwrap();
-        assert!(p1.is_some());
-        let b2 = batch(20, 512);
-        // Large batch either fails hard limit (returns None) or exceeds soft_limit (1 KiB) on push.
-        let p2 =
-            try_precharge_batch(&b2, Some(Arc::clone(&pool)), "Precharged", true, None).unwrap();
-        let b3 = batch(30, 1);
-        // Precharged BEFORE buffer transitioned to spilling; push_precharged must drop p3 and
-        // spill b3 to preserve exact FIFO order without leaking its reservation.
-        let p3 =
-            try_precharge_batch(&b3, Some(Arc::clone(&pool)), "Precharged", true, None).unwrap();
-
-        buffer.push_precharged(b1, p1).unwrap();
-        assert!(!buffer.is_spilling());
-        buffer.push_precharged(b2, p2).unwrap();
-        assert!(buffer.is_spilling());
-        buffer.push_precharged(b3, p3).unwrap();
-
-        let stream = buffer.finish().unwrap();
-        assert_eq!(stream.num_rows(), 514);
-        assert_eq!(stream.num_batches(), 3);
-        assert_eq!(metrics.snapshot().spill_files, 1);
-        for expected in [10, 20, 30] {
-            let out = stream.next_batch().unwrap().unwrap();
-            assert_eq!(out.column(0).get_scalar(0), ScalarValue::Int64(expected));
-        }
-        assert!(stream.next_batch().unwrap().is_none());
-        assert_eq!(pool.reserved_bytes(), 0);
-        drop(stream);
-        drop(runtime);
-        assert!(!dir.exists());
-    }
-
-    #[test]
-    fn precharged_wave_budget_respects_soft_limit_and_avoids_premature_spill() {
-        let pool = MemoryPool::new(32 * 1024);
-        let soft_limit = pool.limit_bytes() / 4; // 8 KiB
-        let runtime = Arc::new(DiskSpillRuntime::new(std::env::temp_dir()));
-        let dir = runtime.query_dir().to_path_buf();
-        let metrics = OperatorMetrics::new_arc();
-        let mut buffer = SpillableBatchBuffer::new(
-            Some(Arc::clone(&pool)),
-            Some(runtime.clone()),
-            Arc::clone(&metrics),
-            "WaveBudget",
-        );
-
-        let wave_budget = std::sync::atomic::AtomicUsize::new(buffer.soft_limit_headroom());
-        assert_eq!(
-            wave_budget.load(std::sync::atomic::Ordering::Relaxed),
-            soft_limit
-        );
-
-        // Precharge 16 batches (~2 KiB each = 32 KiB total = 4x soft_limit) concurrently before
-        // pushing any of them. The wave budget must cap live reservations strictly at soft_limit.
-        let mut prepared = Vec::new();
-        for i in 0..16i64 {
-            let b = batch(i * 1000, 256);
-            let p = try_precharge_batch(
-                &b,
-                Some(Arc::clone(&pool)),
-                "WaveBudget",
-                true,
-                Some(&wave_budget),
-            )
-            .unwrap();
-            prepared.push((b, p));
-        }
-        assert!(
-            pool.peak_bytes() <= soft_limit,
-            "wave precharge peak {} exceeded soft_limit {}",
-            pool.peak_bytes(),
-            soft_limit
-        );
-        assert!(
-            prepared.iter().any(|(_, p)| p.is_some()),
-            "at least one batch must fit within soft_limit"
-        );
-        assert!(
-            prepared.iter().any(|(_, p)| p.is_none()),
-            "batches beyond soft_limit must skip precharge instead of spiking pool"
-        );
-
-        for (b, p) in prepared {
-            buffer.push_precharged(b, p).unwrap();
-        }
-        assert!(buffer.is_spilling());
-        assert!(
-            pool.peak_bytes() <= soft_limit,
-            "post-push peak {} exceeded soft_limit {}",
-            pool.peak_bytes(),
-            soft_limit
-        );
-
-        let stream = buffer.finish().unwrap();
-        assert_eq!(stream.num_batches(), 16);
-        assert_eq!(stream.num_rows(), 16 * 256);
-        for i in 0..16i64 {
-            let out = stream.next_batch().unwrap().unwrap();
-            assert_eq!(out.column(0).get_scalar(0), ScalarValue::Int64(i * 1000));
-        }
-        assert!(stream.next_batch().unwrap().is_none());
-        assert_eq!(pool.reserved_bytes(), 0);
-        drop(stream);
-        drop(runtime);
-        assert!(!dir.exists());
-    }
-
-    #[test]
-    fn shared_pull_preserves_counts_and_streams_concurrently_without_duplicates() {
-        use std::sync::atomic::AtomicUsize;
-        use std::sync::atomic::Ordering;
-
-        let total_batches = 64usize;
-        let rows_per_batch = 16usize;
-        let next_idx = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&next_idx);
-        let stream = Arc::new(BatchStream::from_shared_pull(
-            Arc::new(move |check| {
-                check()?;
-                let i = counter.fetch_add(1, Ordering::Relaxed);
-                if i >= total_batches {
-                    return Ok(None);
-                }
-                Ok(Some(batch((i * rows_per_batch) as i64, rows_per_batch)))
-            }),
-            total_batches,
-            total_batches * rows_per_batch,
-        ));
-        assert_eq!(stream.num_batches(), total_batches);
-        assert_eq!(stream.num_rows(), total_batches * rows_per_batch);
-
-        let seen = std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..4)
-                .map(|_| {
-                    let s = Arc::clone(&stream);
-                    scope.spawn(move || {
-                        let mut vals = Vec::new();
-                        while let Some(b) = s.next_batch().unwrap() {
-                            for r in 0..b.num_rows {
-                                let ScalarValue::Int64(v) = b.column(0).get_scalar(r) else {
-                                    panic!("expected Int64");
-                                };
-                                vals.push(v);
-                            }
-                        }
-                        vals
-                    })
-                })
-                .collect();
-            let mut all = Vec::new();
-            for h in handles {
-                all.extend(h.join().unwrap());
-            }
-            all
-        });
-        let mut sorted = seen;
-        sorted.sort_unstable();
-        let expected: Vec<i64> = (0..(total_batches * rows_per_batch) as i64).collect();
-        assert_eq!(sorted, expected);
-    }
-
-    #[test]
-    fn sixteen_drivers_pop_and_churn_reservations_within_the_pool_limit() {
-        use std::sync::atomic::AtomicI64;
-        use std::sync::atomic::AtomicUsize;
-        use std::sync::atomic::Ordering::Relaxed;
-
-        const DRIVERS: usize = 16;
-        const BATCHES: usize = 128;
-        const ROWS: usize = 64;
-        const LIMIT: usize = 1 << 20;
-        let pool = MemoryPool::new(LIMIT);
-        let mut buffer = SpillableBatchBuffer::new(
-            Some(pool.clone()),
-            None,
-            OperatorMetrics::new_arc(),
-            "ContendedStream",
-        );
-        for b in 0..BATCHES {
-            buffer.push(batch((b * ROWS) as i64, ROWS)).unwrap();
-        }
-        let stream = buffer.finish().unwrap();
-        assert!(pool.reserved_bytes() > 0);
-
-        let rows = AtomicUsize::new(0);
-        let total = AtomicI64::new(0);
-        let workers = crate::pool::MorselThreadPool::new(DRIVERS);
-        workers.scope(DRIVERS, &|driver| {
-            let mut churn = MemoryReservation::new(Some(pool.clone()), "Churn");
-            while let Some(popped) = stream.next_batch().unwrap() {
-                rows.fetch_add(popped.num_rows, Relaxed);
-                for row in 0..popped.num_rows {
-                    let ScalarValue::Int64(v) = popped.column(0).get_scalar(row) else {
-                        panic!("expected an Int64 row");
-                    };
-                    total.fetch_add(v, Relaxed);
-                }
-                // Sixteen drivers together request more than the remaining headroom.
-                for step in 1..=8 {
-                    let bytes = step * 1024 * (driver + 1);
-                    if churn.try_grow(bytes).is_ok() {
-                        churn.shrink(bytes);
-                    }
-                }
-            }
-            assert_eq!(churn.bytes(), 0);
-        });
-
-        let n = BATCHES * ROWS;
-        assert_eq!(rows.into_inner(), n);
-        assert_eq!(total.into_inner(), (n * (n - 1) / 2) as i64);
-        assert!(stream.next_batch().unwrap().is_none());
-        drop(stream);
-        assert_eq!(pool.reserved_bytes(), 0);
-        assert!(pool.peak_bytes() <= LIMIT);
-    }
-
-    #[test]
-    fn appended_constant_works_across_all_stream_consumers_and_releases_charge() {
-        let base_schema = batch(0, 2).schema;
-        let schema1 = Arc::new(base_schema.merge(&Schema::new(vec![Field::new(
-            "c1",
-            DataType::Float64,
-            true,
-        )])));
-        let schema2 =
-            Arc::new(schema1.merge(&Schema::new(vec![Field::new("c2", DataType::Utf8, true)])));
-
-        let pool = MemoryPool::unbounded();
-        let mut r1 = MemoryReservation::new(Some(pool.clone()), "c1");
-        r1.try_grow(1024).unwrap();
-        let mut r2 = MemoryReservation::new(Some(pool.clone()), "c2");
-        r2.try_grow(2048).unwrap();
-
-        let make_stream = |r1: Option<MemoryReservation>, r2: Option<MemoryReservation>| {
-            BatchStream::from_references(vec![batch(0, 3), batch(10, 2)])
-                .with_appended_constant(schema1.clone(), ScalarValue::Float64(42.5), r1)
-                .with_appended_constant(schema2.clone(), ScalarValue::Utf8("ok".to_string()), r2)
-        };
-
-        // memory_batches + visit_batches + reservation lifetime
-        let stream = make_stream(Some(r1), Some(r2));
-        assert_eq!(pool.reserved_bytes(), 3072);
-        let mem = stream.memory_batches().unwrap();
-        assert_eq!(mem.len(), 2);
-        assert_eq!(mem[0].schema, schema2);
-        assert!(matches!(mem[0].column(1), Vector::Constant(_)));
-        assert_eq!(mem[0].column(1).get_scalar(2), ScalarValue::Float64(42.5));
-        assert_eq!(
-            mem[1].column(2).get_scalar(1),
-            ScalarValue::Utf8("ok".to_string())
-        );
-        let mut visited = 0usize;
-        stream
-            .visit_batches(None, |b| {
-                assert_eq!(b.schema, schema2);
-                assert_eq!(b.column(1).get_scalar(0), ScalarValue::Float64(42.5));
-                visited += b.num_rows;
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(visited, 5);
-        drop(stream);
-        assert_eq!(pool.reserved_bytes(), 0);
-
-        // concat preserves per-segment constants
-        let s_a = BatchStream::from_references(vec![batch(0, 2)]).with_appended_constant(
-            schema1.clone(),
-            ScalarValue::Float64(1.0),
-            None,
-        );
-        let s_b = BatchStream::from_references(vec![batch(10, 2)]).with_appended_constant(
-            schema1.clone(),
-            ScalarValue::Float64(2.0),
-            None,
-        );
-        let combined = BatchStream::concat([s_a, s_b]).into_batches().unwrap();
-        assert_eq!(combined.len(), 2);
-        assert_eq!(
-            combined[0].column(1).get_scalar(0),
-            ScalarValue::Float64(1.0)
-        );
-        assert_eq!(
-            combined[1].column(1).get_scalar(0),
-            ScalarValue::Float64(2.0)
-        );
-
-        // into_ordered_ranges + into_replayable
-        let ranges = make_stream(None, None).into_ordered_ranges(2);
-        assert_eq!(ranges.len(), 2);
-        let r0 = ranges[0].next_batch().unwrap().unwrap();
-        assert_eq!(r0.schema, schema2);
-        assert_eq!(
-            r0.column(2).get_scalar(0),
-            ScalarValue::Utf8("ok".to_string())
-        );
-
-        let buf = SpillableBatchBuffer::new(None, None, OperatorMetrics::new_arc(), "replay");
-        let replayable = make_stream(None, None)
-            .into_replayable(buf, &|| Ok(()))
-            .unwrap();
-        let replayed = replayable.reader(schema2.clone()).into_batches().unwrap();
-        assert_eq!(replayed.len(), 2);
-        assert_eq!(
-            replayed[0].column(1).get_scalar(0),
-            ScalarValue::Float64(42.5)
-        );
     }
 }

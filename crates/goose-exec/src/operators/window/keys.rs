@@ -99,11 +99,7 @@ fn groups_single_int<T: Copy>(
 /// representative input rows, independently of the final scatter positions.
 /// When `hashes` is empty on a single fixed-width integer key, groups directly
 /// by integer value without a global hash array.
-pub(super) fn groups(
-    rows: Vec<u32>,
-    hashes: &[u64],
-    keys: &[FlatVector],
-) -> (Vec<u32>, Vec<usize>) {
+pub fn groups(rows: Vec<u32>, hashes: &[u64], keys: &[FlatVector]) -> (Vec<u32>, Vec<usize>) {
     if keys.is_empty() {
         let n = rows.len();
         return (rows, vec![0, n]);

@@ -12,50 +12,36 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub(super) mod adaptive;
+pub mod adaptive;
 #[cfg(feature = "bench-internals")]
 pub mod bench_support;
-mod count_distinct;
-pub(super) mod exec;
-mod extended;
-mod filtered;
-mod fused_decimal;
-mod index_budget;
-mod moments;
-mod numeric;
-mod ordered;
-pub(super) mod packed;
-mod probe;
-pub(crate) mod rollup;
-#[cfg(test)]
-mod scaling_tests;
-pub(super) mod shared;
-mod shifted_sum;
-pub(super) mod slot;
-pub(crate) mod spill;
-pub(super) mod table;
-#[cfg(test)]
-mod tests;
+pub mod count_distinct;
+pub mod exec;
+pub mod extended;
+pub mod filtered;
+pub mod fused_decimal;
+pub mod index_budget;
+pub mod moments;
+pub mod numeric;
+pub mod ordered;
+pub mod packed;
+pub mod probe;
+pub mod rollup;
+pub mod shared;
+pub(crate) mod shifted_sum;
+pub mod slot;
+pub mod spill;
+pub mod table;
 
 use std::sync::Arc;
 
 pub use adaptive::DriverAggState;
 pub(crate) use adaptive::run_partition_merge_tasks;
-#[cfg(test)]
-use adaptive::*;
 pub use exec::HashAggExec;
-pub(crate) use exec::Ingest;
-#[cfg(test)]
-use exec::compute_local_spill_threshold;
-#[cfg(test)]
-use exec::est_agg_entry_bytes;
-#[cfg(test)]
-use exec::should_use_radix_scatter;
+pub use exec::Ingest;
 use goose_ir::AggFunc;
 use goose_ir::DataType;
 use goose_ir::Expr;
-#[cfg(test)]
-use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::types::canonical_f32_bits;
@@ -65,10 +51,8 @@ use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
 use goose_vector::MutableBuffer;
 use goose_vector::RowVector;
-#[cfg(test)]
-use goose_vector::StringView;
 use goose_vector::Vector;
-pub(crate) use numeric::WideDecimal;
+pub use numeric::WideDecimal;
 pub use slot::AggSlot;
 pub use slot::AggSpec;
 pub use slot::ColumnarAccs;
@@ -76,7 +60,7 @@ pub use slot::DecimalAverage;
 pub use slot::HashAggMode;
 pub use slot::RollupPruneSpec;
 use slot::*;
-pub(crate) use table::GenericAggTable;
+pub use table::GenericAggTable;
 use table::*;
 
 use crate::expr_eval::eval_expr;

@@ -26,7 +26,7 @@ use crate::error::ExecError;
 
 pub(crate) type CheckCancelled<'a> = &'a dyn Fn() -> exn::Result<(), ExecError>;
 
-pub(crate) trait SpillConsumer: Send + Sync {
+pub trait SpillConsumer: Send + Sync {
     fn reclaimable_bytes(&self) -> usize;
     /// Return the released reservation before accounting for newly retained writer memory.
     /// Any error is terminal: partial groups or rows may already have been written.
@@ -35,7 +35,7 @@ pub(crate) trait SpillConsumer: Send + Sync {
 
 /// Charge only writes issued by this eviction. Both measurements are made while
 /// holding the partition writer lock so concurrent drivers cannot affect the delta.
-pub(crate) struct SpillWork<'a> {
+pub struct SpillWork<'a> {
     cancelled: CheckCancelled<'a>,
     remaining: u64,
     written: u64,
@@ -43,7 +43,7 @@ pub(crate) struct SpillWork<'a> {
 }
 
 impl<'a> SpillWork<'a> {
-    pub(crate) fn new(remaining: u64, cancelled: CheckCancelled<'a>) -> Self {
+    pub fn new(remaining: u64, cancelled: CheckCancelled<'a>) -> Self {
         Self {
             cancelled,
             remaining,
@@ -56,7 +56,7 @@ impl<'a> SpillWork<'a> {
         self.cancelled
     }
 
-    pub(crate) fn record(
+    pub fn record(
         &mut self,
         written: u64,
         before: usize,
@@ -79,27 +79,27 @@ impl<'a> SpillWork<'a> {
 /// Bound repeated tiny evictions as well as their unproductive I/O. These limits
 /// cover exceptional cross-operator reclamation only. Normal partition writes
 /// can process arbitrarily many multiples of the query's resident budget.
-const MAX_STALLED_SPILLS: usize = 64;
+pub const MAX_STALLED_SPILLS: usize = 64;
 
 #[derive(Default, Debug)]
-struct SpillUsage {
-    stalled_attempts: usize,
+pub struct SpillUsage {
+    pub stalled_attempts: usize,
     /// Forced writes not yet repaid by released reservations. An eviction that
     /// returns at least the bytes it wrote leaves this unchanged, so a query can
     /// stream through many times its budget. Thrashing accumulates it instead.
-    written: u64,
+    pub written: u64,
 }
 
 #[derive(Debug)]
-pub(crate) struct SpillArbiter {
+pub struct SpillArbiter {
     consumers: Mutex<Vec<Weak<dyn SpillConsumer>>>,
-    arbitration: Mutex<SpillUsage>,
+    pub arbitration: Mutex<SpillUsage>,
     byte_limit: u64,
 }
 
 /// Dropping the registration waits for any outstanding spill before the operator
 /// seals or transfers its state. The registry does not keep a finished plan alive.
-pub(crate) struct SpillRegistration {
+pub struct SpillRegistration {
     arbiter: Arc<SpillArbiter>,
     consumer: Weak<dyn SpillConsumer>,
 }
@@ -117,7 +117,7 @@ impl Drop for SpillRegistration {
 impl SpillArbiter {
     /// Permit up to one complete query memory budget of compressed writes beyond
     /// the reservations those writes released.
-    pub(crate) fn new(query_limit: usize) -> Self {
+    pub fn new(query_limit: usize) -> Self {
         Self {
             consumers: Mutex::default(),
             arbitration: Mutex::default(),
@@ -125,7 +125,7 @@ impl SpillArbiter {
         }
     }
 
-    pub(crate) fn register<T: SpillConsumer + 'static>(
+    pub fn register<T: SpillConsumer + 'static>(
         self: &Arc<Self>,
         consumer: &Arc<T>,
     ) -> SpillRegistration {
@@ -140,7 +140,7 @@ impl SpillArbiter {
     /// Call only at a source boundary, before publishing rows and outside consumer locks.
     /// Recheck admission under the gate before spending I/O on behalf of another driver.
     /// `read` must leave its state unchanged when it fails, because it can run again.
-    pub(crate) fn retry<T>(
+    pub fn retry<T>(
         &self,
         mut read: impl FnMut() -> exn::Result<T, ExecError>,
         check_cancelled: impl Fn() -> exn::Result<(), ExecError>,
@@ -214,182 +214,5 @@ impl SpillArbiter {
             }
         }
         Err(blocked)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::atomic::Ordering;
-
-    use super::*;
-
-    struct Victim {
-        held: usize,
-        written: u64,
-        growth: usize,
-        fail_after_write: bool,
-        calls: AtomicUsize,
-    }
-
-    impl Victim {
-        fn new(held: usize, written: u64) -> Self {
-            Self {
-                held,
-                written,
-                growth: 0,
-                fail_after_write: false,
-                calls: 0.into(),
-            }
-        }
-    }
-
-    impl SpillConsumer for Victim {
-        fn reclaimable_bytes(&self) -> usize {
-            self.held
-        }
-
-        fn spill(&self, work: &mut SpillWork) -> exn::Result<usize, ExecError> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            work.record(self.written, 0, self.growth)?;
-            if self.fail_after_write {
-                exn::bail!(ExecError::memory_limit_exceeded(
-                    "could not encode second partial group"
-                ));
-            }
-            Ok(self.held)
-        }
-    }
-
-    fn denied() -> exn::Result<(), ExecError> {
-        exn::bail!(ExecError::memory_limit_exceeded("blocked frame admission"))
-    }
-
-    #[test]
-    fn partial_spill_failure_is_terminal_even_for_memory_errors() {
-        let arbiter = Arc::new(SpillArbiter::new(4096));
-        let first = Arc::new(Victim {
-            fail_after_write: true,
-            ..Victim::new(1024, 80)
-        });
-        let second = Arc::new(Victim::new(1024, 40));
-        let _first = arbiter.register(&first);
-        let _second = arbiter.register(&second);
-        let err = arbiter.retry(denied, || Ok(())).unwrap_err();
-        assert_eq!(err.code, ErrorCode::MemoryLimitExceeded);
-        assert!(err.to_string().contains("second partial group"));
-        assert_eq!(arbiter.arbitration.lock().written, 80);
-        assert_eq!(first.calls.load(Ordering::SeqCst), 1);
-        assert_eq!(second.calls.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn registered_empty_and_cancelled_consumers_are_not_spilled() {
-        let arbiter = Arc::new(SpillArbiter::new(4096));
-        let empty = Arc::new(Victim::new(0, 5));
-        let _empty = arbiter.register(&empty);
-        assert_eq!(
-            arbiter.retry(denied, || Ok(())).unwrap_err().code,
-            ErrorCode::MemoryLimitExceeded
-        );
-        let live = Arc::new(Victim::new(64, 50));
-        let _live = arbiter.register(&live);
-        let result = arbiter.retry(denied, || {
-            Err(exn::Exn::new(ExecError::cancelled("cancel")))
-        });
-        assert_eq!(result.unwrap_err().code, ErrorCode::Cancelled);
-        assert_eq!(arbiter.arbitration.lock().stalled_attempts, 0);
-    }
-
-    /// Admit one replay frame per spill of `victim`, stopping at the first error.
-    fn replay_frames(arbiter: &SpillArbiter, victim: &Victim, frames: usize) -> Option<String> {
-        (0..frames).find_map(|frame| {
-            arbiter
-                .retry(
-                    || {
-                        if victim.calls.load(Ordering::SeqCst) > frame {
-                            Ok(())
-                        } else {
-                            denied()
-                        }
-                    },
-                    || Ok(()),
-                )
-                .err()
-                .map(|error| error.to_string())
-        })
-    }
-
-    #[test]
-    fn productive_evictions_stream_beyond_the_byte_budget() {
-        // Each eviction writes one byte and returns 64: far more than the budget
-        // passes through disk, but every write was repaid by released memory.
-        let arbiter = Arc::new(SpillArbiter::new(80));
-        let victim = Arc::new(Victim::new(64, 1));
-        let _registration = arbiter.register(&victim);
-        assert_eq!(replay_frames(&arbiter, &victim, 800), None);
-        let usage = arbiter.arbitration.lock();
-        assert_eq!((usage.stalled_attempts, usage.written), (0, 0));
-    }
-
-    #[test]
-    fn forced_io_is_bounded_across_distinct_replay_frames() {
-        // Each eviction writes 30 bytes to release one: the excess accumulates.
-        let arbiter = Arc::new(SpillArbiter::new(80));
-        let victim = Arc::new(Victim::new(1, 30));
-        let _registration = arbiter.register(&victim);
-        let error =
-            replay_frames(&arbiter, &victim, 80).expect("thrashing must exhaust the budget");
-        assert!(error.contains("forced spill"), "{error}");
-        assert!(victim.calls.load(Ordering::SeqCst) <= 3);
-        assert_eq!(arbiter.arbitration.lock().stalled_attempts, 0);
-
-        // Writer growth that retains the released charge is not progress either.
-        let arbiter = Arc::new(SpillArbiter::new(80));
-        let victim = Arc::new(Victim {
-            growth: 64,
-            ..Victim::new(64, 30)
-        });
-        let _registration = arbiter.register(&victim);
-        let error = replay_frames(&arbiter, &victim, 80).expect("retained writes must count");
-        assert!(error.contains("forced spill"), "{error}");
-    }
-
-    #[test]
-    fn writer_growth_does_not_prevent_retrying_a_frame_or_other_victims() {
-        let arbiter = Arc::new(SpillArbiter::new(4096));
-        let first = Arc::new(Victim {
-            growth: 1024,
-            ..Victim::new(900, 2)
-        });
-        let second = Arc::new(Victim::new(100, 1));
-        let _first = arbiter.register(&first);
-        let _second = arbiter.register(&second);
-        arbiter
-            .retry(
-                || {
-                    if second.calls.load(Ordering::SeqCst) > 0 {
-                        Ok(())
-                    } else {
-                        denied()
-                    }
-                },
-                || Ok(()),
-            )
-            .unwrap();
-        assert_eq!(first.calls.load(Ordering::SeqCst), 1);
-        assert_eq!(second.calls.load(Ordering::SeqCst), 1);
-
-        let zero = Arc::new(SpillArbiter::new(4096));
-        let _registered = zero.register(&first);
-        for _ in 0..MAX_STALLED_SPILLS {
-            assert!(zero.retry(denied, || Ok(())).is_err());
-        }
-        assert!(
-            zero.retry(denied, || Ok(()))
-                .unwrap_err()
-                .to_string()
-                .contains("stalled attempts")
-        );
     }
 }

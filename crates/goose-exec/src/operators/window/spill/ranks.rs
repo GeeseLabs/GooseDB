@@ -18,7 +18,7 @@
 use super::*;
 
 impl WindowStage<'_> {
-    pub(super) fn compact_ranking(&self) -> bool {
+    pub fn compact_ranking(&self) -> bool {
         self.limit.is_none()
             && self.exprs.first().is_some_and(|first| {
                 self.exprs
@@ -32,7 +32,7 @@ impl WindowStage<'_> {
             })
     }
 
-    pub(super) fn rank_in_place(
+    pub fn rank_in_place(
         &self,
         batches: &[RowVector],
         charge: &mut MemoryReservation,

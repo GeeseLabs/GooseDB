@@ -20,7 +20,7 @@ use goose_ir::UnaryOp;
 use super::*;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct BoundSlot {
+pub struct BoundSlot {
     slot: usize,
     id: ColumnId,
     qualifier: Option<String>,
@@ -116,7 +116,7 @@ pub(crate) fn active_safe_filter_expr(expr: &Expr, schema: &Schema) -> bool {
 // These expressions can be evaluated speculatively on a masked batch. A type-dependent
 // comparison error still falls back to evaluation on selected rows only.
 #[stacksafe::stacksafe]
-pub(crate) fn simple_predicate(expr: &Expr) -> bool {
+pub fn simple_predicate(expr: &Expr) -> bool {
     match expr {
         Expr::Column { .. } | Expr::Literal(_) => true,
         Expr::BinaryExpr {
@@ -237,7 +237,7 @@ struct PlaceholderScope {
 }
 
 impl PlaceholderScope {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             fields: Vec::new(),
             children: Vec::new(),
@@ -328,7 +328,7 @@ impl PlaceholderScope {
 /// every evaluation path agrees on one authoritative output type, and rejects invalid literals
 /// or mismatched declared types.
 #[stacksafe::stacksafe]
-pub(super) fn prepare_scalar_expr(expr: &Expr, schema: &Schema) -> exn::Result<Expr, ExecError> {
+pub fn prepare_scalar_expr(expr: &Expr, schema: &Schema) -> exn::Result<Expr, ExecError> {
     match expr {
         Expr::Column {
             id,

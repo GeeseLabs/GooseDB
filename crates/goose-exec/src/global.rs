@@ -102,7 +102,7 @@ impl ExecGlobalContext {
             .clone()
     }
 
-    #[cfg(test)]
+    #[cfg(feature = "test-utils")]
     pub(crate) fn has_morsel_pool(&self) -> bool {
         self.morsel_pool.get().is_some()
     }

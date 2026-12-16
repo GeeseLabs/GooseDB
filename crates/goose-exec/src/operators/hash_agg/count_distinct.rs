@@ -20,27 +20,33 @@ use super::*;
 
 /// Keep the allocation estimate incrementally. A reservation check after each
 /// input batch must not revisit values retained by earlier batches.
-pub(super) struct GroupSets<S> {
-    groups: Vec<S>,
+pub struct GroupSets<S> {
+    pub groups: Vec<S>,
     bytes: usize,
 }
 
+impl<S> Default for GroupSets<S> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<S> GroupSets<S> {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             groups: Vec::new(),
             bytes: 0,
         }
     }
 
-    fn bytes(&self) -> usize {
+    pub fn bytes(&self) -> usize {
         self.groups.capacity() * std::mem::size_of::<S>() + self.bytes
     }
 }
 
 type HashGroups<T> = GroupSets<TableSet<T>>;
 impl<T: Eq + std::hash::Hash> HashGroups<T> {
-    fn insert(&mut self, group: usize, value: T, payload: usize) {
+    pub fn insert(&mut self, group: usize, value: T, payload: usize) {
         let set = &mut self.groups[group];
         let old = set.capacity();
         if set.insert(value) {
@@ -48,7 +54,7 @@ impl<T: Eq + std::hash::Hash> HashGroups<T> {
         }
     }
 
-    fn merge(&mut self, dst: usize, other: &Self, src: usize, payload: impl Fn(&T) -> usize)
+    pub fn merge(&mut self, dst: usize, other: &Self, src: usize, payload: impl Fn(&T) -> usize)
     where
         T: Clone,
     {
@@ -61,14 +67,14 @@ impl<T: Eq + std::hash::Hash> HashGroups<T> {
 }
 
 #[derive(Clone, Copy, Default)]
-struct StringSlot {
+pub struct StringSlot {
     hash: u32,
     buffer: u32,
     offset: u32,
 }
 
 impl StringSlot {
-    fn bytes<'a>(&self, arena: &'a table::StringArena) -> &'a [u8] {
+    pub fn bytes<'a>(&self, arena: &'a table::StringArena) -> &'a [u8] {
         let buffer = arena
             .buffers
             .get(self.buffer as usize)
@@ -80,9 +86,9 @@ impl StringSlot {
 }
 
 #[derive(Default)]
-struct StringSet {
-    slots: Vec<StringSlot>,
-    len: usize,
+pub struct StringSet {
+    pub slots: Vec<StringSlot>,
+    pub len: usize,
 }
 
 impl StringSet {
@@ -120,15 +126,15 @@ impl StringSet {
 /// Keep string payloads in aggregate-owned slabs. The stored hash can be reused
 /// across drivers; equal hashes still require byte-for-byte equality.
 #[derive(Default)]
-pub(super) struct StringGroups {
-    groups: Vec<StringSet>,
-    arena: table::StringArena,
-    slots_bytes: usize,
+pub struct StringGroups {
+    pub groups: Vec<StringSet>,
+    pub arena: table::StringArena,
+    pub slots_bytes: usize,
     sealed_bytes: usize,
 }
 
 impl StringGroups {
-    fn insert(&mut self, group: usize, value: &[u8], hash: u32) {
+    pub fn insert(&mut self, group: usize, value: &[u8], hash: u32) {
         let set = &mut self.groups[group];
         if set.slots.is_empty() {
             self.slots_bytes += set.grow();
@@ -166,7 +172,7 @@ impl StringGroups {
         set.len += 1;
     }
 
-    fn add(&mut self, group: usize, value: &[u8]) {
+    pub fn add(&mut self, group: usize, value: &[u8]) {
         self.insert(
             group,
             value,
@@ -174,13 +180,13 @@ impl StringGroups {
         );
     }
 
-    fn merge(&mut self, dst: usize, other: &Self, src: usize) {
+    pub fn merge(&mut self, dst: usize, other: &Self, src: usize) {
         for slot in other.groups[src].slots.iter().filter(|e| e.hash != 0) {
             self.insert(dst, slot.bytes(&other.arena), slot.hash);
         }
     }
 
-    fn bytes(&self) -> usize {
+    pub fn bytes(&self) -> usize {
         size_of::<Self>()
             + self.groups.capacity() * size_of::<StringSet>()
             + self.slots_bytes
@@ -202,7 +208,7 @@ impl HashGroups<Box<[u8]>> {
 /// header and hasher. Promote only when the inline slots are full.
 const INLINE_KEYS: usize = 7;
 
-pub(super) enum IntegerSet<T> {
+pub enum IntegerSet<T> {
     Inline { keys: [T; INLINE_KEYS], len: u8 },
     Hashed(TableSet<T>),
 }
@@ -217,18 +223,23 @@ impl<T: Copy + Default> Default for IntegerSet<T> {
 }
 
 impl<T> IntegerSet<T> {
-    fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         match self {
             Self::Inline { len, .. } => usize::from(*len),
             Self::Hashed(set) => set.len(),
         }
     }
+
+    #[cfg(feature = "test-utils")]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
-type IntegerGroups<T> = GroupSets<IntegerSet<T>>;
+pub type IntegerGroups<T> = GroupSets<IntegerSet<T>>;
 
 impl<T: Copy + Eq + std::hash::Hash> IntegerGroups<T> {
-    fn insert_key(&mut self, group: usize, value: T) {
+    pub fn insert_key(&mut self, group: usize, value: T) {
         let entry = &mut self.groups[group];
         let capacity_before = match entry {
             IntegerSet::Inline { keys, len } => {
@@ -264,7 +275,7 @@ impl<T: Copy + Eq + std::hash::Hash> IntegerGroups<T> {
         }
     }
 
-    fn merge_keys(&mut self, dst: usize, other: &Self, src: usize) {
+    pub fn merge_keys(&mut self, dst: usize, other: &Self, src: usize) {
         match &other.groups[src] {
             IntegerSet::Inline { keys, len } => keys[..usize::from(*len)]
                 .iter()
@@ -277,7 +288,7 @@ impl<T: Copy + Eq + std::hash::Hash> IntegerGroups<T> {
 /// Most integer groups contain only a few distinct values. Store common narrow
 /// values contiguously and promote to a hash table for wide keys or large groups.
 #[derive(Clone)]
-enum GroupKeys {
+pub enum GroupKeys {
     Inline { keys: [i32; INLINE_KEYS], len: u8 },
     Narrow(Vec<i32>),
     Hashed(Box<TableSet<i64>>),
@@ -293,7 +304,7 @@ impl Default for GroupKeys {
 }
 
 impl GroupKeys {
-    fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         match self {
             Self::Inline { len, .. } => usize::from(*len),
             Self::Narrow(keys) => keys.len(),
@@ -301,7 +312,11 @@ impl GroupKeys {
         }
     }
 
-    fn heap_bytes(&self) -> usize {
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn heap_bytes(&self) -> usize {
         match self {
             Self::Inline { .. } => 0,
             Self::Narrow(v) => v.capacity() * size_of::<i32>(),
@@ -313,7 +328,7 @@ impl GroupKeys {
         capacity.next_power_of_two() * (size_of::<i64>() + 1) + 16
     }
 
-    fn visit(&self, mut visit: impl FnMut(i64)) {
+    pub fn visit(&self, mut visit: impl FnMut(i64)) {
         match self {
             Self::Inline { keys, len } => keys[..usize::from(*len)]
                 .iter()
@@ -323,7 +338,7 @@ impl GroupKeys {
         }
     }
 
-    fn add(&mut self, value: i64) -> usize {
+    pub fn add(&mut self, value: i64) -> usize {
         if let Self::Hashed(keys) = self {
             let old = keys.capacity();
             keys.insert(value);
@@ -377,19 +392,19 @@ impl GroupKeys {
 }
 
 #[derive(Default)]
-pub(super) struct GroupedIntegers {
-    groups: Vec<GroupKeys>,
+pub struct GroupedIntegers {
+    pub groups: Vec<GroupKeys>,
     bytes: usize,
 }
 
 impl GroupedIntegers {
-    fn add(&mut self, group: usize, value: i64) {
+    pub fn add(&mut self, group: usize, value: i64) {
         self.bytes += self.groups[group].add(value);
     }
 
-    fn merge(&mut self, dst: usize, other: &Self, src: usize) {
+    pub fn merge(&mut self, dst: usize, other: &Self, src: usize) {
         let values = &other.groups[src];
-        if self.groups[dst].len() == 0 {
+        if self.groups[dst].is_empty() {
             self.groups[dst] = values.clone();
             self.bytes += self.groups[dst].heap_bytes();
         } else {
@@ -397,12 +412,12 @@ impl GroupedIntegers {
         }
     }
 
-    fn bytes(&self) -> usize {
+    pub fn bytes(&self) -> usize {
         self.groups.capacity() * size_of::<GroupKeys>() + self.bytes
     }
 }
 
-pub(super) enum DistinctCounts {
+pub enum DistinctCounts {
     Null,
     GroupedIntegers(Box<GroupedIntegers>),
     I32(IntegerGroups<i32>),
@@ -414,7 +429,7 @@ pub(super) enum DistinctCounts {
     Decimal(HashGroups<i128>),
 }
 impl DistinctCounts {
-    pub(super) fn new(dt: &DataType) -> Self {
+    pub fn new(dt: &DataType) -> Self {
         match dt {
             DataType::Boolean => Self::Bool(vec![]),
             DataType::Utf8 => Self::Utf8(Box::default()),
@@ -444,7 +459,7 @@ impl DistinctCounts {
         }
     }
 
-    pub(super) fn push(&mut self) {
+    pub fn push(&mut self) {
         match self {
             Self::Null => {}
             Self::GroupedIntegers(s) => s.groups.push(GroupKeys::default()),
@@ -470,7 +485,7 @@ impl DistinctCounts {
             Self::Decimal(s) => s.groups.reserve(extra),
         }
     }
-    pub(super) fn merge(&mut self, d: usize, other: &Self, s: usize) {
+    pub fn merge(&mut self, d: usize, other: &Self, s: usize) {
         match (self, other) {
             (Self::Null, Self::Null) => {}
             (Self::GroupedIntegers(a), Self::GroupedIntegers(b)) => a.merge(d, b, s),
@@ -484,7 +499,7 @@ impl DistinctCounts {
             _ => unreachable!(),
         }
     }
-    pub(super) fn add(&mut self, g: usize, v: &ScalarValue) {
+    pub fn add(&mut self, g: usize, v: &ScalarValue) {
         match (self, v) {
             (Self::GroupedIntegers(a), v) => match v {
                 ScalarValue::Int64(x) | ScalarValue::TimestampMicros(x) => a.add(g, *x),
@@ -537,7 +552,7 @@ impl DistinctCounts {
             _ => unreachable!(),
         }
     }
-    pub(super) fn update(&mut self, v: &FlatVector, rows: impl Iterator<Item = (usize, usize)>) {
+    pub fn update(&mut self, v: &FlatVector, rows: impl Iterator<Item = (usize, usize)>) {
         fn insert<T: Copy + Eq + std::hash::Hash>(
             sets: &mut IntegerGroups<T>,
             vals: &[T],
@@ -633,7 +648,7 @@ impl DistinctCounts {
             _ => unreachable!(),
         }
     }
-    pub(super) fn emit(&self, start: usize, end: usize) -> Vector {
+    pub fn emit(&self, start: usize, end: usize) -> Vector {
         let mut v = MutableBuffer::with_capacity(end - start);
         for i in start..end {
             v.push(match self {
@@ -654,7 +669,7 @@ impl DistinctCounts {
         })
     }
 
-    pub(super) fn approx_memory_bytes(&self) -> usize {
+    pub fn approx_memory_bytes(&self) -> usize {
         match self {
             Self::Null => 0,
             Self::GroupedIntegers(s) => s.bytes(),
@@ -666,124 +681,5 @@ impl DistinctCounts {
             Self::Binary(sets) => sets.bytes(),
             Self::Variant(sets) => sets.bytes(),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn grouped_pairs_merge_wide_and_packed_keys_without_losing_multiplicity() {
-        let mut left = GroupedIntegers::default();
-        let mut right = GroupedIntegers::default();
-        left.groups.resize_with(4, GroupKeys::default);
-        right.groups.resize_with(2, GroupKeys::default);
-        for key in (0..12).chain([i64::MIN, i64::MAX, -1, 0]) {
-            right.add(1, key);
-            left.add(2, key);
-        }
-        left.merge(0, &right, 1);
-        left.merge(2, &right, 1);
-        left.merge(3, &right, 0);
-        assert_eq!(
-            left.groups.iter().map(GroupKeys::len).collect::<Vec<_>>(),
-            [15, 0, 15, 0]
-        );
-        assert_eq!(
-            left.bytes(),
-            left.groups.capacity() * size_of::<GroupKeys>()
-                + left.groups.iter().map(GroupKeys::heap_bytes).sum::<usize>()
-        );
-        for key in -75..75 {
-            right.add(0, key);
-        }
-        left.merge(1, &right, 0);
-        left.merge(1, &right, 0);
-        assert_eq!(left.groups[1].len(), 150);
-        assert_eq!(
-            left.bytes(),
-            left.groups.capacity() * size_of::<GroupKeys>()
-                + left.groups.iter().map(GroupKeys::heap_bytes).sum::<usize>()
-        );
-    }
-
-    #[test]
-    fn inline_numeric_sets_promote_on_new_keys_and_merge_exactly() {
-        let mut dst = IntegerGroups::<i64>::new();
-        dst.groups.resize_with(3, Default::default);
-        let base = dst.bytes();
-        for key in [i64::MIN, 0, -1, i64::MAX, i64::MIN, 0, 0] {
-            dst.insert_key(0, key);
-        }
-        assert_eq!(dst.bytes(), base);
-        assert!(matches!(dst.groups[0], IntegerSet::Inline { len: 4, .. }));
-        let mut other = IntegerGroups::<i64>::new();
-        other.groups.resize_with(2, Default::default);
-        for key in [-1, i64::MAX, 5, 6, 7] {
-            other.insert_key(0, key);
-        }
-        dst.merge_keys(0, &other, 0);
-        assert!(matches!(dst.groups[0], IntegerSet::Inline { len: 7, .. }));
-        assert_eq!(dst.bytes(), base);
-        dst.insert_key(0, 8);
-        assert!(matches!(&dst.groups[0], IntegerSet::Hashed(set) if set.len() == 8));
-        let promoted = dst.bytes();
-        assert!(promoted > base);
-        dst.merge_keys(0, &other, 0);
-        assert_eq!(dst.bytes(), promoted);
-        for key in 0..64 {
-            other.insert_key(1, key);
-        }
-        dst.merge_keys(1, &other, 1);
-        assert_eq!(dst.groups[1].len(), 64);
-        assert_eq!(dst.groups[2].len(), 0);
-        dst.merge_keys(0, &other, 1);
-        assert_eq!(dst.groups[0].len(), 67);
-    }
-
-    #[test]
-    fn string_set_accounting_matches_live_storage_after_growth_and_merge() {
-        let mut dst = StringGroups::default();
-        dst.groups.resize_with(2, StringSet::default);
-        let payload = |i| format!("repeated string with a common prefix {i}");
-        for i in 0..100 {
-            dst.add(i % 2, payload(i).as_bytes());
-        }
-        let before = dst.bytes();
-        dst.add(1, payload(11).as_bytes());
-        assert_eq!(dst.bytes(), before);
-        let mut src = StringGroups::default();
-        src.groups.push(StringSet::default());
-        src.add(0, payload(11).as_bytes());
-        src.add(0, b"");
-        src.add(0, b"new distinct text beyond the inline limit");
-        dst.merge(1, &src, 0);
-        dst.merge(1, &src, 0);
-        assert_eq!(dst.groups[1].len, 52);
-        assert_eq!(
-            dst.slots_bytes,
-            dst.groups
-                .iter()
-                .map(|s| s.slots.capacity() * size_of::<StringSlot>())
-                .sum::<usize>()
-        );
-        // A large value occupies one sealed page; the empty key and its neighbor
-        // remain distinguishable after merging across pages.
-        let large = vec![b'x'; 90_000];
-        src.add(0, &large);
-        src.add(0, b"next page");
-        dst.merge(1, &src, 0);
-        let bytes = dst.bytes();
-        dst.merge(1, &src, 0);
-        assert_eq!(dst.bytes(), bytes);
-        assert_eq!(dst.groups[1].len, 54);
-        assert!(!dst.arena.buffers.is_empty());
-        let mut collision = StringGroups::default();
-        collision.groups.push(StringSet::default());
-        for value in [b"one", b"two", b"one"] {
-            collision.insert(0, value, 7);
-        }
-        assert_eq!(collision.groups[0].len, 2);
     }
 }

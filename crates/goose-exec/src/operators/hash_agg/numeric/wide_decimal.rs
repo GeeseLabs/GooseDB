@@ -30,7 +30,7 @@ impl WideDecimal {
     pub(crate) const RADIX: u128 = 10_000_000_000_000_000_000;
 
     #[inline]
-    pub(crate) fn add(&mut self, value: i128) {
+    pub fn add(&mut self, value: i128) {
         self.merge(Self {
             low: value as u128,
             high: (value >> 127) as i64,
@@ -38,7 +38,7 @@ impl WideDecimal {
     }
 
     #[inline]
-    pub(crate) fn sub(&mut self, value: i128) {
+    pub fn sub(&mut self, value: i128) {
         let (low, borrow) = self.low.overflowing_sub(value as u128);
         self.low = low;
         self.high = self
@@ -48,7 +48,7 @@ impl WideDecimal {
     }
 
     #[inline]
-    pub(crate) fn merge(&mut self, other: Self) {
+    pub fn merge(&mut self, other: Self) {
         let (low, carry) = self.low.overflowing_add(other.low);
         self.low = low;
         self.high = self
@@ -65,18 +65,18 @@ impl WideDecimal {
         }
     }
 
-    pub(super) fn narrow(self) -> Option<i128> {
+    pub fn narrow(self) -> Option<i128> {
         let v = self.low as i128;
         (self.high == (v >> 127) as i64).then_some(v)
     }
 
-    pub(crate) fn sum(self) -> exn::Result<i128, ExecError> {
+    pub fn sum(self) -> exn::Result<i128, ExecError> {
         self.narrow()
             .filter(|v| v.unsigned_abs() < 10u128.pow(38))
             .ok_or_else(|| exn::Exn::new(ExecError::overflow("Decimal SUM overflow")))
     }
 
-    pub(crate) fn coefficient(self) -> f64 {
+    pub fn coefficient(self) -> f64 {
         if let Some(v) = self.narrow() {
             return v as f64;
         }
@@ -88,7 +88,7 @@ impl WideDecimal {
 
     // Preserve the existing two DECIMAL(38) columns on the wire. Common small
     // coefficients bypass long division in both directions.
-    pub(in super::super) fn parts(self) -> (i128, i128) {
+    pub fn parts(self) -> (i128, i128) {
         if let Some(v) = self.narrow() {
             if v.unsigned_abs() < Self::RADIX {
                 return (v, 0);
@@ -108,7 +108,7 @@ impl WideDecimal {
         (rem as i128 * sign, quotient as i128 * sign)
     }
 
-    pub(in super::super) fn from_parts(low: i128, high: i128) -> Self {
+    pub fn from_parts(low: i128, high: i128) -> Self {
         let mut sum = Self::default();
         if high != 0 {
             let mag = high.unsigned_abs();
@@ -157,8 +157,8 @@ pub(super) fn update_small_decimal_groups<T: Copy + Default, V: Copy>(
     }
 }
 
-pub(super) const SUM_VALID: u8 = 1;
-pub(super) const SUM_OVERFLOW: u8 = 2;
+pub const SUM_VALID: u8 = 1;
+pub const SUM_OVERFLOW: u8 = 2;
 
 pub(super) fn add_sum(sum: &mut i128, flags: &mut u8, value: i128) {
     let (next, wrapped) = sum.overflowing_add(value);

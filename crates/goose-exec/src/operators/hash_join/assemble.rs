@@ -128,7 +128,7 @@ struct NullableGather {
 }
 
 impl NullableGather {
-    fn new(rows: &[u32]) -> Self {
+    pub fn new(rows: &[u32]) -> Self {
         if rows.iter().all(|&r| r == NULL_ROW_SENTINEL) {
             return Self {
                 indices: Vec::new(),
@@ -192,7 +192,7 @@ impl NullableGather {
     }
 }
 
-pub(crate) fn take_with_null_sentinel(v: &Vector, rows: &[u32], dt: &DataType) -> Vector {
+pub fn take_with_null_sentinel(v: &Vector, rows: &[u32], dt: &DataType) -> Vector {
     NullableGather::new(rows).take(v, dt)
 }
 
@@ -243,7 +243,7 @@ impl HashJoinTable {
     /// Gather bounded waves in build-row order, so a streaming sink can release
     /// or spill a wave before materializing more unmatched payload. A right semi
     /// join emits its matched build rows instead.
-    pub(crate) fn for_each_unmatched_right(
+    pub fn for_each_unmatched_right(
         &self,
         probe_schema: &Schema,
         output_schema: &Arc<Schema>,

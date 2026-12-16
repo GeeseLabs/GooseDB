@@ -20,14 +20,14 @@ use super::*;
 // Multi-Column Zero-Copy Columnar Key Columns
 // ============================================================================
 
-pub(in crate::operators) enum ResolvedKeyVec<'a> {
+pub enum ResolvedKeyVec<'a> {
     Borrowed(&'a FlatVector),
     Owned(FlatVector),
     Const(&'a ScalarValue),
 }
 
 impl<'a> ResolvedKeyVec<'a> {
-    pub(in crate::operators) fn from_vector(v: &'a Vector) -> Self {
+    pub fn from_vector(v: &'a Vector) -> Self {
         match v {
             Vector::Flat(f) => Self::Borrowed(f),
             Vector::Dictionary(_) => Self::Owned(v.to_flat()),
@@ -35,7 +35,7 @@ impl<'a> ResolvedKeyVec<'a> {
         }
     }
 
-    pub(in crate::operators) fn as_reader(&self) -> KeyColReader<'_> {
+    pub fn as_reader(&self) -> KeyColReader<'_> {
         match self {
             Self::Borrowed(f) => KeyColReader::from_flat(f),
             Self::Owned(f) => KeyColReader::from_flat(f),
@@ -65,7 +65,7 @@ macro_rules! narrow_keys {
         }
     }};
 }
-pub(in super::super) use narrow_keys;
+pub(crate) use narrow_keys;
 
 pub(in super::super) fn integer_bits(flat: &FlatVector, row: usize) -> u64 {
     narrow_keys!(flat, |bits, _valid| bits(row))
@@ -83,7 +83,7 @@ pub(in super::super) fn scalar_integer_bits(value: &ScalarValue) -> u64 {
     }
 }
 
-pub(crate) enum KeyColReader<'a> {
+pub enum KeyColReader<'a> {
     Integer(&'a FlatVector),
     Boolean {
         values: &'a Bitmap,
@@ -132,7 +132,7 @@ impl<'a> KeyColReader<'a> {
         }
     }
 
-    pub(in super::super) fn from_flat(flat: &'a FlatVector) -> Self {
+    pub fn from_flat(flat: &'a FlatVector) -> Self {
         match flat {
             FlatVector::Int8 { .. }
             | FlatVector::Int16 { .. }
@@ -199,7 +199,7 @@ impl<'a> KeyColReader<'a> {
     }
 }
 
-pub(in crate::operators) enum StoredKeyCol {
+pub enum StoredKeyCol {
     Fixed {
         values: goose_vector::FixedColumnBuilder,
         /// Bitwise OR of all non-null signed 64-bit keys seen so far; branchless
@@ -258,7 +258,7 @@ impl KeyColReader<'_> {
 }
 
 impl StoredKeyCol {
-    pub(super) fn new(dt: &DataType) -> Self {
+    pub fn new(dt: &DataType) -> Self {
         if let Some(values) = goose_vector::FixedColumnBuilder::with_capacity(dt, 0) {
             Self::Fixed {
                 values,
@@ -513,12 +513,7 @@ impl StoredKeyCol {
         }
     }
 
-    pub(in crate::operators) fn emit_slice(
-        &self,
-        start: usize,
-        len: usize,
-        backing: &Arc<Vec<StringBuffer>>,
-    ) -> Vector {
+    pub fn emit_slice(&self, start: usize, len: usize, backing: &Arc<Vec<StringBuffer>>) -> Vector {
         let end = start + len;
         let nulls_for = |n: &[u8], has_null| {
             if has_null {
@@ -577,7 +572,7 @@ impl StoredKeyCol {
 // Monomorphized Generic AggHashTable<K: GroupKeyStore>
 // ============================================================================
 
-pub(crate) trait GroupKeyStore: Send + Sync + Sized {
+pub trait GroupKeyStore: Send + Sync + Sized {
     type Config: Clone + Send + Sync;
     type EmitBacking;
     type MergeCtx;

@@ -15,13 +15,11 @@
 //! Disk-backed window partitions. A skewed partition is externally ordered and
 //! evaluated with independently advancing cursors instead of loading it in RAM.
 
-mod extrema;
-mod frames;
-mod ordered;
-mod ranks;
-mod runs;
-#[cfg(test)]
-mod tests;
+pub mod extrema;
+pub mod frames;
+pub mod ordered;
+pub mod ranks;
+pub mod runs;
 
 use std::sync::atomic::AtomicBool;
 
@@ -53,7 +51,7 @@ use crate::spill_buffer::finish_spill_partitions;
 
 const MAX_SPILL_DEPTH: usize = 6;
 
-fn batch_unique_bytes(batch: &RowVector, seen: &mut TableSet<usize>) -> usize {
+pub fn batch_unique_bytes(batch: &RowVector, seen: &mut TableSet<usize>) -> usize {
     let mut total = size_of::<RowVector>()
         .saturating_add(batch.columns.capacity().saturating_mul(size_of::<Vector>()));
     batch.visit_allocations(|id, bytes| {
@@ -64,27 +62,27 @@ fn batch_unique_bytes(batch: &RowVector, seen: &mut TableSet<usize>) -> usize {
     total
 }
 
-struct WindowStage<'a> {
-    input_schema: Arc<Schema>,
-    exprs: &'a [WindowExpr],
-    limit: Option<usize>,
-    schema: Arc<Schema>,
-    config: &'a ExecutionConfig,
-    pool: Option<Arc<MemoryPool>>,
-    runtime: Option<Arc<dyn SpillRuntime>>,
-    metrics: Arc<OperatorMetrics>,
-    post_filter: Option<&'a FilterOp>,
-    cancelled: Option<&'a AtomicBool>,
-    parent_cancelled: Option<&'a AtomicBool>,
-    check_cancelled: &'a (dyn Fn() -> exn::Result<(), ExecError> + Sync),
+pub struct WindowStage<'a> {
+    pub input_schema: Arc<Schema>,
+    pub exprs: &'a [WindowExpr],
+    pub limit: Option<usize>,
+    pub schema: Arc<Schema>,
+    pub config: &'a ExecutionConfig,
+    pub pool: Option<Arc<MemoryPool>>,
+    pub runtime: Option<Arc<dyn SpillRuntime>>,
+    pub metrics: Arc<OperatorMetrics>,
+    pub post_filter: Option<&'a FilterOp>,
+    pub cancelled: Option<&'a AtomicBool>,
+    pub parent_cancelled: Option<&'a AtomicBool>,
+    pub check_cancelled: &'a (dyn Fn() -> exn::Result<(), ExecError> + Sync),
 }
 
-#[cfg(test)]
+#[cfg(feature = "test-utils")]
 #[expect(
     clippy::too_many_arguments,
     reason = "The window stage reuses the pipeline's execution resources"
 )]
-pub(crate) fn execute_stream(
+pub fn execute_stream(
     input: BatchStream,
     input_schema: Arc<Schema>,
     exprs: &[WindowExpr],
@@ -119,7 +117,7 @@ pub(crate) fn execute_stream(
     clippy::too_many_arguments,
     reason = "The window stage reuses the pipeline's execution resources"
 )]
-pub(crate) fn execute_stream_filtered(
+pub fn execute_stream_filtered(
     input: BatchStream,
     input_schema: Arc<Schema>,
     exprs: &[WindowExpr],
@@ -156,13 +154,13 @@ impl WindowStage<'_> {
         (self.check_cancelled)()
     }
 
-    fn available(&self) -> usize {
+    pub fn available(&self) -> usize {
         self.pool
             .as_ref()
             .map_or(usize::MAX, |pool| pool.available_bytes())
     }
 
-    fn charge(&self) -> MemoryReservation {
+    pub fn charge(&self) -> MemoryReservation {
         MemoryReservation::new(self.pool.clone(), "WindowExec")
     }
 
@@ -372,7 +370,7 @@ impl WindowStage<'_> {
         self.evaluate_partitions(runs, 1)
     }
 
-    fn compact_prefix(
+    pub fn compact_prefix(
         &self,
         batches: &mut Vec<RowVector>,
         charges: &mut Vec<MemoryReservation>,
@@ -525,7 +523,7 @@ impl WindowStage<'_> {
         Ok(())
     }
 
-    fn emit(
+    pub fn emit(
         &self,
         batches: Vec<RowVector>,
         out: &mut SpillableBatchBuffer,
@@ -545,7 +543,7 @@ impl WindowStage<'_> {
         Ok(())
     }
 
-    fn evaluate_partitions(
+    pub fn evaluate_partitions(
         &self,
         runs: Vec<SpillRun>,
         depth: usize,

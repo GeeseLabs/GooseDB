@@ -34,7 +34,7 @@ use crate::operators::sort::compare_scalars_with_sort;
 
 // Find the first cumulative fraction at least as large as the requested quantile.
 // Multiplication followed by ceil can round an exact CDF boundary into the next row.
-pub(super) fn discrete_index(count: usize, quantile: f64) -> usize {
+pub fn discrete_index(count: usize, quantile: f64) -> usize {
     debug_assert!(count > 0 && (0.0..=1.0).contains(&quantile));
     let mut low = 0;
     let mut high = count - 1;
@@ -155,13 +155,13 @@ enum ModeCounts {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct ModeState {
+pub struct ModeState {
     sort: SortExpr,
     counts: ModeCounts,
 }
 
 impl ModeState {
-    pub(super) fn new(input_type: &DataType, sort: SortExpr) -> Self {
+    pub fn new(input_type: &DataType, sort: SortExpr) -> Self {
         let counts = match input_type {
             DataType::Int64 => ModeCounts::Int64(TableMap::default()),
             DataType::Int32 => ModeCounts::Int32(TableMap::default()),
@@ -178,7 +178,7 @@ impl ModeState {
         Self { sort, counts }
     }
 
-    pub(super) fn allocated(&self) -> usize {
+    pub fn allocated(&self) -> usize {
         match &self.counts {
             ModeCounts::Int64(m) => map_alloc(m),
             ModeCounts::Int32(m) => map_alloc(m),
@@ -189,7 +189,7 @@ impl ModeState {
     }
 
     #[inline]
-    pub(super) fn add_i64(&mut self, value: i64, count: u64) {
+    pub fn add_i64(&mut self, value: i64, count: u64) {
         if let ModeCounts::Int64(map) = &mut self.counts {
             *map.entry(value).or_insert(0) += count;
         } else {
@@ -207,7 +207,7 @@ impl ModeState {
     }
 
     #[inline]
-    pub(super) fn add_f64(&mut self, value: f64, count: u64) {
+    pub fn add_f64(&mut self, value: f64, count: u64) {
         if let ModeCounts::Float64(map) = &mut self.counts {
             add_f64_count(map, value, count);
         } else {
@@ -216,7 +216,7 @@ impl ModeState {
     }
 
     #[inline]
-    pub(super) fn add_str(&mut self, value: &str, count: u64) {
+    pub fn add_str(&mut self, value: &str, count: u64) {
         if let ModeCounts::Utf8 { map, str_bytes } = &mut self.counts {
             add_str_count(map, str_bytes, value, count);
         } else {
@@ -224,7 +224,7 @@ impl ModeState {
         }
     }
 
-    pub(super) fn add_scalar(&mut self, value: ScalarValue) {
+    pub fn add_scalar(&mut self, value: ScalarValue) {
         if value.is_null() {
             return;
         }
@@ -300,7 +300,7 @@ impl ModeState {
         }
     }
 
-    pub(super) fn merge(&mut self, other: &Self) {
+    pub fn merge(&mut self, other: &Self) {
         match (&mut self.counts, &other.counts) {
             (ModeCounts::Int64(dst), ModeCounts::Int64(src)) => {
                 for (&k, &c) in src {
@@ -332,7 +332,7 @@ impl ModeState {
         }
     }
 
-    pub(super) fn encode(&self) -> Vec<u8> {
+    pub fn encode(&self) -> Vec<u8> {
         let mut w = BufWriter::new();
         self.for_each_scalar_count(|v, c| {
             encode_scalar(&mut w, &v);
@@ -341,7 +341,7 @@ impl ModeState {
         w.buf
     }
 
-    pub(super) fn merge_encoded(&mut self, bytes: &[u8]) -> exn::Result<(), ExecError> {
+    pub fn merge_encoded(&mut self, bytes: &[u8]) -> exn::Result<(), ExecError> {
         let mut r = BufReader::new(bytes);
         while r.remaining() != 0 {
             let val = decode_scalar(&mut r).map_err(ExecError::from_distributed)?;
@@ -351,7 +351,7 @@ impl ModeState {
         Ok(())
     }
 
-    pub(super) fn finish(&self, ty: &DataType) -> ScalarValue {
+    pub fn finish(&self, ty: &DataType) -> ScalarValue {
         let asc = self.sort.asc;
         let better_ord = |a: i64, b: i64| if asc { a < b } else { a > b };
         match &self.counts {
@@ -398,14 +398,14 @@ enum DiscValues {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct PercentileDiscState {
+pub struct PercentileDiscState {
     sort: SortExpr,
     quantile: Option<f64>,
     values: DiscValues,
 }
 
 impl PercentileDiscState {
-    pub(super) fn new(input_type: &DataType, sort: SortExpr, quantile: Option<f64>) -> Self {
+    pub fn new(input_type: &DataType, sort: SortExpr, quantile: Option<f64>) -> Self {
         let values = match input_type {
             DataType::Int64 => DiscValues::Int64(Vec::new()),
             DataType::Int32 => DiscValues::Int32(Vec::new()),
@@ -426,7 +426,7 @@ impl PercentileDiscState {
         self.quantile.is_some()
     }
 
-    pub(super) fn allocated(&self) -> usize {
+    pub fn allocated(&self) -> usize {
         match &self.values {
             DiscValues::Int64(v) => v.capacity().saturating_mul(size_of::<i64>()),
             DiscValues::Int32(v) => v.capacity().saturating_mul(size_of::<i32>()),
@@ -439,7 +439,7 @@ impl PercentileDiscState {
     }
 
     #[inline]
-    pub(super) fn add_i64(&mut self, value: i64) {
+    pub fn add_i64(&mut self, value: i64) {
         if let DiscValues::Int64(v) = &mut self.values {
             v.push(value);
         } else {
@@ -457,7 +457,7 @@ impl PercentileDiscState {
     }
 
     #[inline]
-    pub(super) fn add_f64(&mut self, value: f64) {
+    pub fn add_f64(&mut self, value: f64) {
         if let DiscValues::Float64(v) = &mut self.values {
             v.push(value);
         } else {
@@ -465,7 +465,7 @@ impl PercentileDiscState {
         }
     }
 
-    pub(super) fn add_scalar(&mut self, value: ScalarValue) {
+    pub fn add_scalar(&mut self, value: ScalarValue) {
         if value.is_null() {
             return;
         }
@@ -502,7 +502,7 @@ impl PercentileDiscState {
         }
     }
 
-    pub(super) fn merge(&mut self, other: &Self) {
+    pub fn merge(&mut self, other: &Self) {
         match (&mut self.values, &other.values) {
             (DiscValues::Int64(dst), DiscValues::Int64(src)) => dst.extend_from_slice(src),
             (DiscValues::Int32(dst), DiscValues::Int32(src)) => dst.extend_from_slice(src),
@@ -524,13 +524,13 @@ impl PercentileDiscState {
         }
     }
 
-    pub(super) fn encode(&self) -> Vec<u8> {
+    pub fn encode(&self) -> Vec<u8> {
         let mut w = BufWriter::new();
         self.for_each_scalar(|v| encode_scalar(&mut w, &v));
         w.buf
     }
 
-    pub(super) fn merge_encoded(&mut self, bytes: &[u8]) -> exn::Result<(), ExecError> {
+    pub fn merge_encoded(&mut self, bytes: &[u8]) -> exn::Result<(), ExecError> {
         let mut r = BufReader::new(bytes);
         while r.remaining() != 0 {
             let val = decode_scalar(&mut r).map_err(ExecError::from_distributed)?;
@@ -539,7 +539,7 @@ impl PercentileDiscState {
         Ok(())
     }
 
-    pub(super) fn finish(&self, ty: &DataType) -> ScalarValue {
+    pub fn finish(&self, ty: &DataType) -> ScalarValue {
         let Some(quantile) = self.quantile else {
             return ScalarValue::Null(ty.clone());
         };
@@ -569,14 +569,14 @@ impl PercentileDiscState {
 }
 
 #[derive(Clone, Debug)]
-struct Entry {
+pub struct Entry {
     value: ScalarValue,
     separator: Option<ScalarValue>,
     sequence: u64,
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct OrderedCollection {
+pub struct OrderedCollection {
     order: Arc<[SortExpr]>,
     /// Contiguous flattened sort keys (`entries.len() * order.len()`) avoiding one heap `Vec` per
     /// row.
@@ -587,7 +587,7 @@ pub(super) struct OrderedCollection {
 }
 
 impl OrderedCollection {
-    pub(super) fn new(order: Arc<[SortExpr]>, quantile: Option<f64>) -> Self {
+    pub fn new(order: Arc<[SortExpr]>, quantile: Option<f64>) -> Self {
         Self {
             order,
             quantile,
@@ -597,7 +597,7 @@ impl OrderedCollection {
         }
     }
 
-    pub(super) fn allocated(&self) -> usize {
+    pub fn allocated(&self) -> usize {
         self.entries
             .capacity()
             .saturating_mul(size_of::<Entry>())
@@ -609,7 +609,7 @@ impl OrderedCollection {
             .saturating_add(self.heap_bytes)
     }
 
-    fn insert(&mut self, entry: Entry, keys: &[ScalarValue]) {
+    pub fn insert(&mut self, entry: Entry, keys: &[ScalarValue]) {
         debug_assert_eq!(keys.len(), self.order.len());
         let size = keys.iter().map(value_bytes).sum::<usize>()
             + value_bytes(&entry.value)
@@ -619,7 +619,7 @@ impl OrderedCollection {
         self.entries.push(entry);
     }
 
-    pub(super) fn push(
+    pub fn push(
         &mut self,
         value: ScalarValue,
         separator: Option<ScalarValue>,
@@ -638,7 +638,7 @@ impl OrderedCollection {
         self.entries.push(entry);
     }
 
-    pub(super) fn merge(&mut self, other: &Self) {
+    pub fn merge(&mut self, other: &Self) {
         let stride = self.order.len();
         self.entries.reserve(other.entries.len());
         self.keys.reserve(other.keys.len());
@@ -648,7 +648,7 @@ impl OrderedCollection {
         }
     }
 
-    pub(super) fn encode(&self) -> Vec<u8> {
+    pub fn encode(&self) -> Vec<u8> {
         let stride = self.order.len();
         let mut w = BufWriter::new();
         for (i, e) in self.entries.iter().enumerate() {
@@ -665,7 +665,7 @@ impl OrderedCollection {
         w.buf
     }
 
-    pub(super) fn merge_encoded(&mut self, bytes: &[u8]) -> exn::Result<(), ExecError> {
+    pub fn merge_encoded(&mut self, bytes: &[u8]) -> exn::Result<(), ExecError> {
         let mut r = BufReader::new(bytes);
         let mut key_buf = Vec::with_capacity(self.order.len());
         while r.remaining() != 0 {
@@ -692,11 +692,7 @@ impl OrderedCollection {
         Ok(())
     }
 
-    pub(super) fn finish(
-        &self,
-        func: AggFunc,
-        ty: &DataType,
-    ) -> exn::Result<ScalarValue, ExecError> {
+    pub fn finish(&self, func: AggFunc, ty: &DataType) -> exn::Result<ScalarValue, ExecError> {
         if self.entries.is_empty() || (func == AggFunc::PercentileDisc && self.quantile.is_none()) {
             return Ok(ScalarValue::Null(ty.clone()));
         }
@@ -762,176 +758,5 @@ impl OrderedCollection {
             arr.end_array().map_err(ExecError::from)?;
             Ok(ScalarValue::Variant(arr.finish().map_err(ExecError::from)?))
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use goose_ir::Expr;
-    use goose_ir::col;
-
-    use super::*;
-
-    fn sort_expr(asc: bool) -> SortExpr {
-        SortExpr {
-            expr: col("x"),
-            asc,
-            nulls_first: false,
-        }
-    }
-
-    #[test]
-    fn mode_state_tie_breaks_merges_and_roundtrips_wire() {
-        // Int64 tie-break: ASC picks smaller value, DESC picks larger value.
-        for asc in [true, false] {
-            let mut a = ModeState::new(&DataType::Int64, sort_expr(asc));
-            let mut b = ModeState::new(&DataType::Int64, sort_expr(asc));
-            a.add_i64(20, 1);
-            a.add_i64(10, 2);
-            b.add_i64(20, 1);
-            b.add_i64(30, 1);
-            let mut via_merge = a.clone();
-            via_merge.merge(&b);
-            let mut via_wire = ModeState::new(&DataType::Int64, sort_expr(asc));
-            via_wire.merge_encoded(&a.encode()).unwrap();
-            via_wire.merge_encoded(&b.encode()).unwrap();
-            let expected = ScalarValue::Int64(if asc { 10 } else { 20 });
-            assert_eq!(via_merge.finish(&DataType::Int64), expected);
-            assert_eq!(via_wire.finish(&DataType::Int64), expected);
-        }
-
-        // Float64: -0.0 and +0.0 coalesce into one bucket, retaining -0.0 via total_cmp.
-        let mut f_a = ModeState::new(&DataType::Float64, sort_expr(true));
-        let mut f_b = ModeState::new(&DataType::Float64, sort_expr(true));
-        f_a.add_f64(0.0, 1);
-        f_a.add_f64(1.0, 1);
-        f_b.add_f64(-0.0, 1);
-        f_b.add_f64(f64::NAN, 1);
-        f_a.merge(&f_b);
-        let ScalarValue::Float64(got) = f_a.finish(&DataType::Float64) else {
-            panic!("expected Float64 mode");
-        };
-        assert_eq!(got.to_bits(), (-0.0_f64).to_bits());
-
-        // Utf8 borrowed lookup, merge, wire roundtrip, and DESC tie-break.
-        let mut s_a = ModeState::new(&DataType::Utf8, sort_expr(false));
-        let mut s_b = ModeState::new(&DataType::Utf8, sort_expr(false));
-        s_a.add_str("alpha", 2);
-        s_a.add_str("beta", 1);
-        s_b.add_str("beta", 1);
-        s_b.add_scalar(ScalarValue::Null(DataType::Utf8));
-        let mut s_wire = ModeState::new(&DataType::Utf8, sort_expr(false));
-        s_wire.merge_encoded(&s_a.encode()).unwrap();
-        s_wire.merge_encoded(&s_b.encode()).unwrap();
-        assert_eq!(
-            s_wire.finish(&DataType::Utf8),
-            ScalarValue::Utf8("beta".to_string())
-        );
-
-        // Generic (Decimal128) parity + promotion safety.
-        let dec_ty = DataType::Decimal(10, 2);
-        let mut g = ModeState::new(&dec_ty, sort_expr(true));
-        g.add_scalar(ScalarValue::Decimal128(500, 10, 2));
-        g.add_scalar(ScalarValue::Decimal128(200, 10, 2));
-        g.add_scalar(ScalarValue::Decimal128(200, 10, 2));
-        let mut g_wire = ModeState::new(&dec_ty, sort_expr(true));
-        g_wire.merge_encoded(&g.encode()).unwrap();
-        assert_eq!(g_wire.finish(&dec_ty), ScalarValue::Decimal128(200, 10, 2));
-    }
-
-    #[test]
-    fn percentile_disc_matches_sorted_reference_across_types_and_directions() {
-        let quantiles = [0.0, 0.25, 0.5, 0.75, 1.0];
-        let ints = [42_i64, -7, 13, 42, 0, 99, -7, 5];
-        for asc in [true, false] {
-            let mut reference = ints.to_vec();
-            reference.sort_unstable_by(|a, b| if asc { a.cmp(b) } else { b.cmp(a) });
-            for q in quantiles {
-                let mut a = PercentileDiscState::new(&DataType::Int64, sort_expr(asc), Some(q));
-                let mut b = PercentileDiscState::new(&DataType::Int64, sort_expr(asc), Some(q));
-                for &v in &ints[..4] {
-                    a.add_i64(v);
-                }
-                for &v in &ints[4..] {
-                    b.add_i64(v);
-                }
-                let mut merged = a.clone();
-                merged.merge(&b);
-                let mut wire = PercentileDiscState::new(&DataType::Int64, sort_expr(asc), Some(q));
-                wire.merge_encoded(&a.encode()).unwrap();
-                wire.merge_encoded(&b.encode()).unwrap();
-                let expected = ScalarValue::Int64(reference[discrete_index(reference.len(), q)]);
-                assert_eq!(merged.finish(&DataType::Int64), expected);
-                assert_eq!(wire.finish(&DataType::Int64), expected);
-            }
-        }
-
-        // Float64 with -0.0, +0.0, NaN and DESC ordering.
-        let floats = [1.5_f64, -0.0, f64::NAN, 0.0, -2.5];
-        let mut f_state = PercentileDiscState::new(&DataType::Float64, sort_expr(false), Some(0.0));
-        for &v in &floats {
-            f_state.add_f64(v);
-        }
-        let ScalarValue::Float64(first_desc) = f_state.finish(&DataType::Float64) else {
-            panic!("expected Float64");
-        };
-        assert!(first_desc.is_nan());
-
-        // Generic Utf8 with wire roundtrip.
-        let mut s = PercentileDiscState::new(&DataType::Utf8, sort_expr(true), Some(0.5));
-        for word in ["delta", "alpha", "charlie", "bravo"] {
-            s.add_scalar(ScalarValue::Utf8(word.to_string()));
-        }
-        let mut s_wire = PercentileDiscState::new(&DataType::Utf8, sort_expr(true), Some(0.5));
-        s_wire.merge_encoded(&s.encode()).unwrap();
-        assert_eq!(
-            s_wire.finish(&DataType::Utf8),
-            ScalarValue::Utf8("bravo".to_string())
-        );
-    }
-
-    #[test]
-    fn flattened_ordered_collection_preserves_multi_key_sort_and_wire_roundtrip() {
-        let order: Arc<[SortExpr]> = Arc::from([
-            SortExpr {
-                expr: Expr::Literal(ScalarValue::Int64(0)),
-                asc: true,
-                nulls_first: false,
-            },
-            SortExpr {
-                expr: Expr::Literal(ScalarValue::Int64(0)),
-                asc: false,
-                nulls_first: true,
-            },
-        ]);
-        let mut a = OrderedCollection::new(order.clone(), None);
-        let mut b = OrderedCollection::new(order.clone(), None);
-        a.push(
-            ScalarValue::Utf8("k1_low".to_string()),
-            Some(ScalarValue::Utf8("|".to_string())),
-            vec![ScalarValue::Int64(1), ScalarValue::Int64(10)],
-        );
-        a.push(
-            ScalarValue::Utf8("k1_high".to_string()),
-            Some(ScalarValue::Utf8("|".to_string())),
-            vec![ScalarValue::Int64(1), ScalarValue::Int64(50)],
-        );
-        b.push(
-            ScalarValue::Utf8("k1_null".to_string()),
-            Some(ScalarValue::Utf8("|".to_string())),
-            vec![ScalarValue::Int64(1), ScalarValue::Null(DataType::Int64)],
-        );
-        b.push(
-            ScalarValue::Utf8("k2".to_string()),
-            Some(ScalarValue::Utf8("|".to_string())),
-            vec![ScalarValue::Int64(2), ScalarValue::Int64(5)],
-        );
-        let mut merged = OrderedCollection::new(order, None);
-        merged.merge_encoded(&a.encode()).unwrap();
-        merged.merge_encoded(&b.encode()).unwrap();
-        assert_eq!(
-            merged.finish(AggFunc::StringAgg, &DataType::Utf8).unwrap(),
-            ScalarValue::Utf8("k1_null|k1_high|k1_low|k2".to_string())
-        );
     }
 }

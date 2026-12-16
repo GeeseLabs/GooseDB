@@ -29,7 +29,7 @@ use crate::memory_pool::MemoryReservation;
 
 // A batch can rehash several times. Reserve the largest simultaneous old/new pair,
 // then keep only actual slot growth. Optional early growth charges its own delta.
-pub(super) struct SlotCredit {
+pub struct SlotCredit {
     pub(super) charge: MemoryReservation,
     old_slots: usize,
     old_charge: usize,
@@ -61,14 +61,14 @@ impl SlotCredit {
     }
 }
 
-fn tables<K: GroupKeyStore>(state: &AdaptiveState<K>) -> &[AggHashTable<K>] {
+pub fn tables<K: GroupKeyStore>(state: &AdaptiveState<K>) -> &[AggHashTable<K>] {
     match state {
         AdaptiveState::Local { table, .. } => std::slice::from_ref(table),
         AdaptiveState::Partitioned { partitions, .. } => partitions,
     }
 }
 
-pub(super) fn admit(
+pub fn admit(
     state: &mut DriverAggState,
     columns: &[Vector],
     batch: &RowVector,

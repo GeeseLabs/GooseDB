@@ -1,0 +1,335 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::sync::Arc;
+
+use goose_exec::OperatorMetrics;
+use goose_exec::memory_pool::MemoryPool;
+use goose_exec::memory_pool::MemoryReservation;
+use goose_exec::test_utils::operators::hash_agg::HashAggMode;
+use goose_exec::test_utils::operators::hash_agg::exec::HashAggExec;
+use goose_exec::test_utils::operators::hash_agg::spill::*;
+use goose_exec::test_utils::operators::hash_join::spill::StagedSpillPartition;
+use goose_exec::test_utils::spill_buffer::SpillableBatchBuffer;
+use goose_ir::AggFunc;
+use goose_ir::DataType;
+use goose_ir::ErrorCode;
+use goose_ir::Expr;
+use goose_ir::Field;
+use goose_ir::ScalarValue;
+use goose_ir::Schema;
+use goose_ir::col;
+use goose_vector::RowVector;
+use goose_vector::Vector;
+
+#[test]
+fn pressured_partition_writes_each_frame_immediately() {
+    let pool = MemoryPool::new(1 << 20);
+    let mut peer = MemoryReservation::new(Some(pool.clone()), "Peer");
+    peer.try_grow(pool.limit_bytes() / 4 + 1).unwrap();
+    let mut partition = StagedSpillPartition::new(Some(pool.clone()), 1, "Staging");
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let mut frames = 0;
+    for k in 1..=3 {
+        let col = Vector::new_constant(ScalarValue::Int64(k), 1);
+        let batch = RowVector::new(schema.clone(), vec![col]).unwrap();
+        partition
+            .push(batch, false, &mut |_, frame| {
+                assert_eq!(frame.num_rows, 1);
+                frames += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(frames, k);
+        assert_eq!(pool.reserved_bytes(), peer.bytes());
+    }
+}
+
+#[test]
+fn distinct_evaluate_into_deduplicates_shared_string_slabs() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Utf8, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let out_schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Utf8, false),
+        Field::new("c", DataType::Int64, false),
+    ]));
+    let n = 1_000usize;
+    let keys: Vec<ScalarValue> = (0..n)
+        .map(|i| ScalarValue::Utf8(format!("{i:06}_{}", "x".repeat(500))))
+        .collect();
+    let vals: Vec<ScalarValue> = (0..n).map(|i| ScalarValue::Int64(i as i64)).collect();
+    let batch = RowVector::new(
+        Arc::clone(&schema),
+        vec![
+            Vector::from_scalars(&DataType::Utf8, &keys).unwrap(),
+            Vector::from_scalars(&DataType::Int64, &vals).unwrap(),
+        ],
+    )
+    .unwrap();
+
+    let probe_pool = MemoryPool::unbounded();
+    let mut probe_buf = SpillableBatchBuffer::new(
+        Some(probe_pool.clone()),
+        None,
+        OperatorMetrics::new_arc(),
+        "Probe",
+    );
+    probe_buf.push(batch.clone()).unwrap();
+    let input_bytes = probe_pool.reserved_bytes();
+    drop(probe_buf);
+
+    let pool = MemoryPool::unbounded();
+    let mut in_buf = SpillableBatchBuffer::new(
+        Some(pool.clone()),
+        None,
+        OperatorMetrics::new_arc(),
+        "DistinctInput",
+    );
+    in_buf.push(batch.slice(0, n / 2)).unwrap();
+    in_buf.push(batch.slice(n / 2, n - n / 2)).unwrap();
+    let input = in_buf.finish().unwrap();
+
+    let agg_expr = Expr::Aggregate {
+        func: AggFunc::Count,
+        args: vec![col("v")],
+        distinct: true,
+        filter: None,
+        order_by: vec![],
+        data_type: DataType::Int64,
+    };
+    let exec = HashAggExec::new(
+        vec![col("k")],
+        &[agg_expr],
+        &schema,
+        HashAggMode::Single,
+        out_schema,
+        4,
+        OperatorMetrics::new_arc(),
+    )
+    .unwrap()
+    .with_memory_pool(Some(&pool));
+    let distinct = DistinctAggregation {
+        exec: &exec,
+        resources: goose_exec::test_utils::operators::distinct::SetResources {
+            pool: Some(pool.clone()),
+            spill: None,
+            metrics: OperatorMetrics::new_arc(),
+        },
+        batch_size: 1024,
+        cancelled: None,
+        parent_cancelled: None,
+    };
+    let out = distinct.evaluate(input, 1).unwrap().into_batches().unwrap();
+    let total_rows: usize = out.iter().map(RowVector::active_rows).sum();
+    assert_eq!(total_rows, n);
+    let peak = pool.peak_bytes();
+    assert!(
+        peak < input_bytes * 2,
+        "peak memory ({peak}) double-charged the shared string slab (input_bytes={input_bytes})"
+    );
+    drop(out);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn distinct_ordered_and_two_argument_aggregates_match_after_replay() {
+    use goose_ir::SortExpr;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("x", DataType::Utf8, true),
+        Field::new("y", DataType::Int64, true),
+        Field::new("z", DataType::Float64, true),
+        Field::new("w", DataType::Int64, true),
+    ]));
+    let xs = ["b", "a", "", "b", "c", "a", "", "c"];
+    let ys = [2i64, 1, 5, 2, 3, 0, 7, 3];
+    let zs = [4.0, 2.0, 10.0, 4.0, 6.5, 1.0, 14.0, 6.5];
+    let ws = [1i64, 1, 1, 1, 2, 3, 4, 5];
+    let batch = RowVector::new(
+        Arc::clone(&schema),
+        vec![
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &xs.iter()
+                    .map(|x| {
+                        if x.is_empty() {
+                            ScalarValue::Null(DataType::Utf8)
+                        } else {
+                            ScalarValue::Utf8((*x).into())
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+            Vector::from_scalars(&DataType::Int64, &ys.map(ScalarValue::Int64)).unwrap(),
+            Vector::from_scalars(&DataType::Float64, &zs.map(ScalarValue::Float64)).unwrap(),
+            Vector::from_scalars(&DataType::Int64, &ws.map(ScalarValue::Int64)).unwrap(),
+        ],
+    )
+    .unwrap();
+    let by_x = || vec![SortExpr::new(col("x"), true, false)];
+    let distinct = |func, args: Vec<Expr>, order_by, data_type| Expr::Aggregate {
+        func,
+        args,
+        distinct: true,
+        filter: None,
+        order_by,
+        data_type,
+    };
+    let separator = goose_ir::lit(ScalarValue::Utf8(" | ".into()));
+    let aggs = [
+        distinct(AggFunc::ArrayAgg, vec![col("x")], by_x(), DataType::Variant),
+        distinct(
+            AggFunc::StringAgg,
+            vec![col("x"), separator.clone()],
+            by_x(),
+            DataType::Utf8,
+        ),
+        distinct(
+            AggFunc::StringAgg,
+            vec![col("x"), separator],
+            vec![],
+            DataType::Utf8,
+        ),
+        distinct(AggFunc::ArrayAgg, vec![col("x")], vec![], DataType::Variant),
+        distinct(
+            AggFunc::ArgMin,
+            vec![col("x"), col("y")],
+            vec![],
+            DataType::Utf8,
+        ),
+        distinct(
+            AggFunc::ArgMax,
+            vec![col("x"), col("y")],
+            vec![],
+            DataType::Utf8,
+        ),
+        distinct(
+            AggFunc::Corr,
+            vec![col("y"), col("z")],
+            vec![],
+            DataType::Float64,
+        ),
+        distinct(AggFunc::Median, vec![col("w")], vec![], DataType::Float64),
+        distinct(
+            AggFunc::PercentileCont,
+            vec![col("w"), Expr::Literal(ScalarValue::Float64(0.5))],
+            vec![],
+            DataType::Float64,
+        ),
+    ];
+    let out_schema = Arc::new(Schema::new(
+        aggs.iter()
+            .enumerate()
+            .map(|(i, agg)| Field::new(format!("a{i}"), agg.get_type(), true))
+            .collect(),
+    ));
+    let exec = HashAggExec::new(
+        vec![],
+        &aggs,
+        &schema,
+        HashAggMode::Single,
+        out_schema,
+        4,
+        OperatorMetrics::new_arc(),
+    )
+    .unwrap();
+    // Pearson correlation of the six distinct (y, z) pairs (2, 4), (1, 2), (5, 10),
+    // (3, 6.5), (0, 1) and (7, 14). The exact value rounds to 0.9975533869516168; the
+    // moment accumulator lands one ULP above it, identically on every fixed merge path.
+    let corr = 0.9975533869516169;
+    let check = |row: &RowVector| {
+        let json = |i: usize| match row.column(i).get_scalar(0) {
+            ScalarValue::Variant(v) => v.to_json_string().replace(' ', ""),
+            other => panic!("expected an array, got {other:?}"),
+        };
+        assert_eq!(json(0), r#"["a","b","c",null]"#);
+        assert_eq!(
+            row.column(1).get_scalar(0),
+            ScalarValue::Utf8("a | b | c".into())
+        );
+        let ScalarValue::Utf8(unordered) = row.column(2).get_scalar(0) else {
+            panic!("expected STRING_AGG text");
+        };
+        let mut parts = unordered.split(" | ").collect::<Vec<_>>();
+        parts.sort_unstable();
+        assert_eq!(parts, ["a", "b", "c"]);
+        let mut values = json(3)
+            .trim_matches(['[', ']'])
+            .split(',')
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        values.sort_unstable();
+        assert_eq!(values, [r#""a""#, r#""b""#, r#""c""#, "null"]);
+        assert_eq!(row.column(4).get_scalar(0), ScalarValue::Utf8("a".into()));
+        assert_eq!(row.column(5).get_scalar(0), ScalarValue::Utf8("c".into()));
+        let ScalarValue::Float64(got) = row.column(6).get_scalar(0) else {
+            panic!("DISTINCT CORR must not be NULL");
+        };
+        assert_eq!(got, corr);
+        assert_eq!(row.column(7).get_scalar(0), ScalarValue::Float64(3.0));
+        assert_eq!(row.column(8).get_scalar(0), ScalarValue::Float64(3.0));
+    };
+    let pool = MemoryPool::unbounded();
+    let input = || {
+        let mut buffer = SpillableBatchBuffer::new(
+            Some(pool.clone()),
+            None,
+            OperatorMetrics::new_arc(),
+            "DistinctInput",
+        );
+        buffer.push(batch.slice(0, 3)).unwrap();
+        buffer.push(batch.slice(3, 5)).unwrap();
+        buffer.finish().unwrap()
+    };
+    let distinct = DistinctAggregation {
+        exec: &exec,
+        resources: goose_exec::test_utils::operators::distinct::SetResources {
+            pool: Some(pool.clone()),
+            spill: None,
+            metrics: OperatorMetrics::new_arc(),
+        },
+        batch_size: 2,
+        cancelled: None,
+        parent_cancelled: None,
+    };
+    // One driver, merged driver states, and the external replay of the raw input.
+    for drivers in [1, 2] {
+        let out = distinct
+            .evaluate(input(), drivers)
+            .unwrap()
+            .into_batches()
+            .unwrap();
+        assert_eq!(out.len(), 1);
+        check(&out[0]);
+    }
+    check(&distinct.finish_group(&input(), &[]).unwrap());
+    assert_eq!(pool.reserved_bytes(), 0);
+
+    // An ORDER BY key outside the argument list has no single position per value.
+    let ambiguous = Expr::Aggregate {
+        func: AggFunc::ArrayAgg,
+        args: vec![col("x")],
+        distinct: true,
+        filter: None,
+        order_by: vec![SortExpr::new(col("y"), true, false)],
+        data_type: DataType::Variant,
+    };
+    let err = goose_exec::test_utils::operators::hash_agg::AggSpec::from_expr(&ambiguous, &schema)
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidSql);
+    assert!(err.message.contains("ORDER BY"), "{err}");
+}

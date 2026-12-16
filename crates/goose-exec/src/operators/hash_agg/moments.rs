@@ -81,7 +81,7 @@ impl Origin {
 
 /// Online centered moments with a parallel merge. NULL pairs are skipped by the caller.
 #[derive(Clone, Debug, Default)]
-pub(super) struct Moments {
+pub struct Moments {
     count: u64,
     origin_x: Option<Origin>,
     origin_y: Option<Origin>,
@@ -93,7 +93,7 @@ pub(super) struct Moments {
 }
 
 impl Moments {
-    pub(super) fn add_values(&mut self, x: &ScalarValue, y: &ScalarValue) -> bool {
+    pub fn add_values(&mut self, x: &ScalarValue, y: &ScalarValue) -> bool {
         if x.is_null() || y.is_null() {
             return true;
         }
@@ -112,7 +112,7 @@ impl Moments {
         self.add(x, y)
     }
 
-    fn add(&mut self, x: f64, y: f64) -> bool {
+    pub fn add(&mut self, x: f64, y: f64) -> bool {
         let Some(n) = self.count.checked_add(1) else {
             return false;
         };
@@ -127,7 +127,7 @@ impl Moments {
         true
     }
 
-    pub(super) fn merge(&mut self, other: &Self) -> bool {
+    pub fn merge(&mut self, other: &Self) -> bool {
         if other.count == 0 {
             return true;
         }
@@ -151,7 +151,7 @@ impl Moments {
         true
     }
 
-    pub(super) fn encode(&self) -> Vec<u8> {
+    pub fn encode(&self) -> Vec<u8> {
         // Count, five f64 values, and at most two optional exact origins.
         let has_origins = self.origin_x.is_some() || self.origin_y.is_some();
         let mut writer = BufWriter {
@@ -176,7 +176,7 @@ impl Moments {
         writer.buf
     }
 
-    pub(super) fn decode(bytes: &[u8]) -> exn::Result<Self, ExecError> {
+    pub fn decode(bytes: &[u8]) -> exn::Result<Self, ExecError> {
         if bytes.len() < 48 {
             exn::bail!(ExecError::invalid_sql("Invalid moments state length"));
         }
@@ -213,7 +213,7 @@ impl Moments {
         Ok(state)
     }
 
-    pub(super) fn finish(&self, func: AggFunc) -> Option<f64> {
+    pub fn finish(&self, func: AggFunc) -> Option<f64> {
         let n = self.count;
         if n == 0 {
             return None;
@@ -232,48 +232,5 @@ impl Moments {
             }
             _ => return None,
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn partial_states_align_distinct_exact_origins_and_read_floating_states() {
-        let mut left = Moments::default();
-        let mut right = Moments::default();
-        let x = ScalarValue::Int64(1 << 53);
-        let next = ScalarValue::Int64((1 << 53) + 1);
-        let y = ScalarValue::Decimal128(999999999999999999999998, 25, 2);
-        let smaller = ScalarValue::Decimal128(999999999999999999999996, 25, 2);
-        left.add_values(&x, &y);
-        right.add_values(&next, &smaller);
-        let mut merged = Moments::decode(&left.encode()).unwrap();
-        let partial = Moments::decode(&right.encode()).unwrap();
-        assert!(merged.merge(&partial));
-        assert_eq!(merged.finish(AggFunc::VarPop), Some(0.25));
-        // The two points are perfectly anti-correlated; the fixed two-state merge and
-        // `xy / sqrt(xx) / sqrt(yy)` round to one ULP above -1.
-        assert_eq!(merged.finish(AggFunc::Corr), Some(-0.9999999999999999));
-        let mut floating = Moments::default();
-        floating.add(1.0, 2.0);
-        let bytes = floating.encode();
-        assert_eq!(bytes.len(), 48);
-        assert_eq!(
-            Moments::decode(&bytes).unwrap().finish(AggFunc::VarPop),
-            Some(0.0)
-        );
-    }
-
-    #[test]
-    fn merging_singletons_keeps_large_representable_variance() {
-        let mut left = Moments::default();
-        let mut right = Moments::default();
-        left.add(-8e153, -8e153);
-        right.add(8e153, 8e153);
-        assert!(left.merge(&right));
-        let variance = left.finish(AggFunc::VarPop).unwrap();
-        assert_eq!(variance, 6.4e307);
     }
 }

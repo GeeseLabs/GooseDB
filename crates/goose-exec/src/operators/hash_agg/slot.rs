@@ -22,16 +22,14 @@
 //!   values.
 //! - `columnar` groups the typed columns of one operator into `ColumnarAccs`.
 
-mod columnar;
-mod emit;
-mod partial_state;
-mod scalar;
-mod spec;
-mod string_minmax;
-#[cfg(test)]
-mod tests;
-mod typed;
-mod update;
+pub mod columnar;
+pub mod emit;
+pub(crate) mod partial_state;
+pub mod scalar;
+pub mod spec;
+pub(crate) mod string_minmax;
+pub mod typed;
+pub mod update;
 
 pub use columnar::ColumnarAccs;
 use goose_ir::DataType;
@@ -42,7 +40,7 @@ pub use scalar::AggSlot;
 pub use scalar::DecimalAverage;
 pub use spec::AggSpec;
 use string_minmax::ViewExtrema;
-pub(super) use typed::TypedAccCol;
+pub use typed::TypedAccCol;
 
 use crate::error::ExecError;
 use crate::operators::ordering::sql_cmp_f64;
@@ -147,7 +145,7 @@ fn build_validity_from_flags(has_val: &[u8]) -> Option<Bitmap> {
     Some(bm.freeze())
 }
 
-fn scalar_heap_bytes(sv: &ScalarValue) -> usize {
+pub fn scalar_heap_bytes(sv: &ScalarValue) -> usize {
     match sv {
         ScalarValue::Utf8(s) => s.capacity(),
         ScalarValue::Binary(b) => b.capacity(),

@@ -13,16 +13,15 @@
 // limitations under the License.
 
 //! Bounded task and bucket distributions on the coordinator's clock.
-mod critical_path;
 
 use std::collections::BTreeMap;
 
-pub use critical_path::CriticalPath;
-pub use critical_path::StageWindow;
+pub use super::tails_critical_path::CriticalPath;
+pub use super::tails_critical_path::StageWindow;
 
 pub(crate) const MAX_STAGES: usize = 64;
-const KEEP: usize = 5;
-const DETAIL: usize = 24;
+pub(crate) const KEEP: usize = 5;
+pub(crate) const DETAIL: usize = 24;
 const EXACT: usize = 32;
 
 /// First 32 values are exact. Then 8 bins per power of two bound the
@@ -33,7 +32,7 @@ pub struct Distribution {
     bins: Option<Box<[u64; 512]>>,
     pub n: u64,
     pub max: u64,
-    sum: u128,
+    pub(super) sum: u128,
 }
 impl Distribution {
     fn bin(x: u64) -> usize {
@@ -50,7 +49,7 @@ impl Distribution {
         let shift = i / 8 - 1;
         (((9 + i as u128 % 8) << shift) - 1).min(u128::from(u64::MAX)) as u64
     }
-    fn add(&mut self, x: u64) {
+    pub(crate) fn add(&mut self, x: u64) {
         self.n += 1;
         self.max = self.max.max(x);
         self.sum += u128::from(x);
@@ -307,134 +306,4 @@ pub struct TaskTails {
     /// Reserved producer -> consumer stage IDs. Failed reservations run serially.
     pub pipelines: BTreeMap<u64, u64>,
     pub truncated: bool,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bounded_quantiles_cover_the_order_statistic() {
-        let mut d = Distribution::default();
-        for n in 0..32 {
-            d.add(n);
-        }
-        assert_eq!(d.quantile(50), Some(15));
-        assert_eq!(d.quantile(90), Some(28));
-        assert!(!d.approximate());
-        let mut exact = (0..32).collect::<Vec<_>>();
-        for power in 0..64 {
-            for x in [1u64 << power, (1u64 << power) - 1, u64::MAX >> power] {
-                d.add(x);
-                exact.push(x);
-            }
-        }
-        exact.sort_unstable();
-        assert!(d.approximate());
-        for p in 1..=100 {
-            let actual = exact[(exact.len() * p).div_ceil(100) - 1];
-            let upper = d.quantile(p as u64).unwrap();
-            assert!(upper >= actual && u128::from(upper) * 8 <= u128::from(actual) * 9);
-        }
-    }
-    #[test]
-    fn replay_failures_and_empty_buckets_survive_detail_limits() {
-        let mut stage = TaskStage::default();
-        for i in 0..100 {
-            let success = i % 2 == 0;
-            let (parts, rest_breakdown) = partition(i, None);
-            stage.record(
-                Attempt {
-                    id: Some(i),
-                    shard: 0,
-                    worker: "w".into(),
-                    start_ns: 25,
-                    end_ns: 25 + i,
-                    success,
-                    replay: i > 0,
-                    input_rows: success.then_some(i),
-                    parts,
-                    rest_breakdown,
-                    first_frame_ns: None,
-                    skew: None,
-                },
-                true,
-            );
-        }
-        assert_eq!(stage.inputs.n, 50);
-        assert_eq!(
-            (stage.elapsed.n, stage.replays, stage.failures),
-            (100, 99, 50)
-        );
-        assert!(stage.detail_limited && stage.detail.len() == DETAIL);
-        assert_eq!(
-            stage.slowest.iter().map(Attempt::wall).collect::<Vec<_>>(),
-            vec![99, 98, 97, 96, 95]
-        );
-        assert!(stage.long_tail());
-        assert_eq!(
-            partition(
-                10,
-                Some(goose_ir::task_path::Sample {
-                    phases: [2, 1, 3, 0],
-                    driver_tail_ns: 3,
-                    worker_wall_ns: 10,
-                    ..Default::default()
-                })
-            )
-            .0,
-            [2, 1, 3, 0, 1, 3]
-        );
-        assert_eq!(
-            partition(
-                10,
-                Some(goose_ir::task_path::Sample {
-                    phases: [u64::MAX, 1, 0, 0],
-                    ..Default::default()
-                })
-            )
-            .0,
-            [0, 0, 0, 0, 10, 0]
-        );
-        let buckets = BucketSummary::new(&[0, 0, 0, 9, 0, 0, 0, 0], &[0, 0, 0, 90, 0, 0, 0, 0]);
-        assert_eq!(buckets.rows.max_mean(), Some(8.0));
-        assert_eq!(buckets.bytes.quantile(50), Some(0));
-        assert_eq!(buckets.largest_bytes.len(), KEEP);
-        assert_eq!(buckets.largest_bytes[0], (3, 9, 90));
-    }
-
-    #[test]
-    fn rest_breakdown_always_sums_to_rest_phase() {
-        // Normal observed sample with RPC overhead + worker breakdown + small residual.
-        let (parts, bd) = partition(
-            100,
-            Some(goose_ir::task_path::Sample {
-                phases: [20, 5, 0, 0],
-                driver_tail_ns: 5,
-                skew: None,
-                worker_wall_ns: 90,
-                breakdown: goose_ir::task_path::RestBreakdown {
-                    rpc_overhead_ns: 0,
-                    stage_setup_ns: 8,
-                    scan_io_ns: 12,
-                    pool_queue_wait_ns: 25,
-                    os_off_cpu_ns: 10,
-                    exchange_finish_ns: 3,
-                    residual_ns: 0,
-                },
-                first_frame_ns: Some(4),
-            }),
-        );
-        assert_eq!(parts, [20, 5, 0, 0, 70, 5]);
-        assert_eq!(bd.rpc_overhead_ns, 10);
-        assert_eq!(bd.residual_ns, 2);
-        assert_eq!(bd.as_array().into_iter().sum::<u64>(), parts[4]);
-
-        // Unobserved sample leaves 100% of wall in residual_ns, never fake rpc_overhead_ns.
-        let (parts_none, bd_none) = partition(50, None);
-        assert_eq!(parts_none[4], 50);
-        assert_eq!(bd_none.rpc_overhead_ns, 0);
-        assert_eq!(bd_none.residual_ns, 50);
-        assert_eq!(bd_none.as_array().into_iter().sum::<u64>(), parts_none[4]);
-    }
 }

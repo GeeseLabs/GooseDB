@@ -29,6 +29,7 @@ workspace = true
 
 [features]
 bench-internals = []
+test-utils = []
 
 [dependencies]
 crossbeam-deque = { workspace = true }
@@ -45,6 +46,7 @@ stacksafe = { workspace = true }
 [dev-dependencies]
 divan = { workspace = true }
 goose-dataframe = { workspace = true }
+goose-exec = { workspace = true, features = ["test-utils"] }
 goose-io = { workspace = true }
 goose-ir = { workspace = true, features = ["test-utils"] }
 goose-optimizer = { workspace = true }
