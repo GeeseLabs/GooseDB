@@ -29,6 +29,11 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::error::CliError;
+use crate::output::AGENT_MAX_PAYLOAD_BYTES;
+use crate::output::bound_agent_rows;
+use crate::output::truncate_agent_value;
+
+const DEFAULT_MAX_SCAN_ROWS: usize = 100_000;
 
 #[derive(Debug, Args)]
 pub struct Inspect {
@@ -39,6 +44,9 @@ pub struct Inspect {
     /// Maximum preview rows across the whole target (zero omits row data)
     #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(0..=1000))]
     sample: u32,
+    /// Maximum rows scanned per relation for column statistics (zero scans all rows)
+    #[arg(long, default_value_t = DEFAULT_MAX_SCAN_ROWS)]
+    max_scan_rows: usize,
     /// Choose a Goosefile for a named relation
     #[arg(short = 'w', long)]
     workspace: Option<String>,
@@ -99,6 +107,7 @@ struct Relation {
     name: String,
     schema: Vec<Column>,
     row_count: usize,
+    stats_truncated: bool,
     rows: Vec<Vec<Value>>,
     truncated: bool,
 }
@@ -143,18 +152,31 @@ fn scan(
     name: String,
     source: &str,
     remaining: &mut usize,
+    max_scan_rows: usize,
+    agent_bounds: bool,
 ) -> exn::Result<Relation, CliError> {
-    let mut stream = db
-        .query(&format!("SELECT * FROM {source}"), &[])
-        .map_err(CliError::from_dataframe)?;
+    let query = if max_scan_rows == 0 {
+        format!("SELECT * FROM {source}")
+    } else {
+        format!(
+            "SELECT * FROM {source} LIMIT {}",
+            max_scan_rows.saturating_add(1)
+        )
+    };
+    let mut stream = db.query(&query, &[]).map_err(CliError::from_dataframe)?;
     let fields = schema_to_field_dtos(stream.schema());
     let mut stats: Vec<_> = fields.iter().map(|_| Stats::default()).collect();
     let mut rows = Vec::new();
-    let mut row_count = 0;
+    let mut row_count = 0usize;
+    let mut stats_truncated = false;
     while let Some(batch) = stream.next_batch().map_err(CliError::from_dataframe)? {
         let batch = batch.compact();
-        row_count += batch.num_rows;
         for i in 0..batch.num_rows {
+            if max_scan_rows != 0 && row_count >= max_scan_rows {
+                stats_truncated = true;
+                break;
+            }
+            row_count += 1;
             let row = batch.get_row(i);
             if *remaining != 0 {
                 rows.push(row.iter().map(scalar_to_json).collect());
@@ -164,23 +186,58 @@ fn scan(
                 stat.add(cell);
             }
         }
+        if stats_truncated {
+            break;
+        }
     }
+    let mut any_value_truncated = false;
     let schema = fields
         .into_iter()
         .zip(stats)
-        .map(|(field, stat)| Column {
-            field,
-            null_count: stat.nulls,
-            null_fraction: (row_count > 0).then(|| stat.nulls as f64 / row_count as f64),
-            min: stat.min.as_ref().map(scalar_to_json),
-            max: stat.max.as_ref().map(scalar_to_json),
+        .map(|(field, stat)| {
+            let min = stat.min.as_ref().map(|v| {
+                let json = scalar_to_json(v);
+                if agent_bounds {
+                    let (clipped, did_clip) = truncate_agent_value(json);
+                    any_value_truncated |= did_clip;
+                    clipped
+                } else {
+                    json
+                }
+            });
+            let max = stat.max.as_ref().map(|v| {
+                let json = scalar_to_json(v);
+                if agent_bounds {
+                    let (clipped, did_clip) = truncate_agent_value(json);
+                    any_value_truncated |= did_clip;
+                    clipped
+                } else {
+                    json
+                }
+            });
+            Column {
+                field,
+                null_count: stat.nulls,
+                null_fraction: (row_count > 0).then(|| stat.nulls as f64 / row_count as f64),
+                min,
+                max,
+            }
         })
         .collect();
+    let (rows, payload_truncated) = if agent_bounds {
+        bound_agent_rows(rows, AGENT_MAX_PAYLOAD_BYTES)
+    } else {
+        (rows, false)
+    };
     Ok(Relation {
         name,
         schema,
         row_count,
-        truncated: rows.len() < row_count,
+        stats_truncated,
+        truncated: stats_truncated
+            || rows.len() < row_count
+            || any_value_truncated
+            || payload_truncated,
         rows,
     })
 }
@@ -227,6 +284,8 @@ pub fn run(args: Inspect) -> exn::Result<(), CliError> {
         ));
     }
     let mut remaining = args.sample as usize;
+    let max_scan_rows = args.max_scan_rows;
+    let agent_bounds = matches!(args.format, Format::Agent);
     let target = Path::new(&args.target);
     let mut relations = Vec::new();
     if target
@@ -259,6 +318,8 @@ pub fn run(args: Inspect) -> exn::Result<(), CliError> {
                         format!("{name}:{table}"),
                         &source,
                         &mut remaining,
+                        max_scan_rows,
+                        agent_bounds,
                     )?);
                 }
             } else {
@@ -267,6 +328,8 @@ pub fn run(args: Inspect) -> exn::Result<(), CliError> {
                     name.to_owned(),
                     &format!("{function}('{quoted}')"),
                     &mut remaining,
+                    max_scan_rows,
+                    agent_bounds,
                 )?);
             }
         }
@@ -301,7 +364,14 @@ pub fn run(args: Inspect) -> exn::Result<(), CliError> {
         )
         .map_err(CliError::from_dataframe)?;
         let relation = crate::repl::quote_table(&args.target)?;
-        relations.push(scan(&db, args.target.clone(), &relation, &mut remaining)?);
+        relations.push(scan(
+            &db,
+            args.target.clone(),
+            &relation,
+            &mut remaining,
+            max_scan_rows,
+            agent_bounds,
+        )?);
     }
     let report = Report {
         version: 1,

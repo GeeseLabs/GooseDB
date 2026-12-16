@@ -268,3 +268,82 @@ fn remote_agent_evidence_omits_connection_configuration() {
         assert!(!text.contains(&endpoint));
     }
 }
+
+#[test]
+fn agent_bounds_long_values_scan_rows_and_escapes_special_paths() {
+    let home = CliFixture::new();
+    let root = &home.0;
+    let long_text = "x".repeat(2048);
+    let quoted_file = root.join("my 'data'.csv");
+    fs::write(&quoted_file, format!("id,payload\n1,{long_text}\n")).unwrap();
+
+    // Inspect handles spaces + single quotes in file path and bounds long cells/min/max in agent
+    // mode.
+    let inspected = report(
+        root,
+        &[
+            "inspect",
+            "my 'data'.csv",
+            "--format",
+            "agent",
+            "--sample",
+            "5",
+        ],
+    );
+    let rel = &inspected["relations"][0];
+    assert_eq!(rel["row_count"], 1);
+    assert_eq!(rel["stats_truncated"], false);
+    assert_eq!(rel["truncated"], true);
+    let cell = rel["rows"][0][1].as_str().unwrap();
+    assert!(cell.contains("...[truncated, 2048 chars]"), "{cell}");
+    assert!(cell.len() < 600, "{cell}");
+    let min_val = rel["schema"][1]["min"].as_str().unwrap();
+    assert!(min_val.contains("...[truncated, 2048 chars]"), "{min_val}");
+
+    // Inspect scan cap bounds large tables cleanly and marks stats_truncated.
+    fs::write(
+        root.join("Goosefile.toml"),
+        "[views.many]\nsql='SELECT i AS n FROM generate_series(1, 25) s(i)'\n",
+    )
+    .unwrap();
+    let capped = report(
+        root,
+        &[
+            "inspect",
+            "many",
+            "--format",
+            "agent",
+            "--max-scan-rows",
+            "10",
+            "--sample",
+            "2",
+        ],
+    );
+    let capped_rel = &capped["relations"][0];
+    assert_eq!(capped_rel["row_count"], 10);
+    assert_eq!(capped_rel["stats_truncated"], true);
+    assert_eq!(capped_rel["truncated"], true);
+
+    // SQL --format agent truncates long values while --evidence-out preserves full untruncated
+    // rows.
+    let sql_out = report(
+        root,
+        &[
+            "sql",
+            "--format",
+            "agent",
+            "--evidence-out",
+            "long_proof",
+            "-c",
+            "SELECT repeat('a', 2048) AS blob",
+        ],
+    );
+    assert_eq!(sql_out["truncated"], true);
+    let blob_preview = sql_out["rows"][0][0].as_str().unwrap();
+    assert!(
+        blob_preview.contains("...[truncated, 2048 chars]"),
+        "{blob_preview}"
+    );
+    let evidence_rows = fs::read_to_string(root.join("long_proof/rows.jsonl")).unwrap();
+    assert!(evidence_rows.contains(&"a".repeat(2048)));
+}
