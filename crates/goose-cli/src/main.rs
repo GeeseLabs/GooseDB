@@ -18,6 +18,7 @@ mod cli;
 mod client;
 mod config;
 mod diagnostic;
+mod drilldown;
 mod error;
 mod evidence;
 mod execution_log;

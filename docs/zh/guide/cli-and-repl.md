@@ -109,3 +109,20 @@ goose sql --format agent --evidence-out ./run-01 -c "SELECT id FROM orders ORDER
 批量查询使用 `--format agent` 时，每条查询输出一个紧凑 JSON 对象。按 `schema` 顺序读取 `rows` 中的值。预览最多返回 100 行，`row_count` 为完整行数，`returned_rows` 为预览行数，`truncated` 标记截断，`summary` 给出执行摘要。
 
 `--evidence-out` 仅接受一条前台 SQL。指定已存在父目录下的新目录，客户端通过重命名一次性发布 `query.sql`、`metadata.json` 和包含全部结果的 `rows.jsonl`。导出会拒绝已存在的目标、父目录跳转、符号链接及识别到的凭据标记。请勿将机密数据选入结果集。
+
+## 复用草稿和批量执行
+
+```sh
+goose sql --scratch-dir ./drafts --input sales=sales.csv --format agent \
+  --param floor=10 -c 'SELECT id, amount FROM sales WHERE amount >= :floor'
+# 将上一步的 summary.scratch_id 赋给 RESULT_ID 后继续查询
+goose sql --scratch-dir ./drafts --input prior="$RESULT_ID" \
+  -c 'SELECT sum(amount) AS total FROM prior'
+goose sql --format agent --param n=10 -c 'SELECT :n AS n; SELECT $n + 1 AS next_n'
+```
+
+显式传入 `--scratch-dir` 时，客户端把每个前台查询的完整表格结果写到 `<查询 ID>.goose`，表名为 `result`。其他输出格式会在标准错误中显示文件名。仅设置环境变量或配置文件不会开启结果留存。请在已有父目录下选用私有目录，用完后自行清理。保存时会检查可识别的凭据标记，请勿传入或查询机密数据。
+
+本地可重复使用 `--input` 绑定 CSV、JSON、JSONL、NDJSON、Parquet、单表 Goose 文件或显式草稿目录中的查询 ID。路径禁止父目录跳转和符号链接。连接协调器时，输入为远端作业 ID，不上传本地文件。
+
+`--param` 为 `-c`、`-f` 或标准输入中的 `:name` 和 `$name` 绑定标量值。值按 JSON 标量解析，普通文本按字符串处理，可用 `--param 'code="001"'` 明确指定字符串。引号和注释内的文本保持原样。脚本先统一绑定再顺序执行，遇错停止，已完成的结果保留。使用 `--format agent` 时，每条查询单独输出一行含执行摘要的 JSON。
