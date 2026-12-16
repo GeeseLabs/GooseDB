@@ -127,7 +127,7 @@ impl GooseWriteOptions {
             target_stripe_bytes: options.target_row_group_bytes,
             target_column_chunk_bytes: options.target_column_chunk_bytes,
             stripe_rows: options.row_group_rows,
-            page_rows: None,
+            page_rows: options.page_rows,
         }
     }
 
@@ -155,6 +155,7 @@ impl GooseWriteOptions {
             target_row_group_bytes: self.target_stripe_bytes,
             target_column_chunk_bytes: self.target_column_chunk_bytes,
             row_group_rows: self.stripe_rows,
+            page_rows: self.page_rows,
             ..SinkOptions::default()
         }
     }

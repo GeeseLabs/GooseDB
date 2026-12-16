@@ -68,7 +68,7 @@ pub const FILE_TRAILER_BYTES: usize = 56;
 /// Minimum valid `.goose` file length (`FILE_HEADER_BYTES + FILE_TRAILER_BYTES`).
 pub const MIN_FILE_BYTES: u64 = (FILE_HEADER_BYTES + FILE_TRAILER_BYTES) as u64;
 /// Byte offset where stripe payloads begin in a `.goose` file.
-pub const DATA_START_V3: u64 = FILE_HEADER_BYTES as u64;
+pub const DATA_START: u64 = FILE_HEADER_BYTES as u64;
 /// Maximum uncompressed footer payload size (64 MiB anti-zip-bomb limit).
 pub const MAX_FOOTER_BYTES: usize = 64 << 20;
 /// Default tail read window for 1-GET remote and local open.
@@ -229,7 +229,7 @@ impl FileTrailer {
 
         let expected_footer_end = file_len - FILE_TRAILER_BYTES as u64;
         if footer_comp_len == 0
-            || footer_offset < DATA_START_V3
+            || footer_offset < DATA_START
             || footer_offset.checked_add(u64::from(footer_comp_len)) != Some(expected_footer_end)
         {
             exn::bail!(IoError::data_corruption("Invalid Goose footer bounds"));
@@ -501,7 +501,7 @@ impl GooseFileView {
                 "Invalid Goose stage footer length"
             ));
         }
-        if data_end < DATA_START_V3 {
+        if data_end < DATA_START {
             exn::bail!(IoError::data_corruption("Invalid Goose stage data bound"));
         }
         let mut aligned = AlignedVec::<16>::with_capacity(bytes.len());
@@ -635,7 +635,7 @@ impl GooseFileView {
         StripeView::new(
             &self.archived().stripes,
             idx,
-            DATA_START_V3,
+            DATA_START,
             self.trailer.footer_offset,
             self.ordered_skip_indexes,
         )

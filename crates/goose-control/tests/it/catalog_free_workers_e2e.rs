@@ -1358,6 +1358,12 @@ fn goose_ctas_and_copy_validate_write_options_before_publication() {
         "CREATE TABLE invalid(id BIGINT) USING GOOSE WITH (encoding = 'unknown')".to_owned(),
         "CREATE TABLE invalid USING GOOSE WITH (stripe_rows = 1048577) AS SELECT 1 AS id"
             .to_owned(),
+        "CREATE TABLE invalid USING GOOSE WITH (page_rows = 0) AS SELECT 1 AS id".to_owned(),
+        "CREATE TABLE invalid USING GOOSE WITH (page_rows = 1048577) AS SELECT 1 AS id".to_owned(),
+        format!(
+            "COPY (SELECT 1 AS id) TO '{}' (FORMAT PARQUET, PAGE_ROWS 4096)",
+            work.join("invalid.parquet").display()
+        ),
         format!(
             "COPY (SELECT 1 AS id) TO '{}' (COMPRESSION 'zstd(23)')",
             output.display()
@@ -1371,7 +1377,7 @@ fn goose_ctas_and_copy_validate_write_options_before_publication() {
 
     control
         .execute_sql(
-            "CREATE TABLE derived USING GOOSE WITH ('encoding.id' = 'for', compression = 'snappy', stripe_rows = 3)
+            "CREATE TABLE derived USING GOOSE WITH ('encoding.id' = 'for', compression = 'snappy', stripe_rows = 3, page_rows = 2)
         AS SELECT id FROM range(8) AS r(id)",
             None,
         )
@@ -1379,7 +1385,7 @@ fn goose_ctas_and_copy_validate_write_options_before_publication() {
     control
         .execute_sql(
             &format!(
-                "COPY (SELECT id FROM derived) TO '{}' ('encoding.id' = 'plain', COMPRESSION 'none', STRIPE_ROWS 3)",
+                "COPY (SELECT id FROM derived) TO '{}' ('encoding.id' = 'plain', COMPRESSION 'none', STRIPE_ROWS 3, PAGE_ROWS 4)",
                 output.display()
             ),
             None,
@@ -1403,6 +1409,7 @@ fn goose_ctas_and_copy_validate_write_options_before_publication() {
             .as_deref(),
         Some("for")
     );
+    assert_eq!(derived.write_options().page_rows, Some(2));
     assert_eq!(
         derived.write_options().compression.as_deref(),
         Some("snappy")
@@ -1414,6 +1421,7 @@ fn goose_ctas_and_copy_validate_write_options_before_publication() {
     .unwrap()
     .open_table("copy");
     assert_eq!(copied.write_options().stripe_rows, Some(3));
+    assert_eq!(copied.write_options().page_rows, Some(4));
     assert_eq!(
         copied.write_options().column_options["id"]
             .encoding

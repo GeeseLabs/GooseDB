@@ -22,7 +22,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use goose_format::file::DATA_START_V3;
+use goose_format::file::DATA_START;
 use goose_format::file::FILE_HEADER_BYTES;
 use goose_format::file::FILE_TRAILER_BYTES;
 use goose_format::file::FILE_VERSION;
@@ -1248,13 +1248,7 @@ mod corruption {
         let footer_end = len - FILE_TRAILER_BYTES as u64;
         let cases: [(&str, u64, u32, u32, u8); 7] = [
             ("huge uncompressed footer", footer_end - 16, 16, u32::MAX, 1),
-            (
-                "u32::MAX footer length",
-                DATA_START_V3,
-                u32::MAX,
-                u32::MAX,
-                0,
-            ),
+            ("u32::MAX footer length", DATA_START, u32::MAX, u32::MAX, 0),
             ("offset overflow", u64::MAX - 8, 16, 16, 0),
             ("footer past EOF", footer_end, 16, 16, 0),
             ("footer inside front header", 4, 16, 16, 0),

@@ -305,6 +305,7 @@ fn option_slot(key: &str) -> Option<&'static str> {
         "target_column_chunk_bytes" => "target_column_chunk_bytes",
         "max_file_bytes" | "max_file_size_bytes" => "max_file_bytes",
         "row_group_rows" | "stripe_rows" => "row_group_rows",
+        "page_rows" => "page_rows",
         "compression" => "compression",
         "format_version" | "iceberg_format_version" | "iceberg_version" => "format_version",
         "write.format.default" | "data_format" | "iceberg_data_format" => "write.format.default",
@@ -425,6 +426,15 @@ impl EtlOptionBuilder {
             }
             "row_group_rows" | "stripe_rows" => {
                 self.options.row_group_rows = Some(
+                    usize::try_from(parse_positive_u64_str(raw, key)?).map_err(|_| {
+                        SqlError::invalid_sql(format!(
+                            "Option '{key}' exceeds addressable row count"
+                        ))
+                    })?,
+                );
+            }
+            "page_rows" => {
+                self.options.page_rows = Some(
                     usize::try_from(parse_positive_u64_str(raw, key)?).map_err(|_| {
                         SqlError::invalid_sql(format!(
                             "Option '{key}' exceeds addressable row count"
