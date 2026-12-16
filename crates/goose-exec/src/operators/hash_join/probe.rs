@@ -21,7 +21,6 @@ use goose_ir::JoinType;
 use goose_ir::Schema;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
-use goose_vector::MutableBitmap;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
@@ -190,11 +189,10 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
             &self.assemble,
         )?;
         if masked {
-            let mut keep = MutableBitmap::new_all_unset(self.probe.num_rows);
-            for &row in p_idxs.iter() {
-                keep.set(row as usize);
-            }
-            batch = batch.with_selection(SelectivityVector::from_bitmap(keep.freeze()));
+            batch = batch.with_selection(SelectivityVector::from_sorted_u32_indices(
+                self.probe.num_rows,
+                p_idxs,
+            ));
         }
         self.table.metrics.add_rows_out(batch.active_rows() as u64);
         self.table.metrics.add_batches_out(1);

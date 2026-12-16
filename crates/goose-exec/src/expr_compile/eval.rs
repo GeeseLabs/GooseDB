@@ -189,9 +189,11 @@ pub(super) fn bitmap_bytes(len: usize) -> usize {
 
 pub(super) fn selection_alloc(sel: &SelectivityVector) -> Option<(usize, usize)> {
     let mut info = None;
-    if let Some(bm) = sel.bitmap() {
-        bm.visit_allocation(&mut |ptr, n| info = Some((ptr, n)));
-    }
+    sel.visit_allocations(|ptr, n| {
+        if info.is_none() {
+            info = Some((ptr, n));
+        }
+    });
     info
 }
 

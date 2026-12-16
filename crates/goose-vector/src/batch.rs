@@ -166,6 +166,9 @@ impl RowVector {
     /// preserving zero-copy `Arc` sharing for already-compact columns.
     pub fn compact(&self) -> Self {
         if let Some(sel) = self.selection.as_ref().filter(|sel| !sel.is_all_selected()) {
+            if sel.is_empty_selection() {
+                return Self::empty(Arc::clone(&self.schema));
+            }
             return self.take(&sel.to_indices());
         }
         self.clone().into_compact()
@@ -174,6 +177,9 @@ impl RowVector {
     /// Reuse an owned dense batch's column descriptors while compacting its payload.
     pub fn into_compact(mut self) -> Self {
         if let Some(sel) = self.selection.take().filter(|sel| !sel.is_all_selected()) {
+            if sel.is_empty_selection() {
+                return Self::empty(self.schema);
+            }
             return self.take(&sel.to_indices());
         }
         for column in &mut self.columns {
@@ -267,8 +273,8 @@ impl RowVector {
     /// Visits retained allocations by identity so a collection of sliced or shared
     /// batches can charge each allocation exactly once while any reference is live.
     pub fn visit_allocations(&self, mut visit: impl FnMut(usize, usize)) {
-        if let Some(bitmap) = self.selection.as_ref().and_then(|s| s.bitmap()) {
-            bitmap.visit_allocation(&mut visit);
+        if let Some(sel) = &self.selection {
+            sel.visit_allocations(&mut visit);
         }
         for col in &self.columns {
             col.visit_allocations(&mut visit);
