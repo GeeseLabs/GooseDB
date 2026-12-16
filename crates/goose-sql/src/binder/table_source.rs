@@ -45,7 +45,8 @@ pub enum TableFunctionSpec {
     SampleCatalog(SampleCatalogKind),
     IcebergSnapshot {
         table: String,
-        snapshot_id: i64,
+        snapshot_id: Option<i64>,
+        timestamp_ms: Option<i64>,
     },
     IcebergDiff {
         location: String,
@@ -56,6 +57,7 @@ pub enum TableFunctionSpec {
         format: String,
         location: String,
         snapshot_id: Option<i64>,
+        timestamp_ms: Option<i64>,
         options: Vec<(String, String)>,
     },
     CustomFormat {

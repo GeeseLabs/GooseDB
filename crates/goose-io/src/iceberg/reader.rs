@@ -70,6 +70,7 @@ use crate::iceberg::metadata::IcebergDataFormat;
 use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::metadata::IcebergSchema;
 use crate::iceberg::metadata::IcebergSnapshot;
+use crate::iceberg::metadata::IcebergSnapshotSelector;
 use crate::iceberg::metadata::IcebergTableMetadata;
 use crate::iceberg::metadata::PartitionSpec;
 use crate::iceberg::metadata::iceberg_schema_to_ir;
@@ -107,7 +108,7 @@ struct IcebergOpenContext {
     name: String,
     pub(crate) table_dir: PathBuf,
     metadata: IcebergTableMetadata,
-    snapshot_id: Option<i64>,
+    selector: IcebergSnapshotSelector,
     allowed_keys: Option<HashSet<String>>,
     for_compaction: bool,
     store: Option<Arc<dyn ObjectStore>>,
@@ -547,11 +548,23 @@ impl IcebergTableSource {
         metadata: IcebergTableMetadata,
         snapshot_id: Option<i64>,
     ) -> exn::Result<Self, IoError> {
+        let selector = snapshot_id
+            .map(IcebergSnapshotSelector::SnapshotId)
+            .unwrap_or(IcebergSnapshotSelector::Current);
+        Self::open_local_metadata_at(name, table_dir, metadata, selector)
+    }
+
+    pub(crate) fn open_local_metadata_at(
+        name: String,
+        table_dir: PathBuf,
+        metadata: IcebergTableMetadata,
+        selector: IcebergSnapshotSelector,
+    ) -> exn::Result<Self, IoError> {
         Self::from_metadata_filtered(IcebergOpenContext {
             name,
             table_dir,
             metadata,
-            snapshot_id,
+            selector,
             allowed_keys: None,
             for_compaction: false,
             store: None,
@@ -566,6 +579,19 @@ impl IcebergTableSource {
         table_dir: impl AsRef<Path>,
         snapshot_id: Option<i64>,
     ) -> exn::Result<Self, IoError> {
+        let selector = snapshot_id
+            .map(IcebergSnapshotSelector::SnapshotId)
+            .unwrap_or(IcebergSnapshotSelector::Current);
+        Self::open_at(name, table_dir, selector)
+    }
+
+    /// Opens an Apache Iceberg table from a local directory or `*.metadata.json` file at a
+    /// specific [`IcebergSnapshotSelector`] (current, snapshot ID, or UTC timestamp in ms).
+    pub fn open_at(
+        name: impl Into<String>,
+        table_dir: impl AsRef<Path>,
+        selector: IcebergSnapshotSelector,
+    ) -> exn::Result<Self, IoError> {
         let p = table_dir.as_ref();
         let p = goose_ir::GlobalContext::current()
             .absolute_path(p)
@@ -575,13 +601,13 @@ impl IcebergTableSource {
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("json"))
         {
-            return Self::open_metadata_file(name, p, snapshot_id);
+            return Self::open_metadata_file_at(name, p, selector);
         }
         let table_dir = p;
         let (_, meta_path) =
             super::metadata::find_latest_metadata_file_with_version(&table_dir.join("metadata"))?;
         let metadata = IcebergTableMetadata::load_from_file(&meta_path)?;
-        let mut table = Self::open_local_metadata(name.into(), table_dir, metadata, snapshot_id)?;
+        let mut table = Self::open_local_metadata_at(name.into(), table_dir, metadata, selector)?;
         table.metadata_location = Some(meta_path.to_string_lossy().into_owned());
         Ok(table)
     }
@@ -591,13 +617,24 @@ impl IcebergTableSource {
         meta_path: impl AsRef<Path>,
         snapshot_id: Option<i64>,
     ) -> exn::Result<Self, IoError> {
+        let selector = snapshot_id
+            .map(IcebergSnapshotSelector::SnapshotId)
+            .unwrap_or(IcebergSnapshotSelector::Current);
+        Self::open_metadata_file_at(name, meta_path, selector)
+    }
+
+    pub fn open_metadata_file_at(
+        name: impl Into<String>,
+        meta_path: impl AsRef<Path>,
+        selector: IcebergSnapshotSelector,
+    ) -> exn::Result<Self, IoError> {
         let meta_path = meta_path.as_ref();
         let meta_path = goose_ir::GlobalContext::current()
             .absolute_path(meta_path)
             .map_err(|e| crate::local_access_error(meta_path, e))?;
         let metadata = IcebergTableMetadata::load_from_file(&meta_path)?;
         let table_dir = derive_local_table_dir(&meta_path, &metadata.location);
-        let mut table = Self::open_local_metadata(name.into(), table_dir, metadata, snapshot_id)?;
+        let mut table = Self::open_local_metadata_at(name.into(), table_dir, metadata, selector)?;
         table.metadata_location = Some(meta_path.to_string_lossy().into_owned());
         Ok(table)
     }
@@ -613,6 +650,20 @@ impl IcebergTableSource {
         snapshot_id: Option<i64>,
         credentials: crate::credentials::StorageCredentials,
     ) -> exn::Result<Self, IoError> {
+        let selector = snapshot_id
+            .map(IcebergSnapshotSelector::SnapshotId)
+            .unwrap_or(IcebergSnapshotSelector::Current);
+        Self::open_location_at(name, location, selector, credentials)
+    }
+
+    /// Opens an Apache Iceberg table from a local path or remote object-storage URI at the
+    /// requested [`IcebergSnapshotSelector`].
+    pub fn open_location_at(
+        name: impl Into<String>,
+        location: &str,
+        selector: IcebergSnapshotSelector,
+        credentials: crate::credentials::StorageCredentials,
+    ) -> exn::Result<Self, IoError> {
         let policy = credentials.location_policy();
         if crate::is_remote_uri(location) || crate::is_stdin_location(location) {
             policy.check_read_path(location)?;
@@ -625,7 +676,7 @@ impl IcebergTableSource {
             // Share the meter before discovery, which reads metadata using this raw store.
             let store = crate::caching::wrap_with_process_cache(opendal.clone());
             if location.trim_end_matches('/').ends_with(".json") {
-                return Self::open_with_store(name, location, snapshot_id, store, credentials);
+                return Self::open_with_store_at(name, location, selector, store, credentials);
             }
             let Some((_, meta_uri, metadata)) =
                 crate::iceberg::metadata::find_latest_metadata_location_in_store(
@@ -637,10 +688,10 @@ impl IcebergTableSource {
                     crate::redact_uri(location)
                 ))));
             };
-            return Self::open_loaded_metadata(
+            return Self::open_loaded_metadata_at(
                 name,
                 &meta_uri,
-                snapshot_id,
+                selector,
                 store,
                 credentials,
                 metadata,
@@ -650,7 +701,7 @@ impl IcebergTableSource {
         policy.local.check_path(&local_path)?;
         if policy.local == crate::LocalPathPolicy::Unrestricted {
             return Ok(
-                Self::open(name, &local_path, snapshot_id)?.with_storage_credentials(credentials)
+                Self::open_at(name, &local_path, selector)?.with_storage_credentials(credentials)
             );
         }
         let metadata_path = if local_path.is_file() {
@@ -666,10 +717,10 @@ impl IcebergTableSource {
             })?
         };
         let store = crate::OpenDalObjectStore::with_credentials(credentials.clone());
-        Self::open_with_store(
+        Self::open_with_store_at(
             name,
             &metadata_path.to_string_lossy(),
-            snapshot_id,
+            selector,
             Arc::new(store),
             credentials,
         )
@@ -704,7 +755,7 @@ impl IcebergTableSource {
             name,
             table_dir: PathBuf::new(),
             metadata,
-            snapshot_id: Some(snapshot_id),
+            selector: IcebergSnapshotSelector::SnapshotId(snapshot_id),
             allowed_keys: Some(allowed_keys.clone()),
             for_compaction: true,
             store: Some(store),
@@ -721,21 +772,36 @@ impl IcebergTableSource {
         store: Arc<dyn ObjectStore>,
         credentials: crate::credentials::StorageCredentials,
     ) -> exn::Result<Self, IoError> {
+        let selector = snapshot_id
+            .map(IcebergSnapshotSelector::SnapshotId)
+            .unwrap_or(IcebergSnapshotSelector::Current);
+        Self::open_with_store_at(name, metadata_location, selector, store, credentials)
+    }
+
+    /// Opens an Apache Iceberg table backed by an explicit [`ObjectStore`] at the requested
+    /// [`IcebergSnapshotSelector`].
+    pub fn open_with_store_at(
+        name: impl Into<String>,
+        metadata_location: &str,
+        selector: IcebergSnapshotSelector,
+        store: Arc<dyn ObjectStore>,
+        credentials: crate::credentials::StorageCredentials,
+    ) -> exn::Result<Self, IoError> {
         let metadata = IcebergTableMetadata::load_from_store(&store, metadata_location)?;
-        Self::open_loaded_metadata(
+        Self::open_loaded_metadata_at(
             name,
             metadata_location,
-            snapshot_id,
+            selector,
             store,
             credentials,
             metadata,
         )
     }
 
-    pub(crate) fn open_loaded_metadata(
+    pub(crate) fn open_loaded_metadata_at(
         name: impl Into<String>,
         metadata_location: &str,
-        snapshot_id: Option<i64>,
+        selector: IcebergSnapshotSelector,
         store: Arc<dyn ObjectStore>,
         credentials: crate::credentials::StorageCredentials,
         metadata: IcebergTableMetadata,
@@ -749,7 +815,7 @@ impl IcebergTableSource {
             name: name.into(),
             table_dir,
             metadata,
-            snapshot_id,
+            selector,
             allowed_keys: None,
             for_compaction: false,
             store: Some(store),
@@ -774,7 +840,7 @@ impl IcebergTableSource {
             name,
             table_dir: table_dir.to_owned(),
             metadata,
-            snapshot_id: Some(snapshot_id),
+            selector: IcebergSnapshotSelector::SnapshotId(snapshot_id),
             allowed_keys: Some(allowed),
             for_compaction: true,
             store: None,
@@ -787,7 +853,7 @@ impl IcebergTableSource {
             name,
             table_dir,
             metadata,
-            snapshot_id,
+            selector,
             allowed_keys,
             for_compaction,
             store,
@@ -800,10 +866,11 @@ impl IcebergTableSource {
                 .absolute_path(&table_dir)
                 .map_err(|e| crate::local_access_error(&table_dir, e))?
         };
-        let snapshot = metadata.resolve_snapshot(snapshot_id)?;
-        let historical_schema_id = snapshot_id
-            .filter(|_| !for_compaction)
-            .and_then(|_| snapshot.and_then(|s| s.schema_id));
+        let snapshot = metadata.resolve_selector(selector)?;
+        let historical_schema_id = (!matches!(selector, IcebergSnapshotSelector::Current)
+            && !for_compaction)
+            .then(|| snapshot.and_then(|s| s.schema_id))
+            .flatten();
         let ice_schema = if let Some(id) = historical_schema_id {
             metadata
                 .schemas
@@ -923,20 +990,36 @@ impl IcebergTableSource {
 
     /// Reopen a snapshot through the same metadata and storage grant that resolved this table.
     pub fn at_snapshot(&self, name: &str, id: i64) -> exn::Result<Self, IoError> {
+        self.at_selector(name, IcebergSnapshotSelector::SnapshotId(id))
+    }
+
+    /// Reopen the snapshot active at or before `timestamp_ms` (UTC epoch milliseconds) through
+    /// the same metadata and storage grant that resolved this table.
+    pub fn at_timestamp_ms(&self, name: &str, timestamp_ms: i64) -> exn::Result<Self, IoError> {
+        self.at_selector(name, IcebergSnapshotSelector::TimestampMs(timestamp_ms))
+    }
+
+    /// Reopen the table at a specific [`IcebergSnapshotSelector`] through the same metadata and
+    /// storage grant that resolved this table.
+    pub fn at_selector(
+        &self,
+        name: &str,
+        selector: IcebergSnapshotSelector,
+    ) -> exn::Result<Self, IoError> {
         let location = self
             .metadata_location
             .as_deref()
             .ok_or_else(|| IoError::invalid_sql("Snapshot metadata unavailable on this source"))?;
         if let Some(store) = &self.store {
-            Self::open_with_store(
+            Self::open_with_store_at(
                 name,
                 location,
-                Some(id),
+                selector,
                 store.clone(),
                 self.storage_credentials.clone(),
             )
         } else {
-            Self::open_location(name, location, Some(id), self.storage_credentials.clone())
+            Self::open_location_at(name, location, selector, self.storage_credentials.clone())
         }
     }
 

@@ -238,11 +238,27 @@ pub enum JoinOperator {
     },
 }
 #[derive(Clone, Debug, PartialEq)]
+pub enum TableVersion {
+    /// `[FOR] VERSION AS OF <expr>` — Iceberg snapshot ID.
+    Version(Box<Expr>),
+    /// `[FOR] TIMESTAMP AS OF <expr>` — Iceberg snapshot at or before a UTC timestamp.
+    Timestamp(Box<Expr>),
+}
+
+impl TableVersion {
+    pub fn expr(&self) -> &Expr {
+        match self {
+            Self::Version(expr) | Self::Timestamp(expr) => expr,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum TableFactor {
     Table {
         name: ObjectName,
         args: Option<TableFunctionArgs>,
-        version: Option<ValueWithSpan>,
+        version: Option<TableVersion>,
         alias: Option<TableAlias>,
         sample: Option<Box<TableSample>>,
     },

@@ -319,7 +319,11 @@ impl SourceCollector<'_> {
     fn factor(&mut self, t: &TableFactor) {
         match t {
             TableFactor::Table {
-                name, args, sample, ..
+                name,
+                args,
+                version,
+                sample,
+                ..
             } => {
                 if let Some(args) = args {
                     let is_generator = matches!(
@@ -332,6 +336,9 @@ impl SourceCollector<'_> {
                     self.args(&args.args);
                 } else {
                     self.table(name);
+                }
+                if let Some(v) = version {
+                    self.expr(v.expr());
                 }
                 if let Some(s) = sample {
                     self.expr(&s.quantity.value);

@@ -59,6 +59,7 @@ pub use deletion_vector::encode_deletion_vector_v1;
 pub use deletion_vector::read_puffin_deletion_vector;
 pub use deletion_vector::write_puffin_deletion_vectors;
 pub use metadata::IcebergSnapshot;
+pub use metadata::IcebergSnapshotSelector;
 pub use metadata::IcebergTableMetadata;
 pub use reader::IcebergTableSource;
 pub use reader::diff::DIFF_COL_FILE;

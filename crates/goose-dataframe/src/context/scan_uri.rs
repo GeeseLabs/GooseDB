@@ -299,10 +299,31 @@ pub(super) fn encode_table_function_uri(
                 dataset: Some(dataset),
             } => format!("goose_scan://sample_queries?dataset={dataset}"),
         }),
-        TableFunctionSpec::IcebergSnapshot { table, snapshot_id } => Ok(format!(
-            "goose_scan://iceberg_snapshot?uri={}&snapshot_id={snapshot_id}",
-            encode_sql_scan_param(table)
-        )),
+        TableFunctionSpec::IcebergSnapshot {
+            table,
+            snapshot_id,
+            timestamp_ms,
+        } => {
+            let mut out = format!(
+                "goose_scan://iceberg_snapshot?uri={}",
+                encode_sql_scan_param(table)
+            );
+            match (snapshot_id, timestamp_ms) {
+                (Some(id), None) => {
+                    write!(out, "&snapshot_id={id}").expect("writing to a string cannot fail");
+                }
+                (None, Some(ts)) => {
+                    write!(out, "&as_of_timestamp_ms={ts}")
+                        .expect("writing to a string cannot fail");
+                }
+                _ => {
+                    exn::bail!(goose_io::IoError::invalid_sql(
+                        "Iceberg time travel requires exactly one of snapshot_id or as_of_timestamp_ms"
+                    ));
+                }
+            }
+            Ok(out)
+        }
         TableFunctionSpec::IcebergDiff {
             location,
             from_snapshot_id,
@@ -324,6 +345,7 @@ pub(super) fn encode_table_function_uri(
             format,
             location,
             snapshot_id,
+            timestamp_ms,
             options,
         } => {
             let mut out = format!(
@@ -332,6 +354,9 @@ pub(super) fn encode_table_function_uri(
             );
             if let Some(id) = snapshot_id {
                 write!(out, "&snapshot_id={id}").expect("writing to a string cannot fail");
+            }
+            if let Some(ts) = timestamp_ms {
+                write!(out, "&as_of_timestamp_ms={ts}").expect("writing to a string cannot fail");
             }
             for (key, value) in options {
                 write!(out, "&{key}={}", encode_sql_scan_param(value))
@@ -444,6 +469,7 @@ struct ScanUriOptions {
     uri: String,
     table: Option<String>,
     snapshot_id: Option<i64>,
+    as_of_timestamp_ms: Option<i64>,
     from_snapshot_id: Option<i64>,
     to_snapshot_id: Option<i64>,
     text_options: goose_io::TextScanOptions,
@@ -457,6 +483,7 @@ fn parse_scan_uri_options(
     let mut uri: Option<String> = None;
     let mut table = None;
     let mut snapshot_id: Option<i64> = None;
+    let mut as_of_timestamp_ms: Option<i64> = None;
     let mut from_snapshot_id: Option<i64> = None;
     let mut to_snapshot_id: Option<i64> = None;
     let mut text_options = goose_io::TextScanOptions::default();
@@ -472,6 +499,13 @@ fn parse_scan_uri_options(
                 snapshot_id = Some(v.parse::<i64>().map_err(|e| {
                     goose_io::IoError::invalid_sql(format!(
                         "Invalid Iceberg snapshot_id '{v}': {e}"
+                    ))
+                })?);
+            }
+            "as_of_timestamp_ms" if matches!(kind, "iceberg" | "iceberg_snapshot") => {
+                as_of_timestamp_ms = Some(v.parse::<i64>().map_err(|e| {
+                    goose_io::IoError::invalid_sql(format!(
+                        "Invalid Iceberg as_of_timestamp_ms '{v}': {e}"
                     ))
                 })?);
             }
@@ -544,6 +578,11 @@ fn parse_scan_uri_options(
         }
     }
 
+    if snapshot_id.is_some() && as_of_timestamp_ms.is_some() {
+        exn::bail!(goose_io::IoError::invalid_sql(
+            "Cannot combine snapshot_id and as_of_timestamp_ms"
+        ));
+    }
     let uri = uri.filter(|u| !u.is_empty()).ok_or_else(|| {
         goose_io::IoError::invalid_sql(format!("Missing uri parameter in '{canonical_name}'"))
     })?;
@@ -551,6 +590,7 @@ fn parse_scan_uri_options(
         uri,
         table,
         snapshot_id,
+        as_of_timestamp_ms,
         from_snapshot_id,
         to_snapshot_id,
         text_options,
@@ -596,9 +636,15 @@ impl SessionContext {
             ));
         }
         if kind == "iceberg_snapshot" {
-            let id = params
-                .snapshot_id
-                .ok_or_else(|| goose_io::IoError::invalid_sql("Missing snapshot ID"))?;
+            let selector = match (params.snapshot_id, params.as_of_timestamp_ms) {
+                (Some(id), None) => goose_io::IcebergSnapshotSelector::SnapshotId(id),
+                (None, Some(ts)) => goose_io::IcebergSnapshotSelector::TimestampMs(ts),
+                _ => {
+                    exn::bail!(goose_io::IoError::invalid_sql(
+                        "Missing Iceberg time-travel selector (snapshot_id or as_of_timestamp_ms)"
+                    ));
+                }
+            };
             let table = match self.registered_source(&params.uri) {
                 Some(source) => source,
                 None => self.mounted_table(&params.uri)?.ok_or_else(|| {
@@ -609,9 +655,23 @@ impl SessionContext {
                 .as_any()
                 .downcast_ref::<IcebergTableSource>()
                 .ok_or_else(|| {
-                    goose_io::IoError::invalid_sql("VERSION AS OF requires an Iceberg table")
+                    goose_io::IoError::invalid_sql(
+                        "VERSION AS OF / TIMESTAMP AS OF requires an Iceberg table",
+                    )
                 })?;
-            return Ok(Arc::new(source.at_snapshot(canonical_name, id)?));
+            return Ok(Arc::new(source.at_selector(canonical_name, selector)?));
+        }
+        if kind == "iceberg"
+            && let Some(ts) = params.as_of_timestamp_ms
+        {
+            self.location_policy().check_read_path(&params.uri)?;
+            let credentials = self.credentials_for_location(&params.uri)?;
+            return Ok(Arc::new(IcebergTableSource::open_location_at(
+                canonical_name,
+                &params.uri,
+                goose_io::IcebergSnapshotSelector::TimestampMs(ts),
+                credentials,
+            )?));
         }
         if kind == "iceberg_diff" {
             self.location_policy().check_read_path(&params.uri)?;

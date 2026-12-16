@@ -182,6 +182,7 @@ impl SessionContext {
         };
         self.register_table_with_sink_target(name_s.clone(), src, sink);
         self.table_storage.insert(name_s, ownership);
+        self.clear_adhoc_sources();
         Ok(())
     }
 
