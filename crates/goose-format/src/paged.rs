@@ -54,8 +54,6 @@ pub use self::index::PageEntry;
 pub use self::index::PageIndex;
 pub use self::index::PageMinMax;
 pub use self::index::SubBlockEntry;
-pub use self::pfor::aggregate_pfor_i64;
-pub use self::pfor::decode_pfor_i64_slice;
 pub use self::pruning::page_pruned_by_predicates;
 pub use self::zstd_dict::write_zstd_dict_utf8_column;
 use super::DATA_START;
