@@ -1,0 +1,774 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Internal hooks re-exported exclusively under the `test-utils` feature for
+//! unit tests in `tests/unit.rs`. Default production builds never compile this
+//! module.
+
+use std::sync::Arc;
+
+use goose_ir::Expr;
+use goose_ir::Schema;
+use goose_vector::RowVector;
+use goose_vector::SelectivityVector;
+use goose_vector::Vector;
+
+use crate::ExecError;
+use crate::MemoryReservation;
+use crate::spill_arbiter::SpillArbiter;
+use crate::spill_arbiter::SpillConsumer;
+use crate::spill_arbiter::SpillWork;
+
+impl SpillConsumer for parking_lot::Mutex<MemoryReservation> {
+    fn reclaimable_bytes(&self) -> usize {
+        self.lock().releasable_charge()
+    }
+
+    fn spill(&self, _work: &mut SpillWork) -> exn::Result<usize, ExecError> {
+        let mut reservation = self.lock();
+        let freed = reservation.releasable_charge();
+        reservation.clear();
+        Ok(freed)
+    }
+}
+
+pub mod ext {
+    pub use super::config::ExecutionConfigTestExt;
+    pub use super::expr_compile::CompiledProgramTestExt;
+    pub use super::expr_compile::ExprCompilerTestExt;
+    pub use super::memory_pool::MemoryPoolTestExt;
+    pub use super::memory_pool::MemoryReservationTestExt;
+    pub use super::metrics::CardinalityProfileTestExt;
+    pub use super::metrics::tails::BucketSummaryTestExt;
+    pub use super::metrics::tails::DistributionTestExt;
+    pub use super::metrics::tails::TaskStageTestExt;
+    pub use super::pool::DriverBlockTestExt;
+    pub use super::pool::DriverSignalTestExt;
+    pub use super::pool::DriverTicketTestExt;
+    pub use super::pool::MorselThreadPoolTestExt;
+}
+
+pub mod config {
+    use super::*;
+    pub use crate::config::*;
+
+    pub trait ExecutionConfigTestExt {
+        fn target_morsel_bytes(&self) -> usize;
+        fn effective_morsel_size(
+            &self,
+            schema: &Schema,
+            projection: Option<&[usize]>,
+            has_filters: bool,
+        ) -> usize;
+    }
+
+    impl ExecutionConfigTestExt for ExecutionConfig {
+        fn target_morsel_bytes(&self) -> usize {
+            self.target_morsel_bytes()
+        }
+
+        fn effective_morsel_size(
+            &self,
+            schema: &Schema,
+            projection: Option<&[usize]>,
+            has_filters: bool,
+        ) -> usize {
+            self.effective_morsel_size(schema, projection, has_filters)
+        }
+    }
+}
+
+pub mod expr_compile {
+    use super::*;
+    pub use crate::expr_compile::*;
+
+    pub mod dag {
+        pub use crate::expr_compile::dag::*;
+    }
+    pub mod eval {
+        pub use crate::expr_compile::eval::*;
+    }
+    pub mod filter {
+        pub use crate::expr_compile::filter::*;
+    }
+    pub mod matchers {
+        pub use crate::expr_compile::matchers::*;
+    }
+    pub mod prepare {
+        pub use crate::expr_compile::prepare::*;
+    }
+
+    pub trait ExprCompilerTestExt {
+        fn compile_unspecialized(
+            exprs: &[Expr],
+            schema: Arc<Schema>,
+        ) -> exn::Result<CompiledProgram, ExecError>;
+    }
+
+    impl ExprCompilerTestExt for ExprCompiler {
+        fn compile_unspecialized(
+            exprs: &[Expr],
+            schema: Arc<Schema>,
+        ) -> exn::Result<CompiledProgram, ExecError> {
+            ExprCompiler::compile_unspecialized(exprs, schema)
+        }
+    }
+
+    pub trait CompiledProgramTestExt: Sized {
+        fn matches_batch_schema(&self, batch: &RowVector) -> bool;
+        fn try_eval_one_trusted(
+            &self,
+            batch: &RowVector,
+            active: Option<&SelectivityVector>,
+        ) -> Option<exn::Result<Vector, ExecError>>;
+        fn bound_slots_ref(&self) -> &[crate::expr_compile::prepare::BoundSlot];
+        fn decimal_bound_slots_ref(&self) -> &[(usize, u8)];
+        fn block_ref(&self) -> &Arc<crate::expr_compile::dag::DagBlock>;
+        fn filter_ref(&self) -> Option<&crate::expr_compile::filter::CompiledFilter>;
+    }
+
+    impl CompiledProgramTestExt for CompiledProgram {
+        fn matches_batch_schema(&self, batch: &RowVector) -> bool {
+            self.matches_batch_schema(batch)
+        }
+
+        fn try_eval_one_trusted(
+            &self,
+            batch: &RowVector,
+            active: Option<&SelectivityVector>,
+        ) -> Option<exn::Result<Vector, ExecError>> {
+            self.try_eval_one_trusted(batch, active)
+        }
+
+        fn bound_slots_ref(&self) -> &[crate::expr_compile::prepare::BoundSlot] {
+            self.bound_slots_ref()
+        }
+
+        fn decimal_bound_slots_ref(&self) -> &[(usize, u8)] {
+            self.decimal_bound_slots_ref()
+        }
+
+        fn block_ref(&self) -> &Arc<crate::expr_compile::dag::DagBlock> {
+            self.block_ref()
+        }
+
+        fn filter_ref(&self) -> Option<&crate::expr_compile::filter::CompiledFilter> {
+            self.filter_ref()
+        }
+    }
+}
+
+pub mod expr_eval {
+    pub use crate::expr_eval::*;
+}
+
+pub mod flow {
+    pub use crate::flow::*;
+
+    pub fn enter_op(
+        metrics: &crate::metrics::OperatorMetrics,
+    ) -> Option<goose_vector::ThreadFlowOpGuard> {
+        crate::flow::enter_op(metrics)
+    }
+
+    pub struct ThreadHeatSample<'a> {
+        pub id: String,
+        pub cpu_busy: f64,
+        pub op: Option<&'a str>,
+    }
+
+    pub struct ThreadCpuTracker(crate::flow::ThreadCpuTracker);
+
+    impl ThreadCpuTracker {
+        pub fn new() -> Self {
+            Self(crate::flow::ThreadCpuTracker::new())
+        }
+
+        pub fn compute<'a>(
+            &mut self,
+            t_ns: u64,
+            snapshots: Option<Vec<goose_vector::ThreadCpuSnapshot>>,
+            nodes: &'a [FlowPlanNode],
+        ) -> Vec<ThreadHeatSample<'a>> {
+            self.0
+                .compute(t_ns, snapshots, nodes)
+                .into_iter()
+                .map(|s| ThreadHeatSample {
+                    id: s.id,
+                    cpu_busy: s.cpu_busy,
+                    op: s.op,
+                })
+                .collect()
+        }
+    }
+
+    impl Default for ThreadCpuTracker {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+}
+
+pub mod global {
+    pub use crate::global::*;
+
+    pub trait ExecGlobalContextTestExt {
+        fn has_morsel_pool(&self) -> bool;
+    }
+
+    impl ExecGlobalContextTestExt for crate::ExecGlobalContext {
+        fn has_morsel_pool(&self) -> bool {
+            self.has_morsel_pool()
+        }
+    }
+}
+
+pub mod memory_pool {
+    use super::*;
+    pub use crate::memory_pool::*;
+
+    pub type SharedSlabs = goose_ir::hash::TableMap<(usize, usize), usize>;
+
+    pub fn estimate_batches_bytes(batches: &[RowVector]) -> usize {
+        crate::memory_pool::estimate_batches_bytes(batches)
+    }
+
+    pub fn spill_partitions(volume: usize, pool: Option<&MemoryPool>) -> usize {
+        crate::memory_pool::spill_partitions(volume, pool)
+    }
+
+    pub trait MemoryPoolTestExt {
+        fn spill_arbiter_ref(&self) -> &Arc<SpillArbiter>;
+        fn for_execution(parent: Option<&Arc<Self>>, limit: Option<usize>) -> Arc<Self>;
+        fn child(self: &Arc<Self>, limit_bytes: usize) -> Arc<Self>;
+        fn child_with_arbiter(
+            self: &Arc<Self>,
+            limit_bytes: usize,
+            arbiter: Arc<SpillArbiter>,
+        ) -> Arc<Self>;
+        fn available_bytes(&self) -> usize;
+        fn enter_eval_memory_scope(
+            self: &Arc<Self>,
+        ) -> Option<goose_vector::eval_memory::EvalMemoryScope>;
+        fn live_slab_count(&self) -> usize;
+    }
+
+    impl MemoryPoolTestExt for MemoryPool {
+        fn spill_arbiter_ref(&self) -> &Arc<SpillArbiter> {
+            &self.spill_arbiter
+        }
+
+        fn for_execution(parent: Option<&Arc<Self>>, limit: Option<usize>) -> Arc<Self> {
+            MemoryPool::for_execution(parent, limit)
+        }
+
+        fn child(self: &Arc<Self>, limit_bytes: usize) -> Arc<Self> {
+            self.child(limit_bytes)
+        }
+
+        fn child_with_arbiter(
+            self: &Arc<Self>,
+            limit_bytes: usize,
+            arbiter: Arc<SpillArbiter>,
+        ) -> Arc<Self> {
+            self.child_with_arbiter(limit_bytes, arbiter)
+        }
+
+        fn available_bytes(&self) -> usize {
+            self.available_bytes()
+        }
+
+        fn enter_eval_memory_scope(
+            self: &Arc<Self>,
+        ) -> Option<goose_vector::eval_memory::EvalMemoryScope> {
+            self.enter_eval_memory_scope()
+        }
+
+        fn live_slab_count(&self) -> usize {
+            self.live_slab_count()
+        }
+    }
+
+    pub trait MemoryReservationTestExt {
+        fn releasable_charge(&self) -> usize;
+        fn pool(&self) -> Option<&Arc<MemoryPool>>;
+        fn sync_shared_slabs(&mut self, next: SharedSlabs) -> exn::Result<(), ExecError>;
+        fn resize_state(&mut self, private: usize, next: SharedSlabs)
+        -> exn::Result<(), ExecError>;
+        fn charge_batch(
+            &mut self,
+            private: usize,
+            slabs: SharedSlabs,
+            donor: Option<&mut Self>,
+        ) -> exn::Result<(), ExecError>;
+        fn shrink_to(&mut self, private: usize, live_slabs: SharedSlabs);
+        fn clear(&mut self);
+    }
+
+    impl MemoryReservationTestExt for MemoryReservation {
+        fn releasable_charge(&self) -> usize {
+            self.releasable_charge()
+        }
+
+        fn pool(&self) -> Option<&Arc<MemoryPool>> {
+            self.pool()
+        }
+
+        fn sync_shared_slabs(&mut self, next: SharedSlabs) -> exn::Result<(), ExecError> {
+            self.sync_shared_slabs(next)
+        }
+
+        fn resize_state(
+            &mut self,
+            private: usize,
+            next: SharedSlabs,
+        ) -> exn::Result<(), ExecError> {
+            self.resize_state(private, next)
+        }
+
+        fn charge_batch(
+            &mut self,
+            private: usize,
+            slabs: SharedSlabs,
+            donor: Option<&mut Self>,
+        ) -> exn::Result<(), ExecError> {
+            self.charge_batch(private, slabs, donor)
+        }
+
+        fn shrink_to(&mut self, private: usize, live_slabs: SharedSlabs) {
+            self.shrink_to(private, live_slabs);
+        }
+
+        fn clear(&mut self) {
+            self.clear();
+        }
+    }
+}
+
+pub mod metrics {
+    pub use crate::metrics::*;
+
+    pub trait CardinalityProfileTestExt: Sized {
+        fn pushed_filters_len(&self) -> usize;
+        fn with_result_rows(estimate: goose_ir::stats::Estimate<f64>) -> Self;
+    }
+
+    impl CardinalityProfileTestExt for CardinalityProfile {
+        fn pushed_filters_len(&self) -> usize {
+            self.pushed_filters_len()
+        }
+
+        fn with_result_rows(estimate: goose_ir::stats::Estimate<f64>) -> Self {
+            CardinalityProfile::with_result_rows(estimate)
+        }
+    }
+
+    pub mod analysis_tree {
+        pub use crate::metrics::analysis_tree::*;
+    }
+    pub mod cardinality {
+        pub use crate::metrics::cardinality::*;
+    }
+    pub mod shuffle {
+        pub use crate::metrics::shuffle::*;
+
+        pub const MAX_PEERS: usize = crate::metrics::shuffle::MAX_PEERS;
+
+        pub struct PeerCountersHandle(crate::metrics::shuffle::PeerCounters);
+
+        #[derive(Default)]
+        pub struct ShuffleRecorder(crate::metrics::shuffle::ShuffleRecorder);
+
+        impl ShuffleRecorder {
+            pub fn peer(&self, edge: ShuffleEdge) -> PeerCountersHandle {
+                PeerCountersHandle(self.0.peer(edge))
+            }
+
+            pub fn snapshot(&self) -> ShuffleProfile {
+                self.0.snapshot()
+            }
+        }
+
+        pub fn record(peer: &PeerCountersHandle, values: &[(ShuffleMetric, u64)]) {
+            crate::metrics::shuffle::record(&peer.0, values);
+        }
+    }
+    pub mod tails {
+        pub use crate::metrics::tails::*;
+
+        pub const KEEP: usize = crate::metrics::tails::KEEP;
+        pub const DETAIL: usize = crate::metrics::tails::DETAIL;
+
+        pub fn partition(
+            wall: u64,
+            path: Option<goose_ir::task_path::Sample>,
+        ) -> ([u64; 6], goose_ir::task_path::RestBreakdown) {
+            crate::metrics::tails::partition(wall, path)
+        }
+
+        pub trait DistributionTestExt {
+            fn add(&mut self, x: u64);
+        }
+
+        impl DistributionTestExt for Distribution {
+            fn add(&mut self, x: u64) {
+                self.add(x);
+            }
+        }
+
+        pub trait TaskStageTestExt {
+            fn record(&mut self, attempt: Attempt, detail: bool);
+        }
+
+        impl TaskStageTestExt for TaskStage {
+            fn record(&mut self, attempt: Attempt, detail: bool) {
+                self.record(attempt, detail);
+            }
+        }
+
+        pub trait BucketSummaryTestExt: Sized {
+            fn new(rows: &[u64], bytes: &[u64]) -> Self;
+        }
+
+        impl BucketSummaryTestExt for BucketSummary {
+            fn new(rows: &[u64], bytes: &[u64]) -> Self {
+                BucketSummary::new(rows, bytes)
+            }
+        }
+    }
+    pub mod tails_critical_path {
+        pub use crate::metrics::tails_critical_path::*;
+    }
+}
+
+pub mod morsel {
+    pub use crate::morsel::*;
+}
+
+pub mod operators {
+    pub use crate::operators::*;
+
+    pub mod asof_join {
+        pub use crate::operators::asof_join::*;
+    }
+    pub mod distinct {
+        pub use crate::operators::distinct::*;
+    }
+    pub mod exchange {
+        pub use crate::operators::exchange::*;
+    }
+    pub mod expand {
+        pub use crate::operators::expand::*;
+    }
+    pub mod filter {
+        pub use crate::operators::filter::*;
+    }
+    pub mod hash_agg {
+        pub use crate::operators::hash_agg::adaptive::AdaptiveState;
+        pub use crate::operators::hash_agg::*;
+
+        pub mod adaptive {
+            pub use crate::operators::hash_agg::adaptive::*;
+        }
+        pub mod count_distinct {
+            pub use crate::operators::hash_agg::count_distinct::*;
+        }
+        pub mod exec {
+            pub use crate::operators::hash_agg::exec::*;
+        }
+        pub mod extended {
+            pub use crate::operators::hash_agg::extended::*;
+        }
+        pub mod filtered {
+            pub use crate::operators::hash_agg::filtered::*;
+        }
+        pub mod fused_decimal {
+            pub use crate::operators::hash_agg::fused_decimal::*;
+        }
+        pub mod moments {
+            pub use crate::operators::hash_agg::moments::*;
+        }
+        pub mod numeric {
+            pub use crate::operators::hash_agg::numeric::wide_decimal::SUM_OVERFLOW;
+            pub use crate::operators::hash_agg::numeric::wide_decimal::SUM_VALID;
+            pub use crate::operators::hash_agg::numeric::*;
+        }
+        pub mod ordered {
+            pub use crate::operators::hash_agg::ordered::*;
+        }
+        pub mod packed {
+            pub use crate::operators::hash_agg::packed::*;
+        }
+        pub mod rollup {
+            pub use crate::operators::hash_agg::rollup::*;
+        }
+        pub mod shared {
+            pub use crate::operators::hash_agg::shared::*;
+        }
+        pub mod slot {
+            pub use crate::operators::hash_agg::slot::*;
+
+            pub mod scalar {
+                pub use crate::operators::hash_agg::slot::scalar::*;
+            }
+            pub mod typed {
+                pub use crate::operators::hash_agg::slot::typed::*;
+            }
+            pub mod update {
+                pub use crate::operators::hash_agg::slot::update::*;
+            }
+        }
+        pub mod spill {
+            pub use crate::operators::hash_agg::spill::*;
+        }
+        pub mod table {
+            pub use crate::operators::hash_agg::table::*;
+        }
+    }
+    pub mod hash_join {
+        pub use crate::operators::hash_join::*;
+
+        pub mod build {
+            pub use crate::operators::hash_join::build::*;
+        }
+        pub mod filter {
+            pub use crate::operators::hash_join::filter::*;
+        }
+        pub mod lookup {
+            pub use crate::operators::hash_join::lookup::*;
+        }
+        pub mod lookup_pack {
+            pub use crate::operators::hash_join::lookup_pack::*;
+        }
+        pub mod probe {
+            pub use crate::operators::hash_join::probe::*;
+        }
+        pub mod spill {
+            pub use crate::operators::hash_join::spill::*;
+        }
+    }
+    pub mod ordering {
+        pub use crate::operators::ordering::*;
+    }
+    pub mod project {
+        pub use crate::operators::project::*;
+    }
+    pub mod semi_filter {
+        pub use crate::operators::semi_filter::*;
+    }
+    pub mod sort {
+        pub use crate::operators::sort::*;
+
+        pub mod cutoff {
+            pub use crate::operators::sort::cutoff::*;
+        }
+        pub mod merge {
+            pub use crate::operators::sort::merge::*;
+        }
+        pub mod merge_ranges {
+            pub use crate::operators::sort::merge_ranges::*;
+        }
+    }
+    pub mod subquery_join {
+        pub use crate::operators::subquery_join::*;
+    }
+    pub mod unnest {
+        pub use crate::operators::unnest::*;
+    }
+    pub mod window {
+        pub use crate::operators::window::*;
+
+        pub mod frames {
+            pub use crate::operators::window::frames::*;
+        }
+        pub mod rank_cutoffs {
+            pub use crate::operators::window::rank_cutoffs::*;
+        }
+        pub mod spill {
+            pub use crate::operators::window::spill::ordered::ValueCursor;
+            pub use crate::operators::window::spill::ordered::input_allocations;
+            pub use crate::operators::window::spill::runs::RunWriter;
+            pub use crate::operators::window::spill::runs::WindowPartitionWriters;
+            pub use crate::operators::window::spill::runs::materialize_rows;
+            pub use crate::operators::window::spill::runs::sort_spill_reader_streaming;
+            pub use crate::operators::window::spill::*;
+
+            pub mod extrema {
+                pub use crate::operators::window::spill::extrema::*;
+            }
+        }
+        pub mod unordered {
+            pub use crate::operators::window::unordered::*;
+        }
+    }
+    pub mod witness {
+        pub use crate::operators::witness::*;
+    }
+    pub mod witness_groups {
+        pub use crate::operators::witness_groups::*;
+    }
+}
+
+pub mod pool {
+    use super::*;
+    pub use crate::pool::*;
+
+    pub mod credit {
+        pub use crate::pool::credit::*;
+    }
+    pub mod profiling {
+        pub use crate::pool::profiling::*;
+    }
+    pub mod sim {
+        pub use crate::pool::sim::*;
+    }
+
+    #[derive(Clone)]
+    pub struct DetachedScopeFixture(crate::pool::DetachedScopeFixture);
+
+    impl DetachedScopeFixture {
+        pub fn new(remaining: usize, in_flight: usize) -> Self {
+            Self(crate::pool::DetachedScopeFixture::new(remaining, in_flight))
+        }
+
+        pub fn push_ready(&self, drivers: &[usize]) {
+            self.0.push_ready(drivers);
+        }
+
+        pub fn unwind_scope_completion(&self) {
+            self.0.unwind_scope_completion();
+        }
+
+        pub fn unwind_claim_settlement(&self) {
+            self.0.unwind_claim_settlement();
+        }
+
+        pub fn notify_done_cv(&self) -> bool {
+            self.0.notify_done_cv()
+        }
+
+        pub fn completion_state(&self) -> (bool, usize, usize) {
+            self.0.completion_state()
+        }
+
+        pub fn queue_state(&self) -> (bool, bool, usize) {
+            self.0.queue_state()
+        }
+
+        pub fn run_claim(&self, driver: usize, nested: bool) {
+            self.0.run_claim(driver, nested);
+        }
+    }
+
+    pub struct NodePoolGuard(
+        #[expect(
+            dead_code,
+            reason = "RAII guard restores thread-local node pool on drop"
+        )]
+        crate::pool::NodePoolScope,
+    );
+
+    pub trait DriverBlockTestExt {
+        fn wait_local(&self);
+    }
+
+    impl DriverBlockTestExt for DriverBlock {
+        fn wait_local(&self) {
+            self.wait_local();
+        }
+    }
+
+    pub trait DriverSignalTestExt {
+        fn generation(&self) -> u64;
+        fn notify(&self);
+    }
+
+    impl DriverSignalTestExt for DriverSignal {
+        fn generation(&self) -> u64 {
+            self.generation()
+        }
+
+        fn notify(&self) {
+            self.notify();
+        }
+    }
+
+    pub trait DriverTicketTestExt: Sized {
+        fn new(signal: &Arc<DriverSignal>, observed: u64) -> Self;
+    }
+
+    impl DriverTicketTestExt for DriverTicket {
+        fn new(signal: &Arc<DriverSignal>, observed: u64) -> Self {
+            DriverTicket::new(signal, observed)
+        }
+    }
+
+    pub trait MorselThreadPoolTestExt: Sized {
+        fn new(num_workers: usize) -> Self;
+        fn for_worker(threads: usize) -> Self;
+        fn enter_worker(pool: Option<Arc<Self>>) -> NodePoolGuard;
+        fn effective_workers(rows: usize, work_units_per_row: usize, max_drivers: usize) -> usize;
+        fn map<T: Send + Sync>(
+            &self,
+            count: usize,
+            drivers: usize,
+            f: impl Fn(usize) -> T + Sync,
+        ) -> Vec<T>;
+        fn worker_usage(&self) -> Vec<crate::pool::profiling::DriverUsage>;
+        fn simulates(&self, runtime: &Arc<goose_ir::runtime::SimRuntime>) -> bool;
+    }
+
+    impl MorselThreadPoolTestExt for MorselThreadPool {
+        fn new(num_workers: usize) -> Self {
+            MorselThreadPool::new(num_workers)
+        }
+
+        fn for_worker(threads: usize) -> Self {
+            MorselThreadPool::for_worker(threads)
+        }
+
+        fn enter_worker(pool: Option<Arc<Self>>) -> NodePoolGuard {
+            NodePoolGuard(MorselThreadPool::enter_worker(pool))
+        }
+
+        fn effective_workers(rows: usize, work_units_per_row: usize, max_drivers: usize) -> usize {
+            MorselThreadPool::effective_workers(rows, work_units_per_row, max_drivers)
+        }
+
+        fn map<T: Send + Sync>(
+            &self,
+            count: usize,
+            drivers: usize,
+            f: impl Fn(usize) -> T + Sync,
+        ) -> Vec<T> {
+            self.map(count, drivers, f)
+        }
+
+        fn worker_usage(&self) -> Vec<crate::pool::profiling::DriverUsage> {
+            self.worker_usage()
+        }
+
+        fn simulates(&self, runtime: &Arc<goose_ir::runtime::SimRuntime>) -> bool {
+            self.simulates(runtime)
+        }
+    }
+}
+
+pub mod spill_arbiter {
+    pub use crate::spill_arbiter::*;
+}
+
+pub mod spill_buffer {
+    pub use crate::spill_buffer::*;
+}

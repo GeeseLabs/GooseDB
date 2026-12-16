@@ -37,7 +37,7 @@ pub(super) fn has_headroom(accs: &ColumnarAccs, rows: usize) -> bool {
 }
 
 #[derive(Clone)]
-pub(super) struct ShiftedSum {
+pub struct ShiftedSum {
     id: ColumnId,
     qualifier: Option<String>,
     name: String,
@@ -46,7 +46,7 @@ pub(super) struct ShiftedSum {
 }
 
 impl ShiftedSum {
-    pub(super) fn compile(spec: &AggSpec) -> Option<Self> {
+    pub fn compile(spec: &AggSpec) -> Option<Self> {
         if !spec.has_signed_sum_state() || !spec.order_by.is_empty() || spec.filter_expr.is_some() {
             return None;
         }
@@ -100,7 +100,7 @@ impl ShiftedSum {
 
     // None requests ordinary expression evaluation if the physical binding changed.
     // Some(None) is a SQL NULL subtotal.
-    pub(super) fn evaluate(
+    pub fn evaluate(
         &self,
         batch: &RowVector,
         cache: &mut TableMap<usize, (i128, usize)>,

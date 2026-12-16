@@ -45,7 +45,7 @@ use parking_lot::Mutex;
 
 use super::DEFAULT_CPU_QUANTUM_NS;
 use super::DriverBlock;
-#[cfg(test)]
+#[cfg(feature = "test-utils")]
 use super::DriverTicket;
 use super::MorselThreadPool;
 use super::NESTED_NS;
@@ -54,7 +54,7 @@ use super::WORKER_POOL;
 use super::with_driver;
 use crate::error::ExecError;
 
-enum Event {
+pub enum Event {
     Ready,
     Blocked(DriverBlock),
     Done,
@@ -122,9 +122,9 @@ impl Continuation {
     }
 }
 
-#[cfg(test)]
+#[cfg(feature = "test-utils")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum CreditWait {
+pub enum CreditWait {
     Resumed,
     Blocking,
     Stopped,
@@ -133,8 +133,8 @@ pub(crate) enum CreditWait {
 /// Suspends the current continuation until the scheduler grants credit. Without
 /// a scoped continuation, returns [`CreditWait::Blocking`] so the caller uses
 /// its ordinary blocking transport path.
-#[cfg(test)]
-pub(crate) fn wait_for_credit(ticket: Option<DriverTicket>) -> CreditWait {
+#[cfg(feature = "test-utils")]
+pub fn wait_for_credit(ticket: Option<DriverTicket>) -> CreditWait {
     CURRENT.with_borrow(|slot| match slot {
         None => CreditWait::Blocking,
         Some(c) => {
@@ -156,7 +156,7 @@ pub(crate) fn in_continuation() -> bool {
 /// Whether the scheduler retired the calling continuation: a sibling failed or the
 /// scope is unwinding. The stop it causes is administrative, never the scope's error,
 /// so a caller must not report it as an independent failure.
-pub(crate) fn retired() -> bool {
+pub fn retired() -> bool {
     RETIRED.get()
 }
 
@@ -181,7 +181,7 @@ pub(crate) fn cooperative<T: Send>(
     Ok(results.pop().expect("a single driver returns one result"))
 }
 
-pub(crate) fn checkpoint(blocked: Option<DriverBlock>) -> exn::Result<(), ExecError> {
+pub fn checkpoint(blocked: Option<DriverBlock>) -> exn::Result<(), ExecError> {
     CURRENT.with_borrow(|slot| {
         if let Some(c) = slot {
             let ready = if let Some(reason) = blocked {
@@ -259,7 +259,7 @@ impl<T> Drop for Stack<'_, T> {
 /// The first error retires every sibling: a stack that has not started never starts,
 /// and a suspended stack resumes only to find its grant withdrawn, so it unwinds its
 /// frame instead of waiting for credit from a consumer that may never come.
-pub(crate) fn run<T: Send>(
+pub fn run<T: Send>(
     count: usize,
     work: impl Fn(usize) -> exn::Result<T, ExecError> + Sync,
 ) -> exn::Result<Vec<T>, ExecError> {

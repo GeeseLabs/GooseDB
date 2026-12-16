@@ -17,13 +17,13 @@
 use goose_ir::ScalarValue;
 use goose_vector::FlatVector;
 
-pub(in crate::operators::hash_agg) struct ViewExtrema {
-    pub(super) values: Vec<ScalarValue>,
+pub struct ViewExtrema {
+    pub values: Vec<ScalarValue>,
     pub(super) is_min: bool,
 }
 
 impl ViewExtrema {
-    pub(super) fn update(&mut self, flat: &FlatVector, rows: impl Iterator<Item = (usize, usize)>) {
+    pub fn update(&mut self, flat: &FlatVector, rows: impl Iterator<Item = (usize, usize)>) {
         macro_rules! update_views {
             ($kind:ident, $get:expr) => {{
                 for (group, row) in rows {
@@ -59,7 +59,7 @@ impl ViewExtrema {
             _ => unreachable!(),
         }
     }
-    pub(super) fn add_scalar(&mut self, group: usize, value: &ScalarValue) {
+    pub fn add_scalar(&mut self, group: usize, value: &ScalarValue) {
         let prev = &mut self.values[group];
         if !value.is_null()
             && (prev.is_null()

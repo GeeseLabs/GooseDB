@@ -19,7 +19,7 @@ use super::*;
 
 // ---- I64KeyStore -----------------------------------------------------------
 
-pub(crate) struct I64KeyStore {
+pub struct I64KeyStore {
     key_type: DataType,
     pub(in crate::operators) keys: Vec<i64>,
     index_origin: i64,
@@ -198,12 +198,12 @@ pub(in crate::operators) fn integral_group_key(dt: &DataType) -> bool {
     dt.is_integer() || matches!(dt, DataType::Date32 | DataType::TimestampMicros)
 }
 
-pub(crate) type I64AggTable = AggHashTable<I64KeyStore>;
+pub type I64AggTable = AggHashTable<I64KeyStore>;
 
 /// Inputs with a run of equal grouping keys share a lookup, including NULL.
 /// Only IDs are reused. The accumulator still receives an ID for each active
 /// row, in its original order. Nonadjacent occurrences use the table.
-pub(in super::super) fn integer_group_ids<K: Copy + Eq>(
+pub fn integer_group_ids<K: Copy + Eq>(
     rows: impl ExactSizeIterator<Item = usize> + Clone,
     key: impl Fn(usize) -> K,
     mut lookup: impl FnMut(usize, K) -> u32,
@@ -300,7 +300,7 @@ impl I64AggTable {
     }
 
     #[inline]
-    pub(in super::super) fn find_or_insert(&mut self, key: i64, hash: u64) -> u32 {
+    pub fn find_or_insert(&mut self, key: i64, hash: u64) -> u32 {
         self.find_or_insert_by(
             hash,
             |e, tbl| tbl.keys.keys[e] == key,
@@ -309,7 +309,7 @@ impl I64AggTable {
     }
 
     #[inline]
-    pub(in super::super) fn find_or_insert_null(&mut self) -> u32 {
+    pub fn find_or_insert_null(&mut self) -> u32 {
         self.keys
             .find_or_insert_null(&mut self.num_groups, &mut self.hashes, &mut self.accs)
     }
@@ -317,9 +317,9 @@ impl I64AggTable {
 
 // ---- Utf8KeyStore ----------------------------------------------------------
 
-pub(crate) struct Utf8KeyStore {
-    pub(in crate::operators) views: Vec<StringView>,
-    pub(in crate::operators) arena: StringArena,
+pub struct Utf8KeyStore {
+    pub views: Vec<StringView>,
+    pub arena: StringArena,
     null_group: Option<u32>,
 }
 
@@ -449,21 +449,17 @@ impl GroupKeyStore for Utf8KeyStore {
     }
 }
 
-pub(crate) type Utf8AggTable = AggHashTable<Utf8KeyStore>;
+pub type Utf8AggTable = AggHashTable<Utf8KeyStore>;
 
 impl Utf8AggTable {
-    #[cfg(test)]
-    pub(in super::super) fn new(specs: Arc<Vec<AggSpec>>, init_cap: usize) -> Self {
+    #[cfg(feature = "test-utils")]
+    pub fn new(specs: Arc<Vec<AggSpec>>, init_cap: usize) -> Self {
         Self::with_config(&(), specs, init_cap)
     }
 
     /// Resolve a dense batch against a small established set of inline keys. A
     /// collision, new key, or external value falls back to the ordinary hash table.
-    pub(in super::super) fn try_inline_groups(
-        &self,
-        input: &[StringView],
-        groups: &mut Vec<u32>,
-    ) -> bool {
+    pub fn try_inline_groups(&self, input: &[StringView], groups: &mut Vec<u32>) -> bool {
         const SLOTS: usize = 64;
         if self.num_groups == 0 || self.num_groups > SLOTS / 2 || input.len() < SLOTS {
             return false;
@@ -496,9 +492,9 @@ impl Utf8AggTable {
         true
     }
 
-    #[cfg(test)]
+    #[cfg(feature = "test-utils")]
     #[inline]
-    pub(in super::super) fn find_or_insert_view(
+    pub fn find_or_insert_view(
         &mut self,
         input: StringView,
         input_buffers: &[StringBuffer],
@@ -530,7 +526,7 @@ impl Utf8AggTable {
     }
 
     #[inline]
-    pub(in super::super) fn find_or_insert_null(&mut self) -> u32 {
+    pub fn find_or_insert_null(&mut self) -> u32 {
         self.keys
             .find_or_insert_null(&mut self.num_groups, &mut self.hashes, &mut self.accs)
     }
@@ -609,13 +605,13 @@ impl Utf8AggTable {
 
 // ---- RowKeyStore (multi-column + packed fixed-width fast path) -------------
 
-pub(crate) struct RowKeyStore {
+pub struct RowKeyStore {
     pub(in super::super) dictionaries: [Weak<FlatVector>; 2],
     pub(in super::super) pair_groups: Vec<u32>,
-    pub(in crate::operators) key_cols: Vec<StoredKeyCol>,
+    pub key_cols: Vec<StoredKeyCol>,
     pub(in super::super) key_types: Vec<DataType>,
-    pub(in crate::operators) compare_order: Vec<usize>,
-    pub(in crate::operators) packed: Option<packed::Packed>,
+    pub compare_order: Vec<usize>,
+    pub packed: Option<packed::Packed>,
     pub(in crate::operators) batch_scratch: Option<packed::Packed>,
 }
 
@@ -654,11 +650,7 @@ impl RowKeyStore {
             .collect()
     }
 
-    pub(in crate::operators) fn prepare_batch_readers(
-        &mut self,
-        readers: &[KeyColReader<'_>],
-        headroom: usize,
-    ) {
+    pub fn prepare_batch_readers(&mut self, readers: &[KeyColReader<'_>], headroom: usize) {
         for (col, reader) in self.key_cols.iter_mut().zip(readers) {
             if let (StoredKeyCol::Bytes { arena, .. }, KeyColReader::Utf8 { buffers, .. }) =
                 (col, reader)
@@ -669,7 +661,7 @@ impl RowKeyStore {
     }
 }
 
-pub(crate) struct RowMergeCtx {
+pub struct RowMergeCtx {
     bases: Vec<u32>,
     prev_lens: Vec<usize>,
     packed: bool,
@@ -853,15 +845,11 @@ impl GroupKeyStore for RowKeyStore {
     }
 }
 
-pub(crate) type GenericAggTable = AggHashTable<RowKeyStore>;
+pub type GenericAggTable = AggHashTable<RowKeyStore>;
 
 impl GenericAggTable {
-    #[cfg(test)]
-    pub(in super::super) fn new(
-        key_types: Vec<DataType>,
-        specs: Arc<Vec<AggSpec>>,
-        init_cap: usize,
-    ) -> Self {
+    #[cfg(feature = "test-utils")]
+    pub fn new(key_types: Vec<DataType>, specs: Arc<Vec<AggSpec>>, init_cap: usize) -> Self {
         Self::with_config(&key_types, specs, init_cap)
     }
 
@@ -908,7 +896,7 @@ impl GenericAggTable {
     /// Charge the entire replacement while the old array is still live.
     /// Leave the net growth in the retained driver charge until state reconciliation.
     /// A denied reservation leaves the ordinary insertion policy in effect.
-    pub(in super::super) fn reserve_probe_slots(
+    pub fn reserve_probe_slots(
         &mut self,
         retained: Option<&mut crate::memory_pool::MemoryReservation>,
     ) {
@@ -930,7 +918,7 @@ impl GenericAggTable {
     }
 
     #[inline(always)]
-    pub(in super::super) fn find_or_insert_row(
+    pub fn find_or_insert_row(
         &mut self,
         readers: &[KeyColReader<'_>],
         row: usize,

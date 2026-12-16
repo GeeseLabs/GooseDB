@@ -29,14 +29,14 @@ use super::*;
 
 pub(super) type NodeId = usize;
 pub(super) type Block = Arc<DagBlock>;
-pub(super) type Binary = &'static BinaryOpEntry;
-pub(super) type Unary = &'static UnaryOpEntry;
-pub(super) type Scalar = &'static ScalarFuncEntry;
+pub type Binary = &'static BinaryOpEntry;
+pub type Unary = &'static UnaryOpEntry;
+pub type Scalar = &'static ScalarFuncEntry;
 
 // Scalar equality normalizes zeros, decimal scales and equivalent variant encodings.
 // Keep physical identities separate from keys used for SQL membership.
 #[derive(PartialEq, Eq, Hash)]
-enum ExactScalarKey {
+pub enum ExactScalarKey {
     F32(u32),
     F64(u64),
     Variant(Vec<u8>),
@@ -79,7 +79,7 @@ enum Kind {
     Pattern(ScalarFunc, bool, Arc<[ExactScalarKey]>),
 }
 
-pub(super) struct Adjustment {
+pub struct Adjustment {
     pub slot: usize,
     pub literal: ScalarValue,
     pub inner: Binary,
@@ -89,7 +89,7 @@ pub(super) struct Adjustment {
     pub factor_first: bool,
 }
 
-pub(super) enum Op {
+pub enum Op {
     Column(usize),
     Literal(ScalarValue),
     Unary(Unary),
@@ -123,7 +123,7 @@ pub(super) enum Op {
 }
 
 #[derive(Clone)]
-pub(super) struct DagNode {
+pub struct DagNode {
     pub op: Arc<Op>,
     pub inputs: Vec<NodeId>,
     pub output_type: DataType,
@@ -133,7 +133,7 @@ pub(super) struct DagNode {
     pub node_count: usize,
 }
 
-pub(super) struct DagBlock {
+pub struct DagBlock {
     pub nodes: Vec<DagNode>,
     pub outputs: Vec<NodeId>,
     pub used_slots: Vec<usize>,
@@ -152,7 +152,7 @@ impl fmt::Debug for DagBlock {
 #[derive(Clone, Copy)]
 pub(super) struct CompileOptions {
     pub trust_decimal_precision: bool,
-    #[cfg(test)]
+    #[cfg(feature = "test-utils")]
     pub specialize: bool,
 }
 
@@ -160,7 +160,7 @@ impl Default for CompileOptions {
     fn default() -> Self {
         Self {
             trust_decimal_precision: true,
-            #[cfg(test)]
+            #[cfg(feature = "test-utils")]
             specialize: true,
         }
     }
@@ -170,12 +170,12 @@ impl CompileOptions {
     pub(super) fn untrusted_decimals() -> Self {
         Self {
             trust_decimal_precision: false,
-            #[cfg(test)]
+            #[cfg(feature = "test-utils")]
             specialize: true,
         }
     }
 
-    #[cfg(test)]
+    #[cfg(feature = "test-utils")]
     pub(super) fn unspecialized() -> Self {
         Self {
             trust_decimal_precision: false,
@@ -184,11 +184,11 @@ impl CompileOptions {
     }
 
     fn allow_specializations(self) -> bool {
-        #[cfg(test)]
+        #[cfg(feature = "test-utils")]
         {
             self.specialize
         }
-        #[cfg(not(test))]
+        #[cfg(not(feature = "test-utils"))]
         {
             true
         }
@@ -210,7 +210,7 @@ impl DagBlock {
     }
 
     #[stacksafe::stacksafe]
-    pub(super) fn approx_memory_bytes(&self, seen: &mut goose_ir::hash::TableSet<usize>) -> usize {
+    pub fn approx_memory_bytes(&self, seen: &mut goose_ir::hash::TableSet<usize>) -> usize {
         let mut bytes = self.schedule_bytes();
         for node in &self.nodes {
             if !seen.insert(Arc::as_ptr(&node.op) as usize) {
@@ -452,13 +452,13 @@ struct Builder<'a, 'b> {
     patterns: &'b mut TableMap<Kind, Option<Arc<Op>>>,
 }
 
-fn binary(op: BinaryOp) -> Binary {
+pub fn binary(op: BinaryOp) -> Binary {
     FuncRegistry::get()
         .binary(op)
         .expect("checked binary operator")
 }
 
-fn literal(e: &Expr) -> Option<&ScalarValue> {
+pub fn literal(e: &Expr) -> Option<&ScalarValue> {
     if let Expr::Literal(v) = e {
         Some(v)
     } else {
@@ -466,7 +466,7 @@ fn literal(e: &Expr) -> Option<&ScalarValue> {
     }
 }
 
-fn text(e: &Expr) -> Option<&str> {
+pub fn text(e: &Expr) -> Option<&str> {
     if let ScalarValue::Utf8(v) = literal(e)? {
         Some(v)
     } else {
@@ -474,13 +474,13 @@ fn text(e: &Expr) -> Option<&str> {
     }
 }
 
-fn literals(list: &[Expr]) -> Option<Vec<ExactScalarKey>> {
+pub fn literals(list: &[Expr]) -> Option<Vec<ExactScalarKey>> {
     list.iter()
         .map(|e| literal(e).map(ExactScalarKey::from))
         .collect()
 }
 
-fn pattern(func: ScalarFunc, args: &[Expr], lower: bool) -> Option<Op> {
+pub fn pattern(func: ScalarFunc, args: &[Expr], lower: bool) -> Option<Op> {
     let pattern = text(args.first()?)?;
     let tail = &args[1..];
     fn flags(args: &[Expr]) -> Option<&str> {
@@ -541,7 +541,7 @@ impl Builder<'_, '_> {
             && (self.options.trust_decimal_precision || !prepare::expr_may_compute_decimal(expr))
     }
 
-    fn insert(
+    pub fn insert(
         &mut self,
         expr: &Expr,
         inputs: Vec<NodeId>,

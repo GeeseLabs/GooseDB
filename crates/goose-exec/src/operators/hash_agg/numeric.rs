@@ -12,10 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[cfg(test)]
-mod tests;
-mod variance;
-mod wide_decimal;
+pub mod variance;
+pub(crate) mod wide_decimal;
 
 use std::ops::Range;
 
@@ -30,10 +28,10 @@ use goose_vector::Vector;
 
 use self::variance::add_centered_i64;
 use self::variance::add_centered_narrow;
-pub(super) use self::variance::add_variance;
+pub use self::variance::add_variance;
 use self::variance::merge_centered_i64;
-pub(super) use self::variance::merge_variance;
-pub(super) use self::variance::nonnegative_variance;
+pub use self::variance::merge_variance;
+pub use self::variance::nonnegative_variance;
 pub(super) use self::variance::weighted_product;
 pub(super) use self::wide_decimal::DecimalGroupCounts;
 pub(super) use self::wide_decimal::SMALL_DECIMAL_GROUPS;
@@ -50,7 +48,7 @@ use super::DecimalAverage;
 use super::HashAggMode;
 use crate::error::ExecError;
 
-pub(super) enum NumericAcc {
+pub enum NumericAcc {
     DecimalSum {
         sums: Vec<i128>,
         flags: Vec<u8>,
@@ -239,7 +237,7 @@ fn update_decimal_limbs<T: Copy>(
 }
 
 impl NumericAcc {
-    pub(super) fn approx_memory_bytes(&self) -> usize {
+    pub fn approx_memory_bytes(&self) -> usize {
         let mut bytes = 0usize;
         for_each_vec_field!(self, |v| bytes = bytes.saturating_add(vec_bytes(v)));
         bytes
@@ -247,7 +245,7 @@ impl NumericAcc {
 }
 
 impl NumericAcc {
-    pub(super) fn new(spec: &AggSpec) -> Option<Self> {
+    pub fn new(spec: &AggSpec) -> Option<Self> {
         Some(match (&spec.func, &spec.input_type) {
             (AggFunc::Sum, DataType::Decimal(..)) if !spec.wide_decimal_sum => Self::DecimalSum {
                 sums: vec![],
@@ -285,7 +283,7 @@ impl NumericAcc {
         })
     }
 
-    pub(super) fn push(&mut self) {
+    pub fn push(&mut self) {
         for_each_vec_field!(self, |v| v.push(Default::default()));
     }
 
@@ -293,7 +291,7 @@ impl NumericAcc {
         for_each_vec_field!(self, |v| v.reserve(extra));
     }
 
-    pub(super) fn merge(&mut self, d: usize, other: &Self, s: usize) {
+    pub fn merge(&mut self, d: usize, other: &Self, s: usize) {
         match (self, other) {
             (Self::DecimalSum { sums, flags }, Self::DecimalSum { sums: b, flags: bv }) => {
                 if bv[s] != 0 {
@@ -367,7 +365,7 @@ impl NumericAcc {
         }
     }
 
-    pub(super) fn add_scalar(&mut self, gid: usize, value: &ScalarValue) {
+    pub fn add_scalar(&mut self, gid: usize, value: &ScalarValue) {
         match self {
             Self::DecimalSum { sums, flags } => {
                 if let Some(v) = decimal_scalar_coeff(value) {
@@ -416,7 +414,7 @@ impl NumericAcc {
     }
 
     /// Fold an unfiltered input into registers, updating the single group once per batch.
-    pub(super) fn update_dense_decimal(&mut self, flat: &FlatVector, len: usize) -> bool {
+    pub fn update_dense_decimal(&mut self, flat: &FlatVector, len: usize) -> bool {
         if let Self::IntAvg { sums, counts } = self {
             if flat.nulls().is_some() {
                 return false;
@@ -569,7 +567,7 @@ impl NumericAcc {
     /// A narrow SUM and a wide AVG of the same selected values can share a single
     /// grouped pass. The change in SUM is exactly the contribution to AVG unless
     /// a prefix wraps. In that case both original accumulators are still untouched.
-    pub(super) fn update_decimal_pair(
+    pub fn update_decimal_pair(
         &mut self,
         avg: &mut Self,
         flat: &FlatVector,
@@ -620,7 +618,7 @@ impl NumericAcc {
         Some(seen)
     }
 
-    pub(super) fn update(&mut self, flat: &FlatVector, rows: impl Iterator<Item = (usize, usize)>) {
+    pub fn update(&mut self, flat: &FlatVector, rows: impl Iterator<Item = (usize, usize)>) {
         let (input_rows, max_rows) = rows.size_hint();
         match flat.nulls() {
             Some(valid) => self.update_valid(
@@ -760,7 +758,7 @@ impl NumericAcc {
         }
     }
 
-    pub(super) fn merge_partials(
+    pub fn merge_partials(
         &mut self,
         cols: &[Vector],
         rows: impl Iterator<Item = (usize, usize)>,
@@ -1059,7 +1057,7 @@ impl NumericAcc {
         }
     }
 
-    pub(super) fn emit(
+    pub fn emit(
         &self,
         range: Range<usize>,
         spec: &AggSpec,

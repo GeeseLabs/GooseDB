@@ -69,7 +69,7 @@ struct QuantumUnits {
 }
 
 impl SimQuantum {
-    fn new(runtime: &Arc<SimRuntime>) -> Self {
+    pub fn new(runtime: &Arc<SimRuntime>) -> Self {
         Self(Arc::new(QuantumUnits {
             used: AtomicU32::new(0),
             limit: runtime.quantum_units().max(1),
@@ -96,7 +96,7 @@ fn abort(failure: SimFailure) -> ! {
     std::panic::panic_any(failure)
 }
 
-fn record(runtime: &SimRuntime, event: SimEvent) {
+pub fn record(runtime: &SimRuntime, event: SimEvent) {
     if let Err(failure) = runtime.record(event) {
         abort(*failure);
     }
@@ -120,7 +120,7 @@ fn deadline_at(runtime: &SimRuntime) -> Option<u64> {
         .map(|ns| runtime.now_ns().saturating_add(ns))
 }
 
-enum Phase {
+pub enum Phase {
     Ready,
     Sleeping(u64),
     Blocked {
@@ -188,7 +188,7 @@ impl Drop for ActiveTenant<'_> {
     }
 }
 
-pub(super) fn scope_quanta<S, Init, Step>(
+pub fn scope_quanta<S, Init, Step>(
     pool: &MorselThreadPool,
     runtime: &Arc<SimRuntime>,
     num_drivers: usize,
@@ -366,7 +366,7 @@ pub(super) fn scope_quanta<S, Init, Step>(
 /// Completes a blocking wait without parking the only thread: deliver due events,
 /// then jump virtual time to the earliest of the wait's timeout, the query deadline,
 /// and the next event.
-pub(super) fn wait_local(runtime: &SimRuntime, block: &DriverBlock) {
+pub fn wait_local(runtime: &SimRuntime, block: &DriverBlock) {
     let changed = || block.ticket().is_some_and(DriverTicket::changed);
     if changed() {
         return;
@@ -385,6 +385,3 @@ pub(super) fn wait_local(runtime: &SimRuntime, block: &DriverBlock) {
     runtime.advance_to(runtime.next_event_ns().map_or(until, |at| at.min(until)));
     run_due_events(runtime);
 }
-
-#[cfg(test)]
-mod tests;

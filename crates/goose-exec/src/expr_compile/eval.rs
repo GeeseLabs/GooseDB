@@ -32,14 +32,14 @@ use super::dag::DagNode;
 use super::dag::Op;
 use super::*;
 
-type Value = Vector;
+pub type Value = Vector;
 type Mask<'a> = Option<&'a SelectivityVector>;
 
 #[derive(Clone, Copy)]
-pub(super) struct Frame<'a> {
-    pub(super) batch: &'a RowVector,
-    pub(super) slots: Option<&'a [usize]>,
-    pub(super) preserve_dictionaries: bool,
+pub struct Frame<'a> {
+    pub batch: &'a RowVector,
+    pub slots: Option<&'a [usize]>,
+    pub preserve_dictionaries: bool,
 }
 
 impl<'a> Frame<'a> {
@@ -177,11 +177,11 @@ pub(crate) fn widen_column(input: &Value, ty: &DataType) -> exn::Result<Value, E
     })
 }
 
-pub(super) fn bitmap_bytes(len: usize) -> usize {
+pub fn bitmap_bytes(len: usize) -> usize {
     len.div_ceil(64) * size_of::<u64>()
 }
 
-pub(super) fn selection_alloc(sel: &SelectivityVector) -> Option<(usize, usize)> {
+pub fn selection_alloc(sel: &SelectivityVector) -> Option<(usize, usize)> {
     let mut info = None;
     sel.visit_allocations(|ptr, n| {
         if info.is_none() {
@@ -191,7 +191,7 @@ pub(super) fn selection_alloc(sel: &SelectivityVector) -> Option<(usize, usize)>
     info
 }
 
-fn binary(
+pub fn binary(
     entry: &BinaryOpEntry,
     l: &Vector,
     r: &Vector,
@@ -208,7 +208,7 @@ fn logical_decode_bytes(v: &Vector, bits: usize) -> usize {
     }
 }
 
-fn scalar(
+pub fn scalar(
     entry: &ScalarFuncEntry,
     args: &[Value],
     active: Mask<'_>,
@@ -314,7 +314,7 @@ struct SlotCharge {
     scratch: EvalScratchGuard,
 }
 
-struct LiveAllocations {
+pub struct LiveAllocations {
     external: HashSet<usize>,
     // Allocation id -> (number of live slots, share of the original charge).
     live: HashMap<usize, (usize, usize)>,
@@ -331,7 +331,7 @@ impl LiveAllocations {
         buckets * (size_of::<T>() + 1) + 16
     }
 
-    fn new(
+    pub fn new(
         frame: Frame<'_>,
         used_slots: &[usize],
         active: Mask<'_>,
@@ -478,7 +478,7 @@ impl Slot {
 }
 
 impl DagBlock {
-    pub(super) fn eval(
+    pub fn eval(
         &self,
         batch: &RowVector,
         active: Mask<'_>,
@@ -525,11 +525,7 @@ impl DagBlock {
             .expect("single expression block"))
     }
 
-    pub(super) fn value(
-        &self,
-        frame: Frame<'_>,
-        active: Mask<'_>,
-    ) -> exn::Result<Value, ExecError> {
+    pub fn value(&self, frame: Frame<'_>, active: Mask<'_>) -> exn::Result<Value, ExecError> {
         Ok(self
             .run(frame, active)?
             .pop()
@@ -966,7 +962,7 @@ impl DagNode {
             .saturating_add(decoded_operands)
     }
 
-    fn eval(
+    pub fn eval(
         &self,
         frame: Frame<'_>,
         active: Mask<'_>,
@@ -1318,7 +1314,7 @@ fn simple_case(
     Ok(Vector::Flat(result.with_validity(validity)))
 }
 
-fn case(
+pub fn case(
     frame: Frame<'_>,
     target: &DataType,
     operand: Option<&Block>,

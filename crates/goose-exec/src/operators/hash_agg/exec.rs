@@ -88,10 +88,7 @@ fn agg_entry_bytes(spec: &AggSpec) -> usize {
     }
 }
 
-pub(in crate::operators) fn est_agg_entry_bytes(
-    key_types: &[DataType],
-    agg_specs: &[AggSpec],
-) -> usize {
+pub fn est_agg_entry_bytes(key_types: &[DataType], agg_specs: &[AggSpec]) -> usize {
     // 16 bytes base accounts for open-addressing slot (~6 B at 0.7 load) + stored 8 B hash.
     let keys: usize = key_types.iter().map(key_entry_bytes).sum();
     let accs: usize = agg_specs.iter().map(agg_entry_bytes).sum();
@@ -145,7 +142,7 @@ pub(in crate::operators) fn est_table_logical_entry_bytes(
     }
 }
 
-pub(super) fn compute_local_spill_threshold(entry_bytes: usize) -> usize {
+pub fn compute_local_spill_threshold(entry_bytes: usize) -> usize {
     (TARGET_LOCAL_L2_BYTES / entry_bytes.max(16)).clamp(1_024, 16_384)
 }
 
@@ -169,7 +166,7 @@ fn est_radix_stage_row_bytes(key_types: &[DataType], arg_types: &[Option<DataTyp
 /// Default per-driver input rows observed in `Partitioned` before evaluating the
 /// one-shot radix transition gate. Overridable via `GOOSE_HASH_AGG_RADIX_MIN_ROWS`
 /// for threshold sweeps.
-pub(super) const DEFAULT_MIN_RADIX_DECISION_ROWS: usize = 16_384;
+pub const DEFAULT_MIN_RADIX_DECISION_ROWS: usize = 16_384;
 
 /// Default minimum observed uniqueness (`groups / rows_seen`) required to switch
 /// from `Partitioned` into lock-free `Radix` staging. Overridable via
@@ -224,8 +221,8 @@ fn resolve_radix_decision_thresholds() -> (usize, f64, f64) {
 /// - `Partitioned` inserts `u` partial groups per input row into per-driver tables (`u *
 ///   (entry_bytes + 64)` including cache-line probe misses) and merges the `(D - 1) / D` peer
 ///   copies in Phase 2 (`((D - 1) / D) * u * (2 * entry_bytes + 64)`).
-#[cfg(test)]
-pub(super) fn should_use_radix_scatter(
+#[cfg(feature = "test-utils")]
+pub fn should_use_radix_scatter(
     groups: usize,
     rows_seen: usize,
     stage_row_bytes: usize,
@@ -311,12 +308,12 @@ pub struct HashAggExec {
     radix_finalize_stats: Arc<shared::RadixFinalizeStats>,
     radix_arg_types: Vec<Option<DataType>>,
     local_spill_threshold: usize,
-    pub(super) est_entry_bytes: usize,
+    pub est_entry_bytes: usize,
     pub group_exprs: Vec<Expr>,
-    compiled_groups: OnceLock<Option<CompiledProgram>>,
+    pub compiled_groups: OnceLock<Option<CompiledProgram>>,
     pub(crate) positional_groups: bool,
     pub agg_specs: Arc<Vec<AggSpec>>,
-    prepared_args: Option<filtered::PreparedArguments>,
+    pub prepared_args: Option<filtered::PreparedArguments>,
     pub mode: HashAggMode,
     pub output_schema: Arc<Schema>,
     pub num_partitions: usize,
@@ -325,7 +322,7 @@ pub struct HashAggExec {
 }
 
 /// Admission denial leaves all accumulator values intact; callers may spill and replay this batch.
-pub(crate) enum Ingest {
+pub enum Ingest {
     Applied,
     Denied(exn::Exn<ExecError>),
 }
@@ -339,7 +336,7 @@ impl Ingest {
 }
 
 impl HashAggExec {
-    pub(crate) fn rewrite_inputs(&mut self, mut rewrite: impl FnMut(&mut Expr)) {
+    pub fn rewrite_inputs(&mut self, mut rewrite: impl FnMut(&mut Expr)) {
         self.group_exprs.iter_mut().for_each(&mut rewrite);
         for spec in Arc::make_mut(&mut self.agg_specs) {
             spec.arg_expr
@@ -373,10 +370,7 @@ impl HashAggExec {
         };
     }
 
-    pub(super) fn eval_group_exprs(
-        &self,
-        batch: &RowVector,
-    ) -> exn::Result<Vec<Vector>, ExecError> {
+    pub fn eval_group_exprs(&self, batch: &RowVector) -> exn::Result<Vec<Vector>, ExecError> {
         if self.group_exprs.is_empty() {
             return Ok(Vec::new());
         }
@@ -395,10 +389,7 @@ impl HashAggExec {
             .collect()
     }
 
-    pub(crate) fn with_memory_pool(
-        mut self,
-        pool: Option<&Arc<crate::memory_pool::MemoryPool>>,
-    ) -> Self {
+    pub fn with_memory_pool(mut self, pool: Option<&Arc<crate::memory_pool::MemoryPool>>) -> Self {
         self.memory_pool = pool.filter(|p| p.is_bounded()).cloned();
         self
     }
@@ -430,7 +421,7 @@ impl HashAggExec {
 
     /// Complete empty grouping sets after all morsels have been merged. Route
     /// potential defaults with the same vector hashing code as real group keys.
-    pub(crate) fn append_missing_groups(
+    pub fn append_missing_groups(
         &self,
         batches: BatchStream,
         out: &mut SpillableBatchBuffer,
@@ -772,7 +763,7 @@ impl HashAggExec {
 
     /// Enables lock-free two-phase radix-partitioned aggregation (256 partitions) for
     /// multi-driver in-memory runs whose arguments are ordinary (non-conditional, non-distinct).
-    pub(crate) fn enable_shared_partitions(
+    pub fn enable_shared_partitions(
         &mut self,
         input_schema: &Schema,
         num_drivers: usize,
@@ -861,14 +852,14 @@ impl HashAggExec {
             .is_none_or(|limit| total_bytes <= limit / 4)
     }
 
-    #[cfg(test)]
-    pub(crate) fn uses_radix(&self) -> bool {
+    #[cfg(feature = "test-utils")]
+    pub fn uses_radix(&self) -> bool {
         self.use_radix
     }
 
     /// A materialized rollup level knows how many active rows it will ingest before
     /// its drivers choose their first bucket. Keep small levels in local tables.
-    pub(super) fn size_rollup_partitions(&mut self, rows: usize, workers: usize) {
+    pub fn size_rollup_partitions(&mut self, rows: usize, workers: usize) {
         if !self.use_radix {
             return;
         }
@@ -978,7 +969,7 @@ impl HashAggExec {
     }
 
     /// Schema of intermediate partial-state batches spilled to disk and re-ingested in Phase 2.
-    pub(crate) fn partial_state_schema(&self) -> Arc<Schema> {
+    pub fn partial_state_schema(&self) -> Arc<Schema> {
         let mut fields = Vec::with_capacity(self.key_types.len() + self.agg_specs.len() * 3);
         for (i, dt) in self.key_types.iter().enumerate() {
             fields.push(Field::new(format!("__g{i}"), dt.clone(), true));
@@ -989,8 +980,8 @@ impl HashAggExec {
         Arc::new(Schema::new(fields))
     }
 
-    #[cfg(test)]
-    pub(crate) fn ingest_batch(
+    #[cfg(feature = "test-utils")]
+    pub fn ingest_batch(
         &self,
         state: &mut DriverAggState,
         batch: &RowVector,
@@ -998,8 +989,8 @@ impl HashAggExec {
         self.ingest_driver_batch(state, batch, None)
     }
 
-    #[cfg(any(test, feature = "bench-internals"))]
-    pub(crate) fn ingest_driver_batch(
+    #[cfg(any(feature = "test-utils", feature = "bench-internals"))]
+    pub fn ingest_driver_batch(
         &self,
         state: &mut DriverAggState,
         batch: &RowVector,
@@ -1017,7 +1008,7 @@ impl HashAggExec {
 
     /// Ingests a spilled partial-state batch during Phase 2 without double-counting input metrics
     /// or promoting the single-partition hash table.
-    pub(crate) fn ingest_partial_batch(
+    pub fn ingest_partial_batch(
         &self,
         state: &mut DriverAggState,
         batch: &RowVector,
@@ -1393,7 +1384,7 @@ impl HashAggExec {
     }
 
     #[inline]
-    pub(super) fn initial_partition_count(&self) -> usize {
+    pub fn initial_partition_count(&self) -> usize {
         // DISTINCT and holistic aggregates hold per-group heap state (e.g., distinct sets):
         // keep full fanout on promotion to avoid moving sets during repartitioning or shrinking
         // Phase-2 merge parallelism.
@@ -1456,7 +1447,7 @@ impl HashAggExec {
             && (groups as f64) / (rows_seen as f64) >= self.radix_fast_unique_ratio
     }
 
-    pub(crate) fn radix_finalize_note(&self) -> Option<String> {
+    pub fn radix_finalize_note(&self) -> Option<String> {
         self.radix_finalize_stats.note()
     }
 
@@ -1645,7 +1636,7 @@ impl HashAggExec {
         self.maybe_expand_partitions(state);
     }
 
-    pub(super) fn ingest_batch_impl(
+    pub fn ingest_batch_impl(
         &self,
         state: &mut DriverAggState,
         batch: &RowVector,
@@ -1665,7 +1656,7 @@ impl HashAggExec {
         .complete()
     }
 
-    pub(crate) fn try_ingest_batch(
+    pub fn try_ingest_batch(
         &self,
         state: &mut DriverAggState,
         batch: &RowVector,
@@ -2023,7 +2014,7 @@ impl HashAggExec {
         )
     }
 
-    pub(super) fn finish_groups(
+    pub fn finish_groups(
         &self,
         driver_states: Vec<DriverAggState>,
         num_drivers: usize,
@@ -2087,55 +2078,5 @@ impl HashAggExec {
         };
 
         Ok(out_batches)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use goose_ir::col;
-    use goose_ir::sum;
-
-    use super::*;
-    use crate::operators::tests::scalar_batch;
-
-    #[test]
-    fn rewritten_groups_and_arguments_use_new_slots() {
-        let field = |name| Field::new(name, DataType::Int64, false);
-        let schema = Schema::new(vec![field("a"), field("b")]);
-        let mut agg = HashAggExec::new(
-            vec![col("a")],
-            &[sum(goose_ir::cast(col("a"), DataType::Int64))],
-            &schema,
-            HashAggMode::Single,
-            Arc::new(schema.clone()),
-            1,
-            OperatorMetrics::new_arc(),
-        )
-        .unwrap();
-        assert!(agg.compiled_groups.get().unwrap().is_some());
-        assert!(agg.prepared_args.is_some());
-        agg.rewrite_inputs(|expr| *expr = col("c"));
-        assert!(agg.compiled_groups.get().is_none());
-        assert!(agg.prepared_args.is_none());
-        let batch = scalar_batch(
-            Arc::new(Schema::new(vec![field("a"), field("c")])),
-            &[&[1i64.into()], &[2i64.into()]],
-        );
-        let keys = agg.eval_group_exprs(&batch).unwrap();
-        assert_eq!(
-            keys[0].storage_identity(),
-            batch.column(1).storage_identity()
-        );
-        assert!(agg.compiled_groups.get().unwrap().is_some());
-        let args = filtered::arguments_for_execution(
-            &agg.agg_specs,
-            &batch,
-            agg.prepared_args.as_ref(),
-            true,
-        )
-        .unwrap();
-        assert!(
-            matches!(&args[0], filtered::Argument::Ordinary(Some(v)) if v.storage_identity() == batch.column(1).storage_identity())
-        );
     }
 }

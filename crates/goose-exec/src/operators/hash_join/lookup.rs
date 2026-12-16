@@ -25,11 +25,6 @@ use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use parking_lot::Mutex;
 
-mod pack;
-#[cfg(test)]
-mod tests;
-
-use self::pack::*;
 use super::EMPTY_BUCKET;
 use super::PARALLEL_INIT_MIN_ELEMS;
 use super::alloc_empty_buckets;
@@ -38,13 +33,14 @@ use super::filter::IntKeySource;
 use super::filter::fill_exact_bitset_chunks;
 use super::hash_bucket_count;
 use super::hash_u64;
+use super::lookup_pack::*;
 use crate::error::ExecError;
 use crate::pool::MorselThreadPool;
 
 /// Default upper cap on direct-mapped integer bucket table bytes when query memory is unbounded.
-pub(crate) const DEFAULT_MAX_DIRECT_BYTES: usize = 256 * 1024 * 1024;
+pub const DEFAULT_MAX_DIRECT_BYTES: usize = 256 * 1024 * 1024;
 
-enum Storage {
+pub enum Storage {
     All,
     Empty,
     Direct {
@@ -70,7 +66,7 @@ enum Storage {
 }
 
 impl Storage {
-    fn bucket(&self, row: usize, slots: usize) -> usize {
+    pub fn bucket(&self, row: usize, slots: usize) -> usize {
         match self {
             Self::DomainU64 { values, .. } => hash_u64(values[row]) as usize & (slots - 1),
             Self::DomainU128 { values, .. } => hash_wide(values[row]) as usize & (slots - 1),
@@ -82,31 +78,31 @@ impl Storage {
     }
 }
 
-pub(crate) struct Lookup {
+pub struct Lookup {
     pub keys: Vec<FlatVector>,
     key_types: Vec<DataType>,
     null_equals_null: Vec<bool>,
-    storage: Storage,
+    pub storage: Storage,
     buckets: Vec<u32>,
-    next: Vec<u32>,
+    pub next: Vec<u32>,
     rows: usize,
     matchable_rows: usize,
     unique_single_int: OnceLock<bool>,
 }
 
 #[derive(Default)]
-pub(crate) struct KeyScratch {
+pub struct KeyScratch {
     narrow: Vec<u64>,
     wide: Vec<u128>,
 }
 
 impl KeyScratch {
-    pub(crate) fn buffers(&mut self) -> (&mut Vec<u64>, &mut Vec<u128>) {
+    pub fn buffers(&mut self) -> (&mut Vec<u64>, &mut Vec<u128>) {
         (&mut self.narrow, &mut self.wide)
     }
 }
 
-pub(super) fn fill_chunks<T: Copy + Default + Send>(
+pub fn fill_chunks<T: Copy + Default + Send>(
     rows: usize,
     workers: usize,
     fill: impl Fn(usize, &mut [T]) + Sync,
@@ -141,7 +137,7 @@ pub(super) fn fill_chunks<T: Copy + Default + Send>(
 
 /// A direct slot identifies the full key. Unique builds need only a row id per slot;
 /// duplicate builds additionally link matching row ids in insertion order.
-fn build_direct<T: Copy + Sync + Into<i64>>(
+pub fn build_direct<T: Copy + Sync + Into<i64>>(
     values: &[T],
     valid: Option<&Bitmap>,
     min: i64,
@@ -210,11 +206,11 @@ const MAX_SHARD_WORKERS: usize = 64;
 /// resident in a core's L2 cache while its chains are linked.
 const TARGET_SHARD_SLOTS: usize = 65_536;
 /// Bounds the per-worker counts and offsets and the partition write streams.
-const MAX_BUILD_SHARDS: usize = 512;
+pub const MAX_BUILD_SHARDS: usize = 512;
 
 /// At least one shard per worker; more for a large table so each shard's heads
 /// stay cache-resident. Both inputs to `slots / shards` remain powers of two.
-fn build_shards(slots: usize, workers: usize) -> usize {
+pub fn build_shards(slots: usize, workers: usize) -> usize {
     let desired = slots.div_ceil(TARGET_SHARD_SLOTS).next_power_of_two();
     desired
         .min(MAX_BUILD_SHARDS)
@@ -224,7 +220,7 @@ fn build_shards(slots: usize, workers: usize) -> usize {
 
 /// Partition build rows by bucket range. Each range has a single writer, including for skewed
 /// duplicate keys. Links are stored by original build row and shared with the normal probe path.
-fn build_sharded(
+pub fn build_sharded(
     storage: &Storage,
     valid: Option<&Bitmap>,
     rows: usize,
@@ -307,7 +303,7 @@ fn build_sharded(
     (buckets, next)
 }
 
-fn validity(keys: &[FlatVector], null_equals_null: &[bool]) -> Option<Bitmap> {
+pub fn validity(keys: &[FlatVector], null_equals_null: &[bool]) -> Option<Bitmap> {
     keys.iter()
         .enumerate()
         .filter_map(|(idx, key)| {
@@ -337,8 +333,8 @@ pub(crate) enum LookupUse<'a> {
 }
 
 impl Lookup {
-    #[cfg(test)]
-    pub(crate) fn build(
+    #[cfg(feature = "test-utils")]
+    pub fn build(
         keys: Vec<FlatVector>,
         rows: usize,
         drivers: usize,
@@ -346,8 +342,8 @@ impl Lookup {
         Self::build_with_budget(keys, rows, drivers, DEFAULT_MAX_DIRECT_BYTES)
     }
 
-    #[cfg(test)]
-    pub(crate) fn build_with_budget(
+    #[cfg(feature = "test-utils")]
+    pub fn build_with_budget(
         keys: Vec<FlatVector>,
         rows: usize,
         drivers: usize,
@@ -356,7 +352,7 @@ impl Lookup {
         Self::build_reserved(keys, rows, drivers, max_direct_bytes, &[], |_| Ok(()))
     }
 
-    pub(crate) fn build_reserved(
+    pub fn build_reserved(
         keys: Vec<FlatVector>,
         rows: usize,
         drivers: usize,
@@ -701,7 +697,7 @@ impl Lookup {
     /// reads `self.keys` (`Storage::Empty`, or `Direct`/`DomainU64`/`DomainU128`
     /// with compatible probe types). Callers must invoke this only after any
     /// runtime-filter construction on this table has finished.
-    pub(crate) fn release_redundant_keys(&mut self, probe_types: &[DataType]) -> bool {
+    pub fn release_redundant_keys(&mut self, probe_types: &[DataType]) -> bool {
         if self.keys.is_empty() {
             return false;
         }
@@ -767,11 +763,11 @@ impl Lookup {
         }
     }
 
-    pub(crate) fn is_empty_storage(&self) -> bool {
+    pub fn is_empty_storage(&self) -> bool {
         matches!(self.storage, Storage::Empty)
     }
 
-    pub(crate) fn int_bitset_info(&self) -> Option<(i64, u64, &[u64], DataType)> {
+    pub fn int_bitset_info(&self) -> Option<(i64, u64, &[u64], DataType)> {
         match &self.storage {
             Storage::IntBitset {
                 min,
@@ -795,7 +791,7 @@ impl Lookup {
         }
     }
 
-    pub(crate) fn unique_direct_info(&self) -> Option<(u64, &[u32], DataType)> {
+    pub fn unique_direct_info(&self) -> Option<(u64, &[u32], DataType)> {
         match self.storage {
             Storage::Direct { min, .. } if self.next.is_empty() => {
                 Some((min as u64, &self.buckets, self.key_types[0].clone()))
@@ -806,7 +802,7 @@ impl Lookup {
 
     /// O(1) structural check for single-integer lookup layouts whose key uniqueness can
     /// be verified on demand via [`Self::unique_integer_type`].
-    pub(crate) fn single_integer_type(&self) -> Option<DataType> {
+    pub fn single_integer_type(&self) -> Option<DataType> {
         match &self.storage {
             Storage::Direct { .. }
             | Storage::DomainU64 {
@@ -817,14 +813,14 @@ impl Lookup {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn unique_single_int_checked(&self) -> bool {
+    #[cfg(feature = "test-utils")]
+    pub fn unique_single_int_checked(&self) -> bool {
         self.unique_single_int.get().is_some()
     }
 
     /// Prove uniqueness of matching integer keys. Hash collisions do not imply
     /// duplicate keys; abandon this optional proof if comparisons exceed O(rows).
-    pub(crate) fn unique_integer_type(&self) -> Option<DataType> {
+    pub fn unique_integer_type(&self) -> Option<DataType> {
         let dt = self.single_integer_type()?;
         if matches!(self.storage, Storage::Direct { .. }) {
             return self.next.is_empty().then_some(dt);
@@ -888,7 +884,7 @@ impl Lookup {
         unique.then_some(dt)
     }
 
-    pub(crate) fn hashed_u64_info(&self) -> Option<(&[u64], &[u32], &[u32])> {
+    pub fn hashed_u64_info(&self) -> Option<(&[u64], &[u32], &[u32])> {
         match &self.storage {
             Storage::DomainU64 { values, .. } => Some((
                 values.as_slice(),
@@ -899,13 +895,13 @@ impl Lookup {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_direct_int(&self) -> bool {
+    #[cfg(feature = "test-utils")]
+    pub fn is_direct_int(&self) -> bool {
         matches!(self.storage, Storage::Direct { .. })
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_unique_direct(&self) -> bool {
+    #[cfg(feature = "test-utils")]
+    pub fn is_unique_direct(&self) -> bool {
         self.unique_direct_info().is_some()
     }
 
@@ -913,7 +909,7 @@ impl Lookup {
         self.key_types.len() == 1 && matches!(self.storage, Storage::Empty)
     }
 
-    pub(crate) fn approx_memory_bytes(&self) -> usize {
+    pub fn approx_memory_bytes(&self) -> usize {
         let mut seen = goose_ir::hash::TableSet::default();
         let mut keys_bytes = self.null_equals_null.capacity();
         let mut visit = |id: usize, bytes: usize| {
@@ -951,14 +947,14 @@ impl Lookup {
             .saturating_add(next_bytes)
     }
 
-    pub(crate) fn direct_domain(&self) -> Option<(i64, i64, usize)> {
+    pub fn direct_domain(&self) -> Option<(i64, i64, usize)> {
         match self.storage {
             Storage::Direct { min, max, distinct } => Some((min, max, distinct)),
             _ => None,
         }
     }
 
-    pub(crate) fn probe<'a>(
+    pub fn probe<'a>(
         &'a self,
         keys: &'a [FlatVector],
         rows: usize,
@@ -1011,7 +1007,7 @@ impl Lookup {
     }
 }
 
-pub(crate) struct Probe<'a> {
+pub struct Probe<'a> {
     index: &'a Lookup,
     keys: &'a [FlatVector],
     narrow: &'a [u64],
@@ -1021,7 +1017,7 @@ pub(crate) struct Probe<'a> {
 }
 
 impl Probe<'_> {
-    pub(crate) fn hashed_u64_slices(&self) -> Option<(&[u64], Option<&Bitmap>)> {
+    pub fn hashed_u64_slices(&self) -> Option<(&[u64], Option<&Bitmap>)> {
         if self.compatible && matches!(self.index.storage, Storage::DomainU64 { .. }) {
             Some((self.narrow, self.valid.as_ref()))
         } else {
@@ -1029,7 +1025,7 @@ impl Probe<'_> {
         }
     }
 
-    pub(crate) fn visit(&self, row: usize, mut visit: impl FnMut(u32) -> bool) {
+    pub fn visit(&self, row: usize, mut visit: impl FnMut(u32) -> bool) {
         let index = self.index;
         if matches!(index.storage, Storage::Empty) {
             return;
@@ -1125,7 +1121,7 @@ impl Probe<'_> {
             Storage::All | Storage::Empty | Storage::IntBitset { .. } => unreachable!(),
         }
     }
-    pub(crate) fn contains(&self, row: usize) -> bool {
+    pub fn contains(&self, row: usize) -> bool {
         let mut found = false;
         self.visit(row, |_| {
             found = true;

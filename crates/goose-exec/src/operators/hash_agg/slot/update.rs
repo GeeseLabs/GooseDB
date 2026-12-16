@@ -67,7 +67,7 @@ fn for_each_global<S: Copy>(
 
 /// At most u32::MAX signed 32-bit values fit in an i64 subtotal. Dense
 /// slices can therefore use a vector widening reduction before merging into i128.
-fn update_narrow_sum<T: Copy + Into<i32>>(
+pub fn update_narrow_sum<T: Copy + Into<i32>>(
     sum: &mut i128,
     present: &mut u8,
     values: &[T],
@@ -310,7 +310,7 @@ impl TypedAccCol {
         }
     }
 
-    pub(in crate::operators::hash_agg) fn update_grouped(
+    pub fn update_grouped(
         &mut self,
         spec: &AggSpec,
         gids: &[u32],
@@ -537,27 +537,5 @@ impl TypedAccCol {
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn narrow_sum_preserves_extreme_values_and_selected_nulls() {
-        let values = [i32::MAX, i32::MAX, i32::MIN];
-        let mut sum = i128::from(i64::MAX);
-        let mut present = 0;
-        update_narrow_sum(&mut sum, &mut present, &values, None, &[]);
-        assert_eq!(sum, i128::from(i64::MAX) + i128::from(i32::MAX) - 1);
-        assert_eq!(present, 1);
-        let valid = Bitmap::from_bools(&[true, false, true]);
-        let mut selected = 0;
-        present = 0;
-        update_narrow_sum(&mut selected, &mut present, &values, Some(&valid), &[1]);
-        assert_eq!((selected, present), (0, 0));
-        update_narrow_sum(&mut selected, &mut present, &values, Some(&valid), &[1, 2]);
-        assert_eq!((selected, present), (i128::from(i32::MIN), 1));
     }
 }

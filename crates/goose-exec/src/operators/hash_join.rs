@@ -12,14 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod assemble;
-mod build;
-mod filter;
-pub(crate) mod lookup;
-mod probe;
-pub(crate) mod spill;
-#[cfg(test)]
-mod tests;
+pub(crate) mod assemble;
+pub mod build;
+pub mod filter;
+pub mod lookup;
+pub(crate) mod lookup_pack;
+pub mod probe;
+pub mod spill;
 
 use std::mem::MaybeUninit;
 use std::sync::Arc;
@@ -27,8 +26,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-pub(crate) use assemble::take_with_null_sentinel;
-pub(crate) use build::InputCharge;
+pub use assemble::take_with_null_sentinel;
+pub use build::InputCharge;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::JoinType;
@@ -45,14 +44,14 @@ use crate::memory_pool::MemoryReservation;
 use crate::metrics::OperatorMetrics;
 use crate::pool::MorselThreadPool;
 
-pub(super) const EMPTY_BUCKET: u32 = u32::MAX;
+pub const EMPTY_BUCKET: u32 = u32::MAX;
 pub(super) const NULL_ROW_SENTINEL: u32 = u32::MAX;
-pub(super) const PARALLEL_INIT_MIN_ELEMS: usize = 65_536;
+pub const PARALLEL_INIT_MIN_ELEMS: usize = 65_536;
 pub(super) const DEFAULT_RF_MEMORY_BUDGET_BYTES: usize = 128 * 1024 * 1024;
 pub(crate) const RF_MAX_SELECTIVITY: f64 = 0.90;
 pub(crate) const RF_DEFAULT_SELECTIVITY: f64 = 0.25;
 
-pub(crate) fn rf_memory_budget_from_pool(pool: Option<&Arc<MemoryPool>>) -> usize {
+pub fn rf_memory_budget_from_pool(pool: Option<&Arc<MemoryPool>>) -> usize {
     match pool.filter(|p| p.is_bounded()).map(|p| p.limit_bytes()) {
         Some(limit) => (limit / 32).clamp(256 * 1024, 512 * 1024 * 1024),
         None => match goose_ir::GlobalContext::current().memory_capacity_bytes() {
@@ -69,7 +68,7 @@ pub(crate) fn membership_budget(pool: Option<&Arc<MemoryPool>>, retained: usize)
         .min(pool.map_or(usize::MAX, |p| p.available_bytes() / 4))
 }
 
-pub(super) fn direct_memory_budget_from_pool(pool: Option<&Arc<MemoryPool>>) -> usize {
+pub fn direct_memory_budget_from_pool(pool: Option<&Arc<MemoryPool>>) -> usize {
     match pool.filter(|p| p.is_bounded()) {
         // Lookup checks key density and reserves space for duplicate links before allocation.
         Some(p) => p.available_bytes() / 2,
@@ -82,11 +81,11 @@ pub(super) fn direct_memory_budget_from_pool(pool: Option<&Arc<MemoryPool>>) -> 
     }
 }
 
-pub(super) use goose_ir::hash::hash_u64;
+pub use goose_ir::hash::hash_u64;
 
 /// Outer joins emit unmatched build rows and right semi joins emit matched build
 /// rows after every probe row has been seen, so each tracks a flag per build row.
-pub(crate) fn emits_build_after_probe(join_type: JoinType) -> bool {
+pub fn emits_build_after_probe(join_type: JoinType) -> bool {
     matches!(
         join_type,
         JoinType::Right | JoinType::Full | JoinType::RightSemi
@@ -107,7 +106,7 @@ pub(crate) fn estimated_replay_join_bytes(rows: usize, row_width: usize) -> Opti
     table.checked_add(table.div_ceil(REPLAY_HEADROOM_DIVISOR - 1))
 }
 
-pub(super) fn hash_bucket_count(rows: usize) -> exn::Result<usize, ExecError> {
+pub fn hash_bucket_count(rows: usize) -> exn::Result<usize, ExecError> {
     rows.checked_mul(2)
         .and_then(|count| count.max(16).checked_next_power_of_two())
         .ok_or_else(|| exn::Exn::new(ExecError::overflow("Hash join bucket count overflow")))
@@ -140,7 +139,7 @@ pub(super) fn alloc_empty_buckets(len: usize, workers: usize) -> Vec<u32> {
 /// Allocate `len` build-row match flags initialized to `false`. Large outer/right-semi
 /// builds populate disjoint chunks across `workers` so page faults and writes run in
 /// parallel instead of faulting hundreds of megabytes on one thread.
-pub(super) fn alloc_unmatched_flags(len: usize, workers: usize) -> Vec<AtomicBool> {
+pub fn alloc_unmatched_flags(len: usize, workers: usize) -> Vec<AtomicBool> {
     if workers <= 1 || len < PARALLEL_INIT_MIN_ELEMS {
         return (0..len).map(|_| AtomicBool::new(false)).collect();
     }
@@ -169,7 +168,7 @@ pub(super) enum DirectIntKey<'a> {
 }
 
 impl<'a> DirectIntKey<'a> {
-    pub(super) fn from_flat(flat: &'a FlatVector, build_dt: &DataType) -> Option<Self> {
+    pub fn from_flat(flat: &'a FlatVector, build_dt: &DataType) -> Option<Self> {
         match (flat, build_dt) {
             (FlatVector::Int32 { values, nulls }, DataType::Int32)
             | (FlatVector::Date32 { values, nulls }, DataType::Date32)
@@ -197,18 +196,18 @@ pub struct JoinProbeScratch {
 }
 
 /// Parameters describing a single `HashJoinTable::probe_with_scratch` invocation.
-pub(crate) struct ProbeSpec<'a> {
-    pub(crate) probe_keys: &'a [Expr],
-    pub(crate) residual_filter: Option<&'a Expr>,
-    pub(crate) output_schema: &'a Arc<Schema>,
-    pub(crate) output_projection: Option<&'a (Vec<usize>, Vec<usize>)>,
-    pub(crate) batch_size: usize,
+pub struct ProbeSpec<'a> {
+    pub probe_keys: &'a [Expr],
+    pub residual_filter: Option<&'a Expr>,
+    pub output_schema: &'a Arc<Schema>,
+    pub output_projection: Option<&'a (Vec<usize>, Vec<usize>)>,
+    pub batch_size: usize,
 }
 
 /// One admitted copy of a side's keys shared by the pipeline, collectors
 /// and recursive Grace writers. The last owner returns the charge.
 #[derive(Clone)]
-pub(crate) struct JoinKeys(pub(crate) Arc<(Vec<Expr>, MemoryReservation)>);
+pub struct JoinKeys(pub Arc<(Vec<Expr>, MemoryReservation)>);
 
 impl std::ops::Deref for JoinKeys {
     type Target = Vec<Expr>;
@@ -232,31 +231,31 @@ pub struct HashJoinTable {
     probe_pool: Option<Arc<MemoryPool>>,
     residual: crate::operators::exchange::PreparedFilter,
     pub right_col_map: Option<Vec<usize>>,
-    pub(super) index: Option<Lookup>,
-    pub(super) rf_reservation: Mutex<MemoryReservation>,
+    pub index: Option<Lookup>,
+    pub rf_reservation: Mutex<MemoryReservation>,
     pub(super) rf_pool: Option<Arc<MemoryPool>>,
     pub(super) build_key_col: Option<usize>,
     pub matched_build: Vec<AtomicBool>,
     pub(super) unmatched_build: Option<AtomicUsize>,
     pub(super) drivers: usize,
-    pub(super) rf_memory_budget: usize,
+    pub rf_memory_budget: usize,
     pub join_type: JoinType,
     pub metrics: Arc<OperatorMetrics>,
-    pub(super) _reservation: MemoryReservation,
+    pub _reservation: MemoryReservation,
 }
 
 impl HashJoinTable {
-    pub(crate) fn set_probe_pool(&mut self, pool: Option<&Arc<MemoryPool>>) {
+    pub fn set_probe_pool(&mut self, pool: Option<&Arc<MemoryPool>>) {
         self.probe_pool = pool.cloned();
         self.residual = crate::operators::exchange::PreparedFilter::new(pool);
     }
 
-    #[cfg(test)]
-    pub(crate) fn build_pool_limit(&self) -> usize {
+    #[cfg(feature = "test-utils")]
+    pub fn build_pool_limit(&self) -> usize {
         self._reservation.pool().unwrap().limit_bytes()
     }
 
-    pub(crate) fn retained_bytes(&self) -> usize {
+    pub fn retained_bytes(&self) -> usize {
         self._reservation
             .bytes()
             .saturating_add(self.rf_reservation.lock().bytes())
@@ -271,7 +270,7 @@ impl HashJoinTable {
     }
 
     /// A spillable build has its own child pool for both payload and filter state.
-    pub(crate) fn pool_charge(&self) -> usize {
+    pub fn pool_charge(&self) -> usize {
         self.rf_pool
             .as_ref()
             .map_or(usize::MAX, |p| p.reserved_bytes())

@@ -72,7 +72,7 @@ impl DriverUtf8Slabs {
         StringView::new_out_of_line(bytes, idx, 0)
     }
 
-    pub(super) fn finish(self) -> Arc<Vec<StringBuffer>> {
+    pub fn finish(self) -> Arc<Vec<StringBuffer>> {
         Arc::new(self.buffers)
     }
 }
@@ -112,7 +112,7 @@ impl StageCol {
         }
     }
 
-    pub(super) fn allocated_bytes(&self) -> usize {
+    pub fn allocated_bytes(&self) -> usize {
         match self {
             Self::Values(builder) => builder.allocated_bytes(),
             Self::Views { views, nulls, .. } => {
@@ -267,7 +267,7 @@ pub(in crate::operators) fn fill_row_hashes(
     hashes
 }
 
-pub(in crate::operators) struct StagePart {
+pub struct StagePart {
     pub(super) charge: Option<MemoryReservation>,
     pub(in crate::operators) num_rows: usize,
     pub(in crate::operators) hashes: Vec<u64>,
@@ -276,7 +276,7 @@ pub(in crate::operators) struct StagePart {
 }
 
 impl StagePart {
-    pub(super) fn allocated_bytes(&self) -> usize {
+    pub fn allocated_bytes(&self) -> usize {
         self.hashes.capacity() * size_of::<u64>()
             + self.key_cols.capacity() * size_of::<StageCol>()
             + self.arg_cols.capacity() * size_of::<Option<StageCol>>()
@@ -288,7 +288,7 @@ impl StagePart {
                 .sum::<usize>()
     }
 
-    pub(super) fn new(key_types: &[DataType], arg_types: &[Option<DataType>]) -> Self {
+    pub fn new(key_types: &[DataType], arg_types: &[Option<DataType>]) -> Self {
         Self {
             charge: None,
             num_rows: 0,
@@ -305,8 +305,8 @@ impl StagePart {
     }
 }
 
-pub(in crate::operators) struct PartitionPiece {
-    pub(in crate::operators) part: StagePart,
+pub struct PartitionPiece {
+    pub part: StagePart,
     pub(in crate::operators) final_stage: bool,
     pub(in crate::operators) key_utf8_bufs: Arc<Vec<Option<Arc<Vec<StringBuffer>>>>>,
     pub(in crate::operators) arg_utf8_bufs: Arc<Vec<Option<Arc<Vec<StringBuffer>>>>>,
@@ -364,7 +364,7 @@ impl PartitionPiece {
     }
 }
 
-pub(crate) struct DriverRadixStage {
+pub struct DriverRadixStage {
     pub(in crate::operators) saved_local: Option<SavedLocal>,
     pub(super) saved_local_bytes: usize,
     pub(in crate::operators) local_rows_seen: usize,
@@ -381,20 +381,20 @@ pub(crate) struct DriverRadixStage {
     pub(super) sealed_bytes: usize,
     pub(super) key_types: Vec<DataType>,
     pub(super) arg_types: Vec<Option<DataType>>,
-    pub(in super::super) hash_buf: Vec<u64>,
+    pub hash_buf: Vec<u64>,
     pub(in super::super) packed_scratch: Option<packed::Packed>,
     pub(super) part_rows: Vec<Vec<usize>>,
 }
 
 impl DriverRadixStage {
-    #[cfg(test)]
-    pub(in super::super) fn saved_local_table_count(&self) -> usize {
+    #[cfg(feature = "test-utils")]
+    pub fn saved_local_table_count(&self) -> usize {
         self.saved_local
             .as_ref()
             .map_or(0, |saved| on_saved!(saved, ts => ts.len()))
     }
 
-    pub(in super::super) fn new(
+    pub fn new(
         saved_local: SavedLocal,
         local_rows_seen: usize,
         key_types: &[DataType],
@@ -446,7 +446,7 @@ impl DriverRadixStage {
         }
     }
 
-    pub(in crate::operators) fn into_pieces(self) -> impl Iterator<Item = (usize, PartitionPiece)> {
+    pub fn into_pieces(self) -> impl Iterator<Item = (usize, PartitionPiece)> {
         let freeze = |cols: Vec<Option<DriverUtf8Slabs>>| {
             Arc::new(
                 cols.into_iter()
@@ -501,7 +501,7 @@ impl DriverRadixStage {
         self.num_partitions
     }
 
-    pub(in super::super) fn memory_with_slabs(&self, slabs: &mut SharedSlabs) -> usize {
+    pub fn memory_with_slabs(&self, slabs: &mut SharedSlabs) -> usize {
         let saved = self
             .saved_local
             .as_ref()
@@ -522,7 +522,7 @@ impl DriverRadixStage {
         bytes
     }
 
-    pub(in super::super) fn approx_memory_bytes(&self) -> usize {
+    pub fn approx_memory_bytes(&self) -> usize {
         let mut bytes = self.saved_local_bytes
             + self.hash_buf.capacity() * size_of::<u64>()
             + self
@@ -556,10 +556,7 @@ impl DriverRadixStage {
 
     /// Input no longer needs scatter scratch. Carry each staged buffer's private
     /// reservation into its partition so consumption releases that piece immediately.
-    pub(in super::super) fn finish_ingest(
-        &mut self,
-        driver: &mut MemoryReservation,
-    ) -> exn::Result<(), ExecError> {
+    pub fn finish_ingest(&mut self, driver: &mut MemoryReservation) -> exn::Result<(), ExecError> {
         self.hash_buf = Vec::new();
         self.packed_scratch = None;
         for rows in &mut self.part_rows {
@@ -609,7 +606,7 @@ impl DriverRadixStage {
     }
 
     /// Lock-free column-wise scatter of one batch into this driver's local radix buffers.
-    pub(in super::super) fn scatter_batch(
+    pub fn scatter_batch(
         &mut self,
         key_vecs: &[Vector],
         arg_vecs: &[Option<Vector>],

@@ -25,8 +25,8 @@
 //! core (zero mutexes, zero cross-core cache-line migration, zero D-way hash table merge),
 //! emitted immediately, and dropped to keep peak memory low.
 
-mod finalize;
-mod stage;
+pub mod finalize;
+pub mod stage;
 
 use std::sync::Arc;
 use std::sync::Weak;
@@ -48,7 +48,7 @@ use goose_vector::StringView;
 use goose_vector::Vector;
 
 pub(in crate::operators) use self::finalize::*;
-pub(in crate::operators) use self::stage::*;
+pub use self::stage::*;
 use super::adaptive::AdaptiveState;
 use super::adaptive::DriverAggState;
 use super::adaptive::run_partition_merge_tasks;
@@ -75,7 +75,7 @@ use crate::memory_pool::SharedSlabs;
 
 /// Computes the power-of-two radix partition count dynamically from `num_drivers`,
 /// estimated staged row width, and any configured query `memory_limit_bytes`.
-pub(super) fn compute_radix_partitions(
+pub fn compute_radix_partitions(
     num_drivers: usize,
     bytes_per_row: usize,
     memory_limit_bytes: Option<usize>,
@@ -93,7 +93,7 @@ pub(super) fn compute_radix_partitions(
 }
 
 /// Saved pre-aggregated tables retained when a driver switches into lock-free radix scatter.
-pub(in crate::operators) enum SavedLocal {
+pub enum SavedLocal {
     I64(Vec<I64AggTable>),
     Utf8(Vec<Utf8AggTable>),
     Row(Vec<GenericAggTable>),
@@ -111,13 +111,13 @@ macro_rules! on_saved {
 pub(super) use on_saved;
 
 impl SavedLocal {
-    pub(super) fn approx_memory_bytes(&self) -> usize {
+    pub fn approx_memory_bytes(&self) -> usize {
         on_saved!(self, ts => ts
             .iter()
             .fold(0usize, |n, t| n.saturating_add(t.approx_memory_bytes())))
     }
 
-    pub(super) fn approx_memory_bytes_dedup(&self, slabs: &mut SharedSlabs) -> usize {
+    pub fn approx_memory_bytes_dedup(&self, slabs: &mut SharedSlabs) -> usize {
         on_saved!(self, ts => ts
             .iter()
             .fold(0usize, |n, t| n.saturating_add(t.approx_memory_bytes_dedup(slabs))))
@@ -145,47 +145,5 @@ pub(super) fn compute_arg_types(
             .iter()
             .map(|spec| spec.arg_expr.as_ref().map(|_| spec.input_type.clone()))
             .collect()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn scatter_scratch_and_consumed_pieces_release_their_driver_charge() {
-        let pool = MemoryPool::unbounded();
-        let mut charge = MemoryReservation::new(Some(pool.clone()), "RadixDriver");
-        let saved = SavedLocal::I64(vec![I64AggTable::with_config(
-            &DataType::Int64,
-            Arc::default(),
-            16,
-        )]);
-        let mut stage = DriverRadixStage::new(saved, 0, &[DataType::Int64], &[], false, 2);
-        let data = (0..256)
-            .map(goose_ir::ScalarValue::Int64)
-            .collect::<Vec<_>>();
-        let keys = Vector::from_scalars(&DataType::Int64, &data).unwrap();
-        stage.hash_buf.resize(keys.len(), 0);
-        goose_function::hash_vector(&keys, &mut stage.hash_buf, false);
-        stage.scatter_batch(&[keys], &[], &[], data.len()).unwrap();
-        charge.try_grow(stage.approx_memory_bytes()).unwrap();
-        let phase_one = pool.reserved_bytes();
-        stage.finish_ingest(&mut charge).unwrap();
-        let phase_two = pool.reserved_bytes();
-        assert!(phase_two < phase_one);
-        let pieces = stage.into_pieces().collect::<Vec<_>>();
-        assert_eq!(pieces.len(), 2);
-        assert_eq!(pool.reserved_bytes(), phase_two);
-        for (_, piece) in pieces {
-            let live = pool.reserved_bytes();
-            let bytes = piece.part.allocated_bytes();
-            assert!(bytes > 0);
-            drop(piece);
-            assert_eq!(pool.reserved_bytes(), live - bytes);
-        }
-        assert_eq!(pool.reserved_bytes(), charge.bytes());
-        drop(charge);
-        assert_eq!(pool.reserved_bytes(), 0);
     }
 }

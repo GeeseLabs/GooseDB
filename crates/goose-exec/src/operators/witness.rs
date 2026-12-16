@@ -33,13 +33,11 @@ use goose_vector::RuntimeFilter;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
-mod groups;
-
-use self::groups::DualWitnessValue;
-pub(crate) use self::groups::Extrema;
-pub(crate) use self::groups::NotEqState;
-pub(crate) use self::groups::WitnessGroups;
-pub(crate) use self::groups::WitnessTable;
+use super::witness_groups::DualWitnessValue;
+pub use super::witness_groups::Extrema;
+pub(crate) use super::witness_groups::NotEqState;
+pub use super::witness_groups::WitnessGroups;
+pub(crate) use super::witness_groups::WitnessTable;
 use crate::ProfileOperatorKind as Kind;
 use crate::ProfileRuntimeFilterMeta as RfMeta;
 use crate::error::ExecError;
@@ -54,7 +52,7 @@ use crate::spill_buffer::BatchStream;
 
 /// Flat integer lanes avoid scalar construction on the two witness columns of a scan.
 /// Dictionary and constant vectors retain the vector's ordinary null and index semantics.
-pub(crate) fn integer(vector: &Vector, row: usize) -> Option<i64> {
+pub fn integer(vector: &Vector, row: usize) -> Option<i64> {
     match vector {
         Vector::Flat(FlatVector::Int64 { values, nulls }) => nulls
             .as_ref()
@@ -93,17 +91,17 @@ pub(crate) struct StackedFilterSpec {
 
 pub(crate) struct CandidateIndex {
     pub(crate) spec: Spec,
-    #[cfg(test)]
+    #[cfg(feature = "test-utils")]
     pub(crate) groups: WitnessTable,
-    #[cfg(not(test))]
+    #[cfg(not(feature = "test-utils"))]
     groups: WitnessTable,
-    #[cfg(test)]
+    #[cfg(feature = "test-utils")]
     pub(crate) fused: Option<(FusedObserve, PreparedFilter)>,
-    #[cfg(not(test))]
+    #[cfg(not(feature = "test-utils"))]
     fused: Option<(FusedObserve, PreparedFilter)>,
-    #[cfg(test)]
+    #[cfg(feature = "test-utils")]
     pub(crate) charge: MemoryReservation,
-    #[cfg(not(test))]
+    #[cfg(not(feature = "test-utils"))]
     charge: MemoryReservation,
     pub(crate) metrics: Arc<OperatorMetrics>,
 }
@@ -127,11 +125,7 @@ pub(crate) fn repeated_probes_favor_exact(
 
 /// Price candidate replay and index growth against the currently free pool. The index
 /// retains one key and two extrema per slot and temporarily owns both tables on growth.
-pub(crate) fn admitted(
-    spec: &Spec,
-    has_spill: bool,
-    memory_pool: Option<&Arc<MemoryPool>>,
-) -> bool {
+pub fn admitted(spec: &Spec, has_spill: bool, memory_pool: Option<&Arc<MemoryPool>>) -> bool {
     if has_spill {
         return true;
     }
@@ -155,7 +149,7 @@ pub(crate) fn admitted(
 }
 
 impl CandidateIndex {
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.groups.len()
     }
 
@@ -455,7 +449,7 @@ impl CandidateJoin {
         clippy::too_many_arguments,
         reason = "Direct operator construction from witness index and output metadata"
     )]
-    pub(crate) fn new(
+    pub fn new(
         index: CandidateIndex,
         semi: bool,
         stacked: Option<StackedFilterSpec>,

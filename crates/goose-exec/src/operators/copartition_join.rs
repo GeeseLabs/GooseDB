@@ -730,7 +730,7 @@ struct TableEmitter<K: GroupKeyStore> {
 }
 
 impl<K: GroupKeyStore> TableEmitter<K> {
-    fn new(
+    pub fn new(
         mut table: AggHashTable<K>,
         num_keys: usize,
         needs_aggs: bool,
@@ -889,7 +889,7 @@ impl EmitKeyColumn for RowKeyStore {
 }
 
 impl<K: EmitKeyColumn> TableEmitter<K> {
-    fn emit_columns(&self, out_cols: &[usize], gids: &[u32]) -> Vec<Vector> {
+    pub fn emit_columns(&self, out_cols: &[usize], gids: &[u32]) -> Vec<Vector> {
         out_cols
             .iter()
             .map(|&col| {
@@ -1007,7 +1007,7 @@ enum RowProbeMode<'a> {
 }
 
 impl<'a> RowProbeMode<'a> {
-    fn new(left: &'a GenericAggTable, right: &'a GenericAggTable) -> Self {
+    pub fn new(left: &'a GenericAggTable, right: &'a GenericAggTable) -> Self {
         if let (Some(lp), Some(rp)) = (left.keys.packed.as_ref(), right.keys.packed.as_ref())
             && lp.compatible(rp)
             && lp.len() == left.num_groups

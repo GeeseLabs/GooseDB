@@ -17,14 +17,14 @@
 use super::*;
 
 #[derive(Default)]
-pub(in crate::operators) struct StringArena {
-    pub(in super::super) buffers: Vec<StringBuffer>,
-    pub(in super::super) tail: Vec<u8>,
+pub struct StringArena {
+    pub buffers: Vec<StringBuffer>,
+    pub tail: Vec<u8>,
     /// Shared input `Arc<Vec<StringBuffer>>` groups adopted zero-copy from
     /// repeated upstream batches. Holding the `Arc` pins its identity against
     /// allocator ABA reuse while the inner `StringBuffer`s are already retained
     /// in `self.buffers`.
-    pub(in super::super) adopted_inputs: Vec<(Arc<Vec<StringBuffer>>, u32)>,
+    pub adopted_inputs: Vec<(Arc<Vec<StringBuffer>>, u32)>,
     /// Weak handle to the last seen input `Arc<Vec<StringBuffer>>`. Using `Weak`
     /// prevents retaining dropped transient morsel buffers while guaranteeing
     /// that a freed-and-reused heap address can never spoof a shared `Arc`.
@@ -40,7 +40,7 @@ pub(in crate::operators) struct StringArena {
 }
 
 impl StringArena {
-    pub(super) fn allocated_bytes(&self, slabs: &mut SharedSlabs) -> usize {
+    pub fn allocated_bytes(&self, slabs: &mut SharedSlabs) -> usize {
         let buckets = if self.slab_index.capacity() == 0 {
             0
         } else {
@@ -77,7 +77,7 @@ impl StringArena {
         bytes
     }
 
-    pub(in super::super) fn seal(&mut self) {
+    pub fn seal(&mut self) {
         if !self.tail.is_empty() {
             self.buffers
                 .push(StringBuffer::Owned(Arc::new(std::mem::take(
@@ -164,7 +164,7 @@ impl StringArena {
             .map_or(usize::MAX, |p| p.available_bytes() / 4)
     }
 
-    pub(in super::super) fn prepare_shared_input(
+    pub fn prepare_shared_input(
         &mut self,
         input_buffers: &Arc<Vec<StringBuffer>>,
         large_slab_headroom: usize,
@@ -235,7 +235,7 @@ impl StringArena {
         base
     }
 
-    pub(in super::super) fn finish(&mut self) -> Arc<Vec<StringBuffer>> {
+    pub fn finish(&mut self) -> Arc<Vec<StringBuffer>> {
         self.seal();
         self.adopted_inputs.clear();
         self.retained_input_bytes = 0;
@@ -293,7 +293,7 @@ pub(in super::super) fn stored_variant<'a>(
 }
 
 #[inline]
-pub(super) fn stored_view_bytes<'a>(view: &'a StringView, arena: &'a StringArena) -> &'a [u8] {
+pub fn stored_view_bytes<'a>(view: &'a StringView, arena: &'a StringArena) -> &'a [u8] {
     if view.is_inline() {
         return view.as_bytes(&[]);
     }
@@ -307,7 +307,7 @@ pub(super) fn stored_view_bytes<'a>(view: &'a StringView, arena: &'a StringArena
 }
 
 #[inline]
-pub(in super::super) fn store_str_view_with_base(
+pub fn store_str_view_with_base(
     input: StringView,
     buffers: &[StringBuffer],
     adopted_base: Option<u32>,
@@ -341,7 +341,7 @@ pub(in super::super) fn store_str_view_with_base(
 }
 
 #[inline]
-pub(super) fn store_str_bytes(bytes: &[u8], arena: &mut StringArena) -> StringView {
+pub fn store_str_bytes(bytes: &[u8], arena: &mut StringArena) -> StringView {
     if bytes.len() <= StringView::INLINE_MAX {
         return StringView::new_inline(bytes);
     }

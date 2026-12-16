@@ -34,28 +34,28 @@ use crate::operators::hash_agg::numeric::merge_variance;
 /// Exact coefficient sum and count for a decimal average.
 #[derive(Clone, Debug)]
 pub struct DecimalAverage {
-    pub(in crate::operators::hash_agg) total: WideDecimal,
-    pub(in crate::operators::hash_agg) count: u64,
-    pub(in crate::operators::hash_agg) scale: i8,
+    pub total: WideDecimal,
+    pub count: u64,
+    pub scale: i8,
 }
 
 impl DecimalAverage {
-    fn add(&mut self, coefficient: i128) {
+    pub fn add(&mut self, coefficient: i128) {
         self.total.add(coefficient);
         self.count += 1;
     }
 
-    fn merge(&mut self, total: WideDecimal, count: u64) {
+    pub fn merge(&mut self, total: WideDecimal, count: u64) {
         self.total.merge(total);
         self.count += count;
     }
 
-    fn finish(&self) -> ScalarValue {
+    pub fn finish(&self) -> ScalarValue {
         self.value()
             .map_or(ScalarValue::Null(DataType::Float64), ScalarValue::Float64)
     }
 
-    pub(in crate::operators::hash_agg) fn value(&self) -> Option<f64> {
+    pub fn value(&self) -> Option<f64> {
         if self.count == 0 {
             return None;
         }
@@ -82,7 +82,7 @@ impl<T> Default for SeenSet<T> {
 
 impl<T: std::hash::Hash + Eq> SeenSet<T> {
     /// Adds `entry`, which owns `heap` bytes outside the table, if it is new.
-    fn insert(&mut self, entry: T, heap: usize) -> bool {
+    pub fn insert(&mut self, entry: T, heap: usize) -> bool {
         let added = self.entries.insert(entry);
         if added {
             self.heap = self.heap.saturating_add(heap);
@@ -90,7 +90,7 @@ impl<T: std::hash::Hash + Eq> SeenSet<T> {
         added
     }
 
-    fn contains(&self, entry: &T) -> bool {
+    pub fn contains(&self, entry: &T) -> bool {
         self.entries.contains(entry)
     }
 
@@ -99,7 +99,7 @@ impl<T: std::hash::Hash + Eq> SeenSet<T> {
     }
 
     /// Table capacity at `slot` bytes per entry plus the entries' heap bytes.
-    fn bytes(&self, slot: usize) -> usize {
+    pub fn bytes(&self, slot: usize) -> usize {
         self.entries
             .capacity()
             .saturating_mul(slot)
@@ -251,7 +251,7 @@ impl AggSlot {
 
     /// Constant time: DISTINCT sets carry the heap bytes of their entries.
     #[inline]
-    pub(super) fn approx_memory_bytes(&self) -> usize {
+    pub fn approx_memory_bytes(&self) -> usize {
         let value_slot = std::mem::size_of::<ScalarValue>().saturating_add(1);
         match self {
             Self::Extended(state) => state.memory_bytes(),
@@ -558,28 +558,5 @@ fn update_minmax_scalar(slot: &mut Option<ScalarValue>, sv: &ScalarValue, is_min
         .is_none_or(|prev| if is_min { sv < prev } else { sv > prev })
     {
         *slot = Some(sv.clone());
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn integer_average_keeps_the_exact_sum_before_division() {
-        let mut avg = DecimalAverage {
-            total: WideDecimal::default(),
-            count: 0,
-            scale: 0,
-        };
-        for _ in 0..20 {
-            avg.add(i128::from(i64::MAX));
-        }
-        assert_eq!(avg.total.sum().unwrap(), 184_467_440_737_095_516_140);
-        for _ in 0..20 {
-            avg.add(i128::from(i64::MIN));
-        }
-        assert_eq!(avg.total.sum().unwrap(), -20);
-        assert_eq!(avg.value(), Some(-0.5));
     }
 }

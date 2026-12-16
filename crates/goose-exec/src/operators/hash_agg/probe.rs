@@ -18,7 +18,7 @@
 
 use super::*;
 
-pub(super) fn batch(
+pub fn batch(
     table: &mut GenericAggTable,
     readers: &[KeyColReader<'_>],
     hashes: &[u64],
@@ -77,7 +77,7 @@ pub(super) fn batch(
 
 // Monomorphize the same typed comparison for a collision-chain lookup or an
 // entire block. A one-row probe never enters the vector candidate loop.
-trait Candidates {
+pub trait Candidates {
     type Result;
     fn retain(self, equal: impl Fn(usize, usize) -> bool) -> Self::Result;
 }
@@ -104,16 +104,11 @@ impl Candidates for (usize, usize) {
     }
 }
 #[inline(always)]
-pub(super) fn matches(
-    col: &StoredKeyCol,
-    reader: &KeyColReader<'_>,
-    gid: usize,
-    row: usize,
-) -> bool {
+pub fn matches(col: &StoredKeyCol, reader: &KeyColReader<'_>, gid: usize, row: usize) -> bool {
     compare(col, reader, (gid, row))
 }
 #[inline(always)]
-fn compare<C: Candidates>(
+pub fn compare<C: Candidates>(
     col: &StoredKeyCol,
     reader: &KeyColReader<'_>,
     candidates: C,
@@ -215,7 +210,7 @@ fn compare<C: Candidates>(
 impl GenericAggTable {
     /// Probe each observed pair of codes once when the joint dictionary fits
     /// in a small lookup table. Real values still determine group identity.
-    pub(super) fn dictionary_pairs(
+    pub fn dictionary_pairs(
         &mut self,
         keys: &[Vector],
         rows: &[usize],

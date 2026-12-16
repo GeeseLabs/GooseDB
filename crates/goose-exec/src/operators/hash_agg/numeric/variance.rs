@@ -14,7 +14,7 @@
 
 //! Online Welford/Chan variance and origin-centered integer variance helpers.
 
-pub(in super::super) fn add_variance(n: &mut u64, mean: &mut f64, m2: &mut f64, value: f64) {
+pub fn add_variance(n: &mut u64, mean: &mut f64, m2: &mut f64, value: f64) {
     let next = *n + 1;
     *n = next;
     // Exact IEEE-754 identities: when n == 1 and value is finite, delta == value
@@ -33,7 +33,7 @@ pub(in super::super) fn add_variance(n: &mut u64, mean: &mut f64, m2: &mut f64, 
     *m2 += delta * (value - *mean);
 }
 
-pub(in super::super) fn nonnegative_variance(value: f64) -> f64 {
+pub fn nonnegative_variance(value: f64) -> f64 {
     if value <= 0.0 { 0.0 } else { value }
 }
 
@@ -46,14 +46,7 @@ pub(in super::super) fn weighted_product(a: f64, b: f64, weight: f64) -> f64 {
     }
 }
 
-pub(in super::super) fn merge_variance(
-    n: &mut u64,
-    mean: &mut f64,
-    m2: &mut f64,
-    b: u64,
-    bm: f64,
-    bs: f64,
-) {
+pub fn merge_variance(n: &mut u64, mean: &mut f64, m2: &mut f64, b: u64, bm: f64, bs: f64) {
     if *n == 0 {
         *n = b;
         *mean = bm;

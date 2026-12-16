@@ -21,21 +21,19 @@ pub mod limit;
 pub mod project;
 pub mod sort;
 
-pub(crate) mod asof_join;
+pub mod asof_join;
 pub(crate) mod copartition_join;
 pub(crate) mod not_in;
-pub(crate) mod semi_filter;
-pub(crate) mod subquery_join;
-pub(crate) mod witness;
+pub mod semi_filter;
+pub mod subquery_join;
+pub mod witness;
+pub mod witness_groups;
 
 pub mod expand;
 pub mod unnest;
 pub mod window;
 
-pub(crate) mod ordering;
-
-#[cfg(test)]
-mod tests;
+pub mod ordering;
 
 /// A short input sample chooses whether to combine adjacent equal keys. The
 /// chosen kernel must still compare the actual key before folding a row.

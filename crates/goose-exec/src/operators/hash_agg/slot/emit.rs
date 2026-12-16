@@ -72,7 +72,7 @@ fn try_map_valid_buffer<D: Copy + Default + Send + Sync + 'static>(
 }
 
 impl TypedAccCol {
-    pub(in crate::operators::hash_agg) fn emit_slice(
+    pub fn emit_slice(
         &self,
         start: usize,
         len: usize,

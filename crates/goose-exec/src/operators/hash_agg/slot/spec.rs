@@ -29,12 +29,12 @@ use crate::error::ExecError;
 pub struct AggSpec {
     pub func: AggFunc,
     pub arg_expr: Option<Expr>,
-    pub(crate) extra_arg: Option<Expr>,
-    pub(crate) extra_type: DataType,
-    pub(crate) filter_expr: Option<Expr>,
-    pub(crate) order_by: Arc<[goose_ir::SortExpr]>,
+    pub extra_arg: Option<Expr>,
+    pub extra_type: DataType,
+    pub filter_expr: Option<Expr>,
+    pub order_by: Arc<[goose_ir::SortExpr]>,
     pub distinct: bool,
-    pub(in crate::operators::hash_agg) wide_decimal_sum: bool,
+    pub wide_decimal_sum: bool,
     pub input_type: DataType,
     pub output_type: DataType,
     pub name: String,
@@ -219,7 +219,7 @@ impl AggSpec {
         })
     }
 
-    pub(in crate::operators::hash_agg) fn from_final_expr(
+    pub fn from_final_expr(
         expr: &Expr,
         input_schema: &Schema,
         col: usize,
@@ -351,11 +351,11 @@ impl AggSpec {
         )
     }
 
-    pub(in crate::operators::hash_agg) fn has_int_avg_state(&self) -> bool {
+    pub fn has_int_avg_state(&self) -> bool {
         self.func == AggFunc::Avg && !self.distinct && Self::is_int_avg_input(&self.input_type)
     }
 
-    pub(in crate::operators::hash_agg) fn has_int_centered_stddev_state(&self) -> bool {
+    pub fn has_int_centered_stddev_state(&self) -> bool {
         self.func == AggFunc::StddevSampCentered
             && !self.distinct
             && self.order_by.is_empty()

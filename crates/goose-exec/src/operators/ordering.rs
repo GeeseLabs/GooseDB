@@ -24,7 +24,7 @@ use goose_vector::Vector;
 use crate::error::ExecError;
 use crate::pool::MorselThreadPool;
 
-pub(crate) fn concat_batches(
+pub fn concat_batches(
     schema: Arc<Schema>,
     batches: &[RowVector],
     drivers: usize,
@@ -121,20 +121,20 @@ pub(super) fn sort_row_indices<T: Copy + Send + Sync>(
 /// Canonical SQL float total ordering: `-0.0 == +0.0`, all `NaN`s compare equal and sort
 /// greater than `+inf`.
 #[inline]
-pub(crate) fn sql_cmp_f64(a: f64, b: f64) -> Ordering {
+pub fn sql_cmp_f64(a: f64, b: f64) -> Ordering {
     goose_ir::types::OrderedF64(a).cmp(&goose_ir::types::OrderedF64(b))
 }
 
 /// Canonical SQL `f32` total ordering: `-0.0 == +0.0`, all `NaN`s compare equal and sort
 /// greater than `+inf`.
 #[inline]
-pub(crate) fn sql_cmp_f32(a: f32, b: f32) -> Ordering {
+pub fn sql_cmp_f32(a: f32, b: f32) -> Ordering {
     goose_ir::types::OrderedF32(a).cmp(&goose_ir::types::OrderedF32(b))
 }
 
 // Resolve the physical type once per key. Use the canonical SQL float contract:
 // signed zeros are peers, and all NaNs compare equal and greater than +inf.
-type Compare<'a> = Box<dyn Fn(usize, usize) -> Ordering + Sync + Send + 'a>;
+pub type Compare<'a> = Box<dyn Fn(usize, usize) -> Ordering + Sync + Send + 'a>;
 
 pub(super) fn column_comparator(v: &FlatVector, asc: bool, nulls_first: bool) -> Compare<'_> {
     use FlatVector::*;
@@ -200,7 +200,7 @@ pub(super) fn column_comparator(v: &FlatVector, asc: bool, nulls_first: bool) ->
     }
 }
 
-pub(super) fn comparator<'a>(keys: &'a [FlatVector], specs: &[SortExpr]) -> Compare<'a> {
+pub fn comparator<'a>(keys: &'a [FlatVector], specs: &[SortExpr]) -> Compare<'a> {
     let mut columns = keys
         .iter()
         .zip(specs)
@@ -223,114 +223,5 @@ pub(super) fn comparator<'a>(keys: &'a [FlatVector], specs: &[SortExpr]) -> Comp
                     .unwrap_or(Ordering::Equal)
             })
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
-    use goose_ir::col;
-    use goose_vector::AlignedBuffer;
-
-    use super::*;
-    use crate::operators::sort::LocalTopNState;
-    use crate::operators::sort::compare_scalars_with_sort;
-    use crate::operators::sort::merge_topn_states;
-
-    #[test]
-    fn canonical_sql_float_order_agrees_across_sort_window_and_topn() {
-        let neg_nan = f64::from_bits(0xfff8_0000_0000_0001);
-        let pos_nan = f64::from_bits(0x7ff8_0000_0000_0002);
-        let vals = [
-            f64::NEG_INFINITY,
-            -1.0,
-            -0.0,
-            0.0,
-            1.0,
-            f64::INFINITY,
-            neg_nan,
-            pos_nan,
-        ];
-        assert_eq!(sql_cmp_f64(-0.0, 0.0), Ordering::Equal);
-        assert_eq!(sql_cmp_f64(neg_nan, pos_nan), Ordering::Equal);
-        assert_eq!(sql_cmp_f64(pos_nan, f64::INFINITY), Ordering::Greater);
-        assert_eq!(sql_cmp_f64(neg_nan, f64::INFINITY), Ordering::Greater);
-        assert_eq!(sql_cmp_f32(-f32::NAN, f32::NAN), Ordering::Equal);
-        assert_eq!(sql_cmp_f32(-f32::NAN, f32::INFINITY), Ordering::Greater);
-
-        let key = FlatVector::Float64 {
-            values: AlignedBuffer::from_slice(&vals),
-            nulls: None,
-        };
-        let spec = SortExpr::new(col("x"), true, false);
-        let cmp = comparator(std::slice::from_ref(&key), std::slice::from_ref(&spec));
-        for i in 0..vals.len() {
-            for j in 0..vals.len() {
-                let ord_sort = cmp(i, j);
-                let ord_scalar = compare_scalars_with_sort(
-                    &ScalarValue::Float64(vals[i]),
-                    &ScalarValue::Float64(vals[j]),
-                    &spec,
-                );
-                assert_eq!(ord_sort, ord_scalar);
-            }
-        }
-
-        // Top-N peek-before-alloc returns the 3 smallest values (-inf, -1.0, 0.0)
-        // deterministically.
-        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Float64, false)]));
-        let batch = RowVector::new_with_rows(
-            Arc::clone(&schema),
-            vec![Vector::Flat(FlatVector::Float64 {
-                values: AlignedBuffer::from_slice(&[
-                    pos_nan,
-                    5.0,
-                    neg_nan,
-                    -1.0,
-                    f64::INFINITY,
-                    f64::NEG_INFINITY,
-                    0.0,
-                    2.0,
-                ]),
-                nulls: None,
-            })],
-            8,
-        )
-        .unwrap();
-        let sort_exprs = Arc::new(vec![spec]);
-        let mut topn = LocalTopNState::new(3, sort_exprs.clone());
-        topn.ingest(&batch).unwrap();
-        let out = merge_topn_states(
-            vec![topn],
-            crate::operators::sort::FinishSortParams {
-                schema,
-                sort_exprs: &sort_exprs,
-                batch_size: 64,
-                drivers: 1,
-                fetch: Some(3),
-                skip: 0,
-                memory_pool: None,
-                spill_runtime: None,
-                cancelled: None,
-                parent_cancelled: None,
-                metrics: &crate::metrics::OperatorMetrics::new_arc(),
-            },
-        )
-        .unwrap()
-        .into_batches()
-        .unwrap();
-        let got: Vec<ScalarValue> = (0..out[0].num_rows)
-            .map(|r| out[0].column(0).get_scalar(r))
-            .collect();
-        assert_eq!(
-            got,
-            vec![
-                ScalarValue::Float64(f64::NEG_INFINITY),
-                ScalarValue::Float64(-1.0),
-                ScalarValue::Float64(0.0),
-            ]
-        );
     }
 }

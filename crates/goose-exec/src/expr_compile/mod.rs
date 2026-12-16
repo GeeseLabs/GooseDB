@@ -14,11 +14,11 @@
 
 //! Schema-checked vector programs with shared eager subexpressions and isolated guards.
 
-mod dag;
-mod eval;
-mod filter;
-mod matchers;
-mod prepare;
+pub(crate) mod dag;
+pub(crate) mod eval;
+pub(crate) mod filter;
+pub(crate) mod matchers;
+pub(crate) mod prepare;
 
 use std::sync::Arc;
 
@@ -47,8 +47,6 @@ use prepare::resolve_active;
 pub(crate) use prepare::simple_predicate;
 
 use crate::ExecError;
-#[cfg(test)]
-use crate::expr_eval;
 
 /// Trusted logical optimizer proofs for the exact compiled input schema and output list.
 /// Each nonempty flag vector must match its corresponding list in length and order.
@@ -113,6 +111,26 @@ pub struct CompiledProgram {
 }
 
 impl CompiledProgram {
+    #[cfg(feature = "test-utils")]
+    pub(crate) fn bound_slots_ref(&self) -> &[BoundSlot] {
+        &self.bound_slots
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub(crate) fn decimal_bound_slots_ref(&self) -> &[(usize, u8)] {
+        &self.decimal_bound_slots
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub(crate) fn block_ref(&self) -> &Arc<DagBlock> {
+        &self.block
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub(crate) fn filter_ref(&self) -> Option<&CompiledFilter> {
+        self.filter.as_ref()
+    }
+
     /// Retained program storage, excluding the input schema shared with the operator.
     pub fn approx_memory_bytes(&self) -> usize {
         size_of::<Self>()
@@ -388,8 +406,8 @@ impl ExprCompiler {
         Ok(program)
     }
 
-    #[cfg(test)]
-    fn compile_unspecialized(
+    #[cfg(feature = "test-utils")]
+    pub(crate) fn compile_unspecialized(
         exprs: &[Expr],
         schema: Arc<Schema>,
     ) -> exn::Result<CompiledProgram, ExecError> {
@@ -480,6 +498,3 @@ impl ExprCompiler {
         Ok(program)
     }
 }
-
-#[cfg(test)]
-include!("tests.rs");

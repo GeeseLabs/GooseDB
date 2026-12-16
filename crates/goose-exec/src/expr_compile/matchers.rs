@@ -24,13 +24,13 @@ use goose_vector::MutableBitmap;
 use super::*;
 
 #[derive(Debug, Clone)]
-enum Lookup<T> {
+pub enum Lookup<T> {
     Tiny(Vec<T>),
     Hash(TableSet<T>),
 }
 
 impl<T: Ord + Hash> Lookup<T> {
-    fn approx_memory_bytes(&self, payload: impl Fn(&T) -> usize) -> usize {
+    pub fn approx_memory_bytes(&self, payload: impl Fn(&T) -> usize) -> usize {
         match self {
             Self::Tiny(v) => v.capacity() * size_of::<T>() + v.iter().map(payload).sum::<usize>(),
             Self::Hash(h) => {
@@ -39,7 +39,7 @@ impl<T: Ord + Hash> Lookup<T> {
         }
     }
 
-    fn new(mut keys: Vec<T>) -> Self {
+    pub fn new(mut keys: Vec<T>) -> Self {
         keys.sort_unstable();
         keys.dedup();
         Self::sorted(keys)
@@ -53,7 +53,7 @@ impl<T: Ord + Hash> Lookup<T> {
         }
     }
 
-    fn contains<Q: Eq + Hash + ?Sized>(&self, value: &Q) -> bool
+    pub fn contains<Q: Eq + Hash + ?Sized>(&self, value: &Q) -> bool
     where
         T: Borrow<Q>,
     {
@@ -67,7 +67,7 @@ impl<T: Ord + Hash> Lookup<T> {
 }
 
 #[derive(Debug, Clone)]
-enum Storage {
+pub enum Storage {
     Number(Lookup<i128>),
     DenseBitset { base: i64, words: Vec<u64> },
     Bytes(Lookup<Vec<u8>>),
@@ -104,7 +104,7 @@ impl Storage {
         }
     }
 
-    fn bytes(&self, s: &[u8]) -> bool {
+    pub fn bytes(&self, s: &[u8]) -> bool {
         matches!(self, Self::Bytes(keys) if keys.contains(s))
     }
 
@@ -117,7 +117,7 @@ impl Storage {
         }
     }
 
-    fn flat(&self, flat: &FlatVector, r: usize) -> bool {
+    pub fn flat(&self, flat: &FlatVector, r: usize) -> bool {
         match flat {
             FlatVector::Utf8 { views, buffers, .. } => self.bytes(views[r].as_bytes(buffers)),
             FlatVector::Binary { views, buffers, .. } => self.bytes(views[r].0.as_bytes(buffers)),
@@ -159,13 +159,13 @@ fn number_key(value: &ScalarValue) -> Option<i128> {
 
 /// Literal `IN` membership shared by compiled programs and the expression interpreter.
 #[derive(Debug, Clone)]
-pub(crate) struct CompiledInSet {
+pub struct CompiledInSet {
     keys: Storage,
     has_null: bool,
     negated: bool,
 }
 
-pub(super) fn boolean(len: usize, mut at: impl FnMut(usize) -> Option<bool>) -> Vector {
+pub fn boolean(len: usize, mut at: impl FnMut(usize) -> Option<bool>) -> Vector {
     let mut values = MutableBitmap::with_capacity(len);
     let mut valid = MutableBitmap::with_capacity(len);
     let mut any_null = false;
@@ -182,7 +182,7 @@ pub(super) fn boolean(len: usize, mut at: impl FnMut(usize) -> Option<bool>) -> 
     })
 }
 
-pub(super) fn selected(
+pub fn selected(
     len: usize,
     active: Option<&SelectivityVector>,
     mut at: impl FnMut(usize) -> bool,
@@ -255,7 +255,7 @@ impl CompiledInSet {
         })
     }
 
-    pub(super) fn cost(&self) -> usize {
+    pub fn cost(&self) -> usize {
         match self.keys {
             Storage::Number(Lookup::Hash(_))
             | Storage::Bytes(Lookup::Hash(_))
@@ -264,12 +264,12 @@ impl CompiledInSet {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn dense(&self) -> bool {
+    #[cfg(feature = "test-utils")]
+    pub fn dense(&self) -> bool {
         matches!(self.keys, Storage::DenseBitset { .. })
     }
 
-    pub(super) fn probe(&self, input: &Vector, row: usize) -> Option<bool> {
+    pub fn probe(&self, input: &Vector, row: usize) -> Option<bool> {
         let found = match input.decoded_row(row)? {
             goose_vector::DecodedRow::Flat(flat, r) => self.keys.flat(flat, r),
             goose_vector::DecodedRow::Constant(sv) => self.keys.scalar(sv),
@@ -386,7 +386,7 @@ impl CompiledInSet {
 }
 
 #[derive(Debug, Clone)]
-enum Keys {
+pub enum Keys {
     U32 {
         keys: Vec<u32>,
         word_mask: u32,
@@ -399,7 +399,7 @@ enum Keys {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct CompiledShortPrefix {
+pub struct CompiledShortPrefix {
     pub(super) slot: usize,
     bytes: usize,
     has_null: bool,
@@ -497,7 +497,7 @@ impl CompiledShortPrefix {
         })
     }
 
-    fn probe<'a>(&'a self, input: &'a Vector) -> Option<impl Fn(usize) -> Option<bool> + 'a> {
+    pub fn probe<'a>(&'a self, input: &'a Vector) -> Option<impl Fn(usize) -> Option<bool> + 'a> {
         let (values, dict) = match input {
             Vector::Dictionary(d) => (d.values.as_ref(), Some(d)),
             Vector::Flat(f) => (f, None),

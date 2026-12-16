@@ -17,14 +17,14 @@
 
 use super::*;
 
-struct Entry {
+pub struct Entry {
     position: usize,
     value: ScalarValue,
     winner: ScalarValue,
 }
 
 impl Entry {
-    fn bytes(&self) -> usize {
+    pub fn bytes(&self) -> usize {
         scalar_bytes(&self.value).saturating_add(scalar_bytes(&self.winner))
     }
 }
@@ -35,7 +35,7 @@ struct DecodedBlock {
 }
 
 impl DecodedBlock {
-    fn position(&self) -> exn::Result<usize, ExecError> {
+    pub fn position(&self) -> exn::Result<usize, ExecError> {
         let ScalarValue::UInt64(position) = self.batch.columns[0].get_scalar(self.remaining - 1)
         else {
             exn::bail!(ExecError::internal(
@@ -47,7 +47,7 @@ impl DecodedBlock {
     }
 }
 
-struct Stack<'a> {
+pub struct Stack<'a> {
     stage: &'a WindowStage<'a>,
     schema: Arc<Schema>,
     block_rows: usize,
@@ -62,7 +62,7 @@ struct Stack<'a> {
 }
 
 impl<'a> Stack<'a> {
-    fn new(
+    pub fn new(
         stage: &'a WindowStage<'a>,
         data_type: &DataType,
         block_rows: usize,
@@ -89,7 +89,7 @@ impl<'a> Stack<'a> {
         }
     }
 
-    fn empty(&self) -> bool {
+    pub fn empty(&self) -> bool {
         self.entries.is_empty() && self.decoded.is_none() && self.blocks.is_empty()
     }
 
@@ -100,7 +100,7 @@ impl<'a> Stack<'a> {
             .or(self.top_beneath.as_ref())
     }
 
-    fn push(&mut self, position: usize, value: ScalarValue) -> exn::Result<(), ExecError> {
+    pub fn push(&mut self, position: usize, value: ScalarValue) -> exn::Result<(), ExecError> {
         if self.entries.len() == self.block_rows {
             self.flush()?;
         }
@@ -134,7 +134,7 @@ impl<'a> Stack<'a> {
         Ok(())
     }
 
-    fn flush(&mut self) -> exn::Result<(), ExecError> {
+    pub fn flush(&mut self) -> exn::Result<(), ExecError> {
         let mut writer = RunWriter::new(self.stage, "window_extremum")?;
         let cols = [
             self.entries
@@ -230,14 +230,14 @@ impl<'a> Stack<'a> {
 
 /// Amortized constant accumulation for a sliding minimum or maximum. FIFO
 /// traversal preserves the first occurrence of equal keys.
-pub(super) struct ExtremaQueue<'a> {
+pub struct ExtremaQueue<'a> {
     front: Stack<'a>,
-    back: Stack<'a>,
+    pub back: Stack<'a>,
     ordering: Ordering,
 }
 
 impl<'a> ExtremaQueue<'a> {
-    pub(super) fn new(
+    pub fn new(
         stage: &'a WindowStage<'a>,
         data_type: &DataType,
         block_rows: usize,
@@ -264,7 +264,7 @@ impl<'a> ExtremaQueue<'a> {
         Ok(())
     }
 
-    pub(super) fn discard_before(&mut self, position: usize) -> exn::Result<(), ExecError> {
+    pub fn discard_before(&mut self, position: usize) -> exn::Result<(), ExecError> {
         loop {
             self.refill_front()?;
             if self.front.top_position()?.is_none_or(|row| row >= position) {
@@ -274,18 +274,14 @@ impl<'a> ExtremaQueue<'a> {
         }
     }
 
-    pub(super) fn push(
-        &mut self,
-        position: usize,
-        value: ScalarValue,
-    ) -> exn::Result<(), ExecError> {
+    pub fn push(&mut self, position: usize, value: ScalarValue) -> exn::Result<(), ExecError> {
         if !value.is_null() {
             self.back.push(position, value)?;
         }
         Ok(())
     }
 
-    pub(super) fn result(&mut self) -> exn::Result<Option<ScalarValue>, ExecError> {
+    pub fn result(&mut self) -> exn::Result<Option<ScalarValue>, ExecError> {
         self.refill_front()?;
         let Some(winner) = self.front.top_result()? else {
             return Ok(None);
@@ -298,58 +294,5 @@ impl<'a> ExtremaQueue<'a> {
             return Ok(Some(other.clone()));
         }
         Ok(Some(winner))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn extremum_stack_releases_entries_before_metadata_and_rotates_one_decoded_block() {
-        let pool = MemoryPool::new(32 * 1024);
-        let dir = std::env::temp_dir().join(goose_io::new_run_id());
-        let runtime = Arc::new(goose_io::DiskSpillRuntime::new(&dir));
-        let metrics = OperatorMetrics::new_arc();
-        let stage = WindowStage {
-            input_schema: Arc::new(Schema::new(Vec::new())),
-            exprs: &[],
-            limit: None,
-            schema: Arc::new(Schema::new(Vec::new())),
-            config: &ExecutionConfig::default(),
-            pool: Some(pool.clone()),
-            runtime: Some(runtime.clone()),
-            metrics: metrics.clone(),
-            post_filter: None,
-            cancelled: None,
-            parent_cancelled: None,
-            check_cancelled: &|| Ok(()),
-        };
-        let mut queue = ExtremaQueue::new(&stage, &DataType::Utf8, 16, Ordering::Less);
-        let value = |row: usize| ScalarValue::Utf8(format!("{row:03}{}", "z".repeat(700)));
-        for row in 0..6 {
-            queue.push(row, value(row)).unwrap();
-        }
-        let mut saturate = stage.charge();
-        saturate.try_grow(stage.available()).unwrap();
-        assert_eq!(stage.available(), 0);
-        queue.back.flush().unwrap();
-        drop(saturate);
-        for row in 6..71 {
-            queue.push(row, value(row)).unwrap();
-        }
-        for row in 0..71 {
-            queue.discard_before(row).unwrap();
-            assert_eq!(queue.result().unwrap(), Some(value(row)));
-        }
-        queue.discard_before(71).unwrap();
-        assert_eq!(queue.result().unwrap(), None);
-        assert!(metrics.snapshot().spill_files > 2);
-        drop(queue);
-        assert_eq!(pool.reserved_bytes(), 0);
-        assert!(pool.peak_bytes() <= pool.limit_bytes());
-        drop(stage);
-        drop(runtime);
-        std::fs::remove_dir(dir).unwrap();
     }
 }
