@@ -15,13 +15,20 @@
 //! Proven output properties. Cardinality estimates and statistics are deliberately
 //! excluded: these facts may authorize changes to the rows a plan produces.
 
+#[path = "properties_fd.rs"]
+mod fd;
 #[path = "properties_multiplicity.rs"]
 mod multiplicity;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
+
+pub use fd::FunctionalDep;
+pub use fd::FunctionalDepSet;
+pub use fd::MAX_FUNCTIONAL_DEPS;
 
 use crate::BinaryOp;
 use crate::DataType;
@@ -55,6 +62,8 @@ std::thread_local! {
     pub static TEST_SLOT_FIELDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(feature = "test-utils")]
+use test_utils::TEST_DERIVE_NODES;
 #[cfg(feature = "test-utils")]
 use test_utils::TEST_EQUIVALENCE_PROBES;
 
@@ -853,6 +862,8 @@ pub struct LogicalProperties {
     pub domains: BTreeMap<usize, ProvenDomain>,
     /// Sorted disjoint classes of non-null, representation-preserving equalities.
     pub equivalences: Vec<Vec<usize>>,
+    /// Bounded canonical functional dependencies over output slots (`X -> Y`).
+    pub functional_deps: FunctionalDepSet,
     /// Longest proven leading order of direct output slots.
     pub ordering: Vec<OrderKey>,
 }
@@ -881,6 +892,36 @@ impl LogicalProperties {
 
     pub fn is_contradictory(&self) -> bool {
         self.max_rows == Some(0)
+    }
+
+    /// Compute the attribute closure of `seed` using an explicit output column count when
+    /// `self.schema` has not yet been attached during node construction.
+    pub(super) fn fd_closure_with_width(
+        &self,
+        seed: &[usize],
+        schema_len: usize,
+    ) -> BTreeSet<usize> {
+        self.functional_deps.closure(
+            seed,
+            &self.constants,
+            &self.equivalences,
+            Some(&self.unique_keys),
+            self.max_rows.is_some_and(|n| n <= 1),
+            schema_len,
+        )
+    }
+
+    /// Compute the attribute closure of `seed` under all proven constants, equivalences,
+    /// functional dependencies, and candidate unique keys.
+    pub fn fd_closure(&self, seed: &[usize]) -> BTreeSet<usize> {
+        let schema_len = self.schema.as_deref().map_or(0, Schema::len);
+        self.fd_closure_with_width(seed, schema_len)
+    }
+
+    /// Returns true when every pair of rows agreeing on `determinant` under SQL
+    /// `IS NOT DISTINCT FROM` is proven to agree on `dependent`.
+    pub fn functionally_determines(&self, determinant: &[usize], dependent: usize) -> bool {
+        self.fd_closure(determinant).contains(&dependent)
     }
 
     fn domain_or_all(&self, slot: usize, dt: &DataType) -> ProvenDomain {
@@ -1032,6 +1073,8 @@ impl LogicalProperties {
         #[cfg(feature = "test-utils")]
         TEST_EQUIVALENCE_PROBES.set(TEST_EQUIVALENCE_PROBES.get() + representatives.len());
         let mut classes = BTreeMap::<usize, Vec<usize>>::new();
+        let mut first_output_slot = vec![None; input.len()];
+        let mut computed_exprs: Vec<(usize, &Expr)> = Vec::new();
         for (i, (expr, f)) in exprs.iter().zip(&output.fields).enumerate() {
             if let Some(v) = resolved_constant(expr, input, &self.constants, &resolve)
                 && f.data_type == v.data_type()
@@ -1042,10 +1085,32 @@ impl LogicalProperties {
             if let Some(d) = domain.filter(|d| d.data_type() == &f.data_type) {
                 p.record_domain(i, d);
             }
+            let inner = unalias(expr);
+            let direct_src = if matches!(inner, Expr::Column { .. }) {
+                resolve(inner)
+            } else {
+                if !matches!(inner, Expr::Literal(_)) && computed_exprs.len() < MAX_FUNCTIONAL_DEPS
+                {
+                    computed_exprs.push((i, inner));
+                }
+                None
+            };
+            if let Some(src) = direct_src
+                && input.field(src).data_type == f.data_type
+            {
+                if let Some(first) = first_output_slot[src] {
+                    if p.functional_deps.len() < MAX_FUNCTIONAL_DEPS {
+                        p.functional_deps.insert(vec![first], vec![i]);
+                        p.functional_deps.insert(vec![i], vec![first]);
+                    }
+                } else {
+                    first_output_slot[src] = Some(i);
+                }
+            }
             if nn {
                 p.non_null.insert(i);
                 if is_substitutable_eq_type(&f.data_type)
-                    && let Some(src) = resolve(unalias(expr))
+                    && let Some(src) = direct_src
                     && input.field(src).data_type == f.data_type
                 {
                     #[cfg(feature = "test-utils")]
@@ -1057,6 +1122,28 @@ impl LogicalProperties {
         }
         p.equivalences = classes.into_values().filter(|c| c.len() > 1).collect();
         p.equivalences.sort_unstable_by_key(|c| c[0]);
+        if !self.functional_deps.is_empty() {
+            let remapped = self
+                .functional_deps
+                .remap(|src| first_output_slot.get(src).copied().flatten());
+            for fd in remapped.iter() {
+                p.functional_deps
+                    .insert(fd.determinant.clone(), fd.dependent.clone());
+            }
+        }
+        for (out_idx, expr) in computed_exprs {
+            if p.functional_deps.len() >= MAX_FUNCTIONAL_DEPS {
+                break;
+            }
+            if let Some(in_slots) = fd::deterministic_expr_input_slots(expr, input, &resolve)
+                && let Some(out_det) = in_slots
+                    .into_iter()
+                    .map(|src| first_output_slot.get(src).copied().flatten())
+                    .collect::<Option<Vec<_>>>()
+            {
+                p.functional_deps.insert(out_det, vec![out_idx]);
+            }
+        }
         p
     }
 
@@ -1109,6 +1196,7 @@ impl LogicalProperties {
         }
         let output = |i| outputs[i];
         p.unique_keys = self.unique_keys.remap(output);
+        p.functional_deps = self.functional_deps.remap(output);
         for class in &self.equivalences {
             let mut mapped: Vec<_> = class.iter().copied().filter_map(output).collect();
             if mapped.len() > 1 {
@@ -1125,15 +1213,36 @@ impl LogicalProperties {
     }
 
     pub fn with_ctes(plan: &LogicalPlan, ctes: &HashMap<u64, LogicalPlan>) -> Self {
-        Self::derive_in(plan, ctes, &mut HashMap::new())
+        Self::derive_in(
+            plan,
+            ctes,
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+            &mut HashSet::new(),
+            0,
+        )
     }
 
     pub fn in_scope(plan: &LogicalPlan, scope: &HashMap<u64, Self>) -> Self {
-        Self::derive_in(plan, &HashMap::new(), &mut scope.clone())
+        Self::derive_in(
+            plan,
+            &HashMap::new(),
+            &mut scope.clone(),
+            &mut HashMap::new(),
+            &mut HashSet::new(),
+            0,
+        )
     }
 
     pub fn in_scope_mut(plan: &LogicalPlan, scope: &mut HashMap<u64, Self>) -> Self {
-        Self::derive_in(plan, &HashMap::new(), scope)
+        Self::derive_in(
+            plan,
+            &HashMap::new(),
+            scope,
+            &mut HashMap::new(),
+            &mut HashSet::new(),
+            0,
+        )
     }
 
     #[stacksafe::stacksafe]
@@ -1141,17 +1250,33 @@ impl LogicalProperties {
         plan: &LogicalPlan,
         ctes: &HashMap<u64, LogicalPlan>,
         scoped: &mut HashMap<u64, Self>,
+        cte_cache: &mut HashMap<u64, Self>,
+        visiting: &mut HashSet<u64>,
+        shadow_depth: usize,
     ) -> Self {
+        #[cfg(feature = "test-utils")]
+        TEST_DERIVE_NODES.set(TEST_DERIVE_NODES.get() + 1);
         match plan {
             LogicalPlan::CteRef { id, schema } => {
                 if let Some(p) = scoped.get(id) {
                     return p.for_cte_consumer(schema);
                 }
-                let p = if let Some(def) = ctes.get(id) {
+                if shadow_depth == 0
+                    && let Some(p) = cte_cache.get(id)
+                {
+                    return p.for_cte_consumer(schema);
+                }
+                if visiting.contains(id) {
                     // Unknown for recursive references, including malformed cyclic IR.
-                    scoped.insert(*id, Self::default());
-                    let p = Self::derive_in(def, ctes, scoped);
-                    scoped.remove(id);
+                    return Self::default().for_cte_consumer(schema);
+                }
+                let p = if let Some(def) = ctes.get(id) {
+                    visiting.insert(*id);
+                    let p = Self::derive_in(def, ctes, scoped, cte_cache, visiting, shadow_depth);
+                    visiting.remove(id);
+                    if shadow_depth == 0 {
+                        cte_cache.insert(*id, p.clone());
+                    }
                     p
                 } else {
                     Self::default()
@@ -1161,13 +1286,15 @@ impl LogicalProperties {
             LogicalPlan::WithCtes { ctes: defs, body } => {
                 let mut restore = Vec::with_capacity(defs.len());
                 let mut safe = true;
+                let inner_shadow = shadow_depth + 1;
                 for def in defs {
                     restore.push((def.id, scoped.insert(def.id, Self::default())));
-                    let p = Self::derive_in(&def.plan, ctes, scoped);
+                    let p =
+                        Self::derive_in(&def.plan, ctes, scoped, cte_cache, visiting, inner_shadow);
                     safe &= p.infallible;
                     scoped.insert(def.id, p);
                 }
-                let mut p = Self::derive_in(body, ctes, scoped);
+                let mut p = Self::derive_in(body, ctes, scoped, cte_cache, visiting, inner_shadow);
                 p.infallible &= safe;
                 for (id, previous) in restore.into_iter().rev() {
                     if let Some(previous) = previous {
@@ -1182,7 +1309,9 @@ impl LogicalProperties {
                 plan,
                 plan.children()
                     .into_iter()
-                    .map(|child| Self::derive_in(child, ctes, scoped))
+                    .map(|child| {
+                        Self::derive_in(child, ctes, scoped, cte_cache, visiting, shadow_depth)
+                    })
                     .collect(),
             ),
         }
@@ -1300,6 +1429,16 @@ impl LogicalProperties {
                     let mut p = child.project(group_exprs, &input, schema);
                     p.min_rows = p.min_rows.min(1);
                     p.set_candidate_keys(vec![(0..group_exprs.len()).collect()]);
+                    if !aggr_exprs.is_empty() {
+                        let key_det = p
+                            .unique_keys
+                            .iter()
+                            .next()
+                            .map(<[usize]>::to_vec)
+                            .unwrap_or_else(|| (0..group_exprs.len()).collect());
+                        p.functional_deps
+                            .insert(key_det, (group_exprs.len()..schema.len()).collect());
+                    }
                     p
                 };
                 for (i, e) in aggr_exprs.iter().enumerate() {
@@ -1413,6 +1552,18 @@ impl LogicalProperties {
                 }
                 p
             }
+            Unnest { .. } => {
+                let child = next();
+                let empty = child.is_contradictory();
+                let mut p = Self {
+                    functional_deps: child.functional_deps,
+                    ..Self::default()
+                };
+                if empty {
+                    p.max_rows = Some(0);
+                }
+                p
+            }
             _ => Self::default(),
         }
     }
@@ -1433,7 +1584,41 @@ impl LogicalProperties {
         self.unique_keys.iter()
     }
 
-    fn set_candidate_keys(&mut self, keys: Vec<Vec<usize>>) {
+    fn set_candidate_keys(&mut self, mut keys: Vec<Vec<usize>>) {
+        if !self.functional_deps.is_empty() || !self.equivalences.is_empty() {
+            for key in &mut keys {
+                key.retain(|i| !self.constants.contains_key(i));
+                key.sort_unstable();
+                key.dedup();
+                if key.len() <= 1 {
+                    continue;
+                }
+                let mut idx = key.len();
+                while idx > 0 && key.len() > 1 {
+                    idx -= 1;
+                    let candidate = key[idx];
+                    let without: Vec<usize> = key
+                        .iter()
+                        .copied()
+                        .filter(|&slot| slot != candidate)
+                        .collect();
+                    if self
+                        .functional_deps
+                        .closure(
+                            &without,
+                            &self.constants,
+                            &self.equivalences,
+                            None,
+                            false,
+                            0,
+                        )
+                        .contains(&candidate)
+                    {
+                        key.remove(idx);
+                    }
+                }
+            }
+        }
         self.unique_keys = UniqueKeySet::canonical(keys, &self.constants);
     }
 
@@ -1894,6 +2079,7 @@ pub mod test_utils {
 
     std::thread_local! {
         pub static TEST_EQUIVALENCE_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub static TEST_DERIVE_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     pub fn index_sizes(index: &SchemaSlotIndex<'_>) -> (usize, usize) {

@@ -915,4 +915,309 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn project_functional_deps_respect_determinism_and_substitutable_types() {
+        let base_schema = Schema::new(vec![
+            Field::new("x", DataType::Int64, true),
+            Field::new("f", DataType::Float64, true),
+        ]);
+        let scan = LogicalPlan::TableScan(TableScanSpec::new("t", base_schema.clone()));
+        let proj_schema = Schema::new(vec![
+            Field::new("x", DataType::Int64, true),
+            Field::new("x_plus_1", DataType::Int64, true),
+            Field::new("x_copy", DataType::Int64, true),
+            Field::new("f", DataType::Float64, true),
+            Field::new("f_text", DataType::Utf8, true),
+            Field::new("sampled", DataType::Int64, true),
+        ]);
+        let proj = LogicalPlan::Project {
+            input: Box::new(scan),
+            exprs: vec![
+                col_ref(base_schema.field(0)),
+                col_ref(base_schema.field(0)).add(lit(1i64)),
+                col_ref(base_schema.field(0)).alias("x_copy"),
+                col_ref(base_schema.field(1)),
+                cast(col_ref(base_schema.field(1)), DataType::Utf8),
+                scalar_fn(
+                    ScalarFunc::SamplePriority,
+                    vec![col_ref(base_schema.field(0)), lit(1i64), lit(42i64)],
+                ),
+            ],
+            schema: proj_schema,
+        };
+        let props = LogicalProperties::derive(&proj);
+        // Deterministic integer expression and duplicate direct column copy produce FDs.
+        assert!(props.functionally_determines(&[0], 1));
+        assert!(props.functionally_determines(&[0], 2));
+        assert!(props.functionally_determines(&[2], 1));
+        // Float input (-0.0 vs +0.0) must NOT derive computed expression FD `f -> CAST(f AS
+        // VARCHAR)`.
+        assert!(!props.functionally_determines(&[3], 4));
+        // Non-deterministic scalar function (`SamplePriority`) must NOT derive an FD.
+        assert!(!props.functionally_determines(&[0], 5));
+    }
+
+    #[test]
+    fn aggregate_tightens_unique_keys_via_functional_deps() {
+        let base_schema = integers(&["k", "v"]);
+        let scan = LogicalPlan::TableScan(TableScanSpec::new("t", base_schema.clone()));
+        let proj_schema = integers(&["k", "k1", "v"]);
+        let proj = LogicalPlan::Project {
+            input: Box::new(scan),
+            exprs: vec![
+                col_ref(base_schema.field(0)),
+                col_ref(base_schema.field(0)).add(lit(1i64)).alias("k1"),
+                col_ref(base_schema.field(1)),
+            ],
+            schema: proj_schema.clone(),
+        };
+        let agg_schema = integers(&["k", "k1", "cnt"]);
+        let agg = LogicalPlan::Aggregate {
+            input: Box::new(proj),
+            group_exprs: vec![col_ref(proj_schema.field(0)), col_ref(proj_schema.field(1))],
+            grouping_sets: Vec::new(),
+            aggr_exprs: vec![count_star().alias("cnt")],
+            default_groups: Vec::new(),
+            schema: agg_schema,
+        };
+        let props = LogicalProperties::derive(&agg);
+        // `{k} -> {k1}` shrinks candidate key `[k, k1]` down to `[k]`.
+        assert!(props.unique_on(&[0]));
+        assert!(props.functionally_determines(&[0], 1));
+        assert!(props.functionally_determines(&[0], 2));
+    }
+
+    #[test]
+    fn outer_join_null_padded_side_functional_dep_soundness() {
+        // Left table: (lk, lv)
+        let left_schema = integers(&["lk", "lv"]);
+        let left = LogicalPlan::TableScan(TableScanSpec::new("l", left_schema.clone()));
+
+        // Right table: (rk, r_const, r_nn_k, r_nn_val, r_null_k, r_null_val)
+        // - r_const = 42 (constant: empty determinant `{} -> r_const`)
+        // - r_nn_k IS NOT NULL and `{r_nn_k} -> {r_nn_val}` (non-null determinant)
+        // - r_null_k is nullable and `{r_null_k} -> {r_null_val}` (nullable determinant)
+        let r_base_schema = integers(&["rk", "r_nn_k", "r_null_k"]);
+        let r_scan = LogicalPlan::TableScan(TableScanSpec::new("r", r_base_schema.clone()));
+        let r_filtered = LogicalPlan::Filter {
+            input: Box::new(r_scan),
+            predicate: is_not_null(col_ref(r_base_schema.field(1))),
+        };
+        let r_proj_schema = integers(&[
+            "rk",
+            "r_const",
+            "r_nn_k",
+            "r_nn_val",
+            "r_null_k",
+            "r_null_val",
+        ]);
+        let right = LogicalPlan::Project {
+            input: Box::new(r_filtered),
+            exprs: vec![
+                col_ref(r_base_schema.field(0)),
+                lit(42i64).alias("r_const"),
+                col_ref(r_base_schema.field(1)),
+                col_ref(r_base_schema.field(1))
+                    .add(lit(10i64))
+                    .alias("r_nn_val"),
+                col_ref(r_base_schema.field(2)),
+                col_ref(r_base_schema.field(2))
+                    .add(lit(20i64))
+                    .alias("r_null_val"),
+            ],
+            schema: r_proj_schema.clone(),
+        };
+        // Verify all three FDs hold on `right` itself before the outer join.
+        let r_props = LogicalProperties::derive(&right);
+        assert!(r_props.functionally_determines(&[], 1));
+        assert!(r_props.functionally_determines(&[2], 3));
+        assert!(r_props.functionally_determines(&[4], 5));
+
+        let join_schema = left_schema.merge(&r_proj_schema);
+        let left_join = LogicalPlan::Join {
+            left: Box::new(left.clone()),
+            right: Box::new(right.clone()),
+            kind: JoinKind::Regular(JoinType::Left),
+            condition: Some(col_ref(left_schema.field(0)).eq(col_ref(r_proj_schema.field(0)))),
+            schema: join_schema.clone(),
+        };
+        let props = LogicalProperties::derive(&left_join);
+        // Offset of right columns is 2:
+        // slot 3 = r_const, slot 4 = r_nn_k, slot 5 = r_nn_val, slot 6 = r_null_k, slot 7 =
+        // r_null_val.
+        // 1. Constant FD `{} -> r_const` MUST NOT survive NULL-padding (42 vs NULL).
+        assert!(!props.functionally_determines(&[], 3));
+        // 2. Nullable-determinant FD `{r_null_k} -> {r_null_val}` MUST NOT survive NULL-padding.
+        assert!(!props.functionally_determines(&[6], 7));
+        // 3. Non-null-determinant FD `{r_nn_k} -> {r_nn_val}` DOES survive NULL-padding.
+        assert!(props.functionally_determines(&[4], 5));
+
+        // Now test unique right key (`GROUP BY rk`) with and without residual predicate on LEFT
+        // JOIN.
+        let r_agg_schema = integers(&["rk", "cnt"]);
+        let r_unique = LogicalPlan::Aggregate {
+            input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
+                "r",
+                r_base_schema.clone(),
+            ))),
+            group_exprs: vec![col_ref(r_base_schema.field(0))],
+            grouping_sets: Vec::new(),
+            aggr_exprs: vec![count_star().alias("cnt")],
+            default_groups: Vec::new(),
+            schema: r_agg_schema.clone(),
+        };
+        let lj_schema = left_schema.merge(&r_agg_schema);
+        let lj_pure = LogicalPlan::Join {
+            left: Box::new(left.clone()),
+            right: Box::new(r_unique.clone()),
+            kind: JoinKind::Regular(JoinType::Left),
+            condition: Some(col_ref(left_schema.field(0)).eq(col_ref(r_agg_schema.field(0)))),
+            schema: lj_schema.clone(),
+        };
+        let lj_pure_props = LogicalProperties::derive(&lj_pure);
+        assert!(lj_pure_props.functionally_determines(&[0], 2));
+        assert!(lj_pure_props.functionally_determines(&[0], 3));
+
+        // Adding a residual referencing `lv` breaks `lk -> r.cnt` on LEFT JOIN.
+        let lj_residual = LogicalPlan::Join {
+            left: Box::new(left),
+            right: Box::new(r_unique),
+            kind: JoinKind::Regular(JoinType::Left),
+            condition: Some(
+                col_ref(left_schema.field(0))
+                    .eq(col_ref(r_agg_schema.field(0)))
+                    .and(col_ref(left_schema.field(1)).gt(col_ref(r_agg_schema.field(1)))),
+            ),
+            schema: lj_schema,
+        };
+        let lj_res_props = LogicalProperties::derive(&lj_residual);
+        assert!(!lj_res_props.functionally_determines(&[0], 3));
+    }
+
+    #[test]
+    fn union_functional_deps_drop_overlapping_and_preserve_disjoint_or_shared_eq() {
+        let schema = integers(&["k", "v"]);
+
+        // 1. Overlapping branches: (1, 10) UNION ALL (1, 20) MUST NOT claim `{k} -> {v}`.
+        let overlap = LogicalPlan::Union {
+            inputs: vec![
+                LogicalPlan::Values {
+                    schema: schema.clone(),
+                    rows: vec![vec![ScalarValue::Int64(1), ScalarValue::Int64(10)]],
+                },
+                LogicalPlan::Values {
+                    schema: schema.clone(),
+                    rows: vec![vec![ScalarValue::Int64(1), ScalarValue::Int64(20)]],
+                },
+            ],
+            schema: schema.clone(),
+        };
+        let overlap_props = LogicalProperties::derive(&overlap);
+        assert!(!overlap_props.functionally_determines(&[0], 1));
+
+        // 2. Domain-disjoint branches: (1, 10) UNION ALL (2, 20) preserves `{k} -> {v}`.
+        let disjoint = LogicalPlan::Union {
+            inputs: vec![
+                LogicalPlan::Values {
+                    schema: schema.clone(),
+                    rows: vec![vec![ScalarValue::Int64(1), ScalarValue::Int64(10)]],
+                },
+                LogicalPlan::Values {
+                    schema: schema.clone(),
+                    rows: vec![vec![ScalarValue::Int64(2), ScalarValue::Int64(20)]],
+                },
+            ],
+            schema: schema.clone(),
+        };
+        let disjoint_props = LogicalProperties::derive(&disjoint);
+        assert!(disjoint_props.functionally_determines(&[0], 1));
+
+        // 3. Common column equivalence (`k = v` in every branch) survives UNION ALL.
+        let scan1 = LogicalPlan::Filter {
+            input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
+                "t1",
+                schema.clone(),
+            ))),
+            predicate: col_ref(schema.field(0)).eq(col_ref(schema.field(1))),
+        };
+        let scan2 = LogicalPlan::Filter {
+            input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
+                "t2",
+                schema.clone(),
+            ))),
+            predicate: col_ref(schema.field(0)).eq(col_ref(schema.field(1))),
+        };
+        let eq_union = LogicalPlan::Union {
+            inputs: vec![scan1, scan2],
+            schema: schema.clone(),
+        };
+        let eq_props = LogicalProperties::derive(&eq_union);
+        assert!(eq_props.functionally_determines(&[0], 1));
+        assert!(eq_props.functionally_determines(&[1], 0));
+
+        // 4. Single live branch (second branch contradictory) preserves FDs verbatim.
+        let single_live = LogicalPlan::Union {
+            inputs: vec![
+                LogicalPlan::Project {
+                    input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
+                        "t1",
+                        integers(&["k"]),
+                    ))),
+                    exprs: vec![col("k"), col("k").add(lit(5i64)).alias("v")],
+                    schema: schema.clone(),
+                },
+                LogicalPlan::empty(schema.clone()),
+            ],
+            schema,
+        };
+        let single_props = LogicalProperties::derive(&single_live);
+        assert!(single_props.functionally_determines(&[0], 1));
+    }
+
+    #[test]
+    fn diamond_cte_with_ctes_scales_linearly_not_exponentially() {
+        use std::collections::HashMap;
+
+        let schema = integers(&["k", "v"]);
+        let mut ctes: HashMap<u64, LogicalPlan> = HashMap::new();
+        ctes.insert(
+            0,
+            LogicalPlan::Filter {
+                input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
+                    "base",
+                    schema.clone(),
+                ))),
+                predicate: col_ref(schema.field(0)).eq(col_ref(schema.field(1))),
+            },
+        );
+        for level in 1..=20u64 {
+            let prev = LogicalPlan::CteRef {
+                id: level - 1,
+                schema: schema.clone(),
+            };
+            ctes.insert(
+                level,
+                LogicalPlan::Union {
+                    inputs: vec![prev.clone(), prev],
+                    schema: schema.clone(),
+                },
+            );
+        }
+        let root = LogicalPlan::CteRef {
+            id: 20,
+            schema: schema.clone(),
+        };
+
+        TEST_DERIVE_NODES.set(0);
+        let props = LogicalProperties::with_ctes(&root, &ctes);
+        let visits = TEST_DERIVE_NODES.get();
+        // Without caching, a 20-layer diamond visits > 2^20 (> 1,000,000) nodes.
+        assert!(
+            visits < 120,
+            "expected O(D) derivation on 20-layer diamond CTE, got {visits} visits"
+        );
+        assert!(props.functionally_determines(&[0], 1));
+        assert!(props.functionally_determines(&[1], 0));
+    }
 }
