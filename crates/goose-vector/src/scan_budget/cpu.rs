@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! CPU time charged to a query using calling-thread CPU clocks retired on scope exit.
+//! CPU time charged to a query using calling-thread CPU clocks retired periodically and on exit.
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -70,8 +70,19 @@ struct WorkerCpu {
     available: bool,
 }
 
+/// Minimum calling-thread CPU time between periodic flushes of an active scope.
+const FLUSH_INTERVAL_NS: u64 = 10_000_000;
+/// Upper bound on adaptive sampling stride between periodic CPU clock checks.
+const MAX_FLUSH_STRIDE: u32 = 64;
+
 type Ledger = Arc<Mutex<CpuState>>;
-type ActiveScope = (Ledger, u64, Arc<str>);
+struct ActiveScope {
+    ledger: Ledger,
+    start: u64,
+    label: Arc<str>,
+    until_sample: u32,
+    stride: u32,
+}
 thread_local! {
     static ACTIVE: RefCell<Option<ActiveScope>> = const { RefCell::new(None) };
     static THREAD_INFO: (Arc<str>, Arc<ThreadFlowSlot>) = {
@@ -139,6 +150,17 @@ fn decode_flow_op(encoded: u32) -> Option<u32> {
     encoded.checked_sub(1)
 }
 
+fn retire_delta(ledger: &Ledger, label: &Arc<str>, delta: u64) {
+    if delta == 0 {
+        return;
+    }
+    let mut state = ledger.lock().expect("CPU ledger");
+    state.retired_ns = state.retired_ns.saturating_add(delta);
+    if let Some(entry) = state.threads.get_mut(label) {
+        entry.retired_ns = entry.retired_ns.saturating_add(delta);
+    }
+}
+
 fn begin(ledger: Ledger) -> Option<ActiveScope> {
     let start = goose_ir::GlobalContext::current().thread_cpu_time_ns()?;
     let (label, slot) = current_thread_info();
@@ -157,25 +179,87 @@ fn begin(ledger: Ledger) -> Option<ActiveScope> {
         });
     entry.active_count += 1;
     drop(state);
-    Some((ledger, start, label))
+    Some(ActiveScope {
+        ledger,
+        start,
+        label,
+        until_sample: 1,
+        stride: 1,
+    })
 }
 
-fn finish((ledger, start, label): ActiveScope) -> Ledger {
+fn finish(active: ActiveScope) -> Ledger {
     let delta = goose_ir::GlobalContext::current()
         .thread_cpu_time_ns()
-        .map(|end| end.saturating_sub(start));
-    let mut state = ledger.lock().expect("CPU ledger");
+        .map(|end| end.saturating_sub(active.start));
+    let mut state = active.ledger.lock().expect("CPU ledger");
     if let Some(delta) = delta {
         state.retired_ns = state.retired_ns.saturating_add(delta);
     }
-    if let Some(entry) = state.threads.get_mut(&label) {
+    if let Some(entry) = state.threads.get_mut(&active.label) {
         entry.active_count = entry.active_count.saturating_sub(1);
         if let Some(delta) = delta {
             entry.retired_ns = entry.retired_ns.saturating_add(delta);
         }
     }
     drop(state);
-    ledger
+    active.ledger
+}
+
+/// Flushes accumulated CPU time for the calling thread's active query scope into its ledger.
+///
+/// Reads only the calling thread's own CPU clock so long-running operators publish live CPU
+/// progress without cross-thread clock reads.
+pub fn flush_active_query_cpu() {
+    ACTIVE.with_borrow_mut(|slot| {
+        let Some(active) = slot.as_mut() else {
+            return;
+        };
+        let Some(now) = goose_ir::GlobalContext::current().thread_cpu_time_ns() else {
+            return;
+        };
+        let delta = now.saturating_sub(active.start);
+        active.start = active.start.max(now);
+        active.until_sample = active.stride;
+        retire_delta(&active.ledger, &active.label, delta);
+    });
+}
+
+/// Periodically flushes accumulated CPU time for the calling thread's active query scope.
+///
+/// Uses an adaptive call stride and a 10 ms CPU-time threshold to avoid per-batch clock
+/// syscalls and ledger lock contention while keeping live progress reporting up to date.
+#[inline]
+pub fn maybe_flush_active_query_cpu() {
+    ACTIVE.with_borrow_mut(|slot| {
+        let Some(active) = slot.as_mut() else {
+            return;
+        };
+        if active.until_sample > 1 {
+            active.until_sample -= 1;
+            return;
+        }
+        let Some(now) = goose_ir::GlobalContext::current().thread_cpu_time_ns() else {
+            active.until_sample = MAX_FLUSH_STRIDE;
+            return;
+        };
+        let delta = now.saturating_sub(active.start);
+        if delta >= FLUSH_INTERVAL_NS {
+            active.start = active.start.max(now);
+            if delta >= FLUSH_INTERVAL_NS * 4 {
+                active.stride = 1;
+            } else if delta >= FLUSH_INTERVAL_NS * 2 {
+                active.stride = (active.stride / 2).max(1);
+            }
+            active.until_sample = active.stride;
+            retire_delta(&active.ledger, &active.label, delta);
+        } else {
+            if delta < FLUSH_INTERVAL_NS / 4 {
+                active.stride = (active.stride * 2).min(MAX_FLUSH_STRIDE);
+            }
+            active.until_sample = active.stride;
+        }
+    });
 }
 
 /// Restores the previous query when the pool executes a nested driver on this thread.
@@ -196,7 +280,7 @@ impl ScanByteBudget {
         let ledger = self.1.as_ref().map(|s| &s.cpu);
         let same = ACTIVE.with_borrow(|active| match (active, ledger) {
             (None, None) => true,
-            (Some((old, _, _)), Some(new)) => Arc::ptr_eq(old, new),
+            (Some(old), Some(new)) => Arc::ptr_eq(&old.ledger, new),
             _ => false,
         });
         if same {
