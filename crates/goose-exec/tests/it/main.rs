@@ -25,3 +25,4 @@ mod rows;
 mod scale_components;
 mod tests_wire_codec;
 mod window_join_setops_edge_cases;
+mod work_lease_and_dag;

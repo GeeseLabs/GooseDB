@@ -990,6 +990,7 @@ pub(super) fn feed_sink_with_bytes(
     }
     drop(_flow_op);
     drop(_span);
+    goose_vector::maybe_flush_active_query_cpu();
     crate::pool::credit::checkpoint(None)?;
     Ok(())
 }

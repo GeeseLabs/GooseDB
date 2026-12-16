@@ -12,12 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod adaptive;
+pub(super) mod adaptive;
 #[cfg(feature = "bench-internals")]
 pub mod bench_support;
-pub(crate) mod copartition_join;
 mod count_distinct;
-mod exec;
+pub(super) mod exec;
 mod extended;
 mod filtered;
 mod fused_decimal;
@@ -25,16 +24,16 @@ mod index_budget;
 mod moments;
 mod numeric;
 mod ordered;
-mod packed;
+pub(super) mod packed;
 mod probe;
 pub(crate) mod rollup;
 #[cfg(test)]
 mod scaling_tests;
-mod shared;
+pub(super) mod shared;
 mod shifted_sum;
-mod slot;
+pub(super) mod slot;
 pub(crate) mod spill;
-mod table;
+pub(super) mod table;
 #[cfg(test)]
 mod tests;
 

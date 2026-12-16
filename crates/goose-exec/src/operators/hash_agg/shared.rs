@@ -47,8 +47,8 @@ use goose_vector::StringBuffer;
 use goose_vector::StringView;
 use goose_vector::Vector;
 
-pub(super) use self::finalize::*;
-pub(super) use self::stage::*;
+pub(in crate::operators) use self::finalize::*;
+pub(in crate::operators) use self::stage::*;
 use super::adaptive::AdaptiveState;
 use super::adaptive::DriverAggState;
 use super::adaptive::run_partition_merge_tasks;
@@ -93,7 +93,7 @@ pub(super) fn compute_radix_partitions(
 }
 
 /// Saved pre-aggregated tables retained when a driver switches into lock-free radix scatter.
-pub(super) enum SavedLocal {
+pub(in crate::operators) enum SavedLocal {
     I64(Vec<I64AggTable>),
     Utf8(Vec<Utf8AggTable>),
     Row(Vec<GenericAggTable>),

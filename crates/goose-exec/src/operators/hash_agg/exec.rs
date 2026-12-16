@@ -88,7 +88,10 @@ fn agg_entry_bytes(spec: &AggSpec) -> usize {
     }
 }
 
-pub(super) fn est_agg_entry_bytes(key_types: &[DataType], agg_specs: &[AggSpec]) -> usize {
+pub(in crate::operators) fn est_agg_entry_bytes(
+    key_types: &[DataType],
+    agg_specs: &[AggSpec],
+) -> usize {
     // 16 bytes base accounts for open-addressing slot (~6 B at 0.7 load) + stored 8 B hash.
     let keys: usize = key_types.iter().map(key_entry_bytes).sum();
     let accs: usize = agg_specs.iter().map(agg_entry_bytes).sum();
@@ -98,7 +101,7 @@ pub(super) fn est_agg_entry_bytes(key_types: &[DataType], agg_specs: &[AggSpec])
 /// Estimated logical bytes per group in an `AggHashTable`,
 /// derived from the concrete `GroupKeyStore` layout (stored key width, stored hash, packed key
 /// word for multi-column fixed keys), accumulator columns, and open-addressing slots.
-pub(super) fn est_table_logical_entry_bytes(
+pub(in crate::operators) fn est_table_logical_entry_bytes(
     key_types: &[DataType],
     agg_specs: &[AggSpec],
 ) -> usize {
@@ -295,7 +298,7 @@ impl IngestValues {
 /// Shared coordinator for adaptive morsel-driven local & partitioned HashAggregation.
 #[derive(Clone)]
 pub struct HashAggExec {
-    pub(super) memory_pool: Option<Arc<crate::memory_pool::MemoryPool>>,
+    pub(in crate::operators) memory_pool: Option<Arc<crate::memory_pool::MemoryPool>>,
     use_radix: bool,
     keep_radix_for_spill: bool,
     radix_partitions: usize,
@@ -1463,7 +1466,7 @@ impl HashAggExec {
         self.radix_finalize_stats.note()
     }
 
-    pub(super) fn radix_finalize_stats(&self) -> &shared::RadixFinalizeStats {
+    pub(in crate::operators) fn radix_finalize_stats(&self) -> &shared::RadixFinalizeStats {
         &self.radix_finalize_stats
     }
 

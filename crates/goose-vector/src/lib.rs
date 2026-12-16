@@ -42,6 +42,8 @@ pub use scan_budget::ThreadFlowOpGuard;
 pub use scan_budget::WorkerScanSnapshot;
 pub use scan_budget::current_thread_flow_op;
 pub use scan_budget::enter_thread_flow_op;
+pub use scan_budget::flush_active_query_cpu;
+pub use scan_budget::maybe_flush_active_query_cpu;
 pub mod batch;
 pub mod bitmap;
 pub mod buffer;

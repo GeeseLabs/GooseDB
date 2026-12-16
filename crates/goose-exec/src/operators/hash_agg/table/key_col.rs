@@ -20,14 +20,14 @@ use super::*;
 // Multi-Column Zero-Copy Columnar Key Columns
 // ============================================================================
 
-pub(in super::super) enum ResolvedKeyVec<'a> {
+pub(in crate::operators) enum ResolvedKeyVec<'a> {
     Borrowed(&'a FlatVector),
     Owned(FlatVector),
     Const(&'a ScalarValue),
 }
 
 impl<'a> ResolvedKeyVec<'a> {
-    pub(in super::super) fn from_vector(v: &'a Vector) -> Self {
+    pub(in crate::operators) fn from_vector(v: &'a Vector) -> Self {
         match v {
             Vector::Flat(f) => Self::Borrowed(f),
             Vector::Dictionary(_) => Self::Owned(v.to_flat()),
@@ -35,7 +35,7 @@ impl<'a> ResolvedKeyVec<'a> {
         }
     }
 
-    pub(in super::super) fn as_reader(&self) -> KeyColReader<'_> {
+    pub(in crate::operators) fn as_reader(&self) -> KeyColReader<'_> {
         match self {
             Self::Borrowed(f) => KeyColReader::from_flat(f),
             Self::Owned(f) => KeyColReader::from_flat(f),
@@ -199,7 +199,7 @@ impl<'a> KeyColReader<'a> {
     }
 }
 
-pub(in super::super) enum StoredKeyCol {
+pub(in crate::operators) enum StoredKeyCol {
     Fixed {
         values: goose_vector::FixedColumnBuilder,
         /// Bitwise OR of all non-null signed 64-bit keys seen so far; branchless
@@ -435,7 +435,7 @@ impl StoredKeyCol {
     /// Compares two stored keys after `prepare_emit()` has moved each side's string arena slabs
     /// into its `StringBuffer` backing vector.
     #[inline]
-    pub(in super::super) fn eq_emitted(
+    pub(in crate::operators) fn eq_emitted(
         &self,
         gid: usize,
         self_bufs: &[StringBuffer],
@@ -516,7 +516,7 @@ impl StoredKeyCol {
         }
     }
 
-    pub(in super::super) fn has_nulls(&self) -> bool {
+    pub(in crate::operators) fn has_nulls(&self) -> bool {
         match self {
             Self::Fixed { values, .. } => values.has_null(),
             Self::Bytes { has_null, .. } => *has_null,
@@ -524,7 +524,7 @@ impl StoredKeyCol {
     }
 
     #[inline]
-    pub(in super::super) fn is_null(&self, gid: usize) -> bool {
+    pub(in crate::operators) fn is_null(&self, gid: usize) -> bool {
         match self {
             Self::Fixed { values, .. } => {
                 let (raw, valid) = values.view();
@@ -537,7 +537,7 @@ impl StoredKeyCol {
         }
     }
 
-    pub(in super::super) fn emit_slice(
+    pub(in crate::operators) fn emit_slice(
         &self,
         start: usize,
         len: usize,

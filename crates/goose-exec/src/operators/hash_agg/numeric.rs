@@ -89,46 +89,161 @@ pub(super) enum NumericAcc {
     },
 }
 
-impl NumericAcc {
-    pub(super) fn approx_memory_bytes(&self) -> usize {
-        match self {
-            Self::DecimalSum { sums, flags } => sums
-                .capacity()
-                .saturating_mul(std::mem::size_of::<i128>())
-                .saturating_add(flags.capacity()),
-            Self::DecimalLimbs { totals, counts, .. } => totals
-                .capacity()
-                .saturating_mul(std::mem::size_of::<WideDecimal>())
-                .saturating_add(counts.capacity().saturating_mul(std::mem::size_of::<u64>())),
-            Self::IntAvg { sums, counts } => sums
-                .capacity()
-                .saturating_mul(std::mem::size_of::<i128>())
-                .saturating_add(counts.capacity().saturating_mul(std::mem::size_of::<u64>())),
-            Self::Stddev { counts, means, m2s } => counts
-                .capacity()
-                .saturating_mul(std::mem::size_of::<u64>())
-                .saturating_add(means.capacity().saturating_mul(std::mem::size_of::<f64>()))
-                .saturating_add(m2s.capacity().saturating_mul(std::mem::size_of::<f64>())),
+#[inline]
+fn vec_bytes<T>(v: &Vec<T>) -> usize {
+    v.capacity().saturating_mul(std::mem::size_of::<T>())
+}
+
+macro_rules! for_each_vec_field {
+    ($acc:expr, |$v:ident| $body:expr) => {
+        match $acc {
+            Self::DecimalSum { sums, flags } => {
+                let $v = sums;
+                $body;
+                let $v = flags;
+                $body;
+            }
+            Self::DecimalLimbs { totals, counts, .. } => {
+                let $v = totals;
+                $body;
+                let $v = counts;
+                $body;
+            }
+            Self::IntAvg { sums, counts } => {
+                let $v = sums;
+                $body;
+                let $v = counts;
+                $body;
+            }
+            Self::Stddev { counts, means, m2s } => {
+                let $v = counts;
+                $body;
+                let $v = means;
+                $body;
+                let $v = m2s;
+                $body;
+            }
             Self::StddevCenteredInt {
                 counts,
                 origins,
                 means,
                 m2s,
-            } => counts
-                .capacity()
-                .saturating_mul(std::mem::size_of::<u64>())
-                .saturating_add(
-                    origins
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<i64>()),
-                )
-                .saturating_add(means.capacity().saturating_mul(std::mem::size_of::<f64>()))
-                .saturating_add(m2s.capacity().saturating_mul(std::mem::size_of::<f64>())),
-            Self::DecimalExtremum { values, valid, .. } => values
-                .capacity()
-                .saturating_mul(std::mem::size_of::<i128>())
-                .saturating_add(valid.capacity()),
+            } => {
+                let $v = counts;
+                $body;
+                let $v = origins;
+                $body;
+                let $v = means;
+                $body;
+                let $v = m2s;
+                $body;
+            }
+            Self::DecimalExtremum { values, valid, .. } => {
+                let $v = values;
+                $body;
+                let $v = valid;
+                $body;
+            }
         }
+    };
+}
+
+#[inline]
+fn decimal_scalar_coeff(value: &ScalarValue) -> Option<i128> {
+    match value {
+        ScalarValue::Decimal128(v, ..) => Some(*v),
+        // A 64-bit physical decimal carries its scale in the schema.
+        ScalarValue::Int64(v) => Some(i128::from(*v)),
+        _ => None,
+    }
+}
+
+#[inline]
+fn non_negative_count(n: i64) -> Result<u64, ExecError> {
+    u64::try_from(n).map_err(|_| ExecError::internal("Negative partial aggregate count"))
+}
+
+#[inline]
+fn update_decimal_sum<T: Copy>(
+    sums: &mut [i128],
+    flags: &mut [u8],
+    values: &[T],
+    rows: impl Iterator<Item = (usize, usize)>,
+    to_i128: fn(T) -> i128,
+) {
+    let mut rows = rows.peekable();
+    while let Some((group, row)) = rows.next() {
+        // Keep a contiguous run in registers. Accumulate in input order
+        // so a wrapped prefix is visible even after later cancellation.
+        let mut total = sums[group];
+        let mut state = flags[group];
+        add_sum(&mut total, &mut state, to_i128(values[row]));
+        while let Some((_, row)) = rows.next_if(|&(next, _)| next == group) {
+            add_sum(&mut total, &mut state, to_i128(values[row]));
+        }
+        sums[group] = total;
+        flags[group] = state;
+    }
+}
+
+#[inline]
+fn update_decimal_limbs<T: Copy>(
+    totals: &mut [WideDecimal],
+    counts: &mut [u64],
+    values: &[T],
+    hint: (usize, Option<usize>),
+    rows: impl Iterator<Item = (usize, usize)>,
+    magnitude_bound: fn(&[T]) -> u128,
+    to_i128: fn(T) -> i128,
+) {
+    let (input_rows, max_rows) = hint;
+    if totals.len() <= SMALL_DECIMAL_GROUPS && input_rows >= 512 {
+        // A selected row may repeat. Bound the full batch contribution
+        // using physical coefficients, regardless of declared precision.
+        let bound = max_rows.map_or(u128::MAX, |n| {
+            magnitude_bound(values).saturating_mul(n as u128)
+        });
+        if bound <= i64::MAX as u128 {
+            update_small_decimal_groups(
+                totals,
+                counts,
+                values,
+                rows,
+                |s: &mut i64, v| *s += to_i128(v) as i64,
+                |dest, v| dest.add(i128::from(v)),
+            );
+        } else if bound <= i128::MAX as u128 {
+            update_small_decimal_groups(
+                totals,
+                counts,
+                values,
+                rows,
+                |s: &mut i128, v| *s += to_i128(v),
+                WideDecimal::add,
+            );
+        } else {
+            update_small_decimal_groups(
+                totals,
+                counts,
+                values,
+                rows,
+                |s: &mut WideDecimal, v| s.add(to_i128(v)),
+                WideDecimal::merge,
+            );
+        }
+        return;
+    }
+    for (g, r) in rows {
+        totals[g].add(to_i128(values[r]));
+        counts[g] += 1;
+    }
+}
+
+impl NumericAcc {
+    pub(super) fn approx_memory_bytes(&self) -> usize {
+        let mut bytes = 0usize;
+        for_each_vec_field!(self, |v| bytes = bytes.saturating_add(vec_bytes(v)));
+        bytes
     }
 }
 
@@ -172,77 +287,11 @@ impl NumericAcc {
     }
 
     pub(super) fn push(&mut self) {
-        match self {
-            Self::DecimalSum { sums, flags } => {
-                sums.push(0);
-                flags.push(0);
-            }
-            Self::DecimalLimbs { totals, counts, .. } => {
-                totals.push(WideDecimal::default());
-                counts.push(0);
-            }
-            Self::IntAvg { sums, counts } => {
-                sums.push(0);
-                counts.push(0);
-            }
-            Self::Stddev { counts, means, m2s } => {
-                counts.push(0);
-                means.push(0.0);
-                m2s.push(0.0);
-            }
-            Self::StddevCenteredInt {
-                counts,
-                origins,
-                means,
-                m2s,
-            } => {
-                counts.push(0);
-                origins.push(0);
-                means.push(0.0);
-                m2s.push(0.0);
-            }
-            Self::DecimalExtremum { values, valid, .. } => {
-                values.push(0);
-                valid.push(0);
-            }
-        }
+        for_each_vec_field!(self, |v| v.push(Default::default()));
     }
 
     pub(super) fn reserve(&mut self, extra: usize) {
-        match self {
-            Self::DecimalSum { sums, flags } => {
-                sums.reserve(extra);
-                flags.reserve(extra);
-            }
-            Self::DecimalLimbs { totals, counts, .. } => {
-                totals.reserve(extra);
-                counts.reserve(extra);
-            }
-            Self::IntAvg { sums, counts } => {
-                sums.reserve(extra);
-                counts.reserve(extra);
-            }
-            Self::Stddev { counts, means, m2s } => {
-                counts.reserve(extra);
-                means.reserve(extra);
-                m2s.reserve(extra);
-            }
-            Self::StddevCenteredInt {
-                counts,
-                origins,
-                means,
-                m2s,
-            } => {
-                counts.reserve(extra);
-                origins.reserve(extra);
-                means.reserve(extra);
-                m2s.reserve(extra);
-            }
-            Self::DecimalExtremum { values, valid, .. } => {
-                values.reserve(extra);
-                valid.reserve(extra);
-            }
-        }
+        for_each_vec_field!(self, |v| v.reserve(extra));
     }
 
     pub(super) fn merge(&mut self, d: usize, other: &Self, s: usize) {
@@ -320,49 +369,41 @@ impl NumericAcc {
     }
 
     pub(super) fn add_scalar(&mut self, gid: usize, value: &ScalarValue) {
-        match (self, value) {
-            (Self::DecimalSum { sums, flags }, ScalarValue::Decimal128(v, ..)) => {
-                add_sum(&mut sums[gid], &mut flags[gid], *v);
+        match self {
+            Self::DecimalSum { sums, flags } => {
+                if let Some(v) = decimal_scalar_coeff(value) {
+                    add_sum(&mut sums[gid], &mut flags[gid], v);
+                }
             }
-            // A 64-bit physical decimal carries its scale in the schema.
-            (Self::DecimalSum { sums, flags }, ScalarValue::Int64(v)) => {
-                add_sum(&mut sums[gid], &mut flags[gid], i128::from(*v));
+            Self::DecimalLimbs { totals, counts, .. } => {
+                if let Some(v) = decimal_scalar_coeff(value) {
+                    totals[gid].add(v);
+                    counts[gid] += 1;
+                }
             }
-            (Self::DecimalLimbs { totals, counts, .. }, ScalarValue::Decimal128(v, ..)) => {
-                totals[gid].add(*v);
-                counts[gid] += 1;
-            }
-            (Self::DecimalLimbs { totals, counts, .. }, ScalarValue::Int64(v)) => {
-                totals[gid].add(i128::from(*v));
-                counts[gid] += 1;
-            }
-            (Self::IntAvg { sums, counts }, v) => {
-                if let Some(x) = v.as_integer() {
+            Self::IntAvg { sums, counts } => {
+                if let Some(x) = value.as_integer() {
                     sums[gid] = sums[gid].wrapping_add(x);
                     counts[gid] += 1;
                 }
             }
-            (Self::DecimalExtremum { values, valid, min }, ScalarValue::Decimal128(v, ..)) => {
-                add_extreme(&mut values[gid], &mut valid[gid], *min, *v)
+            Self::DecimalExtremum { values, valid, min } => {
+                if let Some(v) = decimal_scalar_coeff(value) {
+                    add_extreme(&mut values[gid], &mut valid[gid], *min, v);
+                }
             }
-            (Self::DecimalExtremum { values, valid, min }, ScalarValue::Int64(v)) => {
-                add_extreme(&mut values[gid], &mut valid[gid], *min, i128::from(*v))
-            }
-            (Self::Stddev { counts, means, m2s }, v) => {
-                if let Ok(ScalarValue::Float64(x)) = v.cast_to(&DataType::Float64) {
+            Self::Stddev { counts, means, m2s } => {
+                if let Ok(ScalarValue::Float64(x)) = value.cast_to(&DataType::Float64) {
                     add_variance(&mut counts[gid], &mut means[gid], &mut m2s[gid], x);
                 }
             }
-            (
-                Self::StddevCenteredInt {
-                    counts,
-                    origins,
-                    means,
-                    m2s,
-                },
-                v,
-            ) => {
-                if let Some(x) = v.as_integer().and_then(|n| i64::try_from(n).ok()) {
+            Self::StddevCenteredInt {
+                counts,
+                origins,
+                means,
+                m2s,
+            } => {
+                if let Some(x) = value.as_integer().and_then(|n| i64::try_from(n).ok()) {
                     add_centered_i64(
                         &mut counts[gid],
                         &mut origins[gid],
@@ -372,7 +413,6 @@ impl NumericAcc {
                     );
                 }
             }
-            _ => {}
         }
     }
 
@@ -603,115 +643,32 @@ impl NumericAcc {
     ) {
         match (self, flat) {
             (Self::DecimalSum { sums, flags }, FlatVector::Decimal128 { values, .. }) => {
-                let mut rows = rows.peekable();
-                while let Some((group, row)) = rows.next() {
-                    // Keep a contiguous run in registers. Accumulate in input order
-                    // so a wrapped prefix is visible even after later cancellation.
-                    let mut total = sums[group];
-                    let mut state = flags[group];
-                    add_sum(&mut total, &mut state, values[row]);
-                    while let Some((_, row)) = rows.next_if(|&(next, _)| next == group) {
-                        add_sum(&mut total, &mut state, values[row]);
-                    }
-                    sums[group] = total;
-                    flags[group] = state;
-                }
+                update_decimal_sum(sums, flags, values.as_slice(), rows, |v| v);
             }
             (Self::DecimalSum { sums, flags }, FlatVector::Int64 { values, .. }) => {
-                let mut rows = rows.peekable();
-                while let Some((group, row)) = rows.next() {
-                    let mut total = sums[group];
-                    let mut state = flags[group];
-                    add_sum(&mut total, &mut state, i128::from(values[row]));
-                    while let Some((_, row)) = rows.next_if(|&(next, _)| next == group) {
-                        add_sum(&mut total, &mut state, i128::from(values[row]));
-                    }
-                    sums[group] = total;
-                    flags[group] = state;
-                }
+                update_decimal_sum(sums, flags, values.as_slice(), rows, i128::from);
             }
             (Self::DecimalLimbs { totals, counts, .. }, FlatVector::Int64 { values, .. }) => {
-                if totals.len() <= SMALL_DECIMAL_GROUPS && input_rows >= 512 {
-                    let bound = max_rows.map_or(u128::MAX, |n| {
-                        narrow_magnitude_bound(values).saturating_mul(n as u128)
-                    });
-                    if bound <= i64::MAX as u128 {
-                        update_small_decimal_groups(
-                            totals,
-                            counts,
-                            values.as_slice(),
-                            rows,
-                            |s: &mut i64, v: i64| *s += v,
-                            |dest, v| dest.add(i128::from(v)),
-                        );
-                    } else if bound <= i128::MAX as u128 {
-                        update_small_decimal_groups(
-                            totals,
-                            counts,
-                            values.as_slice(),
-                            rows,
-                            |s: &mut i128, v: i64| *s += i128::from(v),
-                            WideDecimal::add,
-                        );
-                    } else {
-                        update_small_decimal_groups(
-                            totals,
-                            counts,
-                            values.as_slice(),
-                            rows,
-                            |s: &mut WideDecimal, v: i64| s.add(i128::from(v)),
-                            WideDecimal::merge,
-                        );
-                    }
-                    return;
-                }
-                for (g, r) in rows {
-                    totals[g].add(i128::from(values[r]));
-                    counts[g] += 1;
-                }
+                update_decimal_limbs(
+                    totals,
+                    counts,
+                    values.as_slice(),
+                    (input_rows, max_rows),
+                    rows,
+                    narrow_magnitude_bound,
+                    i128::from,
+                );
             }
             (Self::DecimalLimbs { totals, counts, .. }, FlatVector::Decimal128 { values, .. }) => {
-                if totals.len() <= SMALL_DECIMAL_GROUPS && input_rows >= 512 {
-                    // A selected row may repeat. Bound the full batch contribution
-                    // using physical coefficients, regardless of declared precision.
-                    let bound = max_rows.map_or(u128::MAX, |n| {
-                        goose_vector::kernels::decimal_magnitude_bound(values)
-                            .saturating_mul(n as u128)
-                    });
-                    if bound <= i64::MAX as u128 {
-                        update_small_decimal_groups(
-                            totals,
-                            counts,
-                            values.as_slice(),
-                            rows,
-                            |s: &mut i64, v| *s += v as i64,
-                            |dest, v| dest.add(i128::from(v)),
-                        );
-                    } else if bound <= i128::MAX as u128 {
-                        update_small_decimal_groups(
-                            totals,
-                            counts,
-                            values.as_slice(),
-                            rows,
-                            |s: &mut i128, v| *s += v,
-                            WideDecimal::add,
-                        );
-                    } else {
-                        update_small_decimal_groups(
-                            totals,
-                            counts,
-                            values.as_slice(),
-                            rows,
-                            WideDecimal::add,
-                            WideDecimal::merge,
-                        );
-                    }
-                    return;
-                }
-                for (g, r) in rows {
-                    totals[g].add(values[r]);
-                    counts[g] += 1;
-                }
+                update_decimal_limbs(
+                    totals,
+                    counts,
+                    values.as_slice(),
+                    (input_rows, max_rows),
+                    rows,
+                    goose_vector::kernels::decimal_magnitude_bound,
+                    |v| v,
+                );
             }
             (Self::IntAvg { sums, counts }, input) => {
                 goose_vector::macroweave::splice!(Kind in [Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32] {
@@ -746,14 +703,8 @@ impl NumericAcc {
                 let mut visit =
                     |g: usize, x| add_variance(&mut counts[g], &mut means[g], &mut m2s[g], x);
                 match input {
-                    FlatVector::Int32 { values, .. } => {
-                        rows.for_each(|(g, r)| visit(g, values[r] as f64))
-                    }
-                    FlatVector::Int64 { values, .. } => {
-                        rows.for_each(|(g, r)| visit(g, values[r] as f64))
-                    }
                     FlatVector::Float32 { values, .. } => {
-                        rows.for_each(|(g, r)| visit(g, values[r] as f64))
+                        rows.for_each(|(g, r)| visit(g, f64::from(values[r])))
                     }
                     FlatVector::Float64 { values, .. } => {
                         rows.for_each(|(g, r)| visit(g, values[r]))
@@ -762,7 +713,11 @@ impl NumericAcc {
                         let divisor = 10f64.powi((*scale).into());
                         rows.for_each(|(g, r)| visit(g, values[r] as f64 / divisor));
                     }
-                    _ => unreachable!("numeric aggregate argument"),
+                    other => goose_vector::for_each_int_flat!(
+                        other,
+                        |values, _| rows.for_each(|(g, r)| visit(g, values[r] as f64)),
+                        unreachable!("numeric aggregate argument"),
+                    ),
                 }
             }
             (
@@ -832,13 +787,26 @@ impl NumericAcc {
                 _ => Err(ExecError::internal("Missing numeric partial state")),
             }
         };
-        enum Dec128Col<'a> {
+        enum PartialCol<'a, T> {
             Flat {
-                values: &'a [i128],
+                values: &'a [T],
                 nulls: Option<&'a Bitmap>,
             },
-            Const(Option<i128>),
+            Const(Option<T>),
         }
+        impl<T: Copy> PartialCol<'_, T> {
+            #[inline]
+            fn get(&self, r: usize) -> Option<T> {
+                match self {
+                    Self::Flat { values, nulls } => {
+                        nulls.is_none_or(|b| b.is_set(r)).then(|| values[r])
+                    }
+                    Self::Const(v) => *v,
+                }
+            }
+        }
+        type Dec128Col<'a> = PartialCol<'a, i128>;
+        type Int64Col<'a> = PartialCol<'a, i64>;
         let dec128_col =
             |i: usize, err_msg: &'static str| -> exn::Result<Dec128Col<'_>, ExecError> {
                 match cols.get(i).map(Arc::as_ref) {
@@ -859,13 +827,6 @@ impl NumericAcc {
                     ))),
                 }
             };
-        enum Int64Col<'a> {
-            Flat {
-                values: &'a [i64],
-                nulls: Option<&'a Bitmap>,
-            },
-            Const(Option<i64>),
-        }
         let int64_col = |i: usize, err_msg: &'static str| -> exn::Result<Int64Col<'_>, ExecError> {
             match cols.get(i).map(Arc::as_ref) {
                 Some(Vector::Flat(FlatVector::Int64 { values, nulls })) => Ok(Int64Col::Flat {
@@ -917,9 +878,7 @@ impl NumericAcc {
                             let c_val = match count {
                                 Some(v) => v,
                                 None => {
-                                    let v = u64::try_from(const_n).map_err(|_| {
-                                        ExecError::internal("Negative partial aggregate count")
-                                    })?;
+                                    let v = non_negative_count(const_n)?;
                                     count = Some(v);
                                     v
                                 }
@@ -943,9 +902,7 @@ impl NumericAcc {
                             if lo.is_some_and(|b| !b.is_set(r)) || n.is_some_and(|b| !b.is_set(r)) {
                                 continue;
                             }
-                            let count = u64::try_from(ns[r]).map_err(|_| {
-                                ExecError::internal("Negative partial aggregate count")
-                            })?;
+                            let count = non_negative_count(ns[r])?;
                             totals[g].add(lows[r]);
                             counts[g] += count;
                         }
@@ -955,33 +912,12 @@ impl NumericAcc {
                     | (_, _, Int64Col::Const(None)) => {}
                     (low_col, high_col, cnt_col) => {
                         for (g, r) in rows {
-                            let Some(lo_val) = (match low_col {
-                                Dec128Col::Flat { values, nulls } => {
-                                    nulls.is_none_or(|b| b.is_set(r)).then(|| values[r])
-                                }
-                                Dec128Col::Const(v) => v,
-                            }) else {
+                            let (Some(lo_val), Some(hi_val), Some(n_val)) =
+                                (low_col.get(r), high_col.get(r), cnt_col.get(r))
+                            else {
                                 continue;
                             };
-                            let Some(hi_val) = (match high_col {
-                                Dec128Col::Flat { values, nulls } => {
-                                    nulls.is_none_or(|b| b.is_set(r)).then(|| values[r])
-                                }
-                                Dec128Col::Const(v) => v,
-                            }) else {
-                                continue;
-                            };
-                            let Some(n_val) = (match cnt_col {
-                                Int64Col::Flat { values, nulls } => {
-                                    nulls.is_none_or(|b| b.is_set(r)).then(|| values[r])
-                                }
-                                Int64Col::Const(v) => v,
-                            }) else {
-                                continue;
-                            };
-                            let count = u64::try_from(n_val).map_err(|_| {
-                                ExecError::internal("Negative partial aggregate count")
-                            })?;
+                            let count = non_negative_count(n_val)?;
                             if hi_val == 0 {
                                 totals[g].add(lo_val);
                             } else {
@@ -1017,9 +953,7 @@ impl NumericAcc {
                             if lo.is_some_and(|b| !b.is_set(r)) || n.is_some_and(|b| !b.is_set(r)) {
                                 continue;
                             }
-                            let count = u64::try_from(ns[r]).map_err(|_| {
-                                ExecError::internal("Negative partial aggregate count")
-                            })?;
+                            let count = non_negative_count(ns[r])?;
                             sums[g] = sums[g]
                                 .wrapping_add(super::signed_sum_from_parts(lows[r], const_hi));
                             counts[g] += count;
@@ -1027,33 +961,12 @@ impl NumericAcc {
                     }
                     (low_col, high_col, cnt_col) => {
                         for (g, r) in rows {
-                            let Some(lo_val) = (match low_col {
-                                Int64Col::Flat { values, nulls } => {
-                                    nulls.is_none_or(|b| b.is_set(r)).then(|| values[r])
-                                }
-                                Int64Col::Const(v) => v,
-                            }) else {
+                            let (Some(lo_val), Some(hi_val), Some(n_val)) =
+                                (low_col.get(r), high_col.get(r), cnt_col.get(r))
+                            else {
                                 continue;
                             };
-                            let Some(hi_val) = (match high_col {
-                                Int64Col::Flat { values, nulls } => {
-                                    nulls.is_none_or(|b| b.is_set(r)).then(|| values[r])
-                                }
-                                Int64Col::Const(v) => v,
-                            }) else {
-                                continue;
-                            };
-                            let Some(n_val) = (match cnt_col {
-                                Int64Col::Flat { values, nulls } => {
-                                    nulls.is_none_or(|b| b.is_set(r)).then(|| values[r])
-                                }
-                                Int64Col::Const(v) => v,
-                            }) else {
-                                continue;
-                            };
-                            let count = u64::try_from(n_val).map_err(|_| {
-                                ExecError::internal("Negative partial aggregate count")
-                            })?;
+                            let count = non_negative_count(n_val)?;
                             sums[g] =
                                 sums[g].wrapping_add(super::signed_sum_from_parts(lo_val, hi_val));
                             counts[g] += count;
@@ -1086,8 +999,7 @@ impl NumericAcc {
                     {
                         continue;
                     }
-                    let count = u64::try_from(ns[r])
-                        .map_err(|_| ExecError::internal("Negative partial aggregate count"))?;
+                    let count = non_negative_count(ns[r])?;
                     merge_variance(
                         &mut counts[g],
                         &mut means[g],
@@ -1131,8 +1043,7 @@ impl NumericAcc {
                     {
                         continue;
                     }
-                    let count = u64::try_from(ns[r])
-                        .map_err(|_| ExecError::internal("Negative partial aggregate count"))?;
+                    let count = non_negative_count(ns[r])?;
                     merge_centered_i64(
                         &mut counts[g],
                         &mut origins[g],
