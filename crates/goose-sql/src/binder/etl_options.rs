@@ -309,6 +309,7 @@ fn option_slot(key: &str) -> Option<&'static str> {
         "compression" => "compression",
         "format_version" | "iceberg_format_version" | "iceberg_version" => "format_version",
         "write.format.default" | "data_format" | "iceberg_data_format" => "write.format.default",
+        "expected_snapshot_id" => "expected_snapshot_id",
         "partition_by" | "partition" => "partition_by",
         _ => return None,
     })
@@ -379,6 +380,23 @@ impl EtlOptionBuilder {
                 ast::Ident::new(column)
             };
             return self.column_option(ident, setting, raw, span);
+        }
+        if let Some((prefix, summary_key)) = key.split_once('.')
+            && prefix.eq_ignore_ascii_case("summary")
+        {
+            SinkOptions::validate_iceberg_summary_entry(summary_key, raw)
+                .map_err(SqlError::from)?;
+            if self
+                .options
+                .iceberg_summary_properties
+                .insert(summary_key.to_owned(), raw.to_owned())
+                .is_some()
+            {
+                exn::bail!(SqlError::invalid_sql(format!(
+                    "Duplicate {ctx_name} snapshot summary option 'summary.{summary_key}'"
+                )));
+            }
+            return Ok(());
         }
         let folded = key.to_ascii_lowercase();
         match folded.as_str() {
@@ -466,6 +484,27 @@ impl EtlOptionBuilder {
                 self.options
                     .format_options
                     .insert("write.format.default".to_owned(), v);
+            }
+            "expected_snapshot_id" => {
+                let trimmed = raw.trim();
+                let expected = if trimmed.eq_ignore_ascii_case("null")
+                    || trimmed.eq_ignore_ascii_case("none")
+                {
+                    None
+                } else {
+                    let id = trimmed.parse::<i64>().map_err(|e| {
+                        SqlError::invalid_sql(format!(
+                            "Invalid integer for option '{key}': '{raw}' ({e})"
+                        ))
+                    })?;
+                    if id < 0 {
+                        exn::bail!(SqlError::invalid_sql(format!(
+                            "Option '{key}' must be >= 0 or NULL"
+                        )));
+                    }
+                    Some(id)
+                };
+                self.options.iceberg_expected_snapshot_id = Some(expected);
             }
             other => {
                 if self

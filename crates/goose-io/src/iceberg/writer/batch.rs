@@ -350,7 +350,8 @@ impl IcebergTableWriter {
             total_rows,
             total_bytes,
             totals,
-        );
+            &BTreeMap::new(),
+        )?;
         apply_snapshot_to_metadata(
             &mut metadata,
             snapshot_id,

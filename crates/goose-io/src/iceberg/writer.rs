@@ -42,6 +42,7 @@ pub use goose_ir::PartitionTransform;
 use goose_ir::ScalarValue;
 
 pub(crate) use self::prepare::preflight_existing_overwrite;
+pub(crate) use self::prepare::preflight_expected_snapshot_id;
 pub(crate) use self::publish::CommitArtifacts;
 pub(crate) use self::publish::current_timestamp_ms;
 pub(crate) use self::publish::load_existing_metadata_version;

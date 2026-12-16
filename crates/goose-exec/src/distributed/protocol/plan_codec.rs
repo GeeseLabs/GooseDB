@@ -352,12 +352,18 @@ pub(super) fn validate_sink_spec(spec: &SinkSpec) -> exn::Result<(), Distributed
     let has_iceberg_extra = !opts.iceberg_partitions.is_empty()
         || opts.iceberg_base_spec_id.is_some()
         || opts.iceberg_base_table_uuid.is_some()
-        || !opts.iceberg_temporal_columns.is_empty();
+        || !opts.iceberg_temporal_columns.is_empty()
+        || opts.iceberg_expected_snapshot_id.is_some()
+        || !opts.iceberg_summary_properties.is_empty();
     if has_iceberg_extra && spec.format != SinkFormat::Iceberg {
         exn::bail!(DistributedError::data_corruption(
             "Iceberg options require an Iceberg sink"
         ));
     }
+    opts.validate_iceberg_expected_snapshot_id()
+        .map_err(|e| DistributedError::data_corruption(e.to_string()))?;
+    opts.validate_iceberg_summary_properties()
+        .map_err(|e| DistributedError::data_corruption(e.to_string()))?;
     for part in &opts.iceberg_partitions {
         if let PartitionTransform::Bucket(w) | PartitionTransform::Truncate(w) = part.transform
             && (w == 0 || w > i32::MAX as u32)

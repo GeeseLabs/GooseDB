@@ -15,10 +15,12 @@
 //! Manifests, the manifest list and the snapshot entry that a commit adds.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
 use goose_ir::ScalarValue;
+use goose_ir::SinkOptions;
 
 use super::IcebergCommitMode;
 use super::IcebergCommitResult;
@@ -104,7 +106,8 @@ pub(super) fn build_commit_summary(
     added_rows: i64,
     added_bytes: i64,
     totals: SnapshotTotals,
-) -> HashMap<String, String> {
+    custom_summary: &BTreeMap<String, String>,
+) -> exn::Result<HashMap<String, String>, IoError> {
     let mut summary = HashMap::new();
     summary.insert(
         "operation".to_string(),
@@ -128,7 +131,17 @@ pub(super) fn build_commit_summary(
             summary.insert(key.to_owned(), total.to_string());
         }
     }
-    summary
+    for (key, value) in custom_summary {
+        SinkOptions::validate_iceberg_summary_entry(key, value)
+            .map_err(|e| IoError::invalid_sql(e.to_string()))?;
+        if summary.contains_key(key) {
+            exn::bail!(IoError::invalid_sql(format!(
+                "Cannot overwrite reserved Iceberg snapshot summary key '{key}'"
+            )));
+        }
+        summary.insert(key.clone(), value.clone());
+    }
+    Ok(summary)
 }
 
 #[expect(
@@ -286,6 +299,10 @@ pub(crate) fn validate_staged_partition_map(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Snapshot assembly takes commit state, staged files, custom summary properties, and blob writer"
+)]
 pub(super) fn build_snapshot_artifacts(
     mut state: PreparedCommitState,
     mode: IcebergCommitMode,
@@ -293,6 +310,7 @@ pub(super) fn build_snapshot_artifacts(
     commit_id: &str,
     staged: Vec<PreparedStagedEntry<'_>>,
     committed_files: Vec<PathBuf>,
+    custom_summary: &BTreeMap<String, String>,
     mut write_metadata_blob: impl FnMut(&str, Vec<u8>) -> exn::Result<i64, IoError>,
 ) -> exn::Result<(IcebergTableMetadata, IcebergCommitResult), IoError> {
     let is_v3 = state.effective_format_version >= 3;
@@ -405,7 +423,8 @@ pub(super) fn build_snapshot_artifacts(
         total_added_rows,
         total_added_bytes,
         totals,
-    );
+        custom_summary,
+    )?;
     apply_snapshot_to_metadata(
         &mut state.metadata,
         state.next_snapshot_id,

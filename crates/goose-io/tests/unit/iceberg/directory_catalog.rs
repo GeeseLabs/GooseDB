@@ -19,7 +19,6 @@ use goose_io::credentials::StorageCredentials;
 use goose_io::iceberg::directory_catalog::*;
 use goose_io::iceberg::rest_client::TableIdentifier;
 use goose_io::test_utils::iceberg::directory_catalog::*;
-use goose_io::test_utils::iceberg::writer::IcebergTableWriterTestExt;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::Schema;

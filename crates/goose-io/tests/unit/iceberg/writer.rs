@@ -46,7 +46,6 @@ use goose_io::test_utils::iceberg::partition::MICROS_PER_DAY;
 use goose_io::test_utils::iceberg::writer::CommitArtifacts;
 use goose_io::test_utils::iceberg::writer::IcebergCommitMode;
 use goose_io::test_utils::iceberg::writer::IcebergStagedFile;
-use goose_io::test_utils::iceberg::writer::IcebergTableWriterTestExt;
 use goose_io::test_utils::iceberg::writer::ParquetFooterStatsTestExt;
 use goose_io::test_utils::iceberg::writer::allocate_snapshot_id_with;
 use goose_io::test_utils::iceberg::writer::compute_partition_summaries;

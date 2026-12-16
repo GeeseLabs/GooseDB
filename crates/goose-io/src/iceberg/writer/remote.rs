@@ -31,6 +31,7 @@ use super::commit::validate_claimed_row_count;
 use super::commit::validate_distinct_staged_files;
 use super::commit::validate_format_version;
 use super::prepare::prepare_commit_state;
+use super::prepare::validate_expected_snapshot_id;
 use super::publish::RemoteMetadataPublish;
 use super::publish::current_timestamp_ms;
 use super::publish::publish_remote_metadata_cas;
@@ -87,7 +88,10 @@ impl IcebergTableWriter {
         )
     }
 
-    pub(crate) fn commit_parquet_files_location_with_options(
+    /// Atomically commits staged data files to a local path or remote object-storage Iceberg
+    /// location with full [`SinkOptions`] (including optimistic CAS
+    /// `iceberg_expected_snapshot_id` and custom `iceberg_summary_properties`).
+    pub fn commit_parquet_files_location_with_options(
         location: &str,
         schema: &Schema,
         partition_by: &[String],
@@ -216,6 +220,21 @@ impl IcebergTableWriter {
         }
 
         let mut uploaded_data_artifacts = RemoteCommitArtifacts::new(Arc::clone(&store));
+        if options.iceberg_expected_snapshot_id.is_some() {
+            let mut worker_cleanup = RemoteCommitArtifacts::new(Arc::clone(&store));
+            for uri in worker_uris() {
+                worker_cleanup.push(uri.to_owned());
+            }
+            let existing = match &catalog {
+                Some(cat) => cat.existing()?,
+                None => find_latest_metadata_location_in_store(&store, &base_uri)?,
+            };
+            validate_expected_snapshot_id(
+                existing.as_ref().map(|(_, _, meta)| meta),
+                options.iceberg_expected_snapshot_id,
+            )?;
+            worker_cleanup.keys.clear();
+        }
         // Upload Parquet data files once under a unique commit prefix (or adopt already-uploaded
         // worker URIs) so optimistic CAS retries only re-build and publish metadata/manifests.
         let (uploaded_files, committed_files) = upload_staged_files(
@@ -225,7 +244,10 @@ impl IcebergTableWriter {
             &mut uploaded_data_artifacts,
         )?;
 
-        let max_attempts = if catalog.is_none() && mode == IcebergCommitMode::Append {
+        let max_attempts = if catalog.is_none()
+            && mode == IcebergCommitMode::Append
+            && options.iceberg_expected_snapshot_id.is_none()
+        {
             MAX_REMOTE_CAS_ATTEMPTS
         } else {
             1
@@ -271,6 +293,7 @@ impl IcebergTableWriter {
                 &attempt_id,
                 prepared,
                 committed_files.clone(),
+                &options.iceberg_summary_properties,
                 |rel, bytes| {
                     let uri = child_uri(&meta_loc, rel);
                     let len = bytes.len() as i64;

@@ -1035,40 +1035,6 @@ pub mod iceberg {
             crate::iceberg::writer::allocate_snapshot_id_with(metadata, retry_id, next_id)
         }
 
-        pub trait IcebergTableWriterTestExt {
-            fn commit_parquet_files_location_with_options(
-                location: &str,
-                schema: &Schema,
-                partition_by: &[String],
-                staged_files: &[IcebergStagedFile],
-                write_mode: crate::sink::SinkWriteMode,
-                options: &goose_ir::SinkOptions,
-                credentials: &crate::credentials::StorageCredentials,
-            ) -> exn::Result<crate::iceberg::writer::IcebergCommitResult, IoError>;
-        }
-
-        impl IcebergTableWriterTestExt for crate::iceberg::writer::IcebergTableWriter {
-            fn commit_parquet_files_location_with_options(
-                location: &str,
-                schema: &Schema,
-                partition_by: &[String],
-                staged_files: &[IcebergStagedFile],
-                write_mode: crate::sink::SinkWriteMode,
-                options: &goose_ir::SinkOptions,
-                credentials: &crate::credentials::StorageCredentials,
-            ) -> exn::Result<crate::iceberg::writer::IcebergCommitResult, IoError> {
-                Self::commit_parquet_files_location_with_options(
-                    location,
-                    schema,
-                    partition_by,
-                    staged_files,
-                    write_mode,
-                    options,
-                    credentials,
-                )
-            }
-        }
-
         pub trait ParquetFooterStatsTestExt {
             fn record_count_ref(&self) -> i64;
             fn lower_bounds_ref(&self) -> &HashMap<i32, Vec<u8>>;
