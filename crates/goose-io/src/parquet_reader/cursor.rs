@@ -197,6 +197,50 @@ impl MorselBatchCursor for AlignedParquetCursor {
     }
 }
 
+struct ThreadSignalWaker {
+    thread: std::thread::Thread,
+    woken: std::sync::atomic::AtomicBool,
+}
+
+impl goose_vector::IoSignalWaker for ThreadSignalWaker {
+    fn wake(&self) {
+        self.woken.store(true, std::sync::atomic::Ordering::Release);
+        self.thread.unpark();
+    }
+}
+
+/// Drives any [`MorselBatchCursor`] synchronously to completion (or early stop),
+/// parking on the cursor's [`goose_vector::IoWakeSignal`] whenever remote I/O is pending.
+pub(crate) fn drive_cursor_blocking(
+    mut cursor: Box<dyn MorselBatchCursor>,
+    on_batch: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
+) -> exn::Result<(), IoError> {
+    loop {
+        match cursor.poll_next_batch()? {
+            MorselPoll::Batch(batch) => {
+                if !on_batch(batch)? {
+                    return Ok(());
+                }
+            }
+            MorselPoll::Done => return Ok(()),
+            MorselPoll::PendingIo { signal, observed } => {
+                let waker = Arc::new(ThreadSignalWaker {
+                    thread: std::thread::current(),
+                    woken: std::sync::atomic::AtomicBool::new(false),
+                });
+                if signal.subscribe(
+                    Arc::clone(&waker) as Arc<dyn goose_vector::IoSignalWaker>,
+                    observed,
+                ) {
+                    while !waker.woken.load(std::sync::atomic::Ordering::Acquire) {
+                        std::thread::park();
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn open_parquet_or_hive_cursor(
     morsel: &IoMorsel,
     local_prefetched: Option<HashMap<usize, ColumnChunkSlice>>,
@@ -244,7 +288,7 @@ pub(crate) fn open_parquet_or_hive_cursor(
     )?))
 }
 
-fn open_planned_parquet_cursor(
+pub(super) fn open_planned_parquet_cursor(
     morsel: ParquetMorsel,
     pages: Option<Arc<PageScanPlan>>,
     arrow_cache: Option<&crate::parquet_variant::ArrowScanCache>,

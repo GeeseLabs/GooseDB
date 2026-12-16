@@ -2800,21 +2800,17 @@ pub(crate) fn open_parquet_morsel_cursor(
 pub(crate) fn read_parquet_morsel_streaming(
     driver: &LocalUringDriver,
     morsel: &IoMorsel,
-    handle: Option<Box<dyn Any + Send>>,
+    mut handle: Option<Box<dyn Any + Send>>,
     batch_size: usize,
     max_window_bytes: usize,
     on_batch: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
 ) -> exn::Result<(), IoError> {
-    let prefetched = driver.reap_handle(handle)?;
-    let mut ring = driver.lock_ring();
-    stream_parquet_or_hive_with_uring(
-        morsel,
-        prefetched.as_ref(),
-        Some(&mut *ring),
-        batch_size,
-        max_window_bytes,
-        on_batch,
-    )
+    if let Some(cursor) =
+        open_parquet_morsel_cursor(driver, morsel, &mut handle, batch_size, max_window_bytes)?
+    {
+        cursor::drive_cursor_blocking(cursor, on_batch)?;
+    }
+    Ok(())
 }
 
 /// A scan driver's `io_uring` reads of local Parquet files.
@@ -2931,7 +2927,10 @@ pub(crate) fn stream_parquet_or_hive(
     max_window_bytes: usize,
     on_batch: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
 ) -> exn::Result<(), IoError> {
-    stream_parquet_or_hive_with_uring(morsel, None, None, batch_size, max_window_bytes, on_batch)
+    if let Some(cursor) = open_scan_cursor(morsel, None, None, batch_size, max_window_bytes)? {
+        cursor::drive_cursor_blocking(cursor, on_batch)?;
+    }
+    Ok(())
 }
 
 fn align_parquet_batch(
@@ -2992,79 +2991,6 @@ fn align_parquet_batch(
     Ok(Some(
         RowVector::new_with_rows(Arc::clone(out_schema), cols, n).map_err(IoError::from_vector)?,
     ))
-}
-
-fn stream_parquet_or_hive_with_uring(
-    morsel: &IoMorsel,
-    local_prefetched: Option<&std::collections::HashMap<usize, crate::pread::ColumnChunkSlice>>,
-    local_uring: Option<&mut crate::uring::PooledUring>,
-    batch_size: usize,
-    max_window_bytes: usize,
-    on_batch: &mut dyn FnMut(RowVector) -> exn::Result<bool, IoError>,
-) -> exn::Result<(), IoError> {
-    if let Some(filtered) = morsel.downcast_custom::<FilteredMorsel>() {
-        return stream_parquet_or_hive_with_uring(
-            &filtered.inner,
-            local_prefetched,
-            local_uring,
-            batch_size,
-            max_window_bytes,
-            &mut |batch| match filtered.filters.apply(batch)? {
-                Some(batch) => on_batch(batch),
-                None => Ok(true),
-            },
-        );
-    }
-    if let Some(morsel) = morsel.downcast_custom::<PlannedParquetMorsel>() {
-        let Some(hm) = morsel.alignment.as_deref() else {
-            return morsel::stream_planned_parquet_morsel_with_uring(
-                &morsel.inner,
-                morsel.pages.as_deref(),
-                morsel.arrow_cache.as_deref(),
-                local_prefetched,
-                local_uring,
-                batch_size,
-                max_window_bytes,
-                on_batch,
-            );
-        };
-        let out_schema = Arc::new(
-            hm.full_schema
-                .project(&hm.full_projection)
-                .map_err(IoError::from)?,
-        );
-        return morsel::stream_planned_parquet_morsel_with_uring(
-            &morsel.inner,
-            morsel.pages.as_deref(),
-            morsel.arrow_cache.as_deref(),
-            local_prefetched,
-            local_uring,
-            batch_size,
-            max_window_bytes,
-            &mut |batch| {
-                if let Some(aligned) = align_parquet_batch(batch, hm, &out_schema)? {
-                    on_batch(aligned)
-                } else {
-                    Ok(true)
-                }
-            },
-        );
-    }
-    let Some(pm) = morsel.downcast_custom::<ParquetMorsel>() else {
-        return Err(exn::Exn::new(IoError::data_corruption(
-            "ParquetTableSource received non-Parquet morsel",
-        )));
-    };
-    morsel::stream_planned_parquet_morsel_with_uring(
-        pm,
-        None,
-        None,
-        local_prefetched,
-        local_uring,
-        batch_size,
-        max_window_bytes,
-        on_batch,
-    )
 }
 
 pub(super) fn requested_columns(
