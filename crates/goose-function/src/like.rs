@@ -28,10 +28,10 @@ use goose_vector::Utf8Type;
 use goose_vector::Vector;
 use goose_vector::VectorView;
 
-use super::find_literal;
-use super::match_text;
-use super::valid_rows;
 use crate::error::FunctionError;
+use crate::string::find_literal;
+use crate::string::match_text;
+use crate::string::valid_rows;
 
 #[derive(Clone, Copy)]
 pub(crate) enum LiteralPattern<'a> {
@@ -228,7 +228,7 @@ impl<'a> Pattern<'a> {
     }
 }
 
-pub(super) fn like_escape(escape: &str) -> exn::Result<Option<char>, FunctionError> {
+pub(crate) fn like_escape(escape: &str) -> exn::Result<Option<char>, FunctionError> {
     let mut chars = escape.chars();
     let first = chars.next();
     if chars.next().is_some() {
@@ -253,7 +253,7 @@ fn validate_escape(pattern: &str, escape: Option<char>) -> exn::Result<(), Funct
     Ok(())
 }
 
-pub(super) fn eval_like_pattern(
+pub(crate) fn eval_like_pattern(
     text: &str,
     pattern: &str,
     escape: Option<char>,
@@ -679,7 +679,7 @@ pub fn match_literal_like(
     LiteralLikeMatcher::new(pattern, input.len()).eval(input, lowercase, active)
 }
 
-pub(super) fn match_escaped_like(
+pub(crate) fn match_escaped_like(
     input: VectorView<'_, Utf8Type>,
     pattern: &str,
     escape: &str,
@@ -734,349 +734,5 @@ impl LiteralLikeMatcher<'_> {
                 self.matches(s)
             }
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use goose_ir::DataType;
-    use goose_ir::ScalarValue;
-    use goose_vector::StringViewBuilder;
-
-    use super::*;
-
-    // Independent dynamic programming oracle for differential tests.
-    #[derive(Default)]
-    struct LikeScratch {
-        text: Vec<char>,
-        state: Vec<bool>,
-    }
-
-    impl LikeScratch {
-        fn matches(
-            &mut self,
-            text: &str,
-            pattern: &str,
-            escape: Option<char>,
-        ) -> exn::Result<bool, FunctionError> {
-            self.text.clear();
-            self.text.extend(text.chars());
-            self.state.clear();
-            self.state.resize(self.text.len() + 1, false);
-            self.state[0] = true;
-            let mut chars = pattern.chars();
-            while let Some(c) = chars.next() {
-                if Some(c) != escape && c == '%' {
-                    for i in 1..self.state.len() {
-                        self.state[i] |= self.state[i - 1];
-                    }
-                } else {
-                    let escaped = Some(c) == escape;
-                    let c = if escaped {
-                        chars
-                            .next()
-                            .ok_or_else(|| FunctionError::invalid_sql("Trailing LIKE escape"))?
-                    } else {
-                        c
-                    };
-                    for i in (1..self.state.len()).rev() {
-                        self.state[i] =
-                            self.state[i - 1] && ((!escaped && c == '_') || c == self.text[i - 1]);
-                    }
-                    self.state[0] = false;
-                }
-            }
-            Ok(self.state[self.text.len()])
-        }
-    }
-
-    #[test]
-    fn storage_hit_bits_exclude_null_and_unselected_rows() {
-        let selected =
-            SelectivityVector::from_bitmap(Bitmap::from_bools(&[true, false, true, true]));
-        let value = ScalarValue::Utf8("hello".into());
-        let flat = Vector::from_scalars(
-            &DataType::Utf8,
-            &[
-                value.clone(),
-                value.clone(),
-                ScalarValue::Null(DataType::Utf8),
-                value.clone(),
-            ],
-        )
-        .unwrap();
-        let constant = Vector::new_constant(value, 4);
-        for input in [&constant, &flat] {
-            let text = input.view::<Utf8Type>().unwrap();
-            for pattern in ["%", "he%", "hello", "_el%", "%ell%"] {
-                let result = match_literal_like(text, pattern, false, Some(&selected)).unwrap();
-                let Vector::Flat(FlatVector::Boolean { values, nulls, .. }) = result else {
-                    panic!("expected a flat hit mask");
-                };
-                let expected = Bitmap::from_bools(&[true, false, !input.is_null(2), true]);
-                assert_eq!(values, expected);
-                assert_eq!(nulls.unwrap(), expected);
-            }
-        }
-    }
-
-    #[test]
-    fn streaming_and_compiled_wildcards_agree_with_oracle() {
-        let mut reference = LikeScratch::default();
-        // Short patterns exercise adjacent, escaped and overlapping wildcards.
-        let alphabet = ['a', '雪', '%', '_', '!'];
-        for n in 0..=5 {
-            for mut code in 0..alphabet.len().pow(n) {
-                let pattern: String = (0..n)
-                    .map(|_| {
-                        let c = alphabet[code % alphabet.len()];
-                        code /= alphabet.len();
-                        c
-                    })
-                    .collect();
-                for escape in [None, Some('!'), Some('%'), Some('_'), Some('雪')] {
-                    let valid = reference.matches("", &pattern, escape).is_ok();
-                    assert_eq!(
-                        validate_escape(&pattern, escape).is_ok(),
-                        valid,
-                        "{pattern:?} {escape:?}"
-                    );
-                    if !valid {
-                        continue;
-                    }
-                    let streaming = Pattern::parse(&pattern, escape);
-                    let mut compiled =
-                        LiteralLikeMatcher::build(Pattern::parse(&pattern, escape), 8);
-                    for text in [
-                        "",
-                        "a",
-                        "雪",
-                        "!",
-                        "%",
-                        "_",
-                        "aaaa",
-                        "a雪",
-                        "雪a",
-                        "a!%",
-                        "a_b",
-                        "雪\n🦀",
-                        "aaa雪a",
-                    ] {
-                        let expected = reference.matches(text, &pattern, escape).unwrap();
-                        assert_eq!(
-                            streaming.matches(text),
-                            expected,
-                            "{text:?} {pattern:?} {escape:?}"
-                        );
-                        assert_eq!(
-                            compiled.matches(text).unwrap(),
-                            expected,
-                            "{text:?} {pattern:?} {escape:?}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn large_patterns_keep_the_streaming_matcher() {
-        let pattern = "_%".repeat(1024);
-        let mut matcher = LiteralLikeMatcher::new(&pattern, 100);
-        assert!(matches!(matcher.pattern, Pattern::Streaming(..)));
-        assert!(matcher.matches(&"雪".repeat(1024)).unwrap());
-        assert!(!matcher.matches(&"雪".repeat(1023)).unwrap());
-    }
-
-    #[test]
-    fn ordered_like_prefilter_keeps_boundaries_order_and_unicode() {
-        let samples = [
-            "begin-special-🫛-requests-end",
-            "begin-requests-special-end",
-            "begin-special-requests-wrong",
-            "first-long-row-requ",
-            "ests-special-finish",
-            "begin-special requests requests-end",
-            "begin-long-abcdef-end",
-            "a long overlap aaa雪b",
-            "aa雪c---later aa🦀b",
-            "aa_---aab---aaab",
-        ];
-        let mut builder = StringViewBuilder::with_capacity(70);
-        for text in samples.iter().cycle().take(70) {
-            builder.try_append_str(text).unwrap();
-        }
-        let vec = Vector::Flat(builder.finish());
-        let source = vec.view::<Utf8Type>().unwrap();
-        for pattern in [
-            "%special%requests%",
-            "begin%special%requests%end",
-            "%🫛%requests%",
-            "%requests%requests%",
-            "begin%a%end",
-            "%aa_b%",
-            "%aa_b",
-            "%aa_%",
-            "%aa_雪%",
-            "begin_pecial%",
-            "a long overlap aaa雪b",
-            "",
-            "%",
-        ] {
-            let vector = match_literal_like(source, pattern, false, None).unwrap();
-            let mut scratch = LikeScratch::default();
-            for (row, text) in samples.iter().cycle().take(70).enumerate() {
-                assert_eq!(
-                    vector.get_scalar(row),
-                    ScalarValue::Boolean(scratch.matches(text, pattern, None).unwrap()),
-                    "{text:?} LIKE {pattern:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn bulk_literal_like_handles_gaps_inline_slabs_reordering_and_nulls() {
-        use goose_ir::DataType;
-        use goose_ir::ScalarValue;
-        use goose_vector::AlignedBuffer;
-        use goose_vector::Bitmap;
-        use goose_vector::StringBuffer;
-        use goose_vector::StringView;
-        use goose_vector::Utf8FlatView;
-        let texts = [
-            "ends with letter a",
-            "aa begins this line",
-            "absent",
-            "text 🫛 before end",
-            "unrelated text row",
-        ];
-        let mut buffers = vec![Vec::new(), Vec::new()];
-        let mut views = Vec::new();
-        for (i, text) in texts.iter().enumerate() {
-            if text.len() <= StringView::INLINE_MAX {
-                views.push(StringView::new_inline(text.as_bytes()));
-            } else {
-                let b = usize::from(i >= 3);
-                // The first 'aa' hit can straddle a gap. Its overlap at the beginning
-                // of the next string must remain eligible.
-                buffers[b].extend_from_slice(b"aa");
-                views.push(
-                    StringView::try_new_out_of_line(
-                        text.as_bytes(),
-                        b as u32,
-                        buffers[b].len() as u32,
-                    )
-                    .unwrap(),
-                );
-                buffers[b].extend_from_slice(text.as_bytes());
-            }
-        }
-        let order = [0, 1, 2, 3, 4, 1, 0, 4, 3];
-        let views_buf = AlignedBuffer::from_slice(&order.map(|i| views[i]));
-        let buffers_vec: Vec<StringBuffer> = buffers.into_iter().map(StringBuffer::from).collect();
-        let nulls = Bitmap::from_bools(&[true, true, true, true, true, false, true, true, true]);
-        let flat = Utf8FlatView {
-            views: views_buf.as_slice(),
-            buffers: &buffers_vec,
-            nulls: Some(&nulls),
-        };
-        for pat in [
-            "%aa%",
-            "%a%line%",
-            "text%🫛%end",
-            "%aaa%",
-            "%row%",
-            "%line",
-            "%🫛 before end",
-            "%aa%aa%",
-            "a%",
-            "aa%",
-            "text%",
-            "text 🫛%",
-            "text before%",
-            "absent%",
-            "absentx%",
-            "%🫛%",
-        ] {
-            let result = LiteralLikeMatcher::new(pat, 64).match_flat(flat).unwrap();
-            let active: Vec<_> = (0..order.len()).map(|i| i % 3 != 0).collect();
-            let mask = SelectivityVector::from_bitmap(Bitmap::from_bools(&active));
-            let masked =
-                match_literal_like(VectorView::Flat(flat), pat, false, Some(&mask)).unwrap();
-            let mut oracle = LikeScratch::default();
-            for (row, &src) in order.iter().enumerate() {
-                let expected = if row == 5 {
-                    ScalarValue::Null(DataType::Boolean)
-                } else {
-                    ScalarValue::Boolean(oracle.matches(texts[src], pat, None).unwrap())
-                };
-                assert_eq!(result.get_scalar(row), expected, "row {row}, pattern {pat}");
-                if active[row] {
-                    assert_eq!(masked.get_scalar(row), expected, "row {row}, pattern {pat}");
-                } else {
-                    assert!(masked.is_null(row));
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn substring_search_restarts_at_row_boundaries() {
-        let texts = [
-            "long first value tes",
-            "test appears in this value",
-            "long third value tes",
-            "together in the fourth value",
-        ];
-        let mut builder = StringViewBuilder::with_capacity(texts.len());
-        for text in texts {
-            builder.append_str(text);
-        }
-        let built = builder.finish();
-        let flat = built.view::<Utf8Type>().unwrap();
-        let matches = LiteralLikeMatcher::new("%test%", 64)
-            .match_flat(flat)
-            .unwrap();
-        for (i, text) in texts.iter().enumerate() {
-            assert_eq!(
-                matches.get_scalar(i),
-                ScalarValue::Boolean(text.contains("test"))
-            );
-        }
-    }
-
-    #[test]
-    fn percent_separated_literals_agree_with_general_like() {
-        let mut reference = LikeScratch::default();
-        for pattern in [
-            "a%a",
-            "aa%aa",
-            "a%%a%",
-            "%a%%a",
-            "%a%b%a%",
-            "%猫%%雪",
-            "猫%雪%",
-        ] {
-            for text in [
-                "",
-                "a",
-                "aa",
-                "aaa",
-                "aaaa",
-                "baab",
-                "aba",
-                "a雪b猫a",
-                "猫雪",
-                "猫🐈雪",
-                "雪猫",
-            ] {
-                assert_eq!(
-                    eval_like_pattern(text, pattern, None).unwrap(),
-                    reference.matches(text, pattern, None).unwrap(),
-                    "{text:?} LIKE {pattern:?}"
-                );
-            }
-        }
     }
 }

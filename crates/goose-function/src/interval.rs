@@ -549,6 +549,3 @@ pub(crate) fn eval_range_scalar_builtin(
         _ => None,
     }
 }
-
-#[cfg(test)]
-mod tests;

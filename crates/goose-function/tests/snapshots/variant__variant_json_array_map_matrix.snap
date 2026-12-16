@@ -1,0 +1,57 @@
+---
+source: crates/goose-function/tests/variant.rs
+expression: report
+---
+TO_JSON(null) => NULL
+TO_JSON(bool_t) => true
+TO_JSON(bool_f) => false
+TO_JSON(i8) => -42
+TO_JSON(i16) => 1024
+TO_JSON(i32) => -99999
+TO_JSON(i64) => -9223372036854775808
+TO_JSON(u8) => 255
+TO_JSON(u16) => 65535
+TO_JSON(u32) => 4000000000
+TO_JSON(u64) => 18446744073709551615
+TO_JSON(f32_finite) => 1.5
+TO_JSON(f32_nan) => null
+TO_JSON(f64_finite) => -2.25
+TO_JSON(f64_inf) => null
+TO_JSON(dec) => -123.45
+TO_JSON(utf8_esc) => "a\"b\\c\n\t\r\b雪"
+TO_JSON(date32) => "2024-02-29"
+TO_JSON(ts) => "1970-01-01 00:00:00"
+TO_JSON(binary) => "dead"
+TO_JSON(variant) => {"k":[1,true,null]}
+doc[0]: typeof=Utf8("null") array_len=Null(Int64) keys=Null(Variant) is_null_val=Boolean(true)
+doc[1]: typeof=Utf8("boolean") array_len=Null(Int64) keys=Null(Variant) is_null_val=Boolean(false)
+doc[2]: typeof=Utf8("integer") array_len=Null(Int64) keys=Null(Variant) is_null_val=Boolean(false)
+doc[3]: typeof=Utf8("float") array_len=Null(Int64) keys=Null(Variant) is_null_val=Boolean(false)
+doc[4]: typeof=Utf8("varchar") array_len=Null(Int64) keys=Null(Variant) is_null_val=Boolean(false)
+doc[5]: typeof=Utf8("array") array_len=Int64(3) keys=Null(Variant) is_null_val=Boolean(false)
+doc[6]: typeof=Utf8("object") array_len=Null(Int64) keys=Variant(Variant(["a","b"])) is_null_val=Boolean(false)
+doc[7]: typeof=Null(Utf8) array_len=Null(Int64) keys=Null(Variant) is_null_val=Null(Boolean)
+extract[0]: get_a=Variant(Variant({"b":[10,"雪",null]})) get_1_str=Null(Utf8) dyn=Utf8("{\"b\":[10,\"雪\",null]}") field_path=Utf8("[10,\"雪\",null]") scalar=Utf8("雪")
+extract[1]: get_a=Null(Variant) get_1_str=Utf8("200") dyn=Null(Utf8) field_path=Null(Utf8) scalar=Null(Utf8)
+extract[2]: get_a=Null(Variant) get_1_str=Null(Utf8) dyn=Null(Utf8) field_path=Null(Utf8) scalar=Null(Utf8)
+MAKE_ARRAY => [[1,"x","0102"], [null,"y","03"]]
+MAP(ok) => Ok({"a":1,"b":"two"})
+MAP(int_keys) => Ok({"1":true,"2":null})
+MAP(non_array_err) => Err(InvalidSql)
+MAP(len_mismatch_err) => Err(InvalidSql)
+MAP(dup_key_err) => Err(InvalidSql)
+MAP(null_key_err) => Err(InvalidSql)
+MAP(nested_key_err) => Err(InvalidSql)
+STRING_SPLIT(csv) => ["a","b","","c"]
+STRING_SPLIT(empty_delim) => ["a","雪","🦀"]
+STRING_SPLIT(empty_text) => [""]
+ARRAY_ELEMENT([10..40], 1) => 10
+ARRAY_ELEMENT([10..40], -1) => 40
+ARRAY_ELEMENT([10..40], 0) => NULL
+ARRAY_ELEMENT([10..40], 5) => NULL
+ARRAY_ELEMENT([10..40], -5) => NULL
+ARRAY_SLICE([10..40], 1, 3) => [10,20,30]
+ARRAY_SLICE([10..40], -2, -1) => [30,40]
+ARRAY_SLICE([10..40], 2, 10) => [20,30,40]
+ARRAY_SLICE([10..40], 3, 1) => []
+SUBSCRIPT arr[2]=20 obj['k']=NULL

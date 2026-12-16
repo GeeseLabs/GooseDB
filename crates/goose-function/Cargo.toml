@@ -38,6 +38,7 @@ stacksafe = { workspace = true }
 
 [dev-dependencies]
 divan = { workspace = true }
+insta = { workspace = true }
 
 [[bench]]
 harness = false

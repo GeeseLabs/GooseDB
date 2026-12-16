@@ -46,8 +46,6 @@ use crate::vectorize::vectorize_2_fallible;
 use crate::vectorize::vectorize_2_nullable;
 use crate::vectorize::vectorize_3_fallible;
 
-mod format;
-
 pub fn eval_extract_part(
     func: ScalarFunc,
     arg: &Vector,
@@ -89,11 +87,11 @@ pub fn eval_extract_part(
 }
 
 pub const MICROS_PER_DAY: i64 = 86_400_000_000;
-const DAY: i128 = MICROS_PER_DAY as i128;
+pub(crate) const DAY: i128 = MICROS_PER_DAY as i128;
 const WEEK: i128 = 7 * DAY;
 const MONDAY_OFFSET: i128 = 3 * DAY;
 
-fn checked_day(year: i32, month: u32, day: u32) -> Option<i32> {
+pub(crate) fn checked_day(year: i32, month: u32, day: u32) -> Option<i32> {
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
@@ -127,7 +125,7 @@ fn date_overflow() -> FunctionError {
     FunctionError::overflow("Date or timestamp overflow")
 }
 
-fn day_of(micros: i128) -> exn::Result<i32, FunctionError> {
+pub(crate) fn day_of(micros: i128) -> exn::Result<i32, FunctionError> {
     i32::try_from(micros.div_euclid(DAY)).map_err(|_| date_overflow().into())
 }
 
@@ -208,13 +206,13 @@ fn date_trunc(unit: TemporalUnit, micros: i128) -> exn::Result<i128, FunctionErr
     Ok(i128::from(days) * DAY)
 }
 
-fn timestamp(micros: i128) -> exn::Result<TimestampMicros, FunctionError> {
+pub(crate) fn timestamp(micros: i128) -> exn::Result<TimestampMicros, FunctionError> {
     i64::try_from(micros)
         .map(TimestampMicros)
         .map_err(|_| date_overflow().into())
 }
 
-fn iso_weekday(days: i64) -> i64 {
+pub(crate) fn iso_weekday(days: i64) -> i64 {
     (days + 3).rem_euclid(7) + 1
 }
 
@@ -657,7 +655,7 @@ pub fn eval_strftime(
         let Some((value, format)) = input.micros(0).zip(fmt.get(0)) else {
             return Ok(Vector::new_null(out.clone(), len));
         };
-        format::format_into(value, format, &mut scratch)?;
+        crate::temporal_format::format_into(value, format, &mut scratch)?;
         return Vector::new_constant(goose_ir::ScalarValue::Utf8(scratch), len)
             .with_active_rows(active.and_then(SelectivityVector::bitmap))
             .map_err(FunctionError::from_vector);
@@ -668,7 +666,7 @@ pub fn eval_strftime(
         if active.is_none_or(|s| s.is_selected(row))
             && let Some((value, format)) = input.micros(row).zip(fmt.get(row))
         {
-            format::format_into(value, format, &mut scratch)?;
+            crate::temporal_format::format_into(value, format, &mut scratch)?;
             output
                 .try_append_str(&scratch)
                 .map_err(FunctionError::from_vector)?;
@@ -696,12 +694,13 @@ pub fn eval_strptime(
         active,
         (),
         |text, fmt| {
-            format::parse(text, fmt, format::FormatStyle::Posix).ok_or_else(|| {
-                FunctionError::invalid_sql(
-                    "STRPTIME could not parse input with the supplied format",
-                )
-                .into()
-            })
+            crate::temporal_format::parse(text, fmt, crate::temporal_format::FormatStyle::Posix)
+                .ok_or_else(|| {
+                    FunctionError::invalid_sql(
+                        "STRPTIME could not parse input with the supplied format",
+                    )
+                    .into()
+                })
         },
     )
 }
@@ -723,12 +722,13 @@ pub fn eval_date_parse(
         active,
         (),
         |text, fmt| {
-            format::parse(text, fmt, format::FormatStyle::DateParse).ok_or_else(|| {
-                FunctionError::invalid_sql(
-                    "DATE_PARSE could not parse input with the supplied format",
-                )
-                .into()
-            })
+            crate::temporal_format::parse(text, fmt, crate::temporal_format::FormatStyle::DateParse)
+                .ok_or_else(|| {
+                    FunctionError::invalid_sql(
+                        "DATE_PARSE could not parse input with the supplied format",
+                    )
+                    .into()
+                })
         },
     )
 }
@@ -803,7 +803,7 @@ pub fn eval_try_strptime(
         TimestampMicrosType,
         _,
     >(text, fmt, active, (), |text, fmt| {
-        format::parse(text?, fmt?, format::FormatStyle::Posix)
+        crate::temporal_format::parse(text?, fmt?, crate::temporal_format::FormatStyle::Posix)
     }))
 }
 
@@ -811,6 +811,3 @@ pub fn eval_try_strptime(
 pub fn parse_timestamp_literal(text: &str) -> Option<i64> {
     goose_ir::types::parse_iso_timestamp_micros(text).ok()
 }
-
-#[cfg(test)]
-mod tests;

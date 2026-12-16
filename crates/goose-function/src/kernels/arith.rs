@@ -1489,6 +1489,3 @@ pub fn eval_bit_not(vec: &Vector) -> exn::Result<Vector, VectorError> {
         }}
     )
 }
-
-#[cfg(test)]
-mod overflow_tests;

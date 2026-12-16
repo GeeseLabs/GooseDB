@@ -12,11 +12,28 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use goose_function::FuncRegistry;
+use goose_function::FunctionError;
+use goose_function::temporal::MICROS_PER_DAY;
+use goose_function::temporal::eval_date_add;
+use goose_function::temporal::eval_date_diff;
+use goose_function::temporal::eval_date_parse;
+use goose_function::temporal::eval_date_part;
+use goose_function::temporal::eval_date_trunc;
+use goose_function::temporal::eval_epoch;
+use goose_function::temporal::eval_extract_part;
+use goose_function::temporal::eval_from_unixtime;
+use goose_function::temporal::eval_strftime;
+use goose_function::temporal::eval_strptime;
+use goose_function::temporal::eval_try_strptime;
+use goose_function::temporal::parse_timestamp_literal;
+use goose_ir::DataType;
 use goose_ir::ErrorCode;
+use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
 use goose_vector::Bitmap;
-
-use super::*;
+use goose_vector::SelectivityVector;
+use goose_vector::Vector;
 
 const D: i64 = MICROS_PER_DAY;
 const HOUR: i64 = 3_600_000_000;
@@ -551,4 +568,287 @@ fn strftime_and_strptime_round_trip_calendar_extremes() {
         .unwrap();
         assert!(tried.is_null(0), "{input}");
     }
+}
+
+fn date_parse(input: &str, format: &str) -> Result<ScalarValue, ErrorCode> {
+    scalar(eval_date_parse(
+        &[&text(input, 1), &text(format, 1)],
+        None,
+        &DataType::TimestampMicros,
+        1,
+    ))
+}
+
+#[test]
+fn date_parse_and_posix_format_matrix_snapshot() {
+    let format_ts = |micros: i64| -> String {
+        match strftime(micros, "%Y-%m-%d %H:%M:%S.%f") {
+            Ok(ScalarValue::Utf8(s)) => s,
+            other => format!("{other:?}"),
+        }
+    };
+
+    let mut report = String::new();
+    // 1. DATE_PARSE full directive coverage: %T, %r, %c, %k, %h, %l, %i, %s, %b, %M, %a, %W, %x,
+    //    %v, %f (<=9 digits), %y (cutoff 70)
+    let date_parse_cases = [
+        ("2024-02-29 23:59:58", "%Y-%m-%d %T"),
+        ("2024-Feb-29 12:30:45 PM", "%Y-%b-%d %r"),
+        ("2024-February-29 12:00:00 AM", "%Y-%M-%d %r"),
+        ("2024-12-5 9:07:03", "%Y-%c-%e %k:%i:%s"),
+        ("2024-07-04 01:02:03 PM", "%Y-%m-%d %h:%i:%s %p"),
+        ("2024-07-04 11:59:59 AM", "%Y-%m-%d %l:%i:%s %p"),
+        ("2024-01-01 Mon", "%Y-%m-%d %a"),
+        ("2024-01-01 Monday", "%Y-%m-%d %W"),
+        ("2024-01-01 00:00:00.123456789", "%Y-%m-%d %H:%i:%s.%f"),
+        ("2024-01-01 00:00:00.12", "%Y-%m-%d %H:%i:%s.%f"),
+        ("70-01-01", "%y-%m-%d"),
+        ("69-01-01", "%y-%m-%d"),
+        ("2020-W53-Thu", "%x-W%v-%a"),
+        ("2020-W53-Sunday", "%x-W%v-%W"),
+        ("2021-W01-Mon", "%x-W%v-%a"),
+        ("2020-W53 2020-12-31 366", "%x-W%v %Y-%m-%d %j"),
+        ("00:00:00", "%T"),
+        // Error & conflict cases
+        ("2021-W53-Mon", "%x-W%v-%a"),
+        ("2020-W53", "%x-W%v %x"),
+        ("2020-W53 2021-01-01", "%x-W%v %Y-%m-%d"),
+        ("2024-01-01 Tue", "%Y-%m-%d %a"),
+        ("2024-01-01 13:00 02:00 PM", "%Y-%m-%d %H:%i %h:%i %p"),
+        ("2024-01-01 PM", "%Y-%m-%d %p"),
+        ("2024-01-01 XX", "%Y-%m-%d %p"),
+        ("2024-2025", "%Y-%Y"),
+        ("2024-01-01 366", "%Y-%m-%d %j"),
+        ("2024-Foo-01", "%Y-%b-%d"),
+        ("2024-01-01", "%Y-%m-%Z"),
+        ("2024-01-01", "%Y-%m-%"),
+    ];
+    for (input, fmt) in date_parse_cases {
+        let outcome = match date_parse(input, fmt) {
+            Ok(ScalarValue::TimestampMicros(us)) => format!("Ok({})", format_ts(us)),
+            Ok(other) => format!("Ok({other:?})"),
+            Err(code) => format!("Err({code:?})"),
+        };
+        report.push_str(&format!("DATE_PARSE({input:?}, {fmt:?}) => {outcome}\n"));
+    }
+
+    // 2. STRPTIME POSIX-specific directives: %R, %w (0=Sun..6=Sat), %u (1=Mon..7=Sun), %e, +YYYY,
+    //    -YYYY, %%
+    let strptime_cases = [
+        ("+2024-02-29 07:05 %", "%Y-%m-%d %R %%"),
+        ("2024-01-07 0", "%Y-%m-%d %w"),
+        ("2024-01-01 1", "%Y-%m-%d %w"),
+        ("2024-01-07 7", "%Y-%m-%d %u"),
+        ("2024-01- 5", "%Y-%m-%e"),
+        ("2024-01-01 00:00:00", "%F %T"),
+        ("00:00", "%R"),
+        // Error cases
+        ("2024-01-01 7", "%Y-%m-%d %w"),
+        ("2024-01-01 0", "%Y-%m-%d %u"),
+        ("2024-01-01 2", "%Y-%m-%d %u"),
+        ("2024-01-01", "%Y-%m-%d %b"),
+        ("2024-01-01 01:02:03.1234567", "%Y-%m-%d %H:%M:%S.%f"),
+    ];
+    for (input, fmt) in strptime_cases {
+        let outcome = match strptime(input, fmt) {
+            Ok(ScalarValue::TimestampMicros(us)) => format!("Ok({})", format_ts(us)),
+            Ok(other) => format!("Ok({other:?})"),
+            Err(code) => format!("Err({code:?})"),
+        };
+        report.push_str(&format!("STRPTIME({input:?}, {fmt:?}) => {outcome}\n"));
+    }
+
+    // 3. STRFTIME %R, %F, %T, %e, %j, %w, %u, %% and non-constant vector formatting with mask/nulls
+    let ts_vals = Vector::from_scalars(
+        &DataType::TimestampMicros,
+        &[
+            ScalarValue::TimestampMicros(at(D_2000_02_29) + 9 * HOUR + 5 * 60_000_000 + 7_000_000),
+            ScalarValue::Null(DataType::TimestampMicros),
+            ScalarValue::TimestampMicros(at(0)),
+            ScalarValue::TimestampMicros(at(0)),
+        ],
+    )
+    .unwrap();
+    let fmts = Vector::from_scalars(
+        &DataType::Utf8,
+        &[
+            ScalarValue::Utf8("%F %R %u %w %j".into()),
+            ScalarValue::Utf8("%F".into()),
+            ScalarValue::Utf8("%INVALID".into()),
+            ScalarValue::Null(DataType::Utf8),
+        ],
+    )
+    .unwrap();
+    let mask = SelectivityVector::from_bitmap(Bitmap::from_bools(&[true, true, false, true]));
+    let formatted = eval_strftime(&[&ts_vals, &fmts], Some(&mask), &DataType::Utf8, 4).unwrap();
+    assert_eq!(
+        formatted.get_scalar(0),
+        ScalarValue::Utf8("2000-02-29 09:05 2 2 060".into())
+    );
+    assert!(formatted.is_null(1));
+    assert!(formatted.is_null(2));
+    assert!(formatted.is_null(3));
+
+    // All-null constant path for strftime / strptime / date_parse / try_strptime
+    let null_ts = Vector::new_null(DataType::TimestampMicros, 2);
+    let null_str = Vector::new_null(DataType::Utf8, 2);
+    let ok_fmt = text("%Y-%m-%d", 2);
+    assert!(
+        eval_strftime(&[&null_ts, &ok_fmt], None, &DataType::Utf8, 2)
+            .unwrap()
+            .is_null(0)
+    );
+    assert!(
+        eval_date_parse(&[&null_str, &ok_fmt], None, &DataType::TimestampMicros, 2)
+            .unwrap()
+            .is_null(0)
+    );
+    assert!(
+        eval_strptime(&[&null_str, &ok_fmt], None, &DataType::TimestampMicros, 2)
+            .unwrap()
+            .is_null(0)
+    );
+
+    // parse_timestamp_literal smoke & invalid check
+    assert_eq!(parse_timestamp_literal("1970-01-01"), Some(0));
+    assert_eq!(parse_timestamp_literal("not-a-timestamp"), None);
+
+    insta::assert_snapshot!("date_parse_and_posix_format_matrix", report);
+}
+
+#[test]
+fn strftime_strptime_differential_oracle_over_calendar_grid() {
+    // Independent oracle: civil_from_days / days_from_civil round-trip across leap years,
+    // century boundaries, pre-epoch dates, and all 12 months & 7 weekdays.
+    let days = [
+        D_0001_01_01,
+        D_1900_02_28,
+        D_1900_03_01,
+        D_1969_12_29,
+        -1,
+        0,
+        1,
+        D_1999_12_31,
+        D_2000_01_01,
+        D_2000_02_29,
+        D_2000_12_31,
+        goose_ir::days_from_civil(2024, 2, 29),
+        D_9999_12_31,
+    ];
+    let times = [
+        0_i64,
+        1_i64,
+        12 * HOUR,
+        23 * HOUR + 59 * 60_000_000 + 59_999_999,
+    ];
+    for day in days {
+        let (y, m, d) = goose_ir::civil_from_days(day);
+        for t in times {
+            let micros = at(day) + t;
+            let hh = t / HOUR;
+            let mm = (t / 60_000_000) % 60;
+            let ss = (t / 1_000_000) % 60;
+            let ff = t % 1_000_000;
+            let expected = format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}.{ff:06}");
+            assert_eq!(
+                strftime(micros, "%Y-%m-%d %H:%M:%S.%f"),
+                Ok(ScalarValue::Utf8(expected.clone()))
+            );
+            assert_eq!(
+                strptime(&expected, "%Y-%m-%d %H:%M:%S.%f"),
+                Ok(ScalarValue::TimestampMicros(micros))
+            );
+            assert_eq!(
+                date_parse(&expected, "%Y-%m-%d %H:%i:%s.%f"),
+                Ok(ScalarValue::TimestampMicros(micros))
+            );
+        }
+    }
+}
+
+#[test]
+fn date_bucket_covers_all_units_origins_and_errors() {
+    let reg = FuncRegistry::get();
+    let eval_bucket = |args: &[ScalarValue], out: &DataType| {
+        reg.eval_scalar_func(ScalarFunc::TimeBucket, args, out)
+            .map_err(|e| e.code)
+    };
+    let s = |v: &str| ScalarValue::Utf8(v.to_owned());
+    // Timestamp buckets with default origin and explicit origin
+    assert_eq!(
+        eval_bucket(
+            &[
+                s("hour"),
+                ScalarValue::Int64(2),
+                ScalarValue::TimestampMicros(5 * HOUR + 1)
+            ],
+            &DataType::TimestampMicros
+        ),
+        Ok(ScalarValue::TimestampMicros(4 * HOUR))
+    );
+    assert_eq!(
+        eval_bucket(
+            &[
+                s("hour"),
+                ScalarValue::Int64(2),
+                ScalarValue::TimestampMicros(5 * HOUR),
+                ScalarValue::TimestampMicros(HOUR),
+            ],
+            &DataType::TimestampMicros
+        ),
+        Ok(ScalarValue::TimestampMicros(5 * HOUR))
+    );
+    // Default time_bucket origin is 2000-01-03 (Monday, day 10959, 10959 % 7 == 4),
+    // so 7-day buckets align to Mondays (Date32(4) = 1970-01-05).
+    assert_eq!(
+        eval_bucket(
+            &[s("day"), ScalarValue::Int64(7), ScalarValue::Date32(10)],
+            &DataType::Date32
+        ),
+        Ok(ScalarValue::Date32(4))
+    );
+    let d_2024_02_29 = goose_ir::days_from_civil(2024, 2, 29);
+    assert_eq!(
+        eval_bucket(
+            &[
+                s("month"),
+                ScalarValue::Int64(3),
+                ScalarValue::Date32(d_2024_02_29)
+            ],
+            &DataType::Date32
+        ),
+        Ok(ScalarValue::Date32(goose_ir::days_from_civil(2024, 1, 1)))
+    );
+    assert_eq!(
+        eval_bucket(
+            &[
+                s("year"),
+                ScalarValue::Int64(10),
+                ScalarValue::Date32(d_2024_02_29)
+            ],
+            &DataType::Date32
+        ),
+        Ok(ScalarValue::Date32(goose_ir::days_from_civil(2020, 1, 1)))
+    );
+    assert_eq!(
+        eval_bucket(
+            &[s("day"), ScalarValue::Int64(0), ScalarValue::Date32(10)],
+            &DataType::Date32
+        ),
+        Err(ErrorCode::InvalidSql)
+    );
+    assert_eq!(
+        eval_bucket(
+            &[s("day"), ScalarValue::Int64(-1), ScalarValue::Date32(10)],
+            &DataType::Date32
+        ),
+        Err(ErrorCode::InvalidSql)
+    );
+    assert_eq!(
+        eval_bucket(
+            &[s("bogus"), ScalarValue::Int64(1), ScalarValue::Date32(10)],
+            &DataType::Date32
+        ),
+        Err(ErrorCode::InvalidSql)
+    );
 }

@@ -1,0 +1,38 @@
+---
+source: crates/goose-function/tests/check.rs
+expression: report
+---
+coerce_literal(null->Int32) => Some(Null(Int32))
+coerce_literal(same Int64) => Some(Int64(7))
+coerce_literal(Utf8->Date32 ok) => Some(Date32(19782))
+coerce_literal(Utf8->Date32 bad) => None
+coerce_literal(Utf8->Ts ok) => Some(TimestampMicros(1709209800000000))
+coerce_literal(Int64->Int8 ok) => Some(Int8(127))
+coerce_literal(Int64->Int8 overflow) => None
+coerce_literal(Float32->Float64) => Some(Float64(1.5))
+coerce_literal(Float64->Float32 exact) => Some(Float32(1.5))
+coerce_literal(Float64->Float32 exact 2^24) => Some(Float32(16777216.0))
+coerce_literal(Float64->Float32 inexact 2^24+1) => None
+coerce_literal(Float64->Float32 inexact 0.1) => None
+coerce_literal(Decimal(0.5)->Float32 exact) => Some(Float32(0.5))
+coerce_literal(Decimal(0.25)->Float64 exact) => Some(Float64(0.25))
+coerce_literal(Decimal(0.0)->Float32 exact) => Some(Float32(0.0))
+coerce_literal(Decimal(0.1)->Float64 inexact) => None
+coerce_literal(Decimal(2^24+1)->Float32 inexact) => None
+coerce_literal(Decimal(2^53+1)->Float64 inexact) => None
+coerce_literal(Decimal(1.00)->Int64 exact) => Some(Int64(1))
+coerce_literal(Decimal(1.50)->Int64 inexact) => None
+coerce_literal(Decimal(1.50)->Decimal(5,1) exact) => Some(Decimal128(15, 5, 1))
+coerce_literal(Decimal(1.55)->Decimal(5,1) inexact) => None
+coerce_literal(Decimal(1.5)->Utf8 unsupported) => None
+common_type(all Null) => Ok(Null)
+common_type(Int16 + UInt16) => Ok(Int32)
+common_type(Date32 + Timestamp) => Ok(TimestampMicros)
+common_type(Timestamp + Date32) => Ok(TimestampMicros)
+common_type(Date32 + valid Utf8 lit) => Ok(Date32)
+common_type(Date32 + invalid Utf8 lit) => Err(code=InvalidSql, diag=Some(InvalidLiteral), span=Some(SourceSpan { start: 7, end: 12 }), rel=None, conflict=None, msg="Invalid Date32 literal in test")
+common_type(Float32 + exact Decimal(0.5) lit) => Ok(Float32)
+common_type(Float32 + inexact Decimal(0.1) lit) => Err(code=TypeMismatch, diag=Some(NoCommonType), span=Some(SourceSpan { start: 7, end: 12 }), rel=Some(SourceSpan { start: 0, end: 4 }), conflict=Some([Decimal(10, 1), Float32]), msg="Incompatible types in test: Float32 and Decimal(10,1). Use an explicit CAST.")
+common_type(Decimal(30,0) + Decimal(20,10) overflow) => Err(code=TypeMismatch, diag=Some(CommonPrecisionOverflow), span=Some(SourceSpan { start: 7, end: 12 }), rel=Some(SourceSpan { start: 0, end: 4 }), conflict=Some([Decimal(20, 10), Decimal(30, 0)]), msg="test requires 40 decimal digits, maximum is 38")
+common_type(Decimal(20,10) + Decimal(30,0) overflow rev) => Err(code=TypeMismatch, diag=Some(CommonPrecisionOverflow), span=Some(SourceSpan { start: 7, end: 12 }), rel=Some(SourceSpan { start: 0, end: 4 }), conflict=Some([Decimal(30, 0), Decimal(20, 10)]), msg="test requires 40 decimal digits, maximum is 38")
+common_type(Int64 + Utf8 incompatible) => Err(code=TypeMismatch, diag=Some(NoCommonType), span=Some(SourceSpan { start: 7, end: 12 }), rel=Some(SourceSpan { start: 0, end: 4 }), conflict=Some([Utf8, Int64]), msg="Incompatible types in test: Int64 and Utf8. Use an explicit CAST.")

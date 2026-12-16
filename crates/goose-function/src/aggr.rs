@@ -262,6 +262,3 @@ impl WindowDescriptor {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

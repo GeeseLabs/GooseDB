@@ -1543,6 +1543,7 @@ dependencies = [
  "exn",
  "goose-ir",
  "goose-vector",
+ "insta",
  "macroweave",
  "regex",
  "stacksafe",

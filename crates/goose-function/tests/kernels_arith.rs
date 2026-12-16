@@ -12,7 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::*;
+use std::sync::Arc;
+
+use goose_function::kernels::cast_vector;
+use goose_function::kernels::eval_abs;
+use goose_function::kernels::eval_binary;
+use goose_function::kernels::eval_unary_neg;
+use goose_function::kernels::try_adjusted_decimal_product_selected;
+use goose_ir::BinaryOp;
+use goose_ir::DataType;
+use goose_ir::ErrorCode;
+use goose_ir::ScalarValue;
+use goose_vector::AlignedBuffer;
+use goose_vector::Bitmap;
+use goose_vector::DictionaryVector;
+use goose_vector::FlatVector;
+use goose_vector::Vector;
 
 #[test]
 fn decimal_column_pairs_and_constants_check_only_valid_lanes() {
@@ -289,7 +304,7 @@ fn decimal_add_sub_and_fused_constant_div_match_scalar_bit_for_bit() {
     }
 
     // 4. Cast Decimal128 -> Float64 fast path matches scalar across narrow, wide, and scale=0.
-    let cast_narrow = super::cast_vector(&lhs, &DataType::Float64).unwrap();
+    let cast_narrow = cast_vector(&lhs, &DataType::Float64).unwrap();
     assert!(cast_narrow.is_null(5));
     for (i, &v) in raw_a.iter().enumerate().take(5) {
         let ScalarValue::Float64(actual) = cast_narrow.get_scalar(i) else {
@@ -297,7 +312,7 @@ fn decimal_add_sub_and_fused_constant_div_match_scalar_bit_for_bit() {
         };
         assert_eq!(actual.to_bits(), ((v as f64) / 100.0).to_bits());
     }
-    let cast_wide = super::cast_vector(&wide, &DataType::Float64).unwrap();
+    let cast_wide = cast_vector(&wide, &DataType::Float64).unwrap();
     assert_eq!(
         cast_wide.get_scalar(0),
         ScalarValue::Float64(wide_val as f64 / 100.0)
@@ -419,7 +434,7 @@ fn decimal_fast_paths_match_slow_paths_on_overflow_halfway_above_2p53_and_null_z
             nulls: nulls.clone(),
         });
         // 3. Cast Decimal128 -> Float64 (including |v| > 2^53) vs i128->f64 reference.
-        let cast_out = super::cast_vector(&lhs, &DataType::Float64).unwrap();
+        let cast_out = cast_vector(&lhs, &DataType::Float64).unwrap();
         assert!(cast_out.is_null(test_vals.len() - 1));
         let d = 10f64.powi(i32::from(scale));
         for (i, &v) in test_vals.iter().enumerate().take(test_vals.len() - 1) {
@@ -863,4 +878,330 @@ fn adjusted_product_reads_dictionaries_and_broadcasts_like_flat_vectors() {
         )
         .is_none()
     );
+}
+
+#[test]
+fn checked_div_mod_neg_abs_handle_min_and_null_lanes_without_panicking() {
+    let valid_min = Vector::Flat(FlatVector::Int64 {
+        values: AlignedBuffer::from_slice(&[i64::MIN, 10]),
+        nulls: None,
+    });
+    let neg_one = Vector::new_constant(ScalarValue::Int64(-1), 2);
+    let zero = Vector::new_constant(ScalarValue::Int64(0), 2);
+    assert!(eval_binary(&valid_min, BinaryOp::IntDiv, &neg_one).is_err());
+    assert_eq!(
+        eval_binary(&valid_min, BinaryOp::Mod, &neg_one)
+            .unwrap()
+            .get_scalar(0),
+        ScalarValue::Int64(0)
+    );
+    assert!(eval_unary_neg(&valid_min).is_err());
+    assert!(eval_abs(&valid_min).is_err());
+
+    // Inactive/NULL lane carrying i64::MIN or dividing by constant 0 must NOT error or panic.
+    let masked_min = Vector::Flat(FlatVector::Int64 {
+        values: AlignedBuffer::from_slice(&[i64::MIN, 10]),
+        nulls: Some(Bitmap::from_bools(&[false, true])),
+    });
+    let div_res = eval_binary(&masked_min, BinaryOp::IntDiv, &neg_one).unwrap();
+    assert!(div_res.is_null(0));
+    assert_eq!(div_res.get_scalar(1), ScalarValue::Int64(-10));
+    let mod_res = eval_binary(&masked_min, BinaryOp::Mod, &neg_one).unwrap();
+    assert!(mod_res.is_null(0));
+    assert_eq!(mod_res.get_scalar(1), ScalarValue::Int64(0));
+    let neg_res = eval_unary_neg(&masked_min).unwrap();
+    assert!(neg_res.is_null(0));
+    assert_eq!(neg_res.get_scalar(1), ScalarValue::Int64(-10));
+    let abs_res = eval_abs(&masked_min).unwrap();
+    assert!(abs_res.is_null(0));
+    assert_eq!(abs_res.get_scalar(1), ScalarValue::Int64(10));
+
+    let all_null = Vector::Flat(FlatVector::Int64 {
+        values: AlignedBuffer::from_slice(&[1, 2]),
+        nulls: Some(Bitmap::from_bools(&[false, false])),
+    });
+    let div_zero = eval_binary(&all_null, BinaryOp::IntDiv, &zero).unwrap();
+    assert!(div_zero.is_null(0) && div_zero.is_null(1));
+    let mod_zero = eval_binary(&all_null, BinaryOp::Mod, &zero).unwrap();
+    assert!(mod_zero.is_null(0) && mod_zero.is_null(1));
+
+    let empty = Vector::Flat(FlatVector::Int32 {
+        values: AlignedBuffer::empty(),
+        nulls: None,
+    });
+    let empty_zero = Vector::new_constant(ScalarValue::Int32(0), 0);
+    assert_eq!(
+        eval_binary(&empty, BinaryOp::IntDiv, &empty_zero)
+            .unwrap()
+            .len(),
+        0
+    );
+}
+
+#[test]
+fn kernels_unary_extract_case_and_length_matrix_snapshot() {
+    use goose_function::kernels::convert_string_case;
+    use goose_function::kernels::eval_extract_year;
+    use goose_function::kernels::eval_octet_length;
+    use goose_function::kernels::eval_string_length;
+    use goose_function::kernels::eval_string_length_with_active;
+    use goose_function::kernels::eval_string_upper_lower;
+    use goose_function::kernels::eval_string_upper_lower_with_active;
+    use goose_function::kernels::eval_unary_not;
+
+    let mut report = String::new();
+
+    // 1. eval_unary_not (Constant null/bool/err, Flat bool/err)
+    assert!(
+        eval_unary_not(&Vector::new_null(DataType::Null, 2))
+            .unwrap()
+            .is_null(0)
+    );
+    assert_eq!(
+        eval_unary_not(&Vector::new_constant(ScalarValue::Boolean(true), 2))
+            .unwrap()
+            .get_scalar(0),
+        ScalarValue::Boolean(false)
+    );
+    assert_eq!(
+        eval_unary_not(&Vector::new_constant(ScalarValue::Int32(1), 2))
+            .unwrap_err()
+            .code,
+        ErrorCode::TypeMismatch
+    );
+    let flat_b = Vector::from_scalars(
+        &DataType::Boolean,
+        &[
+            ScalarValue::Boolean(true),
+            ScalarValue::Boolean(false),
+            ScalarValue::Null(DataType::Boolean),
+        ],
+    )
+    .unwrap();
+    let not_b = eval_unary_not(&flat_b).unwrap();
+    report.push_str(&format!(
+        "unary_not => [{:?}, {:?}, {:?}]\n",
+        not_b.get_scalar(0),
+        not_b.get_scalar(1),
+        not_b.get_scalar(2)
+    ));
+    assert_eq!(
+        eval_unary_not(&Vector::from_scalars(&DataType::Int32, &[ScalarValue::Int32(1)]).unwrap())
+            .unwrap_err()
+            .code,
+        ErrorCode::TypeMismatch
+    );
+
+    // 2. eval_extract_year (Constant null/Date32/TimestampMicros/err, Flat
+    //    Date32/TimestampMicros/err)
+    let d_2024 = goose_ir::days_from_civil(2024, 2, 29);
+    let ts_1969 = -1_i64;
+    assert!(
+        eval_extract_year(&Vector::new_null(DataType::Date32, 2))
+            .unwrap()
+            .is_null(0)
+    );
+    assert_eq!(
+        eval_extract_year(&Vector::new_constant(ScalarValue::Date32(d_2024), 2))
+            .unwrap()
+            .get_scalar(0),
+        ScalarValue::Int32(2024)
+    );
+    assert_eq!(
+        eval_extract_year(&Vector::new_constant(
+            ScalarValue::TimestampMicros(ts_1969),
+            2
+        ))
+        .unwrap()
+        .get_scalar(0),
+        ScalarValue::Int32(1969)
+    );
+    assert_eq!(
+        eval_extract_year(&Vector::new_constant(ScalarValue::Int32(1), 2))
+            .unwrap_err()
+            .code,
+        ErrorCode::TypeMismatch
+    );
+    let flat_dates = Vector::from_scalars(
+        &DataType::Date32,
+        &[
+            ScalarValue::Date32(d_2024),
+            ScalarValue::Null(DataType::Date32),
+        ],
+    )
+    .unwrap();
+    let flat_ts = Vector::from_scalars(
+        &DataType::TimestampMicros,
+        &[
+            ScalarValue::TimestampMicros(ts_1969),
+            ScalarValue::Null(DataType::TimestampMicros),
+        ],
+    )
+    .unwrap();
+    let yr_d = eval_extract_year(&flat_dates).unwrap();
+    let yr_t = eval_extract_year(&flat_ts).unwrap();
+    report.push_str(&format!(
+        "extract_year date=[{:?}, {:?}] ts=[{:?}, {:?}]\n",
+        yr_d.get_scalar(0),
+        yr_d.get_scalar(1),
+        yr_t.get_scalar(0),
+        yr_t.get_scalar(1)
+    ));
+    assert_eq!(
+        eval_extract_year(
+            &Vector::from_scalars(&DataType::Int32, &[ScalarValue::Int32(1)]).unwrap()
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::TypeMismatch
+    );
+
+    // 3. convert_string_case & eval_string_upper_lower(_with_active) across
+    //    Constant/Flat/Dict/Null/Mask/Errors
+    for (s, upper) in [
+        ("abcXYZ", true),
+        ("abcXYZ", false),
+        ("pre-Straße-suf", true),
+        ("PRE-ΟΣ-SUF", false),
+        ("aΣb", false),
+    ] {
+        report.push_str(&format!(
+            "case({s:?}, upper={upper}) => {:?}\n",
+            convert_string_case(s, upper).unwrap()
+        ));
+    }
+    let mask = Bitmap::from_bools(&[true, false, true, true]);
+    let const_str = Vector::new_constant(ScalarValue::Utf8("ab-É-cd".into()), 4);
+    let c_up = eval_string_upper_lower_with_active(&const_str, true, Some(&mask)).unwrap();
+    assert_eq!(c_up.get_scalar(0), ScalarValue::Utf8("AB-É-CD".into()));
+    assert!(c_up.is_null(1));
+    assert!(
+        eval_string_upper_lower_with_active(&Vector::new_null(DataType::Utf8, 2), true, None)
+            .unwrap()
+            .is_null(0)
+    );
+    assert!(
+        eval_string_upper_lower_with_active(&const_str, true, Some(&Bitmap::new_all_unset(4)))
+            .unwrap()
+            .is_null(0)
+    );
+    assert_eq!(
+        eval_string_upper_lower(&Vector::new_constant(ScalarValue::Int32(1), 2), true)
+            .unwrap_err()
+            .code,
+        ErrorCode::TypeMismatch
+    );
+    assert_eq!(
+        eval_string_upper_lower(
+            &Vector::from_scalars(&DataType::Int32, &[ScalarValue::Int32(1)]).unwrap(),
+            true
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::TypeMismatch
+    );
+    let str_vals = Vector::from_scalars(
+        &DataType::Utf8,
+        &[
+            ScalarValue::Utf8("hi".into()),
+            ScalarValue::Utf8("long_out_of_line_Σ_text".into()),
+            ScalarValue::Null(DataType::Utf8),
+        ],
+    )
+    .unwrap();
+    let str_dict = Vector::Dictionary(DictionaryVector {
+        values: Arc::new(str_vals.to_flat()),
+        indices: AlignedBuffer::from_slice(&[0u32, 1, 2, 1]),
+        nulls: Some(Bitmap::from_bools(&[true, true, true, true])),
+    });
+    let dict_lo = eval_string_upper_lower_with_active(&str_dict, false, Some(&mask)).unwrap();
+    assert_eq!(dict_lo.get_scalar(0), ScalarValue::Utf8("hi".into()));
+    assert!(dict_lo.is_null(1) && dict_lo.is_null(2));
+    assert_eq!(
+        dict_lo.get_scalar(3),
+        ScalarValue::Utf8("long_out_of_line_σ_text".into())
+    );
+
+    // 4. eval_string_length(_with_active) & eval_octet_length across Constant/Flat/Dict Utf8 &
+    //    Binary & Errors
+    let const_bin = Vector::new_constant(ScalarValue::Binary(vec![1, 2, 3, 4]), 4);
+    assert_eq!(
+        eval_octet_length(&const_bin, Some(&mask))
+            .unwrap()
+            .get_scalar(0),
+        ScalarValue::Int32(4)
+    );
+    assert_eq!(
+        eval_string_length(&const_bin).unwrap_err().code,
+        ErrorCode::TypeMismatch
+    );
+    assert_eq!(
+        eval_string_length_with_active(&const_str, Some(&mask))
+            .unwrap()
+            .get_scalar(0),
+        ScalarValue::Int32(7)
+    );
+    assert_eq!(
+        eval_octet_length(&const_str, Some(&mask))
+            .unwrap()
+            .get_scalar(0),
+        ScalarValue::Int32(8)
+    );
+    assert!(
+        eval_string_length(&Vector::new_null(DataType::Utf8, 2))
+            .unwrap()
+            .is_null(0)
+    );
+    assert!(
+        eval_octet_length(&const_str, Some(&Bitmap::new_all_unset(4)))
+            .unwrap()
+            .is_null(0)
+    );
+
+    let flat_bin = Vector::from_scalars(
+        &DataType::Binary,
+        &[
+            ScalarValue::Binary(vec![1, 2, 3]),
+            ScalarValue::Null(DataType::Binary),
+            ScalarValue::Binary(vec![]),
+        ],
+    )
+    .unwrap();
+    let bin_oct = eval_octet_length(&flat_bin, None).unwrap();
+    let dict_len = eval_string_length_with_active(&str_dict, Some(&mask)).unwrap();
+    let dict_oct = eval_octet_length(&str_dict, Some(&mask)).unwrap();
+    let dict_bin = Vector::Dictionary(DictionaryVector {
+        values: Arc::new(flat_bin.to_flat()),
+        indices: AlignedBuffer::from_slice(&[0u32, 1, 2, 0]),
+        nulls: Some(Bitmap::from_bools(&[true, true, true, false])),
+    });
+    let dict_bin_oct = eval_octet_length(&dict_bin, Some(&mask)).unwrap();
+    assert_eq!(
+        eval_string_length(&dict_bin).unwrap_err().code,
+        ErrorCode::TypeMismatch
+    );
+    assert_eq!(
+        eval_string_length(&flat_bin).unwrap_err().code,
+        ErrorCode::TypeMismatch
+    );
+    report.push_str(&format!(
+        "lengths: flat_bin_oct=[{:?},{:?},{:?}] dict_len=[{:?},{:?},{:?},{:?}] dict_oct=[{:?},{:?},{:?},{:?}] dict_bin_oct=[{:?},{:?},{:?},{:?}]\n",
+        bin_oct.get_scalar(0),
+        bin_oct.get_scalar(1),
+        bin_oct.get_scalar(2),
+        dict_len.get_scalar(0),
+        dict_len.get_scalar(1),
+        dict_len.get_scalar(2),
+        dict_len.get_scalar(3),
+        dict_oct.get_scalar(0),
+        dict_oct.get_scalar(1),
+        dict_oct.get_scalar(2),
+        dict_oct.get_scalar(3),
+        dict_bin_oct.get_scalar(0),
+        dict_bin_oct.get_scalar(1),
+        dict_bin_oct.get_scalar(2),
+        dict_bin_oct.get_scalar(3),
+    ));
+
+    insta::assert_snapshot!("kernels_unary_extract_case_and_length", report);
 }
