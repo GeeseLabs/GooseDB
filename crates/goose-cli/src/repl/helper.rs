@@ -206,16 +206,16 @@ const FUNCTIONS: &[&str] = &[
 ];
 
 #[derive(Clone, Default)]
-pub(crate) struct CatalogSnapshot {
-    pub(crate) databases: Vec<String>,
-    pub(crate) tables: Vec<String>,
-    pub(crate) columns_by_table: BTreeMap<String, Vec<String>>,
-    pub(crate) all_columns: Vec<String>,
+pub struct CatalogSnapshot {
+    pub databases: Vec<String>,
+    pub tables: Vec<String>,
+    pub columns_by_table: BTreeMap<String, Vec<String>>,
+    pub all_columns: Vec<String>,
     short_names: BTreeMap<String, String>,
 }
 
 impl CatalogSnapshot {
-    pub(crate) fn local(session: &goose_dataframe::Session) -> Self {
+    pub fn local(session: &goose_dataframe::Session) -> Self {
         fn ident(part: &str) -> String {
             if part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
                 && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -243,7 +243,7 @@ impl CatalogSnapshot {
         snapshot
     }
 
-    pub(crate) fn remote(view: &Value) -> Self {
+    pub fn remote(view: &Value) -> Self {
         let databases = view["catalogs"]
             .as_object()
             .into_iter()
@@ -318,7 +318,7 @@ impl CatalogSnapshot {
             .unwrap_or_else(|| name.rsplit_once('.').map_or(name, |(_, short)| short))
     }
 
-    fn new(
+    pub fn new(
         databases: Vec<String>,
         entries: impl IntoIterator<Item = (String, Vec<String>)>,
     ) -> Self {
@@ -335,7 +335,7 @@ impl CatalogSnapshot {
     }
 }
 
-pub(super) struct GooseReplHelper<'a> {
+pub struct GooseReplHelper<'a> {
     pub(super) editing: std::cell::Cell<bool>,
     catalog: Box<dyn Fn() -> CatalogSnapshot + 'a>,
     hints: HistoryHinter,
@@ -344,7 +344,7 @@ pub(super) struct GooseReplHelper<'a> {
 }
 
 impl<'a> GooseReplHelper<'a> {
-    pub(super) fn new(catalog: impl Fn() -> CatalogSnapshot + 'a, color: bool) -> Self {
+    pub fn new(catalog: impl Fn() -> CatalogSnapshot + 'a, color: bool) -> Self {
         Self {
             catalog: Box::new(catalog),
             editing: Default::default(),
@@ -372,7 +372,7 @@ impl Hinter for GooseReplHelper<'_> {
 
 impl Validator for GooseReplHelper<'_> {}
 
-pub(super) fn is_complete(mut input: &str) -> bool {
+pub fn is_complete(mut input: &str) -> bool {
     while crate::workspace::is_declaration(input) {
         let Some(end) = declaration_end(input) else {
             return false;
@@ -393,7 +393,7 @@ pub(super) fn is_complete(mut input: &str) -> bool {
 }
 
 /// Keep each session command distinct when several share a line with SQL.
-pub(super) fn declaration_prefix(input: &str, eof: bool) -> usize {
+pub fn declaration_prefix(input: &str, eof: bool) -> usize {
     declaration_end(input).unwrap_or(if eof { input.len() } else { 0 })
 }
 
@@ -439,7 +439,7 @@ impl Completer for GooseReplHelper<'_> {
 }
 
 impl GooseReplHelper<'_> {
-    fn candidates(&self, before: &str) -> (usize, Vec<Pair>) {
+    pub fn candidates(&self, before: &str) -> (usize, Vec<Pair>) {
         let trimmed = before.trim_start();
         let leading = before.len() - trimmed.len();
         if !trimmed.contains('\n') && trimmed.starts_with(['.', '\\']) {
@@ -722,7 +722,7 @@ pub(super) fn tokens(input: &str) -> impl Iterator<Item = (usize, usize, Token)>
     })
 }
 
-pub(crate) fn first_sql_word(input: &str) -> Option<&str> {
+pub fn first_sql_word(input: &str) -> Option<&str> {
     let (start, end, token) = tokens(input).find(|&(start, end, token)| {
         token != Token::Comment && !input[start..end].trim().is_empty()
     })?;
@@ -818,6 +818,3 @@ fn bracket_pair(line: &str, cursor: usize) -> Option<(usize, usize)> {
     }
     None
 }
-
-#[cfg(test)]
-mod tests;

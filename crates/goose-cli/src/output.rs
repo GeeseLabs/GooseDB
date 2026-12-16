@@ -64,19 +64,19 @@ pub(crate) fn memory_limit(limit: Option<usize>) -> String {
 }
 
 #[derive(Clone)]
-pub(crate) struct RenderOptions {
+pub struct RenderOptions {
     pub(crate) no_sql: bool,
     pub(crate) drafts: Option<std::path::PathBuf>,
     pub(crate) evidence_out: Option<std::path::PathBuf>,
     pub(crate) profile_export: Option<std::path::PathBuf>,
-    pub(crate) format: OutputFormat,
+    pub format: OutputFormat,
     pub(crate) max_rows: usize,
-    pub(crate) max_width: usize,
-    pub(crate) headers: bool,
-    pub(crate) terminal: bool,
+    pub max_width: usize,
+    pub headers: bool,
+    pub terminal: bool,
     pub(crate) color: bool,
-    pub(crate) null_value: Option<String>,
-    pub(crate) table_pattern: Option<String>,
+    pub null_value: Option<String>,
+    pub table_pattern: Option<String>,
 }
 
 impl RenderOptions {
@@ -106,7 +106,7 @@ impl RenderOptions {
         Ok(())
     }
 
-    pub(crate) fn new(format: OutputFormat) -> Self {
+    pub fn new(format: OutputFormat) -> Self {
         Self {
             drafts: None,
             evidence_out: None,
@@ -132,7 +132,7 @@ impl RenderOptions {
     }
 }
 
-pub(crate) struct HumanRows<'a> {
+pub struct HumanRows<'a> {
     batches: &'a [RowVector],
     limit: usize,
     head: Vec<Vec<Option<String>>>,
@@ -141,7 +141,7 @@ pub(crate) struct HumanRows<'a> {
 }
 
 impl<'a> HumanRows<'a> {
-    pub(crate) fn new(limit: usize) -> Self {
+    pub fn new(limit: usize) -> Self {
         Self {
             batches: &[],
             limit,
@@ -151,8 +151,9 @@ impl<'a> HumanRows<'a> {
         }
     }
 
-    #[cfg(test)]
-    fn push(&mut self, row: impl FnOnce() -> Vec<Option<String>>) {
+    #[doc(hidden)]
+    #[cfg(feature = "test-utils")]
+    pub fn push(&mut self, row: impl FnOnce() -> Vec<Option<String>>) {
         self.total += 1;
         if self.limit == 0 || self.head.len() < self.limit.div_ceil(2) {
             self.head.push(row());
@@ -489,14 +490,14 @@ pub(crate) fn print_jsonl(
     Ok(())
 }
 
-pub(crate) struct OutputColumn {
+pub struct OutputColumn {
     name: String,
     label: String,
     numeric: bool,
 }
 
 impl OutputColumn {
-    pub(crate) fn new(name: &str, data_type: &str) -> Self {
+    pub fn new(name: &str, data_type: &str) -> Self {
         let label = match data_type {
             "BOOLEAN" => "bool".to_owned(),
             "UTF8" => "varchar".to_owned(),
@@ -640,7 +641,7 @@ fn display_text(text: &str, markdown: bool) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(escaped)
 }
 
-fn clipped(text: &str, width: usize, markdown: bool) -> (&str, &'static str, usize) {
+pub fn clipped(text: &str, width: usize, markdown: bool) -> (&str, &'static str, usize) {
     let length = text.width();
     if length <= width {
         return (text, "", width - length);
@@ -728,7 +729,7 @@ fn grid_rule(
     writeln!(out, "{right}")
 }
 
-pub(crate) fn render_human(
+pub fn render_human(
     out: &mut dyn Write,
     columns: &[OutputColumn],
     result: &HumanRows<'_>,
@@ -901,7 +902,7 @@ fn filter_tables(schema: &Schema, batches: &[RowVector], pattern: &str) -> Vec<R
     }).collect()
 }
 
-pub(crate) struct QueryOutput {
+pub struct QueryOutput {
     pub query_id: String,
     pub wall_ms: f64,
     pub schema: Schema,
@@ -1024,7 +1025,7 @@ impl From<goose_control::QueryExecutionResponse> for QueryOutput {
     }
 }
 
-pub(crate) fn render_sql_output(
+pub fn render_sql_output(
     res: &QueryOutput,
     options: &RenderOptions,
     show_explain: bool,
@@ -1282,6 +1283,3 @@ fn print_profile_node(
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests;

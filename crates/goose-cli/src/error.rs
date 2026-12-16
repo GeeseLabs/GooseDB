@@ -224,24 +224,3 @@ impl fmt::Display for CliError {
 }
 
 impl std::error::Error for CliError {}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn structured_http_codes_override_proxy_status_fallback() {
-        assert_eq!(
-            CliError::from_code_or_status(Some("table_not_found"), 400, "missing").code,
-            ErrorCode::TableNotFound
-        );
-        assert_eq!(
-            CliError::from_code_or_status(Some("new_code"), 403, "denied").code,
-            ErrorCode::AccessDenied
-        );
-        assert_eq!(
-            CliError::from_code_or_status(None, 502, "upstream").code,
-            ErrorCode::Transport
-        );
-    }
-}

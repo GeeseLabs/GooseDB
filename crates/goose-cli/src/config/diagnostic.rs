@@ -22,10 +22,7 @@ use toml::de::DeTable;
 use super::ServerConfigFile;
 use crate::error::CliError;
 
-pub(super) fn parse(
-    text: &str,
-    path: &Path,
-) -> exn::Result<(toml::Table, ServerConfigFile), CliError> {
+pub fn parse(text: &str, path: &Path) -> exn::Result<(toml::Table, ServerConfigFile), CliError> {
     let document = DeTable::parse(text).map_err(|error| {
         diagnostic(
             text,
@@ -116,7 +113,7 @@ fn key_at(table: &DeTable<'_>, offset: usize) -> String {
     String::new()
 }
 
-fn diagnostic(text: &str, path: &Path, offset: usize, key: &str, reason: &str) -> CliError {
+pub fn diagnostic(text: &str, path: &Path, offset: usize, key: &str, reason: &str) -> CliError {
     let line = 1 + text
         .as_bytes()
         .iter()
@@ -149,33 +146,4 @@ pub(super) fn field_location(text: &str, path: &Path, section: &str, field: &str
         .filter(|b| **b == b'\n')
         .count();
     format!("{}:{line}", path.display())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn locations_use_key_paths_and_hide_values() {
-        let path = Path::new("settings.toml");
-        for (text, want) in [
-            ("client=[]", "settings.toml:1: client: expected a table"),
-            ("output=[]", "settings.toml:1: output: expected a table"),
-            (
-                "[connection]\nlocal=[]",
-                "settings.toml:2: connection.local: expected a named connection table",
-            ),
-            (
-                "[output]\ntiming='sensitive value'",
-                "settings.toml:2: output.timing: invalid field or value",
-            ),
-            (
-                "[repl]\nedit_mod='sensitive value'",
-                "settings.toml:2: repl.edit_mod: unknown field; did you mean 'edit_mode'?",
-            ),
-        ] {
-            let err = parse(text, path).unwrap_err().to_string();
-            assert!(err.contains(want), "{err}");
-            assert!(!err.contains("sensitive value"));
-        }
-    }
 }

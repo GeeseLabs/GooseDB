@@ -1,0 +1,45 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::fs;
+
+use api::profile::*;
+use goose_cli::test_utils as api;
+
+#[test]
+fn successful_capture_keeps_raw_paths_and_attempts_svg_when_html_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path();
+    fs::write(
+        out.join("profile.json"),
+        r#"{"pid":1,"query_id":"1-test","query_wall_ns":0,"groups":[]}"#,
+    )
+    .unwrap();
+    fs::write(out.join("trace.json"), r#"{"traceEvents":[],"dropped":0}"#).unwrap();
+    fs::create_dir(out.join("profile.html")).unwrap();
+    let mut log = Vec::new();
+    finish_reports(out, true, true, &mut log).unwrap();
+    let log = String::from_utf8(log).unwrap();
+    for part in [
+        "trace.json",
+        "samply load",
+        "cpu.json",
+        "warning: could not export",
+        "profile.html",
+        "profile.svg",
+    ] {
+        assert!(log.contains(part), "{log}");
+    }
+    assert!(out.join("profile.svg").is_file());
+}

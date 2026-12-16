@@ -20,33 +20,33 @@ use serde::Deserialize;
 use serde::Serialize;
 
 #[derive(Serialize)]
-pub(super) struct Chart {
-    pub(super) title: &'static str,
-    pub(super) unit: &'static str,
-    pub(super) extent: f64,
-    pub(super) lanes: Vec<Lane>,
+pub struct Chart {
+    pub title: &'static str,
+    pub unit: &'static str,
+    pub extent: f64,
+    pub lanes: Vec<Lane>,
 }
 
 #[derive(Default, Serialize)]
-pub(super) struct Lane {
-    pub(super) name: String,
-    pub(super) bars: Vec<Bar>,
+pub struct Lane {
+    pub name: String,
+    pub bars: Vec<Bar>,
 }
 
 #[derive(Default, Serialize)]
-pub(super) struct Bar {
-    pub(super) start: f64,
-    pub(super) width: f64,
-    pub(super) label: String,
-    pub(super) category: String,
+pub struct Bar {
+    pub start: f64,
+    pub width: f64,
+    pub label: String,
+    pub category: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) details: Option<super::timeline::Details>,
+    pub details: Option<super::timeline::Details>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) bucket: Option<super::timeline::Bucket>,
+    pub bucket: Option<super::timeline::Bucket>,
 }
 
 #[derive(Deserialize)]
-pub(super) struct CpuProfile {
+pub struct CpuProfile {
     #[serde(default)]
     libs: Vec<Library>,
     threads: Vec<Thread>,
@@ -103,7 +103,7 @@ struct Node {
     children: BTreeMap<String, Node>,
 }
 
-pub(super) fn flame(cpu: CpuProfile, pid: u64) -> io::Result<Chart> {
+pub fn flame(cpu: CpuProfile, pid: u64) -> io::Result<Chart> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid CPU sample stack");
     let mut root = Node::default();
     for thread in cpu.threads {
@@ -464,47 +464,4 @@ pub(super) fn write_svg(
     }
     writeln!(out, "</g></svg>")?;
     out.flush()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn flame_accepts_linux_samply_exec_generation_pid_and_rejects_mismatched_pid() {
-        let make_cpu = |pid_json: &str| -> CpuProfile {
-            serde_json::from_str(&format!(
-                r#"{{
-                    "libs": [],
-                    "threads": [{{
-                        "pid": {pid_json},
-                        "samples": {{ "stack": [0] }},
-                        "stackTable": {{ "frame": [0], "prefix": [null] }},
-                        "frameTable": {{ "func": [0] }},
-                        "funcTable": {{ "name": [0], "resource": [-1] }},
-                        "resourceTable": {{ "lib": [] }},
-                        "stringArray": ["goose::exec"]
-                    }}]
-                }}"#
-            ))
-            .unwrap()
-        };
-
-        // Linux `perf record` + `samply import` emits `<pid>.1` after exec().
-        let chart = flame(make_cpu(r#""3787571.1""#), 3787571).unwrap();
-        assert_eq!(chart.extent, 1.0);
-        assert_eq!(chart.lanes.len(), 1);
-
-        // Plain integer and string PIDs still accepted.
-        assert_eq!(flame(make_cpu("3787571"), 3787571).unwrap().extent, 1.0);
-        assert_eq!(
-            flame(make_cpu(r#""3787571""#), 3787571).unwrap().extent,
-            1.0
-        );
-
-        // Different PID or malformed suffix is rejected.
-        assert!(flame(make_cpu(r#""9999999.1""#), 3787571).is_err());
-        assert!(flame(make_cpu(r#""3787571.abc""#), 3787571).is_err());
-        assert!(flame(make_cpu(r#""3787571.1.2""#), 3787571).is_err());
-    }
 }

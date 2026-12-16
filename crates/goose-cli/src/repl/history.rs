@@ -38,14 +38,14 @@ use crate::error::CliError;
 const FILE_VERSION: &str = "#GOOSE_HISTORY_1";
 
 #[derive(Default)]
-pub(super) struct ReplHistory {
+pub struct ReplHistory {
     mem: MemHistory,
     new_entries: usize,
     limit: usize,
 }
 
 impl ReplHistory {
-    pub(super) fn with_config(config: &Config) -> Self {
+    pub fn with_config(config: &Config) -> Self {
         Self {
             mem: MemHistory::with_config(config),
             new_entries: 0,
@@ -53,7 +53,7 @@ impl ReplHistory {
         }
     }
 
-    pub(super) fn iter(&self) -> impl DoubleEndedIterator<Item = &String> + '_ {
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &String> + '_ {
         (&self.mem).into_iter()
     }
 }
@@ -144,7 +144,7 @@ impl History for ReplHistory {
     }
 }
 
-pub(super) fn config(color: bool, limit: usize) -> rustyline::Result<Config> {
+pub fn config(color: bool, limit: usize) -> rustyline::Result<Config> {
     Ok(Config::builder()
         .max_history_size(limit)?
         .history_ignore_dups(true)?
@@ -158,7 +158,7 @@ pub(super) fn config(color: bool, limit: usize) -> rustyline::Result<Config> {
         .build())
 }
 
-pub(crate) fn path() -> Option<PathBuf> {
+pub fn path() -> Option<PathBuf> {
     let global = goose_ir::GlobalContext::current();
     let path = crate::config::non_empty_env("GOOSE_HISTORY")
         .map(PathBuf::from)
@@ -166,7 +166,7 @@ pub(crate) fn path() -> Option<PathBuf> {
     std::path::absolute(path).ok()
 }
 
-pub(super) fn should_persist_history(entry: &str) -> bool {
+pub fn should_persist_history(entry: &str) -> bool {
     if entry.trim().is_empty()
         || entry.starts_with(char::is_whitespace)
         || entry
@@ -370,7 +370,7 @@ fn write_entries(file: &File, entries: impl Iterator<Item = impl AsRef<str>>) ->
     writer.flush()
 }
 
-pub(super) fn load(history: &mut ReplHistory, path: &Path) -> rustyline::Result<()> {
+pub fn load(history: &mut ReplHistory, path: &Path) -> rustyline::Result<()> {
     let file = match OpenOptions::new().read(true).open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -383,7 +383,7 @@ pub(super) fn load(history: &mut ReplHistory, path: &Path) -> rustyline::Result<
     Ok(())
 }
 
-pub(super) fn save(history: &mut ReplHistory, path: &Path) -> rustyline::Result<()> {
+pub fn save(history: &mut ReplHistory, path: &Path) -> rustyline::Result<()> {
     if history.is_empty() || history.new_entries == 0 {
         return Ok(());
     }
@@ -411,7 +411,7 @@ pub(super) fn save(history: &mut ReplHistory, path: &Path) -> rustyline::Result<
     Ok(())
 }
 
-pub(super) fn clear(history: &mut ReplHistory, path: Option<&Path>) -> rustyline::Result<()> {
+pub fn clear(history: &mut ReplHistory, path: Option<&Path>) -> rustyline::Result<()> {
     if let Some(path) = path {
         match OpenOptions::new().read(true).write(true).open(path) {
             Ok(mut file) => {
@@ -446,122 +446,4 @@ fn restrict_permissions(_: &File) -> io::Result<()> {
 
 pub(super) fn error(action: &str, error: rustyline::error::ReadlineError) -> CliError {
     CliError::transport(format!("Could not {action} history: {error}"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn history_filters_credentials_and_leading_space() {
-        for sensitive in [
-            "",
-            "  ",
-            " SELECT 1;",
-            "create secret x",
-            "SELECT 1; .connect :memory:;",
-            ".connect http://localhost --token fixture",
-            "CrEaTe   Or\nRePlAcE SECRET x",
-            "CREATE /* comment */ SECRET x",
-            "CREAT SECRET s (SECRET 'raw')",
-            "SELECT * FROM (SECRET = 'raw')",
-            "select 'PaSsWoRd'",
-            "ACCESS_KEY x",
-            "SECRET_KEY x",
-            "KEY_ID 'AKIA'",
-            "CLIENT_SECRET 'top-secret'",
-            "SAS_TOKEN 'sv=2024'",
-            "sEsSiOn_ToKeN x",
-            "Bearer x",
-            "SELECT * FROM READ_PARQUET('https://user:pass@example.com/a.parquet');",
-            "SELECT * FROM READ_PARQUET('https://bucket.s3.amazonaws.com/a.parquet?X-Amz-Signature=deadbeef');",
-        ] {
-            assert!(!should_persist_history(sensitive), "{sensitive:?}");
-        }
-        assert!(!should_persist_history(
-            r#"SELECT 1; secret demo iceberg { token = "example" };"#
-        ));
-        assert!(!should_persist_history(
-            "# project defaults\nsecret demo azure { account_key = \"example\" }"
-        ));
-        assert!(should_persist_history("SELECT\n1;"));
-        assert!(should_persist_history("SELECT secret_tier FROM items;"));
-        assert!(should_persist_history("CREATE TABLE t (secret TEXT);"));
-    }
-
-    #[test]
-    fn history_persists_multiline_entries_with_private_permissions() {
-        let home = std::env::temp_dir().join(goose_io::new_run_id());
-        let explicit = home.join("nested").join("sql-history");
-        let global = goose_ir::GlobalContext::isolated()
-            .home_dir(home.clone())
-            .build();
-        {
-            let _context = global.enter();
-            assert_eq!(path(), Some(home.join(".goose_history")));
-        }
-        let global = goose_ir::GlobalContext::isolated()
-            .home_dir(home.clone())
-            .env("GOOSE_HISTORY", explicit.as_os_str())
-            .build();
-        let _context = global.enter();
-        assert_eq!(path(), Some(explicit.clone()));
-
-        let config = config(false, super::super::DEFAULT_HISTORY_SIZE).unwrap();
-        let mut history = ReplHistory::with_config(&config);
-        load(&mut history, &explicit).unwrap();
-        let entry = "SELECT\n  1; -- one entry";
-        assert!(history.add(entry).unwrap());
-        assert!(!history.add(entry).unwrap());
-        save(&mut history, &explicit).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                explicit.metadata().unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-        }
-        let mut reopened = ReplHistory::with_config(&config);
-        load(&mut reopened, &explicit).unwrap();
-        assert_eq!(reopened.iter().collect::<Vec<_>>(), [entry]);
-        clear(&mut reopened, Some(&explicit)).unwrap();
-        assert!(reopened.is_empty());
-        assert_eq!(std::fs::read(&explicit).unwrap(), b"#GOOSE_HISTORY_1\n");
-        let after_clear = "SELECT\n  'back\\slash';";
-        assert!(reopened.add(after_clear).unwrap());
-        save(&mut reopened, &explicit).unwrap();
-        let mut reopened = ReplHistory::with_config(&config);
-        load(&mut reopened, &explicit).unwrap();
-        assert_eq!(reopened.iter().collect::<Vec<_>>(), [after_clear]);
-
-        std::fs::remove_file(&explicit).unwrap();
-        save(&mut reopened, &explicit).unwrap();
-        assert!(!explicit.exists());
-        std::fs::remove_dir_all(home).unwrap();
-    }
-
-    #[test]
-    fn concurrent_history_saves_preserve_sibling_directory_permissions() {
-        let root = std::env::temp_dir().join(goose_io::new_run_id());
-        std::fs::create_dir_all(&root).unwrap();
-        std::thread::scope(|scope| {
-            for worker in 0..8 {
-                let dir = root.join(format!("worker_{worker}"));
-                scope.spawn(move || {
-                    let config = config(false, super::super::DEFAULT_HISTORY_SIZE).unwrap();
-                    let hist_path = dir.join("history");
-                    for iter in 0..15 {
-                        let mut hist = ReplHistory::with_config(&config);
-                        hist.add(&format!("SELECT {iter};")).unwrap();
-                        save(&mut hist, &hist_path).unwrap();
-                        let sub = dir.join(format!("sub_{iter}"));
-                        std::fs::create_dir_all(&sub).unwrap();
-                        std::fs::write(sub.join("child.txt"), b"ok").unwrap();
-                    }
-                });
-            }
-        });
-        std::fs::remove_dir_all(root).unwrap();
-    }
 }

@@ -53,7 +53,7 @@ struct ParsedHeap {
 
 /// Applies jemalloc / `jeprof` geometric-sampling unbiasing so small allocations sampled at
 /// `lg_prof_sample` are scaled accurately alongside large (`>= sample_period`) allocations.
-fn unbias_sampled_bytes(inuse_objs: u64, inuse_bytes: u64, sample_period: Option<u64>) -> u64 {
+pub fn unbias_sampled_bytes(inuse_objs: u64, inuse_bytes: u64, sample_period: Option<u64>) -> u64 {
     let Some(period) = sample_period.filter(|&p| p > 0) else {
         return inuse_bytes;
     };
@@ -332,7 +332,7 @@ pub(super) fn flame_from_file(path: &Path) -> io::Result<Chart> {
     flame_from_str(&text)
 }
 
-pub(super) fn flame_from_str(text: &str) -> io::Result<Chart> {
+pub fn flame_from_str(text: &str) -> io::Result<Chart> {
     let parsed = parse_heap_v2(text)?;
     let symbols = symbolize_addresses(&parsed);
     let mut root = Node::default();
@@ -384,56 +384,4 @@ pub(super) fn flame_from_str(text: &str) -> io::Result<Chart> {
         extent,
         lanes,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_heap_v2_and_builds_root_to_leaf_flamegraph() {
-        let sample = "\
-heap_v2/524288
-  t*: 3: 3145728 [10: 10485760]
-  t0: 3: 3145728 [10: 10485760]
-@ 0x555555556200 0x555555556100
-  t*: 2: 2097152 [5: 5242880]
-  t0: 2: 2097152 [5: 5242880]
-@ 0x555555556300 0x555555556100
-  t*: 1: 1048576 [5: 5242880]
-  t0: 1: 1048576 [5: 5242880]
-@ 0x555555556400 0x555555556100
-  t*: 0: 0 [1: 524288]
-
-MAPPED_LIBRARIES:
-555555554000-555555556000 r--p 00000000 08:01 123 /nonexistent/goose
-555555556000-555555558000 r-xp 00002000 08:01 123 /nonexistent/goose
-";
-        let chart = flame_from_str(sample).unwrap();
-        assert_eq!(chart.title, "Sampled heap stacks (peak in-use)");
-        assert_eq!(chart.unit, "bytes");
-        // Root frame combines both live stacks (`0x2100` offset from `0x555555554000` load bias),
-        // with jemalloc geometric sampling unbiasing applied (`sample_period = 524288`).
-        let expected_a = unbias_sampled_bytes(2, 2_097_152, Some(524_288));
-        let expected_b = unbias_sampled_bytes(1, 1_048_576, Some(524_288));
-        assert!(expected_a > 2_097_152 && expected_b > 1_048_576);
-        assert_eq!(chart.extent, (expected_a + expected_b) as f64);
-        assert_eq!(chart.lanes.len(), 2);
-        assert_eq!(chart.lanes[0].bars.len(), 1);
-        assert_eq!(chart.lanes[0].bars[0].label, "goose · 0x2100");
-        assert_eq!(
-            chart.lanes[0].bars[0].width,
-            (expected_a + expected_b) as f64
-        );
-        // Leaf frame has the two live allocations (zero in-use stack omitted).
-        assert_eq!(chart.lanes[1].bars.len(), 2);
-        assert_eq!(chart.lanes[1].bars[0].label, "goose · 0x2200");
-        assert_eq!(chart.lanes[1].bars[0].width, expected_a as f64);
-        assert_eq!(chart.lanes[1].bars[1].label, "goose · 0x2300");
-        assert_eq!(chart.lanes[1].bars[1].width, expected_b as f64);
-
-        // Small allocations (64 KiB << 512 KiB sample period) are unbiased by ~8.5x.
-        let small = unbias_sampled_bytes(10, 640 * 1024, Some(524_288));
-        assert!(small > 5_000_000 && small < 6_000_000, "got {small}");
-    }
 }

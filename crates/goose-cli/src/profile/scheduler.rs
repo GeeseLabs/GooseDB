@@ -18,12 +18,12 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 #[derive(Clone, Copy, Default, Serialize)]
-pub(super) struct ThreadCounts {
-    cpu_ns: Option<u64>,
-    runqueue_ns: Option<u64>,
-    voluntary_switches: Option<u64>,
-    involuntary_switches: Option<u64>,
-    major_faults: Option<u64>,
+pub struct ThreadCounts {
+    pub cpu_ns: Option<u64>,
+    pub runqueue_ns: Option<u64>,
+    pub voluntary_switches: Option<u64>,
+    pub involuntary_switches: Option<u64>,
+    pub major_faults: Option<u64>,
 }
 
 impl ThreadCounts {
@@ -44,26 +44,26 @@ impl ThreadCounts {
     }
 }
 
-struct Thread {
+pub struct Thread {
     start_ticks: Option<u64>,
     counts: ThreadCounts,
 }
 
 #[derive(Default)]
-pub(super) struct Snapshot {
-    threads: Option<BTreeMap<u64, Thread>>,
-    steal_ticks: Option<BTreeMap<u32, u64>>,
-    ticks_per_second: Option<u64>,
+pub struct Snapshot {
+    pub threads: Option<BTreeMap<u64, Thread>>,
+    pub steal_ticks: Option<BTreeMap<u32, u64>>,
+    pub ticks_per_second: Option<u64>,
 }
 
 #[derive(Serialize)]
-pub(super) struct VcpuSteal {
+pub struct VcpuSteal {
     ticks_per_second: u64,
-    ticks_by_cpu: BTreeMap<u32, Option<u64>>,
+    pub ticks_by_cpu: BTreeMap<u32, Option<u64>>,
 }
 
 impl Snapshot {
-    pub(super) fn thread_since(&self, before: &Self, tid: Option<u64>) -> Option<ThreadCounts> {
+    pub fn thread_since(&self, before: &Self, tid: Option<u64>) -> Option<ThreadCounts> {
         let tid = tid?;
         let after = self.threads.as_ref()?.get(&tid)?;
         let start_ticks = after.start_ticks?;
@@ -74,7 +74,7 @@ impl Snapshot {
         Some(after.counts.since(before.map(|old| old.counts)))
     }
 
-    pub(super) fn steal_since(&self, before: &Self) -> Option<VcpuSteal> {
+    pub fn steal_since(&self, before: &Self) -> Option<VcpuSteal> {
         let after = self.steal_ticks.as_ref()?;
         let before = before.steal_ticks.as_ref()?;
         if before.keys().ne(after.keys()) {
@@ -97,7 +97,7 @@ impl Snapshot {
 }
 
 #[cfg(target_os = "linux")]
-mod linux {
+pub(crate) mod linux {
     use std::collections::BTreeMap;
 
     use goose_ir::GlobalContext;
@@ -113,7 +113,7 @@ mod linux {
             .map(str::trim)
     }
 
-    fn thread(stat: &str, status: &str, schedstat: &str) -> Thread {
+    pub fn thread(stat: &str, status: &str, schedstat: &str) -> Thread {
         // proc_pid_stat(5): comm may contain both spaces and closing parentheses.
         // After comm, state is field 3, majflt is 12 and starttime is 22.
         let mut fields = stat
@@ -157,7 +157,7 @@ mod linux {
         Some(collected)
     }
 
-    fn steal(status: &str, stat: &str) -> Option<BTreeMap<u32, u64>> {
+    pub fn steal(status: &str, stat: &str) -> Option<BTreeMap<u32, u64>> {
         let mut ticks = BTreeMap::new();
         let cpus = field(status, "Cpus_allowed_list:")?;
         let mut allowed = Vec::new();
@@ -204,69 +204,6 @@ mod linux {
                 steal_ticks,
                 ticks_per_second: u64::try_from(hz).ok().filter(|v| *v > 0),
             }
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn counters_preserve_identity_and_availability() {
-            let stat = "7 (odd ) name) R 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22";
-            let sample = |stat: &str, status: &str, sched: &str| Snapshot {
-                threads: Some(BTreeMap::from([(7, thread(stat, status, sched))])),
-                ..Snapshot::default()
-            };
-            let a = sample(stat, "voluntary_ctxt_switches:\t40", "18 4 1");
-            let b = sample(
-                stat,
-                "voluntary_ctxt_switches:\t44\nnonvoluntary_ctxt_switches:\t2",
-                "29 6 2",
-            );
-            let diff = b.thread_since(&a, Some(7)).unwrap();
-            assert_eq!((diff.cpu_ns, diff.runqueue_ns), (Some(11), Some(2)));
-            assert_eq!(
-                (diff.voluntary_switches, diff.involuntary_switches),
-                (Some(4), None)
-            );
-            let empty = Snapshot {
-                threads: Some(BTreeMap::new()),
-                ..Snapshot::default()
-            };
-            assert_eq!(
-                b.thread_since(&empty, Some(7)).unwrap().major_faults,
-                Some(12)
-            );
-            assert!(empty.thread_since(&b, Some(7)).is_none());
-            assert!(
-                sample("", "", "29 6 2")
-                    .thread_since(&empty, Some(7))
-                    .is_none()
-            );
-            assert!(
-                sample(&stat.replace("21 22", "21 23"), "", "")
-                    .thread_since(&b, Some(7))
-                    .is_none()
-            );
-        }
-
-        #[test]
-        fn steal_is_reported_only_for_the_observed_affinity() {
-            let stat = "cpu 0 0 0 0 0 0 0 99\ncpu0 0 0 0 0 0 0 0 40\ncpu1 0 0 0 0 0 0 0 41\ncpu2 0 0 0 0 0 0 0 42\ncpu3 0 0 0 0 0 0 0 43";
-            let sample = |mask, stat: &str| Snapshot {
-                steal_ticks: steal(&format!("Cpus_allowed_list:\t{mask}"), stat),
-                ticks_per_second: Some(100),
-                ..Snapshot::default()
-            };
-            let start = sample("0,2-3", stat);
-            let end = sample("0,2-3", &stat.replace("0 42", "0 49"));
-            assert_eq!(
-                end.steal_since(&start).unwrap().ticks_by_cpu,
-                BTreeMap::from([(0, Some(0)), (2, Some(7)), (3, Some(0))])
-            );
-            assert!(sample("0-3", stat).steal_since(&start).is_none());
-            assert!(sample("0-4", stat).steal_ticks.is_none());
         }
     }
 }

@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::*;
+use api::repl::helper::*;
+use goose_cli::test_utils as api;
+use rustyline::highlight::Highlighter;
 
 #[test]
 fn validator_keeps_multiline_sql_until_all_statements_are_complete() {

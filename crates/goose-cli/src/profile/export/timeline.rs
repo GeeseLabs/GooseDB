@@ -27,7 +27,7 @@ use super::charts::Chart;
 use super::charts::Lane;
 
 #[derive(Default, Deserialize, Serialize)]
-pub(super) struct Details {
+pub struct Details {
     #[serde(
         default,
         deserialize_with = "instance",
@@ -72,10 +72,10 @@ struct Args {
 }
 
 #[derive(Default, Serialize)]
-pub(super) struct Bucket {
-    count: u64,
+pub struct Bucket {
+    pub count: u64,
     // Sum of exclusive interval durations in microseconds, not the displayed time range.
-    states: BTreeMap<String, f64>,
+    pub states: BTreeMap<String, f64>,
 }
 
 impl Bucket {
@@ -98,7 +98,7 @@ impl Bucket {
 }
 
 // Intervals belong to the window containing their start; their full duration counts exactly once.
-fn compact(lane: &mut Lane, window: f64) {
+pub fn compact(lane: &mut Lane, window: f64) {
     lane.bars.sort_by(|a, b| a.start.total_cmp(&b.start));
     let mut output: Vec<Bar> = Vec::new();
     for mut bar in lane.bars.drain(..) {
@@ -309,14 +309,14 @@ fn events<'de, D: Deserializer<'de>>(de: D) -> Result<Tracks, D::Error> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(super) struct ActiveOperator {
-    pub(super) operator: String,
+pub struct ActiveOperator {
+    pub operator: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) operator_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) phase: Option<String>,
+    pub phase: Option<String>,
     pub(super) state: String,
-    pub(super) threads: usize,
+    pub threads: usize,
 }
 
 type ActiveKey = (String, Option<String>, Option<String>, String);
@@ -536,42 +536,4 @@ pub(super) fn sample_active_operators(
             }
         })
         .collect())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn merging_windows_twice_retains_exclusive_durations_and_counts() {
-        let event = |start, width, state: &str| Bar {
-            start,
-            width,
-            label: "Scan".into(),
-            category: state.into(),
-            ..Bar::default()
-        };
-        let source = || Lane {
-            name: "thread 1".into(),
-            bars: vec![
-                event(11., 2., "compute"),
-                event(1., 2., "compute"),
-                event(5., 1., "exchange input"),
-            ],
-        };
-        let mut direct = source();
-        compact(&mut direct, 16.);
-        let mut incremental = source();
-        compact(&mut incremental, 8.);
-        compact(&mut incremental, 16.);
-        assert_eq!(
-            serde_json::to_vec(&direct).unwrap(),
-            serde_json::to_vec(&incremental).unwrap()
-        );
-        let bar = &direct.bars[0];
-        let bucket = bar.bucket.as_ref().unwrap();
-        assert_eq!((bar.start, bar.width, bucket.count), (1., 12., 3));
-        assert_eq!(bucket.states["compute"], 4.);
-        assert_eq!(bucket.states["exchange input"], 1.);
-    }
 }

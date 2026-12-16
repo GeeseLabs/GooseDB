@@ -45,7 +45,7 @@ enum Credential {
 
 pub(crate) type ComputeConnections = std::collections::BTreeMap<String, super::NamedConnection>;
 
-pub(crate) struct ClientSettings {
+pub struct ClientSettings {
     pub compute: ComputeConnections,
     pub warehouse: Option<String>,
     pub workspace: Option<String>,

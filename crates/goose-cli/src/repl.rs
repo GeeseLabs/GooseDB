@@ -14,17 +14,17 @@
 
 //! Interactive editing and line-oriented SQL sessions.
 
-mod commands;
+pub(crate) mod commands;
 pub(crate) use commands::expand_path;
 pub(crate) use commands::quote_table;
-mod helper;
-mod history;
+pub(crate) mod helper;
+pub(crate) mod history;
 pub(crate) use history::path as history_path;
 pub(crate) use history::safe_to_echo_sql;
-pub(crate) const DEFAULT_HISTORY_SIZE: usize = 2_000;
+pub const DEFAULT_HISTORY_SIZE: usize = 2_000;
 
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct EditorSettings {
+pub struct EditorSettings {
     pub hints: bool,
     pub edit_mode: crate::config::EditMode,
     pub history_file: Option<PathBuf>,
@@ -43,7 +43,7 @@ impl Default for EditorSettings {
         }
     }
 }
-mod progress;
+pub(crate) mod progress;
 use std::fs::File;
 use std::io;
 use std::io::BufRead;
@@ -68,13 +68,13 @@ use crate::error::CliError;
 use crate::output::RenderOptions;
 
 #[derive(Clone)]
-pub(crate) struct ReplSettings {
-    pub(crate) render: RenderOptions,
+pub struct ReplSettings {
+    pub render: RenderOptions,
     pub(crate) explain: bool,
     pub(crate) profile: bool,
     pub(crate) timer: bool,
     pub(crate) editor: EditorSettings,
-    echo: bool,
+    pub echo: bool,
 }
 
 impl ReplSettings {
@@ -85,7 +85,7 @@ impl ReplSettings {
         Ok(())
     }
 
-    pub(crate) fn new(format: OutputFormat, explain: bool, profile: bool, is_tty: bool) -> Self {
+    pub fn new(format: OutputFormat, explain: bool, profile: bool, is_tty: bool) -> Self {
         let mut render = RenderOptions::new(format);
         render.max_rows = if is_tty { 40 } else { 0 };
         render.terminal = is_tty;
@@ -123,7 +123,7 @@ pub(crate) fn read_script_input(path: &Path, from_stdin: bool) -> exn::Result<St
     })
 }
 
-pub(crate) struct Interrupt {
+pub struct Interrupt {
     #[cfg(unix)]
     signal: tokio::signal::unix::Signal,
     #[cfg(windows)]
@@ -165,7 +165,7 @@ impl Interrupt {
     }
 }
 
-pub(crate) fn color_enabled() -> bool {
+pub fn color_enabled() -> bool {
     goose_ir::GlobalContext::current()
         .env_var_os("NO_COLOR")
         .is_none_or(|value| value.is_empty())
@@ -175,7 +175,7 @@ fn input_error(error: impl std::fmt::Display) -> CliError {
     CliError::transport(format!("Could not read SQL input: {error}"))
 }
 
-pub(crate) fn output_error(error: io::Error) -> CliError {
+pub fn output_error(error: io::Error) -> CliError {
     CliError::from_output(error)
 }
 
@@ -295,7 +295,7 @@ pub(crate) fn run_tty(
     result
 }
 
-pub(crate) fn run(
+pub fn run(
     mut input: impl BufRead,
     mut out: impl Write,
     settings: ReplSettings,
@@ -380,7 +380,7 @@ fn record_error(
     Ok(())
 }
 
-enum Destination<'a> {
+pub enum Destination<'a> {
     Stdout,
     Stream(&'a mut dyn Write),
 }
@@ -411,9 +411,9 @@ fn with_buffer(
     result
 }
 
-struct OutputFile {
-    file: File,
-    path: PathBuf,
+pub struct OutputFile {
+    pub file: File,
+    pub path: PathBuf,
 }
 
 impl OutputFile {
@@ -429,15 +429,15 @@ impl OutputFile {
     }
 }
 
-struct Session {
+pub struct Session {
     settings: ReplSettings,
     history_path: Option<PathBuf>,
     output: Option<OutputFile>,
-    once: Option<OutputFile>,
+    pub once: Option<OutputFile>,
 }
 
 impl Session {
-    fn new(settings: ReplSettings, history_path: Option<PathBuf>) -> Self {
+    pub fn new(settings: ReplSettings, history_path: Option<PathBuf>) -> Self {
         Self {
             settings,
             history_path,
@@ -446,7 +446,7 @@ impl Session {
         }
     }
 
-    fn execute(
+    pub fn execute(
         &mut self,
         sql: &str,
         table_pattern: Option<&str>,
@@ -759,254 +759,4 @@ fn parse_limit(value: &str, aliases: &[&str]) -> exn::Result<usize, CliError> {
     value
         .parse()
         .map_err(|_| CliError::invalid_arg("Expected a nonnegative integer").into())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn repl_stops_on_output_errors_and_preserves_the_error_kind() {
-        for kind in [
-            std::io::ErrorKind::BrokenPipe,
-            std::io::ErrorKind::StorageFull,
-        ] {
-            let mut queries = 0;
-            let err = run(
-                &b"SELECT 1; SELECT 2;\n"[..],
-                Vec::new(),
-                ReplSettings::new(OutputFormat::Table, false, false, false),
-                |_, _, _| {
-                    queries += 1;
-                    Err(output_error(std::io::Error::from(kind)).into())
-                },
-            )
-            .unwrap_err();
-            assert_eq!(queries, 1);
-            assert!(err.is_output_error());
-            assert_eq!(err.is_broken_pipe(), kind == std::io::ErrorKind::BrokenPipe);
-            assert!(err.message.contains("Could not write output"));
-        }
-    }
-
-    #[test]
-    fn file_output_failure_allows_later_statements_to_use_stdout() {
-        let path = std::env::temp_dir().join(goose_io::new_run_id());
-        std::fs::write(&path, b"existing").unwrap();
-        let mut session = Session::new(
-            ReplSettings::new(OutputFormat::Table, false, false, true),
-            None,
-        );
-        session.once = Some(OutputFile {
-            file: File::open(&path).unwrap(),
-            path: path.clone(),
-        });
-        let mut bytes = Vec::new();
-        let mut output = Destination::Stream(&mut bytes);
-        let mut execute = |sql: &str, _: &ReplSettings, out: &mut dyn Write| {
-            writeln!(out, "{sql}").map_err(output_error)?;
-            Ok(None)
-        };
-
-        let err = session
-            .execute("SELECT 1", None, &mut output, &mut execute)
-            .unwrap_err();
-        assert!(!err.is_output_error());
-        assert!(err.message.contains(&*path.to_string_lossy()));
-        session
-            .execute("SELECT 2", None, &mut output, &mut execute)
-            .unwrap();
-        assert_eq!(bytes, b"SELECT 2\n");
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn piped_repl_flushes_sql_and_supports_mode_timer_and_read() {
-        let path = std::env::temp_dir().join(format!("{}.sql", goose_io::new_run_id()));
-        std::fs::write(&path, "SELECT 7; SELECT 'from file'").unwrap();
-        let input = format!(
-            ".mode csv\n.timer on\n.read {}\nSELECT ';'; SELECT 2; /*\ncomment ; */ SELECT 3",
-            path.display()
-        );
-        let mut out = Vec::new();
-        let mut seen = Vec::new();
-        run(
-            input.as_bytes(),
-            &mut out,
-            ReplSettings::new(OutputFormat::Table, false, false, false),
-            |sql, mode, _| {
-                assert_eq!(mode.render.format, OutputFormat::Csv);
-                seen.push(sql.to_owned());
-                Ok(Some(1.25))
-            },
-        )
-        .unwrap();
-        std::fs::remove_file(path).unwrap();
-        assert_eq!(
-            seen,
-            [
-                "SELECT 7",
-                "SELECT 'from file'",
-                "SELECT ';'",
-                "SELECT 2",
-                "/*\ncomment ; */ SELECT 3"
-            ]
-        );
-        assert!(out.is_empty());
-    }
-
-    #[test]
-    fn piped_failure_is_kept_when_the_reader_closes_later() {
-        let mut seen = Vec::new();
-        let err = run(
-            &b"SELECT bad;\nSELECT 2;\nSELECT 3;\n"[..],
-            Vec::new(),
-            ReplSettings::new(OutputFormat::Table, false, false, false),
-            |sql, _, _| {
-                seen.push(sql.to_owned());
-                if sql == "SELECT bad" {
-                    return Err(CliError::invalid_arg("bad query").into());
-                }
-                Err(output_error(std::io::Error::from(std::io::ErrorKind::BrokenPipe)).into())
-            },
-        )
-        .unwrap_err();
-        assert_eq!(seen, ["SELECT bad", "SELECT 2"]);
-        assert!(!err.is_broken_pipe());
-        assert!(err.reported);
-        assert!(err.message.contains("bad query"), "{}", err.message);
-    }
-
-    #[test]
-    fn piped_declarations_and_sql_on_one_line_run_separately() {
-        let input = "use sample.tpch; SELECT 1; SELECT 2;\nset timezone = 'UTC'; SELECT 3\n";
-        let mut seen = Vec::new();
-        run(
-            input.as_bytes(),
-            Vec::new(),
-            ReplSettings::new(OutputFormat::Table, false, false, false),
-            |sql, _, _| {
-                seen.push(sql.to_owned());
-                Ok(None)
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            seen,
-            [
-                "use sample.tpch;",
-                "SELECT 1",
-                "SELECT 2",
-                "set timezone = 'UTC';",
-                "SELECT 3",
-            ]
-        );
-        assert!(helper::is_complete("use db; SELECT 1;"));
-        assert!(!helper::is_complete("use db; SELECT 1"));
-        assert!(!helper::is_complete("use db; set timezone='UTC"));
-        assert!(helper::is_complete("set a = \"x;y\""));
-        assert_eq!(helper::declaration_prefix("use db; SELECT ';'", false), 7);
-        assert_eq!(
-            helper::declaration_prefix("set a = \"x;y\"; use b;", false),
-            14
-        );
-    }
-
-    #[test]
-    fn interruption_in_a_piped_catalog_command_stops_the_script() {
-        let mut seen = Vec::new();
-        let error = run(
-            &b".tables\nSELECT 2;"[..],
-            Vec::new(),
-            ReplSettings::new(OutputFormat::Table, false, false, false),
-            |sql, _, _| {
-                seen.push(sql.to_owned());
-                Err(CliError::interrupted().into())
-            },
-        )
-        .unwrap_err();
-        assert!(error.is_interrupted());
-        assert_eq!(seen, ["SHOW TABLES"]);
-    }
-
-    #[test]
-    fn piped_errors_are_reported_after_reading_remaining_input() {
-        let mut seen = Vec::new();
-        let result = run(
-            &b".unknown\nSELECT bad; SELECT ok"[..],
-            Vec::new(),
-            ReplSettings::new(OutputFormat::Table, false, false, false),
-            |sql, _, _| {
-                seen.push(sql.to_owned());
-                if sql == "SELECT bad" {
-                    return Err(CliError::invalid_arg("bad query").into());
-                }
-                Ok(None)
-            },
-        );
-        assert!(result.is_err());
-        assert_eq!(seen, ["SELECT bad", "SELECT ok"]);
-    }
-
-    #[test]
-    fn workspace_input_and_help_groups() {
-        let help = commands::help("").unwrap();
-        let (catalog, rest) = help.split_once("\nDisplay\n").unwrap();
-        let (display, session) = rest.split_once("\nSession\n").unwrap();
-        assert!(
-            catalog.contains(".summarize")
-                && display.contains(".echo")
-                && session.contains(".quit")
-        );
-        let dsl = r#"set timezone = "UTC""#;
-        assert!(!helper::is_complete(dsl.trim_end_matches('"')));
-        assert!(helper::is_complete(dsl));
-        let mut received = Vec::new();
-        run(
-            dsl.as_bytes(),
-            Vec::new(),
-            ReplSettings::new(crate::cli::OutputFormat::Table, false, false, false),
-            |input, _, _| {
-                received.push(input.to_owned());
-                Ok(None)
-            },
-        )
-        .unwrap();
-        assert_eq!(received, [dsl]);
-    }
-
-    #[test]
-    fn echo_flushes_sql_before_execution_writes_to_stderr() {
-        #[derive(Clone)]
-        struct SharedSink(std::sync::Arc<parking_lot::Mutex<Vec<u8>>>);
-        impl Write for SharedSink {
-            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-                self.0.lock().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let sink = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let mut settings = ReplSettings::new(OutputFormat::Table, false, false, false);
-        settings.echo = true;
-        run(
-            &b"SELECT 42;\n"[..],
-            SharedSink(sink.clone()),
-            settings,
-            |sql, _, out| {
-                let flushed = String::from_utf8(sink.lock().clone()).unwrap();
-                assert_eq!(flushed, "SELECT 42\n");
-                writeln!(out, "ok:{sql}").map_err(output_error)?;
-                Ok(None)
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            String::from_utf8(sink.lock().clone()).unwrap(),
-            "SELECT 42\nok:SELECT 42\n"
-        );
-    }
 }

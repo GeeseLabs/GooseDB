@@ -15,7 +15,7 @@
 //! Managed local Flock pool supervision and physical resource profile resolution.
 
 mod managed;
-mod profile;
+pub(crate) mod profile;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -38,16 +38,16 @@ use self::profile::NodeLimits;
 // The CLI owns all registrations on its private loopback server. Workers use
 // the same RPC path as external nodes and leave only after the pool confirms
 // they are draining with no active leases or tasks.
-struct LocalWorkers {
-    control: ControlPlane,
-    auth: RpcAuthToken,
-    limits: NodeLimits,
-    spill_dir: PathBuf,
-    workers: Mutex<BTreeMap<String, WorkerNode>>,
+pub struct LocalWorkers {
+    pub control: ControlPlane,
+    pub auth: RpcAuthToken,
+    pub limits: NodeLimits,
+    pub spill_dir: PathBuf,
+    pub workers: Mutex<BTreeMap<String, WorkerNode>>,
 }
 
 impl LocalWorkers {
-    fn apply(&self, plan: &ProvisioningPlan) -> exn::Result<(), ControlError> {
+    pub fn apply(&self, plan: &ProvisioningPlan) -> exn::Result<(), ControlError> {
         let mut workers = self.workers.lock();
         for w in &plan.workers {
             if w.releasable
@@ -115,65 +115,5 @@ impl WorkerProvisioner for LocalProvisioner {
                 .await
                 .map_err(|err| ControlError::internal(format!("Local worker task failed: {err}")))?
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use goose_io::auth::generate_dev_token;
-
-    use super::*;
-
-    #[test]
-    fn local_workers_register_at_the_requested_width_and_drain() {
-        let secret = generate_dev_token().unwrap();
-        let control = ControlPlane::new(Default::default())
-            .with_job_store(
-                Arc::new(goose_control::MemoryJobStore::new(1)),
-                goose_control::JobOptions {
-                    cluster_auth: goose_control::BearerToken::new(secret.clone())
-                        .unwrap()
-                        .into(),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let nodes = LocalWorkers {
-            control: control.clone(),
-            auth: RpcAuthToken::new(secret),
-            limits: NodeLimits {
-                threads: 1,
-                memory_bytes: Some(128 << 20),
-            },
-            spill_dir: dir.path().join("spill"),
-            workers: Mutex::default(),
-        };
-        let mut plan = ProvisioningPlan {
-            coordinator_id: String::new(),
-            desired_workers: 1,
-            min_workers: 0,
-            max_workers: 1,
-            workers: vec![],
-            coordinator_http_url: None,
-            shuffle_uri: None,
-        };
-        nodes.apply(&plan).unwrap();
-        nodes.apply(&plan).unwrap();
-        let active = control.cluster.healthy_workers();
-        assert_eq!(active.len(), 1);
-        assert_eq!(active[0].cpu_cores, 1);
-        let id = active[0].worker_id.clone();
-        let generation = active[0].generation;
-        control.cluster.drain_worker(&id).unwrap();
-        plan.desired_workers = 0;
-        plan.workers.push(goose_control::PoolWorker {
-            worker_id: id,
-            generation,
-            state: goose_control::WorkerLifecycleState::Draining,
-            releasable: true,
-        });
-        nodes.apply(&plan).unwrap();
-        assert!(nodes.workers.lock().is_empty());
     }
 }

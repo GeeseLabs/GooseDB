@@ -29,6 +29,7 @@ workspace = true
 
 [features]
 jemalloc-profiling = ["goose-dataframe/jemalloc-profiling"]
+test-utils = []
 
 [[bin]]
 name = "goose"
@@ -65,3 +66,6 @@ libc = { workspace = true }
 
 [target.'cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
 tikv-jemalloc-sys = { workspace = true }
+
+[dev-dependencies]
+goose-cli = { workspace = true, features = ["test-utils"] }

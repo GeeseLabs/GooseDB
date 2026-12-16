@@ -70,11 +70,11 @@ pub(super) fn parse_samply_id(field: &Value) -> Option<u64> {
     }
 }
 
-fn id(field: &Value) -> Option<u64> {
+pub fn id(field: &Value) -> Option<u64> {
     parse_samply_id(field)
 }
 
-fn retain_samples(samples: &mut Value, start: f64, end: f64) -> io::Result<(usize, usize)> {
+pub fn retain_samples(samples: &mut Value, start: f64, end: f64) -> io::Result<(usize, usize)> {
     let table = samples
         .as_object_mut()
         .ok_or_else(|| invalid("missing sample table"))?;
@@ -167,22 +167,4 @@ pub(super) fn clip(dir: &Path) -> io::Result<()> {
         }),
     )?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn filters_half_open_query_window_with_matching_stack_rows() {
-        let mut table = json!({"time":[1,2,3,4],"stack":[10,20,30,40],
-            "threadCPUDelta":[4,4,5,7],"weight":[1,1,1,1],"length":4,"weightType":"samples"});
-        assert_eq!(retain_samples(&mut table, 2.0, 4.0).unwrap(), (2, 2));
-        assert_eq!(
-            table,
-            json!({"time":[2,3],"stack":[20,30],"threadCPUDelta":[null,5],
-            "weight":[1,1],"length":2,"weightType":"samples"})
-        );
-        assert_eq!(id(&json!("123.1")), Some(123));
-    }
 }

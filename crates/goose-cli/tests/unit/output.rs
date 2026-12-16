@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::*;
+use api::cli::OutputFormat;
+use api::output::*;
+use goose_cli::test_utils as api;
+use unicode_width::UnicodeWidthStr;
 
 fn render(
     format: OutputFormat,
@@ -75,7 +78,7 @@ fn grids_align_unicode_numbers_and_visible_control_escapes() {
         .env("NO_COLOR", "")
         .build();
     let _global = empty_no_color.enter();
-    assert!(crate::repl::color_enabled());
+    assert!(api::repl::color_enabled());
     let no_color = goose_ir::GlobalContext::isolated()
         .env("NO_COLOR", "1")
         .build();

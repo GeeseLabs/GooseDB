@@ -141,7 +141,7 @@ struct Lane {
     totals: BTreeMap<Label, Total>,
 }
 
-pub(crate) fn start() -> Result<(), &'static str> {
+pub fn start() -> Result<(), &'static str> {
     let scheduler_start = super::scheduler::Snapshot::read();
     let origin = Instant::now();
     let memory = super::memory::Sampler::start(origin)
@@ -180,7 +180,7 @@ pub(crate) fn start() -> Result<(), &'static str> {
     Ok(())
 }
 
-fn current_operator() -> Option<OperatorContext> {
+pub fn current_operator() -> Option<OperatorContext> {
     LANE.with_borrow(|lane| {
         let label = lane.stack.last()?.label;
         if label.state != "compute" {
@@ -502,59 +502,12 @@ pub(crate) fn finish(
     out.flush()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn nested_pool_work_inherits_only_the_submitting_operator() {
-        use goose_exec::pool::MorselThreadPool;
-        use goose_ir::timeline;
-
-        // The CLI recorder and scheduler observer live for one process.
-        const CHILD: &str = "GOOSE_TEST_PARALLEL_PROFILE";
-        if goose_ir::GlobalContext::current()
-            .env_var_os(CHILD)
-            .is_none()
-        {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "profile::recorder::tests::nested_pool_work_inherits_only_the_submitting_operator"])
-                .env(CHILD, "1")
-                .status()
-                .unwrap();
-            assert!(status.success());
-            return;
-        }
-        start().unwrap();
-        let pool = MorselThreadPool::global();
-        {
-            let _build = timeline::enter(|| Activity::Compute {
-                operator: "HashJoinBuild",
-                instance: Some(17),
-                rows: 73,
-            });
-            let _phase = timeline::phase("copy build columns");
-            pool.scope(2, &|_| {
-                let owner = current_operator().unwrap();
-                assert_eq!(
-                    (owner.name, owner.instance, owner.phase),
-                    ("HashJoinBuild", 17, Some("copy build columns"))
-                );
-                {
-                    let _wait = timeline::enter(|| Activity::Wait("downstream"));
-                    assert!(current_operator().is_none());
-                }
-                assert_eq!(current_operator().unwrap().instance, 17);
-            });
-        }
-        pool.scope(2, &|_| assert!(current_operator().is_none()));
-        let data = CAPTURE.get().unwrap().data.lock();
-        let rows: u64 = data
-            .totals
-            .iter()
-            .filter(|((_, label), _)| label.instance == Some(17))
-            .map(|(_, cost)| cost.input_rows)
-            .sum();
-        assert_eq!(rows, 73);
-    }
+#[cfg(feature = "test-utils")]
+pub fn recorded_input_rows(instance: u64) -> u64 {
+    let data = CAPTURE.get().unwrap().data.lock();
+    data.totals
+        .iter()
+        .filter(|((_, label), _)| label.instance == Some(instance))
+        .map(|(_, cost)| cost.input_rows)
+        .sum()
 }
