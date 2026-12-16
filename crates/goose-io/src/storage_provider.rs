@@ -152,6 +152,7 @@ pub trait SinkCommitter: std::fmt::Debug + Send + Sync {
 pub struct IoStorageProvider {
     credentials: StorageCredentials,
     spill_dir: Option<PathBuf>,
+    remote_spill_uri: Option<String>,
     format_registry: Option<Arc<FormatRegistry>>,
     committer: Option<Arc<dyn SinkCommitter>>,
     goose_aliases: Option<Arc<[String]>>,
@@ -221,6 +222,12 @@ impl IoStorageProvider {
         self.spill_dir = spill_dir;
         self
     }
+
+    pub fn with_remote_spill_uri(mut self, remote_spill_uri: Option<String>) -> Self {
+        ensure_wire_chunk_compression();
+        self.remote_spill_uri = remote_spill_uri;
+        self
+    }
 }
 
 fn decode_driver_parts(
@@ -266,10 +273,15 @@ impl SinkRuntime for IoStorageProvider {
     }
 
     fn open_spill_runtime(&self) -> exn::Result<Option<Arc<dyn SpillRuntime>>, IoError> {
-        Ok(self
-            .spill_dir
-            .as_ref()
-            .map(|dir| Arc::new(crate::spill::DiskSpillRuntime::new(dir)) as Arc<dyn SpillRuntime>))
+        let account = crate::spill::governor::QuerySpillAccount::anonymous();
+        let runtime = crate::spill::tiered::TieredSpillRuntime::open(
+            self.spill_dir.clone(),
+            self.remote_spill_uri.as_deref(),
+            self.credentials.clone(),
+            account,
+            None,
+        )?;
+        Ok(runtime.map(|rt| Arc::new(rt) as Arc<dyn SpillRuntime>))
     }
 
     fn new_run_id(&self) -> String {

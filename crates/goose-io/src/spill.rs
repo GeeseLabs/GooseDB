@@ -38,6 +38,8 @@ use crate::pread::PreadFile;
 pub(crate) mod async_writer;
 mod codec;
 pub mod governor;
+pub mod object;
+pub mod tiered;
 pub mod volume;
 
 use codec::BatchIndex;
@@ -462,6 +464,14 @@ pub struct DiskSpillFileWriter {
 }
 
 impl DiskSpillFileWriter {
+    pub(crate) fn num_batches(&self) -> usize {
+        self.index.len()
+    }
+
+    pub(crate) fn device_id(&self) -> u64 {
+        self.file.device_id
+    }
+
     pub fn file_path(&self) -> &Path {
         &self.file.path
     }

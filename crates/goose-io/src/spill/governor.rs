@@ -343,6 +343,42 @@ impl QuerySpillAccount {
             sub_saturating(&self.cleanup_pending_bytes, bytes);
         }
     }
+
+    pub(crate) fn reserve_remote(&self, bytes: u64) -> exn::Result<(), IoError> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        self.try_reserve_quota(bytes)
+    }
+
+    pub(crate) fn release_remote_pending(&self, bytes: u64) {
+        self.release_pending(bytes);
+    }
+
+    pub(crate) fn commit_remote(&self, reserved: u64, written: u64) {
+        if reserved != 0 {
+            sub_saturating(&self.pending_bytes, reserved);
+        }
+        if written != 0 {
+            self.remote_live_bytes.fetch_add(written, Ordering::Relaxed);
+            self.bytes_spilled.fetch_add(written, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn release_remote_live(&self, bytes: u64, defer_to_cleanup: bool) {
+        if bytes == 0 {
+            return;
+        }
+        sub_saturating(&self.remote_live_bytes, bytes);
+        if defer_to_cleanup {
+            self.cleanup_pending_bytes
+                .fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn clear_remote_cleanup_pending(&self, bytes: u64) {
+        self.clear_cleanup_pending(bytes);
+    }
 }
 
 /// Point-in-time snapshot of a physical device's spill ledger.
@@ -1014,6 +1050,45 @@ impl SpillGovernor {
             .devices
             .get(&device_id)
             .map(|ledger| ledger.snapshot(device_id))
+    }
+
+    pub fn device_pressure(&self, device_id: u64) -> SpillPressureState {
+        self.state
+            .lock()
+            .devices
+            .get(&device_id)
+            .map_or(SpillPressureState::Normal, |ledger| ledger.pressure)
+    }
+
+    pub fn pressure_for_path(&self, path: &Path) -> SpillPressureState {
+        let Ok(Some(snap)) = self.probe.snapshot(path) else {
+            return SpillPressureState::Normal;
+        };
+        let state = self.state.lock();
+        if let Some(ledger) = state.devices.get(&snap.device_id) {
+            if matches!(
+                ledger.pressure,
+                SpillPressureState::Overflow | SpillPressureState::Critical
+            ) {
+                return ledger.pressure;
+            }
+            let reserve = self
+                .policy
+                .reserve_headroom_for_baseline(&snap, ledger.baseline_available);
+            let usable = snap.available_bytes.saturating_sub(reserve);
+            let unreflected = ledger.unreflected_bytes(self.probe.reflects_committed_writes());
+            if unreflected >= usable {
+                return SpillPressureState::Critical;
+            }
+            ledger.pressure
+        } else {
+            let reserve = self.policy.reserve_headroom(&snap);
+            if snap.available_bytes <= reserve {
+                SpillPressureState::Critical
+            } else {
+                SpillPressureState::Normal
+            }
+        }
     }
 
     pub fn all_device_snapshots(&self) -> Vec<DeviceAccountingSnapshot> {

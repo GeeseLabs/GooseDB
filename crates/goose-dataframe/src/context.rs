@@ -245,6 +245,7 @@ pub struct SessionContext {
     restricted_runtime: bool,
     workspace_baseline: Option<Arc<RuntimeContext>>,
     spill_dir: Option<PathBuf>,
+    remote_spill_uri: Option<String>,
     optimizer: Optimizer,
     micro_samples: Arc<micro_sample::MicroSampleCache>,
 }
@@ -872,6 +873,7 @@ impl SessionContext {
             restricted_runtime: false,
             workspace_baseline: None,
             spill_dir: None,
+            remote_spill_uri: None,
             optimizer,
         }
     }
@@ -1023,6 +1025,7 @@ impl SessionContext {
             restricted_runtime: self.restricted_runtime,
             workspace_baseline: self.workspace_baseline.clone(),
             spill_dir: self.spill_dir.clone(),
+            remote_spill_uri: self.remote_spill_uri.clone(),
             optimizer: Self::optimizer_for(&self.config),
             micro_samples: Arc::clone(&self.micro_samples),
         };
@@ -1134,6 +1137,15 @@ impl SessionContext {
 
     pub fn spill_dir(&self) -> Option<&Path> {
         self.spill_dir.as_deref()
+    }
+
+    pub fn with_remote_spill_uri(mut self, remote_spill_uri: impl Into<String>) -> Self {
+        self.remote_spill_uri = Some(remote_spill_uri.into());
+        self
+    }
+
+    pub fn remote_spill_uri(&self) -> Option<&str> {
+        self.remote_spill_uri.as_deref()
     }
 
     pub fn with_storage_credentials(
@@ -1867,6 +1879,7 @@ impl SessionContext {
         };
         let mut runtime = goose_io::IoStorageProvider::with_credentials(credentials)
             .with_spill_dir(self.spill_dir.clone())
+            .with_remote_spill_uri(self.remote_spill_uri.clone())
             .with_format_registry(Arc::clone(&self.format_registry));
         if let goose_exec::PhysicalPlan::Sink { spec, .. } = plan {
             runtime = self.configure_sink_runtime(runtime, spec);

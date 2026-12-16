@@ -1090,3 +1090,174 @@ fn anti_join_restricts_its_build_scan_after_reusing_a_filtered_cte() {
         "{profile}"
     );
 }
+
+fn file_uri_for_dir(dir: &Path) -> String {
+    let normalized = dir.to_string_lossy().replace('\\', "/");
+    if normalized.starts_with('/') {
+        format!("file://{normalized}")
+    } else {
+        format!("file:///{normalized}")
+    }
+}
+
+#[test]
+fn diskless_object_store_spill_sort_and_grace_join_match_unlimited_oracle() {
+    let dir = TestDir::new("diskless_remote_spill");
+    let sort_path = dir.path().join("sort.parquet");
+    let left_path = dir.path().join("left.parquet");
+    let right_path = dir.path().join("right.parquet");
+    let remote_dir = dir.path().join("remote_spill_bucket");
+    std::fs::create_dir_all(&remote_dir).unwrap();
+    let remote_uri = file_uri_for_dir(&remote_dir);
+
+    build_sort_dataset(&sort_path, 96_000);
+    build_join_datasets(&left_path, &right_path);
+
+    let mut oracle_ctx = SessionContext::with_config(ExecutionConfig {
+        num_drivers: 2,
+        batch_size: 4_096,
+        morsel_size: 8_192,
+        memory_limit_bytes: None,
+        ..ExecutionConfig::default()
+    });
+    oracle_ctx
+        .register_parquet("t_sort", vec![sort_path.clone()])
+        .unwrap();
+    oracle_ctx
+        .register_parquet("t_left", vec![left_path.clone()])
+        .unwrap();
+    oracle_ctx
+        .register_parquet("t_right", vec![right_path.clone()])
+        .unwrap();
+
+    // Diskless context: NO `with_spill_dir`, ONLY `with_remote_spill_uri`!
+    let mut diskless_ctx = SessionContext::with_config(ExecutionConfig {
+        num_drivers: 2,
+        batch_size: 4_096,
+        morsel_size: 8_192,
+        memory_limit_bytes: Some(2 * 1024 * 1024),
+        ..ExecutionConfig::default()
+    })
+    .with_remote_spill_uri(remote_uri);
+    assert!(diskless_ctx.spill_dir().is_none());
+    diskless_ctx
+        .register_parquet("t_sort", vec![sort_path])
+        .unwrap();
+    diskless_ctx
+        .register_parquet("t_left", vec![left_path])
+        .unwrap();
+    diskless_ctx
+        .register_parquet("t_right", vec![right_path])
+        .unwrap();
+
+    let sort_sql = "SELECT id, k1, tag FROM t_sort ORDER BY k1 DESC NULLS LAST, id ASC";
+    let (oracle_sort, _) = run_sql_with_profile(&oracle_ctx, sort_sql).unwrap();
+    let oracle_sort_rows = collect_rows(&oracle_sort);
+    let sort_frame = diskless_ctx.fixture_query(sort_sql).unwrap();
+    let mut row_index = 0usize;
+    let mut saw_remote_objects = false;
+    for result in sort_frame.execute_stream().unwrap() {
+        if row_index == 0 {
+            saw_remote_objects = remote_dir.join("spill").exists();
+        }
+        let batch = result.unwrap().compact();
+        for row in 0..batch.num_rows {
+            assert_eq!(batch.get_row(row), oracle_sort_rows[row_index]);
+            row_index += 1;
+        }
+    }
+    assert_eq!(row_index, oracle_sort_rows.len());
+    assert!(
+        saw_remote_objects,
+        "diskless sort must spill into remote object storage"
+    );
+
+    let join_sql = "SELECT l.l_id, r.r_id, l.lk FROM t_left l INNER JOIN t_right r ON l.lk = r.rk";
+    let (oracle_join, _) = run_sql_with_profile(&oracle_ctx, join_sql).unwrap();
+    let join_frame = diskless_ctx.fixture_query(join_sql).unwrap();
+    let diskless_join: Vec<RowVector> = join_frame
+        .execute_stream()
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(
+        sorted_canonical_rows(&diskless_join),
+        sorted_canonical_rows(&oracle_join)
+    );
+}
+
+#[test]
+fn tiered_local_to_remote_overflow_sql_matches_unlimited_oracle() {
+    let dir = TestDir::new("tiered_sql_overflow");
+    let sort_path = dir.path().join("sort.parquet");
+    let local_dir = dir.path().join("local_spill");
+    let remote_dir = dir.path().join("remote_spill");
+    std::fs::create_dir_all(&remote_dir).unwrap();
+    let remote_uri = file_uri_for_dir(&remote_dir);
+    build_sort_dataset(&sort_path, 96_000);
+
+    // Install a tight local device cap (256 KiB) on an isolated host GlobalContext so
+    // external sort fills local scratch first and overflows the remainder to remote storage.
+    let host = goose_ir::GlobalContext::builder_from_host().build();
+    let gov = Arc::new(goose_io::SpillGovernor::with_policy(
+        goose_io::SpillCapacityPolicy::explicit(Some(256 * 1024), 0),
+    ));
+    let io = Arc::new(goose_io::IoGlobalContext::default().with_spill_governor(gov));
+    host.set_extension(io);
+    let _host_guard = host.enter();
+
+    let mut oracle_ctx = SessionContext::with_config(ExecutionConfig {
+        num_drivers: 2,
+        batch_size: 4_096,
+        morsel_size: 8_192,
+        memory_limit_bytes: None,
+        ..ExecutionConfig::default()
+    });
+    oracle_ctx
+        .register_parquet("t_sort", vec![sort_path.clone()])
+        .unwrap();
+
+    let mut tiered_ctx = SessionContext::with_config(ExecutionConfig {
+        num_drivers: 2,
+        batch_size: 4_096,
+        morsel_size: 8_192,
+        memory_limit_bytes: Some(2 * 1024 * 1024),
+        ..ExecutionConfig::default()
+    })
+    .with_spill_dir(local_dir.clone())
+    .with_remote_spill_uri(remote_uri);
+    tiered_ctx
+        .register_parquet("t_sort", vec![sort_path])
+        .unwrap();
+
+    let sql = "SELECT id, k1, tag FROM t_sort ORDER BY k1 ASC NULLS FIRST, id DESC";
+    let (oracle_batches, _) = run_sql_with_profile(&oracle_ctx, sql).unwrap();
+    let oracle_rows = collect_rows(&oracle_batches);
+
+    let frame = tiered_ctx.fixture_query(sql).unwrap();
+    let mut row_index = 0usize;
+    let mut saw_local_spill = false;
+    let mut saw_remote_overflow = false;
+    for result in frame.execute_stream().unwrap() {
+        if row_index == 0 {
+            saw_local_spill =
+                std::fs::read_dir(&local_dir).is_ok_and(|mut entries| entries.next().is_some());
+            saw_remote_overflow = remote_dir.join("spill").exists();
+        }
+        let batch = result.unwrap().compact();
+        for row in 0..batch.num_rows {
+            assert_eq!(batch.get_row(row), oracle_rows[row_index]);
+            row_index += 1;
+        }
+    }
+    assert_eq!(row_index, oracle_rows.len());
+    assert!(
+        saw_local_spill,
+        "tiered sort must utilize local scratch first"
+    );
+    assert!(
+        saw_remote_overflow,
+        "tiered sort must overflow past 256 KiB local cap into remote storage"
+    );
+    assert_dir_empty_or_missing(&local_dir);
+}
