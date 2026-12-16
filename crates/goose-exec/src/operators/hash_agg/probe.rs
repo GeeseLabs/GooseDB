@@ -15,7 +15,6 @@
 //! Probe several occupied buckets together. Dispatch the typed equality operation
 //! once per column per block, then recheck misses against the current table so
 //! duplicates first inserted within this block see their group.
-use goose_vector::StringView;
 
 use super::*;
 
@@ -213,50 +212,6 @@ fn compare<C: Candidates>(
     }
 }
 
-/// Null has a separate code from every short UTF-8 or binary value.
-fn short_word(view: StringView, valid: bool) -> Option<u32> {
-    if !valid {
-        Some(u32::MAX)
-    } else {
-        (view.len <= 3).then(|| super::packed::inline_word(view))
-    }
-}
-
-/// Group IDs are append-only for the lifetime of this key store.
-pub(super) struct ShortPairs {
-    keys: [u64; 16],
-    // One-based group IDs leave zero as the empty-slot marker.
-    slots: [u8; 64],
-    len: usize,
-}
-
-impl ShortPairs {
-    fn slot(key: u64) -> usize {
-        goose_ir::hash::hash_u64(key) as usize & 63
-    }
-
-    fn insert(&mut self, key: u64) {
-        let mut slot = Self::slot(key);
-        while self.slots[slot] != 0 {
-            slot = (slot + 1) & 63;
-        }
-        self.keys[self.len] = key;
-        self.len += 1;
-        self.slots[slot] = self.len as u8;
-    }
-
-    fn find(&self, key: u64) -> Option<u32> {
-        let mut slot = Self::slot(key);
-        loop {
-            let group = self.slots[slot].checked_sub(1)?;
-            if self.keys[group as usize] == key {
-                return Some(group.into());
-            }
-            slot = (slot + 1) & 63;
-        }
-    }
-}
-
 impl GenericAggTable {
     /// Probe each observed pair of codes once when the joint dictionary fits
     /// in a small lookup table. Real values still determine group identity.
@@ -358,92 +313,5 @@ impl GenericAggTable {
             *gid = seen[*gid as usize];
         }
         Some(())
-    }
-
-    /// Try an exact dictionary of *established* composite groups. An unseen pair
-    /// or longer value sends the entire batch to the ordinary insertion path.
-    pub(super) fn short_pair_groups(
-        &mut self,
-        readers: &[KeyColReader<'_>],
-        rows: &[usize],
-        count: usize,
-        gids: &mut Vec<u32>,
-    ) -> Option<()> {
-        const SLOTS: usize = 64;
-        if self.num_groups == 0 || self.num_groups > SLOTS / 4 || count < SLOTS {
-            return None;
-        }
-        let [
-            KeyColReader::Utf8 {
-                views: left,
-                nulls: left_valid,
-                ..
-            },
-            KeyColReader::Utf8 {
-                views: right,
-                nulls: right_valid,
-                ..
-            },
-        ] = readers
-        else {
-            return None;
-        };
-        let [
-            StoredKeyCol::Bytes {
-                views: stored_left,
-                nulls: left_null,
-                ..
-            },
-            StoredKeyCol::Bytes {
-                views: stored_right,
-                nulls: right_null,
-                ..
-            },
-        ] = self.keys.key_cols.as_slice()
-        else {
-            return None;
-        };
-        let cache = self.keys.short_pairs.get_or_insert_with(|| {
-            Box::new(ShortPairs {
-                keys: [0; 16],
-                slots: [0; SLOTS],
-                len: 0,
-            })
-        });
-        let pair = |x: u32, y: u32| u64::from(x) << 32 | u64::from(y);
-        while cache.len < self.num_groups {
-            let g = cache.len;
-            cache.insert(pair(
-                short_word(stored_left[g], left_null.is_empty() || left_null[g] == 0)?,
-                short_word(stored_right[g], right_null.is_empty() || right_null[g] == 0)?,
-            ));
-        }
-        gids.clear();
-        gids.reserve(count);
-        let mut visit = |row: usize, left_present, right_present| {
-            let key = pair(
-                short_word(left[row], left_present)?,
-                short_word(right[row], right_present)?,
-            );
-            gids.push(cache.find(key)?);
-            Some(())
-        };
-        let valid = left_valid.is_none() && right_valid.is_none();
-        let mut lookup = |r: usize| {
-            if valid {
-                visit(r, true, true)
-            } else {
-                visit(
-                    r,
-                    left_valid.is_none_or(|v| v.is_set(r)),
-                    right_valid.is_none_or(|v| v.is_set(r)),
-                )
-            }
-        };
-        if rows.is_empty() {
-            (0..count).try_for_each(lookup)
-        } else {
-            rows.iter().try_for_each(|&r| lookup(r))
-        }
     }
 }

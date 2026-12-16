@@ -17,7 +17,6 @@
 mod dictionary;
 mod expr_eval;
 mod global;
-mod preagg;
 mod probe;
 
 fn enabled(name: &str) -> bool {

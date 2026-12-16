@@ -19,7 +19,6 @@ use std::sync::atomic::AtomicUsize;
 use fastant::Instant;
 use goose_ir::AggFunc;
 use goose_ir::DataType;
-use goose_ir::ErrorCode;
 use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::Partitioning;
@@ -96,7 +95,7 @@ pub(super) fn est_agg_entry_bytes(key_types: &[DataType], agg_specs: &[AggSpec])
     16usize.saturating_add(keys).saturating_add(accs)
 }
 
-/// Estimated logical bytes per group in an `AggHashTable` (`PreAggBuffer` or `Partitioned`),
+/// Estimated logical bytes per group in an `AggHashTable`,
 /// derived from the concrete `GroupKeyStore` layout (stored key width, stored hash, packed key
 /// word for multi-column fixed keys), accumulator columns, and open-addressing slots.
 pub(super) fn est_table_logical_entry_bytes(
@@ -156,30 +155,6 @@ fn stage_col_cost_bytes(dt: &DataType) -> usize {
     }
 }
 
-fn preagg_stage_col_bytes(dt: &DataType) -> usize {
-    match dt {
-        // `StageCol::Views` stores a 16 B StringView/BinaryView; slabs are deduplicated once per
-        // driver.
-        DataType::Utf8 | DataType::Binary | DataType::Variant => 16,
-        _ => key_entry_bytes(dt),
-    }
-}
-
-fn est_preagg_stage_row_bytes(
-    key_types: &[DataType],
-    partial_arg_types: &[Option<DataType>],
-) -> usize {
-    let store_hashes = shared::radix_stage_needs_hashes(key_types);
-    let keys: usize = key_types.iter().map(preagg_stage_col_bytes).sum();
-    let args: usize = partial_arg_types
-        .iter()
-        .flatten()
-        .map(preagg_stage_col_bytes)
-        .sum();
-    keys.saturating_add(args)
-        .saturating_add(if store_hashes { 8 } else { 0 })
-}
-
 fn est_radix_stage_row_bytes(key_types: &[DataType], arg_types: &[Option<DataType>]) -> usize {
     let store_hashes = shared::radix_stage_needs_hashes(key_types);
     let keys: usize = key_types.iter().map(stage_col_cost_bytes).sum();
@@ -215,27 +190,6 @@ const PARTITIONED_EXPAND_TO_FULL_GROUPS: usize = 65_536;
 pub(super) const DEFAULT_RADIX_FAST_ROWS: usize = 1_024;
 pub(super) const DEFAULT_RADIX_FAST_UNIQUE_RATIO: f64 = 0.95;
 
-/// Default thresholds for transitioning a growing `Partitioned` driver with strong short-window
-/// locality (e.g. basket/ticket clustering) into an L2-bounded pre-aggregation table that
-/// flushes partial states into 256-way lock-free `Radix` partitions.
-/// All four parameters are overridable via `GlobalContext` env vars for unified threshold sweeps:
-/// - `GOOSE_HASH_AGG_PREAGG_TRIGGER_GROUPS` (`0` disables the transition)
-/// - `GOOSE_HASH_AGG_PREAGG_MIN_MARGINAL`
-/// - `GOOSE_HASH_AGG_PREAGG_MAX_LOCAL_U`
-/// - `GOOSE_HASH_AGG_PREAGG_FLUSH_GROUPS`
-pub(super) const DEFAULT_PREAGG_TRIGGER_GROUPS: usize = 32_768;
-pub(super) const DEFAULT_PREAGG_MIN_MARGINAL: f64 = 0.03;
-pub(super) const DEFAULT_PREAGG_MAX_LOCAL_U: f64 = 0.50;
-pub(super) const DEFAULT_PREAGG_FLUSH_GROUPS: usize = 4_096;
-const PREAGG_LOCALITY_SAMPLE_ROWS: usize = 2_048;
-/// Minimum distinct groups that must fit inside the L2 pre-aggregation buffer
-/// (`TARGET_LOCAL_L2_BYTES * 2`) before flushing. Tied to one locality sample window:
-/// wider aggregates whose L2 window drops below this floor flush too frequently and copy
-/// wide partial states across 256 radix partitions, so they stay in `Partitioned`.
-const MIN_PREAGG_L2_GROUPS: usize = PREAGG_LOCALITY_SAMPLE_ROWS;
-const PREAGG_MIN_SAMPLE_ROWS: usize = 128;
-const PREAGG_RECHECK_INTERVAL_ROWS: usize = 65_536;
-
 const MAX_RADIX_DECISION_ROWS: usize = 1_048_576;
 
 fn resolve_radix_decision_thresholds() -> (usize, f64, f64) {
@@ -258,66 +212,6 @@ fn resolve_radix_decision_thresholds() -> (usize, f64, f64) {
         .unwrap_or(DEFAULT_RADIX_FAST_UNIQUE_RATIO)
         .clamp(0.0, 1.01);
     (min_rows, min_unique, fast_unique)
-}
-
-fn resolve_preagg_thresholds() -> (usize, f64, f64, usize, usize) {
-    let ctx = goose_ir::GlobalContext::current();
-    let trigger_groups = ctx
-        .env_var("GOOSE_HASH_AGG_PREAGG_TRIGGER_GROUPS")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(DEFAULT_PREAGG_TRIGGER_GROUPS);
-    let min_marginal = ctx
-        .env_var("GOOSE_HASH_AGG_PREAGG_MIN_MARGINAL")
-        .and_then(|v| v.parse::<f64>().ok())
-        .filter(|v| v.is_finite())
-        .unwrap_or(DEFAULT_PREAGG_MIN_MARGINAL)
-        .clamp(0.0, 1.0);
-    let max_local_u = ctx
-        .env_var("GOOSE_HASH_AGG_PREAGG_MAX_LOCAL_U")
-        .and_then(|v| v.parse::<f64>().ok())
-        .filter(|v| v.is_finite())
-        .unwrap_or(DEFAULT_PREAGG_MAX_LOCAL_U)
-        .clamp(0.0, 1.0);
-    let flush_groups = ctx
-        .env_var("GOOSE_HASH_AGG_PREAGG_FLUSH_GROUPS")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(DEFAULT_PREAGG_FLUSH_GROUPS)
-        .clamp(256, 65_536);
-    let compact_bytes = ctx
-        .env_var("GOOSE_HASH_AGG_PREAGG_COMPACT_BYTES")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(shared::DEFAULT_PREAGG_COMPACT_INIT_BYTES);
-    (
-        trigger_groups,
-        min_marginal,
-        max_local_u,
-        flush_groups,
-        compact_bytes,
-    )
-}
-
-/// Estimates short-window key uniqueness (`distinct / sample`) on a contiguous prefix of active
-/// rows in `hash_buf`. Contiguous sampling preserves basket/ticket locality (unlike strided
-/// sampling, which can skip over short runs of repeated keys).
-fn contiguous_window_unique_ratio(hash_buf: &[u64], batch: &RowVector) -> Option<f64> {
-    let sparse = batch.selection.as_ref().filter(|s| !s.is_all_selected());
-    let mut seen = TableSet::default();
-    let mut sampled = 0usize;
-    if let Some(sel) = sparse {
-        for r in sel.iter_selected().take(PREAGG_LOCALITY_SAMPLE_ROWS) {
-            if let Some(&h) = hash_buf.get(r) {
-                seen.insert(h);
-                sampled += 1;
-            }
-        }
-    } else {
-        let n = hash_buf.len().min(PREAGG_LOCALITY_SAMPLE_ROWS);
-        for &h in &hash_buf[..n] {
-            seen.insert(h);
-        }
-        sampled = n;
-    }
-    (sampled >= PREAGG_MIN_SAMPLE_ROWS).then_some(seen.len() as f64 / sampled as f64)
 }
 
 /// Decides between lock-free radix staging (`true`) and per-driver partitioned pre-aggregation
@@ -411,18 +305,8 @@ pub struct HashAggExec {
     radix_min_unique_ratio: f64,
     radix_fast_unique_ratio: f64,
     radix_probe_budget: usize,
-    pub(super) preagg_supported: bool,
-    preagg_logical_entry_bytes: usize,
-    preagg_stage_row_bytes: usize,
-    preagg_alloc_entry_bytes: usize,
-    preagg_trigger_groups: usize,
-    preagg_min_marginal: f64,
-    preagg_max_local_u: f64,
-    preagg_flush_groups: usize,
-    preagg_compact_bytes: usize,
     radix_finalize_stats: Arc<shared::RadixFinalizeStats>,
     radix_arg_types: Vec<Option<DataType>>,
-    radix_partial_arg_types: Vec<Option<DataType>>,
     local_spill_threshold: usize,
     pub(super) est_entry_bytes: usize,
     pub group_exprs: Vec<Expr>,
@@ -726,18 +610,8 @@ impl HashAggExec {
             radix_min_unique_ratio: DEFAULT_RADIX_MIN_UNIQUE_RATIO,
             radix_fast_unique_ratio: DEFAULT_RADIX_FAST_UNIQUE_RATIO,
             radix_probe_budget: usize::MAX,
-            preagg_supported: false,
-            preagg_logical_entry_bytes: 0,
-            preagg_stage_row_bytes: 0,
-            preagg_alloc_entry_bytes: 0,
-            preagg_trigger_groups: DEFAULT_PREAGG_TRIGGER_GROUPS,
-            preagg_min_marginal: DEFAULT_PREAGG_MIN_MARGINAL,
-            preagg_max_local_u: DEFAULT_PREAGG_MAX_LOCAL_U,
-            preagg_flush_groups: DEFAULT_PREAGG_FLUSH_GROUPS,
-            preagg_compact_bytes: shared::DEFAULT_PREAGG_COMPACT_INIT_BYTES,
             radix_finalize_stats: Arc::new(shared::RadixFinalizeStats::default()),
             radix_arg_types: Vec::new(),
-            radix_partial_arg_types: Vec::new(),
             local_spill_threshold,
             est_entry_bytes,
             positional_groups: false,
@@ -940,52 +814,9 @@ impl HashAggExec {
             self.radix_min_unique_ratio,
             self.radix_fast_unique_ratio,
         ) = resolve_radix_decision_thresholds();
-        (
-            self.preagg_trigger_groups,
-            self.preagg_min_marginal,
-            self.preagg_max_local_u,
-            self.preagg_flush_groups,
-            self.preagg_compact_bytes,
-        ) = resolve_preagg_thresholds();
-        let table_logical_entry = est_table_logical_entry_bytes(&self.key_types, &self.agg_specs);
-        // Both local L2 pre-agg and Partitioned tables pay ~1.5x power-of-two Vec growth.
-        let preagg_alloc_entry_bytes = table_logical_entry.saturating_mul(3) / 2;
-        let l2_window_groups = (TARGET_LOCAL_L2_BYTES * 2) / preagg_alloc_entry_bytes.max(16);
-        self.preagg_logical_entry_bytes = table_logical_entry;
-        self.preagg_alloc_entry_bytes = preagg_alloc_entry_bytes;
-        self.preagg_supported = !final_stage
-            && l2_window_groups >= MIN_PREAGG_L2_GROUPS
-            && self
-                .agg_specs
-                .iter()
-                .all(|s| s.supports_radix_staging(true));
-        self.radix_partial_arg_types = if self.preagg_supported {
-            self.agg_specs
-                .iter()
-                .enumerate()
-                .flat_map(|(ai, spec)| {
-                    spec.partial_fields(ai)
-                        .into_iter()
-                        .map(|f| Some(f.data_type))
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        self.preagg_stage_row_bytes = if self.preagg_supported {
-            est_preagg_stage_row_bytes(&self.key_types, &self.radix_partial_arg_types)
-        } else {
-            0
-        };
         self.radix_probe_budget = memory_limit_bytes
             .filter(|&l| l < usize::MAX)
             .map_or(usize::MAX, |l| (l / (num_drivers.max(1) * 8)).max(1));
-        if self.preagg_compact_bytes > 0
-            && let Some(limit) = memory_limit_bytes.filter(|&l| l < usize::MAX)
-        {
-            let per_driver_soft = (limit / (num_drivers.max(1) * 4)).max(1024 * 1024);
-            self.preagg_compact_bytes = self.preagg_compact_bytes.min(per_driver_soft);
-        }
         self.use_radix = true;
         self.keep_radix_for_spill = spill_available && self.memory_pool.is_some();
     }
@@ -1266,103 +1097,6 @@ impl HashAggExec {
     ) -> exn::Result<(), ExecError> {
         adaptive.check_group_capacity(active_n)?;
         let large_slab_headroom = super::table::StringArena::headroom(self.memory_pool.as_deref());
-        if let (
-            Vector::Dictionary(dict),
-            AdaptiveState::Local {
-                table,
-                hash_buf,
-                gids_buf,
-                rows_seen,
-            },
-        ) = (key_vec, &mut *adaptive)
-        {
-            let codes = dict.values.len();
-            // `hash_buf` caches `[hashes | code_to_gid]` for the last dictionary. Released
-            // probe scratch drops that cache, so its length must still match to reuse it.
-            let same_dictionary = hash_buf.len() == codes * 2
-                && table
-                    .keys
-                    .dictionary
-                    .upgrade()
-                    .is_some_and(|previous| Arc::ptr_eq(&previous, &dict.values));
-            // Once every code is mapped, dense batches only need a lookup.
-            // A dictionary may have unused codes, so keep lazy insertion on misses.
-            if same_dictionary
-                && active_indices.is_empty()
-                && dict.nulls.is_none()
-                && dict.indices.len() == num_rows
-                && codes < active_n
-                && !hash_buf[codes..].contains(&u64::MAX)
-            {
-                let code_to_gid = &hash_buf[codes..];
-                gids_buf.clear();
-                gids_buf.extend(
-                    dict.indices
-                        .as_slice()
-                        .iter()
-                        .map(|&code| code_to_gid[code as usize] as u32),
-                );
-                *rows_seen += active_n;
-                return values_in.update_accs(&mut table.accs, gids_buf, active_indices);
-            }
-            if same_dictionary || codes < active_n {
-                let owned;
-                let flat = match dict.values.as_ref() {
-                    Vector::Flat(flat) => flat,
-                    other => {
-                        owned = other.to_flat();
-                        &owned
-                    }
-                };
-                let FlatVector::Utf8 {
-                    views,
-                    buffers,
-                    nulls,
-                } = flat
-                else {
-                    unreachable!()
-                };
-                hash_buf.resize(codes * 2, 0);
-                let (hashes, code_to_gid) = hash_buf.split_at_mut(codes);
-                if !same_dictionary {
-                    hash_vector(&dict.values, hashes, false);
-                    code_to_gid.fill(u64::MAX);
-                    table.keys.dictionary = Arc::downgrade(&dict.values);
-                }
-                let base = table
-                    .keys
-                    .arena
-                    .prepare_shared_input(buffers, large_slab_headroom);
-                let mut group = |row: usize| {
-                    if dict.nulls.as_ref().is_some_and(|mask| !mask.is_set(row)) {
-                        return table.find_or_insert_null();
-                    }
-                    let code = dict.indices[row] as usize;
-                    if code_to_gid[code] == u64::MAX {
-                        let gid = if nulls.as_ref().is_some_and(|mask| !mask.is_set(code)) {
-                            table.find_or_insert_null()
-                        } else {
-                            table.find_or_insert_view_with_base(
-                                views[code],
-                                buffers,
-                                base,
-                                hashes[code],
-                            )
-                        };
-                        code_to_gid[code] = u64::from(gid);
-                    }
-                    code_to_gid[code] as u32
-                };
-                gids_buf.clear();
-                if active_indices.is_empty() {
-                    gids_buf.extend((0..num_rows).map(&mut group));
-                } else {
-                    gids_buf.extend(active_indices.iter().copied().map(group));
-                }
-                *rows_seen += active_n;
-                return values_in.update_accs(&mut table.accs, gids_buf, active_indices);
-            }
-        }
         let flat_holder;
         let flat = match key_vec {
             Vector::Flat(f) => f,
@@ -1389,7 +1123,6 @@ impl HashAggExec {
                 {
                     return values_in.update_accs(&mut table.accs, gids_buf, active_indices);
                 }
-                table.keys.dictionary = Default::default();
                 hash_buf.resize(num_rows, 0);
                 hash_vector(key_vec, hash_buf, false);
                 table.probe_utf8_batch(
@@ -1487,12 +1220,6 @@ impl HashAggExec {
                 rows_seen,
             } => {
                 *rows_seen += active_n;
-                if table
-                    .short_pair_groups(&readers, active_indices, active_n, gids_buf)
-                    .is_some()
-                {
-                    return values_in.update_accs(&mut table.accs, gids_buf, active_indices);
-                }
                 let static_layout = packed::Layout::static_fixed(&self.key_types);
                 let reuse = table.keys.batch_scratch.take();
                 let packed = if let Some(layout) = static_layout {
@@ -1604,7 +1331,6 @@ impl HashAggExec {
         let DriverAggState::Radix(stage) = state else {
             unreachable!()
         };
-        let raw = matches!(&values_in, IngestValues::Raw { .. });
         let arg_vecs: Vec<Option<Arc<Vector>>> = match values_in {
             IngestValues::Final(partials) => partials.into_iter().map(Some).collect(),
             IngestValues::Raw { args, .. } => args
@@ -1629,38 +1355,18 @@ impl HashAggExec {
                 })
                 .collect(),
         };
-        let folded = if raw && active_indices.is_empty() {
-            super::runs::decimal_sum(
-                key_vecs,
-                &arg_vecs,
-                &self.agg_specs,
-                self.memory_pool.clone(),
-            )
-        } else {
-            None
-        };
-        let (key_vecs, arg_vecs, num_rows) = match folded.as_ref() {
-            Some((key, sum, _charge)) => (
-                std::slice::from_ref(key),
-                std::slice::from_ref(sum),
-                key.len(),
-            ),
-            None => (key_vecs, arg_vecs.as_slice(), num_rows),
-        };
-        if !(folded.is_none()
-            && packed::fill_static_hashes_with_scratch(
-                &self.key_types,
-                key_vecs,
-                &mut stage.hash_buf,
-                &mut stage.packed_scratch,
-            ))
-        {
+        if !packed::fill_static_hashes_with_scratch(
+            &self.key_types,
+            key_vecs,
+            &mut stage.hash_buf,
+            &mut stage.packed_scratch,
+        ) {
             stage.hash_buf.resize(num_rows, 0);
             for (ki, kv) in key_vecs.iter().enumerate() {
                 goose_vector::hash_key_column(kv, &mut stage.hash_buf, ki, key_vecs.len());
             }
         }
-        stage.scatter_batch(key_vecs, arg_vecs, active_indices, num_rows)?;
+        stage.scatter_batch(key_vecs, &arg_vecs, active_indices, num_rows)?;
         // Bounded external aggregation can flush these raw pieces directly. An
         // eager duplicate-tail fold would build a second table before spill admission.
         if !self.keep_radix_for_spill && stage.duplicate_tail(active_indices) {
@@ -1784,100 +1490,11 @@ impl HashAggExec {
         self.num_partitions = self.num_partitions.min(partitions).max(1);
     }
 
-    #[inline]
-    fn preagg_init_cap(&self) -> usize {
-        if self
-            .memory_pool
-            .as_ref()
-            .is_none_or(|p| p.available_bytes() > TARGET_LOCAL_L2_BYTES * 4)
-        {
-            (self.preagg_flush_groups.saturating_mul(10) / 7 + 1)
-                .next_power_of_two()
-                .clamp(64, 16_384)
-        } else {
-            64
-        }
-    }
-
-    fn maybe_flush_preagg(
-        &self,
-        state: &mut DriverAggState,
-        retained: Option<&mut MemoryReservation>,
-    ) -> exn::Result<(), ExecError> {
-        let bail_sample = {
-            let DriverAggState::Radix(stage) = state else {
-                return Ok(());
-            };
-            let Some(pre_agg) = stage.pre_agg.as_ref() else {
-                return Ok(());
-            };
-            if pre_agg.num_groups() < self.preagg_flush_groups
-                && pre_agg.approx_memory_bytes() < TARGET_LOCAL_L2_BYTES * 2
-            {
-                return Ok(());
-            }
-            let flushed = stage.flush_pre_agg(self.preagg_init_cap())?;
-            self.radix_finalize_stats.record_preagg_flush(flushed);
-            stage.check_pre_agg_duplication(
-                &self.agg_specs,
-                self.preagg_alloc_entry_bytes,
-                self.memory_pool.as_deref(),
-            )?
-        };
-        if let Some(sample) = bail_sample {
-            let target_partitions = if sample.est_unique_groups >= PARTITIONED_EXPAND_TO_FULL_GROUPS
-            {
-                self.num_partitions
-            } else if sample.est_unique_groups >= PARTITIONED_EXPAND_TO_MID_GROUPS
-                && self.num_partitions >= MID_PARTITIONED_FANOUT
-            {
-                MID_PARTITIONED_FANOUT
-            } else {
-                self.initial_partition_count()
-            };
-            let placeholder = DriverAggState::Global {
-                accs: ColumnarAccs::new(Arc::clone(&self.agg_specs)),
-                has_rows: false,
-            };
-            let DriverAggState::Radix(stage) = std::mem::replace(state, placeholder) else {
-                unreachable!("Radix state present");
-            };
-            // The fold can briefly hold staged rows and destination tables together, so
-            // its slot growth is admitted by the query pool rather than left unaccounted.
-            let mut merge = MemoryReservation::new(self.memory_pool.clone(), "PreAggBailMerge");
-            *state = stage.into_partitioned_state(
-                target_partitions,
-                sample,
-                &self.agg_specs,
-                &mut merge,
-            )?;
-            self.radix_finalize_stats.record_preagg_bail();
-            if let Some(retained) = retained {
-                let (private, slabs) = state.memory_breakdown();
-                if private < retained.bytes() {
-                    retained.shrink_to(private, slabs);
-                } else if let Err(error) = retained.try_adopt(&mut merge, private) {
-                    // Reuse bytes admitted for the fold. If the remainder does not fit, the
-                    // caller's state charge reports it and can spill the folded groups.
-                    if error.code != ErrorCode::MemoryLimitExceeded {
-                        return Err(error);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn maybe_promote_or_radix(
-        &self,
-        state: &mut DriverAggState,
-        batch: &RowVector,
-        final_stage: bool,
-    ) -> exn::Result<(), ExecError> {
+    fn maybe_promote_or_radix(&self, state: &mut DriverAggState, final_stage: bool) {
         if !self.use_radix {
             state.promote_if_needed(self.initial_partition_count(), self.local_spill_threshold);
             self.maybe_expand_partitions(state);
-            return Ok(());
+            return;
         }
         // Step 1: exit Local once L2 budget or group threshold is exceeded (or earlier
         // under a tight memory limit if uniqueness already justifies Radix).
@@ -1898,7 +1515,7 @@ impl HashAggExec {
             let exceeds_local = groups > self.local_spill_threshold || mem > TARGET_LOCAL_L2_BYTES;
             let hit_budget = mem >= self.radix_probe_budget;
             if !exceeds_local && !hit_budget {
-                return Ok(());
+                return;
             }
             if rows_seen >= self.radix_min_decision_rows
                 || hit_budget
@@ -1936,16 +1553,16 @@ impl HashAggExec {
                         final_stage,
                         self.radix_partitions,
                     )));
-                    return Ok(());
+                    return;
                 }
                 if !exceeds_local {
                     // Low-cardinality query under a tight pool: keep it compact in Local.
-                    return Ok(());
+                    return;
                 }
                 state.force_promote(self.initial_partition_count());
                 state.mark_radix_decided();
                 self.maybe_expand_partitions(state);
-                return Ok(());
+                return;
             }
             state.force_promote(self.initial_partition_count());
         }
@@ -1987,7 +1604,7 @@ impl HashAggExec {
                 && state.approx_memory_bytes() < self.radix_probe_budget
                 && !self.is_fast_radix_candidate(groups, rows_seen)
             {
-                return Ok(());
+                return;
             }
             if !should_use_radix_scatter_with_threshold(
                 groups,
@@ -1999,7 +1616,7 @@ impl HashAggExec {
             ) {
                 state.mark_radix_decided();
                 self.maybe_expand_partitions(state);
-                return Ok(());
+                return;
             }
             let placeholder = DriverAggState::Global {
                 accs: ColumnarAccs::new(Arc::clone(&self.agg_specs)),
@@ -2025,187 +1642,10 @@ impl HashAggExec {
                 final_stage,
                 self.radix_partitions,
             )));
-            return Ok(());
+            return;
         }
 
-        // Step 3: if a `Partitioned` table that stayed out of raw-row Radix continues growing
-        // past L3 with sustained marginal group creation AND strong short-window (basket/ticket)
-        // locality, transition into L2-bounded pre-aggregation flushing partial states into
-        // 256-way lock-free `Radix` partitions.
-        if !self.preagg_supported || self.preagg_trigger_groups == 0 || final_stage {
-            self.maybe_expand_partitions(state);
-            return Ok(());
-        }
-        let entry_novelty_ok = |marginal_u: f64, window_u: f64| -> bool {
-            // Entry cost model (symmetric with the 1.25x bail-back check):
-            // PreAggRadix flushes at most `window_u * preagg_stage_row_bytes` per input row
-            // while Partitioned grows by `marginal_u * preagg_logical_entry_bytes`.
-            // Skip entry if cross-window duplication is already high enough that staging
-            // would immediately exceed 1.25x of Partitioned memory.
-            window_u <= self.preagg_max_local_u
-                && window_u * (self.preagg_stage_row_bytes as f64)
-                    <= 1.25 * marginal_u * (self.preagg_logical_entry_bytes as f64)
-        };
-        let should_enter_preagg = match state {
-            DriverAggState::I64(AdaptiveState::Partitioned {
-                partitions,
-                hash_buf,
-                rows_seen,
-                radix_decided,
-                preagg_prev_rows,
-                preagg_prev_groups,
-                preagg_next_check_rows,
-                ..
-            }) if *radix_decided && *rows_seen >= *preagg_next_check_rows => {
-                let groups: usize = partitions.iter().map(|t| t.num_groups).sum();
-                let delta_rows = rows_seen.saturating_sub(*preagg_prev_rows);
-                let delta_groups = groups.saturating_sub(*preagg_prev_groups);
-                *preagg_prev_rows = *rows_seen;
-                *preagg_prev_groups = groups;
-                *preagg_next_check_rows = rows_seen.saturating_add(PREAGG_RECHECK_INTERVAL_ROWS);
-                let marginal_u = if delta_rows > 0 {
-                    (delta_groups as f64) / (delta_rows as f64)
-                } else {
-                    0.0
-                };
-                groups >= self.preagg_trigger_groups
-                    && marginal_u >= self.preagg_min_marginal
-                    && contiguous_window_unique_ratio(hash_buf, batch)
-                        .is_some_and(|w| entry_novelty_ok(marginal_u, w))
-            }
-            DriverAggState::Utf8(AdaptiveState::Partitioned {
-                partitions,
-                hash_buf,
-                rows_seen,
-                radix_decided,
-                preagg_prev_rows,
-                preagg_prev_groups,
-                preagg_next_check_rows,
-                ..
-            }) if *radix_decided && *rows_seen >= *preagg_next_check_rows => {
-                let groups: usize = partitions.iter().map(|t| t.num_groups).sum();
-                let delta_rows = rows_seen.saturating_sub(*preagg_prev_rows);
-                let delta_groups = groups.saturating_sub(*preagg_prev_groups);
-                *preagg_prev_rows = *rows_seen;
-                *preagg_prev_groups = groups;
-                *preagg_next_check_rows = rows_seen.saturating_add(PREAGG_RECHECK_INTERVAL_ROWS);
-                let marginal_u = if delta_rows > 0 {
-                    (delta_groups as f64) / (delta_rows as f64)
-                } else {
-                    0.0
-                };
-                groups >= self.preagg_trigger_groups
-                    && marginal_u >= self.preagg_min_marginal
-                    && contiguous_window_unique_ratio(hash_buf, batch)
-                        .is_some_and(|w| entry_novelty_ok(marginal_u, w))
-            }
-            DriverAggState::Row(AdaptiveState::Partitioned {
-                partitions,
-                hash_buf,
-                rows_seen,
-                radix_decided,
-                preagg_prev_rows,
-                preagg_prev_groups,
-                preagg_next_check_rows,
-                ..
-            }) if *radix_decided && *rows_seen >= *preagg_next_check_rows => {
-                let groups: usize = partitions.iter().map(|t| t.num_groups).sum();
-                let delta_rows = rows_seen.saturating_sub(*preagg_prev_rows);
-                let delta_groups = groups.saturating_sub(*preagg_prev_groups);
-                *preagg_prev_rows = *rows_seen;
-                *preagg_prev_groups = groups;
-                *preagg_next_check_rows = rows_seen.saturating_add(PREAGG_RECHECK_INTERVAL_ROWS);
-                let marginal_u = if delta_rows > 0 {
-                    (delta_groups as f64) / (delta_rows as f64)
-                } else {
-                    0.0
-                };
-                groups >= self.preagg_trigger_groups
-                    && marginal_u >= self.preagg_min_marginal
-                    && contiguous_window_unique_ratio(hash_buf, batch)
-                        .is_some_and(|w| entry_novelty_ok(marginal_u, w))
-            }
-            _ => false,
-        };
-        if !should_enter_preagg {
-            self.maybe_expand_partitions(state);
-            return Ok(());
-        }
-        // Under a bounded memory pool, require at least 2x headroom below the per-driver
-        // staging/soft budget before entering PreAggRadix so a wide-aggregate Partitioned
-        // table that already fills half the per-driver soft limit stays deduplicated in
-        // Partitioned instead of spilling un-merged pre-agg chunks before the bail probe.
-        if self.radix_probe_budget < usize::MAX
-            && self.preagg_compact_bytes > 0
-            && state.approx_memory_bytes().saturating_mul(2) >= self.preagg_compact_bytes
-        {
-            self.maybe_expand_partitions(state);
-            return Ok(());
-        }
-
-        let init_cap = self.preagg_init_cap();
-        let placeholder = DriverAggState::Global {
-            accs: ColumnarAccs::new(Arc::clone(&self.agg_specs)),
-            has_rows: false,
-        };
-        let mut stage = match std::mem::replace(state, placeholder) {
-            DriverAggState::I64(AdaptiveState::Partitioned { partitions, .. }) => {
-                let pre_agg = shared::PreAggBuffer::I64(AdaptiveState::new_local_with_cap(
-                    &self.key_types[0],
-                    Arc::clone(&self.agg_specs),
-                    init_cap,
-                ));
-                let mut stage = shared::DriverRadixStage::new_pre_agg(
-                    pre_agg,
-                    &self.key_types,
-                    &self.radix_partial_arg_types,
-                    self.radix_partitions,
-                    self.preagg_compact_bytes,
-                );
-                let flushed = stage.flush_partitioned_tables(partitions)?;
-                self.radix_finalize_stats.record_preagg_flush(flushed);
-                stage
-            }
-            DriverAggState::Utf8(AdaptiveState::Partitioned { partitions, .. }) => {
-                let pre_agg = shared::PreAggBuffer::Utf8(AdaptiveState::new_local_with_cap(
-                    &(),
-                    Arc::clone(&self.agg_specs),
-                    init_cap,
-                ));
-                let mut stage = shared::DriverRadixStage::new_pre_agg(
-                    pre_agg,
-                    &self.key_types,
-                    &self.radix_partial_arg_types,
-                    self.radix_partitions,
-                    self.preagg_compact_bytes,
-                );
-                let flushed = stage.flush_partitioned_tables(partitions)?;
-                self.radix_finalize_stats.record_preagg_flush(flushed);
-                stage
-            }
-            DriverAggState::Row(AdaptiveState::Partitioned { partitions, .. }) => {
-                let pre_agg = shared::PreAggBuffer::Row(AdaptiveState::new_local_with_cap(
-                    &self.key_types,
-                    Arc::clone(&self.agg_specs),
-                    init_cap,
-                ));
-                let mut stage = shared::DriverRadixStage::new_pre_agg(
-                    pre_agg,
-                    &self.key_types,
-                    &self.radix_partial_arg_types,
-                    self.radix_partitions,
-                    self.preagg_compact_bytes,
-                );
-                let flushed = stage.flush_partitioned_tables(partitions)?;
-                self.radix_finalize_stats.record_preagg_flush(flushed);
-                stage
-            }
-            _ => unreachable!(),
-        };
-        // Avoid retaining oversized scratch after flushing the initial Partitioned tables.
-        stage.hash_buf.clear();
-        *state = DriverAggState::Radix(Box::new(stage));
-        Ok(())
+        self.maybe_expand_partitions(state);
     }
 
     pub(super) fn ingest_batch_impl(
@@ -2269,12 +1709,11 @@ impl HashAggExec {
             credit.as_mut().map(|c| &mut c.charge),
         );
         if let Some(credit) = credit {
-            credit.settle(state, retained.as_deref_mut().expect("metered index"))?;
+            credit.settle(state, retained.expect("metered index"))?;
         }
         result?;
-        self.maybe_flush_preagg(state, retained)?;
         if allow_promote {
-            self.maybe_promote_or_radix(state, batch, final_stage)?;
+            self.maybe_promote_or_radix(state, final_stage);
         }
         self.metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
         Ok(Ingest::Applied)
@@ -2413,7 +1852,7 @@ impl HashAggExec {
         }
 
         let num_keys = key_vecs.len();
-        let raw_radix = matches!(state, DriverAggState::Radix(stage) if stage.pre_agg.is_none());
+        let raw_radix = matches!(state, DriverAggState::Radix(_));
         let values_in = if final_stage {
             IngestValues::Final(
                 batch.columns[num_keys..]
@@ -2433,7 +1872,7 @@ impl HashAggExec {
                         DriverAggState::Global { accs, .. } => {
                             super::shifted_sum::has_headroom(accs, active_n)
                         }
-                        DriverAggState::Radix(stage) if stage.pre_agg.is_none() => false,
+                        DriverAggState::Radix(_) => false,
                         _ => true,
                     }),
                     !raw_radix,
@@ -2441,17 +1880,6 @@ impl HashAggExec {
                 rank_args,
             }
         };
-        let mut active_n = active_n;
-        if let ([key], IngestValues::Raw { args, .. }) = (key_vecs, &values_in)
-            && sparse.is_none()
-            && super::runs::fold_majority(state, key, args, &mut active_indices, &mut transient)
-                .is_some()
-        {
-            active_n = active_indices.len();
-            if active_n == 0 {
-                return Ok(());
-            }
-        }
         match state {
             DriverAggState::Global { accs, has_rows } => {
                 *has_rows = true;
@@ -2510,37 +1938,6 @@ impl HashAggExec {
                     &values_in,
                     slot_charge,
                 )?;
-            }
-            DriverAggState::Radix(stage) if stage.pre_agg.is_some() => {
-                let slot_charge = retained
-                    .as_deref_mut()
-                    .or_else(|| self.memory_pool.is_none().then_some(&mut transient));
-                match stage.pre_agg.as_mut().expect("pre_agg present") {
-                    shared::PreAggBuffer::I64(adaptive) => self.ingest_i64(
-                        adaptive,
-                        &key_vecs[0],
-                        active_n,
-                        &active_indices,
-                        batch.num_rows,
-                        &values_in,
-                    )?,
-                    shared::PreAggBuffer::Utf8(adaptive) => self.ingest_utf8(
-                        adaptive,
-                        &key_vecs[0],
-                        active_n,
-                        &active_indices,
-                        batch.num_rows,
-                        &values_in,
-                    )?,
-                    shared::PreAggBuffer::Row(adaptive) => self.ingest_row(
-                        adaptive,
-                        key_vecs,
-                        &active_indices,
-                        batch.num_rows,
-                        &values_in,
-                        slot_charge,
-                    )?,
-                }
             }
             DriverAggState::Radix(_) => {
                 self.ingest_radix(

@@ -145,10 +145,6 @@ fn extract_side_states_i64(
     for st in states {
         match st {
             DriverAggState::Radix(mut stage) => {
-                if stage.pre_agg.is_some() {
-                    stage.flush_pre_agg(64)?;
-                    stage.pre_agg = None;
-                }
                 total_p1_rows = total_p1_rows.saturating_add(stage.local_rows_seen);
                 if let Some(SavedLocal::I64(ts)) = stage.saved_local.take() {
                     for t in ts {
@@ -209,10 +205,6 @@ fn extract_side_states_utf8(
     for st in states {
         match st {
             DriverAggState::Radix(mut stage) => {
-                if stage.pre_agg.is_some() {
-                    stage.flush_pre_agg(64)?;
-                    stage.pre_agg = None;
-                }
                 total_p1_rows = total_p1_rows.saturating_add(stage.local_rows_seen);
                 if let Some(SavedLocal::Utf8(ts)) = stage.saved_local.take() {
                     for t in ts {
@@ -273,10 +265,6 @@ fn extract_side_states_row(
     for st in states {
         match st {
             DriverAggState::Radix(mut stage) => {
-                if stage.pre_agg.is_some() {
-                    stage.flush_pre_agg(64)?;
-                    stage.pre_agg = None;
-                }
                 total_p1_rows = total_p1_rows.saturating_add(stage.local_rows_seen);
                 if let Some(SavedLocal::Row(ts)) = stage.saved_local.take() {
                     for t in ts {

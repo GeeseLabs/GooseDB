@@ -374,29 +374,9 @@ impl PartitionPiece {
     }
 }
 
-/// Initial per-driver staging byte threshold before checking whether a `PreAggRadix`
-/// driver's staged partial rows contain substantial cross-flush duplicates (e.g. a
-/// medium-cardinality stream with wide aggregate states that overflows the 4,096-group
-/// L2 pre-agg buffer repeatedly). High-cardinality streams skip after probing one sample
-/// partition (`1/num_partitions`) and double the threshold exponentially; repeating
-/// bounded-cardinality streams bail back once to `AdaptiveState::Partitioned` so staging
-/// memory stays bounded at `O(G_driver)` instead of growing linearly with input rows.
-pub(in super::super) const DEFAULT_PREAGG_COMPACT_INIT_BYTES: usize = 8 * 1024 * 1024;
-/// Bail back to `AdaptiveState::Partitioned` once measured `staged_bytes` exceeds
-/// `1.25×` the estimated `Partitioned` memory for the sampled distinct groups.
-const PREAGG_BAIL_MAX_MEM_RATIO_PCT: usize = 125;
-/// Maximum per-driver staging growth between consecutive duplication probes once past the
-/// initial threshold, preventing large exponential jumps (e.g., 18 -> 27 MiB/driver = +144 MiB
-/// across 16 drivers) on medium-cardinality streams while keeping probe CPU negligible (~15 µs).
-const PREAGG_COMPACT_MAX_STEP_BYTES: usize = 4 * 1024 * 1024;
-const PREAGG_COMPACT_MIN_SAMPLE_ROWS: usize = 64;
-pub(super) const PREAGG_COMPACT_SEAL_ROWS: usize = 4096;
-const PREAGG_SAMPLE_PARTITIONS: usize = 2;
-
 pub(crate) struct DriverRadixStage {
     pub(in super::super) saved_local: Option<SavedLocal>,
     pub(super) saved_local_bytes: usize,
-    pub(in super::super) pre_agg: Option<PreAggBuffer>,
     pub(in super::super) local_rows_seen: usize,
     pub(super) num_partitions: usize,
     pub(super) store_hashes: bool,
@@ -404,8 +384,6 @@ pub(crate) struct DriverRadixStage {
     pub(super) final_stage: bool,
     pub(super) staged_rows: usize,
     pub(super) next_sample: usize,
-    pub(super) next_compact_bytes: usize,
-    pub(super) compact_min_bytes: usize,
     pub(super) key_slabs: Vec<Option<DriverUtf8Slabs>>,
     pub(super) arg_slabs: Vec<Option<DriverUtf8Slabs>>,
     pub(super) parts: Vec<StagePart>,
@@ -424,18 +402,6 @@ impl DriverRadixStage {
         self.saved_local
             .as_ref()
             .map_or(0, |saved| on_saved!(saved, ts => ts.len()))
-    }
-
-    pub(in super::super) fn saved_integer_table(&mut self, hash: u64) -> Option<&mut I64AggTable> {
-        match &mut self.saved_local {
-            Some(SavedLocal::I64(tables))
-                if !tables.is_empty() && tables.len().is_power_of_two() =>
-            {
-                let p = (hash >> 48) as usize & (tables.len() - 1);
-                Some(&mut tables[p])
-            }
-            _ => None,
-        }
     }
 
     pub(in super::super) fn new(
@@ -470,7 +436,6 @@ impl DriverRadixStage {
         Self {
             saved_local: Some(saved_local),
             saved_local_bytes,
-            pre_agg: None,
             local_rows_seen,
             num_partitions,
             store_hashes,
@@ -478,8 +443,6 @@ impl DriverRadixStage {
             final_stage,
             staged_rows: 0,
             next_sample: 4096,
-            next_compact_bytes: usize::MAX,
-            compact_min_bytes: usize::MAX,
             key_slabs,
             arg_slabs,
             parts,
@@ -491,585 +454,6 @@ impl DriverRadixStage {
             packed_scratch: None,
             part_rows: vec![Vec::new(); num_partitions],
         }
-    }
-
-    /// Creates a radix stage fronted by an L2-bounded pre-aggregation table that flushes
-    /// partial states (`final_stage = true`) into 256-way lock-free radix partitions.
-    pub(in super::super) fn new_pre_agg(
-        pre_agg: PreAggBuffer,
-        key_types: &[DataType],
-        partial_arg_types: &[Option<DataType>],
-        num_partitions: usize,
-        compact_init_bytes: usize,
-    ) -> Self {
-        let num_partitions = num_partitions.max(2).next_power_of_two();
-        let store_hashes = radix_stage_needs_hashes(key_types);
-        let single_null_route = !matches!(pre_agg, PreAggBuffer::Row(_));
-        let key_slabs = key_types
-            .iter()
-            .map(|dt| {
-                matches!(dt, DataType::Utf8 | DataType::Binary).then(DriverUtf8Slabs::default)
-            })
-            .collect();
-        let arg_slabs = partial_arg_types
-            .iter()
-            .map(|opt| {
-                opt.as_ref()
-                    .is_some_and(|dt| matches!(dt, DataType::Utf8 | DataType::Binary))
-                    .then(DriverUtf8Slabs::default)
-            })
-            .collect();
-        let parts = (0..num_partitions)
-            .map(|_| StagePart::new(key_types, partial_arg_types))
-            .collect();
-        Self {
-            saved_local: None,
-            saved_local_bytes: 0,
-            pre_agg: Some(pre_agg),
-            local_rows_seen: 0,
-            num_partitions,
-            store_hashes,
-            single_null_route,
-            final_stage: true,
-            staged_rows: 0,
-            next_sample: usize::MAX,
-            next_compact_bytes: if compact_init_bytes == 0 {
-                usize::MAX
-            } else {
-                compact_init_bytes
-            },
-            compact_min_bytes: compact_init_bytes,
-            key_slabs,
-            arg_slabs,
-            parts,
-            sealed: Vec::new(),
-            sealed_bytes: 0,
-            key_types: key_types.to_vec(),
-            arg_types: partial_arg_types.to_vec(),
-            hash_buf: Vec::new(),
-            packed_scratch: None,
-            part_rows: vec![Vec::new(); num_partitions],
-        }
-    }
-
-    pub(in super::super) fn flush_pre_agg(
-        &mut self,
-        init_cap: usize,
-    ) -> exn::Result<usize, ExecError> {
-        let Some(mut pre_agg) = self.pre_agg.take() else {
-            return Ok(0);
-        };
-        let res = pre_agg.flush_into_stage(self, init_cap);
-        self.pre_agg = Some(pre_agg);
-        res
-    }
-
-    pub(in super::super) fn flush_partitioned_tables<K: GroupKeyStore>(
-        &mut self,
-        tables: Vec<AggHashTable<K>>,
-    ) -> exn::Result<usize, ExecError> {
-        let mut flushed = 0usize;
-        for table in tables {
-            flushed = flushed.saturating_add(flush_table_into_stage(table, self)?);
-        }
-        Ok(flushed)
-    }
-
-    /// Probes up to two largest sample partitions once staged bytes cross `next_compact_bytes`.
-    /// Estimates the driver's distinct group count from the compacted sample and compares
-    /// measured `staged_bytes` against estimated `Partitioned` memory
-    /// (`est_unique_groups * part_alloc_entry_bytes`):
-    /// - If `staged_bytes <= est_part_bytes * 1.25` (and not saving memory under a tight bounded
-    ///   pool), keeps the compacted sample partitions, backs off the threshold by `1.5×`, and
-    ///   returns `Ok(None)` (~20 µs overhead).
-    /// - Otherwise, returns the prepared bailout bundle so the caller folds this driver once back
-    ///   into `AdaptiveState::Partitioned`, capping memory at `O(G_driver)`.
-    pub(in super::super) fn check_pre_agg_duplication(
-        &mut self,
-        specs: &Arc<Vec<AggSpec>>,
-        part_alloc_entry_bytes: usize,
-        pool: Option<&MemoryPool>,
-    ) -> exn::Result<Option<PreAggBailSample>, ExecError> {
-        if self.pre_agg.is_none() || self.next_compact_bytes == usize::MAX {
-            return Ok(None);
-        }
-        let staged_bytes = self.staged_part_bytes();
-        if staged_bytes < self.next_compact_bytes {
-            return Ok(None);
-        }
-
-        let mut part_counts = vec![0usize; self.num_partitions];
-        for (p, part) in self.parts.iter().enumerate() {
-            part_counts[p] = part.num_rows;
-        }
-        for (p, part) in &self.sealed {
-            part_counts[*p] = part_counts[*p].saturating_add(part.num_rows);
-        }
-        let mut ranked: Vec<(usize, usize)> = part_counts
-            .into_iter()
-            .enumerate()
-            .filter(|&(_, count)| count > 0)
-            .collect();
-        ranked.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
-        ranked.truncate(PREAGG_SAMPLE_PARTITIONS);
-        let sample_in_rows: usize = ranked.iter().map(|&(_, c)| c).sum();
-        if sample_in_rows < PREAGG_COMPACT_MIN_SAMPLE_ROWS {
-            let step = (staged_bytes / 2).min(PREAGG_COMPACT_MAX_STEP_BYTES);
-            self.next_compact_bytes = staged_bytes
-                .saturating_add(step)
-                .max(self.compact_min_bytes);
-            return Ok(None);
-        }
-        let sample_parts: Vec<usize> = ranked.iter().map(|&(p, _)| p).collect();
-
-        let old_key_bufs: Arc<Vec<Option<Arc<Vec<StringBuffer>>>>> = Arc::new(
-            self.key_slabs
-                .iter()
-                .map(|s| s.as_ref().map(|sl| Arc::new(sl.buffers.clone())))
-                .collect(),
-        );
-        let old_arg_bufs: Arc<Vec<Option<Arc<Vec<StringBuffer>>>>> = Arc::new(
-            self.arg_slabs
-                .iter()
-                .map(|s| s.as_ref().map(|sl| Arc::new(sl.buffers.clone())))
-                .collect(),
-        );
-        let headroom = StringArena::headroom(pool);
-        let kind = match self.pre_agg.as_ref().expect("pre_agg present") {
-            PreAggBuffer::I64(_) => CompactKeyKind::I64(self.key_types[0].clone()),
-            PreAggBuffer::Utf8(_) => CompactKeyKind::Utf8,
-            PreAggBuffer::Row(_) => CompactKeyKind::Row(
-                self.key_types.clone(),
-                packed::Layout::static_fixed(&self.key_types),
-            ),
-        };
-
-        let mut sample_pieces: Vec<Vec<StagePart>> =
-            (0..sample_parts.len()).map(|_| Vec::new()).collect();
-        let mut remaining_sealed = Vec::with_capacity(self.sealed.len());
-        let mut remaining_sealed_bytes = 0usize;
-        for (p, part) in std::mem::take(&mut self.sealed) {
-            if let Some(idx) = sample_parts.iter().position(|&sp| sp == p) {
-                if part.num_rows > 0 {
-                    sample_pieces[idx].push(part);
-                }
-            } else {
-                remaining_sealed_bytes += part.allocated_bytes();
-                remaining_sealed.push((p, part));
-            }
-        }
-        for (idx, &sp) in sample_parts.iter().enumerate() {
-            let active = std::mem::replace(
-                &mut self.parts[sp],
-                StagePart::new(&self.key_types, &self.arg_types),
-            );
-            if active.num_rows > 0 {
-                sample_pieces[idx].push(active);
-            }
-        }
-        self.sealed = remaining_sealed;
-        self.sealed_bytes = remaining_sealed_bytes;
-
-        let mut gids = Vec::new();
-        let mut sampled = Vec::with_capacity(sample_parts.len());
-        let mut sample_out_rows = 0usize;
-        for (sp, pieces) in sample_parts.into_iter().zip(sample_pieces) {
-            let tbl = compact_pieces_into_table(
-                &kind,
-                specs,
-                pieces,
-                &old_key_bufs,
-                &old_arg_bufs,
-                headroom,
-                &mut gids,
-            )?;
-            sample_out_rows = sample_out_rows.saturating_add(tbl.num_groups());
-            sampled.push((sp, tbl));
-        }
-        let est_unique_groups = ((self.staged_rows as u128).saturating_mul(sample_out_rows as u128)
-            / (sample_in_rows.max(1) as u128)) as usize;
-        let est_part_bytes = est_unique_groups.saturating_mul(part_alloc_entry_bytes);
-        // Only bail out into an in-memory partitioned fold when the pool can accommodate
-        // destination table growth while staged pieces remain retained; tighter bounded pools
-        // stay in `Radix` so the normal charge/spill path can flush cleanly without losing state.
-        let fold_headroom_needed = est_part_bytes.saturating_add(staged_bytes / 4);
-        let can_fold_in_pool =
-            pool.is_none_or(|p| !p.is_bounded() || p.available_bytes() >= fold_headroom_needed);
-        let tight_pool_saves_memory = pool.is_some_and(|p| {
-            p.is_bounded()
-                && p.available_bytes() < staged_bytes.saturating_mul(2)
-                && staged_bytes > est_part_bytes
-        });
-        let should_bail = can_fold_in_pool
-            && (staged_bytes.saturating_mul(100)
-                > est_part_bytes.saturating_mul(PREAGG_BAIL_MAX_MEM_RATIO_PCT)
-                || tight_pool_saves_memory);
-
-        if !should_bail {
-            for (sp, tbl) in sampled {
-                let (active, extra_sealed) = emit_compacted_table_into_parts(
-                    tbl,
-                    &self.key_types,
-                    &self.arg_types,
-                    self.store_hashes,
-                    &mut self.key_slabs,
-                    &mut self.arg_slabs,
-                )?;
-                self.parts[sp] = active;
-                for part in extra_sealed {
-                    self.sealed_bytes += part.allocated_bytes();
-                    self.sealed.push((sp, part));
-                }
-            }
-            self.staged_rows = self
-                .staged_rows
-                .saturating_sub(sample_in_rows.saturating_sub(sample_out_rows));
-            let step = (staged_bytes / 2).min(PREAGG_COMPACT_MAX_STEP_BYTES);
-            self.next_compact_bytes = staged_bytes
-                .saturating_add(step)
-                .max(self.compact_min_bytes);
-            return Ok(None);
-        }
-
-        Ok(Some(PreAggBailSample {
-            est_unique_groups,
-            sampled,
-            old_key_bufs,
-            old_arg_bufs,
-            headroom,
-        }))
-    }
-
-    /// Consumes a `PreAggRadix` stage and folds its `pre_agg`, sampled tables, and all
-    /// staged partitions once into an `AdaptiveState::Partitioned` state with
-    /// `preagg_next_check_rows = usize::MAX` (never re-entering `PreAggRadix`).
-    ///
-    /// When `self.num_partitions >= target_partitions` (`direct_map`), folds destination
-    /// partition by destination partition (`d in 0..target_partitions`), dropping each
-    /// consumed `StagePart` immediately so live memory transitions monotonically without
-    /// double-buffering staged and partitioned tables simultaneously.
-    ///
-    /// Slot growth in the destination tables is admitted against `merge`, which the
-    /// caller attaches to the query pool and reconciles with the driver charge.
-    pub(in super::super) fn into_partitioned_state(
-        mut self,
-        target_partitions: usize,
-        sample: PreAggBailSample,
-        specs: &Arc<Vec<AggSpec>>,
-        merge: &mut MemoryReservation,
-    ) -> exn::Result<DriverAggState, ExecError> {
-        let target_partitions = target_partitions.max(1).next_power_of_two();
-        let direct_map = self.num_partitions >= target_partitions;
-        let dst_mask = target_partitions - 1;
-        // Release radix scratch buffers before allocating destination partition tables.
-        self.hash_buf = Vec::new();
-        self.part_rows = Vec::new();
-        self.packed_scratch = None;
-        self.key_slabs = Vec::new();
-        self.arg_slabs = Vec::new();
-
-        let mut sealed_by_part: Vec<Vec<StagePart>> =
-            (0..self.num_partitions).map(|_| Vec::new()).collect();
-        for (p, part) in std::mem::take(&mut self.sealed) {
-            if part.num_rows > 0 {
-                sealed_by_part[p].push(part);
-            }
-        }
-        let mut parts: Vec<Option<StagePart>> = std::mem::take(&mut self.parts)
-            .into_iter()
-            .map(Some)
-            .collect();
-        let pre_agg = self.pre_agg.take().expect("pre_agg present");
-        let PreAggBailSample {
-            est_unique_groups: _,
-            sampled,
-            old_key_bufs,
-            old_arg_bufs,
-            headroom,
-        } = sample;
-        let mut sampled_by_part: Vec<Option<CompactedTable>> =
-            (0..self.num_partitions).map(|_| None).collect();
-        for (sp, s_tbl) in sampled {
-            sampled_by_part[sp] = Some(s_tbl);
-        }
-        let mut gids = Vec::new();
-
-        match pre_agg {
-            PreAggBuffer::I64(AdaptiveState::Local { table, .. }) => {
-                let mut partitions = table.split_into_partitions(target_partitions);
-                if direct_map {
-                    for (d, dst) in partitions.iter_mut().enumerate() {
-                        for p in (d..self.num_partitions).step_by(target_partitions) {
-                            if let Some(CompactedTable::I64(mut s_tbl)) = sampled_by_part[p].take()
-                            {
-                                dst.merge_from(&mut s_tbl, merge)?;
-                                continue;
-                            }
-                            let mut pieces = std::mem::take(&mut sealed_by_part[p]);
-                            if let Some(active) = parts[p].take().filter(|a| a.num_rows > 0) {
-                                pieces.push(active);
-                            }
-                            if !pieces.is_empty() {
-                                let before = dst.approx_memory_bytes();
-                                probe_i64_pieces_into(dst, pieces, &old_arg_bufs, &mut gids)?;
-                                let delta = dst.approx_memory_bytes().saturating_sub(before);
-                                if delta > 0 {
-                                    merge.try_grow(delta)?;
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    let dt = self.key_types[0].clone();
-                    for p in 0..self.num_partitions {
-                        if let Some(CompactedTable::I64(s_tbl)) = sampled_by_part[p].take() {
-                            merge_table_into_partitions(
-                                &mut partitions,
-                                s_tbl,
-                                p,
-                                false,
-                                dst_mask,
-                                merge,
-                            )?;
-                            continue;
-                        }
-                        let mut pieces = std::mem::take(&mut sealed_by_part[p]);
-                        if let Some(active) = parts[p].take().filter(|a| a.num_rows > 0) {
-                            pieces.push(active);
-                        }
-                        if pieces.is_empty() {
-                            continue;
-                        }
-                        let mut tmp = AggHashTable::with_config(&dt, Arc::clone(specs), 16);
-                        probe_i64_pieces_into(&mut tmp, pieces, &old_arg_bufs, &mut gids)?;
-                        let tmp_bytes = tmp.approx_memory_bytes();
-                        if tmp_bytes > 0 {
-                            merge.try_grow(tmp_bytes)?;
-                        }
-                        merge_table_into_partitions(
-                            &mut partitions,
-                            tmp,
-                            p,
-                            false,
-                            dst_mask,
-                            merge,
-                        )?;
-                        merge.shrink(tmp_bytes);
-                    }
-                }
-                Ok(DriverAggState::I64(AdaptiveState::Partitioned {
-                    partitions,
-                    hash_buf: Vec::new(),
-                    part_rows: vec![Vec::new(); target_partitions],
-                    part_gids: vec![Vec::new(); target_partitions],
-                    rows_seen: 0,
-                    radix_decided: true,
-                    preagg_prev_rows: 0,
-                    preagg_prev_groups: 0,
-                    preagg_next_check_rows: usize::MAX,
-                }))
-            }
-            PreAggBuffer::Utf8(AdaptiveState::Local { table, .. }) => {
-                let mut partitions = table.split_into_partitions(target_partitions);
-                if direct_map {
-                    for (d, dst) in partitions.iter_mut().enumerate() {
-                        for p in (d..self.num_partitions).step_by(target_partitions) {
-                            if let Some(CompactedTable::Utf8(mut s_tbl)) = sampled_by_part[p].take()
-                            {
-                                dst.merge_from(&mut s_tbl, merge)?;
-                                continue;
-                            }
-                            let mut pieces = std::mem::take(&mut sealed_by_part[p]);
-                            if let Some(active) = parts[p].take().filter(|a| a.num_rows > 0) {
-                                pieces.push(active);
-                            }
-                            if !pieces.is_empty() {
-                                let before = dst.approx_memory_bytes();
-                                probe_utf8_pieces_into(
-                                    dst,
-                                    pieces,
-                                    &old_key_bufs,
-                                    &old_arg_bufs,
-                                    headroom,
-                                    &mut gids,
-                                )?;
-                                let delta = dst.approx_memory_bytes().saturating_sub(before);
-                                if delta > 0 {
-                                    merge.try_grow(delta)?;
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    for p in 0..self.num_partitions {
-                        if let Some(CompactedTable::Utf8(s_tbl)) = sampled_by_part[p].take() {
-                            merge_table_into_partitions(
-                                &mut partitions,
-                                s_tbl,
-                                p,
-                                false,
-                                dst_mask,
-                                merge,
-                            )?;
-                            continue;
-                        }
-                        let mut pieces = std::mem::take(&mut sealed_by_part[p]);
-                        if let Some(active) = parts[p].take().filter(|a| a.num_rows > 0) {
-                            pieces.push(active);
-                        }
-                        if pieces.is_empty() {
-                            continue;
-                        }
-                        let mut tmp = AggHashTable::with_config(&(), Arc::clone(specs), 16);
-                        probe_utf8_pieces_into(
-                            &mut tmp,
-                            pieces,
-                            &old_key_bufs,
-                            &old_arg_bufs,
-                            headroom,
-                            &mut gids,
-                        )?;
-                        let tmp_bytes = tmp.approx_memory_bytes();
-                        if tmp_bytes > 0 {
-                            merge.try_grow(tmp_bytes)?;
-                        }
-                        merge_table_into_partitions(
-                            &mut partitions,
-                            tmp,
-                            p,
-                            false,
-                            dst_mask,
-                            merge,
-                        )?;
-                        merge.shrink(tmp_bytes);
-                    }
-                }
-                Ok(DriverAggState::Utf8(AdaptiveState::Partitioned {
-                    partitions,
-                    hash_buf: Vec::new(),
-                    part_rows: vec![Vec::new(); target_partitions],
-                    part_gids: vec![Vec::new(); target_partitions],
-                    rows_seen: 0,
-                    radix_decided: true,
-                    preagg_prev_rows: 0,
-                    preagg_prev_groups: 0,
-                    preagg_next_check_rows: usize::MAX,
-                }))
-            }
-            PreAggBuffer::Row(AdaptiveState::Local { table, .. }) => {
-                let mut partitions = table.split_into_partitions(target_partitions);
-                let static_layout = packed::Layout::static_fixed(&self.key_types);
-                if direct_map {
-                    for (d, dst) in partitions.iter_mut().enumerate() {
-                        for p in (d..self.num_partitions).step_by(target_partitions) {
-                            if let Some(CompactedTable::Row(mut s_tbl)) = sampled_by_part[p].take()
-                            {
-                                dst.merge_from(&mut s_tbl, merge)?;
-                                continue;
-                            }
-                            let mut pieces = std::mem::take(&mut sealed_by_part[p]);
-                            if let Some(active) = parts[p].take().filter(|a| a.num_rows > 0) {
-                                pieces.push(active);
-                            }
-                            if pieces.is_empty() {
-                                continue;
-                            }
-                            if dst.num_groups == 0
-                                && dst.keys.packed.is_none()
-                                && let Some(layout) = static_layout.as_ref()
-                            {
-                                dst.keys.packed =
-                                    Some(packed::Packed::empty_static(layout.clone()));
-                            }
-                            let before = dst.approx_memory_bytes();
-                            probe_row_pieces_into(
-                                dst,
-                                pieces,
-                                static_layout.as_ref(),
-                                &old_key_bufs,
-                                &old_arg_bufs,
-                                headroom,
-                                &mut gids,
-                            )?;
-                            dst.keys.batch_scratch = None;
-                            let delta = dst.approx_memory_bytes().saturating_sub(before);
-                            if delta > 0 {
-                                merge.try_grow(delta)?;
-                            }
-                        }
-                    }
-                } else {
-                    for p in 0..self.num_partitions {
-                        if let Some(CompactedTable::Row(s_tbl)) = sampled_by_part[p].take() {
-                            merge_table_into_partitions(
-                                &mut partitions,
-                                s_tbl,
-                                p,
-                                false,
-                                dst_mask,
-                                merge,
-                            )?;
-                            continue;
-                        }
-                        let mut pieces = std::mem::take(&mut sealed_by_part[p]);
-                        if let Some(active) = parts[p].take().filter(|a| a.num_rows > 0) {
-                            pieces.push(active);
-                        }
-                        if pieces.is_empty() {
-                            continue;
-                        }
-                        let mut tmp: GenericAggTable =
-                            AggHashTable::with_config(&self.key_types, Arc::clone(specs), 16);
-                        if let Some(layout) = static_layout.as_ref() {
-                            tmp.keys.packed = Some(packed::Packed::empty_static(layout.clone()));
-                        }
-                        probe_row_pieces_into(
-                            &mut tmp,
-                            pieces,
-                            static_layout.as_ref(),
-                            &old_key_bufs,
-                            &old_arg_bufs,
-                            headroom,
-                            &mut gids,
-                        )?;
-                        let tmp_bytes = tmp.approx_memory_bytes();
-                        if tmp_bytes > 0 {
-                            merge.try_grow(tmp_bytes)?;
-                        }
-                        merge_table_into_partitions(
-                            &mut partitions,
-                            tmp,
-                            p,
-                            false,
-                            dst_mask,
-                            merge,
-                        )?;
-                        merge.shrink(tmp_bytes);
-                    }
-                }
-                Ok(DriverAggState::Row(AdaptiveState::Partitioned {
-                    partitions,
-                    hash_buf: Vec::new(),
-                    part_rows: vec![Vec::new(); target_partitions],
-                    part_gids: vec![Vec::new(); target_partitions],
-                    rows_seen: 0,
-                    radix_decided: true,
-                    preagg_prev_rows: 0,
-                    preagg_prev_groups: 0,
-                    preagg_next_check_rows: usize::MAX,
-                }))
-            }
-            _ => unreachable!("PreAggBuffer always stays Local"),
-        }
-    }
-
-    pub(super) fn staged_part_bytes(&self) -> usize {
-        self.sealed_bytes
-            + self
-                .parts
-                .iter()
-                .map(StagePart::allocated_bytes)
-                .fold(0usize, usize::saturating_add)
     }
 
     pub(in super::super) fn into_pieces(self) -> impl Iterator<Item = (usize, PartitionPiece)> {
@@ -1107,9 +491,6 @@ impl DriverRadixStage {
         batch_size: usize,
         mut emit: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
     ) -> exn::Result<(), ExecError> {
-        if let Some(pre_agg) = self.pre_agg.take() {
-            pre_agg.spill_partials(schema, batch_size, &mut emit)?;
-        }
         if let Some(saved) = self.saved_local.take() {
             on_saved!(saved, ts => {
                 for t in ts {
@@ -1135,20 +516,10 @@ impl DriverRadixStage {
             .saved_local
             .as_ref()
             .map_or(0, |s| s.approx_memory_bytes_dedup(slabs));
-        let pre_agg_raw = self
-            .pre_agg
-            .as_ref()
-            .map_or(0, PreAggBuffer::approx_memory_bytes);
-        let pre_agg = self
-            .pre_agg
-            .as_ref()
-            .map_or(0, |p| p.approx_memory_bytes_dedup(slabs));
         let mut bytes = self
             .approx_memory_bytes()
             .saturating_sub(self.saved_local_bytes)
-            .saturating_sub(pre_agg_raw)
-            .saturating_add(saved)
-            .saturating_add(pre_agg);
+            .saturating_add(saved);
         for col in self.key_slabs.iter().chain(&self.arg_slabs).flatten() {
             for buf in &col.buffers {
                 buf.visit_allocation(&mut |id, size| {
@@ -1163,10 +534,6 @@ impl DriverRadixStage {
 
     pub(in super::super) fn approx_memory_bytes(&self) -> usize {
         let mut bytes = self.saved_local_bytes
-            + self
-                .pre_agg
-                .as_ref()
-                .map_or(0, PreAggBuffer::approx_memory_bytes)
             + self.hash_buf.capacity() * size_of::<u64>()
             + self
                 .packed_scratch
@@ -1195,7 +562,6 @@ impl DriverRadixStage {
                 .saved_local
                 .as_ref()
                 .is_some_and(SavedLocal::has_groups)
-            || self.pre_agg.as_ref().is_some_and(PreAggBuffer::has_groups)
     }
 
     /// Input no longer needs scatter scratch. Carry each staged buffer's private
@@ -1204,10 +570,6 @@ impl DriverRadixStage {
         &mut self,
         driver: &mut MemoryReservation,
     ) -> exn::Result<(), ExecError> {
-        if self.pre_agg.is_some() {
-            self.flush_pre_agg(64)?;
-            self.pre_agg = None;
-        }
         self.hash_buf = Vec::new();
         self.packed_scratch = None;
         for rows in &mut self.part_rows {
