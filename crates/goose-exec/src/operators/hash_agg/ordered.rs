@@ -74,6 +74,62 @@ fn compare_canonical_tie(a: &ScalarValue, b: &ScalarValue) -> Ordering {
 }
 
 #[inline]
+fn add_f64_count(map: &mut TableMap<u64, (f64, u64)>, value: f64, count: u64) {
+    let bits = canonical_f64_bits(value);
+    map.entry(bits)
+        .and_modify(|(rep, c)| {
+            if value.total_cmp(rep).is_lt() {
+                *rep = value;
+            }
+            *c += count;
+        })
+        .or_insert((value, count));
+}
+
+#[inline]
+fn add_str_count(map: &mut TableMap<String, u64>, str_bytes: &mut usize, value: &str, count: u64) {
+    if let Some(c) = map.get_mut(value) {
+        *c += count;
+    } else {
+        let owned = value.to_owned();
+        *str_bytes = str_bytes.saturating_add(owned.capacity());
+        map.insert(owned, count);
+    }
+}
+
+fn pick_mode<T: Copy>(
+    iter: impl Iterator<Item = (T, u64)>,
+    better_tie: impl Fn(T, T) -> bool,
+) -> Option<T> {
+    let mut best: Option<(T, u64)> = None;
+    for (v, c) in iter {
+        if best.is_none_or(|(bv, bc)| c > bc || (c == bc && better_tie(v, bv))) {
+            best = Some((v, c));
+        }
+    }
+    best.map(|(v, _)| v)
+}
+
+fn pick_quantile<T: Copy>(
+    values: &[T],
+    quantile: f64,
+    cmp: impl Fn(&T, &T) -> Ordering,
+) -> Option<T> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut copy = values.to_vec();
+    let idx = discrete_index(copy.len(), quantile);
+    let (_, picked, _) = copy.select_nth_unstable_by(idx, cmp);
+    Some(*picked)
+}
+
+#[inline]
+fn map_alloc<K, V>(map: &TableMap<K, V>) -> usize {
+    map.capacity().saturating_mul(size_of::<(K, V)>() + 1)
+}
+
+#[inline]
 fn compare_ordered_scalar(a: &ScalarValue, b: &ScalarValue, sort: &SortExpr) -> Ordering {
     compare_scalars_with_sort(a, b, sort).then_with(|| compare_canonical_tie(a, b))
 }
@@ -123,19 +179,11 @@ impl ModeState {
 
     pub(super) fn allocated(&self) -> usize {
         match &self.counts {
-            ModeCounts::Int64(m) => m.capacity().saturating_mul(size_of::<(i64, u64)>() + 1),
-            ModeCounts::Int32(m) => m.capacity().saturating_mul(size_of::<(i32, u64)>() + 1),
-            ModeCounts::Float64(m) => m
-                .capacity()
-                .saturating_mul(size_of::<(u64, (f64, u64))>() + 1),
-            ModeCounts::Utf8 { map, str_bytes } => map
-                .capacity()
-                .saturating_mul(size_of::<(String, u64)>() + 1)
-                .saturating_add(*str_bytes),
-            ModeCounts::Generic { map, heap_bytes } => map
-                .capacity()
-                .saturating_mul(size_of::<(ScalarValue, (ScalarValue, u64))>() + 1)
-                .saturating_add(*heap_bytes),
+            ModeCounts::Int64(m) => map_alloc(m),
+            ModeCounts::Int32(m) => map_alloc(m),
+            ModeCounts::Float64(m) => map_alloc(m),
+            ModeCounts::Utf8 { map, str_bytes } => map_alloc(map).saturating_add(*str_bytes),
+            ModeCounts::Generic { map, heap_bytes } => map_alloc(map).saturating_add(*heap_bytes),
         }
     }
 
@@ -160,15 +208,7 @@ impl ModeState {
     #[inline]
     pub(super) fn add_f64(&mut self, value: f64, count: u64) {
         if let ModeCounts::Float64(map) = &mut self.counts {
-            let bits = canonical_f64_bits(value);
-            map.entry(bits)
-                .and_modify(|(rep, c)| {
-                    if value.total_cmp(rep).is_lt() {
-                        *rep = value;
-                    }
-                    *c += count;
-                })
-                .or_insert((value, count));
+            add_f64_count(map, value, count);
         } else {
             self.add_scalar_count(ScalarValue::Float64(value), count);
         }
@@ -177,13 +217,7 @@ impl ModeState {
     #[inline]
     pub(super) fn add_str(&mut self, value: &str, count: u64) {
         if let ModeCounts::Utf8 { map, str_bytes } = &mut self.counts {
-            if let Some(c) = map.get_mut(value) {
-                *c += count;
-            } else {
-                let owned = value.to_owned();
-                *str_bytes = str_bytes.saturating_add(owned.capacity());
-                map.insert(owned, count);
-            }
+            add_str_count(map, str_bytes, value, count);
         } else {
             self.add_scalar_count(ScalarValue::Utf8(value.to_owned()), count);
         }
@@ -208,15 +242,7 @@ impl ModeState {
                 *map.entry(v).or_insert(0) += count;
             }
             (ModeCounts::Float64(map), ScalarValue::Float64(v)) => {
-                let bits = canonical_f64_bits(v);
-                map.entry(bits)
-                    .and_modify(|(rep, c)| {
-                        if v.total_cmp(rep).is_lt() {
-                            *rep = v;
-                        }
-                        *c += count;
-                    })
-                    .or_insert((v, count));
+                add_f64_count(map, v, count);
             }
             (ModeCounts::Utf8 { map, str_bytes }, ScalarValue::Utf8(s)) => {
                 if let Some(c) = map.get_mut(s.as_str()) {
@@ -257,6 +283,22 @@ impl ModeState {
         }
     }
 
+    fn for_each_scalar_count(&self, mut f: impl FnMut(ScalarValue, u64)) {
+        match &self.counts {
+            ModeCounts::Int64(src) => src.iter().for_each(|(&k, &c)| f(ScalarValue::Int64(k), c)),
+            ModeCounts::Int32(src) => src.iter().for_each(|(&k, &c)| f(ScalarValue::Int32(k), c)),
+            ModeCounts::Float64(src) => src
+                .values()
+                .for_each(|&(rep, c)| f(ScalarValue::Float64(rep), c)),
+            ModeCounts::Utf8 { map, .. } => map
+                .iter()
+                .for_each(|(k, &c)| f(ScalarValue::Utf8(k.clone()), c)),
+            ModeCounts::Generic { map, .. } => {
+                map.values().for_each(|(rep, c)| f(rep.clone(), *c));
+            }
+        }
+    }
+
     pub(super) fn merge(&mut self, other: &Self) {
         match (&mut self.counts, &other.counts) {
             (ModeCounts::Int64(dst), ModeCounts::Int64(src)) => {
@@ -270,15 +312,8 @@ impl ModeState {
                 }
             }
             (ModeCounts::Float64(dst), ModeCounts::Float64(src)) => {
-                for (&bits, &(rep, c)) in src {
-                    dst.entry(bits)
-                        .and_modify(|(drep, dc)| {
-                            if rep.total_cmp(drep).is_lt() {
-                                *drep = rep;
-                            }
-                            *dc += c;
-                        })
-                        .or_insert((rep, c));
+                for &(rep, c) in src.values() {
+                    add_f64_count(dst, rep, c);
                 }
             }
             (
@@ -289,79 +324,19 @@ impl ModeState {
                 ModeCounts::Utf8 { map: src, .. },
             ) => {
                 for (k, &c) in src {
-                    if let Some(dc) = dst.get_mut(k.as_str()) {
-                        *dc += c;
-                    } else {
-                        let owned = k.clone();
-                        *str_bytes = str_bytes.saturating_add(owned.capacity());
-                        dst.insert(owned, c);
-                    }
+                    add_str_count(dst, str_bytes, k, c);
                 }
             }
-            _ => match &other.counts {
-                ModeCounts::Int64(src) => {
-                    for (&k, &c) in src {
-                        self.add_scalar_count(ScalarValue::Int64(k), c);
-                    }
-                }
-                ModeCounts::Int32(src) => {
-                    for (&k, &c) in src {
-                        self.add_scalar_count(ScalarValue::Int32(k), c);
-                    }
-                }
-                ModeCounts::Float64(src) => {
-                    for &(rep, c) in src.values() {
-                        self.add_scalar_count(ScalarValue::Float64(rep), c);
-                    }
-                }
-                ModeCounts::Utf8 { map, .. } => {
-                    for (k, &c) in map {
-                        self.add_scalar_count(ScalarValue::Utf8(k.clone()), c);
-                    }
-                }
-                ModeCounts::Generic { map, .. } => {
-                    for (rep, c) in map.values() {
-                        self.add_scalar_count(rep.clone(), *c);
-                    }
-                }
-            },
+            _ => other.for_each_scalar_count(|v, c| self.add_scalar_count(v, c)),
         }
     }
 
     pub(super) fn encode(&self) -> Vec<u8> {
         let mut w = BufWriter::new();
-        match &self.counts {
-            ModeCounts::Int64(m) => {
-                for (&k, &c) in m {
-                    encode_scalar(&mut w, &ScalarValue::Int64(k));
-                    w.u64(c);
-                }
-            }
-            ModeCounts::Int32(m) => {
-                for (&k, &c) in m {
-                    encode_scalar(&mut w, &ScalarValue::Int32(k));
-                    w.u64(c);
-                }
-            }
-            ModeCounts::Float64(m) => {
-                for &(rep, c) in m.values() {
-                    encode_scalar(&mut w, &ScalarValue::Float64(rep));
-                    w.u64(c);
-                }
-            }
-            ModeCounts::Utf8 { map, .. } => {
-                for (k, &c) in map {
-                    encode_scalar(&mut w, &ScalarValue::Utf8(k.clone()));
-                    w.u64(c);
-                }
-            }
-            ModeCounts::Generic { map, .. } => {
-                for (rep, c) in map.values() {
-                    encode_scalar(&mut w, rep);
-                    w.u64(*c);
-                }
-            }
-        }
+        self.for_each_scalar_count(|v, c| {
+            encode_scalar(&mut w, &v);
+            w.u64(c);
+        });
         w.buf
     }
 
@@ -377,96 +352,32 @@ impl ModeState {
 
     pub(super) fn finish(&self, ty: &DataType) -> ScalarValue {
         let asc = self.sort.asc;
+        let better_ord = |a: i64, b: i64| if asc { a < b } else { a > b };
         match &self.counts {
-            ModeCounts::Int64(m) => {
-                let mut best: Option<(i64, u64)> = None;
-                for (&v, &c) in m {
-                    let take = match best {
-                        None => true,
-                        Some((bv, bc)) => c > bc || (c == bc && if asc { v < bv } else { v > bv }),
-                    };
-                    if take {
-                        best = Some((v, c));
-                    }
-                }
-                best.map_or_else(
-                    || ScalarValue::Null(ty.clone()),
-                    |(v, _)| ScalarValue::Int64(v),
-                )
-            }
-            ModeCounts::Int32(m) => {
-                let mut best: Option<(i32, u64)> = None;
-                for (&v, &c) in m {
-                    let take = match best {
-                        None => true,
-                        Some((bv, bc)) => c > bc || (c == bc && if asc { v < bv } else { v > bv }),
-                    };
-                    if take {
-                        best = Some((v, c));
-                    }
-                }
-                best.map_or_else(
-                    || ScalarValue::Null(ty.clone()),
-                    |(v, _)| ScalarValue::Int32(v),
-                )
-            }
-            ModeCounts::Float64(m) => {
-                let mut best: Option<(f64, u64)> = None;
-                for &(v, c) in m.values() {
-                    let take = match best {
-                        None => true,
-                        Some((bv, bc)) => {
-                            c > bc || (c == bc && cmp_f64_ordered(v, bv, asc).is_lt())
-                        }
-                    };
-                    if take {
-                        best = Some((v, c));
-                    }
-                }
-                best.map_or_else(
-                    || ScalarValue::Null(ty.clone()),
-                    |(v, _)| ScalarValue::Float64(v),
-                )
-            }
+            ModeCounts::Int64(m) => pick_mode(m.iter().map(|(&v, &c)| (v, c)), better_ord)
+                .map_or_else(|| ScalarValue::Null(ty.clone()), ScalarValue::Int64),
+            ModeCounts::Int32(m) => pick_mode(m.iter().map(|(&v, &c)| (v, c)), |a, b| {
+                if asc { a < b } else { a > b }
+            })
+            .map_or_else(|| ScalarValue::Null(ty.clone()), ScalarValue::Int32),
+            ModeCounts::Float64(m) => pick_mode(m.values().copied(), |a, b| {
+                cmp_f64_ordered(a, b, asc).is_lt()
+            })
+            .map_or_else(|| ScalarValue::Null(ty.clone()), ScalarValue::Float64),
             ModeCounts::Utf8 { map, .. } => {
-                let mut best: Option<(&str, u64)> = None;
-                for (v, &c) in map {
-                    let take = match best {
-                        None => true,
-                        Some((bv, bc)) => {
-                            c > bc
-                                || (c == bc
-                                    && if asc {
-                                        v.as_str() < bv
-                                    } else {
-                                        v.as_str() > bv
-                                    })
-                        }
-                    };
-                    if take {
-                        best = Some((v.as_str(), c));
-                    }
-                }
-                best.map_or_else(
+                pick_mode(map.iter().map(|(v, &c)| (v.as_str(), c)), |a, b| {
+                    if asc { a < b } else { a > b }
+                })
+                .map_or_else(
                     || ScalarValue::Null(ty.clone()),
-                    |(v, _)| ScalarValue::Utf8(v.to_owned()),
+                    |v| ScalarValue::Utf8(v.to_owned()),
                 )
             }
             ModeCounts::Generic { map, .. } => {
-                let mut best: Option<(&ScalarValue, u64)> = None;
-                for (v, c) in map.values() {
-                    let take = match best {
-                        None => true,
-                        Some((bv, bc)) => {
-                            *c > bc
-                                || (*c == bc && compare_ordered_scalar(v, bv, &self.sort).is_lt())
-                        }
-                    };
-                    if take {
-                        best = Some((v, *c));
-                    }
-                }
-                best.map_or_else(|| ScalarValue::Null(ty.clone()), |(v, _)| v.clone())
+                pick_mode(map.values().map(|(v, c)| (v, *c)), |a, b| {
+                    compare_ordered_scalar(a, b, &self.sort).is_lt()
+                })
+                .map_or_else(|| ScalarValue::Null(ty.clone()), Clone::clone)
             }
         }
     }
@@ -581,6 +492,15 @@ impl PercentileDiscState {
         }
     }
 
+    fn for_each_scalar(&self, mut f: impl FnMut(ScalarValue)) {
+        match &self.values {
+            DiscValues::Int64(src) => src.iter().for_each(|&x| f(ScalarValue::Int64(x))),
+            DiscValues::Int32(src) => src.iter().for_each(|&x| f(ScalarValue::Int32(x))),
+            DiscValues::Float64(src) => src.iter().for_each(|&x| f(ScalarValue::Float64(x))),
+            DiscValues::Generic { values, .. } => values.iter().for_each(|v| f(v.clone())),
+        }
+    }
+
     pub(super) fn merge(&mut self, other: &Self) {
         match (&mut self.values, &other.values) {
             (DiscValues::Int64(dst), DiscValues::Int64(src)) => dst.extend_from_slice(src),
@@ -599,55 +519,13 @@ impl PercentileDiscState {
                     dst.push(v.clone());
                 }
             }
-            _ => match &other.values {
-                DiscValues::Int64(src) => {
-                    for &x in src {
-                        self.add_scalar(ScalarValue::Int64(x));
-                    }
-                }
-                DiscValues::Int32(src) => {
-                    for &x in src {
-                        self.add_scalar(ScalarValue::Int32(x));
-                    }
-                }
-                DiscValues::Float64(src) => {
-                    for &x in src {
-                        self.add_scalar(ScalarValue::Float64(x));
-                    }
-                }
-                DiscValues::Generic { values, .. } => {
-                    for v in values {
-                        self.add_scalar(v.clone());
-                    }
-                }
-            },
+            _ => other.for_each_scalar(|v| self.add_scalar(v)),
         }
     }
 
     pub(super) fn encode(&self) -> Vec<u8> {
         let mut w = BufWriter::new();
-        match &self.values {
-            DiscValues::Int64(v) => {
-                for &x in v {
-                    encode_scalar(&mut w, &ScalarValue::Int64(x));
-                }
-            }
-            DiscValues::Int32(v) => {
-                for &x in v {
-                    encode_scalar(&mut w, &ScalarValue::Int32(x));
-                }
-            }
-            DiscValues::Float64(v) => {
-                for &x in v {
-                    encode_scalar(&mut w, &ScalarValue::Float64(x));
-                }
-            }
-            DiscValues::Generic { values, .. } => {
-                for x in values {
-                    encode_scalar(&mut w, x);
-                }
-            }
-        }
+        self.for_each_scalar(|v| encode_scalar(&mut w, &v));
         w.buf
     }
 
@@ -666,35 +544,25 @@ impl PercentileDiscState {
         };
         let asc = self.sort.asc;
         match &self.values {
-            DiscValues::Int64(v) if !v.is_empty() => {
-                let mut copy = v.clone();
-                let idx = discrete_index(copy.len(), quantile);
-                let (_, picked, _) =
-                    copy.select_nth_unstable_by(idx, |a, b| if asc { a.cmp(b) } else { b.cmp(a) });
-                ScalarValue::Int64(*picked)
+            DiscValues::Int64(v) => {
+                pick_quantile(v, quantile, |a, b| if asc { a.cmp(b) } else { b.cmp(a) })
+                    .map_or_else(|| ScalarValue::Null(ty.clone()), ScalarValue::Int64)
             }
-            DiscValues::Int32(v) if !v.is_empty() => {
-                let mut copy = v.clone();
-                let idx = discrete_index(copy.len(), quantile);
-                let (_, picked, _) =
-                    copy.select_nth_unstable_by(idx, |a, b| if asc { a.cmp(b) } else { b.cmp(a) });
-                ScalarValue::Int32(*picked)
+            DiscValues::Int32(v) => {
+                pick_quantile(v, quantile, |a, b| if asc { a.cmp(b) } else { b.cmp(a) })
+                    .map_or_else(|| ScalarValue::Null(ty.clone()), ScalarValue::Int32)
             }
-            DiscValues::Float64(v) if !v.is_empty() => {
-                let mut copy = v.clone();
-                let idx = discrete_index(copy.len(), quantile);
-                let (_, picked, _) =
-                    copy.select_nth_unstable_by(idx, |a, b| cmp_f64_ordered(*a, *b, asc));
-                ScalarValue::Float64(*picked)
+            DiscValues::Float64(v) => {
+                pick_quantile(v, quantile, |a, b| cmp_f64_ordered(*a, *b, asc))
+                    .map_or_else(|| ScalarValue::Null(ty.clone()), ScalarValue::Float64)
             }
-            DiscValues::Generic { values, .. } if !values.is_empty() => {
-                let mut refs: Vec<&ScalarValue> = values.iter().collect();
-                let idx = discrete_index(refs.len(), quantile);
-                let (_, picked, _) = refs
-                    .select_nth_unstable_by(idx, |a, b| compare_ordered_scalar(a, b, &self.sort));
-                (*picked).clone()
+            DiscValues::Generic { values, .. } => {
+                let refs: Vec<&ScalarValue> = values.iter().collect();
+                pick_quantile(&refs, quantile, |a, b| {
+                    compare_ordered_scalar(a, b, &self.sort)
+                })
+                .map_or_else(|| ScalarValue::Null(ty.clone()), Clone::clone)
             }
-            _ => ScalarValue::Null(ty.clone()),
         }
     }
 }

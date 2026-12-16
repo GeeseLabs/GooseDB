@@ -87,105 +87,82 @@ fn compare_flat_rows(
         }
         (false, false) => {}
     }
-    let base = match (a, b) {
-        (FlatVector::Int8 { values: a, .. }, FlatVector::Int8 { values: b, .. }) => {
-            a[row_a].cmp(&b[row_b])
-        }
-        (FlatVector::Int16 { values: a, .. }, FlatVector::Int16 { values: b, .. }) => {
-            a[row_a].cmp(&b[row_b])
-        }
-        (FlatVector::UInt8 { values: a, .. }, FlatVector::UInt8 { values: b, .. }) => {
-            a[row_a].cmp(&b[row_b])
-        }
-        (FlatVector::UInt16 { values: a, .. }, FlatVector::UInt16 { values: b, .. }) => {
-            a[row_a].cmp(&b[row_b])
-        }
-        (FlatVector::UInt32 { values: a, .. }, FlatVector::UInt32 { values: b, .. }) => {
-            a[row_a].cmp(&b[row_b])
-        }
-        (FlatVector::UInt64 { values: a, .. }, FlatVector::UInt64 { values: b, .. }) => {
-            a[row_a].cmp(&b[row_b])
-        }
-        (FlatVector::Int32 { values: va, .. }, FlatVector::Int32 { values: vb, .. })
-        | (FlatVector::Date32 { values: va, .. }, FlatVector::Date32 { values: vb, .. }) => {
-            va[row_a].cmp(&vb[row_b])
-        }
-        (FlatVector::Int64 { values: va, .. }, FlatVector::Int64 { values: vb, .. })
-        | (
-            FlatVector::TimestampMicros { values: va, .. },
-            FlatVector::TimestampMicros { values: vb, .. },
-        ) => va[row_a].cmp(&vb[row_b]),
-        (
-            FlatVector::Decimal128 {
-                values: va,
-                scale: sa,
-                ..
-            },
-            FlatVector::Decimal128 {
-                values: vb,
-                scale: sb,
-                ..
-            },
-        ) => {
-            if sa == sb {
-                va[row_a].cmp(&vb[row_b])
-            } else {
-                goose_ir::decimal::compare(va[row_a], *sa, vb[row_b], *sb)
+    let base = goose_vector::for_each_ord_int_flat_pair!(
+        (a, b),
+        |va, vb| va[row_a].cmp(&vb[row_b]),
+        match (a, b) {
+            (
+                FlatVector::Decimal128 {
+                    values: va,
+                    scale: sa,
+                    ..
+                },
+                FlatVector::Decimal128 {
+                    values: vb,
+                    scale: sb,
+                    ..
+                },
+            ) => {
+                if sa == sb {
+                    va[row_a].cmp(&vb[row_b])
+                } else {
+                    goose_ir::decimal::compare(va[row_a], *sa, vb[row_b], *sb)
+                }
+            }
+            (FlatVector::Float32 { values: va, .. }, FlatVector::Float32 { values: vb, .. }) => {
+                sql_cmp_f32(va[row_a], vb[row_b])
+            }
+            (FlatVector::Float64 { values: va, .. }, FlatVector::Float64 { values: vb, .. }) => {
+                sql_cmp_f64(va[row_a], vb[row_b])
+            }
+            (FlatVector::Boolean { values: va, .. }, FlatVector::Boolean { values: vb, .. }) => {
+                va.is_set(row_a).cmp(&vb.is_set(row_b))
+            }
+            (
+                FlatVector::Utf8 {
+                    views: va,
+                    buffers: bufs_a,
+                    ..
+                },
+                FlatVector::Utf8 {
+                    views: vb,
+                    buffers: bufs_b,
+                    ..
+                },
+            ) => va[row_a].cmp_view(&vb[row_b], bufs_a, bufs_b),
+            (
+                FlatVector::Binary {
+                    views: va,
+                    buffers: bufs_a,
+                    ..
+                },
+                FlatVector::Binary {
+                    views: vb,
+                    buffers: bufs_b,
+                    ..
+                },
+            ) => va[row_a].0.cmp_view(&vb[row_b].0, bufs_a, bufs_b),
+            (
+                FlatVector::Variant {
+                    slices: sa,
+                    arena: aa,
+                    ..
+                },
+                FlatVector::Variant {
+                    slices: sb,
+                    arena: ab,
+                    ..
+                },
+            ) => sa[row_a]
+                .as_variant(aa.as_slice())
+                .cmp(&sb[row_b].as_variant(ab.as_slice())),
+            _ => {
+                let sa = a.get_scalar(row_a);
+                let sb = b.get_scalar(row_b);
+                return compare_scalars_with_sort(&sa, &sb, spec);
             }
         }
-        (FlatVector::Float32 { values: va, .. }, FlatVector::Float32 { values: vb, .. }) => {
-            sql_cmp_f32(va[row_a], vb[row_b])
-        }
-        (FlatVector::Float64 { values: va, .. }, FlatVector::Float64 { values: vb, .. }) => {
-            sql_cmp_f64(va[row_a], vb[row_b])
-        }
-        (FlatVector::Boolean { values: va, .. }, FlatVector::Boolean { values: vb, .. }) => {
-            va.is_set(row_a).cmp(&vb.is_set(row_b))
-        }
-        (
-            FlatVector::Utf8 {
-                views: va,
-                buffers: bufs_a,
-                ..
-            },
-            FlatVector::Utf8 {
-                views: vb,
-                buffers: bufs_b,
-                ..
-            },
-        ) => va[row_a].cmp_view(&vb[row_b], bufs_a, bufs_b),
-        (
-            FlatVector::Binary {
-                views: va,
-                buffers: bufs_a,
-                ..
-            },
-            FlatVector::Binary {
-                views: vb,
-                buffers: bufs_b,
-                ..
-            },
-        ) => va[row_a].0.cmp_view(&vb[row_b].0, bufs_a, bufs_b),
-        (
-            FlatVector::Variant {
-                slices: sa,
-                arena: aa,
-                ..
-            },
-            FlatVector::Variant {
-                slices: sb,
-                arena: ab,
-                ..
-            },
-        ) => sa[row_a]
-            .as_variant(aa.as_slice())
-            .cmp(&sb[row_b].as_variant(ab.as_slice())),
-        _ => {
-            let sa = a.get_scalar(row_a);
-            let sb = b.get_scalar(row_b);
-            return compare_scalars_with_sort(&sa, &sb, spec);
-        }
-    };
+    );
     if spec.asc { base } else { base.reverse() }
 }
 
