@@ -626,3 +626,97 @@ fn standalone_span_and_partition_transform_syntax_types() {
     assert_eq!(PartitionTransform::parse("truncate[0]"), None);
     assert_eq!(PartitionTransform::parse("unknown"), None);
 }
+
+#[test]
+fn parses_for_version_and_for_timestamp_as_of_time_travel() {
+    use goose_parser::ast::SetExpr;
+    use goose_parser::ast::Statement;
+    use goose_parser::ast::TableFactor;
+    use goose_parser::ast::TableVersion;
+
+    let first_factor = |sql: &str| -> TableFactor {
+        let stmt = parse(sql).unwrap_or_else(|e| panic!("failed on {sql}: {e}"));
+        let Statement::Query(q) = stmt else {
+            panic!("expected query for {sql}");
+        };
+        let SetExpr::Select(ref sel) = *q.body else {
+            panic!("expected select for {sql}");
+        };
+        sel.from[0].relation.clone()
+    };
+
+    for (sql, expect_timestamp, expect_alias) in [
+        ("SELECT * FROM t VERSION AS OF 42", false, None),
+        ("SELECT * FROM t FOR VERSION AS OF 42", false, None),
+        (
+            "SELECT * FROM t FOR VERSION AS OF (40 + 2) AS hist",
+            false,
+            Some("hist"),
+        ),
+        (
+            "SELECT * FROM t FOR VERSION AS OF 42 hist",
+            false,
+            Some("hist"),
+        ),
+        (
+            "SELECT * FROM t FOR TIMESTAMP AS OF '2026-01-01T00:00:00Z'",
+            true,
+            None,
+        ),
+        (
+            "SELECT * FROM t TIMESTAMP AS OF TIMESTAMP '2026-01-01 00:00:00'",
+            true,
+            None,
+        ),
+        (
+            "SELECT * FROM t FOR TIMESTAMP AS OF TIMESTAMP '2026-01-01 00:00:00' + INTERVAL 5 SECOND AS snap",
+            true,
+            Some("snap"),
+        ),
+        (
+            "SELECT * FROM 'path/to/tbl' FOR TIMESTAMP AS OF '2026-01-01'",
+            true,
+            None,
+        ),
+        (
+            "SELECT * FROM read_iceberg('s3://b/t') FOR VERSION AS OF 7 AS r",
+            false,
+            Some("r"),
+        ),
+    ] {
+        let TableFactor::Table { version, alias, .. } = first_factor(sql) else {
+            panic!("expected table factor for {sql}");
+        };
+        let version = version.unwrap_or_else(|| panic!("expected TableVersion for {sql}"));
+        assert_eq!(
+            matches!(version, TableVersion::Timestamp(_)),
+            expect_timestamp,
+            "unexpected version kind for {sql}"
+        );
+        assert_eq!(
+            alias.map(|a| a.name.value),
+            expect_alias.map(str::to_owned),
+            "unexpected alias for {sql}"
+        );
+    }
+
+    // Bare `version` and `timestamp` remain valid implicit table aliases when not followed by `AS
+    // OF`.
+    for (sql, expected_alias) in [
+        ("SELECT * FROM t version WHERE version.id = 1", "version"),
+        (
+            "SELECT * FROM t timestamp WHERE timestamp.id = 1",
+            "timestamp",
+        ),
+    ] {
+        let TableFactor::Table { version, alias, .. } = first_factor(sql) else {
+            panic!("expected table factor for {sql}");
+        };
+        assert!(version.is_none(), "unexpected time travel for {sql}");
+        assert_eq!(
+            alias.map(|a| a.name.value).as_deref(),
+            Some(expected_alias),
+            "expected implicit alias for {sql}"
+        );
+    }
+}

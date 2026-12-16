@@ -468,6 +468,15 @@ pub(super) fn validate_iceberg_write_options(
     }
 }
 
+/// Selects which Iceberg snapshot to open for reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IcebergSnapshotSelector {
+    #[default]
+    Current,
+    SnapshotId(i64),
+    TimestampMs(i64),
+}
+
 impl IcebergTableMetadata {
     /// A removed spec can hold the highest ID ever assigned to a partition field.
     pub(crate) fn last_partition_id(&self) -> exn::Result<i32, IoError> {
@@ -695,6 +704,13 @@ impl IcebergTableMetadata {
         &self,
         snapshot_id: Option<i64>,
     ) -> exn::Result<Option<&IcebergSnapshot>, IoError> {
+        if let Some(id) = snapshot_id
+            && id < 0
+        {
+            return Err(exn::Exn::new(IoError::invalid_sql(format!(
+                "Invalid Iceberg snapshot ID {id}: must be non-negative"
+            ))));
+        }
         let target_id = match snapshot_id.or(self.current_snapshot_id) {
             Some(id) if id >= 0 => id,
             _ => return Ok(None),
@@ -708,6 +724,134 @@ impl IcebergTableMetadata {
                     "Snapshot id {target_id} not found in Iceberg metadata"
                 )))
             })
+    }
+
+    /// Resolves the active snapshot at or before `timestamp_ms` (UTC epoch milliseconds).
+    ///
+    /// Follows Apache Iceberg history semantics:
+    /// 1. When `snapshot-log` is present and non-empty, picks the latest log entry with
+    ///    `entry.timestamp-ms <= timestamp_ms` and requires that snapshot to still exist in
+    ///    `metadata.snapshots` (fail-closed if expired).
+    /// 2. Otherwise falls back to the main-branch snapshot lineage (or all retained snapshots when
+    ///    `current_snapshot_id` is unset) and selects the latest snapshot with
+    ///    `snapshot.timestamp_ms <= timestamp_ms`.
+    /// 3. Fails closed when no retained snapshot exists at or before `timestamp_ms`.
+    pub fn resolve_snapshot_as_of_timestamp_ms(
+        &self,
+        timestamp_ms: i64,
+    ) -> exn::Result<&IcebergSnapshot, IoError> {
+        if let Some(log) = self
+            .extra
+            .get("snapshot-log")
+            .and_then(serde_json::Value::as_array)
+            && !log.is_empty()
+        {
+            let mut last_match: Option<(i64, i64)> = None;
+            let mut earliest_ts: Option<i64> = None;
+            for entry in log {
+                let Some(entry_ts) = entry
+                    .get("timestamp-ms")
+                    .and_then(serde_json::Value::as_i64)
+                else {
+                    continue;
+                };
+                let Some(sid) = entry.get("snapshot-id").and_then(serde_json::Value::as_i64) else {
+                    continue;
+                };
+                earliest_ts = Some(earliest_ts.map_or(entry_ts, |prev| prev.min(entry_ts)));
+                if entry_ts <= timestamp_ms {
+                    last_match = Some((entry_ts, sid));
+                }
+            }
+            if let Some((matched_ts, sid)) = last_match {
+                return self
+                    .snapshots
+                    .iter()
+                    .find(|s| s.snapshot_id == sid)
+                    .ok_or_else(|| {
+                        exn::Exn::new(IoError::data_corruption(format!(
+                            "Iceberg snapshot {sid} (at {matched_ts} ms) for timestamp {timestamp_ms} ms has expired or is unavailable"
+                        )))
+                    });
+            }
+            if let Some(min_ts) = earliest_ts {
+                return Err(exn::Exn::new(IoError::invalid_sql(format!(
+                    "No Iceberg snapshot exists at or before timestamp {timestamp_ms} ms (earliest retained snapshot is at {min_ts} ms)"
+                ))));
+            }
+        }
+
+        if self.snapshots.is_empty() {
+            return Err(exn::Exn::new(IoError::invalid_sql(format!(
+                "No Iceberg snapshot exists at or before timestamp {timestamp_ms} ms: table has no snapshots"
+            ))));
+        }
+
+        let candidates: Vec<(usize, &IcebergSnapshot)> =
+            if let Some(cur_id) = self.current_snapshot_id.filter(|&id| id >= 0) {
+                let by_id: HashMap<i64, (usize, &IcebergSnapshot)> = self
+                    .snapshots
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, s)| (s.snapshot_id, (idx, s)))
+                    .collect();
+                let mut chain = Vec::new();
+                let mut visited = std::collections::HashSet::new();
+                let mut next = Some(cur_id);
+                while let Some(id) = next {
+                    if !visited.insert(id) {
+                        break;
+                    }
+                    let Some(&(idx, snap)) = by_id.get(&id) else {
+                        break;
+                    };
+                    chain.push((idx, snap));
+                    next = snap.parent_snapshot_id.filter(|&p| p >= 0);
+                }
+                if chain.is_empty() {
+                    self.snapshots.iter().enumerate().collect()
+                } else {
+                    chain
+                }
+            } else {
+                self.snapshots.iter().enumerate().collect()
+            };
+
+        let mut earliest_ts = i64::MAX;
+        let mut best: Option<(usize, &IcebergSnapshot)> = None;
+        for (idx, snap) in candidates {
+            earliest_ts = earliest_ts.min(snap.timestamp_ms);
+            if snap.timestamp_ms <= timestamp_ms {
+                let replace = match best {
+                    None => true,
+                    Some((best_idx, best_snap)) => {
+                        (snap.timestamp_ms, snap.sequence_number, idx)
+                            > (best_snap.timestamp_ms, best_snap.sequence_number, best_idx)
+                    }
+                };
+                if replace {
+                    best = Some((idx, snap));
+                }
+            }
+        }
+        best.map(|(_, snap)| snap).ok_or_else(|| {
+            exn::Exn::new(IoError::invalid_sql(format!(
+                "No Iceberg snapshot exists at or before timestamp {timestamp_ms} ms (earliest retained snapshot is at {earliest_ts} ms)"
+            )))
+        })
+    }
+
+    pub fn resolve_selector(
+        &self,
+        selector: IcebergSnapshotSelector,
+    ) -> exn::Result<Option<&IcebergSnapshot>, IoError> {
+        match selector {
+            IcebergSnapshotSelector::Current => self.resolve_snapshot(None),
+            IcebergSnapshotSelector::SnapshotId(id) => self.resolve_snapshot(Some(id)),
+            IcebergSnapshotSelector::TimestampMs(ts_ms) => {
+                self.resolve_snapshot_as_of_timestamp_ms(ts_ms).map(Some)
+            }
+        }
     }
 
     /// Parses `schema.name-mapping.default` (used by external engines for Parquet files

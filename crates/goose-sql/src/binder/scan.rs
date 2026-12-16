@@ -490,69 +490,96 @@ impl SqlBinder<'_> {
         })
     }
 
+    fn bind_table_version(
+        &self,
+        version: &ast::TableVersion,
+    ) -> exn::Result<(Option<i64>, Option<i64>), SqlError> {
+        let scope = BindScope::default();
+        let registry = goose_function::FuncRegistry::get();
+        let span = version.expr().span;
+        let bound = self.bind_expr(version.expr(), &scope)?;
+        match version {
+            ast::TableVersion::Version(_) => {
+                let value = registry.eval_constant_expr(&bound).ok_or_else(|| {
+                    SqlError::invalid_sql(
+                        "VERSION AS OF requires a constant non-negative integer snapshot ID",
+                    )
+                    .with_span(span)
+                })?;
+                let id = match value {
+                    ScalarValue::Int8(n) => i64::from(n),
+                    ScalarValue::Int16(n) => i64::from(n),
+                    ScalarValue::Int32(n) => i64::from(n),
+                    ScalarValue::Int64(n) => n,
+                    ScalarValue::UInt8(n) => i64::from(n),
+                    ScalarValue::UInt16(n) => i64::from(n),
+                    ScalarValue::UInt32(n) => i64::from(n),
+                    ScalarValue::UInt64(n) => i64::try_from(n).map_err(|_| {
+                        SqlError::invalid_sql("Iceberg snapshot ID overflows BIGINT")
+                            .with_span(span)
+                    })?,
+                    _ => {
+                        exn::bail!(
+                            SqlError::invalid_sql(
+                                "VERSION AS OF requires a constant non-negative integer snapshot ID"
+                            )
+                            .with_span(span)
+                        );
+                    }
+                };
+                if id < 0 {
+                    exn::bail!(
+                        SqlError::invalid_sql(format!(
+                            "Invalid Iceberg snapshot ID {id}: must be non-negative"
+                        ))
+                        .with_span(span)
+                    );
+                }
+                Ok((Some(id), None))
+            }
+            ast::TableVersion::Timestamp(_) => {
+                let value = registry.eval_constant_expr(&bound).ok_or_else(|| {
+                    SqlError::invalid_sql(
+                        "TIMESTAMP AS OF requires a constant TIMESTAMP, DATE, or ISO-8601 timestamp string",
+                    )
+                    .with_span(span)
+                })?;
+                let timestamp_ms = match value {
+                    ScalarValue::TimestampMicros(us) => us.div_euclid(1_000),
+                    ScalarValue::Date32(days) => {
+                        i64::from(days).checked_mul(86_400_000).ok_or_else(|| {
+                            SqlError::overflow("TIMESTAMP AS OF date exceeds range").with_span(span)
+                        })?
+                    }
+                    ScalarValue::Utf8(raw) => {
+                        let us = goose_function::temporal::parse_timestamp_literal(&raw)
+                            .ok_or_else(|| {
+                                SqlError::invalid_sql(format!(
+                                    "Invalid TIMESTAMP AS OF literal '{raw}'"
+                                ))
+                                .with_span(span)
+                            })?;
+                        us.div_euclid(1_000)
+                    }
+                    _ => {
+                        exn::bail!(
+                            SqlError::invalid_sql(
+                                "TIMESTAMP AS OF requires a constant TIMESTAMP, DATE, or ISO-8601 timestamp string"
+                            )
+                            .with_span(span)
+                        );
+                    }
+                };
+                Ok((None, Some(timestamp_ms)))
+            }
+        }
+    }
+
     #[stacksafe::stacksafe]
     pub(super) fn bind_table_factor(
         &mut self,
         factor: &TableFactor,
     ) -> exn::Result<(LogicalPlan, BindScope), SqlError> {
-        if let TableFactor::Table {
-            name,
-            args,
-            alias,
-            sample,
-            version: Some(id),
-        } = factor
-        {
-            use crate::syntax::ast::BinaryOperator;
-            use crate::syntax::ast::ExprKind;
-            use crate::syntax::ast::FunctionArg;
-            use crate::syntax::ast::FunctionArgExpr;
-            use crate::syntax::ast::Ident;
-            use crate::syntax::ast::TableFunctionArgs;
-            use crate::syntax::ast::Value;
-            let mut name = name.clone();
-            let mut args = args.clone();
-            let number = ExprKind::Value(id.clone()).into();
-            let positional = |expr| FunctionArg::Unnamed(FunctionArgExpr::Expr(expr));
-            if let Some(args) = args.as_mut() {
-                if !["read_iceberg", "iceberg_scan"]
-                    .iter()
-                    .any(|n| name.to_string().eq_ignore_ascii_case(n))
-                {
-                    exn::bail!(
-                        SqlError::invalid_sql("VERSION AS OF requires Iceberg").with_span(id.span)
-                    );
-                }
-                args.args.push(positional(
-                    ExprKind::BinaryOp {
-                        left: Box::new(ExprKind::Identifier(Ident::new("snapshot_id")).into()),
-                        op: BinaryOperator::Eq,
-                        right: Box::new(number),
-                    }
-                    .into(),
-                ));
-            } else {
-                let (function, target) = match name.0.as_slice() {
-                    [part] if part.quote_style == Some('\'') => (
-                        "read_iceberg",
-                        ExprKind::Value(Value::SingleQuotedString(part.value.clone()).into()),
-                    ),
-                    [part] => ("iceberg_snapshot", ExprKind::Identifier(part.clone())),
-                    _ => ("iceberg_snapshot", ExprKind::CompoundIdentifier(name.0)),
-                };
-                name = Ident::new(function).into();
-                args = Some(TableFunctionArgs {
-                    args: vec![positional(target.into()), positional(number)],
-                });
-            }
-            return self.bind_table_factor(&TableFactor::Table {
-                name,
-                args,
-                alias: alias.clone(),
-                sample: sample.clone(),
-                version: None,
-            });
-        }
         if matches!(
             factor,
             TableFactor::Table {
@@ -573,6 +600,106 @@ impl SqlBinder<'_> {
             let (plan, scope) = self.bind_table_factor(&input)?;
             return Ok((self.table_sample(plan, &sample)?, scope));
         }
+        if let TableFactor::Table {
+            name,
+            args,
+            alias,
+            sample: None,
+            version: Some(version),
+        } = factor
+        {
+            self.provider.validate_source_read()?;
+            let (snapshot_id, timestamp_ms) = self.bind_table_version(version)?;
+            if let Some(table_args) = args {
+                let func_name = object_name_str(name).to_ascii_lowercase();
+                if !matches!(func_name.as_str(), "read_iceberg" | "iceberg_scan") {
+                    exn::bail!(
+                        SqlError::invalid_sql(
+                            "VERSION AS OF / TIMESTAMP AS OF requires an Iceberg table"
+                        )
+                        .with_span(version.expr().span)
+                    );
+                }
+                let mut spec =
+                    bind_file_table_function(self.provider, &func_name, &table_args.args)?;
+                if let TableFunctionSpec::File {
+                    snapshot_id: existing_snap,
+                    timestamp_ms: existing_ts,
+                    ..
+                } = &mut spec
+                {
+                    if existing_snap.is_some() || existing_ts.is_some() {
+                        exn::bail!(
+                            SqlError::invalid_sql("Duplicate Iceberg time-travel specification")
+                                .with_span(version.expr().span)
+                        );
+                    }
+                    *existing_snap = snapshot_id;
+                    *existing_ts = timestamp_ms;
+                }
+                let resolved = self
+                    .provider
+                    .resolve_table_function(&spec)?
+                    .ok_or_else(|| {
+                        SqlError::table_not_found(format!(
+                            "Table function '{func_name}' could not resolve source"
+                        ))
+                    })?;
+                return self.bind_resolved_source_scan(resolved, alias.as_ref(), func_name);
+            }
+            if let [part] = name.0.as_slice()
+                && part.quote_style == Some('\'')
+            {
+                let spec = TableFunctionSpec::File {
+                    format: "iceberg".to_owned(),
+                    location: part.value.clone(),
+                    snapshot_id,
+                    timestamp_ms,
+                    options: Vec::new(),
+                };
+                let resolved = self
+                    .provider
+                    .resolve_table_function(&spec)?
+                    .ok_or_else(|| {
+                        SqlError::table_not_found(format!(
+                            "Iceberg table '{}' could not be resolved",
+                            part.value
+                        ))
+                    })?;
+                return self.bind_resolved_source_scan(
+                    resolved,
+                    alias.as_ref(),
+                    part.value.clone(),
+                );
+            }
+            if let [part] = ident_parts(name).as_slice()
+                && self.resolve_cte(*part)?.is_some()
+            {
+                exn::bail!(
+                    SqlError::invalid_sql(
+                        "VERSION AS OF / TIMESTAMP AS OF requires an Iceberg table"
+                    )
+                    .with_span(version.expr().span)
+                );
+            }
+            let table = self.resolve_table_reference(name)?;
+            let spec = TableFunctionSpec::IcebergSnapshot {
+                table: table.clone(),
+                snapshot_id,
+                timestamp_ms,
+            };
+            let resolved = self
+                .provider
+                .resolve_table_function(&spec)?
+                .ok_or_else(|| {
+                    SqlError::table_not_found(self.provider.missing_table_message(&table))
+                })?;
+            return self.bind_resolved_source_scan(
+                resolved,
+                alias.as_ref(),
+                name.0.last().map(declared_name).unwrap_or(table),
+            );
+        }
         match factor {
             factor if super::join::is_unnest(factor) => {
                 self.bind_table_unnest(LogicalPlan::one_row(), BindScope::default(), factor)
@@ -586,46 +713,6 @@ impl SqlBinder<'_> {
             } => {
                 self.provider.validate_source_read()?;
                 let func_name = object_name_str(name).to_ascii_lowercase();
-                if func_name == "iceberg_snapshot" {
-                    let [
-                        ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(table)),
-                        ast::FunctionArg::Unnamed(ast::FunctionArgExpr::Expr(id)),
-                    ] = table_args.args.as_slice()
-                    else {
-                        exn::bail!(SqlError::invalid_sql("Expected a table and snapshot ID"));
-                    };
-                    let name: ast::ObjectName = match &table.kind {
-                        ExprKind::Identifier(id) => id.clone().into(),
-                        ExprKind::CompoundIdentifier(parts) => parts.clone().into(),
-                        _ => exn::bail!(SqlError::invalid_sql("Expected an Iceberg table name")),
-                    };
-                    if let [part] = ident_parts(&name).as_slice()
-                        && self.resolve_cte(*part)?.is_some()
-                    {
-                        exn::bail!(SqlError::invalid_sql(
-                            "VERSION AS OF requires an Iceberg table"
-                        ));
-                    }
-                    let table = self.resolve_table_reference(&name)?;
-                    let id = extract_table_fn_int_arg(id, &func_name, "snapshot_id")?;
-                    let spec = TableFunctionSpec::IcebergSnapshot {
-                        table: table.clone(),
-                        snapshot_id: id,
-                    };
-                    let resolved =
-                        self.provider
-                            .resolve_table_function(&spec)?
-                            .ok_or_else(|| {
-                                SqlError::table_not_found(
-                                    self.provider.missing_table_message(&table),
-                                )
-                            })?;
-                    return self.bind_resolved_source_scan(
-                        resolved,
-                        alias.as_ref(),
-                        name.0.last().map(declared_name).unwrap_or(table),
-                    );
-                }
                 let is_range = matches!(func_name.as_str(), "range" | "generate_series");
                 let is_sample = sample::is_sample_table_function(&func_name);
                 let spec = if is_range || is_sample {
@@ -1070,7 +1157,13 @@ fn bind_file_table_function(
                 extract_table_fn_string_arg(expr, func_name)?,
             )),
             ("iceberg", "snapshot_id") => {
-                snapshot_id = Some(extract_table_fn_int_arg(expr, func_name, key)?)
+                let id = extract_table_fn_int_arg(expr, func_name, key)?;
+                if id < 0 {
+                    exn::bail!(SqlError::invalid_sql(format!(
+                        "{func_name}() option '{key}' must be non-negative"
+                    )));
+                }
+                snapshot_id = Some(id);
             }
             ("iceberg_diff", "from_snapshot_id" | "to_snapshot_id") => {
                 let parsed = if matches!(&expr.kind, ExprKind::Value(v) if matches!(v.value, Value::Null))
@@ -1159,6 +1252,7 @@ fn bind_file_table_function(
         format: kind.to_owned(),
         location: uri,
         snapshot_id,
+        timestamp_ms: None,
         options,
     })
 }

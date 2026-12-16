@@ -959,3 +959,193 @@ url_style="path""#
     close_process_cache().await.unwrap();
     service.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_s3_iceberg_time_travel_version_timestamp_and_expiry() {
+    use std::time::Duration;
+    use std::time::UNIX_EPOCH;
+
+    use goose_dataframe::SqlOutput;
+    use goose_io::iceberg::expire_snapshots_location;
+    use goose_ir::GlobalContext;
+
+    const BUCKET: &str = "tt-bucket";
+    const BASE_TS_MS: u64 = 1_767_225_600_000; // 2026-01-01T00:00:00.000Z
+    const TS1_MS: u64 = BASE_TS_MS + 10_000; // 2026-01-01T00:00:10.000Z
+    const TS2_MS: u64 = BASE_TS_MS + 20_000; // 2026-01-01T00:00:20.000Z
+    const TS3_MS: u64 = BASE_TS_MS + 30_000; // 2026-01-01T00:00:30.000Z
+
+    let state = Arc::new(MockS3Server::new(HashMap::new()));
+    let (addr, shutdown, server_handle) = common::mock_s3::start(state, BUCKET, None).await;
+
+    let result = tokio::task::spawn_blocking(move || {
+        let mut cfg = HashMap::new();
+        cfg.insert("s3.endpoint".into(), format!("http://{addr}"));
+        cfg.insert("s3.region".into(), "us-east-1".into());
+        cfg.insert("s3.access-key-id".into(), "tt-access-key".into());
+        cfg.insert("s3.secret-access-key".into(), "tt-secret-key".into());
+        cfg.insert("s3.path-style-access".into(), "true".into());
+        let creds = StorageCredentials::from_properties(format!("s3://{BUCKET}"), cfg).unwrap();
+        let uri = format!("s3://{BUCKET}/tt/events");
+
+        let fixed_ctx = |ts_ms: u64| {
+            let global = GlobalContext::builder_from_host()
+                .fixed_time(UNIX_EPOCH + Duration::from_millis(ts_ms))
+                .build();
+            let mut c = SessionContext::new().with_global_context(global);
+            c.set_storage_credentials(creds.clone());
+            c
+        };
+
+        let query_pairs = |ctx: &mut SessionContext, sql: &str| -> Vec<(i64, i64)> {
+            let SqlOutput::Rows { batches, .. } = ctx
+                .execute_etl_sql(sql)
+                .unwrap_or_else(|e| panic!("query failed:\nSQL: {sql}\nERR: {e}"))
+            else {
+                panic!("expected query rows for {sql}");
+            };
+            let mut rows = Vec::new();
+            for batch in batches {
+                let c0 = batch.column(0);
+                let c1 = batch.column(1);
+                for row in 0..batch.num_rows {
+                    let ScalarValue::Int64(a) = c0.get_scalar(row) else {
+                        panic!("expected Int64 col 0 in {sql}");
+                    };
+                    let ScalarValue::Int64(b) = c1.get_scalar(row) else {
+                        panic!("expected Int64 col 1 in {sql}");
+                    };
+                    rows.push((a, b));
+                }
+            }
+            rows.sort_unstable();
+            rows
+        };
+
+        // S1 @ TS1_MS: {(1, 10)}
+        fixed_ctx(TS1_MS)
+            .execute_etl_sql(&format!(
+                "COPY (SELECT 1::BIGINT AS id, 10::BIGINT AS val) \
+                 TO '{uri}' (FORMAT ICEBERG, MODE 'overwrite')"
+            ))
+            .unwrap();
+        let s1 = goose_io::IcebergTableSource::open_location("m1", &uri, None, creds.clone())
+            .unwrap()
+            .current_snapshot_id()
+            .unwrap();
+
+        // S2 @ TS2_MS: {(1, 10), (2, 20)}
+        fixed_ctx(TS2_MS)
+            .execute_etl_sql(&format!(
+                "COPY (SELECT 2::BIGINT AS id, 20::BIGINT AS val) \
+                 TO '{uri}' (FORMAT ICEBERG, MODE 'append')"
+            ))
+            .unwrap();
+        let s2 = goose_io::IcebergTableSource::open_location("m2", &uri, None, creds.clone())
+            .unwrap()
+            .current_snapshot_id()
+            .unwrap();
+        assert_ne!(s2, s1);
+
+        // S3 @ TS3_MS: {(1, 10), (2, 20), (3, 30)}
+        fixed_ctx(TS3_MS)
+            .execute_etl_sql(&format!(
+                "COPY (SELECT 3::BIGINT AS id, 30::BIGINT AS val) \
+                 TO '{uri}' (FORMAT ICEBERG, MODE 'append')"
+            ))
+            .unwrap();
+        let s3 = goose_io::IcebergTableSource::open_location("m3", &uri, None, creds.clone())
+            .unwrap()
+            .current_snapshot_id()
+            .unwrap();
+        assert_ne!(s3, s2);
+
+        let mut ctx = fixed_ctx(TS3_MS + 60_000);
+        ctx.register_iceberg_location("remote_events", &uri, None, creds.clone())
+            .unwrap();
+
+        // Named remote table + read_iceberg('s3://...') across VERSION & TIMESTAMP boundaries.
+        assert_eq!(
+            query_pairs(
+                &mut ctx,
+                &format!("SELECT id, val FROM remote_events FOR VERSION AS OF {s1}")
+            ),
+            vec![(1, 10)]
+        );
+        assert_eq!(
+            query_pairs(
+                &mut ctx,
+                "SELECT id, val FROM remote_events FOR TIMESTAMP AS OF '2026-01-01T00:00:10.000Z'"
+            ),
+            vec![(1, 10)]
+        );
+        assert_eq!(
+            query_pairs(
+                &mut ctx,
+                "SELECT id, val FROM remote_events FOR TIMESTAMP AS OF '2026-01-01T00:00:25.000Z'"
+            ),
+            vec![(1, 10), (2, 20)]
+        );
+        assert_eq!(
+            query_pairs(
+                &mut ctx,
+                &format!(
+                    "SELECT id, val FROM read_iceberg('{uri}') FOR TIMESTAMP AS OF TIMESTAMP '2026-01-01 00:00:20'"
+                )
+            ),
+            vec![(1, 10), (2, 20)]
+        );
+        assert_eq!(
+            query_pairs(
+                &mut ctx,
+                &format!("SELECT id, val FROM read_iceberg('{uri}') FOR VERSION AS OF {s3}")
+            ),
+            vec![(1, 10), (2, 20), (3, 30)]
+        );
+        assert_eq!(
+            ctx.execute_etl_sql(
+                "SELECT * FROM remote_events FOR TIMESTAMP AS OF '2026-01-01T00:00:09.999Z'"
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::InvalidSql
+        );
+
+        // Expire S1 & S2 on remote S3 (retain only S3), refresh registration, and verify fail-closed.
+        let report = expire_snapshots_location(&uri, 1, Some(TS3_MS as i64), &creds).unwrap();
+        assert_eq!(report.snapshots_expired, 2);
+        ctx.register_iceberg_location("remote_events", &uri, None, creds)
+            .unwrap();
+
+        assert!(
+            ctx.execute_etl_sql(&format!(
+                "SELECT * FROM remote_events FOR VERSION AS OF {s1}"
+            ))
+            .is_err()
+        );
+        assert!(
+            ctx.execute_etl_sql(
+                "SELECT * FROM remote_events FOR TIMESTAMP AS OF '2026-01-01T00:00:15Z'"
+            )
+            .is_err()
+        );
+        assert!(
+            ctx.execute_etl_sql(&format!(
+                "SELECT * FROM read_iceberg('{uri}') FOR TIMESTAMP AS OF '2026-01-01T00:00:20Z'"
+            ))
+            .is_err()
+        );
+        assert_eq!(
+            query_pairs(
+                &mut ctx,
+                "SELECT id, val FROM remote_events FOR TIMESTAMP AS OF '2026-01-01T00:00:30Z'"
+            ),
+            vec![(1, 10), (2, 20), (3, 30)]
+        );
+    })
+    .await;
+
+    shutdown.request_shutdown();
+    let _ = server_handle.await;
+    result.unwrap();
+}

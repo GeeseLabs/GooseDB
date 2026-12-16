@@ -69,15 +69,15 @@ fn named_relation(i: Grammar<'_>) -> Parsed<'_, TableFactor> {
     .map(|t| Ident::with_quote('\'', t.value()).into());
     let args = enclosed_list("(", ")", expression::function_argument, true)
         .map(|args| TableFunctionArgs { args });
-    let snapshot = token_if(
-        |t| t.kind == Kind::Number && t.text.bytes().all(|b| b.is_ascii_digit()),
-        "Expected an Iceberg snapshot ID",
-    )
-    .map(|t| ValueWithSpan {
-        value: Value::Number(t.value()),
-        span: Some(t.span),
-    });
-    let version = rule! {"VERSION" ~ "AS" ~ "OF" ~ ^#snapshot}.map(|(_, _, _, id)| id);
+    let for_version = rule! {"FOR" ~ "VERSION" ~ ^"AS" ~ ^"OF" ~ ^#expr}
+        .map(|(_, _, _, _, expr)| TableVersion::Version(Box::new(expr)));
+    let for_timestamp = rule! {"FOR" ~ "TIMESTAMP" ~ ^"AS" ~ ^"OF" ~ ^#expr}
+        .map(|(_, _, _, _, expr)| TableVersion::Timestamp(Box::new(expr)));
+    let bare_version = rule! {"VERSION" ~ "AS" ~ "OF" ~ ^#expr}
+        .map(|(_, _, _, expr)| TableVersion::Version(Box::new(expr)));
+    let bare_timestamp = rule! {"TIMESTAMP" ~ "AS" ~ "OF" ~ ^#expr}
+        .map(|(_, _, _, expr)| TableVersion::Timestamp(Box::new(expr)));
+    let version = rule! {#for_version | #for_timestamp | #bare_version | #bare_timestamp};
     rule! {(#path | #name) ~ #args? ~ #version? ~ #opt_alias}
         .map(|(name, args, version, alias)| TableFactor::Table {
             name,
