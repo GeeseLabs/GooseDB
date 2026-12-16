@@ -61,16 +61,33 @@ impl Value {
         }
     }
 
+    #[inline]
+    fn decode_at(&self, row: usize) -> Option<goose_vector::DecodedRow<'_>> {
+        match self {
+            Self::Column(v) => v.decoded_row(row),
+            Self::Literal(v) => Some(goose_vector::DecodedRow::Constant(v)),
+            Self::Compact { vector, offsets } => vector.decoded_row(offsets[row]),
+        }
+    }
+
+    #[inline]
+    fn typed_at<T>(
+        &self,
+        row: usize,
+        from_flat: impl FnOnce(&FlatVector, usize) -> Option<T>,
+        from_const: impl FnOnce(&ScalarValue) -> Option<T>,
+    ) -> Option<Option<T>> {
+        match self.decode_at(row) {
+            None | Some(goose_vector::DecodedRow::Constant(ScalarValue::Null(_))) => Some(None),
+            Some(goose_vector::DecodedRow::Flat(flat, r)) => from_flat(flat, r).map(Some),
+            Some(goose_vector::DecodedRow::Constant(sv)) => from_const(sv).map(Some),
+        }
+    }
+
     pub(super) fn text_at(&self, row: usize) -> Option<&str> {
-        let decoded = match self {
-            Self::Column(v) => v.decoded_row(row)?,
-            Self::Literal(ScalarValue::Utf8(text)) => return Some(text),
-            Self::Literal(_) => return None,
-            Self::Compact { vector, offsets } => vector.decoded_row(offsets[row])?,
-        };
-        match decoded {
-            goose_vector::DecodedRow::Flat(FlatVector::Utf8 { views, buffers, .. }, row) => {
-                Some(views[row].as_str(buffers))
+        match self.decode_at(row)? {
+            goose_vector::DecodedRow::Flat(FlatVector::Utf8 { views, buffers, .. }, r) => {
+                Some(views[r].as_str(buffers))
             }
             goose_vector::DecodedRow::Constant(ScalarValue::Utf8(s)) => Some(s),
             _ => None,
@@ -79,160 +96,81 @@ impl Value {
 
     #[inline]
     pub(super) fn i64_at(&self, row: usize) -> Option<Option<i64>> {
-        let decoded = match self {
-            Self::Column(v) => match v.decoded_row(row) {
-                Some(pair) => pair,
-                None => return Some(None),
+        self.typed_at(
+            row,
+            |flat, r| match flat {
+                FlatVector::Int64 { values, .. } => Some(values[r]),
+                _ => None,
             },
-            Self::Literal(ScalarValue::Int64(v)) => return Some(Some(*v)),
-            Self::Literal(ScalarValue::Null(_)) => return Some(None),
-            Self::Literal(_) => return None,
-            Self::Compact { vector, offsets } => match vector.decoded_row(offsets[row]) {
-                Some(pair) => pair,
-                None => return Some(None),
+            |sv| match sv {
+                ScalarValue::Int64(v) => Some(*v),
+                _ => None,
             },
-        };
-        match decoded {
-            goose_vector::DecodedRow::Flat(FlatVector::Int64 { values, .. }, row) => {
-                Some(Some(values[row]))
-            }
-            goose_vector::DecodedRow::Constant(ScalarValue::Int64(v)) => Some(Some(*v)),
-            goose_vector::DecodedRow::Constant(ScalarValue::Null(_)) => Some(None),
-            _ => None,
-        }
+        )
     }
 
     #[inline]
     pub(super) fn i32_at(&self, row: usize) -> Option<Option<i32>> {
-        let decoded = match self {
-            Self::Column(v) => match v.decoded_row(row) {
-                Some(pair) => pair,
-                None => return Some(None),
+        self.typed_at(
+            row,
+            |flat, r| match flat {
+                FlatVector::Int32 { values, .. } => Some(values[r]),
+                _ => None,
             },
-            Self::Literal(ScalarValue::Int32(v)) => return Some(Some(*v)),
-            Self::Literal(ScalarValue::Null(_)) => return Some(None),
-            Self::Literal(_) => return None,
-            Self::Compact { vector, offsets } => match vector.decoded_row(offsets[row]) {
-                Some(pair) => pair,
-                None => return Some(None),
+            |sv| match sv {
+                ScalarValue::Int32(v) => Some(*v),
+                _ => None,
             },
-        };
-        match decoded {
-            goose_vector::DecodedRow::Flat(FlatVector::Int32 { values, .. }, row) => {
-                Some(Some(values[row]))
-            }
-            goose_vector::DecodedRow::Constant(ScalarValue::Int32(v)) => Some(Some(*v)),
-            goose_vector::DecodedRow::Constant(ScalarValue::Null(_)) => Some(None),
-            _ => None,
-        }
+        )
     }
 
     #[inline]
     pub(super) fn exact_f64_at(&self, row: usize) -> Option<Option<f64>> {
-        let decoded = match self {
-            Self::Column(v) => match v.decoded_row(row) {
-                Some(pair) => pair,
-                None => return Some(None),
+        self.typed_at(
+            row,
+            |flat, r| match flat {
+                FlatVector::Float64 { values, .. } => Some(values[r]),
+                _ => None,
             },
-            Self::Literal(ScalarValue::Float64(v)) => return Some(Some(*v)),
-            Self::Literal(ScalarValue::Null(_)) => return Some(None),
-            Self::Literal(_) => return None,
-            Self::Compact { vector, offsets } => match vector.decoded_row(offsets[row]) {
-                Some(pair) => pair,
-                None => return Some(None),
+            |sv| match sv {
+                ScalarValue::Float64(v) => Some(*v),
+                _ => None,
             },
-        };
-        match decoded {
-            goose_vector::DecodedRow::Flat(FlatVector::Float64 { values, .. }, row) => {
-                Some(Some(values[row]))
-            }
-            goose_vector::DecodedRow::Constant(ScalarValue::Float64(v)) => Some(Some(*v)),
-            goose_vector::DecodedRow::Constant(ScalarValue::Null(_)) => Some(None),
-            _ => None,
-        }
+        )
     }
 
     #[inline]
     pub(super) fn float_f64_at(&self, row: usize) -> Option<Option<f64>> {
-        let decoded = match self {
-            Self::Column(v) => match v.decoded_row(row) {
-                Some(pair) => pair,
-                None => return Some(None),
+        self.typed_at(
+            row,
+            |flat, r| match flat {
+                FlatVector::Float64 { values, .. } => Some(values[r]),
+                FlatVector::Float32 { values, .. } => Some(f64::from(values[r])),
+                _ => None,
             },
-            Self::Literal(ScalarValue::Float64(v)) => return Some(Some(*v)),
-            Self::Literal(ScalarValue::Float32(v)) => return Some(Some(f64::from(*v))),
-            Self::Literal(ScalarValue::Null(_)) => return Some(None),
-            Self::Literal(_) => return None,
-            Self::Compact { vector, offsets } => match vector.decoded_row(offsets[row]) {
-                Some(pair) => pair,
-                None => return Some(None),
+            |sv| match sv {
+                ScalarValue::Float64(v) => Some(*v),
+                ScalarValue::Float32(v) => Some(f64::from(*v)),
+                _ => None,
             },
-        };
-        match decoded {
-            goose_vector::DecodedRow::Flat(FlatVector::Float64 { values, .. }, row) => {
-                Some(Some(values[row]))
-            }
-            goose_vector::DecodedRow::Flat(FlatVector::Float32 { values, .. }, row) => {
-                Some(Some(f64::from(values[row])))
-            }
-            goose_vector::DecodedRow::Constant(ScalarValue::Float64(v)) => Some(Some(*v)),
-            goose_vector::DecodedRow::Constant(ScalarValue::Float32(v)) => {
-                Some(Some(f64::from(*v)))
-            }
-            goose_vector::DecodedRow::Constant(ScalarValue::Null(_)) => Some(None),
-            _ => None,
-        }
+        )
     }
 
     #[inline]
     pub(super) fn numeric_f64_at(&self, row: usize) -> Option<Option<f64>> {
-        let decoded = match self {
-            Self::Column(v) => match v.decoded_row(row) {
-                Some(pair) => pair,
-                None => return Some(None),
+        self.typed_at(
+            row,
+            |flat, r| match flat {
+                FlatVector::Float64 { values, .. } => Some(values[r]),
+                FlatVector::Float32 { values, .. } => Some(f64::from(values[r])),
+                other => goose_vector::for_each_int_flat!(
+                    other,
+                    |values, _| Some(values[r] as f64),
+                    None
+                ),
             },
-            Self::Literal(ScalarValue::Null(_)) => return Some(None),
-            Self::Literal(v) => return super::scalar_as_f64(v).map(Some),
-            Self::Compact { vector, offsets } => match vector.decoded_row(offsets[row]) {
-                Some(pair) => pair,
-                None => return Some(None),
-            },
-        };
-        match decoded {
-            goose_vector::DecodedRow::Flat(FlatVector::Float64 { values, .. }, row) => {
-                Some(Some(values[row]))
-            }
-            goose_vector::DecodedRow::Flat(FlatVector::Float32 { values, .. }, row) => {
-                Some(Some(f64::from(values[row])))
-            }
-            goose_vector::DecodedRow::Flat(FlatVector::Int64 { values, .. }, row) => {
-                Some(Some(values[row] as f64))
-            }
-            goose_vector::DecodedRow::Flat(FlatVector::Int32 { values, .. }, row) => {
-                Some(Some(f64::from(values[row])))
-            }
-            goose_vector::DecodedRow::Flat(FlatVector::Int16 { values, .. }, row) => {
-                Some(Some(f64::from(values[row])))
-            }
-            goose_vector::DecodedRow::Flat(FlatVector::Int8 { values, .. }, row) => {
-                Some(Some(f64::from(values[row])))
-            }
-            goose_vector::DecodedRow::Flat(FlatVector::UInt64 { values, .. }, row) => {
-                Some(Some(values[row] as f64))
-            }
-            goose_vector::DecodedRow::Flat(FlatVector::UInt32 { values, .. }, row) => {
-                Some(Some(f64::from(values[row])))
-            }
-            goose_vector::DecodedRow::Flat(FlatVector::UInt16 { values, .. }, row) => {
-                Some(Some(f64::from(values[row])))
-            }
-            goose_vector::DecodedRow::Flat(FlatVector::UInt8 { values, .. }, row) => {
-                Some(Some(f64::from(values[row])))
-            }
-            goose_vector::DecodedRow::Constant(ScalarValue::Null(_)) => Some(None),
-            goose_vector::DecodedRow::Constant(other) => super::scalar_as_f64(other).map(Some),
-            _ => None,
-        }
+            super::scalar_as_f64,
+        )
     }
 }
 
