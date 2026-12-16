@@ -154,9 +154,10 @@ goose profile export ./capture-dir --out report.html [--no-sql]
 | `goose flock ls` | `--json`/`--format json` | Lists running shared local Flocks. |
 | `goose flock status <NAME>` | `--json`/`--format json` | Queries live coordinator and healthy worker counts for a local Flock. |
 | `goose flock down <NAME>` | `--json`/`--format json` | Drains and stops a running local Flock and cleans up its state directory. |
-| `goose workspace check [FILE]` | `--profile NAME`, `--posture trusted\|remote`, `--format text\|json` | Validates syntax, secret references, scopes, and endpoint posture offline (auto-discovered by default). |
-| `goose workspace plan [FILE]` | `--profile NAME`, `--posture trusted\|remote`, `--format text\|json` | Lists declared mounts, tables and views, and redacted credential sources. |
+| `goose workspace check [FILE]` | `--online`, `--profile NAME`, `--posture trusted\|remote`, `--format text\|json` | Validates offline by default. Add `--online` to check read access. |
+| `goose workspace plan [FILE]` | `--profile NAME`, `--posture trusted\|remote`, `--format text\|json` | Prints the resolved workspace and field origins with literal credentials masked. |
 | `goose workspace init [FILE]` | Default `Goosefile.toml` | Creates a starter without overwriting existing files. |
+| `goose workspace save [FILE]` | `-w SOURCE`, `--profile NAME`, `-c DECLARATIONS` | Export to a new file (default `Goosefile.toml`). |
 | `goose workspace diff OLD NEW` | `--profile NAME` | Lists changed resources. |
 | `goose workspace schema` | — | Prints JSON Schema. |
 
@@ -206,7 +207,7 @@ Unknown TOML keys fail validation immediately. Byte-size strings accept integer 
 
 ## Interactive REPL Dot-Commands
 
-Start the REPL by running `goose` or `goose sql` without `-c`, `-f`, or positional SQL. Enter `USE`, `SET` or `UNSET` at the prompt. Load catalogs and credentials from a [Goosefile](./workspace-dsl.md) with `.workspace load FILE`.
+Start the REPL by running `goose` or `goose sql` without `-c`, `-f`, or positional SQL. The local prompt accepts `ATTACH`, `DETACH`, `CREATE VIEW`, `DROP VIEW`, `USE`, `SET` and `UNSET`. Load catalogs and credentials from a [Goosefile](./workspace-dsl.md) with `.workspace load FILE`.
 
 | Group | Command | Aliases | Behavior |
 | --- | --- | --- | --- |
@@ -217,7 +218,7 @@ Start the REPL by running `goose` or `goose sql` without `-c`, `-f`, or position
 | **Catalog** | `.describe <table>` | — | Run `DESCRIBE <table>`. |
 | **Catalog** | `.summarize <table>` | — | Run `SUMMARIZE <table>`. |
 | **Settings** | `.settings [key]` | — | Inspect effective SQL session settings (`timezone`, `stage_execution_mode`) and their sources. |
-| **Workspace** | `.workspace [show\|init [path]\|load <file>\|reset]` | — | Show redacted workspace state, scaffold a `Goosefile`, load a file, or reset interactive edits. |
+| **Workspace** | `.workspace [show\|init [path]\|load <file>\|save [path]\|reset]` | — | Show redacted workspace state, scaffold a `Goosefile`, load a file, save the current session, or reset interactive edits. |
 | **Display** | `.mode [format]` | `.format` | Show or change the active output format. |
 | **Display** | `.maxrows [N\|off]` | — | Cap displayed rows in human-formatted modes (default `40` on a TTY). |
 | **Display** | `.width [cols\|auto]` | — | Override terminal wrap width. |

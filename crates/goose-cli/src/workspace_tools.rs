@@ -14,6 +14,7 @@
 
 use std::io::Write;
 use std::io::{self};
+use std::path::Path;
 use std::path::PathBuf;
 
 use clap::Args;
@@ -21,6 +22,7 @@ use clap::Subcommand;
 use clap::ValueEnum;
 use goose_io::workspace::TrustPosture;
 use goose_io::workspace::WorkspaceFormat;
+use goose_io::workspace::WorkspaceSpec;
 use goose_io::workspace::{self};
 use serde_json::json;
 
@@ -33,8 +35,27 @@ pub enum Tools {
         #[arg(default_value = "Goosefile.toml")]
         file: PathBuf,
     },
-    /// Check declarations without materializing credentials
-    Check(Inspect),
+    /// Validate a workspace offline or probe its data sources
+    Check {
+        #[command(flatten)]
+        inspect: Inspect,
+        /// Resolve credentials, bind tables and views, and check catalog read access
+        #[arg(long)]
+        online: bool,
+    },
+    /// Export the resolved workspace and optional session declarations
+    Save {
+        #[arg(default_value = "Goosefile.toml")]
+        path: PathBuf,
+        /// Source Goosefile (defaults to local discovery)
+        #[arg(short = 'w', long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        profile: Option<String>,
+        /// Apply session declarations before saving, without running queries
+        #[arg(short, long)]
+        command: Vec<String>,
+    },
     /// Print a redacted workspace
     Plan(Inspect),
     /// Compare two resolved workspaces
@@ -69,12 +90,117 @@ enum Format {
     Json,
 }
 
+fn online(
+    spec: &WorkspaceSpec,
+    path: Option<&Path>,
+    posture: TrustPosture,
+) -> exn::Result<(), CliError> {
+    let mut context = goose_dataframe::SessionContext::new();
+    context
+        .apply_workspace(spec, posture)
+        .map_err(CliError::from_dataframe)?;
+    let mut computes = std::collections::BTreeSet::new();
+    for (name, catalog) in &spec.catalogs {
+        if let Some(compute) = catalog.compute() {
+            computes.insert(compute);
+        } else {
+            context.list_mounted_tables(name, None).map_err(|e| {
+                CliError::invalid_arg(format!("Cannot read catalog {name}: {}", e.message))
+            })?;
+        }
+    }
+    if !computes.is_empty() {
+        let path = path.ok_or_else(|| {
+            CliError::invalid_arg("Specify a Goosefile explicitly to check remote compute")
+        })?;
+        let settings = crate::config::client::ClientSettings::resolve(
+            &crate::cli::SqlOptions {
+                workspace: Some(path.display().to_string()),
+                ..Default::default()
+            },
+            false,
+            false,
+        )?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| CliError::internal(e.to_string()))?;
+        for name in computes {
+            runtime.block_on(async {
+                crate::sql::compute_remote(&settings.compute, name)?
+                    .check_connection()
+                    .await
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn export(
+    path: &Path,
+    source: Option<&Path>,
+    profile: Option<&str>,
+    commands: &[String],
+) -> exn::Result<String, CliError> {
+    let source = match source {
+        Some(file) => Some(file.to_owned()),
+        None => workspace::discover_in_dir(".").map_err(CliError::from_io)?,
+    };
+    let baseline = match source {
+        Some(file) => {
+            workspace::load_from_path(file, profile, TrustPosture::TrustedHost)
+                .map_err(CliError::from_io)?
+                .spec
+        }
+        None if profile.is_some() => {
+            exn::bail!(CliError::invalid_arg("A profile requires a Goosefile"))
+        }
+        None => WorkspaceSpec::default(),
+    };
+    let mut spec = baseline.clone();
+    let mut layers = crate::workspace::SessionSettings {
+        baseline: baseline.defaults.clone(),
+        ..Default::default()
+    };
+    for command in commands {
+        for range in goose_control::split_sql_statement_ranges(command) {
+            let text = command[range].trim();
+            let mut proposed = None;
+            if !text.starts_with('.') {
+                crate::workspace::edit(
+                    text,
+                    &spec,
+                    &baseline,
+                    &mut layers,
+                    TrustPosture::TrustedHost,
+                    &mut io::sink(),
+                    |next| {
+                        proposed = Some(next);
+                        Ok(())
+                    },
+                )?;
+            }
+            spec = proposed.ok_or_else(|| {
+                CliError::invalid_arg("Expected a session declaration for workspace save")
+            })?;
+        }
+    }
+    crate::workspace::save(path, &spec)?;
+    Ok(format!("Saved {}", path.display()))
+}
+
 fn execute(args: &Tools) -> exn::Result<String, CliError> {
     match args {
         Tools::Init { file } => {
             crate::workspace::init(file)?;
             Ok(format!("Created {}", file.display()))
         }
+        Tools::Save {
+            path,
+            workspace,
+            profile,
+            command,
+        } => export(path, workspace.as_deref(), profile.as_deref(), command),
         Tools::Schema => serde_json::to_string_pretty(&workspace::json_schema())
             .map_err(|_| CliError::internal("Cannot render schema").into()),
         Tools::Diff { old, new, profile } => {
@@ -84,7 +210,7 @@ fn execute(args: &Tools) -> exn::Result<String, CliError> {
             };
             Ok(workspace::diff(&read(old)?.spec, &read(new)?.spec).to_string())
         }
-        Tools::Plan(opts) | Tools::Check(opts) => {
+        Tools::Plan(opts) | Tools::Check { inspect: opts, .. } => {
             let path = match &opts.file {
                 Some(p) => p.clone(),
                 None => workspace::discover_in_dir(".")
@@ -95,19 +221,40 @@ fn execute(args: &Tools) -> exn::Result<String, CliError> {
                 Posture::Trusted => TrustPosture::TrustedHost,
                 Posture::Remote => TrustPosture::RemoteUntrusted,
             };
-            let loaded = workspace::load_from_path(&path, opts.profile.as_deref(), posture)
-                .map_err(CliError::from_io)?;
-            if matches!(args, Tools::Check(_)) {
+            let profile = opts.profile.as_deref();
+            if let Tools::Check { online: probe, .. } = args {
+                let loaded = workspace::load_from_path(&path, profile, posture.clone())
+                    .map_err(CliError::from_io)?;
+                if *probe {
+                    online(&loaded.spec, opts.file.as_deref(), posture)?;
+                }
                 return Ok(match opts.format {
                     Format::Text => format!("{}: OK", path.display()),
-                    Format::Json => json!({"file":path,"valid":true,"diagnostics":[]}).to_string(),
+                    Format::Json => {
+                        json!({"file":path,"valid":true,"online":probe,"diagnostics":[]})
+                            .to_string()
+                    }
                 });
             }
-            let format = match opts.format {
-                Format::Json => WorkspaceFormat::Json,
-                Format::Text => WorkspaceFormat::Toml,
-            };
-            workspace::to_string(&loaded.spec.redacted(), format).map_err(CliError::from_io)
+            let (loaded, sources) =
+                workspace::load_with_sources(&path, profile, posture).map_err(CliError::from_io)?;
+            let spec = loaded.spec.redacted();
+            match opts.format {
+                Format::Json => {
+                    let mut result = json!(spec);
+                    result["sources"] = json!(sources);
+                    Ok(result.to_string())
+                }
+                Format::Text => {
+                    let mut text = workspace::to_string(&spec, WorkspaceFormat::Toml)
+                        .map_err(CliError::from_io)?;
+                    text.push_str("\n# Field sources\n");
+                    for (key, source) in sources {
+                        text.push_str(&format!("# {key:?} <- {source:?}\n"));
+                    }
+                    Ok(text)
+                }
+            }
         }
     }
 }
@@ -116,7 +263,7 @@ pub fn run(args: &Tools) -> i32 {
     let (output, status) = match execute(args) {
         Ok(text) => (text, 0),
         Err(e) => {
-            if let Tools::Check(opts) | Tools::Plan(opts) = args
+            if let Tools::Check { inspect: opts, .. } | Tools::Plan(opts) = args
                 && matches!(opts.format, Format::Json)
             {
                 (

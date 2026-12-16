@@ -760,3 +760,180 @@ fn explain_json_prints_one_document() {
         );
     }
 }
+
+#[test]
+fn workspace_online_reads_catalogs_and_binds_views_only_on_request() {
+    let home = CliFixture::new();
+    let path = home.0.join("Goosefile.toml");
+    std::fs::write(&path, "[catalogs.events]\nuri='./data'\n").unwrap();
+    let check = |flags: &[&str]| {
+        command(&home.0)
+            .args(["workspace", "check"])
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+    assert!(check(&[]).status.success());
+    let denied = check(&["--online", "--format", "json"]);
+    assert!(!denied.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&denied.stdout).unwrap();
+    assert!(
+        report["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("events"),
+        "{report}"
+    );
+    std::fs::create_dir(home.0.join("data")).unwrap();
+    assert!(check(&["--online"]).status.success());
+    std::fs::write(&path, "[views.bad]\nsql='SELECT * FROM absent_source'").unwrap();
+    assert!(!check(&["--online"]).status.success());
+    std::fs::write(
+        &path,
+        "[auth.local]\ntype='bearer'\ntoken.file='missing.txt'",
+    )
+    .unwrap();
+    assert!(check(&[]).status.success());
+    assert!(!check(&["--online"]).status.success());
+}
+
+#[test]
+fn workspace_plan_and_save_preserve_sources_and_reject_embedded_credentials() {
+    let home = CliFixture::new();
+    let run = |args: &[&str]| {
+        command(&home.0)
+            .arg("workspace")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    std::fs::write(home.0.join("base.toml"), "[catalogs.raw]\nuri='./data'\n[auth.storage]\ntype='bearer'\ntoken.env='TEST_SOURCE_TOKEN'").unwrap();
+    std::fs::write(
+        home.0.join("Goosefile.toml"),
+        "include=['base.toml']\n[profiles.qa.catalogs.raw]\ndescription='orders'",
+    )
+    .unwrap();
+    let result = run(&["plan", "--profile", "qa", "--format", "json"]);
+    assert!(result.status.success(), "{result:?}");
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["catalogs"]["raw"]["description"], "orders");
+    assert!(
+        report["sources"]["/catalogs/raw/description"]
+            .as_str()
+            .unwrap()
+            .contains("profile qa")
+    );
+    assert!(
+        report["sources"]["/auth/storage/token/env"]
+            .as_str()
+            .unwrap()
+            .ends_with("base.toml")
+    );
+    let saved = run(&["save", "export.toml", "--profile", "qa"]);
+    assert!(saved.status.success(), "{saved:?}");
+    let text = std::fs::read_to_string(home.0.join("export.toml")).unwrap();
+    assert!(
+        text.contains("TEST_SOURCE_TOKEN") && text.contains("orders") && !text.contains("include")
+    );
+    assert!(!run(&["save", "export.toml"]).status.success());
+    assert_eq!(
+        std::fs::read_to_string(home.0.join("export.toml")).unwrap(),
+        text
+    );
+    std::fs::write(
+        home.0.join("private.toml"),
+        "[auth.demo]\ntype='bearer'\ntoken.literal='example-canary'",
+    )
+    .unwrap();
+    let rejected = run(&["save", "bad.toml", "-w", "private.toml"]);
+    assert!(!rejected.status.success());
+    assert!(!String::from_utf8_lossy(&rejected.stderr).contains("example-canary"));
+    assert!(!home.0.join("bad.toml").exists());
+}
+
+#[test]
+fn workspace_session_save_roundtrips_active_catalogs_views_and_settings() {
+    let home = CliFixture::new();
+    std::fs::create_dir(home.0.join("my data")).unwrap();
+    std::fs::write(home.0.join("my data/sales.csv"), "id\n1\n2\n").unwrap();
+    let commands = "ATTACH 'my data' AS lake; USE lake; SET timezone = 'UTC'; CREATE VIEW totals AS SELECT count(*) AS n FROM lake.sales;";
+    let out = pipe(
+        command(&home.0),
+        &["sql", "--no-workspace", "--format", "jsonl"],
+        &format!("{commands}\n.workspace save\n"),
+    );
+    assert!(out.contains("Saved"), "{out}");
+    std::fs::write(home.0.join("empty.toml"), "").unwrap();
+    let saved = command(&home.0)
+        .args([
+            "workspace",
+            "save",
+            "other.toml",
+            "-c",
+            commands,
+            "-w",
+            "empty.toml",
+        ])
+        .output()
+        .unwrap();
+    assert!(saved.status.success(), "{saved:?}");
+    for file in ["Goosefile.toml", "other.toml"] {
+        let content = std::fs::read_to_string(home.0.join(file)).unwrap();
+        assert!(
+            content.contains("UTC") && content.contains("lake"),
+            "{content}"
+        );
+        let result = command(&home.0)
+            .args([
+                "sql",
+                "-w",
+                file,
+                "--format",
+                "jsonl",
+                "-c",
+                "SELECT * FROM totals",
+            ])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), r#"{"n":2}"#);
+    }
+}
+
+#[test]
+fn workspace_online_contacts_named_compute_only_for_explicit_files() {
+    let home = CliFixture::new();
+    let (_server, endpoint) = start_server(command(&home.0), &["--token", "fixture-token"]);
+    let config = home.0.join("config/goose");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("fixture.token"), "fixture-token\n").unwrap();
+    std::fs::write(
+        config.join("config.toml"),
+        format!("[connection.pool]\nendpoint='{endpoint}'\ntoken_file='fixture.token'\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        home.0.join("Goosefile.toml"),
+        "[catalogs.prod]\ntype='remote'\ncompute='pool'\n",
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        command(&home.0)
+            .env("XDG_CONFIG_HOME", home.0.join("config"))
+            .env_remove("GOOSE_NO_CONFIG")
+            .env_remove("GOOSE_CONFIG")
+            .env_remove("GOOSE_CONNECTION")
+            .args(["workspace", "check", "--online"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let implicit = run(&[]);
+    assert!(!implicit.status.success());
+    assert!(
+        String::from_utf8_lossy(&implicit.stderr).contains("explicitly"),
+        "{implicit:?}"
+    );
+    let explicit = run(&["Goosefile.toml"]);
+    assert!(explicit.status.success(), "{explicit:?}");
+}

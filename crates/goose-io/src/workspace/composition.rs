@@ -236,6 +236,9 @@ fn validate_section_patches(
             _ => &[],
         };
         for key in fields.keys() {
+            if section == "catalogs" && key == "description" {
+                continue;
+            }
             if !allowed.contains(&key.as_str()) {
                 return Err(IoError::invalid_sql(format!(
                     "unknown field `{key}` in profile {section} patch"
@@ -411,11 +414,72 @@ pub(super) fn anchor(
     Ok(())
 }
 
+/// Field origins use JSON pointers so names containing dots remain unambiguous.
+/// Keep only field names and locations here, never credential values.
+#[derive(Default)]
+struct Origins<'a> {
+    profile: Option<&'a str>,
+    base: BTreeMap<String, String>,
+    overrides: BTreeMap<String, String>,
+}
+
+fn visit_fields(value: &Value, prefix: &str, visit: &mut impl FnMut(&str)) {
+    if let Some(fields) = value.as_object() {
+        for (key, child) in fields {
+            if prefix.is_empty() && matches!(key.as_str(), "profiles" | "include") {
+                continue;
+            }
+            let key = if prefix == "/defaults" && key == "database" {
+                "use".to_owned()
+            } else {
+                key.replace('~', "~0").replace('/', "~1")
+            };
+            visit_fields(child, &format!("{prefix}/{key}"), visit);
+        }
+    } else if !value.is_null() {
+        visit(prefix);
+    }
+}
+
+impl Origins<'_> {
+    fn record(&mut self, document: &Value, path: &Path) {
+        let file = path.display().to_string();
+        visit_fields(document, "", &mut |key| {
+            self.base.insert(key.to_owned(), file.clone());
+        });
+        if let Some(name) = self.profile
+            && let Some(patch) = document.get("profiles").and_then(|p| p.get(name))
+        {
+            visit_fields(patch, "", &mut |key| {
+                self.overrides
+                    .insert(key.to_owned(), format!("{file} (profile {name})"));
+            });
+        }
+    }
+
+    fn effective(mut self, spec: &WorkspaceSpec) -> BTreeMap<String, String> {
+        self.base.append(&mut self.overrides);
+        let mut fields = BTreeMap::new();
+        visit_fields(&serde_json::json!(spec.redacted()), "", &mut |key| {
+            let origin = self.base.remove(key).unwrap_or_else(|| {
+                if key.starts_with("/catalogs/") && key.ends_with("/type") {
+                    "inferred from uri".into()
+                } else {
+                    "default".into()
+                }
+            });
+            fields.insert(key.to_owned(), origin);
+        });
+        fields
+    }
+}
+
 fn compose(
     path: &Path,
     posture: &TrustPosture,
     active: &mut BTreeSet<PathBuf>,
     result: &mut WorkspaceSpec,
+    mut origins: Option<&mut Origins<'_>>,
 ) -> exn::Result<(), IoError> {
     posture.check_document(path)?;
     let resolved = LocalPathPolicy::resolve_path(path)?;
@@ -432,6 +496,15 @@ fn compose(
         .parent()
         .ok_or_else(|| IoError::invalid_sql("Missing Goosefile directory"))?;
     let mut document = codec::read_document(path)?;
+    // Defer recording until after includes so the parent wins.
+    let mut local = origins.as_ref().map(|o| Origins {
+        profile: o.profile,
+        ..Default::default()
+    });
+    if let Some(fields) = &mut local {
+        fields.record(&document, &resolved);
+    }
+    codec::infer_catalogs(&mut document);
     anchor(&mut document, dir, posture)?;
     if let Some(profiles) = document.get_mut("profiles").and_then(Value::as_object_mut) {
         for profile in profiles.values_mut() {
@@ -445,7 +518,17 @@ fn compose(
                 "Remote workspaces cannot include host files"
             ));
         }
-        compose(&dir.join(include), posture, active, result)?;
+        compose(
+            &dir.join(include),
+            posture,
+            active,
+            result,
+            origins.as_deref_mut(),
+        )?;
+    }
+    if let (Some(origins), Some(mut local)) = (origins, local) {
+        origins.base.append(&mut local.base);
+        origins.overrides.append(&mut local.overrides);
     }
     active.remove(&resolved);
     result.merge(spec)
@@ -464,8 +547,32 @@ pub fn load_from_path(
     profile: Option<&str>,
     posture: TrustPosture,
 ) -> exn::Result<LoadedWorkspace, IoError> {
+    load(path.as_ref(), profile, posture, None)
+}
+
+/// Resolve exactly as for execution, recording origins only when requested.
+pub fn load_with_sources(
+    path: &Path,
+    profile: Option<&str>,
+    posture: TrustPosture,
+) -> exn::Result<(LoadedWorkspace, BTreeMap<String, String>), IoError> {
+    let mut origins = Origins {
+        profile,
+        ..Default::default()
+    };
+    let loaded = load(path, profile, posture, Some(&mut origins))?;
+    let fields = origins.effective(&loaded.spec);
+    Ok((loaded, fields))
+}
+
+fn load(
+    path: &Path,
+    profile: Option<&str>,
+    posture: TrustPosture,
+    origins: Option<&mut Origins<'_>>,
+) -> exn::Result<LoadedWorkspace, IoError> {
     let mut spec = WorkspaceSpec::default();
-    compose(path.as_ref(), &posture, &mut BTreeSet::new(), &mut spec)?;
+    compose(path, &posture, &mut BTreeSet::new(), &mut spec, origins)?;
     let spec = spec.resolve_profile(profile)?;
     let warnings = spec.validate(posture)?;
     Ok(LoadedWorkspace { spec, warnings })

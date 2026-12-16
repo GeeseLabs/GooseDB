@@ -41,7 +41,7 @@ goose workspace diff base.toml candidate.toml
 goose workspace schema
 ```
 
-生成模板不会覆盖现有文件。检查和预览不会读取凭据。远端作业只接受已解析的工作区，不能引用主机文件、环境变量或本地目录。
+生成模板不会覆盖现有文件。默认检查和预览不会读取凭据。远端作业只接受已解析的工作区，不能引用主机文件、环境变量或本地目录。
 
 ## 在同一会话使用本地与远程目录
 
@@ -52,3 +52,24 @@ goose workspace schema
 type = "remote"
 compute = "sg"
 ```
+
+## 检查字段来源和读取权限
+
+目录、表、视图都支持可选的 `description`，可记录业务口径或注意事项。没有文件后缀或以斜杠结尾的本地路径推断为目录。带后缀的目录请写成 `archive.2026/` 或显式指定类型，单个数据文件请放在 `tables` 下。
+
+使用 `plan --format json` 查看合并后的工作区和字段来源 `sources`。键使用 JSON Pointer，例如 `/catalogs/raw/uri`。来源标注文件、选中的配置、推断或默认值。凭据保留环境变量名或文件路径，明文值脱敏。
+
+`goose workspace check Goosefile.toml --online` 实际解析凭据、打开表、绑定视图并列出目录内容。检查远程计算时需显式指定文件，以核验已配置连接的作业列表读取权限。检查不会写入数据，也不能证明有写权限。
+
+## 保存会话
+
+在本地 REPL 中输入以下命令。
+
+```text
+ATTACH './events' AS raw;
+CREATE VIEW recent AS SELECT * FROM raw.events LIMIT 10;
+SET timezone = 'UTC';
+.workspace save snapshot.toml
+```
+
+省略路径时保存到 `Goosefile.toml`。命令行可用 `goose workspace save snapshot.toml -w base.toml --profile batch -c "SET timezone = 'UTC'"` 导出选定配置，可重复使用 `-c` 添加会话声明。导出不会执行查询、复制数据或保存临时表。已存在的目标文件或明文凭据会导致导出失败。请使用环境变量或文件引用。

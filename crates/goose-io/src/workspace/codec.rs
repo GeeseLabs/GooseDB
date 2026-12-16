@@ -218,7 +218,7 @@ fn stringify_large_byte_sizes_for_toml(value: &mut Value) {
 // Keep decoder snippets and unexpected scalar values out of diagnostics.
 pub(super) fn document(src: &str, format: WorkspaceFormat) -> exn::Result<Value, IoError> {
     let src = src.trim_start_matches('\u{feff}');
-    let CheckedValue(mut value) = match format {
+    let CheckedValue(value) = match format {
         WorkspaceFormat::Toml => toml::from_str::<CheckedValue>(src).map_err(|e| {
             IoError::invalid_sql(format!(
                 "Invalid TOML at byte {}",
@@ -251,6 +251,10 @@ pub(super) fn document(src: &str, format: WorkspaceFormat) -> exn::Result<Value,
             "Unsupported Goosefile version, expected version 1"
         ));
     }
+    Ok(value)
+}
+
+pub(super) fn infer_catalogs(value: &mut Value) {
     if let Some(catalogs) = value.get_mut("catalogs").and_then(Value::as_object_mut) {
         for catalog in catalogs.values_mut() {
             if catalog.get("type").is_some() {
@@ -261,7 +265,11 @@ pub(super) fn document(src: &str, format: WorkspaceFormat) -> exn::Result<Value,
             };
             let kind = if uri.ends_with(".goose") {
                 "goose"
-            } else if !uri.is_empty() && !uri.contains("://") && !uri.contains(':') {
+            } else if !uri.is_empty()
+                && !uri.contains("://")
+                && !uri.contains(':')
+                && (uri.ends_with('/') || Path::new(uri).extension().is_none())
+            {
                 "directory"
             } else {
                 continue;
@@ -269,7 +277,6 @@ pub(super) fn document(src: &str, format: WorkspaceFormat) -> exn::Result<Value,
             catalog["type"] = json!(kind);
         }
     }
-    Ok(value)
 }
 
 // On failure, replay the typed decoder over borrowed maps. Record only the
@@ -385,7 +392,9 @@ pub(super) fn decode_at<T: serde::de::DeserializeOwned>(
 
 /// Decode one document. References may point into other files until composition.
 pub fn parse_str(src: &str, format: WorkspaceFormat) -> exn::Result<WorkspaceSpec, IoError> {
-    decode(document(src, format)?)
+    let mut value = document(src, format)?;
+    infer_catalogs(&mut value);
+    decode(value)
 }
 
 /// Renders credentials as supplied. Call redacted() first for diagnostic output.

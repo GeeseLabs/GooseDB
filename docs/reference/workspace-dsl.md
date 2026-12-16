@@ -41,7 +41,7 @@ goose workspace diff base.toml candidate.toml
 goose workspace schema
 ```
 
-Initialization preserves existing files. Check and plan operate offline. Reference credentials under `auth` using an environment variable or file in a trusted configuration. See [Data sources](../guide/data-sources.md). An HTTP job accepts a resolved workspace object or text. Remote submissions cannot include host files, environment references, local paths or unresolved profiles.
+Initialization preserves existing files. The default check and plan operate offline. Reference credentials under `auth` using an environment variable or file in a trusted configuration. See [Data sources](../guide/data-sources.md). An HTTP job accepts a resolved workspace object or text. Remote submissions cannot include host files, environment references, local paths or unresolved profiles.
 
 ## Read local and remote catalogs in one session
 
@@ -52,3 +52,24 @@ Configure the connection separately on the client. This catalog routes reads fro
 type = "remote"
 compute = "sg"
 ```
+
+## Inspect field origins and read access
+
+Catalogs, tables and views accept an optional `description` for business definitions and caveats. Local paths with no extension or a trailing slash infer a directory. Use `archive.2026/` or an explicit type for a directory with a suffix. Declare individual data files under `tables`.
+
+`plan --format json` prints the resolved configuration with an additional `sources` map. The `sources` map uses JSON pointers such as `/catalogs/raw/uri` to identify the declaring file, profile, inference or default. Credential references retain the variable name or file path. Literal credentials are masked.
+
+`goose workspace check Goosefile.toml --online` resolves credentials, opens tables, binds views and lists catalog contents. For remote compute, specify the file explicitly to test access to the configured coordinator's job list. This read-only check cannot establish write access.
+
+## Save a session
+
+In the local REPL, enter the following commands.
+
+```text
+ATTACH './events' AS raw;
+CREATE VIEW recent AS SELECT * FROM raw.events LIMIT 10;
+SET timezone = 'UTC';
+.workspace save snapshot.toml
+```
+
+Omitting the destination saves to `Goosefile.toml`. Outside the REPL, use `goose workspace save snapshot.toml -w base.toml --profile batch -c "SET timezone = 'UTC'"`. Repeat `-c` for additional session declarations. Export never executes queries, copies data or persists temporary tables. It rejects existing destinations and literal credentials. Use environment or file references instead.

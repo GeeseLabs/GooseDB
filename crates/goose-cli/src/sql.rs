@@ -503,26 +503,9 @@ impl LocalSql {
         else {
             return Ok(None);
         };
-        if let Some(connection) = self.compute.get(&route.compute) {
-            let token = connection
-                .token_file
-                .as_deref()
-                .map(config::read_token)
-                .transpose()?;
-            let remote = client::Remote::from_endpoint_and_token(&connection.endpoint, token)?
-                .with_workspace(route.workspace)?;
-            return Ok(Some(remote));
-        }
-        if let Some((endpoint, token_file)) = crate::flock::lookup_live(&route.compute) {
-            let token = config::read_token(&token_file)?;
-            let remote = client::Remote::from_endpoint_and_token(&endpoint, Some(token))?
-                .with_workspace(route.workspace)?;
-            return Ok(Some(remote));
-        }
-        exn::bail!(CliError::invalid_arg(format!(
-            "Compute '{}' requires an explicit workspace (-w) and either a trusted named connection in user config/--config or a running local Flock ('goose flock up {}')",
-            route.compute, route.compute
-        )));
+        Ok(Some(
+            compute_remote(&self.compute, &route.compute)?.with_workspace(route.workspace)?,
+        ))
     }
 
     fn execute(
@@ -853,7 +836,29 @@ impl Connection {
     }
 }
 
-fn connection_words(input: &str) -> exn::Result<Vec<String>, CliError> {
+pub(crate) fn compute_remote(
+    connections: &ComputeConnections,
+    name: &str,
+) -> exn::Result<client::Remote, CliError> {
+    if let Some(connection) = connections.get(name) {
+        let token = connection
+            .token_file
+            .as_deref()
+            .map(config::read_token)
+            .transpose()?;
+        return client::Remote::from_endpoint_and_token(&connection.endpoint, token);
+    }
+    if let Some((endpoint, token_file)) = crate::flock::lookup_live(name) {
+        let token = config::read_token(&token_file)?;
+        return client::Remote::from_endpoint_and_token(&endpoint, Some(token));
+    }
+    exn::bail!(CliError::invalid_arg(format!(
+        "Compute '{}' requires an explicit workspace (-w) and either a trusted named connection in user config/--config or a running local Flock ('goose flock up {}')",
+        name, name
+    )));
+}
+
+pub(crate) fn connection_words(input: &str) -> exn::Result<Vec<String>, CliError> {
     let mut words = Vec::new();
     let mut chars = input.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -866,7 +871,7 @@ fn connection_words(input: &str) -> exn::Result<Vec<String>, CliError> {
                 match chars.next() {
                     Some(c) if c == ch => break,
                     Some(c) => word.push(c),
-                    None => exn::bail!(CliError::invalid_arg("Unclosed .connect argument")),
+                    None => exn::bail!(CliError::invalid_arg("Unclosed quoted argument")),
                 }
             }
             if chars.peek().is_some_and(|c| !c.is_whitespace()) {

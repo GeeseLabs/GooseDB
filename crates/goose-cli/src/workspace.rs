@@ -30,6 +30,14 @@ use crate::error::CliError;
 
 const MAX_SCRIPT_BYTES: usize = 8 << 20;
 
+fn output_format(path: &Path) -> exn::Result<WorkspaceFormat, CliError> {
+    if path.file_name().is_some_and(|name| name == "Goosefile") {
+        Ok(WorkspaceFormat::Toml)
+    } else {
+        WorkspaceFormat::from_path(path).map_err(CliError::from_io)
+    }
+}
+
 pub fn init(path: &Path) -> exn::Result<(), CliError> {
     const STARTER: &str = r#"# Goose workspace
 [defaults]
@@ -39,11 +47,7 @@ use = "lake"
 uri = "./data"
 read_only = true
 "#;
-    let format = if path.file_name().is_some_and(|name| name == "Goosefile") {
-        WorkspaceFormat::Toml
-    } else {
-        WorkspaceFormat::from_path(path).map_err(CliError::from_io)?
-    };
+    let format = output_format(path)?;
     let starter = match format {
         WorkspaceFormat::Toml => STARTER.to_owned(),
         _ => {
@@ -161,6 +165,107 @@ pub fn is_declaration(text: &str) -> bool {
         })
 }
 
+/// Save only reusable configuration. A literal must never become a file
+/// on disk or be silently replaced by a nonfunctional redaction marker.
+pub fn save(path: &Path, spec: &WorkspaceSpec) -> exn::Result<(), CliError> {
+    if spec
+        .auth
+        .values()
+        .any(workspace::AuthSpec::contains_literal)
+    {
+        exn::bail!(CliError::invalid_arg(
+            "Cannot save literal credentials. Use an environment or file reference."
+        ));
+    }
+    let format = output_format(path)?;
+    goose_dataframe::SessionContext::new()
+        .validate_workspace(spec, &WorkspacePosture::TrustedHost)
+        .map_err(CliError::from_dataframe)?;
+    let text = workspace::to_string(spec, format).map_err(CliError::from_io)?;
+    goose_ir::GlobalContext::current()
+        .create_host_file(path, text.as_bytes())
+        .map_err(|e| {
+            CliError::invalid_arg(format!("Cannot save workspace {}: {e}", path.display())).into()
+        })
+}
+
+fn keyword<'a>(text: &'a str, word: &str) -> Option<&'a str> {
+    let (first, rest) = text.trim_start().split_once(char::is_whitespace)?;
+    first.eq_ignore_ascii_case(word).then(|| rest.trim_start())
+}
+
+fn change_catalog(text: &str, next: &mut WorkspaceSpec) -> exn::Result<bool, CliError> {
+    if let Some(args) = keyword(text, "attach") {
+        let words = crate::sql::connection_words(args)?;
+        let [uri, delimiter, name] = words.as_slice() else {
+            exn::bail!(CliError::invalid_arg("Expected ATTACH 'path' AS name"));
+        };
+        if !delimiter.eq_ignore_ascii_case("as") || name.is_empty() || uri.is_empty() {
+            exn::bail!(CliError::invalid_arg("Expected ATTACH 'path' AS name"));
+        }
+        if next.catalogs.contains_key(name) {
+            exn::bail!(CliError::invalid_arg(format!(
+                "Catalog {name} already exists"
+            )));
+        }
+        let uri = if uri.contains("://") {
+            uri.clone()
+        } else {
+            std::path::absolute(uri)
+                .map_err(|_| CliError::invalid_arg("Invalid catalog path"))?
+                .to_string_lossy()
+                .into_owned()
+        };
+        let mount = goose_io::mounts::MountSpec::new(
+            &uri,
+            Some(name.clone()),
+            [],
+            &goose_io::LocationPolicy::default(),
+        )
+        .map_err(CliError::from_io)?;
+        next.catalogs.insert(
+            name.clone(),
+            workspace::CatalogSpec::from_location(mount.kind, uri).map_err(CliError::from_io)?,
+        );
+    } else if let Some(name) = keyword(text, "detach") {
+        if next.catalogs.remove(name).is_none() {
+            exn::bail!(CliError::invalid_arg(format!("Unknown catalog {name}")));
+        }
+        if next
+            .defaults
+            .database
+            .as_ref()
+            .is_some_and(|db| db.split('.').next() == Some(name))
+        {
+            next.defaults.database = None;
+        }
+    } else if let Some(args) = keyword(text, "create").and_then(|rest| keyword(rest, "view")) {
+        let Some((name, sql)) = args
+            .split_once(char::is_whitespace)
+            .and_then(|(name, rest)| keyword(rest, "as").map(|sql| (name, sql)))
+        else {
+            exn::bail!(CliError::invalid_arg("Expected CREATE VIEW name AS query"));
+        };
+        if next.views.contains_key(name) {
+            exn::bail!(CliError::invalid_arg(format!("View {name} already exists")));
+        }
+        next.views.insert(
+            name.to_owned(),
+            workspace::ViewSpec {
+                sql: sql.to_owned(),
+                description: None,
+            },
+        );
+    } else if let Some(name) = keyword(text, "drop").and_then(|rest| keyword(rest, "view")) {
+        if next.views.remove(name).is_none() {
+            exn::bail!(CliError::invalid_arg(format!("Unknown view {name}")));
+        }
+    } else {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 pub fn edit(
     text: &str,
     current: &WorkspaceSpec,
@@ -262,6 +367,15 @@ pub fn edit(
                 init(&path)?;
                 writeln!(out, "Created {}", path.display()).map_err(crate::repl::output_error)?;
             }
+            ("save", path) => {
+                let path = crate::repl::expand_path(if path.is_empty() {
+                    "Goosefile.toml"
+                } else {
+                    path
+                });
+                save(&path, current)?;
+                writeln!(out, "Saved {}", path.display()).map_err(crate::repl::output_error)?;
+            }
             ("reset", "") => {
                 apply(baseline.clone())?;
                 *layers = SessionSettings {
@@ -280,9 +394,21 @@ pub fn edit(
                 };
             }
             _ => exn::bail!(CliError::invalid_arg(
-                "Expected .workspace [show|init [path]|load <file>|reset]"
+                "Expected .workspace [show|init [path]|load <file>|save [path]|reset]"
             )),
         }
+    } else if posture == WorkspacePosture::TrustedHost
+        && ["attach", "detach", "create", "drop"]
+            .iter()
+            .any(|word| keyword(text, word).is_some())
+    {
+        let mut next = current.clone();
+        if !change_catalog(text, &mut next)? {
+            return Ok(false);
+        }
+        next.validate_resources(posture)
+            .map_err(CliError::from_io)?;
+        apply(next)?;
     } else {
         return Ok(false);
     }

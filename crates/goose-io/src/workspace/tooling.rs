@@ -163,7 +163,7 @@ pub fn json_schema() -> Value {
         for variant in variants.iter() {
             let pattern = match variant["properties"]["type"]["const"].as_str() {
                 Some("goose") => r"\.goose$",
-                Some("directory") => r"^(?!.*\.goose$)[^:]+$",
+                Some("directory") => r"^(?!.*\.goose$)(?!.*[^/]\.[^/]*$)[^:]+$",
                 _ => continue,
             };
             let mut implicit = variant.clone();
