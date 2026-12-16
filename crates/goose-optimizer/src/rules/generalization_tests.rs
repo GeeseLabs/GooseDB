@@ -544,13 +544,16 @@ fn bounded_multiwindow_accepts_rank_aliases_and_rejects_future_frames() {
 #[test]
 fn deterministic_truncation_can_be_shared_without_merging_tied_payloads() {
     let base = scan("history", &["day", "value"]);
-    let top = |names: &[&str]| LogicalPlan::TopN {
-        input: Box::new(base.clone()),
-        exprs: names
-            .iter()
-            .map(|n| SortExpr::new(col(*n), true, false))
-            .collect(),
-        fetch: 2,
+    let top = |names: &[&str]| LogicalPlan::Limit {
+        input: Box::new(LogicalPlan::Sort {
+            input: Box::new(base.clone()),
+            exprs: names
+                .iter()
+                .map(|n| SortExpr::new(col(*n), true, false))
+                .collect(),
+        }),
+        skip: 0,
+        fetch: Some(2),
     };
     assert!(bindings::canonical(&top(&["day"])).is_none());
     assert!(bindings::canonical(&top(&["day", "value"])).is_some());

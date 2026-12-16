@@ -416,12 +416,7 @@ impl Rewrite {
         fetch: Option<usize>,
         outputs: Option<Vec<&Expr>>,
     ) -> Result<Pulled, IrError> {
-        let empty = |schema| {
-            Pulled::plain(LogicalPlan::EmptyRelation {
-                schema,
-                produce_one_row: false,
-            })
-        };
+        let empty = |schema| Pulled::plain(LogicalPlan::empty(schema));
         if fetch == Some(0) || skip >= i64::MAX as usize {
             return Ok(empty(input.schema()));
         }
@@ -498,10 +493,7 @@ impl Rewrite {
     ) -> Result<LogicalPlan, IrError> {
         let schema = plan.schema();
         if fetch == Some(0) || skip >= i64::MAX as usize {
-            return Ok(LogicalPlan::EmptyRelation {
-                schema,
-                produce_one_row: false,
-            });
+            return Ok(LogicalPlan::empty(schema));
         }
         let window = goose_ir::WindowExpr {
             func: goose_ir::WindowFunc::RowNumber,

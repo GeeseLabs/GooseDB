@@ -249,17 +249,24 @@ impl<'a> PhysicalPlanner<'a> {
     ) -> exn::Result<PhysicalPlan, ExecError> {
         match logical {
             LogicalPlan::TableScan(spec) => Ok(PhysicalPlan::Scan { spec: spec.clone() }),
-            LogicalPlan::Values { schema, rows } => Ok(PhysicalPlan::Values {
-                schema: schema.clone(),
-                rows: rows.clone(),
-            }),
-            LogicalPlan::EmptyRelation {
-                produce_one_row,
-                schema,
-            } => Ok(PhysicalPlan::EmptyRelation {
-                produce_one_row: *produce_one_row,
-                schema: schema.clone(),
-            }),
+            LogicalPlan::Values { schema, rows } => {
+                if rows.is_empty() {
+                    Ok(PhysicalPlan::EmptyRelation {
+                        produce_one_row: false,
+                        schema: schema.clone(),
+                    })
+                } else if rows.len() == 1 && schema.is_empty() {
+                    Ok(PhysicalPlan::EmptyRelation {
+                        produce_one_row: true,
+                        schema: schema.clone(),
+                    })
+                } else {
+                    Ok(PhysicalPlan::Values {
+                        schema: schema.clone(),
+                        rows: rows.clone(),
+                    })
+                }
+            }
             LogicalPlan::Unnest {
                 outer_on,
                 input,
@@ -547,35 +554,79 @@ impl<'a> PhysicalPlanner<'a> {
                 preferred,
             ),
             asof @ LogicalPlan::AsofJoin { .. } => self.plan_asof_join(asof, num_workers, sizes),
-            LogicalPlan::Sort { input, exprs } | LogicalPlan::TopN { input, exprs, .. } => {
-                let fetch = match logical {
-                    LogicalPlan::TopN { fetch, .. } => Some(*fetch),
-                    _ => None,
-                };
+            LogicalPlan::Sort { input, exprs } => {
                 let required = Required::ordered(exprs, num_workers);
                 if let Some(winner) = sizes.search.cached(logical, &required) {
                     return Ok(winner);
                 }
                 let child = self.plan_node(input, num_workers, sizes)?;
                 let search = sizes.search.reserve(&required);
-                let result = match fetch {
-                    None => required.enforce(child),
-                    Some(k) => self.plan_ordered_limit(
-                        child,
-                        input,
-                        &required,
-                        k,
-                        num_workers,
-                        sizes,
-                        search,
-                    ),
-                };
+                let result = required.enforce(child);
                 if search {
                     sizes.search.remember(logical, required, &result);
                 }
                 Ok(result)
             }
             LogicalPlan::Limit { input, skip, fetch } => {
+                if let (
+                    Some(fetch),
+                    LogicalPlan::Sort {
+                        input: source,
+                        exprs,
+                    },
+                ) = (*fetch, input.as_ref())
+                {
+                    let bound = skip.saturating_add(fetch);
+                    let can_topn = bound > 0 || {
+                        let schema = source.schema_ref();
+                        exprs
+                            .iter()
+                            .all(|s| goose_function::expr_is_infallible(&s.expr, Some(&schema)))
+                    };
+                    if can_topn {
+                        let required = Required::ordered(exprs, num_workers);
+                        let topn = if let Some(winner) = sizes.search.cached(logical, &required) {
+                            winner
+                        } else {
+                            let child = self.plan_node(source, num_workers, sizes)?;
+                            let search = sizes.search.reserve(&required);
+                            let result = self.plan_ordered_limit(
+                                child,
+                                source,
+                                &required,
+                                bound,
+                                num_workers,
+                                sizes,
+                                search,
+                            );
+                            if search {
+                                sizes.search.remember(logical, required, &result);
+                            }
+                            result
+                        };
+                        if *skip == 0 {
+                            return Ok(topn);
+                        }
+                        if let PhysicalPlan::Limit {
+                            input,
+                            skip: 0,
+                            fetch: Some(prefix),
+                        } = topn
+                        {
+                            let remaining = prefix.saturating_sub(*skip);
+                            return Ok(PhysicalPlan::Limit {
+                                input,
+                                skip: *skip,
+                                fetch: Some(remaining.min(fetch)),
+                            });
+                        }
+                        return Ok(PhysicalPlan::Limit {
+                            input: Box::new(topn),
+                            skip: *skip,
+                            fetch: Some(fetch),
+                        });
+                    }
+                }
                 let mut inp = self.plan_node(input, num_workers, sizes)?;
                 if num_workers > 1 {
                     let local_lim = PhysicalPlan::Limit {

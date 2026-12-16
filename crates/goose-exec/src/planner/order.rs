@@ -249,10 +249,13 @@ mod tests {
     #[test]
     fn bounded_union_inputs_preserve_local_and_distributed_layouts() {
         let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
-        let top = |input| LogicalPlan::TopN {
-            input: Box::new(input),
-            exprs: vec![SortExpr::new(col("k"), true, false)],
-            fetch: 5,
+        let top = |input| LogicalPlan::Limit {
+            input: Box::new(LogicalPlan::Sort {
+                input: Box::new(input),
+                exprs: vec![SortExpr::new(col("k"), true, false)],
+            }),
+            skip: 0,
+            fetch: Some(5),
         };
         let branch = |name| {
             top(LogicalPlan::TableScan(TableScanSpec::new(

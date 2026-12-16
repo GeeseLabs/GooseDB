@@ -45,18 +45,27 @@ filters=[(c_mktsegment = 'AUTOMOBILE')]
 Join (Inner): on=[o_custkey = c_custkey]
 filters=[(o_shippriority = 2)]
 
-# 4. Sort + Limit -> TopN fusion and ZERO shuffle exchange in Local mode
+# 4. Sort + Limit -> physical TopN fusion and ZERO shuffle exchange in Local mode
 plan_optimized
 SELECT o_orderkey, o_totalprice
 FROM orders
 ORDER BY o_totalprice DESC
 LIMIT 5
 ----
-TopN: fetch=5
+Limit: skip=0, fetch=Some(5)
+Sort: [o_totalprice DESC NULLS LAST]
 projection=[o_orderkey, o_totalprice]
 
+plan_physical
+SELECT o_orderkey, o_totalprice
+FROM orders
+ORDER BY o_totalprice DESC
+LIMIT 5
+----
+TopNExec: fetch=5
+
 trace_rbo
-SELECT o_orderkey, o_totalprice FROM orders ORDER BY o_totalprice DESC LIMIT 5
+SELECT o_orderkey FROM orders ORDER BY o_totalprice DESC LIMIT 5
 ----
 Rule LimitPushdown APPLIED
 Rule ProjectionPruning APPLIED

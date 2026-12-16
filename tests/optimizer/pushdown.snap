@@ -1,16 +1,18 @@
 ---
 source: crates/goose-dataframe/tests/behavior/optimizer_plans.rs
+assertion_line: 55
 ---
 == Optimized Logical Plan ==
-TopN: fetch=1, sort=[amount DESC NULLS LAST]
-└─ Project: [id, amount]
-   └─ Join (Inner): on=[id = id]
-      ├─ Project: [column1 AS id, column2 AS amount]
-      │  └─ Filter: (column2 > 15)
-      │     └─ Values: 2 rows, schema=[column1: Int64, column2: Int64]
-      └─ Project: [column1 AS id]
-         └─ Filter: column2
-            └─ Values: 2 rows, schema=[column1: Int64, column2: Boolean]
+Limit: skip=0, fetch=Some(1)
+└─ Sort: [amount DESC NULLS LAST]
+   └─ Project: [id, amount]
+      └─ Join (Inner): on=[id = id]
+         ├─ Project: [column1 AS id, column2 AS amount]
+         │  └─ Filter: (column2 > 15)
+         │     └─ Values: 2 rows, schema=[column1: Int64, column2: Int64]
+         └─ Project: [column1 AS id]
+            └─ Filter: column2
+               └─ Values: 2 rows, schema=[column1: Int64, column2: Boolean]
 
 == Physical Plan ==
 TopNExec: fetch=1, [amount DESC NULLS LAST]

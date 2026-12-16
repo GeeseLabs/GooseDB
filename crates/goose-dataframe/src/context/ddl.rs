@@ -1091,10 +1091,7 @@ read_only=true"#,
         );
         spec.table_name = Some(name);
         let sink = SqlStatement::Query(LogicalPlan::Sink {
-            input: Box::new(LogicalPlan::EmptyRelation {
-                schema: Schema::empty(),
-                produce_one_row: false,
-            }),
+            input: Box::new(LogicalPlan::empty(Schema::empty())),
             spec: spec.clone(),
         });
         for statement in [&ddl, &sink] {

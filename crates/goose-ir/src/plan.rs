@@ -842,11 +842,6 @@ pub enum LogicalPlan {
         skip: usize,
         fetch: Option<usize>,
     },
-    TopN {
-        input: Box<LogicalPlan>,
-        exprs: Vec<SortExpr>,
-        fetch: usize,
-    },
     Distinct {
         input: Box<LogicalPlan>,
     },
@@ -864,10 +859,6 @@ pub enum LogicalPlan {
     Values {
         schema: Schema,
         rows: Vec<Vec<ScalarValue>>,
-    },
-    EmptyRelation {
-        produce_one_row: bool,
-        schema: Schema,
     },
     Sink {
         input: Box<LogicalPlan>,
@@ -922,25 +913,42 @@ impl_plan_traits! {
     AsofJoin { left, right, join_type, on, left_time, right_time, match_op, schema },
     Sort { input, exprs },
     Limit { input, skip, fetch },
-    TopN { input, exprs, fetch },
     Distinct { input },
     SetOperation { inputs, op, all, schema },
     Union { inputs, all, schema },
     Values { schema, rows },
-    EmptyRelation { produce_one_row, schema },
     Sink { input, spec }
 }
 
 impl Default for LogicalPlan {
     fn default() -> Self {
-        Self::EmptyRelation {
-            produce_one_row: false,
-            schema: Schema::new(Vec::new()),
-        }
+        Self::empty(Schema::empty())
     }
 }
 
 impl LogicalPlan {
+    /// Constructs a zero-row relation with the given schema (`Values { rows: [], schema }`).
+    pub fn empty(schema: Schema) -> Self {
+        Self::Values {
+            schema,
+            rows: Vec::new(),
+        }
+    }
+
+    /// Constructs a single zero-column row (`Values { rows: [[]], schema: [] }`), e.g. for
+    /// `SELECT` queries without a `FROM` clause.
+    pub fn one_row() -> Self {
+        Self::Values {
+            schema: Schema::empty(),
+            rows: vec![Vec::new()],
+        }
+    }
+
+    /// Returns true when this node is a statically zero-row `Values` relation.
+    pub fn is_empty_values(&self) -> bool {
+        matches!(self, Self::Values { rows, .. } if rows.is_empty())
+    }
+
     /// Replaces `self` with an empty placeholder relation and returns the previous value.
     pub fn take(&mut self) -> Self {
         std::mem::take(self)
@@ -970,9 +978,9 @@ macro_rules! logical_inputs {
                 | Self::Unnest { input, .. } | Self::Window { input, .. }
                 | Self::Project { input, .. } | Self::Aggregate { input, .. }
                 | Self::Sort { input, .. } | Self::Limit { input, .. }
-                | Self::TopN { input, .. } | Self::Distinct { input }
+                | Self::Distinct { input }
                 | Self::Sink { input, .. } => visit(input),
-                Self::TableScan(_) | Self::CteRef { .. } | Self::Values { .. } | Self::EmptyRelation { .. } => Ok(()),
+                Self::TableScan(_) | Self::CteRef { .. } | Self::Values { .. } => Ok(()),
             }
         }
 
@@ -997,11 +1005,11 @@ macro_rules! logical_inputs {
                     visit(left_time)?;
                     visit(right_time)
                 }
-                Self::Sort { exprs, .. } | Self::TopN { exprs, .. } =>
+                Self::Sort { exprs, .. } =>
                     exprs.$iter().try_for_each(|key| visit(&$($mutable)? key.expr)),
                 Self::WithCtes { .. } | Self::CteRef { .. } | Self::Limit { .. } | Self::Distinct { .. }
                 | Self::SetOperation { .. } | Self::Union { .. }
-                | Self::Values { .. } | Self::EmptyRelation { .. } | Self::Sink { .. } => Ok(()),
+                | Self::Values { .. } | Self::Sink { .. } => Ok(()),
             }
         }
     };
@@ -1023,10 +1031,8 @@ pub(crate) fn push_plan_drop_children(
 
 impl LogicalPlan {
     pub(crate) fn is_leaf_for_drop(&self) -> bool {
-        matches!(
-            self,
-            Self::EmptyRelation { .. } | Self::Values { .. } | Self::CteRef { .. }
-        ) || matches!(self, Self::TableScan(spec) if spec.filters.is_empty())
+        matches!(self, Self::Values { .. } | Self::CteRef { .. })
+            || matches!(self, Self::TableScan(spec) if spec.filters.is_empty())
     }
 }
 impl Drop for LogicalPlan {
@@ -1334,7 +1340,6 @@ impl LogicalPlan {
             LogicalPlan::Filter { input, .. }
             | LogicalPlan::Sort { input, .. }
             | LogicalPlan::Limit { input, .. }
-            | LogicalPlan::TopN { input, .. }
             | LogicalPlan::Distinct { input } => input.schema_ref(),
             LogicalPlan::Unnest { input, fields, .. } => {
                 let mut schema = input.schema();
@@ -1349,8 +1354,7 @@ impl LogicalPlan {
             | LogicalPlan::AsofJoin { schema, .. }
             | LogicalPlan::SetOperation { schema, .. }
             | LogicalPlan::Union { schema, .. }
-            | LogicalPlan::Values { schema, .. }
-            | LogicalPlan::EmptyRelation { schema, .. } => Cow::Borrowed(schema),
+            | LogicalPlan::Values { schema, .. } => Cow::Borrowed(schema),
             LogicalPlan::Sink { .. } => Cow::Owned(SinkSpec::output_schema()),
         }
     }
@@ -1411,10 +1415,7 @@ impl LogicalPlan {
             }}
         }
         Ok(match self {
-            Self::TableScan(_)
-            | Self::CteRef { .. }
-            | Self::Values { .. }
-            | Self::EmptyRelation { .. } => {
+            Self::TableScan(_) | Self::CteRef { .. } | Self::Values { .. } => {
                 if !children.is_empty() {
                     return Err(IrError::invalid_plan("Leaf node takes 0 children"));
                 }
@@ -1458,7 +1459,6 @@ impl LogicalPlan {
             ),
             Self::Sort { exprs, .. } => unary!(Sort, "Sort takes 1 child", exprs),
             Self::Limit { skip, fetch, .. } => unary!(Limit, "Limit takes 1 child", skip, fetch),
-            Self::TopN { exprs, fetch, .. } => unary!(TopN, "TopN takes 1 child", exprs, fetch),
             Self::Distinct { .. } => unary!(Distinct, "Distinct takes 1 child"),
             Self::SetOperation {
                 op, all, schema, ..

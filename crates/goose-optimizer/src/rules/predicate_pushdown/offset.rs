@@ -388,9 +388,7 @@ fn exact_column_bound(
                 None
             }
         }
-        Sort { input, .. } | Distinct { input } | Limit { input, .. } | TopN { input, .. } => {
-            child(input, index, cache)
-        }
+        Sort { input, .. } | Distinct { input } | Limit { input, .. } => child(input, index, cache),
         Join {
             left,
             right,

@@ -201,10 +201,7 @@ impl SqlBinder<'_> {
         sites: OutputSites<'_>,
     ) -> exn::Result<LogicalPlan, SqlError> {
         let Some(first) = values.first() else {
-            return Ok(LogicalPlan::EmptyRelation {
-                produce_one_row: false,
-                schema: Schema::empty(),
-            });
+            return Ok(LogicalPlan::empty(Schema::empty()));
         };
         let scope = BindScope::default();
         let mut rows = Vec::with_capacity(values.len());
@@ -293,10 +290,7 @@ impl SqlBinder<'_> {
                     })
                     .collect();
                 LogicalPlan::Project {
-                    input: Box::new(LogicalPlan::EmptyRelation {
-                        produce_one_row: true,
-                        schema: Schema::empty(),
-                    }),
+                    input: Box::new(LogicalPlan::one_row()),
                     exprs,
                     schema: schema.clone(),
                 }
@@ -430,13 +424,7 @@ impl SqlBinder<'_> {
     fn bind_select_from(&mut self, from: &[TableWithJoins]) -> exn::Result<BoundSelect, SqlError> {
         let mut iter = from.iter();
         let Some(first) = iter.next() else {
-            return Ok((
-                LogicalPlan::EmptyRelation {
-                    produce_one_row: true,
-                    schema: Schema::empty(),
-                },
-                BindScope::default(),
-            ));
+            return Ok((LogicalPlan::one_row(), BindScope::default()));
         };
         let (mut acc_plan, mut acc_scope) = self.bind_table_with_joins(first)?;
         for next_twj in iter {

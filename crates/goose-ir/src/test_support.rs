@@ -154,9 +154,7 @@ fn bind_plan_in_place(plan: &mut LogicalPlan, outer: &mut Vec<Schema>) {
             let schema = spec.schema.clone();
             bind_exprs(&mut spec.filters, &schema, outer);
         }
-        LogicalPlan::Values { schema, .. }
-        | LogicalPlan::EmptyRelation { schema, .. }
-        | LogicalPlan::CteRef { schema, .. } => {
+        LogicalPlan::Values { schema, .. } | LogicalPlan::CteRef { schema, .. } => {
             ensure_schema_ids(schema);
         }
         LogicalPlan::WithCtes { ctes, body } => {
@@ -297,7 +295,7 @@ fn bind_plan_in_place(plan: &mut LogicalPlan, outer: &mut Vec<Schema>) {
             *right_time = bind_expr(rt, &rs, outer);
             copy_or_stamp_ids(schema, &combined.fields);
         }
-        LogicalPlan::Sort { input, exprs } | LogicalPlan::TopN { input, exprs, .. } => {
+        LogicalPlan::Sort { input, exprs } => {
             bind_plan_in_place(input, outer);
             let in_schema = input.schema();
             bind_sorts(exprs, &in_schema, outer);

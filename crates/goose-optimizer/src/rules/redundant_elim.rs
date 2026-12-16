@@ -305,20 +305,11 @@ fn identity_group(input: &LogicalPlan, groups: &[Expr], schema: &goose_ir::Schem
 }
 
 fn is_empty(plan: &LogicalPlan) -> bool {
-    matches!(
-        plan,
-        LogicalPlan::EmptyRelation {
-            produce_one_row: false,
-            ..
-        }
-    )
+    plan.is_empty_values()
 }
 
 fn empty(schema: Schema) -> LogicalPlan {
-    LogicalPlan::EmptyRelation {
-        produce_one_row: false,
-        schema,
-    }
+    LogicalPlan::empty(schema)
 }
 
 // UNION binds columns by position. Keep its output identity even when the
@@ -448,10 +439,7 @@ fn flatten_union(
                 changed = true;
                 pending.push(input.take());
             }
-            LogicalPlan::EmptyRelation {
-                produce_one_row: false,
-                ..
-            } if can_prune => changed = true,
+            LogicalPlan::Values { rows, .. } if rows.is_empty() && can_prune => changed = true,
             _ => out.push(node),
         }
     }
@@ -518,7 +506,6 @@ impl OptimizerRule for RedundantElimination {
         let res = rewrite_with_properties(plan, &mut |mut node, children| match &mut node {
             LogicalPlan::Filter { input, .. }
             | LogicalPlan::Sort { input, .. }
-            | LogicalPlan::TopN { input, .. }
             | LogicalPlan::Limit { input, .. }
             | LogicalPlan::Distinct { input }
             | LogicalPlan::Window { input, .. }
@@ -562,7 +549,7 @@ impl OptimizerRule for RedundantElimination {
             {
                 Ok(Transformed::yes(input.take()))
             }
-            LogicalPlan::TopN { input, exprs, .. } | LogicalPlan::Sort { input, exprs } => {
+            LogicalPlan::Sort { input, exprs } => {
                 let changed = strip_covered_sort(input, exprs);
                 Ok(Transformed {
                     data: node,
@@ -844,7 +831,7 @@ mod tests {
         let schema = Schema::new(vec![Field::new("k", DataType::Int32, true)]);
         let leaf = LogicalPlan::Values {
             schema: schema.clone(),
-            rows: vec![],
+            rows: vec![vec![goose_ir::ScalarValue::Int32(1)]],
         };
         let union = |inputs, all| LogicalPlan::Union {
             inputs,
@@ -976,10 +963,13 @@ mod tests {
             input: Box::new(node),
             exprs: vec![],
         };
-        node = LogicalPlan::TopN {
-            input: Box::new(node),
-            exprs: vec![],
-            fetch: 1,
+        node = LogicalPlan::Limit {
+            input: Box::new(LogicalPlan::Sort {
+                input: Box::new(node),
+                exprs: vec![],
+            }),
+            skip: 0,
+            fetch: Some(1),
         };
         node = LogicalPlan::Limit {
             input: Box::new(node),
@@ -1003,10 +993,7 @@ mod tests {
         };
         let expected = empty(node.schema());
         assert_eq!(RedundantElimination.optimize(node).unwrap().0, expected);
-        let one = LogicalPlan::EmptyRelation {
-            produce_one_row: true,
-            schema: Schema::empty(),
-        };
+        let one = LogicalPlan::one_row();
         assert!(!is_empty(&one));
     }
 

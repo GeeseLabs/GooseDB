@@ -124,9 +124,14 @@ fn aliases_and_total_projections_preserve_scan_and_sort_bounds() {
     ] {
         let plan = check(&ctx, sql);
         assert!(
-            nodes(&plan)
-                .iter()
-                .any(|p| matches!(p, LogicalPlan::TopN { fetch: 10, .. })),
+            nodes(&plan).iter().any(|p| matches!(
+                p,
+                LogicalPlan::Limit {
+                    input,
+                    skip: 0,
+                    fetch: Some(10),
+                } if matches!(input.as_ref(), LogicalPlan::Sort { .. })
+            )),
             "{sql} {plan:?}"
         );
         let physical = ctx
@@ -176,7 +181,14 @@ fn union_pages_have_branch_and_global_bounds() {
         assert_eq!(
             nodes(&plan)
                 .iter()
-                .filter(|p| matches!(p, LogicalPlan::TopN { fetch: 10, .. }))
+                .filter(|p| matches!(
+                    p,
+                    LogicalPlan::Limit {
+                        input,
+                        skip: 0,
+                        fetch: Some(10),
+                    } if matches!(input.as_ref(), LogicalPlan::Sort { .. })
+                ))
                 .count(),
             3,
             "{plan:?}"
@@ -688,22 +700,36 @@ fn zero_limit_preserves_sort_key_errors() {
         ]],
     );
     ctx.register_memory("t", schema, vec![rows]);
-    let plan = compare_execution(
-        &ctx,
-        "SELECT txt FROM t ORDER BY CAST(txt AS BIGINT) LIMIT 0",
-        Some(ErrorCode::TypeMismatch),
-    );
+    let fallible_sql = "SELECT txt FROM t ORDER BY CAST(txt AS BIGINT) LIMIT 0";
+    let plan = compare_execution(&ctx, fallible_sql, Some(ErrorCode::TypeMismatch));
     assert!(
         nodes(&plan)
             .iter()
             .any(|p| matches!(p, LogicalPlan::Sort { .. }))
     );
-    let safe = compare_execution(&ctx, "SELECT txt FROM t ORDER BY txt LIMIT 0", None);
-    assert!(
-        nodes(&safe)
-            .iter()
-            .any(|p| matches!(p, LogicalPlan::TopN { fetch: 0, .. }))
-    );
+    let fallible_phys = ctx
+        .physical_query_plan(&ctx.query_logical_plan(fallible_sql).unwrap())
+        .unwrap();
+    let mut fallible_has_sort = false;
+    fallible_phys.visit(&mut |p| fallible_has_sort |= matches!(p, PhysicalPlan::Sort { .. }));
+    assert!(fallible_has_sort);
+
+    let safe_sql = "SELECT txt FROM t ORDER BY txt LIMIT 0";
+    let safe = compare_execution(&ctx, safe_sql, None);
+    assert!(nodes(&safe).iter().any(|p| matches!(
+        p,
+        LogicalPlan::Limit {
+            input,
+            skip: 0,
+            fetch: Some(0),
+        } if matches!(input.as_ref(), LogicalPlan::Sort { .. })
+    )));
+    let safe_phys = ctx
+        .physical_query_plan(&ctx.query_logical_plan(safe_sql).unwrap())
+        .unwrap();
+    let mut safe_has_topn = false;
+    safe_phys.visit(&mut |p| safe_has_topn |= matches!(p, PhysicalPlan::TopN { fetch: 0, .. }));
+    assert!(safe_has_topn);
 }
 
 #[test]

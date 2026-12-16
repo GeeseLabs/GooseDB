@@ -190,10 +190,13 @@ fn top_n_uses_candidate_heap_for_small_limits_and_columnar_sort_for_large_limits
     let planner = PhysicalPlanner::new(&config, &catalog);
     let plan = |planner: &PhysicalPlanner, fetch| {
         planner
-            .plan(&L::TopN {
-                input: Box::new(L::TableScan(TableScanSpec::new("t", schema.clone()))),
-                exprs: vec![SortExpr::new(col("v"), false, false)],
-                fetch,
+            .plan(&L::Limit {
+                input: Box::new(L::Sort {
+                    input: Box::new(L::TableScan(TableScanSpec::new("t", schema.clone()))),
+                    exprs: vec![SortExpr::new(col("v"), false, false)],
+                }),
+                skip: 0,
+                fetch: Some(fetch),
             })
             .unwrap()
     };
@@ -266,10 +269,13 @@ fn union_topn_maps_by_slot_and_keeps_final_order() {
         };
         PhysicalPlanner::new(&cfg, &catalog)
             .plan_for_workers(
-                &bind_test_plan(L::TopN {
-                    input: Box::new(input),
-                    exprs: vec![SortExpr::new(key, false, true)],
-                    fetch: 16,
+                &bind_test_plan(L::Limit {
+                    input: Box::new(L::Sort {
+                        input: Box::new(input),
+                        exprs: vec![SortExpr::new(key, false, true)],
+                    }),
+                    skip: 0,
+                    fetch: Some(16),
                 }),
                 1,
             )
@@ -416,12 +422,15 @@ fn recursive_size_uses_projected_bytes_domains_and_query_scoped_ctes() {
         body: Box::new(cte_ref.clone()),
     };
     assert_eq!(s.size(&cte).est_rows, 2.);
-    let top = L::TopN {
-        input: Box::new(L::Distinct {
-            input: Box::new(cte_ref),
+    let top = L::Limit {
+        input: Box::new(L::Sort {
+            input: Box::new(L::Distinct {
+                input: Box::new(cte_ref),
+            }),
+            exprs: vec![],
         }),
-        exprs: vec![],
-        fetch: 1,
+        skip: 0,
+        fetch: Some(1),
     };
     let l = L::Limit {
         input: Box::new(top),
@@ -1566,15 +1575,21 @@ fn explain_compares_required_order_and_distributed_join_properties() {
     let cfg = ExecutionConfig::default();
     let planner = PhysicalPlanner::new(&cfg, &catalog);
     let keys = vec![SortExpr::new(col("k"), true, false)];
-    let inner = L::TopN {
-        input: Box::new(values("k", &[4, 1, 2])),
-        exprs: keys.clone(),
-        fetch: 3,
+    let inner = L::Limit {
+        input: Box::new(L::Sort {
+            input: Box::new(values("k", &[4, 1, 2])),
+            exprs: keys.clone(),
+        }),
+        skip: 0,
+        fetch: Some(3),
     };
-    let ordered = L::TopN {
-        input: Box::new(inner),
-        exprs: keys,
-        fetch: 1,
+    let ordered = L::Limit {
+        input: Box::new(L::Sort {
+            input: Box::new(inner),
+            exprs: keys,
+        }),
+        skip: 0,
+        fetch: Some(1),
     };
     let trace = planner.explain_for_workers(&ordered, 1).unwrap();
     assert!(
@@ -1667,13 +1682,16 @@ fn physical_order_requires_exposed_key_prefix_and_reestablishes_after_gather() {
 
     let by_k = vec![key("k", false, false)];
     let query = L::Limit {
-        input: Box::new(L::TopN {
+        input: Box::new(L::Limit {
             input: Box::new(L::Sort {
-                input: Box::new(values("k", &[2, 7, 1, 9, 5])),
-                exprs: by_k.clone(),
+                input: Box::new(L::Sort {
+                    input: Box::new(values("k", &[2, 7, 1, 9, 5])),
+                    exprs: by_k.clone(),
+                }),
+                exprs: by_k,
             }),
-            exprs: by_k,
-            fetch: 3,
+            skip: 0,
+            fetch: Some(3),
         }),
         skip: 1,
         fetch: Some(2),
@@ -1717,10 +1735,13 @@ fn global_topn_costs_and_memory_admission_change_implementations_not_rows() {
         };
         let planner = PhysicalPlanner::new(&cfg, &catalog);
         let input = values("k", &nums);
-        let query = L::TopN {
-            input: Box::new(input),
-            exprs: keys.clone(),
-            fetch,
+        let query = L::Limit {
+            input: Box::new(L::Sort {
+                input: Box::new(input),
+                exprs: keys.clone(),
+            }),
+            skip: 0,
+            fetch: Some(fetch),
         };
         let (plan, choices) = planner.plan_with_choices(&query, 3, true).unwrap();
         let trace = choices.join("\n");
@@ -1753,10 +1774,13 @@ fn bounded_property_memo_reuses_proofs_and_falls_back_deterministically() {
     let catalog = HashMap::new();
     let planner = PhysicalPlanner::new(&cfg, &catalog);
     let key = SortExpr::new(col("k"), true, false);
-    let top = |fetch| L::TopN {
-        input: Box::new(values("k", &[4, 9, 2])),
-        exprs: vec![key.clone()],
-        fetch,
+    let top = |fetch| L::Limit {
+        input: Box::new(L::Sort {
+            input: Box::new(values("k", &[4, 9, 2])),
+            exprs: vec![key.clone()],
+        }),
+        skip: 0,
+        fetch: Some(fetch),
     };
     let mut inputs = vec![top(1), top(1)];
     inputs.extend((2..=18).map(top));

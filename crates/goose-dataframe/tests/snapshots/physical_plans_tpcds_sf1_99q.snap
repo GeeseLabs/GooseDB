@@ -15817,7 +15817,7 @@ WHERE ss_sold_time_sk = time_dim.t_time_sk
 ORDER BY count(*)
 LIMIT 100
 ---- physical plan, workers=1
-TopNExec: fetch=100, [COUNT(*) ASC NULLS LAST]
+SortExec: [COUNT(*) ASC NULLS LAST]
 └─ HashAggExec (Single): keys=[], aggs=[COUNT(*)]
    └─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk], pruned_cols=(1+0), build=right
       ├─ HashJoinExec (Inner): on=[ss_hdemo_sk = hd_demo_sk], pruned_cols=(1+0), build=right
@@ -15827,7 +15827,7 @@ TopNExec: fetch=100, [COUNT(*) ASC NULLS LAST]
       │  └─ MorselScanExec: household_demographics projection=[hd_demo_sk], filters=[(hd_dep_count = 7)]
       └─ MorselScanExec: store projection=[s_store_sk], filters=[(s_store_name = 'ese')]
 ---- physical plan, workers=4
-TopNExec: fetch=100, [COUNT(*) ASC NULLS LAST]
+SortExec: [COUNT(*) ASC NULLS LAST]
 └─ HashAggExec (Final): keys=[], aggs=[COUNT(*)]
    └─ ShuffleExchangeExec: Single
       └─ HashAggExec (Partial): keys=[], aggs=[COUNT(*)]
@@ -15842,7 +15842,7 @@ TopNExec: fetch=100, [COUNT(*) ASC NULLS LAST]
             └─ ShuffleExchangeExec: Broadcast
                └─ MorselScanExec: store projection=[s_store_sk], filters=[(s_store_name = 'ese')]
 ---- physical plan, workers=16
-TopNExec: fetch=100, [COUNT(*) ASC NULLS LAST]
+SortExec: [COUNT(*) ASC NULLS LAST]
 └─ HashAggExec (Final): keys=[], aggs=[COUNT(*)]
    └─ ShuffleExchangeExec: Single
       └─ HashAggExec (Partial): keys=[], aggs=[COUNT(*)]

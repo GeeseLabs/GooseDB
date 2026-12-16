@@ -374,10 +374,7 @@ fn reduce(input: &LogicalPlan, predicate: &Expr) -> Option<LogicalPlan> {
             predicates.remove(i);
             // Evaluate the scalar exactly once, retaining Single's too-many-rows check.
             let scalar = LogicalPlan::Join {
-                left: Box::new(LogicalPlan::EmptyRelation {
-                    produce_one_row: true,
-                    schema: Schema::empty(),
-                }),
+                left: Box::new(LogicalPlan::one_row()),
                 right: right.clone(),
                 join_type: JoinType::Single,
                 on: vec![],

@@ -100,10 +100,7 @@ impl OptimizerRule for FilterMerge {
                     goose_ir::Expr::Literal(ScalarValue::Boolean(false) | ScalarValue::Null(_))
                 ) {
                     let schema = input.schema();
-                    return Ok(Transformed::yes(LogicalPlan::EmptyRelation {
-                        produce_one_row: false,
-                        schema,
-                    }));
+                    return Ok(Transformed::yes(LogicalPlan::empty(schema)));
                 }
                 Ok(Transformed {
                     data: node,
@@ -163,13 +160,7 @@ mod tests {
                 input: Box::new(input.clone()),
                 predicate: pred,
             };
-            assert!(matches!(
-                FilterMerge.optimize(filter).unwrap().0,
-                LogicalPlan::EmptyRelation {
-                    produce_one_row: false,
-                    ..
-                }
-            ));
+            assert!(FilterMerge.optimize(filter).unwrap().0.is_empty_values());
         }
         let eq = x.clone().eq(five.clone());
         let weaker = x.clone().gt(lit(2i64));

@@ -437,10 +437,13 @@ impl SqlBinder<'_> {
                 ));
             }
             keys.push(SortExpr::new(col_ref(&ordinal), true, false));
-            LogicalPlan::TopN {
-                input: Box::new(numbered),
-                exprs: keys,
-                fetch,
+            LogicalPlan::Limit {
+                input: Box::new(LogicalPlan::Sort {
+                    input: Box::new(numbered),
+                    exprs: keys,
+                }),
+                skip: 0,
+                fetch: Some(fetch),
             }
         } else {
             LogicalPlan::Filter {
@@ -543,14 +546,9 @@ impl SqlBinder<'_> {
             return Ok((self.table_sample(plan, &sample)?, scope));
         }
         match factor {
-            factor if super::join::is_unnest(factor) => self.bind_table_unnest(
-                LogicalPlan::EmptyRelation {
-                    produce_one_row: true,
-                    schema: Schema::empty(),
-                },
-                BindScope::default(),
-                factor,
-            ),
+            factor if super::join::is_unnest(factor) => {
+                self.bind_table_unnest(LogicalPlan::one_row(), BindScope::default(), factor)
+            }
             TableFactor::Table {
                 name,
                 alias,
@@ -796,7 +794,6 @@ fn apply_relation_alias(mut plan: LogicalPlan, alias: &str) -> LogicalPlan {
         | LogicalPlan::Union { schema, .. }
         | LogicalPlan::SetOperation { schema, .. }
         | LogicalPlan::Values { schema, .. }
-        | LogicalPlan::EmptyRelation { schema, .. }
         | LogicalPlan::Window { schema, .. }
         | LogicalPlan::Expand { schema, .. } => {
             *schema = schema.with_qualifier(alias);
@@ -804,7 +801,6 @@ fn apply_relation_alias(mut plan: LogicalPlan, alias: &str) -> LogicalPlan {
         LogicalPlan::Filter { input, .. }
         | LogicalPlan::Sort { input, .. }
         | LogicalPlan::Limit { input, .. }
-        | LogicalPlan::TopN { input, .. }
         | LogicalPlan::Distinct { input } => {
             **input = apply_relation_alias(input.take(), alias);
         }

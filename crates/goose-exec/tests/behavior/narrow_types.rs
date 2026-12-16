@@ -167,10 +167,10 @@ fn sort(input: Box<LogicalPlan>, exprs: Vec<SortExpr>) -> LogicalPlan {
 }
 
 fn top_n(input: Box<LogicalPlan>, exprs: Vec<SortExpr>, fetch: usize) -> LogicalPlan {
-    LogicalPlan::TopN {
-        input,
-        exprs,
-        fetch,
+    LogicalPlan::Limit {
+        input: Box::new(LogicalPlan::Sort { input, exprs }),
+        skip: 0,
+        fetch: Some(fetch),
     }
 }
 

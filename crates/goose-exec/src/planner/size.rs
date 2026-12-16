@@ -787,7 +787,7 @@ impl<'a> PlanSizer<'a> {
                     return self.catalog.get(&spec.table_name)?.row_count_upper_bound();
                 }
                 LogicalPlan::Values { rows, .. } => return Some(rows.len() as u64),
-                LogicalPlan::Limit { fetch: Some(n), .. } | LogicalPlan::TopN { fetch: n, .. } => {
+                LogicalPlan::Limit { fetch: Some(n), .. } => {
                     return Some(*n as u64);
                 }
                 LogicalPlan::Project { input, .. } | LogicalPlan::Filter { input, .. } => {
@@ -853,9 +853,7 @@ impl<'a> PlanSizer<'a> {
                 reshape(c, c.est_rows, &input.schema(), schema)
             }
             LogicalPlan::Sort { input, .. } => self.size(input),
-            LogicalPlan::TopN { input, .. }
-            | LogicalPlan::Limit { input, .. }
-            | LogicalPlan::Distinct { input } => {
+            LogicalPlan::Limit { input, .. } | LogicalPlan::Distinct { input } => {
                 let c = self.size(input);
                 scaled(c, rows::unary_rows(p, c.est_rows, |e| self.ndv(input, e)))
             }
@@ -921,9 +919,7 @@ impl<'a> PlanSizer<'a> {
                 .then_some(r);
                 join_size(merged.est_rows, merged.base_rows, schema, l, right)
             }
-            LogicalPlan::Values { .. }
-            | LogicalPlan::EmptyRelation { .. }
-            | LogicalPlan::Sink { .. } => {
+            LogicalPlan::Values { .. } | LogicalPlan::Sink { .. } => {
                 let c = rows::literal_rows(p);
                 estimate(
                     c.est_rows,
@@ -1007,9 +1003,12 @@ mod tests {
     #[test]
     fn sizing_a_shadowed_cte_restores_the_enclosing_estimate() {
         let schema = Schema::new(Vec::new());
-        let relation = |one| LogicalPlan::EmptyRelation {
-            produce_one_row: one,
-            schema: schema.clone(),
+        let relation = |one| {
+            if one {
+                LogicalPlan::one_row()
+            } else {
+                LogicalPlan::empty(schema.clone())
+            }
         };
         let reference = LogicalPlan::CteRef {
             id: 1,

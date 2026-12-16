@@ -335,12 +335,13 @@ SELECT * RENAME (a AS x) FROM (VALUES (1)) l(a) CROSS JOIN (VALUES (2)) r(a)
 statement error
 SELECT * EXCLUDE (a) FROM (VALUES (1)) t(a)
 
-# Invariant: a hidden sort key bounds TopN by offset plus count, and the outer limit skips the right rows.
+# Invariant: a hidden sort key bounds the pushed ordered limit by offset plus count, and the outer limit skips the right rows.
 plan_optimized
 SELECT o_orderkey FROM orders ORDER BY o_totalprice DESC LIMIT 10 OFFSET 3
 ----
 Limit: skip=3, fetch=Some(10)
-TopN: fetch=13
+Limit: skip=0, fetch=Some(13)
+Sort: [__col_0_order DESC NULLS LAST]
 
 query I
 SELECT id FROM (VALUES (40,1),(10,4),(30,2),(20,3),(50,0)) t(id,score)

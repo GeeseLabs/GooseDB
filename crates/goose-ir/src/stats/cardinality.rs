@@ -242,7 +242,6 @@ fn resolve_column_origin<'a>(
             join_column_origin(input, pos, false, ctes)
         }
         LogicalPlan::Limit { input, .. }
-        | LogicalPlan::TopN { input, .. }
         | LogicalPlan::Sort { input, .. }
         | LogicalPlan::Distinct { input } => {
             let i = input.schema().resolve_column(id, qualifier, name)?;
@@ -532,11 +531,8 @@ pub fn grouped_rows(keys: &[Expr], rows: f64, ndv: impl FnMut(&Expr) -> Option<u
 pub fn literal_rows(plan: &LogicalPlan) -> CardinalityEstimate {
     let rows = match plan {
         LogicalPlan::Values { rows, .. } => rows.len() as f64,
-        LogicalPlan::EmptyRelation {
-            produce_one_row, ..
-        } => f64::from(*produce_one_row),
         LogicalPlan::Sink { .. } => 1.0,
-        _ => unreachable!("literal cardinality requires values, an empty relation, or a sink"),
+        _ => unreachable!("literal cardinality requires values or a sink"),
     };
     CardinalityEstimate {
         est_rows: rows,
@@ -544,7 +540,7 @@ pub fn literal_rows(plan: &LogicalPlan) -> CardinalityEstimate {
     }
 }
 
-/// LIMIT and TopN cap the surviving input after any OFFSET.
+/// LIMIT caps the surviving input after any OFFSET.
 pub fn limited_rows(rows: f64, skip: usize, fetch: Option<usize>) -> f64 {
     (rows - skip as f64)
         .max(0.0)
@@ -572,7 +568,6 @@ pub fn unary_rows(
         LogicalPlan::Unnest { .. } => input_rows * crate::plan::DEFAULT_UNNEST_FANOUT,
         LogicalPlan::Expand { projections, .. } => input_rows * projections.len() as f64,
         LogicalPlan::Limit { skip, fetch, .. } => limited_rows(input_rows, *skip, *fetch),
-        LogicalPlan::TopN { fetch, .. } => limited_rows(input_rows, 0, Some(*fetch)),
         LogicalPlan::Project { .. } | LogicalPlan::Window { .. } | LogicalPlan::Sort { .. } => {
             input_rows
         }
@@ -764,9 +759,7 @@ fn estimate_node<'a>(
             );
         }
         LogicalPlan::TableScan(spec) => return estimate_scan(spec, &spec.filters, stats),
-        LogicalPlan::Values { .. }
-        | LogicalPlan::EmptyRelation { .. }
-        | LogicalPlan::Sink { .. } => {
+        LogicalPlan::Values { .. } | LogicalPlan::Sink { .. } => {
             let rows = Estimate::Exact {
                 value: literal_rows(plan).est_rows,
                 source: Provenance::Logical,
@@ -824,16 +817,14 @@ fn estimate_node<'a>(
         | LogicalPlan::Expand { input, .. }
         | LogicalPlan::Aggregate { input, .. }
         | LogicalPlan::Distinct { input }
-        | LogicalPlan::Limit { input, .. }
-        | LogicalPlan::TopN { input, .. } => {
+        | LogicalPlan::Limit { input, .. } => {
             let input_estimate = assess(input, ctes);
             used_default = input_estimate.uses_default();
             let child = input_estimate.cardinality();
             let est_rows = unary_rows(plan, child.est_rows, |key| ndv(input, key));
             if let LogicalPlan::Limit {
                 fetch: Some(fetch), ..
-            }
-            | LogicalPlan::TopN { fetch, .. } = plan
+            } = plan
             {
                 let fetch = Estimate::Upper {
                     limit: *fetch as u64,

@@ -318,12 +318,10 @@ fn label(plan: &LogicalPlan) -> String {
         LogicalPlan::AsofJoin { .. } => "AsofJoin".into(),
         LogicalPlan::Sort { .. } => "Sort".into(),
         LogicalPlan::Limit { .. } => "Limit".into(),
-        LogicalPlan::TopN { .. } => "TopN".into(),
         LogicalPlan::Distinct { .. } => "Distinct".into(),
         LogicalPlan::SetOperation { op, .. } => format!("SetOperation({op:?})"),
         LogicalPlan::Union { .. } => "Union".into(),
         LogicalPlan::Values { .. } => "Values".into(),
-        LogicalPlan::EmptyRelation { .. } => "EmptyRelation".into(),
         LogicalPlan::Sink { .. } => "Sink".into(),
     }
 }
@@ -596,7 +594,7 @@ impl<'a> Verifier<'a> {
                     .output_columns(ls.fields, rs.fields, |f| f.nullable = true);
                 self.same_schema(schema, &Schema::new(fields))
             }
-            LogicalPlan::Sort { input, exprs } | LogicalPlan::TopN { input, exprs, .. } => {
+            LogicalPlan::Sort { input, exprs } => {
                 let input = input.schema();
                 for (i, key) in exprs.iter().enumerate() {
                     self.expr_at(&key.expr, &input, format!("exprs[{i}]"))?;
@@ -606,7 +604,6 @@ impl<'a> Verifier<'a> {
             LogicalPlan::Limit { .. } | LogicalPlan::Distinct { .. } | LogicalPlan::Sink { .. } => {
                 Ok(())
             }
-            LogicalPlan::EmptyRelation { .. } => Ok(()),
             LogicalPlan::SetOperation {
                 inputs, op, schema, ..
             } => {

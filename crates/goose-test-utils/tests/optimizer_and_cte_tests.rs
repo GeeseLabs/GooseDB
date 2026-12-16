@@ -985,18 +985,12 @@ fn exact_coercion_validation_iterative_drop_and_oracle_case() {
             }
             drop(untyped);
 
-            let empty = LogicalPlan::EmptyRelation {
-                produce_one_row: true,
-                schema: Schema::empty(),
-            };
+            let empty = LogicalPlan::one_row();
             let mut p = empty;
             for _ in 0..4_000 {
                 p = LogicalPlan::Filter {
                     input: Box::new(p),
-                    predicate: Expr::ScalarSubquery(Box::new(LogicalPlan::EmptyRelation {
-                        produce_one_row: true,
-                        schema: Schema::empty(),
-                    })),
+                    predicate: Expr::ScalarSubquery(Box::new(LogicalPlan::one_row())),
                 };
             }
             drop(p);
@@ -1519,13 +1513,14 @@ fn redundant_sort_preserves_required_direction_and_limit_boundaries() {
     let ctx = SessionContext::new();
     let q =
         "SELECT k FROM (SELECT k FROM (VALUES(4),(1),(3)) t(k) ORDER BY k) s ORDER BY k LIMIT 2";
-    let plan = ctx
-        .fixture_query(q)
-        .unwrap()
-        .optimized_plan()
-        .unwrap()
-        .display_tree();
-    assert!(!plan.contains("Sort:"), "{plan}");
+    let query = ctx.fixture_query(q).unwrap();
+    let plan = query.optimized_plan().unwrap().display_tree();
+    assert_eq!(plan.matches("Sort:").count(), 1, "{plan}");
+    let physical = query.physical_plan().unwrap().display_tree();
+    assert!(
+        physical.contains("TopNExec:") && !physical.contains("SortExec:"),
+        "{physical}"
+    );
     assert_eq!(collect_formatted(&ctx, q), [["1"], ["3"]]);
     let reversed = "SELECT k FROM (SELECT k FROM (VALUES(4),(1),(3)) t(k) ORDER BY k DESC LIMIT 2) s ORDER BY k LIMIT 1";
     assert_eq!(collect_formatted(&ctx, reversed), [["3"]]);
