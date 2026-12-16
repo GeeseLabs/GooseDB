@@ -272,12 +272,13 @@ fn push_in_scope(
     }
     match &mut result.data {
         LogicalPlan::Join {
-            join_type: JoinType::Left | JoinType::LeftAnti,
+            kind:
+                goose_ir::JoinKind::Regular(JoinType::Left | JoinType::LeftAnti)
+                | goose_ir::JoinKind::Asof(_),
             left,
             right,
             ..
-        }
-        | LogicalPlan::AsofJoin { left, right, .. } => {
+        } => {
             analysis.forget_node(right.as_ref());
             let r_out = push_in_scope(
                 right.take(),
@@ -331,7 +332,7 @@ fn push_in_scope(
             });
         }
         LogicalPlan::Join {
-            join_type: JoinType::Right,
+            kind: goose_ir::JoinKind::Regular(JoinType::Right),
             left,
             right,
             ..
@@ -503,7 +504,7 @@ fn push_node(
         LogicalPlan::Join {
             left,
             right,
-            join_type,
+            kind: goose_ir::JoinKind::Regular(join_type),
             on,
             filter,
             ..
@@ -727,6 +728,7 @@ pub(super) fn existing_filter_nodes(mut plan: &LogicalPlan) -> usize {
             LogicalPlan::Join {
                 left,
                 right,
+                kind: goose_ir::JoinKind::Regular(_),
                 on,
                 filter,
                 ..
@@ -768,7 +770,12 @@ pub(super) fn existing_filter_nodes(mut plan: &LogicalPlan) -> usize {
                     .saturating_add(branch_max)
                     .min(MAX_SUBSTITUTED_PREDICATE_NODES);
             }
-            LogicalPlan::AsofJoin { left, right, .. } => {
+            LogicalPlan::Join {
+                left,
+                right,
+                kind: goose_ir::JoinKind::Asof(_),
+                ..
+            } => {
                 let branch_max = existing_filter_nodes(left).max(existing_filter_nodes(right));
                 if total > 0 && branch_max > 0 {
                     total += 1;
@@ -1551,7 +1558,7 @@ fn is_cross_side_in_join(
             LogicalPlan::Join {
                 left: il,
                 right: ir,
-                join_type: JoinType::Inner | JoinType::Cross,
+                kind: goose_ir::JoinKind::Regular(JoinType::Inner | JoinType::Cross),
                 on: ion,
                 filter: ifilt,
                 ..
@@ -2128,10 +2135,10 @@ fn push_filter_through(
             let next_known = (keep.is_empty() && pushed_child).then_some(existing);
             Ok((Transformed::yes(wrap_filter(input, keep)), next_known))
         }
-        LogicalPlan::AsofJoin {
+        LogicalPlan::Join {
             left,
             right,
-            join_type,
+            kind: goose_ir::JoinKind::Asof(asof),
             schema,
             ..
         } => {
@@ -2139,7 +2146,7 @@ fn push_filter_through(
             // must not fail on it. Newly enabled qualified/duplicate-slot
             // classifications also require both join inputs to be safe so neither
             // the left push nor subsequent equivalence propagation can suppress errors.
-            let columns = JoinColumns::new(left, right, Some((schema, (*join_type).into())));
+            let columns = JoinColumns::new(left, right, Some((schema, asof.join_type.into())));
             let mut legacy_keys = None;
             let both_sides_safe = allow_inverse
                 && analysis.is_safe_plan(left, scope)
@@ -2166,7 +2173,7 @@ fn push_filter_through(
         LogicalPlan::Join {
             left,
             right,
-            join_type,
+            kind: goose_ir::JoinKind::Regular(join_type),
             on,
             filter,
             schema,
@@ -4808,7 +4815,7 @@ mod tests {
         let cj = LogicalPlan::Join {
             left: Box::new(safe_left),
             right: Box::new(bad_right),
-            join_type: JoinType::Cross,
+            kind: goose_ir::JoinKind::Regular(JoinType::Cross),
             on: vec![],
             filter: None,
             schema: cj_schema,
@@ -4885,7 +4892,7 @@ mod tests {
             schema: expand_l_schema.merge(&safe_right_sub.schema()),
             left: Box::new(bad_left_sub),
             right: Box::new(safe_right_sub),
-            join_type: JoinType::Cross,
+            kind: goose_ir::JoinKind::Regular(JoinType::Cross),
             on: vec![],
             filter: None,
         };
@@ -5031,7 +5038,7 @@ mod tests {
             input: Box::new(LogicalPlan::Join {
                 left: Box::new(fallible_left),
                 right: Box::new(right_vals),
-                join_type: JoinType::Cross,
+                kind: goose_ir::JoinKind::Regular(JoinType::Cross),
                 on: vec![],
                 filter: None,
                 schema: cj_schema,
@@ -5074,7 +5081,7 @@ mod tests {
             input: Box::new(LogicalPlan::Join {
                 left: Box::new(stacked_x),
                 right: Box::new(right_y),
-                join_type: JoinType::Cross,
+                kind: goose_ir::JoinKind::Regular(JoinType::Cross),
                 on: vec![],
                 filter: None,
                 schema: stacked_schema,
@@ -5109,7 +5116,7 @@ mod tests {
                         if matches!(
                             body.as_ref(),
                             LogicalPlan::Join {
-                                join_type: JoinType::Inner,
+                                kind: goose_ir::JoinKind::Regular(JoinType::Inner),
                                 ..
                             }
                         )
@@ -5170,7 +5177,7 @@ mod tests {
                 input: Box::new(LogicalPlan::Join {
                     left: Box::new(c25_ref),
                     right: Box::new(rk),
-                    join_type: JoinType::Cross,
+                    kind: goose_ir::JoinKind::Regular(JoinType::Cross),
                     on: vec![],
                     filter: None,
                     schema: c25_schema,
@@ -5250,7 +5257,7 @@ mod tests {
             input: Box::new(LogicalPlan::Join {
                 left: Box::new(deep_topn),
                 right: Box::new(ry5),
-                join_type: JoinType::Cross,
+                kind: goose_ir::JoinKind::Regular(JoinType::Cross),
                 on: vec![],
                 filter: None,
                 schema: deep_topn_schema,
@@ -5299,7 +5306,7 @@ mod tests {
             chain = LogicalPlan::Join {
                 left: Box::new(chain),
                 right: Box::new(leaf),
-                join_type: JoinType::Cross,
+                kind: goose_ir::JoinKind::Regular(JoinType::Cross),
                 on: vec![],
                 filter: None,
                 schema: s,
@@ -5405,7 +5412,7 @@ mod tests {
                 schema: chain.schema().merge(&rhs.schema()),
                 left: Box::new(chain),
                 right: Box::new(rhs),
-                join_type: JoinType::Cross,
+                kind: goose_ir::JoinKind::Regular(JoinType::Cross),
                 on: vec![],
                 filter: None,
             };
@@ -5428,7 +5435,7 @@ mod tests {
             schema: limited.schema().merge(&b_rhs.schema()),
             left: Box::new(limited),
             right: Box::new(b_rhs),
-            join_type: JoinType::Cross,
+            kind: goose_ir::JoinKind::Regular(JoinType::Cross),
             on: vec![],
             filter: None,
         };
@@ -5635,7 +5642,7 @@ mod tests {
             schema: proj.schema().merge(&rhs.schema()),
             left: Box::new(proj),
             right: Box::new(rhs),
-            join_type: JoinType::Cross,
+            kind: goose_ir::JoinKind::Regular(JoinType::Cross),
             on: vec![],
             filter: None,
         };

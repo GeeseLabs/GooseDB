@@ -47,7 +47,6 @@ fn exchange_barriers(plan: &LogicalPlan) -> usize {
         if matches!(
             node,
             LogicalPlan::Join { .. }
-                | LogicalPlan::AsofJoin { .. }
                 | LogicalPlan::Aggregate { .. }
                 | LogicalPlan::Window { .. }
                 | LogicalPlan::Sort { .. }

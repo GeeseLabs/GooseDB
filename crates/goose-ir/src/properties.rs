@@ -1339,37 +1339,39 @@ impl LogicalProperties {
             Join {
                 left,
                 right,
-                join_type,
+                kind,
                 on,
                 filter,
                 schema,
-            } => {
-                let ls = child_schema(0, left);
-                let rs = child_schema(1, right);
-                multiplicity::join(
-                    *join_type,
-                    on,
-                    filter.as_ref(),
-                    (&ls, &rs),
-                    schema,
-                    next(),
-                    next(),
-                )
-            }
+            } => match kind {
+                crate::JoinKind::Regular(join_type) => {
+                    let ls = child_schema(0, left);
+                    let rs = child_schema(1, right);
+                    multiplicity::join(
+                        *join_type,
+                        on,
+                        filter.as_ref(),
+                        (&ls, &rs),
+                        schema,
+                        next(),
+                        next(),
+                    )
+                }
+                crate::JoinKind::Asof(asof) => {
+                    let mut p = next();
+                    p.ordering.clear();
+                    if asof.join_type == crate::AsofJoinType::Inner {
+                        p.min_rows = 0;
+                    }
+                    p
+                }
+            },
             Union { all, schema, .. } | SetOperation { all, schema, .. } => {
                 let operation = match plan {
                     SetOperation { op, .. } => Some(*op),
                     _ => None,
                 };
                 multiplicity::set(children, operation, *all, schema)
-            }
-            AsofJoin { join_type, .. } => {
-                let mut p = next();
-                p.ordering.clear();
-                if *join_type == crate::AsofJoinType::Inner {
-                    p.min_rows = 0;
-                }
-                p
             }
             Window {
                 input,
@@ -1553,7 +1555,7 @@ fn node_is_infallible(plan: &LogicalPlan, input_schemas: &[&Schema]) -> bool {
             right,
             on,
             filter,
-            join_type: crate::JoinType::Inner | crate::JoinType::Cross,
+            kind: crate::JoinKind::Regular(crate::JoinType::Inner | crate::JoinType::Cross),
             ..
         } => {
             let ls = match input_schemas.first().copied() {

@@ -435,37 +435,18 @@ fn collect_cte_uses<'a>(
                 required_for(input, HashSet::new(), group_exprs.iter().chain(kept)),
             )
         }
-        LogicalPlan::AsofJoin {
-            left,
-            right,
-            on,
-            left_time,
-            right_time,
-            ..
-        } => {
-            let (left_req, right_req) = JoinType::Inner.input_columns(
-                (&left.schema_ref(), &right.schema_ref()),
-                on,
-                None,
-                Some((left_time, right_time)),
-                required,
-            );
-            collect_cte_uses(left, &left_req, found)?;
-            collect_cte_uses(right, &right_req, found)
-        }
         LogicalPlan::Join {
             left,
             right,
-            join_type,
+            kind,
             on,
             filter,
             ..
         } => {
-            let (left_req, right_req) = join_type.input_columns(
+            let (left_req, right_req) = kind.input_columns(
                 (&left.schema_ref(), &right.schema_ref()),
                 on,
                 filter.as_ref(),
-                None,
                 required,
             );
             collect_cte_uses(left, &left_req, found)?;
@@ -565,7 +546,15 @@ fn prune_join_input(
     uses: &PruneState,
 ) -> Result<(LogicalPlan, bool), IrError> {
     let (plan, changed) = prune(plan, required, uses)?;
-    if uses.join_payloads && matches!(plan, LogicalPlan::Join { .. } | LogicalPlan::TableScan(_)) {
+    if uses.join_payloads
+        && matches!(
+            plan,
+            LogicalPlan::Join {
+                kind: goose_ir::JoinKind::Regular(_),
+                ..
+            } | LogicalPlan::TableScan(_)
+        )
+    {
         let schema = plan.schema();
         let width = schema.len();
         let keep = required_indices(&schema, required);
@@ -780,51 +769,37 @@ fn prune(
             **input = new_input;
             Ok((plan, changed || input_changed))
         }
-        LogicalPlan::AsofJoin {
-            left,
-            right,
-            join_type,
-            on,
-            left_time,
-            right_time,
-            schema,
-            ..
-        } => {
-            let (left_req, right_req) = JoinType::Inner.input_columns(
-                (&left.schema_ref(), &right.schema_ref()),
-                on,
-                None,
-                Some((left_time, right_time)),
-                required,
-            );
-            let (new_left, lc) = prune(left.take(), &left_req, uses)?;
-            let (new_right, rc) = prune(right.take(), &right_req, uses)?;
-            let new_schema = Schema::new(JoinType::from(*join_type).output_columns(
-                new_left.schema().fields,
-                new_right.schema().fields,
-                |f| f.nullable = true,
-            ));
-            let schema_changed = new_schema != *schema;
-            **left = new_left;
-            **right = new_right;
-            *schema = new_schema;
-            Ok((plan, lc || rc || schema_changed))
-        }
         LogicalPlan::Join {
             left,
             right,
-            join_type,
+            kind,
             on,
             filter,
             schema,
         } => {
-            let (left_req, right_req) = join_type.input_columns(
+            let (left_req, right_req) = kind.input_columns(
                 (&left.schema_ref(), &right.schema_ref()),
                 on,
                 filter.as_ref(),
-                None,
                 required,
             );
+            if let goose_ir::JoinKind::Asof(asof) = kind {
+                let (new_left, lc) = prune(left.take(), &left_req, uses)?;
+                let (new_right, rc) = prune(right.take(), &right_req, uses)?;
+                let new_schema = Schema::new(JoinType::from(asof.join_type).output_columns(
+                    new_left.schema().fields,
+                    new_right.schema().fields,
+                    |f| f.nullable = true,
+                ));
+                let schema_changed = new_schema != *schema;
+                **left = new_left;
+                **right = new_right;
+                *schema = new_schema;
+                return Ok((plan, lc || rc || schema_changed));
+            }
+            let goose_ir::JoinKind::Regular(join_type) = kind else {
+                unreachable!("asof handled above");
+            };
 
             let (new_left, lc) = prune_join_input(left.take(), &left_req, uses)?;
             let (new_right, rc) = prune_join_input(right.take(), &right_req, uses)?;
@@ -1326,7 +1301,7 @@ mod tests {
                     "t",
                     right.clone(),
                 ))),
-                join_type: JoinType::Right,
+                kind: goose_ir::JoinKind::Regular(JoinType::Right),
                 on: vec![(col_ref(left.field(0)), col_ref(right.field(0)))],
                 filter: None,
                 schema: left.merge(&right),

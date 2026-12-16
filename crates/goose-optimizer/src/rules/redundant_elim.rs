@@ -352,7 +352,7 @@ fn reduce_empty_join(
     let LogicalPlan::Join {
         left,
         right,
-        join_type,
+        kind: goose_ir::JoinKind::Regular(join_type),
         on,
         schema,
         ..
@@ -980,7 +980,7 @@ mod tests {
                     right: Box::new(right),
                     on: vec![],
                     filter: None,
-                    join_type,
+                    kind: goose_ir::JoinKind::Regular(join_type),
                     schema,
                 })
                 .unwrap()

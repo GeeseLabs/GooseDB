@@ -314,8 +314,10 @@ fn label(plan: &LogicalPlan) -> String {
         LogicalPlan::Filter { .. } => "Filter".into(),
         LogicalPlan::Project { .. } => "Project".into(),
         LogicalPlan::Aggregate { .. } => "Aggregate".into(),
-        LogicalPlan::Join { join_type, .. } => format!("Join({join_type:?})"),
-        LogicalPlan::AsofJoin { .. } => "AsofJoin".into(),
+        LogicalPlan::Join { kind, .. } => match kind {
+            crate::JoinKind::Regular(join_type) => format!("Join({join_type:?})"),
+            crate::JoinKind::Asof(_) => "AsofJoin".into(),
+        },
         LogicalPlan::Sort { .. } => "Sort".into(),
         LogicalPlan::Limit { .. } => "Limit".into(),
         LogicalPlan::SetOperation { op, .. } => format!("SetOperation({op:?})"),
@@ -422,7 +424,7 @@ impl<'a> Verifier<'a> {
                 self.pending.truncate(pending);
                 result
             }
-            LogicalPlan::Join { left, right, .. } | LogicalPlan::AsofJoin { left, right, .. } => {
+            LogicalPlan::Join { left, right, .. } => {
                 self.plan(left, "left:".into())?;
                 self.lateral.push(left.schema());
                 let result = self.plan(right, "right:".into());
@@ -543,54 +545,57 @@ impl<'a> Verifier<'a> {
             LogicalPlan::Join {
                 left,
                 right,
-                join_type,
+                kind,
                 on,
                 filter,
                 schema,
             } => {
                 let (ls, rs) = (left.schema(), right.schema());
                 self.keys(on, &ls, &rs)?;
-                if let Some(filter) = filter {
-                    self.predicate(filter, &ls.merge(&rs), "filter".into())?;
-                }
-                let mut fields =
-                    join_type.output_columns(ls.fields, rs.fields.iter().cloned(), |f| {
-                        f.nullable = true
-                    });
-                match join_type {
-                    JoinType::Single => match rs.fields.first() {
-                        Some(f) => fields.push(f.clone().with_nullable(true)),
-                        None => {
+                match kind {
+                    crate::JoinKind::Regular(join_type) => {
+                        if let Some(filter) = filter {
+                            self.predicate(filter, &ls.merge(&rs), "filter".into())?;
+                        }
+                        let mut fields =
+                            join_type.output_columns(ls.fields, rs.fields.iter().cloned(), |f| {
+                                f.nullable = true
+                            });
+                        match join_type {
+                            JoinType::Single => match rs.fields.first() {
+                                Some(f) => fields.push(f.clone().with_nullable(true)),
+                                None => {
+                                    return self.invalid(IrError::invalid_plan(
+                                        "Single join needs a build column",
+                                    ));
+                                }
+                            },
+                            JoinType::LeftMark => {
+                                fields.push(Field::new("mark", DataType::Boolean, false))
+                            }
+                            JoinType::LeftMarkIn => {
+                                fields.push(Field::new("mark", DataType::Boolean, true))
+                            }
+                            _ => {}
+                        }
+                        self.same_schema(schema, &Schema::new(fields))
+                    }
+                    crate::JoinKind::Asof(asof) => {
+                        if filter.is_some() {
                             return self.invalid(IrError::invalid_plan(
-                                "Single join needs a build column",
+                                "Asof join does not accept a residual filter",
                             ));
                         }
-                    },
-                    JoinType::LeftMark => fields.push(Field::new("mark", DataType::Boolean, false)),
-                    JoinType::LeftMarkIn => {
-                        fields.push(Field::new("mark", DataType::Boolean, true))
+                        let times = [(asof.left_time.clone(), asof.right_time.clone())];
+                        self.scoped("times".into(), |v| v.keys(&times, &ls, &rs))?;
+                        let fields = JoinType::from(asof.join_type).output_columns(
+                            ls.fields,
+                            rs.fields,
+                            |f| f.nullable = true,
+                        );
+                        self.same_schema(schema, &Schema::new(fields))
                     }
-                    _ => {}
                 }
-                self.same_schema(schema, &Schema::new(fields))
-            }
-            LogicalPlan::AsofJoin {
-                left,
-                right,
-                join_type,
-                on,
-                left_time,
-                right_time,
-                schema,
-                ..
-            } => {
-                let (ls, rs) = (left.schema(), right.schema());
-                self.keys(on, &ls, &rs)?;
-                let times = [(left_time.clone(), right_time.clone())];
-                self.scoped("times".into(), |v| v.keys(&times, &ls, &rs))?;
-                let fields = JoinType::from(*join_type)
-                    .output_columns(ls.fields, rs.fields, |f| f.nullable = true);
-                self.same_schema(schema, &Schema::new(fields))
             }
             LogicalPlan::Sort { input, exprs } => {
                 let input = input.schema();

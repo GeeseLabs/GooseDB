@@ -107,7 +107,7 @@ fn reads_rows_fallibly(plan: &LogicalPlan) -> bool {
             LogicalPlan::Filter { predicate, .. } => fallible(predicate),
             LogicalPlan::Project { exprs, .. } => exprs.iter().any(fallible),
             LogicalPlan::Join {
-                join_type,
+                kind: goose_ir::JoinKind::Regular(join_type),
                 on,
                 filter,
                 ..
@@ -235,7 +235,7 @@ impl Rewrite {
             matches!(
                 plan,
                 LogicalPlan::Join {
-                    join_type: JoinType::Single,
+                    kind: goose_ir::JoinKind::Regular(JoinType::Single),
                     ..
                 }
             ) || plan.children().into_iter().any(has_cardinality_check)
@@ -268,7 +268,7 @@ impl Rewrite {
                 return Ok(Transformed::yes(LogicalPlan::Join {
                     left: Box::new(node),
                     right: Box::new(permission.clone()),
-                    join_type: JoinType::LeftSemi,
+                    kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi),
                     on: vec![],
                     filter: None,
                     schema: original,
@@ -301,7 +301,7 @@ impl Rewrite {
             **input = LogicalPlan::Join {
                 left: Box::new(input.take()),
                 right: Box::new(permission.clone()),
-                join_type,
+                kind: goose_ir::JoinKind::Regular(join_type),
                 on: vec![],
                 filter: None,
                 schema,
@@ -404,7 +404,7 @@ impl Rewrite {
         pulled.plan = LogicalPlan::Join {
             left: Box::new(pulled.plan.take()),
             right: Box::new(domain),
-            join_type: JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
             on: vec![],
             filter: Some(matches.clone()),
             schema: merged,

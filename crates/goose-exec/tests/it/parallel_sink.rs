@@ -297,7 +297,7 @@ fn test_streaming_parallel_sink_parquet_hive_iceberg_v3_and_distributed() {
                 ))),
                 predicate: col("o_seg").eq(lit("BUILDING")),
             }),
-            join_type: JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
             on: vec![(col("l_orderkey"), col("o_orderkey"))],
             filter: None,
             schema: l_schema.merge(&o_schema),

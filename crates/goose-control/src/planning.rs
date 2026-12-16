@@ -832,7 +832,7 @@ impl ControlPlane {
                         SinkTableTarget {
                             path: location,
                             format,
-                            options,
+                            options: *options,
                             partition_by,
                         },
                     ))

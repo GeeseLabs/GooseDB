@@ -71,7 +71,7 @@ fn inner_join(left: LogicalPlan, right: LogicalPlan, on: Vec<(Expr, Expr)>) -> L
         left: Box::new(left),
         right: Box::new(right),
         schema,
-        join_type: JoinType::Inner,
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
         on,
         filter: None,
     }
@@ -595,7 +595,7 @@ fn common_subplans_defers_inner_joins_until_after_join_reorder() {
     let plan = goose_ir::test_support::bind_test_plan(LogicalPlan::Join {
         left: Box::new(left),
         right: Box::new(right),
-        join_type: JoinType::Cross,
+        kind: goose_ir::JoinKind::Regular(JoinType::Cross),
         on: vec![],
         filter: None,
         schema,

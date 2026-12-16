@@ -421,7 +421,7 @@ fn distinct_aggregate_and_join_resolve_cte_key_domains() {
         estimate(LogicalPlan::Join {
             left: left(),
             right: right(),
-            join_type: JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
             on: vec![(col_ref(&left_key), col_ref(&right_key))],
             filter: None,
             schema: Schema::new(vec![left_key.clone(), right_key.clone()]),

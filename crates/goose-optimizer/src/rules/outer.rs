@@ -131,7 +131,13 @@ fn rejects(e: &Expr, s: &dyn Fn(&Expr) -> bool) -> bool {
 /// Resolve output slots positionally. An alias can change every ID and name,
 /// while a column projection can also reorder, duplicate or omit slots.
 pub(super) fn projected_join(mut plan: &LogicalPlan) -> Option<(&LogicalPlan, Vec<usize>)> {
-    if !matches!(plan, LogicalPlan::Join { .. } | LogicalPlan::Project { .. }) {
+    if !matches!(
+        plan,
+        LogicalPlan::Join {
+            kind: goose_ir::JoinKind::Regular(_),
+            ..
+        } | LogicalPlan::Project { .. }
+    ) {
         return None;
     }
     let mut slots: Vec<_> = (0..plan.schema_ref().len()).collect();
@@ -152,7 +158,10 @@ pub(super) fn projected_join(mut plan: &LogicalPlan) -> Option<(&LogicalPlan, Ve
                 }
                 plan = input;
             }
-            LogicalPlan::Join { .. } => return Some((plan, slots)),
+            LogicalPlan::Join {
+                kind: goose_ir::JoinKind::Regular(_),
+                ..
+            } => return Some((plan, slots)),
             _ => return None,
         }
     }
@@ -197,7 +206,7 @@ fn strengthen<'a>(
         LogicalPlan::Join {
             left,
             right,
-            join_type,
+            kind: goose_ir::JoinKind::Regular(join_type),
             schema,
             ..
         },
@@ -254,7 +263,11 @@ fn strengthen<'a>(
     while let LogicalPlan::Project { input, .. } = plan {
         plan = input;
     }
-    let LogicalPlan::Join { join_type, .. } = plan else {
+    let LogicalPlan::Join {
+        kind: goose_ir::JoinKind::Regular(join_type),
+        ..
+    } = plan
+    else {
         unreachable!()
     };
     *join_type = next;
@@ -274,7 +287,7 @@ pub(super) fn rewrite(mut p: LogicalPlan) -> Transformed<LogicalPlan> {
             left,
             right,
             on,
-            join_type: JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
             filter,
             schema,
         } => {
@@ -313,7 +326,7 @@ fn unwrap_projected_left(plan: &LogicalPlan) -> Option<ProjectedLeft<'_>> {
     let LogicalPlan::Join {
         left: a,
         right: b,
-        join_type: JoinType::Left,
+        kind: goose_ir::JoinKind::Regular(JoinType::Left),
         on: outer_on,
         filter: outer_filter,
         schema: ab,
@@ -337,7 +350,7 @@ fn inner_below_left(plan: &LogicalPlan) -> Option<LogicalPlan> {
     let LogicalPlan::Join {
         left,
         right,
-        join_type: JoinType::Inner,
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
         on,
         filter,
         schema,
@@ -459,7 +472,7 @@ fn push_inner_below_left_side(
     let inner = LogicalPlan::Join {
         left: Box::new(a.clone()),
         right: Box::new(c.clone()),
-        join_type: JoinType::Inner,
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
         on: inner_keys,
         filter: inner_filter,
         schema: ac,
@@ -467,7 +480,7 @@ fn push_inner_below_left_side(
     let outer = LogicalPlan::Join {
         left: Box::new(inner),
         right: Box::new(b.clone()),
-        join_type: JoinType::Left,
+        kind: goose_ir::JoinKind::Regular(JoinType::Left),
         on: left_keys,
         filter: left_filter,
         schema: acb,
@@ -536,7 +549,7 @@ mod tests {
         goose_ir::test_support::bind_test_plan(LogicalPlan::Join {
             left: Box::new(left),
             right: Box::new(right),
-            join_type,
+            kind: goose_ir::JoinKind::Regular(join_type),
             on,
             filter,
             schema,
@@ -572,7 +585,7 @@ mod tests {
             panic!("expected top Project after pushing item below Left");
         };
         let LogicalPlan::Join {
-            join_type: JoinType::Left,
+            kind: goose_ir::JoinKind::Regular(JoinType::Left),
             left,
             ..
         } = input.as_ref()
@@ -580,7 +593,7 @@ mod tests {
             panic!("expected Left join under top Project");
         };
         assert!(
-            matches!(left.as_ref(), LogicalPlan::Join { join_type: JoinType::Inner, on, .. } if on.len() == 1 && on[0].0.to_string() == "a_i" && on[0].1.to_string() == "i_k"),
+            matches!(left.as_ref(), LogicalPlan::Join { kind: goose_ir::JoinKind::Regular(JoinType::Inner), on, .. } if on.len() == 1 && on[0].0.to_string() == "a_i" && on[0].1.to_string() == "i_k"),
             "expected item inner join pushed below Left, got: {left:?}"
         );
 
@@ -601,7 +614,7 @@ mod tests {
         assert!(matches!(
             input.as_ref(),
             LogicalPlan::Join {
-                join_type: JoinType::Left,
+                kind: goose_ir::JoinKind::Regular(JoinType::Left),
                 ..
             }
         ));
@@ -716,7 +729,7 @@ mod tests {
             panic!("expected outer Project");
         };
         let LogicalPlan::Join {
-            join_type: JoinType::Left,
+            kind: goose_ir::JoinKind::Regular(JoinType::Left),
             left: inner_join,
             ..
         } = outer_l.as_ref()
@@ -744,7 +757,7 @@ mod tests {
             panic!("expected outer Project");
         };
         let LogicalPlan::Join {
-            join_type: JoinType::Left,
+            kind: goose_ir::JoinKind::Regular(JoinType::Left),
             left: inner_join_y,
             ..
         } = outer_l.as_ref()
@@ -961,7 +974,7 @@ mod tests {
             projected_join(left),
             Some((
                 LogicalPlan::Join {
-                    join_type: JoinType::Inner,
+                    kind: goose_ir::JoinKind::Regular(JoinType::Inner),
                     ..
                 },
                 _

@@ -171,7 +171,8 @@ fn fuse(plan: &LogicalPlan) -> Option<LogicalPlan> {
             LogicalPlan::Join {
                 left,
                 right,
-                join_type: JoinType::Cross | JoinType::Single | JoinType::Inner,
+                kind:
+                    goose_ir::JoinKind::Regular(JoinType::Cross | JoinType::Single | JoinType::Inner),
                 on,
                 filter: None,
                 ..
@@ -185,7 +186,7 @@ fn fuse(plan: &LogicalPlan) -> Option<LogicalPlan> {
             right,
             on,
             filter: None,
-            join_type,
+            kind: goose_ir::JoinKind::Regular(join_type),
             ..
         } = p
             && on.is_empty()
@@ -306,7 +307,7 @@ fn fuse(plan: &LogicalPlan) -> Option<LogicalPlan> {
         right: Box::new(right),
         on: vec![],
         filter: None,
-        join_type: JoinType::Cross,
+        kind: goose_ir::JoinKind::Regular(JoinType::Cross),
     });
     Some(if joined.schema() == schema {
         joined

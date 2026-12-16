@@ -1176,7 +1176,7 @@ fn only_the_root_join_can_defer_a_fallible_residual() {
         assert!(matches!(
             input.as_ref(),
             LogicalPlan::Join {
-                join_type: JoinType::Cross,
+                kind: goose_ir::JoinKind::Regular(JoinType::Cross),
                 ..
             }
         ));

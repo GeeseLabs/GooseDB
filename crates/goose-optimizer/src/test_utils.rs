@@ -145,7 +145,7 @@ pub(crate) fn join(
         left: Box::new(l),
         right: Box::new(r),
         schema,
-        join_type: ty,
+        kind: goose_ir::JoinKind::Regular(ty),
         on,
         filter,
     }

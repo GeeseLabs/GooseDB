@@ -91,7 +91,11 @@ fn check(ctx: &SessionContext, sql: &str) -> (StatementPlan<LogicalPlan>, Vec<Ve
 fn joins(plan: &LogicalPlan) -> Vec<JoinType> {
     let mut types = Vec::new();
     plan.try_visit(&mut |node| {
-        if let LogicalPlan::Join { join_type, .. } = node {
+        if let LogicalPlan::Join {
+            kind: goose_ir::JoinKind::Regular(join_type),
+            ..
+        } = node
+        {
             types.push(*join_type);
         }
         Ok::<_, ()>(())

@@ -297,7 +297,7 @@ mod tests {
             Facts::derive(&LogicalPlan::Join {
                 left: Box::new(left.clone()),
                 right: Box::new(right),
-                join_type,
+                kind: join_type.into(),
                 schema,
                 on: if on {
                     vec![(col("l"), col("r"))]
@@ -416,7 +416,7 @@ mod tests {
                         let plan = LogicalPlan::Join {
                             left: Box::new(left.clone()),
                             right: Box::new(right.clone()),
-                            join_type: kind,
+                            kind: kind.into(),
                             on: vec![(col("l"), col("r"))],
                             filter: None,
                             schema: schema.clone(),

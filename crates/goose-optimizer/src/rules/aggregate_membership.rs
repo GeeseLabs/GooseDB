@@ -75,7 +75,7 @@ fn equijoin(plan: &LogicalPlan, kind: JoinType) -> Option<Equijoin<'_>> {
             left,
             right,
             on,
-            join_type,
+            kind: goose_ir::JoinKind::Regular(join_type),
             filter: None,
             ..
         } if *join_type == kind && !on.is_empty() => Some(Equijoin { left, right, on }),
@@ -295,7 +295,7 @@ fn reuse(p: &LogicalPlan) -> Option<LogicalPlan> {
             input: Box::new(LogicalPlan::Join {
                 left: Box::new(dimension.clone()),
                 right: Box::new(grouped.clone()),
-                join_type: JoinType::Inner,
+                kind: goose_ir::JoinKind::Regular(JoinType::Inner),
                 on: join_keys,
                 filter: None,
                 schema: joined,

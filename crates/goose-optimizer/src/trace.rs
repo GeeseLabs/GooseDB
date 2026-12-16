@@ -698,7 +698,7 @@ fn inspect_plan(
             }
         }
         LogicalPlan::Join {
-            join_type,
+            kind: goose_ir::JoinKind::Regular(join_type),
             on,
             filter,
             ..

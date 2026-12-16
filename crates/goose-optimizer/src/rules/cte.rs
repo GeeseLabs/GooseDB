@@ -1003,18 +1003,14 @@ impl OptimizerRule for SharedCteFilters {
                         current = next;
                         plan = input;
                     }
-                    LogicalPlan::Join { left, right, .. }
-                    | LogicalPlan::AsofJoin { left, right, .. } => {
+                    LogicalPlan::Join {
+                        left, right, kind, ..
+                    } => {
                         let plan_schema = plan.schema_ref();
-                        let kind = match plan {
-                            LogicalPlan::Join { join_type, .. } => *join_type,
-                            LogicalPlan::AsofJoin { join_type, .. } => (*join_type).into(),
-                            _ => unreachable!(),
-                        };
                         let columns = super::predicate_pushdown::JoinColumns::new(
                             left,
                             right,
-                            Some((&plan_schema, kind)),
+                            Some((&plan_schema, kind.schema_join_type())),
                         );
                         let conjuncts = split_conjunction(current.clone());
                         let mut retained = kept_above;
@@ -2693,7 +2689,7 @@ mod tests {
         let join_cte = LogicalPlan::Join {
             left: Box::new(join_proj),
             right: Box::new(join_rhs),
-            join_type: goose_ir::JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(goose_ir::JoinType::Inner),
             on: vec![(col("x0"), col("rk"))],
             filter: None,
             schema: join_schema.clone(),
@@ -2740,7 +2736,7 @@ mod tests {
         let mixed_cte = LogicalPlan::Join {
             left: Box::new(mixed_l),
             right: Box::new(mixed_r),
-            join_type: goose_ir::JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(goose_ir::JoinType::Inner),
             on: vec![(col("l0"), col("r0"))],
             filter: None,
             schema: mixed_schema.clone(),

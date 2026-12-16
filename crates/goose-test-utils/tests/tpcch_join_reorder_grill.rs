@@ -360,7 +360,7 @@ fn only_root_residuals_can_follow_the_rebuilt_product() {
         let original = LogicalPlan::Join {
             left: Box::new(ab),
             right: Box::new(c),
-            join_type: JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
             on: vec![(x, ck)],
             filter: Some(predicate),
             schema,
@@ -415,7 +415,7 @@ fn alias_and_sibling_keep_distinct_values_by_column_id() {
         schema: left.schema().merge(&right.schema_ref()),
         left: Box::new(left),
         right: Box::new(right),
-        join_type,
+        kind: goose_ir::JoinKind::Regular(join_type),
         on,
         filter: None,
     };

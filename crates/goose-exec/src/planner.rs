@@ -93,7 +93,12 @@ fn all_field_keys(schema: &Schema) -> HashSet<ColumnId> {
 
 fn uses_cte_as_asof_build(plan: &LogicalPlan) -> bool {
     plan.try_visit(&mut |node| -> Result<(), ()> {
-        if let LogicalPlan::AsofJoin { right, .. } = node {
+        if let LogicalPlan::Join {
+            right,
+            kind: goose_ir::JoinKind::Asof(_),
+            ..
+        } = node
+        {
             right.try_visit(&mut |input| match input {
                 LogicalPlan::CteRef { .. } => Err(()),
                 _ => Ok(()),
@@ -563,22 +568,26 @@ impl<'a> PhysicalPlanner<'a> {
             LogicalPlan::Join {
                 left,
                 right,
-                join_type,
+                kind,
                 on,
                 filter,
                 schema,
-            } => self.plan_join(
-                left,
-                right,
-                *join_type,
-                on,
-                filter,
-                schema,
-                num_workers,
-                sizes,
-                preferred,
-            ),
-            asof @ LogicalPlan::AsofJoin { .. } => self.plan_asof_join(asof, num_workers, sizes),
+            } => match kind {
+                goose_ir::JoinKind::Regular(join_type) => self.plan_join(
+                    left,
+                    right,
+                    *join_type,
+                    on,
+                    filter,
+                    schema,
+                    num_workers,
+                    sizes,
+                    preferred,
+                ),
+                goose_ir::JoinKind::Asof(asof) => {
+                    self.plan_asof_join(left, right, asof, on, schema, num_workers, sizes)
+                }
+            },
             LogicalPlan::Sort { input, exprs } => {
                 let required = Required::ordered(exprs, num_workers);
                 if let Some(winner) = sizes.search.cached(logical, &required) {
@@ -1328,7 +1337,7 @@ fn visit_cte_consumers(
         LogicalPlan::Join {
             left,
             right,
-            join_type,
+            kind: goose_ir::JoinKind::Regular(join_type),
             on,
             ..
         } => {

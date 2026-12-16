@@ -1344,7 +1344,7 @@ fn join_plan(
     LogicalPlan::Join {
         left: scan("l", left),
         right: scan("r", right),
-        join_type,
+        kind: goose_ir::JoinKind::Regular(join_type),
         on,
         filter,
         schema,
@@ -2070,18 +2070,16 @@ fn asof_plan(op: AsofMatchOp, kind: AsofJoinType, keyed: bool) -> LogicalPlan {
             .iter()
             .map(|f| Field::new(f.name.clone(), f.data_type.clone(), true)),
     );
-    LogicalPlan::AsofJoin {
+    LogicalPlan::Join {
         left: scan("l", &ls),
         right: scan("r", &rs),
-        join_type: kind,
+        kind: goose_ir::JoinKind::asof(kind, c(&ls, "lt"), c(&rs, "rt"), op),
         on: if keyed {
             vec![(c(&ls, "lk"), c(&rs, "rk"))]
         } else {
             vec![]
         },
-        left_time: c(&ls, "lt"),
-        right_time: c(&rs, "rt"),
-        match_op: op,
+        filter: None,
         schema: Schema::new(fields),
     }
 }
