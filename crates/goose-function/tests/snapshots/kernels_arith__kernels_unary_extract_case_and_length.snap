@@ -1,0 +1,12 @@
+---
+source: crates/goose-function/tests/kernels_arith.rs
+expression: report
+---
+unary_not => [Boolean(false), Boolean(true), Null(Boolean)]
+extract_year date=[Int32(2024), Null(Int32)] ts=[Int32(1969), Null(Int32)]
+case("abcXYZ", upper=true) => "ABCXYZ"
+case("abcXYZ", upper=false) => "abcxyz"
+case("pre-Straße-suf", upper=true) => "PRE-STRASSE-SUF"
+case("PRE-ΟΣ-SUF", upper=false) => "pre-ος-suf"
+case("aΣb", upper=false) => "aσb"
+lengths: flat_bin_oct=[Int32(3),Null(Int32),Int32(0)] dict_len=[Int32(2),Null(Int32),Null(Int32),Int32(23)] dict_oct=[Int32(2),Null(Int32),Null(Int32),Int32(24)] dict_bin_oct=[Int32(3),Null(Int32),Int32(0),Null(Int32)]

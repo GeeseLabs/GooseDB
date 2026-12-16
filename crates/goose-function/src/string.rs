@@ -34,15 +34,13 @@ use goose_vector::Vector;
 use goose_vector::VectorView;
 use goose_vector::concrete::BooleanBuilder;
 
-pub use self::like::CompiledLikeMatcher;
-pub use self::like::LiteralLikeMatcher;
-pub(crate) use self::like::LiteralPattern;
-use self::like::eval_like_pattern;
-use self::like::like_escape;
-pub use self::like::match_literal_like;
 use crate::error::FunctionError;
-
-mod like;
+pub use crate::like::CompiledLikeMatcher;
+pub use crate::like::LiteralLikeMatcher;
+pub(crate) use crate::like::LiteralPattern;
+use crate::like::eval_like_pattern;
+use crate::like::like_escape;
+pub use crate::like::match_literal_like;
 
 pub fn eval_upper_lower(
     arg: &Vector,
@@ -405,7 +403,7 @@ const SHORT_NEEDLE_BYTES: usize = 16;
 // A short scan avoids the setup cost of a general substring search. For
 // N..=2*N bytes the first and last N bytes cover the whole needle, even
 // when they overlap. A nonempty UTF-8 match always starts on a boundary.
-fn find_literal(text: &str, needle: &str) -> Option<usize> {
+pub(crate) fn find_literal(text: &str, needle: &str) -> Option<usize> {
     fn scan<const N: usize>(bytes: &[u8], needle: &[u8]) -> Option<usize> {
         let first = needle.first_chunk::<N>()?;
         let last = needle.last_chunk::<N>()?;
@@ -669,7 +667,10 @@ fn eval_transform(
     }
 }
 
-fn valid_rows(nulls: Option<&Bitmap>, active: Option<&SelectivityVector>) -> Option<Bitmap> {
+pub(crate) fn valid_rows(
+    nulls: Option<&Bitmap>,
+    active: Option<&SelectivityVector>,
+) -> Option<Bitmap> {
     goose_vector::bitmap::combine_nulls(nulls, active.and_then(SelectivityVector::bitmap))
 }
 
@@ -797,7 +798,7 @@ fn eval_typed_text(
                     ..
                 },
             ] => {
-                return like::match_escaped_like(*input, pattern, escape, active);
+                return crate::like::match_escaped_like(*input, pattern, escape, active);
             }
             _ => {}
         }
@@ -1360,230 +1361,4 @@ fn pad_to<'a>(
         out.push_str(s);
     }
     Ok(out)
-}
-
-#[cfg(test)]
-mod typed_text_tests {
-    use super::*;
-
-    #[test]
-    fn literal_search_and_replace_match_utf8_reference() {
-        let mut scratch = String::new();
-        for n in [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 63, 64, 65, 256] {
-            let repeated = "a".repeat(n);
-            let text = format!("🦆{repeated}b界{repeated}b");
-            let suffix = format!("{repeated}b");
-            for s in [text.as_str(), &repeated, "é🦆界🦆界", "abababa", ""] {
-                for needle in [
-                    "", "a", "aa", "aaab", "aba", "🦆界", "界", "é", &suffix, &repeated,
-                ] {
-                    assert_eq!(find_literal(s, needle), s.find(needle), "{s:?} {needle:?}");
-                    scratch.clear();
-                    let expected = if needle.is_empty() {
-                        s.to_owned()
-                    } else {
-                        s.replace(needle, "ß!")
-                    };
-                    assert_eq!(
-                        replace_into(
-                            s,
-                            needle,
-                            "ß!",
-                            &mut scratch,
-                            &mut goose_vector::eval_memory::EvalScratchGuard::default(),
-                        )
-                        .unwrap(),
-                        expected
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn mixed_case_conversion_preserves_expansions_and_context() {
-        let mut values: Vec<_> = (0..=14).map(|n| "Ab".repeat(7)[..n].to_owned()).collect();
-        values.extend(
-            [
-                "ABCßxyz",
-                "abcİxyz",
-                "hiΣ",
-                "aΣb",
-                "aΣ\u{301}!",
-                "ΣΩ",
-                "界aßbΣc",
-                "🌍text",
-                "xﬃ",
-            ]
-            .map(str::to_owned),
-        );
-        let mut input = StringViewBuilder::with_capacity(values.len() + 1);
-        for s in &values {
-            input.append_str(s);
-        }
-        input.append_null();
-        let input = Vector::Flat(input.finish());
-        for upper in [true, false] {
-            let result = eval_upper_lower(&input, upper, None).unwrap();
-            for (i, s) in values.iter().enumerate() {
-                let expected = if upper {
-                    s.to_uppercase()
-                } else {
-                    s.to_lowercase()
-                };
-                assert_eq!(result.get_scalar(i), ScalarValue::Utf8(expected));
-            }
-            assert!(result.is_null(values.len()));
-        }
-    }
-
-    #[test]
-    fn edges_count_characters_even_next_to_ascii_suffixes() {
-        for s in ["", "abc", "éAB", "a界", "界🍏AB", "a🍏e\u{301}"] {
-            let chars: Vec<_> = s.chars().collect();
-            for n in [i64::MIN, -6, -3, -1, 0, 1, 2, 3, 6, i64::MAX] {
-                let count = (n.unsigned_abs().min(chars.len() as u64)) as usize;
-                let keep = if n < 0 { chars.len() - count } else { count };
-                assert_eq!(
-                    edge_slice(s, n, true),
-                    chars[..keep].iter().collect::<String>()
-                );
-                assert_eq!(
-                    edge_slice(s, n, false),
-                    chars[chars.len() - keep..].iter().collect::<String>()
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn substring_counts_unicode_scalars_and_clamps_both_endpoints() {
-        let indices = [i64::MIN, -8, -4, -1, 0, 1, 2, 5, 17, i64::MAX];
-        for text in ["", "123456789", "🫛éa李", "abc😊e\u{301}é123456789"] {
-            let chars: Vec<_> = text.chars().collect();
-            let n = chars.len() as i128;
-            for start in indices {
-                for length in std::iter::once(None).chain(indices.map(Some)) {
-                    let pos = if start < 0 {
-                        n + i128::from(start)
-                    } else {
-                        i128::from(start) - 1
-                    };
-                    let end = length.map_or(n, |len| pos + i128::from(len));
-                    let lo = pos.min(end).clamp(0, n) as usize;
-                    let hi = pos.max(end).clamp(0, n) as usize;
-                    let expected: String = chars[lo..hi].iter().collect();
-                    assert_eq!(
-                        substring_slice(text, start, length),
-                        expected,
-                        "{text:?}, {start}, {length:?}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn slices_propagate_dictionary_nulls_arguments_and_selection() {
-        use goose_vector::AlignedBuffer;
-        use goose_vector::Bitmap;
-        use goose_vector::DictionaryVector;
-        let text = Vector::from_scalars(
-            &DataType::Utf8,
-            &[
-                ScalarValue::Utf8("é字符😀".into()),
-                ScalarValue::Null(DataType::Utf8),
-            ],
-        )
-        .unwrap();
-        let text = Vector::Dictionary(DictionaryVector {
-            values: std::sync::Arc::new(text.to_flat()),
-            indices: AlignedBuffer::from_slice(&[0u32, 1, 0, 0, 0]),
-            nulls: Some(Bitmap::from_bools(&[true, true, false, true, true])),
-        });
-        let length = Vector::from_scalars(
-            &DataType::Int64,
-            &[
-                ScalarValue::Int64(2),
-                ScalarValue::Int64(1),
-                ScalarValue::Int64(1),
-                ScalarValue::Null(DataType::Int64),
-                ScalarValue::Int64(-1),
-            ],
-        )
-        .unwrap();
-        let start = Vector::new_constant(ScalarValue::Int64(2), 5);
-        let mask =
-            SelectivityVector::from_bitmap(Bitmap::from_bools(&[true, true, true, true, false]));
-        for (func, expected) in [(ScalarFunc::Left, "é字"), (ScalarFunc::Right, "符😀")] {
-            let out =
-                eval_generic_string_func(func, &[&text, &length], Some(&mask), &DataType::Utf8, 5)
-                    .unwrap();
-            assert_eq!(out.get_scalar(0), ScalarValue::Utf8(expected.into()));
-            assert!((1..5).all(|i| out.is_null(i)));
-        }
-        let eval = |args: &[&Vector]| {
-            eval_generic_string_func(ScalarFunc::Substring, args, Some(&mask), &DataType::Utf8, 5)
-                .unwrap()
-        };
-        let out = eval(&[&text, &start, &length]);
-        assert_eq!(out.get_scalar(0), ScalarValue::Utf8("字符".into()));
-        assert!((1..5).all(|i| out.is_null(i)));
-        let text = Vector::new_constant(ScalarValue::Utf8("βxyz".into()), 5);
-        let out = eval(&[&text, &start]);
-        assert_eq!(out.get_scalar(0), ScalarValue::Utf8("xyz".into()));
-        assert!(out.is_null(4));
-        let narrow = Vector::new_constant(ScalarValue::Int32(2), 5);
-        let coerced = eval(&[&text, &narrow]);
-        assert_eq!(coerced.get_scalar(0), out.get_scalar(0));
-        assert!(coerced.is_null(4));
-    }
-
-    #[test]
-    fn text_and_binary_kernels_use_unicode_rules_and_skip_inactive_errors() {
-        let strings = ["ascii", "Straße", "ΟΣ", "é"];
-        let text = Vector::from_scalars(
-            &DataType::Utf8,
-            &strings.map(|s| ScalarValue::Utf8(s.to_owned())),
-        )
-        .unwrap();
-        let upper = eval_upper_lower(&text, true, None).unwrap();
-        let lower = eval_upper_lower(&text, false, None).unwrap();
-        assert_eq!(upper.get_scalar(1), ScalarValue::Utf8("STRASSE".to_owned()));
-        assert_eq!(lower.get_scalar(2), ScalarValue::Utf8("ος".to_owned()));
-        let lengths = eval_length(&text, None).unwrap();
-        let octets = eval_octet_length(&text, None).unwrap();
-        assert_eq!(lengths.get_scalar(1), ScalarValue::Int32(6));
-        assert_eq!(octets.get_scalar(1), ScalarValue::Int32(7));
-        let pattern = Vector::new_constant(ScalarValue::Utf8("%ß%".to_owned()), strings.len());
-        let like = eval_generic_string_func(
-            ScalarFunc::Like,
-            &[&text, &pattern],
-            None,
-            &DataType::Boolean,
-            strings.len(),
-        )
-        .unwrap();
-        assert_eq!(like.get_scalar(1), ScalarValue::Boolean(true));
-        assert_eq!(like.get_scalar(0), ScalarValue::Boolean(false));
-        let masked = SelectivityVector::from_bitmap(goose_vector::Bitmap::from_bools(&[
-            false, false, false, true,
-        ]));
-        let hex = eval_hex(&text, Some(&masked)).unwrap();
-        assert_eq!(hex.get_scalar(3), ScalarValue::Utf8("C3A9".to_owned()));
-        assert!(hex.is_null(0));
-        let decode = Vector::from_scalars(
-            &DataType::Utf8,
-            &[
-                ScalarValue::Utf8("zz".to_owned()),
-                ScalarValue::Utf8("x".to_owned()),
-                ScalarValue::Utf8("EF".to_owned()),
-                ScalarValue::Utf8("C3a9".to_owned()),
-            ],
-        )
-        .unwrap();
-        let binary = eval_unhex(&decode, Some(&masked)).unwrap();
-        assert_eq!(binary.get_scalar(3), ScalarValue::Binary(vec![0xc3, 0xa9]));
-        assert!(binary.is_null(0));
-    }
 }

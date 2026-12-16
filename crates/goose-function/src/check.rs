@@ -1319,6 +1319,3 @@ fn check_scalar_function(
     }
     Ok(goose_ir::scalar_fn(func, args))
 }
-
-#[cfg(test)]
-mod tests;

@@ -12,10 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use goose_function::AggregateDescriptor;
+use goose_function::FuncRegistry;
+use goose_function::WindowDescriptor;
+use goose_function::aggr::approx_distinct_precision;
+use goose_ir::AggFunc;
+use goose_ir::DataType;
 use goose_ir::ErrorCode;
-
-use super::*;
-use crate::registry::FuncRegistry;
+use goose_ir::WindowFunc;
 
 fn aggregate(func: AggFunc) -> &'static AggregateDescriptor {
     FuncRegistry::get().aggregate(func).unwrap()

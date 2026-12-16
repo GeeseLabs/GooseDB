@@ -1,0 +1,19 @@
+---
+source: crates/goose-function/tests/regex.rs
+expression: report
+---
+compiled[0]: rep=Utf8("[A:1], [B:22]") ext=Utf8("12") lit=Boolean(false)
+compiled[1]: rep=Null(Utf8) ext=Utf8("") lit=Boolean(false)
+compiled[2]: rep=Utf8("none") ext=Utf8("99") lit=Boolean(false)
+REGEXP_REPLACE("hello 123 456", "(\\d+)", "<$1|\\1|$$|\\\\>", "") => Ok(hello <123|123|$|\> 456)
+REGEXP_REPLACE("hello 123 456", "(\\d+)", "<$0:$1:$9>", "g") => Ok(hello <123:123:> <456:456:>)
+REGEXP_REPLACE("AbC", "abc", "X", "i") => Ok(X)
+REGEXP_REPLACE("a\nb", ".", "X", "s") => Err(InvalidSql)
+REGEXP_REPLACE("a\nb", "^b", "X", "m") => Err(InvalidSql)
+REGEXP_REPLACE("abc", "abc", "X", "x") => Err(InvalidSql)
+REGEXP_REPLACE("abc", "abc", "X", "iiiiiiiiiiiiiiiii") => Err(InvalidSql)
+REGEXP_REPLACE("abc", "[", "X", "") => Err(InvalidSql)
+dyn[0]: rep=Utf8("12-cat") ext=Utf8("cat12") ext0=Utf8("cat12")
+dyn[1]: rep=Null(Utf8) ext=Utf8("34") ext0=Utf8("dog34")
+dyn[2]: rep=Null(Utf8) ext=Null(Utf8) ext0=Null(Utf8)
+dyn[3]: rep=Utf8("bird!") ext=Null(Utf8) ext0=Utf8("bird56")

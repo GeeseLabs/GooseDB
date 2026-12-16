@@ -12,8 +12,98 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::*;
-use crate::FuncRegistry;
+use goose_function::FuncRegistry;
+use goose_function::eval_expr_range;
+use goose_function::type_check;
+use goose_ir::BinaryOp;
+use goose_ir::ColumnId;
+use goose_ir::DataType;
+use goose_ir::Expr;
+use goose_ir::Field;
+use goose_ir::ScalarFunc;
+use goose_ir::ScalarValue;
+use goose_ir::Schema;
+use goose_ir::UnaryOp;
+use goose_ir::UntypedExpr;
+use goose_ir::cast;
+use goose_ir::col;
+use goose_ir::lit;
+use goose_ir::scalar_fn;
+use goose_ir::try_cast;
+use goose_ir::unary;
+use goose_vector::DataRange;
+use goose_vector::NullRange;
+use goose_vector::OrderedF32;
+use goose_vector::OrderedF64;
+
+fn bool_range(can_be_false: bool, can_be_true: bool, contains_null: bool) -> DataRange {
+    match (can_be_false, can_be_true) {
+        (false, false) => DataRange::Boolean(NullRange::AllNull),
+        (true, false) => DataRange::Boolean(NullRange::new((false, false), contains_null)),
+        (false, true) => DataRange::Boolean(NullRange::new((true, true), contains_null)),
+        (true, true) => DataRange::Boolean(NullRange::new((false, true), contains_null)),
+    }
+}
+
+fn bool_bounds(nr: &NullRange<(bool, bool)>) -> (bool, bool) {
+    match nr.range() {
+        Some(&(lo, hi)) => (!lo, hi),
+        None => (false, false),
+    }
+}
+
+fn eval_range_neg(arg: &DataRange) -> Option<DataRange> {
+    FuncRegistry::get().eval_range_unary(UnaryOp::Neg, arg, &arg.data_type())
+}
+
+fn eval_range_not(arg: &DataRange) -> Option<DataRange> {
+    FuncRegistry::get().eval_range_unary(UnaryOp::Not, arg, &DataType::Boolean)
+}
+
+fn eval_range_abs(arg: &DataRange) -> Option<DataRange> {
+    FuncRegistry::get().eval_range_scalar(ScalarFunc::Abs, &[arg], &arg.data_type())
+}
+
+fn eval_range_cast(arg: &DataRange, target: &DataType) -> Option<DataRange> {
+    FuncRegistry::get().eval_range_cast(arg, target)
+}
+
+fn eval_range_cmp(op: BinaryOp, lhs: &DataRange, rhs: &DataRange) -> Option<DataRange> {
+    FuncRegistry::get().eval_range_binary(op, lhs, rhs, &DataType::Boolean)
+}
+
+fn eval_range_arith(
+    op: BinaryOp,
+    lhs: &DataRange,
+    rhs: &DataRange,
+    output_type: &DataType,
+) -> Option<DataRange> {
+    FuncRegistry::get().eval_range_binary(op, lhs, rhs, output_type)
+}
+
+fn eval_range_and(lhs: Option<&DataRange>, rhs: Option<&DataRange>) -> Option<DataRange> {
+    let schema = Schema::new(vec![
+        Field::new("a", DataType::Boolean, true),
+        Field::new("b", DataType::Boolean, true),
+    ]);
+    eval_expr_range(
+        &goose_ir::binary(col("a"), BinaryOp::And, col("b")),
+        &schema,
+        &[lhs.cloned(), rhs.cloned()],
+    )
+}
+
+fn eval_range_or(lhs: Option<&DataRange>, rhs: Option<&DataRange>) -> Option<DataRange> {
+    let schema = Schema::new(vec![
+        Field::new("a", DataType::Boolean, true),
+        Field::new("b", DataType::Boolean, true),
+    ]);
+    eval_expr_range(
+        &goose_ir::binary(col("a"), BinaryOp::Or, col("b")),
+        &schema,
+        &[lhs.cloned(), rhs.cloned()],
+    )
+}
 
 #[test]
 fn prefix_ranges_preserve_overlaps_and_nulls() {
@@ -650,4 +740,377 @@ fn casts_and_boolean_connectives_keep_sound_bounds() {
     assert_eq!(eval_range_not(&always_true), Some(always_false.clone()));
     assert_eq!(eval_range_not(&all_null), Some(all_null.clone()));
     assert_eq!(eval_range_not(&bigint(0, 1)), None);
+}
+
+fn rejects(expr: &Expr, range: DataRange) -> bool {
+    let schema = Schema::new(vec![Field::new("k", range.data_type(), true)]);
+    eval_expr_range(expr, &schema, &[Some(range)]).is_some_and(|r| r.is_always_false_or_null())
+}
+
+#[test]
+fn try_cast_propagates_only_bounded_conversions() {
+    let range = DataRange::Int32(NullRange::new((1, 300), true));
+    assert!(rejects(
+        &try_cast(col("k"), DataType::Int64).gt(lit(300i64)),
+        range.clone()
+    ));
+    assert!(!rejects(
+        &Expr::IsNull(Box::new(try_cast(col("k"), DataType::Int8))),
+        range
+    ));
+    let dates = DataRange::TimestampMicros(NullRange::non_null((-86_400_000_000, -1)));
+    assert!(rejects(
+        &try_cast(col("k"), DataType::Date32).gte(lit(ScalarValue::Date32(0))),
+        dates
+    ));
+}
+
+#[test]
+fn membership_pruning_preserves_cast_errors() {
+    let schema = Schema::new(vec![
+        Field::new("k", DataType::Int32, false),
+        Field::new("s", DataType::Utf8, false),
+    ]);
+    let ranges = [Some(DataRange::Int32(NullRange::non_null((1, 2)))), None];
+    let bad_cast = cast(col("s"), DataType::Int32);
+    for negated in [true, false] {
+        let membership = |probe, list| Expr::InList {
+            expr: Box::new(probe),
+            list,
+            negated,
+        };
+        let null = lit(ScalarValue::Null(DataType::Int32));
+        let probe = membership(bad_cast.clone(), vec![lit(1), null]);
+        let item = membership(col("k"), vec![lit(1), lit(2), bad_cast.clone()]);
+        assert!(eval_expr_range(&probe, &schema, &ranges).is_none());
+        assert!(eval_expr_range(&item, &schema, &ranges).is_none());
+    }
+}
+
+#[test]
+fn empty_membership_preserves_null_probes() {
+    for negated in [false, true] {
+        let membership = Expr::InList {
+            expr: Box::new(col("k")),
+            list: vec![],
+            negated,
+        };
+        let distinct = goose_ir::binary(membership, BinaryOp::IsDistinctFrom, lit(negated));
+        let interval = |nullable| DataRange::Int32(NullRange::new((1, 3), nullable));
+        assert!(!rejects(&distinct, interval(true)));
+        assert!(rejects(&distinct, interval(false)));
+    }
+}
+
+#[test]
+fn membership_preserves_unknown_and_checks_every_distinct_integer() {
+    let membership = |list, negated| Expr::InList {
+        expr: Box::new(col("k")),
+        list,
+        negated,
+    };
+    let interval = DataRange::Int32(NullRange::new((2, 4), true));
+    let all = vec![lit(4i32), lit(2i32), lit(3i32)];
+    assert!(rejects(&membership(all.clone(), true), interval.clone()));
+    assert!(rejects(
+        &unary(UnaryOp::Not, membership(all, false)),
+        interval.clone()
+    ));
+    assert!(!rejects(
+        &membership(vec![lit(2i32), lit(4i32), lit(4i32)], true),
+        interval.clone()
+    ));
+    let with_null = vec![lit(2i32), lit(ScalarValue::Null(DataType::Int32))];
+    assert!(rejects(
+        &membership(with_null.clone(), true),
+        interval.clone()
+    ));
+    assert!(!rejects(&membership(with_null.clone(), false), interval));
+    assert!(rejects(
+        &unary(UnaryOp::Not, membership(with_null, false)),
+        DataRange::from_scalar(&ScalarValue::Int32(1))
+    ));
+    assert!(rejects(
+        &membership(vec![lit(2i32)], true),
+        DataRange::from_scalar(&ScalarValue::Int32(2))
+    ));
+}
+
+#[test]
+fn null_safe_comparisons_cover_nullable_singletons() {
+    let value = |nullable| DataRange::Int32(NullRange::new((7, 7), nullable));
+    let distinct = goose_ir::binary(col("k"), BinaryOp::IsDistinctFrom, lit(7i32));
+    assert!(rejects(&distinct, value(false)));
+    assert!(!rejects(&distinct, value(true)));
+    let eq = goose_ir::binary(col("k"), BinaryOp::IsNotDistinctFrom, lit(8i32));
+    assert!(rejects(&eq, value(true)));
+    let null = goose_ir::binary(
+        col("k"),
+        BinaryOp::IsNotDistinctFrom,
+        lit(ScalarValue::Null(DataType::Int32)),
+    );
+    assert!(rejects(&null, value(false)));
+    assert!(!rejects(&null, value(true)));
+}
+
+#[test]
+fn prefix_ranges_and_float_negation_keep_possible_matches() {
+    let starts = scalar_fn(ScalarFunc::StartsWith, vec![col("k"), lit("É")]);
+    let text = |a: &str, b: &str| DataRange::Utf8(NullRange::new((a.into(), b.into()), true));
+    assert!(rejects(&starts, text("a", "z")));
+    assert!(!rejects(&starts, text("Éclair", "ê")));
+    assert!(rejects(&unary(UnaryOp::Not, starts), text("É", "Éz")));
+    let floats = DataRange::from_scalar(&ScalarValue::Float64(2.0));
+    for expr in [
+        col("k").gt(lit(1.0_f64)),
+        col("k").eq(lit(2.0_f64)),
+        col("k").lt(lit(5.0_f64)),
+    ] {
+        assert!(!rejects(&unary(UnaryOp::Not, expr), floats.clone()));
+    }
+}
+
+#[test]
+fn eval_range_propagates_arithmetic_and_extract_year_for_zone_map_pruning() {
+    let schema = Schema::new(vec![
+        Field::new("price", DataType::Int64, false),
+        Field::new("shipdate", DataType::Date32, false),
+    ]);
+    let col_ranges = vec![
+        Some(DataRange::Int64(NullRange::non_null((10, 50)))),
+        Some(DataRange::Date32(NullRange::non_null((
+            goose_ir::days_from_civil(2022, 1, 1),
+            goose_ir::days_from_civil(2023, 12, 31),
+        )))),
+    ];
+
+    // price + 10 > 100 -> [20, 60] > 100 -> always false!
+    let arith_pred = type_check(
+        UntypedExpr::BinaryExpr {
+            left: Box::new(UntypedExpr::BinaryExpr {
+                left: Box::new(UntypedExpr::Column {
+                    id: ColumnId::UNBOUND,
+                    qualifier: None,
+                    name: "price".into(),
+                }),
+                op: BinaryOp::Add,
+                right: Box::new(UntypedExpr::Literal(ScalarValue::Int64(10))),
+            }),
+            op: BinaryOp::Gt,
+            right: Box::new(UntypedExpr::Literal(ScalarValue::Int64(100))),
+        },
+        &schema,
+    )
+    .unwrap();
+    let range = eval_expr_range(&arith_pred, &schema, &col_ranges).unwrap();
+    assert!(range.is_always_false_or_null());
+
+    // EXTRACT(YEAR FROM shipdate) = 2025 -> [2022, 2023] = 2025 -> always false!
+    let year_pred = type_check(
+        UntypedExpr::BinaryExpr {
+            left: Box::new(UntypedExpr::ScalarFunction {
+                func: ScalarFunc::ExtractYear,
+                args: vec![UntypedExpr::Column {
+                    id: ColumnId::UNBOUND,
+                    qualifier: None,
+                    name: "shipdate".into(),
+                }],
+            }),
+            op: BinaryOp::Eq,
+            right: Box::new(UntypedExpr::Literal(ScalarValue::Int32(2025))),
+        },
+        &schema,
+    )
+    .unwrap();
+    let yr_range = eval_expr_range(&year_pred, &schema, &col_ranges).unwrap();
+    assert!(yr_range.is_always_false_or_null());
+}
+
+#[test]
+fn interval_all_widths_temporal_extract_and_soundness_snapshot() {
+    let reg = FuncRegistry::get();
+    let mut report = String::new();
+
+    // 1. All integer widths for arith (+, -, *), neg, abs, cast
+    macro_rules! check_signed_width {
+        ($name:literal, $Variant:ident, $dt:expr, $lo:expr, $hi:expr) => {{
+            let lhs = DataRange::$Variant(NullRange::non_null(($lo, $hi)));
+            let rhs = DataRange::$Variant(NullRange::non_null((1, 2)));
+            let add = eval_range_arith(BinaryOp::Add, &lhs, &rhs, &$dt);
+            let sub = eval_range_arith(BinaryOp::Sub, &lhs, &rhs, &$dt);
+            let mul = eval_range_arith(BinaryOp::Mul, &lhs, &rhs, &$dt);
+            let neg = eval_range_neg(&lhs);
+            let abs = eval_range_abs(&lhs);
+            let same = eval_range_cast(&lhs, &$dt);
+            let to_f64 = eval_range_cast(&lhs, &DataType::Float64);
+            assert_eq!(same, Some(lhs.clone()));
+            assert!(to_f64.is_some());
+            report.push_str(&format!(
+                "{} [{}, {}]: add={add:?} sub={sub:?} mul={mul:?} neg={neg:?} abs={abs:?}\n",
+                $name, $lo, $hi
+            ));
+        }};
+    }
+    check_signed_width!("i8", Int8, DataType::Int8, -5_i8, 10_i8);
+    check_signed_width!("i16", Int16, DataType::Int16, -20_i16, 30_i16);
+    check_signed_width!("i32", Int32, DataType::Int32, -100_i32, 200_i32);
+
+    macro_rules! check_unsigned_width {
+        ($name:literal, $Variant:ident, $dt:expr, $lo:expr, $hi:expr) => {{
+            let lhs = DataRange::$Variant(NullRange::non_null(($lo, $hi)));
+            let rhs = DataRange::$Variant(NullRange::non_null((1, 2)));
+            let add = eval_range_arith(BinaryOp::Add, &lhs, &rhs, &$dt);
+            let sub = eval_range_arith(BinaryOp::Sub, &lhs, &rhs, &$dt);
+            let mul = eval_range_arith(BinaryOp::Mul, &lhs, &rhs, &$dt);
+            let abs = eval_range_abs(&lhs);
+            assert_eq!(abs, Some(lhs.clone()));
+            report.push_str(&format!(
+                "{} [{}, {}]: add={add:?} sub={sub:?} mul={mul:?}\n",
+                $name, $lo, $hi
+            ));
+        }};
+    }
+    check_unsigned_width!("u8", UInt8, DataType::UInt8, 5_u8, 10_u8);
+    check_unsigned_width!("u16", UInt16, DataType::UInt16, 5_u16, 10_u16);
+    check_unsigned_width!("u32", UInt32, DataType::UInt32, 5_u32, 10_u32);
+
+    // Float32 neg / abs / AllNull
+    let f32_span = DataRange::Float32(NullRange::new((OrderedF32(-3.5), OrderedF32(2.0)), true));
+    let f32_pos = DataRange::Float32(NullRange::non_null((OrderedF32(2.0), OrderedF32(5.0))));
+    assert_eq!(
+        eval_range_neg(&f32_span),
+        Some(DataRange::Float32(NullRange::new(
+            (OrderedF32(-2.0), OrderedF32(3.5)),
+            true
+        )))
+    );
+    assert_eq!(
+        eval_range_abs(&f32_span),
+        Some(DataRange::Float32(NullRange::new(
+            (OrderedF32(0.0), OrderedF32(3.5)),
+            true
+        )))
+    );
+    assert_eq!(eval_range_abs(&f32_pos), Some(f32_pos.clone()));
+    assert_eq!(
+        eval_range_neg(&DataRange::Float32(NullRange::AllNull)),
+        Some(DataRange::Float32(NullRange::AllNull))
+    );
+    assert_eq!(
+        eval_range_abs(&DataRange::Float32(NullRange::AllNull)),
+        Some(DataRange::Float32(NullRange::AllNull))
+    );
+    assert_eq!(
+        eval_range_abs(&DataRange::Int16(NullRange::AllNull)),
+        Some(DataRange::Int16(NullRange::AllNull))
+    );
+
+    // Date32 ExtractYear / ExtractMonth / ExtractDay (same year/month, cross-month, cross-year,
+    // AllNull)
+    let d_jan_10 = goose_ir::days_from_civil(2024, 1, 10);
+    let d_jan_20 = goose_ir::days_from_civil(2024, 1, 20);
+    let d_mar_05 = goose_ir::days_from_civil(2024, 3, 5);
+    let d_next_yr = goose_ir::days_from_civil(2025, 2, 1);
+    for (label, dr) in [
+        (
+            "same-month",
+            DataRange::Date32(NullRange::non_null((d_jan_10, d_jan_20))),
+        ),
+        (
+            "same-year",
+            DataRange::Date32(NullRange::new((d_jan_10, d_mar_05), true)),
+        ),
+        (
+            "cross-year",
+            DataRange::Date32(NullRange::non_null((d_jan_10, d_next_yr))),
+        ),
+        ("all-null", DataRange::Date32(NullRange::AllNull)),
+    ] {
+        for func in [
+            ScalarFunc::ExtractYear,
+            ScalarFunc::ExtractMonth,
+            ScalarFunc::ExtractDay,
+        ] {
+            let out = reg.eval_range_scalar(func, &[&dr], &DataType::Int32);
+            report.push_str(&format!("{func:?}({label}) => {out:?}\n"));
+        }
+    }
+
+    // Pattern ranges with AllNull and non-singleton pattern
+    let all_null_str = DataRange::Utf8(NullRange::AllNull);
+    let non_singleton = DataRange::Utf8(NullRange::non_null(("a%".into(), "b%".into())));
+    let sample_str = DataRange::Utf8(NullRange::non_null(("a".into(), "z".into())));
+    assert_eq!(
+        reg.eval_range_scalar(
+            ScalarFunc::Like,
+            &[
+                &all_null_str,
+                &DataRange::from_scalar(&ScalarValue::Utf8("a%".into()))
+            ],
+            &DataType::Boolean
+        ),
+        Some(DataRange::Boolean(NullRange::AllNull))
+    );
+    assert_eq!(
+        reg.eval_range_scalar(
+            ScalarFunc::Like,
+            &[&sample_str, &non_singleton],
+            &DataType::Boolean
+        ),
+        None
+    );
+
+    // Date32 -> Int32/Int64 and Decimal -> Float64 range casts
+    let d_range = DataRange::Date32(NullRange::non_null((d_jan_10, d_jan_20)));
+    assert_eq!(
+        eval_range_cast(&d_range, &DataType::Int32),
+        Some(DataRange::Int32(NullRange::non_null((d_jan_10, d_jan_20))))
+    );
+    let dec_range = DataRange::Decimal128 {
+        precision: 10,
+        scale: 2,
+        range: NullRange::non_null((-250, 750)),
+    };
+    assert_eq!(
+        eval_range_cast(&dec_range, &DataType::Float64),
+        Some(double(-2.5, 7.5))
+    );
+
+    // Soundness oracle: for every pair in [-3..=3], runtime arithmetic lies inside interval bounds
+    let corners = [-3_i64, -1, 0, 1, 3];
+    for &(l0, l1) in &[(-3, -1), (-2, 2), (0, 3)] {
+        for &(r0, r1) in &[(-3, 0), (-1, 2), (1, 3)] {
+            for op in [BinaryOp::Add, BinaryOp::Sub, BinaryOp::Mul] {
+                let DataRange::Int64(NullRange::Range {
+                    range: (lo, hi), ..
+                }) = eval_range_arith(op, &bigint(l0, l1), &bigint(r0, r1), &DataType::Int64)
+                    .unwrap()
+                else {
+                    panic!("expected Int64 range");
+                };
+                for &x in &corners {
+                    if !(l0..=l1).contains(&x) {
+                        continue;
+                    }
+                    for &y in &corners {
+                        if !(r0..=r1).contains(&y) {
+                            continue;
+                        }
+                        let actual = match op {
+                            BinaryOp::Add => x + y,
+                            BinaryOp::Sub => x - y,
+                            BinaryOp::Mul => x * y,
+                            _ => unreachable!(),
+                        };
+                        assert!(
+                            (lo..=hi).contains(&actual),
+                            "{x} {op:?} {y} = {actual} outside [{lo}, {hi}]"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    insta::assert_snapshot!("interval_all_widths_and_extract", report);
 }

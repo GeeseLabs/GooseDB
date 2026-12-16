@@ -1,0 +1,21 @@
+---
+source: crates/goose-function/tests/kernels_hash.rs
+expression: report
+---
+Boolean: len=4 non_null_distinct=2
+Int8: len=4 non_null_distinct=4
+Int16: len=4 non_null_distinct=4
+Int32: len=4 non_null_distinct=4
+Int64: len=4 non_null_distinct=4
+UInt8: len=4 non_null_distinct=4
+UInt16: len=4 non_null_distinct=4
+UInt32: len=4 non_null_distinct=4
+UInt64: len=4 non_null_distinct=4
+Float32: len=4 non_null_distinct=3
+Float64: len=4 non_null_distinct=3
+Decimal(38,2): len=4 non_null_distinct=4
+Date32: len=4 non_null_distinct=4
+TimestampMicros: len=4 non_null_distinct=4
+Utf8: len=4 non_null_distinct=4
+Binary: len=4 non_null_distinct=4
+Variant: len=4 non_null_distinct=4

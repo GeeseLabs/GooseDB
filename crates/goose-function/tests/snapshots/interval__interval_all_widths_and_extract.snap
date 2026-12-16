@@ -1,0 +1,22 @@
+---
+source: crates/goose-function/tests/interval.rs
+expression: report
+---
+i8 [-5, 10]: add=Some(Int8(Range { range: (-4, 12), contains_null: false })) sub=Some(Int8(Range { range: (-7, 9), contains_null: false })) mul=Some(Int8(Range { range: (-10, 20), contains_null: false })) neg=Some(Int8(Range { range: (-10, 5), contains_null: false })) abs=Some(Int8(Range { range: (0, 10), contains_null: false }))
+i16 [-20, 30]: add=Some(Int16(Range { range: (-19, 32), contains_null: false })) sub=Some(Int16(Range { range: (-22, 29), contains_null: false })) mul=Some(Int16(Range { range: (-40, 60), contains_null: false })) neg=Some(Int16(Range { range: (-30, 20), contains_null: false })) abs=Some(Int16(Range { range: (0, 30), contains_null: false }))
+i32 [-100, 200]: add=Some(Int32(Range { range: (-99, 202), contains_null: false })) sub=Some(Int32(Range { range: (-102, 199), contains_null: false })) mul=Some(Int32(Range { range: (-200, 400), contains_null: false })) neg=Some(Int32(Range { range: (-200, 100), contains_null: false })) abs=Some(Int32(Range { range: (0, 200), contains_null: false }))
+u8 [5, 10]: add=Some(UInt8(Range { range: (6, 12), contains_null: false })) sub=Some(UInt8(Range { range: (3, 9), contains_null: false })) mul=Some(UInt8(Range { range: (5, 20), contains_null: false }))
+u16 [5, 10]: add=Some(UInt16(Range { range: (6, 12), contains_null: false })) sub=Some(UInt16(Range { range: (3, 9), contains_null: false })) mul=Some(UInt16(Range { range: (5, 20), contains_null: false }))
+u32 [5, 10]: add=Some(UInt32(Range { range: (6, 12), contains_null: false })) sub=Some(UInt32(Range { range: (3, 9), contains_null: false })) mul=Some(UInt32(Range { range: (5, 20), contains_null: false }))
+ExtractYear(same-month) => Some(Int32(Range { range: (2024, 2024), contains_null: false }))
+ExtractMonth(same-month) => Some(Int32(Range { range: (1, 1), contains_null: false }))
+ExtractDay(same-month) => Some(Int32(Range { range: (10, 20), contains_null: false }))
+ExtractYear(same-year) => Some(Int32(Range { range: (2024, 2024), contains_null: true }))
+ExtractMonth(same-year) => Some(Int32(Range { range: (1, 3), contains_null: true }))
+ExtractDay(same-year) => Some(Int32(Range { range: (1, 31), contains_null: true }))
+ExtractYear(cross-year) => Some(Int32(Range { range: (2024, 2025), contains_null: false }))
+ExtractMonth(cross-year) => Some(Int32(Range { range: (1, 12), contains_null: false }))
+ExtractDay(cross-year) => Some(Int32(Range { range: (1, 31), contains_null: false }))
+ExtractYear(all-null) => Some(Int32(AllNull))
+ExtractMonth(all-null) => Some(Int32(AllNull))
+ExtractDay(all-null) => Some(Int32(AllNull))

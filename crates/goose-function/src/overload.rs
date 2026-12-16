@@ -38,7 +38,7 @@ fn widening_steps(source: &DataType, target: &DataType) -> Option<u32> {
     }
 }
 
-pub(super) fn resolve<'a>(
+pub fn resolve<'a>(
     name: &str,
     args: &[DataType],
     signatures: &'a [&[DataType]],
@@ -106,39 +106,4 @@ pub(super) fn resolve<'a>(
     let mut error = FunctionError::type_mismatch(message);
     error.diagnostic = Some(code);
     Err(error)
-}
-
-#[cfg(test)]
-mod tests {
-    use DataType::Int8;
-    use DataType::Int16;
-    use DataType::Int32;
-    use DataType::Int64;
-    use DataType::UInt64;
-
-    use super::*;
-
-    #[test]
-    fn resolution_uses_all_argument_costs_and_is_order_independent() {
-        let a = &[Int64, Int16][..];
-        let b = &[Int16, Int32][..];
-        for candidates in [[a, b], [b, a]] {
-            // Both parameters widen on both routes. The second route takes
-            // three steps, versus four for the first.
-            assert_eq!(resolve("f", &[Int8, Int8], &candidates, a).unwrap(), b);
-            assert_eq!(resolve("f", a, &candidates, a).unwrap(), a);
-            assert_eq!(
-                resolve("f", &[DataType::Null, DataType::Null], &candidates, a).unwrap(),
-                a
-            );
-            let same_cost = [&[Int16, Int32][..], &[Int32, Int16][..]];
-            let tied = resolve("f", &[Int8, Int8], &same_cost, same_cost[0]).unwrap_err();
-            assert_eq!(tied.diagnostic, Some(TypeDiagnostic::AmbiguousSignature));
-            let rejected = resolve("f", &[UInt64, Int8], &candidates, a).unwrap_err();
-            assert_eq!(
-                rejected.diagnostic,
-                Some(TypeDiagnostic::NoMatchingSignature)
-            );
-        }
-    }
 }
