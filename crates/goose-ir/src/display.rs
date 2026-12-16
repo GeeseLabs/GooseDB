@@ -559,11 +559,31 @@ impl LogicalPlan {
             }
             Self::Aggregate {
                 group_exprs,
+                grouping_sets,
                 aggr_exprs,
                 ..
-            } => ExplainNode::new("Aggregate")
-                .attr("groupBy", format!("[[{}]]", labels.list(group_exprs)))
-                .attr("aggr", format!("[[{}]]", labels.list(aggr_exprs))),
+            } => {
+                let sets = (!grouping_sets.is_empty()).then(|| {
+                    let rendered = grouping_sets
+                        .iter()
+                        .map(|s| {
+                            let keys = s
+                                .keys
+                                .iter()
+                                .map(usize::to_string)
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            format!("({}: [{keys}])", s.id)
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("[{rendered}]")
+                });
+                ExplainNode::new("Aggregate")
+                    .attr("groupBy", format!("[[{}]]", labels.list(group_exprs)))
+                    .optional("groupingSets", sets)
+                    .attr("aggr", format!("[[{}]]", labels.list(aggr_exprs)))
+            }
             Self::Join {
                 kind, on, filter, ..
             } => match kind {
@@ -607,13 +627,6 @@ impl LogicalPlan {
                     .optional("ordinality", fields.get(exprs.len()).map(|f| &f.name))
                     .optional("outer_on", outer_on.as_ref().map(|e| labels.expr(e)))
             }
-            Self::Expand {
-                projections,
-                schema,
-                ..
-            } => ExplainNode::new("Expand")
-                .attr("grouping_sets", projections.len())
-                .attr("schema", schema),
             Self::Window {
                 window_exprs,
                 partition_limit,

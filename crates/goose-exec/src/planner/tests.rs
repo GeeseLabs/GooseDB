@@ -405,6 +405,7 @@ fn recursive_size_uses_projected_bytes_domains_and_query_scoped_ctes() {
         input: Box::new(filtered),
         group_exprs: vec![col("k")],
         aggr_exprs: vec![],
+        grouping_sets: vec![],
         default_groups: vec![],
         schema: fields(&["k"]),
     };
@@ -446,13 +447,34 @@ fn recursive_size_uses_projected_bytes_domains_and_query_scoped_ctes() {
         exprs: vec![col("k")],
         schema: fields(&["k"]),
     };
-    let expand = L::Expand {
+    let expand = L::Aggregate {
         input: Box::new(proj),
-        projections: vec![vec![col("k")]; 3],
-        schema: fields(&["k"]),
+        group_exprs: vec![col("k")],
+        grouping_sets: vec![
+            goose_ir::GroupingSet {
+                id: 0,
+                keys: vec![0],
+            },
+            goose_ir::GroupingSet {
+                id: 1,
+                keys: vec![0],
+            },
+            goose_ir::GroupingSet {
+                id: 2,
+                keys: vec![0],
+            },
+        ],
+        aggr_exprs: vec![],
+        default_groups: vec![],
+        schema: fields(&["k", "gid"]),
     };
     assert_eq!(s.size(&expand).est_rows, 3.);
-    let branches = vec![expand.clone(), cte.clone()];
+    let expand_k = L::Project {
+        input: Box::new(expand),
+        exprs: vec![col("k")],
+        schema: fields(&["k"]),
+    };
+    let branches = vec![expand_k.clone(), cte.clone()];
     assert_eq!(
         s.size(&L::Union {
             inputs: branches,
@@ -462,7 +484,7 @@ fn recursive_size_uses_projected_bytes_domains_and_query_scoped_ctes() {
         5.
     );
     assert_eq!(
-        s.size(&join(expand, cte, JoinType::Cross)).base_rows,
+        s.size(&join(expand_k, cte, JoinType::Cross)).base_rows,
         1_000_000.
     );
 }
@@ -537,6 +559,7 @@ fn broadcast_requires_cost_asymmetry_and_sees_reduced_subtrees() {
         input: Box::new(scan.clone()),
         group_exprs: vec![col("k")],
         aggr_exprs: vec![],
+        grouping_sets: vec![],
         default_groups: vec![],
         schema: source,
     };
@@ -1154,6 +1177,7 @@ fn aggregate_window_reuses_hash_but_default_rows_need_the_full_key() {
             group_exprs: vec![col("a"), col("b")],
             aggr_exprs: vec![],
             schema: schema.clone(),
+            grouping_sets: vec![],
             default_groups: defaults.clone(),
         };
         let win = WindowExpr {
@@ -1193,6 +1217,7 @@ fn aligned_small_aggregates_and_cte_references_join_without_replication() {
         input: Box::new(values(name, &[1, 2, 2, 3])),
         group_exprs: vec![col(name)],
         aggr_exprs: vec![],
+        grouping_sets: vec![],
         default_groups: vec![],
         schema: fields(&[name]),
     };
@@ -1288,6 +1313,7 @@ fn window_preference_maps_aliases_and_assigns_explicit_default_owners_over_tcp()
                         group_exprs: vec![col("v"), col("k")],
                         aggr_exprs: vec![],
                         schema: schema.clone(),
+                        grouping_sets: vec![],
                         default_groups: defaults,
                     };
                     let projected = fields(&["v", "bucket"]);
@@ -1455,6 +1481,7 @@ fn local_filtered_groups_price_the_retained_payload_in_both_orientations() {
             input: Box::new(values("k", &keys)),
             group_exprs: vec![col("k")],
             aggr_exprs: vec![goose_ir::count_star()],
+            grouping_sets: vec![],
             default_groups: vec![],
             schema: fields(&["k", "n"]),
         }),
@@ -1613,6 +1640,7 @@ fn grouped_join_compares_parent_key_partition_with_natural_grouping() {
         input: Box::new(L::TableScan(TableScanSpec::new("t", schema.clone()))),
         group_exprs: vec![col("k"), col("v")],
         aggr_exprs: vec![],
+        grouping_sets: vec![],
         default_groups: vec![],
         schema,
     };
@@ -2561,6 +2589,7 @@ fn multi_key_join_aligns_on_preferred_high_ndv_subset_and_elides_agg_exchange() 
             order_by: vec![],
             data_type: DataType::Int64,
         }],
+        grouping_sets: vec![],
         default_groups: vec![],
         schema: agg_schema.clone(),
     };
@@ -2605,6 +2634,7 @@ fn multi_key_join_aligns_on_preferred_high_ndv_subset_and_elides_agg_exchange() 
             order_by: vec![],
             data_type: DataType::Int64,
         }],
+        grouping_sets: vec![],
         default_groups: vec![],
         schema: agg_schema,
     };
@@ -2678,6 +2708,7 @@ fn shared_cte_union_infers_join_key_preference_and_colocates_self_join() {
                 order_by: vec![],
                 data_type: DataType::Int64,
             }],
+            grouping_sets: vec![],
             default_groups: vec![],
             schema: out,
         }
@@ -2880,77 +2911,6 @@ fn distributed_prefix_rollup_splits_lower_rollup_from_upper_final_merge() {
             eq_rows: vec![],
         }) as Arc<dyn TableSource>,
     )]);
-    let expand_schema = Schema::new(vec![
-        Field::new("k0", DataType::Int64, true),
-        Field::new("k1", DataType::Int64, true),
-        Field::new("k2", DataType::Int64, true),
-        Field::new("k3", DataType::Int64, true),
-        Field::new("k4", DataType::Int64, true),
-        Field::new("gid", DataType::Int64, false),
-        Field::new("v", DataType::Int64, false),
-    ]);
-    let null_i64 = Expr::Literal(ScalarValue::Null(DataType::Int64));
-    let projections = vec![
-        vec![
-            col("k0"),
-            col("k1"),
-            col("k2"),
-            col("k3"),
-            col("k4"),
-            lit(0i64),
-            col("v"),
-        ],
-        vec![
-            col("k0"),
-            col("k1"),
-            col("k2"),
-            col("k3"),
-            null_i64.clone(),
-            lit(1i64),
-            col("v"),
-        ],
-        vec![
-            col("k0"),
-            col("k1"),
-            col("k2"),
-            null_i64.clone(),
-            null_i64.clone(),
-            lit(2i64),
-            col("v"),
-        ],
-        vec![
-            col("k0"),
-            col("k1"),
-            null_i64.clone(),
-            null_i64.clone(),
-            null_i64.clone(),
-            lit(3i64),
-            col("v"),
-        ],
-        vec![
-            col("k0"),
-            null_i64.clone(),
-            null_i64.clone(),
-            null_i64.clone(),
-            null_i64.clone(),
-            lit(4i64),
-            col("v"),
-        ],
-        vec![
-            null_i64.clone(),
-            null_i64.clone(),
-            null_i64.clone(),
-            null_i64.clone(),
-            null_i64,
-            lit(5i64),
-            col("v"),
-        ],
-    ];
-    let expand = L::Expand {
-        input: Box::new(L::TableScan(TableScanSpec::new("fact", base_schema))),
-        projections,
-        schema: expand_schema,
-    };
     let out_schema = Schema::new(vec![
         Field::new("k0", DataType::Int64, true),
         Field::new("k1", DataType::Int64, true),
@@ -2961,14 +2921,33 @@ fn distributed_prefix_rollup_splits_lower_rollup_from_upper_final_merge() {
         Field::new("total", DataType::Int64, true),
     ]);
     let agg = L::Aggregate {
-        input: Box::new(expand),
-        group_exprs: vec![
-            col("k0"),
-            col("k1"),
-            col("k2"),
-            col("k3"),
-            col("k4"),
-            col("gid"),
+        input: Box::new(L::TableScan(TableScanSpec::new("fact", base_schema))),
+        group_exprs: vec![col("k0"), col("k1"), col("k2"), col("k3"), col("k4")],
+        grouping_sets: vec![
+            goose_ir::GroupingSet {
+                id: 0,
+                keys: vec![0, 1, 2, 3, 4],
+            },
+            goose_ir::GroupingSet {
+                id: 1,
+                keys: vec![0, 1, 2, 3],
+            },
+            goose_ir::GroupingSet {
+                id: 2,
+                keys: vec![0, 1, 2],
+            },
+            goose_ir::GroupingSet {
+                id: 3,
+                keys: vec![0, 1],
+            },
+            goose_ir::GroupingSet {
+                id: 4,
+                keys: vec![0],
+            },
+            goose_ir::GroupingSet {
+                id: 5,
+                keys: vec![],
+            },
         ],
         aggr_exprs: vec![Expr::Aggregate {
             func: goose_ir::AggFunc::Sum,
@@ -3165,6 +3144,7 @@ fn distributed_mixed_and_multi_distinct_aggregates_use_three_stage_plan() {
                 data_type: DataType::Int64,
             },
         ],
+        grouping_sets: vec![],
         default_groups: vec![],
         schema: out_schema,
     };
@@ -3214,6 +3194,7 @@ fn distributed_mixed_and_multi_distinct_aggregates_use_three_stage_plan() {
                 data_type: DataType::Int64,
             },
         ],
+        grouping_sets: vec![],
         default_groups: vec![],
         schema: grp_out,
     };
@@ -3932,6 +3913,7 @@ fn partitioned_sink_hashes_rows_by_partition_columns() {
         input: Box::new(scan),
         group_exprs: vec![col("p")],
         aggr_exprs: vec![],
+        grouping_sets: vec![],
         default_groups: vec![],
         schema: fields(&["p"]),
     };
@@ -4018,6 +4000,7 @@ fn filtered_distinct_aggregates_plan_in_distributed_phases() {
             input: Box::new(L::TableScan(TableScanSpec::new("t", schema.clone()))),
             group_exprs,
             aggr_exprs: aggr_exprs.clone(),
+            grouping_sets: vec![],
             default_groups: vec![],
             schema: out,
         };
@@ -4865,6 +4848,7 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
         }),
         group_exprs: vec![col("b_k1"), col("b_k3")],
         aggr_exprs: vec![goose_ir::sum(col("b_v")).alias("sum_v")],
+        grouping_sets: vec![],
         default_groups: vec![],
         schema: subset_agg_schema.clone(),
     };
@@ -4966,6 +4950,7 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
         ))),
         group_exprs: vec![col("p_k1"), col("p_k2"), col("p_flag")],
         aggr_exprs: vec![goose_ir::sum(col("p_v")).alias("s")],
+        grouping_sets: vec![],
         default_groups: vec![],
         schema: agg_cte_schema.clone(),
     };
@@ -5015,6 +5000,7 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
         }),
         group_exprs: vec![col("p_k2")],
         aggr_exprs: vec![goose_ir::sum(col("s")).alias("tot")],
+        grouping_sets: vec![],
         default_groups: vec![],
         schema: big_k2_schema.clone(),
     };
@@ -5277,6 +5263,7 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
         ))),
         group_exprs: vec![col("p_k1"), col("p_k2")],
         aggr_exprs: vec![goose_ir::sum(col("p_v")).alias("p_sum")],
+        grouping_sets: vec![],
         default_groups: vec![],
         schema: hashed_probe_schema.clone(),
     };
@@ -5363,6 +5350,7 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
                 }),
                 group_exprs: vec![col("b_bool"), col("b_k3")],
                 aggr_exprs: vec![goose_ir::sum(col("b_v")).alias("sum_v")],
+                grouping_sets: vec![],
                 default_groups: vec![],
                 schema: skew_agg_schema.clone(),
             }),
@@ -5427,6 +5415,7 @@ fn ssa_cte_ref_prune_remaps_hash_partitioning_for_verify() {
             col_with_id(ColumnId(3), None, "extra", DataType::Int64),
         ],
         aggr_exprs: vec![],
+        grouping_sets: vec![],
         default_groups: vec![],
         schema: prod_schema,
     };

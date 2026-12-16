@@ -977,6 +977,7 @@ fn qualify_combines_with_grouping_having_and_multiple_window_specs() {
     ]);
     let grouped = LogicalPlan::Filter {
         input: Box::new(LogicalPlan::Aggregate {
+            grouping_sets: vec![],
             default_groups: vec![],
             input: scan("t", &schema),
             group_exprs: vec![c(&schema, "g")],
@@ -1653,6 +1654,7 @@ fn check_spilled_joins(
                 expected.push(if rw_rows == 0 { ni() } else { i(rw) });
             }
             let plan = LogicalPlan::Aggregate {
+                grouping_sets: vec![],
                 default_groups: vec![],
                 input: Box::new(join),
                 group_exprs: vec![],
@@ -1756,6 +1758,7 @@ fn combine_set_plans(
                 schema: l_schema.clone(),
             };
             acc = LogicalPlan::Aggregate {
+                grouping_sets: vec![],
                 default_groups: vec![],
                 input: Box::new(join),
                 group_exprs: l_schema.fields.iter().map(goose_ir::col_ref).collect(),

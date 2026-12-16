@@ -809,6 +809,7 @@ fn multihop_preference_broadcast_union_and_lookahead_e2e_parity() {
             order_by: vec![],
             data_type: DataType::Int64,
         }],
+        grouping_sets: vec![],
         default_groups: vec![],
         schema: union_schema.clone(),
     };
@@ -900,6 +901,7 @@ fn multihop_preference_broadcast_union_and_lookahead_e2e_parity() {
             order_by: vec![],
             data_type: DataType::Int64,
         }],
+        grouping_sets: vec![],
         default_groups: vec![],
         schema: agg_schema.clone(),
     };

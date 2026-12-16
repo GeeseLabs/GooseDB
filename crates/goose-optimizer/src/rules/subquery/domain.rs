@@ -284,8 +284,7 @@ impl Rewrite {
                 }
                 LogicalPlan::Aggregate { input, .. }
                 | LogicalPlan::Window { input, .. }
-                | LogicalPlan::Unnest { input, .. }
-                | LogicalPlan::Expand { input, .. } => input,
+                | LogicalPlan::Unnest { input, .. } => input,
                 LogicalPlan::Sort { exprs, input }
                     if exprs.iter().any(|s| !s.expr.is_infallible()) =>
                 {

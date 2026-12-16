@@ -132,7 +132,6 @@ impl SubqueryIdentity {
                 }
             }
             LogicalPlan::CteRef { schema, .. }
-            | LogicalPlan::Expand { schema, .. }
             | LogicalPlan::Window { schema, .. }
             | LogicalPlan::Project { schema, .. }
             | LogicalPlan::Join { schema, .. }
@@ -357,36 +356,6 @@ impl Rewrite {
                         schema,
                     }
                 }
-                LogicalPlan::Expand {
-                    input,
-                    projections,
-                    schema,
-                } if projections
-                    .iter()
-                    .flatten()
-                    .any(|e| e.any_expr(&mut is_subquery)) =>
-                {
-                    let mut base = input.take();
-                    let mut replacements = HashMap::new();
-                    for e in projections
-                        .iter_mut()
-                        .flatten()
-                        .filter(|e| e.any_expr(&mut is_subquery))
-                    {
-                        let key = subquery_key(e);
-                        if let Some(rewritten) = replacements.get(&key) {
-                            *e = Expr::clone(rewritten);
-                        } else {
-                            *e = self.expr(e.take(), &mut base)?;
-                            replacements.insert(key, e.clone());
-                        }
-                    }
-                    LogicalPlan::Expand {
-                        input: Box::new(base),
-                        projections: std::mem::take(projections),
-                        schema: std::mem::replace(schema, Schema::empty()),
-                    }
-                }
                 LogicalPlan::Window {
                     input,
                     window_exprs,
@@ -447,6 +416,7 @@ impl Rewrite {
                     default_groups,
                     input,
                     group_exprs,
+                    grouping_sets,
                     aggr_exprs,
                     schema,
                 } if group_exprs
@@ -467,6 +437,7 @@ impl Rewrite {
                         default_groups: std::mem::take(default_groups),
                         input: Box::new(base),
                         group_exprs,
+                        grouping_sets: std::mem::take(grouping_sets),
                         aggr_exprs,
                         schema: std::mem::replace(schema, Schema::empty()),
                     }

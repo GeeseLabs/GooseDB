@@ -131,8 +131,8 @@ impl PhysicalPlanner<'_> {
                 self.plan_with_preference(logical, workers, sizes, required)
             });
         }
-        if !matches!(base, LogicalPlan::Aggregate {group_exprs, default_groups, ..}
-                if group_exprs.len() > 1 && default_groups.is_empty())
+        if !matches!(base, LogicalPlan::Aggregate {group_exprs, grouping_sets, default_groups, ..}
+                if group_exprs.len() > 1 && grouping_sets.is_empty() && default_groups.is_empty())
         {
             return sizes
                 .with_preference_benefit(None, |sizes| self.plan_node(logical, workers, sizes));
@@ -901,6 +901,7 @@ fn filtered_group_keys(input: &LogicalPlan, on: &[(Expr, Expr)]) -> bool {
     };
     let LogicalPlan::Aggregate {
         group_exprs,
+        grouping_sets,
         schema,
         default_groups,
         ..
@@ -909,6 +910,7 @@ fn filtered_group_keys(input: &LogicalPlan, on: &[(Expr, Expr)]) -> bool {
         return false;
     };
     !group_exprs.is_empty()
+        && grouping_sets.is_empty()
         && default_groups.is_empty()
         && (0..group_exprs.len()).all(|slot| {
             on.iter()

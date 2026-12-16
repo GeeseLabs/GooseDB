@@ -421,11 +421,13 @@ fn flatten_union(
             LogicalPlan::Aggregate {
                 input,
                 group_exprs,
+                grouping_sets,
                 aggr_exprs,
                 default_groups,
                 schema: child_schema,
             } if outer_distinct
                 && aggr_exprs.is_empty()
+                && grouping_sets.is_empty()
                 && default_groups.is_empty()
                 && identity_group(input, group_exprs, child_schema) =>
             {
@@ -594,10 +596,12 @@ impl OptimizerRule for RedundantElimination {
             LogicalPlan::Aggregate {
                 input,
                 group_exprs,
+                grouping_sets,
                 aggr_exprs,
                 default_groups,
                 schema,
             } if aggr_exprs.is_empty()
+                && grouping_sets.is_empty()
                 && default_groups.is_empty()
                 && identity_group(input, group_exprs, schema)
                 && matches!(input.as_ref(), LogicalPlan::Union { .. }) =>
@@ -625,10 +629,11 @@ impl OptimizerRule for RedundantElimination {
             LogicalPlan::Aggregate {
                 input,
                 group_exprs,
+                grouping_sets,
                 aggr_exprs,
                 default_groups,
                 schema,
-            } if default_groups.is_empty() => {
+            } if default_groups.is_empty() && grouping_sets.is_empty() => {
                 if let Some(exprs) =
                     unique_group_projection(&children[0], &input.schema(), group_exprs, aggr_exprs)
                 {

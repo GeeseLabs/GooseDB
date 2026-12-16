@@ -866,9 +866,7 @@ impl<'a> PlanSizer<'a> {
                 let n = rows::DEFAULT_BASE_ROWS;
                 estimate(n, n, n * schema.nominal_row_bytes() as f64)
             }
-            LogicalPlan::Aggregate { input, .. }
-            | LogicalPlan::Unnest { input, .. }
-            | LogicalPlan::Expand { input, .. } => {
+            LogicalPlan::Aggregate { input, .. } | LogicalPlan::Unnest { input, .. } => {
                 let c = self.size(input);
                 let output_rows = rows::unary_rows(p, c.est_rows, |e| self.ndv(input, e));
                 reshape(c, output_rows, &input.schema_ref(), &p.schema_ref())
@@ -1022,6 +1020,7 @@ mod tests {
         let grouped = LogicalPlan::Aggregate {
             input: Box::new(input.clone()),
             group_exprs: vec![goose_ir::col_ref(&key)],
+            grouping_sets: Vec::new(),
             aggr_exprs: Vec::new(),
             default_groups: Vec::new(),
             schema,

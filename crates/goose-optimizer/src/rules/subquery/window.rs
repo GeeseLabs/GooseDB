@@ -58,8 +58,8 @@ fn scalar_aggregate(mut plan: &LogicalPlan) -> Option<(&LogicalPlan, Expr)> {
         })?;
         plan = input;
     }
-    matches!(plan, LogicalPlan::Aggregate { group_exprs, default_groups, .. }
-        if group_exprs.is_empty() && default_groups.is_empty())
+    matches!(plan, LogicalPlan::Aggregate { group_exprs, grouping_sets, default_groups, .. }
+        if group_exprs.is_empty() && grouping_sets.is_empty() && default_groups.is_empty())
     .then_some((plan, value))
 }
 
@@ -121,6 +121,7 @@ impl Rewrite {
         let LogicalPlan::Aggregate {
             input: group_input,
             group_exprs,
+            grouping_sets,
             aggr_exprs: grouped,
             default_groups,
             schema,
@@ -129,6 +130,7 @@ impl Rewrite {
             return None;
         };
         if group_exprs.is_empty()
+            || !grouping_sets.is_empty()
             || !default_groups.is_empty()
             || !repeatable_input(group_input)
             || !repeatable_input(scalar_input)

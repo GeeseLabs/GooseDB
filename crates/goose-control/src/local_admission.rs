@@ -53,9 +53,13 @@ pub fn materializes(plan: &LogicalPlan) -> bool {
             }
             LogicalPlan::Aggregate {
                 group_exprs,
+                grouping_sets,
                 aggr_exprs,
                 ..
-            } if !group_exprs.is_empty() || aggr_exprs.iter().any(aggregate_state_grows) => {
+            } if !group_exprs.is_empty()
+                || !grouping_sets.is_empty()
+                || aggr_exprs.iter().any(aggregate_state_grows) =>
+            {
                 return true;
             }
             _ => (),

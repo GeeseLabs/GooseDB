@@ -44,10 +44,17 @@ fn child_mode(p: &LogicalPlan, insensitive: bool, index: usize) -> bool {
     match p {
         LogicalPlan::Aggregate {
             group_exprs,
+            grouping_sets,
             aggr_exprs,
             default_groups,
             ..
-        } if !group_exprs.is_empty() && aggr_exprs.is_empty() && default_groups.is_empty() => true,
+        } if !group_exprs.is_empty()
+            && grouping_sets.is_empty()
+            && aggr_exprs.is_empty()
+            && default_groups.is_empty() =>
+        {
+            true
+        }
         LogicalPlan::Project { .. } | LogicalPlan::Filter { .. } | LogicalPlan::WithCtes { .. } => {
             insensitive
         }
@@ -247,6 +254,7 @@ fn summary(join: &LogicalPlan, expressions: &[Expr], schema: &Schema) -> Option<
     let agg = LogicalPlan::Aggregate {
         input: Box::new(input),
         group_exprs: keys,
+        grouping_sets: vec![],
         aggr_exprs: aggs,
         default_groups: vec![],
         schema: Schema::new(fields),
@@ -507,6 +515,7 @@ fn semi_unprojected_join_side(
     let LogicalPlan::Aggregate {
         input,
         group_exprs,
+        grouping_sets,
         aggr_exprs,
         default_groups,
         schema,
@@ -514,7 +523,11 @@ fn semi_unprojected_join_side(
     else {
         return None;
     };
-    if group_exprs.is_empty() || !aggr_exprs.is_empty() || !default_groups.is_empty() {
+    if group_exprs.is_empty()
+        || !grouping_sets.is_empty()
+        || !aggr_exprs.is_empty()
+        || !default_groups.is_empty()
+    {
         return None;
     }
 
@@ -646,6 +659,7 @@ fn semi_unprojected_join_side(
     Some(LogicalPlan::Aggregate {
         input: Box::new(agg_input),
         group_exprs: group_exprs.clone(),
+        grouping_sets: vec![],
         aggr_exprs: aggr_exprs.clone(),
         default_groups: default_groups.clone(),
         schema: schema.clone(),
@@ -890,6 +904,7 @@ mod tests {
                 filter: None,
             }),
             group_exprs: vec![col("i_item_id")],
+            grouping_sets: vec![],
             aggr_exprs: vec![],
             default_groups: vec![],
             schema: agg_schema.clone(),
@@ -943,6 +958,7 @@ mod tests {
                 schema: proj_schema,
             }),
             group_exprs: vec![col("i_item_id")],
+            grouping_sets: vec![],
             aggr_exprs: vec![],
             default_groups: vec![],
             schema: agg_schema.clone(),
@@ -984,6 +1000,7 @@ mod tests {
                 filter: None,
             }),
             group_exprs: vec![col("i_item_id")],
+            grouping_sets: vec![],
             aggr_exprs: vec![Expr::Aggregate {
                 func: goose_ir::AggFunc::Count,
                 args: vec![col("i_item_id")],

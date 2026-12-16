@@ -28,6 +28,7 @@ fn global_aggregate_admission_tracks_growing_state() {
         input: Box::new(input.clone()),
         default_groups: Vec::new(),
         group_exprs: Vec::new(),
+        grouping_sets: Vec::new(),
         aggr_exprs: vec![Expr::Aggregate {
             func,
             distinct,

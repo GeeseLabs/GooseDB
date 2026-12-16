@@ -482,6 +482,7 @@ fn build_multi_table_case(
         out_fields.extend(aggr_fields);
 
         root = LogicalPlan::Aggregate {
+            grouping_sets: vec![],
             default_groups: Vec::new(),
             input: Box::new(root),
             group_exprs,

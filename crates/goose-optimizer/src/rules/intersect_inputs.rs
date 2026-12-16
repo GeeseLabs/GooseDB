@@ -34,6 +34,7 @@ fn is_row_distinct_aggregate(plan: &LogicalPlan) -> bool {
     let LogicalPlan::Aggregate {
         input,
         group_exprs,
+        grouping_sets,
         aggr_exprs,
         default_groups,
         schema,
@@ -41,7 +42,11 @@ fn is_row_distinct_aggregate(plan: &LogicalPlan) -> bool {
     else {
         return false;
     };
-    if !aggr_exprs.is_empty() || !default_groups.is_empty() || group_exprs.is_empty() {
+    if !aggr_exprs.is_empty()
+        || !grouping_sets.is_empty()
+        || !default_groups.is_empty()
+        || group_exprs.is_empty()
+    {
         return false;
     }
     let input_schema = input.schema_ref();
@@ -86,7 +91,11 @@ fn is_null_safe_intersect_join(plan: &LogicalPlan) -> bool {
 fn try_shrink_input(input: &mut LogicalPlan, stats: &dyn StatisticsProvider) -> bool {
     if matches!(
         input,
-        LogicalPlan::Aggregate { default_groups, .. } if default_groups.is_empty()
+        LogicalPlan::Aggregate {
+            default_groups,
+            grouping_sets,
+            ..
+        } if default_groups.is_empty() && grouping_sets.is_empty()
     ) || matches!(input, LogicalPlan::Window { .. })
         || !input
             .schema_ref()

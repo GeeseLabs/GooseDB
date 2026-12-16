@@ -152,22 +152,6 @@ pub fn eval_oracle(
             }
             Ok(out)
         }
-        LogicalPlan::Expand {
-            input, projections, ..
-        } => {
-            let schema = input.schema();
-            let mut out = vec![];
-            for row in eval_oracle(input, ctx)? {
-                for set in projections {
-                    out.push(
-                        set.iter()
-                            .map(|e| eval_expr(Some(ctx), e, &schema, &row))
-                            .collect::<Result<Vec<_>, _>>()?,
-                    );
-                }
-            }
-            Ok(out)
-        }
         LogicalPlan::Window {
             input,
             window_exprs,
@@ -233,12 +217,13 @@ pub fn eval_oracle(
             default_groups,
             input,
             group_exprs,
+            grouping_sets,
             aggr_exprs,
-            ..
+            schema,
         } => {
             let in_schema = input.schema();
             let rows = eval_oracle(input, ctx)?;
-            if group_exprs.is_empty() {
+            if group_exprs.is_empty() && grouping_sets.is_empty() {
                 let mut out_row = Vec::with_capacity(aggr_exprs.len());
                 for a in aggr_exprs {
                     out_row.push(eval_oracle_agg(ctx, a, &in_schema, &rows)?);
@@ -247,17 +232,43 @@ pub fn eval_oracle(
             }
             let mut groups: Vec<(Vec<ScalarValue>, Vec<Vec<ScalarValue>>)> = Vec::new();
             let mut key_to_idx: HashMap<Vec<ScalarValue>, usize> = HashMap::new();
-            for r in rows {
-                let mut gk = Vec::with_capacity(group_exprs.len());
-                for g in group_exprs {
-                    gk.push(eval_expr(Some(ctx), g, &in_schema, &r)?);
+            if grouping_sets.is_empty() {
+                for r in rows {
+                    let mut gk = Vec::with_capacity(group_exprs.len());
+                    for g in group_exprs {
+                        gk.push(eval_expr(Some(ctx), g, &in_schema, &r)?);
+                    }
+                    if let Some(&idx) = key_to_idx.get(&gk) {
+                        groups[idx].1.push(r);
+                    } else {
+                        let idx = groups.len();
+                        key_to_idx.insert(gk.clone(), idx);
+                        groups.push((gk, vec![r]));
+                    }
                 }
-                if let Some(&idx) = key_to_idx.get(&gk) {
-                    groups[idx].1.push(r);
-                } else {
-                    let idx = groups.len();
-                    key_to_idx.insert(gk.clone(), idx);
-                    groups.push((gk, vec![r]));
+            } else {
+                let nulls: Vec<ScalarValue> = (0..group_exprs.len())
+                    .map(|i| ScalarValue::Null(schema.field(i).data_type.clone()))
+                    .collect();
+                for r in rows {
+                    for set in grouping_sets {
+                        let mut gk = Vec::with_capacity(group_exprs.len() + 1);
+                        for (i, g) in group_exprs.iter().enumerate() {
+                            if set.keys.contains(&i) {
+                                gk.push(eval_expr(Some(ctx), g, &in_schema, &r)?);
+                            } else {
+                                gk.push(nulls[i].clone());
+                            }
+                        }
+                        gk.push(ScalarValue::Int64(set.id));
+                        if let Some(&idx) = key_to_idx.get(&gk) {
+                            groups[idx].1.push(r.clone());
+                        } else {
+                            let idx = groups.len();
+                            key_to_idx.insert(gk.clone(), idx);
+                            groups.push((gk, vec![r.clone()]));
+                        }
+                    }
                 }
             }
             for key in default_groups {

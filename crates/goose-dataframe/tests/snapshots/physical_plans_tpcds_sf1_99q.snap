@@ -783,7 +783,7 @@ LIMIT 100
 ---- physical plan, workers=1
 TopNExec: fetch=100, [channel ASC NULLS FIRST, id ASC NULLS FIRST]
 └─ ProjectExec
-   └─ HashAggExec (Rollup): keys=[channel, id, __col_2_grouping_set_id], aggs=[SUM(sales), SUM(returns_), SUM(profit)]
+   └─ HashAggExec (Rollup): keys=[channel, id, __col_0_grouping_set_id], aggs=[SUM(sales), SUM(returns_), SUM(profit)]
       └─ ExpandExec: 3 grouping sets
          └─ HashAggExec (Partial): keys=[channel, id], aggs=[SUM(sales), SUM(returns_), SUM(profit)]
             └─ UnionExec
@@ -828,9 +828,9 @@ TopNExec: fetch=100, [channel ASC NULLS FIRST, id ASC NULLS FIRST]
 TopNExec: fetch=100, [channel ASC NULLS FIRST, id ASC NULLS FIRST]
 └─ ShuffleExchangeExec: Single
    └─ ProjectExec
-      └─ HashAggExec (Final): keys=[channel, id, __col_2_grouping_set_id], aggs=[SUM(sales), SUM(returns_), SUM(profit)]
-         └─ ShuffleExchangeExec: Hash([channel, id, __col_2_grouping_set_id], 4)
-            └─ HashAggExec (RollupPartial): keys=[channel, id, __col_2_grouping_set_id], aggs=[SUM(sales), SUM(returns_), SUM(profit)]
+      └─ HashAggExec (Final): keys=[channel, id, __col_0_grouping_set_id], aggs=[SUM(sales), SUM(returns_), SUM(profit)]
+         └─ ShuffleExchangeExec: Hash([channel, id, __col_0_grouping_set_id], 4)
+            └─ HashAggExec (RollupPartial): keys=[channel, id, __col_0_grouping_set_id], aggs=[SUM(sales), SUM(returns_), SUM(profit)]
                └─ ExpandExec: 3 grouping sets
                   └─ HashAggExec (Partial): keys=[channel, id], aggs=[SUM(sales), SUM(returns_), SUM(profit)]
                      └─ UnionExec
@@ -888,9 +888,9 @@ TopNExec: fetch=100, [channel ASC NULLS FIRST, id ASC NULLS FIRST]
 TopNExec: fetch=100, [channel ASC NULLS FIRST, id ASC NULLS FIRST]
 └─ ShuffleExchangeExec: Single
    └─ ProjectExec
-      └─ HashAggExec (Final): keys=[channel, id, __col_2_grouping_set_id], aggs=[SUM(sales), SUM(returns_), SUM(profit)]
-         └─ ShuffleExchangeExec: Hash([channel, id, __col_2_grouping_set_id], 16)
-            └─ HashAggExec (RollupPartial): keys=[channel, id, __col_2_grouping_set_id], aggs=[SUM(sales), SUM(returns_), SUM(profit)]
+      └─ HashAggExec (Final): keys=[channel, id, __col_0_grouping_set_id], aggs=[SUM(sales), SUM(returns_), SUM(profit)]
+         └─ ShuffleExchangeExec: Hash([channel, id, __col_0_grouping_set_id], 16)
+            └─ HashAggExec (RollupPartial): keys=[channel, id, __col_0_grouping_set_id], aggs=[SUM(sales), SUM(returns_), SUM(profit)]
                └─ ExpandExec: 3 grouping sets
                   └─ HashAggExec (Partial): keys=[channel, id], aggs=[SUM(sales), SUM(returns_), SUM(profit)]
                      └─ UnionExec
@@ -3602,7 +3602,7 @@ WithCtesExec
 └─ Body:
    └─ TopNExec: fetch=100, [channel ASC NULLS FIRST, i_brand_id ASC NULLS FIRST, i_class_id ASC NULLS FIRST, i_category_id ASC NULLS FIRST]
       └─ ProjectExec
-         └─ HashAggExec (Rollup): keys=[channel, i_brand_id, i_class_id, i_category_id, __col_4_grouping_set_id], aggs=[SUM(sales), SUM(number_sales)]
+         └─ HashAggExec (Rollup): keys=[channel, i_brand_id, i_class_id, i_category_id, __col_0_grouping_set_id], aggs=[SUM(sales), SUM(number_sales)]
             └─ ExpandExec: 5 grouping sets
                └─ HashAggExec (Partial): keys=[channel, i_brand_id, i_class_id, i_category_id], aggs=[SUM(sales), SUM(number_sales)]
                   └─ UnionExec
@@ -3720,9 +3720,9 @@ WithCtesExec
       └─ ShuffleExchangeExec: Single
          └─ TopNExec: fetch=100, [channel ASC NULLS FIRST, i_brand_id ASC NULLS FIRST, i_class_id ASC NULLS FIRST, i_category_id ASC NULLS FIRST]
             └─ ProjectExec
-               └─ HashAggExec (Final): keys=[channel, i_brand_id, i_class_id, i_category_id, __col_4_grouping_set_id], aggs=[SUM(sales), SUM(number_sales)]
-                  └─ ShuffleExchangeExec: Hash([channel, i_brand_id, i_class_id, i_category_id, __col_4_grouping_set_id], 4)
-                     └─ HashAggExec (RollupPartial): keys=[channel, i_brand_id, i_class_id, i_category_id, __col_4_grouping_set_id], aggs=[SUM(sales), SUM(number_sales)]
+               └─ HashAggExec (Final): keys=[channel, i_brand_id, i_class_id, i_category_id, __col_0_grouping_set_id], aggs=[SUM(sales), SUM(number_sales)]
+                  └─ ShuffleExchangeExec: Hash([channel, i_brand_id, i_class_id, i_category_id, __col_0_grouping_set_id], 4)
+                     └─ HashAggExec (RollupPartial): keys=[channel, i_brand_id, i_class_id, i_category_id, __col_0_grouping_set_id], aggs=[SUM(sales), SUM(number_sales)]
                         └─ ExpandExec: 5 grouping sets
                            └─ HashAggExec (Partial): keys=[channel, i_brand_id, i_class_id, i_category_id], aggs=[SUM(sales), SUM(number_sales)]
                               └─ UnionExec
@@ -3863,9 +3863,9 @@ WithCtesExec
       └─ ShuffleExchangeExec: Single
          └─ TopNExec: fetch=100, [channel ASC NULLS FIRST, i_brand_id ASC NULLS FIRST, i_class_id ASC NULLS FIRST, i_category_id ASC NULLS FIRST]
             └─ ProjectExec
-               └─ HashAggExec (Final): keys=[channel, i_brand_id, i_class_id, i_category_id, __col_4_grouping_set_id], aggs=[SUM(sales), SUM(number_sales)]
-                  └─ ShuffleExchangeExec: Hash([channel, i_brand_id, i_class_id, i_category_id, __col_4_grouping_set_id], 16)
-                     └─ HashAggExec (RollupPartial): keys=[channel, i_brand_id, i_class_id, i_category_id, __col_4_grouping_set_id], aggs=[SUM(sales), SUM(number_sales)]
+               └─ HashAggExec (Final): keys=[channel, i_brand_id, i_class_id, i_category_id, __col_0_grouping_set_id], aggs=[SUM(sales), SUM(number_sales)]
+                  └─ ShuffleExchangeExec: Hash([channel, i_brand_id, i_class_id, i_category_id, __col_0_grouping_set_id], 16)
+                     └─ HashAggExec (RollupPartial): keys=[channel, i_brand_id, i_class_id, i_category_id, __col_0_grouping_set_id], aggs=[SUM(sales), SUM(number_sales)]
                         └─ ExpandExec: 5 grouping sets
                            └─ HashAggExec (Partial): keys=[channel, i_brand_id, i_class_id, i_category_id], aggs=[SUM(sales), SUM(number_sales)]
                               └─ UnionExec
@@ -4313,9 +4313,9 @@ ORDER BY ca_country NULLS FIRST,
 LIMIT 100
 ---- physical plan, workers=1
 ProjectExec
-└─ TopNExec: fetch=100, [ca_country ASC NULLS FIRST, ca_state ASC NULLS FIRST, ca_county ASC NULLS FIRST, i_item_id ASC NULLS FIRST, __col_5_order ASC NULLS FIRST, __col_6_order ASC NULLS FIRST, __col_7_order ASC NULLS FIRST]
+└─ TopNExec: fetch=100, [ca_country ASC NULLS FIRST, ca_state ASC NULLS FIRST, ca_county ASC NULLS FIRST, i_item_id ASC NULLS FIRST, __col_1_order ASC NULLS FIRST, __col_2_order ASC NULLS FIRST, __col_3_order ASC NULLS FIRST]
    └─ ProjectExec
-      └─ HashAggExec (Rollup): keys=[i_item_id, ca_country, ca_state, ca_county, __col_4_grouping_set_id], aggs=[AVG(CAST(cs_quantity AS Decimal(12,2))), AVG(CAST(cs_list_price AS Decimal(12,2))), AVG(CAST(cs_coupon_amt AS Decimal(12,2))), AVG(CAST(cs_sales_price AS Decimal(12,2))), AVG(CAST(cs_net_profit AS Decimal(12,2))), AVG(CAST(c_birth_year AS Decimal(12,2))), AVG(CAST(cd_dep_count AS Decimal(12,2)))]
+      └─ HashAggExec (Rollup): keys=[i_item_id, ca_country, ca_state, ca_county, __col_0_grouping_set_id], aggs=[AVG(CAST(cs_quantity AS Decimal(12,2))), AVG(CAST(cs_list_price AS Decimal(12,2))), AVG(CAST(cs_coupon_amt AS Decimal(12,2))), AVG(CAST(cs_sales_price AS Decimal(12,2))), AVG(CAST(cs_net_profit AS Decimal(12,2))), AVG(CAST(c_birth_year AS Decimal(12,2))), AVG(CAST(cd_dep_count AS Decimal(12,2)))]
          └─ ExpandExec: 5 grouping sets
             └─ HashAggExec (Partial): keys=[i_item_id, ca_country, ca_state, ca_county], aggs=[AVG(CAST(cs_quantity AS Decimal(12,2))), AVG(CAST(cs_list_price AS Decimal(12,2))), AVG(CAST(cs_coupon_amt AS Decimal(12,2))), AVG(CAST(cs_sales_price AS Decimal(12,2))), AVG(CAST(cs_net_profit AS Decimal(12,2))), AVG(CAST(c_birth_year AS Decimal(12,2))), AVG(CAST(cd_dep_count AS Decimal(12,2)))]
                └─ HashJoinExec (Inner): on=[cd_demo_sk = c_current_cdemo_sk], pruned_cols=(0+11), build=right
@@ -4334,9 +4334,9 @@ ProjectExec
                         └─ MorselScanExec: item projection=[i_item_sk, i_item_id]
 ---- physical plan, workers=4
 ProjectExec
-└─ TopNExec: fetch=100, [ca_country ASC NULLS FIRST, ca_state ASC NULLS FIRST, ca_county ASC NULLS FIRST, i_item_id ASC NULLS FIRST, __col_5_order ASC NULLS FIRST, __col_6_order ASC NULLS FIRST, __col_7_order ASC NULLS FIRST]
+└─ TopNExec: fetch=100, [ca_country ASC NULLS FIRST, ca_state ASC NULLS FIRST, ca_county ASC NULLS FIRST, i_item_id ASC NULLS FIRST, __col_1_order ASC NULLS FIRST, __col_2_order ASC NULLS FIRST, __col_3_order ASC NULLS FIRST]
    └─ ShuffleExchangeExec: Single
-      └─ TopNExec: fetch=100, [ca_country ASC NULLS FIRST, ca_state ASC NULLS FIRST, ca_county ASC NULLS FIRST, i_item_id ASC NULLS FIRST, __col_5_order ASC NULLS FIRST, __col_6_order ASC NULLS FIRST, __col_7_order ASC NULLS FIRST]
+      └─ TopNExec: fetch=100, [ca_country ASC NULLS FIRST, ca_state ASC NULLS FIRST, ca_county ASC NULLS FIRST, i_item_id ASC NULLS FIRST, __col_1_order ASC NULLS FIRST, __col_2_order ASC NULLS FIRST, __col_3_order ASC NULLS FIRST]
          └─ ProjectExec
             └─ WithCtesExec
                ├─ SharedCteExec 1:
@@ -4368,20 +4368,20 @@ ProjectExec
                │                    └─ MorselScanExec: item projection=[i_item_sk, i_item_id]
                └─ Body:
                   └─ UnionExec
-                     ├─ HashAggExec (Rollup): keys=[i_item_id, ca_country, ca_state, ca_county, __col_4_grouping_set_id], aggs=[AVG(CAST(cs_quantity AS Decimal(12,2))), AVG(CAST(cs_list_price AS Decimal(12,2))), AVG(CAST(cs_coupon_amt AS Decimal(12,2))), AVG(CAST(cs_sales_price AS Decimal(12,2))), AVG(CAST(cs_net_profit AS Decimal(12,2))), AVG(CAST(c_birth_year AS Decimal(12,2))), AVG(CAST(cd_dep_count AS Decimal(12,2)))]
+                     ├─ HashAggExec (Rollup): keys=[i_item_id, ca_country, ca_state, ca_county, __col_0_grouping_set_id], aggs=[AVG(CAST(cs_quantity AS Decimal(12,2))), AVG(CAST(cs_list_price AS Decimal(12,2))), AVG(CAST(cs_coupon_amt AS Decimal(12,2))), AVG(CAST(cs_sales_price AS Decimal(12,2))), AVG(CAST(cs_net_profit AS Decimal(12,2))), AVG(CAST(c_birth_year AS Decimal(12,2))), AVG(CAST(cd_dep_count AS Decimal(12,2)))]
                      │  └─ ExpandExec: 3 grouping sets
                      │     └─ ShuffleExchangeExec: Hash([i_item_id, ca_country], 4)
                      │        └─ CteRefExec 1
-                     └─ HashAggExec (Final): keys=[i_item_id, ca_country, ca_state, ca_county, __col_4_grouping_set_id], aggs=[AVG(CAST(cs_quantity AS Decimal(12,2))), AVG(CAST(cs_list_price AS Decimal(12,2))), AVG(CAST(cs_coupon_amt AS Decimal(12,2))), AVG(CAST(cs_sales_price AS Decimal(12,2))), AVG(CAST(cs_net_profit AS Decimal(12,2))), AVG(CAST(c_birth_year AS Decimal(12,2))), AVG(CAST(cd_dep_count AS Decimal(12,2)))]
-                        └─ ShuffleExchangeExec: Hash([i_item_id, ca_country, ca_state, ca_county, __col_4_grouping_set_id], 4)
-                           └─ HashAggExec (RollupPartial): keys=[i_item_id, ca_country, ca_state, ca_county, __col_4_grouping_set_id], aggs=[AVG(CAST(cs_quantity AS Decimal(12,2))), AVG(CAST(cs_list_price AS Decimal(12,2))), AVG(CAST(cs_coupon_amt AS Decimal(12,2))), AVG(CAST(cs_sales_price AS Decimal(12,2))), AVG(CAST(cs_net_profit AS Decimal(12,2))), AVG(CAST(c_birth_year AS Decimal(12,2))), AVG(CAST(cd_dep_count AS Decimal(12,2)))]
+                     └─ HashAggExec (Final): keys=[i_item_id, ca_country, ca_state, ca_county, __col_0_grouping_set_id], aggs=[AVG(CAST(cs_quantity AS Decimal(12,2))), AVG(CAST(cs_list_price AS Decimal(12,2))), AVG(CAST(cs_coupon_amt AS Decimal(12,2))), AVG(CAST(cs_sales_price AS Decimal(12,2))), AVG(CAST(cs_net_profit AS Decimal(12,2))), AVG(CAST(c_birth_year AS Decimal(12,2))), AVG(CAST(cd_dep_count AS Decimal(12,2)))]
+                        └─ ShuffleExchangeExec: Hash([i_item_id, ca_country, ca_state, ca_county, __col_0_grouping_set_id], 4)
+                           └─ HashAggExec (RollupPartial): keys=[i_item_id, ca_country, ca_state, ca_county, __col_0_grouping_set_id], aggs=[AVG(CAST(cs_quantity AS Decimal(12,2))), AVG(CAST(cs_list_price AS Decimal(12,2))), AVG(CAST(cs_coupon_amt AS Decimal(12,2))), AVG(CAST(cs_sales_price AS Decimal(12,2))), AVG(CAST(cs_net_profit AS Decimal(12,2))), AVG(CAST(c_birth_year AS Decimal(12,2))), AVG(CAST(cd_dep_count AS Decimal(12,2)))]
                               └─ ExpandExec: 2 grouping sets
                                  └─ CteRefExec 1
 ---- physical plan, workers=16
 ProjectExec
-└─ TopNExec: fetch=100, [ca_country ASC NULLS FIRST, ca_state ASC NULLS FIRST, ca_county ASC NULLS FIRST, i_item_id ASC NULLS FIRST, __col_5_order ASC NULLS FIRST, __col_6_order ASC NULLS FIRST, __col_7_order ASC NULLS FIRST]
+└─ TopNExec: fetch=100, [ca_country ASC NULLS FIRST, ca_state ASC NULLS FIRST, ca_county ASC NULLS FIRST, i_item_id ASC NULLS FIRST, __col_1_order ASC NULLS FIRST, __col_2_order ASC NULLS FIRST, __col_3_order ASC NULLS FIRST]
    └─ ShuffleExchangeExec: Single
-      └─ TopNExec: fetch=100, [ca_country ASC NULLS FIRST, ca_state ASC NULLS FIRST, ca_county ASC NULLS FIRST, i_item_id ASC NULLS FIRST, __col_5_order ASC NULLS FIRST, __col_6_order ASC NULLS FIRST, __col_7_order ASC NULLS FIRST]
+      └─ TopNExec: fetch=100, [ca_country ASC NULLS FIRST, ca_state ASC NULLS FIRST, ca_county ASC NULLS FIRST, i_item_id ASC NULLS FIRST, __col_1_order ASC NULLS FIRST, __col_2_order ASC NULLS FIRST, __col_3_order ASC NULLS FIRST]
          └─ ProjectExec
             └─ WithCtesExec
                ├─ SharedCteExec 1:
@@ -4413,13 +4413,13 @@ ProjectExec
                │                    └─ MorselScanExec: item projection=[i_item_sk, i_item_id]
                └─ Body:
                   └─ UnionExec
-                     ├─ HashAggExec (Rollup): keys=[i_item_id, ca_country, ca_state, ca_county, __col_4_grouping_set_id], aggs=[AVG(CAST(cs_quantity AS Decimal(12,2))), AVG(CAST(cs_list_price AS Decimal(12,2))), AVG(CAST(cs_coupon_amt AS Decimal(12,2))), AVG(CAST(cs_sales_price AS Decimal(12,2))), AVG(CAST(cs_net_profit AS Decimal(12,2))), AVG(CAST(c_birth_year AS Decimal(12,2))), AVG(CAST(cd_dep_count AS Decimal(12,2)))]
+                     ├─ HashAggExec (Rollup): keys=[i_item_id, ca_country, ca_state, ca_county, __col_0_grouping_set_id], aggs=[AVG(CAST(cs_quantity AS Decimal(12,2))), AVG(CAST(cs_list_price AS Decimal(12,2))), AVG(CAST(cs_coupon_amt AS Decimal(12,2))), AVG(CAST(cs_sales_price AS Decimal(12,2))), AVG(CAST(cs_net_profit AS Decimal(12,2))), AVG(CAST(c_birth_year AS Decimal(12,2))), AVG(CAST(cd_dep_count AS Decimal(12,2)))]
                      │  └─ ExpandExec: 3 grouping sets
                      │     └─ ShuffleExchangeExec: Hash([i_item_id, ca_country], 16)
                      │        └─ CteRefExec 1
-                     └─ HashAggExec (Final): keys=[i_item_id, ca_country, ca_state, ca_county, __col_4_grouping_set_id], aggs=[AVG(CAST(cs_quantity AS Decimal(12,2))), AVG(CAST(cs_list_price AS Decimal(12,2))), AVG(CAST(cs_coupon_amt AS Decimal(12,2))), AVG(CAST(cs_sales_price AS Decimal(12,2))), AVG(CAST(cs_net_profit AS Decimal(12,2))), AVG(CAST(c_birth_year AS Decimal(12,2))), AVG(CAST(cd_dep_count AS Decimal(12,2)))]
-                        └─ ShuffleExchangeExec: Hash([i_item_id, ca_country, ca_state, ca_county, __col_4_grouping_set_id], 16)
-                           └─ HashAggExec (RollupPartial): keys=[i_item_id, ca_country, ca_state, ca_county, __col_4_grouping_set_id], aggs=[AVG(CAST(cs_quantity AS Decimal(12,2))), AVG(CAST(cs_list_price AS Decimal(12,2))), AVG(CAST(cs_coupon_amt AS Decimal(12,2))), AVG(CAST(cs_sales_price AS Decimal(12,2))), AVG(CAST(cs_net_profit AS Decimal(12,2))), AVG(CAST(c_birth_year AS Decimal(12,2))), AVG(CAST(cd_dep_count AS Decimal(12,2)))]
+                     └─ HashAggExec (Final): keys=[i_item_id, ca_country, ca_state, ca_county, __col_0_grouping_set_id], aggs=[AVG(CAST(cs_quantity AS Decimal(12,2))), AVG(CAST(cs_list_price AS Decimal(12,2))), AVG(CAST(cs_coupon_amt AS Decimal(12,2))), AVG(CAST(cs_sales_price AS Decimal(12,2))), AVG(CAST(cs_net_profit AS Decimal(12,2))), AVG(CAST(c_birth_year AS Decimal(12,2))), AVG(CAST(cd_dep_count AS Decimal(12,2)))]
+                        └─ ShuffleExchangeExec: Hash([i_item_id, ca_country, ca_state, ca_county, __col_0_grouping_set_id], 16)
+                           └─ HashAggExec (RollupPartial): keys=[i_item_id, ca_country, ca_state, ca_county, __col_0_grouping_set_id], aggs=[AVG(CAST(cs_quantity AS Decimal(12,2))), AVG(CAST(cs_list_price AS Decimal(12,2))), AVG(CAST(cs_coupon_amt AS Decimal(12,2))), AVG(CAST(cs_sales_price AS Decimal(12,2))), AVG(CAST(cs_net_profit AS Decimal(12,2))), AVG(CAST(c_birth_year AS Decimal(12,2))), AVG(CAST(cd_dep_count AS Decimal(12,2)))]
                               └─ ExpandExec: 2 grouping sets
                                  └─ CteRefExec 1
 
@@ -4701,7 +4701,7 @@ LIMIT 100
 ---- physical plan, workers=1
 TopNExec: fetch=100, [qoh ASC NULLS FIRST, i_product_name ASC NULLS FIRST, i_brand ASC NULLS FIRST, i_class ASC NULLS FIRST, i_category ASC NULLS FIRST]
 └─ ProjectExec
-   └─ HashAggExec (Rollup): keys=[i_product_name, i_brand, i_class, i_category, __col_4_grouping_set_id], aggs=[AVG(inv_quantity_on_hand)]
+   └─ HashAggExec (Rollup): keys=[i_product_name, i_brand, i_class, i_category, __col_0_grouping_set_id], aggs=[AVG(inv_quantity_on_hand)]
       └─ ExpandExec: 5 grouping sets
          └─ ProjectExec
             └─ HashJoinExec (Inner): on=[inv_item_sk = i_item_sk], pruned_cols=(3+4), build=right
@@ -4730,14 +4730,14 @@ TopNExec: fetch=100, [qoh ASC NULLS FIRST, i_product_name ASC NULLS FIRST, i_bra
             └─ Body:
                └─ UnionExec
                   ├─ ProjectExec
-                  │  └─ HashAggExec (Rollup): keys=[i_product_name, i_brand, i_class, i_category, __col_4_grouping_set_id], aggs=[AVG(inv_quantity_on_hand)]
+                  │  └─ HashAggExec (Rollup): keys=[i_product_name, i_brand, i_class, i_category, __col_0_grouping_set_id], aggs=[AVG(inv_quantity_on_hand)]
                   │     └─ ExpandExec: 3 grouping sets
                   │        └─ ShuffleExchangeExec: Hash([i_product_name, i_brand], 4)
                   │           └─ CteRefExec 1
                   └─ ProjectExec
-                     └─ HashAggExec (Final): keys=[i_product_name, i_brand, i_class, i_category, __col_4_grouping_set_id], aggs=[AVG(inv_quantity_on_hand)]
-                        └─ ShuffleExchangeExec: Hash([i_product_name, i_brand, i_class, i_category, __col_4_grouping_set_id], 4)
-                           └─ HashAggExec (RollupPartial): keys=[i_product_name, i_brand, i_class, i_category, __col_4_grouping_set_id], aggs=[AVG(inv_quantity_on_hand)]
+                     └─ HashAggExec (Final): keys=[i_product_name, i_brand, i_class, i_category, __col_0_grouping_set_id], aggs=[AVG(inv_quantity_on_hand)]
+                        └─ ShuffleExchangeExec: Hash([i_product_name, i_brand, i_class, i_category, __col_0_grouping_set_id], 4)
+                           └─ HashAggExec (RollupPartial): keys=[i_product_name, i_brand, i_class, i_category, __col_0_grouping_set_id], aggs=[AVG(inv_quantity_on_hand)]
                               └─ ExpandExec: 2 grouping sets
                                  └─ CteRefExec 1
 ---- physical plan, workers=16
@@ -4760,14 +4760,14 @@ TopNExec: fetch=100, [qoh ASC NULLS FIRST, i_product_name ASC NULLS FIRST, i_bra
             └─ Body:
                └─ UnionExec
                   ├─ ProjectExec
-                  │  └─ HashAggExec (Rollup): keys=[i_product_name, i_brand, i_class, i_category, __col_4_grouping_set_id], aggs=[AVG(inv_quantity_on_hand)]
+                  │  └─ HashAggExec (Rollup): keys=[i_product_name, i_brand, i_class, i_category, __col_0_grouping_set_id], aggs=[AVG(inv_quantity_on_hand)]
                   │     └─ ExpandExec: 3 grouping sets
                   │        └─ ShuffleExchangeExec: Hash([i_product_name, i_brand], 16)
                   │           └─ CteRefExec 1
                   └─ ProjectExec
-                     └─ HashAggExec (Final): keys=[i_product_name, i_brand, i_class, i_category, __col_4_grouping_set_id], aggs=[AVG(inv_quantity_on_hand)]
-                        └─ ShuffleExchangeExec: Hash([i_product_name, i_brand, i_class, i_category, __col_4_grouping_set_id], 16)
-                           └─ HashAggExec (RollupPartial): keys=[i_product_name, i_brand, i_class, i_category, __col_4_grouping_set_id], aggs=[AVG(inv_quantity_on_hand)]
+                     └─ HashAggExec (Final): keys=[i_product_name, i_brand, i_class, i_category, __col_0_grouping_set_id], aggs=[AVG(inv_quantity_on_hand)]
+                        └─ ShuffleExchangeExec: Hash([i_product_name, i_brand, i_class, i_category, __col_0_grouping_set_id], 16)
+                           └─ HashAggExec (RollupPartial): keys=[i_product_name, i_brand, i_class, i_category, __col_0_grouping_set_id], aggs=[AVG(inv_quantity_on_hand)]
                               └─ ExpandExec: 2 grouping sets
                                  └─ CteRefExec 1
 
@@ -11675,9 +11675,9 @@ LIMIT 100
 TopNExec: fetch=100, [i_category ASC NULLS FIRST, i_class ASC NULLS FIRST, i_brand ASC NULLS FIRST, i_product_name ASC NULLS FIRST, d_year ASC NULLS FIRST, d_qoy ASC NULLS FIRST, d_moy ASC NULLS FIRST, s_store_id ASC NULLS FIRST, sumsales ASC NULLS FIRST, rk ASC NULLS FIRST]
 └─ ProjectExec
    └─ FilterExec
-      └─ WindowExec: [RANK() OVER (PARTITION BY i_category ORDER BY sumsales DESC NULLS LAST) AS __col_9_window], partition_limit=100
+      └─ WindowExec: [RANK() OVER (PARTITION BY i_category ORDER BY sumsales DESC NULLS LAST) AS __col_1_window], partition_limit=100
          └─ ProjectExec
-            └─ HashAggExec (Rollup): keys=[i_category, i_class, i_brand, i_product_name, d_year, d_qoy, d_moy, s_store_id, __col_8_grouping_set_id], aggs=[SUM(COALESCE((ss_sales_price * CAST(ss_quantity AS Decimal(19,0))), 0.00))]
+            └─ HashAggExec (Rollup): keys=[i_category, i_class, i_brand, i_product_name, d_year, d_qoy, d_moy, s_store_id, __col_0_grouping_set_id], aggs=[SUM(COALESCE((ss_sales_price * CAST(ss_quantity AS Decimal(19,0))), 0.00))]
                └─ ExpandExec: 9 grouping sets
                   └─ HashAggExec (Partial): keys=[i_category, i_class, i_brand, i_product_name, d_year, d_qoy, d_moy, s_store_id], aggs=[SUM(COALESCE((ss_sales_price * CAST(ss_quantity AS Decimal(19,0))), 0.00))]
                      └─ HashJoinExec (Inner): on=[ss_item_sk = i_item_sk], pruned_cols=(6+4), build=right
@@ -11693,11 +11693,11 @@ TopNExec: fetch=100, [i_category ASC NULLS FIRST, i_class ASC NULLS FIRST, i_bra
    └─ TopNExec: fetch=100, [i_category ASC NULLS FIRST, i_class ASC NULLS FIRST, i_brand ASC NULLS FIRST, i_product_name ASC NULLS FIRST, d_year ASC NULLS FIRST, d_qoy ASC NULLS FIRST, d_moy ASC NULLS FIRST, s_store_id ASC NULLS FIRST, sumsales ASC NULLS FIRST, rk ASC NULLS FIRST]
       └─ ProjectExec
          └─ FilterExec
-            └─ WindowExec: [RANK() OVER (PARTITION BY i_category ORDER BY sumsales DESC NULLS LAST) AS __col_9_window], partition_limit=100
+            └─ WindowExec: [RANK() OVER (PARTITION BY i_category ORDER BY sumsales DESC NULLS LAST) AS __col_1_window], partition_limit=100
                └─ ProjectExec
-                  └─ HashAggExec (Final): keys=[i_category, i_class, i_brand, i_product_name, d_year, d_qoy, d_moy, s_store_id, __col_8_grouping_set_id], aggs=[SUM(COALESCE((ss_sales_price * CAST(ss_quantity AS Decimal(19,0))), 0.00))]
+                  └─ HashAggExec (Final): keys=[i_category, i_class, i_brand, i_product_name, d_year, d_qoy, d_moy, s_store_id, __col_0_grouping_set_id], aggs=[SUM(COALESCE((ss_sales_price * CAST(ss_quantity AS Decimal(19,0))), 0.00))]
                      └─ ShuffleExchangeExec: Hash([i_category], 4)
-                        └─ HashAggExec (RollupPrunedPartial): keys=[i_category, i_class, i_brand, i_product_name, d_year, d_qoy, d_moy, s_store_id, __col_8_grouping_set_id], aggs=[SUM(COALESCE((ss_sales_price * CAST(ss_quantity AS Decimal(19,0))), 0.00))]
+                        └─ HashAggExec (RollupPrunedPartial): keys=[i_category, i_class, i_brand, i_product_name, d_year, d_qoy, d_moy, s_store_id, __col_0_grouping_set_id], aggs=[SUM(COALESCE((ss_sales_price * CAST(ss_quantity AS Decimal(19,0))), 0.00))]
                            └─ ExpandExec: 9 grouping sets
                               └─ ShuffleExchangeExec: Hash([i_category, i_class, i_brand, i_product_name], 4)
                                  └─ HashAggExec (Partial): keys=[i_category, i_class, i_brand, i_product_name, d_year, d_qoy, d_moy, s_store_id], aggs=[SUM(COALESCE((ss_sales_price * CAST(ss_quantity AS Decimal(19,0))), 0.00))]
@@ -11718,11 +11718,11 @@ TopNExec: fetch=100, [i_category ASC NULLS FIRST, i_class ASC NULLS FIRST, i_bra
    └─ TopNExec: fetch=100, [i_category ASC NULLS FIRST, i_class ASC NULLS FIRST, i_brand ASC NULLS FIRST, i_product_name ASC NULLS FIRST, d_year ASC NULLS FIRST, d_qoy ASC NULLS FIRST, d_moy ASC NULLS FIRST, s_store_id ASC NULLS FIRST, sumsales ASC NULLS FIRST, rk ASC NULLS FIRST]
       └─ ProjectExec
          └─ FilterExec
-            └─ WindowExec: [RANK() OVER (PARTITION BY i_category ORDER BY sumsales DESC NULLS LAST) AS __col_9_window], partition_limit=100
+            └─ WindowExec: [RANK() OVER (PARTITION BY i_category ORDER BY sumsales DESC NULLS LAST) AS __col_1_window], partition_limit=100
                └─ ProjectExec
-                  └─ HashAggExec (Final): keys=[i_category, i_class, i_brand, i_product_name, d_year, d_qoy, d_moy, s_store_id, __col_8_grouping_set_id], aggs=[SUM(COALESCE((ss_sales_price * CAST(ss_quantity AS Decimal(19,0))), 0.00))]
+                  └─ HashAggExec (Final): keys=[i_category, i_class, i_brand, i_product_name, d_year, d_qoy, d_moy, s_store_id, __col_0_grouping_set_id], aggs=[SUM(COALESCE((ss_sales_price * CAST(ss_quantity AS Decimal(19,0))), 0.00))]
                      └─ ShuffleExchangeExec: Hash([i_category], 16)
-                        └─ HashAggExec (RollupPrunedPartial): keys=[i_category, i_class, i_brand, i_product_name, d_year, d_qoy, d_moy, s_store_id, __col_8_grouping_set_id], aggs=[SUM(COALESCE((ss_sales_price * CAST(ss_quantity AS Decimal(19,0))), 0.00))]
+                        └─ HashAggExec (RollupPrunedPartial): keys=[i_category, i_class, i_brand, i_product_name, d_year, d_qoy, d_moy, s_store_id, __col_0_grouping_set_id], aggs=[SUM(COALESCE((ss_sales_price * CAST(ss_quantity AS Decimal(19,0))), 0.00))]
                            └─ ExpandExec: 9 grouping sets
                               └─ ShuffleExchangeExec: Hash([i_category, i_class, i_brand, i_product_name], 16)
                                  └─ HashAggExec (Partial): keys=[i_category, i_class, i_brand, i_product_name, d_year, d_qoy, d_moy, s_store_id], aggs=[SUM(COALESCE((ss_sales_price * CAST(ss_quantity AS Decimal(19,0))), 0.00))]
@@ -12059,10 +12059,10 @@ WithCtesExec
 │     └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_month_seq BETWEEN 1200 AND 1211)]
 └─ Body:
    └─ ProjectExec
-      └─ TopNExec: fetch=100, [lochierarchy DESC NULLS LAST, __col_4_order ASC NULLS LAST, rank_within_parent ASC NULLS LAST]
+      └─ TopNExec: fetch=100, [lochierarchy DESC NULLS LAST, __col_2_order ASC NULLS LAST, rank_within_parent ASC NULLS LAST]
          └─ ProjectExec
-            └─ WindowExec: [RANK() OVER (PARTITION BY (CASE __col_3_grouping_set_id WHEN 0 THEN 0 WHEN 1 THEN 0 ELSE 1 END + CASE __col_3_grouping_set_id WHEN 0 THEN 0 ELSE 1 END), CASE WHEN (CASE __col_3_grouping_set_id WHEN 0 THEN 0 ELSE 1 END = 0) THEN s_state END ORDER BY SUM(ss_net_profit) DESC NULLS LAST) AS __col_5_window]
-               └─ HashAggExec (Rollup): keys=[s_state, s_county, __col_3_grouping_set_id], aggs=[SUM(ss_net_profit)]
+            └─ WindowExec: [RANK() OVER (PARTITION BY (CASE __col_1_grouping_set_id WHEN 0 THEN 0 WHEN 1 THEN 0 ELSE 1 END + CASE __col_1_grouping_set_id WHEN 0 THEN 0 ELSE 1 END), CASE WHEN (CASE __col_1_grouping_set_id WHEN 0 THEN 0 ELSE 1 END = 0) THEN s_state END ORDER BY SUM(ss_net_profit) DESC NULLS LAST) AS __col_3_window]
+               └─ HashAggExec (Rollup): keys=[s_state, s_county, __col_1_grouping_set_id], aggs=[SUM(ss_net_profit)]
                   └─ ExpandExec: 3 grouping sets
                      └─ HashAggExec (Partial): keys=[s_state, s_county], aggs=[SUM(ss_net_profit)]
                         └─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk], pruned_cols=(1+2), build=right
@@ -12086,34 +12086,33 @@ WithCtesExec
 │        └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_month_seq BETWEEN 1200 AND 1211)]
 └─ Body:
    └─ ProjectExec
-      └─ TopNExec: fetch=100, [lochierarchy DESC NULLS LAST, __col_4_order ASC NULLS LAST, rank_within_parent ASC NULLS LAST]
+      └─ TopNExec: fetch=100, [lochierarchy DESC NULLS LAST, __col_2_order ASC NULLS LAST, rank_within_parent ASC NULLS LAST]
          └─ ShuffleExchangeExec: Single
-            └─ TopNExec: fetch=100, [lochierarchy DESC NULLS LAST, __col_4_order ASC NULLS LAST, rank_within_parent ASC NULLS LAST]
-               └─ ProjectExec
-                  └─ WindowExec: [RANK() OVER (PARTITION BY (CASE __col_3_grouping_set_id WHEN 0 THEN 0 WHEN 1 THEN 0 ELSE 1 END + CASE __col_3_grouping_set_id WHEN 0 THEN 0 ELSE 1 END), CASE WHEN (CASE __col_3_grouping_set_id WHEN 0 THEN 0 ELSE 1 END = 0) THEN s_state END ORDER BY SUM(ss_net_profit) DESC NULLS LAST) AS __col_5_window]
-                     └─ ShuffleExchangeExec: Hash([(CASE __col_3_grouping_set_id WHEN 0 THEN 0 WHEN 1 THEN 0 ELSE 1 END + CASE __col_3_grouping_set_id WHEN 0 THEN 0 ELSE 1 END), CASE WHEN (CASE __col_3_grouping_set_id WHEN 0 THEN 0 ELSE 1 END = 0) THEN s_state END], 4)
-                        └─ HashAggExec (Final): keys=[s_state, s_county, __col_3_grouping_set_id], aggs=[SUM(ss_net_profit)]
-                           └─ ShuffleExchangeExec: Hash([s_state, s_county, __col_3_grouping_set_id], 4)
-                              └─ HashAggExec (RollupPartial): keys=[s_state, s_county, __col_3_grouping_set_id], aggs=[SUM(ss_net_profit)]
-                                 └─ ExpandExec: 3 grouping sets
-                                    └─ HashAggExec (Partial): keys=[s_state, s_county], aggs=[SUM(ss_net_profit)]
-                                       └─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk], pruned_cols=(1+2), build=right
-                                          ├─ ProjectExec
-                                          │  └─ CteRefExec 1
-                                          └─ ShuffleExchangeExec: Broadcast
-                                             └─ HashJoinExec (LeftSemi): on=[s_state = __subquery_0], build=right
-                                                ├─ MorselScanExec: store projection=[s_store_sk, s_county, s_state]
-                                                └─ ShuffleExchangeExec: Broadcast
-                                                   └─ ProjectExec
-                                                      └─ FilterExec
-                                                         └─ WindowExec: [RANK() OVER (PARTITION BY s_state ORDER BY SUM(ss_net_profit) DESC NULLS LAST) AS __col_0_window], partition_limit=5
-                                                            └─ HashAggExec (Final): keys=[s_state], aggs=[SUM(ss_net_profit)]
-                                                               └─ ShuffleExchangeExec: Hash([s_state], 4)
-                                                                  └─ HashAggExec (Partial): keys=[s_state], aggs=[SUM(ss_net_profit)]
-                                                                     └─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk], pruned_cols=(1+1), build=right
-                                                                        ├─ CteRefExec 1
-                                                                        └─ ShuffleExchangeExec: Broadcast
-                                                                           └─ MorselScanExec: store projection=[s_store_sk, s_state]
+            └─ ProjectExec
+               └─ WindowExec: [RANK() OVER (PARTITION BY (CASE __col_1_grouping_set_id WHEN 0 THEN 0 WHEN 1 THEN 0 ELSE 1 END + CASE __col_1_grouping_set_id WHEN 0 THEN 0 ELSE 1 END), CASE WHEN (CASE __col_1_grouping_set_id WHEN 0 THEN 0 ELSE 1 END = 0) THEN s_state END ORDER BY SUM(ss_net_profit) DESC NULLS LAST) AS __col_3_window]
+                  └─ ShuffleExchangeExec: Hash([(CASE __col_1_grouping_set_id WHEN 0 THEN 0 WHEN 1 THEN 0 ELSE 1 END + CASE __col_1_grouping_set_id WHEN 0 THEN 0 ELSE 1 END), CASE WHEN (CASE __col_1_grouping_set_id WHEN 0 THEN 0 ELSE 1 END = 0) THEN s_state END], 4)
+                     └─ HashAggExec (Final): keys=[s_state, s_county, __col_1_grouping_set_id], aggs=[SUM(ss_net_profit)]
+                        └─ ShuffleExchangeExec: Hash([s_state, s_county, __col_1_grouping_set_id], 4)
+                           └─ HashAggExec (RollupPartial): keys=[s_state, s_county, __col_1_grouping_set_id], aggs=[SUM(ss_net_profit)]
+                              └─ ExpandExec: 3 grouping sets
+                                 └─ HashAggExec (Partial): keys=[s_state, s_county], aggs=[SUM(ss_net_profit)]
+                                    └─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk], pruned_cols=(1+2), build=right
+                                       ├─ ProjectExec
+                                       │  └─ CteRefExec 1
+                                       └─ ShuffleExchangeExec: Broadcast
+                                          └─ HashJoinExec (LeftSemi): on=[s_state = __subquery_0], build=right
+                                             ├─ MorselScanExec: store projection=[s_store_sk, s_county, s_state]
+                                             └─ ShuffleExchangeExec: Broadcast
+                                                └─ ProjectExec
+                                                   └─ FilterExec
+                                                      └─ WindowExec: [RANK() OVER (PARTITION BY s_state ORDER BY SUM(ss_net_profit) DESC NULLS LAST) AS __col_0_window], partition_limit=5
+                                                         └─ HashAggExec (Final): keys=[s_state], aggs=[SUM(ss_net_profit)]
+                                                            └─ ShuffleExchangeExec: Hash([s_state], 4)
+                                                               └─ HashAggExec (Partial): keys=[s_state], aggs=[SUM(ss_net_profit)]
+                                                                  └─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk], pruned_cols=(1+1), build=right
+                                                                     ├─ CteRefExec 1
+                                                                     └─ ShuffleExchangeExec: Broadcast
+                                                                        └─ MorselScanExec: store projection=[s_store_sk, s_state]
 ---- physical plan, workers=16
 WithCtesExec
 ├─ SharedCteExec 1:
@@ -12123,34 +12122,33 @@ WithCtesExec
 │        └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_month_seq BETWEEN 1200 AND 1211)]
 └─ Body:
    └─ ProjectExec
-      └─ TopNExec: fetch=100, [lochierarchy DESC NULLS LAST, __col_4_order ASC NULLS LAST, rank_within_parent ASC NULLS LAST]
+      └─ TopNExec: fetch=100, [lochierarchy DESC NULLS LAST, __col_2_order ASC NULLS LAST, rank_within_parent ASC NULLS LAST]
          └─ ShuffleExchangeExec: Single
-            └─ TopNExec: fetch=100, [lochierarchy DESC NULLS LAST, __col_4_order ASC NULLS LAST, rank_within_parent ASC NULLS LAST]
-               └─ ProjectExec
-                  └─ WindowExec: [RANK() OVER (PARTITION BY (CASE __col_3_grouping_set_id WHEN 0 THEN 0 WHEN 1 THEN 0 ELSE 1 END + CASE __col_3_grouping_set_id WHEN 0 THEN 0 ELSE 1 END), CASE WHEN (CASE __col_3_grouping_set_id WHEN 0 THEN 0 ELSE 1 END = 0) THEN s_state END ORDER BY SUM(ss_net_profit) DESC NULLS LAST) AS __col_5_window]
-                     └─ ShuffleExchangeExec: Hash([(CASE __col_3_grouping_set_id WHEN 0 THEN 0 WHEN 1 THEN 0 ELSE 1 END + CASE __col_3_grouping_set_id WHEN 0 THEN 0 ELSE 1 END), CASE WHEN (CASE __col_3_grouping_set_id WHEN 0 THEN 0 ELSE 1 END = 0) THEN s_state END], 16)
-                        └─ HashAggExec (Final): keys=[s_state, s_county, __col_3_grouping_set_id], aggs=[SUM(ss_net_profit)]
-                           └─ ShuffleExchangeExec: Hash([s_state, s_county, __col_3_grouping_set_id], 16)
-                              └─ HashAggExec (RollupPartial): keys=[s_state, s_county, __col_3_grouping_set_id], aggs=[SUM(ss_net_profit)]
-                                 └─ ExpandExec: 3 grouping sets
-                                    └─ HashAggExec (Partial): keys=[s_state, s_county], aggs=[SUM(ss_net_profit)]
-                                       └─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk], pruned_cols=(1+2), build=right
-                                          ├─ ProjectExec
-                                          │  └─ CteRefExec 1
-                                          └─ ShuffleExchangeExec: Broadcast
-                                             └─ HashJoinExec (LeftSemi): on=[s_state = __subquery_0], build=right
-                                                ├─ MorselScanExec: store projection=[s_store_sk, s_county, s_state]
-                                                └─ ShuffleExchangeExec: Broadcast
-                                                   └─ ProjectExec
-                                                      └─ FilterExec
-                                                         └─ WindowExec: [RANK() OVER (PARTITION BY s_state ORDER BY SUM(ss_net_profit) DESC NULLS LAST) AS __col_0_window], partition_limit=5
-                                                            └─ HashAggExec (Final): keys=[s_state], aggs=[SUM(ss_net_profit)]
-                                                               └─ ShuffleExchangeExec: Hash([s_state], 16)
-                                                                  └─ HashAggExec (Partial): keys=[s_state], aggs=[SUM(ss_net_profit)]
-                                                                     └─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk], pruned_cols=(1+1), build=right
-                                                                        ├─ CteRefExec 1
-                                                                        └─ ShuffleExchangeExec: Broadcast
-                                                                           └─ MorselScanExec: store projection=[s_store_sk, s_state]
+            └─ ProjectExec
+               └─ WindowExec: [RANK() OVER (PARTITION BY (CASE __col_1_grouping_set_id WHEN 0 THEN 0 WHEN 1 THEN 0 ELSE 1 END + CASE __col_1_grouping_set_id WHEN 0 THEN 0 ELSE 1 END), CASE WHEN (CASE __col_1_grouping_set_id WHEN 0 THEN 0 ELSE 1 END = 0) THEN s_state END ORDER BY SUM(ss_net_profit) DESC NULLS LAST) AS __col_3_window]
+                  └─ ShuffleExchangeExec: Hash([(CASE __col_1_grouping_set_id WHEN 0 THEN 0 WHEN 1 THEN 0 ELSE 1 END + CASE __col_1_grouping_set_id WHEN 0 THEN 0 ELSE 1 END), CASE WHEN (CASE __col_1_grouping_set_id WHEN 0 THEN 0 ELSE 1 END = 0) THEN s_state END], 16)
+                     └─ HashAggExec (Final): keys=[s_state, s_county, __col_1_grouping_set_id], aggs=[SUM(ss_net_profit)]
+                        └─ ShuffleExchangeExec: Hash([s_state, s_county, __col_1_grouping_set_id], 16)
+                           └─ HashAggExec (RollupPartial): keys=[s_state, s_county, __col_1_grouping_set_id], aggs=[SUM(ss_net_profit)]
+                              └─ ExpandExec: 3 grouping sets
+                                 └─ HashAggExec (Partial): keys=[s_state, s_county], aggs=[SUM(ss_net_profit)]
+                                    └─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk], pruned_cols=(1+2), build=right
+                                       ├─ ProjectExec
+                                       │  └─ CteRefExec 1
+                                       └─ ShuffleExchangeExec: Broadcast
+                                          └─ HashJoinExec (LeftSemi): on=[s_state = __subquery_0], build=right
+                                             ├─ MorselScanExec: store projection=[s_store_sk, s_county, s_state]
+                                             └─ ShuffleExchangeExec: Broadcast
+                                                └─ ProjectExec
+                                                   └─ FilterExec
+                                                      └─ WindowExec: [RANK() OVER (PARTITION BY s_state ORDER BY SUM(ss_net_profit) DESC NULLS LAST) AS __col_0_window], partition_limit=5
+                                                         └─ HashAggExec (Final): keys=[s_state], aggs=[SUM(ss_net_profit)]
+                                                            └─ ShuffleExchangeExec: Hash([s_state], 16)
+                                                               └─ HashAggExec (Partial): keys=[s_state], aggs=[SUM(ss_net_profit)]
+                                                                  └─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk], pruned_cols=(1+1), build=right
+                                                                     ├─ CteRefExec 1
+                                                                     └─ ShuffleExchangeExec: Broadcast
+                                                                        └─ MorselScanExec: store projection=[s_store_sk, s_state]
 
 == DS71
 SELECT i_brand_id brand_id,
@@ -13261,7 +13259,7 @@ LIMIT 100
 ---- physical plan, workers=1
 TopNExec: fetch=100, [channel ASC NULLS FIRST, id ASC NULLS FIRST, returns_ DESC NULLS LAST]
 └─ ProjectExec
-   └─ HashAggExec (Rollup): keys=[channel, id, __col_2_grouping_set_id], aggs=[SUM(sales), SUM(returns_), SUM(profit)]
+   └─ HashAggExec (Rollup): keys=[channel, id, __col_0_grouping_set_id], aggs=[SUM(sales), SUM(returns_), SUM(profit)]
       └─ ExpandExec: 3 grouping sets
          └─ HashAggExec (Partial): keys=[channel, id], aggs=[SUM(sales), SUM(returns_), SUM(profit)]
             └─ UnionExec
@@ -13319,9 +13317,9 @@ TopNExec: fetch=100, [channel ASC NULLS FIRST, id ASC NULLS FIRST, returns_ DESC
 TopNExec: fetch=100, [channel ASC NULLS FIRST, id ASC NULLS FIRST, returns_ DESC NULLS LAST]
 └─ ShuffleExchangeExec: Single
    └─ ProjectExec
-      └─ HashAggExec (Final): keys=[channel, id, __col_2_grouping_set_id], aggs=[SUM(sales), SUM(returns_), SUM(profit)]
-         └─ ShuffleExchangeExec: Hash([channel, id, __col_2_grouping_set_id], 4)
-            └─ HashAggExec (RollupPartial): keys=[channel, id, __col_2_grouping_set_id], aggs=[SUM(sales), SUM(returns_), SUM(profit)]
+      └─ HashAggExec (Final): keys=[channel, id, __col_0_grouping_set_id], aggs=[SUM(sales), SUM(returns_), SUM(profit)]
+         └─ ShuffleExchangeExec: Hash([channel, id, __col_0_grouping_set_id], 4)
+            └─ HashAggExec (RollupPartial): keys=[channel, id, __col_0_grouping_set_id], aggs=[SUM(sales), SUM(returns_), SUM(profit)]
                └─ ExpandExec: 3 grouping sets
                   └─ HashAggExec (Partial): keys=[channel, id], aggs=[SUM(sales), SUM(returns_), SUM(profit)]
                      └─ UnionExec
@@ -13399,9 +13397,9 @@ TopNExec: fetch=100, [channel ASC NULLS FIRST, id ASC NULLS FIRST, returns_ DESC
 TopNExec: fetch=100, [channel ASC NULLS FIRST, id ASC NULLS FIRST, returns_ DESC NULLS LAST]
 └─ ShuffleExchangeExec: Single
    └─ ProjectExec
-      └─ HashAggExec (Final): keys=[channel, id, __col_2_grouping_set_id], aggs=[SUM(sales), SUM(returns_), SUM(profit)]
-         └─ ShuffleExchangeExec: Hash([channel, id, __col_2_grouping_set_id], 16)
-            └─ HashAggExec (RollupPartial): keys=[channel, id, __col_2_grouping_set_id], aggs=[SUM(sales), SUM(returns_), SUM(profit)]
+      └─ HashAggExec (Final): keys=[channel, id, __col_0_grouping_set_id], aggs=[SUM(sales), SUM(returns_), SUM(profit)]
+         └─ ShuffleExchangeExec: Hash([channel, id, __col_0_grouping_set_id], 16)
+            └─ HashAggExec (RollupPartial): keys=[channel, id, __col_0_grouping_set_id], aggs=[SUM(sales), SUM(returns_), SUM(profit)]
                └─ ExpandExec: 3 grouping sets
                   └─ HashAggExec (Partial): keys=[channel, id], aggs=[SUM(sales), SUM(returns_), SUM(profit)]
                      └─ UnionExec
@@ -13851,7 +13849,7 @@ LIMIT 100
 ---- physical plan, workers=1
 TopNExec: fetch=100, [channel ASC NULLS FIRST, id ASC NULLS FIRST]
 └─ ProjectExec
-   └─ HashAggExec (Rollup): keys=[channel, id, __col_2_grouping_set_id], aggs=[SUM(sales), SUM(returns_), SUM(profit)]
+   └─ HashAggExec (Rollup): keys=[channel, id, __col_0_grouping_set_id], aggs=[SUM(sales), SUM(returns_), SUM(profit)]
       └─ ExpandExec: 3 grouping sets
          └─ HashAggExec (Partial): keys=[channel, id], aggs=[SUM(sales), SUM(returns_), SUM(profit)]
             └─ UnionExec
@@ -13899,9 +13897,9 @@ TopNExec: fetch=100, [channel ASC NULLS FIRST, id ASC NULLS FIRST]
 └─ ShuffleExchangeExec: Single
    └─ TopNExec: fetch=100, [channel ASC NULLS FIRST, id ASC NULLS FIRST]
       └─ ProjectExec
-         └─ HashAggExec (Final): keys=[channel, id, __col_2_grouping_set_id], aggs=[SUM(sales), SUM(returns_), SUM(profit)]
-            └─ ShuffleExchangeExec: Hash([channel, id, __col_2_grouping_set_id], 4)
-               └─ HashAggExec (RollupPartial): keys=[channel, id, __col_2_grouping_set_id], aggs=[SUM(sales), SUM(returns_), SUM(profit)]
+         └─ HashAggExec (Final): keys=[channel, id, __col_0_grouping_set_id], aggs=[SUM(sales), SUM(returns_), SUM(profit)]
+            └─ ShuffleExchangeExec: Hash([channel, id, __col_0_grouping_set_id], 4)
+               └─ HashAggExec (RollupPartial): keys=[channel, id, __col_0_grouping_set_id], aggs=[SUM(sales), SUM(returns_), SUM(profit)]
                   └─ ExpandExec: 3 grouping sets
                      └─ HashAggExec (Partial): keys=[channel, id], aggs=[SUM(sales), SUM(returns_), SUM(profit)]
                         └─ UnionExec
@@ -13977,9 +13975,9 @@ TopNExec: fetch=100, [channel ASC NULLS FIRST, id ASC NULLS FIRST]
 └─ ShuffleExchangeExec: Single
    └─ TopNExec: fetch=100, [channel ASC NULLS FIRST, id ASC NULLS FIRST]
       └─ ProjectExec
-         └─ HashAggExec (Final): keys=[channel, id, __col_2_grouping_set_id], aggs=[SUM(sales), SUM(returns_), SUM(profit)]
-            └─ ShuffleExchangeExec: Hash([channel, id, __col_2_grouping_set_id], 16)
-               └─ HashAggExec (RollupPartial): keys=[channel, id, __col_2_grouping_set_id], aggs=[SUM(sales), SUM(returns_), SUM(profit)]
+         └─ HashAggExec (Final): keys=[channel, id, __col_0_grouping_set_id], aggs=[SUM(sales), SUM(returns_), SUM(profit)]
+            └─ ShuffleExchangeExec: Hash([channel, id, __col_0_grouping_set_id], 16)
+               └─ HashAggExec (RollupPartial): keys=[channel, id, __col_0_grouping_set_id], aggs=[SUM(sales), SUM(returns_), SUM(profit)]
                   └─ ExpandExec: 3 grouping sets
                      └─ HashAggExec (Partial): keys=[channel, id], aggs=[SUM(sales), SUM(returns_), SUM(profit)]
                         └─ UnionExec
@@ -14745,10 +14743,10 @@ ORDER BY lochierarchy DESC NULLS FIRST,
 LIMIT 100
 ---- physical plan, workers=1
 ProjectExec
-└─ TopNExec: fetch=100, [lochierarchy DESC NULLS FIRST, __col_3_order ASC NULLS FIRST, rank_within_parent ASC NULLS FIRST]
+└─ TopNExec: fetch=100, [lochierarchy DESC NULLS FIRST, __col_1_order ASC NULLS FIRST, rank_within_parent ASC NULLS FIRST]
    └─ ProjectExec
-      └─ WindowExec: [RANK() OVER (PARTITION BY (CASE __col_2_grouping_set_id WHEN 0 THEN 0 WHEN 1 THEN 0 ELSE 1 END + CASE __col_2_grouping_set_id WHEN 0 THEN 0 ELSE 1 END), CASE WHEN (CASE __col_2_grouping_set_id WHEN 0 THEN 0 ELSE 1 END = 0) THEN i_category END ORDER BY SUM(ws_net_paid) DESC NULLS LAST) AS __col_4_window]
-         └─ HashAggExec (Rollup): keys=[i_category, i_class, __col_2_grouping_set_id], aggs=[SUM(ws_net_paid)]
+      └─ WindowExec: [RANK() OVER (PARTITION BY (CASE __col_0_grouping_set_id WHEN 0 THEN 0 WHEN 1 THEN 0 ELSE 1 END + CASE __col_0_grouping_set_id WHEN 0 THEN 0 ELSE 1 END), CASE WHEN (CASE __col_0_grouping_set_id WHEN 0 THEN 0 ELSE 1 END = 0) THEN i_category END ORDER BY SUM(ws_net_paid) DESC NULLS LAST) AS __col_2_window]
+         └─ HashAggExec (Rollup): keys=[i_category, i_class, __col_0_grouping_set_id], aggs=[SUM(ws_net_paid)]
             └─ ExpandExec: 3 grouping sets
                └─ ProjectExec
                   └─ HashJoinExec (Inner): on=[ws_item_sk = i_item_sk], pruned_cols=(1+2), build=right
@@ -14759,15 +14757,15 @@ ProjectExec
                      └─ MorselScanExec: item projection=[i_item_sk, i_class, i_category]
 ---- physical plan, workers=4
 ProjectExec
-└─ TopNExec: fetch=100, [lochierarchy DESC NULLS FIRST, __col_3_order ASC NULLS FIRST, rank_within_parent ASC NULLS FIRST]
+└─ TopNExec: fetch=100, [lochierarchy DESC NULLS FIRST, __col_1_order ASC NULLS FIRST, rank_within_parent ASC NULLS FIRST]
    └─ ShuffleExchangeExec: Single
-      └─ TopNExec: fetch=100, [lochierarchy DESC NULLS FIRST, __col_3_order ASC NULLS FIRST, rank_within_parent ASC NULLS FIRST]
+      └─ TopNExec: fetch=100, [lochierarchy DESC NULLS FIRST, __col_1_order ASC NULLS FIRST, rank_within_parent ASC NULLS FIRST]
          └─ ProjectExec
-            └─ WindowExec: [RANK() OVER (PARTITION BY (CASE __col_2_grouping_set_id WHEN 0 THEN 0 WHEN 1 THEN 0 ELSE 1 END + CASE __col_2_grouping_set_id WHEN 0 THEN 0 ELSE 1 END), CASE WHEN (CASE __col_2_grouping_set_id WHEN 0 THEN 0 ELSE 1 END = 0) THEN i_category END ORDER BY SUM(ws_net_paid) DESC NULLS LAST) AS __col_4_window]
-               └─ ShuffleExchangeExec: Hash([(CASE __col_2_grouping_set_id WHEN 0 THEN 0 WHEN 1 THEN 0 ELSE 1 END + CASE __col_2_grouping_set_id WHEN 0 THEN 0 ELSE 1 END), CASE WHEN (CASE __col_2_grouping_set_id WHEN 0 THEN 0 ELSE 1 END = 0) THEN i_category END], 4)
-                  └─ HashAggExec (Final): keys=[i_category, i_class, __col_2_grouping_set_id], aggs=[SUM(ws_net_paid)]
-                     └─ ShuffleExchangeExec: Hash([i_category, i_class, __col_2_grouping_set_id], 4)
-                        └─ HashAggExec (RollupPartial): keys=[i_category, i_class, __col_2_grouping_set_id], aggs=[SUM(ws_net_paid)]
+            └─ WindowExec: [RANK() OVER (PARTITION BY (CASE __col_0_grouping_set_id WHEN 0 THEN 0 WHEN 1 THEN 0 ELSE 1 END + CASE __col_0_grouping_set_id WHEN 0 THEN 0 ELSE 1 END), CASE WHEN (CASE __col_0_grouping_set_id WHEN 0 THEN 0 ELSE 1 END = 0) THEN i_category END ORDER BY SUM(ws_net_paid) DESC NULLS LAST) AS __col_2_window]
+               └─ ShuffleExchangeExec: Hash([(CASE __col_0_grouping_set_id WHEN 0 THEN 0 WHEN 1 THEN 0 ELSE 1 END + CASE __col_0_grouping_set_id WHEN 0 THEN 0 ELSE 1 END), CASE WHEN (CASE __col_0_grouping_set_id WHEN 0 THEN 0 ELSE 1 END = 0) THEN i_category END], 4)
+                  └─ HashAggExec (Final): keys=[i_category, i_class, __col_0_grouping_set_id], aggs=[SUM(ws_net_paid)]
+                     └─ ShuffleExchangeExec: Hash([i_category, i_class, __col_0_grouping_set_id], 4)
+                        └─ HashAggExec (RollupPartial): keys=[i_category, i_class, __col_0_grouping_set_id], aggs=[SUM(ws_net_paid)]
                            └─ ExpandExec: 3 grouping sets
                               └─ ProjectExec
                                  └─ HashJoinExec (Inner): on=[ws_item_sk = i_item_sk], pruned_cols=(1+2), build=right
@@ -14781,26 +14779,25 @@ ProjectExec
                                        └─ MorselScanExec: item projection=[i_item_sk, i_class, i_category]
 ---- physical plan, workers=16
 ProjectExec
-└─ TopNExec: fetch=100, [lochierarchy DESC NULLS FIRST, __col_3_order ASC NULLS FIRST, rank_within_parent ASC NULLS FIRST]
+└─ TopNExec: fetch=100, [lochierarchy DESC NULLS FIRST, __col_1_order ASC NULLS FIRST, rank_within_parent ASC NULLS FIRST]
    └─ ShuffleExchangeExec: Single
-      └─ TopNExec: fetch=100, [lochierarchy DESC NULLS FIRST, __col_3_order ASC NULLS FIRST, rank_within_parent ASC NULLS FIRST]
-         └─ ProjectExec
-            └─ WindowExec: [RANK() OVER (PARTITION BY (CASE __col_2_grouping_set_id WHEN 0 THEN 0 WHEN 1 THEN 0 ELSE 1 END + CASE __col_2_grouping_set_id WHEN 0 THEN 0 ELSE 1 END), CASE WHEN (CASE __col_2_grouping_set_id WHEN 0 THEN 0 ELSE 1 END = 0) THEN i_category END ORDER BY SUM(ws_net_paid) DESC NULLS LAST) AS __col_4_window]
-               └─ ShuffleExchangeExec: Hash([(CASE __col_2_grouping_set_id WHEN 0 THEN 0 WHEN 1 THEN 0 ELSE 1 END + CASE __col_2_grouping_set_id WHEN 0 THEN 0 ELSE 1 END), CASE WHEN (CASE __col_2_grouping_set_id WHEN 0 THEN 0 ELSE 1 END = 0) THEN i_category END], 16)
-                  └─ HashAggExec (Final): keys=[i_category, i_class, __col_2_grouping_set_id], aggs=[SUM(ws_net_paid)]
-                     └─ ShuffleExchangeExec: Hash([i_category, i_class, __col_2_grouping_set_id], 16)
-                        └─ HashAggExec (RollupPartial): keys=[i_category, i_class, __col_2_grouping_set_id], aggs=[SUM(ws_net_paid)]
-                           └─ ExpandExec: 3 grouping sets
-                              └─ ProjectExec
-                                 └─ HashJoinExec (Inner): on=[ws_item_sk = i_item_sk], pruned_cols=(1+2), build=right
-                                    ├─ ShuffleExchangeExec: Hash([ws_item_sk], 16)
-                                    │  └─ HashAggExec (Partial): keys=[ws_item_sk], aggs=[SUM(ws_net_paid)]
-                                    │     └─ HashJoinExec (Inner): on=[ws_sold_date_sk = d_date_sk], pruned_cols=(2+0), build=right
-                                    │        ├─ MorselScanExec: web_sales projection=[ws_sold_date_sk, ws_item_sk, ws_net_paid]
-                                    │        └─ ShuffleExchangeExec: Broadcast
-                                    │           └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_month_seq BETWEEN 1200 AND 1211)]
-                                    └─ ShuffleExchangeExec: Hash([i_item_sk], 16)
-                                       └─ MorselScanExec: item projection=[i_item_sk, i_class, i_category]
+      └─ ProjectExec
+         └─ WindowExec: [RANK() OVER (PARTITION BY (CASE __col_0_grouping_set_id WHEN 0 THEN 0 WHEN 1 THEN 0 ELSE 1 END + CASE __col_0_grouping_set_id WHEN 0 THEN 0 ELSE 1 END), CASE WHEN (CASE __col_0_grouping_set_id WHEN 0 THEN 0 ELSE 1 END = 0) THEN i_category END ORDER BY SUM(ws_net_paid) DESC NULLS LAST) AS __col_2_window]
+            └─ ShuffleExchangeExec: Hash([(CASE __col_0_grouping_set_id WHEN 0 THEN 0 WHEN 1 THEN 0 ELSE 1 END + CASE __col_0_grouping_set_id WHEN 0 THEN 0 ELSE 1 END), CASE WHEN (CASE __col_0_grouping_set_id WHEN 0 THEN 0 ELSE 1 END = 0) THEN i_category END], 16)
+               └─ HashAggExec (Final): keys=[i_category, i_class, __col_0_grouping_set_id], aggs=[SUM(ws_net_paid)]
+                  └─ ShuffleExchangeExec: Hash([i_category, i_class, __col_0_grouping_set_id], 16)
+                     └─ HashAggExec (RollupPartial): keys=[i_category, i_class, __col_0_grouping_set_id], aggs=[SUM(ws_net_paid)]
+                        └─ ExpandExec: 3 grouping sets
+                           └─ ProjectExec
+                              └─ HashJoinExec (Inner): on=[ws_item_sk = i_item_sk], pruned_cols=(1+2), build=right
+                                 ├─ ShuffleExchangeExec: Hash([ws_item_sk], 16)
+                                 │  └─ HashAggExec (Partial): keys=[ws_item_sk], aggs=[SUM(ws_net_paid)]
+                                 │     └─ HashJoinExec (Inner): on=[ws_sold_date_sk = d_date_sk], pruned_cols=(2+0), build=right
+                                 │        ├─ MorselScanExec: web_sales projection=[ws_sold_date_sk, ws_item_sk, ws_net_paid]
+                                 │        └─ ShuffleExchangeExec: Broadcast
+                                 │           └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_month_seq BETWEEN 1200 AND 1211)]
+                                 └─ ShuffleExchangeExec: Hash([i_item_sk], 16)
+                                    └─ MorselScanExec: item projection=[i_item_sk, i_class, i_category]
 
 == DS87
 SELECT count(*)

@@ -313,9 +313,15 @@ impl Rewrite {
                 default_groups,
                 input,
                 group_exprs,
+                grouping_sets,
                 aggr_exprs,
                 schema,
             } => {
+                if !grouping_sets.is_empty() {
+                    return Err(IrError::invalid_sql(
+                        "Unsupported correlated aggregation with grouping sets",
+                    ));
+                }
                 if aggr_exprs.is_empty() && default_groups.is_empty() && !group_exprs.is_empty() {
                     let visible = input.schema();
                     let is_identity = group_exprs.len() == visible.len()
@@ -694,6 +700,7 @@ impl Rewrite {
             default_groups: std::mem::take(default_groups),
             input: Box::new(child.plan),
             group_exprs,
+            grouping_sets: Vec::new(),
             aggr_exprs,
             schema: Schema::new(fields),
         };

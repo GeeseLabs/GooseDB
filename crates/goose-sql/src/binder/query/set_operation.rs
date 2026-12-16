@@ -282,6 +282,7 @@ fn combine_set_operation(
             default_groups: Vec::new(),
             input: Box::new(join),
             group_exprs: l_schema.fields.iter().map(col_ref).collect(),
+            grouping_sets: Vec::new(),
             aggr_exprs: Vec::new(),
             schema: out_schema,
         };

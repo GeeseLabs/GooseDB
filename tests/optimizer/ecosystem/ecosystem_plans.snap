@@ -231,7 +231,7 @@ SortExec: [bucket ASC NULLS LAST]
 SortExec: [region ASC NULLS LAST, country ASC NULLS LAST, n ASC NULLS LAST]
 └─ ProjectExec
    └─ FilterExec
-      └─ HashAggExec (Rollup): keys=[region, country, city, __col_3_grouping_set_id], aggs=[COUNT(*)]
+      └─ HashAggExec (Rollup): keys=[region, country, city, __col_0_grouping_set_id], aggs=[COUNT(*)]
          └─ ExpandExec: 4 grouping sets
             └─ HashAggExec (Partial): keys=[region, country, city], aggs=[COUNT(*)]
                └─ MorselScanExec: places projection=[region, country, city]
@@ -241,9 +241,9 @@ SortExec: [region ASC NULLS LAST, country ASC NULLS LAST, n ASC NULLS LAST]
 └─ ShuffleExchangeExec: Single
    └─ ProjectExec
       └─ FilterExec
-         └─ HashAggExec (Final): keys=[region, country, city, __col_3_grouping_set_id], aggs=[COUNT(*)]
-            └─ ShuffleExchangeExec: Hash([region, country, city, __col_3_grouping_set_id], 4)
-               └─ HashAggExec (RollupPartial): keys=[region, country, city, __col_3_grouping_set_id], aggs=[COUNT(*)]
+         └─ HashAggExec (Final): keys=[region, country, city, __col_0_grouping_set_id], aggs=[COUNT(*)]
+            └─ ShuffleExchangeExec: Hash([region, country, city, __col_0_grouping_set_id], 4)
+               └─ HashAggExec (RollupPartial): keys=[region, country, city, __col_0_grouping_set_id], aggs=[COUNT(*)]
                   └─ ExpandExec: 4 grouping sets
                      └─ HashAggExec (Partial): keys=[region, country, city], aggs=[COUNT(*)]
                         └─ MorselScanExec: places projection=[region, country, city]
@@ -252,7 +252,7 @@ SortExec: [region ASC NULLS LAST, country ASC NULLS LAST, n ASC NULLS LAST]
 SortExec: [channel ASC NULLS LAST, n ASC NULLS LAST]
 └─ ProjectExec
    └─ FilterExec
-      └─ HashAggExec (Final): keys=[region, channel, __col_2_grouping_set_id], aggs=[COUNT(*)]
+      └─ HashAggExec (Final): keys=[region, channel, __col_0_grouping_set_id], aggs=[COUNT(*)]
          └─ ExpandExec: 4 grouping sets
             └─ HashAggExec (Partial): keys=[region, channel], aggs=[COUNT(*)]
                └─ HashJoinExec (Cross): on=[], build=right
@@ -264,8 +264,8 @@ SortExec: [channel ASC NULLS LAST, n ASC NULLS LAST]
 └─ ShuffleExchangeExec: Single
    └─ ProjectExec
       └─ FilterExec
-         └─ HashAggExec (Final): keys=[region, channel, __col_2_grouping_set_id], aggs=[COUNT(*)]
-            └─ ShuffleExchangeExec: Hash([region, channel, __col_2_grouping_set_id], 4)
+         └─ HashAggExec (Final): keys=[region, channel, __col_0_grouping_set_id], aggs=[COUNT(*)]
+            └─ ShuffleExchangeExec: Hash([region, channel, __col_0_grouping_set_id], 4)
                └─ ExpandExec: 4 grouping sets
                   └─ HashAggExec (Partial): keys=[region, channel], aggs=[COUNT(*)]
                      └─ HashJoinExec (Cross): on=[], build=right
@@ -276,23 +276,25 @@ SortExec: [channel ASC NULLS LAST, n ASC NULLS LAST]
 === grouping_sets w=1 ===
 SortExec: [country ASC NULLS LAST, n ASC NULLS LAST]
 └─ ProjectExec
-   └─ HashAggExec (Single): keys=[__col_0_group_key AS region, __col_1_group_key AS country, __col_2_group_key AS city, __col_3_grouping_set_id], aggs=[COUNT(*)]
-      └─ FilterExec
+   └─ FilterExec
+      └─ HashAggExec (Rollup): keys=[region, country, city, __col_0_grouping_set_id], aggs=[COUNT(*)]
          └─ ExpandExec: 3 grouping sets
-            └─ FilterExec
-               └─ MorselScanExec: places projection=[region, country, city], filters=[(region = 'apac')]
+            └─ HashAggExec (Partial): keys=[region, country, city], aggs=[COUNT(*)]
+               └─ FilterExec
+                  └─ MorselScanExec: places projection=[region, country, city], filters=[(region = 'apac')]
 
 === grouping_sets w=4 ===
 SortExec: [country ASC NULLS LAST, n ASC NULLS LAST]
 └─ ShuffleExchangeExec: Single
    └─ ProjectExec
-      └─ HashAggExec (Final): keys=[region, country, city, __col_3_grouping_set_id], aggs=[COUNT(*)]
-         └─ ShuffleExchangeExec: Hash([region, country, city, __col_3_grouping_set_id], 4)
-            └─ HashAggExec (Partial): keys=[__col_0_group_key AS region, __col_1_group_key AS country, __col_2_group_key AS city, __col_3_grouping_set_id], aggs=[COUNT(*)]
-               └─ FilterExec
+      └─ FilterExec
+         └─ HashAggExec (Final): keys=[region, country, city, __col_0_grouping_set_id], aggs=[COUNT(*)]
+            └─ ShuffleExchangeExec: Hash([region, country, city, __col_0_grouping_set_id], 4)
+               └─ HashAggExec (RollupPartial): keys=[region, country, city, __col_0_grouping_set_id], aggs=[COUNT(*)]
                   └─ ExpandExec: 3 grouping sets
-                     └─ FilterExec
-                        └─ MorselScanExec: places projection=[region, country, city], filters=[(region = 'apac')]
+                     └─ HashAggExec (Partial): keys=[region, country, city], aggs=[COUNT(*)]
+                        └─ FilterExec
+                           └─ MorselScanExec: places projection=[region, country, city], filters=[(region = 'apac')]
 
 === union_page w=1 ===
 LimitExec: skip=50, fetch=25
@@ -611,16 +613,21 @@ SortExec: [entity_id ASC NULLS LAST]
 
 === unpivot w=1 ===
 SortExec: [id ASC NULLS LAST, field ASC NULLS LAST]
-└─ ExpandExec: 2 grouping sets
-   └─ FilterExec
-      └─ MorselScanExec: changes projection=[*], filters=[(id <= 5)]
+└─ ProjectExec
+   └─ HashJoinExec (Cross): on=[], build=right
+      ├─ FilterExec
+      │  └─ MorselScanExec: changes projection=[*], filters=[(id <= 5)]
+      └─ ValuesExec: 2 rows
 
 === unpivot w=4 ===
 SortExec: [id ASC NULLS LAST, field ASC NULLS LAST]
 └─ ShuffleExchangeExec: Single
-   └─ ExpandExec: 2 grouping sets
-      └─ FilterExec
-         └─ MorselScanExec: changes projection=[*], filters=[(id <= 5)]
+   └─ ProjectExec
+      └─ HashJoinExec (Cross): on=[], build=right
+         ├─ FilterExec
+         │  └─ MorselScanExec: changes projection=[*], filters=[(id <= 5)]
+         └─ ShuffleExchangeExec: Broadcast
+            └─ ValuesExec: 2 rows
 
 === filtered_totals w=1 ===
 SortExec: [entity_id ASC NULLS LAST]

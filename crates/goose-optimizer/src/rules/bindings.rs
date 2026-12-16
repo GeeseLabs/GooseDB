@@ -350,7 +350,6 @@ pub(super) fn canonical(p: &LogicalPlan) -> Option<LogicalPlan> {
         Filter { input, .. }
         | Project { input, .. }
         | Aggregate { input, .. }
-        | Expand { input, .. }
         | Window { input, .. } => input.schema(),
         Join { left, right, .. } => left.schema().merge(&right.schema()),
         Union { .. } => Schema::empty(),
@@ -394,7 +393,6 @@ pub(super) fn canonical(p: &LogicalPlan) -> Option<LogicalPlan> {
     let schema = match &mut key {
         Project { schema, .. }
         | Aggregate { schema, .. }
-        | Expand { schema, .. }
         | Window { schema, .. }
         | Join { schema, .. }
         | Union { schema, .. } => schema,

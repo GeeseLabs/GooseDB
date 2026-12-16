@@ -419,36 +419,34 @@ pub(super) fn build_aggregate_plan(
         .transpose()?;
 
     let aggr_exprs: Vec<Expr> = extracted_aggs.iter().map(|(_, e)| e.clone()).collect();
-    // Extended grouping drops input columns that no aggregate reads, so correlated
-    // references are checked against the relation before expansion.
-    let pre_expand_schema = plan.schema();
-    let (expanded, group_exprs, default_groups) = grouping.expand(plan, &aggr_exprs)?;
-    plan = expanded;
     let input_schema = plan.schema();
-    let mut group_fields = Vec::with_capacity(group_exprs.len());
+    let (grouping_sets, default_groups, set_id_field) = grouping.plan_sets(&input_schema)?;
+    let group_exprs = grouping.exprs.clone();
+    let mut group_fields =
+        Vec::with_capacity(group_exprs.len() + usize::from(set_id_field.is_some()));
     let mut seen_group_ids = HashSet::new();
     for (idx, g) in group_exprs.iter().enumerate() {
         let mut f = g.to_field(&input_schema).map_err(SqlError::from)?;
+        if !grouping_sets.is_empty() && grouping_sets.iter().any(|s| !s.keys.contains(&idx)) {
+            f.nullable = true;
+        }
         // Preserve the source ColumnId for bare grouped columns (including under
         // ROLLUP/CUBE/GROUPING SETS) so correlated OuterColumn references in SELECT/HAVING
         // resolve to the grouped output by ColumnId.
-        let orig_col_id = grouping.exprs.get(idx).and_then(|e| match e {
-            Expr::Column { id, .. } if id.is_bound() => Some(*id),
-            _ => None,
-        });
-        let chosen = match orig_col_id {
-            Some(id) if seen_group_ids.insert(id) => id,
-            _ => match g {
-                Expr::Column { id, .. } if id.is_bound() && seen_group_ids.insert(*id) => *id,
-                _ => {
-                    let fresh = next_column_id();
-                    seen_group_ids.insert(fresh);
-                    fresh
-                }
-            },
+        let chosen = match g {
+            Expr::Column { id, .. } if id.is_bound() && seen_group_ids.insert(*id) => *id,
+            _ => {
+                let fresh = next_column_id();
+                seen_group_ids.insert(fresh);
+                fresh
+            }
         };
         f.id = Some(chosen);
         group_fields.push(f);
+    }
+    if let Some(sf) = set_id_field {
+        seen_group_ids.insert(sf.column_id());
+        group_fields.push(sf);
     }
     let group_ids: Vec<ColumnId> = group_fields.iter().map(Field::column_id).collect();
     let mut agg_fields = Vec::with_capacity(group_fields.len() + extracted_aggs.len());
@@ -461,7 +459,7 @@ pub(super) fn build_aggregate_plan(
     let agg_schema = Schema::new(agg_fields);
     let resolve = |expr, clause| -> exn::Result<Expr, SqlError> {
         let resolved = grouping.resolve(expr, &group_ids)?;
-        require_grouped(&resolved, &pre_expand_schema, &agg_schema, clause)?;
+        require_grouped(&resolved, &input_schema, &agg_schema, clause)?;
         Ok(resolved)
     };
     let having = rewritten_having.map(|h| resolve(h, "HAVING")).transpose()?;
@@ -484,6 +482,7 @@ pub(super) fn build_aggregate_plan(
         default_groups,
         input: Box::new(plan),
         group_exprs,
+        grouping_sets,
         aggr_exprs,
         schema: agg_schema,
     };

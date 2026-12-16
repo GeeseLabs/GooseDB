@@ -1,0 +1,25 @@
+---
+source: crates/goose-optimizer/tests/transform_trace.rs
+expression: result.render_trace(&options)
+---
+== Initial Logical Plan == [verify: ok]
+Filter: (a = 5)
+│ facts: fallible, const={a=5}, not_null=[a]
+└─ Aggregate: groupBy=[[a, b]], groupingSets=[(0: [0, 1]), (1: [0]), (2: [])], aggr=[[COUNT(*) AS cnt]]
+   │ facts: fallible
+   └─ TableScan: t projection=[*]
+
+== Optimization Passes ==
+[main iter 0] PredicatePushdown (APPLIED) [verify: ok]
+Aggregate: groupBy=[[a, b]], groupingSets=[(0: [0, 1]), (1: [0])], aggr=[[COUNT(*) AS cnt]]
+│ facts: fallible
+└─ Filter: (a = 5)
+   │ facts: const={a=5}, not_null=[a]
+   └─ TableScan: t projection=[*], filters=[(a = 5)]
+
+== Final Logical Plan == [verify: ok]
+Aggregate: groupBy=[[a, b]], groupingSets=[(0: [0, 1]), (1: [0])], aggr=[[COUNT(*) AS cnt]]
+│ facts: fallible
+└─ Filter: (a = 5)
+   │ facts: const={a=5}, not_null=[a]
+   └─ TableScan: t projection=[*], filters=[(a = 5)]

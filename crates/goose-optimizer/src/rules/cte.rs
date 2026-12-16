@@ -778,7 +778,6 @@ impl OptimizerRule for SharedCteFilters {
                 LogicalPlan::Sort { input, .. }
                 | LogicalPlan::Limit { input, .. }
                 | LogicalPlan::Aggregate { input, .. }
-                | LogicalPlan::Expand { input, .. }
                 | LogicalPlan::Unnest { input, .. } => {
                     collect(
                         input,
@@ -893,85 +892,63 @@ impl OptimizerRule for SharedCteFilters {
                     LogicalPlan::Aggregate {
                         input,
                         group_exprs,
+                        grouping_sets,
                         default_groups,
                         schema,
                         ..
                     } if !group_exprs.is_empty() => {
                         let conjuncts = split_conjunction(current.clone());
-                        let defaults_cleared = default_groups.is_empty() || {
+                        let key_count =
+                            goose_ir::plan::agg_key_count(group_exprs.len(), grouping_sets);
+                        let (defaults_cleared, live_sets): (bool, Vec<&goose_ir::GroupingSet>) = {
                             let rejects =
                                 super::predicate_pushdown::rejected_constants(&conjuncts, schema);
-                            default_groups.iter().all(|row| {
-                                row.iter()
-                                    .take(group_exprs.len())
-                                    .enumerate()
-                                    .any(|(i, v)| rejects(i, v))
-                            })
+                            let cleared = default_groups.is_empty()
+                                || default_groups.iter().all(|row| {
+                                    row.iter()
+                                        .take(key_count)
+                                        .enumerate()
+                                        .any(|(i, v)| rejects(i, v))
+                                });
+                            let sets = if !cleared || grouping_sets.is_empty() {
+                                Vec::new()
+                            } else {
+                                let surviving: Vec<_> = grouping_sets
+                                    .iter()
+                                    .filter(|set| {
+                                        !rejects(
+                                            group_exprs.len(),
+                                            &goose_ir::ScalarValue::Int64(set.id),
+                                        ) && !(0..group_exprs.len()).any(|i| {
+                                            !set.keys.contains(&i)
+                                                && rejects(
+                                                    i,
+                                                    &goose_ir::ScalarValue::Null(
+                                                        schema.field(i).data_type.clone(),
+                                                    ),
+                                                )
+                                        })
+                                    })
+                                    .collect();
+                                if surviving.is_empty() {
+                                    grouping_sets.iter().collect()
+                                } else {
+                                    surviving
+                                }
+                            };
+                            (cleared, sets)
                         };
                         if !defaults_cleared {
                             return max_nodes;
                         }
-                        let replacement = |c: &Expr| group_exprs.get(slot(c, schema)?).map(unalias);
-                        let mut pushed = Vec::new();
-                        let mut kept = 0usize;
-                        for conj in conjuncts {
-                            let mut budget =
-                                super::predicate_pushdown::MAX_SUBSTITUTED_PREDICATE_NODES;
-                            if let Some(mapped) = super::predicate_pushdown::substitute_columns(
-                                &conj,
-                                replacement,
-                                &mut budget,
-                                bytes,
-                            ) {
-                                pushed.push(mapped);
-                            } else if *bytes == 0 {
-                                return MAX_CTE_PREDICATE_NODES + 1;
-                            } else {
-                                kept = add_parts(kept, expr_node_count(&conj));
-                            }
-                        }
-                        let Some(next) = combine_conjunction(pushed) else {
-                            return max_nodes;
-                        };
-                        kept_above = add_parts(kept_above, kept);
-                        max_nodes = max_nodes.max(add_parts(kept_above, expr_node_count(&next)));
-                        if max_nodes > MAX_CTE_PREDICATE_NODES {
-                            return max_nodes;
-                        }
-                        current = next;
-                        plan = input;
-                    }
-                    LogicalPlan::Expand {
-                        input,
-                        projections,
-                        schema,
-                    } => {
-                        let source = input.schema_ref();
-                        let conjuncts = split_conjunction(current.clone());
-                        let live: Vec<&[Expr]> = {
-                            let rejects =
-                                super::predicate_pushdown::rejected_constants(&conjuncts, schema);
-                            projections
-                                .iter()
-                                .filter(|row| {
-                                    !row.iter().enumerate().any(|(i, e)| {
-                                        matches!(unalias(e), Expr::Literal(v) if rejects(i, v))
-                                    })
-                                })
-                                .map(Vec::as_slice)
-                                .collect()
-                        };
                         let replacement = |c: &Expr| {
                             let i = slot(c, schema)?;
-                            if live.is_empty() {
-                                super::predicate_pushdown::expand_invariant_slot(
-                                    projections,
-                                    i,
-                                    &source,
-                                )
-                            } else {
-                                super::predicate_pushdown::expand_invariant_slot(&live, i, &source)
+                            if !grouping_sets.is_empty()
+                                && !live_sets.iter().all(|s| s.keys.contains(&i))
+                            {
+                                return None;
                             }
+                            group_exprs.get(i).map(unalias)
                         };
                         let mut pushed = Vec::new();
                         let mut kept = 0usize;
@@ -1199,13 +1176,71 @@ impl OptimizerRule for SharedCteFilters {
                 }
                 nodes < MAX_CTE_PREDICATE_NODES
             };
+            fn has_prunable_aggregate(plan: &LogicalPlan) -> bool {
+                match plan {
+                    LogicalPlan::Aggregate {
+                        grouping_sets,
+                        default_groups,
+                        input,
+                        ..
+                    } => {
+                        !grouping_sets.is_empty()
+                            || !default_groups.is_empty()
+                            || has_prunable_aggregate(input)
+                    }
+                    LogicalPlan::Filter { input, .. }
+                    | LogicalPlan::Project { input, .. }
+                    | LogicalPlan::Sort { input, .. }
+                    | LogicalPlan::Window { input, .. }
+                    | LogicalPlan::Unnest { input, .. }
+                    | LogicalPlan::WithCtes { body: input, .. } => has_prunable_aggregate(input),
+                    LogicalPlan::Union { inputs, .. } => inputs.iter().any(has_prunable_aggregate),
+                    LogicalPlan::Join { left, right, .. } => {
+                        has_prunable_aggregate(left) || has_prunable_aggregate(right)
+                    }
+                    _ => false,
+                }
+            }
+            let finalize_conditions = |mut conditions: Vec<Expr>| -> Option<Expr> {
+                // Conjunctions can interact across a prunable Aggregate (for example `gid = 0`
+                // pruning a grouping set and unlocking pushdown of a sibling OR through computed
+                // projections). Verify the joint post-pushdown node budget once on the combined
+                // conjunction when a prunable Aggregate is present.
+                if conditions.len() > 1
+                    && has_prunable_aggregate(plan)
+                    && let Some(combined) = combine_conjunction(conditions.clone())
+                {
+                    let sep = usize::from(existing != 0);
+                    let mut total_bytes = MAX_PROJECTED_PREDICATE_BYTES;
+                    if existing + sep + projected_node_count(plan, &combined, &mut total_bytes)
+                        > MAX_CTE_PREDICATE_NODES
+                    {
+                        let mut kept = Vec::with_capacity(conditions.len());
+                        for cond in conditions {
+                            let mut trial = kept.clone();
+                            trial.push(cond.clone());
+                            let mut trial_bytes = MAX_PROJECTED_PREDICATE_BYTES;
+                            if let Some(expr) = combine_conjunction(trial)
+                                && existing
+                                    + sep
+                                    + projected_node_count(plan, &expr, &mut trial_bytes)
+                                    <= MAX_CTE_PREDICATE_NODES
+                            {
+                                kept.push(cond);
+                            }
+                        }
+                        conditions = kept;
+                    }
+                }
+                combine_conjunction(conditions)
+            };
             if unique.len() == 1 {
                 for term in split_conjunction(unique.pop().unwrap()) {
                     if !add(term, scope) {
                         break;
                     }
                 }
-                return combine_conjunction(conditions);
+                return finalize_conditions(conditions);
             }
             let common = if producer_infallible {
                 const MAX_CTE_DOMAIN_RANGES: usize = 8;
@@ -1398,7 +1433,7 @@ impl OptimizerRule for SharedCteFilters {
                     }
                 }
             }
-            combine_conjunction(conditions)
+            finalize_conditions(conditions)
         }
 
         struct PushSharedOut {
@@ -1584,7 +1619,6 @@ impl OptimizerRule for SharedCteFilters {
                 LogicalPlan::Sort { .. }
                 | LogicalPlan::Limit { .. }
                 | LogicalPlan::Aggregate { .. }
-                | LogicalPlan::Expand { .. }
                 | LogicalPlan::Unnest { .. }
                 | LogicalPlan::Union { .. } => (
                     vec![],
@@ -2569,6 +2603,7 @@ mod tests {
         let agg_cte = LogicalPlan::Aggregate {
             input: Box::new(agg_proj),
             group_exprs: (0..30).map(|i| col(format!("x{i}"))).collect(),
+            grouping_sets: vec![],
             aggr_exprs: vec![],
             default_groups: vec![],
             schema: agg_schema.clone(),
@@ -2600,7 +2635,7 @@ mod tests {
                 <= MAX_CTE_PREDICATE_NODES
         );
 
-        // Invariant Expand between grouped Aggregate and COALESCE Project must not bypass the
+        // Invariant grouping-set Aggregate over COALESCE Project must not bypass the
         // post-substitution CTE budget.
         let exp_proj = project(
             crate::test_utils::scan("comp_exp", &comp_refs),
@@ -2612,15 +2647,27 @@ mod tests {
                 })
                 .collect(),
         );
-        let exp_schema = exp_proj.schema();
-        let exp_row: Vec<Expr> = (0..30).map(|i| col(format!("x{i}"))).collect();
+        let mut exp_fields = exp_proj.schema().fields;
+        exp_fields.push(goose_ir::Field::new(
+            "gid",
+            goose_ir::DataType::Int64,
+            false,
+        ));
+        let exp_schema = goose_ir::Schema::new(exp_fields);
+        let all_keys: Vec<usize> = (0..30).collect();
         let exp_cte = LogicalPlan::Aggregate {
-            input: Box::new(LogicalPlan::Expand {
-                input: Box::new(exp_proj),
-                projections: vec![exp_row.clone(), exp_row],
-                schema: exp_schema.clone(),
-            }),
+            input: Box::new(exp_proj),
             group_exprs: (0..30).map(|i| col(format!("x{i}"))).collect(),
+            grouping_sets: vec![
+                goose_ir::GroupingSet {
+                    id: 0,
+                    keys: all_keys.clone(),
+                },
+                goose_ir::GroupingSet {
+                    id: 1,
+                    keys: all_keys,
+                },
+            ],
             aggr_exprs: vec![],
             default_groups: vec![],
             schema: exp_schema.clone(),
@@ -2786,8 +2833,8 @@ mod tests {
                 <= MAX_CTE_PREDICATE_NODES
         );
 
-        // Prunable Expand `[(0, x0..x29), (1, NULL..NULL)]` over COALESCE Project enforces the
-        // 128-node cap even after `gid = 0` prunes the second alternative.
+        // Prunable grouping sets `[0: [0..30], 1: []]` over COALESCE Project enforces the
+        // 128-node cap even after `gid = 0` prunes the second grouping set.
         let prune_proj = project(
             crate::test_utils::scan("comp_prune", &comp_refs),
             comp_cols
@@ -2798,35 +2845,39 @@ mod tests {
                 })
                 .collect(),
         );
-        let mut prune_fields = vec![goose_ir::Field::new(
+        let mut prune_fields: Vec<_> = prune_proj
+            .schema()
+            .fields
+            .iter()
+            .map(|f| goose_ir::Field::new(f.name.clone(), f.data_type.clone(), true))
+            .collect();
+        prune_fields.push(goose_ir::Field::new(
             "gid",
             goose_ir::DataType::Int64,
             false,
-        )];
-        prune_fields.extend(
-            prune_proj
-                .schema()
-                .fields
-                .iter()
-                .map(|f| goose_ir::Field::new(f.name.clone(), f.data_type.clone(), true)),
-        );
+        ));
         let prune_schema = goose_ir::Schema::new(prune_fields);
-        let mut alt0 = vec![lit(0i64)];
-        alt0.extend((0..30).map(|i| col(format!("x{i}"))));
-        let mut alt1 = vec![lit(1i64)];
-        alt1.extend((0..30).map(|_| lit(goose_ir::ScalarValue::Null(goose_ir::DataType::Int64))));
-        let prune_projections = vec![alt0, alt1];
+        let prune_group_exprs: Vec<Expr> = (0..30).map(|i| col(format!("x{i}"))).collect();
+        let prune_sets = vec![
+            goose_ir::GroupingSet {
+                id: 0,
+                keys: (0..30).collect(),
+            },
+            goose_ir::GroupingSet {
+                id: 1,
+                keys: vec![],
+            },
+        ];
         assert!(
-            goose_ir::plan::validate_expand_schema(
-                &prune_proj.schema(),
-                &prune_projections,
-                &prune_schema
-            )
-            .is_ok()
+            goose_ir::plan::validate_grouping_sets(&prune_sets, &prune_group_exprs, &prune_schema)
+                .is_ok()
         );
-        let prune_cte = LogicalPlan::Expand {
+        let prune_cte = LogicalPlan::Aggregate {
             input: Box::new(prune_proj.clone()),
-            projections: prune_projections.clone(),
+            group_exprs: prune_group_exprs.clone(),
+            grouping_sets: prune_sets.clone(),
+            aggr_exprs: vec![],
+            default_groups: vec![],
             schema: prune_schema.clone(),
         };
         let prune_or = (0..30)
@@ -2854,20 +2905,26 @@ mod tests {
         else {
             panic!("expected WithCtes")
         };
+        let prune_nodes =
+            super::super::predicate_pushdown::existing_filter_nodes(&prune_ctes[0].plan);
         assert!(
-            super::super::predicate_pushdown::existing_filter_nodes(&prune_ctes[0].plan)
-                <= MAX_CTE_PREDICATE_NODES
+            prune_nodes <= MAX_CTE_PREDICATE_NODES,
+            "prune_nodes={prune_nodes} > {MAX_CTE_PREDICATE_NODES}, plan:\n{}",
+            prune_ctes[0].plan.display_tree()
         );
 
         // Positive check: small predicate (`gid = 0 AND x0 = 1`) genuinely prunes the
-        // dead Expand alternative (2 -> 1) and pushes the surviving filter into Expand's child.
+        // dead grouping set (2 -> 1) and pushes the surviving filter into Aggregate's child.
         let small_prune_plan = goose_ir::test_support::bind_test_plan(LogicalPlan::WithCtes {
             ctes: vec![CteDef {
                 id: 1,
                 materialized: true,
-                plan: LogicalPlan::Expand {
+                plan: LogicalPlan::Aggregate {
                     input: Box::new(prune_proj),
-                    projections: prune_projections,
+                    group_exprs: prune_group_exprs,
+                    grouping_sets: prune_sets,
+                    aggr_exprs: vec![],
+                    default_groups: vec![],
                     schema: prune_schema.clone(),
                 },
             }],
@@ -2888,12 +2945,12 @@ mod tests {
         };
         let small_str = format!("{}", small_ctes[0].plan);
         assert!(
-            small_str.contains("Expand: 1 grouping sets"),
-            "pruning should drop dead Expand alternative (2 -> 1): {small_str}"
+            !small_str.contains("(1: [])") && small_str.contains("groupingSets=[(0: ["),
+            "pruning should drop dead grouping set (2 -> 1): {small_str}"
         );
         assert!(
             small_str.contains("filters=[(COALESCE(c0, 0) = 1)]"),
-            "surviving predicate should push below Expand into scan: {small_str}"
+            "surviving predicate should push below grouping-set Aggregate into scan: {small_str}"
         );
 
         // Nested WithCtes inside a materialized CTE enforces the 128-node budget through body.

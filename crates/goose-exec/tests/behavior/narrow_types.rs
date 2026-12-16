@@ -134,6 +134,7 @@ fn aggregate(
     let (aggr_exprs, aggr_fields): (Vec<_>, Vec<_>) = aggregates.into_iter().unzip();
     fields.extend(aggr_fields);
     LogicalPlan::Aggregate {
+        grouping_sets: vec![],
         default_groups: vec![],
         input,
         group_exprs,

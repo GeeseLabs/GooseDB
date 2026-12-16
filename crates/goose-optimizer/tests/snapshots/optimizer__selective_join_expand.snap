@@ -1,8 +1,8 @@
 ---
-source: crates/goose-optimizer/src/tests.rs
+source: crates/goose-optimizer/tests/optimizer.rs
 expression: tree
 ---
-Expand: 1 grouping sets, [h_k: Int64]
+Aggregate: groupBy=[[h_k]], groupingSets=[(0: [0])], aggr=[[]]
 └─ Project: [h_k]
    └─ Join (Inner): on=[m_t = t_k]
       ├─ Project: [m_t, h_k]

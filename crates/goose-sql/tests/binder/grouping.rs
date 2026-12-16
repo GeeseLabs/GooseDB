@@ -23,34 +23,27 @@ use super::support::bind;
 use super::support::bind_error;
 use super::support::find_plan;
 
-/// For each expanded grouping set, which of the first `keys` grouping expressions it keeps.
+/// For each grouping set, which of the first `keys` grouping expressions it keeps.
 /// Also returns the default rows the aggregate emits for empty grouping sets.
 fn grouping_sets(sql: &str, keys: usize) -> (Vec<Vec<bool>>, Vec<Vec<ScalarValue>>) {
     let plan = bind(sql);
-    let Some(LogicalPlan::Expand { projections, .. }) =
-        find_plan(&plan, &|p| matches!(p, LogicalPlan::Expand { .. }))
+    let Some(LogicalPlan::Aggregate {
+        group_exprs,
+        grouping_sets,
+        default_groups,
+        ..
+    }) = find_plan(&plan, &|p| matches!(p, LogicalPlan::Aggregate { .. }))
     else {
-        panic!("{sql}: no Expand in {plan:?}");
+        panic!("{sql}: no Aggregate in {plan:?}");
     };
-    let Some(LogicalPlan::Aggregate { default_groups, .. }) =
-        find_plan(&plan, &|p| matches!(p, LogicalPlan::Aggregate { .. }))
-    else {
-        panic!("{sql}: no Aggregate");
-    };
-    let sets = projections
+    assert_eq!(group_exprs.len(), keys, "{sql}");
+    assert!(!grouping_sets.is_empty(), "{sql}: no grouping sets");
+    let sets = grouping_sets
         .iter()
         .enumerate()
-        .map(|(index, projection)| {
-            // Each projection carries its own set number after the keys.
-            assert_eq!(
-                projection[keys],
-                Expr::Literal(ScalarValue::Int64(index as i64)),
-                "{sql}"
-            );
-            projection[..keys]
-                .iter()
-                .map(|e| !matches!(e, Expr::Literal(ScalarValue::Null(_))))
-                .collect()
+        .map(|(index, set)| {
+            assert_eq!(set.id, index as i64, "{sql}");
+            (0..keys).map(|k| set.keys.contains(&k)).collect()
         })
         .collect();
     (sets, default_groups.clone())
@@ -150,12 +143,15 @@ fn rollup_cube_and_grouping_sets_expand_in_declaration_order() {
 #[test]
 fn plain_group_by_and_ordinals_need_no_expansion() {
     let plan = bind("SELECT b, a + 1 AS n, COUNT(*) FROM t GROUP BY 2, b");
-    assert!(find_plan(&plan, &|p| matches!(p, LogicalPlan::Expand { .. })).is_none());
-    let Some(LogicalPlan::Aggregate { group_exprs, .. }) =
-        find_plan(&plan, &|p| matches!(p, LogicalPlan::Aggregate { .. }))
+    let Some(LogicalPlan::Aggregate {
+        group_exprs,
+        grouping_sets: agg_sets,
+        ..
+    }) = find_plan(&plan, &|p| matches!(p, LogicalPlan::Aggregate { .. }))
     else {
         panic!("{plan:?}");
     };
+    assert!(agg_sets.is_empty());
     assert_eq!(group_exprs.len(), 2);
     assert_eq!(group_exprs[0].get_type(), DataType::Int64);
     assert_eq!(group_exprs[1].get_type(), DataType::Utf8);

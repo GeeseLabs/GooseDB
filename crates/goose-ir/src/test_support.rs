@@ -302,18 +302,6 @@ fn bind_plan_in_place(plan: &mut LogicalPlan, outer: &mut Vec<Schema>) {
             }
             copy_or_stamp_ids(schema, &in_schema.fields);
         }
-        LogicalPlan::Expand {
-            input,
-            projections,
-            schema,
-        } => {
-            bind_plan_in_place(input, outer);
-            let in_schema = input.schema();
-            for row in projections {
-                bind_exprs(row, &in_schema, outer);
-            }
-            ensure_schema_ids(schema);
-        }
         LogicalPlan::Unnest {
             outer_on,
             input,

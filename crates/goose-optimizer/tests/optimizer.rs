@@ -96,67 +96,68 @@ fn customer_schema() -> Schema {
 
 #[test]
 fn expand_prunes_uniformly_and_pushes_only_invariant_keys() {
-    use goose_ir::Expr;
-    use goose_ir::ScalarValue;
     let source = LogicalPlan::TableScan(TableScanSpec::new("orders", orders_schema()));
-    let sets = vec![
-        vec![
-            col("o_custkey"),
-            col("o_orderkey"),
-            col("o_totalprice"),
-            lit(0_i64),
-        ],
-        vec![
-            col("o_custkey"),
-            Expr::Literal(ScalarValue::Null(DataType::Int64)),
-            col("o_totalprice"),
-            lit(1_i64),
-        ],
-    ];
-    let names = ["fixed", "rolled", "price", "set_id"].map(str::to_owned);
-    let schema = goose_ir::plan::expand_schema(&source.schema(), &sets, &names).unwrap();
-    assert!(schema.field(1).nullable);
-    let expand = LogicalPlan::Expand {
+    let schema = Schema::new(vec![
+        Field::new("fixed", DataType::Int64, false),
+        Field::new("rolled", DataType::Int64, true),
+        Field::new("set_id", DataType::Int64, false),
+        Field::new("price", DataType::Float64, true),
+    ]);
+    let agg = LogicalPlan::Aggregate {
         input: Box::new(source),
-        projections: sets,
+        group_exprs: vec![
+            col("o_custkey").alias("fixed"),
+            col("o_orderkey").alias("rolled"),
+        ],
+        grouping_sets: vec![
+            goose_ir::GroupingSet {
+                id: 0,
+                keys: vec![0, 1],
+            },
+            goose_ir::GroupingSet {
+                id: 1,
+                keys: vec![0],
+            },
+        ],
+        aggr_exprs: vec![goose_ir::sum(col("o_totalprice")).alias("price")],
+        default_groups: vec![],
         schema,
     };
     let pred = col("fixed")
         .eq(lit(1_i64))
         .and(col("rolled").gt(lit(1_i64)))
         .and(col("set_id").eq(lit(0_i64)));
-    let plan = LogicalPlan::Project {
+    let plan = goose_ir::test_support::bind_test_plan(LogicalPlan::Project {
         input: Box::new(LogicalPlan::Filter {
-            input: Box::new(expand),
+            input: Box::new(agg),
             predicate: pred,
         }),
         exprs: vec![col("rolled")],
         schema: Schema::new(vec![Field::new("rolled", DataType::Int64, true)]),
-    };
+    });
     let optimized = Optimizer::new().optimize(plan).unwrap();
     fn find(p: &LogicalPlan) -> Option<&LogicalPlan> {
-        if matches!(p, LogicalPlan::Expand { .. }) {
+        if matches!(p, LogicalPlan::Aggregate { .. }) {
             Some(p)
         } else {
             p.children().into_iter().find_map(find)
         }
     }
-    let Some(LogicalPlan::Expand {
-        projections,
+    let Some(LogicalPlan::Aggregate {
+        grouping_sets,
         schema,
         input,
+        ..
     }) = find(&optimized)
     else {
-        panic!("Expand missing")
+        panic!("Aggregate missing")
     };
-    assert!(projections.iter().all(|p| p.len() == schema.len()));
     assert!(schema.index_of("price").is_none());
-    assert!(schema.index_of("fixed").is_none());
-    assert!(input.any_expr(&mut |e| e == &col("o_custkey").eq(lit(1_i64))));
+    assert!(input.any_expr(&mut |e| e.to_string() == "(o_custkey = 1)"));
     // `set_id = 0` and `rolled > 1` eliminate the NULL grouping set, leaving only the
-    // `o_orderkey` alternative so `o_orderkey > 1` safely pushes down to the scan.
-    assert_eq!(projections.len(), 1);
-    assert!(input.any_expr(&mut |e| e == &col("o_orderkey").gt(lit(1_i64))));
+    // `(o_custkey, o_orderkey)` set so `o_orderkey > 1` safely pushes down to the scan.
+    assert_eq!(grouping_sets.len(), 1);
+    assert!(input.any_expr(&mut |e| e.to_string() == "(o_orderkey > 1)"));
 
     // When both grouping sets survive, a predicate referencing a non-invariant key stays above.
     let surviving_pred = col("fixed").eq(lit(1_i64)).and(
@@ -164,9 +165,9 @@ fn expand_prunes_uniformly_and_pushes_only_invariant_keys() {
             .gt(lit(1_i64))
             .or(col("set_id").eq(lit(1_i64))),
     );
-    let surviving_plan = LogicalPlan::Project {
+    let surviving_plan = goose_ir::test_support::bind_test_plan(LogicalPlan::Project {
         input: Box::new(LogicalPlan::Filter {
-            input: Box::new(LogicalPlan::Expand {
+            input: Box::new(LogicalPlan::Aggregate {
                 input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
                     "orders",
                     Schema::new(vec![
@@ -175,44 +176,50 @@ fn expand_prunes_uniformly_and_pushes_only_invariant_keys() {
                         Field::new("o_totalprice", DataType::Int64, false),
                     ]),
                 ))),
-                projections: vec![
-                    vec![
-                        col("o_custkey"),
-                        col("o_orderkey"),
-                        col("o_totalprice"),
-                        lit(0_i64),
-                    ],
-                    vec![
-                        col("o_custkey"),
-                        lit(ScalarValue::Null(DataType::Int64)),
-                        col("o_totalprice"),
-                        lit(1_i64),
-                    ],
+                group_exprs: vec![
+                    col("o_custkey").alias("fixed"),
+                    col("o_orderkey").alias("rolled"),
                 ],
+                grouping_sets: vec![
+                    goose_ir::GroupingSet {
+                        id: 0,
+                        keys: vec![0, 1],
+                    },
+                    goose_ir::GroupingSet {
+                        id: 1,
+                        keys: vec![0],
+                    },
+                ],
+                aggr_exprs: vec![goose_ir::sum(col("o_totalprice")).alias("price")],
+                default_groups: vec![],
                 schema: Schema::new(vec![
                     Field::new("fixed", DataType::Int64, false),
                     Field::new("rolled", DataType::Int64, true),
-                    Field::new("price", DataType::Int64, false),
                     Field::new("set_id", DataType::Int64, false),
+                    Field::new("price", DataType::Int64, true),
                 ]),
             }),
             predicate: surviving_pred,
         }),
         exprs: vec![col("rolled")],
         schema: Schema::new(vec![Field::new("rolled", DataType::Int64, true)]),
-    };
+    });
     let surviving_opt = Optimizer::new().optimize(surviving_plan).unwrap();
-    let Some(LogicalPlan::Expand {
-        projections: surviving_projs,
+    let Some(LogicalPlan::Aggregate {
+        grouping_sets: surviving_sets,
         input: surviving_input,
         ..
     }) = find(&surviving_opt)
     else {
-        panic!("Expand missing")
+        panic!("Aggregate missing")
     };
-    assert_eq!(surviving_projs.len(), 2);
-    assert!(surviving_input.any_expr(&mut |e| e == &col("o_custkey").eq(lit(1_i64))));
-    assert!(!surviving_input.any_expr(&mut |e| e == &col("o_orderkey").gt(lit(1_i64))));
+    assert_eq!(surviving_sets.len(), 2);
+    assert!(
+        surviving_input.any_expr(&mut |e| e.to_string() == "(o_custkey = 1)"),
+        "surviving_opt:\n{}",
+        surviving_opt.display_tree()
+    );
+    assert!(!surviving_input.any_expr(&mut |e| e.to_string() == "(o_orderkey > 1)"));
 }
 
 #[test]
@@ -446,9 +453,18 @@ fn test_join_reorder_seeds_by_estimated_rows_not_raw_base_rows() {
         partition_limit: None,
         input: Box::new(j2.clone()),
     };
-    let expanded = LogicalPlan::Expand {
-        projections: vec![vec![col("h_k")]],
-        schema: Schema::new(vec![Field::new("h_k", DataType::Int64, false)]),
+    let expanded = LogicalPlan::Aggregate {
+        group_exprs: vec![col("h_k")],
+        grouping_sets: vec![goose_ir::GroupingSet {
+            id: 0,
+            keys: vec![0],
+        }],
+        aggr_exprs: vec![],
+        default_groups: vec![],
+        schema: Schema::new(vec![
+            Field::new("h_k", DataType::Int64, false),
+            Field::new("gid", DataType::Int64, false),
+        ]),
         input: Box::new(j2.clone()),
     };
     for (name, plan) in [
@@ -581,6 +597,7 @@ fn common_subplans_defers_inner_joins_until_after_join_reorder() {
     let agg = |input: LogicalPlan, alias: &str| LogicalPlan::Aggregate {
         input: Box::new(input),
         group_exprs: vec![],
+        grouping_sets: vec![],
         aggr_exprs: vec![sum_price(alias)],
         default_groups: vec![],
         schema: Schema::new(vec![Field::new(alias, DataType::Float64, true)]),
@@ -636,6 +653,7 @@ fn common_subplans_defers_inner_joins_until_after_join_reorder() {
     let dup_agg = LogicalPlan::Aggregate {
         input: Box::new(scan("fact", &fact_schema)),
         group_exprs: vec![col("f_store_sk")],
+        grouping_sets: vec![],
         aggr_exprs: vec![sum_price("s")],
         default_groups: vec![],
         schema: Schema::new(vec![
