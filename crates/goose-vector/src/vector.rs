@@ -966,40 +966,51 @@ impl Vector {
                 // Preserve dictionary encoding by composing indices instead of eagerly flattening.
                 let composed_indices = take_aligned(&d.indices, indices);
                 let composed_nulls = d.nulls.as_ref().map(|n| n.take(indices));
-                Vector::Dictionary(DictionaryVector {
+                let out = Vector::Dictionary(DictionaryVector {
                     indices: composed_indices,
                     values: Arc::clone(&d.values),
                     nulls: composed_nulls,
-                })
+                });
+                if repack {
+                    out.repack_sparse_slabs()
+                } else {
+                    out
+                }
             }
         }
     }
 
-    /// Repacks sparse UTF-8 string slabs or Variant arenas when present, returning `None` when
-    /// already compact.
+    /// Repacks sparse variable-width slabs, oversized sliced buffers/bitmaps, and sparse
+    /// dictionaries above 64 KiB, returning `None` when the vector is already compact.
     pub fn repack_sparse_slabs_opt(&self) -> Option<Self> {
         match self {
-            Vector::Flat(
-                f @ (FlatVector::Utf8 { .. }
-                | FlatVector::Binary { .. }
-                | FlatVector::Variant { .. }),
-            ) => f.repack_sparse_slabs_opt().map(Vector::Flat),
+            Vector::Flat(f) => f.repack_sparse_slabs_opt().map(Vector::Flat),
             Vector::Dictionary(d) => {
-                // Repacking a shared dictionary values slab cannot free the original slab
-                // (other batches still hold an Arc to it) and would re-scan the entire
-                // dictionary per batch while breaking Arc sharing.
-                if Arc::strong_count(&d.values) > 1 {
-                    return None;
+                let mut dict_bytes = 0usize;
+                d.values
+                    .visit_allocations(&mut |_, size| dict_bytes = dict_bytes.saturating_add(size));
+                if dict_bytes > flat::SPARSE_REPACK_MIN_BYTES
+                    && d.indices.len().saturating_mul(4) < d.values.len()
+                    && let Ok(flat) = self.try_to_flat()
+                {
+                    return Some(Vector::Flat(flat));
                 }
-                d.values.repack_sparse_slabs_opt().map(|values| {
+                let idx = d.indices.shrink_if_sparse(flat::SPARSE_REPACK_MIN_BYTES);
+                let vals = d.values.repack_sparse_slabs_opt().map(Arc::new);
+                let nulls = d
+                    .nulls
+                    .as_ref()
+                    .and_then(|n| n.shrink_if_sparse(flat::SPARSE_REPACK_MIN_BYTES))
+                    .map(Some);
+                (idx.is_some() || vals.is_some() || nulls.is_some()).then(|| {
                     Vector::Dictionary(DictionaryVector {
-                        indices: d.indices.clone(),
-                        values: Arc::new(values),
-                        nulls: d.nulls.clone(),
+                        indices: idx.unwrap_or_else(|| d.indices.clone()),
+                        values: vals.unwrap_or_else(|| Arc::clone(&d.values)),
+                        nulls: nulls.unwrap_or_else(|| d.nulls.clone()),
                     })
                 })
             }
-            _ => None,
+            Vector::Constant(_) => None,
         }
     }
 
@@ -1978,7 +1989,7 @@ mod concat_tests {
         .unwrap();
         let c_null = Vector::new_constant(ScalarValue::Null(DataType::Utf8), 2);
 
-        // Shared dictionary skips per-batch sparse-slab repacking.
+        // Compact dictionary below 64 KiB skips repacking.
         assert!(d1.repack_sparse_slabs_opt().is_none());
 
         let out = Vector::concat(&DataType::Utf8, &[&d1, &flat, &d2, &c_null]).unwrap();

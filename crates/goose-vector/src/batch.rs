@@ -161,9 +161,13 @@ impl RowVector {
         }
     }
 
-    /// Materializes only active selected rows into a dense RowVector with `selection = None`,
-    /// repacking sparse out-of-line UTF-8 string slabs (`< 25%` utilization above 64 KiB) while
-    /// preserving zero-copy `Arc` sharing for already-compact columns.
+    /// Materializes only active selected rows into a dense `RowVector` with `selection = None`.
+    ///
+    /// Convention: streaming operators share buffers zero-copy (`slice`/`take_shared`); any
+    /// operator retaining batches across batch boundaries calls `compact()` / `into_compact()`,
+    /// which shrinks sparse sliced buffers/bitmaps, variable-width slabs, and sparse dictionaries
+    /// (`> 64 KiB` and `< 25%` utilized) so small retained slices release oversized backing slabs
+    /// while already-compact columns keep zero-copy `Arc` sharing.
     pub fn compact(&self) -> Self {
         if let Some(sel) = self.selection.as_ref().filter(|sel| !sel.is_all_selected()) {
             if sel.is_empty_selection() {
@@ -555,5 +559,112 @@ mod decoded_size_tests {
         let batch = RowVector::new(schema, vec![Arc::clone(&sparse_dict)]).unwrap();
         assert_eq!(batch.logical_byte_size(), sparse_dict.decoded_bytes());
         assert!(batch.logical_byte_size() < 1024);
+    }
+
+    #[test]
+    fn compact_releases_oversized_fixed_width_and_bitmap_slices() {
+        let n = 600_000usize;
+        let ints = crate::buffer::AlignedBuffer::from((0..n as i64).collect::<Vec<_>>());
+        let bools = Bitmap::from_bools(&(0..n).map(|i| i % 3 == 0).collect::<Vec<_>>());
+        let nulls = Bitmap::from_bools(&(0..n).map(|i| i % 5 != 0).collect::<Vec<_>>());
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("flag", DataType::Boolean, true),
+        ]));
+        let full = RowVector::new(
+            schema,
+            vec![
+                Arc::new(Vector::Flat(FlatVector::Int64 {
+                    values: ints,
+                    nulls: Some(nulls.clone()),
+                })),
+                Arc::new(Vector::Flat(FlatVector::Boolean {
+                    values: bools,
+                    nulls: Some(nulls),
+                    len: n,
+                })),
+            ],
+        )
+        .unwrap();
+
+        let retained = full.slice(100, 10).compact();
+        let mut retained_bytes = 0usize;
+        retained.visit_allocations(&mut |_, size| retained_bytes += size);
+        assert!(
+            retained_bytes < 1024,
+            "expected compact slice to release >64 KiB backing buffers, got {retained_bytes}"
+        );
+        assert!(!retained.column(0).shares_storage(full.column(0)));
+        assert!(!retained.column(1).shares_storage(full.column(1)));
+        for i in 0..10 {
+            let row = 100 + i;
+            assert_eq!(retained.get_row(i), full.get_row(row));
+        }
+
+        // Dense slices (>= 25% utilization) keep zero-copy Arc sharing.
+        let dense = full.slice(0, n / 2).compact();
+        assert!(dense.column(0).shares_storage(full.column(0)));
+        assert!(dense.column(1).shares_storage(full.column(1)));
+    }
+
+    #[test]
+    fn compact_materializes_sparse_shared_dictionary_and_releases_dict_slab() {
+        let dict_len = 4096usize;
+        let dict_vals = Arc::new(
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &(0..dict_len)
+                    .map(|i| ScalarValue::Utf8(format!("long_shared_dictionary_payload_{i:06}")))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap()
+            .to_flat(),
+        );
+        let indices: Vec<u32> = (0..dict_len as u32).collect();
+        let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
+        let full = RowVector::new(
+            schema,
+            vec![Arc::new(Vector::Dictionary(
+                crate::vector::DictionaryVector {
+                    values: Arc::clone(&dict_vals),
+                    indices: crate::buffer::AlignedBuffer::from_slice(&indices),
+                    nulls: None,
+                },
+            ))],
+        )
+        .unwrap();
+        assert_eq!(Arc::strong_count(&dict_vals), 2);
+
+        // Both a small slice and a strongly-filtered selection materialize & release `dict_vals`.
+        let sliced = full.slice(20, 8).compact();
+        let mut active = vec![false; dict_len];
+        for r in [5usize, 101, 2000, 4095] {
+            active[r] = true;
+        }
+        let filtered = full
+            .with_selection(SelectivityVector::from_bitmap(Bitmap::from_bools(&active)))
+            .compact();
+
+        assert_eq!(Arc::strong_count(&dict_vals), 1);
+        assert!(matches!(sliced.column(0).as_ref(), Vector::Flat(_)));
+        assert!(matches!(filtered.column(0).as_ref(), Vector::Flat(_)));
+        let mut filtered_bytes = 0usize;
+        filtered.visit_allocations(&mut |_, size| filtered_bytes += size);
+        assert!(
+            filtered_bytes < 4096,
+            "expected materialized sparse dictionary to release large slab, got {filtered_bytes}"
+        );
+        for (i, r) in [5usize, 101, 2000, 4095].into_iter().enumerate() {
+            assert_eq!(
+                filtered.column(0).get_scalar(i),
+                ScalarValue::Utf8(format!("long_shared_dictionary_payload_{r:06}"))
+            );
+        }
+        for i in 0..8 {
+            assert_eq!(
+                sliced.column(0).get_scalar(i),
+                ScalarValue::Utf8(format!("long_shared_dictionary_payload_{:06}", 20 + i))
+            );
+        }
     }
 }
