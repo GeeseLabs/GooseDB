@@ -34,7 +34,7 @@ pub struct VariantBuilder {
     indices: Vec<usize>,
 }
 
-fn checked_payload_len(start: usize, added: usize) -> Result<u32, IrError> {
+pub(crate) fn checked_payload_len(start: usize, added: usize) -> Result<u32, IrError> {
     start
         .checked_add(added)
         .and_then(|end| u32::try_from(end).ok())
@@ -473,20 +473,5 @@ impl VariantBuilder {
         self.buffer.clear();
         self.pointers.clear();
         Ok(len)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn variant_bounds_are_checked_before_allocation() {
-        assert!(checked_payload_len(u32::MAX as usize, 1).is_err());
-        assert!(checked_payload_len(usize::MAX, 1).is_err());
-        assert_eq!(
-            checked_payload_len(u32::MAX as usize - 1, 1).unwrap(),
-            u32::MAX
-        );
     }
 }

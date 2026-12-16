@@ -286,7 +286,7 @@ impl<'a> VariantRef<'a> {
     }
 
     #[stacksafe]
-    fn validate_with_budget(&self, budget: &mut usize) -> Result<(), IrError> {
+    pub(crate) fn validate_with_budget(&self, budget: &mut usize) -> Result<(), IrError> {
         match *self {
             Self::Array(arr) => {
                 let len = arr.len();
@@ -1292,6 +1292,3 @@ fn u320_cmp(a: &[u64; 5], b: &[u64; 5]) -> Ordering {
     }
     Ordering::Equal
 }
-
-#[cfg(test)]
-mod tests;
