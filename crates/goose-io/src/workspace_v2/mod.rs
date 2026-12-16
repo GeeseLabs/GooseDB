@@ -224,6 +224,10 @@ fn read_only_default() -> bool {
     true
 }
 
+fn hive_partitioning_default() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CatalogSpec {
@@ -239,6 +243,10 @@ pub enum CatalogSpec {
         read_only: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         limits: Option<SourceLimits>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allow_roles: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        write_roles: Vec<String>,
     },
     Directory {
         uri: String,
@@ -248,6 +256,10 @@ pub enum CatalogSpec {
         read_only: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         limits: Option<SourceLimits>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allow_roles: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        write_roles: Vec<String>,
     },
     Goose {
         uri: String,
@@ -255,6 +267,10 @@ pub enum CatalogSpec {
         auth: Option<String>,
         #[serde(default = "read_only_default")]
         read_only: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allow_roles: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        write_roles: Vec<String>,
     },
     Sample {
         #[schemars(schema_with = "tooling::dataset_schema")]
@@ -264,6 +280,9 @@ pub enum CatalogSpec {
         sf: Option<f64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         seed: Option<u64>,
+    },
+    Remote {
+        compute: String,
     },
     Plugin {
         driver: String,
@@ -275,7 +294,40 @@ pub enum CatalogSpec {
         read_only: bool,
         #[serde(default)]
         options: BTreeMap<String, Value>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allow_roles: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        write_roles: Vec<String>,
     },
+}
+
+impl CatalogSpec {
+    pub fn compute(&self) -> Option<&str> {
+        match self {
+            Self::Remote { compute } => Some(compute.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn allow_roles(&self) -> &[String] {
+        match self {
+            Self::IcebergRest { allow_roles, .. }
+            | Self::Directory { allow_roles, .. }
+            | Self::Goose { allow_roles, .. }
+            | Self::Plugin { allow_roles, .. } => allow_roles,
+            Self::Sample { .. } | Self::Remote { .. } => &[],
+        }
+    }
+
+    pub fn write_roles(&self) -> &[String] {
+        match self {
+            Self::IcebergRest { write_roles, .. }
+            | Self::Directory { write_roles, .. }
+            | Self::Goose { write_roles, .. }
+            | Self::Plugin { write_roles, .. } => write_roles,
+            Self::Sample { .. } | Self::Remote { .. } => &[],
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -317,7 +369,7 @@ pub enum TableFormatSpec {
     #[default]
     Auto,
     Parquet {
-        #[serde(default)]
+        #[serde(default = "hive_partitioning_default")]
         hive_partitioning: bool,
     },
     Csv {
@@ -357,4 +409,59 @@ pub struct ViewSpec {
     pub sql: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+}
+
+/// Client-side projection forwarded to a remote compute connection.
+/// Host credentials, local mounts, and unrelated catalogs are never forwarded.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RemoteRoute {
+    pub compute: String,
+    pub workspace: WorkspaceSpec,
+}
+
+impl WorkspaceSpec {
+    pub fn remote_route(&self, compute: &str) -> RemoteRoute {
+        let mut workspace = WorkspaceSpec {
+            limits: self.limits.clone(),
+            ..WorkspaceSpec::default()
+        };
+        if let Some(db) = &self.defaults.database
+            && self
+                .catalogs
+                .get(db.split('.').next().unwrap_or_default())
+                .and_then(CatalogSpec::compute)
+                == Some(compute)
+        {
+            workspace.defaults.database = Some(db.clone());
+        }
+        workspace.defaults.timezone = self.defaults.timezone.clone();
+        workspace.defaults.stage_execution_mode = self.defaults.stage_execution_mode.clone();
+        workspace.defaults.read_only = self.defaults.read_only;
+        RemoteRoute {
+            compute: compute.to_owned(),
+            workspace,
+        }
+    }
+
+    /// Machine-readable EXPLAIN PLACEMENT output, also available through Arrow.
+    pub fn placement_json(route: Option<&RemoteRoute>) -> String {
+        route.map_or_else(
+            || r#"{"compute":null}"#.to_owned(),
+            |r| serde_json::to_string(r).expect("route fields are JSON values"),
+        )
+    }
+}
+
+pub fn scalar_text(value: &Value) -> exn::Result<String, crate::IoError> {
+    match value {
+        Value::String(s) => Ok(s.clone()),
+        Value::Bool(_) | Value::Number(_) => Ok(value.to_string()),
+        Value::Array(v)
+            if v.iter()
+                .all(|i| matches!(i, Value::String(_) | Value::Bool(_) | Value::Number(_))) =>
+        {
+            Ok(value.to_string())
+        }
+        _ => exn::bail!(crate::IoError::invalid_sql("Expected a workspace scalar")),
+    }
 }

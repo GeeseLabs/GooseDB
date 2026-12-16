@@ -1199,21 +1199,19 @@ impl SessionContext {
     /// Attaches a Goose database and selects it as the default.
     pub fn open_goose(path: impl AsRef<Path>) -> exn::Result<Self, DataFrameError> {
         let mut session = Self::new();
-        let spec = goose_io::workspace::WorkspaceSpec {
-            database: Some("main".into()),
-            mounts: [(
-                "main".into(),
-                goose_io::workspace::WorkspaceMount {
-                    kind: "goose".into(),
-                    uri: path.as_ref().to_string_lossy().into_owned(),
-                    auth: None,
-                    options: Default::default(),
-                },
-            )]
-            .into(),
-            ..Default::default()
-        };
-        session.apply_workspace(&spec, goose_io::workspace::WorkspacePosture::TrustedHost)?;
+        let mut spec = goose_io::workspace_v2::WorkspaceSpec::default();
+        spec.defaults.database = Some("main".into());
+        spec.catalogs.insert(
+            "main".into(),
+            goose_io::workspace_v2::CatalogSpec::Goose {
+                uri: path.as_ref().to_string_lossy().into_owned(),
+                auth: None,
+                read_only: false,
+                allow_roles: Vec::new(),
+                write_roles: Vec::new(),
+            },
+        );
+        session.apply_workspace_v2(&spec, goose_io::workspace_v2::TrustPosture::TrustedHost)?;
         Ok(session)
     }
 

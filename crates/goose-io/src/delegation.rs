@@ -24,8 +24,8 @@ use crate::IoError;
 use crate::IoGlobalContext;
 use crate::auth::CallerIdentity;
 use crate::credentials::StorageCredentials;
+use crate::mounts::AuthMode;
 use crate::mounts::MountSpec;
-use crate::workspace::AuthMode;
 
 fn epoch() -> u64 {
     goose_ir::GlobalContext::current()

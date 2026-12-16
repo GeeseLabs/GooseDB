@@ -518,7 +518,7 @@ fn draft_schema_is_closed_and_all_references_resolve() {
             .as_array()
             .unwrap()
             .len(),
-        5
+        6
     );
     assert_eq!(
         schema["$defs"]["ProfileOverlay"]["additionalProperties"],
@@ -638,4 +638,70 @@ fn profile_view_errors_include_the_active_declaration_path() {
         );
         assert!(!error.message.contains("42"));
     }
+}
+
+#[test]
+fn parquet_format_defaults_hive_partitioning_to_true() {
+    let spec = parse(
+        r#"
+version: 2
+tables:
+  shorthand: {uri: 'data/*.parquet', format: parquet}
+  explicit_default: {uri: 'data/*.parquet', format: {type: parquet}}
+  explicit_off: {uri: 'data/*.parquet', format: {type: parquet, hive_partitioning: false}}
+"#,
+    );
+    assert_eq!(
+        spec.tables["shorthand"].format,
+        TableFormatSpec::Parquet {
+            hive_partitioning: true
+        }
+    );
+    assert_eq!(
+        spec.tables["explicit_default"].format,
+        TableFormatSpec::Parquet {
+            hive_partitioning: true
+        }
+    );
+    assert_eq!(
+        spec.tables["explicit_off"].format,
+        TableFormatSpec::Parquet {
+            hive_partitioning: false
+        }
+    );
+}
+
+#[test]
+fn catalog_roles_and_remote_compute_enforce_trust_posture() {
+    let roles_spec = parse(
+        r#"
+version: 2
+catalogs:
+  finance:
+    type: directory
+    uri: s3://bucket/finance
+    allow_roles: [analyst]
+    write_roles: [accountant]
+"#,
+    );
+    roles_spec.validate(TrustedHost).unwrap();
+    assert_eq!(roles_spec.catalogs["finance"].allow_roles(), ["analyst"]);
+    assert_eq!(roles_spec.catalogs["finance"].write_roles(), ["accountant"]);
+    assert!(roles_spec.validate(RemoteUntrusted).is_err());
+
+    let remote_spec = parse(
+        r#"
+version: 2
+catalogs:
+  prod: {type: remote, compute: sg-1}
+defaults:
+  use: prod.sales
+"#,
+    );
+    remote_spec.validate(TrustedHost).unwrap();
+    assert_eq!(remote_spec.catalogs["prod"].compute(), Some("sg-1"));
+    assert!(remote_spec.validate(RemoteUntrusted).is_err());
+
+    let bad_remote = parse("version: 2\ncatalogs:\n  prod: {type: remote, compute: 'bad name'}\n");
+    assert!(bad_remote.validate(TrustedHost).is_err());
 }

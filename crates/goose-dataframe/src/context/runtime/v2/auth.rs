@@ -15,9 +15,8 @@
 use std::collections::BTreeMap;
 
 use goose_io::IoError;
+use goose_io::mounts::AuthMode;
 use goose_io::secrets::SecretSpec;
-use goose_io::workspace::AuthMode;
-use goose_io::workspace::WorkspaceMount;
 use goose_io::workspace_v2::AuthSpec;
 use goose_io::workspace_v2::SecretValue;
 use goose_io::workspace_v2::TrustPosture;
@@ -159,20 +158,23 @@ pub(super) fn compile(
 
 /// Delegated grants belong to the resource and are resolved with the current caller.
 pub(super) fn attach(
-    decl: &mut WorkspaceMount,
+    kind: &str,
+    uri: &str,
+    props: &mut BTreeMap<String, String>,
+    delegation: &mut BTreeMap<String, String>,
     spec: &WorkspaceSpec,
     auth: Option<&str>,
-) -> exn::Result<(), IoError> {
+) -> exn::Result<Option<AuthMode>, IoError> {
     let Some(name) = auth.filter(|n| *n != "none") else {
-        return Ok(());
+        return Ok(None);
     };
     let auth = &spec.auth[name];
     let mut put = |key: &str, value: Option<&String>| {
         if let Some(value) = value {
-            decl.options.insert(key.into(), value.clone().into());
+            delegation.insert(key.into(), value.clone());
         }
     };
-    decl.auth = Some(match auth {
+    let mode = match auth {
         AuthSpec::OidcSts {
             role_arn,
             region,
@@ -181,10 +183,10 @@ pub(super) fn attach(
             session_policy,
             scope,
         } => {
-            if decl.kind == "iceberg_rest"
+            if kind == "iceberg_rest"
                 || scope
                     .as_ref()
-                    .is_some_and(|root| !super::super::location_within_directory(root, &decl.uri))
+                    .is_some_and(|root| !super::super::location_within_directory(root, uri))
             {
                 exn::bail!(IoError::access_denied("Invalid delegated storage scope"));
             }
@@ -206,17 +208,16 @@ pub(super) fn attach(
             AuthMode::Passthrough
         }
         _ => {
-            if (decl.kind == "iceberg_rest")
+            if (kind == "iceberg_rest")
                 != matches!(auth, AuthSpec::Bearer { .. } | AuthSpec::OAuth2 { .. })
             {
                 exn::bail!(IoError::invalid_sql(
                     "Incompatible workspace authentication"
                 ));
             }
-            AuthMode::SecretRef {
-                name: name.to_owned(),
-            }
+            props.insert("secret".into(), name.to_owned());
+            return Ok(None);
         }
-    });
-    Ok(())
+    };
+    Ok(Some(mode))
 }

@@ -317,10 +317,41 @@ impl WorkspaceSpec {
             Ok(())
         };
         for catalog in self.catalogs.values() {
+            let allow_roles = catalog.allow_roles();
+            let write_roles = catalog.write_roles();
+            if (!allow_roles.is_empty() || !write_roles.is_empty())
+                && posture == TrustPosture::RemoteUntrusted
+            {
+                exn::bail!(IoError::access_denied("Mount roles are server policy"));
+            }
+            if allow_roles
+                .iter()
+                .chain(write_roles)
+                .any(|role| role.trim().is_empty())
+            {
+                exn::bail!(IoError::invalid_sql("Empty catalog role name"));
+            }
             match catalog {
                 CatalogSpec::Sample { sf, .. } => {
                     if let Some(sf) = sf {
                         crate::sample::validate_scale_factor(*sf)?;
+                    }
+                }
+                CatalogSpec::Remote { compute } => {
+                    if posture == TrustPosture::RemoteUntrusted {
+                        exn::bail!(IoError::access_denied(
+                            "Remote compute bindings are client-only"
+                        ));
+                    }
+                    let valid = compute
+                        .as_bytes()
+                        .first()
+                        .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+                        && compute
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-');
+                    if !valid {
+                        exn::bail!(IoError::invalid_sql("Invalid remote compute name"));
                     }
                 }
                 CatalogSpec::Plugin { driver, auth, .. } => {
@@ -331,6 +362,7 @@ impl WorkspaceSpec {
                     uri,
                     auth,
                     read_only,
+                    ..
                 } => {
                     reference(auth)?;
                     check_uri(uri, *read_only, &posture)?;
@@ -340,6 +372,7 @@ impl WorkspaceSpec {
                     auth,
                     read_only,
                     limits,
+                    ..
                 }
                 | CatalogSpec::IcebergRest {
                     uri,

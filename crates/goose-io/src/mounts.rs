@@ -17,6 +17,9 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use serde::Deserialize;
+use serde::Serialize;
+
 use crate::HttpUrlPolicy;
 use crate::IoError;
 use crate::LocationPolicy;
@@ -32,6 +35,17 @@ pub enum MountKind {
     IcebergDirectory,
     IcebergRest,
     Sample,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AuthMode {
+    #[serde(rename = "secret")]
+    SecretRef {
+        name: String,
+    },
+    Passthrough,
+    OidcSts,
 }
 
 impl MountKind {
@@ -91,7 +105,7 @@ pub struct MountSpec {
     pub write_roles: Vec<String>,
     pub restricted: bool,
     pub secret_name: Option<String>,
-    pub(crate) delegated_auth: Option<crate::workspace::AuthMode>,
+    pub(crate) delegated_auth: Option<AuthMode>,
     pub(crate) delegation: BTreeMap<String, String>,
     pub endpoint: Option<String>,
     pub prefix: Option<String>,
@@ -242,6 +256,30 @@ impl MountSpec {
     pub fn with_restricted(mut self, restricted: bool) -> Self {
         self.restricted = restricted;
         self
+    }
+
+    /// Attaches delegated caller authentication (`Passthrough` or `OidcSts`) validated
+    /// against this mount's HTTP policy.
+    pub fn with_delegation(
+        mut self,
+        auth: AuthMode,
+        delegation: BTreeMap<String, String>,
+    ) -> exn::Result<Self, IoError> {
+        if self.kind == MountKind::Sample
+            || (matches!(auth, AuthMode::Passthrough) && self.kind != MountKind::IcebergRest)
+        {
+            exn::bail!(IoError::invalid_sql(
+                "Incompatible delegated mount authentication"
+            ));
+        }
+        for (key, value) in &delegation {
+            if key.ends_with("_uri") || key == "sts_endpoint" {
+                crate::delegation::secure_url(value, self.http_policy)?;
+            }
+        }
+        self.delegated_auth = Some(auth);
+        self.delegation = delegation;
+        Ok(self)
     }
 
     /// Indicates that this mount was created by a restricted SQL session.
