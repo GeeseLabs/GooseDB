@@ -53,28 +53,21 @@ fn take_lateral_projection(plan: &mut LogicalPlan) -> Option<(LogicalPlan, Vec<E
     }
 }
 
-// Equijoin operands have separate input scopes. A residual sees both inputs
-// in their original order, including aliases on the right projection.
+// Rebind a lateral join condition in the merged left+right scope, substituting
+// right slots with the pulled projection expressions.
 fn lateral_conditions(
-    on: Vec<(Expr, Expr)>,
     condition: Option<Expr>,
     left: &Schema,
     right: &Schema,
     values: &[Expr],
 ) -> Result<Vec<Expr>, IrError> {
     let left_columns = InnerColumns::new(left);
-    let right_columns = InnerColumns::new(right);
     let from_left = |i| left_columns.source.resolved_col_ref(i);
     let from_right = |i| values.get(i).cloned();
     let mut predicates = Vec::new();
-    for (l, r) in on {
-        let l = left_columns.rebind(l, from_left)?;
-        let r = right_columns.rebind(r, from_right)?;
-        predicates.push(l.eq(r));
-    }
-    if let Some(filter) = condition {
+    if let Some(cond) = condition {
         let combined = left.merge(right);
-        predicates.push(InnerColumns::new(&combined).rebind(filter, |i| {
+        predicates.push(InnerColumns::new(&combined).rebind(cond, |i| {
             if i < left.len() {
                 from_left(i)
             } else {
@@ -91,8 +84,7 @@ impl Rewrite {
             left,
             right,
             kind: goose_ir::JoinKind::Regular(join_type),
-            on,
-            filter: condition,
+            condition,
             schema,
         } = &mut node
         else {
@@ -100,7 +92,6 @@ impl Rewrite {
         };
         let join_type = *join_type;
         let schema = std::mem::replace(schema, Schema::empty());
-        let on = std::mem::take(on);
         let condition = condition.take();
         let mut left = Box::new(left.take());
         let mut right = right.take();
@@ -139,9 +130,8 @@ impl Rewrite {
         let mut passes = None;
         let mut values = None;
         let mut extra = Vec::new();
-        let mut on = on;
-        // Equality keys keep their input scopes. Lifted residuals run against
-        // the merged schema, so bind their right slots before binding the left.
+        // Lifted residuals run against the merged schema, so bind their right slots
+        // before binding the left.
         if projection.is_some()
             || empty.is_some()
             || predicates
@@ -193,13 +183,8 @@ impl Rewrite {
                 .into_iter()
                 .map(|e| bind_outer_in(locals.substitute(e)?, Some(&left_schema)))
                 .collect::<Result<Vec<_>, _>>()?;
-            let mut tests = lateral_conditions(
-                std::mem::take(&mut on),
-                condition,
-                &left_schema,
-                &output_schema,
-                &projected,
-            )?;
+            let mut tests =
+                lateral_conditions(condition, &left_schema, &output_schema, &projected)?;
             if let Some(defaults) = &empty {
                 if let (Some(test), Some(missing)) = (valid, missing) {
                     tests.push(conditional(
@@ -217,8 +202,7 @@ impl Rewrite {
         } else {
             extra.extend(condition);
         }
-        let (mut keys, mut residual) = split_correlation_predicates_in(predicates, &left_schema)?;
-        keys.extend(on);
+        let (keys, mut residual) = split_correlation_predicates_in(predicates, &left_schema)?;
         residual.extend(extra);
         // A global aggregate supplies a row even for an absent group. Apply
         // its ON condition after recovering that row's empty-input values.
@@ -237,8 +221,7 @@ impl Rewrite {
             left,
             right: Box::new(plan),
             kind: goose_ir::JoinKind::Regular(kind),
-            on: keys,
-            filter: combine_conjunction(residual),
+            condition: goose_ir::join_condition(keys, combine_conjunction(residual)),
             schema: left_schema.merge(&right_schema),
         };
         let Some(values) = values else {
@@ -387,28 +370,28 @@ impl Rewrite {
                 left,
                 right,
                 kind: goose_ir::JoinKind::Regular(jt @ (JoinType::Inner | JoinType::Cross)),
-                on,
-                filter: residual,
+                condition,
                 ..
-            } => self.pull_inner_join(*jt, left, right, on, residual, outputs),
+            } => self.pull_inner_join(*jt, left, right, condition, outputs),
             LogicalPlan::Join {
                 left,
                 right,
-                kind: goose_ir::JoinKind::Regular(join_type),
-                on,
-                filter,
+                kind,
+                condition,
                 schema,
-            } if matches!(
-                *join_type,
-                JoinType::Left
-                    | JoinType::LeftSemi
-                    | JoinType::LeftAnti
-                    | JoinType::LeftMark
-                    | JoinType::LeftMarkIn
-                    | JoinType::Single
-            ) =>
+            } if kind.non_asof_join_type().is_some_and(|join_type| {
+                matches!(
+                    join_type,
+                    JoinType::Left
+                        | JoinType::LeftSemi
+                        | JoinType::LeftAnti
+                        | JoinType::LeftMark
+                        | JoinType::LeftMarkIn
+                        | JoinType::Single
+                )
+            }) =>
             {
-                self.pull_preserving_join(*join_type, left, right, on, filter, schema)
+                self.pull_preserving_join(kind, left, right, condition, schema)
             }
             LogicalPlan::Sort { input, .. } => self.pull(input.take(), outputs),
             LogicalPlan::WithCtes { ctes, body } => {
@@ -768,23 +751,15 @@ impl Rewrite {
         join_type: JoinType,
         left: &mut LogicalPlan,
         right: &mut LogicalPlan,
-        on: &mut Vec<(Expr, Expr)>,
-        residual: &mut Option<Expr>,
+        condition: &mut Option<Expr>,
         outputs: Option<Vec<&Expr>>,
     ) -> Result<Pulled, IrError> {
-        let (lift_on, keys): (Vec<_>, Vec<_>) = std::mem::take(on)
-            .into_iter()
-            .partition(|(a, b)| has_outer(a) || has_outer(b));
-        let mut correlated = !lift_on.is_empty();
-        // Resolve consumers and the residual against the original join. ON
-        // operands already have separate scopes. Neither sees private aliases.
         let (left_outputs, right_outputs) = if let Some(outputs) = outputs {
             let left_width = left.schema_ref().len();
             let schema = left.schema().merge(&right.schema());
             let joined = InnerColumns::new(&schema);
-            let (mut l, mut r): (Vec<_>, Vec<_>) =
-                keys.iter().chain(&lift_on).map(|(a, b)| (a, b)).unzip();
-            for expr in outputs.into_iter().chain(residual.iter()) {
+            let (mut l, mut r) = (Vec::new(), Vec::new());
+            for expr in outputs.into_iter().chain(condition.iter()) {
                 expr.any_expr(&mut |e| {
                     if let Some(i) = joined.slot(e) {
                         if i < left_width {
@@ -816,7 +791,7 @@ impl Rewrite {
         self.bind_join_input(
             &mut l.plan,
             &mut left_columns,
-            l.predicates.iter().chain(lift_on.iter().map(|(a, _)| a)),
+            l.predicates.iter(),
             &joined,
             0,
             left_outputs.as_deref(),
@@ -824,7 +799,7 @@ impl Rewrite {
         self.bind_join_input(
             &mut r.plan,
             &mut right_columns,
-            r.predicates.iter().chain(lift_on.iter().map(|(_, b)| b)),
+            r.predicates.iter(),
             &joined,
             left_schema.len(),
             right_outputs.as_deref(),
@@ -839,16 +814,13 @@ impl Rewrite {
                     .map(|p| right_columns.substitute(p)),
             )
             .collect::<Result<Vec<_>, _>>()?;
-        for (a, b) in lift_on {
-            lifted.push(left_columns.substitute(a)?.eq(right_columns.substitute(b)?));
-        }
         let schema = l.plan.schema().merge(&r.plan.schema());
-        let (outer, mut local): (Vec<_>, Vec<_>) = residual
+        let (outer, mut local): (Vec<_>, Vec<_>) = condition
             .take()
             .into_iter()
             .flat_map(split_conjunction)
             .partition(has_outer);
-        correlated |= !outer.is_empty();
+        let correlated = !outer.is_empty();
         lifted.extend(outer);
         // Under a binding domain, a fallible residual runs only on rows that match it.
         let deferred = if self.guarded_domain && correlated {
@@ -863,8 +835,7 @@ impl Rewrite {
             left: Box::new(l.plan),
             right: Box::new(r.plan),
             kind: goose_ir::JoinKind::Regular(join_type),
-            on: keys,
-            filter: combine_conjunction(local),
+            condition: combine_conjunction(local),
             schema,
         };
         let mut pulled = Pulled {
@@ -886,19 +857,20 @@ impl Rewrite {
 
     fn pull_preserving_join(
         &mut self,
-        join_type: JoinType,
+        kind: &goose_ir::JoinKind,
         left: &mut LogicalPlan,
         right: &mut LogicalPlan,
-        on: &mut Vec<(Expr, Expr)>,
-        filter: &mut Option<Expr>,
+        condition: &mut Option<Expr>,
         schema: &mut Schema,
     ) -> Result<Pulled, IrError> {
         // A correlation on the preserved input can cross this join. A correlation
         // on its build side would instead change existence or NULL padding.
         let outer = |e: &Expr| matches!(e, Expr::OuterColumn { .. });
         if right.any_expr(&mut |e| outer(e))
-            || on.iter().any(|(l, r)| has_outer(l) || has_outer(r))
-            || filter.as_ref().is_some_and(has_outer)
+            || condition.as_ref().is_some_and(has_outer)
+            || kind
+                .as_mark_in()
+                .is_some_and(|spec| has_outer(&spec.left_expr) || has_outer(&spec.right_expr))
         {
             return Err(IrError::invalid_sql(
                 "Unsupported correlation on the build side of a preserving join",
@@ -920,9 +892,8 @@ impl Rewrite {
         child.plan = LogicalPlan::Join {
             left: Box::new(child.plan),
             right: Box::new(right.take()),
-            kind: goose_ir::JoinKind::Regular(join_type),
-            on: std::mem::take(on),
-            filter: filter.take(),
+            kind: kind.clone(),
+            condition: condition.take(),
             schema: Schema::new(fields),
         };
         Ok(child)

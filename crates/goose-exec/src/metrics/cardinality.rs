@@ -123,7 +123,7 @@ impl CardinalityProfile {
             L::Project { .. } => K::Project,
             L::Aggregate { .. } => K::HashAgg(ProfileHashAggMode::Single),
             L::Join { kind, .. } => match kind {
-                goose_ir::JoinKind::Regular(_) => K::HashJoin,
+                goose_ir::JoinKind::Regular(_) | goose_ir::JoinKind::MarkIn(_) => K::HashJoin,
                 goose_ir::JoinKind::Asof(_) => K::AsofJoin,
             },
             L::Sort { .. } => K::Sort,
@@ -190,16 +190,42 @@ impl CardinalityProfile {
                 .collect::<Vec<_>>()
                 .join(" AND "),
             L::Join {
+                left,
+                right,
                 kind: goose_ir::JoinKind::Regular(_),
-                on,
-                filter,
+                condition,
                 ..
-            } => on
-                .iter()
-                .map(|(l, r)| format!("{l} = {r}"))
-                .chain(filter.iter().map(ToString::to_string))
-                .collect::<Vec<_>>()
-                .join(" AND "),
+            } => {
+                let (on, filter) = goose_ir::split_join_condition(
+                    condition.as_ref(),
+                    &left.schema_ref(),
+                    &right.schema_ref(),
+                );
+                on.iter()
+                    .map(|(l, r)| format!("{l} = {r}"))
+                    .chain(filter.iter().map(ToString::to_string))
+                    .collect::<Vec<_>>()
+                    .join(" AND ")
+            }
+            L::Join {
+                left,
+                right,
+                kind: goose_ir::JoinKind::MarkIn(spec),
+                condition,
+                ..
+            } => {
+                let (mut on, filter) = goose_ir::split_join_condition(
+                    condition.as_ref(),
+                    &left.schema_ref(),
+                    &right.schema_ref(),
+                );
+                on.push((spec.left_expr.clone(), spec.right_expr.clone()));
+                on.iter()
+                    .map(|(l, r)| format!("{l} = {r}"))
+                    .chain(filter.iter().map(ToString::to_string))
+                    .collect::<Vec<_>>()
+                    .join(" AND ")
+            }
             _ => String::new(),
         };
         if !detail.is_empty() {

@@ -250,9 +250,8 @@ fn subquery_join_charges_build_and_probe_while_both_inputs_are_live() {
     let join = LogicalPlan::Join {
         left: Box::new(scan("needle")),
         right: Box::new(scan("member")),
-        kind: goose_ir::JoinKind::Regular(JoinType::LeftMarkIn),
-        on: vec![(col("needle"), col("member"))],
-        filter: None,
+        kind: goose_ir::JoinKind::mark_in(col("needle"), col("member")),
+        condition: None,
         schema: Schema::new(vec![
             Field::new("needle", DataType::Utf8, false),
             Field::new("present", DataType::Boolean, true),
@@ -379,8 +378,7 @@ fn memory_pool_enforces_limit_and_releases_across_stateful_operators() {
                 ]),
             }),
             kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-            on: vec![(col("k"), col("rk"))],
-            filter: None,
+            condition: Some(col("k").eq(col("rk"))),
             schema: join_schema,
         }))
         .unwrap();
@@ -1810,22 +1808,24 @@ fn reversed_semi_join_falls_back_to_grace_spill_when_wide_keys_overflow() {
     let probe_rows = 16usize;
     let build_rows = 8_192usize;
     let pad = "x".repeat(512);
-    let wide_batch = |rows: usize, distinct: usize| {
+    let small_schema = schema.clone().with_global_ids();
+    let big_schema = schema.clone().with_global_ids();
+    let wide_batch = |batch_schema: &Schema, rows: usize, distinct: usize| {
         let ids: Vec<_> = (0..rows as i64).map(ScalarValue::Int64).collect();
         let texts: Vec<_> = (0..rows)
             .map(|i| ScalarValue::Utf8(format!("{pad}_{:05}", i % distinct)))
             .collect();
-        make_batch(&schema, vec![ids, texts])
+        make_batch(batch_schema, vec![ids, texts])
     };
     let small_source = Arc::new(MemoryTableSource::new(
         "small",
-        schema.clone(),
-        vec![wide_batch(probe_rows, 16)],
+        small_schema.clone(),
+        vec![wide_batch(&small_schema, probe_rows, 16)],
     )) as Arc<dyn TableSource>;
     let big_source = Arc::new(MemoryTableSource::new(
         "big",
-        schema.clone(),
-        vec![wide_batch(build_rows, 10)],
+        big_schema.clone(),
+        vec![wide_batch(&big_schema, build_rows, 10)],
     )) as Arc<dyn TableSource>;
     let catalog: HashMap<String, Arc<dyn TableSource>> =
         HashMap::from([("small".into(), small_source), ("big".into(), big_source)]);
@@ -1837,18 +1837,20 @@ fn reversed_semi_join_falls_back_to_grace_spill_when_wide_keys_overflow() {
         left: Box::new(LogicalPlan::Filter {
             input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
                 "small",
-                schema.clone(),
+                small_schema.clone(),
             ))),
-            predicate: col("id").lt(goose_ir::lit(ScalarValue::Int64(10))),
+            predicate: goose_ir::col_ref(small_schema.field(0))
+                .lt(goose_ir::lit(ScalarValue::Int64(10))),
         }),
         right: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
             "big",
-            schema.clone(),
+            big_schema.clone(),
         ))),
         kind: goose_ir::JoinKind::Regular(join_type),
-        on: vec![(col("txt"), col("txt"))],
-        filter: None,
-        schema: schema.clone(),
+        condition: Some(
+            goose_ir::col_ref(small_schema.field(1)).eq(goose_ir::col_ref(big_schema.field(1))),
+        ),
+        schema: small_schema.clone(),
     };
     // A semi join builds the ten preserved rows instead. An anti join keeps the
     // reversed membership build, which spills the wide keys of the larger input.
@@ -2003,8 +2005,7 @@ fn multi_driver_pull_stream_bounds_inflight_channel_charge_to_one_batch() {
             right_schema,
         ))),
         kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-        on: vec![(col("lk"), col("rk"))],
-        filter: None,
+        condition: Some(col("lk").eq(col("rk"))),
         schema: joined_schema,
     };
     let plan = PhysicalPlanner::new(&config, &catalog).plan(&join).unwrap();

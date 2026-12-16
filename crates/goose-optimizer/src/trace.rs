@@ -697,24 +697,35 @@ fn inspect_plan(
             }
         }
         LogicalPlan::Join {
-            kind: goose_ir::JoinKind::Regular(join_type),
-            on,
-            filter,
+            left,
+            right,
+            kind,
+            condition,
             ..
         } => {
             inv.joins += 1;
-            match join_type {
-                JoinType::Inner => inv.inner_joins += 1,
-                JoinType::Left | JoinType::Right | JoinType::Full => inv.outer_joins += 1,
+            match kind.schema_join_type() {
+                JoinType::Inner if !kind.is_asof() => inv.inner_joins += 1,
+                JoinType::Left | JoinType::Right | JoinType::Full if !kind.is_asof() => {
+                    inv.outer_joins += 1;
+                }
                 _ => {}
             }
-            for (l, r) in on {
-                collect_expr_subqueries(l, &mut inv.subqueries);
-                collect_expr_subqueries(r, &mut inv.subqueries);
+            if let Some(spec) = kind.as_mark_in() {
+                collect_expr_subqueries(&spec.left_expr, &mut inv.subqueries);
+                collect_expr_subqueries(&spec.right_expr, &mut inv.subqueries);
+            } else if let Some(spec) = kind.as_asof() {
+                collect_expr_subqueries(&spec.left_time, &mut inv.subqueries);
+                collect_expr_subqueries(&spec.right_time, &mut inv.subqueries);
             }
-            if let Some(f) = filter {
-                inv.join_residual_filters += 1;
-                collect_expr_subqueries(f, &mut inv.subqueries);
+            if let Some(cond) = condition {
+                collect_expr_subqueries(cond, &mut inv.subqueries);
+                let (ls, rs) = (left.schema_ref(), right.schema_ref());
+                let (_, residual) =
+                    crate::rules::bindings::split_join_condition_infallible(Some(cond), &ls, &rs);
+                if residual.is_some() {
+                    inv.join_residual_filters += 1;
+                }
             }
         }
         LogicalPlan::Aggregate {

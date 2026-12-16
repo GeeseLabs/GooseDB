@@ -506,10 +506,9 @@ fn push_node(
             left,
             right,
             kind: goose_ir::JoinKind::Regular(join_type),
-            on,
-            filter,
+            condition,
             ..
-        } if filter.as_ref().is_some_and(|p| {
+        } if condition.as_ref().is_some_and(|p| {
             !expr_has_subquery_or_outer(p)
                 && if allow_inverse {
                     expr_is_infallible(p, Some(&left.schema().merge(&right.schema())))
@@ -530,23 +529,27 @@ fn push_node(
             // Preserve errors from both evaluation domains; on blocked outer-join
             // paths (`!allow_inverse`), stay within `main`'s structural eligibility
             // so newly pushed ON predicates cannot enter fallible outer targets.
+            let (ls, rs) = (left.schema_ref(), right.schema_ref());
             let eligible = if allow_inverse {
-                join_exprs_safe(&left.schema_ref(), &right.schema_ref(), on, None)
+                join_exprs_safe(&ls, &rs, condition.as_ref())
                     && analysis.is_safe_plan(left, scope)
                     && analysis.is_safe_plan(right, scope)
             } else {
+                let (on, _) =
+                    goose_ir::split_join_condition_with(condition.as_ref(), &ls, &rs, |_| true);
                 on.iter().all(|(l, r)| {
                     l.is_infallible() && r.is_infallible() && l.get_type() == r.get_type()
                 }) && super::equivalence::plan_is_structurally_infallible(left, structural_scope)
                     && super::equivalence::plan_is_structurally_infallible(right, structural_scope)
             };
+            drop((ls, rs));
             if !eligible {
                 return Ok((Transformed::no(node), None));
             }
             let columns = JoinColumns::new(left, right, None);
             let mut legacy_keys = None;
             let (mut l, mut r, mut keep) = (vec![], vec![], vec![]);
-            for c in split_conjunction(filter.take().unwrap()) {
+            for c in split_conjunction(condition.take().unwrap()) {
                 let side = columns.side(&c);
                 let legacy_ok = allow_inverse || {
                     let (lk, rk) = legacy_key_sets(&mut legacy_keys, &columns);
@@ -558,7 +561,7 @@ fn push_node(
                     _ => keep.push(c),
                 }
             }
-            *filter = combine_conjunction(keep);
+            *condition = combine_conjunction(keep);
             let changed = push_child_filter_tracked(left, l, analysis)
                 | push_child_filter_tracked(right, r, analysis);
             Ok((
@@ -728,21 +731,17 @@ pub(super) fn existing_filter_nodes(mut plan: &LogicalPlan) -> usize {
             LogicalPlan::Join {
                 left,
                 right,
-                kind: goose_ir::JoinKind::Regular(_),
-                on,
-                filter,
+                kind,
+                condition,
                 ..
             } => {
-                for (a, b) in on {
+                if !kind.is_asof()
+                    && let Some(cond) = condition
+                {
                     if total > 0 {
                         total += 1;
                     }
-                    total += 1;
-                    a.any_expr(&mut |_| {
-                        total += 1;
-                        total >= MAX_SUBSTITUTED_PREDICATE_NODES
-                    });
-                    b.any_expr(&mut |_| {
+                    cond.any_expr(&mut |_| {
                         total += 1;
                         total >= MAX_SUBSTITUTED_PREDICATE_NODES
                     });
@@ -750,32 +749,6 @@ pub(super) fn existing_filter_nodes(mut plan: &LogicalPlan) -> usize {
                         return MAX_SUBSTITUTED_PREDICATE_NODES;
                     }
                 }
-                if let Some(f) = filter {
-                    if total > 0 {
-                        total += 1;
-                    }
-                    f.any_expr(&mut |_| {
-                        total += 1;
-                        total >= MAX_SUBSTITUTED_PREDICATE_NODES
-                    });
-                    if total >= MAX_SUBSTITUTED_PREDICATE_NODES {
-                        return MAX_SUBSTITUTED_PREDICATE_NODES;
-                    }
-                }
-                let branch_max = existing_filter_nodes(left).max(existing_filter_nodes(right));
-                if total > 0 && branch_max > 0 {
-                    total += 1;
-                }
-                return total
-                    .saturating_add(branch_max)
-                    .min(MAX_SUBSTITUTED_PREDICATE_NODES);
-            }
-            LogicalPlan::Join {
-                left,
-                right,
-                kind: goose_ir::JoinKind::Asof(_),
-                ..
-            } => {
                 let branch_max = existing_filter_nodes(left).max(existing_filter_nodes(right));
                 if total > 0 && branch_max > 0 {
                     total += 1;
@@ -1535,12 +1508,11 @@ fn is_cross_side_in_join(
                 left: il,
                 right: ir,
                 kind: goose_ir::JoinKind::Regular(JoinType::Inner | JoinType::Cross),
-                on: ion,
-                filter: ifilt,
+                condition: icond,
                 ..
             } => {
-                if (!ion.is_empty() || ifilt.is_some())
-                    && !join_exprs_safe(&il.schema_ref(), &ir.schema_ref(), ion, ifilt.as_ref())
+                if icond.is_some()
+                    && !join_exprs_safe(&il.schema_ref(), &ir.schema_ref(), icond.as_ref())
                 {
                     break false;
                 }
@@ -1589,7 +1561,7 @@ fn reserve_set_copies(plan: &LogicalPlan, remaining: &mut usize) -> Result<(), (
         }
         LogicalPlan::Join {
             kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi | JoinType::LeftAnti),
-            filter: Some(_),
+            condition: Some(_),
             ..
         } => {
             *remaining = remaining.checked_sub(2).ok_or(())?;
@@ -1652,7 +1624,7 @@ fn push_filter_through(
         LogicalPlan::Union { .. }
             | LogicalPlan::Join {
                 kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi | JoinType::LeftAnti),
-                filter: Some(_),
+                condition: Some(_),
                 ..
             }
     ) {
@@ -2144,16 +2116,18 @@ fn push_filter_through(
         LogicalPlan::Join {
             left,
             right,
-            kind: goose_ir::JoinKind::Regular(join_type),
-            on,
-            filter,
+            kind,
+            condition,
             schema,
         } => {
+            let Some(mut join_type) = kind.non_asof_join_type() else {
+                unreachable!("asof handled above");
+            };
             // A WHERE restriction may remove a pair before its ON residual runs.
-            if !join_exprs_safe(&left.schema_ref(), &right.schema_ref(), on, filter.as_ref()) {
+            if !join_exprs_safe(&left.schema_ref(), &right.schema_ref(), condition.as_ref()) {
                 return Ok((Transformed::no(wrap_filter(input, conjuncts)), None));
             }
-            let columns = JoinColumns::new(left, right, Some((schema, *join_type)));
+            let columns = JoinColumns::new(left, right, Some((schema, join_type)));
             let mut single_right_at_most_one = None;
             let mut push_left = Vec::new();
             let mut push_right = Vec::new();
@@ -2165,15 +2139,21 @@ fn push_filter_through(
                 let right = ExprKey::new(b, &columns.right_schema)?;
                 Some((left, right))
             };
-            let mut existing_on: Option<HashSet<_>> = None;
-            let mut existing_filter: Option<HashSet<_>> = None;
+            type SplitState = (
+                Vec<(Expr, Expr)>,
+                Vec<Expr>,
+                HashSet<(ExprKey, ExprKey)>,
+                HashSet<ExprKey>,
+            );
+            let mut split_state: Option<SplitState> = None;
+            let mut condition_dirty = false;
             let mut legacy_keys: Option<(HashSet<ColumnId>, HashSet<ColumnId>)> = None;
             let mut null_safe_mirror: Option<(bool, HashMap<usize, usize>)> = None;
 
             for c in conjuncts {
                 let side = columns.side(&c);
                 if !expr_is_infallible(&c, Some(schema)) {
-                    if saw_fallible_keep || !matches!(*join_type, JoinType::Inner | JoinType::Cross)
+                    if saw_fallible_keep || !matches!(join_type, JoinType::Inner | JoinType::Cross)
                     {
                         saw_fallible_keep |= !expr_is_total_for_filter(&c, schema);
                         keep_above.push(c);
@@ -2228,7 +2208,7 @@ fn push_filter_through(
                             && analysis.is_safe_plan(left, scope)
                             && analysis.is_safe_plan(right, scope);
                         if matches!(
-                            *join_type,
+                            join_type,
                             JoinType::Inner | JoinType::Cross | JoinType::Left
                         ) && let Some(p) = side_predicate_by(&c, schema, |e| {
                             columns.side(e) == JoinSide::Left
@@ -2241,7 +2221,7 @@ fn push_filter_through(
                             pushed_any = true;
                         }
                         if matches!(
-                            *join_type,
+                            join_type,
                             JoinType::Inner | JoinType::Cross | JoinType::Right
                         ) && let Some(p) = side_predicate_by(&c, schema, |e| {
                             columns.side(e) == JoinSide::Right
@@ -2271,7 +2251,7 @@ fn push_filter_through(
                         continue;
                     }
                 }
-                match (side, *join_type) {
+                match (side, join_type) {
                     (
                         JoinSide::Left,
                         JoinType::Inner
@@ -2283,7 +2263,7 @@ fn push_filter_through(
                         | JoinType::LeftSemi
                         | JoinType::LeftAnti,
                     ) => {
-                        if *join_type == JoinType::Single
+                        if join_type == JoinType::Single
                             && !*single_right_at_most_one.get_or_insert_with(|| {
                                 #[cfg(test)]
                                 TEST_SINGLE_RIGHT_DERIVATIONS.with(|c| c.set(c.get() + 1));
@@ -2305,13 +2285,13 @@ fn push_filter_through(
                                 continue;
                             }
                         }
-                        if matches!(*join_type, JoinType::LeftSemi | JoinType::LeftAnti)
-                            && filter.is_some()
+                        if matches!(join_type, JoinType::LeftSemi | JoinType::LeftAnti)
+                            && condition.is_some()
                         {
                             let (has_null_safe, ns_map) =
                                 null_safe_mirror.get_or_insert_with(|| {
                                     null_safe_left_to_right_map(
-                                        filter.as_ref(),
+                                        condition.as_ref(),
                                         &columns.left_schema,
                                         &columns.right_schema,
                                     )
@@ -2380,13 +2360,31 @@ fn push_filter_through(
                                 keep_above.push(c);
                                 continue;
                             };
-                            let on_index = existing_on.get_or_insert_with(|| {
-                                on.iter().filter_map(|(a, b)| key_pair(a, b)).collect()
+                            let (cur_on, _, on_index, _) = split_state.get_or_insert_with(|| {
+                                let (cur_on, cur_res) =
+                                    super::bindings::split_join_condition_infallible(
+                                        condition.as_ref(),
+                                        &columns.left_schema,
+                                        &columns.right_schema,
+                                    );
+                                let cur_res_parts =
+                                    cur_res.map(split_conjunction).unwrap_or_default();
+                                let on_idx =
+                                    cur_on.iter().filter_map(|(a, b)| key_pair(a, b)).collect();
+                                let res_idx = cur_res_parts
+                                    .iter()
+                                    .filter_map(|part| ExprKey::new(part, schema))
+                                    .collect();
+                                (cur_on, cur_res_parts, on_idx, res_idx)
                             });
                             if on_index.insert(norm_pair) {
-                                on.push(keys);
+                                cur_on.push(keys);
+                                condition_dirty = true;
                             }
-                            *join_type = JoinType::Inner;
+                            if let goose_ir::JoinKind::Regular(jt) = kind {
+                                *jt = JoinType::Inner;
+                            }
+                            join_type = JoinType::Inner;
                         } else {
                             if saw_fallible_keep {
                                 keep_above.push(c);
@@ -2406,19 +2404,27 @@ fn push_filter_through(
                                 keep_above.push(c);
                                 continue;
                             };
-                            let filter_index = existing_filter.get_or_insert_with(|| {
-                                filter
-                                    .iter()
-                                    .cloned()
-                                    .flat_map(split_conjunction)
-                                    .filter_map(|part| ExprKey::new(&part, schema))
-                                    .collect()
-                            });
-                            if filter_index.insert(nc) {
-                                *filter = Some(match filter.take() {
-                                    Some(prev) => prev.and(c),
-                                    None => c,
+                            let (_, cur_res, _, filter_index) =
+                                split_state.get_or_insert_with(|| {
+                                    let (cur_on, cur_res) =
+                                        super::bindings::split_join_condition_infallible(
+                                            condition.as_ref(),
+                                            &columns.left_schema,
+                                            &columns.right_schema,
+                                        );
+                                    let cur_res_parts =
+                                        cur_res.map(split_conjunction).unwrap_or_default();
+                                    let on_idx =
+                                        cur_on.iter().filter_map(|(a, b)| key_pair(a, b)).collect();
+                                    let res_idx = cur_res_parts
+                                        .iter()
+                                        .filter_map(|part| ExprKey::new(part, schema))
+                                        .collect();
+                                    (cur_on, cur_res_parts, on_idx, res_idx)
                                 });
+                            if filter_index.insert(nc) {
+                                cur_res.push(c);
+                                condition_dirty = true;
                             }
                         }
                     }
@@ -2440,6 +2446,9 @@ fn push_filter_through(
                 ));
             }
 
+            if condition_dirty && let Some((cur_on, cur_res, _, _)) = split_state {
+                *condition = goose_ir::join_condition(cur_on, combine_conjunction(cur_res));
+            }
             push_child_filter_tracked(left, push_left, analysis);
             push_child_filter_tracked(right, push_right, analysis);
             Ok((Transformed::yes(wrap_filter(input, keep_above)), None))
@@ -3324,7 +3333,13 @@ mod tests {
             vec![],
             Some(cond),
         ));
-        assert!(matches!(out, LogicalPlan::Join { filter: None, .. }));
+        assert!(matches!(
+            out,
+            LogicalPlan::Join {
+                condition: None,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -3489,11 +3504,22 @@ mod tests {
         );
         let (out, changed) = PredicatePushdown.optimize(filter(input, pred)).unwrap();
         assert!(changed);
-        let LogicalPlan::Join { on, filter, .. } = &out else {
+        let LogicalPlan::Join {
+            left,
+            right,
+            condition,
+            ..
+        } = &out
+        else {
             panic!()
         };
-        assert_eq!(on, &vec![(xl.clone(), xr.clone()), (xl.clone(), xs)]);
-        assert_eq!(filter, &Some(xl.clone().lt(xr.clone()).and(xr.lt(xl))));
+        let (on, filter) = crate::rules::bindings::split_join_condition_infallible(
+            condition.as_ref(),
+            &left.schema_ref(),
+            &right.schema_ref(),
+        );
+        assert_eq!(on, vec![(xl.clone(), xr.clone()), (xl.clone(), xs)]);
+        assert_eq!(filter, Some(xl.clone().lt(xr.clone()).and(xr.lt(xl))));
     }
 
     #[test]
@@ -3955,9 +3981,20 @@ mod tests {
             .optimize(filter(wide_join, wide_eqs))
             .unwrap();
         assert!(wide_changed);
-        let LogicalPlan::Join { on, .. } = &wide_out else {
+        let LogicalPlan::Join {
+            left,
+            right,
+            condition,
+            ..
+        } = &wide_out
+        else {
             panic!("{wide_out}")
         };
+        let (on, _) = crate::rules::bindings::split_join_condition_infallible(
+            condition.as_ref(),
+            &left.schema_ref(),
+            &right.schema_ref(),
+        );
         assert_eq!(on.len(), 500);
 
         // 7. Window counts toward existing_filter_nodes for Project pushdown budget.
@@ -4104,8 +4141,7 @@ mod tests {
             left: Box::new(tree.clone()),
             right: Box::new(tree),
             kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi),
-            on: vec![],
-            filter: Some(goose_ir::binary(
+            condition: Some(goose_ir::binary(
                 col("s"),
                 BinaryOp::IsNotDistinctFrom,
                 col("s"),
@@ -4151,8 +4187,7 @@ mod tests {
                 left: Box::new(left),
                 right: Box::new(right),
                 kind: goose_ir::JoinKind::Regular(join_type),
-                on: vec![],
-                filter: key_filter,
+                condition: key_filter,
                 schema: ls.clone(),
             };
             let set = LogicalPlan::distinct(join);
@@ -4916,8 +4951,7 @@ mod tests {
             left: Box::new(safe_left),
             right: Box::new(bad_right),
             kind: goose_ir::JoinKind::Regular(JoinType::Cross),
-            on: vec![],
-            filter: None,
+            condition: None,
             schema: cj_schema,
         };
         let cj_filter = LogicalPlan::Filter {
@@ -4999,8 +5033,7 @@ mod tests {
             left: Box::new(bad_left_sub),
             right: Box::new(safe_right_sub),
             kind: goose_ir::JoinKind::Regular(JoinType::Cross),
-            on: vec![],
-            filter: None,
+            condition: None,
         };
         let cj_sub_filter = LogicalPlan::Filter {
             input: Box::new(cj_sub),
@@ -5144,8 +5177,7 @@ mod tests {
                 left: Box::new(fallible_left),
                 right: Box::new(right_vals),
                 kind: goose_ir::JoinKind::Regular(JoinType::Cross),
-                on: vec![],
-                filter: None,
+                condition: None,
                 schema: cj_schema,
             }),
             predicate: goose_ir::binary(
@@ -5187,8 +5219,7 @@ mod tests {
                 left: Box::new(stacked_x),
                 right: Box::new(right_y),
                 kind: goose_ir::JoinKind::Regular(JoinType::Cross),
-                on: vec![],
-                filter: None,
+                condition: None,
                 schema: stacked_schema,
             }),
             predicate: goose_ir::binary(
@@ -5283,8 +5314,7 @@ mod tests {
                     left: Box::new(c25_ref),
                     right: Box::new(rk),
                     kind: goose_ir::JoinKind::Regular(JoinType::Cross),
-                    on: vec![],
-                    filter: None,
+                    condition: None,
                     schema: c25_schema,
                 }),
                 predicate: goose_ir::binary(
@@ -5363,8 +5393,7 @@ mod tests {
                 left: Box::new(deep_topn),
                 right: Box::new(ry5),
                 kind: goose_ir::JoinKind::Regular(JoinType::Cross),
-                on: vec![],
-                filter: None,
+                condition: None,
                 schema: deep_topn_schema,
             }),
             predicate: five_eqs,
@@ -5412,8 +5441,7 @@ mod tests {
                 left: Box::new(chain),
                 right: Box::new(leaf),
                 kind: goose_ir::JoinKind::Regular(JoinType::Cross),
-                on: vec![],
-                filter: None,
+                condition: None,
                 schema: s,
             };
         }
@@ -5518,8 +5546,7 @@ mod tests {
                 left: Box::new(chain),
                 right: Box::new(rhs),
                 kind: goose_ir::JoinKind::Regular(JoinType::Cross),
-                on: vec![],
-                filter: None,
+                condition: None,
             };
             chain = LogicalPlan::Project {
                 input: Box::new(join),
@@ -5541,8 +5568,7 @@ mod tests {
             left: Box::new(limited),
             right: Box::new(b_rhs),
             kind: goose_ir::JoinKind::Regular(JoinType::Cross),
-            on: vec![],
-            filter: None,
+            condition: None,
         };
         let pred = col("k")
             .eq(lit(1i64))
@@ -5748,8 +5774,7 @@ mod tests {
             left: Box::new(proj),
             right: Box::new(rhs),
             kind: goose_ir::JoinKind::Regular(JoinType::Cross),
-            on: vec![],
-            filter: None,
+            condition: None,
         };
         let rx = col_typed(Some("r".into()), "x", DataType::Int64);
         let b = col_typed(None, "b", DataType::Int64);

@@ -573,18 +573,30 @@ pub fn join_rows(
     plan: &LogicalPlan,
     left_rows: CardinalityEstimate,
     right_rows: CardinalityEstimate,
+    ndv: impl FnMut(&LogicalPlan, &Expr) -> Option<u64>,
+) -> CardinalityEstimate {
+    join_rows_with_split(plan, left_rows, right_rows, ndv, |cond, left, right| {
+        crate::plan::split_join_condition(cond, &left.schema_ref(), &right.schema_ref())
+    })
+}
+
+pub fn join_rows_with_split(
+    plan: &LogicalPlan,
+    left_rows: CardinalityEstimate,
+    right_rows: CardinalityEstimate,
     mut ndv: impl FnMut(&LogicalPlan, &Expr) -> Option<u64>,
+    split: impl FnOnce(Option<&Expr>, &LogicalPlan, &LogicalPlan) -> (Vec<(Expr, Expr)>, Option<Expr>),
 ) -> CardinalityEstimate {
     match plan {
         LogicalPlan::Join {
             left,
             right,
             kind,
-            on,
-            filter,
+            condition,
             ..
         } => match kind {
             crate::JoinKind::Regular(join_type) => {
+                let (on, filter) = split(condition.as_ref(), left, right);
                 let keys: Vec<_> = on
                     .iter()
                     .map(|(lk, rk)| (ndv(left, lk), ndv(right, rk)))
@@ -598,6 +610,7 @@ pub fn join_rows(
                     filter.as_ref(),
                 )
             }
+            crate::JoinKind::MarkIn(_) => left_rows,
             crate::JoinKind::Asof(asof) => CardinalityEstimate {
                 est_rows: if asof.join_type == crate::AsofJoinType::Inner
                     && right_rows.est_rows == 0.0

@@ -477,8 +477,7 @@ impl SqlBinder<'_> {
                 left: Box::new(input),
                 right: Box::new(idx_values),
                 kind: JoinKind::Regular(JoinType::Cross),
-                on: Vec::new(),
-                filter: None,
+                condition: None,
                 schema: cross_schema,
             };
             let idx_col = col_ref(&idx_field);

@@ -286,12 +286,15 @@ pub(super) fn rewrite(mut p: LogicalPlan) -> Transformed<LogicalPlan> {
         LogicalPlan::Join {
             left,
             right,
-            on,
+            condition,
             kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-            filter,
             schema,
         } => {
-            let offset = left.schema_ref().len();
+            let (ls, rs) = (left.schema_ref(), right.schema_ref());
+            let (on, filter) =
+                super::bindings::split_join_condition_infallible(condition.as_ref(), &ls, &rs);
+            let offset = ls.len();
+            drop((ls, rs));
             let l = strengthen(
                 left,
                 on.iter().map(|(e, _)| e),
@@ -315,8 +318,7 @@ pub(super) fn rewrite(mut p: LogicalPlan) -> Transformed<LogicalPlan> {
 struct ProjectedLeft<'a> {
     a: &'a LogicalPlan,
     b: &'a LogicalPlan,
-    on: &'a [(Expr, Expr)],
-    filter: &'a Option<Expr>,
+    condition: Option<&'a Expr>,
     ab: &'a Schema,
     slot_map: Vec<usize>,
 }
@@ -327,8 +329,7 @@ fn unwrap_projected_left(plan: &LogicalPlan) -> Option<ProjectedLeft<'_>> {
         left: a,
         right: b,
         kind: goose_ir::JoinKind::Regular(JoinType::Left),
-        on: outer_on,
-        filter: outer_filter,
+        condition: outer_condition,
         schema: ab,
     } = plan
     else {
@@ -337,8 +338,7 @@ fn unwrap_projected_left(plan: &LogicalPlan) -> Option<ProjectedLeft<'_>> {
     Some(ProjectedLeft {
         a,
         b,
-        on: outer_on,
-        filter: outer_filter,
+        condition: outer_condition.as_ref(),
         ab,
         slot_map,
     })
@@ -351,18 +351,22 @@ fn inner_below_left(plan: &LogicalPlan) -> Option<LogicalPlan> {
         left,
         right,
         kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-        on,
-        filter,
+        condition,
         schema,
     } = plan
     else {
         return None;
     };
+    let (on, _) = super::bindings::split_join_condition_infallible(
+        condition.as_ref(),
+        &left.schema_ref(),
+        &right.schema_ref(),
+    );
     if on.is_empty() {
         return None;
     }
-    push_inner_below_left_side(left, right, true, on, filter, schema)
-        .or_else(|| push_inner_below_left_side(right, left, false, on, filter, schema))
+    push_inner_below_left_side(left, right, true, condition.as_ref(), schema)
+        .or_else(|| push_inner_below_left_side(right, left, false, condition.as_ref(), schema))
 }
 
 fn column_at(schema: &Schema, i: usize) -> Option<Expr> {
@@ -374,8 +378,7 @@ fn push_inner_below_left_side(
     outer_side: &LogicalPlan,
     c: &LogicalPlan,
     left_is_outer: bool,
-    on: &[(Expr, Expr)],
-    filter: &Option<Expr>,
+    condition: Option<&Expr>,
     schema: &Schema,
 ) -> Option<LogicalPlan> {
     use super::bindings::map_columns;
@@ -383,8 +386,7 @@ fn push_inner_below_left_side(
     let ProjectedLeft {
         a,
         b,
-        on: outer_on,
-        filter: outer_filter,
+        condition: outer_condition,
         ab,
         slot_map,
     } = unwrap_projected_left(outer_side)?;
@@ -427,17 +429,7 @@ fn push_inner_below_left_side(
         map_columns(e, |v| column_at(to, remap(slot(v, from)?)?))
     };
     let preserved = |i: usize| (slot_map[i] < sa.len()).then_some(slot_map[i]);
-    let inner_keys = on
-        .iter()
-        .map(|(l, r)| {
-            let (ab_key, c_key) = if left_is_outer { (l, r) } else { (r, l) };
-            Some((
-                bind(ab_key, &proj_schema, &sa, &preserved)?,
-                bind(c_key, &sc, &sc, &Some)?,
-            ))
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let inner_filter = match filter {
+    let inner_condition = match condition {
         Some(e) => Some(bind(e, schema, &ac, &|i| {
             if left_is_outer {
                 if i < proj_schema.len() {
@@ -453,12 +445,8 @@ fn push_inner_below_left_side(
         })?),
         None => None,
     };
-    let left_keys = outer_on
-        .iter()
-        .map(|(l, r)| Some((bind(l, &sa, &ac, &Some)?, bind(r, &sb, &sb, &Some)?)))
-        .collect::<Option<Vec<_>>>()?;
     let shifted = |i: usize| if i < sa.len() { i } else { i + sc.len() };
-    let left_filter = match outer_filter {
+    let left_condition = match outer_condition {
         Some(e) => Some(bind(e, &sa.merge(&sb), &acb, &|i| Some(shifted(i)))?),
         None => None,
     };
@@ -473,16 +461,14 @@ fn push_inner_below_left_side(
         left: Box::new(a.clone()),
         right: Box::new(c.clone()),
         kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-        on: inner_keys,
-        filter: inner_filter,
+        condition: inner_condition,
         schema: ac,
     };
     let outer = LogicalPlan::Join {
         left: Box::new(inner),
         right: Box::new(b.clone()),
         kind: goose_ir::JoinKind::Regular(JoinType::Left),
-        on: left_keys,
-        filter: left_filter,
+        condition: left_condition,
         schema: acb,
     };
     Some(LogicalPlan::Project {
@@ -550,8 +536,7 @@ mod tests {
             left: Box::new(left),
             right: Box::new(right),
             kind: goose_ir::JoinKind::Regular(join_type),
-            on,
-            filter,
+            condition: goose_ir::join_condition(on, filter),
             schema,
         })
     }
@@ -593,7 +578,23 @@ mod tests {
             panic!("expected Left join under top Project");
         };
         assert!(
-            matches!(left.as_ref(), LogicalPlan::Join { kind: goose_ir::JoinKind::Regular(JoinType::Inner), on, .. } if on.len() == 1 && on[0].0.to_string() == "a_i" && on[0].1.to_string() == "i_k"),
+            matches!(
+                left.as_ref(),
+                LogicalPlan::Join {
+                    kind: goose_ir::JoinKind::Regular(JoinType::Inner),
+                    left: il,
+                    right: ir,
+                    condition,
+                    ..
+                } if {
+                    let (on, _) = crate::rules::bindings::split_join_condition_infallible(
+                        condition.as_ref(),
+                        &il.schema_ref(),
+                        &ir.schema_ref(),
+                    );
+                    on.len() == 1 && on[0].0.to_string() == "a_i" && on[0].1.to_string() == "i_k"
+                }
+            ),
             "expected item inner join pushed below Left, got: {left:?}"
         );
 

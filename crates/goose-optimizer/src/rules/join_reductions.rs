@@ -120,16 +120,12 @@ fn pull_scalar_cross_above_aggregate(
         left,
         right,
         kind: goose_ir::JoinKind::Regular(JoinType::Cross),
-        on,
-        filter: None,
+        condition: None,
         ..
     } = input.as_ref()
     else {
         return None;
     };
-    if !on.is_empty() {
-        return None;
-    }
     let left_props = goose_ir::properties::LogicalProperties::with_ctes(left, ctes);
     let left_one = left_props.max_rows.is_some_and(|n| n <= 1);
     let right_props = goose_ir::properties::LogicalProperties::with_ctes(right, ctes);
@@ -243,8 +239,7 @@ fn pull_scalar_cross_above_aggregate(
         left: Box::new(inner_agg),
         right: scalar.clone(),
         kind: goose_ir::JoinKind::Regular(JoinType::Cross),
-        on: vec![],
-        filter: None,
+        condition: None,
         schema: cross_schema,
     };
 
@@ -278,8 +273,7 @@ fn reduce(input: &LogicalPlan, predicate: &Expr) -> Option<LogicalPlan> {
         left,
         right,
         kind: goose_ir::JoinKind::Regular(join_type),
-        on,
-        filter: None,
+        condition,
         schema,
     } = join
     else {
@@ -287,6 +281,10 @@ fn reduce(input: &LogicalPlan, predicate: &Expr) -> Option<LogicalPlan> {
     };
     let ls = left.schema();
     let rs = right.schema();
+    let (on, None) = super::bindings::split_join_condition_infallible(condition.as_ref(), &ls, &rs)
+    else {
+        return None;
+    };
     if ls
         .fields
         .iter()
@@ -324,8 +322,7 @@ fn reduce(input: &LogicalPlan, predicate: &Expr) -> Option<LogicalPlan> {
                 left: left.clone(),
                 right: right.clone(),
                 kind: goose_ir::JoinKind::Regular(JoinType::LeftAnti),
-                on: on.clone(),
-                filter: None,
+                condition: condition.clone(),
                 schema: ls.clone(),
             };
             let exprs = slots
@@ -379,16 +376,14 @@ fn reduce(input: &LogicalPlan, predicate: &Expr) -> Option<LogicalPlan> {
                 left: Box::new(LogicalPlan::one_row()),
                 right: right.clone(),
                 kind: goose_ir::JoinKind::Regular(JoinType::Single),
-                on: vec![],
-                filter: None,
+                condition: None,
                 schema: Schema::new(vec![field.clone()]),
             };
             LogicalPlan::Join {
                 left: left.clone(),
                 right: Box::new(scalar),
                 kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-                on: vec![(key, col_ref(field))],
-                filter: None,
+                condition: Some(key.eq(col_ref(field))),
                 schema: schema.clone(),
             }
         }
@@ -430,8 +425,7 @@ mod tests {
         let join = goose_ir::test_support::bind_test_plan(LogicalPlan::Join {
             left: Box::new(left),
             right: Box::new(right),
-            on: vec![(col("lk"), col("rk"))],
-            filter: None,
+            condition: Some(col("lk").eq(col("rk"))),
             kind: goose_ir::JoinKind::Regular(JoinType::Left),
             schema,
         });
@@ -480,8 +474,7 @@ mod tests {
             left: Box::new(fact),
             right: Box::new(scalar),
             kind: goose_ir::JoinKind::Regular(JoinType::Cross),
-            on: vec![],
-            filter: None,
+            condition: None,
         };
         let agg = goose_ir::test_support::bind_test_plan(LogicalPlan::Aggregate {
             input: Box::new(cross),
@@ -530,8 +523,7 @@ mod tests {
                 left: Box::new(left),
                 right: Box::new(right),
                 kind: goose_ir::JoinKind::Regular(JoinType::Left),
-                on: vec![(col(key), col(other))],
-                filter: None,
+                condition: Some(col(key).eq(col(other))),
             }
         };
         let right = left_join(scan("r"), scan("payload"), "r", "payload");
@@ -542,8 +534,8 @@ mod tests {
         let check = Expr::IsNull(Box::new(payload_col));
         assert!(reduce(&join, &check).is_none());
         assert!(reduce(&join, &Expr::IsNull(Box::new(r_col.clone()))).is_some());
-        if let LogicalPlan::Join { on, .. } = &mut join {
-            on.clear();
+        if let LogicalPlan::Join { condition, .. } = &mut join {
+            *condition = None;
         }
         assert!(reduce(&join, &Expr::IsNull(Box::new(r_col))).is_none());
     }
@@ -565,8 +557,7 @@ mod tests {
                 left: Box::new(node),
                 right: Box::new(next),
                 kind: goose_ir::JoinKind::Regular(JoinType::Left),
-                on: vec![(col(format!("k{}", i - 1)), col(format!("k{i}")))],
-                filter: None,
+                condition: Some(col(format!("k{}", i - 1)).eq(col(format!("k{i}")))),
             };
         }
         let (out, changed) = JoinReductions

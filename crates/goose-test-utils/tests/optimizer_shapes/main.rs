@@ -73,6 +73,7 @@ fn shape_hash(plan: &LogicalPlan) -> u64 {
         match plan {
             LogicalPlan::Join { kind, .. } => match kind {
                 goose_ir::JoinKind::Regular(join_type) => (0u8, join_type).hash(h),
+                goose_ir::JoinKind::MarkIn(_) => (0u8, goose_ir::JoinType::LeftMarkIn).hash(h),
                 goose_ir::JoinKind::Asof(asof) => (1u8, asof.join_type, asof.match_op).hash(h),
             },
             LogicalPlan::Window {

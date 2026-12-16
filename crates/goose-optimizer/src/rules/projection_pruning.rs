@@ -408,14 +408,12 @@ fn collect_cte_uses<'a>(
             left,
             right,
             kind,
-            on,
-            filter,
+            condition,
             ..
         } => {
             let (left_req, right_req) = kind.input_columns(
                 (&left.schema_ref(), &right.schema_ref()),
-                on,
-                filter.as_ref(),
+                condition.as_ref(),
                 required,
             );
             collect_cte_uses(left, &left_req, found)?;
@@ -502,7 +500,7 @@ fn prune_join_input(
         && matches!(
             plan,
             LogicalPlan::Join {
-                kind: goose_ir::JoinKind::Regular(_),
+                kind: goose_ir::JoinKind::Regular(_) | goose_ir::JoinKind::MarkIn(_),
                 ..
             } | LogicalPlan::TableScan(_)
         )
@@ -711,14 +709,12 @@ fn prune(
             left,
             right,
             kind,
-            on,
-            filter,
+            condition,
             schema,
         } => {
             let (left_req, right_req) = kind.input_columns(
                 (&left.schema_ref(), &right.schema_ref()),
-                on,
-                filter.as_ref(),
+                condition.as_ref(),
                 required,
             );
             if let goose_ir::JoinKind::Asof(asof) = kind {
@@ -735,7 +731,7 @@ fn prune(
                 *schema = new_schema;
                 return Ok((plan, lc || rc || schema_changed));
             }
-            let goose_ir::JoinKind::Regular(join_type) = kind else {
+            let Some(join_type) = kind.non_asof_join_type() else {
                 unreachable!("asof handled above");
             };
 
@@ -743,38 +739,40 @@ fn prune(
             let (new_right, rc) = prune_join_input(right.take(), &right_req, uses)?;
             let ls = new_left.schema();
             let rs = new_right.schema();
-            if matches!(join_type, JoinType::Left | JoinType::Right)
-                && filter.as_ref().is_none_or(Expr::is_infallible)
-            {
-                let preserve_left = *join_type == JoinType::Left;
-                let (kept, other, nullable) = if preserve_left {
-                    (&ls, &rs, &new_right)
-                } else {
-                    (&rs, &ls, &new_left)
-                };
-                let kept_index = slot_index(kept);
-                let other_index = slot_index(other);
-                if required.iter().all(|&k| {
-                    kept_index.first_by_id(k).is_some() && other_index.first_by_id(k).is_none()
-                }) {
-                    let keys = on
-                        .iter()
-                        .map(|(l, r)| {
-                            let (key, unique) = if preserve_left { (l, r) } else { (r, l) };
-                            if may_fail(key, kept)
-                                || key.data_type(kept).ok()? != unique.data_type(other).ok()?
-                            {
-                                return None;
-                            }
-                            other_index.unique_slot(unique)
-                        })
-                        .collect::<Option<Vec<_>>>();
-                    if keys.is_some_and(|k| {
-                        let facts = LogicalProperties::in_scope(nullable, &uses.facts);
-                        facts.infallible && facts.unique_on(&k)
+            if matches!(join_type, JoinType::Left | JoinType::Right) {
+                let (on, filter) =
+                    super::bindings::split_join_condition_infallible(condition.as_ref(), &ls, &rs);
+                if filter.as_ref().is_none_or(Expr::is_infallible) {
+                    let preserve_left = join_type == JoinType::Left;
+                    let (kept, other, nullable) = if preserve_left {
+                        (&ls, &rs, &new_right)
+                    } else {
+                        (&rs, &ls, &new_left)
+                    };
+                    let kept_index = slot_index(kept);
+                    let other_index = slot_index(other);
+                    if required.iter().all(|&k| {
+                        kept_index.first_by_id(k).is_some() && other_index.first_by_id(k).is_none()
                     }) {
-                        let preserved = if preserve_left { new_left } else { new_right };
-                        return Ok((prune(preserved, required, uses)?.0, true));
+                        let keys = on
+                            .iter()
+                            .map(|(l, r)| {
+                                let (key, unique) = if preserve_left { (l, r) } else { (r, l) };
+                                if may_fail(key, kept)
+                                    || key.data_type(kept).ok()? != unique.data_type(other).ok()?
+                                {
+                                    return None;
+                                }
+                                other_index.unique_slot(unique)
+                            })
+                            .collect::<Option<Vec<_>>>();
+                        if keys.is_some_and(|k| {
+                            let facts = LogicalProperties::in_scope(nullable, &uses.facts);
+                            facts.infallible && facts.unique_on(&k)
+                        }) {
+                            let preserved = if preserve_left { new_left } else { new_right };
+                            return Ok((prune(preserved, required, uses)?.0, true));
+                        }
                     }
                 }
             }
@@ -1228,8 +1226,7 @@ mod tests {
                     right.clone(),
                 ))),
                 kind: goose_ir::JoinKind::Regular(JoinType::Right),
-                on: vec![(col_ref(left.field(0)), col_ref(right.field(0)))],
-                filter: None,
+                condition: Some(col_ref(left.field(0)).eq(col_ref(right.field(0)))),
                 schema: left.merge(&right),
             };
             let (plan, _) =

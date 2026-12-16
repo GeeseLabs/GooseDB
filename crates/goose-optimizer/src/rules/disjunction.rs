@@ -362,8 +362,7 @@ mod tests {
                 left: Box::new(l),
                 right: Box::new(r),
                 kind: goose_ir::JoinKind::Regular(jt),
-                on: vec![],
-                filter: None,
+                condition: None,
                 schema,
             };
             let filtered = goose_ir::test_support::bind_test_plan(LogicalPlan::Filter {

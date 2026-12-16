@@ -70,6 +70,12 @@ impl StatisticsProvider for CatalogStatsOverlay<'_> {
             .or_else(|| self.stats?.column_distinct_count(table, col))
     }
 
+    fn integer_bounds(&self, table: &str, col: &str) -> Option<(i128, i128)> {
+        self.stats
+            .and_then(|s| s.integer_bounds(table, col))
+            .or_else(|| self.catalog.get(table)?.integer_bounds(col))
+    }
+
     fn equality_rows(&self, table: &str, col: &str, value: &goose_ir::ScalarValue) -> Option<f64> {
         // Source split frequencies only apply to single-equality scans via `split_equality_rows`.
         self.stats?.equality_rows(table, col, value)

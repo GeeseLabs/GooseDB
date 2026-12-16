@@ -267,8 +267,7 @@ fn combine_set_operation(
             left: Box::new(left),
             right: Box::new(right),
             kind: JoinKind::Regular(join_type),
-            on: Vec::new(),
-            filter: key_filter,
+            condition: key_filter,
             schema: l_schema.clone(),
         };
         if l_schema.is_empty() {
@@ -319,8 +318,7 @@ fn combine_set_operation(
         left: Box::new(left_win),
         right: Box::new(right_win),
         kind: JoinKind::Regular(join_type),
-        on: vec![(col_ref(&l_rn), col_ref(&r_rn))],
-        filter: key_filter,
+        condition: goose_ir::join_condition(vec![(col_ref(&l_rn), col_ref(&r_rn))], key_filter),
         schema: l_win_schema,
     };
     LogicalPlan::Project {

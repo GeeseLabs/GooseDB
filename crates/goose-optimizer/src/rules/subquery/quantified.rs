@@ -97,8 +97,7 @@ impl Rewrite {
             left: Box::new(input.take()),
             right: Box::new(summary),
             kind: goose_ir::JoinKind::Regular(JoinType::Cross),
-            on: vec![],
-            filter: None,
+            condition: None,
             schema: joined,
         };
         let unknown = is_null(probe).or(binary(known, BinaryOp::Lt, rows.clone()));

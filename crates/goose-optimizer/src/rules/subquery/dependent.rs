@@ -250,8 +250,7 @@ impl DependentJoin {
                 left: Box::new(plan),
                 right: Box::new(self.domain.clone()),
                 kind: goose_ir::JoinKind::Regular(JoinType::Cross),
-                on: vec![],
-                filter: None,
+                condition: None,
                 schema: self.extended(original),
             });
         }
@@ -306,12 +305,13 @@ impl DependentJoin {
             LogicalPlan::Join {
                 left,
                 right,
-                kind: goose_ir::JoinKind::Regular(join_type),
-                on,
-                filter,
+                kind,
+                condition,
                 schema,
-            } => {
-                let kind = *join_type;
+            } if !kind.is_asof() => {
+                let Some(join_type) = kind.non_asof_join_type() else {
+                    unreachable!("asof excluded above");
+                };
                 let right_visible = right.schema();
                 let expanded_left = self.push(left.take(), rewrite)?;
                 let expanded_right = self.push(right.take(), rewrite)?;
@@ -332,16 +332,16 @@ impl DependentJoin {
                     right_exprs.push(l.clone().alias(&right_key.name));
                     aliases.insert(left_key.column_id(), r.clone());
                     conditions.push(binary(l.clone(), BinaryOp::IsNotDistinctFrom, r.clone()));
-                    output.push(match kind {
+                    output.push(match join_type {
                         JoinType::Full => conditional(is_null(l.clone()), r, l),
                         JoinType::Right => r,
                         _ => l,
                     });
                     right_fields.push(right_key);
                 }
-                conditions.extend(filter.take());
-                for (_, right_key) in on.iter_mut() {
-                    *right_key = super::substitute(right_key.take(), &aliases)?;
+                conditions.extend(condition.take());
+                if let goose_ir::JoinKind::MarkIn(spec) = kind {
+                    spec.right_expr = super::substitute(spec.right_expr.take(), &aliases)?;
                 }
                 let right_schema = Schema::new(right_fields);
                 **right = LogicalPlan::Project {
@@ -350,15 +350,17 @@ impl DependentJoin {
                     schema: right_schema.clone(),
                 };
                 **left = expanded_left;
-                if kind == JoinType::Cross {
-                    *join_type = JoinType::Inner;
+                if let goose_ir::JoinKind::Regular(jt) = kind
+                    && *jt == JoinType::Cross
+                {
+                    *jt = JoinType::Inner;
                 }
-                *filter = combine_conjunction(conditions);
+                *condition = combine_conjunction(conditions);
                 let mut fields =
-                    kind.output_columns(left.schema().fields, right_schema.fields, |f| {
+                    join_type.output_columns(left.schema().fields, right_schema.fields, |f| {
                         f.nullable = true
                     });
-                if kind.appends_subquery_value() {
+                if join_type.appends_subquery_value() {
                     fields.push(
                         original
                             .fields
@@ -481,16 +483,14 @@ impl DependentJoin {
         let absent = LogicalPlan::Join {
             left: Box::new(self.domain.clone()),
             right: Box::new(seen),
-            on: vec![],
-            filter: combine_conjunction(conditions),
+            condition: combine_conjunction(conditions),
             kind: goose_ir::JoinKind::Regular(JoinType::LeftAnti),
             schema: self.domain.schema(),
         };
         let defaults = LogicalPlan::Join {
             left: Box::new(empty_groups),
             right: Box::new(absent),
-            on: vec![],
-            filter: None,
+            condition: None,
             kind: goose_ir::JoinKind::Regular(JoinType::Cross),
             schema: schema.clone(),
         };
@@ -537,8 +537,7 @@ impl DependentJoin {
             left: Box::new(left),
             right: Box::new(right),
             kind: goose_ir::JoinKind::Regular(JoinType::Left),
-            on: vec![],
-            filter: combine_conjunction(keys),
+            condition: combine_conjunction(keys),
             schema,
         };
         let mut exprs: Vec<_> = original
@@ -600,7 +599,7 @@ mod tests {
             node = input;
         }
         let LogicalPlan::Join {
-            filter: Some(filter),
+            condition: Some(filter),
             ..
         } = node
         else {

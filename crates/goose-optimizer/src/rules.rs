@@ -13,7 +13,7 @@
 // limitations under the License.
 
 pub(crate) mod aggregate_membership;
-mod bindings;
+pub(crate) mod bindings;
 pub mod constant_folding;
 pub(crate) mod disjunction;
 pub mod filter_merge;

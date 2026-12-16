@@ -314,6 +314,7 @@ fn label(plan: &LogicalPlan) -> String {
         LogicalPlan::Join { kind, .. } => match kind {
             crate::JoinKind::Regular(join_type) => format!("Join({join_type:?})"),
             crate::JoinKind::Asof(_) => "AsofJoin".into(),
+            crate::JoinKind::MarkIn(_) => "Join(LeftMarkIn)".into(),
         },
         LogicalPlan::Sort { .. } => "Sort".into(),
         LogicalPlan::Limit { .. } => "Limit".into(),
@@ -552,16 +553,25 @@ impl<'a> Verifier<'a> {
                 left,
                 right,
                 kind,
-                on,
-                filter,
+                condition,
                 schema,
             } => {
                 let (ls, rs) = (left.schema(), right.schema());
-                self.keys(on, &ls, &rs)?;
+                let merged = ls.merge(&rs);
+                if let Some(cond) = condition {
+                    for part in crate::split_conjunction(cond.clone()) {
+                        self.predicate(&part, &merged, "condition".into())?;
+                    }
+                }
+                let (all_on, _) =
+                    crate::plan::split_join_condition_with(condition.as_ref(), &ls, &rs, |_| true);
+                self.keys(&all_on, &ls, &rs)?;
                 match kind {
                     crate::JoinKind::Regular(join_type) => {
-                        if let Some(filter) = filter {
-                            self.predicate(filter, &ls.merge(&rs), "filter".into())?;
+                        if *join_type == JoinType::LeftMarkIn {
+                            return self.invalid(IrError::invalid_plan(
+                                "LeftMarkIn join must use JoinKind::MarkIn",
+                            ));
                         }
                         let mut fields =
                             join_type.output_columns(ls.fields, rs.fields.iter().cloned(), |f| {
@@ -579,15 +589,21 @@ impl<'a> Verifier<'a> {
                             JoinType::LeftMark => {
                                 fields.push(Field::new("mark", DataType::Boolean, false))
                             }
-                            JoinType::LeftMarkIn => {
-                                fields.push(Field::new("mark", DataType::Boolean, true))
-                            }
                             _ => {}
                         }
                         self.same_schema(schema, &Schema::new(fields))
                     }
+                    crate::JoinKind::MarkIn(spec) => {
+                        let pair = [(spec.left_expr.clone(), spec.right_expr.clone())];
+                        self.scoped("in".into(), |v| v.keys(&pair, &ls, &rs))?;
+                        let mut fields = ls.fields;
+                        fields.push(Field::new("mark", DataType::Boolean, true));
+                        self.same_schema(schema, &Schema::new(fields))
+                    }
                     crate::JoinKind::Asof(asof) => {
-                        if filter.is_some() {
+                        let (_, residual) =
+                            crate::plan::split_join_condition(condition.as_ref(), &ls, &rs);
+                        if residual.is_some() {
                             return self.invalid(IrError::invalid_plan(
                                 "Asof join does not accept a residual filter",
                             ));

@@ -361,16 +361,26 @@ pub(super) fn canonical(p: &LogicalPlan) -> Option<LogicalPlan> {
         .map(canonical)
         .collect::<Option<Vec<_>>>()?;
     let mut key = p.with_new_children(children).ok()?;
-    if let Join { on, filter, .. } = &mut key {
+    if let Join {
+        kind, condition, ..
+    } = &mut key
+    {
         let Join { left, right, .. } = p else {
             unreachable!()
         };
         let (ls, rs) = (left.schema(), right.schema());
-        for (l, r) in on {
-            *l = canonical_expr(l, &ls)?;
-            *r = canonical_expr(r, &rs)?;
+        match kind {
+            goose_ir::JoinKind::Regular(_) => {}
+            goose_ir::JoinKind::Asof(spec) => {
+                spec.left_time = canonical_expr(&spec.left_time, &ls)?;
+                spec.right_time = canonical_expr(&spec.right_time, &rs)?;
+            }
+            goose_ir::JoinKind::MarkIn(spec) => {
+                spec.left_expr = canonical_expr(&spec.left_expr, &ls)?;
+                spec.right_expr = canonical_expr(&spec.right_expr, &rs)?;
+            }
         }
-        if let Some(e) = filter {
+        if let Some(e) = condition {
             *e = canonical_expr(e, &input_schema)?;
         }
     } else {
@@ -406,4 +416,13 @@ pub(super) fn canonical(p: &LogicalPlan) -> Option<LogicalPlan> {
 }
 pub(super) fn total(e: &Expr, s: &Schema) -> bool {
     goose_function::expr_is_infallible(e, Some(s))
+}
+
+pub(crate) fn split_join_condition_infallible(
+    condition: Option<&Expr>,
+    left_schema: &Schema,
+    right_schema: &Schema,
+) -> (Vec<(Expr, Expr)>, Option<Expr>) {
+    let merged = left_schema.merge(right_schema);
+    goose_ir::split_join_condition_with(condition, left_schema, right_schema, |c| total(c, &merged))
 }

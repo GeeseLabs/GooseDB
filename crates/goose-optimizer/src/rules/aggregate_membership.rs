@@ -66,7 +66,7 @@ fn scan_columns(plan: &LogicalPlan) -> Option<(&TableScanSpec, Vec<usize>)> {
 struct Equijoin<'a> {
     left: &'a LogicalPlan,
     right: &'a LogicalPlan,
-    on: &'a [(Expr, Expr)],
+    on: Vec<(Expr, Expr)>,
 }
 
 fn equijoin(plan: &LogicalPlan, kind: JoinType) -> Option<Equijoin<'_>> {
@@ -74,11 +74,19 @@ fn equijoin(plan: &LogicalPlan, kind: JoinType) -> Option<Equijoin<'_>> {
         LogicalPlan::Join {
             left,
             right,
-            on,
+            condition,
             kind: goose_ir::JoinKind::Regular(join_type),
-            filter: None,
             ..
-        } if *join_type == kind && !on.is_empty() => Some(Equijoin { left, right, on }),
+        } if *join_type == kind => {
+            let (on, None) = super::bindings::split_join_condition_infallible(
+                condition.as_ref(),
+                &left.schema_ref(),
+                &right.schema_ref(),
+            ) else {
+                return None;
+            };
+            (!on.is_empty()).then_some(Equijoin { left, right, on })
+        }
         _ => None,
     }
 }
@@ -198,14 +206,14 @@ fn reuse(p: &LogicalPlan) -> Option<LogicalPlan> {
             .map(|k| Some(source_cols[slot(unalias(k), &source_schema)?]))
             .collect::<Option<Vec<_>>>()?;
         let mut raw = Vec::new();
-        for (a, b) in on {
+        for (a, b) in &on {
             let (dk, fk) = if reverse { (a, b) } else { (b, a) };
             raw.push((slot(dk, &dim)?, fact_cols[slot(fk, &fact_schema)?]));
         }
         let mut via = Vec::new();
         let mut seen = vec![false; keys.len()];
         let mut join_keys = Vec::new();
-        for (dk, mk) in semi {
+        for (dk, mk) in &semi {
             let i = member_cols[slot(mk, &membership.schema())?];
             let d = slot(dk, &dim)?;
             let field = grouped_schema.fields.get(i)?;
@@ -300,8 +308,7 @@ fn reuse(p: &LogicalPlan) -> Option<LogicalPlan> {
                 left: Box::new(dimension.clone()),
                 right: Box::new(grouped.clone()),
                 kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-                on: join_keys,
-                filter: None,
+                condition: goose_ir::join_condition(join_keys, None),
                 schema: joined,
             }),
             group_exprs: groups,

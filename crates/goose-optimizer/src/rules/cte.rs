@@ -2716,8 +2716,7 @@ mod tests {
             left: Box::new(join_proj),
             right: Box::new(join_rhs),
             kind: goose_ir::JoinKind::Regular(goose_ir::JoinType::Inner),
-            on: vec![(col("x0"), col("rk"))],
-            filter: None,
+            condition: Some(col("x0").eq(col("rk"))),
             schema: join_schema.clone(),
         };
         let join_or_pred = (0..30)
@@ -2763,8 +2762,7 @@ mod tests {
             left: Box::new(mixed_l),
             right: Box::new(mixed_r),
             kind: goose_ir::JoinKind::Regular(goose_ir::JoinType::Inner),
-            on: vec![(col("l0"), col("r0"))],
-            filter: None,
+            condition: Some(col("l0").eq(col("r0"))),
             schema: mixed_schema.clone(),
         };
         let mixed_or = (0..12)
@@ -3085,13 +3083,19 @@ mod tests {
             panic!("expected WithCtes")
         };
         let LogicalPlan::Join {
-            on,
-            filter: join_filter,
+            left: j_left,
+            right: j_right,
+            condition: join_condition,
             ..
         } = &j_ctes[0].plan
         else {
             panic!("expected Join: {}", j_ctes[0].plan)
         };
+        let (on, join_filter) = super::super::bindings::split_join_condition_infallible(
+            join_condition.as_ref(),
+            &j_left.schema_ref(),
+            &j_right.schema_ref(),
+        );
         assert_eq!(on.len(), 1, "must not duplicate existing equijoin key");
         let filt_conj = join_filter
             .as_ref()

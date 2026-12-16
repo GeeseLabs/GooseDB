@@ -814,8 +814,7 @@ fn mixed_column_identities() {
         left: Box::new(values(l, vec![99, 2])),
         right: Box::new(values(r, vec![1])),
         kind: goose_ir::JoinKind::Regular(JoinType::Cross),
-        on: vec![],
-        filter: None,
+        condition: None,
         schema: schema.clone(),
     };
     compare(&ctx, filter(join, predicate), false);
@@ -879,12 +878,25 @@ fn mark_and_scalar_filters_read_the_appended_boolean() {
             .with_id(ColumnId(17));
         let mut schema = left.schema();
         schema.fields.push(result.clone());
+        let (kind, condition) = if join_type == JoinType::LeftMarkIn {
+            let [(l_expr, r_expr)] = on.as_slice() else {
+                unreachable!()
+            };
+            (
+                goose_ir::JoinKind::mark_in(l_expr.clone(), r_expr.clone()),
+                None,
+            )
+        } else {
+            (
+                goose_ir::JoinKind::Regular(join_type),
+                goose_ir::join_condition(on, None),
+            )
+        };
         let join = LogicalPlan::Join {
-            on,
             left: Box::new(left),
             right: Box::new(right),
-            kind: goose_ir::JoinKind::Regular(join_type),
-            filter: None,
+            kind,
+            condition,
             schema,
         };
         let plan = filter(join, col_ref(&result));
@@ -1083,8 +1095,7 @@ fn exists_private_join_key_ignores_unused_duplicate_payloads() {
         left: Box::new(left),
         right: Box::new(right),
         kind: goose_ir::JoinKind::Regular(JoinType::Cross),
-        on: vec![],
-        filter: None,
+        condition: None,
     };
     let plan = LogicalPlan::Project {
         input: Box::new(single_value(Field::new("o", DataType::Int64, false), 9)),
@@ -1114,8 +1125,7 @@ fn private_join_projection_retains_consumers_and_unaliased_keys() {
         left: Box::new(left),
         right: Box::new(right),
         kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-        on: vec![(col("x"), col("k"))],
-        filter: Some(col("f").eq(lit(4i64))),
+        condition: Some(col("x").eq(col("k")).and(col("f").eq(lit(4i64)))),
     };
     let output = Schema::new(vec![int("v")]);
     let plan = LogicalPlan::Project {
@@ -1147,8 +1157,7 @@ fn lifted_correlation_keeps_the_right_child_slot() {
             left: Box::new(left),
             right: Box::new(right),
             kind: goose_ir::JoinKind::Regular(JoinType::Cross),
-            on: vec![],
-            filter: None,
+            condition: None,
         };
         let output = Schema::new(vec![Field::new("v", DataType::Int64, true)]);
         let plan = LogicalPlan::Project {
@@ -1177,8 +1186,7 @@ fn lateral_filter_binds_the_local_operand_before_merging_inputs() {
         left: Box::new(left),
         right: Box::new(right),
         kind: goose_ir::JoinKind::Regular(JoinType::Cross),
-        on: vec![],
-        filter: None,
+        condition: None,
     };
     assert_decorrelated_row(plan, ["Int64(5)", "Int64(7)"]);
 }
@@ -1207,8 +1215,7 @@ fn lateral_empty_group_defaults_follow_qualified_output_slots() {
         left: Box::new(left.clone()),
         right: Box::new(right),
         kind: goose_ir::JoinKind::Regular(join_type),
-        on,
-        filter: None,
+        condition: goose_ir::join_condition(on, None),
     };
     let row = ["Int64(0)", "Int64(0)", "Null(Int64)"];
     assert_decorrelated_row(join(aggregate.clone(), JoinType::Cross, vec![]), row);
@@ -1266,8 +1273,7 @@ fn lateral_projection_resolves_local_and_outer_columns_separately() {
             left: Box::new(left),
             right: Box::new(right),
             kind: goose_ir::JoinKind::Regular(JoinType::Cross),
-            on: vec![],
-            filter: None,
+            condition: None,
         };
         assert_decorrelated_row(
             plan,
@@ -1316,17 +1322,13 @@ fn lateral_on_preserves_both_operands_with_and_without_empty_defaults() {
         for residual in [false, true] {
             let l = qualified_int("l", "o");
             let r = qualified_int("r", "o");
+            let _ = residual;
             let plan = goose_ir::test_support::bind_test_plan(LogicalPlan::Join {
                 schema: left.schema().merge(&right.schema()),
                 left: Box::new(left.clone()),
                 right: Box::new(right.clone()),
                 kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-                on: if residual {
-                    vec![]
-                } else {
-                    vec![(l.clone(), r.clone())]
-                },
-                filter: residual.then(|| l.eq(r)),
+                condition: Some(l.eq(r)),
             });
             let lifted = SubqueryDecorrelation.optimize(plan.clone()).unwrap().0;
             assert!(execute(&ctx, &lifted).unwrap().is_empty(), "{lifted}");
@@ -1464,8 +1466,7 @@ fn reordered_cte_offset_cannot_overflow_on_unmatched_rows() {
         left: Box::new(left),
         right: Box::new(right),
         kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-        on,
-        filter: None,
+        condition: goose_ir::join_condition(on, None),
         schema,
     };
     let plan =
@@ -1591,8 +1592,7 @@ fn qualified_idless_join_conditions() {
         right: Box::new(right.clone()),
         schema: left.schema().merge(&right.schema()),
         kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-        on,
-        filter: residual,
+        condition: goose_ir::join_condition(on, residual),
     };
     let l = qualified_int("l", "x");
     let r = qualified_int("r", "x");

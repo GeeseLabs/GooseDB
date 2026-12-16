@@ -393,14 +393,15 @@ fn exact_column_bound(
         Join {
             left,
             right,
-            kind: goose_ir::JoinKind::Regular(join_type),
-            filter,
+            kind,
+            condition,
             ..
         } => {
-            let (input, i) = join_source(*join_type, left, right, index)?;
+            let join_type = kind.non_asof_join_type()?;
+            let (input, i) = join_source(join_type, left, right, index)?;
             let mut bound = child(input, i, cache);
-            if *join_type == JoinType::LeftSemi
-                && let Some(expr) = filter
+            if join_type == JoinType::LeftSemi
+                && let Some(expr) = condition
             {
                 let (ls, rs) = (left.schema_ref(), right.schema_ref());
                 for term in goose_ir::split_conjunction(expr.clone()) {
@@ -697,8 +698,7 @@ mod tests {
             left: Box::new(scan("l", &["k"])),
             right: Box::new(right),
             kind: goose_ir::JoinKind::Regular(JoinType::RightSemi),
-            on: vec![],
-            filter: None,
+            condition: None,
         };
         assert_eq!(range(&semi, 0), Some((-3, 8)));
 
@@ -757,7 +757,14 @@ mod tests {
             };
             if safe {
                 assert!(
-                    matches!(&**body, LogicalPlan::Join { on, .. } if *on == [key, offset]),
+                    matches!(
+                        &**body,
+                        LogicalPlan::Join {
+                            condition: Some(c),
+                            ..
+                        } if goose_ir::split_conjunction(c.clone())
+                            == [key.0.clone().eq(key.1.clone()), predicate.clone()]
+                    ),
                     "{out}"
                 );
             } else {
@@ -770,7 +777,13 @@ mod tests {
                 };
                 assert_eq!(kept, &predicate);
                 assert!(
-                    matches!(&**input, LogicalPlan::Join { on, .. } if *on == [key]),
+                    matches!(
+                        &**input,
+                        LogicalPlan::Join {
+                            condition: Some(c),
+                            ..
+                        } if *c == key.0.clone().eq(key.1.clone())
+                    ),
                     "{out}"
                 );
             }
@@ -786,8 +799,7 @@ mod tests {
                 left: Box::new(inputs[0].clone()),
                 right: Box::new(inputs[1].clone()),
                 kind: goose_ir::JoinKind::Regular(join_type),
-                on: vec![],
-                filter: Some(goose_ir::binary(
+                condition: Some(goose_ir::binary(
                     col_ref(schema.field(0)),
                     BinaryOp::IsNotDistinctFrom,
                     col_ref(schema.field(0)),

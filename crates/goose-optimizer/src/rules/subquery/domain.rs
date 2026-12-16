@@ -107,14 +107,16 @@ fn reads_rows_fallibly(plan: &LogicalPlan) -> bool {
             LogicalPlan::Filter { predicate, .. } => fallible(predicate),
             LogicalPlan::Project { exprs, .. } => exprs.iter().any(fallible),
             LogicalPlan::Join {
-                kind: goose_ir::JoinKind::Regular(join_type),
-                on,
-                filter,
-                ..
+                kind, condition, ..
             } => {
-                *join_type == JoinType::Single
-                    || on.iter().any(|(l, r)| fallible(l) || fallible(r))
-                    || filter.as_ref().is_some_and(fallible)
+                kind.schema_join_type() == JoinType::Single
+                    || condition.as_ref().is_some_and(fallible)
+                    || kind
+                        .as_mark_in()
+                        .is_some_and(|s| fallible(&s.left_expr) || fallible(&s.right_expr))
+                    || kind
+                        .as_asof()
+                        .is_some_and(|s| fallible(&s.left_time) || fallible(&s.right_time))
             }
             LogicalPlan::Sort { exprs, .. } => exprs.iter().any(|key| fallible(&key.expr)),
             LogicalPlan::TableScan(spec) => spec.filters.iter().any(fallible),
@@ -144,12 +146,13 @@ fn needs_domain(plan: &LogicalPlan, per_binding: bool) -> bool {
         };
         match plan {
             LogicalPlan::Filter { predicate, .. } if needs(predicate) => return true,
-            LogicalPlan::Join { on, filter, .. }
-                if filter.as_ref().is_some_and(needs)
-                    || on.iter().any(|(a, b)| {
-                        (has_outer(a) || has_outer(b))
-                            && correlation_key(&a.clone().eq(b.clone())).is_none()
-                    }) =>
+            LogicalPlan::Join {
+                kind, condition, ..
+            } if condition.as_ref().is_some_and(needs)
+                || kind.as_mark_in().is_some_and(|s| {
+                    (has_outer(&s.left_expr) || has_outer(&s.right_expr))
+                        && correlation_key(&s.left_expr.clone().eq(s.right_expr.clone())).is_none()
+                }) =>
             {
                 return true;
             }
@@ -269,8 +272,7 @@ impl Rewrite {
                     left: Box::new(node),
                     right: Box::new(permission.clone()),
                     kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi),
-                    on: vec![],
-                    filter: None,
+                    condition: None,
                     schema: original,
                 }));
             }
@@ -301,8 +303,7 @@ impl Rewrite {
                 left: Box::new(input.take()),
                 right: Box::new(permission.clone()),
                 kind: goose_ir::JoinKind::Regular(join_type),
-                on: vec![],
-                filter: None,
+                condition: None,
                 schema,
             };
             if let LogicalPlan::Filter { predicate, .. } = &mut node {
@@ -404,8 +405,7 @@ impl Rewrite {
             left: Box::new(pulled.plan.take()),
             right: Box::new(domain),
             kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-            on: vec![],
-            filter: Some(matches.clone()),
+            condition: Some(matches.clone()),
             schema: merged,
         };
         Ok(matches)
