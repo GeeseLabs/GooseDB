@@ -16,12 +16,12 @@ use input::*;
 use nom::Parser;
 use nom_rule::rule;
 
-use super::Kind;
-use super::SourceSpan;
-use super::Token;
-use crate::SqlError;
-use crate::syntax::ast::Statement;
-use crate::syntax::ast::*;
+use crate::ParseError;
+use crate::SourceSpan;
+use crate::ast::Statement;
+use crate::ast::*;
+use crate::lexer::Kind;
+use crate::lexer::Token;
 
 mod catalog;
 mod exploratory;
@@ -34,20 +34,20 @@ mod query;
 mod relation;
 mod statement;
 
-type SqlResult<T> = exn::Result<T, SqlError>;
+type ParseResult<T> = exn::Result<T, ParseError>;
 type Result<T> = std::result::Result<T, SyntaxError>;
 
 // Bound recursive syntax (subqueries, parentheses and prefix operators). Flat
 // lists and left-associative operators are consumed in loops.
 const MAX_NESTING: usize = 128;
 
-pub(crate) fn parse(sql: &str) -> SqlResult<Statement> {
-    let tokens = super::grammar_tokens(sql)?;
+pub fn parse(sql: &str) -> ParseResult<Statement> {
+    let tokens = crate::lexer::grammar_tokens(sql)?;
     complete(sql, &tokens, statement::statement)
 }
 
-pub(crate) fn catalog_command(sql: &str) -> SqlResult<Option<super::catalog::CatalogCommand>> {
-    let tokens = super::grammar_tokens(sql)?;
+pub fn catalog_command(sql: &str) -> ParseResult<Option<crate::catalog::CatalogCommand>> {
+    let tokens = crate::lexer::grammar_tokens(sql)?;
     input::optional_complete(sql, &tokens, catalog::command)
 }
 
@@ -204,6 +204,3 @@ fn name(i: Grammar<'_>) -> Parsed<'_, ObjectName> {
         .map(|(first, tail)| ObjectName(std::iter::once(first).chain(tail).collect()))
         .parse(i)
 }
-
-#[cfg(test)]
-mod tests;

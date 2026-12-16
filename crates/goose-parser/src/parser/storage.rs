@@ -15,18 +15,18 @@
 use goose_ir::PartitionTransform;
 
 use super::*;
-use crate::syntax::ddl::ColumnOverride;
-use crate::syntax::ddl::ColumnSetting;
-use crate::syntax::ddl::CopySource;
-use crate::syntax::ddl::CreateSource;
-use crate::syntax::ddl::OptionAtom;
-use crate::syntax::ddl::OptionValue;
-use crate::syntax::ddl::ParsedCopy;
-use crate::syntax::ddl::ParsedCopyFrom;
-use crate::syntax::ddl::ParsedCreate;
-use crate::syntax::ddl::PartitionExpr;
-use crate::syntax::ddl::SqlOption;
-use crate::syntax::sample::SampleArgument;
+use crate::ddl::ColumnOverride;
+use crate::ddl::ColumnSetting;
+use crate::ddl::CopySource;
+use crate::ddl::CreateSource;
+use crate::ddl::OptionAtom;
+use crate::ddl::OptionValue;
+use crate::ddl::ParsedCopy;
+use crate::ddl::ParsedCopyFrom;
+use crate::ddl::ParsedCreate;
+use crate::ddl::PartitionExpr;
+use crate::ddl::SqlOption;
+use crate::sample::SampleArgument;
 
 fn number(i: Grammar<'_>) -> Parsed<'_, Token<'_>> {
     token_if(|t| t.kind == Kind::Number, "Expected a number")(i)
@@ -71,8 +71,8 @@ fn sample_argument(i: Grammar<'_>) -> Parsed<'_, SampleArgument> {
         .parse(i)
 }
 pub(super) fn call(i: Grammar<'_>) -> Parsed<'_, Statement> {
-    use crate::syntax::sample::SampleCall;
-    use crate::syntax::sample::SampleProcedure::*;
+    use crate::sample::SampleCall;
+    use crate::sample::SampleProcedure::*;
     let load = rule! {"LOAD_SAMPLE"}.map(|_| LoadSample);
     let generate = rule! {"DBGEN"}.map(|_| Dbgen);
     let query = rule! {"SAMPLE_QUERY"}.map(|_| SampleQuery);

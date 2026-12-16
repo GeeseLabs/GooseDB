@@ -19,7 +19,7 @@ use super::ast::Query;
 use super::ast::QueryModifiers;
 
 #[derive(Debug)]
-pub(crate) enum Exploratory {
+pub enum Exploratory {
     Summary(Box<Query>),
     Pivot {
         input: Box<Query>,
@@ -38,7 +38,7 @@ pub(crate) enum Exploratory {
 }
 
 impl Exploratory {
-    pub(crate) fn input(&self) -> &Query {
+    pub fn input(&self) -> &Query {
         match self {
             Self::Summary(query)
             | Self::Pivot { input: query, .. }
@@ -47,4 +47,4 @@ impl Exploratory {
     }
 }
 
-pub(crate) type ParsedExploratory = (Exploratory, Option<QueryModifiers>);
+pub type ParsedExploratory = (Exploratory, Option<QueryModifiers>);

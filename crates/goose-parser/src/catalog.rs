@@ -15,6 +15,10 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use goose_ir::DataType;
+use goose_ir::Field;
+use goose_ir::Schema;
+
 use super::ddl::SqlOption;
 
 pub type ContextOptions = BTreeMap<String, String>;
@@ -54,7 +58,43 @@ pub enum CatalogStatement<Options, Name = String> {
 }
 
 pub type ContextStatement = CatalogStatement<ContextOptions>;
-pub(crate) type CatalogCommand = CatalogStatement<Vec<SqlOption>, super::ast::Ident>;
+pub type CatalogCommand = CatalogStatement<Vec<SqlOption>, super::ast::Ident>;
+
+impl ContextStatement {
+    pub fn allowed_read_only(&self) -> bool {
+        matches!(
+            self,
+            Self::ShowDatabases | Self::ShowSchemas { .. } | Self::ShowTablesFrom { .. }
+        )
+    }
+
+    pub fn result_schema(&self) -> Schema {
+        let text = |name| Field::new(name, DataType::Utf8, false);
+        let flag = |name| Field::new(name, DataType::Boolean, false);
+        let size = |name| Field::new(name, DataType::Int64, false);
+        Schema::new(match self {
+            Self::ShowDatabases => vec![
+                text("name"),
+                text("kind"),
+                text("source"),
+                flag("read_only"),
+                flag("is_default"),
+            ],
+            Self::ShowSchemas { .. } => vec![text("schema_name"), text("catalog_name")],
+            Self::ShowTablesFrom { .. } => vec![text("table_name"), text("namespace")],
+            Self::RegisterTable { .. } => vec![text("table_name"), text("table_uuid")],
+            Self::Optimize { .. } => vec![
+                text("target"),
+                text("kind"),
+                size("files_before"),
+                size("files_after"),
+                size("bytes_before"),
+                size("bytes_after"),
+                flag("dry_run"),
+            ],
+        })
+    }
+}
 
 impl<T, N> fmt::Debug for CatalogStatement<T, N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

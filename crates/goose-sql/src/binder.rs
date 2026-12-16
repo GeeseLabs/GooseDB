@@ -403,7 +403,9 @@ impl<'a> SqlBinder<'a> {
     ) -> exn::Result<SqlStatement, SqlError> {
         match stmt {
             Statement::Sample(call) => self.bind_sample_call(call),
-            Statement::Catalog(command) => Ok(SqlStatement::Context(Box::new(command.bind()?))),
+            Statement::Catalog(command) => Ok(SqlStatement::Context(Box::new(
+                catalog::bind_catalog_command(*command)?,
+            ))),
             Statement::DescribeLocation((raw, span)) => {
                 let table_name = crate::syntax::quoted_location(&raw).map_err(|e| {
                     let err = (*e).clone().with_span(span);
@@ -511,7 +513,7 @@ pub fn validate_sql_syntax(sql: &str) -> exn::Result<(), SqlError> {
 pub fn mutates_temp_tables(sql: &str) -> bool {
     match crate::syntax::parser::parse(sql) {
         Ok(Statement::Sample(call)) => {
-            matches!(call.bind(), Ok(sample_options::BoundSampleCall::Load(spec)) if spec.temporary || spec.format == Some(SinkFormat::Memory))
+            matches!(sample_options::bind_sample_call(&call), Ok(sample_options::BoundSampleCall::Load(spec)) if spec.temporary || spec.format == Some(SinkFormat::Memory))
         }
         Ok(Statement::Create(create)) => create.temporary,
         Ok(Statement::Drop { temporary, .. }) => temporary,

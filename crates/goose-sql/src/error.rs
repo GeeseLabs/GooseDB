@@ -18,6 +18,7 @@ use exn::Exn;
 use goose_function::FunctionError;
 use goose_ir::ErrorCode;
 use goose_ir::IrError;
+use goose_parser::ParseError;
 
 /// Structured SQL parsing and binding error carrying a typed `ErrorCode`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,6 +121,46 @@ impl SqlError {
         let mut located = (*err).clone();
         located.span = Some(span);
         err.raise(located)
+    }
+
+    /// Append a `"did you mean '<candidate>'?"` suggestion when a close candidate exists.
+    pub fn with_did_you_mean<'a>(
+        mut self,
+        input: &str,
+        candidates: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        if let Some(hint) = goose_parser::did_you_mean(input, candidates) {
+            self.message.push_str(&format!("; {hint}"));
+        }
+        self
+    }
+
+    pub fn line_column(&self, sql: &str) -> Option<(usize, usize)> {
+        self.span.and_then(|s| s.line_column(sql))
+    }
+
+    /// Render the `^`-underlined source snippet for this error's span.
+    pub fn snippet(&self, sql: &str) -> Option<String> {
+        let span = self.span?;
+        goose_parser::render_span_snippet(sql, span, self.related_span)
+    }
+
+    /// Format the error headline (including line/column) together with its source snippet.
+    pub fn format_with_source(&self, sql: &str) -> String {
+        let mut copy = self.clone();
+        copy.locate(sql);
+        match copy.snippet(sql) {
+            Some(snippet) => format!("{copy}\n{snippet}"),
+            None => copy.to_string(),
+        }
+    }
+
+    pub fn from_parse(err: Exn<ParseError>) -> Exn<Self> {
+        let mut result = Self::new(err.code, err.message.clone());
+        result.span = err.span;
+        result.related_span = err.related_span;
+        result.display_location = err.display_location().to_string();
+        err.raise(result)
     }
 
     pub fn from_function(err: Exn<FunctionError>) -> Exn<Self> {

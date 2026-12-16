@@ -44,7 +44,7 @@ impl SqlBinder<'_> {
         &mut self,
         call: SampleCall,
     ) -> exn::Result<SqlStatement, SqlError> {
-        match call.bind()? {
+        match super::sample_options::bind_sample_call(&call)? {
             BoundSampleCall::Load(spec) => {
                 if let Some(format) = &spec.format {
                     self.validate_registered_format(format)?;

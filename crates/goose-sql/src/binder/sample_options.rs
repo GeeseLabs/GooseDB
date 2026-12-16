@@ -51,61 +51,55 @@ pub(crate) struct SampleQueryCall {
     pub(crate) query_nr: i32,
 }
 
-impl SampleCall {
-    pub(super) fn bind(&self) -> exn::Result<BoundSampleCall, SqlError> {
-        let args = self.arguments.as_slice();
-        let (dataset, rest) = match self.procedure {
-            SampleProcedure::Dbgen | SampleProcedure::Tpch => ("tpch".to_owned(), args),
-            SampleProcedure::LoadSample | SampleProcedure::SampleQuery => {
-                let (arg, rest) = args.split_first().ok_or_else(|| {
-                    SqlError::invalid_sql("Expected sample dataset name")
-                        .with_span(self.arguments_span)
-                })?;
-                let OptionValue::Scalar(OptionAtom::String(name, _)) = &arg.value else {
-                    exn::bail!(
-                        SqlError::invalid_sql("Expected a string literal for dataset")
-                            .with_span(arg.span)
-                    );
-                };
-                if arg.name.is_some() {
-                    exn::bail!(
-                        SqlError::invalid_sql("Expected a positional dataset name")
-                            .with_span(arg.span)
-                    );
-                }
-                (
-                    scan_component(name, "dataset").map_err(|e| {
-                        let err = (*e).clone().with_span(arg.span);
-                        e.raise(err)
-                    })?,
-                    rest,
-                )
+pub(super) fn bind_sample_call(call: &SampleCall) -> exn::Result<BoundSampleCall, SqlError> {
+    let args = call.arguments.as_slice();
+    let (dataset, rest) = match call.procedure {
+        SampleProcedure::Dbgen | SampleProcedure::Tpch => ("tpch".to_owned(), args),
+        SampleProcedure::LoadSample | SampleProcedure::SampleQuery => {
+            let (arg, rest) = args.split_first().ok_or_else(|| {
+                SqlError::invalid_sql("Expected sample dataset name").with_span(call.arguments_span)
+            })?;
+            let OptionValue::Scalar(OptionAtom::String(name, _)) = &arg.value else {
+                exn::bail!(
+                    SqlError::invalid_sql("Expected a string literal for dataset")
+                        .with_span(arg.span)
+                );
+            };
+            if arg.name.is_some() {
+                exn::bail!(
+                    SqlError::invalid_sql("Expected a positional dataset name").with_span(arg.span)
+                );
             }
-        };
-        if self.procedure.writes_tables() {
-            return Ok(BoundSampleCall::Load(Box::new(parse_load_spec(
-                dataset, rest,
-            )?)));
+            (
+                scan_component(name, "dataset").map_err(|e| {
+                    let err = (*e).clone().with_span(arg.span);
+                    e.raise(err)
+                })?,
+                rest,
+            )
         }
-        let [arg] = rest else {
-            let span = rest.get(1).map_or(self.arguments_span, |arg| arg.span);
-            exn::bail!(SqlError::invalid_sql("Expected a single query number").with_span(span));
-        };
-        let query_nr = match &arg.value {
-            OptionValue::Scalar(OptionAtom::Number(n)) if arg.name.is_none() => {
-                n.parse::<i32>().ok()
-            }
-            _ => None,
-        }
-        .filter(|n| *n > 0)
-        .ok_or_else(|| {
-            SqlError::invalid_sql("query_nr must be a positive 32-bit integer").with_span(arg.span)
-        })?;
-        Ok(BoundSampleCall::Query(SampleQueryCall {
-            dataset,
-            query_nr,
-        }))
+    };
+    if call.procedure.writes_tables() {
+        return Ok(BoundSampleCall::Load(Box::new(parse_load_spec(
+            dataset, rest,
+        )?)));
     }
+    let [arg] = rest else {
+        let span = rest.get(1).map_or(call.arguments_span, |arg| arg.span);
+        exn::bail!(SqlError::invalid_sql("Expected a single query number").with_span(span));
+    };
+    let query_nr = match &arg.value {
+        OptionValue::Scalar(OptionAtom::Number(n)) if arg.name.is_none() => n.parse::<i32>().ok(),
+        _ => None,
+    }
+    .filter(|n| *n > 0)
+    .ok_or_else(|| {
+        SqlError::invalid_sql("query_nr must be a positive 32-bit integer").with_span(arg.span)
+    })?;
+    Ok(BoundSampleCall::Query(SampleQueryCall {
+        dataset,
+        query_nr,
+    }))
 }
 pub(crate) fn scan_component(value: &str, key: &str) -> exn::Result<String, SqlError> {
     if value.is_empty() || !identifier_component(value) {

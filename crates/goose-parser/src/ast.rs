@@ -14,8 +14,8 @@
 
 mod expr;
 mod query;
-pub(crate) use expr::*;
-pub(crate) use query::*;
+pub use expr::*;
+pub use query::*;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExplainOptions {
@@ -25,7 +25,7 @@ pub struct ExplainOptions {
 }
 
 #[derive(Debug)]
-pub(crate) enum Statement {
+pub enum Statement {
     Query(Box<Query>),
     Sample(super::sample::SampleCall),
     Catalog(Box<super::catalog::CatalogCommand>),

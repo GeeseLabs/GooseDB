@@ -23,8 +23,7 @@ use goose_ir::Schema;
 use goose_ir::SinkFormat;
 use goose_ir::SinkWriteMode;
 use goose_ir::plan::IcebergTemporalType;
-
-use super::*;
+use goose_sql::*;
 
 #[test]
 fn catalog_dependencies_include_nested_queries() {
@@ -1556,4 +1555,36 @@ fn duplicate_transform_and_empty_partition_options_are_rejected() {
             "expected empty partition declaration to fail: {empty}"
         );
     }
+}
+
+#[test]
+fn sql_error_formats_source_snippets_and_suggestions() {
+    use std::fmt::Write;
+
+    let catalog = test_catalog();
+    let mut out = String::new();
+
+    for sql in [
+        "SELECT '都市',\n    abs(lower(1, 2))",
+        "SELECT CASE WHEN TRUE THEN 1 ELSE '错' END",
+        "SELEC 1 FROM orders",
+    ] {
+        let err = sql_to_plan(sql, &catalog).unwrap_err();
+        writeln!(out, "=== {sql} ===\n{}\n", err.format_with_source(sql)).unwrap();
+    }
+
+    let sql = "SELECT o_custky\nFROM orders";
+    let missing_col = SqlError::invalid_sql("Unknown column 'o_custky'")
+        .at(sql, SourceSpan { start: 7, end: 15 })
+        .with_did_you_mean("o_custky", ["o_orderkey", "o_custkey", "o_totalprice"]);
+    assert_eq!(missing_col.line_column(sql), Some((1, 8)));
+    assert!(missing_col.message.contains("did you mean 'o_custkey'?"));
+    writeln!(
+        out,
+        "=== did_you_mean ===\n{}\n",
+        missing_col.format_with_source(sql)
+    )
+    .unwrap();
+
+    insta::assert_snapshot!("sql_error_diagnostics", out);
 }

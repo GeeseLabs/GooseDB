@@ -1,0 +1,26 @@
+---
+source: crates/goose-sql/tests/sql_binder.rs
+expression: out
+---
+=== SELECT '都市',
+    abs(lower(1, 2)) ===
+[T0201] Function LOWER expects 1 arguments, got 2 at line 2, column 9
+2 |     abs(lower(1, 2))
+  |         ^^^^^^^^^^^
+
+=== SELECT CASE WHEN TRUE THEN 1 ELSE '错' END ===
+[T0101] Incompatible types in CASE: Int64 and Utf8. Use an explicit CAST. at line 1, column 35 (related expression at line 1, column 28)
+1 | SELECT CASE WHEN TRUE THEN 1 ELSE '错' END
+  |                                   ^^^
+1 | SELECT CASE WHEN TRUE THEN 1 ELSE '错' END
+  |                            - related expression
+
+=== SELEC 1 FROM orders ===
+SQL parse error: Expected a SQL statement; did you mean 'SELECT'? at line 1, column 1
+1 | SELEC 1 FROM orders
+  | ^^^^^
+
+=== did_you_mean ===
+Unknown column 'o_custky'; did you mean 'o_custkey'? at line 1, column 8
+1 | SELECT o_custky
+  |        ^^^^^^^^

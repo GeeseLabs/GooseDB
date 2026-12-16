@@ -12,10 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use goose_parser::Kind;
+use goose_parser::Token;
+use goose_parser::lex;
+
 use crate::SqlError;
-use crate::syntax::Kind;
-use crate::syntax::Token;
-use crate::syntax::lex;
 
 fn positional_index(token: Token<'_>, sql: &str) -> exn::Result<Option<usize>, SqlError> {
     let Some(digits) = token
@@ -36,7 +37,7 @@ fn positional_index(token: Token<'_>, sql: &str) -> exn::Result<Option<usize>, S
 
 pub fn max_positional_parameter(sql: &str) -> exn::Result<usize, SqlError> {
     let mut max = 0;
-    for token in lex(sql)? {
+    for token in lex(sql).map_err(SqlError::from_parse)? {
         max = max.max(positional_index(token, sql)?.unwrap_or(0));
     }
     Ok(max)
@@ -202,7 +203,10 @@ fn rewrite<'a>(
     let mut edits = Vec::new();
     let mut output = String::new();
     let mut copied = 0;
-    let mut tokens = lex(sql)?.into_iter().peekable();
+    let mut tokens = lex(sql)
+        .map_err(SqlError::from_parse)?
+        .into_iter()
+        .peekable();
     while let Some(token) = tokens.next() {
         if let Some((end, literal)) = replacement(token, &mut tokens)? {
             output.push_str(&sql[copied..token.span.start]);
@@ -231,32 +235,4 @@ fn rewrite<'a>(
         sql: output.into(),
         edits,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn array_slice_colons_and_array_literal_parameters_remain_distinct() {
-        let sql = "SELECT [:a, :b][1:stop], v[:stop], arr[(f(:c)):stop], $d";
-        let bound = bind_named_literals(sql, |s| Ok(format!("bound_{s}"))).unwrap();
-        assert_eq!(
-            bound,
-            "SELECT [ bound_a ,  bound_b ][1:stop], v[:stop], arr[(f( bound_c )):stop],  bound_d "
-        );
-    }
-
-    #[test]
-    fn positional_literals_preserve_quoted_tokens_comments_and_adjacent_operators() {
-        let sql = "SELECT '$0', \"$7\", $$x $8$$, $tag$$9$tag$, $1-$2 -- $99\n/* $9 /* $8 */ */ WHERE $2 = $2";
-        assert_eq!(max_positional_parameter(sql).unwrap(), 2);
-        let bound = bind_positional_literals(sql, |i| Ok(format!("-{i}"))).unwrap();
-        assert_eq!(
-            bound,
-            "SELECT '$0', \"$7\", $$x $8$$, $tag$$9$tag$,  -1 - -2  -- $99\n/* $9 /* $8 */ */ WHERE  -2  =  -2 "
-        );
-        assert!(max_positional_parameter("SELECT $0").is_err());
-        assert!(bind_positional_literals("SELECT $0", |_| Ok("42".into())).is_err());
-    }
 }

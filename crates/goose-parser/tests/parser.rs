@@ -12,15 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::*;
+use goose_parser::ast::*;
+use goose_parser::ddl::CopySource;
+use goose_parser::*;
 
 fn assert_parser_snapshot(name: &str, value: impl AsRef<str>) {
-    insta::with_settings!({
-        snapshot_path => "../../../tests/snapshots",
-        prepend_module_to_snapshot => false,
-    }, {
-        insta::assert_snapshot!(format!("parser__{name}"), value.as_ref());
-    });
+    insta::assert_snapshot!(name, value.as_ref());
 }
 
 #[test]
@@ -61,7 +58,7 @@ fn explain_copy_keeps_projection_precedence_and_original_spans() {
     let Statement::Copy(copy) = *statement else {
         panic!("expected COPY")
     };
-    let super::super::ddl::CopySource::Query(query) = copy.source else {
+    let CopySource::Query(query) = copy.source else {
         panic!("expected COPY query")
     };
     let SetExpr::Select(select) = query.body.as_ref() else {
@@ -105,7 +102,7 @@ fn syntax_errors_point_into_the_original_statement() {
 #[test]
 fn escape_literals_preserve_parameters_and_statement_boundaries() {
     let script = r"SELECT E'it\'s ?; 中', E'line\nnext'; SELECT ?";
-    let statements = crate::split_sql_statements(script);
+    let statements = split_sql_statements(script);
     assert_eq!(statements.len(), 2);
     let Statement::Query(query) = parse(&statements[0]).unwrap() else {
         panic!()
@@ -125,7 +122,6 @@ fn escape_literals_preserve_parameters_and_statement_boundaries() {
         })
         .collect::<Vec<_>>();
     assert_eq!(values, ["it's ?; 中", "line\nnext"]);
-    assert_eq!(crate::max_positional_parameter(&statements[0]).unwrap(), 0);
 }
 
 #[test]
@@ -537,4 +533,60 @@ fn all_keys_cannot_be_mixed_with_other_keys() {
         let span = err.span.unwrap_or_else(|| panic!("{sql}: {err}"));
         assert_eq!(&sql[span.start..span.end].to_uppercase(), "ALL", "{sql}");
     }
+}
+
+#[test]
+fn edit_distance_and_suggestions_handle_typos_and_boundaries() {
+    assert_eq!(edit_distance("", ""), 0);
+    assert_eq!(edit_distance("select", "select"), 0);
+    assert_eq!(edit_distance("selec", "select"), 1);
+    assert_eq!(edit_distance("form", "from"), 1);
+    assert_eq!(edit_distance("ordr", "order"), 1);
+    assert_eq!(edit_distance("wree", "where"), 2);
+
+    let columns = ["customer_id", "order_date", "total_amount", "status"];
+    assert_eq!(suggest_similar("custmer_id", columns), Some("customer_id"));
+    assert_eq!(suggest_similar("STATUS", columns), None);
+    assert_eq!(suggest_similar("sttaus", columns), Some("status"));
+    assert_eq!(suggest_similar("completely_unrelated", columns), None);
+    assert_eq!(suggest_similar("", columns), None);
+    assert_eq!(
+        did_you_mean("ordr_date", columns),
+        Some("did you mean 'order_date'?".to_string())
+    );
+}
+
+#[test]
+fn parser_diagnostics_render_snippets_and_keyword_suggestions() {
+    use std::fmt::Write;
+
+    let mut out = String::new();
+    for sql in [
+        "SELEC 1",
+        "CREATE TABL t (a INT)",
+        "EXPLAIN ANALYZ SELECT 1",
+        "SELECT a FROM t\nGROUP BYY a",
+        "SELECT '大阪',\n  )",
+        "SELECT 1 +",
+    ] {
+        let error = parse(sql).unwrap_err();
+        writeln!(out, "=== {sql} ===\n{}\n", error.format_with_source(sql)).unwrap();
+    }
+
+    let sql = "SELECT a + 'bad'\nFROM t";
+    let related = ParseError::invalid_sql("Mismatched operand types")
+        .at(sql, SourceSpan { start: 11, end: 16 })
+        .with_related_span(sql, SourceSpan { start: 7, end: 8 });
+    writeln!(
+        out,
+        "=== related ===\n{}\n",
+        related.format_with_source(sql)
+    )
+    .unwrap();
+
+    assert_parser_snapshot("diagnostic_snippets", out);
+
+    // Non-alphabetic tokens must keep the exact statement-expected headline without a keyword hint.
+    let dot_err = parse(".unknown").unwrap_err();
+    assert_eq!(dot_err.message, "SQL parse error: Expected a SQL statement");
 }

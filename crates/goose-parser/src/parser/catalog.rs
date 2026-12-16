@@ -13,9 +13,9 @@
 // limitations under the License.
 
 use super::*;
-use crate::syntax::catalog::CatalogCommand;
-use crate::syntax::catalog::ContextTarget;
-use crate::syntax::catalog::OptimizeKind;
+use crate::catalog::CatalogCommand;
+use crate::catalog::ContextTarget;
+use crate::catalog::OptimizeKind;
 
 pub(super) fn command(i: Grammar<'_>) -> Parsed<'_, CatalogCommand> {
     let dbs = rule! { "SHOW" ~ ("DATABASES" | "CATALOGS") }.map(|_| CatalogCommand::ShowDatabases);

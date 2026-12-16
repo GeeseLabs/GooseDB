@@ -18,13 +18,14 @@ use nom::Needed;
 use nom::Parser;
 use nom::error::ContextError;
 use nom::error::ErrorKind;
-use nom::error::ParseError;
+use nom::error::ParseError as NomParseError;
 
+use super::ParseError;
+use super::ParseResult;
 use super::Result;
 use super::SourceSpan;
-use super::SqlError;
-use super::SqlResult;
 use super::Token;
+use crate::diagnostic;
 
 /// A copy is a checkpoint on the same borrowed token stream. Each production
 /// returns its remaining input, including when parsing a subrange of a script.
@@ -141,7 +142,7 @@ impl SyntaxError {
     pub(super) fn at_start(&self, i: Grammar<'_>) -> bool {
         self.span.start == i.peek().map_or(i.end, |token| token.span.start)
     }
-    fn into_sql(self, sql: &str) -> SqlError {
+    fn into_error(self, sql: &str) -> ParseError {
         let detail = self.detail.unwrap_or_default();
         let mut message = match detail.message {
             Some(msg) => msg.to_owned(),
@@ -158,11 +159,31 @@ impl SyntaxError {
         if !context.is_empty() {
             message.push_str(&format!(" while parsing {}", context.join(" in ")));
         }
-        SqlError::invalid_sql(format!("SQL parse error: {message}")).at(sql, self.span)
+        let mut error =
+            ParseError::invalid_sql(format!("SQL parse error: {message}")).at(sql, self.span);
+        if let Some(offending) = sql.get(self.span.start..self.span.end)
+            && offending.len() >= 2
+            && offending
+                .bytes()
+                .all(|b| b.is_ascii_alphabetic() || b == b'_')
+        {
+            let expected_words = detail.expected.iter().copied().filter(|cand| {
+                cand.len() >= 2 && cand.bytes().all(|b| b.is_ascii_alphabetic() || b == b'_')
+            });
+            let suggestion = diagnostic::suggest_similar(offending, expected_words).or_else(|| {
+                diagnostic::suggest_similar(offending, diagnostic::SQL_KEYWORDS.iter().copied())
+            });
+            if let Some(keyword) = suggestion {
+                error
+                    .message
+                    .push_str(&format!("; did you mean '{keyword}'?"));
+            }
+        }
+        error
     }
 }
 
-impl ParseError<Grammar<'_>> for SyntaxError {
+impl NomParseError<Grammar<'_>> for SyntaxError {
     fn from_error_kind(i: Grammar<'_>, _: ErrorKind) -> Self {
         Self::new(i)
     }
@@ -361,7 +382,7 @@ fn diagnose<'a, T>(
     sql: &str,
     tokens: &'a [Token<'a>],
     mut parse: impl FnMut(Grammar<'a>) -> Result<T>,
-) -> SqlResult<T> {
+) -> ParseResult<T> {
     let input = Grammar {
         tokens,
         pos: 0,
@@ -376,14 +397,14 @@ fn diagnose<'a, T>(
                 ..input
             })
         })
-        .map_err(|e| e.into_sql(sql).into())
+        .map_err(|e| e.into_error(sql).into())
 }
 
 pub(super) fn complete<'a, T>(
     sql: &str,
     tokens: &'a [Token<'a>],
     parser: fn(Grammar<'a>) -> Parsed<'a, T>,
-) -> SqlResult<T> {
+) -> ParseResult<T> {
     diagnose(sql, tokens, |mut i| {
         let value = i.accept(parser)?;
         i.finish()?;
@@ -395,7 +416,7 @@ pub(super) fn optional_complete<'a, T>(
     sql: &str,
     tokens: &'a [Token<'a>],
     parser: fn(Grammar<'a>) -> Parsed<'a, T>,
-) -> SqlResult<Option<T>> {
+) -> ParseResult<Option<T>> {
     diagnose(sql, tokens, |mut i| {
         let value = i.accept(nom::combinator::opt(parser))?;
         if value.is_some() {

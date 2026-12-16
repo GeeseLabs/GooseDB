@@ -31,11 +31,14 @@ pub fn validate_read_only_sql(sql: &str) -> exn::Result<(), SqlError> {
             SqlError::invalid_sql("Read-only guardrail: sample loads write tables")
         ),
         Statement::Sample(call) => {
-            call.bind().map_err(diagnostic)?;
+            super::sample_options::bind_sample_call(&call).map_err(diagnostic)?;
             true
         }
         Statement::Catalog(c) => {
-            if !c.bind().map_err(diagnostic)?.allowed_read_only() {
+            if !super::catalog::bind_catalog_command(*c)
+                .map_err(diagnostic)?
+                .allowed_read_only()
+            {
                 exn::bail!(SqlError::invalid_sql(
                     "Read-only guardrail: session operation cannot be applied"
                 ));
@@ -47,7 +50,10 @@ pub fn validate_read_only_sql(sql: &str) -> exn::Result<(), SqlError> {
         Statement::Explain { statement, .. } => match *statement {
             Statement::Query(q) => is_read_only_query(&q),
             Statement::Sample(call) => {
-                matches!(call.bind().map_err(diagnostic)?, BoundSampleCall::Query(_))
+                matches!(
+                    super::sample_options::bind_sample_call(&call).map_err(diagnostic)?,
+                    BoundSampleCall::Query(_)
+                )
             }
             Statement::Exploratory(p) => is_read_only_query(p.0.input()),
             _ => false,

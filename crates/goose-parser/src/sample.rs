@@ -16,27 +16,27 @@ use super::ddl::OptionValue;
 use crate::SourceSpan;
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum SampleProcedure {
+pub enum SampleProcedure {
     Dbgen,
     LoadSample,
     Tpch,
     SampleQuery,
 }
 impl SampleProcedure {
-    pub(crate) fn writes_tables(self) -> bool {
+    pub fn writes_tables(self) -> bool {
         matches!(self, Self::Dbgen | Self::LoadSample)
     }
 }
 
 #[derive(Debug)]
-pub(crate) struct SampleArgument {
+pub struct SampleArgument {
     pub name: Option<String>,
     pub value: OptionValue,
     pub span: SourceSpan,
 }
 
 #[derive(Debug)]
-pub(crate) struct SampleCall {
+pub struct SampleCall {
     pub procedure: SampleProcedure,
     pub arguments: Vec<SampleArgument>,
     pub arguments_span: SourceSpan,
