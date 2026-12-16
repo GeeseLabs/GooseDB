@@ -12,7 +12,7 @@ The text renderer numbers the executed nodes. Join-search output refers to leave
 
 ### Iceberg file pruning
 
-On an Iceberg scan, `planned_pruned_files=2/3` means the pushed filters rule out two of the snapshot's three live data files. Calculating this count reads only snapshot and manifest metadata. `EXPLAIN` omits the count when the metadata is incomplete or the uncached manifests needed for the scan exceed 256 KiB. If you enable `GOOSE_MICRO_SAMPLE`, the embedded optimizer can independently sample data rows during planning.
+On an Iceberg scan, `planned_pruned_files=2/3` means the pushed filters rule out two of the snapshot's three live data files. Calculating this count reads only snapshot and manifest metadata. `EXPLAIN` omits the count when the metadata is incomplete or the uncached manifests needed for the scan exceed 256 KiB. Planning itself never reads data files; correlated filter selectivity comes only from offline, version-checked samples cached before planning.
 
 `EXPLAIN ANALYZE` captures the plan before execution. A join scan might show `planned_pruned_files=1/3   executed_pruned_files=2   executed_pruned_row_groups=3`. The two skipped files include the one ruled out at planning time and another excluded by a runtime filter. The scan also skipped three row groups in the remaining file.
 

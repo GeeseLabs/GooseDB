@@ -34,7 +34,6 @@ use properties::Required;
 pub(crate) use properties::hash_partitioning;
 pub(crate) mod cardinality;
 pub(crate) mod filter_lineage;
-pub mod filter_sample;
 mod size;
 mod verify;
 use std::collections::HashMap;

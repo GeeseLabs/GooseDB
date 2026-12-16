@@ -17,3 +17,64 @@ pub use goose_parquet::stats::can_prune_with_filters;
 pub(crate) use goose_parquet::stats::can_prune_with_stats;
 pub(crate) use goose_parquet::stats::integer_domain_span;
 pub(crate) use goose_parquet::stats::planning_stats;
+
+/// Deterministic 128-bit FNV-1a fingerprint used to derive zero-I/O table statistics versions
+/// from resident metadata.
+pub(crate) struct StatsFingerprint {
+    lo: u64,
+    hi: u64,
+}
+
+impl StatsFingerprint {
+    pub(crate) fn new(tag: &str) -> Self {
+        let mut fp = Self {
+            lo: 0xcbf2_9ce4_8422_2325,
+            hi: 0xaf63_dc4c_8601_ec8c,
+        };
+        fp.str(tag);
+        fp
+    }
+
+    pub(crate) fn bytes(&mut self, bytes: &[u8]) {
+        self.u64(bytes.len() as u64);
+        for &b in bytes {
+            self.lo = (self.lo ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+            self.hi = (self.hi ^ u64::from(b.wrapping_add(0x9e))).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    pub(crate) fn str(&mut self, s: &str) {
+        self.bytes(s.as_bytes());
+    }
+
+    pub(crate) fn u64(&mut self, n: u64) {
+        for b in n.to_le_bytes() {
+            self.lo = (self.lo ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+            self.hi = (self.hi ^ u64::from(b.wrapping_add(0x37))).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    pub(crate) fn opt_u64(&mut self, n: Option<u64>) {
+        match n {
+            Some(v) => {
+                self.u64(1);
+                self.u64(v);
+            }
+            None => self.u64(0),
+        }
+    }
+
+    pub(crate) fn opt_i64(&mut self, n: Option<i64>) {
+        match n {
+            Some(v) => {
+                self.u64(1);
+                self.u64(v as u64);
+            }
+            None => self.u64(0),
+        }
+    }
+
+    pub(crate) fn finish(self, prefix: &str) -> String {
+        format!("{prefix}:{:016x}{:016x}", self.lo, self.hi)
+    }
+}

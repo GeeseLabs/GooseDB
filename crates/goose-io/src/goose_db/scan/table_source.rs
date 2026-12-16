@@ -125,6 +125,48 @@ impl TableSource for GooseTableSource {
         Some(self.total_rows)
     }
 
+    fn statistics_version(&self) -> Option<String> {
+        let mut fp = crate::stats::StatsFingerprint::new("goose");
+        fp.u64(self.total_rows);
+        fp.u64(self.total_storage_bytes);
+        fp.u64(self.keys.len() as u64);
+        for key in &self.keys {
+            fp.str(key);
+        }
+        fp.u64(self.column_summaries.len() as u64);
+        for sum in &self.column_summaries {
+            fp.u64(sum.storage_bytes);
+            fp.u64(sum.logical_bytes);
+            fp.u64(sum.null_count);
+            if let Some(min) = &sum.min {
+                fp.u64(1);
+                fp.str(&format!("{min:?}"));
+            } else {
+                fp.u64(0);
+            }
+            if let Some(max) = &sum.max {
+                fp.u64(1);
+                fp.str(&format!("{max:?}"));
+            } else {
+                fp.u64(0);
+            }
+        }
+        fp.u64(self.files.len() as u64);
+        for f in &self.files {
+            fp.str(&f.location);
+            fp.u64(f.data_end);
+            fp.u64(f.file.file_len);
+            fp.bytes(&f.file.trailer.encode());
+            fp.u64(f.file.num_stripes() as u64);
+            for s_idx in 0..f.file.num_stripes() {
+                if let Ok(sv) = f.file.stripe(s_idx) {
+                    fp.u64(sv.num_rows());
+                }
+            }
+        }
+        Some(fp.finish("goose"))
+    }
+
     fn integer_bounds(&self, name: &str) -> Option<(i128, i128)> {
         let stats = self.column_stats(name)?;
         Some((

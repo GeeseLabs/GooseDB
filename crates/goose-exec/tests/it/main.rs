@@ -14,6 +14,7 @@
 
 mod common;
 mod distributed_and_exchange;
+mod filter_sample;
 mod hash_agg_edge_cases;
 mod heterogeneous_workers;
 mod memory_pool;

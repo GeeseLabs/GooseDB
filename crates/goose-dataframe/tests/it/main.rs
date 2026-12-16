@@ -69,3 +69,4 @@ fn fixture_output(
 
 mod worker_fixture;
 mod workspace;
+mod zero_io_planning;
