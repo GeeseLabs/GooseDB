@@ -736,6 +736,10 @@ pub(super) fn build_scan_source(
             });
         }
     }
+    let scan_output_schema = match projection {
+        Some(indices) => Arc::new(spec.schema.project(indices).map_err(ExecError::from)?),
+        None => Arc::new(spec.schema.clone()),
+    };
     let needs_stream_rf = !runtime_filters.is_empty()
         && (!ts.supports_unprojected_filters()
             || matches!(&morsels, ScanMorsels::Fixed(fixed) if matches!(fixed.first(), Some(IoMorsel::Memory(_)))));
@@ -744,19 +748,20 @@ pub(super) fn build_scan_source(
             .iter()
             .map(|r| r.column_name.clone())
             .collect();
+        let col_slots = runtime_filters
+            .iter()
+            .map(|r| scan_output_schema.index_of(&r.column_name))
+            .collect();
         steps.insert(
             0,
             StreamStep::RuntimeFilter {
                 filters: Arc::new(runtime_filters),
+                col_slots,
                 metrics: OperatorMetrics::new_arc(),
                 name: format!("RuntimeFilterExec ([{}])", rf_names.join(", ")),
             },
         );
     }
-    let scan_output_schema = match projection {
-        Some(indices) => Arc::new(spec.schema.project(indices).map_err(ExecError::from)?),
-        None => Arc::new(spec.schema.clone()),
-    };
     let infallible_filters = spec
         .filters
         .iter()

@@ -995,12 +995,27 @@ pub(crate) fn expr_decimal_inputs_in_contract(expr: &Expr, batch: &RowVector) ->
 }
 
 impl CompiledProgram {
+    /// Checks physical column width, physical type compatibility, and decimal precision
+    /// contract without reading `batch.schema`.
+    pub(crate) fn matches_batch_physical(&self, batch: &RowVector) -> bool {
+        if batch.columns.len() != self.input_schema.len() {
+            return false;
+        }
+        self.bound_slots
+            .iter()
+            .all(|b| physical_type_compatible(&batch.columns[b.slot], &b.data_type))
+            && self
+                .decimal_bound_slots
+                .iter()
+                .all(|&(slot, p)| decimal_column_within_precision(&batch.columns[slot], p))
+    }
+
     /// Checks referenced input layout and, when decimal arithmetic relied on
     /// precision-based infallibility, verifies referenced decimal coefficients
-    /// are within contract (falling back to interpreted evaluation otherwise).
+    /// are within contract (falling back to conservative evaluation otherwise).
     pub(crate) fn matches_batch_schema(&self, batch: &RowVector) -> bool {
-        if batch.columns.len() != self.input_schema.len()
-            || batch.schema.fields.len() != self.input_schema.len()
+        if batch.schema.fields.len() != self.input_schema.len()
+            || !self.matches_batch_physical(batch)
         {
             return false;
         }
@@ -1016,18 +1031,13 @@ impl CompiledProgram {
                         && a.qualifier == b.qualifier
                         && a.data_type == b.data_type
                 });
-        self.bound_slots.iter().all(|b| {
-            (same
-                || (batch
-                    .schema
-                    .resolve_column(b.id, b.qualifier.as_deref(), &b.name)
-                    == Some(b.slot)
-                    && batch.schema.field(b.slot).data_type == b.data_type))
-                && physical_type_compatible(&batch.columns[b.slot], &b.data_type)
-        }) && self
-            .decimal_bound_slots
-            .iter()
-            .all(|&(slot, p)| decimal_column_within_precision(&batch.columns[slot], p))
+        same || self.bound_slots.iter().all(|b| {
+            batch
+                .schema
+                .resolve_column(b.id, b.qualifier.as_deref(), &b.name)
+                == Some(b.slot)
+                && batch.schema.field(b.slot).data_type == b.data_type
+        })
     }
 
     pub(super) fn validate_batch(&self, batch: &RowVector) -> exn::Result<(), ExecError> {

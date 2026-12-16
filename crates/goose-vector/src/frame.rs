@@ -935,6 +935,11 @@ impl GooseFrame {
 
     /// Upper bound on the serialized frame including metadata and alignment.
     pub fn encoded_size_bound(batch: &RowVector) -> usize {
+        Self::encoded_size_bound_with_schema(&batch.schema, batch)
+    }
+
+    /// Upper bound on the serialized frame using an externally supplied schema.
+    pub fn encoded_size_bound_with_schema(schema: &Schema, batch: &RowVector) -> usize {
         fn flattened(
             column: &Vector,
             dt: &DataType,
@@ -949,7 +954,7 @@ impl GooseFrame {
 
         let rows = batch.active_rows();
         let mut bytes = 2 * GOOSE_FRAME_HEADER_LEN;
-        for (column, field) in batch.columns.iter().zip(&batch.schema.fields) {
+        for (column, field) in batch.columns.iter().zip(&schema.fields) {
             let width = match column.as_ref() {
                 Vector::Constant(_) => flattened(column, &field.data_type, 1, None),
                 Vector::Dictionary(d) if d.values.len() <= rows => {
@@ -990,9 +995,17 @@ impl GooseFrame {
         batch: &RowVector,
         out: &mut Vec<u8>,
     ) -> exn::Result<(), VectorError> {
+        Self::try_encode_batch_with_schema_into(&batch.schema, batch, out)
+    }
+
+    pub fn try_encode_batch_with_schema_into(
+        schema: &Schema,
+        batch: &RowVector,
+        out: &mut Vec<u8>,
+    ) -> exn::Result<(), VectorError> {
         let rows = u32::try_from(batch.active_rows())
             .map_err(|_| VectorError::overflow("Frame row count exceeds u32"))?;
-        let cols = u32::try_from(batch.schema.len())
+        let cols = u32::try_from(schema.len())
             .map_err(|_| VectorError::overflow("Frame column count exceeds u32"))?;
         let compacted;
         let batch = if batch.selection.is_some() {
@@ -1004,8 +1017,8 @@ impl GooseFrame {
         let mut meta = Vec::new();
         let mut body = BodyBuilder::default();
 
-        encode_schema(&mut meta, &batch.schema)?;
-        for (col, field) in batch.columns.iter().zip(&batch.schema.fields) {
+        encode_schema(&mut meta, schema)?;
+        for (col, field) in batch.columns.iter().zip(&schema.fields) {
             if field.data_type == DataType::Null {
                 write_u8(&mut meta, COL_ENC_NULL);
                 continue;

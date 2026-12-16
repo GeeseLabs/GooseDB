@@ -49,12 +49,14 @@ pub struct UnnestOp {
     fields: Vec<Field>,
     batch_size: usize,
     pool: Option<Arc<MemoryPool>>,
+    cached_output_schema: OnceLock<(Arc<Schema>, Arc<Schema>)>,
     compiled_exprs: OnceLock<Option<CompiledProgram>>,
     compiled_outer_on: OnceLock<Option<CompiledProgram>>,
     pub metrics: Arc<OperatorMetrics>,
 }
 
 impl UnnestOp {
+    #[cfg(test)]
     pub fn new(
         outer_on: Option<Expr>,
         exprs: Vec<Expr>,
@@ -68,9 +70,55 @@ impl UnnestOp {
             fields,
             batch_size: batch_size.max(1),
             pool,
+            cached_output_schema: OnceLock::new(),
             compiled_exprs: OnceLock::new(),
             compiled_outer_on: OnceLock::new(),
             metrics: OperatorMetrics::new_arc(),
+        }
+    }
+
+    pub fn new_compiled(
+        outer_on: Option<Expr>,
+        exprs: Vec<Expr>,
+        fields: Vec<Field>,
+        input_schema: &Schema,
+        batch_size: usize,
+        pool: Option<Arc<MemoryPool>>,
+    ) -> Self {
+        let input_arc = Arc::new(input_schema.clone());
+        let mut out_schema = input_schema.clone();
+        out_schema.fields.extend(fields.iter().cloned());
+        let out_arc = Arc::new(out_schema);
+        let compiled_exprs = ExprCompiler::compile_arc(&exprs, Arc::clone(&input_arc), None).ok();
+        let compiled_outer_on = outer_on
+            .as_ref()
+            .filter(|on| !matches!(on, Expr::Literal(ScalarValue::Boolean(true))))
+            .and_then(|on| ExprCompiler::compile_filter_arc(on, Arc::clone(&out_arc), None).ok());
+        Self {
+            outer_on,
+            exprs,
+            fields,
+            batch_size: batch_size.max(1),
+            pool,
+            cached_output_schema: OnceLock::from((input_arc, out_arc)),
+            compiled_exprs: OnceLock::from(compiled_exprs),
+            compiled_outer_on: OnceLock::from(compiled_outer_on),
+            metrics: OperatorMetrics::new_arc(),
+        }
+    }
+
+    fn output_schema_for(&self, input_schema: &Arc<Schema>) -> Arc<Schema> {
+        let (cached_in, cached_out) = self.cached_output_schema.get_or_init(|| {
+            let mut schema = input_schema.as_ref().clone();
+            schema.fields.extend(self.fields.iter().cloned());
+            (Arc::clone(input_schema), Arc::new(schema))
+        });
+        if Arc::ptr_eq(cached_in, input_schema) || cached_in.as_ref() == input_schema.as_ref() {
+            Arc::clone(cached_out)
+        } else {
+            let mut schema = input_schema.as_ref().clone();
+            schema.fields.extend(self.fields.iter().cloned());
+            Arc::new(schema)
         }
     }
 
@@ -125,9 +173,7 @@ impl UnnestOp {
                 Ok(values)
             })
             .collect::<exn::Result<Vec<_>, ExecError>>()?;
-        let mut schema = batch.schema.as_ref().clone();
-        schema.fields.extend(self.fields.iter().cloned());
-        let schema = Arc::new(schema);
+        let schema = self.output_schema_for(&batch.schema);
         let mut charge = MemoryReservation::new(self.pool.clone(), "UnnestExec");
         let mut chunk = Chunk::new(vectors.len(), self.fields.len() > vectors.len());
         let mut arrays = Vec::with_capacity(vectors.len());

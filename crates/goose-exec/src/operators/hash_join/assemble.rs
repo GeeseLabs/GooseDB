@@ -30,6 +30,7 @@ use crate::pool::MorselThreadPool;
 
 pub(super) struct AssembleSpec<'a> {
     pub(super) probe_is_identity: bool,
+    pub(super) build_schema: &'a Schema,
     pub(super) output_schema: &'a Arc<Schema>,
     pub(super) left_only: bool,
     pub(super) can_have_null_build: bool,
@@ -110,7 +111,9 @@ pub(super) fn assemble_join_batch(
             let slot = right_map.map_or(i, |map| map[i]);
             let c = &build.columns[slot];
             Arc::new(match &gather {
-                Some(g) => g.take_with_sharing(c, &build.schema.field(slot).data_type, share_slabs),
+                Some(g) => {
+                    g.take_with_sharing(c, &spec.build_schema.field(slot).data_type, share_slabs)
+                }
                 None => take_vector(c, build_indices, share_slabs),
             })
         },

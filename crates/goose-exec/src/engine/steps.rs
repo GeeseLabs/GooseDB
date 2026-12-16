@@ -133,9 +133,10 @@ pub(super) enum StreamStep {
     },
 
     Expand(ExpandOp),
-    Unnest(UnnestOp),
+    Unnest(Box<UnnestOp>),
     RuntimeFilter {
         filters: Arc<Vec<RuntimeFilter>>,
+        col_slots: Vec<Option<usize>>,
         metrics: Arc<OperatorMetrics>,
         name: String,
     },
@@ -282,20 +283,21 @@ pub(super) fn try_push_simple_step(
             true
         }
         PhysicalPlan::Unnest {
+            input,
             exprs,
             fields,
             outer_on,
-            ..
         } => {
-            let op = UnnestOp::new(
+            let op = UnnestOp::new_compiled(
                 outer_on.clone(),
                 exprs.clone(),
                 fields.clone(),
+                &input.schema(),
                 ctx.config.batch_size,
                 ctx.memory_pool.clone(),
             );
             ctx.register_flow_plan(node, &op.metrics);
-            steps.push(StreamStep::Unnest(op));
+            steps.push(StreamStep::Unnest(Box::new(op)));
             true
         }
         PhysicalPlan::Expand {
@@ -559,15 +561,18 @@ pub(super) fn apply_steps_and_feed_with_bytes(
                 });
             }
             StreamStep::RuntimeFilter {
-                filters, metrics, ..
+                filters,
+                col_slots,
+                metrics,
+                ..
             } => {
                 let t0 = Instant::now();
                 let in_rows = batch.active_rows() as u64;
                 metrics.add_rows_in(in_rows);
                 metrics.add_batches_in(1);
                 let mut sel = batch.selection.clone();
-                for rf in filters.iter() {
-                    if let Some(col_idx) = batch.schema.index_of(&rf.column_name) {
+                for (rf, &col_slot) in filters.iter().zip(col_slots) {
+                    if let Some(col_idx) = col_slot {
                         let next_sel = rf.eval_on_vector(&batch.columns[col_idx], sel.as_ref());
                         if next_sel.is_empty_selection() {
                             metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
@@ -1002,6 +1007,7 @@ pub(super) fn step_profile_node(
             metrics,
             name,
             filters,
+            ..
         } => ExecutionProfileNode {
             kind: Kind::RuntimeFilter,
             rf_meta: RfMeta::applied(filters),

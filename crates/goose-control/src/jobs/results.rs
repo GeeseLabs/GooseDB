@@ -755,9 +755,9 @@ struct SpillWriter {
 
 impl SpillWriter {
     fn push(&mut self, mut out: RowVector) -> exn::Result<(), ControlError> {
-        for (i, field) in out.schema.fields.iter().enumerate() {
-            if field.data_type == DataType::Null {
-                out.columns[i] = Arc::new(Vector::new_null(DataType::Utf8, out.num_rows));
+        for col in &mut out.columns {
+            if col.data_type() == DataType::Null {
+                *col = Arc::new(Vector::new_null(DataType::Utf8, out.num_rows));
             }
         }
         out.schema = self.schema.clone();

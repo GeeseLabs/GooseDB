@@ -88,8 +88,8 @@ impl WindowStage<'_> {
             let base = memory.bytes();
             return visit(batch, active, memory, base);
         }
-        let referenced = sort::exprs_referenced_columns(std::iter::once(expr), &batch.schema);
-        let can_slice = sort::count_fallible_ops(expr, &batch.schema) <= 1;
+        let referenced = sort::exprs_referenced_columns(std::iter::once(expr), &self.input_schema);
+        let can_slice = sort::count_fallible_ops(expr, &self.input_schema) <= 1;
         let mut start = 0;
         let mut step = batch.num_rows;
         while start < batch.num_rows {
