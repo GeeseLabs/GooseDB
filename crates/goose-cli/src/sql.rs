@@ -63,10 +63,26 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
         .filter(|_| !sql_from_stdin)
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| if sql_from_stdin { "stdin" } else { "SQL" }.into());
-    let script = match args.file {
+    let mut script = match args.file {
         Some(ref path) => Some(repl::read_script_input(path, sql_from_stdin)?),
         None => args.command.or(args.sql),
     };
+    if let Some(dir) = &args.evidence_out {
+        if script.is_none() && !io::stdin().is_terminal() {
+            script = Some(repl::read_script_input(std::path::Path::new("-"), true)?);
+        }
+        let sql = script.as_deref().unwrap_or_default();
+        if split_sql_statement_ranges(sql).len() != 1
+            || workspace::is_declaration(sql)
+            || is_explain_placement_only(sql)
+            || sql.trim_start().starts_with('.')
+        {
+            exn::bail!(CliError::invalid_arg(
+                "--evidence-out requires one SQL statement"
+            ));
+        }
+        crate::evidence::validate(dir, sql).map_err(|e| CliError::invalid_arg(e.to_string()))?;
+    }
     let interactive = script.is_none() && io::stdin().is_terminal() && io::stdout().is_terminal();
     let settings = config::client::ClientSettings::resolve(&args.options, interactive, false)?;
     let parsed_inputs = parse_job_inputs(&args.inputs)?;
@@ -138,6 +154,7 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
     if let Some(path) = &args.export {
         crate::profile::export::validate_html_path(path).map_err(CliError::invalid_arg)?;
     }
+    mode.render.evidence_out = args.evidence_out;
     mode.render.profile_export = args.export;
     mode.render.no_sql = args.no_sql;
     mode.timer = settings.timing;
@@ -402,6 +419,11 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
             for range in statements {
                 let sql = &script[range.clone()];
                 if local.edit_workspace(sql, &mut out)? {
+                    if options.evidence_out.is_some() {
+                        exn::bail!(CliError::invalid_arg(
+                            "Workspace changes produce no query evidence"
+                        ));
+                    }
                     continue;
                 }
                 if let Some(mut remote) = local
@@ -443,6 +465,9 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
                 {
                     std::fs::write(path.join("query.sql"), sql).map_err(repl::output_error)?;
                 }
+                options
+                    .export_artifacts(&result, sql, cfg.mode.profile)
+                    .map_err(repl::output_error)?;
                 render_sql_output(
                     &result,
                     &options,
@@ -452,9 +477,6 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
                     &mut io::stderr().lock(),
                 )
                 .map_err(repl::output_error)?;
-                options
-                    .export_profile(&result, sql, cfg.mode.profile)
-                    .map_err(repl::output_error)?;
                 out.flush().map_err(repl::output_error)?;
                 cfg.mode.report_time(Some(result.wall_ms))?;
             }
@@ -799,6 +821,9 @@ impl Connection {
                     ));
                 }
                 let result = sql.execute_interruptible(text, mode, interrupt)?;
+                mode.render
+                    .export_artifacts(&result, text, mode.profile)
+                    .map_err(repl::output_error)?;
                 render_sql_output(
                     &result,
                     &mode.render,
@@ -808,9 +833,6 @@ impl Connection {
                     &mut io::stderr().lock(),
                 )
                 .map_err(repl::output_error)?;
-                mode.render
-                    .export_profile(&result, text, mode.profile)
-                    .map_err(repl::output_error)?;
                 Ok(Some(result.wall_ms))
             }
             Self::Remote(catalog) => {

@@ -6,6 +6,7 @@ The single `goose` binary runs interactive and batch SQL, coordinates distribute
 
 | Subcommand | Purpose |
 | --- | --- |
+| `goose inspect` | Inspect local data or a workspace relation. |
 | `goose sql` (default) | Interactive SQL REPL and non-interactive local or remote query runner. |
 | `goose serve` | Starts the HTTP/1.1 Jobs API coordinator, Prometheus `/metrics`, and embedded Web Console. |
 | `goose worker` | Starts a stateless distributed execution worker and registers it with a coordinator. |
@@ -30,6 +31,34 @@ Configuration and authentication flags apply across `goose sql`, `goose config s
 
 ## Subcommand Flags
 
+### `goose inspect`
+
+```sh
+goose inspect sales.parquet --sample 3
+goose inspect ./exports --format json --sample 0
+goose inspect lake.orders -w Goosefile.toml --format agent
+```
+
+Inspect a local Parquet, CSV, JSON, JSONL, NDJSON or `.goose` file, a directory, or a relation in a Goosefile. A local path takes precedence over a relation name. Directories collect supported files recursively in path order, skipping hidden entries and symlinks. A `.goose` file contributes one relation per table. Inspection scans all rows in batches to measure counts and null fractions. Sampling limits preview data only. The default is five rows across the target, with a maximum of 1,000. Use zero to omit samples.
+
+Text is the default. JSON and agent output contain `version`, `target`, `row_count` and `relations`. Each relation contains `name`, `schema`, `row_count`, `rows` and `truncated`. Column descriptors include the type, nullability, null count, null fraction and observed minimum and maximum for ordered types. The null fraction is null for empty inputs.
+
+### Query previews and evidence
+
+```sh
+goose sql --format agent --evidence-out ./run-01 -c "SELECT id FROM orders ORDER BY id"
+```
+
+The agent format emits one compact JSON object per query. Version 1 uses positional row arrays in schema order, preserving duplicate column names. `row_count` counts the full result, `returned_rows` counts the preview and `truncated` indicates omitted rows. Batch previews contain at most 100 rows. Interactive previews use the REPL row limit when set. `summary` includes query ID, elapsed milliseconds, routing mode, scan bytes and pruning counters.
+
+Use `--evidence-out` for one foreground SQL statement. Supply a new local directory under an existing parent. The client stages the following files together and publishes the directory by rename.
+
+- `query.sql` contains the submitted statement.
+- `metadata.json` contains the schema, execution summary and counts for the complete result.
+- `rows.jsonl` contains one positional JSON array per row, including rows omitted from the preview.
+
+Connection settings, credentials and execution plans are excluded from the metadata. The exporter refuses recognized credential markers in SQL, field names and result values. Treat the directory as sensitive query data. Do not select secrets for export. Existing destinations, parent traversal and symlinks in the destination path are rejected.
+
 ### `goose sql`
 
 ```sh
@@ -47,10 +76,11 @@ goose sql [WAREHOUSE] [SQL] [OPTIONS]
 | `--detach` | — | — | `false` | Submit a remote job and print its job ID (or `{job_id, coordinator_id}` with `--format json`) without waiting. |
 | `--input <ALIAS=JOB_ID>` | — | — | none | Bind a retained remote job result as table `ALIAS` on the coordinator (repeatable). |
 | `--coordinator-id <ID>` | — | — | none | Pin remote SQL submission and `--input` references to a specific coordinator instance (HTTP 409 on mismatch). |
-| `--format <FMT>` | — | — | `box` (TTY) / `table` | `box`, `table`, `markdown`, `json`, `jsonl` (`ndjson`), `csv`, `tsv`, or `line`. |
+| `--format <FMT>` | — | — | `box` (TTY) / `table` | `box`, `table`, `markdown`, `agent`, `json`, `jsonl` (`ndjson`), `csv`, `tsv`, or `line`. |
 | `--timing` / `--no-timing` | — | `GOOSE_TIMING=1` | `false` | Enable or suppress elapsed `Time: <ms> ms` output on `stderr`. |
 | `--explain` | — | — | `false` | Print logical and physical plans to `stderr`. |
 | `--profile` | — | — | `false` | Print operator execution profile to `stderr` (embedded under `profile` in `--format json`). |
+| `--evidence-out <DIR>` | — | — | none | Publish SQL, metadata and the complete result to a new directory. |
 | `--export <FILE>` | — | — | none | Export captured profile report (requires `--profile`; add `--no-sql` to redact query text). |
 | `--threads <N>` | — | `GOOSE_THREADS` | Host CPUs | Morsel execution thread count (`>= 1`). |
 | `--memory-limit <SIZE>` | — | `GOOSE_MEMORY_LIMIT` | Unbounded (`L / 2` in cgroup) | Per-query execution memory pool cap. |

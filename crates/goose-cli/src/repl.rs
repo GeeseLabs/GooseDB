@@ -16,6 +16,7 @@
 
 mod commands;
 pub(crate) use commands::expand_path;
+pub(crate) use commands::quote_table;
 mod helper;
 mod history;
 pub(crate) use history::path as history_path;

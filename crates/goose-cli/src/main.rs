@@ -19,8 +19,10 @@ mod client;
 mod config;
 mod diagnostic;
 mod error;
+mod evidence;
 mod execution_log;
 mod flock;
+mod inspect;
 mod job;
 mod output;
 mod platform;
@@ -155,6 +157,15 @@ fn main() {
     if let Command::Workspace(args) = &cli.command {
         std::process::exit(workspace_tools::run(args));
     }
+    if let Command::Inspect(args) = cli.command {
+        if let Err(error) = inspect::run(args)
+            && !error.is_broken_pipe()
+        {
+            eprintln!("error: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Command::Profile(args) = &cli.command {
         if let Err(error) = profile::run(args) {
             eprintln!("error: {error}");
@@ -173,7 +184,7 @@ fn main() {
 
     let exit_code = rt.block_on(async {
         let res = match cli.command {
-            Command::Workspace(_) | Command::Profile(_) => {
+            Command::Workspace(_) | Command::Profile(_) | Command::Inspect(_) => {
                 unreachable!("handled before runtime startup")
             }
             Command::Job(args) => job::run(args).await,

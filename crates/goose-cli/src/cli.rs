@@ -51,6 +51,7 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "job",
     "flock",
     "workspace",
+    "inspect",
 ];
 
 /// Parses SQL shorthand and opens a positional Goose database or warehouse.
@@ -150,6 +151,7 @@ fn promote_sql_warehouse(args: &mut Vec<std::ffi::OsString>) {
         "--flock",
         "--input",
         "--coordinator-id",
+        "--evidence-out",
         "--token",
         "--token-file",
         "--format",
@@ -252,6 +254,8 @@ fn is_warehouse_shorthand(arg: &str) -> bool {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Inspect a local file, directory or workspace relation
+    Inspect(crate::inspect::Inspect),
     /// Run SQL or open a local or remote SQL REPL
     #[command(after_help = CONFIG_ORDER)]
     Sql(Box<SqlArgs>),
@@ -421,6 +425,7 @@ pub enum OutputFormat {
     Box,
     Table,
     Markdown,
+    Agent,
     Json,
     #[value(alias = "ndjson")]
     Jsonl,
@@ -439,7 +444,7 @@ impl<'de> Deserialize<'de> for OutputFormat {
 impl OutputFormat {
     pub const fn names() -> &'static [&'static str] {
         &[
-            "box", "table", "markdown", "csv", "tsv", "json", "jsonl", "ndjson", "line",
+            "box", "table", "markdown", "csv", "tsv", "json", "agent", "jsonl", "ndjson", "line",
         ]
     }
 
@@ -719,6 +724,14 @@ pub struct SqlArgs {
         value_name = "FILE"
     )]
     pub export: Option<PathBuf>,
+    /// Save SQL, schema, execution summary and all result rows in a new directory
+    #[arg(
+        help_heading = "Execution & Output",
+        long,
+        value_name = "DIR",
+        conflicts_with = "detach"
+    )]
+    pub evidence_out: Option<PathBuf>,
     /// Omit SQL text and SQL details in the offline operator report.
     #[arg(long, requires = "export")]
     pub no_sql: bool,

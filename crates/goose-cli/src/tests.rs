@@ -68,6 +68,7 @@ fn clap_command_tree_exposes_the_supported_subcommands() {
     assert_eq!(
         names,
         vec![
+            "inspect",
             "sql",
             "profile",
             "serve",

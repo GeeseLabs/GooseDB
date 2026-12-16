@@ -66,6 +66,7 @@ pub(crate) fn memory_limit(limit: Option<usize>) -> String {
 #[derive(Clone)]
 pub(crate) struct RenderOptions {
     pub(crate) no_sql: bool,
+    pub(crate) evidence_out: Option<std::path::PathBuf>,
     pub(crate) profile_export: Option<std::path::PathBuf>,
     pub(crate) format: OutputFormat,
     pub(crate) max_rows: usize,
@@ -78,12 +79,16 @@ pub(crate) struct RenderOptions {
 }
 
 impl RenderOptions {
-    pub(crate) fn export_profile(
+    pub(crate) fn export_artifacts(
         &self,
         result: &QueryOutput,
         sql: &str,
         enabled: bool,
     ) -> io::Result<()> {
+        if let Some(path) = &self.evidence_out {
+            validate_batch_widths(&result.schema, &result.batches)?;
+            crate::evidence::save(path, sql, result)?;
+        }
         if let Some(path) = self.profile_export.as_deref().filter(|_| enabled) {
             crate::profile::export::operator_report(path, result, sql, self.no_sql)?;
         }
@@ -92,6 +97,7 @@ impl RenderOptions {
 
     pub(crate) fn new(format: OutputFormat) -> Self {
         Self {
+            evidence_out: None,
             profile_export: None,
             no_sql: false,
             format,
@@ -900,6 +906,27 @@ pub(crate) struct QueryOutput {
     pub explain_text: Option<String>,
 }
 
+impl QueryOutput {
+    pub(crate) fn metadata(
+        &self,
+        count: usize,
+        returned: usize,
+        truncated: bool,
+    ) -> serde_json::Value {
+        json!({
+            "version": 1,
+            "schema": goose_control::catalog::schema_to_field_dtos(&self.schema),
+            "row_count": count, "returned_rows": returned, "truncated": truncated,
+            "summary": {
+                "query_id": self.query_id, "wall_ms": self.wall_ms, "bytes_scanned": self.bytes_scanned,
+                "routing_mode": self.routing_mode, "pruned_files": self.pruned_files,
+                "pruned_row_groups": self.pruned_row_groups,
+                "rows_written": self.sink_summary.as_ref().map(|s| s.rows_written),
+            }
+        })
+    }
+}
+
 impl From<goose_control::QueryExecutionResponse> for QueryOutput {
     fn from(res: goose_control::QueryExecutionResponse) -> Self {
         Self {
@@ -938,7 +965,9 @@ pub(crate) fn render_sql_output(
         err.flush()?;
     }
 
-    if let Some(ref explain_txt) = res.explain_text {
+    if let Some(ref explain_txt) = res.explain_text
+        && options.format != OutputFormat::Agent
+    {
         writeln!(out, "{explain_txt}")?;
         return Ok(());
     }
@@ -971,6 +1000,22 @@ pub(crate) fn render_sql_output(
             print_delimited(out, &res.schema, batches, options)?
         }
         OutputFormat::Jsonl => print_jsonl(out, &res.schema, batches)?,
+        OutputFormat::Agent => {
+            let limit = if options.max_rows == 0 {
+                100
+            } else {
+                options.max_rows
+            };
+            let (_, rows, count, truncated) =
+                goose_control::batches_to_json_rows(&res.schema, batches, limit);
+            let mut envelope = res.metadata(count, rows.len(), truncated);
+            envelope["rows"] = rows.into();
+            if let Some(text) = &res.explain_text {
+                envelope["explain"] = json!(text);
+            }
+            serde_json::to_writer(&mut *out, &envelope)?;
+            writeln!(out)?;
+        }
         OutputFormat::Json => {
             let (cols, rows, total_rows, _) =
                 goose_control::batches_to_json_rows(&res.schema, batches, usize::MAX);
