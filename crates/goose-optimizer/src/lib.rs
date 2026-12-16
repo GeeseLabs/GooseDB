@@ -206,6 +206,10 @@ impl Optimizer {
         }
     }
 
+    pub fn max_iterations(&self) -> usize {
+        self.max_iterations
+    }
+
     /// Omit one named rewrite in every stage while preserving the other rules and topology.
     pub fn without_rule(mut self, name: &'static str) -> Self {
         self.skipped_rule = Some(name);
@@ -464,9 +468,6 @@ impl Optimizer {
         Ok(plan)
     }
 }
-
-#[cfg(test)]
-mod tests;
 
 #[cfg(test)]
 fn assert_converges(plan: &LogicalPlan) {

@@ -14,6 +14,15 @@
 
 use super::*;
 
+fn assert_parser_snapshot(name: &str, value: impl AsRef<str>) {
+    insta::with_settings!({
+        snapshot_path => "../../../tests/snapshots",
+        prepend_module_to_snapshot => false,
+    }, {
+        insta::assert_snapshot!(format!("parser__{name}"), value.as_ref());
+    });
+}
+
 #[test]
 fn parses_nested_queries_and_quoted_unicode_names() {
     let sql = r#"WITH t AS (SELECT 2 AS "列") SELECT sum("列") OVER () FROM t"#;
@@ -66,7 +75,7 @@ fn explain_copy_keeps_projection_precedence_and_original_spans() {
         options.analyze, options.verbose, copy.target_path.0
     );
     tree(&mut out, sql, expr, 3);
-    insta::assert_snapshot!("explain_copy_precedence", out);
+    assert_parser_snapshot("explain_copy_precedence", out);
 }
 
 #[test]
@@ -90,7 +99,7 @@ fn syntax_errors_point_into_the_original_statement() {
         )
         .unwrap();
     }
-    insta::assert_snapshot!("nested_errors", out);
+    assert_parser_snapshot("nested_errors", out);
 }
 
 #[test]

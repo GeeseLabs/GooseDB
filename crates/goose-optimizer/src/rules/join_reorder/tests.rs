@@ -20,6 +20,15 @@ use goose_ir::col;
 
 use super::*;
 
+fn assert_join_reorder_snapshot(name: &str, value: impl AsRef<str>) {
+    insta::with_settings!({
+        snapshot_path => "../../../tests/snapshots",
+        prepend_module_to_snapshot => false,
+    }, {
+        insta::assert_snapshot!(format!("join_reorder__{name}"), value.as_ref());
+    });
+}
+
 #[test]
 fn extreme_fanout_requires_two_observed_nonempty_domains_and_range_overlap() {
     use goose_ir::stats::Provenance;
@@ -324,7 +333,7 @@ fn missing_key_multiplicity_plans() {
             .lines()
             .any(|line| line.starts_with("join estimate ") && line.contains(" mask=9 "));
         assert_eq!(risk, label != "measured", "{trace}");
-        insta::assert_snapshot!(format!("shared_key_{label}"), plan.display_tree());
+        assert_join_reorder_snapshot(&format!("shared_key_{label}"), plan.display_tree());
     }
 }
 
@@ -354,9 +363,9 @@ fn binary_unmeasured_join_reports_point_risk_and_an_independent_bound() {
     )
     .unwrap()
     .data;
-    insta::assert_snapshot!(
+    assert_join_reorder_snapshot(
         "binary_unmeasured",
-        format!("{}\n{}", plan.display_tree(), trace.into_inner().text)
+        format!("{}\n{}", plan.display_tree(), trace.into_inner().text),
     );
 }
 
@@ -614,7 +623,7 @@ fn cyclic_mn_join_keeps_cycle_closing_dimension_before_large_fact() {
                 || l.contains("on=[cs_item_sk = inv_item_sk]")),
         "Must never produce an unconstrained single-key M:N inv_item_sk = cs_item_sk join:\n{tree}"
     );
-    insta::assert_snapshot!("cycle_closing_join", tree);
+    assert_join_reorder_snapshot("cycle_closing_join", tree);
 }
 
 #[test]
