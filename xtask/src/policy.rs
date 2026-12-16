@@ -1042,12 +1042,6 @@ const UNMANAGED_ALLOWLIST: &[(&str, usize, usize, usize)] = &[
     ("crates/goose-exec/src/engine/result_worker.rs", 0, 0, 1),
     ("crates/goose-exec/src/engine/steps.rs", 6, 0, 0),
     ("crates/goose-exec/src/engine/witness.rs", 4, 0, 0),
-    (
-        "crates/goose-exec/src/engine/witness/final_extrema.rs",
-        3,
-        0,
-        0,
-    ),
     ("crates/goose-exec/src/engine/witness/stacked.rs", 2, 0, 0),
     ("crates/goose-exec/src/flow.rs", 1, 0, 1),
     ("crates/goose-exec/src/operators/expand.rs", 1, 0, 0),
