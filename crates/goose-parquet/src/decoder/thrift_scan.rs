@@ -15,7 +15,7 @@
 use super::*;
 
 #[derive(Clone, Copy, Debug)]
-pub(super) enum RawPageKind {
+pub enum RawPageKind {
     Dictionary {
         num_values: usize,
     },
@@ -35,14 +35,14 @@ pub(super) enum RawPageKind {
     Index,
 }
 
-pub(super) struct RawPage<'a> {
-    pub(super) kind: RawPageKind,
-    pub(super) uncompressed_size: usize,
-    pub(super) compressed: &'a [u8],
+pub struct RawPage<'a> {
+    pub kind: RawPageKind,
+    pub uncompressed_size: usize,
+    pub compressed: &'a [u8],
 }
 
 #[derive(Debug)]
-pub(crate) enum FastPageError {
+pub enum FastPageError {
     Fallback,
     Invalid(String),
 }
@@ -73,14 +73,14 @@ pub(crate) fn read_thrift_varint_u64(data: &[u8], pos: &mut usize) -> Result<u64
 }
 
 #[inline(always)]
-pub(super) fn read_thrift_i32(data: &[u8], pos: &mut usize) -> Result<i32, FastPageError> {
+pub fn read_thrift_i32(data: &[u8], pos: &mut usize) -> Result<i32, FastPageError> {
     let v = u32::try_from(read_thrift_varint_u64(data, pos)?)
         .map_err(|_| FastPageError::Invalid("Thrift Compact i32 overflow".into()))?;
     Ok(((v >> 1) as i32) ^ -((v & 1) as i32))
 }
 
 #[inline(always)]
-pub(crate) fn read_thrift_field_header(
+pub fn read_thrift_field_header(
     data: &[u8],
     pos: &mut usize,
     last_field_id: i16,
@@ -114,7 +114,7 @@ pub(crate) fn read_thrift_field_header(
     Ok((ftype, fid))
 }
 
-pub(crate) fn skip_thrift_value(
+pub fn skip_thrift_value(
     data: &[u8],
     pos: &mut usize,
     ftype: u8,
@@ -272,18 +272,18 @@ fn decode_parquet_encoding(code: i32) -> Result<Encoding, FastPageError> {
     }
 }
 
-pub(super) struct FastPageScanner<'a> {
+pub struct FastPageScanner<'a> {
     data: &'a [u8],
     pos: usize,
 }
 
 impl<'a> FastPageScanner<'a> {
     #[inline]
-    pub(super) fn new(data: &'a [u8]) -> Self {
+    pub fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
     }
 
-    pub(super) fn next_page(&mut self) -> Result<Option<RawPage<'a>>, FastPageError> {
+    pub fn next_page(&mut self) -> Result<Option<RawPage<'a>>, FastPageError> {
         if self.pos >= self.data.len() {
             return Ok(None);
         }
@@ -561,7 +561,7 @@ impl<'a> FastPageScanner<'a> {
     }
 }
 
-pub(super) fn read_snappy_len(src: &[u8]) -> exn::Result<(usize, usize), IoError> {
+pub fn read_snappy_len(src: &[u8]) -> exn::Result<(usize, usize), IoError> {
     let mut len = 0u32;
     for (i, &b) in src.iter().take(5).enumerate() {
         if i == 4 && b > 0x0F {
@@ -579,7 +579,7 @@ pub(super) fn read_snappy_len(src: &[u8]) -> exn::Result<(usize, usize), IoError
     )))
 }
 
-pub(super) fn snappy_decompress_into(
+pub fn snappy_decompress_into(
     src: &[u8],
     dst: &mut [u8],
     expected_len: usize,
@@ -600,7 +600,7 @@ pub(super) fn snappy_decompress_into(
 
 /// Decompresses a Parquet page payload into a reusable high-water-mark `dst_buf`, avoiding
 /// per-page heap allocations and zero-fill for `UNCOMPRESSED`, `SNAPPY`, and `ZSTD` pages.
-pub(super) fn decompress_raw_page<'a>(
+pub fn decompress_raw_page<'a>(
     compression: Compression,
     compressed: &'a [u8],
     uncompressed_size: usize,
@@ -711,7 +711,7 @@ pub(super) fn decompress_raw_page<'a>(
     ))))
 }
 
-pub(super) fn parse_raw_data_page<'a>(
+pub fn parse_raw_data_page<'a>(
     kind: &RawPageKind,
     buf: &'a [u8],
     max_def: i16,

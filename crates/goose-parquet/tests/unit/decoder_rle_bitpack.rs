@@ -12,7 +12,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::*;
+use std::sync::Arc;
+
+use goose_ir::DataType;
+use goose_ir::ScalarValue;
+use goose_parquet::IoError;
+use goose_parquet::decoder::EarlyPredicate;
+use goose_parquet::decoder::test_utils::compiled_pred::*;
+use goose_parquet::decoder::test_utils::filter::*;
+use goose_parquet::decoder::test_utils::gather::*;
+use goose_parquet::decoder::test_utils::rle_bitpack::*;
+use goose_parquet::decoder::test_utils::sink::*;
+use goose_parquet::decoder::test_utils::thrift_scan::*;
+use goose_vector::Bitmap;
+use goose_vector::FlatVector;
+use goose_vector::MutableBitmap;
+use goose_vector::MutableBuffer;
+use goose_vector::Vector;
+use goose_vector::runtime_filter::RuntimeFilter;
+use parquet::basic::Compression;
+use parquet::file::metadata::ColumnChunkMetaData;
 fn encode_varint(mut v: u64, dst: &mut Vec<u8>) {
     loop {
         let mut b = (v & 0x7F) as u8;
@@ -1014,7 +1033,7 @@ fn decode_def_levels_1_error_handling_matches_reference() {
     assert!(decode_def_levels_1(&[(2u8 << 1) | 1, 0xFF], 16, &mut scratch).is_err());
     // Oversized count rejected with zero allocation on both def-levels and required RLE
     // BOOLEAN pages (e.g., malformed `num_values = i32::MAX` or `usize::MAX`).
-    let huge = super::super::MAX_NATIVE_PAGE_BYTES / size_of::<u32>() + 1;
+    let huge = goose_parquet::decoder::test_utils::MAX_NATIVE_PAGE_BYTES / size_of::<u32>() + 1;
     let mut valid_rle = Vec::new();
     write_rle_run(&mut valid_rle, 1, huge);
     assert!(decode_def_levels_1(&valid_rle, huge, &mut scratch).is_err());

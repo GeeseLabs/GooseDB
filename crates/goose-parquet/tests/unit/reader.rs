@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::io::Write;
+use std::sync::Arc;
 
 use arrow_array::ArrayRef;
 use arrow_array::Decimal128Array;
@@ -21,16 +22,24 @@ use arrow_array::RecordBatch;
 use arrow_array::StringArray;
 use arrow_array::StructArray;
 use arrow_schema::Field;
+use bytes::Bytes;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::col;
 use goose_ir::lit;
 use goose_ir::variant::VariantRef;
+use goose_parquet::ByteRange;
+use goose_parquet::BytesChunkReader;
+use goose_parquet::ChunkRangeReader;
+use goose_parquet::ColumnChunkSlice;
+use goose_parquet::IoError;
+use goose_parquet::ParquetReadOptions;
+use goose_parquet::ParquetReader;
+use goose_vector::runtime_filter::RuntimeFilter;
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::EnabledStatistics;
 use parquet::file::properties::WriterProperties;
-
-use super::*;
+use parquet::file::reader::Length;
 
 fn encode(batch: RecordBatch, props: WriterProperties) -> Bytes {
     let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
@@ -158,7 +167,7 @@ fn selected_struct_is_decoded_as_variant() {
 
 struct Traced {
     input: BytesChunkReader,
-    reads: parking_lot::Mutex<Vec<ByteRange>>,
+    reads: Arc<parking_lot::Mutex<Vec<ByteRange>>>,
 }
 
 impl Length for Traced {
@@ -198,13 +207,14 @@ fn statistics_bloom_and_page_indexes_avoid_data_reads() {
             .set_write_batch_size(32)
             .build(),
     );
+    let traced_reads: Arc<parking_lot::Mutex<Vec<ByteRange>>> = Default::default();
     let reader = ParquetReader::new(Traced {
         input: BytesChunkReader::new(bytes),
-        reads: Default::default(),
+        reads: Arc::clone(&traced_reads),
     })
     .unwrap();
     let scan = |key: i64| {
-        reader.source.0.reads.lock().clear();
+        traced_reads.lock().clear();
         reader
             .read(&ParquetReadOptions {
                 projection: Some(vec![1]),
@@ -214,21 +224,18 @@ fn statistics_bloom_and_page_indexes_avoid_data_reads() {
             .unwrap()
     };
     assert!(scan(-1).is_empty());
-    assert!(reader.source.0.reads.lock().is_empty());
+    assert!(traced_reads.lock().is_empty());
     let group = reader.metadata().row_group(0);
     let bloom = group.column(0).bloom_filter_offset().unwrap() as u64;
     assert!(scan(17).is_empty());
-    let reads = reader.source.0.reads.lock().clone();
+    let reads = traced_reads.lock().clone();
     assert!(reads.iter().any(|r| r.start == bloom));
     assert!(reads.iter().all(|r| r.start >= bloom));
     let output = scan(514);
     assert_eq!(output[0].get_row(0), vec![ScalarValue::Int64(257)]);
     let (start, len) = reader.metadata().row_group(1).column(1).byte_range();
     assert!(
-        reader
-            .source
-            .0
-            .reads
+        traced_reads
             .lock()
             .iter()
             .any(|r| r.start == start && (r.len as u64) < len)
