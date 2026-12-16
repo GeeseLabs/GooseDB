@@ -17,6 +17,12 @@
 
 pub mod suite;
 
+// Share the binary's partitioning function without linking the dataset generator.
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+#[path = "bin/ssb/shard.rs"]
+pub mod ssb;
+
 use std::fmt;
 
 use exn::Exn;
