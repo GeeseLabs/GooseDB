@@ -158,11 +158,11 @@ impl Binding<'_> {
             ("type".into(), kind.into()),
             ("read_only".into(), read_only.to_string()),
         ]);
-        let catalog = &self.spec.catalogs[name];
+        let catalog = self.spec.catalogs.get(name);
         if kind == "iceberg_rest"
-            && let CatalogSpec::IcebergRest {
+            && let Some(CatalogSpec::IcebergRest {
                 prefix, warehouse, ..
-            } = catalog
+            }) = catalog
         {
             for (key, value) in [("prefix", prefix), ("warehouse", warehouse)] {
                 if let Some(value) = value {
@@ -189,16 +189,18 @@ impl Binding<'_> {
         };
         let mut mount = MountSpec::new(resolved_uri, Some(name.to_owned()), props, policy)?
             .with_restricted(remote);
-        mount.allow_roles = catalog
-            .allow_roles()
-            .iter()
-            .map(|r| r.trim().to_owned())
-            .collect();
-        mount.write_roles = catalog
-            .write_roles()
-            .iter()
-            .map(|r| r.trim().to_owned())
-            .collect();
+        if let Some(catalog) = catalog {
+            mount.allow_roles = catalog
+                .allow_roles()
+                .iter()
+                .map(|r| r.trim().to_owned())
+                .collect();
+            mount.write_roles = catalog
+                .write_roles()
+                .iter()
+                .map(|r| r.trim().to_owned())
+                .collect();
+        }
         match delegated_auth {
             Some(mode) => mount.with_delegation(mode, delegation),
             None => Ok(mount),
