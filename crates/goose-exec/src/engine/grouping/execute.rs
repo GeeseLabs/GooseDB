@@ -31,9 +31,6 @@ use super::standard::certified_single_int_group_domain;
 use super::standard::configure_parallel_groups_with_domain;
 use super::standard::execute_raw_spill_grouping;
 use super::standard::execute_standard_grouping;
-use super::standard::execute_streaming_distinct_grouping;
-use super::standard::prepare_streaming_distinct_grouping;
-use super::streaming::try_execute_streaming_child_grouping;
 use super::unique_bypass::FinalAggUniqueBypass;
 use super::unique_bypass::build_speculative_pruned_unique_input;
 use super::unique_bypass::check_unique_final_agg_pipeline;
@@ -189,20 +186,6 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
         ctx.register_flow_plan(plan, &metrics);
     }
     let _flow_op = crate::flow::enter_op(&metrics);
-
-    if let Some(streamed) = try_execute_streaming_child_grouping(
-        &req,
-        agg_kind.clone(),
-        &metrics,
-        ctx,
-        &filters,
-        output_steps,
-        rank,
-        &semi_filter,
-        keep_dictionaries.is_some(),
-    )? {
-        return Ok(streamed);
-    }
 
     let final_unique_eligible = req.mode == HashAggMode::Final
         && req.positional_input.is_none()
@@ -482,23 +465,11 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
     let use_raw_spill = agg_exec_inner.needs_raw_spill()
         && ctx.spill_runtime.is_some()
         && ctx.memory_pool.as_ref().is_some_and(|p| p.is_bounded());
-    let streaming_distinct = if use_raw_spill || ctx.config.num_drivers > 1 {
-        prepare_streaming_distinct_grouping(
-            &agg_exec_inner,
-            req.aggr_exprs,
-            &eff_input_schema,
-            &dictionaries,
-            req.default_groups,
-            ctx,
-        )?
-    } else {
-        None
-    };
     // Synthetic default groups, deferred join attributes and raw DISTINCT states
     // need further processing before an expression can see the final output schema.
     let final_filter = match output_steps.first() {
         Some(StreamStep::Filter { op, .. })
-            if (!use_raw_spill || streaming_distinct.is_some())
+            if !use_raw_spill
                 && deferred_fd.is_none()
                 && dictionaries.is_empty()
                 && req.default_groups.is_empty()
@@ -513,7 +484,7 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
         }
         _ => None,
     };
-    if steps.is_empty() && !agg_exec_inner.positional_groups && streaming_distinct.is_none() {
+    if steps.is_empty() && !agg_exec_inner.positional_groups {
         if let Some(filter) = final_filter {
             if agg_exec_inner.mode == HashAggMode::Single
                 && let Some((out, node, filter_metrics)) = super::ranges::try_execute(
@@ -561,7 +532,6 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
     let mut pushed_partial_passthru = false;
     if steps.is_empty()
         && !use_raw_spill
-        && streaming_distinct.is_none()
         && final_filter.is_none()
         && !agg_exec_inner.positional_groups
         && req.default_groups.is_empty()
@@ -604,7 +574,6 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
     if !pushed_partial_passthru
         && steps.is_empty()
         && !use_raw_spill
-        && streaming_distinct.is_none()
         && !agg_exec_inner.positional_groups
         && matches!(
             agg_exec_inner.mode,
@@ -621,16 +590,6 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
             unreachable!()
         };
         (collected.profile, batches, Arc::new(agg_exec_inner))
-    } else if let Some(plan) = streaming_distinct {
-        execute_streaming_distinct_grouping(
-            plan,
-            source,
-            steps,
-            final_filter,
-            nonowner_global,
-            &metrics,
-            ctx,
-        )?
     } else if use_raw_spill {
         execute_raw_spill_grouping(
             agg_exec_inner,

@@ -13,7 +13,6 @@
 // limitations under the License.
 
 pub(crate) mod affinity;
-mod grouped_topk;
 mod grouping;
 mod not_in;
 mod pipeline;
@@ -1482,19 +1481,13 @@ fn execute_ordered_topn(
     Ok((out_batches, node_prof))
 }
 
-fn ordered_range(plan: &PhysicalPlan, ctx: &ExecutionContext<'_>) -> bool {
+fn ordered_range(plan: &PhysicalPlan) -> bool {
     let PhysicalPlan::Limit { input, skip, fetch } = plan else {
         return false;
     };
     match input.as_ref() {
         PhysicalPlan::Sort { .. } => *skip > 0 || fetch.is_some_and(|n| n > 0),
-        PhysicalPlan::TopN {
-            input: topn_in,
-            exprs,
-            fetch,
-        } if *skip > 0 => {
-            grouped_topk::GroupedTopK::plan(input, topn_in, exprs, *fetch, ctx).is_none()
-        }
+        PhysicalPlan::TopN { .. } if *skip > 0 => true,
         _ => false,
     }
 }
@@ -1727,7 +1720,7 @@ fn execute_node_stream(
         PhysicalPlan::CteRef { id, schema, .. } => {
             execute_cte_ref(plan, *id, schema, ctx, sink_summary)
         }
-        PhysicalPlan::Limit { input, skip, fetch } if ordered_range(plan, ctx) => {
+        PhysicalPlan::Limit { input, skip, fetch } if ordered_range(plan) => {
             let end = fetch.map(|n| skip.saturating_add(n));
             let (out, child) = match &**input {
                 PhysicalPlan::Sort {
@@ -1832,18 +1825,7 @@ fn execute_node_stream(
             input,
             exprs,
             fetch,
-        } => {
-            if let Some(grouped) = grouped_topk::GroupedTopK::plan(plan, input, exprs, *fetch, ctx)
-            {
-                return grouped.execute(ctx);
-            }
-            if let Some(result) =
-                grouped_topk::rank_complete_groups(plan, input, exprs, *fetch, ctx)
-            {
-                return result;
-            }
-            execute_ordered_topn(plan, input, exprs, *fetch, 0, ctx)
-        }
+        } => execute_ordered_topn(plan, input, exprs, *fetch, 0, ctx),
         PhysicalPlan::Sort { input, exprs } => execute_sort_node(plan, input, exprs, ctx),
         PhysicalPlan::Distinct { input, partial } => execute_distinct(plan, input, *partial, ctx),
         PhysicalPlan::SetOperation {

@@ -17,7 +17,6 @@
 mod deferred_keys;
 mod extrema;
 mod standard;
-mod streaming;
 
 use std::sync::Arc;
 
