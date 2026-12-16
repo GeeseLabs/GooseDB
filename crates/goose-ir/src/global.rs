@@ -13,8 +13,6 @@
 // limitations under the License.
 
 // The build scripts also load global.rs by path, which changes the child module directory.
-#[path = "global/cpu_clock.rs"]
-mod cpu_clock;
 #[path = "runtime/mod.rs"]
 pub mod runtime;
 use std::any::Any;
@@ -40,7 +38,6 @@ use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
-pub use cpu_clock::ThreadCpuClock;
 use runtime::Clock;
 use runtime::EntropyDomain;
 use runtime::SimRuntime;
@@ -961,7 +958,6 @@ mod tests {
         assert_eq!(sim.monotonic_ns(), 2_000_000);
         assert_eq!(sim.now_unix_micros(), 3_000);
         assert_eq!(sim.thread_cpu_time_ns(), Some(2_000_000));
-        assert!(sim.executor_thread_clock().is_none());
         let draws = |context: &GlobalContext| {
             [
                 EntropyDomain::Ids,
@@ -998,7 +994,6 @@ mod tests {
             .simulation(runtime.clone())
             .build();
         assert_eq!(host.thread_cpu_time_ns(), Some(7));
-        assert!(host.executor_thread_clock().is_none());
     }
 
     #[test]
