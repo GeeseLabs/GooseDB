@@ -469,64 +469,6 @@ pub fn decode_column_chunk(
     let def_levels = &mut scratch.def_levels;
     def_levels.clear();
 
-    macro_rules! read_prim {
-        ($r:expr, $vals_field:ident, $rust_ty:ty, $variant:ident) => {{
-            let vals = &mut scratch.$vals_field;
-            vals.clear();
-            let target_cap = chunk.min(65_536);
-            if vals.capacity() < target_cap {
-                vals.reserve(target_cap - vals.len());
-            }
-            let mut read = 0usize;
-            while read < chunk {
-                let need = chunk - read;
-                let defs = if max_def > 0 {
-                    Some(&mut *def_levels)
-                } else {
-                    None
-                };
-                let (recs, _, _) = $r
-                    .read_records(need, defs, None, vals)
-                    .map_err(crate::parquet_error_to_io)?;
-                if recs == 0 {
-                    break;
-                }
-                read += recs;
-            }
-            if read != chunk {
-                exn::bail!(IoError::data_corruption(format!(
-                    "Truncated Parquet column chunk: expected {chunk} records, read {read}"
-                )));
-            }
-            if max_def == 0 || vals.len() == read {
-                Ok(Vector::Flat(FlatVector::$variant {
-                    values: goose_vector::AlignedBuffer::from_slice(vals),
-                    nulls: None,
-                }))
-            } else {
-                let mut out = MutableBuffer::<$rust_ty>::with_capacity(read);
-                let mut nulls = MutableBitmap::with_capacity(read);
-                let mut has_null = false;
-                let mut v_idx = 0usize;
-                for &d in def_levels.iter() {
-                    if d == max_def {
-                        nulls.push(true);
-                        out.push(vals[v_idx]);
-                        v_idx += 1;
-                    } else {
-                        has_null = true;
-                        nulls.push(false);
-                        out.push(Default::default());
-                    }
-                }
-                Ok(Vector::Flat(FlatVector::$variant {
-                    values: out.freeze(),
-                    nulls: if has_null { Some(nulls.freeze()) } else { None },
-                }))
-            }
-        }};
-    }
-
     if let Some(encoding) = scalar_encoding(descr)? {
         return match (reader, encoding) {
             (ColumnReader::Int32ColumnReader(reader), ScalarEncoding::TimeMillis) => {
@@ -581,94 +523,71 @@ pub fn decode_column_chunk(
         };
     }
 
-    if let DataType::Decimal(p, s) = dt {
-        macro_rules! decimal_values {
-            ($reader:expr,$scratch:ident,$decode:expr) => {{
-                let values = &mut scratch.$scratch;
-                values.clear();
-                let (mut rows, mut read) = (0, 0);
-                while rows < chunk {
-                    let (n, v, _) = $reader
-                        .read_records(
-                            chunk - rows,
-                            (max_def > 0).then_some(&mut *def_levels),
-                            None,
-                            values,
-                        )
-                        .map_err(|e| IoError::internal(e.to_string()))?;
-                    if n == 0 {
-                        break;
-                    }
-                    rows += n;
-                    read += v;
-                }
-                if rows != chunk {
-                    exn::bail!(IoError::data_corruption(format!(
-                        "Truncated Parquet decimal column chunk: expected {chunk} records, read {rows}"
-                    )));
-                }
-                let mut coeffs = MutableBuffer::with_capacity(rows);
-                let mut valid = MutableBitmap::with_capacity(rows);
-                let mut index = 0;
-                let limit = 10u128.pow(u32::from(*p));
-                for i in 0..rows {
-                    let present = max_def == 0 || def_levels[i] == max_def;
-                    valid.push(present);
-                    if present {
-                        let value: i128 = ($decode)(&values[index]).map_err(IoError::from)?;
-                        if value.unsigned_abs() >= limit {
-                            return Err(exn::Exn::new(IoError::data_corruption(
-                                "Parquet decimal exceeds declared precision",
-                            )));
-                        }
-                        coeffs.push(value);
-                        index += 1;
-                    } else {
-                        coeffs.push(0);
-                    }
-                }
-                Ok(Vector::Flat(FlatVector::Decimal128 {
-                    values: coeffs.freeze(),
-                    precision: *p,
-                    scale: *s,
-                    nulls: (rows != read).then(|| valid.freeze()),
-                }))
-            }};
-        }
+    if let DataType::Decimal(p, s) = *dt {
         return match reader {
-            ColumnReader::Int32ColumnReader(r) => {
-                decimal_values!(r, i32_vals, |v: &i32| Ok::<_, goose_ir::IrError>(
-                    i128::from(*v)
-                ))
-            }
-            ColumnReader::Int64ColumnReader(r) => {
-                decimal_values!(r, i64_vals, |v: &i64| Ok::<_, goose_ir::IrError>(
-                    i128::from(*v)
-                ))
-            }
-            ColumnReader::ByteArrayColumnReader(r) => {
-                decimal_values!(r, byte_array_values, |v: &ByteArray| {
-                    goose_ir::decimal::from_be_bytes(v.data())
-                })
-            }
-            ColumnReader::FixedLenByteArrayColumnReader(r) => {
-                decimal_values!(r, fixed_len_byte_array_values, |v: &FixedLenByteArray| {
-                    goose_ir::decimal::from_be_bytes(v.data())
-                })
-            }
+            ColumnReader::Int32ColumnReader(r) => read_decimal_column(
+                r,
+                &mut scratch.i32_vals,
+                def_levels,
+                max_def,
+                chunk,
+                p,
+                s,
+                |v| Ok(i128::from(*v)),
+            ),
+            ColumnReader::Int64ColumnReader(r) => read_decimal_column(
+                r,
+                &mut scratch.i64_vals,
+                def_levels,
+                max_def,
+                chunk,
+                p,
+                s,
+                |v| Ok(i128::from(*v)),
+            ),
+            ColumnReader::ByteArrayColumnReader(r) => read_decimal_column(
+                r,
+                &mut scratch.byte_array_values,
+                def_levels,
+                max_def,
+                chunk,
+                p,
+                s,
+                |v| goose_ir::decimal::from_be_bytes(v.data()),
+            ),
+            ColumnReader::FixedLenByteArrayColumnReader(r) => read_decimal_column(
+                r,
+                &mut scratch.fixed_len_byte_array_values,
+                def_levels,
+                max_def,
+                chunk,
+                p,
+                s,
+                |v| goose_ir::decimal::from_be_bytes(v.data()),
+            ),
             _ => Err(exn::Exn::new(IoError::data_corruption(
                 "Unsupported Parquet decimal physical type",
             ))),
         };
     }
     if let Some(storage) = crate::decoder::parquet_integer_storage(dt) {
-        let raw: exn::Result<Vector, IoError> = match (reader, storage) {
-            (ColumnReader::Int32ColumnReader(r), DataType::Int32) => {
-                read_prim!(r, i32_vals, i32, Int32)
-            }
-            (ColumnReader::Int64ColumnReader(r), DataType::Int64) => {
-                read_prim!(r, i64_vals, i64, Int64)
-            }
+        let raw = match (reader, storage) {
+            (ColumnReader::Int32ColumnReader(r), DataType::Int32) => read_prim_column(
+                r,
+                &mut scratch.i32_vals,
+                def_levels,
+                max_def,
+                chunk,
+                |values, nulls| FlatVector::Int32 { values, nulls },
+            ),
+            (ColumnReader::Int64ColumnReader(r), DataType::Int64) => read_prim_column(
+                r,
+                &mut scratch.i64_vals,
+                def_levels,
+                max_def,
+                chunk,
+                |values, nulls| FlatVector::Int64 { values, nulls },
+            ),
             _ => exn::bail!(IoError::data_corruption(
                 "Unexpected Parquet integer physical type"
             )),
@@ -678,28 +597,7 @@ pub fn decode_column_chunk(
     match (reader, dt) {
         (ColumnReader::BoolColumnReader(r), DataType::Boolean) => {
             let bool_vals = &mut scratch.bool_vals;
-            bool_vals.clear();
-            let mut read = 0usize;
-            while read < chunk {
-                let need = chunk - read;
-                let defs = if max_def > 0 {
-                    Some(&mut *def_levels)
-                } else {
-                    None
-                };
-                let (recs, _, _) = r.read_records(need, defs, None, bool_vals).map_err(|e| {
-                    IoError::data_corruption(format!("Parquet bool read error: {e}"))
-                })?;
-                if recs == 0 {
-                    break;
-                }
-                read += recs;
-            }
-            if read != chunk {
-                exn::bail!(IoError::data_corruption(format!(
-                    "Truncated Parquet bool column chunk: expected {chunk} records, read {read}"
-                )));
-            }
+            let (read, _) = read_exact_records(r, bool_vals, def_levels, max_def, chunk, "bool")?;
             if max_def == 0 || bool_vals.len() == read {
                 Ok(Vector::Flat(FlatVector::Boolean {
                     values: Bitmap::from_bools(bool_vals),
@@ -712,44 +610,74 @@ pub fn decode_column_chunk(
                 let mut has_null = false;
                 let mut v_idx = 0usize;
                 for &d in def_levels.iter() {
-                    if d == max_def {
-                        nulls.push(true);
+                    let present = d == max_def;
+                    nulls.push(present);
+                    if present {
                         out.push(bool_vals[v_idx]);
                         v_idx += 1;
                     } else {
                         has_null = true;
-                        nulls.push(false);
                         out.push(false);
                     }
                 }
                 Ok(Vector::Flat(FlatVector::Boolean {
                     values: out.freeze(),
-                    nulls: if has_null { Some(nulls.freeze()) } else { None },
+                    nulls: has_null.then(|| nulls.freeze()),
                     len: read,
                 }))
             }
         }
-        (ColumnReader::Int32ColumnReader(r), DataType::Int32) => {
-            read_prim!(r, i32_vals, i32, Int32)
-        }
-        (ColumnReader::Int32ColumnReader(r), DataType::Date32) => {
-            read_prim!(r, i32_vals, i32, Date32)
-        }
-        (ColumnReader::Int64ColumnReader(r), DataType::Int64) => {
-            read_prim!(r, i64_vals, i64, Int64)
-        }
-        (ColumnReader::Int64ColumnReader(r), DataType::TimestampMicros) => {
-            read_prim!(r, i64_vals, i64, TimestampMicros)
-        }
-        (ColumnReader::FloatColumnReader(r), DataType::Float32) => {
-            read_prim!(r, f32_vals, f32, Float32)
-        }
-        (ColumnReader::DoubleColumnReader(r), DataType::Float64) => {
-            read_prim!(r, f64_vals, f64, Float64)
-        }
+        (ColumnReader::Int32ColumnReader(r), DataType::Int32) => read_prim_column(
+            r,
+            &mut scratch.i32_vals,
+            def_levels,
+            max_def,
+            chunk,
+            |values, nulls| FlatVector::Int32 { values, nulls },
+        ),
+        (ColumnReader::Int32ColumnReader(r), DataType::Date32) => read_prim_column(
+            r,
+            &mut scratch.i32_vals,
+            def_levels,
+            max_def,
+            chunk,
+            |values, nulls| FlatVector::Date32 { values, nulls },
+        ),
+        (ColumnReader::Int64ColumnReader(r), DataType::Int64) => read_prim_column(
+            r,
+            &mut scratch.i64_vals,
+            def_levels,
+            max_def,
+            chunk,
+            |values, nulls| FlatVector::Int64 { values, nulls },
+        ),
+        (ColumnReader::Int64ColumnReader(r), DataType::TimestampMicros) => read_prim_column(
+            r,
+            &mut scratch.i64_vals,
+            def_levels,
+            max_def,
+            chunk,
+            |values, nulls| FlatVector::TimestampMicros { values, nulls },
+        ),
+        (ColumnReader::FloatColumnReader(r), DataType::Float32) => read_prim_column(
+            r,
+            &mut scratch.f32_vals,
+            def_levels,
+            max_def,
+            chunk,
+            |values, nulls| FlatVector::Float32 { values, nulls },
+        ),
+        (ColumnReader::DoubleColumnReader(r), DataType::Float64) => read_prim_column(
+            r,
+            &mut scratch.f64_vals,
+            def_levels,
+            max_def,
+            chunk,
+            |values, nulls| FlatVector::Float64 { values, nulls },
+        ),
         (ColumnReader::ByteArrayColumnReader(r), DataType::Utf8 | DataType::Binary) => {
             read_and_build_bytes(
-                &mut *r,
+                r,
                 &mut scratch.byte_array_values,
                 ByteArray::data,
                 *dt == DataType::Binary,
@@ -760,26 +688,8 @@ pub fn decode_column_chunk(
         }
         (ColumnReader::ByteArrayColumnReader(r), DataType::Variant) => {
             let byte_array_values = &mut scratch.byte_array_values;
-            byte_array_values.clear();
-            let mut read = 0usize;
-            while read < chunk {
-                let need = chunk - read;
-                let defs = (max_def > 0).then_some(&mut *def_levels);
-                let (recs, _, _) = r
-                    .read_records(need, defs, None, byte_array_values)
-                    .map_err(|e| {
-                        IoError::data_corruption(format!("Parquet variant JSON read error: {e}"))
-                    })?;
-                if recs == 0 {
-                    break;
-                }
-                read += recs;
-            }
-            if read != chunk {
-                exn::bail!(IoError::data_corruption(format!(
-                    "Truncated Parquet variant column chunk: expected {chunk} records, read {read}"
-                )));
-            }
+            let (read, _) =
+                read_exact_records(r, byte_array_values, def_levels, max_def, chunk, "variant")?;
             let mut builder = goose_vector::VariantVectorBuilder::with_capacity(read);
             let mut vb = goose_ir::VariantBuilder::new();
             let push_json = |data: &[u8],
@@ -816,7 +726,7 @@ pub fn decode_column_chunk(
         }
         (ColumnReader::FixedLenByteArrayColumnReader(r), DataType::Utf8 | DataType::Binary) => {
             read_and_build_bytes(
-                &mut *r,
+                r,
                 &mut scratch.fixed_len_byte_array_values,
                 |flba| flba.data(),
                 *dt == DataType::Binary,
@@ -831,6 +741,141 @@ pub fn decode_column_chunk(
     }
 }
 
+fn read_exact_records<T: parquet::data_type::DataType>(
+    reader: &mut parquet::column::reader::ColumnReaderImpl<T>,
+    vals: &mut Vec<T::T>,
+    def_levels: &mut Vec<i16>,
+    max_def: i16,
+    chunk: usize,
+    label: &str,
+) -> exn::Result<(usize, usize), IoError> {
+    vals.clear();
+    let mut read = 0usize;
+    let mut non_nulls = 0usize;
+    while read < chunk {
+        let (recs, values_read, _) = reader
+            .read_records(
+                chunk - read,
+                (max_def > 0).then_some(&mut *def_levels),
+                None,
+                vals,
+            )
+            .map_err(crate::parquet_error_to_io)?;
+        if recs == 0 {
+            break;
+        }
+        read += recs;
+        non_nulls += values_read;
+    }
+    if read != chunk {
+        exn::bail!(IoError::data_corruption(format!(
+            "Truncated Parquet {label} column chunk: expected {chunk} records, read {read}"
+        )));
+    }
+    Ok((read, non_nulls))
+}
+
+fn read_prim_column<T: parquet::data_type::DataType>(
+    reader: &mut parquet::column::reader::ColumnReaderImpl<T>,
+    vals: &mut Vec<T::T>,
+    def_levels: &mut Vec<i16>,
+    max_def: i16,
+    chunk: usize,
+    build: fn(goose_vector::AlignedBuffer<T::T>, Option<Bitmap>) -> FlatVector,
+) -> exn::Result<Vector, IoError>
+where
+    T::T: Copy + Default + Send + Sync + 'static,
+{
+    let target_cap = chunk.min(65_536);
+    if vals.capacity() < target_cap {
+        vals.reserve(target_cap - vals.len());
+    }
+    let (read, _) = read_exact_records(reader, vals, def_levels, max_def, chunk, "primitive")?;
+    if max_def == 0 || vals.len() == read {
+        return Ok(Vector::Flat(build(
+            goose_vector::AlignedBuffer::from_slice(vals),
+            None,
+        )));
+    }
+    let mut out = MutableBuffer::<T::T>::with_capacity(read);
+    let mut nulls = MutableBitmap::with_capacity(read);
+    let mut has_null = false;
+    let mut v_idx = 0usize;
+    for &d in def_levels.iter() {
+        let present = d == max_def;
+        nulls.push(present);
+        if present {
+            out.push(vals[v_idx]);
+            v_idx += 1;
+        } else {
+            has_null = true;
+            out.push(Default::default());
+        }
+    }
+    Ok(Vector::Flat(build(
+        out.freeze(),
+        has_null.then(|| nulls.freeze()),
+    )))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Parquet fallback decimal reader accepts borrowed scratch buffers and decimal metadata"
+)]
+fn read_decimal_column<T: parquet::data_type::DataType>(
+    reader: &mut parquet::column::reader::ColumnReaderImpl<T>,
+    values: &mut Vec<T::T>,
+    def_levels: &mut Vec<i16>,
+    max_def: i16,
+    chunk: usize,
+    precision: u8,
+    scale: i8,
+    decode: impl Fn(&T::T) -> Result<i128, goose_ir::IrError>,
+) -> exn::Result<Vector, IoError> {
+    let (rows, non_nulls) =
+        read_exact_records(reader, values, def_levels, max_def, chunk, "decimal")?;
+    let mut coeffs = MutableBuffer::with_capacity(rows);
+    let mut valid = MutableBitmap::with_capacity(rows);
+    let mut index = 0;
+    let limit = 10u128.pow(u32::from(precision));
+    let decode_checked = |raw: &T::T| -> exn::Result<i128, IoError> {
+        let value = decode(raw).map_err(IoError::from)?;
+        if value.unsigned_abs() >= limit {
+            return Err(exn::Exn::new(IoError::data_corruption(
+                "Parquet decimal exceeds declared precision",
+            )));
+        }
+        Ok(value)
+    };
+    if max_def == 0 || rows == non_nulls {
+        for raw in values.iter().take(rows) {
+            coeffs.push(decode_checked(raw)?);
+        }
+        return Ok(Vector::Flat(FlatVector::Decimal128 {
+            values: coeffs.freeze(),
+            precision,
+            scale,
+            nulls: None,
+        }));
+    }
+    for &d in &def_levels[..rows] {
+        let present = d == max_def;
+        valid.push(present);
+        if present {
+            coeffs.push(decode_checked(&values[index])?);
+            index += 1;
+        } else {
+            coeffs.push(0);
+        }
+    }
+    Ok(Vector::Flat(FlatVector::Decimal128 {
+        values: coeffs.freeze(),
+        precision,
+        scale,
+        nulls: Some(valid.freeze()),
+    }))
+}
+
 fn read_converted<T: parquet::data_type::DataType>(
     reader: &mut parquet::column::reader::ColumnReaderImpl<T>,
     raw: &mut Vec<T::T>,
@@ -840,27 +885,7 @@ fn read_converted<T: parquet::data_type::DataType>(
     dt: &DataType,
     decode: impl Fn(&T::T) -> exn::Result<ScalarValue, IoError>,
 ) -> exn::Result<Vector, IoError> {
-    raw.clear();
-    let mut rows = 0;
-    while rows < chunk {
-        let (read, _, _) = reader
-            .read_records(
-                chunk - rows,
-                (max_def > 0).then_some(&mut *def_levels),
-                None,
-                raw,
-            )
-            .map_err(crate::parquet_error_to_io)?;
-        if read == 0 {
-            break;
-        }
-        rows += read;
-    }
-    if rows != chunk {
-        exn::bail!(IoError::data_corruption(format!(
-            "Truncated Parquet converted column chunk: expected {chunk} records, read {rows}"
-        )));
-    }
+    let (rows, _) = read_exact_records(reader, raw, def_levels, max_def, chunk, "converted")?;
     let values = if max_def == 0 || raw.len() == rows {
         raw.iter()
             .map(decode)
@@ -892,24 +917,7 @@ fn read_and_build_bytes<T: parquet::data_type::DataType>(
     chunk: usize,
     max_def: i16,
 ) -> exn::Result<Vector, IoError> {
-    values.clear();
-    let mut read = 0usize;
-    while read < chunk {
-        let need = chunk - read;
-        let defs = (max_def > 0).then_some(&mut *def_levels);
-        let (recs, _, _) = r
-            .read_records(need, defs, None, values)
-            .map_err(crate::parquet_error_to_io)?;
-        if recs == 0 {
-            break;
-        }
-        read += recs;
-    }
-    if read != chunk {
-        exn::bail!(IoError::data_corruption(format!(
-            "Truncated Parquet byte column chunk: expected {chunk} records, read {read}"
-        )));
-    }
+    let (read, _) = read_exact_records(r, values, def_levels, max_def, chunk, "byte")?;
     if binary {
         let mut builder = goose_vector::BinaryViewBuilder::with_capacity(read);
         let mut dense = values.iter();

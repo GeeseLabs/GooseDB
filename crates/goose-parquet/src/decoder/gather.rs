@@ -17,6 +17,7 @@ use super::*;
 
 /// Fused dense RLE/Bit-Packing unpack + raw fixed-width dictionary gather (`valid_bm.is_none()`,
 /// `active_rows.is_none()`), writing directly into `sink` without touching `rle_buf`.
+#[cfg(test)]
 pub(super) fn gather_rle_raw_dict_dense<T: FixedLe>(
     data: &[u8],
     bit_width: u8,
@@ -176,100 +177,178 @@ impl RawDecimalInt for i32 {
     }
 }
 
+trait RawDictSink {
+    type Val: Copy + Default;
+    fn push(&mut self, v: Self::Val);
+    fn extend_slice(&mut self, slice: &[Self::Val]);
+}
+
+impl<T: FixedLe> RawDictSink for BufferedSink<T> {
+    type Val = T;
+    #[inline(always)]
+    fn push(&mut self, v: T) {
+        BufferedSink::push(self, v);
+    }
+    #[inline(always)]
+    fn extend_slice(&mut self, slice: &[T]) {
+        BufferedSink::extend_slice(self, slice);
+    }
+}
+
+impl RawDictSink for DecimalSink {
+    type Val = i128;
+    #[inline(always)]
+    fn push(&mut self, v: i128) {
+        DecimalSink::push(self, v);
+    }
+    #[inline(always)]
+    fn extend_slice(&mut self, slice: &[i128]) {
+        DecimalSink::extend_slice(self, slice);
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "Streaming high-survival dictionary gather shares page bounds and output sink"
+    reason = "Unified raw dictionary gather shares page geometry, scratch, and sink"
 )]
-fn gather_rle_raw_dict_dense_selected<T: FixedLe>(
-    raw_dict_buf: &[u8],
+fn gather_rle_raw_dict_page_generic<S: RawDictSink>(
     rle_data: &[u8],
     bit_width: u8,
     non_null_count: usize,
+    dict_len: usize,
     morsel_start: usize,
     page_row_base: usize,
-    mut rows: &[u32],
-    sink: &mut BufferedSink<T>,
+    local_start: usize,
+    local_end: usize,
+    act_slice: Option<&[u32]>,
+    rle_buf: &mut Vec<u32>,
+    sink: &mut S,
+    mut read: impl FnMut(u32) -> S::Val,
 ) -> exn::Result<(), IoError> {
-    let dict_len = raw_dict_buf.len() / T::SIZE;
-    let physical = |row: u32| morsel_start + row as usize - page_row_base;
-    let mut at = 0usize;
-    let mut tmp = [T::default(); 32];
-    visit_dict_range(
-        rle_data,
-        bit_width,
-        non_null_count,
-        0,
-        non_null_count,
-        dict_len,
-        |block| match block {
-            IdBlock::Repeated(id, len) => {
-                let kept = rows.partition_point(|&row| physical(row) < at + len);
-                if kept > 0 {
-                    let v = T::read_at(raw_dict_buf, id as usize);
-                    for _ in 0..kept {
-                        sink.push(v);
-                    }
-                    rows = &rows[kept..];
-                }
-                at += len;
-            }
-            IdBlock::Values(ids) => {
-                let end = at + ids.len();
-                if rows
-                    .get(ids.len() - 1)
-                    .is_some_and(|&r| physical(r) == end - 1)
-                {
-                    for (dst, &id) in tmp[..ids.len()].iter_mut().zip(ids) {
-                        *dst = T::read_at(raw_dict_buf, id as usize);
-                    }
-                    sink.extend_slice(&tmp[..ids.len()]);
-                    rows = &rows[ids.len()..];
-                } else if ids.len() >= 16 {
-                    let mut chunk_at = at;
-                    for chunk in ids.chunks(8) {
-                        let chunk_end = chunk_at + chunk.len();
-                        if rows
-                            .get(chunk.len() - 1)
-                            .is_some_and(|&r| physical(r) == chunk_end - 1)
-                        {
-                            for (dst, &id) in tmp[..chunk.len()].iter_mut().zip(chunk) {
-                                *dst = T::read_at(raw_dict_buf, id as usize);
+    let mut tmp = [S::Val::default(); 32];
+    if let Some(act) = act_slice.filter(|rows| rows.len() != non_null_count) {
+        if act.is_empty() {
+            return Ok(());
+        }
+        if act.len().saturating_mul(4) < non_null_count {
+            visit_rle_sparse(
+                rle_data,
+                bit_width,
+                non_null_count,
+                morsel_start,
+                page_row_base,
+                act,
+                dict_len,
+                |_m_row, dict_id| sink.push(read(dict_id)),
+            )?;
+        } else if act.len() >= non_null_count - non_null_count / 4 {
+            let physical = |row: u32| morsel_start + row as usize - page_row_base;
+            let mut rows = act;
+            let mut at = 0usize;
+            visit_dict_range(
+                rle_data,
+                bit_width,
+                non_null_count,
+                0,
+                non_null_count,
+                dict_len,
+                |block| match block {
+                    IdBlock::Repeated(id, len) => {
+                        let kept = rows.partition_point(|&row| physical(row) < at + len);
+                        if kept > 0 {
+                            let v = read(id);
+                            for _ in 0..kept {
+                                sink.push(v);
                             }
-                            sink.extend_slice(&tmp[..chunk.len()]);
-                            rows = &rows[chunk.len()..];
+                            rows = &rows[kept..];
+                        }
+                        at += len;
+                    }
+                    IdBlock::Values(ids) => {
+                        let end = at + ids.len();
+                        if rows
+                            .get(ids.len() - 1)
+                            .is_some_and(|&r| physical(r) == end - 1)
+                        {
+                            for (dst, &id) in tmp[..ids.len()].iter_mut().zip(ids) {
+                                *dst = read(id);
+                            }
+                            sink.extend_slice(&tmp[..ids.len()]);
+                            rows = &rows[ids.len()..];
+                        } else if ids.len() >= 16 {
+                            let mut chunk_at = at;
+                            for chunk in ids.chunks(8) {
+                                let chunk_end = chunk_at + chunk.len();
+                                if rows
+                                    .get(chunk.len() - 1)
+                                    .is_some_and(|&r| physical(r) == chunk_end - 1)
+                                {
+                                    for (dst, &id) in tmp[..chunk.len()].iter_mut().zip(chunk) {
+                                        *dst = read(id);
+                                    }
+                                    sink.extend_slice(&tmp[..chunk.len()]);
+                                    rows = &rows[chunk.len()..];
+                                } else {
+                                    while let Some((&row, rest)) = rows.split_first() {
+                                        let index = physical(row);
+                                        if index >= chunk_end {
+                                            break;
+                                        }
+                                        sink.push(read(chunk[index - chunk_at]));
+                                        rows = rest;
+                                    }
+                                }
+                                chunk_at = chunk_end;
+                            }
                         } else {
                             while let Some((&row, rest)) = rows.split_first() {
                                 let index = physical(row);
-                                if index >= chunk_end {
+                                if index >= end {
                                     break;
                                 }
-                                sink.push(T::read_at(
-                                    raw_dict_buf,
-                                    chunk[index - chunk_at] as usize,
-                                ));
+                                sink.push(read(ids[index - at]));
                                 rows = rest;
                             }
                         }
-                        chunk_at = chunk_end;
+                        at = end;
                     }
-                } else {
-                    while let Some((&row, rest)) = rows.split_first() {
-                        let index = physical(row);
-                        if index >= end {
-                            break;
-                        }
-                        sink.push(T::read_at(raw_dict_buf, ids[index - at] as usize));
-                        rows = rest;
+                },
+            )?;
+            if !rows.is_empty() {
+                exn::bail!(IoError::data_corruption(
+                    "Parquet selection exceeds page row count"
+                ));
+            }
+        } else {
+            decode_dict_ids(rle_data, bit_width, non_null_count, dict_len, rle_buf)?;
+            for &m_row in act {
+                let p_row = (morsel_start + m_row as usize) - page_row_base;
+                sink.push(read(rle_buf[p_row]));
+            }
+        }
+    } else {
+        visit_dict_range(
+            rle_data,
+            bit_width,
+            non_null_count,
+            local_start,
+            local_end,
+            dict_len,
+            |block| match block {
+                IdBlock::Repeated(id, len) => {
+                    let v = read(id);
+                    for _ in 0..len {
+                        sink.push(v);
                     }
                 }
-                at = end;
-            }
-        },
-    )?;
-    if !rows.is_empty() {
-        exn::bail!(IoError::data_corruption(
-            "Parquet selection exceeds page row count"
-        ));
+                IdBlock::Values(ids) => {
+                    for (dst, &id) in tmp[..ids.len()].iter_mut().zip(ids) {
+                        *dst = read(id);
+                    }
+                    sink.extend_slice(&tmp[..ids.len()]);
+                }
+            },
+        )?;
     }
     Ok(())
 }
@@ -294,9 +373,9 @@ fn gather_rle_raw_decimal_page(
     rle_buf: &mut Vec<u32>,
     sink: &mut DecimalSink,
 ) -> exn::Result<(), IoError> {
-    if is_i64 {
-        if (i64::SAFE_PRECISION..=38).contains(&precision) {
-            gather_rle_raw_decimal_typed::<i64, false>(
+    macro_rules! run {
+        ($ty:ty, $check:literal) => {
+            gather_rle_raw_decimal_typed::<$ty, $check>(
                 raw_dict_buf,
                 precision,
                 scale,
@@ -311,55 +390,13 @@ fn gather_rle_raw_decimal_page(
                 rle_buf,
                 sink,
             )
-        } else {
-            gather_rle_raw_decimal_typed::<i64, true>(
-                raw_dict_buf,
-                precision,
-                scale,
-                rle_data,
-                bit_width,
-                non_null_count,
-                morsel_start,
-                page_row_base,
-                local_start,
-                local_end,
-                act_slice,
-                rle_buf,
-                sink,
-            )
-        }
-    } else if (i32::SAFE_PRECISION..=38).contains(&precision) {
-        gather_rle_raw_decimal_typed::<i32, false>(
-            raw_dict_buf,
-            precision,
-            scale,
-            rle_data,
-            bit_width,
-            non_null_count,
-            morsel_start,
-            page_row_base,
-            local_start,
-            local_end,
-            act_slice,
-            rle_buf,
-            sink,
-        )
-    } else {
-        gather_rle_raw_decimal_typed::<i32, true>(
-            raw_dict_buf,
-            precision,
-            scale,
-            rle_data,
-            bit_width,
-            non_null_count,
-            morsel_start,
-            page_row_base,
-            local_start,
-            local_end,
-            act_slice,
-            rle_buf,
-            sink,
-        )
+        };
+    }
+    match (is_i64, precision) {
+        (true, p) if (i64::SAFE_PRECISION..=38).contains(&p) => run!(i64, false),
+        (true, _) => run!(i64, true),
+        (false, p) if (i32::SAFE_PRECISION..=38).contains(&p) => run!(i32, false),
+        (false, _) => run!(i32, true),
     }
 }
 
@@ -391,173 +428,26 @@ fn gather_rle_raw_decimal_typed<T: RawDecimalInt, const CHECK_PREC: bool>(
         10u64.pow(u32::from(precision))
     };
     let mut bad = 0u64;
-    let mut tmp = [0i128; 32];
-
-    if let Some(act) = act_slice.filter(|rows| rows.len() != non_null_count) {
-        if act.is_empty() {
-            return Ok(());
-        }
-        if act.len().saturating_mul(4) < non_null_count {
-            visit_rle_sparse(
-                rle_data,
-                bit_width,
-                non_null_count,
-                morsel_start,
-                page_row_base,
-                act,
-                dict_len,
-                |_m_row, dict_id| {
-                    let raw = T::read_at(raw_dict_buf, dict_id as usize);
-                    if CHECK_PREC {
-                        bad |= u64::from(raw.unsigned_abs_u64() >= limit);
-                    }
-                    sink.push(raw.to_i128());
-                },
-            )?;
-        } else if act.len() >= non_null_count - non_null_count / 4 {
-            let physical = |row: u32| morsel_start + row as usize - page_row_base;
-            let mut rows = act;
-            let mut at = 0usize;
-            visit_dict_range(
-                rle_data,
-                bit_width,
-                non_null_count,
-                0,
-                non_null_count,
-                dict_len,
-                |block| match block {
-                    IdBlock::Repeated(id, len) => {
-                        let kept = rows.partition_point(|&row| physical(row) < at + len);
-                        if kept > 0 {
-                            let raw = T::read_at(raw_dict_buf, id as usize);
-                            if CHECK_PREC {
-                                bad |= u64::from(raw.unsigned_abs_u64() >= limit);
-                            }
-                            let v = raw.to_i128();
-                            for _ in 0..kept {
-                                sink.push(v);
-                            }
-                            rows = &rows[kept..];
-                        }
-                        at += len;
-                    }
-                    IdBlock::Values(ids) => {
-                        let end = at + ids.len();
-                        if rows
-                            .get(ids.len() - 1)
-                            .is_some_and(|&r| physical(r) == end - 1)
-                        {
-                            for (dst, &id) in tmp[..ids.len()].iter_mut().zip(ids) {
-                                let raw = T::read_at(raw_dict_buf, id as usize);
-                                if CHECK_PREC {
-                                    bad |= u64::from(raw.unsigned_abs_u64() >= limit);
-                                }
-                                *dst = raw.to_i128();
-                            }
-                            sink.extend_slice(&tmp[..ids.len()]);
-                            rows = &rows[ids.len()..];
-                        } else if ids.len() >= 16 {
-                            let mut chunk_at = at;
-                            for chunk in ids.chunks(8) {
-                                let chunk_end = chunk_at + chunk.len();
-                                if rows
-                                    .get(chunk.len() - 1)
-                                    .is_some_and(|&r| physical(r) == chunk_end - 1)
-                                {
-                                    for (dst, &id) in tmp[..chunk.len()].iter_mut().zip(chunk) {
-                                        let raw = T::read_at(raw_dict_buf, id as usize);
-                                        if CHECK_PREC {
-                                            bad |= u64::from(raw.unsigned_abs_u64() >= limit);
-                                        }
-                                        *dst = raw.to_i128();
-                                    }
-                                    sink.extend_slice(&tmp[..chunk.len()]);
-                                    rows = &rows[chunk.len()..];
-                                } else {
-                                    while let Some((&row, rest)) = rows.split_first() {
-                                        let index = physical(row);
-                                        if index >= chunk_end {
-                                            break;
-                                        }
-                                        let raw = T::read_at(
-                                            raw_dict_buf,
-                                            chunk[index - chunk_at] as usize,
-                                        );
-                                        if CHECK_PREC {
-                                            bad |= u64::from(raw.unsigned_abs_u64() >= limit);
-                                        }
-                                        sink.push(raw.to_i128());
-                                        rows = rest;
-                                    }
-                                }
-                                chunk_at = chunk_end;
-                            }
-                        } else {
-                            while let Some((&row, rest)) = rows.split_first() {
-                                let index = physical(row);
-                                if index >= end {
-                                    break;
-                                }
-                                let raw = T::read_at(raw_dict_buf, ids[index - at] as usize);
-                                if CHECK_PREC {
-                                    bad |= u64::from(raw.unsigned_abs_u64() >= limit);
-                                }
-                                sink.push(raw.to_i128());
-                                rows = rest;
-                            }
-                        }
-                        at = end;
-                    }
-                },
-            )?;
-            if !rows.is_empty() {
-                exn::bail!(IoError::data_corruption(
-                    "Parquet selection exceeds page row count"
-                ));
+    gather_rle_raw_dict_page_generic(
+        rle_data,
+        bit_width,
+        non_null_count,
+        dict_len,
+        morsel_start,
+        page_row_base,
+        local_start,
+        local_end,
+        act_slice,
+        rle_buf,
+        sink,
+        |dict_id| {
+            let raw = T::read_at(raw_dict_buf, dict_id as usize);
+            if CHECK_PREC {
+                bad |= u64::from(raw.unsigned_abs_u64() >= limit);
             }
-        } else {
-            decode_dict_ids(rle_data, bit_width, non_null_count, dict_len, rle_buf)?;
-            for &m_row in act {
-                let p_row = (morsel_start + m_row as usize) - page_row_base;
-                let raw = T::read_at(raw_dict_buf, rle_buf[p_row] as usize);
-                if CHECK_PREC {
-                    bad |= u64::from(raw.unsigned_abs_u64() >= limit);
-                }
-                sink.push(raw.to_i128());
-            }
-        }
-    } else {
-        visit_dict_range(
-            rle_data,
-            bit_width,
-            non_null_count,
-            local_start,
-            local_end,
-            dict_len,
-            |block| match block {
-                IdBlock::Repeated(id, len) => {
-                    let raw = T::read_at(raw_dict_buf, id as usize);
-                    if CHECK_PREC {
-                        bad |= u64::from(raw.unsigned_abs_u64() >= limit);
-                    }
-                    let v = raw.to_i128();
-                    for _ in 0..len {
-                        sink.push(v);
-                    }
-                }
-                IdBlock::Values(ids) => {
-                    for (dst, &id) in tmp[..ids.len()].iter_mut().zip(ids) {
-                        let raw = T::read_at(raw_dict_buf, id as usize);
-                        if CHECK_PREC {
-                            bad |= u64::from(raw.unsigned_abs_u64() >= limit);
-                        }
-                        *dst = raw.to_i128();
-                    }
-                    sink.extend_slice(&tmp[..ids.len()]);
-                }
-            },
-        )?;
-    }
+            raw.to_i128()
+        },
+    )?;
     if bad != 0 {
         return Err(exn::Exn::new(IoError::data_corruption(format!(
             "Parquet DECIMAL({precision},{scale}) coefficient overflow"
@@ -602,59 +492,20 @@ fn gather_rle_raw_dict_page_typed(
         rle_buf: &mut Vec<u32>,
         sink: &mut BufferedSink<T>,
     ) -> exn::Result<(), IoError> {
-        if let Some(act) = act_slice.filter(|rows| rows.len() != non_null_count) {
-            if act.is_empty() {
-                return Ok(());
-            }
-            if act.len().saturating_mul(4) < non_null_count {
-                visit_rle_sparse(
-                    rle_data,
-                    bit_width,
-                    non_null_count,
-                    morsel_start,
-                    page_row_base,
-                    act,
-                    raw_dict_buf.len() / T::SIZE,
-                    |_m_row, dict_id| {
-                        sink.push(T::read_at(raw_dict_buf, dict_id as usize));
-                    },
-                )?;
-            } else if act.len() >= non_null_count - non_null_count / 4 {
-                gather_rle_raw_dict_dense_selected(
-                    raw_dict_buf,
-                    rle_data,
-                    bit_width,
-                    non_null_count,
-                    morsel_start,
-                    page_row_base,
-                    act,
-                    sink,
-                )?;
-            } else {
-                decode_dict_ids(
-                    rle_data,
-                    bit_width,
-                    non_null_count,
-                    raw_dict_buf.len() / T::SIZE,
-                    rle_buf,
-                )?;
-                for &m_row in act {
-                    let p_row = (morsel_start + m_row as usize) - page_row_base;
-                    sink.push(T::read_at(raw_dict_buf, rle_buf[p_row] as usize));
-                }
-            }
-        } else {
-            gather_rle_raw_dict_dense(
-                rle_data,
-                bit_width,
-                non_null_count,
-                local_start,
-                local_end,
-                raw_dict_buf,
-                sink,
-            )?;
-        }
-        Ok(())
+        gather_rle_raw_dict_page_generic(
+            rle_data,
+            bit_width,
+            non_null_count,
+            raw_dict_buf.len() / T::SIZE,
+            morsel_start,
+            page_row_base,
+            local_start,
+            local_end,
+            act_slice,
+            rle_buf,
+            sink,
+            |dict_id| T::read_at(raw_dict_buf, dict_id as usize),
+        )
     }
 
     dispatch_sink!(sink, s => run_gather(
@@ -928,6 +779,82 @@ fn selected_nullable_dictionary<T: FixedLe>(
 
 #[expect(
     clippy::too_many_arguments,
+    reason = "Nullable raw dictionary gatherer passes page geometry and reusable scratch buffers"
+)]
+fn gather_nullable_raw_dict_piece(
+    raw_buf: &[u8],
+    storage_dt: &DataType,
+    valid: &Bitmap,
+    rle_data: &[u8],
+    bit_width: u8,
+    non_null_count: usize,
+    morsel_start: usize,
+    page_row_base: usize,
+    local_start: usize,
+    local_end: usize,
+    selected: Option<&[u32]>,
+    val_idx_scratch: &mut Vec<u32>,
+    rle_buf: &mut Vec<u32>,
+) -> exn::Result<(Vector, usize), IoError> {
+    let dict_len = raw_buf.len() / fixed_elem_size(storage_dt);
+    let sparse_valid = match selected {
+        Some(rows) if rows.len().saturating_mul(8) < non_null_count => Some(sparse_nullable_ids(
+            valid,
+            rows,
+            morsel_start,
+            page_row_base,
+            rle_data,
+            bit_width,
+            non_null_count,
+            dict_len,
+            val_idx_scratch,
+            rle_buf,
+        )?),
+        _ => {
+            decode_dict_ids(rle_data, bit_width, non_null_count, dict_len, rle_buf)?;
+            None
+        }
+    };
+    let len = selected.map_or(local_end - local_start, <[u32]>::len);
+    macro_rules! materialize {
+        ($ty:ty) => {
+            match (&sparse_valid, selected) {
+                (Some(v), _) => {
+                    dense_nullable_dictionary::<$ty>(raw_buf, rle_buf, v, 0, len, storage_dt)
+                }
+                (_, Some(rows)) => selected_nullable_dictionary::<$ty>(
+                    raw_buf,
+                    rle_buf,
+                    valid,
+                    rows,
+                    morsel_start,
+                    page_row_base,
+                    storage_dt,
+                    val_idx_scratch,
+                ),
+                (_, None) => dense_nullable_dictionary::<$ty>(
+                    raw_buf,
+                    rle_buf,
+                    valid,
+                    local_start,
+                    len,
+                    storage_dt,
+                ),
+            }
+        };
+    }
+    let piece = match storage_dt {
+        DataType::Int32 | DataType::Date32 => materialize!(i32),
+        DataType::Int64 | DataType::TimestampMicros => materialize!(i64),
+        DataType::Float32 => materialize!(f32),
+        DataType::Float64 => materialize!(f64),
+        _ => unreachable!("raw fixed dictionary type"),
+    };
+    Ok((piece, len))
+}
+
+#[expect(
+    clippy::too_many_arguments,
     reason = "The chunk decoder accepts borrowed metadata, selections and scratch independently"
 )]
 fn gather_payload_column_from_chunk(
@@ -1162,81 +1089,33 @@ fn gather_payload_column_from_chunk(
                             flush_typed_sink(&mut typed_sink, &mut plain_pieces, dt);
                             flush_decimal_sink(&mut decimal_sink, &mut plain_pieces);
                             let selected = page.active;
-                            let sparse_valid = match (&parsed.valid_bm, selected) {
-                                (Some(valid), Some(rows))
-                                    if rows.len().saturating_mul(8) < parsed.non_null_count =>
-                                {
-                                    Some(sparse_nullable_ids(
-                                        valid,
-                                        rows,
-                                        morsel_start,
-                                        page_row_base,
-                                        rle_data,
-                                        bit_width,
-                                        parsed.non_null_count,
-                                        raw_buf.len() / fixed_elem_size(dt),
-                                        &mut scratch.val_idx_scratch,
-                                        &mut scratch.rle_buf,
-                                    )?)
-                                }
-                                _ => {
-                                    decode_dict_ids(
-                                        rle_data,
-                                        bit_width,
-                                        parsed.non_null_count,
-                                        raw_buf.len() / fixed_elem_size(dt),
-                                        &mut scratch.rle_buf,
-                                    )?;
-                                    None
-                                }
-                            };
                             if let Some(valid) = &parsed.valid_bm {
-                                let len = selected.map_or(local_end - local_start, <[u32]>::len);
-                                macro_rules! materialize {
-                                    ($ty:ty) => {
-                                        match (&sparse_valid, selected) {
-                                            (Some(v), _) => dense_nullable_dictionary::<$ty>(
-                                                raw_buf,
-                                                &scratch.rle_buf,
-                                                v,
-                                                0,
-                                                len,
-                                                dt,
-                                            ),
-                                            (_, Some(rows)) => selected_nullable_dictionary::<$ty>(
-                                                raw_buf,
-                                                &scratch.rle_buf,
-                                                valid,
-                                                rows,
-                                                morsel_start,
-                                                page_row_base,
-                                                dt,
-                                                &mut scratch.val_idx_scratch,
-                                            ),
-                                            (_, None) => dense_nullable_dictionary::<$ty>(
-                                                raw_buf,
-                                                &scratch.rle_buf,
-                                                valid,
-                                                local_start,
-                                                len,
-                                                dt,
-                                            ),
-                                        }
-                                    };
-                                }
-                                let piece = match dt {
-                                    DataType::Int32 | DataType::Date32 => materialize!(i32),
-                                    DataType::Int64 | DataType::TimestampMicros => {
-                                        materialize!(i64)
-                                    }
-                                    DataType::Float32 => materialize!(f32),
-                                    DataType::Float64 => materialize!(f64),
-                                    _ => unreachable!("raw fixed dictionary type"),
-                                };
+                                let (piece, len) = gather_nullable_raw_dict_piece(
+                                    raw_buf,
+                                    dt,
+                                    valid,
+                                    rle_data,
+                                    bit_width,
+                                    parsed.non_null_count,
+                                    morsel_start,
+                                    page_row_base,
+                                    local_start,
+                                    local_end,
+                                    selected,
+                                    &mut scratch.val_idx_scratch,
+                                    &mut scratch.rle_buf,
+                                )?;
                                 emitted_so_far += len;
                                 plain_pieces.push(piece);
                                 continue;
                             }
+                            decode_dict_ids(
+                                rle_data,
+                                bit_width,
+                                parsed.non_null_count,
+                                raw_buf.len() / fixed_elem_size(dt),
+                                &mut scratch.rle_buf,
+                            )?;
                             let mut seg_sink = TypedSink::with_capacity(
                                 dt,
                                 selected.map_or(local_end - local_start, <[u32]>::len),
@@ -1309,74 +1188,22 @@ fn gather_payload_column_from_chunk(
                         } else {
                             flush_decimal_sink(&mut decimal_sink, &mut plain_pieces);
                             let selected = page.active;
-                            let elem_size = if *is_i64 { 8 } else { 4 };
-                            let sparse_valid = match (&parsed.valid_bm, selected) {
-                                (Some(valid), Some(rows))
-                                    if rows.len().saturating_mul(8) < parsed.non_null_count =>
-                                {
-                                    Some(sparse_nullable_ids(
-                                        valid,
-                                        rows,
-                                        morsel_start,
-                                        page_row_base,
-                                        rle_data,
-                                        bit_width,
-                                        parsed.non_null_count,
-                                        raw_buf.len() / elem_size,
-                                        &mut scratch.val_idx_scratch,
-                                        &mut scratch.rle_buf,
-                                    )?)
-                                }
-                                _ => {
-                                    decode_dict_ids(
-                                        rle_data,
-                                        bit_width,
-                                        parsed.non_null_count,
-                                        raw_buf.len() / elem_size,
-                                        &mut scratch.rle_buf,
-                                    )?;
-                                    None
-                                }
-                            };
                             if let Some(valid) = &parsed.valid_bm {
-                                let len = selected.map_or(local_end - local_start, <[u32]>::len);
-                                macro_rules! materialize_dec {
-                                    ($ty:ty) => {
-                                        match (&sparse_valid, selected) {
-                                            (Some(v), _) => dense_nullable_dictionary::<$ty>(
-                                                raw_buf,
-                                                &scratch.rle_buf,
-                                                v,
-                                                0,
-                                                len,
-                                                &storage_dt,
-                                            ),
-                                            (_, Some(rows)) => selected_nullable_dictionary::<$ty>(
-                                                raw_buf,
-                                                &scratch.rle_buf,
-                                                valid,
-                                                rows,
-                                                morsel_start,
-                                                page_row_base,
-                                                &storage_dt,
-                                                &mut scratch.val_idx_scratch,
-                                            ),
-                                            (_, None) => dense_nullable_dictionary::<$ty>(
-                                                raw_buf,
-                                                &scratch.rle_buf,
-                                                valid,
-                                                local_start,
-                                                len,
-                                                &storage_dt,
-                                            ),
-                                        }
-                                    };
-                                }
-                                let int_piece = if *is_i64 {
-                                    materialize_dec!(i64)
-                                } else {
-                                    materialize_dec!(i32)
-                                };
+                                let (int_piece, len) = gather_nullable_raw_dict_piece(
+                                    raw_buf,
+                                    &storage_dt,
+                                    valid,
+                                    rle_data,
+                                    bit_width,
+                                    parsed.non_null_count,
+                                    morsel_start,
+                                    page_row_base,
+                                    local_start,
+                                    local_end,
+                                    selected,
+                                    &mut scratch.val_idx_scratch,
+                                    &mut scratch.rle_buf,
+                                )?;
                                 let piece = decimal::widen(int_piece, *precision, *scale)?;
                                 emitted_so_far += len;
                                 plain_pieces.push(piece);
