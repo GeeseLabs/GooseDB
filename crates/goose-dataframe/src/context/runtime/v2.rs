@@ -156,10 +156,19 @@ impl Binding<'_> {
             options: BTreeMap::from([("read_only".into(), read_only.into())]),
             auth: None,
         };
+        let catalog = &self.spec.catalogs[name];
+        if !catalog.allow_roles().is_empty() {
+            decl.options
+                .insert("allow_roles".into(), catalog.allow_roles().into());
+        }
+        if !catalog.write_roles().is_empty() {
+            decl.options
+                .insert("write_roles".into(), catalog.write_roles().into());
+        }
         if kind == "iceberg_rest"
             && let CatalogSpec::IcebergRest {
                 prefix, warehouse, ..
-            } = &self.spec.catalogs[name]
+            } = catalog
         {
             for (key, value) in [("prefix", prefix), ("warehouse", warehouse)] {
                 if let Some(value) = value {
@@ -194,6 +203,7 @@ impl Binding<'_> {
                 uri,
                 auth,
                 read_only,
+                ..
             } => self.mount(name, "goose", uri, auth.as_deref(), *read_only),
             CatalogSpec::IcebergRest {
                 uri,
@@ -201,6 +211,7 @@ impl Binding<'_> {
                 read_only,
                 ..
             } => self.mount(name, "iceberg_rest", uri, auth.as_deref(), *read_only),
+            CatalogSpec::Remote { .. } => unreachable!("remote catalogs do not mount locally"),
             CatalogSpec::Plugin { .. } => exn::bail!(IoError::invalid_sql(
                 "No catalog plugin driver is registered"
             )),
@@ -475,6 +486,9 @@ impl SessionContext {
             policy: &policy,
         };
         for (name, catalog) in &spec.catalogs {
+            if matches!(catalog, CatalogSpec::Remote { .. }) {
+                continue;
+            }
             runtime.mounts.insert(binding.catalog(name, catalog)?);
         }
         if let Some(selected) = &spec.defaults.database {

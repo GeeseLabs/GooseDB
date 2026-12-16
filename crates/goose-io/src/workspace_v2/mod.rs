@@ -224,6 +224,10 @@ fn read_only_default() -> bool {
     true
 }
 
+fn hive_partitioning_default() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CatalogSpec {
@@ -239,6 +243,10 @@ pub enum CatalogSpec {
         read_only: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         limits: Option<SourceLimits>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allow_roles: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        write_roles: Vec<String>,
     },
     Directory {
         uri: String,
@@ -248,6 +256,10 @@ pub enum CatalogSpec {
         read_only: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         limits: Option<SourceLimits>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allow_roles: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        write_roles: Vec<String>,
     },
     Goose {
         uri: String,
@@ -255,6 +267,10 @@ pub enum CatalogSpec {
         auth: Option<String>,
         #[serde(default = "read_only_default")]
         read_only: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allow_roles: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        write_roles: Vec<String>,
     },
     Sample {
         #[schemars(schema_with = "tooling::dataset_schema")]
@@ -264,6 +280,9 @@ pub enum CatalogSpec {
         sf: Option<f64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         seed: Option<u64>,
+    },
+    Remote {
+        compute: String,
     },
     Plugin {
         driver: String,
@@ -275,7 +294,40 @@ pub enum CatalogSpec {
         read_only: bool,
         #[serde(default)]
         options: BTreeMap<String, Value>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allow_roles: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        write_roles: Vec<String>,
     },
+}
+
+impl CatalogSpec {
+    pub fn compute(&self) -> Option<&str> {
+        match self {
+            Self::Remote { compute } => Some(compute.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn allow_roles(&self) -> &[String] {
+        match self {
+            Self::IcebergRest { allow_roles, .. }
+            | Self::Directory { allow_roles, .. }
+            | Self::Goose { allow_roles, .. }
+            | Self::Plugin { allow_roles, .. } => allow_roles,
+            Self::Sample { .. } | Self::Remote { .. } => &[],
+        }
+    }
+
+    pub fn write_roles(&self) -> &[String] {
+        match self {
+            Self::IcebergRest { write_roles, .. }
+            | Self::Directory { write_roles, .. }
+            | Self::Goose { write_roles, .. }
+            | Self::Plugin { write_roles, .. } => write_roles,
+            Self::Sample { .. } | Self::Remote { .. } => &[],
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -317,7 +369,7 @@ pub enum TableFormatSpec {
     #[default]
     Auto,
     Parquet {
-        #[serde(default)]
+        #[serde(default = "hive_partitioning_default")]
         hive_partitioning: bool,
     },
     Csv {
