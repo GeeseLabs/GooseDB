@@ -38,6 +38,7 @@ use goose_ir::domain::ValueRange;
 use goose_ir::lit;
 use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::MAX_DOMAIN_RANGES;
+use goose_ir::properties::SchemaSlotIndex;
 use goose_ir::properties::expression_constant;
 use goose_ir::properties::is_substitutable_eq_type;
 use goose_ir::properties::widen_domain;
@@ -1898,6 +1899,51 @@ fn check_enforced(
             {
                 return Enforced::Yes;
             }
+            // Match predicates synthesized in non-canonical order against filters that
+            // `Canonicalize` has already reordered/folded so multi-pass pushdown and
+            // CTE filter propagation converge without re-emitting equivalent terms.
+            let index = SchemaSlotIndex::new(&schema);
+            if let Ok(canon) = super::canonicalize::canonicalize_expr_with_index(
+                pred.clone(),
+                &schema,
+                &index,
+                None,
+            ) && canon.transformed
+                && !same_physical_expr(&canon.data, pred)
+            {
+                if matches!(canon.data, Expr::Literal(ScalarValue::Boolean(true))) {
+                    return Enforced::Yes;
+                }
+                let canon_parts = split_conjunction(canon.data);
+                let stored: HashSet<_> = conjuncts
+                    .iter()
+                    .filter_map(|c| ExprKey::with_index(c, &index))
+                    .collect();
+                if canon_parts.iter().all(|part| {
+                    ExprKey::with_index(part, &index).is_some_and(|k| stored.contains(&k))
+                }) {
+                    return Enforced::Yes;
+                }
+                if canon_parts.len() > 1 {
+                    let result = Enforced::all(canon_parts.iter().map(|part| {
+                        if ExprKey::with_index(part, &index).is_some_and(|k| stored.contains(&k)) {
+                            Enforced::Yes
+                        } else {
+                            state.prove(
+                                input,
+                                part,
+                                scope,
+                                pending_ctes,
+                                cached_scope,
+                                active_layer,
+                            )
+                        }
+                    }));
+                    if result == Enforced::Yes {
+                        return Enforced::Yes;
+                    }
+                }
+            }
             if let Some(pred_slot) = leading_column_slot(pred, &schema)
                 && conjuncts
                     .iter()
@@ -1968,34 +2014,40 @@ fn check_enforced(
                 return Enforced::Exhausted;
             }
             let norm_pred = positional_key(pred, schema, 0);
+            let canon_norm_pred =
+                super::canonicalize::canonicalize_expr(pred.clone(), schema, None)
+                    .ok()
+                    .filter(|c| c.transformed && !same_physical_expr(&c.data, pred))
+                    .and_then(|c| positional_key(&c.data, schema, 0));
             let in_condition = condition.as_ref().is_some_and(|cond| {
                 split_conjunction(cond.clone()).iter().any(|e| {
                     let Some(ne) = positional_key(e, schema, 0) else {
                         return false;
                     };
-                    let Some(np) = norm_pred.as_ref() else {
-                        return false;
+                    let matches_target = |np: &Expr| {
+                        if same_physical_expr(&ne, np) {
+                            return true;
+                        }
+                        matches!(
+                            (&ne, np),
+                            (
+                                Expr::BinaryExpr {
+                                    left: el,
+                                    op: BinaryOp::Eq,
+                                    right: er,
+                                    ..
+                                },
+                                Expr::BinaryExpr {
+                                    left: pl,
+                                    op: BinaryOp::Eq,
+                                    right: pr,
+                                    ..
+                                },
+                            ) if same_physical_expr(pl, er) && same_physical_expr(pr, el)
+                        )
                     };
-                    if same_physical_expr(&ne, np) {
-                        return true;
-                    }
-                    matches!(
-                        (&ne, np),
-                        (
-                            Expr::BinaryExpr {
-                                left: el,
-                                op: BinaryOp::Eq,
-                                right: er,
-                                ..
-                            },
-                            Expr::BinaryExpr {
-                                left: pl,
-                                op: BinaryOp::Eq,
-                                right: pr,
-                                ..
-                            },
-                        ) if same_physical_expr(pl, er) && same_physical_expr(pr, el)
-                    )
+                    norm_pred.as_ref().is_some_and(matches_target)
+                        || canon_norm_pred.as_ref().is_some_and(matches_target)
                 })
             });
             if in_condition {

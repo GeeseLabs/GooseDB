@@ -28,7 +28,7 @@ Sort: [k ASC NULLS LAST, id ASC NULLS LAST]
 └─ Project: [k, id]
    └─ Filter: (__narrow_or_0 OR ((a1 > 100.00) AND (a2 > 25.00)))
       └─ Join (Inner): on=[k = id]
-         ├─ Project: [k, (((flag = 1) AND (amt1 > 200.00)) OR ((flag = 0) AND (amt2 > 100.00))) AS __narrow_or_0]
+         ├─ Project: [k, (((amt1 > 200.00) AND (flag = 1)) OR ((amt2 > 100.00) AND (flag = 0))) AS __narrow_or_0]
          │  └─ TableScan: rep_fact projection=[*]
          └─ TableScan: uniq_keys projection=[*]
 
@@ -53,7 +53,7 @@ JOIN uniq_keys u ON r.k = u.id
 ORDER BY r.k, cross_sum
 ---- optimized
 Sort: [k ASC NULLS LAST, cross_sum ASC NULLS LAST]
-└─ Project: [k, (amt1 + a1) AS cross_sum]
+└─ Project: [k, (a1 + amt1) AS cross_sum]
    └─ Join (Inner): on=[k = id]
       ├─ TableScan: rep_fact projection=[k, amt1]
       └─ TableScan: uniq_keys projection=[id, a1]

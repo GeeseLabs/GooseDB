@@ -50,8 +50,8 @@ ORDER BY k
 Sort: [k ASC NULLS LAST]
 └─ Project: [k, SUM(qty) AS total]
    └─ Aggregate: groupBy=[[k]], aggr=[[SUM(qty)]]
-      └─ Filter: ((qty IS NOT NULL) AND (k IS NOT NULL))
-         └─ TableScan: fact projection=[k, qty], filters=[(qty IS NOT NULL), (k IS NOT NULL)]
+      └─ Filter: ((k IS NOT NULL) AND (qty IS NOT NULL))
+         └─ TableScan: fact projection=[k, qty], filters=[(k IS NOT NULL), (qty IS NOT NULL)]
 
 
 == negative_materialized_single_use_cte_kept

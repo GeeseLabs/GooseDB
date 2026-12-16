@@ -1767,3 +1767,124 @@ fn negative_guard_fallible_outer_join_blocks_indirect_const_substitution() {
         rendered
     );
 }
+
+#[test]
+fn positive_canonicalize_unifies_or_chains_factors_disjunction_and_folds_bounded_arith() {
+    let scan = bound_scan(
+        "items",
+        &[
+            (1, "a", DataType::Int64, true),
+            (2, "b", DataType::Int64, true),
+        ],
+    );
+    let a = col_with_id(ColumnId(1), None, "a", DataType::Int64);
+    let b = col_with_id(ColumnId(2), None, "b", DataType::Int64);
+
+    // Filter combines literal-on-left comparison, factored disjunction + OR equality chain,
+    // and range bound on `a` enabling bounded opposite-sign arithmetic in the Project above.
+    let pred = lit(0i64)
+        .lte(a.clone())
+        .and(a.clone().lte(lit(100i64)))
+        .and(
+            a.clone()
+                .eq(lit(10i64))
+                .and(lit(3i64).eq(b.clone()))
+                .or(lit(10i64).eq(a.clone()).and(b.clone().eq(lit(2i64)))),
+        );
+    let filtered = LogicalPlan::Filter {
+        input: Box::new(scan),
+        predicate: pred,
+    };
+    let shifted = goose_ir::binary(
+        goose_ir::binary(a.clone(), BinaryOp::Add, lit(10i64)),
+        BinaryOp::Sub,
+        lit(3i64),
+    )
+    .alias("shifted");
+    let plan = LogicalPlan::Project {
+        input: Box::new(filtered),
+        exprs: vec![shifted, b],
+        schema: Schema::new(vec![
+            Field::new("shifted", DataType::Int64, true).with_id(ColumnId(3)),
+            Field::new("b", DataType::Int64, true).with_id(ColumnId(2)),
+        ]),
+    };
+
+    let options = TraceOptions::default().with_facts(true).with_verify(true);
+    let result = Optimizer::new()
+        .optimize_with_trace_options(plan, None, &options)
+        .unwrap();
+    assert!(!result.has_verify_errors(), "unexpected verify failure");
+    let rendered = result.render_trace(&options);
+    assert!(
+        rendered.contains("Canonicalize (APPLIED) [verify: ok]"),
+        "expected Canonicalize to fire and verify cleanly:\n{rendered}"
+    );
+    insta::assert_snapshot!(
+        "positive_canonicalize_unifies_or_chains_factors_disjunction_and_folds_bounded_arith",
+        rendered
+    );
+}
+
+#[test]
+fn negative_guard_canonicalize_preserves_float_unbounded_arith_and_fallible_barrier() {
+    let scan = bound_scan(
+        "raw",
+        &[
+            (1, "a", DataType::Int64, true),
+            (2, "f", DataType::Float64, true),
+        ],
+    );
+    let a = col_with_id(ColumnId(1), None, "a", DataType::Int64);
+    let f = col_with_id(ColumnId(2), None, "f", DataType::Float64);
+
+    // Already canonical: fallible division stays strictly after its zero-guard,
+    // float addition keeps +0.0 and non-associated chain, and unbounded opposite-sign
+    // integer arithmetic stays unmerged.
+    let guard = a
+        .clone()
+        .neq(lit(0i64))
+        .and(goose_ir::binary(lit(10i64), BinaryOp::Div, a.clone()).gt(lit(1i64)));
+    let filtered = LogicalPlan::Filter {
+        input: Box::new(scan),
+        predicate: guard,
+    };
+    let float_expr = goose_ir::binary(
+        goose_ir::binary(f, BinaryOp::Add, lit(0.0f64)),
+        BinaryOp::Add,
+        lit(1.0f64),
+    )
+    .alias("f_out");
+    let int_expr = goose_ir::binary(
+        goose_ir::binary(a, BinaryOp::Add, lit(10i64)),
+        BinaryOp::Sub,
+        lit(5i64),
+    )
+    .alias("i_out");
+    let plan = LogicalPlan::Project {
+        input: Box::new(filtered),
+        exprs: vec![float_expr, int_expr],
+        schema: Schema::new(vec![
+            Field::new("f_out", DataType::Float64, true).with_id(ColumnId(3)),
+            Field::new("i_out", DataType::Int64, true).with_id(ColumnId(4)),
+        ]),
+    };
+
+    let options = TraceOptions::default()
+        .with_facts(true)
+        .with_verify(true)
+        .with_why_not("Canonicalize");
+    let result = Optimizer::new()
+        .optimize_with_trace_options(plan, None, &options)
+        .unwrap();
+    assert!(!result.has_verify_errors(), "unexpected verify failure");
+    let rendered = result.render_trace(&options);
+    assert!(
+        rendered.contains("Canonicalize (unchanged) [verify: ok] -- why-not:"),
+        "expected Canonicalize unchanged + verify ok:\n{rendered}"
+    );
+    insta::assert_snapshot!(
+        "negative_guard_canonicalize_preserves_float_unbounded_arith_and_fallible_barrier",
+        rendered
+    );
+}

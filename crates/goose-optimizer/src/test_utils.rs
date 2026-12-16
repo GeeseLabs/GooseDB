@@ -228,6 +228,34 @@ pub mod bindings {
     pub use crate::rules::bindings::unalias;
 }
 
+pub mod canonicalize {
+    use std::cmp::Ordering;
+
+    use goose_ir::Expr;
+    use goose_ir::IrError;
+    use goose_ir::Schema;
+    use goose_ir::Transformed;
+    use goose_ir::properties::NumericBound;
+
+    pub use crate::rules::Canonicalize;
+
+    pub fn canonicalize_expr(
+        expr: Expr,
+        schema: &Schema,
+        col_bounds: Option<&dyn Fn(usize) -> Option<NumericBound>>,
+    ) -> Result<Transformed<Expr>, IrError> {
+        crate::rules::canonicalize::canonicalize_expr(expr, schema, col_bounds)
+    }
+
+    pub fn cmp_expr_canonical(a: &Expr, b: &Expr, schema: &Schema) -> Ordering {
+        crate::rules::canonicalize::cmp_expr_canonical(a, b, schema)
+    }
+
+    pub fn is_reorder_safe(expr: &Expr, schema: &Schema) -> bool {
+        crate::rules::canonicalize::is_reorder_safe(expr, schema)
+    }
+}
+
 pub mod cardinality {
     pub use goose_ir::stats::CardinalityEstimate;
     pub use goose_ir::stats::cardinality::estimate_cardinality;

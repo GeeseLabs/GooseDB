@@ -2643,7 +2643,7 @@ struct Factoring<'a> {
     changed: bool,
 }
 
-fn factor_predicate(expr: Expr, schema: Option<&Schema>) -> Transformed<Expr> {
+pub(super) fn factor_predicate(expr: Expr, schema: Option<&Schema>) -> Transformed<Expr> {
     let mut nodes = 0usize;
     let mut has_or = false;
     expr.any_expr(&mut |e| {

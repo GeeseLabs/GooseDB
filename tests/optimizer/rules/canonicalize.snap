@@ -1,0 +1,83 @@
+---
+source: crates/goose-test-utils/tests/optimizer_rule_snapshots.rs
+---
+== positive_constant_on_right_and_sorted_deduped_and_chain
+SELECT k, qty
+FROM fact
+WHERE 1 = flag AND 5 < qty AND flag = 1
+ORDER BY k NULLS LAST, qty NULLS LAST
+---- optimized
+Sort: [k ASC NULLS LAST, qty ASC NULLS LAST]
+└─ Project: [k, qty]
+   └─ Filter: ((flag = 1) AND (qty > 5))
+      └─ TableScan: fact projection=[k, qty, flag], filters=[(flag = 1), (qty > 5)]
+
+
+== positive_unify_or_equality_chain_and_singleton_in_between
+SELECT k, qty
+FROM fact
+WHERE (k = 3 OR 1 = k OR k = 2 OR k = 1)
+  AND flag IN (1, 1)
+  AND qty BETWEEN 5 AND 5
+ORDER BY k NULLS LAST, qty NULLS LAST
+---- optimized
+Sort: [k ASC NULLS LAST, qty ASC NULLS LAST]
+└─ Project: [k, 5 AS qty]
+   └─ Filter: (((flag = 1) AND (qty = 5)) AND (k IN (1, 2, 3)))
+      └─ TableScan: fact projection=[k, qty, flag], filters=[(flag = 1), (k >= 1), (k <= 3), (qty = 5), (k IN (1, 2, 3))]
+
+
+== positive_factor_common_disjunction_and_fold_or_equalities
+SELECT k, qty
+FROM fact
+WHERE (flag = 1 AND k = 3) OR (1 = flag AND k = 1)
+ORDER BY k NULLS LAST, qty NULLS LAST
+---- optimized
+Sort: [k ASC NULLS LAST, qty ASC NULLS LAST]
+└─ Project: [k, qty]
+   └─ Filter: ((flag = 1) AND (k IN (1, 3)))
+      └─ TableScan: fact projection=[k, qty, flag], filters=[(flag = 1), (k >= 1), (k <= 3), (k IN (1, 3))]
+
+
+== positive_merge_same_sign_and_bounded_opposite_sign_linear_arithmetic
+SELECT k, ((qty + 2) + 3) AS same_sign, ((qty + 10) - 4) AS bounded_opp
+FROM fact
+WHERE qty BETWEEN 0 AND 100
+ORDER BY k NULLS LAST, same_sign NULLS LAST
+---- optimized
+Sort: [k ASC NULLS LAST, same_sign ASC NULLS LAST]
+└─ Project: [k, (qty + 5) AS same_sign, (qty + 6) AS bounded_opp]
+   └─ Filter: (qty BETWEEN 0 AND 100)
+      └─ TableScan: fact projection=[k, qty], filters=[(qty BETWEEN 0 AND 100)]
+
+
+== positive_not_in_with_null_deduped_and_sorted_three_valued_semantics
+SELECT k, qty
+FROM fact
+WHERE k NOT IN (NULL, 3, 1, NULL, 3)
+ORDER BY k NULLS LAST, qty NULLS LAST
+---- optimized
+Values: 0 rows, schema=[k: Int32, qty: Int64]
+
+
+== negative_already_canonical_float_unbounded_arith_and_fallible_guard_unchanged
+SELECT k, (fkey + 0.0) + 1.0 AS f_out, (qty + 10) - 5 AS i_out
+FROM fact
+WHERE flag != 999 AND CASE WHEN qty != 0 THEN 100 / qty > 1 ELSE false END
+ORDER BY k NULLS LAST, f_out NULLS LAST, i_out NULLS LAST
+---- optimized
+Sort: [k ASC NULLS LAST, f_out ASC NULLS LAST, i_out ASC NULLS LAST]
+└─ Project: [k, ((fkey + 0) + 1) AS f_out, ((qty + 10) - 5) AS i_out]
+   └─ Filter: ((flag != 999) AND CASE WHEN (qty != 0) THEN ((100 / qty) > 1) ELSE false END)
+      └─ TableScan: fact projection=[k, qty, flag, fkey], filters=[(flag != 999), CASE WHEN (qty != 0) THEN ((100 / qty) > 1) ELSE false END]
+
+
+== negative_nullable_inverted_not_between_preserves_null_filtering
+SELECT k, qty
+FROM fact
+WHERE qty NOT BETWEEN 10 AND 5
+ORDER BY k NULLS LAST, qty NULLS LAST
+---- optimized
+Sort: [k ASC NULLS LAST, qty ASC NULLS LAST]
+└─ Filter: (qty NOT BETWEEN 10 AND 5)
+   └─ TableScan: fact projection=[k, qty], filters=[(qty NOT BETWEEN 10 AND 5)]

@@ -2294,12 +2294,83 @@ ORDER BY a.id",
     );
 }
 
+#[test]
+fn rule_canonicalize() {
+    let ctx = rule_fixture_ctx();
+    run_rule_suite(
+        &ctx,
+        "Canonicalize",
+        "canonicalize",
+        &[
+            RuleCase {
+                name: "positive_constant_on_right_and_sorted_deduped_and_chain",
+                sql: "SELECT k, qty
+FROM fact
+WHERE 1 = flag AND 5 < qty AND flag = 1
+ORDER BY k NULLS LAST, qty NULLS LAST",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_unify_or_equality_chain_and_singleton_in_between",
+                sql: "SELECT k, qty
+FROM fact
+WHERE (k = 3 OR 1 = k OR k = 2 OR k = 1)
+  AND flag IN (1, 1)
+  AND qty BETWEEN 5 AND 5
+ORDER BY k NULLS LAST, qty NULLS LAST",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_factor_common_disjunction_and_fold_or_equalities",
+                sql: "SELECT k, qty
+FROM fact
+WHERE (flag = 1 AND k = 3) OR (1 = flag AND k = 1)
+ORDER BY k NULLS LAST, qty NULLS LAST",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_merge_same_sign_and_bounded_opposite_sign_linear_arithmetic",
+                sql: "SELECT k, ((qty + 2) + 3) AS same_sign, ((qty + 10) - 4) AS bounded_opp
+FROM fact
+WHERE qty BETWEEN 0 AND 100
+ORDER BY k NULLS LAST, same_sign NULLS LAST",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_not_in_with_null_deduped_and_sorted_three_valued_semantics",
+                sql: "SELECT k, qty
+FROM fact
+WHERE k NOT IN (NULL, 3, 1, NULL, 3)
+ORDER BY k NULLS LAST, qty NULLS LAST",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "negative_already_canonical_float_unbounded_arith_and_fallible_guard_unchanged",
+                sql: "SELECT k, (fkey + 0.0) + 1.0 AS f_out, (qty + 10) - 5 AS i_out
+FROM fact
+WHERE flag != 999 AND CASE WHEN qty != 0 THEN 100 / qty > 1 ELSE false END
+ORDER BY k NULLS LAST, f_out NULLS LAST, i_out NULLS LAST",
+                expect_fired: false,
+            },
+            RuleCase {
+                name: "negative_nullable_inverted_not_between_preserves_null_filtering",
+                sql: "SELECT k, qty
+FROM fact
+WHERE qty NOT BETWEEN 10 AND 5
+ORDER BY k NULLS LAST, qty NULLS LAST",
+                expect_fired: false,
+            },
+        ],
+    );
+}
+
 const REGISTERED_RULE_SNAPSHOTS: &[(&str, &str)] = &[
     ("SubqueryDecorrelation", "subquery_decorrelation"),
     ("InlineCte", "inline_cte"),
     ("ConstantFolding", "constant_folding"),
     ("MergeSameTableAggregates", "merge_same_table_aggregates"),
     ("FilterMerge", "filter_merge"),
+    ("Canonicalize", "canonicalize"),
     ("JoinReductions", "join_reductions"),
     ("EquivalencePropagation", "equivalence_propagation"),
     ("PredicatePushdown", "predicate_pushdown"),

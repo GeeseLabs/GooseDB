@@ -18,6 +18,7 @@ pub(crate) fn assert_converges(plan: &goose_ir::LogicalPlan) {
 }
 
 mod unit {
+    mod canonicalize;
     mod cardinality;
     mod common_subplans;
     mod constant_folding;

@@ -78,7 +78,7 @@ fn connected(ctx: &SessionContext, sql: &str, expected: &[&[&str]]) {
     for section in [logical, physical] {
         assert!(
             section.lines().any(|line| line.contains("(Inner): on=")
-                && line.contains("s_w_id * s_i_id")
+                && line.contains("s_i_id * s_w_id")
                 && line.contains("su_suppkey")),
             "{plan}"
         );

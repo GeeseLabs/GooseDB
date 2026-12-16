@@ -30,6 +30,7 @@ use goose_optimizer::Optimizer;
 use goose_optimizer::OptimizerRule;
 use goose_optimizer::verify::Phase;
 use goose_optimizer::verify::VerifyErrorKind;
+use goose_optimizer::verify::verify_canonical;
 use goose_optimizer::verify::verify_plan;
 
 fn fields() -> [Field; 3] {
@@ -231,4 +232,44 @@ fn standard_optimizer_accepts_a_bound_plan() {
     };
     let optimized = Optimizer::new().optimize(plan).unwrap();
     verify_plan(&optimized, Phase::Optimized).unwrap();
+}
+
+#[test]
+fn verify_canonical_rejects_non_canonical_plan_and_accepts_canonicalized_plan() {
+    let [a, ..] = fields();
+    let non_canonical = LogicalPlan::Filter {
+        input: Box::new(scan()),
+        predicate: Expr::BinaryExpr {
+            left: Box::new(Expr::Literal(ScalarValue::Int64(5))),
+            op: BinaryOp::Lt,
+            right: Box::new(col_ref(&a)),
+            data_type: DataType::Boolean,
+        },
+    };
+    verify_plan(&non_canonical, Phase::Bound).unwrap();
+    let err = verify_canonical(&non_canonical).unwrap_err();
+    assert!(
+        err.reason.contains("literal on LHS"),
+        "unexpected canonical error: {err}"
+    );
+
+    let (canonical, changed) = goose_optimizer::rules::Canonicalize
+        .optimize(non_canonical)
+        .unwrap();
+    assert!(changed);
+    verify_plan(&canonical, Phase::Bound).unwrap();
+    verify_canonical(&canonical).unwrap();
+}
+
+#[test]
+fn verify_each_explicit_mode_enforces_per_pass_plan_verification() {
+    let err = Optimizer::with_rules(vec![Box::new(StaleSchema)], 1)
+        .with_verify_each(true)
+        .optimize(scan())
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("Optimizer rule StaleSchema produced an invalid plan"),
+        "expected StaleSchema attribution under explicit with_verify_each(true): {msg}"
+    );
 }

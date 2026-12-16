@@ -12,8 +12,8 @@ Project: [__subquery_0 AS active_cnt, __subquery_1 AS inactive_qty, __subquery_2
    ├─ Values: 1 rows, schema=[]
    └─ Aggregate: groupBy=[[]], aggr=[[COUNT(__fused_arg_0), SUM(__fused_arg_1), AVG(__fused_arg_2)]]
       └─ Project: [CASE WHEN (flag = 1) THEN 1 END AS __fused_arg_0, CASE WHEN (flag = 0) THEN qty END AS __fused_arg_1, CASE WHEN (qty > 0) THEN qty END AS __fused_arg_2]
-         └─ Filter: ((flag IN (1, 0)) OR (qty > 0))
-            └─ TableScan: fact projection=[qty, flag], filters=[((flag IN (1, 0)) OR (qty > 0))]
+         └─ Filter: ((qty > 0) OR (flag IN (0, 1)))
+            └─ TableScan: fact projection=[qty, flag], filters=[((qty > 0) OR (flag IN (0, 1)))]
 
 
 == positive_cross_joined_overlapping_predicates_with_nulls

@@ -6,7 +6,7 @@ SortExec: [sale ASC NULLS LAST]
 └─ ProjectExec
    └─ ProjectExec
       └─ FilterExec
-         └─ MorselScanExec: web projection=[version_id, entity_id, dt, amount], filters=[(entity_id = 3), (dt >= DATE '2026-01-15')]
+         └─ MorselScanExec: web projection=[version_id, entity_id, dt, amount], filters=[(dt >= DATE '2026-01-15'), (entity_id = 3)]
 
 === layered_mart w=4 ===
 SortExec: [sale ASC NULLS LAST]
@@ -14,13 +14,13 @@ SortExec: [sale ASC NULLS LAST]
    └─ ProjectExec
       └─ ProjectExec
          └─ FilterExec
-            └─ MorselScanExec: web projection=[version_id, entity_id, dt, amount], filters=[(entity_id = 3), (dt >= DATE '2026-01-15')]
+            └─ MorselScanExec: web projection=[version_id, entity_id, dt, amount], filters=[(dt >= DATE '2026-01-15'), (entity_id = 3)]
 
 === shared_accounts w=1 ===
 WithCtesExec
 ├─ SharedCteExec 1:
 │  └─ FilterExec
-│     └─ MorselScanExec: web projection=[version_id, entity_id, amount], filters=[(entity_id IN (1, 3)), (entity_id >= 1), (entity_id <= 3)]
+│     └─ MorselScanExec: web projection=[version_id, entity_id, amount], filters=[(entity_id >= 1), (entity_id <= 3), (entity_id IN (1, 3))]
 └─ Body:
    └─ SortExec: [version_id ASC NULLS LAST]
       └─ UnionExec
@@ -36,7 +36,7 @@ WithCtesExec
 WithCtesExec
 ├─ SharedCteExec 1:
 │  └─ FilterExec
-│     └─ MorselScanExec: web projection=[version_id, entity_id, amount], filters=[(entity_id IN (1, 3)), (entity_id >= 1), (entity_id <= 3)]
+│     └─ MorselScanExec: web projection=[version_id, entity_id, amount], filters=[(entity_id >= 1), (entity_id <= 3), (entity_id IN (1, 3))]
 └─ Body:
    └─ SortExec: [version_id ASC NULLS LAST]
       └─ ShuffleExchangeExec: Single
@@ -55,7 +55,7 @@ TopNExec: fetch=3, [entity_id ASC NULLS LAST]
    └─ FilterExec
       └─ WindowExec: [ROW_NUMBER() OVER (PARTITION BY entity_id ORDER BY updated_at DESC NULLS LAST, version_id DESC NULLS LAST) AS __col_0_window], partition_limit=1
          └─ FilterExec
-            └─ MorselScanExec: web projection=[version_id, entity_id, updated_at, amount], filters=[(entity_id IN (1, 3, 5, 7)), (entity_id >= 1), (entity_id <= 7)]
+            └─ MorselScanExec: web projection=[version_id, entity_id, updated_at, amount], filters=[(entity_id >= 1), (entity_id <= 7), (entity_id IN (1, 3, 5, 7))]
 
 === latest_version w=4 ===
 TopNExec: fetch=3, [entity_id ASC NULLS LAST]
@@ -67,7 +67,7 @@ TopNExec: fetch=3, [entity_id ASC NULLS LAST]
                └─ ProjectExec
                   └─ WindowExec (Partial): [ROW_NUMBER() OVER (PARTITION BY entity_id ORDER BY updated_at DESC NULLS LAST, version_id DESC NULLS LAST) AS __local_window_rank], partition_limit=1
                      └─ FilterExec
-                        └─ MorselScanExec: web projection=[version_id, entity_id, updated_at, amount], filters=[(entity_id IN (1, 3, 5, 7)), (entity_id >= 1), (entity_id <= 7)]
+                        └─ MorselScanExec: web projection=[version_id, entity_id, updated_at, amount], filters=[(entity_id >= 1), (entity_id <= 7), (entity_id IN (1, 3, 5, 7))]
 
 === wide_projection w=1 ===
 SortExec: [version_id ASC NULLS LAST]
@@ -211,7 +211,7 @@ SortExec: [bucket ASC NULLS LAST]
             └─ FilterExec
                └─ ProjectExec
                   └─ FilterExec
-                     └─ MorselScanExec: web projection=[updated_at, amount, channel], filters=[(CAST(updated_at AS Date32) >= DATE '2026-01-15'), (channel = 'web')]
+                     └─ MorselScanExec: web projection=[updated_at, amount, channel], filters=[(channel = 'web'), (CAST(updated_at AS Date32) >= DATE '2026-01-15')]
 
 === metric_buckets w=4 ===
 SortExec: [bucket ASC NULLS LAST]
@@ -225,7 +225,7 @@ SortExec: [bucket ASC NULLS LAST]
                      └─ FilterExec
                         └─ ProjectExec
                            └─ FilterExec
-                              └─ MorselScanExec: web projection=[updated_at, amount, channel], filters=[(CAST(updated_at AS Date32) >= DATE '2026-01-15'), (channel = 'web')]
+                              └─ MorselScanExec: web projection=[updated_at, amount, channel], filters=[(channel = 'web'), (CAST(updated_at AS Date32) >= DATE '2026-01-15')]
 
 === rollup w=1 ===
 SortExec: [region ASC NULLS LAST, country ASC NULLS LAST, n ASC NULLS LAST]
@@ -340,7 +340,7 @@ LimitExec: skip=50, fetch=25
 TopNExec: fetch=5, [amount DESC NULLS LAST, entity_id ASC NULLS LAST]
 └─ HashAggExec (Single): keys=[entity_id, amount], aggs=[]
    └─ FilterExec
-      └─ MorselScanExec: web projection=[entity_id, amount], filters=[(entity_id IN (1, 4)), (entity_id >= 1), (entity_id <= 4)]
+      └─ MorselScanExec: web projection=[entity_id, amount], filters=[(entity_id >= 1), (entity_id <= 4), (entity_id IN (1, 4))]
 
 === distinct_page w=4 ===
 TopNExec: fetch=5, [amount DESC NULLS LAST, entity_id ASC NULLS LAST]
@@ -349,7 +349,7 @@ TopNExec: fetch=5, [amount DESC NULLS LAST, entity_id ASC NULLS LAST]
       └─ ShuffleExchangeExec: Hash([entity_id, amount], 4)
          └─ HashAggExec (Partial): keys=[entity_id, amount], aggs=[]
             └─ FilterExec
-               └─ MorselScanExec: web projection=[entity_id, amount], filters=[(entity_id IN (1, 4)), (entity_id >= 1), (entity_id <= 4)]
+               └─ MorselScanExec: web projection=[entity_id, amount], filters=[(entity_id >= 1), (entity_id <= 4), (entity_id IN (1, 4))]
 
 === first_in_group w=1 ===
 TopNExec: fetch=3, [version_id ASC NULLS LAST]
@@ -679,21 +679,21 @@ TopNExec: fetch=4, [k ASC NULLS LAST]
 SortExec: [id ASC NULLS LAST]
 └─ ProjectExec
    └─ UnionExec
-      ├─ MorselScanExec: history projection=[id], filters=[(amount >= 0), (year = 2025), (month = 2)]
-      └─ MorselScanExec: history projection=[id], filters=[(amount < 0), (year = 2025), (month = 2)]
+      ├─ MorselScanExec: history projection=[id], filters=[(amount >= 0), (month = 2), (year = 2025)]
+      └─ MorselScanExec: history projection=[id], filters=[(amount < 0), (month = 2), (year = 2025)]
 
 === partitions w=4 ===
 SortExec: [id ASC NULLS LAST]
 └─ ShuffleExchangeExec: Single
    └─ ProjectExec
       └─ UnionExec
-         ├─ MorselScanExec: history projection=[id], filters=[(amount >= 0), (year = 2025), (month = 2)]
-         └─ MorselScanExec: history projection=[id], filters=[(amount < 0), (year = 2025), (month = 2)]
+         ├─ MorselScanExec: history projection=[id], filters=[(amount >= 0), (month = 2), (year = 2025)]
+         └─ MorselScanExec: history projection=[id], filters=[(amount < 0), (month = 2), (year = 2025)]
 
 === shared_partitions w=1 ===
 WithCtesExec
 ├─ SharedCteExec 1:
-│  └─ MorselScanExec: history projection=[id], filters=[(year = 2025), (month = 2)]
+│  └─ MorselScanExec: history projection=[id], filters=[(month = 2), (year = 2025)]
 └─ Body:
    └─ SortExec: [id ASC NULLS LAST]
       └─ UnionExec
@@ -703,7 +703,7 @@ WithCtesExec
 === shared_partitions w=4 ===
 WithCtesExec
 ├─ SharedCteExec 1:
-│  └─ MorselScanExec: history projection=[id], filters=[(year = 2025), (month = 2)]
+│  └─ MorselScanExec: history projection=[id], filters=[(month = 2), (year = 2025)]
 └─ Body:
    └─ SortExec: [id ASC NULLS LAST]
       └─ ShuffleExchangeExec: Single
@@ -737,7 +737,7 @@ TopNExec: fetch=5, [total DESC NULLS LAST, area ASC NULLS LAST, yr ASC NULLS LAS
       └─ HashAggExec (Single): keys=[SUBSTRING(region, 1, 2), EXTRACT_YEAR(dt), label], aggs=[SUM(amount), COUNT(*)]
          └─ HashJoinExec (LeftAnti): on=[k = __subquery_4], pruned_cols=(4+0), build=right
             ├─ HashJoinExec (LeftSemi): on=[entity_id = __subquery_1], pruned_cols=(5+0), build=right
-            │  ├─ HashJoinExec (Inner): on=[(((k + channel_id) % 3) + 1) = tier_id], pruned_cols=(5+1), build=right
+            │  ├─ HashJoinExec (Inner): on=[(((channel_id + k) % 3) + 1) = tier_id], pruned_cols=(5+1), build=right
             │  │  ├─ ProjectExec
             │  │  │  └─ HashJoinExec (Inner): on=[entity_id = k], build=right
             │  │  │     ├─ HashJoinExec (Inner): on=[channel = channel], pruned_cols=(3+1), build=right
@@ -763,7 +763,7 @@ TopNExec: fetch=5, [total DESC NULLS LAST, area ASC NULLS LAST, yr ASC NULLS LAS
                └─ HashAggExec (Partial): keys=[SUBSTRING(region, 1, 2), EXTRACT_YEAR(dt), label], aggs=[SUM(amount), COUNT(*)]
                   └─ HashJoinExec (LeftAnti): on=[k = __subquery_4], pruned_cols=(4+0), build=right
                      ├─ HashJoinExec (LeftSemi): on=[entity_id = __subquery_1], pruned_cols=(5+0), build=right
-                     │  ├─ HashJoinExec (Inner): on=[(((k + channel_id) % 3) + 1) = tier_id], pruned_cols=(5+1), build=right
+                     │  ├─ HashJoinExec (Inner): on=[(((channel_id + k) % 3) + 1) = tier_id], pruned_cols=(5+1), build=right
                      │  │  ├─ ProjectExec
                      │  │  │  └─ HashJoinExec (Inner): on=[entity_id = k], build=right
                      │  │  │     ├─ HashJoinExec (Inner): on=[channel = channel], pruned_cols=(3+1), build=right
@@ -836,9 +836,9 @@ ProjectExec
 └─ HashAggExec (Single): keys=[k, v], aggs=[]
    └─ HashJoinExec (LeftAnti): on=[k IS NOT DISTINCT FROM k, v IS NOT DISTINCT FROM v], build=right
       ├─ FilterExec
-      │  └─ MorselScanExec: changes projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+      │  └─ MorselScanExec: changes projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
       └─ FilterExec
-         └─ MorselScanExec: prior projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+         └─ MorselScanExec: prior projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
 
 === EXCEPT w=4 ===
 ProjectExec
@@ -847,18 +847,18 @@ ProjectExec
       └─ HashAggExec (Partial): keys=[k, v], aggs=[]
          └─ HashJoinExec (LeftAnti): on=[k IS NOT DISTINCT FROM k, v IS NOT DISTINCT FROM v], build=right
             ├─ FilterExec
-            │  └─ MorselScanExec: changes projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+            │  └─ MorselScanExec: changes projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
             └─ ShuffleExchangeExec: Broadcast
                └─ FilterExec
-                  └─ MorselScanExec: prior projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+                  └─ MorselScanExec: prior projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
 
 === EXCEPT tuples w=1 ===
 HashAggExec (Single): keys=[k, v], aggs=[]
 └─ HashJoinExec (LeftAnti): on=[k IS NOT DISTINCT FROM k, v IS NOT DISTINCT FROM v], build=right
    ├─ FilterExec
-   │  └─ MorselScanExec: changes projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+   │  └─ MorselScanExec: changes projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
    └─ FilterExec
-      └─ MorselScanExec: prior projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+      └─ MorselScanExec: prior projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
 
 === EXCEPT tuples w=4 ===
 HashAggExec (Final): keys=[k, v], aggs=[]
@@ -866,20 +866,20 @@ HashAggExec (Final): keys=[k, v], aggs=[]
    └─ HashAggExec (Partial): keys=[k, v], aggs=[]
       └─ HashJoinExec (LeftAnti): on=[k IS NOT DISTINCT FROM k, v IS NOT DISTINCT FROM v], build=right
          ├─ FilterExec
-         │  └─ MorselScanExec: changes projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+         │  └─ MorselScanExec: changes projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
          └─ ShuffleExchangeExec: Broadcast
             └─ FilterExec
-               └─ MorselScanExec: prior projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+               └─ MorselScanExec: prior projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
 
 === EXCEPT ALL w=1 ===
 ProjectExec
 └─ HashJoinExec (LeftAnti): on=[__setop_rn = __setop_rn, k IS NOT DISTINCT FROM k, v IS NOT DISTINCT FROM v], pruned_cols=(1+0), build=right
    ├─ WindowExec: [ROW_NUMBER() OVER (PARTITION BY k, v) AS __setop_rn]
    │  └─ FilterExec
-   │     └─ MorselScanExec: changes projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+   │     └─ MorselScanExec: changes projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
    └─ WindowExec: [ROW_NUMBER() OVER (PARTITION BY k, v) AS __setop_rn]
       └─ FilterExec
-         └─ MorselScanExec: prior projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+         └─ MorselScanExec: prior projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
 
 === EXCEPT ALL w=4 ===
 ProjectExec
@@ -887,21 +887,21 @@ ProjectExec
    ├─ WindowExec: [ROW_NUMBER() OVER (PARTITION BY k, v) AS __setop_rn]
    │  └─ ShuffleExchangeExec: Hash([k, v], 4)
    │     └─ FilterExec
-   │        └─ MorselScanExec: changes projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+   │        └─ MorselScanExec: changes projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
    └─ WindowExec: [ROW_NUMBER() OVER (PARTITION BY k, v) AS __setop_rn]
       └─ ShuffleExchangeExec: Hash([k, v], 4)
          └─ FilterExec
-            └─ MorselScanExec: prior projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+            └─ MorselScanExec: prior projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
 
 === EXCEPT ALL tuples w=1 ===
 ProjectExec
 └─ HashJoinExec (LeftAnti): on=[__setop_rn = __setop_rn, k IS NOT DISTINCT FROM k, v IS NOT DISTINCT FROM v], pruned_cols=(2+0), build=right
    ├─ WindowExec: [ROW_NUMBER() OVER (PARTITION BY k, v) AS __setop_rn]
    │  └─ FilterExec
-   │     └─ MorselScanExec: changes projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+   │     └─ MorselScanExec: changes projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
    └─ WindowExec: [ROW_NUMBER() OVER (PARTITION BY k, v) AS __setop_rn]
       └─ FilterExec
-         └─ MorselScanExec: prior projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+         └─ MorselScanExec: prior projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
 
 === EXCEPT ALL tuples w=4 ===
 ProjectExec
@@ -909,20 +909,20 @@ ProjectExec
    ├─ WindowExec: [ROW_NUMBER() OVER (PARTITION BY k, v) AS __setop_rn]
    │  └─ ShuffleExchangeExec: Hash([k, v], 4)
    │     └─ FilterExec
-   │        └─ MorselScanExec: changes projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+   │        └─ MorselScanExec: changes projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
    └─ WindowExec: [ROW_NUMBER() OVER (PARTITION BY k, v) AS __setop_rn]
       └─ ShuffleExchangeExec: Hash([k, v], 4)
          └─ FilterExec
-            └─ MorselScanExec: prior projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+            └─ MorselScanExec: prior projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
 
 === INTERSECT w=1 ===
 ProjectExec
 └─ HashAggExec (Single): keys=[k, v], aggs=[]
    └─ HashJoinExec (LeftSemi): on=[k IS NOT DISTINCT FROM k, v IS NOT DISTINCT FROM v], build=right
       ├─ FilterExec
-      │  └─ MorselScanExec: changes projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+      │  └─ MorselScanExec: changes projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
       └─ FilterExec
-         └─ MorselScanExec: prior projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+         └─ MorselScanExec: prior projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
 
 === INTERSECT w=4 ===
 ProjectExec
@@ -931,18 +931,18 @@ ProjectExec
       └─ HashAggExec (Partial): keys=[k, v], aggs=[]
          └─ HashJoinExec (LeftSemi): on=[k IS NOT DISTINCT FROM k, v IS NOT DISTINCT FROM v], build=right
             ├─ FilterExec
-            │  └─ MorselScanExec: changes projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+            │  └─ MorselScanExec: changes projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
             └─ ShuffleExchangeExec: Broadcast
                └─ FilterExec
-                  └─ MorselScanExec: prior projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+                  └─ MorselScanExec: prior projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
 
 === INTERSECT tuples w=1 ===
 HashAggExec (Single): keys=[k, v], aggs=[]
 └─ HashJoinExec (LeftSemi): on=[k IS NOT DISTINCT FROM k, v IS NOT DISTINCT FROM v], build=right
    ├─ FilterExec
-   │  └─ MorselScanExec: changes projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+   │  └─ MorselScanExec: changes projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
    └─ FilterExec
-      └─ MorselScanExec: prior projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+      └─ MorselScanExec: prior projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
 
 === INTERSECT tuples w=4 ===
 HashAggExec (Final): keys=[k, v], aggs=[]
@@ -950,20 +950,20 @@ HashAggExec (Final): keys=[k, v], aggs=[]
    └─ HashAggExec (Partial): keys=[k, v], aggs=[]
       └─ HashJoinExec (LeftSemi): on=[k IS NOT DISTINCT FROM k, v IS NOT DISTINCT FROM v], build=right
          ├─ FilterExec
-         │  └─ MorselScanExec: changes projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+         │  └─ MorselScanExec: changes projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
          └─ ShuffleExchangeExec: Broadcast
             └─ FilterExec
-               └─ MorselScanExec: prior projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+               └─ MorselScanExec: prior projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
 
 === INTERSECT ALL w=1 ===
 ProjectExec
 └─ HashJoinExec (LeftSemi): on=[__setop_rn = __setop_rn, k IS NOT DISTINCT FROM k, v IS NOT DISTINCT FROM v], pruned_cols=(1+0), build=right
    ├─ WindowExec: [ROW_NUMBER() OVER (PARTITION BY k, v) AS __setop_rn]
    │  └─ FilterExec
-   │     └─ MorselScanExec: changes projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+   │     └─ MorselScanExec: changes projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
    └─ WindowExec: [ROW_NUMBER() OVER (PARTITION BY k, v) AS __setop_rn]
       └─ FilterExec
-         └─ MorselScanExec: prior projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+         └─ MorselScanExec: prior projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
 
 === INTERSECT ALL w=4 ===
 ProjectExec
@@ -971,21 +971,21 @@ ProjectExec
    ├─ WindowExec: [ROW_NUMBER() OVER (PARTITION BY k, v) AS __setop_rn]
    │  └─ ShuffleExchangeExec: Hash([k, v], 4)
    │     └─ FilterExec
-   │        └─ MorselScanExec: changes projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+   │        └─ MorselScanExec: changes projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
    └─ WindowExec: [ROW_NUMBER() OVER (PARTITION BY k, v) AS __setop_rn]
       └─ ShuffleExchangeExec: Hash([k, v], 4)
          └─ FilterExec
-            └─ MorselScanExec: prior projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+            └─ MorselScanExec: prior projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
 
 === INTERSECT ALL tuples w=1 ===
 ProjectExec
 └─ HashJoinExec (LeftSemi): on=[__setop_rn = __setop_rn, k IS NOT DISTINCT FROM k, v IS NOT DISTINCT FROM v], pruned_cols=(2+0), build=right
    ├─ WindowExec: [ROW_NUMBER() OVER (PARTITION BY k, v) AS __setop_rn]
    │  └─ FilterExec
-   │     └─ MorselScanExec: changes projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+   │     └─ MorselScanExec: changes projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
    └─ WindowExec: [ROW_NUMBER() OVER (PARTITION BY k, v) AS __setop_rn]
       └─ FilterExec
-         └─ MorselScanExec: prior projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+         └─ MorselScanExec: prior projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
 
 === INTERSECT ALL tuples w=4 ===
 ProjectExec
@@ -993,8 +993,8 @@ ProjectExec
    ├─ WindowExec: [ROW_NUMBER() OVER (PARTITION BY k, v) AS __setop_rn]
    │  └─ ShuffleExchangeExec: Hash([k, v], 4)
    │     └─ FilterExec
-   │        └─ MorselScanExec: changes projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+   │        └─ MorselScanExec: changes projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
    └─ WindowExec: [ROW_NUMBER() OVER (PARTITION BY k, v) AS __setop_rn]
       └─ ShuffleExchangeExec: Hash([k, v], 4)
          └─ FilterExec
-            └─ MorselScanExec: prior projection=[k, v], filters=[((k IS NULL) OR (k <= 4))]
+            └─ MorselScanExec: prior projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]

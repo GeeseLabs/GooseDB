@@ -15,6 +15,7 @@
 //! Plan verification with function-registry typing, and the per-rule checks that debug
 //! builds run inside the optimizer.
 
+use std::fmt;
 use std::sync::OnceLock;
 
 use goose_ir::ColumnId;
@@ -108,6 +109,80 @@ pub fn verify_plan(plan: &LogicalPlan, phase: Phase) -> Result<VerifyReport, Pla
     plan.verify_with(phase, &RegistryTypeOracle)
 }
 
+/// A canonical-form invariant violation detected by [`verify_canonical`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanonicalError {
+    /// Operator path from the root to the violating node.
+    pub path: String,
+    /// Human-readable description of the violated canonical invariant.
+    pub reason: String,
+}
+
+impl fmt::Display for CanonicalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.path, self.reason)
+    }
+}
+
+impl std::error::Error for CanonicalError {}
+
+fn plan_node_label(plan: &LogicalPlan) -> &'static str {
+    match plan {
+        LogicalPlan::TableScan(_) => "TableScan",
+        LogicalPlan::Filter { .. } => "Filter",
+        LogicalPlan::Project { .. } => "Project",
+        LogicalPlan::Aggregate { .. } => "Aggregate",
+        LogicalPlan::Join { .. } => "Join",
+        LogicalPlan::Sort { .. } => "Sort",
+        LogicalPlan::Limit { .. } => "Limit",
+        LogicalPlan::Window { .. } => "Window",
+        LogicalPlan::Union { .. } => "Union",
+        LogicalPlan::Values { .. } => "Values",
+        LogicalPlan::WithCtes { .. } => "WithCtes",
+        LogicalPlan::CteRef { .. } => "CteRef",
+        LogicalPlan::Unnest { .. } => "Unnest",
+    }
+}
+
+#[stacksafe::stacksafe]
+fn verify_canonical_at(plan: &LogicalPlan, path: &str) -> Result<(), CanonicalError> {
+    if let Some(reason) = crate::rules::canonicalize::check_plan_node_canonical(plan) {
+        return Err(CanonicalError {
+            path: path.to_owned(),
+            reason,
+        });
+    }
+    match plan {
+        LogicalPlan::Join { left, right, .. } => {
+            verify_canonical_at(left, &format!("{path}/Join.left"))?;
+            verify_canonical_at(right, &format!("{path}/Join.right"))?;
+        }
+        LogicalPlan::Union { inputs, .. } => {
+            for (idx, input) in inputs.iter().enumerate() {
+                verify_canonical_at(input, &format!("{path}/Union[{idx}]"))?;
+            }
+        }
+        LogicalPlan::WithCtes { ctes, body } => {
+            for def in ctes {
+                verify_canonical_at(&def.plan, &format!("{path}/CteDef({})", def.id))?;
+            }
+            verify_canonical_at(body, &format!("{path}/{}", plan_node_label(body)))?;
+        }
+        _ => {
+            for child in plan.children() {
+                verify_canonical_at(child, &format!("{path}/{}", plan_node_label(child)))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Verifies that every operator and scalar expression in `plan` satisfies the
+/// canonical invariants established by [`crate::rules::Canonicalize`].
+pub fn verify_canonical(plan: &LogicalPlan) -> Result<(), CanonicalError> {
+    verify_canonical_at(plan, plan_node_label(plan))
+}
+
 /// A rule defect that the debug-build checks tolerate until it is fixed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KnownViolation {
@@ -126,53 +201,41 @@ pub fn tolerate_known_violations(known: &'static [KnownViolation]) {
     let _ = KNOWN_VIOLATIONS.set(known);
 }
 
-/// Debug builds verify the plan after every rule that changes it, so a broken rewrite is
-/// reported by name. An input that is not a valid bound plan, such as a hand-built test
-/// plan without types, cannot attribute a failure to a rule and is not checked further.
-/// Release builds compile every check away.
+/// Per-pass verification gate (`-verify-each`). Enabled by default in debug/test
+/// builds and opt-in in release builds via [`crate::Optimizer::with_verify_each`].
+/// Verifies schema, `ColumnId`, nullability, and typing invariants after every
+/// changing rule, and verifies canonical form after [`crate::rules::Canonicalize`].
+/// An input that is not a valid bound plan (such as a hand-built untyped test plan)
+/// cannot attribute a failure to a rule and is skipped.
 #[derive(Debug, Clone)]
 pub(crate) struct RuleChecks {
-    #[cfg(debug_assertions)]
     enabled: std::cell::Cell<bool>,
 }
 
 impl RuleChecks {
-    #[cfg(debug_assertions)]
+    #[cfg(feature = "test-utils")]
     pub(crate) fn for_input(plan: &LogicalPlan) -> Self {
+        Self::for_input_with_mode(plan, cfg!(debug_assertions))
+    }
+
+    pub(crate) fn for_input_with_mode(plan: &LogicalPlan, verify_each: bool) -> Self {
+        let active = verify_each && verify_plan(plan, Phase::Bound).is_ok();
         Self {
-            enabled: std::cell::Cell::new(verify_plan(plan, Phase::Bound).is_ok()),
+            enabled: std::cell::Cell::new(active),
         }
     }
 
-    #[cfg(debug_assertions)]
     pub(crate) fn disabled() -> Self {
         Self {
             enabled: std::cell::Cell::new(false),
         }
     }
 
-    #[cfg(not(debug_assertions))]
-    pub(crate) fn for_input(_: &LogicalPlan) -> Self {
-        Self {}
-    }
-
-    #[cfg(not(debug_assertions))]
-    pub(crate) fn disabled() -> Self {
-        Self {}
-    }
-
     /// Plans observed before a rule runs, kept to report a failure.
-    #[cfg(debug_assertions)]
     pub(crate) fn before(&self, plan: &LogicalPlan) -> Option<LogicalPlan> {
         self.enabled.get().then(|| plan.clone())
     }
 
-    #[cfg(not(debug_assertions))]
-    pub(crate) fn before(&self, _: &LogicalPlan) -> Option<LogicalPlan> {
-        None
-    }
-
-    #[cfg(debug_assertions)]
     pub(crate) fn after(
         &self,
         rule: &str,
@@ -180,41 +243,40 @@ impl RuleChecks {
         after: &LogicalPlan,
         changed: bool,
     ) -> Result<(), IrError> {
-        let Some(before) = before.filter(|_| changed) else {
-            return Ok(());
-        };
-        let Err(error) = verify_plan(after, Phase::Bound) else {
-            return Ok(());
-        };
-        let message = error.to_string();
-        let known = KNOWN_VIOLATIONS.get().copied().unwrap_or_default();
-        if known
-            .iter()
-            .any(|k| k.rule == rule && message.contains(k.error))
-        {
-            self.enabled.set(false);
+        if !self.enabled.get() {
             return Ok(());
         }
-        Err(IrError::invalid_plan(format!(
-            "Optimizer rule {rule} produced an invalid plan: {message}\n\
-             --- plan before {rule} ---\n{}\n--- plan after {rule} ---\n{}",
-            before.display_tree(),
-            after.display_tree()
-        )))
-    }
-
-    #[cfg(not(debug_assertions))]
-    pub(crate) fn after(
-        &self,
-        _: &str,
-        _: Option<LogicalPlan>,
-        _: &LogicalPlan,
-        _: bool,
-    ) -> Result<(), IrError> {
+        if let Some(before) = before.filter(|_| changed)
+            && let Err(error) = verify_plan(after, Phase::Bound)
+        {
+            let message = error.to_string();
+            let known = KNOWN_VIOLATIONS.get().copied().unwrap_or_default();
+            if known
+                .iter()
+                .any(|k| k.rule == rule && message.contains(k.error))
+            {
+                self.enabled.set(false);
+                return Ok(());
+            }
+            return Err(IrError::invalid_plan(format!(
+                "Optimizer rule {rule} produced an invalid plan: {message}\n\
+                 --- plan before {rule} ---\n{}\n--- plan after {rule} ---\n{}",
+                before.display_tree(),
+                after.display_tree()
+            )));
+        }
+        if rule == "Canonicalize"
+            && let Err(error) = verify_canonical(after)
+        {
+            return Err(IrError::invalid_plan(format!(
+                "Optimizer rule {rule} left a non-canonical plan: {error}\n\
+                 --- plan after {rule} ---\n{}",
+                after.display_tree()
+            )));
+        }
         Ok(())
     }
 
-    #[cfg(debug_assertions)]
     pub(crate) fn output(&self, plan: &LogicalPlan) -> Result<(), IrError> {
         if !self.enabled.get() {
             return Ok(());
@@ -227,10 +289,5 @@ impl RuleChecks {
                     plan.display_tree()
                 ))
             })
-    }
-
-    #[cfg(not(debug_assertions))]
-    pub(crate) fn output(&self, _: &LogicalPlan) -> Result<(), IrError> {
-        Ok(())
     }
 }

@@ -14,6 +14,7 @@
 
 pub(crate) mod aggregate_membership;
 pub(crate) mod bindings;
+pub mod canonicalize;
 pub mod constant_folding;
 pub(crate) mod disjunction;
 pub mod filter_merge;
@@ -29,6 +30,7 @@ pub mod predicate_pushdown;
 pub mod projection_pruning;
 pub mod redundant_elim;
 
+pub use canonicalize::Canonicalize;
 pub use constant_folding::ConstantFolding;
 pub use filter_merge::FilterMerge;
 pub use join_reorder::JoinReorder;
