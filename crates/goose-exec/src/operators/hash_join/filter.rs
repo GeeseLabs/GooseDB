@@ -250,138 +250,17 @@ pub(super) fn fill_exact_bitset_chunks(
     (!failed.load(Ordering::Relaxed)).then_some(bits)
 }
 
-pub(super) fn fill_compressed_bitset_chunks(
-    plan: CompressedBitsetPlan,
-    chunks: &[IntKeyChunk<'_>],
-    bounds: (i64, i64),
-    narrow: bool,
-    parallel: bool,
-) -> Option<ExactBitset> {
-    let (lo, hi) = bounds;
-    let span = hi.abs_diff(lo);
-    let logical_words = plan.logical_words();
-    if !parallel || chunks.len() <= 1 {
-        let mut present = vec![0u64; plan.blocks()];
-        for chunk in chunks {
-            let ok = visit_int_chunk(chunk, narrow, |v| {
-                let off = (v as u64).wrapping_sub(lo as u64);
-                if off > span {
-                    return false;
-                }
-                let Ok(word) = usize::try_from(off >> 6) else {
-                    return false;
-                };
-                if word >= logical_words {
-                    return false;
-                }
-                present[word / 64] |= 1u64 << (word % 64);
-                true
-            });
-            if ok != Some(true) {
-                return None;
-            }
-        }
-        let dir = plan.seal_present(present)?;
-        let mut words = vec![0u64; dir.nonempty_words()];
-        for chunk in chunks {
-            let ok = visit_int_chunk(chunk, narrow, |v| {
-                let off = (v as u64).wrapping_sub(lo as u64);
-                if off > span {
-                    return false;
-                }
-                let Some(rank) = dir.word_rank(off) else {
-                    return false;
-                };
-                words[rank] |= 1u64 << (off & 63);
-                true
-            });
-            if ok != Some(true) {
-                return None;
-            }
-        }
-        return dir.finish(words);
-    }
-
-    let workers = MorselThreadPool::global().num_workers().min(chunks.len());
-    let mut present = lookup::fill_chunks::<u64>(plan.blocks(), workers, |_, _| {});
-    {
-        let atomics = AtomicU64::from_mut_slice(&mut present);
-        let failed = AtomicBool::new(false);
-        MorselThreadPool::global().scope(chunks.len(), &|ci| {
-            if failed.load(Ordering::Relaxed) {
-                return;
-            }
-            let ok = visit_int_chunk(&chunks[ci], narrow, |v| {
-                let off = (v as u64).wrapping_sub(lo as u64);
-                if off > span {
-                    return false;
-                }
-                let Ok(word) = usize::try_from(off >> 6) else {
-                    return false;
-                };
-                if word >= logical_words {
-                    return false;
-                }
-                let slot = &atomics[word / 64];
-                let bit = 1u64 << (word % 64);
-                if (slot.load(Ordering::Relaxed) & bit) == 0 {
-                    slot.fetch_or(bit, Ordering::Relaxed);
-                }
-                true
-            });
-            if ok != Some(true) {
-                failed.store(true, Ordering::Relaxed);
-            }
-        });
-        if failed.load(Ordering::Relaxed) {
-            return None;
-        }
-    }
-
-    let dir = plan.seal_present(present)?;
-    let mut words = lookup::fill_chunks::<u64>(dir.nonempty_words(), workers, |_, _| {});
-    {
-        let atomics = AtomicU64::from_mut_slice(&mut words);
-        let failed = AtomicBool::new(false);
-        MorselThreadPool::global().scope(chunks.len(), &|ci| {
-            if failed.load(Ordering::Relaxed) {
-                return;
-            }
-            let ok = visit_int_chunk(&chunks[ci], narrow, |v| {
-                let off = (v as u64).wrapping_sub(lo as u64);
-                if off > span {
-                    return false;
-                }
-                let Some(rank) = dir.word_rank(off) else {
-                    return false;
-                };
-                let slot = &atomics[rank];
-                let bit = 1u64 << (off & 63);
-                if (slot.load(Ordering::Relaxed) & bit) == 0 {
-                    slot.fetch_or(bit, Ordering::Relaxed);
-                }
-                true
-            });
-            if ok != Some(true) {
-                failed.store(true, Ordering::Relaxed);
-            }
-        });
-        if failed.load(Ordering::Relaxed) {
-            return None;
-        }
-    }
-    dir.finish(words)
-}
-
-fn fill_bloom_words(
+#[inline]
+fn fill_word_masks(
     chunks: &[IntKeyChunk<'_>],
     narrow: bool,
     parallel: bool,
-    num_blocks: usize,
+    len: usize,
+    preinit_parallel: bool,
     map_key: impl Fn(i64) -> Option<(usize, u64)> + Sync,
 ) -> Option<Vec<u64>> {
     if !parallel || chunks.len() <= 1 {
-        let mut words = vec![0u64; num_blocks];
+        let mut words = vec![0u64; len];
         for chunk in chunks {
             let ok = visit_int_chunk(chunk, narrow, |v| {
                 let Some((idx, mask)) = map_key(v) else {
@@ -396,7 +275,12 @@ fn fill_bloom_words(
         }
         return Some(words);
     }
-    let mut words = vec![0u64; num_blocks];
+    let mut words = if preinit_parallel {
+        let workers = MorselThreadPool::global().num_workers().min(chunks.len());
+        lookup::fill_chunks::<u64>(len, workers, |_, _| {})
+    } else {
+        vec![0u64; len]
+    };
     let atomics = AtomicU64::from_mut_slice(&mut words);
     let failed = AtomicBool::new(false);
     MorselThreadPool::global().scope(chunks.len(), &|ci| {
@@ -420,6 +304,38 @@ fn fill_bloom_words(
     (!failed.load(Ordering::Relaxed)).then_some(words)
 }
 
+pub(super) fn fill_compressed_bitset_chunks(
+    plan: CompressedBitsetPlan,
+    chunks: &[IntKeyChunk<'_>],
+    bounds: (i64, i64),
+    narrow: bool,
+    parallel: bool,
+) -> Option<ExactBitset> {
+    let (lo, hi) = bounds;
+    let span = hi.abs_diff(lo);
+    let logical_words = plan.logical_words();
+    let present = fill_word_masks(chunks, narrow, parallel, plan.blocks(), true, |v| {
+        let off = (v as u64).wrapping_sub(lo as u64);
+        if off > span {
+            return None;
+        }
+        let word = usize::try_from(off >> 6)
+            .ok()
+            .filter(|&w| w < logical_words)?;
+        Some((word / 64, 1u64 << (word % 64)))
+    })?;
+    let dir = plan.seal_present(present)?;
+    let words = fill_word_masks(chunks, narrow, parallel, dir.nonempty_words(), true, |v| {
+        let off = (v as u64).wrapping_sub(lo as u64);
+        if off > span {
+            return None;
+        }
+        let rank = dir.word_rank(off)?;
+        Some((rank, 1u64 << (off & 63)))
+    })?;
+    dir.finish(words)
+}
+
 pub(super) fn fill_int_bloom_chunks(
     chunks: &[IntKeyChunk<'_>],
     bounds: (i64, i64),
@@ -430,7 +346,7 @@ pub(super) fn fill_int_bloom_chunks(
     let (lo, hi) = bounds;
     let num_blocks = BloomFilter::block_count_for(expected_keys);
     if let Some(rb) = RangeBlock::try_new(lo, hi, num_blocks) {
-        let words = fill_bloom_words(chunks, narrow, parallel, num_blocks, |v| {
+        let words = fill_word_masks(chunks, narrow, parallel, num_blocks, false, |v| {
             let idx = rb.block_index(v)?;
             let mask = probe_mask_for_hash(goose_ir::hash::hash_u64(v as u64));
             Some((idx, mask))
@@ -440,7 +356,7 @@ pub(super) fn fill_int_bloom_chunks(
         }
     }
     let mask_idx = num_blocks - 1;
-    let words = fill_bloom_words(chunks, narrow, parallel, num_blocks, |v| {
+    let words = fill_word_masks(chunks, narrow, parallel, num_blocks, false, |v| {
         let h = goose_ir::hash::hash_u64(v as u64);
         Some(((h as usize) & mask_idx, probe_mask_for_hash(h)))
     })?;
@@ -521,35 +437,27 @@ impl DistinctSketch {
 
 fn sketch_int_domain(key: &FlatVector, narrow: bool, drivers: usize) -> Option<(i64, i64, usize)> {
     let len = key.len();
-    let workers = MorselThreadPool::effective_workers(len, 8, drivers);
-    if workers <= 1 {
+    let scan = |range: Range<usize>| {
         let mut sketch = DistinctSketch::new();
         let (mut lo, mut hi) = (i64::MAX, i64::MIN);
-        let full = IntKeyChunk::new(IntKeySource::Flat(key), None, 0..len);
-        visit_int_chunk(&full, narrow, |v| {
+        let slice = IntKeyChunk::new(IntKeySource::Flat(key), None, range);
+        visit_int_chunk(&slice, narrow, |v| {
             lo = lo.min(v);
             hi = hi.max(v);
             sketch.add(goose_ir::hash::hash_u64(v as u64));
             true
         })?;
+        Some((lo, hi, sketch))
+    };
+    let workers = MorselThreadPool::effective_workers(len, 8, drivers);
+    if workers <= 1 {
+        let (lo, hi, sketch) = scan(0..len)?;
         return Some((lo, hi, sketch.count()));
     }
     let chunk = len.div_ceil(workers);
     let parts = MorselThreadPool::global().map(workers, workers, |w| {
-        let start = w * chunk;
-        let end = (start + chunk).min(len);
-        let mut sketch = DistinctSketch::new();
-        let (mut lo, mut hi) = (i64::MAX, i64::MIN);
-        if start < end {
-            let slice = IntKeyChunk::new(IntKeySource::Flat(key), None, start..end);
-            visit_int_chunk(&slice, narrow, |v| {
-                lo = lo.min(v);
-                hi = hi.max(v);
-                sketch.add(goose_ir::hash::hash_u64(v as u64));
-                true
-            })?;
-        }
-        Some((lo, hi, sketch))
+        let start = (w * chunk).min(len);
+        scan(start..(start + chunk).min(len))
     });
     let mut sketch = DistinctSketch::new();
     let (mut lo, mut hi) = (i64::MAX, i64::MIN);
@@ -569,29 +477,12 @@ fn sketch_utf8_domain<'a>(
     drivers: usize,
 ) -> (Option<&'a str>, Option<&'a str>, usize) {
     let len = views.len();
-    let workers = MorselThreadPool::effective_workers(len, 16, drivers);
-    if workers <= 1 {
+    let scan = |range: Range<usize>| {
         let mut sketch = DistinctSketch::new();
         let mut min = None::<&str>;
         let mut max = None::<&str>;
-        for (i, view) in views.iter().enumerate() {
-            if nulls.is_none_or(|b| b.is_set(i)) {
-                let v = view.as_str(buffers);
-                sketch.add(goose_ir::hash::hash_bytes(v.as_bytes()));
-                min = Some(min.map_or(v, |m| m.min(v)));
-                max = Some(max.map_or(v, |m| m.max(v)));
-            }
-        }
-        return (min, max, sketch.count());
-    }
-    let chunk = len.div_ceil(workers);
-    let parts = MorselThreadPool::global().map(workers, workers, |w| {
-        let start = w * chunk;
-        let end = (start + chunk).min(len);
-        let mut sketch = DistinctSketch::new();
-        let mut min = None::<&str>;
-        let mut max = None::<&str>;
-        for (offset, view) in views[start..end].iter().enumerate() {
+        let start = range.start;
+        for (offset, view) in views[range].iter().enumerate() {
             if nulls.is_none_or(|b| b.is_set(start + offset)) {
                 let v = view.as_str(buffers);
                 sketch.add(goose_ir::hash::hash_bytes(v.as_bytes()));
@@ -600,6 +491,16 @@ fn sketch_utf8_domain<'a>(
             }
         }
         (min, max, sketch)
+    };
+    let workers = MorselThreadPool::effective_workers(len, 16, drivers);
+    if workers <= 1 {
+        let (min, max, sketch) = scan(0..len);
+        return (min, max, sketch.count());
+    }
+    let chunk = len.div_ceil(workers);
+    let parts = MorselThreadPool::global().map(workers, workers, |w| {
+        let start = (w * chunk).min(len);
+        scan(start..(start + chunk).min(len))
     });
     let mut sketch = DistinctSketch::new();
     let mut min = None::<&str>;
@@ -614,6 +515,23 @@ fn sketch_utf8_domain<'a>(
         sketch.merge(&p_sketch);
     }
     (min, max, sketch.count())
+}
+
+fn split_flat_chunks(key: &FlatVector, drivers: usize) -> (Vec<IntKeyChunk<'_>>, bool) {
+    let len = key.len();
+    let workers = MorselThreadPool::effective_workers(len, 8, drivers);
+    let chunk = len.div_ceil(workers);
+    let chunks = (0..workers)
+        .map(|w| {
+            let start = (w * chunk).min(len);
+            IntKeyChunk::new(
+                IntKeySource::Flat(key),
+                None,
+                start..(start + chunk).min(len),
+            )
+        })
+        .collect();
+    (chunks, workers > 1)
 }
 
 impl HashJoinTable {
@@ -745,23 +663,13 @@ impl HashJoinTable {
         if goose_vector::exact_bitset_allowed_with_budget(span, distinct, max_exact_bytes) {
             let words = (usize::try_from(span).ok()? + 1).div_ceil(64);
             if claim(words * 8) {
-                let workers = MorselThreadPool::effective_workers(key.len(), 8, self.drivers);
-                let chunk = key.len().div_ceil(workers);
-                let chunks: Vec<_> = (0..workers)
-                    .map(|w| {
-                        IntKeyChunk::new(
-                            IntKeySource::Flat(key),
-                            None,
-                            w * chunk..((w + 1) * chunk).min(key.len()),
-                        )
-                    })
-                    .collect();
+                let (chunks, parallel) = split_flat_chunks(key, self.drivers);
                 let bits = fill_exact_bitset_chunks(
                     &chunks,
                     (lo, hi),
                     narrow,
                     false,
-                    workers > 1,
+                    parallel,
                     Some((remaining.saturating_sub(words * 8), self.rf_pool.as_ref())),
                 )?;
                 return RuntimeFilter::from_int_domain(
@@ -783,19 +691,9 @@ impl HashJoinTable {
             .filter(|plan| sel < super::RF_MAX_SELECTIVITY && claim(plan.max_bytes()))
         {
             let reserved = plan.max_bytes();
-            let workers = MorselThreadPool::effective_workers(key.len(), 8, self.drivers);
-            let chunk = key.len().div_ceil(workers);
-            let chunks: Vec<_> = (0..workers)
-                .map(|w| {
-                    IntKeyChunk::new(
-                        IntKeySource::Flat(key),
-                        None,
-                        w * chunk..((w + 1) * chunk).min(key.len()),
-                    )
-                })
-                .collect();
+            let (chunks, parallel) = split_flat_chunks(key, self.drivers);
             let Some(bits) =
-                fill_compressed_bitset_chunks(plan, &chunks, (lo, hi), narrow, workers > 1)
+                fill_compressed_bitset_chunks(plan, &chunks, (lo, hi), narrow, parallel)
             else {
                 reservation.shrink(reserved);
                 return Some(range);
@@ -842,19 +740,8 @@ impl HashJoinTable {
                     sparse_bytes,
                 )
             } else {
-                let workers = MorselThreadPool::effective_workers(key.len(), 8, self.drivers);
-                let chunk = key.len().div_ceil(workers);
-                let chunks: Vec<_> = (0..workers)
-                    .map(|w| {
-                        IntKeyChunk::new(
-                            IntKeySource::Flat(key),
-                            None,
-                            w * chunk..((w + 1) * chunk).min(key.len()),
-                        )
-                    })
-                    .collect();
-                match fill_int_bloom_chunks(&chunks, (lo, hi), narrow, bloom_capacity, workers > 1)
-                {
+                let (chunks, parallel) = split_flat_chunks(key, self.drivers);
+                match fill_int_bloom_chunks(&chunks, (lo, hi), narrow, bloom_capacity, parallel) {
                     Some(bloom) => range.with_bloom(bloom),
                     None => (sel < super::RF_MAX_SELECTIVITY).then_some(range),
                 }

@@ -77,6 +77,24 @@ pub(super) fn build_label_vector(
     }))
 }
 
+fn narrow_codes<T: Copy + Default + Send + Sync + 'static>(
+    codes: MutableBuffer<u32>,
+    code_bytes: usize,
+    reservation: &mut MemoryReservation,
+    cast: impl Fn(u32) -> T,
+) -> Option<goose_vector::AlignedBuffer<T>> {
+    let row_count = codes.len();
+    let narrow_bytes = row_count.checked_mul(size_of::<T>())?;
+    reservation.try_grow(narrow_bytes).ok()?;
+    let mut narrow = MutableBuffer::<T>::with_capacity(row_count);
+    for &c in codes.as_slice() {
+        narrow.push(cast(c));
+    }
+    drop(codes);
+    reservation.shrink(code_bytes);
+    Some(narrow.freeze())
+}
+
 pub(super) fn finalize_encoded_column(
     representatives: Vec<&str>,
     codes: MutableBuffer<u32>,
@@ -87,39 +105,18 @@ pub(super) fn finalize_encoded_column(
     mut reservation: MemoryReservation,
 ) -> Option<EncodedColumn> {
     let n = representatives.len();
-    let row_count = codes.len();
     let labels = build_label_vector(representatives, bytes, &mut reservation)?;
     reservation.shrink(scratch);
     let (codes, code_type) = if n <= u8::MAX as usize + 1 {
-        let narrow_bytes = row_count;
-        reservation.try_grow(narrow_bytes).ok()?;
-        let mut narrow = MutableBuffer::<u8>::with_capacity(row_count);
-        for &c in codes.as_slice() {
-            narrow.push(c as u8);
-        }
-        drop(codes);
-        reservation.shrink(code_bytes);
+        let values = narrow_codes(codes, code_bytes, &mut reservation, |c| c as u8)?;
         (
-            Vector::Flat(FlatVector::UInt8 {
-                values: narrow.freeze(),
-                nulls,
-            }),
+            Vector::Flat(FlatVector::UInt8 { values, nulls }),
             DataType::UInt8,
         )
     } else if n <= u16::MAX as usize + 1 {
-        let narrow_bytes = row_count.checked_mul(size_of::<u16>())?;
-        reservation.try_grow(narrow_bytes).ok()?;
-        let mut narrow = MutableBuffer::<u16>::with_capacity(row_count);
-        for &c in codes.as_slice() {
-            narrow.push(c as u16);
-        }
-        drop(codes);
-        reservation.shrink(code_bytes);
+        let values = narrow_codes(codes, code_bytes, &mut reservation, |c| c as u16)?;
         (
-            Vector::Flat(FlatVector::UInt16 {
-                values: narrow.freeze(),
-                nulls,
-            }),
+            Vector::Flat(FlatVector::UInt16 { values, nulls }),
             DataType::UInt16,
         )
     } else {
@@ -385,84 +382,84 @@ pub(super) fn encode_flat_utf8_parallel(
     let labels = build_label_vector(representatives, bytes, &mut reservation)?;
     reservation.shrink(scratch);
 
-    let active_chunks = ready_chunks.len();
-    let (codes, code_type) = if n <= u8::MAX as usize + 1 {
-        let narrow_bytes = row_count;
-        reservation.try_grow(narrow_bytes).ok()?;
-        let mapped: Vec<Vec<u8>> =
+    fn remap_parallel_codes<T: Copy + Default + Send + Sync + 'static>(
+        ready_chunks: Vec<ChunkDict<'_>>,
+        remaps: &[Vec<u32>],
+        row_count: usize,
+        code_bytes: usize,
+        reservation: &mut MemoryReservation,
+        cast: impl Fn(u32) -> T + Sync,
+    ) -> Option<goose_vector::AlignedBuffer<T>> {
+        let active_chunks = ready_chunks.len();
+        let out_bytes = row_count.checked_mul(size_of::<T>())?;
+        reservation.try_grow(out_bytes).ok()?;
+        let mapped: Vec<Vec<T>> =
             crate::pool::MorselThreadPool::global().map(active_chunks, active_chunks, |c| {
                 let src = &ready_chunks[c].codes;
                 let remap = &remaps[c];
                 let mut out = Vec::with_capacity(src.len());
                 for &lid in src {
-                    out.push(remap.get(lid as usize).copied().unwrap_or(0) as u8);
+                    out.push(cast(remap.get(lid as usize).copied().unwrap_or(0)));
                 }
                 out
             });
         drop(ready_chunks);
-        reservation.shrink(code_bytes);
-        reservation.try_grow(narrow_bytes).ok()?;
-        let mut narrow = MutableBuffer::<u8>::with_capacity(row_count);
-        for part in mapped {
-            narrow.extend_from_slice(&part);
+        if out_bytes != code_bytes {
+            reservation.shrink(code_bytes);
+            reservation.try_grow(out_bytes).ok()?;
         }
-        reservation.shrink(narrow_bytes);
+        let mut buf = MutableBuffer::<T>::with_capacity(row_count);
+        for part in mapped {
+            buf.extend_from_slice(&part);
+        }
+        reservation.shrink(out_bytes);
+        Some(buf.freeze())
+    }
+
+    let (codes, code_type) = if n <= u8::MAX as usize + 1 {
+        let values = remap_parallel_codes(
+            ready_chunks,
+            &remaps,
+            row_count,
+            code_bytes,
+            &mut reservation,
+            |id| id as u8,
+        )?;
         (
             Vector::Flat(FlatVector::UInt8 {
-                values: narrow.freeze(),
+                values,
                 nulls: nulls.clone(),
             }),
             DataType::UInt8,
         )
     } else if n <= u16::MAX as usize + 1 {
-        let narrow_bytes = row_count.checked_mul(size_of::<u16>())?;
-        reservation.try_grow(narrow_bytes).ok()?;
-        let mapped: Vec<Vec<u16>> =
-            crate::pool::MorselThreadPool::global().map(active_chunks, active_chunks, |c| {
-                let src = &ready_chunks[c].codes;
-                let remap = &remaps[c];
-                let mut out = Vec::with_capacity(src.len());
-                for &lid in src {
-                    out.push(remap.get(lid as usize).copied().unwrap_or(0) as u16);
-                }
-                out
-            });
-        drop(ready_chunks);
-        reservation.shrink(code_bytes);
-        reservation.try_grow(narrow_bytes).ok()?;
-        let mut narrow = MutableBuffer::<u16>::with_capacity(row_count);
-        for part in mapped {
-            narrow.extend_from_slice(&part);
-        }
-        reservation.shrink(narrow_bytes);
+        let values = remap_parallel_codes(
+            ready_chunks,
+            &remaps,
+            row_count,
+            code_bytes,
+            &mut reservation,
+            |id| id as u16,
+        )?;
         (
             Vector::Flat(FlatVector::UInt16 {
-                values: narrow.freeze(),
+                values,
                 nulls: nulls.clone(),
             }),
             DataType::UInt16,
         )
     } else {
-        reservation.try_grow(code_bytes).ok()?;
-        let mapped: Vec<Vec<u32>> =
-            crate::pool::MorselThreadPool::global().map(active_chunks, active_chunks, |c| {
-                let src = &ready_chunks[c].codes;
-                let remap = &remaps[c];
-                let mut out = Vec::with_capacity(src.len());
-                for &lid in src {
-                    out.push(remap.get(lid as usize).copied().unwrap_or(0));
-                }
-                out
-            });
-        drop(ready_chunks);
-        let mut wide = MutableBuffer::<u32>::with_capacity(row_count);
-        for part in mapped {
-            wide.extend_from_slice(&part);
-        }
-        reservation.shrink(code_bytes);
+        let values = remap_parallel_codes(
+            ready_chunks,
+            &remaps,
+            row_count,
+            code_bytes,
+            &mut reservation,
+            |id| id,
+        )?;
         (
             Vector::Flat(FlatVector::UInt32 {
-                values: wide.freeze(),
+                values,
                 nulls: nulls.clone(),
             }),
             DataType::UInt32,
@@ -673,33 +670,11 @@ pub(super) fn encode_with_drivers(
             let has_wide_inline = value.len() > PACKED_INLINE_STR_MAX as usize;
             effective_max_labels(has_out_of_line, has_wide_inline, max_labels, allow_inline)?;
             let payload_bytes = if has_out_of_line { value.len() } else { 0 };
-            u32::try_from(payload_bytes).ok()?;
             let mut reservation = MemoryReservation::new(pool, "HashAggBuildDictionary");
-            reservation
-                .try_grow(
-                    cv.len
-                        .checked_add(payload_bytes)?
-                        .checked_add(20)?
-                        .checked_add(512)?,
-                )
-                .ok()?;
-            let mut label_views = MutableBuffer::<StringView>::with_capacity(1);
-            let mut payload = Vec::with_capacity(payload_bytes);
-            let view = if has_out_of_line {
-                let view = StringView::try_new_out_of_line(value, 0, 0).ok()?;
-                payload.extend_from_slice(value);
-                view
-            } else {
-                StringView::new_inline(value)
-            };
-            label_views.push(view);
+            reservation.try_grow(cv.len).ok()?;
+            let labels = build_label_vector(vec![label.as_str()], payload_bytes, &mut reservation)?;
             let codes = Vector::Flat(FlatVector::UInt8 {
                 values: MutableBuffer::<u8>::zeroed(cv.len).freeze(),
-                nulls: None,
-            });
-            let labels = Vector::Flat(FlatVector::Utf8 {
-                views: label_views.freeze(),
-                buffers: Arc::new(vec![StringBuffer::from(payload)]),
                 nulls: None,
             });
             finish_encoded_column(codes, DataType::UInt8, labels, reservation)
