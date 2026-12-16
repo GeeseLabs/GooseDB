@@ -381,6 +381,14 @@ inspect the diff and the adjacent `.snap.new` file. To accept an intentional pla
 change, run the affected test with `INSTA_UPDATE=always`, review the resulting
 `.snap` diff, and commit it with the optimizer change.
 
+Debug builds verify the plan after every optimizer rule that changes it and fail the
+query with an internal error that names the rule and shows the plan before and after it.
+`cargo test -p goose-dataframe --test behavior plan_verification` checks every TPC-H and
+TPC-DS query this way. Fix a rule that breaks a plan rather than relaxing the verifier.
+A defect that must wait for a later change goes into
+`crates/goose-test-utils/tests/common/known_violations.rs` with a reproducing query in
+`known_rule_violations_still_reproduce`; remove both with the fix.
+
 The real-statistics suite plans the TPC-H and TPC-DS queries from the SF1 statistics in
 `tests/optimizer/real_stats/` for one, four and sixteen workers. Each case in
 `crates/goose-dataframe/tests/snapshots/` shows the SQL above its physical plans. Run
