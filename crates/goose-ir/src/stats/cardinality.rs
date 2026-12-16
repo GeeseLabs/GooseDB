@@ -525,12 +525,11 @@ pub fn grouped_rows(keys: &[Expr], rows: f64, ndv: impl FnMut(&Expr) -> Option<u
     super::estimate_group_count(rows, &keys.iter().map(ndv).collect::<Vec<_>>())
 }
 
-/// Exact cardinality of literal inputs and the one-row sink summary.
+/// Exact cardinality of literal inputs.
 pub fn literal_rows(plan: &LogicalPlan) -> CardinalityEstimate {
     let rows = match plan {
         LogicalPlan::Values { rows, .. } => rows.len() as f64,
-        LogicalPlan::Sink { .. } => 1.0,
-        _ => unreachable!("literal cardinality requires values or a sink"),
+        _ => unreachable!("literal cardinality requires values"),
     };
     CardinalityEstimate {
         est_rows: rows,
@@ -748,7 +747,7 @@ fn estimate_node<'a>(
             );
         }
         LogicalPlan::TableScan(spec) => return estimate_scan(spec, &spec.filters, stats),
-        LogicalPlan::Values { .. } | LogicalPlan::Sink { .. } => {
+        LogicalPlan::Values { .. } => {
             let rows = Estimate::Exact {
                 value: literal_rows(plan).est_rows,
                 source: Provenance::Logical,

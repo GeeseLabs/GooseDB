@@ -300,7 +300,7 @@ fn bind_plan_in_place(plan: &mut LogicalPlan, outer: &mut Vec<Schema>) {
             let in_schema = input.schema();
             bind_sorts(exprs, &in_schema, outer);
         }
-        LogicalPlan::Limit { input, .. } | LogicalPlan::Sink { input, .. } => {
+        LogicalPlan::Limit { input, .. } => {
             bind_plan_in_place(input, outer);
         }
         LogicalPlan::Window {

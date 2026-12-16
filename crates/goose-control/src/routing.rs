@@ -162,12 +162,13 @@ impl ControlPlane {
     pub(super) fn choose_routing(
         &self,
         plan: &LogicalPlan,
+        sink: Option<&goose_ir::SinkSpec>,
         bytes: u64,
         state: &catalog::CatalogState,
         session: &SessionContext,
         roster: Option<&[WorkerEntry]>,
     ) -> (RoutingMode, Vec<String>) {
-        if state.can_distribute_with_session(plan, session) {
+        if state.can_distribute_with_session(plan, sink, session) {
             let workers = roster.map_or_else(
                 || self.cluster.healthy_workers(),
                 |entries| {
@@ -201,9 +202,14 @@ impl ControlPlane {
         (RoutingMode::LocalScaleUp, Vec::new())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Carries the lifted sink alongside the logical plan for distribution routing"
+    )]
     pub(super) fn worker_demand(
         &self,
         plan: &LogicalPlan,
+        sink: Option<&goose_ir::SinkSpec>,
         bytes: u64,
         cfg: &PoolConfig,
         state: &catalog::CatalogState,
@@ -219,7 +225,7 @@ impl ControlPlane {
             !cfg.prewarm_enabled && workers.is_empty() && cfg.runs_locally_when_cold(bytes);
         let need = cfg.needed(
             !cold_local
-                && state.can_distribute_with_session(plan, session)
+                && state.can_distribute_with_session(plan, sink, session)
                 && (goose_vector::ScanByteBudget::current()
                     .remaining()
                     .is_none()
@@ -269,7 +275,15 @@ impl ControlPlane {
             return Ok(0);
         };
         Ok(control
-            .worker_demand(&p.optimized.plan, p.bytes, cfg, &state, session, None)
+            .worker_demand(
+                &p.optimized.plan,
+                p.sink.as_deref(),
+                p.bytes,
+                cfg,
+                &state,
+                session,
+                None,
+            )
             .cold)
     }
 
@@ -289,13 +303,14 @@ impl ControlPlane {
     pub(super) fn preview_route(
         &self,
         plan: &LogicalPlan,
+        sink: Option<&goose_ir::SinkSpec>,
         bytes: u64,
         state: &catalog::CatalogState,
         session: &SessionContext,
         trace: Option<&std::cell::RefCell<goose_optimizer::JoinTrace>>,
     ) -> (RoutingMode, ExecutionMode) {
         if let Some(pool) = self.cluster.pool.get() {
-            let demand = self.worker_demand(plan, bytes, &pool.cfg, state, session, trace);
+            let demand = self.worker_demand(plan, sink, bytes, &pool.cfg, state, session, trace);
             let n = pool.preview_width(&self.cluster, &demand);
             if n > 0 {
                 // Physical planning only needs the partition count. EXPLAIN never provisions
@@ -307,7 +322,7 @@ impl ControlPlane {
             }
             return (RoutingMode::LocalScaleUp, ExecutionMode::Local);
         }
-        let (mode, worker_addrs) = self.choose_routing(plan, bytes, state, session, None);
+        let (mode, worker_addrs) = self.choose_routing(plan, sink, bytes, state, session, None);
         match mode {
             RoutingMode::DistributedCluster => {
                 (mode, ExecutionMode::DistributedTcp { worker_addrs })
@@ -329,6 +344,7 @@ impl ControlPlane {
                 logical_tree,
                 explain,
                 optimized: opt_res,
+                sink,
                 bytes: est_bytes,
                 ..
             }) = control.prepare_sql(sql, &state, PlanCapture::Trace)?
@@ -338,8 +354,14 @@ impl ControlPlane {
                 ));
             };
 
-            let (routing, mode) =
-                control.preview_route(&opt_res.plan, est_bytes, &state, session, None);
+            let (routing, mode) = control.preview_route(
+                &opt_res.plan,
+                sink.as_deref(),
+                est_bytes,
+                &state,
+                session,
+                None,
+            );
             let effective_cat = control.catalog_for_plan(session, &opt_res.plan, true)?;
             let exec_cfg = session.config().clone().with_execution_mode(mode);
             let workers = exec_cfg.planning_workers(1);
@@ -359,7 +381,7 @@ impl ControlPlane {
                 |node: ExplainNode| node.render_redacted(format, goose_io::redact_uri_in_text);
             let (phys, choices) =
                 PhysicalPlanner::new_with_stats(&exec_cfg, &effective_cat, Some(session))
-                    .plan_with_choices(&routed, 1, true)
+                    .plan_optional_sink_with_choices(&routed, sink.as_deref(), 1, true)
                     .map_err(ControlError::from_exec)?;
             let pruning = phys
                 .scan_pruning(&effective_cat)
@@ -373,9 +395,13 @@ impl ControlPlane {
                     (!choices.is_empty()).then(|| choices.join("\n")),
                 )),
             };
+            let routed_tree = match sink.as_ref() {
+                Some(spec) => spec.explain_node(routed.explain_tree()),
+                None => routed.explain_tree(),
+            };
             (
                 render(*logical_tree.expect("EXPLAIN captures the bound plan")),
-                render(routed.explain_tree()),
+                render(routed_tree),
                 rbo_trace,
                 est_bytes,
                 routing,

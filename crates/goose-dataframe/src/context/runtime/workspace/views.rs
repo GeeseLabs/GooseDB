@@ -133,17 +133,15 @@ impl SessionContext {
         let statement = binder
             .bind_view(sql, self)
             .map_err(|error| view_error(name, error))?;
-        let SqlStatement::Query(plan) = statement else {
-            exn::bail!(DataFrameError::invalid_sql(
-                "Workspace views require a single read-only query"
-            ));
-        };
-        if matches!(plan, LogicalPlan::Sink { .. }) {
-            exn::bail!(DataFrameError::invalid_sql(
+        match statement {
+            SqlStatement::Query(plan) => Ok(plan),
+            SqlStatement::Sink { .. } => exn::bail!(DataFrameError::invalid_sql(
                 "Workspace views cannot write data"
-            ));
+            )),
+            _ => exn::bail!(DataFrameError::invalid_sql(
+                "Workspace views require a single read-only query"
+            )),
         }
-        Ok(plan)
     }
 
     fn dependency_schema(&self, view: &str, source: &str) -> exn::Result<Schema, DataFrameError> {
@@ -292,10 +290,7 @@ impl SessionContext {
         let Some(workspace) = self.runtime.bound.as_ref().filter(|w| !w.views.is_empty()) else {
             return Ok(());
         };
-        let body = match plan {
-            LogicalPlan::Sink { input, .. } => input.as_mut(),
-            other => other,
-        };
+        let body = plan;
         let mut pending = body.referenced_tables();
         let mut needed = BTreeMap::new();
         while let Some(name) = pending.pop() {

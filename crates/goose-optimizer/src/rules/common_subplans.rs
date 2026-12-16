@@ -387,20 +387,10 @@ impl<'a> Candidates<'a> {
 }
 
 fn optimize_common_subplans(
-    mut plan: LogicalPlan,
+    plan: LogicalPlan,
     stats: Option<&dyn StatisticsProvider>,
     allow_inner_joins: bool,
 ) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
-    // Keep `LogicalPlan::Sink` at the root so post-commit catalog registration and distributed
-    // sink staging always see `Sink` as the root operator.
-    if let LogicalPlan::Sink { input, spec } = &mut plan {
-        let (opt_input, changed) =
-            optimize_common_subplans(input.take(), stats, allow_inner_joins)?;
-        **input = opt_input;
-        let _ = spec;
-        return Ok((plan, changed));
-    }
-
     fn apply(
         p: LogicalPlan,
         pos: &mut usize,

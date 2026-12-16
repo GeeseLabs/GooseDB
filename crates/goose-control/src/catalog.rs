@@ -586,25 +586,29 @@ impl CatalogState {
             .collect()
     }
 
-    pub(crate) fn can_distribute(&self, plan: &LogicalPlan) -> bool {
-        self.can_distribute_with_session(plan, &self.session)
+    pub(crate) fn can_distribute(
+        &self,
+        plan: &LogicalPlan,
+        sink: Option<&goose_ir::SinkSpec>,
+    ) -> bool {
+        self.can_distribute_with_session(plan, sink, &self.session)
     }
 
     pub(crate) fn can_distribute_with_session(
         &self,
         plan: &LogicalPlan,
+        sink: Option<&goose_ir::SinkSpec>,
         session: &SessionContext,
     ) -> bool {
+        if sink.is_some_and(|spec| {
+            spec.format != SinkFormat::Memory && is_relative_local_sink(&spec.target_path)
+        }) {
+            return false;
+        }
         fn is_distributable(
             plan: &LogicalPlan,
             effective: &std::collections::HashMap<String, Arc<dyn TableSource>>,
         ) -> bool {
-            if let LogicalPlan::Sink { spec, .. } = plan
-                && spec.format != SinkFormat::Memory
-                && is_relative_local_sink(&spec.target_path)
-            {
-                return false;
-            }
             if let LogicalPlan::TableScan(spec) = plan {
                 return effective
                     .get(&spec.table_name)

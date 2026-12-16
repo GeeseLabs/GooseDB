@@ -1605,7 +1605,7 @@ fn reserve_set_copies(plan: &LogicalPlan, remaining: &mut usize) -> Result<(), (
             *remaining = remaining.checked_sub(inputs.len()).ok_or(())?;
         }
         LogicalPlan::WithCtes { body, .. } => return reserve_set_copies(body, remaining),
-        LogicalPlan::Limit { .. } | LogicalPlan::Sink { .. } => {
+        LogicalPlan::Limit { .. } => {
             return Ok(());
         }
         _ => {}

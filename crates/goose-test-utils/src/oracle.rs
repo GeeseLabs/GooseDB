@@ -203,10 +203,6 @@ pub fn eval_oracle(
             eval_oracle(body, ctx)
         }
         LogicalPlan::CteRef { id, .. } => oracle_cte_lookup(*id),
-        LogicalPlan::Sink { .. } => Err(TestUtilError::invalid_sql(
-            "Oracle does not execute side-effecting Sink plans",
-        )
-        .into()),
         LogicalPlan::Filter { input, predicate } => {
             let in_schema = input.schema();
             let rows = eval_oracle(input, ctx)?;

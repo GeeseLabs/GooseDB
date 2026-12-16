@@ -915,7 +915,7 @@ impl<'a> PlanSizer<'a> {
                 .then_some(r);
                 join_size(merged.est_rows, merged.base_rows, schema, l, right)
             }
-            LogicalPlan::Values { .. } | LogicalPlan::Sink { .. } => {
+            LogicalPlan::Values { .. } => {
                 let c = rows::literal_rows(p);
                 estimate(
                     c.est_rows,

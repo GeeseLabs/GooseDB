@@ -320,15 +320,6 @@ fn narrow_union_indices(
     valid.then_some(keep)
 }
 
-fn sink_required_keys(in_schema: &Schema, _spec: &goose_ir::SinkSpec) -> HashSet<ColumnId> {
-    in_schema
-        .fields
-        .iter()
-        .map(Field::column_id)
-        .filter(|id| id.is_bound())
-        .collect()
-}
-
 fn expand_indices(
     projections: &[Vec<Expr>],
     schema: &Schema,
@@ -370,9 +361,6 @@ fn passthrough_input<'a>(
             required_for(input, required.clone(), exprs.iter().map(|e| &e.expr)),
         )),
         LogicalPlan::Limit { input, .. } => Some((input, required.clone())),
-        LogicalPlan::Sink { input, spec } => {
-            Some((input, sink_required_keys(&input.schema_ref(), spec)))
-        }
         _ => None,
     }
 }

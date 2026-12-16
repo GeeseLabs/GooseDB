@@ -144,8 +144,7 @@ impl SubqueryIdentity {
             LogicalPlan::WithCtes { .. }
             | LogicalPlan::Filter { .. }
             | LogicalPlan::Sort { .. }
-            | LogicalPlan::Limit { .. }
-            | LogicalPlan::Sink { .. } => {}
+            | LogicalPlan::Limit { .. } => {}
         }
         plan.any_direct_expr(&mut |node| self.record(node));
         for child in plan.children() {

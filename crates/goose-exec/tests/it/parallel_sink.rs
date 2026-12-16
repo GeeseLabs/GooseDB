@@ -313,12 +313,9 @@ fn test_streaming_parallel_sink_parquet_hive_iceberg_v3_and_distributed() {
         partition_by: vec![],
         options: SinkOptions::new().with_profile(ParquetEncoderProfile::Balanced),
     };
-    let sink_logical = goose_ir::test_support::bind_test_plan(LogicalPlan::Sink {
-        input: Box::new(join_proj),
-        spec: sink_spec.clone(),
-    });
+    let sink_logical = goose_ir::test_support::bind_test_plan(join_proj);
     let sink_phys = PhysicalPlanner::new(&cfg, &cat)
-        .plan(&sink_logical)
+        .plan_sink(&sink_logical, &sink_spec)
         .unwrap();
     assert!(sink_phys.display_tree().contains("SinkExec:"));
     assert_eq!(sink_phys.schema(), SinkSpec::output_schema());
@@ -351,19 +348,16 @@ fn test_streaming_parallel_sink_parquet_hive_iceberg_v3_and_distributed() {
 
     // 2. Single-file `.parquet` target with 4 parallel drivers -> exactly 1 file
     let single_file = dir.join("single.parquet");
-    let single_logical = goose_ir::test_support::bind_test_plan(LogicalPlan::Sink {
-        input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
-            "lineitem",
-            l_schema.clone(),
-        ))),
-        spec: SinkSpec::new(
-            single_file.to_string_lossy().to_string(),
-            SinkFormat::Parquet,
-            SinkWriteMode::Overwrite,
-        ),
-    });
+    let single_logical = goose_ir::test_support::bind_test_plan(LogicalPlan::TableScan(
+        TableScanSpec::new("lineitem", l_schema.clone()),
+    ));
+    let single_spec = SinkSpec::new(
+        single_file.to_string_lossy().to_string(),
+        SinkFormat::Parquet,
+        SinkWriteMode::Overwrite,
+    );
     let single_phys = PhysicalPlanner::new(&cfg, &cat)
-        .plan(&single_logical)
+        .plan_sink(&single_logical, &single_spec)
         .unwrap();
     let (single_batches, single_prof) = Coordinator::execute_with_sink_runtime(
         &single_phys,
@@ -385,15 +379,11 @@ fn test_streaming_parallel_sink_parquet_hive_iceberg_v3_and_distributed() {
         SinkWriteMode::Overwrite,
     );
     hive_spec.partition_by = vec!["l_flag".into()];
-    let hive_logical = goose_ir::test_support::bind_test_plan(LogicalPlan::Sink {
-        input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
-            "lineitem",
-            l_schema.clone(),
-        ))),
-        spec: hive_spec,
-    });
+    let hive_logical = goose_ir::test_support::bind_test_plan(LogicalPlan::TableScan(
+        TableScanSpec::new("lineitem", l_schema.clone()),
+    ));
     let hive_phys = PhysicalPlanner::new(&cfg, &cat)
-        .plan(&hive_logical)
+        .plan_sink(&hive_logical, &hive_spec)
         .unwrap();
     let (hive_sum, _) = execute_sink_plan(&hive_phys, &sink_ctx()).unwrap();
     assert_eq!(hive_sum.rows_written, 10_000);
@@ -411,42 +401,44 @@ fn test_streaming_parallel_sink_parquet_hive_iceberg_v3_and_distributed() {
 
     // 4. Iceberg v3 default Overwrite + Append
     let ice_dir = dir.join("ice_v3");
-    let ice_overwrite = goose_ir::test_support::bind_test_plan(LogicalPlan::Sink {
-        input: Box::new(LogicalPlan::Filter {
-            input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
-                "lineitem",
-                l_schema.clone(),
-            ))),
-            predicate: col("l_flag").eq(lit("A")),
-        }),
-        spec: SinkSpec::new(
-            ice_dir.to_string_lossy().to_string(),
-            SinkFormat::Iceberg,
-            SinkWriteMode::Overwrite,
-        ),
+    let ice_overwrite = goose_ir::test_support::bind_test_plan(LogicalPlan::Filter {
+        input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
+            "lineitem",
+            l_schema.clone(),
+        ))),
+        predicate: col("l_flag").eq(lit("A")),
     });
     let ice_p1 = PhysicalPlanner::new(&cfg, &cat)
-        .plan(&ice_overwrite)
+        .plan_sink(
+            &ice_overwrite,
+            &SinkSpec::new(
+                ice_dir.to_string_lossy().to_string(),
+                SinkFormat::Iceberg,
+                SinkWriteMode::Overwrite,
+            ),
+        )
         .unwrap();
     let (ice_s1, _) = execute_sink_plan(&ice_p1, &sink_ctx()).unwrap();
     assert_eq!(ice_s1.format_version, Some(3));
     assert!(ice_s1.snapshot_id.is_some());
 
-    let ice_append = goose_ir::test_support::bind_test_plan(LogicalPlan::Sink {
-        input: Box::new(LogicalPlan::Filter {
-            input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
-                "lineitem",
-                l_schema.clone(),
-            ))),
-            predicate: col("l_flag").eq(lit("N")),
-        }),
-        spec: SinkSpec::new(
-            ice_dir.to_string_lossy().to_string(),
-            SinkFormat::Iceberg,
-            SinkWriteMode::Append,
-        ),
+    let ice_append = goose_ir::test_support::bind_test_plan(LogicalPlan::Filter {
+        input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
+            "lineitem",
+            l_schema.clone(),
+        ))),
+        predicate: col("l_flag").eq(lit("N")),
     });
-    let ice_p2 = PhysicalPlanner::new(&cfg, &cat).plan(&ice_append).unwrap();
+    let ice_p2 = PhysicalPlanner::new(&cfg, &cat)
+        .plan_sink(
+            &ice_append,
+            &SinkSpec::new(
+                ice_dir.to_string_lossy().to_string(),
+                SinkFormat::Iceberg,
+                SinkWriteMode::Append,
+            ),
+        )
+        .unwrap();
     let (ice_s2, _) = execute_sink_plan(&ice_p2, &sink_ctx()).unwrap();
     assert_eq!(ice_s2.format_version, Some(3));
     assert_ne!(ice_s1.snapshot_id, ice_s2.snapshot_id);
@@ -461,22 +453,22 @@ fn test_streaming_parallel_sink_parquet_hive_iceberg_v3_and_distributed() {
 
     // 5. 0-row sink emits valid 0-row Parquet
     let empty_path = dir.join("empty.parquet");
-    let empty_logical = goose_ir::test_support::bind_test_plan(LogicalPlan::Sink {
-        input: Box::new(LogicalPlan::Filter {
-            input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
-                "lineitem",
-                l_schema.clone(),
-            ))),
-            predicate: col("l_orderkey").lt(lit(0_i64)),
-        }),
-        spec: SinkSpec::new(
-            empty_path.to_string_lossy().to_string(),
-            SinkFormat::Parquet,
-            SinkWriteMode::Overwrite,
-        ),
+    let empty_logical = goose_ir::test_support::bind_test_plan(LogicalPlan::Filter {
+        input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
+            "lineitem",
+            l_schema.clone(),
+        ))),
+        predicate: col("l_orderkey").lt(lit(0_i64)),
     });
     let empty_phys = PhysicalPlanner::new(&cfg, &cat)
-        .plan(&empty_logical)
+        .plan_sink(
+            &empty_logical,
+            &SinkSpec::new(
+                empty_path.to_string_lossy().to_string(),
+                SinkFormat::Parquet,
+                SinkWriteMode::Overwrite,
+            ),
+        )
         .unwrap();
     let (empty_sum, _) = execute_sink_plan(&empty_phys, &sink_ctx()).unwrap();
     assert_eq!(empty_sum.rows_written, 0);
@@ -494,19 +486,18 @@ fn test_streaming_parallel_sink_parquet_hive_iceberg_v3_and_distributed() {
     let cfg_inproc = ExecutionConfig::default()
         .with_num_drivers(2)
         .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 2 });
-    let dist_logical = goose_ir::test_support::bind_test_plan(LogicalPlan::Sink {
-        input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
-            "lineitem",
-            l_schema.clone(),
-        ))),
-        spec: SinkSpec::new(
-            dist_inproc_dir.to_string_lossy().to_string(),
-            SinkFormat::Parquet,
-            SinkWriteMode::Overwrite,
-        ),
-    });
+    let dist_logical = goose_ir::test_support::bind_test_plan(LogicalPlan::TableScan(
+        TableScanSpec::new("lineitem", l_schema.clone()),
+    ));
     let dist_phys = PhysicalPlanner::new(&cfg_inproc, &cat)
-        .plan(&dist_logical)
+        .plan_sink(
+            &dist_logical,
+            &SinkSpec::new(
+                dist_inproc_dir.to_string_lossy().to_string(),
+                SinkFormat::Parquet,
+                SinkWriteMode::Overwrite,
+            ),
+        )
         .unwrap();
     let (d_batches, d_prof) = Coordinator::execute_with_sink_runtime(
         &dist_phys,
@@ -534,18 +525,18 @@ fn test_streaming_parallel_sink_parquet_hive_iceberg_v3_and_distributed() {
         .with_execution_mode(ExecutionMode::DistributedTcp {
             worker_addrs: vec![w1.addr(), w2.addr()],
         });
-    let tcp_logical = goose_ir::test_support::bind_test_plan(LogicalPlan::Sink {
-        input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
-            "lineitem", l_schema,
-        ))),
-        spec: SinkSpec::new(
-            dist_tcp_dir.to_string_lossy().to_string(),
-            SinkFormat::Iceberg,
-            SinkWriteMode::Overwrite,
-        ),
-    });
+    let tcp_logical = goose_ir::test_support::bind_test_plan(LogicalPlan::TableScan(
+        TableScanSpec::new("lineitem", l_schema),
+    ));
     let tcp_phys = PhysicalPlanner::new(&cfg_tcp, &cat)
-        .plan(&tcp_logical)
+        .plan_sink(
+            &tcp_logical,
+            &SinkSpec::new(
+                dist_tcp_dir.to_string_lossy().to_string(),
+                SinkFormat::Iceberg,
+                SinkWriteMode::Overwrite,
+            ),
+        )
         .unwrap();
     let (t_batches, t_prof) = Coordinator::execute_with_sink_runtime(
         &tcp_phys,

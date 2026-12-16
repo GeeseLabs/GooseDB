@@ -1120,7 +1120,7 @@ fn copy_resolves_quoted_table_parts_exactly() {
 }
 
 fn sink(statement: &SqlStatement) -> (&LogicalPlan, &goose_ir::SinkSpec) {
-    let SqlStatement::Query(LogicalPlan::Sink { input, spec }) = statement else {
+    let SqlStatement::Sink { input, spec } = statement else {
         panic!("expected a sink, got {statement:?}");
     };
     (input, spec)
@@ -1410,7 +1410,6 @@ fn copy_from_plans_a_custom_scan_and_appends_to_a_writable_table() {
 
 #[test]
 fn test_bind_copy_ctas_and_insert_etl_statements() {
-    use goose_ir::LogicalPlan;
     use goose_ir::ParquetEncoderProfile;
     use goose_ir::SinkFormat;
     use goose_ir::SinkWriteMode;
@@ -1449,7 +1448,7 @@ fn test_bind_copy_ctas_and_insert_etl_statements() {
 
     // EXPLAIN COPY works too
     let SqlStatement::Explain {
-        plan: LogicalPlan::Sink { .. },
+        sink: Some(_),
         analyze,
         ..
     } = sql_to_plan(

@@ -836,7 +836,6 @@ fn apply_relation_alias(mut plan: LogicalPlan, alias: &str) -> LogicalPlan {
                 field.qualifier = Some(alias.to_owned());
             }
         }
-        LogicalPlan::Sink { .. } => {}
     }
     plan
 }

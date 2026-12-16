@@ -165,17 +165,6 @@ impl SessionContext {
         }
     }
 
-    /// Separates an in-memory sink from its executable input.
-    pub fn split_temp_sink(mut plan: LogicalPlan) -> (LogicalPlan, Option<SinkSpec>) {
-        if let LogicalPlan::Sink { input, spec } = &mut plan
-            && spec.format == SinkFormat::Memory
-        {
-            let input = std::mem::replace(input.as_mut(), LogicalPlan::empty(Schema::empty()));
-            return (input, Some(spec.clone()));
-        }
-        (plan, None)
-    }
-
     /// Materializes the result of a TEMP CTAS or INSERT and returns its sink summary.
     pub fn commit_temp_sink(
         &mut self,
@@ -213,7 +202,11 @@ impl SessionContext {
         plan: LogicalPlan,
         spec: &SinkSpec,
     ) -> exn::Result<(Vec<RowVector>, ExecutionProfile), DataFrameError> {
-        let df = PlannedQuery { ctx: self, plan };
+        let df = PlannedQuery {
+            ctx: self,
+            plan,
+            sink: None,
+        };
         let schema = df.schema();
         let (batches, mut profile) = df.collect_with_profile(None)?;
         let (_, info) = self.commit_temp_sink(spec, schema, batches)?;

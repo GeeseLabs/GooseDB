@@ -117,32 +117,40 @@ impl PreparedSink {
     }
 }
 
-pub(crate) fn logical_sink(plan: &LogicalPlan) -> Option<(SinkSpec, Schema)> {
-    match plan {
-        LogicalPlan::Sink { spec, input } => Some((spec.clone(), input.schema())),
-        _ => None,
-    }
-}
-
-/// A prepared plan, its workspace bindings and its remaining scan allowance.
-/// Clones share the same statement. Separately bound statements are independent.
+/// A prepared plan, its optional sink target, its workspace bindings and its remaining scan
+/// allowance. Clones share the same statement. Separately bound statements are independent.
 #[doc(hidden)]
 #[derive(Clone, Debug)]
 pub struct StatementPlan<P> {
     pub(crate) plan: P,
+    pub(crate) sink: Option<SinkSpec>,
     pub(crate) state: Option<Arc<StatementState>>,
 }
 
 impl<P> StatementPlan<P> {
     /// Start a new statement from independently constructed IR.
     pub fn standalone(plan: P) -> Self {
-        Self { plan, state: None }
+        Self {
+            plan,
+            sink: None,
+            state: None,
+        }
+    }
+
+    /// Start a new sink statement from independently constructed IR.
+    pub fn standalone_sink(plan: P, sink: SinkSpec) -> Self {
+        Self {
+            plan,
+            sink: Some(sink),
+            state: None,
+        }
     }
 
     /// Transform a prepared plan without starting a new statement.
     pub fn map_plan<Q>(self, transform: impl FnOnce(P) -> Q) -> StatementPlan<Q> {
         StatementPlan {
             plan: transform(self.plan),
+            sink: self.sink,
             state: self.state,
         }
     }
@@ -154,8 +162,21 @@ impl<P> StatementPlan<P> {
     ) -> Result<StatementPlan<Q>, E> {
         Ok(StatementPlan {
             plan: transform(self.plan)?,
+            sink: self.sink,
             state: self.state,
         })
+    }
+}
+
+impl StatementPlan<LogicalPlan> {
+    /// Output schema produced when executing this statement (the sink summary schema for sink
+    /// statements, otherwise the logical query output schema).
+    pub fn schema(&self) -> Schema {
+        if self.sink.is_some() {
+            SinkSpec::output_schema()
+        } else {
+            self.plan.schema()
+        }
     }
 }
 
@@ -171,6 +192,7 @@ impl<'a, P> From<&'a StatementPlan<P>> for StatementPlan<&'a P> {
     fn from(value: &'a StatementPlan<P>) -> Self {
         Self {
             plan: &value.plan,
+            sink: value.sink.clone(),
             state: value.state.clone(),
         }
     }
@@ -1254,7 +1276,11 @@ impl SessionContext {
     ) -> exn::Result<StatementPlan<LogicalPlan>, DataFrameError> {
         let _context = self.enter_context();
         let plan = plan.into();
-        self.transform_statement(plan, |plan| self.optimize_owned_plan(plan.clone()))
+        let sink = plan.sink.clone();
+        let mut res =
+            self.transform_statement(plan, |plan, _| self.optimize_owned_plan(plan.clone()))?;
+        res.sink = sink;
+        Ok(res)
     }
 
     pub(crate) fn optimize_owned_plan(
@@ -1284,9 +1310,9 @@ impl SessionContext {
     ) -> exn::Result<StatementPlan<goose_exec::PhysicalPlan>, DataFrameError> {
         let _context = self.enter_context();
         let plan = plan.into();
-        self.transform_statement(plan, |plan| {
+        self.transform_statement(plan, |plan, sink| {
             let optimized = self.optimize_owned_plan(plan.clone())?;
-            Ok(self.plan_optimized(&optimized, true)?.0)
+            Ok(self.plan_optimized_with_sink(&optimized, sink, true)?.0)
         })
     }
 
@@ -1295,12 +1321,21 @@ impl SessionContext {
         &self,
         statement: StatementPlan<LogicalPlan>,
     ) -> exn::Result<(Vec<RowVector>, ExecutionProfile), DataFrameError> {
-        let StatementPlan { plan, state } = statement;
-        PlannedQuery { ctx: self, plan }.collect_with_profile(state.as_deref())
+        let StatementPlan { plan, sink, state } = statement;
+        PlannedQuery {
+            ctx: self,
+            plan,
+            sink,
+        }
+        .collect_with_profile(state.as_deref())
     }
 
     fn pivot_values(&self, plan: LogicalPlan) -> exn::Result<Vec<ScalarValue>, DataFrameError> {
-        let query = PlannedQuery { ctx: self, plan };
+        let query = PlannedQuery {
+            ctx: self,
+            plan,
+            sink: None,
+        };
         let mut values = Vec::new();
         for batch in query.execute_stream()? {
             let compact = batch?.compact();
@@ -1345,9 +1380,9 @@ impl SessionContext {
     ) -> exn::Result<StatementPlan<LogicalPlan>, DataFrameError> {
         let _context = self.enter_context();
         self.with_execution_config(None, |config| {
-            let plan = self.bind_query_plan(query)?;
-            let state = Some(self.statement_state(&plan, config)?);
-            Ok(StatementPlan { plan, state })
+            let (plan, sink) = self.bind_query_plan(query)?;
+            let state = Some(self.statement_state(&plan, sink.as_ref(), config)?);
+            Ok(StatementPlan { plan, sink, state })
         })
     }
 
@@ -1393,6 +1428,7 @@ impl SessionContext {
     fn statement_state(
         &self,
         plan: &LogicalPlan,
+        sink: Option<&SinkSpec>,
         config: &ExecutionConfig,
     ) -> exn::Result<Arc<StatementState>, DataFrameError> {
         let digest = self.workspace_digest();
@@ -1410,8 +1446,8 @@ impl SessionContext {
             budget: digest.map(|_| config.scan_byte_budget.clone()),
             digest: digest.map(str::to_owned),
             sources,
-            sink: logical_sink(plan)
-                .map(|(spec, input)| self.prepared_sink(spec, input))
+            sink: sink
+                .map(|spec| self.prepared_sink(spec.clone(), plan.schema()))
                 .transpose()?,
         }))
     }
@@ -1419,15 +1455,17 @@ impl SessionContext {
     fn transform_statement<P>(
         &self,
         plan: StatementPlan<&LogicalPlan>,
-        transform: impl FnOnce(&LogicalPlan) -> exn::Result<P, DataFrameError>,
+        transform: impl FnOnce(&LogicalPlan, Option<&SinkSpec>) -> exn::Result<P, DataFrameError>,
     ) -> exn::Result<StatementPlan<P>, DataFrameError> {
-        self.with_statement_config(plan.state.as_deref(), logical_sink(plan.plan), |config| {
+        let sink_meta = plan.sink.as_ref().map(|s| (s.clone(), plan.plan.schema()));
+        self.with_statement_config(plan.state.as_deref(), sink_meta, |config| {
             let state = match &plan.state {
                 Some(state) => state.clone(),
-                None => self.statement_state(plan.plan, config)?,
+                None => self.statement_state(plan.plan, plan.sink.as_ref(), config)?,
             };
             Ok(StatementPlan {
-                plan: transform(plan.plan)?,
+                plan: transform(plan.plan, plan.sink.as_ref())?,
+                sink: None,
                 state: Some(state),
             })
         })
@@ -1471,10 +1509,14 @@ impl SessionContext {
         })
     }
 
-    fn bind_query_plan(&self, query: &str) -> exn::Result<LogicalPlan, DataFrameError> {
+    fn bind_query_plan(
+        &self,
+        query: &str,
+    ) -> exn::Result<(LogicalPlan, Option<SinkSpec>), DataFrameError> {
         match self.bound_sql(query)? {
             SqlStatement::DynamicPivot(_) => unreachable!("dynamic pivot resolved during binding"),
-            SqlStatement::Query(plan) => Ok(plan),
+            SqlStatement::Query(plan) => Ok((plan, None)),
+            SqlStatement::Sink { input, spec } => Ok((input, Some(*spec))),
             SqlStatement::Explain { .. } => exn::bail!(DataFrameError::invalid_sql(
                 "EXPLAIN requires statement execution"
             )),
@@ -1494,7 +1536,7 @@ impl SessionContext {
                     .collect::<Vec<_>>();
                 let schema = schema.with_global_ids();
                 let plan = LogicalPlan::Values { schema, rows };
-                Ok(plan)
+                Ok((plan, None))
             }
             SqlStatement::Context(_) => exn::bail!(DataFrameError::invalid_sql(
                 "Catalog statements require statement execution"
@@ -1574,16 +1616,35 @@ impl SessionContext {
             SqlStatement::Context(statement) => self.execute_context_statement(*statement),
             SqlStatement::DynamicPivot(_) => unreachable!("dynamic pivot resolved during binding"),
             SqlStatement::Query(plan) => {
-                let (plan, temp) = Self::split_temp_sink(plan);
-                if let Some(spec) = temp {
-                    let (batches, profile) = self.execute_temp_input(plan, &spec)?;
+                let df = PlannedQuery {
+                    ctx: self,
+                    plan,
+                    sink: None,
+                };
+                let schema = df.schema();
+                let result = df.collect_with_profile(None);
+                self.flush_pending_tables();
+                let (batches, profile) = result?;
+                Ok(SqlOutput::Rows {
+                    batches,
+                    schema,
+                    profile,
+                })
+            }
+            SqlStatement::Sink { input, spec } => {
+                if spec.format == SinkFormat::Memory {
+                    let (batches, profile) = self.execute_temp_input(input, &spec)?;
                     return Ok(SqlOutput::Rows {
                         batches,
                         schema: SinkSpec::output_schema(),
                         profile,
                     });
                 }
-                let df = PlannedQuery { ctx: self, plan };
+                let df = PlannedQuery {
+                    ctx: self,
+                    plan: input,
+                    sink: Some(*spec),
+                };
                 let schema = df.schema();
                 let result = df.collect_with_profile(None);
                 self.flush_pending_tables();
@@ -1596,14 +1657,21 @@ impl SessionContext {
             }
             SqlStatement::Explain {
                 plan,
+                sink,
                 verbose,
                 analyze,
                 format,
             } => {
+                let sink = sink.map(|spec| *spec);
                 let result = if analyze {
-                    self.explain_analyze_with_trace(plan, verbose, format)
+                    self.explain_analyze_with_trace(plan, sink, verbose, format)
                 } else {
-                    PlannedQuery { ctx: self, plan }.explain(verbose, format)
+                    PlannedQuery {
+                        ctx: self,
+                        plan,
+                        sink,
+                    }
+                    .explain(verbose, format)
                 };
                 self.flush_pending_tables();
                 result.map(SqlOutput::Explain)
@@ -1633,12 +1701,20 @@ impl SessionContext {
     fn explain_analyze_with_trace(
         &mut self,
         plan: LogicalPlan,
+        sink: Option<SinkSpec>,
         verbose: bool,
         format: ExplainFormat,
     ) -> exn::Result<String, DataFrameError> {
         let _context = self.enter_context();
-        let (plan, temp) = Self::split_temp_sink(plan);
-        let query = PlannedQuery { ctx: self, plan };
+        let (sink, temp) = match sink {
+            Some(spec) if spec.format == SinkFormat::Memory => (None, Some(spec)),
+            other => (other, None),
+        };
+        let query = PlannedQuery {
+            ctx: self,
+            plan,
+            sink: sink.clone(),
+        };
         let (logical, trace) = if verbose {
             let mut result = query.optimization_trace()?;
             let search = result.take_join_search();
@@ -1650,13 +1726,14 @@ impl SessionContext {
             )
         };
         let plan = query.plan;
-        let sink = logical_sink(&plan);
-        let (phys, catalog) = self.plan_optimized(&logical, false)?;
-        let estimates = goose_exec::CardinalityProfile::new(&logical, self);
+        let sink_meta = sink.as_ref().map(|spec| (spec.clone(), plan.schema()));
+        let (phys, catalog) = self.plan_optimized_with_sink(&logical, sink.as_ref(), false)?;
+        let estimates =
+            goose_exec::CardinalityProfile::new_with_sink(&logical, sink.is_some(), self);
         let pruning = phys
             .scan_pruning(&catalog)
             .map_err(DataFrameError::from_exec)?;
-        let (batches, mut profile) = self.with_statement_config(None, sink, |config| {
+        let (batches, mut profile) = self.with_statement_config(None, sink_meta, |config| {
             self.execute_physical_with_catalog(config, &phys, catalog)
         })?;
         let total_rows: usize = batches.iter().map(|b| b.active_rows()).sum();
@@ -1745,7 +1822,11 @@ impl SessionContext {
         plan: impl Into<StatementPlan<&'a goose_exec::PhysicalPlan>>,
     ) -> exn::Result<(Vec<RowVector>, ExecutionProfile), DataFrameError> {
         let _context = self.enter_context();
-        let StatementPlan { plan, state } = plan.into();
+        let StatementPlan {
+            plan,
+            sink: _,
+            state,
+        } = plan.into();
         let sink = match plan {
             goose_exec::PhysicalPlan::Sink { spec, input } => Some((spec.clone(), input.schema())),
             _ => None,

@@ -198,10 +198,10 @@ read_only=true"#,
         goose_ir::SinkWriteMode::Overwrite,
     );
     spec.table_name = Some(name);
-    let sink = SqlStatement::Query(LogicalPlan::Sink {
-        input: Box::new(LogicalPlan::empty(Schema::empty())),
-        spec: spec.clone(),
-    });
+    let sink = SqlStatement::Sink {
+        input: LogicalPlan::empty(Schema::empty()),
+        spec: Box::new(spec.clone()),
+    };
     for statement in [&ddl, &sink] {
         let error = session.validate_statement_location(statement).unwrap_err();
         assert_eq!(error.code, goose_ir::ErrorCode::InvalidSql);

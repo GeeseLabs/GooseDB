@@ -2240,14 +2240,14 @@ fn writes_to_explicit_location_refresh_prepared_and_shared_readers() {
             .unwrap();
         let physical = ctx.physical_query_plan(&logical).unwrap();
         if mode == "standalone" {
-            let goose_sql::SqlStatement::Query(plan) = goose_sql::sql_to_plan(
+            let goose_sql::SqlStatement::Sink { input, spec } = goose_sql::sql_to_plan(
                 "CREATE OR REPLACE TABLE files.events USING PARQUET AS SELECT 3 AS b, 4 AS a",
                 &ctx,
             )
             .unwrap() else {
                 panic!("expected sink")
             };
-            ctx.execute_logical_plan(StatementPlan::standalone(plan))
+            ctx.execute_logical_plan(StatementPlan::standalone_sink(input, *spec))
                 .unwrap();
         } else {
             execute_prepared_write(

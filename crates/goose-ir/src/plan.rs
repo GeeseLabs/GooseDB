@@ -583,7 +583,7 @@ impl SinkSpec {
         }
     }
 
-    /// Standard 1-row summary schema emitted by `LogicalPlan::Sink`.
+    /// Standard 1-row summary schema emitted by a top-level sink statement.
     pub fn output_schema() -> Schema {
         Schema::new(vec![
             Field::new("rows_written", DataType::Int64, false),
@@ -933,10 +933,6 @@ pub enum LogicalPlan {
         schema: Schema,
         rows: Vec<Vec<ScalarValue>>,
     },
-    Sink {
-        input: Box<LogicalPlan>,
-        spec: SinkSpec,
-    },
 }
 
 // Rewrites copy and compare entire subtrees. Grow the stack at each recursive
@@ -988,8 +984,7 @@ impl_plan_traits! {
     Limit { input, skip, fetch },
     SetOperation { inputs, op, all, schema },
     Union { inputs, all, schema },
-    Values { schema, rows },
-    Sink { input, spec }
+    Values { schema, rows }
 }
 
 impl Default for LogicalPlan {
@@ -1130,8 +1125,7 @@ macro_rules! logical_inputs {
                 Self::Filter { input, .. } | Self::Expand { input, .. }
                 | Self::Unnest { input, .. } | Self::Window { input, .. }
                 | Self::Project { input, .. } | Self::Aggregate { input, .. }
-                | Self::Sort { input, .. } | Self::Limit { input, .. }
-                | Self::Sink { input, .. } => visit(input),
+                | Self::Sort { input, .. } | Self::Limit { input, .. } => visit(input),
                 Self::TableScan(_) | Self::CteRef { .. } | Self::Values { .. } => Ok(()),
             }
         }
@@ -1161,7 +1155,7 @@ macro_rules! logical_inputs {
                     exprs.$iter().try_for_each(|key| visit(&$($mutable)? key.expr)),
                 Self::WithCtes { .. } | Self::CteRef { .. } | Self::Limit { .. }
                 | Self::SetOperation { .. } | Self::Union { .. }
-                | Self::Values { .. } | Self::Sink { .. } => Ok(()),
+                | Self::Values { .. } => Ok(()),
             }
         }
     };
@@ -1506,7 +1500,6 @@ impl LogicalPlan {
             | LogicalPlan::SetOperation { schema, .. }
             | LogicalPlan::Union { schema, .. }
             | LogicalPlan::Values { schema, .. } => Cow::Borrowed(schema),
-            LogicalPlan::Sink { .. } => Cow::Owned(SinkSpec::output_schema()),
         }
     }
 
@@ -1680,7 +1673,6 @@ impl LogicalPlan {
                         .collect(),
                 }
             }
-            Self::Sink { spec, .. } => unary!(Sink, "Sink takes 1 child", spec),
         })
     }
 }

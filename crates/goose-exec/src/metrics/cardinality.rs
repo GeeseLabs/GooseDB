@@ -68,6 +68,14 @@ pub struct CardinalitySummary {
 
 impl CardinalityProfile {
     pub fn new(plan: &LogicalPlan, stats: &dyn StatisticsProvider) -> Self {
+        Self::new_with_sink(plan, false, stats)
+    }
+
+    pub fn new_with_sink(
+        plan: &LogicalPlan,
+        has_sink: bool,
+        stats: &dyn StatisticsProvider,
+    ) -> Self {
         let mut result = Self::default();
         let rows = profile_cardinalities(plan, stats);
         result.result_rows = rows.get(plan).map(|estimate| estimate.output);
@@ -78,7 +86,17 @@ impl CardinalityProfile {
             }
             Ok::<(), std::convert::Infallible>(())
         });
-        result.collect(plan, &rows, &scans);
+        let root_domain = result.collect(plan, &rows, &scans);
+        if has_sink {
+            let one = Estimate::Exact {
+                value: 1.0,
+                source: goose_ir::stats::Provenance::Logical,
+            };
+            result.result_rows = Some(one);
+            let key = (ProfileOperatorKind::Sink, vec![root_domain]);
+            output_domain(&mut result.domains, &key);
+            result.estimates.insert(key, Some(one));
+        }
         result
     }
 
@@ -140,7 +158,6 @@ impl CardinalityProfile {
             },
             L::CteRef { id, .. } => K::CteScan { id: Some(*id) },
             L::WithCtes { .. } => return *sources.last().expect("CTE body"),
-            L::Sink { .. } => K::Sink,
         };
         if matches!(kind, K::HashJoin) {
             sources.sort_unstable();
