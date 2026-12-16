@@ -29,7 +29,9 @@ FROM orders o, customer c
 WHERE o.o_custkey = c.c_custkey AND o.o_shippriority = 1 AND c.c_mktsegment = 'BUILDING'
 ----
 Join (Inner): on=[o_custkey = c_custkey]
-├─ Filter: (o_shippriority = 1)
+├─ Project: [o_orderkey, o_custkey]
+└─ Filter: (o_shippriority = 1)
+└─ Project: [c_custkey]
 └─ Filter: (c_mktsegment = 'BUILDING')
 filters=[(o_shippriority = 1)]
 filters=[(c_mktsegment = 'BUILDING')]

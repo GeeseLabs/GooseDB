@@ -2034,24 +2034,51 @@ fn join_inputs(
         .into_iter()
         .partition(|f| covered_by(f, &schema));
     *filters = remaining;
-    let join = LogicalPlan::Join {
-        left,
-        right,
-        kind: goose_ir::JoinKind::Regular(if on.is_empty() {
-            JoinType::Cross
-        } else {
-            JoinType::Inner
-        }),
-        condition: goose_ir::join_condition(on, None),
-        schema,
-    };
-    Box::new(match combine_conjunction(ready) {
-        Some(predicate) => LogicalPlan::Filter {
-            input: Box::new(join),
-            predicate,
-        },
-        None => join,
-    })
+    if on.is_empty() {
+        let join = LogicalPlan::Join {
+            left,
+            right,
+            kind: goose_ir::JoinKind::Regular(JoinType::Cross),
+            condition: None,
+            schema,
+        };
+        Box::new(match combine_conjunction(ready) {
+            Some(predicate) => LogicalPlan::Filter {
+                input: Box::new(join),
+                predicate,
+            },
+            None => join,
+        })
+    } else {
+        // Match `PredicatePushdown` and `NarrowJoinProject`: keep two-sided `OR`
+        // disjunctions in a `Filter` above `Inner` joins so disjunction narrowing can
+        // rewrite them, and place non-`OR` residuals directly in `Join.condition` so
+        // `JoinReorder` and `PredicatePushdown` never ping-pong and blocked outer-join
+        // `ON`-predicate safety guards stay intact.
+        let (or_filters, join_filters): (Vec<_>, Vec<_>) = ready.into_iter().partition(|f| {
+            matches!(
+                f,
+                Expr::BinaryExpr {
+                    op: goose_ir::BinaryOp::Or,
+                    ..
+                }
+            )
+        });
+        let join = LogicalPlan::Join {
+            left,
+            right,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
+            condition: goose_ir::join_condition(on, combine_conjunction(join_filters)),
+            schema,
+        };
+        Box::new(match combine_conjunction(or_filters) {
+            Some(predicate) => LogicalPlan::Filter {
+                input: Box::new(join),
+                predicate,
+            },
+            None => join,
+        })
+    }
 }
 
 impl std::fmt::Display for FactorModel {

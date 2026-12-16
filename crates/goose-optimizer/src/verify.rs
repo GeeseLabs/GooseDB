@@ -277,7 +277,7 @@ impl RuleChecks {
         Ok(())
     }
 
-    pub(crate) fn output(&self, plan: &LogicalPlan) -> Result<(), IrError> {
+    pub(crate) fn output(&self, plan: &LogicalPlan, check_canonical: bool) -> Result<(), IrError> {
         if !self.enabled.get() {
             return Ok(());
         }
@@ -288,6 +288,15 @@ impl RuleChecks {
                     "Optimizer output is not a valid optimized plan: {error}\n{}",
                     plan.display_tree()
                 ))
-            })
+            })?;
+        if check_canonical {
+            verify_canonical(plan).map_err(|error| {
+                IrError::invalid_plan(format!(
+                    "Optimizer output is not in canonical form: {error}\n{}",
+                    plan.display_tree()
+                ))
+            })?;
+        }
+        Ok(())
     }
 }

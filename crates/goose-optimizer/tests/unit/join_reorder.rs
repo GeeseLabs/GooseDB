@@ -1378,7 +1378,7 @@ fn selective_product_can_move_through_measured_one_to_one_edges() {
                 let tree = out.display_tree();
                 assert!(!tree.contains("Join (Cross)"), "{tree}");
                 assert_eq!(tree.matches("Join (Inner)").count(), 2);
-                assert!(tree.contains("Filter"), "{tree}");
+                assert!(tree.contains("filter=(x < t)"), "{tree}");
                 assert!(report.contains("accepted=true"), "{report}");
             } else {
                 assert_eq!(out, root);

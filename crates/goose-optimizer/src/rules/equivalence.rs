@@ -1840,6 +1840,133 @@ fn enforced_in_scope(
     result
 }
 
+/// Recognizes filters whose conjuncts reference computed columns pushed into an
+/// `Inner`/`Cross` join's input `Project`s (e.g., `__narrow_or_*` flags produced by
+/// `NarrowJoinProject`), preventing `PredicatePushdown` from re-emitting the
+/// un-narrowed disjunction on subsequent passes.
+fn filter_matches_narrowed_join(
+    input: &LogicalPlan,
+    conjuncts: &[Expr],
+    target_pred: &Expr,
+    schema: &Schema,
+    index: &SchemaSlotIndex<'_>,
+    state: &mut EnforcedState,
+) -> bool {
+    let join_node = match input {
+        LogicalPlan::Project {
+            input: inner,
+            exprs,
+            ..
+        } if exprs
+            .iter()
+            .all(|e| matches!(unalias(e), Expr::Column { .. })) =>
+        {
+            inner.as_ref()
+        }
+        other => other,
+    };
+    let LogicalPlan::Join {
+        left,
+        right,
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner | JoinType::Cross),
+        ..
+    } = join_node
+    else {
+        return false;
+    };
+    let mut defs: HashMap<goose_ir::ColumnId, &Expr> = HashMap::new();
+    for side in [left.as_ref(), right.as_ref()] {
+        if let LogicalPlan::Project {
+            input: child,
+            exprs,
+            schema: proj_schema,
+        } = side
+        {
+            let child_schema = child.schema_ref();
+            for (expr, field) in exprs.iter().zip(&proj_schema.fields) {
+                let inner = unalias(expr);
+                let id = field.column_id();
+                if id.is_bound()
+                    && !matches!(inner, Expr::Column { .. })
+                    && expr_is_infallible(inner, Some(&child_schema))
+                {
+                    defs.insert(id, inner);
+                }
+            }
+        }
+    }
+    if defs.is_empty() {
+        return false;
+    }
+    let uses_def =
+        |expr: &Expr| expr.any_expr(&mut |e| column_id(e).is_some_and(|id| defs.contains_key(&id)));
+    if !conjuncts.iter().any(uses_def) {
+        return false;
+    }
+    let target_parts = split_conjunction(target_pred.clone());
+    let Some(target_keys) = target_parts
+        .iter()
+        .map(|part| ExprKey::with_index(part, index))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    let mut available: HashSet<ExprKey> = conjuncts
+        .iter()
+        .filter_map(|c| ExprKey::with_index(c, index))
+        .collect();
+    for c in conjuncts {
+        if !uses_def(c) {
+            continue;
+        }
+        let mut budget = MAX_SUBSTITUTED_PREDICATE_NODES;
+        let mut exceeded = false;
+        let expanded = transform_expr_up(c.clone(), &mut |e| {
+            if exceeded {
+                return Ok(Transformed::no(e));
+            }
+            if let Some(id) = column_id(&e)
+                && let Some(&replacement) = defs.get(&id)
+            {
+                let mut added = 0usize;
+                replacement.any_expr(&mut |_| {
+                    added += 1;
+                    added > budget
+                });
+                if added > budget {
+                    exceeded = true;
+                    return Ok(Transformed::no(e));
+                }
+                budget -= added;
+                return Ok(Transformed::yes(replacement.clone()));
+            }
+            Ok(Transformed::no(e))
+        });
+        if exceeded {
+            continue;
+        }
+        let Ok(expanded) = expanded else {
+            continue;
+        };
+        if !state.reserve_copy(predicate_bytes(&expanded.data)) {
+            return false;
+        }
+        let canonical =
+            super::canonicalize::canonicalize_expr_with_index(expanded.data, schema, index, None)
+                .map(|r| r.data)
+                .ok();
+        let Some(canonical) = canonical else {
+            continue;
+        };
+        for part in split_conjunction(canonical) {
+            if let Some(key) = ExprKey::with_index(&part, index) {
+                available.insert(key);
+            }
+        }
+    }
+    target_keys.iter().all(|k| available.contains(k))
+}
+
 fn check_enforced(
     plan: &LogicalPlan,
     proof: Proof<'_>,
@@ -1903,18 +2030,21 @@ fn check_enforced(
             // `Canonicalize` has already reordered/folded so multi-pass pushdown and
             // CTE filter propagation converge without re-emitting equivalent terms.
             let index = SchemaSlotIndex::new(&schema);
-            if let Ok(canon) = super::canonicalize::canonicalize_expr_with_index(
+            let canon_res = super::canonicalize::canonicalize_expr_with_index(
                 pred.clone(),
                 &schema,
                 &index,
                 None,
-            ) && canon.transformed
+            )
+            .ok();
+            if let Some(ref canon) = canon_res
+                && canon.transformed
                 && !same_physical_expr(&canon.data, pred)
             {
                 if matches!(canon.data, Expr::Literal(ScalarValue::Boolean(true))) {
                     return Enforced::Yes;
                 }
-                let canon_parts = split_conjunction(canon.data);
+                let canon_parts = split_conjunction(canon.data.clone());
                 let stored: HashSet<_> = conjuncts
                     .iter()
                     .filter_map(|c| ExprKey::with_index(c, &index))
@@ -1943,6 +2073,11 @@ fn check_enforced(
                         return Enforced::Yes;
                     }
                 }
+            }
+            let target_expr = canon_res.as_ref().map_or(pred, |c| &c.data);
+            if filter_matches_narrowed_join(input, &conjuncts, target_expr, &schema, &index, state)
+            {
+                return Enforced::Yes;
             }
             if let Some(pred_slot) = leading_column_slot(pred, &schema)
                 && conjuncts

@@ -14,10 +14,9 @@ Sort: [region ASC NULLS LAST]
    └─ Join (LeftSemi): on=[], filter=(region IS NOT DISTINCT FROM region)
       ├─ Aggregate: groupBy=[[region]], aggr=[[]]
       │  └─ Project: [region]
-      │     └─ Join (Inner): on=[k = id]
-      │        ├─ Aggregate: groupBy=[[k]], aggr=[[]]
-      │        │  └─ TableScan: rep_fact projection=[k]
-      │        └─ TableScan: dim projection=[id, region]
+      │     └─ Join (LeftSemi): on=[id = k]
+      │        ├─ TableScan: dim projection=[id, region]
+      │        └─ TableScan: rep_fact projection=[k]
       └─ TableScan: dim projection=[region]
 
 
@@ -38,18 +37,18 @@ Sort: [region ASC NULLS LAST]
    └─ Join (LeftSemi): on=[], filter=(region IS NOT DISTINCT FROM region)
       ├─ Aggregate: groupBy=[[region]], aggr=[[]]
       │  └─ Project: [region]
-      │     └─ Join (Inner): on=[k = id]
-      │        ├─ Aggregate: groupBy=[[k]], aggr=[[]]
-      │        │  └─ Filter: (flag = 1)
-      │        │     └─ TableScan: rep_fact projection=[k, flag], filters=[(flag = 1)]
-      │        └─ TableScan: dim projection=[id, region]
+      │     └─ Join (LeftSemi): on=[id = k]
+      │        ├─ TableScan: dim projection=[id, region]
+      │        └─ Project: [k]
+      │           └─ Filter: (flag = 1)
+      │              └─ TableScan: rep_fact projection=[k, flag], filters=[(flag = 1)]
       └─ Aggregate: groupBy=[[region]], aggr=[[]]
          └─ Project: [region]
-            └─ Join (Inner): on=[k = id]
-               ├─ Aggregate: groupBy=[[k]], aggr=[[]]
-               │  └─ Filter: (flag = 0)
-               │     └─ TableScan: rep_fact projection=[k, flag], filters=[(flag = 0)]
-               └─ TableScan: dim projection=[id, region]
+            └─ Join (LeftSemi): on=[id = k]
+               ├─ TableScan: dim projection=[id, region]
+               └─ Project: [k]
+                  └─ Filter: (flag = 0)
+                     └─ TableScan: rep_fact projection=[k, flag], filters=[(flag = 0)]
 
 
 == negative_except_does_not_shrink_left

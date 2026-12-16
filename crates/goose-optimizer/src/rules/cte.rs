@@ -177,7 +177,13 @@ pub(crate) fn topo_sort_ctes(ctes: Vec<CteDef>) -> Vec<CteDef> {
     order.into_iter().filter_map(|i| slots[i].take()).collect()
 }
 
-/// Repeated consumers of a scan can each push their own predicates and projections.
+/// Repeated consumers of a scan can each push their own predicates and projections,
+/// unless the scan carries a computed scalar-function filter that `CommonSubplans`
+/// intentionally buffers as a shared CTE.
+fn has_computed_filter_expr(expr: &Expr) -> bool {
+    expr.any_expr(&mut |node| matches!(node, Expr::ScalarFunction { .. }))
+}
+
 fn is_inlineable_scan(mut plan: &LogicalPlan, allow_registry: bool) -> bool {
     let safe_expr = |e: &Expr, schema: &goose_ir::Schema| {
         if allow_registry {
@@ -190,10 +196,14 @@ fn is_inlineable_scan(mut plan: &LogicalPlan, allow_registry: bool) -> bool {
         match plan {
             LogicalPlan::TableScan(scan) => {
                 return scan.limit.is_none()
-                    && scan.filters.iter().all(|e| safe_expr(e, &scan.schema));
+                    && scan
+                        .filters
+                        .iter()
+                        .all(|e| safe_expr(e, &scan.schema) && !has_computed_filter_expr(e));
             }
             LogicalPlan::Filter { input, predicate }
-                if safe_expr(predicate, &input.schema_ref()) =>
+                if safe_expr(predicate, &input.schema_ref())
+                    && !has_computed_filter_expr(predicate) =>
             {
                 plan = input
             }

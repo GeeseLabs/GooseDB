@@ -194,8 +194,9 @@ WithCtes
 │                 ├─ Aggregate: groupBy=[[__subquery_1]], aggr=[[]]
 │                 │  └─ Project: [k AS __subquery_1]
 │                 │     └─ CteRef 2
-│                 └─ Filter: (flag = 1)
-│                    └─ TableScan: metrics projection=[grp, flag], filters=[(flag = 1)]
+│                 └─ Project: [grp]
+│                    └─ Filter: (flag = 1)
+│                       └─ TableScan: metrics projection=[grp, flag], filters=[(flag = 1)]
 └─ Body:
    └─ Sort: [id ASC NULLS LAST, qty ASC NULLS LAST]
       └─ UnionAll

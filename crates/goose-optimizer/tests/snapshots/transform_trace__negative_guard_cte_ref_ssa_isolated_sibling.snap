@@ -43,12 +43,8 @@ WithCtes
 [post-layout iter 2] FinalProjectionPruning (unchanged)
 [post-layout iter 2] RedundantElimination (unchanged)
 [post-layout iter 2] NarrowJoinProject (unchanged)
-[post-layout iter 2] FinalProjectionPruning (unchanged)
-[post-layout iter 2] RedundantElimination (unchanged)
-[post-layout iter 2] NarrowJoinProject (unchanged)
 [post-layout iter 2] EagerDistinctPushdown (unchanged)
-[post-layout iter 2] FinalProjectionPruning (unchanged)
-[post-layout iter 2] RedundantElimination (unchanged)
+[post-layout iter 2] Canonicalize (unchanged) [verify: ok]
 (0 passes modified the plan)
 
 == Final Logical Plan == [verify: ok]

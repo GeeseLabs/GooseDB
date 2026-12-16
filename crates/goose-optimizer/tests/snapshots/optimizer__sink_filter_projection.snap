@@ -1,11 +1,13 @@
 ---
-source: crates/goose-optimizer/src/tests.rs
-expression: opt.plan.display_tree()
+source: crates/goose-optimizer/tests/optimizer.rs
+expression: tree
 ---
 Sink: target='/tmp/sink_out', format=Parquet, mode=Overwrite, profile=FastQuery, partition_by=[c_mktsegment]
 └─ Project: [o_orderkey, 'BUILDING' AS c_mktsegment]
    └─ Join (Inner): on=[o_custkey = c_custkey]
-      ├─ Filter: (o_totalprice > 150)
-      │  └─ TableScan: orders projection=[o_orderkey, o_custkey, o_totalprice], filters=[(o_totalprice > 150)]
-      └─ Filter: (c_mktsegment = 'BUILDING')
-         └─ TableScan: customer projection=[c_custkey, c_mktsegment], filters=[(c_mktsegment = 'BUILDING')]
+      ├─ Project: [o_orderkey, o_custkey]
+      │  └─ Filter: (o_totalprice > 150)
+      │     └─ TableScan: orders projection=[o_orderkey, o_custkey, o_totalprice], filters=[(o_totalprice > 150)]
+      └─ Project: [c_custkey]
+         └─ Filter: (c_mktsegment = 'BUILDING')
+            └─ TableScan: customer projection=[c_custkey, c_mktsegment], filters=[(c_mktsegment = 'BUILDING')]
