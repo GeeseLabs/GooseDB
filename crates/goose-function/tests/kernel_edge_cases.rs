@@ -1291,7 +1291,7 @@ fn with_layout(rng: &mut Rng, dt: &DataType, rows: &[ScalarValue], layout: Layou
             let mut values: Vec<ScalarValue> = rows.iter().rev().cloned().collect();
             values.push(rows[0].clone());
             Vector::Dictionary(DictionaryVector {
-                values: std::sync::Arc::new(column(dt, &values)),
+                values: std::sync::Arc::new(column(dt, &values).to_flat()),
                 indices: AlignedBuffer::from_slice(
                     &(0..n).map(|r| (n - 1 - r) as u32).collect::<Vec<_>>(),
                 ),
@@ -2294,7 +2294,7 @@ fn dictionary_results_share_codes_and_keep_outer_nulls_and_selection() {
     let codes = AlignedBuffer::from_slice(&[0, 1, 0, 2, 1, 1, 0, 2, 0]);
     let input = Vector::Dictionary(DictionaryVector {
         indices: codes.clone(),
-        values: values.into(),
+        values: values.to_flat().into(),
         nulls: Some(Bitmap::from_bools(&[
             true, true, false, true, true, false, true, true, true,
         ])),
@@ -2340,7 +2340,7 @@ fn dictionary_errors_follow_active_row_order_and_ignore_unused_values() {
     let values = column(&DataType::Utf8, &[utf8("f"), utf8("zz"), utf8("F0")]);
     let input = Vector::Dictionary(DictionaryVector {
         indices: AlignedBuffer::from_slice(&[1, 0, 2, 2, 2, 2, 2, 2, 2]),
-        values: values.into(),
+        values: values.to_flat().into(),
         nulls: None,
     });
     let decode = |mask| {
@@ -2394,7 +2394,7 @@ fn assert_dictionary_matches_flat(
             nulls: Some(Bitmap::from_bools(
                 &(0..n).map(|_| rng.below(5) != 0).collect::<Vec<_>>(),
             )),
-            values: column(dt, &entries).into(),
+            values: column(dt, &entries).to_flat().into(),
         });
         let flat = Vector::Flat(dictionary.to_flat());
         let constants: Vec<_> = rest
@@ -2441,7 +2441,7 @@ fn dictionary_kernels_propagate_nulls_for_each_result_type() {
         let entries = column(&dt, &[value.clone(), ScalarValue::Null(dt.clone())]);
         let input = Vector::Dictionary(DictionaryVector {
             indices: AlignedBuffer::from_slice(&[0, 0, 1, 0, 1, 0]),
-            values: entries.into(),
+            values: entries.to_flat().into(),
             nulls: Some(Bitmap::from_bools(&[true, false, true, true, true, true])),
         });
         let constants: Vec<_> = params

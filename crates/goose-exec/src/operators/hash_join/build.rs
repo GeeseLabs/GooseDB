@@ -230,11 +230,11 @@ fn concat_utf8_parallel(
                 });
             }
             Vector::Dictionary(dict) => {
-                let Vector::Flat(FlatVector::Utf8 {
+                let FlatVector::Utf8 {
                     views,
                     buffers,
                     nulls: val_nulls,
-                }) = dict.values.as_ref()
+                } = dict.values.as_ref()
                 else {
                     return Ok(None);
                 };
@@ -257,9 +257,9 @@ fn concat_utf8_parallel(
                 });
             }
             Vector::Constant(cv) => {
-                let view = if cv.value.is_null() {
+                let view = if cv.value().is_null() {
                     None
-                } else if let ScalarValue::Utf8(s) = &cv.value {
+                } else if let ScalarValue::Utf8(s) = cv.value() {
                     let bytes = s.as_bytes();
                     if bytes.len() <= StringView::INLINE_MAX {
                         Some(StringView::new_inline(bytes))
@@ -2217,26 +2217,48 @@ mod tests {
             ScalarValue::Variant(goose_ir::VariantValue::string(&"v".repeat(1 << 20)).unwrap()),
             1,
         ));
-        for value in [
-            values.clone(),
-            Arc::new(Vector::new_constant(
-                ScalarValue::Utf8("s".repeat(1 << 20)),
-                1,
-            )),
-            Arc::new(Vector::new_constant(
-                ScalarValue::Binary(vec![0; 1 << 20]),
-                1,
-            )),
+        // Identical constants share their Arc<ScalarValue> payload with 0 concat bytes,
+        // while distinct constants materialize into a flat buffer (>= 1 MiB).
+        for (a, b) in [
+            (
+                values.clone(),
+                Arc::new(Vector::new_constant(
+                    ScalarValue::Variant(
+                        goose_ir::VariantValue::string(&"w".repeat(1 << 20)).unwrap(),
+                    ),
+                    1,
+                )),
+            ),
+            (
+                Arc::new(Vector::new_constant(
+                    ScalarValue::Utf8("s".repeat(1 << 20)),
+                    1,
+                )),
+                Arc::new(Vector::new_constant(
+                    ScalarValue::Utf8("t".repeat(1 << 20)),
+                    1,
+                )),
+            ),
+            (
+                Arc::new(Vector::new_constant(
+                    ScalarValue::Binary(vec![0; 1 << 20]),
+                    1,
+                )),
+                Arc::new(Vector::new_constant(
+                    ScalarValue::Binary(vec![1; 1 << 20]),
+                    1,
+                )),
+            ),
         ] {
-            let bytes = estimate_column_concat_bytes(
-                &value.data_type(),
-                &[value.clone(), value.clone()],
-                2,
+            assert_eq!(
+                estimate_column_concat_bytes(&a.data_type(), &[a.clone(), a.clone()], 2),
+                0
             );
+            let bytes = estimate_column_concat_bytes(&a.data_type(), &[a, b], 2);
             assert!(bytes >= 1 << 20);
         }
         let dict = Arc::new(Vector::Dictionary(DictionaryVector {
-            values,
+            values: Arc::new(values.to_flat()),
             indices: AlignedBuffer::new_filled(0, 4096),
             nulls: None,
         }));
@@ -2287,13 +2309,16 @@ mod tests {
     #[test]
     fn parallel_utf8_build_copy_matches_serial_bit_for_bit_on_mixed_ool_dict_and_nulls() {
         // Shared out-of-line dictionary values (including an inner NULL at code 2).
-        let dict_vals = Arc::new(make_utf8_batch(&[
-            Some("short"),
-            Some("dictionary_out_of_line_payload_alpha_0001"),
-            None,
-            Some("dictionary_out_of_line_payload_beta_0002"),
-            Some("x"),
-        ]));
+        let dict_vals = Arc::new(
+            make_utf8_batch(&[
+                Some("short"),
+                Some("dictionary_out_of_line_payload_alpha_0001"),
+                None,
+                Some("dictionary_out_of_line_payload_beta_0002"),
+                Some("x"),
+            ])
+            .to_flat(),
+        );
 
         // Build >40 batches totaling >120k rows with unaligned lengths so parallel bitmap stitching
         // crosses arbitrary non-word bit offsets and exercises all workers.
@@ -2394,11 +2419,14 @@ mod tests {
             Field::new("mixed_utf8", DataType::Utf8, true),
             Field::new("nonnull_utf8", DataType::Utf8, false),
         ]));
-        let nonnull_dict_vals = Arc::new(make_utf8_batch(&[
-            Some("US"),
-            Some("CANADA_LONG_COUNTRY_NAME"),
-            Some("GERMANY_LONG_COUNTRY_NAME"),
-        ]));
+        let nonnull_dict_vals = Arc::new(
+            make_utf8_batch(&[
+                Some("US"),
+                Some("CANADA_LONG_COUNTRY_NAME"),
+                Some("GERMANY_LONG_COUNTRY_NAME"),
+            ])
+            .to_flat(),
+        );
         let mut row_batches = Vec::new();
         let mut next_sk = 0i32;
         for (i, utf8_col) in col_batches.into_iter().enumerate() {
@@ -2461,7 +2489,7 @@ mod tests {
         for i in 0..4_000 {
             b.append_str(&format!("very_long_sparse_dictionary_entry_{i:06}_padding"));
         }
-        let dict_vals = Arc::new(Vector::Flat(b.finish()));
+        let dict_vals = Arc::new(b.finish());
         let make_sparse = || {
             Vector::Dictionary(DictionaryVector {
                 values: Arc::clone(&dict_vals),

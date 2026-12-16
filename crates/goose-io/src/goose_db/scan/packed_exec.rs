@@ -1101,10 +1101,10 @@ pub(in crate::goose_db) fn try_eval_page_predicates_packed(
                 return Ok(Some((sel, None)));
             }
             if need_output_vector && matches!(null_hdr, NullHeader::NoNulls) {
-                let vec = Vector::Constant(ConstantVector {
-                    value: kind.constant_scalar(raw_bits),
-                    len: num_rows,
-                });
+                let vec = Vector::Constant(ConstantVector::new(
+                    kind.constant_scalar(raw_bits),
+                    num_rows,
+                ));
                 return Ok(Some((sel, Some(vec))));
             }
             Ok(Some((sel, None)))
@@ -1361,10 +1361,10 @@ fn eval_packed_u64(
             if need_output_vector && matches!(null_hdr, NullHeader::NoNulls) {
                 return Ok(Some((
                     sel,
-                    Some(Vector::Constant(ConstantVector {
-                        value: ScalarValue::UInt64(v),
-                        len: num_rows,
-                    })),
+                    Some(Vector::Constant(ConstantVector::new(
+                        ScalarValue::UInt64(v),
+                        num_rows,
+                    ))),
                 )));
             }
             Ok(Some((sel, None)))

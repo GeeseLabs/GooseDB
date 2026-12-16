@@ -173,11 +173,11 @@ pub(super) fn filter_compiled(
             nulls: nulls.as_ref(),
         },
         Vector::Dictionary(dict) => {
-            let Vector::Flat(FlatVector::Utf8 {
+            let FlatVector::Utf8 {
                 views,
                 nulls: value_nulls,
                 ..
-            }) = dict.values.as_ref()
+            } = dict.values.as_ref()
             else {
                 return Ok(batch);
             };
@@ -188,9 +188,9 @@ pub(super) fn filter_compiled(
                 value_nulls: value_nulls.as_ref(),
             }
         }
-        Vector::Constant(cv) if cv.value.is_null() => PartitionKey::ConstantNull,
+        Vector::Constant(cv) if cv.value().is_null() => PartitionKey::ConstantNull,
         Vector::Constant(cv) => {
-            let ScalarValue::Utf8(s) = &cv.value else {
+            let ScalarValue::Utf8(s) = cv.value() else {
                 return Ok(batch);
             };
             if s.len() > StringView::INLINE_MAX {
@@ -409,7 +409,8 @@ mod tests {
                     ScalarValue::Utf8("a very long out of line category".into()),
                 ],
             )
-            .unwrap(),
+            .unwrap()
+            .to_flat(),
         );
         let mk_scores = |vals: &[Option<i128>]| {
             Arc::new(

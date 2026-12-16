@@ -42,7 +42,11 @@ fn group_by_ten_dictionary_values(bencher: Bencher) {
     let keys: Vec<_> = (0..10)
         .map(|i| ScalarValue::Utf8(format!("dictionary entry {i}")))
         .collect();
-    let values = Arc::new(Vector::from_scalars(&DataType::Utf8, &keys).unwrap());
+    let values = Arc::new(
+        Vector::from_scalars(&DataType::Utf8, &keys)
+            .unwrap()
+            .to_flat(),
+    );
     let batch = RowVector::new(
         schema.clone(),
         vec![Arc::new(Vector::Dictionary(DictionaryVector {

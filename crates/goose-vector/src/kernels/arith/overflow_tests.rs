@@ -570,12 +570,12 @@ fn adjusted_decimal_product_single_pass_matches_checked_and_falls_back() {
 fn decimal_dict(values: &[i128], codes: &[u32], nulls: Option<Bitmap>) -> Vector {
     Vector::Dictionary(DictionaryVector {
         indices: crate::AlignedBuffer::from_slice(codes),
-        values: Arc::new(Vector::Flat(FlatVector::Decimal128 {
+        values: Arc::new(FlatVector::Decimal128 {
             values: crate::AlignedBuffer::from_slice(values),
             precision: 15,
             scale: 2,
             nulls: None,
-        })),
+        }),
         nulls,
     })
 }
@@ -649,10 +649,10 @@ fn unreferenced_dictionary_entries_cannot_raise_errors() {
     // Entry 0 overflows on addition and no row references it.
     let wide = Vector::Dictionary(DictionaryVector {
         indices: crate::AlignedBuffer::from_slice(&codes),
-        values: Arc::new(Vector::Flat(FlatVector::Int64 {
+        values: Arc::new(FlatVector::Int64 {
             values: crate::AlignedBuffer::from_slice(&[i64::MAX, 1, 2]),
             nulls: None,
-        })),
+        }),
         nulls: None,
     });
     let one = Vector::new_constant(ScalarValue::Int64(1), n);
@@ -680,10 +680,10 @@ fn unreferenced_dictionary_entries_cannot_raise_errors() {
     zero_codes[9] = 0;
     let zero = Vector::Dictionary(DictionaryVector {
         indices: crate::AlignedBuffer::from_slice(&zero_codes),
-        values: Arc::new(Vector::Flat(FlatVector::Int64 {
+        values: Arc::new(FlatVector::Int64 {
             values: crate::AlignedBuffer::from_slice(&[0, 3, 4]),
             nulls: None,
-        })),
+        }),
         nulls: None,
     });
     let int_ten = Vector::new_constant(ScalarValue::Int64(10), n);
@@ -695,10 +695,10 @@ fn unreferenced_dictionary_entries_cannot_raise_errors() {
     max_codes[11] = 0;
     let overflow = Vector::Dictionary(DictionaryVector {
         indices: crate::AlignedBuffer::from_slice(&max_codes),
-        values: Arc::new(Vector::Flat(FlatVector::Int64 {
+        values: Arc::new(FlatVector::Int64 {
             values: crate::AlignedBuffer::from_slice(&[i64::MAX, 1, 2]),
             nulls: None,
-        })),
+        }),
         nulls: None,
     });
     let err = eval_binary(&overflow, BinaryOp::Add, &one).unwrap_err();
@@ -751,12 +751,12 @@ fn decimal_dictionary_operands_match_flattened_operands() {
     // Overflow on a referenced dictionary entry is reported as for a flat operand.
     let huge = Vector::Dictionary(DictionaryVector {
         indices: crate::AlignedBuffer::from_slice(&[0u32, 1, 0]),
-        values: Arc::new(Vector::Flat(FlatVector::Decimal128 {
+        values: Arc::new(FlatVector::Decimal128 {
             values: crate::AlignedBuffer::from_slice(&[10_i128.pow(38) - 1, 1]),
             precision: 38,
             scale: 0,
             nulls: None,
-        })),
+        }),
         nulls: None,
     });
     let column = Vector::Flat(FlatVector::Decimal128 {

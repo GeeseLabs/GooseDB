@@ -1957,10 +1957,9 @@ impl<'a> TextOutput<'a> {
                     .get(h_idx)
                     .cloned()
                     .unwrap_or_else(|| ScalarValue::Null(dt.clone()));
-                columns.push(Arc::new(Vector::Constant(ConstantVector {
-                    value: sv,
-                    len: num_rows,
-                })));
+                columns.push(Arc::new(Vector::Constant(ConstantVector::new(
+                    sv, num_rows,
+                ))));
             }
         }
         for &(phys, leaf) in &self.extra_leaves {

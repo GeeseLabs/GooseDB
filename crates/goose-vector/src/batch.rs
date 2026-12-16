@@ -325,7 +325,7 @@ impl RowVector {
         fn vector_logical_bytes(v: &Vector) -> usize {
             match v {
                 Vector::Constant(c) => {
-                    16 + match &c.value {
+                    16 + match c.value() {
                         ScalarValue::Utf8(s) => s.len(),
                         ScalarValue::Binary(b) => b.len(),
                         ScalarValue::Variant(v) => v.as_bytes().len(),
@@ -336,7 +336,7 @@ impl RowVector {
                     if d.values.len() <= d.indices.len() {
                         d.indices.len() * 4
                             + d.nulls.as_ref().map_or(0, |b| b.len().div_ceil(8))
-                            + vector_logical_bytes(&d.values)
+                            + vector_logical_bytes(&d.values.to_vector())
                     } else {
                         v.decoded_bytes()
                     }
@@ -506,7 +506,8 @@ mod decoded_size_tests {
                     ScalarValue::Utf8("out-of-line-entry-beta-123".into()),
                 ],
             )
-            .unwrap(),
+            .unwrap()
+            .to_flat(),
         );
         let indices: Vec<u32> = (0..len).map(|i| (i % 3) as u32).collect();
         let dict_vec = Vector::Dictionary(crate::vector::DictionaryVector {
@@ -536,7 +537,8 @@ mod decoded_size_tests {
                     .map(|i| ScalarValue::Utf8(format!("long_shared_dictionary_payload_{i:06}")))
                     .collect::<Vec<_>>(),
             )
-            .unwrap(),
+            .unwrap()
+            .to_flat(),
         );
         let sparse_dict = Arc::new(Vector::Dictionary(crate::vector::DictionaryVector {
             values: dict_vals,

@@ -547,11 +547,11 @@ pub(super) fn encode_with_drivers(
             )
         }
         Vector::Dictionary(dict) => {
-            let Vector::Flat(FlatVector::Utf8 {
+            let FlatVector::Utf8 {
                 views,
                 buffers,
                 nulls: val_nulls,
-            }) = dict.values.as_ref()
+            } = dict.values.as_ref()
             else {
                 return None;
             };
@@ -662,7 +662,7 @@ pub(super) fn encode_with_drivers(
             )
         }
         Vector::Constant(cv) => {
-            let ScalarValue::Utf8(label) = &cv.value else {
+            let ScalarValue::Utf8(label) = cv.value() else {
                 return None;
             };
             if cv.len == 0 {

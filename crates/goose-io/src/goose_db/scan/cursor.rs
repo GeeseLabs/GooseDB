@@ -1195,10 +1195,10 @@ impl GooseMorselCursor {
                         }
                         parts.push(part);
                     } else {
-                        parts.push(Vector::Constant(ConstantVector {
-                            value: ScalarValue::Null(decode_field.data_type.clone()),
-                            len: sb.num_rows as usize,
-                        }));
+                        parts.push(Vector::Constant(ConstantVector::new(
+                            ScalarValue::Null(decode_field.data_type.clone()),
+                            sb.num_rows as usize,
+                        )));
                     }
                 }
                 let combined = if parts.len() == 1 {

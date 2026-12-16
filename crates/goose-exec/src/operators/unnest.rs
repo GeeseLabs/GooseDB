@@ -375,10 +375,7 @@ impl UnnestOp {
         emit: &mut impl FnMut(RowVector) -> exn::Result<(), ExecError>,
     ) -> exn::Result<bool, ExecError> {
         let dict_len = dict.values.len();
-        if dict_len == 0
-            || dict_len > active / 2
-            || !matches!(dict.values.as_ref(), Vector::Flat(_))
-        {
+        if dict_len == 0 || dict_len > active / 2 {
             return Ok(false);
         }
         let (valid_rows, used_codes) = dict.active_codes(
@@ -456,7 +453,7 @@ impl UnnestOp {
         drop(seen);
         drop(scratch);
 
-        let elem_values = Arc::new(Vector::Flat(elem_builder.finish()));
+        let elem_values = Arc::new(elem_builder.finish());
         let with_ordinality = self.fields.len() > 1;
         let cap = self.batch_size.min(4096);
         let mut row_indices = Vec::with_capacity(cap);
@@ -616,24 +613,8 @@ impl UnnestOp {
 fn take_input_columns(input: &RowVector, out_cols: usize, rows: &[u32]) -> Vec<Arc<Vector>> {
     // Share input payloads across each repeat of a row, including variable-length constants.
     let mut columns = Vec::with_capacity(out_cols);
-    let mut constant_indices: Option<AlignedBuffer<u32>> = None;
     for values in &input.columns {
-        let gathered = match values.as_ref() {
-            Vector::Constant(c)
-                if matches!(c.value, ScalarValue::Variant(_) | ScalarValue::Utf8(_)) =>
-            {
-                let indices = constant_indices
-                    .get_or_insert_with(|| AlignedBuffer::from_slice(rows))
-                    .clone();
-                Vector::Dictionary(DictionaryVector {
-                    indices,
-                    values: values.clone(),
-                    nulls: None,
-                })
-            }
-            _ => values.take_shared(rows),
-        };
-        columns.push(Arc::new(gathered));
+        columns.push(Arc::new(values.take_shared(rows)));
     }
     columns
 }
@@ -761,7 +742,7 @@ mod tests {
         ]));
         let dict_vec = Vector::Dictionary(DictionaryVector {
             indices: AlignedBuffer::from_slice(&indices),
-            values: Arc::new(dict_vals),
+            values: Arc::new(dict_vals.to_flat()),
             nulls: Some(row_nulls),
         });
         let flat_vec = Vector::Flat(dict_vec.to_flat());
@@ -841,7 +822,8 @@ mod tests {
                         ScalarValue::Variant(parse_json(r#"{"not":"array"}"#).unwrap()),
                     ],
                 )
-                .unwrap(),
+                .unwrap()
+                .to_flat(),
             ),
             nulls: None,
         });
@@ -866,7 +848,8 @@ mod tests {
                     &DataType::Variant,
                     &[ScalarValue::Variant(parse_json(&big_elem).unwrap())],
                 )
-                .unwrap(),
+                .unwrap()
+                .to_flat(),
             ),
             nulls: None,
         });

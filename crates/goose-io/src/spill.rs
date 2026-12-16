@@ -862,25 +862,29 @@ mod tests {
             DataType::Utf8,
             false,
         )]));
-        let distinct: Vec<_> = (0..64)
+        let distinct: Vec<_> = (0..1000)
             .map(|i| ScalarValue::Utf8(format!("{i}{}", "a".repeat(1024))))
             .collect();
-        let dictionary = Arc::new(Vector::from_scalars(&DataType::Utf8, &distinct).unwrap());
+        let dictionary = Vector::from_scalars(&DataType::Utf8, &distinct).unwrap();
         // A slice has fewer rows than the dictionary, so the frame encoder
-        // materializes the referenced values. Exercise a nested repeated value.
-        let inner = Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
-            indices: goose_vector::AlignedBuffer::from_slice(
-                &(0..1000).map(|i| i % 64).collect::<Vec<_>>(),
+        // materializes the referenced values. Exercise composed dictionary values.
+        let inner = Vector::from_dictionary(
+            goose_vector::AlignedBuffer::from_slice(
+                &(0..1000).map(|i| i % 1000).collect::<Vec<_>>(),
             ),
-            values: dictionary,
-            nulls: None,
-        }));
+            dictionary,
+            None,
+        )
+        .unwrap();
         let indices: Vec<_> = (0..600u32).map(|i| i % 7).collect();
-        let col = Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
-            indices: goose_vector::AlignedBuffer::from_slice(&indices),
-            values: inner,
-            nulls: None,
-        }));
+        let col = Arc::new(
+            Vector::from_dictionary(
+                goose_vector::AlignedBuffer::from_slice(&indices),
+                inner,
+                None,
+            )
+            .unwrap(),
+        );
         let selection = goose_vector::SelectivityVector::from_bitmap(
             goose_vector::Bitmap::from_bools(&(0..600).map(|i| i % 2 == 1).collect::<Vec<_>>()),
         );

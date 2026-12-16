@@ -19,7 +19,6 @@ use goose_ir::VariantValue;
 use goose_ir::hash::TableSet;
 use goose_ir::types::canonical_f32_bits;
 use goose_ir::types::canonical_f64_bits;
-use goose_vector::DictionaryVector;
 use goose_vector::MutableBitmap;
 
 use super::*;
@@ -276,43 +275,38 @@ impl CompiledInSet {
     }
 
     pub(super) fn probe(&self, input: &Vector, row: usize) -> Option<bool> {
-        let (source, r) = input.decoded_row(row)?;
-        let found = match source {
-            Vector::Flat(flat) => self.keys.flat(flat, r),
-            Vector::Constant(c) => self.keys.scalar(&c.value),
-            Vector::Dictionary(_) => unreachable!("decoded row"),
+        let found = match input.decoded_row(row)? {
+            goose_vector::DecodedRow::Flat(flat, r) => self.keys.flat(flat, r),
+            goose_vector::DecodedRow::Constant(sv) => self.keys.scalar(sv),
         };
         (found || !self.has_null).then_some(found != self.negated)
     }
 
     pub(super) fn projection_workspace(
         &self,
-        mut input: &Vector,
+        input: &Vector,
         active: Option<&SelectivityVector>,
     ) -> usize {
         if input.is_empty() || active.is_some_and(SelectivityVector::is_empty_selection) {
             return 0;
         }
-        let mut masked = active.is_some_and(|m| !m.is_all_selected());
-        let mut bytes = 0usize;
-        while let Vector::Dictionary(d) = input
-            && d.values.len() < input.len()
-        {
-            if masked && d.nulls.is_some() {
-                bytes = bytes.saturating_add(eval::bitmap_bytes(input.len()));
+        let masked = active.is_some_and(|m| !m.is_all_selected());
+        match input {
+            Vector::Dictionary(d) if d.values.len() < input.len() => {
+                let mut bytes = 0usize;
+                if masked && d.nulls.is_some() {
+                    bytes = bytes.saturating_add(eval::bitmap_bytes(input.len()));
+                }
+                let dict_bits = eval::bitmap_bytes(d.values.len());
+                // Used-code mask plus Boolean values and validity for the flat dictionary entries.
+                bytes.saturating_add(dict_bits.saturating_mul(3))
             }
-            // The used codes become the active mask for the next layer and
-            // may coexist with both its Boolean values and its validity.
-            input = &d.values;
-            bytes = bytes.saturating_add(eval::bitmap_bytes(input.len()));
-            masked = true;
+            Vector::Constant(_) => {
+                let bits = eval::bitmap_bytes(input.len());
+                bits * usize::from(masked && !input.is_empty() && self.probe(input, 0).is_some())
+            }
+            _ => 2 * eval::bitmap_bytes(input.len()),
         }
-        let bits = eval::bitmap_bytes(input.len());
-        bytes.saturating_add(if matches!(input, Vector::Constant(_)) {
-            bits * usize::from(masked && !input.is_empty() && self.probe(input, 0).is_some())
-        } else {
-            2 * bits
-        })
     }
 
     pub fn eval_vector(&self, input: &Vector, active: Option<&SelectivityVector>) -> Vector {
@@ -332,12 +326,10 @@ impl CompiledInSet {
             && d.values.len() < len
         {
             let (nulls, used) = d.active_codes(active.and_then(SelectivityVector::bitmap));
-            let values = self.eval_vector(&d.values, Some(&SelectivityVector::from_bitmap(used)));
-            return Vector::Dictionary(DictionaryVector {
-                indices: d.indices.clone(),
-                values: Arc::new(values),
-                nulls,
-            });
+            let values_vec = d.values.to_vector();
+            let values = self.eval_vector(&values_vec, Some(&SelectivityVector::from_bitmap(used)));
+            return Vector::from_dictionary(d.indices.clone(), values, nulls)
+                .expect("validated dictionary output");
         }
         boolean(len, |r| {
             if active.is_none_or(|m| m.is_selected(r)) {
@@ -353,14 +345,11 @@ impl CompiledInSet {
         if self.negated && self.has_null {
             return bytes;
         }
-        let mut layer = input;
-        while let Vector::Dictionary(d) = layer
-            && d.values.len() < layer.len()
+        if let Vector::Dictionary(d) = input
+            && d.values.len() < input.len()
         {
-            // The used-code mask and the result for those entries overlap
-            // the expanded selection. Probes read nested codes directly.
+            // The used-code mask and the result for those entries overlap the expanded selection.
             bytes = bytes.saturating_add(2 * eval::bitmap_bytes(d.values.len()));
-            layer = &d.values;
         }
         bytes
     }
@@ -390,7 +379,8 @@ impl CompiledInSet {
             && d.values.len() < len
         {
             let (_, used) = d.active_codes(active.and_then(SelectivityVector::bitmap));
-            let hits = self.eval_filter(&d.values, Some(&SelectivityVector::from_bitmap(used)));
+            let values_vec = d.values.to_vector();
+            let hits = self.eval_filter(&values_vec, Some(&SelectivityVector::from_bitmap(used)));
             return selected(len, active, |r| {
                 d.nulls.as_ref().is_none_or(|m| m.is_set(r))
                     && hits.is_selected(d.indices[r] as usize)
@@ -515,14 +505,15 @@ impl CompiledShortPrefix {
     fn probe<'a>(&'a self, input: &'a Vector) -> Option<impl Fn(usize) -> Option<bool> + 'a> {
         let (values, dict) = match input {
             Vector::Dictionary(d) => (d.values.as_ref(), Some(d)),
-            _ => (input, None),
+            Vector::Flat(f) => (f, None),
+            Vector::Constant(_) => return None,
         };
-        let Vector::Flat(FlatVector::Utf8 {
+        let FlatVector::Utf8 {
             views,
             buffers,
             nulls,
             ..
-        }) = values
+        } = values
         else {
             return None;
         };

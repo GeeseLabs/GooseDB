@@ -759,8 +759,6 @@ fn wide_keys_promote_and_duplicate_tail_folds_staged_rows() {
 
 #[test]
 fn radix_utf8_groups_preserve_slabs_and_merge_dictionary_nulls() {
-    use goose_vector::ConstantVector;
-
     use crate::operators::hash_agg::shared::SavedLocal;
 
     let long_const = "long_constant_grouping_value_exceeding_inline_limit";
@@ -780,10 +778,10 @@ fn radix_utf8_groups_preserve_slabs_and_merge_dictionary_nulls() {
     let radix_parts = shared::compute_radix_partitions(4, 56, None);
 
     let const_batch = |rows: usize| {
-        let key_col = Arc::new(Vector::Constant(ConstantVector {
-            value: ScalarValue::Utf8(long_const.to_owned()),
-            len: rows,
-        }));
+        let key_col = Arc::new(Vector::new_constant(
+            ScalarValue::Utf8(long_const.to_owned()),
+            rows,
+        ));
         RowVector::new(schema.clone(), vec![key_col]).unwrap()
     };
     let flat_batch = |rows: usize, tag: &str| {
@@ -819,7 +817,8 @@ fn radix_utf8_groups_preserve_slabs_and_merge_dictionary_nulls() {
                         ScalarValue::Null(DataType::Utf8),
                     ],
                 )
-                .unwrap(),
+                .unwrap()
+                .to_flat(),
             ),
             indices: vec![0, 1, 0].into(),
             nulls: Some(Bitmap::from_bools(&[false, true, true])),
@@ -911,7 +910,8 @@ fn compact_dictionary_groups_only_selected_codes_across_batches() {
                     ScalarValue::Utf8(name.into()),
                 ],
             )
-            .unwrap(),
+            .unwrap()
+            .to_flat(),
         );
         for period in [3, 5] {
             let dense = Arc::new(Vector::Dictionary(DictionaryVector {
@@ -929,7 +929,7 @@ fn compact_dictionary_groups_only_selected_codes_across_batches() {
             agg.ingest_batch(&mut state, &batch).unwrap();
         }
         let vec = Arc::new(Vector::Dictionary(DictionaryVector {
-            values: Arc::new(values),
+            values: Arc::new(values.to_flat()),
             indices: AlignedBuffer::from_slice(
                 &(0..256).map(|i| (i % 3) as u32).collect::<Vec<_>>(),
             ),
@@ -980,7 +980,11 @@ fn dictionary_pair_groups_use_observed_values_across_codebooks() {
         values.rotate_left(offset);
         let keys = [1, 3].map(|stride| {
             Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
-                values: Arc::new(Vector::from_scalars(&DataType::Utf8, &values).unwrap()),
+                values: Arc::new(
+                    Vector::from_scalars(&DataType::Utf8, &values)
+                        .unwrap()
+                        .to_flat(),
+                ),
                 indices: (0..2048u32)
                     .map(|r| r / stride % 5)
                     .collect::<Vec<_>>()
@@ -1795,7 +1799,7 @@ fn sparse_hits_can_use_row_scratch_when_slot_credit_would_fill_the_pool() {
     // A million physical dictionary indices point to the same 44 keys. Only the
     // first 22 indices are active. Exact admission must not expand that backing.
     let physical = 1 << 20;
-    let labels = Arc::clone(batch.column(0));
+    let labels = Arc::new(batch.column(0).to_flat());
     let dict = Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
         indices: (0..physical)
             .map(|i| (i % 44) as u32)
@@ -2774,7 +2778,7 @@ fn released_probe_scratch_invalidates_the_dictionary_group_cache() {
     )
     .unwrap();
     let words = ["a", "b", "c", "d"].map(|w| ScalarValue::Utf8(w.into()));
-    let values = Arc::clone(scalar_batch(schema.clone(), &[&words]).column(0));
+    let values = Arc::new(scalar_batch(schema.clone(), &[&words]).column(0).to_flat());
     let batch = |indices: [u32; 8]| {
         let keys = Vector::Dictionary(goose_vector::DictionaryVector {
             indices: indices.to_vec().into(),
@@ -2978,22 +2982,22 @@ fn raw_radix_narrow_decimal_flat_dict_constant_and_prepared_args_parity() {
                     Bitmap::from_bools(&(0..batch_rows).map(|i| i % 13 != 0).collect::<Vec<_>>());
                 let narrow = Arc::new(Vector::Dictionary(DictionaryVector {
                     indices: AlignedBuffer::from_slice(&indices),
-                    values: Arc::new(Vector::Flat(FlatVector::Int64 {
+                    values: Arc::new(FlatVector::Int64 {
                         values: AlignedBuffer::from_slice(&dict_vals),
                         nulls: None,
-                    })),
+                    }),
                     nulls: Some(valid.clone()),
                 }));
                 let wide = Arc::new(Vector::Dictionary(DictionaryVector {
                     indices: AlignedBuffer::from_slice(&indices),
-                    values: Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                    values: Arc::new(FlatVector::Decimal128 {
                         values: AlignedBuffer::from_fn(dict_vals.len(), |i| {
                             i128::from(dict_vals[i])
                         }),
                         precision: 15,
                         scale: 2,
                         nulls: None,
-                    })),
+                    }),
                     nulls: Some(valid),
                 }));
                 (narrow, wide)

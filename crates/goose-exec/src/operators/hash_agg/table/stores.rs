@@ -642,7 +642,7 @@ impl Utf8AggTable {
 // ---- RowKeyStore (multi-column + packed fixed-width fast path) -------------
 
 pub(crate) struct RowKeyStore {
-    pub(in super::super) dictionaries: [Weak<Vector>; 2],
+    pub(in super::super) dictionaries: [Weak<FlatVector>; 2],
     pub(in super::super) pair_groups: Vec<u32>,
     pub(in super::super) key_cols: Vec<StoredKeyCol>,
     pub(in super::super) key_types: Vec<DataType>,

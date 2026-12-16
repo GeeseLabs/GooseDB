@@ -188,7 +188,6 @@ impl ScalarFuncEntry {
         // used codes and reading the result through a level of indirection.
         if count == 0
             || too_dense
-            || !matches!(dict.values.as_ref(), Vector::Flat(_))
             || !(matches!(
                 self.func,
                 Upper
@@ -232,7 +231,7 @@ impl ScalarFuncEntry {
             ) || (self.func == Concat && dict.nulls.is_none()))
             || !rest
                 .iter()
-                .all(|v| matches!(v, Vector::Constant(c) if c.len >= count && !c.value.is_null()))
+                .all(|v| matches!(v, Vector::Constant(c) if c.len >= count && !c.value().is_null()))
         {
             return Ok(None);
         }
@@ -254,7 +253,8 @@ impl ScalarFuncEntry {
             drop(codes);
         }
         let selection = (!used.is_all_selected()).then_some(&used);
-        let input = dict.values.as_ref();
+        let input_vec = dict.values.to_vector();
+        let input = &input_vec;
         // On recoverable error, let the ordinary evaluator report the first failing input
         // row (physical dictionary order need not match logical row order). Non-recoverable
         // errors such as `MemoryLimitExceeded` propagate immediately without flattening.
@@ -281,11 +281,9 @@ impl ScalarFuncEntry {
             }
         };
         validity.transfer_to_scope();
-        Ok(Some(Vector::Dictionary(DictionaryVector {
-            indices: dict.indices.clone(),
-            values: Arc::new(values),
-            nulls: valid,
-        })))
+        let out_vec = Vector::from_dictionary(dict.indices.clone(), values, valid)
+            .map_err(FunctionError::from_vector)?;
+        Ok(Some(out_vec))
     }
 
     /// Preserve the SQL argument spans used by common-type and overload diagnostics.
@@ -1121,7 +1119,7 @@ impl FuncRegistry {
         let result = (entry.eval)(args, active, out_type, len)?;
         // Specialized scalar kernels may fold a batch to one broadcast value.
         // The registry exposes the same result validity as nonconstant inputs.
-        if matches!(&result, Vector::Constant(c) if !c.value.is_null()) {
+        if matches!(&result, Vector::Constant(c) if !c.value().is_null()) {
             return result
                 .with_active_rows(active.and_then(SelectivityVector::bitmap))
                 .map_err(FunctionError::from_vector);
@@ -1392,7 +1390,7 @@ fn eval_coalesce(
     }
     if let Some(first) = args
         .iter()
-        .find(|v| !matches!(v, Vector::Constant(c) if c.value.is_null()))
+        .find(|v| !matches!(v, Vector::Constant(c) if c.value().is_null()))
         && matches!(first, Vector::Constant(_))
     {
         return cast_vector_with_active(first, mask, &target_dt, false)
@@ -1424,7 +1422,7 @@ fn eval_coalesce(
     let mut parts = Vec::new();
     let mut written = 0u32;
     for &arg in args {
-        if matches!(arg, Vector::Constant(c) if c.value.is_null()) {
+        if matches!(arg, Vector::Constant(c) if c.value().is_null()) {
             continue;
         }
         let valid = arg.null_bitmap();
@@ -1543,7 +1541,7 @@ fn eval_nullif(
     } else {
         args[0].data_type()
     };
-    if matches!(args[0], Vector::Constant(c) if c.value.is_null()) {
+    if matches!(args[0], Vector::Constant(c) if c.value().is_null()) {
         return Ok(Vector::new_null(target_dt, len));
     }
     // Reuse the left payload and clear exactly the rows where equality is true.
@@ -1560,7 +1558,7 @@ fn eval_nullif(
         if let Vector::Constant(c) = args[0] {
             // A masked Boolean owns a values bitmap and borrows the keep mask.
             // Other non-null broadcasts store one copy and a code per row.
-            let payload = match &c.value {
+            let payload = match c.value() {
                 ScalarValue::Utf8(s) => s.len(),
                 ScalarValue::Binary(b) => b.len(),
                 _ => 0,

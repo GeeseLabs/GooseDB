@@ -1060,7 +1060,11 @@ fn scatter_deduplicates_shared_dictionary_slabs_and_compacts_remote_frames() {
     let dict_vals: Vec<ScalarValue> = (0..8_000)
         .map(|i| ScalarValue::Utf8(format!("shared_product_dictionary_label_{i:05}_payload")))
         .collect();
-    let shared_dict = Arc::new(Vector::from_scalars(&DataType::Utf8, &dict_vals).unwrap());
+    let shared_dict = Arc::new(
+        Vector::from_scalars(&DataType::Utf8, &dict_vals)
+            .unwrap()
+            .to_flat(),
+    );
     let schema = Arc::new(Schema::new(vec![
         Field::new("k", DataType::Utf8, false),
         Field::new("v", DataType::Int32, false),

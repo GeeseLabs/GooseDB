@@ -397,9 +397,8 @@ impl GooseMorselCursor {
 
 #[inline]
 fn extract_vec_i128(vec: &Vector, row: usize) -> Option<i128> {
-    let (base, r) = vec.decoded_row(row)?;
-    match base {
-        Vector::Constant(c) => match &c.value {
+    match vec.decoded_row(row)? {
+        goose_vector::DecodedRow::Constant(sv) => match sv {
             ScalarValue::Int8(v) => Some(i128::from(*v)),
             ScalarValue::Int16(v) => Some(i128::from(*v)),
             ScalarValue::Int32(v) | ScalarValue::Date32(v) => Some(i128::from(*v)),
@@ -411,7 +410,7 @@ fn extract_vec_i128(vec: &Vector, row: usize) -> Option<i128> {
             ScalarValue::Decimal128(v, ..) => Some(*v),
             _ => None,
         },
-        Vector::Flat(f) => match f {
+        goose_vector::DecodedRow::Flat(f, r) => match f {
             FlatVector::Int8 { values, .. } => Some(i128::from(values[r])),
             FlatVector::Int16 { values, .. } => Some(i128::from(values[r])),
             FlatVector::Int32 { values, .. } | FlatVector::Date32 { values, .. } => {
@@ -427,7 +426,6 @@ fn extract_vec_i128(vec: &Vector, row: usize) -> Option<i128> {
             FlatVector::Decimal128 { values, .. } => Some(values[r]),
             _ => None,
         },
-        Vector::Dictionary(_) => unreachable!("decoded_row unwraps dictionaries"),
     }
 }
 

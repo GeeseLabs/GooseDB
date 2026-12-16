@@ -98,20 +98,16 @@ pub(crate) fn decode_dict_column(
     column: &Vector,
     labels: &Arc<Vector>,
 ) -> exn::Result<Arc<Vector>, crate::ExecError> {
-    if matches!(column, Vector::Constant(c) if c.value.is_null()) {
+    if matches!(column, Vector::Constant(c) if c.value().is_null()) {
         return Ok(Arc::new(Vector::new_constant(
             ScalarValue::Null(DataType::Utf8),
             column.len(),
         )));
     }
     let (values, nulls) = widen_dict_indices(column)?;
-    Ok(Arc::new(Vector::Dictionary(
-        goose_vector::DictionaryVector {
-            indices: values,
-            values: Arc::clone(labels),
-            nulls,
-        },
-    )))
+    let out = Vector::from_dictionary(values, labels.as_ref().clone(), nulls)
+        .map_err(crate::ExecError::from_vector)?;
+    Ok(Arc::new(out))
 }
 
 fn widen_dict_indices(

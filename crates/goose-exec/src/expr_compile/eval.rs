@@ -20,7 +20,6 @@ use goose_function::BinaryOpEntry;
 use goose_function::ScalarFuncEntry;
 use goose_vector::AlignedBuffer;
 use goose_vector::Bitmap;
-use goose_vector::DictionaryVector;
 use goose_vector::MutableBitmap;
 use goose_vector::MutableBuffer;
 use goose_vector::QueryDeadline;
@@ -74,25 +73,34 @@ fn copy_try_rows(
     for (i, &row) in rows.iter().enumerate() {
         // Peel dictionaries without cloning constant payloads. NULL
         // rows already have a typed placeholder in the recovery buffer.
-        let Some((source, index)) = values.decoded_row(i) else {
+        let Some(decoded) = values.decoded_row(i) else {
             continue;
         };
-        let bytes = match source {
-            Vector::Constant(c) => match &c.value {
+        let bytes = match decoded {
+            goose_vector::DecodedRow::Constant(sv) => match sv {
                 ScalarValue::Utf8(s) => s.len(),
                 ScalarValue::Binary(b) => b.len(),
                 ScalarValue::Variant(v) => v.as_bytes().len(),
                 _ => 0,
             },
-            Vector::Flat(FlatVector::Utf8 { views, .. }) => views[index].len as usize,
-            Vector::Flat(FlatVector::Binary { views, .. }) => views[index].0.len as usize,
-            Vector::Flat(FlatVector::Variant { slices, .. }) => slices[index].len as usize,
-            _ => 0,
+            goose_vector::DecodedRow::Flat(FlatVector::Utf8 { views, .. }, index) => {
+                views[index].len as usize
+            }
+            goose_vector::DecodedRow::Flat(FlatVector::Binary { views, .. }, index) => {
+                views[index].0.len as usize
+            }
+            goose_vector::DecodedRow::Flat(FlatVector::Variant { slices, .. }, index) => {
+                slices[index].len as usize
+            }
+            goose_vector::DecodedRow::Flat(_, _) => 0,
         };
         out_guard
             .try_reserve_additional(bytes)
             .map_err(ExecError::from_vector)?;
-        out[row as usize] = source.get_scalar(index);
+        out[row as usize] = match decoded {
+            goose_vector::DecodedRow::Flat(flat, index) => flat.get_scalar(index),
+            goose_vector::DecodedRow::Constant(sv) => sv.clone(),
+        };
     }
     Ok(())
 }
@@ -152,7 +160,7 @@ pub(crate) fn widen_column(input: &Value, ty: &DataType) -> exn::Result<Value, E
                 nulls: nulls.clone(),
             }))
         }
-        Vector::Constant(c) => match c.value {
+        Vector::Constant(c) => match *c.value() {
             ScalarValue::Int64(v) => Arc::new(Vector::new_constant(
                 ScalarValue::Decimal128(i128::from(v), precision, scale),
                 c.len,
@@ -161,11 +169,15 @@ pub(crate) fn widen_column(input: &Value, ty: &DataType) -> exn::Result<Value, E
             _ => input.clone(),
         },
         Vector::Dictionary(d) if d.values.data_type() == DataType::Int64 => {
-            Arc::new(Vector::Dictionary(DictionaryVector {
-                indices: d.indices.clone(),
-                values: widen_column(&d.values, ty)?,
-                nulls: d.nulls.clone(),
-            }))
+            let widened = widen_column(&Arc::new(d.values.to_vector()), ty)?;
+            Arc::new(
+                Vector::from_dictionary(
+                    d.indices.clone(),
+                    widened.as_ref().clone(),
+                    d.nulls.clone(),
+                )
+                .map_err(ExecError::from_vector)?,
+            )
         }
         _ => input.clone(),
     })
@@ -195,7 +207,7 @@ fn binary(
 
 fn logical_decode_bytes(v: &Vector, bits: usize) -> usize {
     match v {
-        Vector::Constant(c) => bits * (1 + usize::from(c.value.is_null())),
+        Vector::Constant(c) => bits * (1 + usize::from(c.value().is_null())),
         _ => v.dictionary_decode_bytes(bits),
     }
 }
@@ -257,7 +269,7 @@ fn scalar(
     let kernel_active = if defer_mask { None } else { active };
     let mut out = (entry.eval)(&refs, kernel_active, ty, n).map_err(ExecError::from_function)?;
     let apply_mask = match &out {
-        Vector::Constant(c) => !c.value.is_null(),
+        Vector::Constant(c) => !c.value().is_null(),
         _ => defer_mask,
     };
     if apply_mask {
@@ -718,7 +730,6 @@ impl DagNode {
             && let (Vector::Dictionary(dict), Vector::Constant(_))
             | (Vector::Constant(_), Vector::Dictionary(dict)) =
                 (args[0].as_ref(), args[1].as_ref())
-            && matches!(dict.values.as_ref(), Vector::Flat(_))
             && dict.values.len() < dict.indices.len()
             && goose_ir::decimal::arithmetic_type(
                 &args[0].data_type(),
@@ -829,7 +840,8 @@ impl DagNode {
             Op::InList(_) | Op::ShortPrefixIn(..) => return 2 * bits,
             _ => {}
         }
-        if self.is_nullif() && matches!(args[0].as_ref(), Vector::Constant(c) if c.value.is_null())
+        if self.is_nullif()
+            && matches!(args[0].as_ref(), Vector::Constant(c) if c.value().is_null())
         {
             return 0;
         }
@@ -856,8 +868,8 @@ impl DagNode {
                         .all(|&idx| (idx as usize) < d.values.len()) =>
                 {
                     match d.values.as_ref() {
-                        Vector::Flat(FlatVector::Decimal128 { .. }) => true,
-                        Vector::Flat(FlatVector::Int64 { .. }) => !partial_active,
+                        FlatVector::Decimal128 { .. } => true,
+                        FlatVector::Int64 { .. } => !partial_active,
                         _ => false,
                     }
                 }
@@ -995,10 +1007,10 @@ impl DagNode {
                 {
                     // Inactive rows are NULL. A non-null constant result
                     // therefore has exactly the active mask as its validity.
-                    let is_null = left.value.is_null()
+                    let is_null = left.value().is_null()
                         || left
-                            .value
-                            .sql_partial_cmp(&right.value)
+                            .value()
+                            .sql_partial_cmp(right.value())
                             .is_some_and(|o| o.is_eq());
                     let Some(mask) = bitmap.filter(|_| !is_null) else {
                         return Ok(Arc::new(Vector::new_constant(

@@ -1101,12 +1101,10 @@ impl GooseTableSource {
                                     parts.push(part);
                                 } else {
                                     parts.push(goose_vector::Vector::Constant(
-                                        goose_vector::ConstantVector {
-                                            value: goose_ir::ScalarValue::Null(
-                                                field.data_type.clone(),
-                                            ),
-                                            len: sb.num_rows as usize,
-                                        },
+                                        goose_vector::ConstantVector::new(
+                                            goose_ir::ScalarValue::Null(field.data_type.clone()),
+                                            sb.num_rows as usize,
+                                        ),
                                     ));
                                 }
                             }

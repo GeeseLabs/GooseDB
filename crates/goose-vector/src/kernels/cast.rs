@@ -260,7 +260,7 @@ impl Vector {
         let bits = len.div_ceil(64) * size_of::<u64>();
         let validity = match self {
             Self::Constant(c) => {
-                return if !masked || c.value.is_null() {
+                return if !masked || c.value().is_null() {
                     0
                 } else if *target == DataType::Boolean {
                     bits
@@ -281,7 +281,7 @@ impl Vector {
             let used = d.values.len().div_ceil(64) * size_of::<u64>();
             return mask_bytes
                 .saturating_add(used)
-                .saturating_add(d.values.cast_workspace(target, true));
+                .saturating_add(d.values.to_vector().cast_workspace(target, true));
         }
         mask_bytes.saturating_add(self.dense_cast_workspace(target))
     }
@@ -334,7 +334,7 @@ pub fn cast_vector_with_active(
         return vec.clone().with_active_rows(active);
     }
     if let Vector::Constant(constant) = vec {
-        let value = match constant.value.cast_to(target) {
+        let value = match constant.value().cast_to(target) {
             Ok(value) => value,
             Err(_) if try_mode => ScalarValue::Null(target.clone()),
             Err(error) => return Err(VectorError::from(error).into()),
@@ -353,13 +353,10 @@ pub fn cast_vector_with_active(
         // On failure the ordinary path reports the first failing input row,
         // which need not have the first failing dictionary code.
         let mark = crate::eval_memory::held_bytes();
-        match cast_vector_with_active(&dict.values, Some(&used), target, try_mode) {
+        let values_vec = dict.values.to_vector();
+        match cast_vector_with_active(&values_vec, Some(&used), target, try_mode) {
             Ok(values) => {
-                return Ok(Vector::Dictionary(crate::DictionaryVector {
-                    indices: dict.indices.clone(),
-                    values: std::sync::Arc::new(values),
-                    nulls: valid,
-                }));
+                return Vector::from_dictionary(dict.indices.clone(), values, valid);
             }
             Err(err) if !err.code.is_try_recoverable() => return Err(err),
             Err(_) => {
@@ -936,7 +933,11 @@ mod typed_cast_tests {
     fn dictionary_cast_ignores_unused_codes_and_preserves_row_errors() {
         let values = ["invalid", "42", "999999", "-8"].map(|s| ScalarValue::Utf8(s.into()));
         let dict = Vector::Dictionary(crate::DictionaryVector {
-            values: std::sync::Arc::new(Vector::from_scalars(&DataType::Utf8, &values).unwrap()),
+            values: std::sync::Arc::new(
+                Vector::from_scalars(&DataType::Utf8, &values)
+                    .unwrap()
+                    .to_flat(),
+            ),
             indices: crate::AlignedBuffer::from_slice(&[2, 1, 3, 0, 1, 3]),
             nulls: Some(Bitmap::from_bools(&[true, true, true, false, true, true])),
         });
@@ -968,7 +969,7 @@ mod typed_cast_tests {
         )
         .unwrap();
         let dict = Vector::Dictionary(crate::DictionaryVector {
-            values: std::sync::Arc::new(float.clone()),
+            values: std::sync::Arc::new(float.to_flat()),
             indices: crate::AlignedBuffer::from_slice(&[1u32, 0, 2, 3]),
             nulls: None,
         });

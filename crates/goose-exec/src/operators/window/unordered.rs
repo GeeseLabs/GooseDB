@@ -862,7 +862,9 @@ fn sequential_decimal_window(
     } else {
         reservation.try_grow(results.len().saturating_mul(32))?;
         Some(Arc::new(
-            Vector::from_scalars(ty, &results).map_err(ExecError::from_vector)?,
+            Vector::from_scalars(ty, &results)
+                .map_err(ExecError::from_vector)?
+                .to_flat(),
         ))
     };
     let schema = Arc::new(schema.clone());

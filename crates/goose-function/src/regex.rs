@@ -22,6 +22,7 @@ use goose_ir::ScalarValue;
 use goose_vector::Bitmap;
 use goose_vector::ConcreteFlatVector;
 use goose_vector::ConcreteFlatVectorBuilder;
+#[cfg(test)]
 use goose_vector::DictionaryVector;
 use goose_vector::FlatVector;
 use goose_vector::Int64Type;
@@ -313,7 +314,7 @@ impl<'a> TextOp<'a> {
     ) -> exn::Result<Vector, FunctionError> {
         let active = active.and_then(SelectivityVector::bitmap);
         if let Vector::Constant(c) = input
-            && let ScalarValue::Utf8(text) = &c.value
+            && let ScalarValue::Utf8(text) = c.value()
         {
             let program = Program::get(
                 &mut compiled,
@@ -341,12 +342,10 @@ impl<'a> TextOp<'a> {
         {
             // Inactive and unreferenced codes must not trigger replacement overflow.
             let (valid, used) = d.active_codes(active);
-            let values = self.eval_rows(&d.values, Some(&used), pattern, flags, compiled)?;
-            return Ok(Vector::Dictionary(DictionaryVector {
-                indices: d.indices.clone(),
-                values: std::sync::Arc::new(values),
-                nulls: valid,
-            }));
+            let values_vec = d.values.to_vector();
+            let values = self.eval_rows(&values_vec, Some(&used), pattern, flags, compiled)?;
+            return Vector::from_dictionary(d.indices.clone(), values, valid)
+                .map_err(FunctionError::from_vector);
         }
         self.eval_rows(input, active, pattern, flags, compiled)
     }
@@ -535,7 +534,7 @@ impl CompiledRegexMatcher {
         if len == 0
             || active.is_some_and(SelectivityVector::is_empty_selection)
             || input.data_type() == DataType::Null
-            || matches!(input,Vector::Constant(c) if c.value.is_null())
+            || matches!(input, Vector::Constant(c) if c.value().is_null())
         {
             let ty = if self.func == ScalarFunc::RegexpMatches {
                 DataType::Boolean
@@ -559,7 +558,7 @@ impl CompiledRegexMatcher {
         }
         let mask = active.and_then(SelectivityVector::bitmap);
         if let Vector::Constant(c) = input
-            && let ScalarValue::Utf8(text) = &c.value
+            && let ScalarValue::Utf8(text) = c.value()
         {
             return Vector::new_constant(ScalarValue::Boolean(regex.is_match(text)), len)
                 .with_active_rows(mask)
@@ -569,12 +568,10 @@ impl CompiledRegexMatcher {
             && d.values.len() < len
         {
             let (nulls, used) = d.active_codes(mask);
-            let values = self.eval(&d.values, Some(&SelectivityVector::from_bitmap(used)))?;
-            return Ok(Vector::Dictionary(DictionaryVector {
-                indices: d.indices.clone(),
-                values: Arc::new(values),
-                nulls,
-            }));
+            let values_vec = d.values.to_vector();
+            let values = self.eval(&values_vec, Some(&SelectivityVector::from_bitmap(used)))?;
+            return Vector::from_dictionary(d.indices.clone(), values, nulls)
+                .map_err(FunctionError::from_vector);
         }
         let text = input
             .downcast::<Utf8Type>()
@@ -596,13 +593,14 @@ pub(crate) fn eval_regex(
         3
     };
     let literal = |i: usize| match args.get(i) {
-        Some(Vector::Constant(c)) => Some(&c.value),
+        Some(Vector::Constant(c)) => Some(c.value()),
         _ => None,
     };
     if len == 0
         || active.is_some_and(SelectivityVector::is_empty_selection)
         || args.iter().any(|v| {
-            matches!(v, Vector::Constant(c) if c.value.is_null()) || v.data_type() == DataType::Null
+            matches!(v, Vector::Constant(c) if c.value().is_null())
+                || v.data_type() == DataType::Null
         })
     {
         return Ok(Vector::new_null(out_type.clone(), len));
@@ -856,7 +854,7 @@ mod tests {
         )
         .unwrap();
         let text = Vector::Dictionary(DictionaryVector {
-            values: std::sync::Arc::new(values),
+            values: std::sync::Arc::new(values.to_flat()),
             indices: AlignedBuffer::from_slice(&[0, 1, 0, 2, 0, 2, 0]),
             nulls: Some(Bitmap::from_bools(&[
                 true, true, true, true, false, true, true,

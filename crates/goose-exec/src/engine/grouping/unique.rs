@@ -334,7 +334,7 @@ pub(super) fn verify_build_column_unique(
     }
     match col {
         Vector::Constant(cv) => {
-            if cv.value.is_null() {
+            if cv.value().is_null() {
                 Ok(BuildColUniqueCheck::MultipleNulls)
             } else {
                 Ok(BuildColUniqueCheck::Duplicate)
@@ -835,7 +835,7 @@ mod tests {
         };
         let palette = batch(&[Some(i64::MAX), Some(i64::MIN)]);
         let keys = Vector::Dictionary(goose_vector::DictionaryVector {
-            values: Arc::clone(palette.column(0)),
+            values: Arc::new(palette.column(0).to_flat()),
             indices: goose_vector::AlignedBuffer::from_slice(&[1, u32::MAX, 0]),
             nulls: Some(Bitmap::from_bools(&[true, false, true])),
         });
@@ -1002,7 +1002,8 @@ mod tests {
                     ScalarValue::Utf8("same".into()),
                 ],
             )
-            .unwrap(),
+            .unwrap()
+            .to_flat(),
         );
         let dict_vec = Vector::Dictionary(goose_vector::DictionaryVector {
             values: dict_vals,

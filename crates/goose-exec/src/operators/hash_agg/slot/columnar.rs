@@ -139,7 +139,7 @@ impl ColumnarAccs {
                         values: values.as_slice(),
                         nulls: nulls.as_ref(),
                     }),
-                    Some(Vector::Constant(c)) => match &c.value {
+                    Some(Vector::Constant(c)) => match c.value() {
                         ScalarValue::Int64(v) => Ok(Int64Col::Const(Some(*v))),
                         ScalarValue::Null(DataType::Int64) => Ok(Int64Col::Const(None)),
                         _ => Err(exn::Exn::new(ExecError::invalid_sql(err_msg))),

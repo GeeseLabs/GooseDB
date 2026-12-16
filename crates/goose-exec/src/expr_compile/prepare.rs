@@ -715,7 +715,7 @@ fn check_native_decimal_precision(
             }
             Ok(())
         }
-        Vector::Constant(c) => match c.value {
+        Vector::Constant(c) => match *c.value() {
             ScalarValue::Decimal128(v, ..) => {
                 if v.unsigned_abs() >= limit {
                     exn::bail!(ExecError::overflow(format!(
@@ -728,7 +728,7 @@ fn check_native_decimal_precision(
             _ => Ok(()),
         },
         Vector::Dictionary(dict) => {
-            check_native_decimal_precision(dict.values.as_ref(), p, s, slot)
+            check_native_decimal_precision(&dict.values.to_vector(), p, s, slot)
         }
         _ => Ok(()),
     }
@@ -768,7 +768,7 @@ fn validate_physical_column(
             Vector::Flat(FlatVector::Int64 { values, nulls }) => {
                 return check_slice(values.as_slice(), nulls.as_ref());
             }
-            Vector::Constant(c) => match c.value {
+            Vector::Constant(c) => match *c.value() {
                 ScalarValue::Int64(v) => {
                     if v.unsigned_abs() >= limit {
                         exn::bail!(ExecError::overflow(format!(
@@ -781,7 +781,7 @@ fn validate_physical_column(
                 _ => {}
             },
             Vector::Dictionary(dict) => {
-                if let Vector::Flat(FlatVector::Int64 { values, nulls }) = dict.values.as_ref() {
+                if let FlatVector::Int64 { values, nulls } = dict.values.as_ref() {
                     return check_slice(values.as_slice(), nulls.as_ref());
                 }
             }
@@ -874,32 +874,28 @@ fn physical_type_compatible(col: &Vector, expected: &DataType) -> bool {
         && match col {
             Vector::Flat(FlatVector::Int64 { .. }) => true,
             Vector::Constant(c) => matches!(
-                c.value,
+                c.value(),
                 ScalarValue::Int64(_) | ScalarValue::Null(DataType::Int64)
             ),
-            Vector::Dictionary(d) => {
-                matches!(d.values.as_ref(), Vector::Flat(FlatVector::Int64 { .. }))
-            }
+            Vector::Dictionary(d) => matches!(d.values.as_ref(), FlatVector::Int64 { .. }),
             _ => false,
         }
 }
 
-#[stacksafe::stacksafe]
-fn decimal_entry_within_precision(
-    col: &Vector,
+fn decimal_flat_entry_within_precision(
+    flat: &FlatVector,
     idx: usize,
-    precision: u8,
     limit128: u128,
     limit64: Option<u64>,
 ) -> bool {
-    match col {
-        Vector::Flat(FlatVector::Decimal128 { values, nulls, .. }) => {
+    match flat {
+        FlatVector::Decimal128 { values, nulls, .. } => {
             let vals = values.as_slice();
             idx < vals.len()
                 && (nulls.as_ref().is_some_and(|n| !n.is_set(idx))
                     || vals[idx].unsigned_abs() < limit128)
         }
-        Vector::Flat(FlatVector::Int64 { values, nulls }) if limit64.is_some() => {
+        FlatVector::Int64 { values, nulls } if limit64.is_some() => {
             let Some(limit64) = limit64 else {
                 return false;
             };
@@ -908,44 +904,18 @@ fn decimal_entry_within_precision(
                 && (nulls.as_ref().is_some_and(|n| !n.is_set(idx))
                     || vals[idx].unsigned_abs() < limit64)
         }
-        Vector::Constant(c) => match c.value {
-            ScalarValue::Decimal128(v, ..) => v.unsigned_abs() < limit128,
-            ScalarValue::Int64(v) => limit64.is_some_and(|limit| v.unsigned_abs() < limit),
-            ScalarValue::Null(_) => true,
-            _ => false,
-        },
-        Vector::Dictionary(d) => {
-            if d.nulls.as_ref().is_some_and(|n| !n.is_set(idx)) {
-                return true;
-            }
-            let Some(&code) = d.indices.as_slice().get(idx) else {
-                return false;
-            };
-            decimal_entry_within_precision(
-                d.values.as_ref(),
-                code as usize,
-                precision,
-                limit128,
-                limit64,
-            )
-        }
         _ => true,
     }
 }
 
-#[stacksafe::stacksafe]
-fn decimal_column_within_precision(col: &Vector, precision: u8) -> bool {
-    let limit128 = 10_u128.pow(u32::from(precision));
-    let limit64 = (1..=18)
-        .contains(&precision)
-        .then(|| 10_u64.pow(u32::from(precision)));
-    match col {
-        Vector::Flat(FlatVector::Decimal128 { values, nulls, .. }) => {
+fn decimal_flat_within_precision(flat: &FlatVector, limit128: u128, limit64: Option<u64>) -> bool {
+    match flat {
+        FlatVector::Decimal128 { values, nulls, .. } => {
             values.as_slice().iter().enumerate().all(|(i, &v)| {
                 nulls.as_ref().is_some_and(|n| !n.is_set(i)) || v.unsigned_abs() < limit128
             })
         }
-        Vector::Flat(FlatVector::Int64 { values, nulls }) if limit64.is_some() => {
+        FlatVector::Int64 { values, nulls } if limit64.is_some() => {
             let Some(limit64) = limit64 else {
                 return false;
             };
@@ -953,32 +923,39 @@ fn decimal_column_within_precision(col: &Vector, precision: u8) -> bool {
                 nulls.as_ref().is_some_and(|n| !n.is_set(i)) || v.unsigned_abs() < limit64
             })
         }
-        Vector::Constant(c) => match c.value {
+        _ => true,
+    }
+}
+
+fn decimal_column_within_precision(col: &Vector, precision: u8) -> bool {
+    let limit128 = 10_u128.pow(u32::from(precision));
+    let limit64 = (1..=18)
+        .contains(&precision)
+        .then(|| 10_u64.pow(u32::from(precision)));
+    match col {
+        Vector::Flat(flat) => decimal_flat_within_precision(flat, limit128, limit64),
+        Vector::Constant(c) => match *c.value() {
             ScalarValue::Decimal128(v, ..) => v.unsigned_abs() < limit128,
             ScalarValue::Int64(v) => limit64.is_some_and(|limit| v.unsigned_abs() < limit),
             ScalarValue::Null(_) => true,
             _ => false,
         },
         Vector::Dictionary(d) => {
-            if d.values.len() <= d.indices.len()
-                && !matches!(d.values.as_ref(), Vector::Dictionary(_))
-            {
-                return decimal_column_within_precision(d.values.as_ref(), precision);
+            if d.values.len() <= d.indices.len() {
+                return decimal_flat_within_precision(d.values.as_ref(), limit128, limit64);
             }
             d.indices.as_slice().iter().enumerate().all(|(row, &code)| {
                 if d.nulls.as_ref().is_some_and(|n| !n.is_set(row)) {
                     return true;
                 }
-                decimal_entry_within_precision(
+                decimal_flat_entry_within_precision(
                     d.values.as_ref(),
                     code as usize,
-                    precision,
                     limit128,
                     limit64,
                 )
             })
         }
-        _ => true,
     }
 }
 

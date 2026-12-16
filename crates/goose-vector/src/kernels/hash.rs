@@ -57,14 +57,13 @@ pub fn hash_key_column(vec: &Vector, hashes: &mut [u64], index: usize, width: us
 fn component<const PAIR: bool>(column: &Vector, row: usize) -> u64 {
     match column.decoded_row(row) {
         None => NULL_HASH,
-        Some((Vector::Constant(c), _)) => hash_scalar::<PAIR>(&c.value),
-        Some((Vector::Flat(flat), i)) => match flat {
+        Some(crate::DecodedRow::Constant(v)) => hash_scalar::<PAIR>(v),
+        Some(crate::DecodedRow::Flat(flat, i)) => match flat {
             FlatVector::Utf8 { views, buffers, .. } => hash_bytes(views[i].as_bytes(buffers)),
             FlatVector::Binary { views, buffers, .. } => hash_bytes(views[i].0.as_bytes(buffers)),
             FlatVector::Variant { slices, arena, .. } => hash_value(slices[i].as_variant(arena)),
             fixed => hash_scalar::<PAIR>(&fixed.get_scalar(i)),
         },
-        Some((Vector::Dictionary(_), _)) => unreachable!("decoded row"),
     }
 }
 
@@ -103,7 +102,7 @@ fn fill_hashes<const PAIR: bool>(vec: &Vector, hashes: &mut [u64], combine: bool
     let flat = match vec {
         Vector::Flat(f) => f,
         Vector::Constant(c) => {
-            let h = hash_scalar::<PAIR>(&c.value);
+            let h = hash_scalar::<PAIR>(c.value());
             if combine {
                 for dst in hashes.iter_mut() {
                     *dst = extend::<PAIR>(*dst, h);
@@ -115,7 +114,6 @@ fn fill_hashes<const PAIR: bool>(vec: &Vector, hashes: &mut [u64], combine: bool
         }
         Vector::Dictionary(dict)
             if dict.values.len() < hashes.len()
-                && matches!(dict.values.as_ref(), Vector::Flat(_))
                 // The code table is optional. If it does not fit, the indexed
                 // flat kernel below borrows the same entries directly.
                 && scratch
@@ -123,7 +121,7 @@ fn fill_hashes<const PAIR: bool>(vec: &Vector, hashes: &mut [u64], combine: bool
                     .is_ok() =>
         {
             let mut values = vec![0; dict.values.len()];
-            fill_hashes::<PAIR>(&dict.values, &mut values, false);
+            fill_hashes::<PAIR>(&dict.values.to_vector(), &mut values, false);
             for (row, (dst, &index)) in hashes.iter_mut().zip(dict.indices.as_slice()).enumerate() {
                 let h = if dict.nulls.as_ref().is_some_and(|n| !n.is_set(row)) {
                     NULL_HASH
@@ -134,52 +132,14 @@ fn fill_hashes<const PAIR: bool>(vec: &Vector, hashes: &mut [u64], combine: bool
             }
             return;
         }
-        Vector::Dictionary(dict) if matches!(dict.values.as_ref(), Vector::Constant(_)) => {
-            let Vector::Constant(c) = dict.values.as_ref() else {
-                unreachable!()
-            };
-            let h_val = hash_scalar::<PAIR>(&c.value);
-            match (dict.nulls.as_ref(), combine) {
-                (None, false) => hashes.fill(h_val),
-                (None, true) => {
-                    for dst in hashes.iter_mut() {
-                        *dst = extend::<PAIR>(*dst, h_val);
-                    }
-                }
-                (Some(n), false) => {
-                    for (row, dst) in hashes.iter_mut().enumerate() {
-                        *dst = if n.is_set(row) { h_val } else { NULL_HASH };
-                    }
-                }
-                (Some(n), true) => {
-                    for (row, dst) in hashes.iter_mut().enumerate() {
-                        let h = if n.is_set(row) { h_val } else { NULL_HASH };
-                        *dst = extend::<PAIR>(*dst, h);
-                    }
-                }
-            }
-            return;
-        }
-        Vector::Dictionary(dict) if matches!(dict.values.as_ref(), Vector::Flat(_)) => {
-            let Vector::Flat(flat_vals) = dict.values.as_ref() else {
-                unreachable!()
-            };
+        Vector::Dictionary(dict) => {
             fill_dict_flat_hashes::<PAIR>(
-                flat_vals,
+                &dict.values,
                 dict.indices.as_slice(),
                 dict.nulls.as_ref(),
                 hashes,
                 combine,
             );
-            return;
-        }
-        Vector::Dictionary(_) => {
-            // Decode nested codes in place, including broadcasts whose
-            // payload could exceed the entire partition workspace.
-            for (row, dst) in hashes.iter_mut().enumerate() {
-                let h = component::<PAIR>(vec, row);
-                *dst = if combine { extend::<PAIR>(*dst, h) } else { h };
-            }
             return;
         }
     };
@@ -562,7 +522,11 @@ mod tests {
                 }
             })
             .collect();
-        let labels = Arc::new(Vector::from_scalars(&DataType::Utf8, &values).unwrap());
+        let labels = Arc::new(
+            Vector::from_scalars(&DataType::Utf8, &values)
+                .unwrap()
+                .to_flat(),
+        );
         let dict = Vector::Dictionary(DictionaryVector {
             indices: AlignedBuffer::from_slice(&[0u32, 1, 7, 13, 999, 24, 63, 1]),
             values: labels,

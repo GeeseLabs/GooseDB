@@ -137,7 +137,7 @@ pub(super) fn visit_int_chunk(
             visit_int_flat(flat, None, None, chunk.sel, chunk.range.clone(), narrow, f)
         }
         IntKeySource::Vector(Vector::Constant(c)) => {
-            let Some(v) = scalar_as_int(&c.value)? else {
+            let Some(v) = scalar_as_int(c.value())? else {
                 return Some(true);
             };
             if narrow && i32::try_from(v).is_err() {
@@ -148,29 +148,15 @@ pub(super) fn visit_int_chunk(
                 .map_or(chunk.range.len(), SelectivityVector::active_count);
             Some((0..count).all(|_| f(v)))
         }
-        IntKeySource::Vector(Vector::Dictionary(dict)) => match dict.values.as_ref() {
-            Vector::Flat(vals) => visit_int_flat(
-                vals,
-                Some(dict.indices.as_slice()),
-                dict.nulls.as_ref(),
-                chunk.sel,
-                chunk.range.clone(),
-                narrow,
-                f,
-            ),
-            other => {
-                let (indices, nulls) = (dict.indices.as_slice(), dict.nulls.as_ref());
-                visit_rows(chunk.sel, chunk.range.clone(), |row| {
-                    if nulls.is_some_and(|bm| !bm.is_set(row)) {
-                        return Some(true);
-                    }
-                    let Some(v) = scalar_as_int(&other.get_scalar(indices[row] as usize))? else {
-                        return Some(true);
-                    };
-                    Some((narrow && i32::try_from(v).is_err()) || f(v))
-                })
-            }
-        },
+        IntKeySource::Vector(Vector::Dictionary(dict)) => visit_int_flat(
+            dict.values.as_ref(),
+            Some(dict.indices.as_slice()),
+            dict.nulls.as_ref(),
+            chunk.sel,
+            chunk.range.clone(),
+            narrow,
+            f,
+        ),
     }
 }
 

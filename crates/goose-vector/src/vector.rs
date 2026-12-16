@@ -265,33 +265,120 @@ impl VariantVectorBuilder {
 }
 
 #[derive(Clone, Debug)]
+enum ConstantValue {
+    Inline(ScalarValue),
+    Shared(Arc<ScalarValue>),
+}
+
+impl ConstantValue {
+    #[inline]
+    fn new(value: ScalarValue) -> Self {
+        if value.data_type().is_variable_width() && !value.is_null() {
+            Self::Shared(Arc::new(value))
+        } else {
+            Self::Inline(value)
+        }
+    }
+
+    #[inline]
+    fn as_scalar(&self) -> &ScalarValue {
+        match self {
+            Self::Inline(v) => v,
+            Self::Shared(v) => v.as_ref(),
+        }
+    }
+
+    #[inline]
+    fn into_scalar(self) -> ScalarValue {
+        match self {
+            Self::Inline(v) => v,
+            Self::Shared(v) => Arc::try_unwrap(v).unwrap_or_else(|a| (*a).clone()),
+        }
+    }
+
+    #[inline]
+    fn is_exclusively_owned(&self) -> bool {
+        match self {
+            Self::Inline(_) => true,
+            Self::Shared(v) => Arc::strong_count(v) == 1,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct ConstantVector {
-    pub value: ScalarValue,
+    storage: ConstantValue,
     pub len: usize,
 }
 
 impl ConstantVector {
+    #[inline]
+    pub fn new(value: ScalarValue, len: usize) -> Self {
+        Self {
+            storage: ConstantValue::new(value),
+            len,
+        }
+    }
+
+    #[inline]
+    pub fn value(&self) -> &ScalarValue {
+        self.storage.as_scalar()
+    }
+
+    #[inline]
+    pub fn into_value(self) -> ScalarValue {
+        self.storage.into_scalar()
+    }
+
+    /// Return a constant vector with the same value (O(1) zero-copy for variable-width payloads)
+    /// and a new logical length.
+    #[inline]
+    pub fn with_len(&self, len: usize) -> Self {
+        Self {
+            storage: self.storage.clone(),
+            len,
+        }
+    }
+
+    /// Returns true when both variable-width constants share the same underlying `Arc`.
+    #[inline]
+    pub fn shares_storage(&self, other: &Self) -> bool {
+        match (&self.storage, &other.storage) {
+            (ConstantValue::Shared(a), ConstantValue::Shared(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
     /// Returns true when both constants have the exact same logical type and bit-identical value
     /// (preserving `-0.0` vs `+0.0` and distinct `NaN` payloads on floating-point values).
     #[inline]
     pub fn same_value(&self, other: &Self) -> bool {
-        match (&self.value, &other.value) {
+        match (self.value(), other.value()) {
             (ScalarValue::Float32(a), ScalarValue::Float32(b)) => a.to_bits() == b.to_bits(),
             (ScalarValue::Float64(a), ScalarValue::Float64(b)) => a.to_bits() == b.to_bits(),
             (ScalarValue::Decimal128(a, pa, sa), ScalarValue::Decimal128(b, pb, sb)) => {
                 a == b && pa == pb && sa == sb
             }
             (ScalarValue::Variant(a), ScalarValue::Variant(b)) => a.as_bytes() == b.as_bytes(),
-            _ => self.value == other.value,
+            (a, b) => a == b,
         }
     }
 }
 
+/// Single-layer dictionary encoding: `values` is statically guaranteed to be a `FlatVector`
+/// (nested dictionaries and dictionary-over-constant are unrepresentable at compile time).
 #[derive(Clone, Debug)]
 pub struct DictionaryVector {
     pub indices: AlignedBuffer<u32>,
-    pub values: Arc<Vector>,
+    pub values: Arc<FlatVector>,
     pub nulls: Option<Bitmap>,
+}
+
+/// A non-null row decoded past any single-layer dictionary encoding.
+#[derive(Clone, Copy, Debug)]
+pub enum DecodedRow<'a> {
+    Flat(&'a FlatVector, usize),
+    Constant(&'a ScalarValue),
 }
 
 impl DictionaryVector {
@@ -322,47 +409,123 @@ pub enum Vector {
 }
 
 impl Vector {
-    /// Gathered broadcasts borrow the original constant through a dictionary.
-    /// Only unmasked layers preserve a single value for every logical row.
+    /// Return the broadcast scalar if this vector is a `Constant`.
+    #[inline]
     pub fn broadcast_value(&self) -> Option<&ScalarValue> {
-        let mut source = self;
-        while let Self::Dictionary(dict) = source {
-            if dict.nulls.is_some() {
-                return None;
-            }
-            source = &dict.values;
-        }
-        match source {
-            Self::Constant(c) => Some(&c.value),
+        match self {
+            Self::Constant(c) => Some(c.value()),
             _ => None,
         }
     }
 
-    /// Resolve dictionary indices and validity without materializing the column.
-    /// A non-null row points into the underlying flat or constant vector.
-    pub fn decoded_row(&self, mut row: usize) -> Option<(&Vector, usize)> {
-        let mut source = self;
-        while let Vector::Dictionary(dict) = source {
-            if dict.nulls.as_ref().is_some_and(|n| !n.is_set(row)) {
-                return None;
+    /// Resolve single-layer dictionary index and validity without materializing the column.
+    /// A non-null row points directly into a `FlatVector` or `ScalarValue` constant.
+    #[inline]
+    pub fn decoded_row(&self, row: usize) -> Option<DecodedRow<'_>> {
+        match self {
+            Vector::Flat(f) => (!f.is_null(row)).then_some(DecodedRow::Flat(f, row)),
+            Vector::Constant(c) => {
+                (!c.value().is_null()).then_some(DecodedRow::Constant(c.value()))
             }
-            row = dict.indices[row] as usize;
-            source = &dict.values;
+            Vector::Dictionary(d) => {
+                if d.nulls.as_ref().is_some_and(|n| !n.is_set(row)) {
+                    return None;
+                }
+                let idx = d.indices[row] as usize;
+                (!d.values.is_null(idx)).then_some(DecodedRow::Flat(&d.values, idx))
+            }
         }
-        (!source.is_null(row)).then_some((source, row))
     }
 
     /// Borrows a Variant value, returning `None` for SQL NULL or a non-Variant vector.
     pub fn variant_at(&self, row: usize) -> Option<VariantRef<'_>> {
         match self.decoded_row(row)? {
-            (Vector::Constant(c), _) => match &c.value {
-                ScalarValue::Variant(v) => Some(v.as_ref()),
-                _ => None,
-            },
-            (Vector::Flat(FlatVector::Variant { slices, arena, .. }), i) => {
+            DecodedRow::Constant(ScalarValue::Variant(v)) => Some(v.as_ref()),
+            DecodedRow::Flat(FlatVector::Variant { slices, arena, .. }, i) => {
                 Some(slices[i].as_variant(arena.as_slice()))
             }
             _ => None,
+        }
+    }
+
+    /// Wrap evaluated dictionary entry values back into a single-layer `Vector`.
+    ///
+    /// - `Vector::Flat(f)` becomes a single-layer `DictionaryVector` over `Arc::new(f)`.
+    /// - `Vector::Constant(c)` collapses to a `Constant` (or 1-entry masked `DictionaryVector`).
+    /// - `Vector::Dictionary(inner)` composes indices and nulls into a single-layer
+    ///   `DictionaryVector` pointing directly at `inner.values`.
+    pub fn from_dictionary(
+        indices: AlignedBuffer<u32>,
+        values: Vector,
+        nulls: Option<Bitmap>,
+    ) -> exn::Result<Self, VectorError> {
+        let len = indices.len();
+        match values {
+            Vector::Flat(flat) => Ok(Self::Dictionary(DictionaryVector {
+                indices,
+                values: Arc::new(flat),
+                nulls,
+            })),
+            Vector::Constant(c) => {
+                for (row, &idx) in indices.as_slice().iter().enumerate() {
+                    if idx as usize >= c.len && nulls.as_ref().is_none_or(|n| n.is_set(row)) {
+                        exn::bail!(VectorError::data_corruption(
+                            "Dictionary index exceeds constant length"
+                        ));
+                    }
+                }
+                if c.value().is_null() {
+                    return Ok(Self::new_null(c.value().data_type(), len));
+                }
+                let resized = Self::Constant(c.with_len(len));
+                if let Some(mask) = nulls {
+                    resized.with_active_rows(Some(&mask))
+                } else {
+                    Ok(resized)
+                }
+            }
+            Vector::Dictionary(inner) => {
+                let inner_len = inner.indices.len();
+                let mut composed = MutableBuffer::<u32>::with_capacity(len);
+                let mut out_nulls = (nulls.is_some() || inner.nulls.is_some())
+                    .then(|| MutableBitmap::with_capacity(len));
+                let mut has_null = false;
+                for (row, &outer_idx) in indices.as_slice().iter().enumerate() {
+                    let outer_valid = nulls.as_ref().is_none_or(|n| n.is_set(row));
+                    if !outer_valid {
+                        composed.push(0);
+                        if let Some(bm) = &mut out_nulls {
+                            bm.push(false);
+                        }
+                        has_null = true;
+                        continue;
+                    }
+                    let i = outer_idx as usize;
+                    if i >= inner_len {
+                        exn::bail!(VectorError::data_corruption(
+                            "Dictionary index out of bounds during composition"
+                        ));
+                    }
+                    let inner_valid = inner.nulls.as_ref().is_none_or(|n| n.is_set(i));
+                    if !inner_valid {
+                        composed.push(0);
+                        if let Some(bm) = &mut out_nulls {
+                            bm.push(false);
+                        }
+                        has_null = true;
+                    } else {
+                        composed.push(inner.indices[i]);
+                        if let Some(bm) = &mut out_nulls {
+                            bm.push(true);
+                        }
+                    }
+                }
+                Ok(Self::Dictionary(DictionaryVector {
+                    indices: composed.freeze(),
+                    values: inner.values,
+                    nulls: out_nulls.and_then(|bm| has_null.then(|| bm.freeze())),
+                }))
+            }
         }
     }
 
@@ -380,25 +543,29 @@ impl Vector {
             std::mem::size_of::<Vector>(),
         );
         match self {
-            Vector::Constant(c) => match &c.value {
-                ScalarValue::Utf8(s) => {
-                    if s.capacity() > 0 {
-                        visit(s.as_ptr() as usize, s.capacity());
+            Vector::Constant(c) => {
+                if !EXCLUSIVE || c.storage.is_exclusively_owned() {
+                    match c.value() {
+                        ScalarValue::Utf8(s) => {
+                            if s.capacity() > 0 {
+                                visit(s.as_ptr() as usize, s.capacity());
+                            }
+                        }
+                        ScalarValue::Binary(b) => {
+                            if b.capacity() > 0 {
+                                visit(b.as_ptr() as usize, b.capacity());
+                            }
+                        }
+                        ScalarValue::Variant(v) if !EXCLUSIVE => {
+                            let b = v.as_bytes();
+                            if !b.is_empty() {
+                                visit(b.as_ptr() as usize, b.len());
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                ScalarValue::Binary(b) => {
-                    if b.capacity() > 0 {
-                        visit(b.as_ptr() as usize, b.capacity());
-                    }
-                }
-                ScalarValue::Variant(v) if !EXCLUSIVE => {
-                    let b = v.as_bytes();
-                    if !b.is_empty() {
-                        visit(b.as_ptr() as usize, b.len());
-                    }
-                }
-                _ => {}
-            },
+            }
             Vector::Dictionary(d) => {
                 d.indices.visit_backing::<EXCLUSIVE>(visit);
                 if let Some(n) = &d.nulls {
@@ -531,9 +698,9 @@ impl Vector {
                         .fold(0usize, |acc, s| acc.saturating_add(s.len as usize));
                 }
                 Self::Dictionary(d) if d.nulls.is_none() => {
-                    if let Self::Flat(FlatVector::Utf8 {
+                    if let FlatVector::Utf8 {
                         views, nulls: None, ..
-                    }) = d.values.as_ref()
+                    } = d.values.as_ref()
                     {
                         let vs = views.as_slice();
                         return d.indices.as_slice()[range]
@@ -564,9 +731,9 @@ impl Vector {
                     return total;
                 }
                 Self::Dictionary(d) if d.nulls.is_none() => {
-                    if let Self::Flat(FlatVector::Utf8 {
+                    if let FlatVector::Utf8 {
                         views, nulls: None, ..
-                    }) = d.values.as_ref()
+                    } = d.values.as_ref()
                     {
                         let vs = views.as_slice();
                         let idx_slice = d.indices.as_slice();
@@ -637,7 +804,7 @@ impl Vector {
             }
             Vector::Flat(FlatVector::Variant { slices, .. }) => slices[i].len as usize,
             Vector::Dictionary(d) => d.values.out_of_line_bytes(d.indices[i] as usize),
-            Vector::Constant(c) => match &c.value {
+            Vector::Constant(c) => match c.value() {
                 ScalarValue::Utf8(s) if s.len() > crate::vector::StringView::INLINE_MAX => s.len(),
                 ScalarValue::Binary(b) if b.len() > crate::vector::StringView::INLINE_MAX => {
                     b.len()
@@ -664,7 +831,7 @@ impl Vector {
     pub fn data_type(&self) -> DataType {
         match self {
             Vector::Flat(f) => f.data_type(),
-            Vector::Constant(c) => c.value.data_type(),
+            Vector::Constant(c) => c.value().data_type(),
             Vector::Dictionary(d) => d.values.data_type(),
         }
     }
@@ -673,7 +840,7 @@ impl Vector {
     pub fn is_null(&self, row: usize) -> bool {
         match self {
             Vector::Flat(f) => f.is_null(row),
-            Vector::Constant(c) => c.value.is_null(),
+            Vector::Constant(c) => c.value().is_null(),
             Vector::Dictionary(d) => {
                 if let Some(n) = &d.nulls
                     && !n.is_set(row)
@@ -688,7 +855,7 @@ impl Vector {
     pub fn may_have_nulls(&self) -> bool {
         match self {
             Vector::Flat(f) => f.nulls().is_some(),
-            Vector::Constant(c) => c.value.is_null(),
+            Vector::Constant(c) => c.value().is_null(),
             Vector::Dictionary(d) => d.nulls.is_some() || d.values.may_have_nulls(),
         }
     }
@@ -697,31 +864,14 @@ impl Vector {
         match self {
             Vector::Flat(f) => f.nulls().cloned(),
             Vector::Constant(c) => {
-                if c.value.is_null() {
+                if c.value().is_null() {
                     Some(Bitmap::new_all_unset(c.len))
                 } else {
                     None
                 }
             }
             Vector::Dictionary(d) => {
-                if !d.values.may_have_nulls() {
-                    return d.nulls.clone();
-                }
-                if matches!(d.values.as_ref(), Vector::Constant(c) if c.value.is_null()) {
-                    return Some(Bitmap::new_all_unset(d.indices.len()));
-                }
-                if d.values.len() > d.indices.len() {
-                    let mut mb = MutableBitmap::with_capacity(d.indices.len());
-                    let mut has_null = false;
-                    for (row, &code) in d.indices.as_slice().iter().enumerate() {
-                        let set = d.nulls.as_ref().is_none_or(|n| n.is_set(row))
-                            && !d.values.is_null(code as usize);
-                        has_null |= !set;
-                        mb.push(set);
-                    }
-                    return has_null.then(|| mb.freeze());
-                }
-                let Some(valid) = d.values.null_bitmap() else {
+                let Some(valid) = d.values.nulls() else {
                     return d.nulls.clone();
                 };
                 if !valid.any_set() {
@@ -743,7 +893,7 @@ impl Vector {
     pub fn get_scalar(&self, row: usize) -> ScalarValue {
         match self {
             Vector::Flat(f) => f.get_scalar(row),
-            Vector::Constant(c) => c.value.clone(),
+            Vector::Constant(c) => c.value().clone(),
             Vector::Dictionary(d) => {
                 if let Some(n) = &d.nulls
                     && !n.is_set(row)
@@ -760,10 +910,7 @@ impl Vector {
             Vector::Flat(f) => Vector::Flat(f.slice(offset, len)),
             Vector::Constant(c) => {
                 assert!(offset.saturating_add(len) <= c.len);
-                Vector::Constant(ConstantVector {
-                    value: c.value.clone(),
-                    len,
-                })
+                Vector::Constant(c.with_len(len))
             }
             Vector::Dictionary(d) => Vector::Dictionary(DictionaryVector {
                 indices: d.indices.slice(offset, len),
@@ -786,25 +933,16 @@ impl Vector {
     pub fn gather_with_indices(
         self: &Arc<Self>,
         rows: &[u32],
-        zeros: &mut Option<AlignedBuffer<u32>>,
+        _zeros: &mut Option<AlignedBuffer<u32>>,
     ) -> exn::Result<Self, VectorError> {
         let n = rows.len();
         let width = match self.as_ref() {
-            Self::Constant(c) if c.value.data_type().is_variable_width() && !c.value.is_null() => {
+            Self::Constant(c) => {
                 if rows.iter().any(|&i| i as usize >= c.len) {
                     exn::bail!(VectorError::internal("Constant gather index out of bounds"));
                 }
-                if zeros.as_ref().is_none_or(|buf| buf.len() != n) {
-                    crate::eval_memory::try_reserve_eval_bytes(n.saturating_mul(size_of::<u32>()))?;
-                    *zeros = Some(AlignedBuffer::new_filled(0, n));
-                }
-                return Ok(Self::Dictionary(DictionaryVector {
-                    values: self.clone(),
-                    indices: zeros.as_ref().expect("broadcast indices").clone(),
-                    nulls: None,
-                }));
+                return Ok(Self::Constant(c.with_len(n)));
             }
-            Self::Constant(_) => return Ok(self.take_shared(rows)),
             Self::Dictionary(_) => size_of::<u32>(),
             Self::Flat(f) => f.data_type().nominal_byte_width(),
         };
@@ -822,10 +960,7 @@ impl Vector {
                     indices.iter().all(|&i| (i as usize) < c.len),
                     "Constant gather index out of bounds"
                 );
-                Vector::Constant(ConstantVector {
-                    value: c.value.clone(),
-                    len: indices.len(),
-                })
+                Vector::Constant(c.with_len(indices.len()))
             }
             Vector::Dictionary(d) => {
                 // Preserve dictionary encoding by composing indices instead of eagerly flattening.
@@ -888,17 +1023,35 @@ impl Vector {
         self.try_to_flat_impl(false)
     }
 
-    /// Row buffers for decoding a dictionary while sharing variable-width payloads.
-    /// Each recursive take keeps its composed codes and validity alive. A NULL
-    /// sentinel at any level can also require a sanitized copy of those codes.
+    /// Returns true when `self` and `other` share backing payload storage without cloning.
+    pub fn shares_storage(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Constant(a), Self::Constant(b)) => a.shares_storage(b),
+            (Self::Dictionary(a), Self::Dictionary(b)) => Arc::ptr_eq(&a.values, &b.values),
+            _ => {
+                let mut ids = Vec::new();
+                self.visit_allocations(&mut |id, _| ids.push(id));
+                let mut shared = false;
+                other.visit_allocations(&mut |id, _| {
+                    if ids.contains(&id) {
+                        shared = true;
+                    }
+                });
+                shared
+            }
+        }
+    }
+
+    /// Row buffers for decoding a single-layer dictionary while sharing variable-width payloads.
+    /// A NULL sentinel can require a sanitized copy of the codes.
     /// `bits` is the caller's byte budget per row bitmap, including its rounding.
     pub fn dictionary_decode_bytes(&self, bits: usize) -> usize {
-        let Self::Dictionary(_) = self else {
+        let Self::Dictionary(layer) = self else {
             return 0;
         };
-        let len = self.len();
+        let len = layer.indices.len();
         let codes = len.saturating_mul(size_of::<u32>());
-        let mut bytes = match self.data_type() {
+        let mut bytes = match layer.values.data_type() {
             DataType::Boolean => bits,
             DataType::Null | DataType::Utf8 | DataType::Binary => {
                 len.saturating_mul(size_of::<StringView>())
@@ -909,174 +1062,191 @@ impl Vector {
         if self.may_have_nulls() {
             bytes = bytes.saturating_add(bits);
         }
-        let mut input = self;
-        while let Self::Dictionary(layer) = input {
-            if layer.nulls.is_some()
-                && layer
-                    .indices
-                    .iter()
-                    .any(|&code| code as usize >= layer.values.len())
-            {
-                bytes = bytes.saturating_add(codes);
-            }
-            if let Self::Dictionary(inner) = layer.values.as_ref() {
-                bytes = bytes.saturating_add(codes);
-                if inner.nulls.is_some() {
-                    bytes = bytes.saturating_add(bits);
-                }
-            }
-            input = &layer.values;
-        }
-        // flatten_constant copies one backing buffer, then repeats its view
-        // or Variant slice across all rows. Inline bytes live in the views.
-        if matches!(input, Self::Constant(_)) && !input.is_empty() {
-            bytes = bytes.saturating_add(input.out_of_line_bytes(0));
+        if layer.nulls.is_some()
+            && layer
+                .indices
+                .iter()
+                .any(|&code| code as usize >= layer.values.len())
+        {
+            bytes = bytes.saturating_add(codes);
         }
         bytes
     }
 
-    fn try_to_flat_impl(&self, repack: bool) -> exn::Result<FlatVector, VectorError> {
-        fn flatten_constant(
-            c: &ConstantVector,
-            len: usize,
-        ) -> exn::Result<FlatVector, VectorError> {
-            match &c.value {
-                ScalarValue::Null(dt) => {
-                    let nulls = Some(Bitmap::new_all_unset(len));
-                    Ok(macroweave::splice!(
-                        (Kind, Zero) in [
-                            (Int32, 0i32),
-                            (Int8, 0i8),
-                            (Int16, 0i16),
-                            (UInt8, 0u8),
-                            (UInt16, 0u16),
-                            (UInt32, 0u32),
-                            (UInt64, 0u64),
-                            (Int64, 0i64),
-                            (Float32, 0.0f32),
-                            (Float64, 0.0f64),
-                            (Date32, 0i32),
-                            (TimestampMicros, 0i64),
-                        ] {
-                            match dt {
-                                DataType::Boolean => FlatVector::Boolean {
-                                    values: Bitmap::new_all_unset(len),
-                                    nulls,
-                                    len,
-                                },
-                                #(
-                                    DataType::Kind => FlatVector::Kind {
-                                        values: AlignedBuffer::new_filled(Zero, len),
-                                        nulls,
-                                    },
-                                )*
-                                DataType::Decimal(precision, scale) => FlatVector::Decimal128 {
-                                    values: AlignedBuffer::new_filled(0, len),
-                                    precision: *precision,
-                                    scale: *scale,
-                                    nulls,
-                                },
-                                DataType::Utf8 | DataType::Null => FlatVector::Utf8 {
-                                    views: AlignedBuffer::new_filled(StringView::default(), len),
-                                    buffers: Arc::new(Vec::new()),
-                                    nulls,
-                                },
-                                DataType::Binary => FlatVector::Binary {
-                                    views: AlignedBuffer::new_filled(BinaryView::default(), len),
-                                    buffers: Arc::new(Vec::new()),
-                                    nulls,
-                                },
-                                DataType::Variant => FlatVector::Variant {
-                                    slices: AlignedBuffer::new_filled(VariantSlice::default(), len),
-                                    arena: AlignedBuffer::empty(),
-                                    nulls,
-                                },
-                            }
-                        }
-                    ))
-                }
-                _ => Ok(macroweave::splice!(
-                    Var in [Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Float32, Float64, Date32, TimestampMicros] {
-                        match &c.value {
-                            ScalarValue::Boolean(v) => FlatVector::Boolean {
-                                values: if *v {
-                                    Bitmap::new_all_set(len)
-                                } else {
-                                    Bitmap::new_all_unset(len)
-                                },
-                                nulls: None,
+    fn flatten_scalar(value: &ScalarValue, len: usize) -> exn::Result<FlatVector, VectorError> {
+        match value {
+            ScalarValue::Null(dt) => {
+                let nulls = Some(Bitmap::new_all_unset(len));
+                Ok(macroweave::splice!(
+                    (Kind, Zero) in [
+                        (Int32, 0i32),
+                        (Int8, 0i8),
+                        (Int16, 0i16),
+                        (UInt8, 0u8),
+                        (UInt16, 0u16),
+                        (UInt32, 0u32),
+                        (UInt64, 0u64),
+                        (Int64, 0i64),
+                        (Float32, 0.0f32),
+                        (Float64, 0.0f64),
+                        (Date32, 0i32),
+                        (TimestampMicros, 0i64),
+                    ] {
+                        match dt {
+                            DataType::Boolean => FlatVector::Boolean {
+                                values: Bitmap::new_all_unset(len),
+                                nulls,
                                 len,
                             },
                             #(
-                                ScalarValue::Var(v) => FlatVector::Var {
-                                    values: AlignedBuffer::new_filled(*v, len),
-                                    nulls: None,
+                                DataType::Kind => FlatVector::Kind {
+                                    values: AlignedBuffer::new_filled(Zero, len),
+                                    nulls,
                                 },
                             )*
-                            ScalarValue::Decimal128(v, p, s) => FlatVector::Decimal128 {
-                                values: AlignedBuffer::new_filled(*v, len),
-                                precision: *p,
-                                scale: *s,
-                                nulls: None,
+                            DataType::Decimal(precision, scale) => FlatVector::Decimal128 {
+                                values: AlignedBuffer::new_filled(0, len),
+                                precision: *precision,
+                                scale: *scale,
+                                nulls,
                             },
-                            ScalarValue::Utf8(s) => {
-                                let bytes = s.as_bytes();
-                                let (view, buffers) = if bytes.len() <= StringView::INLINE_MAX {
-                                    (StringView::new_inline(bytes), Vec::new())
-                                } else {
-                                    (
-                                        StringView::try_new_out_of_line(bytes, 0, 0)?,
-                                        vec![StringBuffer::from(bytes.to_vec())],
-                                    )
-                                };
-                                FlatVector::Utf8 {
-                                    views: AlignedBuffer::new_filled(view, len),
-                                    buffers: Arc::new(buffers),
-                                    nulls: None,
-                                }
-                            }
-                            ScalarValue::Binary(bytes) => {
-                                let (view, buffers) = if bytes.len() <= StringView::INLINE_MAX {
-                                    (StringView::new_inline(bytes), Vec::new())
-                                } else {
-                                    (
-                                        StringView::try_new_out_of_line(bytes, 0, 0)?,
-                                        vec![StringBuffer::from(bytes.to_vec())],
-                                    )
-                                };
-                                FlatVector::Binary {
-                                    views: AlignedBuffer::new_filled(BinaryView(view), len),
-                                    buffers: Arc::new(buffers),
-                                    nulls: None,
-                                }
-                            }
-                            ScalarValue::Variant(v) => {
-                                let bytes = v.as_bytes();
-                                let slice = VariantSlice {
-                                    offset: 0,
-                                    len: checked_vector_u32(bytes.len(), "Variant payload")?,
-                                };
-                                FlatVector::Variant {
-                                    slices: AlignedBuffer::new_filled(slice, len),
-                                    arena: AlignedBuffer::from_slice(bytes),
-                                    nulls: None,
-                                }
-                            }
-                            ScalarValue::Null(_) => unreachable!(),
+                            DataType::Utf8 | DataType::Null => FlatVector::Utf8 {
+                                views: AlignedBuffer::new_filled(StringView::default(), len),
+                                buffers: Arc::new(Vec::new()),
+                                nulls,
+                            },
+                            DataType::Binary => FlatVector::Binary {
+                                views: AlignedBuffer::new_filled(BinaryView::default(), len),
+                                buffers: Arc::new(Vec::new()),
+                                nulls,
+                            },
+                            DataType::Variant => FlatVector::Variant {
+                                slices: AlignedBuffer::new_filled(VariantSlice::default(), len),
+                                arena: AlignedBuffer::empty(),
+                                nulls,
+                            },
                         }
                     }
-                )),
+                ))
             }
+            _ => Ok(macroweave::splice!(
+                Var in [Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Float32, Float64, Date32, TimestampMicros] {
+                    match value {
+                        ScalarValue::Boolean(v) => FlatVector::Boolean {
+                            values: if *v {
+                                Bitmap::new_all_set(len)
+                            } else {
+                                Bitmap::new_all_unset(len)
+                            },
+                            nulls: None,
+                            len,
+                        },
+                        #(
+                            ScalarValue::Var(v) => FlatVector::Var {
+                                values: AlignedBuffer::new_filled(*v, len),
+                                nulls: None,
+                            },
+                        )*
+                        ScalarValue::Decimal128(v, p, s) => FlatVector::Decimal128 {
+                            values: AlignedBuffer::new_filled(*v, len),
+                            precision: *p,
+                            scale: *s,
+                            nulls: None,
+                        },
+                        ScalarValue::Utf8(s) => {
+                            let bytes = s.as_bytes();
+                            let (view, buffers) = if bytes.len() <= StringView::INLINE_MAX {
+                                (StringView::new_inline(bytes), Vec::new())
+                            } else {
+                                (
+                                    StringView::try_new_out_of_line(bytes, 0, 0)?,
+                                    vec![StringBuffer::from(bytes.to_vec())],
+                                )
+                            };
+                            FlatVector::Utf8 {
+                                views: AlignedBuffer::new_filled(view, len),
+                                buffers: Arc::new(buffers),
+                                nulls: None,
+                            }
+                        }
+                        ScalarValue::Binary(bytes) => {
+                            let (view, buffers) = if bytes.len() <= StringView::INLINE_MAX {
+                                (StringView::new_inline(bytes), Vec::new())
+                            } else {
+                                (
+                                    StringView::try_new_out_of_line(bytes, 0, 0)?,
+                                    vec![StringBuffer::from(bytes.to_vec())],
+                                )
+                            };
+                            FlatVector::Binary {
+                                views: AlignedBuffer::new_filled(BinaryView(view), len),
+                                buffers: Arc::new(buffers),
+                                nulls: None,
+                            }
+                        }
+                        ScalarValue::Variant(v) => {
+                            let bytes = v.as_bytes();
+                            let slice = VariantSlice {
+                                offset: 0,
+                                len: checked_vector_u32(bytes.len(), "Variant payload")?,
+                            };
+                            FlatVector::Variant {
+                                slices: AlignedBuffer::new_filled(slice, len),
+                                arena: AlignedBuffer::from_slice(bytes),
+                                nulls: None,
+                            }
+                        }
+                        ScalarValue::Null(_) => unreachable!(),
+                    }
+                }
+            )),
         }
+    }
 
+    fn flatten_single_owned(value: ScalarValue) -> exn::Result<FlatVector, VectorError> {
+        match value {
+            ScalarValue::Utf8(s) => {
+                let bytes = s.into_bytes();
+                let (view, buffers) = if bytes.len() <= StringView::INLINE_MAX {
+                    (StringView::new_inline(&bytes), Vec::new())
+                } else {
+                    (
+                        StringView::try_new_out_of_line(&bytes, 0, 0)?,
+                        vec![StringBuffer::from(bytes)],
+                    )
+                };
+                Ok(FlatVector::Utf8 {
+                    views: AlignedBuffer::new_filled(view, 1),
+                    buffers: Arc::new(buffers),
+                    nulls: None,
+                })
+            }
+            ScalarValue::Binary(bytes) => {
+                let (view, buffers) = if bytes.len() <= StringView::INLINE_MAX {
+                    (StringView::new_inline(&bytes), Vec::new())
+                } else {
+                    (
+                        StringView::try_new_out_of_line(&bytes, 0, 0)?,
+                        vec![StringBuffer::from(bytes)],
+                    )
+                };
+                Ok(FlatVector::Binary {
+                    views: AlignedBuffer::new_filled(BinaryView(view), 1),
+                    buffers: Arc::new(buffers),
+                    nulls: None,
+                })
+            }
+            other => Self::flatten_scalar(&other, 1),
+        }
+    }
+
+    fn try_to_flat_impl(&self, repack: bool) -> exn::Result<FlatVector, VectorError> {
         let flat = match self {
             Vector::Flat(f) => f.clone(),
-            Vector::Constant(c) => flatten_constant(c, c.len)?,
+            Vector::Constant(c) => Self::flatten_scalar(c.value(), c.len)?,
             Vector::Dictionary(d) => {
                 #[cfg(test)]
                 DICTIONARY_FLATTENS.set(DICTIONARY_FLATTENS.get() + 1);
-                // Compose indices before materializing. A small selection from a
-                // nested dictionary need only flatten the values it references.
                 let len = d.indices.len();
                 if d.values.is_empty() {
                     if d.nulls.as_ref().map_or(len, Bitmap::count_ones) != 0 {
@@ -1086,29 +1256,11 @@ impl Vector {
                     }
                     return Vector::new_null(d.values.data_type(), len).try_to_flat();
                 }
-                if let Vector::Constant(c) = d.values.as_ref() {
-                    for (row, &index) in d.indices.iter().enumerate() {
-                        if index as usize >= c.len && d.nulls.as_ref().is_none_or(|n| n.is_set(row))
-                        {
-                            exn::bail!(VectorError::data_corruption(
-                                "Dictionary index exceeds constant length"
-                            ));
-                        }
-                    }
-                    let flat = flatten_constant(c, len)?;
-                    return Ok(if c.value.is_null() {
-                        flat
-                    } else {
-                        flat.with_validity(d.nulls.clone())
-                    });
-                }
                 if let Some(dict_nulls) = &d.nulls {
                     let values_len = d.values.len();
                     let raw_indices = d.indices.as_slice();
                     let mut taken = if raw_indices.iter().all(|&idx| (idx as usize) < values_len) {
-                        d.values
-                            .take_impl(raw_indices, repack)
-                            .try_to_flat_impl(repack)?
+                        d.values.take_impl(raw_indices, repack)
                     } else {
                         let mut safe_indices = Vec::with_capacity(len);
                         for (i, &idx) in raw_indices.iter().enumerate() {
@@ -1118,9 +1270,7 @@ impl Vector {
                                 safe_indices.push(0);
                             }
                         }
-                        d.values
-                            .take_impl(&safe_indices, repack)
-                            .try_to_flat_impl(repack)?
+                        d.values.take_impl(&safe_indices, repack)
                     };
                     let merged_nulls = Some(match taken.nulls() {
                         Some(inner_n) => inner_n.bitwise_and(dict_nulls),
@@ -1129,9 +1279,7 @@ impl Vector {
                     taken = taken.with_validity(merged_nulls);
                     taken
                 } else {
-                    d.values
-                        .take_impl(d.indices.as_slice(), repack)
-                        .try_to_flat_impl(repack)?
+                    d.values.take_impl(d.indices.as_slice(), repack)
                 }
             }
         };
@@ -1165,36 +1313,38 @@ impl Vector {
                 dict.nulls = combine_nulls(dict.nulls.as_ref(), Some(mask));
                 Self::Dictionary(dict)
             }
-            Self::Constant(c) if c.value.is_null() => Self::Constant(c),
-            Self::Constant(ConstantVector {
-                value: ScalarValue::Boolean(value),
-                ..
-            }) => Self::Flat(FlatVector::Boolean {
-                values: if value {
-                    Bitmap::new_all_set(len)
-                } else {
-                    Bitmap::new_all_unset(len)
-                },
-                nulls: Some(mask.clone()),
-                len,
-            }),
-            Self::Constant(c) => Self::Dictionary(DictionaryVector {
-                values: Arc::new(Self::new_constant(c.value, 1)),
-                indices: AlignedBuffer::new_filled(0, len),
-                nulls: Some(mask.clone()),
-            }),
+            Self::Constant(c) if c.value().is_null() => Self::Constant(c),
+            Self::Constant(c) if matches!(c.value(), ScalarValue::Boolean(_)) => {
+                let ScalarValue::Boolean(value) = *c.value() else {
+                    unreachable!()
+                };
+                Self::Flat(FlatVector::Boolean {
+                    values: if value {
+                        Bitmap::new_all_set(len)
+                    } else {
+                        Bitmap::new_all_unset(len)
+                    },
+                    nulls: Some(mask.clone()),
+                    len,
+                })
+            }
+            Self::Constant(c) => {
+                let single = Self::flatten_single_owned(c.into_value())?;
+                Self::Dictionary(DictionaryVector {
+                    values: Arc::new(single),
+                    indices: AlignedBuffer::new_filled(0, len),
+                    nulls: Some(mask.clone()),
+                })
+            }
         })
     }
 
     pub fn new_constant(value: ScalarValue, len: usize) -> Self {
-        Vector::Constant(ConstantVector { value, len })
+        Vector::Constant(ConstantVector::new(value, len))
     }
 
     pub fn new_null(data_type: DataType, len: usize) -> Self {
-        Vector::Constant(ConstantVector {
-            value: ScalarValue::Null(data_type),
-            len,
-        })
+        Vector::Constant(ConstantVector::new(ScalarValue::Null(data_type), len))
     }
 
     pub fn from_scalars(
@@ -1355,12 +1505,12 @@ impl Vector {
             }
         }
         if all_same_const && let Some(first) = shared_const {
-            return Ok(Vector::new_constant(first.value.clone(), total_len));
+            return Ok(Vector::Constant(first.with_len(total_len)));
         }
         // Fast path: when all non-empty inputs are Dictionary vectors sharing the exact same
-        // `Arc<Vector>` values allocation (and matching `data_type`), concatenate only indices
+        // `Arc<FlatVector>` values allocation (and matching `data_type`), concatenate only indices
         // and outer nulls instead of flattening strings/values.
-        let mut shared_dict_values: Option<&Arc<Vector>> = None;
+        let mut shared_dict_values: Option<&Arc<FlatVector>> = None;
         let mut all_shared_dict = true;
         for v in vectors {
             if v.is_empty() {
@@ -1515,11 +1665,11 @@ impl Vector {
                 };
                 for v in vectors {
                     if let Vector::Dictionary(d) = *v
-                        && let Vector::Flat(FlatVector::Utf8 {
+                        && let FlatVector::Utf8 {
                             views: dict_views,
                             buffers,
                             nulls: val_nulls,
-                        }) = d.values.as_ref()
+                        } = d.values.as_ref()
                     {
                         let mapping = map_buffers(buffers, &mut backing, &mut known)?;
                         let identity = mapping.iter().enumerate().all(|(i, &j)| i == j as usize);
@@ -1683,11 +1833,7 @@ mod concat_tests {
     #[test]
     fn dictionary_validity_combines_rows_and_referenced_values() {
         let dict = |values: Vector, indices: &[u32], nulls| {
-            Vector::Dictionary(DictionaryVector {
-                indices: AlignedBuffer::from_slice(indices),
-                values: values.into(),
-                nulls,
-            })
+            Vector::from_dictionary(AlignedBuffer::from_slice(indices), values, nulls).unwrap()
         };
         let rows = Bitmap::from_bools(&[true, false, true]);
         let plain = Vector::from_scalars(&DataType::Int32, &[1.into(), 2.into()]).unwrap();
@@ -1809,7 +1955,8 @@ mod concat_tests {
                     ScalarValue::Utf8("out_of_line_shared_dictionary_payload_beta".into()),
                 ],
             )
-            .unwrap(),
+            .unwrap()
+            .to_flat(),
         );
         let d1 = Vector::Dictionary(DictionaryVector {
             indices: AlignedBuffer::from_slice(&[1u32, 999, 2, 0]),
@@ -1878,7 +2025,8 @@ mod concat_tests {
                     ScalarValue::Utf8("out_of_line_shared_dictionary_payload_beta".into()),
                 ],
             )
-            .unwrap(),
+            .unwrap()
+            .to_flat(),
         );
         let d1 = Vector::Dictionary(DictionaryVector {
             indices: AlignedBuffer::from_slice(&[1u32, 999, 2]),
@@ -1917,7 +2065,8 @@ mod concat_tests {
                     "different_arc_dictionary_payload_gamma".into(),
                 )],
             )
-            .unwrap(),
+            .unwrap()
+            .to_flat(),
         );
         let d_other = Vector::Dictionary(DictionaryVector {
             indices: AlignedBuffer::from_slice(&[0u32]),
@@ -1950,7 +2099,7 @@ mod concat_tests {
         let out = Vector::concat(&dt, &[&c1, &empty, &c2]).unwrap();
         assert!(matches!(
             &out,
-            Vector::Constant(c) if c.value == ScalarValue::Decimal128(0, 38, 0) && c.len == 8
+            Vector::Constant(c) if *c.value() == ScalarValue::Decimal128(0, 38, 0) && c.len == 8
         ));
 
         // Distinct scalar values must flatten.

@@ -1499,7 +1499,7 @@ mod tests {
         let mut saw_dict = false;
         for b in &enc_batches {
             if let Vector::Dictionary(d) = b.column(0).as_ref() {
-                assert!(Arc::ptr_eq(&d.values, &labels));
+                assert!(d.values.to_vector().shares_storage(&labels));
                 saw_dict = true;
             }
         }

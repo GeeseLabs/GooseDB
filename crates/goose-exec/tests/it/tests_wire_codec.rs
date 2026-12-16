@@ -132,7 +132,7 @@ fn wire_lz4_compression_and_codec_roundtrip() {
             Arc::new(Vector::new_constant(ScalarValue::Int64(42), n)),
             Arc::new(Vector::Dictionary(DictionaryVector {
                 indices: dict_indices.into(),
-                values: dict_values,
+                values: Arc::new(dict_values.to_flat()),
                 nulls: None,
             })),
             Arc::new(Vector::from_scalars(&DataType::Float64, &f64s).unwrap()),

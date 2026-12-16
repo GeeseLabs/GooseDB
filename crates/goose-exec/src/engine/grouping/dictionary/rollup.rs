@@ -43,7 +43,7 @@ struct RollupDictCandidate {
     active: bool,
     saw_dict: bool,
     rows_seen: usize,
-    last_dict: Option<(Arc<Vector>, Vec<bool>)>,
+    last_dict: Option<(Arc<FlatVector>, Vec<bool>)>,
     table: ArenaStringTable,
     reservation: MemoryReservation,
 }
@@ -99,11 +99,11 @@ impl RollupDictCandidate {
         match col {
             Vector::Dictionary(d) => {
                 self.saw_dict = true;
-                let Vector::Flat(FlatVector::Utf8 {
+                let FlatVector::Utf8 {
                     views,
                     buffers,
                     nulls: val_nulls,
-                }) = d.values.as_ref()
+                } = d.values.as_ref()
                 else {
                     self.abort();
                     return;
@@ -174,7 +174,7 @@ impl RollupDictCandidate {
                     self.abort();
                 }
             }
-            Vector::Constant(cv) => match &cv.value {
+            Vector::Constant(cv) => match cv.value() {
                 ScalarValue::Null(_) => {}
                 ScalarValue::Utf8(s) => {
                     if self
@@ -210,7 +210,7 @@ impl UnifiedRollupColumn {
     ) -> exn::Result<Arc<Vector>, ExecError> {
         let len = col.len();
         if let Vector::Constant(cv) = col {
-            return match &cv.value {
+            return match cv.value() {
                 ScalarValue::Null(_) => Ok(Arc::new(Vector::new_constant(
                     ScalarValue::Null(self.code_type.clone()),
                     len,
@@ -251,11 +251,11 @@ impl UnifiedRollupColumn {
 
         match col {
             Vector::Dictionary(d) => {
-                let Vector::Flat(FlatVector::Utf8 {
+                let FlatVector::Utf8 {
                     views,
                     buffers,
                     nulls: val_nulls,
-                }) = d.values.as_ref()
+                } = d.values.as_ref()
                 else {
                     return Err(exn::Exn::new(ExecError::internal(
                         "Unexpected dictionary values type in unified rollup dictionary",

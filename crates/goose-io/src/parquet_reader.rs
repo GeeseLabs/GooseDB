@@ -2986,10 +2986,7 @@ fn align_parquet_batch(
                 .get(h_idx)
                 .cloned()
                 .unwrap_or_else(|| ScalarValue::Null(dt.clone()));
-            cols.push(Arc::new(Vector::Constant(ConstantVector {
-                value: sv,
-                len: n,
-            })));
+            cols.push(Arc::new(Vector::Constant(ConstantVector::new(sv, n))));
         }
     }
     Ok(Some(

@@ -373,6 +373,67 @@ impl FlatVector {
         })
     }
 
+    #[inline]
+    pub fn may_have_nulls(&self) -> bool {
+        self.nulls().is_some()
+    }
+
+    pub(crate) fn may_have_payload_over(&self, limit: usize) -> bool {
+        match self {
+            Self::Utf8 { buffers, .. } | Self::Binary { buffers, .. } => {
+                buffers.iter().any(|buf| buf.as_slice().len() > limit)
+            }
+            Self::Variant { arena, .. } => arena.len() > limit,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn out_of_line_bytes(&self, i: usize) -> usize {
+        if self.is_null(i) {
+            return 0;
+        }
+        match self {
+            Self::Utf8 { views, .. } => {
+                let view = &views[i];
+                if view.is_inline() {
+                    0
+                } else {
+                    view.len as usize
+                }
+            }
+            Self::Binary { views, .. } => {
+                let view = &views[i].0;
+                if view.is_inline() {
+                    0
+                } else {
+                    view.len as usize
+                }
+            }
+            Self::Variant { slices, .. } => slices[i].len as usize,
+            _ => 0,
+        }
+    }
+
+    /// Cheap O(1) refcount-shared conversion to `Vector::Flat`.
+    #[inline]
+    pub fn to_vector(&self) -> crate::vector::Vector {
+        crate::vector::Vector::Flat(self.clone())
+    }
+
+    /// Borrows a Variant value, returning `None` for SQL NULL or a non-Variant flat vector.
+    #[inline]
+    pub fn variant_at(&self, row: usize) -> Option<goose_ir::VariantRef<'_>> {
+        if self.is_null(row) {
+            return None;
+        }
+        match self {
+            FlatVector::Variant { slices, arena, .. } => {
+                Some(slices[row].as_variant(arena.as_slice()))
+            }
+            _ => None,
+        }
+    }
+
     /// Replace the validity mask while retaining the typed value and string buffers.
     pub fn with_validity(mut self, validity: Option<Bitmap>) -> Self {
         assert!(validity.as_ref().is_none_or(|v| v.len() == self.len()));

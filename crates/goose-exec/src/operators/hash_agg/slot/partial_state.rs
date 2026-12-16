@@ -210,7 +210,7 @@ impl AggSpec {
                 }),
                 Vector::Constant(hi_const),
             ) = (states[1].as_ref(), states[2].as_ref())
-            && matches!(hi_const.value, ScalarValue::Decimal128(0, _, _))
+            && matches!(hi_const.value(), ScalarValue::Decimal128(0, _, _))
             && states[0].len() == low.len()
             && hi_const.len == low.len()
         {
@@ -220,7 +220,7 @@ impl AggSpec {
             let max_abs = 10u128.pow(38);
             match states[0].as_ref() {
                 Vector::Constant(cnt_const) => {
-                    if let ScalarValue::Int64(c) = cnt_const.value {
+                    if let ScalarValue::Int64(c) = *cnt_const.value() {
                         if low.as_slice().iter().any(|&l| l.unsigned_abs() >= max_abs) {
                             exn::bail!(ExecError::overflow("Decimal SUM overflow"));
                         }
@@ -272,7 +272,7 @@ impl AggSpec {
             ) = (states[0].as_ref(), states[1].as_ref())
             && hi_const.len == low.len()
         {
-            let exact = match hi_const.value {
+            let exact = match *hi_const.value() {
                 ScalarValue::Int64(0) => low.as_slice().iter().all(|&l| l >= 0),
                 ScalarValue::Int64(-1) => low.as_slice().iter().all(|&l| l < 0),
                 _ => false,
@@ -587,7 +587,7 @@ impl AggSpec {
                     let v = eval_arg()?;
                     let count = match v.as_ref() {
                         Vector::Constant(c) => Arc::new(Vector::new_constant(
-                            ScalarValue::Int64(i64::from(!c.value.is_null())),
+                            ScalarValue::Int64(i64::from(!c.value().is_null())),
                             n,
                         )),
                         _ => count_from_nulls(v.to_flat().nulls()),

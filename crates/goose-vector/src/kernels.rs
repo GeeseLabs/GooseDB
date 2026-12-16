@@ -54,16 +54,16 @@ pub const MAX_STRING_BYTES: usize = 16 * 1024 * 1024;
 
 pub fn eval_unary_not(vec: &Vector) -> exn::Result<Vector, VectorError> {
     if let Vector::Constant(c) = vec {
-        if c.value.is_null() {
+        if c.value().is_null() {
             // An untyped NULL operand still produces a BOOLEAN result.
             return Ok(Vector::new_null(DataType::Boolean, c.len));
         }
-        if let ScalarValue::Boolean(b) = c.value {
+        if let ScalarValue::Boolean(b) = *c.value() {
             return Ok(Vector::new_constant(ScalarValue::Boolean(!b), c.len));
         }
         exn::bail!(VectorError::type_mismatch(format!(
             "NOT requires Boolean, got {:?}",
-            c.value
+            c.value()
         )));
     }
     let FlatVector::Boolean { values, nulls, len } = vec.to_flat() else {
@@ -81,10 +81,10 @@ pub fn eval_unary_not(vec: &Vector) -> exn::Result<Vector, VectorError> {
 
 pub fn eval_extract_year(vec: &Vector) -> exn::Result<Vector, VectorError> {
     if let Vector::Constant(c) = vec {
-        if c.value.is_null() {
+        if c.value().is_null() {
             return Ok(Vector::new_null(DataType::Int32, c.len));
         }
-        let year = match &c.value {
+        let year = match c.value() {
             ScalarValue::Date32(days) => goose_ir::civil_from_days(*days).0,
             ScalarValue::TimestampMicros(us) => {
                 let days = us.div_euclid(86_400_000_000) as i32;
@@ -283,10 +283,10 @@ pub fn eval_string_upper_lower_with_active(
         return Ok(Vector::new_null(DataType::Utf8, len));
     }
     if let Vector::Constant(c) = vec {
-        if c.value.is_null() {
+        if c.value().is_null() {
             return Ok(Vector::new_null(DataType::Utf8, len));
         }
-        let ScalarValue::Utf8(s) = &c.value else {
+        let ScalarValue::Utf8(s) = c.value() else {
             exn::bail!(VectorError::type_mismatch("Expected Utf8"));
         };
         let mut converted = String::new();
@@ -312,16 +312,13 @@ pub fn eval_string_upper_lower_with_active(
                 builder.append_null();
                 continue;
             }
-            Some((Vector::Flat(FlatVector::Utf8 { views, buffers, .. }), i)) => {
+            Some(crate::DecodedRow::Flat(FlatVector::Utf8 { views, buffers, .. }, i)) => {
                 if builder.append_inline_ascii_case(views[i], upper) {
                     continue;
                 }
                 views[i].try_as_str(buffers)?
             }
-            Some((Vector::Constant(c), _)) => match &c.value {
-                ScalarValue::Utf8(text) => text,
-                _ => unreachable!("UTF-8 dictionary value"),
-            },
+            Some(crate::DecodedRow::Constant(ScalarValue::Utf8(text))) => text,
             _ => unreachable!("decoded UTF-8 row"),
         };
         write_string_case_guarded(text, upper, &mut scratch, &mut scratch_guard)?;
@@ -368,7 +365,7 @@ fn eval_byte_length(
     let overflow = || VectorError::overflow("String length exceeds INT");
     let expected = || VectorError::type_mismatch("Expected text or binary");
     if let Vector::Constant(c) = vec {
-        let length = match &c.value {
+        let length = match c.value() {
             ScalarValue::Null(_) => return Ok(Vector::new_null(DataType::Int32, len)),
             ScalarValue::Utf8(text) => {
                 if octets {

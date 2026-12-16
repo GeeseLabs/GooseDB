@@ -664,10 +664,10 @@ fn load_table_columns(
                 *add_position,
                 rows,
             )?),
-            FileColumnSource::Constant(value) => Arc::new(Vector::Constant(ConstantVector {
-                value: value.clone(),
-                len: rows.map_or(morsel.num_rows, <[u32]>::len),
-            })),
+            FileColumnSource::Constant(value) => Arc::new(Vector::Constant(ConstantVector::new(
+                value.clone(),
+                rows.map_or(morsel.num_rows, <[u32]>::len),
+            ))),
         };
         loaded.insert(ci, value);
     }
