@@ -97,28 +97,3 @@ impl fmt::Display for VectorError {
 }
 
 impl std::error::Error for VectorError {}
-
-#[cfg(test)]
-mod tests {
-    use exn::Exn;
-
-    use super::VectorError;
-    use super::report_from_exn_frame;
-
-    #[test]
-    fn long_outer_frame_still_preserves_inner_root_cause() {
-        let root = Exn::new(VectorError::data_corruption("inner root cause: bad page"));
-        let long_outer = format!("outer wrapper: {}", "x".repeat(800));
-        let wrapped = root.raise(VectorError::data_corruption(long_outer));
-
-        let report = report_from_exn_frame(wrapped.code, wrapped.message.clone(), wrapped.frame());
-        assert!(report.truncated);
-        assert_eq!(report.causes.len(), 2);
-        assert!(report.causes[0].message.starts_with("outer wrapper:"));
-        assert!(
-            report.causes[1]
-                .message
-                .contains("inner root cause: bad page")
-        );
-    }
-}

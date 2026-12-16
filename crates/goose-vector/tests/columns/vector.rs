@@ -18,8 +18,7 @@ use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-
-use super::*;
+use goose_vector::*;
 
 #[test]
 fn test_aligned_buffer_alignment_and_zero_copy_slice() {
