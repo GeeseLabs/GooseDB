@@ -25,6 +25,7 @@ use goose_vector::MutableBitmap;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
+use super::exchange::CompiledKeys;
 use super::hash_join::lookup::KeyScratch;
 use super::hash_join::lookup::Lookup;
 use super::hash_join::lookup::LookupUse;
@@ -32,7 +33,8 @@ use super::hash_join::lookup::Probe;
 use super::hash_join::lookup::equal_value;
 use super::hash_join::take_with_null_sentinel;
 use crate::error::ExecError;
-use crate::expr_eval::eval_expr;
+use crate::expr_compile::CompiledProgram;
+use crate::expr_compile::ExprCompiler;
 use crate::expr_eval::eval_filter;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
@@ -42,6 +44,7 @@ use crate::pool::MorselThreadPool;
 struct ResidualProjection<'a> {
     predicate: &'a Expr,
     schema: Arc<Schema>,
+    compiled: Option<CompiledProgram>,
     left_filter_cols: Vec<usize>,
     right_filter_cols: Vec<usize>,
     fallible: bool,
@@ -68,10 +71,12 @@ impl<'a> ResidualProjection<'a> {
             .chain(right_filter_cols.iter().map(|index| left.len() + index))
             .collect::<Vec<_>>();
         let schema = Arc::new(combined.project(&positions).map_err(ExecError::from)?);
+        let compiled = ExprCompiler::compile_filter_arc(predicate, Arc::clone(&schema), None).ok();
         let fallible = !goose_function::expr_is_infallible(predicate, Some(&schema));
         Ok(Self {
             predicate,
             schema,
+            compiled,
             left_filter_cols,
             right_filter_cols,
             fallible,
@@ -145,7 +150,14 @@ impl Candidates<'_> {
             .collect();
         let pairs = RowVector::new_with_rows(projection.schema.clone(), columns, self.rows.len())
             .map_err(ExecError::from_vector)?;
-        let selected = eval_filter(projection.predicate, &pairs)?;
+        let selected = match projection
+            .compiled
+            .as_ref()
+            .and_then(|program| program.try_eval_filter_trusted(&pairs, None))
+        {
+            Some(result) => result?,
+            None => eval_filter(projection.predicate, &pairs)?,
+        };
         Ok(self
             .rows
             .iter()
@@ -177,6 +189,7 @@ pub(crate) struct SubqueryJoin<'a> {
     right: &'a RowVector,
     kind: JoinType,
     on: &'a [(Expr, Expr)],
+    probe_keys: CompiledKeys,
     schema: Arc<Schema>,
     drivers: usize,
     batch_size: usize,
@@ -313,12 +326,18 @@ impl<'a> SubqueryJoin<'a> {
                 )));
             }
         };
+        let build_keys_compiled =
+            CompiledKeys::new(on.iter().map(|(_, r)| r.clone()).collect(), &right.schema);
         let build = pool
             .map(on.len(), drivers, |i| {
-                eval_expr(&on[i].1, right).map(|v| v.to_flat())
+                build_keys_compiled.eval_one(i, right).map(|v| v.to_flat())
             })
             .into_iter()
             .collect::<Result<Vec<_>, _>>()?;
+        let probe_keys = CompiledKeys::new(
+            on.iter().map(|(l, _)| l.clone()).collect(),
+            &Arc::new(left.clone()),
+        );
         let mut build_keys = MemoryReservation::new(memory.clone(), "SubqueryJoinKeys");
         build_keys.sync_shared_slabs(key_slabs(&build))?;
         // An unfiltered EXISTS only calls contains(). Scalar joins and residual
@@ -391,6 +410,7 @@ impl<'a> SubqueryJoin<'a> {
             right,
             kind,
             on,
+            probe_keys,
             schema,
             drivers,
             batch_size,
@@ -450,10 +470,11 @@ impl<'a> SubqueryJoin<'a> {
             let batch = pieces[i].compact();
             let n = batch.num_rows;
             let keys = self
-                .on
-                .iter()
-                .map(|(e, _)| eval_expr(e, &batch).map(|v| v.to_flat()))
-                .collect::<Result<Vec<_>, _>>()?;
+                .probe_keys
+                .eval(&batch)?
+                .into_iter()
+                .map(|v| v.to_flat())
+                .collect::<Vec<_>>();
             let (mut d, mut m, mut u) = (
                 KeyScratch::default(),
                 KeyScratch::default(),

@@ -3139,10 +3139,13 @@ mod tests {
         }
     }
 
-    // Compare the same checked trees in both execution paths. Inactive lanes
-    // have no observable value. Filters must agree on the entire bitmap.
+    // Compare the same checked trees across specialized compiled execution,
+    // unspecialized compiled execution, and the single-expression facade.
+    // Inactive lanes have no observable value. Filters must agree on the entire bitmap.
     fn differential(exprs: &[Expr], batch: &RowVector) -> CompiledProgram {
         let program = ExprCompiler::compile(exprs, &batch.schema, None).unwrap();
+        let baseline =
+            ExprCompiler::compile_unspecialized(exprs, Arc::clone(&batch.schema)).unwrap();
         let checked: Vec<_> = exprs
             .iter()
             .map(|e| prepare_scalar_expr(e, &batch.schema).unwrap())
@@ -3158,12 +3161,14 @@ mod tests {
         let empty = SelectivityVector::empty(n);
         for active in [None, Some(&mask), Some(&empty)] {
             let out = program.eval_with_active(batch, active).unwrap();
+            let base_out = baseline.eval_with_active(batch, active).unwrap();
             let selected = active.map_or_else(
                 || batch.clone(),
                 |m| batch.clone().with_selection(m.clone()),
             );
             let implicit = program.eval(&selected).unwrap();
             for (i, e) in checked.iter().enumerate() {
+                assert_values(&out[i], &base_out[i], active);
                 let expected = expr_eval::eval_expr_with_active(e, batch, active).unwrap();
                 assert_values(&out[i], &expected, active);
                 assert_values(&implicit[i], &expected, active);
@@ -3171,6 +3176,9 @@ mod tests {
                 assert_values(&one.eval_one(batch, active).unwrap(), &expected, active);
                 if matches!(e.get_type(), DataType::Boolean | DataType::Null) {
                     let expected = expr_eval::eval_filter_with_active(e, batch, active).unwrap();
+                    let base_sel = goose_vector::select_boolean(&base_out[i], true, active)
+                        .unwrap();
+                    assert_eq!(base_sel, expected, "{e}");
                     assert_eq!(
                         one.eval_filter_with_active(batch, active).unwrap(),
                         expected,

@@ -54,7 +54,88 @@ impl<'a> Frame<'a> {
     }
 }
 
-fn column(input: &Value, ty: &DataType) -> exn::Result<Value, ExecError> {
+pub(crate) fn literal_vector(value: &ScalarValue, len: usize) -> exn::Result<Vector, ExecError> {
+    let bytes = match value {
+        ScalarValue::Utf8(s) => s.len(),
+        ScalarValue::Binary(b) => b.len(),
+        ScalarValue::Variant(v) => v.as_bytes().len(),
+        _ => 0,
+    };
+    goose_vector::eval_memory::try_reserve_eval_bytes(bytes).map_err(ExecError::from_vector)?;
+    Ok(Vector::new_constant(value.clone(), len))
+}
+
+fn copy_try_rows(
+    values: &Vector,
+    rows: &[u32],
+    out: &mut [ScalarValue],
+    out_guard: &mut EvalScratchGuard,
+) -> exn::Result<(), ExecError> {
+    for (i, &row) in rows.iter().enumerate() {
+        // Peel dictionaries without cloning constant payloads. NULL
+        // rows already have a typed placeholder in the recovery buffer.
+        let Some((source, index)) = values.decoded_row(i) else {
+            continue;
+        };
+        let bytes = match source {
+            Vector::Constant(c) => match &c.value {
+                ScalarValue::Utf8(s) => s.len(),
+                ScalarValue::Binary(b) => b.len(),
+                ScalarValue::Variant(v) => v.as_bytes().len(),
+                _ => 0,
+            },
+            Vector::Flat(FlatVector::Utf8 { views, .. }) => views[index].len as usize,
+            Vector::Flat(FlatVector::Binary { views, .. }) => views[index].0.len as usize,
+            Vector::Flat(FlatVector::Variant { slices, .. }) => slices[index].len as usize,
+            _ => 0,
+        };
+        out_guard
+            .try_reserve_additional(bytes)
+            .map_err(ExecError::from_vector)?;
+        out[row as usize] = source.get_scalar(index);
+    }
+    Ok(())
+}
+
+/// Admit the decoded concat peak before materializing any branch. Reordering
+/// shares its slabs and arena, so only their retained payload outlives concat.
+fn assemble_case(
+    target: &DataType,
+    parts: &[Arc<Vector>],
+    order: &[u32],
+) -> exn::Result<Arc<Vector>, ExecError> {
+    let mut scratch = EvalScratchGuard::default();
+    if goose_vector::eval_memory::is_active() {
+        scratch
+            .try_reserve_total(crate::operators::window::concat_workspace_bytes(parts))
+            .map_err(ExecError::from_vector)?;
+    }
+    let vectors: Vec<_> = parts.iter().map(Arc::as_ref).collect();
+    let joined = Arc::new(Vector::concat(target, &vectors).map_err(ExecError::from_vector)?);
+    if joined.len() == order.len() && matches!(joined.as_ref(), Vector::Constant(_)) {
+        scratch.transfer_to_scope();
+        return Ok(joined);
+    }
+    let out = joined
+        .gather_with_indices(order, &mut None)
+        .map_err(ExecError::from_vector)?;
+    let retained = match &out {
+        Vector::Flat(FlatVector::Variant { arena, .. }) => arena.len(),
+        Vector::Flat(FlatVector::Utf8 { .. } | FlatVector::Binary { .. }) => parts
+            .iter()
+            .map(|p| crate::operators::window::peeled_constant_payload_bytes(p))
+            .sum(),
+        _ => 0,
+    };
+    drop(joined);
+    scratch
+        .try_resize(retained)
+        .map_err(ExecError::from_vector)?;
+    scratch.transfer_to_scope();
+    Ok(Arc::new(out))
+}
+
+pub(crate) fn widen_column(input: &Value, ty: &DataType) -> exn::Result<Value, ExecError> {
     let DataType::Decimal(precision, scale) = *ty else {
         return Ok(input.clone());
     };
@@ -82,7 +163,7 @@ fn column(input: &Value, ty: &DataType) -> exn::Result<Value, ExecError> {
         Vector::Dictionary(d) if d.values.data_type() == DataType::Int64 => {
             Arc::new(Vector::Dictionary(DictionaryVector {
                 indices: d.indices.clone(),
-                values: column(&d.values, ty)?,
+                values: widen_column(&d.values, ty)?,
                 nulls: d.nulls.clone(),
             }))
         }
@@ -596,7 +677,7 @@ impl DagBlock {
             let mark = goose_vector::eval_memory::held_bytes();
             match self.on_rows(frame, rows) {
                 Ok(values) => {
-                    expr_eval::copy_try_rows(&values, rows, out, out_guard)?;
+                    copy_try_rows(&values, rows, out, out_guard)?;
                     drop(values);
                     let now = goose_vector::eval_memory::held_bytes();
                     goose_vector::eval_memory::release_eval_bytes(now.saturating_sub(mark));
@@ -893,8 +974,8 @@ impl DagNode {
         let ty = &self.output_type;
         let bitmap = active.and_then(SelectivityVector::bitmap);
         let result = match self.op.as_ref() {
-            Op::Column(i) => return column(frame.column(*i), ty),
-            Op::Literal(v) => expr_eval::literal_vector(v, n)?,
+            Op::Column(i) => return widen_column(frame.column(*i), ty),
+            Op::Literal(v) => literal_vector(v, n)?,
             Op::Cast(try_cast) => {
                 let cast = if *try_cast {
                     goose_function::cast::eval_try_cast
@@ -1394,5 +1475,5 @@ fn case(
             }
         }
     }
-    crate::expr_eval::assemble_case(target, &parts, &order)
+    assemble_case(target, &parts, &order)
 }

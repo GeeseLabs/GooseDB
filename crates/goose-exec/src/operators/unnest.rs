@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 use fastant::Instant;
 use goose_ir::DataType;
@@ -34,7 +35,10 @@ use goose_vector::VariantVectorBuilder;
 use goose_vector::Vector;
 
 use crate::error::ExecError;
+use crate::expr_compile::CompiledProgram;
+use crate::expr_compile::ExprCompiler;
 use crate::expr_eval::eval_expr_with_active;
+use crate::expr_eval::eval_filter;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::OperatorMetrics;
@@ -45,6 +49,8 @@ pub struct UnnestOp {
     fields: Vec<Field>,
     batch_size: usize,
     pool: Option<Arc<MemoryPool>>,
+    compiled_exprs: OnceLock<Option<CompiledProgram>>,
+    compiled_outer_on: OnceLock<Option<CompiledProgram>>,
     pub metrics: Arc<OperatorMetrics>,
 }
 
@@ -62,6 +68,8 @@ impl UnnestOp {
             fields,
             batch_size: batch_size.max(1),
             pool,
+            compiled_exprs: OnceLock::new(),
+            compiled_outer_on: OnceLock::new(),
             metrics: OperatorMetrics::new_arc(),
         }
     }
@@ -85,11 +93,23 @@ impl UnnestOp {
                 retained.insert(id);
             });
         }
-        let vectors = self
-            .exprs
-            .iter()
-            .map(|expr| {
-                let values = eval_expr_with_active(expr, &batch, batch.selection.as_ref())?;
+        let compiled_exprs = self.compiled_exprs.get_or_init(|| {
+            ExprCompiler::compile_arc(&self.exprs, Arc::clone(&batch.schema), None).ok()
+        });
+        let raw_vectors = match compiled_exprs
+            .as_ref()
+            .and_then(|p| p.try_eval_trusted_with_active(&batch, batch.selection.as_ref()))
+        {
+            Some(result) => result?,
+            None => self
+                .exprs
+                .iter()
+                .map(|expr| eval_expr_with_active(expr, &batch, batch.selection.as_ref()))
+                .collect::<exn::Result<Vec<_>, ExecError>>()?,
+        };
+        let vectors = raw_vectors
+            .into_iter()
+            .map(|values| {
                 if !matches!(values.data_type(), DataType::Variant | DataType::Null) {
                     exn::bail!(ExecError::type_mismatch("UNNEST expects a VARIANT array"));
                 }
@@ -150,15 +170,20 @@ impl UnnestOp {
                 } else {
                     let out = chunk.take(&batch, &schema)?;
                     if let Some(on) = condition {
-                        let mask = eval_expr_with_active(on, &out, None)?;
-                        let rows = (0..out.num_rows)
-                            .filter(|i| mask.get_scalar(*i) == ScalarValue::Boolean(true))
-                            .map(|i| i as u32)
-                            .collect::<Vec<_>>();
-                        if rows.len() == out.num_rows {
+                        let compiled_on = self.compiled_outer_on.get_or_init(|| {
+                            ExprCompiler::compile_filter_arc(on, Arc::clone(&out.schema), None).ok()
+                        });
+                        let selected = match compiled_on
+                            .as_ref()
+                            .and_then(|p| p.try_eval_filter_trusted(&out, None))
+                        {
+                            Some(result) => result?,
+                            None => eval_filter(on, &out)?,
+                        };
+                        if selected.active_count() == out.num_rows {
                             out
                         } else {
-                            out.take(&rows)
+                            out.take(&selected.to_indices())
                         }
                     } else {
                         out

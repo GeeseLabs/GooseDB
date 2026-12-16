@@ -149,6 +149,52 @@ impl fmt::Debug for DagBlock {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct CompileOptions {
+    pub trust_decimal_precision: bool,
+    #[cfg(test)]
+    pub specialize: bool,
+}
+
+impl Default for CompileOptions {
+    fn default() -> Self {
+        Self {
+            trust_decimal_precision: true,
+            #[cfg(test)]
+            specialize: true,
+        }
+    }
+}
+
+impl CompileOptions {
+    pub(super) fn untrusted_decimals() -> Self {
+        Self {
+            trust_decimal_precision: false,
+            #[cfg(test)]
+            specialize: true,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn unspecialized() -> Self {
+        Self {
+            trust_decimal_precision: false,
+            specialize: false,
+        }
+    }
+
+    fn allow_specializations(self) -> bool {
+        #[cfg(test)]
+        {
+            self.specialize
+        }
+        #[cfg(not(test))]
+        {
+            true
+        }
+    }
+}
+
 impl DagBlock {
     pub(super) fn schedule_bytes(&self) -> usize {
         size_of::<Self>()
@@ -239,24 +285,34 @@ impl DagBlock {
         })
     }
 
-    pub fn compile(exprs: &[Expr], schema: &Schema) -> exn::Result<Block, ExecError> {
+    pub(super) fn compile_with_options(
+        exprs: &[Expr],
+        schema: &Schema,
+        options: CompileOptions,
+    ) -> exn::Result<Block, ExecError> {
         let mut patterns = TableMap::default();
-        Self::compile_with_patterns(exprs, schema, &mut patterns)
+        Self::compile_with_patterns(exprs, schema, options, &mut patterns)
     }
 
     fn compile_with_patterns(
         exprs: &[Expr],
         schema: &Schema,
+        options: CompileOptions,
         patterns: &mut TableMap<Kind, Option<Arc<Op>>>,
     ) -> exn::Result<Block, ExecError> {
         let mut builder = Builder {
             schema,
+            options,
             nodes: Vec::new(),
             ids: TableMap::default(),
             patterns,
         };
         let outputs = builder.many(exprs)?;
-        Ok(Self::fuse_products(builder.nodes, outputs))
+        if options.allow_specializations() {
+            Ok(Self::fuse_products(builder.nodes, outputs))
+        } else {
+            Ok(Self::new(builder.nodes, outputs))
+        }
     }
 
     // Fuse only after physical interning. The two binary keys already include
@@ -390,6 +446,7 @@ impl DagBlock {
 
 struct Builder<'a, 'b> {
     schema: &'a Schema,
+    options: CompileOptions,
     nodes: Vec<DagNode>,
     ids: TableMap<NodeKey, NodeId>,
     patterns: &'b mut TableMap<Kind, Option<Arc<Op>>>,
@@ -471,7 +528,17 @@ impl Builder<'_, '_> {
     }
 
     fn nested(&mut self, expr: &Expr) -> exn::Result<Block, ExecError> {
-        DagBlock::compile_with_patterns(std::slice::from_ref(expr), self.schema, self.patterns)
+        DagBlock::compile_with_patterns(
+            std::slice::from_ref(expr),
+            self.schema,
+            self.options,
+            self.patterns,
+        )
+    }
+
+    fn expr_is_infallible(&self, expr: &Expr) -> bool {
+        goose_function::expr_is_infallible(expr, Some(self.schema))
+            && (self.options.trust_decimal_precision || !prepare::expr_may_compute_decimal(expr))
     }
 
     fn insert(
@@ -482,7 +549,7 @@ impl Builder<'_, '_> {
         op: impl Into<Arc<Op>>,
     ) -> NodeId {
         let output_type = expr.get_type();
-        let infallible = goose_function::expr_is_infallible(expr, Some(self.schema));
+        let infallible = self.expr_is_infallible(expr);
         let id = self.nodes.len();
         if let Some(kind) = kind {
             let key = NodeKey {
@@ -498,7 +565,7 @@ impl Builder<'_, '_> {
         }
         let op: Arc<Op> = op.into();
         let active_safe = infallible
-            || expr_eval::active_safe_filter_expr(expr, self.schema)
+            || prepare::active_safe_filter_expr(expr, self.schema)
             || matches!(op.as_ref(), Op::CompiledRegex(_)) && self.nodes[inputs[0]].infallible;
         let nested_size = |b: &Block| b.nodes[b.outputs[0]].node_count;
         let nested = match op.as_ref() {
@@ -559,11 +626,12 @@ impl Builder<'_, '_> {
                 let neg = matches!(e, Expr::IsNotNull(_));
                 // A validity-only consumer can use the keep mask directly,
                 // without materializing masked broadcast values or codes.
-                if let Expr::ScalarFunction {
-                    func: ScalarFunc::NullIf,
-                    args,
-                    ..
-                } = expr.as_ref()
+                if self.options.allow_specializations()
+                    && let Expr::ScalarFunction {
+                        func: ScalarFunc::NullIf,
+                        args,
+                        ..
+                    } = expr.as_ref()
                     && let [left, right] = args.as_slice()
                     && left.get_type() == right.get_type()
                     && left.get_type() == expr.get_type()
@@ -582,9 +650,7 @@ impl Builder<'_, '_> {
             Expr::BinaryExpr {
                 left, op, right, ..
             } => {
-                if matches!(op, BinaryOp::And | BinaryOp::Or)
-                    && !goose_function::expr_is_infallible(right, Some(self.schema))
-                {
+                if matches!(op, BinaryOp::And | BinaryOp::Or) && !self.expr_is_infallible(right) {
                     let lhs = self.lower(left)?;
                     let rhs = self.nested(right)?;
                     return Ok(self.insert(e, vec![lhs], None, Op::Guard(binary(*op), rhs)));
@@ -615,8 +681,9 @@ impl Builder<'_, '_> {
                 list,
                 negated,
             } => {
-                if let Some(prefix) =
-                    CompiledShortPrefix::try_new(expr, list, *negated, self.schema)
+                if self.options.allow_specializations()
+                    && let Some(prefix) =
+                        CompiledShortPrefix::try_new(expr, list, *negated, self.schema)
                 {
                     let Expr::ScalarFunction { args, .. } = expr.as_ref() else {
                         unreachable!()
@@ -635,16 +702,19 @@ impl Builder<'_, '_> {
                 return self.lower_in(expr, list, *negated, e);
             }
             Expr::ScalarFunction { func, args, .. } => {
-                if matches!(
-                    func,
-                    ScalarFunc::VariantGetField | ScalarFunc::VariantGetFieldStr
-                ) && matches!(
-                    args.first(),
-                    Some(Expr::ScalarFunction {
-                        func: ScalarFunc::VariantGetField,
-                        ..
-                    })
-                ) && let Some((root, fields, as_text)) = e.exact_variant_path()
+                if self.options.allow_specializations()
+                    && matches!(
+                        func,
+                        ScalarFunc::VariantGetField | ScalarFunc::VariantGetFieldStr
+                    )
+                    && matches!(
+                        args.first(),
+                        Some(Expr::ScalarFunction {
+                            func: ScalarFunc::VariantGetField,
+                            ..
+                        })
+                    )
+                    && let Some((root, fields, as_text)) = e.exact_variant_path()
                     && fields.len() > 1
                 {
                     let input = self.lower(root)?;
@@ -665,13 +735,15 @@ impl Builder<'_, '_> {
                         .collect::<exn::Result<_, ExecError>>()?;
                     return Ok(self.insert(e, vec![first], None, Op::Coalesce(entry, rest)));
                 }
-                if matches!(
-                    func,
-                    ScalarFunc::Like
-                        | ScalarFunc::RegexpMatches
-                        | ScalarFunc::RegexpExtract
-                        | ScalarFunc::RegexpReplace
-                ) && let [input, tail @ ..] = args.as_slice()
+                if self.options.allow_specializations()
+                    && matches!(
+                        func,
+                        ScalarFunc::Like
+                            | ScalarFunc::RegexpMatches
+                            | ScalarFunc::RegexpExtract
+                            | ScalarFunc::RegexpReplace
+                    )
+                    && let [input, tail @ ..] = args.as_slice()
                     && let Some(keys) = literals(tail)
                 {
                     let (source, lower) = match input {
@@ -716,9 +788,10 @@ impl Builder<'_, '_> {
                     .map(|(w, t)| Ok((self.nested(w)?, self.nested(t)?)))
                     .collect::<exn::Result<Vec<_>, ExecError>>()?;
                 let otherwise = else_expr.as_deref().map(|v| self.nested(v)).transpose()?;
-                let simple = if operand.is_none()
+                let simple = if self.options.allow_specializations()
+                    && operand.is_none()
                     && let [(w, t)] = when_then.as_slice()
-                    && expr_eval::simple_predicate(w)
+                    && prepare::simple_predicate(w)
                     && matches!(t, Expr::Column { .. } | Expr::Literal(_))
                     && t.get_type() == e.get_type()
                     && else_expr.as_deref().is_none_or(|v| {
@@ -758,12 +831,14 @@ impl Builder<'_, '_> {
         e: &Expr,
     ) -> exn::Result<NodeId, ExecError> {
         let id = self.lower(input)?;
-        if let Some(keys) = literals(list) {
+        if self.options.allow_specializations()
+            && let Some(keys) = literals(list)
+        {
             let key = NodeKey {
                 kind: Kind::LiteralIn(keys, negated),
                 inputs: vec![id],
                 output_type: e.get_type(),
-                infallible: goose_function::expr_is_infallible(e, Some(self.schema)),
+                infallible: self.expr_is_infallible(e),
             };
             if let Some(&existing) = self.ids.get(&key) {
                 return Ok(existing);
@@ -786,6 +861,7 @@ impl Builder<'_, '_> {
     ) -> exn::Result<Block, ExecError> {
         let mut builder = Builder {
             schema: self.schema,
+            options: self.options,
             nodes: Vec::new(),
             ids: TableMap::default(),
             patterns: self.patterns,
