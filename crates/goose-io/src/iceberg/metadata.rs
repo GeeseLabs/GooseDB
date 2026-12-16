@@ -18,7 +18,6 @@ use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 
-use chrono::Timelike;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::PartitionConfig;
@@ -81,13 +80,39 @@ impl IcebergField {
             let invalid =
                 || IoError::data_corruption(format!("Invalid Iceberg time default {value}"));
             let micros = if let Some(text) = value.as_str() {
-                let time = chrono::NaiveTime::parse_from_str(text, "%H:%M:%S%.f")
-                    .map_err(|_| invalid())?;
-                let nanos = time.nanosecond();
-                if nanos >= 1_000_000_000 || !nanos.is_multiple_of(1_000) {
+                let (hms, frac) = match text.split_once('.') {
+                    Some((hms, frac)) if !frac.is_empty() && frac.len() <= 6 => (hms, frac),
+                    Some(_) => return Err(invalid().into()),
+                    None => (text, ""),
+                };
+                let mut parts = hms.split(':');
+                let (Some(h), Some(m), Some(s), None) =
+                    (parts.next(), parts.next(), parts.next(), parts.next())
+                else {
+                    return Err(invalid().into());
+                };
+                if h.len() != 2
+                    || m.len() != 2
+                    || s.len() != 2
+                    || !frac.bytes().all(|b| b.is_ascii_digit())
+                {
                     return Err(invalid().into());
                 }
-                i64::from(time.num_seconds_from_midnight()) * 1_000_000 + i64::from(nanos / 1_000)
+                let h: i8 = h.parse().map_err(|_| invalid())?;
+                let m: i8 = m.parse().map_err(|_| invalid())?;
+                let s: i8 = s.parse().map_err(|_| invalid())?;
+                let mut scale = 100_000i32;
+                let mut subsec_micros = 0i32;
+                for b in frac.bytes() {
+                    subsec_micros += i32::from(b - b'0') * scale;
+                    scale /= 10;
+                }
+                let time = jiff::civil::Time::new(h, m, s, subsec_micros * 1_000)
+                    .map_err(|_| invalid())?;
+                let secs = i64::from(time.hour()) * 3_600
+                    + i64::from(time.minute()) * 60
+                    + i64::from(time.second());
+                secs * 1_000_000 + i64::from(time.subsec_nanosecond() / 1_000)
             } else {
                 value
                     .as_i64()
