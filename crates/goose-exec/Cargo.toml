@@ -39,6 +39,7 @@ goose-function = { workspace = true }
 goose-ir = { workspace = true }
 goose-vector = { workspace = true }
 parking_lot = { workspace = true }
+rkyv = { workspace = true }
 stacksafe = { workspace = true }
 
 [dev-dependencies]

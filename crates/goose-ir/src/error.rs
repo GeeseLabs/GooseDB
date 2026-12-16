@@ -15,7 +15,9 @@
 use std::fmt;
 
 /// High-level semantic category for machine classification, retry routing, and observability.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
 pub enum ErrorCategory {
     User,
     Resource,
@@ -61,7 +63,7 @@ pub const MAX_ERROR_CONTEXT_FIELD_BYTES: usize = 256;
 pub const MAX_ERROR_REPORT_BYTES: usize = 8 * 1024;
 
 /// One frame in a structured error cause chain, carrying repo-relative source location.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct ErrorFrame {
     pub code: ErrorCode,
     pub message: String,
@@ -69,7 +71,9 @@ pub struct ErrorFrame {
 }
 
 /// Execution origin metadata attached deterministically at stage/worker/job boundaries.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
 pub struct ErrorContext {
     pub query_id: Option<String>,
     pub stage_id: Option<u64>,
@@ -109,7 +113,7 @@ impl ErrorContext {
 
 /// Unified structured diagnostic report propagated losslessly across crate, RPC, HTTP, and FFI
 /// boundaries.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct ErrorReport {
     pub code: ErrorCode,
     pub category: ErrorCategory,
@@ -389,7 +393,9 @@ pub fn truncate_utf8(s: &str, max_bytes: usize) -> String {
 /// Compact 1-byte machine-readable error classification shared across wire RPCs,
 /// HTTP status mapping and cluster retry/eviction policies.
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
 pub enum ErrorCode {
     InvalidSql = 1,
     TableNotFound = 2,

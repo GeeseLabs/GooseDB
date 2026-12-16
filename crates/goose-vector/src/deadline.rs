@@ -20,8 +20,47 @@ use std::time::Duration;
 /// The clock comes from [`goose_ir::GlobalContext::monotonic_ns`], so deadlines keep
 /// expiring under a fixed wall clock and follow virtual time in a simulation. The end
 /// is kept in nanoseconds; milliseconds are only an interface unit.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct QueryDeadline(Option<u64>);
+/// Transmit only the relative milliseconds remaining, never host-local monotonic nanoseconds.
+struct RelativeDeadline;
+
+impl rkyv::with::ArchiveWith<Option<u64>> for RelativeDeadline {
+    type Archived = rkyv::option::ArchivedOption<rkyv::rend::u64_le>;
+    type Resolver = <Option<u64> as rkyv::Archive>::Resolver;
+
+    fn resolve_with(
+        field: &Option<u64>,
+        resolver: Self::Resolver,
+        out: rkyv::Place<Self::Archived>,
+    ) {
+        rkyv::Archive::resolve(&QueryDeadline(*field).remaining_ms(), resolver, out);
+    }
+}
+
+impl<S: rkyv::rancor::Fallible + ?Sized> rkyv::with::SerializeWith<Option<u64>, S>
+    for RelativeDeadline
+{
+    fn serialize_with(field: &Option<u64>, serializer: &mut S) -> Result<Self::Resolver, S::Error> {
+        rkyv::Serialize::serialize(&QueryDeadline(*field).remaining_ms(), serializer)
+    }
+}
+
+impl<D: rkyv::rancor::Fallible + ?Sized>
+    rkyv::with::DeserializeWith<rkyv::option::ArchivedOption<rkyv::rend::u64_le>, Option<u64>, D>
+    for RelativeDeadline
+{
+    fn deserialize_with(
+        field: &rkyv::option::ArchivedOption<rkyv::rend::u64_le>,
+        deserializer: &mut D,
+    ) -> Result<Option<u64>, D::Error> {
+        let ms: Option<u64> = rkyv::Deserialize::deserialize(field, deserializer)?;
+        Ok(QueryDeadline::after_ms(ms).0)
+    }
+}
+
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
+pub struct QueryDeadline(#[rkyv(with = RelativeDeadline)] Option<u64>);
 
 const NS_PER_MS: u64 = 1_000_000;
 

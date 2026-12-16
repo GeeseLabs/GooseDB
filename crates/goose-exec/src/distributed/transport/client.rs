@@ -50,6 +50,32 @@ pub struct RpcAuthToken {
     fingerprint: u64,
 }
 
+impl rkyv::Archive for RpcAuthToken {
+    type Archived = rkyv::string::ArchivedString;
+    type Resolver = rkyv::string::StringResolver;
+
+    fn resolve(&self, resolver: Self::Resolver, out: rkyv::Place<Self::Archived>) {
+        rkyv::string::ArchivedString::resolve_from_str(&self.value, resolver, out);
+    }
+}
+
+impl<S: rkyv::rancor::Fallible + rkyv::ser::Writer + ?Sized> rkyv::Serialize<S> for RpcAuthToken
+where
+    S::Error: rkyv::rancor::Source,
+{
+    fn serialize(&self, serializer: &mut S) -> Result<Self::Resolver, S::Error> {
+        rkyv::string::ArchivedString::serialize_from_str(&self.value, serializer)
+    }
+}
+
+impl<D: rkyv::rancor::Fallible + ?Sized> rkyv::Deserialize<RpcAuthToken, D>
+    for rkyv::string::ArchivedString
+{
+    fn deserialize(&self, _: &mut D) -> Result<RpcAuthToken, D::Error> {
+        Ok(RpcAuthToken::new(self.as_str()))
+    }
+}
+
 impl std::fmt::Debug for RpcAuthToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("RpcAuthToken([redacted])")
@@ -101,10 +127,6 @@ impl RpcAuthToken {
             additional: Arc::default(),
             fingerprint,
         }
-    }
-
-    pub(in super::super) fn value(&self) -> &str {
-        &self.value
     }
 }
 

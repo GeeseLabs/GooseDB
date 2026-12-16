@@ -1510,6 +1510,7 @@ dependencies = [
  "goose-vector",
  "parking_lot 0.13.0",
  "proptest",
+ "rkyv",
  "stacksafe",
  "tempfile",
 ]
@@ -1624,6 +1625,7 @@ name = "goose-ir"
 version = "0.1.0"
 dependencies = [
  "hashcrew",
+ "rkyv",
  "stacksafe",
 ]
 
@@ -1707,6 +1709,7 @@ dependencies = [
  "exn",
  "goose-ir",
  "macroweave",
+ "rkyv",
 ]
 
 [[package]]

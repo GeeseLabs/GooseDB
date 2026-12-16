@@ -16,8 +16,6 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use goose_ir::ErrorCode;
-use goose_ir::ErrorContext;
-use goose_ir::ErrorFrame;
 use goose_ir::ErrorReport;
 use goose_ir::Partitioning;
 use goose_ir::Schema;
@@ -25,14 +23,12 @@ use goose_ir::error::MAX_ERROR_CAUSE_FRAMES;
 
 use super::buf::BufReader;
 use super::buf::BufWriter;
-use super::plan_codec::decode_partitioning;
-use super::plan_codec::decode_physical_plan;
-use super::plan_codec::decode_profile_node;
-use super::plan_codec::decode_schema;
-use super::plan_codec::encode_partitioning;
-use super::plan_codec::encode_physical_plan;
-use super::plan_codec::encode_profile_node;
-use super::plan_codec::encode_schema;
+use super::plan_codec::decode_rkyv_bytes;
+use super::plan_codec::encode_rkyv_bytes;
+use super::plan_codec::validate_partitioning;
+use super::plan_codec::validate_physical_plan;
+use super::plan_codec::validate_profile_node;
+use super::plan_codec::validate_schema;
 use crate::MemoryPool;
 use crate::config::StageSplitPolicy;
 use crate::distributed::DistributedError;
@@ -40,12 +36,12 @@ use crate::distributed::partition_store::CompactPartitionTable;
 use crate::distributed::partition_store::FetchChunkRequest;
 use crate::distributed::partition_store::FetchChunkResponse;
 use crate::distributed::partition_store::FetchStatus;
+use crate::distributed::partition_store::MAX_SHUFFLE_PARTITIONS;
 use crate::distributed::runtime_filter_codec::decode_bounded_key_range;
 use crate::distributed::runtime_filter_codec::encode_bounded_key_range;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::ExecutionProfileNode;
 use crate::planner::PhysicalPlan;
-use crate::pool::DriverUsage;
 
 /// Shared committed frame whose backing owner may hold a memory reservation.
 /// An incoming encoded RPC frame can expose its body without copying it.
@@ -99,14 +95,14 @@ impl std::fmt::Debug for ChunkPayload {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct ObjectStoreShuffleSpec {
     pub shuffle_uri: String,
     pub credentials: Vec<goose_vector::WireGrantEntry>,
 }
 
 /// Per-bucket shuffle volume reported by a producer worker in `StageResult`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct BucketStat {
     pub key_ranges: Vec<(u32, KeyRange)>,
     pub bucket_id: u16,
@@ -126,6 +122,50 @@ pub struct KeyRange {
     pub mask: u64,
     pub(crate) is_bloom: bool,
     pub(crate) words: Vec<u64>,
+}
+
+impl rkyv::Archive for KeyRange {
+    type Archived = rkyv::vec::ArchivedVec<u8>;
+    type Resolver = (rkyv::vec::VecResolver, usize);
+
+    fn resolve(&self, (resolver, len): Self::Resolver, out: rkyv::Place<Self::Archived>) {
+        rkyv::vec::ArchivedVec::resolve_from_len(len, resolver, out);
+    }
+}
+
+impl<S: rkyv::rancor::Fallible + rkyv::ser::Allocator + rkyv::ser::Writer + ?Sized>
+    rkyv::Serialize<S> for KeyRange
+{
+    fn serialize(&self, serializer: &mut S) -> Result<Self::Resolver, S::Error> {
+        let mut w = BufWriter::new();
+        encode_bounded_key_range(self, KeyRange::MAX_WORDS.saturating_mul(8), &mut w);
+        let resolver = rkyv::vec::ArchivedVec::serialize_from_slice(&w.buf, serializer)?;
+        Ok((resolver, w.buf.len()))
+    }
+}
+
+impl<D> rkyv::Deserialize<KeyRange, D> for rkyv::vec::ArchivedVec<u8>
+where
+    D: rkyv::rancor::Fallible + ?Sized,
+    D::Error: rkyv::rancor::Source,
+{
+    fn deserialize(&self, _: &mut D) -> Result<KeyRange, D::Error> {
+        let mut r = BufReader::new(self.as_slice());
+        let (range, _res) =
+            decode_bounded_key_range(&mut r, KeyRange::MAX_WORDS.saturating_mul(8), None).map_err(
+                |_| {
+                    <D::Error as rkyv::rancor::Source>::new(goose_ir::rkyv_ext::WireDecodeError(
+                        "Invalid bounded integer membership range",
+                    ))
+                },
+            )?;
+        if r.remaining() != 0 {
+            return Err(<D::Error as rkyv::rancor::Source>::new(
+                goose_ir::rkyv_ext::WireDecodeError("Trailing bytes in bounded KeyRange payload"),
+            ));
+        }
+        Ok(range)
+    }
 }
 
 impl Default for KeyRange {
@@ -357,7 +397,7 @@ impl KeyRange {
 }
 
 /// Immutable contiguous chunks of one completed producer attempt in one virtual bucket.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct ChunkRun {
     pub attempt: u64,
     pub fragment: u32,
@@ -371,7 +411,7 @@ pub const COMPLETION_BUCKET: u16 = u16::MAX;
 
 /// Sub-bucket chunk range `(bucket_id, chunk_offset, chunk_stride)` used by AQE skew-split to
 /// partition a hot probe bucket's committed frames disjointly across `chunk_stride` workers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct SkewChunkSlice {
     pub bucket_id: u16,
     pub chunk_offset: u16,
@@ -380,7 +420,7 @@ pub struct SkewChunkSlice {
 
 /// Assigned virtual buckets, optional skew slices, and pull directory for one incoming
 /// `ExchangeSource` on a worker.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct IncomingExchangeSpec {
     pub exchange_id: u64,
     pub total_buckets: u16,
@@ -396,7 +436,7 @@ pub struct IncomingExchangeSpec {
     pub pipelined: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct OutgoingExchange {
     /// Columns to summarize during shuffle: `(column_slot, membership_words)`.
     /// `membership_words == 0` tracks only `min`/`max`/presence for range bounds.
@@ -464,13 +504,13 @@ impl OutgoingExchange {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct ScanCreditEndpoint {
     pub addr: String,
     pub instance: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct EncodedStageScan {
     pub table_name: String,
     pub schema: Schema,
@@ -492,7 +532,50 @@ pub enum RpcLane {
     Data,
 }
 
-#[derive(Debug, Clone)]
+/// Rejects bulk data-plane variants inside `rkyv` control frames: `StageResultBatch`,
+/// `FetchShuffleChunkReply`, and `FetchShuffleBatchReply` always use their dedicated
+/// zero-copy raw framing tags (`RESULT_BATCH_TAG`, `FETCH_SHUFFLE_CHUNK_REPLY_TAG`,
+/// `FETCH_SHUFFLE_BATCH_REPLY_TAG`).
+struct RejectBulkInRkyv;
+
+impl<T> rkyv::with::ArchiveWith<T> for RejectBulkInRkyv {
+    type Archived = ();
+    type Resolver = ();
+
+    fn resolve_with(_: &T, _: Self::Resolver, out: rkyv::Place<Self::Archived>) {
+        out.write(());
+    }
+}
+
+impl<T, S> rkyv::with::SerializeWith<T, S> for RejectBulkInRkyv
+where
+    S: rkyv::rancor::Fallible + ?Sized,
+    S::Error: rkyv::rancor::Source,
+{
+    fn serialize_with(_: &T, _: &mut S) -> Result<Self::Resolver, S::Error> {
+        Err(<S::Error as rkyv::rancor::Source>::new(
+            goose_ir::rkyv_ext::WireDecodeError(
+                "Bulk shuffle data frame must use raw zero-copy framing",
+            ),
+        ))
+    }
+}
+
+impl<T, D> rkyv::with::DeserializeWith<(), T, D> for RejectBulkInRkyv
+where
+    D: rkyv::rancor::Fallible + ?Sized,
+    D::Error: rkyv::rancor::Source,
+{
+    fn deserialize_with(_: &(), _: &mut D) -> Result<T, D::Error> {
+        Err(<D::Error as rkyv::rancor::Source>::new(
+            goose_ir::rkyv_ext::WireDecodeError(
+                "Bulk shuffle data frame must use raw zero-copy framing",
+            ),
+        ))
+    }
+}
+
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub enum WireMessage {
     Authenticate {
         token: crate::distributed::transport::RpcAuthToken,
@@ -510,18 +593,22 @@ pub enum WireMessage {
     ShuffleProfile {
         instance_id: u64,
         active_tasks: u32,
+        #[rkyv(with = rkyv::with::AsBox)]
         edges: crate::metrics::shuffle::ShuffleProfile,
     },
     OpenJob {
         profile_shuffle: bool,
         job_id: u64,
+        #[rkyv(with = rkyv::with::AsBox)]
         scan_credit: Option<(String, ScanCreditEndpoint)>,
+        #[rkyv(with = rkyv::with::AsBox)]
         read_limits: goose_vector::ReadLimits,
     },
     CancelJob {
         job_id: u64,
     },
     StageResultBatch {
+        #[rkyv(with = RejectBulkInRkyv)]
         bytes: ChunkPayload,
     },
     ResultCredit,
@@ -532,40 +619,54 @@ pub enum WireMessage {
         stage_id: u64,
         worker_id: usize,
         num_workers: usize,
+        #[rkyv(with = rkyv::with::AsBox)]
         plan: PhysicalPlan,
         stage_scans: Vec<EncodedStageScan>,
+        #[rkyv(with = rkyv::with::AsBox)]
         outgoing: Option<OutgoingExchange>,
+        #[rkyv(with = rkyv::with::AsBox)]
         incoming_shuffle: Option<ObjectStoreShuffleSpec>,
         /// When non-empty alongside `incoming_shuffle: Some(..)`, restricts object-store reads to
         /// the listed exchange IDs so a stage can mix offloaded and direct-TCP inputs.
         incoming_object_store_exchanges: Vec<u64>,
         incoming_exchanges: Vec<IncomingExchangeSpec>,
+        #[rkyv(with = rkyv::with::AsBox)]
         split_policy: Option<StageSplitPolicy>,
+        #[rkyv(with = rkyv::with::AsBox)]
         memory_limit_bytes: Option<u64>,
         /// Bounds this attempt of the stage; a recovery attempt may end before the query.
+        #[rkyv(with = rkyv::with::AsBox)]
         deadline: goose_vector::QueryDeadline,
         /// The query's own deadline. Shuffle transfers of the stage's output stop with it,
         /// never with an earlier attempt-specific `deadline`.
+        #[rkyv(with = rkyv::with::AsBox)]
         query_deadline: goose_vector::QueryDeadline,
+        #[rkyv(with = rkyv::with::AsBox)]
         max_scan_bytes: Option<u64>,
         tenant: goose_ir::TenantTag,
     },
     StageResult {
+        #[rkyv(with = rkyv::with::AsBox)]
         task_path: Option<goose_ir::task_path::Sample>,
+        #[rkyv(with = rkyv::with::AsBox)]
         progress: goose_vector::WorkerScanSnapshot,
         batches_bytes: Vec<u8>,
+        #[rkyv(with = rkyv::with::AsBox)]
         profile: ExecutionProfileNode,
         peak_memory_bytes: u64,
+        #[rkyv(with = rkyv::with::AsBox)]
         effective_memory_limit_bytes: Option<u64>,
         bucket_stats: Vec<BucketStat>,
         /// Compact `P x 8B` byte-offset table emitted by pull-based `ShufflePartitionStore`
         /// producers for zero-copy coordinator directory broadcast.
+        #[rkyv(with = rkyv::with::AsBox)]
         partition_table: Option<CompactPartitionTable>,
     },
     ReadStaticProgress {
         job_id: u64,
     },
     StaticProgress {
+        #[rkyv(with = rkyv::with::AsBox)]
         sample: goose_vector::WorkerScanSnapshot,
     },
     ClearJob {
@@ -586,6 +687,7 @@ pub enum WireMessage {
         stage_id: u64,
         reserve: bool,
         tenant: goose_ir::TenantTag,
+        #[rkyv(with = rkyv::with::AsBox)]
         deadline: goose_vector::QueryDeadline,
     },
     PipelineBusy,
@@ -594,6 +696,7 @@ pub enum WireMessage {
     },
     WorkerSlots {
         instance_id: u64,
+        #[rkyv(with = rkyv::with::AsBox)]
         snapshot: crate::distributed::slots::SlotSnapshot,
     },
     Pong {
@@ -608,26 +711,36 @@ pub enum WireMessage {
         worker_id: usize,
         num_workers: usize,
         run_id: String,
+        #[rkyv(with = rkyv::with::AsBox)]
         plan: PhysicalPlan,
         stage_scans: Vec<EncodedStageScan>,
         sink_credentials: Vec<goose_vector::WireGrantEntry>,
+        #[rkyv(with = rkyv::with::AsBox)]
         incoming_shuffle: Option<ObjectStoreShuffleSpec>,
         /// When non-empty alongside `incoming_shuffle: Some(..)`, restricts object-store reads to
         /// the listed exchange IDs so a sink stage can mix offloaded and direct-TCP inputs.
         incoming_object_store_exchanges: Vec<u64>,
         incoming_exchanges: Vec<IncomingExchangeSpec>,
+        #[rkyv(with = rkyv::with::AsBox)]
         split_policy: Option<StageSplitPolicy>,
+        #[rkyv(with = rkyv::with::AsBox)]
         memory_limit_bytes: Option<u64>,
+        #[rkyv(with = rkyv::with::AsBox)]
         deadline: goose_vector::QueryDeadline,
+        #[rkyv(with = rkyv::with::AsBox)]
         max_scan_bytes: Option<u64>,
         tenant: goose_ir::TenantTag,
     },
     SinkStageResult {
+        #[rkyv(with = rkyv::with::AsBox)]
         task_path: Option<goose_ir::task_path::Sample>,
+        #[rkyv(with = rkyv::with::AsBox)]
         progress: goose_vector::WorkerScanSnapshot,
         outcomes_json: Vec<u8>,
+        #[rkyv(with = rkyv::with::AsBox)]
         profile: ExecutionProfileNode,
         peak_memory_bytes: u64,
+        #[rkyv(with = rkyv::with::AsBox)]
         effective_memory_limit_bytes: Option<u64>,
     },
     RunCompactionTask {
@@ -647,8 +760,11 @@ pub enum WireMessage {
         num_buckets: u16,
         bucket_owners: Vec<u16>,
         input_runs: Vec<ChunkRun>,
+        #[rkyv(with = rkyv::with::AsBox)]
         object_store: ObjectStoreShuffleSpec,
+        #[rkyv(with = rkyv::with::AsBox)]
         memory_limit_bytes: Option<u64>,
+        #[rkyv(with = rkyv::with::AsBox)]
         deadline: goose_vector::QueryDeadline,
     },
     /// Committed chunk runs produced by one Tier-1 object-store shuffle coalescing task.
@@ -662,10 +778,12 @@ pub enum WireMessage {
     OpenDataChannelAck,
     /// Pull-based byte-range fetch request over `RpcLane::Data`.
     FetchShuffleChunk {
+        #[rkyv(with = rkyv::with::AsBox)]
         req: FetchChunkRequest,
     },
     /// Zero-copy vectored chunk response for [`Self::FetchShuffleChunk`].
     FetchShuffleChunkReply {
+        #[rkyv(with = RejectBulkInRkyv)]
         resp: FetchChunkResponse,
     },
     /// Batched pull-based byte-range fetch request over `RpcLane::Data` targeting one producer.
@@ -678,6 +796,7 @@ pub enum WireMessage {
     },
     /// Zero-copy vectored chunk responses for a processed prefix of [`Self::FetchShuffleBatch`].
     FetchShuffleBatchReply {
+        #[rkyv(with = RejectBulkInRkyv)]
         resps: Vec<FetchChunkResponse>,
     },
     /// Guided Self-Scheduling dynamic work-lease request sent over `RpcLane::Control`.
@@ -693,546 +812,11 @@ pub enum WireMessage {
     },
 }
 
-fn write_stage_scans(w: &mut BufWriter, scans: &[EncodedStageScan]) {
-    w.write_slice(scans, |w, scan| {
-        w.str(&scan.table_name);
-        encode_schema(w, &scan.schema);
-        w.u8(scan.kind_tag);
-        w.bytes(&scan.payload);
-        write_storage_credentials(w, &scan.credentials);
-    });
-}
-
-fn read_stage_scans(r: &mut BufReader<'_>) -> exn::Result<Vec<EncodedStageScan>, DistributedError> {
-    r.read_vec(|r| {
-        Ok(EncodedStageScan {
-            table_name: r.str()?,
-            schema: decode_schema(r)?,
-            kind_tag: r.u8()?,
-            payload: r.bytes()?,
-            credentials: read_storage_credentials(r)?,
-        })
-    })
-}
-
-fn write_storage_credentials(w: &mut BufWriter, entries: &[goose_vector::WireGrantEntry]) {
-    w.write_slice(entries, |w, (prefix, pairs, exp)| {
-        w.str(prefix);
-        w.write_opt(*exp, BufWriter::i64);
-        w.write_slice(pairs, |w, (k, v)| {
-            w.str(k);
-            w.str(v);
-        });
-    });
-}
-
-fn read_storage_credentials(
-    r: &mut BufReader<'_>,
-) -> exn::Result<Vec<goose_vector::WireGrantEntry>, DistributedError> {
-    r.read_vec(|r| {
-        let prefix = r.str()?;
-        let exp = r.read_opt(BufReader::i64)?;
-        let pairs = r.read_vec(|r| Ok((r.str()?, r.str()?)))?;
-        Ok((prefix, pairs, exp))
-    })
-}
-
-fn write_object_store_shuffle(w: &mut BufWriter, spec: &Option<ObjectStoreShuffleSpec>) {
-    w.write_opt(spec.as_ref(), |w, s| {
-        w.str(&s.shuffle_uri);
-        write_storage_credentials(w, &s.credentials);
-    });
-}
-
-fn read_object_store_shuffle(
-    r: &mut BufReader<'_>,
-) -> exn::Result<Option<ObjectStoreShuffleSpec>, DistributedError> {
-    r.read_opt(|r| {
-        Ok(ObjectStoreShuffleSpec {
-            shuffle_uri: r.str()?,
-            credentials: read_storage_credentials(r)?,
-        })
-    })
-}
-
-fn write_run(w: &mut BufWriter, run: &ChunkRun) {
-    w.u64(run.attempt);
-    w.u32(run.fragment);
-    w.u16(run.bucket);
-    w.u64(run.count);
-}
-
-fn read_run(r: &mut BufReader<'_>) -> exn::Result<ChunkRun, DistributedError> {
-    Ok(ChunkRun {
-        attempt: r.u64()?,
-        fragment: r.u32()?,
-        bucket: r.u16()?,
-        count: r.u64()?,
-    })
-}
-
-fn write_incoming_exchanges(w: &mut BufWriter, specs: &[IncomingExchangeSpec]) {
-    w.write_slice(specs, |w, s| {
-        w.u64(s.exchange_id);
-        w.write_slice(&s.committed, write_run);
-        w.write_slice(&s.producer_addrs, |w, s| w.str(s));
-        w.u16(s.total_buckets);
-        w.bool(s.is_broadcast);
-        w.write_slice(&s.assigned_buckets, |w, &b| w.u16(b));
-        w.write_slice(&s.skew_slices, |w, sl| {
-            w.u16(sl.bucket_id);
-            w.u16(sl.chunk_offset);
-            w.u16(sl.chunk_stride);
-        });
-        w.write_opt(s.pull_directory.as_deref(), |w, dir| w.bytes(dir));
-        w.bool(s.pipelined);
-    });
-}
-
-fn read_incoming_exchanges(
-    r: &mut BufReader<'_>,
-) -> exn::Result<Vec<IncomingExchangeSpec>, DistributedError> {
-    r.read_vec(|r| {
-        let exchange_id = r.u64()?;
-        let committed = r.read_vec(read_run)?;
-        let producer_addrs = r.read_vec(BufReader::str)?;
-        let total_buckets = r.u16()?;
-        let is_broadcast = r.bool()?;
-        let assigned_buckets = r.read_vec(BufReader::u16)?;
-        let skew_slices = r.read_vec(|r| {
-            let bucket_id = r.u16()?;
-            let chunk_offset = r.u16()?;
-            let chunk_stride = r.u16()?;
-            if chunk_stride == 0 {
-                return Err(exn::Exn::new(DistributedError::data_corruption(
-                    "Invalid zero skew slice stride",
-                )));
-            }
-            Ok(SkewChunkSlice {
-                bucket_id,
-                chunk_offset,
-                chunk_stride,
-            })
-        })?;
-        let pull_directory = r.read_opt(|r| Ok(Arc::<[u8]>::from(r.bytes()?)))?;
-        let pipelined = r.bool()?;
-        Ok(IncomingExchangeSpec {
-            producer_addrs,
-            committed,
-            exchange_id,
-            total_buckets,
-            is_broadcast,
-            assigned_buckets,
-            skew_slices,
-            pull_directory,
-            pipelined,
-        })
-    })
-}
-
-fn write_task_path(w: &mut BufWriter, sample: goose_ir::task_path::Sample) {
-    for ns in sample.phases {
-        w.u64(ns);
-    }
-    w.u64(sample.driver_tail_ns);
-    w.write_opt(sample.skew, |w, skew| {
-        w.u64(skew.span_ns);
-        w.u64(skew.last_driver);
-    });
-    w.u64(sample.worker_wall_ns);
-    w.u64(sample.breakdown.stage_setup_ns);
-    w.u64(sample.breakdown.scan_io_ns);
-    w.u64(sample.breakdown.pool_queue_wait_ns);
-    w.u64(sample.breakdown.os_off_cpu_ns);
-    w.u64(sample.breakdown.exchange_finish_ns);
-    w.write_opt(sample.first_frame_ns, |w, ttff| w.u64(ttff));
-}
-
-fn read_task_path(
-    r: &mut BufReader<'_>,
-) -> exn::Result<goose_ir::task_path::Sample, DistributedError> {
-    Ok(goose_ir::task_path::Sample {
-        phases: [r.u64()?, r.u64()?, r.u64()?, r.u64()?],
-        driver_tail_ns: r.u64()?,
-        skew: r.read_opt(|r| {
-            Ok(goose_ir::task_path::DriverSkew {
-                span_ns: r.u64()?,
-                last_driver: r.u64()?,
-            })
-        })?,
-        worker_wall_ns: r.u64()?,
-        breakdown: goose_ir::task_path::RestBreakdown {
-            rpc_overhead_ns: 0,
-            stage_setup_ns: r.u64()?,
-            scan_io_ns: r.u64()?,
-            pool_queue_wait_ns: r.u64()?,
-            os_off_cpu_ns: r.u64()?,
-            exchange_finish_ns: r.u64()?,
-            residual_ns: 0,
-        },
-        first_frame_ns: r.read_opt(|r| r.u64())?,
-    })
-}
-
-fn write_bucket_stats(w: &mut BufWriter, stats: &[BucketStat]) {
-    let wire_cap = KeyRange::MAX_WORDS.saturating_mul(8);
-    w.write_slice(stats, |w, st| {
-        w.write_opt(st.output.as_ref(), write_run);
-        w.write_slice(&st.key_ranges, |w, (slot, key)| {
-            w.u32(*slot);
-            encode_bounded_key_range(key, wire_cap, w);
-        });
-        w.u16(st.bucket_id);
-        w.u64(st.digest);
-        w.u64(st.rows);
-        w.u64(st.bytes);
-    });
-}
-
-/// Membership words may exceed the generic collection item limit, up to `MAX_WORDS`,
-/// but never the encoded input that remains.
-pub(super) fn read_key_words(r: &mut BufReader<'_>) -> exn::Result<Vec<u64>, DistributedError> {
-    let n = r.u32()? as usize;
-    if n > KeyRange::MAX_WORDS || n > r.remaining() / 8 {
-        return Err(DistributedError::data_corruption("Invalid integer membership length").into());
-    }
-    (0..n).map(|_| r.u64()).collect()
-}
-
-fn read_bucket_stats(r: &mut BufReader<'_>) -> exn::Result<Vec<BucketStat>, DistributedError> {
-    // Each producer summarizes its stage once across all virtual buckets.
-    let mut have_summary = false;
-    let wire_cap = KeyRange::MAX_WORDS.saturating_mul(8);
-    r.read_vec(|r| {
-        let output = r.read_opt(read_run)?;
-        let n_ranges = r.collection_len()?;
-        if n_ranges > KeyRange::MAX_FILTER_KEYS || (n_ranges > 0 && have_summary) {
-            return Err(
-                DistributedError::data_corruption("Invalid integer membership range").into(),
-            );
-        }
-        let mut key_ranges = Vec::with_capacity(n_ranges);
-        let mut total_capacity = 0usize;
-        if n_ranges > 0 {
-            have_summary = true;
-        }
-        for _ in 0..n_ranges {
-            let slot = r.u32()?;
-            if key_ranges.iter().any(|(seen, _)| *seen == slot) {
-                return Err(
-                    DistributedError::data_corruption("Duplicate integer membership key").into(),
-                );
-            }
-            let (range, _res) = decode_bounded_key_range(r, wire_cap, None)?;
-            if range.mask != 0 {
-                total_capacity = total_capacity.saturating_add(range.words.len());
-                if total_capacity > KeyRange::MAX_WORDS {
-                    return Err(DistributedError::data_corruption(
-                        "Excessive integer membership range",
-                    )
-                    .into());
-                }
-            }
-            key_ranges.push((slot, range));
-        }
-        Ok(BucketStat {
-            output,
-            key_ranges,
-            bucket_id: r.u16()?,
-            digest: r.u64()?,
-            rows: r.u64()?,
-            bytes: r.u64()?,
-        })
-    })
-}
-
-fn write_outgoing_exchange(w: &mut BufWriter, outgoing: &Option<OutgoingExchange>) {
-    w.write_opt(outgoing.as_ref(), |w, out| {
-        w.u32(out.local_target_idx.map_or(u32::MAX, |i| i as u32));
-        w.u64(out.exchange_id);
-        w.write_opt(out.attempt, |w, id| w.u64(id));
-        w.write_slice(&out.filter_keys, |w, &(slot, words)| {
-            w.u32(slot);
-            w.u32(words);
-        });
-        encode_partitioning(w, &out.partitioning);
-        w.write_slice(&out.target_addrs, |w, a| w.str(a));
-        w.u16(out.num_buckets);
-        w.write_slice(&out.bucket_owners, |w, &owner| w.u16(owner));
-        w.u8(match out.wire_compression {
-            crate::ShuffleWireCompression::Never => 0,
-            crate::ShuffleWireCompression::Always => 1,
-            crate::ShuffleWireCompression::Auto => 2,
-        });
-        w.bool(out.stream_overlap);
-        write_object_store_shuffle(w, &out.object_store);
-    });
-}
-
-fn read_outgoing_exchange(
-    r: &mut BufReader<'_>,
-) -> exn::Result<Option<OutgoingExchange>, DistributedError> {
-    r.read_opt(|r| {
-        let local_idx = r.u32()?;
-        let exchange_id = r.u64()?;
-        let attempt = r.read_opt(BufReader::u64)?;
-        let n_keys = r.collection_len()?;
-        if n_keys > KeyRange::MAX_FILTER_KEYS {
-            return Err(DistributedError::data_corruption("Too many exchange filter keys").into());
-        }
-        let mut filter_keys = Vec::with_capacity(n_keys);
-        let mut total_words = 0usize;
-        for _ in 0..n_keys {
-            let slot = r.u32()?;
-            let words = r.u32()?;
-            if filter_keys.iter().any(|&(seen, _)| seen == slot) {
-                return Err(
-                    DistributedError::data_corruption("Duplicate exchange filter key").into(),
-                );
-            }
-            if words != 0 && (!words.is_power_of_two() || words as usize > KeyRange::MAX_WORDS) {
-                return Err(
-                    DistributedError::data_corruption("Invalid exchange filter capacity").into(),
-                );
-            }
-            total_words = total_words.saturating_add(words as usize);
-            if total_words > KeyRange::MAX_WORDS {
-                return Err(DistributedError::data_corruption(
-                    "Excessive exchange filter capacity",
-                )
-                .into());
-            }
-            filter_keys.push((slot, words));
-        }
-        let partitioning = decode_partitioning(r)?;
-        let target_addrs = r.read_vec(BufReader::str)?;
-        let n = target_addrs.len();
-        if local_idx != u32::MAX && local_idx as usize >= n {
-            return Err(exn::Exn::new(DistributedError::data_corruption(
-                "Invalid local exchange destination",
-            )));
-        }
-        let num_buckets = r.u16()?;
-        let owners_len = r.collection_len()?;
-        if num_buckets == 0 || owners_len != num_buckets as usize {
-            return Err(exn::Exn::new(DistributedError::data_corruption(
-                "Invalid outgoing virtual bucket owner table length",
-            )));
-        }
-        let mut bucket_owners = Vec::with_capacity(owners_len);
-        for _ in 0..owners_len {
-            let owner = r.u16()?;
-            if n > 0 && owner as usize >= n {
-                return Err(exn::Exn::new(DistributedError::data_corruption(
-                    "Virtual bucket owner index out of target bounds",
-                )));
-            }
-            bucket_owners.push(owner);
-        }
-        let wire_compression = match r.u8()? {
-            0 => crate::ShuffleWireCompression::Never,
-            1 => crate::ShuffleWireCompression::Always,
-            2 => crate::ShuffleWireCompression::Auto,
-            _ => {
-                return Err(exn::Exn::new(DistributedError::data_corruption(
-                    "Invalid outgoing exchange wire compression tag",
-                )));
-            }
-        };
-        let stream_overlap = r.bool()?;
-        let object_store = read_object_store_shuffle(r)?;
-        Ok(OutgoingExchange {
-            filter_keys,
-            attempt,
-            local_target_idx: (local_idx != u32::MAX).then_some(local_idx as usize),
-            exchange_id,
-            partitioning,
-            target_addrs,
-            num_buckets,
-            bucket_owners,
-            wire_compression,
-            stream_overlap,
-            object_store,
-        })
-    })
-}
-
-fn write_read_limits(w: &mut BufWriter, limits: &goose_vector::ReadLimits) {
-    w.u32(limits.max_inflight.map_or(0, |n| n.get()));
-    w.u32(limits.stores.len() as u32);
-    for (store, cap) in &limits.stores {
-        w.str(store);
-        w.u32(cap.get());
-    }
-}
-
-fn read_limits(r: &mut BufReader<'_>) -> exn::Result<goose_vector::ReadLimits, DistributedError> {
-    use std::num::NonZeroU32;
-    let max_inflight = NonZeroU32::new(r.u32()?);
-    let pairs = r.read_vec(|r| {
-        let name = r.str()?;
-        let cap = NonZeroU32::new(r.u32()?)
-            .ok_or_else(|| DistributedError::data_corruption("Invalid zero store limit"))?;
-        Ok((name, cap))
-    })?;
-    let count = pairs.len();
-    let limits = goose_vector::ReadLimits {
-        max_inflight,
-        stores: pairs.into_iter().collect(),
-    };
-    if limits.is_empty() || count != limits.stores.len() {
-        exn::bail!(DistributedError::data_corruption(
-            "Invalid query read limits"
-        ));
-    }
-    Ok(limits)
-}
-
-fn write_credit_endpoint(w: &mut BufWriter, endpoint: &ScanCreditEndpoint) {
-    w.str(&endpoint.addr);
-    w.u64(endpoint.instance);
-}
-
-fn read_credit_endpoint(
-    r: &mut BufReader<'_>,
-) -> exn::Result<ScanCreditEndpoint, DistributedError> {
-    Ok(ScanCreditEndpoint {
-        addr: r.str()?,
-        instance: r.u64()?,
-    })
-}
-
-/// Writes the optional stage fields. Each is written only when it or a later one differs from
-/// its default; a `query_deadline` other than `deadline` comes last.
-fn write_stage_tail(
-    w: &mut BufWriter,
-    split_policy: Option<&StageSplitPolicy>,
-    memory_limit_bytes: Option<u64>,
-    deadline: goose_vector::QueryDeadline,
-    max_scan_bytes: Option<u64>,
-    tenant: &goose_ir::TenantTag,
-    query_deadline: Option<goose_vector::QueryDeadline>,
-) {
-    w.split_policy(split_policy);
-    w.opt_u64(memory_limit_bytes);
-    let remaining = deadline.remaining_ms();
-    let query_remaining = query_deadline
-        .map(goose_vector::QueryDeadline::remaining_ms)
-        .filter(|query| *query != remaining);
-    let query = query_remaining.is_some();
-    if remaining.is_some() || max_scan_bytes.is_some() || !tenant.is_default() || query {
-        w.opt_u64(remaining);
-    }
-    if max_scan_bytes.is_some() || !tenant.is_default() || query {
-        w.opt_u64(max_scan_bytes);
-    }
-    if !tenant.is_default() || query {
-        w.str(tenant.id());
-        w.u32(tenant.weight());
-    }
-    if let Some(query_remaining) = query_remaining {
-        w.opt_u64(query_remaining);
-    }
-}
-
-struct StageTail {
-    split_policy: Option<StageSplitPolicy>,
-    memory_limit_bytes: Option<u64>,
-    deadline: goose_vector::QueryDeadline,
-    max_scan_bytes: Option<u64>,
-    tenant: goose_ir::TenantTag,
-    /// The query's deadline when it differs from `deadline`.
-    query_deadline: Option<goose_vector::QueryDeadline>,
-}
-
-fn read_stage_tail(r: &mut BufReader<'_>) -> exn::Result<StageTail, DistributedError> {
-    let split_policy = r.split_policy()?;
-    let memory_limit_bytes = r.opt_u64()?;
-    let optional_tail = |r: &mut BufReader<'_>| -> exn::Result<Option<u64>, DistributedError> {
-        if r.remaining() == 0 {
-            return Ok(None);
-        }
-        let value = r.opt_u64()?;
-        if value.is_none() && r.remaining() == 0 {
-            exn::bail!(DistributedError::data_corruption(
-                "Truncated optional stage tail"
-            ));
-        }
-        Ok(value)
-    };
-    let timeout_ms = optional_tail(r)?;
-    let max_scan_bytes = optional_tail(r)?;
-    let tenant = if r.remaining() == 0 {
-        goose_ir::TenantTag::default()
-    } else {
-        let len = r.u32()? as usize;
-        if len > goose_ir::tenant::MAX_TENANT_ID_LEN {
-            exn::bail!(DistributedError::data_corruption(
-                "Tenant ID exceeds 128 bytes"
-            ));
-        }
-        let id = std::str::from_utf8(r.take(len)?)
-            .map_err(|_| DistributedError::data_corruption("Invalid UTF-8 in tenant ID"))?;
-        goose_ir::TenantTag::new(id, r.u32()?)
-            .map_err(|e| DistributedError::data_corruption(e.to_string()))?
-    };
-    let query_deadline = if r.remaining() == 0 {
-        None
-    } else {
-        Some(goose_vector::QueryDeadline::after_ms(r.opt_u64()?))
-    };
-    Ok(StageTail {
-        tenant,
-        split_policy,
-        memory_limit_bytes,
-        deadline: goose_vector::QueryDeadline::after_ms(timeout_ms),
-        max_scan_bytes,
-        query_deadline,
-    })
-}
-
 /// Current worker RPC envelope version.
 pub const PROTOCOL_VERSION: u32 = 1;
 
-fn write_shuffle_counters(w: &mut BufWriter, counters: &crate::metrics::shuffle::ShuffleCounters) {
-    w.u32(counters.len() as u32);
-    for (metric, value) in counters {
-        w.u8(*metric as u8);
-        w.u64(*value);
-    }
-}
-
-fn read_shuffle_counters(
-    r: &mut BufReader,
-) -> exn::Result<crate::metrics::shuffle::ShuffleCounters, DistributedError> {
-    use crate::metrics::shuffle::ShuffleCounters;
-    use crate::metrics::shuffle::ShuffleMetric;
-    let mut counters = ShuffleCounters::new();
-    let count = r.collection_len()?;
-    if count > ShuffleMetric::ALL.len() {
-        exn::bail!(DistributedError::data_corruption(
-            "Too many shuffle metrics"
-        ));
-    }
-    for _ in 0..count {
-        let metric = *ShuffleMetric::ALL
-            .get(usize::from(r.u8()?))
-            .ok_or_else(|| DistributedError::data_corruption("Unknown shuffle metric"))?;
-        if counters.insert(metric, r.u64()?).is_some() {
-            exn::bail!(DistributedError::data_corruption(
-                "Duplicate shuffle metric"
-            ));
-        }
-    }
-    Ok(counters)
-}
-
-/// Pre-release v1 peers must agree on exchange-key hashing and the CTE profile layout.
-/// X3MB adds scan credit leases and refunds.
-/// X3MC adds per-exchange object-store routing and two-tier shuffle segment coalescing RPCs.
-/// X3MD carries the completeness of file pruning counts in worker profiles.
-/// X3ME adds TopN work counters to profile nodes.
-const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X4PL");
+/// Peers must agree on the derived `rkyv` control layout (`X5RK`).
+const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X5RK");
 
 pub(crate) fn incompatible_version(peer: u32) -> DistributedError {
     DistributedError::data_corruption(format!(
@@ -1240,64 +824,230 @@ pub(crate) fn incompatible_version(peer: u32) -> DistributedError {
     ))
 }
 
-fn write_stage_snapshot(w: &mut BufWriter, snapshot: &goose_vector::WorkerScanSnapshot) {
-    w.opt_u64(snapshot.cpu.map(|v| v.0));
-    if let Some((_, capacity)) = snapshot.cpu {
-        w.u64(capacity);
-    }
-    for value in snapshot.counters {
-        w.u64(value);
-    }
-    w.write_slice(&snapshot.shards, |w, sample| {
-        w.u64(sample.stage);
-        w.u64(sample.shard);
-        w.u64(sample.width);
-        w.u64(sample.plan.scans);
-        w.opt_u64(sample.plan.bytes);
-        w.u64(sample.completed);
-    });
-    w.u64(snapshot.mem_bytes);
-    w.u64(snapshot.live_disk_bytes);
-    w.u64(snapshot.s3_bytes_read);
-    w.u64(snapshot.prefetch_bytes);
+fn validate_tenant(tenant: &mut goose_ir::TenantTag) -> exn::Result<(), DistributedError> {
+    *tenant = goose_ir::TenantTag::new(tenant.id(), tenant.weight())
+        .map_err(|e| DistributedError::data_corruption(e.to_string()))?;
+    Ok(())
 }
 
-fn read_stage_snapshot(
-    r: &mut BufReader<'_>,
-) -> exn::Result<goose_vector::WorkerScanSnapshot, DistributedError> {
-    Ok(goose_vector::WorkerScanSnapshot {
-        cpu: match r.opt_u64()? {
-            Some(n) => Some((n, r.u64()?)),
-            None => None,
-        },
-        counters: [r.u64()?, r.u64()?, r.u64()?, r.u64()?, r.u64()?],
-        shards: r.read_vec(|r| {
-            Ok(goose_vector::ShardSnapshot {
-                stage: r.u64()?,
-                shard: r.u64()?,
-                width: r.u64()?,
-                plan: goose_vector::ScanInventory {
-                    scans: r.u64()?,
-                    bytes: r.opt_u64()?,
-                },
-                completed: r.u64()?,
-            })
-        })?,
-        mem_bytes: r.u64()?,
-        live_disk_bytes: r.u64()?,
-        s3_bytes_read: r.u64()?,
-        prefetch_bytes: r.u64()?,
-    })
+fn validate_incoming_exchanges(
+    specs: &[IncomingExchangeSpec],
+) -> exn::Result<(), DistributedError> {
+    for spec in specs {
+        if spec.skew_slices.iter().any(|s| s.chunk_stride == 0) {
+            exn::bail!(DistributedError::data_corruption(
+                "Invalid zero skew slice stride"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_outgoing_exchange(out: &OutgoingExchange) -> exn::Result<(), DistributedError> {
+    if out.filter_keys.len() > KeyRange::MAX_FILTER_KEYS {
+        exn::bail!(DistributedError::data_corruption(
+            "Too many exchange filter keys"
+        ));
+    }
+    let mut total_words = 0usize;
+    for (idx, &(slot, words)) in out.filter_keys.iter().enumerate() {
+        if out.filter_keys[..idx].iter().any(|&(seen, _)| seen == slot) {
+            exn::bail!(DistributedError::data_corruption(
+                "Duplicate exchange filter key"
+            ));
+        }
+        if words != 0 && (!words.is_power_of_two() || words as usize > KeyRange::MAX_WORDS) {
+            exn::bail!(DistributedError::data_corruption(
+                "Invalid exchange filter capacity"
+            ));
+        }
+        total_words = total_words.saturating_add(words as usize);
+        if total_words > KeyRange::MAX_WORDS {
+            exn::bail!(DistributedError::data_corruption(
+                "Excessive exchange filter capacity"
+            ));
+        }
+    }
+    validate_partitioning(&out.partitioning)?;
+    let n = out.target_addrs.len();
+    if let Some(local_idx) = out.local_target_idx
+        && local_idx >= n
+    {
+        exn::bail!(DistributedError::data_corruption(
+            "Invalid local exchange destination"
+        ));
+    }
+    if out.num_buckets == 0 || out.bucket_owners.len() != usize::from(out.num_buckets) {
+        exn::bail!(DistributedError::data_corruption(
+            "Invalid outgoing virtual bucket owner table length"
+        ));
+    }
+    if n > 0
+        && out
+            .bucket_owners
+            .iter()
+            .any(|&owner| usize::from(owner) >= n)
+    {
+        exn::bail!(DistributedError::data_corruption(
+            "Virtual bucket owner index out of target bounds"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_bucket_stats(stats: &[BucketStat]) -> exn::Result<(), DistributedError> {
+    // Each producer summarizes its stage once across all virtual buckets.
+    let mut have_summary = false;
+    for stat in stats {
+        if stat.key_ranges.len() > KeyRange::MAX_FILTER_KEYS
+            || (!stat.key_ranges.is_empty() && have_summary)
+        {
+            exn::bail!(DistributedError::data_corruption(
+                "Invalid integer membership range"
+            ));
+        }
+        if !stat.key_ranges.is_empty() {
+            have_summary = true;
+        }
+        let mut total_capacity = 0usize;
+        for (idx, (slot, range)) in stat.key_ranges.iter().enumerate() {
+            if stat.key_ranges[..idx].iter().any(|(seen, _)| seen == slot) {
+                exn::bail!(DistributedError::data_corruption(
+                    "Duplicate integer membership key"
+                ));
+            }
+            if range.mask != 0 {
+                total_capacity = total_capacity.saturating_add(range.words.len());
+                if total_capacity > KeyRange::MAX_WORDS {
+                    exn::bail!(DistributedError::data_corruption(
+                        "Excessive integer membership range"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_wire_message(msg: &mut WireMessage) -> exn::Result<(), DistributedError> {
+    match msg {
+        WireMessage::ShuffleProfile { edges, .. } => {
+            use crate::metrics::shuffle::HASH_SAMPLE;
+            use crate::metrics::shuffle::MAX_PEERS;
+            if edges.edges.len() > MAX_PEERS {
+                exn::bail!(DistributedError::data_corruption("Too many shuffle edges"));
+            }
+            let omitted_count = edges.omitted_edges.smallest.len();
+            if omitted_count > HASH_SAMPLE
+                || (edges.omitted_edges.approximate && omitted_count != HASH_SAMPLE)
+            {
+                exn::bail!(DistributedError::data_corruption(
+                    "Invalid omitted-edge sample"
+                ));
+            }
+        }
+        WireMessage::RunStage {
+            stream_results,
+            plan,
+            stage_scans,
+            outgoing,
+            incoming_exchanges,
+            tenant,
+            ..
+        } => {
+            if *stream_results && outgoing.is_some() {
+                exn::bail!(DistributedError::data_corruption(
+                    "An exchange producer cannot also stream root results"
+                ));
+            }
+            validate_physical_plan(plan, 0)?;
+            for scan in stage_scans {
+                validate_schema(&scan.schema)?;
+            }
+            if let Some(out) = outgoing {
+                validate_outgoing_exchange(out)?;
+            }
+            validate_incoming_exchanges(incoming_exchanges)?;
+            validate_tenant(tenant)?;
+        }
+        WireMessage::RunSinkStage {
+            plan,
+            stage_scans,
+            incoming_exchanges,
+            tenant,
+            ..
+        } => {
+            validate_physical_plan(plan, 0)?;
+            for scan in stage_scans {
+                validate_schema(&scan.schema)?;
+            }
+            validate_incoming_exchanges(incoming_exchanges)?;
+            validate_tenant(tenant)?;
+        }
+        WireMessage::PreparePipelineStage { tenant, .. } => {
+            validate_tenant(tenant)?;
+        }
+        WireMessage::StageResult {
+            profile,
+            bucket_stats,
+            partition_table,
+            ..
+        } => {
+            validate_profile_node(profile, 0)?;
+            validate_bucket_stats(bucket_stats)?;
+            if let Some(table) = partition_table
+                && table.partition_bytes.len() > MAX_SHUFFLE_PARTITIONS
+            {
+                exn::bail!(DistributedError::data_corruption(
+                    "Compact partition byte table exceeds partition limit"
+                ));
+            }
+        }
+        WireMessage::SinkStageResult { profile, .. } => {
+            validate_profile_node(profile, 0)?;
+        }
+        WireMessage::Error {
+            code,
+            message,
+            report: Some(report),
+        } => {
+            if report.causes.len() > MAX_ERROR_CAUSE_FRAMES {
+                exn::bail!(DistributedError::data_corruption(format!(
+                    "Wire ErrorReport cause count {} exceeds limit {MAX_ERROR_CAUSE_FRAMES}",
+                    report.causes.len()
+                )));
+            }
+            report.code = *code;
+            report.category = code.category();
+            report.retryable = code.is_retryable();
+            report.message = message.clone();
+            report.enforce_bounds();
+        }
+        WireMessage::WorkerSlots { snapshot, .. } => {
+            if snapshot.events.len() > crate::distributed::slots::EVENT_HISTORY {
+                exn::bail!(DistributedError::data_corruption(
+                    "Worker slot history exceeds the event limit"
+                ));
+            }
+        }
+        WireMessage::FetchShuffleBatch { reqs, .. } => {
+            if reqs.len() > WireMessage::MAX_FETCH_BATCH_REQS {
+                exn::bail!(DistributedError::data_corruption(
+                    "Fetch shuffle batch request count exceeds limit"
+                ));
+            }
+        }
+        WireMessage::ResultCredit | WireMessage::StopResultStream => {
+            exn::bail!(DistributedError::data_corruption(
+                "Root stream control signal must use 1-byte raw framing"
+            ));
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 impl WireMessage {
-    fn carries_layout(&self) -> bool {
-        matches!(
-            self,
-            Self::Ping { .. } | Self::Pong { .. } | Self::OpenJob { .. }
-        )
-    }
-
     pub fn ping() -> Self {
         Self::Ping {
             version: PROTOCOL_VERSION,
@@ -1310,6 +1060,7 @@ impl WireMessage {
             _ => goose_ir::TenantTag::default(),
         }
     }
+
     pub(crate) fn stage_scan_limit(&self) -> Option<u64> {
         match self {
             Self::RunStage { max_scan_bytes, .. } | Self::RunSinkStage { max_scan_bytes, .. } => {
@@ -1357,6 +1108,7 @@ impl WireMessage {
             Self::FetchShuffleChunk { .. } | Self::FetchShuffleBatch { .. }
         )
     }
+
     /// The job of a pull-shuffle transfer request.
     pub(in crate::distributed) fn transfer_job(&self) -> Option<u64> {
         match self {
@@ -1415,43 +1167,14 @@ impl WireMessage {
         (self.encode(), &[])
     }
 
-    // The first byte identifies the v1 message on every transport, including direct payload writes.
-    const STAGE_RESULT_TAG: u8 = 4;
-    const CLEAR_JOB_TAG: u8 = 5;
-    const ACK_TAG: u8 = 6;
-    const ERROR_TAG: u8 = 7;
-    const SHUTDOWN_TAG: u8 = 8;
-    const PING_TAG: u8 = 9;
-    const PONG_TAG: u8 = 10;
-    const SINK_STAGE_RESULT_TAG: u8 = 19;
-    const RUN_COMPACTION_TASK_TAG: u8 = 20;
-    const COMPACTION_TASK_RESULT_TAG: u8 = 21;
-    const CANCEL_JOB_TAG: u8 = 23;
-    const SHUFFLE_PROFILE_TAG: u8 = 80;
-    const OPEN_JOB_TAG: u8 = 24;
-    const RUN_STAGE_TAG: u8 = 49;
-    const RUN_SINK_STAGE_TAG: u8 = 51;
-    const AUTHENTICATE_TAG: u8 = 53;
-    const STATIC_PROGRESS_TAG: u8 = 55;
-    const READ_STATIC_PROGRESS_TAG: u8 = 56;
-    const READ_WORKER_SLOTS_TAG: u8 = 57;
-    const WORKER_SLOTS_TAG: u8 = 58;
-    const PREPARE_PIPELINE_STAGE_TAG: u8 = 61;
-    const PIPELINE_BUSY_TAG: u8 = 62;
-    const CHARGE_SCAN_BYTES_TAG: u8 = 64;
-    const SCAN_CREDIT_GRANTED_TAG: u8 = 85;
+    /// Single derived `rkyv` control-frame tag (`b'R'`). Bulk data-plane replies keep their
+    /// dedicated zero-copy raw tags so `transport::framing` can schedule and scatter-gather
+    /// `ChunkPayload` slices without copying.
+    const RKYV_FRAME_TAG: u8 = b'R';
     pub(crate) const RESULT_BATCH_TAG: u8 = 76;
     const RESULT_CREDIT_TAG: u8 = 77;
     const STOP_RESULT_STREAM_TAG: u8 = 78;
-    const COALESCE_SHUFFLE_SEGMENTS_TAG: u8 = 86;
-    const COALESCED_SHUFFLE_RESULT_TAG: u8 = 87;
-    const OPEN_DATA_CHANNEL_TAG: u8 = 88;
-    const OPEN_DATA_CHANNEL_ACK_TAG: u8 = 89;
-    const FETCH_SHUFFLE_CHUNK_TAG: u8 = 90;
     pub(crate) const FETCH_SHUFFLE_CHUNK_REPLY_TAG: u8 = 91;
-    const LEASE_WORK_TAG: u8 = 92;
-    const WORK_LEASE_REPLY_TAG: u8 = 93;
-    const FETCH_SHUFFLE_BATCH_TAG: u8 = 94;
     pub(crate) const FETCH_SHUFFLE_BATCH_REPLY_TAG: u8 = 95;
     const MAX_FETCH_BATCH_REQS: usize = 256;
 
@@ -1459,1019 +1182,277 @@ impl WireMessage {
         owner: impl AsRef<[u8]> + Send + Sync + 'static,
     ) -> exn::Result<Self, DistributedError> {
         let payload = owner.as_ref();
-        let tag = payload.first().copied();
-        if tag == Some(Self::FETCH_SHUFFLE_BATCH_REPLY_TAG) {
-            if payload.len() < 5 {
-                exn::bail!(DistributedError::data_corruption(
-                    "Truncated fetch shuffle batch reply header"
-                ));
-            }
-            let resp_count = u32::from_le_bytes(payload[1..5].try_into().unwrap()) as usize;
-            let mut pos = 5usize;
-            if resp_count > Self::MAX_FETCH_BATCH_REQS || resp_count > (payload.len() - pos) / 13 {
-                exn::bail!(DistributedError::data_corruption(
-                    "Invalid fetch shuffle batch reply count"
-                ));
-            }
-            let mut resp_meta = Vec::with_capacity(resp_count);
-            for _ in 0..resp_count {
-                if payload.len().saturating_sub(pos) < 13 {
+        match payload.first().copied() {
+            Some(Self::FETCH_SHUFFLE_BATCH_REPLY_TAG) => {
+                if payload.len() < 5 {
                     exn::bail!(DistributedError::data_corruption(
-                        "Truncated fetch shuffle batch response entry"
+                        "Truncated fetch shuffle batch reply header"
                     ));
                 }
-                let next_offset = u64::from_le_bytes(payload[pos..pos + 8].try_into().unwrap());
-                let status = FetchStatus::from_wire(payload[pos + 8])?;
-                let count =
-                    u32::from_le_bytes(payload[pos + 9..pos + 13].try_into().unwrap()) as usize;
-                pos += 13;
-                if count > (payload.len() - pos) / 4 {
+                let resp_count = u32::from_le_bytes(payload[1..5].try_into().unwrap()) as usize;
+                let mut pos = 5usize;
+                if resp_count > Self::MAX_FETCH_BATCH_REQS
+                    || resp_count > (payload.len() - pos) / 13
+                {
                     exn::bail!(DistributedError::data_corruption(
-                        "Invalid fetch shuffle batch chunk count"
+                        "Invalid fetch shuffle batch reply count"
                     ));
                 }
-                let mut spans = Vec::with_capacity(count);
-                for _ in 0..count {
-                    if payload.len().saturating_sub(pos) < 4 {
-                        exn::bail!(DistributedError::data_corruption(
-                            "Truncated fetch shuffle batch chunk length"
-                        ));
-                    }
-                    let len =
-                        u32::from_le_bytes(payload[pos..pos + 4].try_into().unwrap()) as usize;
-                    pos += 4;
-                    if payload.len().saturating_sub(pos) < len {
-                        exn::bail!(DistributedError::data_corruption(
-                            "Invalid fetch shuffle batch chunk length"
-                        ));
-                    }
-                    spans.push((pos, len));
-                    pos += len;
+                let mut resp_meta = Vec::with_capacity(resp_count);
+                for _ in 0..resp_count {
+                    resp_meta.push(parse_fetch_resp_spans(payload, &mut pos)?);
                 }
-                resp_meta.push((next_offset, status, spans));
+                if pos != payload.len() {
+                    exn::bail!(DistributedError::data_corruption(
+                        "Trailing bytes in fetch shuffle batch reply"
+                    ));
+                }
+                let owner: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(owner);
+                let resps = resp_meta
+                    .into_iter()
+                    .map(|parsed| parsed.materialize(&owner))
+                    .collect();
+                Ok(Self::FetchShuffleBatchReply { resps })
             }
-            if pos != payload.len() {
-                exn::bail!(DistributedError::data_corruption(
-                    "Trailing bytes in fetch shuffle batch reply"
-                ));
-            }
-            let owner: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(owner);
-            let resps = resp_meta
-                .into_iter()
-                .map(|(next_offset, status, spans)| FetchChunkResponse {
-                    chunks: spans
-                        .into_iter()
-                        .map(|(offset, len)| {
-                            ChunkPayload::from_arc_slice(Arc::clone(&owner), offset, len)
-                        })
-                        .collect(),
-                    next_offset,
-                    status,
+            Some(Self::FETCH_SHUFFLE_CHUNK_REPLY_TAG) => {
+                let mut pos = 1usize;
+                let parsed = parse_fetch_resp_spans(payload, &mut pos)?;
+                if pos != payload.len() {
+                    exn::bail!(DistributedError::data_corruption(
+                        "Trailing bytes in fetch shuffle chunk reply"
+                    ));
+                }
+                let owner: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(owner);
+                Ok(Self::FetchShuffleChunkReply {
+                    resp: parsed.materialize(&owner),
                 })
-                .collect();
-            return Ok(Self::FetchShuffleBatchReply { resps });
-        }
-        if tag == Some(Self::FETCH_SHUFFLE_CHUNK_REPLY_TAG) {
-            if payload.len() < 14 {
-                exn::bail!(DistributedError::data_corruption(
-                    "Truncated fetch shuffle chunk reply header"
-                ));
             }
-            let next_offset = u64::from_le_bytes(payload[1..9].try_into().unwrap());
-            let status = FetchStatus::from_wire(payload[9])?;
-            let count = u32::from_le_bytes(payload[10..14].try_into().unwrap()) as usize;
-            let mut pos = 14usize;
-            if count > (payload.len() - pos) / 4 {
-                exn::bail!(DistributedError::data_corruption(
-                    "Invalid fetch shuffle chunk reply count"
-                ));
-            }
-            let mut spans = Vec::with_capacity(count);
-            for _ in 0..count {
-                if payload.len().saturating_sub(pos) < 4 {
+            Some(Self::RESULT_BATCH_TAG) => {
+                let mut header = BufReader::new(&payload[1..]);
+                let len = header.u32()? as usize;
+                if len != header.remaining() {
                     exn::bail!(DistributedError::data_corruption(
-                        "Truncated fetch shuffle chunk item length"
+                        "Invalid result batch length"
                     ));
                 }
-                let len = u32::from_le_bytes(payload[pos..pos + 4].try_into().unwrap()) as usize;
-                pos += 4;
-                if payload.len().saturating_sub(pos) < len {
-                    exn::bail!(DistributedError::data_corruption(
-                        "Invalid fetch shuffle chunk item length"
-                    ));
-                }
-                spans.push((pos, len));
-                pos += len;
+                Ok(Self::StageResultBatch {
+                    bytes: ChunkPayload::from_arc_slice(Arc::new(owner), 5, len),
+                })
             }
-            if pos != payload.len() {
-                exn::bail!(DistributedError::data_corruption(
-                    "Trailing bytes in fetch shuffle chunk reply"
-                ));
-            }
-            let owner: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(owner);
-            let chunks = spans
-                .into_iter()
-                .map(|(offset, len)| ChunkPayload::from_arc_slice(Arc::clone(&owner), offset, len))
-                .collect();
-            return Ok(Self::FetchShuffleChunkReply {
-                resp: FetchChunkResponse {
-                    chunks,
-                    next_offset,
-                    status,
-                },
-            });
+            _ => Self::decode(payload),
         }
-        if tag != Some(Self::RESULT_BATCH_TAG) {
-            return Self::decode(payload);
-        }
-        let mut header = BufReader::new(&payload[1..]);
-        let len = header.u32()? as usize;
-        if len != header.remaining() {
-            exn::bail!(DistributedError::data_corruption(
-                "Invalid result batch length"
-            ));
-        }
-        let bytes = ChunkPayload::from_arc_slice(Arc::new(owner), 5, len);
-        Ok(Self::StageResultBatch { bytes })
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut w = BufWriter::new();
         match self {
-            WireMessage::PreparePipelineStage {
-                job_id,
-                stage_id,
-                reserve,
-                tenant,
-                deadline,
-            } => {
-                w.u8(Self::PREPARE_PIPELINE_STAGE_TAG);
-                w.u64(*job_id);
-                w.u64(*stage_id);
-                w.u8(u8::from(*reserve));
-                write_stage_tail(&mut w, None, None, *deadline, None, tenant, None);
-            }
-            WireMessage::PipelineBusy => w.u8(Self::PIPELINE_BUSY_TAG),
-            WireMessage::Authenticate { token } => {
-                w.u8(Self::AUTHENTICATE_TAG);
-                w.str(token.value());
-            }
-            WireMessage::ChargeScanBytes {
-                job_id,
-                worker,
-                bytes,
-                desired_bytes,
-                refund_bytes,
-            } => {
-                w.u8(Self::CHARGE_SCAN_BYTES_TAG);
-                w.u64(*job_id);
-                w.str(worker);
-                w.u64(*bytes);
-                w.u64(*desired_bytes);
-                w.u64(*refund_bytes);
-            }
-            WireMessage::ScanCreditGranted { granted_bytes } => {
-                w.u8(Self::SCAN_CREDIT_GRANTED_TAG);
-                w.u64(*granted_bytes);
-            }
-            WireMessage::ShuffleProfile {
-                instance_id,
-                active_tasks,
-                edges,
-            } => {
-                w.u8(Self::SHUFFLE_PROFILE_TAG);
-                w.u64(*instance_id);
-                w.u32(*active_tasks);
-                w.u32(edges.edges.len() as u32);
-                for (edge, counters) in &edges.edges {
-                    w.u64(edge.exchange);
-                    w.write_opt(edge.sender, BufWriter::u32);
-                    w.write_opt(edge.receiver, BufWriter::u32);
-                    write_shuffle_counters(&mut w, counters);
-                }
-                write_shuffle_counters(&mut w, &edges.omitted);
-                w.bool(edges.omitted_edges.approximate);
-                w.u32(edges.omitted_edges.smallest.len() as u32);
-                for &hash in &edges.omitted_edges.smallest {
-                    w.u64(hash);
-                }
-            }
-            WireMessage::OpenJob {
-                profile_shuffle,
-                job_id,
-                scan_credit,
-                read_limits,
-            } => {
-                w.u8(Self::OPEN_JOB_TAG);
-                w.bool(*profile_shuffle);
-                w.u64(*job_id);
-                w.write_opt(scan_credit.as_ref(), |w, (worker, endpoint)| {
-                    w.str(worker);
-                    write_credit_endpoint(w, endpoint);
-                });
-                w.write_opt(
-                    (!read_limits.is_empty()).then_some(read_limits),
-                    write_read_limits,
-                );
-            }
-            WireMessage::CancelJob { job_id } => {
-                w.u8(Self::CANCEL_JOB_TAG);
-                w.u64(*job_id);
-            }
             WireMessage::StageResultBatch { bytes } => {
+                let mut w = BufWriter::new();
                 w.u8(Self::RESULT_BATCH_TAG);
                 w.bytes(bytes);
+                return w.buf;
             }
-            WireMessage::ResultCredit => w.u8(Self::RESULT_CREDIT_TAG),
-            WireMessage::StopResultStream => w.u8(Self::STOP_RESULT_STREAM_TAG),
-            WireMessage::RunStage {
-                stream_results,
-                job_id,
-                stage_id,
-                worker_id,
-                num_workers,
-                plan,
-                stage_scans,
-                outgoing,
-                incoming_shuffle,
-                incoming_object_store_exchanges,
-                incoming_exchanges,
-                split_policy,
-                memory_limit_bytes,
-                deadline,
-                query_deadline,
-                max_scan_bytes,
-                tenant,
-            } => {
-                w.u8(Self::RUN_STAGE_TAG);
-                w.u64(*job_id);
-                w.u64(*stage_id);
-                w.u32(*worker_id as u32);
-                w.u32(*num_workers as u32);
-                encode_physical_plan(&mut w, plan);
-                write_stage_scans(&mut w, stage_scans);
-                write_outgoing_exchange(&mut w, outgoing);
-                write_object_store_shuffle(&mut w, incoming_shuffle);
-                w.write_slice(incoming_object_store_exchanges, |w, &eid| w.u64(eid));
-                write_incoming_exchanges(&mut w, incoming_exchanges);
-                w.bool(*stream_results);
-                write_stage_tail(
-                    &mut w,
-                    split_policy.as_ref(),
-                    *memory_limit_bytes,
-                    *deadline,
-                    *max_scan_bytes,
-                    tenant,
-                    Some(*query_deadline),
-                );
-            }
-            WireMessage::StageResult {
-                task_path,
-                progress,
-                batches_bytes,
-                profile,
-                peak_memory_bytes,
-                effective_memory_limit_bytes,
-                bucket_stats,
-                partition_table,
-            } => {
-                w.u8(Self::STAGE_RESULT_TAG);
-                w.bytes(batches_bytes);
-                encode_profile_node(&mut w, profile);
-                w.u64(*peak_memory_bytes);
-                w.opt_u64(*effective_memory_limit_bytes);
-                write_bucket_stats(&mut w, bucket_stats);
-                w.write_opt(partition_table.as_ref(), |w, table| table.encode_into(w));
-                write_stage_snapshot(&mut w, progress);
-                w.write_opt(*task_path, write_task_path);
-            }
-            WireMessage::ReadStaticProgress { job_id } => {
-                w.u8(Self::READ_STATIC_PROGRESS_TAG);
-                w.u64(*job_id);
-            }
-            WireMessage::StaticProgress { sample } => {
-                w.u8(Self::STATIC_PROGRESS_TAG);
-                write_stage_snapshot(&mut w, sample);
-            }
-            WireMessage::ClearJob { job_id } => {
-                w.u8(Self::CLEAR_JOB_TAG);
-                w.u64(*job_id);
-            }
-            WireMessage::Ack => w.u8(Self::ACK_TAG),
-            WireMessage::Error {
-                code,
-                message,
-                report,
-            } => {
-                w.u8(Self::ERROR_TAG);
-                w.u8(code.as_u8());
-                w.str(message);
-                if let Some(report) = report {
-                    encode_error_report(&mut w, report);
-                }
-            }
-            WireMessage::Shutdown => w.u8(Self::SHUTDOWN_TAG),
-            WireMessage::ReadWorkerSlots { after } => {
-                w.u8(Self::READ_WORKER_SLOTS_TAG);
-                w.u64(*after);
-            }
-            WireMessage::WorkerSlots {
-                instance_id,
-                snapshot,
-            } => {
-                w.u8(Self::WORKER_SLOTS_TAG);
-                w.u64(*instance_id);
-                w.u64(snapshot.elapsed_ns);
-                w.u32(snapshot.capacity as u32);
-                w.u32(snapshot.occupied as u32);
-                w.u32(snapshot.pending as u32);
-                w.u32(snapshot.peak as u32);
-                w.u64(snapshot.conflicts);
-                w.u64(snapshot.remote_payload_bytes);
-                w.u64(snapshot.remote_read_ns);
-                w.u8(u8::from(snapshot.thread_cpu_clock));
-                w.u32(snapshot.drivers.len() as u32);
-                for usage in &snapshot.drivers {
-                    w.str(&usage.tenant);
-                    w.u32(usage.weight);
-                    w.u64(usage.service_ns);
-                    w.u32(usage.runnable as u32);
-                }
-                w.u32(snapshot.events.len() as u32);
-                for e in &snapshot.events {
-                    w.u64(e.sequence);
-                    w.u64(e.elapsed_ns);
-                    w.u64(e.ticket);
-                    w.u64(e.job);
-                    w.u64(e.stage);
-                    w.str(&e.tenant);
-                    w.u8(e.action as u8);
-                    w.u32(e.occupied as u32);
-                    w.u32(e.pending as u32);
-                }
-            }
-            WireMessage::Ping { version } => {
-                w.u8(Self::PING_TAG);
-                w.u32(*version);
-            }
-            WireMessage::Pong {
-                instance_id,
-                cpu_cores,
-                slot_capacity,
-                active_tasks,
-            } => {
-                w.u8(Self::PONG_TAG);
-                w.u32(PROTOCOL_VERSION);
-                w.u64(*instance_id);
-                w.u32(*cpu_cores);
-                w.u32(*active_tasks);
-                w.u32(*slot_capacity);
-            }
-            WireMessage::RunSinkStage {
-                job_id,
-                stage_id,
-                worker_id,
-                num_workers,
-                run_id,
-                plan,
-                stage_scans,
-                sink_credentials,
-                incoming_shuffle,
-                incoming_object_store_exchanges,
-                incoming_exchanges,
-                split_policy,
-                memory_limit_bytes,
-                deadline,
-                max_scan_bytes,
-                tenant,
-            } => {
-                w.u8(Self::RUN_SINK_STAGE_TAG);
-                w.u64(*job_id);
-                w.u64(*stage_id);
-                w.u32(*worker_id as u32);
-                w.u32(*num_workers as u32);
-                w.str(run_id);
-                encode_physical_plan(&mut w, plan);
-                write_stage_scans(&mut w, stage_scans);
-                write_storage_credentials(&mut w, sink_credentials);
-                write_object_store_shuffle(&mut w, incoming_shuffle);
-                w.write_slice(incoming_object_store_exchanges, |w, &eid| w.u64(eid));
-                write_incoming_exchanges(&mut w, incoming_exchanges);
-                write_stage_tail(
-                    &mut w,
-                    split_policy.as_ref(),
-                    *memory_limit_bytes,
-                    *deadline,
-                    *max_scan_bytes,
-                    tenant,
-                    None,
-                );
-            }
-            WireMessage::SinkStageResult {
-                task_path,
-                progress,
-                outcomes_json,
-                profile,
-                peak_memory_bytes,
-                effective_memory_limit_bytes,
-            } => {
-                w.u8(Self::SINK_STAGE_RESULT_TAG);
-                w.bytes(outcomes_json);
-                encode_profile_node(&mut w, profile);
-                w.u64(*peak_memory_bytes);
-                w.opt_u64(*effective_memory_limit_bytes);
-                write_stage_snapshot(&mut w, progress);
-                w.write_opt(*task_path, write_task_path);
-            }
-            WireMessage::RunCompactionTask { job_id, task_json } => {
-                w.u8(Self::RUN_COMPACTION_TASK_TAG);
-                w.u64(*job_id);
-                w.bytes(task_json);
-            }
-            WireMessage::CompactionTaskResult { outcome_json } => {
-                w.u8(Self::COMPACTION_TASK_RESULT_TAG);
-                w.bytes(outcome_json);
-            }
-            WireMessage::CoalesceShuffleSegments {
-                job_id,
-                exchange_id,
-                output_attempt,
-                output_fragment,
-                num_buckets,
-                bucket_owners,
-                input_runs,
-                object_store,
-                memory_limit_bytes,
-                deadline,
-            } => {
-                w.u8(Self::COALESCE_SHUFFLE_SEGMENTS_TAG);
-                w.u64(*job_id);
-                w.u64(*exchange_id);
-                w.u64(*output_attempt);
-                w.u32(*output_fragment);
-                w.u16(*num_buckets);
-                w.write_slice(bucket_owners, |w, &o| w.u16(o));
-                w.write_slice(input_runs, write_run);
-                w.str(&object_store.shuffle_uri);
-                write_storage_credentials(&mut w, &object_store.credentials);
-                w.opt_u64(*memory_limit_bytes);
-                w.opt_u64(deadline.remaining_ms());
-            }
-            WireMessage::CoalescedShuffleResult { runs } => {
-                w.u8(Self::COALESCED_SHUFFLE_RESULT_TAG);
-                w.write_slice(runs, write_run);
-            }
-            WireMessage::OpenDataChannel => {
-                w.u8(Self::OPEN_DATA_CHANNEL_TAG);
-            }
-            WireMessage::OpenDataChannelAck => {
-                w.u8(Self::OPEN_DATA_CHANNEL_ACK_TAG);
-            }
-            WireMessage::FetchShuffleChunk { req } => {
-                w.u8(Self::FETCH_SHUFFLE_CHUNK_TAG);
-                write_fetch_chunk_req(&mut w, req);
-            }
+            WireMessage::ResultCredit => return vec![Self::RESULT_CREDIT_TAG],
+            WireMessage::StopResultStream => return vec![Self::STOP_RESULT_STREAM_TAG],
             WireMessage::FetchShuffleChunkReply { resp } => {
+                let mut w = BufWriter::new();
                 w.u8(Self::FETCH_SHUFFLE_CHUNK_REPLY_TAG);
                 write_fetch_chunk_resp(&mut w, resp);
-            }
-            WireMessage::FetchShuffleBatch {
-                max_total_bytes,
-                stop_on_incomplete,
-                reqs,
-            } => {
-                w.u8(Self::FETCH_SHUFFLE_BATCH_TAG);
-                w.u32(*max_total_bytes);
-                w.bool(*stop_on_incomplete);
-                w.write_slice(reqs, write_fetch_chunk_req);
+                return w.buf;
             }
             WireMessage::FetchShuffleBatchReply { resps } => {
+                let mut w = BufWriter::new();
                 w.u8(Self::FETCH_SHUFFLE_BATCH_REPLY_TAG);
                 w.write_slice(resps, write_fetch_chunk_resp);
+                return w.buf;
             }
-            WireMessage::LeaseWork {
-                job_id,
-                stage_id,
-                worker_id,
-            } => {
-                w.u8(Self::LEASE_WORK_TAG);
-                w.u64(*job_id);
-                w.u64(*stage_id);
-                w.u32(*worker_id);
-            }
-            WireMessage::WorkLeaseReply {
-                unit_ids,
-                exhausted,
-            } => {
-                w.u8(Self::WORK_LEASE_REPLY_TAG);
-                w.bool(*exhausted);
-                w.write_slice(unit_ids, |w, &id| w.u32(id));
-            }
+            _ => {}
         }
-        if self.carries_layout() {
-            w.u32(WORKER_LAYOUT);
-        }
-        w.buf
+
+        let version = match self {
+            WireMessage::Ping { version } => *version,
+            _ => PROTOCOL_VERSION,
+        };
+        let body = if let WireMessage::Error {
+            code,
+            message,
+            report: Some(report),
+        } = self
+        {
+            let mut bounded = (**report).clone();
+            bounded.code = *code;
+            bounded.category = code.category();
+            bounded.retryable = code.is_retryable();
+            bounded.message = message.clone();
+            bounded.enforce_bounds();
+            let normalized = WireMessage::Error {
+                code: *code,
+                message: message.clone(),
+                report: Some(Box::new(bounded)),
+            };
+            encode_rkyv_bytes(&normalized)
+        } else {
+            encode_rkyv_bytes(self)
+        };
+
+        let mut out = Vec::with_capacity(1 + 4 + body.len() + 4);
+        out.push(Self::RKYV_FRAME_TAG);
+        out.extend_from_slice(&version.to_le_bytes());
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&WORKER_LAYOUT.to_le_bytes());
+        out
     }
 
     pub fn decode(data: &[u8]) -> exn::Result<Self, DistributedError> {
-        let mut r = BufReader::new(data);
-        let message = match r.u8()? {
-            Self::SHUFFLE_PROFILE_TAG => {
-                use crate::metrics::shuffle::HASH_SAMPLE;
-                use crate::metrics::shuffle::MAX_PEERS;
-                use crate::metrics::shuffle::ShuffleEdge;
-                use crate::metrics::shuffle::ShuffleProfile;
-                let instance_id = r.u64()?;
-                let active_tasks = r.u32()?;
-                let mut edges = ShuffleProfile::default();
-                let count = r.collection_len()?;
-                if count > MAX_PEERS {
-                    exn::bail!(DistributedError::data_corruption("Too many shuffle edges"));
-                }
-                for _ in 0..count {
-                    let edge = ShuffleEdge {
-                        exchange: r.u64()?,
-                        sender: r.read_opt(BufReader::u32)?,
-                        receiver: r.read_opt(BufReader::u32)?,
-                    };
-                    if edges
-                        .edges
-                        .insert(edge, read_shuffle_counters(&mut r)?)
-                        .is_some()
-                    {
-                        exn::bail!(DistributedError::data_corruption("Duplicate shuffle edge"));
-                    }
-                }
-                edges.omitted = read_shuffle_counters(&mut r)?;
-                edges.omitted_edges.approximate = r.bool()?;
-                let count = r.collection_len()?;
-                if count > HASH_SAMPLE || edges.omitted_edges.approximate && count != HASH_SAMPLE {
+        let Some(&tag) = data.first() else {
+            exn::bail!(DistributedError::data_corruption("EOF reading wire tag"));
+        };
+        match tag {
+            Self::RESULT_BATCH_TAG => {
+                let mut r = BufReader::new(&data[1..]);
+                let bytes = r.bytes()?.into();
+                if r.remaining() != 0 {
                     exn::bail!(DistributedError::data_corruption(
-                        "Invalid omitted-edge sample"
+                        "Unexpected bytes after the wire message"
                     ));
                 }
-                for _ in 0..count {
-                    edges.omitted_edges.insert(r.u64()?);
-                }
-                Ok(Self::ShuffleProfile {
-                    instance_id,
-                    active_tasks,
-                    edges,
-                })
+                Ok(Self::StageResultBatch { bytes })
             }
-            // Reject older admissions before interpreting the version-specific fields.
-            Self::OPEN_JOB_TAG if !data.ends_with(&WORKER_LAYOUT.to_le_bytes()) => {
-                Err(DistributedError::data_corruption("Incompatible worker layout").into())
-            }
-            Self::OPEN_JOB_TAG => Ok(WireMessage::OpenJob {
-                profile_shuffle: r.bool()?,
-                job_id: r.u64()?,
-                scan_credit: r.read_opt(|r| Ok((r.str()?, read_credit_endpoint(r)?)))?,
-                read_limits: r.read_opt(read_limits)?.unwrap_or_default(),
-            }),
-            Self::CANCEL_JOB_TAG => Ok(WireMessage::CancelJob { job_id: r.u64()? }),
-            Self::RESULT_BATCH_TAG => Ok(Self::StageResultBatch {
-                bytes: r.bytes()?.into(),
-            }),
-            Self::RESULT_CREDIT_TAG => Ok(Self::ResultCredit),
-            Self::STOP_RESULT_STREAM_TAG => Ok(Self::StopResultStream),
-            Self::RUN_STAGE_TAG => {
-                let job_id = r.u64()?;
-                let stage_id = r.u64()?;
-                let worker_id = r.u32()? as usize;
-                let num_workers = r.u32()? as usize;
-                let plan = decode_physical_plan(&mut r)?;
-                let stage_scans = read_stage_scans(&mut r)?;
-                let outgoing = read_outgoing_exchange(&mut r)?;
-                let incoming_shuffle = read_object_store_shuffle(&mut r)?;
-                let incoming_object_store_exchanges = r.read_vec(BufReader::u64)?;
-                let incoming_exchanges = read_incoming_exchanges(&mut r)?;
-                let stream_results = match r.u8()? {
-                    0 => false,
-                    1 => true,
-                    _ => exn::bail!(DistributedError::data_corruption(
-                        "Invalid result stream flag"
-                    )),
-                };
-                let tail = read_stage_tail(&mut r)?;
-                if stream_results && outgoing.is_some() {
+            Self::RESULT_CREDIT_TAG => {
+                if data.len() != 1 {
                     exn::bail!(DistributedError::data_corruption(
-                        "An exchange producer cannot also stream root results"
+                        "Unexpected bytes after the wire message"
                     ));
                 }
-                Ok(WireMessage::RunStage {
-                    stream_results,
-                    job_id,
-                    stage_id,
-                    worker_id,
-                    num_workers,
-                    plan,
-                    stage_scans,
-                    outgoing,
-                    incoming_shuffle,
-                    incoming_object_store_exchanges,
-                    incoming_exchanges,
-                    split_policy: tail.split_policy,
-                    memory_limit_bytes: tail.memory_limit_bytes,
-                    deadline: tail.deadline,
-                    query_deadline: tail.query_deadline.unwrap_or(tail.deadline),
-                    max_scan_bytes: tail.max_scan_bytes,
-                    tenant: tail.tenant,
-                })
+                Ok(Self::ResultCredit)
             }
-            Self::CHARGE_SCAN_BYTES_TAG => Ok(WireMessage::ChargeScanBytes {
-                job_id: r.u64()?,
-                worker: r.str()?,
-                bytes: r.u64()?,
-                desired_bytes: r.u64()?,
-                refund_bytes: r.u64()?,
-            }),
-            Self::SCAN_CREDIT_GRANTED_TAG => Ok(WireMessage::ScanCreditGranted {
-                granted_bytes: r.u64()?,
-            }),
-            Self::STAGE_RESULT_TAG => Ok(WireMessage::StageResult {
-                batches_bytes: r.bytes()?,
-                profile: decode_profile_node(&mut r)?,
-                peak_memory_bytes: r.u64()?,
-                effective_memory_limit_bytes: r.opt_u64()?,
-                bucket_stats: read_bucket_stats(&mut r)?,
-                partition_table: r.read_opt(CompactPartitionTable::decode)?,
-                progress: read_stage_snapshot(&mut r)?,
-                task_path: r.read_opt(read_task_path)?,
-            }),
-            Self::READ_STATIC_PROGRESS_TAG => {
-                Ok(WireMessage::ReadStaticProgress { job_id: r.u64()? })
-            }
-            Self::STATIC_PROGRESS_TAG => Ok(WireMessage::StaticProgress {
-                sample: read_stage_snapshot(&mut r)?,
-            }),
-            Self::CLEAR_JOB_TAG => Ok(WireMessage::ClearJob { job_id: r.u64()? }),
-            Self::ACK_TAG => Ok(WireMessage::Ack),
-            Self::ERROR_TAG => {
-                let code = ErrorCode::from_u8(r.u8()?).ok_or_else(|| {
-                    DistributedError::data_corruption("Unknown wire ErrorCode tag")
-                })?;
-                let message = r.str()?;
-                let report = if r.remaining() > 0 {
-                    Some(Box::new(decode_error_report(&mut r, code, &message)?))
-                } else {
-                    None
-                };
-                Ok(WireMessage::Error {
-                    code,
-                    message,
-                    report,
-                })
-            }
-            Self::SHUTDOWN_TAG => Ok(WireMessage::Shutdown),
-            Self::PREPARE_PIPELINE_STAGE_TAG => {
-                let job_id = r.u64()?;
-                let stage_id = r.u64()?;
-                let reserve = r.u8()? != 0;
-                let tail = read_stage_tail(&mut r)?;
-                Ok(WireMessage::PreparePipelineStage {
-                    job_id,
-                    stage_id,
-                    reserve,
-                    tenant: tail.tenant,
-                    deadline: tail.deadline,
-                })
-            }
-            Self::PIPELINE_BUSY_TAG => Ok(WireMessage::PipelineBusy),
-            Self::READ_WORKER_SLOTS_TAG => Ok(WireMessage::ReadWorkerSlots { after: r.u64()? }),
-            Self::WORKER_SLOTS_TAG => {
-                use crate::distributed::slots::SlotEvent;
-                use crate::distributed::slots::SlotSnapshot;
-                let instance_id = r.u64()?;
-                let elapsed_ns = r.u64()?;
-                let capacity = r.u32()? as usize;
-                let occupied = r.u32()? as usize;
-                let pending = r.u32()? as usize;
-                let peak = r.u32()? as usize;
-                let conflicts = r.u64()?;
-                let remote_payload_bytes = r.u64()?;
-                let remote_read_ns = r.u64()?;
-                let thread_cpu_clock = r.u8()? != 0;
-                let count = r.collection_len()?;
-                let mut drivers = Vec::new();
-                for _ in 0..count {
-                    drivers.push(DriverUsage {
-                        tenant: r.str()?,
-                        weight: r.u32()?,
-                        service_ns: r.u64()?,
-                        runnable: r.u32()? as usize,
-                    });
-                }
-                let count = r.collection_len()?;
-                if count > crate::distributed::slots::EVENT_HISTORY {
+            Self::STOP_RESULT_STREAM_TAG => {
+                if data.len() != 1 {
                     exn::bail!(DistributedError::data_corruption(
-                        "Worker slot history exceeds the event limit"
+                        "Unexpected bytes after the wire message"
                     ));
                 }
-                let mut events = Vec::with_capacity(count);
-                for _ in 0..count {
-                    events.push(SlotEvent {
-                        sequence: r.u64()?,
-                        elapsed_ns: r.u64()?,
-                        ticket: r.u64()?,
-                        job: r.u64()?,
-                        stage: r.u64()?,
-                        tenant: r.str()?,
-                        action: crate::distributed::SlotAction::decode(r.u8()?).ok_or_else(
-                            || DistributedError::data_corruption("Unknown worker slot action"),
-                        )?,
-                        occupied: r.u32()? as usize,
-                        pending: r.u32()? as usize,
-                    });
-                }
-                Ok(WireMessage::WorkerSlots {
-                    instance_id,
-                    snapshot: SlotSnapshot {
-                        occupied,
-                        pending,
-                        elapsed_ns,
-                        capacity,
-                        peak,
-                        conflicts,
-                        remote_payload_bytes,
-                        remote_read_ns,
-                        thread_cpu_clock,
-                        drivers,
-                        events,
-                    },
-                })
+                Ok(Self::StopResultStream)
             }
-            Self::PING_TAG => Ok(WireMessage::Ping { version: r.u32()? }),
-            Self::PONG_TAG => {
-                let version = r.u32()?;
-                if version != PROTOCOL_VERSION {
-                    return Err(incompatible_version(version).into());
-                }
-                Ok(WireMessage::Pong {
-                    instance_id: r.u64()?,
-                    cpu_cores: r.u32()?,
-                    active_tasks: r.u32()?,
-                    slot_capacity: r.u32()?,
-                })
-            }
-            // Earlier layouts carried push/mux/retained tags or omitted self-contained
-            // stage scans / sink credentials / stage split policy / object-store shuffle specs.
-            2
-            | 3
-            | 11..=15
-            | 17
-            | 18
-            | 22
-            | 25
-            | 26
-            | 28..=36
-            | 40..=48
-            | 59
-            | 60
-            | 65..=75
-            | 81..=84 => Err(exn::Exn::new(DistributedError::data_corruption(
-                "Distributed wire protocol changed; use matching worker and coordinator versions",
-            ))),
-            Self::RUN_SINK_STAGE_TAG => {
-                let job_id = r.u64()?;
-                let stage_id = r.u64()?;
-                let worker_id = r.u32()? as usize;
-                let num_workers = r.u32()? as usize;
-                let run_id = r.str()?;
-                let plan = decode_physical_plan(&mut r)?;
-                let stage_scans = read_stage_scans(&mut r)?;
-                let sink_credentials = read_storage_credentials(&mut r)?;
-                let incoming_shuffle = read_object_store_shuffle(&mut r)?;
-                let incoming_object_store_exchanges = r.read_vec(BufReader::u64)?;
-                let incoming_exchanges = read_incoming_exchanges(&mut r)?;
-                let tail = read_stage_tail(&mut r)?;
-                Ok(WireMessage::RunSinkStage {
-                    job_id,
-                    stage_id,
-                    worker_id,
-                    num_workers,
-                    run_id,
-                    plan,
-                    stage_scans,
-                    sink_credentials,
-                    incoming_shuffle,
-                    incoming_object_store_exchanges,
-                    incoming_exchanges,
-                    split_policy: tail.split_policy,
-                    memory_limit_bytes: tail.memory_limit_bytes,
-                    deadline: tail.deadline,
-                    max_scan_bytes: tail.max_scan_bytes,
-                    tenant: tail.tenant,
-                })
-            }
-            Self::AUTHENTICATE_TAG => Ok(WireMessage::Authenticate {
-                token: crate::distributed::transport::RpcAuthToken::new(r.str()?),
-            }),
-            Self::SINK_STAGE_RESULT_TAG => Ok(WireMessage::SinkStageResult {
-                outcomes_json: r.bytes()?,
-                profile: decode_profile_node(&mut r)?,
-                peak_memory_bytes: r.u64()?,
-                effective_memory_limit_bytes: r.opt_u64()?,
-                progress: read_stage_snapshot(&mut r)?,
-                task_path: r.read_opt(read_task_path)?,
-            }),
-            Self::RUN_COMPACTION_TASK_TAG => Ok(WireMessage::RunCompactionTask {
-                job_id: r.u64()?,
-                task_json: r.bytes()?,
-            }),
-            Self::COMPACTION_TASK_RESULT_TAG => Ok(WireMessage::CompactionTaskResult {
-                outcome_json: r.bytes()?,
-            }),
-            Self::COALESCE_SHUFFLE_SEGMENTS_TAG => {
-                let job_id = r.u64()?;
-                let exchange_id = r.u64()?;
-                let output_attempt = r.u64()?;
-                let output_fragment = r.u32()?;
-                let num_buckets = r.u16()?;
-                let bucket_owners = r.read_vec(BufReader::u16)?;
-                let input_runs = r.read_vec(read_run)?;
-                let shuffle_uri = r.str()?;
-                let credentials = read_storage_credentials(&mut r)?;
-                let memory_limit_bytes = r.opt_u64()?;
-                let deadline = goose_vector::QueryDeadline::after_ms(r.opt_u64()?);
-                Ok(WireMessage::CoalesceShuffleSegments {
-                    job_id,
-                    exchange_id,
-                    output_attempt,
-                    output_fragment,
-                    num_buckets,
-                    bucket_owners,
-                    input_runs,
-                    object_store: ObjectStoreShuffleSpec {
-                        shuffle_uri,
-                        credentials,
-                    },
-                    memory_limit_bytes,
-                    deadline,
-                })
-            }
-            Self::COALESCED_SHUFFLE_RESULT_TAG => Ok(WireMessage::CoalescedShuffleResult {
-                runs: r.read_vec(read_run)?,
-            }),
-            Self::OPEN_DATA_CHANNEL_TAG => Ok(WireMessage::OpenDataChannel),
-            Self::OPEN_DATA_CHANNEL_ACK_TAG => Ok(WireMessage::OpenDataChannelAck),
-            Self::FETCH_SHUFFLE_CHUNK_TAG => Ok(WireMessage::FetchShuffleChunk {
-                req: read_fetch_chunk_req(&mut r)?,
-            }),
-            Self::FETCH_SHUFFLE_CHUNK_REPLY_TAG => Ok(WireMessage::FetchShuffleChunkReply {
-                resp: read_fetch_chunk_resp(&mut r)?,
-            }),
-            Self::FETCH_SHUFFLE_BATCH_TAG => {
-                let max_total_bytes = r.u32()?;
-                let stop_on_incomplete = r.bool()?;
-                let reqs = r.read_vec(read_fetch_chunk_req)?;
-                if reqs.len() > Self::MAX_FETCH_BATCH_REQS {
+            Self::FETCH_SHUFFLE_CHUNK_REPLY_TAG => {
+                let mut r = BufReader::new(&data[1..]);
+                let resp = read_fetch_chunk_resp(&mut r)?;
+                if r.remaining() != 0 {
                     exn::bail!(DistributedError::data_corruption(
-                        "Fetch shuffle batch request count exceeds limit"
+                        "Unexpected bytes after the wire message"
                     ));
                 }
-                Ok(WireMessage::FetchShuffleBatch {
-                    max_total_bytes,
-                    stop_on_incomplete,
-                    reqs,
-                })
+                Ok(Self::FetchShuffleChunkReply { resp })
             }
             Self::FETCH_SHUFFLE_BATCH_REPLY_TAG => {
+                let mut r = BufReader::new(&data[1..]);
                 let resps = r.read_vec(read_fetch_chunk_resp)?;
                 if resps.len() > Self::MAX_FETCH_BATCH_REQS {
                     exn::bail!(DistributedError::data_corruption(
                         "Fetch shuffle batch reply count exceeds limit"
                     ));
                 }
-                Ok(WireMessage::FetchShuffleBatchReply { resps })
+                if r.remaining() != 0 {
+                    exn::bail!(DistributedError::data_corruption(
+                        "Unexpected bytes after the wire message"
+                    ));
+                }
+                Ok(Self::FetchShuffleBatchReply { resps })
             }
-            Self::LEASE_WORK_TAG => Ok(WireMessage::LeaseWork {
-                job_id: r.u64()?,
-                stage_id: r.u64()?,
-                worker_id: r.u32()?,
-            }),
-            Self::WORK_LEASE_REPLY_TAG => {
-                let exhausted = r.bool()?;
-                let unit_ids = r.read_vec(BufReader::u32)?;
-                Ok(WireMessage::WorkLeaseReply {
-                    unit_ids,
-                    exhausted,
-                })
+            Self::RKYV_FRAME_TAG => {
+                if data.len() < 9 {
+                    exn::bail!(DistributedError::data_corruption(
+                        "Truncated wire frame header or layout trailer"
+                    ));
+                }
+                let version = u32::from_le_bytes(data[1..5].try_into().unwrap());
+                let layout = u32::from_le_bytes(data[data.len() - 4..].try_into().unwrap());
+                if layout != WORKER_LAYOUT {
+                    exn::bail!(DistributedError::data_corruption(
+                        "Incompatible worker layout"
+                    ));
+                }
+                let mut msg: WireMessage = decode_rkyv_bytes(&data[5..data.len() - 4])?;
+                match &msg {
+                    WireMessage::Ping { version: ping_v } => {
+                        if *ping_v != version {
+                            return Err(incompatible_version(version).into());
+                        }
+                    }
+                    _ => {
+                        if version != PROTOCOL_VERSION {
+                            return Err(incompatible_version(version).into());
+                        }
+                    }
+                }
+                validate_wire_message(&mut msg)?;
+                Ok(msg)
             }
             t => Err(exn::Exn::new(DistributedError::data_corruption(format!(
-                "Unknown WireMessage tag {t}"
+                "Incompatible worker layout (unknown wire tag {t}); use matching worker and coordinator versions"
             )))),
-        }?;
-        if message.carries_layout()
-            && (r.remaining() < size_of::<u32>() || r.u32()? != WORKER_LAYOUT)
-        {
+        }
+    }
+}
+
+struct ParsedFetchResp {
+    next_offset: u64,
+    status: FetchStatus,
+    spans: Vec<(usize, usize)>,
+}
+
+impl ParsedFetchResp {
+    fn materialize(self, owner: &Arc<dyn AsRef<[u8]> + Send + Sync>) -> FetchChunkResponse {
+        FetchChunkResponse {
+            chunks: self
+                .spans
+                .into_iter()
+                .map(|(offset, len)| ChunkPayload::from_arc_slice(Arc::clone(owner), offset, len))
+                .collect(),
+            next_offset: self.next_offset,
+            status: self.status,
+        }
+    }
+}
+
+fn parse_fetch_resp_spans(
+    payload: &[u8],
+    pos: &mut usize,
+) -> exn::Result<ParsedFetchResp, DistributedError> {
+    if payload.len().saturating_sub(*pos) < 13 {
+        exn::bail!(DistributedError::data_corruption(
+            "Truncated fetch shuffle reply entry"
+        ));
+    }
+    let next_offset = u64::from_le_bytes(payload[*pos..*pos + 8].try_into().unwrap());
+    let status = FetchStatus::from_wire(payload[*pos + 8])?;
+    let count = u32::from_le_bytes(payload[*pos + 9..*pos + 13].try_into().unwrap()) as usize;
+    *pos += 13;
+    if count > (payload.len() - *pos) / 4 {
+        exn::bail!(DistributedError::data_corruption(
+            "Invalid fetch shuffle reply chunk count"
+        ));
+    }
+    let mut spans = Vec::with_capacity(count);
+    for _ in 0..count {
+        if payload.len().saturating_sub(*pos) < 4 {
             exn::bail!(DistributedError::data_corruption(
-                "Incompatible worker layout"
+                "Truncated fetch shuffle chunk length"
             ));
         }
-        if r.remaining() != 0 {
-            return Err(exn::Exn::new(DistributedError::data_corruption(
-                "Unexpected bytes after the wire message",
-            )));
+        let len = u32::from_le_bytes(payload[*pos..*pos + 4].try_into().unwrap()) as usize;
+        *pos += 4;
+        if payload.len().saturating_sub(*pos) < len {
+            exn::bail!(DistributedError::data_corruption(
+                "Invalid fetch shuffle chunk length"
+            ));
         }
-        Ok(message)
+        spans.push((*pos, len));
+        *pos += len;
     }
-}
-
-const ERROR_REPORT_WIRE_VERSION: u8 = 1;
-
-fn encode_error_report(w: &mut BufWriter, report: &ErrorReport) {
-    let mut bounded = report.clone();
-    bounded.enforce_bounds();
-    w.u8(ERROR_REPORT_WIRE_VERSION);
-    w.bool(bounded.truncated);
-    w.write_opt(bounded.context.query_id.as_deref(), BufWriter::str);
-    w.opt_u64(bounded.context.stage_id);
-    w.opt_u64(bounded.context.attempt);
-    w.write_opt(bounded.context.worker_id.as_deref(), BufWriter::str);
-    w.write_opt(bounded.context.operator.as_deref(), BufWriter::str);
-    w.u8(bounded.causes.len() as u8);
-    for frame in &bounded.causes {
-        w.u8(frame.code.as_u8());
-        w.str(&frame.message);
-        w.write_opt(frame.location.as_deref(), BufWriter::str);
-    }
-}
-
-fn decode_error_report(
-    r: &mut BufReader<'_>,
-    code: ErrorCode,
-    message: &str,
-) -> exn::Result<ErrorReport, DistributedError> {
-    let version = r.u8()?;
-    if version != ERROR_REPORT_WIRE_VERSION {
-        exn::bail!(DistributedError::data_corruption(format!(
-            "Unsupported wire ErrorReport version {version}"
-        )));
-    }
-    let truncated = r.bool()?;
-    let context = ErrorContext {
-        query_id: r.read_opt(BufReader::str)?,
-        stage_id: r.opt_u64()?,
-        attempt: r.opt_u64()?,
-        worker_id: r.read_opt(BufReader::str)?,
-        operator: r.read_opt(BufReader::str)?,
-    };
-    let count = usize::from(r.u8()?);
-    if count > MAX_ERROR_CAUSE_FRAMES {
-        exn::bail!(DistributedError::data_corruption(format!(
-            "Wire ErrorReport cause count {count} exceeds limit {MAX_ERROR_CAUSE_FRAMES}"
-        )));
-    }
-    let mut causes = Vec::with_capacity(count);
-    for _ in 0..count {
-        let frame_code = ErrorCode::from_u8(r.u8()?)
-            .ok_or_else(|| DistributedError::data_corruption("Unknown wire ErrorFrame code"))?;
-        let frame_msg = r.str()?;
-        let location = r.read_opt(BufReader::str)?;
-        causes.push(ErrorFrame {
-            code: frame_code,
-            message: frame_msg,
-            location,
-        });
-    }
-    let mut report = ErrorReport {
-        code,
-        category: code.category(),
-        retryable: code.is_retryable(),
-        message: message.to_owned(),
-        context,
-        causes,
-        truncated,
-    };
-    report.enforce_bounds();
-    Ok(report)
-}
-
-fn write_fetch_chunk_req(w: &mut BufWriter, req: &FetchChunkRequest) {
-    w.u64(req.job_id);
-    w.u64(req.exchange_id);
-    w.u64(req.attempt_id);
-    w.u16(req.partition_id);
-    w.u64(req.byte_offset);
-    w.u64(req.end_offset);
-    w.u32(req.max_bytes);
-    w.u32(req.wait_ms);
-    w.bool(req.pipelined);
-}
-
-fn read_fetch_chunk_req(r: &mut BufReader<'_>) -> exn::Result<FetchChunkRequest, DistributedError> {
-    Ok(FetchChunkRequest {
-        job_id: r.u64()?,
-        exchange_id: r.u64()?,
-        attempt_id: r.u64()?,
-        partition_id: r.u16()?,
-        byte_offset: r.u64()?,
-        end_offset: r.u64()?,
-        max_bytes: r.u32()?,
-        wait_ms: r.u32()?,
-        pipelined: r.bool()?,
+    Ok(ParsedFetchResp {
+        next_offset,
+        status,
+        spans,
     })
 }
 
@@ -2499,48 +1480,4 @@ fn read_fetch_chunk_resp(
         next_offset,
         status,
     })
-}
-
-#[cfg(test)]
-mod flow_wire_tests {
-    use super::*;
-
-    #[test]
-    fn scan_credit_grant_has_a_distinct_tag() {
-        let bytes = [85, 1, 0, 0, 0, 0, 0, 0, 0];
-        let msg = WireMessage::decode(&bytes).unwrap();
-        assert!(matches!(
-            msg,
-            WireMessage::ScanCreditGranted { granted_bytes: 1 }
-        ));
-        assert_eq!(msg.encode(), bytes);
-    }
-
-    #[test]
-    fn static_progress_roundtrips_worker_resource_bytes() {
-        let sample = goose_vector::WorkerScanSnapshot {
-            cpu: Some((123_456_789, 8)),
-            counters: [10, 20, 30, 40, 50],
-            shards: Vec::new(),
-            mem_bytes: 64 << 20,
-            live_disk_bytes: 12 << 20,
-            s3_bytes_read: 99 << 20,
-            prefetch_bytes: 8 << 20,
-        };
-        let encoded = WireMessage::StaticProgress {
-            sample: sample.clone(),
-        }
-        .encode();
-        let WireMessage::StaticProgress { sample: decoded } =
-            WireMessage::decode(&encoded).unwrap()
-        else {
-            panic!("expected StaticProgress");
-        };
-        assert_eq!(decoded.cpu, sample.cpu);
-        assert_eq!(decoded.counters, sample.counters);
-        assert_eq!(decoded.mem_bytes, sample.mem_bytes);
-        assert_eq!(decoded.live_disk_bytes, sample.live_disk_bytes);
-        assert_eq!(decoded.s3_bytes_read, sample.s3_bytes_read);
-        assert_eq!(decoded.prefetch_bytes, sample.prefetch_bytes);
-    }
 }

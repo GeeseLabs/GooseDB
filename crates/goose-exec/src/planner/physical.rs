@@ -17,35 +17,70 @@
 use super::*;
 
 /// A single physical CTE definition stored once in [`PhysicalPlan::WithCtes`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(
+    serialize_bounds(
+        __S: rkyv::ser::Writer + rkyv::ser::Allocator + rkyv::ser::Sharing,
+        __S::Error: rkyv::rancor::Source,
+    ),
+    deserialize_bounds(
+        __D: rkyv::de::Pooling,
+        __D::Error: rkyv::rancor::Source,
+    ),
+    bytecheck(bounds(
+        __C: rkyv::validation::ArchiveContext + rkyv::validation::SharedContext,
+        __C::Error: rkyv::rancor::Source,
+    ))
+)]
 pub struct PhysicalCteDef {
     pub id: u64,
+    #[rkyv(omit_bounds)]
     pub plan: PhysicalPlan,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(
+    serialize_bounds(
+        __S: rkyv::ser::Writer + rkyv::ser::Allocator + rkyv::ser::Sharing,
+        __S::Error: rkyv::rancor::Source,
+    ),
+    deserialize_bounds(
+        __D: rkyv::de::Pooling,
+        __D::Error: rkyv::rancor::Source,
+    ),
+    bytecheck(bounds(
+        __C: rkyv::validation::ArchiveContext + rkyv::validation::SharedContext,
+        __C::Error: rkyv::rancor::Source,
+    ))
+)]
 pub enum PhysicalPlan {
     Unnest {
         /// LEFT UNNEST join condition, evaluated on each expanded row.
         outer_on: Option<Expr>,
+        #[rkyv(omit_bounds)]
         input: Box<Self>,
         exprs: Vec<Expr>,
         fields: Vec<goose_ir::Field>,
     },
     Expand {
+        #[rkyv(omit_bounds)]
         input: Box<Self>,
         projections: Vec<Vec<Expr>>,
         schema: Schema,
     },
     Window {
+        #[rkyv(omit_bounds)]
         input: Box<Self>,
         window_exprs: Vec<goose_ir::WindowExpr>,
+        #[rkyv(with = rkyv::with::Map<goose_ir::rkyv_ext::UsizeAsU64>)]
         partition_limit: Option<usize>,
         partial: bool,
         schema: Schema,
     },
     WithCtes {
+        #[rkyv(omit_bounds)]
         ctes: Vec<PhysicalCteDef>,
+        #[rkyv(omit_bounds)]
         body: Box<PhysicalPlan>,
     },
     CteRef {
@@ -65,10 +100,12 @@ pub enum PhysicalPlan {
         schema: Schema,
     },
     Filter {
+        #[rkyv(omit_bounds)]
         input: Box<PhysicalPlan>,
         predicate: Expr,
     },
     Project {
+        #[rkyv(omit_bounds)]
         input: Box<PhysicalPlan>,
         exprs: Vec<Expr>,
         schema: Schema,
@@ -76,6 +113,7 @@ pub enum PhysicalPlan {
     HashAgg {
         default_key_positions: Vec<usize>,
         default_groups: Vec<Vec<ScalarValue>>,
+        #[rkyv(omit_bounds)]
         input: Box<PhysicalPlan>,
         group_exprs: Vec<Expr>,
         aggr_exprs: Vec<Expr>,
@@ -83,8 +121,11 @@ pub enum PhysicalPlan {
         schema: Schema,
     },
     HashJoin {
+        #[rkyv(with = rkyv::with::Skip)]
         build_side: BuildSide,
+        #[rkyv(omit_bounds)]
         left: Box<PhysicalPlan>,
+        #[rkyv(omit_bounds)]
         right: Box<PhysicalPlan>,
         join_type: JoinType,
         on: Vec<(Expr, Expr)>,
@@ -95,7 +136,9 @@ pub enum PhysicalPlan {
         output_projection: Option<(Vec<usize>, Vec<usize>)>,
     },
     AsofJoin {
+        #[rkyv(omit_bounds)]
         left: Box<PhysicalPlan>,
+        #[rkyv(omit_bounds)]
         right: Box<PhysicalPlan>,
         join_type: AsofJoinType,
         on: Vec<(Expr, Expr)>,
@@ -106,40 +149,51 @@ pub enum PhysicalPlan {
         output_projection: Option<(Vec<usize>, Vec<usize>)>,
     },
     Sort {
+        #[rkyv(omit_bounds)]
         input: Box<PhysicalPlan>,
         exprs: Vec<SortExpr>,
     },
     TopN {
+        #[rkyv(omit_bounds)]
         input: Box<PhysicalPlan>,
         exprs: Vec<SortExpr>,
+        #[rkyv(with = goose_ir::rkyv_ext::UsizeAsU64)]
         fetch: usize,
     },
     Limit {
+        #[rkyv(omit_bounds)]
         input: Box<PhysicalPlan>,
+        #[rkyv(with = goose_ir::rkyv_ext::UsizeAsU64)]
         skip: usize,
+        #[rkyv(with = rkyv::with::Map<goose_ir::rkyv_ext::UsizeAsU64>)]
         fetch: Option<usize>,
     },
     Distinct {
         partial: bool,
+        #[rkyv(omit_bounds)]
         input: Box<PhysicalPlan>,
     },
     SetOperation {
+        #[rkyv(omit_bounds)]
         inputs: Vec<PhysicalPlan>,
         op: goose_ir::SetOp,
         all: bool,
         schema: Schema,
     },
     Union {
+        #[rkyv(omit_bounds)]
         inputs: Vec<PhysicalPlan>,
         schema: Schema,
     },
     Exchange {
+        #[rkyv(omit_bounds)]
         input: Box<PhysicalPlan>,
         partitioning: Partitioning,
     },
     /// Complete, locally planned input whose original row order is observable.
     /// Its exchange has one producer and one writer, regardless of the target layout.
     OrderedProducer {
+        #[rkyv(omit_bounds)]
         input: Box<Self>,
     },
     /// Synthetic source representing pre-shuffled batches delivered to a distributed stage.
@@ -152,6 +206,7 @@ pub enum PhysicalPlan {
     /// Streaming parallel table/file sink operator (Parquet / Hive-partitioned Parquet / Iceberg
     /// v3/v2).
     Sink {
+        #[rkyv(omit_bounds)]
         input: Box<PhysicalPlan>,
         spec: SinkSpec,
     },

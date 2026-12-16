@@ -86,7 +86,9 @@ impl ScanTiming {
 /// Ingest time sums every driver's ingestion calls, including a switch to the spill
 /// fallback. Merge time covers combining the driver candidates and preparing any spilled
 /// merge. Both are part of the operator's wall time.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
 pub struct TopNCounters {
     pub ingest_ns: u64,
     pub merge_ns: u64,
@@ -343,7 +345,9 @@ impl OperatorMetrics {
 
 /// Totals over output phases. Wall time sums worker intervals, finish wall time
 /// sums individual calls (which may overlap). CPU samples cover complete drivers.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
 pub struct OutputSchedule {
     pub runs: u64,
     pub finish_only_runs: u64,
@@ -417,13 +421,16 @@ impl std::fmt::Display for OutputSchedule {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct MetricsSnapshot {
     pub output_schedule: Option<Box<OutputSchedule>>,
     /// Locally observed physical instances contributing to this execution node.
+    #[rkyv(with = rkyv::with::Skip)]
     pub local_operator_ids: Vec<u64>,
     /// Some work contributing to this snapshot has no process-local cost identity.
+    #[rkyv(with = goose_ir::rkyv_ext::SkipTrue)]
     pub incomplete_local_cost: bool,
+    #[rkyv(with = rkyv::with::Skip)]
     pub scan_timing: ScanTiming,
     pub topn: TopNCounters,
     pub wall_time_ns: u64,
@@ -432,6 +439,7 @@ pub struct MetricsSnapshot {
     pub batches_in: u64,
     pub batches_out: u64,
     pub morsels_processed: u64,
+    #[rkyv(with = rkyv::with::Skip)]
     pub bytes_in: u64,
     pub output_bytes: u64,
     pub bytes_scanned: u64,
@@ -484,7 +492,9 @@ impl MetricsSnapshot {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
 pub enum ProfileHashAggMode {
     Single,
     Partial,
@@ -492,7 +502,7 @@ pub enum ProfileHashAggMode {
     CascadingRollup,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub enum ProfileOperatorKind {
     Scan { table_name: String },
     Filter,
@@ -521,7 +531,9 @@ pub enum ProfileOperatorKind {
     Other,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
 pub struct ProfileRuntimeFilterMeta {
     pub join_id: u64,
     pub elided_exact_rf: bool,
@@ -543,12 +555,26 @@ impl ProfileRuntimeFilterMeta {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(
+    serialize_bounds(
+        __S: rkyv::ser::Writer + rkyv::ser::Allocator,
+        __S::Error: rkyv::rancor::Source,
+    ),
+    deserialize_bounds(
+        __D::Error: rkyv::rancor::Source,
+    ),
+    bytecheck(bounds(
+        __C: rkyv::validation::ArchiveContext,
+        __C::Error: rkyv::rancor::Source,
+    ))
+)]
 pub struct ExecutionProfileNode {
     pub kind: ProfileOperatorKind,
     pub rf_meta: ProfileRuntimeFilterMeta,
     pub operator: String,
     pub metrics: MetricsSnapshot,
+    #[rkyv(omit_bounds)]
     pub children: Vec<ExecutionProfileNode>,
 }
 

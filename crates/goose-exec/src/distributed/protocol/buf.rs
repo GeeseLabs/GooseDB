@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::config::StageSplitPolicy;
 use crate::distributed::DistributedError;
 
 pub struct BufWriter {
@@ -101,18 +100,6 @@ impl BufWriter {
         self.write_opt(s, Self::str);
     }
 
-    pub(super) fn split_policy(&mut self, policy: Option<&StageSplitPolicy>) {
-        let Some(policy) = policy else {
-            self.u8(0);
-            return;
-        };
-        self.u8(1 + u8::from(policy.all_loopback) + 2 * u8::from(policy.replay_off_owner));
-        self.u32(policy.base_morsel_size as u32);
-        self.u64(policy.target_morsel_bytes as u64);
-        self.u32(policy.target_drivers as u32);
-        self.write_slice(&policy.worker_ring, |w, id| w.u64(*id));
-    }
-
     pub fn opt_u32(&mut self, v: Option<u32>) {
         self.write_opt(v, Self::u32);
     }
@@ -131,16 +118,11 @@ impl Default for BufWriter {
 pub struct BufReader<'a> {
     data: &'a [u8],
     pos: usize,
-    depth: usize,
 }
 
 impl<'a> BufReader<'a> {
     pub fn new(data: &'a [u8]) -> Self {
-        Self {
-            data,
-            pos: 0,
-            depth: 0,
-        }
+        Self { data, pos: 0 }
     }
 
     #[inline]
@@ -230,20 +212,6 @@ impl<'a> BufReader<'a> {
         Ok(len)
     }
 
-    /// Reads a collection count whose elements each occupy at least `min_wire_bytes`.
-    pub(super) fn collection_len_of(
-        &mut self,
-        min_wire_bytes: usize,
-    ) -> exn::Result<usize, DistributedError> {
-        let len = self.collection_len()?;
-        if len.saturating_mul(min_wire_bytes.max(1)) > self.remaining() {
-            return Err(exn::Exn::new(DistributedError::data_corruption(
-                "Wire collection length exceeds the available input",
-            )));
-        }
-        Ok(len)
-    }
-
     /// Initial capacity for `len` decoded values of `T`. A claimed count reserves at most as
     /// much memory as the remaining encoded input (and never more than
     /// `MAX_PREALLOCATED_BYTES`), so a short payload cannot amplify into a large allocation.
@@ -251,21 +219,6 @@ impl<'a> BufReader<'a> {
     pub(super) fn initial_capacity<T>(&self, len: usize) -> usize {
         const MAX_PREALLOCATED_BYTES: usize = 64 * 1024;
         len.min(self.remaining().min(MAX_PREALLOCATED_BYTES) / size_of::<T>().max(1))
-    }
-
-    pub(super) fn descend<T>(
-        &mut self,
-        decode: impl FnOnce(&mut Self) -> exn::Result<T, DistributedError>,
-    ) -> exn::Result<T, DistributedError> {
-        if self.depth >= 96 {
-            return Err(exn::Exn::new(DistributedError::data_corruption(
-                "Wire nesting depth exceeds the decode limit",
-            )));
-        }
-        self.depth += 1;
-        let result = decode(self);
-        self.depth -= 1;
-        result
     }
 
     pub(super) fn read_opt<T>(
@@ -308,30 +261,6 @@ impl<'a> BufReader<'a> {
 
     pub fn opt_str(&mut self) -> exn::Result<Option<String>, DistributedError> {
         self.read_opt(Self::str)
-    }
-
-    pub(super) fn split_policy(
-        &mut self,
-    ) -> exn::Result<Option<StageSplitPolicy>, DistributedError> {
-        match self.u8()? {
-            0 => Ok(None),
-            tag @ 1..=4 => Ok(Some(StageSplitPolicy {
-                all_loopback: matches!(tag, 2 | 4),
-                replay_off_owner: tag >= 3,
-                base_morsel_size: self.u32()? as usize,
-                target_morsel_bytes: usize::try_from(self.u64()?).map_err(|_| {
-                    DistributedError::data_corruption("Split byte budget exceeds address space")
-                })?,
-                target_drivers: self.u32()? as usize,
-                worker_ring: (0..self.collection_len_of(size_of::<u64>())?)
-                    .map(|_| self.u64())
-                    .collect::<exn::Result<Vec<_>, _>>()?
-                    .into(),
-            })),
-            _ => Err(exn::Exn::new(DistributedError::data_corruption(
-                "Invalid split policy tag",
-            ))),
-        }
     }
 
     pub fn opt_u32(&mut self) -> exn::Result<Option<u32>, DistributedError> {

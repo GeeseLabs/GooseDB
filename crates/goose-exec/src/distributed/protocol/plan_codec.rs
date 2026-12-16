@@ -12,562 +12,211 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::BTreeMap;
+//! Derived `rkyv` wire codecs and post-decode semantic validators for physical plans,
+//! expressions, schemas, scalars, data types, sink specs, partitioning, and execution profiles.
 
-use goose_ir::AggFunc;
+use std::num::NonZeroUsize;
+
 use goose_ir::AsofJoinType;
-use goose_ir::AsofMatchOp;
-use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::Field;
-use goose_ir::JoinType;
-use goose_ir::ParquetEncoderProfile;
+use goose_ir::PartitionTransform;
 use goose_ir::Partitioning;
-use goose_ir::ScalarFunc;
+use goose_ir::RangeOffset;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_ir::SetOp;
 use goose_ir::SinkFormat;
 use goose_ir::SinkOptions;
 use goose_ir::SinkSpec;
-use goose_ir::SinkWriteMode;
-use goose_ir::SortExpr;
-use goose_ir::TableScanSpec;
-use goose_ir::UnaryOp;
 use goose_ir::WindowExpr;
-use goose_ir::WindowFrame;
 use goose_ir::WindowFrameBound;
 use goose_ir::WindowFrameUnits;
-use goose_ir::WindowFunc;
-use goose_ir::plan::IcebergTemporalType;
 
 use super::buf::BufReader;
 use super::buf::BufWriter;
 use super::wire::KeyRange;
-use crate::ProfileHashAggMode;
-use crate::ProfileOperatorKind;
-use crate::ProfileRuntimeFilterMeta;
 use crate::distributed::DistributedError;
 use crate::metrics::ExecutionProfileNode;
-use crate::metrics::MetricsSnapshot;
 use crate::operators::hash_agg::HashAggMode;
-use crate::planner::PhysicalCteDef;
 use crate::planner::PhysicalPlan;
 
-macro_rules! tagged_codec {
-    ($enc:ident, $dec:ident, $ty:path, $label:expr, { $($tag:expr => $variant:path),+ $(,)? }) => {
-        fn $enc(value: &$ty) -> u8 {
-            match value {
-                $($variant => $tag,)+
-            }
-        }
-        fn $dec(tag: u8) -> exn::Result<$ty, DistributedError> {
-            match tag {
-                $($tag => Ok($variant),)+
-                other => Err(exn::Exn::new(DistributedError::data_corruption(format!(
-                    "Unknown {} tag {other}",
-                    $label
-                )))),
-            }
-        }
-    };
+const MAX_ARCHIVE_DEPTH: usize = 256;
+const MAX_TREE_DEPTH: usize = 96;
+
+pub(super) fn encode_rkyv_bytes<T>(value: &T) -> Vec<u8>
+where
+    T: for<'a> rkyv::Serialize<
+            rkyv::api::high::HighSerializer<
+                rkyv::util::AlignedVec,
+                rkyv::ser::allocator::ArenaHandle<'a>,
+                rkyv::rancor::Error,
+            >,
+        >,
+{
+    rkyv::to_bytes::<rkyv::rancor::Error>(value)
+        .expect("in-memory rkyv serialization cannot fail")
+        .into_vec()
 }
 
-tagged_codec!(encode_binary_op, decode_binary_op, BinaryOp, "BinaryOp", {
-    0 => BinaryOp::Add,
-    1 => BinaryOp::Sub,
-    2 => BinaryOp::Mul,
-    3 => BinaryOp::Div,
-    4 => BinaryOp::Mod,
-    5 => BinaryOp::Eq,
-    6 => BinaryOp::NotEq,
-    7 => BinaryOp::Lt,
-    8 => BinaryOp::LtEq,
-    9 => BinaryOp::Gt,
-    10 => BinaryOp::GtEq,
-    11 => BinaryOp::And,
-    12 => BinaryOp::Or,
-    13 => BinaryOp::BitAnd,
-    14 => BinaryOp::BitOr,
-    15 => BinaryOp::BitXor,
-    16 => BinaryOp::ShiftLeft,
-    17 => BinaryOp::ShiftRight,
-    18 => BinaryOp::IsDistinctFrom,
-    19 => BinaryOp::IsNotDistinctFrom,
-    20 => BinaryOp::IntDiv,
-});
+pub(super) fn decode_rkyv_bytes<T>(bytes: &[u8]) -> exn::Result<T, DistributedError>
+where
+    T: rkyv::Archive,
+    T::Archived: rkyv::Portable
+        + for<'a> rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>>
+        + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
+{
+    let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
+    aligned.extend_from_slice(bytes);
+    let mut validator = rkyv::validation::Validator::new(
+        rkyv::validation::archive::ArchiveValidator::with_max_depth(
+            &aligned,
+            NonZeroUsize::new(MAX_ARCHIVE_DEPTH),
+        ),
+        rkyv::validation::shared::SharedValidator::new(),
+    );
+    let archived = rkyv::api::access_with_context::<T::Archived, _, rkyv::rancor::Error>(
+        &aligned,
+        &mut validator,
+    )
+    .map_err(|e| DistributedError::data_corruption(e.to_string()))?;
+    let mut deserializer = rkyv::de::Pool::new();
+    rkyv::api::deserialize_using::<T, _, rkyv::rancor::Error>(archived, &mut deserializer)
+        .map_err(|e| DistributedError::data_corruption(e.to_string()).into())
+}
 
-tagged_codec!(encode_unary_op, decode_unary_op, UnaryOp, "UnaryOp", {
-    0 => UnaryOp::Not,
-    1 => UnaryOp::Neg,
-    2 => UnaryOp::BitNot,
-});
+fn encode_rkyv_into<T>(w: &mut BufWriter, value: &T)
+where
+    T: for<'a> rkyv::Serialize<
+            rkyv::api::high::HighSerializer<
+                rkyv::util::AlignedVec,
+                rkyv::ser::allocator::ArenaHandle<'a>,
+                rkyv::rancor::Error,
+            >,
+        >,
+{
+    let bytes = encode_rkyv_bytes(value);
+    w.bytes(&bytes);
+}
 
-tagged_codec!(encode_asof_join_type, decode_asof_join_type, AsofJoinType, "AsofJoinType", {
-    0 => AsofJoinType::Inner,
-    1 => AsofJoinType::Left,
-});
+fn decode_rkyv_from<T>(r: &mut BufReader) -> exn::Result<T, DistributedError>
+where
+    T: rkyv::Archive,
+    T::Archived: rkyv::Portable
+        + for<'a> rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>>
+        + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
+{
+    let len = r.u32()? as usize;
+    let slice = r.take(len)?;
+    decode_rkyv_bytes(slice)
+}
 
-tagged_codec!(encode_asof_match_op, decode_asof_match_op, AsofMatchOp, "AsofMatchOp", {
-    0 => AsofMatchOp::GtEq,
-    1 => AsofMatchOp::Gt,
-    2 => AsofMatchOp::LtEq,
-    3 => AsofMatchOp::Lt,
-});
-
-tagged_codec!(encode_agg_func, decode_agg_func, AggFunc, "AggFunc", {
-    0 => AggFunc::Count,
-    1 => AggFunc::Sum,
-    2 => AggFunc::Min,
-    3 => AggFunc::Max,
-    4 => AggFunc::Avg,
-    5 => AggFunc::StddevSamp,
-    6 => AggFunc::AnyValue,
-    7 => AggFunc::BoolAnd,
-    8 => AggFunc::BoolOr,
-    9 => AggFunc::ArgMax,
-    10 => AggFunc::ArgMin,
-    11 => AggFunc::StringAgg,
-    12 => AggFunc::ArrayAgg,
-    13 => AggFunc::ApproxCountDistinct,
-    14 => AggFunc::Median,
-    15 => AggFunc::PercentileCont,
-    22 => AggFunc::Mode,
-    23 => AggFunc::PercentileDisc,
-    24 => AggFunc::StddevSampCentered,
-    16 => AggFunc::StddevPop,
-    17 => AggFunc::VarSamp,
-    18 => AggFunc::VarPop,
-    19 => AggFunc::Corr,
-    20 => AggFunc::CovarPop,
-    21 => AggFunc::CovarSamp,
-
-});
-
-tagged_codec!(encode_scalar_func, decode_scalar_func, ScalarFunc, "ScalarFunc", {
-    0 => ScalarFunc::Upper,
-    1 => ScalarFunc::Lower,
-    2 => ScalarFunc::Length,
-    3 => ScalarFunc::Abs,
-    4 => ScalarFunc::Coalesce,
-    5 => ScalarFunc::ExtractYear,
-    6 => ScalarFunc::Substring,
-    7 => ScalarFunc::Concat,
-    8 => ScalarFunc::ConcatStrict,
-    9 => ScalarFunc::Like,
-    10 => ScalarFunc::Round,
-    11 => ScalarFunc::NullIf,
-    12 => ScalarFunc::DateAdd,
-    13 => ScalarFunc::ExtractMonth,
-    14 => ScalarFunc::ExtractDay,
-    15 => ScalarFunc::ParseJson,
-    16 => ScalarFunc::TryParseJson,
-    17 => ScalarFunc::ToJson,
-    18 => ScalarFunc::VariantGet,
-    19 => ScalarFunc::VariantGetStr,
-    20 => ScalarFunc::VariantGetField,
-    21 => ScalarFunc::VariantGetFieldStr,
-    22 => ScalarFunc::JsonExtract,
-    23 => ScalarFunc::JsonExtractString,
-    24 => ScalarFunc::VariantTypeof,
-    25 => ScalarFunc::ArrayLength,
-    26 => ScalarFunc::ObjectKeys,
-    27 => ScalarFunc::IsNullValue,
-    28 => ScalarFunc::DateTrunc,
-    29 => ScalarFunc::DateDiff,
-    30 => ScalarFunc::DatePart,
-    31 => ScalarFunc::ExtractEpoch,
-    32 => ScalarFunc::Strftime,
-    33 => ScalarFunc::Strptime,
-    34 => ScalarFunc::TryStrptime,
-    35 => ScalarFunc::Trim,
-    36 => ScalarFunc::Ltrim,
-    37 => ScalarFunc::Rtrim,
-    38 => ScalarFunc::Replace,
-    39 => ScalarFunc::SplitPart,
-    40 => ScalarFunc::StartsWith,
-    41 => ScalarFunc::EndsWith,
-    42 => ScalarFunc::Contains,
-    43 => ScalarFunc::Strpos,
-    44 => ScalarFunc::Lpad,
-    45 => ScalarFunc::Rpad,
-    46 => ScalarFunc::Reverse,
-    47 => ScalarFunc::Repeat,
-    48 => ScalarFunc::ConcatWs,
-    49 => ScalarFunc::RegexpMatches,
-    50 => ScalarFunc::RegexpExtract,
-    51 => ScalarFunc::RegexpReplace,
-    52 => ScalarFunc::Floor,
-    53 => ScalarFunc::Ceil,
-    54 => ScalarFunc::Power,
-    55 => ScalarFunc::Sqrt,
-    56 => ScalarFunc::Exp,
-    57 => ScalarFunc::Ln,
-    58 => ScalarFunc::Log10,
-    59 => ScalarFunc::Log2,
-    60 => ScalarFunc::Sign,
-    61 => ScalarFunc::Greatest,
-    62 => ScalarFunc::Least,
-    63 => ScalarFunc::Unnest,
-    64 => ScalarFunc::OctetLength,
-    65 => ScalarFunc::Hex,
-    66 => ScalarFunc::Unhex,
-    67 => ScalarFunc::DateParse,
-    68 => ScalarFunc::FromUnixtime,
-    69 => ScalarFunc::JsonExtractScalar,
-    70 => ScalarFunc::MakeArray,
-    71 => ScalarFunc::SamplePriority,
-    72 => ScalarFunc::ArrayElement,
-    73 => ScalarFunc::ArraySlice,
-    74 => ScalarFunc::StringSplit,
-    75 => ScalarFunc::GenerateSeries,
-    76 => ScalarFunc::TypeOf,
-    77 => ScalarFunc::DateBin,
-    78 => ScalarFunc::TimeBucket,
-    79 => ScalarFunc::Range,
-    80 => ScalarFunc::MakeMap,
-    81 => ScalarFunc::Trunc,
-    82 => ScalarFunc::Left,
-    83 => ScalarFunc::Right,
-});
-
-tagged_codec!(encode_window_func, decode_window_func, WindowFunc, "window function", {
-    0 => WindowFunc::RowNumber,
-    1 => WindowFunc::Rank,
-    2 => WindowFunc::DenseRank,
-    3 => WindowFunc::Sum,
-    4 => WindowFunc::Avg,
-    5 => WindowFunc::Min,
-    6 => WindowFunc::Max,
-    7 => WindowFunc::Count,
-    8 => WindowFunc::Lag,
-    9 => WindowFunc::Lead,
-    10 => WindowFunc::FirstValue,
-    11 => WindowFunc::LastValue,
-});
-
-tagged_codec!(encode_join_type, decode_join_type, JoinType, "JoinType", {
-    0 => JoinType::Inner,
-    1 => JoinType::Left,
-    2 => JoinType::Right,
-    3 => JoinType::Cross,
-    4 => JoinType::LeftSemi,
-    5 => JoinType::LeftAnti,
-    6 => JoinType::Full,
-    7 => JoinType::LeftMark,
-    8 => JoinType::LeftMarkIn,
-    9 => JoinType::Single,
-    10 => JoinType::RightSemi,
-});
-
-tagged_codec!(encode_sink_write_mode, decode_sink_write_mode, SinkWriteMode, "SinkWriteMode", {
-    0 => SinkWriteMode::Overwrite,
-    1 => SinkWriteMode::Append,
-    2 => SinkWriteMode::ErrorIfExists,
-});
-
-tagged_codec!(
-    encode_parquet_profile,
-    decode_parquet_profile,
-    ParquetEncoderProfile,
-    "ParquetEncoderProfile",
-    {
-        0 => ParquetEncoderProfile::FastQuery,
-        1 => ParquetEncoderProfile::Balanced,
-        2 => ParquetEncoderProfile::CompactArchive,
+pub(super) fn validate_datatype(dt: &DataType) -> exn::Result<(), DistributedError> {
+    if let DataType::Decimal(p, s) = dt {
+        goose_ir::decimal::decimal_type(i32::from(*p), i32::from(*s))
+            .map_err(|e| DistributedError::data_corruption(e.to_string()))?;
     }
-);
-
-pub fn encode_datatype(w: &mut BufWriter, dt: &DataType) {
-    let tag = match dt {
-        DataType::Boolean => 0,
-        DataType::Int32 => 1,
-        DataType::Int64 => 2,
-        DataType::Float32 => 3,
-        DataType::Float64 => 4,
-        DataType::Utf8 => 5,
-        DataType::Date32 => 6,
-        DataType::TimestampMicros => 7,
-        DataType::Decimal(p, s) => {
-            w.buf.extend_from_slice(&[9, *p, *s as u8]);
-            return;
-        }
-        DataType::Variant => 10,
-        DataType::Int8 => 11,
-        DataType::Int16 => 12,
-        DataType::UInt8 => 13,
-        DataType::UInt16 => 14,
-        DataType::UInt32 => 15,
-        DataType::UInt64 => 16,
-        DataType::Binary => 17,
-        DataType::Null => 8,
-    };
-    w.u8(tag);
+    Ok(())
 }
 
-pub fn decode_datatype(r: &mut BufReader) -> exn::Result<DataType, DistributedError> {
-    match r.u8()? {
-        0 => Ok(DataType::Boolean),
-        1 => Ok(DataType::Int32),
-        2 => Ok(DataType::Int64),
-        3 => Ok(DataType::Float32),
-        4 => Ok(DataType::Float64),
-        5 => Ok(DataType::Utf8),
-        6 => Ok(DataType::Date32),
-        7 => Ok(DataType::TimestampMicros),
-        9 => goose_ir::decimal::decimal_type(r.u8()?.into(), r.u8()?.into())
-            .map_err(|e| exn::Exn::new(DistributedError::data_corruption(e.to_string()))),
-        10 => Ok(DataType::Variant),
-        11 => Ok(DataType::Int8),
-        12 => Ok(DataType::Int16),
-        13 => Ok(DataType::UInt8),
-        14 => Ok(DataType::UInt16),
-        15 => Ok(DataType::UInt32),
-        16 => Ok(DataType::UInt64),
-        17 => Ok(DataType::Binary),
-        8 => Ok(DataType::Null),
-        t => Err(exn::Exn::new(DistributedError::data_corruption(format!(
-            "Unknown DataType tag {t}"
-        )))),
+pub(super) fn validate_schema(schema: &Schema) -> exn::Result<(), DistributedError> {
+    for field in &schema.fields {
+        validate_datatype(&field.data_type)?;
     }
+    Ok(())
 }
 
-pub fn encode_schema(w: &mut BufWriter, s: &Schema) {
-    w.write_slice(&s.fields, |w, f| {
-        w.str(&f.name);
-        encode_datatype(w, &f.data_type);
-        w.bool(f.nullable);
-        w.write_opt(f.id, |w, id| w.u32(id.0));
-        w.opt_str(f.qualifier.as_deref());
-    });
-}
-
-pub fn decode_schema(r: &mut BufReader) -> exn::Result<Schema, DistributedError> {
-    let fields = r.read_vec(|r| {
-        let name = r.str()?;
-        let dt = decode_datatype(r)?;
-        let nullable = r.bool()?;
-        let mut field = Field::new(name, dt, nullable);
-        if let Some(id) = r.read_opt(BufReader::u32)? {
-            field = field.with_id(goose_ir::ColumnId(id));
-        }
-        if let Some(qualifier) = r.opt_str()? {
-            field = field.with_qualifier(qualifier);
-        }
-        Ok(field)
-    })?;
-    Ok(Schema::new(fields))
-}
-
-pub fn encode_scalar(w: &mut BufWriter, sv: &ScalarValue) {
+pub(super) fn validate_scalar(sv: &ScalarValue) -> exn::Result<(), DistributedError> {
     match sv {
         ScalarValue::Decimal128(v, p, s) => {
-            w.buf.extend_from_slice(&[9, *p, *s as u8]);
-            w.buf.extend_from_slice(&v.to_le_bytes());
+            goose_ir::decimal::checked(*v, *p, *s)
+                .map_err(|e| DistributedError::data_corruption(e.to_string()))?;
         }
-        ScalarValue::Boolean(v) => {
-            w.u8(0);
-            w.bool(*v);
-        }
-        ScalarValue::Int32(v) => {
-            w.u8(1);
-            w.i32(*v);
-        }
-        ScalarValue::Int64(v) => {
-            w.u8(2);
-            w.i64(*v);
-        }
-        ScalarValue::Float32(v) => {
-            w.u8(3);
-            w.f32(*v);
-        }
-        ScalarValue::Float64(v) => {
-            w.u8(4);
-            w.f64(*v);
-        }
-        ScalarValue::Utf8(v) => {
-            w.u8(5);
-            w.str(v);
-        }
-        ScalarValue::Date32(v) => {
-            w.u8(6);
-            w.i32(*v);
-        }
-        ScalarValue::TimestampMicros(v) => {
-            w.u8(7);
-            w.i64(*v);
-        }
-        ScalarValue::Null(dt) => {
-            w.u8(8);
-            encode_datatype(w, dt);
-        }
-        ScalarValue::Int8(v) => {
-            w.u8(11);
-            w.u8(*v as u8);
-        }
-        ScalarValue::Int16(v) => {
-            w.u8(12);
-            w.u16(*v as u16);
-        }
-        ScalarValue::UInt8(v) => {
-            w.u8(13);
-            w.u8(*v);
-        }
-        ScalarValue::UInt16(v) => {
-            w.u8(14);
-            w.u16(*v);
-        }
-        ScalarValue::UInt32(v) => {
-            w.u8(15);
-            w.u32(*v);
-        }
-        ScalarValue::UInt64(v) => {
-            w.u8(16);
-            w.u64(*v);
-        }
-        ScalarValue::Binary(v) => {
-            w.u8(17);
-            w.bytes(v);
-        }
-        ScalarValue::Variant(v) => {
-            w.u8(10);
-            w.bytes(v.as_bytes());
-        }
+        ScalarValue::Null(dt) => validate_datatype(dt)?,
+        // `VariantValue` validates via `VariantValue::from_bytes` during rkyv deserialization.
+        _ => {}
     }
-}
-
-pub fn decode_scalar(r: &mut BufReader) -> exn::Result<ScalarValue, DistributedError> {
-    match r.u8()? {
-        0 => Ok(ScalarValue::Boolean(r.bool()?)),
-        1 => Ok(ScalarValue::Int32(r.i32()?)),
-        2 => Ok(ScalarValue::Int64(r.i64()?)),
-        3 => Ok(ScalarValue::Float32(r.f32()?)),
-        4 => Ok(ScalarValue::Float64(r.f64()?)),
-        5 => Ok(ScalarValue::Utf8(r.str()?)),
-        6 => Ok(ScalarValue::Date32(r.i32()?)),
-        7 => Ok(ScalarValue::TimestampMicros(r.i64()?)),
-        9 => {
-            let p = r.u8()?;
-            let s = r.u8()? as i8;
-            goose_ir::decimal::checked(i128::from_le_bytes(r.take(16)?.try_into().unwrap()), p, s)
-                .map_err(|e| exn::Exn::new(DistributedError::data_corruption(e.to_string())))
-        }
-        11 => Ok(ScalarValue::Int8(r.u8()? as i8)),
-        12 => Ok(ScalarValue::Int16(r.u16()? as i16)),
-        13 => Ok(ScalarValue::UInt8(r.u8()?)),
-        14 => Ok(ScalarValue::UInt16(r.u16()?)),
-        15 => Ok(ScalarValue::UInt32(r.u32()?)),
-        16 => Ok(ScalarValue::UInt64(r.u64()?)),
-        17 => Ok(ScalarValue::Binary(r.bytes()?)),
-        10 => {
-            let len = r.u32()? as usize;
-            let bytes = r.take(len)?;
-            let val = goose_ir::VariantValue::from_bytes(bytes)
-                .map_err(|e| exn::Exn::new(DistributedError::data_corruption(e.to_string())))?;
-            val.as_ref()
-                .validate_deep()
-                .map_err(|e| exn::Exn::new(DistributedError::data_corruption(e.to_string())))?;
-            Ok(ScalarValue::Variant(val))
-        }
-        8 => Ok(ScalarValue::Null(decode_datatype(r)?)),
-        t => Err(exn::Exn::new(DistributedError::data_corruption(format!(
-            "Unknown scalar tag {t}"
-        )))),
-    }
+    Ok(())
 }
 
 #[stacksafe::stacksafe]
-pub fn encode_expr(w: &mut BufWriter, e: &Expr) {
-    match e {
-        Expr::Column {
-            id,
-            qualifier,
-            name,
-            data_type,
-        } => {
-            w.u8(0);
-            w.u32(id.0);
-            w.opt_str(qualifier.as_deref());
-            w.str(name);
-            encode_datatype(w, data_type);
+pub(super) fn validate_expr(expr: &Expr, depth: usize) -> exn::Result<(), DistributedError> {
+    if depth >= MAX_TREE_DEPTH {
+        exn::bail!(DistributedError::data_corruption(
+            "Wire nesting depth exceeds the decode limit"
+        ));
+    }
+    let next = depth + 1;
+    match expr {
+        Expr::OuterColumn { .. }
+        | Expr::Grouping(_)
+        | Expr::WindowFunction(_)
+        | Expr::ScalarSubquery(_)
+        | Expr::InSubquery { .. }
+        | Expr::Exists { .. } => {
+            exn::bail!(DistributedError::data_corruption(
+                "Unresolved subquery in physical expression"
+            ));
         }
-        Expr::Literal(sv) => {
-            w.u8(1);
-            encode_scalar(w, sv);
-        }
+        Expr::Column { data_type, .. } => validate_datatype(data_type),
+        Expr::Literal(sv) => validate_scalar(sv),
         Expr::BinaryExpr {
             left,
-            op,
             right,
             data_type,
+            ..
         } => {
-            w.u8(2);
-            encode_expr(w, left);
-            w.u8(encode_binary_op(op));
-            encode_expr(w, right);
-            encode_datatype(w, data_type);
+            validate_expr(left, next)?;
+            validate_expr(right, next)?;
+            validate_datatype(data_type)
         }
         Expr::UnaryExpr {
-            op,
-            expr,
-            data_type,
-        } => {
-            w.u8(3);
-            w.u8(encode_unary_op(op));
-            encode_expr(w, expr);
-            encode_datatype(w, data_type);
+            expr, data_type, ..
         }
-        Expr::Cast { expr, data_type } => {
-            w.u8(4);
-            encode_expr(w, expr);
-            encode_datatype(w, data_type);
+        | Expr::Cast { expr, data_type }
+        | Expr::TryCast { expr, data_type } => {
+            validate_expr(expr, next)?;
+            validate_datatype(data_type)
         }
-        Expr::TryCast { expr, data_type } => {
-            w.u8(14);
-            encode_expr(w, expr);
-            encode_datatype(w, data_type);
-        }
-        Expr::Try(expr) => {
-            w.u8(15);
-            encode_expr(w, expr);
-        }
-        Expr::Alias { expr, name } => {
-            w.u8(5);
-            encode_expr(w, expr);
-            w.str(name);
-        }
+        Expr::Try(inner)
+        | Expr::Alias { expr: inner, .. }
+        | Expr::IsNull(inner)
+        | Expr::IsNotNull(inner) => validate_expr(inner, next),
         Expr::Aggregate {
-            order_by,
             func,
             args,
+            order_by,
             distinct,
             filter,
             data_type,
         } => {
-            w.u8(6);
-            w.u8(encode_agg_func(func)
-                | if filter.is_some() { 0x80 } else { 0 }
-                | if order_by.is_empty() { 0 } else { 0x40 });
-            w.bool(*distinct);
-            w.write_slice(args, encode_expr);
-            encode_datatype(w, data_type);
+            if !order_by.is_empty() && (*distinct || !func.accepts_order_by()) {
+                exn::bail!(DistributedError::data_corruption(
+                    "Invalid ordered aggregate"
+                ));
+            }
+            if !func.valid_ordered_set(args, order_by) {
+                exn::bail!(DistributedError::data_corruption(
+                    "Invalid ordered-set aggregate"
+                ));
+            }
+            for arg in args {
+                validate_expr(arg, next)?;
+            }
+            for sort in order_by {
+                validate_expr(&sort.expr, next)?;
+            }
             if let Some(predicate) = filter {
-                encode_expr(w, predicate);
+                validate_expr(predicate, next)?;
             }
-            if !order_by.is_empty() {
-                encode_sort_exprs(w, order_by);
-            }
+            validate_datatype(data_type)
         }
         Expr::ScalarFunction {
-            func,
-            args,
-            data_type,
+            args, data_type, ..
         } => {
-            w.u8(7);
-            w.u8(encode_scalar_func(func));
-            w.write_slice(args, encode_expr);
-            encode_datatype(w, data_type);
+            for arg in args {
+                validate_expr(arg, next)?;
+            }
+            validate_datatype(data_type)
         }
         Expr::Case {
             operand,
@@ -575,441 +224,279 @@ pub fn encode_expr(w: &mut BufWriter, e: &Expr) {
             else_expr,
             data_type,
         } => {
-            w.u8(8);
-            w.write_opt(operand.as_deref(), encode_expr);
-            w.write_slice(when_then, |w, (we, te)| {
-                encode_expr(w, we);
-                encode_expr(w, te);
-            });
-            w.write_opt(else_expr.as_deref(), encode_expr);
-            encode_datatype(w, data_type);
-        }
-        Expr::IsNull(e) => {
-            w.u8(9);
-            encode_expr(w, e);
-        }
-        Expr::IsNotNull(e) => {
-            w.u8(10);
-            encode_expr(w, e);
+            if let Some(op) = operand {
+                validate_expr(op, next)?;
+            }
+            for (when, then) in when_then {
+                validate_expr(when, next)?;
+                validate_expr(then, next)?;
+            }
+            if let Some(els) = else_expr {
+                validate_expr(els, next)?;
+            }
+            validate_datatype(data_type)
         }
         Expr::Between {
-            expr,
-            negated,
-            low,
-            high,
+            expr, low, high, ..
         } => {
-            w.u8(11);
-            encode_expr(w, expr);
-            w.bool(*negated);
-            encode_expr(w, low);
-            encode_expr(w, high);
+            validate_expr(expr, next)?;
+            validate_expr(low, next)?;
+            validate_expr(high, next)
         }
-        Expr::InList {
-            expr,
-            list,
-            negated,
-        } => {
-            w.u8(12);
-            encode_expr(w, expr);
-            w.bool(*negated);
-            w.write_slice(list, encode_expr);
-        }
-        // The physical planner rejects subqueries that could not be decorrelated.
-        Expr::OuterColumn { .. }
-        | Expr::Grouping(_)
-        | Expr::WindowFunction(_)
-        | Expr::ScalarSubquery(_)
-        | Expr::InSubquery { .. }
-        | Expr::Exists { .. } => w.u8(255),
-        Expr::Wildcard { qualifier } => {
-            w.u8(13);
-            w.opt_str(qualifier.as_deref());
-        }
-    }
-}
-
-/// Every recursive codec entry grows the stack on demand. The nesting limit bounds how deep a
-/// peer can recurse, but each level of the plan decoder needs a large frame in unoptimized
-/// builds, so a plan at the limit would otherwise overflow an RPC thread's stack.
-#[stacksafe::stacksafe]
-pub fn decode_expr(r: &mut BufReader) -> exn::Result<Expr, DistributedError> {
-    r.descend(decode_expr_body)
-}
-
-fn decode_expr_body(r: &mut BufReader) -> exn::Result<Expr, DistributedError> {
-    match r.u8()? {
-        0 => Ok(Expr::Column {
-            id: goose_ir::ColumnId(r.u32()?),
-            qualifier: r.opt_str()?,
-            name: r.str()?,
-            data_type: decode_datatype(r)?,
-        }),
-        1 => Ok(Expr::Literal(decode_scalar(r)?)),
-        2 => {
-            let left = decode_expr(r)?;
-            let op = decode_binary_op(r.u8()?)?;
-            let right = decode_expr(r)?;
-            let data_type = decode_datatype(r)?;
-            Ok(Expr::BinaryExpr {
-                left: Box::new(left),
-                op,
-                right: Box::new(right),
-                data_type,
-            })
-        }
-        3 => Ok(Expr::UnaryExpr {
-            op: decode_unary_op(r.u8()?)?,
-            expr: Box::new(decode_expr(r)?),
-            data_type: decode_datatype(r)?,
-        }),
-        4 => Ok(Expr::Cast {
-            expr: Box::new(decode_expr(r)?),
-            data_type: decode_datatype(r)?,
-        }),
-        5 => Ok(Expr::Alias {
-            expr: Box::new(decode_expr(r)?),
-            name: r.str()?,
-        }),
-        6 => {
-            let raw = r.u8()?;
-            let func = decode_agg_func(raw & 0x3f)?;
-            let distinct = r.bool()?;
-            let args = r.read_vec(decode_expr)?;
-            let data_type = decode_datatype(r)?;
-            let filter = if raw & 0x80 != 0 {
-                Some(Box::new(decode_expr(r)?))
-            } else {
-                None
-            };
-            if raw & 0x40 != 0 && (distinct || !func.accepts_order_by()) {
-                exn::bail!(DistributedError::data_corruption(
-                    "Invalid ordered aggregate"
-                ));
+        Expr::InList { expr, list, .. } => {
+            validate_expr(expr, next)?;
+            for item in list {
+                validate_expr(item, next)?;
             }
-            let order_by = if raw & 0x40 != 0 {
-                decode_sort_exprs(r)?
-            } else {
-                Vec::new()
-            };
-            if !func.valid_ordered_set(&args, &order_by) {
-                exn::bail!(DistributedError::data_corruption(
-                    "Invalid ordered-set aggregate"
-                ));
-            }
-            Ok(Expr::Aggregate {
-                order_by,
-                func,
-                args,
-                distinct,
-                filter,
-                data_type,
-            })
+            Ok(())
         }
-        7 => Ok(Expr::ScalarFunction {
-            func: decode_scalar_func(r.u8()?)?,
-            args: r.read_vec(decode_expr)?,
-            data_type: decode_datatype(r)?,
-        }),
-        8 => Ok(Expr::Case {
-            operand: r.read_opt(|r| Ok(Box::new(decode_expr(r)?)))?,
-            when_then: r.read_vec(|r| Ok((decode_expr(r)?, decode_expr(r)?)))?,
-            else_expr: r.read_opt(|r| Ok(Box::new(decode_expr(r)?)))?,
-            data_type: decode_datatype(r)?,
-        }),
-        9 => Ok(Expr::IsNull(Box::new(decode_expr(r)?))),
-        10 => Ok(Expr::IsNotNull(Box::new(decode_expr(r)?))),
-        11 => Ok(Expr::Between {
-            expr: Box::new(decode_expr(r)?),
-            negated: r.bool()?,
-            low: Box::new(decode_expr(r)?),
-            high: Box::new(decode_expr(r)?),
-        }),
-        12 => Ok(Expr::InList {
-            expr: Box::new(decode_expr(r)?),
-            negated: r.bool()?,
-            list: r.read_vec(decode_expr)?,
-        }),
-        13 => Ok(Expr::Wildcard {
-            qualifier: r.opt_str()?,
-        }),
-        14 => Ok(Expr::TryCast {
-            expr: Box::new(decode_expr(r)?),
-            data_type: decode_datatype(r)?,
-        }),
-        15 => Ok(Expr::Try(Box::new(decode_expr(r)?))),
-        255 => Err(exn::Exn::new(DistributedError::data_corruption(
-            "Unresolved subquery in physical expression",
-        ))),
-        t => Err(exn::Exn::new(DistributedError::data_corruption(format!(
-            "Unknown Expr tag {t}"
-        )))),
+        Expr::Wildcard { .. } => Ok(()),
     }
 }
 
-pub fn encode_partitioning(w: &mut BufWriter, p: &Partitioning) {
-    match p {
-        Partitioning::Single => w.u8(0),
-        Partitioning::RoundRobin(n) => {
-            w.u8(1);
-            w.u32(*n as u32);
+pub(super) fn validate_partitioning(p: &Partitioning) -> exn::Result<(), DistributedError> {
+    if let Partitioning::Hash(exprs, _) = p {
+        for expr in exprs {
+            validate_expr(expr, 0)?;
         }
-        Partitioning::Hash(exprs, n) => {
-            w.u8(2);
-            w.write_slice(exprs, encode_expr);
-            w.u32(*n as u32);
-        }
-        Partitioning::Broadcast => w.u8(3),
     }
+    Ok(())
 }
 
-pub fn decode_partitioning(r: &mut BufReader) -> exn::Result<Partitioning, DistributedError> {
-    match r.u8()? {
-        0 => Ok(Partitioning::Single),
-        1 => Ok(Partitioning::RoundRobin(r.u32()? as usize)),
-        2 => {
-            let exprs = r.read_vec(decode_expr)?;
-            let n = r.u32()? as usize;
-            Ok(Partitioning::Hash(exprs, n))
-        }
-        3 => Ok(Partitioning::Broadcast),
-        t => Err(exn::Exn::new(DistributedError::data_corruption(format!(
-            "Unknown Partitioning tag {t}"
-        )))),
+fn validate_window(w: &WindowExpr, depth: usize) -> exn::Result<(), DistributedError> {
+    for arg in &w.args {
+        validate_expr(arg, depth)?;
     }
-}
-
-fn encode_sort_exprs(w: &mut BufWriter, exprs: &[SortExpr]) {
-    w.write_slice(exprs, |w, s| {
-        encode_expr(w, &s.expr);
-        w.bool(s.asc);
-        w.bool(s.nulls_first);
-    });
-}
-
-fn decode_sort_exprs(r: &mut BufReader) -> exn::Result<Vec<SortExpr>, DistributedError> {
-    r.read_vec(|r| Ok(SortExpr::new(decode_expr(r)?, r.bool()?, r.bool()?)))
-}
-
-#[test]
-fn numeric_range_window_roundtrip() {
-    let expr = WindowExpr {
-        func: WindowFunc::Count,
-        args: vec![],
-        partition_by: vec![],
-        order_by: vec![SortExpr::new(goose_ir::col("k"), false, true)],
-        frame: Some(WindowFrame {
-            units: WindowFrameUnits::Range,
-            start: WindowFrameBound::RangePreceding(goose_ir::RangeOffset::Exact(125, 2)),
-            end: WindowFrameBound::RangeFollowing(
-                goose_ir::RangeOffset::new(&ScalarValue::Float64(0.5)).unwrap(),
-            ),
-        }),
-        filter: None,
-        output_name: "n".into(),
-        data_type: DataType::Int64,
-    };
-    let mut writer = BufWriter::new();
-    encode_window(&mut writer, &expr);
-    assert_eq!(
-        decode_window(&mut BufReader::new(&writer.buf)).unwrap(),
-        expr
-    );
-}
-
-fn encode_window(w: &mut BufWriter, e: &WindowExpr) {
-    let tag = encode_window_func(&e.func);
-    w.u8(tag | if e.filter.is_some() { 0x80 } else { 0 });
-    w.str(&e.output_name);
-    for exprs in [&e.args, &e.partition_by] {
-        w.write_slice(exprs, encode_expr);
+    for expr in &w.partition_by {
+        validate_expr(expr, depth)?;
     }
-    encode_sort_exprs(w, &e.order_by);
-    w.write_opt(e.frame, |w, f| {
-        w.bool(f.units == WindowFrameUnits::Rows);
-        for b in [f.start, f.end] {
-            match b {
-                WindowFrameBound::UnboundedPreceding => w.u8(0),
-                WindowFrameBound::Preceding(n) => {
-                    w.u8(1);
-                    w.u64(n);
+    for sort in &w.order_by {
+        validate_expr(&sort.expr, depth)?;
+    }
+    if let Some(frame) = &w.frame {
+        for bound in [frame.start, frame.end] {
+            if let WindowFrameBound::RangePreceding(n) | WindowFrameBound::RangeFollowing(n) = bound
+            {
+                if frame.units != WindowFrameUnits::Range {
+                    exn::bail!(DistributedError::data_corruption(
+                        "ROWS frame cannot carry a RANGE offset"
+                    ));
                 }
-                WindowFrameBound::CurrentRow => w.u8(2),
-                WindowFrameBound::Following(n) => {
-                    w.u8(3);
-                    w.u64(n);
-                }
-                WindowFrameBound::UnboundedFollowing => w.u8(4),
-                WindowFrameBound::RangePreceding(n) | WindowFrameBound::RangeFollowing(n) => {
-                    w.u8(if b.is_preceding() { 5 } else { 6 });
-                    encode_scalar(w, &n.scalar());
-                }
+                RangeOffset::new(&n.scalar())
+                    .map_err(|e| DistributedError::data_corruption(e.to_string()))?;
             }
         }
-    });
-    encode_datatype(w, &e.data_type);
-    if let Some(predicate) = &e.filter {
-        encode_expr(w, predicate);
     }
+    validate_datatype(&w.data_type)?;
+    if let Some(predicate) = &w.filter {
+        validate_expr(predicate, depth)?;
+    }
+    Ok(())
 }
 
-fn decode_window(r: &mut BufReader) -> exn::Result<WindowExpr, DistributedError> {
-    let raw = r.u8()?;
-    let func = decode_window_func(raw & 0x7f)?;
-    let output_name = r.str()?;
-    let args = r.read_vec(decode_expr)?;
-    let partition_by = r.read_vec(decode_expr)?;
-    let order_by = decode_sort_exprs(r)?;
-    let frame = r.read_opt(|r| {
-        let units = if r.bool()? {
-            WindowFrameUnits::Rows
-        } else {
-            WindowFrameUnits::Range
-        };
-        let mut bound = || {
-            Ok::<_, exn::Exn<DistributedError>>(match r.u8()? {
-                0 => WindowFrameBound::UnboundedPreceding,
-                1 => WindowFrameBound::Preceding(r.u64()?),
-                2 => WindowFrameBound::CurrentRow,
-                3 => WindowFrameBound::Following(r.u64()?),
-                4 => WindowFrameBound::UnboundedFollowing,
-                tag @ (5 | 6) if units == WindowFrameUnits::Range => {
-                    let n = goose_ir::RangeOffset::new(&decode_scalar(r)?)
-                        .map_err(|e| DistributedError::data_corruption(e.to_string()))?;
-                    if tag == 5 {
-                        WindowFrameBound::RangePreceding(n)
-                    } else {
-                        WindowFrameBound::RangeFollowing(n)
-                    }
-                }
-                t => {
-                    return Err(exn::Exn::new(DistributedError::data_corruption(format!(
-                        "Unknown window bound tag {t}"
-                    ))));
-                }
-            })
-        };
-        Ok(WindowFrame {
-            units,
-            start: bound()?,
-            end: bound()?,
-        })
-    })?;
-    let data_type = decode_datatype(r)?;
-    let filter = if raw & 0x80 != 0 {
-        Some(Box::new(decode_expr(r)?))
-    } else {
-        None
-    };
-    Ok(WindowExpr {
-        func,
-        output_name,
-        args,
-        partition_by,
-        order_by,
-        frame,
-        filter,
-        data_type,
-    })
-}
-
-/// Scan memberships are bounded like the exchange summaries they come from:
-/// one per column, at most `MAX_FILTER_KEYS`, sharing `MAX_WORDS` words.
-fn decode_scan_key_sets(
-    r: &mut BufReader<'_>,
+fn validate_scan_key_sets(
+    sets: &[goose_ir::ScanKeySet],
     schema: &Schema,
-) -> exn::Result<Vec<goose_ir::ScanKeySet>, DistributedError> {
+) -> exn::Result<(), DistributedError> {
     let invalid = || DistributedError::data_corruption("Invalid integer scan membership");
-    let n = r.collection_len()?;
-    if n > KeyRange::MAX_FILTER_KEYS {
+    if sets.len() > KeyRange::MAX_FILTER_KEYS {
         return Err(invalid().into());
     }
-    let mut sets: Vec<goose_ir::ScanKeySet> = Vec::with_capacity(n);
     let mut total_words = 0usize;
-    for _ in 0..n {
-        let slot = r.u32()? as usize;
-        let base = r.i64()?;
-        let max = r.i64()?;
-        let is_bloom = r.bool()?;
-        let words = super::wire::read_key_words(r)?;
-        let span = KeyRange::word_count(base, max);
-        let len = words.len() as u64;
-        total_words = total_words.saturating_add(words.len());
-        let shape = if is_bloom {
+    for (idx, set) in sets.iter().enumerate() {
+        let span = KeyRange::word_count(set.base, set.max);
+        let len = set.words.len() as u64;
+        total_words = total_words.saturating_add(set.words.len());
+        let shape = if set.is_bloom {
             len.is_power_of_two()
         } else {
-            len == span || len < span && len.is_power_of_two()
+            len == span || (len < span && len.is_power_of_two())
         };
-        if base > max
-            || base & 63 != 0
+        if set.base > set.max
+            || set.base & 63 != 0
             || !shape
             || total_words > KeyRange::MAX_WORDS
-            || sets.iter().any(|set| set.slot == slot)
-            || !schema.fields.get(slot).is_some_and(|f| match f.data_type {
-                DataType::Int32 => i32::try_from(base).is_ok() && i32::try_from(max).is_ok(),
-                DataType::Int64 => true,
-                _ => false,
-            })
+            || sets[..idx].iter().any(|prev| prev.slot == set.slot)
+            || !schema
+                .fields
+                .get(set.slot)
+                .is_some_and(|f| match f.data_type {
+                    DataType::Int32 => {
+                        i32::try_from(set.base).is_ok() && i32::try_from(set.max).is_ok()
+                    }
+                    DataType::Int64 => true,
+                    _ => false,
+                })
         {
             return Err(invalid().into());
         }
-        sets.push(goose_ir::ScanKeySet {
-            slot,
-            base,
-            max,
-            is_bloom,
-            words: std::sync::Arc::new(words),
-        });
     }
-    Ok(sets)
+    Ok(())
+}
+
+pub(super) fn validate_sink_spec(spec: &SinkSpec) -> exn::Result<(), DistributedError> {
+    if let SinkFormat::Custom(name) = &spec.format {
+        let len = name.len();
+        if !(1..=64).contains(&len)
+            || SinkFormat::from_str_or_custom(name)
+                .ok()
+                .filter(|f| f.custom_driver() == Some(name.as_ref()))
+                .is_none()
+        {
+            exn::bail!(DistributedError::data_corruption(
+                "Invalid custom sink format name"
+            ));
+        }
+    }
+    let opts = &spec.options;
+    let has_iceberg_extra = !opts.iceberg_partitions.is_empty()
+        || opts.iceberg_base_spec_id.is_some()
+        || opts.iceberg_base_table_uuid.is_some()
+        || !opts.iceberg_temporal_columns.is_empty();
+    if has_iceberg_extra && spec.format != SinkFormat::Iceberg {
+        exn::bail!(DistributedError::data_corruption(
+            "Iceberg options require an Iceberg sink"
+        ));
+    }
+    for part in &opts.iceberg_partitions {
+        if let PartitionTransform::Bucket(w) | PartitionTransform::Truncate(w) = part.transform
+            && (w == 0 || w > i32::MAX as u32)
+        {
+            exn::bail!(DistributedError::data_corruption(
+                "Invalid Iceberg partition transform"
+            ));
+        }
+    }
+    if opts.iceberg_base_spec_id.is_some() != opts.iceberg_base_table_uuid.is_some() {
+        exn::bail!(DistributedError::data_corruption(
+            "Incomplete Iceberg write binding"
+        ));
+    }
+    if opts.iceberg_catalog.is_some() && spec.format != SinkFormat::Iceberg {
+        exn::bail!(DistributedError::data_corruption(
+            "Catalog publication requires an Iceberg sink"
+        ));
+    }
+    if opts.goose_table.is_some() && spec.format != SinkFormat::Goose {
+        exn::bail!(DistributedError::data_corruption(
+            "Goose table option requires a Goose sink"
+        ));
+    }
+    if !opts.column_options.is_empty() {
+        if opts.column_options.len() > 4096 {
+            exn::bail!(DistributedError::data_corruption(
+                "Invalid sink column option count"
+            ));
+        }
+        let mut budget = 1024 * 1024usize;
+        for (name, col_opts) in &opts.column_options {
+            if !(1..=1024).contains(&name.len()) || name.len() > budget {
+                exn::bail!(DistributedError::data_corruption(
+                    "Invalid sink column option byte length"
+                ));
+            }
+            budget -= name.len();
+            if col_opts.encoding.is_none() && col_opts.compression.is_none() {
+                exn::bail!(DistributedError::data_corruption(
+                    "Empty sink column options"
+                ));
+            }
+            for val in [&col_opts.encoding, &col_opts.compression]
+                .into_iter()
+                .flatten()
+            {
+                if !(1..=128).contains(&val.len()) || val.len() > budget {
+                    exn::bail!(DistributedError::data_corruption(
+                        "Invalid sink column option byte length"
+                    ));
+                }
+                budget -= val.len();
+            }
+        }
+    }
+    if !opts.format_options.is_empty() {
+        if opts.format_options.len() > SinkOptions::MAX_FORMAT_OPTIONS {
+            exn::bail!(DistributedError::data_corruption(
+                "Invalid sink format option count"
+            ));
+        }
+        let mut remaining_bytes = SinkOptions::MAX_FORMAT_OPTION_TOTAL_BYTES;
+        for (key, value) in &opts.format_options {
+            if !(1..=SinkOptions::MAX_FORMAT_OPTION_KEY_BYTES).contains(&key.len())
+                || key.len() > remaining_bytes
+            {
+                exn::bail!(DistributedError::data_corruption(
+                    "Invalid sink format option byte length"
+                ));
+            }
+            remaining_bytes -= key.len();
+            if value.len() > SinkOptions::MAX_FORMAT_OPTION_VALUE_BYTES
+                || value.len() > remaining_bytes
+            {
+                exn::bail!(DistributedError::data_corruption(
+                    "Invalid sink format option byte length"
+                ));
+            }
+            remaining_bytes -= value.len();
+        }
+    }
+    opts.validate_format_options(&spec.format)
+        .map_err(|e| DistributedError::data_corruption(e.to_string()).into())
 }
 
 #[stacksafe::stacksafe]
-pub fn encode_physical_plan(w: &mut BufWriter, plan: &PhysicalPlan) {
+pub(super) fn validate_physical_plan(
+    plan: &PhysicalPlan,
+    depth: usize,
+) -> exn::Result<(), DistributedError> {
+    if depth >= MAX_TREE_DEPTH {
+        exn::bail!(DistributedError::data_corruption(
+            "Wire nesting depth exceeds the decode limit"
+        ));
+    }
+    let next = depth + 1;
     match plan {
         PhysicalPlan::Scan { spec } => {
-            w.u8(0);
-            w.str(&spec.table_name);
-            encode_schema(w, &spec.schema);
-            w.write_opt(spec.projection.as_deref(), |w, idxs| {
-                w.write_slice(idxs, |w, &i| w.u32(i as u32));
-            });
-            w.write_slice(&spec.filters, encode_expr);
-            w.opt_u64(spec.limit.map(|l| l as u64));
-            w.write_slice(&spec.key_sets, |w, set| {
-                w.u32(set.slot as u32);
-                w.i64(set.base);
-                w.i64(set.max);
-                w.bool(set.is_bloom);
-                w.write_slice(&set.words, |w, word| w.u64(*word));
-            });
+            validate_schema(&spec.schema)?;
+            if let Some(projection) = &spec.projection {
+                for &idx in projection {
+                    if idx >= spec.schema.len() {
+                        exn::bail!(DistributedError::data_corruption(format!(
+                            "Invalid TableScan projection index {idx} for schema of width {}",
+                            spec.schema.len()
+                        )));
+                    }
+                }
+            }
+            for filter in &spec.filters {
+                validate_expr(filter, next)?;
+            }
+            validate_scan_key_sets(&spec.key_sets, &spec.schema)
         }
         PhysicalPlan::Values { schema, rows } => {
-            w.u8(1);
-            encode_schema(w, schema);
-            w.write_slice(rows, |w, r| w.write_slice(r, encode_scalar));
+            validate_schema(schema)?;
+            for row in rows {
+                for sv in row {
+                    validate_scalar(sv)?;
+                }
+            }
+            Ok(())
         }
-        PhysicalPlan::EmptyRelation {
-            produce_one_row,
-            schema,
-        } => {
-            w.u8(2);
-            w.bool(*produce_one_row);
-            encode_schema(w, schema);
-        }
+        PhysicalPlan::EmptyRelation { schema, .. } => validate_schema(schema),
         PhysicalPlan::Filter { input, predicate } => {
-            w.u8(3);
-            encode_physical_plan(w, input);
-            encode_expr(w, predicate);
+            validate_physical_plan(input, next)?;
+            validate_expr(predicate, next)
         }
         PhysicalPlan::Project {
             input,
             exprs,
             schema,
         } => {
-            w.u8(4);
-            encode_physical_plan(w, input);
-            w.write_slice(exprs, encode_expr);
-            encode_schema(w, schema);
+            validate_physical_plan(input, next)?;
+            for expr in exprs {
+                validate_expr(expr, next)?;
+            }
+            validate_schema(schema)
         }
         PhysicalPlan::Unnest {
             outer_on,
@@ -1017,21 +504,33 @@ pub fn encode_physical_plan(w: &mut BufWriter, plan: &PhysicalPlan) {
             exprs,
             fields,
         } => {
-            w.u8(23);
-            encode_physical_plan(w, input);
-            encode_schema(w, &Schema::new(fields.clone()));
-            w.write_slice(exprs, encode_expr);
-            w.write_opt(outer_on.as_ref(), encode_expr);
+            validate_physical_plan(input, next)?;
+            for field in fields {
+                validate_datatype(&field.data_type)?;
+            }
+            for expr in exprs {
+                validate_expr(expr, next)?;
+            }
+            if let Some(on) = outer_on {
+                validate_expr(on, next)?;
+            }
+            goose_ir::plan::validate_unnest(&input.schema(), exprs, fields, outer_on.as_ref())
+                .map_err(|e| DistributedError::data_corruption(e.to_string()).into())
         }
         PhysicalPlan::Expand {
             input,
             projections,
             schema,
         } => {
-            w.u8(18);
-            encode_physical_plan(w, input);
-            encode_schema(w, schema);
-            w.write_slice(projections, |w, set| w.write_slice(set, encode_expr));
+            validate_physical_plan(input, next)?;
+            validate_schema(schema)?;
+            for set in projections {
+                for expr in set {
+                    validate_expr(expr, next)?;
+                }
+            }
+            goose_ir::plan::validate_expand_schema(&input.schema(), projections, schema)
+                .map_err(|e| DistributedError::data_corruption(e.to_string()).into())
         }
         PhysicalPlan::HashAgg {
             default_key_positions,
@@ -1042,701 +541,60 @@ pub fn encode_physical_plan(w: &mut BufWriter, plan: &PhysicalPlan) {
             mode,
             schema,
         } => {
-            w.u8(5);
-            w.write_slice(default_key_positions, |w, &i| w.u32(i as u32));
-            w.write_slice(default_groups, |w, key| w.write_slice(key, encode_scalar));
-            encode_physical_plan(w, input);
-            w.write_slice(group_exprs, encode_expr);
-            w.write_slice(aggr_exprs, encode_expr);
-            w.u8(match mode {
-                HashAggMode::Single => 0,
-                HashAggMode::Partial => 1,
-                HashAggMode::Final => 2,
-                HashAggMode::Rollup => 3,
-                HashAggMode::RollupPartial(_) => 4,
-                HashAggMode::RollupPrunedPartial(_) => 5,
-            });
+            validate_physical_plan(input, next)?;
+            for group in default_groups {
+                for sv in group {
+                    validate_scalar(sv)?;
+                }
+            }
+            for expr in group_exprs {
+                validate_expr(expr, next)?;
+            }
+            for expr in aggr_exprs {
+                validate_expr(expr, next)?;
+            }
             match mode {
                 HashAggMode::RollupPartial(types) => {
-                    w.write_slice(types, encode_datatype);
+                    if types.len() != aggr_exprs.len() {
+                        exn::bail!(DistributedError::data_corruption(
+                            "Rollup result type count mismatch"
+                        ));
+                    }
+                    for dt in types {
+                        validate_datatype(dt)?;
+                    }
                 }
                 HashAggMode::RollupPrunedPartial(spec) => {
-                    encode_schema(w, &spec.final_schema);
-                    w.u64(spec.complete_levels as u64);
-                    w.u64(spec.partition_limit as u64);
-                    w.write_slice(&spec.window_exprs, encode_window);
+                    validate_schema(&spec.final_schema)?;
+                    if spec.final_schema.len() != group_exprs.len() + aggr_exprs.len() {
+                        exn::bail!(DistributedError::data_corruption(
+                            "Pruned rollup final schema column count mismatch"
+                        ));
+                    }
+                    for w in &spec.window_exprs {
+                        validate_window(w, next)?;
+                    }
+                    if spec.complete_levels == 0
+                        || spec.partition_limit == 0
+                        || spec.window_exprs.is_empty()
+                        || !spec.window_exprs.iter().all(|w| {
+                            w.func.is_rank() && !w.order_by.is_empty() && w.filter.is_none()
+                        })
+                        || WindowExpr::prefix_function(&spec.window_exprs).is_none()
+                    {
+                        exn::bail!(DistributedError::data_corruption(
+                            "Invalid pruned partial rollup window specification"
+                        ));
+                    }
                 }
                 _ => {}
             }
-            encode_schema(w, schema);
-        }
-        PhysicalPlan::HashJoin {
-            left,
-            right,
-            join_type,
-            on,
-            null_equals_null,
-            filter,
-            schema,
-            output_projection,
-            ..
-        } => {
-            w.u8(6);
-            encode_physical_plan(w, left);
-            encode_physical_plan(w, right);
-            w.u8(encode_join_type(join_type));
-            w.write_slice(on, |w, (l, r)| {
-                encode_expr(w, l);
-                encode_expr(w, r);
-            });
-            w.write_opt(filter.as_ref(), encode_expr);
-            encode_schema(w, schema);
-            w.write_opt(output_projection.as_ref(), |w, (l_idxs, r_idxs)| {
-                w.write_slice(l_idxs, |w, &idx| w.u32(idx as u32));
-                w.write_slice(r_idxs, |w, &idx| w.u32(idx as u32));
-            });
-            w.write_slice(null_equals_null, |w, &flag| w.bool(flag));
-        }
-        PhysicalPlan::AsofJoin {
-            left,
-            right,
-            join_type,
-            on,
-            left_time,
-            right_time,
-            match_op,
-            schema,
-            output_projection,
-        } => {
-            w.u8(24);
-            encode_physical_plan(w, left);
-            encode_physical_plan(w, right);
-            w.u8(encode_asof_join_type(join_type));
-            w.u8(encode_asof_match_op(match_op));
-            w.write_slice(on, |w, (l, r)| {
-                encode_expr(w, l);
-                encode_expr(w, r);
-            });
-            encode_expr(w, left_time);
-            encode_expr(w, right_time);
-            encode_schema(w, schema);
-            w.write_opt(output_projection.as_ref(), |w, (l_idxs, r_idxs)| {
-                w.write_slice(l_idxs, |w, &idx| w.u32(idx as u32));
-                w.write_slice(r_idxs, |w, &idx| w.u32(idx as u32));
-            });
-        }
-        PhysicalPlan::Sort { input, exprs } => {
-            w.u8(7);
-            encode_physical_plan(w, input);
-            encode_sort_exprs(w, exprs);
-        }
-        PhysicalPlan::TopN {
-            input,
-            exprs,
-            fetch,
-        } => {
-            w.u8(8);
-            encode_physical_plan(w, input);
-            encode_sort_exprs(w, exprs);
-            w.u64(*fetch as u64);
-        }
-        PhysicalPlan::Limit { input, skip, fetch } => {
-            w.u8(9);
-            encode_physical_plan(w, input);
-            w.u64(*skip as u64);
-            w.opt_u64(fetch.map(|f| f as u64));
-        }
-        PhysicalPlan::Distinct { input, partial } => {
-            w.u8(10);
-            w.bool(*partial);
-            encode_physical_plan(w, input);
-        }
-        PhysicalPlan::Window {
-            input,
-            window_exprs,
-            partition_limit,
-            partial,
-            schema,
-        } => {
-            w.u8(16);
-            encode_physical_plan(w, input);
-            w.opt_u64(partition_limit.map(|k| k as u64));
-            w.bool(*partial);
-            w.write_slice(window_exprs, encode_window);
-            encode_schema(w, schema);
-        }
-        PhysicalPlan::OrderedProducer { input } => {
-            w.u8(27);
-            encode_physical_plan(w, input);
-        }
-        PhysicalPlan::WithCtes { ctes, body } => {
-            w.u8(17);
-            w.write_slice(ctes, |w, cte| {
-                w.u64(cte.id);
-                encode_physical_plan(w, &cte.plan);
-            });
-            encode_physical_plan(w, body);
-        }
-        PhysicalPlan::CteRef {
-            id,
-            schema,
-            partitioning,
-        } => {
-            w.u8(22);
-            w.u64(*id);
-            encode_schema(w, schema);
-            w.write_opt(partitioning.as_ref(), encode_partitioning);
-        }
-        PhysicalPlan::SetOperation {
-            inputs,
-            op,
-            all,
-            schema,
-        } => {
-            w.u8(15);
-            w.u8(match op {
-                SetOp::Intersect => 0,
-                SetOp::Except => 1,
-            });
-            w.bool(*all);
-            w.write_slice(inputs, encode_physical_plan);
-            encode_schema(w, schema);
-        }
-        PhysicalPlan::Union { inputs, schema } => {
-            w.u8(11);
-            w.write_slice(inputs, encode_physical_plan);
-            encode_schema(w, schema);
-        }
-        PhysicalPlan::Exchange {
-            input,
-            partitioning,
-        } => {
-            w.u8(12);
-            encode_physical_plan(w, input);
-            encode_partitioning(w, partitioning);
-        }
-        PhysicalPlan::ExchangeSource {
-            has_filter_or_reduction,
-            estimated_base_rows,
-            exchange_id,
-            schema,
-        } => {
-            w.u8(20);
-            w.bool(*has_filter_or_reduction);
-            w.opt_u64(*estimated_base_rows);
-            w.u64(*exchange_id);
-            encode_schema(w, schema);
-        }
-        PhysicalPlan::Sink { input, spec } => {
-            w.u8(14);
-            encode_physical_plan(w, input);
-            encode_sink_spec(w, spec);
-        }
-    }
-}
-
-const SINK_FORMAT_CUSTOM_TAG: u8 = 7;
-const SINK_ICEBERG_EXTRA_OPTION: u8 = 0x08;
-const SINK_ICEBERG_EXTRA_LAYOUT: u8 = 0x01;
-const SINK_ICEBERG_EXTRA_METADATA: u8 = 0x02;
-const SINK_EXPLICIT_LOCATION: u8 = 0x10;
-const SINK_CATALOG_OPTION: u8 = 0x20;
-const SINK_FORMAT_OPTIONS_OPTION: u8 = 0x40;
-const SINK_COLUMN_OPTIONS_OPTION: u8 = 0x80;
-
-tagged_codec!(
-    encode_iceberg_temporal,
-    decode_iceberg_temporal,
-    IcebergTemporalType,
-    "Iceberg temporal type",
-    {
-        0 => IcebergTemporalType::Time,
-        1 => IcebergTemporalType::Timestamp,
-        2 => IcebergTemporalType::Timestamptz,
-    }
-);
-
-pub fn encode_sink_spec(w: &mut BufWriter, spec: &SinkSpec) {
-    w.str(&spec.target_path);
-    w.opt_str(spec.table_name.as_deref());
-    let mut tag = match spec.format {
-        SinkFormat::Parquet => 0,
-        SinkFormat::Iceberg => 1,
-        SinkFormat::Jsonl => 3,
-        SinkFormat::Csv => 4,
-        SinkFormat::Goose => 5,
-        SinkFormat::Memory => 6,
-        SinkFormat::Custom(_) => SINK_FORMAT_CUSTOM_TAG,
-    };
-    let mut iceberg_extra = 0u8;
-    if !spec.options.iceberg_partitions.is_empty() {
-        iceberg_extra |= SINK_ICEBERG_EXTRA_LAYOUT;
-    }
-    if spec.options.iceberg_base_spec_id.is_some()
-        || spec.options.iceberg_base_table_uuid.is_some()
-        || !spec.options.iceberg_temporal_columns.is_empty()
-    {
-        iceberg_extra |= SINK_ICEBERG_EXTRA_METADATA;
-    }
-    if iceberg_extra != 0 {
-        tag |= SINK_ICEBERG_EXTRA_OPTION;
-    }
-    if spec.options.explicit_location {
-        tag |= SINK_EXPLICIT_LOCATION;
-    }
-    if spec.options.iceberg_catalog.is_some() {
-        tag |= SINK_CATALOG_OPTION;
-    }
-    if !spec.options.column_options.is_empty() {
-        tag |= SINK_COLUMN_OPTIONS_OPTION;
-    }
-    if !spec.options.format_options.is_empty() {
-        tag |= SINK_FORMAT_OPTIONS_OPTION;
-    }
-    w.u8(tag);
-    if let Some(driver) = spec.format.custom_driver() {
-        w.str(driver);
-    }
-    w.u8(encode_sink_write_mode(&spec.write_mode));
-    w.write_slice(&spec.partition_by, |w, col| w.str(col));
-    w.u8(encode_parquet_profile(&spec.options.profile));
-    w.opt_u64(spec.options.target_row_group_bytes);
-    w.opt_u64(spec.options.target_column_chunk_bytes);
-    w.opt_u64(spec.options.max_file_size_bytes);
-    w.opt_u64(spec.options.row_group_rows.map(|v| v as u64));
-    w.opt_str(spec.options.compression.as_deref());
-    w.write_opt(spec.options.format_version, BufWriter::u8);
-    if iceberg_extra != 0 {
-        w.u8(iceberg_extra);
-    }
-    if iceberg_extra & SINK_ICEBERG_EXTRA_LAYOUT != 0 {
-        w.write_slice(&spec.options.iceberg_partitions, |w, field| {
-            w.str(&field.source_col);
-            w.str(&field.partition_field_name);
-            w.str(&field.transform.to_string());
-        });
-    }
-    if iceberg_extra & SINK_ICEBERG_EXTRA_METADATA != 0 {
-        w.write_opt(spec.options.iceberg_base_spec_id, BufWriter::i32);
-        w.opt_str(spec.options.iceberg_base_table_uuid.as_deref());
-        w.u32(spec.options.iceberg_temporal_columns.len() as u32);
-        for (name, ty) in &spec.options.iceberg_temporal_columns {
-            w.str(name);
-            w.u8(encode_iceberg_temporal(ty));
-        }
-    }
-    if let Some(catalog) = &spec.options.iceberg_catalog {
-        w.str(&catalog.warehouse);
-        w.write_slice(&catalog.namespace, |w, s| w.str(s));
-        w.str(&catalog.name);
-        w.write_opt(catalog.base.as_ref(), |w, (id, metadata)| {
-            w.str(id);
-            w.str(metadata);
-        });
-    }
-    if spec.format == SinkFormat::Goose {
-        w.opt_str(spec.options.goose_table.as_deref());
-    }
-    if !spec.options.column_options.is_empty() {
-        w.u32(spec.options.column_options.len() as u32);
-        for (name, options) in &spec.options.column_options {
-            w.str(name);
-            w.opt_str(options.encoding.as_deref());
-            w.opt_str(options.compression.as_deref());
-        }
-    }
-    if !spec.options.format_options.is_empty() {
-        w.u32(spec.options.format_options.len() as u32);
-        for (key, value) in &spec.options.format_options {
-            w.str(key);
-            w.str(value);
-        }
-    }
-}
-
-pub fn decode_sink_spec(r: &mut BufReader) -> exn::Result<SinkSpec, DistributedError> {
-    let target_path = r.str()?;
-    let table_name = r.opt_str()?;
-    let tag = r.u8()?;
-    let format = match tag
-        & !(SINK_EXPLICIT_LOCATION
-            | SINK_COLUMN_OPTIONS_OPTION
-            | SINK_FORMAT_OPTIONS_OPTION
-            | SINK_CATALOG_OPTION
-            | SINK_ICEBERG_EXTRA_OPTION)
-    {
-        0 => SinkFormat::Parquet,
-        1 => SinkFormat::Iceberg,
-        3 => SinkFormat::Jsonl,
-        4 => SinkFormat::Csv,
-        5 => SinkFormat::Goose,
-        6 => SinkFormat::Memory,
-        SINK_FORMAT_CUSTOM_TAG => {
-            let len = r.u32()? as usize;
-            if !(1..=64).contains(&len) {
-                exn::bail!(DistributedError::data_corruption(
-                    "Invalid custom sink format name length"
-                ));
-            }
-            let name = std::str::from_utf8(r.take(len)?).map_err(|_| {
-                DistributedError::data_corruption("Invalid custom sink format name")
-            })?;
-            SinkFormat::from_str_or_custom(name)
-                .ok()
-                .filter(|format| format.custom_driver() == Some(name))
-                .ok_or_else(|| {
-                    DistributedError::data_corruption("Invalid custom sink format name")
-                })?
-        }
-        value => exn::bail!(DistributedError::data_corruption(format!(
-            "Unknown SinkFormat tag {value}"
-        ))),
-    };
-    let write_mode = decode_sink_write_mode(r.u8()?)?;
-    let partition_by = r.read_vec(BufReader::str)?;
-    let profile = decode_parquet_profile(r.u8()?)?;
-    let target_row_group_bytes = r.opt_u64()?;
-    let target_column_chunk_bytes = r.opt_u64()?;
-    let max_file_size_bytes = r.opt_u64()?;
-    let row_group_rows = r.opt_u64()?.map(|v| v as usize);
-    let compression = r.opt_str()?;
-    let format_version = r.read_opt(BufReader::u8)?;
-    let iceberg_extra = if tag & SINK_ICEBERG_EXTRA_OPTION != 0 {
-        if format != SinkFormat::Iceberg {
-            exn::bail!(DistributedError::data_corruption(
-                "Iceberg options require an Iceberg sink"
-            ));
-        }
-        let bits = r.u8()?;
-        if bits == 0 || bits & !(SINK_ICEBERG_EXTRA_LAYOUT | SINK_ICEBERG_EXTRA_METADATA) != 0 {
-            exn::bail!(DistributedError::data_corruption(
-                "Invalid Iceberg sink option flags"
-            ));
-        }
-        bits
-    } else {
-        0
-    };
-    let iceberg_partitions = if iceberg_extra & SINK_ICEBERG_EXTRA_LAYOUT != 0 {
-        r.read_vec(|r| {
-            Ok(goose_ir::PartitionConfig {
-                source_col: r.str()?,
-                partition_field_name: r.str()?,
-                transform: goose_ir::PartitionTransform::parse(&r.str()?).ok_or_else(|| {
-                    DistributedError::data_corruption("Invalid Iceberg partition transform")
-                })?,
-            })
-        })?
-    } else {
-        Vec::new()
-    };
-    let (iceberg_base_spec_id, iceberg_base_table_uuid, iceberg_temporal_columns) =
-        if iceberg_extra & SINK_ICEBERG_EXTRA_METADATA != 0 {
-            let spec_id = r.read_opt(BufReader::i32)?;
-            let uuid = r.opt_str()?.map(String::into_boxed_str);
-            if spec_id.is_some() != uuid.is_some() {
-                exn::bail!(DistributedError::data_corruption(
-                    "Incomplete Iceberg write binding"
-                ));
-            }
-            let mut columns = BTreeMap::new();
-            for _ in 0..r.collection_len()? {
-                let name = r.str()?;
-                let ty = decode_iceberg_temporal(r.u8()?)?;
-                if columns.insert(name, ty).is_some() {
-                    exn::bail!(DistributedError::data_corruption(
-                        "Duplicate Iceberg temporal column"
-                    ));
-                }
-            }
-            (spec_id, uuid, columns)
-        } else {
-            (None, None, BTreeMap::new())
-        };
-    let iceberg_catalog = if tag & SINK_CATALOG_OPTION != 0 {
-        if format != SinkFormat::Iceberg {
-            exn::bail!(DistributedError::data_corruption(
-                "Catalog publication requires an Iceberg sink"
-            ));
-        }
-        Some(Box::new(goose_ir::plan::IcebergCatalogWrite {
-            warehouse: r.str()?,
-            namespace: r.read_vec(BufReader::str)?,
-            name: r.str()?,
-            base: r.read_opt(|r| Ok((r.str()?, r.str()?)))?,
-        }))
-    } else {
-        None
-    };
-    let goose_table = if format == SinkFormat::Goose {
-        r.opt_str()?
-    } else {
-        None
-    };
-    let mut column_options = BTreeMap::new();
-    if tag & SINK_COLUMN_OPTIONS_OPTION != 0 {
-        let count = r.collection_len()?;
-        // The smallest entry has two length prefixes, two presence flags and two bytes of text.
-        if !(1..=4096).contains(&count) || count > r.remaining() / 12 {
-            exn::bail!(DistributedError::data_corruption(
-                "Invalid sink column option count"
-            ));
-        }
-        let mut budget = 1024 * 1024;
-        for _ in 0..count {
-            let name = decode_sink_format_option(r, 1..=1024, &mut budget)?;
-            let mut read_value =
-                |r: &mut BufReader| decode_sink_format_option(r, 1..=128, &mut budget);
-            let encoding = r.read_opt(&mut read_value)?;
-            let compression = r.read_opt(read_value)?;
-            if encoding.is_none() && compression.is_none() {
-                exn::bail!(DistributedError::data_corruption(
-                    "Empty sink column options"
-                ));
-            }
-            if column_options
-                .insert(
-                    name,
-                    goose_ir::ColumnWriteOptions {
-                        encoding,
-                        compression,
-                    },
-                )
-                .is_some()
-            {
-                exn::bail!(DistributedError::data_corruption(
-                    "Duplicate sink column options"
-                ));
-            }
-        }
-    }
-    let mut format_options = BTreeMap::new();
-    if tag & SINK_FORMAT_OPTIONS_OPTION != 0 {
-        let count = r.collection_len()?;
-        if !(1..=SinkOptions::MAX_FORMAT_OPTIONS).contains(&count)
-            || count > r.remaining() / (2 * size_of::<u32>())
-        {
-            exn::bail!(DistributedError::data_corruption(
-                "Invalid sink format option count"
-            ));
-        }
-        let mut remaining_bytes = SinkOptions::MAX_FORMAT_OPTION_TOTAL_BYTES;
-        for _ in 0..count {
-            let key = decode_sink_format_option(
-                r,
-                1..=SinkOptions::MAX_FORMAT_OPTION_KEY_BYTES,
-                &mut remaining_bytes,
-            )?;
-            let value = decode_sink_format_option(
-                r,
-                0..=SinkOptions::MAX_FORMAT_OPTION_VALUE_BYTES,
-                &mut remaining_bytes,
-            )?;
-            if format_options.insert(key, value).is_some() {
-                exn::bail!(DistributedError::data_corruption(
-                    "Duplicate sink format option"
-                ));
-            }
-        }
-    }
-    let spec = SinkSpec {
-        target_path,
-        table_name,
-        format,
-        write_mode,
-        partition_by,
-        options: SinkOptions {
-            explicit_location: tag & SINK_EXPLICIT_LOCATION != 0,
-            profile,
-            target_row_group_bytes,
-            target_column_chunk_bytes,
-            max_file_size_bytes,
-            row_group_rows,
-            compression,
-            column_options,
-            goose_table,
-            iceberg_catalog,
-            iceberg_partitions,
-            iceberg_base_spec_id,
-            iceberg_base_table_uuid,
-            iceberg_temporal_columns,
-            format_version,
-            format_options,
-        },
-    };
-    spec.options
-        .validate_format_options(&spec.format)
-        .map_err(|e| DistributedError::data_corruption(e.to_string()))?;
-    Ok(spec)
-}
-
-fn decode_sink_format_option(
-    r: &mut BufReader,
-    allowed_len: std::ops::RangeInclusive<usize>,
-    remaining_bytes: &mut usize,
-) -> exn::Result<String, DistributedError> {
-    let len = r.u32()? as usize;
-    if !allowed_len.contains(&len) || len > *remaining_bytes {
-        exn::bail!(DistributedError::data_corruption(
-            "Invalid sink format option byte length"
-        ));
-    }
-    let value = std::str::from_utf8(r.take(len)?)
-        .map_err(|_| DistributedError::data_corruption("Invalid UTF-8 in sink format option"))?;
-    *remaining_bytes -= len;
-    Ok(value.to_owned())
-}
-
-#[stacksafe::stacksafe]
-pub fn decode_physical_plan(r: &mut BufReader) -> exn::Result<PhysicalPlan, DistributedError> {
-    r.descend(decode_physical_plan_body)
-}
-
-fn decode_physical_plan_body(r: &mut BufReader) -> exn::Result<PhysicalPlan, DistributedError> {
-    match r.u8()? {
-        0 => {
-            let table_name = r.str()?;
-            let schema = decode_schema(r)?;
-            let projection = r.read_opt(|r| {
-                r.read_vec(|r| {
-                    let idx = r.u32()? as usize;
-                    if idx >= schema.len() {
-                        return Err(exn::Exn::new(DistributedError::data_corruption(format!(
-                            "Invalid TableScan projection index {idx} for schema of width {}",
-                            schema.len()
-                        ))));
-                    }
-                    Ok(idx)
-                })
-            })?;
-            let filters = r.read_vec(decode_expr)?;
-            let limit = r.opt_u64()?.map(|l| l as usize);
-            let key_sets = decode_scan_key_sets(r, &schema)?;
-            Ok(PhysicalPlan::Scan {
-                spec: TableScanSpec {
-                    key_sets,
-                    table_name,
-                    schema,
-                    projection,
-                    filters,
-                    limit,
-                },
-            })
-        }
-        1 => Ok(PhysicalPlan::Values {
-            schema: decode_schema(r)?,
-            rows: r.read_vec(|r| r.read_vec(decode_scalar))?,
-        }),
-        2 => Ok(PhysicalPlan::EmptyRelation {
-            produce_one_row: r.bool()?,
-            schema: decode_schema(r)?,
-        }),
-        3 => Ok(PhysicalPlan::Filter {
-            input: Box::new(decode_physical_plan(r)?),
-            predicate: decode_expr(r)?,
-        }),
-        4 => Ok(PhysicalPlan::Project {
-            input: Box::new(decode_physical_plan(r)?),
-            exprs: r.read_vec(decode_expr)?,
-            schema: decode_schema(r)?,
-        }),
-        23 => {
-            let input = Box::new(decode_physical_plan(r)?);
-            let fields = decode_schema(r)?.fields;
-            let exprs = r.read_vec(decode_expr)?;
-            let outer_on = r.read_opt(decode_expr)?;
-            goose_ir::plan::validate_unnest(&input.schema(), &exprs, &fields, outer_on.as_ref())
-                .map_err(|e| DistributedError::data_corruption(e.to_string()))?;
-            Ok(PhysicalPlan::Unnest {
-                outer_on,
-                input,
-                exprs,
-                fields,
-            })
-        }
-        18 => {
-            let input = Box::new(decode_physical_plan(r)?);
-            let schema = decode_schema(r)?;
-            let projections = r.read_vec(|r| r.read_vec(decode_expr))?;
-            goose_ir::plan::validate_expand_schema(&input.schema(), &projections, &schema)
-                .map_err(|e| DistributedError::data_corruption(e.to_string()))?;
-            Ok(PhysicalPlan::Expand {
-                input,
-                projections,
-                schema,
-            })
-        }
-        5 => {
-            let default_key_positions = r.read_vec(|r| Ok(r.u32()? as usize))?;
-            let default_groups = r.read_vec(|r| r.read_vec(decode_scalar))?;
-            let input = Box::new(decode_physical_plan(r)?);
-            let group_exprs = r.read_vec(decode_expr)?;
-            let aggr_exprs = r.read_vec(decode_expr)?;
-            let mode = match r.u8()? {
-                0 => HashAggMode::Single,
-                1 => HashAggMode::Partial,
-                2 => HashAggMode::Final,
-                3 => HashAggMode::Rollup,
-                4 => {
-                    let n = r.collection_len()?;
-                    if n != aggr_exprs.len() {
-                        return Err(exn::Exn::new(DistributedError::data_corruption(
-                            "Rollup result type count mismatch",
-                        )));
-                    }
-                    HashAggMode::RollupPartial(
-                        (0..n)
-                            .map(|_| decode_datatype(r))
-                            .collect::<Result<Vec<_>, _>>()?,
-                    )
-                }
-                5 => {
-                    let final_schema = decode_schema(r)?;
-                    if final_schema.len() != group_exprs.len() + aggr_exprs.len() {
-                        return Err(exn::Exn::new(DistributedError::data_corruption(
-                            "Pruned rollup final schema column count mismatch",
-                        )));
-                    }
-                    let complete_levels = usize::try_from(r.u64()?).map_err(|_| {
-                        DistributedError::data_corruption("Pruned rollup complete_levels overflow")
-                    })?;
-                    let partition_limit = usize::try_from(r.u64()?).map_err(|_| {
-                        DistributedError::data_corruption("Pruned rollup partition_limit overflow")
-                    })?;
-                    let window_exprs = r.read_vec(decode_window)?;
-                    if complete_levels == 0
-                        || partition_limit == 0
-                        || window_exprs.is_empty()
-                        || !window_exprs.iter().all(|w| {
-                            w.func.is_rank() && !w.order_by.is_empty() && w.filter.is_none()
-                        })
-                        || WindowExpr::prefix_function(&window_exprs).is_none()
-                    {
-                        return Err(exn::Exn::new(DistributedError::data_corruption(
-                            "Invalid pruned partial rollup window specification",
-                        )));
-                    }
-                    HashAggMode::RollupPrunedPartial(Box::new(
-                        crate::operators::hash_agg::RollupPruneSpec {
-                            final_schema,
-                            complete_levels,
-                            window_exprs,
-                            partition_limit,
-                        },
-                    ))
-                }
-                t => {
-                    return Err(exn::Exn::new(DistributedError::data_corruption(format!(
-                        "Unknown HashAggMode tag {t}"
-                    ))));
-                }
-            };
-            let schema = decode_schema(r)?;
+            validate_schema(schema)?;
             goose_ir::plan::validate_default_groups(
-                &default_groups,
-                &group_exprs,
+                default_groups,
+                group_exprs,
                 &input.schema(),
-                &schema,
+                schema,
             )
             .map_err(|e| DistributedError::data_corruption(e.to_string()))?;
             if matches!(
@@ -1748,7 +606,7 @@ fn decode_physical_plan_body(r: &mut BufReader) -> exn::Result<PhysicalPlan, Dis
                 input.as_ref(),
                 PhysicalPlan::Expand { projections, .. }
                     if crate::operators::hash_agg::rollup::prefix_chain(projections, group_exprs.len())
-                        && match &mode {
+                        && match mode {
                             HashAggMode::RollupPrunedPartial(spec) => {
                                 spec.complete_levels < projections.len()
                                     && schema.len() >= group_exprs.len()
@@ -1760,9 +618,9 @@ fn decode_physical_plan_body(r: &mut BufReader) -> exn::Result<PhysicalPlan, Dis
                             _ => true,
                         }
             ) {
-                return Err(exn::Exn::new(DistributedError::data_corruption(
-                    "Invalid prefix rollup layout",
-                )));
+                exn::bail!(DistributedError::data_corruption(
+                    "Invalid prefix rollup layout"
+                ));
             }
             if !default_groups.is_empty()
                 && matches!(
@@ -1772,80 +630,74 @@ fn decode_physical_plan_body(r: &mut BufReader) -> exn::Result<PhysicalPlan, Dis
                         | HashAggMode::RollupPrunedPartial(_)
                 )
             {
-                return Err(exn::Exn::new(DistributedError::data_corruption(
-                    "Partial aggregate cannot synthesize default groups",
-                )));
+                exn::bail!(DistributedError::data_corruption(
+                    "Partial aggregate cannot synthesize default groups"
+                ));
             }
             if default_key_positions
                 .iter()
                 .any(|i| *i >= group_exprs.len())
             {
-                return Err(exn::Exn::new(DistributedError::data_corruption(
-                    "Default group hash key out of bounds",
-                )));
+                exn::bail!(DistributedError::data_corruption(
+                    "Default group hash key out of bounds"
+                ));
             }
-            Ok(PhysicalPlan::HashAgg {
-                default_key_positions,
-                default_groups,
-                input,
-                group_exprs,
-                aggr_exprs,
-                mode,
-                schema,
-            })
+            Ok(())
         }
-        6 => {
-            let left = Box::new(decode_physical_plan(r)?);
-            let right = Box::new(decode_physical_plan(r)?);
-            let join_type = decode_join_type(r.u8()?)?;
-            let on = r.read_vec(|r| Ok((decode_expr(r)?, decode_expr(r)?)))?;
-            let filter = r.read_opt(decode_expr)?;
-            let schema = decode_schema(r)?;
-            let output_projection = r.read_opt(|r| {
-                let l_idxs = r.read_vec(|r| Ok(r.u32()? as usize))?;
-                let r_idxs = r.read_vec(|r| Ok(r.u32()? as usize))?;
-                Ok((l_idxs, r_idxs))
-            })?;
-            let null_equals_null = r.read_vec(BufReader::bool)?;
+        PhysicalPlan::HashJoin {
+            left,
+            right,
+            on,
+            null_equals_null,
+            filter,
+            schema,
+            ..
+        } => {
+            validate_physical_plan(left, next)?;
+            validate_physical_plan(right, next)?;
+            for (l, r) in on {
+                validate_expr(l, next)?;
+                validate_expr(r, next)?;
+            }
+            if let Some(f) = filter {
+                validate_expr(f, next)?;
+            }
+            validate_schema(schema)?;
             if !null_equals_null.is_empty() && null_equals_null.len() != on.len() {
                 exn::bail!(DistributedError::data_corruption(
                     "Invalid null-safe hash join keys"
                 ));
             }
-            Ok(PhysicalPlan::HashJoin {
-                build_side: Default::default(),
-                left,
-                right,
-                join_type,
-                on,
-                filter,
-                schema,
-                output_projection,
-                null_equals_null,
-            })
+            Ok(())
         }
-        24 => {
-            let left = Box::new(decode_physical_plan(r)?);
-            let right = Box::new(decode_physical_plan(r)?);
-            let join_type = decode_asof_join_type(r.u8()?)?;
-            let match_op = decode_asof_match_op(r.u8()?)?;
-            let on = r.read_vec(|r| Ok((decode_expr(r)?, decode_expr(r)?)))?;
-            let left_time = decode_expr(r)?;
-            let right_time = decode_expr(r)?;
-            let schema = decode_schema(r)?;
-            let output_projection = r.read_opt(|r| {
-                let l_idxs = r.read_vec(|r| Ok(r.u32()? as usize))?;
-                let r_idxs = r.read_vec(|r| Ok(r.u32()? as usize))?;
-                Ok((l_idxs, r_idxs))
-            })?;
+        PhysicalPlan::AsofJoin {
+            left,
+            right,
+            join_type,
+            on,
+            left_time,
+            right_time,
+            schema,
+            output_projection,
+            ..
+        } => {
+            validate_physical_plan(left, next)?;
+            validate_physical_plan(right, next)?;
+            for (l, r) in on {
+                validate_expr(l, next)?;
+                validate_expr(r, next)?;
+            }
+            validate_expr(left_time, next)?;
+            validate_expr(right_time, next)?;
+            validate_schema(schema)?;
             let mut left_schema = left.schema();
             let mut right_schema = right.schema();
-            if let Some((left, right)) = &output_projection {
+            if let Some((l_idxs, r_idxs)) = output_projection {
                 left_schema = left_schema
-                    .project(left)
+                    .project(l_idxs)
                     .map_err(|err| DistributedError::data_corruption(err.to_string()))?;
                 right_schema = right_schema
-                    .project(right)
+                    .project(r_idxs)
                     .map_err(|err| DistributedError::data_corruption(err.to_string()))?;
             }
             let expected = left_schema.fields.iter().chain(&right_schema.fields);
@@ -1857,7 +709,7 @@ fn decode_physical_plan_body(r: &mut BufReader) -> exn::Result<PhysicalPlan, Dis
                     .enumerate()
                     .any(|(index, (field, source))| {
                         field.data_type != source.data_type
-                            || (join_type == AsofJoinType::Left
+                            || (*join_type == AsofJoinType::Left
                                 && index >= left_schema.len()
                                 && !field.nullable)
                     })
@@ -1866,109 +718,72 @@ fn decode_physical_plan_body(r: &mut BufReader) -> exn::Result<PhysicalPlan, Dis
                     "Invalid ASOF output schema"
                 ));
             }
-            Ok(PhysicalPlan::AsofJoin {
-                left,
-                right,
-                join_type,
-                on,
-                left_time,
-                right_time,
-                match_op,
-                schema,
-                output_projection,
-            })
+            Ok(())
         }
-        7 => Ok(PhysicalPlan::Sort {
-            input: Box::new(decode_physical_plan(r)?),
-            exprs: decode_sort_exprs(r)?,
-        }),
-        8 => Ok(PhysicalPlan::TopN {
-            input: Box::new(decode_physical_plan(r)?),
-            exprs: decode_sort_exprs(r)?,
-            fetch: r.u64()? as usize,
-        }),
-        9 => Ok(PhysicalPlan::Limit {
-            input: Box::new(decode_physical_plan(r)?),
-            skip: r.u64()? as usize,
-            fetch: r.opt_u64()?.map(|f| f as usize),
-        }),
-        10 => Ok(PhysicalPlan::Distinct {
-            partial: r.bool()?,
-            input: Box::new(decode_physical_plan(r)?),
-        }),
-        11 => Ok(PhysicalPlan::Union {
-            inputs: r.read_vec(decode_physical_plan)?,
-            schema: decode_schema(r)?,
-        }),
-        12 => Ok(PhysicalPlan::Exchange {
-            input: Box::new(decode_physical_plan(r)?),
-            partitioning: decode_partitioning(r)?,
-        }),
-        13 => Ok(PhysicalPlan::ExchangeSource {
-            exchange_id: r.u64()?,
-            schema: decode_schema(r)?,
-            has_filter_or_reduction: false,
-            estimated_base_rows: None,
-        }),
-        20 => Ok(PhysicalPlan::ExchangeSource {
-            has_filter_or_reduction: r.bool()?,
-            estimated_base_rows: r.opt_u64()?,
-            exchange_id: r.u64()?,
-            schema: decode_schema(r)?,
-        }),
-        14 => Ok(PhysicalPlan::Sink {
-            input: Box::new(decode_physical_plan(r)?),
-            spec: decode_sink_spec(r)?,
-        }),
-        15 => {
-            let op = match r.u8()? {
-                0 => SetOp::Intersect,
-                1 => SetOp::Except,
-                _ => {
-                    return Err(exn::Exn::new(DistributedError::data_corruption(
-                        "Invalid set operation",
-                    )));
-                }
-            };
-            let all = r.bool()?;
-            if r.collection_len()? != 2 {
-                return Err(exn::Exn::new(DistributedError::data_corruption(
-                    "Set operation needs two inputs",
-                )));
+        PhysicalPlan::Sort { input, exprs } | PhysicalPlan::TopN { input, exprs, .. } => {
+            validate_physical_plan(input, next)?;
+            for sort in exprs {
+                validate_expr(&sort.expr, next)?;
             }
-            Ok(PhysicalPlan::SetOperation {
-                op,
-                all,
-                inputs: vec![decode_physical_plan(r)?, decode_physical_plan(r)?],
-                schema: decode_schema(r)?,
-            })
+            Ok(())
         }
-        16 => {
-            let input = Box::new(decode_physical_plan(r)?);
-            let partition_limit = r
-                .opt_u64()?
-                .map(|limit| {
-                    usize::try_from(limit).map_err(|_| {
-                        DistributedError::data_corruption("Window limit exceeds usize")
-                    })
-                })
-                .transpose()?;
-            let partial = r.bool()?;
-            let window_exprs = r.read_vec(decode_window)?;
-            if partial
+        PhysicalPlan::Limit { input, .. }
+        | PhysicalPlan::Distinct { input, .. }
+        | PhysicalPlan::OrderedProducer { input } => validate_physical_plan(input, next),
+        PhysicalPlan::Union { inputs, schema } => {
+            for input in inputs {
+                validate_physical_plan(input, next)?;
+            }
+            validate_schema(schema)
+        }
+        PhysicalPlan::Exchange {
+            input,
+            partitioning,
+        } => {
+            validate_physical_plan(input, next)?;
+            validate_partitioning(partitioning)
+        }
+        PhysicalPlan::ExchangeSource { schema, .. } => validate_schema(schema),
+        PhysicalPlan::Sink { input, spec } => {
+            validate_physical_plan(input, next)?;
+            validate_sink_spec(spec)
+        }
+        PhysicalPlan::SetOperation { inputs, schema, .. } => {
+            if inputs.len() != 2 {
+                exn::bail!(DistributedError::data_corruption(
+                    "Set operation needs two inputs"
+                ));
+            }
+            for input in inputs {
+                validate_physical_plan(input, next)?;
+            }
+            validate_schema(schema)
+        }
+        PhysicalPlan::Window {
+            input,
+            window_exprs,
+            partition_limit,
+            partial,
+            schema,
+        } => {
+            validate_physical_plan(input, next)?;
+            for w in window_exprs {
+                validate_window(w, next)?;
+            }
+            if *partial
                 && (partition_limit.is_none_or(|k| k == 0)
                     || window_exprs.is_empty()
                     || !window_exprs
                         .iter()
                         .all(|w| w.func.is_rank() && !w.order_by.is_empty() && w.filter.is_none()))
             {
-                return Err(exn::Exn::new(DistributedError::data_corruption(
-                    "Partial Window requires a non-zero partition_limit and ordered unfiltered ranking functions",
-                )));
+                exn::bail!(DistributedError::data_corruption(
+                    "Partial Window requires a non-zero partition_limit and ordered unfiltered ranking functions"
+                ));
             }
-            let schema = decode_schema(r)?;
+            validate_schema(schema)?;
             let expected =
-                WindowExpr::stage_schema(&window_exprs, partition_limit, &input.schema())
+                WindowExpr::stage_schema(window_exprs, *partition_limit, &input.schema())
                     .map_err(|e| DistributedError::data_corruption(e.to_string()))?;
             if schema.len() != expected.len()
                 || schema
@@ -1977,247 +792,126 @@ fn decode_physical_plan_body(r: &mut BufReader) -> exn::Result<PhysicalPlan, Dis
                     .zip(&expected.fields)
                     .any(|(a, b)| a.data_type != b.data_type)
             {
-                return Err(exn::Exn::new(DistributedError::data_corruption(
-                    "Window schema does not match stage window expressions",
-                )));
+                exn::bail!(DistributedError::data_corruption(
+                    "Window schema does not match stage window expressions"
+                ));
             }
-            Ok(PhysicalPlan::Window {
-                input,
-                window_exprs,
-                partition_limit,
-                partial,
-                schema,
-            })
+            Ok(())
         }
-        17 => Ok(PhysicalPlan::WithCtes {
-            ctes: r.read_vec(|r| {
-                Ok(PhysicalCteDef {
-                    id: r.u64()?,
-                    plan: decode_physical_plan(r)?,
-                })
-            })?,
-            body: Box::new(decode_physical_plan(r)?),
-        }),
-        27 => Ok(PhysicalPlan::OrderedProducer {
-            input: Box::new(decode_physical_plan(r)?),
-        }),
-        22 => Ok(PhysicalPlan::CteRef {
-            id: r.u64()?,
-            schema: decode_schema(r)?,
-            partitioning: r.read_opt(decode_partitioning)?,
-        }),
-        t => Err(exn::Exn::new(DistributedError::data_corruption(format!(
-            "Unknown PhysicalPlan tag {t}"
-        )))),
+        PhysicalPlan::WithCtes { ctes, body } => {
+            for cte in ctes {
+                validate_physical_plan(&cte.plan, next)?;
+            }
+            validate_physical_plan(body, next)
+        }
+        PhysicalPlan::CteRef {
+            schema,
+            partitioning,
+            ..
+        } => {
+            validate_schema(schema)?;
+            if let Some(p) = partitioning {
+                validate_partitioning(p)?;
+            }
+            Ok(())
+        }
     }
 }
 
 #[stacksafe::stacksafe]
+pub(super) fn validate_profile_node(
+    node: &ExecutionProfileNode,
+    depth: usize,
+) -> exn::Result<(), DistributedError> {
+    if depth >= MAX_TREE_DEPTH {
+        exn::bail!(DistributedError::data_corruption(
+            "Wire nesting depth exceeds the decode limit"
+        ));
+    }
+    for child in &node.children {
+        validate_profile_node(child, depth + 1)?;
+    }
+    Ok(())
+}
+
+pub fn encode_datatype(w: &mut BufWriter, dt: &DataType) {
+    encode_rkyv_into(w, dt);
+}
+
+pub fn decode_datatype(r: &mut BufReader) -> exn::Result<DataType, DistributedError> {
+    let dt: DataType = decode_rkyv_from(r)?;
+    validate_datatype(&dt)?;
+    Ok(dt)
+}
+
+pub fn encode_schema(w: &mut BufWriter, s: &Schema) {
+    encode_rkyv_into(w, s);
+}
+
+pub fn decode_schema(r: &mut BufReader) -> exn::Result<Schema, DistributedError> {
+    let schema: Schema = decode_rkyv_from(r)?;
+    validate_schema(&schema)?;
+    Ok(schema)
+}
+
+pub fn encode_scalar(w: &mut BufWriter, sv: &ScalarValue) {
+    encode_rkyv_into(w, sv);
+}
+
+pub fn decode_scalar(r: &mut BufReader) -> exn::Result<ScalarValue, DistributedError> {
+    let sv: ScalarValue = decode_rkyv_from(r)?;
+    validate_scalar(&sv)?;
+    Ok(sv)
+}
+
+pub fn encode_expr(w: &mut BufWriter, e: &Expr) {
+    encode_rkyv_into(w, e);
+}
+
+pub fn decode_expr(r: &mut BufReader) -> exn::Result<Expr, DistributedError> {
+    let expr: Expr = decode_rkyv_from(r)?;
+    validate_expr(&expr, 0)?;
+    Ok(expr)
+}
+
+pub fn encode_partitioning(w: &mut BufWriter, p: &Partitioning) {
+    encode_rkyv_into(w, p);
+}
+
+pub fn decode_partitioning(r: &mut BufReader) -> exn::Result<Partitioning, DistributedError> {
+    let p: Partitioning = decode_rkyv_from(r)?;
+    validate_partitioning(&p)?;
+    Ok(p)
+}
+
+pub fn encode_sink_spec(w: &mut BufWriter, spec: &SinkSpec) {
+    encode_rkyv_into(w, spec);
+}
+
+pub fn decode_sink_spec(r: &mut BufReader) -> exn::Result<SinkSpec, DistributedError> {
+    let spec: SinkSpec = decode_rkyv_from(r)?;
+    validate_sink_spec(&spec)?;
+    Ok(spec)
+}
+
+pub fn encode_physical_plan(w: &mut BufWriter, plan: &PhysicalPlan) {
+    encode_rkyv_into(w, plan);
+}
+
+pub fn decode_physical_plan(r: &mut BufReader) -> exn::Result<PhysicalPlan, DistributedError> {
+    let plan: PhysicalPlan = decode_rkyv_from(r)?;
+    validate_physical_plan(&plan, 0)?;
+    Ok(plan)
+}
+
 pub fn encode_profile_node(w: &mut BufWriter, p: &ExecutionProfileNode) {
-    w.str(&p.operator);
-    match p.kind {
-        ProfileOperatorKind::Scan { ref table_name } => {
-            w.u8(0);
-            w.str(table_name);
-        }
-        ProfileOperatorKind::Filter => w.u8(1),
-        ProfileOperatorKind::Project => w.u8(2),
-        ProfileOperatorKind::HashJoin => w.u8(3),
-        ProfileOperatorKind::AsofJoin => w.u8(28),
-        ProfileOperatorKind::HashAgg(ProfileHashAggMode::Single) => w.u8(4),
-        ProfileOperatorKind::HashAgg(ProfileHashAggMode::Partial) => w.u8(5),
-        ProfileOperatorKind::HashAgg(ProfileHashAggMode::Final) => w.u8(6),
-        ProfileOperatorKind::HashAgg(ProfileHashAggMode::CascadingRollup) => w.u8(7),
-        ProfileOperatorKind::Distinct { partial: false } => w.u8(8),
-        ProfileOperatorKind::Distinct { partial: true } => w.u8(9),
-        ProfileOperatorKind::Sort => w.u8(10),
-        ProfileOperatorKind::TopN => w.u8(11),
-        ProfileOperatorKind::Limit => w.u8(12),
-        ProfileOperatorKind::Window => w.u8(13),
-        ProfileOperatorKind::Expand => w.u8(14),
-        ProfileOperatorKind::Unnest => w.u8(27),
-        ProfileOperatorKind::Union => w.u8(15),
-        ProfileOperatorKind::Intersect => w.u8(16),
-        ProfileOperatorKind::Except => w.u8(17),
-        ProfileOperatorKind::ExchangeSource { exchange_id } => {
-            w.u8(18);
-            w.u64(exchange_id);
-        }
-        ProfileOperatorKind::ShuffleExchange => w.u8(19),
-        ProfileOperatorKind::RuntimeFilter => w.u8(20),
-        ProfileOperatorKind::MaterializeCte { id } => {
-            w.u8(21);
-            w.opt_u64(id);
-        }
-        ProfileOperatorKind::CteScan { id } => {
-            w.u8(22);
-            w.opt_u64(id);
-        }
-        ProfileOperatorKind::Sink => w.u8(23),
-        ProfileOperatorKind::Values => w.u8(24),
-        ProfileOperatorKind::EmptyRelation => w.u8(25),
-        ProfileOperatorKind::Other => w.u8(26),
-    }
-    w.u64(p.rf_meta.join_id);
-    w.bool(p.rf_meta.elided_exact_rf);
-    w.write_slice(&p.rf_meta.applied_producer_join_ids, |w, &id| w.u64(id));
-
-    w.u64(p.metrics.wall_time_ns);
-    w.u64(p.metrics.rows_in);
-    w.u64(p.metrics.rows_out);
-    w.u64(p.metrics.batches_in);
-    w.u64(p.metrics.batches_out);
-    w.u64(p.metrics.morsels_processed);
-    w.u64(p.metrics.output_bytes);
-    w.u64(p.metrics.bytes_scanned);
-    w.u64(p.metrics.pruned_row_groups);
-    w.u64(p.metrics.pruned_files);
-    w.bool(p.metrics.file_counts_incomplete);
-    w.u64(p.metrics.spilled_bytes);
-    w.u64(p.metrics.spill_files);
-    let topn = &p.metrics.topn;
-    for counter in [
-        topn.ingest_ns,
-        topn.merge_ns,
-        topn.comparisons,
-        topn.replacements,
-        topn.payload_copies,
-        topn.pruned_splits,
-    ] {
-        w.u64(counter);
-    }
-    w.write_opt(p.metrics.output_schedule.as_deref(), |w, t| {
-        w.u64(t.runs);
-        w.u64(t.finish_only_runs);
-        w.u64(t.ordered_runs);
-        w.u64(t.exchange_limited_runs);
-        w.u64(t.memory_limited_runs);
-        w.u64(t.requested);
-        w.u64(t.admitted);
-        w.u64(t.active);
-        w.u64(t.batches);
-        w.u64(t.finishes);
-        w.u64(t.wall_ns);
-        w.u64(t.finish_wall_ns);
-        w.u64(t.cpu_samples);
-        w.u64(t.cpu_ns);
-        w.u64(t.finish_cpu_ns);
-    });
-    w.write_slice(&p.children, encode_profile_node);
+    encode_rkyv_into(w, p);
 }
 
-#[stacksafe::stacksafe]
 pub fn decode_profile_node(
     r: &mut BufReader,
 ) -> exn::Result<ExecutionProfileNode, DistributedError> {
-    r.descend(decode_profile_node_body)
-}
-
-fn decode_profile_node_body(
-    r: &mut BufReader,
-) -> exn::Result<ExecutionProfileNode, DistributedError> {
-    let operator = r.str()?;
-    let kind = match r.u8()? {
-        0 => ProfileOperatorKind::Scan {
-            table_name: r.str()?,
-        },
-        1 => ProfileOperatorKind::Filter,
-        2 => ProfileOperatorKind::Project,
-        3 => ProfileOperatorKind::HashJoin,
-        28 => ProfileOperatorKind::AsofJoin,
-        4 => ProfileOperatorKind::HashAgg(ProfileHashAggMode::Single),
-        5 => ProfileOperatorKind::HashAgg(ProfileHashAggMode::Partial),
-        6 => ProfileOperatorKind::HashAgg(ProfileHashAggMode::Final),
-        7 => ProfileOperatorKind::HashAgg(ProfileHashAggMode::CascadingRollup),
-        8 => ProfileOperatorKind::Distinct { partial: false },
-        9 => ProfileOperatorKind::Distinct { partial: true },
-        10 => ProfileOperatorKind::Sort,
-        11 => ProfileOperatorKind::TopN,
-        12 => ProfileOperatorKind::Limit,
-        13 => ProfileOperatorKind::Window,
-        14 => ProfileOperatorKind::Expand,
-        27 => ProfileOperatorKind::Unnest,
-        15 => ProfileOperatorKind::Union,
-        16 => ProfileOperatorKind::Intersect,
-        17 => ProfileOperatorKind::Except,
-        18 => ProfileOperatorKind::ExchangeSource {
-            exchange_id: r.u64()?,
-        },
-        19 => ProfileOperatorKind::ShuffleExchange,
-        20 => ProfileOperatorKind::RuntimeFilter,
-        21 => ProfileOperatorKind::MaterializeCte {
-            id: r.read_opt(BufReader::u64)?,
-        },
-        22 => ProfileOperatorKind::CteScan {
-            id: r.read_opt(BufReader::u64)?,
-        },
-        23 => ProfileOperatorKind::Sink,
-        24 => ProfileOperatorKind::Values,
-        25 => ProfileOperatorKind::EmptyRelation,
-        26 => ProfileOperatorKind::Other,
-        n => exn::bail!(DistributedError::data_corruption(format!(
-            "Unknown profile kind {n}"
-        ))),
-    };
-    let rf_meta = ProfileRuntimeFilterMeta {
-        join_id: r.u64()?,
-        elided_exact_rf: r.bool()?,
-        applied_producer_join_ids: r.read_vec(BufReader::u64)?,
-    };
-
-    let metrics = MetricsSnapshot {
-        local_operator_ids: Vec::new(),
-        incomplete_local_cost: true,
-        // Sampled scan clocks are local to a worker.
-        scan_timing: Default::default(),
-        wall_time_ns: r.u64()?,
-        rows_in: r.u64()?,
-        rows_out: r.u64()?,
-        batches_in: r.u64()?,
-        batches_out: r.u64()?,
-        morsels_processed: r.u64()?,
-        bytes_in: 0,
-        output_bytes: r.u64()?,
-        bytes_scanned: r.u64()?,
-        pruned_row_groups: r.u64()?,
-        pruned_files: r.u64()?,
-        file_counts_incomplete: r.bool()?,
-        spilled_bytes: r.u64()?,
-        spill_files: r.u64()?,
-        topn: crate::metrics::TopNCounters {
-            ingest_ns: r.u64()?,
-            merge_ns: r.u64()?,
-            comparisons: r.u64()?,
-            replacements: r.u64()?,
-            payload_copies: r.u64()?,
-            pruned_splits: r.u64()?,
-        },
-        output_schedule: r.read_opt(|r| {
-            Ok(Box::new(crate::metrics::OutputSchedule {
-                runs: r.u64()?,
-                finish_only_runs: r.u64()?,
-                ordered_runs: r.u64()?,
-                exchange_limited_runs: r.u64()?,
-                memory_limited_runs: r.u64()?,
-                requested: r.u64()?,
-                admitted: r.u64()?,
-                active: r.u64()?,
-                batches: r.u64()?,
-                finishes: r.u64()?,
-                wall_ns: r.u64()?,
-                finish_wall_ns: r.u64()?,
-                cpu_samples: r.u64()?,
-                cpu_ns: r.u64()?,
-                finish_cpu_ns: r.u64()?,
-            }))
-        })?,
-    };
-    let children = r.read_vec(decode_profile_node)?;
-    Ok(ExecutionProfileNode {
-        kind,
-        rf_meta,
-        operator,
-        metrics,
-        children,
-    })
+    let node: ExecutionProfileNode = decode_rkyv_from(r)?;
+    validate_profile_node(&node, 0)?;
+    Ok(node)
 }

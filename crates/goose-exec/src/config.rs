@@ -34,7 +34,9 @@ pub enum ShuffleMode {
 }
 
 /// Wire-frame compression policy for inter-worker TCP shuffle exchanges.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
 pub enum ShuffleWireCompression {
     /// Compress remote TCP exchanges and object-store shuffle; skip loopback
     /// and same-host endpoints.
@@ -48,7 +50,7 @@ pub enum ShuffleWireCompression {
 }
 
 /// Coordinator-selected inputs to split enumeration, shared by every stage participant.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct StageSplitPolicy {
     /// Healthy physical identities in logical shard order, frozen across fragment replay.
     pub worker_ring: std::sync::Arc<[u64]>,
@@ -57,6 +59,7 @@ pub struct StageSplitPolicy {
     pub replay_off_owner: bool,
     pub all_loopback: bool,
     pub base_morsel_size: usize,
+    #[rkyv(with = goose_ir::rkyv_ext::UsizeAsU64)]
     pub target_morsel_bytes: usize,
     pub target_drivers: usize,
 }

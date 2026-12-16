@@ -32,11 +32,24 @@ use crate::types::ScalarValue;
 use crate::types::Schema;
 use crate::types::TemporalUnit;
 
-#[derive(Debug)]
+#[derive(Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[rkyv(
+    serialize_bounds(
+        __S: rkyv::ser::Writer + rkyv::ser::Allocator,
+        __S::Error: rkyv::rancor::Source,
+    ),
+    deserialize_bounds(
+        __D::Error: rkyv::rancor::Source,
+    ),
+    bytecheck(bounds(
+        __C: rkyv::validation::ArchiveContext,
+        __C::Error: rkyv::rancor::Source,
+    ))
+)]
 pub enum Expr {
     /// Binder-only grouping indicator, lowered to a set-specific mask.
-    Grouping(Vec<Expr>),
-    WindowFunction(Box<crate::WindowExpr>),
+    Grouping(#[rkyv(with = crate::rkyv_ext::UnserializableLogical)] Vec<Expr>),
+    WindowFunction(#[rkyv(with = crate::rkyv_ext::UnserializableLogical)] Box<crate::WindowExpr>),
     /// Resolved lexical reference. Depth one denotes the immediately enclosing query.
     OuterColumn {
         id: ColumnId,
@@ -46,14 +59,17 @@ pub enum Expr {
         nullable: bool,
         depth: usize,
     },
-    ScalarSubquery(Box<crate::LogicalPlan>),
+    ScalarSubquery(#[rkyv(with = crate::rkyv_ext::UnserializableLogical)] Box<crate::LogicalPlan>),
     Exists {
+        #[rkyv(with = crate::rkyv_ext::UnserializableLogical)]
         subquery: Box<crate::LogicalPlan>,
         negated: bool,
     },
     InSubquery {
         comparison: BinaryOp,
+        #[rkyv(omit_bounds)]
         expr: Box<Expr>,
+        #[rkyv(with = crate::rkyv_ext::UnserializableLogical)]
         subquery: Box<crate::LogicalPlan>,
         negated: bool,
     },
@@ -65,58 +81,76 @@ pub enum Expr {
     },
     Literal(ScalarValue),
     BinaryExpr {
+        #[rkyv(omit_bounds)]
         left: Box<Expr>,
         op: BinaryOp,
+        #[rkyv(omit_bounds)]
         right: Box<Expr>,
         data_type: DataType,
     },
     UnaryExpr {
         op: UnaryOp,
+        #[rkyv(omit_bounds)]
         expr: Box<Expr>,
         data_type: DataType,
     },
     Cast {
+        #[rkyv(omit_bounds)]
         expr: Box<Expr>,
         data_type: DataType,
     },
     TryCast {
+        #[rkyv(omit_bounds)]
         expr: Box<Expr>,
         data_type: DataType,
     },
-    Try(Box<Expr>),
+    Try(#[rkyv(omit_bounds)] Box<Expr>),
     Alias {
+        #[rkyv(omit_bounds)]
         expr: Box<Expr>,
         name: String,
     },
     Aggregate {
         func: AggFunc,
+        #[rkyv(omit_bounds)]
         args: Vec<Expr>,
+        #[rkyv(omit_bounds)]
         order_by: Vec<crate::SortExpr>,
         distinct: bool,
+        #[rkyv(omit_bounds)]
         filter: Option<Box<Expr>>,
         data_type: DataType,
     },
     ScalarFunction {
         func: ScalarFunc,
+        #[rkyv(omit_bounds)]
         args: Vec<Expr>,
         data_type: DataType,
     },
     Case {
+        #[rkyv(omit_bounds)]
         operand: Option<Box<Expr>>,
+        #[rkyv(omit_bounds)]
         when_then: Vec<(Expr, Expr)>,
+        #[rkyv(omit_bounds)]
         else_expr: Option<Box<Expr>>,
         data_type: DataType,
     },
-    IsNull(Box<Expr>),
-    IsNotNull(Box<Expr>),
+    IsNull(#[rkyv(omit_bounds)] Box<Expr>),
+    IsNotNull(#[rkyv(omit_bounds)] Box<Expr>),
     Between {
+        #[rkyv(omit_bounds)]
         expr: Box<Expr>,
         negated: bool,
+        #[rkyv(omit_bounds)]
         low: Box<Expr>,
+        #[rkyv(omit_bounds)]
         high: Box<Expr>,
     },
     InList {
+        #[rkyv(omit_bounds)]
         expr: Box<Expr>,
+        #[rkyv(omit_bounds)]
         list: Vec<Expr>,
         negated: bool,
     },
