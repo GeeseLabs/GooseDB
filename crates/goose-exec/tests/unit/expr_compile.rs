@@ -4379,3 +4379,118 @@ fn decimal_precision_guard_only_checks_computed_slots_and_sparse_dict_refs() {
     .unwrap();
     assert!(!program.matches_batch_schema(&invalid_nested));
 }
+
+#[test]
+fn active_safe_leaf_compaction_respects_selectivity_and_boundaries() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Int64, false),
+        Field::new("b", DataType::Int64, false),
+        Field::new("c", DataType::Int64, false),
+    ]));
+
+    let compile_leaf = |expr: &Expr| {
+        let prog = ExprCompiler::compile_filter(expr, &schema, None).unwrap();
+        let filter = prog.filter_ref().expect("compiled filter");
+        filter.root_node().plan.clone()
+    };
+
+    // Bare column comparison has zero compute ops -> never compacts.
+    let bare = compile_leaf(&binary(col("a"), BinaryOp::Gt, col("b")));
+    assert_eq!(bare.should_compact(100, 1000), Some(false));
+    assert_eq!(bare.should_compact(900, 1000), Some(false));
+
+    // Constant arithmetic uses zero column slots -> never compacts.
+    let constant = compile_leaf(&binary(
+        binary(lit(1_i64), BinaryOp::Add, lit(2_i64)),
+        BinaryOp::Eq,
+        lit(3_i64),
+    ));
+    assert_eq!(constant.should_compact(0, 1000), Some(false));
+    assert_eq!(constant.should_compact(100, 1000), Some(false));
+    assert_eq!(constant.should_compact(900, 1000), Some(false));
+
+    // Simple arithmetic leaf (1 compute op, 2 used slots): compacts only at low selectivity.
+    let simple = compile_leaf(&binary(
+        binary(col("a"), BinaryOp::Add, lit(1_i64)),
+        BinaryOp::Eq,
+        col("b"),
+    ));
+    assert_eq!(simple.should_compact(0, 1000), Some(false));
+    assert_eq!(simple.should_compact(1000, 1000), Some(false));
+    assert_eq!(simple.should_compact(900, 1000), Some(false));
+    assert_eq!(simple.should_compact(500, 1000), Some(false));
+    assert_eq!(simple.should_compact(200, 1000), Some(true));
+
+    // Multi-op arithmetic leaf (5 compute ops, 3 used slots): respects 75% ceiling,
+    // compacts at moderate/low selectivity.
+    let ab = binary(col("a"), BinaryOp::Mul, col("b"));
+    let bc = binary(col("b"), BinaryOp::Mul, col("c"));
+    let ac = binary(col("a"), BinaryOp::Mul, col("c"));
+    let heavy_leaf = binary(
+        binary(binary(ab, BinaryOp::Mul, col("c")), BinaryOp::Add, bc),
+        BinaryOp::Eq,
+        ac,
+    );
+    let heavy = compile_leaf(&heavy_leaf);
+    assert_eq!(heavy.should_compact(0, 1000), Some(false));
+    assert_eq!(heavy.should_compact(1000, 1000), Some(false));
+    assert_eq!(heavy.should_compact(800, 1000), Some(false));
+    assert_eq!(heavy.should_compact(500, 1000), Some(true));
+    assert_eq!(heavy.should_compact(200, 1000), Some(true));
+
+    // End-to-end evaluation on both low-selectivity (compacted) and high-selectivity
+    // (uncompacted) batches where inactive rows would overflow i64 multiplication.
+    let guarded = binary(
+        binary(col("a"), BinaryOp::Lt, col("b")),
+        BinaryOp::And,
+        heavy_leaf,
+    );
+    let prog = ExprCompiler::compile_filter(&guarded, &schema, None).unwrap();
+
+    for active_rows in [0usize, 10, 45] {
+        let total = 50usize;
+        let mut a = Vec::with_capacity(total);
+        let mut b = Vec::with_capacity(total);
+        let mut c = Vec::with_capacity(total);
+        for i in 0..total {
+            if i < active_rows {
+                // Active rows: a < b. Even rows satisfy (a*b*c) + (b*c) == a*c when c == 0.
+                a.push(2);
+                b.push(5);
+                c.push(if i % 2 == 0 { 0 } else { 3 });
+            } else {
+                // Inactive rows: a >= b, with payload that overflows i64::MAX * i64::MAX.
+                a.push(i64::MAX);
+                b.push(i64::MAX);
+                c.push(i64::MAX);
+            }
+        }
+        let batch = RowVector::new(
+            Arc::clone(&schema),
+            vec![
+                Vector::Flat(FlatVector::Int64 {
+                    values: AlignedBuffer::from_slice(&a),
+                    nulls: None,
+                }),
+                Vector::Flat(FlatVector::Int64 {
+                    values: AlignedBuffer::from_slice(&b),
+                    nulls: None,
+                }),
+                Vector::Flat(FlatVector::Int64 {
+                    values: AlignedBuffer::from_slice(&c),
+                    nulls: None,
+                }),
+            ],
+        )
+        .unwrap();
+        let actual = prog.eval_filter(&batch).unwrap();
+        let expected = expr_eval::eval_filter(&guarded, &batch).unwrap();
+        assert_eq!(
+            actual.to_indices(),
+            expected.to_indices(),
+            "mismatch for active_rows={active_rows}"
+        );
+        let expected_hits: Vec<u32> = (0..active_rows as u32).filter(|r| r % 2 == 0).collect();
+        assert_eq!(actual.to_indices(), expected_hits);
+    }
+}

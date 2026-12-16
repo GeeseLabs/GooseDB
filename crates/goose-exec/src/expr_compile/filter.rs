@@ -53,7 +53,56 @@ pub enum Plan {
         source: Block,
         id: NodeId,
         values: Block,
+        compute_ops: usize,
     },
+}
+
+/// Decides whether a leaf filter predicate should compact active rows (`values.used_slots`)
+/// before evaluation rather than running masked kernels across the full batch.
+///
+/// Fallible predicates (`!active_safe`) must always compact when partially selected.
+/// Active-safe predicates skip compaction for bare column/literal/matcher leaves (`compute_ops ==
+/// 0`) and high-selectivity batches (`> 75%` active), but compact when selective arithmetic/compute
+/// work would otherwise execute masked per-row loops and full-batch allocations.
+fn should_compact_leaf(
+    active_safe: bool,
+    compute_ops: usize,
+    used_slots: usize,
+    active_count: usize,
+    batch_len: usize,
+) -> bool {
+    if active_count == 0 || active_count >= batch_len {
+        return false;
+    }
+    if !active_safe {
+        return true;
+    }
+    compute_ops > 0
+        && used_slots > 0
+        && active_count.saturating_mul(4) <= batch_len.saturating_mul(3)
+        && active_count.saturating_mul(used_slots.saturating_add(compute_ops))
+            < batch_len.saturating_mul(compute_ops)
+}
+
+#[cfg(feature = "test-utils")]
+impl Plan {
+    pub fn should_compact(&self, active_count: usize, batch_len: usize) -> Option<bool> {
+        match self {
+            Self::Leaf {
+                source,
+                id,
+                values,
+                compute_ops,
+            } => Some(should_compact_leaf(
+                source.nodes[*id].active_safe,
+                *compute_ops,
+                values.used_slots.len(),
+                active_count,
+                batch_len,
+            )),
+            Self::And(_) | Self::Or(_) => None,
+        }
+    }
 }
 
 // Copy just the dependency schedule. The kernels, matchers and nested blocks
@@ -468,6 +517,21 @@ impl CompiledFilter {
             Op::CompiledRegex(_) => 20,
             _ => general(node.node_count),
         };
+        let compute_ops = values
+            .nodes
+            .iter()
+            .filter(|n| {
+                !matches!(
+                    n.op.as_ref(),
+                    Op::Column(_)
+                        | Op::Literal(_)
+                        | Op::LiteralIn(_)
+                        | Op::ShortPrefixIn(_, _)
+                        | Op::CompiledLike(_)
+                        | Op::CompiledRegex(_)
+                )
+            })
+            .count();
         let out = nodes.len();
         nodes.push(FilterNode {
             cost,
@@ -476,6 +540,7 @@ impl CompiledFilter {
                 source: block.clone(),
                 id,
                 values,
+                compute_ops,
             },
         });
         out
@@ -594,11 +659,21 @@ impl CompiledFilter {
                     None => empty(n)?,
                 }
             }
-            Plan::Leaf { source, id, values } => {
+            Plan::Leaf {
+                source,
+                id,
+                values,
+                compute_ops,
+            } => {
                 let node = &source.nodes[*id];
-                if !node.active_safe
-                    && let Some(mask) = active
-                    && mask.active_count() < n
+                if let Some(mask) = active
+                    && should_compact_leaf(
+                        node.active_safe,
+                        *compute_ops,
+                        values.used_slots.len(),
+                        mask.active_count(),
+                        n,
+                    )
                 {
                     let count = mask.active_count();
                     let _indices = admit(count.saturating_mul(size_of::<u32>()))?;
