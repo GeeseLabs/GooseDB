@@ -14,12 +14,11 @@ WithCtesExec
       └─ HashJoinExec (Inner): on=[c_customer_sk = ctr_customer_sk], pruned_cols=(1+0), build=right
          ├─ MorselScanExec: customer projection=[c_customer_sk, c_customer_id]
          └─ HashJoinExec (Inner): on=[ctr_store_sk = s_store_sk], pruned_cols=(1+0), build=right
-            ├─ ProjectExec
-            │  └─ HashJoinExec (Inner): on=[ctr_store_sk = __subquery_3], filter=(CAST(ctr_total_return AS Float64) > CASE WHEN (__subquery_4 IS NULL) THEN NULL ELSE __subquery_2 END), pruned_cols=(2+0), build=right
-            │     ├─ CteRefExec 1
-            │     └─ ProjectExec
-            │        └─ HashAggExec (Single): keys=[ctr_store_sk AS __subquery_0], aggs=[AVG(ctr_total_return)]
-            │           └─ CteRefExec 1
+            ├─ HashJoinExec (Inner): on=[ctr_store_sk = __subquery_3], filter=(CAST(ctr_total_return AS Float64) > CASE WHEN (__subquery_4 IS NULL) THEN NULL ELSE __subquery_2 END), pruned_cols=(2+0), build=right
+            │  ├─ CteRefExec 1
+            │  └─ ProjectExec
+            │     └─ HashAggExec (Single): keys=[ctr_store_sk AS __subquery_0], aggs=[AVG(ctr_total_return)]
+            │        └─ CteRefExec 1
             └─ MorselScanExec: store projection=[s_store_sk], filters=[(s_state = 'TN')]
 
 === DS01 w=16 ===
@@ -40,15 +39,14 @@ WithCtesExec
             ├─ HashJoinExec (Inner): on=[c_customer_sk = ctr_customer_sk], pruned_cols=(1+1), build=right
             │  ├─ MorselScanExec: customer projection=[c_customer_sk, c_customer_id]
             │  └─ ShuffleExchangeExec: Broadcast
-            │     └─ ProjectExec
-            │        └─ HashJoinExec (Inner): on=[ctr_store_sk = __subquery_3], filter=(CAST(ctr_total_return AS Float64) > CASE WHEN (__subquery_4 IS NULL) THEN NULL ELSE __subquery_2 END), pruned_cols=(2+0), build=right
-            │           ├─ ShuffleExchangeExec: Hash([ctr_store_sk], 16)
-            │           │  └─ CteRefExec 1
-            │           └─ ProjectExec
-            │              └─ HashAggExec (Final): keys=[__subquery_0], aggs=[AVG(ctr_total_return)]
-            │                 └─ ShuffleExchangeExec: Hash([__subquery_0], 16)
-            │                    └─ HashAggExec (Partial): keys=[ctr_store_sk AS __subquery_0], aggs=[AVG(ctr_total_return)]
-            │                       └─ CteRefExec 1
+            │     └─ HashJoinExec (Inner): on=[ctr_store_sk = __subquery_3], filter=(CAST(ctr_total_return AS Float64) > CASE WHEN (__subquery_4 IS NULL) THEN NULL ELSE __subquery_2 END), pruned_cols=(2+0), build=right
+            │        ├─ ShuffleExchangeExec: Hash([ctr_store_sk], 16)
+            │        │  └─ CteRefExec 1
+            │        └─ ProjectExec
+            │           └─ HashAggExec (Final): keys=[__subquery_0], aggs=[AVG(ctr_total_return)]
+            │              └─ ShuffleExchangeExec: Hash([__subquery_0], 16)
+            │                 └─ HashAggExec (Partial): keys=[ctr_store_sk AS __subquery_0], aggs=[AVG(ctr_total_return)]
+            │                    └─ CteRefExec 1
             └─ ShuffleExchangeExec: Broadcast
                └─ MorselScanExec: store projection=[s_store_sk], filters=[(s_state = 'TN')]
 
@@ -182,14 +180,13 @@ WithCtesExec
                ├─ HashJoinExec (Inner): on=[customer_id = customer_id], pruned_cols=(9+1), build=right
                │  ├─ HashJoinExec (Inner): on=[customer_id = customer_id], pruned_cols=(8+1), build=right
                │  │  ├─ HashJoinExec (Inner): on=[customer_id = customer_id], pruned_cols=(7+1), build=right
-               │  │  │  ├─ ProjectExec
-               │  │  │  │  └─ HashJoinExec (Inner): on=[customer_id = customer_id], pruned_cols=(2+5), build=right
-               │  │  │  │     ├─ FilterExec
-               │  │  │  │     │  └─ ProjectExec
-               │  │  │  │     │     └─ CteRefExec 1
-               │  │  │  │     └─ ProjectExec
-               │  │  │  │        └─ FilterExec
-               │  │  │  │           └─ CteRefExec 1
+               │  │  │  ├─ HashJoinExec (Inner): on=[customer_id = customer_id], pruned_cols=(2+5), build=right
+               │  │  │  │  ├─ FilterExec
+               │  │  │  │  │  └─ ProjectExec
+               │  │  │  │  │     └─ CteRefExec 1
+               │  │  │  │  └─ ProjectExec
+               │  │  │  │     └─ FilterExec
+               │  │  │  │        └─ CteRefExec 1
                │  │  │  └─ ProjectExec
                │  │  │     └─ FilterExec
                │  │  │        └─ ProjectExec
@@ -262,15 +259,14 @@ WithCtesExec
                   ├─ HashJoinExec (Inner): on=[customer_id = customer_id], pruned_cols=(9+1), build=right
                   │  ├─ HashJoinExec (Inner): on=[customer_id = customer_id], build=right
                   │  │  ├─ HashJoinExec (Inner): on=[customer_id = customer_id], pruned_cols=(3+1), build=right
-                  │  │  │  ├─ ProjectExec
-                  │  │  │  │  └─ HashJoinExec (Inner): on=[customer_id = customer_id], pruned_cols=(1+2), build=right
-                  │  │  │  │     ├─ ProjectExec
-                  │  │  │  │     │  └─ FilterExec
-                  │  │  │  │     │     └─ ProjectExec
-                  │  │  │  │     │        └─ CteRefExec 1
-                  │  │  │  │     └─ FilterExec
-                  │  │  │  │        └─ ProjectExec
-                  │  │  │  │           └─ CteRefExec 1
+                  │  │  │  ├─ HashJoinExec (Inner): on=[customer_id = customer_id], pruned_cols=(1+2), build=right
+                  │  │  │  │  ├─ ProjectExec
+                  │  │  │  │  │  └─ FilterExec
+                  │  │  │  │  │     └─ ProjectExec
+                  │  │  │  │  │        └─ CteRefExec 1
+                  │  │  │  │  └─ FilterExec
+                  │  │  │  │     └─ ProjectExec
+                  │  │  │  │        └─ CteRefExec 1
                   │  │  │  └─ ProjectExec
                   │  │  │     └─ FilterExec
                   │  │  │        └─ ProjectExec
@@ -311,27 +307,25 @@ TopNExec: fetch=100, [channel ASC NULLS FIRST, id ASC NULLS FIRST]
                │  └─ HashAggExec (Single): keys=[cp_catalog_page_id], aggs=[SUM(sales_price), SUM(profit), SUM(return_amt), SUM(net_loss)]
                │     └─ HashJoinExec (Inner): on=[cp_catalog_page_sk = page_sk], pruned_cols=(1+4), build=right
                │        ├─ MorselScanExec: catalog_page projection=[cp_catalog_page_sk, cp_catalog_page_id]
-               │        └─ ProjectExec
-               │           └─ HashJoinExec (Inner): on=[date_sk = d_date_sk], pruned_cols=(5+0), build=right
-               │              ├─ UnionExec
-               │              │  ├─ ProjectExec
-               │              │  │  └─ MorselScanExec: catalog_sales projection=[cs_sold_date_sk, cs_catalog_page_sk, cs_ext_sales_price, cs_net_profit]
-               │              │  └─ ProjectExec
-               │              │     └─ MorselScanExec: catalog_returns projection=[cr_returned_date_sk, cr_catalog_page_sk, cr_return_amount, cr_net_loss]
-               │              └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_date BETWEEN DATE '2000-08-23' AND DATE '2000-09-06')]
+               │        └─ HashJoinExec (Inner): on=[date_sk = d_date_sk], pruned_cols=(5+0), build=right
+               │           ├─ UnionExec
+               │           │  ├─ ProjectExec
+               │           │  │  └─ MorselScanExec: catalog_sales projection=[cs_sold_date_sk, cs_catalog_page_sk, cs_ext_sales_price, cs_net_profit]
+               │           │  └─ ProjectExec
+               │           │     └─ MorselScanExec: catalog_returns projection=[cr_returned_date_sk, cr_catalog_page_sk, cr_return_amount, cr_net_loss]
+               │           └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_date BETWEEN DATE '2000-08-23' AND DATE '2000-09-06')]
                └─ ProjectExec
                   └─ HashAggExec (Single): keys=[web_site_id], aggs=[SUM(sales_price), SUM(profit), SUM(return_amt), SUM(net_loss)]
                      └─ HashJoinExec (Inner): on=[wsr_web_site_sk = web_site_sk], pruned_cols=(4+1), build=right
-                        ├─ ProjectExec
-                        │  └─ HashJoinExec (Inner): on=[date_sk = d_date_sk], pruned_cols=(5+0), build=right
-                        │     ├─ UnionExec
-                        │     │  ├─ ProjectExec
-                        │     │  │  └─ MorselScanExec: web_sales projection=[ws_sold_date_sk, ws_web_site_sk, ws_ext_sales_price, ws_net_profit]
-                        │     │  └─ ProjectExec
-                        │     │     └─ HashJoinExec (Right): on=[ws_item_sk = wr_item_sk, ws_order_number = wr_order_number], pruned_cols=(1+3), build=right
-                        │     │        ├─ MorselScanExec: web_sales projection=[ws_item_sk, ws_web_site_sk, ws_order_number]
-                        │     │        └─ MorselScanExec: web_returns projection=[wr_returned_date_sk, wr_item_sk, wr_order_number, wr_return_amt, wr_net_loss]
-                        │     └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_date BETWEEN DATE '2000-08-23' AND DATE '2000-09-06')]
+                        ├─ HashJoinExec (Inner): on=[date_sk = d_date_sk], pruned_cols=(5+0), build=right
+                        │  ├─ UnionExec
+                        │  │  ├─ ProjectExec
+                        │  │  │  └─ MorselScanExec: web_sales projection=[ws_sold_date_sk, ws_web_site_sk, ws_ext_sales_price, ws_net_profit]
+                        │  │  └─ ProjectExec
+                        │  │     └─ HashJoinExec (Right): on=[ws_item_sk = wr_item_sk, ws_order_number = wr_order_number], pruned_cols=(1+3), build=right
+                        │  │        ├─ MorselScanExec: web_sales projection=[ws_item_sk, ws_web_site_sk, ws_order_number]
+                        │  │        └─ MorselScanExec: web_returns projection=[wr_returned_date_sk, wr_item_sk, wr_order_number, wr_return_amt, wr_net_loss]
+                        │  └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_date BETWEEN DATE '2000-08-23' AND DATE '2000-09-06')]
                         └─ MorselScanExec: web_site projection=[web_site_sk, web_site_id]
 
 === DS05 w=16 ===
@@ -367,33 +361,31 @@ TopNExec: fetch=100, [channel ASC NULLS FIRST, id ASC NULLS FIRST]
                         │           └─ HashJoinExec (Inner): on=[cp_catalog_page_sk = page_sk], pruned_cols=(1+4), build=right
                         │              ├─ MorselScanExec: catalog_page projection=[cp_catalog_page_sk, cp_catalog_page_id]
                         │              └─ ShuffleExchangeExec: Broadcast
-                        │                 └─ ProjectExec
-                        │                    └─ HashJoinExec (Inner): on=[date_sk = d_date_sk], pruned_cols=(5+0), build=right
-                        │                       ├─ UnionExec
-                        │                       │  ├─ ProjectExec
-                        │                       │  │  └─ MorselScanExec: catalog_sales projection=[cs_sold_date_sk, cs_catalog_page_sk, cs_ext_sales_price, cs_net_profit]
-                        │                       │  └─ ProjectExec
-                        │                       │     └─ MorselScanExec: catalog_returns projection=[cr_returned_date_sk, cr_catalog_page_sk, cr_return_amount, cr_net_loss]
-                        │                       └─ ShuffleExchangeExec: Broadcast
-                        │                          └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_date BETWEEN DATE '2000-08-23' AND DATE '2000-09-06')]
+                        │                 └─ HashJoinExec (Inner): on=[date_sk = d_date_sk], pruned_cols=(5+0), build=right
+                        │                    ├─ UnionExec
+                        │                    │  ├─ ProjectExec
+                        │                    │  │  └─ MorselScanExec: catalog_sales projection=[cs_sold_date_sk, cs_catalog_page_sk, cs_ext_sales_price, cs_net_profit]
+                        │                    │  └─ ProjectExec
+                        │                    │     └─ MorselScanExec: catalog_returns projection=[cr_returned_date_sk, cr_catalog_page_sk, cr_return_amount, cr_net_loss]
+                        │                    └─ ShuffleExchangeExec: Broadcast
+                        │                       └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_date BETWEEN DATE '2000-08-23' AND DATE '2000-09-06')]
                         └─ ProjectExec
                            └─ HashAggExec (Final): keys=[web_site_id], aggs=[SUM(sales_price), SUM(profit), SUM(return_amt), SUM(net_loss)]
                               └─ ShuffleExchangeExec: Hash([web_site_id], 16)
                                  └─ HashAggExec (Partial): keys=[web_site_id], aggs=[SUM(sales_price), SUM(profit), SUM(return_amt), SUM(net_loss)]
                                     └─ HashJoinExec (Inner): on=[wsr_web_site_sk = web_site_sk], pruned_cols=(4+1), build=right
-                                       ├─ ProjectExec
-                                       │  └─ HashJoinExec (Inner): on=[date_sk = d_date_sk], pruned_cols=(5+0), build=right
-                                       │     ├─ UnionExec
-                                       │     │  ├─ ProjectExec
-                                       │     │  │  └─ MorselScanExec: web_sales projection=[ws_sold_date_sk, ws_web_site_sk, ws_ext_sales_price, ws_net_profit]
-                                       │     │  └─ ProjectExec
-                                       │     │     └─ HashJoinExec (Right): on=[ws_item_sk = wr_item_sk, ws_order_number = wr_order_number], pruned_cols=(1+3), build=right
-                                       │     │        ├─ ShuffleExchangeExec: Hash([ws_item_sk, ws_order_number], 16)
-                                       │     │        │  └─ MorselScanExec: web_sales projection=[ws_item_sk, ws_web_site_sk, ws_order_number]
-                                       │     │        └─ ShuffleExchangeExec: Hash([wr_item_sk, wr_order_number], 16)
-                                       │     │           └─ MorselScanExec: web_returns projection=[wr_returned_date_sk, wr_item_sk, wr_order_number, wr_return_amt, wr_net_loss]
-                                       │     └─ ShuffleExchangeExec: Broadcast
-                                       │        └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_date BETWEEN DATE '2000-08-23' AND DATE '2000-09-06')]
+                                       ├─ HashJoinExec (Inner): on=[date_sk = d_date_sk], pruned_cols=(5+0), build=right
+                                       │  ├─ UnionExec
+                                       │  │  ├─ ProjectExec
+                                       │  │  │  └─ MorselScanExec: web_sales projection=[ws_sold_date_sk, ws_web_site_sk, ws_ext_sales_price, ws_net_profit]
+                                       │  │  └─ ProjectExec
+                                       │  │     └─ HashJoinExec (Right): on=[ws_item_sk = wr_item_sk, ws_order_number = wr_order_number], pruned_cols=(1+3), build=right
+                                       │  │        ├─ ShuffleExchangeExec: Hash([ws_item_sk, ws_order_number], 16)
+                                       │  │        │  └─ MorselScanExec: web_sales projection=[ws_item_sk, ws_web_site_sk, ws_order_number]
+                                       │  │        └─ ShuffleExchangeExec: Hash([wr_item_sk, wr_order_number], 16)
+                                       │  │           └─ MorselScanExec: web_returns projection=[wr_returned_date_sk, wr_item_sk, wr_order_number, wr_return_amt, wr_net_loss]
+                                       │  └─ ShuffleExchangeExec: Broadcast
+                                       │     └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_date BETWEEN DATE '2000-08-23' AND DATE '2000-09-06')]
                                        └─ ShuffleExchangeExec: Broadcast
                                           └─ MorselScanExec: web_site projection=[web_site_sk, web_site_id]
 
@@ -1351,14 +1343,13 @@ WithCtesExec
          └─ FilterExec
             └─ HashJoinExec (Inner): on=[customer_id = customer_id], pruned_cols=(7+1), build=right
                ├─ HashJoinExec (Inner): on=[customer_id = customer_id], pruned_cols=(7+1), build=right
-               │  ├─ ProjectExec
-               │  │  └─ HashJoinExec (Inner): on=[customer_id = customer_id], pruned_cols=(2+5), build=right
-               │  │     ├─ FilterExec
-               │  │     │  └─ ProjectExec
-               │  │     │     └─ CteRefExec 1
-               │  │     └─ ProjectExec
-               │  │        └─ FilterExec
-               │  │           └─ CteRefExec 1
+               │  ├─ HashJoinExec (Inner): on=[customer_id = customer_id], pruned_cols=(2+5), build=right
+               │  │  ├─ FilterExec
+               │  │  │  └─ ProjectExec
+               │  │  │     └─ CteRefExec 1
+               │  │  └─ ProjectExec
+               │  │     └─ FilterExec
+               │  │        └─ CteRefExec 1
                │  └─ ProjectExec
                │     └─ FilterExec
                │        └─ ProjectExec
@@ -1406,14 +1397,13 @@ WithCtesExec
             └─ FilterExec
                └─ HashJoinExec (Inner): on=[customer_id = customer_id], pruned_cols=(7+1), build=right
                   ├─ HashJoinExec (Inner): on=[customer_id = customer_id], pruned_cols=(7+1), build=right
-                  │  ├─ ProjectExec
-                  │  │  └─ HashJoinExec (Inner): on=[customer_id = customer_id], pruned_cols=(5+2), build=right
-                  │  │     ├─ ProjectExec
-                  │  │     │  └─ FilterExec
-                  │  │     │     └─ CteRefExec 1
-                  │  │     └─ FilterExec
-                  │  │        └─ ProjectExec
-                  │  │           └─ CteRefExec 1
+                  │  ├─ HashJoinExec (Inner): on=[customer_id = customer_id], pruned_cols=(5+2), build=right
+                  │  │  ├─ ProjectExec
+                  │  │  │  └─ FilterExec
+                  │  │  │     └─ CteRefExec 1
+                  │  │  └─ FilterExec
+                  │  │     └─ ProjectExec
+                  │  │        └─ CteRefExec 1
                   │  └─ ProjectExec
                   │     └─ FilterExec
                   │        └─ ProjectExec
@@ -2583,12 +2573,11 @@ WithCtesExec
    └─ TopNExec: fetch=100, [c_customer_id ASC NULLS FIRST, c_salutation ASC NULLS FIRST, c_first_name ASC NULLS FIRST, c_last_name ASC NULLS FIRST, c_preferred_cust_flag ASC NULLS FIRST, c_birth_day ASC NULLS FIRST, c_birth_month ASC NULLS FIRST, c_birth_year ASC NULLS FIRST, c_birth_country ASC NULLS FIRST, c_login ASC NULLS FIRST, c_email_address ASC NULLS FIRST, c_last_review_date_sk ASC NULLS FIRST, ctr_total_return ASC NULLS FIRST]
       └─ ProjectExec
          └─ HashJoinExec (Inner): on=[ctr_state = __subquery_3], filter=(CAST(ctr_total_return AS Float64) > CASE WHEN (__subquery_4 IS NULL) THEN NULL ELSE __subquery_2 END), pruned_cols=(13+0), build=right
-            ├─ ProjectExec
-            │  └─ HashJoinExec (Inner): on=[ctr_customer_sk = c_customer_sk], pruned_cols=(2+12), build=right
-            │     ├─ CteRefExec 1
-            │     └─ HashJoinExec (Inner): on=[c_current_addr_sk = ca_address_sk], pruned_cols=(13+0), build=right
-            │        ├─ MorselScanExec: customer projection=[c_customer_sk, c_customer_id, c_current_addr_sk, c_salutation, c_first_name, c_last_name, c_preferred_cust_flag, c_birth_day, c_birth_month, c_birth_year, c_birth_country, c_login, c_email_address, c_last_review_date_sk]
-            │        └─ MorselScanExec: customer_address projection=[ca_address_sk], filters=[(ca_state = 'GA')]
+            ├─ HashJoinExec (Inner): on=[ctr_customer_sk = c_customer_sk], pruned_cols=(2+12), build=right
+            │  ├─ CteRefExec 1
+            │  └─ HashJoinExec (Inner): on=[c_current_addr_sk = ca_address_sk], pruned_cols=(13+0), build=right
+            │     ├─ MorselScanExec: customer projection=[c_customer_sk, c_customer_id, c_current_addr_sk, c_salutation, c_first_name, c_last_name, c_preferred_cust_flag, c_birth_day, c_birth_month, c_birth_year, c_birth_country, c_login, c_email_address, c_last_review_date_sk]
+            │     └─ MorselScanExec: customer_address projection=[ca_address_sk], filters=[(ca_state = 'GA')]
             └─ ProjectExec
                └─ HashAggExec (Single): keys=[ctr_state AS __subquery_0], aggs=[AVG(ctr_total_return)]
                   └─ CteRefExec 1
@@ -2614,14 +2603,13 @@ WithCtesExec
          └─ ProjectExec
             └─ HashJoinExec (Inner): on=[ctr_state = __subquery_3], filter=(CAST(ctr_total_return AS Float64) > CASE WHEN (__subquery_4 IS NULL) THEN NULL ELSE __subquery_2 END), pruned_cols=(13+0), build=right
                ├─ ShuffleExchangeExec: Hash([ctr_state], 16)
-               │  └─ ProjectExec
-               │     └─ HashJoinExec (Inner): on=[ctr_customer_sk = c_customer_sk], pruned_cols=(2+12), build=right
-               │        ├─ CteRefExec 1
-               │        └─ ShuffleExchangeExec: Hash([c_customer_sk], 16)
-               │           └─ HashJoinExec (Inner): on=[c_current_addr_sk = ca_address_sk], pruned_cols=(13+0), build=right
-               │              ├─ MorselScanExec: customer projection=[c_customer_sk, c_customer_id, c_current_addr_sk, c_salutation, c_first_name, c_last_name, c_preferred_cust_flag, c_birth_day, c_birth_month, c_birth_year, c_birth_country, c_login, c_email_address, c_last_review_date_sk]
-               │              └─ ShuffleExchangeExec: Broadcast
-               │                 └─ MorselScanExec: customer_address projection=[ca_address_sk], filters=[(ca_state = 'GA')]
+               │  └─ HashJoinExec (Inner): on=[ctr_customer_sk = c_customer_sk], pruned_cols=(2+12), build=right
+               │     ├─ CteRefExec 1
+               │     └─ ShuffleExchangeExec: Hash([c_customer_sk], 16)
+               │        └─ HashJoinExec (Inner): on=[c_current_addr_sk = ca_address_sk], pruned_cols=(13+0), build=right
+               │           ├─ MorselScanExec: customer projection=[c_customer_sk, c_customer_id, c_current_addr_sk, c_salutation, c_first_name, c_last_name, c_preferred_cust_flag, c_birth_day, c_birth_month, c_birth_year, c_birth_country, c_login, c_email_address, c_last_review_date_sk]
+               │           └─ ShuffleExchangeExec: Broadcast
+               │              └─ MorselScanExec: customer_address projection=[ca_address_sk], filters=[(ca_state = 'GA')]
                └─ ProjectExec
                   └─ HashAggExec (Final): keys=[__subquery_0], aggs=[AVG(ctr_total_return)]
                      └─ ShuffleExchangeExec: Hash([__subquery_0], 16)
@@ -2660,21 +2648,19 @@ WithCtesExec
                   ├─ ProjectExec
                   │  └─ FilterExec
                   │     └─ CteRefExec 1
-                  └─ ProjectExec
-                     └─ HashJoinExec (Inner): on=[ca_county = ca_county], pruned_cols=(2+3), build=right
-                        ├─ FilterExec
-                        │  └─ CteRefExec 1
-                        └─ HashJoinExec (Inner): on=[ca_county = ca_county], pruned_cols=(1+3), build=right
-                           ├─ ProjectExec
-                           │  └─ FilterExec
-                           │     └─ CteRefExec 2
+                  └─ HashJoinExec (Inner): on=[ca_county = ca_county], pruned_cols=(2+3), build=right
+                     ├─ FilterExec
+                     │  └─ CteRefExec 1
+                     └─ HashJoinExec (Inner): on=[ca_county = ca_county], pruned_cols=(1+3), build=right
+                        ├─ ProjectExec
+                        │  └─ FilterExec
+                        │     └─ CteRefExec 2
+                        └─ HashJoinExec (Inner): on=[ca_county = ca_county], pruned_cols=(2+1), build=right
+                           ├─ FilterExec
+                           │  └─ CteRefExec 2
                            └─ ProjectExec
-                              └─ HashJoinExec (Inner): on=[ca_county = ca_county], pruned_cols=(2+1), build=right
-                                 ├─ FilterExec
-                                 │  └─ CteRefExec 2
-                                 └─ ProjectExec
-                                    └─ FilterExec
-                                       └─ CteRefExec 2
+                              └─ FilterExec
+                                 └─ CteRefExec 2
 
 === DS31 w=16 ===
 WithCtesExec
@@ -2714,28 +2700,27 @@ WithCtesExec
                   ├─ FilterExec
                   │  └─ CteRefExec 2
                   └─ ShuffleExchangeExec: Broadcast
-                     └─ ProjectExec
-                        └─ HashJoinExec (Inner): on=[ca_county = ca_county], pruned_cols=(2+5), build=right
-                           ├─ FilterExec
-                           │  └─ CteRefExec 1
-                           └─ ShuffleExchangeExec: Broadcast
-                              └─ HashJoinExec (Inner): on=[ca_county = ca_county], pruned_cols=(1+4), build=right
-                                 ├─ ProjectExec
-                                 │  └─ FilterExec
-                                 │     └─ CteRefExec 2
-                                 └─ ShuffleExchangeExec: Broadcast
-                                    └─ HashJoinExec (Inner): on=[ca_county = ca_county], pruned_cols=(1+3), build=right
-                                       ├─ ProjectExec
-                                       │  └─ FilterExec
-                                       │     └─ CteRefExec 2
-                                       └─ ShuffleExchangeExec: Broadcast
-                                          └─ HashJoinExec (Inner): on=[ca_county = ca_county], pruned_cols=(1+2), build=right
-                                             ├─ ProjectExec
-                                             │  └─ FilterExec
-                                             │     └─ CteRefExec 1
-                                             └─ ProjectExec
-                                                └─ FilterExec
-                                                   └─ CteRefExec 1
+                     └─ HashJoinExec (Inner): on=[ca_county = ca_county], pruned_cols=(2+5), build=right
+                        ├─ FilterExec
+                        │  └─ CteRefExec 1
+                        └─ ShuffleExchangeExec: Broadcast
+                           └─ HashJoinExec (Inner): on=[ca_county = ca_county], pruned_cols=(1+4), build=right
+                              ├─ ProjectExec
+                              │  └─ FilterExec
+                              │     └─ CteRefExec 2
+                              └─ ShuffleExchangeExec: Broadcast
+                                 └─ HashJoinExec (Inner): on=[ca_county = ca_county], pruned_cols=(1+3), build=right
+                                    ├─ ProjectExec
+                                    │  └─ FilterExec
+                                    │     └─ CteRefExec 2
+                                    └─ ShuffleExchangeExec: Broadcast
+                                       └─ HashJoinExec (Inner): on=[ca_county = ca_county], pruned_cols=(1+2), build=right
+                                          ├─ ProjectExec
+                                          │  └─ FilterExec
+                                          │     └─ CteRefExec 1
+                                          └─ ProjectExec
+                                             └─ FilterExec
+                                                └─ CteRefExec 1
 
 === DS32 w=1 ===
 LimitExec: skip=0, fetch=100
@@ -3386,20 +3371,19 @@ WithCtesExec
             └─ ProjectExec
                └─ HashJoinExec (Inner): on=[i_item_sk = item_sk], pruned_cols=(1+2), build=right
                   ├─ MorselScanExec: item projection=[i_item_sk, i_product_name]
-                  └─ ProjectExec
-                     └─ HashJoinExec (Inner): on=[rnk = rnk], pruned_cols=(2+1), build=right
-                        ├─ ProjectExec
-                        │  └─ FilterExec
-                        │     └─ WindowExec: [RANK() OVER (ORDER BY rank_col ASC NULLS LAST) AS __col_0_window], partition_limit=10
-                        │        └─ ProjectExec
-                        │           └─ FilterExec
-                        │              └─ CteRefExec 1
-                        └─ ProjectExec
-                           └─ FilterExec
-                              └─ WindowExec: [RANK() OVER (ORDER BY rank_col DESC NULLS LAST) AS __col_1_window], partition_limit=10
-                                 └─ ProjectExec
-                                    └─ FilterExec
-                                       └─ CteRefExec 1
+                  └─ HashJoinExec (Inner): on=[rnk = rnk], pruned_cols=(2+1), build=right
+                     ├─ ProjectExec
+                     │  └─ FilterExec
+                     │     └─ WindowExec: [RANK() OVER (ORDER BY rank_col ASC NULLS LAST) AS __col_0_window], partition_limit=10
+                     │        └─ ProjectExec
+                     │           └─ FilterExec
+                     │              └─ CteRefExec 1
+                     └─ ProjectExec
+                        └─ FilterExec
+                           └─ WindowExec: [RANK() OVER (ORDER BY rank_col DESC NULLS LAST) AS __col_1_window], partition_limit=10
+                              └─ ProjectExec
+                                 └─ FilterExec
+                                    └─ CteRefExec 1
 
 === DS44 w=16 ===
 WithCtesExec
@@ -3427,27 +3411,26 @@ WithCtesExec
                      └─ HashJoinExec (Inner): on=[i_item_sk = item_sk], pruned_cols=(1+2), build=right
                         ├─ MorselScanExec: item projection=[i_item_sk, i_product_name]
                         └─ ShuffleExchangeExec: Broadcast
-                           └─ ProjectExec
-                              └─ HashJoinExec (Inner): on=[rnk = rnk], pruned_cols=(2+1), build=right
-                                 ├─ ProjectExec
-                                 │  └─ FilterExec
-                                 │     └─ WindowExec: [RANK() OVER (ORDER BY rank_col ASC NULLS LAST) AS __col_0_window], partition_limit=10
-                                 │        └─ ShuffleExchangeExec: Single
-                                 │           └─ ProjectExec
-                                 │              └─ WindowExec (Partial): [RANK() OVER (ORDER BY rank_col ASC NULLS LAST) AS __local_window_rank], partition_limit=10
-                                 │                 └─ ProjectExec
-                                 │                    └─ FilterExec
-                                 │                       └─ CteRefExec 1
-                                 └─ ShuffleExchangeExec: Broadcast
-                                    └─ ProjectExec
-                                       └─ FilterExec
-                                          └─ WindowExec: [RANK() OVER (ORDER BY rank_col DESC NULLS LAST) AS __col_1_window], partition_limit=10
-                                             └─ ShuffleExchangeExec: Single
-                                                └─ ProjectExec
-                                                   └─ WindowExec (Partial): [RANK() OVER (ORDER BY rank_col DESC NULLS LAST) AS __local_window_rank], partition_limit=10
-                                                      └─ ProjectExec
-                                                         └─ FilterExec
-                                                            └─ CteRefExec 1
+                           └─ HashJoinExec (Inner): on=[rnk = rnk], pruned_cols=(2+1), build=right
+                              ├─ ProjectExec
+                              │  └─ FilterExec
+                              │     └─ WindowExec: [RANK() OVER (ORDER BY rank_col ASC NULLS LAST) AS __col_0_window], partition_limit=10
+                              │        └─ ShuffleExchangeExec: Single
+                              │           └─ ProjectExec
+                              │              └─ WindowExec (Partial): [RANK() OVER (ORDER BY rank_col ASC NULLS LAST) AS __local_window_rank], partition_limit=10
+                              │                 └─ ProjectExec
+                              │                    └─ FilterExec
+                              │                       └─ CteRefExec 1
+                              └─ ShuffleExchangeExec: Broadcast
+                                 └─ ProjectExec
+                                    └─ FilterExec
+                                       └─ WindowExec: [RANK() OVER (ORDER BY rank_col DESC NULLS LAST) AS __col_1_window], partition_limit=10
+                                          └─ ShuffleExchangeExec: Single
+                                             └─ ProjectExec
+                                                └─ WindowExec (Partial): [RANK() OVER (ORDER BY rank_col DESC NULLS LAST) AS __local_window_rank], partition_limit=10
+                                                   └─ ProjectExec
+                                                      └─ FilterExec
+                                                         └─ CteRefExec 1
 
 === DS45 w=1 ===
 TopNExec: fetch=100, [ca_zip ASC NULLS LAST, ca_city ASC NULLS LAST]
@@ -3506,21 +3489,20 @@ TopNExec: fetch=100, [c_last_name ASC NULLS FIRST, c_first_name ASC NULLS FIRST,
 └─ ProjectExec
    └─ HashJoinExec (Inner): on=[ca_address_sk = c_current_addr_sk], filter=(ca_city != bought_city), pruned_cols=(1+6), build=right
       ├─ MorselScanExec: customer_address projection=[ca_address_sk, ca_city]
-      └─ ProjectExec
-         └─ HashJoinExec (Inner): on=[c_customer_sk = ss_customer_sk], pruned_cols=(3+4), build=right
-            ├─ MorselScanExec: customer projection=[c_customer_sk, c_current_addr_sk, c_first_name, c_last_name]
-            └─ ProjectExec
-               └─ HashAggExec (Single): keys=[ss_ticket_number, ss_customer_sk, ss_addr_sk, ca_city], aggs=[SUM(ss_coupon_amt), SUM(ss_net_profit)]
-                  └─ HashJoinExec (Inner): on=[ca_address_sk = ss_addr_sk], pruned_cols=(1+5), build=right
-                     ├─ MorselScanExec: customer_address projection=[ca_address_sk, ca_city]
-                     └─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk], pruned_cols=(5+0), build=right
-                        ├─ HashJoinExec (Inner): on=[ss_hdemo_sk = hd_demo_sk], pruned_cols=(6+0), build=right
-                        │  ├─ HashJoinExec (Inner): on=[ss_sold_date_sk = d_date_sk], pruned_cols=(7+0), build=right
-                        │  │  ├─ MorselScanExec: store_sales projection=[ss_sold_date_sk, ss_customer_sk, ss_hdemo_sk, ss_addr_sk, ss_store_sk, ss_ticket_number, ss_coupon_amt, ss_net_profit]
-                        │  │  └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_dow IN (6, 0)), (d_year IN (1999, 2000, 2001)), (d_dow >= 0), (d_dow <= 6), (d_year >= 1999), (d_year <= 2001)]
-                        │  └─ FilterExec
-                        │     └─ MorselScanExec: household_demographics projection=[hd_demo_sk, hd_dep_count, hd_vehicle_count], filters=[((hd_dep_count = 4) OR (hd_vehicle_count = 3))]
-                        └─ MorselScanExec: store projection=[s_store_sk], filters=[(s_city IN ('Fairview', 'Midway')), (s_city >= 'Fairview'), (s_city <= 'Midway')]
+      └─ HashJoinExec (Inner): on=[c_customer_sk = ss_customer_sk], pruned_cols=(3+4), build=right
+         ├─ MorselScanExec: customer projection=[c_customer_sk, c_current_addr_sk, c_first_name, c_last_name]
+         └─ ProjectExec
+            └─ HashAggExec (Single): keys=[ss_ticket_number, ss_customer_sk, ss_addr_sk, ca_city], aggs=[SUM(ss_coupon_amt), SUM(ss_net_profit)]
+               └─ HashJoinExec (Inner): on=[ca_address_sk = ss_addr_sk], pruned_cols=(1+5), build=right
+                  ├─ MorselScanExec: customer_address projection=[ca_address_sk, ca_city]
+                  └─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk], pruned_cols=(5+0), build=right
+                     ├─ HashJoinExec (Inner): on=[ss_hdemo_sk = hd_demo_sk], pruned_cols=(6+0), build=right
+                     │  ├─ HashJoinExec (Inner): on=[ss_sold_date_sk = d_date_sk], pruned_cols=(7+0), build=right
+                     │  │  ├─ MorselScanExec: store_sales projection=[ss_sold_date_sk, ss_customer_sk, ss_hdemo_sk, ss_addr_sk, ss_store_sk, ss_ticket_number, ss_coupon_amt, ss_net_profit]
+                     │  │  └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_dow IN (6, 0)), (d_year IN (1999, 2000, 2001)), (d_dow >= 0), (d_dow <= 6), (d_year >= 1999), (d_year <= 2001)]
+                     │  └─ FilterExec
+                     │     └─ MorselScanExec: household_demographics projection=[hd_demo_sk, hd_dep_count, hd_vehicle_count], filters=[((hd_dep_count = 4) OR (hd_vehicle_count = 3))]
+                     └─ MorselScanExec: store projection=[s_store_sk], filters=[(s_city IN ('Fairview', 'Midway')), (s_city >= 'Fairview'), (s_city <= 'Midway')]
 
 === DS46 w=16 ===
 TopNExec: fetch=100, [c_last_name ASC NULLS FIRST, c_first_name ASC NULLS FIRST, ca_city ASC NULLS FIRST, bought_city ASC NULLS FIRST, ss_ticket_number ASC NULLS FIRST]
@@ -3531,28 +3513,27 @@ TopNExec: fetch=100, [c_last_name ASC NULLS FIRST, c_first_name ASC NULLS FIRST,
             ├─ ShuffleExchangeExec: Hash([ca_address_sk], 16)
             │  └─ MorselScanExec: customer_address projection=[ca_address_sk, ca_city]
             └─ ShuffleExchangeExec: Hash([c_current_addr_sk], 16)
-               └─ ProjectExec
-                  └─ HashJoinExec (Inner): on=[c_customer_sk = ss_customer_sk], pruned_cols=(3+4), build=right
-                     ├─ ShuffleExchangeExec: Hash([c_customer_sk], 16)
-                     │  └─ MorselScanExec: customer projection=[c_customer_sk, c_current_addr_sk, c_first_name, c_last_name]
-                     └─ ShuffleExchangeExec: Hash([ss_customer_sk], 16)
-                        └─ ProjectExec
-                           └─ HashAggExec (Single): keys=[ss_ticket_number, ss_customer_sk, ss_addr_sk, ca_city], aggs=[SUM(ss_coupon_amt), SUM(ss_net_profit)]
-                              └─ HashJoinExec (Inner): on=[ca_address_sk = ss_addr_sk], pruned_cols=(1+5), build=right
-                                 ├─ ShuffleExchangeExec: Hash([ca_address_sk], 16)
-                                 │  └─ MorselScanExec: customer_address projection=[ca_address_sk, ca_city]
-                                 └─ ShuffleExchangeExec: Hash([ss_addr_sk], 16)
-                                    └─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk], pruned_cols=(5+0), build=right
-                                       ├─ HashJoinExec (Inner): on=[ss_hdemo_sk = hd_demo_sk], pruned_cols=(6+0), build=right
-                                       │  ├─ HashJoinExec (Inner): on=[ss_sold_date_sk = d_date_sk], pruned_cols=(7+0), build=right
-                                       │  │  ├─ MorselScanExec: store_sales projection=[ss_sold_date_sk, ss_customer_sk, ss_hdemo_sk, ss_addr_sk, ss_store_sk, ss_ticket_number, ss_coupon_amt, ss_net_profit]
-                                       │  │  └─ ShuffleExchangeExec: Broadcast
-                                       │  │     └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_dow IN (6, 0)), (d_year IN (1999, 2000, 2001)), (d_dow >= 0), (d_dow <= 6), (d_year >= 1999), (d_year <= 2001)]
-                                       │  └─ ShuffleExchangeExec: Broadcast
-                                       │     └─ FilterExec
-                                       │        └─ MorselScanExec: household_demographics projection=[hd_demo_sk, hd_dep_count, hd_vehicle_count], filters=[((hd_dep_count = 4) OR (hd_vehicle_count = 3))]
-                                       └─ ShuffleExchangeExec: Broadcast
-                                          └─ MorselScanExec: store projection=[s_store_sk], filters=[(s_city IN ('Fairview', 'Midway')), (s_city >= 'Fairview'), (s_city <= 'Midway')]
+               └─ HashJoinExec (Inner): on=[c_customer_sk = ss_customer_sk], pruned_cols=(3+4), build=right
+                  ├─ ShuffleExchangeExec: Hash([c_customer_sk], 16)
+                  │  └─ MorselScanExec: customer projection=[c_customer_sk, c_current_addr_sk, c_first_name, c_last_name]
+                  └─ ShuffleExchangeExec: Hash([ss_customer_sk], 16)
+                     └─ ProjectExec
+                        └─ HashAggExec (Single): keys=[ss_ticket_number, ss_customer_sk, ss_addr_sk, ca_city], aggs=[SUM(ss_coupon_amt), SUM(ss_net_profit)]
+                           └─ HashJoinExec (Inner): on=[ca_address_sk = ss_addr_sk], pruned_cols=(1+5), build=right
+                              ├─ ShuffleExchangeExec: Hash([ca_address_sk], 16)
+                              │  └─ MorselScanExec: customer_address projection=[ca_address_sk, ca_city]
+                              └─ ShuffleExchangeExec: Hash([ss_addr_sk], 16)
+                                 └─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk], pruned_cols=(5+0), build=right
+                                    ├─ HashJoinExec (Inner): on=[ss_hdemo_sk = hd_demo_sk], pruned_cols=(6+0), build=right
+                                    │  ├─ HashJoinExec (Inner): on=[ss_sold_date_sk = d_date_sk], pruned_cols=(7+0), build=right
+                                    │  │  ├─ MorselScanExec: store_sales projection=[ss_sold_date_sk, ss_customer_sk, ss_hdemo_sk, ss_addr_sk, ss_store_sk, ss_ticket_number, ss_coupon_amt, ss_net_profit]
+                                    │  │  └─ ShuffleExchangeExec: Broadcast
+                                    │  │     └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_dow IN (6, 0)), (d_year IN (1999, 2000, 2001)), (d_dow >= 0), (d_dow <= 6), (d_year >= 1999), (d_year <= 2001)]
+                                    │  └─ ShuffleExchangeExec: Broadcast
+                                    │     └─ FilterExec
+                                    │        └─ MorselScanExec: household_demographics projection=[hd_demo_sk, hd_dep_count, hd_vehicle_count], filters=[((hd_dep_count = 4) OR (hd_vehicle_count = 3))]
+                                    └─ ShuffleExchangeExec: Broadcast
+                                       └─ MorselScanExec: store projection=[s_store_sk], filters=[(s_city IN ('Fairview', 'Midway')), (s_city >= 'Fairview'), (s_city <= 'Midway')]
 
 === DS47 w=1 ===
 WithCtesExec
@@ -3929,14 +3910,13 @@ TopNExec: fetch=100, [segment ASC NULLS FIRST, num_customers ASC NULLS FIRST, se
                      │  │                 └─ HashJoinExec (Inner): on=[c_customer_sk = customer_sk], pruned_cols=(2+0), build=right
                      │  │                    ├─ MorselScanExec: customer projection=[c_customer_sk, c_current_addr_sk]
                      │  │                    └─ HashJoinExec (Inner): on=[item_sk = i_item_sk], pruned_cols=(1+0), build=right
-                     │  │                       ├─ ProjectExec
-                     │  │                       │  └─ HashJoinExec (Inner): on=[sold_date_sk = d_date_sk], pruned_cols=(2+0), build=right
-                     │  │                       │     ├─ UnionExec
-                     │  │                       │     │  ├─ ProjectExec
-                     │  │                       │     │  │  └─ MorselScanExec: catalog_sales projection=[cs_sold_date_sk, cs_bill_customer_sk, cs_item_sk]
-                     │  │                       │     │  └─ ProjectExec
-                     │  │                       │     │     └─ MorselScanExec: web_sales projection=[ws_sold_date_sk, ws_item_sk, ws_bill_customer_sk]
-                     │  │                       │     └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_moy = 12), (d_year = 1998)]
+                     │  │                       ├─ HashJoinExec (Inner): on=[sold_date_sk = d_date_sk], pruned_cols=(2+0), build=right
+                     │  │                       │  ├─ UnionExec
+                     │  │                       │  │  ├─ ProjectExec
+                     │  │                       │  │  │  └─ MorselScanExec: catalog_sales projection=[cs_sold_date_sk, cs_bill_customer_sk, cs_item_sk]
+                     │  │                       │  │  └─ ProjectExec
+                     │  │                       │  │     └─ MorselScanExec: web_sales projection=[ws_sold_date_sk, ws_item_sk, ws_bill_customer_sk]
+                     │  │                       │  └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_moy = 12), (d_year = 1998)]
                      │  │                       └─ MorselScanExec: item projection=[i_item_sk], filters=[(i_category = 'Women'), (i_class = 'maternity')]
                      │  └─ ProjectExec
                      │     └─ DistinctExec
@@ -3984,15 +3964,14 @@ TopNExec: fetch=100, [segment ASC NULLS FIRST, num_customers ASC NULLS FIRST, se
                                     │  │                                         └─ HashJoinExec (Inner): on=[i_item_sk = item_sk], pruned_cols=(0+1), build=right
                                     │  │                                            ├─ MorselScanExec: item projection=[i_item_sk], filters=[(i_category = 'Women'), (i_class = 'maternity')]
                                     │  │                                            └─ ShuffleExchangeExec: Broadcast
-                                    │  │                                               └─ ProjectExec
-                                    │  │                                                  └─ HashJoinExec (Inner): on=[sold_date_sk = d_date_sk], pruned_cols=(2+0), build=right
-                                    │  │                                                     ├─ UnionExec
-                                    │  │                                                     │  ├─ ProjectExec
-                                    │  │                                                     │  │  └─ MorselScanExec: catalog_sales projection=[cs_sold_date_sk, cs_bill_customer_sk, cs_item_sk]
-                                    │  │                                                     │  └─ ProjectExec
-                                    │  │                                                     │     └─ MorselScanExec: web_sales projection=[ws_sold_date_sk, ws_item_sk, ws_bill_customer_sk]
-                                    │  │                                                     └─ ShuffleExchangeExec: Broadcast
-                                    │  │                                                        └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_moy = 12), (d_year = 1998)]
+                                    │  │                                               └─ HashJoinExec (Inner): on=[sold_date_sk = d_date_sk], pruned_cols=(2+0), build=right
+                                    │  │                                                  ├─ UnionExec
+                                    │  │                                                  │  ├─ ProjectExec
+                                    │  │                                                  │  │  └─ MorselScanExec: catalog_sales projection=[cs_sold_date_sk, cs_bill_customer_sk, cs_item_sk]
+                                    │  │                                                  │  └─ ProjectExec
+                                    │  │                                                  │     └─ MorselScanExec: web_sales projection=[ws_sold_date_sk, ws_item_sk, ws_bill_customer_sk]
+                                    │  │                                                  └─ ShuffleExchangeExec: Broadcast
+                                    │  │                                                     └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_moy = 12), (d_year = 1998)]
                                     │  └─ ShuffleExchangeExec: Broadcast
                                     │     └─ ProjectExec
                                     │        └─ DistinctExec
@@ -4832,14 +4811,13 @@ WithCtesExec
             └─ HashJoinExec (Inner): on=[i_item_sk = ss_item_sk], pruned_cols=(5+3), build=right
                ├─ MorselScanExec: item projection=[i_item_sk, i_item_desc, i_current_price, i_wholesale_cost, i_brand]
                └─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk], pruned_cols=(2+2), build=right
-                  ├─ ProjectExec
-                  │  └─ HashJoinExec (Inner): on=[ss_store_sk = ss_store_sk], filter=(CAST(revenue AS Float64) <= (0.1 * ave)), pruned_cols=(3+0), build=right
-                  │     ├─ ProjectExec
-                  │     │  └─ CteRefExec 1
-                  │     └─ ProjectExec
-                  │        └─ HashAggExec (Single): keys=[ss_store_sk], aggs=[AVG(revenue)]
-                  │           └─ ProjectExec
-                  │              └─ CteRefExec 1
+                  ├─ HashJoinExec (Inner): on=[ss_store_sk = ss_store_sk], filter=(CAST(revenue AS Float64) <= (0.1 * ave)), pruned_cols=(3+0), build=right
+                  │  ├─ ProjectExec
+                  │  │  └─ CteRefExec 1
+                  │  └─ ProjectExec
+                  │     └─ HashAggExec (Single): keys=[ss_store_sk], aggs=[AVG(revenue)]
+                  │        └─ ProjectExec
+                  │           └─ CteRefExec 1
                   └─ MorselScanExec: store projection=[s_store_sk, s_store_name]
 
 === DS65 w=16 ===
@@ -4862,14 +4840,13 @@ WithCtesExec
                   ├─ HashJoinExec (Inner): on=[i_item_sk = ss_item_sk], pruned_cols=(5+2), build=right
                   │  ├─ MorselScanExec: item projection=[i_item_sk, i_item_desc, i_current_price, i_wholesale_cost, i_brand]
                   │  └─ ShuffleExchangeExec: Broadcast
-                  │     └─ ProjectExec
-                  │        └─ HashJoinExec (Inner): on=[ss_store_sk = ss_store_sk], filter=(CAST(revenue AS Float64) <= (0.1 * ave)), pruned_cols=(3+0), build=right
-                  │           ├─ ProjectExec
-                  │           │  └─ CteRefExec 1
-                  │           └─ ProjectExec
-                  │              └─ HashAggExec (Single): keys=[ss_store_sk], aggs=[AVG(revenue)]
-                  │                 └─ ProjectExec
-                  │                    └─ CteRefExec 1
+                  │     └─ HashJoinExec (Inner): on=[ss_store_sk = ss_store_sk], filter=(CAST(revenue AS Float64) <= (0.1 * ave)), pruned_cols=(3+0), build=right
+                  │        ├─ ProjectExec
+                  │        │  └─ CteRefExec 1
+                  │        └─ ProjectExec
+                  │           └─ HashAggExec (Single): keys=[ss_store_sk], aggs=[AVG(revenue)]
+                  │              └─ ProjectExec
+                  │                 └─ CteRefExec 1
                   └─ ShuffleExchangeExec: Broadcast
                      └─ MorselScanExec: store projection=[s_store_sk, s_store_name]
 
@@ -4998,21 +4975,20 @@ TopNExec: fetch=100, [c_last_name ASC NULLS FIRST, ss_ticket_number ASC NULLS FI
 └─ ProjectExec
    └─ HashJoinExec (Inner): on=[ca_address_sk = c_current_addr_sk], filter=(ca_city != bought_city), pruned_cols=(1+7), build=right
       ├─ MorselScanExec: customer_address projection=[ca_address_sk, ca_city]
-      └─ ProjectExec
-         └─ HashJoinExec (Inner): on=[c_customer_sk = ss_customer_sk], pruned_cols=(3+5), build=right
-            ├─ MorselScanExec: customer projection=[c_customer_sk, c_current_addr_sk, c_first_name, c_last_name]
-            └─ ProjectExec
-               └─ HashAggExec (Single): keys=[ss_ticket_number, ss_customer_sk, ss_addr_sk, ca_city], aggs=[SUM(ss_ext_sales_price), SUM(ss_ext_list_price), SUM(ss_ext_tax)]
-                  └─ HashJoinExec (Inner): on=[ca_address_sk = ss_addr_sk], pruned_cols=(1+6), build=right
-                     ├─ MorselScanExec: customer_address projection=[ca_address_sk, ca_city]
-                     └─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk], pruned_cols=(6+0), build=right
-                        ├─ HashJoinExec (Inner): on=[ss_hdemo_sk = hd_demo_sk], pruned_cols=(7+0), build=right
-                        │  ├─ HashJoinExec (Inner): on=[ss_sold_date_sk = d_date_sk], pruned_cols=(8+0), build=right
-                        │  │  ├─ MorselScanExec: store_sales projection=[ss_sold_date_sk, ss_customer_sk, ss_hdemo_sk, ss_addr_sk, ss_store_sk, ss_ticket_number, ss_ext_sales_price, ss_ext_list_price, ss_ext_tax]
-                        │  │  └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_dom BETWEEN 1 AND 2), (d_year IN (1999, 2000, 2001)), (d_year >= 1999), (d_year <= 2001)]
-                        │  └─ FilterExec
-                        │     └─ MorselScanExec: household_demographics projection=[hd_demo_sk, hd_dep_count, hd_vehicle_count], filters=[((hd_dep_count = 4) OR (hd_vehicle_count = 3))]
-                        └─ MorselScanExec: store projection=[s_store_sk], filters=[(s_city IN ('Fairview', 'Midway')), (s_city >= 'Fairview'), (s_city <= 'Midway')]
+      └─ HashJoinExec (Inner): on=[c_customer_sk = ss_customer_sk], pruned_cols=(3+5), build=right
+         ├─ MorselScanExec: customer projection=[c_customer_sk, c_current_addr_sk, c_first_name, c_last_name]
+         └─ ProjectExec
+            └─ HashAggExec (Single): keys=[ss_ticket_number, ss_customer_sk, ss_addr_sk, ca_city], aggs=[SUM(ss_ext_sales_price), SUM(ss_ext_list_price), SUM(ss_ext_tax)]
+               └─ HashJoinExec (Inner): on=[ca_address_sk = ss_addr_sk], pruned_cols=(1+6), build=right
+                  ├─ MorselScanExec: customer_address projection=[ca_address_sk, ca_city]
+                  └─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk], pruned_cols=(6+0), build=right
+                     ├─ HashJoinExec (Inner): on=[ss_hdemo_sk = hd_demo_sk], pruned_cols=(7+0), build=right
+                     │  ├─ HashJoinExec (Inner): on=[ss_sold_date_sk = d_date_sk], pruned_cols=(8+0), build=right
+                     │  │  ├─ MorselScanExec: store_sales projection=[ss_sold_date_sk, ss_customer_sk, ss_hdemo_sk, ss_addr_sk, ss_store_sk, ss_ticket_number, ss_ext_sales_price, ss_ext_list_price, ss_ext_tax]
+                     │  │  └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_dom BETWEEN 1 AND 2), (d_year IN (1999, 2000, 2001)), (d_year >= 1999), (d_year <= 2001)]
+                     │  └─ FilterExec
+                     │     └─ MorselScanExec: household_demographics projection=[hd_demo_sk, hd_dep_count, hd_vehicle_count], filters=[((hd_dep_count = 4) OR (hd_vehicle_count = 3))]
+                     └─ MorselScanExec: store projection=[s_store_sk], filters=[(s_city IN ('Fairview', 'Midway')), (s_city >= 'Fairview'), (s_city <= 'Midway')]
 
 === DS68 w=16 ===
 TopNExec: fetch=100, [c_last_name ASC NULLS FIRST, ss_ticket_number ASC NULLS FIRST]
@@ -5023,28 +4999,27 @@ TopNExec: fetch=100, [c_last_name ASC NULLS FIRST, ss_ticket_number ASC NULLS FI
             ├─ ShuffleExchangeExec: Hash([ca_address_sk], 16)
             │  └─ MorselScanExec: customer_address projection=[ca_address_sk, ca_city]
             └─ ShuffleExchangeExec: Hash([c_current_addr_sk], 16)
-               └─ ProjectExec
-                  └─ HashJoinExec (Inner): on=[c_customer_sk = ss_customer_sk], pruned_cols=(3+5), build=right
-                     ├─ ShuffleExchangeExec: Hash([c_customer_sk], 16)
-                     │  └─ MorselScanExec: customer projection=[c_customer_sk, c_current_addr_sk, c_first_name, c_last_name]
-                     └─ ShuffleExchangeExec: Hash([ss_customer_sk], 16)
-                        └─ ProjectExec
-                           └─ HashAggExec (Single): keys=[ss_ticket_number, ss_customer_sk, ss_addr_sk, ca_city], aggs=[SUM(ss_ext_sales_price), SUM(ss_ext_list_price), SUM(ss_ext_tax)]
-                              └─ HashJoinExec (Inner): on=[ca_address_sk = ss_addr_sk], pruned_cols=(1+6), build=right
-                                 ├─ ShuffleExchangeExec: Hash([ca_address_sk], 16)
-                                 │  └─ MorselScanExec: customer_address projection=[ca_address_sk, ca_city]
-                                 └─ ShuffleExchangeExec: Hash([ss_addr_sk], 16)
-                                    └─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk], pruned_cols=(6+0), build=right
-                                       ├─ HashJoinExec (Inner): on=[ss_hdemo_sk = hd_demo_sk], pruned_cols=(7+0), build=right
-                                       │  ├─ HashJoinExec (Inner): on=[ss_sold_date_sk = d_date_sk], pruned_cols=(8+0), build=right
-                                       │  │  ├─ MorselScanExec: store_sales projection=[ss_sold_date_sk, ss_customer_sk, ss_hdemo_sk, ss_addr_sk, ss_store_sk, ss_ticket_number, ss_ext_sales_price, ss_ext_list_price, ss_ext_tax]
-                                       │  │  └─ ShuffleExchangeExec: Broadcast
-                                       │  │     └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_dom BETWEEN 1 AND 2), (d_year IN (1999, 2000, 2001)), (d_year >= 1999), (d_year <= 2001)]
-                                       │  └─ ShuffleExchangeExec: Broadcast
-                                       │     └─ FilterExec
-                                       │        └─ MorselScanExec: household_demographics projection=[hd_demo_sk, hd_dep_count, hd_vehicle_count], filters=[((hd_dep_count = 4) OR (hd_vehicle_count = 3))]
-                                       └─ ShuffleExchangeExec: Broadcast
-                                          └─ MorselScanExec: store projection=[s_store_sk], filters=[(s_city IN ('Fairview', 'Midway')), (s_city >= 'Fairview'), (s_city <= 'Midway')]
+               └─ HashJoinExec (Inner): on=[c_customer_sk = ss_customer_sk], pruned_cols=(3+5), build=right
+                  ├─ ShuffleExchangeExec: Hash([c_customer_sk], 16)
+                  │  └─ MorselScanExec: customer projection=[c_customer_sk, c_current_addr_sk, c_first_name, c_last_name]
+                  └─ ShuffleExchangeExec: Hash([ss_customer_sk], 16)
+                     └─ ProjectExec
+                        └─ HashAggExec (Single): keys=[ss_ticket_number, ss_customer_sk, ss_addr_sk, ca_city], aggs=[SUM(ss_ext_sales_price), SUM(ss_ext_list_price), SUM(ss_ext_tax)]
+                           └─ HashJoinExec (Inner): on=[ca_address_sk = ss_addr_sk], pruned_cols=(1+6), build=right
+                              ├─ ShuffleExchangeExec: Hash([ca_address_sk], 16)
+                              │  └─ MorselScanExec: customer_address projection=[ca_address_sk, ca_city]
+                              └─ ShuffleExchangeExec: Hash([ss_addr_sk], 16)
+                                 └─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk], pruned_cols=(6+0), build=right
+                                    ├─ HashJoinExec (Inner): on=[ss_hdemo_sk = hd_demo_sk], pruned_cols=(7+0), build=right
+                                    │  ├─ HashJoinExec (Inner): on=[ss_sold_date_sk = d_date_sk], pruned_cols=(8+0), build=right
+                                    │  │  ├─ MorselScanExec: store_sales projection=[ss_sold_date_sk, ss_customer_sk, ss_hdemo_sk, ss_addr_sk, ss_store_sk, ss_ticket_number, ss_ext_sales_price, ss_ext_list_price, ss_ext_tax]
+                                    │  │  └─ ShuffleExchangeExec: Broadcast
+                                    │  │     └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_dom BETWEEN 1 AND 2), (d_year IN (1999, 2000, 2001)), (d_year >= 1999), (d_year <= 2001)]
+                                    │  └─ ShuffleExchangeExec: Broadcast
+                                    │     └─ FilterExec
+                                    │        └─ MorselScanExec: household_demographics projection=[hd_demo_sk, hd_dep_count, hd_vehicle_count], filters=[((hd_dep_count = 4) OR (hd_vehicle_count = 3))]
+                                    └─ ShuffleExchangeExec: Broadcast
+                                       └─ MorselScanExec: store projection=[s_store_sk], filters=[(s_city IN ('Fairview', 'Midway')), (s_city >= 'Fairview'), (s_city <= 'Midway')]
 
 === DS69 w=1 ===
 TopNExec: fetch=100, [cd_gender ASC NULLS LAST, cd_marital_status ASC NULLS LAST, cd_education_status ASC NULLS LAST, cd_purchase_estimate ASC NULLS LAST, cd_credit_rating ASC NULLS LAST]
@@ -5182,22 +5157,21 @@ SortExec: [ext_price DESC NULLS FIRST, brand_id ASC NULLS FIRST, t_hour ASC NULL
    └─ HashAggExec (Single): keys=[i_brand, i_brand_id, t_hour, t_minute], aggs=[SUM(ext_price)]
       └─ HashJoinExec (Inner): on=[t_time_sk = time_sk], pruned_cols=(2+3), build=right
          ├─ MorselScanExec: time_dim projection=[t_time_sk, t_hour, t_minute], filters=[(t_meal_time IN ('breakfast', 'dinner')), (t_meal_time >= 'breakfast'), (t_meal_time <= 'dinner')]
-         └─ ProjectExec
-            └─ HashJoinExec (Inner): on=[sold_item_sk = i_item_sk], pruned_cols=(2+2), build=right
-               ├─ UnionExec
-               │  ├─ ProjectExec
-               │  │  └─ HashJoinExec (Inner): on=[ws_sold_date_sk = d_date_sk], pruned_cols=(3+0), build=right
-               │  │     ├─ MorselScanExec: web_sales projection=[ws_sold_date_sk, ws_sold_time_sk, ws_item_sk, ws_ext_sales_price]
-               │  │     └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_moy = 11), (d_year = 1999)]
-               │  ├─ ProjectExec
-               │  │  └─ HashJoinExec (Inner): on=[cs_sold_date_sk = d_date_sk], pruned_cols=(3+0), build=right
-               │  │     ├─ MorselScanExec: catalog_sales projection=[cs_sold_date_sk, cs_sold_time_sk, cs_item_sk, cs_ext_sales_price]
-               │  │     └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_moy = 11), (d_year = 1999)]
-               │  └─ ProjectExec
-               │     └─ HashJoinExec (Inner): on=[ss_sold_date_sk = d_date_sk], pruned_cols=(3+0), build=right
-               │        ├─ MorselScanExec: store_sales projection=[ss_sold_date_sk, ss_sold_time_sk, ss_item_sk, ss_ext_sales_price]
-               │        └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_moy = 11), (d_year = 1999)]
-               └─ MorselScanExec: item projection=[i_item_sk, i_brand_id, i_brand], filters=[(i_manager_id = 1)]
+         └─ HashJoinExec (Inner): on=[sold_item_sk = i_item_sk], pruned_cols=(2+2), build=right
+            ├─ UnionExec
+            │  ├─ ProjectExec
+            │  │  └─ HashJoinExec (Inner): on=[ws_sold_date_sk = d_date_sk], pruned_cols=(3+0), build=right
+            │  │     ├─ MorselScanExec: web_sales projection=[ws_sold_date_sk, ws_sold_time_sk, ws_item_sk, ws_ext_sales_price]
+            │  │     └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_moy = 11), (d_year = 1999)]
+            │  ├─ ProjectExec
+            │  │  └─ HashJoinExec (Inner): on=[cs_sold_date_sk = d_date_sk], pruned_cols=(3+0), build=right
+            │  │     ├─ MorselScanExec: catalog_sales projection=[cs_sold_date_sk, cs_sold_time_sk, cs_item_sk, cs_ext_sales_price]
+            │  │     └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_moy = 11), (d_year = 1999)]
+            │  └─ ProjectExec
+            │     └─ HashJoinExec (Inner): on=[ss_sold_date_sk = d_date_sk], pruned_cols=(3+0), build=right
+            │        ├─ MorselScanExec: store_sales projection=[ss_sold_date_sk, ss_sold_time_sk, ss_item_sk, ss_ext_sales_price]
+            │        └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_moy = 11), (d_year = 1999)]
+            └─ MorselScanExec: item projection=[i_item_sk, i_brand_id, i_brand], filters=[(i_manager_id = 1)]
 
 === DS71 w=16 ===
 SortExec: [ext_price DESC NULLS FIRST, brand_id ASC NULLS FIRST, t_hour ASC NULLS FIRST, t_minute ASC NULLS FIRST]
@@ -5210,26 +5184,25 @@ SortExec: [ext_price DESC NULLS FIRST, brand_id ASC NULLS FIRST, t_hour ASC NULL
                   ├─ ShuffleExchangeExec: Hash([t_time_sk], 16)
                   │  └─ MorselScanExec: time_dim projection=[t_time_sk, t_hour, t_minute], filters=[(t_meal_time IN ('breakfast', 'dinner')), (t_meal_time >= 'breakfast'), (t_meal_time <= 'dinner')]
                   └─ ShuffleExchangeExec: Hash([time_sk], 16)
-                     └─ ProjectExec
-                        └─ HashJoinExec (Inner): on=[sold_item_sk = i_item_sk], pruned_cols=(2+2), build=right
-                           ├─ UnionExec
-                           │  ├─ ProjectExec
-                           │  │  └─ HashJoinExec (Inner): on=[ws_sold_date_sk = d_date_sk], pruned_cols=(3+0), build=right
-                           │  │     ├─ MorselScanExec: web_sales projection=[ws_sold_date_sk, ws_sold_time_sk, ws_item_sk, ws_ext_sales_price]
-                           │  │     └─ ShuffleExchangeExec: Broadcast
-                           │  │        └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_moy = 11), (d_year = 1999)]
-                           │  ├─ ProjectExec
-                           │  │  └─ HashJoinExec (Inner): on=[cs_sold_date_sk = d_date_sk], pruned_cols=(3+0), build=right
-                           │  │     ├─ MorselScanExec: catalog_sales projection=[cs_sold_date_sk, cs_sold_time_sk, cs_item_sk, cs_ext_sales_price]
-                           │  │     └─ ShuffleExchangeExec: Broadcast
-                           │  │        └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_moy = 11), (d_year = 1999)]
-                           │  └─ ProjectExec
-                           │     └─ HashJoinExec (Inner): on=[ss_sold_date_sk = d_date_sk], pruned_cols=(3+0), build=right
-                           │        ├─ MorselScanExec: store_sales projection=[ss_sold_date_sk, ss_sold_time_sk, ss_item_sk, ss_ext_sales_price]
-                           │        └─ ShuffleExchangeExec: Broadcast
-                           │           └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_moy = 11), (d_year = 1999)]
-                           └─ ShuffleExchangeExec: Broadcast
-                              └─ MorselScanExec: item projection=[i_item_sk, i_brand_id, i_brand], filters=[(i_manager_id = 1)]
+                     └─ HashJoinExec (Inner): on=[sold_item_sk = i_item_sk], pruned_cols=(2+2), build=right
+                        ├─ UnionExec
+                        │  ├─ ProjectExec
+                        │  │  └─ HashJoinExec (Inner): on=[ws_sold_date_sk = d_date_sk], pruned_cols=(3+0), build=right
+                        │  │     ├─ MorselScanExec: web_sales projection=[ws_sold_date_sk, ws_sold_time_sk, ws_item_sk, ws_ext_sales_price]
+                        │  │     └─ ShuffleExchangeExec: Broadcast
+                        │  │        └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_moy = 11), (d_year = 1999)]
+                        │  ├─ ProjectExec
+                        │  │  └─ HashJoinExec (Inner): on=[cs_sold_date_sk = d_date_sk], pruned_cols=(3+0), build=right
+                        │  │     ├─ MorselScanExec: catalog_sales projection=[cs_sold_date_sk, cs_sold_time_sk, cs_item_sk, cs_ext_sales_price]
+                        │  │     └─ ShuffleExchangeExec: Broadcast
+                        │  │        └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_moy = 11), (d_year = 1999)]
+                        │  └─ ProjectExec
+                        │     └─ HashJoinExec (Inner): on=[ss_sold_date_sk = d_date_sk], pruned_cols=(3+0), build=right
+                        │        ├─ MorselScanExec: store_sales projection=[ss_sold_date_sk, ss_sold_time_sk, ss_item_sk, ss_ext_sales_price]
+                        │        └─ ShuffleExchangeExec: Broadcast
+                        │           └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_moy = 11), (d_year = 1999)]
+                        └─ ShuffleExchangeExec: Broadcast
+                           └─ MorselScanExec: item projection=[i_item_sk, i_brand_id, i_brand], filters=[(i_manager_id = 1)]
 
 === DS72 w=1 ===
 TopNExec: fetch=100, [total_cnt DESC NULLS FIRST, i_item_desc ASC NULLS FIRST, w_warehouse_name ASC NULLS FIRST, d_week_seq ASC NULLS FIRST]
@@ -5395,15 +5368,14 @@ WithCtesExec
                   │  └─ FilterExec
                   │     └─ ProjectExec
                   │        └─ CteRefExec 1
-                  └─ ProjectExec
-                     └─ HashJoinExec (Inner): on=[customer_id = customer_id], pruned_cols=(1+2), build=right
-                        ├─ ProjectExec
-                        │  └─ FilterExec
-                        │     └─ ProjectExec
-                        │        └─ CteRefExec 1
-                        └─ FilterExec
-                           └─ ProjectExec
-                              └─ CteRefExec 1
+                  └─ HashJoinExec (Inner): on=[customer_id = customer_id], pruned_cols=(1+2), build=right
+                     ├─ ProjectExec
+                     │  └─ FilterExec
+                     │     └─ ProjectExec
+                     │        └─ CteRefExec 1
+                     └─ FilterExec
+                        └─ ProjectExec
+                           └─ CteRefExec 1
 
 === DS74 w=16 ===
 WithCtesExec
@@ -6023,12 +5995,11 @@ WithCtesExec
    └─ TopNExec: fetch=100, [c_customer_id ASC NULLS LAST, c_salutation ASC NULLS LAST, c_first_name ASC NULLS LAST, c_last_name ASC NULLS LAST, ca_street_number ASC NULLS LAST, ca_street_name ASC NULLS LAST, ca_street_type ASC NULLS LAST, ca_suite_number ASC NULLS LAST, ca_city ASC NULLS LAST, ca_county ASC NULLS LAST, ca_state ASC NULLS LAST, ca_zip ASC NULLS LAST, ca_country ASC NULLS LAST, ca_gmt_offset ASC NULLS LAST, ca_location_type ASC NULLS LAST, ctr_total_return ASC NULLS LAST]
       └─ ProjectExec
          └─ HashJoinExec (Inner): on=[ctr_state = __subquery_3], filter=(CAST(ctr_total_return AS Float64) > CASE WHEN (__subquery_4 IS NULL) THEN NULL ELSE __subquery_2 END), pruned_cols=(15+0), build=right
-            ├─ ProjectExec
-            │  └─ HashJoinExec (Inner): on=[ctr_customer_sk = c_customer_sk], pruned_cols=(2+14), build=right
-            │     ├─ CteRefExec 1
-            │     └─ HashJoinExec (Inner): on=[c_current_addr_sk = ca_address_sk], pruned_cols=(5+10), build=right
-            │        ├─ MorselScanExec: customer projection=[c_customer_sk, c_customer_id, c_current_addr_sk, c_salutation, c_first_name, c_last_name]
-            │        └─ MorselScanExec: customer_address projection=[ca_address_sk, ca_street_number, ca_street_name, ca_street_type, ca_suite_number, ca_city, ca_county, ca_zip, ca_country, ca_gmt_offset, ca_location_type], filters=[(ca_state = 'GA')]
+            ├─ HashJoinExec (Inner): on=[ctr_customer_sk = c_customer_sk], pruned_cols=(2+14), build=right
+            │  ├─ CteRefExec 1
+            │  └─ HashJoinExec (Inner): on=[c_current_addr_sk = ca_address_sk], pruned_cols=(5+10), build=right
+            │     ├─ MorselScanExec: customer projection=[c_customer_sk, c_customer_id, c_current_addr_sk, c_salutation, c_first_name, c_last_name]
+            │     └─ MorselScanExec: customer_address projection=[ca_address_sk, ca_street_number, ca_street_name, ca_street_type, ca_suite_number, ca_city, ca_county, ca_zip, ca_country, ca_gmt_offset, ca_location_type], filters=[(ca_state = 'GA')]
             └─ ProjectExec
                └─ HashAggExec (Single): keys=[ctr_state AS __subquery_0], aggs=[AVG(ctr_total_return)]
                   └─ CteRefExec 1
@@ -6054,15 +6025,14 @@ WithCtesExec
          └─ ProjectExec
             └─ HashJoinExec (Inner): on=[ctr_state = __subquery_3], filter=(CAST(ctr_total_return AS Float64) > CASE WHEN (__subquery_4 IS NULL) THEN NULL ELSE __subquery_2 END), pruned_cols=(15+0), build=right
                ├─ ShuffleExchangeExec: Hash([ctr_state], 16)
-               │  └─ ProjectExec
-               │     └─ HashJoinExec (Inner): on=[ctr_customer_sk = c_customer_sk], pruned_cols=(2+14), build=right
-               │        ├─ CteRefExec 1
-               │        └─ ShuffleExchangeExec: Hash([c_customer_sk], 16)
-               │           └─ HashJoinExec (Inner): on=[c_current_addr_sk = ca_address_sk], pruned_cols=(5+10), build=right
-               │              ├─ ShuffleExchangeExec: Hash([c_current_addr_sk], 16)
-               │              │  └─ MorselScanExec: customer projection=[c_customer_sk, c_customer_id, c_current_addr_sk, c_salutation, c_first_name, c_last_name]
-               │              └─ ShuffleExchangeExec: Hash([ca_address_sk], 16)
-               │                 └─ MorselScanExec: customer_address projection=[ca_address_sk, ca_street_number, ca_street_name, ca_street_type, ca_suite_number, ca_city, ca_county, ca_zip, ca_country, ca_gmt_offset, ca_location_type], filters=[(ca_state = 'GA')]
+               │  └─ HashJoinExec (Inner): on=[ctr_customer_sk = c_customer_sk], pruned_cols=(2+14), build=right
+               │     ├─ CteRefExec 1
+               │     └─ ShuffleExchangeExec: Hash([c_customer_sk], 16)
+               │        └─ HashJoinExec (Inner): on=[c_current_addr_sk = ca_address_sk], pruned_cols=(5+10), build=right
+               │           ├─ ShuffleExchangeExec: Hash([c_current_addr_sk], 16)
+               │           │  └─ MorselScanExec: customer projection=[c_customer_sk, c_customer_id, c_current_addr_sk, c_salutation, c_first_name, c_last_name]
+               │           └─ ShuffleExchangeExec: Hash([ca_address_sk], 16)
+               │              └─ MorselScanExec: customer_address projection=[ca_address_sk, ca_street_number, ca_street_name, ca_street_type, ca_suite_number, ca_city, ca_county, ca_zip, ca_country, ca_gmt_offset, ca_location_type], filters=[(ca_state = 'GA')]
                └─ ProjectExec
                   └─ HashAggExec (Final): keys=[__subquery_0], aggs=[AVG(ctr_total_return)]
                      └─ ShuffleExchangeExec: Hash([__subquery_0], 16)

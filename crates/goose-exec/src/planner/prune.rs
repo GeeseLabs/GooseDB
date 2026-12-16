@@ -120,9 +120,23 @@ fn absorb_project(input: &mut PhysicalPlan, exprs: &[Expr], output: &Schema) -> 
     true
 }
 
+struct CteDemand {
+    producer: Schema,
+    demand: HashSet<ColumnKey>,
+    consumer_slots: HashMap<ColumnKey, usize>,
+    slot_conflict: bool,
+}
+
+#[derive(Clone)]
+struct RestoredCteLayout {
+    original: Schema,
+    shared: Schema,
+    consumer_slots: HashMap<ColumnKey, usize>,
+}
+
 struct Pruning<'a> {
     catalog: &'a HashMap<String, Arc<dyn TableSource>>,
-    ctes: HashMap<u64, HashSet<ColumnKey>>,
+    ctes: HashMap<u64, CteDemand>,
 }
 
 pub(crate) fn prune_join_outputs(
@@ -188,14 +202,64 @@ fn bypass_column_project<'a>(
 }
 
 #[stacksafe::stacksafe]
-fn restore_cte_layouts(plan: &mut PhysicalPlan, layouts: &HashMap<u64, Schema>) {
+fn restore_cte_layouts(plan: &mut PhysicalPlan, layouts: &HashMap<u64, RestoredCteLayout>) {
     match plan {
         PhysicalPlan::CteRef { id, schema, .. } => {
-            if let Some(shared) = layouts.get(id)
-                && shared != schema
+            if let Some(layout) = layouts.get(id)
+                && layout.shared != *schema
             {
-                let local = std::mem::replace(schema, shared.clone());
-                project_layout(plan, local);
+                let shared = &layout.shared;
+                let slots: Option<Vec<usize>> = schema
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .map(|(i, field)| {
+                        let direct = col_ref(field);
+                        if let Some(slot) = goose_ir::properties::column_slot(&direct, shared) {
+                            return Some(slot);
+                        }
+                        let orig_i = layout
+                            .consumer_slots
+                            .get(&field.key())
+                            .copied()
+                            .or_else(|| (schema.len() == layout.original.len()).then_some(i))?;
+                        let orig_field = layout.original.fields.get(orig_i)?;
+                        goose_ir::properties::column_slot(&col_ref(orig_field), shared)
+                    })
+                    .collect();
+                if let Some(slots) = slots {
+                    let positional_identity = slots.len() == shared.len()
+                        && slots.iter().copied().eq(0..shared.len())
+                        && schema
+                            .fields
+                            .iter()
+                            .zip(&shared.fields)
+                            .all(|(l, s)| l.data_type == s.data_type);
+                    if positional_identity {
+                        return;
+                    }
+                    let local = std::mem::replace(schema, shared.clone());
+                    let exprs = slots
+                        .into_iter()
+                        .zip(&local.fields)
+                        .map(|(slot, field)| {
+                            let src = col_ref(shared.field(slot));
+                            if src.output_name() == field.name {
+                                src
+                            } else {
+                                src.alias(&field.name)
+                            }
+                        })
+                        .collect();
+                    *plan = PhysicalPlan::Project {
+                        input: Box::new(plan.take()),
+                        exprs,
+                        schema: local,
+                    };
+                } else {
+                    let local = std::mem::replace(schema, shared.clone());
+                    project_layout(plan, local);
+                }
             }
         }
         PhysicalPlan::WithCtes { ctes, .. } => {
@@ -289,17 +353,49 @@ fn prune(plan: &mut PhysicalPlan, required: &HashSet<ColumnKey>, state: &mut Pru
             schema,
             partitioning,
         } => {
-            if let Some(demand) = state.ctes.get_mut(id) {
+            if let Some(entry) = state.ctes.get_mut(id) {
                 let mut keys = required.clone();
                 if let Some(Partitioning::Hash(exprs, _)) = partitioning {
                     for key in exprs {
                         key.referenced_keys_in(schema, &mut keys);
                     }
                 }
-                // Plan the parent against the consumer's own layout. Once all
-                // uses are known, adapt the shared layout to these slots.
-                schema.fields.retain(|f| keys.contains(&f.key()));
-                demand.extend(schema.fields.iter().map(Field::key));
+                let all_match_by_key = schema.fields.iter().all(|f| {
+                    goose_ir::properties::column_slot(&col_ref(f), &entry.producer).is_some()
+                });
+                if all_match_by_key {
+                    // Plan the parent against the consumer's own layout. Once all
+                    // uses are known, adapt the shared layout to these slots.
+                    schema.fields.retain(|f| keys.contains(&f.key()));
+                    entry.demand.extend(schema.fields.iter().map(Field::key));
+                } else if schema.len() == entry.producer.len() {
+                    let mut retained = Vec::with_capacity(schema.len());
+                    for (i, f) in schema.fields.iter().enumerate() {
+                        if keys.contains(&f.key()) {
+                            let key = f.key();
+                            if let Some(&prev) = entry.consumer_slots.get(&key)
+                                && prev != i
+                            {
+                                entry.slot_conflict = true;
+                            } else {
+                                entry.consumer_slots.insert(key, i);
+                            }
+                            entry.demand.insert(entry.producer.field(i).key());
+                            retained.push(f.clone());
+                        }
+                    }
+                    if !entry.slot_conflict {
+                        schema.fields = retained;
+                    } else {
+                        entry
+                            .demand
+                            .extend(entry.producer.fields.iter().map(Field::key));
+                    }
+                } else {
+                    entry
+                        .demand
+                        .extend(entry.producer.fields.iter().map(Field::key));
+                }
             }
         }
         PhysicalPlan::OrderedProducer { input } => prune(input, required, state),
@@ -410,19 +506,44 @@ fn prune(plan: &mut PhysicalPlan, required: &HashSet<ColumnKey>, state: &mut Pru
         PhysicalPlan::WithCtes { ctes, body } => {
             let mut saved = Vec::new();
             for cte in ctes.iter() {
-                saved.push((cte.id, state.ctes.insert(cte.id, HashSet::new())));
+                saved.push((
+                    cte.id,
+                    state.ctes.insert(
+                        cte.id,
+                        CteDemand {
+                            producer: cte.plan.schema(),
+                            demand: HashSet::new(),
+                            consumer_slots: HashMap::new(),
+                            slot_conflict: false,
+                        },
+                    ),
+                ));
             }
             prune(body, required, state);
             let mut layouts = HashMap::new();
             // A later definition may consume any earlier one.
             for cte in ctes.iter_mut().rev() {
-                let mut demand = state.ctes.remove(&cte.id).expect("CTE in scope");
-                if demand.is_empty() {
+                let CteDemand {
+                    producer,
+                    mut demand,
+                    consumer_slots,
+                    slot_conflict,
+                } = state.ctes.remove(&cte.id).expect("CTE in scope");
+                if slot_conflict {
+                    demand.extend(producer.fields.iter().map(Field::key));
+                } else if demand.is_empty() {
                     let schema = cte.plan.schema_ref();
                     demand.extend(narrowest_slot(&schema).map(|i| schema.field(i).key()));
                 }
                 prune(&mut cte.plan, &demand, state);
-                layouts.insert(cte.id, cte.plan.schema());
+                layouts.insert(
+                    cte.id,
+                    RestoredCteLayout {
+                        original: producer,
+                        shared: cte.plan.schema(),
+                        consumer_slots,
+                    },
+                );
             }
             for (id, previous) in saved {
                 if let Some(previous) = previous {
@@ -549,6 +670,42 @@ fn prune_join_node_outputs(
         prune(right, &right_req, state);
         return;
     }
+    let old_ls_len = left.schema_ref().len();
+    let old_rs_len = right.schema_ref().len();
+    let (old_left_fields, old_right_fields): (Vec<Field>, Vec<Field>) = match join_type {
+        JoinType::RightSemi if schema.len() == old_rs_len => (Vec::new(), schema.fields.clone()),
+        JoinType::LeftSemi | JoinType::LeftAnti if schema.len() == old_ls_len => {
+            (schema.fields.clone(), Vec::new())
+        }
+        _ if schema.len() == old_ls_len + old_rs_len => {
+            let (l, r) = schema.fields.split_at(old_ls_len);
+            (l.to_vec(), r.to_vec())
+        }
+        _ => (Vec::new(), Vec::new()),
+    };
+    let preserve_qualifier = |mut field: Field, i: usize, post_len: usize, old_side: &[Field]| {
+        if field.qualifier.is_none() && !old_side.is_empty() {
+            field.qualifier = if post_len == old_side.len() && old_side[i].name == field.name {
+                old_side[i].qualifier.clone()
+            } else if let Some(id) = field.id {
+                old_side
+                    .iter()
+                    .find(|f| f.id == Some(id))
+                    .and_then(|f| f.qualifier.clone())
+            } else {
+                let mut matches = old_side
+                    .iter()
+                    .filter(|f| f.name == field.name)
+                    .map(|f| &f.qualifier);
+                match matches.next() {
+                    Some(first) if matches.all(|q| q == first) => first.clone(),
+                    _ => None,
+                }
+            };
+        }
+        field
+    };
+
     let (left_req, right_req) = join_type.input_columns(
         (&left.schema_ref(), &right.schema_ref()),
         on,
@@ -567,7 +724,12 @@ fn prune_join_node_outputs(
         if r_idxs.is_empty() && !rs.fields.is_empty() {
             r_idxs.push(0);
         }
-        *schema = Schema::new(r_idxs.iter().map(|&i| rs.field(i).clone()).collect());
+        *schema = Schema::new(
+            r_idxs
+                .iter()
+                .map(|&i| preserve_qualifier(rs.field(i).clone(), i, rs.len(), &old_right_fields))
+                .collect(),
+        );
         *output_projection = Some((Vec::new(), r_idxs));
         return;
     }
@@ -583,8 +745,13 @@ fn prune_join_node_outputs(
     }
 
     let fields = join_type.output_columns(
-        l_idxs.iter().map(|&i| ls.field(i).clone()).collect(),
-        r_idxs.iter().map(|&i| rs.field(i).clone()),
+        l_idxs
+            .iter()
+            .map(|&i| preserve_qualifier(ls.field(i).clone(), i, ls.len(), &old_left_fields))
+            .collect(),
+        r_idxs
+            .iter()
+            .map(|&i| preserve_qualifier(rs.field(i).clone(), i, rs.len(), &old_right_fields)),
         |f| f.nullable = true,
     );
     *schema = Schema::new(fields);
@@ -686,7 +853,17 @@ mod tests {
             schema: shared.project(&[1]).unwrap(),
             partitioning: None,
         }));
-        restore_cte_layouts(&mut plan, &HashMap::from([(1, shared)]));
+        restore_cte_layouts(
+            &mut plan,
+            &HashMap::from([(
+                1,
+                RestoredCteLayout {
+                    original: shared.clone(),
+                    shared,
+                    consumer_slots: HashMap::new(),
+                },
+            )]),
+        );
         plan
     }
 

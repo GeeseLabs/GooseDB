@@ -739,18 +739,36 @@ impl Expr {
             }
             Expr::Literal(v) => Ok(v.data_type()),
             Expr::BinaryExpr {
-                left, op, right, ..
+                left,
+                op,
+                right,
+                data_type,
             } => {
                 let lt = left.data_type(schema)?;
                 let rt = right.data_type(schema)?;
                 if op.is_comparison() || op.is_logical() || op.is_distinct_comparison() {
                     Ok(DataType::Boolean)
                 } else {
-                    crate::decimal::arithmetic_type(&lt, *op, &rt).ok_or_else(|| {
-                        IrError::type_mismatch(format!(
-                            "Cannot apply binary op {op:?} to {lt:?} and {rt:?}"
-                        ))
-                    })
+                    let native =
+                        crate::decimal::arithmetic_type(&lt, *op, &rt).ok_or_else(|| {
+                            IrError::type_mismatch(format!(
+                                "Cannot apply binary op {op:?} to {lt:?} and {rt:?}"
+                            ))
+                        })?;
+                    // Honor bound fixed-point decimal precision annotations matching the native
+                    // scale (e.g. `UInt64 + Int64 -> Decimal(20, 0)` after operand coercion),
+                    // matching `ExprCompiler` and `eval_binary`.
+                    if matches!(
+                        op,
+                        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Mod
+                    ) && let (DataType::Decimal(dp, ds), DataType::Decimal(_, ns)) =
+                        (data_type, &native)
+                        && ds == ns
+                        && crate::decimal::decimal_type((*dp).into(), (*ds).into()).is_ok()
+                    {
+                        return Ok(DataType::Decimal(*dp, *ds));
+                    }
+                    Ok(native)
                 }
             }
             Expr::UnaryExpr { op, expr, .. } => match op {

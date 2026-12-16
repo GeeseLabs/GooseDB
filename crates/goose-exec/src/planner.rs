@@ -37,6 +37,7 @@ pub(crate) mod cardinality;
 pub(crate) mod filter_lineage;
 pub mod filter_sample;
 mod size;
+mod verify;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt::Display;
@@ -65,6 +66,8 @@ use goose_ir::properties::OrderKey;
 use goose_ir::split_conjunction;
 use goose_vector::TableSource;
 pub use size::FanoutEstimate;
+pub use verify::VerifyError;
+pub use verify::VerifyErrorKind;
 
 use crate::config::ExecutionConfig;
 use crate::error::ExecError;
@@ -211,6 +214,13 @@ impl<'a> PhysicalPlanner<'a> {
         let root_req = all_field_keys(&phys.schema());
         prune_join_outputs(&mut phys, &root_req, self.catalog);
         build_side::prepare(&mut phys, self.catalog);
+        #[cfg(debug_assertions)]
+        phys.verify_for_workers(num_workers).map_err(|err| {
+            exn::Exn::new(ExecError::internal(format!(
+                "Physical plan verification failed: {err}\n{}",
+                phys.display_tree()
+            )))
+        })?;
         Ok((phys, sizes.search.trace.unwrap_or_default()))
     }
 
