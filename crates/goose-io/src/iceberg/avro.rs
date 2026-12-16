@@ -33,6 +33,8 @@ const MAX_SCHEMA_DEPTH: usize = 64;
 const MAX_BLOCK_BYTES: usize = 256 * 1024 * 1024;
 const MAX_ITEMS_PER_CONTAINER: usize = 16 * 1024 * 1024;
 const MAX_HEADER_META_ENTRIES: usize = 4096;
+const MAX_TOTAL_HEADER_META_BYTES: usize = 16 * 1024 * 1024;
+const MAX_DECODED_BYTES_PER_RECORD: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AvroCodec {
@@ -84,16 +86,47 @@ pub(crate) enum AvroNode {
     Float,
     Double,
     Bytes,
-    DecimalBytes,
+    DecimalBytes {
+        precision: Option<u8>,
+        scale: Option<i8>,
+    },
     String,
     Uuid,
-    Fixed { size: usize },
-    DecimalFixed { size: usize },
-    Enum { symbols: Vec<String> },
+    Fixed {
+        size: usize,
+    },
+    DecimalFixed {
+        size: usize,
+        precision: Option<u8>,
+        scale: Option<i8>,
+    },
+    Enum {
+        symbols: Vec<String>,
+    },
     Array(Box<AvroNode>),
     Map(Box<AvroNode>),
     Union(Vec<AvroNode>),
-    Record { fields: Vec<AvroField> },
+    Record {
+        fields: Vec<AvroField>,
+    },
+}
+
+impl AvroNode {
+    pub(crate) fn decimal_precision_scale(&self) -> Option<(u8, i8)> {
+        match self {
+            Self::DecimalBytes {
+                precision: Some(p),
+                scale: Some(s),
+            }
+            | Self::DecimalFixed {
+                precision: Some(p),
+                scale: Some(s),
+                ..
+            } => Some((*p, *s)),
+            Self::Union(branches) => branches.iter().find_map(Self::decimal_precision_scale),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -202,7 +235,10 @@ fn parse_schema_node(
                     "float" => Ok(AvroNode::Float),
                     "double" => Ok(AvroNode::Double),
                     "bytes" => match logical_type {
-                        Some("decimal") => Ok(AvroNode::DecimalBytes),
+                        Some("decimal") => {
+                            let (precision, scale) = parse_decimal_attrs(obj);
+                            Ok(AvroNode::DecimalBytes { precision, scale })
+                        }
                         _ => Ok(AvroNode::Bytes),
                     },
                     "string" => match logical_type {
@@ -221,7 +257,12 @@ fn parse_schema_node(
                             exn::bail!(IoError::data_corruption("Avro fixed size exceeds limit"));
                         }
                         let node = if logical_type == Some("decimal") {
-                            AvroNode::DecimalFixed { size }
+                            let (precision, scale) = parse_decimal_attrs(obj);
+                            AvroNode::DecimalFixed {
+                                size,
+                                precision,
+                                scale,
+                            }
                         } else {
                             AvroNode::Fixed { size }
                         };
@@ -525,7 +566,7 @@ fn encode_datum(
             Ok(())
         }
         (AvroNode::Bytes, AvroValue::Bytes(b))
-        | (AvroNode::DecimalBytes, AvroValue::Decimal(b) | AvroValue::Bytes(b)) => {
+        | (AvroNode::DecimalBytes { .. }, AvroValue::Decimal(b) | AvroValue::Bytes(b)) => {
             write_bytes_prefixed(out, b)
         }
         (AvroNode::String | AvroNode::Uuid, AvroValue::String(s)) => {
@@ -541,7 +582,7 @@ fn encode_datum(
             out.extend_from_slice(b);
             Ok(())
         }
-        (AvroNode::DecimalFixed { size }, AvroValue::Decimal(b) | AvroValue::Bytes(b)) => {
+        (AvroNode::DecimalFixed { size, .. }, AvroValue::Decimal(b) | AvroValue::Bytes(b)) => {
             if b.len() > *size {
                 exn::bail!(IoError::data_corruption(format!(
                     "Avro decimal bytes {} exceed fixed size {size}",
@@ -635,14 +676,49 @@ fn encode_datum(
     }
 }
 
+struct DecodeBudget {
+    remaining: usize,
+}
+
+impl DecodeBudget {
+    fn new(limit: usize) -> Self {
+        Self { remaining: limit }
+    }
+
+    fn charge(&mut self, bytes: usize) -> exn::Result<(), IoError> {
+        if bytes > self.remaining {
+            exn::bail!(IoError::data_corruption(
+                "Avro decoded datum exceeds memory budget"
+            ));
+        }
+        self.remaining -= bytes;
+        Ok(())
+    }
+}
+
+fn parse_decimal_attrs(obj: &serde_json::Map<String, JsonValue>) -> (Option<u8>, Option<i8>) {
+    let precision = obj
+        .get("precision")
+        .and_then(JsonValue::as_u64)
+        .and_then(|p| u8::try_from(p).ok());
+    let scale = match obj.get("scale") {
+        Some(v) => v.as_i64().and_then(|s| i8::try_from(s).ok()),
+        // Per Avro 1.11 spec, decimal logicalType scale defaults to 0 when omitted.
+        None => precision.map(|_| 0),
+    };
+    (precision, scale)
+}
+
 fn decode_datum(
     schema: &AvroNode,
     cursor: &mut &[u8],
     depth: usize,
+    budget: &mut DecodeBudget,
 ) -> exn::Result<AvroValue, IoError> {
     if depth > MAX_SCHEMA_DEPTH {
         exn::bail!(IoError::data_corruption("Avro datum nesting exceeds limit"));
     }
+    budget.charge(std::mem::size_of::<AvroValue>())?;
     match schema {
         AvroNode::Null => Ok(AvroValue::Null),
         AvroNode::Boolean => {
@@ -676,10 +752,11 @@ fn decode_datum(
             let bytes: [u8; 8] = read_exact_slice(cursor, 8)?.try_into().unwrap();
             Ok(AvroValue::Double(f64::from_le_bytes(bytes)))
         }
-        AvroNode::Bytes | AvroNode::DecimalBytes => {
+        AvroNode::Bytes | AvroNode::DecimalBytes { .. } => {
             let len = read_len(cursor, MAX_BLOCK_BYTES)?;
+            budget.charge(len)?;
             let slice = read_exact_slice(cursor, len)?;
-            Ok(if matches!(schema, AvroNode::DecimalBytes) {
+            Ok(if matches!(schema, AvroNode::DecimalBytes { .. }) {
                 AvroValue::Decimal(slice.to_vec())
             } else {
                 AvroValue::Bytes(slice.to_vec())
@@ -687,6 +764,7 @@ fn decode_datum(
         }
         AvroNode::String | AvroNode::Uuid => {
             let len = read_len(cursor, MAX_BLOCK_BYTES)?;
+            budget.charge(len)?;
             let slice = read_exact_slice(cursor, len)?;
             let s = std::str::from_utf8(slice).map_err(|e| {
                 IoError::data_corruption(format!("Invalid UTF-8 in Avro string: {e}"))
@@ -694,10 +772,12 @@ fn decode_datum(
             Ok(AvroValue::String(s.to_owned()))
         }
         AvroNode::Fixed { size } => {
+            budget.charge(*size)?;
             let slice = read_exact_slice(cursor, *size)?;
             Ok(AvroValue::Fixed(*size, slice.to_vec()))
         }
-        AvroNode::DecimalFixed { size } => {
+        AvroNode::DecimalFixed { size, .. } => {
+            budget.charge(*size)?;
             let slice = read_exact_slice(cursor, *size)?;
             Ok(AvroValue::Decimal(slice.to_vec()))
         }
@@ -708,6 +788,7 @@ fn decode_datum(
             let sym = symbols.get(idx).ok_or_else(|| {
                 IoError::data_corruption(format!("Avro enum index {idx} out of range"))
             })?;
+            budget.charge(sym.len())?;
             Ok(AvroValue::Enum(idx as i32, sym.clone()))
         }
         AvroNode::Array(elem_schema) => {
@@ -732,9 +813,15 @@ fn decode_datum(
                         "Avro array length exceeds safety bound"
                     ));
                 }
-                items.reserve(count.min(4096));
+                items.reserve(count.min(4096).min(cursor.len().max(1)));
                 for _ in 0..count {
-                    items.push(decode_datum(elem_schema, cursor, depth + 1)?);
+                    let before = cursor.len();
+                    items.push(decode_datum(elem_schema, cursor, depth + 1, budget)?);
+                    if count > 1 && cursor.len() == before {
+                        exn::bail!(IoError::data_corruption(
+                            "Avro array element consumed zero wire bytes"
+                        ));
+                    }
                 }
             }
             Ok(AvroValue::Array(items))
@@ -763,13 +850,14 @@ fn decode_datum(
                 }
                 for _ in 0..count {
                     let klen = read_len(cursor, MAX_BLOCK_BYTES)?;
+                    budget.charge(klen.saturating_add(std::mem::size_of::<String>()))?;
                     let kbytes = read_exact_slice(cursor, klen)?;
                     let key = std::str::from_utf8(kbytes)
                         .map_err(|e| {
                             IoError::data_corruption(format!("Invalid UTF-8 in Avro map key: {e}"))
                         })?
                         .to_owned();
-                    let val = decode_datum(val_schema, cursor, depth + 1)?;
+                    let val = decode_datum(val_schema, cursor, depth + 1, budget)?;
                     map.insert(key, val);
                 }
             }
@@ -785,13 +873,19 @@ fn decode_datum(
                     branches.len()
                 ))
             })?;
-            let inner = decode_datum(branch, cursor, depth + 1)?;
+            let inner = decode_datum(branch, cursor, depth + 1, budget)?;
             Ok(AvroValue::Union(idx as u32, Box::new(inner)))
         }
         AvroNode::Record { fields } => {
+            budget.charge(
+                fields
+                    .len()
+                    .saturating_mul(std::mem::size_of::<(String, AvroValue)>()),
+            )?;
             let mut out = Vec::with_capacity(fields.len());
             for field in fields {
-                let val = decode_datum(&field.schema, cursor, depth + 1)?;
+                budget.charge(field.name.len())?;
+                let val = decode_datum(&field.schema, cursor, depth + 1, budget)?;
                 out.push((field.name.clone(), val));
             }
             Ok(AvroValue::Record(out))
@@ -995,6 +1089,7 @@ impl<R: Read> AvroReader<R> {
         let mut user_metadata = BTreeMap::new();
         let mut schema_json: Option<String> = None;
         let mut codec = AvroCodec::Null;
+        let mut total_header_meta_bytes = 0usize;
 
         loop {
             let block_count = read_varint_from_reader(&mut reader)?.ok_or_else(|| {
@@ -1021,11 +1116,18 @@ impl<R: Read> AvroReader<R> {
                 ));
             }
             for _ in 0..count {
-                let key_bytes = read_prefixed_from_reader(&mut reader, 1024 * 1024)?;
+                let remaining_meta =
+                    MAX_TOTAL_HEADER_META_BYTES.saturating_sub(total_header_meta_bytes);
+                let key_bytes =
+                    read_prefixed_from_reader(&mut reader, remaining_meta.min(1024 * 1024))?;
+                total_header_meta_bytes = total_header_meta_bytes.saturating_add(key_bytes.len());
                 let key = String::from_utf8(key_bytes).map_err(|e| {
                     IoError::data_corruption(format!("Invalid UTF-8 in Avro metadata key: {e}"))
                 })?;
-                let val_bytes = read_prefixed_from_reader(&mut reader, 16 * 1024 * 1024)?;
+                let remaining_meta =
+                    MAX_TOTAL_HEADER_META_BYTES.saturating_sub(total_header_meta_bytes);
+                let val_bytes = read_prefixed_from_reader(&mut reader, remaining_meta)?;
+                total_header_meta_bytes = total_header_meta_bytes.saturating_add(val_bytes.len());
                 if key == "avro.schema" {
                     let s = String::from_utf8(val_bytes).map_err(|e| {
                         IoError::data_corruption(format!("Invalid UTF-8 in avro.schema: {e}"))
@@ -1117,10 +1219,8 @@ impl<R: Read> AvroReader<R> {
                     "Avro block byte length {byte_len} exceeds limit {MAX_BLOCK_BYTES}"
                 )));
             }
-            let mut compressed = vec![0u8; byte_len];
-            self.reader
-                .read_exact(&mut compressed)
-                .map_err(|e| IoError::data_corruption(format!("Truncated Avro data block: {e}")))?;
+            let compressed =
+                read_exact_bounded(&mut self.reader, byte_len, "Truncated Avro data block")?;
             let mut sync = [0u8; SYNC_MARKER_LEN];
             self.reader.read_exact(&mut sync).map_err(|e| {
                 IoError::data_corruption(format!("Truncated Avro block sync marker: {e}"))
@@ -1131,14 +1231,42 @@ impl<R: Read> AvroReader<R> {
                 ));
             }
             if count == 0 {
+                if byte_len != 0 {
+                    exn::bail!(IoError::data_corruption(
+                        "Avro OCF zero-count block has trailing bytes"
+                    ));
+                }
                 continue;
             }
             self.block_buf = decompress_block(self.codec, &compressed)?;
+            if self.block_buf.is_empty() {
+                exn::bail!(IoError::data_corruption(
+                    "Avro OCF block has non-zero record count with empty payload"
+                ));
+            }
             self.block_pos = 0;
             self.block_remaining = count;
             return Ok(true);
         }
     }
+}
+
+fn read_exact_bounded<R: Read>(
+    r: &mut R,
+    len: usize,
+    err_label: &str,
+) -> exn::Result<Vec<u8>, IoError> {
+    let mut buf = Vec::with_capacity(len.min(64 * 1024));
+    r.take(len as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| IoError::data_corruption(format!("{err_label}: {e}")))?;
+    if buf.len() != len {
+        exn::bail!(IoError::data_corruption(format!(
+            "{err_label}: expected {len} bytes, got {}",
+            buf.len()
+        )));
+    }
+    Ok(buf)
 }
 
 fn read_prefixed_from_reader<R: Read>(r: &mut R, max_len: usize) -> exn::Result<Vec<u8>, IoError> {
@@ -1156,11 +1284,7 @@ fn read_prefixed_from_reader<R: Read>(r: &mut R, max_len: usize) -> exn::Result<
             "Avro field length {len} exceeds maximum {max_len}"
         )));
     }
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf).map_err(|e| {
-        IoError::data_corruption(format!("Unexpected EOF reading Avro field bytes: {e}"))
-    })?;
-    Ok(buf)
+    read_exact_bounded(r, len, "Unexpected EOF reading Avro field bytes")
 }
 
 impl<R: Read> Iterator for AvroReader<R> {
@@ -1182,10 +1306,24 @@ impl<R: Read> Iterator for AvroReader<R> {
         }
         let mut cursor = &self.block_buf[self.block_pos..];
         let start_len = cursor.len();
-        match decode_datum(&self.schema.root, &mut cursor, 0) {
+        let mut budget = DecodeBudget::new(MAX_DECODED_BYTES_PER_RECORD);
+        match decode_datum(&self.schema.root, &mut cursor, 0, &mut budget) {
             Ok(val) => {
-                self.block_pos += start_len - cursor.len();
+                let consumed = start_len - cursor.len();
+                if consumed == 0 && self.block_remaining > 1 {
+                    self.eof = true;
+                    return Some(Err(exn::Exn::new(IoError::data_corruption(
+                        "Avro OCF root record consumed zero wire bytes",
+                    ))));
+                }
+                self.block_pos += consumed;
                 self.block_remaining -= 1;
+                if self.block_remaining == 0 && self.block_pos != self.block_buf.len() {
+                    self.eof = true;
+                    return Some(Err(exn::Exn::new(IoError::data_corruption(
+                        "Trailing unconsumed bytes in Avro OCF block",
+                    ))));
+                }
                 Some(Ok(val))
             }
             Err(e) => {

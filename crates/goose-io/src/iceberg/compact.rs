@@ -54,7 +54,9 @@ use crate::iceberg::manifest::ManifestListEntry;
 use crate::iceberg::manifest::normalize_partition_value;
 use crate::iceberg::manifest::read_manifest_list_at;
 use crate::iceberg::manifest::read_snapshot_manifest_at;
-use crate::iceberg::manifest::write_manifest_file_to_bytes;
+use crate::iceberg::manifest::write_manifest_file_to_bytes_with_partition_schema;
+use crate::iceberg::manifest::write_manifest_file_with_partition_schema;
+#[cfg(test)]
 use crate::iceberg::manifest::write_manifest_file_with_version;
 use crate::iceberg::manifest::write_manifest_list_to_bytes;
 use crate::iceberg::manifest::write_manifest_list_with_meta;
@@ -657,11 +659,12 @@ impl CompactBackend {
         for manifest in &mlist {
             // Group old and new files by the same typed tuple, including delete files.
             let spec = partition_spec(metadata, manifest.partition_spec_id)?;
+            let lookup_schema = partition_lookup_schema(schema, &metadata.schemas, spec);
             let targets: Vec<_> = spec
                 .fields
                 .iter()
                 .filter_map(|field| {
-                    let (_, _, ty) = field.resolve(&schema.fields)?;
+                    let (_, _, ty) = field.resolve(&lookup_schema.fields)?;
                     Some((&field.name, ty))
                 })
                 .collect();
@@ -683,15 +686,22 @@ impl CompactBackend {
                         *value = promoted;
                     }
                 }
-                let effective_seq = entry.sequence_number.unwrap_or(manifest.sequence_number);
-                if entry.snapshot_id.is_none() {
-                    entry.snapshot_id = Some(manifest.added_snapshot_id);
-                }
-                if entry.sequence_number.is_none() {
-                    entry.sequence_number = Some(effective_seq);
-                }
-                if entry.file_sequence_number.is_none() {
-                    entry.file_sequence_number = Some(manifest.sequence_number);
+                let is_added = entry.status == 1;
+                let effective_seq = if is_added {
+                    entry.sequence_number.unwrap_or(manifest.sequence_number)
+                } else {
+                    entry.sequence_number.unwrap_or(0)
+                };
+                if is_added {
+                    if entry.snapshot_id.is_none() {
+                        entry.snapshot_id = Some(manifest.added_snapshot_id);
+                    }
+                    if entry.sequence_number.is_none() {
+                        entry.sequence_number = Some(effective_seq);
+                    }
+                    if entry.file_sequence_number.is_none() {
+                        entry.file_sequence_number = Some(manifest.sequence_number);
+                    }
                 }
                 let wrapped = TrackedManifestEntry {
                     spec_id: manifest.partition_spec_id,
@@ -905,14 +915,13 @@ impl<'a> ManifestWriteGuard<'a> {
 
     pub(super) fn write_manifest(
         &mut self,
-        base_uri: &str,
+        ctx: &SnapshotManifestWriteCtx<'_>,
         rel_path: &str,
-        schema: &IcebergSchema,
+        partition_schema: &IcebergSchema,
         partition_spec: Option<&PartitionSpec>,
         entries: &[ManifestEntry],
-        eff_ver: u8,
     ) -> exn::Result<(String, i64), IoError> {
-        let manifest_uri = child_uri(base_uri, rel_path);
+        let manifest_uri = child_uri(ctx.base_uri, rel_path);
         let len = match self {
             Self::Local {
                 table_dir,
@@ -920,12 +929,13 @@ impl<'a> ManifestWriteGuard<'a> {
             } => {
                 let manifest_abs = table_dir.join(rel_path);
                 artifacts.paths.push(manifest_abs.clone());
-                write_manifest_file_with_version(
+                write_manifest_file_with_partition_schema(
                     &manifest_abs,
-                    schema,
+                    ctx.active_schema,
+                    partition_schema,
                     partition_spec,
                     entries,
-                    eff_ver,
+                    ctx.eff_ver,
                 )?;
                 std::fs::metadata(&manifest_abs)
                     .map_err(|e| {
@@ -937,7 +947,13 @@ impl<'a> ManifestWriteGuard<'a> {
                     .len() as i64
             }
             Self::Remote { store, artifacts } => {
-                let bytes = write_manifest_file_to_bytes(schema, partition_spec, entries, eff_ver)?;
+                let bytes = write_manifest_file_to_bytes_with_partition_schema(
+                    ctx.active_schema,
+                    partition_schema,
+                    partition_spec,
+                    entries,
+                    ctx.eff_ver,
+                )?;
                 let len = bytes.len() as i64;
                 let st = Arc::clone(store);
                 let uri = manifest_uri.clone();
@@ -1037,6 +1053,7 @@ pub(super) enum ManifestFileNaming {
 pub(super) struct SnapshotManifestWriteCtx<'a> {
     pub(super) base_uri: &'a str,
     pub(super) active_schema: &'a IcebergSchema,
+    pub(super) all_schemas: &'a [IcebergSchema],
     pub(super) partition_specs: &'a HashMap<i32, PartitionSpec>,
     pub(super) next_snap: i64,
     pub(super) next_seq: i64,
@@ -1044,6 +1061,32 @@ pub(super) struct SnapshotManifestWriteCtx<'a> {
     pub(super) eff_ver: u8,
     pub(super) max_entries_per_manifest: Option<usize>,
     pub(super) naming: ManifestFileNaming,
+}
+
+fn partition_lookup_schema<'a>(
+    active_schema: &'a IcebergSchema,
+    all_schemas: &[IcebergSchema],
+    spec: &PartitionSpec,
+) -> Cow<'a, IcebergSchema> {
+    let missing_any = spec
+        .fields
+        .iter()
+        .any(|pf| pf.source(&active_schema.fields).is_none());
+    if !missing_any {
+        return Cow::Borrowed(active_schema);
+    }
+    let mut ordered: Vec<&IcebergSchema> = all_schemas.iter().collect();
+    ordered.sort_by_key(|a| std::cmp::Reverse(a.schema_id));
+    let mut merged = active_schema.clone();
+    for pf in &spec.fields {
+        if pf.source(&merged.fields).is_some() {
+            continue;
+        }
+        if let Some(hist_field) = ordered.iter().find_map(|s| pf.source(&s.fields)) {
+            merged.fields.push(hist_field.clone());
+        }
+    }
+    Cow::Owned(merged)
 }
 
 pub(super) fn write_snapshot_manifests(
@@ -1063,7 +1106,8 @@ pub(super) fn write_snapshot_manifests(
             let spec = ctx.partition_specs.get(&spec_id).ok_or_else(|| {
                 IoError::data_corruption(format!("Missing Iceberg partition spec {spec_id}"))
             })?;
-            spec.validate_for_write(ctx.active_schema)?;
+            let part_schema = partition_lookup_schema(ctx.active_schema, ctx.all_schemas, spec);
+            spec.validate_for_write(&part_schema)?;
             if content == 1 && !spec.fields.is_empty() {
                 for item in &group {
                     if item.legacy_mixed_manifest
@@ -1104,14 +1148,8 @@ pub(super) fn write_snapshot_manifests(
                 };
                 m_idx += 1;
                 let ps = Some(spec);
-                let (manifest_uri, manifest_len) = guard.write_manifest(
-                    ctx.base_uri,
-                    &manifest_rel,
-                    ctx.active_schema,
-                    ps,
-                    &entries,
-                    ctx.eff_ver,
-                )?;
+                let (manifest_uri, manifest_len) =
+                    guard.write_manifest(ctx, &manifest_rel, &part_schema, ps, &entries)?;
                 let added_files = entries.iter().filter(|e| e.status == 1).count() as i32;
                 let existing_files = entries.iter().filter(|e| e.status == 0).count() as i32;
                 let added_rows: i64 = entries
@@ -1129,7 +1167,7 @@ pub(super) fn write_snapshot_manifests(
                     .map(|g| g.effective_seq)
                     .min()
                     .unwrap_or(ctx.next_seq);
-                let part_summaries = compute_partition_summaries(ctx.active_schema, ps, &entries)?;
+                let part_summaries = compute_partition_summaries(&part_schema, ps, &entries)?;
                 manifest_list_entries.push(ManifestListEntry {
                     manifest_path: manifest_uri,
                     manifest_length: manifest_len,
