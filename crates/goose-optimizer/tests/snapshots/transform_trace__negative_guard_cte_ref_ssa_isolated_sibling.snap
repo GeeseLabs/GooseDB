@@ -1,5 +1,6 @@
 ---
 source: crates/goose-optimizer/tests/transform_trace.rs
+assertion_line: 443
 expression: rendered
 ---
 == Initial Logical Plan == [verify: ok]
@@ -45,6 +46,7 @@ WithCtes
 [post-layout iter 2] FinalProjectionPruning (unchanged)
 [post-layout iter 2] RedundantElimination (unchanged)
 [post-layout iter 2] NarrowJoinProject (unchanged)
+[post-layout iter 2] EagerDistinctPushdown (unchanged)
 [post-layout iter 2] FinalProjectionPruning (unchanged)
 [post-layout iter 2] RedundantElimination (unchanged)
 (0 passes modified the plan)

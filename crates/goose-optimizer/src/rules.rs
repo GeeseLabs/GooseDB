@@ -47,6 +47,7 @@ pub mod window_topn;
 pub use window_topn::WindowTopNPushdown;
 
 pub mod common_subplans;
+pub mod eager_distinct;
 pub mod existential;
 pub mod fuse_aggregates;
 pub mod join_reductions;

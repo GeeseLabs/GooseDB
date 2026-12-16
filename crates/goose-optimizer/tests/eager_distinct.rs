@@ -1,0 +1,475 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use goose_ir::AsofJoinType;
+use goose_ir::AsofMatchOp;
+use goose_ir::BinaryOp;
+use goose_ir::ColumnStatistics;
+use goose_ir::DataType;
+use goose_ir::Expr;
+use goose_ir::Field;
+use goose_ir::GroupingSet;
+use goose_ir::JoinKind;
+use goose_ir::JoinType;
+use goose_ir::LogicalPlan;
+use goose_ir::ScalarValue;
+use goose_ir::Schema;
+use goose_ir::StatisticsProvider;
+use goose_ir::TableScanSpec;
+use goose_ir::TableStatistics;
+use goose_ir::binary;
+use goose_ir::col_ref;
+use goose_ir::join_condition;
+use goose_ir::lit;
+use goose_ir::next_column_id;
+use goose_ir::stats::Estimate;
+use goose_ir::stats::Provenance;
+use goose_optimizer::OptimizerRule;
+use goose_optimizer::rules::eager_distinct::EagerDistinctPushdown;
+use goose_optimizer::verify::Phase;
+use goose_optimizer::verify::verify_plan;
+
+#[derive(Default)]
+struct DistinctStats {
+    rows: Vec<(&'static str, u64)>,
+    ndvs: Vec<(&'static str, &'static str, u64)>,
+    eq_rows: Vec<(&'static str, &'static str, f64)>,
+}
+
+impl StatisticsProvider for DistinctStats {
+    fn table_stats(&self, table: &str) -> Option<TableStatistics> {
+        let (_, rows) = self.rows.iter().find(|(name, _)| *name == table)?;
+        Some(TableStatistics {
+            num_rows: Some(Estimate::Exact {
+                value: *rows,
+                source: Provenance::Catalog,
+            }),
+            ..TableStatistics::default()
+        })
+    }
+
+    fn column_stats(&self, table: &str, column: &str) -> Option<ColumnStatistics> {
+        let (_, _, ndv) = self
+            .ndvs
+            .iter()
+            .find(|(t, c, _)| *t == table && *c == column)?;
+        Some(ColumnStatistics {
+            distinct_count: Some(Estimate::Point {
+                value: *ndv,
+                source: Provenance::Catalog,
+            }),
+            ..ColumnStatistics::default()
+        })
+    }
+
+    fn equality_rows(&self, table: &str, column: &str, _value: &ScalarValue) -> Option<f64> {
+        self.eq_rows
+            .iter()
+            .find(|(t, c, _)| *t == table && *c == column)
+            .map(|(_, _, rows)| *rows)
+    }
+}
+
+fn bind(name: &str, dt: DataType, nullable: bool) -> Field {
+    Field::new(name, dt, nullable).with_id(next_column_id())
+}
+
+fn count_aggregates(plan: &LogicalPlan) -> usize {
+    match plan {
+        LogicalPlan::Aggregate { input, .. } => 1 + count_aggregates(input),
+        LogicalPlan::Project { input, .. }
+        | LogicalPlan::Filter { input, .. }
+        | LogicalPlan::Sort { input, .. }
+        | LogicalPlan::Limit { input, .. }
+        | LogicalPlan::Window { input, .. }
+        | LogicalPlan::Unnest { input, .. } => count_aggregates(input),
+        LogicalPlan::Join { left, right, .. } => count_aggregates(left) + count_aggregates(right),
+        LogicalPlan::Union { inputs, .. } => inputs.iter().map(count_aggregates).sum(),
+        LogicalPlan::WithCtes { ctes, body } => {
+            ctes.iter()
+                .map(|c| count_aggregates(&c.plan))
+                .sum::<usize>()
+                + count_aggregates(body)
+        }
+        LogicalPlan::TableScan(_) | LogicalPlan::Values { .. } | LogicalPlan::CteRef { .. } => 0,
+    }
+}
+
+#[test]
+fn composite_distinct_pushes_below_customer_across_sf1000_sales_scales_and_is_idempotent() {
+    let s_date_sk = bind("s_date_sk", DataType::Int32, false);
+    let s_cust_sk = bind("s_cust_sk", DataType::Int32, false);
+    let sales_schema = Schema::new(vec![s_date_sk.clone(), s_cust_sk.clone()]);
+
+    let d_date_sk = bind("d_date_sk", DataType::Int32, false);
+    let d_date = bind("d_date", DataType::Date32, false);
+    let d_month_seq = bind("d_month_seq", DataType::Int32, false);
+    let date_schema = Schema::new(vec![d_date_sk.clone(), d_date.clone(), d_month_seq.clone()]);
+
+    let c_cust_sk = bind("c_cust_sk", DataType::Int32, false);
+    let c_first_name = bind("c_first_name", DataType::Utf8, true);
+    let c_last_name = bind("c_last_name", DataType::Utf8, true);
+    let cust_schema = Schema::new(vec![
+        c_cust_sk.clone(),
+        c_first_name.clone(),
+        c_last_name.clone(),
+    ]);
+
+    let mut date_spec = TableScanSpec::new("date_dim", date_schema.clone());
+    date_spec
+        .filters
+        .push(col_ref(&d_month_seq).eq(lit(1200i32)));
+
+    let sales_date = LogicalPlan::Join {
+        left: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
+            "sales",
+            sales_schema.clone(),
+        ))),
+        right: Box::new(LogicalPlan::TableScan(date_spec)),
+        schema: sales_schema.merge(&date_schema),
+        kind: JoinKind::Regular(JoinType::Inner),
+        condition: join_condition(vec![(col_ref(&s_date_sk), col_ref(&d_date_sk))], None),
+    };
+    let joined = LogicalPlan::Join {
+        left: Box::new(sales_date.clone()),
+        right: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
+            "customer",
+            cust_schema.clone(),
+        ))),
+        schema: sales_date.schema().merge(&cust_schema),
+        kind: JoinKind::Regular(JoinType::Inner),
+        condition: join_condition(vec![(col_ref(&s_cust_sk), col_ref(&c_cust_sk))], None),
+    };
+    let projected_schema = Schema::new(vec![
+        c_last_name.clone(),
+        c_first_name.clone(),
+        d_date.clone(),
+    ]);
+    let projected = LogicalPlan::Project {
+        input: Box::new(joined),
+        exprs: vec![
+            col_ref(&c_last_name),
+            col_ref(&c_first_name),
+            col_ref(&d_date),
+        ],
+        schema: projected_schema.clone(),
+    };
+    let outer_groups = projected_schema.fields.iter().map(col_ref).collect();
+    let distinct = LogicalPlan::Aggregate {
+        default_groups: vec![],
+        input: Box::new(projected),
+        group_exprs: outer_groups,
+        grouping_sets: vec![],
+        aggr_exprs: vec![],
+        schema: projected_schema,
+    };
+
+    verify_plan(&distinct, Phase::Bound).unwrap();
+
+    // SF1000 store_sales (2.88B), catalog_sales (1.44B), and web_sales (720M) all push
+    // deduplication below the 12M-row `customer` join once `d_date` is clamped to 366.
+    for sales_rows in [2_879_987_999u64, 1_439_980_416, 720_000_376] {
+        let stats = DistinctStats {
+            rows: vec![
+                ("sales", sales_rows),
+                ("date_dim", 73_049),
+                ("customer", 12_000_000),
+            ],
+            ndvs: vec![
+                ("sales", "s_date_sk", 1_805),
+                ("sales", "s_cust_sk", 12_000_000),
+                ("date_dim", "d_date_sk", 73_049),
+                ("date_dim", "d_date", 73_049),
+                ("date_dim", "d_month_seq", 2_400),
+                ("customer", "c_cust_sk", 12_000_000),
+            ],
+            eq_rows: vec![("date_dim", "d_month_seq", 366.0)],
+        };
+        let (out, changed) = EagerDistinctPushdown
+            .optimize_with_stats(distinct.clone(), Some(&stats))
+            .unwrap();
+        assert!(
+            changed,
+            "expected pre-join deduplication below customer for sales_rows={sales_rows}"
+        );
+        assert_eq!(count_aggregates(&out), 2);
+        verify_plan(&out, Phase::Bound).unwrap();
+
+        // Running the rule a second time must be a strict no-op.
+        let (second, changed_again) = EagerDistinctPushdown
+            .optimize_with_stats(out.clone(), Some(&stats))
+            .unwrap();
+        assert!(!changed_again, "rule must be idempotent");
+        assert_eq!(second, out);
+    }
+
+    // A near-unique composite key (`100K` rows, `100K` customer NDV, `366` date NDV)
+    // must decline pre-join deduplication.
+    let unique_stats = DistinctStats {
+        rows: vec![("sales", 100_000), ("date_dim", 366), ("customer", 100_000)],
+        ndvs: vec![
+            ("sales", "s_date_sk", 366),
+            ("sales", "s_cust_sk", 100_000),
+            ("date_dim", "d_date_sk", 366),
+            ("date_dim", "d_date", 366),
+            ("customer", "c_cust_sk", 100_000),
+        ],
+        eq_rows: vec![("date_dim", "d_month_seq", 366.0)],
+    };
+    let (unchanged, changed) = EagerDistinctPushdown
+        .optimize_with_stats(distinct, Some(&unique_stats))
+        .unwrap();
+    assert!(!changed);
+    assert_eq!(count_aggregates(&unchanged), 1);
+}
+
+#[test]
+fn filtered_fact_unique_key_declines_composite_distinct() {
+    let k = bind("k", DataType::Int32, false);
+    let k2 = bind("k2", DataType::Int32, false);
+    let flag = bind("flag", DataType::Int32, false);
+    let fact_schema = Schema::new(vec![k.clone(), k2.clone(), flag.clone()]);
+
+    let id = bind("id", DataType::Int32, false);
+    let label = bind("label", DataType::Utf8, true);
+    let dim_schema = Schema::new(vec![id.clone(), label.clone()]);
+
+    let mut fact_spec = TableScanSpec::new("fact", fact_schema.clone());
+    fact_spec.filters.push(col_ref(&flag).eq(lit(1i32)));
+    let joined = LogicalPlan::Join {
+        left: Box::new(LogicalPlan::TableScan(fact_spec)),
+        right: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
+            "dim",
+            dim_schema.clone(),
+        ))),
+        schema: fact_schema.merge(&dim_schema),
+        kind: JoinKind::Regular(JoinType::Inner),
+        condition: join_condition(vec![(col_ref(&k), col_ref(&id))], None),
+    };
+    let distinct_schema = Schema::new(vec![label.clone(), k2.clone()]);
+    let distinct = LogicalPlan::Aggregate {
+        default_groups: vec![],
+        input: Box::new(joined),
+        group_exprs: vec![col_ref(&label), col_ref(&k2)],
+        grouping_sets: vec![],
+        aggr_exprs: vec![],
+        schema: distinct_schema,
+    };
+
+    let stats = DistinctStats {
+        rows: vec![("fact", 1_000_000), ("dim", 100_000)],
+        ndvs: vec![
+            ("fact", "k", 1_000_000),
+            ("fact", "k2", 10),
+            ("dim", "id", 100_000),
+        ],
+        eq_rows: vec![("fact", "flag", 100_000.0)],
+    };
+    let (out, changed) = EagerDistinctPushdown
+        .optimize_with_stats(distinct.clone(), Some(&stats))
+        .unwrap();
+    assert!(!changed);
+    assert_eq!(out, distinct);
+}
+
+#[test]
+fn non_inner_joins_non_equi_filters_aggregates_and_fallible_exprs_stay_unchanged() {
+    let fk = bind("fk", DataType::Int32, false);
+    let val = bind("val", DataType::Int32, false);
+    let text = bind("text", DataType::Utf8, true);
+    let fact_schema = Schema::new(vec![fk.clone(), val.clone(), text.clone()]);
+
+    let pk = bind("pk", DataType::Int32, false);
+    let thresh = bind("thresh", DataType::Int32, false);
+    let label = bind("label", DataType::Utf8, true);
+    let dim_schema = Schema::new(vec![pk.clone(), thresh.clone(), label.clone()]);
+
+    let stats = DistinctStats {
+        rows: vec![("fact", 1_000_000), ("dim", 1_000)],
+        ndvs: vec![
+            ("fact", "fk", 50),
+            ("dim", "pk", 1_000),
+            ("dim", "label", 20),
+        ],
+        eq_rows: vec![],
+    };
+
+    let make_join = |kind: JoinKind, filter: Option<Expr>| LogicalPlan::Join {
+        left: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
+            "fact",
+            fact_schema.clone(),
+        ))),
+        right: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
+            "dim",
+            dim_schema.clone(),
+        ))),
+        schema: fact_schema.merge(&dim_schema),
+        kind,
+        condition: join_condition(vec![(col_ref(&fk), col_ref(&pk))], filter),
+    };
+
+    // Baseline inner equi-join DOES push down, confirming the cost model favors pushdown here.
+    let inner = make_join(JoinKind::Regular(JoinType::Inner), None);
+    let baseline = LogicalPlan::Aggregate {
+        default_groups: vec![],
+        input: Box::new(inner.clone()),
+        group_exprs: vec![col_ref(&label)],
+        grouping_sets: vec![],
+        aggr_exprs: vec![],
+        schema: Schema::new(vec![label.clone()]),
+    };
+    let (pushed, changed) = EagerDistinctPushdown
+        .optimize_with_stats(baseline, Some(&stats))
+        .unwrap();
+    assert!(changed);
+    assert_eq!(count_aggregates(&pushed), 2);
+    verify_plan(&pushed, Phase::Bound).unwrap();
+
+    // 1. Non-inner join types (Left/Right/Full/LeftSemi/LeftAnti/Asof) must never rewrite.
+    for kind in [
+        JoinKind::Regular(JoinType::Left),
+        JoinKind::Regular(JoinType::Right),
+        JoinKind::Regular(JoinType::Full),
+        JoinKind::Regular(JoinType::LeftSemi),
+        JoinKind::Regular(JoinType::LeftAnti),
+        JoinKind::asof(
+            AsofJoinType::Inner,
+            col_ref(&val),
+            col_ref(&thresh),
+            AsofMatchOp::GtEq,
+        ),
+    ] {
+        let group_field = if matches!(
+            &kind,
+            JoinKind::Regular(JoinType::LeftSemi | JoinType::LeftAnti)
+        ) {
+            fk.clone()
+        } else {
+            label.clone()
+        };
+        let kind_label = format!("{kind:?}");
+        let join = make_join(kind, None);
+        let plan = LogicalPlan::Aggregate {
+            default_groups: vec![],
+            input: Box::new(join),
+            group_exprs: vec![col_ref(&group_field)],
+            grouping_sets: vec![],
+            aggr_exprs: vec![],
+            schema: Schema::new(vec![group_field]),
+        };
+        let (_, changed) = EagerDistinctPushdown
+            .optimize_with_stats(plan, Some(&stats))
+            .unwrap();
+        assert!(!changed, "must not rewrite join kind {kind_label}");
+    }
+
+    // 2. Inner join with a non-equi filter (`val > thresh`) must never rewrite.
+    let non_equi = make_join(
+        JoinKind::Regular(JoinType::Inner),
+        Some(binary(col_ref(&val), BinaryOp::Gt, col_ref(&thresh))),
+    );
+    let non_equi_plan = LogicalPlan::Aggregate {
+        default_groups: vec![],
+        input: Box::new(non_equi),
+        group_exprs: vec![col_ref(&label)],
+        grouping_sets: vec![],
+        aggr_exprs: vec![],
+        schema: Schema::new(vec![label.clone()]),
+    };
+    assert!(
+        !EagerDistinctPushdown
+            .optimize_with_stats(non_equi_plan, Some(&stats))
+            .unwrap()
+            .1
+    );
+
+    // 3. Non-empty aggr_exprs (`COUNT(*)`) must never rewrite.
+    let with_agg = LogicalPlan::Aggregate {
+        default_groups: vec![],
+        input: Box::new(inner.clone()),
+        group_exprs: vec![col_ref(&label)],
+        grouping_sets: vec![],
+        aggr_exprs: vec![goose_ir::count(lit(1i64))],
+        schema: Schema::new(vec![label.clone(), bind("cnt", DataType::Int64, false)]),
+    };
+    assert!(
+        !EagerDistinctPushdown
+            .optimize_with_stats(with_agg, Some(&stats))
+            .unwrap()
+            .1
+    );
+
+    // 4. Non-empty grouping_sets must never rewrite.
+    let with_grouping_sets = LogicalPlan::Aggregate {
+        default_groups: vec![],
+        input: Box::new(inner.clone()),
+        group_exprs: vec![col_ref(&label)],
+        grouping_sets: vec![
+            GroupingSet {
+                id: 0,
+                keys: vec![0],
+            },
+            GroupingSet {
+                id: 1,
+                keys: vec![],
+            },
+        ],
+        aggr_exprs: vec![],
+        schema: Schema::new(vec![label.clone()]),
+    };
+    assert!(
+        !EagerDistinctPushdown
+            .optimize_with_stats(with_grouping_sets, Some(&stats))
+            .unwrap()
+            .1
+    );
+
+    // 5. Fallible fact-side group expression (`CAST(text AS Int64)`) must never rewrite.
+    let fallible_group = LogicalPlan::Aggregate {
+        default_groups: vec![],
+        input: Box::new(inner.clone()),
+        group_exprs: vec![
+            col_ref(&label),
+            goose_ir::cast(col_ref(&text), DataType::Int64),
+        ],
+        grouping_sets: vec![],
+        aggr_exprs: vec![],
+        schema: Schema::new(vec![label.clone(), bind("parsed", DataType::Int64, true)]),
+    };
+    assert!(
+        !EagerDistinctPushdown
+            .optimize_with_stats(fallible_group, Some(&stats))
+            .unwrap()
+            .1
+    );
+
+    // 6. Mixed fact + dimension group expression (`val + thresh`) must never rewrite.
+    let mixed_group = LogicalPlan::Aggregate {
+        default_groups: vec![],
+        input: Box::new(inner),
+        group_exprs: vec![
+            col_ref(&label),
+            binary(col_ref(&val), BinaryOp::Add, col_ref(&thresh)),
+        ],
+        grouping_sets: vec![],
+        aggr_exprs: vec![],
+        schema: Schema::new(vec![label, bind("sum_v", DataType::Int32, false)]),
+    };
+    assert!(
+        !EagerDistinctPushdown
+            .optimize_with_stats(mixed_group, Some(&stats))
+            .unwrap()
+            .1
+    );
+}
