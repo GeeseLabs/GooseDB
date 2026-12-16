@@ -1578,3 +1578,192 @@ fn negative_guard_algebra_unbounded_offset_blocks_reorder() {
         rendered
     );
 }
+
+#[test]
+fn positive_single_pass_const_propagation_join_key_drop_and_group_elim() {
+    let left = LogicalPlan::Filter {
+        input: Box::new(bound_scan(
+            "orders",
+            &[
+                (1, "k1", DataType::Int64, false),
+                (2, "tag_l", DataType::Int64, false),
+                (3, "val", DataType::Int64, false),
+            ],
+        )),
+        predicate: col_with_id(ColumnId(2), None, "tag_l", DataType::Int64).eq(lit(7_i64)),
+    };
+    let right = LogicalPlan::Filter {
+        input: Box::new(bound_scan(
+            "dim",
+            &[
+                (4, "k2", DataType::Int64, false),
+                (5, "tag_r", DataType::Int64, false),
+            ],
+        )),
+        predicate: col_with_id(ColumnId(5), None, "tag_r", DataType::Int64).eq(lit(7_i64)),
+    };
+    let k1 = col_with_id(ColumnId(1), None, "k1", DataType::Int64);
+    let tag_l = col_with_id(ColumnId(2), None, "tag_l", DataType::Int64);
+    let k2 = col_with_id(ColumnId(4), None, "k2", DataType::Int64);
+    let tag_r = col_with_id(ColumnId(5), None, "tag_r", DataType::Int64);
+
+    let join_schema = left.schema().merge(&right.schema());
+    let join = LogicalPlan::Join {
+        left: Box::new(left),
+        right: Box::new(right),
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
+        condition: Some(k1.clone().eq(k2).and(tag_l.clone().eq(tag_r))),
+        schema: join_schema,
+    };
+    let agg_schema = Schema::new(vec![
+        Field::new("k1", DataType::Int64, false).with_id(ColumnId(1)),
+        Field::new("tag_l", DataType::Int64, false).with_id(ColumnId(2)),
+        Field::new("cnt", DataType::Int64, false).with_id(ColumnId(6)),
+    ]);
+    let agg = LogicalPlan::Aggregate {
+        input: Box::new(join),
+        group_exprs: vec![k1.clone(), tag_l.clone()],
+        grouping_sets: vec![],
+        aggr_exprs: vec![goose_ir::count_star().alias("cnt")],
+        default_groups: vec![],
+        schema: agg_schema,
+    };
+    let plan = LogicalPlan::Project {
+        input: Box::new(agg),
+        exprs: vec![
+            k1,
+            (tag_l + lit(1_i64)).alias("next_tag"),
+            col_with_id(ColumnId(6), None, "cnt", DataType::Int64),
+        ],
+        schema: Schema::new(vec![
+            Field::new("k1", DataType::Int64, false).with_id(ColumnId(1)),
+            Field::new("next_tag", DataType::Int64, false).with_id(ColumnId(7)),
+            Field::new("cnt", DataType::Int64, false).with_id(ColumnId(6)),
+        ]),
+    };
+
+    let options = TraceOptions::default().with_facts(true).with_verify(true);
+    let result = Optimizer::new()
+        .optimize_with_trace_options(plan, None, &options)
+        .unwrap();
+    assert!(!result.has_verify_errors(), "unexpected verify failure");
+
+    let tree = result.plan.display_tree();
+    assert!(
+        !tree.contains("tag_l = tag_r"),
+        "redundant same-constant equijoin key must be dropped:\n{tree}"
+    );
+    assert!(
+        tree.contains("8 AS next_tag"),
+        "constant column substituted and folded to literal 8:\n{tree}"
+    );
+    let mut max_group_keys = 0usize;
+    result
+        .plan
+        .try_visit(&mut |p| {
+            if let LogicalPlan::Aggregate { group_exprs, .. } = p {
+                max_group_keys = max_group_keys.max(group_exprs.len());
+            }
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+    assert_eq!(
+        max_group_keys, 1,
+        "constant group key tag_l must be eliminated leaving only k1:\n{tree}"
+    );
+
+    let rendered = result.render_trace(&options);
+    insta::assert_snapshot!(
+        "positive_single_pass_const_propagation_join_key_drop_and_group_elim",
+        rendered
+    );
+}
+
+#[test]
+fn negative_guard_fallible_outer_join_blocks_indirect_const_substitution() {
+    // A fallible right side of a LeftJoin blocks inequality-derived propagation on the preserved
+    // left side (`allow_ineq = false`), so `a = 5 AND a <= b AND b <= a` must not deduce or
+    // substitute `b -> 5` in the left projection.
+    let left_scan = bound_scan(
+        "lhs",
+        &[
+            (1, "lk", DataType::Int64, false),
+            (2, "a", DataType::Int64, false),
+            (3, "b", DataType::Int64, false),
+        ],
+    );
+    let lk = col_with_id(ColumnId(1), None, "lk", DataType::Int64);
+    let a = col_with_id(ColumnId(2), None, "a", DataType::Int64);
+    let b = col_with_id(ColumnId(3), None, "b", DataType::Int64);
+    let left_filter = LogicalPlan::Filter {
+        input: Box::new(left_scan),
+        predicate: a
+            .clone()
+            .eq(lit(5_i64))
+            .and(a.clone().lte(b.clone()))
+            .and(b.clone().lte(a)),
+    };
+    let left_proj = LogicalPlan::Project {
+        input: Box::new(left_filter),
+        exprs: vec![lk.clone(), b],
+        schema: Schema::new(vec![
+            Field::new("lk", DataType::Int64, false).with_id(ColumnId(1)),
+            Field::new("b", DataType::Int64, false).with_id(ColumnId(3)),
+        ]),
+    };
+
+    let right_scan = bound_scan(
+        "rhs",
+        &[
+            (4, "rk", DataType::Int64, false),
+            (5, "raw", DataType::Utf8, false),
+        ],
+    );
+    let rk = col_with_id(ColumnId(4), None, "rk", DataType::Int64);
+    let raw = col_with_id(ColumnId(5), None, "raw", DataType::Utf8);
+    let right_fallible = LogicalPlan::Project {
+        input: Box::new(right_scan),
+        exprs: vec![
+            rk.clone(),
+            goose_ir::cast(raw, DataType::Int64).alias("parsed"),
+        ],
+        schema: Schema::new(vec![
+            Field::new("rk", DataType::Int64, false).with_id(ColumnId(4)),
+            Field::new("parsed", DataType::Int64, true).with_id(ColumnId(6)),
+        ]),
+    };
+
+    let join_schema = Schema::new(JoinType::Left.output_columns(
+        left_proj.schema().fields.clone(),
+        right_fallible.schema().fields.clone(),
+        |f| f.nullable = true,
+    ));
+    let plan = LogicalPlan::Join {
+        left: Box::new(left_proj),
+        right: Box::new(right_fallible),
+        kind: goose_ir::JoinKind::Regular(JoinType::Left),
+        condition: Some(lk.eq(rk)),
+        schema: join_schema,
+    };
+
+    let options = TraceOptions::default()
+        .with_facts(true)
+        .with_verify(true)
+        .with_why_not("EquivalencePropagation");
+    let result = Optimizer::new()
+        .optimize_with_trace_options(plan, None, &options)
+        .unwrap();
+    assert!(!result.has_verify_errors(), "unexpected verify failure");
+
+    let tree = result.plan.display_tree();
+    assert!(
+        !tree.contains("5 AS b"),
+        "fallible outer join right side must block inequality-derived constant substitution of b:\n{tree}"
+    );
+    let rendered = result.render_trace(&options);
+    assert!(rendered.contains("EquivalencePropagation (unchanged) -- why-not:"));
+    insta::assert_snapshot!(
+        "negative_guard_fallible_outer_join_blocks_indirect_const_substitution",
+        rendered
+    );
+}

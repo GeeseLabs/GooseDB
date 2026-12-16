@@ -67,6 +67,7 @@ use crate::algebra::join_exprs_safe;
 use crate::algebra::node_is_infallible;
 use crate::algebra::node_is_structurally_infallible;
 use crate::algebra::plan_is_structurally_infallible;
+use crate::algebra::restore_scope;
 
 /// Pushes predicates down through `Project`, `Aggregate` (group keys only),
 /// `Join` (respecting outer-join semantics and extracting equijoin keys), and into
@@ -221,26 +222,8 @@ fn push_in_scope(
                 body_props,
             ))
         })();
-        for (id, prev) in undo.into_iter().rev() {
-            match prev {
-                Some(p) => {
-                    scope.insert(id, p);
-                }
-                None => {
-                    scope.remove(&id);
-                }
-            }
-        }
-        for (id, prev) in struct_undo.into_iter().rev() {
-            match prev {
-                Some(v) => {
-                    structural_scope.insert(id, v);
-                }
-                None => {
-                    structural_scope.remove(&id);
-                }
-            }
-        }
+        restore_scope(scope, undo);
+        restore_scope(structural_scope, struct_undo);
         let (transformed, safe, struct_safe, props) = outcome?;
         return Ok(PushInScopeOut {
             plan: Transformed {
@@ -277,166 +260,118 @@ fn push_in_scope(
         inner.plan.transformed |= result.transformed;
         return Ok(inner);
     }
-    match &mut result.data {
-        LogicalPlan::Join {
-            kind:
-                goose_ir::JoinKind::Regular(JoinType::Left | JoinType::LeftAnti)
-                | goose_ir::JoinKind::Asof(_),
-            left,
-            right,
-            ..
-        } => {
-            analysis.forget_node(right.as_ref());
-            let r_out = push_in_scope(
-                right.take(),
-                scope,
-                structural_scope,
-                definitions,
-                analysis,
-                allow_inverse,
-                need_props,
-                None,
-                stats,
-            )?;
-            **right = r_out.plan.data;
-            analysis.forget_node(left.as_ref());
-            let l_out = push_in_scope(
-                left.take(),
-                scope,
-                structural_scope,
-                definitions,
-                analysis,
-                allow_inverse && r_out.safe,
-                need_props,
-                None,
-                stats,
-            )?;
-            **left = l_out.plan.data;
-            result.transformed |= l_out.plan.transformed || r_out.plan.transformed;
-            let safe = l_out.safe && r_out.safe && node_is_infallible(&result.data, scope);
-            let struct_safe = l_out.struct_safe
-                && r_out.struct_safe
-                && node_is_structurally_infallible(&result.data, structural_scope);
-            let props = need_props.then(|| {
-                LogicalProperties::from_children(
-                    &result.data,
-                    vec![
-                        l_out.props.expect("left facts"),
-                        r_out.props.expect("right facts"),
-                    ],
-                )
-            });
-            return Ok(PushInScopeOut {
-                plan: result,
-                safe,
-                struct_safe,
-                props,
-            });
-        }
-        LogicalPlan::Join {
-            kind: goose_ir::JoinKind::Regular(JoinType::Right),
-            left,
-            right,
-            ..
-        } => {
-            analysis.forget_node(left.as_ref());
-            let l_out = push_in_scope(
-                left.take(),
-                scope,
-                structural_scope,
-                definitions,
-                analysis,
-                allow_inverse,
-                need_props,
-                None,
-                stats,
-            )?;
-            **left = l_out.plan.data;
-            analysis.forget_node(right.as_ref());
-            let r_out = push_in_scope(
-                right.take(),
-                scope,
-                structural_scope,
-                definitions,
-                analysis,
-                allow_inverse && l_out.safe,
-                need_props,
-                None,
-                stats,
-            )?;
-            **right = r_out.plan.data;
-            result.transformed |= l_out.plan.transformed || r_out.plan.transformed;
-            let safe = l_out.safe && r_out.safe && node_is_infallible(&result.data, scope);
-            let struct_safe = l_out.struct_safe
-                && r_out.struct_safe
-                && node_is_structurally_infallible(&result.data, structural_scope);
-            let props = need_props.then(|| {
-                LogicalProperties::from_children(
-                    &result.data,
-                    vec![
-                        l_out.props.expect("left facts"),
-                        r_out.props.expect("right facts"),
-                    ],
-                )
-            });
-            return Ok(PushInScopeOut {
-                plan: result,
-                safe,
-                struct_safe,
-                props,
-            });
-        }
-        LogicalPlan::Join { left, right, .. } => {
-            let l_safe_pre = analysis.is_safe_plan(left, scope);
-            let r_safe_pre = analysis.is_safe_plan(right, scope);
-            analysis.forget_node(left.as_ref());
-            let l_out = push_in_scope(
-                left.take(),
-                scope,
-                structural_scope,
-                definitions,
-                analysis,
-                allow_inverse && r_safe_pre,
-                need_props,
-                None,
-                stats,
-            )?;
-            **left = l_out.plan.data;
-            analysis.forget_node(right.as_ref());
-            let r_out = push_in_scope(
-                right.take(),
-                scope,
-                structural_scope,
-                definitions,
-                analysis,
-                allow_inverse && l_safe_pre,
-                need_props,
-                None,
-                stats,
-            )?;
-            **right = r_out.plan.data;
-            result.transformed |= l_out.plan.transformed || r_out.plan.transformed;
-            let safe = l_out.safe && r_out.safe && node_is_infallible(&result.data, scope);
-            let struct_safe = l_out.struct_safe
-                && r_out.struct_safe
-                && node_is_structurally_infallible(&result.data, structural_scope);
-            let props = need_props.then(|| {
-                LogicalProperties::from_children(
-                    &result.data,
-                    vec![
-                        l_out.props.expect("left facts"),
-                        r_out.props.expect("right facts"),
-                    ],
-                )
-            });
-            return Ok(PushInScopeOut {
-                plan: result,
-                safe,
-                struct_safe,
-                props,
-            });
-        }
-        _ => {}
+    if let LogicalPlan::Join {
+        kind, left, right, ..
+    } = &mut result.data
+    {
+        let (l_out, r_out) = match kind {
+            goose_ir::JoinKind::Regular(JoinType::Left | JoinType::LeftAnti)
+            | goose_ir::JoinKind::Asof(_) => {
+                analysis.forget_node(right.as_ref());
+                let r_out = push_in_scope(
+                    right.take(),
+                    scope,
+                    structural_scope,
+                    definitions,
+                    analysis,
+                    allow_inverse,
+                    need_props,
+                    None,
+                    stats,
+                )?;
+                analysis.forget_node(left.as_ref());
+                let l_out = push_in_scope(
+                    left.take(),
+                    scope,
+                    structural_scope,
+                    definitions,
+                    analysis,
+                    allow_inverse && r_out.safe,
+                    need_props,
+                    None,
+                    stats,
+                )?;
+                (l_out, r_out)
+            }
+            goose_ir::JoinKind::Regular(JoinType::Right) => {
+                analysis.forget_node(left.as_ref());
+                let l_out = push_in_scope(
+                    left.take(),
+                    scope,
+                    structural_scope,
+                    definitions,
+                    analysis,
+                    allow_inverse,
+                    need_props,
+                    None,
+                    stats,
+                )?;
+                analysis.forget_node(right.as_ref());
+                let r_out = push_in_scope(
+                    right.take(),
+                    scope,
+                    structural_scope,
+                    definitions,
+                    analysis,
+                    allow_inverse && l_out.safe,
+                    need_props,
+                    None,
+                    stats,
+                )?;
+                (l_out, r_out)
+            }
+            _ => {
+                let l_safe_pre = analysis.is_safe_plan(left, scope);
+                let r_safe_pre = analysis.is_safe_plan(right, scope);
+                analysis.forget_node(left.as_ref());
+                let l_out = push_in_scope(
+                    left.take(),
+                    scope,
+                    structural_scope,
+                    definitions,
+                    analysis,
+                    allow_inverse && r_safe_pre,
+                    need_props,
+                    None,
+                    stats,
+                )?;
+                analysis.forget_node(right.as_ref());
+                let r_out = push_in_scope(
+                    right.take(),
+                    scope,
+                    structural_scope,
+                    definitions,
+                    analysis,
+                    allow_inverse && l_safe_pre,
+                    need_props,
+                    None,
+                    stats,
+                )?;
+                (l_out, r_out)
+            }
+        };
+        **left = l_out.plan.data;
+        **right = r_out.plan.data;
+        result.transformed |= l_out.plan.transformed || r_out.plan.transformed;
+        let safe = l_out.safe && r_out.safe && node_is_infallible(&result.data, scope);
+        let struct_safe = l_out.struct_safe
+            && r_out.struct_safe
+            && node_is_structurally_infallible(&result.data, structural_scope);
+        let props = need_props.then(|| {
+            LogicalProperties::from_children(
+                &result.data,
+                vec![
+                    l_out.props.expect("left facts"),
+                    r_out.props.expect("right facts"),
+                ],
+            )
+        });
+        return Ok(PushInScopeOut {
+            plan: result,
+            safe,
+            struct_safe,
+            props,
+        });
     }
     for child in result.data.children() {
         analysis.forget_node(child);
@@ -2136,6 +2071,20 @@ fn push_filter_through(
                 HashSet<ExprKey>,
             );
             let mut split_state: Option<SplitState> = None;
+            let init_split_state = || {
+                let (cur_on, cur_res) = super::bindings::split_join_condition_infallible(
+                    condition.as_ref(),
+                    &columns.left_schema,
+                    &columns.right_schema,
+                );
+                let cur_res_parts = cur_res.map(split_conjunction).unwrap_or_default();
+                let on_idx = cur_on.iter().filter_map(|(a, b)| key_pair(a, b)).collect();
+                let res_idx = cur_res_parts
+                    .iter()
+                    .filter_map(|part| ExprKey::new(part, schema))
+                    .collect();
+                (cur_on, cur_res_parts, on_idx, res_idx)
+            };
             let mut condition_dirty = false;
             let mut legacy_keys: Option<(HashSet<ColumnId>, HashSet<ColumnId>)> = None;
             let mut null_safe_mirror: Option<(bool, HashMap<usize, usize>)> = None;
@@ -2350,23 +2299,8 @@ fn push_filter_through(
                                 keep_above.push(c);
                                 continue;
                             };
-                            let (cur_on, _, on_index, _) = split_state.get_or_insert_with(|| {
-                                let (cur_on, cur_res) =
-                                    super::bindings::split_join_condition_infallible(
-                                        condition.as_ref(),
-                                        &columns.left_schema,
-                                        &columns.right_schema,
-                                    );
-                                let cur_res_parts =
-                                    cur_res.map(split_conjunction).unwrap_or_default();
-                                let on_idx =
-                                    cur_on.iter().filter_map(|(a, b)| key_pair(a, b)).collect();
-                                let res_idx = cur_res_parts
-                                    .iter()
-                                    .filter_map(|part| ExprKey::new(part, schema))
-                                    .collect();
-                                (cur_on, cur_res_parts, on_idx, res_idx)
-                            });
+                            let (cur_on, _, on_index, _) =
+                                split_state.get_or_insert_with(init_split_state);
                             if on_index.insert(norm_pair) {
                                 cur_on.push(keys);
                                 condition_dirty = true;
@@ -2395,23 +2329,7 @@ fn push_filter_through(
                                 continue;
                             };
                             let (_, cur_res, _, filter_index) =
-                                split_state.get_or_insert_with(|| {
-                                    let (cur_on, cur_res) =
-                                        super::bindings::split_join_condition_infallible(
-                                            condition.as_ref(),
-                                            &columns.left_schema,
-                                            &columns.right_schema,
-                                        );
-                                    let cur_res_parts =
-                                        cur_res.map(split_conjunction).unwrap_or_default();
-                                    let on_idx =
-                                        cur_on.iter().filter_map(|(a, b)| key_pair(a, b)).collect();
-                                    let res_idx = cur_res_parts
-                                        .iter()
-                                        .filter_map(|part| ExprKey::new(part, schema))
-                                        .collect();
-                                    (cur_on, cur_res_parts, on_idx, res_idx)
-                                });
+                                split_state.get_or_insert_with(init_split_state);
                             if filter_index.insert(nc) {
                                 cur_res.push(c);
                                 condition_dirty = true;

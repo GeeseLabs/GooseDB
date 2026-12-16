@@ -62,11 +62,11 @@ use super::predicate_pushdown::substitute_columns;
 use crate::OptimizerRule;
 use crate::algebra::CteBlockAnalysis;
 use crate::algebra::Scope;
-use crate::algebra::derive_node_props;
 use crate::algebra::derive_node_props_with_schemas;
 use crate::algebra::join_exprs_safe;
 use crate::algebra::node_is_infallible;
 use crate::algebra::plan_is_infallible_in_scope_mut;
+use crate::algebra::restore_scope;
 
 #[cfg(test)]
 std::thread_local! {
@@ -133,6 +133,23 @@ fn bound_in_root(e: &Expr, child_schema: &Schema, root: &Schema) -> Option<Expr>
 }
 fn literal(e: &Expr) -> bool {
     matches!(e, Expr::Literal(_))
+}
+
+fn literal_comparison<'a>(e: &'a Expr, dt: &DataType) -> Option<(BinaryOp, &'a Expr)> {
+    let Expr::BinaryExpr {
+        left, op, right, ..
+    } = e
+    else {
+        return None;
+    };
+    let (op, value) = if literal(right) {
+        (*op, right.as_ref())
+    } else if literal(left) {
+        (op.flip_comparison()?, left.as_ref())
+    } else {
+        return None;
+    };
+    (value.get_type() == *dt).then_some((op, value))
 }
 fn constrained_column(e: &Expr, schema: &Schema) -> Option<usize> {
     let key = |e| resolved_slot(e, schema);
@@ -269,20 +286,10 @@ fn transfer(p: &Expr, edge: BinaryOp, schema: &Schema, source: usize, dest: usiz
         };
         return transfer(&endpoint, edge, schema, source, dest);
     }
-    let Expr::BinaryExpr {
-        left, op, right, ..
-    } = p
-    else {
-        return None;
-    };
-    let (op, value) = if literal(right) {
-        (*op, right)
-    } else {
-        (op.flip_comparison()?, left)
-    };
-    if value.get_type() != from.data_type || from.data_type != to.data_type {
+    if from.data_type != to.data_type {
         return None;
     }
+    let (op, value) = literal_comparison(p, &from.data_type)?;
     let op = match (edge, op) {
         (_, Eq) => edge,
         (LtEq, LtEq) => LtEq,
@@ -291,7 +298,7 @@ fn transfer(p: &Expr, edge: BinaryOp, schema: &Schema, source: usize, dest: usiz
         (Gt | GtEq, Gt | GtEq) => Gt,
         _ => return None,
     };
-    Some(goose_ir::binary(target, op, *value.clone()))
+    Some(goose_ir::binary(target, op, value.clone()))
 }
 
 type ScopeLog = HashMap<u64, Vec<(usize, Option<Rc<LogicalProperties>>)>>;
@@ -347,6 +354,35 @@ impl ScopeLayer {
                 }
             }
         }
+    }
+}
+
+/// Small-to-large coordinate-frame merge for shifted join-slot collections in O(N log N).
+fn merge_shifted<T>(
+    left: &mut Vec<T>,
+    left_shift: &mut isize,
+    mut right: Vec<T>,
+    right_shift: isize,
+    lw: usize,
+    adjust: impl Fn(T, isize) -> T,
+) {
+    if right.is_empty() {
+        return;
+    }
+    let r_shift = right_shift + lw as isize;
+    if left.is_empty() {
+        *left = right;
+        *left_shift = r_shift;
+        return;
+    }
+    if right.len() > left.len() {
+        let delta = *left_shift - r_shift;
+        right.extend(std::mem::take(left).into_iter().map(|v| adjust(v, delta)));
+        *left = right;
+        *left_shift = r_shift;
+    } else {
+        let delta = r_shift - *left_shift;
+        left.extend(right.into_iter().map(|v| adjust(v, delta)));
     }
 }
 
@@ -445,48 +481,26 @@ fn derive_variant_facts(plan: &LogicalPlan, mut child_facts: Vec<VariantFacts>) 
         } => {
             let mut kids = child_facts.into_iter();
             let mut out = kids.next().unwrap_or_default();
-            let mut right_facts = kids.next().unwrap_or_default();
+            let right_facts = kids.next().unwrap_or_default();
             let left_schema = left.schema_ref();
             let right_schema = right.schema_ref();
             let lw = left_schema.len();
-            if !right_facts.is_empty() {
-                // Bump right offsets in O(1) and rebase only the smaller collection into the
-                // larger collection's coordinate frame so arbitrary join trees stay O(N log N).
-                let right_lit_shift = right_facts.lit_shift + lw as isize;
-                if right_facts.eq_literals.len() > out.eq_literals.len() {
-                    let delta = out.lit_shift - right_lit_shift;
-                    right_facts
-                        .eq_literals
-                        .extend(out.eq_literals.into_iter().map(|(s, e)| (s + delta, e)));
-                    out.eq_literals = right_facts.eq_literals;
-                    out.lit_shift = right_lit_shift;
-                } else if !right_facts.eq_literals.is_empty() {
-                    let delta = right_lit_shift - out.lit_shift;
-                    out.eq_literals.extend(
-                        right_facts
-                            .eq_literals
-                            .into_iter()
-                            .map(|(s, e)| (s + delta, e)),
-                    );
-                }
-                let right_col_shift = right_facts.col_shift + lw as isize;
-                if right_facts.eq_cols.len() > out.eq_cols.len() {
-                    let delta = out.col_shift - right_col_shift;
-                    right_facts
-                        .eq_cols
-                        .extend(out.eq_cols.into_iter().map(|(a, b)| (a + delta, b + delta)));
-                    out.eq_cols = right_facts.eq_cols;
-                    out.col_shift = right_col_shift;
-                } else if !right_facts.eq_cols.is_empty() {
-                    let delta = right_col_shift - out.col_shift;
-                    out.eq_cols.extend(
-                        right_facts
-                            .eq_cols
-                            .into_iter()
-                            .map(|(a, b)| (a + delta, b + delta)),
-                    );
-                }
-            }
+            merge_shifted(
+                &mut out.eq_literals,
+                &mut out.lit_shift,
+                right_facts.eq_literals,
+                right_facts.lit_shift,
+                lw,
+                |(s, e), d| (s + d, e),
+            );
+            merge_shifted(
+                &mut out.eq_cols,
+                &mut out.col_shift,
+                right_facts.eq_cols,
+                right_facts.col_shift,
+                lw,
+                |(a, b), d| (a + d, b + d),
+            );
             let has_variant = left_schema
                 .fields
                 .iter()
@@ -1100,445 +1114,397 @@ fn derive_direct_consts(plan: &LogicalPlan, mut children: Vec<DirectConsts>) -> 
     }
 }
 
-fn substitute_constant_columns(
-    plan: LogicalPlan,
-) -> Result<Transformed<LogicalPlan>, goose_ir::IrError> {
-    #[stacksafe::stacksafe]
-    fn walk(
-        mut plan: LogicalPlan,
-        scope: &mut Scope,
-        analysis: &CteBlockAnalysis,
-        allow_ineq: bool,
-    ) -> Result<
-        (
-            Transformed<LogicalPlan>,
-            LogicalProperties,
-            bool,
-            DirectConsts,
-        ),
-        goose_ir::IrError,
-    > {
-        if let LogicalPlan::WithCtes { ctes, body } = &mut plan {
-            let with_ptr = ctes.as_ptr() as usize;
-            let mut undo = Vec::with_capacity(ctes.len());
-            let outcome =
-                (|| -> Result<(bool, LogicalProperties, bool, DirectConsts), goose_ir::IrError> {
-                    let mut changed = false;
-                    let mut safe = true;
-                    for def in ctes.iter_mut() {
-                        let prev = scope.remove(&def.id);
-                        undo.push((def.id, prev));
-                        let cte_allow = allow_ineq && !analysis.is_blocked(with_ptr, def.id);
-                        let (res, mut props, def_safe, _) =
-                            walk(def.plan.take(), scope, analysis, cte_allow)?;
-                        def.plan = res.data;
-                        changed |= res.transformed;
-                        safe &= def_safe;
-                        props.infallible |= def_safe;
-                        scope.insert(def.id, props);
-                    }
-                    let (body_res, mut body_props, body_safe, body_direct) =
-                        walk(body.take(), scope, analysis, allow_ineq)?;
-                    **body = body_res.data;
-                    body_props.infallible &= safe;
-                    Ok((
-                        changed || body_res.transformed,
-                        body_props,
-                        safe && body_safe,
-                        body_direct,
-                    ))
-                })();
-            for (id, prev) in undo.into_iter().rev() {
-                match prev {
-                    Some(p) => {
-                        scope.insert(id, p);
-                    }
-                    None => {
-                        scope.remove(&id);
-                    }
-                }
-            }
-            let (transformed, props, safe, direct) = outcome?;
-            return Ok((
-                Transformed {
-                    data: plan,
-                    transformed,
-                },
-                props,
-                safe,
-                direct,
-            ));
-        }
-
-        let mut child_props = Vec::new();
-        let mut child_safes = Vec::new();
-        let mut child_directs = Vec::new();
-        let mut children_safe = true;
-        let children_transformed = match &mut plan {
-            LogicalPlan::Join {
-                kind:
-                    goose_ir::JoinKind::Regular(
-                        JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti,
-                    )
-                    | goose_ir::JoinKind::Asof(_),
-                left,
-                right,
-                ..
-            } => {
-                let (r_res, r_props, r_safe, r_direct) =
-                    walk(right.take(), scope, analysis, allow_ineq)?;
-                **right = r_res.data;
-                let (l_res, l_props, l_safe, l_direct) =
-                    walk(left.take(), scope, analysis, allow_ineq && r_safe)?;
-                **left = l_res.data;
-                child_props = vec![l_props, r_props];
-                child_safes = vec![l_safe, r_safe];
-                child_directs = vec![l_direct, r_direct];
-                children_safe = l_safe && r_safe;
-                l_res.transformed || r_res.transformed
-            }
-            LogicalPlan::Join {
-                kind: goose_ir::JoinKind::Regular(JoinType::Right),
-                left,
-                right,
-                ..
-            } => {
-                let (l_res, l_props, l_safe, l_direct) =
-                    walk(left.take(), scope, analysis, allow_ineq)?;
-                **left = l_res.data;
-                let (r_res, r_props, r_safe, r_direct) =
-                    walk(right.take(), scope, analysis, allow_ineq && l_safe)?;
-                **right = r_res.data;
-                child_props = vec![l_props, r_props];
-                child_safes = vec![l_safe, r_safe];
-                child_directs = vec![l_direct, r_direct];
-                children_safe = l_safe && r_safe;
-                l_res.transformed || r_res.transformed
-            }
-            LogicalPlan::Join {
-                kind: goose_ir::JoinKind::Regular(JoinType::Full),
-                left,
-                right,
-                ..
-            } => {
-                let l_safe_pre = analysis.is_box_safe(left);
-                let r_safe_pre = analysis.is_box_safe(right);
-                let (l_res, l_props, l_safe, l_direct) =
-                    walk(left.take(), scope, analysis, allow_ineq && r_safe_pre)?;
-                **left = l_res.data;
-                let (r_res, r_props, r_safe, r_direct) =
-                    walk(right.take(), scope, analysis, allow_ineq && l_safe_pre)?;
-                **right = r_res.data;
-                child_props = vec![l_props, r_props];
-                child_safes = vec![l_safe, r_safe];
-                child_directs = vec![l_direct, r_direct];
-                children_safe = l_safe && r_safe;
-                l_res.transformed || r_res.transformed
-            }
-            _ => {
-                let res = goose_ir::map_plan_children(plan, |c| {
-                    let (out, props, safe, direct) = walk(c, scope, analysis, allow_ineq)?;
-                    child_props.push(props);
-                    child_safes.push(safe);
-                    child_directs.push(direct);
-                    children_safe &= safe;
-                    Ok(out)
-                })?;
-                plan = res.data;
-                res.transformed
-            }
-        };
-        let safe = children_safe && node_is_infallible(&plan, scope);
-        let mut custom_props: Option<LogicalProperties> = None;
-        let mut custom_direct: Option<DirectConsts> = None;
-        let rewritten: Transformed<LogicalPlan> = match &mut plan {
-            // Even an empty branch can prevent a filter from entering a fallible
-            // sibling. Check all branches before changing the set of inputs.
-            LogicalPlan::Union { inputs, schema }
-                if allow_ineq
-                    && child_props.iter().zip(&child_safes).all(|(prop, safe)| {
-                        #[cfg(test)]
-                        TEST_UNION_BRANCH_CHECKS.with(|c| c.set(c.get() + 1));
-                        prop.infallible || *safe
-                    }) =>
-            {
-                let orig_len = inputs.len();
-                let mut kept_inputs = Vec::with_capacity(orig_len);
-                let mut kept_props = Vec::with_capacity(orig_len);
-                let mut kept_directs = Vec::with_capacity(orig_len);
-                for ((branch, prop), direct) in std::mem::take(inputs)
-                    .into_iter()
-                    .zip(std::mem::take(&mut child_props))
-                    .zip(std::mem::take(&mut child_directs))
-                {
-                    if !prop.is_contradictory() {
-                        kept_inputs.push(branch);
-                        kept_props.push(prop);
-                        kept_directs.push(direct);
-                    }
-                }
-                if kept_inputs.len() == orig_len {
-                    *inputs = kept_inputs;
-                    child_props = kept_props;
-                    child_directs = kept_directs;
-                    Transformed::no(plan)
-                } else if kept_inputs.is_empty() {
-                    let empty = LogicalPlan::empty(schema.clone());
-                    custom_props = Some(LogicalProperties::from_children(&empty, vec![]));
-                    custom_direct = Some(DirectConsts::new());
-                    Transformed::yes(empty)
-                } else if kept_inputs.len() == 1 {
-                    // A one-input union still supplies the output column identities.
-                    let only_prop = kept_props.pop().unwrap();
-                    let only_direct = kept_directs.pop().unwrap();
-                    let unwrapped = kept_inputs[0].schema() == *schema
-                        && kept_inputs[0]
-                            .schema_ref()
-                            .fields
-                            .iter()
-                            .zip(&schema.fields)
-                            .all(|(a, b)| a.qualifier == b.qualifier);
-                    let single = if unwrapped {
-                        kept_inputs.pop().unwrap()
-                    } else {
-                        *inputs = kept_inputs;
-                        plan
-                    };
-                    let single_prop = if unwrapped {
-                        only_prop
-                    } else {
-                        LogicalProperties::from_children(&single, vec![only_prop])
-                    };
-                    let single_direct = if unwrapped {
-                        only_direct
-                    } else {
-                        DirectConsts::new()
-                    };
-                    custom_props = Some(single_prop);
-                    custom_direct = Some(single_direct);
-                    Transformed::yes(single)
-                } else {
-                    *inputs = kept_inputs;
-                    custom_props = Some(LogicalProperties::from_children(&plan, kept_props));
-                    custom_direct = Some(DirectConsts::new());
-                    Transformed::yes(plan)
-                }
-            }
-            LogicalPlan::Project {
-                input,
-                exprs,
-                schema,
-            } => {
-                let in_consts = &child_props[0].constants;
-                if in_consts.is_empty() {
-                    Transformed::no(plan)
-                } else {
-                    let in_direct = &child_directs[0];
-                    let in_schema = input.schema();
-                    let mut changed = false;
-                    for (expr, field) in exprs.iter_mut().zip(&schema.fields) {
-                        let orig = expr.take();
-                        let res = transform_expr_up(orig.clone(), &mut |e| {
-                            if let Expr::Column { .. } = &e
-                                && let Some(slot) = super::bindings::slot(&e, &in_schema)
-                                && let Some(val) = in_consts.get(&slot)
-                                && (allow_ineq || in_direct.get(slot) == Some(val))
-                            {
-                                let in_f = in_schema.field(slot);
-                                if is_substitutable_eq_type(&in_f.data_type)
-                                    && val.data_type() == in_f.data_type
-                                {
-                                    return Ok(Transformed::yes(lit(val.clone())));
-                                }
-                            }
-                            Ok(Transformed::no(e))
-                        })?;
-                        // Skip substitutions that alter the expression's inferred return type
-                        // (e.g. replacing a dynamic scale column in ROUND(decimal, n) with a
-                        // literal).
-                        if res.transformed
-                            && res.data.data_type(&in_schema).ok().as_ref()
-                                == Some(&field.data_type)
-                        {
-                            changed = true;
-                            *expr = if res.data.output_name() == field.name {
-                                res.data
-                            } else {
-                                res.data.alias(&field.name)
-                            };
-                        } else {
-                            *expr = orig;
-                        }
-                    }
-                    Transformed {
-                        data: plan,
-                        transformed: changed,
-                    }
-                }
-            }
-            LogicalPlan::Aggregate {
-                input,
-                group_exprs,
-                grouping_sets,
-                aggr_exprs,
-                default_groups,
-                schema,
-            } if default_groups.is_empty()
-                && grouping_sets.is_empty()
-                && group_exprs.len() >= 2 =>
-            {
-                let in_consts = &child_props[0].constants;
-                let in_direct = &child_directs[0];
-                let in_schema = input.schema();
-                let mut const_slots: Vec<Option<ScalarValue>> =
-                    Vec::with_capacity(group_exprs.len());
-                let mut const_count = 0usize;
-                for (i, g) in group_exprs.iter().enumerate() {
-                    let c = expression_constant(g, &in_schema, in_consts)
-                        .cloned()
-                        .filter(|v| {
-                            v.data_type() == schema.field(i).data_type
-                                && (allow_ineq
-                                    || matches!(unalias(g), Expr::Literal(lv) if lv == v)
-                                    || resolved_slot(unalias(g), &in_schema)
-                                        .is_some_and(|s| in_direct.get(s) == Some(v)))
-                        });
-                    if c.is_some() {
-                        const_count += 1;
-                    }
-                    const_slots.push(c);
-                }
-                if const_count > 0
-                    && const_count < group_exprs.len()
-                    && let Some(mut proj_exprs) = (0..schema.len())
-                        .map(|i| resolved_col_ref(schema, i))
-                        .collect::<Option<Vec<_>>>()
-                {
-                    let orig_schema = schema.clone();
-                    let mut kept_groups = Vec::with_capacity(group_exprs.len() - const_count);
-                    let mut kept_fields = Vec::with_capacity(orig_schema.len() - const_count);
-                    let old_groups = std::mem::take(group_exprs);
-                    for (i, (g, c)) in old_groups.into_iter().zip(const_slots).enumerate() {
-                        let orig_f = orig_schema.field(i);
-                        if let Some(val) = c {
-                            let e = lit(val);
-                            proj_exprs[i] = if e.output_name() == orig_f.name {
-                                e
-                            } else {
-                                e.alias(&orig_f.name)
-                            };
-                        } else {
-                            kept_groups.push(g);
-                            kept_fields.push(orig_f.clone());
-                        }
-                    }
-                    kept_fields
-                        .extend_from_slice(&orig_schema.fields[kept_groups.len() + const_count..]);
-                    let agg = LogicalPlan::Aggregate {
-                        input: Box::new(input.take()),
-                        group_exprs: kept_groups,
-                        grouping_sets: vec![],
-                        aggr_exprs: std::mem::take(aggr_exprs),
-                        default_groups: vec![],
-                        schema: Schema::new(kept_fields),
-                    };
-                    let agg_props =
-                        LogicalProperties::from_children(&agg, std::mem::take(&mut child_props));
-                    let agg_direct = derive_direct_consts(&agg, std::mem::take(&mut child_directs));
-                    let proj = LogicalPlan::Project {
-                        input: Box::new(agg),
-                        exprs: proj_exprs,
-                        schema: orig_schema,
-                    };
-                    custom_props = Some(LogicalProperties::from_children(&proj, vec![agg_props]));
-                    custom_direct = Some(derive_direct_consts(&proj, vec![agg_direct]));
-                    Transformed::yes(proj)
-                } else {
-                    Transformed::no(plan)
-                }
-            }
-            LogicalPlan::Join {
-                left,
-                right,
-                kind: goose_ir::JoinKind::Regular(join_type),
-                condition,
-                ..
-            } if matches!(
-                join_type,
-                JoinType::Inner
-                    | JoinType::Left
-                    | JoinType::Right
-                    | JoinType::Full
-                    | JoinType::LeftSemi
-                    | JoinType::LeftAnti
-            ) && condition.is_some() =>
-            {
-                let lc = &child_props[0].constants;
-                let rc = &child_props[1].constants;
-                if lc.is_empty() && rc.is_empty() {
-                    Transformed::no(plan)
-                } else {
-                    let ls = left.schema();
-                    let rs = right.schema();
-                    let (on, residual) = super::bindings::split_join_condition_infallible(
-                        condition.as_ref(),
-                        &ls,
-                        &rs,
-                    );
-                    if on.len() < 2 {
-                        Transformed::no(plan)
-                    } else {
-                        let mut kept = Vec::with_capacity(on.len());
-                        let mut dropped = false;
-                        let orig_len = on.len();
-                        for (idx, pair) in on.into_iter().enumerate() {
-                            let remaining = orig_len - idx - 1;
-                            let same_const = match (
-                                expression_constant(&pair.0, &ls, lc),
-                                expression_constant(&pair.1, &rs, rc),
-                            ) {
-                                (Some(lv), Some(rv)) => {
-                                    lv == rv && lv.data_type() == rv.data_type()
-                                }
-                                _ => false,
-                            };
-                            if same_const && kept.len() + remaining >= 1 {
-                                dropped = true;
-                            } else {
-                                kept.push(pair);
-                            }
-                        }
-                        if dropped {
-                            *condition = goose_ir::join_condition(kept, residual);
-                        }
-                        Transformed {
-                            data: plan,
-                            transformed: dropped,
-                        }
-                    }
-                }
-            }
-            _ => Transformed::no(plan),
-        };
-        let props =
-            custom_props.unwrap_or_else(|| derive_node_props(&rewritten.data, scope, child_props));
-        let direct =
-            custom_direct.unwrap_or_else(|| derive_direct_consts(&rewritten.data, child_directs));
-        Ok((
-            Transformed {
-                data: rewritten.data,
-                transformed: children_transformed || rewritten.transformed,
-            },
-            props,
-            safe,
-            direct,
-        ))
+fn derive_direct_if_needed(
+    plan: &LogicalPlan,
+    children: Vec<DirectConsts>,
+    allow_ineq: bool,
+) -> DirectConsts {
+    if allow_ineq {
+        DirectConsts::new()
+    } else {
+        derive_direct_consts(plan, children)
     }
+}
 
-    let analysis = CteBlockAnalysis::analyze(&plan);
-    let mut root_scope = Scope::new();
-    let (res, _, _, _) = walk(plan, &mut root_scope, &analysis, true)?;
-    Ok(res)
+fn derive_post_rewrite_direct(
+    rewritten: &LogicalPlan,
+    transformed: bool,
+    child_directs: Vec<DirectConsts>,
+    allow_ineq: bool,
+) -> DirectConsts {
+    if allow_ineq {
+        return DirectConsts::new();
+    }
+    if transformed {
+        if let LogicalPlan::Filter { input, .. } = rewritten {
+            let base = derive_direct_consts(input, child_directs);
+            derive_direct_consts(rewritten, vec![base])
+        } else {
+            DirectConsts::new()
+        }
+    } else {
+        derive_direct_consts(rewritten, child_directs)
+    }
+}
+
+fn drop_redundant_const_join_keys(
+    plan: &mut LogicalPlan,
+    ls: &Schema,
+    rs: &Schema,
+    lc: &HashMap<usize, ScalarValue>,
+    rc: &HashMap<usize, ScalarValue>,
+) -> bool {
+    let LogicalPlan::Join {
+        kind: goose_ir::JoinKind::Regular(join_type),
+        condition,
+        ..
+    } = plan
+    else {
+        return false;
+    };
+    if !matches!(
+        join_type,
+        JoinType::Inner
+            | JoinType::Left
+            | JoinType::Right
+            | JoinType::Full
+            | JoinType::LeftSemi
+            | JoinType::LeftAnti
+    ) || condition.is_none()
+        || (lc.is_empty() && rc.is_empty())
+    {
+        return false;
+    }
+    let (on, residual) =
+        super::bindings::split_join_condition_infallible(condition.as_ref(), ls, rs);
+    if on.len() < 2 {
+        return false;
+    }
+    let orig_len = on.len();
+    let mut kept = Vec::with_capacity(orig_len);
+    let mut dropped = false;
+    for (idx, pair) in on.into_iter().enumerate() {
+        let remaining = orig_len - idx - 1;
+        let same_const = matches!(
+            (
+                expression_constant(&pair.0, ls, lc),
+                expression_constant(&pair.1, rs, rc),
+            ),
+            (Some(lv), Some(rv)) if lv == rv && lv.data_type() == rv.data_type()
+        );
+        if same_const && kept.len() + remaining >= 1 {
+            dropped = true;
+        } else {
+            kept.push(pair);
+        }
+    }
+    if dropped {
+        *condition = goose_ir::join_condition(kept, residual);
+    }
+    dropped
+}
+
+struct ConstRewriteCustom {
+    plan: LogicalPlan,
+    safe: bool,
+    props: LogicalProperties,
+    schema: Arc<Schema>,
+    enforced: EnforcedFacts,
+    direct_consts: DirectConsts,
+    variant_facts: VariantFacts,
+    cte_scope: Option<Rc<ScopeLayer>>,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "in-place constant rewrites reuse all bottom-up child summaries from propagate"
+)]
+fn apply_constant_rewrites(
+    plan: &mut LogicalPlan,
+    allow_ineq: bool,
+    orig_safe: bool,
+    child_props: &mut Vec<LogicalProperties>,
+    child_schemas: &[Arc<Schema>],
+    child_safes: &[bool],
+    child_enforced: &mut Vec<EnforcedFacts>,
+    child_directs: &mut Vec<DirectConsts>,
+    child_variants: &mut Vec<VariantFacts>,
+    child_scopes: &mut Vec<Option<Rc<ScopeLayer>>>,
+    forwarded_scope: Option<Rc<ScopeLayer>>,
+) -> Result<(bool, Option<ConstRewriteCustom>), goose_ir::IrError> {
+    match plan {
+        // Even an empty branch can prevent a filter from entering a fallible
+        // sibling. Check all branches before changing the set of inputs.
+        LogicalPlan::Union { inputs, schema }
+            if allow_ineq
+                && child_props.iter().zip(child_safes).all(|(prop, safe)| {
+                    #[cfg(test)]
+                    TEST_UNION_BRANCH_CHECKS.with(|c| c.set(c.get() + 1));
+                    prop.infallible || *safe
+                }) =>
+        {
+            let orig_len = inputs.len();
+            let mut kept_inputs = Vec::with_capacity(orig_len);
+            let mut kept_props = Vec::with_capacity(orig_len);
+            let mut kept_schemas = Vec::with_capacity(orig_len);
+            let mut kept_safes = Vec::with_capacity(orig_len);
+            let mut kept_enforced = Vec::with_capacity(orig_len);
+            let mut kept_directs = Vec::with_capacity(orig_len);
+            let mut kept_variants = Vec::with_capacity(orig_len);
+            let mut kept_scopes = Vec::with_capacity(orig_len);
+            for (((((((branch, prop), cschema), csafe), cenf), cdir), cvar), cscope) in
+                std::mem::take(inputs)
+                    .into_iter()
+                    .zip(std::mem::take(child_props))
+                    .zip(child_schemas.iter().cloned())
+                    .zip(child_safes.iter().copied())
+                    .zip(std::mem::take(child_enforced))
+                    .zip(std::mem::take(child_directs))
+                    .zip(std::mem::take(child_variants))
+                    .zip(std::mem::take(child_scopes))
+            {
+                if !prop.is_contradictory() {
+                    kept_inputs.push(branch);
+                    kept_props.push(prop);
+                    kept_schemas.push(cschema);
+                    kept_safes.push(csafe);
+                    kept_enforced.push(cenf);
+                    kept_directs.push(cdir);
+                    kept_variants.push(cvar);
+                    kept_scopes.push(cscope);
+                }
+            }
+            if kept_inputs.len() == orig_len {
+                *inputs = kept_inputs;
+                *child_props = kept_props;
+                *child_enforced = kept_enforced;
+                *child_directs = kept_directs;
+                *child_variants = kept_variants;
+                *child_scopes = kept_scopes;
+                return Ok((false, None));
+            }
+            if kept_inputs.is_empty() {
+                let empty = LogicalPlan::empty(schema.clone());
+                let props = LogicalProperties::from_children(&empty, vec![]);
+                let out_schema = props.schema.clone().expect("derived schema");
+                return Ok((
+                    true,
+                    Some(ConstRewriteCustom {
+                        plan: empty,
+                        safe: true,
+                        props,
+                        schema: out_schema,
+                        enforced: EnforcedFacts::default(),
+                        direct_consts: DirectConsts::new(),
+                        variant_facts: VariantFacts::default(),
+                        cte_scope: None,
+                    }),
+                ));
+            }
+            if kept_inputs.len() == 1 {
+                // A one-input union still supplies the output column identities.
+                let only_schema_ref = kept_inputs[0].schema_ref();
+                let unwrapped = *only_schema_ref == *schema
+                    && only_schema_ref
+                        .fields
+                        .iter()
+                        .zip(&schema.fields)
+                        .all(|(a, b)| a.qualifier == b.qualifier);
+                drop(only_schema_ref);
+                if unwrapped {
+                    let only_branch = kept_inputs.pop().unwrap();
+                    let only_prop = kept_props.pop().unwrap();
+                    let only_schema = kept_schemas.pop().unwrap();
+                    return Ok((
+                        true,
+                        Some(ConstRewriteCustom {
+                            plan: only_branch,
+                            safe: kept_safes[0],
+                            props: only_prop,
+                            schema: only_schema,
+                            enforced: kept_enforced.pop().unwrap(),
+                            direct_consts: kept_directs.pop().unwrap(),
+                            variant_facts: kept_variants.pop().unwrap(),
+                            cte_scope: kept_scopes.pop().unwrap(),
+                        }),
+                    ));
+                }
+            }
+            *inputs = kept_inputs;
+            let union_plan = std::mem::replace(plan, LogicalPlan::empty(Schema::empty()));
+            let props = LogicalProperties::from_children(&union_plan, kept_props);
+            let out_schema = props.schema.clone().expect("derived schema");
+            let enforced = derive_enforced_state(
+                &union_plan,
+                kept_enforced,
+                &kept_schemas,
+                &out_schema,
+                false,
+            );
+            Ok((
+                true,
+                Some(ConstRewriteCustom {
+                    plan: union_plan,
+                    safe: kept_safes.iter().all(|&s| s),
+                    props,
+                    schema: out_schema,
+                    enforced,
+                    direct_consts: DirectConsts::new(),
+                    variant_facts: VariantFacts::default(),
+                    cte_scope: None,
+                }),
+            ))
+        }
+        LogicalPlan::Project { exprs, schema, .. } => {
+            let in_consts = &child_props[0].constants;
+            if in_consts.is_empty() {
+                return Ok((false, None));
+            }
+            let in_direct = &child_directs[0];
+            let in_schema = child_schemas[0].as_ref();
+            let mut changed = false;
+            for (expr, field) in exprs.iter_mut().zip(&schema.fields) {
+                let orig = expr.take();
+                let res = transform_expr_up(orig.clone(), &mut |e| {
+                    if let Expr::Column { .. } = &e
+                        && let Some(slot) = super::bindings::slot(&e, in_schema)
+                        && let Some(val) = in_consts.get(&slot)
+                        && (allow_ineq || in_direct.get(slot) == Some(val))
+                    {
+                        let in_f = in_schema.field(slot);
+                        if is_substitutable_eq_type(&in_f.data_type)
+                            && val.data_type() == in_f.data_type
+                        {
+                            return Ok(Transformed::yes(lit(val.clone())));
+                        }
+                    }
+                    Ok(Transformed::no(e))
+                })?;
+                // Skip substitutions that alter the expression's inferred return type
+                // (e.g. replacing a dynamic scale column in ROUND(decimal, n) with a
+                // literal).
+                if res.transformed
+                    && res.data.data_type(in_schema).ok().as_ref() == Some(&field.data_type)
+                {
+                    changed = true;
+                    *expr = if res.data.output_name() == field.name {
+                        res.data
+                    } else {
+                        res.data.alias(&field.name)
+                    };
+                } else {
+                    *expr = orig;
+                }
+            }
+            Ok((changed, None))
+        }
+        LogicalPlan::Aggregate {
+            input,
+            group_exprs,
+            grouping_sets,
+            aggr_exprs,
+            default_groups,
+            schema,
+        } if default_groups.is_empty() && grouping_sets.is_empty() && group_exprs.len() >= 2 => {
+            let in_consts = &child_props[0].constants;
+            let in_direct = &child_directs[0];
+            let in_schema = child_schemas[0].as_ref();
+            let mut const_slots: Vec<Option<ScalarValue>> = Vec::with_capacity(group_exprs.len());
+            let mut const_count = 0usize;
+            for (i, g) in group_exprs.iter().enumerate() {
+                let c = expression_constant(g, in_schema, in_consts)
+                    .cloned()
+                    .filter(|v| {
+                        v.data_type() == schema.field(i).data_type
+                            && (allow_ineq
+                                || matches!(unalias(g), Expr::Literal(lv) if lv == v)
+                                || resolved_slot(unalias(g), in_schema)
+                                    .is_some_and(|s| in_direct.get(s) == Some(v)))
+                    });
+                if c.is_some() {
+                    const_count += 1;
+                }
+                const_slots.push(c);
+            }
+            if const_count > 0
+                && const_count < group_exprs.len()
+                && let Some(mut proj_exprs) = (0..schema.len())
+                    .map(|i| resolved_col_ref(schema, i))
+                    .collect::<Option<Vec<_>>>()
+            {
+                let orig_schema = schema.clone();
+                let mut kept_groups = Vec::with_capacity(group_exprs.len() - const_count);
+                let mut kept_fields = Vec::with_capacity(orig_schema.len() - const_count);
+                let old_groups = std::mem::take(group_exprs);
+                for (i, (g, c)) in old_groups.into_iter().zip(const_slots).enumerate() {
+                    let orig_f = orig_schema.field(i);
+                    if let Some(val) = c {
+                        let e = lit(val);
+                        proj_exprs[i] = if e.output_name() == orig_f.name {
+                            e
+                        } else {
+                            e.alias(&orig_f.name)
+                        };
+                    } else {
+                        kept_groups.push(g);
+                        kept_fields.push(orig_f.clone());
+                    }
+                }
+                kept_fields
+                    .extend_from_slice(&orig_schema.fields[kept_groups.len() + const_count..]);
+                let agg = LogicalPlan::Aggregate {
+                    input: Box::new(input.take()),
+                    group_exprs: kept_groups,
+                    grouping_sets: vec![],
+                    aggr_exprs: std::mem::take(aggr_exprs),
+                    default_groups: vec![],
+                    schema: Schema::new(kept_fields),
+                };
+                let agg_props = LogicalProperties::from_children(&agg, std::mem::take(child_props));
+                let agg_schema = agg_props.schema.clone().expect("derived schema");
+                let agg_enforced = derive_enforced_state(
+                    &agg,
+                    std::mem::take(child_enforced),
+                    child_schemas,
+                    &agg_schema,
+                    false,
+                );
+                let agg_direct =
+                    derive_direct_if_needed(&agg, std::mem::take(child_directs), allow_ineq);
+                let proj = LogicalPlan::Project {
+                    input: Box::new(agg),
+                    exprs: proj_exprs,
+                    schema: orig_schema,
+                };
+                let proj_props = LogicalProperties::from_children(&proj, vec![agg_props]);
+                let proj_schema = proj_props.schema.clone().expect("derived schema");
+                let proj_enforced = derive_enforced_state(
+                    &proj,
+                    vec![agg_enforced],
+                    &[agg_schema],
+                    &proj_schema,
+                    false,
+                );
+                let proj_direct = derive_direct_if_needed(&proj, vec![agg_direct], allow_ineq);
+                Ok((
+                    true,
+                    Some(ConstRewriteCustom {
+                        plan: proj,
+                        safe: orig_safe,
+                        props: proj_props,
+                        schema: proj_schema,
+                        enforced: proj_enforced,
+                        direct_consts: proj_direct,
+                        variant_facts: VariantFacts::default(),
+                        cte_scope: forwarded_scope,
+                    }),
+                ))
+            } else {
+                Ok((false, None))
+            }
+        }
+        _ => Ok((false, None)),
+    }
 }
 
 fn propagate_key_bounds(
@@ -2165,16 +2131,7 @@ fn check_enforced(
                     }
                 },
             );
-            for (id, prev) in undo.into_iter().rev() {
-                match prev {
-                    Some(p) => {
-                        scope.insert(id, p);
-                    }
-                    None => {
-                        scope.remove(&id);
-                    }
-                }
-            }
+            restore_scope(scope, undo);
             result
         }
         LogicalPlan::WithCtes { ctes, body } => {
@@ -2510,27 +2467,16 @@ impl<T> DeferredList<T> {
         }
     }
 
-    fn merge_disjoint(mut left: Self, mut right: Self, lw: usize) -> Self {
-        if right.is_empty() {
-            return left;
-        }
-        if left.is_empty() {
-            right.shift += lw as isize;
-            return right;
-        }
-        right.shift += lw as isize;
-        if left.items.len() >= right.items.len() {
-            let delta = right.shift - left.shift;
-            left.items
-                .extend(right.items.into_iter().map(|(s, v)| (s + delta, v)));
-            left
-        } else {
-            let delta = left.shift - right.shift;
-            right
-                .items
-                .extend(left.items.into_iter().map(|(s, v)| (s + delta, v)));
-            right
-        }
+    fn merge_disjoint(mut left: Self, right: Self, lw: usize) -> Self {
+        merge_shifted(
+            &mut left.items,
+            &mut left.shift,
+            right.items,
+            right.shift,
+            lw,
+            |(s, v), d| (s + d, v),
+        );
+        left
     }
 
     fn drain_resolved(&mut self) -> impl Iterator<Item = (usize, T)> + '_ {
@@ -2722,6 +2668,7 @@ struct PropagateOut {
     variant_facts: VariantFacts,
     cte_scope: Option<Rc<ScopeLayer>>,
     enforced: EnforcedFacts,
+    direct_consts: DirectConsts,
 }
 
 fn concat_opaque(
@@ -2996,6 +2943,33 @@ fn derive_rewritten_props(
     }
 }
 
+fn derive_post_rewrite_enforced(
+    rewritten: &LogicalPlan,
+    transformed: bool,
+    child_enforced: Vec<EnforcedFacts>,
+    child_schemas: &[Arc<Schema>],
+    node_schema: &Arc<Schema>,
+    defer: bool,
+) -> EnforcedFacts {
+    if transformed {
+        if let LogicalPlan::Filter { input, .. } = rewritten {
+            let base =
+                derive_enforced_state(input, child_enforced, child_schemas, node_schema, defer);
+            derive_enforced_state(
+                rewritten,
+                vec![base],
+                std::slice::from_ref(node_schema),
+                node_schema,
+                defer,
+            )
+        } else {
+            EnforcedFacts::default()
+        }
+    } else {
+        derive_enforced_state(rewritten, child_enforced, child_schemas, node_schema, defer)
+    }
+}
+
 #[stacksafe::stacksafe]
 fn propagate(
     mut plan: LogicalPlan,
@@ -3107,19 +3081,12 @@ fn propagate(
                 cache_id,
                 cte_scope,
                 body_enforced,
+                body_out.direct_consts,
             ))
         })();
-        for (id, prev) in undo.into_iter().rev() {
-            match prev {
-                Some(p) => {
-                    scope.insert(id, p);
-                }
-                None => {
-                    scope.remove(&id);
-                }
-            }
-        }
-        let (transformed, safe, props, schema, cache_id, cte_scope, enforced) = outcome?;
+        restore_scope(scope, undo);
+        let (transformed, safe, props, schema, cache_id, cte_scope, enforced, direct_consts) =
+            outcome?;
         return Ok(PropagateOut {
             plan: Transformed {
                 data: plan,
@@ -3132,118 +3099,114 @@ fn propagate(
             variant_facts: VariantFacts::default(),
             cte_scope,
             enforced,
+            direct_consts,
         });
     }
     // Evaluate the non-preserved side of outer/semi/anti/ASOF joins first so its bottom-up
     // infallibility and LogicalProperties feed `propagate_key_bounds` in O(N) total time.
-    match &mut plan {
+    enum NonInnerJoinOrder {
+        RightFirst,
+        LeftFirst,
+        FullPreCheck,
+    }
+    let non_inner_order = match &plan {
         LogicalPlan::Join {
             kind:
                 goose_ir::JoinKind::Regular(JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti)
                 | goose_ir::JoinKind::Asof(_),
-            left,
-            right,
             ..
-        } => {
-            let r_out = propagate(
-                right.take(),
-                scope,
-                scope_layer,
-                PropagateFlags {
-                    defer: false,
-                    keep_cache: false,
-                    allow_ineq: flags.allow_ineq,
-                },
-                analysis,
-                arena,
-                rewrite,
-            )?;
-            **right = r_out.plan.data;
-            let l_out = propagate(
-                left.take(),
-                scope,
-                scope_layer,
-                PropagateFlags {
-                    defer: false,
-                    keep_cache: false,
-                    allow_ineq: flags.allow_ineq && r_out.safe,
-                },
-                analysis,
-                arena,
-                rewrite,
-            )?;
-            **left = l_out.plan.data;
-            let safe = l_out.safe && r_out.safe && node_is_infallible(&plan, scope);
-            let mut child_props = vec![l_out.props, r_out.props];
-            let mut result = rewrite(
-                plan,
-                RewriteCtx {
-                    scope,
-                    scope_layer: scope_layer.map(Rc::as_ref),
-                    safe,
-                    allow_ineq: flags.allow_ineq,
-                    inputs: &[l_out.safe, r_out.safe],
-                    props: None,
-                    child_props: &mut child_props,
-                    view: PropView::empty(arena),
-                },
-            )?;
-            let props = LogicalProperties::from_children_with_schemas(
-                &result.data,
-                child_props,
-                &[&l_out.schema, &r_out.schema],
-            );
-            let schema = props.schema.clone().expect("derived schema");
-            result.transformed |= l_out.plan.transformed || r_out.plan.transformed;
-            arena.truncate(mark);
-            return Ok(PropagateOut {
-                plan: result,
-                safe,
-                props,
-                schema,
-                cache_id: None,
-                variant_facts: VariantFacts::default(),
-                cte_scope: None,
-                enforced: EnforcedFacts::default(),
-            });
-        }
+        } => Some(NonInnerJoinOrder::RightFirst),
         LogicalPlan::Join {
             kind: goose_ir::JoinKind::Regular(JoinType::Right),
-            left,
-            right,
             ..
-        } => {
-            let l_out = propagate(
-                left.take(),
-                scope,
-                scope_layer,
-                PropagateFlags {
-                    defer: false,
-                    keep_cache: false,
-                    allow_ineq: flags.allow_ineq,
-                },
-                analysis,
-                arena,
-                rewrite,
-            )?;
-            **left = l_out.plan.data;
-            let r_out = propagate(
-                right.take(),
-                scope,
-                scope_layer,
-                PropagateFlags {
-                    defer: false,
-                    keep_cache: false,
-                    allow_ineq: flags.allow_ineq && l_out.safe,
-                },
-                analysis,
-                arena,
-                rewrite,
-            )?;
-            **right = r_out.plan.data;
-            let safe = l_out.safe && r_out.safe && node_is_infallible(&plan, scope);
-            let mut child_props = vec![l_out.props, r_out.props];
-            let mut result = rewrite(
+        } => Some(NonInnerJoinOrder::LeftFirst),
+        LogicalPlan::Join {
+            kind: goose_ir::JoinKind::Regular(JoinType::Full),
+            ..
+        } => Some(NonInnerJoinOrder::FullPreCheck),
+        _ => None,
+    };
+    if let Some(order) = non_inner_order
+        && let LogicalPlan::Join { left, right, .. } = &mut plan
+    {
+        let child_flags = |allow_ineq| PropagateFlags {
+            defer: false,
+            keep_cache: false,
+            allow_ineq,
+        };
+        let (l_out, r_out, run_rewrite) = match order {
+            NonInnerJoinOrder::RightFirst => {
+                let r_out = propagate(
+                    right.take(),
+                    scope,
+                    scope_layer,
+                    child_flags(flags.allow_ineq),
+                    analysis,
+                    arena,
+                    rewrite,
+                )?;
+                let l_out = propagate(
+                    left.take(),
+                    scope,
+                    scope_layer,
+                    child_flags(flags.allow_ineq && r_out.safe),
+                    analysis,
+                    arena,
+                    rewrite,
+                )?;
+                (l_out, r_out, true)
+            }
+            NonInnerJoinOrder::LeftFirst => {
+                let l_out = propagate(
+                    left.take(),
+                    scope,
+                    scope_layer,
+                    child_flags(flags.allow_ineq),
+                    analysis,
+                    arena,
+                    rewrite,
+                )?;
+                let r_out = propagate(
+                    right.take(),
+                    scope,
+                    scope_layer,
+                    child_flags(flags.allow_ineq && l_out.safe),
+                    analysis,
+                    arena,
+                    rewrite,
+                )?;
+                (l_out, r_out, true)
+            }
+            NonInnerJoinOrder::FullPreCheck => {
+                let l_safe_pre = analysis.is_box_safe(left);
+                let r_safe_pre = analysis.is_box_safe(right);
+                let l_out = propagate(
+                    left.take(),
+                    scope,
+                    scope_layer,
+                    child_flags(flags.allow_ineq && r_safe_pre),
+                    analysis,
+                    arena,
+                    rewrite,
+                )?;
+                let r_out = propagate(
+                    right.take(),
+                    scope,
+                    scope_layer,
+                    child_flags(flags.allow_ineq && l_safe_pre),
+                    analysis,
+                    arena,
+                    rewrite,
+                )?;
+                (l_out, r_out, false)
+            }
+        };
+        **left = l_out.plan.data;
+        **right = r_out.plan.data;
+        let safe = l_out.safe && r_out.safe && node_is_infallible(&plan, scope);
+        let mut child_props = vec![l_out.props, r_out.props];
+        let mut result = if run_rewrite {
+            rewrite(
                 plan,
                 RewriteCtx {
                     scope,
@@ -3255,87 +3218,43 @@ fn propagate(
                     child_props: &mut child_props,
                     view: PropView::empty(arena),
                 },
-            )?;
-            let props = LogicalProperties::from_children_with_schemas(
-                &result.data,
-                child_props,
-                &[&l_out.schema, &r_out.schema],
-            );
-            let schema = props.schema.clone().expect("derived schema");
-            result.transformed |= l_out.plan.transformed || r_out.plan.transformed;
-            arena.truncate(mark);
-            return Ok(PropagateOut {
-                plan: result,
-                safe,
-                props,
-                schema,
-                cache_id: None,
-                variant_facts: VariantFacts::default(),
-                cte_scope: None,
-                enforced: EnforcedFacts::default(),
-            });
+            )?
+        } else {
+            Transformed::no(plan)
+        };
+        if drop_redundant_const_join_keys(
+            &mut result.data,
+            &l_out.schema,
+            &r_out.schema,
+            &child_props[0].constants,
+            &child_props[1].constants,
+        ) {
+            result.transformed = true;
         }
-        LogicalPlan::Join {
-            kind: goose_ir::JoinKind::Regular(JoinType::Full),
-            left,
-            right,
-            ..
-        } => {
-            let l_safe_pre = analysis.is_box_safe(left);
-            let r_safe_pre = analysis.is_box_safe(right);
-            let l_out = propagate(
-                left.take(),
-                scope,
-                scope_layer,
-                PropagateFlags {
-                    defer: false,
-                    keep_cache: false,
-                    allow_ineq: flags.allow_ineq && r_safe_pre,
-                },
-                analysis,
-                arena,
-                rewrite,
-            )?;
-            **left = l_out.plan.data;
-            let r_out = propagate(
-                right.take(),
-                scope,
-                scope_layer,
-                PropagateFlags {
-                    defer: false,
-                    keep_cache: false,
-                    allow_ineq: flags.allow_ineq && l_safe_pre,
-                },
-                analysis,
-                arena,
-                rewrite,
-            )?;
-            **right = r_out.plan.data;
-            let safe = l_out.safe && r_out.safe && node_is_infallible(&plan, scope);
-            let child_props = vec![l_out.props, r_out.props];
-            let props = LogicalProperties::from_children_with_schemas(
-                &plan,
-                child_props,
-                &[&l_out.schema, &r_out.schema],
-            );
-            let schema = props.schema.clone().expect("derived schema");
-            let transformed = l_out.plan.transformed || r_out.plan.transformed;
-            arena.truncate(mark);
-            return Ok(PropagateOut {
-                plan: Transformed {
-                    data: plan,
-                    transformed,
-                },
-                safe,
-                props,
-                schema,
-                cache_id: None,
-                variant_facts: VariantFacts::default(),
-                cte_scope: None,
-                enforced: EnforcedFacts::default(),
-            });
-        }
-        _ => {}
+        let props = LogicalProperties::from_children_with_schemas(
+            &result.data,
+            child_props,
+            &[&l_out.schema, &r_out.schema],
+        );
+        let schema = props.schema.clone().expect("derived schema");
+        let direct_consts = derive_direct_if_needed(
+            &result.data,
+            vec![l_out.direct_consts, r_out.direct_consts],
+            flags.allow_ineq,
+        );
+        result.transformed |= l_out.plan.transformed || r_out.plan.transformed;
+        arena.truncate(mark);
+        return Ok(PropagateOut {
+            plan: result,
+            safe,
+            props,
+            schema,
+            cache_id: None,
+            variant_facts: VariantFacts::default(),
+            cte_scope: None,
+            enforced: EnforcedFacts::default(),
+            direct_consts,
+        });
     }
     // Collect facts once per connected region, not once for every join prefix.
     let region = in_region(&plan);
@@ -3347,7 +3266,8 @@ fn propagate(
     let mut child_variants = Vec::new();
     let mut child_scopes = Vec::new();
     let mut child_enforced = Vec::new();
-    let children = goose_ir::map_plan_children(plan, |p| {
+    let mut child_directs = Vec::new();
+    let mut children = goose_ir::map_plan_children(plan, |p| {
         let out = propagate(
             p,
             scope,
@@ -3368,6 +3288,7 @@ fn propagate(
         child_variants.push(out.variant_facts);
         child_scopes.push(out.cte_scope);
         child_enforced.push(out.enforced);
+        child_directs.push(out.direct_consts);
         Ok(out.plan)
     })?;
     let forwarded_scope = match &children.data {
@@ -3376,7 +3297,9 @@ fn propagate(
         | LogicalPlan::Limit { .. }
         | LogicalPlan::Window { .. }
         | LogicalPlan::Aggregate { .. }
-        | LogicalPlan::Filter { .. } => child_scopes.into_iter().next().flatten(),
+        | LogicalPlan::Filter { .. } => {
+            child_scopes.first().and_then(|s| s.as_ref().map(Rc::clone))
+        }
         _ => None,
     };
     let safe = inputs.iter().all(|&s| s)
@@ -3394,6 +3317,17 @@ fn propagate(
                         })
                 )));
     if region && safe && flags.defer {
+        if matches!(children.data, LogicalPlan::Join { .. })
+            && drop_redundant_const_join_keys(
+                &mut children.data,
+                &child_schemas[0],
+                &child_schemas[1],
+                &child_props[0].constants,
+                &child_props[1].constants,
+            )
+        {
+            children.transformed = true;
+        }
         let node_props =
             derive_node_props_with_schemas(&children.data, scope, child_props, &child_schemas);
         let node_schema = node_props.schema.clone().expect("derived schema");
@@ -3405,6 +3339,8 @@ fn propagate(
             true,
         );
         let variant_facts = derive_variant_facts(&children.data, child_variants);
+        let direct_consts =
+            derive_direct_if_needed(&children.data, child_directs, flags.allow_ineq);
         let id = arena.push(None, child_ids);
         return Ok(PropagateOut {
             plan: children,
@@ -3415,6 +3351,7 @@ fn propagate(
             variant_facts,
             cte_scope: forwarded_scope,
             enforced,
+            direct_consts,
         });
     }
     if region && !safe {
@@ -3425,15 +3362,18 @@ fn propagate(
         let mut cschemas_iter = child_schemas.iter();
         let mut cids_iter = child_ids.into_iter();
         let mut cenforced_iter = child_enforced.into_iter();
+        let mut cdirects_iter = child_directs.into_iter();
         let mut next_props = Vec::new();
         let mut next_ids = Vec::new();
         let mut next_enforced = Vec::new();
+        let mut next_directs = Vec::new();
         let mut result = goose_ir::map_plan_children(children.data, |p| {
             let child_safe = flags_iter.next() == Some(true);
             let cprop = cprops_iter.next().unwrap_or_default();
             let cschema = cschemas_iter.next().expect("child schema");
             let cid = cids_iter.next().flatten();
             let cenforced = cenforced_iter.next().unwrap_or_default();
+            let cdirect = cdirects_iter.next().unwrap_or_default();
             if child_safe && in_region(&p) {
                 let res = rewrite(
                     p,
@@ -3458,24 +3398,40 @@ fn propagate(
                         cschema,
                         true,
                     ));
+                    next_directs.push(derive_direct_if_needed(
+                        &res.data,
+                        vec![cdirect],
+                        flags.allow_ineq,
+                    ));
                 } else {
                     next_props.push(cprop);
                     next_ids.push(cid);
                     next_enforced.push(cenforced);
+                    next_directs.push(cdirect);
                 }
                 Ok(res)
             } else {
                 next_props.push(cprop);
                 next_ids.push(cid);
                 next_enforced.push(cenforced);
+                next_directs.push(cdirect);
                 Ok(Transformed::no(p))
             }
         })?;
         result.transformed |= children.transformed;
-        let updated_props =
-            derive_node_props_with_schemas(&result.data, scope, next_props, &child_schemas);
-        let node_schema = updated_props.schema.clone().expect("derived schema");
         if matches!(result.data, LogicalPlan::Join { .. }) {
+            if drop_redundant_const_join_keys(
+                &mut result.data,
+                &child_schemas[0],
+                &child_schemas[1],
+                &next_props[0].constants,
+                &next_props[1].constants,
+            ) {
+                result.transformed = true;
+            }
+            let updated_props =
+                derive_node_props_with_schemas(&result.data, scope, next_props, &child_schemas);
+            let node_schema = updated_props.schema.clone().expect("derived schema");
             arena.truncate(mark);
             let enforced = derive_enforced_state(
                 &result.data,
@@ -3484,6 +3440,8 @@ fn propagate(
                 &node_schema,
                 false,
             );
+            let direct_consts =
+                derive_direct_if_needed(&result.data, next_directs, flags.allow_ineq);
             return Ok(PropagateOut {
                 plan: result,
                 safe: false,
@@ -3493,8 +3451,12 @@ fn propagate(
                 variant_facts: VariantFacts::default(),
                 cte_scope: None,
                 enforced,
+                direct_consts,
             });
         }
+        let updated_props =
+            derive_node_props_with_schemas(&result.data, scope, next_props, &child_schemas);
+        let node_schema = updated_props.schema.clone().expect("derived schema");
         let node_id = arena.push(None, next_ids);
         let mut filter = rewrite(
             result.data,
@@ -3509,41 +3471,28 @@ fn propagate(
                 view: PropView::root(arena, Some(node_id)),
             },
         )?;
-        let final_props = if filter.transformed {
+        let filter_transformed = filter.transformed;
+        let final_props = if filter_transformed {
             derive_rewritten_props(&filter.data, updated_props, &node_schema, scope)
         } else {
             updated_props
         };
         filter.transformed |= result.transformed;
         arena.truncate(mark);
-        let final_enforced = if filter.transformed {
-            if let LogicalPlan::Filter { input, .. } = &filter.data {
-                let base = derive_enforced_state(
-                    input,
-                    next_enforced,
-                    &child_schemas,
-                    &node_schema,
-                    false,
-                );
-                derive_enforced_state(
-                    &filter.data,
-                    vec![base],
-                    std::slice::from_ref(&node_schema),
-                    &node_schema,
-                    false,
-                )
-            } else {
-                EnforcedFacts::default()
-            }
-        } else {
-            derive_enforced_state(
-                &filter.data,
-                next_enforced,
-                &child_schemas,
-                &node_schema,
-                false,
-            )
-        };
+        let final_enforced = derive_post_rewrite_enforced(
+            &filter.data,
+            filter_transformed,
+            next_enforced,
+            &child_schemas,
+            &node_schema,
+            false,
+        );
+        let direct_consts = derive_post_rewrite_direct(
+            &filter.data,
+            filter_transformed,
+            next_directs,
+            flags.allow_ineq,
+        );
         return Ok(PropagateOut {
             plan: filter,
             safe: false,
@@ -3553,13 +3502,22 @@ fn propagate(
             variant_facts: VariantFacts::default(),
             cte_scope: forwarded_scope,
             enforced: final_enforced,
+            direct_consts,
         });
     }
-    let node_props =
-        derive_node_props_with_schemas(&children.data, scope, child_props, &child_schemas);
-    let node_schema = node_props.schema.clone().expect("derived schema");
-    let variant_facts = derive_variant_facts(&children.data, child_variants);
     if region {
+        let join_consts = (matches!(children.data, LogicalPlan::Join { .. })
+            && !(child_props[0].constants.is_empty() && child_props[1].constants.is_empty()))
+        .then(|| {
+            (
+                child_props[0].constants.clone(),
+                child_props[1].constants.clone(),
+            )
+        });
+        let node_props =
+            derive_node_props_with_schemas(&children.data, scope, child_props, &child_schemas);
+        let node_schema = node_props.schema.clone().expect("derived schema");
+        let variant_facts = derive_variant_facts(&children.data, child_variants);
         let node_id = arena.push(None, child_ids);
         let mut result = rewrite(
             children.data,
@@ -3574,12 +3532,28 @@ fn propagate(
                 view: PropView::root(arena, Some(node_id)),
             },
         )?;
-        let final_props = if result.transformed {
+        let rewrite_transformed = result.transformed;
+        if let Some((lc, rc)) = &join_consts {
+            let join_target = match &mut result.data {
+                LogicalPlan::Filter { input, .. } => input.as_mut(),
+                other => other,
+            };
+            if drop_redundant_const_join_keys(
+                join_target,
+                &child_schemas[0],
+                &child_schemas[1],
+                lc,
+                rc,
+            ) {
+                result.transformed = true;
+            }
+        }
+        let final_props = if rewrite_transformed {
             derive_rewritten_props(&result.data, node_props, &node_schema, scope)
         } else {
             node_props
         };
-        let final_variants = if result.transformed {
+        let final_variants = if rewrite_transformed {
             derive_variant_facts(&result.data, vec![variant_facts])
         } else {
             variant_facts
@@ -3593,34 +3567,20 @@ fn propagate(
         let defer_flush = keep_id.is_some();
         // Truncate arena BEFORE deriving enforced state so any boundary `Rc<ExactDomainMap>`
         // drops back to refcount 1 and updates in-place in O(1).
-        let final_enforced = if result.transformed {
-            if let LogicalPlan::Filter { input, .. } = &result.data {
-                let base = derive_enforced_state(
-                    input,
-                    child_enforced,
-                    &child_schemas,
-                    &node_schema,
-                    defer_flush,
-                );
-                derive_enforced_state(
-                    &result.data,
-                    vec![base],
-                    std::slice::from_ref(&node_schema),
-                    &node_schema,
-                    defer_flush,
-                )
-            } else {
-                EnforcedFacts::default()
-            }
-        } else {
-            derive_enforced_state(
-                &result.data,
-                child_enforced,
-                &child_schemas,
-                &node_schema,
-                defer_flush,
-            )
-        };
+        let final_enforced = derive_post_rewrite_enforced(
+            &result.data,
+            rewrite_transformed,
+            child_enforced,
+            &child_schemas,
+            &node_schema,
+            defer_flush,
+        );
+        let direct_consts = derive_post_rewrite_direct(
+            &result.data,
+            rewrite_transformed,
+            child_directs,
+            flags.allow_ineq,
+        );
         result.transformed |= children.transformed;
         return Ok(PropagateOut {
             plan: result,
@@ -3631,57 +3591,92 @@ fn propagate(
             variant_facts: final_variants,
             cte_scope: forwarded_scope,
             enforced: final_enforced,
+            direct_consts,
         });
     }
-    arena.truncate(mark);
-    let enforced = derive_enforced_state(
-        &children.data,
-        child_enforced,
+    let (const_changed, custom) = apply_constant_rewrites(
+        &mut children.data,
+        flags.allow_ineq,
+        safe,
+        &mut child_props,
         &child_schemas,
-        &node_schema,
-        false,
-    );
-    if !flags.keep_cache {
-        return Ok(PropagateOut {
-            plan: children,
+        &inputs,
+        &mut child_enforced,
+        &mut child_directs,
+        &mut child_variants,
+        &mut child_scopes,
+        forwarded_scope.clone(),
+    )?;
+    children.transformed |= const_changed;
+    arena.truncate(mark);
+    let (
+        final_plan,
+        final_safe,
+        node_props,
+        node_schema,
+        enforced,
+        direct_consts,
+        variant_facts,
+        cte_scope,
+    ) = if let Some(c) = custom {
+        (
+            Transformed {
+                data: c.plan,
+                transformed: children.transformed,
+            },
+            c.safe,
+            c.props,
+            c.schema,
+            c.enforced,
+            c.direct_consts,
+            c.variant_facts,
+            c.cte_scope,
+        )
+    } else {
+        let node_props =
+            derive_node_props_with_schemas(&children.data, scope, child_props, &child_schemas);
+        let node_schema = node_props.schema.clone().expect("derived schema");
+        let enforced = derive_enforced_state(
+            &children.data,
+            child_enforced,
+            &child_schemas,
+            &node_schema,
+            false,
+        );
+        let direct_consts =
+            derive_direct_if_needed(&children.data, child_directs, flags.allow_ineq);
+        let variant_facts = derive_variant_facts(&children.data, child_variants);
+        (
+            children,
             safe,
-            props: node_props,
-            schema: node_schema,
-            cache_id: None,
-            variant_facts,
-            cte_scope: forwarded_scope,
+            node_props,
+            node_schema,
             enforced,
-        });
-    }
-    if is_boundary_node(&children.data) {
+            direct_consts,
+            variant_facts,
+            forwarded_scope,
+        )
+    };
+    let cache_id = (flags.keep_cache && is_boundary_node(&final_plan.data)).then(|| {
         let vf = (!variant_facts.is_empty()).then(|| Rc::new(variant_facts.clone()));
-        let id = arena.push_full(
+        arena.push_full(
             Some(Rc::new(node_props.clone())),
-            forwarded_scope.clone(),
+            cte_scope.clone(),
             vf,
             enforced.clone(),
             Vec::new(),
-        );
-        return Ok(PropagateOut {
-            plan: children,
-            safe,
-            props: node_props,
-            schema: node_schema,
-            cache_id: Some(id),
-            variant_facts,
-            cte_scope: forwarded_scope,
-            enforced,
-        });
-    }
+        )
+    });
     Ok(PropagateOut {
-        plan: children,
-        safe,
+        plan: final_plan,
+        safe: final_safe,
         props: node_props,
         schema: node_schema,
-        cache_id: None,
+        cache_id,
         variant_facts,
-        cte_scope: forwarded_scope,
+        cte_scope,
         enforced,
+        direct_consts,
     })
 }
 
@@ -3698,26 +3693,14 @@ impl OptimizerRule for EquivalencePropagation {
             let safe = ctx.safe;
             let allow_ineq = ctx.allow_ineq;
             let inputs = ctx.inputs;
-            let changed = match &mut p {
+            let key_bounds = match &mut p {
                 LogicalPlan::Join {
                     kind: goose_ir::JoinKind::Regular(JoinType::Right),
                     left,
                     right,
                     condition,
                     ..
-                } => {
-                    let [left_props, right_props] = ctx.child_props else {
-                        unreachable!("join requires two child property entries");
-                    };
-                    Some(propagate_key_bounds(
-                        (right, right_props),
-                        (left, left_props),
-                        condition.as_ref(),
-                        true,
-                        scope,
-                        inputs[0],
-                    )?)
-                }
+                } => Some((left, right, condition, true)),
                 LogicalPlan::Join {
                     kind:
                         goose_ir::JoinKind::Regular(
@@ -3727,19 +3710,7 @@ impl OptimizerRule for EquivalencePropagation {
                     right,
                     condition,
                     ..
-                } => {
-                    let [left_props, right_props] = ctx.child_props else {
-                        unreachable!("join requires two child property entries");
-                    };
-                    Some(propagate_key_bounds(
-                        (left, left_props),
-                        (right, right_props),
-                        condition.as_ref(),
-                        false,
-                        scope,
-                        inputs[1],
-                    )?)
-                }
+                } => Some((left, right, condition, false)),
                 LogicalPlan::Join {
                     left,
                     right,
@@ -3749,21 +3720,33 @@ impl OptimizerRule for EquivalencePropagation {
                 } if expr_is_infallible(&asof.left_time, Some(&left.schema_ref()))
                     && expr_is_infallible(&asof.right_time, Some(&right.schema_ref())) =>
                 {
-                    let [left_props, right_props] = ctx.child_props else {
-                        unreachable!("asof join requires two child property entries");
-                    };
-                    Some(propagate_key_bounds(
+                    Some((left, right, condition, false))
+                }
+                _ => None,
+            };
+            if let Some((left, right, condition, reverse)) = key_bounds {
+                let [left_props, right_props] = ctx.child_props else {
+                    unreachable!("join requires two child property entries");
+                };
+                let transformed = if reverse {
+                    propagate_key_bounds(
+                        (right, right_props),
+                        (left, left_props),
+                        condition.as_ref(),
+                        true,
+                        scope,
+                        inputs[0],
+                    )?
+                } else {
+                    propagate_key_bounds(
                         (left, left_props),
                         (right, right_props),
                         condition.as_ref(),
                         false,
                         scope,
                         inputs[1],
-                    )?)
-                }
-                _ => None,
-            };
-            if let Some(transformed) = changed {
+                    )?
+                };
                 return Ok(Transformed {
                     data: p,
                     transformed,
@@ -3803,35 +3786,11 @@ impl OptimizerRule for EquivalencePropagation {
             }
             // Compare with the restrictions before crossing edges. The join's output
             // properties already include equalities that may still need pushing to scans.
-            #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-            struct TypeTag(u8, u8, i8);
-            fn type_tag(dt: &DataType) -> TypeTag {
-                match dt {
-                    DataType::Null => TypeTag(0, 0, 0),
-                    DataType::Boolean => TypeTag(1, 0, 0),
-                    DataType::Int8 => TypeTag(2, 0, 0),
-                    DataType::Int16 => TypeTag(3, 0, 0),
-                    DataType::Int32 => TypeTag(4, 0, 0),
-                    DataType::Int64 => TypeTag(5, 0, 0),
-                    DataType::UInt8 => TypeTag(6, 0, 0),
-                    DataType::UInt16 => TypeTag(7, 0, 0),
-                    DataType::UInt32 => TypeTag(8, 0, 0),
-                    DataType::UInt64 => TypeTag(9, 0, 0),
-                    DataType::Float32 => TypeTag(10, 0, 0),
-                    DataType::Float64 => TypeTag(11, 0, 0),
-                    DataType::Date32 => TypeTag(12, 0, 0),
-                    DataType::TimestampMicros => TypeTag(13, 0, 0),
-                    DataType::Utf8 => TypeTag(14, 0, 0),
-                    DataType::Binary => TypeTag(15, 0, 0),
-                    DataType::Decimal(p, s) => TypeTag(16, *p, *s),
-                    DataType::Variant => TypeTag(17, 0, 0),
-                }
-            }
             #[derive(Eq, PartialEq)]
             enum BoundRank {
                 Other,
-                Upper(TypeTag, DomainCut),
-                Lower(TypeTag, DomainCut),
+                Upper(DataType, DomainCut),
+                Lower(DataType, DomainCut),
                 Equality,
             }
             impl Ord for BoundRank {
@@ -3884,51 +3843,29 @@ impl OptimizerRule for EquivalencePropagation {
                 }
             }
             let is_ineq_transferable = |e: &Expr, field: &Field| -> bool {
-                match e {
-                    Expr::BinaryExpr {
-                        left,
-                        op:
-                            BinaryOp::Eq | BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq,
-                        right,
-                        ..
-                    } => {
-                        let lit_expr = if literal(right) {
-                            right
-                        } else if literal(left) {
-                            left
-                        } else {
-                            return false;
-                        };
-                        lit_expr.get_type() == field.data_type
-                    }
+                if let Some((op, _)) = literal_comparison(e, &field.data_type) {
+                    return matches!(
+                        op,
+                        BinaryOp::Eq
+                            | BinaryOp::Lt
+                            | BinaryOp::LtEq
+                            | BinaryOp::Gt
+                            | BinaryOp::GtEq
+                    );
+                }
+                matches!(
+                    e,
                     Expr::Between {
                         low,
                         high,
                         negated: false,
                         ..
-                    } => low.get_type() == field.data_type && high.get_type() == field.data_type,
-                    _ => false,
-                }
+                    } if low.get_type() == field.data_type && high.get_type() == field.data_type
+                )
             };
             let bound_endpoint =
                 |e: &Expr, field: &Field| -> Option<(bool /* is_lower */, DomainCut)> {
-                    let Expr::BinaryExpr {
-                        left, op, right, ..
-                    } = e
-                    else {
-                        return None;
-                    };
-                    let (op, val_expr) = if literal(right) {
-                        (*op, right.as_ref())
-                    } else if literal(left) {
-                        (op.flip_comparison()?, left.as_ref())
-                    } else {
-                        return None;
-                    };
-                    if val_expr.get_type() != field.data_type {
-                        return None;
-                    }
-                    let Expr::Literal(v) = val_expr else {
+                    let (op, Expr::Literal(v)) = literal_comparison(e, &field.data_type)? else {
                         return None;
                     };
                     if v.is_null()
@@ -3958,15 +3895,11 @@ impl OptimizerRule for EquivalencePropagation {
                 ) {
                     return BoundRank::Equality;
                 }
-                if let Some((is_lower, cut)) = bound_endpoint(e, field) {
-                    let tag = type_tag(&field.data_type);
-                    return if is_lower {
-                        BoundRank::Lower(tag, cut)
-                    } else {
-                        BoundRank::Upper(tag, cut)
-                    };
+                match bound_endpoint(e, field) {
+                    Some((true, cut)) => BoundRank::Lower(field.data_type.clone(), cut),
+                    Some((false, cut)) => BoundRank::Upper(field.data_type.clone(), cut),
+                    None => BoundRank::Other,
                 }
-                BoundRank::Other
             };
 
             let mut known = facts.domains;
@@ -3974,6 +3907,21 @@ impl OptimizerRule for EquivalencePropagation {
             let mut dispatched_ineq = HashMap::<usize, ProvenDomain>::new();
             let mut queue = std::collections::BinaryHeap::with_capacity(facts.predicates.len());
             let mut next_seq = 0usize;
+            let mut push_item = |queue: &mut std::collections::BinaryHeap<QueueItem>,
+                                 rank: BoundRank,
+                                 source: usize,
+                                 pred: Expr,
+                                 eq_only: bool| {
+                let seq = next_seq;
+                next_seq += 1;
+                queue.push(QueueItem {
+                    rank,
+                    seq,
+                    source,
+                    pred,
+                    eq_only,
+                });
+            };
             for (i, pred) in facts.predicates {
                 let field = schema.field(i);
                 if let Some((_, d)) = ProvenDomain::from_predicate(&pred, &schema) {
@@ -4022,42 +3970,18 @@ impl OptimizerRule for EquivalencePropagation {
                                     .or_insert(ed);
                             }
                             let rank = bound_rank(&endpoint, field);
-                            let seq = next_seq;
-                            next_seq += 1;
-                            queue.push(QueueItem {
-                                rank,
-                                seq,
-                                source: i,
-                                pred: endpoint,
-                                eq_only: false,
-                            });
+                            push_item(&mut queue, rank, i, endpoint, false);
                         } else {
                             both_split = false;
                         }
                     }
                     if !both_split {
-                        let seq = next_seq;
-                        next_seq += 1;
-                        queue.push(QueueItem {
-                            rank: BoundRank::Other,
-                            seq,
-                            source: i,
-                            pred,
-                            eq_only: true,
-                        });
+                        push_item(&mut queue, BoundRank::Other, i, pred, true);
                     }
                     continue;
                 }
                 let rank = bound_rank(&pred, field);
-                let seq = next_seq;
-                next_seq += 1;
-                queue.push(QueueItem {
-                    rank,
-                    seq,
-                    source: i,
-                    pred,
-                    eq_only: false,
-                });
+                push_item(&mut queue, rank, i, pred, false);
             }
 
             let mut best_lower = HashMap::<usize, (usize, DomainCut, Expr)>::new();
@@ -4116,15 +4040,8 @@ impl OptimizerRule for EquivalencePropagation {
                                 .or_insert(queued);
                         }
                         let rank = bound_rank(&rewrite, dest);
-                        let seq = next_seq;
-                        next_seq += 1;
-                        queue.push(QueueItem {
-                            rank,
-                            seq,
-                            source: i,
-                            eq_only: matches!(rewrite, Expr::Between { negated: false, .. }),
-                            pred: rewrite.clone(),
-                        });
+                        let is_between = matches!(rewrite, Expr::Between { negated: false, .. });
+                        push_item(&mut queue, rank, i, rewrite.clone(), is_between);
                         if known.get(&i).is_some_and(|old| old.is_subset_of(&d)) {
                             continue;
                         }
@@ -4137,43 +4054,29 @@ impl OptimizerRule for EquivalencePropagation {
                         if !ExprKey::new(&rewrite, &schema).is_some_and(|k| facts.seen.insert(k)) {
                             continue;
                         }
-                        let seq = next_seq;
-                        next_seq += 1;
-                        queue.push(QueueItem {
-                            rank: BoundRank::Other,
-                            seq,
-                            source: i,
-                            eq_only: matches!(rewrite, Expr::Between { negated: false, .. }),
-                            pred: rewrite.clone(),
-                        });
+                        let is_between = matches!(rewrite, Expr::Between { negated: false, .. });
+                        push_item(&mut queue, BoundRank::Other, i, rewrite.clone(), is_between);
                     } else {
                         continue;
                     }
                     let seq = inferred_seq;
                     inferred_seq += 1;
                     if let Some((is_lower, cut)) = bound_endpoint(&rewrite, dest) {
-                        if is_lower {
-                            match best_lower.entry(i) {
-                                std::collections::hash_map::Entry::Occupied(mut e) => {
-                                    if cut.cmp_cut(&e.get().1) == std::cmp::Ordering::Greater {
-                                        *e.get_mut() = (seq, cut, rewrite);
-                                    }
-                                }
-                                std::collections::hash_map::Entry::Vacant(v) => {
-                                    v.insert((seq, cut, rewrite));
-                                }
-                            }
+                        let (map, better) = if is_lower {
+                            (&mut best_lower, std::cmp::Ordering::Greater)
                         } else {
-                            match best_upper.entry(i) {
-                                std::collections::hash_map::Entry::Occupied(mut e) => {
-                                    if cut.cmp_cut(&e.get().1) == std::cmp::Ordering::Less {
-                                        *e.get_mut() = (seq, cut, rewrite);
-                                    }
-                                }
-                                std::collections::hash_map::Entry::Vacant(v) => {
-                                    v.insert((seq, cut, rewrite));
-                                }
+                            (&mut best_upper, std::cmp::Ordering::Less)
+                        };
+                        match map.entry(i) {
+                            std::collections::hash_map::Entry::Occupied(mut e)
+                                if cut.cmp_cut(&e.get().1) == better =>
+                            {
+                                *e.get_mut() = (seq, cut, rewrite);
                             }
+                            std::collections::hash_map::Entry::Vacant(v) => {
+                                v.insert((seq, cut, rewrite));
+                            }
+                            _ => {}
                         }
                     } else {
                         other_inferred.push((seq, i, rewrite));
@@ -4183,26 +4086,21 @@ impl OptimizerRule for EquivalencePropagation {
             let mut col_first_seq = HashMap::<usize, usize>::new();
             let mut candidates =
                 Vec::with_capacity(other_inferred.len() + best_lower.len() + best_upper.len());
-            for (seq, i, pred) in other_inferred {
+            let mut record_cand = |seq: usize, kind: u8, i: usize, pred: Expr| {
                 col_first_seq
                     .entry(i)
                     .and_modify(|m| *m = (*m).min(seq))
                     .or_insert(seq);
-                candidates.push((seq, 0u8, i, pred));
+                candidates.push((seq, kind, i, pred));
+            };
+            for (seq, i, pred) in other_inferred {
+                record_cand(seq, 0, i, pred);
             }
             for (i, (seq, _, pred)) in best_lower {
-                col_first_seq
-                    .entry(i)
-                    .and_modify(|m| *m = (*m).min(seq))
-                    .or_insert(seq);
-                candidates.push((seq, 1u8, i, pred));
+                record_cand(seq, 1, i, pred);
             }
             for (i, (seq, _, pred)) in best_upper {
-                col_first_seq
-                    .entry(i)
-                    .and_modify(|m| *m = (*m).min(seq))
-                    .or_insert(seq);
-                candidates.push((seq, 2u8, i, pred));
+                record_cand(seq, 2, i, pred);
             }
             candidates.sort_by_key(|(seq, kind, i, _)| (col_first_seq[i], *kind, *seq));
             let mut implies_memo =
@@ -4281,12 +4179,7 @@ impl OptimizerRule for EquivalencePropagation {
             &mut arena,
             &mut rewrite,
         )?;
-        let changed = out.plan;
-        let substituted = substitute_constant_columns(changed.data)?;
-        Ok((
-            substituted.data,
-            changed.transformed || substituted.transformed,
-        ))
+        Ok((out.plan.data, out.plan.transformed))
     }
 }
 
@@ -4331,10 +4224,10 @@ mod tests {
                 schema: schema.clone(),
             };
             TEST_UNION_BRANCH_CHECKS.with(|c| c.set(0));
-            let out = substitute_constant_columns(union).unwrap();
-            assert_eq!(out.transformed, can_prune);
+            let (out, transformed) = EquivalencePropagation.optimize(union).unwrap();
+            assert_eq!(transformed, can_prune);
             assert_eq!(TEST_UNION_BRANCH_CHECKS.with(std::cell::Cell::get), count);
-            let LogicalPlan::Union { inputs, .. } = &out.data else {
+            let LogicalPlan::Union { inputs, .. } = &out else {
                 panic!()
             };
             assert_eq!(inputs.len(), if can_prune { 2 } else { count });

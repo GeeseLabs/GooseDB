@@ -361,6 +361,83 @@ fn direct(p: &LogicalPlan) -> Option<LogicalPlan> {
 /// larger than `dim`, deduplicating `fact` on its equijoin keys before the join preserves set
 /// semantics (`δ(L ⋈ R) == δ(δ(L) ⋈ R)`) while shrinking both the join probe and downstream
 /// set operations by orders of magnitude.
+struct DisjointInnerEquiJoin<'a> {
+    left: &'a LogicalPlan,
+    right: &'a LogicalPlan,
+    ls: Schema,
+    rs: Schema,
+    left_keys: HashSet<ColumnId>,
+    right_keys: HashSet<ColumnId>,
+    on: Vec<(Expr, Expr)>,
+    condition: &'a Option<Expr>,
+    schema: &'a Schema,
+}
+
+fn match_disjoint_inner_equijoin(plan: &LogicalPlan) -> Option<DisjointInnerEquiJoin<'_>> {
+    let LogicalPlan::Join {
+        left,
+        right,
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
+        condition,
+        schema,
+    } = plan
+    else {
+        return None;
+    };
+    let ls = left.schema();
+    let rs = right.schema();
+    let (on, None) = super::bindings::split_join_condition_infallible(condition.as_ref(), &ls, &rs)
+    else {
+        return None;
+    };
+    if on.is_empty() {
+        return None;
+    }
+    let collect_keys = |s: &Schema| -> HashSet<ColumnId> {
+        s.fields
+            .iter()
+            .map(goose_ir::Field::column_id)
+            .filter(|id| id.is_bound())
+            .collect()
+    };
+    let left_keys = collect_keys(&ls);
+    let right_keys = collect_keys(&rs);
+    if left_keys.len() != ls.len()
+        || right_keys.len() != rs.len()
+        || !left_keys.is_disjoint(&right_keys)
+    {
+        return None;
+    }
+    Some(DisjointInnerEquiJoin {
+        left: left.as_ref(),
+        right: right.as_ref(),
+        ls,
+        rs,
+        left_keys,
+        right_keys,
+        on,
+        condition,
+        schema,
+    })
+}
+
+impl DisjointInnerEquiJoin<'_> {
+    /// Returns `Some(true)` if all referenced columns come exclusively from `right` (so `left` is
+    /// unprojected `fact`), `Some(false)` if exclusively from `left`, or `None` if mixed/empty.
+    fn unprojected_side_is_left(&self, refs: &HashSet<ColumnId>) -> Option<bool> {
+        if refs.is_empty() {
+            return None;
+        }
+        if refs.iter().all(|k| self.right_keys.contains(k)) {
+            Some(true)
+        } else if refs.iter().all(|k| self.left_keys.contains(k)) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
+
 fn dedup_unprojected_join_side(
     p: &LogicalPlan,
     stats: Option<&dyn StatisticsProvider>,
@@ -375,68 +452,23 @@ fn dedup_unprojected_join_side(
     else {
         return None;
     };
-    let LogicalPlan::Join {
-        left,
-        right,
-        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-        condition,
-        schema: join_schema,
-    } = input.as_ref()
-    else {
-        return None;
-    };
-    let ls = left.schema();
-    let rs = right.schema();
-    let (on, None) = super::bindings::split_join_condition_infallible(condition.as_ref(), &ls, &rs)
-    else {
-        return None;
-    };
-    if on.is_empty() {
-        return None;
-    }
-    let left_keys: HashSet<ColumnId> = ls
-        .fields
-        .iter()
-        .map(|f| f.column_id())
-        .filter(|id| id.is_bound())
-        .collect();
-    let right_keys: HashSet<ColumnId> = rs
-        .fields
-        .iter()
-        .map(|f| f.column_id())
-        .filter(|id| id.is_bound())
-        .collect();
-    if left_keys.len() != ls.len()
-        || right_keys.len() != rs.len()
-        || !left_keys.is_disjoint(&right_keys)
-    {
-        return None;
-    }
+    let eq = match_disjoint_inner_equijoin(input.as_ref())?;
     let mut refs = HashSet::new();
     for e in exprs {
-        e.referenced_ids_in(join_schema, &mut refs);
+        e.referenced_ids_in(eq.schema, &mut refs);
     }
-    if refs.is_empty() {
-        return None;
-    }
-    let fact_is_left = if refs.iter().all(|k| right_keys.contains(k)) {
-        true
-    } else if refs.iter().all(|k| left_keys.contains(k)) {
-        false
-    } else {
-        return None;
-    };
+    let fact_is_left = eq.unprojected_side_is_left(&refs)?;
     let (fact, dim, fact_schema) = if fact_is_left {
-        (left.as_ref(), right.as_ref(), &ls)
+        (eq.left, eq.right, &eq.ls)
     } else {
-        (right.as_ref(), left.as_ref(), &rs)
+        (eq.right, eq.left, &eq.rs)
     };
     if matches!(fact, LogicalPlan::Aggregate { .. }) {
         return None;
     }
     let mut key_fields = Vec::new();
     let mut seen = HashSet::new();
-    for (l, r) in &on {
+    for (l, r) in &eq.on {
         let fk = if fact_is_left { l } else { r };
         let Expr::Column { .. } = unalias(fk) else {
             return None;
@@ -504,7 +536,7 @@ fn dedup_unprojected_join_side(
             left: Box::new(new_left),
             right: Box::new(new_right),
             kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-            condition: condition.clone(),
+            condition: eq.condition.clone(),
             schema: new_join_schema,
         }),
         exprs: exprs.clone(),
@@ -552,43 +584,7 @@ fn semi_unprojected_join_side(
         } => (Some((exprs, proj_schema)), inner.as_ref()),
         other => (None, other),
     };
-    let LogicalPlan::Join {
-        left,
-        right,
-        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-        condition,
-        schema: join_schema,
-    } = join_plan
-    else {
-        return None;
-    };
-    let ls = left.schema();
-    let rs = right.schema();
-    let (on, None) = super::bindings::split_join_condition_infallible(condition.as_ref(), &ls, &rs)
-    else {
-        return None;
-    };
-    if on.is_empty() {
-        return None;
-    }
-    let left_keys: HashSet<ColumnId> = ls
-        .fields
-        .iter()
-        .map(|f| f.column_id())
-        .filter(|id| id.is_bound())
-        .collect();
-    let right_keys: HashSet<ColumnId> = rs
-        .fields
-        .iter()
-        .map(|f| f.column_id())
-        .filter(|id| id.is_bound())
-        .collect();
-    if left_keys.len() != ls.len()
-        || right_keys.len() != rs.len()
-        || !left_keys.is_disjoint(&right_keys)
-    {
-        return None;
-    }
+    let eq = match_disjoint_inner_equijoin(join_plan)?;
 
     let mut refs = HashSet::new();
     let kept_project_slots = if let Some((proj_exprs, proj_schema)) = project_opt {
@@ -602,7 +598,7 @@ fn semi_unprojected_join_side(
         let mut kept = Vec::new();
         for (idx, field) in proj_schema.fields.iter().enumerate() {
             if agg_refs.contains(&field.column_id()) {
-                proj_exprs[idx].referenced_ids_in(join_schema, &mut refs);
+                proj_exprs[idx].referenced_ids_in(eq.schema, &mut refs);
                 kept.push(idx);
             } else if !matches!(unalias(&proj_exprs[idx]), Expr::Column { .. }) {
                 // Do not drop an unused projection expression that may fail at runtime.
@@ -612,24 +608,15 @@ fn semi_unprojected_join_side(
         Some(kept)
     } else {
         for g in group_exprs {
-            g.referenced_ids_in(join_schema, &mut refs);
+            g.referenced_ids_in(eq.schema, &mut refs);
         }
         None
     };
-    if refs.is_empty() {
-        return None;
-    }
-    let fact_is_left = if refs.iter().all(|k| right_keys.contains(k)) {
-        true
-    } else if refs.iter().all(|k| left_keys.contains(k)) {
-        false
-    } else {
-        return None;
-    };
+    let fact_is_left = eq.unprojected_side_is_left(&refs)?;
     let (dim, fact) = if fact_is_left {
-        (right.as_ref(), left.as_ref())
+        (eq.right, eq.left)
     } else {
-        (left.as_ref(), right.as_ref())
+        (eq.left, eq.right)
     };
     // Avoid pulling a small selective `fact` out of a multi-table join component before
     // `JoinReorder` can consider joining it early with `dim`.
@@ -644,17 +631,17 @@ fn semi_unprojected_join_side(
 
     let (new_left, new_right, semi_on) = if fact_is_left {
         (
-            right.clone(),
-            left.clone(),
-            on.iter().map(|(l, r)| (r.clone(), l.clone())).collect(),
+            eq.right.clone(),
+            eq.left.clone(),
+            eq.on.iter().map(|(l, r)| (r.clone(), l.clone())).collect(),
         )
     } else {
-        (left.clone(), right.clone(), on)
+        (eq.left.clone(), eq.right.clone(), eq.on)
     };
     let dim_schema = new_left.schema();
     let semi_join = LogicalPlan::Join {
-        left: new_left,
-        right: new_right,
+        left: Box::new(new_left),
+        right: Box::new(new_right),
         kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi),
         condition: goose_ir::join_condition(semi_on, None),
         schema: dim_schema,
