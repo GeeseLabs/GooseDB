@@ -88,7 +88,7 @@ pub(crate) fn dataset_file(name: &str, partitioned: bool, extension: &str) -> bo
         matches_extension(ext, extension)
             && !stem.is_empty()
             && !hidden_entry(name)
-            && !native_component(name)
+            && (extension == "goose" || !native_component(name))
     } else {
         ext == extension && writer_part(stem)
     }
@@ -320,7 +320,14 @@ pub fn purge_dataset_directory(
     let root = storage_key(location)?;
     let prefix = format!("{root}/");
     let parquet = source.as_any().downcast_ref::<crate::ParquetTableSource>();
+    let goose = source.as_any().downcast_ref::<crate::GooseTableSource>();
     let expected: HashSet<String> = if let Some(table) = parquet {
+        table
+            .keys()
+            .iter()
+            .map(|key| storage_key(key))
+            .collect::<exn::Result<_, _>>()?
+    } else if let Some(table) = goose {
         table
             .keys()
             .iter()
@@ -337,6 +344,8 @@ pub fn purge_dataset_directory(
         let relative = key.strip_prefix(&prefix).ok_or_else(unowned)?;
         let valid = if parquet.is_some() {
             parquet_member(relative)
+        } else if goose.is_some() {
+            dataset_member(relative, "goose")
         } else {
             (relative.starts_with("metadata/") || relative.starts_with("data/"))
                 && !relative.split('/').any(native_component)
@@ -350,7 +359,7 @@ pub fn purge_dataset_directory(
             path = parent;
         }
     }
-    if parquet.is_none() {
+    if parquet.is_none() && goose.is_none() {
         // An empty Iceberg table may have an empty data directory.
         parents.insert("data");
     }

@@ -12,67 +12,33 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Single-table immutable `.goose` v3 writers and write-option conversions.
+
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::fs::OpenOptions;
-use std::io;
 use std::io::Cursor;
 use std::io::Seek;
-use std::io::SeekFrom;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::Arc;
 
-use bytes::Bytes;
 use exn::Result;
+use goose_format::file::GooseFileWriter as FormatFileWriter;
 use goose_ir::ParquetEncoderProfile;
 use goose_ir::Schema;
 use goose_ir::SinkOptions;
 use goose_vector::RowVector;
-use goose_vector::TableSource;
 use serde::Deserialize;
 use serde::Serialize;
 
 use super::ColumnSummaries;
-use super::DATA_START;
-use super::FRAGMENT_TABLE;
-use super::GooseDb;
 use super::catalog;
-use super::catalog::ASSIGNED_FIELD_IDS_KEY;
-use super::catalog::CatalogRead;
-use super::catalog::DeltaMutation;
-use super::catalog::MergedColumnSummary;
-use super::catalog::OwnedCatalog;
-use super::catalog::OwnedTableEntry;
-use super::catalog::encode_delta;
-use super::catalog::encode_snapshot;
 use super::catalog::summarize_columns;
 use super::io_error;
-use super::root::LocationReader;
-use super::root::Root;
-use super::root::check_ro_compat_writable;
-use super::root::read_committed_catalog;
-use super::root::read_local_root;
-use super::root::root_from_tail;
-use super::root::write_footer;
-use super::root::write_slot;
-use super::schema::GooseSchema;
-use super::schema::TableHll;
-use super::stripe::BlockSpan;
-use super::stripe::READ_BATCH_ROWS;
-use super::stripe::StripeDeltaCollector;
-use super::stripe::StripeMeta;
-use super::stripe::StripeOptions;
-use super::stripe::StripeWriter;
 use crate::IoError;
-use crate::OpenDalObjectStore;
-use crate::PreadFile;
 use crate::adaptive_encoder::EncoderProfile;
-use crate::credentials::StorageCredentials;
-use crate::object_store::run_io;
 use crate::sink::SinkWriteMode;
-use crate::sink::lock_sink_target;
 use crate::sink::new_run_id;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,11 +83,11 @@ impl GooseSortKey {
 pub struct GooseWriteSummary {
     pub rows: u64,
     pub file_bytes: u64,
-    pub catalog_uncompressed_bytes: u64,
-    pub catalog_compressed_bytes: u64,
+    pub footer_uncompressed_bytes: u64,
+    pub footer_compressed_bytes: u64,
 }
 
-/// Write settings stored with each table in a Goose container.
+/// Write settings stored in a `.goose` file footer.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GooseWriteOptions {
@@ -132,8 +98,7 @@ pub struct GooseWriteOptions {
     pub target_stripe_bytes: Option<u64>,
     pub target_column_chunk_bytes: Option<u64>,
     pub stripe_rows: Option<usize>,
-    /// Target rows per page (`None` = default 4,096); stored as advisory hint in
-    /// `TableWriteOptions`.
+    /// Target rows per page (`None` = default 4,096).
     pub page_rows: Option<usize>,
 }
 
@@ -195,21 +160,9 @@ impl GooseWriteOptions {
     }
 
     pub fn validate_for_schema(&self, schema: &Schema) -> Result<(), IoError> {
-        self.prepare(schema).map(|_| ())
-    }
-
-    fn prepare(&self, schema: &Schema) -> Result<StripeOptions, IoError> {
-        catalog::WriteOptions::from(self.clone()).prepare(schema)
-    }
-}
-
-impl From<SinkWriteMode> for goose_format::WriteMode {
-    fn from(mode: SinkWriteMode) -> Self {
-        match mode {
-            SinkWriteMode::Overwrite => Self::Overwrite,
-            SinkWriteMode::Append => Self::Append,
-            SinkWriteMode::ErrorIfExists => Self::ErrorIfExists,
-        }
+        catalog::WriteOptions::from(self.clone())
+            .prepare(schema)
+            .map(|_| ())
     }
 }
 
@@ -285,331 +238,52 @@ impl From<catalog::WriteOptions> for GooseWriteOptions {
     }
 }
 
-pub(super) enum WriteTarget<'a> {
-    Owned(&'a mut OwnedTableEntry),
-    Delta {
-        options: GooseWriteOptions,
-        collector: &'a mut StripeDeltaCollector,
-    },
-}
-
-impl WriteTarget<'_> {
-    pub(super) fn prepare_options(&self, schema: &Schema) -> Result<StripeOptions, IoError> {
-        match self {
-            Self::Owned(t) => t.options.prepare(schema),
-            Self::Delta { options, .. } => options.prepare(schema),
-        }
-    }
-
-    pub(super) fn push_batch(
-        &mut self,
-        file: &mut (impl Seek + Write),
-        writer: &mut StripeWriter,
-        batch: &RowVector,
-    ) -> Result<(), IoError> {
-        match self {
-            Self::Owned(t) => writer.push_to_table(file, t, batch),
-            Self::Delta { collector, .. } => writer.push_to_delta(file, collector, batch),
-        }
-    }
-
-    pub(super) fn flush_writer(
-        &mut self,
-        file: &mut (impl Seek + Write),
-        writer: &mut StripeWriter,
-    ) -> Result<(), IoError> {
-        match self {
-            Self::Owned(t) => writer.flush_to_table(file, t),
-            Self::Delta { collector, .. } => writer.flush_to_delta(file, collector),
-        }
-    }
-
-    pub(super) fn push_stripe_and_hlls(
-        &mut self,
-        stripe: StripeMeta,
-        hlls: &[Option<TableHll>],
-    ) -> Result<(), IoError> {
-        match self {
-            Self::Owned(t) => t.push_stripe(stripe, hlls),
-            Self::Delta { collector, .. } => collector.push(stripe, hlls),
-        }
-    }
-
-    fn merge_fragment_summaries(&mut self, frag_sums: &[MergedColumnSummary]) {
-        let target_sums = match self {
-            Self::Owned(t) => &mut t.column_summaries,
-            Self::Delta { collector, .. } => &mut collector.summaries,
-        };
-        for (dst, src) in target_sums.iter_mut().zip(frag_sums) {
-            if let Some(hll) = &src.hll {
-                match &mut dst.hll {
-                    Some(d) => d.merge_slice(&hll.regs),
-                    None => dst.hll = Some(hll.clone()),
-                }
-            }
-        }
-    }
-}
-
-fn next_generation(root: Root) -> Result<u64, IoError> {
-    check_ro_compat_writable(root)?;
-    root.generation
-        .checked_add(1)
-        .ok_or_else(|| IoError::overflow("Goose generation overflow").into())
-}
-
-impl GooseDb {
-    /// Check write access and the committed catalog without truncating a partial tail.
-    pub(crate) fn validate_write_target(
-        location: &str,
-        credentials: StorageCredentials,
-    ) -> Result<(), IoError> {
-        credentials.location_policy().check_write_path(location)?;
-        if !crate::is_remote_uri(location) {
-            credentials.location_policy().check_read_path(location)?;
-            return inspect_writable_file(&crate::local_path_from_location(location)?).map(|_| ());
-        }
-        match Self::inspect_location(location, credentials) {
-            Ok(db) => next_generation(db.root).map(|_| ()),
-            Err(error) if error.code == goose_ir::ErrorCode::TableNotFound => Ok(()),
-            Err(error) => Err(error),
-        }
-    }
-}
-
-fn inspect_writable_file(path: &Path) -> Result<Option<(File, CatalogRead, u64)>, IoError> {
-    let file = match OpenOptions::new().read(true).write(true).open(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(io_error(e).into()),
-    };
-    let len = file.metadata().map_err(io_error)?.len();
-    let reader = PreadFile::from_file(Arc::new(file.try_clone().map_err(io_error)?))?;
-    let read = read_local_root(&reader, len)?;
-    let generation = next_generation(read.root)?;
-    Ok(Some((file, read, generation)))
-}
-
-fn open_existing_for_write(path: &Path) -> Result<Option<(File, CatalogRead, u64)>, IoError> {
-    let Some((file, read, generation)) = inspect_writable_file(path)? else {
-        return Ok(None);
-    };
-    let metadata = file.metadata().map_err(io_error)?;
-    if metadata.len() != read.root.committed_len {
-        let device = crate::local_io::Device::for_file(&metadata);
-        let _truncate = device.acquire(0).map_err(|e| (*e).clone())?;
-        file.set_len(read.root.committed_len).map_err(io_error)?;
-        file.sync_data().map_err(io_error)?;
-    }
-    Ok(Some((file, read, generation)))
-}
-
-pub(super) fn create_empty_local_locked(path: &Path) -> Result<(), IoError> {
-    let (file, staging) = TemporaryDb::create(path)?;
-    let mut file = crate::local_io::AdmittedFile::new(file).map_err(io_error)?;
-    file.seek(SeekFrom::Start(DATA_START)).map_err(io_error)?;
-    let payload = encode_snapshot(&OwnedCatalog::default())?;
-    publish_local(&mut file, 1, &payload)?;
-    drop(file);
-    staging.publish(path)?;
-    crate::caching::invalidate_process_cache_version(&path.to_string_lossy());
-    Ok(())
-}
-
-pub(super) fn drop_table_local_locked(path: &Path, name: &str) -> Result<(), IoError> {
-    let Some((file, read, generation)) = open_existing_for_write(path)? else {
-        exn::bail!(IoError::table_not_found(format!(
-            "Goose table '{name}' does not exist"
-        )));
-    };
-    if !read.catalog.tables.contains_key(name) {
-        exn::bail!(IoError::table_not_found(format!(
-            "Goose table '{name}' does not exist"
-        )));
-    }
-    let mut file = crate::local_io::AdmittedFile::new(file).map_err(io_error)?;
-    file.seek(SeekFrom::Start(read.root.committed_len))
-        .map_err(io_error)?;
-    let payload = match encode_delta((read.root, read.chain), DeltaMutation::DropTable(name))? {
-        Some(delta) => delta,
-        None => {
-            let mut owned = read.catalog.materialize_owned()?;
-            owned.tables.remove(name);
-            encode_snapshot(&owned)?
-        }
-    };
-    publish_local(&mut file, generation, &payload)?;
-    crate::caching::invalidate_process_cache_version(&path.to_string_lossy());
-    Ok(())
-}
-
-fn encode_put_table(read: &CatalogRead, table: OwnedTableEntry) -> Result<Vec<u8>, IoError> {
-    if !read.catalog.tables.is_empty()
-        && let Some(delta) = encode_delta((read.root, read.chain), DeltaMutation::PutTable(&table))?
-    {
-        return Ok(delta);
-    }
-    let mut owned = read.catalog.materialize_owned()?;
-    owned.tables.insert(table.name.clone(), table);
-    encode_snapshot(&owned)
-}
-
-pub(crate) struct GooseDestination<'a> {
-    pub name: &'a str,
-    pub aliases: Option<&'a [String]>,
-}
-
-impl<'a> From<&'a str> for GooseDestination<'a> {
-    fn from(name: &'a str) -> Self {
-        Self {
-            name,
-            aliases: None,
-        }
-    }
-}
-
-impl GooseDestination<'_> {
-    // Resolve against the same catalog generation we publish over, under
-    // the local writer lock or the remote conditional write.
-    fn resolve<'a>(&'a self, read: &'a CatalogRead) -> Result<&'a str, IoError> {
-        let Some(aliases) = self.aliases else {
-            return Ok(self.name);
-        };
-        let mut names = read.catalog.tables.keys();
-        let Some(physical) = names.next() else {
-            return Ok(self.name);
-        };
-        if names.next().is_none() && (physical == self.name || aliases.contains(physical)) {
-            return Ok(physical);
-        }
-        exn::bail!(IoError::invalid_sql(
-            "Select a Goose table explicitly with the COPY TABLE option"
-        ))
-    }
-}
-
-pub(super) fn write_table_local_locked<'a>(
-    path: &Path,
-    destination: impl Into<GooseDestination<'a>>,
+fn resolve_sort_keys(
     schema: &Schema,
-    mode: SinkWriteMode,
-    options: Option<&GooseWriteOptions>,
-    write_fn: impl FnOnce(
-        &mut crate::local_io::AdmittedFile,
-        &mut WriteTarget<'_>,
-    ) -> Result<(), IoError>,
-) -> Result<(), IoError> {
-    let destination = destination.into();
-    let name = destination.name;
-    if name.is_empty() {
-        exn::bail!(IoError::invalid_sql("Goose table name cannot be empty"));
-    }
-    if let Some((file, read, generation)) = open_existing_for_write(path)? {
-        let mut file = crate::local_io::AdmittedFile::new(file).map_err(io_error)?;
-        file.seek(SeekFrom::Start(read.root.committed_len))
-            .map_err(io_error)?;
-        let name = destination.resolve(&read)?;
-        let existing = read.catalog.tables.get(name);
-        // Fast zero-materialization delta append when appending to an existing table!
-        if mode == SinkWriteMode::Append
-            && let Some(loc) = existing
-        {
-            if !loc.ir_schema.same_layout(schema) {
-                exn::bail!(IoError::type_mismatch(format!(
-                    "Schema of append does not match Goose table '{name}'"
-                )));
-            }
-            let mut collector = StripeDeltaCollector::new(loc.next_stripe_id, schema.len());
-            let mut target = WriteTarget::Delta {
-                options: loc.options.clone().into(),
-                collector: &mut collector,
-            };
-            write_fn(&mut file, &mut target)?;
-            let payload = match encode_delta(
-                (read.root, read.chain),
-                DeltaMutation::AppendStripes {
-                    table_name: name,
-                    stripes: &collector.stripes,
-                    delta_summaries: &collector.summaries,
-                    added_rows: collector.added_rows,
-                    added_storage_bytes: collector.added_storage_bytes,
-                },
-            )? {
-                Some(delta) => delta,
-                None => {
-                    let mut owned = read.catalog.materialize_owned()?;
-                    let tbl = owned.tables.get_mut(name).unwrap();
-                    tbl.next_stripe_id = collector.next_stripe_id;
-                    tbl.total_rows = tbl.total_rows.saturating_add(collector.added_rows);
-                    tbl.total_storage_bytes = tbl
-                        .total_storage_bytes
-                        .saturating_add(collector.added_storage_bytes);
-                    tbl.stripes.extend(collector.stripes);
-                    for (dst, src) in tbl.column_summaries.iter_mut().zip(&collector.summaries) {
-                        dst.merge_from(src);
-                    }
-                    encode_snapshot(&owned)?
-                }
-            };
-            publish_local(&mut file, generation, &payload)?;
-            crate::caching::invalidate_process_cache_version(&path.to_string_lossy());
-            return Ok(());
-        }
-        // New table or Overwrite: check ErrorIfExists, write new table entry, emit PutTable delta.
-        if mode == SinkWriteMode::ErrorIfExists && existing.is_some() {
-            exn::bail!(IoError::cas_conflict(format!(
-                "Goose table '{name}' already exists"
-            )));
-        }
-        let table_opts = match (mode, existing, options) {
-            (SinkWriteMode::Overwrite, Some(loc), None) => loc.options.clone(),
-            (_, _, Some(o)) => o.clone().into(),
-            _ => catalog::WriteOptions::default(),
-        };
-        let mut new_table = OwnedTableEntry::new(name, schema, table_opts);
-        let mut target = WriteTarget::Owned(&mut new_table);
-        write_fn(&mut file, &mut target)?;
-        let payload = encode_put_table(&read, new_table)?;
-        publish_local(&mut file, generation, &payload)?;
-        crate::caching::invalidate_process_cache_version(&path.to_string_lossy());
-        return Ok(());
-    }
-    let (file, staging) = TemporaryDb::create(path)?;
-    let mut file = crate::local_io::AdmittedFile::new(file).map_err(io_error)?;
-    file.seek(SeekFrom::Start(DATA_START)).map_err(io_error)?;
-    let mut catalog = OwnedCatalog::default();
-    {
-        let format_opts = options.cloned().map(catalog::WriteOptions::from);
-        let table = catalog.table_mut(name, schema, mode.into(), format_opts.as_ref())?;
-        let mut target = WriteTarget::Owned(table);
-        write_fn(&mut file, &mut target)?;
-    }
-    let payload = encode_snapshot(&catalog)?;
-    publish_local(&mut file, 1, &payload)?;
-    drop(file);
-    staging.publish(path)?;
-    crate::caching::invalidate_process_cache_version(&path.to_string_lossy());
-    Ok(())
+    sort_keys: &[GooseSortKey],
+) -> Result<Vec<catalog::SortKey>, IoError> {
+    sort_keys
+        .iter()
+        .map(|k| {
+            let idx = schema
+                .fields
+                .iter()
+                .position(|f| f.name == k.column)
+                .ok_or_else(|| {
+                    IoError::invalid_sql(format!("Unknown Goose sort key column '{}'", k.column))
+                })?;
+            Ok(catalog::SortKey {
+                field_id: (idx + 1) as u32,
+                descending: k.descending,
+                nulls_first: k.nulls_first,
+            })
+        })
+        .collect()
 }
 
-pub(super) fn publish_local(
-    file: &mut crate::local_io::AdmittedFile,
-    generation: u64,
-    payload: &[u8],
-) -> Result<Root, IoError> {
-    let root = write_footer(file, generation, payload)?;
-    file.with_device(0, |raw| {
-        raw.sync_data().map_err(io_error)?;
-        write_slot(raw, root).map_err(|e| (*e).clone())?;
-        raw.sync_data().map_err(io_error)
-    })?;
-    Ok(root)
+/// Encodes an empty 0-row v3 `.goose` file into an in-memory buffer.
+pub(crate) fn empty_goose_file_bytes(
+    schema: &Schema,
+    options: &GooseWriteOptions,
+) -> Result<Vec<u8>, IoError> {
+    let writer = FormatFileWriter::new(
+        Cursor::new(Vec::new()),
+        schema,
+        options.clone().into(),
+        Vec::new(),
+        BTreeMap::new(),
+    )?;
+    let (cursor, _) = writer.finish()?;
+    Ok(cursor.into_inner())
 }
 
-struct TemporaryDb(PathBuf);
+struct TemporaryFile(PathBuf);
 
-impl TemporaryDb {
+impl TemporaryFile {
     fn create(path: &Path) -> Result<(File, Self), IoError> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(io_error)?;
+        }
         let staging = path.with_file_name(format!(".goose-tmp-{}.goose", new_run_id()));
         let file = OpenOptions::new()
             .read(true)
@@ -620,387 +294,221 @@ impl TemporaryDb {
         Ok((file, Self(staging)))
     }
 
-    fn publish(self, path: &Path) -> Result<(), IoError> {
+    fn publish(self, path: &Path, mode: SinkWriteMode) -> Result<(), IoError> {
         let device = crate::local_io::Device::for_parent(path).map_err(io_error)?;
         let _publish = device.acquire(0).map_err(|e| (*e).clone())?;
-        std::fs::rename(&self.0, path).map_err(io_error)?;
+        if let Ok(meta) = std::fs::symlink_metadata(path)
+            && meta.file_type().is_symlink()
+        {
+            exn::bail!(IoError::access_denied(format!(
+                "Refusing to replace symlink '{}' with a Goose file",
+                path.display()
+            )));
+        }
+        match mode {
+            SinkWriteMode::Overwrite => {
+                std::fs::rename(&self.0, path).map_err(io_error)?;
+            }
+            SinkWriteMode::ErrorIfExists => {
+                if path.try_exists().map_err(io_error)? {
+                    exn::bail!(IoError::cas_conflict(format!(
+                        "Goose file '{}' already exists",
+                        path.display()
+                    )));
+                }
+                std::fs::hard_link(&self.0, path).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::AlreadyExists {
+                        IoError::cas_conflict(format!(
+                            "Goose file '{}' already exists",
+                            path.display()
+                        ))
+                    } else {
+                        io_error(e)
+                    }
+                })?;
+                let _ = std::fs::remove_file(&self.0);
+            }
+            SinkWriteMode::Append => {
+                exn::bail!(IoError::invalid_sql(
+                    "Cannot APPEND to a single .goose file; use OVERWRITE or a directory target"
+                ));
+            }
+        }
         crate::local_io::sync_parent_dir(path).map_err(io_error)?;
         Ok(())
     }
 }
 
-impl Drop for TemporaryDb {
+impl Drop for TemporaryFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
 }
 
-/// Physical storage and live catalog statistics for a committed snapshot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct GooseStorageStats {
-    pub generation: u64,
-    pub file_bytes: u64,
-    pub committed_bytes: u64,
-    pub live_data_bytes: u64,
-    pub catalog_bytes: u64,
-    pub reclaimable_bytes: u64,
-    pub catalog_delta_depth: usize,
-    pub tables: usize,
-    pub stripes: usize,
-}
-
-/// Thresholds for opting in to a local compaction rewrite.
-#[derive(Debug, Clone, Copy)]
-pub struct GooseAutoCompactPolicy {
-    pub min_file_bytes: u64,
-    pub min_reclaimable_bytes: u64,
-    pub min_reclaimable_fraction: f64,
-}
-
-impl Default for GooseAutoCompactPolicy {
-    fn default() -> Self {
-        Self {
-            min_file_bytes: 64 << 20,
-            min_reclaimable_bytes: 16 << 20,
-            min_reclaimable_fraction: 0.25,
-        }
-    }
-}
-
-/// Result of rewriting the live tables into a new local Goose database.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct GooseCompactionReport {
-    pub tables: usize,
-    pub stripes_before: usize,
-    pub stripes_after: usize,
-    pub bytes_before: u64,
-    pub bytes_after: u64,
-    pub bytes_reclaimed: u64,
-    pub dry_run: bool,
-}
-
-/// Rewrites a local database into a sibling file and publishes it with a single rename.
-pub fn compact_goose_db(
-    path: impl AsRef<Path>,
-    dry_run: bool,
-) -> Result<GooseCompactionReport, IoError> {
-    compact_goose_db_for_target(path.as_ref(), dry_run, None)
-}
-
-/// A named request must still resolve to this table when the writer lock is acquired.
-#[derive(Clone, Debug)]
-pub struct GooseCompactionTarget {
-    pub table: String,
-    pub dedicated_file: bool,
-}
-
-impl GooseCompactionTarget {
-    pub fn validate(&self, db: &GooseDb) -> Result<(), IoError> {
-        db.open_table(&self.table, Some(&self.table))?;
-        if self.dedicated_file && db.catalog.tables.len() != 1 {
-            exn::bail!(IoError::invalid_sql(
-                "Mount a shared Goose file as a database to optimize it"
-            ));
-        }
-        Ok(())
-    }
-}
-
-pub fn compact_goose_db_for_target(
-    path: &Path,
-    dry_run: bool,
-    target: Option<&GooseCompactionTarget>,
-) -> Result<GooseCompactionReport, IoError> {
-    let _lock = lock_sink_target(path)?;
-    let db = GooseDb::inspect_location(&path.to_string_lossy(), StorageCredentials::default())?;
-    if let Some(target) = target {
-        target.validate(&db)?;
-    }
-    compact_goose_db_locked(path, &db, dry_run)
-}
-
-/// Compacts a local file when its obsolete bytes meet all configured thresholds.
-pub fn compact_goose_db_if_needed(
-    path: impl AsRef<Path>,
-    policy: &GooseAutoCompactPolicy,
-) -> Result<Option<GooseCompactionReport>, IoError> {
-    if !(0.0..=1.0).contains(&policy.min_reclaimable_fraction) {
-        exn::bail!(IoError::invalid_sql(
-            "Goose compaction fraction must be between zero and one"
-        ));
-    }
-    let path = path.as_ref();
-    let _lock = lock_sink_target(path)?;
-    let db = GooseDb::inspect_location(&path.to_string_lossy(), StorageCredentials::default())?;
-    let stats = db.storage_stats();
-    if stats.file_bytes < policy.min_file_bytes
-        || stats.reclaimable_bytes == 0
-        || stats.reclaimable_bytes < policy.min_reclaimable_bytes
-        || (stats.reclaimable_bytes as f64)
-            < (stats.file_bytes as f64) * policy.min_reclaimable_fraction
-    {
-        return Ok(None);
-    }
-    compact_goose_db_locked(path, &db, false).map(Some)
-}
-
-fn compact_goose_db_locked(
-    path: &Path,
-    db: &GooseDb,
-    dry_run: bool,
-) -> Result<GooseCompactionReport, IoError> {
-    let generation = next_generation(db.root)?;
-    let bytes_before = db.file_len;
-    let (file, staging) = TemporaryDb::create(path)?;
-    file.set_permissions(std::fs::metadata(path).map_err(io_error)?.permissions())
-        .map_err(io_error)?;
-    let mut file = crate::local_io::AdmittedFile::new(file).map_err(io_error)?;
-    file.seek(SeekFrom::Start(DATA_START)).map_err(io_error)?;
-    let mut catalog = OwnedCatalog {
-        metadata: db.catalog.file_metadata.clone(),
-        tables: BTreeMap::new(),
-    };
-    let mut stripes_before = 0;
-    let mut stripes_after = 0;
-    for (name, schema) in db.tables()? {
-        let src = db.open_table(&name, Some(&name))?;
-        let format_opts = catalog::WriteOptions::from(src.write_options().clone());
-        let table = catalog.table_mut(
-            &name,
-            &schema,
-            SinkWriteMode::ErrorIfExists.into(),
-            Some(&format_opts),
-        )?;
-        if let Some(loc) = db.catalog.tables.get(&name) {
-            table.metadata = loc.metadata.clone();
-            table.schema = loc.schema.clone();
-            table.sort_keys = loc.sort_keys.clone();
-        }
-        let (morsels, _) = src.plan_morsels(None, &[], READ_BATCH_ROWS)?;
-        stripes_before += morsels.len();
-        let mut writer = StripeWriter::new(&schema, table.options.prepare(&schema)?);
-        for morsel in &morsels {
-            let batch = src.read_stripe(morsel, usize::MAX)?;
-            writer.push_to_table(&mut file, table, &batch)?;
-        }
-        writer.flush_to_table(&mut file, table)?;
-        stripes_after += table.stripes.len();
-    }
-    let payload = encode_snapshot(&catalog)?;
-    let root = publish_local(&mut file, generation, &payload)?;
-    file.with_device(0, |raw| raw.sync_all().map_err(io_error))?;
-    drop(file);
-    let bytes_after = root.committed_len;
-    if !dry_run {
-        staging.publish(path)?;
-        crate::caching::invalidate_process_cache_version(&path.to_string_lossy());
-    }
-    Ok(GooseCompactionReport {
-        tables: catalog.tables.len(),
-        stripes_before,
-        stripes_after,
-        bytes_before,
-        bytes_after,
-        bytes_reclaimed: bytes_before.saturating_sub(bytes_after),
-        dry_run,
-    })
-}
-
-/// Streaming local `.goose` v1 container writer for creating one or more tables in a single pass.
+/// Streaming writer for an immutable local single-table `.goose` v3 file.
 ///
-/// Rows stream into a temporary file in the destination directory. [`GooseFileWriter::finish`]
-/// syncs it and renames it over the destination; dropping the writer or a failed write removes
-/// the temporary file and leaves any existing file at the destination untouched.
+/// Rows stream into a temporary sibling file and are published atomically on
+/// [`GooseFileWriter::finish`]. Dropping the writer before `finish` cleans up the temporary file
+/// without touching any existing destination file.
 pub struct GooseFileWriter {
-    file: File,
-    catalog: OwnedCatalog,
-    total_rows: u64,
+    inner: FormatFileWriter<crate::local_io::AdmittedFile>,
     path: PathBuf,
-    staging: TemporaryDb,
-}
-
-/// Streaming writer for a single table inside a [`GooseFileWriter`].
-pub struct GooseTableWriter<'a> {
-    parent: &'a mut GooseFileWriter,
-    table: OwnedTableEntry,
-    stripes: StripeWriter,
-    rows: u64,
+    mode: SinkWriteMode,
+    staging: TemporaryFile,
 }
 
 impl GooseFileWriter {
-    /// Starts a new local `.goose` v1 container that replaces any existing file at `path`
-    /// only once [`GooseFileWriter::finish`] succeeds.
-    pub fn create(path: impl AsRef<Path>) -> Result<Self, IoError> {
-        let path = path.as_ref();
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent).map_err(io_error)?;
-        }
-        let (mut file, staging) = TemporaryDb::create(path)?;
-        file.seek(SeekFrom::Start(DATA_START)).map_err(io_error)?;
-        Ok(Self {
-            file,
-            catalog: OwnedCatalog::default(),
-            total_rows: 0,
-            path: path.to_owned(),
-            staging,
-        })
+    /// Creates a new local `.goose` writer that atomically replaces `path` on [`Self::finish`].
+    pub fn create(
+        path: impl AsRef<Path>,
+        schema: &Schema,
+        options: GooseWriteOptions,
+    ) -> Result<Self, IoError> {
+        Self::create_with_options(path, schema, options, &[], SinkWriteMode::Overwrite)
     }
 
-    /// Starts streaming a new table into this `.goose` container.
-    pub fn begin_table(
-        &mut self,
-        name: &str,
+    /// Creates a new local `.goose` writer with explicit sort keys and publication mode.
+    pub fn create_with_options(
+        path: impl AsRef<Path>,
         schema: &Schema,
         options: GooseWriteOptions,
         sort_keys: &[GooseSortKey],
-    ) -> Result<GooseTableWriter<'_>, IoError> {
-        if self.catalog.tables.contains_key(name) {
-            exn::bail!(IoError::invalid_sql(format!(
-                "Goose table '{name}' already exists in writer"
+        mode: SinkWriteMode,
+    ) -> Result<Self, IoError> {
+        if mode == SinkWriteMode::Append {
+            exn::bail!(IoError::invalid_sql(
+                "Cannot APPEND to a single .goose file; use OVERWRITE or a directory target"
+            ));
+        }
+        let path = path.as_ref().to_path_buf();
+        if mode == SinkWriteMode::ErrorIfExists && path.try_exists().map_err(io_error)? {
+            exn::bail!(IoError::cas_conflict(format!(
+                "Goose file '{}' already exists",
+                path.display()
             )));
         }
-        let stripe_options = options.prepare(schema)?;
-        let mut table = OwnedTableEntry::new(name, schema, options.into());
-        let mut resolved = Vec::with_capacity(sort_keys.len());
-        for sk in sort_keys {
-            let field = table
-                .schema
-                .fields
-                .iter()
-                .find(|f| f.name == sk.column)
-                .ok_or_else(|| {
-                    IoError::invalid_sql(format!(
-                        "Goose sort key column '{}' not found in table '{name}'",
-                        sk.column
-                    ))
-                })?;
-            resolved.push(catalog::SortKey {
-                field_id: field.id,
-                descending: sk.descending,
-                nulls_first: sk.nulls_first,
-            });
-        }
-        table.sort_keys = resolved;
-        Ok(GooseTableWriter {
-            parent: self,
-            table,
-            stripes: StripeWriter::new(schema, stripe_options),
-            rows: 0,
-        })
-    }
-
-    /// Commits the catalog snapshot, syncs data and dual-slot root, and returns summary stats.
-    pub fn finish(mut self) -> Result<GooseWriteSummary, IoError> {
-        let payload = encode_snapshot(&self.catalog)?;
-        let root = write_footer(&mut self.file, 1, &payload)?;
-        self.file.sync_data().map_err(io_error)?;
-        write_slot(&mut self.file, root)?;
-        self.file.sync_all().map_err(io_error)?;
-        let Self {
-            file,
+        let resolved_sort_keys = resolve_sort_keys(schema, sort_keys)?;
+        let (file, staging) = TemporaryFile::create(&path)?;
+        let admitted = crate::local_io::AdmittedFile::new(file).map_err(io_error)?;
+        let inner = FormatFileWriter::new(
+            admitted,
+            schema,
+            options.into(),
+            resolved_sort_keys,
+            BTreeMap::new(),
+        )?;
+        Ok(Self {
+            inner,
             path,
+            mode,
             staging,
-            ..
-        } = self;
-        drop(file);
-        // Appends and compaction edit the current file in place under this lock; replacing the
-        // file without it would orphan a concurrent commit in the unlinked inode.
-        let _lock = lock_sink_target(&path)?;
-        staging.publish(&path)?;
-        crate::caching::invalidate_process_cache_version(&path.to_string_lossy());
+        })
+    }
+
+    pub fn write_batch(&mut self, batch: &RowVector) -> Result<(), IoError> {
+        self.inner.write_batch(batch)
+    }
+
+    pub fn flush_stripe(&mut self) -> Result<(), IoError> {
+        self.inner.flush_stripe()
+    }
+
+    pub fn finish(self) -> Result<GooseWriteSummary, IoError> {
+        let (mut admitted, receipt) = self.inner.finish()?;
+        admitted.with_device(0, |raw| raw.sync_all().map_err(io_error))?;
+        drop(admitted);
+        self.staging.publish(&self.path, self.mode)?;
+        crate::caching::invalidate_process_cache_version(&self.path.to_string_lossy());
         Ok(GooseWriteSummary {
-            rows: self.total_rows,
-            file_bytes: root.committed_len,
-            catalog_uncompressed_bytes: root.uncompressed_len,
-            catalog_compressed_bytes: root.compressed_len,
+            rows: receipt.rows,
+            file_bytes: receipt.file_bytes,
+            footer_uncompressed_bytes: receipt.footer_uncompressed_bytes,
+            footer_compressed_bytes: receipt.footer_compressed_bytes,
         })
     }
 }
 
-impl GooseTableWriter<'_> {
-    /// Streams one `RowVector` batch into the table.
-    pub fn write_batch(&mut self, batch: &RowVector) -> Result<(), IoError> {
-        self.stripes
-            .push_to_table(&mut self.parent.file, &mut self.table, batch)?;
-        self.rows = self.rows.saturating_add(batch.active_rows() as u64);
-        Ok(())
+/// Writes `batches` into a single immutable local `.goose` v3 file.
+pub fn write_goose_file(
+    path: impl AsRef<Path>,
+    schema: &Schema,
+    batches: &[RowVector],
+    options: GooseWriteOptions,
+    sort_keys: &[GooseSortKey],
+    mode: SinkWriteMode,
+) -> Result<GooseWriteSummary, IoError> {
+    let mut writer = GooseFileWriter::create_with_options(path, schema, options, sort_keys, mode)?;
+    for batch in batches {
+        writer.write_batch(batch)?;
     }
-
-    /// Flushes remaining buffered rows for this table and registers it in the container catalog.
-    pub fn finish(mut self) -> Result<u64, IoError> {
-        self.stripes
-            .flush_to_table(&mut self.parent.file, &mut self.table)?;
-        self.parent.total_rows = self.parent.total_rows.saturating_add(self.rows);
-        self.parent
-            .catalog
-            .tables
-            .insert(self.table.name.clone(), self.table);
-        Ok(self.rows)
-    }
+    writer.finish()
 }
 
+/// Streaming single-table `.goose` v3 writer over an arbitrary `Seek + Write` sink (used by
+/// dataset sinks, remote object-store sinks, and Iceberg `.goose` DataFile writers).
 pub(crate) struct GooseFragment<W> {
-    out: W,
-    table: OwnedTableEntry,
-    stripes: StripeWriter,
-    rows: u64,
+    inner: FormatFileWriter<W>,
+}
+
+impl<W> GooseFragment<W> {
+    pub(crate) fn pending_bytes(&self) -> usize {
+        self.inner.pending_bytes()
+    }
+
+    pub(crate) fn stripe_count(&self) -> usize {
+        self.inner.stripe_count()
+    }
+
+    pub(crate) fn output(&self) -> &W {
+        self.inner.output()
+    }
 }
 
 impl<W: Seek + Write> GooseFragment<W> {
     pub(crate) fn new(
-        mut out: W,
+        out: W,
         schema: &Schema,
         options: &GooseWriteOptions,
     ) -> Result<Self, IoError> {
-        let stripe_options = options.prepare(schema)?;
-        out.seek(SeekFrom::Start(DATA_START)).map_err(io_error)?;
-        Ok(Self {
+        let inner = FormatFileWriter::new(
             out,
-            table: OwnedTableEntry::new(FRAGMENT_TABLE, schema, options.clone().into()),
-            stripes: StripeWriter::new(schema, stripe_options),
-            rows: 0,
-        })
+            schema,
+            options.clone().into(),
+            Vec::new(),
+            BTreeMap::new(),
+        )?;
+        Ok(Self { inner })
     }
 
-    pub(crate) fn write_batch(&mut self, batch: &RowVector) -> Result<(), IoError> {
-        self.stripes
-            .push_to_table(&mut self.out, &mut self.table, batch)?;
-        self.rows += batch.active_rows() as u64;
-        Ok(())
-    }
-
-    /// Starts a fragment whose columns carry caller-assigned field IDs, such as the Apache
-    /// Iceberg field IDs of a table's data files.
+    /// Starts a `.goose` file whose columns carry caller-assigned field IDs (such as Apache
+    /// Iceberg field IDs) so readers can resolve renamed and reordered columns by ID.
     pub(crate) fn new_with_field_ids(
         out: W,
         schema: &Schema,
         options: &GooseWriteOptions,
         field_ids: &[i32],
     ) -> Result<Self, IoError> {
-        let mut fragment = Self::new(out, schema, options)?;
-        fragment.table.schema = GooseSchema::from_ir_with_field_ids(schema, field_ids)?;
-        fragment
-            .table
-            .metadata
-            .insert(ASSIGNED_FIELD_IDS_KEY.to_owned(), "true".to_owned());
-        Ok(fragment)
+        let inner = FormatFileWriter::new(
+            out,
+            schema,
+            options.clone().into(),
+            Vec::new(),
+            BTreeMap::new(),
+        )?
+        .with_assigned_field_ids(field_ids)?;
+        Ok(Self { inner })
     }
 
-    /// Bytes of the stripes flushed so far plus the estimated size of the rows buffered for the
-    /// next stripe. Writers that roll files by size compare this with their target, so a large
-    /// buffered stripe cannot carry a file far past it.
-    pub(crate) fn estimated_bytes_written(&mut self) -> u64 {
-        let pending = u64::try_from(self.stripes.pending_bytes()).unwrap_or(u64::MAX);
-        self.out
-            .stream_position()
-            .unwrap_or(0)
-            .saturating_add(pending)
+    pub(crate) fn write_batch(&mut self, batch: &RowVector) -> Result<(), IoError> {
+        self.inner.write_batch(batch)
     }
 
-    /// Encodes the buffered rows as a stripe now, before they reach the stripe size target, so
-    /// a writer under memory pressure can release them.
     pub(crate) fn flush_stripe(&mut self) -> Result<(), IoError> {
-        self.stripes.flush_to_table(&mut self.out, &mut self.table)
+        self.inner.flush_stripe()
+    }
+
+    pub(crate) fn estimated_bytes_written(&mut self) -> u64 {
+        self.inner.estimated_bytes_written()
     }
 
     pub(crate) fn finish(self) -> Result<(W, u64, u64), IoError> {
@@ -1008,329 +516,14 @@ impl<W: Seek + Write> GooseFragment<W> {
         Ok((out, rows, len))
     }
 
-    /// Publishes the fragment and returns its file-level column statistics, taken from the
-    /// catalog summary it wrote, so a caller needs no read of the finished file.
-    pub(crate) fn finish_with_columns(mut self) -> Result<(W, u64, u64, ColumnSummaries), IoError> {
-        self.stripes
-            .flush_to_table(&mut self.out, &mut self.table)?;
+    /// Finalizes the `.goose` file and returns `(out, rows, file_bytes, column_summaries)`
+    /// directly from the footer summaries it wrote, requiring no post-write readback.
+    pub(crate) fn finish_with_columns(self) -> Result<(W, u64, u64, ColumnSummaries), IoError> {
+        let (out, receipt) = self.inner.finish()?;
         let columns = super::to_io_column_summaries(summarize_columns(
-            &self.table.schema,
-            &self.table.column_summaries,
+            &receipt.schema,
+            &receipt.column_summaries,
         ));
-        let mut catalog = OwnedCatalog::default();
-        catalog.tables.insert(FRAGMENT_TABLE.into(), self.table);
-        let payload = encode_snapshot(&catalog)?;
-        let root = write_footer(&mut self.out, 1, &payload)?;
-        write_slot(&mut self.out, root)?;
-        self.out.flush().map_err(io_error)?;
-        Ok((self.out, self.rows, root.committed_len, columns))
+        Ok((out, receipt.rows, receipt.file_bytes, columns))
     }
-}
-
-impl<W> GooseFragment<W> {
-    /// Estimated size of the rows buffered for the next stripe.
-    pub(crate) fn pending_bytes(&self) -> usize {
-        self.stripes.pending_bytes()
-    }
-
-    /// Number of stripes flushed so far, each of which adds an entry to the fragment's catalog.
-    pub(crate) fn stripe_count(&self) -> usize {
-        self.table.stripes.len()
-    }
-
-    /// Destination of the encoded stripes.
-    pub(crate) fn output(&self) -> &W {
-        &self.out
-    }
-}
-
-fn append_fragment(
-    out: &mut (impl Seek + Write),
-    target: &mut WriteTarget<'_>,
-    schema: &Schema,
-    reader: &LocationReader,
-    key: &str,
-    len: Option<u64>,
-) -> Result<(), IoError> {
-    let CatalogRead { catalog, .. } = reader.root(key, len)?;
-    let tv = catalog
-        .table(FRAGMENT_TABLE)
-        .filter(|_| catalog.tables.len() == 1)
-        .ok_or_else(|| IoError::data_corruption("Expected one table in Goose fragment"))?;
-    if !tv.loc.ir_schema.same_layout(schema) {
-        exn::bail!(IoError::type_mismatch(
-            "Goose fragment schema does not match target"
-        ));
-    }
-    for s_idx in 0..tv.num_stripes() {
-        let mut stripe = tv.stripe(s_idx)?.to_owned_meta(schema)?;
-        for col in &mut stripe.columns {
-            let paged = &mut col.paged;
-            let data_bytes = reader.read_range(key, paged.data_offset, paged.data_len as usize)?;
-            paged.data_offset = out.stream_position().map_err(io_error)?;
-            out.write_all(&data_bytes).map_err(io_error)?;
-            let mut copy_span = |span: &mut BlockSpan| -> Result<(), IoError> {
-                let bytes = reader.read_range(key, span.offset, span.compressed_len as usize)?;
-                span.verify(&bytes)?;
-                span.offset = out.stream_position().map_err(io_error)?;
-                out.write_all(&bytes).map_err(io_error)?;
-                Ok(())
-            };
-            if let Some(span) = &mut paged.dict {
-                copy_span(span)?;
-            }
-            if let Some(span) = &mut paged.fsst {
-                copy_span(span)?;
-            }
-            if let Some(span) = &mut paged.zstd_dict {
-                copy_span(span)?;
-            }
-            copy_span(&mut paged.page_index)?;
-            if let Some(span) = &mut col.page_dict_mask {
-                copy_span(span)?;
-            }
-        }
-        // Keep the stripe's Bloom filters together after its column chunks.
-        for span in stripe.columns.iter_mut().filter_map(|c| c.bloom.as_mut()) {
-            let bytes = reader.read_range(key, span.offset, span.compressed_len as usize)?;
-            span.verify(&bytes)?;
-            span.offset = out.stream_position().map_err(io_error)?;
-            out.write_all(&bytes).map_err(io_error)?;
-        }
-        target.push_stripe_and_hlls(stripe, &[])?;
-    }
-    // Preserve the fragment's merged 1024-register HLLs across parallel COPY TO fragments!
-    target.merge_fragment_summaries(&tv.loc.column_summaries);
-    Ok(())
-}
-
-pub(crate) fn commit_goose_local(
-    path: &Path,
-    destination: GooseDestination<'_>,
-    schema: &Schema,
-    mode: SinkWriteMode,
-    options: &GooseWriteOptions,
-    fragments: &[crate::sink::StagedDataFile],
-) -> Result<(), IoError> {
-    write_table_local_locked(
-        path,
-        destination,
-        schema,
-        mode,
-        Some(options),
-        |out, target| {
-            for fragment in fragments {
-                let (reader, len) = LocationReader::open_local(&fragment.staged_path)?;
-                append_fragment(out, target, schema, &reader, "", len)?;
-            }
-            Ok(())
-        },
-    )
-}
-
-fn edit_remote_bytes(
-    existing: Option<Bytes>,
-    action: impl FnOnce(&mut Cursor<Vec<u8>>, Option<CatalogRead>) -> Result<(Vec<u8>, u64), IoError>,
-) -> Result<Vec<u8>, IoError> {
-    let (mut out, existing_read) = if let Some(data) = existing {
-        let len = data.len() as u64;
-        let read = read_committed_catalog(len, root_from_tail(&data, len), |offset, size| {
-            let start = usize::try_from(offset)
-                .map_err(|_| IoError::data_corruption("Goose catalog offset is too large"))?;
-            let end = start
-                .checked_add(size)
-                .filter(|&end| end <= data.len())
-                .ok_or_else(|| IoError::data_corruption("Goose catalog range is outside object"))?;
-            Ok(data.slice(start..end))
-        })?;
-        let mut out = Cursor::new(data[..read.root.committed_len as usize].to_vec());
-        out.set_position(read.root.committed_len);
-        (out, Some(read))
-    } else {
-        let mut out = Cursor::new(Vec::new());
-        out.set_position(DATA_START);
-        (out, None)
-    };
-    let (payload, generation) = action(&mut out, existing_read)?;
-    let root = write_footer(&mut out, generation, &payload)?;
-    write_slot(&mut out, root)?;
-    Ok(out.into_inner())
-}
-
-pub(super) fn publish_remote_drop(
-    store: &OpenDalObjectStore,
-    key: &str,
-    name: &str,
-) -> Result<(), IoError> {
-    let st = store.clone();
-    let k = key.to_owned();
-    let etag = run_io(async move { st.write_etag(&k).await })?;
-    let old = etag
-        .as_ref()
-        .map(|tag| {
-            let st = store.clone();
-            let k = key.to_owned();
-            let tag = tag.clone();
-            run_io(async move { st.read_if_match(&k, &tag).await })
-        })
-        .transpose()?;
-    let data = edit_remote_bytes(old, |_out, existing| {
-        let Some(read) = existing else {
-            exn::bail!(IoError::table_not_found(format!(
-                "Goose table '{name}' does not exist"
-            )));
-        };
-        if !read.catalog.tables.contains_key(name) {
-            exn::bail!(IoError::table_not_found(format!(
-                "Goose table '{name}' does not exist"
-            )));
-        }
-        let generation = next_generation(read.root)?;
-        let payload = match encode_delta((read.root, read.chain), DeltaMutation::DropTable(name))? {
-            Some(delta) => delta,
-            None => {
-                let mut owned = read.catalog.materialize_owned()?;
-                owned.tables.remove(name);
-                encode_snapshot(&owned)?
-            }
-        };
-        Ok((payload, generation))
-    })?;
-    let st = store.clone();
-    let k = key.to_owned();
-    match etag {
-        Some(tag) => run_io(async move { st.write_if_match(&k, &tag, data).await }),
-        None => run_io(async move { st.write_if_not_exists(&k, data).await }),
-    }
-}
-
-pub(crate) fn commit_goose_remote(
-    key: &str,
-    destination: GooseDestination<'_>,
-    schema: &Schema,
-    mode: SinkWriteMode,
-    options: &GooseWriteOptions,
-    credentials: StorageCredentials,
-    fragments: &[crate::sink::StagedDataFile],
-) -> Result<(), IoError> {
-    let store = Arc::new(OpenDalObjectStore::from_uri(key, credentials)?);
-    let reader = LocationReader::Remote(store.clone());
-    let st = Arc::clone(&store);
-    let k = key.to_owned();
-    let etag = run_io(async move { st.write_etag(&k).await })?;
-    let old = etag
-        .as_ref()
-        .map(|tag| {
-            let st = Arc::clone(&store);
-            let k = key.to_owned();
-            let tag = tag.clone();
-            run_io(async move { st.read_if_match(&k, &tag).await })
-        })
-        .transpose()?;
-    let result = edit_remote_bytes(old, |out, existing| {
-        if let Some(read) = existing {
-            let generation = next_generation(read.root)?;
-            let name = destination.resolve(&read)?;
-            let existing_loc = read.catalog.tables.get(name);
-            if mode == SinkWriteMode::Append
-                && let Some(loc) = existing_loc
-            {
-                if !loc.ir_schema.same_layout(schema) {
-                    exn::bail!(IoError::type_mismatch(format!(
-                        "Schema of append does not match Goose table '{name}'"
-                    )));
-                }
-                let mut collector = StripeDeltaCollector::new(loc.next_stripe_id, schema.len());
-                let mut target = WriteTarget::Delta {
-                    options: loc.options.clone().into(),
-                    collector: &mut collector,
-                };
-                for fragment in fragments {
-                    let uri = fragment.remote_uri.as_deref().ok_or_else(|| {
-                        IoError::data_corruption("Missing remote Goose fragment location")
-                    })?;
-                    append_fragment(out, &mut target, schema, &reader, uri, None)?;
-                }
-                let payload = match encode_delta(
-                    (read.root, read.chain),
-                    DeltaMutation::AppendStripes {
-                        table_name: name,
-                        stripes: &collector.stripes,
-                        delta_summaries: &collector.summaries,
-                        added_rows: collector.added_rows,
-                        added_storage_bytes: collector.added_storage_bytes,
-                    },
-                )? {
-                    Some(delta) => delta,
-                    None => {
-                        let mut owned = read.catalog.materialize_owned()?;
-                        let tbl = owned.tables.get_mut(name).unwrap();
-                        tbl.next_stripe_id = collector.next_stripe_id;
-                        tbl.total_rows = tbl.total_rows.saturating_add(collector.added_rows);
-                        tbl.total_storage_bytes = tbl
-                            .total_storage_bytes
-                            .saturating_add(collector.added_storage_bytes);
-                        tbl.stripes.extend(collector.stripes);
-                        for (dst, src) in tbl.column_summaries.iter_mut().zip(&collector.summaries)
-                        {
-                            dst.merge_from(src);
-                        }
-                        encode_snapshot(&owned)?
-                    }
-                };
-                return Ok((payload, generation));
-            }
-            if mode == SinkWriteMode::ErrorIfExists && existing_loc.is_some() {
-                exn::bail!(IoError::cas_conflict(format!(
-                    "Goose table '{name}' already exists"
-                )));
-            }
-            let table_opts = match (mode, existing_loc) {
-                (SinkWriteMode::Overwrite, Some(_)) => options.clone(),
-                _ => options.clone(),
-            };
-            let mut new_table = OwnedTableEntry::new(name, schema, table_opts.into());
-            let mut target = WriteTarget::Owned(&mut new_table);
-            for fragment in fragments {
-                let uri = fragment.remote_uri.as_deref().ok_or_else(|| {
-                    IoError::data_corruption("Missing remote Goose fragment location")
-                })?;
-                append_fragment(out, &mut target, schema, &reader, uri, None)?;
-            }
-            let payload = encode_put_table(&read, new_table)?;
-            Ok((payload, generation))
-        } else {
-            let mut catalog = OwnedCatalog::default();
-            {
-                let format_opts = catalog::WriteOptions::from(options.clone());
-                let table =
-                    catalog.table_mut(destination.name, schema, mode.into(), Some(&format_opts))?;
-                let mut target = WriteTarget::Owned(table);
-                for fragment in fragments {
-                    let uri = fragment.remote_uri.as_deref().ok_or_else(|| {
-                        IoError::data_corruption("Missing remote Goose fragment location")
-                    })?;
-                    append_fragment(out, &mut target, schema, &reader, uri, None)?;
-                }
-            }
-            Ok((encode_snapshot(&catalog)?, 1))
-        }
-    })
-    .and_then(|data| {
-        let st = Arc::clone(&store);
-        let k = key.to_owned();
-        match etag {
-            Some(tag) => run_io(async move { st.write_if_match(&k, &tag, data).await }),
-            None => run_io(async move { st.write_if_not_exists(&k, data).await }),
-        }
-    });
-    for uri in fragments
-        .iter()
-        .filter_map(|part| part.remote_uri.as_deref())
-    {
-        let st = Arc::clone(&store);
-        let uri = uri.to_owned();
-        let _ = crate::object_store::run_cleanup_io(async move { st.delete_object(&uri).await });
-    }
-    result
 }

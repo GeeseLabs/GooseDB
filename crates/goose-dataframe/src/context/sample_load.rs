@@ -352,7 +352,7 @@ impl SessionContext {
             (target.path, target.format)
         } else if let Some(location) = spec.location.as_deref().map(str::trim) {
             if let Some(inferred) = self.sample_file_format(location, spec.format.as_ref()) {
-                if inferred != SinkFormat::Goose && !single {
+                if !single {
                     exn::bail!(DataFrameError::invalid_sql(
                         "Sample location is a single file but multiple tables were selected"
                     ));
@@ -369,11 +369,6 @@ impl SessionContext {
                 (location, default)
             } else {
                 let format = spec.format.clone().unwrap_or(SinkFormat::Iceberg);
-                let location = if format == SinkFormat::Goose {
-                    format!("{location}.goose")
-                } else {
-                    location
-                };
                 (location, format)
             }
         } else {
@@ -460,8 +455,7 @@ impl SessionContext {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
                 Err(error) => return Err(io_error(error)),
             };
-            let file_target = sink.format == SinkFormat::Goose
-                || sink.is_single_file_target()
+            let file_target = sink.is_single_file_target()
                 || sink
                     .format
                     .custom_driver()
@@ -489,9 +483,7 @@ impl SessionContext {
                     .map_err(io_error)?;
                 return Ok(first.is_some() || sink.format.custom_driver().is_some());
             }
-            if sink.format != SinkFormat::Goose {
-                return Ok(!overwrite);
-            }
+            return Ok(!overwrite);
         }
         if overwrite {
             return Ok(false);
@@ -508,20 +500,15 @@ impl SessionContext {
             .map(|metadata| metadata.is_some())
             .map_err(DataFrameError::from_io);
         }
-        let result = match sink.format {
-            SinkFormat::Goose => goose_io::GooseDb::inspect_location(path, credentials)
-                .and_then(|db| db.open_table(name, sink.options.goose_table.as_deref()))
-                .map(|_| ()),
-            _ => goose_io::open_with_format(
-                name,
-                path,
-                sink.format.as_str(),
-                &Default::default(),
-                credentials,
-                self.format_registry(),
-            )
-            .map(|_| ()),
-        };
+        let result = goose_io::open_with_format(
+            name,
+            path,
+            sink.format.as_str(),
+            &Default::default(),
+            credentials,
+            self.format_registry(),
+        )
+        .map(|_| ());
         match result {
             Ok(()) => Ok(true),
             Err(error) if error.code == ErrorCode::TableNotFound => Ok(false),
@@ -617,14 +604,9 @@ fn sample_target_name(
 fn sample_child(
     path: &str,
     leaf: &str,
-    format: &SinkFormat,
+    _format: &SinkFormat,
 ) -> exn::Result<String, DataFrameError> {
-    let child = if *format == SinkFormat::Goose {
-        format!("{leaf}.goose")
-    } else {
-        leaf.to_owned()
-    };
-    safe_child(path, &child).map_err(DataFrameError::from_io)
+    safe_child(path, leaf).map_err(DataFrameError::from_io)
 }
 
 fn require_compatible_format(

@@ -45,7 +45,7 @@ async fn inspect_with_store_reads_s3_and_tracks_metrics() {
         ],
     )
     .unwrap();
-    GooseDb::append_batches(&local_path, "events", &schema, &[batch]).unwrap();
+    write_single(&local_path, &schema, &[batch]);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -71,9 +71,9 @@ async fn inspect_with_store_reads_s3_and_tracks_metrics() {
         .unwrap();
         let store: Arc<dyn ObjectStore> =
             Arc::new(OpenDalObjectStore::from_uri(&uri_clone, creds).unwrap());
-        let db = GooseDb::inspect_with_store(&uri_clone, Arc::clone(&store)).unwrap();
+        let db = GooseFile::open_with_store(&uri_clone, Arc::clone(&store)).unwrap();
         assert_eq!(
-            db.storage_stats().file_bytes,
+            db.file_bytes(),
             std::fs::metadata(&local_path).unwrap().len()
         );
         let open_snap = store.metrics().unwrap().snapshot();
@@ -84,7 +84,7 @@ async fn inspect_with_store_reads_s3_and_tracks_metrics() {
         assert!(open_snap.bytes_transferred > 0);
 
         store.metrics().unwrap().reset();
-        let src = db.open_table("events", Some("events")).unwrap();
+        let src = db.open_table("events");
         let (morsels, _) = src.plan_morsels(None, &[], READ_BATCH_ROWS).unwrap();
         let mut rows = 0usize;
         for m in &morsels {
@@ -274,22 +274,7 @@ fn build_multi_stripe_remote_fixture(
         .unwrap();
         batches.push(batch);
     }
-    let _lock = lock_sink_target(path).unwrap();
-    write_table_local_locked(
-        path,
-        "orders",
-        &schema,
-        SinkWriteMode::Append,
-        Some(&opts),
-        |file, target| {
-            let mut writer = StripeWriter::new(&schema, target.prepare_options(&schema)?);
-            for b in &batches {
-                target.push_batch(file, &mut writer, b)?;
-            }
-            target.flush_writer(file, &mut writer)
-        },
-    )
-    .unwrap();
+    write_multi_stripe(path, &schema, &batches, opts);
     (schema, batches)
 }
 
@@ -334,12 +319,12 @@ fn remote_prefetch_coalesces_selective_scan_to_one_get_per_stripe() {
     build_multi_stripe_remote_fixture(&path, stripes, rows_per_stripe, page_rows);
 
     let local_db = inspect(&path);
-    let local_src = local_db.open_table("orders", Some("orders")).unwrap();
+    let local_src = local_db.open_table("orders");
     let store = CountingDelayStore::from_path(&path, std::time::Duration::ZERO);
     let obj_store: Arc<dyn ObjectStore> = Arc::clone(&store) as Arc<dyn ObjectStore>;
     let remote_db =
-        GooseDb::inspect_with_store("s3://test/remote_coalesce.goose", obj_store).unwrap();
-    let remote_src = remote_db.open_table("orders", Some("orders")).unwrap();
+        GooseFile::open_with_store("s3://test/remote_coalesce.goose", obj_store).unwrap();
+    let remote_src = remote_db.open_table("orders");
 
     // 1. Full scan: 1 coalesced GET per stripe.
     store.reset();
@@ -389,12 +374,11 @@ fn remote_prefetch_overlaps_cross_stripe_io_with_configurable_concurrency() {
 
     let store = CountingDelayStore::from_path(&path, std::time::Duration::from_millis(25));
     let obj_store: Arc<dyn ObjectStore> = Arc::clone(&store) as Arc<dyn ObjectStore>;
-    let remote_db = GooseDb::inspect_with_store("s3://test/remote_conc.goose", obj_store).unwrap();
+    let remote_db = GooseFile::open_with_store("s3://test/remote_conc.goose", obj_store).unwrap();
 
     // High concurrency: even with 1 consumer thread, async lookahead overlaps multiple stripes.
     let src_async = remote_db
-        .open_table("orders", Some("orders"))
-        .unwrap()
+        .open_table("orders")
         .with_scan_options(ObjectStoreScanOptions {
             io_concurrency: 8,
             prefetch_morsels: 12,
@@ -415,8 +399,7 @@ fn remote_prefetch_overlaps_cross_stripe_io_with_configurable_concurrency() {
 
     // Tighter cap: `io_concurrency = 2` is respected strictly.
     let src_capped = remote_db
-        .open_table("orders", Some("orders"))
-        .unwrap()
+        .open_table("orders")
         .with_scan_options(ObjectStoreScanOptions {
             io_concurrency: 2,
             prefetch_morsels: 12,
@@ -433,8 +416,7 @@ fn remote_prefetch_overlaps_cross_stripe_io_with_configurable_concurrency() {
 
     // NaiveSerial mode disables cross-stripe prefetch (`peak_inflight == 1`).
     let src_serial = remote_db
-        .open_table("orders", Some("orders"))
-        .unwrap()
+        .open_table("orders")
         .with_scan_options(ObjectStoreScanOptions {
             mode: ObjectStoreScanMode::NaiveSerial,
             ..ObjectStoreScanOptions::default()
@@ -458,8 +440,8 @@ fn remote_prefetch_withholds_payload_on_ultra_selective_unordered_eq() {
 
     let store = CountingDelayStore::from_path(&path, std::time::Duration::ZERO);
     let obj_store: Arc<dyn ObjectStore> = Arc::clone(&store) as Arc<dyn ObjectStore>;
-    let remote_db = GooseDb::inspect_with_store("s3://test/remote_point.goose", obj_store).unwrap();
-    let remote_src = remote_db.open_table("orders", Some("orders")).unwrap();
+    let remote_db = GooseFile::open_with_store("s3://test/remote_point.goose", obj_store).unwrap();
+    let remote_src = remote_db.open_table("orders");
 
     store.reset();
     let _ = collect_rows_and_id_sum(&remote_src, None, &[], 1);
@@ -499,16 +481,15 @@ fn remote_prefetch_split_sub_stripe_morsels_and_early_limit_release_cleanly() {
     build_multi_stripe_remote_fixture(&path, stripes, rows_per_stripe, 1_024);
 
     let local_db = inspect(&path);
-    let local_src = local_db.open_table("orders", Some("orders")).unwrap();
+    let local_src = local_db.open_table("orders");
     let expected = collect_rows_and_id_sum(&local_src, None, &[], 1);
 
     let store = CountingDelayStore::from_path(&path, std::time::Duration::ZERO);
     let obj_store: Arc<dyn ObjectStore> = Arc::clone(&store) as Arc<dyn ObjectStore>;
-    let remote_db = GooseDb::inspect_with_store("s3://test/remote_split.goose", obj_store).unwrap();
+    let remote_db = GooseFile::open_with_store("s3://test/remote_split.goose", obj_store).unwrap();
     // Tight `prefetch_morsels = 1` catches any missing slot release across sibling morsels.
     let remote_src = remote_db
-        .open_table("orders", Some("orders"))
-        .unwrap()
+        .open_table("orders")
         .with_scan_options(ObjectStoreScanOptions {
             io_concurrency: 2,
             prefetch_morsels: 1,
@@ -608,12 +589,12 @@ fn remote_prefetch_decimal38_extreme_span_does_not_overflow() {
         ],
     )
     .unwrap();
-    GooseDb::append_batches(&path, "dec38", &schema, &[batch]).unwrap();
+    write_single(&path, &schema, &[batch]);
 
     let store = CountingDelayStore::from_path(&path, std::time::Duration::ZERO);
     let obj_store: Arc<dyn ObjectStore> = Arc::clone(&store) as Arc<dyn ObjectStore>;
-    let remote_db = GooseDb::inspect_with_store("s3://test/remote_dec38.goose", obj_store).unwrap();
-    let remote_src = remote_db.open_table("dec38", Some("dec38")).unwrap();
+    let remote_db = GooseFile::open_with_store("s3://test/remote_dec38.goose", obj_store).unwrap();
+    let remote_src = remote_db.open_table("dec38");
     let filter = Expr::BinaryExpr {
         left: Box::new(Expr::Column {
             id: Default::default(),

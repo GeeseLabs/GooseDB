@@ -118,7 +118,6 @@ impl ControlPlane {
             )),
         };
         let target = goose_dataframe::context::OptimizeLocation {
-            goose_target: None,
             format,
             credentials: table
                 .record

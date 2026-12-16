@@ -112,15 +112,15 @@ fn explain_analyze_reports_matched_cardinality_and_maximum() {
 }
 
 #[test]
-fn attached_goose_database_persists_catalog_and_data() {
+fn single_table_goose_files_and_directory_datasets_round_trip() {
     let dir = std::env::temp_dir().join(goose_io::new_run_id());
-    let path = dir.join("app.goose");
-    let mut ctx = SessionContext::open_goose(&path).unwrap();
-    ctx.execute_etl_sql(
-        "CREATE TABLE events(id BIGINT NOT NULL, label VARCHAR);
-         INSERT INTO events(label, id) VALUES (upper('one'), 1), ('two', 2);
-         CREATE TABLE totals AS SELECT count(*) AS n FROM events;",
-    )
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("events.goose");
+    let mut ctx = SessionContext::new();
+    ctx.execute_etl_sql(&format!(
+        "COPY (SELECT 1::BIGINT AS id, upper('one') AS label UNION ALL SELECT 2, 'two') TO '{}' (FORMAT GOOSE)",
+        path.display()
+    ))
     .unwrap();
     let SqlOutput::Rows {
         schema, batches, ..
@@ -130,67 +130,51 @@ fn attached_goose_database_persists_catalog_and_data() {
     else {
         panic!()
     };
-    assert_eq!(schema.field(0).name, "table_name");
-    assert_eq!(batches.iter().map(|b| b.num_rows).sum::<usize>(), 3);
-    ctx.execute_etl_sql("INSERT OVERWRITE events VALUES (9, 'new'); DROP TABLE totals;")
-        .unwrap();
-    let SqlOutput::Rows { schema, .. } = ctx
-        .fixture_output(&format!("DESCRIBE '{}'", path.display()))
-        .unwrap()
-    else {
-        panic!()
-    };
     assert_eq!(schema.field(0).name, "column_name");
-    let dst = dir.join("export.goose");
-    ctx.fixture_output(&format!(
-        "COPY (SELECT id FROM events) TO '{}' (TABLE 'exported')",
-        dst.display()
-    ))
-    .unwrap();
-    ctx.fixture_output(&format!(
-        "COPY (SELECT 10::BIGINT AS id) TO '{}' (TABLE 'exported', MODE 'append')",
-        dst.display()
-    ))
-    .unwrap();
-    let ext = format!(
-        "SELECT sum(id) FROM read_goose(path='{}', table='exported')",
-        dst.display()
-    );
-    assert_eq!(
-        ctx.fixture_query(&ext).unwrap().collect().unwrap()[0].get_row(0),
-        [ScalarValue::Int64(19)]
-    );
+    assert_eq!(batches.iter().map(|b| b.num_rows).sum::<usize>(), 2);
+    // Single `.goose` files are strictly immutable: APPEND fails, OVERWRITE succeeds.
     assert!(
         ctx.execute_etl_sql(&format!(
-            "COPY (SELECT 0) TO '{}' (FORMAT PARQUET)",
+            "COPY (SELECT 9::BIGINT AS id, 'new' AS label) TO '{}' (FORMAT GOOSE, MODE 'append')",
             path.display()
         ))
         .is_err()
     );
     ctx.execute_etl_sql(&format!(
-        "COPY (SELECT 11 AS value) TO '{}' (TABLE 'copied')",
+        "COPY (SELECT 9::BIGINT AS id, 'new' AS label) TO '{}' (FORMAT GOOSE, MODE 'overwrite')",
         path.display()
     ))
     .unwrap();
     assert_eq!(
-        ctx.fixture_query("SELECT value FROM copied")
-            .unwrap()
-            .collect()
-            .unwrap()[0]
-            .get_row(0),
-        [ScalarValue::Int64(11)]
-    );
-    drop(ctx);
-    let ctx = SessionContext::open_goose(&path).unwrap();
-    assert_eq!(
-        ctx.fixture_query("SELECT id FROM events")
+        ctx.fixture_query(&format!("SELECT id FROM '{}'", path.display()))
             .unwrap()
             .collect()
             .unwrap()[0]
             .get_row(0),
         [ScalarValue::Int64(9)]
     );
-    assert!(ctx.fixture_query("SELECT * FROM totals").is_err());
+
+    // Multi-part `.goose` directory datasets support APPEND + direct directory scans.
+    let ds_dir = dir.join("exported");
+    ctx.fixture_output(&format!(
+        "COPY (SELECT id FROM '{}') TO '{}' (FORMAT GOOSE)",
+        path.display(),
+        ds_dir.display()
+    ))
+    .unwrap();
+    ctx.fixture_output(&format!(
+        "COPY (SELECT 10::BIGINT AS id) TO '{}' (FORMAT GOOSE, MODE 'append')",
+        ds_dir.display()
+    ))
+    .unwrap();
+    assert_eq!(
+        ctx.fixture_query(&format!("SELECT sum(id) FROM '{}'", ds_dir.display()))
+            .unwrap()
+            .collect()
+            .unwrap()[0]
+            .get_row(0),
+        [ScalarValue::Int64(19)]
+    );
     drop(ctx);
     std::fs::remove_dir_all(dir).unwrap();
 }

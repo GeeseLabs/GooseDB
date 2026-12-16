@@ -25,9 +25,8 @@ impl GooseTableSource {
         use goose_ir::stats::Estimate;
         use goose_ir::stats::Provenance;
 
-        let tv = self.table_view().ok()?;
-        let total_rows = tv.loc.total_rows;
-        let summary = tv.loc.column_summaries.get(index)?;
+        let total_rows = self.total_rows;
+        let summary = self.column_summaries.get(index)?;
         let non_null_rows = total_rows.saturating_sub(summary.null_count);
         let has_null = summary.null_count > 0;
         let integer = |v: &ScalarValue| match v {
@@ -77,9 +76,9 @@ impl GooseTableSource {
 
         // 1. Single-stripe tables with an exact per-stripe distinct count know the exact table NDV
         //    directly without HLL estimation error (e.g. small dimension tables).
-        let num_stripes = tv.num_stripes();
+        let num_stripes = self.total_stripes();
         if num_stripes == 1
-            && let Ok(sv) = tv.stripe(0)
+            && let Ok(sv) = self.stripe_at(0)
             && let Ok(col) = sv.column(index)
             && let Some(DistinctCount::Exact(exact_nn)) = col.distinct_count()
         {
@@ -105,7 +104,7 @@ impl GooseTableSource {
         //    NDV is proven exact.
         let mut max_stripe_exact = 0u64;
         for s_idx in 0..num_stripes.min(4) {
-            if let Ok(sv) = tv.stripe(s_idx)
+            if let Ok(sv) = self.stripe_at(s_idx)
                 && let Ok(col) = sv.column(index)
                 && let Some(DistinctCount::Exact(n)) = col.distinct_count()
             {
@@ -188,8 +187,7 @@ impl GooseTableSource {
     }
 
     fn compute_sorted_stripe_bounds(&self, index: usize) -> Option<SortedStripeBounds> {
-        let tv = self.table_view().ok()?;
-        let num_stripes = tv.num_stripes();
+        let num_stripes = self.total_stripes();
         if num_stripes < 8 {
             return None;
         }
@@ -200,7 +198,7 @@ impl GooseTableSource {
         let mut prev_lo = i128::MIN;
         let mut prev_hi = i128::MIN;
         for s_idx in 0..num_stripes {
-            let sv = tv.stripe(s_idx).ok()?;
+            let sv = self.stripe_at(s_idx).ok()?;
             let col = sv.column(index).ok()?;
             let st = col.stats(&self.schema.field(index).data_type).ok()?;
             let lo = scalar_to_ordered_i128(st.min.as_ref()?)?;

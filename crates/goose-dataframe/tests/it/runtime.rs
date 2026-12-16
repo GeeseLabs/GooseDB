@@ -181,29 +181,32 @@ read_only=false"#,
 }
 
 #[test]
-fn mounted_goose_names_and_writes_survive_use_and_compaction() {
+fn mounted_directory_goose_names_and_writes_survive_use() {
     let dir = std::env::temp_dir().join(format!("goose-mount-{}", goose_io::new_run_id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("report.goose");
+    let path = dir.join("report");
+    std::fs::create_dir_all(&path).unwrap();
     let mut session = SessionContext::new();
     session
         .edit_workspace(&format!(
             r#"[defaults]
-use="report.main"
+use="report"
 [catalogs.report]
-type="goose"
+type="directory"
 uri="{}"
 read_only=false"#,
             path.to_string_lossy().replace('\\', "\\\\")
         ))
         .unwrap();
     session
-        .execute_etl_sql("CREATE TABLE events(id BIGINT); INSERT INTO events VALUES (4), (8)")
+        .execute_etl_sql(
+            "CREATE TABLE events(id BIGINT) USING GOOSE; INSERT INTO events VALUES (4), (8)",
+        )
         .unwrap();
     assert_eq!(
         scalar(
             session
-                .fixture_output("SELECT SUM(report.main.events.id) FROM report.main.events")
+                .fixture_output("SELECT SUM(report.events.id) FROM report.events")
                 .unwrap()
         ),
         ScalarValue::Int64(12)
@@ -211,9 +214,7 @@ read_only=false"#,
     assert_eq!(
         scalar(
             session
-                .fixture_output(
-                    "SELECT events.* FROM report.main.events ORDER BY events.id LIMIT 1"
-                )
+                .fixture_output("SELECT events.* FROM report.events ORDER BY events.id LIMIT 1")
                 .unwrap()
         ),
         ScalarValue::Int64(4)
@@ -221,36 +222,28 @@ read_only=false"#,
     assert_eq!(
         scalar(
             session
-                .fixture_output("SELECT main.events.* FROM main.events ORDER BY events.id LIMIT 1")
-                .unwrap()
-        ),
-        ScalarValue::Int64(4)
-    );
-    assert_eq!(
-        scalar(
-            session
-                .fixture_output("SELECT e.id FROM report.main.events AS e ORDER BY e.id LIMIT 1")
+                .fixture_output("SELECT e.id FROM report.events AS e ORDER BY e.id LIMIT 1")
                 .unwrap()
         ),
         ScalarValue::Int64(4)
     );
     assert!(
         session
-            .fixture_output("SELECT another.main.events.id FROM report.main.events")
+            .fixture_output("SELECT another.events.id FROM report.events")
             .is_err()
     );
     assert!(
         session
-            .fixture_output("SELECT unknown.e.id FROM report.main.events AS e")
+            .fixture_output("SELECT unknown.e.id FROM report.events AS e")
             .is_err()
     );
     assert!(
         session
-            .fixture_output("SELECT report.main.events.id FROM report.main.events AS e")
+            .fixture_output("SELECT report.events.id FROM report.events AS e")
             .is_err()
     );
     session
-        .execute_etl_sql("INSERT INTO report.main.events VALUES (16)")
+        .execute_etl_sql("INSERT INTO report.events VALUES (16)")
         .unwrap();
     assert_eq!(
         scalar(
@@ -267,29 +260,28 @@ read_only=false"#,
     assert_eq!(
         scalar(
             session
-                .execute_etl_sql("OPTIMIZE DATABASE report (DRY_RUN)")
-                .unwrap()
-        ),
-        ScalarValue::Utf8(path.to_string_lossy().into())
-    );
-    session.execute_etl_sql("OPTIMIZE DATABASE report").unwrap();
-    assert_eq!(
-        scalar(
-            session
                 .fixture_output("SELECT COUNT(*) FROM events")
                 .unwrap()
         ),
         ScalarValue::Int64(3)
     );
-    session.execute_etl_sql(
-            "CREATE TABLE objects(payload VARIANT); INSERT INTO objects VALUES (parse_json('{\"key\":7}'))",
-        ).unwrap();
-    assert_eq!(
-            scalar(session.fixture_output("SELECT CAST(report.main.objects.payload.key AS BIGINT) FROM report.main.objects").unwrap()),
-            ScalarValue::Int64(7),
-        );
     session
-        .execute_etl_sql("DROP TABLE report.main.events")
+        .execute_etl_sql(
+            "CREATE TABLE objects(payload VARIANT) USING GOOSE; INSERT INTO objects VALUES (parse_json('{\"key\":7}'))",
+        )
+        .unwrap();
+    assert_eq!(
+        scalar(
+            session
+                .fixture_output(
+                    "SELECT CAST(report.objects.payload.key AS BIGINT) FROM report.objects"
+                )
+                .unwrap()
+        ),
+        ScalarValue::Int64(7),
+    );
+    session
+        .execute_etl_sql("DROP TABLE report.events PURGE")
         .unwrap();
     session.edit_workspace("{}").unwrap();
     assert!(session.runtime_context().database().is_none());

@@ -235,17 +235,11 @@ impl SqlBinder<'_> {
             opts.options.explicit_location = target.options.explicit_location;
             return Ok(target.path);
         }
-        let mut path = self.provider.default_table_location(table_name).ok_or_else(|| {
+        let path = self.provider.default_table_location(table_name).ok_or_else(|| {
                 exn::Exn::new(SqlError::invalid_sql(format!(
-                    "CREATE TABLE '{table_name}' needs a storage target. Open goose <file.goose>, configure --warehouse <dir>, specify LOCATION '<path>', or use CREATE TEMP TABLE"
+                    "CREATE TABLE '{table_name}' needs a storage target. Configure --warehouse <dir>, specify LOCATION '<path>', or use CREATE TEMP TABLE"
                 )))
             })?;
-        // Directory mounts rediscover native files by extension.
-        if opts.format == SinkFormat::Goose
-            && self.provider.default_table_format_for(table_name).is_none()
-        {
-            path.push_str(".goose");
-        }
         Ok(path)
     }
 

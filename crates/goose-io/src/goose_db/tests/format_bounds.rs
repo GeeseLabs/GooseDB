@@ -26,7 +26,7 @@ fn staged_goose_time_requires_complete_bounds_within_one_day() {
     time.fields[0].field_type = "time".into();
     let stage = |name: &str, values| {
         let path = dir.path().join(name);
-        GooseDb::append_batches(&path, "t", &schema, &[batch(&schema, &[values])]).unwrap();
+        write_single(&path, &schema, &[batch(&schema, &[values])]);
         path
     };
     let reject = |path: &Path| {
@@ -58,19 +58,19 @@ fn staged_goose_time_requires_complete_bounds_within_one_day() {
     assert_eq!(stats.lower_bounds[&1], 0_i64.to_le_bytes());
     assert_eq!(stats.upper_bounds[&1], (MICROS_PER_DAY - 1).to_le_bytes());
 
-    // Keep the non-null rows and omit one or both bounds from the staged catalog.
-    let mut catalog = inspect(&path).catalog.materialize_owned().unwrap();
+    // Keep the non-null rows and omit one or both bounds from the staged footer.
     for (min_missing, max_missing) in [(true, false), (false, true), (true, true)] {
-        let summary = &mut catalog.tables.get_mut("t").unwrap().column_summaries[0];
-        summary.min_incomplete = min_missing;
-        summary.max_incomplete = max_missing;
-        publish_next_generation(&path, &encode_snapshot(&catalog).unwrap());
+        rewrite_v3_footer(&path, |f| {
+            let summary = &mut f.column_summaries[0];
+            summary.min_incomplete = min_missing;
+            summary.max_incomplete = max_missing;
+        });
         reject(&path);
     }
 }
 
 #[test]
-fn fuzz_corrupted_rkyv_catalog_never_panics() {
+fn fuzz_corrupted_rkyv_footer_never_panics() {
     let mut seed = 0xCAFE_BABE_1234_5678u64;
     let mut next_u64 = || -> u64 {
         seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -80,42 +80,38 @@ fn fuzz_corrupted_rkyv_catalog_never_panics() {
         z ^ (z >> 31)
     };
 
-    // Build one valid rkyv catalog snapshot to mutate as well as pure random payloads.
+    // Build one valid v3 rkyv footer to mutate as well as pure random payloads.
     let (schema, data) = compat_corpus_schema_and_batch();
     let dir = tempfile::tempdir().unwrap();
     let seed_path = dir.path().join("seed.goose");
-    GooseDb::append_batches(&seed_path, "compat", &schema, &[data]).unwrap();
-    let db = inspect(&seed_path);
-    let owned = db.catalog.materialize_owned().unwrap();
-    let valid_catalog = encode_snapshot(&owned).unwrap();
+    write_single(&seed_path, &schema, &[data]);
+    let raw_file = std::fs::read(&seed_path).unwrap();
+    let file = inspect(&seed_path);
+    let data_end = file.view().trailer.footer_offset as usize;
+    let valid_footer = raw_file[data_end..raw_file.len() - FILE_TRAILER_BYTES].to_vec();
 
-    // 1. Pure random byte slices with and without the "GSDB" catalog magic prefix.
-    for i in 0..200usize {
+    // 1. Pure random byte slices fed to `GooseFileView::from_footer_bytes`.
+    for _ in 0..200usize {
         let len = (next_u64() as usize) % 512;
         let mut buf = vec![0u8; len];
         for b in &mut buf {
             *b = (next_u64() & 0xFF) as u8;
         }
-        if i % 2 == 0 && buf.len() >= 8 {
-            buf[4..8].copy_from_slice(b"GSDB");
-        }
-        if let Err(err) = VerifiedSegment::new(Bytes::from(buf)) {
+        if let Err(err) = GooseFileView::from_footer_bytes(&buf, data_end as u64) {
             assert_eq!(err.code, ErrorCode::DataCorruption);
         }
     }
 
-    // 2. Single- and multi-byte mutations + truncations of a valid rkyv catalog, exercising both
-    //    `VerifiedSegment::new` and full `read_catalog` (never panics!).
+    // 2. Single- and multi-byte mutations + truncations of a valid v3 footer, exercising full
+    //    `GooseFileView::open_bytes` past CRC validation (never panics!).
     for i in 0..300usize {
-        let mut mutated = valid_catalog.clone();
+        let mut mutated = valid_footer.clone();
         match i % 3 {
             0 => {
-                // Random truncation
                 let new_len = (next_u64() as usize) % mutated.len().max(1);
                 mutated.truncate(new_len);
             }
             1 => {
-                // Flip 1..=4 random bytes
                 let flips = 1 + (next_u64() as usize % 4);
                 for _ in 0..flips {
                     let pos = (next_u64() as usize) % mutated.len();
@@ -123,7 +119,6 @@ fn fuzz_corrupted_rkyv_catalog_never_panics() {
                 }
             }
             _ => {
-                // Overwrite a random 4-byte offset with extreme values (0xFFFF_FFFF / 0)
                 if mutated.len() >= 12 {
                     let pos = 8 + ((next_u64() as usize) % (mutated.len() - 12));
                     let v: u32 = if i % 2 == 0 { u32::MAX } else { 0 };
@@ -131,19 +126,24 @@ fn fuzz_corrupted_rkyv_catalog_never_panics() {
                 }
             }
         }
-        let mut cursor = Cursor::new(vec![0u8; DATA_START as usize]);
-        cursor.set_position(DATA_START);
-        if let Ok(root) = write_footer(&mut cursor, 1, &mutated) {
-            let _ = write_slot(&mut cursor, root);
-            let bytes = Bytes::from(cursor.into_inner());
-            let len = bytes.len() as u64;
-            let res = read_committed_catalog(len, root_from_tail(&bytes, len), |off, sz| {
-                let s = off as usize;
-                Ok(bytes.slice(s..s + sz))
-            });
-            if let Err(err) = res {
-                assert_eq!(err.code, ErrorCode::DataCorruption);
-            }
+        if mutated.is_empty() {
+            continue;
+        }
+        let trailer = FileTrailer {
+            footer_offset: data_end as u64,
+            footer_comp_len: mutated.len() as u32,
+            footer_uncomp_len: mutated.len() as u32,
+            footer_crc32: crc32fast::hash(&mutated),
+            footer_codec: FOOTER_CODEC_NONE,
+            version: FILE_VERSION,
+            incompat_features: SUPPORTED_FILE_INCOMPAT_FEATURES,
+            ro_compat_features: SUPPORTED_FILE_RO_COMPAT_FEATURES,
+        };
+        let mut image = raw_file[..data_end].to_vec();
+        image.extend_from_slice(&mutated);
+        image.extend_from_slice(&trailer.encode());
+        if let Err(err) = GooseFileView::open_bytes(&image) {
+            assert_eq!(err.code, ErrorCode::DataCorruption);
         }
     }
 }
@@ -198,8 +198,8 @@ fn long_scalar_bounds_enclose_the_original() {
     let schema = Schema::new(vec![Field::new("b", DataType::Binary, false)]);
     let value = ScalarValue::Binary(vec![7; 65]);
     let data = batch(&schema, &[vec![value.clone()]]);
-    GooseDb::append_batches(&path, "t", &schema, &[data]).unwrap();
-    let src = inspect(&path).open_table("t", None).unwrap();
+    write_single(&path, &schema, &[data]);
+    let src = inspect(&path).open_table("t");
     let eq = |v| goose_ir::col("b").eq(Expr::Literal(v));
     assert_eq!(
         scan_values(&src, &[eq(ScalarValue::Binary(vec![8]))], 0)
@@ -257,13 +257,12 @@ fn truncated_string_bounds_unknown_scalar_tag_and_nan_summary_completeness() {
             ScalarValue::Utf8("c".into()),
         ]],
     );
-    GooseDb::append_batches(&spath, "t", &sschema, &[b1]).unwrap();
-    GooseDb::append_batches(&spath, "t", &sschema, &[b2]).unwrap();
+    write_multi_stripe(&spath, &sschema, &[b1, b2], GooseWriteOptions::default());
     let db = inspect(&spath);
-    let summary = &db.catalog.tables["t"].column_summaries[0];
+    let summary = &db.view().column_summaries[0];
     assert!(summary.min.is_some());
     assert_eq!(summary.max, expected_max);
-    let src = db.open_table("t", None).unwrap();
+    let src = db.open_table("t");
     assert_eq!(src.column_stats("s").unwrap().max_value, expected_max);
     let (_, stats) = scan_values(&src, &[goose_ir::col("s").eq(utf8_lit("zzzz~"))], 0);
     assert_eq!(stats.pruned_files, 2);
@@ -283,9 +282,8 @@ fn truncated_string_bounds_unknown_scalar_tag_and_nan_summary_completeness() {
             ScalarValue::Float64(100.0),
         ]],
     );
-    GooseDb::append_batches(&fpath, "t", &fschema, &[fb1]).unwrap();
-    GooseDb::append_batches(&fpath, "t", &fschema, &[fb2]).unwrap();
-    let fsrc = inspect(&fpath).open_table("t", None).unwrap();
+    write_multi_stripe(&fpath, &fschema, &[fb1, fb2], GooseWriteOptions::default());
+    let fsrc = inspect(&fpath).open_table("t");
     let fst = fsrc.column_stats("f").unwrap();
     assert!(fst.min_value.is_none());
     assert!(fst.max_value.is_none());
@@ -350,10 +348,10 @@ fn large_binary_sub_blocks_byte_capped_stripes_pruning_and_projection() {
         ],
     )
     .unwrap();
-    GooseDb::append_batches(&path, "blobs", &schema, &[rv]).unwrap();
+    write_single(&path, &schema, &[rv]);
 
     let db = inspect(&path);
-    let tv = db.catalog.table("blobs").unwrap();
+    let tv = db.view();
     assert!(
         tv.num_stripes() >= 2,
         "40 MiB large-binary table should auto-split into multiple byte-capped stripes (got {})",
@@ -380,7 +378,7 @@ fn large_binary_sub_blocks_byte_capped_stripes_pruning_and_projection() {
     }
 
     // 1. Point lookup `WHERE id = 23` reads ONLY the single matching ~1 MiB sub-block!
-    let src = db.open_table("blobs", None).unwrap();
+    let src = db.open_table("blobs");
     let pred = goose_ir::col("id").eq(Expr::Literal(ScalarValue::Int64(23)));
     let (morsels, _) = src.plan_morsels(None, &[pred], 4096).unwrap();
     assert_eq!(morsels.len(), 1);
@@ -402,7 +400,7 @@ fn large_binary_sub_blocks_byte_capped_stripes_pruning_and_projection() {
     );
 
     // 2. Projection excluding `blob` (`SELECT id`) never reads the blob column at all!
-    let src_proj = db.open_table("blobs", None).unwrap();
+    let src_proj = db.open_table("blobs");
     let (pmorsels, _) = src_proj.plan_morsels(Some(&[0]), &[], 4096).unwrap();
     let mut count = 0usize;
     for m in &pmorsels {
@@ -420,25 +418,25 @@ fn large_binary_sub_blocks_byte_capped_stripes_pruning_and_projection() {
 }
 
 #[test]
-fn overlapping_stripes_report_true_bounds_and_corrupt_lz4_root_never_overflows() {
-    // 1. Corrupt LZ4 root with `uncompressed_len = u64::MAX` must return Invalid (no overflow!).
-    let bad_root = Root {
-        version: VERSION,
-        catalog_codec: CATALOG_CODEC_LZ4,
+fn overlapping_stripes_report_true_bounds_and_corrupt_lz4_trailer_never_overflows() {
+    // 1. Corrupt LZ4 trailer with `footer_uncomp_len = u32::MAX` must return DataCorruption (no
+    //    overflow!).
+    let bad_trailer = FileTrailer {
+        footer_offset: DATA_START_V3,
+        footer_comp_len: 16,
+        footer_uncomp_len: u32::MAX,
+        footer_crc32: 0,
+        footer_codec: FOOTER_CODEC_LZ4,
+        version: FILE_VERSION,
         incompat_features: 0,
         ro_compat_features: 0,
-        generation: 1,
-        committed_len: DATA_START + ROOT_BYTES as u64 + 16,
-        catalog_offset: DATA_START,
-        compressed_len: 16,
-        uncompressed_len: u64::MAX,
-        catalog_crc32: 0,
     };
-    let encoded = bad_root.encode(HEADER);
-    assert!(matches!(
-        Root::decode_checked(&encoded, HEADER, bad_root.committed_len),
-        RootDecode::Unsupported(_)
-    ));
+    let encoded = bad_trailer.encode();
+    let file_len = DATA_START_V3 + 16 + FILE_TRAILER_BYTES as u64;
+    assert_eq!(
+        FileTrailer::decode(&encoded, file_len).unwrap_err().code,
+        ErrorCode::DataCorruption
+    );
 
     // 2. Overlapping stripes expose their true overlapping bounds so grouping/ranges detects
     //    overlap and falls back cleanly instead of assuming disjointness.
@@ -446,9 +444,9 @@ fn overlapping_stripes_report_true_bounds_and_corrupt_lz4_root_never_overflows()
     let path = dir.path().join("overlap.goose");
     let s1 = ints(&(1..=100).collect::<Vec<_>>());
     let s2 = ints(&(50..=150).collect::<Vec<_>>());
-    GooseDb::append_batches(&path, "k", &s1.schema, std::slice::from_ref(&s1)).unwrap();
-    GooseDb::append_batches(&path, "k", &s2.schema, std::slice::from_ref(&s2)).unwrap();
-    let src = inspect(&path).open_table("k", None).unwrap();
+    let s1_schema = s1.schema.clone();
+    write_multi_stripe(&path, &s1_schema, &[s1, s2], GooseWriteOptions::default());
+    let src = inspect(&path).open_table("k");
     let (morsels, _) = src.plan_morsels(None, &[], 4096).unwrap();
     assert_eq!(morsels.len(), 2);
     let b0 = src.replayable_integer_bounds(&morsels[0], 0).unwrap();
@@ -532,45 +530,21 @@ fn minimal_64bit_physical_types_and_sort_keys_roundtrip() {
         page_rows: Some(1024),
         ..Default::default()
     };
-    {
-        let _lock = lock_sink_target(&path).unwrap();
-        write_table_local_locked(
-            &path,
-            "all_types",
-            &schema,
-            SinkWriteMode::Append,
-            Some(&opts),
-            |file, target| {
-                let mut writer = StripeWriter::new(&schema, target.prepare_options(&schema)?);
-                target.push_batch(file, &mut writer, &data)?;
-                target.flush_writer(file, &mut writer)
-            },
-        )
-        .unwrap();
-    }
-    let db = inspect(&path);
-    let mut owned = db.catalog.materialize_owned().unwrap();
-    owned.tables.get_mut("all_types").unwrap().sort_keys = vec![SortKey {
-        field_id: 4,
-        descending: false,
-        nulls_first: false,
-    }];
-    let fb_bytes = encode_snapshot(&owned).unwrap();
-    let mut out = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&path)
-        .unwrap();
-    out.seek(SeekFrom::End(0)).unwrap();
-    let mut admitted = crate::local_io::AdmittedFile::new(out).unwrap();
-    publish_local(&mut admitted, db.root.generation + 1, &fb_bytes).unwrap();
-    drop(admitted);
+    write_goose_file(
+        &path,
+        &schema,
+        std::slice::from_ref(&data),
+        opts,
+        &[GooseSortKey::asc("i64")],
+        SinkWriteMode::Overwrite,
+    )
+    .unwrap();
 
     let reopened = inspect(&path);
-    let loc = &reopened.catalog.tables["all_types"];
-    assert_eq!(loc.options.page_rows, Some(1024));
+    let view = reopened.view();
+    assert_eq!(view.options.page_rows, Some(1024));
     assert_eq!(
-        loc.sort_keys,
+        view.sort_keys,
         vec![SortKey {
             field_id: 4,
             descending: false,
@@ -578,7 +552,7 @@ fn minimal_64bit_physical_types_and_sort_keys_roundtrip() {
         }]
     );
     // Every field uses only the 7 minimal physical types!
-    for f in &loc.schema.fields {
+    for f in &view.schema.fields {
         assert!(matches!(
             f.physical_type,
             PhysicalType::Null
@@ -590,25 +564,8 @@ fn minimal_64bit_physical_types_and_sort_keys_roundtrip() {
                 | PhysicalType::Binary
         ));
     }
-    let got = scan(&reopened.open_table("all_types", None).unwrap());
+    let got = scan(&reopened.open_table("all_types"));
     assert_eq!(got, std::slice::from_ref(&data));
-
-    // Compaction must preserve `sort_keys`, `schema`, and `metadata`.
-    let report = compact_goose_db(&path, false).unwrap();
-    assert_eq!(report.tables, 1);
-    let after_compact = inspect(&path);
-    assert_eq!(
-        after_compact.catalog.tables["all_types"].sort_keys,
-        vec![SortKey {
-            field_id: 4,
-            descending: false,
-            nulls_first: false
-        }]
-    );
-    assert_eq!(
-        scan(&after_compact.open_table("all_types", None).unwrap()),
-        [data]
-    );
 }
 
 #[test]
@@ -747,50 +704,40 @@ fn bench_4096_x_1mib_large_binary_sub_blocks() {
     let blob_len = 1 << 20;
     let mut blob_buf = vec![0u8; blob_len];
     {
-        let _lock = lock_sink_target(&path).unwrap();
-        write_table_local_locked(
-            &path,
-            "blobs",
-            &schema,
-            SinkWriteMode::Append,
-            None,
-            |file, target| {
-                let mut writer = StripeWriter::new(&schema, target.prepare_options(&schema)?);
-                for chunk_start in (0..total_rows).step_by(batch_rows) {
-                    let n = (total_rows - chunk_start).min(batch_rows);
-                    let mut ids = goose_vector::MutableBuffer::<i64>::with_capacity(n);
-                    ids.resize(n, 0);
-                    let mut bv = BinaryViewBuilder::with_capacity_and_bytes(n, n * blob_len);
-                    for j in 0..n {
-                        let i = chunk_start + j;
-                        ids.as_mut_slice()[j] = i as i64;
-                        blob_buf[0..8].copy_from_slice(&(i as u64).to_le_bytes());
-                        blob_buf[blob_len - 8..blob_len].copy_from_slice(&(i as u64).to_le_bytes());
-                        bv.try_append(&blob_buf).unwrap();
-                    }
-                    let rv = RowVector::new(
-                        schema.clone(),
-                        vec![
-                            goose_vector::Vector::Flat(goose_vector::FlatVector::Int64 {
-                                values: ids.freeze(),
-                                nulls: None,
-                            }),
-                            goose_vector::Vector::Flat(bv.finish()),
-                        ],
-                    )
-                    .unwrap();
-                    target.push_batch(file, &mut writer, &rv)?;
-                }
-                target.flush_writer(file, &mut writer)
-            },
-        )
-        .unwrap();
+        let mut writer =
+            GooseFileWriter::create(&path, &schema, GooseWriteOptions::default()).unwrap();
+        for chunk_start in (0..total_rows).step_by(batch_rows) {
+            let n = (total_rows - chunk_start).min(batch_rows);
+            let mut ids = goose_vector::MutableBuffer::<i64>::with_capacity(n);
+            ids.resize(n, 0);
+            let mut bv = BinaryViewBuilder::with_capacity_and_bytes(n, n * blob_len);
+            for j in 0..n {
+                let i = chunk_start + j;
+                ids.as_mut_slice()[j] = i as i64;
+                blob_buf[0..8].copy_from_slice(&(i as u64).to_le_bytes());
+                blob_buf[blob_len - 8..blob_len].copy_from_slice(&(i as u64).to_le_bytes());
+                bv.try_append(&blob_buf).unwrap();
+            }
+            let rv = RowVector::new(
+                schema.clone(),
+                vec![
+                    goose_vector::Vector::Flat(goose_vector::FlatVector::Int64 {
+                        values: ids.freeze(),
+                        nulls: None,
+                    }),
+                    goose_vector::Vector::Flat(bv.finish()),
+                ],
+            )
+            .unwrap();
+            writer.write_batch(&rv).unwrap();
+        }
+        writer.finish().unwrap();
     }
 
     let db = inspect(&path);
-    let tv = db.catalog.table("blobs").unwrap();
+    let tv = db.view();
     let file_len = std::fs::metadata(&path).unwrap().len();
-    let src = db.open_table("blobs", None).unwrap();
+    let src = db.open_table("blobs");
     let pred = goose_ir::col("id").eq(Expr::Literal(ScalarValue::Int64(2048)));
     let (morsels, _) = src.plan_morsels(None, &[pred], 4096).unwrap();
     assert_eq!(morsels.len(), 1);
@@ -798,7 +745,7 @@ fn bench_4096_x_1mib_large_binary_sub_blocks() {
     assert_eq!(out[0].num_rows, 1);
     let pt = src.scan_metrics();
 
-    let src_id = db.open_table("blobs", None).unwrap();
+    let src_id = db.open_table("blobs");
     let (id_morsels, _) = src_id.plan_morsels(Some(&[0]), &[], 4096).unwrap();
     let mut rows_seen = 0usize;
     for m in &id_morsels {

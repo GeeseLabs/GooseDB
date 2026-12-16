@@ -1078,7 +1078,7 @@ fn mounted_table(
 ) -> exn::Result<Option<ResolvedCatalogTable>, ControlError> {
     let namespace = if is_rest_mount(mount) {
         Some(namespace.unwrap_or("default"))
-    } else if matches!(mount.kind, MountKind::Goose | MountKind::Sample) {
+    } else if mount.kind == MountKind::Sample {
         namespace.filter(|&ns| ns != "main" && ns != "default")
     } else {
         namespace

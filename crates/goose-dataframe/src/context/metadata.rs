@@ -200,7 +200,7 @@ impl SessionContext {
         Ok((if n > 0 { vec![batch] } else { Vec::new() }, schema))
     }
 
-    /// Describes the columns in a native database path. Multi-table files include a table name.
+    /// Describes the columns in a single-table `.goose` file.
     pub fn describe_goose_location(
         &self,
         location: &str,
@@ -212,39 +212,23 @@ impl SessionContext {
         let credentials = self
             .credentials_for_location(location)
             .map_err(DataFrameError::from_io)?;
-        let db = goose_io::GooseDb::inspect_location(location, credentials)
+        let file = goose_io::GooseFile::open_location(location, credentials)
             .map_err(DataFrameError::from_io)?;
-        let tables = db.tables().map_err(DataFrameError::from_io)?;
-        let multi = tables.len() != 1;
-        let mut fields = Vec::new();
-        if multi {
-            fields.push(goose_ir::Field::new(
-                "table_name",
-                goose_ir::DataType::Utf8,
-                false,
-            ));
-        }
-        fields.extend([
+        let fields = vec![
             goose_ir::Field::new("column_name", goose_ir::DataType::Utf8, false),
             goose_ir::Field::new("data_type", goose_ir::DataType::Utf8, false),
             goose_ir::Field::new("nullable", goose_ir::DataType::Boolean, false),
             goose_ir::Field::new("partition_key", goose_ir::DataType::Boolean, false),
-        ]);
-        let rows: usize = tables.iter().map(|(_, schema)| schema.len()).sum();
+        ];
+        let table_schema = file.schema();
+        let rows = table_schema.len();
         let schema = Schema::new(fields);
         let mut columns = vec![Vec::with_capacity(rows); schema.len()];
-        for (table, schema) in tables {
-            for field in schema.fields {
-                let mut i = 0;
-                if multi {
-                    columns[i].push(ScalarValue::Utf8(table.clone()));
-                    i += 1;
-                }
-                columns[i].push(ScalarValue::Utf8(field.name));
-                columns[i + 1].push(ScalarValue::Utf8(format_ir_data_type(&field.data_type)));
-                columns[i + 2].push(ScalarValue::Boolean(field.nullable));
-                columns[i + 3].push(ScalarValue::Boolean(false));
-            }
+        for field in &table_schema.fields {
+            columns[0].push(ScalarValue::Utf8(field.name.clone()));
+            columns[1].push(ScalarValue::Utf8(format_ir_data_type(&field.data_type)));
+            columns[2].push(ScalarValue::Boolean(field.nullable));
+            columns[3].push(ScalarValue::Boolean(false));
         }
         let batch = row_vector_from_columns(&schema, &columns, rows)?;
         Ok(Some((

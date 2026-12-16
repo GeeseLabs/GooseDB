@@ -228,9 +228,7 @@ impl QuerySuite {
                     }
                     ctx.register_parquet(name, files.iter().map(|file| root.join(file)).collect())
                 }
-                Table::Goose { file, table, .. } => {
-                    ctx.register_goose(name, root.join(file), table.as_deref())
-                }
+                Table::Goose { file, .. } => ctx.register_goose(name, root.join(file)),
                 Table::Iceberg {
                     root: dir,
                     snapshot_id,

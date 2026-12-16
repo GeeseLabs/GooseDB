@@ -406,17 +406,15 @@ fn local_query_manifest_runs_goose_format_and_verifies_file_size() {
     )
     .unwrap();
     let goose_path = dir.join("events.goose");
-    let mut writer = GooseFileWriter::create(&goose_path).unwrap();
-    let mut table = writer
-        .begin_table(
-            "events",
-            &schema,
-            GooseWriteOptions::default(),
-            &[GooseSortKey::asc("id")],
-        )
-        .unwrap();
-    table.write_batch(&batch).unwrap();
-    table.finish().unwrap();
+    let mut writer = GooseFileWriter::create_with_options(
+        &goose_path,
+        &schema,
+        GooseWriteOptions::default(),
+        &[GooseSortKey::asc("id")],
+        goose_io::sink::SinkWriteMode::Overwrite,
+    )
+    .unwrap();
+    writer.write_batch(&batch).unwrap();
     let summary = writer.finish().unwrap();
 
     let path = dir.join("suite.json");

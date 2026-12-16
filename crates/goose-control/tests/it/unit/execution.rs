@@ -17,58 +17,50 @@ use std::sync::Arc;
 use fastant::Instant;
 use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
-use goose_dataframe::SessionContext;
 use goose_ir::ErrorCode;
 
 #[test]
 fn native_registration_controls_both_sides_of_a_replacement() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("db.goose");
     let control = ControlPlane::new(ControlPlaneConfig {
         allow_local_paths: true,
         ..Default::default()
     });
-    goose_io::GooseDb::open_or_create_local(&path).unwrap();
-    control.reload_workspace(path.to_str(), None).unwrap();
+    control.reload_workspace(dir.path().to_str(), None).unwrap();
     let control = control.session_overlay();
     for (name, id) in [("customers", 42), ("orders", 17)] {
+        let file_path = dir.path().join(format!("{name}.goose"));
         control
             .execute_sql(
-                &format!("CREATE TABLE {name} USING GOOSE AS SELECT {id} AS id"),
+                &format!(
+                    "COPY (SELECT {id} AS id) TO '{}' (FORMAT GOOSE)",
+                    file_path.display()
+                ),
                 None,
             )
             .unwrap();
     }
+    let orders_path = dir.path().join("orders.goose");
     control
         .catalog
-        .with_session_mut_for_test(|session| {
-            session.register_goose("customers", &path, Some("orders"))
-        })
+        .with_session_mut_for_test(|session| session.register_goose("customers", &orders_path))
         .unwrap();
     control
         .execute_sql(
-            "CREATE OR REPLACE TABLE customers USING GOOSE AS SELECT id + 1 AS id FROM customers",
+            &format!(
+                "COPY (SELECT id + 1 AS id FROM customers) TO '{}' (FORMAT GOOSE, MODE OVERWRITE)",
+                orders_path.display()
+            ),
             None,
         )
         .unwrap();
     assert_eq!(
         control
-            .execute_sql("SELECT id FROM customers", Some(1))
+            .execute_sql("SELECT id FROM orders", Some(1))
             .unwrap()
             .rows[0][0],
         serde_json::json!(18)
     );
-    drop(control);
-    let mut reopened = SessionContext::open_goose(&path).unwrap();
-    for (name, id) in [("customers", 42), ("orders", 18)] {
-        let goose_dataframe::SqlOutput::Rows { batches, .. } = reopened
-            .execute_etl_sql(&format!("SELECT id FROM {name}"))
-            .unwrap()
-        else {
-            panic!("expected rows");
-        };
-        assert_eq!(batches[0].get_row(0)[0], goose_ir::ScalarValue::Int64(id));
-    }
 }
 
 #[test]

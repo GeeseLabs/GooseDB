@@ -36,7 +36,8 @@ use goose_vector::Vector;
 
 use super::IcebergTableSource;
 use super::goose_file::IcebergGooseMorsel;
-use crate::goose_db::GooseDb;
+use crate::goose_db::GooseFile;
+use crate::goose_db::GooseFileWriter;
 use crate::goose_db::GooseFragment;
 use crate::goose_db::GooseTableSource;
 use crate::goose_db::GooseWriteOptions;
@@ -621,7 +622,7 @@ fn store_scans_open_goose_catalogs_from_manifest_lengths() {
         let len = std::fs::metadata(crate::local_path_from_location(key).unwrap())
             .unwrap()
             .len();
-        let (start, size) = crate::goose_db::GooseDb::remote_tail_range(len);
+        let (start, size) = crate::goose_db::GooseFile::remote_tail_range(len);
         let first = requests.iter().find(|request| request.key() == key);
         assert_eq!(
             first,
@@ -1087,12 +1088,21 @@ fn goose_stage_payload_preserves_column_summaries() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("t.goose");
     let schema = Schema::new(schema().fields[..2].to_vec());
-    GooseDb::append_batches(&path, "t", &schema, &[batch(&schema, 0..5000)]).unwrap();
-    GooseDb::append_batches(&path, "t", &schema, &[batch(&schema, 5000..9000)]).unwrap();
-    let local = GooseDb::open_or_create_local(&path)
+    let mut writer = GooseFileWriter::create(
+        &path,
+        &schema,
+        GooseWriteOptions {
+            stripe_rows: Some(5000),
+            ..GooseWriteOptions::default()
+        },
+    )
+    .unwrap();
+    writer.write_batch(&batch(&schema, 0..5000)).unwrap();
+    writer.write_batch(&batch(&schema, 5000..9000)).unwrap();
+    writer.finish().unwrap();
+    let local = GooseFile::open_location(&path.to_string_lossy(), Default::default())
         .unwrap()
-        .open_table("t", None)
-        .unwrap();
+        .open_table("t");
     let full = local
         .estimated_scan_input_bytes(Some(&[0, 1]), &[])
         .unwrap();

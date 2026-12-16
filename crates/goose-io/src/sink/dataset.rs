@@ -59,9 +59,6 @@ pub fn validate_sample_target(
     config.validate_dataset_target(&location)?;
     super::validate_partition_columns(config, schema)?;
     match config.format {
-        SinkFormat::Goose => {
-            crate::GooseDb::validate_write_target(&location, config.credentials.clone())?
-        }
         SinkFormat::Iceberg => check_iceberg_directory(config, &[], |location| {
             crate::iceberg::writer::preflight_existing_overwrite(
                 location,
@@ -72,7 +69,7 @@ pub fn validate_sample_target(
                 expected_rows,
             )
         })?,
-        SinkFormat::Parquet | SinkFormat::Csv | SinkFormat::Jsonl
+        SinkFormat::Parquet | SinkFormat::Goose | SinkFormat::Csv | SinkFormat::Jsonl
             if config.write_mode == SinkWriteMode::Overwrite && !config.is_single_file_target() =>
         {
             if crate::is_remote_uri(&location) {
@@ -211,14 +208,21 @@ fn validate_existing(
         return Ok(());
     }
     let parquet = config.format == SinkFormat::Parquet;
+    let goose = config.format == SinkFormat::Goose;
     if config.write_mode == SinkWriteMode::ErrorIfExists {
-        let kind = if parquet { "Parquet" } else { "output" };
+        let kind = if parquet {
+            "Parquet"
+        } else if goose {
+            "Goose"
+        } else {
+            "output"
+        };
         exn::bail!(IoError::cas_conflict(format!(
             "Target remote path '{}' already contains {kind} files",
             redact_uri(target)
         )));
     }
-    if parquet && config.write_mode == SinkWriteMode::Append {
+    if (parquet || goose) && config.write_mode == SinkWriteMode::Append {
         // The parts of a dataset share one layout, so one footer checks it. Opening every
         // part would read one footer per existing file.
         let sample = keys
@@ -226,15 +230,23 @@ fn validate_existing(
             .max()
             .expect("existing keys are not empty")
             .clone();
-        let source = ParquetTableSource::open_locations(
-            "sink_append",
-            vec![sample],
-            config.credentials.clone(),
-        )?;
-        if !source.schema().same_layout(schema) {
-            exn::bail!(IoError::data_corruption(
-                "Parquet APPEND schema does not match the existing remote dataset"
-            ));
+        let matches = if parquet {
+            let source = ParquetTableSource::open_locations(
+                "sink_append",
+                vec![sample],
+                config.credentials.clone(),
+            )?;
+            source.schema().same_layout(schema)
+        } else {
+            let file =
+                crate::goose_db::GooseFile::open_location(&sample, config.credentials.clone())?;
+            file.schema().same_layout(schema)
+        };
+        if !matches {
+            let label = if parquet { "Parquet" } else { "Goose" };
+            exn::bail!(IoError::data_corruption(format!(
+                "{label} APPEND schema does not match the existing remote dataset"
+            )));
         }
     }
     Ok(())
@@ -247,10 +259,15 @@ pub(super) fn prepare_remote(
     target: &str,
 ) -> exn::Result<(), IoError> {
     let parquet = config.format == SinkFormat::Parquet;
+    let goose = config.format == SinkFormat::Goose;
     if config.is_single_file_target() {
         if config.write_mode == SinkWriteMode::Append {
             let ext = config.part_file_extension();
-            let hint = if parquet { " or Iceberg format" } else { "" };
+            let hint = if parquet || goose {
+                " or Iceberg format"
+            } else {
+                ""
+            };
             exn::bail!(IoError::data_corruption(format!(
                 "Cannot APPEND to a single .{ext} file; use a directory target{hint}"
             )));
@@ -260,7 +277,13 @@ pub(super) fn prepare_remote(
             let t = target.to_owned();
             crate::run_io(async move { st.file_len(&t).await }).is_ok()
         } {
-            let label = if parquet { "Parquet file" } else { "file" };
+            let label = if parquet {
+                "Parquet file"
+            } else if goose {
+                "Goose file"
+            } else {
+                "file"
+            };
             exn::bail!(IoError::cas_conflict(format!(
                 "Target remote {label} already exists: '{}'",
                 redact_uri(target)
@@ -313,12 +336,17 @@ pub(super) fn commit_remote(
         remote_artifacts.push(uri.clone());
     }
     let parquet = config.format == SinkFormat::Parquet;
+    let goose = config.format == SinkFormat::Goose;
     let empty_part = || -> exn::Result<(Vec<u8>, Option<ParquetEncodeReport>), IoError> {
         if parquet {
             let writer =
                 AdaptiveParquetWriter::new_in_memory(schema, config.encoder.clone(), None)?;
             let (bytes, summary) = writer.finish_to_vec()?;
             Ok((bytes, Some(summary.encode_report)))
+        } else if goose {
+            let bytes =
+                crate::goose_db::empty_goose_file_bytes(schema, &config.goose_write_options())?;
+            Ok((bytes, None))
         } else {
             let writer = TextPartWriter::new_in_memory(schema, config.format)?;
             let (bytes, _, _) = writer.finish_to_vec()?;
@@ -345,7 +373,7 @@ pub(super) fn commit_remote(
     let mut existing_keys = existing_keys(config, &store, trimmed)?;
     existing_keys.retain(|k| !preuploaded.contains(k));
     validate_existing(config, trimmed, &existing_keys, schema)?;
-    if parquet
+    if (parquet || goose)
         && config.write_mode == SinkWriteMode::Append
         && !existing_keys.is_empty()
         && staged_files.is_empty()
@@ -361,11 +389,51 @@ pub(super) fn commit_remote(
             staged_files,
             existing_keys,
             remote_artifacts,
-            allow_empty_part_on_empty: parquet || config.write_mode != SinkWriteMode::Append,
+            allow_empty_part_on_empty: parquet
+                || goose
+                || config.write_mode != SinkWriteMode::Append,
             keep_encode_reports: parquet,
         },
         empty_part,
     )
+}
+
+fn first_local_goose_file(dir: &Path) -> exn::Result<Option<PathBuf>, IoError> {
+    let mut stack = vec![dir.to_path_buf()];
+    let mut found: Option<PathBuf> = None;
+    while let Some(cur) = stack.pop() {
+        let entries = match crate::local_io::read_dir(&cur) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(crate::local_access_error(&cur, e).into()),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|e| crate::local_access_error(&cur, e))?;
+            let path = entry.path();
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(crate::glob_hive::hidden_entry)
+            {
+                continue;
+            }
+            let ft = entry
+                .file_type()
+                .map_err(|e| crate::local_access_error(&path, e))?;
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("goose"))
+                && found.as_ref().is_none_or(|prev| &path > prev)
+            {
+                found = Some(path);
+            }
+        }
+    }
+    Ok(found)
 }
 
 pub(super) fn commit_local(
@@ -375,11 +443,21 @@ pub(super) fn commit_local(
 ) -> exn::Result<SinkCommitSummary, IoError> {
     let target = &config.target_path;
     let parquet = config.format == SinkFormat::Parquet;
+    let goose = config.format == SinkFormat::Goose;
     let empty_part = |path: &Path| -> exn::Result<(u64, Option<ParquetEncodeReport>), IoError> {
         if parquet {
             let summary =
                 AdaptiveParquetWriter::new(path, schema, config.encoder.clone())?.finish()?;
             Ok((summary.bytes_written, Some(summary.encode_report)))
+        } else if goose {
+            let summary = crate::goose_db::GooseFile::write_batches(
+                path,
+                schema,
+                &[],
+                config.goose_write_options(),
+                SinkWriteMode::Overwrite,
+            )?;
+            Ok((summary.file_bytes, None))
         } else {
             let (_, _, bytes) =
                 TextPartWriter::new_file(path, schema, config.format)?.finish_file()?;
@@ -413,7 +491,7 @@ pub(super) fn commit_local(
         )));
     }
     if target.is_file() {
-        let message = if parquet && config.write_mode == SinkWriteMode::Append {
+        let message = if (parquet || goose) && config.write_mode == SinkWriteMode::Append {
             "Cannot APPEND to a non-directory file"
         } else {
             "Target directory path is an existing file"
@@ -426,13 +504,28 @@ pub(super) fn commit_local(
     if config.write_mode == SinkWriteMode::Overwrite {
         validate_local_dir_overwrite_target(config)?;
     }
-    if parquet && target.exists() && config.write_mode == SinkWriteMode::Append {
-        let existing = discover_parquet_files(target)?;
-        if !existing.is_empty() {
-            let source = ParquetTableSource::open("sink_append", existing)?;
-            if !source.schema().same_layout(schema) {
+    if (parquet || goose) && target.exists() && config.write_mode == SinkWriteMode::Append {
+        if parquet {
+            let existing = discover_parquet_files(target)?;
+            if !existing.is_empty() {
+                let source = ParquetTableSource::open("sink_append", existing)?;
+                if !source.schema().same_layout(schema) {
+                    exn::bail!(IoError::data_corruption(
+                        "Parquet APPEND schema does not match the existing dataset"
+                    ));
+                }
+                if staged_files.is_empty() {
+                    return Ok(empty_append(config, target.clone()));
+                }
+            }
+        } else if let Some(sample) = first_local_goose_file(target)? {
+            let file = crate::goose_db::GooseFile::open_location(
+                &sample.to_string_lossy(),
+                config.credentials.clone(),
+            )?;
+            if !file.schema().same_layout(schema) {
                 exn::bail!(IoError::data_corruption(
-                    "Parquet APPEND schema does not match the existing dataset"
+                    "Goose APPEND schema does not match the existing dataset"
                 ));
             }
             if staged_files.is_empty() {
@@ -443,7 +536,7 @@ pub(super) fn commit_local(
     commit_local_dir_atomic(
         config,
         staged_files,
-        parquet || config.write_mode != SinkWriteMode::Append,
+        parquet || goose || config.write_mode != SinkWriteMode::Append,
         parquet,
         empty_part,
     )

@@ -368,15 +368,6 @@ impl WorkspaceSpec {
                     plugin(driver)?;
                     reference(auth)?;
                 }
-                CatalogSpec::Goose {
-                    uri,
-                    auth,
-                    read_only,
-                    ..
-                } => {
-                    reference(auth)?;
-                    check_uri(uri, *read_only, &posture)?;
-                }
                 CatalogSpec::Iceberg {
                     uri,
                     auth,

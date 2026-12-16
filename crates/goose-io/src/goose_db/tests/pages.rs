@@ -28,14 +28,14 @@ fn v2_page_level_zone_map_pruning_skips_pages_and_saves_bytes() {
         .map(|i| ScalarValue::Utf8(format!("payload-row-{i:08}-{}", "x".repeat(48))))
         .collect();
     let data = batch(&schema, &[ks, payloads]);
-    GooseDb::append_batches(&path, "t", &schema, std::slice::from_ref(&data)).unwrap();
+    write_single(&path, &schema, std::slice::from_ref(&data));
 
     let db = inspect(&path);
-    assert_eq!(db.format_version(), VERSION);
+    assert_eq!(db.format_version(), FILE_VERSION);
     assert!(db.page_index_bytes() > 0);
 
     // Full scan baseline.
-    let src_full = db.open_table("t", None).unwrap();
+    let src_full = db.open_table("t");
     let (m_full, _) = src_full.plan_morsels(None, &[], 4096).unwrap();
     assert_eq!(m_full.len(), 1);
     let full_rows: usize = m_full
@@ -49,7 +49,7 @@ fn v2_page_level_zone_map_pruning_skips_pages_and_saves_bytes() {
     assert_eq!(full_metrics.pruned_pages, 0);
 
     // Selective filter touching only page 0 (k < 1000): skips 15/16 pages!
-    let src_sel = db.open_table("t", None).unwrap();
+    let src_sel = db.open_table("t");
     let filter = goose_ir::col("k").lt(Expr::Literal(ScalarValue::Int64(1000)));
     let (m_sel, _) = src_sel
         .plan_morsels(None, std::slice::from_ref(&filter), 4096)
@@ -104,17 +104,10 @@ fn v2_fsst_encoded_domain_eq_and_prefix_like_pushdown() {
         })
         .collect();
     let data = batch(&schema, &[ids, urls.clone()]);
-    GooseDb::append_batches(&path, "web", &schema, std::slice::from_ref(&data)).unwrap();
+    write_single(&path, &schema, std::slice::from_ref(&data));
 
     let db = inspect(&path);
-    let url_col = db
-        .catalog
-        .table("web")
-        .unwrap()
-        .stripe(0)
-        .unwrap()
-        .column(1)
-        .unwrap();
+    let url_col = db.view().stripe(0).unwrap().column(1).unwrap();
     assert!(
         url_col.paged_meta().unwrap().fsst.is_some(),
         "expected FSST table on URL column"
@@ -125,7 +118,7 @@ fn v2_fsst_encoded_domain_eq_and_prefix_like_pushdown() {
         ScalarValue::Utf8(s) => s.clone(),
         _ => unreachable!(),
     };
-    let src_eq = db.open_table("web", None).unwrap();
+    let src_eq = db.open_table("web");
     let eq_filter = goose_ir::col("url").eq(Expr::Literal(ScalarValue::Utf8(target_str.clone())));
     let (m_eq, _) = src_eq
         .plan_morsels(None, std::slice::from_ref(&eq_filter), 4096)
@@ -141,7 +134,7 @@ fn v2_fsst_encoded_domain_eq_and_prefix_like_pushdown() {
     assert_eq!(eq_batches[0].get_row(0)[0], ScalarValue::Int64(12_345));
 
     // 2. Prefix LIKE pushdown (prefix-only FSST decode).
-    let src_pfx = db.open_table("web", None).unwrap();
+    let src_pfx = db.open_table("web");
     let pfx_filter = Expr::ScalarFunction {
         func: goose_ir::ScalarFunc::Like,
         args: vec![
@@ -180,13 +173,11 @@ fn v2_dict_bitpack_predicate_and_page_crc_corruption() {
         .collect();
     let vs: Vec<ScalarValue> = (0..n).map(|i| ScalarValue::Int64(i as i64)).collect();
     let data = batch(&schema, &[flags, vs]);
-    GooseDb::append_batches(&path, "d", &schema, std::slice::from_ref(&data)).unwrap();
+    write_single(&path, &schema, std::slice::from_ref(&data));
 
     let db = inspect(&path);
     let flag_paged = db
-        .catalog
-        .table("d")
-        .unwrap()
+        .view()
         .stripe(0)
         .unwrap()
         .column(0)
@@ -195,7 +186,7 @@ fn v2_dict_bitpack_predicate_and_page_crc_corruption() {
         .unwrap();
     assert!(flag_paged.dict.is_some());
 
-    let src = db.open_table("d", None).unwrap();
+    let src = db.open_table("d");
     let filter = goose_ir::col("flag").eq(Expr::Literal(ScalarValue::Utf8("RAIL".into())));
     let (morsels, _) = src
         .plan_morsels(None, std::slice::from_ref(&filter), 4096)
@@ -212,7 +203,7 @@ fn v2_dict_bitpack_predicate_and_page_crc_corruption() {
     let page_off = flag_paged.data_offset as usize;
     raw[page_off] ^= 0x40;
     std::fs::write(&path, raw).unwrap();
-    let corrupted = inspect(&path).open_table("d", None).unwrap();
+    let corrupted = inspect(&path).open_table("d");
     let (morsels, _) = corrupted.plan_morsels(None, &[], 4096).unwrap();
     let err = corrupted.read_morsel(&morsels[0], 4096).unwrap_err();
     assert_eq!(err.code, ErrorCode::DataCorruption);
@@ -236,8 +227,8 @@ fn v2_full_range_uint64_round_trips_through_plain_pages() {
     let ks: Vec<ScalarValue> = (0..n).map(|i| ScalarValue::Int64(i as i64)).collect();
     let us: Vec<ScalarValue> = (0..n).map(value).collect();
     let data = batch(&schema, &[ks, us]);
-    GooseDb::append_batches(&path, "t", &schema, std::slice::from_ref(&data)).unwrap();
-    let src = inspect(&path).open_table("t", None).unwrap();
+    write_single(&path, &schema, std::slice::from_ref(&data));
+    let src = inspect(&path).open_table("t");
     let collect = |filters: &[Expr]| {
         let (morsels, _) = src.plan_morsels(None, filters, 4096).unwrap();
         let mut rows = Vec::new();
@@ -280,10 +271,10 @@ fn shared_v2_col_metas_reject_malformed_coalesce_windows() {
         .collect();
     let vs: Vec<ScalarValue> = (0..n).map(|i| ScalarValue::Int64(i as i64)).collect();
     let data = batch(&schema, &[flags, vs]);
-    GooseDb::append_batches(&path, "d", &schema, std::slice::from_ref(&data)).unwrap();
+    write_single(&path, &schema, std::slice::from_ref(&data));
 
     let db = inspect(&path);
-    let stripe = db.catalog.table("d").unwrap().stripe(0).unwrap();
+    let stripe = db.view().stripe(0).unwrap();
     let columns: Vec<ColumnChunkMeta> = (0..schema.len())
         .map(|i| stripe.column(i).unwrap().to_owned_meta().unwrap())
         .collect();
@@ -293,7 +284,7 @@ fn shared_v2_col_metas_reject_malformed_coalesce_windows() {
         check_coalesce_whole_col(&good),
         usize::try_from(good.storage_bytes()).ok()
     );
-    let src = db.open_table("d", None).unwrap();
+    let src = db.open_table("d");
     let load = |columns: &[ColumnChunkMeta]| {
         let shared = SharedStripeMeta {
             cols: parking_lot::Mutex::new(vec![None; columns.len()]),
@@ -504,58 +495,45 @@ fn extension_type_fallback_kv_metadata_and_advisory_write_options() {
             ],
         ],
     );
-    GooseDb::append_batches(&path, "geo", &schema, std::slice::from_ref(&data)).unwrap();
-    let db = inspect(&path);
-    let mut owned = db.catalog.materialize_owned().unwrap();
-    // Attach file-, table-, field-, and column-chunk-level KV metadata, an unknown Extension
-    // logical type on `payload` backed by Binary, and an unrecognized write hint!
-    owned.metadata.insert("file.owner".into(), "goose".into());
-    let tbl = owned.tables.get_mut("geo").unwrap();
-    tbl.metadata.insert("sort_key".into(), "id".into());
-    tbl.schema.fields[1].logical_type = GooseLogicalType::Extension {
-        name: "geo.wkb.v99".into(),
-        metadata: Some("crs=EPSG:4326".into()),
-    };
-    tbl.schema.fields[1]
-        .metadata
-        .insert("unit".into(), "wkb".into());
-    tbl.stripes[0].columns[1]
-        .metadata
-        .insert("custom_stat".into(), "ok".into());
-    tbl.options.compression = Some("future_codec_v9".into());
-
-    let mut out = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&path)
-        .unwrap();
-    out.seek(SeekFrom::End(0)).unwrap();
-    let fb_bytes = encode_snapshot(&owned).unwrap();
-    let mut admitted = crate::local_io::AdmittedFile::new(out).unwrap();
-    publish_local(&mut admitted, db.root.generation + 1, &fb_bytes).unwrap();
-    drop(admitted);
+    write_single(&path, &schema, std::slice::from_ref(&data));
+    // Attach file-, field-, and column-chunk-level KV metadata, an unknown Extension logical type
+    // on `payload` backed by Binary, and an unrecognized write hint.
+    rewrite_v3_footer(&path, |f| {
+        f.metadata.insert("file.owner".into(), "goose".into());
+        f.metadata.insert("sort_key".into(), "id".into());
+        f.schema.fields[1].logical_type = GooseLogicalType::Extension {
+            name: "geo.wkb.v99".into(),
+            metadata: Some("crs=EPSG:4326".into()),
+        };
+        f.schema.fields[1]
+            .metadata
+            .insert("unit".into(), "wkb".into());
+        f.stripes[0].columns[1]
+            .metadata
+            .insert("custom_stat".into(), "ok".into());
+        f.options.compression = Some("future_codec_v9".into());
+    });
 
     // Reopen: unknown write option warns & ignores, unknown Extension reads as Binary,
-    // and all 3 levels of KV metadata roundtrip intact!
+    // and all KV metadata roundtrip intact!
     let reopened = inspect(&path);
+    let view = reopened.view();
     assert_eq!(
-        reopened
-            .catalog
-            .file_metadata
-            .get("file.owner")
-            .map(String::as_str),
+        view.metadata.get("file.owner").map(String::as_str),
         Some("goose")
     );
-    let loc = &reopened.catalog.tables["geo"];
-    assert_eq!(loc.metadata.get("sort_key").map(String::as_str), Some("id"));
     assert_eq!(
-        loc.schema.fields[1]
+        view.metadata.get("sort_key").map(String::as_str),
+        Some("id")
+    );
+    assert_eq!(
+        view.schema.fields[1]
             .metadata
             .get("unit")
             .map(String::as_str),
         Some("wkb")
     );
-    let got = scan(&reopened.open_table("geo", None).unwrap());
+    let got = scan(&reopened.open_table("geo"));
     assert_eq!(got, [data]);
 
     // Reserved nested List type in schema fails explicitly as unsupported (never panics).
@@ -608,7 +586,7 @@ fn mixed_stripe_filter_on_non_paged_column_returns_matching_rows() {
     fragment.write_batch(&data).unwrap();
     std::fs::write(&path, fragment.finish().unwrap().0.into_inner()).unwrap();
 
-    let src = inspect(&path).open_table("data", None).unwrap();
+    let src = inspect(&path).open_table("data");
     let filter = goose_ir::col("k").eq(Expr::Literal(ScalarValue::Int64(4_500)));
     let (morsels, _) = src.plan_morsels(None, &[filter], 4096).unwrap();
     let rows: Vec<RowVector> = morsels
@@ -644,11 +622,11 @@ fn table_level_hll_merges_accurately_across_stripes_and_timestamps_store_nanos()
             ));
         }
         let b = batch(&schema, &[ks, ts]);
-        GooseDb::append_batches(&path, "t", &schema, std::slice::from_ref(&b)).unwrap();
         all_batches.push(b);
     }
+    write_multi_stripe(&path, &schema, &all_batches, GooseWriteOptions::default());
     let db = inspect(&path);
-    let src = db.open_table("t", None).unwrap();
+    let src = db.open_table("t");
     let ndv = src.distinct_estimate("k").unwrap().costing_value();
     assert!(
         (16_000..=24_000).contains(&ndv),

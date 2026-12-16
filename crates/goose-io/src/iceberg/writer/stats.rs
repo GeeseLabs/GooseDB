@@ -264,11 +264,11 @@ pub(crate) fn compute_goose_file_stats(
     schema: &Schema,
     ice_schema: &IcebergSchema,
 ) -> exn::Result<ParquetFooterStats, IoError> {
-    let db = crate::goose_db::GooseDb::inspect_location(
+    let file = crate::goose_db::GooseFile::open_location(
         &path.to_string_lossy(),
         crate::credentials::StorageCredentials::default(),
     )?;
-    let table = db.open_table("staged", None)?;
+    let table = file.open_table("staged");
     let file_schema = goose_vector::TableSource::schema(&table).clone();
     goose_file_stats(
         table.total_rows()?,

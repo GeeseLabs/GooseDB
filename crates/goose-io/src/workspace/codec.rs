@@ -263,11 +263,10 @@ pub(super) fn infer_catalogs(value: &mut Value) {
             let Some(uri) = catalog.get("uri").and_then(Value::as_str) else {
                 continue;
             };
-            let kind = if uri.ends_with(".goose") {
-                "goose"
-            } else if !uri.is_empty()
+            let kind = if !uri.is_empty()
                 && !uri.contains("://")
                 && !uri.contains(':')
+                && !crate::goose_db::is_goose_location(uri)
                 && (uri.ends_with('/') || Path::new(uri).extension().is_none())
             {
                 "directory"

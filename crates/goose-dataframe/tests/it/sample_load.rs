@@ -143,7 +143,7 @@ fn workspace_preserves_implicit_sample_and_requires_delegated_credentials() {
     );
     for (kind, uri, auth) in [
         ("iceberg_rest", "https://catalog.example", "passthrough"),
-        ("goose", "s3://example/db.goose", "oidc_sts"),
+        ("directory", "s3://example/warehouse", "oidc_sts"),
     ] {
         let details = if auth == "oidc_sts" {
             "role_arn='arn:aws:iam::123456789012:role/reader'\nregion='us-east-1'"
@@ -170,29 +170,31 @@ read_only=false"#
 
 #[test]
 fn writable_sample_alias_shadows_the_builtin_until_detach() {
-    let path = std::env::temp_dir().join(format!("{}.goose", goose_io::new_run_id()));
+    let dir = std::env::temp_dir().join(format!("sample-alias-{}", goose_io::new_run_id()));
+    std::fs::create_dir_all(&dir).unwrap();
     let mut ctx = SessionContext::new();
     ctx.edit_workspace(&format!(
         r#"[catalogs.sample]
-type="goose"
+type="directory"
 uri="{}"
 read_only=false"#,
-        path.to_string_lossy().replace('\\', "\\\\")
+        dir.to_string_lossy().replace('\\', "\\\\")
     ))
     .unwrap();
-    ctx.execute_etl_sql("CREATE TABLE sample.local_data AS SELECT 17 AS id")
+    ctx.execute_etl_sql("CREATE TABLE sample.local_data USING GOOSE AS SELECT 17 AS id")
         .unwrap();
     assert_eq!(
         rows_for(&mut ctx, "SELECT id FROM sample.local_data")[0][0],
         ScalarValue::Int64(17)
     );
-    ctx.execute_etl_sql("DROP TABLE sample.local_data").unwrap();
+    ctx.execute_etl_sql("DROP TABLE sample.local_data PURGE")
+        .unwrap();
     ctx.edit_workspace("{}").unwrap();
     assert_eq!(
         rows_for(&mut ctx, "SELECT COUNT(*) FROM sample.tpch.lineitem")[0][0],
         ScalarValue::Int64(60_000)
     );
-    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -290,16 +292,19 @@ fn sample_scan_functions_and_zero_scale_work_under_confined_policy() {
 fn sample_load_writes_goose_directory_and_single_parquet_targets() {
     let mut ctx = SessionContext::new();
     let dir = std::env::temp_dir().join(goose_io::new_run_id());
-    let path = dir.join("dataset.goose");
+    let goose_dir = dir.join("dataset_goose");
     let results = rows_for(
         &mut ctx,
         &format!(
-            "CALL dbgen(0.01, tables = ('region', 'nation'), location = '{}')",
-            path.display()
+            "CALL dbgen(0.01, tables = ('region', 'nation'), format = 'goose', location = '{}')",
+            goose_dir.display()
         ),
     );
     assert_eq!(results[1][2].to_string(), "goose");
-    let mut reopened = SessionContext::open_goose(&path).unwrap();
+    let mut reopened = SessionContext::new();
+    reopened
+        .register_goose("nation", goose_dir.join("nation"))
+        .unwrap();
     assert_eq!(
         rows_for(&mut reopened, "SELECT count(*) FROM nation")[0][0],
         ScalarValue::Int64(25)
@@ -344,25 +349,6 @@ fn sample_load_rejects_invalid_destinations_and_qualifies_active_database() {
 
     let root = std::env::temp_dir().join(goose_io::new_run_id());
     std::fs::create_dir_all(&root).unwrap();
-    let container = root.join("dataset.goose");
-    ctx.edit_workspace(&format!(
-        r#"[defaults]
-use="container"
-[catalogs.container]
-type="goose"
-uri="{}"
-read_only=false"#,
-        container.to_string_lossy().replace('\\', "\\\\")
-    ))
-    .unwrap();
-    assert!(
-        ctx.execute_etl_sql("CALL dbgen(0, table = 'region', schema = alternate)")
-            .unwrap_err()
-            .message
-            .contains("no writable default location")
-    );
-    assert!(!container.exists());
-
     ctx.edit_workspace(&format!(
         r#"[defaults]
 use="lake"

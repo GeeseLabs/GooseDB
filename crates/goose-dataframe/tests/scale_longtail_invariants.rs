@@ -448,7 +448,7 @@ fn wide_projection_and_dictionary_fallback_preserve_predicates() {
             native.display()
         ))
         .unwrap();
-    files.register_goose("native", native, None).unwrap();
+    files.register_goose("native", native).unwrap();
     for predicate in [
         format!("s = '{}'", key(9999)),
         format!("s IN ('{}','{}')", key(1), key(9999)),

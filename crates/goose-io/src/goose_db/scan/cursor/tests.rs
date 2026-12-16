@@ -19,9 +19,12 @@ use goose_vector::TableSource;
 
 use super::aggregate::WIDE_DECIMAL_RADIX;
 use super::*;
-use crate::goose_db::GooseDb;
+use crate::credentials::StorageCredentials;
+use crate::goose_db::GooseFile;
+use crate::goose_db::GooseWriteOptions;
 use crate::goose_db::Schema;
 use crate::goose_db::scan::with_goose_delete_positions;
+use crate::sink::SinkWriteMode;
 
 #[test]
 fn roaring64_deletion_vectors_skip_deleted_pages_and_mask_pushed_aggregates_and_rows() {
@@ -50,10 +53,18 @@ fn roaring64_deletion_vectors_skip_deleted_pages_and_mask_pushed_aggregates_and_
         ],
     )
     .unwrap();
-    GooseDb::append_batches(&path, "t", &schema, &[batch]).unwrap();
+    GooseFile::write_batches(
+        &path,
+        &schema,
+        &[batch],
+        GooseWriteOptions::default(),
+        SinkWriteMode::Overwrite,
+    )
+    .unwrap();
 
-    let db = GooseDb::open_or_create_local(&path).unwrap();
-    let src = db.open_table("t", None).unwrap();
+    let db =
+        GooseFile::open_location(&path.to_string_lossy(), StorageCredentials::default()).unwrap();
+    let src = db.open_table("t");
     let (morsels, _) = src.plan_morsels(None, &[], 4096).unwrap();
 
     // Delete the entire first 4096-row page plus every 7th row in the remaining pages.
@@ -206,8 +217,16 @@ fn filter_column_feeding_projection_or_pushed_aggregate_is_read_once() {
         ],
     )
     .unwrap();
-    GooseDb::append_batches(&path, "t", &schema, &[batch]).unwrap();
-    let db = GooseDb::open_or_create_local(&path).unwrap();
+    GooseFile::write_batches(
+        &path,
+        &schema,
+        &[batch],
+        GooseWriteOptions::default(),
+        SinkWriteMode::Overwrite,
+    )
+    .unwrap();
+    let db =
+        GooseFile::open_location(&path.to_string_lossy(), StorageCredentials::default()).unwrap();
 
     // `discount BETWEEN 0.05 AND 0.07` keeps part of every page, so no page is certified.
     let filter = goose_ir::Expr::Between {
@@ -227,7 +246,7 @@ fn filter_column_feeding_projection_or_pushed_aggregate_is_read_once() {
         ]
     };
     let run_agg = |projection: &[usize], aggs: &[ScanAggSpec], scales: &[i8]| {
-        let src = db.open_table("t", None).unwrap();
+        let src = db.open_table("t");
         let (morsels, _) = src
             .plan_morsels(Some(projection), std::slice::from_ref(&filter), 4096)
             .unwrap();
@@ -290,7 +309,7 @@ fn filter_column_feeding_projection_or_pushed_aggregate_is_read_once() {
     assert_eq!(agg_bytes, filter_only_bytes);
 
     // A projected filter column keeps the filter-stage selection and decodes each page once.
-    let src = db.open_table("t", None).unwrap();
+    let src = db.open_table("t");
     let (morsels, _) = src
         .plan_morsels(Some(&[0, 1]), std::slice::from_ref(&filter), 4096)
         .unwrap();

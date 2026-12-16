@@ -325,8 +325,9 @@ async fn mounted_catalog_is_visible_to_http() {
     use goose_control::http_post_json;
 
     let root = std::env::temp_dir().join(goose_io::new_run_id());
-    let db = root.join("ledger.goose");
+    let db = root.join("ledger");
     let lake = root.join("warehouse");
+    std::fs::create_dir_all(&db).unwrap();
     std::fs::create_dir_all(&lake).unwrap();
     let coordinator = FullCoord::start(None, 1, false).await;
     let dead_rest = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -353,7 +354,7 @@ async fn mounted_catalog_is_visible_to_http() {
                 r#"[defaults]
 use="ledger"
 [catalogs.ledger]
-type="goose"
+type="directory"
 uri="{}"
 read_only=false
 [catalogs.lake]
@@ -384,7 +385,10 @@ read_only=false"#,
         )
         .unwrap();
     session
-        .execute_sql("CREATE TABLE ledger.entries AS SELECT 7 AS id", None)
+        .execute_sql(
+            "CREATE TABLE ledger.entries USING GOOSE AS SELECT 7 AS id",
+            None,
+        )
         .unwrap();
     let base = &coordinator.http_url;
     let get = |path: &str| format!("{base}{path}");
@@ -482,38 +486,40 @@ read_only=false"#,
         let report: serde_json::Value = serde_json::from_slice(&report.body).unwrap();
         assert_eq!(report["format"], format);
         assert!(report["table"]["schema_fields"].is_array());
-        let report = crate::common::run_job(
-            &get("/api/v1/jobs"),
-            &json!({"sql":format!("OPTIMIZE TABLE {name} (DRY_RUN true)")}),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            report.status,
-            200,
-            "{}",
-            String::from_utf8_lossy(&report.body)
-        );
-        let report: serde_json::Value = serde_json::from_slice(&report.body).unwrap();
-        assert_eq!(report["rows"][0][1], format);
-        assert_eq!(report["rows"][0][6], true);
+        if format == "iceberg" {
+            let report = crate::common::run_job(
+                &get("/api/v1/jobs"),
+                &json!({"sql":format!("OPTIMIZE TABLE {name} (DRY_RUN true)")}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                report.status,
+                200,
+                "{}",
+                String::from_utf8_lossy(&report.body)
+            );
+            let report: serde_json::Value = serde_json::from_slice(&report.body).unwrap();
+            assert_eq!(report["rows"][0][1], format);
+            assert_eq!(report["rows"][0][6], true);
+        }
     }
     coordinator
         .control
         .reload_workspace(
             None,
             Some(&crate::common::workspace(&format!(
-                r#"[catalogs.ledger]
-type="goose"
+                r#"[catalogs.lake]
+type="directory"
 uri="{}"
 read_only=true"#,
-                db.display()
+                lake.display()
             ))),
         )
         .unwrap();
     let refused = crate::common::run_job(
         &get("/api/v1/jobs"),
-        &json!({"sql":"OPTIMIZE TABLE ledger.entries"}),
+        &json!({"sql":"OPTIMIZE TABLE lake.events"}),
     )
     .await
     .unwrap();
@@ -522,7 +528,7 @@ read_only=true"#,
         serde_json::from_slice::<serde_json::Value>(&refused.body).unwrap()["error_code"],
         "access_denied"
     );
-    let retired = http_post_json(&get("/api/v1/tables/ledger.entries/compact"), &json!({}))
+    let retired = http_post_json(&get("/api/v1/tables/lake.events/compact"), &json!({}))
         .await
         .unwrap();
     assert_eq!(retired.status, 404);

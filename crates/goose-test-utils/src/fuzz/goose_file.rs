@@ -17,18 +17,21 @@
 //!
 //! Nearly every byte of a `.goose` file is covered by a CRC32, so plain byte mutations stop at the
 //! first checksum. Inputs are therefore applied as edits to a valid seed file whose checksums are
-//! then re-sealed with [`reseal_checksums`], so the edited bytes reach the decoders behind them.
+//! then re-sealed with [`reseal_trailer_checksums`], so the edited bytes reach the decoders behind
+//! them.
 
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
-use goose_io::GooseDb;
+use goose_io::GooseFile;
+use goose_io::GooseWriteOptions;
 use goose_io::IoError;
 use goose_io::SimulatedObjectStore;
 use goose_io::SimulatedObjectStoreConfig;
 use goose_io::credentials::StorageCredentials;
-use goose_io::goose_db::reseal_checksums;
+use goose_io::goose_format::file::reseal_trailer_checksums;
+use goose_io::sink::SinkWriteMode;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
@@ -80,7 +83,7 @@ pub fn decode_depth(data: &[u8]) -> Depth {
     } else {
         (Depth::Rejected, apply_edits(seed_file(), data))
     };
-    let sealed = reseal_checksums(&image).map_or(Depth::Rejected, |sealed| {
+    let sealed = reseal_trailer_checksums(&image).map_or(Depth::Rejected, |sealed| {
         read_image(&dir.join("sealed.goose"), &sealed)
     });
     raw.max(sealed)
@@ -102,7 +105,7 @@ fn apply_edits(seed: &[u8], edits: &[u8]) -> Vec<u8> {
 fn read_image(path: &Path, bytes: &[u8]) -> Depth {
     std::fs::write(path, bytes).expect("write fuzz input");
     let location = path.to_string_lossy();
-    let local = read_all(GooseDb::inspect_location(
+    let local = read_all(GooseFile::open_location(
         &location,
         StorageCredentials::default(),
     ));
@@ -113,35 +116,28 @@ fn read_image(path: &Path, bytes: &[u8]) -> Depth {
         total_bandwidth_mb_s: 0.0,
         ..SimulatedObjectStoreConfig::default()
     }));
-    let remote = read_all(GooseDb::inspect_with_store(&location, store));
+    let remote = read_all(GooseFile::open_with_store(&location, store));
     local.max(remote)
 }
 
-fn read_all(db: exn::Result<GooseDb, IoError>) -> Depth {
-    let Ok(db) = db else {
+fn read_all(file: exn::Result<GooseFile, IoError>) -> Depth {
+    let Ok(file) = file else {
         return Depth::Rejected;
     };
-    let _ = db.storage_stats();
-    let Ok(tables) = db.tables() else {
-        return Depth::Rejected;
-    };
+    let schema = file.schema().clone();
+    let _ = file.sort_keys();
+    let _ = file.page_index_bytes();
     let mut depth = Depth::Opened;
-    for (name, schema) in tables {
-        let _ = db.table_sort_keys(&name);
-        let Ok(source) = db.open_table(name.clone(), Some(&name)) else {
-            continue;
-        };
-        assert_eq!(source.schema(), &schema);
-        let _ = source.prepare_statistics();
-        let _ = source.estimated_row_count();
-        for field in &schema.fields {
-            let _ = source.column_stats(&field.name);
-            let _ = source.integer_bounds(&field.name);
-            let _ = source.distinct_estimate(&field.name);
-        }
-        let Ok((morsels, _)) = source.plan_morsels(None, &[], BATCH_ROWS) else {
-            continue;
-        };
+    let source = file.open_table("seed");
+    assert_eq!(source.schema(), &schema);
+    let _ = source.prepare_statistics();
+    let _ = source.estimated_row_count();
+    for field in &schema.fields {
+        let _ = source.column_stats(&field.name);
+        let _ = source.integer_bounds(&field.name);
+        let _ = source.distinct_estimate(&field.name);
+    }
+    if let Ok((morsels, _)) = source.plan_morsels(None, &[], BATCH_ROWS) {
         for morsel in morsels.iter().take(MAX_MORSELS) {
             depth = Depth::Scanned;
             if let Ok(batches) = source.read_morsel(morsel, BATCH_ROWS) {
@@ -153,13 +149,14 @@ fn read_all(db: exn::Result<GooseDb, IoError>) -> Depth {
                 }
             }
         }
-        // A projected scan with a pushed-down filter takes the page-pruning and selective
-        // decoding paths.
+    }
+    // A projected scan with a pushed-down filter takes the page-pruning and selective
+    // decoding paths.
+    if !schema.fields.is_empty() && schema.fields[0].data_type == DataType::Int64 {
         let filter = goose_ir::col(&schema.fields[0].name)
             .gt(Expr::Literal(ScalarValue::Int64(SEED_ROWS as i64 / 2)));
-        if schema.fields[0].data_type == DataType::Int64
-            && let Ok((morsels, _)) =
-                source.plan_morsels(Some(&[0]), std::slice::from_ref(&filter), BATCH_ROWS)
+        if let Ok((morsels, _)) =
+            source.plan_morsels(Some(&[0]), std::slice::from_ref(&filter), BATCH_ROWS)
         {
             for morsel in morsels.iter().take(MAX_MORSELS) {
                 let _ = source.read_morsel(morsel, BATCH_ROWS);
@@ -175,11 +172,15 @@ fn seed_file() -> &'static [u8] {
         let dir = TestDir::new("fuzz-goose-seed");
         let path = dir.join("seed.goose");
         let (schema, batch) = seed_batch(SEED_ROWS);
-        GooseDb::append_batches(&path, "events", &schema, std::slice::from_ref(&batch))
-            .expect("write seed table");
-        GooseDb::append_batches(&path, "copy", &schema, &[batch.slice(0, 64)])
-            .expect("write second table");
-        std::fs::read(&path).expect("read seed database")
+        GooseFile::write_batches(
+            &path,
+            &schema,
+            &[batch.clone(), batch.slice(0, 64)],
+            GooseWriteOptions::default(),
+            SinkWriteMode::Overwrite,
+        )
+        .expect("write seed file");
+        std::fs::read(&path).expect("read seed file")
     })
 }
 

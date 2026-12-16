@@ -171,11 +171,9 @@ fn missing_tables_suggest_visible_neighbors() {
 fn catalog_discovery_across_mounts_and_private_session_tables() {
     let root = std::env::temp_dir().join(goose_io::new_run_id());
     std::fs::create_dir(&root).unwrap();
-    let db = Database::open(
-        root.join("ledger.goose").to_str().unwrap(),
-        Default::default(),
-    )
-    .unwrap();
+    let ledger = root.join("ledger");
+    std::fs::create_dir(&ledger).unwrap();
+    let db = Database::open(ledger.to_str().unwrap(), Default::default()).unwrap();
     let s = db.session(Default::default()).unwrap();
     let folder = root.join("files");
     std::fs::create_dir(&folder).unwrap();

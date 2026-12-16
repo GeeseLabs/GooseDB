@@ -45,7 +45,6 @@ auth:
 catalogs:
   lake: {type: iceberg_rest, uri: https://lake.example, auth: api, limits: {max_scan_bytes: 512 MiB}}
   local: {type: directory, uri: data}
-  native: {type: goose, uri: a.goose}
   demo: {type: sample, dataset: market, sf: 0.5, seed: 22}
   custom: {type: plugin, driver: ext, options: {modes: [1, 2], flag: true}}
 tables:
@@ -165,7 +164,7 @@ fn rejects_unknown_keys_versions_and_invalid_values() {
         "catalogs: {c: {type: directory, uri: p, limits: {max_inflight_reads: 0}}}",
         "tables: {t: {uri: p, auth: missing}}",
         "tables: {t: {uri: []}}",
-        "catalogs: {c: {type: goose, uri: a, auth: missing}}",
+        "catalogs: {c: {type: directory, uri: a, auth: missing}}",
         "views: {'': {sql: 'select 1'}}",
         "defaults: {stage_execution_mode: fast}",
         "catalogs: {s: {type: sample, dataset: tpch, sf: -1}}",
@@ -518,7 +517,7 @@ fn draft_schema_is_closed_and_all_references_resolve() {
             .as_array()
             .unwrap()
             .len(),
-        9
+        7
     );
     assert_eq!(
         schema["$defs"]["ProfileOverlay"]["additionalProperties"],
@@ -709,9 +708,7 @@ defaults:
 #[test]
 fn optional_version_and_catalog_inference() {
     let spec = parse_str(
-        r#"[catalogs.db]
-uri="data.goose"
-[catalogs.lake]
+        r#"[catalogs.lake]
 uri="./lake"
 "#,
         Toml,
@@ -719,13 +716,10 @@ uri="./lake"
     .unwrap();
     assert_eq!(spec.version, 1);
     assert!(matches!(
-        spec.catalogs["db"],
-        super::CatalogSpec::Goose { .. }
-    ));
-    assert!(matches!(
         spec.catalogs["lake"],
         super::CatalogSpec::Directory { .. }
     ));
+    assert!(parse_str("[catalogs.db]\nuri='data.goose'", Toml).is_err());
     assert!(parse_str("[catalogs.lake]\nuri='s3://bucket/path'", Toml).is_err());
 }
 

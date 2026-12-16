@@ -20,7 +20,6 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Arc;
 
-use goose_io::GooseDb;
 use goose_io::IcebergTableSource;
 use goose_io::IoError;
 use goose_io::child_uri;
@@ -148,10 +147,6 @@ impl RuntimeContext {
             _ => None,
         }
     }
-}
-
-pub(super) fn native_namespace(namespace: Option<&str>) -> bool {
-    namespace.is_none_or(|ns| matches!(ns, "main" | "default"))
 }
 
 pub(super) fn directory_table_id(namespace: Option<&str>, name: &str) -> TableIdentifier {
@@ -358,23 +353,6 @@ impl SessionContext {
                 };
                 (Arc::new(source), location, StorageCredentials::default())
             }
-            MountKind::Goose => {
-                if !native_namespace(namespace) {
-                    return Ok(None);
-                }
-                let credentials = self.mount_credentials(mount, &mount.source)?;
-                let db = match GooseDb::inspect_location(&mount.source, credentials.clone()) {
-                    Ok(database) => database,
-                    Err(error) if error.code == ErrorCode::TableNotFound => return Ok(None),
-                    Err(error) => return Err(error),
-                };
-                let source = match db.open_table(name, Some(table)) {
-                    Ok(source) => source,
-                    Err(error) if error.code == ErrorCode::TableNotFound => return Ok(None),
-                    Err(error) => return Err(error),
-                };
-                (Arc::new(source), mount.source.clone(), credentials)
-            }
             MountKind::Directory => {
                 return self.open_directory_table(mount, namespace, table, name, check);
             }
@@ -455,13 +433,6 @@ impl SessionContext {
     pub(super) fn read_only_mount_overlaps(&self, location: &str) -> exn::Result<bool, IoError> {
         for mount in self.runtime.mounts().iter().filter(|mount| mount.read_only) {
             if location_within_directory(&mount.source, location) {
-                return Ok(true);
-            }
-            #[cfg(unix)]
-            if mount.kind == MountKind::Goose
-                && let Some(identity) = local_file_identity(location)?
-                && local_file_identity(&mount.source)? == Some(identity)
-            {
                 return Ok(true);
             }
         }
@@ -604,14 +575,8 @@ impl SessionContext {
         alias: &str,
         resolved: &MountedTable,
     ) -> bool {
-        let physical = resolved
-            .source
-            .as_any()
-            .downcast_ref::<goose_io::GooseTableSource>()
-            .map(|source| source.physical_table_name());
         let matches = |target: &goose_sql::SinkTableTarget| {
             goose_io::same_storage_location(&target.path, &resolved.location)
-                && target.options.goose_table.as_deref() == physical
         };
         self.sink_mount(name).as_deref() == Some(alias)
             && self.registered_target(name).as_ref().is_some_and(matches)
@@ -731,19 +696,6 @@ impl SessionContext {
                                 .map(|table| ((*table).to_owned(), dataset.as_str().to_owned())),
                         );
                     }
-                }
-            }
-            MountKind::Goose => {
-                if !native_namespace(namespace) {
-                    return Ok(Vec::new());
-                }
-                for (name, _) in GooseDb::inspect_location(
-                    &mount.source,
-                    self.mount_credentials(mount, &mount.source)?,
-                )?
-                .tables()?
-                {
-                    names.insert((name, namespace.unwrap_or("main").to_owned()));
                 }
             }
             MountKind::Directory => {
@@ -1106,10 +1058,7 @@ fn contains_child_tables(path: &Path) -> exn::Result<bool, IoError> {
             continue;
         }
         let dir = entry.file_type().map_err(access_error)?.is_dir();
-        if (dir
-            && !goose_io::hive_partition(&name)
-            && !matches!(name.as_ref(), "data" | "metadata"))
-            || (!dir && goose_io::goose_db::is_goose_location(&name))
+        if dir && !goose_io::hive_partition(&name) && !matches!(name.as_ref(), "data" | "metadata")
         {
             return Ok(true);
         }

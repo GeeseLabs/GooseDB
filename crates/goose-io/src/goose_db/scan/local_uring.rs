@@ -29,7 +29,6 @@ use super::GooseTableSource;
 use super::cursor::open_goose_morsel_cursor;
 use super::prefetch::check_coalesce_whole_col;
 use crate::IoError;
-use crate::goose_db::root::LocationReader;
 use crate::local_scan::LocalUringDriver;
 use crate::pread::PreadFile;
 use crate::uring::ColumnRangeReq;
@@ -40,19 +39,27 @@ pub(super) struct GooseLocalPrefetcher {
 }
 
 pub(super) fn create_goose_local_prefetchers(
-    reader: &LocationReader,
+    files: &[super::GooseOpenedFile],
     num_drivers: usize,
 ) -> Vec<Box<dyn LocalScanPrefetcher>> {
-    LocalUringDriver::acquire_for_files(reader.as_local().map(|file| file.as_ref()), num_drivers)
-        .into_iter()
-        .map(|driver| Box::new(GooseLocalPrefetcher { driver }) as Box<dyn LocalScanPrefetcher>)
-        .collect()
+    LocalUringDriver::acquire_for_files(
+        files
+            .iter()
+            .filter_map(|f| f.reader.as_local().map(|p| p.as_ref())),
+        num_drivers,
+    )
+    .into_iter()
+    .map(|driver| Box::new(GooseLocalPrefetcher { driver }) as Box<dyn LocalScanPrefetcher>)
+    .collect()
 }
 
 impl GooseTableSource {
-    /// The local file this source reads, or `None` when it reads object storage.
+    /// The local file this source reads when single-file, or `None` for object storage /
+    /// multi-file.
     pub(crate) fn local_file(&self) -> Option<&PreadFile> {
-        self.reader.as_local().map(|file| file.as_ref())
+        (self.files.len() == 1)
+            .then(|| self.files[0].reader.as_local().map(|file| file.as_ref()))
+            .flatten()
     }
 }
 
@@ -122,10 +129,7 @@ fn plan_local_morsel_prefetch(gm: &GooseMorsel) -> Option<(&PreadFile, Vec<Colum
         return None;
     }
     let pread = gm.source_ctx.reader.as_local()?;
-    let sv = gm
-        .catalog
-        .stripe_by_loc(gm.stripe_run, gm.stripe_local_idx)
-        .ok()?;
+    let sv = gm.file.stripe(gm.stripe_idx).ok()?;
     let active_local = gm.active_output_local_cols();
     if active_local.is_empty() && gm.stages.is_empty() {
         return None;

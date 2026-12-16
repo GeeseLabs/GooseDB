@@ -232,12 +232,6 @@ impl Binding<'_> {
                 read_only,
                 ..
             } => self.mount(name, "directory", uri, auth.as_deref(), *read_only),
-            CatalogSpec::Goose {
-                uri,
-                auth,
-                read_only,
-                ..
-            } => self.mount(name, "goose", uri, auth.as_deref(), *read_only),
             CatalogSpec::IcebergRest {
                 uri,
                 auth,

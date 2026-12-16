@@ -18,7 +18,7 @@ use std::io;
 use std::path::Path;
 use std::path::PathBuf;
 
-use goose_io::GooseDb;
+use goose_io::SinkWriteMode;
 use goose_io::workspace::ViewSpec;
 use goose_io::workspace::WorkspaceSpec;
 use serde_json::Value;
@@ -112,20 +112,7 @@ pub fn add_inputs(
         let reader = crate::inspect::reader(&path)
             .ok_or_else(|| CliError::invalid_arg("Unsupported input format"))?;
         let file = name.replace('\'', "''");
-        let source = if reader == "read_goose" {
-            let tables = GooseDb::inspect_location(name, Default::default())
-                .map_err(CliError::from_io)?
-                .tables()
-                .map_err(CliError::from_io)?;
-            let [(table, _)] = tables.as_slice() else {
-                exn::bail!(CliError::invalid_arg(
-                    "Expected a single-table input. Use read_goose to select a table."
-                ));
-            };
-            format!("read_goose('{file}', '{}')", table.replace('\'', "''"))
-        } else {
-            format!("{reader}('{file}')")
-        };
+        let source = format!("{reader}('{file}')");
         spec.views.insert(
             alias,
             ViewSpec {
@@ -153,8 +140,15 @@ pub fn save(dir: &Path, sql: &str, result: &QueryOutput) -> io::Result<()> {
     }
     let stage = evidence::staging_dir(dir, ".draft-")?;
     let file = stage.path().join("result.goose");
-    GooseDb::append_batches(&file, "result", &result.schema, &result.batches)
-        .map_err(|_| io::Error::other("Cannot write scratch result"))?;
+    goose_io::write_goose_file(
+        &file,
+        &result.schema,
+        &result.batches,
+        Default::default(),
+        &[],
+        SinkWriteMode::Overwrite,
+    )
+    .map_err(|_| io::Error::other("Cannot write scratch result"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

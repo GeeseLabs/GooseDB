@@ -404,7 +404,7 @@ impl SinkConfig {
         if self.is_custom() || !remote {
             policy.check_write_path(location)?;
         }
-        if !remote && (self.is_custom() || self.format != SinkFormat::Goose) {
+        if !remote {
             policy.check_contained_write_path(&local_path_from_location(location)?)?;
         }
         Ok(())
@@ -460,7 +460,7 @@ impl SinkConfig {
                 ext.eq_ignore_ascii_case("jsonl") || ext.eq_ignore_ascii_case("ndjson")
             }
             SinkFormat::Csv => ext.eq_ignore_ascii_case("csv"),
-            SinkFormat::Goose => true,
+            SinkFormat::Goose => ext.eq_ignore_ascii_case("goose"),
             SinkFormat::Iceberg | SinkFormat::Memory | SinkFormat::Custom => false,
         }
     }
@@ -791,7 +791,7 @@ pub fn prepare_remote_sink(config: &SinkConfig, schema: &Schema) -> exn::Result<
     let trimmed = target_loc.trim_end_matches('/');
     let store = OpenDalObjectStore::from_uri(trimmed, config.credentials.clone())?;
     match config.format {
-        SinkFormat::Parquet | SinkFormat::Jsonl | SinkFormat::Csv => {
+        SinkFormat::Parquet | SinkFormat::Goose | SinkFormat::Jsonl | SinkFormat::Csv => {
             dataset::prepare_remote(config, schema, &store, trimmed)?
         }
         SinkFormat::Iceberg => {
@@ -815,7 +815,6 @@ pub fn prepare_remote_sink(config: &SinkConfig, schema: &Schema) -> exn::Result<
                 )?;
             }
         }
-        SinkFormat::Goose => (),
         SinkFormat::Memory => exn::bail!(IoError::invalid_sql("Memory sink requires a session")),
         SinkFormat::Custom => exn::bail!(IoError::internal("Missing custom sink driver")),
     }
@@ -879,7 +878,7 @@ fn sweep_uncommitted_remote_run_objects(
             }
             (prefix.clone(), true, format!("{prefix}/"), false)
         }
-        _ if format == SinkFormat::Goose || config.is_single_file_target() => {
+        _ if config.is_single_file_target() => {
             let Ok(prefix) = remote_single_file_staging_prefix(trimmed, run_id) else {
                 return;
             };
@@ -2236,14 +2235,13 @@ fn collect_and_validate_staged_files(
                 let uri = sf.remote_uri.as_deref().ok_or_else(|| {
                     IoError::internal("Remote sink requires a remote staged object")
                 })?;
-                let belongs =
-                    if config.format == SinkFormat::Goose || config.is_single_file_target() {
-                        let staged = remote_single_file_staging_prefix(trimmed_target, staging_id)?;
-                        uri.strip_prefix(&staged) == Some(sf.relative_path.as_str())
-                            && rel.components().count() == 1
-                    } else {
-                        uri == trimmed_target || uri.starts_with(&target_prefix)
-                    };
+                let belongs = if config.is_single_file_target() {
+                    let staged = remote_single_file_staging_prefix(trimmed_target, staging_id)?;
+                    uri.strip_prefix(&staged) == Some(sf.relative_path.as_str())
+                        && rel.components().count() == 1
+                } else {
+                    uri == trimmed_target || uri.starts_with(&target_prefix)
+                };
                 if !belongs {
                     exn::bail!(IoError::internal(
                         "Remote staged sink URI does not belong to target location"
@@ -2292,9 +2290,8 @@ fn commit_sink_remote(
     match config.format {
         SinkFormat::Custom => exn::bail!(IoError::internal("Missing custom sink driver")),
         SinkFormat::Memory => exn::bail!(IoError::invalid_sql("Memory sink requires a session")),
-        SinkFormat::Goose => commit_goose(config, schema, staged_files, Some(target_location)),
         SinkFormat::Iceberg => commit_iceberg_remote(config, target_location, schema, staged_files),
-        SinkFormat::Parquet | SinkFormat::Jsonl | SinkFormat::Csv => {
+        SinkFormat::Parquet | SinkFormat::Goose | SinkFormat::Jsonl | SinkFormat::Csv => {
             dataset::commit_remote(config, target_location, schema, staged_files)
         }
     }
@@ -2312,83 +2309,11 @@ fn commit_sink_inner(
     match config.format {
         SinkFormat::Custom => exn::bail!(IoError::internal("Missing custom sink driver")),
         SinkFormat::Memory => exn::bail!(IoError::invalid_sql("Memory sink requires a session")),
-        SinkFormat::Goose => commit_goose(config, schema, staged_files, None),
         SinkFormat::Iceberg => commit_iceberg(config, schema, staged_files),
-        SinkFormat::Parquet | SinkFormat::Jsonl | SinkFormat::Csv => {
+        SinkFormat::Parquet | SinkFormat::Goose | SinkFormat::Jsonl | SinkFormat::Csv => {
             dataset::commit_local(config, schema, staged_files)
         }
     }
-}
-
-/// Physical table name for a native COPY without an explicit TABLE option.
-pub fn default_goose_table_name(path: &Path) -> String {
-    path.file_stem()
-        .and_then(|name| name.to_str())
-        .map(|name| {
-            name.chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() || c == '_' {
-                        c.to_ascii_lowercase()
-                    } else {
-                        '_'
-                    }
-                })
-                .collect::<String>()
-        })
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "data".into())
-}
-
-fn commit_goose(
-    config: &SinkConfig,
-    schema: &Schema,
-    fragments: Vec<StagedDataFile>,
-    remote: Option<&str>,
-) -> exn::Result<SinkCommitSummary, IoError> {
-    if !config.partition_by.is_empty() {
-        exn::bail!(IoError::invalid_sql(
-            "PARTITION BY is unsupported for Goose tables"
-        ));
-    }
-    let default_name = default_goose_table_name(&config.target_path);
-    let table = crate::goose_db::GooseDestination {
-        name: config.table_name.as_deref().unwrap_or(&default_name),
-        aliases: config.goose_aliases.as_deref(),
-    };
-    let options = config.goose_write_options();
-    options.validate_for_schema(schema)?;
-    match remote {
-        Some(uri) => crate::goose_db::commit_goose_remote(
-            uri,
-            table,
-            schema,
-            config.write_mode,
-            &options,
-            config.credentials.clone(),
-            &fragments,
-        )?,
-        None => crate::goose_db::commit_goose_local(
-            &config.target_path,
-            table,
-            schema,
-            config.write_mode,
-            &options,
-            &fragments,
-        )?,
-    }
-    Ok(SinkCommitSummary {
-        target_path: config.target_path.clone(),
-        format: SinkFormat::Goose,
-        custom_driver: None,
-        write_mode: config.write_mode,
-        rows_written: fragments.iter().map(|f| f.rows_written).sum(),
-        files_written: 1,
-        bytes_written: fragments.iter().map(|f| f.bytes_written).sum(),
-        output_files: vec![config.target_path.clone()],
-        format_version: None,
-        snapshot_id: None,
-        encode_reports: Vec::new(),
-    })
 }
 
 fn commit_iceberg_remote(
@@ -2602,7 +2527,7 @@ mod goose_memory_tests {
         let (make, used) = pool(usize::MAX / 2, 64 << 20);
         let mut part = in_memory_part(&schema);
         let mut memory = GooseMemory::new(&make, &schema).unwrap();
-        assert_eq!(used.load(Ordering::Acquire), memory.retained(&part));
+        assert_eq!(used.load(Ordering::Acquire), memory.fixed);
 
         let batch = rows(1, 1);
         let written = memory
