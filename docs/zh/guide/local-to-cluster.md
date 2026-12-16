@@ -19,7 +19,7 @@ source: /guide/local-to-cluster
 ```sh
 cargo build --locked -p goose-cli -p goose-dataframe
 server_dir=$(mktemp -d)
-printf 'mount prod sample "tpch"\n' > "$server_dir/Goosefile"
+printf '[catalogs.prod]\ntype="sample"\ndataset="tpch"\n' > "$server_dir/Goosefile"
 target/debug/goose serve -w "$server_dir/Goosefile" --http 127.0.0.1:8080
 ```
 
@@ -31,7 +31,7 @@ target/debug/goose serve -w "$server_dir/Goosefile" --http 127.0.0.1:8080
 export PATH="$PWD/target/debug:$PATH"
 export PYTHONPATH="$PWD/python/src"
 cd "$(mktemp -d)"
-printf 'mount prod remote "sg"\n' > Goosefile
+printf '[catalogs.prod]\ntype="remote"\ncompute="sg"\n' > Goosefile
 ```
 
 在同一终端运行下面的命令。第一次连接直接挂载样例，第二次连接读取客户端的 `Goosefile`。两次查询使用同一个 `query` 变量。
@@ -43,7 +43,7 @@ from pathlib import Path
 import pygoose
 
 query = "SELECT r_regionkey AS k FROM prod.region ORDER BY k"
-with pygoose.connect(workspace='mount prod sample "tpch"') as db:
+with pygoose.connect(workspace='[catalogs.prod]\ntype="sample"\ndataset="tpch"') as db:
     print(db.sql(query).fetchall())
 
 with pygoose.connect(workspace="Goosefile", compute={"sg": "http://127.0.0.1:8080"}) as db:

@@ -16,7 +16,7 @@ use std::io;
 use std::io::IsTerminal;
 use std::io::Write;
 
-use goose_io::workspace::WorkspacePosture;
+use goose_io::workspace::TrustPosture as WorkspacePosture;
 use goose_io::workspace::WorkspaceSpec;
 use reqwest::Client;
 use reqwest::Method;
@@ -140,7 +140,7 @@ pub struct Remote {
     token: Option<String>,
     workspace: WorkspaceSpec,
     baseline: WorkspaceSpec,
-    layers: goose_io::workspace::SessionSettings,
+    layers: crate::workspace::SessionSettings,
 }
 
 pub(crate) fn coordinator_url(endpoint: &str) -> exn::Result<Url, CliError> {
@@ -186,9 +186,9 @@ impl Remote {
     }
 
     pub fn with_workspace(mut self, spec: WorkspaceSpec) -> exn::Result<Self, CliError> {
-        spec.validate(WorkspacePosture::RemoteUntrusted)
+        spec.validate_resources(WorkspacePosture::RemoteUntrusted)
             .map_err(CliError::from_io)?;
-        self.layers.baseline = spec.settings.clone();
+        self.layers.baseline = spec.defaults.clone();
         self.baseline = spec.clone();
         self.workspace = spec;
         Ok(self)
@@ -397,7 +397,7 @@ impl Remote {
                 .trim_end()
                 .strip_prefix(".settings")
                 && matches!(key.trim(), "" | "stage_execution_mode")
-                && !current.settings.contains_key("stage_execution_mode")
+                && current.defaults.stage_execution_mode.is_none()
             {
                 let validated = self
                     .call(
@@ -1084,7 +1084,7 @@ mod workspace_edits {
                 stream.read_exact(&mut body).await.unwrap();
                 let body: Value = serde_json::from_slice(&body).unwrap();
                 let (status, response) = if first.contains("/workspaces/validate ") {
-                    if body["settings"]["stage_execution_mode"] == "auto" {
+                    if body["defaults"]["stage_execution_mode"] == "auto" {
                         (
                             "400 Bad Request",
                             json!({"error":"stage_execution_mode rejected by coordinator"}),
@@ -1094,7 +1094,7 @@ mod workspace_edits {
                     }
                 } else {
                     assert!(first.starts_with("POST /api/v1/jobs "));
-                    submissions.push(body["workspace"]["settings"]["stage_execution_mode"].clone());
+                    submissions.push(body["workspace"]["defaults"]["stage_execution_mode"].clone());
                     (
                         "200 OK",
                         json!({"job_id":format!("job_{}", submissions.len())}),
@@ -1110,8 +1110,7 @@ mod workspace_edits {
             submissions
         });
         let mut base = WorkspaceSpec::default();
-        base.settings
-            .insert("stage_execution_mode".into(), json!("interactive"));
+        base.defaults.stage_execution_mode = Some("interactive".into());
         let mut remote = Remote::from_endpoint_and_token(&format!("http://{address}"), None)
             .unwrap()
             .with_workspace(base)

@@ -289,7 +289,12 @@ fn test_dataframe_sink_and_etl_sql_closed_loop() {
     std::fs::create_dir_all(&warehouse).unwrap();
     let mut ctx = SessionContext::new();
     ctx.edit_workspace(&format!(
-        r#"mount main directory "{}"; use main"#,
+        r#"[defaults]
+use="main"
+[catalogs.main]
+type="directory"
+uri="{}"
+read_only=false"#,
         warehouse.to_string_lossy().replace('\\', "\\\\")
     ))
     .unwrap();

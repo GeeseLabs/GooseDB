@@ -24,7 +24,7 @@ use goose_control::split_sql_statement_ranges;
 use goose_dataframe::Database;
 use goose_dataframe::DatabaseOptions;
 use goose_dataframe::Session;
-use goose_io::workspace::WorkspacePosture;
+use goose_io::workspace::TrustPosture as WorkspacePosture;
 use goose_io::workspace::WorkspaceSpec;
 use parking_lot::Mutex;
 
@@ -40,10 +40,6 @@ use crate::repl;
 use crate::workspace;
 
 pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
-    if let Some(path) = args.init_workspace {
-        workspace::init(&path)?;
-        return crate::output::stderr_line(format_args!("Created {}", path.display()));
-    }
     if args.shorthand_directory && !io::stdin().is_terminal() {
         use std::io::BufRead;
         if io::stdin()
@@ -479,7 +475,7 @@ struct LocalSql {
     compute: ComputeConnections,
     session: Session,
     baseline: WorkspaceSpec,
-    layers: Mutex<goose_io::workspace::SessionSettings>,
+    layers: Mutex<workspace::SessionSettings>,
     catalog: Mutex<Option<(fastant::Instant, repl::CatalogSnapshot)>>,
 }
 
@@ -490,8 +486,8 @@ impl LocalSql {
             .map_err(CliError::from_dataframe)?;
         Ok(Arc::new(Self {
             compute,
-            layers: Mutex::new(goose_io::workspace::SessionSettings {
-                baseline: session.workspace().settings,
+            layers: Mutex::new(workspace::SessionSettings {
+                baseline: session.workspace().defaults,
                 ..Default::default()
             }),
             baseline: session.workspace(),
@@ -657,7 +653,7 @@ impl LocalSql {
             out,
             |spec| {
                 self.session
-                    .apply_workspace(&spec)
+                    .set_workspace(&spec)
                     .map_err(CliError::from_dataframe)?;
                 self.invalidate_catalog();
                 Ok(())
@@ -715,10 +711,12 @@ impl Connection {
 
     fn label(&self) -> String {
         let (label, db) = match self {
-            Self::Local { sql, label } => (label.clone(), sql.session.workspace().database),
+            Self::Local { sql, label } => {
+                (label.clone(), sql.session.workspace().defaults.database)
+            }
             Self::Remote(cache) => (
                 format!("remote:{}", cache.remote.label()),
-                cache.remote.workspace().database.clone(),
+                cache.remote.workspace().defaults.database.clone(),
             ),
         };
         format!("{label}/{}", db.as_deref().unwrap_or("default"))
@@ -900,11 +898,11 @@ fn run_interactive_repl(
             Connection::Remote(cache) => cache.remote.workspace().clone(),
         };
         let mut names = workspace
-            .mounts
+            .catalogs
             .keys()
             .map(String::as_str)
             .collect::<Vec<_>>();
-        if !workspace.mounts.contains_key("sample") {
+        if !workspace.catalogs.contains_key("sample") {
             names.push("sample");
         }
         crate::output::stderr_line(format_args!(
@@ -985,9 +983,15 @@ mod tests {
     #[test]
     fn embedded_warehouse_kind_and_explain_display() {
         let catalog = local("https://catalog.example");
-        assert_eq!(catalog.baseline.mounts["main"].kind, "iceberg_rest");
+        assert!(matches!(
+            catalog.baseline.catalogs["main"],
+            goose_io::workspace::CatalogSpec::IcebergRest { .. }
+        ));
         let native = local("https://catalog.example/data.GOOSE?version=1");
-        assert_eq!(native.baseline.mounts["main"].kind, "goose");
+        assert!(matches!(
+            native.baseline.catalogs["main"],
+            goose_io::workspace::CatalogSpec::Goose { .. }
+        ));
         let sql = local(":memory:");
         for mode in ["EXPLAIN", "EXPLAIN VERBOSE", "EXPLAIN ANALYZE"] {
             let query = format!("{mode} SELECT 'https://example.invalid/data?view=fixture' AS uri");

@@ -240,7 +240,7 @@ impl ClientSettings {
             opts.workspace.clone(),
             file.client.workspace.clone(),
             endpoint.is_none() && !opts.no_workspace,
-        );
+        )?;
         let mut rows = Vec::new();
         let name = named.as_ref().map_or("none", |v| v.value.as_str());
         let name_source = named.as_ref().map_or("default", |v| v.source.as_str());

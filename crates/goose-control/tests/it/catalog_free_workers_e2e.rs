@@ -252,7 +252,12 @@ async fn zero_manifest_get_worker_iceberg_v3_vended_sts_and_hive_csv_jsonl_e2e()
         .reload_workspace(
             None,
             Some(&crate::common::workspace(&format!(
-                r#"mount remote iceberg_rest "{rest_url}"; use remote.lake"#
+                r#"[defaults]
+use="remote.lake"
+[catalogs.remote]
+type="iceberg_rest"
+uri="{rest_url}"
+read_only=false"#
             ))),
         )
         .unwrap();
@@ -1616,7 +1621,12 @@ fn parquet_keeps_ctas_options_on_insert_after_catalog_refresh() {
 fn native_directory(work: &Path) -> ControlPlane {
     let control = common::local_coordinator(2, u64::MAX);
     let workspace = common::workspace(&format!(
-        r#"mount files directory "{}"; use files"#,
+        r#"[defaults]
+use="files"
+[catalogs.files]
+type="directory"
+uri="{}"
+read_only=false"#,
         work.display()
     ));
     control.reload_workspace(None, Some(&workspace)).unwrap();
@@ -1668,7 +1678,12 @@ fn native_copy_invalidates_another_sessions_registered_reader() {
     let work = TestDir::new("native_session_copy");
     let control = common::local_coordinator(2, u64::MAX);
     let workspace = common::workspace(&format!(
-        r#"mount files directory "{}"; use files"#,
+        r#"[defaults]
+use="files"
+[catalogs.files]
+type="directory"
+uri="{}"
+read_only=false"#,
         work.display()
     ));
     control.reload_workspace(None, Some(&workspace)).unwrap();

@@ -147,17 +147,24 @@ with pygoose.connect(memory_limit_bytes=512 * 1024 * 1024, read_only=True) as db
 
 Declare mounts and scoped secrets in `./Goosefile` (autoloaded by `goose sql`), then validate before running:
 
-```hcl
-use lake
+```toml
+[auth.prod_s3]
+type = "s3"
+scope = "s3://company-lake/"
+region = "us-east-1"
+access_key_id.env = "AWS_ACCESS_KEY_ID"
+secret_access_key.env = "AWS_SECRET_ACCESS_KEY"
 
-secret lake_s3 s3 {
-  region            = "us-east-1"
-  access_key_id     = env("AWS_ACCESS_KEY_ID")
-  secret_access_key = env("AWS_SECRET_ACCESS_KEY")
-}
+[defaults]
+use = "lake"
 
-mount raw  directory "./events" { read_only = true }
-mount lake iceberg   "s3://my-bucket/warehouse" { auth = secret.lake_s3 }
+[catalogs.raw]
+uri = "./events"
+
+[catalogs.lake]
+type = "iceberg"
+uri = "./warehouse"
+read_only = false
 ```
 
 ```sh

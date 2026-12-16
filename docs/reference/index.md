@@ -1,11 +1,11 @@
 ---
 title: Reference
-description: Complete technical reference for GooseDB SQL, built-in functions, CLI, Workspace DSL, Python and C11 clients, file formats, HTTP API, metrics, Web Console, and terminology.
+description: Complete technical reference for GooseDB SQL, built-in functions, CLI, Goosefile, Python and C11 clients, file formats, HTTP API, metrics, Web Console, and terminology.
 ---
 
 # Reference
 
-Technical specifications for GooseDB's SQL dialect, built-in functions, `goose` CLI, `Goosefile` Workspace DSL, embedded and remote clients, storage formats, HTTP Jobs API, and terminology.
+Technical specifications for GooseDB's SQL dialect, built-in functions, `goose` CLI, `Goosefile` Goosefile, embedded and remote clients, storage formats, HTTP Jobs API, and terminology.
 
 ## Stability & Contracts
 
@@ -28,7 +28,7 @@ Technical specifications for GooseDB's SQL dialect, built-in functions, `goose` 
 | Page | Covers |
 | --- | --- |
 | [CLI Reference (`goose`)](./cli.md) | All 8 subcommands (`sql`, `serve`, `worker`, `profile`, `config`, `job`, `flock`, `workspace`), flags, `goose.toml`, output modes, exit codes, and REPL dot-commands |
-| [Workspace DSL (`Goosefile`)](./workspace-dsl.md) | Declarative mounts, scoped secrets, session settings, and `TrustedHost` vs `RemoteUntrusted` security boundaries |
+| [Goosefile (`Goosefile`)](./workspace-dsl.md) | Declarative mounts, scoped secrets, session settings, and `TrustedHost` vs `RemoteUntrusted` security boundaries |
 
 ## Client SDKs & Embedded ABI
 

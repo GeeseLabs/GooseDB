@@ -97,7 +97,7 @@ export function WorkspaceDrawer({
               value={workspace}
               onChange={onWorkspaceChange}
               onCheck={() => onInspectWorkspace(false)}
-              placeholderText='mount lake iceberg "s3://bucket/warehouse"'
+              placeholderText={'[catalogs.lake]\ntype = "iceberg"\nuri = "s3://bucket/warehouse"'}
             />
           )}
           {wsPlanOpen && wsPlan && (

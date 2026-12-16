@@ -210,7 +210,7 @@ class RemoteTest(unittest.TestCase):
 
     def test_remote_parameters_workspace_progress_and_types(self):
         with patch("pygoose._ffi.library", side_effect=AssertionError("unexpected native load")):
-            with self.connect(workspace="use sample.tpch") as db:
+            with self.connect(workspace="[defaults]\nuse='sample.tpch'") as db:
                 self.assertEqual(db.sql("SELECT COUNT(*) FROM region").fetchall(), [(5,)])
                 job = db.submit("SELECT $n AS n, CAST('123456789012345.67' AS DECIMAL(20,2)) AS d, "
                                 "CAST(NULL AS VARCHAR) AS s, TIMESTAMP '2020-01-02 03:04:05' AS t",
@@ -235,8 +235,8 @@ class RemoteTest(unittest.TestCase):
                     db.submit("SELECT 1")
 
     def test_remote_typed_bindings_and_workspace_edits(self):
-        with self.connect(workspace='mount data sample "sample://market"; use data') as db:
-            db.apply_workspace("unmount data; use sample.tpch")
+        with self.connect(workspace='[catalogs.data]\ntype="sample"\ndataset="market"\n[defaults]\nuse="data"') as db:
+            db.apply_workspace("[defaults]\nuse='sample.tpch'")
             self.assertEqual(db.sql("SELECT COUNT(*) FROM region").fetchone(), (5,))
             for value in [float("nan"), float("inf"), float("-inf")]:
                 with self.assertRaisesRegex(ValueError, "Non-finite numeric parameter"):
@@ -342,13 +342,13 @@ class PlacementTest(unittest.TestCase):
         if cls.binary is None:
             raise unittest.SkipTest("build the goose CLI or set GOOSE_BIN for placement integration tests")
         cls.token = "placement-test-fixture"
-        cls.endpoint, stop = _start_coordinator(cls.binary, cls.token, workspace='mount prod sample "tpch"')
+        cls.endpoint, stop = _start_coordinator(cls.binary, cls.token, workspace='[catalogs.prod]\ntype="sample"\ndataset="tpch"')
         cls.addClassCleanup(stop)
 
     def connect(self):
         remote = goose.connect(self.endpoint, token=self.token)
         self.addCleanup(remote.close)
-        return goose.connect(workspace='mount prod remote "sg"', compute={"sg": remote})
+        return goose.connect(workspace='[catalogs.prod]\ntype="remote"\ncompute="sg"', compute={"sg": remote})
 
     def test_on_demand_coordinator_lifecycle_with_read_only_identity(self):
         config = """
@@ -373,7 +373,7 @@ class PlacementTest(unittest.TestCase):
 
         @contextmanager
         def start():
-            endpoint, stop = _start_coordinator(self.binary, config=config, workspace='mount prod sample "tpch"')
+            endpoint, stop = _start_coordinator(self.binary, config=config, workspace='[catalogs.prod]\ntype="sample"\ndataset="tpch"')
             events.append("start")
             try:
                 with goose.connect(endpoint, token=lambda: token) as remote:
@@ -383,7 +383,7 @@ class PlacementTest(unittest.TestCase):
                 events.append("stop")
 
         query = "SELECT count(*) FROM prod.region"
-        workspace = 'mount prod remote "lake"'
+        workspace = '[catalogs.prod]\ntype="remote"\ncompute="lake"'
         with OnDemandCompute(start) as pool:
             with goose.connect(workspace=workspace, compute={"lake": pool}) as db:
                 self.assertEqual(db.sql("SELECT 1").fetchone(), (1,))
@@ -426,7 +426,7 @@ class PlacementTest(unittest.TestCase):
             with self.assertRaisesRegex(goose.GooseError, "mixes local"):
                 db.sql("SELECT * FROM prod.region, picks")
             with db.session() as child:
-                child.apply_workspace("use prod")
+                child.apply_workspace('[defaults]\nuse="prod"\n[catalogs.prod]\ntype="remote"\ncompute="sg"')
                 job = child.submit("SELECT r_regionkey AS k FROM region WHERE r_regionkey < ? ORDER BY k", [4])
                 reference = json.loads(json.dumps(job.reference))
             self.assertEqual(set(reference), {"job_id", "coordinator_id"})
@@ -444,7 +444,7 @@ class PlacementTest(unittest.TestCase):
     def test_cli_script_detach_and_trust_boundary(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
-            (root / "Goosefile").write_text('mount prod remote "sg"')
+            (root / "Goosefile").write_text('[catalogs.prod]\ntype="remote"\ncompute="sg"')
             (root / "token").write_text(self.token)
             (root / "client.toml").write_text(
                 f'[connection.sg]\nendpoint = "{self.endpoint}"\ntoken_file = "token"\n')

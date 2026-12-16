@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod v2;
+mod workspace;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 #[cfg(unix)]
@@ -31,8 +31,6 @@ use goose_io::mounts::MountKind;
 use goose_io::mounts::MountRegistry;
 use goose_io::mounts::MountSpec;
 use goose_io::secrets::SecretRegistry;
-use goose_io::workspace::WorkspaceParseMode;
-use goose_io::workspace::WorkspacePosture;
 use goose_io::workspace::WorkspaceSpec;
 use goose_ir::ErrorCode;
 use goose_ir::ScalarValue;
@@ -41,7 +39,7 @@ use goose_sample::SampleDataset;
 use goose_sample::SampleMountSpec;
 use goose_sql::ContextStatement;
 use goose_vector::TableSource;
-pub use v2::workspace_limits;
+pub use workspace::workspace_limits;
 
 use super::SessionContext;
 use super::SqlOutput;
@@ -55,8 +53,7 @@ pub struct RuntimeContext {
     namespace: Option<String>,
     settings: BTreeMap<String, String>,
     stage_mode: Option<goose_ir::StageExecutionMode>,
-    workspace: WorkspaceSpec,
-    v2: Option<Arc<v2::BoundWorkspace>>,
+    bound: Option<Arc<workspace::BoundWorkspace>>,
 }
 
 impl std::fmt::Debug for RuntimeContext {
@@ -73,9 +70,11 @@ impl std::fmt::Debug for RuntimeContext {
 
 impl RuntimeContext {
     pub fn read_limits(&self) -> exn::Result<goose_vector::ReadLimits, goose_io::IoError> {
-        let mut limits = self.workspace.read_limits()?;
-        limits.intersect(self.read_limits_v2());
-        Ok(limits)
+        let mut reads = self.bound_read_limits();
+        if let Some(spec) = self.workspace() {
+            reads.intersect(spec.read_limits()?);
+        }
+        Ok(reads)
     }
 
     pub fn mounts(&self) -> &MountRegistry {
@@ -196,9 +195,6 @@ impl SessionContext {
     /// Disallows session SQL from using the host credential or filesystem authority.
     pub fn with_restricted_runtime(mut self, restricted: bool) -> Self {
         self.workspace_baseline = restricted.then(|| self.runtime.clone());
-        if restricted {
-            Arc::make_mut(&mut self.runtime).workspace = WorkspaceSpec::default();
-        }
         self.restricted_runtime = restricted;
         self
     }
@@ -216,11 +212,12 @@ impl SessionContext {
         location: &str,
         restricted: bool,
     ) -> exn::Result<StorageCredentials, IoError> {
-        use goose_io::workspace_v2::TrustPosture;
+        use goose_io::workspace::TrustPosture;
         match self.runtime.workspace_posture() {
             Some(TrustPosture::UntrustedProject { .. }) if goose_io::is_remote_uri(location) => {
                 exn::bail!(IoError::access_denied("Projects may only read local files"));
             }
+            Some(TrustPosture::RemoteUntrusted) if self.restricted_runtime => {}
             Some(TrustPosture::RemoteUntrusted | TrustPosture::UntrustedProject { .. }) => {
                 return Ok(self.default_credentials());
             }
@@ -976,105 +973,34 @@ impl SessionContext {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn edit_workspace(&mut self, dsl: &str) -> exn::Result<(), DataFrameError> {
-        self.apply_workspace_dsl(
-            dsl,
-            WorkspaceParseMode::Interactive,
-            WorkspacePosture::TrustedHost,
-        )
-    }
-
     pub fn workspace(&self) -> &WorkspaceSpec {
-        &self.runtime.workspace
+        static EMPTY: std::sync::LazyLock<WorkspaceSpec> =
+            std::sync::LazyLock::new(WorkspaceSpec::default);
+        self.runtime.workspace().unwrap_or(&EMPTY)
     }
 
-    pub fn apply_workspace_dsl(
+    pub fn apply_workspace_text(
         &mut self,
-        dsl: &str,
-        mode: WorkspaceParseMode,
-        posture: WorkspacePosture,
+        text: &str,
+        posture: goose_io::workspace::TrustPosture,
     ) -> exn::Result<(), DataFrameError> {
-        let _context = self.enter_context();
-        let posture = if self.restricted_runtime {
-            WorkspacePosture::RemoteUntrusted
-        } else {
-            posture
-        };
-        let spec = self
-            .workspace()
-            .overlay_embedded(dsl, mode, posture)
-            .map_err(DataFrameError::from_io)?;
+        let spec =
+            goose_io::workspace::parse_str(text, goose_io::workspace::WorkspaceFormat::sniff(text))
+                .map_err(DataFrameError::from_io)?;
         self.apply_workspace(&spec, posture)
     }
 
-    pub fn apply_workspace(
-        &mut self,
-        spec: &WorkspaceSpec,
-        posture: WorkspacePosture,
-    ) -> exn::Result<(), DataFrameError> {
-        let _context = self.enter_context();
-        let posture = if self.restricted_runtime {
-            WorkspacePosture::RemoteUntrusted
-        } else {
-            posture
-        };
-        spec.validate(posture).map_err(DataFrameError::from_io)?;
-        // A session that runs on this machine for this user may fall back to the
-        // environment's AWS credentials, but only when it opted in; an untrusted
-        // posture never gets them (see `local_session_credentials`).
-        self.default_storage_credentials = goose_io::credentials::local_session_credentials_from(
-            self.default_storage_credentials.clone(),
-            posture,
-        );
-        let mut runtime = self
-            .workspace_baseline
-            .as_deref()
-            .cloned()
-            .unwrap_or_default();
-        for (name, secret) in &spec.secrets {
-            runtime.secrets.insert(
-                secret
-                    .compile(name, posture)
-                    .map_err(DataFrameError::from_io)?,
-            );
-        }
-        for (name, decl) in &spec.mounts {
-            if decl.compute().is_some() {
-                continue;
-            }
-            let mount = decl
-                .compile(name, posture, self.location_policy())
-                .map_err(DataFrameError::from_io)?;
-            runtime.mounts.insert(mount);
-        }
-        for (k, v) in &spec.settings {
-            runtime.settings.insert(
-                k.clone(),
-                goose_io::workspace::scalar_text(v).map_err(DataFrameError::from_io)?,
-            );
-        }
-        if let Some(selected) = &spec.database {
-            let (db, ns) = selected
-                .split_once('.')
-                .map_or((selected.as_str(), None), |(db, ns)| (db, Some(ns)));
-            if runtime.mounts.resolve(db).is_none()
-                && !spec.mounts.get(db).is_some_and(|m| m.compute().is_some())
-            {
-                exn::bail!(DataFrameError::table_not_found("Database is not mounted"));
-            }
-            runtime.database = Some(db.to_owned());
-            runtime.namespace = ns.map(str::to_owned);
-        }
-        runtime.stage_mode = spec
-            .stage_execution_mode()
-            .map_err(DataFrameError::from_io)?
-            .or(runtime.stage_mode);
-        runtime.workspace = spec.clone();
-        self.replace_runtime(Arc::new(runtime));
-        Ok(())
+    #[cfg(test)]
+    pub(crate) fn edit_workspace(&mut self, text: &str) -> exn::Result<(), DataFrameError> {
+        self.apply_workspace_text(
+            text,
+            if self.restricted_runtime {
+                goose_io::workspace::TrustPosture::RemoteUntrusted
+            } else {
+                goose_io::workspace::TrustPosture::TrustedHost
+            },
+        )
     }
-
     fn retains_mount(&self, name: &str, runtime: &RuntimeContext) -> bool {
         self.runtime.name_parts(name) == runtime.name_parts(name)
     }

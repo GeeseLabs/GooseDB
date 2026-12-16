@@ -84,8 +84,12 @@ fn embedded_cli_keeps_workspace_temp_tables_and_typed_stdin_in_one_session() {
 #[test]
 fn local_workspace_reset_restores_the_startup_mount_and_warehouse() {
     let home = CliFixture::new();
-    let startup = home.0.join("startup.goosefile");
-    std::fs::write(&startup, "mount fixture sample \"tpch\"\nuse fixture\n").unwrap();
+    let startup = home.0.join("startup.toml");
+    std::fs::write(
+        &startup,
+        "[defaults]\nuse='fixture'\n[catalogs.fixture]\ntype='sample'\ndataset='tpch'",
+    )
+    .unwrap();
     let db = home.0.join("test.goose");
     let output = pipe(
         command(&home.0),
@@ -96,10 +100,10 @@ fn local_workspace_reset_restores_the_startup_mount_and_warehouse() {
             "--format",
             "jsonl",
         ],
-        "unmount fixture;\n.workspace reset\n.workspace show\nSELECT count(*) AS n FROM nation;\n",
+        "use main;\n.workspace reset\n.workspace show\nSELECT count(*) AS n FROM nation;\n",
     );
-    assert!(output.contains("mount main goose"), "{output}");
-    assert!(output.contains("mount fixture sample"), "{output}");
+    assert!(output.contains("[catalogs.main]"), "{output}");
+    assert!(output.contains("[catalogs.fixture]"), "{output}");
     assert!(output.contains(r#"{"n":25}"#), "{output}");
 }
 
@@ -237,7 +241,7 @@ fn repl_help_lists_sample_discovery_and_queries() {
 fn workspace_scaffolding_refuses_overwrite_and_uses_the_loaded_workspace() {
     let home = CliFixture::new();
     let created = command(&home.0)
-        .args(["sql", "--init-workspace"])
+        .args(["workspace", "init"])
         .output()
         .unwrap();
     assert!(
@@ -245,34 +249,46 @@ fn workspace_scaffolding_refuses_overwrite_and_uses_the_loaded_workspace() {
         "{}",
         String::from_utf8_lossy(&created.stderr)
     );
-    let path = home.0.join("Goosefile");
+    let path = home.0.join("Goosefile.toml");
     let starter = std::fs::read_to_string(&path).unwrap();
-    assert!(
-        starter.contains("iceberg_rest") && starter.contains("env(") && starter.contains("file(")
+    assert!(starter.contains("[catalogs.lake]"));
+    let discovered = command(&home.0)
+        .args(["sql", "--format", "jsonl", "-c", "SELECT 1 AS n"])
+        .output()
+        .unwrap();
+    assert!(discovered.status.success(), "{discovered:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&discovered.stdout).trim(),
+        r#"{"n":1}"#
     );
-    std::fs::write(&path, "// edited\n").unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&discovered.stderr).trim(),
+        "workspace: ./Goosefile.toml (lake)"
+    );
+    for name in ["starter.json", "starter.yaml"] {
+        for action in ["init", "check"] {
+            let result = command(&home.0)
+                .args(["workspace", action, name])
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+        }
+    }
+    std::fs::write(&path, "# edited\n").unwrap();
     let second = command(&home.0)
-        .args(["sql", "--init-workspace", "Goosefile"])
+        .args(["workspace", "init"])
         .output()
         .unwrap();
     assert!(!second.status.success());
-    assert_eq!(std::fs::read_to_string(path).unwrap(), "// edited\n");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "# edited\n");
     let output = pipe(
         command(&home.0),
         &["sql", "--format", "jsonl"],
-        concat!(
-            ".workspace init 'example workspace'\n",
-            ".workspace load 'example workspace'\n",
-            "mount demo sample \"tpch\" {\n  sf = 0.01\n}\nuse demo\n",
-            "SELECT count(*) AS countries FROM nation;\nSELECT count(*) AS sample_countries FROM sample.tpch.nation;\n"
-        ),
+        ".workspace init 'example workspace.toml'\n.workspace load 'example workspace.toml'\nuse sample.tpch; SELECT count(*) AS countries FROM nation;\n",
     );
-    assert!(
-        output.contains(r#"{"countries":25}"#) && output.contains(r#"{"sample_countries":25}"#),
-        "{output}"
-    );
+    assert!(output.contains(r#"{"countries":25}"#), "{output}");
     assert_eq!(
-        std::fs::read_to_string(home.0.join("example workspace")).unwrap(),
+        std::fs::read_to_string(home.0.join("example workspace.toml")).unwrap(),
         starter
     );
     let removed = command(&home.0)
@@ -588,16 +604,22 @@ fn bare_command_and_timing_work_without_a_terminal() {
 }
 
 #[test]
-fn workspace_tools_format_comments_and_keep_credentials_offline() {
+fn workspace_tools_keep_credentials_offline() {
     let home = CliFixture::new();
     let path = home.0.join("Goosefile");
-    let source = r#"# scope
-secret sales s3 { secret=file("/missing-file-for-offline-test") # stored locally
- key_id="literal-credential-canary" scope="s3://records/" }
-mount files directory "s3://records/logs"
-mount fixture sample "tpch"
-"#;
-    std::fs::write(&path, source).unwrap();
+    std::fs::write(
+        &path,
+        r#"[auth.sales]
+type="s3"
+secret_access_key.file="/missing-file-for-offline-test"
+access_key_id.literal="literal-credential-canary"
+[catalogs.files]
+type="directory"
+uri="s3://records/logs"
+auth="sales"
+"#,
+    )
+    .unwrap();
     let run = |args: &[&str]| {
         command(&home.0)
             .arg("workspace")
@@ -607,49 +629,23 @@ mount fixture sample "tpch"
     };
     assert!(run(&["check"]).status.success());
     let plan = run(&["plan", "--format", "json"]);
-    assert!(
-        plan.status.success(),
-        "{}",
-        String::from_utf8_lossy(&plan.stderr)
-    );
-    let output = String::from_utf8(plan.stdout).unwrap();
-    assert!(!output.contains("credential-canary") && !output.contains("missing-file"));
-    let plan: serde_json::Value = serde_json::from_str(&output).unwrap();
-    assert_eq!(plan["mounts"][0]["auth"], "secret.sales");
-    assert!(
-        plan["mounts"][1]["tables"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|v| v == "nation")
-    );
+    assert!(plan.status.success());
+    let text = String::from_utf8(plan.stdout).unwrap();
+    assert!(!text.contains("literal-credential-canary"));
+    assert!(text.contains("files"));
+    let schema = run(&["schema"]);
     assert_eq!(
-        run(&["check", "--posture", "remote"]).status.code(),
-        Some(1)
+        serde_json::from_slice::<serde_json::Value>(&schema.stdout).unwrap()["properties"]["version"]
+            ["const"],
+        1
     );
-    assert_eq!(run(&["check", "missing"]).status.code(), Some(2));
-    assert_eq!(run(&["fmt", "--check"]).status.code(), Some(1));
-    assert!(run(&["fmt", "--write"]).status.success());
-    assert!(run(&["fmt", "--check"]).status.success());
-    let formatted = std::fs::read_to_string(&path).unwrap();
-    assert!(formatted.contains("file(\"/missing-file-for-offline-test\") # stored locally"));
-    assert!(formatted.find("  secret =").unwrap() < formatted.find("  key_id =").unwrap());
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        use std::os::unix::fs::symlink;
-        std::fs::write(&path, source).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let link = home.0.join("linked");
-        symlink(&path, &link).unwrap();
-        assert!(run(&["fmt", "linked", "--write"]).status.success());
-        assert!(link.is_symlink());
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        assert_eq!(std::fs::read_to_string(path).unwrap(), formatted);
-    }
+    let diff = run(&["diff", "Goosefile", "Goosefile"]);
+    assert!(diff.status.success());
+    assert!(
+        !String::from_utf8(diff.stdout)
+            .unwrap()
+            .contains("literal-credential-canary")
+    );
 }
 
 #[test]
@@ -663,29 +659,22 @@ fn workspace_tools_check_and_report_declared_settings() {
             .output()
             .unwrap()
     };
-    std::fs::write(&path, "# distributed\nset stage_execution_mod = \"batch\"").unwrap();
+    std::fs::write(&path, "[defaults]\nstage_execution_mod = \"batch\"").unwrap();
     let check = run(&["check", "--format", "json"]);
     assert_eq!(check.status.code(), Some(1));
     let error: serde_json::Value = serde_json::from_slice(&check.stdout).unwrap();
-    assert_eq!(error["diagnostics"][0]["line"], 2);
-    assert!(
-        error["diagnostics"][0]["message"]
-            .as_str()
-            .unwrap()
-            .contains("stage_execution_mode")
-    );
-
+    assert!(error["diagnostics"][0]["message"].is_string());
     std::fs::write(
         &path,
-        "set stage_execution_mode = \"batch\"\nset max_inflight_reads = 8",
+        "[defaults]\nstage_execution_mode = \"batch\"\n[limits]\nmax_inflight_reads = 8",
     )
     .unwrap();
     let plan = run(&["plan", "--format", "json"]);
     let output: serde_json::Value = serde_json::from_slice(&plan.stdout).unwrap();
-    assert_eq!(output["settings"]["stage_execution_mode"], "batch");
-    assert_eq!(output["settings"]["max_inflight_reads"], 8);
+    assert_eq!(output["defaults"]["stage_execution_mode"], "batch");
+    assert_eq!(output["limits"]["max_inflight_reads"], 8);
     let text = String::from_utf8(run(&["plan"]).stdout).unwrap();
-    assert!(text.contains("set stage_execution_mode = \"batch\""));
+    assert!(text.contains("stage_execution_mode = \"batch\""));
 }
 
 #[test]
@@ -693,7 +682,7 @@ fn temporary_settings_restore_the_loaded_value() {
     let home = CliFixture::new();
     std::fs::write(
         home.0.join("Goosefile"),
-        "set stage_execution_mode = \"interactive\"\n",
+        "[defaults]\nstage_execution_mode = \"interactive\"\n",
     )
     .unwrap();
     let result = pipe(

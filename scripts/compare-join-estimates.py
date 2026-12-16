@@ -92,8 +92,8 @@ def main():
     sql = args.sql.read_text().strip().rstrip(";")
     expected = json.loads(args.expect.read_text()) if args.expect else {}
     traces = {}
-    workspace = args.output / "workspace.goose"
-    workspace.write_text("mount data directory " + json.dumps(str(root)) + "; use data")
+    workspace = args.output / "workspace.toml"
+    workspace.write_text("[catalogs.data]\ntype='directory'\nuri=" + json.dumps(str(root)) + "\n[defaults]\nuse='data'")
     for mode in ("mounted", "parquet", "iceberg"):
         bound = bind(sql, tables, mode)
         command = [args.probe.resolve(), workspace]

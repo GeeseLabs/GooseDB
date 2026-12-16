@@ -77,7 +77,6 @@ mod uring;
 #[cfg(any(windows, test))]
 mod windows_file;
 pub mod workspace;
-pub mod workspace_v2;
 pub mod ws;
 
 pub use adaptive_encoder::AdaptiveEncoderConfig;

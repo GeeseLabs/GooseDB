@@ -12,10 +12,7 @@ The SQL front end turns SQL text into a typed logical plan. It lives in `goose-s
 
 Statements may use named parameters written `$name`. A splitter cuts a script into single statements.
 
-Workspace commands are not SQL. They belong to the workspace language, which `goose-io` compiles; see [Storage and formats](storage.md#workspace). The workspace commands are:
-
-- `use` and `set`;
-- `secret` and `mount`.
+The CLI handles session commands (`USE`, `SET`, `UNSET`). The `goose-io` crate loads [Goosefile declarations](../reference/workspace-dsl.md) separately.
 
 Query features handled by the front end:
 

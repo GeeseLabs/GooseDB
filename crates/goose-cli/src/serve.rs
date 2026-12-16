@@ -25,7 +25,7 @@ use goose_control::ControlPlane;
 use goose_control::ControlPlaneConfig;
 use goose_control::HttpControlServer;
 use goose_control::OptimizeOptions;
-use goose_io::workspace::WorkspacePosture;
+use goose_io::workspace::TrustPosture as WorkspacePosture;
 use goose_io::workspace::WorkspaceSpec;
 
 use crate::cli::ProvisionerKind;
@@ -681,7 +681,7 @@ fn attach_reloader(
                 authenticator: server.authenticator,
                 cluster_auth: cluster_tokens(&args, &file.auth)?,
             };
-            let path = workspace::location(args.workspace.clone(), file.server.workspace, false);
+            let path = workspace::location(args.workspace.clone(), file.server.workspace, false)?;
             let spec = runtime.block_on(workspace::load(
                 path.as_deref(),
                 WorkspacePosture::TrustedHost,
@@ -750,7 +750,7 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
         _ => resolved.warehouse.clone(),
     };
     let workspace_path =
-        workspace::location(args.workspace.clone(), server_file.server.workspace, false);
+        workspace::location(args.workspace.clone(), server_file.server.workspace, false)?;
     let spec = workspace::load(workspace_path.as_deref(), WorkspacePosture::TrustedHost).await?;
     #[cfg(unix)]
     let hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
@@ -783,8 +783,8 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
     }
     let control = ControlPlane::new(config);
 
-    let ws_max_rows = spec.max_cell_input_rows().ok().flatten();
-    let ws_max_bytes = spec.max_cell_input_bytes().ok().flatten();
+    let ws_max_rows = spec.limits.max_cell_input_rows;
+    let ws_max_bytes = spec.limits.max_cell_input_bytes;
     let notebooks_dir = resolved.notebooks_dir.clone().or_else(|| {
         workspace_path.as_deref().and_then(|raw| {
             if goose_io::is_remote_uri(raw) {

@@ -167,9 +167,12 @@ async fn read_only_server_mode_allows_select_and_blocks_writes_and_workspace_ove
 
     // Per-job workspace overrides are rejected in read-only mode.
     let spec = goose_io::workspace::WorkspaceSpec::parse(
-        r#"secret ext s3 { scope = "s3://ext/" endpoint = "https://objects.invalid" }"#,
-        goose_io::workspace::WorkspaceParseMode::File,
-        goose_io::workspace::WorkspacePosture::RemoteUntrusted,
+        r#"[auth.ext]
+type="s3"
+scope="s3://ext/"
+endpoint="https://objects.invalid"
+access_key_id.literal="fixture"
+secret_access_key.literal="fixture""#,
     )
     .unwrap();
     let mut req = JobRequest::sql("SELECT 1");
@@ -636,8 +639,8 @@ fn job_caps_respect_the_host_snapshot_overlay_and_submission_during_preflight() 
     use goose_io::workspace::WorkspaceSpec;
     let spec = |cap| {
         serde_json::from_value::<WorkspaceSpec>(serde_json::json!({
-        "settings":{"max_inflight_reads":cap},
-        "mounts":{"events":{"kind":"directory","uri":"s3://events/prefix","max_inflight_reads":cap}}
+        "limits":{"max_inflight_reads":cap},
+        "catalogs":{"events":{"type":"directory","uri":"s3://events/prefix","limits":{"max_inflight_reads":cap}}}
     })).unwrap()
     };
     let control = ControlPlane::new(Default::default());
@@ -919,17 +922,15 @@ async fn unattached_stream_releases_its_slot() {
 #[test]
 fn reload_pins_request_policy_and_updates_outbound_rpc_keys() {
     use goose_exec::distributed::transport::RpcAuthToken;
-    use goose_io::workspace::WorkspaceParseMode;
-    use goose_io::workspace::WorkspacePosture;
     use goose_io::workspace::WorkspaceSpec;
 
     let control = ControlPlane::new(Default::default());
     let reload = |client: &str, keys: &[&str], alias: &str| {
-        let spec = WorkspaceSpec::parse(
-            &format!(r#"mount {alias} sample "sample://market""#),
-            WorkspaceParseMode::File,
-            WorkspacePosture::TrustedHost,
-        )
+        let spec = WorkspaceSpec::parse(&format!(
+            r#"[catalogs.{alias}]
+type="sample"
+dataset="market""#
+        ))
         .unwrap();
         let auth = AuthState {
             auth: Some(BearerToken::new(client.into()).unwrap()),
@@ -978,7 +979,7 @@ fn reload_pins_request_policy_and_updates_outbound_rpc_keys() {
 }
 
 #[test]
-fn workspace_v2_limits_only_tighten_host_and_submission() {
+fn workspace_limits_only_tighten_host_and_submission() {
     let control = ControlPlane::new(Default::default())
         .with_job_store(
             Arc::new(MemoryJobStore::new(10)),
@@ -989,7 +990,7 @@ fn workspace_v2_limits_only_tighten_host_and_submission() {
             },
         )
         .unwrap();
-    let host = serde_json::from_value(json!({"settings":{"max_inflight_reads":4}})).unwrap();
+    let host = serde_json::from_value(json!({"limits":{"max_inflight_reads":4}})).unwrap();
     control.reload_workspace(None, Some(&host)).unwrap();
     for (workspace, submission, expected) in [(9, 8, 4), (2, 7, 2), (6, 3, 3)] {
         let limits = |value: u64| {
@@ -1002,7 +1003,7 @@ fn workspace_v2_limits_only_tighten_host_and_submission() {
         let mut req: JobRequest = serde_json::from_value(json!({
             "sql": "select 1",
             "limits": limits(submission),
-            "workspace": {"version": 2, "limits": limits(workspace)}
+            "workspace": {"version": 1, "limits": limits(workspace)}
         }))
         .unwrap();
         let session = JobManager::session_for_request(&control, &mut req);
@@ -1027,13 +1028,13 @@ fn workspace_v2_limits_only_tighten_host_and_submission() {
 }
 
 #[test]
-fn workspace_v2_preserves_json_for_strict_decoding() {
+fn workspace_preserves_json_for_strict_decoding() {
     let duplicate =
-        r#"{"sql":"select 1","workspace":{"version":2,"limits":{"timeout_ms":1,"timeout_ms":2}}}"#;
+        r#"{"sql":"select 1","workspace":{"version":1,"limits":{"timeout_ms":1,"timeout_ms":2}}}"#;
     assert!(serde_json::from_str::<JobRequest>(duplicate).is_err());
     let request: JobRequest = serde_json::from_value(serde_json::json!({
-        "sql": "select 1", "workspace": {"version": 2, "limits": {"timeout_ms": 1}}
+        "sql": "select 1", "workspace": {"version": 1, "limits": {"timeout_ms": 1}}
     }))
     .unwrap();
-    assert_eq!(request.workspace_v2.unwrap().limits.timeout_ms, Some(1));
+    assert_eq!(request.workspace.unwrap().limits.timeout_ms, Some(1));
 }

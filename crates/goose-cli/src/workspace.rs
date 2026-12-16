@@ -14,16 +14,16 @@
 
 use std::io::Write;
 use std::path::Path;
-use std::path::PathBuf;
 
 use goose_io::IoError;
 use goose_io::ObjectStore;
 use goose_io::OpenDalObjectStore;
 use goose_io::credentials::StorageCredentials;
 use goose_io::secrets::SecretRegistry;
-use goose_io::workspace::SessionSettings;
-use goose_io::workspace::WorkspaceParseMode;
-use goose_io::workspace::WorkspacePosture;
+use goose_io::workspace;
+use goose_io::workspace::TrustPosture as WorkspacePosture;
+use goose_io::workspace::WorkspaceDefaults;
+use goose_io::workspace::WorkspaceFormat;
 use goose_io::workspace::WorkspaceSpec;
 
 use crate::error::CliError;
@@ -31,27 +31,28 @@ use crate::error::CliError;
 const MAX_SCRIPT_BYTES: usize = 8 << 20;
 
 pub fn init(path: &Path) -> exn::Result<(), CliError> {
-    const STARTER: &str = r#"// Goose workspace. Uncomment a mount to make it available to this session.
-// A writable, single-file database:
-// mount work goose "./app.goose"
-// use work
+    const STARTER: &str = r#"# Goose workspace
+[defaults]
+use = "lake"
 
-// A read-only directory of data files:
-// mount raw directory "./data" { read_only = true }
-
-// Supply Iceberg REST credentials from the host:
-// secret catalog oauth2 {
-//   token_url = "https://idp.example.com/oauth/token"
-//   client_id = env("GOOSE_CATALOG_CLIENT_ID")
-//   client_secret = file("/run/secrets/catalog_client_secret")
-// }
-// mount lake iceberg_rest "https://catalog.example.com" {
-//   warehouse = "production"
-//   auth = secret.catalog
-// }
+[catalogs.lake]
+uri = "./data"
+read_only = true
 "#;
+    let format = if path.file_name().is_some_and(|name| name == "Goosefile") {
+        WorkspaceFormat::Toml
+    } else {
+        WorkspaceFormat::from_path(path).map_err(CliError::from_io)?
+    };
+    let starter = match format {
+        WorkspaceFormat::Toml => STARTER.to_owned(),
+        _ => {
+            let spec = WorkspaceSpec::parse(STARTER).map_err(CliError::from_io)?;
+            workspace::to_string(&spec, format).map_err(CliError::from_io)?
+        }
+    };
     goose_ir::GlobalContext::current()
-        .create_host_file(path, STARTER.as_bytes())
+        .create_host_file(path, starter.as_bytes())
         .map_err(|error| {
             CliError::invalid_arg(format!(
                 "Cannot create workspace {}: {error}",
@@ -65,24 +66,16 @@ pub fn location(
     flag: Option<String>,
     configured: Option<String>,
     discover: bool,
-) -> Option<String> {
-    flag.or_else(|| crate::config::non_empty_env("GOOSE_WORKSPACE"))
-        .or(configured)
-        .or_else(|| {
-            let host = goose_ir::GlobalContext::current();
-            if !discover {
-                return None;
-            }
-            [
-                Some(PathBuf::from("Goosefile")),
-                host.home_dir()
-                    .map(|p| p.join(".config/goose/workspace.goose")),
-            ]
-            .into_iter()
-            .flatten()
-            .find(|p| host.host_file_is_regular(p))
-            .map(|p| p.to_string_lossy().into_owned())
-        })
+) -> exn::Result<Option<String>, CliError> {
+    let explicit = flag
+        .or_else(|| crate::config::non_empty_env("GOOSE_WORKSPACE"))
+        .or(configured);
+    if explicit.is_some() || !discover {
+        return Ok(explicit);
+    }
+    Ok(workspace::discover_in_dir(".")
+        .map_err(CliError::from_io)?
+        .map(|p| p.to_string_lossy().into_owned()))
 }
 
 pub async fn load(
@@ -93,11 +86,11 @@ pub async fn load(
         return Ok(WorkspaceSpec::default());
     };
     if goose_io::is_remote_uri(location) {
-        let credentials = remote_script_credentials(location, posture)?;
+        let credentials = remote_script_credentials(location, posture.clone())?;
         let source = read_remote_script(location, credentials)
             .await
             .map_err(CliError::from_io)?;
-        WorkspaceSpec::parse(&source, WorkspaceParseMode::File, posture).map_err(CliError::from_io)
+        parse_text(&source, posture)
     } else {
         let path = goose_io::local_path_from_location(location).map_err(CliError::from_io)?;
         parse_local_file(&path, posture)
@@ -108,31 +101,61 @@ fn parse_local_file(
     path: &Path,
     posture: WorkspacePosture,
 ) -> exn::Result<WorkspaceSpec, CliError> {
-    let source = read_local_script(path)?;
     if posture == WorkspacePosture::RemoteUntrusted {
-        return WorkspaceSpec::parse(&source, WorkspaceParseMode::File, posture)
-            .map_err(CliError::from_io);
+        return parse_text(&read_local_script(path)?, posture);
     }
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    // A host context may supply a workspace whose directory only exists virtually.
-    let base_dir = parent
-        .canonicalize()
-        .or_else(|_| std::path::absolute(parent))
-        .unwrap_or_else(|_| parent.to_owned());
-    WorkspaceSpec::parse_with_base_dir(&source, WorkspaceParseMode::File, posture, Some(&base_dir))
-        .map_err(CliError::from_io)
+    let spec = workspace::load_from_path(path, None, posture)
+        .map_err(CliError::from_io)?
+        .spec;
+    if path.parent() == Some(Path::new("."))
+        && path
+            .file_name()
+            .is_some_and(|f| f.to_string_lossy().starts_with("Goosefile"))
+    {
+        let name = spec
+            .defaults
+            .database
+            .as_deref()
+            .or_else(|| spec.catalogs.keys().next().map(String::as_str))
+            .unwrap_or("no catalog");
+        crate::output::stderr_line(format_args!("workspace: {} ({name})", path.display()))?;
+    }
+    Ok(spec)
+}
+
+fn parse_text(text: &str, posture: WorkspacePosture) -> exn::Result<WorkspaceSpec, CliError> {
+    let spec = workspace::parse_str(text, WorkspaceFormat::sniff(text))
+        .map_err(CliError::from_io)?
+        .resolve_profile(None)
+        .map_err(CliError::from_io)?;
+    spec.validate_resources(posture)
+        .map_err(CliError::from_io)?;
+    Ok(spec)
+}
+
+#[derive(Default, Clone)]
+pub struct SessionSettings {
+    pub baseline: WorkspaceDefaults,
+    pub overrides: std::collections::BTreeSet<String>,
+}
+
+fn session_input(mut text: &str) -> &str {
+    text = text.trim_start();
+    while text.starts_with('#') || text.starts_with("//") {
+        let Some((_, rest)) = text.split_once('\n') else {
+            return "";
+        };
+        text = rest.trim_start();
+    }
+    text
 }
 
 pub fn is_declaration(text: &str) -> bool {
-    text.lines()
-        .map(str::trim_start)
-        .find(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with("//"))
-        .and_then(|line| line.split_whitespace().next())
+    session_input(text)
+        .split_whitespace()
+        .next()
         .is_some_and(|w| {
-            ["use", "set", "secret", "mount", "unmount", "unset"]
+            ["use", "set", "unset"]
                 .iter()
                 .any(|k| w.eq_ignore_ascii_case(k))
         })
@@ -157,7 +180,8 @@ pub fn edit(
     };
     if let Some(args) = command_args(".settings") {
         let key = args.trim();
-        for (k, v) in &current.settings {
+        let defaults = serde_json::json!(current.defaults);
+        for (k, v) in defaults.as_object().into_iter().flatten() {
             if key.is_empty() || key == k {
                 let source = if layers.overrides.contains(k) {
                     "session"
@@ -170,48 +194,85 @@ pub fn edit(
         if (key.is_empty() || key == "stage_execution_mode")
             && posture == WorkspacePosture::TrustedHost
         {
-            if !current.settings.contains_key("stage_execution_mode") {
+            if current.defaults.stage_execution_mode.is_none() {
                 writeln!(out, "stage_execution_mode = auto (engine default)")
                     .map_err(crate::repl::output_error)?;
             }
-        } else if !key.is_empty()
-            && key != "stage_execution_mode"
-            && !current.settings.contains_key(key)
-        {
+        } else if !key.is_empty() && key != "stage_execution_mode" && defaults.get(key).is_none() {
             writeln!(out, "{key} (no workspace value)").map_err(crate::repl::output_error)?;
         }
     } else if is_declaration(text) {
-        apply(
-            current
-                .edit_session(text, posture, layers)
-                .map_err(CliError::from_io)?,
-        )?;
+        let mut next = current.clone();
+        let mut overrides = layers.overrides.clone();
+        let (verb, rest) = session_input(text)
+            .split_once(char::is_whitespace)
+            .ok_or_else(|| CliError::invalid_arg("Missing session setting"))?;
+        if verb.eq_ignore_ascii_case("use") {
+            next.defaults.database = Some(rest.trim().to_owned());
+        } else {
+            let (key, value) = if verb.eq_ignore_ascii_case("unset") {
+                (rest.trim(), None)
+            } else {
+                let (k, v) = rest
+                    .split_once('=')
+                    .ok_or_else(|| CliError::invalid_arg("Expected SET name = value"))?;
+                (
+                    k.trim(),
+                    Some(v.trim().trim_matches(['"', '\'']).to_owned()),
+                )
+            };
+            let (slot, base) = match key {
+                "timezone" => (&mut next.defaults.timezone, &layers.baseline.timezone),
+                "stage_execution_mode" => (
+                    &mut next.defaults.stage_execution_mode,
+                    &layers.baseline.stage_execution_mode,
+                ),
+                _ => return Ok(false),
+            };
+            if value.is_some() {
+                overrides.insert(key.into());
+            } else {
+                overrides.remove(key);
+            }
+            *slot = value.or_else(|| base.clone());
+        }
+        next.validate_resources(posture)
+            .map_err(CliError::from_io)?;
+        apply(next)?;
+        layers.overrides = overrides;
     } else if let Some(args) = command_args(".workspace") {
         let args = args.trim();
         let (verb, path) = args
             .split_once(char::is_whitespace)
             .map_or((args, ""), |(verb, path)| (verb, path.trim()));
         match (verb.to_ascii_lowercase().as_str(), path) {
-            ("" | "show", "") => {
-                writeln!(out, "{}", current.to_redacted_dsl()).map_err(crate::repl::output_error)?
-            }
+            ("" | "show", "") => writeln!(
+                out,
+                "{}",
+                workspace::to_string(&current.redacted(), WorkspaceFormat::Toml)
+                    .map_err(CliError::from_io)?
+            )
+            .map_err(crate::repl::output_error)?,
             ("init", path) => {
-                let path =
-                    crate::repl::expand_path(if path.is_empty() { "Goosefile" } else { path });
+                let path = crate::repl::expand_path(if path.is_empty() {
+                    "Goosefile.toml"
+                } else {
+                    path
+                });
                 init(&path)?;
                 writeln!(out, "Created {}", path.display()).map_err(crate::repl::output_error)?;
             }
             ("reset", "") => {
                 apply(baseline.clone())?;
                 *layers = SessionSettings {
-                    baseline: baseline.settings.clone(),
+                    baseline: baseline.defaults.clone(),
                     ..Default::default()
                 };
             }
             ("load", path) if !path.is_empty() => {
                 let path = crate::repl::expand_path(path);
                 let spec = parse_local_file(&path, posture)?;
-                let base = spec.settings.clone();
+                let base = spec.defaults.clone();
                 apply(spec)?;
                 *layers = SessionSettings {
                     baseline: base,
@@ -262,14 +323,14 @@ fn remote_script_credentials(
     let Some(path) = crate::config::non_empty_env("GOOSE_WORKSPACE_AUTH_FILE") else {
         return Ok(StorageCredentials::default());
     };
-    let spec = parse_local_file(Path::new(&path), posture)?;
+    let spec = parse_text(&read_local_script(Path::new(&path))?, posture.clone())?;
     let mut registry = SecretRegistry::default();
-    for (name, definition) in &spec.secrets {
-        registry.insert(
-            definition
-                .compile(name, posture)
-                .map_err(CliError::from_io)?,
-        );
+    for (name, definition) in &spec.auth {
+        if let Some(secret) =
+            workspace::compile_auth(name, definition, &posture).map_err(CliError::from_io)?
+        {
+            registry.insert(secret);
+        }
     }
     let secret = registry
         .for_object_location(location, true)
@@ -305,9 +366,7 @@ mod tests {
     #[test]
     fn dot_commands_match_without_regard_to_case() {
         let posture = WorkspacePosture::TrustedHost;
-        let current =
-            WorkspaceSpec::parse(r#"set timezone = "UTC""#, WorkspaceParseMode::File, posture)
-                .unwrap();
+        let current = parse_text("[defaults]\ntimezone=\"UTC\"", posture.clone()).unwrap();
         let baseline = WorkspaceSpec::default();
         let run = |command: &str| {
             let mut layers = SessionSettings::default();
@@ -318,7 +377,7 @@ mod tests {
                 &current,
                 &baseline,
                 &mut layers,
-                posture,
+                posture.clone(),
                 &mut out,
                 |_| {
                     applied = true;
@@ -357,7 +416,14 @@ mod tests {
     fn bootstrap_credentials_are_scoped_to_a_trusted_remote_workspace() {
         let host = goose_ir::GlobalContext::isolated()
             .env("GOOSE_WORKSPACE_AUTH_FILE", "/etc/goose/bootstrap.goose")
-            .host_file("/etc/goose/bootstrap.goose", r#"secret bootstrap s3 {scope="s3://config/workspaces" key_id="fixture-id" secret="fixture-key"}"#)
+            .host_file(
+                "/etc/goose/bootstrap.goose",
+                r#"[auth.bootstrap]
+type="s3"
+scope="s3://config/workspaces"
+access_key_id={literal="fixture-id"}
+secret_access_key={literal="fixture-key"}"#,
+            )
             .build();
         let _guard = host.enter();
         let uri = "s3://config/workspaces/production";

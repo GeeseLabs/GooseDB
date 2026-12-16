@@ -19,8 +19,7 @@ use std::io::Read;
 
 use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
-use goose_io::workspace::WorkspaceParseMode;
-use goose_io::workspace::WorkspacePosture;
+use goose_io::workspace::TrustPosture;
 use serde_json::json;
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -35,10 +34,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     io::stdin().read_to_string(&mut sql)?;
     let mut ctx = SessionContext::with_config(ExecutionConfig::default().with_num_drivers(1))
         .with_read_only(true);
-    ctx.apply_workspace_dsl(
+    ctx.apply_workspace_text(
         &std::fs::read_to_string(workspace)?,
-        WorkspaceParseMode::File,
-        WorkspacePosture::TrustedHost,
+        TrustPosture::TrustedHost,
     )?;
     let (subsets, summary) = ctx.assess_join_estimates(&sql, analyze)?;
     let profile = summary.map(|s| {

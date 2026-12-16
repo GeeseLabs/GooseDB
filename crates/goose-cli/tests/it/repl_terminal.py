@@ -105,8 +105,7 @@ def repl(binary, endpoint):
             example = b"CALL tpch(6)"
             start = enter(alias, example)
             wait_prompt(local, data.index(example, start) + len(example))
-        enter(b'mount demo sample "tpch" {', b"   ..> ")
-        enter(b" sf=0.01 }", local)
+        enter(b"set timezone = 'UTC';", local)
         enter(b"SELECT", b"   ..> ")
         start = enter(b"42 AS answer;", b'{"answer":42}')
         wait_prompt(local, start)

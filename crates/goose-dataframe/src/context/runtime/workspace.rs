@@ -26,10 +26,10 @@ use goose_io::IoError;
 use goose_io::LocationPolicy;
 use goose_io::TableSource;
 use goose_io::mounts::MountSpec;
-use goose_io::workspace_v2::CatalogSpec;
-use goose_io::workspace_v2::TrustPosture;
-use goose_io::workspace_v2::WorkspaceLimits;
-use goose_io::workspace_v2::WorkspaceSpec;
+use goose_io::workspace::CatalogSpec;
+use goose_io::workspace::TrustPosture;
+use goose_io::workspace::WorkspaceLimits;
+use goose_io::workspace::WorkspaceSpec;
 use goose_sample::SampleMountSpec;
 use goose_vector::QueryDeadline;
 use goose_vector::ReadLimits;
@@ -63,9 +63,9 @@ struct ExternalTable {
 pub fn workspace_limits(spec: &WorkspaceSpec) -> WorkspaceLimits {
     let mut limits = spec.limits.clone();
     let catalogs = spec.catalogs.values().filter_map(|catalog| match catalog {
-        CatalogSpec::Directory { limits, .. } | CatalogSpec::IcebergRest { limits, .. } => {
-            limits.as_ref()
-        }
+        CatalogSpec::Iceberg { limits, .. }
+        | CatalogSpec::Directory { limits, .. }
+        | CatalogSpec::IcebergRest { limits, .. } => limits.as_ref(),
         _ => None,
     });
     for limit in catalogs.chain(spec.tables.values().filter_map(|t| t.limits.as_ref())) {
@@ -85,27 +85,27 @@ pub fn workspace_limits(spec: &WorkspaceSpec) -> WorkspaceLimits {
 }
 
 impl RuntimeContext {
-    pub fn workspace_v2(&self) -> Option<&WorkspaceSpec> {
-        self.v2.as_ref().map(|w| &w.spec)
+    pub fn workspace(&self) -> Option<&WorkspaceSpec> {
+        self.bound.as_ref().map(|w| &w.spec)
     }
 
     pub fn workspace_digest(&self) -> Option<&str> {
-        self.v2.as_ref().map(|w| w.digest.as_str())
+        self.bound.as_ref().map(|w| w.digest.as_str())
     }
 
     pub fn workspace_limits(&self) -> WorkspaceLimits {
-        self.v2
+        self.bound
             .as_ref()
             .map(|w| w.limits.clone())
             .unwrap_or_default()
     }
 
     pub fn workspace_posture(&self) -> Option<&TrustPosture> {
-        self.v2.as_ref().map(|w| &w.posture)
+        self.bound.as_ref().map(|w| &w.posture)
     }
 
-    pub(super) fn read_limits_v2(&self) -> ReadLimits {
-        let Some(workspace) = self.v2.as_ref() else {
+    pub(super) fn bound_read_limits(&self) -> ReadLimits {
+        let Some(workspace) = self.bound.as_ref() else {
             return ReadLimits::default();
         };
         let mut reads = workspace.host_reads.clone();
@@ -123,7 +123,10 @@ impl RuntimeContext {
     }
 
     pub(in crate::context) fn workspace_policy(&self) -> Option<&LocationPolicy> {
-        self.v2.as_ref().map(|w| &w.policy)
+        self.bound
+            .as_ref()
+            .filter(|w| w.posture != TrustPosture::TrustedHost)
+            .map(|w| &w.policy)
     }
 }
 
@@ -215,6 +218,12 @@ impl Binding<'_> {
                 sample.seed = seed.unwrap_or(sample.seed);
                 MountSpec::new(sample.uri(), Some(name.into()), [], self.policy)
             }
+            CatalogSpec::Iceberg {
+                uri,
+                auth,
+                read_only,
+                ..
+            } => self.mount(name, "iceberg", uri, auth.as_deref(), *read_only),
             CatalogSpec::Directory {
                 uri,
                 auth,
@@ -245,14 +254,10 @@ impl SessionContext {
     fn bound_mut(&mut self) -> &mut BoundWorkspace {
         Arc::make_mut(
             Arc::make_mut(&mut self.runtime)
-                .v2
+                .bound
                 .as_mut()
                 .expect("workspace installed before binding relations"),
         )
-    }
-
-    pub fn workspace_v2(&self) -> Option<&WorkspaceSpec> {
-        self.runtime.workspace_v2()
     }
 
     pub fn workspace_digest(&self) -> Option<&str> {
@@ -260,19 +265,19 @@ impl SessionContext {
     }
 
     pub fn external_locations(&self, name: &str) -> Option<&[String]> {
-        let table = self.runtime.v2.as_ref()?.tables.get(name)?;
+        let table = self.runtime.bound.as_ref()?.tables.get(name)?;
         Arc::ptr_eq(&table.source, &self.registered_source(name)?).then_some(&table.locations)
     }
 
     pub fn is_read_only(&self) -> bool {
-        self.read_only || self.runtime.v2.as_ref().is_some_and(|w| w.read_only)
+        self.read_only || self.runtime.bound.as_ref().is_some_and(|w| w.read_only)
     }
 
     pub(in crate::context) fn external_storage_overlaps(
         &self,
         target: &str,
     ) -> exn::Result<bool, IoError> {
-        let Some(workspace) = self.runtime.v2.as_ref().filter(|w| !w.tables.is_empty()) else {
+        let Some(workspace) = self.runtime.bound.as_ref().filter(|w| !w.tables.is_empty()) else {
             return Ok(false);
         };
         #[cfg(unix)]
@@ -311,7 +316,7 @@ impl SessionContext {
     }
 
     pub(super) fn remove_workspace_tables(&mut self) {
-        if let Some(workspace) = self.runtime.v2.clone() {
+        if let Some(workspace) = self.runtime.bound.clone() {
             for name in workspace.tables.keys() {
                 if self.external_locations(name).is_some() {
                     self.unregister_table(name);
@@ -321,7 +326,7 @@ impl SessionContext {
     }
 
     pub(super) fn install_workspace_tables(&mut self) {
-        if let Some(workspace) = self.runtime.v2.clone() {
+        if let Some(workspace) = self.runtime.bound.clone() {
             for (name, table) in &workspace.tables {
                 if !self.catalog.contains_key(name) {
                     self.register_table(name, table.source.clone());
@@ -331,7 +336,7 @@ impl SessionContext {
     }
 
     /// Validate declarations and query dependencies without opening data sources.
-    pub fn validate_workspace_v2(
+    pub fn validate_workspace(
         &self,
         spec: &WorkspaceSpec,
         posture: &TrustPosture,
@@ -416,15 +421,15 @@ impl SessionContext {
     }
 
     /// Bind a composed workspace. The caller supplies trust separately from the document.
-    pub fn apply_workspace_v2(
+    pub fn apply_workspace(
         &mut self,
         spec: &WorkspaceSpec,
         posture: TrustPosture,
     ) -> exn::Result<(), DataFrameError> {
-        self.apply_workspace_v2_with_catalog(spec, posture, None)
+        self.apply_workspace_with_catalog(spec, posture, None)
     }
 
-    pub(crate) fn apply_workspace_v2_with_catalog(
+    pub(crate) fn apply_workspace_with_catalog(
         &mut self,
         spec: &WorkspaceSpec,
         posture: TrustPosture,
@@ -441,8 +446,8 @@ impl SessionContext {
         let _deadline = QueryDeadline::after_ms(limits.timeout_ms).enter();
         let mut runtime = self.compile_declarations(spec, &posture, limits)?;
         for (name, auth) in &spec.auth {
-            if let Some(secret) =
-                auth::compile(name, auth, &posture).map_err(DataFrameError::from_io)?
+            if let Some(secret) = goose_io::workspace::compile_auth(name, auth, &posture)
+                .map_err(DataFrameError::from_io)?
                 && runtime.secrets.insert(secret).is_some()
             {
                 exn::bail!(DataFrameError::access_denied(
@@ -490,6 +495,19 @@ impl SessionContext {
         limits: WorkspaceLimits,
     ) -> exn::Result<RuntimeContext, IoError> {
         let policy = match posture {
+            // Embedded databases may have explicitly allowed roots. Remote
+            // table and view declarations always bind without local access.
+            TrustPosture::RemoteUntrusted
+                if self.restricted_runtime
+                    && spec.tables.is_empty()
+                    && spec.views.is_empty()
+                    && matches!(
+                        self.location_policy.local,
+                        goose_io::LocalPathPolicy::Confined { .. }
+                    ) =>
+            {
+                self.location_policy.clone()
+            }
             TrustPosture::RemoteUntrusted => LocationPolicy::confined(vec![]),
             TrustPosture::TrustedHost => self.location_policy.clone(),
             TrustPosture::UntrustedProject { root } => {
@@ -536,12 +554,12 @@ impl SessionContext {
                 .settings
                 .insert("stage_execution_mode".into(), mode.clone());
         }
-        let host_reads = if let Some(previous) = &self.runtime.v2 {
+        let host_reads = if let Some(previous) = &self.runtime.bound {
             previous.host_reads.clone()
         } else {
             self.runtime.read_limits()?
         };
-        runtime.v2 = Some(Arc::new(BoundWorkspace {
+        runtime.bound = Some(Arc::new(BoundWorkspace {
             spec: spec.clone(),
             host_reads,
             digest: spec.canonical_digest(),

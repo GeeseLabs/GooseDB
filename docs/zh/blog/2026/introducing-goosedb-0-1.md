@@ -32,7 +32,7 @@ GooseDB 在所有运行形态下共用同一套 SQL 绑定器、优化器与向�
 
 - **单查询内存上限与外部落盘**：每条查询都在独立的内存池内运行。哈希聚合、Grace 哈希连接、外部排序、窗口与集合算子在分配前先申请配额；配额被拒时向 `--scratch-dir` 写入 LZ4 压缩落盘块。未配置 `--scratch-dir` 时不触碰磁盘，内存超限会返回结构化错误 `MemoryLimitExceeded`，而不是触发内核 OOM。
 - **扫描字节预算与截止时间**：支持通过 `max_scan_bytes` 限制解压缩后的逻辑扫描字节数，并按截止时间确定性取消查询。
-- **声明式 `Goosefile` 工作区**：挂载目录、按作用域隔离的凭证和会话配置集中在 `Goosefile` 中管理，可用 `goose workspace check` / `plan` / `fmt` 离线校验，避免把密钥写进 SQL。
+- **声明式 `Goosefile` 工作区**：挂载目录、按作用域隔离的凭证和会话配置集中在 `Goosefile` 中管理，可用 `goose workspace check` / `plan` / `diff` 离线校验，避免把密钥写进 SQL。
 - **内置示例目录**：内置只读 `sample` 目录（`tpch`、`telemetry`、`market`），无需准备文件即可直接运行 `goose "CALL tpch(6)"`。
 
 ## 单机 SF100 基准测试快照

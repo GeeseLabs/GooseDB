@@ -15,7 +15,7 @@ The single `goose` binary runs local in-process SQL, connects to remote coordina
 | `goose serve` | Start a stateless HTTP coordinator exposing `/api/v1/*`, `/metrics`, and the Web Console |
 | `goose worker` | Join a coordinator as a stateless direct-TCP execution worker |
 | `goose profile` | Capture thread timelines, operator metrics, and CPU stack samples in an offline HTML report |
-| `goose workspace` | Validate (`check`), inspect (`plan`), and format (`fmt`) a `Goosefile` offline |
+| `goose workspace` | Validate (`check`), inspect (`plan`), and compare (`diff`) a `Goosefile` offline |
 | `goose job` | List (`ls`), inspect (`show`), wait for (`wait`), fetch (`result`), or cancel (`cancel`) remote jobs |
 | `goose config show` | Print effective client settings and their TOML, environment, or flag sources |
 
@@ -28,7 +28,7 @@ printf 'id,amount\n1,125\n2,340\n' | goose sql -c "SELECT * FROM read_csv('-')" 
 goose --endpoint http://127.0.0.1:8080 --token goose-dev-token "CALL tpch(6)"
 ```
 
-Local `goose sql` auto-discovers `./Goosefile` (then `~/.config/goose/workspace.goose`) unless `--no-workspace` is passed. Remote runs (`--endpoint` or `GOOSE_ENDPOINT`) skip auto-discovery and send `-w` / `GOOSE_WORKSPACE` as a job overlay.
+Local `goose sql` auto-discovers `./Goosefile` or a single TOML, YAML or JSON variant unless `--no-workspace` is passed. Remote runs (`--endpoint` or `GOOSE_ENDPOINT`) skip auto-discovery and send `-w` / `GOOSE_WORKSPACE` as a job overlay.
 
 When syntax or type errors occur, `goose` prints the offending SQL line on `stderr` with 1-based column underlines while redacting statements that contain credentials.
 
@@ -70,13 +70,13 @@ goose (remote:http://127.0.0.1:8080)> .quit
 
 ## Workspace Validation & Remote Background Jobs
 
-Validate and format a `Goosefile` in CI before deploying:
+Validate and inspect a `Goosefile` in CI before deploying:
 
 ```sh
 goose workspace check
 goose workspace check ./Goosefile --posture remote --format json
 goose workspace plan --format json
-goose workspace fmt --write
+goose workspace schema
 ```
 
 Submit long-running statements to a coordinator without holding the terminal open using `--detach` and `goose job`:

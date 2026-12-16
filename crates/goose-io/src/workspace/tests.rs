@@ -22,7 +22,7 @@ use super::TrustPosture::*;
 use super::WorkspaceFormat::*;
 use super::*;
 
-const WORKSPACE: &str = r#"version: 2
+const WORKSPACE: &str = r#"version: 1
 defaults: {database: lake, timezone: UTC, stage_execution_mode: auto, read_only: true}
 limits: {max_scan_bytes: 50 GiB, timeout_ms: 1000, max_inflight_reads: 3}
 auth:
@@ -101,15 +101,15 @@ fn all_codecs_preserve_resources_and_scalar_types() {
 
 #[test]
 fn tagged_secret_maps_and_normalized_bytes_have_a_single_digest() {
-    let toml = r#"version = 2
+    let toml = r#"version = 1
 [auth.key]
 type = "bearer"
 token = {env = "TOKEN"}
 [limits]
 max_scan_bytes = "512 MiB"
 "#;
-    let yaml = "version: 2\nlimits: {max_scan_bytes: 536870912}\nauth:\n  key:\n    type: bearer\n    token:\n      env: TOKEN\n";
-    let json = r#"{"version":2,"auth":{"key":{"token":{"env":"TOKEN"},"type":"bearer"}},"limits":{"max_scan_bytes":"512MiB"}}"#;
+    let yaml = "version: 1\nlimits: {max_scan_bytes: 536870912}\nauth:\n  key:\n    type: bearer\n    token:\n      env: TOKEN\n";
+    let json = r#"{"version":1,"auth":{"key":{"token":{"env":"TOKEN"},"type":"bearer"}},"limits":{"max_scan_bytes":"512MiB"}}"#;
     let spec = parse(yaml);
     for (text, format) in [(toml, Toml), (json, Json)] {
         let other = parse_str(text, format).unwrap();
@@ -134,14 +134,14 @@ fn rejects_unknown_keys_versions_and_invalid_values() {
         "scratch_dir",
         "cache_other",
     ] {
-        assert!(parse_str(&format!("version: 2\ndefaults: {{{key}: 1}}"), Yaml).is_err());
+        assert!(parse_str(&format!("version: 1\ndefaults: {{{key}: 1}}"), Yaml).is_err());
     }
-    for src in ["version: 1", "version: 3", "{}"] {
+    for src in ["version: 2", "version: 3", "version: null"] {
         assert!(
             parse_str(src, Yaml)
                 .unwrap_err()
                 .message
-                .contains("version 2")
+                .contains("version 1")
         );
     }
     for body in [
@@ -155,7 +155,7 @@ fn rejects_unknown_keys_versions_and_invalid_values() {
         "profiles: {p: {tables: {t: {remove: true, uri: x}}}}",
     ] {
         assert!(
-            parse_str(&format!("version: 2\n{body}"), Yaml).is_err(),
+            parse_str(&format!("version: 1\n{body}"), Yaml).is_err(),
             "{body}"
         );
     }
@@ -171,7 +171,7 @@ fn rejects_unknown_keys_versions_and_invalid_values() {
         "catalogs: {s: {type: sample, dataset: tpch, sf: -1}}",
     ] {
         assert!(
-            parse(&format!("version: 2\n{body}"))
+            parse(&format!("version: 1\n{body}"))
                 .validate(TrustedHost)
                 .is_err(),
             "{body}"
@@ -186,9 +186,9 @@ fn discovery_and_bare_file_sniffing() {
     assert_eq!(discover_in_dir(root).unwrap(), None);
     let file = root.join("Goosefile");
     for (text, format) in [
-        (" # hi\nversion = 2", Toml),
-        (" # hi\n---\nversion: 2", Yaml),
-        (" {\"version\":2}", Json),
+        (" # hi\nversion = 1", Toml),
+        (" # hi\n---\nversion: 1", Yaml),
+        (" {\"version\":1}", Json),
     ] {
         fs::write(&file, text).unwrap();
         assert_eq!(WorkspaceFormat::from_path(&file).unwrap(), format);
@@ -214,7 +214,7 @@ fn mixed_includes_anchor_declared_paths_before_overlay() {
     fs::create_dir(&sub).unwrap();
     fs::write(
         sub.join("base.yaml"),
-        r#"version: 2
+        r#"version: 1
 defaults: {use: b, timezone: UTC}
 auth:
   api: {type: bearer, token: {file: api.key}}
@@ -237,7 +237,7 @@ profiles:
     let file = root.join("Goosefile.toml");
     fs::write(
         &file,
-        r#"version = 2
+        r#"version = 1
 include = ["config/base.yaml"]
 defaults = {use = "a"}
 catalogs.a = {type = "sample", dataset = "tpch"}
@@ -289,8 +289,8 @@ fn includes_reject_cycles_and_duplicate_names_in_every_section() {
     let dir = tempdir().unwrap();
     let root = dir.path().join("root.json");
     let other = dir.path().join("other.json");
-    fs::write(&root, r#"{"version":2,"include":["other.json"]}"#).unwrap();
-    fs::write(&other, r#"{"version":2,"include":["./root.json"]}"#).unwrap();
+    fs::write(&root, r#"{"version":1,"include":["other.json"]}"#).unwrap();
+    fs::write(&other, r#"{"version":1,"include":["./root.json"]}"#).unwrap();
     assert!(
         load_from_path(&root, None, TrustedHost)
             .unwrap_err()
@@ -299,7 +299,7 @@ fn includes_reject_cycles_and_duplicate_names_in_every_section() {
     );
     let spec = json!(parse(WORKSPACE));
     for key in ["auth", "catalogs", "tables", "views", "profiles"] {
-        let mut value = json!({"version":2,key:spec[key]});
+        let mut value = json!({"version":1,key:spec[key]});
         fs::write(&other, value.to_string()).unwrap();
         value["include"] = json!(["other.json"]);
         fs::write(&root, value.to_string()).unwrap();
@@ -316,7 +316,7 @@ fn project_confines_read_only_files_and_checks_includes_before_reading() {
     let file = root.join("Goosefile.yml");
     let posture = UntrustedProject { root: root.clone() };
     let run = |body: &str| {
-        fs::write(&file, format!("version: 2\n{body}")).unwrap();
+        fs::write(&file, format!("version: 1\n{body}")).unwrap();
         load_from_path(&file, None, posture.clone())
     };
     run("catalogs: {s: {type: sample, dataset: telemetry}}\ntables: {t: {uri: data/p}}\nviews: {v: {sql: 'select 1'}}").unwrap();
@@ -332,7 +332,7 @@ fn project_confines_read_only_files_and_checks_includes_before_reading() {
     ] {
         let err = run(body).unwrap_err();
         assert!(
-            err.message.contains("goose workspace trust") && err.message.contains("-w"),
+            err.message.contains("Review the Goosefile") && err.message.contains("-w"),
             "{err}"
         );
     }
@@ -348,7 +348,7 @@ fn project_confines_read_only_files_and_checks_includes_before_reading() {
                 run(body)
                     .unwrap_err()
                     .message
-                    .contains("goose workspace trust")
+                    .contains("Review the Goosefile")
             );
         }
     }
@@ -364,19 +364,19 @@ fn host_credential_sources_are_inert_until_explicitly_trusted() {
         "{type: azure, account_name: x, access_key: {file: secret}}",
         "{type: oauth2, client_id: {literal: id}, client_secret: {env: KEY}, token_url: https://id.example}",
     ] {
-        let spec = parse(&format!("version: 2\nauth:\n  k: {item}"));
+        let spec = parse(&format!("version: 1\nauth:\n  k: {item}"));
         spec.validate(TrustedHost).unwrap();
         assert!(spec.validate(RemoteUntrusted).is_err());
         let err = spec
             .validate(UntrustedProject { root: ".".into() })
             .unwrap_err();
-        assert!(err.message.contains("goose workspace trust"));
+        assert!(err.message.contains("Review the Goosefile"));
     }
 }
 
 #[test]
 fn remote_accepts_ephemeral_and_delegated_auth_and_checks_all_endpoints() {
-    let good = r#"version: 2
+    let good = r#"version: 1
 auth:
   token: {type: bearer, token: {literal: ephemeral}}
   user: {type: passthrough, token_exchange_uri: 'https://exchange.example'}
@@ -415,7 +415,7 @@ tables: {t: {uri: ['https://data.example/x', s3://store/obj], auth: role}}
         "auth: {k: {type: oauth2, client_id: {literal: id}, client_secret: {literal: key}, token_url: https://localhost}}",
     ] {
         assert!(
-            parse(&format!("version: 2\n{body}"))
+            parse(&format!("version: 1\n{body}"))
                 .validate(RemoteUntrusted)
                 .is_err(),
             "{body}"
@@ -423,7 +423,7 @@ tables: {t: {uri: ['https://data.example/x', s3://store/obj], auth: role}}
     }
     let dir = tempdir().unwrap();
     let file = dir.path().join("Goosefile");
-    fs::write(&file, "version: 2\ninclude: [missing.yml]").unwrap();
+    fs::write(&file, "version: 1\ninclude: [missing.yml]").unwrap();
     assert_eq!(
         load_from_path(&file, None, RemoteUntrusted)
             .unwrap_err()
@@ -469,7 +469,7 @@ fn literal_warnings_redaction_and_diffs_do_not_disclose_values() {
     }
     assert!(!display.contains("private-"));
     assert!(diff(&spec, &spec).changes.is_empty());
-    let malformed = "version: 2\nauth: {x: {type: bearer, token: private-bearer}}";
+    let malformed = "version: 1\nauth: {x: {type: bearer, token: private-bearer}}";
     assert!(
         !parse_str(malformed, Yaml)
             .unwrap_err()
@@ -504,7 +504,7 @@ fn draft_schema_is_closed_and_all_references_resolve() {
         schema["$schema"],
         "https://json-schema.org/draft/2020-12/schema"
     );
-    assert_eq!(schema["properties"]["version"]["const"], 2);
+    assert_eq!(schema["properties"]["version"]["const"], 1);
     assert_eq!(schema["additionalProperties"], false);
     assert_eq!(
         schema["$defs"]["AuthSpec"]["oneOf"]
@@ -518,7 +518,7 @@ fn draft_schema_is_closed_and_all_references_resolve() {
             .as_array()
             .unwrap()
             .len(),
-        6
+        9
     );
     assert_eq!(
         schema["$defs"]["ProfileOverlay"]["additionalProperties"],
@@ -530,30 +530,30 @@ fn draft_schema_is_closed_and_all_references_resolve() {
 #[test]
 fn rejects_duplicate_keys_non_finite_floats_and_inactive_profile_typos() {
     // Nested duplicate keys in JSON and YAML must fail rather than silently overwrite.
-    let dup_json = r#"{"version":2,"limits":{"timeout_ms":10,"timeout_ms":20}}"#;
+    let dup_json = r#"{"version":1,"limits":{"timeout_ms":10,"timeout_ms":20}}"#;
     assert!(parse_str(dup_json, Json).is_err());
-    let dup_yaml = "version: 2\nlimits:\n  timeout_ms: 10\n  timeout_ms: 20\n";
+    let dup_yaml = "version: 1\nlimits:\n  timeout_ms: 10\n  timeout_ms: 20\n";
     assert!(parse_str(dup_yaml, Yaml).is_err());
 
     // Non-finite TOML/YAML floats must fail rather than turning into JSON null (None).
     let nan_toml =
-        "version = 2\n[catalogs.demo]\ntype = \"sample\"\ndataset = \"tpch\"\nsf = nan\n";
+        "version = 1\n[catalogs.demo]\ntype = \"sample\"\ndataset = \"tpch\"\nsf = nan\n";
     assert!(parse_str(nan_toml, Toml).is_err());
     let inf_toml =
-        "version = 2\n[catalogs.demo]\ntype = \"sample\"\ndataset = \"tpch\"\nsf = inf\n";
+        "version = 1\n[catalogs.demo]\ntype = \"sample\"\ndataset = \"tpch\"\nsf = inf\n";
     assert!(parse_str(inf_toml, Toml).is_err());
     let nan_yaml =
-        "version: 2\ncatalogs:\n  demo:\n    type: sample\n    dataset: tpch\n    sf: .nan\n";
+        "version: 1\ncatalogs:\n  demo:\n    type: sample\n    dataset: tpch\n    sf: .nan\n";
     assert!(parse_str(nan_yaml, Yaml).is_err());
 
     // Unknown fields in inactive profile patches must fail at parse time.
-    let typo_profile = "version: 2\nprofiles:\n  unused:\n    views:\n      v:\n        sql: SELECT 1\n        bogus: 1\n";
+    let typo_profile = "version: 1\nprofiles:\n  unused:\n    views:\n      v:\n        sql: SELECT 1\n        bogus: 1\n";
     assert!(parse_str(typo_profile, Yaml).is_err());
 
     // `auth = "none"` must not be accepted on resources without an `auth` field.
-    let view_auth_none = "version: 2\nviews:\n  v:\n    sql: SELECT 1\nprofiles:\n  p:\n    views:\n      v:\n        auth: none\n";
+    let view_auth_none = "version: 1\nviews:\n  v:\n    sql: SELECT 1\nprofiles:\n  p:\n    views:\n      v:\n        auth: none\n";
     assert!(parse_str(view_auth_none, Yaml).is_err());
-    let sample_auth_none = "version: 2\ncatalogs:\n  s:\n    type: sample\n    dataset: tpch\nprofiles:\n  p:\n    catalogs:\n      s:\n        auth: none\n";
+    let sample_auth_none = "version: 1\ncatalogs:\n  s:\n    type: sample\n    dataset: tpch\nprofiles:\n  p:\n    catalogs:\n      s:\n        auth: none\n";
     assert!(
         parse_str(sample_auth_none, Yaml)
             .unwrap()
@@ -564,17 +564,17 @@ fn rejects_duplicate_keys_non_finite_floats_and_inactive_profile_typos() {
 
 #[test]
 fn yaml_edge_cases_flow_sniff_large_toml_bytes_and_diff_includes_profiles() {
-    // Extensionless flow-style YAML `{version: 2}` must sniff as YAML, not JSON.
-    assert_eq!(WorkspaceFormat::sniff("{version: 2}"), Yaml);
-    assert_eq!(WorkspaceFormat::sniff(r#"{"version": 2}"#), Json);
+    // Extensionless flow YAML `{version: 1}` must sniff as YAML, not JSON.
+    assert_eq!(WorkspaceFormat::sniff("{version: 1}"), Yaml);
+    assert_eq!(WorkspaceFormat::sniff(r#"{"version": 1}"#), Json);
 
     // YAML 1.2 Norway-problem scalars stay strings; non-string map keys fail.
-    let norway = "version: 2\ndefaults:\n  timezone: NO\nviews:\n  v:\n    sql: SELECT 1\n    description: yes\n  w:\n    sql: SELECT 2\n    description: on\n";
+    let norway = "version: 1\ndefaults:\n  timezone: NO\nviews:\n  v:\n    sql: SELECT 1\n    description: yes\n  w:\n    sql: SELECT 2\n    description: on\n";
     let parsed = parse_str(norway, Yaml).unwrap();
     assert_eq!(parsed.defaults.timezone.as_deref(), Some("NO"));
     assert_eq!(parsed.views["v"].description.as_deref(), Some("yes"));
     assert_eq!(parsed.views["w"].description.as_deref(), Some("on"));
-    let non_string_key = "version: 2\nviews:\n  123:\n    sql: SELECT 1\n";
+    let non_string_key = "version: 1\nviews:\n  123:\n    sql: SELECT 1\n";
     assert!(parse_str(non_string_key, Yaml).is_err());
 
     // Byte sizes above i64::MAX must round-trip cleanly through TOML, YAML, and JSON.
@@ -609,7 +609,7 @@ fn structural_errors_identify_the_invalid_view_field_without_values() {
             "description",
         ),
     ] {
-        let src = format!("version: 2\nviews:\n  good: {{sql: 'SELECT 1'}}\n  报表: {view}");
+        let src = format!("version: 1\nviews:\n  good: {{sql: 'SELECT 1'}}\n  报表: {view}");
         let error = parse_str(&src, Yaml).unwrap_err();
         assert!(
             error.message.contains(&format!("views.报表.{field}")),
@@ -618,7 +618,7 @@ fn structural_errors_identify_the_invalid_view_field_without_values() {
         assert!(!error.message.contains("private-value"));
         assert!(!error.message.contains("42"));
     }
-    let error = parse_str(r#"{"version":2,"views":{"report":{"sql":false}}}"#, Json).unwrap_err();
+    let error = parse_str(r#"{"version":1,"views":{"report":{"sql":false}}}"#, Json).unwrap_err();
     assert!(error.message.contains("views.report.sql"), "{error}");
 }
 
@@ -626,7 +626,7 @@ fn structural_errors_identify_the_invalid_view_field_without_values() {
 fn profile_view_errors_include_the_active_declaration_path() {
     for base in ["", "views: {report: {sql: 'SELECT 1'}}"] {
         let src = format!(
-            "version: 2\n{base}\nprofiles:\n  prod:\n    views:\n      report:\n        sql: 42"
+            "version: 1\n{base}\nprofiles:\n  prod:\n    views:\n      report:\n        sql: 42"
         );
         let error = parse_str(&src, Yaml)
             .unwrap()
@@ -644,7 +644,7 @@ fn profile_view_errors_include_the_active_declaration_path() {
 fn parquet_format_defaults_hive_partitioning_to_true() {
     let spec = parse(
         r#"
-version: 2
+version: 1
 tables:
   shorthand: {uri: 'data/*.parquet', format: parquet}
   explicit_default: {uri: 'data/*.parquet', format: {type: parquet}}
@@ -675,7 +675,7 @@ tables:
 fn catalog_roles_and_remote_compute_enforce_trust_posture() {
     let roles_spec = parse(
         r#"
-version: 2
+version: 1
 catalogs:
   finance:
     type: directory
@@ -691,7 +691,7 @@ catalogs:
 
     let remote_spec = parse(
         r#"
-version: 2
+version: 1
 catalogs:
   prod: {type: remote, compute: sg-1}
 defaults:
@@ -702,6 +702,29 @@ defaults:
     assert_eq!(remote_spec.catalogs["prod"].compute(), Some("sg-1"));
     assert!(remote_spec.validate(RemoteUntrusted).is_err());
 
-    let bad_remote = parse("version: 2\ncatalogs:\n  prod: {type: remote, compute: 'bad name'}\n");
+    let bad_remote = parse("version: 1\ncatalogs:\n  prod: {type: remote, compute: 'bad name'}\n");
     assert!(bad_remote.validate(TrustedHost).is_err());
+}
+
+#[test]
+fn optional_version_and_catalog_inference() {
+    let spec = parse_str(
+        r#"[catalogs.db]
+uri="data.goose"
+[catalogs.lake]
+uri="./lake"
+"#,
+        Toml,
+    )
+    .unwrap();
+    assert_eq!(spec.version, 1);
+    assert!(matches!(
+        spec.catalogs["db"],
+        super::CatalogSpec::Goose { .. }
+    ));
+    assert!(matches!(
+        spec.catalogs["lake"],
+        super::CatalogSpec::Directory { .. }
+    ));
+    assert!(parse_str("[catalogs.lake]\nuri='s3://bucket/path'", Toml).is_err());
 }

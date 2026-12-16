@@ -837,7 +837,10 @@ mod local_catalog_tests {
     /// replacement or a retargeted link reads the file again.
     #[test]
     fn reopened_local_files_reuse_catalogs_until_they_change() {
-        let context = goose_ir::GlobalContext::builder_from_host().build();
+        // The catalog cache is disabled when the host reports a container limit.
+        let context = goose_ir::GlobalContext::builder_from_host()
+            .cgroup_memory_limit_bytes(None)
+            .build();
         let _guard = context.enter();
         let dir = tempfile::tempdir().unwrap();
         let dir_path = std::fs::canonicalize(dir.path()).unwrap();

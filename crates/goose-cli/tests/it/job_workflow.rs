@@ -270,7 +270,7 @@ async fn remote_workspace_selects_operator_mount_for_durable_ddl() {
     let home = CliFixture::new();
     let warehouse = home.0.join("warehouse.goose");
     let startup = home.0.join("Goosefile");
-    std::fs::write(&startup, "use main").unwrap();
+    std::fs::write(&startup, "[defaults]\nuse='main'").unwrap();
     let (_server, endpoint) = start_server(command(&home.0), &[warehouse.to_str().unwrap()]);
     let output = checked_output(
         command(&home.0)
@@ -301,10 +301,15 @@ async fn remote_sql_sends_workspace_with_each_job() {
     let data = home.0.join("warehouse");
     std::fs::create_dir(&data).unwrap();
     std::fs::write(data.join("items.csv"), "id\n42\n").unwrap();
-    let startup = home.0.join("client.sql");
+    let startup = home.0.join("client.toml");
     std::fs::write(
         &startup,
-        r#"secret client_demo bearer {token="sample-value"}"#,
+        r#"[auth.client_demo]
+type="bearer"
+token.literal="sample-value"
+[catalogs.example]
+type="sample"
+dataset="tpch""#,
     )
     .unwrap();
     let (_server, endpoint) = start_server(command(&home.0), &[data.to_str().unwrap()]);
@@ -326,7 +331,7 @@ async fn remote_sql_sends_workspace_with_each_job() {
             .spawn()
             .unwrap(),
     );
-    let sql = "mount example sample \"sample://tpch\"\nuse main\nSELECT * FROM items;\nSHOW DATABASES;\n.quit\n";
+    let sql = "use main;\nSELECT * FROM items;\nSHOW DATABASES;\n.quit\n";
     let mut input = cli.0.stdin.take().unwrap();
     input.write_all(sql.as_bytes()).unwrap();
     drop(input);
@@ -381,10 +386,18 @@ fn signal(child: &ServerGuard, signal: &str) {
 async fn server_reloads_workspace_atomically_and_allows_a_fresh_confined_database() {
     let home = CliFixture::new();
     let data = home.0.join("fresh.goose");
-    let init = home.0.join("initial.sql");
+    let init = home.0.join("initial.toml");
     let bootstrap = |name| {
         format!(
-            r#"mount db goose "{}"; use db; mount {name} sample "sample://market""#,
+            r#"[defaults]
+use="db"
+[catalogs.db]
+type="goose"
+uri="{}"
+read_only=false
+[catalogs.{name}]
+type="sample"
+dataset="market""#,
             data.display()
         )
     };
@@ -408,7 +421,7 @@ async fn server_reloads_workspace_atomically_and_allows_a_fresh_confined_databas
         .unwrap();
     let body: Value = serde_json::from_slice(&response.body).unwrap();
     assert_eq!(result_rows(&query, &body).await[0][0], 42);
-    std::fs::write(&init, "use missing").unwrap();
+    std::fs::write(&init, "[defaults]\nuse='missing'").unwrap();
     signal(&server, "-HUP");
     let response = http_post_json(&query, &json!({"sql":"SELECT id FROM items"}))
         .await
@@ -532,7 +545,10 @@ fn remote_sql_loads_only_an_explicit_workspace() {
     let home = CliFixture::new();
     std::fs::write(
         home.0.join("Goosefile"),
-        r#"mount work goose "./app.goose""#,
+        r#"[catalogs.work]
+type="goose"
+uri="./app.goose"
+read_only=false"#,
     )
     .unwrap();
     let mut server = command(&home.0);
@@ -583,7 +599,7 @@ async fn serve_writes_to_shared_targets_with_a_worker_in_a_different_directory()
     std::fs::create_dir(&worker).unwrap();
     std::fs::write(
         config.join("Goosefile"),
-        "mount db goose \"./store.goose\"\nuse db",
+        "[catalogs.db]\nuri='./store.goose'\nread_only=false\n[defaults]\nuse='db'",
     )
     .unwrap();
     let input = project.0.join("input.jsonl");
@@ -956,8 +972,12 @@ fn managed_local_flock_supports_join_detach_preview_inputs_and_leave() {
     assert_eq!(explain["compute"], "analytics-pool");
 
     // Goosefile remote mount accepts hyphenated names and resolves live local Flocks.
-    let client_ws = home.0.join("client.goosefile");
-    std::fs::write(&client_ws, "mount lake remote \"analytics-pool\"\n").unwrap();
+    let client_ws = home.0.join("client.toml");
+    std::fs::write(
+        &client_ws,
+        "[catalogs.lake]\ntype='remote'\ncompute='analytics-pool'\n",
+    )
+    .unwrap();
     let ws_out = checked_output(run(&[
         "-w",
         client_ws.to_str().unwrap(),
@@ -1139,7 +1159,13 @@ scopes = ["query:read","query:write","workspace:override","notebook:read","noteb
     };
     std::fs::write(&config, settings("client-a", r#"["primary"]"#)).unwrap();
     std::fs::write(&primary, "worker-a\n").unwrap();
-    std::fs::write(&workspace, r#"mount original sample "sample://market""#).unwrap();
+    std::fs::write(
+        &workspace,
+        r#"[catalogs.original]
+type="sample"
+dataset="market""#,
+    )
+    .unwrap();
     let (_server, endpoint) = start_server(
         command(&home.0),
         &[
@@ -1159,7 +1185,13 @@ scopes = ["query:read","query:write","workspace:override","notebook:read","noteb
     std::fs::write(&config, settings("client-b", r#"["primary","secondary"]"#)).unwrap();
     std::fs::write(&primary, "# primary\r\n\r\nworker-b\r\nworker-a\r\n").unwrap();
     std::fs::write(&secondary, "invalid credential").unwrap();
-    std::fs::write(&workspace, r#"mount updated sample "sample://market""#).unwrap();
+    std::fs::write(
+        &workspace,
+        r#"[catalogs.updated]
+type="sample"
+dataset="market""#,
+    )
+    .unwrap();
     assert_eq!(
         http_request("POST", &reload, None, &client_a)
             .await
@@ -1178,7 +1210,7 @@ scopes = ["query:read","query:write","workspace:override","notebook:read","noteb
         400
     );
     std::fs::write(&config, valid).unwrap();
-    std::fs::write(&workspace, "use missing").unwrap();
+    std::fs::write(&workspace, "[defaults]\nuse='missing'").unwrap();
     assert_eq!(
         http_request("POST", &reload, None, &client_a)
             .await
@@ -1203,7 +1235,13 @@ scopes = ["query:read","query:write","workspace:override","notebook:read","noteb
         401
     );
 
-    std::fs::write(&workspace, r#"mount updated sample "sample://market""#).unwrap();
+    std::fs::write(
+        &workspace,
+        r#"[catalogs.updated]
+type="sample"
+dataset="market""#,
+    )
+    .unwrap();
     assert_eq!(
         http_request("POST", &reload, Some(br#"{"unexpected":true}"#), &client_a)
             .await

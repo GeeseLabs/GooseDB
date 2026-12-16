@@ -22,7 +22,7 @@ source: /reference/stability
 
 | 层级 | 覆盖范围 | `1.x` 兼容承诺 |
 | --- | --- | --- |
-| **Tier 1 · Stable（稳定）** | `goose` CLI 公开子命令与参数；HTTP `/api/v1/*` 公开路由、请求/响应头、状态码与 17 个 `ErrorCode`；`Goosefile` Workspace DSL；`config.toml` 与公开 `GOOSE_*` 环境变量白名单；C11 ABI（`include/goose.h`）；`pygoose` 核心 API（`connect`、`sql`、`Database`、`Session`、`RemoteSession`、`Job`、`QueryResult`、`SchemaField`、`GooseError`、`version`）；核心 Prometheus `/metrics` 指标名。 | **严格向后兼容。** 次版本仅做增量扩展（新增可选字段、端点、编码或错误码）。移除废弃项至少提前一个次版本公告，并推迟到 `2.0` 移除。 |
+| **Tier 1 · Stable（稳定）** | `goose` CLI 公开子命令与参数；HTTP `/api/v1/*` 公开路由、请求/响应头、状态码与 17 个 `ErrorCode`；`Goosefile` Goosefile；`config.toml` 与公开 `GOOSE_*` 环境变量白名单；C11 ABI（`include/goose.h`）；`pygoose` 核心 API（`connect`、`sql`、`Database`、`Session`、`RemoteSession`、`Job`、`QueryResult`、`SchemaField`、`GooseError`、`version`）；核心 Prometheus `/metrics` 指标名。 | **严格向后兼容。** 次版本仅做增量扩展（新增可选字段、端点、编码或错误码）。移除废弃项至少提前一个次版本公告，并推迟到 `2.0` 移除。 |
 | **Tier 2 · Provisional（演进中）** | Go SDK（`github.com/GeeseLabs/GooseDB/sdks/go`）、TypeScript SDK（`sdks/typescript`）、`pygoose.Flock` 与 `pygoose.provisioning` 编排工具、Rust `goose-dataframe` 嵌入 API、内置 Web Console UI 细节与离线 Profile HTML 结构。 | 尽量保持平滑演进，允许在次版本经发版说明后调整，成熟后晋升 Tier 1。 |
 | **Tier 3 · Internal & Unstable（内部与不稳定）** | 原生 `.goose` 文件格式（实验性 / 不稳定，不纳入 `v1.0` 稳定承诺；`1.x` 持久化存储请使用 Parquet 或 Apache Iceberg）、`/api/v1/internal/worker/*` 路由、Coordinator-Worker TCP/WebSocket 线协议、远端 Shuffle 临时对象布局、其余内部 Rust crate（`publish = false`）及调试/测试类 `GOOSE_*` 环境变量。 | 无跨版本兼容承诺。同一 Flock 内的 Coordinator 与 Worker 须保持版本一致。 |
 

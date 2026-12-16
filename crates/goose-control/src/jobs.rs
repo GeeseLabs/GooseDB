@@ -176,7 +176,6 @@ pub struct JobRequest {
     pub params: BTreeMap<String, Value>,
     pub idempotency_key: Option<String>,
     pub workspace: Option<goose_io::workspace::WorkspaceSpec>,
-    pub workspace_v2: Option<goose_io::workspace_v2::WorkspaceSpec>,
     pub wait_ms: Option<u64>,
     pub limits: JobLimits,
     pub result_mode: Option<String>,
@@ -223,58 +222,27 @@ impl TryFrom<JobEnvelope> for JobRequest {
     }
 }
 
-pub(crate) enum RemoteWorkspace {
-    Legacy(goose_io::workspace::WorkspaceSpec),
-    V2(goose_io::workspace_v2::WorkspaceSpec),
-}
-
-impl RemoteWorkspace {
-    pub(crate) fn authorize(&self, control: &ControlPlane) -> exn::Result<(), ControlError> {
-        match self {
-            Self::Legacy(spec) => control.authorize_workspace(spec),
-            Self::V2(_) => control.authorize_workspace_override(),
-        }
-    }
-
-    pub(crate) fn apply(&self, control: &ControlPlane) -> exn::Result<(), ControlError> {
-        match self {
-            Self::Legacy(spec) => control
-                .apply_workspace(spec, goose_io::workspace::WorkspacePosture::RemoteUntrusted),
-            Self::V2(spec) => control.apply_remote_workspace_v2(spec),
-        }
-    }
-}
-
 pub(super) fn parse_remote_workspace(
     raw: &serde_json::value::RawValue,
-) -> exn::Result<RemoteWorkspace, ControlError> {
-    use goose_io::workspace::WorkspaceParseMode;
-    use goose_io::workspace::WorkspacePosture::RemoteUntrusted;
-    use goose_io::workspace::WorkspaceSpec;
-    // Route on the version but let the v2 codec see the original JSON, including duplicate keys.
-    let value: Value = serde_json::from_str(raw.get())
-        .map_err(|_| ControlError::invalid_sql("Invalid workspace JSON"))?;
-    if value.get("version").is_some() {
-        use goose_io::workspace_v2 as v2;
-        let spec =
-            v2::parse_str(raw.get(), v2::WorkspaceFormat::Json).map_err(ControlError::from_io)?;
-        if !spec.include.is_empty() || !spec.profiles.is_empty() {
-            exn::bail!(ControlError::access_denied(
-                "Remote workspaces require resolved includes and profiles"
-            ));
-        }
-        spec.validate_resources(v2::TrustPosture::RemoteUntrusted)
-            .map_err(ControlError::from_io)?;
-        return Ok(RemoteWorkspace::V2(spec));
+) -> exn::Result<goose_io::workspace::WorkspaceSpec, ControlError> {
+    use goose_io::workspace::TrustPosture;
+    use goose_io::workspace::WorkspaceFormat;
+    use goose_io::workspace::parse_str;
+    // Decode the original JSON so repeated keys are not silently overwritten.
+    let spec = if let Ok(text) = serde_json::from_str::<String>(raw.get()) {
+        parse_str(&text, WorkspaceFormat::sniff(&text))
+    } else {
+        parse_str(raw.get(), WorkspaceFormat::Json)
     }
-    let spec = match value {
-        Value::String(dsl) => WorkspaceSpec::parse(&dsl, WorkspaceParseMode::File, RemoteUntrusted)
-            .map_err(ControlError::from_io)?,
-        value => WorkspaceSpec::from_remote_json(value).map_err(ControlError::from_io)?,
-    };
-    spec.validate(RemoteUntrusted)
+    .map_err(ControlError::from_io)?;
+    if !spec.include.is_empty() || !spec.profiles.is_empty() {
+        exn::bail!(ControlError::access_denied(
+            "Remote workspaces require resolved includes and profiles"
+        ));
+    }
+    spec.validate_resources(TrustPosture::RemoteUntrusted)
         .map_err(ControlError::from_io)?;
-    Ok(RemoteWorkspace::Legacy(spec))
+    Ok(spec)
 }
 
 fn stage_execution_mode<'de, D: serde::Deserializer<'de>>(
@@ -291,10 +259,7 @@ impl JobRequest {
         value: Option<Box<serde_json::value::RawValue>>,
     ) -> exn::Result<Self, ControlError> {
         if let Some(value) = value {
-            match parse_remote_workspace(&value)? {
-                RemoteWorkspace::Legacy(spec) => self.workspace = Some(spec),
-                RemoteWorkspace::V2(spec) => self.workspace_v2 = Some(spec),
-            }
+            self.workspace = Some(parse_remote_workspace(&value)?);
         }
         Ok(self)
     }
@@ -1107,10 +1072,7 @@ impl JobManager {
                 .as_ref()
                 .cloned()
                 .unwrap_or_default()
-                .fingerprint();
-            if let Some(spec) = &req.workspace_v2 {
-                h.update(spec.canonical_digest().as_bytes());
-            }
+                .canonical_digest();
             serde_json::to_writer(
                 &mut h,
                 &(
@@ -1526,14 +1488,14 @@ impl JobManager {
         let max_rows = req
             .workspace
             .as_ref()
-            .and_then(|w| w.max_cell_input_rows().ok().flatten())
+            .and_then(|w| w.limits.max_cell_input_rows)
             .map_or(self.options.max_input_rows, |req_cap| {
                 req_cap.min(self.options.max_input_rows)
             });
         let max_bytes = req
             .workspace
             .as_ref()
-            .and_then(|w| w.max_cell_input_bytes().ok().flatten())
+            .and_then(|w| w.limits.max_cell_input_bytes)
             .map_or(self.options.max_input_bytes, |req_cap| {
                 req_cap.min(self.options.max_input_bytes)
             });
@@ -1543,8 +1505,7 @@ impl JobManager {
         let active_db = req
             .workspace
             .as_ref()
-            .and_then(|w| w.database.as_deref())
-            .or_else(|| req.workspace_v2.as_ref()?.defaults.database.as_deref())
+            .and_then(|w| w.defaults.database.as_deref())
             .map(str::to_ascii_lowercase);
 
         {
@@ -1778,19 +1739,11 @@ impl JobManager {
             }
             checks.push(read_only);
         }
-        if let Some(spec) = &req.workspace_v2 {
-            if req.workspace.is_some() {
-                exn::bail!(ControlError::invalid_sql(
-                    "Only one workspace may be supplied"
-                ));
-            }
-            control.authorize_workspace_override()?;
+        if let Some(spec) = &req.workspace {
+            control.authorize_workspace(spec)?;
             if spec.defaults.read_only == Some(true) && checks.contains(&false) {
                 exn::bail!(ControlError::access_denied("Workspace is read-only"));
             }
-        }
-        if let Some(spec) = &req.workspace {
-            control.authorize_workspace(spec)?;
         }
         Ok((bound, checks))
     }
@@ -1799,7 +1752,7 @@ impl JobManager {
         if control.tenant.is_some() || req.tenant.is_default() {
             req.tenant = control.tenant();
         }
-        if let Some(spec) = &req.workspace_v2 {
+        if let Some(spec) = &req.workspace {
             let limits = goose_dataframe::context::workspace_limits(spec);
             req.limits.timeout_ms = ceiling(req.limits.timeout_ms, limits.timeout_ms);
             req.limits.max_scan_bytes = ceiling(req.limits.max_scan_bytes, limits.max_scan_bytes);
@@ -1826,12 +1779,8 @@ impl JobManager {
         control: &ControlPlane,
         req: &JobRequest,
     ) -> exn::Result<(), ControlError> {
-        if let Some(spec) = &req.workspace_v2 {
-            control.apply_remote_workspace_v2(spec)?;
-        }
-        if let Some(spec) = req.workspace.as_ref() {
-            control
-                .apply_workspace(spec, goose_io::workspace::WorkspacePosture::RemoteUntrusted)?;
+        if let Some(spec) = &req.workspace {
+            control.apply_remote_workspace(spec)?;
         }
         if let Some(mode) = req.stage_execution_mode {
             control

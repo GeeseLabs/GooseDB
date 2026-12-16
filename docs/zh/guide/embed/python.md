@@ -88,7 +88,7 @@ with pygoose.connect(read_only=True) as db:
 
 ## 显式 `Database` / `Session` 限额与 `apply_workspace`
 
-向 `connect` 或 `apply_workspace` 传入文件路径时，本地挂载和凭据文件的相对路径以 Goosefile 所在目录为基准。直接传入 DSL 时，以当前工作目录为基准。向现有会话加载文件也遵循 [Goosefile 声明规则](../../reference/workspace-dsl.md)。
+向 `connect` 或 `apply_workspace` 传入文件路径时，本地挂载和凭据文件的相对路径以 Goosefile 所在目录为基准。直接传入 Goosefile 文本 时，以当前工作目录为基准。向现有会话加载文件也遵循 [Goosefile 声明规则](../../reference/workspace-dsl.md)。
 
 在服务端或多线程宿主应用中，可通过 `Database`（或 `pygoose.connect(...)`）创建独立的嵌入式引擎实例，再通过 `db.session(...)` 派生多个写时复制（Copy-on-Write）并发会话。所有子会话共享底层对象缓存与加权公平队列（WFQ）调度器，但各自拥有独立的临时表、工作区覆盖层、租户权重与内存上限：
 
@@ -97,7 +97,7 @@ import pygoose
 
 with pygoose.connect(
     "./warehouse.goose",
-    workspace='set timezone = "UTC"',
+    workspace='[defaults]\ntimezone = "UTC"',
     memory_limit_bytes=1024 * 1024 * 1024,  # 实例默认单查询内存上限 1 GiB
     num_threads=4,
     scratch_dir="./goose-scratch",   # 不传则保持零本地磁盘写入
@@ -105,8 +105,8 @@ with pygoose.connect(
     read_only=False,
     tenant_id="etl",
 ) as db:
-    # 动态应用 Workspace DSL 字符串、Goosefile 路径或字典配置（如挂载、secret、set）
-    db.apply_workspace('set timezone = "Asia/Shanghai"')
+    # 动态应用 Goosefile 字符串、Goosefile 路径或字典配置（如挂载、secret、set）
+    db.apply_workspace('[defaults]\ntimezone = "Asia/Shanghai"')
 
     # 派生受限只读子会话：禁止 DDL/DML 写入并强制启用远端非受信工作区安全策略
     with db.session(
@@ -119,13 +119,13 @@ with pygoose.connect(
 ```
 
 - **线程安全控制**：`session.cancel()` 与 `session.progress()` 均为无锁线程安全调用，可从另一工作线程随时读取阶段进度（`phase`、`current_stage`、`splits_done`、`rows_scanned`、`bytes_scanned`、`spilled_bytes`）或取消慢查询。
-- **不可变租户边界**：`tenant_id`（`1..=128` 位 ASCII 字符，默认 `"default"`）只能在创建句柄时设定，SQL 与 `apply_workspace` 无法篡改。详见 [Workspace DSL（`Goosefile`）](../../reference/workspace-dsl.md) 与 [缓存、内存预算与外部落盘](../caching-and-spill.md)。
+- **不可变租户边界**：`tenant_id`（`1..=128` 位 ASCII 字符，默认 `"default"`）只能在创建句柄时设定，SQL 与 `apply_workspace` 无法篡改。详见 [Goosefile（`Goosefile`）](../../reference/workspace-dsl.md) 与 [缓存、内存预算与外部落盘](../caching-and-spill.md)。
 
 ## 同一个连接中切换计算位置
 
 如果想在本机从头跑一遍，请看[从本地到集群](../local-to-cluster.md)。此处的目录路由和作业恢复使用当前源码中的 Python 包、原生库和 Coordinator。
 
-连接共享集群时，将示例域名换成实际的 HTTPS 地址，并设置 `SG_TOKEN`。服务端需要同名的 `prod` 目录，使用 `mount prod sample "tpch"` 可以复现下面的计数。客户端的挂载也可以写入 [Goosefile](../../reference/workspace-dsl.md)。
+连接共享集群时，将示例域名换成实际的 HTTPS 地址，并设置 `SG_TOKEN`。服务端需要同名的 `prod` 目录，使用 `[catalogs.prod]\ntype="sample"\ndataset="tpch"` 可以复现下面的计数。客户端的挂载也可以写入 [Goosefile](../../reference/workspace-dsl.md)。
 
 ```python
 import os
@@ -133,7 +133,7 @@ import pygoose
 
 def connect():
     sg = pygoose.connect("https://sg.example.com", token=os.environ["SG_TOKEN"])
-    return pygoose.connect(workspace='mount prod remote "sg"', compute={"sg": sg})
+    return pygoose.connect(workspace='[catalogs.prod]\ntype="remote"\ncompute="sg"', compute={"sg": sg})
 
 with connect() as db:
     print(db.sql("SELECT 1").fetchone())
@@ -160,7 +160,7 @@ import pygoose
 with pygoose.connect(
     "http://127.0.0.1:8080",
     token=os.environ.get("GOOSE_TOKEN", "goose-dev-token"),
-    workspace={"use": "sample.tpch"},
+    workspace={"defaults": {"use": "sample.tpch"}},
     timeout=30,
 ) as cluster:
     # 可按次指定 stage_execution_mode: "auto" | "interactive" | "batch"

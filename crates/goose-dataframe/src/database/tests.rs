@@ -88,15 +88,8 @@ fn parameter_binding_borrows_plain_statements_and_validates_names() {
 fn apply_workspace_enters_the_database_runtime_from_a_plain_thread() {
     let db = Database::open(":memory:", Default::default()).unwrap();
     let session = Arc::new(db.session(Default::default()).unwrap());
-    let spec = session
-        .workspace()
-        .overlay_dsl(
-            r#"mount ref sample "tpch""#,
-            WorkspaceParseMode::Interactive,
-            WorkspacePosture::TrustedHost,
-        )
-        .unwrap();
-    let mounts = |spec: &WorkspaceSpec| spec.mounts.keys().cloned().collect::<Vec<_>>();
+    let spec = WorkspaceSpec::parse("[catalogs.ref]\ntype='sample'\ndataset='tpch'").unwrap();
+    let mounts = |spec: &WorkspaceSpec| spec.catalogs.keys().cloned().collect::<Vec<_>>();
     let expected = mounts(&spec);
     assert!(!expected.is_empty());
     assert_ne!(mounts(&session.workspace()), expected);
@@ -104,7 +97,7 @@ fn apply_workspace_enters_the_database_runtime_from_a_plain_thread() {
     std::thread::spawn(move || {
         let ambient = GlobalContext::current();
         assert!(Arc::ptr_eq(&ambient, GlobalContext::global()));
-        worker.apply_workspace(&spec).unwrap();
+        worker.set_workspace(&spec).unwrap();
         assert!(Arc::ptr_eq(&GlobalContext::current(), &ambient));
         assert_eq!(mounts(&worker.workspace()), mounts(&spec));
         assert_eq!(rows(&worker, "SELECT 1"), [vec![ScalarValue::Int64(1)]]);
@@ -154,7 +147,7 @@ fn writable_sessions_inherit_the_database_workspace_posture() {
         .unwrap();
         let session = db.session(SessionOptions::default()).unwrap();
         assert_eq!(
-            matches!(session.posture, WorkspacePosture::TrustedHost),
+            matches!(session.posture, TrustPosture::TrustedHost),
             allow_local_paths
         );
         assert_eq!(rows(&session, "SELECT 1"), [vec![ScalarValue::Int64(1)]]);
@@ -175,8 +168,10 @@ fn explicit_directory_mount_survives_restricted_workspace_updates() {
     )
     .unwrap();
     let session = db.session(Default::default()).unwrap();
-    assert!(matches!(session.posture, WorkspacePosture::RemoteUntrusted));
-    session.apply_workspace_dsl("use main").unwrap();
+    assert!(matches!(session.posture, TrustPosture::RemoteUntrusted));
+    session
+        .apply_workspace_text("[defaults]\nuse='main'")
+        .unwrap();
     assert_eq!(
         rows(&session, "SELECT id FROM orders"),
         [vec![ScalarValue::Int64(7)]]
@@ -256,7 +251,8 @@ fn missing_tables_suggest_visible_neighbors() {
     );
     let err = s.query("DROP TABLE nonexistent", &[]).err().unwrap();
     assert_eq!(err.message, "Table 'nonexistent' not found");
-    s.apply_workspace_dsl("use sample.tpch").unwrap();
+    s.apply_workspace_text("[defaults]\nuse='sample.tpch'")
+        .unwrap();
     let err = s.query("SELECT * FROM lineite", &[]).err().unwrap();
     assert_eq!(
         err.message,
@@ -277,11 +273,16 @@ fn catalog_discovery_across_mounts_and_private_session_tables() {
     let folder = root.join("files");
     std::fs::create_dir(&folder).unwrap();
     std::fs::write(folder.join("orders.csv"), "id\n1\n").unwrap();
-    s.apply_workspace_dsl(&format!(
-        r#"mount files directory "{}""#,
-        folder.to_string_lossy().replace('\\', "\\\\")
-    ))
-    .unwrap();
+    let mut spec = s.workspace();
+    spec.catalogs.insert(
+        "files".into(),
+        CatalogSpec::from_location(
+            goose_io::mounts::MountKind::Directory,
+            folder.to_string_lossy().into_owned(),
+        )
+        .unwrap(),
+    );
+    s.set_workspace(&spec).unwrap();
     let strings = |values: &[&str]| {
         values
             .iter()
@@ -341,7 +342,8 @@ fn catalog_discovery_across_mounts_and_private_session_tables() {
         };
         assert!(err.message.contains("read-only"), "{sql}: {err}");
     }
-    s.apply_workspace_dsl("use sample.tpch").unwrap();
+    s.apply_workspace_text("[defaults]\nuse='sample.tpch'")
+        .unwrap();
     let Err(error) = s.query("SELECT * FROM information_schema.missing", &[]) else {
         panic!("Unknown metadata view succeeded")
     };
@@ -423,11 +425,14 @@ fn read_only_sessions_confine_workspace_and_report_scan_progress() {
         .unwrap();
     assert!(s.query("CREATE TEMP TABLE t AS SELECT 1", &[]).is_err());
     for dsl in [
-        r#"mount local directory "/tmp""#,
+        r#"[catalogs.local]
+type="directory"
+uri="/tmp"
+read_only=false"#,
         r#"secret x bearer { token = env("GOOSE_TOKEN") }"#,
         r#"secret x bearer { token = file("/tmp/token") }"#,
     ] {
-        assert!(s.apply_workspace_dsl(dsl).is_err());
+        assert!(s.apply_workspace_text(dsl).is_err());
     }
     s.query(
         "SELECT count(*) FROM sample.tpch.lineitem WHERE l_quantity > 0",
@@ -466,7 +471,12 @@ fn embedded_catalog_commits_concurrent_writes_and_publishes_drops() {
             root.display()
         ),
     );
-    a.apply_workspace_dsl(r#"mount ref sample "tpch""#).unwrap();
+    a.apply_workspace_text(
+        r#"[catalogs.ref]
+type="sample"
+dataset="tpch""#,
+    )
+    .unwrap();
     std::thread::scope(|scope| {
         scope.spawn(|| rows(&a, "INSERT INTO t SELECT 1"));
         scope.spawn(|| rows(&b, "INSERT INTO t SELECT 2"));
@@ -523,7 +533,12 @@ fn context_sessions_preserve_the_database_tenant_and_read_only_posture() {
     let session = db.session(Default::default()).unwrap();
     assert!(
         session
-            .apply_workspace_dsl(r#"mount local directory "/tmp""#)
+            .apply_workspace_text(
+                r#"[catalogs.local]
+type="directory"
+uri="/tmp"
+read_only=false"#
+            )
             .is_err()
     );
     assert_eq!(session.ctx.lock().tenant(), &tenant);
@@ -793,15 +808,22 @@ fn remote_placement_resolves_sources_without_opening_catalogs() {
     let db = Database::open(":memory:", Default::default()).unwrap();
     let session = db.session(Default::default()).unwrap();
     session
-        .apply_workspace_dsl(
-            r#"
-        mount prod remote "sg"
-        mount events remote "sg"
-        mount archive remote "uk"
-        mount localdata directory "./private-files"
-        set custom.note = "local only"
-        set stage_execution_mode = "batch"
-    "#,
+        .apply_workspace_text(
+            r#"[defaults]
+stage_execution_mode = "batch"
+[catalogs.prod]
+type="remote"
+compute="sg"
+[catalogs.events]
+type="remote"
+compute="sg"
+[catalogs.archive]
+type="remote"
+compute="uk"
+[catalogs.localdata]
+type="directory"
+uri="./private-files"
+read_only=false"#,
         )
         .unwrap();
     for sql in [
@@ -817,7 +839,7 @@ fn remote_placement_resolves_sources_without_opening_catalogs() {
         assert_eq!(route.compute, "sg", "{sql}");
         assert_eq!(
             WorkspaceSpec::placement_json(Some(&route)),
-            r#"{"compute":"sg","workspace":{"settings":{"stage_execution_mode":"batch"}}}"#
+            r#"{"compute":"sg","workspace":{"version":1,"defaults":{"stage_execution_mode":"batch"},"limits":{}}}"#
         );
     }
     for sql in [
@@ -879,7 +901,13 @@ fn remote_placement_preserves_session_tables_namespace_and_previous_stream() {
     let session = db.session(Default::default()).unwrap();
     rows(&session, "CREATE TEMP TABLE picks AS SELECT 7 AS id");
     session
-        .apply_workspace_dsl(r#"mount prod remote "sg" use prod.sales"#)
+        .apply_workspace_text(
+            r#"[defaults]
+use="prod.sales"
+[catalogs.prod]
+type="remote"
+compute="sg""#,
+        )
         .unwrap();
     assert!(
         session
@@ -900,14 +928,14 @@ fn remote_placement_preserves_session_tables_namespace_and_previous_stream() {
     assert_eq!(
         placement,
         [vec![ScalarValue::Utf8(
-            r#"{"compute":"sg","workspace":{"use":"prod.sales"}}"#.into()
+            r#"{"compute":"sg","workspace":{"version":1,"defaults":{"use":"prod.sales"},"limits":{}}}"#.into()
         )]]
     );
     assert_eq!(
         pending.next_batch().unwrap().unwrap().get_row(0),
         [ScalarValue::Int64(7)]
     );
-    session.apply_workspace_dsl("unmount prod").unwrap();
+    session.apply_workspace_text("{}").unwrap();
     assert!(
         session
             .remote_route("SELECT * FROM prod.orders")
@@ -921,7 +949,13 @@ fn remote_placement_handles_recursive_ctes_and_generator_table_functions() {
     let db = Database::open(":memory:", Default::default()).unwrap();
     let session = db.session(Default::default()).unwrap();
     session
-        .apply_workspace_dsl(r#"mount prod remote "sg" use prod.sales"#)
+        .apply_workspace_text(
+            r#"[defaults]
+use="prod.sales"
+[catalogs.prod]
+type="remote"
+compute="sg""#,
+        )
         .unwrap();
     // Recursive CTEs are self-contained and must not resolve their own name to the default remote
     // catalog.

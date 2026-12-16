@@ -215,11 +215,9 @@ async fn cell_input_alias_rejects_exact_leaf_and_lazy_directory_mount_conflicts(
 
     // Mount lazy directory `raw` containing `lazy_events.parquet` (never queried yet).
     let raw_dir_literal = serde_json::to_string(&data_dir.to_string_lossy()).unwrap();
-    let ws = WorkspaceSpec::parse(
-        &format!("mount raw directory {raw_dir_literal}"),
-        goose_io::workspace::WorkspaceParseMode::File,
-        goose_io::workspace::WorkspacePosture::TrustedHost,
-    )
+    let ws = WorkspaceSpec::parse(&format!(
+        "[catalogs.raw]\ntype='directory'\nuri={raw_dir_literal}\nread_only=false"
+    ))
     .unwrap();
     control.reload_workspace(None, Some(&ws)).unwrap();
 
@@ -301,14 +299,8 @@ async fn request_workspace_can_only_tighten_never_raise_server_input_limits() {
     // server cap (5)!
     let mut req_raise = JobRequest::sql("SELECT COUNT(*) FROM cell_1");
     req_raise.inputs.insert("cell_1".into(), j_big.job_id);
-    req_raise.workspace = Some(
-        WorkspaceSpec::parse(
-            "set max_cell_input_rows = 1000",
-            goose_io::workspace::WorkspaceParseMode::File,
-            goose_io::workspace::WorkspacePosture::RemoteUntrusted,
-        )
-        .unwrap(),
-    );
+    req_raise.workspace =
+        Some(WorkspaceSpec::parse("[limits]\nmax_cell_input_rows = 1000").unwrap());
     let err = control
         .jobs
         .submit(control.clone(), req_raise)
@@ -332,14 +324,8 @@ async fn request_workspace_can_only_tighten_never_raise_server_input_limits() {
     req_tighten
         .inputs
         .insert("cell_1".into(), j_small.job_id.clone());
-    req_tighten.workspace = Some(
-        WorkspaceSpec::parse(
-            "set max_cell_input_rows = 2",
-            goose_io::workspace::WorkspaceParseMode::File,
-            goose_io::workspace::WorkspacePosture::RemoteUntrusted,
-        )
-        .unwrap(),
-    );
+    req_tighten.workspace =
+        Some(WorkspaceSpec::parse("[limits]\nmax_cell_input_rows = 2").unwrap());
     let err = control
         .jobs
         .submit(control.clone(), req_tighten)
@@ -1180,7 +1166,7 @@ async fn workspace_reader_grants_stamp_replaced_objects_at_the_same_uri() {
     let (addr, shutdown, service) =
         mock_s3::start(store.clone(), "fixture", Some(("reader", "fixture-token"))).await;
     tokio::task::spawn_blocking(move || {
-        use goose_io::workspace_v2::{TrustPosture, WorkspaceFormat, parse_str};
+        use goose_io::workspace::{TrustPosture, WorkspaceFormat, parse_str};
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("events.parquet");
@@ -1190,7 +1176,7 @@ async fn workspace_reader_grants_stamp_replaced_objects_at_the_same_uri() {
         };
         replace(1);
         let workspace = json!({
-            "version":2,
+            "version":1,
             "auth":{"reader":{
                 "type":"s3","endpoint":format!("http://{addr}"),"region":"us-east-1","url_style":"path",
                 "scope":"s3://fixture/","access_key_id":{"literal":"reader"},
@@ -1202,7 +1188,7 @@ async fn workspace_reader_grants_stamp_replaced_objects_at_the_same_uri() {
         let control = ControlPlane::new(ControlPlaneConfig {
             allow_local_paths: true, mode: "sql".into(), ..Default::default()
         });
-        control.catalog.write_state().session.apply_workspace_v2(&spec, TrustPosture::TrustedHost).unwrap();
+        control.catalog.write_state().session.apply_workspace(&spec, TrustPosture::TrustedHost).unwrap();
         let record = control.catalog.get_table("events").unwrap();
         assert!(matches!(record.registration, crate::catalog::Registration::Other));
         assert!(!serde_json::to_string(&record).unwrap().contains("fixture-secret"));

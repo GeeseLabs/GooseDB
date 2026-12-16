@@ -28,7 +28,7 @@ from ._cursor import Cursor
 from ._ffi import GooseError
 from ._ipc import Reader
 from ._params import prepare
-from ._workspace import workspace_source, workspace_tokens
+from ._workspace import workspace_source
 
 # Bound the diagnostic JSON read from an HTTP peer. One extra byte detects truncation.
 _MAX_ERROR_BODY_BYTES = 64 * 1024
@@ -37,115 +37,28 @@ _DONE = {"SUCCEEDED", "FAILED", "CANCELLED"}
 _WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
-def workspace_spec(value, *, base=None, interactive=False):
-    if value is None:
-        return None
-    spec = copy.deepcopy(base) if base is not None else {}
-    if isinstance(value, dict):
-        for key, field in copy.deepcopy(value).items():
-            if interactive and key in ("settings", "secrets", "mounts") and isinstance(field, dict):
-                spec.setdefault(key, {}).update(field)
-            else:
-                spec[key] = field
-        return spec
-    text, parent = workspace_source(value)
-    editing = interactive and parent is None
-    declared = set()
-    tokens = [match.group() for match in workspace_tokens(text)]
-    tokens.reverse()
-
-    def pop():
-        if not tokens:
-            raise ValueError("Incomplete workspace declaration")
-        return tokens.pop()
-
-    def expect(token):
-        if pop() != token:
-            raise ValueError(f"Expected {token!r} in workspace")
-
-    def declare(op, name=""):
-        if not editing and (op, name) in declared:
-            raise ValueError(f"Duplicate {op} {name}".rstrip())
-        declared.add((op, name))
-
-    def word(qualified=False):
-        raw = pop().lower()
-        if not all(_WORD.fullmatch(p) for p in (raw.split(".") if qualified else [raw])):
-            raise ValueError("Expected workspace identifier")
-        return raw
-
-    def scalar():
-        token = pop()
-        if token == "[":
-            out = []
-            while tokens and tokens[-1] != "]":
-                out.append(scalar())
-                if tokens and tokens[-1] != "]":
-                    expect(",")
-            expect("]")
-            return out
-        item = json.loads(token)
-        if not isinstance(item, (str, bool, int, float)):
-            raise ValueError("Expected workspace scalar")
-        return item
-
-    while tokens:
-        op = word()
-        if op == "use":
-            declare(op)
-            spec["use"] = word(True)
-        elif op == "set":
-            name = word(True)
-            declare(op, name)
-            expect("=")
-            spec.setdefault("settings", {})[name] = scalar()
-        elif op in ("unmount", "unset"):
-            if not editing:
-                raise ValueError("Overlay removal is only valid interactively")
-            name = word(qualified=op == "unset")
-            group = spec.get("settings" if op == "unset" else "mounts", {})
-            if op == "unmount" and name not in group:
-                raise ValueError(f"Unknown mount {name!r}")
-            if name in group:
-                del group[name]
-                if op == "unmount" and spec.get("use", "").split(".")[0] == name:
-                    spec.pop("use")
-        elif op in ("mount", "secret"):
-            group = spec.setdefault(op + "s", {})
-            name = word()
-            declare(op, name)
-            item = {"kind": word()}
-            if op == "mount":
-                item["uri"] = scalar()
-                if not isinstance(item["uri"], str):
-                    raise ValueError("Expected a quoted mount URI")
-            if op == "secret" or (tokens and tokens[-1] == "{"):
-                expect("{")
-                while tokens and tokens[-1] != "}":
-                    key = word()
-                    if key in item:
-                        raise ValueError("Duplicate workspace property")
-                    expect("=")
-                    if op == "mount" and key == "auth":
-                        reference = word(True).split(".")
-                        if len(reference) != 2:
-                            raise ValueError("Invalid mount authentication")
-                        group_name, mode = reference
-                        if group_name == "secret":
-                            item[key] = {"mode": "secret", "name": mode}
-                        elif group_name == "auth" and mode in ("passthrough", "oidc_sts"):
-                            item[key] = {"mode": mode}
-                        else:
-                            raise ValueError("Invalid mount authentication")
-                    else:
-                        item[key] = scalar()
-                expect("}")
-            group[name] = item
-        else:
-            raise ValueError("Unknown remote workspace declaration")
-        if tokens and tokens[-1] == ";":
-            pop()
-    return spec
+def workspace_spec(value):
+    if value is None or isinstance(value, dict):
+        return copy.deepcopy(value)
+    text, _ = workspace_source(value)
+    if text.lstrip().startswith("{"):
+        def unique(pairs):
+            if len(dict(pairs)) != len(pairs):
+                raise ValueError("Duplicate workspace field")
+            return dict(pairs)
+        return json.loads(text, object_pairs_hook=unique)
+    if not text.strip():
+        return {}
+    # Keep YAML intact for the coordinator's strict decoder.
+    first = next((line.strip() for line in text.splitlines()
+                  if line.strip() and not line.strip().startswith("#")), "")
+    if not first.startswith("[") and "=" not in first:
+        return text
+    try:
+        import tomllib
+    except ImportError:
+        return text
+    return tomllib.loads(text)
 
 
 class Job:
@@ -271,19 +184,28 @@ class RemoteSession:
         return with_options
 
     def apply_workspace(self, workspace):
-        self._workspace = workspace_spec(workspace, base=self._workspace, interactive=True)
+        self._workspace = workspace_spec(workspace)
 
     def mount(self, name, kind, uri, **options):
         if not isinstance(name, str) or not _WORD.fullmatch(name):
             raise ValueError("Invalid mount name")
         if not isinstance(kind, str) or not _WORD.fullmatch(kind) or not isinstance(uri, str):
             raise ValueError("Invalid mount kind or URI")
-        self.apply_workspace({"mounts": {name.lower(): {**options, "kind": kind.lower(), "uri": uri}}})
+        if self._workspace is None:
+            self._workspace = {}
+        if not isinstance(self._workspace, dict):
+            raise ValueError("Use a workspace mapping for incremental catalog edits")
+        field = "dataset" if kind.lower() == "sample" else "uri"
+        self._workspace.setdefault("catalogs", {})[name.lower()] = {
+            **options, "type": kind.lower(), field: uri.removeprefix("sample://") if field == "dataset" else uri,
+        }
 
     def unmount(self, name):
         if not isinstance(name, str) or not _WORD.fullmatch(name):
             raise ValueError("Invalid mount name")
-        self.apply_workspace("unmount " + name)
+        if not isinstance(self._workspace, dict) or name.lower() not in self._workspace.get("catalogs", {}):
+            raise ValueError(f"Unknown catalog {name!r}")
+        del self._workspace["catalogs"][name.lower()]
 
     def _request(self, method, path, payload=None, *, arrow=False, coordinator=None, timeout=None):
         return self._api_request(method, "/jobs" + path, _job_record, payload,

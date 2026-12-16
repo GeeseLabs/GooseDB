@@ -44,112 +44,40 @@ COPY (SELECT * FROM sample.market.instruments)
 TO './exports/instruments.jsonl' (FORMAT JSONL);
 ```
 
-## 2. Cloud Object Storage (`secret` & `mount`)
+## 2. Cloud object storage
 
-Declare scoped credentials and directory mounts in a `Goosefile` (loaded automatically by local `goose sql`, via `goose serve -w Goosefile`, or via `pygoose.connect(workspace="./Goosefile")`). GooseDB matches object URIs against the longest `scope` prefix and redacts secret values from logs and `.workspace show`.
+Use named authentication entries in a trusted Goosefile. Point the catalog at the entry by name. For S3-compatible stores, configure the service endpoint, region and URL addressing mode in the S3 entry.
 
-### Amazon S3, Cloudflare R2, MinIO & Alibaba Cloud OSS
+```toml
+[auth.prod_s3]
+type = "s3"
+scope = "s3://company-lake/"
+region = "us-east-1"
+access_key_id.env = "AWS_ACCESS_KEY_ID"
+secret_access_key.env = "AWS_SECRET_ACCESS_KEY"
 
-```hcl
-# Amazon S3 via explicit environment variables
-secret prod_s3 s3 {
-  scope  = "s3://company-lake/"
-  region = "us-east-1"
-  key_id = env("AWS_ACCESS_KEY_ID")
-  secret = env("AWS_SECRET_ACCESS_KEY")
-}
+[auth.analytics_gcs]
+type = "gcs"
+credential_file = "./secrets/account.json"
+scope = "gs://analytics-gcs/"
 
-# Amazon S3 via local shared profile or EC2 IMDSv2 role (opt-in)
-secret role_s3 s3 {
-  scope   = "s3://analytics-warehouse/"
-  region  = "us-west-2"
-  auth    = aws_chain()
-  sources = ["imds"]
-}
+[auth.warehouse_az]
+type = "azure"
+account_name = "warehouse"
+sas_token.env = "AZURE_SAS_TOKEN"
 
-# Cloudflare R2
-secret logs_r2 r2 {
-  scope    = "s3://edge-logs/"
-  region   = "auto"
-  endpoint = "https://<account_id>.r2.cloudflarestorage.com"
-  key_id   = env("R2_ACCESS_KEY_ID")
-  secret   = env("R2_SECRET_ACCESS_KEY")
-}
+[auth.team]
+type = "aws_chain"
+profile = "analytics"
+scope = "s3://team/"
 
-# Local MinIO or custom path-style S3 endpoint
-secret local_minio s3 {
-  scope     = "s3://staging/"
-  region    = "us-east-1"
-  endpoint  = "http://127.0.0.1:9000"
-  url_style = "path"
-  key_id    = env("MINIO_ROOT_USER")
-  secret    = env("MINIO_ROOT_PASSWORD")
-}
-
-# Alibaba Cloud OSS (S3-compatible endpoint or ECS RAM role via sources = ["aliyun_ecs"])
-secret cn_oss s3 {
-  scope    = "s3://analytics-hz/"
-  region   = "cn-hangzhou"
-  endpoint = "https://s3.oss-cn-hangzhou.aliyuncs.com"
-  key_id   = env("OSS_ACCESS_KEY_ID")
-  secret   = env("OSS_ACCESS_KEY_SECRET")
-}
-
-mount raw directory "s3://company-lake/landing" {
-  auth      = secret.prod_s3
-  read_only = true
-}
+[catalogs.raw]
+type = "directory"
+uri = "s3://company-lake/landing"
+auth = "prod_s3"
 ```
 
-### Google Cloud Storage & Azure Blob Storage
-
-```hcl
-# Google Cloud Storage (gs:// or gcs://)
-secret analytics_gcs gcs {
-  scope           = "gs://analytics-gcs/"
-  credential_path = "./secrets/gcp-service-account.json"
-}
-
-# Azure Blob Storage / ADLS Gen2 (az://, azblob://, abfs://, abfss://)
-secret warehouse_az azure {
-  scope        = "abfss://warehouse@acct.dfs.core.windows.net/"
-  account_name = "acct"
-  sas_token    = env("AZURE_SAS_TOKEN")
-}
-
-mount gcs_raw directory "gs://analytics-gcs/events" {
-  auth      = secret.analytics_gcs
-  read_only = true
-}
-```
-
-### Applying Credentials Dynamically in `pygoose`
-
-Pass a `Goosefile` path to `pygoose.connect(workspace="./Goosefile")` or apply Workspace DSL statements inline on an open session:
-
-```python
-import os
-import pygoose
-
-with pygoose.connect() as db:
-    db.apply_workspace(
-        f"""
-        secret lake_s3 s3 {{
-          scope  = "s3://company-lake/"
-          region = "us-east-1"
-          key_id = "{os.environ['AWS_ACCESS_KEY_ID']}"
-          secret = "{os.environ['AWS_SECRET_ACCESS_KEY']}"
-        }}
-        mount raw directory "s3://company-lake/landing" {{
-          auth      = secret.lake_s3
-          read_only = true
-        }}
-        """
-    )
-    db.sql("SELECT COUNT(*) FROM 's3://company-lake/landing/orders/*.parquet'").show()
-```
-
-When connected to a remote `goose serve` coordinator, per-job workspace overlays accept literal scoped credentials, `auth.passthrough`, and `auth.oidc_sts`, while rejecting host `env(...)`, `file(...)`, and `aws_chain(...)` expressions.
+Load this configuration with `pygoose.connect(workspace="./Goosefile.toml")`. File references are relative to the declaring file.
 
 ## 3. Apache Iceberg: Three Ways to Query and Write
 
@@ -179,24 +107,30 @@ WITH (FORMAT_VERSION = 3);
 
 Mount a storage-backed `iceberg` warehouse or an `iceberg_rest` catalog in your `Goosefile` to query tables by three-part name (`catalog.namespace.table`) and run `VERSION AS OF` time travel:
 
-```hcl
-secret catalog_oauth oauth2 {
-  token_url     = "https://idp.example.com/oauth/token"
-  client_id     = env("ICEBERG_CLIENT_ID")
-  client_secret = file("./secrets/iceberg_client_secret")
-  audience      = "iceberg-prod"
-}
 
-mount rest_lake iceberg_rest "https://catalog.example.com" {
-  warehouse = "prod"
-  auth      = secret.catalog_oauth
-}
+```toml
+[auth.catalog_oauth]
+type = "oauth2"
+token_url = "https://idp.example.com/oauth/token"
+client_id.env = "ICEBERG_CLIENT_ID"
+client_secret.file = "./secrets/iceberg_client_secret"
+audience = "iceberg-prod"
 
-mount storage_lake iceberg "s3://company-lake/warehouse" {
-  auth = secret.prod_s3
-}
+[catalogs.rest_lake]
+type = "iceberg_rest"
+uri = "https://catalog.example.com"
+warehouse = "prod"
+auth = "catalog_oauth"
+read_only = false
 
-use rest_lake.sales
+[catalogs.storage_lake]
+type = "iceberg"
+uri = "s3://company-lake/warehouse"
+auth = "prod_s3"
+read_only = false
+
+[defaults]
+use = "rest_lake.sales"
 ```
 
 ```sql
@@ -224,6 +158,6 @@ SELECT COUNT(*) FROM storage_lake.sales.events;
 ## Working Sets & Table Maintenance
 
 - **Compact Iceberg tables**: Run `OPTIMIZE TABLE './orders_iceberg' (ALL, TARGET_FILE_SIZE_MB 128)` to rewrite small data files, compact manifests, expire old snapshots, and clean up orphan files.
-- **Single-file `.goose` working sets**: Mount or open `.goose` containers (`mount work goose "./working.goose"`) when you want a self-contained local multi-table file with snapshot isolation.
+- **Single-file `.goose` working sets**: Mount or open `.goose` containers (`catalogs.work.uri = "./working.goose"`) when you want a self-contained local multi-table file with snapshot isolation.
 
-See [Open Formats](../reference/formats/open-formats.md), [Workspace DSL (`Goosefile`)](../reference/workspace-dsl.md), [DML, DDL & Maintenance](../reference/sql/dml-and-ddl.md), and [Native `.goose` Format](../reference/formats/goose-format.md) for full syntax specifications.
+See [Open Formats](../reference/formats/open-formats.md), [Goosefile (`Goosefile`)](../reference/workspace-dsl.md), [DML, DDL & Maintenance](../reference/sql/dml-and-ddl.md), and [Native `.goose` Format](../reference/formats/goose-format.md) for full syntax specifications.

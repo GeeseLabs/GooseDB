@@ -12,40 +12,47 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::io;
 use std::io::Write;
-use std::path::Path;
+use std::io::{self};
 use std::path::PathBuf;
 
 use clap::Args;
 use clap::Subcommand;
 use clap::ValueEnum;
-use goose_io::workspace::WorkspacePosture;
-use goose_io::workspace::document::Document;
+use goose_io::workspace::TrustPosture;
+use goose_io::workspace::WorkspaceFormat;
+use goose_io::workspace::{self};
 use serde_json::json;
+
+use crate::error::CliError;
 
 #[derive(Debug, Subcommand)]
 pub enum Tools {
-    /// Validate declarations without opening mounts or resolving credentials
-    Check(Inspect),
-    /// List declared settings, mounts and credential sources
-    Plan(Inspect),
-    /// Format the Goosefile on stdout
-    Fmt {
-        #[arg(default_value = "Goosefile")]
+    /// Create a starter Goosefile without overwriting existing files
+    Init {
+        #[arg(default_value = "Goosefile.toml")]
         file: PathBuf,
-        /// Exit with status 1 if formatting would change the file
-        #[arg(long, conflicts_with = "write")]
-        check: bool,
-        /// Atomically update the target of the file
-        #[arg(long)]
-        write: bool,
     },
+    /// Check declarations without materializing credentials
+    Check(Inspect),
+    /// Print a redacted workspace
+    Plan(Inspect),
+    /// Compare two resolved workspaces
+    Diff {
+        old: PathBuf,
+        new: PathBuf,
+        #[arg(long)]
+        profile: Option<String>,
+    },
+    /// Print the JSON schema
+    Schema,
 }
+
 #[derive(Debug, Args)]
 pub struct Inspect {
-    #[arg(default_value = "Goosefile")]
-    file: PathBuf,
+    file: Option<PathBuf>,
+    #[arg(long)]
+    profile: Option<String>,
     #[arg(long, value_enum, default_value = "trusted")]
     posture: Posture,
     #[arg(long, value_enum, default_value = "text")]
@@ -62,145 +69,69 @@ enum Format {
     Json,
 }
 
-fn rewrite(path: &Path, text: &str) -> io::Result<()> {
-    let target = std::fs::canonicalize(path)?;
-    let mode = std::fs::metadata(&target)?.permissions();
-    let mut tmp =
-        tempfile::NamedTempFile::new_in(target.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
-    tmp.write_all(text.as_bytes())?;
-    tmp.as_file().set_permissions(mode)?;
-    tmp.persist(target)?;
-    Ok(())
-}
-
-/// Prints a diagnostic and returns `status`, or 2 when the diagnostic cannot be written.
-/// A reader that closes the pipe early still observes the validation status.
-fn report(file: &Path, format: Format, message: &str, status: i32) -> i32 {
-    let written = match format {
-        Format::Text => writeln!(io::stderr().lock(), "{}: {message}", file.display()),
-        Format::Json => {
-            let site = message
-                .strip_prefix("Workspace line ")
-                .and_then(|s| s.split_once(": "))
-                .and_then(|(prefix, _)| prefix.split_once(", column "))
-                .and_then(|(l, c)| Some((l.parse::<usize>().ok()?, c.parse::<usize>().ok()?)));
-            writeln!(
-                io::stdout().lock(),
-                "{}",
-                json!({"file":file,"valid":false,"diagnostics":[{"message":message,"line":site.map(|p|p.0),"column":site.map(|p|p.1)}]})
-            )
+fn execute(args: &Tools) -> exn::Result<String, CliError> {
+    match args {
+        Tools::Init { file } => {
+            crate::workspace::init(file)?;
+            Ok(format!("Created {}", file.display()))
         }
-    };
-    match written {
-        Ok(()) => status,
-        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => status,
-        Err(_) => 2,
+        Tools::Schema => serde_json::to_string_pretty(&workspace::json_schema())
+            .map_err(|_| CliError::internal("Cannot render schema").into()),
+        Tools::Diff { old, new, profile } => {
+            let read = |path: &PathBuf| {
+                workspace::load_from_path(path, profile.as_deref(), TrustPosture::TrustedHost)
+                    .map_err(CliError::from_io)
+            };
+            Ok(workspace::diff(&read(old)?.spec, &read(new)?.spec).to_string())
+        }
+        Tools::Plan(opts) | Tools::Check(opts) => {
+            let path = match &opts.file {
+                Some(p) => p.clone(),
+                None => workspace::discover_in_dir(".")
+                    .map_err(CliError::from_io)?
+                    .ok_or_else(|| CliError::invalid_arg("No Goosefile found"))?,
+            };
+            let posture = match opts.posture {
+                Posture::Trusted => TrustPosture::TrustedHost,
+                Posture::Remote => TrustPosture::RemoteUntrusted,
+            };
+            let loaded = workspace::load_from_path(&path, opts.profile.as_deref(), posture)
+                .map_err(CliError::from_io)?;
+            if matches!(args, Tools::Check(_)) {
+                return Ok(match opts.format {
+                    Format::Text => format!("{}: OK", path.display()),
+                    Format::Json => json!({"file":path,"valid":true,"diagnostics":[]}).to_string(),
+                });
+            }
+            let format = match opts.format {
+                Format::Json => WorkspaceFormat::Json,
+                Format::Text => WorkspaceFormat::Toml,
+            };
+            workspace::to_string(&loaded.spec.redacted(), format).map_err(CliError::from_io)
+        }
     }
 }
 
 pub fn run(args: &Tools) -> i32 {
-    let (file, posture, format) = match args {
-        Tools::Plan(opts) | Tools::Check(opts) => (&opts.file, opts.posture, opts.format),
-        Tools::Fmt { file, .. } => (file, Posture::Trusted, Format::Text),
-    };
-    let posture = match posture {
-        Posture::Trusted => WorkspacePosture::TrustedHost,
-        Posture::Remote => WorkspacePosture::RemoteUntrusted,
-    };
-    let input = match crate::workspace::read_local_script(file) {
-        Ok(input) => input,
-        Err(err) => return report(file, format, &err.message, 2),
-    };
-    let inspection = match Document::inspect(&input, posture) {
-        Ok(doc) => doc,
-        Err(e) => return report(file, format, &e.message, 1),
-    };
-    let output = match args {
-        Tools::Fmt { check: true, .. } => return i32::from(input != inspection.formatted),
-        Tools::Fmt { write: true, .. } => {
-            if input != inspection.formatted
-                && let Err(err) = rewrite(file, &inspection.formatted)
-            {
-                eprintln!("{}: {err}", file.display());
-                return 2;
-            }
-            return 0;
-        }
-        Tools::Fmt { .. } => inspection.formatted,
-        Tools::Check(_) => match format {
-            Format::Text => format!("{}: OK\n", file.display()),
-            Format::Json => format!("{}\n", json!({"file":file,"valid":true,"diagnostics":[]})),
-        },
-        Tools::Plan(_) => match format {
-            Format::Json => format!("{}\n", json!(inspection.plan)),
-            Format::Text => plan_text(&inspection.plan),
-        },
-    };
-    match io::stdout().lock().write_all(output.as_bytes()) {
-        Ok(()) => 0,
-        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => 0,
+    let (output, status) = match execute(args) {
+        Ok(text) => (text, 0),
         Err(e) => {
-            eprintln!("{e}");
-            2
+            if let Tools::Check(opts) | Tools::Plan(opts) = args
+                && matches!(opts.format, Format::Json)
+            {
+                (
+                    json!({"file":opts.file,"valid":false,"diagnostics":[{"message":e.message}]})
+                        .to_string(),
+                    1,
+                )
+            } else {
+                let _ = writeln!(io::stderr().lock(), "{}", e.message);
+                return 1;
+            }
         }
+    };
+    match writeln!(io::stdout().lock(), "{}", output.trim_end()) {
+        Err(e) if e.kind() != io::ErrorKind::BrokenPipe => 2,
+        _ => status,
     }
-}
-
-fn plan_text(plan: &goose_io::workspace::document::Plan) -> String {
-    use std::fmt::Write as _;
-    let mut text = String::new();
-    writeln!(
-        text,
-        "Default database: {}",
-        plan.database.as_deref().unwrap_or("(session default)")
-    )
-    .unwrap();
-    for (key, value) in &plan.settings {
-        writeln!(text, "set {key} = {value}").unwrap();
-    }
-    for mount in &plan.mounts {
-        writeln!(
-            text,
-            "mount {}  {}  {}  auth={}",
-            mount.name, mount.kind, mount.uri, mount.auth
-        )
-        .unwrap();
-        writeln!(
-            text,
-            "  tables: {}",
-            mount
-                .tables
-                .as_ref()
-                .map_or_else(|| "runtime discovery".into(), |names| names.join(", "))
-        )
-        .unwrap();
-        if !mount.deferred_fields.is_empty() {
-            writeln!(
-                text,
-                "  runtime determined: {}",
-                mount.deferred_fields.join(", ")
-            )
-            .unwrap();
-        }
-    }
-    for secret in &plan.secrets {
-        writeln!(
-            text,
-            "secret {}  {}  scope={}  sources={}",
-            secret.name,
-            secret.kind,
-            secret.scope.as_deref().unwrap_or("(unscoped)"),
-            secret.sources.join(" -> ")
-        )
-        .unwrap();
-        if !secret.deferred_fields.is_empty() {
-            writeln!(
-                text,
-                "  runtime determined: {}",
-                secret.deferred_fields.join(", ")
-            )
-            .unwrap();
-        }
-    }
-    text
 }

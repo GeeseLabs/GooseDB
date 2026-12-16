@@ -18,7 +18,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `EXPLAIN FORMAT JSON` returns the logical and physical plans in one document. `EXPLAIN ANALYZE FORMAT JSON` reports execution metrics for each observed operator.
 
-- Goosefile v2 workspaces support external tables and read-only views in embedded sessions and HTTP jobs. Nested views share the statement timestamp, and notebook jobs record the underlying source versions.
+- Goosefile workspaces support external tables and read-only views in embedded sessions and HTTP jobs. Nested views share the statement timestamp, and notebook jobs record the underlying source versions.
 - Directory overwrites and purges protect hidden files and independently named tables. All `COPY` modes reject writes inside Hive partitions and Iceberg tables.
 - Sample imports check existing Iceberg metadata and local `.goose` write access before publishing the first table.
 
@@ -63,7 +63,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### CLI, Profiling, Security & Web Console
 
-- **CLI & agent-native job loop**: Added layered TOML config (`goose config show`, `--connection`), offline `Goosefile` tooling (`goose workspace check/plan/fmt`, `goose sql --init-workspace`), detached job workflows (`goose sql --detach --format json`, `goose job list/status/wait/preview/result/cancel`, `goose sql --input ALIAS=JOB_ID`), unified `bsize` byte-size parsing, live stderr scan progress and CPU utilization history, and unified local/remote REPL prompts.
+- **CLI & agent-native job loop**: Added layered TOML config (`goose config show`, `--connection`), offline `Goosefile` tooling (`goose workspace init/check/plan/diff/schema`), detached job workflows (`goose sql --detach --format json`, `goose job list/status/wait/preview/result/cancel`, `goose sql --input ALIAS=JOB_ID`), unified `bsize` byte-size parsing, live stderr scan progress and CPU utilization history, and unified local/remote REPL prompts.
 - **Profiling**: Added `goose profile` local capture and `goose sql --profile --export FILE` self-contained offline HTML/SVG timelines (with `--no-sql` redaction), unified `EXPLAIN ANALYZE` operator trees, and distributed critical-path / driver-spread / stage-wait analysis.
 - **Security & auth**: Isolated worker RPC auth via `--cluster-token-file` (supporting multi-key rotation and `POST /api/v1/cluster/reload` / `SIGHUP`), added static/SHA-256 `[[auth.tokens]]`, `HS256` JWT, `RS256`/`ES256` OIDC + JWKS, per-mount `allow_roles`/`write_roles` and `TableAuthorizer`, JWT delegation to Iceberg REST / scoped S3 role sessions, `PrincipalQuota` enforcement (`429`), and `ETag`/`If-Match` concurrency control for notebooks.
 - **Web Console & Deploy**: Streamlined the embedded air-gapped Web Console with a `401` unlock modal, CSV/JSONL export, and live job cancellation; hardened `deploy/compose.yaml` (loopback `127.0.0.1:8080` default, private cluster token tmpfs, unprivileged scratch) and Kubernetes worker readiness waits.

@@ -111,7 +111,7 @@ test("tracks top-down DAG, blocks forward refs, and cascades stale state", () =>
 test("serializes and parses .goose.sql losslessly without runtime metadata diff noise", () => {
   const original = {
     title: "Daily Anomaly Analysis",
-    workspace: 'mount demo sample "tpch" { sf = 0.01 }\nset max_cell_input_rows = 2000000',
+    workspace: '[catalogs.demo]\ntype = "sample"\ndataset = "tpch"\nsf = 0.01',
     cells: [
       { id: "t:cell-0", kind: "sql", name: "daily_orders", sql: "SELECT o_orderdate, COUNT(*) AS cnt FROM demo.tpch.orders GROUP BY 1" },
       { id: "t:cell-1", kind: "sql", name: "anomalies", sql: "SELECT * FROM daily_orders WHERE cnt > 5" },

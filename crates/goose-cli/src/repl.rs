@@ -878,10 +878,7 @@ mod tests {
 
     #[test]
     fn piped_declarations_and_sql_on_one_line_run_separately() {
-        let input = "use sample.tpch; SELECT 1; SELECT 2;\n\
-                     set timezone = 'UTC'; mount m directory \"/x\" {\n\
-                     read_only = true\n\
-                     }; SELECT 3\n";
+        let input = "use sample.tpch; SELECT 1; SELECT 2;\nset timezone = 'UTC'; SELECT 3\n";
         let mut seen = Vec::new();
         run(
             input.as_bytes(),
@@ -899,18 +896,18 @@ mod tests {
                 "use sample.tpch;",
                 "SELECT 1",
                 "SELECT 2",
-                "set timezone = 'UTC'; mount m directory \"/x\" {\nread_only = true\n};",
+                "set timezone = 'UTC';",
                 "SELECT 3",
             ]
         );
         assert!(helper::is_complete("use db; SELECT 1;"));
         assert!(!helper::is_complete("use db; SELECT 1"));
-        assert!(!helper::is_complete("use db; mount m directory \"/x\" {"));
+        assert!(!helper::is_complete("use db; set timezone='UTC"));
         assert!(helper::is_complete("set a = \"x;y\""));
         assert_eq!(helper::declaration_prefix("use db; SELECT ';'", false), 7);
         assert_eq!(
             helper::declaration_prefix("set a = \"x;y\"; use b;", false),
-            21
+            14
         );
     }
 
@@ -960,12 +957,8 @@ mod tests {
                 && display.contains(".echo")
                 && session.contains(".quit")
         );
-        let dsl = r#"# initial settings
-secret demo bearer {
-  // a closing } in a comment
-  token = "a\"b};"
-}"#;
-        assert!(!helper::is_complete(dsl.trim_end_matches('}')));
+        let dsl = r#"set timezone = "UTC""#;
+        assert!(!helper::is_complete(dsl.trim_end_matches('"')));
         assert!(helper::is_complete(dsl));
         let mut received = Vec::new();
         run(

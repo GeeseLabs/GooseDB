@@ -114,9 +114,7 @@ impl Route {
             }
         };
         let limits = match &workspace {
-            Some(crate::jobs::RemoteWorkspace::V2(spec)) => {
-                goose_dataframe::context::workspace_limits(spec)
-            }
+            Some(spec) => goose_dataframe::context::workspace_limits(spec),
             _ => Default::default(),
         };
         let timeout = request_timeout_ms(req, None)
@@ -152,8 +150,8 @@ impl Route {
                 .map_err(ControlError::from_io)?;
             let _scan = budget.enter();
             if let Some(spec) = workspace {
-                spec.authorize(&ctrl)?;
-                spec.apply(&ctrl)?;
+                ctrl.authorize_workspace(&spec)?;
+                ctrl.apply_remote_workspace(&spec)?;
             }
             let response = match self {
                 Self::Tables => tables(&ctrl),

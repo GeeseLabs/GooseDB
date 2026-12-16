@@ -13,7 +13,7 @@ The single `goose` binary runs interactive and batch SQL, coordinates distribute
 | `goose config` | Displays effective client settings and their configuration sources (`goose config show`). |
 | `goose job` | Lists, inspects, waits on, previews, cancels, or downloads results for remote coordinator jobs. |
 | `goose flock` | Manages shared local Flocks (`up`, `ls`, `status`, `down`) that clients join via `--flock <NAME>`. |
-| `goose workspace` | Validates (`check`), summarizes (`plan`), or formats (`fmt`) a declarative `Goosefile`. |
+| `goose workspace` | Validates (`check`), summarizes (`plan`), or compares (`diff`) a declarative `Goosefile`. |
 
 ## Global Flags
 
@@ -40,9 +40,8 @@ goose sql [WAREHOUSE] [SQL] [OPTIONS]
 | Flag | Short / Alias | Env Var | Default | Description |
 | --- | --- | --- | --- | --- |
 | `--warehouse <DIR_OR_URI>` | `--database`, `<WAREHOUSE>` | `GOOSE_WAREHOUSE` | `:memory:` | `.goose` file, local directory, object-store URI, or `sample://...` URI. |
-| `--workspace <FILE>` | `-w` | `GOOSE_WORKSPACE` | Auto-discovered locally | `Goosefile` path or URI (`./Goosefile` then `~/.config/goose/workspace.goose` locally; never auto-discovered with `--endpoint`). |
+| `--workspace <FILE>` | `-w` | `GOOSE_WORKSPACE` | Auto-discovered locally | `Goosefile` path or URI (`./Goosefile` or a single TOML, YAML or JSON variant locally; never auto-discovered with `--endpoint`). |
 | `--no-workspace` | — | — | `false` | Disable automatic local `Goosefile` discovery. |
-| `--init-workspace [PATH]` | — | — | `Goosefile` | Write a starter `Goosefile` without overwriting existing files and exit. |
 | `--command <SQL>` | `-c`, `<SQL>` | — | Interactive REPL | Execute SQL string and exit. |
 | `--file <FILE>` | `-f` | — | none | Execute SQL statements from `FILE` (`-f -` reads `stdin`). |
 | `--detach` | — | — | `false` | Submit a remote job and print its job ID (or `{job_id, coordinator_id}` with `--format json`) without waiting. |
@@ -155,9 +154,11 @@ goose profile export ./capture-dir --out report.html [--no-sql]
 | `goose flock ls` | `--json`/`--format json` | Lists running shared local Flocks. |
 | `goose flock status <NAME>` | `--json`/`--format json` | Queries live coordinator and healthy worker counts for a local Flock. |
 | `goose flock down <NAME>` | `--json`/`--format json` | Drains and stops a running local Flock and cleans up its state directory. |
-| `goose workspace check [FILE]` | `--posture trusted\|remote`, `--format text\|json` | Validates syntax, secret references, scopes, and endpoint posture offline (`FILE` defaults to `Goosefile`). |
-| `goose workspace plan [FILE]` | `--posture trusted\|remote`, `--format text\|json` | Lists declared mounts, static sample tables, and redacted credential sources. |
-| `goose workspace fmt [FILE]` | `--check` or `--write` | Prints canonical formatting to `stdout`, verifies formatting (`--check`), or rewrites `FILE` atomically (`--write`). |
+| `goose workspace check [FILE]` | `--profile NAME`, `--posture trusted\|remote`, `--format text\|json` | Validates syntax, secret references, scopes, and endpoint posture offline (auto-discovered by default). |
+| `goose workspace plan [FILE]` | `--profile NAME`, `--posture trusted\|remote`, `--format text\|json` | Lists declared mounts, tables and views, and redacted credential sources. |
+| `goose workspace init [FILE]` | Default `Goosefile.toml` | Creates a starter without overwriting existing files. |
+| `goose workspace diff OLD NEW` | `--profile NAME` | Lists changed resources. |
+| `goose workspace schema` | — | Prints JSON Schema. |
 
 ## `goose.toml` Configuration & Precedence
 
@@ -199,13 +200,13 @@ Unknown TOML keys fail validation immediately. Byte-size strings accept integer 
 | Exit Code | Meaning |
 | --- | --- |
 | `0` | Command succeeded, `--help`/`--version` printed, or downstream pipe closed cleanly (for example `head`). |
-| `1` | SQL execution, authentication, configuration, transport, or `goose workspace check` / `fmt --check` validation failure. |
+| `1` | SQL execution, authentication, configuration, transport, or `goose workspace check` validation failure. |
 | `2` | CLI argument parse error or unreadable workspace input file. |
 | `130` | Interrupted by `SIGINT` (`Ctrl-C`) during non-interactive execution. |
 
 ## Interactive REPL Dot-Commands
 
-Start the REPL by running `goose` or `goose sql` without `-c`, `-f`, or positional SQL. Enter [Workspace DSL](./workspace-dsl.md) statements (`mount`, `unmount`, `secret`, `use`, `set`, `unset`) inline at the prompt.
+Start the REPL by running `goose` or `goose sql` without `-c`, `-f`, or positional SQL. Enter `USE`, `SET` or `UNSET` at the prompt. Load catalogs and credentials from a [Goosefile](./workspace-dsl.md) with `.workspace load FILE`.
 
 | Group | Command | Aliases | Behavior |
 | --- | --- | --- | --- |

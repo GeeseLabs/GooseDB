@@ -82,11 +82,15 @@ pub(super) fn resolve(
     sql: &str,
 ) -> exn::Result<Option<RemoteRoute>, DataFrameError> {
     let spec = ctx.workspace();
-    if !spec.mounts.values().any(|m| m.compute().is_some()) || explain_target(sql).is_some() {
+    if !spec.catalogs.values().any(|m| m.compute().is_some()) || explain_target(sql).is_some() {
         return Ok(None);
     }
     let sources = goose_sql::statement_sources(sql).map_err(DataFrameError::from_sql)?;
-    let default = spec.database.as_deref().and_then(|n| n.split('.').next());
+    let default = spec
+        .defaults
+        .database
+        .as_deref()
+        .and_then(|n| n.split('.').next());
     let mut local = false;
     let mut compute = None;
     for source in &sources.sources {
@@ -101,14 +105,14 @@ pub(super) fn resolve(
                 }
                 [_] => default,
                 [name, _] if name == "information_schema" || name == "sample" => None,
-                [name, _] if !spec.mounts.contains_key(name) => default,
+                [name, _] if !spec.catalogs.contains_key(name) => default,
                 [name, _] | [name, _, _] => Some(name.as_str()),
                 _ => None,
             },
         };
         let Some(target) = catalog
-            .and_then(|c| spec.mounts.get(c))
-            .and_then(WorkspaceMount::compute)
+            .and_then(|c| spec.catalogs.get(c))
+            .and_then(CatalogSpec::compute)
         else {
             local = true;
             continue;

@@ -74,10 +74,10 @@ export const TAB_CELLS_KEY = "goose_console_tab_cells";
 export const TAB_NOTEBOOK_META_KEY = "goose_console_tab_notebook_meta";
 
 export const WORKSPACE_TEMPLATES: { label: string; dsl: string }[] = [
-  { label: "+ Iceberg", dsl: 'mount lake iceberg "s3://bucket/warehouse"' },
-  { label: "+ Directory", dsl: 'mount events directory "s3://bucket/events"' },
-  { label: "+ Sample", dsl: 'mount tpch sample "tpch"' },
-  { label: "+ S3 Secret", dsl: 'secret cred s3 { region = "us-east-1" }' },
+  { label: "+ Iceberg", dsl: '[catalogs.lake]\ntype = "iceberg"\nuri = "s3://bucket/warehouse"' },
+  { label: "+ Directory", dsl: '[catalogs.events]\ntype = "directory"\nuri = "s3://bucket/events"' },
+  { label: "+ Sample", dsl: '[catalogs.tpch]\ntype = "sample"\ndataset = "tpch"' },
+  { label: "+ View", dsl: '[views.example]\nsql = "SELECT 1 AS id"' },
 ];
 
 export function defaultTabState(): TabExecutionState {

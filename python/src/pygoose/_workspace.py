@@ -12,38 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Read workspace DSL and preserve Goosefile-relative local paths for the embedded ABI."""
+"""Read workspace text and preserve Goosefile-relative local paths for the embedded ABI."""
 import json
 import os
-import re
 from pathlib import Path
 
-_TOKEN = re.compile(r'\s+|\#[^\n]*|//[^\n]*|"(?:\\.|[^"\\])*"|[{}=();,\[\]]|[A-Za-z0-9_.+\-]+')
-_DECLARATIONS = {"use", "set", "mount", "unmount", "unset", "secret"}
-
-
-def workspace_tokens(text):
-    pos = 0
-    while pos < len(text):
-        match = _TOKEN.match(text, pos)
-        if match is None:
-            raise ValueError(f"Invalid workspace token at offset {pos}")
-        pos = match.end()
-        token = match.group()
-        if not token.isspace() and not token.startswith(("#", "//")):
-            yield match
-
-
 def workspace_source(value):
-    """Return the unchanged DSL and, for files, its parent directory."""
+    """Return the unchanged text and, for files, its parent directory."""
     if isinstance(value, str):
         if not value.strip() or "\n" in value or "\x00" in value:
             return value, None
         first = value.lstrip().split(maxsplit=1)[0].lower()
-        if first in _DECLARATIONS or first.startswith(("#", "//")):
+        if first.startswith(("#", "[", "{", "---", "version", "defaults:", "catalogs:")):
             return value, None
     elif not isinstance(value, os.PathLike):
-        raise TypeError("workspace must be a path or DSL text")
+        raise TypeError("workspace must be a path or Goosefile text")
     path = Path(value)
     return path.read_text(encoding="utf-8"), path.parent
 

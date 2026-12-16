@@ -31,7 +31,12 @@ use serde_json::json;
 use crate::common::start_local_worker;
 use crate::common::test_dir::TestDir;
 
-const MOUNT_TPCH: &str = r#"mount tpch sample "sample://tpch?sf=0.01"; use tpch"#;
+const MOUNT_TPCH: &str = r#"[defaults]
+use="tpch"
+[catalogs.tpch]
+type="sample"
+dataset="tpch"
+sf=0.01"#;
 const LOAD_TPCH: &str = "CALL dbgen(sf = 0.01)";
 
 type QuerySignature = (Vec<FieldDto>, Vec<String>);
@@ -39,7 +44,7 @@ type QuerySignature = (Vec<FieldDto>, Vec<String>);
 fn attach_warehouse(path: &Path) -> String {
     let kind = if path.is_dir() { "directory" } else { "goose" };
     format!(
-        "mount warehouse {kind} {}; use warehouse",
+        "[defaults]\nuse='warehouse'\n[catalogs.warehouse]\ntype='{kind}'\nuri={}\nread_only=false",
         serde_json::to_string(path).unwrap()
     )
 }
@@ -139,7 +144,7 @@ fn sample_tpch_queries_match_virtual_and_imported_data_in_all_execution_modes() 
     local
         .apply_workspace(
             &crate::common::workspace(&attach_directory),
-            goose_io::workspace::WorkspacePosture::TrustedHost,
+            goose_io::workspace::TrustPosture::TrustedHost,
         )
         .unwrap();
     assert_load_output(local.execute_etl_sql(LOAD_TPCH).unwrap());
@@ -173,7 +178,7 @@ fn sample_tpch_queries_match_virtual_and_imported_data_in_all_execution_modes() 
             } else if !setup.is_empty() {
                 ctx.apply_workspace(
                     &crate::common::workspace(setup),
-                    goose_io::workspace::WorkspacePosture::TrustedHost,
+                    goose_io::workspace::TrustPosture::TrustedHost,
                 )
                 .unwrap();
             }
@@ -257,7 +262,11 @@ fn sample_coordinator_commits_durable_and_temp_sinks_and_reports_catalog_kind() 
 
     crate::common::edit_workspace(
         &control,
-        r#"mount demo_market sample "sample://market?sf=0.01""#,
+        r#"[catalogs.demo_market]
+type="sample"
+dataset="market"
+seed=42
+sf=0.01"#,
     );
     for name in [
         "demo_market.instruments",
@@ -266,7 +275,7 @@ fn sample_coordinator_commits_durable_and_temp_sinks_and_reports_catalog_kind() 
     ] {
         let (record, _) = control.describe_catalog_table(name).unwrap();
         assert_eq!(record.kind, TableKind::Sample);
-        assert_eq!(record.location, "sample://market?sf=0.01");
+        assert_eq!(record.location, "sample://market?sf=0.01&seed=42");
         assert!(record.paths.is_empty());
     }
     assert!(
@@ -299,7 +308,7 @@ fn sample_coordinator_load_after_detaching_virtual_warehouse_uses_temp() {
     });
     control.reload_workspace(Some(warehouse), None).unwrap();
     let session = control.session_overlay();
-    crate::common::edit_workspace(&session, "unmount main");
+    crate::common::edit_workspace(&session, "{}");
     let import = session
         .execute_sql("CALL dbgen(sf = 0.01, table = 'region')", Some(10))
         .unwrap();
@@ -379,7 +388,7 @@ fn original_tpch_queries_match_independent_answers() {
     let mut ctx = SessionContext::new();
     ctx.apply_workspace(
         &crate::common::workspace(MOUNT_TPCH),
-        goose_io::workspace::WorkspacePosture::TrustedHost,
+        goose_io::workspace::TrustPosture::TrustedHost,
     )
     .unwrap();
     for number in 1..=22 {

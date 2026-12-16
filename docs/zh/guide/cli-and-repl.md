@@ -19,7 +19,7 @@ description: goose 命令行工具的 7 个子命令概览、管道与输出模�
 | `goose profile` | 在独立子进程中采样单条查询的线程时间线与 CPU 栈，或将已有采样导出为 HTML/SVG |
 | `goose config` | `goose config show` 展示当前生效的客户端配置及其来源层级（自动隐藏令牌明文） |
 | `goose job` | 管理远程后台作业（`ls`、`show`、`wait`、`cancel`、`result`） |
-| `goose workspace` | 离线校验、预览挂载计划或格式化 `Goosefile`（`check`、`plan`、`fmt`） |
+| `goose workspace` | 离线校验、预览挂载计划或比较 `Goosefile`（`check`、`plan`、`diff`） |
 
 当第一个参数不是子命令时，`goose` 会自动补入 `sql` 子命令并识别本地 `.goose` 数据库、文件目录、`sample://` 或远端对象存储 URI 简写：
 
@@ -27,7 +27,7 @@ description: goose 命令行工具的 7 个子命令概览、管道与输出模�
 goose "CALL tpch(6)"                                                  # 进程内执行单条 SQL
 goose app.goose "SELECT COUNT(*) FROM daily_events"                   # 打开或创建 .goose 数据库后执行
 goose --endpoint http://127.0.0.1:8080 --token "$TOKEN" "CALL tpch(6)" # 提交至远程 Coordinator
-goose workspace check && goose workspace fmt --check                  # CI 离线校验 Goosefile
+goose workspace check                  # CI 离线校验 Goosefile
 ```
 
 ### 远程后台作业（`--detach` 与 `goose job`）
@@ -60,7 +60,7 @@ goose sql -f - --format csv < report.sql > report.csv
 
 ## 配置优先级与 `--cache-dir` 默认 `sql` 作用域
 
-本地 `goose sql` 默认按顺序自动发现当前文件目录下的 `./Goosefile` 或用户级 `~/.config/goose/workspace.goose`（`--no-workspace` 可禁用自动发现；远程 SQL 与 `goose serve` 绝不隐式加载 `./Goosefile`，须显式传入 `-w Goosefile`）。
+本地 `goose sql` 默认按顺序自动发现当前文件目录下的 `./Goosefile`  或其 TOML、YAML、JSON 变体（`--no-workspace` 可禁用自动发现；远程 SQL 与 `goose serve` 绝不隐式加载 `./Goosefile`，须显式传入 `-w Goosefile`）。
 
 客户端配置按以下顺序叠加（后者覆盖前者）：内置默认值 → `/etc/goose/config.toml` → `~/.config/goose/config.toml` → `./goose.toml` → `--config FILE` → `GOOSE_*` 环境变量 → 命令行参数。你可在用户配置文件中声明命名连接并通过 `goose sql --connection prod` 切换，并用 `goose config show` 核对实际生效值：
 

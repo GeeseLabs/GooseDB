@@ -28,8 +28,7 @@ use goose_io::iceberg::manifest::write_manifest_file_to_bytes;
 use goose_io::iceberg::manifest::write_manifest_list_to_bytes;
 use goose_io::iceberg::metadata::find_latest_metadata_location_in_store;
 use goose_io::iceberg::metadata::resolve_iceberg_location;
-use goose_io::workspace::WorkspaceParseMode;
-use goose_io::workspace::WorkspacePosture;
+use goose_io::workspace::TrustPosture;
 use goose_ir::ScalarValue;
 use goose_ir::ScalarValue::*;
 use goose_ir::col;
@@ -446,13 +445,12 @@ fn schema_only_create_keeps_not_null_from_either_declaration() {
 fn inferred_ctas_enforces_not_null_partition_before_publishing() {
     let root = tempfile::tempdir().unwrap();
     let mut ctx = SessionContext::new();
-    ctx.apply_workspace_dsl(
+    ctx.apply_workspace_text(
         &format!(
-            "mount lake directory {}; use lake",
+            "[defaults]\nuse='lake'\n[catalogs.lake]\ntype='directory'\nuri={}\nread_only=false",
             serde_json::to_string(root.path()).unwrap()
         ),
-        WorkspaceParseMode::Interactive,
-        WorkspacePosture::TrustedHost,
+        TrustPosture::TrustedHost,
     )
     .unwrap();
     let error = ctx

@@ -30,7 +30,7 @@ Local and distributed execution share the SQL front end, cost-based optimizer an
 ## Documentation Map
 
 - **[Guide](./quickstart.md)** — Task-oriented walkthroughs for [installation](./installation.md), [Parquet, Iceberg & cloud storage](./data-sources.md), [CLI & REPL](./cli-and-repl.md), [memory, cache & spill](./caching-and-spill.md), [profiling](./profiling.md), embedding, and cluster operations.
-- **[Reference](../reference/index.md)** — Complete specifications for SQL syntax, data types, functions, `goose` CLI flags and TOML config, Workspace DSL (`Goosefile`), client APIs, HTTP endpoints, and file formats.
+- **[Reference](../reference/index.md)** — Complete specifications for SQL syntax, data types, functions, `goose` CLI flags and TOML config, Goosefile (`Goosefile`), client APIs, HTTP endpoints, and file formats.
 - **[Architecture](../architecture/index.md)** — Crate boundaries, query lifecycle, cost-based optimizer, morsel-driven execution, memory governance, distributed shuffle, and security internals.
 - **[Benchmarks](../benchmarks/index.md)** — SF100 analytical benchmark results, live execution dataflow traces, and reproducible harness instructions.
 - **[Blog](../blog/index.md)** — Engineering deep dives and release write-ups.

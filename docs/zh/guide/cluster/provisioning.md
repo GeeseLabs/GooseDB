@@ -66,7 +66,7 @@ print(pool.describe().state)  # Closed
 
 ## 按需获取 Coordinator
 
-在 Python 中，把提供方绑定到客户端 Goosefile 中的连接名。下面的例子在首次远端查询时连接已有服务。把服务的 HTTPS 地址放在 `GOOSE_ENDPOINT`，只读令牌文件的路径放在 `GOOSE_TOKEN_FILE`。服务端需提供含有 `region` 表的 `prod` 目录，可用 `mount prod sample "tpch"` 试跑。
+在 Python 中，把提供方绑定到客户端 Goosefile 中的连接名。下面的例子在首次远端查询时连接已有服务。把服务的 HTTPS 地址放在 `GOOSE_ENDPOINT`，只读令牌文件的路径放在 `GOOSE_TOKEN_FILE`。服务端需提供含有 `region` 表的 `prod` 目录，可用 `[catalogs.prod]\ntype="sample"\ndataset="tpch"` 试跑。
 
 ```python
 import os
@@ -79,7 +79,7 @@ def open_reader():
     return pygoose.connect(os.environ["GOOSE_ENDPOINT"], token=lambda: path.read_text().strip())
 
 with OnDemandCompute(open_reader) as pool:
-    options = dict(workspace='mount prod remote "lake"', compute={"lake": pool})
+    options = dict(workspace='[catalogs.prod]\ntype="remote"\ncompute="lake"', compute={"lake": pool})
     with pygoose.connect(**options) as db:
         print(db.sql("SELECT 1").fetchone())  # 本地执行，不读取凭据
         ref = db.submit("SELECT count(*) FROM prod.region").reference

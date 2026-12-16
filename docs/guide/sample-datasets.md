@@ -30,7 +30,7 @@ GooseDB includes three stateless O(1)-seek sample datasets (`tpch`, `telemetry`,
 
 ## Querying Sample Datasets
 
-Every session includes a read-only `sample` catalog (`sf = 0.01`; `mount sample ...` shadows it and `unmount sample` restores it). You can also mount a custom `sf` or `seed` (always `read_only = true`; rejects `auth`, `endpoint`, `prefix`, and `warehouse`):
+Every session includes a read-only `sample` catalog (`sf = 0.01`; a `[catalogs.sample]` declaration shadows it). You can also mount a custom `sf` or `seed` (always `read_only = true`; rejects `auth`, `endpoint`, `prefix`, and `warehouse`):
 
 ```sh
 goose "CALL tpch(6)"
@@ -40,9 +40,15 @@ goose "sample://tpch?sf=0.1" "CALL tpch(6)"
 goose serve "sample://tpch?sf=1"
 ```
 
-```hcl
-mount tpch sample "tpch" { sf = 0.1, seed = 42 }
-use tpch
+```toml
+[catalogs.tpch]
+type = "sample"
+dataset = "tpch"
+sf = 0.1
+seed = 42
+
+[defaults]
+use = "tpch"
 ```
 
 ```sql
@@ -81,7 +87,7 @@ Both `key = value` and `key => value` accept 12 canonical options (16 keys with 
 | `catalog` | `database` | active database | Target mounted catalog alias |
 | `schema` | — | active namespace | Target schema |
 
-GooseDB validates permissions, paths, and conflicts before writing (`goose serve` rejects `temp = true` and `format = 'temp'` / `'memory'`), returning `(table_name UTF8, rows INT64, format UTF8, bytes INT64, status UTF8)`. See [Workspace DSL](../reference/workspace-dsl.md).
+GooseDB validates permissions, paths, and conflicts before writing (`goose serve` rejects `temp = true` and `format = 'temp'` / `'memory'`), returning `(table_name UTF8, rows INT64, format UTF8, bytes INT64, status UTF8)`. See [Goosefile](../reference/workspace-dsl.md).
 
 With `if_not_exists = true`, existing relations are skipped even when they have no writable destination. The summary reports the existing storage format for rediscovered tables. Before writing the first table, GooseDB checks each overwrite destination for unrelated files and verifies the current Iceberg schema and next sequence number. For Iceberg v3, it checks that the row IDs can accommodate every generated row. GooseDB checks write access to each existing local `.goose` file it will modify, including files that will receive a new table. Each table commits separately.
 

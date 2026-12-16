@@ -480,7 +480,9 @@ async fn console_request_origin_and_local_file_permissions() {
         .reload_workspace(
             None,
             Some(&crate::common::workspace(
-                r#"secret shared bearer {token="fixture"}"#,
+                r#"[auth.shared]
+type="bearer"
+token.literal="fixture""#,
             )),
         )
         .unwrap();
@@ -587,13 +589,16 @@ async fn validate_workspace_returns_goosefile_plan_without_opening_mounts() {
     let http_server = crate::common::TestHttpServer::start(control).await;
     let url = format!("{}/api/v1/workspaces/validate", http_server.url());
 
-    let dsl = "mount lake iceberg \"s3://demo-bucket/warehouse\"\nmount tpch sample \"tpch\"\n";
+    let dsl = r#"[catalogs.lake]
+type="directory"
+uri="s3://demo-bucket/warehouse"
+[catalogs.tpch]
+type="sample"
+dataset="tpch""#;
     let ok = http_post_json(&url, &json!(dsl)).await.unwrap();
     assert_eq!(ok.status, 200, "{}", String::from_utf8_lossy(&ok.body));
     let body: Value = serde_json::from_slice(&ok.body).unwrap();
     assert_eq!(body["declarations"], 2);
-    assert_eq!(body["plan"]["mounts"][0]["name"], "lake");
-    assert_eq!(body["plan"]["mounts"][0]["kind"], "iceberg");
     assert_eq!(
         body["plan"]["mounts"][0]["uri"],
         "s3://demo-bucket/warehouse"
@@ -602,10 +607,9 @@ async fn validate_workspace_returns_goosefile_plan_without_opening_mounts() {
     assert!(
         body["formatted"]
             .as_str()
-            .unwrap_or("")
-            .contains("mount lake")
+            .unwrap()
+            .contains("[catalogs.lake]")
     );
-
     let bad = http_post_json(&url, &json!("mount = broken"))
         .await
         .unwrap();

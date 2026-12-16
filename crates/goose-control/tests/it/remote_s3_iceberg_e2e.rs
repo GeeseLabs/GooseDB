@@ -353,11 +353,30 @@ async fn check_isolated_remote_cache() {
     // A confined server can read the operator's object warehouse and a non-vending catalog.
     let confined = ControlPlane::new(ControlPlaneConfig::default());
     let non_vending = format!(
-        r#"secret host_storage s3 {{ access_key_id="{EXPECTED_ACCESS_KEY}" secret_access_key="{EXPECTED_SECRET_KEY}" session_token="{EXPECTED_SESSION_TOKEN}" endpoint="{s3_endpoint}" region="us-east-1" url_style="path" }};
-         mount delegated iceberg_rest "{rest_url}/operator" {{warehouse="archive lake"}}"#
+        r#"[auth.host_storage]
+type="s3"
+access_key_id.literal="{EXPECTED_ACCESS_KEY}"
+secret_access_key.literal="{EXPECTED_SECRET_KEY}"
+session_token.literal="{EXPECTED_SESSION_TOKEN}"
+endpoint="{s3_endpoint}"
+region="us-east-1"
+url_style="path"
+[catalogs.delegated]
+type="iceberg_rest"
+uri="{rest_url}/operator"
+warehouse="archive lake"
+read_only=false"#
     );
     let scoped = format!(
-        r#"secret scoped_storage s3 {{ access_key_id="{EXPECTED_ACCESS_KEY}" secret_access_key="{EXPECTED_SECRET_KEY}" session_token="{EXPECTED_SESSION_TOKEN}" endpoint="{s3_endpoint}" region="us-east-1" url_style="path" scope="s3://{TEST_BUCKET}/{prefix}/raw" }};"#
+        r#"[auth.scoped_storage]
+type="s3"
+access_key_id.literal="{EXPECTED_ACCESS_KEY}"
+secret_access_key.literal="{EXPECTED_SECRET_KEY}"
+session_token.literal="{EXPECTED_SESSION_TOKEN}"
+endpoint="{s3_endpoint}"
+region="us-east-1"
+url_style="path"
+scope="s3://{TEST_BUCKET}/{prefix}/raw""#
     );
     let scoped_sql = format!(
         "SELECT SUM(val) FROM read_parquet('s3://{TEST_BUCKET}/{prefix}/raw/direct.parquet')"
@@ -408,10 +427,26 @@ async fn check_isolated_remote_cache() {
         2,
         "401 must trigger OAuth2 refresh"
     );
-    control.reload_workspace(None, Some(&crate::common::workspace(&format!(
-        r#"secret catalog_auth oauth2 {{ client_id="goose-e2e" client_secret="secret-e2e" oauth2_scope="catalog" }};
-         mount remote iceberg_rest "{rest_url}" {{auth=secret.catalog_auth}}; use remote.lake"#
-    )))).unwrap();
+    control
+        .reload_workspace(
+            None,
+            Some(&crate::common::workspace(&format!(
+                r#"[defaults]
+use="remote.lake"
+[auth.catalog_auth]
+type="oauth2"
+client_id.literal="goose-e2e"
+client_secret.literal="secret-e2e"
+scope="catalog"
+token_url="{rest_url}/v1/oauth/tokens"
+[catalogs.remote]
+type="iceberg_rest"
+uri="{rest_url}"
+auth="catalog_auth"
+read_only=false"#
+            ))),
+        )
+        .unwrap();
     let mounted = control.clone();
     let control = control.session_overlay();
 
@@ -499,7 +534,14 @@ async fn check_isolated_remote_cache() {
 
     let mut second_worker = local_worker(ExecutionConfig::default());
     let worker_addr = second_worker.addr();
-    let mount_sql = format!(r#"mount attached iceberg_rest "{rest_url}"; use attached.lake"#);
+    let mount_sql = format!(
+        r#"[defaults]
+use="attached.lake"
+[catalogs.attached]
+type="iceberg_rest"
+uri="{rest_url}"
+read_only=false"#
+    );
     let via_mount = spawn_with_test_context(move || {
         mounted.register_worker("s3-worker-2".into(), worker_addr, None, 2).unwrap();
         mounted.reload_workspace(None,Some(&crate::common::workspace(&mount_sql))).unwrap();
@@ -831,7 +873,14 @@ async fn check_remote_origin_counters() {
     install_process_cache(Arc::new(cache)).unwrap();
     let control = ControlPlane::new(ControlPlaneConfig::default());
     let workspace = common::workspace(&format!(
-        r#"secret fixture s3 {{scope="s3://fixture/" access_key_id="test" secret_access_key="test" endpoint="http://{endpoint}" region="us-east-1" url_style="path"}}"#
+        r#"[auth.fixture]
+type="s3"
+scope="s3://fixture/"
+access_key_id.literal="test"
+secret_access_key.literal="test"
+endpoint="http://{endpoint}"
+region="us-east-1"
+url_style="path""#
     ));
     control.reload_workspace(None, Some(&workspace)).unwrap();
     let counters = |prefix: &str| {
