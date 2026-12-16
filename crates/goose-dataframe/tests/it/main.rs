@@ -28,6 +28,7 @@ mod external_spill;
 mod ffi;
 mod format_spi;
 mod iceberg_cas_sql;
+mod iceberg_diff_sql;
 mod internals;
 #[path = "../../../goose-test-utils/src/sql_fixture.rs"]
 pub mod sql_fixture;

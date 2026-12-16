@@ -565,6 +565,7 @@ impl IcebergTableSource {
                                     physical: adapted.as_ref().unwrap().clone(),
                                     column_sources: Arc::clone(col_sources_arc.as_ref().unwrap()),
                                     delete_positions: delete_positions.clone(),
+                                    keep_positions: None,
                                     eq_deletes: Arc::clone(&eq_deletes_arc),
                                     runtime_filters: Arc::clone(&rf_arc),
                                     scan_filters: Arc::clone(&sf_arc),

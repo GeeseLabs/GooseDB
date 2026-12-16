@@ -407,3 +407,17 @@ pub(crate) fn build_delete_selectivity(
         None
     }
 }
+
+/// Builds a selectivity vector keeping only rows whose 0-based file position is present in
+/// `keep_set`.
+pub(crate) fn build_include_selectivity(
+    chunk: usize,
+    batch_file_start: u64,
+    keep_set: &roaring::RoaringTreemap,
+) -> SelectivityVector {
+    let mut mb = MutableBitmap::with_capacity(chunk);
+    for i in 0..chunk {
+        mb.push(keep_set.contains(batch_file_start + i as u64));
+    }
+    SelectivityVector::from_bitmap(mb.freeze())
+}

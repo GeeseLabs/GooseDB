@@ -47,6 +47,11 @@ pub enum TableFunctionSpec {
         table: String,
         snapshot_id: i64,
     },
+    IcebergDiff {
+        location: String,
+        from_snapshot_id: Option<i64>,
+        to_snapshot_id: Option<i64>,
+    },
     File {
         format: String,
         location: String,

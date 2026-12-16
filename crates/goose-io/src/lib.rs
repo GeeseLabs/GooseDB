@@ -130,6 +130,7 @@ pub use iceberg::DEFAULT_COMPACT_TARGET_FILE_BYTES;
 pub use iceberg::DataCompactionConfig;
 pub use iceberg::DataCompactionReport;
 pub use iceberg::ExpireSnapshotsReport;
+pub use iceberg::IcebergDiffTableSource;
 pub use iceberg::IcebergSnapshot;
 pub use iceberg::IcebergTableMetadata;
 pub use iceberg::IcebergTableSource;

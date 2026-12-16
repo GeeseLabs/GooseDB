@@ -13,6 +13,7 @@
 // limitations under the License.
 
 pub(crate) mod deletes;
+pub(crate) mod diff;
 pub(crate) mod evolution;
 pub(crate) mod goose_file;
 mod local_prefetch;

@@ -142,6 +142,7 @@ pub struct IcebergAdaptedMorsel {
     pub(crate) full_schema: Schema,
     pub(crate) column_sources: Arc<Vec<FileColumnSource>>,
     pub(crate) delete_positions: Option<Arc<RoaringTreemap>>,
+    pub(crate) keep_positions: Option<Arc<RoaringTreemap>>,
     pub(crate) eq_deletes: Arc<Vec<BoundEqualityDelete>>,
     pub(super) physical: Arc<PhysicalColumns>,
     pub(crate) runtime_filters: Arc<Vec<RuntimeFilter>>,
@@ -645,12 +646,16 @@ fn adapt_window(
 }
 
 fn build_pos_delete_selection(morsel: &IcebergAdaptedMorsel) -> Option<SelectivityVector> {
+    let start = morsel.rg_file_row_offset + morsel.start_row_in_rg as u64;
+    if let Some(keep_set) = morsel.keep_positions.as_ref() {
+        return Some(crate::parquet_reader::morsel::build_include_selectivity(
+            morsel.num_rows,
+            start,
+            keep_set,
+        ));
+    }
     let del_set = morsel.delete_positions.as_ref()?;
-    crate::parquet_reader::morsel::build_delete_selectivity(
-        morsel.num_rows,
-        morsel.rg_file_row_offset + morsel.start_row_in_rg as u64,
-        del_set,
-    )
+    crate::parquet_reader::morsel::build_delete_selectivity(morsel.num_rows, start, del_set)
 }
 
 fn load_table_columns(

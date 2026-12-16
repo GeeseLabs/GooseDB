@@ -166,6 +166,7 @@ pub struct GooseAdaptPlan {
     /// Stored column read into position `i` of each batch.
     file_columns: Vec<usize>,
     delete_positions: Option<Arc<RoaringTreemap>>,
+    keep_positions: Option<Arc<RoaringTreemap>>,
     eq_deletes: Vec<BoundEqualityDelete>,
     predicates: Vec<(usize, Vec<EarlyPredicate>)>,
     runtime_filters: Arc<Vec<RuntimeFilter>>,
@@ -364,7 +365,7 @@ pub(super) struct GooseScanRequest<'a> {
 }
 
 /// Number of positions in `[start, start + len)` that `deleted` holds.
-fn deleted_in_range(deleted: &RoaringTreemap, start: u64, len: u64) -> u64 {
+pub(super) fn deleted_in_range(deleted: &RoaringTreemap, start: u64, len: u64) -> u64 {
     if len == 0 {
         return 0;
     }
@@ -590,6 +591,7 @@ impl IcebergTableSource {
             column_sources,
             file_columns,
             delete_positions,
+            keep_positions: None,
             eq_deletes,
             predicates,
             runtime_filters: Arc::clone(request.rf_arc),
@@ -644,6 +646,141 @@ impl IcebergTableSource {
             } else {
                 0
             };
+            planner.pending.push(PendingGooseSplit {
+                file: Arc::clone(&file),
+                inner,
+                slot,
+                delete_positions: None,
+                adapt: Some(Arc::clone(&plan)),
+                first_row,
+            });
+        }
+        Ok(())
+    }
+
+    /// Plans an adapted `.goose` split for an incremental diff scan (always positional so `_pos`,
+    /// `delete_positions`, and `keep_positions` resolve against exact 0-based file row positions).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "diff scan passes virtual column sources, row filter mode, and planner state"
+    )]
+    pub(super) fn plan_goose_diff_file(
+        &self,
+        resolved_key: &str,
+        tracked: &TrackedFile,
+        lineage: (Option<i64>, i64),
+        diff_schema: &Schema,
+        proj_indices: &[usize],
+        filters: &[Expr],
+        runtime_filters: &[RuntimeFilter],
+        rf_arc: &Arc<Vec<RuntimeFilter>>,
+        weight: i64,
+        delete_positions: Option<Arc<RoaringTreemap>>,
+        keep_positions: Option<Arc<RoaringTreemap>>,
+        planner: &mut GooseScanPlanner,
+        stats: &mut ScanPlanStats,
+    ) -> exn::Result<(), IoError> {
+        let df = &tracked.file;
+        let known_len = (df.file_size_in_bytes > 0).then_some(df.file_size_in_bytes as u64);
+        let file = self.load_goose_cached(resolved_key, known_len)?;
+        let file_schema = file.source.schema();
+        let (mut column_sources, _) = build_goose_column_mapping(
+            file_schema,
+            file.field_ids.as_deref(),
+            &self.schema,
+            &self.ice_fields,
+            self.name_mapping.as_deref(),
+            df,
+            self.partition_specs.get(&tracked.spec_id),
+            lineage,
+        )?;
+        column_sources.push(FileColumnSource::Constant(goose_ir::ScalarValue::Utf8(
+            df.file_path.clone(),
+        )));
+        column_sources.push(FileColumnSource::Lineage {
+            file_col_idx: None,
+            fallback: Some(0),
+            add_position: true,
+        });
+        column_sources.push(FileColumnSource::Constant(goose_ir::ScalarValue::Int64(
+            weight,
+        )));
+
+        let delete_positions = delete_positions.filter(|d| !d.is_empty());
+        let predicates = collect_table_early_predicates(diff_schema, runtime_filters, filters);
+        let mut file_columns = planned_leaves(
+            &column_sources,
+            proj_indices
+                .iter()
+                .copied()
+                .chain(predicates.iter().map(|(column, _)| *column)),
+        );
+        if file_columns.is_empty() {
+            if file_schema.fields.is_empty() {
+                exn::bail!(IoError::data_corruption(format!(
+                    "Goose data file '{}' stores no columns",
+                    df.file_path
+                )));
+            }
+            file_columns.push(0);
+        }
+        let output_schema = Arc::new(diff_schema.project(proj_indices).map_err(IoError::from)?);
+        let plan = Arc::new(GooseAdaptPlan {
+            full_schema: diff_schema.clone(),
+            projection: proj_indices.to_vec(),
+            output_schema,
+            column_sources,
+            file_columns,
+            delete_positions,
+            keep_positions,
+            eq_deletes: Vec::new(),
+            predicates,
+            runtime_filters: Arc::clone(rf_arc),
+            positional: true,
+        });
+
+        let mut skip =
+            |_stripe_idx: usize, first_row: u64, rows: u64| -> exn::Result<bool, IoError> {
+                if rows == 0 {
+                    return Ok(true);
+                }
+                if let Some(keep) = plan.keep_positions.as_deref() {
+                    return Ok(deleted_in_range(keep, first_row, rows) == 0);
+                }
+                if let Some(deleted) = plan.delete_positions.as_deref()
+                    && deleted_in_range(deleted, first_row, rows) >= rows
+                {
+                    return Ok(true);
+                }
+                Ok(false)
+            };
+        let (inner, inner_stats) = file.source.plan_morsels_with_shared_state(
+            Some(&plan.file_columns),
+            &[],
+            &[],
+            1,
+            None,
+            &mut planner.prefetch_plans,
+            &mut skip,
+        )?;
+        stats.total_row_groups += inner_stats.total_row_groups;
+        stats.pruned_row_groups += inner_stats.pruned_row_groups;
+        stats.bytes_scanned = stats
+            .bytes_scanned
+            .saturating_add(inner_stats.bytes_scanned);
+
+        planner.pending.reserve(inner.len());
+        for (inner, slot) in inner {
+            let (_, stripe_id) = inner
+                .locality_key()
+                .ok_or_else(|| IoError::internal("Goose split has no stripe identity"))?;
+            let first_row = file
+                .stripes
+                .get(&stripe_id)
+                .ok_or_else(|| {
+                    IoError::data_corruption(format!("Unknown Goose stripe {stripe_id}"))
+                })?
+                .0;
             planner.pending.push(PendingGooseSplit {
                 file: Arc::clone(&file),
                 inner,
@@ -857,10 +994,16 @@ fn adapt_goose_batch(
     if rows == 0 {
         return Ok(None);
     }
-    // 1. Position deletes and deletion vectors.
-    let mut sel = plan.delete_positions.as_deref().and_then(|deleted| {
-        crate::parquet_reader::morsel::build_delete_selectivity(rows, start, deleted)
-    });
+    // 1. Position deletes / deletion vectors or diff keep-set.
+    let mut sel = if let Some(keep) = plan.keep_positions.as_deref() {
+        Some(crate::parquet_reader::morsel::build_include_selectivity(
+            rows, start, keep,
+        ))
+    } else {
+        plan.delete_positions.as_deref().and_then(|deleted| {
+            crate::parquet_reader::morsel::build_delete_selectivity(rows, start, deleted)
+        })
+    };
     if sel.as_ref().is_some_and(|s| s.active_count() == 0) {
         return Ok(None);
     }

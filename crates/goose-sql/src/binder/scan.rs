@@ -947,6 +947,7 @@ fn bind_file_table_function(
         "read_csv" => "csv",
         "read_tsv" => "tsv",
         "iceberg_scan" | "read_iceberg" => "iceberg",
+        "iceberg_diff" => "iceberg_diff",
         other => {
             let driver = other.strip_prefix("read_").filter(|driver| {
                 SinkFormat::from_str_or_custom(driver)
@@ -966,6 +967,7 @@ fn bind_file_table_function(
                         "read_tsv",
                         "iceberg_scan",
                         "read_iceberg",
+                        "iceberg_diff",
                         "range",
                         "generate_series",
                         "tpch",
@@ -994,6 +996,8 @@ fn bind_file_table_function(
 
     let mut uri: Option<String> = None;
     let mut snapshot_id: Option<i64> = None;
+    let mut from_snapshot_id: Option<i64> = None;
+    let mut to_snapshot_id: Option<i64> = None;
     let mut positional_idx = 0usize;
     let mut options = Vec::new();
     let mut custom_options = BTreeMap::new();
@@ -1034,6 +1038,8 @@ fn bind_file_table_function(
                 (1, _) => "uri",
                 (2, "goose") => "table",
                 (2, "iceberg") => "snapshot_id",
+                (2, "iceberg_diff") => "from_snapshot_id",
+                (3, "iceberg_diff") => "to_snapshot_id",
                 _ => exn::bail!(SqlError::invalid_sql(format!(
                     "{func_name}() received unexpected positional argument #{positional_idx}"
                 ))),
@@ -1045,6 +1051,8 @@ fn bind_file_table_function(
             (false, "null") => "nullstr",
             (false, "path" | "location") => "uri",
             (false, "snapshot") => "snapshot_id",
+            (false, "from_snapshot") => "from_snapshot_id",
+            (false, "to_snapshot") => "to_snapshot_id",
             (_, key) => key,
         };
         if !seen.insert(key.to_owned()) {
@@ -1063,6 +1071,25 @@ fn bind_file_table_function(
             )),
             ("iceberg", "snapshot_id") => {
                 snapshot_id = Some(extract_table_fn_int_arg(expr, func_name, key)?)
+            }
+            ("iceberg_diff", "from_snapshot_id" | "to_snapshot_id") => {
+                let parsed = if matches!(&expr.kind, ExprKind::Value(v) if matches!(v.value, Value::Null))
+                {
+                    None
+                } else {
+                    let id = extract_table_fn_int_arg(expr, func_name, key)?;
+                    if id < 0 {
+                        exn::bail!(SqlError::invalid_sql(format!(
+                            "{func_name}() option '{key}' must be >= 0 or NULL"
+                        )));
+                    }
+                    Some(id)
+                };
+                if key == "from_snapshot_id" {
+                    from_snapshot_id = parsed;
+                } else {
+                    to_snapshot_id = parsed;
+                }
             }
             ("csv" | "tsv", "sample_size") => {
                 let count = extract_table_fn_int_arg(expr, func_name, key)?;
@@ -1120,6 +1147,13 @@ fn bind_file_table_function(
     })?;
     if custom {
         return custom_format_spec(kind, &uri, custom_options);
+    }
+    if kind == "iceberg_diff" {
+        return Ok(TableFunctionSpec::IcebergDiff {
+            location: uri,
+            from_snapshot_id,
+            to_snapshot_id,
+        });
     }
     Ok(TableFunctionSpec::File {
         format: kind.to_owned(),
