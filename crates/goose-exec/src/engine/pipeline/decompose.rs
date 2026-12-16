@@ -101,7 +101,7 @@ pub(super) fn decompose_for_sink<'plan>(
                 break;
             }
         }
-        if crate::engine::ordered_range(plan, ctx) {
+        if crate::engine::ordered_range(plan) {
             break;
         }
         if let Some(spec) = crate::engine::not_in::Spec::new(plan) {

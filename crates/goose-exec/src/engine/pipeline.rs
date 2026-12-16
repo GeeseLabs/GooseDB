@@ -106,7 +106,6 @@ pub(super) enum PipelineSinkKind<'a> {
     ),
     HashAgg(Arc<HashAggExec>, Option<Arc<AggSpillCoordinator>>),
     HashAggStreamingPartial(Arc<HashAggExec>, PartialSink<'a>),
-    GroupedTopK(super::grouped_topk::Spec),
     TopN(
         usize,
         Arc<Schema>,
@@ -164,7 +163,6 @@ impl PipelineSinkKind<'_> {
             | Self::SetInput(..)
             | Self::Sort(..)
             | Self::TopN(..)
-            | Self::GroupedTopK(..)
             | Self::Witness(..)
             | Self::GraceBuild(..)
             | Self::GracePartition(..) => true,

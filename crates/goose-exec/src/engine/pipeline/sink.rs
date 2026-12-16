@@ -108,9 +108,6 @@ pub(super) fn build_driver_sink<'a>(
                 DriverPartialAgg::new(Arc::clone(exec), *target, effective_drivers, ctx),
             )))
         }
-        PipelineSinkKind::GroupedTopK(spec) => Ok(DriverSink::GroupedTopK(
-            crate::engine::grouped_topk::Candidates::new(*spec, ctx),
-        )),
         PipelineSinkKind::TopN(fetch, schema, programs, topn_metrics, cutoff) => {
             Ok(DriverSink::TopN(
                 topn_state(*fetch, schema, programs, topn_metrics, ctx).with_cutoff(cutoff.clone()),
@@ -225,16 +222,6 @@ pub(super) fn collect_global_sink_result(
                 agg.finish(identity && i == 0, ctx)?;
             }
             Ok(GlobalSinkResult::Batches(BatchStream::default()))
-        }
-        PipelineSinkKind::GroupedTopK(_) => {
-            let states = sinks
-                .into_iter()
-                .map(|sink| match sink {
-                    DriverSink::GroupedTopK(state) => state,
-                    _ => unreachable!("grouped extrema have a dedicated driver sink"),
-                })
-                .collect();
-            Ok(GlobalSinkResult::GroupedTopK(states))
         }
         PipelineSinkKind::TopN(..) => {
             let mut states = Vec::with_capacity(sinks.len());

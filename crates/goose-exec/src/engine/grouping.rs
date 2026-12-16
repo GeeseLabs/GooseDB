@@ -17,7 +17,6 @@
 //!
 //! - [`execute`] chooses a grouping strategy for one request.
 //! - [`standard`] runs the hash grouping path, including spill and parallel group sizing.
-//! - [`streaming`] streams a child grouping directly into its parent.
 //! - [`unique_bypass`] skips final hashing when the input group key is proven unique.
 //! - [`deferred_keys`] defers functionally dependent join keys until after grouping.
 //! - [`extrema`] answers an ungrouped MIN/MAX from endpoints the scanned table proves.
@@ -32,7 +31,6 @@ mod ranges;
 mod semi_filter;
 pub(super) mod sink;
 mod standard;
-mod streaming;
 #[cfg(test)]
 mod tests;
 mod unique;

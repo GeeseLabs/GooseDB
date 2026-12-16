@@ -232,7 +232,6 @@ pub(super) enum DriverSink<'a> {
     ),
     HashAgg(AggregateSink),
     HashAggStreamingPartial(Box<DriverPartialAgg<'a>>),
-    GroupedTopK(super::grouped_topk::Candidates),
     TopN(LocalTopNState, Arc<OperatorMetrics>),
     Sort(LocalSortState),
     SetInput(SpillableBatchBuffer, Option<Arc<ProjectOp>>),
@@ -246,7 +245,6 @@ pub(super) enum GlobalSinkResult {
     Batches(BatchStream),
     SetInput(BatchStream),
     AggStates(Vec<(DriverAggState, MemoryReservation)>),
-    GroupedTopK(Vec<super::grouped_topk::Candidates>),
     TopNStates(Vec<LocalTopNState>),
     SortStates(Vec<LocalSortState>),
     SinkOutcomes(Vec<Vec<u8>>),
@@ -850,7 +848,6 @@ pub(super) fn feed_sink_with_bytes(
             DriverSink::WindowInput(..) => "WindowInput",
             DriverSink::HashAgg(_) => "AggregateDispatch",
             DriverSink::HashAggStreamingPartial(_) => "HashAggregate",
-            DriverSink::GroupedTopK(_) => "GroupedTopK",
             DriverSink::TopN(..) => "TopN",
             DriverSink::Sort(_) => "Sort",
             DriverSink::SetInput(..) => "SetInput",
@@ -918,7 +915,6 @@ pub(super) fn feed_sink_with_bytes(
         }
         DriverSink::HashAgg(agg) => agg.ingest(&batch, in_bytes)?,
         DriverSink::HashAggStreamingPartial(agg) => agg.ingest(&batch, ctx)?,
-        DriverSink::GroupedTopK(state) => state.ingest(&batch)?,
         DriverSink::TopN(st, topn_m) => {
             topn_m.add_rows_in(batch.active_rows() as u64);
             topn_m.add_batches_in(1);
