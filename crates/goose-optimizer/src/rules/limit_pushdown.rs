@@ -133,9 +133,7 @@ fn push_node(mut node: LogicalPlan, scope: &CteScope) -> Transformed<LogicalPlan
                         pushed
                     }
                 }
-                LogicalPlan::Union {
-                    all: true, inputs, ..
-                } => bound_branches(inputs, bound, None, scope),
+                LogicalPlan::Union { inputs, .. } => bound_branches(inputs, bound, None, scope),
                 _ => false,
             }
         }
@@ -198,11 +196,7 @@ fn push_order(
                 child = input;
                 mapped
             }
-            LogicalPlan::Union {
-                inputs,
-                schema,
-                all: true,
-            } => {
+            LogicalPlan::Union { inputs, schema } => {
                 let Some(orders) = inputs
                     .iter()
                     .map(|p| remap(&keys, schema, &p.schema_ref(), Some))
@@ -303,7 +297,6 @@ mod tests {
         let union = LogicalPlan::Union {
             inputs: vec![scan("a"), scan("b")],
             schema: scan("v").schema(),
-            all: true,
         };
         let sort = LogicalPlan::Sort {
             input: Box::new(union),
@@ -348,10 +341,14 @@ mod tests {
     #[test]
     fn distinct_unions_and_unresolved_sort_keys_stay_global() {
         for (all, key) in [(false, "v"), (true, "absent")] {
-            let union = LogicalPlan::Union {
+            let base = LogicalPlan::Union {
                 inputs: vec![scan("a"), scan("b")],
                 schema: scan("v").schema(),
-                all,
+            };
+            let union = if all {
+                base
+            } else {
+                LogicalPlan::distinct(base)
             };
             if !all {
                 assert!(!LimitPushdown.optimize(page(union.clone(), 0)).unwrap().1);
@@ -373,7 +370,6 @@ mod tests {
         let mut tree = LogicalPlan::Union {
             inputs: vec![scan("a"), scan("b")],
             schema: scan("v").schema(),
-            all: true,
         };
         for i in 1..DEPTH {
             let schema = tree.schema();
@@ -385,7 +381,6 @@ mod tests {
             tree = LogicalPlan::Union {
                 inputs: vec![project, scan(&format!("leaf{i}"))],
                 schema,
-                all: true,
             };
         }
         for ordered in [false, true] {
@@ -437,7 +432,6 @@ mod tests {
         let union = LogicalPlan::Union {
             inputs: vec![page(scan("a"), 0), scan("b")],
             schema: scan("v").schema(),
-            all: true,
         };
         let (plan, _) = LimitPushdown.optimize(page(union, 2)).unwrap();
         let LogicalPlan::Limit { input, .. } = &plan else {

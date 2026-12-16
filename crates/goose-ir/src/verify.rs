@@ -34,7 +34,6 @@ use crate::JoinType;
 use crate::LogicalPlan;
 use crate::ScalarValue;
 use crate::Schema;
-use crate::SetOp;
 use crate::WindowExpr;
 use crate::plan::expand_schema;
 use crate::plan::validate_default_groups;
@@ -320,7 +319,6 @@ fn label(plan: &LogicalPlan) -> String {
         },
         LogicalPlan::Sort { .. } => "Sort".into(),
         LogicalPlan::Limit { .. } => "Limit".into(),
-        LogicalPlan::SetOperation { op, .. } => format!("SetOperation({op:?})"),
         LogicalPlan::Union { .. } => "Union".into(),
         LogicalPlan::Values { .. } => "Values".into(),
     }
@@ -431,7 +429,7 @@ impl<'a> Verifier<'a> {
                 self.lateral.pop();
                 result
             }
-            LogicalPlan::SetOperation { inputs, .. } | LogicalPlan::Union { inputs, .. } => inputs
+            LogicalPlan::Union { inputs, .. } => inputs
                 .iter()
                 .enumerate()
                 .try_for_each(|(i, input)| self.plan(input, format!("[{i}]:"))),
@@ -605,22 +603,7 @@ impl<'a> Verifier<'a> {
                 Ok(())
             }
             LogicalPlan::Limit { .. } => Ok(()),
-            LogicalPlan::SetOperation {
-                inputs, op, schema, ..
-            } => {
-                if inputs.len() != 2 {
-                    return self.invalid(IrError::invalid_plan("Set operation needs two inputs"));
-                }
-                let schemas = self.set_inputs(inputs, schema)?;
-                let mut derived = schemas[0].clone();
-                for (field, right) in derived.fields.iter_mut().zip(&schemas[1].fields) {
-                    if *op == SetOp::Intersect {
-                        field.nullable &= right.nullable;
-                    }
-                }
-                self.same_schema(schema, &derived)
-            }
-            LogicalPlan::Union { inputs, schema, .. } => {
+            LogicalPlan::Union { inputs, schema } => {
                 if inputs.is_empty() {
                     return self.invalid(IrError::invalid_plan("Union needs an input"));
                 }

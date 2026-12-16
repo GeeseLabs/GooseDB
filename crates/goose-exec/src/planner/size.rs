@@ -873,13 +873,9 @@ impl<'a> PlanSizer<'a> {
                 let output_rows = rows::unary_rows(p, c.est_rows, |e| self.ndv(input, e));
                 reshape(c, output_rows, &input.schema_ref(), &p.schema_ref())
             }
-            LogicalPlan::Union { inputs, .. } | LogicalPlan::SetOperation { inputs, .. } => {
+            LogicalPlan::Union { inputs, .. } => {
                 let children: Vec<_> = inputs.iter().map(|i| self.size(i)).collect();
-                let op = match p {
-                    LogicalPlan::SetOperation { op, .. } => Some(*op),
-                    _ => None,
-                };
-                let bound = rows::set_bound(op, children.iter().map(|c| c.cardinality()));
+                let bound = rows::set_bound(None, children.iter().map(|c| c.cardinality()));
                 let union_rows = children.iter().map(|c| c.est_rows).sum();
                 let combined = PlanSizeEstimate {
                     est_rows: union_rows,

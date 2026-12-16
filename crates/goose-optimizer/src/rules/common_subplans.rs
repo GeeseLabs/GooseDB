@@ -659,7 +659,6 @@ mod tests {
             inner_join(sales_items.clone(), days, vec![(col("sold"), col("date"))])
         };
         let union = |l: LogicalPlan, r| LogicalPlan::Union {
-            all: true,
             schema: l.schema(),
             inputs: vec![l, r],
         };

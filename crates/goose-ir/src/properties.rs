@@ -1366,13 +1366,7 @@ impl LogicalProperties {
                     p
                 }
             },
-            Union { all, schema, .. } | SetOperation { all, schema, .. } => {
-                let operation = match plan {
-                    SetOperation { op, .. } => Some(*op),
-                    _ => None,
-                };
-                multiplicity::set(children, operation, *all, schema)
-            }
+            Union { schema, .. } => multiplicity::union(children, schema),
             Window {
                 input,
                 window_exprs,
@@ -2153,7 +2147,6 @@ mod tests {
                 id: k,
                 plan: LogicalPlan::Union {
                     inputs: vec![prev, shifted],
-                    all: true,
                     schema: schema.clone(),
                 },
             });

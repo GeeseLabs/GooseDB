@@ -7,7 +7,7 @@ WithCtes
 ├─ CTE 1:
 │  └─ TableScan: t projection=[*]
 └─ Body:
-   └─ Union (all=true)
+   └─ UnionAll
       ├─ Filter: (v > 100)
       │  │ facts: not_null=[v], bounds={v: [101, 9223372036854775807]}
       │  └─ CteRef 1
@@ -54,7 +54,7 @@ WithCtes
 ├─ CTE 1:
 │  └─ TableScan: t projection=[*]
 └─ Body:
-   └─ Union (all=true)
+   └─ UnionAll
       ├─ Filter: (v > 100)
       │  │ facts: not_null=[v], bounds={v: [101, 9223372036854775807]}
       │  └─ CteRef 1

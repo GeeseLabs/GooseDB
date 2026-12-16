@@ -407,7 +407,6 @@ fn negative_guard_cte_ref_ssa_isolated_unfiltered_sibling_snapshot() {
     };
     let union = LogicalPlan::Union {
         inputs: vec![filtered_c1, c2],
-        all: true,
         schema: c1_schema,
     };
     let plan = LogicalPlan::WithCtes {
@@ -608,7 +607,6 @@ fn positive_ordered_limit_union_pushdown_and_empty_values_collapse() {
     let union = LogicalPlan::Union {
         inputs: vec![live_a, live_b, dead_branch],
         schema: union_schema,
-        all: true,
     };
     let sorted = LogicalPlan::Sort {
         input: Box::new(union),
@@ -675,7 +673,6 @@ fn negative_guard_fallible_zero_limit_sort_blocks_pushdown() {
     let union = LogicalPlan::Union {
         inputs: vec![a, b],
         schema: union_schema,
-        all: true,
     };
     let sorted = LogicalPlan::Sort {
         input: Box::new(union),
@@ -969,6 +966,166 @@ fn negative_guard_asof_join_blocks_right_filter_pushdown_and_reorder() {
     assert!(rendered.contains("PredicatePushdown (unchanged) -- why-not:"));
     insta::assert_snapshot!(
         "negative_guard_asof_join_blocks_right_filter_pushdown_and_reorder",
+        rendered
+    );
+}
+
+#[test]
+fn positive_desugared_intersect_mirrored_filter_and_distinct_elision() {
+    let left_base = bound_scan(
+        "changes",
+        &[
+            (1, "k", DataType::Int64, true),
+            (2, "v", DataType::Int64, true),
+        ],
+    );
+    let left_distinct = LogicalPlan::distinct(left_base);
+    let right = bound_scan(
+        "prior",
+        &[
+            (3, "rk", DataType::Int64, true),
+            (4, "rv", DataType::Int64, true),
+        ],
+    );
+    let ls = left_distinct.schema();
+    let rs = right.schema();
+    let key_filter = goose_ir::binary(
+        col_with_id(ColumnId(1), None, "k", DataType::Int64),
+        BinaryOp::IsNotDistinctFrom,
+        col_with_id(ColumnId(3), None, "rk", DataType::Int64),
+    )
+    .and(goose_ir::binary(
+        col_with_id(ColumnId(2), None, "v", DataType::Int64),
+        BinaryOp::IsNotDistinctFrom,
+        col_with_id(ColumnId(4), None, "rv", DataType::Int64),
+    ));
+    let join = LogicalPlan::Join {
+        left: Box::new(left_distinct),
+        right: Box::new(right),
+        kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi),
+        on: vec![],
+        filter: Some(key_filter),
+        schema: ls.clone(),
+    };
+    let out_schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, true).with_id(ColumnId(5)),
+        Field::new("v", DataType::Int64, true).with_id(ColumnId(6)),
+    ]);
+    let intersect = LogicalPlan::Aggregate {
+        default_groups: vec![],
+        input: Box::new(join),
+        group_exprs: vec![
+            col_with_id(ColumnId(1), None, "k", DataType::Int64),
+            col_with_id(ColumnId(2), None, "v", DataType::Int64),
+        ],
+        aggr_exprs: vec![],
+        schema: out_schema,
+    };
+    let k_out = col_with_id(ColumnId(5), None, "k", DataType::Int64);
+    let plan = LogicalPlan::Filter {
+        input: Box::new(intersect),
+        predicate: goose_ir::is_null(k_out.clone()).or(k_out.lte(lit(4_i64))),
+    };
+
+    let options = TraceOptions::default().with_facts(true).with_verify(true);
+    let result = Optimizer::new()
+        .optimize_with_trace_options(plan, None, &options)
+        .unwrap();
+    assert!(!result.has_verify_errors(), "unexpected verify failure");
+    // Filter must reach BOTH scans (`changes` and `prior`), and only 1 distinct aggregate remains
+    // (the redundant post-join distinct is elided because `left` is already unique).
+    let mut distinct_aggs = 0usize;
+    let mut scan_filters = 0usize;
+    result
+        .plan
+        .try_visit(&mut |node| -> Result<(), ()> {
+            if node.is_distinct_aggregate() {
+                distinct_aggs += 1;
+            }
+            if let LogicalPlan::TableScan(spec) = node
+                && !spec.filters.is_empty()
+            {
+                scan_filters += 1;
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(distinct_aggs, 1, "redundant outer distinct must be elided");
+    assert_eq!(
+        scan_filters,
+        2,
+        "filter must push into both changes and prior:\n{}",
+        result.plan.display_tree()
+    );
+    let _ = rs;
+    insta::assert_snapshot!(
+        "positive_desugared_intersect_mirrored_filter_and_distinct_elision",
+        result.render_trace(&options)
+    );
+}
+
+#[test]
+fn negative_guard_null_safe_anti_join_blocks_float_signed_zero_mirror() {
+    let left = bound_scan(
+        "a",
+        &[
+            (1, "k", DataType::Int64, true),
+            (2, "f", DataType::Float64, true),
+        ],
+    );
+    let right = bound_scan(
+        "b",
+        &[
+            (3, "rk", DataType::Int64, true),
+            (4, "rf", DataType::Float64, true),
+        ],
+    );
+    let ls = left.schema();
+    let key_filter = goose_ir::binary(
+        col_with_id(ColumnId(1), None, "k", DataType::Int64),
+        BinaryOp::IsNotDistinctFrom,
+        col_with_id(ColumnId(3), None, "rk", DataType::Int64),
+    )
+    .and(goose_ir::binary(
+        col_with_id(ColumnId(2), None, "f", DataType::Float64),
+        BinaryOp::IsNotDistinctFrom,
+        col_with_id(ColumnId(4), None, "rf", DataType::Float64),
+    ));
+    let join = LogicalPlan::Join {
+        left: Box::new(left),
+        right: Box::new(right),
+        kind: goose_ir::JoinKind::Regular(JoinType::LeftAnti),
+        on: vec![],
+        filter: Some(key_filter),
+        schema: ls,
+    };
+    let except = LogicalPlan::distinct(join);
+    let plan = LogicalPlan::Filter {
+        input: Box::new(except),
+        predicate: goose_ir::cast(
+            col_with_id(ColumnId(2), None, "f", DataType::Float64),
+            DataType::Utf8,
+        )
+        .eq(lit("-0")),
+    };
+
+    let options = TraceOptions::default()
+        .with_facts(true)
+        .with_verify(true)
+        .with_why_not("PredicatePushdown");
+    let result = Optimizer::new()
+        .optimize_with_trace_options(plan, None, &options)
+        .unwrap();
+    assert!(!result.has_verify_errors(), "unexpected verify failure");
+    assert!(
+        matches!(result.plan, LogicalPlan::Filter { .. }),
+        "Float64 signed-zero filter must stay above desugared EXCEPT:\n{}",
+        result.plan.display_tree()
+    );
+    let rendered = result.render_trace(&options);
+    assert!(rendered.contains("PredicatePushdown (unchanged) -- why-not:"));
+    insta::assert_snapshot!(
+        "negative_guard_null_safe_anti_join_blocks_float_signed_zero_mirror",
         rendered
     );
 }

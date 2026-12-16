@@ -154,10 +154,6 @@ impl CardinalityProfile {
                     K::Values
                 }
             }
-            L::SetOperation { op, .. } => match op {
-                goose_ir::SetOp::Intersect => K::Intersect,
-                goose_ir::SetOp::Except => K::Except,
-            },
             L::CteRef { id, .. } => K::CteScan { id: Some(*id) },
             L::WithCtes { .. } => return *sources.last().expect("CTE body"),
         };
@@ -539,7 +535,6 @@ mod tests {
         let repeated = LogicalPlan::Union {
             inputs: vec![full, partial],
             schema,
-            all: true,
         };
         assert!(
             CardinalityProfile::new(&repeated, &Stats)

@@ -992,10 +992,6 @@ pub(crate) fn partial(
     ))
 }
 
-pub(super) fn plan_distinct(input: PhysicalPlan, num_workers: usize) -> PhysicalPlan {
-    Required::distinct(&input.schema(), num_workers).enforce(input)
-}
-
 /// Split a distributed prefix-chain `ROLLUP(k_0, ..., k_{m-1})` at a balanced
 /// prefix `k_0..k_{p-1}` (`2 <= p < m`) so:
 /// - the level-0 partial aggregate is shuffled ONCE by `Hash(k_0..k_{p-1})` instead of expanding

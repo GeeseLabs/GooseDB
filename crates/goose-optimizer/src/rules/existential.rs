@@ -42,9 +42,6 @@ use crate::cardinality::estimate_cardinality_with_ctes;
 pub struct ExistentialSelfJoin;
 fn child_mode(p: &LogicalPlan, insensitive: bool, index: usize) -> bool {
     match p {
-        LogicalPlan::SetOperation { all: false, .. } | LogicalPlan::Union { all: false, .. } => {
-            true
-        }
         LogicalPlan::Aggregate {
             group_exprs,
             aggr_exprs,
@@ -785,7 +782,6 @@ impl OptimizerRule for ExistentialSelfJoin {
 mod tests {
     use goose_ir::DataType;
     use goose_ir::Field;
-    use goose_ir::SetOp;
     use goose_ir::TableScanSpec;
     use goose_ir::col;
 
@@ -821,23 +817,34 @@ mod tests {
                 schema: Schema::new(vec![Field::new("i_brand_id", DataType::Int32, true)]),
             }
         };
-        let intersect = goose_ir::test_support::bind_test_plan(LogicalPlan::SetOperation {
-            inputs: vec![branch(), branch()],
-            op: SetOp::Intersect,
-            all: false,
-            schema: Schema::new(vec![Field::new("i_brand_id", DataType::Int32, true)]),
-        });
+        let left = branch();
+        let right = branch();
+        let ls = left.schema();
+        let rs = right.schema();
+        let intersect =
+            goose_ir::test_support::bind_test_plan(LogicalPlan::distinct(LogicalPlan::Join {
+                left: Box::new(left),
+                right: Box::new(right),
+                kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi),
+                on: vec![],
+                filter: Some(goose_ir::binary(
+                    goose_ir::col_ref(ls.field(0)),
+                    goose_ir::BinaryOp::IsNotDistinctFrom,
+                    goose_ir::col_ref(rs.field(0)),
+                )),
+                schema: ls,
+            }));
         let stats = MockStats::rows([("sales", 50_000_000), ("item", 200_000)]);
         let unique = MockStats::rows([("sales", 50_000_000), ("item", 200_000)]).with_ndvs([(
             "sales",
             "s_item_sk",
             50_000_000,
         )]);
-        for (provider, expected) in [(stats, 2), (unique, 0)] {
+        for (provider, expected) in [(stats, 3), (unique, 1)] {
             let (plan, changed) = ExistentialSelfJoin
                 .optimize_with_stats(intersect.clone(), Some(&provider))
                 .unwrap();
-            assert!(expected == 0 || changed);
+            assert!(expected == 1 || changed);
             assert_eq!(
                 count_nodes(&plan, LogicalPlan::is_distinct_aggregate),
                 expected

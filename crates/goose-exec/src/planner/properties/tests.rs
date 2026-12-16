@@ -814,7 +814,6 @@ fn multihop_preference_broadcast_union_and_lookahead_e2e_parity() {
     };
     let union_plan = L::Union {
         inputs: vec![branch_join, branch_agg],
-        all: true,
         schema: union_schema.clone(),
     };
     let c_schema = c.schema();

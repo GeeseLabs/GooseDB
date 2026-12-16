@@ -392,7 +392,6 @@ std::thread_local! {
 fn flatten_union(
     children: &[LogicalProperties],
     inputs: Vec<LogicalPlan>,
-    all: bool,
     outer_distinct: bool,
     schema: goose_ir::Schema,
 ) -> Transformed<LogicalPlan> {
@@ -411,12 +410,10 @@ fn flatten_union(
         match &mut node {
             LogicalPlan::Union {
                 inputs,
-                all: child_all,
                 schema: child_schema,
             } if schemas_type_compatible(child_schema, &schema)
                 && (can_prune
-                    || super::predicate_pushdown::schema_has_unique_legacy_keys(child_schema))
-                && (*child_all || !all || outer_distinct) =>
+                    || super::predicate_pushdown::schema_has_unique_legacy_keys(child_schema)) =>
             {
                 changed = true;
                 pending.extend(std::mem::take(inputs).into_iter().rev());
@@ -427,7 +424,7 @@ fn flatten_union(
                 aggr_exprs,
                 default_groups,
                 schema: child_schema,
-            } if (!all || outer_distinct)
+            } if outer_distinct
                 && aggr_exprs.is_empty()
                 && default_groups.is_empty()
                 && identity_group(input, group_exprs, child_schema) =>
@@ -443,7 +440,6 @@ fn flatten_union(
         return Transformed::yes(empty(schema));
     }
     if can_prune
-        && all
         && let [only] = out.as_mut_slice()
         && let Some(single) = align(only, &schema)
     {
@@ -451,7 +447,6 @@ fn flatten_union(
     }
     let plan = LogicalPlan::Union {
         inputs: out,
-        all,
         schema,
     };
     if changed {
@@ -590,14 +585,9 @@ impl OptimizerRule for RedundantElimination {
                     transformed: changed,
                 })
             }
-            LogicalPlan::Union {
-                inputs,
-                all,
-                schema,
-            } => Ok(flatten_union(
+            LogicalPlan::Union { inputs, schema } => Ok(flatten_union(
                 children,
                 std::mem::take(inputs),
-                *all,
                 false,
                 std::mem::replace(schema, goose_ir::Schema::empty()),
             )),
@@ -614,21 +604,18 @@ impl OptimizerRule for RedundantElimination {
             {
                 let LogicalPlan::Union {
                     inputs,
-                    all,
                     schema: union_schema,
                 } = input.as_mut()
                 else {
                     unreachable!()
                 };
-                let prev_all = *all;
                 let result = flatten_union(
                     children,
                     std::mem::take(inputs),
                     true,
-                    true,
                     std::mem::replace(union_schema, goose_ir::Schema::empty()),
                 );
-                let changed = !prev_all || result.transformed;
+                let changed = result.transformed;
                 **input = result.data;
                 Ok(Transformed {
                     data: node,
@@ -777,11 +764,7 @@ mod tests {
             let schema = survivor.schema();
             let mut inputs = vec![empty(schema.clone()); count];
             inputs.push(survivor.clone());
-            let union = LogicalPlan::Union {
-                inputs,
-                schema,
-                all: true,
-            };
+            let union = LogicalPlan::Union { inputs, schema };
             TEST_UNION_INPUT_CHECKS.with(|c| c.set(0));
             assert_eq!(
                 RedundantElimination.optimize(union.clone()).unwrap(),
@@ -801,26 +784,43 @@ mod tests {
             schema: schema.clone(),
             rows: vec![vec![goose_ir::ScalarValue::Int32(1)]],
         };
-        let union = |inputs, all| LogicalPlan::Union {
-            inputs,
-            all,
-            schema: schema.clone(),
+        let union = |inputs, distinct| {
+            let u = LogicalPlan::Union {
+                inputs,
+                schema: schema.clone(),
+            };
+            if distinct {
+                LogicalPlan::distinct(u)
+            } else {
+                u
+            }
         };
-        for (outer, inner, n) in [
-            (false, false, 3),
-            (false, true, 3),
+        for (outer_distinct, inner_distinct, n) in [
             (true, true, 3),
-            (true, false, 2),
+            (true, false, 3),
+            (false, false, 3),
+            (false, true, 2),
         ] {
             let nested = union(
-                vec![union(vec![leaf.clone(), leaf.clone()], inner), leaf.clone()],
-                outer,
+                vec![
+                    union(vec![leaf.clone(), leaf.clone()], inner_distinct),
+                    leaf.clone(),
+                ],
+                outer_distinct,
             );
             let (out, changed) = RedundantElimination.optimize(nested).unwrap();
-            let LogicalPlan::Union { inputs, all, .. } = &out else {
+            let union_node = if outer_distinct {
+                let LogicalPlan::Aggregate { input, .. } = &out else {
+                    panic!("expected distinct aggregate over union: {out:?}")
+                };
+                input.as_ref()
+            } else {
+                &out
+            };
+            let LogicalPlan::Union { inputs, .. } = union_node else {
                 panic!("expected union")
             };
-            assert_eq!((inputs.len(), *all, changed), (n, outer, n == 3));
+            assert_eq!((inputs.len(), changed), (n, n == 3));
         }
     }
 
@@ -1013,7 +1013,6 @@ mod tests {
                 empty(schema.clone()),
                 LogicalPlan::TableScan(goose_ir::TableScanSpec::new("b", branch)),
             ],
-            all: true,
             schema,
         };
         let (plan, _) = RedundantElimination.optimize(union).unwrap();
@@ -1025,22 +1024,28 @@ mod tests {
     fn union_alignment_and_alias_fusion_keep_visible_ids() {
         let scan = crate::test_utils::scan("t", &["x"]);
         let schema = scan.schema().with_global_ids();
-        let union = |inputs, all| LogicalPlan::Union {
-            inputs,
-            all,
-            schema: schema.clone(),
+        let union = |inputs, distinct| {
+            let u = LogicalPlan::Union {
+                inputs,
+                schema: schema.clone(),
+            };
+            if distinct {
+                LogicalPlan::distinct(u)
+            } else {
+                u
+            }
         };
         let zero = empty(schema.clone());
         let optimize = |p| RedundantElimination.optimize(p).unwrap().0;
         assert_eq!(
-            optimize(union(vec![zero.clone(), zero.clone()], true)),
+            optimize(union(vec![zero.clone(), zero.clone()], false)),
             zero
         );
-        let single = optimize(union(vec![zero.clone(), scan.clone()], true));
+        let single = optimize(union(vec![zero.clone(), scan.clone()], false));
         assert_eq!(single.schema(), schema);
         assert!(matches!(single, LogicalPlan::Project { .. }));
-        let distinct = optimize(union(vec![zero, scan], false));
-        assert!(matches!(distinct, LogicalPlan::Union { all: false, .. }));
+        let distinct = optimize(union(vec![zero, scan], true));
+        assert!(distinct.is_distinct_aggregate());
         let output = schema.with_global_ids().with_qualifier("out");
         let result = optimize(LogicalPlan::Project {
             exprs: vec![col_ref(single.schema().field(0))],

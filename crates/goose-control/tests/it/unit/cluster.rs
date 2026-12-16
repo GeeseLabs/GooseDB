@@ -176,14 +176,12 @@ fn routing_estimate_charges_projected_and_filter_columns_once_per_cte() {
         }],
         body: Box::new(LogicalPlan::Union {
             inputs: vec![cte_ref.clone(), cte_ref],
-            all: true,
             schema: schema.clone(),
         }),
     };
     assert_eq!(estimate_logical_scan_bytes(&dup, &catalog), pruned);
     let independent_scopes = LogicalPlan::Union {
         inputs: vec![dup.clone(), dup],
-        all: true,
         schema: schema.clone(),
     };
     assert_eq!(

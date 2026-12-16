@@ -15,6 +15,7 @@
 use LogicalPlan as L;
 use goose_io::IoMorsel;
 use goose_io::ScanPlanStats;
+use goose_ir::BinaryOp;
 use goose_ir::SetOp;
 use goose_ir::lit;
 use goose_ir::test_support::bind_test_plan;
@@ -249,7 +250,6 @@ fn union_topn_maps_by_slot_and_keeps_final_order() {
                 L::TableScan(TableScanSpec::new("l", left.clone())),
                 L::TableScan(TableScanSpec::new("r", right.clone())),
             ],
-            all: true,
             schema: out.clone(),
         };
         let input = match projection {
@@ -259,7 +259,6 @@ fn union_topn_maps_by_slot_and_keeps_final_order() {
                         L::TableScan(TableScanSpec::new("l", left.clone())),
                         L::TableScan(TableScanSpec::new("r", right.clone())),
                     ],
-                    all: true,
                     schema: out.with_qualifier("q"),
                 }),
                 exprs,
@@ -456,25 +455,12 @@ fn recursive_size_uses_projected_bytes_domains_and_query_scoped_ctes() {
     let branches = vec![expand.clone(), cte.clone()];
     assert_eq!(
         s.size(&L::Union {
-            inputs: branches.clone(),
-            all: true,
+            inputs: branches,
             schema: cte.schema()
         })
         .est_rows,
         5.
     );
-    for (op, expected) in [(SetOp::Except, 3.), (SetOp::Intersect, 2.)] {
-        assert_eq!(
-            s.size(&L::SetOperation {
-                inputs: branches.clone(),
-                all: false,
-                op,
-                schema: cte.schema()
-            })
-            .est_rows,
-            expected
-        );
-    }
     assert_eq!(
         s.size(&join(expand, cte, JoinType::Cross)).base_rows,
         1_000_000.
@@ -1788,7 +1774,6 @@ fn bounded_property_memo_reuses_proofs_and_falls_back_deterministically() {
     inputs.extend((2..=18).map(top));
     let query = L::Union {
         inputs,
-        all: true,
         schema: fields(&["k"]),
     };
     let (p, trace) = planner.plan_with_choices(&query, 1, true).unwrap();
@@ -1866,41 +1851,49 @@ fn distinct_set_operations_lower_to_parallel_null_safe_joins_while_bag_ops_stay_
     let s2 = schema("r_name", "r_id");
     let s3 = schema("w_name", "w_id");
     let out1 = schema("l_name", "l_id");
-    let out2 = schema("l_name", "l_id");
 
+    let mk_rows = |rows: &[(&str, i64)]| -> Vec<Vec<ScalarValue>> {
+        rows.iter()
+            .map(|&(k, v)| vec![ScalarValue::Utf8(k.into()), ScalarValue::Int64(v)])
+            .collect()
+    };
     let mk_vals = |s: &Schema, rows: &[(&str, i64)]| L::Values {
         schema: s.clone(),
-        rows: rows
-            .iter()
-            .map(|&(k, v)| vec![ScalarValue::Utf8(k.into()), ScalarValue::Int64(v)])
-            .collect(),
+        rows: mk_rows(rows),
     };
     let cfg = ExecutionConfig::default();
     let catalog = HashMap::new();
     let planner = PhysicalPlanner::new(&cfg, &catalog);
 
-    // 1. Chained 3-way EXCEPT/INTERSECT with Distinct inputs (DS87/DS38 shape): must lower to
-    //    LeftAnti/LeftSemi HashJoin with null_equals_null=[true, true] and zero extra post-join
-    //    Distinct nodes.
-    for (op, expected_join) in [
-        (SetOp::Except, JoinType::LeftAnti),
-        (SetOp::Intersect, JoinType::LeftSemi),
-    ] {
+    let null_safe_join = |left: L, right: L, join_type: JoinType| {
+        let ls = left.schema();
+        let rs = right.schema();
+        let filter = goose_ir::combine_conjunction(
+            ls.fields
+                .iter()
+                .zip(&rs.fields)
+                .map(|(l, r)| goose_ir::binary(col_ref(l), BinaryOp::IsNotDistinctFrom, col_ref(r)))
+                .collect(),
+        );
+        L::Join {
+            left: Box::new(left),
+            right: Box::new(right),
+            kind: join_type.into(),
+            on: vec![],
+            filter,
+            schema: ls,
+        }
+    };
+
+    // 1. Chained 3-way EXCEPT/INTERSECT desugared to LeftAnti/LeftSemi with null-safe keys
+    //    (DS87/DS38 shape): must extract null_equals_null=[true, true] and zero extra post-join
+    //    Distinct nodes when left is already distinct.
+    for expected_join in [JoinType::LeftAnti, JoinType::LeftSemi] {
         let a = L::distinct(mk_vals(&s1, &[("a", 1), ("a", 1), ("b", 2), ("c", 3)]));
         let b = L::distinct(mk_vals(&s2, &[("b", 2), ("b", 2)]));
         let c = L::distinct(mk_vals(&s3, &[("c", 3), ("c", 3)]));
-        let inner = L::SetOperation {
-            inputs: vec![a, b],
-            op,
-            all: false,
-            schema: out1.clone(),
-        };
-        let outer = L::SetOperation {
-            inputs: vec![inner, c],
-            op,
-            all: false,
-            schema: out2.clone(),
-        };
+        let inner = null_safe_join(a, b, expected_join);
+        let outer = null_safe_join(inner, c, expected_join);
         let plan = planner.plan(&bind_test_plan(outer)).unwrap();
         let mut joins = 0usize;
         let mut distincts = 0usize;
@@ -1921,8 +1914,14 @@ fn distinct_set_operations_lower_to_parallel_null_safe_joins_while_bag_ops_stay_
             PhysicalPlan::SetOperation { .. } => setops += 1,
             _ => {}
         });
-        assert_eq!(setops, 0, "all=false {op:?} must not use SetOperation");
-        assert_eq!(joins, 2, "3-way {op:?} should produce 2 parallel joins");
+        assert_eq!(
+            setops, 0,
+            "desugared {expected_join:?} must not use SetOperation"
+        );
+        assert_eq!(
+            joins, 2,
+            "3-way {expected_join:?} should produce 2 parallel joins"
+        );
         assert_eq!(
             (distincts, aggs),
             (0, 3),
@@ -1930,42 +1929,38 @@ fn distinct_set_operations_lower_to_parallel_null_safe_joins_while_bag_ops_stay_
         );
     }
 
-    // 2. Non-distinct left input must add a post-join Distinct.
-    let non_distinct = L::SetOperation {
-        inputs: vec![
-            mk_vals(&s1, &[("a", 1), ("a", 1), ("b", 2)]),
-            mk_vals(&s2, &[("b", 2)]),
-        ],
-        op: SetOp::Except,
-        all: false,
-        schema: out1.clone(),
-    };
-    let plan = planner.plan(&non_distinct).unwrap();
-    let mut distincts = 0usize;
+    // 2. Non-distinct left input with outer distinct Aggregate plans a post-join HashAgg(aggs=[]).
+    let non_distinct = L::distinct(null_safe_join(
+        mk_vals(&s1, &[("a", 1), ("a", 1), ("b", 2)]),
+        mk_vals(&s2, &[("b", 2)]),
+        JoinType::LeftAnti,
+    ));
+    let plan = planner.plan(&bind_test_plan(non_distinct)).unwrap();
+    let mut distinct_aggs = 0usize;
     plan.visit(&mut |node| {
-        if matches!(node, PhysicalPlan::Distinct { .. }) {
-            distincts += 1;
+        if matches!(node, PhysicalPlan::HashAgg { aggr_exprs, .. } if aggr_exprs.is_empty()) {
+            distinct_aggs += 1;
         }
     });
-    assert_eq!(distincts, 1);
+    assert_eq!(distinct_aggs, 1);
 
-    // 3. EXCEPT ALL / INTERSECT ALL (all=true) must stay PhysicalPlan::SetOperation and preserve
-    //    exact bag multiplicity.
+    // 3. PhysicalPlan::SetOperation (all=true) continues to preserve exact bag multiplicity.
     for (op, expected_rows) in [(SetOp::Except, 2usize), (SetOp::Intersect, 1usize)] {
-        let bag = L::SetOperation {
+        let plan = PhysicalPlan::SetOperation {
             inputs: vec![
-                mk_vals(&s1, &[("a", 1), ("a", 1), ("b", 2)]),
-                mk_vals(&s2, &[("a", 1)]),
+                PhysicalPlan::Values {
+                    schema: s1.clone(),
+                    rows: mk_rows(&[("a", 1), ("a", 1), ("b", 2)]),
+                },
+                PhysicalPlan::Values {
+                    schema: s2.clone(),
+                    rows: mk_rows(&[("a", 1)]),
+                },
             ],
             op,
             all: true,
             schema: out1.clone(),
         };
-        let plan = planner.plan(&bag).unwrap();
-        assert!(
-            matches!(plan, PhysicalPlan::SetOperation { all: true, .. }),
-            "{op:?} ALL must keep PhysicalPlan::SetOperation"
-        );
         let (batches, _) = Coordinator::execute(&plan, &cfg, &catalog).unwrap();
         let total: usize = batches.iter().map(RowVector::active_rows).sum();
         assert_eq!(total, expected_rows, "{op:?} ALL bag count mismatch");
@@ -2027,27 +2022,45 @@ fn lowered_set_operations_handle_nulls_duplicates_empty_left_and_all_null_right(
                         wrap_distinct: bool| {
             let ls = mk_schema("l_k", "l_v");
             let rs = mk_schema("r_k", "r_v");
-            let os = mk_schema("l_k", "l_v");
             let mut l = L::Values {
-                schema: ls,
+                schema: ls.clone(),
                 rows: left_rows,
             };
             let mut r = L::Values {
-                schema: rs,
+                schema: rs.clone(),
                 rows: right_rows,
             };
             if wrap_distinct {
                 l = L::distinct(l);
                 r = L::distinct(r);
             }
-            let plan = planner
-                .plan(&L::SetOperation {
-                    inputs: vec![l, r],
-                    op,
-                    all: false,
-                    schema: os,
-                })
-                .unwrap();
+            let join_type = match op {
+                SetOp::Intersect => JoinType::LeftSemi,
+                SetOp::Except => JoinType::LeftAnti,
+            };
+            let filter = goose_ir::combine_conjunction(
+                ls.fields
+                    .iter()
+                    .zip(&rs.fields)
+                    .map(|(lf, rf)| {
+                        goose_ir::binary(col_ref(lf), BinaryOp::IsNotDistinctFrom, col_ref(rf))
+                    })
+                    .collect(),
+            );
+            let joined = L::Join {
+                left: Box::new(l),
+                right: Box::new(r),
+                kind: join_type.into(),
+                on: vec![],
+                filter,
+                schema: ls,
+            };
+            let logical = if wrap_distinct {
+                joined
+            } else {
+                L::distinct(joined)
+            };
+            let plan = planner.plan(&bind_test_plan(logical)).unwrap();
             let (batches, _) = Coordinator::execute(&plan, &cfg, &catalog).unwrap();
             collect_sorted(batches)
         };
@@ -2181,22 +2194,33 @@ fn lowered_set_operations_spill_under_tight_memory_preserving_null_equality() {
     ] {
         let ls = mk_schema("lk", "lv");
         let rs = mk_schema("rk", "rv");
-        let os = mk_schema("lk", "lv");
-        let logical = L::SetOperation {
-            inputs: vec![
-                L::distinct(L::Values {
-                    schema: ls,
-                    rows: make_rows(0..2000, true),
-                }),
-                L::distinct(L::Values {
-                    schema: rs,
-                    rows: make_rows(1000..3000, true),
-                }),
-            ],
-            op,
-            all: false,
-            schema: os,
+        let join_type = match op {
+            SetOp::Intersect => JoinType::LeftSemi,
+            SetOp::Except => JoinType::LeftAnti,
         };
+        let filter = goose_ir::combine_conjunction(
+            ls.fields
+                .iter()
+                .zip(&rs.fields)
+                .map(|(lf, rf)| {
+                    goose_ir::binary(col_ref(lf), BinaryOp::IsNotDistinctFrom, col_ref(rf))
+                })
+                .collect(),
+        );
+        let logical = bind_test_plan(L::Join {
+            left: Box::new(L::distinct(L::Values {
+                schema: ls.clone(),
+                rows: make_rows(0..2000, true),
+            })),
+            right: Box::new(L::distinct(L::Values {
+                schema: rs,
+                rows: make_rows(1000..3000, true),
+            })),
+            kind: join_type.into(),
+            on: vec![],
+            filter,
+            schema: ls,
+        });
         let plan = planner.plan(&logical).unwrap();
         let spill_rt: Arc<dyn goose_vector::SpillRuntime> =
             Arc::new(goose_io::DiskSpillRuntime::new(dir.clone()));
@@ -2669,7 +2693,6 @@ fn shared_cte_union_infers_join_key_preference_and_colocates_self_join() {
             make_branch("sales", &sales_schema, "s_cid", "s_year", "s_amt"),
             make_branch("web", &web_schema, "w_cid", "w_year", "w_amt"),
         ],
-        all: true,
         schema: cte_schema.clone(),
     };
     let ref_a = L::Filter {

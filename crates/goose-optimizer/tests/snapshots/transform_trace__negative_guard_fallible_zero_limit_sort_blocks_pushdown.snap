@@ -6,7 +6,7 @@ expression: rendered
 Limit: skip=0, fetch=Some(0)
 │ facts: rows=0 (empty)
 └─ Sort: [(1 / k) ASC NULLS LAST]
-   └─ Union (all=true)
+   └─ UnionAll
       ├─ TableScan: a projection=[*]
       └─ TableScan: b projection=[*]
 
@@ -18,6 +18,6 @@ Limit: skip=0, fetch=Some(0)
 Limit: skip=0, fetch=Some(0)
 │ facts: rows=0 (empty)
 └─ Sort: [(1 / k) ASC NULLS LAST]
-   └─ Union (all=true)
+   └─ UnionAll
       ├─ TableScan: a projection=[*]
       └─ TableScan: b projection=[*]

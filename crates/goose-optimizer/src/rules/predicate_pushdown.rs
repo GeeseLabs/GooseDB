@@ -716,7 +716,7 @@ pub(super) fn existing_filter_nodes(mut plan: &LogicalPlan) -> usize {
                 }
                 plan = input;
             }
-            LogicalPlan::Union { inputs, .. } | LogicalPlan::SetOperation { inputs, .. } => {
+            LogicalPlan::Union { inputs, .. } => {
                 let branch_max = inputs.iter().map(existing_filter_nodes).max().unwrap_or(0);
                 if total > 0 && branch_max > 0 {
                     total += 1;
@@ -1608,8 +1608,15 @@ fn is_cross_side_in_join(
 #[stacksafe::stacksafe]
 fn reserve_set_copies(plan: &LogicalPlan, remaining: &mut usize) -> Result<(), ()> {
     match plan {
-        LogicalPlan::Union { inputs, .. } | LogicalPlan::SetOperation { inputs, .. } => {
+        LogicalPlan::Union { inputs, .. } => {
             *remaining = remaining.checked_sub(inputs.len()).ok_or(())?;
+        }
+        LogicalPlan::Join {
+            kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi | JoinType::LeftAnti),
+            filter: Some(_),
+            ..
+        } => {
+            *remaining = remaining.checked_sub(2).ok_or(())?;
         }
         LogicalPlan::WithCtes { body, .. } => return reserve_set_copies(body, remaining),
         LogicalPlan::Limit { .. } => {
@@ -1618,6 +1625,36 @@ fn reserve_set_copies(plan: &LogicalPlan, remaining: &mut usize) -> Result<(), (
         _ => {}
     }
     plan.try_for_each_child(|child| reserve_set_copies(child, remaining))
+}
+
+fn null_safe_left_to_right_map(
+    filter: Option<&Expr>,
+    ls: &Schema,
+    rs: &Schema,
+) -> (bool, HashMap<usize, usize>) {
+    let mut has_null_safe = false;
+    let mut map = HashMap::new();
+    let Some(expr) = filter else {
+        return (false, map);
+    };
+    for term in split_conjunction(expr.clone()) {
+        if let Expr::BinaryExpr {
+            left,
+            op: BinaryOp::IsNotDistinctFrom,
+            right,
+            ..
+        } = &term
+        {
+            has_null_safe = true;
+            if let Some((l_idx, r_idx)) = goose_ir::properties::equal_slots(left, right, ls, rs)
+                .or_else(|| goose_ir::properties::equal_slots(right, left, ls, rs))
+                && is_substitutable_eq_type(&ls.field(l_idx).data_type)
+            {
+                map.insert(l_idx, r_idx);
+            }
+        }
+    }
+    (has_null_safe, map)
 }
 
 #[expect(
@@ -1634,8 +1671,15 @@ fn push_filter_through(
     known_child_nodes: Option<usize>,
     stats: Option<&dyn goose_ir::StatisticsProvider>,
 ) -> Result<(Transformed<LogicalPlan>, Option<usize>), IrError> {
-    let set_operation = matches!(input, LogicalPlan::SetOperation { .. });
-    if set_operation || matches!(input, LogicalPlan::Union { .. }) {
+    if matches!(
+        input,
+        LogicalPlan::Union { .. }
+            | LogicalPlan::Join {
+                kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi | JoinType::LeftAnti),
+                filter: Some(_),
+                ..
+            }
+    ) {
         let mut remaining = MAX_PROJECTED_PREDICATE_BYTES / predicate_bytes(&predicate);
         if reserve_set_copies(&input, &mut remaining).is_err() {
             return Ok((
@@ -1820,26 +1864,12 @@ fn push_filter_through(
                 next_known,
             ))
         }
-        LogicalPlan::Union {
-            inputs,
-            schema,
-            all,
-        }
-        | LogicalPlan::SetOperation {
-            inputs,
-            schema,
-            all,
-            ..
-        } => {
-            if set_operation && !inputs.iter().all(super::equivalence::plan_is_infallible) {
-                return Ok((Transformed::no(wrap_filter(input, conjuncts)), None));
-            }
+        LogicalPlan::Union { inputs, schema } => {
             let branches: Vec<_> = inputs.iter().map(LogicalPlan::schema).collect();
             let legacy_union_only =
                 !allow_inverse || !inputs.iter().all(|b| analysis.is_safe_plan(b, scope));
             if legacy_union_only {
-                let legacy_eligible = !set_operation
-                    && schema_has_unique_legacy_keys(schema)
+                let legacy_eligible = schema_has_unique_legacy_keys(schema)
                     && branches.iter().all(|b| {
                         b.len() == schema.len()
                             && schema
@@ -1860,11 +1890,10 @@ fn push_filter_through(
                         if legacy_union_only && column_id(e) != Some(f.column_id()) {
                             return None;
                         }
-                        (((!set_operation && *all) || is_substitutable_eq_type(&f.data_type))
-                            && branches
-                                .iter()
-                                .all(|b| branch_column(e, schema, b).is_some()))
-                        .then(|| col_ref(f))
+                        branches
+                            .iter()
+                            .all(|b| branch_column(e, schema, b).is_some())
+                            .then(|| col_ref(f))
                     })
                     .is_some()
             });
@@ -2197,6 +2226,7 @@ fn push_filter_through(
             let mut existing_on: Option<HashSet<_>> = None;
             let mut existing_filter: Option<HashSet<_>> = None;
             let mut legacy_keys: Option<(HashSet<ColumnId>, HashSet<ColumnId>)> = None;
+            let mut null_safe_mirror: Option<(bool, HashMap<usize, usize>)> = None;
 
             for c in conjuncts {
                 let side = columns.side(&c);
@@ -2331,6 +2361,42 @@ fn push_filter_through(
                             if legacy_join_side(&c, lk, rk) != JoinSide::Left {
                                 keep_above.push(c);
                                 continue;
+                            }
+                        }
+                        if matches!(*join_type, JoinType::LeftSemi | JoinType::LeftAnti)
+                            && filter.is_some()
+                        {
+                            let (has_null_safe, ns_map) =
+                                null_safe_mirror.get_or_insert_with(|| {
+                                    null_safe_left_to_right_map(
+                                        filter.as_ref(),
+                                        &columns.left_schema,
+                                        &columns.right_schema,
+                                    )
+                                });
+                            if *has_null_safe {
+                                if !analysis.is_safe_plan(left, scope)
+                                    || !analysis.is_safe_plan(right, scope)
+                                {
+                                    keep_above.push(c);
+                                    continue;
+                                }
+                                if expr_is_infallible(&c, Some(schema))
+                                    && !ns_map.is_empty()
+                                    && let Some(mirrored) = map_columns(&c, |e| {
+                                        let l_idx = slot(e, &columns.left_schema)?;
+                                        let &r_idx = ns_map.get(&l_idx)?;
+                                        Some(col_ref(columns.right_schema.field(r_idx)))
+                                    })
+                                {
+                                    let mut remaining =
+                                        MAX_PROJECTED_PREDICATE_BYTES / predicate_bytes(&mirrored);
+                                    if remaining >= 1
+                                        && reserve_set_copies(right, &mut remaining).is_ok()
+                                    {
+                                        push_right.push(mirrored);
+                                    }
+                                }
                             }
                         }
                         push_left.push(c);
@@ -3090,7 +3156,6 @@ mod tests {
     use goose_ir::Field;
     use goose_ir::ScalarFunc;
     use goose_ir::Schema;
-    use goose_ir::SetOp;
     use goose_ir::TableScanSpec;
     use goose_ir::WindowExpr;
     use goose_ir::WindowFunc;
@@ -4070,15 +4135,20 @@ mod tests {
         let mut tree = LogicalPlan::TableScan(TableScanSpec::new("t", schema.clone()));
         for _ in 0..11 {
             tree = LogicalPlan::Union {
-                all: true,
                 inputs: vec![tree.clone(), tree],
                 schema: schema.clone(),
             };
         }
-        let set = LogicalPlan::SetOperation {
-            op: SetOp::Intersect,
-            all: false,
-            inputs: vec![tree.clone(), tree],
+        let set = LogicalPlan::Join {
+            left: Box::new(tree.clone()),
+            right: Box::new(tree),
+            kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi),
+            on: vec![],
+            filter: Some(goose_ir::binary(
+                col("s"),
+                BinaryOp::IsNotDistinctFrom,
+                col("s"),
+            )),
             schema,
         };
         let predicate = col("s").eq(lit("x".repeat(512 * 1024)));
@@ -4096,38 +4166,62 @@ mod tests {
             LogicalPlan::TableScan(TableScanSpec::new(
                 name,
                 Schema::new(vec![
-                    Field::new(name, DataType::Int64, true),
-                    Field::new("s", DataType::Utf8, true),
-                    Field::new("f", DataType::Float64, true),
+                    Field::new(name, DataType::Int64, true).with_id(goose_ir::next_column_id()),
+                    Field::new("s", DataType::Utf8, true).with_id(goose_ir::next_column_id()),
+                    Field::new("f", DataType::Float64, true).with_id(goose_ir::next_column_id()),
                 ]),
             ))
         };
-        for op in [SetOp::Intersect, SetOp::Except] {
-            for all in [false, true] {
-                let set = LogicalPlan::SetOperation {
-                    op,
-                    all,
-                    inputs: vec![arm("a"), arm("b")],
-                    schema: arm("x").schema(),
-                };
-                let zero = col("f").eq(lit(-0.0f64));
-                let p = filter(
-                    set,
-                    col("x")
-                        .gt(lit(1i64))
-                        .and(col("s").eq(lit("foo")))
-                        .and(zero.clone()),
-                );
-                let res = push(p);
-                let LogicalPlan::Filter { input, predicate } = &res else {
-                    panic!()
-                };
-                assert_eq!(*predicate, zero);
-                for (branch, key) in input.children().into_iter().zip(["a", "b"]) {
-                    assert!(branch.any_expr(&mut |e| e == &col(key).gt(lit(1i64))));
-                    assert!(branch.any_expr(&mut |e| e == &col("s").eq(lit("foo"))));
-                }
-            }
+        for join_type in [JoinType::LeftSemi, JoinType::LeftAnti] {
+            let left = arm("a");
+            let right = arm("b");
+            let ls = left.schema();
+            let rs = right.schema();
+            let key_filter = combine_conjunction(
+                ls.fields
+                    .iter()
+                    .zip(&rs.fields)
+                    .map(|(l, r)| {
+                        goose_ir::binary(col_ref(l), BinaryOp::IsNotDistinctFrom, col_ref(r))
+                    })
+                    .collect(),
+            );
+            let join = LogicalPlan::Join {
+                left: Box::new(left),
+                right: Box::new(right),
+                kind: goose_ir::JoinKind::Regular(join_type),
+                on: vec![],
+                filter: key_filter,
+                schema: ls.clone(),
+            };
+            let set = LogicalPlan::distinct(join);
+            let out_s = set.schema();
+            let zero = goose_ir::cast(col_ref(out_s.field(2)), DataType::Utf8).eq(lit("-0"));
+            let p = filter(
+                set,
+                col_ref(out_s.field(0))
+                    .gt(lit(1i64))
+                    .and(col_ref(out_s.field(1)).eq(lit("foo")))
+                    .and(zero.clone()),
+            );
+            let res = push(p);
+            let LogicalPlan::Filter { input, predicate } = &res else {
+                panic!("expected residual signed-zero filter above aggregate: {res:?}")
+            };
+            assert_eq!(*predicate, zero);
+            let LogicalPlan::Aggregate { input: joined, .. } = input.as_ref() else {
+                panic!("expected aggregate: {res:?}")
+            };
+            let LogicalPlan::Join { left, right, .. } = joined.as_ref() else {
+                panic!("expected join: {res:?}")
+            };
+            assert!(left.any_expr(&mut |e| e == &col_ref(ls.field(0)).gt(lit(1i64))));
+            assert!(left.any_expr(&mut |e| e == &col_ref(ls.field(1)).eq(lit("foo"))));
+            assert!(right.any_expr(&mut |e| e == &col_ref(rs.field(0)).gt(lit(1i64))));
+            assert!(right.any_expr(&mut |e| e == &col_ref(rs.field(1)).eq(lit("foo"))));
+            assert!(!right.any_expr(&mut |e| {
+                e == &goose_ir::cast(col_ref(rs.field(2)), DataType::Utf8).eq(lit("-0"))
+            }));
         }
     }
 
@@ -4966,7 +5060,6 @@ mod tests {
             };
             union_body = LogicalPlan::Union {
                 inputs: vec![leaf, union_body],
-                all: true,
                 schema: ru_schema.clone(),
             };
         }

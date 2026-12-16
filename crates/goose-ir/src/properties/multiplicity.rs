@@ -18,10 +18,10 @@ use super::equal_key_slots;
 use super::is_substitutable_eq_type;
 use super::non_null_domain;
 use super::nullable_domain;
+use crate::BinaryOp;
 use crate::Expr;
 use crate::JoinType;
 use crate::Schema;
-use crate::SetOp;
 
 fn product(a: Option<usize>, b: Option<usize>) -> Option<usize> {
     match (a, b) {
@@ -58,11 +58,34 @@ fn append_side(out: &mut Facts, side: Facts, offset: usize, nullable: bool) {
     }
 }
 
+fn null_safe_key_slots(residual: Option<&Expr>, ls: &Schema, rs: &Schema) -> Vec<(usize, usize)> {
+    let Some(expr) = residual else {
+        return Vec::new();
+    };
+    crate::split_conjunction(expr.clone())
+        .into_iter()
+        .filter_map(|term| {
+            let Expr::BinaryExpr {
+                left,
+                op: BinaryOp::IsNotDistinctFrom,
+                right,
+                ..
+            } = &term
+            else {
+                return None;
+            };
+            super::equal_slots(left, right, ls, rs)
+                .or_else(|| super::equal_slots(right, left, ls, rs))
+        })
+        .collect()
+}
+
 fn semi(
     mut out: Facts,
     other: Facts,
     schema: &Schema,
     keys: impl Iterator<Item = (usize, usize)>,
+    null_safe_keys: impl Iterator<Item = (usize, usize)>,
 ) -> Facts {
     out.min_rows = 0;
     out.ordering.clear();
@@ -78,6 +101,12 @@ fn semi(
             d = d.intersect(other);
         }
         out.tighten_domain(a, d);
+    }
+    for (a, b) in null_safe_keys {
+        let dt = &schema.field(a).data_type;
+        if is_substitutable_eq_type(dt) {
+            out.tighten_domain(a, other.domain_or_all(b, dt));
+        }
     }
     out.propagate_equivalences();
     out
@@ -97,13 +126,24 @@ pub(super) fn join(
     use JoinType::*;
     l.ordering.clear();
     match kind {
-        LeftSemi => return semi(l, r, ls, equal_key_slots(on, &[], ls, rs)),
+        LeftSemi => {
+            return semi(
+                l,
+                r,
+                ls,
+                equal_key_slots(on, &[], ls, rs),
+                null_safe_key_slots(residual, ls, rs).into_iter(),
+            );
+        }
         RightSemi => {
             return semi(
                 r,
                 l,
                 rs,
                 equal_key_slots(on, &[], ls, rs).map(|(a, b)| (b, a)),
+                null_safe_key_slots(residual, ls, rs)
+                    .into_iter()
+                    .map(|(a, b)| (b, a)),
             );
         }
         LeftAnti => {
@@ -190,66 +230,31 @@ pub(super) fn join(
     result
 }
 
-pub(super) fn set(
-    inputs: impl Iterator<Item = Facts>,
-    op: Option<SetOp>,
-    all: bool,
-    schema: &Schema,
-) -> Facts {
+pub(super) fn union(inputs: impl Iterator<Item = Facts>, schema: &Schema) -> Facts {
     let inputs: Vec<_> = inputs.collect();
     let mut min_rows = inputs.first().map_or(0, |p| p.min_rows);
     let mut max_rows = inputs.first().map_or(Some(0), |p| p.max_rows);
     for input in inputs.iter().skip(1) {
-        match op {
-            None => {
-                min_rows = min_rows.saturating_add(input.min_rows);
-                max_rows = max_rows
-                    .zip(input.max_rows)
-                    .and_then(|(a, b)| a.checked_add(b));
-            }
-            Some(SetOp::Intersect) => {
-                min_rows = 0;
-                max_rows = tighter(max_rows, input.max_rows);
-            }
-            Some(SetOp::Except) => {
-                min_rows = if all {
-                    input.max_rows.map_or(0, |n| min_rows.saturating_sub(n))
-                } else {
-                    0
-                };
-            }
-        }
+        min_rows = min_rows.saturating_add(input.min_rows);
+        max_rows = max_rows
+            .zip(input.max_rows)
+            .and_then(|(a, b)| a.checked_add(b));
     }
     let mut out = Facts {
-        min_rows: if all { min_rows } else { min_rows.min(1) },
+        min_rows,
         max_rows,
         ..Facts::default()
     };
-    if op == Some(SetOp::Except) {
-        if let Some(first) = inputs.into_iter().next() {
-            append_side(&mut out, first, 0, false);
-        }
-    } else {
-        for (i, f) in schema.fields.iter().enumerate() {
-            let dt = &f.data_type;
-            if op == Some(SetOp::Intersect) {
-                for input in &inputs {
-                    out.tighten_domain(i, input.domain_or_all(i, dt));
-                }
-            } else {
-                let domain = super::union_domains(
-                    dt,
-                    inputs
-                        .iter()
-                        .filter(|p| !p.is_contradictory())
-                        .map(|p| p.domain_or_all(i, dt)),
-                );
-                out.record_domain(i, domain);
-            }
-        }
-    }
-    if !all {
-        out.set_candidate_keys(vec![(0..schema.len()).collect()]);
+    for (i, f) in schema.fields.iter().enumerate() {
+        let dt = &f.data_type;
+        let domain = super::union_domains(
+            dt,
+            inputs
+                .iter()
+                .filter(|p| !p.is_contradictory())
+                .map(|p| p.domain_or_all(i, dt)),
+        );
+        out.record_domain(i, domain);
     }
     out
 }
@@ -351,7 +356,6 @@ mod tests {
         let union = |inputs| {
             Facts::derive(&LogicalPlan::Union {
                 inputs,
-                all: true,
                 schema: schema.clone(),
             })
         };
@@ -362,21 +366,29 @@ mod tests {
         let p = union(vec![a.clone(), b.clone()]);
         assert!(!p.is_non_null(0));
         assert_eq!(p.domain(0).unwrap().ranges().len(), 2);
-        let set = |op, inputs| {
-            Facts::derive(&LogicalPlan::SetOperation {
-                inputs,
-                op,
-                all: false,
-                schema: schema.clone(),
+        let null_safe_join = |join_type: JoinType, left: LogicalPlan, right: LogicalPlan| {
+            let ls = left.schema();
+            let rs = right.schema();
+            Facts::derive(&LogicalPlan::Join {
+                left: Box::new(left),
+                right: Box::new(right),
+                kind: join_type.into(),
+                on: vec![],
+                filter: Some(crate::binary(
+                    crate::col_ref(ls.field(0)),
+                    BinaryOp::IsNotDistinctFrom,
+                    crate::col_ref(rs.field(0)),
+                )),
+                schema: ls,
             })
         };
-        let p = set(SetOp::Intersect, vec![a.clone(), b.clone()]);
+        let p = null_safe_join(JoinType::LeftSemi, a.clone(), b.clone());
         assert_eq!(p.constants[&0], ScalarValue::Int64(2));
         assert_eq!(
-            set(SetOp::Except, vec![a.clone(), b.clone()]).domains,
+            null_safe_join(JoinType::LeftAnti, a.clone(), b.clone()).domains,
             Facts::derive(&a).domains
         );
-        let p = set(SetOp::Intersect, vec![b, values("x", &[None], false)]);
+        let p = null_safe_join(JoinType::LeftSemi, b, values("x", &[None], false));
         assert!(!p.is_non_null(0) && !p.is_contradictory());
     }
 
@@ -463,34 +475,62 @@ mod tests {
         let v = values("v", &[Some(1), Some(1), Some(1)], false);
         let u = values("v", &[Some(2)], false);
         let schema = v.schema();
-        let plans = vec![v.clone(), u];
-        for (op, all, minimum, maximum, unique) in [
-            (None, true, 4, 4, false),
-            (None, false, 1, 4, true),
-            (Some(SetOp::Except), true, 2, 3, false),
-            (Some(SetOp::Intersect), true, 0, 0, true),
-            (Some(SetOp::Except), false, 0, 3, true),
-            (Some(SetOp::Intersect), false, 0, 0, true),
-        ] {
-            let plan = match op {
-                Some(op) => LogicalPlan::SetOperation {
-                    op,
-                    all,
-                    inputs: plans.clone(),
-                    schema: schema.clone(),
-                },
-                None => LogicalPlan::Union {
-                    all,
-                    inputs: plans.clone(),
-                    schema: schema.clone(),
-                },
-            };
-            let p = Facts::derive(&plan);
-            assert_eq!(
-                (p.min_rows, p.max_rows, p.unique_on(&[0])),
-                (minimum, Some(maximum), unique)
-            );
-        }
+        let plans = vec![v.clone(), u.clone()];
+        let union_all = LogicalPlan::Union {
+            inputs: plans.clone(),
+            schema: schema.clone(),
+        };
+        let p_all = Facts::derive(&union_all);
+        assert_eq!(
+            (p_all.min_rows, p_all.max_rows, p_all.unique_on(&[0])),
+            (4, Some(4), false)
+        );
+        let p_distinct = Facts::derive(&LogicalPlan::distinct(union_all));
+        assert_eq!(
+            (
+                p_distinct.min_rows,
+                p_distinct.max_rows,
+                p_distinct.unique_on(&[0])
+            ),
+            (1, Some(4), true)
+        );
+        let null_safe_semi = LogicalPlan::Join {
+            left: Box::new(v.clone()),
+            right: Box::new(u.clone()),
+            kind: JoinType::LeftSemi.into(),
+            on: vec![],
+            filter: Some(crate::binary(
+                col("v"),
+                BinaryOp::IsNotDistinctFrom,
+                col("v"),
+            )),
+            schema: schema.clone(),
+        };
+        let p_semi = Facts::derive(&null_safe_semi);
+        assert_eq!(
+            (p_semi.min_rows, p_semi.max_rows, p_semi.unique_on(&[0])),
+            (0, Some(0), true)
+        );
+        let p_anti_distinct = Facts::derive(&LogicalPlan::distinct(LogicalPlan::Join {
+            left: Box::new(v.clone()),
+            right: Box::new(u),
+            kind: JoinType::LeftAnti.into(),
+            on: vec![],
+            filter: Some(crate::binary(
+                col("v"),
+                BinaryOp::IsNotDistinctFrom,
+                col("v"),
+            )),
+            schema: schema.clone(),
+        }));
+        assert_eq!(
+            (
+                p_anti_distinct.min_rows,
+                p_anti_distinct.max_rows,
+                p_anti_distinct.unique_on(&[0])
+            ),
+            (0, Some(3), true)
+        );
         let reference = |id| LogicalPlan::CteRef {
             id,
             schema: schema.clone(),

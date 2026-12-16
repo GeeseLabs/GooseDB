@@ -868,21 +868,10 @@ fn estimate_node<'a>(
             }
             CardinalityEstimate { est_rows, ..child }
         }
-        LogicalPlan::SetOperation { inputs, .. } | LogicalPlan::Union { inputs, .. } => {
-            let (op, factor) = match plan {
-                LogicalPlan::SetOperation { op, all, .. } => (
-                    Some(*op),
-                    if *op == crate::SetOp::Intersect && *all {
-                        0.7
-                    } else {
-                        0.5
-                    },
-                ),
-                _ => (None, 1.0),
-            };
-            let bound = set_bound(op, inputs.iter().map(|p| child_estimate(p, ctes)));
+        LogicalPlan::Union { inputs, .. } => {
+            let bound = set_bound(None, inputs.iter().map(|p| child_estimate(p, ctes)));
             CardinalityEstimate {
-                est_rows: (bound.est_rows * factor).max(1.0),
+                est_rows: bound.est_rows.max(1.0),
                 base_rows: bound.base_rows.max(1.0),
             }
         }

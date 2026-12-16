@@ -50,13 +50,15 @@ fn global_aggregate_admission_tracks_growing_state() {
     ] {
         assert!(materializes(&aggregate(func, false)));
     }
-    let set = LogicalPlan::SetOperation {
-        inputs: vec![input],
-        op: goose_ir::SetOp::Intersect,
-        all: true,
+    let union_all = LogicalPlan::Union {
+        inputs: vec![input.clone(), input],
         schema: goose_ir::Schema::empty(),
     };
-    assert!(materializes(&set));
+    assert!(!materializes(&union_all));
+    assert!(materializes(&LogicalPlan::Sort {
+        input: Box::new(union_all),
+        exprs: vec![],
+    }));
 }
 
 #[test]

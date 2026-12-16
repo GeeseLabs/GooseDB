@@ -36,7 +36,6 @@ use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_ir::SetOp;
 use goose_ir::SortExpr;
 use goose_ir::TableScanSpec;
 use goose_ir::WindowExpr;
@@ -1705,25 +1704,113 @@ enum SetKind {
     Except,
 }
 
-fn set_plan(kind: SetKind, all: bool, inputs: &[&str], schema: &Schema) -> LogicalPlan {
-    let inputs = inputs.iter().map(|t| *scan(t, schema)).collect();
-    match kind {
-        SetKind::Union => LogicalPlan::Union {
+fn combine_set_plans(
+    kind: SetKind,
+    all: bool,
+    inputs: Vec<LogicalPlan>,
+    out_schema: &Schema,
+) -> LogicalPlan {
+    if kind == SetKind::Union {
+        let union = LogicalPlan::Union {
             inputs,
-            all,
-            schema: schema.clone(),
-        },
-        SetKind::Intersect | SetKind::Except => LogicalPlan::SetOperation {
-            inputs,
-            op: if kind == SetKind::Intersect {
-                SetOp::Intersect
-            } else {
-                SetOp::Except
-            },
-            all,
-            schema: schema.clone(),
-        },
+            schema: out_schema.clone().with_global_ids(),
+        };
+        return if all {
+            union
+        } else {
+            LogicalPlan::distinct(union)
+        };
     }
+    let join_type = if kind == SetKind::Intersect {
+        JoinType::LeftSemi
+    } else {
+        JoinType::LeftAnti
+    };
+    let mut iter = inputs.into_iter();
+    let mut acc = iter.next().expect("set op needs inputs");
+    for right in iter {
+        let l_schema = acc.schema();
+        let r_schema = right.schema();
+        let out = out_schema.clone().with_global_ids();
+        let key_filter = goose_ir::combine_conjunction(
+            l_schema
+                .fields
+                .iter()
+                .zip(&r_schema.fields)
+                .map(|(l, r)| {
+                    goose_ir::binary(
+                        goose_ir::col_ref(l),
+                        goose_ir::BinaryOp::IsNotDistinctFrom,
+                        goose_ir::col_ref(r),
+                    )
+                })
+                .collect(),
+        );
+        if !all {
+            let join = LogicalPlan::Join {
+                left: Box::new(acc),
+                right: Box::new(right),
+                kind: join_type.into(),
+                on: vec![],
+                filter: key_filter,
+                schema: l_schema.clone(),
+            };
+            acc = LogicalPlan::Aggregate {
+                default_groups: vec![],
+                input: Box::new(join),
+                group_exprs: l_schema.fields.iter().map(goose_ir::col_ref).collect(),
+                aggr_exprs: vec![],
+                schema: out,
+            };
+        } else {
+            let wrap = |plan: LogicalPlan, s: &Schema| {
+                let rn = Field::new("__setop_rn", DataType::Int64, false)
+                    .with_id(goose_ir::next_column_id());
+                let mut ws = s.clone();
+                ws.fields.push(rn.clone());
+                let win = LogicalPlan::Window {
+                    input: Box::new(plan),
+                    window_exprs: vec![goose_ir::WindowExpr {
+                        func: goose_ir::WindowFunc::RowNumber,
+                        args: vec![],
+                        partition_by: s.fields.iter().map(goose_ir::col_ref).collect(),
+                        order_by: vec![],
+                        frame: None,
+                        filter: None,
+                        output_name: "__setop_rn".into(),
+                        data_type: DataType::Int64,
+                    }],
+                    partition_limit: None,
+                    schema: ws.clone(),
+                };
+                (win, rn, ws)
+            };
+            let (lw, l_rn, lws) = wrap(acc, &l_schema);
+            let (rw, r_rn, _) = wrap(right, &r_schema);
+            let join = LogicalPlan::Join {
+                left: Box::new(lw),
+                right: Box::new(rw),
+                kind: join_type.into(),
+                on: vec![(goose_ir::col_ref(&l_rn), goose_ir::col_ref(&r_rn))],
+                filter: key_filter,
+                schema: lws,
+            };
+            acc = LogicalPlan::Project {
+                input: Box::new(join),
+                exprs: l_schema.fields.iter().map(goose_ir::col_ref).collect(),
+                schema: out,
+            };
+        }
+    }
+    acc
+}
+
+fn set_plan(kind: SetKind, all: bool, inputs: &[&str], schema: &Schema) -> LogicalPlan {
+    let inputs = inputs
+        .iter()
+        .map(|t| *scan(t, &schema.clone().with_global_ids()))
+        .collect();
+    combine_set_plans(kind, all, inputs, schema)
 }
 
 /// Reference bag semantics over canonical row keys, folded left to right.
@@ -1927,16 +2014,15 @@ fn set_operations_over_coerced_numeric_and_decimal_branches() {
         (SetKind::Except, true),
         (SetKind::Except, false),
     ] {
-        let plan = LogicalPlan::SetOperation {
-            inputs: vec![cast_narrow.clone(), *scan("wide", &wide)],
-            op: if kind == SetKind::Intersect {
-                SetOp::Intersect
-            } else {
-                SetOp::Except
-            },
+        let plan = combine_set_plans(
+            kind,
             all,
-            schema: wide.clone(),
-        };
+            vec![
+                cast_narrow.clone(),
+                *scan("wide", &wide.clone().with_global_ids()),
+            ],
+            &wide,
+        );
         assert_rows(
             &plan,
             &catalog,

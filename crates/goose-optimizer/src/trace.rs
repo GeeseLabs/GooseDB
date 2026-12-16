@@ -659,7 +659,6 @@ struct PlanInventory {
     sorts: usize,
     ctes: usize,
     subqueries: usize,
-    set_ops: usize,
     non_empty_equivalences: bool,
     any_constants: bool,
     any_bounds: bool,
@@ -732,7 +731,6 @@ fn inspect_plan(
         LogicalPlan::Limit { .. } => inv.limits += 1,
         LogicalPlan::Sort { .. } => inv.sorts += 1,
         LogicalPlan::WithCtes { ctes, .. } => inv.ctes += ctes.len(),
-        LogicalPlan::SetOperation { .. } => inv.set_ops += 1,
         _ => {}
     }
 
@@ -936,10 +934,10 @@ pub fn diagnose_why_not(
             }
         }
         "IntersectInputs" => {
-            if inv.set_ops == 0 {
-                "no SetOperation nodes in plan".to_owned()
+            if inv.joins == 0 {
+                "no Join nodes in plan".to_owned()
             } else {
-                "no eligible INTERSECT/EXCEPT input rewrite matched".to_owned()
+                "no eligible null-safe LeftSemi intersection input rewrite matched".to_owned()
             }
         }
         "PreReorderCommonSubplans" | "CommonSubplans" => {

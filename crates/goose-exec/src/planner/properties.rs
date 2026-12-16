@@ -1080,6 +1080,7 @@ impl JoinAlignment {
     }
 }
 
+#[cfg(test)]
 pub(super) fn align_set(inputs: Vec<P>, n: usize) -> Vec<P> {
     let layouts = inputs
         .iter()
@@ -1480,6 +1481,7 @@ impl Required {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn distinct(schema: &Schema, workers: usize) -> Self {
         Self {
             distinct: true,

@@ -120,7 +120,7 @@ fn explain_reuses_cte_labels_across_definitions_and_references() {
     for label in [
         "├─ CTE 1:\n│  └─ ",
         "├─ CTE 2:\n│  └─ ",
-        "└─ Body:\n   └─ Union (all=true)",
+        "└─ Body:\n   └─ UnionAll",
         "CteRef 1",
         "CteRef 2",
         "├─ SharedCteExec 1:\n│  └─ ",
@@ -291,7 +291,7 @@ SELECT k FROM x UNION ALL SELECT k FROM x";
     {"operator":"Project","attributes":{"exprs":"[column1 AS k]"},"children":[
     {"operator":"Values","attributes":{"rows":"2","schema":"[column1: Int64]"},"children":[]}]}]},
     {"operator":"Body","attributes":{},"children":[
-    {"operator":"Union","attributes":{"all":"true"},"children":[
+    {"operator":"UnionAll","attributes":{},"children":[
     {"operator":"CteRef","attributes":{"id":"1"},"children":[]},
     {"operator":"CteRef","attributes":{"id":"1"},"children":[]}]}]}]}]},
     {"operator":"Physical Plan","attributes":{},"children":[

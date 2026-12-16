@@ -188,14 +188,8 @@ fn trim_union(
         node = input;
         logical = inner;
     }
-    let (
-        PhysicalPlan::Union { inputs, schema },
-        LogicalPlan::Union {
-            inputs: plans,
-            all: true,
-            ..
-        },
-    ) = (node, logical)
+    let (PhysicalPlan::Union { inputs, schema }, LogicalPlan::Union { inputs: plans, .. }) =
+        (node, logical)
     else {
         return child;
     };
@@ -266,7 +260,6 @@ mod tests {
         let logical = top(LogicalPlan::Union {
             inputs: vec![branch("a"), branch("b")],
             schema,
-            all: true,
         });
         let catalog = HashMap::new();
         for workers in [1, 4] {

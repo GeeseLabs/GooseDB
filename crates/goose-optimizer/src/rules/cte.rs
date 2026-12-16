@@ -788,7 +788,7 @@ impl OptimizerRule for SharedCteFilters {
                         m,
                     );
                 }
-                LogicalPlan::Union { inputs, .. } | LogicalPlan::SetOperation { inputs, .. } => {
+                LogicalPlan::Union { inputs, .. } => {
                     let child_split = split_truncated || !restrictions.is_empty();
                     for c in inputs {
                         collect(c, vec![], child_split, fallible_above, m);
@@ -868,8 +868,7 @@ impl OptimizerRule for SharedCteFilters {
                         current = next;
                         plan = input;
                     }
-                    LogicalPlan::Union { inputs, schema, .. }
-                    | LogicalPlan::SetOperation { inputs, schema, .. } => {
+                    LogicalPlan::Union { inputs, schema } => {
                         if predicate_bytes(&current).saturating_mul(inputs.len()) > *bytes {
                             return MAX_CTE_PREDICATE_NODES + 1;
                         }
@@ -1587,8 +1586,7 @@ impl OptimizerRule for SharedCteFilters {
                 | LogicalPlan::Aggregate { .. }
                 | LogicalPlan::Expand { .. }
                 | LogicalPlan::Unnest { .. }
-                | LogicalPlan::Union { .. }
-                | LogicalPlan::SetOperation { .. } => (
+                | LogicalPlan::Union { .. } => (
                     vec![],
                     split_truncated || !restrictions.is_empty(),
                     fallible_above,
@@ -1673,7 +1671,6 @@ mod tests {
                 body: Box::new(LogicalPlan::Union {
                     inputs: vec![site(predicate), site(five.clone())],
                     schema: schema.clone(),
-                    all: true,
                 }),
             };
             TEST_CTE_SITE_INTERVALS.with(|c| c.set(0));
@@ -1732,7 +1729,6 @@ mod tests {
                 body: Box::new(LogicalPlan::Union {
                     inputs: vec![consumer.clone(), consumer],
                     schema,
-                    all: true,
                 }),
             };
             TEST_CTE_REBOUND_COLUMNS.with(|c| c.set(0));
@@ -1810,7 +1806,6 @@ mod tests {
         let body = LogicalPlan::Union {
             inputs: vec![site(renamed.clone()), site(source.clone())],
             schema: source.clone(),
-            all: true,
         };
         TEST_CTE_REBOUND_COLUMNS.with(|c| c.set(0));
         let (out, changed) = SharedCteFilters.optimize(plan(body)).unwrap();
@@ -1835,7 +1830,6 @@ mod tests {
             let body = LogicalPlan::Union {
                 inputs: vec![site(renamed.clone()), site(invalid)],
                 schema: source.clone(),
-                all: true,
             };
             let original = plan(body);
             assert_eq!(
@@ -1855,7 +1849,6 @@ mod tests {
             producer = LogicalPlan::Union {
                 inputs: vec![producer, leaf.clone()],
                 schema: schema.clone(),
-                all: true,
             };
         }
         let plan = LogicalPlan::WithCtes {
@@ -1910,11 +1903,7 @@ mod tests {
                 materialized: true,
                 plan: base,
             }],
-            body: Box::new(LogicalPlan::Union {
-                inputs,
-                schema,
-                all: true,
-            }),
+            body: Box::new(LogicalPlan::Union { inputs, schema }),
         };
         TEST_CTE_DEDUP_COMPARISONS.with(|c| c.set(0));
         let (out, changed) = SharedCteFilters.optimize(plan).unwrap();
@@ -1955,11 +1944,7 @@ mod tests {
                 materialized: true,
                 plan: producer,
             }],
-            body: Box::new(LogicalPlan::Union {
-                inputs,
-                schema,
-                all: true,
-            }),
+            body: Box::new(LogicalPlan::Union { inputs, schema }),
         };
         assert_eq!(
             SharedCteFilters.optimize(plan.clone()).unwrap(),
@@ -1976,7 +1961,6 @@ mod tests {
             schema: schema.clone(),
         };
         let union = |inputs| LogicalPlan::Union {
-            all: true,
             inputs,
             schema: schema.clone(),
         };
@@ -2061,7 +2045,6 @@ mod tests {
                 id,
                 materialized: true,
                 plan: LogicalPlan::Union {
-                    all: true,
                     inputs,
                     schema: schema.clone(),
                 },
@@ -2102,7 +2085,6 @@ mod tests {
                 plan,
             }],
             body: Box::new(LogicalPlan::Union {
-                all: true,
                 inputs: vec![r.clone(), r],
                 schema,
             }),
@@ -2248,7 +2230,6 @@ mod tests {
         let branch = LogicalPlan::TableScan(goose_ir::TableScanSpec::new("t", schema.clone()));
         let union = LogicalPlan::Union {
             inputs: vec![branch; 4096],
-            all: true,
             schema: schema.clone(),
         };
         let predicate = col("s").eq(lit("a".repeat(1024 * 1024)));
@@ -2379,7 +2360,6 @@ mod tests {
                         c2_pred,
                     ),
                 ],
-                all: true,
                 schema,
             }),
         };
@@ -2455,7 +2435,6 @@ mod tests {
             }],
             body: Box::new(LogicalPlan::Union {
                 inputs: vec![filter(consumer(), proj_c1), filter(consumer(), proj_c2)],
-                all: true,
                 schema: proj_schema,
             }),
         };
@@ -3082,7 +3061,6 @@ mod tests {
                 materialized: true,
                 plan: LogicalPlan::Union {
                     inputs: vec![u_left, u_right],
-                    all: true,
                     schema: u_schema.clone(),
                 },
             }],

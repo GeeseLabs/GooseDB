@@ -767,7 +767,6 @@ impl<'a> Facts<'a> {
                 self.collect(right, scope, root, true, view.child(1));
             }
             LogicalPlan::Union { .. }
-            | LogicalPlan::SetOperation { .. }
             | LogicalPlan::Sort { .. }
             | LogicalPlan::Limit { .. }
             | LogicalPlan::Window { .. }
@@ -980,9 +979,6 @@ fn rename_constraint(p: Expr, target: &Expr) -> Expr {
     .unwrap()
     .data
 }
-pub(super) fn plan_is_infallible(plan: &LogicalPlan) -> bool {
-    plan_is_infallible_in_scope(plan, &Scope::new())
-}
 
 pub(super) fn join_exprs_safe(
     left: &Schema,
@@ -1003,18 +999,6 @@ pub(super) fn join_exprs_safe(
                 _ => false,
             }
     }) && filter.is_none_or(|f| expr_is_infallible(f, Some(&left.merge(right))))
-}
-
-#[stacksafe::stacksafe]
-pub(super) fn plan_is_infallible_in_scope(plan: &LogicalPlan, scope: &Scope) -> bool {
-    if matches!(plan, LogicalPlan::WithCtes { .. }) {
-        return LogicalProperties::in_scope(plan, scope).infallible;
-    }
-    node_is_infallible(plan, scope)
-        && plan
-            .children()
-            .into_iter()
-            .all(|child| plan_is_infallible_in_scope(child, scope))
 }
 
 #[stacksafe::stacksafe]
@@ -1074,6 +1058,18 @@ pub(super) fn node_is_structurally_infallible(plan: &LogicalPlan, cte_safe: &Saf
                 && aggr_exprs.iter().all(|e| e == &goose_ir::count_star())
                 && group_exprs.iter().all(Expr::is_infallible)
         }
+        LogicalPlan::Window {
+            window_exprs,
+            partition_limit: None,
+            ..
+        } => window_exprs.iter().all(|w| {
+            w.func.is_rank()
+                && w.args.is_empty()
+                && w.filter.is_none()
+                && w.frame.is_none()
+                && w.order_by.is_empty()
+                && w.partition_by.iter().all(Expr::is_infallible)
+        }),
         LogicalPlan::CteRef { id, schema } => {
             cte_safe.get(id).is_some_and(|p| safe_replay(p, schema))
         }
@@ -1165,6 +1161,24 @@ pub(super) fn node_is_infallible(plan: &LogicalPlan, scope: &Scope) -> bool {
                 && group_exprs
                     .iter()
                     .all(|e| expr_is_infallible(e, Some(&input.schema_ref())))
+        }
+        LogicalPlan::Window {
+            input,
+            window_exprs,
+            partition_limit: None,
+            ..
+        } => {
+            let source = input.schema_ref();
+            window_exprs.iter().all(|w| {
+                w.func.is_rank()
+                    && w.args.is_empty()
+                    && w.filter.is_none()
+                    && w.frame.is_none()
+                    && w.order_by.is_empty()
+                    && w.partition_by
+                        .iter()
+                        .all(|e| expr_is_infallible(e, Some(&source)))
+            })
         }
         _ => false,
     }
@@ -1465,16 +1479,13 @@ fn substitute_constant_columns(
         let rewritten: Transformed<LogicalPlan> = match &mut plan {
             // Even an empty branch can prevent a filter from entering a fallible
             // sibling. Check all branches before changing the set of inputs.
-            LogicalPlan::Union {
-                inputs,
-                all,
-                schema,
-            } if allow_ineq
-                && child_props.iter().zip(&child_safes).all(|(prop, safe)| {
-                    #[cfg(test)]
-                    TEST_UNION_BRANCH_CHECKS.with(|c| c.set(c.get() + 1));
-                    prop.infallible || *safe
-                }) =>
+            LogicalPlan::Union { inputs, schema }
+                if allow_ineq
+                    && child_props.iter().zip(&child_safes).all(|(prop, safe)| {
+                        #[cfg(test)]
+                        TEST_UNION_BRANCH_CHECKS.with(|c| c.set(c.get() + 1));
+                        prop.infallible || *safe
+                    }) =>
             {
                 let orig_len = inputs.len();
                 let mut kept_inputs = Vec::with_capacity(orig_len);
@@ -1503,8 +1514,6 @@ fn substitute_constant_columns(
                     Transformed::yes(empty)
                 } else if kept_inputs.len() == 1 {
                     // A one-input union still supplies the output column identities.
-                    let distinct = !*all;
-                    *all = true;
                     let only_prop = kept_props.pop().unwrap();
                     let only_direct = kept_directs.pop().unwrap();
                     let unwrapped = kept_inputs[0].schema() == *schema
@@ -1530,17 +1539,9 @@ fn substitute_constant_columns(
                     } else {
                         DirectConsts::new()
                     };
-                    if distinct {
-                        let dist = LogicalPlan::distinct(single);
-                        custom_props =
-                            Some(LogicalProperties::from_children(&dist, vec![single_prop]));
-                        custom_direct = Some(DirectConsts::new());
-                        Transformed::yes(dist)
-                    } else {
-                        custom_props = Some(single_prop);
-                        custom_direct = Some(single_direct);
-                        Transformed::yes(single)
-                    }
+                    custom_props = Some(single_prop);
+                    custom_direct = Some(single_direct);
+                    Transformed::yes(single)
                 } else {
                     *inputs = kept_inputs;
                     custom_props = Some(LogicalProperties::from_children(&plan, kept_props));
@@ -2225,8 +2226,20 @@ fn check_enforced(
             }
             result
         }
-        LogicalPlan::Union { inputs, schema, .. }
-        | LogicalPlan::SetOperation { inputs, schema, .. } => {
+        LogicalPlan::Join {
+            left,
+            kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi | JoinType::LeftAnti),
+            ..
+        } => enforced_in_scope(
+            left,
+            proof,
+            scope,
+            pending_ctes,
+            cached_scope,
+            active_layer,
+            state,
+        ),
+        LogicalPlan::Union { inputs, schema } => {
             if inputs.is_empty() {
                 return Enforced::No;
             }
@@ -2744,7 +2757,6 @@ impl CteBlockAnalysis {
             | LogicalPlan::Project { schema, .. }
             | LogicalPlan::Aggregate { schema, .. }
             | LogicalPlan::Union { schema, .. }
-            | LogicalPlan::SetOperation { schema, .. }
             | LogicalPlan::Values { schema, .. }
             | LogicalPlan::Window { schema, .. }
             | LogicalPlan::Expand { schema, .. }
@@ -2841,7 +2853,6 @@ fn is_boundary_node(p: &LogicalPlan) -> bool {
     matches!(
         p,
         LogicalPlan::Union { .. }
-            | LogicalPlan::SetOperation { .. }
             | LogicalPlan::Sort { .. }
             | LogicalPlan::Limit { .. }
             | LogicalPlan::Window { .. }
@@ -3570,10 +3581,7 @@ fn derive_enforced_state(
                 pending: DeferredList::default(),
             }
         }
-        LogicalPlan::Aggregate { .. }
-        | LogicalPlan::Expand { .. }
-        | LogicalPlan::Union { .. }
-        | LogicalPlan::SetOperation { .. } => {
+        LogicalPlan::Aggregate { .. } | LogicalPlan::Expand { .. } | LogicalPlan::Union { .. } => {
             let any_f = child_states.iter().any(|s| s.has_any_filter);
             let all_opaque = any_f.then(|| Rc::new(vec![true; out_schema.len()]));
             EnforcedFacts {
@@ -4992,7 +5000,6 @@ mod tests {
             let union = LogicalPlan::Union {
                 inputs,
                 schema: schema.clone(),
-                all: true,
             };
             TEST_UNION_BRANCH_CHECKS.with(|c| c.set(0));
             let out = substitute_constant_columns(union).unwrap();
@@ -5280,7 +5287,6 @@ mod tests {
             let plan = LogicalPlan::Union {
                 inputs: vec![branch; 4096],
                 schema: schema.clone(),
-                all: true,
             };
             TEST_ENFORCED_BRANCHES.set(0);
             TEST_ENFORCED_VISITS.set(0);
@@ -5321,19 +5327,23 @@ mod tests {
         let union = LogicalPlan::Union {
             inputs: vec![q.clone(), q.clone()],
             schema: q.schema(),
-            all: true,
         };
         let wide = LogicalPlan::Union {
             inputs: vec![q.clone(); 256],
             schema: q.schema(),
-            all: true,
         };
-        let set = LogicalPlan::SetOperation {
-            inputs: vec![q.clone(), q.clone()],
+        let set = LogicalPlan::distinct(LogicalPlan::Join {
+            left: Box::new(q.clone()),
+            right: Box::new(q.clone()),
+            kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi),
+            on: vec![],
+            filter: Some(goose_ir::binary(
+                col_ref(q.schema_ref().field(0)),
+                BinaryOp::IsNotDistinctFrom,
+                col_ref(q.schema_ref().field(0)),
+            )),
             schema: q.schema(),
-            all: false,
-            op: goose_ir::SetOp::Intersect,
-        };
+        });
         let distinct = LogicalPlan::distinct(q.clone());
         let sort = LogicalPlan::Sort {
             input: Box::new(q.clone()),
@@ -5489,7 +5499,6 @@ mod tests {
         let schema = arm(1i64).schema();
         let grouped = LogicalPlan::Aggregate {
             input: Box::new(LogicalPlan::Union {
-                all: true,
                 inputs: vec![arm(1), arm(5)],
                 schema: schema.clone(),
             }),
@@ -5572,10 +5581,11 @@ mod tests {
         for p in [dead.clone(), join] {
             assert!(infer(p).is_empty_values());
         }
-        let union = |inputs| LogicalPlan::Union {
-            all: false,
-            inputs,
-            schema: t.schema(),
+        let union = |inputs| {
+            LogicalPlan::distinct(LogicalPlan::Union {
+                inputs,
+                schema: t.schema(),
+            })
         };
         assert!(infer(union(vec![dead, t.clone()])).is_distinct_aggregate());
         let fail = filter(
@@ -6081,7 +6091,6 @@ mod tests {
         let dt_union_schema = dt_b1.schema();
         let dt_union = LogicalPlan::Union {
             inputs: vec![dt_b1, make_dt_branch()],
-            all: true,
             schema: dt_union_schema,
         };
         let dt_with = LogicalPlan::WithCtes {
@@ -6716,7 +6725,6 @@ mod tests {
         );
         let union_side = LogicalPlan::Union {
             inputs: vec![b1, b2],
-            all: true,
             schema: u_schema,
         };
         let left_u = filter(
@@ -7074,7 +7082,6 @@ mod tests {
         };
         let ux_union = LogicalPlan::Union {
             inputs: vec![mk_ux_branch("ux1"), mk_ux_branch("ux2")],
-            all: true,
             schema: ux_schema,
         };
         let uy_left = filter(
