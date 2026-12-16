@@ -58,10 +58,12 @@ use goose_optimizer::OptimizerRule;
 use goose_optimizer::rules;
 use goose_optimizer::verify::Phase;
 use goose_optimizer::verify::verify_plan;
+use goose_test_utils::comparison::canonical_text;
 use goose_test_utils::eval_oracle;
 use goose_test_utils::fixtures::SplitMixRng;
 use goose_test_utils::fixtures::concat_batches_to_rows;
 use goose_test_utils::fixtures::normalize_for_plan;
+use goose_test_utils::fixtures::plan_is_ordered;
 use goose_test_utils::fixtures::row_batch;
 use goose_test_utils::sql_fixture::SqlFixture;
 
@@ -90,6 +92,29 @@ const ABLATION_RULES: &[&str] = &[
 enum Outcome {
     Rows(Vec<Vec<String>>),
     Error(ErrorCode),
+}
+
+/// Strict cell formatting for differential comparison: distinguishes `-0.0` vs `+0.0` (exact
+/// IEEE-754 bits for all finite/infinite floats) while canonicalizing `NaN` payloads to `"NaN"`.
+fn format_scalar_strict(value: &ScalarValue) -> String {
+    match value {
+        ScalarValue::Float64(v) if v.is_nan() => "NaN".to_owned(),
+        ScalarValue::Float32(v) if v.is_nan() => "NaN".to_owned(),
+        ScalarValue::Float64(v) => format!("{v:?}@{:016x}", v.to_bits()),
+        ScalarValue::Float32(v) => format!("{v:?}@{:08x}", v.to_bits()),
+        other => canonical_text(other),
+    }
+}
+
+fn normalize_strict(plan: &LogicalPlan, rows: Vec<Vec<ScalarValue>>) -> Vec<Vec<String>> {
+    let mut formatted: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| row.iter().map(format_scalar_strict).collect())
+        .collect();
+    if !plan_is_ordered(plan) {
+        formatted.sort();
+    }
+    formatted
 }
 
 fn int(v: Option<i64>) -> ScalarValue {
@@ -331,29 +356,33 @@ fn register_fixture_tables(ctx: &mut SessionContext) {
     register_table(ctx, "t_empty", &[]);
 }
 
+fn execute_logical_raw(
+    ctx: &SessionContext,
+    plan: &LogicalPlan,
+) -> Result<Vec<Vec<ScalarValue>>, ErrorCode> {
+    let catalog = ctx
+        .catalog_for_plan_tables(&plan.referenced_tables(), false)
+        .map_err(|e| e.code)?;
+    let planner = PhysicalPlanner::new_with_stats(ctx.config(), &catalog, Some(ctx));
+    let physical = planner.plan(plan).map_err(|e| e.code)?;
+    let (batches, _) = ctx
+        .execute_physical(goose_dataframe::context::StatementPlan::standalone(
+            &physical,
+        ))
+        .map_err(|e| e.code)?;
+    Ok(concat_batches_to_rows(Arc::new(plan.schema()), &batches)
+        .expect("concat_batches_to_rows failed on executed batches"))
+}
+
 fn execute_logical(
     ctx: &SessionContext,
     plan: &LogicalPlan,
     ordered_plan: &LogicalPlan,
 ) -> Outcome {
-    let catalog = match ctx.catalog_for_plan_tables(&plan.referenced_tables(), false) {
-        Ok(c) => c,
-        Err(e) => return Outcome::Error(e.code),
-    };
-    let planner = PhysicalPlanner::new_with_stats(ctx.config(), &catalog, Some(ctx));
-    let physical = match planner.plan(plan) {
-        Ok(p) => p,
-        Err(e) => return Outcome::Error(e.code),
-    };
-    let (batches, _) = match ctx.execute_physical(
-        goose_dataframe::context::StatementPlan::standalone(&physical),
-    ) {
-        Ok(res) => res,
-        Err(e) => return Outcome::Error(e.code),
-    };
-    let rows = concat_batches_to_rows(Arc::new(plan.schema()), &batches)
-        .expect("concat_batches_to_rows failed on executed batches");
-    Outcome::Rows(normalize_for_plan(ordered_plan, rows))
+    match execute_logical_raw(ctx, plan) {
+        Ok(rows) => Outcome::Rows(normalize_strict(ordered_plan, rows)),
+        Err(code) => Outcome::Error(code),
+    }
 }
 
 type RuleEntry = (&'static str, fn() -> Box<dyn OptimizerRule>);
@@ -475,23 +504,34 @@ fn check_seed(
     } else {
         bound.clone()
     };
-    let expected = execute_logical(ctx_1d, &unopt_plan, &bound);
+    let unopt_raw = execute_logical_raw(ctx_1d, &unopt_plan);
+    let expected = match &unopt_raw {
+        Ok(rows) => Outcome::Rows(normalize_strict(&bound, rows.clone())),
+        Err(code) => Outcome::Error(*code),
+    };
     match &expected {
         Outcome::Rows(_) => stats.row_queries += 1,
         Outcome::Error(_) => stats.error_queries += 1,
     }
 
     // Arm 1b: Independent row-interpreter oracle on the raw bound plan (skips only fallible
-    // short-circuit queries where eval_oracle evaluates both operands eagerly).
+    // short-circuit queries where eval_oracle evaluates both operands eagerly). Compares using
+    // SQL value equality (`normalize_for_plan`) because HashAggregate canonicalizes `-0.0` group
+    // keys to `+0.0` while all engine-vs-engine arms above/below enforce bit-exact `-0.0` vs
+    // `+0.0`.
     if !query.has_fallible_short_circuit {
         stats.oracle_checked += 1;
         let oracle_out = match eval_oracle(&bound, ctx_1d) {
             Ok(rows) => Outcome::Rows(normalize_for_plan(&bound, rows)),
             Err(e) => Outcome::Error(e.code),
         };
-        if oracle_out != expected {
+        let expected_sql = match unopt_raw {
+            Ok(rows) => Outcome::Rows(normalize_for_plan(&bound, rows)),
+            Err(code) => Outcome::Error(code),
+        };
+        if oracle_out != expected_sql {
             return Err(format!(
-                "ORACLE vs UNOPTIMIZED MISMATCH (seed={}, family={})\nSQL:\n{}\nORACLE: {oracle_out:?}\nUNOPT:  {expected:?}\nBOUND PLAN:\n{}",
+                "ORACLE vs UNOPTIMIZED MISMATCH (seed={}, family={})\nSQL:\n{}\nORACLE: {oracle_out:?}\nUNOPT:  {expected_sql:?}\nBOUND PLAN:\n{}",
                 query.seed,
                 query.family.as_str(),
                 query.sql,
@@ -557,6 +597,20 @@ fn check_seed(
     })?;
     if opt2 != full_opt {
         stats.non_fixpoint_plans += 1;
+        if GlobalContext::global()
+            .env_var("GOOSE_OPT_FUZZ_SHOW_NON_FIXPOINT")
+            .is_some()
+            && stats.non_fixpoint_plans <= 3
+        {
+            eprintln!(
+                "NON-FIXPOINT SAMPLE (seed={}, family={}):\nSQL: {}\nOPT1:\n{}\nOPT2:\n{}",
+                query.seed,
+                query.family.as_str(),
+                query.sql,
+                full_opt.display_tree(),
+                opt2.display_tree()
+            );
+        }
         let opt2_out = execute_logical(ctx_1d, &opt2, &bound);
         if opt2_out != expected {
             return Err(format!(
@@ -759,7 +813,9 @@ fn run_fuzz_batch(seed_base: u64, count: usize) {
     );
 }
 
-/// Verifies that the seeded SQL generator is deterministic and covers every query family.
+/// Verifies that the seeded SQL generator is deterministic, covers every query family, and the
+/// strict differential comparator distinguishes `-0.0` vs `+0.0`, canonicalizes `NaN`, and
+/// strictly separates `Rows` vs `Error` outcomes.
 #[test]
 fn sql_metamorphic_fuzzer_is_deterministic() {
     let a = generate_query(42);
@@ -774,6 +830,26 @@ fn sql_metamorphic_fuzzer_is_deterministic() {
         *seen.entry(q.family).or_insert(0usize) += 1;
     }
     assert_eq!(seen.len(), QueryFamily::ALL.len());
+
+    // Strict float & error outcome invariants.
+    assert_ne!(
+        format_scalar_strict(&ScalarValue::Float64(-0.0)),
+        format_scalar_strict(&ScalarValue::Float64(0.0)),
+        "strict oracle must distinguish -0.0 from +0.0"
+    );
+    assert_eq!(
+        format_scalar_strict(&ScalarValue::Float64(f64::NAN)),
+        format_scalar_strict(&ScalarValue::Float64(f64::from_bits(0x7ff8_0000_0000_0001))),
+        "strict oracle must canonicalize NaN payloads"
+    );
+    assert_ne!(
+        Outcome::Rows(vec![]),
+        Outcome::Error(ErrorCode::DivisionByZero)
+    );
+    assert_ne!(
+        Outcome::Error(ErrorCode::DivisionByZero),
+        Outcome::Error(ErrorCode::TypeMismatch)
+    );
 }
 
 /// Fast deterministic CI gate: 300 seeds across all 9 query families (overrideable via
