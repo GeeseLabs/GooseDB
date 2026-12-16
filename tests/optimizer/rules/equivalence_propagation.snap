@@ -1,0 +1,94 @@
+---
+source: crates/goose-test-utils/tests/optimizer_rule_snapshots.rs
+---
+== positive_propagate_constant_across_inner_join_equality
+SELECT d.id, f.qty
+FROM dim d
+JOIN fact f ON d.id = f.k
+WHERE d.id = 1
+ORDER BY d.id, f.qty NULLS LAST
+---- optimized
+Sort: [id ASC NULLS LAST, qty ASC NULLS LAST]
+└─ Project: [1 AS id, qty]
+   └─ Join (Inner): on=[id = k]
+      ├─ Filter: (id = 1)
+      │  └─ TableScan: dim projection=[id], filters=[(id = 1)]
+      └─ Filter: (k = 1)
+         └─ TableScan: fact projection=[k, qty], filters=[(k = 1)]
+
+
+== positive_propagate_range_bound_across_inner_join_equality
+SELECT d.id, f.qty
+FROM dim d
+JOIN fact f ON d.id = f.k
+WHERE d.id >= 2
+ORDER BY d.id, f.qty NULLS LAST
+---- optimized
+Sort: [id ASC NULLS LAST, qty ASC NULLS LAST]
+└─ Project: [id, qty]
+   └─ Join (Inner): on=[k = id]
+      ├─ Filter: (k >= 2)
+      │  └─ TableScan: fact projection=[k, qty], filters=[(k >= 2)]
+      └─ Filter: (id >= 2)
+         └─ TableScan: dim projection=[id], filters=[(id >= 2)]
+
+
+== positive_propagate_transitive_range_across_three_way_join
+SELECT d.id, f.qty, m.val
+FROM dim d
+JOIN fact f ON d.id = f.k
+JOIN metrics m ON f.k = m.grp
+WHERE d.id >= 2
+ORDER BY d.id, f.qty NULLS LAST, m.val NULLS LAST
+---- optimized
+Sort: [id ASC NULLS LAST, qty ASC NULLS LAST, val ASC NULLS LAST]
+└─ Project: [id, qty, val]
+   └─ Join (Inner): on=[k = grp]
+      ├─ Join (Inner): on=[k = id]
+      │  ├─ Filter: (k >= 2)
+      │  │  └─ TableScan: fact projection=[k, qty], filters=[(k >= 2)]
+      │  └─ Filter: (id >= 2)
+      │     └─ TableScan: dim projection=[id], filters=[(id >= 2)]
+      └─ Filter: (grp >= 2)
+         └─ TableScan: metrics projection=[grp, val], filters=[(grp >= 2)]
+
+
+== positive_eliminate_redundant_is_not_null_implied_by_equality
+SELECT k, qty
+FROM fact
+WHERE k = 1 AND k IS NOT NULL
+ORDER BY qty NULLS LAST
+---- optimized
+Sort: [qty ASC NULLS LAST]
+└─ Project: [1 AS k, qty]
+   └─ Filter: (k = 1)
+      └─ TableScan: fact projection=[k, qty], filters=[(k = 1)]
+
+
+== negative_float_equality_does_not_substitute_signed_zero_key
+SELECT d.id, d.fkey, f.qty
+FROM dim d
+JOIN fact f ON d.fkey = f.fkey
+WHERE d.fkey = 0.0
+ORDER BY d.id, f.qty NULLS LAST
+---- optimized
+Sort: [id ASC NULLS LAST, qty ASC NULLS LAST]
+└─ Project: [id, fkey, qty]
+   └─ Join (Inner): on=[fkey = fkey]
+      ├─ TableScan: fact projection=[qty, fkey]
+      └─ Filter: (fkey = 0)
+         └─ TableScan: dim projection=[id, fkey], filters=[(fkey = 0)]
+
+
+== negative_left_join_nullable_side_constant_not_propagated_to_left
+SELECT d.id, f.qty
+FROM dim d
+LEFT JOIN fact f ON d.id = f.k AND f.k = 1
+ORDER BY d.id NULLS LAST, f.qty NULLS LAST
+---- optimized
+Sort: [id ASC NULLS LAST, qty ASC NULLS LAST]
+└─ Project: [id, qty]
+   └─ Join (Left): on=[id = k]
+      ├─ TableScan: dim projection=[id]
+      └─ Filter: (k = 1)
+         └─ TableScan: fact projection=[k, qty], filters=[(k = 1)]

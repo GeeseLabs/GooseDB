@@ -1,0 +1,94 @@
+---
+source: crates/goose-test-utils/tests/optimizer_rule_snapshots.rs
+---
+== positive_inline_single_use_aggregate_cte
+WITH s AS (
+  SELECT k, SUM(qty) AS total FROM fact GROUP BY k
+)
+SELECT k, total
+FROM s
+WHERE k IS NOT NULL
+ORDER BY k
+---- optimized
+Sort: [k ASC NULLS LAST]
+└─ Project: [k, SUM(qty) AS total]
+   └─ Aggregate: groupBy=[[k]], aggr=[[SUM(qty)]]
+      └─ Filter: (k IS NOT NULL)
+         └─ TableScan: fact projection=[k, qty], filters=[(k IS NOT NULL)]
+
+
+== positive_inline_multi_use_simple_scan_cte
+WITH d AS (
+  SELECT id, region FROM dim WHERE id IS NOT NULL
+)
+SELECT a.id, b.region
+FROM d a
+JOIN d b ON a.id = b.id
+ORDER BY a.id, b.region NULLS LAST
+---- optimized
+Sort: [id ASC NULLS LAST, region ASC NULLS LAST]
+└─ Project: [id, region]
+   └─ Join (Inner): on=[id = id]
+      ├─ Filter: (id IS NOT NULL)
+      │  └─ TableScan: dim projection=[id], filters=[(id IS NOT NULL)]
+      └─ Filter: (id IS NOT NULL)
+         └─ TableScan: dim projection=[id, region], filters=[(id IS NOT NULL)]
+
+
+== positive_inline_chained_single_use_ctes
+WITH base AS (
+  SELECT k, qty FROM fact WHERE qty IS NOT NULL
+),
+agg AS (
+  SELECT k, SUM(qty) AS total FROM base GROUP BY k
+)
+SELECT k, total
+FROM agg
+WHERE k IS NOT NULL
+ORDER BY k
+---- optimized
+Sort: [k ASC NULLS LAST]
+└─ Project: [k, SUM(qty) AS total]
+   └─ Aggregate: groupBy=[[k]], aggr=[[SUM(qty)]]
+      └─ Filter: ((qty IS NOT NULL) AND (k IS NOT NULL))
+         └─ TableScan: fact projection=[k, qty], filters=[(qty IS NOT NULL), (k IS NOT NULL)]
+
+
+== negative_materialized_single_use_cte_kept
+WITH s AS MATERIALIZED (
+  SELECT k, SUM(qty) AS total FROM fact GROUP BY k
+)
+SELECT k, total
+FROM s
+ORDER BY k NULLS LAST
+---- optimized
+WithCtes
+├─ CTE 1:
+│  └─ Project: [k, SUM(qty) AS total]
+│     └─ Aggregate: groupBy=[[k]], aggr=[[SUM(qty)]]
+│        └─ TableScan: fact projection=[k, qty]
+└─ Body:
+   └─ Sort: [k ASC NULLS LAST]
+      └─ CteRef 1
+
+
+== negative_multi_use_aggregate_cte_kept_shared
+WITH s AS (
+  SELECT k, SUM(qty) AS total FROM fact GROUP BY k
+)
+SELECT a.k, a.total + b.total AS combined
+FROM s a
+JOIN s b ON a.k = b.k
+ORDER BY a.k
+---- optimized
+WithCtes
+├─ CTE 1:
+│  └─ Project: [k, SUM(qty) AS total]
+│     └─ Aggregate: groupBy=[[k]], aggr=[[SUM(qty)]]
+│        └─ TableScan: fact projection=[k, qty]
+└─ Body:
+   └─ Sort: [k ASC NULLS LAST]
+      └─ Project: [k, (total + total) AS combined]
+         └─ Join (Inner): on=[k = k]
+            ├─ CteRef 1
+            └─ CteRef 1

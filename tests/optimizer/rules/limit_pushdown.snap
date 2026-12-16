@@ -1,0 +1,90 @@
+---
+source: crates/goose-test-utils/tests/optimizer_rule_snapshots.rs
+---
+== positive_limit_pushes_into_unfiltered_table_scan
+SELECT k, qty
+FROM fact
+LIMIT 3
+---- optimized
+Limit: skip=0, fetch=Some(3)
+└─ TableScan: fact projection=[k, qty], limit=3
+
+
+== positive_limit_pushes_through_infallible_project_to_sort
+SELECT t.k, COALESCE(t.qty, 0) AS qty_nz
+FROM (SELECT k, qty FROM fact ORDER BY qty DESC NULLS LAST, k NULLS LAST) t
+LIMIT 3
+---- optimized
+Project: [k, COALESCE(qty, 0) AS qty_nz]
+└─ Limit: skip=0, fetch=Some(3)
+   └─ Sort: [qty DESC NULLS LAST, k ASC NULLS LAST]
+      └─ Project: [k, qty]
+         └─ TableScan: fact projection=[k, qty]
+
+
+== positive_ordered_limit_bounds_union_all_branches
+SELECT id, tag FROM dim
+UNION ALL
+SELECT k, flag FROM fact
+ORDER BY id NULLS LAST, tag NULLS LAST
+LIMIT 4
+---- optimized
+Limit: skip=0, fetch=Some(4)
+└─ Sort: [id ASC NULLS LAST, tag ASC NULLS LAST]
+   └─ UnionAll
+      ├─ Limit: skip=0, fetch=Some(4)
+      │  └─ Sort: [id ASC NULLS LAST, tag ASC NULLS LAST]
+      │     └─ TableScan: dim projection=[id, tag]
+      └─ Limit: skip=0, fetch=Some(4)
+         └─ Sort: [k ASC NULLS LAST, flag ASC NULLS LAST]
+            └─ TableScan: fact projection=[k, flag]
+
+
+== positive_offset_plus_fetch_bounds_union_all_branches
+SELECT id FROM dim
+UNION ALL
+SELECT k FROM fact
+ORDER BY id NULLS LAST
+LIMIT 3 OFFSET 2
+---- optimized
+Limit: skip=2, fetch=Some(3)
+└─ Sort: [id ASC NULLS LAST]
+   └─ UnionAll
+      ├─ Limit: skip=0, fetch=Some(5)
+      │  └─ Sort: [id ASC NULLS LAST]
+      │     └─ TableScan: dim projection=[id]
+      └─ Limit: skip=0, fetch=Some(5)
+         └─ Sort: [k ASC NULLS LAST]
+            └─ TableScan: fact projection=[k]
+
+
+== negative_filtered_scan_blocks_scan_limit_pushdown
+SELECT k, qty
+FROM fact
+WHERE qty > 5
+LIMIT 2
+---- optimized
+Limit: skip=0, fetch=Some(2)
+└─ Filter: (qty > 5)
+   └─ TableScan: fact projection=[k, qty], filters=[(qty > 5)]
+
+
+== negative_offset_on_scan_blocks_scan_limit_pushdown
+SELECT k, qty
+FROM fact
+LIMIT 2 OFFSET 1
+---- optimized
+Limit: skip=1, fetch=Some(2)
+└─ TableScan: fact projection=[k, qty]
+
+
+== negative_fallible_project_blocks_limit_pushdown_below_project
+SELECT t.k, 100 % t.qty AS rem
+FROM (SELECT k, qty FROM fact ORDER BY qty DESC NULLS LAST, k NULLS LAST) t
+LIMIT 2
+---- optimized
+Limit: skip=0, fetch=Some(2)
+└─ Project: [k, (100 % qty) AS rem]
+   └─ Sort: [qty DESC NULLS LAST, k ASC NULLS LAST]
+      └─ Project: [k, qty]
+         └─ TableScan: fact projection=[k, qty]

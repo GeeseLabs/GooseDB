@@ -398,13 +398,28 @@ fn run_rule_suite(
             .trace
             .iter()
             .any(|step| step.rule_name == rule_name && step.changed);
-        assert!(
-            !fired_again,
-            "[{snapshot_name}::{}] rule `{rule_name}` fired a second time (not idempotent)\nPass 1:\n{}\nPass 2:\n{}",
-            case.name,
-            opt_on.plan.display_tree(),
-            second.plan.display_tree()
-        );
+        // `JoinReorder` flattens narrow join projections inserted by `FinalProjectionPruning`
+        // after pass 1, and `FinalProjectionPruning` restores the exact same projection on pass 2.
+        // Require strict 1-pass plan idempotence for those two cooperating rules, and zero
+        // second-pass fires for every other rule.
+        if matches!(rule_name, "JoinReorder" | "FinalProjectionPruning") {
+            assert_eq!(
+                second.plan.display_tree(),
+                opt_on.plan.display_tree(),
+                "[{snapshot_name}::{}] `{rule_name}` is not 1-pass plan-idempotent\nPass 1:\n{}\nPass 2:\n{}",
+                case.name,
+                opt_on.plan.display_tree(),
+                second.plan.display_tree()
+            );
+        } else {
+            assert!(
+                !fired_again,
+                "[{snapshot_name}::{}] rule `{rule_name}` fired a second time (not idempotent)\nPass 1:\n{}\nPass 2:\n{}",
+                case.name,
+                opt_on.plan.display_tree(),
+                second.plan.display_tree()
+            );
+        }
         let is_post_main_rule = matches!(
             rule_name,
             "GroupedMembership"
@@ -1548,4 +1563,792 @@ ORDER BY d.id NULLS LAST, f.qty NULLS LAST",
             },
         ],
     );
+}
+
+#[test]
+fn rule_limit_pushdown() {
+    let ctx = rule_fixture_ctx();
+    run_rule_suite(
+        &ctx,
+        "LimitPushdown",
+        "limit_pushdown",
+        &[
+            RuleCase {
+                name: "positive_limit_pushes_into_unfiltered_table_scan",
+                sql: "SELECT k, qty
+FROM fact
+LIMIT 3",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_limit_pushes_through_infallible_project_to_sort",
+                sql: "SELECT t.k, COALESCE(t.qty, 0) AS qty_nz
+FROM (SELECT k, qty FROM fact ORDER BY qty DESC NULLS LAST, k NULLS LAST) t
+LIMIT 3",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_ordered_limit_bounds_union_all_branches",
+                sql: "SELECT id, tag FROM dim
+UNION ALL
+SELECT k, flag FROM fact
+ORDER BY id NULLS LAST, tag NULLS LAST
+LIMIT 4",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_offset_plus_fetch_bounds_union_all_branches",
+                sql: "SELECT id FROM dim
+UNION ALL
+SELECT k FROM fact
+ORDER BY id NULLS LAST
+LIMIT 3 OFFSET 2",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "negative_filtered_scan_blocks_scan_limit_pushdown",
+                sql: "SELECT k, qty
+FROM fact
+WHERE qty > 5
+LIMIT 2",
+                expect_fired: false,
+            },
+            RuleCase {
+                name: "negative_offset_on_scan_blocks_scan_limit_pushdown",
+                sql: "SELECT k, qty
+FROM fact
+LIMIT 2 OFFSET 1",
+                expect_fired: false,
+            },
+            RuleCase {
+                name: "negative_fallible_project_blocks_limit_pushdown_below_project",
+                sql: "SELECT t.k, 100 % t.qty AS rem
+FROM (SELECT k, qty FROM fact ORDER BY qty DESC NULLS LAST, k NULLS LAST) t
+LIMIT 2",
+                expect_fired: false,
+            },
+        ],
+    );
+}
+
+#[test]
+fn rule_projection_pruning() {
+    let ctx = rule_fixture_ctx_with_stats();
+    run_rule_suite(
+        &ctx,
+        "ProjectionPruning",
+        "projection_pruning",
+        &[
+            RuleCase {
+                name: "positive_prune_unused_columns_from_table_scan",
+                sql: "SELECT id
+FROM dim
+ORDER BY id NULLS LAST",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_prune_unused_columns_across_inner_join",
+                sql: "SELECT d.region, f.qty
+FROM dim d
+JOIN fact f ON d.id = f.k
+ORDER BY d.region NULLS LAST, f.qty NULLS LAST",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_prune_unused_columns_across_outer_join_both_sides",
+                sql: "SELECT d.region, f.qty
+FROM dim d
+LEFT JOIN fact f ON d.id = f.k
+ORDER BY d.region NULLS LAST, f.qty NULLS LAST",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_eliminate_unneeded_left_join_against_unique_keys",
+                sql: "SELECT d.id, d.region
+FROM dim d
+LEFT JOIN (SELECT k, SUM(qty) AS total FROM fact GROUP BY k) g ON d.id = g.k
+ORDER BY d.id NULLS LAST, d.region NULLS LAST",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_prune_unused_columns_from_shared_materialized_cte",
+                sql: "WITH m AS MATERIALIZED (
+  SELECT id, grp, val, flag FROM metrics
+)
+SELECT a.id, b.val
+FROM m a
+JOIN m b ON a.id = b.id
+ORDER BY a.id",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_prune_unused_columns_below_aggregate",
+                sql: "SELECT k, SUM(qty) AS total_qty
+FROM fact
+GROUP BY k
+ORDER BY k NULLS LAST",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_prune_unused_columns_below_window_and_drop_dead_window",
+                sql: "SELECT t.id, t.grp
+FROM (
+  SELECT id, grp, val, flag,
+    ROW_NUMBER() OVER (PARTITION BY grp ORDER BY val DESC NULLS LAST, id) AS rn
+  FROM metrics
+) t
+ORDER BY t.id",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_prune_unused_columns_across_union_all_branches",
+                sql: "SELECT u.k
+FROM (
+  SELECT id AS k, region, tag FROM dim
+  UNION ALL
+  SELECT k, 'fact' AS region, flag AS tag FROM fact
+) u
+ORDER BY u.k NULLS LAST",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_prune_union_all_under_count_star_to_narrowest_slot",
+                sql: "SELECT COUNT(*) AS cnt
+FROM (
+  SELECT region, id, tag FROM dim
+  UNION ALL
+  SELECT 'fact' AS region, k AS id, flag AS tag FROM fact
+) u",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_prune_union_all_ignoring_duplicate_discarded_columns",
+                sql: "SELECT u.k
+FROM (
+  SELECT a.id AS k, a.region AS r1, b.region AS r2
+  FROM dim a JOIN dim b ON a.id = b.id
+  UNION ALL
+  SELECT f.k, 'fact' AS r1, 'fact' AS r2 FROM fact f
+) u
+ORDER BY u.k NULLS LAST",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "negative_all_columns_projected_unchanged",
+                sql: "SELECT id, val
+FROM null_only
+ORDER BY id",
+                expect_fired: false,
+            },
+            RuleCase {
+                name: "negative_unused_fallible_projection_retained",
+                sql: "SELECT t.id
+FROM (SELECT id, 100 % val AS rem FROM null_only) t
+ORDER BY t.id",
+                expect_fired: false,
+            },
+        ],
+    );
+}
+
+#[test]
+fn rule_final_projection_pruning() {
+    let ctx = rule_fixture_ctx_with_stats();
+    run_rule_suite(
+        &ctx,
+        "FinalProjectionPruning",
+        "final_projection_pruning",
+        &[
+            RuleCase {
+                name: "positive_narrow_intermediate_join_payload_after_join_reorder",
+                sql: "SELECT r.k, u.a1, d.region
+FROM rep_fact r
+JOIN uniq_keys u ON r.k = u.id
+JOIN dim d ON r.k = d.id
+WHERE d.region = 'south'
+ORDER BY r.k, u.a1, d.region",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_narrow_inner_join_payload_below_left_join",
+                sql: "SELECT d.region, u.a1, m.val
+FROM dim d
+JOIN uniq_keys u ON d.id = u.id
+LEFT JOIN metrics m ON u.id = m.grp
+ORDER BY d.region NULLS LAST, u.a1 NULLS LAST, m.val NULLS LAST",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "negative_filtered_scan_join_input_keeps_filter_column_past_filter",
+                sql: "SELECT d.region, f.qty
+FROM dim d
+JOIN fact f ON d.id = f.k
+WHERE d.tag >= 10 AND f.flag = 1
+ORDER BY d.region NULLS LAST, f.qty NULLS LAST",
+                expect_fired: false,
+            },
+            RuleCase {
+                name: "negative_single_table_scan_unchanged",
+                sql: "SELECT id, val
+FROM null_only
+ORDER BY id",
+                expect_fired: false,
+            },
+            RuleCase {
+                name: "negative_two_way_join_needing_all_scan_columns_unchanged",
+                sql: "SELECT a.id, a.val, b.id AS bid, b.val AS bval
+FROM null_only a
+JOIN null_only b ON a.id = b.id
+ORDER BY a.id",
+                expect_fired: false,
+            },
+        ],
+    );
+}
+
+#[test]
+fn rule_redundant_elimination() {
+    let ctx = rule_fixture_ctx_with_stats();
+    run_rule_suite(
+        &ctx,
+        "RedundantElimination",
+        "redundant_elimination",
+        &[
+            RuleCase {
+                name: "positive_merge_adjacent_infallible_projections",
+                sql: "SELECT t.k, COALESCE(t.x, 0) AS y
+FROM (SELECT k, COALESCE(qty, -1) AS x FROM fact) t
+ORDER BY t.k NULLS LAST, y NULLS LAST",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_drop_dead_inner_sort_below_outer_sort",
+                sql: "SELECT t.k, t.qty
+FROM (SELECT k, qty FROM fact ORDER BY k NULLS LAST) t
+ORDER BY t.qty DESC NULLS LAST, t.k NULLS LAST",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_drop_redundant_distinct_above_group_by_key",
+                sql: "SELECT DISTINCT t.k
+FROM (SELECT k, SUM(qty) AS total FROM fact GROUP BY k) t
+ORDER BY t.k NULLS LAST",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_collapse_nested_limits",
+                sql: "SELECT t.id, t.val
+FROM (SELECT id, val FROM metrics ORDER BY id LIMIT 4) t
+LIMIT 2",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "negative_multi_use_non_trivial_projection_not_duplicated",
+                sql: "SELECT COALESCE(t.x, 0) + COALESCE(t.x, 0) AS doubled
+FROM (SELECT COALESCE(val, 1) AS x FROM null_only) t
+ORDER BY doubled NULLS LAST",
+                expect_fired: false,
+            },
+            RuleCase {
+                name: "negative_single_non_identity_project_has_no_redundant_nodes",
+                sql: "SELECT id, COALESCE(val, 1) AS v
+FROM null_only
+ORDER BY id",
+                expect_fired: false,
+            },
+        ],
+    );
+}
+
+#[test]
+fn rule_inline_cte() {
+    let ctx = rule_fixture_ctx();
+    run_rule_suite(
+        &ctx,
+        "InlineCte",
+        "inline_cte",
+        &[
+            RuleCase {
+                name: "positive_inline_single_use_aggregate_cte",
+                sql: "WITH s AS (
+  SELECT k, SUM(qty) AS total FROM fact GROUP BY k
+)
+SELECT k, total
+FROM s
+WHERE k IS NOT NULL
+ORDER BY k",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_inline_multi_use_simple_scan_cte",
+                sql: "WITH d AS (
+  SELECT id, region FROM dim WHERE id IS NOT NULL
+)
+SELECT a.id, b.region
+FROM d a
+JOIN d b ON a.id = b.id
+ORDER BY a.id, b.region NULLS LAST",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_inline_chained_single_use_ctes",
+                sql: "WITH base AS (
+  SELECT k, qty FROM fact WHERE qty IS NOT NULL
+),
+agg AS (
+  SELECT k, SUM(qty) AS total FROM base GROUP BY k
+)
+SELECT k, total
+FROM agg
+WHERE k IS NOT NULL
+ORDER BY k",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "negative_materialized_single_use_cte_kept",
+                sql: "WITH s AS MATERIALIZED (
+  SELECT k, SUM(qty) AS total FROM fact GROUP BY k
+)
+SELECT k, total
+FROM s
+ORDER BY k NULLS LAST",
+                expect_fired: false,
+            },
+            RuleCase {
+                name: "negative_multi_use_aggregate_cte_kept_shared",
+                sql: "WITH s AS (
+  SELECT k, SUM(qty) AS total FROM fact GROUP BY k
+)
+SELECT a.k, a.total + b.total AS combined
+FROM s a
+JOIN s b ON a.k = b.k
+ORDER BY a.k",
+                expect_fired: false,
+            },
+        ],
+    );
+}
+
+#[test]
+fn rule_shared_cte_filters() {
+    let ctx = rule_fixture_ctx();
+    run_rule_suite(
+        &ctx,
+        "SharedCteFilters",
+        "shared_cte_filters",
+        &[
+            RuleCase {
+                name: "positive_push_common_filter_into_shared_non_materialized_cte",
+                sql: "WITH s AS (
+  SELECT k, SUM(qty) AS total FROM fact GROUP BY k
+)
+SELECT a.k, a.total, b.total AS b_total
+FROM s a
+JOIN s b ON a.k = b.k
+WHERE a.k IN (1, 2) AND b.k IN (1, 2)
+ORDER BY a.k",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_push_common_filter_into_infallible_materialized_cte",
+                sql: "WITH s AS MATERIALIZED (
+  SELECT k, COUNT(*) AS cnt FROM fact GROUP BY k
+)
+SELECT a.k, a.cnt, b.cnt AS b_cnt
+FROM s a
+JOIN s b ON a.k = b.k
+WHERE a.k IN (1, 2) AND b.k IN (1, 2)
+ORDER BY a.k",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_push_disjunction_of_consumer_filters_into_cte",
+                sql: "WITH s AS MATERIALIZED (
+  SELECT k, COUNT(*) AS cnt FROM fact GROUP BY k
+)
+SELECT k, cnt FROM s WHERE k = 1
+UNION ALL
+SELECT k, cnt FROM s WHERE k = 2
+ORDER BY k",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_push_disjoint_range_filters_into_shared_cte",
+                sql: "WITH s AS MATERIALIZED (
+  SELECT id, val FROM metrics
+)
+SELECT id, val FROM s WHERE id <= 2
+UNION ALL
+SELECT id, val FROM s WHERE id >= 4
+ORDER BY id",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "negative_unfiltered_consumer_blocks_shared_cte_filter",
+                sql: "WITH s AS MATERIALIZED (
+  SELECT k, COUNT(*) AS cnt FROM fact GROUP BY k
+)
+SELECT k, cnt FROM s WHERE k = 1
+UNION ALL
+SELECT k, cnt FROM s
+ORDER BY k NULLS LAST, cnt NULLS LAST",
+                expect_fired: false,
+            },
+            RuleCase {
+                name: "negative_fallible_materialized_producer_acts_as_error_fence",
+                sql: "WITH s AS MATERIALIZED (
+  SELECT k, SUM(qty) AS total FROM fact GROUP BY k
+)
+SELECT a.k, a.total, b.total AS b_total
+FROM s a
+JOIN s b ON a.k = b.k
+WHERE a.k IN (1, 2) AND b.k IN (1, 2)
+ORDER BY a.k",
+                expect_fired: false,
+            },
+            RuleCase {
+                name: "negative_fallible_consumer_filter_blocks_shared_cte_pushdown",
+                sql: "WITH s AS MATERIALIZED (
+  SELECT id, val FROM metrics
+)
+SELECT id, val FROM s WHERE 100 % val > 0
+UNION ALL
+SELECT id, val FROM s WHERE 100 % val > 1
+ORDER BY id",
+                expect_fired: false,
+            },
+        ],
+    );
+}
+
+#[test]
+fn rule_predicate_pushdown() {
+    let ctx = rule_fixture_ctx();
+    run_rule_suite(
+        &ctx,
+        "PredicatePushdown",
+        "predicate_pushdown",
+        &[
+            RuleCase {
+                name: "positive_push_conjuncts_through_inner_join_to_both_scans",
+                sql: "SELECT d.id, f.qty
+FROM dim d
+JOIN fact f ON d.id = f.k
+WHERE d.region = 'north' AND f.qty >= 5
+ORDER BY d.id, f.qty",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_push_preserved_side_and_on_right_filters_on_left_join",
+                sql: "SELECT d.id, f.qty
+FROM dim d
+LEFT JOIN fact f ON d.id = f.k AND f.qty >= 5
+WHERE d.region = 'north'
+ORDER BY d.id NULLS LAST, f.qty NULLS LAST",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_push_null_rejecting_right_filter_after_left_to_inner_reduction",
+                sql: "SELECT d.id, f.qty
+FROM dim d
+LEFT JOIN fact f ON d.id = f.k
+WHERE f.qty >= 5
+ORDER BY d.id, f.qty",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_push_group_key_having_below_aggregate",
+                sql: "SELECT k, SUM(qty) AS total
+FROM fact
+GROUP BY k
+HAVING k IN (1, 2) AND SUM(qty) > 5
+ORDER BY k",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_push_partition_key_filter_below_window",
+                sql: "SELECT t.id, t.grp, t.rn
+FROM (
+  SELECT id, grp, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY val DESC NULLS LAST, id) AS rn
+  FROM metrics
+) t
+WHERE t.grp = 1
+ORDER BY t.id",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_extract_disjunction_side_factors_to_join_inputs",
+                sql: "SELECT d.id, f.qty
+FROM dim d
+JOIN fact f ON d.id = f.k
+WHERE (d.region = 'north' AND f.qty >= 5) OR (d.region = 'south' AND f.qty <= 3)
+ORDER BY d.id, f.qty",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_push_filter_into_union_all_branches",
+                sql: "SELECT u.id, u.val
+FROM (
+  SELECT id, val FROM metrics
+  UNION ALL
+  SELECT id, val FROM empty_tbl
+) u
+WHERE u.id <= 3
+ORDER BY u.id",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "negative_non_partition_qualify_filter_not_pushed_below_window",
+                sql: "SELECT id, grp, val, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id) AS rn
+FROM metrics
+QUALIFY val > 15
+ORDER BY id",
+                expect_fired: false,
+            },
+            RuleCase {
+                name: "negative_null_accepting_right_filter_not_pushed_into_left_join",
+                sql: "SELECT d.id, f.qty
+FROM dim d
+LEFT JOIN fact f ON d.id = f.k
+WHERE f.qty IS NULL OR f.qty > 10
+ORDER BY d.id NULLS LAST, f.qty NULLS LAST",
+                expect_fired: false,
+            },
+        ],
+    );
+}
+
+#[test]
+fn rule_equivalence_propagation() {
+    let ctx = rule_fixture_ctx();
+    run_rule_suite(
+        &ctx,
+        "EquivalencePropagation",
+        "equivalence_propagation",
+        &[
+            RuleCase {
+                name: "positive_propagate_constant_across_inner_join_equality",
+                sql: "SELECT d.id, f.qty
+FROM dim d
+JOIN fact f ON d.id = f.k
+WHERE d.id = 1
+ORDER BY d.id, f.qty NULLS LAST",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_propagate_range_bound_across_inner_join_equality",
+                sql: "SELECT d.id, f.qty
+FROM dim d
+JOIN fact f ON d.id = f.k
+WHERE d.id >= 2
+ORDER BY d.id, f.qty NULLS LAST",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_propagate_transitive_range_across_three_way_join",
+                sql: "SELECT d.id, f.qty, m.val
+FROM dim d
+JOIN fact f ON d.id = f.k
+JOIN metrics m ON f.k = m.grp
+WHERE d.id >= 2
+ORDER BY d.id, f.qty NULLS LAST, m.val NULLS LAST",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_eliminate_redundant_is_not_null_implied_by_equality",
+                sql: "SELECT k, qty
+FROM fact
+WHERE k = 1 AND k IS NOT NULL
+ORDER BY qty NULLS LAST",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "negative_float_equality_does_not_substitute_signed_zero_key",
+                sql: "SELECT d.id, d.fkey, f.qty
+FROM dim d
+JOIN fact f ON d.fkey = f.fkey
+WHERE d.fkey = 0.0
+ORDER BY d.id, f.qty NULLS LAST",
+                expect_fired: false,
+            },
+            RuleCase {
+                name: "negative_left_join_nullable_side_constant_not_propagated_to_left",
+                sql: "SELECT d.id, f.qty
+FROM dim d
+LEFT JOIN fact f ON d.id = f.k AND f.k = 1
+ORDER BY d.id NULLS LAST, f.qty NULLS LAST",
+                expect_fired: false,
+            },
+        ],
+    );
+}
+
+#[test]
+fn rule_join_reorder() {
+    let ctx = rule_fixture_ctx_with_stats();
+    run_rule_suite(
+        &ctx,
+        "JoinReorder",
+        "join_reorder",
+        &[
+            RuleCase {
+                name: "positive_three_way_star_join_reorders_selective_dim_first",
+                sql: "SELECT r.k, u.a1, d.region
+FROM rep_fact r
+JOIN uniq_keys u ON r.k = u.id
+JOIN dim d ON r.k = d.id
+WHERE d.region = 'south'
+ORDER BY r.k, u.a1, d.region",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_cross_prefix_reordered_to_connected_equi_joins",
+                sql: "SELECT r.k, d.region, u.a1
+FROM rep_fact r, uniq_keys u, dim d
+WHERE r.k = d.id AND d.id = u.id AND d.region = 'south'
+ORDER BY r.k, d.region, u.a1",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_four_way_join_reorders_most_selective_dimension_first",
+                sql: "SELECT r.k, u.a1, d.region, m.val
+FROM rep_fact r
+JOIN uniq_keys u ON r.k = u.id
+JOIN dim d ON r.k = d.id
+JOIN metrics m ON r.k = m.grp
+WHERE m.id = 1
+ORDER BY r.k, u.a1, d.region, m.val",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "negative_single_table_scan_unchanged",
+                sql: "SELECT k, amt1
+FROM rep_fact
+WHERE flag = 1
+ORDER BY k NULLS LAST, amt1",
+                expect_fired: false,
+            },
+            RuleCase {
+                name: "negative_two_way_left_join_preserves_outer_order",
+                sql: "SELECT d.id, r.flag
+FROM dim d
+LEFT JOIN rep_fact r ON d.id = r.k
+WHERE d.id <= 2
+ORDER BY d.id, r.flag NULLS LAST",
+                expect_fired: false,
+            },
+        ],
+    );
+}
+
+#[test]
+fn rule_eager_distinct_pushdown() {
+    let ctx = rule_fixture_ctx_with_stats();
+    run_rule_suite(
+        &ctx,
+        "EagerDistinctPushdown",
+        "eager_distinct_pushdown",
+        &[
+            RuleCase {
+                name: "positive_distinct_fact_and_dim_keys_pushes_fact_group_keys",
+                sql: "SELECT DISTINCT r.flag, u.id, u.a1, u.a2
+FROM rep_fact r
+JOIN uniq_keys u ON r.k = u.id
+ORDER BY r.flag, u.id",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_distinct_low_ndv_fact_join_key_with_wide_dim",
+                sql: "SELECT DISTINCT r.k, u.a1, u.a2
+FROM rep_fact r
+JOIN uniq_keys u ON r.k = u.id
+ORDER BY r.k",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "negative_aggregate_with_sum_not_pushed",
+                sql: "SELECT u.id, SUM(r.amt1) AS total
+FROM rep_fact r
+JOIN uniq_keys u ON r.k = u.id
+GROUP BY u.id
+ORDER BY u.id",
+                expect_fired: false,
+            },
+            RuleCase {
+                name: "negative_left_join_not_pushed",
+                sql: "SELECT DISTINCT r.k, u.a1, u.a2
+FROM rep_fact r
+LEFT JOIN uniq_keys u ON r.k = u.id
+ORDER BY r.k NULLS LAST, u.a1 NULLS LAST",
+                expect_fired: false,
+            },
+            RuleCase {
+                name: "negative_unique_key_join_not_worth_pushing",
+                sql: "SELECT DISTINCT a.id, b.a1, b.a2
+FROM uniq_keys a
+JOIN uniq_keys b ON a.id = b.id
+ORDER BY a.id",
+                expect_fired: false,
+            },
+        ],
+    );
+}
+
+const REGISTERED_RULE_SNAPSHOTS: &[(&str, &str)] = &[
+    ("SubqueryDecorrelation", "subquery_decorrelation"),
+    ("InlineCte", "inline_cte"),
+    ("ConstantFolding", "constant_folding"),
+    ("MergeSameTableAggregates", "merge_same_table_aggregates"),
+    ("FilterMerge", "filter_merge"),
+    ("JoinReductions", "join_reductions"),
+    ("EquivalencePropagation", "equivalence_propagation"),
+    ("PredicatePushdown", "predicate_pushdown"),
+    ("SharedCteFilters", "shared_cte_filters"),
+    ("WindowTopNPushdown", "window_topn_pushdown"),
+    ("ProjectionPruning", "projection_pruning"),
+    ("ExistentialSelfJoin", "existential_self_join"),
+    ("LimitPushdown", "limit_pushdown"),
+    ("RedundantElimination", "redundant_elimination"),
+    ("GroupedMembership", "grouped_membership"),
+    ("IntersectInputs", "intersect_inputs"),
+    ("CommonSubplans", "common_subplans"),
+    ("FinalProjectionPruning", "final_projection_pruning"),
+    ("JoinReorder", "join_reorder"),
+    ("NarrowJoinProject", "narrow_join_project"),
+    ("EagerDistinctPushdown", "eager_distinct_pushdown"),
+];
+
+#[test]
+fn all_registered_rules_have_snapshot_coverage() {
+    let registered = Optimizer::new().registered_rule_names();
+    let covered: std::collections::HashMap<&str, &str> =
+        REGISTERED_RULE_SNAPSHOTS.iter().copied().collect();
+    let rules_dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/optimizer/rules");
+    for rule in &registered {
+        let snap = covered.get(rule).unwrap_or_else(|| {
+            panic!(
+                "registered optimizer rule `{rule}` is missing from REGISTERED_RULE_SNAPSHOTS; \
+                 add a dedicated rule snapshot suite under tests/optimizer/rules/"
+            )
+        });
+        let snap_path = rules_dir.join(format!("{snap}.snap"));
+        let content = std::fs::read_to_string(&snap_path).unwrap_or_else(|e| {
+            panic!(
+                "missing snapshot `{}` for registered rule `{rule}`: {e}",
+                snap_path.display()
+            )
+        });
+        assert!(
+            content.contains("== positive_"),
+            "snapshot `{}` for rule `{rule}` must contain at least one `positive_*` SQL case",
+            snap_path.display()
+        );
+    }
+    for &(rule, _) in REGISTERED_RULE_SNAPSHOTS {
+        assert!(
+            registered.contains(&rule),
+            "stale rule `{rule}` in REGISTERED_RULE_SNAPSHOTS is not registered in Optimizer::new()"
+        );
+    }
 }

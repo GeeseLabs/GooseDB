@@ -12,47 +12,44 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::BTreeSet;
-use std::fs;
-use std::path::Path;
-
 use goose_dataframe::SessionContext;
 use goose_dataframe::SqlOutput;
 
 use crate::sql_fixture::SqlFixture;
 
+const SQL_OPTIMIZER_PLAN_CASES: &[(&str, &str)] = &[
+    (
+        "grouped_join",
+        "WITH events(user_id, score) AS (VALUES (1, 4), (2, 2), (1, 3)),
+     users(id, region) AS (VALUES (1, 'west'), (2, 'east'))
+SELECT u.region, SUM(e.score) AS total
+FROM users AS u JOIN events AS e ON u.id = e.user_id
+GROUP BY u.region
+ORDER BY total DESC",
+    ),
+    (
+        "pushdown",
+        "WITH orders(id, amount) AS (VALUES (1, 20), (2, 50)),
+     customers(id, active) AS (VALUES (1, true), (2, false))
+SELECT o.id, o.amount
+FROM orders AS o JOIN customers AS c ON o.id = c.id
+WHERE c.active AND o.amount > 10 + 5
+ORDER BY o.amount DESC
+LIMIT 1",
+    ),
+];
+
 #[test]
 fn sql_optimizer_plans() {
     let ctx = SessionContext::new();
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/optimizer");
-    let mut queries = BTreeSet::new();
-    let mut snapshots = BTreeSet::new();
-    for entry in fs::read_dir(&dir).unwrap() {
-        let path = entry.unwrap().path();
-        let files = match path.extension().and_then(|s| s.to_str()) {
-            Some("sql") => &mut queries,
-            Some("snap") => &mut snapshots,
-            _ => continue,
-        };
-        files.insert(path.file_stem().unwrap().to_str().unwrap().to_owned());
-    }
-    assert!(
-        !queries.is_empty(),
-        "no optimizer SQL fixtures in {}",
-        dir.display()
-    );
-    assert_eq!(
-        queries, snapshots,
-        "each optimizer .sql must have one matching .snap"
-    );
-    for name in queries {
-        let sql = fs::read_to_string(dir.join(format!("{name}.sql"))).unwrap();
+    for &(name, sql) in SQL_OPTIMIZER_PLAN_CASES {
         let SqlOutput::Explain(tree) = ctx.fixture_output(&format!("EXPLAIN {sql}")).unwrap()
         else {
             panic!("expected a plan for {name}")
         };
+        let rendered = format!("== SQL ==\n{sql}\n\n{tree}");
         insta::with_settings!({ snapshot_path => "../../../../tests/optimizer", prepend_module_to_snapshot => false, omit_expression => true }, {
-            insta::assert_snapshot!(name, tree);
+            insta::assert_snapshot!(name, rendered);
         });
     }
 }
@@ -61,7 +58,7 @@ fn sql_optimizer_plans() {
 fn explain_analyze_tree() {
     // Keep the sort's peak reservation independent of the host's memory limit.
     let _host = goose_ir::GlobalContext::isolated().build().enter();
-    let sql = include_str!("../../../../tests/optimizer/analyze/values.sql");
+    let sql = "EXPLAIN ANALYZE SELECT * FROM (VALUES (1), (2), (3)) t(i) ORDER BY i;";
     let SqlOutput::Explain(tree) = SessionContext::new().fixture_output(sql).unwrap() else {
         panic!("expected an execution tree")
     };
@@ -79,8 +76,9 @@ fn explain_analyze_tree() {
         })
         .collect::<Vec<_>>()
         .join("\n");
+    let rendered = format!("== SQL ==\n{sql}\n\n{lines}");
     insta::with_settings!({ snapshot_path => "../../../../tests/optimizer/analyze", prepend_module_to_snapshot => false, omit_expression => true }, {
-        insta::assert_snapshot!("values", lines);
+        insta::assert_snapshot!("values", rendered);
     });
 }
 

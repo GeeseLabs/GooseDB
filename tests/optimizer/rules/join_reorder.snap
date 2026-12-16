@@ -1,0 +1,88 @@
+---
+source: crates/goose-test-utils/tests/optimizer_rule_snapshots.rs
+---
+== positive_three_way_star_join_reorders_selective_dim_first
+SELECT r.k, u.a1, d.region
+FROM rep_fact r
+JOIN uniq_keys u ON r.k = u.id
+JOIN dim d ON r.k = d.id
+WHERE d.region = 'south'
+ORDER BY r.k, u.a1, d.region
+---- optimized
+Sort: [k ASC NULLS LAST, a1 ASC NULLS LAST, region ASC NULLS LAST]
+└─ Project: [k, a1, 'south' AS region]
+   └─ Join (Inner): on=[k = id]
+      ├─ TableScan: rep_fact projection=[k]
+      └─ Project: [id, a1]
+         └─ Join (Inner): on=[id = id]
+            ├─ TableScan: uniq_keys projection=[id, a1]
+            └─ Filter: (region = 'south')
+               └─ TableScan: dim projection=[id, region], filters=[(region = 'south')]
+
+
+== positive_cross_prefix_reordered_to_connected_equi_joins
+SELECT r.k, d.region, u.a1
+FROM rep_fact r, uniq_keys u, dim d
+WHERE r.k = d.id AND d.id = u.id AND d.region = 'south'
+ORDER BY r.k, d.region, u.a1
+---- optimized
+Sort: [k ASC NULLS LAST, region ASC NULLS LAST, a1 ASC NULLS LAST]
+└─ Project: [k, 'south' AS region, a1]
+   └─ Join (Inner): on=[k = id]
+      ├─ TableScan: rep_fact projection=[k]
+      └─ Project: [a1, id]
+         └─ Join (Inner): on=[id = id]
+            ├─ TableScan: uniq_keys projection=[id, a1]
+            └─ Filter: (region = 'south')
+               └─ TableScan: dim projection=[id, region], filters=[(region = 'south')]
+
+
+== positive_four_way_join_reorders_most_selective_dimension_first
+SELECT r.k, u.a1, d.region, m.val
+FROM rep_fact r
+JOIN uniq_keys u ON r.k = u.id
+JOIN dim d ON r.k = d.id
+JOIN metrics m ON r.k = m.grp
+WHERE m.id = 1
+ORDER BY r.k, u.a1, d.region, m.val
+---- optimized
+Sort: [k ASC NULLS LAST, a1 ASC NULLS LAST, region ASC NULLS LAST, val ASC NULLS LAST]
+└─ Project: [k, a1, region, val]
+   └─ Join (Inner): on=[k = id]
+      ├─ TableScan: rep_fact projection=[k]
+      └─ Project: [a1, id, region, val]
+         └─ Join (Inner): on=[id = id]
+            ├─ TableScan: uniq_keys projection=[id, a1]
+            └─ Project: [id, region, val]
+               └─ Join (Inner): on=[id = grp]
+                  ├─ TableScan: dim projection=[id, region]
+                  └─ Filter: (id = 1)
+                     └─ TableScan: metrics projection=[id, grp, val], filters=[(id = 1)]
+
+
+== negative_single_table_scan_unchanged
+SELECT k, amt1
+FROM rep_fact
+WHERE flag = 1
+ORDER BY k NULLS LAST, amt1
+---- optimized
+Sort: [k ASC NULLS LAST, amt1 ASC NULLS LAST]
+└─ Project: [k, amt1]
+   └─ Filter: (flag = 1)
+      └─ TableScan: rep_fact projection=[k, amt1, flag], filters=[(flag = 1)]
+
+
+== negative_two_way_left_join_preserves_outer_order
+SELECT d.id, r.flag
+FROM dim d
+LEFT JOIN rep_fact r ON d.id = r.k
+WHERE d.id <= 2
+ORDER BY d.id, r.flag NULLS LAST
+---- optimized
+Sort: [id ASC NULLS LAST, flag ASC NULLS LAST]
+└─ Project: [id, flag]
+   └─ Join (Left): on=[id = k]
+      ├─ Filter: (id <= 2)
+      │  └─ TableScan: dim projection=[id], filters=[(id <= 2)]
+      └─ Filter: (k <= 2)
+         └─ TableScan: rep_fact projection=[k, flag], filters=[(k <= 2)]
