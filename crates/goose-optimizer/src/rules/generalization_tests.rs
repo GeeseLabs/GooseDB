@@ -303,7 +303,6 @@ fn shared_windows_and_sets_bind_self_join_columns_by_position() {
         };
         LogicalPlan::distinct(LogicalPlan::Union {
             inputs: vec![expanded.clone(), expanded],
-            all: true,
             schema,
         })
     };
@@ -316,7 +315,6 @@ fn shared_windows_and_sets_bind_self_join_columns_by_position() {
     let (m, changed) = common_subplans::CommonSubplans
         .optimize(LogicalPlan::Union {
             inputs: vec![a, b],
-            all: true,
             schema,
         })
         .unwrap();
@@ -439,7 +437,6 @@ fn shared_cte_filters_translate_alias_project_and_stacked_restrictions() {
         }],
         body: Box::new(LogicalPlan::Union {
             inputs: vec![a, consumer(2i64)],
-            all: true,
             schema,
         }),
     };

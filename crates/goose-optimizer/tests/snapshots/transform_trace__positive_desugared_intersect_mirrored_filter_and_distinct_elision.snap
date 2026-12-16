@@ -1,0 +1,57 @@
+---
+source: crates/goose-optimizer/tests/transform_trace.rs
+expression: result.render_trace(&options)
+---
+== Initial Logical Plan == [verify: ok]
+Filter: ((k IS NULL) OR (k <= 4))
+│ facts: fallible, unique=[(k, v)], bounds={k: [-9223372036854775808, 4] | NULL}
+└─ Aggregate: groupBy=[[k, v]], aggr=[[]]
+   │ facts: fallible, unique=[(k, v)]
+   └─ Join (LeftSemi): on=[], filter=((k IS NOT DISTINCT FROM rk) AND (v IS NOT DISTINCT FROM rv))
+      │ facts: fallible, unique=[(k, v)]
+      ├─ Aggregate: groupBy=[[changes.k, changes.v]], aggr=[[]]
+      │  │ facts: unique=[(k, v)]
+      │  └─ TableScan: changes projection=[*]
+      └─ TableScan: prior projection=[*]
+
+== Optimization Passes ==
+[main iter 0] PredicatePushdown (APPLIED) [verify: ok]
+Aggregate: groupBy=[[k, v]], aggr=[[]]
+│ facts: fallible, unique=[(k, v)], bounds={k: [-9223372036854775808, 4] | NULL}
+└─ Join (LeftSemi): on=[], filter=((k IS NOT DISTINCT FROM rk) AND (v IS NOT DISTINCT FROM rv))
+   │ facts: fallible, unique=[(k, v)], bounds={k: [-9223372036854775808, 4] | NULL}
+   ├─ Aggregate: groupBy=[[changes.k, changes.v]], aggr=[[]]
+   │  │ facts: unique=[(k, v)], bounds={k: [-9223372036854775808, 4] | NULL}
+   │  └─ Filter: ((changes.k IS NULL) OR (changes.k <= 4))
+   │     │ facts: bounds={k: [-9223372036854775808, 4] | NULL}
+   │     └─ TableScan: changes projection=[*], filters=[((changes.k IS NULL) OR (changes.k <= 4))]
+   └─ Filter: ((rk IS NULL) OR (rk <= 4))
+      │ facts: bounds={rk: [-9223372036854775808, 4] | NULL}
+      └─ TableScan: prior projection=[*], filters=[((rk IS NULL) OR (rk <= 4))]
+[main iter 0] RedundantElimination (APPLIED) [verify: ok]
+Project: [k, v]
+│ facts: fallible, unique=[(k, v)], bounds={k: [-9223372036854775808, 4] | NULL}
+└─ Join (LeftSemi): on=[], filter=((k IS NOT DISTINCT FROM rk) AND (v IS NOT DISTINCT FROM rv))
+   │ facts: fallible, unique=[(k, v)], bounds={k: [-9223372036854775808, 4] | NULL}
+   ├─ Aggregate: groupBy=[[changes.k, changes.v]], aggr=[[]]
+   │  │ facts: unique=[(k, v)], bounds={k: [-9223372036854775808, 4] | NULL}
+   │  └─ Filter: ((changes.k IS NULL) OR (changes.k <= 4))
+   │     │ facts: bounds={k: [-9223372036854775808, 4] | NULL}
+   │     └─ TableScan: changes projection=[*], filters=[((changes.k IS NULL) OR (changes.k <= 4))]
+   └─ Filter: ((rk IS NULL) OR (rk <= 4))
+      │ facts: bounds={rk: [-9223372036854775808, 4] | NULL}
+      └─ TableScan: prior projection=[*], filters=[((rk IS NULL) OR (rk <= 4))]
+
+== Final Logical Plan == [verify: ok]
+Project: [k, v]
+│ facts: fallible, unique=[(k, v)], bounds={k: [-9223372036854775808, 4] | NULL}
+└─ Join (LeftSemi): on=[], filter=((k IS NOT DISTINCT FROM rk) AND (v IS NOT DISTINCT FROM rv))
+   │ facts: fallible, unique=[(k, v)], bounds={k: [-9223372036854775808, 4] | NULL}
+   ├─ Aggregate: groupBy=[[changes.k, changes.v]], aggr=[[]]
+   │  │ facts: unique=[(k, v)], bounds={k: [-9223372036854775808, 4] | NULL}
+   │  └─ Filter: ((changes.k IS NULL) OR (changes.k <= 4))
+   │     │ facts: bounds={k: [-9223372036854775808, 4] | NULL}
+   │     └─ TableScan: changes projection=[*], filters=[((changes.k IS NULL) OR (changes.k <= 4))]
+   └─ Filter: ((rk IS NULL) OR (rk <= 4))
+      │ facts: bounds={rk: [-9223372036854775808, 4] | NULL}
+      └─ TableScan: prior projection=[*], filters=[((rk IS NULL) OR (rk <= 4))]

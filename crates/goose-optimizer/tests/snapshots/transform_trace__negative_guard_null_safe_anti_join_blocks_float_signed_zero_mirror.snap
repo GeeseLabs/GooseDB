@@ -1,0 +1,27 @@
+---
+source: crates/goose-optimizer/tests/transform_trace.rs
+expression: rendered
+---
+== Initial Logical Plan == [verify: ok]
+Filter: (CAST(f AS Utf8) = '-0')
+│ facts: fallible, unique=[(k, f)]
+└─ Aggregate: groupBy=[[a.k, a.f]], aggr=[[]]
+   │ facts: fallible, unique=[(k, f)]
+   └─ Join (LeftAnti): on=[], filter=((k IS NOT DISTINCT FROM rk) AND (f IS NOT DISTINCT FROM rf))
+      │ facts: fallible
+      ├─ TableScan: a projection=[*]
+      └─ TableScan: b projection=[*]
+
+== Optimization Passes ==
+[main iter 0] PredicatePushdown (unchanged) -- why-not: 1 Filter(s) and 1 residual Join filter(s) already at lowest valid boundary
+(0 passes modified the plan)
+
+== Final Logical Plan == [verify: ok]
+Filter: (CAST(f AS Utf8) = '-0')
+│ facts: fallible, unique=[(k, f)]
+└─ Aggregate: groupBy=[[a.k, a.f]], aggr=[[]]
+   │ facts: fallible, unique=[(k, f)]
+   └─ Join (LeftAnti): on=[], filter=((k IS NOT DISTINCT FROM rk) AND (f IS NOT DISTINCT FROM rf))
+      │ facts: fallible
+      ├─ TableScan: a projection=[*]
+      └─ TableScan: b projection=[*]

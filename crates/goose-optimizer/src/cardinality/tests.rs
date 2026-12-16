@@ -18,7 +18,6 @@ use goose_ir::Expr;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
-use goose_ir::SetOp;
 use goose_ir::StatisticsProvider;
 use goose_ir::TableScanSpec;
 
@@ -460,30 +459,22 @@ fn leaf_estimates_follow_external_cte_definitions_and_nested_aliases() {
 }
 
 #[test]
-fn set_estimates_respect_smallest_input_and_left_difference() {
+fn union_estimates_sum_branch_cardinalities() {
     let values = |n| LogicalPlan::Values {
         rows: vec![vec![]; n],
         schema: Schema::empty(),
     };
-    for (op, all, expected, base) in [
-        (SetOp::Intersect, false, 5., 10.),
-        (SetOp::Intersect, true, 7., 10.),
-        (SetOp::Except, false, 40., 80.),
-    ] {
-        let plan = LogicalPlan::SetOperation {
-            inputs: vec![values(80), values(10), values(30)],
-            op,
-            all,
-            schema: Schema::empty(),
-        };
-        assert_eq!(
-            estimate_cardinality(&plan, None),
-            CardinalityEstimate {
-                est_rows: expected,
-                base_rows: base
-            }
-        );
-    }
+    let plan = LogicalPlan::Union {
+        inputs: vec![values(80), values(10), values(30)],
+        schema: Schema::empty(),
+    };
+    assert_eq!(
+        estimate_cardinality(&plan, None),
+        CardinalityEstimate {
+            est_rows: 120.,
+            base_rows: 120.
+        }
+    );
 }
 #[test]
 fn foreign_key_overlap_requires_filtered_key_and_bounds_the_fact() {

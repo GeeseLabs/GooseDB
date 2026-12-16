@@ -1128,7 +1128,6 @@ fn streaming_union_pulls_lazily_under_tight_memory_and_releases_on_early_drop() 
             LogicalPlan::TableScan(TableScanSpec::new("r1", schema.clone())),
             LogicalPlan::TableScan(TableScanSpec::new("r2", schema.clone())),
         ],
-        all: true,
         schema,
     };
     let plan = PhysicalPlanner::new(&config, &catalog)

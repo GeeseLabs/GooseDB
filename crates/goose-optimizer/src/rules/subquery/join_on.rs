@@ -149,7 +149,6 @@ impl Rewrite {
         }
         Ok(LogicalPlan::Union {
             inputs: branches,
-            all: true,
             schema: schema.clone(),
         })
     }

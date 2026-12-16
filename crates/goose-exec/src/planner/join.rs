@@ -191,7 +191,6 @@ impl PhysicalPlanner<'_> {
         sizes: &mut size::PlanSizer,
         preferred: &[Expr],
     ) -> exn::Result<PhysicalPlan, ExecError> {
-        let input_keys = distribution_keys(join_type, on);
         let same_key_types = |keys: &[(Expr, Expr)], ls: &Schema, rs: &Schema| {
             keys.iter().all(|(l, r)| {
                 l.data_type(ls)
@@ -202,6 +201,17 @@ impl PhysicalPlanner<'_> {
         let (left_pref, left_benefit, right_pref, right_benefit) = if num_workers > 1 {
             let l_logical_schema = left.schema();
             let r_logical_schema = right.schema();
+            let logical_extracted = filter.as_ref().and_then(|expr| {
+                (!join_type.appends_subquery_value())
+                    .then(|| extract_null_join_keys(on, expr, &l_logical_schema, &r_logical_schema))
+                    .flatten()
+            });
+            let input_keys = distribution_keys(
+                join_type,
+                logical_extracted
+                    .as_ref()
+                    .map_or(on, |(keys, _, _)| keys.as_slice()),
+            );
             let l_est = sizes.size(left);
             let r_est = sizes.size(right);
             let broadcast_threshold = self.config.effective_broadcast_threshold_bytes(num_workers);

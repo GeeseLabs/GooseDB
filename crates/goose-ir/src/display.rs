@@ -590,10 +590,7 @@ impl LogicalPlan {
             Self::Limit { skip, fetch, .. } => ExplainNode::new("Limit")
                 .attr("skip", skip)
                 .attr("fetch", format!("{fetch:?}")),
-            Self::SetOperation { op, all, .. } => {
-                ExplainNode::new(format!("{op:?}")).attr("all", all)
-            }
-            Self::Union { all, .. } => ExplainNode::new("Union").attr("all", all),
+            Self::Union { .. } => ExplainNode::new("UnionAll"),
             Self::Unnest {
                 outer_on,
                 exprs,

@@ -136,7 +136,6 @@ impl SubqueryIdentity {
             | LogicalPlan::Window { schema, .. }
             | LogicalPlan::Project { schema, .. }
             | LogicalPlan::Join { schema, .. }
-            | LogicalPlan::SetOperation { schema, .. }
             | LogicalPlan::Union { schema, .. } => self.fields(&schema.fields),
             LogicalPlan::TableScan(spec) => self.fields(&spec.projected_schema().fields),
             LogicalPlan::Unnest { fields, .. } => self.fields(fields),

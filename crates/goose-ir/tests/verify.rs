@@ -284,7 +284,6 @@ fn rejects_union_width_and_type_mismatches() {
     let narrow = project(scan(), vec![col_ref(&a)], vec![a.clone()]);
     let union = LogicalPlan::Union {
         inputs: vec![scan(), narrow],
-        all: true,
         schema: Schema::new(vec![a.clone(), b.clone()]),
     };
     let error = union.verify(Phase::Bound).unwrap_err();
@@ -306,7 +305,6 @@ fn rejects_union_width_and_type_mismatches() {
     };
     let union = LogicalPlan::Union {
         inputs: vec![scan(), text],
-        all: true,
         schema: Schema::new(vec![a, b]),
     };
     assert_eq!(

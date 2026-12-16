@@ -17,7 +17,6 @@ mod scalar_ref;
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::collections::HashSet;
 
 use goose_dataframe::SessionContext;
 use goose_function::FuncRegistry;
@@ -510,35 +509,10 @@ pub fn eval_oracle(
                 None => iter.collect(),
             })
         }
-        LogicalPlan::SetOperation {
-            inputs, op, all, ..
-        } => {
-            let left = eval_oracle(&inputs[0], ctx)?;
-            let mut right = eval_oracle(&inputs[1], ctx)?;
-            let mut seen = HashSet::new();
-            let mut out = Vec::new();
-            for row in left {
-                if !all && !seen.insert(row.clone()) {
-                    continue;
-                }
-                let hit = right.iter().position(|r| r == &row);
-                if let Some(i) = hit {
-                    right.swap_remove(i);
-                }
-                if hit.is_some() == (*op == goose_ir::SetOp::Intersect) {
-                    out.push(row);
-                }
-            }
-            Ok(out)
-        }
-        LogicalPlan::Union { inputs, all, .. } => {
+        LogicalPlan::Union { inputs, .. } => {
             let mut out = Vec::new();
             for inp in inputs {
                 out.extend(eval_oracle(inp, ctx)?);
-            }
-            if !all {
-                let mut seen = HashSet::new();
-                out.retain(|r| seen.insert(r.clone()));
             }
             Ok(out)
         }

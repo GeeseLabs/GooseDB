@@ -1001,15 +1001,8 @@ pub enum LogicalPlan {
         skip: usize,
         fetch: Option<usize>,
     },
-    SetOperation {
-        inputs: Vec<LogicalPlan>,
-        op: SetOp,
-        all: bool,
-        schema: Schema,
-    },
     Union {
         inputs: Vec<LogicalPlan>,
-        all: bool,
         schema: Schema,
     },
     Values {
@@ -1064,8 +1057,7 @@ impl_plan_traits! {
     Join { left, right, kind, on, filter, schema },
     Sort { input, exprs },
     Limit { input, skip, fetch },
-    SetOperation { inputs, op, all, schema },
-    Union { inputs, all, schema },
+    Union { inputs, schema },
     Values { schema, rows }
 }
 
@@ -1202,8 +1194,7 @@ macro_rules! logical_inputs {
                     visit(left)?;
                     visit(right)
                 }
-                Self::SetOperation { inputs, .. } | Self::Union { inputs, .. } =>
-                    inputs.$iter().try_for_each(visit),
+                Self::Union { inputs, .. } => inputs.$iter().try_for_each(visit),
                 Self::Filter { input, .. } | Self::Expand { input, .. }
                 | Self::Unnest { input, .. } | Self::Window { input, .. }
                 | Self::Project { input, .. } | Self::Aggregate { input, .. }
@@ -1235,8 +1226,7 @@ macro_rules! logical_inputs {
                 Self::Sort { exprs, .. } =>
                     exprs.$iter().try_for_each(|key| visit(&$($mutable)? key.expr)),
                 Self::WithCtes { .. } | Self::CteRef { .. } | Self::Limit { .. }
-                | Self::SetOperation { .. } | Self::Union { .. }
-                | Self::Values { .. } => Ok(()),
+                | Self::Union { .. } | Self::Values { .. } => Ok(()),
             }
         }
     };
@@ -1577,7 +1567,6 @@ impl LogicalPlan {
             | LogicalPlan::Project { schema, .. }
             | LogicalPlan::Aggregate { schema, .. }
             | LogicalPlan::Join { schema, .. }
-            | LogicalPlan::SetOperation { schema, .. }
             | LogicalPlan::Union { schema, .. }
             | LogicalPlan::Values { schema, .. } => Cow::Borrowed(schema),
         }
@@ -1672,22 +1661,8 @@ impl LogicalPlan {
             } => binary!(Join, kind, on, filter, schema),
             Self::Sort { exprs, .. } => unary!(Sort, "Sort takes 1 child", exprs),
             Self::Limit { skip, fetch, .. } => unary!(Limit, "Limit takes 1 child", skip, fetch),
-            Self::SetOperation {
-                op, all, schema, ..
-            } => {
-                if children.len() != 2 {
-                    return Err(IrError::invalid_plan("Set operation needs two inputs"));
-                }
-                Self::SetOperation {
-                    op: *op,
-                    all: *all,
-                    schema: schema.clone(),
-                    inputs: children,
-                }
-            }
-            Self::Union { all, schema, .. } => Self::Union {
+            Self::Union { schema, .. } => Self::Union {
                 inputs: children,
-                all: *all,
                 schema: schema.clone(),
             },
             Self::Window {

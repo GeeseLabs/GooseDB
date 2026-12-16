@@ -393,10 +393,32 @@ fn exact_column_bound(
             left,
             right,
             kind: goose_ir::JoinKind::Regular(join_type),
+            filter,
             ..
         } => {
             let (input, i) = join_source(*join_type, left, right, index)?;
-            child(input, i, cache)
+            let mut bound = child(input, i, cache);
+            if *join_type == JoinType::LeftSemi
+                && let Some(expr) = filter
+            {
+                let (ls, rs) = (left.schema_ref(), right.schema_ref());
+                for term in goose_ir::split_conjunction(expr.clone()) {
+                    if let Expr::BinaryExpr {
+                        left: l,
+                        op: BinaryOp::IsNotDistinctFrom,
+                        right: r,
+                        ..
+                    } = &term
+                        && let Some((l_idx, r_idx)) =
+                            goose_ir::properties::equal_slots(l, r, &ls, &rs)
+                                .or_else(|| goose_ir::properties::equal_slots(r, l, &ls, &rs))
+                        && l_idx == i
+                    {
+                        bound = intersect(bound, child(right, r_idx, cache));
+                    }
+                }
+            }
+            bound
         }
         Union { inputs, .. } => {
             let mut inputs = inputs.iter();
@@ -406,18 +428,6 @@ fn exact_column_bound(
                 Some((lo.min(a), hi.max(b)))
             })
         }
-        SetOperation {
-            inputs,
-            op: goose_ir::SetOp::Except,
-            ..
-        } => child(inputs.first()?, index, cache),
-        SetOperation {
-            inputs,
-            op: goose_ir::SetOp::Intersect,
-            ..
-        } => inputs.iter().fold(None, |acc, input| {
-            intersect(acc, child(input, index, cache))
-        }),
         WithCtes { ctes, body } => {
             let mut local = definitions.clone();
             for def in ctes {
@@ -633,7 +643,6 @@ pub(super) fn date_offset<'a>(
 mod tests {
     use goose_ir::CteDef;
     use goose_ir::Field;
-    use goose_ir::SetOp;
     use goose_ir::TableScanSpec;
     use goose_ir::col;
     use goose_ir::col_ref;
@@ -771,18 +780,23 @@ mod tests {
     fn set_and_cte_bounds_preserve_input_ownership() {
         let inputs = vec![values(1, 4), values(4, 9)];
         let schema = inputs[0].schema();
-        for (op, expected) in [(SetOp::Except, (1, 4)), (SetOp::Intersect, (4, 4))] {
-            let plan = LogicalPlan::SetOperation {
-                inputs: inputs.clone(),
-                op,
-                all: true,
+        for (join_type, expected) in [(JoinType::LeftAnti, (1, 4)), (JoinType::LeftSemi, (4, 4))] {
+            let plan = LogicalPlan::Join {
+                left: Box::new(inputs[0].clone()),
+                right: Box::new(inputs[1].clone()),
+                kind: goose_ir::JoinKind::Regular(join_type),
+                on: vec![],
+                filter: Some(goose_ir::binary(
+                    col_ref(schema.field(0)),
+                    BinaryOp::IsNotDistinctFrom,
+                    col_ref(schema.field(0)),
+                )),
                 schema: schema.clone(),
             };
             assert_eq!(range(&plan, 0), Some(expected));
         }
         let union = LogicalPlan::Union {
             inputs,
-            all: true,
             schema: schema.clone(),
         };
         let cte = LogicalPlan::WithCtes {

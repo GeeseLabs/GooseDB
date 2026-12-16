@@ -353,7 +353,7 @@ pub(super) fn canonical(p: &LogicalPlan) -> Option<LogicalPlan> {
         | Expand { input, .. }
         | Window { input, .. } => input.schema(),
         Join { left, right, .. } => left.schema().merge(&right.schema()),
-        Union { .. } | SetOperation { .. } => Schema::empty(),
+        Union { .. } => Schema::empty(),
         _ => return None,
     };
     let children = p
@@ -397,8 +397,7 @@ pub(super) fn canonical(p: &LogicalPlan) -> Option<LogicalPlan> {
         | Expand { schema, .. }
         | Window { schema, .. }
         | Join { schema, .. }
-        | Union { schema, .. }
-        | SetOperation { schema, .. } => schema,
+        | Union { schema, .. } => schema,
         _ => return Some(key),
     };
     for (i, f) in schema.fields.iter_mut().enumerate() {

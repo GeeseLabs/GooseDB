@@ -175,7 +175,6 @@ fn operator_name(plan: &LogicalPlan) -> &'static str {
             kind: goose_ir::JoinKind::Asof(_),
             ..
         } => "AsofJoin",
-        LogicalPlan::SetOperation { .. } => "SetOperation",
         LogicalPlan::Union { .. } => "Union",
         LogicalPlan::Filter { .. } => "Filter",
         LogicalPlan::Expand { .. } => "Expand",

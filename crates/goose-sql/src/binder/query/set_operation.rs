@@ -14,14 +14,23 @@
 
 //! Resolve all branch types before constructing the binary set operations.
 
+use std::collections::HashSet;
+
 use goose_function::common_type::TypeInput;
 use goose_function::common_type::common_type;
+use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
+use goose_ir::JoinKind;
+use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
+use goose_ir::WindowExpr;
+use goose_ir::WindowFunc;
+use goose_ir::binary;
 use goose_ir::col_ref;
+use goose_ir::combine_conjunction;
 use goose_ir::next_column_id;
 
 use super::OutputSite;
@@ -125,35 +134,7 @@ impl SqlBinder<'_> {
                 Step::Combine(op, all) => {
                     let right = stack.pop().expect("right set input");
                     let left = stack.pop().expect("left set input");
-                    let schema = Schema::new(
-                        left.schema()
-                            .fields
-                            .into_iter()
-                            .zip(right.schema().fields)
-                            .map(|(l, r)| {
-                                Field::new(l.name, l.data_type, l.nullable || r.nullable)
-                                    .with_id(next_column_id())
-                            })
-                            .collect(),
-                    );
-                    let inputs = vec![left, right];
-                    stack.push(match op {
-                        SetOperator::Union => LogicalPlan::Union {
-                            inputs,
-                            all,
-                            schema,
-                        },
-                        SetOperator::Intersect | SetOperator::Except => LogicalPlan::SetOperation {
-                            inputs,
-                            all,
-                            schema,
-                            op: if op == SetOperator::Intersect {
-                                goose_ir::SetOp::Intersect
-                            } else {
-                                goose_ir::SetOp::Except
-                            },
-                        },
-                    });
+                    stack.push(combine_set_operation(left, right, op, all));
                 }
             }
         }
@@ -207,5 +188,182 @@ fn align(
         input: Box::new(plan),
         exprs,
         schema: Schema::new(fields),
+    }
+}
+
+fn combine_set_operation(
+    left: LogicalPlan,
+    right: LogicalPlan,
+    op: SetOperator,
+    all: bool,
+) -> LogicalPlan {
+    let l_schema = left.schema();
+    if op == SetOperator::Union {
+        let r_schema = right.schema();
+        let schema = Schema::new(
+            l_schema
+                .fields
+                .into_iter()
+                .zip(r_schema.fields)
+                .map(|(l, r)| {
+                    Field::new(l.name, l.data_type, l.nullable || r.nullable)
+                        .with_id(next_column_id())
+                })
+                .collect(),
+        );
+        let mut inputs = Vec::new();
+        let mut push_union_branch = |mut branch: LogicalPlan| {
+            if !all
+                && branch.is_distinct_aggregate()
+                && let LogicalPlan::Aggregate { input, .. } = &mut branch
+            {
+                branch = input.take();
+            }
+            match &mut branch {
+                LogicalPlan::Union {
+                    inputs: children, ..
+                } => inputs.extend(std::mem::take(children)),
+                _ => inputs.push(branch),
+            }
+        };
+        push_union_branch(left);
+        push_union_branch(right);
+        let union = LogicalPlan::Union { inputs, schema };
+        return if all {
+            union
+        } else {
+            LogicalPlan::distinct(union)
+        };
+    }
+
+    let right = ensure_disjoint_ids(right, &l_schema);
+    let r_schema = right.schema();
+    let join_type = match op {
+        SetOperator::Intersect => JoinType::LeftSemi,
+        SetOperator::Except => JoinType::LeftAnti,
+        SetOperator::Union => unreachable!(),
+    };
+    let out_schema = Schema::new(
+        l_schema
+            .fields
+            .iter()
+            .map(|l| {
+                Field::new(l.name.clone(), l.data_type.clone(), l.nullable)
+                    .with_id(next_column_id())
+            })
+            .collect(),
+    );
+    let key_filter = combine_conjunction(
+        l_schema
+            .fields
+            .iter()
+            .zip(&r_schema.fields)
+            .map(|(l, r)| binary(col_ref(l), BinaryOp::IsNotDistinctFrom, col_ref(r)))
+            .collect(),
+    );
+
+    if !all {
+        let join = LogicalPlan::Join {
+            left: Box::new(left),
+            right: Box::new(right),
+            kind: JoinKind::Regular(join_type),
+            on: Vec::new(),
+            filter: key_filter,
+            schema: l_schema.clone(),
+        };
+        if l_schema.is_empty() {
+            return LogicalPlan::Limit {
+                input: Box::new(join),
+                skip: 0,
+                fetch: Some(1),
+            };
+        }
+        return LogicalPlan::Aggregate {
+            default_groups: Vec::new(),
+            input: Box::new(join),
+            group_exprs: l_schema.fields.iter().map(col_ref).collect(),
+            aggr_exprs: Vec::new(),
+            schema: out_schema,
+        };
+    }
+
+    // Bag semantics (INTERSECT ALL / EXCEPT ALL): number duplicates per tuple with
+    // ROW_NUMBER() OVER (PARTITION BY all_cols) and match equal (tuple, rn) pairs.
+    let rn_name = unique_synthetic_name("__setop_rn", &l_schema, &r_schema);
+    let wrap_row_number = |plan: LogicalPlan, schema: &Schema| -> (LogicalPlan, Field, Schema) {
+        let rn_field = Field::new(&rn_name, DataType::Int64, false).with_id(next_column_id());
+        let mut win_schema = schema.clone();
+        win_schema.fields.push(rn_field.clone());
+        let window = WindowExpr {
+            func: WindowFunc::RowNumber,
+            args: Vec::new(),
+            partition_by: schema.fields.iter().map(col_ref).collect(),
+            order_by: Vec::new(),
+            frame: None,
+            filter: None,
+            output_name: rn_name.clone(),
+            data_type: DataType::Int64,
+        };
+        let win = LogicalPlan::Window {
+            input: Box::new(plan),
+            window_exprs: vec![window],
+            partition_limit: None,
+            schema: win_schema.clone(),
+        };
+        (win, rn_field, win_schema)
+    };
+    let (left_win, l_rn, l_win_schema) = wrap_row_number(left, &l_schema);
+    let (right_win, r_rn, _) = wrap_row_number(right, &r_schema);
+    let join = LogicalPlan::Join {
+        left: Box::new(left_win),
+        right: Box::new(right_win),
+        kind: JoinKind::Regular(join_type),
+        on: vec![(col_ref(&l_rn), col_ref(&r_rn))],
+        filter: key_filter,
+        schema: l_win_schema,
+    };
+    LogicalPlan::Project {
+        input: Box::new(join),
+        exprs: l_schema.fields.iter().map(col_ref).collect(),
+        schema: out_schema,
+    }
+}
+
+fn ensure_disjoint_ids(plan: LogicalPlan, other: &Schema) -> LogicalPlan {
+    let other_ids: HashSet<_> = other.fields.iter().map(Field::column_id).collect();
+    let schema = plan.schema();
+    if schema
+        .fields
+        .iter()
+        .all(|f| !f.column_id().is_bound() || !other_ids.contains(&f.column_id()))
+    {
+        return plan;
+    }
+    let exprs = schema.fields.iter().map(col_ref).collect();
+    let fresh = Schema::new(
+        schema
+            .fields
+            .into_iter()
+            .map(|f| f.with_id(next_column_id()))
+            .collect(),
+    );
+    LogicalPlan::Project {
+        input: Box::new(plan),
+        exprs,
+        schema: fresh,
+    }
+}
+
+fn unique_synthetic_name(base: &str, left: &Schema, right: &Schema) -> String {
+    if left.index_of(base).is_none() && right.index_of(base).is_none() {
+        return base.to_owned();
+    }
+    let mut n = 0usize;
+    loop {
+        let candidate = format!("{base}_{n}");
+        if left.index_of(&candidate).is_none() && right.index_of(&candidate).is_none() {
+            return candidate;
+        }
+        n += 1;
     }
 }

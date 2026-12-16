@@ -109,18 +109,14 @@ impl DependentJoin {
         if matches!(plan, LogicalPlan::Project {exprs,..} if exprs.iter().any(super::has_outer)) {
             return true;
         }
-        if (matches!(
-            plan,
-            LogicalPlan::SetOperation { .. }
-                | LogicalPlan::Union { .. }
-                | LogicalPlan::Window { .. }
-                | LogicalPlan::Join {
-                    kind: goose_ir::JoinKind::Regular(
-                        JoinType::Left | JoinType::Full | JoinType::Right
-                    ),
-                    ..
-                }
-        ) || (aggregate && above_aggregate))
+        if (matches!(plan, |LogicalPlan::Union { .. }| LogicalPlan::Window { .. }
+            | LogicalPlan::Join {
+                kind: goose_ir::JoinKind::Regular(
+                    JoinType::Left | JoinType::Full | JoinType::Right
+                ),
+                ..
+            })
+            || (aggregate && above_aggregate))
             && has_parent_reference(plan)
         {
             return true;
@@ -312,8 +308,7 @@ impl DependentJoin {
                 exprs.extend(self.fields().map(|f| col_ref(&f)));
                 *schema = self.extended(original);
             }
-            LogicalPlan::Union { inputs, schema, .. }
-            | LogicalPlan::SetOperation { inputs, schema, .. } => {
+            LogicalPlan::Union { inputs, schema } => {
                 for branch in inputs {
                     *branch = self.push(branch.take(), rewrite)?;
                 }
@@ -506,7 +501,6 @@ impl DependentJoin {
         };
         LogicalPlan::Union {
             inputs: vec![actual, defaults],
-            all: true,
             schema,
         }
     }

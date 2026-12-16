@@ -12,19 +12,102 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Shrink highly repetitive inputs before materializing an INTERSECT DISTINCT.
+//! Shrink highly repetitive inputs before materializing a null-safe `LeftSemi` intersection.
+use goose_ir::BinaryOp;
+use goose_ir::Expr;
 use goose_ir::IrError;
+use goose_ir::JoinKind;
+use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
-use goose_ir::SetOp;
 use goose_ir::StatisticsProvider;
 use goose_ir::Transformed;
 use goose_ir::properties::is_substitutable_eq_type;
+use goose_ir::split_conjunction;
 use goose_ir::stats::cardinality::distinct_tuple_bound;
 use goose_ir::stats::cardinality::estimate_cardinality;
 
 use crate::OptimizerRule;
 
 pub(crate) struct IntersectInputs;
+
+fn is_row_distinct_aggregate(plan: &LogicalPlan) -> bool {
+    let LogicalPlan::Aggregate {
+        input,
+        group_exprs,
+        aggr_exprs,
+        default_groups,
+        schema,
+    } = plan
+    else {
+        return false;
+    };
+    if !aggr_exprs.is_empty() || !default_groups.is_empty() || group_exprs.is_empty() {
+        return false;
+    }
+    let input_schema = input.schema_ref();
+    if group_exprs.len() != input_schema.len() || schema.len() != input_schema.len() {
+        return false;
+    }
+    group_exprs.iter().enumerate().all(|(i, expr)| {
+        let inner = match expr {
+            Expr::Alias { expr, .. } => expr.as_ref(),
+            other => other,
+        };
+        matches!(
+            inner,
+            Expr::Column { id, name, qualifier, .. }
+                if input_schema.resolve_column(*id, qualifier.as_deref(), name) == Some(i)
+        )
+    })
+}
+
+fn is_null_safe_intersect_join(plan: &LogicalPlan) -> bool {
+    let LogicalPlan::Join {
+        kind: JoinKind::Regular(JoinType::LeftSemi),
+        on,
+        filter: Some(filter),
+        ..
+    } = plan
+    else {
+        return false;
+    };
+    on.is_empty()
+        && split_conjunction(filter.clone()).iter().all(|term| {
+            matches!(
+                term,
+                Expr::BinaryExpr {
+                    op: BinaryOp::IsNotDistinctFrom,
+                    ..
+                }
+            )
+        })
+}
+
+fn try_shrink_input(input: &mut LogicalPlan, stats: &dyn StatisticsProvider) -> bool {
+    if matches!(
+        input,
+        LogicalPlan::Aggregate { default_groups, .. } if default_groups.is_empty()
+    ) || matches!(input, LogicalPlan::Window { .. })
+        || !input
+            .schema_ref()
+            .fields
+            .iter()
+            .all(|f| is_substitutable_eq_type(&f.data_type))
+    {
+        return false;
+    }
+    let Some(groups) = distinct_tuple_bound(input, stats) else {
+        return false;
+    };
+    // A separate hash pass must at least halve the rows retained and
+    // rehashed by the semi join. Unknown domains keep the old plan.
+    if estimate_cardinality(input, Some(stats)).est_rows > 2.0 * groups as f64 {
+        *input = LogicalPlan::distinct(input.take());
+        true
+    } else {
+        false
+    }
+}
 
 impl OptimizerRule for IntersectInputs {
     fn name(&self) -> &'static str {
@@ -44,43 +127,53 @@ impl OptimizerRule for IntersectInputs {
             return Ok((plan, false));
         };
         let result = goose_ir::transform_plan_up(plan, &mut |mut node| {
-            let LogicalPlan::SetOperation {
-                op: SetOp::Intersect,
-                all: false,
-                inputs,
-                ..
-            } = &mut node
-            else {
-                return Ok(Transformed::no(node));
-            };
-            let mut changed = false;
-            for input in inputs {
-                if matches!(
+            // Case 1: Outer Aggregate(distinct) wrapping a desugared INTERSECT LeftSemi join.
+            // If `left` is highly repetitive, deduplicate `left` below the semi join and replace
+            // the now-redundant outer Aggregate(distinct) with a passthrough Project.
+            if is_row_distinct_aggregate(&node)
+                && let LogicalPlan::Aggregate {
                     input,
-                    LogicalPlan::Aggregate { default_groups, .. } if default_groups.is_empty()
-                ) || matches!(input, LogicalPlan::SetOperation { all: false, .. })
-                    || !input
-                        .schema_ref()
-                        .fields
-                        .iter()
-                        .all(|f| is_substitutable_eq_type(&f.data_type))
-                {
-                    continue;
-                }
-                let Some(groups) = distinct_tuple_bound(input, stats) else {
-                    continue;
+                    group_exprs,
+                    schema,
+                    ..
+                } = &mut node
+                && is_null_safe_intersect_join(input)
+            {
+                let LogicalPlan::Join { left, right, .. } = input.as_mut() else {
+                    unreachable!()
                 };
-                // A separate hash pass must at least halve the rows retained and
-                // rehashed by the binary set operator. Unknown domains keep the old plan.
-                if estimate_cardinality(input, Some(stats)).est_rows > 2.0 * groups as f64 {
-                    *input = LogicalPlan::distinct(input.take());
-                    changed = true;
+                let right_changed = try_shrink_input(right, stats);
+                let left_changed = try_shrink_input(left, stats);
+                if left_changed {
+                    let exprs = std::mem::take(group_exprs);
+                    let out_schema = std::mem::replace(schema, goose_ir::Schema::empty());
+                    return Ok(Transformed::yes(LogicalPlan::Project {
+                        input: Box::new(input.take()),
+                        exprs,
+                        schema: out_schema,
+                    }));
                 }
+                return Ok(Transformed {
+                    data: node,
+                    transformed: right_changed,
+                });
             }
-            Ok(Transformed {
-                data: node,
-                transformed: changed,
-            })
+
+            // Case 2: Bare desugared INTERSECT LeftSemi join (e.g. outer INTERSECT in a 3-way
+            // chain whose outer Aggregate(distinct) was already elided because `left` is unique).
+            // The right build side is existential-only so shrinking repetitive `right` is always
+            // exact.
+            if is_null_safe_intersect_join(&node)
+                && let LogicalPlan::Join { right, .. } = &mut node
+            {
+                let changed = try_shrink_input(right, stats);
+                return Ok(Transformed {
+                    data: node,
+                    transformed: changed,
+                });
+            }
+
+            Ok(Transformed::no(node))
         })?;
         Ok((result.data, result.transformed))
     }
@@ -88,7 +181,9 @@ impl OptimizerRule for IntersectInputs {
 
 #[cfg(test)]
 mod tests {
+    use goose_ir::binary;
     use goose_ir::col;
+    use goose_ir::col_ref;
 
     use super::*;
     use crate::test_utils::MockStats;
@@ -96,6 +191,33 @@ mod tests {
     use crate::test_utils::inner_join;
     use crate::test_utils::project;
     use crate::test_utils::scan;
+
+    fn intersect_plan(
+        left: LogicalPlan,
+        right: LogicalPlan,
+        join_type: JoinType,
+        distinct: bool,
+    ) -> LogicalPlan {
+        let ls = left.schema();
+        let rs = right.schema();
+        let join = LogicalPlan::Join {
+            left: Box::new(left),
+            right: Box::new(right),
+            kind: JoinKind::Regular(join_type),
+            on: vec![],
+            filter: Some(binary(
+                col_ref(ls.field(0)),
+                BinaryOp::IsNotDistinctFrom,
+                col_ref(rs.field(0)),
+            )),
+            schema: ls,
+        };
+        if distinct {
+            LogicalPlan::distinct(join)
+        } else {
+            join
+        }
+    }
 
     #[test]
     fn unknown_tuple_domain_keeps_the_original_input() {
@@ -109,12 +231,7 @@ mod tests {
             ),
             vec![col("tag")],
         );
-        let plan = LogicalPlan::SetOperation {
-            op: SetOp::Intersect,
-            all: false,
-            schema: projected.schema(),
-            inputs: vec![projected.clone(), projected],
-        };
+        let plan = intersect_plan(projected.clone(), projected, JoinType::LeftSemi, true);
         let (optimized, changed) = IntersectInputs
             .optimize_with_stats(plan.clone(), Some(&stats))
             .unwrap();
@@ -135,38 +252,36 @@ mod tests {
             vec![col("tag")],
         );
         let domain = scan("items", &["tag"]);
-        for (op, all, expected) in [
-            (SetOp::Intersect, false, 1),
-            (SetOp::Intersect, true, 0),
-            (SetOp::Except, false, 0),
-            (SetOp::Except, true, 0),
-        ] {
-            let plan = LogicalPlan::SetOperation {
-                op,
-                all,
-                inputs: vec![sale_tags.clone(), domain.clone()],
-                schema: domain.schema(),
-            };
-            assert_eq!(
-                IntersectInputs
-                    .optimize_with_stats(plan.clone(), None)
-                    .unwrap()
-                    .0,
-                plan
-            );
-            let (plan, _) = IntersectInputs
-                .optimize_with_stats(plan, Some(&stats))
-                .unwrap();
-            assert_eq!(
-                count_nodes(&plan, LogicalPlan::is_distinct_aggregate),
-                expected
-            );
-            assert!(
-                !IntersectInputs
-                    .optimize_with_stats(plan, Some(&stats))
-                    .unwrap()
-                    .1
-            );
-        }
+        // Distinct INTERSECT (LeftSemi under Aggregate(distinct)): shrinks repetitive left & drops
+        // outer distinct.
+        let intersect_distinct =
+            intersect_plan(sale_tags.clone(), domain.clone(), JoinType::LeftSemi, true);
+        assert_eq!(
+            IntersectInputs
+                .optimize_with_stats(intersect_distinct.clone(), None)
+                .unwrap()
+                .0,
+            intersect_distinct
+        );
+        let (opt, changed) = IntersectInputs
+            .optimize_with_stats(intersect_distinct, Some(&stats))
+            .unwrap();
+        assert!(changed);
+        assert_eq!(count_nodes(&opt, LogicalPlan::is_distinct_aggregate), 1);
+        assert!(matches!(opt, LogicalPlan::Project { .. }));
+        assert!(
+            !IntersectInputs
+                .optimize_with_stats(opt, Some(&stats))
+                .unwrap()
+                .1
+        );
+
+        // EXCEPT (LeftAnti): left is NOT shrunk by IntersectInputs.
+        let except_distinct = intersect_plan(sale_tags, domain, JoinType::LeftAnti, true);
+        let (opt_except, changed_except) = IntersectInputs
+            .optimize_with_stats(except_distinct.clone(), Some(&stats))
+            .unwrap();
+        assert!(!changed_except);
+        assert_eq!(opt_except, except_distinct);
     }
 }

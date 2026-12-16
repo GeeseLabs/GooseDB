@@ -558,7 +558,6 @@ fn common_expand_preserves_signed_zero_in_values_and_project_literals() {
         };
         let plan = goose_ir::test_support::bind_test_plan(LogicalPlan::Union {
             inputs: vec![expand(-0.0), expand(0.0)],
-            all: true,
             schema: schema.clone(),
         });
         let shared = CommonSubplans.optimize(plan.clone()).unwrap().0;
@@ -757,7 +756,6 @@ fn mixed_column_identities() {
     );
     let union = LogicalPlan::Union {
         schema,
-        all: true,
         inputs: vec![branch.clone(), branch],
     };
     compare(
@@ -1417,7 +1415,6 @@ fn renamed_shared_consumers_preserve_producer_cast_error() {
         }],
         body: Box::new(LogicalPlan::Union {
             inputs: vec![consumer.clone(), consumer],
-            all: true,
             schema,
         }),
     });
@@ -1543,7 +1540,6 @@ fn shared_idless_cte_filters_the_second_slot() {
         }],
         body: Box::new(LogicalPlan::Union {
             inputs: vec![consumer(1), consumer(3)],
-            all: true,
             schema,
         }),
     });

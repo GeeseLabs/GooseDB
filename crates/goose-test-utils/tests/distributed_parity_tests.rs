@@ -531,36 +531,18 @@ fn test_differential_oracle_local_distributed_parquet_iceberg_equivalence() {
         .unwrap();
     }
 
-    // Direct IR can give the two operands and their output three distinct sets of names.
-    // SQL binding normally aligns the labels before either pruning or exchange planning.
+    // Direct SQL INTERSECT ALL across distinct alias names matches 1-thread, in-process, and TCP.
+    let expected = collect_formatted(
+        &ctx_1t,
+        "SELECT o_custkey FROM orders INTERSECT ALL SELECT c_custkey FROM customer",
+    );
+    assert!(!expected.is_empty());
     for ctx in [&ctx_1t, &ctx_inproc, &ctx_tcp] {
-        let left = ctx
-            .fixture_query("SELECT o_custkey AS left_key FROM orders")
-            .unwrap();
-        let right = ctx
-            .fixture_query("SELECT c_custkey AS right_key FROM customer")
-            .unwrap();
-        let field = left.schema().fields[0].clone().with_name("set_key");
-        let plan = goose_ir::LogicalPlan::SetOperation {
-            inputs: vec![left.logical_plan().clone(), right.logical_plan().clone()],
-            op: goose_ir::SetOp::Intersect,
-            all: true,
-            schema: Schema::new(vec![field]),
-        };
-        let actual = ctx
-            .execute_logical_plan(goose_dataframe::context::StatementPlan::standalone(plan))
-            .map(|(batches, _)| batches)
-            .unwrap();
-        let rows = actual
-            .iter()
-            .flat_map(|batch| (0..batch.num_rows).map(|i| batch.get_row(i)))
-            .collect();
-        let expected = collect_formatted(
-            &ctx_1t,
-            "SELECT o_custkey FROM orders INTERSECT ALL SELECT c_custkey FROM customer",
+        let actual = collect_formatted(
+            ctx,
+            "SELECT o_custkey AS left_key FROM orders INTERSECT ALL SELECT c_custkey AS right_key FROM customer",
         );
-        assert!(!expected.is_empty());
-        assert_eq!(normalize_rows(rows), expected);
+        assert_eq!(actual, expected);
     }
 
     // Verify Q6 actually pruned row groups on Parquet and files on Iceberg!

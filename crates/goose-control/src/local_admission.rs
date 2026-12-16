@@ -48,11 +48,9 @@ pub fn materializes(plan: &LogicalPlan) -> bool {
     let mut pending = vec![plan];
     while let Some(node) = pending.pop() {
         match node {
-            LogicalPlan::Join { .. }
-            | LogicalPlan::Window { .. }
-            | LogicalPlan::Sort { .. }
-            | LogicalPlan::SetOperation { .. }
-            | LogicalPlan::Union { all: false, .. } => return true,
+            LogicalPlan::Join { .. } | LogicalPlan::Window { .. } | LogicalPlan::Sort { .. } => {
+                return true;
+            }
             LogicalPlan::Aggregate {
                 group_exprs,
                 aggr_exprs,

@@ -1281,7 +1281,7 @@ fn column_id_eq_union_flatten_join_reorder_cte_window_wire_and_pinned_iceberg() 
         .optimized_plan()
         .unwrap();
     assert!(
-        matches!(&*u3, LogicalPlan::Union { inputs, all: true, .. } if inputs.len() == 3),
+        matches!(&*u3, LogicalPlan::Union { inputs, .. } if inputs.len() == 3),
         "expected 3-way flattened Union, got:\n{}",
         u3.display_tree()
     );

@@ -18,7 +18,6 @@ mod join;
 mod order;
 mod physical;
 mod prune;
-use aggregate::plan_distinct;
 pub use display::ScanPruning;
 pub(crate) use join::swap_build_side;
 pub use physical::PhysicalCteDef;
@@ -692,41 +691,7 @@ impl<'a> PhysicalPlanner<'a> {
                     fetch: *fetch,
                 })
             }
-            LogicalPlan::SetOperation {
-                inputs,
-                op,
-                all,
-                schema,
-            } => {
-                let mut children = inputs
-                    .iter()
-                    .map(|c| self.plan_node(c, num_workers, sizes))
-                    .collect::<Result<Vec<_>, _>>()?;
-                if !*all && can_lower_set_operation_to_join(&children, schema) {
-                    return Ok(self.lower_set_operation_to_join(
-                        inputs,
-                        children,
-                        *op,
-                        schema,
-                        num_workers,
-                        sizes,
-                    ));
-                }
-                if num_workers > 1 {
-                    children = properties::align_set(children, num_workers);
-                }
-                Ok(PhysicalPlan::SetOperation {
-                    inputs: children,
-                    op: *op,
-                    all: *all,
-                    schema: schema.clone(),
-                })
-            }
-            LogicalPlan::Union {
-                inputs,
-                all,
-                schema,
-            } => {
+            LogicalPlan::Union { inputs, schema } => {
                 let phys_inputs: Vec<PhysicalPlan> = inputs
                     .iter()
                     .map(|i| {
@@ -743,15 +708,10 @@ impl<'a> PhysicalPlanner<'a> {
                         }
                     })
                     .collect::<Result<_, _>>()?;
-                let u = PhysicalPlan::Union {
+                Ok(PhysicalPlan::Union {
                     inputs: phys_inputs,
                     schema: schema.clone(),
-                };
-                if *all {
-                    Ok(u)
-                } else {
-                    Ok(plan_distinct(u, num_workers))
-                }
+                })
             }
         }
     }
@@ -842,122 +802,6 @@ impl<'a> PhysicalPlanner<'a> {
             None => scan_node,
         }
     }
-
-    fn lower_set_operation_to_join(
-        &self,
-        logical_inputs: &[LogicalPlan],
-        children: Vec<PhysicalPlan>,
-        op: goose_ir::SetOp,
-        schema: &Schema,
-        num_workers: usize,
-        sizes: &mut size::PlanSizer<'_>,
-    ) -> PhysicalPlan {
-        let join_type = match op {
-            goose_ir::SetOp::Intersect => JoinType::LeftSemi,
-            goose_ir::SetOp::Except => JoinType::LeftAnti,
-        };
-        let null_equals_null = vec![true; schema.len()];
-        let mut iter = children.into_iter();
-        let first_physical = iter.next().expect("lowered set operation has >= 2 inputs");
-        let left_distinct = set_input_provably_distinct(&logical_inputs[0], &first_physical);
-        let lbytes = sizes.size(&logical_inputs[0]).est_bytes;
-        let mut acc = first_physical;
-        for (idx, mut p_right) in iter.enumerate() {
-            let ls = acc.schema();
-            let rs = p_right.schema();
-            let on: Vec<(Expr, Expr)> = ls
-                .fields
-                .iter()
-                .zip(&rs.fields)
-                .map(|(l, r)| (goose_ir::col_ref(l), goose_ir::col_ref(r)))
-                .collect();
-            if num_workers > 1 {
-                let r_est = sizes.size(&logical_inputs[idx + 1]);
-                let alignment = properties::JoinAlignment::new(
-                    &acc,
-                    &p_right,
-                    &on,
-                    num_workers,
-                    lbytes,
-                    r_est.est_bytes,
-                );
-                let hash_bytes = Some(alignment.shuffle_bytes(lbytes, r_est.est_bytes));
-                let broadcast_threshold =
-                    self.config.effective_broadcast_threshold_bytes(num_workers);
-                let repart_cost = hash_bytes.map(|h| {
-                    goose_ir::stats::repartition_exchange_cost(h, broadcast_threshold, num_workers)
-                });
-                let right_cost = (properties::delivered_distribution(&acc)
-                    != properties::Distribution::Broadcast)
-                    .then(|| {
-                        goose_ir::stats::broadcast_exchange_cost(
-                            r_est.broadcast_bytes,
-                            lbytes,
-                            repart_cost,
-                            broadcast_threshold,
-                            num_workers,
-                        )
-                    })
-                    .flatten();
-                if right_cost.is_some_and(|c| repart_cost.is_none_or(|h| c < h)) {
-                    p_right = properties::Required::partition(
-                        Partitioning::Broadcast,
-                        num_workers,
-                        false,
-                    )
-                    .enforce(p_right);
-                } else {
-                    (acc, p_right) = alignment.apply(acc, p_right);
-                }
-            }
-            acc = PhysicalPlan::HashJoin {
-                build_side: Default::default(),
-                left: Box::new(acc),
-                right: Box::new(p_right),
-                join_type,
-                on,
-                null_equals_null: null_equals_null.clone(),
-                filter: None,
-                schema: ls,
-                output_projection: None,
-            };
-        }
-        let acc_schema = acc.schema();
-        if acc_schema != *schema {
-            acc = PhysicalPlan::Project {
-                input: Box::new(acc),
-                exprs: acc_schema.fields.iter().map(goose_ir::col_ref).collect(),
-                schema: schema.clone(),
-            };
-        }
-        if !left_distinct {
-            acc = plan_distinct(acc, num_workers);
-        }
-        acc
-    }
-}
-
-fn has_unique_column_keys(schema: &Schema) -> bool {
-    schema
-        .fields
-        .iter()
-        .enumerate()
-        .all(|(i, f)| schema.index_of_id(f.column_id()) == Some(i))
-}
-
-fn can_lower_set_operation_to_join(children: &[PhysicalPlan], schema: &Schema) -> bool {
-    if children.len() < 2 || schema.fields.is_empty() || !has_unique_column_keys(schema) {
-        return false;
-    }
-    children.iter().all(|child| {
-        let s = child.schema_ref();
-        s.len() == schema.len()
-            && has_unique_column_keys(&s)
-            && s.fields
-                .iter()
-                .zip(&schema.fields)
-                .all(|(a, b)| a.data_type == b.data_type)
-    })
 }
 
 fn rewrite_expr_columns(expr: Expr, resolve: &impl Fn(&Expr) -> Option<Expr>) -> Option<Expr> {
@@ -1195,24 +1039,6 @@ fn push_local_window_prefix(
         exprs: passthrough,
         schema: local_schema,
     })
-}
-
-fn set_input_provably_distinct(logical: &LogicalPlan, physical: &PhysicalPlan) -> bool {
-    matches!(
-        logical,
-        LogicalPlan::Aggregate { default_groups, .. } if default_groups.is_empty()
-    ) || matches!(
-        logical,
-        LogicalPlan::SetOperation { all: false, .. } | LogicalPlan::Union { all: false, .. }
-    ) || matches!(physical, PhysicalPlan::Distinct { partial: false, .. })
-        || matches!(
-            physical,
-            PhysicalPlan::HashAgg {
-                mode: HashAggMode::Single | HashAggMode::Final,
-                default_groups,
-                ..
-            } if default_groups.is_empty()
-        )
 }
 
 /// Resolve a join key expression through pass-through `Filter`/`Project`

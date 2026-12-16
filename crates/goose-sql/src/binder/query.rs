@@ -299,11 +299,7 @@ impl SqlBinder<'_> {
         if inputs.len() == 1 {
             Ok(inputs.pop().unwrap())
         } else {
-            Ok(LogicalPlan::Union {
-                inputs,
-                all: true,
-                schema,
-            })
+            Ok(LogicalPlan::Union { inputs, schema })
         }
     }
 

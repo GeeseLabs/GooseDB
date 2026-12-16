@@ -645,7 +645,6 @@ fn common_subplans_defers_inner_joins_until_after_join_reorder() {
     };
     let union_schema = dup_agg.schema();
     let dup_plan = goose_ir::test_support::bind_test_plan(LogicalPlan::Union {
-        all: true,
         inputs: vec![dup_agg.clone(), dup_agg],
         schema: union_schema,
     });

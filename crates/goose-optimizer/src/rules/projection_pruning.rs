@@ -286,13 +286,9 @@ fn narrowest_slot(schema: &Schema) -> Option<usize> {
 
 fn narrow_union_indices(
     inputs: &[LogicalPlan],
-    all: bool,
     schema: &Schema,
     required: &HashSet<ColumnId>,
 ) -> Option<Vec<usize>> {
-    if !all {
-        return None;
-    }
     let mut keep = required_indices(schema, required);
     if keep.is_empty() {
         keep.push(narrowest_slot(schema)?);
@@ -494,25 +490,8 @@ fn collect_cte_uses<'a>(
             }
             Ok(())
         }
-        LogicalPlan::SetOperation { inputs, .. } => {
-            for branch in inputs {
-                let all_cols: HashSet<ColumnId> = branch
-                    .schema_ref()
-                    .fields
-                    .iter()
-                    .map(Field::column_id)
-                    .filter(|id| id.is_bound())
-                    .collect();
-                collect_cte_uses(branch, &all_cols, found)?;
-            }
-            Ok(())
-        }
-        LogicalPlan::Union {
-            inputs,
-            all,
-            schema,
-        } => {
-            let keep = narrow_union_indices(inputs, *all, schema, required);
+        LogicalPlan::Union { inputs, schema } => {
+            let keep = narrow_union_indices(inputs, schema, required);
             for branch in inputs {
                 let s = branch.schema_ref();
                 count_fields(keep.as_ref().map_or(s.len(), Vec::len));
@@ -910,17 +889,8 @@ fn prune(
             **body = new_body;
             Ok((plan, changed))
         }
-        LogicalPlan::SetOperation { inputs, .. } => {
-            let (new_inputs, any_changed) = prune_set_inputs(std::mem::take(inputs), uses)?;
-            *inputs = new_inputs;
-            Ok((plan, any_changed))
-        }
-        LogicalPlan::Union {
-            inputs,
-            all,
-            schema,
-        } => {
-            if let Some(keep) = narrow_union_indices(inputs, *all, schema, required) {
+        LogicalPlan::Union { inputs, schema } => {
+            if let Some(keep) = narrow_union_indices(inputs, schema, required) {
                 let mut branches = Vec::new();
                 for branch in std::mem::take(inputs) {
                     let fields = branch.schema().project(&keep)?;
@@ -1024,7 +994,6 @@ mod tests {
             reference(),
             LogicalPlan::Union {
                 inputs: vec![reference(), scan()],
-                all: true,
                 schema: schema.clone(),
             },
         ] {
@@ -1071,7 +1040,6 @@ mod tests {
                         schema: layout(prefix),
                     })
                     .to_vec(),
-                all: true,
                 schema: consumer.clone(),
             }),
         };
@@ -1261,7 +1229,6 @@ mod tests {
         for _ in 0..DEPTH {
             producer = LogicalPlan::Union {
                 inputs: vec![producer, leaf.clone()],
-                all: true,
                 schema: schema.clone(),
             };
         }

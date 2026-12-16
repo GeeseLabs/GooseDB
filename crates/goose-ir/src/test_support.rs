@@ -332,8 +332,7 @@ fn bind_plan_in_place(plan: &mut LogicalPlan, outer: &mut Vec<Schema>) {
                 *pred = bind_expr(taken, &out_schema, outer);
             }
         }
-        LogicalPlan::Union { inputs, schema, .. }
-        | LogicalPlan::SetOperation { inputs, schema, .. } => {
+        LogicalPlan::Union { inputs, schema } => {
             for input in inputs.iter_mut() {
                 bind_plan_in_place(input, outer);
             }

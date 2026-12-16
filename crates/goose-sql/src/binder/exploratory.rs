@@ -624,10 +624,6 @@ fn summarize(input: LogicalPlan) -> exn::Result<LogicalPlan, SqlError> {
             id,
             plan: aggregate,
         }],
-        body: Box::new(LogicalPlan::Union {
-            inputs,
-            all: true,
-            schema,
-        }),
+        body: Box::new(LogicalPlan::Union { inputs, schema }),
     })
 }

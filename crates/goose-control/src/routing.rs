@@ -50,7 +50,6 @@ fn exchange_barriers(plan: &LogicalPlan) -> usize {
                 | LogicalPlan::Aggregate { .. }
                 | LogicalPlan::Window { .. }
                 | LogicalPlan::Sort { .. }
-                | LogicalPlan::SetOperation { .. }
         ) {
             count += 1;
         }

@@ -815,7 +815,6 @@ fn apply_relation_alias(mut plan: LogicalPlan, alias: &str) -> LogicalPlan {
         | LogicalPlan::Aggregate { schema, .. }
         | LogicalPlan::Join { schema, .. }
         | LogicalPlan::Union { schema, .. }
-        | LogicalPlan::SetOperation { schema, .. }
         | LogicalPlan::Values { schema, .. }
         | LogicalPlan::Window { schema, .. }
         | LogicalPlan::Expand { schema, .. } => {
