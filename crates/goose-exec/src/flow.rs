@@ -1579,11 +1579,9 @@ mod tests {
             let _op = enter_op(&metrics);
             // Fan out across the global MorselThreadPool so worker threads inherit flow_op="n0".
             crate::pool::MorselThreadPool::global().map(4, 4, |_| {
-                let clock = goose_ir::GlobalContext::current()
-                    .executor_thread_clock()
-                    .unwrap();
-                let start = clock.nanos().unwrap();
-                while clock.nanos().unwrap() - start < 25_000_000 {
+                let ctx = goose_ir::GlobalContext::current();
+                let start = ctx.thread_cpu_time_ns().unwrap();
+                while ctx.thread_cpu_time_ns().unwrap() - start < 25_000_000 {
                     std::hint::spin_loop();
                 }
             });

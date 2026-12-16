@@ -217,11 +217,9 @@ fn finished_stage_cpu_remains_observable_while_the_other_worker_runs() {
         .with_remote_charge(workers[0].scan_charge(7));
     {
         let _cpu = running.enter_query_cpu();
-        let clock = goose_ir::GlobalContext::current()
-            .executor_thread_clock()
-            .unwrap();
-        let start = clock.nanos().unwrap();
-        while clock.nanos().unwrap() - start < 1_000_000 {
+        let ctx = goose_ir::GlobalContext::current();
+        let start = ctx.thread_cpu_time_ns().unwrap();
+        while ctx.thread_cpu_time_ns().unwrap() - start < 1_000_000 {
             std::hint::spin_loop();
         }
     }

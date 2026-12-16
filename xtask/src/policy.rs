@@ -2214,7 +2214,6 @@ mod tests {
             }
             for path in [
                 "crates/goose-ir/src/global.rs",
-                "crates/goose-ir/src/global/cpu_clock.rs",
                 "crates/goose-ir/src/runtime/sim.rs",
                 "crates/goose-exec/tests/a.rs",
                 "crates/goose-bench/src/lib.rs",

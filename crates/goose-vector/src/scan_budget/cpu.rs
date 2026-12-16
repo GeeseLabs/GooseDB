@@ -12,15 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! CPU time charged to a query, including drivers still executing at poll time.
+//! CPU time charged to a query using calling-thread CPU clocks retired on scope exit.
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
-
-use goose_ir::ThreadCpuClock;
 
 use super::ScanByteBudget;
 
@@ -62,9 +60,7 @@ pub(super) struct CpuState {
     retired_ns: u64,
     supported: bool,
     capacity: u64,
-    active: BTreeMap<u64, (ThreadCpuClock, u64, Arc<str>)>,
     threads: BTreeMap<Arc<str>, ThreadCpuEntry>,
-    next: u64,
     workers: Option<BTreeMap<String, WorkerCpu>>,
 }
 
@@ -75,8 +71,9 @@ struct WorkerCpu {
 }
 
 type Ledger = Arc<Mutex<CpuState>>;
+type ActiveScope = (Ledger, u64, Arc<str>);
 thread_local! {
-    static ACTIVE: RefCell<Option<(Ledger, u64)>> = const { RefCell::new(None) };
+    static ACTIVE: RefCell<Option<ActiveScope>> = const { RefCell::new(None) };
     static THREAD_INFO: (Arc<str>, Arc<ThreadFlowSlot>) = {
         let label = std::thread::current()
             .name()
@@ -142,21 +139,17 @@ fn decode_flow_op(encoded: u32) -> Option<u32> {
     encoded.checked_sub(1)
 }
 
-fn begin(ledger: Ledger) -> Option<(Ledger, u64)> {
-    let clock = goose_ir::GlobalContext::current().executor_thread_clock()?;
-    let start = clock.nanos()?;
+fn begin(ledger: Ledger) -> Option<ActiveScope> {
+    let start = goose_ir::GlobalContext::current().thread_cpu_time_ns()?;
     let (label, slot) = current_thread_info();
     if slot.active_op.load(Ordering::Relaxed) == NO_FLOW_OP {
         slot.last_op.store(NO_FLOW_OP, Ordering::Relaxed);
     }
     let mut state = ledger.lock().expect("CPU ledger");
-    let id = state.next;
-    state.next += 1;
     state.supported = true;
-    state.active.insert(id, (clock, start, Arc::clone(&label)));
     let entry = state
         .threads
-        .entry(label)
+        .entry(Arc::clone(&label))
         .or_insert_with(|| ThreadCpuEntry {
             retired_ns: 0,
             active_count: 0,
@@ -164,21 +157,21 @@ fn begin(ledger: Ledger) -> Option<(Ledger, u64)> {
         });
     entry.active_count += 1;
     drop(state);
-    Some((ledger, id))
+    Some((ledger, start, label))
 }
 
-fn finish((ledger, id): (Ledger, u64)) -> Ledger {
+fn finish((ledger, start, label): ActiveScope) -> Ledger {
+    let delta = goose_ir::GlobalContext::current()
+        .thread_cpu_time_ns()
+        .map(|end| end.saturating_sub(start));
     let mut state = ledger.lock().expect("CPU ledger");
-    if let Some((clock, start, label)) = state.active.remove(&id) {
-        let delta = clock.nanos().map(|end| end.saturating_sub(start));
+    if let Some(delta) = delta {
+        state.retired_ns = state.retired_ns.saturating_add(delta);
+    }
+    if let Some(entry) = state.threads.get_mut(&label) {
+        entry.active_count = entry.active_count.saturating_sub(1);
         if let Some(delta) = delta {
-            state.retired_ns = state.retired_ns.saturating_add(delta);
-        }
-        if let Some(entry) = state.threads.get_mut(&label) {
-            entry.active_count = entry.active_count.saturating_sub(1);
-            if let Some(delta) = delta {
-                entry.retired_ns = entry.retired_ns.saturating_add(delta);
-            }
+            entry.retired_ns = entry.retired_ns.saturating_add(delta);
         }
     }
     drop(state);
@@ -203,7 +196,7 @@ impl ScanByteBudget {
         let ledger = self.1.as_ref().map(|s| &s.cpu);
         let same = ACTIVE.with_borrow(|active| match (active, ledger) {
             (None, None) => true,
-            (Some((old, _)), Some(new)) => Arc::ptr_eq(old, new),
+            (Some((old, _, _)), Some(new)) => Arc::ptr_eq(old, new),
             _ => false,
         });
         if same {
@@ -219,7 +212,7 @@ impl ScanByteBudget {
             let mut state = s.cpu.lock().expect("CPU ledger");
             state.capacity = capacity as u64;
             state.supported = goose_ir::GlobalContext::current()
-                .executor_thread_clock()
+                .thread_cpu_time_ns()
                 .is_some();
         }
     }
@@ -266,13 +259,7 @@ impl ScanByteBudget {
         if !state.supported || state.capacity == 0 {
             return None;
         }
-        let cpu = state
-            .active
-            .values()
-            .try_fold(state.retired_ns, |sum, (clock, start, _)| {
-                Some(sum + clock.nanos()?.saturating_sub(*start))
-            })?;
-        Some((cpu, state.capacity))
+        Some((state.retired_ns, state.capacity))
     }
 
     pub fn query_thread_cpus(&self) -> Option<Vec<ThreadCpuSnapshot>> {
@@ -280,14 +267,8 @@ impl ScanByteBudget {
         if state.workers.is_some() || !state.supported || state.capacity == 0 {
             return None;
         }
-        let mut live_by_thread: BTreeMap<&str, u64> = BTreeMap::new();
-        for (clock, start, label) in state.active.values() {
-            let delta = clock.nanos()?.saturating_sub(*start);
-            *live_by_thread.entry(label.as_ref()).or_insert(0) += delta;
-        }
         let mut out = Vec::with_capacity(state.threads.len());
         for (label, entry) in &state.threads {
-            let live = live_by_thread.get(label.as_ref()).copied().unwrap_or(0);
             let active = entry.active_count > 0;
             let active_op = active
                 .then(|| decode_flow_op(entry.slot.active_op.load(Ordering::Relaxed)))
@@ -295,7 +276,7 @@ impl ScanByteBudget {
             let last_op = decode_flow_op(entry.slot.last_op.load(Ordering::Relaxed));
             out.push(ThreadCpuSnapshot {
                 id: label.to_string(),
-                cpu_ns: entry.retired_ns.saturating_add(live),
+                cpu_ns: entry.retired_ns,
                 active,
                 active_op,
                 last_op,
@@ -330,7 +311,7 @@ mod tests {
         all(target_os = "linux", target_pointer_width = "64")
     ))]
     #[test]
-    fn long_running_executor_is_visible_and_isolated_before_it_returns() {
+    fn executor_scopes_retire_cpu_and_stay_isolated_across_queries() {
         let query = ScanByteBudget::tracked(None);
         let other = ScanByteBudget::tracked(None);
         query.set_cpu_capacity(1);
@@ -340,14 +321,14 @@ mod tests {
         std::thread::scope(|scope| {
             let task_query = &query;
             scope.spawn(move || {
-                let _running = task_query.enter_query_cpu();
-                let clock = goose_ir::GlobalContext::current()
-                    .executor_thread_clock()
-                    .unwrap();
+                let ctx = goose_ir::GlobalContext::current();
                 for _ in 0..3 {
-                    let start = clock.nanos().unwrap();
-                    while clock.nanos().unwrap() - start < 1_000_000 {
-                        std::hint::spin_loop();
+                    {
+                        let _running = task_query.enter_query_cpu();
+                        let start = ctx.thread_cpu_time_ns().unwrap();
+                        while ctx.thread_cpu_time_ns().unwrap() - start < 1_000_000 {
+                            std::hint::spin_loop();
+                        }
                     }
                     ready.send(()).unwrap();
                     next.recv().unwrap();
@@ -383,11 +364,9 @@ mod tests {
                 .spawn_scoped(scope, move || {
                     let _running = task_query.enter_query_cpu();
                     let _op = enter_thread_flow_op(13); // 0-based node idx 12 ("n12")
-                    let clock = goose_ir::GlobalContext::current()
-                        .executor_thread_clock()
-                        .unwrap();
-                    let start = clock.nanos().unwrap();
-                    while clock.nanos().unwrap() - start < 2_000_000 {
+                    let ctx = goose_ir::GlobalContext::current();
+                    let start = ctx.thread_cpu_time_ns().unwrap();
+                    while ctx.thread_cpu_time_ns().unwrap() - start < 2_000_000 {
                         std::hint::spin_loop();
                     }
                     ready.send(()).unwrap();
@@ -397,15 +376,12 @@ mod tests {
 
             sample.recv().unwrap();
             let threads = query.query_thread_cpus().unwrap();
-            let (total_ns, cap) = query.query_cpu().unwrap();
+            let (_, cap) = query.query_cpu().unwrap();
             assert_eq!(cap, 2);
             let worker = threads.iter().find(|t| t.id == "goose-worker-0").unwrap();
             assert!(worker.active);
             assert_eq!(worker.active_op, Some(12));
             assert_eq!(worker.last_op, Some(12));
-            assert!(worker.cpu_ns >= 1_500_000);
-            let sum_ns: u64 = threads.iter().map(|t| t.cpu_ns).sum();
-            assert!(sum_ns >= worker.cpu_ns && total_ns.abs_diff(sum_ns) < 5_000_000);
             advance.send(()).unwrap();
         });
 
