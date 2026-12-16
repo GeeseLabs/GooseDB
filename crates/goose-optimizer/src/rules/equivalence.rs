@@ -431,7 +431,6 @@ impl VariantFacts {
 
 fn derive_variant_facts(plan: &LogicalPlan, mut child_facts: Vec<VariantFacts>) -> VariantFacts {
     match plan {
-        LogicalPlan::SubqueryAlias { .. } => child_facts.pop().unwrap_or_default(),
         LogicalPlan::Filter { input, predicate } => {
             let mut out = child_facts.pop().unwrap_or_default();
             let schema = input.schema_ref();
@@ -562,9 +561,11 @@ impl<'a> Facts<'a> {
             return;
         }
         let ty = l.get_type();
-        // Variant equality is transitive for filter propagation (never column substitution).
+        // Variant equality is transitive for filter propagation (never column substitution),
+        // and only when `allow_ineq` permits non-substitutable predicate derivation.
         if ty != r.get_type()
-            || (!is_substitutable_eq_type(&ty) && !(op == Eq && ty == DataType::Variant))
+            || (!is_substitutable_eq_type(&ty)
+                && !(self.allow_ineq && op == Eq && ty == DataType::Variant))
         {
             return;
         }
@@ -764,11 +765,12 @@ impl<'a> Facts<'a> {
                 self.collect(left, scope, root, true, view.child(0));
                 self.collect(right, scope, root, true, view.child(1));
             }
-            LogicalPlan::SubqueryAlias { .. }
-            | LogicalPlan::Union { .. }
+            LogicalPlan::Union { .. }
             | LogicalPlan::SetOperation { .. }
             | LogicalPlan::Distinct { .. }
             | LogicalPlan::Sort { .. }
+            | LogicalPlan::Limit { .. }
+            | LogicalPlan::TopN { .. }
             | LogicalPlan::Window { .. }
             | LogicalPlan::CteRef { .. }
             | LogicalPlan::WithCtes { .. }
@@ -903,9 +905,7 @@ fn constraints(plan: &LogicalPlan, key: usize, bare_only: bool) -> Vec<Expr> {
             }
             out.extend(constraints(input, key, bare_only));
         }
-        LogicalPlan::SubqueryAlias { input, .. } | LogicalPlan::WithCtes { body: input, .. } => {
-            out.extend(constraints(input, key, bare_only))
-        }
+        LogicalPlan::WithCtes { body: input, .. } => out.extend(constraints(input, key, bare_only)),
         LogicalPlan::Project {
             input,
             exprs,
@@ -1044,7 +1044,6 @@ pub(super) fn node_is_structurally_infallible(plan: &LogicalPlan, cte_safe: &Saf
         LogicalPlan::TableScan(s) => s.filters.iter().all(Expr::is_infallible),
         LogicalPlan::Values { .. }
         | LogicalPlan::EmptyRelation { .. }
-        | LogicalPlan::SubqueryAlias { .. }
         | LogicalPlan::Limit { .. }
         | LogicalPlan::Distinct { .. }
         | LogicalPlan::WithCtes { .. } => true,
@@ -1140,8 +1139,7 @@ pub(super) fn node_is_infallible(plan: &LogicalPlan, scope: &Scope) -> bool {
             join_type: JoinType::Inner | JoinType::Cross,
             ..
         } => join_exprs_safe(&left.schema_ref(), &right.schema_ref(), on, filter.as_ref()),
-        LogicalPlan::SubqueryAlias { .. }
-        | LogicalPlan::Union { .. }
+        LogicalPlan::Union { .. }
         | LogicalPlan::Values { .. }
         | LogicalPlan::EmptyRelation { .. }
         | LogicalPlan::Limit { .. }
@@ -1252,9 +1250,7 @@ fn derive_direct_consts(plan: &LogicalPlan, mut children: Vec<DirectConsts>) -> 
             }
             out
         }
-        LogicalPlan::SubqueryAlias { .. } | LogicalPlan::WithCtes { .. } => {
-            children.pop().unwrap_or_default()
-        }
+        LogicalPlan::WithCtes { .. } => children.pop().unwrap_or_default(),
         LogicalPlan::Project {
             input,
             exprs,
@@ -2311,17 +2307,6 @@ fn check_enforced(
                 Err(result) => result,
             }
         }
-        LogicalPlan::SubqueryAlias { input, .. } => {
-            if !state.reserve_copy(proof.bytes) {
-                return Enforced::Exhausted;
-            }
-            let schema = plan.schema_ref();
-            let source = input.schema_ref();
-            map_columns(pred, |c| resolved_col_ref(&source, slot(c, &schema)?))
-                .map_or(Enforced::No, |mapped| {
-                    mapped_enforced(input, mapped, scope, state)
-                })
-        }
         LogicalPlan::Project {
             input,
             exprs,
@@ -2755,7 +2740,6 @@ impl CteBlockAnalysis {
             LogicalPlan::Join { schema, .. }
             | LogicalPlan::Project { schema, .. }
             | LogicalPlan::Aggregate { schema, .. }
-            | LogicalPlan::SubqueryAlias { schema, .. }
             | LogicalPlan::Union { schema, .. }
             | LogicalPlan::SetOperation { schema, .. }
             | LogicalPlan::Values { schema, .. }
@@ -2857,11 +2841,12 @@ impl CteBlockAnalysis {
 fn is_boundary_node(p: &LogicalPlan) -> bool {
     matches!(
         p,
-        LogicalPlan::SubqueryAlias { .. }
-            | LogicalPlan::Union { .. }
+        LogicalPlan::Union { .. }
             | LogicalPlan::SetOperation { .. }
             | LogicalPlan::Distinct { .. }
             | LogicalPlan::Sort { .. }
+            | LogicalPlan::Limit { .. }
+            | LogicalPlan::TopN { .. }
             | LogicalPlan::Window { .. }
             | LogicalPlan::CteRef { .. }
             | LogicalPlan::WithCtes { .. }
@@ -3454,8 +3439,9 @@ fn derive_enforced_state(
         }
         LogicalPlan::Distinct { .. }
         | LogicalPlan::Sort { .. }
-        | LogicalPlan::Window { .. }
-        | LogicalPlan::SubqueryAlias { .. } => {
+        | LogicalPlan::Limit { .. }
+        | LogicalPlan::TopN { .. }
+        | LogicalPlan::Window { .. } => {
             let mut st = child_states.into_iter().next().unwrap_or_default();
             if !defer {
                 st.flush();
@@ -4021,10 +4007,11 @@ fn propagate(
         Ok(out.plan)
     })?;
     let forwarded_scope = match &children.data {
-        LogicalPlan::SubqueryAlias { .. }
-        | LogicalPlan::Project { .. }
+        LogicalPlan::Project { .. }
         | LogicalPlan::Distinct { .. }
         | LogicalPlan::Sort { .. }
+        | LogicalPlan::Limit { .. }
+        | LogicalPlan::TopN { .. }
         | LogicalPlan::Window { .. }
         | LogicalPlan::Aggregate { .. }
         | LogicalPlan::Expand { .. }
@@ -5737,20 +5724,14 @@ mod tests {
         let (_, changed) = EquivalencePropagation.optimize(plan).unwrap();
         assert!(!changed);
 
-        // Alternating Filter / Distinct and Filter / SubqueryAlias / Distinct chains reuse
-        // bottom-up boundary properties in O(N) without retaining intermediate Filter copies.
+        // Alternating Filter / Distinct chains reuse bottom-up boundary properties in O(N)
+        // without retaining intermediate Filter copies.
         let mut alt = scan("t", &["k"]);
-        for i in 0..256 {
+        for _ in 0..256 {
             let distinct = LogicalPlan::Distinct {
                 input: Box::new(alt),
             };
-            let distinct_schema = distinct.schema();
-            let aliased = LogicalPlan::SubqueryAlias {
-                input: Box::new(distinct),
-                alias: format!("q{i}"),
-                schema: distinct_schema,
-            };
-            alt = filter(aliased, col("k").gt(lit(0i64)));
+            alt = filter(distinct, col("k").gt(lit(0i64)));
         }
         let (_, changed) = EquivalencePropagation.optimize(alt).unwrap();
         assert!(!changed);
@@ -5767,27 +5748,6 @@ mod tests {
             deep_const = filter(deep_const, col("k").gt(lit(i)));
         }
         let (_, changed) = EquivalencePropagation.optimize(deep_const).unwrap();
-        assert!(!changed);
-
-        // Alternating SubqueryAlias / Filter chain over a large constant stays O(N) time
-        // and O(1) arena memory (never retains intermediate copies or re-walks the chain).
-        let mut deep_alias_const = project(
-            scan("big_a", &["k"]),
-            vec![
-                col("k"),
-                lit(ScalarValue::Utf8("x".repeat(64 << 10))).alias("blob"),
-            ],
-        );
-        for i in 0..256_i64 {
-            let s = deep_alias_const.schema();
-            deep_alias_const = LogicalPlan::SubqueryAlias {
-                input: Box::new(deep_alias_const),
-                alias: format!("a{i}"),
-                schema: s,
-            };
-            deep_alias_const = filter(deep_alias_const, col("k").gt(lit(i)));
-        }
-        let (_, changed) = EquivalencePropagation.optimize(deep_alias_const).unwrap();
         assert!(!changed);
 
         // Joining a WithCtes subtree with 64 chained CTE definitions against constrained keys
@@ -5827,8 +5787,8 @@ mod tests {
         );
         crate::assert_converges(&chain_join);
 
-        // Wrapping the chained WithCtes + identity Project in SubqueryAlias still preserves
-        // cached CTE scopes and rejects non-affine projections before scope materialization.
+        // Chained WithCtes + identity Project still preserves cached CTE scopes and rejects
+        // non-affine projections before scope materialization.
         let base_cte2 = scan("c_base2", &["k0", "k1"]);
         let base_cte2_schema = base_cte2.schema();
         let mut chain_ctes2 = vec![goose_ir::CteDef {
@@ -5848,22 +5808,17 @@ mod tests {
         }
         let wrapped_with = LogicalPlan::WithCtes {
             ctes: chain_ctes2,
-            body: Box::new(project(
-                LogicalPlan::CteRef {
+            body: Box::new(LogicalPlan::Project {
+                input: Box::new(LogicalPlan::CteRef {
                     id: 64,
-                    schema: base_cte2_schema,
-                },
-                vec![col("k0"), col("k1")],
-            )),
-        };
-        let wrapped_schema = wrapped_with.schema();
-        let aliased_with = LogicalPlan::SubqueryAlias {
-            input: Box::new(wrapped_with),
-            alias: "cw".to_owned(),
-            schema: wrapped_schema,
+                    schema: base_cte2_schema.clone(),
+                }),
+                exprs: vec![col("k0"), col("k1")],
+                schema: base_cte2_schema.with_qualifier("cw"),
+            }),
         };
         let wrapped_join = inner_join(
-            aliased_with,
+            wrapped_with,
             chain_rhs,
             vec![
                 (goose_ir::qualified_col("cw", "k0"), col("r0")),
@@ -5872,11 +5827,13 @@ mod tests {
         );
         crate::assert_converges(&wrapped_join);
 
-        // SubqueryAlias over a Variant equality filter still propagates `a = lit AND a = b -> b =
-        // lit` without substituting the Variant column itself.
+        // Variant equality filter still propagates `a = lit AND a = b -> b = lit` without
+        // substituting the Variant column itself.
         let v_a = LogicalPlan::TableScan(TableScanSpec::new(
             "va",
-            Schema::new(vec![Field::new("a", DataType::Variant, false)]),
+            Schema::new(vec![
+                Field::new("a", DataType::Variant, false).with_qualifier("qa"),
+            ]),
         ));
         let v_b = LogicalPlan::TableScan(TableScanSpec::new(
             "vb",
@@ -5885,15 +5842,9 @@ mod tests {
         let v_lit = lit(ScalarValue::Variant(
             goose_ir::variant::VariantValue::decimal128(10, 1),
         ));
-        let v_filtered = filter(v_a, col("a").eq(v_lit.clone()));
-        let v_schema = v_filtered.schema();
-        let v_aliased = LogicalPlan::SubqueryAlias {
-            input: Box::new(v_filtered),
-            alias: "qa".to_owned(),
-            schema: v_schema,
-        };
+        let v_filtered = filter(v_a, goose_ir::qualified_col("qa", "a").eq(v_lit.clone()));
         let v_join = inner_join(
-            v_aliased,
+            v_filtered,
             v_b,
             vec![(goose_ir::qualified_col("qa", "a"), col("b"))],
         );
@@ -5986,7 +5937,7 @@ mod tests {
         };
         crate::assert_converges(&cte_join);
 
-        // SubqueryAlias over Filter -> Limit -> Filter preserves proven domain across Limit.
+        // Filter -> Limit -> Filter preserves proven domain across Limit.
         let lim_inner = filter(
             LogicalPlan::Limit {
                 input: Box::new(filter(scan("al", &["k", "s"]), col("k").lte(lit(5i64)))),
@@ -5995,16 +5946,10 @@ mod tests {
             },
             col("s").gt(lit(0i64)),
         );
-        let lim_schema = lim_inner.schema();
-        let aliased_lim = LogicalPlan::SubqueryAlias {
-            input: Box::new(lim_inner),
-            alias: "q".to_owned(),
-            schema: lim_schema,
-        };
         let lim_rhs = scan("ar", &["j"]);
-        let lim_join_schema = aliased_lim.schema().merge(&lim_rhs.schema());
+        let lim_join_schema = lim_inner.schema().merge(&lim_rhs.schema());
         let lim_join = LogicalPlan::Join {
-            left: Box::new(aliased_lim),
+            left: Box::new(lim_inner),
             right: Box::new(lim_rhs),
             join_type: JoinType::Inner,
             on: vec![(col("k"), col("j"))],
@@ -6063,21 +6008,17 @@ mod tests {
         );
         let v_a2 = LogicalPlan::TableScan(TableScanSpec::new(
             "va2",
-            Schema::new(vec![Field::new("a", DataType::Variant, false)]),
+            Schema::new(vec![
+                Field::new("a", DataType::Variant, false).with_qualifier("qa2"),
+            ]),
         ));
         let v_b2 = LogicalPlan::TableScan(TableScanSpec::new(
             "vb2",
             Schema::new(vec![Field::new("b", DataType::Variant, false)]),
         ));
-        let v_f2 = filter(v_a2, col("a").eq(v_lit.clone()));
-        let v_s2 = v_f2.schema();
-        let v_al2 = LogicalPlan::SubqueryAlias {
-            input: Box::new(v_f2),
-            alias: "qa2".to_owned(),
-            schema: v_s2,
-        };
+        let v_f2 = filter(v_a2, goose_ir::qualified_col("qa2", "a").eq(v_lit.clone()));
         let v_inner2 = inner_join(
-            v_al2,
+            v_f2,
             v_b2,
             vec![(goose_ir::qualified_col("qa2", "a"), col("b"))],
         );
@@ -6340,29 +6281,20 @@ mod tests {
         let (_, nested_dist_changed) = EquivalencePropagation.optimize(nested_dist).unwrap();
         assert!(nested_dist_changed);
 
-        // 200 nested Filter(Distinct(prev), x = y AND x <> i) rooted at a SubqueryAlias over
-        // Filter(x IS NOT NULL, Scan): SubqueryAlias preserves ExactDomainMap so checks stay O(1).
+        // 200 nested Filter(Distinct(prev), x = y AND x <> i) rooted at Filter(x IS NOT NULL, Scan)
+        // preserves ExactDomainMap so checks stay O(1).
         let neq_scan = scan("nested_neq", &["x", "y"]);
         let neq_x = neq_scan.schema_ref().field(0).clone();
-        let aliased_schema = Schema::new(vec![
-            Field::new("x", DataType::Int64, true).with_qualifier("s"),
-            Field::new("y", DataType::Int64, true).with_qualifier("s"),
-        ]);
-        let mut nested_neq: LogicalPlan = LogicalPlan::SubqueryAlias {
-            input: Box::new(filter(neq_scan, goose_ir::is_not_null(col_ref(&neq_x)))),
-            alias: "s".to_string(),
-            schema: aliased_schema,
-        };
-        let aliased_x = nested_neq.schema_ref().field(0).clone();
-        let aliased_y = nested_neq.schema_ref().field(1).clone();
+        let neq_y = neq_scan.schema_ref().field(1).clone();
+        let mut nested_neq: LogicalPlan = filter(neq_scan, goose_ir::is_not_null(col_ref(&neq_x)));
         for i in 1..=200i64 {
             nested_neq = filter(
                 LogicalPlan::Distinct {
                     input: Box::new(nested_neq),
                 },
-                col_ref(&aliased_x)
-                    .eq(col_ref(&aliased_y))
-                    .and(col_ref(&aliased_x).neq(lit(i))),
+                col_ref(&neq_x)
+                    .eq(col_ref(&neq_y))
+                    .and(col_ref(&neq_x).neq(lit(i))),
             );
         }
         let (_, nested_neq_changed) = EquivalencePropagation.optimize(nested_neq).unwrap();

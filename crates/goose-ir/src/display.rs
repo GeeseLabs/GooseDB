@@ -658,9 +658,6 @@ impl LogicalPlan {
                 return node.child(ExplainNode::new("Body").child(body.format_node(labels)));
             }
             Self::CteRef { id, .. } => ExplainNode::new("CteRef").attr("id", labels.label(*id)),
-            Self::SubqueryAlias { alias, .. } => {
-                ExplainNode::new("SubqueryAlias").attr("alias", alias)
-            }
             Self::Values { rows, schema } => ExplainNode::new("Values")
                 .attr("rows", rows.len())
                 .attr("schema", schema),

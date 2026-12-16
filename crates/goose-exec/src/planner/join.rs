@@ -116,10 +116,7 @@ impl PhysicalPlanner<'_> {
                 .with_preference_benefit(None, |sizes| self.plan_node(logical, workers, sizes));
         }
         let mut base = logical;
-        while let LogicalPlan::Project { input, .. }
-        | LogicalPlan::SubqueryAlias { input, .. }
-        | LogicalPlan::Filter { input, .. } = base
-        {
+        while let LogicalPlan::Project { input, .. } | LogicalPlan::Filter { input, .. } = base {
             base = input;
         }
         if matches!(base, LogicalPlan::Join { .. } | LogicalPlan::Union { .. }) {

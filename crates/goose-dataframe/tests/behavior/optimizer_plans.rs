@@ -249,15 +249,12 @@ SELECT k FROM x UNION ALL SELECT k FROM x";
     {"operator":"Optimized Logical Plan","attributes":{},"children":[
     {"operator":"Join","attributes":{"join_type":"Inner","on":"[y = z]"},"children":[
     {"operator":"Join","attributes":{"join_type":"Inner","on":"[x = y]"},"children":[
-    {"operator":"SubqueryAlias","attributes":{"alias":"a"},"children":[
     {"operator":"Project","attributes":{"exprs":"[column1 AS x]"},"children":[
-    {"operator":"Values","attributes":{"rows":"2","schema":"[column1: Int64]"},"children":[]}]}]},
-    {"operator":"SubqueryAlias","attributes":{"alias":"b"},"children":[
+    {"operator":"Values","attributes":{"rows":"2","schema":"[column1: Int64]"},"children":[]}]},
     {"operator":"Project","attributes":{"exprs":"[column1 AS y]"},"children":[
-    {"operator":"Values","attributes":{"rows":"2","schema":"[column1: Int64]"},"children":[]}]}]}]},
-    {"operator":"SubqueryAlias","attributes":{"alias":"c"},"children":[
+    {"operator":"Values","attributes":{"rows":"2","schema":"[column1: Int64]"},"children":[]}]}]},
     {"operator":"Project","attributes":{"exprs":"[column1 AS z]"},"children":[
-    {"operator":"Values","attributes":{"rows":"2","schema":"[column1: Int64]"},"children":[]}]}]}]}]},
+    {"operator":"Values","attributes":{"rows":"2","schema":"[column1: Int64]"},"children":[]}]}]}]},
     {"operator":"Physical Plan","attributes":{},"children":[
     {"operator":"HashJoinExec","attributes":{"join_type":"Inner","on":"[y = z]","build":"right"},"children":[
     {"operator":"HashJoinExec","attributes":{"join_type":"Inner","on":"[x = y]","build":"right"},"children":[

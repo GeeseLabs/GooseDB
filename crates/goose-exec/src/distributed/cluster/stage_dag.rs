@@ -713,13 +713,18 @@ impl StageDag {
             PhysicalPlan::Exchange { .. } => {
                 self.emit(node, inputs, None, Vec::new(), None, None, false, build)?;
             }
-            PhysicalPlan::CteRef { id, .. } => {
+            PhysicalPlan::CteRef { id, schema, .. } => {
+                let consumer_schema = schema.clone();
                 let id = *id as usize;
                 let mut plan = match self.definitions.get_mut(id) {
                     Some(Definition::Local) => return Ok(()),
                     Some(Definition::Shared(stage, source)) => {
                         inputs.data.push(*stage);
-                        *node = source.clone();
+                        let mut source = source.clone();
+                        if let PhysicalPlan::ExchangeSource { schema, .. } = &mut source {
+                            *schema = consumer_schema;
+                        }
+                        *node = source;
                         return Ok(());
                     }
                     Some(Definition::Pending(p)) => p.take(),
@@ -758,6 +763,9 @@ impl StageDag {
                 };
                 let stage = self.emit(node, inputs, extra, Vec::new(), None, None, true, build)?;
                 self.definitions[id] = Definition::Shared(stage, node.clone());
+                if let PhysicalPlan::ExchangeSource { schema, .. } = node {
+                    *schema = consumer_schema;
+                }
             }
             PhysicalPlan::Scan { spec } => {
                 if let Some(edges) = self.scan_edges.remove(&super::stage_join::scan_id(spec)) {

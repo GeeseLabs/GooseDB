@@ -135,11 +135,8 @@ fn trim_union(
     let mut node = &mut child;
     let mut slots = Vec::new();
     loop {
-        // Subquery aliases disappear during planning. Only cross projections
-        // made entirely of references so no fallible expression can be skipped.
-        while let LogicalPlan::SubqueryAlias { input, .. } = logical {
-            logical = input;
-        }
+        // Only cross projections made entirely of references so no fallible expression can be
+        // skipped.
         if !matches!(
             node,
             PhysicalPlan::Project { .. } | PhysicalPlan::Union { .. }

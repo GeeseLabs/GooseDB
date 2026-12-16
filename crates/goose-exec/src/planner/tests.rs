@@ -240,9 +240,12 @@ fn union_topn_maps_by_slot_and_keeps_final_order() {
         };
         let input = match projection {
             Some(exprs) => L::Project {
-                input: Box::new(L::SubqueryAlias {
-                    input: Box::new(input),
-                    alias: "q".into(),
+                input: Box::new(L::Union {
+                    inputs: vec![
+                        L::TableScan(TableScanSpec::new("l", left.clone())),
+                        L::TableScan(TableScanSpec::new("r", right.clone())),
+                    ],
+                    all: true,
                     schema: out.with_qualifier("q"),
                 }),
                 exprs,
@@ -2611,27 +2614,19 @@ fn shared_cte_union_infers_join_key_preference_and_colocates_self_join() {
         all: true,
         schema: cte_schema.clone(),
     };
-    let ref_a = L::SubqueryAlias {
-        input: Box::new(L::Filter {
-            input: Box::new(L::CteRef {
-                id: 1,
-                schema: cte_schema.clone(),
-            }),
-            predicate: goose_ir::binary(col("yr"), goose_ir::BinaryOp::Eq, lit(2001i64)),
+    let ref_a = L::Filter {
+        input: Box::new(L::CteRef {
+            id: 1,
+            schema: cte_schema.with_qualifier("a"),
         }),
-        alias: "a".into(),
-        schema: cte_schema.with_qualifier("a"),
+        predicate: goose_ir::binary(col("yr"), goose_ir::BinaryOp::Eq, lit(2001i64)),
     };
-    let ref_b = L::SubqueryAlias {
-        input: Box::new(L::Filter {
-            input: Box::new(L::CteRef {
-                id: 1,
-                schema: cte_schema.clone(),
-            }),
-            predicate: goose_ir::binary(col("yr"), goose_ir::BinaryOp::Eq, lit(2002i64)),
+    let ref_b = L::Filter {
+        input: Box::new(L::CteRef {
+            id: 1,
+            schema: cte_schema.with_qualifier("b"),
         }),
-        alias: "b".into(),
-        schema: cte_schema.with_qualifier("b"),
+        predicate: goose_ir::binary(col("yr"), goose_ir::BinaryOp::Eq, lit(2002i64)),
     };
     let body_schema = Schema::new(
         cte_schema
@@ -4690,12 +4685,8 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
     cfg_4w_no_bcast.broadcast_threshold_bytes = 0;
 
     let alias_ref = |id: u64, schema: &Schema, alias: &str| -> L {
-        L::SubqueryAlias {
-            input: Box::new(L::CteRef {
-                id,
-                schema: schema.clone(),
-            }),
-            alias: alias.into(),
+        L::CteRef {
+            id,
             schema: schema.with_qualifier(alias),
         }
     };
@@ -4857,20 +4848,16 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
         schema: agg_cte_schema.clone(),
     };
     let tiny_k1 = |alias: &str, v1: i64, v2: i64| -> L {
-        L::SubqueryAlias {
-            input: Box::new(L::Filter {
-                input: Box::new(L::CteRef {
-                    id: 3,
-                    schema: agg_cte_schema.clone(),
-                }),
-                predicate: binary(
-                    binary(col("p_flag"), BinaryOp::Eq, lit(v1)),
-                    BinaryOp::And,
-                    binary(col("p_k1"), BinaryOp::Eq, lit(v2)),
-                ),
+        L::Filter {
+            input: Box::new(L::CteRef {
+                id: 3,
+                schema: agg_cte_schema.with_qualifier(alias),
             }),
-            alias: alias.into(),
-            schema: agg_cte_schema.with_qualifier(alias),
+            predicate: binary(
+                binary(col("p_flag"), BinaryOp::Eq, lit(v1)),
+                BinaryOp::And,
+                binary(col("p_k1"), BinaryOp::Eq, lit(v2)),
+            ),
         }
     };
     let k1_pair_schema = agg_cte_schema
@@ -4937,20 +4924,16 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
     // 4. Negative cost guard: heavily filtered consumers (`p_flag = 1 AND p_k2 = 3`) must NOT
     //    trigger wasteful pre-partitioning of the full Scan CTE.
     let filtered_ref = |alias: &str, fval: i64| -> L {
-        L::SubqueryAlias {
-            input: Box::new(L::Filter {
-                input: Box::new(L::CteRef {
-                    id: 4,
-                    schema: big_schema.clone(),
-                }),
-                predicate: binary(
-                    binary(col("p_flag"), BinaryOp::Eq, lit(fval)),
-                    BinaryOp::And,
-                    binary(col("p_k2"), BinaryOp::Eq, lit(3i64)),
-                ),
+        L::Filter {
+            input: Box::new(L::CteRef {
+                id: 4,
+                schema: big_schema.with_qualifier(alias),
             }),
-            alias: alias.into(),
-            schema: big_schema.with_qualifier(alias),
+            predicate: binary(
+                binary(col("p_flag"), BinaryOp::Eq, lit(fval)),
+                BinaryOp::And,
+                binary(col("p_k2"), BinaryOp::Eq, lit(3i64)),
+            ),
         }
     };
     let filtered_logical = L::WithCtes {
@@ -5276,4 +5259,104 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
         skew_4w.display_tree()
     );
     verify_plan_layouts(&skew_4w, 4, &catalog).unwrap();
+}
+
+#[test]
+fn ssa_cte_ref_prune_remaps_hash_partitioning_for_verify() {
+    use goose_ir::ColumnId;
+    use goose_ir::col_with_id;
+
+    let make_schema = |base: u32| {
+        Schema::new(vec![
+            Field::new("k", DataType::Int64, false).with_id(ColumnId(base)),
+            Field::new("v", DataType::Int64, false).with_id(ColumnId(base + 1)),
+            Field::new("extra", DataType::Int64, false).with_id(ColumnId(base + 2)),
+        ])
+    };
+    let prod_schema = make_schema(1);
+    let c1_schema = make_schema(10);
+    let c2_schema = make_schema(20);
+
+    let mut catalog = HashMap::new();
+    catalog.insert(
+        "t".to_string(),
+        Arc::new(MockTable {
+            name: "t",
+            schema: prod_schema.clone(),
+            rows: 500_000,
+            bytes: 50_000_000,
+            ndvs: Vec::new(),
+            eq_rows: Vec::new(),
+        }) as Arc<dyn TableSource>,
+    );
+
+    let cte_plan = L::Aggregate {
+        input: Box::new(L::TableScan(TableScanSpec::new("t", prod_schema.clone()))),
+        group_exprs: vec![
+            col_with_id(ColumnId(1), None, "k", DataType::Int64),
+            col_with_id(ColumnId(2), None, "v", DataType::Int64),
+            col_with_id(ColumnId(3), None, "extra", DataType::Int64),
+        ],
+        aggr_exprs: vec![],
+        default_groups: vec![],
+        schema: prod_schema,
+    };
+    // Consumer 1 keeps only (k, v), forcing `restore_cte_layouts` to wrap CteRef in a Project
+    // and swap CteRef.schema from consumer SSA ColumnIds to shared producer ColumnIds.
+    let c1_k = col_with_id(ColumnId(10), None, "k", DataType::Int64);
+    let c1_v = col_with_id(ColumnId(11), None, "v", DataType::Int64);
+    let c2_k = col_with_id(ColumnId(20), None, "k", DataType::Int64);
+    let c2_extra = col_with_id(ColumnId(22), None, "extra", DataType::Int64);
+
+    let left = L::Project {
+        input: Box::new(L::CteRef {
+            id: 1,
+            schema: c1_schema,
+        }),
+        exprs: vec![c1_k.clone(), c1_v.clone()],
+        schema: Schema::new(vec![
+            Field::new("k", DataType::Int64, false).with_id(ColumnId(10)),
+            Field::new("v", DataType::Int64, false).with_id(ColumnId(11)),
+        ]),
+    };
+    let right = L::Project {
+        input: Box::new(L::CteRef {
+            id: 1,
+            schema: c2_schema,
+        }),
+        exprs: vec![c2_k.clone(), c2_extra.clone()],
+        schema: Schema::new(vec![
+            Field::new("k", DataType::Int64, false).with_id(ColumnId(20)),
+            Field::new("extra", DataType::Int64, false).with_id(ColumnId(22)),
+        ]),
+    };
+    let join_schema = left.schema().merge(&right.schema());
+    let logical = L::WithCtes {
+        ctes: vec![goose_ir::CteDef {
+            id: 1,
+            plan: cte_plan,
+            materialized: true,
+        }],
+        body: Box::new(L::Join {
+            left: Box::new(left),
+            right: Box::new(right),
+            join_type: JoinType::Inner,
+            on: vec![(c1_k, c2_k)],
+            filter: None,
+            schema: join_schema,
+        }),
+    };
+
+    let mut cfg = ExecutionConfig::default()
+        .with_num_drivers(1)
+        .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 4 });
+    cfg.broadcast_threshold_bytes = 0;
+    let plan = PhysicalPlanner::new(&cfg, &catalog).plan(&logical).unwrap();
+    plan.verify_for_workers(4).unwrap_or_else(|e| {
+        panic!(
+            "SSA CteRef partitioning remap failed verify: {e}\n{}",
+            plan.display_tree()
+        )
+    });
+    crate::distributed::verify_plan_layouts(&plan, 4, &catalog).unwrap();
 }

@@ -308,20 +308,13 @@ impl SqlBinder<'_> {
         validate_column_aliases(aliases, visible_len)?;
         let scan = LogicalPlan::TableScan(TableScanSpec::new(name, schema));
         let scan = rename_table_columns(scan, aliases)?;
-        let schema = scan.schema();
         let (plan, qualifier) = if let Some(alias) = alias {
             let name = declared_name(&alias.name);
-            (
-                LogicalPlan::SubqueryAlias {
-                    input: Box::new(scan),
-                    schema: schema.with_qualifier(&name),
-                    alias: name.clone(),
-                },
-                name,
-            )
+            (apply_relation_alias(scan, &name), name)
         } else {
             (scan, qualifier)
         };
+        let schema = plan.schema();
         Ok((
             plan,
             BindScope::from_scan_schema(Some(qualifier), &schema, visible_len),
@@ -660,23 +653,19 @@ impl SqlBinder<'_> {
                 if let Some((cte_name, cte_id, cte_schema)) = cte {
                     let cte_ref = LogicalPlan::CteRef {
                         id: cte_id,
-                        schema: cte_schema,
+                        schema: cte_schema.with_global_ids(),
                     };
                     let cte_plan = rename_table_columns(
                         cte_ref,
                         alias.as_ref().map_or(&[][..], |a| a.columns.as_slice()),
                     )?;
-                    let schema = cte_plan.schema();
                     let qual = alias_str.clone().or(Some(cte_name));
                     let plan = if let Some(al) = alias_str {
-                        LogicalPlan::SubqueryAlias {
-                            input: Box::new(cte_plan),
-                            schema: schema.with_qualifier(&al),
-                            alias: al,
-                        }
+                        apply_relation_alias(cte_plan, &al)
                     } else {
                         cte_plan
                     };
+                    let schema = plan.schema();
                     return Ok((plan, BindScope::from_schema(qual, &schema)));
                 }
 
@@ -754,17 +743,13 @@ impl SqlBinder<'_> {
                     self.bind_query(subquery)?,
                     alias.as_ref().map_or(&[][..], |a| a.columns.as_slice()),
                 )?;
-                let schema = sub_plan.schema();
                 let alias_str = alias.as_ref().map(|a| declared_name(&a.name));
                 let plan = if let Some(al) = &alias_str {
-                    LogicalPlan::SubqueryAlias {
-                        input: Box::new(sub_plan),
-                        alias: al.clone(),
-                        schema: schema.with_qualifier(al),
-                    }
+                    apply_relation_alias(sub_plan, al)
                 } else {
                     sub_plan
                 };
+                let schema = plan.schema();
                 Ok((plan, BindScope::from_schema(alias_str, &schema)))
             }
             TableFactor::Pivot { table, alias, .. } | TableFactor::Unpivot { table, alias, .. } => {
@@ -778,17 +763,13 @@ impl SqlBinder<'_> {
                     plan,
                     alias.as_ref().map_or(&[], |a| a.columns.as_slice()),
                 )?;
-                let schema = plan.schema();
                 let qualifier = alias.as_ref().map(|a| declared_name(&a.name));
                 let plan = if let Some(alias) = &qualifier {
-                    LogicalPlan::SubqueryAlias {
-                        input: Box::new(plan),
-                        schema: schema.with_qualifier(alias),
-                        alias: alias.clone(),
-                    }
+                    apply_relation_alias(plan, alias)
                 } else {
                     plan
                 };
+                let schema = plan.schema();
                 Ok((plan, BindScope::from_schema(qualifier, &schema)))
             }
             TableFactor::NestedJoin {
@@ -800,6 +781,45 @@ impl SqlBinder<'_> {
             ))),
         }
     }
+}
+
+fn apply_relation_alias(mut plan: LogicalPlan, alias: &str) -> LogicalPlan {
+    match &mut plan {
+        LogicalPlan::TableScan(spec) => {
+            spec.schema = spec.schema.with_qualifier(alias);
+        }
+        LogicalPlan::CteRef { schema, .. }
+        | LogicalPlan::Project { schema, .. }
+        | LogicalPlan::Aggregate { schema, .. }
+        | LogicalPlan::Join { schema, .. }
+        | LogicalPlan::AsofJoin { schema, .. }
+        | LogicalPlan::Union { schema, .. }
+        | LogicalPlan::SetOperation { schema, .. }
+        | LogicalPlan::Values { schema, .. }
+        | LogicalPlan::EmptyRelation { schema, .. }
+        | LogicalPlan::Window { schema, .. }
+        | LogicalPlan::Expand { schema, .. } => {
+            *schema = schema.with_qualifier(alias);
+        }
+        LogicalPlan::Filter { input, .. }
+        | LogicalPlan::Sort { input, .. }
+        | LogicalPlan::Limit { input, .. }
+        | LogicalPlan::TopN { input, .. }
+        | LogicalPlan::Distinct { input } => {
+            **input = apply_relation_alias(input.take(), alias);
+        }
+        LogicalPlan::WithCtes { body, .. } => {
+            **body = apply_relation_alias(body.take(), alias);
+        }
+        LogicalPlan::Unnest { input, fields, .. } => {
+            **input = apply_relation_alias(input.take(), alias);
+            for field in fields {
+                field.qualifier = Some(alias.to_owned());
+            }
+        }
+        LogicalPlan::Sink { .. } => {}
+    }
+    plan
 }
 
 fn percent_encode_scan_param(raw: &str) -> String {

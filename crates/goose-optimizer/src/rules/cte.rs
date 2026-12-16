@@ -202,7 +202,6 @@ fn is_inlineable_scan(mut plan: &LogicalPlan, allow_registry: bool) -> bool {
                 return scan.limit.is_none()
                     && scan.filters.iter().all(|e| safe_expr(e, &scan.schema));
             }
-            LogicalPlan::SubqueryAlias { input, .. } => plan = input,
             LogicalPlan::Filter { input, predicate }
                 if safe_expr(predicate, &input.schema_ref()) =>
             {
@@ -243,6 +242,148 @@ fn replace_cte_refs_in_expr(
     })
 }
 
+fn rebind_inlined_expr(
+    expr: &mut Expr,
+    bindings: &HashMap<goose_ir::ColumnId, (goose_ir::ColumnId, Option<String>)>,
+) {
+    *expr = goose_ir::transform_expr_up_infallible(expr.take(), &mut |mut e| {
+        if let Expr::Column { id, qualifier, .. } = &mut e
+            && let Some((new_id, new_qualifier)) = bindings.get(id)
+        {
+            *id = *new_id;
+            if qualifier.is_some() {
+                *qualifier = new_qualifier.clone();
+            }
+            return Transformed::yes(e);
+        }
+        Transformed::no(e)
+    })
+    .data;
+}
+
+#[stacksafe::stacksafe]
+fn rebind_inlined_scan_inner(
+    plan: &mut LogicalPlan,
+    source: &Schema,
+    bindings: &HashMap<goose_ir::ColumnId, (goose_ir::ColumnId, Option<String>)>,
+) -> bool {
+    match plan {
+        LogicalPlan::Filter { input, predicate } => {
+            if predicate.contains_subquery() || !rebind_inlined_scan_inner(input, source, bindings)
+            {
+                return false;
+            }
+            rebind_inlined_expr(predicate, bindings);
+            true
+        }
+        LogicalPlan::Project {
+            input,
+            exprs,
+            schema,
+        } => {
+            if *schema != *source || exprs.len() != schema.len() {
+                return false;
+            }
+            let input_schema = input.schema_ref().into_owned();
+            if exprs.len() <= input_schema.len() {
+                let mut inner_bindings = HashMap::with_capacity(exprs.len());
+                let mut identity_pass = true;
+                let mut next = 0;
+                for (expr, out_field) in exprs.iter().zip(&schema.fields) {
+                    let Some(in_slot) = goose_ir::properties::direct_slot(expr, &input_schema)
+                    else {
+                        identity_pass = false;
+                        break;
+                    };
+                    let in_field = input_schema.field(in_slot);
+                    let Some(target_binding) = bindings.get(&out_field.column_id()) else {
+                        identity_pass = false;
+                        break;
+                    };
+                    if in_slot < next
+                        || in_field.name != out_field.name
+                        || in_field.data_type != out_field.data_type
+                        || in_field.nullable != out_field.nullable
+                        || !in_field.column_id().is_bound()
+                        || inner_bindings
+                            .insert(in_field.column_id(), target_binding.clone())
+                            .is_some()
+                    {
+                        identity_pass = false;
+                        break;
+                    }
+                    next = in_slot + 1;
+                }
+                if identity_pass && rebind_inlined_scan_inner(input, &input_schema, &inner_bindings)
+                {
+                    for expr in exprs.iter_mut() {
+                        rebind_inlined_expr(expr, &inner_bindings);
+                    }
+                    for field in &mut schema.fields {
+                        if let Some((new_id, new_qual)) = bindings.get(&field.column_id()) {
+                            field.id = Some(*new_id);
+                            field.qualifier = new_qual.clone();
+                        }
+                    }
+                    return true;
+                }
+            }
+            false
+        }
+        LogicalPlan::TableScan(scan) => {
+            if scan.projected_schema() != *source
+                || scan.filters.iter().any(Expr::contains_subquery)
+                || scan.schema.fields.iter().any(|f| !f.column_id().is_bound())
+            {
+                return false;
+            }
+            if bindings.values().any(|(new_id, _)| {
+                !bindings.contains_key(new_id) && scan.schema.index_of_id(*new_id).is_some()
+            }) {
+                return false;
+            }
+            for field in &mut scan.schema.fields {
+                if let Some((new_id, new_qual)) = bindings.get(&field.column_id()) {
+                    field.id = Some(*new_id);
+                    field.qualifier = new_qual.clone();
+                }
+            }
+            for predicate in &mut scan.filters {
+                rebind_inlined_expr(predicate, bindings);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Directly stamp the consumer `CteRef` schema's SSA `ColumnId`s and relation qualifiers onto a
+/// scan-backed CTE definition so inlined CTE scans match direct table scans without an extra
+/// identity `Project` wrapper.
+fn try_rebind_inlined_scan(plan: &mut LogicalPlan, source: &Schema, target: &Schema) -> bool {
+    if source.len() != target.len() {
+        return false;
+    }
+    let mut bindings = HashMap::with_capacity(source.len());
+    for (src, dst) in source.fields.iter().zip(&target.fields) {
+        if src.name != dst.name
+            || src.data_type != dst.data_type
+            || src.nullable != dst.nullable
+            || !src.column_id().is_bound()
+            || !dst.column_id().is_bound()
+        {
+            return false;
+        }
+        if bindings
+            .insert(src.column_id(), (dst.column_id(), dst.qualifier.clone()))
+            .is_some()
+        {
+            return false;
+        }
+    }
+    rebind_inlined_scan_inner(plan, source, &bindings)
+}
+
 fn replace_cte_refs(
     plan: LogicalPlan,
     inlined: &mut HashMap<u64, (LogicalPlan, usize)>,
@@ -253,24 +394,51 @@ fn replace_cte_refs(
     transform_plan_up(plan, &mut |node| {
         if let LogicalPlan::CteRef { id, schema } = &node {
             if let Some((definition, remaining)) = inlined.get_mut(id) {
-                // Direct substitution would discard the replay site's column bindings.
-                let source = definition.schema_ref();
-                if *source != *schema
+                let source = definition.schema_ref().into_owned();
+                if source.len() != schema.len()
                     || source
                         .fields
                         .iter()
                         .zip(&schema.fields)
-                        .any(|(a, b)| a.qualifier != b.qualifier)
+                        .any(|(a, b)| a.data_type != b.data_type)
                 {
                     return Ok(Transformed::no(node));
                 }
+                let exact_match = source == *schema
+                    && source
+                        .fields
+                        .iter()
+                        .zip(&schema.fields)
+                        .all(|(a, b)| a.qualifier == b.qualifier);
                 *remaining -= 1;
-                let replacement = if *remaining == 0 {
+                let mut replacement = if *remaining == 0 {
                     inlined.remove(id).unwrap().0
                 } else {
                     definition.clone()
                 };
-                return Ok(Transformed::yes(replacement));
+                if exact_match || try_rebind_inlined_scan(&mut replacement, &source, schema) {
+                    return Ok(Transformed::yes(replacement));
+                }
+                // Preserve the consumer site's SSA ColumnIds and display qualifiers via a
+                // 1-to-1 remapping projection (subsequently folded by RedundantElimination).
+                let exprs = source
+                    .fields
+                    .iter()
+                    .zip(&schema.fields)
+                    .map(|(src, dst)| {
+                        let col = goose_ir::col_ref(src);
+                        if col.output_name() == dst.name {
+                            col
+                        } else {
+                            col.alias(&dst.name)
+                        }
+                    })
+                    .collect();
+                return Ok(Transformed::yes(LogicalPlan::Project {
+                    input: Box::new(replacement),
+                    exprs,
+                    schema: schema.clone(),
+                }));
             }
             return Ok(Transformed::no(node));
         }
@@ -449,9 +617,20 @@ impl<'a> Replay<'a> {
                 && index.is_none_or(|index| {
                     #[cfg(test)]
                     TEST_REPLAY_FIELDS.set(TEST_REPLAY_FIELDS.get() + 1);
-                    producer.len() == consumer.len()
-                        && producer.field(i).data_type == consumer.field(i).data_type
-                        && index.first_by_key(&consumer.field(i).key()) == Some(i)
+                    if producer.len() != consumer.len() {
+                        return false;
+                    }
+                    let p = producer.field(i);
+                    let c = consumer.field(i);
+                    if p.data_type != c.data_type {
+                        return false;
+                    }
+                    let key = c.key();
+                    index.first_by_key(&key) == Some(i)
+                        || (c.column_id().is_bound()
+                            && index.first_by_key(&key).is_none()
+                            && p.name == c.name
+                            && p.nullable == c.nullable)
                 })
         }
     }
@@ -509,16 +688,7 @@ fn project_restrictions(restrictions: &[Expr], schema: &Schema, exprs: &[Expr]) 
         .collect()
 }
 
-fn alias_restrictions(restrictions: &[Expr], qualified: &Schema, source: &Schema) -> Vec<Expr> {
-    let output = std::cell::LazyCell::new(|| SchemaSlotIndex::new(qualified));
-    let input = std::cell::LazyCell::new(|| SchemaSlotIndex::new(source));
-    restrictions
-        .iter()
-        .filter_map(|p| map_columns(p, |c| input.resolved_col_ref(output.unique_slot(c)?)))
-        .collect()
-}
-
-/// PredicatePushdown moves consumer restrictions through ordinary aliases and projects first.
+/// PredicatePushdown moves consumer restrictions through ordinary projections first.
 pub struct SharedCteFilters;
 impl OptimizerRule for SharedCteFilters {
     fn name(&self) -> &'static str {
@@ -591,24 +761,6 @@ impl OptimizerRule for SharedCteFilters {
                     }
                     let before_len = restrictions.len();
                     let translated = project_restrictions(&restrictions, schema, exprs);
-                    let dropped = translated.len() < before_len;
-                    collect(
-                        input,
-                        translated,
-                        split_truncated || dropped,
-                        fallible_above,
-                        m,
-                    );
-                }
-                LogicalPlan::SubqueryAlias {
-                    input,
-                    alias,
-                    schema,
-                } => {
-                    let qualified = schema.with_qualifier(alias);
-                    let source = input.schema();
-                    let before_len = restrictions.len();
-                    let translated = alias_restrictions(&restrictions, &qualified, &source);
                     let dropped = translated.len() < before_len;
                     collect(
                         input,
@@ -692,21 +844,6 @@ impl OptimizerRule for SharedCteFilters {
             loop {
                 match plan {
                     LogicalPlan::WithCtes { body, .. } => plan = body,
-                    LogicalPlan::SubqueryAlias {
-                        input,
-                        alias,
-                        schema,
-                    } => {
-                        let qualified = schema.with_qualifier(alias);
-                        let source = input.schema_ref();
-                        let Some(mapped) = map_columns(&current, |c| {
-                            resolved_col_ref(&source, slot(c, &qualified)?)
-                        }) else {
-                            return max_nodes;
-                        };
-                        current = mapped;
-                        plan = input;
-                    }
                     LogicalPlan::Project {
                         input,
                         exprs,
@@ -994,14 +1131,24 @@ impl OptimizerRule for SharedCteFilters {
                     if !agrees(i) {
                         return None;
                     }
-                    // Rebinding must not enable a new filter below a fallible producer.
+                    // Rebinding must not enable a new filter below a fallible producer,
+                    // except when the consumer carries fresh SSA ColumnIds with identical
+                    // name, type, and nullability at the same positional slot.
                     if !producer_infallible {
                         let key = column_key(c)?;
                         count_slot_fields(2);
-                        if producer_index.unique_slot(c) != Some(i)
-                            || producer_index.first_by_key(&key) != Some(i)
-                            || schema.field(i).key() != key
-                        {
+                        let exact_same_key = producer_index.unique_slot(c) == Some(i)
+                            && producer_index.first_by_key(&key) == Some(i)
+                            && schema.field(i).key() == key;
+                        let cf = site.schema.field(i);
+                        let pf = schema.field(i);
+                        let fresh_ssa = cf.column_id().is_bound()
+                            && key == cf.key()
+                            && producer_index.first_by_key(&key).is_none()
+                            && cf.name == pf.name
+                            && cf.data_type == pf.data_type
+                            && cf.nullable == pf.nullable;
+                        if !exact_same_key && !fresh_ssa {
                             return None;
                         }
                     }
@@ -1441,18 +1588,6 @@ impl OptimizerRule for SharedCteFilters {
                         let dropped = translated.len() < before_len;
                         (translated, split_truncated || dropped, fallible_above)
                     }
-                }
-                LogicalPlan::SubqueryAlias {
-                    input,
-                    alias,
-                    schema,
-                } => {
-                    let qualified = schema.with_qualifier(alias);
-                    let source = input.schema();
-                    let before_len = restrictions.len();
-                    let translated = alias_restrictions(&restrictions, &qualified, &source);
-                    let dropped = translated.len() < before_len;
-                    (translated, split_truncated || dropped, fallible_above)
                 }
                 LogicalPlan::Window { window_exprs, .. } => {
                     let can_split = !window_exprs.is_empty()

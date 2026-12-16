@@ -82,7 +82,6 @@ fn join_lineage(p: &LogicalPlan) -> Option<(LogicalPlan, Vec<usize>)> {
                 .unwrap_or_else(|| (0..s.schema.len()).collect());
             Some((LogicalPlan::TableScan(s), cols))
         }
-        LogicalPlan::SubqueryAlias { input, .. } => join_lineage(input),
         LogicalPlan::Project { input, exprs, .. } => {
             let (def, cols) = join_lineage(input)?;
             let schema = input.schema();
@@ -208,9 +207,7 @@ fn base_scan(mut plan: &LogicalPlan) -> Option<&TableScanSpec> {
     loop {
         match plan {
             LogicalPlan::TableScan(s) => return Some(s),
-            LogicalPlan::Project { input, .. }
-            | LogicalPlan::Filter { input, .. }
-            | LogicalPlan::SubqueryAlias { input, .. } => plan = input,
+            LogicalPlan::Project { input, .. } | LogicalPlan::Filter { input, .. } => plan = input,
             _ => return None,
         }
     }
@@ -351,12 +348,12 @@ impl<'a> Candidates<'a> {
                         dimension_key,
                     })
                 }
-                LogicalPlan::Project { .. } | LogicalPlan::SubqueryAlias { .. } => consumer,
+                LogicalPlan::Project { .. } => consumer,
                 _ => None,
             };
             let distinct = match p {
                 LogicalPlan::Distinct { input } => Some(input.as_ref()),
-                LogicalPlan::Project { .. } | LogicalPlan::SubqueryAlias { .. } => distinct,
+                LogicalPlan::Project { .. } => distinct,
                 _ => None,
             };
             let shape = self.visit(c, inside, lookup, distinct, allow_inner_joins);
@@ -364,10 +361,7 @@ impl<'a> Candidates<'a> {
             child_shape = Some(shape);
         }
         self.ends[pos] = self.ends.len();
-        let shape = if matches!(
-            p,
-            LogicalPlan::SubqueryAlias { .. } | LogicalPlan::Project { .. }
-        ) {
+        let shape = if matches!(p, LogicalPlan::Project { .. }) {
             child_shape.unwrap()
         } else {
             hash.finish()

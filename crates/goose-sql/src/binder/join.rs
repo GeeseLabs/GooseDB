@@ -771,7 +771,7 @@ mod tests {
         else {
             unreachable!()
         };
-        assert!(matches!(**right, LogicalPlan::Project { .. }), "{right:?}");
+        assert!(matches!(**right, LogicalPlan::CteRef { .. }), "{right:?}");
         let ids: HashSet<_> = schema.fields.iter().map(Field::column_id).collect();
         assert_eq!(ids.len(), 2);
         assert_ne!(on[0].0, on[0].1);

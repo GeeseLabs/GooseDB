@@ -40,15 +40,13 @@ use crate::OptimizerRule;
 pub(crate) struct NarrowJoinProject;
 
 /// Returns `true` when `plan` is a plain unfiltered `TableScan` (possibly under
-/// a pass-through `SubqueryAlias` or `Project`), meaning the join does not prune
+/// a pass-through `Project`), meaning the join does not prune
 /// probe rows via a pushed scan filter on this side.
 #[stacksafe]
 fn is_unfiltered_scan(plan: &LogicalPlan) -> bool {
     match plan {
         LogicalPlan::TableScan(spec) => spec.filters.is_empty(),
-        LogicalPlan::SubqueryAlias { input, .. } | LogicalPlan::Project { input, .. } => {
-            is_unfiltered_scan(input)
-        }
+        LogicalPlan::Project { input, .. } => is_unfiltered_scan(input),
         _ => false,
     }
 }
@@ -57,9 +55,9 @@ fn is_unfiltered_scan(plan: &LogicalPlan) -> bool {
 fn contains_join(plan: &LogicalPlan) -> bool {
     match plan {
         LogicalPlan::Join { .. } => true,
-        LogicalPlan::Project { input, .. }
-        | LogicalPlan::Filter { input, .. }
-        | LogicalPlan::SubqueryAlias { input, .. } => contains_join(input),
+        LogicalPlan::Project { input, .. } | LogicalPlan::Filter { input, .. } => {
+            contains_join(input)
+        }
         _ => false,
     }
 }

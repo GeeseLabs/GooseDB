@@ -248,17 +248,6 @@ fn resolve_column_origin<'a>(
             let i = input.schema().resolve_column(id, qualifier, name)?;
             join_column_origin(input, i, !matches!(p, LogicalPlan::Sort { .. }), ctes)
         }
-        LogicalPlan::SubqueryAlias {
-            input,
-            alias,
-            schema,
-        } => {
-            let qualified = schema.with_qualifier(alias);
-            let i = qualified.resolve_column(id, qualifier, name)?;
-            let in_schema = input.schema_ref();
-            let f = in_schema.fields.get(i)?;
-            resolve_column_origin(input, f.column_id(), f.qualifier.as_deref(), &f.name, ctes)
-        }
         LogicalPlan::Filter { input, predicate } => {
             let schema = input.schema_ref();
             let key = schema
@@ -584,10 +573,9 @@ pub fn unary_rows(
         LogicalPlan::Expand { projections, .. } => input_rows * projections.len() as f64,
         LogicalPlan::Limit { skip, fetch, .. } => limited_rows(input_rows, *skip, *fetch),
         LogicalPlan::TopN { fetch, .. } => limited_rows(input_rows, 0, Some(*fetch)),
-        LogicalPlan::Project { .. }
-        | LogicalPlan::Window { .. }
-        | LogicalPlan::SubqueryAlias { .. }
-        | LogicalPlan::Sort { .. } => input_rows,
+        LogicalPlan::Project { .. } | LogicalPlan::Window { .. } | LogicalPlan::Sort { .. } => {
+            input_rows
+        }
         _ => unreachable!("operator with an independently estimated cardinality"),
     }
 }
@@ -831,7 +819,6 @@ fn estimate_node<'a>(
         }
         LogicalPlan::Project { input, .. }
         | LogicalPlan::Window { input, .. }
-        | LogicalPlan::SubqueryAlias { input, .. }
         | LogicalPlan::Sort { input, .. } => return assess(input, ctes),
         LogicalPlan::Unnest { input, .. }
         | LogicalPlan::Expand { input, .. }

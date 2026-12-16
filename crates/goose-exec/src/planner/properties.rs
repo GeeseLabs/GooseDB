@@ -461,6 +461,48 @@ impl Distribution {
         }
     }
 
+    pub(crate) fn remap_for_consumer(self, producer: &Schema, consumer: &Schema) -> Self {
+        if producer == consumer {
+            return self;
+        }
+        let Distribution::Hash(classes, n) = self else {
+            return self;
+        };
+        let slots = goose_ir::properties::cte_replay_slots(producer, consumer);
+        let mut producer_to_consumer = vec![None; producer.len()];
+        for (c_idx, src) in slots.into_iter().enumerate() {
+            if let Some(p_idx) = src {
+                producer_to_consumer[p_idx] = Some(c_idx);
+            }
+        }
+        let mut out_classes = Vec::with_capacity(classes.len());
+        for class in classes {
+            let mut remapped = Vec::with_capacity(class.len());
+            for (expr, dt) in class {
+                let mapped = goose_ir::transform_expr_up_opt(expr, &mut |e| {
+                    if matches!(e, Expr::Column { .. }) {
+                        let p_slot = column_index(&e, producer)?;
+                        let c_slot = producer_to_consumer.get(p_slot).copied().flatten()?;
+                        Some(goose_ir::Transformed::yes(canonical_column(
+                            consumer, c_slot,
+                        )?))
+                    } else {
+                        Some(goose_ir::Transformed::no(e))
+                    }
+                })
+                .map(|t| t.data);
+                if let Some(expr) = mapped {
+                    remapped.push((expr, dt));
+                }
+            }
+            if remapped.is_empty() {
+                return Distribution::Any;
+            }
+            out_classes.push(remapped);
+        }
+        Distribution::Hash(out_classes, n)
+    }
+
     pub(crate) fn colocates(&self, schema: &Schema, keys: &Partitioning, subset: bool) -> bool {
         *self == Distribution::Single || self.satisfies(schema, keys, subset)
     }
