@@ -681,9 +681,12 @@ impl IcebergTableMetadata {
 
     /// Parses `schema.name-mapping.default` (used by external engines for Parquet files
     /// written without embedded `PARQUET:field_id`) into `column_name -> field_id`.
-    pub fn name_mapping(&self) -> exn::Result<HashMap<String, i32>, IoError> {
+    /// Returns `Ok(None)` only when the property is absent; an explicit mapping whose
+    /// entries all omit `field-id` (or `"[]"`) returns `Ok(Some(empty))` so callers do
+    /// not fall back to positional IDs or column names.
+    pub fn name_mapping(&self) -> exn::Result<Option<HashMap<String, i32>>, IoError> {
         let Some(raw) = self.properties.get("schema.name-mapping.default") else {
-            return Ok(HashMap::new());
+            return Ok(None);
         };
         let entries: Vec<MappedFieldEntry> = serde_json::from_str(raw).map_err(|e| {
             IoError::data_corruption(format!("Invalid schema.name-mapping.default JSON: {e}"))
@@ -704,7 +707,7 @@ impl IcebergTableMetadata {
                 pending.extend(entry.fields.into_iter().map(|field| (Some(fid), field)));
             }
         }
-        Ok(map)
+        Ok(Some(map))
     }
 }
 

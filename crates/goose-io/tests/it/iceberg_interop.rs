@@ -1882,3 +1882,267 @@ fn equality_delete_decoding_respects_container_memory_limit() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn id_less_partially_idd_and_explicit_empty_name_mapping_follow_iceberg_spec() {
+    use goose_io::iceberg::manifest::DataFileEntry;
+    use goose_io::iceberg::manifest::ManifestEntry;
+    use goose_io::iceberg::manifest::write_manifest_file_with_version;
+    use goose_io::iceberg::manifest::write_manifest_list_with_meta;
+    use goose_io::iceberg::metadata::IcebergField;
+    use goose_io::iceberg::metadata::IcebergSchema;
+    use parquet::arrow::ArrowWriter;
+    use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
+
+    let write_table = |tag: &str,
+                       format_version: u8,
+                       parquet_batch: arrow_array::RecordBatch,
+                       iceberg_fields_json: serde_json::Value,
+                       properties: serde_json::Value| {
+        let dir = unique_dir(tag);
+        let table = dir.join("table");
+        let data_dir = table.join("data");
+        let meta_dir = table.join("metadata");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&meta_dir).unwrap();
+
+        let pq_path = data_dir.join("legacy.parquet");
+        {
+            let file = std::fs::File::create(&pq_path).unwrap();
+            let mut writer = ArrowWriter::try_new(file, parquet_batch.schema(), None).unwrap();
+            writer.write(&parquet_batch).unwrap();
+            writer.close().unwrap();
+        }
+        let file_size = std::fs::metadata(&pq_path).unwrap().len() as i64;
+        let ice_fields: Vec<IcebergField> =
+            serde_json::from_value(iceberg_fields_json.clone()).unwrap();
+        let ice_schema = IcebergSchema {
+            schema_type: "struct".into(),
+            schema_id: 0,
+            fields: ice_fields,
+        };
+        let entry = ManifestEntry {
+            status: 1,
+            snapshot_id: Some(1),
+            sequence_number: Some(1),
+            file_sequence_number: Some(1),
+            first_row_id: (format_version >= 3).then_some(0),
+            data_file: DataFileEntry {
+                content: 0,
+                file_path: pq_path.to_string_lossy().to_string(),
+                file_format: "PARQUET".into(),
+                partition: HashMap::new(),
+                record_count: parquet_batch.num_rows() as i64,
+                file_size_in_bytes: file_size,
+                column_sizes: HashMap::new(),
+                value_counts: HashMap::new(),
+                null_value_counts: HashMap::new(),
+                nan_value_counts: HashMap::new(),
+                lower_bounds: HashMap::new(),
+                upper_bounds: HashMap::new(),
+                split_offsets: Vec::new(),
+                equality_ids: Vec::new(),
+                referenced_data_file: None,
+                content_offset: None,
+                content_size_in_bytes: None,
+            },
+        };
+        let m_path = meta_dir.join("m0.avro");
+        write_manifest_file_with_version(&m_path, &ice_schema, None, &[entry], format_version)
+            .unwrap();
+        let m_len = std::fs::metadata(&m_path).unwrap().len() as i64;
+        let ml_path = meta_dir.join("snap-1-ml.avro");
+        write_manifest_list_with_meta(
+            &ml_path,
+            &[ManifestListEntry {
+                manifest_path: m_path.to_string_lossy().to_string(),
+                manifest_length: m_len,
+                partition_spec_id: 0,
+                content: 0,
+                sequence_number: 1,
+                min_sequence_number: 1,
+                added_snapshot_id: 1,
+                added_files_count: 1,
+                existing_files_count: 0,
+                deleted_files_count: 0,
+                added_rows_count: Some(parquet_batch.num_rows() as i64),
+                existing_rows_count: Some(0),
+                deleted_rows_count: 0,
+                partitions: None,
+                first_row_id: (format_version >= 3).then_some(0),
+            }],
+            format_version,
+            1,
+            None,
+            1,
+        )
+        .unwrap();
+        let mut meta = serde_json::json!({
+            "format-version": format_version,
+            "table-uuid": "00000000-0000-0000-0000-000000000010",
+            "location": table.to_string_lossy(),
+            "last-sequence-number": 1,
+            "last-updated-ms": 1,
+            "last-column-id": 3,
+            "current-schema-id": 0,
+            "schemas": [{
+                "type": "struct",
+                "schema-id": 0,
+                "fields": iceberg_fields_json
+            }],
+            "default-spec-id": 0,
+            "partition-specs": [{"spec-id": 0, "fields": []}],
+            "last-partition-id": 999,
+            "properties": properties,
+            "current-snapshot-id": 1,
+            "snapshots": [{
+                "snapshot-id": 1,
+                "sequence-number": 1,
+                "timestamp-ms": 1,
+                "manifest-list": ml_path.to_string_lossy(),
+                "summary": {"operation": "append"},
+                "schema-id": 0
+            }],
+            "snapshot-log": [{"timestamp-ms": 1, "snapshot-id": 1}]
+        });
+        if format_version >= 3 {
+            meta["next-row-id"] = serde_json::json!(parquet_batch.num_rows());
+        }
+        std::fs::write(meta_dir.join("v1.metadata.json"), meta.to_string()).unwrap();
+        std::fs::write(meta_dir.join("version-hint.text"), "1").unwrap();
+        let source = IcebergTableSource::open(tag, &table, None).unwrap();
+        let rows = scan_all_rows(&source, None, &[]);
+        std::fs::remove_dir_all(dir).unwrap();
+        rows
+    };
+
+    // Reproducer A: Drop + re-add same column name (`secret` id=2 -> dropped -> id=3 with v3
+    // default) on an ID-less Parquet file without name-mapping must NOT resurrect the dropped
+    // column.
+    let batch_a = arrow_array::RecordBatch::try_new(
+        Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("id", arrow_schema::DataType::Int32, false),
+            arrow_schema::Field::new("secret", arrow_schema::DataType::Utf8, true),
+        ])),
+        vec![
+            Arc::new(arrow_array::Int32Array::from(vec![1])),
+            Arc::new(arrow_array::StringArray::from(vec!["old_secret"])),
+        ],
+    )
+    .unwrap();
+    let rows_a = write_table(
+        "p0-1-drop-readd",
+        3,
+        batch_a,
+        serde_json::json!([
+            {"id": 1, "name": "id", "required": true, "type": "int"},
+            {"id": 3, "name": "secret", "required": false, "type": "string", "initial-default": "REDACTED"}
+        ]),
+        serde_json::json!({}),
+    );
+    assert_eq!(
+        rows_a,
+        vec![vec![
+            ScalarValue::Int32(1),
+            ScalarValue::Utf8("REDACTED".into()),
+        ]]
+    );
+
+    // Reproducer B: Column rename (`amount` -> `total_amount`, id=2) on an ID-less Parquet file
+    // without name-mapping resolves via 1-based positional fallback ID (col 1 -> id 2).
+    let batch_b = arrow_array::RecordBatch::try_new(
+        Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("id", arrow_schema::DataType::Int32, false),
+            arrow_schema::Field::new("amount", arrow_schema::DataType::Int32, true),
+        ])),
+        vec![
+            Arc::new(arrow_array::Int32Array::from(vec![1])),
+            Arc::new(arrow_array::Int32Array::from(vec![500])),
+        ],
+    )
+    .unwrap();
+    let rows_b = write_table(
+        "p0-1-rename-positional",
+        2,
+        batch_b,
+        serde_json::json!([
+            {"id": 1, "name": "id", "required": true, "type": "int"},
+            {"id": 2, "name": "total_amount", "required": false, "type": "int"}
+        ]),
+        serde_json::json!({}),
+    );
+    assert_eq!(
+        rows_b,
+        vec![vec![ScalarValue::Int32(1), ScalarValue::Int32(500)]]
+    );
+
+    // Reproducer C: Explicit name-mapping where `field-id` is omitted must NOT collapse to
+    // empty and fall back to matching by name or positional ID.
+    let batch_c = arrow_array::RecordBatch::try_new(
+        Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("id", arrow_schema::DataType::Int32, true),
+            arrow_schema::Field::new("secret", arrow_schema::DataType::Utf8, true),
+        ])),
+        vec![
+            Arc::new(arrow_array::Int32Array::from(vec![1])),
+            Arc::new(arrow_array::StringArray::from(vec!["top_secret"])),
+        ],
+    )
+    .unwrap();
+    let rows_c = write_table(
+        "p0-1-explicit-empty-mapping",
+        2,
+        batch_c,
+        serde_json::json!([
+            {"id": 1, "name": "id", "required": false, "type": "int"},
+            {"id": 2, "name": "secret", "required": false, "type": "string"}
+        ]),
+        serde_json::json!({
+            "schema.name-mapping.default": r#"[{"names":["secret"]}]"#
+        }),
+    );
+    assert_eq!(
+        rows_c,
+        vec![vec![
+            ScalarValue::Null(DataType::Int32),
+            ScalarValue::Null(DataType::Utf8),
+        ]]
+    );
+
+    // Partially-ID'd Parquet file: `id` has field_id=1, `extra` has NO field_id.
+    // Even with a name-mapping entry for `extra` -> 2, ID-less columns in a file that embeds
+    // field IDs must be ignored.
+    let mut id_meta = HashMap::new();
+    id_meta.insert(PARQUET_FIELD_ID_META_KEY.to_string(), "1".to_string());
+    let batch_d = arrow_array::RecordBatch::try_new(
+        Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("id", arrow_schema::DataType::Int32, false)
+                .with_metadata(id_meta),
+            arrow_schema::Field::new("extra", arrow_schema::DataType::Utf8, true),
+        ])),
+        vec![
+            Arc::new(arrow_array::Int32Array::from(vec![7])),
+            Arc::new(arrow_array::StringArray::from(vec!["ignored"])),
+        ],
+    )
+    .unwrap();
+    let rows_d = write_table(
+        "p0-1-partially-idd",
+        2,
+        batch_d,
+        serde_json::json!([
+            {"id": 1, "name": "id", "required": true, "type": "int"},
+            {"id": 2, "name": "extra", "required": false, "type": "string"}
+        ]),
+        serde_json::json!({
+            "schema.name-mapping.default": r#"[{"names":["extra"],"field-id":2}]"#
+        }),
+    );
+    assert_eq!(
+        rows_d,
+        vec![vec![
+            ScalarValue::Int32(7),
+            ScalarValue::Null(DataType::Utf8),
+        ]]
+    );
+}
