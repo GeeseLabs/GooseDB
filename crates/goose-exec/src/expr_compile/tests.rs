@@ -3179,7 +3179,7 @@ mod tests {
                 assert_values(&one.eval_one(batch, active).unwrap(), &expected, active);
                 if matches!(e.get_type(), DataType::Boolean | DataType::Null) {
                     let expected = expr_eval::eval_filter_with_active(e, batch, active).unwrap();
-                    let base_sel = goose_vector::select_boolean(&base_out[i], true, active)
+                    let base_sel = goose_function::select_boolean(&base_out[i], true, active)
                         .unwrap();
                     assert_eq!(base_sel, expected, "{e}");
                     assert_eq!(
