@@ -659,7 +659,7 @@ impl Query {
         }
         let Some(sets) = &self.sets else {
             let group_exprs: Vec<Expr> = self.keys.iter().map(|k| c(&self.schema, k)).collect();
-            return self.aggregate(scan, &self.schema, group_exprs, vec![]);
+            return self.aggregate(scan, &self.schema, group_exprs, vec![], vec![]);
         };
         // Grouping sets expand every row once per set, replacing the keys outside
         // the set with NULL and tagging the copy with the set's position.
@@ -672,54 +672,29 @@ impl Query {
                     .clone()
             })
             .collect();
-        let mut names: Vec<String> = (0..self.keys.len()).map(|k| format!("g{k}")).collect();
-        names.push("set_id".into());
-        names.extend(self.schema.fields().iter().map(|f| f.name.clone()));
         let mut defaults = Vec::new();
-        let projections: Vec<Vec<Expr>> = sets
+        let mut grouping_sets = Vec::with_capacity(sets.len());
+        for (id, set) in sets.iter().enumerate() {
+            let mut keys = set.clone();
+            keys.sort_unstable();
+            keys.dedup();
+            if keys.is_empty() {
+                let mut key: Row = key_types.iter().cloned().map(null).collect();
+                key.push(i(id as i64));
+                defaults.push(key);
+            }
+            grouping_sets.push(goose_ir::GroupingSet {
+                id: id as i64,
+                keys,
+            });
+        }
+        let group_exprs: Vec<Expr> = self
+            .keys
             .iter()
             .enumerate()
-            .map(|(id, set)| {
-                let mut projection: Vec<Expr> = self
-                    .keys
-                    .iter()
-                    .zip(&key_types)
-                    .enumerate()
-                    .map(|(k, (key, dt))| {
-                        if set.contains(&k) {
-                            c(&self.schema, key)
-                        } else {
-                            lit(null(dt.clone()))
-                        }
-                    })
-                    .collect();
-                projection.push(lit(i(id as i64)));
-                projection.extend(
-                    self.schema
-                        .fields()
-                        .iter()
-                        .map(|f| c(&self.schema, &f.name)),
-                );
-                if set.is_empty() {
-                    let mut key: Row = key_types.iter().cloned().map(null).collect();
-                    key.push(i(id as i64));
-                    defaults.push(key);
-                }
-                projection
-            })
+            .map(|(k, key)| c(&self.schema, key).alias(format!("g{k}")))
             .collect();
-        let expand_schema =
-            goose_ir::plan::expand_schema(&self.schema, &projections, &names).unwrap();
-        let expand = Box::new(LogicalPlan::Expand {
-            input: scan,
-            projections,
-            schema: expand_schema.clone(),
-        });
-        let group_exprs = names[..=self.keys.len()]
-            .iter()
-            .map(|name| c(&expand_schema, name))
-            .collect();
-        self.aggregate(expand, &expand_schema, group_exprs, defaults)
+        self.aggregate(scan, &self.schema, group_exprs, grouping_sets, defaults)
     }
 
     fn aggregate(
@@ -727,6 +702,7 @@ impl Query {
         input: Box<LogicalPlan>,
         input_schema: &Schema,
         group_exprs: Vec<Expr>,
+        grouping_sets: Vec<goose_ir::GroupingSet>,
         default_groups: Vec<Row>,
     ) -> LogicalPlan {
         let aggr_exprs: Vec<Expr> = self
@@ -735,15 +711,23 @@ impl Query {
             .enumerate()
             .map(|(n, agg)| agg.expr(input_schema, &format!("a{n}")))
             .collect();
-        let fields = group_exprs
+        let mut fields: Vec<Field> = group_exprs
             .iter()
-            .chain(&aggr_exprs)
             .map(|e| Field::new(e.output_name(), e.get_type(), true))
             .collect();
+        if !grouping_sets.is_empty() {
+            fields.push(Field::new("set_id", DataType::Int64, false));
+        }
+        fields.extend(
+            aggr_exprs
+                .iter()
+                .map(|e| Field::new(e.output_name(), e.get_type(), true)),
+        );
         LogicalPlan::Aggregate {
             default_groups,
             input,
             group_exprs,
+            grouping_sets,
             aggr_exprs,
             schema: Schema::new(fields),
         }

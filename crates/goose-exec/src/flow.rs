@@ -1244,6 +1244,7 @@ mod tests {
             input: Box::new(filtered),
             group_exprs: vec![col("k")],
             aggr_exprs: vec![count_star()],
+            grouping_sets: vec![],
             default_groups: Vec::new(),
             schema: Schema::new(vec![
                 Field::new("k", DataType::Int64, false),

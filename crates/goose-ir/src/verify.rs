@@ -35,8 +35,7 @@ use crate::LogicalPlan;
 use crate::ScalarValue;
 use crate::Schema;
 use crate::WindowExpr;
-use crate::plan::expand_schema;
-use crate::plan::validate_default_groups;
+use crate::plan::validate_default_groups_with_sets;
 use crate::plan::validate_unnest;
 
 /// The pipeline stage a plan is verified for.
@@ -305,7 +304,6 @@ type Check = Result<(), PlanVerifyError>;
 fn label(plan: &LogicalPlan) -> String {
     match plan {
         LogicalPlan::Unnest { .. } => "Unnest".into(),
-        LogicalPlan::Expand { .. } => "Expand".into(),
         LogicalPlan::Window { .. } => "Window".into(),
         LogicalPlan::WithCtes { .. } => "WithCtes".into(),
         LogicalPlan::CteRef { id, .. } => format!("CteRef({id})"),
@@ -469,20 +467,28 @@ impl<'a> Verifier<'a> {
                 default_groups,
                 input,
                 group_exprs,
+                grouping_sets,
                 aggr_exprs,
                 schema,
             } => {
                 let input = input.schema();
                 self.exprs(group_exprs, &input, "group_exprs")?;
                 self.exprs(aggr_exprs, &input, "aggr_exprs")?;
-                if let Err(e) = validate_default_groups(default_groups, group_exprs, &input, schema)
-                {
+                if let Err(e) = validate_default_groups_with_sets(
+                    default_groups,
+                    group_exprs,
+                    grouping_sets,
+                    &input,
+                    schema,
+                ) {
                     return self.invalid(e);
                 }
-                // `validate_default_groups` checks that synthesized rows fit the key fields.
-                // Without them every group has a row, so an unfiltered SUM, MIN, MAX or AVG
-                // of a non-null argument is never NULL.
-                let grouped = !group_exprs.is_empty() && default_groups.is_empty();
+                // `validate_default_groups_with_sets` checks that synthesized rows fit the key
+                // fields. Without empty grouping sets or default rows, every group has a row, so
+                // an unfiltered SUM, MIN, MAX or AVG of a non-null argument is never NULL.
+                let grouped = !group_exprs.is_empty()
+                    && default_groups.is_empty()
+                    && grouping_sets.iter().all(|s| !s.keys.is_empty());
                 let nullable = |e: &Expr| match unalias(e) {
                     Expr::Aggregate {
                         func: AggFunc::Sum | AggFunc::Min | AggFunc::Max | AggFunc::Avg,
@@ -492,27 +498,29 @@ impl<'a> Verifier<'a> {
                     } if grouped => args.iter().any(|arg| arg.nullable(&input)),
                     _ => e.nullable(&input),
                 };
-                let derived = group_exprs
-                    .iter()
-                    .chain(aggr_exprs)
-                    .map(|e| Field::new(e.output_name(), e.get_type(), nullable(e)))
-                    .collect();
+                let mut derived = Vec::with_capacity(
+                    crate::plan::agg_key_count(group_exprs.len(), grouping_sets) + aggr_exprs.len(),
+                );
+                for (i, e) in group_exprs.iter().enumerate() {
+                    let rolled_up = !grouping_sets.is_empty()
+                        && grouping_sets.iter().any(|s| !s.keys.contains(&i));
+                    derived.push(Field::new(
+                        e.output_name(),
+                        e.get_type(),
+                        e.nullable(&input) || rolled_up,
+                    ));
+                }
+                if !grouping_sets.is_empty() {
+                    let id_name = schema
+                        .fields
+                        .get(group_exprs.len())
+                        .map_or("grouping_set_id", |f| f.name.as_str());
+                    derived.push(Field::new(id_name, DataType::Int64, false));
+                }
+                for e in aggr_exprs {
+                    derived.push(Field::new(e.output_name(), e.get_type(), nullable(e)));
+                }
                 self.same_schema(schema, &Schema::new(derived))
-            }
-            LogicalPlan::Expand {
-                input,
-                projections,
-                schema,
-            } => {
-                let input = input.schema();
-                for (i, set) in projections.iter().enumerate() {
-                    self.exprs(set, &input, &format!("projections[{i}]"))?;
-                }
-                let names: Vec<_> = schema.fields.iter().map(|f| f.name.clone()).collect();
-                match expand_schema(&input, projections, &names) {
-                    Ok(derived) => self.same_schema(schema, &derived),
-                    Err(e) => self.invalid(e),
-                }
             }
             LogicalPlan::Window {
                 input,

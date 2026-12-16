@@ -12,17 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashSet;
-
 use goose_ir::ColumnId;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
-use goose_ir::LogicalPlan;
+use goose_ir::GroupingSet;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::Transformed;
-use goose_ir::col_ref;
 use goose_ir::col_with_id;
 use goose_ir::lit;
 use goose_ir::next_column_id;
@@ -39,16 +36,15 @@ use crate::syntax::ast::FunctionArgExpr;
 use crate::syntax::ast::FunctionArguments;
 use crate::syntax::ast::GroupByExpr;
 
-type ExpandedGrouping = (LogicalPlan, Vec<Expr>, Vec<Vec<ScalarValue>>);
+type GroupingPlan = (Vec<GroupingSet>, Vec<Vec<ScalarValue>>, Option<Field>);
 
 const MAX_SETS: usize = 4096;
 type Sets = Vec<Vec<usize>>;
 
 pub(super) struct Grouping {
     pub exprs: Vec<Expr>,
-    // None denotes an ordinary GROUP BY without row expansion.
+    // None denotes an ordinary GROUP BY without grouping-set expansion.
     pub sets: Option<Sets>,
-    pub keys: Vec<Expr>,
     set_id: Option<(ColumnId, String)>,
 }
 
@@ -258,7 +254,6 @@ impl Grouping {
                 }
             }
             return Ok(Self {
-                keys: exprs.clone(),
                 exprs,
                 sets: None,
                 set_id: None,
@@ -278,7 +273,6 @@ impl Grouping {
         } = builder;
         if !extended {
             return Ok(Self {
-                keys: exprs.clone(),
                 exprs,
                 sets: None,
                 set_id: None,
@@ -290,106 +284,42 @@ impl Grouping {
                 break n;
             }
         };
-        let keys = exprs
-            .iter()
-            .map(|e| col_with_id(next_column_id(), None, fresh("group_key"), e.get_type()))
-            .collect();
         Ok(Self {
             exprs,
             sets: Some(sets),
-            keys,
             set_id: Some((next_column_id(), fresh("grouping_set_id"))),
         })
     }
 
-    pub(super) fn expand(
-        &self,
-        plan: LogicalPlan,
-        aggs: &[Expr],
-    ) -> exn::Result<ExpandedGrouping, SqlError> {
+    pub(super) fn plan_sets(&self, schema: &Schema) -> exn::Result<GroupingPlan, SqlError> {
         let (Some(sets), Some((set_col_id, id))) = (&self.sets, &self.set_id) else {
-            return Ok((plan, self.keys.clone(), vec![]));
+            return Ok((Vec::new(), Vec::new(), None));
         };
-        let schema = plan.schema();
-        let mut raw = HashSet::new();
-        for agg in aggs {
-            agg.referenced_column_ids(&mut raw);
-        }
-        let passthrough_fields: Vec<&Field> = schema
-            .fields
-            .iter()
-            .filter(|f| raw.contains(&f.column_id()))
-            .collect();
-        let passthrough: Vec<_> = passthrough_fields.iter().map(|f| col_ref(f)).collect();
         let nulls = self
             .exprs
             .iter()
             .map(|e| {
                 Ok(ScalarValue::Null(
-                    e.data_type(&schema).map_err(SqlError::from)?,
+                    e.data_type(schema).map_err(SqlError::from)?,
                 ))
             })
             .collect::<exn::Result<Vec<_>, SqlError>>()?;
         let mut defaults = Vec::new();
-        let mut projections = Vec::new();
+        let mut grouping_sets = Vec::with_capacity(sets.len());
         for (index, set) in sets.iter().enumerate() {
-            let set_id = ScalarValue::Int64(index as i64);
-            let mut projection = self
-                .exprs
-                .iter()
-                .enumerate()
-                .map(|(i, e)| {
-                    if set.contains(&i) {
-                        e.clone()
-                    } else {
-                        Expr::Literal(nulls[i].clone())
-                    }
-                })
-                .collect::<Vec<_>>();
-            projection.push(Expr::Literal(set_id.clone()));
-            projection.extend(passthrough.iter().cloned());
-            if set.is_empty() {
+            let id_val = index as i64;
+            let mut keys = set.clone();
+            keys.sort_unstable();
+            keys.dedup();
+            if keys.is_empty() {
                 let mut key = nulls.clone();
-                key.push(set_id);
+                key.push(ScalarValue::Int64(id_val));
                 defaults.push(key);
             }
-            projections.push(projection);
+            grouping_sets.push(GroupingSet { id: id_val, keys });
         }
-        let set_col_expr = col_with_id(*set_col_id, None, id, DataType::Int64);
-        let mut keys = self.keys.clone();
-        keys.push(set_col_expr.clone());
-        let names = keys
-            .iter()
-            .chain(&passthrough)
-            .map(Expr::output_name)
-            .collect::<Vec<_>>();
-        let mut expand_schema =
-            goose_ir::plan::expand_schema(&schema, &projections, &names).map_err(SqlError::from)?;
-        for (idx, field) in expand_schema.fields.iter_mut().enumerate() {
-            if let Some(Expr::Column { id: cid, .. }) = keys.get(idx) {
-                field.id = Some(*cid);
-            } else if let Some(pf) = passthrough_fields.get(idx - keys.len()) {
-                field.id = pf.id;
-            }
-        }
-        // Restore the original group names on Aggregate, including names referenced
-        // lexically by correlated subqueries above it.
-        let mut group_exprs = self
-            .keys
-            .iter()
-            .zip(&self.exprs)
-            .map(|(key, expr)| key.clone().alias(expr.output_name()))
-            .collect::<Vec<_>>();
-        group_exprs.push(set_col_expr);
-        Ok((
-            LogicalPlan::Expand {
-                input: Box::new(plan),
-                projections,
-                schema: expand_schema,
-            },
-            group_exprs,
-            defaults,
-        ))
+        let set_id_field = Field::new(id, DataType::Int64, false).with_id(*set_col_id);
+        Ok((grouping_sets, defaults, Some(set_id_field)))
     }
 
     fn mask(&self, args: &[Expr], group_ids: &[ColumnId]) -> exn::Result<Expr, SqlError> {

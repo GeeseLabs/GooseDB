@@ -316,24 +316,6 @@ fn narrow_union_indices(
     valid.then_some(keep)
 }
 
-fn expand_indices(
-    projections: &[Vec<Expr>],
-    schema: &Schema,
-    required: &HashSet<ColumnId>,
-    input: &Schema,
-) -> Result<Vec<usize>, IrError> {
-    if projections.iter().any(|set| set.len() != schema.len()) {
-        return Err(IrError::invalid_plan("Invalid Expand projection width"));
-    }
-    count_fields(schema.len());
-    Ok((0..schema.len())
-        .filter(|&i| {
-            required.contains(&schema.field(i).column_id())
-                || projections.iter().any(|set| may_fail(&set[i], input))
-        })
-        .collect())
-}
-
 /// Input requirements for operators whose own schema and expressions need no rewrite.
 fn passthrough_input<'a>(
     plan: &'a LogicalPlan,
@@ -388,17 +370,6 @@ fn collect_cte_uses<'a>(
                 .map(|(expr, _)| expr);
             collect(input, required_for(input, HashSet::new(), kept))
         }
-        LogicalPlan::Expand {
-            input,
-            projections,
-            schema,
-        } => {
-            let keep = expand_indices(projections, schema, required, &input.schema_ref())?;
-            let exprs = projections
-                .iter()
-                .flat_map(|set| keep.iter().map(move |&i| &set[i]));
-            collect(input, required_for(input, HashSet::new(), exprs))
-        }
         LogicalPlan::Window {
             input,
             window_exprs,
@@ -416,14 +387,16 @@ fn collect_cte_uses<'a>(
         LogicalPlan::Aggregate {
             input,
             group_exprs,
+            grouping_sets,
             aggr_exprs,
             schema,
             ..
         } => {
             let input_schema = input.schema_ref();
+            let key_count = goose_ir::plan::agg_key_count(group_exprs.len(), grouping_sets);
             let kept = aggr_exprs
                 .iter()
-                .zip(schema.fields.iter().skip(group_exprs.len()))
+                .zip(schema.fields.iter().skip(key_count))
                 .filter(|(agg, f)| keeps_aggregate(agg, f, required, &input_schema))
                 .map(|(e, _)| e);
             collect(
@@ -640,23 +613,6 @@ fn prune(
             *schema = final_schema;
             Ok((plan, proj_changed || child_changed))
         }
-        LogicalPlan::Expand {
-            input,
-            projections,
-            schema,
-        } => {
-            let indices = expand_indices(projections, schema, required, &input.schema_ref())?;
-            let schema_changed = indices.len() != schema.len();
-            for set in projections.iter_mut() {
-                let mut fields = std::mem::take(set);
-                *set = indices.iter().map(|&i| fields[i].take()).collect();
-            }
-            let child_req = required_for(input, HashSet::new(), projections.iter().flatten());
-            let (new_input, changed) = prune(input.take(), &child_req, uses)?;
-            **input = new_input;
-            *schema = schema.project(&indices)?;
-            Ok((plan, schema_changed || changed))
-        }
         LogicalPlan::Window {
             input,
             window_exprs,
@@ -708,19 +664,22 @@ fn prune(
         LogicalPlan::Aggregate {
             input,
             group_exprs,
+            grouping_sets,
             aggr_exprs,
             schema,
             ..
         } => {
-            if schema.len() != group_exprs.len() + aggr_exprs.len() {
+            let key_count = goose_ir::plan::agg_key_count(group_exprs.len(), grouping_sets);
+            if schema.len() != key_count + aggr_exprs.len() {
                 return Err(IrError::invalid_plan(
                     "Aggregate schema width differs from its expressions",
                 ));
             }
             let original = aggr_exprs.len();
-            let carrier_already =
-                aggr_exprs.as_slice() == [goose_ir::count_star()] && group_exprs.is_empty();
-            let fields = schema.fields.split_off(group_exprs.len());
+            let carrier_already = aggr_exprs.as_slice() == [goose_ir::count_star()]
+                && group_exprs.is_empty()
+                && grouping_sets.is_empty();
+            let fields = schema.fields.split_off(key_count);
             let mut kept = Vec::new();
             let input_schema = input.schema_ref();
             for (agg, f) in std::mem::take(aggr_exprs).into_iter().zip(fields) {
@@ -730,7 +689,7 @@ fn prune(
                 }
             }
             let mut changed = kept.len() != original;
-            if group_exprs.is_empty() && kept.is_empty() {
+            if group_exprs.is_empty() && grouping_sets.is_empty() && kept.is_empty() {
                 // Keep a well-typed, one-row carrier even on empty input.
                 let count = goose_ir::count_star();
                 let f = count.to_field(&input.schema_ref())?;

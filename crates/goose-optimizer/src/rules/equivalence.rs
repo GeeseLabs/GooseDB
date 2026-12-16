@@ -773,8 +773,7 @@ impl<'a> Facts<'a> {
             | LogicalPlan::CteRef { .. }
             | LogicalPlan::WithCtes { .. }
             | LogicalPlan::Project { .. }
-            | LogicalPlan::Aggregate { .. }
-            | LogicalPlan::Expand { .. } => {
+            | LogicalPlan::Aggregate { .. } => {
                 let schema = match view.schema() {
                     Some(s) => std::borrow::Cow::Borrowed(s),
                     None => p.schema_ref(),
@@ -915,8 +914,16 @@ fn constraints(plan: &LogicalPlan, key: usize, bare_only: bool) -> Vec<Expr> {
             schema,
             ..
         } => {
-            if matches!(plan,LogicalPlan::Aggregate{default_groups,..} if !default_groups.is_empty())
-            {
+            if matches!(
+                plan,
+                LogicalPlan::Aggregate {
+                    default_groups,
+                    grouping_sets,
+                    ..
+                } if !default_groups.is_empty()
+                    || (!grouping_sets.is_empty()
+                        && !grouping_sets.iter().all(|s| s.keys.contains(&key)))
+            ) {
                 return out;
             }
             if bare_only && !bare_resolves(schema, key) {
@@ -1049,12 +1056,22 @@ pub(super) fn node_is_structurally_infallible(plan: &LogicalPlan, cte_safe: &Saf
             }) && filter.as_ref().is_none_or(Expr::is_infallible)
         }
         LogicalPlan::Aggregate {
+            input,
             group_exprs,
+            grouping_sets,
             aggr_exprs,
             default_groups,
-            ..
+            schema,
         } => {
             default_groups.is_empty()
+                && goose_ir::plan::validate_default_groups_with_sets(
+                    default_groups,
+                    group_exprs,
+                    grouping_sets,
+                    &input.schema_ref(),
+                    schema,
+                )
+                .is_ok()
                 && aggr_exprs.iter().all(|e| e == &goose_ir::count_star())
                 && group_exprs.iter().all(Expr::is_infallible)
         }
@@ -1134,33 +1151,31 @@ pub(super) fn node_is_infallible(plan: &LogicalPlan, scope: &Scope) -> bool {
         } => join_exprs_safe(&left.schema_ref(), &right.schema_ref(), on, filter.as_ref()),
         LogicalPlan::Union { .. } | LogicalPlan::Values { .. } | LogicalPlan::Limit { .. } => true,
         LogicalPlan::Sort { exprs, .. } => exprs.iter().all(|s| s.expr.is_infallible()),
-        LogicalPlan::Expand {
-            input,
-            projections,
-            schema,
-        } => {
-            let source = input.schema_ref();
-            goose_ir::plan::validate_expand_schema(&source, projections, schema).is_ok()
-                && projections
-                    .iter()
-                    .flatten()
-                    .all(|e| expr_is_infallible(e, Some(&source)))
-        }
         LogicalPlan::CteRef { id, schema } => scope.get(id).is_some_and(|p| {
             p.infallible && p.schema.as_deref().is_some_and(|s| safe_replay(s, schema))
         }),
         LogicalPlan::Aggregate {
             input,
             group_exprs,
+            grouping_sets,
             aggr_exprs,
             default_groups,
-            ..
+            schema,
         } => {
+            let source = input.schema_ref();
             default_groups.is_empty()
+                && goose_ir::plan::validate_default_groups_with_sets(
+                    default_groups,
+                    group_exprs,
+                    grouping_sets,
+                    &source,
+                    schema,
+                )
+                .is_ok()
                 && aggr_exprs.iter().all(|e| e == &goose_ir::count_star())
                 && group_exprs
                     .iter()
-                    .all(|e| expr_is_infallible(e, Some(&input.schema_ref())))
+                    .all(|e| expr_is_infallible(e, Some(&source)))
         }
         LogicalPlan::Window {
             input,
@@ -1271,7 +1286,11 @@ fn derive_direct_consts(plan: &LogicalPlan, mut children: Vec<DirectConsts>) -> 
         } => {
             if matches!(
                 plan,
-                LogicalPlan::Aggregate { default_groups, .. } if !default_groups.is_empty()
+                LogicalPlan::Aggregate {
+                    default_groups,
+                    grouping_sets,
+                    ..
+                } if !default_groups.is_empty() || !grouping_sets.is_empty()
             ) {
                 return DirectConsts::new();
             }
@@ -1604,10 +1623,14 @@ fn substitute_constant_columns(
             LogicalPlan::Aggregate {
                 input,
                 group_exprs,
+                grouping_sets,
                 aggr_exprs,
                 default_groups,
                 schema,
-            } if default_groups.is_empty() && group_exprs.len() >= 2 => {
+            } if default_groups.is_empty()
+                && grouping_sets.is_empty()
+                && group_exprs.len() >= 2 =>
+            {
                 let in_consts = &child_props[0].constants;
                 let in_direct = &child_directs[0];
                 let in_schema = input.schema();
@@ -1658,6 +1681,7 @@ fn substitute_constant_columns(
                     let agg = LogicalPlan::Aggregate {
                         input: Box::new(input.take()),
                         group_exprs: kept_groups,
+                        grouping_sets: vec![],
                         aggr_exprs: std::mem::take(aggr_exprs),
                         default_groups: vec![],
                         schema: Schema::new(kept_fields),
@@ -2301,6 +2325,7 @@ fn check_enforced(
         LogicalPlan::Aggregate {
             input,
             group_exprs,
+            grouping_sets,
             default_groups,
             schema,
             ..
@@ -2316,7 +2341,13 @@ fn check_enforced(
                     state,
                 );
             }
-            let replacement = |c: &Expr| group_exprs.get(slot(c, schema)?).map(unalias);
+            let replacement = |c: &Expr| {
+                let i = slot(c, schema)?;
+                if !grouping_sets.is_empty() && !grouping_sets.iter().all(|s| s.keys.contains(&i)) {
+                    return None;
+                }
+                group_exprs.get(i).map(unalias)
+            };
             match state.substitute(pred, replacement) {
                 Ok(mapped) => mapped_enforced(input, mapped, scope, state),
                 Err(result) => result,
@@ -2395,24 +2426,6 @@ fn check_enforced(
             next.extend_from_slice(pending_ctes);
             next.push(ctes.as_slice());
             enforced_in_scope(body, proof, scope, &next, cached_scope, active_layer, state)
-        }
-        LogicalPlan::Expand {
-            input,
-            projections,
-            schema,
-        } => {
-            let source = input.schema_ref();
-            let replacement = |c: &Expr| {
-                super::predicate_pushdown::expand_invariant_slot(
-                    projections,
-                    slot(c, schema)?,
-                    &source,
-                )
-            };
-            match state.substitute(pred, replacement) {
-                Ok(mapped) => mapped_enforced(input, mapped, scope, state),
-                Err(result) => result,
-            }
         }
         _ => Enforced::No,
     }
@@ -2759,7 +2772,6 @@ impl CteBlockAnalysis {
             | LogicalPlan::Union { schema, .. }
             | LogicalPlan::Values { schema, .. }
             | LogicalPlan::Window { schema, .. }
-            | LogicalPlan::Expand { schema, .. }
             | LogicalPlan::CteRef { schema, .. } => schema.len(),
             LogicalPlan::Filter { input, .. }
             | LogicalPlan::Sort { input, .. }
@@ -2860,7 +2872,6 @@ fn is_boundary_node(p: &LogicalPlan) -> bool {
             | LogicalPlan::WithCtes { .. }
             | LogicalPlan::Project { .. }
             | LogicalPlan::Aggregate { .. }
-            | LogicalPlan::Expand { .. }
     )
 }
 
@@ -3454,10 +3465,12 @@ fn derive_enforced_state(
         }
         LogicalPlan::Aggregate {
             group_exprs,
+            grouping_sets,
             aggr_exprs,
             default_groups,
             ..
         } if default_groups.is_empty()
+            && grouping_sets.is_empty()
             && aggr_exprs.is_empty()
             && !group_exprs.is_empty()
             && group_exprs.len() == out_schema.len()
@@ -3581,7 +3594,7 @@ fn derive_enforced_state(
                 pending: DeferredList::default(),
             }
         }
-        LogicalPlan::Aggregate { .. } | LogicalPlan::Expand { .. } | LogicalPlan::Union { .. } => {
+        LogicalPlan::Aggregate { .. } | LogicalPlan::Union { .. } => {
             let any_f = child_states.iter().any(|s| s.has_any_filter);
             let all_opaque = any_f.then(|| Rc::new(vec![true; out_schema.len()]));
             EnforcedFacts {
@@ -4041,7 +4054,6 @@ fn propagate(
         | LogicalPlan::Limit { .. }
         | LogicalPlan::Window { .. }
         | LogicalPlan::Aggregate { .. }
-        | LogicalPlan::Expand { .. }
         | LogicalPlan::Filter { .. } => child_scopes.into_iter().next().flatten(),
         _ => None,
     };
@@ -5503,6 +5515,7 @@ mod tests {
                 schema: schema.clone(),
             }),
             group_exprs: vec![col("a")],
+            grouping_sets: vec![],
             aggr_exprs: vec![],
             default_groups: vec![],
             schema,
@@ -5692,6 +5705,7 @@ mod tests {
         let agg = goose_ir::test_support::bind_test_plan(LogicalPlan::Aggregate {
             input: Box::new(joined),
             group_exprs: vec![col("d_year"), col("s_item_sk")],
+            grouping_sets: vec![],
             aggr_exprs: vec![goose_ir::sum(col("s_amt"))],
             default_groups: vec![],
             schema: Schema::new(vec![
@@ -5903,19 +5917,30 @@ mod tests {
             )
         }));
 
-        // Expand inference (`x AS k` with `k < v AND v <= 5` -> `x < 5` pushed below Expand)
-        // must both push the bound to the child and converge without alias oscillation.
-        let exp_input = scan("e", &["x", "a", "b"]);
+        // Grouping-set Aggregate inference (`x AS k` invariant across sets with
+        // `k < v AND v <= 5` -> `x < 5` pushed below Aggregate) must both push the bound
+        // to the child and converge without alias oscillation.
+        let exp_input = scan("e", &["x", "v"]);
         let exp_schema = Schema::new(vec![
             Field::new("k", DataType::Int64, true),
             Field::new("v", DataType::Int64, true),
+            Field::new("gid", DataType::Int64, false),
         ]);
-        let expand = LogicalPlan::Expand {
+        let expand = LogicalPlan::Aggregate {
             input: Box::new(exp_input),
-            projections: vec![
-                vec![col("x").alias("k"), col("a")],
-                vec![col("x").alias("k"), col("b")],
+            group_exprs: vec![col("x").alias("k"), col("v")],
+            grouping_sets: vec![
+                goose_ir::GroupingSet {
+                    id: 0,
+                    keys: vec![0, 1],
+                },
+                goose_ir::GroupingSet {
+                    id: 1,
+                    keys: vec![0],
+                },
             ],
+            aggr_exprs: vec![],
+            default_groups: vec![],
             schema: exp_schema,
         };
         let exp_plan = goose_ir::test_support::bind_test_plan(filter(
@@ -5929,7 +5954,7 @@ mod tests {
         while let LogicalPlan::Filter { input, .. } = cur {
             cur = input;
         }
-        if let LogicalPlan::Expand { input, .. } = cur
+        if let LogicalPlan::Aggregate { input, .. } = cur
             && let LogicalPlan::Filter { predicate, .. } = input.as_ref()
         {
             pushed_to_child = split_conjunction(predicate.clone())
@@ -5938,7 +5963,7 @@ mod tests {
         }
         assert!(
             pushed_to_child,
-            "expected inferred bound `x < 5` to reach Expand child, got {opt_exp:?}"
+            "expected inferred bound `x < 5` to reach grouping-set Aggregate child, got {opt_exp:?}"
         );
 
         // Materialized WithCtes joined on `x < v` with `v <= 5` converges without oscillation.
@@ -5997,11 +6022,17 @@ mod tests {
                 .any(|p| p.to_string() == "(j <= 5)")
         );
 
-        // Malformed Expand schema (Float64 literal for Int64 output) must not collapse on
+        // Malformed grouping-set Aggregate (missing Int64 gid field) must not collapse on
         // contradiction in EquivalencePropagation.
-        let bad_expand = LogicalPlan::Expand {
+        let bad_expand = LogicalPlan::Aggregate {
             input: Box::new(LogicalPlan::one_row()),
-            projections: vec![vec![lit(ScalarValue::Float64(f64::NAN))]],
+            group_exprs: vec![lit(ScalarValue::Float64(f64::NAN)).alias("k")],
+            grouping_sets: vec![goose_ir::GroupingSet {
+                id: 0,
+                keys: vec![0],
+            }],
+            aggr_exprs: vec![],
+            default_groups: vec![],
             schema: Schema::new(vec![Field::new("k", DataType::Int64, true)]),
         };
         let (bad_out, bad_changed) = EquivalencePropagation

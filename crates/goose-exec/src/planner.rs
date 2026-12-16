@@ -316,20 +316,6 @@ impl<'a> PhysicalPlanner<'a> {
                     fields: fields.clone(),
                 })
             }
-            LogicalPlan::Expand {
-                input,
-                projections,
-                schema,
-            } => {
-                let input = self.plan_node(input, num_workers, sizes)?;
-                goose_ir::plan::validate_expand_schema(&input.schema(), projections, schema)
-                    .map_err(ExecError::from)?;
-                Ok(PhysicalPlan::Expand {
-                    input: Box::new(input),
-                    projections: projections.clone(),
-                    schema: schema.clone(),
-                })
-            }
             LogicalPlan::Window {
                 input,
                 window_exprs,
@@ -552,11 +538,13 @@ impl<'a> PhysicalPlanner<'a> {
                 default_groups,
                 input,
                 group_exprs,
+                grouping_sets,
                 aggr_exprs,
                 schema,
             } => self.plan_aggregate(
                 input,
                 group_exprs,
+                grouping_sets,
                 aggr_exprs,
                 default_groups,
                 schema,
@@ -910,6 +898,7 @@ impl PhysicalPlanner<'_> {
         let LogicalPlan::Aggregate {
             input: agg_input,
             group_exprs,
+            grouping_sets,
             aggr_exprs,
             default_groups,
             schema: agg_schema,
@@ -917,7 +906,7 @@ impl PhysicalPlanner<'_> {
         else {
             return Ok(None);
         };
-        if !matches!(agg_input.as_ref(), LogicalPlan::Expand { .. }) {
+        if grouping_sets.is_empty() {
             return Ok(None);
         }
         // Every window expression evaluated inside `RollupPrunedPartial` must be
@@ -956,6 +945,7 @@ impl PhysicalPlanner<'_> {
         let agg_plan = self.plan_aggregate_with_window_prune(
             agg_input,
             group_exprs,
+            grouping_sets,
             aggr_exprs,
             default_groups,
             agg_schema,
@@ -1269,11 +1259,12 @@ fn visit_cte_consumers(
         LogicalPlan::Aggregate {
             input,
             group_exprs,
+            grouping_sets,
             aggr_exprs,
             default_groups,
             ..
         } => {
-            if !group_exprs.is_empty() {
+            if !group_exprs.is_empty() && grouping_sets.is_empty() {
                 let keys: Vec<&Expr> = group_exprs.iter().collect();
                 if let Some(slots) = resolve_cte_expr_slots(input, cte_id, &keys) {
                     let input_bytes = sizes.size(input).est_bytes;

@@ -21,6 +21,8 @@ use goose_ir::CteDef;
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
+use goose_ir::JoinKind;
+use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
@@ -174,6 +176,7 @@ fn aggregate_plan(
     Ok(LogicalPlan::Aggregate {
         input: Box::new(input),
         group_exprs: groups,
+        grouping_sets: Vec::new(),
         aggr_exprs: aggregates,
         default_groups: vec![],
         schema: Schema::new(fields),
@@ -442,23 +445,77 @@ impl SqlBinder<'_> {
                 "UNPIVOT output names must be distinct"
             ));
         }
-        let projection = fields.iter().map(col_ref).collect::<Vec<_>>();
+        let mut exprs = fields.iter().map(col_ref).collect::<Vec<_>>();
         let name = Field::new(name, DataType::Utf8, false).with_id(next_column_id());
         let value = Field::new(value, ty.clone(), true).with_id(next_column_id());
         fields.extend([name.clone(), value.clone()]);
-        let projections = expressions
-            .into_iter()
-            .map(|(label, expr)| {
-                let mut row = projection.clone();
-                row.push(lit(label).alias(&name.name));
-                row.push(goose_function::check::coerce_to(expr, &ty).alias(&value.name));
-                row
-            })
-            .collect();
-        let expanded = LogicalPlan::Expand {
-            input: Box::new(input),
-            projections,
-            schema: Schema::new(fields),
+        let expanded = if expressions.len() == 1 {
+            let (label, expr) = expressions.into_iter().next().expect("non-empty unpivot");
+            exprs.push(lit(label).alias(&name.name));
+            exprs.push(goose_function::check::coerce_to(expr, &ty).alias(&value.name));
+            LogicalPlan::Project {
+                input: Box::new(input),
+                exprs,
+                schema: Schema::new(fields),
+            }
+        } else {
+            let k = expressions.len();
+            let input_schema = input.schema();
+            let mut idx_name = "__unpivot_idx".to_owned();
+            let mut suffix = 0usize;
+            while input_schema.fields.iter().any(|f| f.name == idx_name) {
+                idx_name = format!("__unpivot_idx_{suffix}");
+                suffix += 1;
+            }
+            let idx_field = Field::new(idx_name, DataType::Int64, false).with_id(next_column_id());
+            let idx_values = LogicalPlan::Values {
+                rows: (0..k as i64).map(|i| vec![ScalarValue::Int64(i)]).collect(),
+                schema: Schema::new(vec![idx_field.clone()]),
+            };
+            let cross_schema = input_schema.merge(&idx_values.schema());
+            let crossed = LogicalPlan::Join {
+                left: Box::new(input),
+                right: Box::new(idx_values),
+                kind: JoinKind::Regular(JoinType::Cross),
+                on: Vec::new(),
+                filter: None,
+                schema: cross_schema,
+            };
+            let idx_col = col_ref(&idx_field);
+            let mut label_cases = Vec::with_capacity(k - 1);
+            let mut value_cases = Vec::with_capacity(k - 1);
+            let mut last = None;
+            for (i, (label, expr)) in expressions.into_iter().enumerate() {
+                let coerced = goose_function::check::coerce_to(expr, &ty);
+                if i + 1 == k {
+                    last = Some((label, coerced));
+                } else {
+                    label_cases.push((lit(i as i64), lit(label)));
+                    value_cases.push((lit(i as i64), coerced));
+                }
+            }
+            let (last_label, last_value) = last.expect("non-empty unpivot");
+            let name_expr = Expr::Case {
+                operand: Some(Box::new(idx_col.clone())),
+                when_then: label_cases,
+                else_expr: Some(Box::new(lit(last_label))),
+                data_type: DataType::Utf8,
+            }
+            .alias(&name.name);
+            let value_expr = Expr::Case {
+                operand: Some(Box::new(idx_col)),
+                when_then: value_cases,
+                else_expr: Some(Box::new(last_value)),
+                data_type: ty,
+            }
+            .alias(&value.name);
+            exprs.push(name_expr);
+            exprs.push(value_expr);
+            LogicalPlan::Project {
+                input: Box::new(crossed),
+                exprs,
+                schema: Schema::new(fields),
+            }
         };
         Ok(if include_nulls {
             expanded

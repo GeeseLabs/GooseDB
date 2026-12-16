@@ -87,6 +87,7 @@ fn branch(mut p: &LogicalPlan) -> Option<Branch> {
     let LogicalPlan::Aggregate {
         input,
         group_exprs,
+        grouping_sets,
         aggr_exprs,
         default_groups,
         ..
@@ -94,7 +95,7 @@ fn branch(mut p: &LogicalPlan) -> Option<Branch> {
     else {
         return None;
     };
-    if !group_exprs.is_empty() || !default_groups.is_empty() {
+    if !group_exprs.is_empty() || !grouping_sets.is_empty() || !default_groups.is_empty() {
         return None;
     }
     let mut source = input.as_ref();
@@ -164,9 +165,10 @@ fn fuse(plan: &LogicalPlan) -> Option<LogicalPlan> {
         match p {
             LogicalPlan::Aggregate {
                 group_exprs,
+                grouping_sets,
                 default_groups,
                 ..
-            } => group_exprs.is_empty() && default_groups.is_empty(),
+            } => group_exprs.is_empty() && grouping_sets.is_empty() && default_groups.is_empty(),
             LogicalPlan::Project { input, .. } => scalar(input),
             LogicalPlan::Join {
                 left,
@@ -492,6 +494,7 @@ fn fused(
         input: Box::new(projection),
         default_groups: vec![],
         group_exprs: vec![],
+        grouping_sets: vec![],
         aggr_exprs: aggs,
         schema: Schema::new(fields),
     };

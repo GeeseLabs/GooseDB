@@ -97,6 +97,7 @@ fn test_adaptive_hash_agg_low_card_and_high_card_spill() {
         Field::new("COUNT(*)", DataType::Int64, false),
     ]);
     let plan_i32 = LogicalPlan::Aggregate {
+        grouping_sets: vec![],
         default_groups: vec![],
         input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
             "hi",
@@ -135,6 +136,7 @@ fn test_adaptive_hash_agg_low_card_and_high_card_spill() {
         Field::new("SUM(v_i64)", DataType::Int64, true),
     ]);
     let plan_str = LogicalPlan::Aggregate {
+        grouping_sets: vec![],
         default_groups: vec![],
         input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
             "hi",
@@ -157,6 +159,7 @@ fn test_adaptive_hash_agg_low_card_and_high_card_spill() {
         Field::new("COUNT(*)", DataType::Int64, false),
     ]);
     let plan_multi = LogicalPlan::Aggregate {
+        grouping_sets: vec![],
         default_groups: vec![],
         input: Box::new(LogicalPlan::TableScan(TableScanSpec::new("hi", schema))),
         group_exprs: vec![col("k_i32"), col("k_str")],
@@ -346,6 +349,7 @@ fn memory_pool_enforces_limit_and_releases_across_stateful_operators() {
             LogicalPlan::Aggregate {
                 input: Box::new(scan()),
                 group_exprs: vec![col("k")],
+                grouping_sets: vec![],
                 default_groups: vec![],
                 aggr_exprs: vec![count(col("v")), sum(col("v"))],
                 schema: Schema::new(vec![
@@ -498,6 +502,7 @@ fn hash_agg_promoted_utf8_dedup_and_count_distinct_memory_limit() {
                 schema.clone(),
             ))),
             group_exprs: vec![col("k")],
+            grouping_sets: vec![],
             default_groups: vec![],
             aggr_exprs: vec![count(col("v"))],
             schema: Schema::new(vec![
@@ -561,6 +566,7 @@ fn hash_agg_promoted_utf8_dedup_and_count_distinct_memory_limit() {
                 cd_schema.clone(),
             ))),
             group_exprs: vec![],
+            grouping_sets: vec![],
             default_groups: vec![],
             aggr_exprs: vec![count_distinct_expr.clone()],
             schema: Schema::new(vec![Field::new("cd", DataType::Int64, false)]),
@@ -573,6 +579,7 @@ fn hash_agg_promoted_utf8_dedup_and_count_distinct_memory_limit() {
                 cd_schema.clone(),
             ))),
             group_exprs: vec![col("g")],
+            grouping_sets: vec![],
             default_groups: vec![],
             aggr_exprs: vec![count_distinct_expr],
             schema: Schema::new(vec![
@@ -674,6 +681,7 @@ fn coordinator_memory_limit_propagates_over_wire_to_tcp_worker() {
             schema.clone(),
         ))),
         group_exprs: vec![col("k")],
+        grouping_sets: vec![],
         default_groups: vec![],
         aggr_exprs: vec![sum(col("v"))],
         schema: Schema::new(vec![
@@ -952,6 +960,7 @@ fn pull_hash_aggregation_spills_multi_million_groups_under_16_mib() {
         Arc::new(source) as Arc<dyn TableSource>,
     )]);
     let logical = LogicalPlan::Aggregate {
+        grouping_sets: vec![],
         default_groups: vec![],
         input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
             "generated",
@@ -1445,6 +1454,7 @@ fn paused_multi_driver_pull_stream_does_not_starve_concurrent_morsel_pool_work()
     }
 
     let agg = LogicalPlan::Aggregate {
+        grouping_sets: vec![],
         default_groups: vec![],
         input: Box::new(scan),
         group_exprs: vec![],

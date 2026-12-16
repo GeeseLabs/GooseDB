@@ -47,6 +47,7 @@ pub(super) fn place(
     let LogicalPlan::Aggregate {
         input,
         group_exprs,
+        grouping_sets,
         aggr_exprs,
         schema,
         default_groups,
@@ -65,7 +66,8 @@ pub(super) fn place(
     else {
         return None;
     };
-    if schema.len() != group_exprs.len() + aggr_exprs.len()
+    if !grouping_sets.is_empty()
+        || schema.len() != group_exprs.len() + aggr_exprs.len()
         || group_exprs.is_empty()
         || aggr_exprs.is_empty()
         || !default_groups.is_empty()
@@ -259,6 +261,7 @@ pub(super) fn place(
     let partial = LogicalPlan::Aggregate {
         input: fact.clone(),
         group_exprs: key_exprs,
+        grouping_sets: vec![],
         aggr_exprs: partials,
         default_groups: vec![],
         schema: Schema::new(fields.clone()),
@@ -300,6 +303,7 @@ pub(super) fn place(
     let result = LogicalPlan::Aggregate {
         input: Box::new(join),
         group_exprs: group_exprs.clone(),
+        grouping_sets: vec![],
         aggr_exprs: merges,
         schema: Schema::new(outputs),
         default_groups: vec![],

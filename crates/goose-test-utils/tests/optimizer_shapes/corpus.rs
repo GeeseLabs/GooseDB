@@ -177,7 +177,6 @@ fn operator_name(plan: &LogicalPlan) -> &'static str {
         } => "AsofJoin",
         LogicalPlan::Union { .. } => "Union",
         LogicalPlan::Filter { .. } => "Filter",
-        LogicalPlan::Expand { .. } => "Expand",
         LogicalPlan::Unnest { .. } => "Unnest",
         LogicalPlan::Window { .. } => "Window",
         LogicalPlan::Project { .. } => "Project",

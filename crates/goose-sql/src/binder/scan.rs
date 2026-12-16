@@ -816,8 +816,7 @@ fn apply_relation_alias(mut plan: LogicalPlan, alias: &str) -> LogicalPlan {
         | LogicalPlan::Join { schema, .. }
         | LogicalPlan::Union { schema, .. }
         | LogicalPlan::Values { schema, .. }
-        | LogicalPlan::Window { schema, .. }
-        | LogicalPlan::Expand { schema, .. } => {
+        | LogicalPlan::Window { schema, .. } => {
             *schema = schema.with_qualifier(alias);
         }
         LogicalPlan::Filter { input, .. }

@@ -145,7 +145,6 @@ impl CardinalityProfile {
             L::Limit { .. } => K::Limit,
             L::Window { .. } => K::Window,
             L::Unnest { .. } => K::Unnest,
-            L::Expand { .. } => K::Expand,
             L::Union { .. } => K::Union,
             L::Values { rows, schema } => {
                 if rows.is_empty() || (rows.len() == 1 && schema.is_empty()) {

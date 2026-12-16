@@ -125,6 +125,7 @@ fn test_distributed_in_process_and_tcp_cluster_equivalence() {
     ]);
     let logical = LogicalPlan::Sort {
         input: Box::new(LogicalPlan::Aggregate {
+            grouping_sets: vec![],
             default_groups: vec![],
             input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
                 "lineitem", l_schema,

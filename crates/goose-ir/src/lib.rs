@@ -114,6 +114,7 @@ pub use plan::AsofJoinType;
 pub use plan::AsofMatchOp;
 pub use plan::ColumnWriteOptions;
 pub use plan::CteDef;
+pub use plan::GroupingSet;
 pub use plan::JoinKind;
 pub use plan::JoinType;
 pub use plan::LogicalPlan;

@@ -24,6 +24,7 @@ use goose_ir::Field;
 use goose_ir::IrError;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
+use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::SortExpr;
 use goose_ir::TableScanSpec;
@@ -1018,6 +1019,7 @@ fn positive_desugared_intersect_mirrored_filter_and_distinct_elision() {
             col_with_id(ColumnId(1), None, "k", DataType::Int64),
             col_with_id(ColumnId(2), None, "v", DataType::Int64),
         ],
+        grouping_sets: vec![],
         aggr_exprs: vec![],
         schema: out_schema,
     };
@@ -1126,6 +1128,170 @@ fn negative_guard_null_safe_anti_join_blocks_float_signed_zero_mirror() {
     assert!(rendered.contains("PredicatePushdown (unchanged) -- why-not:"));
     insta::assert_snapshot!(
         "negative_guard_null_safe_anti_join_blocks_float_signed_zero_mirror",
+        rendered
+    );
+}
+
+#[test]
+fn positive_grouping_sets_pruning_and_invariant_key_pushdown() {
+    let scan = bound_scan(
+        "t",
+        &[
+            (1, "a", DataType::Int64, false),
+            (2, "b", DataType::Int64, false),
+        ],
+    );
+    let agg_schema = Schema::new(vec![
+        Field::new("a", DataType::Int64, true).with_id(ColumnId(1)),
+        Field::new("b", DataType::Int64, true).with_id(ColumnId(2)),
+        Field::new("gid", DataType::Int64, false).with_id(ColumnId(3)),
+        Field::new("cnt", DataType::Int64, false).with_id(ColumnId(4)),
+    ]);
+    let rollup = LogicalPlan::Aggregate {
+        input: Box::new(scan),
+        group_exprs: vec![
+            col_with_id(ColumnId(1), None, "a", DataType::Int64),
+            col_with_id(ColumnId(2), None, "b", DataType::Int64),
+        ],
+        grouping_sets: vec![
+            goose_ir::GroupingSet {
+                id: 0,
+                keys: vec![0, 1],
+            },
+            goose_ir::GroupingSet {
+                id: 1,
+                keys: vec![0],
+            },
+            goose_ir::GroupingSet {
+                id: 2,
+                keys: vec![],
+            },
+        ],
+        aggr_exprs: vec![goose_ir::count_star().alias("cnt")],
+        default_groups: vec![vec![
+            ScalarValue::Null(DataType::Int64),
+            ScalarValue::Null(DataType::Int64),
+            ScalarValue::Int64(2),
+        ]],
+        schema: agg_schema,
+    };
+    let plan = LogicalPlan::Filter {
+        input: Box::new(rollup),
+        predicate: col_with_id(ColumnId(1), None, "a", DataType::Int64).eq(lit(5_i64)),
+    };
+
+    let options = TraceOptions::default().with_facts(true).with_verify(true);
+    let result = Optimizer::new()
+        .optimize_with_trace_options(plan, None, &options)
+        .unwrap();
+    assert!(!result.has_verify_errors(), "unexpected verify failure");
+    let LogicalPlan::Aggregate {
+        grouping_sets,
+        default_groups,
+        input,
+        ..
+    } = &result.plan
+    else {
+        panic!(
+            "expected filter pushed below grouping-set aggregate:\n{}",
+            result.plan.display_tree()
+        );
+    };
+    assert!(default_groups.is_empty(), "grand-total default must prune");
+    assert_eq!(
+        grouping_sets.len(),
+        2,
+        "empty grouping set must prune (3 -> 2)"
+    );
+    assert!(
+        input.any_expr(
+            &mut |e| e == &col_with_id(ColumnId(1), None, "a", DataType::Int64).eq(lit(5_i64))
+        ),
+        "invariant key predicate `a = 5` must push down to scan:\n{}",
+        result.plan.display_tree()
+    );
+    insta::assert_snapshot!(
+        "positive_grouping_sets_pruning_and_invariant_key_pushdown",
+        result.render_trace(&options)
+    );
+}
+
+#[test]
+fn negative_guard_grouping_sets_blocks_non_invariant_null_pushdown() {
+    let scan = bound_scan(
+        "t",
+        &[
+            (1, "a", DataType::Int64, true),
+            (2, "b", DataType::Int64, true),
+        ],
+    );
+    let agg_schema = Schema::new(vec![
+        Field::new("a", DataType::Int64, true).with_id(ColumnId(1)),
+        Field::new("b", DataType::Int64, true).with_id(ColumnId(2)),
+        Field::new("gid", DataType::Int64, false).with_id(ColumnId(3)),
+        Field::new("cnt", DataType::Int64, false).with_id(ColumnId(4)),
+    ]);
+    let rollup = LogicalPlan::Aggregate {
+        input: Box::new(scan),
+        group_exprs: vec![
+            col_with_id(ColumnId(1), None, "a", DataType::Int64),
+            col_with_id(ColumnId(2), None, "b", DataType::Int64),
+        ],
+        grouping_sets: vec![
+            goose_ir::GroupingSet {
+                id: 0,
+                keys: vec![0, 1],
+            },
+            goose_ir::GroupingSet {
+                id: 1,
+                keys: vec![0],
+            },
+            goose_ir::GroupingSet {
+                id: 2,
+                keys: vec![],
+            },
+        ],
+        aggr_exprs: vec![goose_ir::count_star().alias("cnt")],
+        default_groups: vec![vec![
+            ScalarValue::Null(DataType::Int64),
+            ScalarValue::Null(DataType::Int64),
+            ScalarValue::Int64(2),
+        ]],
+        schema: agg_schema,
+    };
+    let plan = LogicalPlan::Filter {
+        input: Box::new(rollup),
+        predicate: goose_ir::is_null(col_with_id(ColumnId(2), None, "b", DataType::Int64)),
+    };
+
+    let options = TraceOptions::default()
+        .with_facts(true)
+        .with_verify(true)
+        .with_why_not("PredicatePushdown");
+    let result = Optimizer::new()
+        .optimize_with_trace_options(plan, None, &options)
+        .unwrap();
+    assert!(!result.has_verify_errors(), "unexpected verify failure");
+    let LogicalPlan::Filter { input, .. } = &result.plan else {
+        panic!(
+            "b IS NULL must remain above ROLLUP aggregate:\n{}",
+            result.plan.display_tree()
+        );
+    };
+    let LogicalPlan::Aggregate {
+        grouping_sets,
+        default_groups,
+        ..
+    } = input.as_ref()
+    else {
+        panic!("expected aggregate under filter");
+    };
+    assert_eq!(grouping_sets.len(), 3, "no grouping set may be pruned");
+    assert_eq!(default_groups.len(), 1, "default group must remain");
+    let rendered = result.render_trace(&options);
+    assert!(rendered.contains("PredicatePushdown (unchanged) -- why-not:"));
+    insta::assert_snapshot!(
+        "negative_guard_grouping_sets_blocks_non_invariant_null_pushdown",
         rendered
     );
 }

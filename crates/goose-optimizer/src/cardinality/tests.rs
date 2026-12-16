@@ -85,6 +85,7 @@ fn groups_from_a_join_are_bounded_by_the_source_domain_and_padding() {
             schema: Schema::new(vec![key.to_field(&input.schema()).unwrap()]),
             input: Box::new(input),
             group_exprs: vec![key],
+            grouping_sets: vec![],
             aggr_exprs: vec![],
             default_groups: vec![],
         };
@@ -133,6 +134,7 @@ fn group_certificates_follow_scan_occurrences_and_exclude_unnest_elements() {
         let plan = LogicalPlan::Aggregate {
             input: Box::new(input),
             group_exprs: keys,
+            grouping_sets: vec![],
             aggr_exprs: vec![],
             default_groups: vec![],
             schema,
@@ -410,6 +412,7 @@ fn distinct_aggregate_and_join_resolve_cte_key_domains() {
         estimate(LogicalPlan::Aggregate {
             input: left(),
             group_exprs: vec![col_ref(&left_key)],
+            grouping_sets: Vec::new(),
             aggr_exprs: Vec::new(),
             default_groups: Vec::new(),
             schema: left_schema.clone(),

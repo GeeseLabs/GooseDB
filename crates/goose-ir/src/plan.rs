@@ -936,6 +936,17 @@ pub struct CteDef {
     pub plan: LogicalPlan,
 }
 
+/// One grouping set inside [`LogicalPlan::Aggregate::grouping_sets`].
+///
+/// `keys` selects the active (non-nulled) 0-based indices into `group_exprs`
+/// and `id` is the stable `Int64` value emitted in the trailing synthetic
+/// grouping-set-id column at output index `group_exprs.len()`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct GroupingSet {
+    pub id: i64,
+    pub keys: Vec<usize>,
+}
+
 #[derive(Debug, Eq)]
 pub enum LogicalPlan {
     Unnest {
@@ -945,11 +956,6 @@ pub enum LogicalPlan {
         exprs: Vec<Expr>,
         /// Array element fields, optionally followed by an Int64 ordinality.
         fields: Vec<Field>,
-    },
-    Expand {
-        input: Box<Self>,
-        projections: Vec<Vec<Expr>>,
-        schema: Schema,
     },
     Window {
         input: Box<Self>,
@@ -981,6 +987,10 @@ pub enum LogicalPlan {
         default_groups: Vec<Vec<ScalarValue>>,
         input: Box<LogicalPlan>,
         group_exprs: Vec<Expr>,
+        /// Empty for ordinary `GROUP BY`. When non-empty, each grouping set picks a
+        /// subset of `group_exprs` (nulling the rest) and appends a non-null `Int64`
+        /// grouping-set-id column at schema index `group_exprs.len()`.
+        grouping_sets: Vec<GroupingSet>,
         aggr_exprs: Vec<Expr>,
         schema: Schema,
     },
@@ -1047,13 +1057,12 @@ macro_rules! impl_plan_traits {
 
 impl_plan_traits! {
     Unnest { outer_on, input, exprs, fields },
-    Expand { input, projections, schema },
     Window { input, window_exprs, partition_limit, schema },
     WithCtes { ctes, body },
     CteRef { id, schema },
     Filter { input, predicate },
     Project { input, exprs, schema },
-    Aggregate { default_groups, input, group_exprs, aggr_exprs, schema },
+    Aggregate { default_groups, input, group_exprs, grouping_sets, aggr_exprs, schema },
     Join { left, right, kind, on, filter, schema },
     Sort { input, exprs },
     Limit { input, skip, fetch },
@@ -1120,6 +1129,7 @@ impl LogicalPlan {
         Self::Aggregate {
             input: Box::new(input),
             group_exprs,
+            grouping_sets: Vec::new(),
             aggr_exprs: Vec::new(),
             default_groups: Vec::new(),
             schema,
@@ -1127,11 +1137,13 @@ impl LogicalPlan {
     }
 
     /// Returns `input` when this node is a pure identity-grouping `Aggregate` (`DISTINCT` over
-    /// every input column in order with no aggregate expressions or default groups).
+    /// every input column in order with no aggregate expressions, grouping sets, or default
+    /// groups).
     pub fn as_distinct_input(&self) -> Option<&Self> {
         let Self::Aggregate {
             input,
             group_exprs,
+            grouping_sets,
             aggr_exprs,
             default_groups,
             schema,
@@ -1139,7 +1151,11 @@ impl LogicalPlan {
         else {
             return None;
         };
-        if !aggr_exprs.is_empty() || !default_groups.is_empty() || group_exprs.is_empty() {
+        if !aggr_exprs.is_empty()
+            || !grouping_sets.is_empty()
+            || !default_groups.is_empty()
+            || group_exprs.is_empty()
+        {
             return None;
         }
         let input_schema = input.schema_ref();
@@ -1195,7 +1211,7 @@ macro_rules! logical_inputs {
                     visit(right)
                 }
                 Self::Union { inputs, .. } => inputs.$iter().try_for_each(visit),
-                Self::Filter { input, .. } | Self::Expand { input, .. }
+                Self::Filter { input, .. }
                 | Self::Unnest { input, .. } | Self::Window { input, .. }
                 | Self::Project { input, .. } | Self::Aggregate { input, .. }
                 | Self::Sort { input, .. } | Self::Limit { input, .. } => visit(input),
@@ -1209,7 +1225,6 @@ macro_rules! logical_inputs {
         ) -> Result<(), E> {
             match self {
                 Self::Unnest { exprs, outer_on, .. } => exprs.$iter().chain(outer_on).try_for_each(visit),
-                Self::Expand { projections, .. } => projections.$iter().flatten().try_for_each(visit),
                 Self::Window { window_exprs, .. } => window_exprs.$iter().flat_map(|w| w.$window()).try_for_each(visit),
                 Self::TableScan(spec) => spec.filters.$iter().try_for_each(visit),
                 Self::Filter { predicate, .. } => visit(predicate),
@@ -1261,6 +1276,117 @@ impl Drop for LogicalPlan {
         push_plan_drop_children(self, &mut stack);
         stack.drain();
     }
+}
+
+/// Number of key output columns emitted by a [`LogicalPlan::Aggregate`]
+/// (`group_exprs.len()` for ordinary `GROUP BY`, or `group_exprs.len() + 1`
+/// including the trailing `Int64` grouping-set-id column when `grouping_sets` is non-empty).
+pub fn agg_key_count(group_exprs_len: usize, grouping_sets: &[GroupingSet]) -> usize {
+    group_exprs_len + usize::from(!grouping_sets.is_empty())
+}
+
+/// Validate [`LogicalPlan::Aggregate::grouping_sets`] against `group_exprs` and output `schema`.
+pub fn validate_grouping_sets(
+    grouping_sets: &[GroupingSet],
+    group_exprs: &[Expr],
+    output: &Schema,
+) -> Result<(), IrError> {
+    if grouping_sets.is_empty() {
+        return Ok(());
+    }
+    if output.len() < group_exprs.len() + 1 {
+        return Err(IrError::invalid_plan(
+            "Aggregate with grouping sets is missing the grouping-set-id output field",
+        ));
+    }
+    let id_field = output.field(group_exprs.len());
+    if id_field.data_type != DataType::Int64 || id_field.nullable {
+        return Err(IrError::invalid_plan(
+            "Aggregate grouping-set-id field must be non-null Int64",
+        ));
+    }
+    let mut seen_ids = std::collections::HashSet::with_capacity(grouping_sets.len());
+    for set in grouping_sets {
+        if !seen_ids.insert(set.id) {
+            return Err(IrError::invalid_plan("Duplicate grouping set id"));
+        }
+        let mut seen_keys = std::collections::HashSet::with_capacity(set.keys.len());
+        for &key in &set.keys {
+            if key >= group_exprs.len() || !seen_keys.insert(key) {
+                return Err(IrError::invalid_plan(
+                    "Invalid or duplicate key index in grouping set",
+                ));
+            }
+        }
+    }
+    for (idx, field) in output.fields.iter().take(group_exprs.len()).enumerate() {
+        if grouping_sets.iter().any(|s| !s.keys.contains(&idx)) && !field.nullable {
+            return Err(IrError::invalid_plan(
+                "Rolled-up grouping key output field must be nullable",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Check typed keys before synthesizing empty grouping-set results on a logical aggregate
+/// (supporting both ordinary `GROUP BY` and extended `grouping_sets`).
+pub fn validate_default_groups_with_sets(
+    defaults: &[Vec<ScalarValue>],
+    keys: &[Expr],
+    grouping_sets: &[GroupingSet],
+    input: &Schema,
+    output: &Schema,
+) -> Result<(), IrError> {
+    validate_grouping_sets(grouping_sets, keys, output)?;
+    if grouping_sets.is_empty() {
+        return validate_default_groups(defaults, keys, input, output);
+    }
+    let types = keys
+        .iter()
+        .map(|k| k.data_type(input))
+        .collect::<Result<Vec<_>, _>>()?;
+    let key_count = keys.len() + 1;
+    if output.len() < key_count
+        || !output
+            .fields
+            .iter()
+            .zip(&types)
+            .all(|(field, dt)| field.data_type == *dt)
+    {
+        return Err(IrError::invalid_plan(
+            "Grouping set key type differs from aggregate output schema",
+        ));
+    }
+    if defaults.is_empty() {
+        return Ok(());
+    }
+    if !output
+        .fields
+        .iter()
+        .zip(keys)
+        .all(|(field, key)| field.name == key.output_name())
+    {
+        return Err(IrError::invalid_plan(
+            "Default grouping key differs from aggregate output schema",
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for row in defaults {
+        if row.len() != key_count
+            || !row.iter().zip(&output.fields).all(|(value, field)| {
+                value.data_type() == field.data_type && (!value.is_null() || field.nullable)
+            })
+        {
+            return Err(IrError::invalid_plan(
+                "Invalid default grouping key width or type",
+            ));
+        }
+        if !seen.insert(row) {
+            return Err(IrError::invalid_plan("Duplicate default grouping key"));
+        }
+    }
+    Ok(())
 }
 
 /// Check typed keys before synthesizing empty grouping-set results.
@@ -1562,8 +1688,7 @@ impl LogicalPlan {
                 schema.fields.extend(fields.iter().cloned());
                 Cow::Owned(schema)
             }
-            LogicalPlan::Expand { schema, .. }
-            | LogicalPlan::Window { schema, .. }
+            LogicalPlan::Window { schema, .. }
             | LogicalPlan::Project { schema, .. }
             | LogicalPlan::Aggregate { schema, .. }
             | LogicalPlan::Join { schema, .. }
@@ -1640,6 +1765,7 @@ impl LogicalPlan {
             }
             Self::Aggregate {
                 group_exprs,
+                grouping_sets,
                 aggr_exprs,
                 default_groups,
                 schema,
@@ -1648,6 +1774,7 @@ impl LogicalPlan {
                 Aggregate,
                 "Aggregate takes 1 child",
                 group_exprs,
+                grouping_sets,
                 aggr_exprs,
                 default_groups,
                 schema
@@ -1692,11 +1819,6 @@ impl LogicalPlan {
                     outer_on: outer_on.clone(),
                 }
             }
-            Self::Expand {
-                projections,
-                schema,
-                ..
-            } => unary!(Expand, "Expand requires one input", projections, schema),
             Self::WithCtes { ctes, .. } => {
                 if children.len() != ctes.len() + 1 {
                     return Err(IrError::invalid_plan(

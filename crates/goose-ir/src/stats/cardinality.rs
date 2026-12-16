@@ -205,35 +205,18 @@ fn resolve_column_origin<'a>(
         LogicalPlan::Aggregate {
             input,
             group_exprs,
+            grouping_sets,
             schema,
             default_groups,
             ..
         } if default_groups.is_empty() => {
             let i = schema.resolve_column(id, qualifier, name)?;
             let mut origin = expression_origin(input, group_exprs.get(i)?, ctes)?;
-            origin.null_padded = true; // Grouping changes the column's frequency distribution.
-            Some(origin)
-        }
-        LogicalPlan::Expand {
-            input,
-            projections,
-            schema,
-        } => {
-            let i = schema.resolve_column(id, qualifier, name)?;
-            let mut source = None;
-            for row in projections {
-                match row.get(i)? {
-                    Expr::Literal(v) if v.is_null() => {}
-                    key @ Expr::Column { .. } if source.is_none_or(|other| other == key) => {
-                        source = Some(key)
-                    }
-                    _ => return None,
-                }
+            if !grouping_sets.is_empty() {
+                // Grouping sets can independently null individual keys of the same tuple.
+                origin.tuple_scan = None;
             }
-            let mut origin = expression_origin(input, source?, ctes)?;
-            // Expansion can independently null individual keys of the same tuple.
-            origin.tuple_scan = None;
-            origin.null_padded = true;
+            origin.null_padded = true; // Grouping changes the column's frequency distribution.
             Some(origin)
         }
         LogicalPlan::Unnest { input, .. } => {
@@ -530,12 +513,30 @@ pub fn limited_rows(rows: f64, skip: usize, fetch: Option<usize>) -> f64 {
 pub fn unary_rows(
     plan: &LogicalPlan,
     input_rows: f64,
-    ndv: impl FnMut(&Expr) -> Option<u64>,
+    mut ndv: impl FnMut(&Expr) -> Option<u64>,
 ) -> f64 {
     match plan {
-        LogicalPlan::Aggregate { group_exprs, .. } => grouped_rows(group_exprs, input_rows, ndv),
+        LogicalPlan::Aggregate {
+            group_exprs,
+            grouping_sets,
+            ..
+        } => {
+            if grouping_sets.is_empty() {
+                grouped_rows(group_exprs, input_rows, ndv)
+            } else {
+                let mut total = 0.0_f64;
+                for set in grouping_sets {
+                    let set_exprs: Vec<_> = set
+                        .keys
+                        .iter()
+                        .filter_map(|&idx| group_exprs.get(idx).cloned())
+                        .collect();
+                    total += grouped_rows(&set_exprs, input_rows, &mut ndv);
+                }
+                total
+            }
+        }
         LogicalPlan::Unnest { .. } => input_rows * crate::plan::DEFAULT_UNNEST_FANOUT,
-        LogicalPlan::Expand { projections, .. } => input_rows * projections.len() as f64,
         LogicalPlan::Limit { skip, fetch, .. } => limited_rows(input_rows, *skip, *fetch),
         LogicalPlan::Project { .. } | LogicalPlan::Window { .. } | LogicalPlan::Sort { .. } => {
             input_rows
@@ -787,7 +788,6 @@ fn estimate_node<'a>(
         | LogicalPlan::Window { input, .. }
         | LogicalPlan::Sort { input, .. } => return assess(input, ctes),
         LogicalPlan::Unnest { input, .. }
-        | LogicalPlan::Expand { input, .. }
         | LogicalPlan::Aggregate { input, .. }
         | LogicalPlan::Limit { input, .. } => {
             let input_estimate = assess(input, ctes);
@@ -826,9 +826,13 @@ fn estimate_node<'a>(
             let bound = match plan {
                 LogicalPlan::Aggregate {
                     group_exprs,
+                    grouping_sets,
                     default_groups,
                     ..
-                } if !group_exprs.is_empty() && default_groups.is_empty() => {
+                } if !group_exprs.is_empty()
+                    && grouping_sets.is_empty()
+                    && default_groups.is_empty() =>
+                {
                     stats.and_then(|stats| {
                         group_bound(
                             input,

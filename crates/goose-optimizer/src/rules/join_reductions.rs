@@ -106,13 +106,14 @@ fn pull_scalar_cross_above_aggregate(
         default_groups,
         input,
         group_exprs,
+        grouping_sets,
         aggr_exprs,
         schema,
     } = plan
     else {
         return None;
     };
-    if group_exprs.is_empty() || !default_groups.is_empty() {
+    if group_exprs.is_empty() || !grouping_sets.is_empty() || !default_groups.is_empty() {
         return None;
     }
     let LogicalPlan::Join {
@@ -233,6 +234,7 @@ fn pull_scalar_cross_above_aggregate(
         default_groups: vec![],
         input: main.clone(),
         group_exprs: group_exprs.clone(),
+        grouping_sets: vec![],
         aggr_exprs: main_aggrs,
         schema: inner_schema.clone(),
     };
@@ -468,6 +470,7 @@ mod tests {
                 Schema::new(vec![Field::new("v", DataType::Int64, true)]),
             ))),
             group_exprs: vec![],
+            grouping_sets: vec![],
             aggr_exprs: vec![goose_ir::max(col("v"))],
             default_groups: vec![],
             schema: Schema::new(vec![Field::new("cmax", DataType::Int64, true)]),
@@ -483,6 +486,7 @@ mod tests {
         let agg = goose_ir::test_support::bind_test_plan(LogicalPlan::Aggregate {
             input: Box::new(cross),
             group_exprs: vec![col("cust_sk")],
+            grouping_sets: vec![],
             aggr_exprs: vec![goose_ir::sum(col("amt")), goose_ir::max(col("cmax"))],
             default_groups: vec![],
             schema: Schema::new(vec![

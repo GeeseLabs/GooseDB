@@ -344,10 +344,11 @@ fn exact_column_bound(
         Aggregate {
             input,
             group_exprs,
+            grouping_sets,
             aggr_exprs,
             default_groups,
             ..
-        } if default_groups.is_empty() => {
+        } if default_groups.is_empty() && grouping_sets.is_empty() => {
             if let Some(expr) = group_exprs.get(index) {
                 return bounds(expr, input, definitions, stats, cache);
             }

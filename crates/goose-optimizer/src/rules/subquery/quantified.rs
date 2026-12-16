@@ -88,6 +88,7 @@ impl Rewrite {
         let summary = LogicalPlan::Aggregate {
             input: Box::new(right),
             group_exprs: vec![],
+            grouping_sets: vec![],
             aggr_exprs: aggregates,
             default_groups: vec![],
             schema,

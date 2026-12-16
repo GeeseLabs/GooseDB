@@ -159,6 +159,7 @@ fn test_exact_rf_semi_join_elision_and_edge_cases() {
         let plan = LogicalPlan::Aggregate {
             input: Box::new(join),
             group_exprs: vec![],
+            grouping_sets: vec![],
             default_groups: vec![],
             aggr_exprs: vec![sum(col("val"))],
             schema: Schema::new(vec![Field::new("SUM(val)", DataType::Int64, true)]),
@@ -190,6 +191,7 @@ fn test_exact_rf_semi_join_elision_and_edge_cases() {
         Field::new("SUM(val)", DataType::Int64, true),
     ]);
     let plan_d = LogicalPlan::Aggregate {
+        grouping_sets: vec![],
         default_groups: vec![],
         input: Box::new(LogicalPlan::Join {
             left: Box::new(LogicalPlan::Join {
@@ -372,6 +374,7 @@ fn test_exact_filter_stripping_and_filter_only_column_pruning() {
     // 3. Zero-column projection with exact filter: SELECT COUNT(*) FROM items_pq WHERE cat = 'A'
     let cnt_schema = Schema::new(vec![Field::new("COUNT(*)", DataType::Int64, false)]);
     let plan_cnt = LogicalPlan::Aggregate {
+        grouping_sets: vec![],
         default_groups: vec![],
         input: Box::new(LogicalPlan::Filter {
             input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
@@ -752,6 +755,7 @@ fn custom_morsel_table_source_executes_without_goose_io() {
             predicate: col("v").gte(lit(100_i64)),
         }),
         group_exprs: vec![col("grp")],
+        grouping_sets: vec![],
         default_groups: vec![],
         aggr_exprs: vec![count(col("v")), sum(col("v"))],
         schema: Schema::new(vec![

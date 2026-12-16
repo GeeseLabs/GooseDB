@@ -1452,6 +1452,7 @@ impl ArgQuery {
             Field::new("cents", DataType::Int64, true),
         ]);
         let inner = LogicalPlan::Aggregate {
+            grouping_sets: vec![],
             default_groups: vec![],
             input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
                 "events",
@@ -1465,6 +1466,7 @@ impl ArgQuery {
             schema: inner_schema,
         };
         let outer = LogicalPlan::Aggregate {
+            grouping_sets: vec![],
             default_groups: vec![],
             input: Box::new(inner.clone()),
             group_exprs: vec![col("region")],

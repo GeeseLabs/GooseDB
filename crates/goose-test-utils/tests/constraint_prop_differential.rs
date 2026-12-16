@@ -500,25 +500,42 @@ fn advisory_filters_and_malformed_expand() {
         filter(LogicalPlan::TableScan(scan), col("k").lt(col("a"))),
         false,
     );
-    let schema = Schema::new(vec![Field::new("k", DataType::Int64, true)]);
+    let schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, true),
+        Field::new("gid", DataType::Int64, false),
+    ]);
     let schema2 = Schema::new(vec![
         Field::new("k", DataType::Int64, true),
         Field::new("a", DataType::Int64, true),
+        Field::new("gid", DataType::Int64, false),
     ]);
     for v in [
         ScalarValue::Float64(f64::NAN),
         ScalarValue::Null(DataType::Null),
     ] {
-        let expand = LogicalPlan::Expand {
+        let expand = LogicalPlan::Aggregate {
             input: Box::new(LogicalPlan::one_row()),
-            projections: vec![vec![lit(v.clone())]],
+            group_exprs: vec![lit(v.clone()).alias("k")],
+            grouping_sets: vec![goose_ir::GroupingSet {
+                id: 0,
+                keys: vec![0],
+            }],
+            aggr_exprs: vec![],
+            default_groups: vec![],
             schema: schema.clone(),
         };
         compare(&ctx, filter(expand, col("k").eq(lit(1i64))), true);
-        // Contradiction detected only by EquivalencePropagation must not collapse malformed Expand.
-        let malformed_cycle = LogicalPlan::Expand {
+        // Contradiction detected only by EquivalencePropagation must not collapse malformed
+        // Aggregate.
+        let malformed_cycle = LogicalPlan::Aggregate {
             input: Box::new(LogicalPlan::one_row()),
-            projections: vec![vec![lit(v), lit(1i64)]],
+            group_exprs: vec![lit(v).alias("k"), lit(1i64).alias("a")],
+            grouping_sets: vec![goose_ir::GroupingSet {
+                id: 0,
+                keys: vec![0, 1],
+            }],
+            aggr_exprs: vec![],
+            default_groups: vec![],
             schema: schema2.clone(),
         };
         compare(
@@ -536,6 +553,11 @@ fn advisory_filters_and_malformed_expand() {
 fn common_expand_preserves_signed_zero_in_values_and_project_literals() {
     let ctx = Catalog::default();
     let schema = Schema::new(vec![Field::new("x", DataType::Float64, false)]);
+    let out_schema = Schema::new(vec![Field::new("x", DataType::Float64, true)]);
+    let agg_schema = Schema::new(vec![
+        Field::new("gid", DataType::Int64, false),
+        Field::new("x", DataType::Float64, true),
+    ]);
     for projected in [false, true] {
         let expand = |v: f64| {
             let input = if projected {
@@ -550,15 +572,35 @@ fn common_expand_preserves_signed_zero_in_values_and_project_literals() {
                     schema: schema.clone(),
                 }
             };
-            LogicalPlan::Expand {
-                input: Box::new(input),
-                projections: vec![vec![col_ref(schema.field(0))]],
-                schema: schema.clone(),
+            LogicalPlan::Project {
+                input: Box::new(LogicalPlan::Aggregate {
+                    input: Box::new(input),
+                    group_exprs: vec![],
+                    grouping_sets: vec![goose_ir::GroupingSet {
+                        id: 0,
+                        keys: vec![],
+                    }],
+                    aggr_exprs: vec![
+                        Expr::Aggregate {
+                            func: goose_ir::AggFunc::AnyValue,
+                            args: vec![col_ref(schema.field(0))],
+                            order_by: vec![],
+                            distinct: false,
+                            filter: None,
+                            data_type: DataType::Float64,
+                        }
+                        .alias("x"),
+                    ],
+                    default_groups: vec![],
+                    schema: agg_schema.clone(),
+                }),
+                exprs: vec![col("x")],
+                schema: out_schema.clone(),
             }
         };
         let plan = goose_ir::test_support::bind_test_plan(LogicalPlan::Union {
             inputs: vec![expand(-0.0), expand(0.0)],
-            schema: schema.clone(),
+            schema: out_schema.clone(),
         });
         let shared = CommonSubplans.optimize(plan.clone()).unwrap().0;
         assert_eq!(
@@ -575,22 +617,27 @@ fn expand_preserves_signed_zero_after_tag_pruning() {
     let scan = TableScanSpec::new("t", ctx.table_schema("t").unwrap());
     let f = col_ref(scan.schema.field(2));
     let fill = |v: f64| scalar_fn(ScalarFunc::Coalesce, vec![f.clone(), lit(v)]);
-    let expand = LogicalPlan::Expand {
-        input: Box::new(LogicalPlan::TableScan(scan)),
-        projections: vec![
-            vec![fill(0.0), lit(0i64)],
-            vec![fill(-0.0), lit(1i64)],
-            vec![lit(ScalarValue::Null(DataType::Float64)), lit(2i64)],
+    let out_schema = Schema::new(vec![
+        Field::new("x", DataType::Float64, true),
+        Field::new("tag", DataType::Int64, false),
+    ]);
+    let branch = |x: Expr, tag: i64| LogicalPlan::Project {
+        input: Box::new(LogicalPlan::TableScan(scan.clone())),
+        exprs: vec![x.alias("x"), lit(tag).alias("tag")],
+        schema: out_schema.clone(),
+    };
+    let expand = LogicalPlan::Union {
+        inputs: vec![
+            branch(fill(0.0), 0),
+            branch(fill(-0.0), 1),
+            branch(lit(ScalarValue::Null(DataType::Float64)), 2),
         ],
-        schema: Schema::new(vec![
-            Field::new("x", DataType::Float64, true),
-            Field::new("tag", DataType::Int64, false),
-        ]),
+        schema: out_schema,
     };
     let predicate = col("tag")
         .lt(lit(2i64))
         .and(try_cast(col("x"), DataType::Utf8).eq(lit("-0")));
-    let plan = filter(expand, predicate);
+    let plan = goose_ir::test_support::bind_test_plan(filter(expand, predicate));
     assert_eq!(execute(&ctx, &plan).unwrap().len(), 3);
     compare(&ctx, plan, false);
 }
@@ -599,15 +646,28 @@ fn expand_preserves_signed_zero_after_tag_pruning() {
 fn expand_preserves_sibling_cast_errors() {
     let ctx = context();
     let scan = TableScanSpec::new("t", ctx.table_schema("t").unwrap());
-    let expand = |input| LogicalPlan::Expand {
+    let expand = |input| LogicalPlan::Aggregate {
         input: Box::new(input),
-        projections: vec![
-            vec![col("a"), goose_ir::cast(col("s"), DataType::Int64)],
-            vec![col("a"), lit(ScalarValue::Null(DataType::Int64))],
+        group_exprs: vec![
+            col("a"),
+            goose_ir::cast(col("s"), DataType::Int64).alias("n"),
         ],
+        grouping_sets: vec![
+            goose_ir::GroupingSet {
+                id: 0,
+                keys: vec![0, 1],
+            },
+            goose_ir::GroupingSet {
+                id: 1,
+                keys: vec![0],
+            },
+        ],
+        aggr_exprs: vec![],
+        default_groups: vec![],
         schema: Schema::new(vec![
             Field::new("a", DataType::Int64, true),
             Field::new("n", DataType::Int64, true),
+            Field::new("gid", DataType::Int64, false),
         ]),
     };
     let source = LogicalPlan::TableScan(scan);
@@ -724,17 +784,26 @@ fn mixed_column_identities() {
     };
     let k = col("k");
     compare(&ctx, filter(project, k.eq(lit(8i64))), false);
-    let expand = LogicalPlan::Expand {
+    let expand = LogicalPlan::Aggregate {
         input: Box::new(values(pair("a", "b"), vec![1, 2])),
-        projections: vec![
-            vec![col("a"), col("b")],
-            vec![lit(ScalarValue::Null(DataType::Int64)); 2],
+        group_exprs: vec![col("a"), col("b")],
+        grouping_sets: vec![
+            goose_ir::GroupingSet {
+                id: 0,
+                keys: vec![0, 1],
+            },
+            goose_ir::GroupingSet {
+                id: 1,
+                keys: vec![],
+            },
         ],
-        schema: Schema::new(
-            ["l", "r"]
-                .map(|q| Field::new("x", DataType::Int64, true).with_qualifier(q))
-                .to_vec(),
-        ),
+        aggr_exprs: vec![],
+        default_groups: vec![],
+        schema: Schema::new(vec![
+            Field::new("x", DataType::Int64, true).with_qualifier("l"),
+            Field::new("x", DataType::Int64, true).with_qualifier("r"),
+            Field::new("gid", DataType::Int64, false),
+        ]),
     };
     compare(
         &ctx,
@@ -853,9 +922,41 @@ fn compare_scalar_expand(exprs: [Expr; 2], data_type: DataType, expected: [&str;
     let control = SubqueryDecorrelation.optimize(control).unwrap().0;
     let rows = execute(&ctx, &control).unwrap();
     assert_eq!(rows, [expected]);
-    let expand = goose_ir::test_support::bind_test_plan(LogicalPlan::Expand {
-        input,
-        projections: vec![exprs.to_vec()],
+    let mut agg_fields = vec![Field::new("gid", DataType::Int64, false)];
+    agg_fields.extend(schema.fields.clone());
+    let aggr_exprs = [
+        Expr::Aggregate {
+            func: goose_ir::AggFunc::AnyValue,
+            args: vec![exprs[0].clone()],
+            order_by: vec![],
+            distinct: false,
+            filter: None,
+            data_type: data_type.clone(),
+        }
+        .alias("a"),
+        Expr::Aggregate {
+            func: goose_ir::AggFunc::AnyValue,
+            args: vec![exprs[1].clone()],
+            order_by: vec![],
+            distinct: false,
+            filter: None,
+            data_type,
+        }
+        .alias("b"),
+    ];
+    let expand = goose_ir::test_support::bind_test_plan(LogicalPlan::Project {
+        input: Box::new(LogicalPlan::Aggregate {
+            input,
+            group_exprs: vec![],
+            grouping_sets: vec![goose_ir::GroupingSet {
+                id: 0,
+                keys: vec![],
+            }],
+            aggr_exprs: aggr_exprs.to_vec(),
+            default_groups: vec![],
+            schema: Schema::new(agg_fields),
+        }),
+        exprs: vec![col("a"), col("b")],
         schema,
     });
     let lifted = SubqueryDecorrelation.optimize(expand.clone()).unwrap().0;
@@ -889,6 +990,7 @@ fn expanded_scalar_default_groups_preserve_signed_zero() {
                 rows: vec![],
             }),
             group_exprs: vec![col_ref(schema.field(0))],
+            grouping_sets: vec![],
             aggr_exprs: vec![],
             default_groups: vec![vec![ScalarValue::Float64(v)]],
             schema,
@@ -1096,6 +1198,7 @@ fn lateral_empty_group_defaults_follow_qualified_output_slots() {
         ],
         input: Box::new(filter(inner, outer_o(ColumnId::UNBOUND, None).eq(col("j")))),
         group_exprs: vec![],
+        grouping_sets: vec![],
         default_groups: vec![],
         schema: schema.clone(),
     };
@@ -1183,6 +1286,7 @@ fn lateral_on_preserves_both_operands_with_and_without_empty_defaults() {
     let aggregate = LogicalPlan::Aggregate {
         input: Box::new(filter(input.clone(), outer.clone().eq(lit(5i64)))),
         group_exprs: vec![],
+        grouping_sets: vec![],
         aggr_exprs: vec![goose_ir::max(col_ref(input.schema().field(0))).alias("j")],
         default_groups: vec![],
         schema: input.schema(),
@@ -1192,6 +1296,7 @@ fn lateral_on_preserves_both_operands_with_and_without_empty_defaults() {
         input: Box::new(LogicalPlan::Aggregate {
             input: Box::new(filter(input.clone(), outer.clone().eq(col("j")))),
             group_exprs: vec![],
+            grouping_sets: vec![],
             aggr_exprs: vec![goose_ir::count_star().alias("n")],
             default_groups: vec![],
             schema: Schema::new(vec![Field::new("n", DataType::Int64, false)]),

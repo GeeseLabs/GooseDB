@@ -117,6 +117,7 @@ fn reuse(p: &LogicalPlan) -> Option<LogicalPlan> {
     let LogicalPlan::Aggregate {
         input,
         group_exprs,
+        grouping_sets,
         aggr_exprs,
         default_groups,
         schema,
@@ -125,6 +126,7 @@ fn reuse(p: &LogicalPlan) -> Option<LogicalPlan> {
         return None;
     };
     if !default_groups.is_empty()
+        || !grouping_sets.is_empty()
         || group_exprs.is_empty()
         || aggr_exprs.is_empty()
         || schema.len() != group_exprs.len() + aggr_exprs.len()
@@ -153,6 +155,7 @@ fn reuse(p: &LogicalPlan) -> Option<LogicalPlan> {
         let LogicalPlan::Aggregate {
             input: source,
             group_exprs: keys,
+            grouping_sets: inner_sets,
             aggr_exprs: states,
             default_groups,
             ..
@@ -161,6 +164,7 @@ fn reuse(p: &LogicalPlan) -> Option<LogicalPlan> {
             continue;
         };
         if !default_groups.is_empty()
+            || !inner_sets.is_empty()
             || keys.is_empty()
             || on.len() != keys.len()
             || semi.len() != keys.len()
@@ -301,6 +305,7 @@ fn reuse(p: &LogicalPlan) -> Option<LogicalPlan> {
                 schema: joined,
             }),
             group_exprs: groups,
+            grouping_sets: vec![],
             aggr_exprs: merges,
             default_groups: vec![],
             schema: schema.clone(),

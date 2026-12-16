@@ -33,6 +33,7 @@ impl PhysicalPlanner<'_> {
         &self,
         input: &LogicalPlan,
         group_exprs: &[Expr],
+        grouping_sets: &[goose_ir::GroupingSet],
         aggr_exprs: &[Expr],
         default_groups: &[Vec<ScalarValue>],
         schema: &Schema,
@@ -43,6 +44,7 @@ impl PhysicalPlanner<'_> {
         self.plan_aggregate_with_window_prune(
             input,
             group_exprs,
+            grouping_sets,
             aggr_exprs,
             default_groups,
             schema,
@@ -61,6 +63,7 @@ impl PhysicalPlanner<'_> {
         &self,
         input: &LogicalPlan,
         group_exprs: &[Expr],
+        grouping_sets: &[goose_ir::GroupingSet],
         aggr_exprs: &[Expr],
         default_groups: &[Vec<ScalarValue>],
         schema: &Schema,
@@ -71,16 +74,19 @@ impl PhysicalPlanner<'_> {
     ) -> exn::Result<PhysicalPlan, ExecError> {
         let mut positions =
             sizes.preferred_positions(preferred, group_exprs, input, schema, num_workers);
-        let child_pref: Vec<Expr> =
-            if num_workers > 1 && default_groups.is_empty() && !group_exprs.is_empty() {
-                if !positions.is_empty() {
-                    positions.iter().map(|&i| group_exprs[i].clone()).collect()
-                } else {
-                    group_exprs.to_vec()
-                }
+        let child_pref: Vec<Expr> = if num_workers > 1
+            && grouping_sets.is_empty()
+            && default_groups.is_empty()
+            && !group_exprs.is_empty()
+        {
+            if !positions.is_empty() {
+                positions.iter().map(|&i| group_exprs[i].clone()).collect()
             } else {
-                Vec::new()
-            };
+                group_exprs.to_vec()
+            }
+        } else {
+            Vec::new()
+        };
         let agg_benefit = if !child_pref.is_empty() {
             Some(sizes.partial_agg_exchange_bytes(input, group_exprs, aggr_exprs, num_workers))
         } else {
@@ -89,12 +95,30 @@ impl PhysicalPlanner<'_> {
         let mut inp = sizes.with_preference_benefit(agg_benefit, |sizes| {
             self.plan_with_preference(input, num_workers, sizes, &child_pref)
         })?;
-        goose_ir::plan::validate_default_groups(default_groups, group_exprs, &inp.schema(), schema)
-            .map_err(ExecError::from)?;
+        goose_ir::plan::validate_default_groups_with_sets(
+            default_groups,
+            group_exprs,
+            grouping_sets,
+            &inp.schema(),
+            schema,
+        )
+        .map_err(ExecError::from)?;
+        let expanded_groups;
+        let logical_group_exprs = group_exprs;
+        let group_exprs: &[Expr] = if !grouping_sets.is_empty() {
+            let (expanded, groups) =
+                lower_grouping_sets_to_expand(inp, group_exprs, grouping_sets, aggr_exprs, schema)?;
+            inp = expanded;
+            expanded_groups = groups;
+            &expanded_groups
+        } else {
+            group_exprs
+        };
         let phases = self.config.plan_overrides.aggregate_phases;
         let multi_phase = phases != AggregatePhases::Single;
         let mut pushed_groups = None;
         if multi_phase
+            && grouping_sets.is_empty()
             && aggr_exprs.is_empty()
             && default_groups.is_empty()
             && !group_exprs.is_empty()
@@ -119,6 +143,7 @@ impl PhysicalPlanner<'_> {
         }
         let group_exprs = pushed_groups.as_deref().unwrap_or(group_exprs);
         if multi_phase
+            && grouping_sets.is_empty()
             && default_groups.is_empty()
             && !group_exprs.is_empty()
             && let Some(key) = distinct_count_key(aggr_exprs)
@@ -164,9 +189,9 @@ impl PhysicalPlanner<'_> {
         }
         if multi_phase
             && num_workers > 1
+            && grouping_sets.is_empty()
             && default_groups.is_empty()
             && !already_partitioned
-            && !matches!(input, LogicalPlan::Expand { .. })
             && let Some(spec) =
                 analyze_distributed_distinct(group_exprs, aggr_exprs, &inp.schema(), schema)?
         {
@@ -213,7 +238,7 @@ impl PhysicalPlanner<'_> {
                     match try_build_pruned_distributed_rollup(
                         stream,
                         input,
-                        group_exprs,
+                        logical_group_exprs,
                         default_groups,
                         schema,
                         num_workers,
@@ -234,7 +259,7 @@ impl PhysicalPlanner<'_> {
                             match try_split_distributed_rollup(
                                 stream,
                                 input,
-                                group_exprs,
+                                logical_group_exprs,
                                 default_groups,
                                 schema,
                                 num_workers,
@@ -249,7 +274,7 @@ impl PhysicalPlanner<'_> {
                     match try_split_distributed_rollup(
                         stream,
                         input,
-                        group_exprs,
+                        logical_group_exprs,
                         default_groups,
                         schema,
                         num_workers,
@@ -292,6 +317,116 @@ impl PhysicalPlanner<'_> {
             schema: schema.clone(),
         })
     }
+}
+
+/// Lower a logical aggregate's `grouping_sets` into a physical [`PhysicalPlan::Expand`]
+/// stage plus the `K + 1` expanded key expressions (original key aliases followed by the
+/// grouping-set-id column).
+fn lower_grouping_sets_to_expand(
+    child: PhysicalPlan,
+    group_exprs: &[Expr],
+    grouping_sets: &[goose_ir::GroupingSet],
+    aggr_exprs: &[Expr],
+    agg_schema: &Schema,
+) -> exn::Result<(PhysicalPlan, Vec<Expr>), ExecError> {
+    let child_schema = child.schema();
+    let mut agg_refs = std::collections::HashSet::new();
+    let mut has_unbound = false;
+    for agg in aggr_exprs {
+        agg.any_expr(&mut |e| {
+            if let Expr::Column { id, .. } = e {
+                if id.is_bound() {
+                    agg_refs.insert(*id);
+                } else {
+                    has_unbound = true;
+                }
+            }
+            false
+        });
+    }
+    let passthrough_fields: Vec<&Field> = if has_unbound {
+        child_schema.fields.iter().collect()
+    } else {
+        child_schema
+            .fields
+            .iter()
+            .filter(|f| agg_refs.contains(&f.column_id()))
+            .collect()
+    };
+    let passthrough: Vec<Expr> = passthrough_fields.iter().map(|f| col_ref(f)).collect();
+    let nulls: Vec<ScalarValue> = group_exprs
+        .iter()
+        .map(|e| {
+            Ok(ScalarValue::Null(
+                e.data_type(&child_schema).map_err(ExecError::from)?,
+            ))
+        })
+        .collect::<exn::Result<Vec<_>, ExecError>>()?;
+    let mut projections = Vec::with_capacity(grouping_sets.len());
+    for set in grouping_sets {
+        let mut projection = Vec::with_capacity(group_exprs.len() + 1 + passthrough.len());
+        for (i, expr) in group_exprs.iter().enumerate() {
+            if set.keys.contains(&i) {
+                projection.push(expr.clone());
+            } else {
+                projection.push(Expr::Literal(nulls[i].clone()));
+            }
+        }
+        projection.push(Expr::Literal(ScalarValue::Int64(set.id)));
+        projection.extend(passthrough.iter().cloned());
+        projections.push(projection);
+    }
+    let used_names: std::collections::HashSet<&str> =
+        passthrough_fields.iter().map(|f| f.name.as_str()).collect();
+    let mut key_names = Vec::with_capacity(group_exprs.len() + 1);
+    let mut key_ids = Vec::with_capacity(group_exprs.len() + 1);
+    for i in 0..group_exprs.len() {
+        let mut name = format!("__expand_key_{i}");
+        while used_names.contains(name.as_str()) {
+            name.push('_');
+        }
+        key_names.push(name);
+        key_ids.push(goose_ir::next_column_id());
+    }
+    let mut set_id_name = agg_schema.field(group_exprs.len()).name.clone();
+    while used_names.contains(set_id_name.as_str()) || key_names.contains(&set_id_name) {
+        set_id_name.push('_');
+    }
+    key_names.push(set_id_name);
+    key_ids.push(goose_ir::next_column_id());
+
+    let names: Vec<String> = key_names
+        .iter()
+        .cloned()
+        .chain(passthrough_fields.iter().map(|f| f.name.clone()))
+        .collect();
+    let mut expand_schema = goose_ir::plan::expand_schema(&child_schema, &projections, &names)
+        .map_err(ExecError::from)?;
+    for (idx, field) in expand_schema.fields.iter_mut().enumerate() {
+        if let Some(&cid) = key_ids.get(idx) {
+            field.id = Some(cid);
+        } else if let Some(pf) = passthrough_fields.get(idx - key_ids.len()) {
+            field.id = pf.id;
+            field.qualifier = pf.qualifier.clone();
+        }
+    }
+    let expanded_group_exprs: Vec<Expr> = (0..=group_exprs.len())
+        .map(|i| {
+            let c = col_ref(expand_schema.field(i));
+            let target_name = &agg_schema.field(i).name;
+            if &expand_schema.field(i).name == target_name {
+                c
+            } else {
+                c.alias(target_name)
+            }
+        })
+        .collect();
+    let expanded = PhysicalPlan::Expand {
+        input: Box::new(child),
+        projections,
+        schema: expand_schema,
+    };
+    Ok((expanded, expanded_group_exprs))
 }
 
 // The inner grouping retains the NULL pair, so a group containing only NULL
@@ -1045,10 +1180,12 @@ fn choose_rollup_split_prefix(
         return None;
     };
     let key_len = rollup_keys.len();
-    if projections.len() < 4 || logical_groups.len() != key_len {
+    if projections.len() < 4
+        || (logical_groups.len() != key_len && logical_groups.len() + 1 != key_len)
+    {
         return None;
     }
-    let positions: Vec<usize> = (0..key_len)
+    let positions: Vec<usize> = (0..key_len.min(logical_groups.len()))
         .filter(|&i| matches!(projections[0].get(i), Some(Expr::Column { .. })))
         .collect();
     if positions.len() < 3 {
@@ -1218,7 +1355,8 @@ fn try_build_pruned_distributed_rollup(
         .iter()
         .map(|&pos| projections[0][pos].clone())
         .collect();
-    if schema.len() != rollup_keys.len() + rollup_aggs.len() {
+    let key_len = rollup_keys.len();
+    if schema.len() != key_len + rollup_aggs.len() {
         return PrunedRollup::Unchanged(PhysicalPlan::HashAgg {
             input: Box::new(PhysicalPlan::Expand {
                 input: partial_level0,
@@ -1228,7 +1366,7 @@ fn try_build_pruned_distributed_rollup(
             group_exprs: rollup_keys,
             aggr_exprs: rollup_aggs,
             mode: HashAggMode::RollupPartial(
-                schema.fields[logical_groups.len()..]
+                schema.fields[key_len..]
                     .iter()
                     .map(|f| f.data_type.clone())
                     .collect(),

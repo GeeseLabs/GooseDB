@@ -29,6 +29,7 @@ fn scalar(p: LogicalPlan, name: &str) -> LogicalPlan {
         LogicalPlan::Aggregate {
             input: Box::new(p),
             group_exprs: vec![],
+            grouping_sets: vec![],
             aggr_exprs: vec![agg.clone()],
             default_groups: vec![],
             schema,
@@ -295,10 +296,26 @@ fn shared_windows_and_sets_bind_self_join_columns_by_position() {
             schema,
             partition_limit: None,
         };
-        let schema = Schema::new(vec![Field::new("v", DataType::Int64, true)]);
-        let expanded = LogicalPlan::Expand {
+        let schema = Schema::new(vec![
+            Field::new("k", DataType::Int64, true),
+            Field::new("rank", DataType::Int64, true),
+            Field::new("gid", DataType::Int64, false),
+        ]);
+        let expanded = LogicalPlan::Aggregate {
             input: Box::new(w),
-            projections: vec![vec![col("k")], vec![col("rank")]],
+            group_exprs: vec![col("k"), col("rank")],
+            grouping_sets: vec![
+                goose_ir::GroupingSet {
+                    id: 0,
+                    keys: vec![0],
+                },
+                goose_ir::GroupingSet {
+                    id: 1,
+                    keys: vec![1],
+                },
+            ],
+            aggr_exprs: vec![],
+            default_groups: vec![],
             schema: schema.clone(),
         };
         LogicalPlan::distinct(LogicalPlan::Union {

@@ -1288,11 +1288,12 @@ impl LogicalProperties {
             }
             Aggregate {
                 group_exprs,
+                grouping_sets,
                 aggr_exprs,
                 default_groups,
                 input,
                 schema,
-            } if default_groups.is_empty() => {
+            } if default_groups.is_empty() && grouping_sets.is_empty() => {
                 let child = next();
                 let input = child_schema(0, input);
                 let mut p = if group_exprs.is_empty() {
@@ -1568,12 +1569,22 @@ fn node_is_infallible(plan: &LogicalPlan, input_schemas: &[&Schema]) -> bool {
             }) && filter.as_ref().is_none_or(Expr::is_infallible)
         }
         LogicalPlan::Aggregate {
+            input,
             group_exprs,
+            grouping_sets,
             aggr_exprs,
             default_groups,
-            ..
+            schema,
         } => {
             default_groups.is_empty()
+                && crate::plan::validate_default_groups_with_sets(
+                    default_groups,
+                    group_exprs,
+                    grouping_sets,
+                    &input.schema_ref(),
+                    schema,
+                )
+                .is_ok()
                 && group_exprs.iter().all(Expr::is_infallible)
                 && aggr_exprs.iter().all(|e| e == &crate::count_star())
         }
@@ -2091,6 +2102,7 @@ mod tests {
         let grouped = LogicalProperties::derive(&LogicalPlan::Aggregate {
             input: Box::new(enforced.clone()),
             group_exprs: vec![col("b"), col("c"), col("a")],
+            grouping_sets: vec![],
             aggr_exprs: vec![crate::count_star()],
             default_groups: vec![],
             schema: integers(&["b", "c", "a", "n"]),
@@ -2293,6 +2305,7 @@ mod tests {
             LogicalProperties::derive(&LogicalPlan::Aggregate {
                 input: Box::new(input),
                 group_exprs: vec![],
+                grouping_sets: vec![],
                 default_groups: vec![],
                 aggr_exprs: vec![
                     crate::count_star().alias("n"),

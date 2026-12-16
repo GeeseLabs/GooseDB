@@ -125,6 +125,7 @@ fn scalar_subquery_preserves_direct_aggregate_output_after_adding_correlation_ke
             }),
         }),
         group_exprs: vec![],
+        grouping_sets: vec![],
         schema: Schema::new(vec![
             Field::new(count.output_name(), DataType::Int64, false).with_id(next_column_id()),
         ]),

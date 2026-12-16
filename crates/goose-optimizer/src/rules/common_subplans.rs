@@ -49,10 +49,9 @@ fn shareable(p: &LogicalPlan, allow_reorderable_joins: bool) -> bool {
             kind: goose_ir::JoinKind::Regular(JoinType::Inner | JoinType::Cross),
             ..
         } => allow_reorderable_joins,
-        LogicalPlan::Join { .. }
-        | LogicalPlan::Aggregate { .. }
-        | LogicalPlan::Expand { .. }
-        | LogicalPlan::Union { .. } => true,
+        LogicalPlan::Join { .. } | LogicalPlan::Aggregate { .. } | LogicalPlan::Union { .. } => {
+            true
+        }
         _ => false,
     }
 }
@@ -353,10 +352,12 @@ impl<'a> Candidates<'a> {
                 LogicalPlan::Aggregate {
                     input,
                     group_exprs,
+                    grouping_sets,
                     aggr_exprs,
                     default_groups,
                     ..
                 } if !group_exprs.is_empty()
+                    && grouping_sets.is_empty()
                     && aggr_exprs.is_empty()
                     && default_groups.is_empty() =>
                 {

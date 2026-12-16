@@ -288,17 +288,6 @@ impl DependentJoin {
                     *fetch,
                 );
             }
-            LogicalPlan::Expand {
-                input,
-                projections,
-                schema,
-            } => {
-                **input = self.push(input.take(), rewrite)?;
-                for set in projections {
-                    set.extend(self.fields().map(|f| col_ref(&f)));
-                }
-                *schema = self.extended(original);
-            }
             LogicalPlan::Project {
                 input,
                 exprs,
@@ -405,6 +394,7 @@ impl DependentJoin {
             LogicalPlan::Aggregate {
                 input,
                 group_exprs,
+                grouping_sets,
                 aggr_exprs,
                 schema,
                 default_groups,
@@ -415,13 +405,18 @@ impl DependentJoin {
                     default_groups: std::mem::take(default_groups),
                     input: Box::new(LogicalPlan::empty(input.schema())),
                     group_exprs: group_exprs.clone(),
+                    grouping_sets: grouping_sets.clone(),
                     aggr_exprs: aggr_exprs.clone(),
                     schema: original.clone(),
                 });
                 **input = self.push(input.take(), rewrite)?;
-                let global = group_exprs.is_empty();
+                let global = group_exprs.is_empty() && grouping_sets.is_empty();
                 let group_count = group_exprs.len();
+                let added_len = self.fields().count();
                 group_exprs.extend(self.fields().map(|f| col_ref(&f)));
+                for set in grouping_sets.iter_mut() {
+                    set.keys.extend(group_count..group_count + added_len);
+                }
                 schema
                     .fields
                     .splice(group_count..group_count, self.fields());
