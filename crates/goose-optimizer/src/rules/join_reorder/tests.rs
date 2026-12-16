@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::cell::RefCell;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
@@ -1034,7 +1035,7 @@ fn repeated_projected_operands_visit_each_slot_once() {
             interval,
             calls: AtomicUsize::new(0),
         };
-        let bounds = LeafBounds::new(Some(&stats), &ctes);
+        let bounds = crate::algebra::BoundLookup::new(Some(&stats), &ctes);
         let schema = plan.schema();
         let key = col_ref(schema.field(0)) * lit(2_i8);
         for _ in 0..2 {
@@ -1046,8 +1047,7 @@ fn repeated_projected_operands_visit_each_slot_once() {
             );
         }
         assert_eq!(stats.calls.load(Ordering::Relaxed), 1);
-        assert_eq!(bounds.slots.borrow().len(), DEPTH + 1);
-        assert_eq!(bounds.properties.borrow().len(), DEPTH + 1);
+        assert_eq!(bounds.cached_slot_count(), DEPTH + 1);
     }
 }
 
@@ -1262,7 +1262,7 @@ fn floating_division_never_requests_integer_statistics() {
     let div = binary(col_ref(&x), BinaryOp::Div, col_ref(&y));
     assert_eq!(div.get_type(), DataType::Float64);
     let ctes = HashMap::new();
-    let bounds = LeafBounds::new(Some(&stats), &ctes);
+    let bounds = crate::algebra::BoundLookup::new(Some(&stats), &ctes);
     let casted = cast(div.clone(), DataType::Int64);
     let nested = col_ref(&x) + casted.clone();
     for expr in [&div, &casted, &nested] {

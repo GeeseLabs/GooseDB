@@ -15,6 +15,7 @@
 //! Three-stage RBO/CBO fixed-point query optimizer (normalization, main cost/rule rewrites, and
 //! common-subplan sharing) with catalog-based cardinality, join fanout, and NDV estimation.
 
+pub(crate) mod algebra;
 pub mod cardinality;
 pub mod rules;
 pub mod trace;

@@ -13,15 +13,15 @@
 // limitations under the License.
 
 //! Equivalent predicate bases for small, ordinary inner-join components.
-use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use super::*;
+use crate::algebra::EquivClasses;
 
 type Slot = (usize, usize);
 
 fn classes(schemas: &[Schema], edges: &[EquiEdge]) -> Vec<(Vec<Slot>, BTreeSet<usize>)> {
-    let mut neighbors = BTreeMap::<Slot, Vec<(Slot, usize)>>::new();
+    let mut eq = EquivClasses::new();
     for (i, edge) in edges.iter().enumerate() {
         let left = &schemas[edge.left_leaf];
         let right = &schemas[edge.right_leaf];
@@ -34,36 +34,13 @@ fn classes(schemas: &[Schema], edges: &[EquiEdge]) -> Vec<(Vec<Slot>, BTreeSet<u
         let dt = &left.field(a).data_type;
         if dt != &right.field(b).data_type
             || *dt == goose_ir::DataType::Null
-            || !super::super::equivalence::is_substitutable_eq_type(dt)
+            || !goose_ir::properties::is_substitutable_eq_type(dt)
         {
             continue;
         }
-        let (a, b) = ((edge.left_leaf, a), (edge.right_leaf, b));
-        neighbors.entry(a).or_default().push((b, i));
-        neighbors.entry(b).or_default().push((a, i));
+        eq.union_edge((edge.left_leaf, a), (edge.right_leaf, b), i);
     }
-    let mut assigned = BTreeSet::new();
-    let mut classes = Vec::new();
-    for &start in neighbors.keys() {
-        if !assigned.insert(start) {
-            continue;
-        }
-        let mut members = vec![start];
-        let mut originals = BTreeSet::new();
-        let mut next = 0;
-        while next < members.len() {
-            for &(slot, i) in &neighbors[&members[next]] {
-                originals.insert(i);
-                if assigned.insert(slot) {
-                    members.push(slot);
-                }
-            }
-            next += 1;
-        }
-        members.sort_unstable();
-        classes.push((members, originals));
-    }
-    classes
+    eq.into_classes()
 }
 
 pub(super) fn domain_sizes(

@@ -146,7 +146,7 @@ fn analyze(join: &LogicalPlan) -> Option<SelfJoin> {
         }
         let lpos = slot(l, &ls)?;
         let rpos = slot(r, &rs)? + ls.len();
-        if !super::equivalence::is_substitutable_eq_type(&ls.fields[lpos].data_type) {
+        if !goose_ir::properties::is_substitutable_eq_type(&ls.fields[lpos].data_type) {
             return None;
         }
         let key = resolved_col_ref(&ls, lpos)?;
@@ -189,7 +189,7 @@ fn analyze(join: &LogicalPlan) -> Option<SelfJoin> {
             return None;
         };
         let (lv, rv) = (resolved_col_ref(&ls, l)?, resolved_col_ref(&rs, r)?);
-        if !super::equivalence::is_substitutable_eq_type(&ls.fields[l].data_type)
+        if !goose_ir::properties::is_substitutable_eq_type(&ls.fields[l].data_type)
             || lineage(left, &lv)? != lineage(right, &rv)?
             || value.is_some()
         {

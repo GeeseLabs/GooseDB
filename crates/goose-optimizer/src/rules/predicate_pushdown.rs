@@ -59,8 +59,14 @@ use super::disjunction::fold_equalities;
 use super::disjunction::scan_bounds;
 use super::disjunction::side_predicate_by;
 use super::equivalence::Enforced;
-use super::equivalence::join_exprs_safe;
 use crate::OptimizerRule;
+use crate::algebra::CteBlockAnalysis;
+use crate::algebra::SafeCtes;
+use crate::algebra::derive_node_props;
+use crate::algebra::join_exprs_safe;
+use crate::algebra::node_is_infallible;
+use crate::algebra::node_is_structurally_infallible;
+use crate::algebra::plan_is_structurally_infallible;
 
 /// Pushes predicates down through `Project`, `Aggregate` (group keys only),
 /// `Join` (respecting outer-join semantics and extracting equijoin keys), and into
@@ -81,7 +87,7 @@ impl OptimizerRule for PredicatePushdown {
         plan: LogicalPlan,
         stats: Option<&dyn goose_ir::StatisticsProvider>,
     ) -> Result<(LogicalPlan, bool), IrError> {
-        let mut analysis = super::equivalence::CteBlockAnalysis::analyze(&plan);
+        let mut analysis = CteBlockAnalysis::analyze(&plan);
         let mut root_scope = HashMap::new();
         let mut structural_scope = HashMap::new();
         let out = push_in_scope(
@@ -102,7 +108,7 @@ impl OptimizerRule for PredicatePushdown {
 fn push_child_filter_tracked(
     child: &mut LogicalPlan,
     predicates: Vec<Expr>,
-    analysis: &mut super::equivalence::CteBlockAnalysis,
+    analysis: &mut CteBlockAnalysis,
 ) -> bool {
     if predicates.is_empty() {
         return false;
@@ -133,9 +139,9 @@ struct PushInScopeOut {
 fn push_in_scope(
     mut plan: LogicalPlan,
     scope: &mut HashMap<u64, LogicalProperties>,
-    structural_scope: &mut super::equivalence::SafeCtes,
+    structural_scope: &mut SafeCtes,
     definitions: &HashMap<u64, &LogicalPlan>,
-    analysis: &mut super::equivalence::CteBlockAnalysis,
+    analysis: &mut CteBlockAnalysis,
     allow_inverse: bool,
     need_props: bool,
     known_child_nodes: Option<usize>,
@@ -307,15 +313,10 @@ fn push_in_scope(
             )?;
             **left = l_out.plan.data;
             result.transformed |= l_out.plan.transformed || r_out.plan.transformed;
-            let safe = l_out.safe
-                && r_out.safe
-                && super::equivalence::node_is_infallible(&result.data, scope);
+            let safe = l_out.safe && r_out.safe && node_is_infallible(&result.data, scope);
             let struct_safe = l_out.struct_safe
                 && r_out.struct_safe
-                && super::equivalence::node_is_structurally_infallible(
-                    &result.data,
-                    structural_scope,
-                );
+                && node_is_structurally_infallible(&result.data, structural_scope);
             let props = need_props.then(|| {
                 LogicalProperties::from_children(
                     &result.data,
@@ -365,15 +366,10 @@ fn push_in_scope(
             )?;
             **right = r_out.plan.data;
             result.transformed |= l_out.plan.transformed || r_out.plan.transformed;
-            let safe = l_out.safe
-                && r_out.safe
-                && super::equivalence::node_is_infallible(&result.data, scope);
+            let safe = l_out.safe && r_out.safe && node_is_infallible(&result.data, scope);
             let struct_safe = l_out.struct_safe
                 && r_out.struct_safe
-                && super::equivalence::node_is_structurally_infallible(
-                    &result.data,
-                    structural_scope,
-                );
+                && node_is_structurally_infallible(&result.data, structural_scope);
             let props = need_props.then(|| {
                 LogicalProperties::from_children(
                     &result.data,
@@ -420,15 +416,10 @@ fn push_in_scope(
             )?;
             **right = r_out.plan.data;
             result.transformed |= l_out.plan.transformed || r_out.plan.transformed;
-            let safe = l_out.safe
-                && r_out.safe
-                && super::equivalence::node_is_infallible(&result.data, scope);
+            let safe = l_out.safe && r_out.safe && node_is_infallible(&result.data, scope);
             let struct_safe = l_out.struct_safe
                 && r_out.struct_safe
-                && super::equivalence::node_is_structurally_infallible(
-                    &result.data,
-                    structural_scope,
-                );
+                && node_is_structurally_infallible(&result.data, structural_scope);
             let props = need_props.then(|| {
                 LogicalProperties::from_children(
                     &result.data,
@@ -474,11 +465,10 @@ fn push_in_scope(
         Ok(out.plan)
     })?;
     children.transformed |= result.transformed;
-    let safe = all_safe && super::equivalence::node_is_infallible(&children.data, scope);
-    let struct_safe = all_struct_safe
-        && super::equivalence::node_is_structurally_infallible(&children.data, structural_scope);
-    let props = need_props
-        .then(|| super::equivalence::derive_node_props(&children.data, scope, child_props));
+    let safe = all_safe && node_is_infallible(&children.data, scope);
+    let struct_safe =
+        all_struct_safe && node_is_structurally_infallible(&children.data, structural_scope);
+    let props = need_props.then(|| derive_node_props(&children.data, scope, child_props));
     Ok(PushInScopeOut {
         plan: children,
         safe,
@@ -494,9 +484,9 @@ fn push_in_scope(
 fn push_node(
     mut node: LogicalPlan,
     scope: &mut HashMap<u64, LogicalProperties>,
-    structural_scope: &mut super::equivalence::SafeCtes,
+    structural_scope: &mut SafeCtes,
     definitions: &HashMap<u64, &LogicalPlan>,
-    analysis: &mut super::equivalence::CteBlockAnalysis,
+    analysis: &mut CteBlockAnalysis,
     allow_inverse: bool,
     known_child_nodes: Option<usize>,
     stats: Option<&dyn goose_ir::StatisticsProvider>,
@@ -539,8 +529,8 @@ fn push_node(
                     goose_ir::split_join_condition_with(condition.as_ref(), &ls, &rs, |_| true);
                 on.iter().all(|(l, r)| {
                     l.is_infallible() && r.is_infallible() && l.get_type() == r.get_type()
-                }) && super::equivalence::plan_is_structurally_infallible(left, structural_scope)
-                    && super::equivalence::plan_is_structurally_infallible(right, structural_scope)
+                }) && plan_is_structurally_infallible(left, structural_scope)
+                    && plan_is_structurally_infallible(right, structural_scope)
             };
             drop((ls, rs));
             if !eligible {
@@ -1475,7 +1465,7 @@ fn is_cross_side_in_join(
     pred: &Expr,
     target: &LogicalPlan,
     target_schema: &Schema,
-    analysis: &mut super::equivalence::CteBlockAnalysis,
+    analysis: &mut CteBlockAnalysis,
 ) -> bool {
     let Expr::BinaryExpr {
         left: a,
@@ -1614,7 +1604,7 @@ fn push_filter_through(
     predicate: Expr,
     scope: &mut HashMap<u64, LogicalProperties>,
     definitions: &HashMap<u64, &LogicalPlan>,
-    analysis: &mut super::equivalence::CteBlockAnalysis,
+    analysis: &mut CteBlockAnalysis,
     allow_inverse: bool,
     known_child_nodes: Option<usize>,
     stats: Option<&dyn goose_ir::StatisticsProvider>,
@@ -2494,7 +2484,7 @@ pub(super) fn push_implied(child: &mut LogicalPlan, predicate: Expr) -> Result<b
 fn push_implied_in(
     child: &mut LogicalPlan,
     predicate: Expr,
-    outer_analysis: Option<&mut super::equivalence::CteBlockAnalysis>,
+    outer_analysis: Option<&mut CteBlockAnalysis>,
     scope: Option<&mut HashMap<u64, LogicalProperties>>,
 ) -> Result<bool, IrError> {
     let mut empty_scope;
@@ -2521,7 +2511,7 @@ fn push_implied_in(
         input: Box::new(child.clone()),
         predicate,
     };
-    let mut analysis = super::equivalence::CteBlockAnalysis::analyze(&filter);
+    let mut analysis = CteBlockAnalysis::analyze(&filter);
     let mut root_scope = HashMap::new();
     let mut structural_scope = HashMap::new();
     let out = push_in_scope(
@@ -3117,9 +3107,9 @@ mod tests {
     use goose_ir::scalar_fn;
 
     use super::*;
+    use crate::algebra::CteBlockAnalysis;
+    use crate::algebra::TEST_CROSS_INVALIDATE_STEPS;
     use crate::rules::disjunction::TEST_FOLD_EXPR_NODES;
-    use crate::rules::equivalence::CteBlockAnalysis;
-    use crate::rules::equivalence::TEST_CROSS_INVALIDATE_STEPS;
     use crate::test_utils::filter;
     use crate::test_utils::join;
     use crate::test_utils::project;
@@ -5574,15 +5564,14 @@ mod tests {
             .eq(lit(1i64))
             .and(col("b").eq(lit(1i64)))
             .or(col("k").eq(lit(2i64)).and(col("b").eq(lit(2i64))));
-        super::super::equivalence::TEST_SAFETY_FALLBACK_NODES.with(|c| c.set(0));
+        crate::algebra::TEST_SAFETY_FALLBACK_NODES.with(|c| c.set(0));
         let (_, changed) = PredicatePushdown
             .optimize(LogicalPlan::Filter {
                 input: Box::new(outer),
                 predicate: pred,
             })
             .unwrap();
-        let fallback_nodes =
-            super::super::equivalence::TEST_SAFETY_FALLBACK_NODES.with(std::cell::Cell::get);
+        let fallback_nodes = crate::algebra::TEST_SAFETY_FALLBACK_NODES.with(std::cell::Cell::get);
         assert!(
             changed && fallback_nodes <= 300,
             "OR-derived subtree replacement over 50-join chain must stay O(N), visited {fallback_nodes} nodes"

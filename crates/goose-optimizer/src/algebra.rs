@@ -1,0 +1,1209 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Shared algebraic analysis primitives for the logical optimizer:
+//! equivalence classes, subtree infallibility / CTE blocking, and certified
+//! integer column bounds.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use goose_function::expr_is_infallible;
+use goose_ir::BinaryOp;
+use goose_ir::Expr;
+use goose_ir::JoinType;
+use goose_ir::LogicalPlan;
+use goose_ir::Schema;
+use goose_ir::StatisticsProvider;
+use goose_ir::domain::ProvenDomain;
+use goose_ir::properties::LogicalProperties;
+use goose_ir::properties::NumericBound;
+use goose_ir::properties::SchemaSlotIndex;
+use goose_ir::properties::checked_integer_bound;
+use goose_ir::properties::cte_replay_slots;
+use goose_ir::properties::expr_numeric_bound;
+use goose_ir::stats::cardinality::estimate_with_evidence;
+
+use crate::rules::bindings::single_slot;
+use crate::rules::bindings::slot;
+use crate::rules::bindings::unalias;
+
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static TEST_CROSS_INVALIDATE_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static TEST_SAFETY_FALLBACK_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_COLUMN_BOUNDS_COMPUTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_EXACT_SLOTS_EXTRACTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_EXACT_PROPS_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_FILTER_CONJUNCTS_EXAMINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_FILTER_RANGE_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_FILTER_SCHEMA_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_bounds_test_counters() {
+    TEST_COLUMN_BOUNDS_COMPUTES.with(|c| c.set(0));
+    TEST_EXACT_PROPS_NODES.with(|c| c.set(0));
+    TEST_EXACT_SLOTS_EXTRACTED.with(|c| c.set(0));
+    TEST_FILTER_CONJUNCTS_EXAMINED.with(|c| c.set(0));
+    TEST_FILTER_RANGE_WORK.with(|c| c.set(0));
+    TEST_FILTER_SCHEMA_LOADS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn bounds_test_counters() -> (usize, usize, usize) {
+    (
+        TEST_COLUMN_BOUNDS_COMPUTES.with(std::cell::Cell::get),
+        TEST_EXACT_PROPS_NODES.with(std::cell::Cell::get),
+        TEST_EXACT_SLOTS_EXTRACTED.with(std::cell::Cell::get),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn filter_bounds_test_counters() -> (usize, usize, usize) {
+    (
+        TEST_FILTER_CONJUNCTS_EXAMINED.with(std::cell::Cell::get),
+        TEST_FILTER_RANGE_WORK.with(std::cell::Cell::get),
+        TEST_FILTER_SCHEMA_LOADS.with(std::cell::Cell::get),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 1. Disjoint-set equivalence classes
+// ---------------------------------------------------------------------------
+
+/// Deterministic union-find over ordered keys with optional edge provenance.
+/// Representatives are always the minimum key in each equivalence class.
+#[derive(Debug, Clone)]
+pub(crate) struct EquivClasses<K: Ord + Copy> {
+    parent: BTreeMap<K, K>,
+    edges: BTreeMap<K, BTreeSet<usize>>,
+}
+
+impl<K: Ord + Copy> Default for EquivClasses<K> {
+    fn default() -> Self {
+        Self {
+            parent: BTreeMap::new(),
+            edges: BTreeMap::new(),
+        }
+    }
+}
+
+impl<K: Ord + Copy> EquivClasses<K> {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn add(&mut self, key: K) {
+        self.parent.entry(key).or_insert(key);
+    }
+
+    pub(crate) fn find(&mut self, key: K) -> K {
+        let Some(&p) = self.parent.get(&key) else {
+            self.parent.insert(key, key);
+            return key;
+        };
+        if p == key {
+            return key;
+        }
+        let mut root = p;
+        while let Some(&next) = self.parent.get(&root) {
+            if next == root {
+                break;
+            }
+            root = next;
+        }
+        let mut cur = key;
+        while let Some(slot) = self.parent.get_mut(&cur) {
+            let next = *slot;
+            if next == root {
+                break;
+            }
+            *slot = root;
+            cur = next;
+        }
+        root
+    }
+
+    pub(crate) fn union(&mut self, a: K, b: K) -> K {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra == rb {
+            return ra;
+        }
+        let (keep, merge) = if ra < rb { (ra, rb) } else { (rb, ra) };
+        self.parent.insert(merge, keep);
+        if let Some(moved) = self.edges.remove(&merge) {
+            self.edges.entry(keep).or_default().extend(moved);
+        }
+        keep
+    }
+
+    pub(crate) fn union_edge(&mut self, a: K, b: K, edge_id: usize) -> K {
+        let root = self.union(a, b);
+        self.edges.entry(root).or_default().insert(edge_id);
+        root
+    }
+
+    /// Return all equivalence classes sorted by representative, with members sorted
+    /// ascending alongside the edge ids that joined each class.
+    pub(crate) fn into_classes(mut self) -> Vec<(Vec<K>, BTreeSet<usize>)> {
+        let keys: Vec<K> = self.parent.keys().copied().collect();
+        let mut groups: BTreeMap<K, Vec<K>> = BTreeMap::new();
+        for key in keys {
+            let root = self.find(key);
+            groups.entry(root).or_default().push(key);
+        }
+        groups
+            .into_iter()
+            .map(|(root, members)| {
+                let edges = self.edges.remove(&root).unwrap_or_default();
+                (members, edges)
+            })
+            .collect()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Plan infallibility, properties, and CTE-blocking analysis
+// ---------------------------------------------------------------------------
+
+pub(crate) type Scope = HashMap<u64, LogicalProperties>;
+
+/// Only infallible CTE producers are present. A consumer must also replay safely.
+pub(crate) type SafeCtes = HashMap<u64, Arc<Schema>>;
+
+pub(crate) fn safe_replay(producer: &Schema, consumer: &Schema) -> bool {
+    producer == consumer
+        || cte_replay_slots(producer, consumer)
+            .iter()
+            .all(Option::is_some)
+}
+
+pub(crate) fn join_exprs_safe(left: &Schema, right: &Schema, condition: Option<&Expr>) -> bool {
+    let Some(cond) = condition else {
+        return true;
+    };
+    let merged = left.merge(right);
+    if !expr_is_infallible(cond, Some(&merged)) {
+        return false;
+    }
+    let (on, _) = goose_ir::split_join_condition_with(Some(cond), left, right, |_| true);
+    on.iter()
+        .all(|(a, b)| match (a.data_type(left), b.data_type(right)) {
+            (Ok(ta), Ok(tb)) => {
+                ta == tb
+                    || (ta.is_numeric() && tb.is_numeric())
+                    || ta == goose_ir::DataType::Null
+                    || tb == goose_ir::DataType::Null
+            }
+            _ => false,
+        })
+}
+
+fn node_infallible_inner(
+    plan: &LogicalPlan,
+    structural: bool,
+    cte_ok: impl Fn(u64, &Schema) -> bool,
+) -> bool {
+    let expr_ok = |e: &Expr, schema: &Schema| {
+        if structural {
+            e.is_infallible()
+        } else {
+            expr_is_infallible(e, Some(schema))
+        }
+    };
+    match plan {
+        LogicalPlan::TableScan(s) => s.filters.iter().all(|e| expr_ok(e, &s.schema)),
+        LogicalPlan::Values { .. } | LogicalPlan::Limit { .. } => true,
+        LogicalPlan::WithCtes { .. } => structural,
+        LogicalPlan::Union { .. } => !structural,
+        LogicalPlan::Filter { input, predicate } => expr_ok(predicate, &input.schema_ref()),
+        LogicalPlan::Project { input, exprs, .. } => {
+            let source = input.schema_ref();
+            exprs.iter().all(|e| expr_ok(e, &source))
+        }
+        LogicalPlan::Sort { exprs, .. } => exprs.iter().all(|s| s.expr.is_infallible()),
+        LogicalPlan::Join {
+            left,
+            right,
+            condition,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner | JoinType::Cross),
+            ..
+        } => {
+            let ls = left.schema_ref();
+            let rs = right.schema_ref();
+            if structural {
+                condition.as_ref().is_none_or(|c| {
+                    c.is_infallible()
+                        && goose_ir::split_join_condition_with(Some(c), &ls, &rs, |_| true)
+                            .0
+                            .iter()
+                            .all(|(a, b)| {
+                                a.data_type(&ls)
+                                    .is_ok_and(|ty| b.data_type(&rs).ok().as_ref() == Some(&ty))
+                            })
+                })
+            } else {
+                join_exprs_safe(&ls, &rs, condition.as_ref())
+            }
+        }
+        LogicalPlan::Aggregate {
+            input,
+            group_exprs,
+            grouping_sets,
+            aggr_exprs,
+            default_groups,
+            schema,
+        } => {
+            let source = input.schema_ref();
+            default_groups.is_empty()
+                && goose_ir::plan::validate_default_groups_with_sets(
+                    default_groups,
+                    group_exprs,
+                    grouping_sets,
+                    &source,
+                    schema,
+                )
+                .is_ok()
+                && aggr_exprs.iter().all(|e| e == &goose_ir::count_star())
+                && group_exprs.iter().all(|e| expr_ok(e, &source))
+        }
+        LogicalPlan::Window {
+            input,
+            window_exprs,
+            partition_limit: None,
+            ..
+        } => {
+            let source = input.schema_ref();
+            window_exprs.iter().all(|w| {
+                w.func.is_rank()
+                    && w.args.is_empty()
+                    && w.filter.is_none()
+                    && w.frame.is_none()
+                    && w.order_by.is_empty()
+                    && w.partition_by.iter().all(|e| expr_ok(e, &source))
+            })
+        }
+        LogicalPlan::CteRef { id, schema } => cte_ok(*id, schema),
+        _ => false,
+    }
+}
+
+pub(crate) fn node_is_infallible(plan: &LogicalPlan, scope: &Scope) -> bool {
+    node_infallible_inner(plan, false, |id, schema| {
+        scope.get(&id).is_some_and(|p| {
+            p.infallible && p.schema.as_deref().is_some_and(|s| safe_replay(s, schema))
+        })
+    })
+}
+
+pub(crate) fn node_is_structurally_infallible(plan: &LogicalPlan, cte_safe: &SafeCtes) -> bool {
+    node_infallible_inner(plan, true, |id, schema| {
+        cte_safe.get(&id).is_some_and(|p| safe_replay(p, schema))
+    })
+}
+
+fn node_is_infallible_bool(plan: &LogicalPlan, cte_safe: &SafeCtes) -> bool {
+    node_infallible_inner(plan, false, |id, schema| {
+        cte_safe.get(&id).is_some_and(|p| safe_replay(p, schema))
+    })
+}
+
+#[stacksafe::stacksafe]
+pub(crate) fn plan_is_structurally_infallible(plan: &LogicalPlan, cte_safe: &mut SafeCtes) -> bool {
+    if let LogicalPlan::WithCtes { ctes, body } = plan {
+        let mut undo = Vec::with_capacity(ctes.len());
+        let mut safe = true;
+        for def in ctes {
+            let prev = cte_safe.remove(&def.id);
+            undo.push((def.id, prev));
+            let def_safe = plan_is_structurally_infallible(&def.plan, cte_safe);
+            safe &= def_safe;
+            if def_safe {
+                cte_safe.insert(def.id, Arc::new(def.plan.schema()));
+            }
+        }
+        let body_safe = plan_is_structurally_infallible(body, cte_safe);
+        for (id, prev) in undo.into_iter().rev() {
+            match prev {
+                Some(v) => {
+                    cte_safe.insert(id, v);
+                }
+                None => {
+                    cte_safe.remove(&id);
+                }
+            }
+        }
+        return safe && body_safe;
+    }
+    node_is_structurally_infallible(plan, cte_safe)
+        && plan
+            .children()
+            .into_iter()
+            .all(|child| plan_is_structurally_infallible(child, cte_safe))
+}
+
+#[stacksafe::stacksafe]
+pub(crate) fn plan_is_infallible_in_scope_mut(plan: &LogicalPlan, scope: &mut Scope) -> bool {
+    if matches!(plan, LogicalPlan::WithCtes { .. }) {
+        return LogicalProperties::in_scope_mut(plan, scope).infallible;
+    }
+    node_is_infallible(plan, scope)
+        && plan
+            .children()
+            .into_iter()
+            .all(|child| plan_is_infallible_in_scope_mut(child, scope))
+}
+
+pub(crate) fn derive_node_props(
+    plan: &LogicalPlan,
+    scope: &Scope,
+    child_props: Vec<LogicalProperties>,
+) -> LogicalProperties {
+    if let LogicalPlan::CteRef { id, schema } = plan {
+        return scope
+            .get(id)
+            .unwrap_or(&LogicalProperties::default())
+            .for_cte_consumer(schema);
+    }
+    LogicalProperties::from_children(plan, child_props)
+}
+
+pub(crate) fn derive_node_props_with_schemas(
+    plan: &LogicalPlan,
+    scope: &Scope,
+    child_props: Vec<LogicalProperties>,
+    child_schemas: &[Arc<Schema>],
+) -> LogicalProperties {
+    if matches!(plan, LogicalPlan::CteRef { .. }) {
+        return derive_node_props(plan, scope, child_props);
+    }
+    let refs: Vec<&Schema> = child_schemas.iter().map(Arc::as_ref).collect();
+    LogicalProperties::from_children_with_schemas(plan, child_props, &refs)
+}
+
+/// Two-pass O(N) analysis precomputing which CTE definitions in each `WithCtes`
+/// node are reachable from the preserved side of a fallible outer/semi/anti/ASOF join,
+/// plus precomputed per-node infallibility keyed by stable heap address.
+pub(crate) struct CteBlockAnalysis {
+    blocked_by_with: HashMap<usize, HashSet<u64>>,
+    node_safe: HashMap<usize, bool>,
+    cross_eq_cache: HashMap<usize, HashMap<[usize; 4], bool>>,
+    pub(crate) bounds: BoundsCache,
+    schema_lens: HashMap<usize, usize>,
+}
+
+impl CteBlockAnalysis {
+    pub(crate) fn analyze(root: &LogicalPlan) -> Self {
+        #[stacksafe::stacksafe]
+        fn pass1_safe(
+            plan: &LogicalPlan,
+            in_subquery: bool,
+            cte_safe: &mut SafeCtes,
+            node_safe: &mut HashMap<usize, bool>,
+            subquery_nodes: &mut Vec<usize>,
+        ) -> bool {
+            let ptr = plan as *const LogicalPlan as usize;
+            if in_subquery {
+                subquery_nodes.push(ptr);
+            }
+            if let LogicalPlan::WithCtes { ctes, body } = plan {
+                let mut undo = Vec::with_capacity(ctes.len());
+                let mut safe = true;
+                for def in ctes {
+                    let prev = cte_safe.remove(&def.id);
+                    undo.push((def.id, prev));
+                    let def_safe =
+                        pass1_safe(&def.plan, in_subquery, cte_safe, node_safe, subquery_nodes);
+                    safe &= def_safe;
+                    if def_safe {
+                        cte_safe.insert(def.id, Arc::new(def.plan.schema()));
+                    }
+                }
+                let body_safe = pass1_safe(body, in_subquery, cte_safe, node_safe, subquery_nodes);
+                for (id, prev) in undo.into_iter().rev() {
+                    match prev {
+                        Some(v) => {
+                            cte_safe.insert(id, v);
+                        }
+                        None => {
+                            cte_safe.remove(&id);
+                        }
+                    }
+                }
+                let total = safe && body_safe;
+                node_safe.insert(ptr, total);
+                return total;
+            }
+            crate::rules::cte::visit_direct_subqueries(plan, &mut |sub| {
+                pass1_safe(sub, true, cte_safe, node_safe, subquery_nodes);
+            });
+            let mut children_safe = true;
+            for child in plan.children() {
+                children_safe &=
+                    pass1_safe(child, in_subquery, cte_safe, node_safe, subquery_nodes);
+            }
+            let total = children_safe && node_is_infallible_bool(plan, cte_safe);
+            node_safe.insert(ptr, total);
+            total
+        }
+
+        #[stacksafe::stacksafe]
+        fn pass2_mark(
+            plan: &LogicalPlan,
+            in_subquery: bool,
+            blocked: bool,
+            node_safe: &HashMap<usize, bool>,
+            owner_of: &mut HashMap<u64, usize>,
+            blocked_by_with: &mut HashMap<usize, HashSet<u64>>,
+            subquery_ctes: &mut Vec<usize>,
+        ) {
+            if let LogicalPlan::WithCtes { ctes, body } = plan {
+                let with_ptr = ctes.as_ptr() as usize;
+                if in_subquery {
+                    subquery_ctes.push(with_ptr);
+                }
+                blocked_by_with.entry(with_ptr).or_default();
+                let mut undo = Vec::with_capacity(ctes.len());
+                for def in ctes {
+                    let prev = owner_of.insert(def.id, with_ptr);
+                    undo.push((def.id, prev));
+                }
+                pass2_mark(
+                    body,
+                    in_subquery,
+                    blocked,
+                    node_safe,
+                    owner_of,
+                    blocked_by_with,
+                    subquery_ctes,
+                );
+                for (def, (id, prev)) in ctes.iter().rev().zip(undo.into_iter().rev()) {
+                    match prev {
+                        Some(owner) => {
+                            owner_of.insert(id, owner);
+                        }
+                        None => {
+                            owner_of.remove(&id);
+                        }
+                    }
+                    let def_blocked = blocked
+                        || blocked_by_with
+                            .get(&with_ptr)
+                            .is_some_and(|s| s.contains(&def.id));
+                    pass2_mark(
+                        &def.plan,
+                        in_subquery,
+                        def_blocked,
+                        node_safe,
+                        owner_of,
+                        blocked_by_with,
+                        subquery_ctes,
+                    );
+                }
+                return;
+            }
+            crate::rules::cte::visit_direct_subqueries(plan, &mut |sub| {
+                pass2_mark(
+                    sub,
+                    true,
+                    blocked,
+                    node_safe,
+                    owner_of,
+                    blocked_by_with,
+                    subquery_ctes,
+                );
+            });
+            if let LogicalPlan::CteRef { id, .. } = plan {
+                if blocked
+                    && let Some(&owner) = owner_of.get(id)
+                    && let Some(set) = blocked_by_with.get_mut(&owner)
+                {
+                    set.insert(*id);
+                }
+                return;
+            }
+            let safe_of = |child: &LogicalPlan| {
+                node_safe
+                    .get(&(child as *const LogicalPlan as usize))
+                    .copied()
+                    .unwrap_or(false)
+            };
+            match plan {
+                LogicalPlan::Join {
+                    kind:
+                        goose_ir::JoinKind::Regular(JoinType::Left | JoinType::LeftAnti)
+                        | goose_ir::JoinKind::Asof(_),
+                    left,
+                    right,
+                    ..
+                } => {
+                    let right_safe = safe_of(right);
+                    pass2_mark(
+                        right,
+                        in_subquery,
+                        blocked,
+                        node_safe,
+                        owner_of,
+                        blocked_by_with,
+                        subquery_ctes,
+                    );
+                    pass2_mark(
+                        left,
+                        in_subquery,
+                        blocked || !right_safe,
+                        node_safe,
+                        owner_of,
+                        blocked_by_with,
+                        subquery_ctes,
+                    );
+                }
+                LogicalPlan::Join {
+                    kind: goose_ir::JoinKind::Regular(JoinType::Right),
+                    left,
+                    right,
+                    ..
+                } => {
+                    let left_safe = safe_of(left);
+                    pass2_mark(
+                        left,
+                        in_subquery,
+                        blocked,
+                        node_safe,
+                        owner_of,
+                        blocked_by_with,
+                        subquery_ctes,
+                    );
+                    pass2_mark(
+                        right,
+                        in_subquery,
+                        blocked || !left_safe,
+                        node_safe,
+                        owner_of,
+                        blocked_by_with,
+                        subquery_ctes,
+                    );
+                }
+                LogicalPlan::Join { left, right, .. } => {
+                    let left_safe = safe_of(left);
+                    let right_safe = safe_of(right);
+                    pass2_mark(
+                        left,
+                        in_subquery,
+                        blocked || !right_safe,
+                        node_safe,
+                        owner_of,
+                        blocked_by_with,
+                        subquery_ctes,
+                    );
+                    pass2_mark(
+                        right,
+                        in_subquery,
+                        blocked || !left_safe,
+                        node_safe,
+                        owner_of,
+                        blocked_by_with,
+                        subquery_ctes,
+                    );
+                }
+                _ => {
+                    for child in plan.children() {
+                        pass2_mark(
+                            child,
+                            in_subquery,
+                            blocked,
+                            node_safe,
+                            owner_of,
+                            blocked_by_with,
+                            subquery_ctes,
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut cte_safe = HashMap::new();
+        let mut node_safe = HashMap::new();
+        let mut subquery_nodes = Vec::new();
+        pass1_safe(
+            root,
+            false,
+            &mut cte_safe,
+            &mut node_safe,
+            &mut subquery_nodes,
+        );
+        let mut owner_of = HashMap::new();
+        let mut blocked_by_with = HashMap::new();
+        let mut subquery_ctes = Vec::new();
+        pass2_mark(
+            root,
+            false,
+            false,
+            &node_safe,
+            &mut owner_of,
+            &mut blocked_by_with,
+            &mut subquery_ctes,
+        );
+        for ptr in subquery_nodes {
+            node_safe.remove(&ptr);
+        }
+        for with_ptr in subquery_ctes {
+            blocked_by_with.remove(&with_ptr);
+        }
+        Self {
+            blocked_by_with,
+            node_safe,
+            cross_eq_cache: HashMap::new(),
+            bounds: BoundsCache::default(),
+            schema_lens: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn is_blocked(&self, with_ptr: usize, cte_id: u64) -> bool {
+        self.blocked_by_with
+            .get(&with_ptr)
+            .is_none_or(|set| set.contains(&cte_id))
+    }
+
+    pub(crate) fn forget_with_ctes(&mut self, with_ptr: usize) {
+        self.blocked_by_with.remove(&with_ptr);
+    }
+
+    pub(crate) fn is_box_safe(&self, plan: &LogicalPlan) -> bool {
+        self.node_safe
+            .get(&(plan as *const LogicalPlan as usize))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn get_cross_eq(&self, ptr: usize, spans: &[usize; 4]) -> Option<bool> {
+        self.cross_eq_cache.get(&ptr)?.get(spans).copied()
+    }
+
+    pub(crate) fn set_cross_eq(&mut self, ptr: usize, spans: [usize; 4], val: bool) {
+        self.cross_eq_cache
+            .entry(ptr)
+            .or_default()
+            .insert(spans, val);
+    }
+
+    #[stacksafe::stacksafe]
+    pub(crate) fn cached_schema_len(&mut self, plan: &LogicalPlan) -> usize {
+        let ptr = plan as *const LogicalPlan as usize;
+        if let Some(&len) = self.schema_lens.get(&ptr) {
+            return len;
+        }
+        let len = match plan {
+            LogicalPlan::Join { schema, .. }
+            | LogicalPlan::Project { schema, .. }
+            | LogicalPlan::Aggregate { schema, .. }
+            | LogicalPlan::Union { schema, .. }
+            | LogicalPlan::Values { schema, .. }
+            | LogicalPlan::Window { schema, .. }
+            | LogicalPlan::CteRef { schema, .. } => schema.len(),
+            LogicalPlan::Filter { input, .. }
+            | LogicalPlan::Sort { input, .. }
+            | LogicalPlan::Limit { input, .. } => self.cached_schema_len(input),
+            LogicalPlan::WithCtes { body, .. } => self.cached_schema_len(body),
+            _ => plan.schema_ref().len(),
+        };
+        self.schema_lens.insert(ptr, len);
+        len
+    }
+
+    /// Taking or replacing a node invalidates every proof keyed by its address.
+    pub(crate) fn forget_node(&mut self, plan: &LogicalPlan) -> Option<bool> {
+        let ptr = std::ptr::from_ref(plan) as usize;
+        self.schema_lens.remove(&ptr);
+        self.bounds.forget_node(ptr);
+        #[cfg(test)]
+        TEST_CROSS_INVALIDATE_STEPS.with(|c| c.set(c.get() + 1));
+        self.cross_eq_cache.remove(&ptr);
+        self.node_safe.remove(&ptr)
+    }
+
+    pub(crate) fn set_node_safe(&mut self, plan: &LogicalPlan, safe: bool) {
+        self.node_safe
+            .insert(plan as *const LogicalPlan as usize, safe);
+    }
+
+    #[stacksafe::stacksafe]
+    pub(crate) fn forget_subtree(&mut self, plan: &LogicalPlan) {
+        self.forget_node(plan);
+        if let LogicalPlan::WithCtes { ctes, .. } = plan {
+            self.blocked_by_with.remove(&(ctes.as_ptr() as usize));
+        }
+        crate::rules::cte::visit_direct_subqueries(plan, &mut |sub| self.forget_subtree(sub));
+        for child in plan.children() {
+            self.forget_subtree(child);
+        }
+    }
+
+    #[stacksafe::stacksafe]
+    pub(crate) fn is_safe_plan(&mut self, plan: &LogicalPlan, scope: &mut Scope) -> bool {
+        let ptr = plan as *const LogicalPlan as usize;
+        if let Some(&safe) = self.node_safe.get(&ptr) {
+            return safe;
+        }
+        #[cfg(test)]
+        TEST_SAFETY_FALLBACK_NODES.with(|c| c.set(c.get() + 1));
+        let safe = if let LogicalPlan::WithCtes { ctes, body } = plan {
+            let mut undo = Vec::with_capacity(ctes.len());
+            let mut all_safe = true;
+            for def in ctes {
+                let prev = scope.remove(&def.id);
+                undo.push((def.id, prev));
+                let def_safe = self.is_safe_plan(&def.plan, scope);
+                all_safe &= def_safe;
+                let props = LogicalProperties {
+                    schema: Some(Arc::new(def.plan.schema())),
+                    infallible: def_safe,
+                    ..Default::default()
+                };
+                scope.insert(def.id, props);
+            }
+            let body_safe = self.is_safe_plan(body, scope);
+            for (id, prev) in undo.into_iter().rev() {
+                match prev {
+                    Some(p) => {
+                        scope.insert(id, p);
+                    }
+                    None => {
+                        scope.remove(&id);
+                    }
+                }
+            }
+            all_safe && body_safe
+        } else if let LogicalPlan::Filter { input, predicate } = plan {
+            expr_is_infallible(predicate, Some(&input.schema_ref()))
+                && self.is_safe_plan(input, scope)
+        } else {
+            node_is_infallible(plan, scope)
+                && plan
+                    .children()
+                    .into_iter()
+                    .all(|child| self.is_safe_plan(child, scope))
+        };
+        self.node_safe.insert(ptr, safe);
+        safe
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Certified integer column bounds (shared across pushdown & join reorder)
+// ---------------------------------------------------------------------------
+
+pub(crate) type IntBound = (i128, i128);
+
+/// Bounds enclose non-null values only. Caches misses as well as proofs, and
+/// drops a node's entire bucket when a mutable rewrite takes or replaces it.
+#[derive(Default)]
+pub(crate) struct BoundsCache {
+    producer_schemas: HashMap<usize, Schema>,
+    replay_slots: HashMap<usize, Vec<Option<usize>>>,
+    bounds: HashMap<usize, HashMap<usize, Option<IntBound>>>,
+    filter_bounds: HashMap<usize, HashMap<usize, IntBound>>,
+}
+
+impl BoundsCache {
+    pub(crate) fn forget_node(&mut self, ptr: usize) {
+        self.producer_schemas.remove(&ptr);
+        self.replay_slots.remove(&ptr);
+        self.bounds.remove(&ptr);
+        self.filter_bounds.remove(&ptr);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_slot_count(&self) -> usize {
+        self.bounds.values().map(HashMap::len).sum()
+    }
+}
+
+/// Read-only scoped view over a `BoundsCache` for immutable region walks such as join reorder.
+pub(crate) struct BoundLookup<'a> {
+    stats: Option<&'a dyn StatisticsProvider>,
+    ctes: &'a HashMap<u64, &'a LogicalPlan>,
+    cache: RefCell<BoundsCache>,
+}
+
+impl<'a> BoundLookup<'a> {
+    pub(crate) fn new(
+        stats: Option<&'a dyn StatisticsProvider>,
+        ctes: &'a HashMap<u64, &'a LogicalPlan>,
+    ) -> Self {
+        Self {
+            stats,
+            ctes,
+            cache: RefCell::default(),
+        }
+    }
+
+    pub(crate) fn column(&self, plan: &LogicalPlan, slot: usize) -> Option<NumericBound> {
+        column_bounds(
+            plan,
+            slot,
+            self.ctes,
+            self.stats,
+            &mut self.cache.borrow_mut(),
+        )
+        .map(|(lo, hi)| NumericBound::Integer(lo, hi))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_slot_count(&self) -> usize {
+        self.cache.borrow().cached_slot_count()
+    }
+}
+
+fn filter_slot_restriction(
+    plan_ptr: usize,
+    predicate: &Expr,
+    input: &LogicalPlan,
+    index: usize,
+    cache: &mut BoundsCache,
+) -> Option<IntBound> {
+    cache
+        .filter_bounds
+        .entry(plan_ptr)
+        .or_insert_with(|| {
+            #[cfg(test)]
+            TEST_FILTER_SCHEMA_LOADS.with(|c| c.set(c.get() + 1));
+            let schema_cow = input.schema_ref();
+            let schema = schema_cow.as_ref();
+            let mut terms = Vec::new();
+            let mut stack = vec![predicate];
+            while let Some(e) = stack.pop() {
+                match unalias(e) {
+                    Expr::BinaryExpr {
+                        left,
+                        op: BinaryOp::And,
+                        right,
+                        ..
+                    } => {
+                        stack.push(right);
+                        stack.push(left);
+                    }
+                    leaf => terms.push(leaf),
+                }
+            }
+            let fast_index =
+                (terms.len() > 8 && schema.len() > 16).then(|| SchemaSlotIndex::new(schema));
+            let mut slot_hulls: HashMap<usize, IntBound> = HashMap::new();
+            for term in terms {
+                #[cfg(test)]
+                TEST_FILTER_CONJUNCTS_EXAMINED.with(|c| c.set(c.get() + 1));
+                let resolved = if let Some(idx) = &fast_index {
+                    let Some(col_slot) = single_slot(term, |e| idx.unique_slot(e)) else {
+                        continue;
+                    };
+                    let field = schema.field(col_slot);
+                    if !field.data_type.is_integer() {
+                        continue;
+                    }
+                    let mini = Schema::new(vec![field.clone()]);
+                    ProvenDomain::from_predicate(term, &mini).map(|(_, d)| (col_slot, d))
+                } else {
+                    ProvenDomain::from_predicate(term, schema)
+                };
+                let Some((col_slot, domain)) = resolved else {
+                    continue;
+                };
+                #[cfg(test)]
+                TEST_FILTER_RANGE_WORK.with(|c| c.set(c.get() + 1));
+                if let Some(NumericBound::Integer(lo, hi)) = domain.to_numeric_bound() {
+                    slot_hulls
+                        .entry(col_slot)
+                        .and_modify(|(cur_lo, cur_hi)| {
+                            *cur_lo = (*cur_lo).max(lo);
+                            *cur_hi = (*cur_hi).min(hi);
+                        })
+                        .or_insert((lo, hi));
+                }
+            }
+            slot_hulls.retain(|_, (lo, hi)| lo <= hi);
+            slot_hulls
+        })
+        .get(&index)
+        .copied()
+}
+
+pub(crate) fn expr_bounds(
+    expr: &Expr,
+    input: &LogicalPlan,
+    definitions: &HashMap<u64, &LogicalPlan>,
+    stats: Option<&dyn StatisticsProvider>,
+    cache: &mut BoundsCache,
+) -> Option<IntBound> {
+    let cell = RefCell::new(cache);
+    match expr_numeric_bound(expr, &input.schema_ref(), false, &|col_slot| {
+        column_bounds(input, col_slot, definitions, stats, &mut cell.borrow_mut())
+            .map(|(lo, hi)| NumericBound::Integer(lo, hi))
+    })? {
+        NumericBound::Integer(lo, hi) => Some((lo, hi)),
+        NumericBound::Decimal(..) => None,
+    }
+}
+
+#[stacksafe::stacksafe]
+pub(crate) fn column_bounds(
+    plan: &LogicalPlan,
+    index: usize,
+    definitions: &HashMap<u64, &LogicalPlan>,
+    stats: Option<&dyn StatisticsProvider>,
+    cache: &mut BoundsCache,
+) -> Option<IntBound> {
+    let ptr = std::ptr::from_ref(plan) as usize;
+    let bucket = cache.bounds.entry(ptr).or_default();
+    if let Some(&cached) = bucket.get(&index) {
+        return cached;
+    }
+    #[cfg(test)]
+    {
+        TEST_COLUMN_BOUNDS_COMPUTES.with(|c| c.set(c.get() + 1));
+        if bucket.is_empty() {
+            TEST_EXACT_PROPS_NODES.with(|c| c.set(c.get() + 1));
+        }
+    }
+    bucket.insert(index, None);
+    let result =
+        exact_column_bound(plan, index, definitions, stats, cache).filter(|(lo, hi)| lo <= hi);
+    cache.bounds.get_mut(&ptr)?.insert(index, result);
+    result
+}
+
+fn intersect_bounds(a: Option<IntBound>, b: Option<IntBound>) -> Option<IntBound> {
+    match (a, b) {
+        (Some((a, b)), Some((c, d))) => Some((a.max(c), b.min(d))),
+        (a, b) => a.or(b),
+    }
+}
+
+fn join_source<'a>(
+    kind: JoinType,
+    left: &'a LogicalPlan,
+    right: &'a LogicalPlan,
+    index: usize,
+) -> Option<(&'a LogicalPlan, usize)> {
+    if kind == JoinType::RightSemi {
+        return Some((right, index));
+    }
+    let width = left.schema_ref().len();
+    if index < width {
+        Some((left, index))
+    } else if matches!(
+        kind,
+        JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark | JoinType::LeftMarkIn
+    ) {
+        None
+    } else {
+        Some((right, index - width))
+    }
+}
+
+fn exact_column_bound(
+    plan: &LogicalPlan,
+    index: usize,
+    definitions: &HashMap<u64, &LogicalPlan>,
+    stats: Option<&dyn StatisticsProvider>,
+    cache: &mut BoundsCache,
+) -> Option<IntBound> {
+    use LogicalPlan::*;
+
+    #[cfg(test)]
+    TEST_EXACT_SLOTS_EXTRACTED.with(|c| c.set(c.get() + 1));
+    let child = |input: &LogicalPlan, i, cache: &mut BoundsCache| {
+        column_bounds(input, i, definitions, stats, cache)
+    };
+    match plan {
+        Values { rows, schema } => {
+            let ty = &schema.fields.get(index)?.data_type;
+            let mut range: Option<IntBound> = None;
+            for row in rows {
+                let value = row.get(index)?;
+                if value.is_null() {
+                    continue;
+                }
+                if value.data_type() != *ty {
+                    return None;
+                }
+                let n = value.as_integer()?;
+                range = Some(range.map_or((n, n), |(lo, hi)| (lo.min(n), hi.max(n))));
+            }
+            range
+        }
+        TableScan(spec) => {
+            // Scan filters are advisory. Only the source can certify a bound.
+            let stats = stats?;
+            let i = match &spec.projection {
+                Some(indices) => *indices.get(index)?,
+                None => index,
+            };
+            let field = spec.schema.fields.get(i)?;
+            if spec
+                .schema
+                .fields
+                .iter()
+                .enumerate()
+                .any(|(j, f)| i != j && f.name == field.name)
+            {
+                return None;
+            }
+            let (lo, hi) = stats.integer_bounds(&spec.table_name, &field.name)?;
+            match checked_integer_bound(lo, hi, &field.data_type)? {
+                NumericBound::Integer(lo, hi) => Some((lo, hi)),
+                NumericBound::Decimal(..) => None,
+            }
+        }
+        Filter { input, predicate } => {
+            let ptr = std::ptr::from_ref(plan) as usize;
+            let restriction = filter_slot_restriction(ptr, predicate, input, index, cache);
+            intersect_bounds(child(input, index, cache), restriction)
+        }
+        Project { input, exprs, .. } => {
+            let expr = exprs.get(index)?;
+            if let Some(i) = slot(unalias(expr), &input.schema_ref()) {
+                child(input, i, cache)
+            } else {
+                expr_bounds(expr, input, definitions, stats, cache)
+            }
+        }
+        Aggregate {
+            input,
+            group_exprs,
+            grouping_sets,
+            aggr_exprs,
+            default_groups,
+            ..
+        } if default_groups.is_empty() && grouping_sets.is_empty() => {
+            if let Some(expr) = group_exprs.get(index) {
+                return expr_bounds(expr, input, definitions, stats, cache);
+            }
+            let Expr::Aggregate { func, args, .. } =
+                unalias(aggr_exprs.get(index - group_exprs.len())?)
+            else {
+                return None;
+            };
+            match (func, args.as_slice()) {
+                (goose_ir::AggFunc::Min | goose_ir::AggFunc::Max, [arg]) => {
+                    expr_bounds(arg, input, definitions, stats, cache)
+                }
+                (goose_ir::AggFunc::Count, _) => Some((0, row_bound(input, stats)?)),
+                _ => None,
+            }
+        }
+        Window {
+            input,
+            window_exprs,
+            partition_limit,
+            ..
+        } => {
+            let inputs = input.schema_ref().len();
+            if index < inputs {
+                return child(input, index, cache);
+            }
+            let func = window_exprs.get(index - inputs)?.func;
+            if func.is_rank() {
+                let limit = partition_limit
+                    .filter(|_| goose_ir::WindowExpr::prefix_function(window_exprs) == Some(func));
+                let upper = limit
+                    .map(|n| n as i128)
+                    .or_else(|| row_bound(input, stats))?;
+                Some((1, upper))
+            } else if func == goose_ir::WindowFunc::Count {
+                Some((0, row_bound(input, stats)?))
+            } else {
+                None
+            }
+        }
+        Sort { input, .. } | Limit { input, .. } => child(input, index, cache),
+        Join {
+            left,
+            right,
+            kind,
+            condition,
+            ..
+        } => {
+            let join_type = kind.non_asof_join_type()?;
+            let (input, i) = join_source(join_type, left, right, index)?;
+            let mut bound = child(input, i, cache);
+            if join_type == JoinType::LeftSemi
+                && let Some(expr) = condition
+            {
+                let (ls, rs) = (left.schema_ref(), right.schema_ref());
+                for term in goose_ir::split_conjunction(expr.clone()) {
+                    if let Expr::BinaryExpr {
+                        left: l,
+                        op: BinaryOp::IsNotDistinctFrom,
+                        right: r,
+                        ..
+                    } = &term
+                        && let Some((l_idx, r_idx)) =
+                            goose_ir::properties::equal_slots(l, r, &ls, &rs)
+                                .or_else(|| goose_ir::properties::equal_slots(r, l, &ls, &rs))
+                        && l_idx == i
+                    {
+                        bound = intersect_bounds(bound, child(right, r_idx, cache));
+                    }
+                }
+            }
+            bound
+        }
+        Union { inputs, .. } => {
+            let mut inputs = inputs.iter();
+            let first = child(inputs.next()?, index, cache)?;
+            inputs.try_fold(first, |(lo, hi), branch| {
+                let (a, b) = child(branch, index, cache)?;
+                Some((lo.min(a), hi.max(b)))
+            })
+        }
+        WithCtes { ctes, body } => {
+            let mut local = definitions.clone();
+            for def in ctes {
+                if local.insert(def.id, &def.plan).is_some() {
+                    return None;
+                }
+            }
+            column_bounds(body, index, &local, stats, cache)
+        }
+        CteRef { id, schema } => {
+            let def = *definitions.get(id)?;
+            let slots = cache
+                .replay_slots
+                .entry(std::ptr::from_ref(plan) as usize)
+                .or_insert_with(|| {
+                    let producer = cache
+                        .producer_schemas
+                        .entry(std::ptr::from_ref(def) as usize)
+                        .or_insert_with(|| def.schema());
+                    cte_replay_slots(producer, schema)
+                });
+            let source = (*slots.get(index)?)?;
+            child(def, source, cache)
+        }
+        _ => None,
+    }
+}
+
+fn row_bound(input: &LogicalPlan, stats: Option<&dyn StatisticsProvider>) -> Option<i128> {
+    let rows = estimate_with_evidence(input, stats, &HashMap::new(), |_| None);
+    let limit = rows.output.upper_bound()?;
+    (0.0..(1_u64 << 53) as f64)
+        .contains(&limit)
+        .then_some(limit.ceil() as i128)
+}

@@ -17,158 +17,29 @@ use std::collections::HashMap;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Expr;
-use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::StatisticsProvider;
-use goose_ir::domain::ProvenDomain;
 use goose_ir::properties::LogicalProperties;
-use goose_ir::properties::NumericBound;
-use goose_ir::properties::SchemaSlotIndex;
-use goose_ir::properties::cte_replay_slots;
-use goose_ir::properties::expr_numeric_bound;
 use goose_ir::properties::expr_proven_numeric_bound;
-use goose_ir::stats::cardinality::estimate_with_evidence;
 
 use super::super::bindings::slot;
 use super::JoinColumns;
 use super::JoinSide;
 use super::unalias;
-
+pub(in crate::rules) use crate::algebra::BoundsCache;
 #[cfg(test)]
-std::thread_local! {
-    static TEST_COLUMN_BOUNDS_COMPUTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static TEST_EXACT_SLOTS_EXTRACTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static TEST_EXACT_PROPS_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static TEST_FILTER_CONJUNCTS_EXAMINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static TEST_FILTER_RANGE_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static TEST_FILTER_SCHEMA_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
+use crate::algebra::IntBound;
 #[cfg(test)]
-pub(in crate::rules) fn reset_test_counters() {
-    TEST_COLUMN_BOUNDS_COMPUTES.with(|c| c.set(0));
-    TEST_EXACT_PROPS_NODES.with(|c| c.set(0));
-    TEST_EXACT_SLOTS_EXTRACTED.with(|c| c.set(0));
-    TEST_FILTER_CONJUNCTS_EXAMINED.with(|c| c.set(0));
-    TEST_FILTER_RANGE_WORK.with(|c| c.set(0));
-    TEST_FILTER_SCHEMA_LOADS.with(|c| c.set(0));
-}
-
+pub(in crate::rules) use crate::algebra::bounds_test_counters as test_counters;
 #[cfg(test)]
-pub(in crate::rules) fn test_counters() -> (usize, usize, usize) {
-    (
-        TEST_COLUMN_BOUNDS_COMPUTES.with(std::cell::Cell::get),
-        TEST_EXACT_PROPS_NODES.with(std::cell::Cell::get),
-        TEST_EXACT_SLOTS_EXTRACTED.with(std::cell::Cell::get),
-    )
-}
-
+use crate::algebra::column_bounds;
+use crate::algebra::expr_bounds;
 #[cfg(test)]
-pub(in crate::rules) fn filter_test_counters() -> (usize, usize, usize) {
-    (
-        TEST_FILTER_CONJUNCTS_EXAMINED.with(std::cell::Cell::get),
-        TEST_FILTER_RANGE_WORK.with(std::cell::Cell::get),
-        TEST_FILTER_SCHEMA_LOADS.with(std::cell::Cell::get),
-    )
-}
-
-type IntBound = (i128, i128);
-
-/// Bounds enclose non-null values only. Cache misses as well as proofs, and
-/// drop a node's entire bucket when the pushdown walk takes or replaces it.
-#[derive(Default)]
-pub(in crate::rules) struct BoundsCache {
-    producer_schemas: HashMap<usize, Schema>,
-    replay_slots: HashMap<usize, Vec<Option<usize>>>,
-    bounds: HashMap<usize, HashMap<usize, Option<IntBound>>>,
-    filter_bounds: HashMap<usize, HashMap<usize, IntBound>>,
-}
-
-impl BoundsCache {
-    pub(in crate::rules) fn forget_node(&mut self, ptr: usize) {
-        self.producer_schemas.remove(&ptr);
-        self.replay_slots.remove(&ptr);
-        self.bounds.remove(&ptr);
-        self.filter_bounds.remove(&ptr);
-    }
-}
-
-fn filter_slot_restriction(
-    plan_ptr: usize,
-    predicate: &Expr,
-    input: &LogicalPlan,
-    index: usize,
-    cache: &mut BoundsCache,
-) -> Option<IntBound> {
-    cache
-        .filter_bounds
-        .entry(plan_ptr)
-        .or_insert_with(|| {
-            #[cfg(test)]
-            TEST_FILTER_SCHEMA_LOADS.with(|c| c.set(c.get() + 1));
-            let schema_cow = input.schema_ref();
-            let schema = schema_cow.as_ref();
-            let mut terms = Vec::new();
-            let mut stack = vec![predicate];
-            while let Some(e) = stack.pop() {
-                match unalias(e) {
-                    Expr::BinaryExpr {
-                        left,
-                        op: BinaryOp::And,
-                        right,
-                        ..
-                    } => {
-                        stack.push(right);
-                        stack.push(left);
-                    }
-                    leaf => terms.push(leaf),
-                }
-            }
-            let fast_index =
-                (terms.len() > 8 && schema.len() > 16).then(|| SchemaSlotIndex::new(schema));
-            let mut slot_hulls: HashMap<usize, IntBound> = HashMap::new();
-            for term in terms {
-                #[cfg(test)]
-                TEST_FILTER_CONJUNCTS_EXAMINED.with(|c| c.set(c.get() + 1));
-                let resolved = if let Some(idx) = &fast_index {
-                    let Some(col_slot) =
-                        super::super::bindings::single_slot(term, |e| idx.unique_slot(e))
-                    else {
-                        continue;
-                    };
-                    let field = schema.field(col_slot);
-                    if !field.data_type.is_integer() {
-                        continue;
-                    }
-                    let mini = Schema::new(vec![field.clone()]);
-                    ProvenDomain::from_predicate(term, &mini).map(|(_, d)| (col_slot, d))
-                } else {
-                    ProvenDomain::from_predicate(term, schema)
-                };
-                let Some((col_slot, domain)) = resolved else {
-                    continue;
-                };
-                #[cfg(test)]
-                TEST_FILTER_RANGE_WORK.with(|c| c.set(c.get() + 1));
-                if let Some(NumericBound::Integer(lo, hi)) = domain.to_numeric_bound() {
-                    slot_hulls
-                        .entry(col_slot)
-                        .and_modify(|(cur_lo, cur_hi)| {
-                            *cur_lo = (*cur_lo).max(lo);
-                            *cur_hi = (*cur_hi).min(hi);
-                        })
-                        .or_insert((lo, hi));
-                }
-            }
-            // Keep only non-empty compact integer hulls.
-            slot_hulls.retain(|_, (lo, hi)| lo <= hi);
-            slot_hulls
-        })
-        .get(&index)
-        .copied()
-}
+pub(in crate::rules) use crate::algebra::filter_bounds_test_counters as filter_test_counters;
+#[cfg(test)]
+pub(in crate::rules) use crate::algebra::reset_bounds_test_counters as reset_test_counters;
 
 pub(super) fn safe_equality(
     predicate: &Expr,
@@ -198,273 +69,8 @@ pub(super) fn safe_equality(
             _ => return false,
         };
         matches!(expr.as_ref(), Expr::Column { .. })
-            || bounds(expr, input, definitions, stats, cache).is_some()
+            || expr_bounds(expr, input, definitions, stats, cache).is_some()
     })
-}
-
-fn bounds(
-    expr: &Expr,
-    input: &LogicalPlan,
-    definitions: &HashMap<u64, &LogicalPlan>,
-    stats: Option<&dyn StatisticsProvider>,
-    cache: &mut BoundsCache,
-) -> Option<(i128, i128)> {
-    let cell = std::cell::RefCell::new(cache);
-    match expr_numeric_bound(expr, &input.schema_ref(), false, &|slot| {
-        column_bounds(input, slot, definitions, stats, &mut cell.borrow_mut())
-            .map(|(lo, hi)| NumericBound::Integer(lo, hi))
-    })? {
-        NumericBound::Integer(lo, hi) => Some((lo, hi)),
-        NumericBound::Decimal(..) => None,
-    }
-}
-
-#[stacksafe::stacksafe]
-fn column_bounds(
-    plan: &LogicalPlan,
-    index: usize,
-    definitions: &HashMap<u64, &LogicalPlan>,
-    stats: Option<&dyn StatisticsProvider>,
-    cache: &mut BoundsCache,
-) -> Option<(i128, i128)> {
-    let ptr = std::ptr::from_ref(plan) as usize;
-    let bucket = cache.bounds.entry(ptr).or_default();
-    if let Some(&cached) = bucket.get(&index) {
-        return cached;
-    }
-    #[cfg(test)]
-    {
-        TEST_COLUMN_BOUNDS_COMPUTES.with(|c| c.set(c.get() + 1));
-        if bucket.is_empty() {
-            TEST_EXACT_PROPS_NODES.with(|c| c.set(c.get() + 1));
-        }
-    }
-    // Stop cycles before following a CTE reference back to this slot.
-    bucket.insert(index, None);
-    let result =
-        exact_column_bound(plan, index, definitions, stats, cache).filter(|(lo, hi)| lo <= hi);
-    cache.bounds.get_mut(&ptr)?.insert(index, result);
-    result
-}
-
-fn intersect(a: Option<IntBound>, b: Option<IntBound>) -> Option<IntBound> {
-    match (a, b) {
-        (Some((a, b)), Some((c, d))) => Some((a.max(c), b.min(d))),
-        (a, b) => a.or(b),
-    }
-}
-
-// Outer joins only add NULLs. Semi joins expose one side and mark joins
-// append a computed boolean with no source slot.
-fn join_source<'a>(
-    kind: JoinType,
-    left: &'a LogicalPlan,
-    right: &'a LogicalPlan,
-    index: usize,
-) -> Option<(&'a LogicalPlan, usize)> {
-    if kind == JoinType::RightSemi {
-        return Some((right, index));
-    }
-    let width = left.schema_ref().len();
-    if index < width {
-        Some((left, index))
-    } else if matches!(
-        kind,
-        JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark | JoinType::LeftMarkIn
-    ) {
-        None
-    } else {
-        Some((right, index - width))
-    }
-}
-
-fn exact_column_bound(
-    plan: &LogicalPlan,
-    index: usize,
-    definitions: &HashMap<u64, &LogicalPlan>,
-    stats: Option<&dyn StatisticsProvider>,
-    cache: &mut BoundsCache,
-) -> Option<IntBound> {
-    use LogicalPlan::*;
-
-    #[cfg(test)]
-    TEST_EXACT_SLOTS_EXTRACTED.with(|c| c.set(c.get() + 1));
-    let child = |input: &LogicalPlan, i, cache: &mut BoundsCache| {
-        column_bounds(input, i, definitions, stats, cache)
-    };
-    match plan {
-        Values { rows, schema } => {
-            let ty = &schema.fields.get(index)?.data_type;
-            let mut range: Option<IntBound> = None;
-            for row in rows {
-                let value = row.get(index)?;
-                if value.is_null() {
-                    continue;
-                }
-                if value.data_type() != *ty {
-                    return None;
-                }
-                let n = value.as_integer()?;
-                range = Some(range.map_or((n, n), |(lo, hi)| (lo.min(n), hi.max(n))));
-            }
-            range
-        }
-        TableScan(spec) => {
-            // Scan filters are advisory. Only the source can certify a bound.
-            let stats = stats?;
-            let i = match &spec.projection {
-                Some(indices) => *indices.get(index)?,
-                None => index,
-            };
-            let field = spec.schema.fields.get(i)?;
-            if spec
-                .schema
-                .fields
-                .iter()
-                .enumerate()
-                .any(|(j, f)| i != j && f.name == field.name)
-            {
-                return None;
-            }
-            stats.integer_bounds(&spec.table_name, &field.name)
-        }
-        Filter { input, predicate } => {
-            let ptr = std::ptr::from_ref(plan) as usize;
-            let restriction = filter_slot_restriction(ptr, predicate, input, index, cache);
-            intersect(child(input, index, cache), restriction)
-        }
-        Project { input, exprs, .. } => {
-            let expr = exprs.get(index)?;
-            if let Some(i) = slot(unalias(expr), &input.schema_ref()) {
-                child(input, i, cache)
-            } else {
-                bounds(expr, input, definitions, stats, cache)
-            }
-        }
-        Aggregate {
-            input,
-            group_exprs,
-            grouping_sets,
-            aggr_exprs,
-            default_groups,
-            ..
-        } if default_groups.is_empty() && grouping_sets.is_empty() => {
-            if let Some(expr) = group_exprs.get(index) {
-                return bounds(expr, input, definitions, stats, cache);
-            }
-            let Expr::Aggregate { func, args, .. } =
-                unalias(aggr_exprs.get(index - group_exprs.len())?)
-            else {
-                return None;
-            };
-            match (func, args.as_slice()) {
-                (goose_ir::AggFunc::Min | goose_ir::AggFunc::Max, [arg]) => {
-                    bounds(arg, input, definitions, stats, cache)
-                }
-                (goose_ir::AggFunc::Count, _) => Some((0, row_bound(input, stats)?)),
-                _ => None,
-            }
-        }
-        Window {
-            input,
-            window_exprs,
-            partition_limit,
-            ..
-        } => {
-            let inputs = input.schema_ref().len();
-            if index < inputs {
-                return child(input, index, cache);
-            }
-            let func = window_exprs.get(index - inputs)?.func;
-            if func.is_rank() {
-                let limit = partition_limit
-                    .filter(|_| goose_ir::WindowExpr::prefix_function(window_exprs) == Some(func));
-                let upper = limit
-                    .map(|n| n as i128)
-                    .or_else(|| row_bound(input, stats))?;
-                Some((1, upper))
-            } else if func == goose_ir::WindowFunc::Count {
-                Some((0, row_bound(input, stats)?))
-            } else {
-                None
-            }
-        }
-        Sort { input, .. } | Limit { input, .. } => child(input, index, cache),
-        Join {
-            left,
-            right,
-            kind,
-            condition,
-            ..
-        } => {
-            let join_type = kind.non_asof_join_type()?;
-            let (input, i) = join_source(join_type, left, right, index)?;
-            let mut bound = child(input, i, cache);
-            if join_type == JoinType::LeftSemi
-                && let Some(expr) = condition
-            {
-                let (ls, rs) = (left.schema_ref(), right.schema_ref());
-                for term in goose_ir::split_conjunction(expr.clone()) {
-                    if let Expr::BinaryExpr {
-                        left: l,
-                        op: BinaryOp::IsNotDistinctFrom,
-                        right: r,
-                        ..
-                    } = &term
-                        && let Some((l_idx, r_idx)) =
-                            goose_ir::properties::equal_slots(l, r, &ls, &rs)
-                                .or_else(|| goose_ir::properties::equal_slots(r, l, &ls, &rs))
-                        && l_idx == i
-                    {
-                        bound = intersect(bound, child(right, r_idx, cache));
-                    }
-                }
-            }
-            bound
-        }
-        Union { inputs, .. } => {
-            let mut inputs = inputs.iter();
-            let first = child(inputs.next()?, index, cache)?;
-            inputs.try_fold(first, |(lo, hi), branch| {
-                let (a, b) = child(branch, index, cache)?;
-                Some((lo.min(a), hi.max(b)))
-            })
-        }
-        WithCtes { ctes, body } => {
-            let mut local = definitions.clone();
-            for def in ctes {
-                if local.insert(def.id, &def.plan).is_some() {
-                    return None;
-                }
-            }
-            column_bounds(body, index, &local, stats, cache)
-        }
-        CteRef { id, schema } => {
-            let def = *definitions.get(id)?;
-            let slots = cache
-                .replay_slots
-                .entry(std::ptr::from_ref(plan) as usize)
-                .or_insert_with(|| {
-                    let producer = cache
-                        .producer_schemas
-                        .entry(std::ptr::from_ref(def) as usize)
-                        .or_insert_with(|| def.schema());
-                    cte_replay_slots(producer, schema)
-                });
-            let source = (*slots.get(index)?)?;
-            child(def, source, cache)
-        }
-        _ => None,
-    }
-}
-
-fn row_bound(input: &LogicalPlan, stats: Option<&dyn StatisticsProvider>) -> Option<i128> {
-    let rows = estimate_with_evidence(input, stats, &HashMap::new(), |_| None);
-    let limit = rows.output.upper_bound()?;
-    // Only use exactly representable integer bounds.
-    (0.0..(1_u64 << 53) as f64)
-        .contains(&limit)
-        .then_some(limit.ceil() as i128)
 }
 
 pub(in crate::rules) fn may_invert(predicate: &Expr, schema: &Schema, exprs: &[Expr]) -> bool {
@@ -645,10 +251,12 @@ pub(super) fn date_offset<'a>(
 mod tests {
     use goose_ir::CteDef;
     use goose_ir::Field;
+    use goose_ir::JoinType;
     use goose_ir::TableScanSpec;
     use goose_ir::col;
     use goose_ir::col_ref;
     use goose_ir::lit;
+    use goose_ir::properties::SchemaSlotIndex;
 
     use super::*;
     use crate::OptimizerRule;

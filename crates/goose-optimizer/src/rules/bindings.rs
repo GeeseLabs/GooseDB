@@ -41,7 +41,7 @@ pub(super) fn column_id(e: &Expr) -> Option<ColumnId> {
     }
 }
 
-pub(super) fn unalias(e: &Expr) -> &Expr {
+pub(crate) fn unalias(e: &Expr) -> &Expr {
     if let Expr::Alias { expr, .. } = e {
         expr
     } else {
@@ -111,7 +111,7 @@ pub(super) fn count_slot_fields(_n: usize) {
     TEST_SLOT_FIELDS.set(TEST_SLOT_FIELDS.get() + _n);
 }
 
-pub(super) fn slot(e: &Expr, schema: &Schema) -> Option<usize> {
+pub(crate) fn slot(e: &Expr, schema: &Schema) -> Option<usize> {
     count_slot_fields(schema.len());
     goose_ir::properties::column_slot(e, schema)
 }
@@ -122,7 +122,7 @@ pub(super) fn resolved_col_ref(schema: &Schema, i: usize) -> Option<Expr> {
 }
 
 /// Return the only slot referenced, rejecting unresolved or mixed inputs.
-pub(super) fn single_slot(expr: &Expr, resolve: impl Fn(&Expr) -> Option<usize>) -> Option<usize> {
+pub(crate) fn single_slot(expr: &Expr, resolve: impl Fn(&Expr) -> Option<usize>) -> Option<usize> {
     let mut found = None;
     let invalid = expr.any_expr(&mut |e| {
         if !matches!(e, Expr::Column { .. }) {

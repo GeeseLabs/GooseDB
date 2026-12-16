@@ -1411,3 +1411,170 @@ fn negative_guard_join_condition_fallible_prefix_blocks_key_hoist() {
         rendered
     );
 }
+
+#[test]
+fn positive_algebra_equiv_basis_and_bounded_offset_reorder() {
+    struct BoundedStats;
+    impl goose_ir::StatisticsProvider for BoundedStats {
+        fn table_stats(&self, table: &str) -> Option<goose_ir::TableStatistics> {
+            let rows = match table {
+                "big" => 100_000,
+                "mid" => 5_000,
+                "small" => 50,
+                _ => return None,
+            };
+            Some(goose_ir::TableStatistics {
+                num_rows: Some(goose_ir::stats::Estimate::Exact {
+                    value: rows,
+                    source: goose_ir::stats::Provenance::Catalog,
+                }),
+                total_byte_size: None,
+            })
+        }
+
+        fn integer_bounds(&self, _table: &str, col: &str) -> Option<(i128, i128)> {
+            (col == "sv" || col == "bv").then_some((0, 1_000))
+        }
+    }
+
+    let big = bound_scan(
+        "big",
+        &[
+            (1, "bk", DataType::Int64, false),
+            (2, "bv", DataType::Int64, false),
+        ],
+    );
+    let mid = bound_scan("mid", &[(3, "mk", DataType::Int64, false)]);
+    let small = bound_scan(
+        "small",
+        &[
+            (4, "sk", DataType::Int64, false),
+            (5, "sv", DataType::Int64, false),
+        ],
+    );
+    let bk = col_with_id(ColumnId(1), None, "bk", DataType::Int64);
+    let bv = col_with_id(ColumnId(2), None, "bv", DataType::Int64);
+    let mk = col_with_id(ColumnId(3), None, "mk", DataType::Int64);
+    let sk = col_with_id(ColumnId(4), None, "sk", DataType::Int64);
+    let sv = col_with_id(ColumnId(5), None, "sv", DataType::Int64);
+
+    let bm_schema = big.schema().merge(&mid.schema());
+    let bm = LogicalPlan::Join {
+        left: Box::new(big),
+        right: Box::new(mid),
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
+        condition: Some(bk.eq(mk.clone())),
+        schema: bm_schema.clone(),
+    };
+    let root_schema = bm_schema.merge(&small.schema());
+    let plan = LogicalPlan::Join {
+        left: Box::new(bm),
+        right: Box::new(small),
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
+        condition: Some(mk.eq(sk).and(bv.eq(sv + lit(1_i64)))),
+        schema: root_schema,
+    };
+
+    let options = TraceOptions::default().with_facts(true).with_verify(true);
+    let result = Optimizer::new()
+        .optimize_with_trace_options(plan, Some(&BoundedStats), &options)
+        .unwrap();
+    assert!(!result.has_verify_errors(), "unexpected verify failure");
+    assert!(
+        result.join_trace.contains("chosen tree="),
+        "bounded integer offset and equivalence basis must enable join reorder:\n{}",
+        result.join_trace
+    );
+    let rendered = result.render_trace(&options);
+    insta::assert_snapshot!(
+        "positive_algebra_equiv_basis_and_bounded_offset_reorder",
+        rendered
+    );
+}
+
+#[test]
+fn negative_guard_algebra_unbounded_offset_blocks_reorder() {
+    struct OutOfRangeStats;
+    impl goose_ir::StatisticsProvider for OutOfRangeStats {
+        fn table_stats(&self, table: &str) -> Option<goose_ir::TableStatistics> {
+            let rows = match table {
+                "big" => 100_000,
+                "mid" => 5_000,
+                "small" => 50,
+                _ => return None,
+            };
+            Some(goose_ir::TableStatistics {
+                num_rows: Some(goose_ir::stats::Estimate::Exact {
+                    value: rows,
+                    source: goose_ir::stats::Provenance::Catalog,
+                }),
+                total_byte_size: None,
+            })
+        }
+
+        fn integer_bounds(&self, _table: &str, col: &str) -> Option<(i128, i128)> {
+            // Out-of-range for Int8 ([-128, 127]) so checked_integer_bound must reject.
+            (col == "sv").then_some((-129, 10))
+        }
+    }
+
+    let big = bound_scan(
+        "big",
+        &[
+            (1, "bk", DataType::Int64, false),
+            (2, "bv", DataType::Int8, false),
+        ],
+    );
+    let mid = bound_scan("mid", &[(3, "mk", DataType::Int64, false)]);
+    let small = bound_scan(
+        "small",
+        &[
+            (4, "sk", DataType::Int64, false),
+            (5, "sv", DataType::Int8, false),
+        ],
+    );
+    let bk = col_with_id(ColumnId(1), None, "bk", DataType::Int64);
+    let bv = col_with_id(ColumnId(2), None, "bv", DataType::Int8);
+    let mk = col_with_id(ColumnId(3), None, "mk", DataType::Int64);
+    let sk = col_with_id(ColumnId(4), None, "sk", DataType::Int64);
+    let sv = col_with_id(ColumnId(5), None, "sv", DataType::Int8);
+
+    let bm_schema = big.schema().merge(&mid.schema());
+    let bm = LogicalPlan::Join {
+        left: Box::new(big),
+        right: Box::new(mid),
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
+        condition: Some(bk.eq(mk.clone())),
+        schema: bm_schema.clone(),
+    };
+    let root_schema = bm_schema.merge(&small.schema());
+    let plan = LogicalPlan::Join {
+        left: Box::new(bm),
+        right: Box::new(small),
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
+        condition: Some(mk.eq(sk).and(bv.eq(sv + lit(1_i8)))),
+        schema: root_schema,
+    };
+
+    let options = TraceOptions::default()
+        .with_facts(true)
+        .with_verify(true)
+        .with_why_not("JoinReorder");
+    let result = Optimizer::new()
+        .optimize_with_trace_options(plan, Some(&OutOfRangeStats), &options)
+        .unwrap();
+    assert!(!result.has_verify_errors(), "unexpected verify failure");
+    assert!(
+        result
+            .join_trace
+            .contains("reason=fallible join expression"),
+        "out-of-range Int8 stats must reject join reorder:\n{}",
+        result.join_trace
+    );
+    let rendered = result.render_trace(&options);
+    assert!(rendered.contains("JoinReorder (unchanged) -- why-not:"));
+    insta::assert_snapshot!(
+        "negative_guard_algebra_unbounded_offset_blocks_reorder",
+        rendered
+    );
+}

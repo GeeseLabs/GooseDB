@@ -57,7 +57,7 @@ pub(super) fn contains_cte(plan: &LogicalPlan) -> bool {
 
 /// Visit only the expressions directly attached to `plan` (without recursing into relational
 /// child plans), invoking `f` for each nested subquery plan found inside those expressions.
-pub(super) fn visit_direct_subqueries(plan: &LogicalPlan, f: &mut impl FnMut(&LogicalPlan)) {
+pub(crate) fn visit_direct_subqueries(plan: &LogicalPlan, f: &mut impl FnMut(&LogicalPlan)) {
     plan.any_direct_expr(&mut |expr| {
         match expr {
             Expr::ScalarSubquery(sub)
@@ -446,7 +446,7 @@ impl OptimizerRule for InlineCte {
             return Ok((plan, false));
         }
 
-        let analysis = super::equivalence::CteBlockAnalysis::analyze(&plan);
+        let analysis = crate::algebra::CteBlockAnalysis::analyze(&plan);
         let mut uses = HashMap::new();
         visit_reachable(&plan, &mut uses, &mut |_| {});
 
@@ -1640,10 +1640,9 @@ impl OptimizerRule for SharedCteFilters {
                 Ok(out.plan)
             })?;
             let safe = children_safe
-                && filter_safe.unwrap_or_else(|| {
-                    super::equivalence::node_is_infallible(&children.data, scope)
-                });
-            let props = super::equivalence::derive_node_props(&children.data, scope, child_props);
+                && filter_safe
+                    .unwrap_or_else(|| crate::algebra::node_is_infallible(&children.data, scope));
+            let props = crate::algebra::derive_node_props(&children.data, scope, child_props);
             Ok(PushSharedOut {
                 plan: children,
                 props,

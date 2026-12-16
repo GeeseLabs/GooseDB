@@ -202,12 +202,10 @@ WithCtesExec
 └─ Body:
    └─ SortExec: [d_week_seq1 ASC NULLS FIRST]
       └─ ProjectExec
-         └─ HashJoinExec (Inner): on=[d_week_seq1 = (d_week_seq2 - 53)], pruned_cols=(8+7), build=right
-            ├─ ProjectExec
-            │  └─ HashJoinExec (Inner): on=[d_week_seq = d_week_seq], pruned_cols=(8+0), build=right
-            │     ├─ CteRefExec 1
-            │     └─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_year = 2001)]
-            └─ ProjectExec
+         └─ HashJoinExec (Inner): on=[d_week_seq = d_week_seq], pruned_cols=(0+15), build=right
+            ├─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_year = 2001)]
+            └─ HashJoinExec (Inner): on=[d_week_seq = (d_week_seq - 53)], pruned_cols=(8+7), build=right
+               ├─ CteRefExec 1
                └─ HashJoinExec (Inner): on=[d_week_seq = d_week_seq], pruned_cols=(8+0), build=right
                   ├─ CteRefExec 1
                   └─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_year = 2002)]
@@ -233,18 +231,16 @@ WithCtesExec
    └─ SortExec: [d_week_seq1 ASC NULLS FIRST]
       └─ ShuffleExchangeExec: Single
          └─ ProjectExec
-            └─ HashJoinExec (Inner): on=[d_week_seq1 = (d_week_seq2 - 53)], pruned_cols=(8+7), build=right
-               ├─ ProjectExec
-               │  └─ HashJoinExec (Inner): on=[d_week_seq = d_week_seq], pruned_cols=(8+0), build=right
-               │     ├─ CteRefExec 1
-               │     └─ ShuffleExchangeExec: Broadcast
-               │        └─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_year = 2001)]
+            └─ HashJoinExec (Inner): on=[d_week_seq = d_week_seq], pruned_cols=(0+15), build=right
+               ├─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_year = 2001)]
                └─ ShuffleExchangeExec: Broadcast
-                  └─ ProjectExec
-                     └─ HashJoinExec (Inner): on=[d_week_seq = d_week_seq], pruned_cols=(8+0), build=right
-                        ├─ CteRefExec 1
-                        └─ ShuffleExchangeExec: Broadcast
-                           └─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_year = 2002)]
+                  └─ HashJoinExec (Inner): on=[d_week_seq = (d_week_seq - 53)], pruned_cols=(8+7), build=right
+                     ├─ CteRefExec 1
+                     └─ ShuffleExchangeExec: Broadcast
+                        └─ HashJoinExec (Inner): on=[d_week_seq = d_week_seq], pruned_cols=(8+0), build=right
+                           ├─ CteRefExec 1
+                           └─ ShuffleExchangeExec: Broadcast
+                              └─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_year = 2002)]
 ---- physical plan, workers=16
 WithCtesExec
 ├─ SharedCteExec 1:
@@ -267,18 +263,16 @@ WithCtesExec
    └─ SortExec: [d_week_seq1 ASC NULLS FIRST]
       └─ ShuffleExchangeExec: Single
          └─ ProjectExec
-            └─ HashJoinExec (Inner): on=[d_week_seq1 = (d_week_seq2 - 53)], pruned_cols=(8+7), build=right
-               ├─ ProjectExec
-               │  └─ HashJoinExec (Inner): on=[d_week_seq = d_week_seq], pruned_cols=(8+0), build=right
-               │     ├─ CteRefExec 1
-               │     └─ ShuffleExchangeExec: Broadcast
-               │        └─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_year = 2001)]
+            └─ HashJoinExec (Inner): on=[d_week_seq = d_week_seq], pruned_cols=(0+15), build=right
+               ├─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_year = 2001)]
                └─ ShuffleExchangeExec: Broadcast
-                  └─ ProjectExec
-                     └─ HashJoinExec (Inner): on=[d_week_seq = d_week_seq], pruned_cols=(8+0), build=right
-                        ├─ CteRefExec 1
-                        └─ ShuffleExchangeExec: Broadcast
-                           └─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_year = 2002)]
+                  └─ HashJoinExec (Inner): on=[d_week_seq = (d_week_seq - 53)], pruned_cols=(8+7), build=right
+                     ├─ CteRefExec 1
+                     └─ ShuffleExchangeExec: Broadcast
+                        └─ HashJoinExec (Inner): on=[d_week_seq = d_week_seq], pruned_cols=(8+0), build=right
+                           ├─ CteRefExec 1
+                           └─ ShuffleExchangeExec: Broadcast
+                              └─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_year = 2002)]
 
 == DS03
 SELECT dt.d_year,
@@ -8220,15 +8214,14 @@ WithCtesExec
    └─ TopNExec: fetch=100, [(CAST(sum_sales AS Float64) - avg_monthly_sales) ASC NULLS LAST, i_category ASC NULLS LAST, i_brand ASC NULLS LAST, s_store_name ASC NULLS LAST, s_company_name ASC NULLS LAST, d_year ASC NULLS LAST, d_moy ASC NULLS LAST, avg_monthly_sales ASC NULLS LAST, sum_sales ASC NULLS LAST, psum ASC NULLS LAST, nsum ASC NULLS LAST]
       └─ ProjectExec
          └─ FilterExec
-            └─ HashJoinExec (Inner): on=[i_category = i_category, i_brand = i_brand, s_store_name = s_store_name, s_company_name = s_company_name, rn = (rn - 1)], pruned_cols=(8+1), build=right
+            └─ HashJoinExec (Inner): on=[i_category = i_category, i_brand = i_brand, s_store_name = s_store_name, s_company_name = s_company_name, (rn + 1) = rn], pruned_cols=(1+8), build=right
                ├─ ProjectExec
-               │  └─ HashJoinExec (Inner): on=[__probe_0 = i_category, __probe_1 = i_brand, __probe_2 = s_store_name, __probe_3 = s_company_name, (__probe_8 + 1) = rn], pruned_cols=(1+8), build=right
-               │     ├─ ProjectExec
-               │     │  └─ CteRefExec 1
-               │     └─ FilterExec
-               │        └─ CteRefExec 1
-               └─ ProjectExec
-                  └─ CteRefExec 1
+               │  └─ CteRefExec 1
+               └─ HashJoinExec (Inner): on=[i_category = i_category, i_brand = i_brand, s_store_name = s_store_name, s_company_name = s_company_name, (rn - 1) = rn], pruned_cols=(1+8), build=right
+                  ├─ ProjectExec
+                  │  └─ CteRefExec 1
+                  └─ FilterExec
+                     └─ CteRefExec 1
 ---- physical plan, workers=4
 WithCtesExec
 ├─ SharedCteExec 1:
@@ -8256,15 +8249,14 @@ WithCtesExec
       └─ ShuffleExchangeExec: Single
          └─ ProjectExec
             └─ FilterExec
-               └─ HashJoinExec (Inner): on=[i_category = i_category, i_brand = i_brand, s_store_name = s_store_name, s_company_name = s_company_name, rn = (rn - 1)], pruned_cols=(8+1), build=right
+               └─ HashJoinExec (Inner): on=[i_category = i_category, i_brand = i_brand, s_store_name = s_store_name, s_company_name = s_company_name, (rn + 1) = rn], pruned_cols=(1+8), build=right
                   ├─ ProjectExec
-                  │  └─ HashJoinExec (Inner): on=[__probe_0 = i_category, __probe_1 = i_brand, __probe_2 = s_store_name, __probe_3 = s_company_name, (__probe_8 + 1) = rn], pruned_cols=(1+8), build=right
-                  │     ├─ ProjectExec
-                  │     │  └─ CteRefExec 1
-                  │     └─ FilterExec
-                  │        └─ CteRefExec 1
-                  └─ ProjectExec
-                     └─ CteRefExec 1
+                  │  └─ CteRefExec 1
+                  └─ HashJoinExec (Inner): on=[i_category = i_category, i_brand = i_brand, s_store_name = s_store_name, s_company_name = s_company_name, (rn - 1) = rn], pruned_cols=(1+8), build=right
+                     ├─ ProjectExec
+                     │  └─ CteRefExec 1
+                     └─ FilterExec
+                        └─ CteRefExec 1
 ---- physical plan, workers=16
 WithCtesExec
 ├─ SharedCteExec 1:
@@ -8292,15 +8284,14 @@ WithCtesExec
       └─ ShuffleExchangeExec: Single
          └─ ProjectExec
             └─ FilterExec
-               └─ HashJoinExec (Inner): on=[i_category = i_category, i_brand = i_brand, s_store_name = s_store_name, s_company_name = s_company_name, rn = (rn - 1)], pruned_cols=(8+1), build=right
+               └─ HashJoinExec (Inner): on=[i_category = i_category, i_brand = i_brand, s_store_name = s_store_name, s_company_name = s_company_name, (rn + 1) = rn], pruned_cols=(1+8), build=right
                   ├─ ProjectExec
-                  │  └─ HashJoinExec (Inner): on=[__probe_0 = i_category, __probe_1 = i_brand, __probe_2 = s_store_name, __probe_3 = s_company_name, (__probe_8 + 1) = rn], pruned_cols=(1+8), build=right
-                  │     ├─ ProjectExec
-                  │     │  └─ CteRefExec 1
-                  │     └─ FilterExec
-                  │        └─ CteRefExec 1
-                  └─ ProjectExec
-                     └─ CteRefExec 1
+                  │  └─ CteRefExec 1
+                  └─ HashJoinExec (Inner): on=[i_category = i_category, i_brand = i_brand, s_store_name = s_store_name, s_company_name = s_company_name, (rn - 1) = rn], pruned_cols=(1+8), build=right
+                     ├─ ProjectExec
+                     │  └─ CteRefExec 1
+                     └─ FilterExec
+                        └─ CteRefExec 1
 
 == DS48
 SELECT SUM (ss_quantity)
@@ -9668,15 +9659,14 @@ WithCtesExec
    └─ TopNExec: fetch=100, [(CAST(sum_sales AS Float64) - avg_monthly_sales) ASC NULLS FIRST, i_category ASC NULLS LAST, i_brand ASC NULLS LAST, cc_name ASC NULLS LAST, d_year ASC NULLS LAST, d_moy ASC NULLS LAST, avg_monthly_sales ASC NULLS LAST, sum_sales ASC NULLS LAST, psum ASC NULLS LAST, nsum ASC NULLS LAST]
       └─ ProjectExec
          └─ FilterExec
-            └─ HashJoinExec (Inner): on=[i_category = i_category, i_brand = i_brand, cc_name = cc_name, rn = (rn - 1)], pruned_cols=(7+1), build=right
+            └─ HashJoinExec (Inner): on=[i_category = i_category, i_brand = i_brand, cc_name = cc_name, (rn + 1) = rn], pruned_cols=(1+7), build=right
                ├─ ProjectExec
-               │  └─ HashJoinExec (Inner): on=[__probe_0 = i_category, __probe_1 = i_brand, __probe_2 = cc_name, (__probe_7 + 1) = rn], pruned_cols=(1+7), build=right
-               │     ├─ ProjectExec
-               │     │  └─ CteRefExec 1
-               │     └─ FilterExec
-               │        └─ CteRefExec 1
-               └─ ProjectExec
-                  └─ CteRefExec 1
+               │  └─ CteRefExec 1
+               └─ HashJoinExec (Inner): on=[i_category = i_category, i_brand = i_brand, cc_name = cc_name, (rn - 1) = rn], pruned_cols=(1+7), build=right
+                  ├─ ProjectExec
+                  │  └─ CteRefExec 1
+                  └─ FilterExec
+                     └─ CteRefExec 1
 ---- physical plan, workers=4
 WithCtesExec
 ├─ SharedCteExec 1:
@@ -9704,15 +9694,14 @@ WithCtesExec
       └─ ShuffleExchangeExec: Single
          └─ ProjectExec
             └─ FilterExec
-               └─ HashJoinExec (Inner): on=[i_category = i_category, i_brand = i_brand, cc_name = cc_name, rn = (rn - 1)], pruned_cols=(7+1), build=right
+               └─ HashJoinExec (Inner): on=[i_category = i_category, i_brand = i_brand, cc_name = cc_name, (rn + 1) = rn], pruned_cols=(1+7), build=right
                   ├─ ProjectExec
-                  │  └─ HashJoinExec (Inner): on=[__probe_0 = i_category, __probe_1 = i_brand, __probe_2 = cc_name, (__probe_7 + 1) = rn], pruned_cols=(1+7), build=right
-                  │     ├─ ProjectExec
-                  │     │  └─ CteRefExec 1
-                  │     └─ FilterExec
-                  │        └─ CteRefExec 1
-                  └─ ProjectExec
-                     └─ CteRefExec 1
+                  │  └─ CteRefExec 1
+                  └─ HashJoinExec (Inner): on=[i_category = i_category, i_brand = i_brand, cc_name = cc_name, (rn - 1) = rn], pruned_cols=(1+7), build=right
+                     ├─ ProjectExec
+                     │  └─ CteRefExec 1
+                     └─ FilterExec
+                        └─ CteRefExec 1
 ---- physical plan, workers=16
 WithCtesExec
 ├─ SharedCteExec 1:
@@ -9740,15 +9729,14 @@ WithCtesExec
       └─ ShuffleExchangeExec: Single
          └─ ProjectExec
             └─ FilterExec
-               └─ HashJoinExec (Inner): on=[i_category = i_category, i_brand = i_brand, cc_name = cc_name, rn = (rn - 1)], pruned_cols=(7+1), build=right
+               └─ HashJoinExec (Inner): on=[i_category = i_category, i_brand = i_brand, cc_name = cc_name, (rn + 1) = rn], pruned_cols=(1+7), build=right
                   ├─ ProjectExec
-                  │  └─ HashJoinExec (Inner): on=[__probe_0 = i_category, __probe_1 = i_brand, __probe_2 = cc_name, (__probe_7 + 1) = rn], pruned_cols=(1+7), build=right
-                  │     ├─ ProjectExec
-                  │     │  └─ CteRefExec 1
-                  │     └─ FilterExec
-                  │        └─ CteRefExec 1
-                  └─ ProjectExec
-                     └─ CteRefExec 1
+                  │  └─ CteRefExec 1
+                  └─ HashJoinExec (Inner): on=[i_category = i_category, i_brand = i_brand, cc_name = cc_name, (rn - 1) = rn], pruned_cols=(1+7), build=right
+                     ├─ ProjectExec
+                     │  └─ CteRefExec 1
+                     └─ FilterExec
+                        └─ CteRefExec 1
 
 == DS58
 WITH ss_items AS
@@ -10079,19 +10067,17 @@ WithCtesExec
 └─ Body:
    └─ TopNExec: fetch=100, [s_store_name1 ASC NULLS FIRST, s_store_id1 ASC NULLS FIRST, d_week_seq1 ASC NULLS FIRST]
       └─ ProjectExec
-         └─ HashJoinExec (Inner): on=[s_store_id1 = s_store_id2, d_week_seq1 = (d_week_seq2 - 52)], pruned_cols=(10+7), build=right
-            ├─ ProjectExec
-            │  └─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk], pruned_cols=(8+2), build=right
-            │     ├─ HashJoinExec (Inner): on=[d_week_seq = d_week_seq], pruned_cols=(9+0), build=right
-            │     │  ├─ CteRefExec 1
-            │     │  └─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_month_seq BETWEEN 1212 AND 1223)]
-            │     └─ MorselScanExec: store projection=[s_store_sk, s_store_id, s_store_name]
-            └─ ProjectExec
-               └─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk], pruned_cols=(8+1), build=right
-                  ├─ HashJoinExec (Inner): on=[d_week_seq = d_week_seq], pruned_cols=(9+0), build=right
-                  │  ├─ CteRefExec 1
-                  │  └─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_month_seq BETWEEN 1224 AND 1235)]
-                  └─ MorselScanExec: store projection=[s_store_sk, s_store_id]
+         └─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk, ss_store_sk = s_store_sk], pruned_cols=(15+2), build=right
+            ├─ HashJoinExec (Inner): on=[d_week_seq = (d_week_seq - 52)], pruned_cols=(9+8), build=right
+            │  ├─ HashJoinExec (Inner): on=[d_week_seq = d_week_seq], pruned_cols=(9+0), build=right
+            │  │  ├─ CteRefExec 1
+            │  │  └─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_month_seq BETWEEN 1212 AND 1223)]
+            │  └─ HashJoinExec (Inner): on=[d_week_seq = d_week_seq], pruned_cols=(9+0), build=right
+            │     ├─ CteRefExec 1
+            │     └─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_month_seq BETWEEN 1224 AND 1235)]
+            └─ HashJoinExec (Inner): on=[s_store_id = s_store_id], pruned_cols=(3+1), build=right
+               ├─ MorselScanExec: store projection=[s_store_sk, s_store_id, s_store_name]
+               └─ MorselScanExec: store projection=[s_store_sk, s_store_id]
 ---- physical plan, workers=4
 WithCtesExec
 ├─ SharedCteExec 1:
@@ -10108,27 +10094,23 @@ WithCtesExec
 └─ Body:
    └─ TopNExec: fetch=100, [s_store_name1 ASC NULLS FIRST, s_store_id1 ASC NULLS FIRST, d_week_seq1 ASC NULLS FIRST]
       └─ ShuffleExchangeExec: Single
-         └─ TopNExec: fetch=100, [s_store_name1 ASC NULLS FIRST, s_store_id1 ASC NULLS FIRST, d_week_seq1 ASC NULLS FIRST]
-            └─ ProjectExec
-               └─ HashJoinExec (Inner): on=[s_store_id1 = s_store_id2, d_week_seq1 = (d_week_seq2 - 52)], pruned_cols=(10+7), build=right
-                  ├─ ShuffleExchangeExec: Hash([s_store_id1, d_week_seq1], 4)
-                  │  └─ ProjectExec
-                  │     └─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk], pruned_cols=(8+2), build=right
-                  │        ├─ HashJoinExec (Inner): on=[d_week_seq = d_week_seq], pruned_cols=(9+0), build=right
-                  │        │  ├─ CteRefExec 1
-                  │        │  └─ ShuffleExchangeExec: Broadcast
-                  │        │     └─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_month_seq BETWEEN 1212 AND 1223)]
-                  │        └─ ShuffleExchangeExec: Broadcast
-                  │           └─ MorselScanExec: store projection=[s_store_sk, s_store_id, s_store_name]
-                  └─ ShuffleExchangeExec: Hash([s_store_id2, (d_week_seq2 - 52)], 4)
-                     └─ ProjectExec
-                        └─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk], pruned_cols=(8+1), build=right
-                           ├─ HashJoinExec (Inner): on=[d_week_seq = d_week_seq], pruned_cols=(9+0), build=right
-                           │  ├─ CteRefExec 1
-                           │  └─ ShuffleExchangeExec: Broadcast
-                           │     └─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_month_seq BETWEEN 1224 AND 1235)]
-                           └─ ShuffleExchangeExec: Broadcast
-                              └─ MorselScanExec: store projection=[s_store_sk, s_store_id]
+         └─ ProjectExec
+            └─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk, ss_store_sk = s_store_sk], pruned_cols=(15+2), build=right
+               ├─ HashJoinExec (Inner): on=[d_week_seq = (d_week_seq - 52)], pruned_cols=(9+8), build=right
+               │  ├─ HashJoinExec (Inner): on=[d_week_seq = d_week_seq], pruned_cols=(9+0), build=right
+               │  │  ├─ CteRefExec 1
+               │  │  └─ ShuffleExchangeExec: Broadcast
+               │  │     └─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_month_seq BETWEEN 1212 AND 1223)]
+               │  └─ ShuffleExchangeExec: Broadcast
+               │     └─ HashJoinExec (Inner): on=[d_week_seq = d_week_seq], pruned_cols=(9+0), build=right
+               │        ├─ CteRefExec 1
+               │        └─ ShuffleExchangeExec: Broadcast
+               │           └─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_month_seq BETWEEN 1224 AND 1235)]
+               └─ ShuffleExchangeExec: Broadcast
+                  └─ HashJoinExec (Inner): on=[s_store_id = s_store_id], pruned_cols=(3+1), build=right
+                     ├─ MorselScanExec: store projection=[s_store_sk, s_store_id, s_store_name]
+                     └─ ShuffleExchangeExec: Broadcast
+                        └─ MorselScanExec: store projection=[s_store_sk, s_store_id]
 ---- physical plan, workers=16
 WithCtesExec
 ├─ SharedCteExec 1:
@@ -10145,27 +10127,23 @@ WithCtesExec
 └─ Body:
    └─ TopNExec: fetch=100, [s_store_name1 ASC NULLS FIRST, s_store_id1 ASC NULLS FIRST, d_week_seq1 ASC NULLS FIRST]
       └─ ShuffleExchangeExec: Single
-         └─ TopNExec: fetch=100, [s_store_name1 ASC NULLS FIRST, s_store_id1 ASC NULLS FIRST, d_week_seq1 ASC NULLS FIRST]
-            └─ ProjectExec
-               └─ HashJoinExec (Inner): on=[s_store_id1 = s_store_id2, d_week_seq1 = (d_week_seq2 - 52)], pruned_cols=(10+7), build=right
-                  ├─ ShuffleExchangeExec: Hash([s_store_id1, d_week_seq1], 16)
-                  │  └─ ProjectExec
-                  │     └─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk], pruned_cols=(8+2), build=right
-                  │        ├─ HashJoinExec (Inner): on=[d_week_seq = d_week_seq], pruned_cols=(9+0), build=right
-                  │        │  ├─ CteRefExec 1
-                  │        │  └─ ShuffleExchangeExec: Broadcast
-                  │        │     └─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_month_seq BETWEEN 1212 AND 1223)]
-                  │        └─ ShuffleExchangeExec: Broadcast
-                  │           └─ MorselScanExec: store projection=[s_store_sk, s_store_id, s_store_name]
-                  └─ ShuffleExchangeExec: Hash([s_store_id2, (d_week_seq2 - 52)], 16)
-                     └─ ProjectExec
-                        └─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk], pruned_cols=(8+1), build=right
-                           ├─ HashJoinExec (Inner): on=[d_week_seq = d_week_seq], pruned_cols=(9+0), build=right
-                           │  ├─ CteRefExec 1
-                           │  └─ ShuffleExchangeExec: Broadcast
-                           │     └─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_month_seq BETWEEN 1224 AND 1235)]
-                           └─ ShuffleExchangeExec: Broadcast
-                              └─ MorselScanExec: store projection=[s_store_sk, s_store_id]
+         └─ ProjectExec
+            └─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk, ss_store_sk = s_store_sk], pruned_cols=(15+2), build=right
+               ├─ HashJoinExec (Inner): on=[d_week_seq = (d_week_seq - 52)], pruned_cols=(9+8), build=right
+               │  ├─ HashJoinExec (Inner): on=[d_week_seq = d_week_seq], pruned_cols=(9+0), build=right
+               │  │  ├─ CteRefExec 1
+               │  │  └─ ShuffleExchangeExec: Broadcast
+               │  │     └─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_month_seq BETWEEN 1212 AND 1223)]
+               │  └─ ShuffleExchangeExec: Broadcast
+               │     └─ HashJoinExec (Inner): on=[d_week_seq = d_week_seq], pruned_cols=(9+0), build=right
+               │        ├─ CteRefExec 1
+               │        └─ ShuffleExchangeExec: Broadcast
+               │           └─ MorselScanExec: date_dim projection=[d_week_seq], filters=[(d_month_seq BETWEEN 1224 AND 1235)]
+               └─ ShuffleExchangeExec: Broadcast
+                  └─ HashJoinExec (Inner): on=[s_store_id = s_store_id], pruned_cols=(3+1), build=right
+                     ├─ MorselScanExec: store projection=[s_store_sk, s_store_id, s_store_name]
+                     └─ ShuffleExchangeExec: Broadcast
+                        └─ MorselScanExec: store projection=[s_store_sk, s_store_id]
 
 == DS60
 WITH ss AS
