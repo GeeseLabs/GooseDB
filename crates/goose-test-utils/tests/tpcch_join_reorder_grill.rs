@@ -339,13 +339,20 @@ fn only_root_residuals_can_follow_the_rebuilt_product() {
         let LogicalPlan::Project { input, .. } = &mut ab else {
             panic!()
         };
-        let LogicalPlan::Join { filter, schema, .. } = input.as_mut() else {
+        let LogicalPlan::Join {
+            condition, schema, ..
+        } = input.as_mut()
+        else {
             panic!()
         };
         if lower {
             let a = col_ref(schema.field(0));
             let b = col_ref(schema.field(1));
-            *filter = Some(binary(lit(1_i64), BinaryOp::IntDiv, a - b).eq(lit(1_i64)));
+            let fallible = binary(lit(1_i64), BinaryOp::IntDiv, a - b).eq(lit(1_i64));
+            *condition = Some(match condition.take() {
+                Some(prev) => prev.and(fallible),
+                None => fallible,
+            });
         }
         let product = input.as_ref().clone();
         let x = col_ref(ab.schema_ref().field(1));
@@ -361,8 +368,7 @@ fn only_root_residuals_can_follow_the_rebuilt_product() {
             left: Box::new(ab),
             right: Box::new(c),
             kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-            on: vec![(x, ck)],
-            filter: Some(predicate),
+            condition: Some(x.eq(ck).and(predicate)),
             schema,
         };
         let mut prepared = optimizer
@@ -416,8 +422,7 @@ fn alias_and_sibling_keep_distinct_values_by_column_id() {
         left: Box::new(left),
         right: Box::new(right),
         kind: goose_ir::JoinKind::Regular(join_type),
-        on,
-        filter: None,
+        condition: goose_ir::join_condition(on, None),
     };
     let a = field("a");
     let d = field("d");

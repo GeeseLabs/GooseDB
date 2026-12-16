@@ -207,12 +207,11 @@ fn rejects_non_boolean_predicates() {
         left: Box::new(scan()),
         right: Box::new(scan()),
         kind: JoinType::LeftSemi.into(),
-        on: vec![(col_ref(&a), col_ref(&b))],
-        filter: Some(col_ref(&b)),
+        condition: Some(col_ref(&a).eq(col_ref(&b)).and(col_ref(&b))),
         schema: Schema::new(fields().to_vec()),
     };
     let error = join.verify(Phase::Bound).unwrap_err();
-    assert_eq!(error.path, "Join(LeftSemi) > filter");
+    assert_eq!(error.path, "Join(LeftSemi) > condition");
 }
 
 #[test]
@@ -224,8 +223,7 @@ fn rejects_incomparable_join_keys() {
         left: Box::new(scan()),
         right: Box::new(right),
         kind: JoinType::LeftSemi.into(),
-        on: vec![(col_ref(&a), col_ref(&flag))],
-        filter: None,
+        condition: Some(col_ref(&a).eq(col_ref(&flag))),
         schema: Schema::new(fields().to_vec()),
     };
     assert_eq!(

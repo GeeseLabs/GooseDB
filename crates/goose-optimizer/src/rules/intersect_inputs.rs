@@ -69,23 +69,21 @@ fn is_row_distinct_aggregate(plan: &LogicalPlan) -> bool {
 fn is_null_safe_intersect_join(plan: &LogicalPlan) -> bool {
     let LogicalPlan::Join {
         kind: JoinKind::Regular(JoinType::LeftSemi),
-        on,
-        filter: Some(filter),
+        condition: Some(condition),
         ..
     } = plan
     else {
         return false;
     };
-    on.is_empty()
-        && split_conjunction(filter.clone()).iter().all(|term| {
-            matches!(
-                term,
-                Expr::BinaryExpr {
-                    op: BinaryOp::IsNotDistinctFrom,
-                    ..
-                }
-            )
-        })
+    split_conjunction(condition.clone()).iter().all(|term| {
+        matches!(
+            term,
+            Expr::BinaryExpr {
+                op: BinaryOp::IsNotDistinctFrom,
+                ..
+            }
+        )
+    })
 }
 
 fn try_shrink_input(input: &mut LogicalPlan, stats: &dyn StatisticsProvider) -> bool {
@@ -213,8 +211,7 @@ mod tests {
             left: Box::new(left),
             right: Box::new(right),
             kind: JoinKind::Regular(join_type),
-            on: vec![],
-            filter: Some(binary(
+            condition: Some(binary(
                 col_ref(ls.field(0)),
                 BinaryOp::IsNotDistinctFrom,
                 col_ref(rs.field(0)),

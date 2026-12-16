@@ -73,8 +73,7 @@ fn positive_equivalence_and_pushdown_trace_snapshot() {
         left: Box::new(left),
         right: Box::new(right),
         kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-        on: vec![(o_cust.clone(), c_id.clone())],
-        filter: None,
+        condition: Some(o_cust.clone().eq(c_id.clone())),
         schema: join_schema,
     };
     let filtered = LogicalPlan::Filter {
@@ -131,8 +130,7 @@ fn negative_guard_why_not_left_join_without_unique_key_snapshot() {
         left: Box::new(left),
         right: Box::new(right),
         kind: goose_ir::JoinKind::Regular(JoinType::Left),
-        on: vec![(k.clone(), rk)],
-        filter: None,
+        condition: Some(k.clone().eq(rk)),
         schema: join_schema,
     };
     let projected = LogicalPlan::Project {
@@ -335,8 +333,7 @@ fn positive_cte_ref_ssa_self_join_equivalence_snapshot() {
         left: Box::new(c1),
         right: Box::new(c2),
         kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-        on: vec![(c1_k.clone(), c2_k)],
-        filter: None,
+        condition: Some(c1_k.clone().eq(c2_k)),
         schema: c1_schema.merge(&c2_schema),
     };
     let filtered = LogicalPlan::Filter {
@@ -469,8 +466,7 @@ fn positive_same_name_distinct_column_ids_pushdown_and_pruning_snapshot() {
         left: Box::new(left.clone()),
         right: Box::new(right.clone()),
         kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-        on: vec![(a_k.clone(), b_k)],
-        filter: None,
+        condition: Some(a_k.clone().eq(b_k)),
         schema: left.schema().merge(&right.schema()),
     };
     let filtered = LogicalPlan::Filter {
@@ -530,8 +526,7 @@ fn negative_guard_same_name_distinct_column_ids_left_join_snapshot() {
         left: Box::new(left),
         right: Box::new(right),
         kind: goose_ir::JoinKind::Regular(JoinType::Left),
-        on: vec![(a_k.clone(), b_k)],
-        filter: None,
+        condition: Some(a_k.clone().eq(b_k)),
         schema: join_schema,
     };
     let filtered = LogicalPlan::Filter {
@@ -865,11 +860,14 @@ fn positive_asof_join_left_predicate_pushdown_and_pruning() {
             col_with_id(ColumnId(6), None, "r_ts", DataType::Int64),
             goose_ir::AsofMatchOp::GtEq,
         ),
-        on: vec![(
-            col_with_id(ColumnId(1), None, "sym", DataType::Int64),
-            col_with_id(ColumnId(5), None, "r_sym", DataType::Int64),
-        )],
-        filter: None,
+        condition: Some(
+            col_with_id(ColumnId(1), None, "sym", DataType::Int64).eq(col_with_id(
+                ColumnId(5),
+                None,
+                "r_sym",
+                DataType::Int64,
+            )),
+        ),
         schema: join_schema.clone(),
     };
     let filtered = LogicalPlan::Filter {
@@ -936,11 +934,14 @@ fn negative_guard_asof_join_blocks_right_filter_pushdown_and_reorder() {
             col_with_id(ColumnId(4), None, "r_ts", DataType::Int64),
             goose_ir::AsofMatchOp::GtEq,
         ),
-        on: vec![(
-            col_with_id(ColumnId(1), None, "sym", DataType::Int64),
-            col_with_id(ColumnId(3), None, "r_sym", DataType::Int64),
-        )],
-        filter: None,
+        condition: Some(
+            col_with_id(ColumnId(1), None, "sym", DataType::Int64).eq(col_with_id(
+                ColumnId(3),
+                None,
+                "r_sym",
+                DataType::Int64,
+            )),
+        ),
         schema: join_schema,
     };
     let plan = LogicalPlan::Filter {
@@ -1004,8 +1005,7 @@ fn positive_desugared_intersect_mirrored_filter_and_distinct_elision() {
         left: Box::new(left_distinct),
         right: Box::new(right),
         kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi),
-        on: vec![],
-        filter: Some(key_filter),
+        condition: Some(key_filter),
         schema: ls.clone(),
     };
     let out_schema = Schema::new(vec![
@@ -1097,8 +1097,7 @@ fn negative_guard_null_safe_anti_join_blocks_float_signed_zero_mirror() {
         left: Box::new(left),
         right: Box::new(right),
         kind: goose_ir::JoinKind::Regular(JoinType::LeftAnti),
-        on: vec![],
-        filter: Some(key_filter),
+        condition: Some(key_filter),
         schema: ls,
     };
     let except = LogicalPlan::distinct(join);
@@ -1292,6 +1291,123 @@ fn negative_guard_grouping_sets_blocks_non_invariant_null_pushdown() {
     assert!(rendered.contains("PredicatePushdown (unchanged) -- why-not:"));
     insta::assert_snapshot!(
         "negative_guard_grouping_sets_blocks_non_invariant_null_pushdown",
+        rendered
+    );
+}
+
+#[test]
+fn positive_unified_join_condition_splits_equi_keys_and_pushes_single_side_filter() {
+    let left_schema = Schema::new(vec![
+        Field::new("lk", DataType::Int64, false).with_id(ColumnId(1)),
+        Field::new("lx", DataType::Int64, false).with_id(ColumnId(2)),
+    ]);
+    let right_schema = Schema::new(vec![
+        Field::new("rk", DataType::Int64, false).with_id(ColumnId(3)),
+        Field::new("ry", DataType::Int64, false).with_id(ColumnId(4)),
+    ]);
+    let join_schema = left_schema.merge(&right_schema);
+    let left = LogicalPlan::TableScan(TableScanSpec::new("l", left_schema));
+    let right = LogicalPlan::TableScan(TableScanSpec::new("r", right_schema));
+    let lk = col_with_id(ColumnId(1), None, "lk", DataType::Int64);
+    let lx = col_with_id(ColumnId(2), None, "lx", DataType::Int64);
+    let rk = col_with_id(ColumnId(3), None, "rk", DataType::Int64);
+    let ry = col_with_id(ColumnId(4), None, "ry", DataType::Int64);
+
+    let plan = LogicalPlan::Join {
+        left: Box::new(left),
+        right: Box::new(right),
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
+        condition: Some(lk.clone().eq(rk).and(lk.gt(lit(5_i64))).and(lx.lt(ry))),
+        schema: join_schema,
+    };
+
+    let options = TraceOptions::default().with_facts(true).with_verify(true);
+    let result = Optimizer::new()
+        .optimize_with_trace_options(plan, None, &options)
+        .unwrap();
+    assert!(!result.has_verify_errors(), "unexpected verify failure");
+    let tree = result.plan.display_tree();
+    assert!(
+        tree.contains("on=[lk = rk]") && tree.contains("filter=(lx < ry)"),
+        "expected derived equi-key and residual preserved in display:\n{tree}"
+    );
+    let LogicalPlan::Join { left, right, .. } = &result.plan else {
+        panic!("expected join root:\n{tree}");
+    };
+    assert!(
+        matches!(
+            left.as_ref(),
+            LogicalPlan::Filter { input, .. }
+                if matches!(input.as_ref(), LogicalPlan::TableScan(s) if !s.filters.is_empty())
+        ),
+        "single-side conjunct lk > 5 should push to left scan:\n{tree}"
+    );
+    assert!(
+        matches!(
+            right.as_ref(),
+            LogicalPlan::Filter { input, .. }
+                if matches!(input.as_ref(), LogicalPlan::TableScan(s) if !s.filters.is_empty())
+        ),
+        "equi-key lk = rk should propagate rk > 5 to right scan:\n{tree}"
+    );
+    let rendered = result.render_trace(&options);
+    insta::assert_snapshot!(
+        "positive_unified_join_condition_splits_equi_keys_and_pushes_single_side_filter",
+        rendered
+    );
+}
+
+#[test]
+fn negative_guard_join_condition_fallible_prefix_blocks_key_hoist() {
+    let left_schema = Schema::new(vec![
+        Field::new("lk", DataType::Int64, false).with_id(ColumnId(1)),
+        Field::new("lv", DataType::Int64, false).with_id(ColumnId(2)),
+    ]);
+    let right_schema = Schema::new(vec![
+        Field::new("rk", DataType::Int64, false).with_id(ColumnId(3)),
+        Field::new("rd", DataType::Int64, false).with_id(ColumnId(4)),
+    ]);
+    let join_schema = left_schema.merge(&right_schema);
+    let left = LogicalPlan::TableScan(TableScanSpec::new("l", left_schema));
+    let right = LogicalPlan::TableScan(TableScanSpec::new("r", right_schema));
+    let lk = col_with_id(ColumnId(1), None, "lk", DataType::Int64);
+    let lv = col_with_id(ColumnId(2), None, "lv", DataType::Int64);
+    let rk = col_with_id(ColumnId(3), None, "rk", DataType::Int64);
+    let rd = col_with_id(ColumnId(4), None, "rd", DataType::Int64);
+
+    let fallible_guard = goose_ir::binary(lit(1_i64), goose_ir::BinaryOp::Div, rd).gt(lit(0_i64));
+    let plan = LogicalPlan::Join {
+        left: Box::new(left),
+        right: Box::new(right),
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
+        condition: Some(fallible_guard.and(lk.eq(rk)).and(lv.gt(lit(10_i64)))),
+        schema: join_schema,
+    };
+
+    let options = TraceOptions::default()
+        .with_facts(true)
+        .with_verify(true)
+        .with_why_not("PredicatePushdown");
+    let result = Optimizer::new()
+        .optimize_with_trace_options(plan, None, &options)
+        .unwrap();
+    assert!(!result.has_verify_errors(), "unexpected verify failure");
+    let tree = result.plan.display_tree();
+    assert!(
+        tree.contains("on=[]") && tree.contains("filter="),
+        "fallible prefix must keep trailing equi-key in residual order:\n{tree}"
+    );
+    let LogicalPlan::Join { left, .. } = &result.plan else {
+        panic!("expected join root:\n{tree}");
+    };
+    assert!(
+        matches!(left.as_ref(), LogicalPlan::TableScan(s) if s.filters.is_empty()),
+        "fallible condition must block single-side pushdown from join condition:\n{tree}"
+    );
+    let rendered = result.render_trace(&options);
+    assert!(rendered.contains("PredicatePushdown (unchanged) -- why-not:"));
+    insta::assert_snapshot!(
+        "negative_guard_join_condition_fallible_prefix_blocks_key_hoist",
         rendered
     );
 }

@@ -13,10 +13,12 @@
 // limitations under the License.
 
 //! Query-scoped estimates for deciding which side of a join can be replicated.
+use goose_ir::BinaryOp;
 use goose_ir::StatisticsProvider;
 use goose_ir::stats::CardinalityEstimate;
 use goose_ir::stats::cardinality as rows;
 
+use super::cardinality::CatalogStatsOverlay;
 use super::*;
 
 #[derive(Clone, Copy, Debug)]
@@ -124,11 +126,16 @@ impl FanoutEstimate {
             LogicalPlan::Join {
                 left,
                 right,
-                kind: goose_ir::JoinKind::Regular(join_type),
-                on,
+                kind,
+                condition,
                 ..
-            } => {
+            } if !kind.is_asof() => {
+                let Some(join_type) = kind.non_asof_join_type() else {
+                    unreachable!("asof excluded above");
+                };
                 let (l, r) = (sizes.size(left), sizes.size(right));
+                let (on, _) = sizes.split_join_condition(condition.as_ref(), left, right);
+                let has_keys = !on.is_empty() || kind.is_mark_in();
                 let threshold = config.effective_broadcast_threshold_bytes(2);
                 let eligible = |build, probe| {
                     goose_ir::stats::broadcast_exchange_cost(build, probe, None, threshold, 2)
@@ -142,7 +149,7 @@ impl FanoutEstimate {
                     .flatten();
                 ExchangeVolume::Join {
                     repartition: l.est_bytes.saturating_add(r.est_bytes),
-                    hash_rows: if on.is_empty() {
+                    hash_rows: if !has_keys {
                         0
                     } else {
                         (l.est_rows + r.est_rows).ceil() as u64
@@ -288,6 +295,7 @@ pub(super) struct PlanSizer<'a> {
     catalog: &'a HashMap<String, Arc<dyn TableSource>>,
     stats: Option<&'a dyn goose_ir::StatisticsProvider>,
     ctes: HashMap<u64, PlanSizeEstimate>,
+    cte_plans: HashMap<u64, LogicalPlan>,
     cte_partitionings: HashMap<u64, (Schema, Option<Partitioning>)>,
     parent_exchange_benefit: Option<u64>,
     pub(super) search: properties::Search,
@@ -381,6 +389,7 @@ impl<'a> PlanSizer<'a> {
             catalog,
             stats,
             ctes: HashMap::new(),
+            cte_plans: HashMap::new(),
             cte_partitionings: HashMap::new(),
             parent_exchange_benefit: None,
             search: properties::Search::default(),
@@ -479,7 +488,92 @@ impl<'a> PlanSizer<'a> {
     pub fn record_cte(&mut self, id: u64, plan: &LogicalPlan) {
         let est = self.size(plan);
         self.ctes.insert(id, est);
+        self.cte_plans.insert(id, plan.clone());
     }
+
+    /// Derive executable equi-join keys and residual filter from a logical join condition,
+    /// allowing infallible expressions and certified bounded integer offset equalities.
+    pub(super) fn split_join_condition(
+        &self,
+        condition: Option<&Expr>,
+        left: &LogicalPlan,
+        right: &LogicalPlan,
+    ) -> (Vec<(Expr, Expr)>, Option<Expr>) {
+        let ls = left.schema_ref();
+        let rs = right.schema_ref();
+        let merged = ls.merge(&rs);
+        goose_ir::split_join_condition_with(condition, &ls, &rs, |c| {
+            goose_function::expr_is_infallible(c, Some(&merged))
+                || self.is_bounded_int_equality(c, left, &ls, right, &rs)
+        })
+    }
+
+    fn is_bounded_int_equality(
+        &self,
+        expr: &Expr,
+        left: &LogicalPlan,
+        ls: &Schema,
+        right: &LogicalPlan,
+        rs: &Schema,
+    ) -> bool {
+        let Expr::BinaryExpr {
+            left: a,
+            op: BinaryOp::Eq,
+            right: b,
+            ..
+        } = expr
+        else {
+            return false;
+        };
+        if a.get_type() != b.get_type() || !a.get_type().is_integer() {
+            return false;
+        }
+        let left_index = goose_ir::properties::SchemaSlotIndex::new(ls);
+        let right_index = goose_ir::properties::SchemaSlotIndex::new(rs);
+        let side_of = |e: &Expr| -> Option<bool> {
+            let mut saw_l = false;
+            let mut saw_r = false;
+            let mut bad = false;
+            e.any_expr(&mut |node| {
+                if matches!(node, Expr::Column { .. }) {
+                    match (
+                        left_index.unique_slot(node).is_some(),
+                        right_index.unique_slot(node).is_some(),
+                    ) {
+                        (true, false) => saw_l = true,
+                        (false, true) => saw_r = true,
+                        _ => bad = true,
+                    }
+                }
+                bad
+            });
+            if bad || saw_l == saw_r {
+                None
+            } else {
+                Some(saw_l)
+            }
+        };
+        let Some((left_expr, right_expr)) = (match (side_of(a), side_of(b)) {
+            (Some(true), Some(false)) => Some((a.as_ref(), b.as_ref())),
+            (Some(false), Some(true)) => Some((b.as_ref(), a.as_ref())),
+            _ => None,
+        }) else {
+            return false;
+        };
+        let lookup = IntBoundLookup::new(self.overlay(), &self.cte_plans);
+        [(left_expr, left, ls), (right_expr, right, rs)]
+            .into_iter()
+            .all(|(e, plan, schema)| {
+                matches!(e, Expr::Column { .. })
+                    || matches!(
+                        goose_ir::properties::expr_numeric_bound(e, schema, false, &|slot| {
+                            lookup.column(plan, slot)
+                        }),
+                        Some(goose_ir::properties::NumericBound::Integer(..))
+                    )
+            })
+    }
+
     pub fn record_cte_partitioning(
         &mut self,
         id: u64,
@@ -683,17 +777,22 @@ impl<'a> PlanSizer<'a> {
                 (
                     d.id,
                     self.ctes.remove(&d.id),
+                    self.cte_plans.remove(&d.id),
                     self.cte_partitionings.remove(&d.id),
                 )
             })
             .collect();
         let result = plan(self);
         self.search.groups = outer;
-        for (id, estimate, partition) in previous.into_iter().rev() {
+        for (id, estimate, cte_plan, partition) in previous.into_iter().rev() {
             self.ctes.remove(&id);
+            self.cte_plans.remove(&id);
             self.cte_partitionings.remove(&id);
             if let Some(e) = estimate {
                 self.ctes.insert(id, e);
+            }
+            if let Some(p) = cte_plan {
+                self.cte_plans.insert(id, p);
             }
             if let Some(p) = partition {
                 self.cte_partitionings.insert(id, p);
@@ -896,9 +995,13 @@ impl<'a> PlanSizer<'a> {
             } => {
                 let l = self.size(left);
                 let r = self.size(right);
-                let merged = rows::join_rows(p, l.cardinality(), r.cardinality(), |plan, e| {
-                    self.ndv(plan, e)
-                });
+                let merged = rows::join_rows_with_split(
+                    p,
+                    l.cardinality(),
+                    r.cardinality(),
+                    |plan, e| self.ndv(plan, e),
+                    |cond, l_plan, r_plan| self.split_join_condition(cond, l_plan, r_plan),
+                );
                 let right = (kind.is_asof() || schema.len() > left.schema_ref().len()).then_some(r);
                 join_size(merged.est_rows, merged.base_rows, schema, l, right)
             }
@@ -910,6 +1013,298 @@ impl<'a> PlanSizer<'a> {
                     c.est_rows * p.schema_ref().nominal_row_bytes() as f64,
                 )
             }
+        }
+    }
+}
+
+type IntBound = (i128, i128);
+type IntBoundCache = std::cell::RefCell<HashMap<(usize, usize), Option<IntBound>>>;
+
+struct IntBoundLookup<'a> {
+    overlay: CatalogStatsOverlay<'a>,
+    root_ctes: HashMap<u64, &'a LogicalPlan>,
+    cache: IntBoundCache,
+}
+
+impl<'a> IntBoundLookup<'a> {
+    fn new(overlay: CatalogStatsOverlay<'a>, cte_plans: &'a HashMap<u64, LogicalPlan>) -> Self {
+        Self {
+            overlay,
+            root_ctes: cte_plans.iter().map(|(&id, p)| (id, p)).collect(),
+            cache: std::cell::RefCell::new(HashMap::new()),
+        }
+    }
+
+    fn column(
+        &self,
+        plan: &'a LogicalPlan,
+        slot: usize,
+    ) -> Option<goose_ir::properties::NumericBound> {
+        self.column_inner(plan, slot, &self.root_ctes)
+            .map(|(lo, hi)| goose_ir::properties::NumericBound::Integer(lo, hi))
+    }
+
+    fn expr_bound(
+        &self,
+        expr: &Expr,
+        input: &'a LogicalPlan,
+        ctes: &HashMap<u64, &'a LogicalPlan>,
+    ) -> Option<(i128, i128)> {
+        match goose_ir::properties::expr_numeric_bound(expr, &input.schema_ref(), false, &|slot| {
+            self.column_inner(input, slot, ctes)
+                .map(|(lo, hi)| goose_ir::properties::NumericBound::Integer(lo, hi))
+        })? {
+            goose_ir::properties::NumericBound::Integer(lo, hi) => Some((lo, hi)),
+            goose_ir::properties::NumericBound::Decimal(..) => None,
+        }
+    }
+
+    fn row_bound(&self, input: &LogicalPlan) -> Option<i128> {
+        let rows = goose_ir::stats::cardinality::estimate_with_evidence(
+            input,
+            Some(&self.overlay),
+            &HashMap::new(),
+            |_| None,
+        );
+        let limit = rows.output.upper_bound()?;
+        (0.0..(1_u64 << 53) as f64)
+            .contains(&limit)
+            .then_some(limit.ceil() as i128)
+    }
+
+    #[stacksafe::stacksafe]
+    fn column_inner(
+        &self,
+        plan: &'a LogicalPlan,
+        slot: usize,
+        ctes: &HashMap<u64, &'a LogicalPlan>,
+    ) -> Option<(i128, i128)> {
+        let key = (std::ptr::from_ref(plan) as usize, slot);
+        if let Some(&cached) = self.cache.borrow().get(&key) {
+            return cached;
+        }
+        // Break potential CTE cycles before recursing.
+        self.cache.borrow_mut().insert(key, None);
+        let result = self.compute(plan, slot, ctes).filter(|(lo, hi)| lo <= hi);
+        self.cache.borrow_mut().insert(key, result);
+        result
+    }
+
+    fn compute(
+        &self,
+        plan: &'a LogicalPlan,
+        slot: usize,
+        ctes: &HashMap<u64, &'a LogicalPlan>,
+    ) -> Option<(i128, i128)> {
+        let intersect = |a: Option<(i128, i128)>, b: Option<(i128, i128)>| match (a, b) {
+            (Some((a, b)), Some((c, d))) => Some((a.max(c), b.min(d))),
+            (a, b) => a.or(b),
+        };
+        let peel_alias = |mut e: &'a Expr| {
+            while let Expr::Alias { expr, .. } = e {
+                e = expr;
+            }
+            e
+        };
+        match plan {
+            LogicalPlan::Values { rows, schema } => {
+                let ty = &schema.fields.get(slot)?.data_type;
+                let mut range: Option<(i128, i128)> = None;
+                for row in rows {
+                    let value = row.get(slot)?;
+                    if value.is_null() {
+                        continue;
+                    }
+                    if value.data_type() != *ty {
+                        return None;
+                    }
+                    let n = value.as_integer()?;
+                    range = Some(range.map_or((n, n), |(lo, hi)| (lo.min(n), hi.max(n))));
+                }
+                range
+            }
+            LogicalPlan::TableScan(spec) => {
+                let i = match &spec.projection {
+                    Some(indices) => *indices.get(slot)?,
+                    None => slot,
+                };
+                let field = spec.schema.fields.get(i)?;
+                if spec
+                    .schema
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .any(|(j, f)| i != j && f.name == field.name)
+                {
+                    return None;
+                }
+                self.overlay.integer_bounds(&spec.table_name, &field.name)
+            }
+            LogicalPlan::Filter { input, predicate } => {
+                let input_schema = input.schema_ref();
+                let mut restriction: Option<(i128, i128)> = None;
+                let mut stack = vec![predicate];
+                while let Some(e) = stack.pop() {
+                    match peel_alias(e) {
+                        Expr::BinaryExpr {
+                            left,
+                            op: BinaryOp::And,
+                            right,
+                            ..
+                        } => {
+                            stack.push(right);
+                            stack.push(left);
+                        }
+                        term => {
+                            if let Some((col_slot, domain)) =
+                                goose_ir::domain::ProvenDomain::from_predicate(term, &input_schema)
+                                && col_slot == slot
+                                && let Some(goose_ir::properties::NumericBound::Integer(lo, hi)) =
+                                    domain.to_numeric_bound()
+                            {
+                                restriction = intersect(restriction, Some((lo, hi)));
+                            }
+                        }
+                    }
+                }
+                intersect(self.column_inner(input, slot, ctes), restriction)
+            }
+            LogicalPlan::Project { input, exprs, .. } => {
+                let expr = peel_alias(exprs.get(slot)?);
+                let input_schema = input.schema_ref();
+                if matches!(expr, Expr::Column { .. })
+                    && let Some(i) =
+                        goose_ir::properties::SchemaSlotIndex::new(&input_schema).unique_slot(expr)
+                {
+                    self.column_inner(input, i, ctes)
+                } else {
+                    self.expr_bound(expr, input, ctes)
+                }
+            }
+            LogicalPlan::Aggregate {
+                input,
+                group_exprs,
+                grouping_sets,
+                aggr_exprs,
+                default_groups,
+                ..
+            } if default_groups.is_empty() && grouping_sets.is_empty() => {
+                if let Some(expr) = group_exprs.get(slot) {
+                    return self.expr_bound(expr, input, ctes);
+                }
+                let Expr::Aggregate { func, args, .. } =
+                    peel_alias(aggr_exprs.get(slot - group_exprs.len())?)
+                else {
+                    return None;
+                };
+                match (func, args.as_slice()) {
+                    (goose_ir::AggFunc::Min | goose_ir::AggFunc::Max, [arg]) => {
+                        self.expr_bound(arg, input, ctes)
+                    }
+                    (goose_ir::AggFunc::Count, _) => Some((0, self.row_bound(input)?)),
+                    _ => None,
+                }
+            }
+            LogicalPlan::Window {
+                input,
+                window_exprs,
+                partition_limit,
+                ..
+            } => {
+                let inputs = input.schema_ref().len();
+                if slot < inputs {
+                    return self.column_inner(input, slot, ctes);
+                }
+                let func = window_exprs.get(slot - inputs)?.func;
+                if func.is_rank() {
+                    let limit = partition_limit.filter(|_| {
+                        goose_ir::WindowExpr::prefix_function(window_exprs) == Some(func)
+                    });
+                    let upper = limit.map(|n| n as i128).or_else(|| self.row_bound(input))?;
+                    Some((1, upper))
+                } else if func == goose_ir::WindowFunc::Count {
+                    Some((0, self.row_bound(input)?))
+                } else {
+                    None
+                }
+            }
+            LogicalPlan::Sort { input, .. } | LogicalPlan::Limit { input, .. } => {
+                self.column_inner(input, slot, ctes)
+            }
+            LogicalPlan::Join {
+                left,
+                right,
+                kind,
+                condition,
+                ..
+            } => {
+                let join_type = kind.non_asof_join_type()?;
+                let (input, src_slot) = if join_type == JoinType::RightSemi {
+                    (right.as_ref(), slot)
+                } else {
+                    let width = left.schema_ref().len();
+                    if slot < width {
+                        (left.as_ref(), slot)
+                    } else if matches!(
+                        join_type,
+                        JoinType::LeftSemi
+                            | JoinType::LeftAnti
+                            | JoinType::LeftMark
+                            | JoinType::LeftMarkIn
+                    ) {
+                        return None;
+                    } else {
+                        (right.as_ref(), slot - width)
+                    }
+                };
+                let mut bound = self.column_inner(input, src_slot, ctes);
+                if join_type == JoinType::LeftSemi
+                    && let Some(expr) = condition
+                {
+                    let (ls, rs) = (left.schema_ref(), right.schema_ref());
+                    for term in goose_ir::split_conjunction(expr.clone()) {
+                        if let Expr::BinaryExpr {
+                            left: l,
+                            op: BinaryOp::IsNotDistinctFrom,
+                            right: r,
+                            ..
+                        } = &term
+                            && let Some((l_idx, r_idx)) =
+                                goose_ir::properties::equal_slots(l, r, &ls, &rs)
+                                    .or_else(|| goose_ir::properties::equal_slots(r, l, &ls, &rs))
+                            && l_idx == src_slot
+                        {
+                            bound = intersect(bound, self.column_inner(right, r_idx, ctes));
+                        }
+                    }
+                }
+                bound
+            }
+            LogicalPlan::Union { inputs, .. } => {
+                let mut inputs = inputs.iter();
+                let first = self.column_inner(inputs.next()?, slot, ctes)?;
+                inputs.try_fold(first, |(lo, hi), branch| {
+                    let (a, b) = self.column_inner(branch, slot, ctes)?;
+                    Some((lo.min(a), hi.max(b)))
+                })
+            }
+            LogicalPlan::WithCtes { ctes: defs, body } => {
+                let mut local = ctes.clone();
+                for def in defs {
+                    if local.insert(def.id, &def.plan).is_some() {
+                        return None;
+                    }
+                }
+                self.column_inner(body, slot, &local)
+            }
+            LogicalPlan::CteRef { id, schema } => {
+                let def = *ctes.get(id)?;
+                let producer_schema = def.schema_ref();
+                let replay = goose_ir::properties::cte_replay_slots(&producer_schema, schema);
+                let src_slot = (*replay.get(slot)?)?;
+                self.column_inner(def, src_slot, ctes)
+            }
+            _ => None,
         }
     }
 }
@@ -1225,19 +1620,22 @@ mod tests {
             }
         }
 
-        let schema = Schema::new(vec![
-            Field::new("k", DataType::Int64, false),
-            Field::new("v", DataType::Int64, false),
+        let fact_schema = Schema::new(vec![
+            Field::new("k", DataType::Int64, false).with_id(goose_ir::ColumnId(1)),
+            Field::new("v", DataType::Int64, false).with_id(goose_ir::ColumnId(2)),
         ]);
-        let fact_scan = LogicalPlan::TableScan(TableScanSpec::new("fact", schema.clone()));
-        let dim_scan = LogicalPlan::TableScan(TableScanSpec::new("dim", schema.clone()));
-        let out_schema = schema.merge(&schema);
+        let dim_schema = Schema::new(vec![
+            Field::new("k", DataType::Int64, false).with_id(goose_ir::ColumnId(3)),
+            Field::new("v", DataType::Int64, false).with_id(goose_ir::ColumnId(4)),
+        ]);
+        let fact_scan = LogicalPlan::TableScan(TableScanSpec::new("fact", fact_schema.clone()));
+        let dim_scan = LogicalPlan::TableScan(TableScanSpec::new("dim", dim_schema.clone()));
+        let out_schema = fact_schema.merge(&dim_schema);
         let join = LogicalPlan::Join {
             left: Box::new(fact_scan),
             right: Box::new(dim_scan),
             kind: JoinType::Inner.into(),
-            on: vec![(goose_ir::col("k"), goose_ir::col("k"))],
-            filter: None,
+            condition: Some(col_ref(fact_schema.field(0)).eq(col_ref(dim_schema.field(0)))),
             schema: out_schema,
         };
         let mut catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
@@ -1245,7 +1643,7 @@ mod tests {
             "fact".into(),
             Arc::new(DistStub {
                 name: "fact",
-                schema: schema.clone(),
+                schema: fact_schema,
                 rows: 10_000_000,
                 bytes: 300 * MIB,
             }),
@@ -1254,7 +1652,7 @@ mod tests {
             "dim".into(),
             Arc::new(DistStub {
                 name: "dim",
-                schema,
+                schema: dim_schema,
                 rows: 500_000,
                 bytes: 16 * MIB,
             }),

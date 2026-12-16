@@ -740,8 +740,10 @@ fn multihop_preference_broadcast_union_and_lookahead_e2e_parity() {
         left: Box::new(a.clone()),
         right: Box::new(b.clone()),
         kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-        on: vec![(col("a_k1"), col("b_k1")), (col("a_k2"), col("b_k2"))],
-        filter: None,
+        condition: goose_ir::join_condition(
+            vec![(col("a_k1"), col("b_k1")), (col("a_k2"), col("b_k2"))],
+            None,
+        ),
         schema: ab_schema.clone(),
     };
     let ab_dim_schema = ab_schema.merge(&dim.schema());
@@ -749,16 +751,14 @@ fn multihop_preference_broadcast_union_and_lookahead_e2e_parity() {
         left: Box::new(ab_join),
         right: Box::new(dim),
         kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-        on: vec![(col("a_dk"), col("d_dk"))],
-        filter: None,
+        condition: Some(col("a_dk").eq(col("d_dk"))),
         schema: ab_dim_schema.clone(),
     };
     let top_bcast_chain = goose_ir::test_support::bind_test_plan(L::Join {
         left: Box::new(ab_dim_join),
         right: Box::new(c.clone()),
         kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-        on: vec![(col("a_k1"), col("c_k1"))],
-        filter: None,
+        condition: Some(col("a_k1").eq(col("c_k1"))),
         schema: ab_dim_schema.merge(&c.schema()),
     });
     let p1 = PhysicalPlanner::new(&cfg_1w, &catalog)
@@ -791,8 +791,10 @@ fn multihop_preference_broadcast_union_and_lookahead_e2e_parity() {
             left: Box::new(a.clone()),
             right: Box::new(b.clone()),
             kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-            on: vec![(col("a_k1"), col("b_k1")), (col("a_k2"), col("b_k2"))],
-            filter: None,
+            condition: goose_ir::join_condition(
+                vec![(col("a_k1"), col("b_k1")), (col("a_k2"), col("b_k2"))],
+                None,
+            ),
             schema: ab_schema,
         }),
         exprs: vec![col("a_k1"), col("a_k2"), col("a_v")],
@@ -822,8 +824,7 @@ fn multihop_preference_broadcast_union_and_lookahead_e2e_parity() {
         left: Box::new(union_plan),
         right: Box::new(c),
         kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-        on: vec![(col("uk1"), col("c_k1"))],
-        filter: None,
+        condition: Some(col("uk1").eq(col("c_k1"))),
         schema: union_schema.merge(&c_schema),
     });
     let u1 = PhysicalPlanner::new(&cfg_1w, &catalog)
@@ -881,8 +882,10 @@ fn multihop_preference_broadcast_union_and_lookahead_e2e_parity() {
             catalog["tb"].schema().clone(),
         ))),
         kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-        on: vec![(col("a_k1"), col("b_k1")), (col("a_k2"), col("b_k2"))],
-        filter: None,
+        condition: goose_ir::join_condition(
+            vec![(col("a_k1"), col("b_k1")), (col("a_k2"), col("b_k2"))],
+            None,
+        ),
         schema: a.schema().merge(catalog["tb"].schema()),
     };
     let agg_schema = Schema::new(vec![
@@ -912,8 +915,7 @@ fn multihop_preference_broadcast_union_and_lookahead_e2e_parity() {
             catalog["tc"].schema().clone(),
         ))),
         kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-        on: vec![(col("a_k1"), col("c_k1"))],
-        filter: None,
+        condition: Some(col("a_k1").eq(col("c_k1"))),
         schema: agg_schema.merge(catalog["tc"].schema()),
     });
     let s4 = PhysicalPlanner::new_with_stats(&cfg_4w_no_bcast, &catalog, Some(&SkewedK1))
@@ -940,8 +942,10 @@ fn multihop_preference_broadcast_union_and_lookahead_e2e_parity() {
         left: Box::new(a),
         right: Box::new(L::TableScan(TableScanSpec::new("tb", rs_schema.clone()))),
         kind: goose_ir::JoinKind::Regular(JoinType::RightSemi),
-        on: vec![(col("a_k1"), col("b_k1")), (col("a_k2"), col("b_k2"))],
-        filter: None,
+        condition: goose_ir::join_condition(
+            vec![(col("a_k1"), col("b_k1")), (col("a_k2"), col("b_k2"))],
+            None,
+        ),
         schema: rs_schema.clone(),
     };
     let rs_top = goose_ir::test_support::bind_test_plan(L::Join {
@@ -951,8 +955,7 @@ fn multihop_preference_broadcast_union_and_lookahead_e2e_parity() {
             catalog["tc"].schema().clone(),
         ))),
         kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-        on: vec![(col("b_k1"), col("c_k1"))],
-        filter: None,
+        condition: Some(col("b_k1").eq(col("c_k1"))),
         schema: rs_schema.merge(catalog["tc"].schema()),
     });
     let rs4 = PhysicalPlanner::new(&cfg_4w_no_bcast, &catalog)

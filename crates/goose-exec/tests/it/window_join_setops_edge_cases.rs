@@ -1345,8 +1345,7 @@ fn join_plan(
         left: scan("l", left),
         right: scan("r", right),
         kind: goose_ir::JoinKind::Regular(join_type),
-        on,
-        filter,
+        condition: goose_ir::join_condition(on, filter),
         schema,
     }
 }
@@ -1753,8 +1752,7 @@ fn combine_set_plans(
                 left: Box::new(acc),
                 right: Box::new(right),
                 kind: join_type.into(),
-                on: vec![],
-                filter: key_filter,
+                condition: key_filter,
                 schema: l_schema.clone(),
             };
             acc = LogicalPlan::Aggregate {
@@ -1794,8 +1792,10 @@ fn combine_set_plans(
                 left: Box::new(lw),
                 right: Box::new(rw),
                 kind: join_type.into(),
-                on: vec![(goose_ir::col_ref(&l_rn), goose_ir::col_ref(&r_rn))],
-                filter: key_filter,
+                condition: goose_ir::join_condition(
+                    vec![(goose_ir::col_ref(&l_rn), goose_ir::col_ref(&r_rn))],
+                    key_filter,
+                ),
                 schema: lws,
             };
             acc = LogicalPlan::Project {
@@ -2163,12 +2163,7 @@ fn asof_plan(op: AsofMatchOp, kind: AsofJoinType, keyed: bool) -> LogicalPlan {
         left: scan("l", &ls),
         right: scan("r", &rs),
         kind: goose_ir::JoinKind::asof(kind, c(&ls, "lt"), c(&rs, "rt"), op),
-        on: if keyed {
-            vec![(c(&ls, "lk"), c(&rs, "rk"))]
-        } else {
-            vec![]
-        },
-        filter: None,
+        condition: keyed.then(|| c(&ls, "lk").eq(c(&rs, "rk"))),
         schema: Schema::new(fields),
     }
 }

@@ -75,16 +75,19 @@ fn on_equalities_become_left_oriented_keys_and_the_rest_stays_residual() {
     );
 
     let LogicalPlan::Join {
+        left,
+        right,
         kind: goose_ir::JoinKind::Regular(join_type),
-        on,
-        filter,
+        condition,
         ..
     } = &joined
     else {
         unreachable!()
     };
+    let (on, filter) =
+        goose_ir::split_join_condition(condition.as_ref(), &left.schema_ref(), &right.schema_ref());
     assert_eq!(*join_type, JoinType::Inner);
-    assert_eq!(keys(on), ["a=k", "b=b"]);
+    assert_eq!(keys(&on), ["a=k", "b=b"]);
     // The addition can overflow and must stay behind the guard.
     let residual: Vec<_> = split_conjunction(filter.as_ref().unwrap())
         .into_iter()
@@ -107,16 +110,22 @@ fn join_types_set_output_columns_and_nullability() {
         let joined = first_join(&sql);
 
         let LogicalPlan::Join {
+            left,
+            right,
             kind: goose_ir::JoinKind::Regular(actual),
             schema,
-            on,
-            ..
+            condition,
         } = &joined
         else {
             unreachable!()
         };
+        let (on, _) = goose_ir::split_join_condition(
+            condition.as_ref(),
+            &left.schema_ref(),
+            &right.schema_ref(),
+        );
         assert_eq!(*actual, join_type, "{sql}");
-        assert_eq!(keys(on), ["a=k"], "{sql}");
+        assert_eq!(keys(&on), ["a=k"], "{sql}");
         assert_eq!(schema.len(), width, "{sql}");
         assert_eq!(schema.field(0).nullable, left_nullable, "{sql}");
         if width > 3 {
@@ -128,13 +137,13 @@ fn join_types_set_output_columns_and_nullability() {
 
     let LogicalPlan::Join {
         kind: goose_ir::JoinKind::Regular(join_type),
-        on,
+        condition,
         ..
     } = &joined
     else {
         unreachable!()
     };
-    assert_eq!((*join_type, on.len()), (JoinType::Cross, 0));
+    assert_eq!((*join_type, condition.is_some()), (JoinType::Cross, false));
 }
 
 #[test]
@@ -142,10 +151,18 @@ fn using_coerces_key_types_and_merges_the_output_column() {
     // t.a is a non-null BIGINT and w.a a nullable INT.
     let joined = first_join("SELECT * FROM t JOIN w USING (a)");
 
-    let LogicalPlan::Join { on, .. } = &joined else {
+    let LogicalPlan::Join {
+        left,
+        right,
+        condition,
+        ..
+    } = &joined
+    else {
         unreachable!()
     };
-    assert_eq!(keys(on), ["a=a"]);
+    let (on, _) =
+        goose_ir::split_join_condition(condition.as_ref(), &left.schema_ref(), &right.schema_ref());
+    assert_eq!(keys(&on), ["a=a"]);
     assert_eq!(columns(&on[0].0), [("a".to_owned(), DataType::Int64)]);
     assert_eq!(columns(&on[0].1), [("a".to_owned(), DataType::Int32)]);
     assert_eq!(on[0].1.get_type(), DataType::Int64);
@@ -206,33 +223,48 @@ fn using_coerces_key_types_and_merges_the_output_column() {
 fn natural_joins_use_every_shared_visible_name() {
     let joined = first_join("SELECT * FROM t NATURAL JOIN w");
 
-    let LogicalPlan::Join { on, .. } = &joined else {
-        unreachable!()
-    };
-    assert_eq!(keys(on), ["a=a", "b=b"]);
-    let joined = first_join("SELECT * FROM t NATURAL LEFT JOIN u");
-
     let LogicalPlan::Join {
-        kind: goose_ir::JoinKind::Regular(join_type),
-        on,
+        left,
+        right,
+        condition,
         ..
     } = &joined
     else {
         unreachable!()
     };
-    assert_eq!((*join_type, keys(on)), (JoinType::Left, vec!["b=b".into()]));
+    let (on, _) =
+        goose_ir::split_join_condition(condition.as_ref(), &left.schema_ref(), &right.schema_ref());
+    assert_eq!(keys(&on), ["a=a", "b=b"]);
+    let joined = first_join("SELECT * FROM t NATURAL LEFT JOIN u");
+
+    let LogicalPlan::Join {
+        left,
+        right,
+        kind: goose_ir::JoinKind::Regular(join_type),
+        condition,
+        ..
+    } = &joined
+    else {
+        unreachable!()
+    };
+    let (on, _) =
+        goose_ir::split_join_condition(condition.as_ref(), &left.schema_ref(), &right.schema_ref());
+    assert_eq!(
+        (*join_type, keys(&on)),
+        (JoinType::Left, vec!["b=b".into()])
+    );
     // No shared names turns an inner NATURAL join into a cross join.
     let joined = first_join("SELECT * FROM t NATURAL JOIN v");
 
     let LogicalPlan::Join {
         kind: goose_ir::JoinKind::Regular(join_type),
-        on,
+        condition,
         ..
     } = &joined
     else {
         unreachable!()
     };
-    assert_eq!((*join_type, on.len()), (JoinType::Cross, 0));
+    assert_eq!((*join_type, condition.is_some()), (JoinType::Cross, false));
 }
 
 #[test]
@@ -240,11 +272,17 @@ fn self_joining_a_cte_restamps_the_right_side_column_ids() {
     let joined = first_join("WITH s AS (SELECT a FROM t) SELECT * FROM s x JOIN s y ON x.a = y.a");
 
     let LogicalPlan::Join {
-        right, schema, on, ..
+        left,
+        right,
+        schema,
+        condition,
+        ..
     } = &joined
     else {
         unreachable!()
     };
+    let (on, _) =
+        goose_ir::split_join_condition(condition.as_ref(), &left.schema_ref(), &right.schema_ref());
     assert!(matches!(**right, LogicalPlan::CteRef { .. }), "{right:?}");
     let ids: HashSet<_> = schema.fields.iter().map(Field::column_id).collect();
     assert_eq!(ids.len(), 2);
@@ -276,13 +314,20 @@ fn asof_joins_orient_the_time_inequality_from_left_to_right() {
         let joined = first_join(sql);
 
         let LogicalPlan::Join {
+            left,
+            right,
             kind: goose_ir::JoinKind::Asof(asof),
-            on,
+            condition,
             ..
         } = &joined
         else {
             panic!("{sql}: expected an ASOF join");
         };
+        let (on, _) = goose_ir::split_join_condition(
+            condition.as_ref(),
+            &left.schema_ref(),
+            &right.schema_ref(),
+        );
         assert_eq!(
             (asof.join_type, asof.match_op, on.len()),
             (join_type, match_op, equalities),

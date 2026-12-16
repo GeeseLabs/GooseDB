@@ -148,8 +148,7 @@ fn test_exact_rf_semi_join_elision_and_edge_cases() {
             left: scan("fact", &fact_schema),
             right,
             kind: goose_ir::JoinKind::Regular(join_type),
-            on: vec![(col("fk1"), col("dk"))],
-            filter: None,
+            condition: Some(col("fk1").eq(col("dk"))),
             schema: if join_type == JoinType::LeftSemi {
                 fact_schema.clone()
             } else {
@@ -198,14 +197,12 @@ fn test_exact_rf_semi_join_elision_and_edge_cases() {
                 left: scan("fact", &fact_schema),
                 right: scan("dim2", &dim2_schema),
                 kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-                on: vec![(col("fk2"), col("dk2"))],
-                filter: None,
+                condition: Some(col("fk2").eq(col("dk2"))),
                 schema: j1_schema,
             }),
             right: scan("dim_u", &dim_schema),
             kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-            on: vec![(col("fk1"), col("dk"))],
-            filter: None,
+            condition: Some(col("fk1").eq(col("dk"))),
             schema: j2_schema,
         }),
         group_exprs: vec![col("label")],

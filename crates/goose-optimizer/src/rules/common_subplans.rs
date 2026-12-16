@@ -103,13 +103,19 @@ fn join_lineage(p: &LogicalPlan) -> Option<(LogicalPlan, Vec<usize>)> {
             left,
             right,
             kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-            on,
-            filter: None,
+            condition,
             ..
         } => {
+            let (left_input, right_input) = (left.schema(), right.schema());
+            let (on, None) = super::bindings::split_join_condition_infallible(
+                condition.as_ref(),
+                &left_input,
+                &right_input,
+            ) else {
+                return None;
+            };
             let (l, mut ls) = join_lineage(left)?;
             let (r, rs) = join_lineage(right)?;
-            let (left_input, right_input) = (left.schema(), right.schema());
             let (left_full, right_full) = (l.schema(), r.schema());
             let keys = on
                 .iter()
@@ -126,8 +132,7 @@ fn join_lineage(p: &LogicalPlan) -> Option<(LogicalPlan, Vec<usize>)> {
                     left: Box::new(l),
                     right: Box::new(r),
                     kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-                    on: keys,
-                    filter: None,
+                    condition: goose_ir::join_condition(keys, None),
                     schema: left_full.merge(&right_full),
                 },
                 ls,
@@ -191,13 +196,13 @@ struct Consumer<'a> {
 }
 
 /// The join immediately consuming a candidate, through any passthrough projection.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Lookup<'a> {
     input: &'a LogicalPlan,
-    input_key: &'a Expr,
+    input_key: Expr,
     distinct: Option<&'a LogicalPlan>,
     dimension: &'a LogicalPlan,
-    dimension_key: &'a Expr,
+    dimension_key: Expr,
 }
 
 fn base_scan(mut plan: &LogicalPlan) -> Option<&TableScanSpec> {
@@ -217,7 +222,7 @@ struct LookupKeys<'a> {
 }
 
 impl<'a> Lookup<'a> {
-    fn cost(self, stats: &dyn StatisticsProvider) -> Option<(LookupKeys<'a>, f64, f64)> {
+    fn cost(&self, stats: &dyn StatisticsProvider) -> Option<(LookupKeys<'a>, f64, f64)> {
         let scan = base_scan(self.dimension)?;
         if scan.filters.is_empty() || scan.limit.is_some() {
             return None;
@@ -230,8 +235,8 @@ impl<'a> Lookup<'a> {
             return None;
         }
         let keys = LookupKeys {
-            fact: source_column(self.input, self.input_key)?,
-            dimension: source_column(self.dimension, self.dimension_key)?,
+            fact: source_column(self.input, &self.input_key)?,
+            dimension: source_column(self.dimension, &self.dimension_key)?,
         };
         let fraction = estimate_cardinality(self.dimension, Some(stats)).est_rows / rows as f64;
         let joined = estimate_cardinality(self.input, Some(stats)).est_rows * fraction.min(1.0);
@@ -314,11 +319,25 @@ impl<'a> Candidates<'a> {
             }
             _ => inside,
         };
-        if let Some(lookup) = consumer
-            && matches!(p, LogicalPlan::Join { kind: goose_ir::JoinKind::Regular(JoinType::Inner), left, right, filter: None, .. }
-                if base_scan(left).is_some() && base_scan(right).is_some())
+        if let Some(lookup) = &consumer
+            && let LogicalPlan::Join {
+                kind: goose_ir::JoinKind::Regular(JoinType::Inner),
+                left,
+                right,
+                condition,
+                ..
+            } = p
+            && base_scan(left).is_some()
+            && base_scan(right).is_some()
+            && super::bindings::split_join_condition_infallible(
+                condition.as_ref(),
+                &left.schema_ref(),
+                &right.schema_ref(),
+            )
+            .1
+            .is_none()
         {
-            self.lookups.insert(pos, lookup);
+            self.lookups.insert(pos, lookup.clone());
         }
         let mut child_shape = None;
         for (side, c) in p.children().into_iter().enumerate() {
@@ -326,26 +345,35 @@ impl<'a> Candidates<'a> {
                 LogicalPlan::Join {
                     left,
                     right,
-                    on,
+                    condition,
                     kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-                    filter: None,
                     ..
-                } if on.len() == 1 => {
-                    let (l, r) = &on[0];
-                    let (input_key, dimension_key, dimension) = if side == 0 {
-                        (l, r, right)
+                } => {
+                    let (on, residual) = super::bindings::split_join_condition_infallible(
+                        condition.as_ref(),
+                        &left.schema_ref(),
+                        &right.schema_ref(),
+                    );
+                    if residual.is_none()
+                        && let [(l, r)] = on.as_slice()
+                    {
+                        let (input_key, dimension_key, dimension) = if side == 0 {
+                            (l.clone(), r.clone(), right)
+                        } else {
+                            (r.clone(), l.clone(), left)
+                        };
+                        Some(Lookup {
+                            input: c,
+                            distinct,
+                            input_key,
+                            dimension,
+                            dimension_key,
+                        })
                     } else {
-                        (r, l, left)
-                    };
-                    Some(Lookup {
-                        input: c,
-                        distinct,
-                        input_key,
-                        dimension,
-                        dimension_key,
-                    })
+                        None
+                    }
                 }
-                LogicalPlan::Project { .. } => consumer,
+                LogicalPlan::Project { .. } => consumer.clone(),
                 _ => None,
             };
             let distinct = match p {
@@ -698,8 +726,7 @@ mod tests {
             left: Box::new(left),
             right: Box::new(right),
             kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-            on: vec![(qualified_col("d1", "id"), qualified_col("d2", "id"))],
-            filter: None,
+            condition: Some(qualified_col("d1", "id").eq(qualified_col("d2", "id"))),
             schema,
         };
         assert!(canonical(&p).is_some());

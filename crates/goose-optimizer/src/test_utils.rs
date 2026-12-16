@@ -146,8 +146,7 @@ pub(crate) fn join(
         right: Box::new(r),
         schema,
         kind: goose_ir::JoinKind::Regular(ty),
-        on,
-        filter,
+        condition: goose_ir::join_condition(on, filter),
     }
 }
 pub(crate) fn count_nodes(p: &LogicalPlan, test: fn(&LogicalPlan) -> bool) -> usize {

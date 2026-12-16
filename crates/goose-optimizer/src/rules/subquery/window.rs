@@ -206,8 +206,7 @@ impl<'a> JoinBag<'a> {
                 kind: goose_ir::JoinKind::Regular(JoinType::Cross | JoinType::Inner),
                 left,
                 right,
-                on,
-                filter,
+                condition,
                 schema,
             } => {
                 if schema != &left.schema().merge(&right.schema()) {
@@ -215,10 +214,8 @@ impl<'a> JoinBag<'a> {
                 }
                 self.collect(left)?;
                 self.collect(right)?;
-                self.predicates
-                    .extend(on.iter().map(|(l, r)| l.clone().eq(r.clone())));
-                if let Some(f) = filter {
-                    self.predicates.extend(split_conjunction(f.clone()));
+                if let Some(cond) = condition {
+                    self.predicates.extend(split_conjunction(cond.clone()));
                 }
             }
             LogicalPlan::Filter { input, predicate } => {

@@ -48,8 +48,7 @@ fn filtered_scalar_join(rows: usize) -> LogicalPlan {
             schema: right.schema(),
         }),
         kind: goose_ir::JoinKind::Regular(JoinType::Single),
-        on: vec![],
-        filter: None,
+        condition: None,
         schema,
     };
     LogicalPlan::WithCtes {

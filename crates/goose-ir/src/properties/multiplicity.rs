@@ -304,12 +304,7 @@ mod tests {
                 right: Box::new(right),
                 kind: join_type.into(),
                 schema,
-                on: if on {
-                    vec![(col("l"), col("r"))]
-                } else {
-                    vec![]
-                },
-                filter: None,
+                condition: on.then(|| col("l").eq(col("r"))),
             })
         };
         let keys = &[Some(2), Some(3)];
@@ -373,8 +368,7 @@ mod tests {
                 left: Box::new(left),
                 right: Box::new(right),
                 kind: join_type.into(),
-                on: vec![],
-                filter: Some(crate::binary(
+                condition: Some(crate::binary(
                     crate::col_ref(ls.field(0)),
                     BinaryOp::IsNotDistinctFrom,
                     crate::col_ref(rs.field(0)),
@@ -429,8 +423,7 @@ mod tests {
                             left: Box::new(left.clone()),
                             right: Box::new(right.clone()),
                             kind: kind.into(),
-                            on: vec![(col("l"), col("r"))],
-                            filter: None,
+                            condition: Some(col("l").eq(col("r"))),
                             schema: schema.clone(),
                         };
                         let mut rows = vec![];
@@ -498,8 +491,7 @@ mod tests {
             left: Box::new(v.clone()),
             right: Box::new(u.clone()),
             kind: JoinType::LeftSemi.into(),
-            on: vec![],
-            filter: Some(crate::binary(
+            condition: Some(crate::binary(
                 col("v"),
                 BinaryOp::IsNotDistinctFrom,
                 col("v"),
@@ -515,8 +507,7 @@ mod tests {
             left: Box::new(v.clone()),
             right: Box::new(u),
             kind: JoinType::LeftAnti.into(),
-            on: vec![],
-            filter: Some(crate::binary(
+            condition: Some(crate::binary(
                 col("v"),
                 BinaryOp::IsNotDistinctFrom,
                 col("v"),

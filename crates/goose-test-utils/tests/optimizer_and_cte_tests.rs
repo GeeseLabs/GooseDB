@@ -2479,8 +2479,22 @@ fn offset_equality_uses_only_certified_domains_for_early_evaluation() {
         ctx.register_parquet(name, vec![file]).unwrap();
     }
     fn has_pair(plan: &LogicalPlan) -> bool {
-        matches!(plan, LogicalPlan::Join { on, .. } if on.len() >= 2)
-            || plan.children().into_iter().any(has_pair)
+        matches!(
+            plan,
+            LogicalPlan::Join {
+                left,
+                right,
+                condition: Some(cond),
+                ..
+            } if goose_ir::split_join_condition_with(
+                Some(cond),
+                &left.schema_ref(),
+                &right.schema_ref(),
+                |_| true,
+            )
+            .0
+            .len() >= 2
+        ) || plan.children().into_iter().any(has_pair)
     }
     let sql = |source| format!("SELECT a.v FROM bounded a, {source} b WHERE a.k=b.k AND a.v=b.v+1");
     let safe = ctx

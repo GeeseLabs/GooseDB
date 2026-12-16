@@ -168,7 +168,7 @@ fn operator_name(plan: &LogicalPlan) -> &'static str {
         LogicalPlan::TableScan(_) => "TableScan",
         LogicalPlan::WithCtes { .. } => "WithCtes",
         LogicalPlan::Join {
-            kind: goose_ir::JoinKind::Regular(_),
+            kind: goose_ir::JoinKind::Regular(_) | goose_ir::JoinKind::MarkIn(_),
             ..
         } => "Join",
         LogicalPlan::Join {

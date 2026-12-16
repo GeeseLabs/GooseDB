@@ -59,11 +59,17 @@ pub(super) fn place(
         left,
         right,
         kind: goose_ir::JoinKind::Regular(join_type),
-        on,
-        filter: None,
+        condition,
         schema: joined,
     } = input.as_ref()
     else {
+        return None;
+    };
+    let (on, None) = super::bindings::split_join_condition_infallible(
+        condition.as_ref(),
+        &left.schema_ref(),
+        &right.schema_ref(),
+    ) else {
         return None;
     };
     if !grouping_sets.is_empty()
@@ -103,7 +109,7 @@ pub(super) fn place(
     }
     let mut keys = Vec::new();
     let mut dimension_keys = Vec::new();
-    for (a, b) in on {
+    for (a, b) in &on {
         let (fk, dk) = if fact_right { (b, a) } else { (a, b) };
         let k = slot(fk, &fs)?;
         let ty = &fs.field(k).data_type;
@@ -289,8 +295,7 @@ pub(super) fn place(
         left,
         right,
         kind: goose_ir::JoinKind::Regular(*join_type),
-        on: on.clone(),
-        filter: None,
+        condition: goose_ir::join_condition(on, None),
         schema: Schema::new(joined_fields),
     };
     if inner {

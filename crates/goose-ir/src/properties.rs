@@ -1341,17 +1341,33 @@ impl LogicalProperties {
                 left,
                 right,
                 kind,
-                on,
-                filter,
+                condition,
                 schema,
             } => match kind {
                 crate::JoinKind::Regular(join_type) => {
                     let ls = child_schema(0, left);
                     let rs = child_schema(1, right);
+                    let (on, residual) =
+                        crate::plan::split_join_condition(condition.as_ref(), &ls, &rs);
                     multiplicity::join(
                         *join_type,
-                        on,
-                        filter.as_ref(),
+                        &on,
+                        residual.as_ref(),
+                        (&ls, &rs),
+                        schema,
+                        next(),
+                        next(),
+                    )
+                }
+                crate::JoinKind::MarkIn(_) => {
+                    let ls = child_schema(0, left);
+                    let rs = child_schema(1, right);
+                    let (on, residual) =
+                        crate::plan::split_join_condition(condition.as_ref(), &ls, &rs);
+                    multiplicity::join(
+                        crate::JoinType::LeftMarkIn,
+                        &on,
+                        residual.as_ref(),
                         (&ls, &rs),
                         schema,
                         next(),
@@ -1548,8 +1564,7 @@ fn node_is_infallible(plan: &LogicalPlan, input_schemas: &[&Schema]) -> bool {
         LogicalPlan::Join {
             left,
             right,
-            on,
-            filter,
+            condition,
             kind: crate::JoinKind::Regular(crate::JoinType::Inner | crate::JoinType::Cross),
             ..
         } => {
@@ -1561,6 +1576,7 @@ fn node_is_infallible(plan: &LogicalPlan, input_schemas: &[&Schema]) -> bool {
                 Some(s) => std::borrow::Cow::Borrowed(s),
                 None => right.schema_ref(),
             };
+            let (on, filter) = crate::plan::split_join_condition(condition.as_ref(), &ls, &rs);
             on.iter().all(|(a, b)| {
                 a.is_infallible()
                     && b.is_infallible()

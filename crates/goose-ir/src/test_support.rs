@@ -234,8 +234,7 @@ fn bind_plan_in_place(plan: &mut LogicalPlan, outer: &mut Vec<Schema>) {
             left,
             right,
             kind,
-            on,
-            filter,
+            condition,
             schema,
         } => {
             bind_plan_in_place(left, outer);
@@ -245,31 +244,24 @@ fn bind_plan_in_place(plan: &mut LogicalPlan, outer: &mut Vec<Schema>) {
             outer.pop();
             let rs = right.schema();
             let combined = ls.merge(&rs);
-            for (l, r) in on {
-                let lt = std::mem::replace(l, crate::lit(false));
-                let lt = bind_expr(lt, &ls, outer);
-                *l = if kind.is_asof() {
-                    lt
-                } else {
-                    bind_expr(lt, &combined, outer)
-                };
-                let rt = std::mem::replace(r, crate::lit(false));
-                let rt = bind_expr(rt, &rs, outer);
-                *r = if kind.is_asof() {
-                    rt
-                } else {
-                    bind_expr(rt, &combined, outer)
-                };
+            match kind {
+                crate::JoinKind::Regular(_) => {}
+                crate::JoinKind::Asof(asof) => {
+                    let lt = std::mem::replace(&mut asof.left_time, crate::lit(false));
+                    asof.left_time = bind_expr(lt, &ls, outer);
+                    let rt = std::mem::replace(&mut asof.right_time, crate::lit(false));
+                    asof.right_time = bind_expr(rt, &rs, outer);
+                }
+                crate::JoinKind::MarkIn(spec) => {
+                    let lt = std::mem::replace(&mut spec.left_expr, crate::lit(false));
+                    spec.left_expr = bind_expr(lt, &ls, outer);
+                    let rt = std::mem::replace(&mut spec.right_expr, crate::lit(false));
+                    spec.right_expr = bind_expr(rt, &rs, outer);
+                }
             }
-            if let crate::JoinKind::Asof(asof) = kind {
-                let lt = std::mem::replace(&mut asof.left_time, crate::lit(false));
-                asof.left_time = bind_expr(lt, &ls, outer);
-                let rt = std::mem::replace(&mut asof.right_time, crate::lit(false));
-                asof.right_time = bind_expr(rt, &rs, outer);
-            }
-            if let Some(f) = filter {
-                let taken = std::mem::replace(f, crate::lit(false));
-                *f = bind_expr(taken, &combined, outer);
+            if let Some(cond) = condition {
+                let taken = std::mem::replace(cond, crate::lit(false));
+                *cond = bind_expr(taken, &combined, outer);
             }
             let source_fields: &[Field] = match kind.schema_join_type() {
                 JoinType::LeftSemi

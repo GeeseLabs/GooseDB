@@ -160,16 +160,47 @@ struct KeyEstimates {
     matching: OnceLock<Option<Estimate<u64>>>,
 }
 
+fn split_reorder_condition(
+    condition: Option<&Expr>,
+    left: &Schema,
+    right: &Schema,
+) -> (Vec<(Expr, Expr)>, Option<Expr>) {
+    let merged = left.merge(right);
+    goose_ir::split_join_condition_with(condition, left, right, |c| {
+        super::bindings::total(c, &merged)
+            || matches!(
+                c,
+                Expr::BinaryExpr {
+                    left: a,
+                    op: goose_ir::BinaryOp::Eq,
+                    right: b,
+                    ..
+                } if a.get_type().is_integer()
+                    && a.get_type() == b.get_type()
+                    && expr_supports_numeric_bound(a, &merged, false)
+                    && expr_supports_numeric_bound(b, &merged, false)
+            )
+    })
+}
+
 impl<'a> PricingStats<'a> {
     fn new(source: &'a dyn StatisticsProvider, plan: &LogicalPlan) -> Self {
         // Reserve only join keys. Discovering a key must never read the source.
         let mut tables = HashMap::<String, TableEstimates>::new();
         let Ok(()) = plan.try_visit(&mut |node| {
             if let LogicalPlan::Join {
-                left, right, on, ..
+                left,
+                right,
+                condition,
+                ..
             } = node
             {
-                for (l, r) in on {
+                let (on, _) = split_reorder_condition(
+                    condition.as_ref(),
+                    &left.schema_ref(),
+                    &right.schema_ref(),
+                );
+                for (l, r) in &on {
                     for (input, key) in [(left, l), (right, r)] {
                         if let Some((table, col)) = source_column(input, key) {
                             tables
@@ -262,14 +293,6 @@ impl JoinReorder {
             &[],
         )?;
         Ok((result.data, result.transformed))
-    }
-}
-
-fn join_distribution_keys(join_type: JoinType, on: &[(Expr, Expr)]) -> &[(Expr, Expr)] {
-    if join_type == JoinType::LeftMarkIn {
-        on.split_last().map_or(&[], |(_, domain)| domain)
-    } else {
-        on
     }
 }
 
@@ -391,10 +414,11 @@ fn estimated_leaf_layout(
         LogicalPlan::Join {
             left,
             right,
-            kind: goose_ir::JoinKind::Regular(join_type),
-            on,
+            kind,
+            condition,
             ..
         } => {
+            let join_type = kind.non_asof_join_type()?;
             if matches!(join_type, JoinType::Full | JoinType::Cross) {
                 return None;
             }
@@ -402,7 +426,7 @@ fn estimated_leaf_layout(
             let rs = right.schema_ref();
             let l_bytes = estimated_plan_bytes(left, cx, cte_plans, cte_ests);
             let r_bytes = estimated_plan_bytes(right, cx, cte_plans, cte_ests);
-            let pairs = join_distribution_keys(*join_type, on);
+            let (pairs, _) = split_reorder_condition(condition.as_ref(), &ls, &rs);
             match join_type {
                 JoinType::Left
                 | JoinType::LeftSemi
@@ -413,7 +437,7 @@ fn estimated_leaf_layout(
                     if likely_broadcasts(r_bytes, l_bytes, cx.pool) {
                         return estimated_leaf_layout(left, cx, cte_plans, cte_ests);
                     }
-                    let (l_slots, _) = same_typed_bare_slots(pairs, &ls, &rs)?;
+                    let (l_slots, _) = same_typed_bare_slots(&pairs, &ls, &rs)?;
                     if let Some(existing) = estimated_leaf_layout(left, cx, cte_plans, cte_ests)
                         && existing.iter().all(|s| l_slots.contains(s))
                     {
@@ -422,17 +446,17 @@ fn estimated_leaf_layout(
                     Some(l_slots)
                 }
                 JoinType::Right | JoinType::RightSemi => {
-                    let offset = if *join_type == JoinType::RightSemi {
+                    let offset = if join_type == JoinType::RightSemi {
                         0
                     } else {
                         ls.len()
                     };
-                    if *join_type == JoinType::Right && likely_broadcasts(l_bytes, r_bytes, cx.pool)
+                    if join_type == JoinType::Right && likely_broadcasts(l_bytes, r_bytes, cx.pool)
                     {
                         return estimated_leaf_layout(right, cx, cte_plans, cte_ests)
                             .map(|slots| slots.into_iter().map(|s| s + offset).collect());
                     }
-                    let (_, r_slots) = same_typed_bare_slots(pairs, &ls, &rs)?;
+                    let (_, r_slots) = same_typed_bare_slots(&pairs, &ls, &rs)?;
                     let chosen = if let Some(existing) =
                         estimated_leaf_layout(right, cx, cte_plans, cte_ests)
                         && existing.iter().all(|s| r_slots.contains(s))
@@ -451,7 +475,7 @@ fn estimated_leaf_layout(
                         return estimated_leaf_layout(right, cx, cte_plans, cte_ests)
                             .map(|slots| slots.into_iter().map(|s| s + ls.len()).collect());
                     }
-                    let (l_slots, r_slots) = same_typed_bare_slots(pairs, &ls, &rs)?;
+                    let (l_slots, r_slots) = same_typed_bare_slots(&pairs, &ls, &rs)?;
                     let l_in = estimated_leaf_layout(left, cx, cte_plans, cte_ests)
                         .filter(|s| s.iter().all(|k| l_slots.contains(k)));
                     let r_in = estimated_leaf_layout(right, cx, cte_plans, cte_ests)
@@ -525,16 +549,19 @@ fn reorder(
         LogicalPlan::Join {
             left,
             right,
-            kind: goose_ir::JoinKind::Regular(join_type),
-            on,
+            kind,
+            condition,
             ..
-        } if cx.pool.workers > 1 => {
+        } if cx.pool.workers > 1 && !kind.is_asof() => {
+            let Some(join_type) = kind.non_asof_join_type() else {
+                unreachable!("asof excluded above");
+            };
             let ls = left.schema_ref();
             let rs = right.schema_ref();
             let l_bytes = estimated_plan_bytes(left, cx, cte_plans, cte_ests);
             let r_bytes = estimated_plan_bytes(right, cx, cte_plans, cte_ests);
-            let pairs = join_distribution_keys(*join_type, on);
-            let bare_keys = same_typed_bare_slots(pairs, &ls, &rs).map(|(l_slots, r_slots)| {
+            let (pairs, _) = split_reorder_condition(condition.as_ref(), &ls, &rs);
+            let bare_keys = same_typed_bare_slots(&pairs, &ls, &rs).map(|(l_slots, r_slots)| {
                 let lk: Vec<_> = l_slots
                     .into_iter()
                     .map(|i| ls.field(i).column_id())
@@ -559,7 +586,7 @@ fn reorder(
                     }
                 }
                 JoinType::Right | JoinType::RightSemi => {
-                    if *join_type == JoinType::Right && likely_broadcasts(l_bytes, r_bytes, cx.pool)
+                    if join_type == JoinType::Right && likely_broadcasts(l_bytes, r_bytes, cx.pool)
                     {
                         (Vec::new(), filter_desired_for_schema(desired, &rs))
                     } else {
@@ -677,10 +704,14 @@ impl<'a> JoinRegion<'a> {
                     left,
                     right,
                     kind: goose_ir::JoinKind::Regular(JoinType::Inner | JoinType::Cross),
-                    on,
-                    filter,
+                    condition,
                     ..
                 } => {
+                    let (on, residual) = split_reorder_condition(
+                        condition.as_ref(),
+                        &left.schema_ref(),
+                        &right.schema_ref(),
+                    );
                     let mut child = |p: &'a LogicalPlan| {
                         self.collect(p, opaque).unwrap_or_else(|| {
                             self.leaves.push(p);
@@ -693,10 +724,10 @@ impl<'a> JoinRegion<'a> {
                         (rewrite_with_map(l, &remap), rewrite_with_map(r, &right_map))
                     }));
                     remap.extend(right_map);
-                    (remap, filter.as_ref())
+                    (remap, residual)
                 }
                 LogicalPlan::Filter { input, predicate } => {
-                    (self.collect(input, opaque)?, Some(predicate))
+                    (self.collect(input, opaque)?, Some(predicate.clone()))
                 }
                 LogicalPlan::Project {
                     input,
@@ -726,7 +757,7 @@ impl<'a> JoinRegion<'a> {
                 node,
                 edge_count: self.on.len(),
                 subtree_leaves: start..self.leaves.len(),
-                predicate: rewrite_with_map(predicate, &remap),
+                predicate: rewrite_with_map(&predicate, &remap),
             });
         }
         Some(remap)
@@ -1062,11 +1093,15 @@ fn join_plan_cost(
         LogicalPlan::Join {
             left,
             right,
-            on,
-            filter,
+            condition,
             kind: goose_ir::JoinKind::Regular(kind @ (JoinType::Inner | JoinType::Cross)),
             ..
         } => {
+            let (on, filter) = split_reorder_condition(
+                condition.as_ref(),
+                &left.schema_ref(),
+                &right.schema_ref(),
+            );
             let ndvs = on
                 .iter()
                 .map(|(a, b)| {
@@ -1078,7 +1113,7 @@ fn join_plan_cost(
                 .collect::<Vec<_>>();
             let cost = child(left).join(child(right), *kind, &ndvs);
             match filter {
-                Some(p) => cost.filtered(p),
+                Some(p) => cost.filtered(&p),
                 None => cost,
             }
         }
@@ -1147,10 +1182,15 @@ impl Bridge {
                 LogicalPlan::Join {
                     left,
                     right,
-                    on,
+                    condition,
                     kind: goose_ir::JoinKind::Regular(JoinType::Inner | JoinType::Cross),
                     ..
                 } => {
+                    let (on, _) = split_reorder_condition(
+                        condition.as_ref(),
+                        &left.schema_ref(),
+                        &right.schema_ref(),
+                    );
                     let external = |e| {
                         single_owner_leaf(e, owners)
                             .is_some_and(|i| !self.subtree_leaves.contains(&i))
@@ -2069,8 +2109,7 @@ fn join_inputs(
         } else {
             JoinType::Inner
         }),
-        on,
-        filter: None,
+        condition: goose_ir::join_condition(on, None),
         schema,
     };
     Box::new(match combine_conjunction(ready) {

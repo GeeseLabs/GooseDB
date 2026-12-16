@@ -1,0 +1,72 @@
+---
+source: crates/goose-optimizer/tests/transform_trace.rs
+expression: rendered
+---
+== Initial Logical Plan == [verify: ok]
+Join (Inner): on=[lk = rk], filter=((lk > 5) AND (lx < ry))
+│ facts: not_null=[lk, rk], bounds={lk: [6, 9223372036854775807], rk: [6, 9223372036854775807]}, equiv=[[lk, rk]]
+├─ TableScan: l projection=[*]
+└─ TableScan: r projection=[*]
+
+== Optimization Passes ==
+[main iter 0] EquivalencePropagation (APPLIED) [verify: ok]
+Filter: (rk > 5)
+│ facts: not_null=[lk, rk], bounds={lk: [6, 9223372036854775807], rk: [6, 9223372036854775807]}, equiv=[[lk, rk]]
+└─ Join (Inner): on=[lk = rk], filter=((lk > 5) AND (lx < ry))
+   │ facts: not_null=[lk, rk], bounds={lk: [6, 9223372036854775807], rk: [6, 9223372036854775807]}, equiv=[[lk, rk]]
+   ├─ TableScan: l projection=[*]
+   └─ TableScan: r projection=[*]
+[main iter 0] PredicatePushdown (APPLIED) [verify: ok]
+Join (Inner): on=[lk = rk], filter=((lk > 5) AND (lx < ry))
+│ facts: not_null=[lk, rk], bounds={lk: [6, 9223372036854775807], rk: [6, 9223372036854775807]}, equiv=[[lk, rk]]
+├─ TableScan: l projection=[*]
+└─ Filter: (rk > 5)
+   │ facts: not_null=[rk], bounds={rk: [6, 9223372036854775807]}
+   └─ TableScan: r projection=[*], filters=[(rk > 5)]
+[main iter 1] PredicatePushdown (APPLIED) [verify: ok]
+Join (Inner): on=[lk = rk], filter=(lx < ry)
+│ facts: not_null=[lk, rk], bounds={lk: [6, 9223372036854775807], rk: [6, 9223372036854775807]}, equiv=[[lk, rk]]
+├─ Filter: (lk > 5)
+│  │ facts: not_null=[lk], bounds={lk: [6, 9223372036854775807]}
+│  └─ TableScan: l projection=[*], filters=[(lk > 5)]
+└─ Filter: (rk > 5)
+   │ facts: not_null=[rk], bounds={rk: [6, 9223372036854775807]}
+   └─ TableScan: r projection=[*], filters=[(rk > 5)]
+[join-reorder iter 3] JoinReorder (APPLIED) [verify: ok]
+Filter: (lx < ry)
+│ facts: not_null=[lk, rk], bounds={lk: [6, 9223372036854775807], rk: [6, 9223372036854775807]}, equiv=[[lk, rk]]
+└─ Join (Inner): on=[lk = rk]
+   │ facts: not_null=[lk, rk], bounds={lk: [6, 9223372036854775807], rk: [6, 9223372036854775807]}, equiv=[[lk, rk]]
+   ├─ Filter: (lk > 5)
+   │  │ facts: not_null=[lk], bounds={lk: [6, 9223372036854775807]}
+   │  └─ TableScan: l projection=[*], filters=[(lk > 5)]
+   └─ Filter: (rk > 5)
+      │ facts: not_null=[rk], bounds={rk: [6, 9223372036854775807]}
+      └─ TableScan: r projection=[*], filters=[(rk > 5)]
+[post-reorder iter 4] PredicatePushdown (APPLIED) [verify: ok]
+Join (Inner): on=[lk = rk], filter=(lx < ry)
+│ facts: not_null=[lk, rk], bounds={lk: [6, 9223372036854775807], rk: [6, 9223372036854775807]}, equiv=[[lk, rk]]
+├─ Filter: (lk > 5)
+│  │ facts: not_null=[lk], bounds={lk: [6, 9223372036854775807]}
+│  └─ TableScan: l projection=[*], filters=[(lk > 5)]
+└─ Filter: (rk > 5)
+   │ facts: not_null=[rk], bounds={rk: [6, 9223372036854775807]}
+   └─ TableScan: r projection=[*], filters=[(rk > 5)]
+
+== Join Search Trace ==
+join component=0 path=two-table leaves=2
+leaf id=0 table=l base=10000 rows=3300 base_evidence=stats(default:base-rows):point=10000 rows_evidence=stats(default:predicate-selectivity):point=3300
+leaf id=1 table=r base=10000 rows=3300 base_evidence=stats(default:base-rows):point=10000 rows_evidence=stats(default:predicate-selectivity):point=3300
+edge left=0 right=1 keys=lk=rk
+join estimate basis=0 mask=3 assumed_domain=10000 capped_floor=1089 floor_source=default:max-base-selectivity risk=10658.702973252333 risk_source=risk:unknown-key-multiplicity upper=unknown
+chosen tree=(0,1)
+
+== Final Logical Plan == [verify: ok]
+Join (Inner): on=[lk = rk], filter=(lx < ry)
+│ facts: not_null=[lk, rk], bounds={lk: [6, 9223372036854775807], rk: [6, 9223372036854775807]}, equiv=[[lk, rk]]
+├─ Filter: (lk > 5)
+│  │ facts: not_null=[lk], bounds={lk: [6, 9223372036854775807]}
+│  └─ TableScan: l projection=[*], filters=[(lk > 5)]
+└─ Filter: (rk > 5)
+   │ facts: not_null=[rk], bounds={rk: [6, 9223372036854775807]}
+   └─ TableScan: r projection=[*], filters=[(rk > 5)]

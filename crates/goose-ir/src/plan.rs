@@ -779,14 +779,25 @@ pub struct AsofJoinSpec {
     pub match_op: AsofMatchOp,
 }
 
-/// Logical join semantics: standard relational join or as-of timestamp join.
+/// 3-valued `IN` membership equality `(left_expr = right_expr)` for a mark join.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct MarkInSpec {
+    pub left_expr: Expr,
+    pub right_expr: Expr,
+}
+
+/// Logical join semantics: standard relational join, as-of timestamp join, or
+/// 3-valued `IN` membership mark join.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum JoinKind {
     /// Standard relational join (`Inner`, `Left`, `Right`, `Full`, `Cross`,
-    /// `Semi`/`Anti`/`Mark`/`Single`).
+    /// `Semi`/`Anti`/`LeftMark`/`Single`).
     Regular(JoinType),
     /// As-of join matching the single nearest qualifying right timestamp per left row.
     Asof(Box<AsofJoinSpec>),
+    /// 3-valued `IN` membership mark join: `LogicalPlan::Join.condition` holds the 2-valued
+    /// correlation/domain predicate while `MarkInSpec` holds the 3-valued membership equality.
+    MarkIn(Box<MarkInSpec>),
 }
 
 impl From<JoinType> for JoinKind {
@@ -810,17 +821,31 @@ impl JoinKind {
         }))
     }
 
+    pub fn mark_in(left_expr: Expr, right_expr: Expr) -> Self {
+        Self::MarkIn(Box::new(MarkInSpec {
+            left_expr,
+            right_expr,
+        }))
+    }
+
     pub fn as_regular(&self) -> Option<JoinType> {
         match self {
             Self::Regular(join_type) => Some(*join_type),
-            Self::Asof(_) => None,
+            Self::Asof(_) | Self::MarkIn(_) => None,
         }
     }
 
     pub fn as_asof(&self) -> Option<&AsofJoinSpec> {
         match self {
             Self::Asof(spec) => Some(spec),
-            Self::Regular(_) => None,
+            Self::Regular(_) | Self::MarkIn(_) => None,
+        }
+    }
+
+    pub fn as_mark_in(&self) -> Option<&MarkInSpec> {
+        match self {
+            Self::MarkIn(spec) => Some(spec),
+            Self::Regular(_) | Self::Asof(_) => None,
         }
     }
 
@@ -828,11 +853,25 @@ impl JoinKind {
         matches!(self, Self::Asof(_))
     }
 
+    pub fn is_mark_in(&self) -> bool {
+        matches!(self, Self::MarkIn(_))
+    }
+
+    /// Relational join type for non-asof joins (`Regular` or `MarkIn` -> `LeftMarkIn`).
+    pub fn non_asof_join_type(&self) -> Option<JoinType> {
+        match self {
+            Self::Regular(join_type) => Some(*join_type),
+            Self::MarkIn(_) => Some(JoinType::LeftMarkIn),
+            Self::Asof(_) => None,
+        }
+    }
+
     /// Relational join type governing output column layout and null-padding.
     pub fn schema_join_type(&self) -> JoinType {
         match self {
             Self::Regular(join_type) => *join_type,
             Self::Asof(spec) => spec.join_type.into(),
+            Self::MarkIn(_) => JoinType::LeftMarkIn,
         }
     }
 
@@ -844,23 +883,151 @@ impl JoinKind {
     pub fn input_columns(
         &self,
         schemas: (&Schema, &Schema),
-        on: &[(Expr, Expr)],
-        filter: Option<&Expr>,
+        condition: Option<&Expr>,
         required: &HashSet<ColumnId>,
     ) -> (HashSet<ColumnId>, HashSet<ColumnId>) {
         match self {
             Self::Regular(join_type) => {
-                join_type.input_columns(schemas, on, filter, None, required)
+                join_type.input_columns(schemas, &[], condition, None, required)
             }
             Self::Asof(spec) => JoinType::Inner.input_columns(
                 schemas,
-                on,
-                filter,
+                &[],
+                condition,
                 Some((&spec.left_time, &spec.right_time)),
+                required,
+            ),
+            Self::MarkIn(spec) => JoinType::LeftMarkIn.input_columns(
+                schemas,
+                &[],
+                condition,
+                Some((&spec.left_expr, &spec.right_expr)),
                 required,
             ),
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExprJoinSide {
+    Left,
+    Right,
+    Both,
+    Neither,
+    Unresolved,
+}
+
+fn expr_join_side(
+    expr: &Expr,
+    left_index: &crate::properties::SchemaSlotIndex<'_>,
+    right_index: &crate::properties::SchemaSlotIndex<'_>,
+) -> ExprJoinSide {
+    let mut saw_left = false;
+    let mut saw_right = false;
+    let mut unresolved = false;
+    expr.any_expr(&mut |node| {
+        match node {
+            Expr::Column { .. } => {
+                let in_left = left_index.unique_slot(node).is_some();
+                let in_right = right_index.unique_slot(node).is_some();
+                match (in_left, in_right) {
+                    (true, false) => saw_left = true,
+                    (false, true) => saw_right = true,
+                    (true, true) => {
+                        saw_left = true;
+                        saw_right = true;
+                    }
+                    (false, false) => unresolved = true,
+                }
+            }
+            Expr::OuterColumn { .. }
+            | Expr::ScalarSubquery(_)
+            | Expr::Exists { .. }
+            | Expr::InSubquery { .. } => {
+                unresolved = true;
+            }
+            _ => {}
+        }
+        unresolved
+    });
+    if unresolved {
+        return ExprJoinSide::Unresolved;
+    }
+    match (saw_left, saw_right) {
+        (true, false) => ExprJoinSide::Left,
+        (false, true) => ExprJoinSide::Right,
+        (true, true) => ExprJoinSide::Both,
+        (false, false) => ExprJoinSide::Neither,
+    }
+}
+
+/// Combine explicit equi-join pairs and an optional residual predicate into one
+/// boolean join condition, placing equi-join equalities before residuals.
+pub fn join_condition(on: Vec<(Expr, Expr)>, filter: Option<Expr>) -> Option<Expr> {
+    let mut parts = Vec::with_capacity(on.len() + usize::from(filter.is_some()));
+    for (l, r) in on {
+        parts.push(l.eq(r));
+    }
+    if let Some(f) = filter {
+        parts.extend(crate::split_conjunction(f));
+    }
+    crate::combine_conjunction(parts)
+}
+
+/// Partition a join condition into extractable equi-join key pairs `(left, right)`
+/// and any remaining residual predicate, preserving evaluation order around
+/// conjuncts where `is_safe` returns `false`.
+pub fn split_join_condition_with(
+    condition: Option<&Expr>,
+    left_schema: &Schema,
+    right_schema: &Schema,
+    mut is_safe: impl FnMut(&Expr) -> bool,
+) -> (Vec<(Expr, Expr)>, Option<Expr>) {
+    let Some(cond) = condition else {
+        return (Vec::new(), None);
+    };
+    let left_index = crate::properties::SchemaSlotIndex::new(left_schema);
+    let right_index = crate::properties::SchemaSlotIndex::new(right_schema);
+    let mut on = Vec::new();
+    let mut residuals = Vec::new();
+    let mut can_extract = true;
+    for conjunct in crate::split_conjunction(cond.clone()) {
+        can_extract &= is_safe(&conjunct);
+        if can_extract
+            && let Expr::BinaryExpr {
+                left,
+                op: crate::BinaryOp::Eq,
+                right,
+                ..
+            } = &conjunct
+        {
+            match (
+                expr_join_side(left, &left_index, &right_index),
+                expr_join_side(right, &left_index, &right_index),
+            ) {
+                (ExprJoinSide::Left, ExprJoinSide::Right) => {
+                    on.push(((**left).clone(), (**right).clone()));
+                    continue;
+                }
+                (ExprJoinSide::Right, ExprJoinSide::Left) => {
+                    on.push(((**right).clone(), (**left).clone()));
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        residuals.push(conjunct);
+    }
+    (on, crate::combine_conjunction(residuals))
+}
+
+/// Partition a join condition using [`Expr::is_infallible`] as the prefix-safety guard.
+pub fn split_join_condition(
+    condition: Option<&Expr>,
+    left_schema: &Schema,
+    right_schema: &Schema,
+) -> (Vec<(Expr, Expr)>, Option<Expr>) {
+    split_join_condition_with(condition, left_schema, right_schema, Expr::is_infallible)
 }
 
 /// Advisory membership from a completed exchange. An exact set is indexed from a
@@ -998,8 +1165,7 @@ pub enum LogicalPlan {
         left: Box<LogicalPlan>,
         right: Box<LogicalPlan>,
         kind: JoinKind,
-        on: Vec<(Expr, Expr)>,
-        filter: Option<Expr>,
+        condition: Option<Expr>,
         schema: Schema,
     },
     Sort {
@@ -1063,7 +1229,7 @@ impl_plan_traits! {
     Filter { input, predicate },
     Project { input, exprs, schema },
     Aggregate { default_groups, input, group_exprs, grouping_sets, aggr_exprs, schema },
-    Join { left, right, kind, on, filter, schema },
+    Join { left, right, kind, condition, schema },
     Sort { input, exprs },
     Limit { input, skip, fetch },
     Union { inputs, schema },
@@ -1230,13 +1396,19 @@ macro_rules! logical_inputs {
                 Self::Filter { predicate, .. } => visit(predicate),
                 Self::Project { exprs, .. } => exprs.$iter().try_for_each(visit),
                 Self::Aggregate { group_exprs, aggr_exprs, .. } => group_exprs.$iter().chain(aggr_exprs).try_for_each(visit),
-                Self::Join { kind, on, filter, .. } => {
-                    for (left, right) in on { visit(left)?; visit(right)?; }
-                    if let JoinKind::Asof(asof) = kind {
-                        visit(&$($mutable)? asof.left_time)?;
-                        visit(&$($mutable)? asof.right_time)?;
+                Self::Join { kind, condition, .. } => {
+                    match kind {
+                        JoinKind::Regular(_) => {}
+                        JoinKind::Asof(asof) => {
+                            visit(&$($mutable)? asof.left_time)?;
+                            visit(&$($mutable)? asof.right_time)?;
+                        }
+                        JoinKind::MarkIn(mark_in) => {
+                            visit(&$($mutable)? mark_in.left_expr)?;
+                            visit(&$($mutable)? mark_in.right_expr)?;
+                        }
                     }
-                    filter.$iter().try_for_each(visit)
+                    condition.$iter().try_for_each(visit)
                 }
                 Self::Sort { exprs, .. } =>
                     exprs.$iter().try_for_each(|key| visit(&$($mutable)? key.expr)),
@@ -1781,11 +1953,10 @@ impl LogicalPlan {
             ),
             Self::Join {
                 kind,
-                on,
-                filter,
+                condition,
                 schema,
                 ..
-            } => binary!(Join, kind, on, filter, schema),
+            } => binary!(Join, kind, condition, schema),
             Self::Sort { exprs, .. } => unary!(Sort, "Sort takes 1 child", exprs),
             Self::Limit { skip, fetch, .. } => unary!(Limit, "Limit takes 1 child", skip, fetch),
             Self::Union { schema, .. } => Self::Union {

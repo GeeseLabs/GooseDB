@@ -153,8 +153,7 @@ fn join(
         left: scan(left, left_schema),
         right: scan(right, right_schema),
         kind: goose_ir::JoinKind::Regular(join_type),
-        on: vec![on],
-        filter: None,
+        condition: Some(on.0.eq(on.1)),
         schema: if matches!(join_type, JoinType::LeftSemi | JoinType::LeftAnti) {
             left_schema.clone()
         } else {

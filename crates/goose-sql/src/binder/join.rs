@@ -28,7 +28,6 @@ use goose_ir::Schema;
 use goose_ir::col_with_id;
 use goose_ir::next_column_id;
 use goose_ir::scalar_fn;
-use goose_ir::split_conjunction;
 
 use super::SqlBinder;
 use super::query::reject_unnest;
@@ -182,8 +181,7 @@ impl SqlBinder<'_> {
         let LogicalPlan::Join {
             left,
             right,
-            on,
-            filter,
+            condition,
             schema,
             ..
         } = &mut joined
@@ -195,6 +193,10 @@ impl SqlBinder<'_> {
                 "ASOF requires one inequality comparing the left and right inputs",
             )
         };
+        let left_schema = left.schema();
+        let right_schema = right.schema();
+        let (on, mut filter) =
+            goose_ir::split_join_condition(condition.as_ref(), &left_schema, &right_schema);
         let Some(Expr::BinaryExpr {
             op,
             left: lhs,
@@ -211,8 +213,6 @@ impl SqlBinder<'_> {
             BinaryOp::Lt => AsofMatchOp::Lt,
             _ => exn::bail!(invalid_match()),
         };
-        let left_schema = left.schema();
-        let right_schema = right.schema();
         let uses_only = |expr: &Expr, schema: &Schema| {
             let mut keys = HashSet::new();
             expr.referenced_column_ids(&mut keys);
@@ -242,8 +242,7 @@ impl SqlBinder<'_> {
                     right_time,
                     match_op,
                 ),
-                on: std::mem::take(on),
-                filter: None,
+                condition: goose_ir::join_condition(on, None),
                 schema: schema.clone(),
             },
             scope,
@@ -306,9 +305,6 @@ impl SqlBinder<'_> {
             cols: combined_cols,
         };
 
-        let left_key_set: HashSet<ColumnId> = left_scope.cols.iter().map(|c| c.id).collect();
-        let right_key_set: HashSet<ColumnId> = right_scope.cols.iter().map(|c| c.id).collect();
-
         let natural;
         let constraint = if matches!(constraint, JoinConstraint::Natural) {
             let mut seen = HashSet::new();
@@ -341,8 +337,7 @@ impl SqlBinder<'_> {
             join_type
         };
 
-        let mut on = Vec::new();
-        let mut filter = None;
+        let mut condition = None;
         let mut using = Vec::new();
 
         match constraint {
@@ -364,25 +359,11 @@ impl SqlBinder<'_> {
                         "Window functions are not allowed in JOIN ON"
                     ));
                 }
-                let conjuncts = split_conjunction(bound);
-                let mut residuals = Vec::new();
-                let mut can_extract = true;
-                for c in conjuncts {
-                    // Hash keys run on the whole input, before residual guards.
-                    // Keep a fallible term and everything after it in evaluation order.
-                    can_extract &= c.is_infallible();
-                    if can_extract
-                        && let Some(pair) = extract_join_eq(&c, &left_key_set, &right_key_set)
-                    {
-                        on.push(pair);
-                    } else {
-                        residuals.push(c);
-                    }
-                }
-                filter = goose_ir::combine_conjunction(residuals);
+                condition = Some(bound);
             }
             JoinConstraint::Using(cols) => {
                 let mut seen = HashSet::new();
+                let mut on = Vec::new();
                 for obj_name in cols {
                     let parts = ident_parts(obj_name);
                     let [col_name] = parts.as_slice() else {
@@ -426,6 +407,7 @@ impl SqlBinder<'_> {
                             .map_err(SqlError::from_function)?,
                     );
                 }
+                condition = goose_ir::join_condition(on, None);
             }
             other => {
                 return Err(exn::Exn::new(SqlError::invalid_sql(format!(
@@ -438,8 +420,7 @@ impl SqlBinder<'_> {
             (left_plan, left_scope),
             (right_plan, right_scope),
             join_type,
-            on,
-            filter,
+            condition,
         )?;
         if using.is_empty() || matches!(join_type, JoinType::LeftAnti | JoinType::LeftSemi) {
             return Ok((plan, scope));
@@ -503,8 +484,7 @@ impl SqlBinder<'_> {
         (left_plan, left_scope): super::BoundSelect,
         (right_plan, right_scope): super::BoundSelect,
         join_type: JoinType,
-        on: Vec<(Expr, Expr)>,
-        filter: Option<Expr>,
+        condition: Option<Expr>,
     ) -> exn::Result<(LogicalPlan, BindScope), SqlError> {
         if join_type.appends_subquery_value() {
             return Err(exn::Exn::new(SqlError::invalid_sql(
@@ -521,8 +501,7 @@ impl SqlBinder<'_> {
             left: Box::new(left_plan),
             right: Box::new(right_plan),
             kind: join_type.into(),
-            on,
-            filter,
+            condition,
             schema: out_schema,
         };
         Ok((plan, out_scope))
@@ -535,34 +514,4 @@ pub(super) fn is_unnest(factor: &TableFactor) -> bool {
 
 pub(super) fn is_lateral(factor: &TableFactor) -> bool {
     matches!(factor, TableFactor::Derived { lateral: true, .. })
-}
-
-fn extract_join_eq(
-    expr: &Expr,
-    left_cols: &HashSet<ColumnId>,
-    right_cols: &HashSet<ColumnId>,
-) -> Option<(Expr, Expr)> {
-    let Expr::BinaryExpr {
-        left,
-        op: BinaryOp::Eq,
-        right,
-        ..
-    } = expr
-    else {
-        return None;
-    };
-    let mut lr = HashSet::new();
-    let mut rr = HashSet::new();
-    left.referenced_column_ids(&mut lr);
-    right.referenced_column_ids(&mut rr);
-    if lr.is_empty() || rr.is_empty() {
-        return None;
-    }
-    if lr.iter().all(|c| left_cols.contains(c)) && rr.iter().all(|c| right_cols.contains(c)) {
-        return Some(((**left).clone(), (**right).clone()));
-    }
-    if lr.iter().all(|c| right_cols.contains(c)) && rr.iter().all(|c| left_cols.contains(c)) {
-        return Some(((**right).clone(), (**left).clone()));
-    }
-    None
 }

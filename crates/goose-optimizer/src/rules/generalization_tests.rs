@@ -254,9 +254,17 @@ fn aggregate_fusion_factors_common_conjuncts_and_preserves_partial_overlap() {
             p,
             LogicalPlan::Join {
                 kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-                on,
+                left,
+                right,
+                condition,
                 ..
-            } if !on.is_empty()
+            } if !super::bindings::split_join_condition_infallible(
+                condition.as_ref(),
+                &left.schema_ref(),
+                &right.schema_ref(),
+            )
+            .0
+            .is_empty()
         )),
         1,
         "factored join equality should convert CrossJoin to Inner HashJoin:\n{}",
@@ -684,19 +692,39 @@ fn inner_below_left_preserves_fields_and_rebinds_only_preserved_columns() {
     let LogicalPlan::Join {
         kind: goose_ir::JoinKind::Regular(JoinType::Left),
         left,
-        filter,
+        right,
+        condition,
         ..
     } = input.as_ref()
     else {
         panic!()
     };
+    let (_, filter) = super::bindings::split_join_condition_infallible(
+        condition.as_ref(),
+        &left.schema_ref(),
+        &right.schema_ref(),
+    );
     assert_eq!(
         filter.as_ref().map(ToString::to_string),
         Some("(a.v > b.k)".into())
     );
-    assert!(
-        matches!(left.as_ref(), LogicalPlan::Join { kind: goose_ir::JoinKind::Regular(JoinType::Inner), on, .. } if on.len() == 1 && on[0].0.to_string() == "a.k" && on[0].1.to_string() == "c.k")
-    );
+    assert!(matches!(
+        left.as_ref(),
+        LogicalPlan::Join {
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
+            left: il,
+            right: ir,
+            condition: ic,
+            ..
+        } if {
+            let (on, _) = super::bindings::split_join_condition_infallible(
+                ic.as_ref(),
+                &il.schema_ref(),
+                &ir.schema_ref(),
+            );
+            on.len() == 1 && on[0].0.to_string() == "a.k" && on[0].1.to_string() == "c.k"
+        }
+    ));
     // Strengthening may independently make a null-rejecting join inner. Neither
     // the B-dependent key nor residual can be pushed through the outer join.
     for plan in [

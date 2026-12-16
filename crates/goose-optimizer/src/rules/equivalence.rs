@@ -448,8 +448,7 @@ fn derive_variant_facts(plan: &LogicalPlan, mut child_facts: Vec<VariantFacts>) 
             left,
             right,
             kind: goose_ir::JoinKind::Regular(JoinType::Inner | JoinType::Cross),
-            on,
-            filter,
+            condition,
             ..
         } => {
             let mut kids = child_facts.into_iter();
@@ -501,22 +500,8 @@ fn derive_variant_facts(plan: &LogicalPlan, mut child_facts: Vec<VariantFacts>) 
                 .iter()
                 .chain(&right_schema.fields)
                 .any(|f| f.data_type == DataType::Variant);
-            if has_variant {
-                for (a, b) in on {
-                    if let (Some(a), Some(b)) = (bound(a, &left_schema), bound(b, &right_schema))
-                        && a.get_type() == DataType::Variant
-                        && b.get_type() == DataType::Variant
-                        && let (Some(la), Some(rb)) = (
-                            resolved_slot(&a, &left_schema),
-                            resolved_slot(&b, &right_schema),
-                        )
-                    {
-                        out.push_pair(la, lw + rb);
-                    }
-                }
-                if let Some(f) = filter {
-                    out.record_predicate(f, &left_schema.merge(&right_schema));
-                }
+            if has_variant && let Some(cond) = condition {
+                out.record_predicate(cond, &left_schema.merge(&right_schema));
             }
             out
         }
@@ -745,19 +730,10 @@ impl<'a> Facts<'a> {
                 left,
                 right,
                 kind: goose_ir::JoinKind::Regular(JoinType::Inner | JoinType::Cross),
-                on,
-                filter,
+                condition,
                 ..
             } if joins_safe => {
-                for (a, b) in on {
-                    if let (Some(a), Some(b)) = (
-                        bound_in_root(a, &left.schema_ref(), root),
-                        bound_in_root(b, &right.schema_ref(), root),
-                    ) {
-                        self.edge(root, &a, BinaryOp::Eq, &b);
-                    }
-                }
-                if let Some(p) = filter
+                if let Some(p) = condition
                     && let Some(pred) =
                         bound_in_root(p, &left.schema().merge(&right.schema()), root)
                 {
@@ -987,25 +963,25 @@ fn rename_constraint(p: Expr, target: &Expr) -> Expr {
     .data
 }
 
-pub(super) fn join_exprs_safe(
-    left: &Schema,
-    right: &Schema,
-    on: &[(Expr, Expr)],
-    filter: Option<&Expr>,
-) -> bool {
-    on.iter().all(|(a, b)| {
-        expr_is_infallible(a, Some(left))
-            && expr_is_infallible(b, Some(right))
-            && match (a.data_type(left), b.data_type(right)) {
-                (Ok(ta), Ok(tb)) => {
-                    ta == tb
-                        || (ta.is_numeric() && tb.is_numeric())
-                        || ta == DataType::Null
-                        || tb == DataType::Null
-                }
-                _ => false,
+pub(super) fn join_exprs_safe(left: &Schema, right: &Schema, condition: Option<&Expr>) -> bool {
+    let Some(cond) = condition else {
+        return true;
+    };
+    let merged = left.merge(right);
+    if !expr_is_infallible(cond, Some(&merged)) {
+        return false;
+    }
+    let (on, _) = goose_ir::split_join_condition_with(Some(cond), left, right, |_| true);
+    on.iter()
+        .all(|(a, b)| match (a.data_type(left), b.data_type(right)) {
+            (Ok(ta), Ok(tb)) => {
+                ta == tb
+                    || (ta.is_numeric() && tb.is_numeric())
+                    || ta == DataType::Null
+                    || tb == DataType::Null
             }
-    }) && filter.is_none_or(|f| expr_is_infallible(f, Some(&left.merge(right))))
+            _ => false,
+        })
 }
 
 #[stacksafe::stacksafe]
@@ -1041,19 +1017,22 @@ pub(super) fn node_is_structurally_infallible(plan: &LogicalPlan, cte_safe: &Saf
         LogicalPlan::Join {
             left,
             right,
-            on,
-            filter,
+            condition,
             kind: goose_ir::JoinKind::Regular(JoinType::Inner | JoinType::Cross),
             ..
         } => {
             let ls = left.schema_ref();
             let rs = right.schema_ref();
-            on.iter().all(|(a, b)| {
-                a.is_infallible()
-                    && b.is_infallible()
-                    && a.data_type(&ls)
-                        .is_ok_and(|ty| b.data_type(&rs).ok().as_ref() == Some(&ty))
-            }) && filter.as_ref().is_none_or(Expr::is_infallible)
+            condition.as_ref().is_none_or(|c| {
+                c.is_infallible()
+                    && goose_ir::split_join_condition_with(Some(c), &ls, &rs, |_| true)
+                        .0
+                        .iter()
+                        .all(|(a, b)| {
+                            a.data_type(&ls)
+                                .is_ok_and(|ty| b.data_type(&rs).ok().as_ref() == Some(&ty))
+                        })
+            })
         }
         LogicalPlan::Aggregate {
             input,
@@ -1144,11 +1123,10 @@ pub(super) fn node_is_infallible(plan: &LogicalPlan, scope: &Scope) -> bool {
         LogicalPlan::Join {
             left,
             right,
-            on,
-            filter,
+            condition,
             kind: goose_ir::JoinKind::Regular(JoinType::Inner | JoinType::Cross),
             ..
-        } => join_exprs_safe(&left.schema_ref(), &right.schema_ref(), on, filter.as_ref()),
+        } => join_exprs_safe(&left.schema_ref(), &right.schema_ref(), condition.as_ref()),
         LogicalPlan::Union { .. } | LogicalPlan::Values { .. } | LogicalPlan::Limit { .. } => true,
         LogicalPlan::Sort { exprs, .. } => exprs.iter().all(|s| s.expr.is_infallible()),
         LogicalPlan::CteRef { id, schema } => scope.get(id).is_some_and(|p| {
@@ -1705,7 +1683,7 @@ fn substitute_constant_columns(
                 left,
                 right,
                 kind: goose_ir::JoinKind::Regular(join_type),
-                on,
+                condition,
                 ..
             } if matches!(
                 join_type,
@@ -1715,7 +1693,7 @@ fn substitute_constant_columns(
                     | JoinType::Full
                     | JoinType::LeftSemi
                     | JoinType::LeftAnti
-            ) && on.len() >= 2 =>
+            ) && condition.is_some() =>
             {
                 let lc = &child_props[0].constants;
                 let rc = &child_props[1].constants;
@@ -1724,28 +1702,41 @@ fn substitute_constant_columns(
                 } else {
                     let ls = left.schema();
                     let rs = right.schema();
-                    let mut kept = Vec::with_capacity(on.len());
-                    let mut dropped = false;
-                    let orig_len = on.len();
-                    for (idx, pair) in std::mem::take(on).into_iter().enumerate() {
-                        let remaining = orig_len - idx - 1;
-                        let same_const = match (
-                            expression_constant(&pair.0, &ls, lc),
-                            expression_constant(&pair.1, &rs, rc),
-                        ) {
-                            (Some(lv), Some(rv)) => lv == rv && lv.data_type() == rv.data_type(),
-                            _ => false,
-                        };
-                        if same_const && kept.len() + remaining >= 1 {
-                            dropped = true;
-                        } else {
-                            kept.push(pair);
+                    let (on, residual) = super::bindings::split_join_condition_infallible(
+                        condition.as_ref(),
+                        &ls,
+                        &rs,
+                    );
+                    if on.len() < 2 {
+                        Transformed::no(plan)
+                    } else {
+                        let mut kept = Vec::with_capacity(on.len());
+                        let mut dropped = false;
+                        let orig_len = on.len();
+                        for (idx, pair) in on.into_iter().enumerate() {
+                            let remaining = orig_len - idx - 1;
+                            let same_const = match (
+                                expression_constant(&pair.0, &ls, lc),
+                                expression_constant(&pair.1, &rs, rc),
+                            ) {
+                                (Some(lv), Some(rv)) => {
+                                    lv == rv && lv.data_type() == rv.data_type()
+                                }
+                                _ => false,
+                            };
+                            if same_const && kept.len() + remaining >= 1 {
+                                dropped = true;
+                            } else {
+                                kept.push(pair);
+                            }
                         }
-                    }
-                    *on = kept;
-                    Transformed {
-                        data: plan,
-                        transformed: dropped,
+                        if dropped {
+                            *condition = goose_ir::join_condition(kept, residual);
+                        }
+                        Transformed {
+                            data: plan,
+                            transformed: dropped,
+                        }
                     }
                 }
             }
@@ -1775,9 +1766,8 @@ fn substitute_constant_columns(
 fn propagate_key_bounds(
     (source, source_props): (&LogicalPlan, &LogicalProperties),
     (target, target_props): (&mut LogicalPlan, &mut LogicalProperties),
-    on: &[(Expr, Expr)],
+    condition: Option<&Expr>,
     reverse: bool,
-    filter: Option<&Expr>,
     scope: &mut Scope,
     target_infallible: bool,
 ) -> Result<bool, goose_ir::IrError> {
@@ -1793,10 +1783,11 @@ fn propagate_key_bounds(
     } else {
         (&src_schema, &dst_schema)
     };
-    if !join_exprs_safe(l, r, on, filter) {
+    if !join_exprs_safe(l, r, condition) {
         return Ok(false);
     }
-    'keys: for (a, b) in on {
+    let (on, _) = super::bindings::split_join_condition_infallible(condition, l, r);
+    'keys: for (a, b) in &on {
         let (from, to) = if reverse { (b, a) } else { (a, b) };
         let (Some(li), Some(ri)) = (
             resolved_slot(from, &src_schema),
@@ -2185,43 +2176,44 @@ fn check_enforced(
             left,
             right,
             kind: goose_ir::JoinKind::Regular(JoinType::Inner | JoinType::Cross),
-            on,
-            filter,
+            condition,
             schema,
         } => {
             if !state.reserve_copy(proof.bytes) {
                 return Enforced::Exhausted;
             }
             let norm_pred = positional_key(pred, schema, 0);
-            let in_filter = filter.as_ref().is_some_and(|f| {
-                split_conjunction(f.clone()).iter().any(|e| {
-                    positional_key(e, schema, 0)
-                        .zip(norm_pred.as_ref())
-                        .is_some_and(|(a, b)| same_physical_expr(&a, b))
-                })
-            });
-            if in_filter {
-                return Enforced::Yes;
-            }
-            let (left_schema, right_schema) = (left.schema_ref(), right.schema_ref());
-            let in_on = matches!(
-                &norm_pred,
-                Some(Expr::BinaryExpr {
-                    left: pl,
-                    op: BinaryOp::Eq,
-                    right: pr,
-                    ..
-                }) if on.iter().any(|(a, b)| {
-                    let Some((na, nb)) = positional_key(a, &left_schema, 0)
-                        .zip(positional_key(b, &right_schema, left_schema.len()))
-                    else {
+            let in_condition = condition.as_ref().is_some_and(|cond| {
+                split_conjunction(cond.clone()).iter().any(|e| {
+                    let Some(ne) = positional_key(e, schema, 0) else {
                         return false;
                     };
-                    (same_physical_expr(pl, &na) && same_physical_expr(pr, &nb))
-                        || (same_physical_expr(pl, &nb) && same_physical_expr(pr, &na))
+                    let Some(np) = norm_pred.as_ref() else {
+                        return false;
+                    };
+                    if same_physical_expr(&ne, np) {
+                        return true;
+                    }
+                    matches!(
+                        (&ne, np),
+                        (
+                            Expr::BinaryExpr {
+                                left: el,
+                                op: BinaryOp::Eq,
+                                right: er,
+                                ..
+                            },
+                            Expr::BinaryExpr {
+                                left: pl,
+                                op: BinaryOp::Eq,
+                                right: pr,
+                                ..
+                            },
+                        ) if same_physical_expr(pl, er) && same_physical_expr(pr, el)
+                    )
                 })
-            );
-            if in_on {
+            });
+            if in_condition {
                 return Enforced::Yes;
             }
             let width = left.schema_ref().len();
@@ -3418,15 +3410,13 @@ fn derive_enforced_state(
         }
         LogicalPlan::Join {
             kind: goose_ir::JoinKind::Regular(JoinType::Inner | JoinType::Cross),
-            on,
-            filter,
+            condition,
             ..
         } => {
             let mut iter = child_states.into_iter();
             let mut left = iter.next().unwrap_or_default();
             let mut right = iter.next().unwrap_or_default();
-            let any_f =
-                left.has_any_filter || right.has_any_filter || filter.is_some() || !on.is_empty();
+            let any_f = left.has_any_filter || right.has_any_filter || condition.is_some();
             let lw = child_schemas.first().map_or(0, |s| s.len());
             let rw = child_schemas.get(1).map_or(0, |s| s.len());
             let opaque_single = concat_opaque(left.opaque_single, right.opaque_single, lw, rw);
@@ -3440,8 +3430,8 @@ fn derive_enforced_state(
             let deferred_bases =
                 DeferredList::merge_disjoint(left.deferred_bases, right.deferred_bases, lw);
             let mut pending = DeferredList::merge_disjoint(left.pending, right.pending, lw);
-            if let Some(f) = filter {
-                pending.extend_unshifted(ExactDomainMap::collect_multi_domains(f, out_schema));
+            if let Some(c) = condition {
+                pending.extend_unshifted(ExactDomainMap::collect_multi_domains(c, out_schema));
             }
             let mut st = EnforcedFacts {
                 has_any_filter: any_f,
@@ -4381,8 +4371,7 @@ impl OptimizerRule for EquivalencePropagation {
                     kind: goose_ir::JoinKind::Regular(JoinType::Right),
                     left,
                     right,
-                    on,
-                    filter,
+                    condition,
                     ..
                 } => {
                     let [left_props, right_props] = ctx.child_props else {
@@ -4391,9 +4380,8 @@ impl OptimizerRule for EquivalencePropagation {
                     Some(propagate_key_bounds(
                         (right, right_props),
                         (left, left_props),
-                        on,
+                        condition.as_ref(),
                         true,
-                        filter.as_ref(),
                         scope,
                         inputs[0],
                     )?)
@@ -4405,8 +4393,7 @@ impl OptimizerRule for EquivalencePropagation {
                         ),
                     left,
                     right,
-                    on,
-                    filter,
+                    condition,
                     ..
                 } => {
                     let [left_props, right_props] = ctx.child_props else {
@@ -4415,9 +4402,8 @@ impl OptimizerRule for EquivalencePropagation {
                     Some(propagate_key_bounds(
                         (left, left_props),
                         (right, right_props),
-                        on,
+                        condition.as_ref(),
                         false,
-                        filter.as_ref(),
                         scope,
                         inputs[1],
                     )?)
@@ -4426,7 +4412,7 @@ impl OptimizerRule for EquivalencePropagation {
                     left,
                     right,
                     kind: goose_ir::JoinKind::Asof(asof),
-                    on,
+                    condition,
                     ..
                 } if expr_is_infallible(&asof.left_time, Some(&left.schema_ref()))
                     && expr_is_infallible(&asof.right_time, Some(&right.schema_ref())) =>
@@ -4437,9 +4423,8 @@ impl OptimizerRule for EquivalencePropagation {
                     Some(propagate_key_bounds(
                         (left, left_props),
                         (right, right_props),
-                        on,
+                        condition.as_ref(),
                         false,
-                        None,
                         scope,
                         inputs[1],
                     )?)
@@ -5348,8 +5333,7 @@ mod tests {
             left: Box::new(q.clone()),
             right: Box::new(q.clone()),
             kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi),
-            on: vec![],
-            filter: Some(goose_ir::binary(
+            condition: Some(goose_ir::binary(
                 col_ref(q.schema_ref().field(0)),
                 BinaryOp::IsNotDistinctFrom,
                 col_ref(q.schema_ref().field(0)),
@@ -5627,9 +5611,8 @@ mod tests {
             schema: a.schema().merge(&b.schema()),
             left: Box::new(a),
             right: Box::new(b),
-            on: vec![(col(key), col(to))],
+            condition: Some(col(key).eq(col(to))),
             kind: goose_ir::JoinKind::Regular(ty),
-            filter: None,
         };
         let input = join(
             join(
@@ -5698,9 +5681,8 @@ mod tests {
             schema: fact.schema().merge(&dim.schema()),
             left: Box::new(fact),
             right: Box::new(dim),
-            on: vec![(col("s_date_sk"), col("d_date_sk"))],
+            condition: Some(col("s_date_sk").eq(col("d_date_sk"))),
             kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-            filter: None,
         };
         let agg = goose_ir::test_support::bind_test_plan(LogicalPlan::Aggregate {
             input: Box::new(joined),
@@ -5752,11 +5734,12 @@ mod tests {
             let left = scan(&format!("t{i}"), &["k"]);
             let schema = left.schema();
             plan = LogicalPlan::Join {
+                condition: Some(
+                    col_ref(left.schema_ref().field(0)).eq(col_ref(plan.schema_ref().field(0))),
+                ),
                 left: Box::new(left),
                 right: Box::new(plan),
                 kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi),
-                on: vec![(col("k"), col("k"))],
-                filter: None,
                 schema,
             };
         }
@@ -5986,8 +5969,7 @@ mod tests {
             left: Box::new(cte_left),
             right: Box::new(cte_right),
             kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-            on: vec![],
-            filter: Some(col("x").lt(col("v"))),
+            condition: Some(col("x").lt(col("v"))),
             schema: cte_join_schema,
         };
         crate::assert_converges(&cte_join);
@@ -6007,8 +5989,7 @@ mod tests {
             left: Box::new(lim_inner),
             right: Box::new(lim_rhs),
             kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-            on: vec![(col("k"), col("j"))],
-            filter: None,
+            condition: Some(col("k").eq(col("j"))),
             schema: lim_join_schema,
         });
         let (lim_out, lim_changed) = EquivalencePropagation.optimize(lim_join).unwrap();
@@ -6085,8 +6066,7 @@ mod tests {
             left: Box::new(v_inner2),
             right: Box::new(vr_proj),
             kind: goose_ir::JoinKind::Regular(JoinType::Left),
-            on: vec![(col("b"), col("c"))],
-            filter: None,
+            condition: Some(col("b").eq(col("c"))),
             schema: lj_schema,
         };
         let opt_v_left = crate::Optimizer::new().optimize(v_left_fallible).unwrap();
@@ -6159,8 +6139,7 @@ mod tests {
                 left: Box::new(l),
                 right: Box::new(deep_v),
                 kind: goose_ir::JoinKind::Regular(JoinType::Cross),
-                on: vec![],
-                filter: None,
+                condition: None,
                 schema: s,
             };
         }
@@ -6265,8 +6244,7 @@ mod tests {
                 left: Box::new(leaf),
                 right: Box::new(rd_plan),
                 kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-                on: vec![(col(&jname), col("j0"))],
-                filter: None,
+                condition: Some(col(&jname).eq(col("j0"))),
                 schema: rs.merge(&ls),
             };
         }
@@ -6367,8 +6345,7 @@ mod tests {
                 left: Box::new(flt),
                 right: Box::new(right_scan),
                 kind: goose_ir::JoinKind::Regular(JoinType::Cross),
-                on: vec![],
-                filter: None,
+                condition: None,
             };
             proj_cj = LogicalPlan::Project {
                 input: Box::new(cj),
@@ -6403,16 +6380,14 @@ mod tests {
             left: Box::new(leak_proj),
             right: Box::new(leak_b_scan),
             kind: goose_ir::JoinKind::Regular(JoinType::Cross),
-            on: vec![],
-            filter: None,
+            condition: None,
         });
         let leak_join = goose_ir::test_support::bind_test_plan(LogicalPlan::Join {
             schema: leak_l.schema().merge(&leak_rhs.schema()),
             left: Box::new(filter(leak_l, col_ref(&leak_a_field).neq(lit(1i64)))),
             right: Box::new(leak_rhs),
             kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-            on: vec![(col_ref(&leak_a_field), col_ref(&leak_y_field))],
-            filter: None,
+            condition: Some(col_ref(&leak_a_field).eq(col_ref(&leak_y_field))),
         });
         let (leak_out, leak_changed) = EquivalencePropagation.optimize(leak_join).unwrap();
         assert!(
@@ -6457,8 +6432,7 @@ mod tests {
             left: Box::new(dt_l_proj),
             right: Box::new(dt_r_flt),
             kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-            on: vec![],
-            filter: Some(col_ref(&dt_x).lt(col_ref(&dt_b))),
+            condition: Some(col_ref(&dt_x).lt(col_ref(&dt_b))),
         };
         crate::assert_converges(&dt_join);
 
@@ -6489,11 +6463,9 @@ mod tests {
             left: Box::new(l_in),
             right: Box::new(r_in),
             kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-            on: vec![(
-                col_ref(l_scan.schema_ref().field(0)),
-                col_ref(r_scan.schema_ref().field(0)),
-            )],
-            filter: None,
+            condition: Some(
+                col_ref(l_scan.schema_ref().field(0)).eq(col_ref(r_scan.schema_ref().field(0))),
+            ),
         };
         crate::assert_converges(&join_in);
         let (_, in_changed) = EquivalencePropagation.optimize(join_in).unwrap();
@@ -6532,8 +6504,7 @@ mod tests {
             left: Box::new(l_in2),
             right: Box::new(r_cast),
             kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-            on: vec![(col_ref(l_scan.schema_ref().field(0)), col_ref(&b64_field))],
-            filter: None,
+            condition: Some(col_ref(l_scan.schema_ref().field(0)).eq(col_ref(&b64_field))),
         };
         crate::assert_converges(&cast_join);
         let (_, cast_in_changed) = EquivalencePropagation.optimize(cast_join).unwrap();
@@ -6721,8 +6692,7 @@ mod tests {
             left: Box::new(l_filt),
             right: Box::new(r_proj),
             kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-            on: vec![],
-            filter: Some(col_typed(None, "a", DataType::Int64).lt(col_typed(
+            condition: Some(col_typed(None, "a", DataType::Int64).lt(col_typed(
                 None,
                 "v",
                 DataType::Int64,
@@ -6770,11 +6740,11 @@ mod tests {
             left: Box::new(left_u),
             right: Box::new(union_side),
             kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-            on: vec![(
-                col_typed(None, "a", DataType::Int64),
-                col_typed(None, "u", DataType::Int64),
-            )],
-            filter: None,
+            condition: Some(col_typed(None, "a", DataType::Int64).eq(col_typed(
+                None,
+                "u",
+                DataType::Int64,
+            ))),
             schema: uj_schema,
         };
         let (_, uj_changed) = EquivalencePropagation.optimize(uj).unwrap();
@@ -6814,11 +6784,11 @@ mod tests {
             left: Box::new(left_gap),
             right: Box::new(right_gap),
             kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-            on: vec![(
-                col_typed(None, "a", DataType::Int64),
-                col_typed(None, "b", DataType::Int64),
-            )],
-            filter: None,
+            condition: Some(col_typed(None, "a", DataType::Int64).eq(col_typed(
+                None,
+                "b",
+                DataType::Int64,
+            ))),
             schema: gj_schema,
         };
         let (_, gj_changed) = EquivalencePropagation.optimize(gj).unwrap();
@@ -6872,8 +6842,7 @@ mod tests {
                 left: Box::new(l),
                 right: Box::new(rd),
                 kind: goose_ir::JoinKind::Regular(JoinType::Cross),
-                on: vec![],
-                filter: None,
+                condition: None,
                 schema: s,
             };
         }
@@ -6935,8 +6904,7 @@ mod tests {
             left: Box::new(left_y),
             right: Box::new(right_odd),
             kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-            on: vec![],
-            filter: Some(col_typed(None, "y", DataType::Int64).lte(col_typed(
+            condition: Some(col_typed(None, "y", DataType::Int64).lte(col_typed(
                 None,
                 "x",
                 DataType::Int64,
@@ -6991,11 +6959,11 @@ mod tests {
             left: Box::new(l_odd64),
             right: Box::new(r_reproj),
             kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-            on: vec![(
-                col_typed(None, "a", DataType::Int64),
-                col_typed(None, "v", DataType::Int64),
-            )],
-            filter: None,
+            condition: Some(col_typed(None, "a", DataType::Int64).eq(col_typed(
+                None,
+                "v",
+                DataType::Int64,
+            ))),
             schema: reproj_schema,
         };
         let (_, reproj_changed) = EquivalencePropagation.optimize(reproj_join).unwrap();
@@ -7085,11 +7053,11 @@ mod tests {
             left: Box::new(nb_left),
             right: Box::new(nb_right),
             kind: goose_ir::JoinKind::Regular(JoinType::Left),
-            on: vec![(
-                col_typed(None, "a", DataType::Int64),
-                col_typed(None, "b", DataType::Int64),
-            )],
-            filter: None,
+            condition: Some(col_typed(None, "a", DataType::Int64).eq(col_typed(
+                None,
+                "b",
+                DataType::Int64,
+            ))),
             schema: nb_schema,
         };
         TEST_FILTER_ACC_WORK.with(|w| w.set(0));
@@ -7129,8 +7097,7 @@ mod tests {
             left: Box::new(uy_left),
             right: Box::new(ux_union),
             kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-            on: vec![],
-            filter: Some(col_typed(None, "y", DataType::Int64).lte(col_typed(
+            condition: Some(col_typed(None, "y", DataType::Int64).lte(col_typed(
                 None,
                 "x",
                 DataType::Int64,
@@ -7236,8 +7203,7 @@ mod tests {
             left: Box::new(alt_left),
             right: Box::new(alt_aliases),
             kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-            on: vec![],
-            filter: Some(alt_eqs),
+            condition: Some(alt_eqs),
             schema: alt_join_schema,
         });
         TEST_IMPLIES_CALLS.with(|c| c.set(0));

@@ -123,7 +123,7 @@ impl PhysicalPlanner<'_> {
         if matches!(
             base,
             LogicalPlan::Join {
-                kind: goose_ir::JoinKind::Regular(_),
+                kind: goose_ir::JoinKind::Regular(_) | goose_ir::JoinKind::MarkIn(_),
                 ..
             } | LogicalPlan::Union { .. }
         ) {

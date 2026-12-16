@@ -381,8 +381,7 @@ fn build_multi_table_case(
             left: Box::new(left),
             right: Box::new(right),
             kind: goose_ir::JoinKind::Regular(step.join_type),
-            on: vec![(left_on, right_on)],
-            filter: None,
+            condition: Some(left_on.eq(right_on)),
             schema: out_schema,
         };
 
@@ -1031,8 +1030,7 @@ fn composite_key_logical_reorder_matches_physical_colocation_and_parity() {
             left: Box::new(left),
             right: Box::new(right),
             kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-            on,
-            filter: None,
+            condition: goose_ir::join_condition(on, None),
             schema,
         }
     };
@@ -1181,8 +1179,7 @@ fn left_semi_anti_probe_distribution_and_multitable_reorder_parity() {
             left: Box::new(left),
             right: Box::new(right),
             kind: goose_ir::JoinKind::Regular(join_type),
-            on: vec![(col(lk), col(rk))],
-            filter: None,
+            condition: Some(col(lk).eq(col(rk))),
             schema,
         }
     };

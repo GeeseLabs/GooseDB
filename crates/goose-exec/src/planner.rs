@@ -555,25 +555,41 @@ impl<'a> PhysicalPlanner<'a> {
                 left,
                 right,
                 kind,
-                on,
-                filter,
+                condition,
                 schema,
-            } => match kind {
-                goose_ir::JoinKind::Regular(join_type) => self.plan_join(
-                    left,
-                    right,
-                    *join_type,
-                    on,
-                    filter,
-                    schema,
-                    num_workers,
-                    sizes,
-                    preferred,
-                ),
-                goose_ir::JoinKind::Asof(asof) => {
-                    self.plan_asof_join(left, right, asof, on, schema, num_workers, sizes)
+            } => {
+                let (mut on, filter) = sizes.split_join_condition(condition.as_ref(), left, right);
+                match kind {
+                    goose_ir::JoinKind::Regular(join_type) => self.plan_join(
+                        left,
+                        right,
+                        *join_type,
+                        &on,
+                        &filter,
+                        schema,
+                        num_workers,
+                        sizes,
+                        preferred,
+                    ),
+                    goose_ir::JoinKind::MarkIn(spec) => {
+                        on.push((spec.left_expr.clone(), spec.right_expr.clone()));
+                        self.plan_join(
+                            left,
+                            right,
+                            JoinType::LeftMarkIn,
+                            &on,
+                            &filter,
+                            schema,
+                            num_workers,
+                            sizes,
+                            preferred,
+                        )
+                    }
+                    goose_ir::JoinKind::Asof(asof) => {
+                        self.plan_asof_join(left, right, asof, &on, schema, num_workers, sizes)
+                    }
                 }
-            },
+            }
             LogicalPlan::Sort { input, exprs } => {
                 let required = Required::ordered(exprs, num_workers);
                 if let Some(winner) = sizes.search.cached(logical, &required) {
@@ -1152,15 +1168,18 @@ fn visit_cte_consumers(
         LogicalPlan::Join {
             left,
             right,
-            kind: goose_ir::JoinKind::Regular(join_type),
-            on,
+            kind,
+            condition,
             ..
-        } => {
+        } if !kind.is_asof() => {
+            let Some(join_type) = kind.non_asof_join_type() else {
+                unreachable!("asof excluded above");
+            };
             let l_est = sizes.size(left);
             let r_est = sizes.size(right);
             let l_schema = left.schema();
             let r_schema = right.schema();
-            let dist_keys = join::distribution_keys(*join_type, on);
+            let (dist_keys, _) = sizes.split_join_condition(condition.as_ref(), left, right);
             let same_type_equi_keys = !dist_keys.is_empty()
                 && dist_keys.iter().all(|(l, r)| {
                     l.data_type(&l_schema)

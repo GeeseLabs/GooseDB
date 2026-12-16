@@ -353,9 +353,8 @@ fn reduce_empty_join(
         left,
         right,
         kind: goose_ir::JoinKind::Regular(join_type),
-        on,
+        condition,
         schema,
-        ..
     } = plan
     else {
         return None;
@@ -365,9 +364,11 @@ fn reduce_empty_join(
         return None;
     }
     // Keys may still be evaluated on the nonempty input, even with no matches.
+    let (ls, rs) = (left.schema_ref(), right.schema_ref());
+    let (on, _) = super::bindings::split_join_condition_infallible(condition.as_ref(), &ls, &rs);
     if on
         .iter()
-        .any(|(a, b)| (!l && !a.is_infallible()) || (!r && !b.is_infallible()))
+        .any(|(a, b)| (!l && !total(a, &ls)) || (!r && !total(b, &rs)))
     {
         return None;
     }
@@ -983,8 +984,7 @@ mod tests {
                 .optimize(LogicalPlan::Join {
                     left: Box::new(left),
                     right: Box::new(right),
-                    on: vec![],
-                    filter: None,
+                    condition: None,
                     kind: goose_ir::JoinKind::Regular(join_type),
                     schema,
                 })

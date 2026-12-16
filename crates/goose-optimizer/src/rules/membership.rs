@@ -57,13 +57,17 @@ pub(super) fn place(
     if let LogicalPlan::Join {
         left,
         right,
-        on,
-        filter: None,
+        condition,
         kind: goose_ir::JoinKind::Regular(ty @ (JoinType::LeftSemi | JoinType::LeftAnti)),
         ..
     } = p
+        && let (on, None) = super::bindings::split_join_condition_infallible(
+            condition.as_ref(),
+            &left.schema_ref(),
+            &right.schema_ref(),
+        )
     {
-        push(left, right, on, *ty, stats)
+        push(left, right, &on, *ty, stats)
     } else {
         commute(p, stats)
     }
@@ -77,8 +81,7 @@ fn order_adjacent(p: &LogicalPlan, stats: Option<&dyn StatisticsProvider>) -> Op
     let LogicalPlan::Join {
         left,
         right: outer_r,
-        on: outer_on,
-        filter: outer_f,
+        condition: outer_cond,
         kind: goose_ir::JoinKind::Regular(outer_ty @ (JoinType::LeftSemi | JoinType::LeftAnti)),
         schema,
     } = p
@@ -88,33 +91,38 @@ fn order_adjacent(p: &LogicalPlan, stats: Option<&dyn StatisticsProvider>) -> Op
     let LogicalPlan::Join {
         left: probe,
         right: inner_r,
-        on: inner_on,
-        filter: inner_f,
+        condition: inner_cond,
         kind: goose_ir::JoinKind::Regular(inner_ty @ (JoinType::LeftSemi | JoinType::LeftAnti)),
         schema: inner_schema,
     } = left.as_ref()
     else {
         return None;
     };
+    let ps = probe.schema();
+    let (outer_on, outer_f) = super::bindings::split_join_condition_infallible(
+        outer_cond.as_ref(),
+        &ps,
+        &outer_r.schema_ref(),
+    );
+    let (inner_on, inner_f) = super::bindings::split_join_condition_infallible(
+        inner_cond.as_ref(),
+        &ps,
+        &inner_r.schema_ref(),
+    );
     if outer_on.is_empty()
         || inner_on.is_empty()
         || outer_f.is_none()
         || inner_f.is_none()
         || *schema != *inner_schema
-        || *inner_schema != probe.schema()
+        || *inner_schema != ps
     {
         return None;
     }
-    let ps = probe.schema();
-    let is_total = |r: &LogicalPlan, on: &[(Expr, Expr)], f: Option<&Expr>| {
+    let is_total = |r: &LogicalPlan, cond: Option<&Expr>| {
         let rs = r.schema();
-        on.iter()
-            .all(|(a, b)| super::bindings::total(a, &ps) && super::bindings::total(b, &rs))
-            && f.is_none_or(|e| super::bindings::total(e, &ps.merge(&rs)))
+        cond.is_none_or(|e| super::bindings::total(e, &ps.merge(&rs)))
     };
-    if !is_total(inner_r, inner_on, inner_f.as_ref())
-        || !is_total(outer_r, outer_on, outer_f.as_ref())
-    {
+    if !is_total(inner_r, inner_cond.as_ref()) || !is_total(outer_r, outer_cond.as_ref()) {
         return None;
     }
     // Compare both survivals against the same base probe for monotone convergence.
@@ -123,8 +131,7 @@ fn order_adjacent(p: &LogicalPlan, stats: Option<&dyn StatisticsProvider>) -> Op
     let swapped = LogicalPlan::Join {
         left: probe.clone(),
         right: outer_r.clone(),
-        on: outer_on.clone(),
-        filter: outer_f.clone(),
+        condition: outer_cond.clone(),
         kind: goose_ir::JoinKind::Regular(*outer_ty),
         schema: schema.clone(),
     };
@@ -134,8 +141,7 @@ fn order_adjacent(p: &LogicalPlan, stats: Option<&dyn StatisticsProvider>) -> Op
     Some(LogicalPlan::Join {
         left: Box::new(swapped),
         right: inner_r.clone(),
-        on: inner_on.clone(),
-        filter: inner_f.clone(),
+        condition: inner_cond.clone(),
         kind: goose_ir::JoinKind::Regular(*inner_ty),
         schema: schema.clone(),
     })
@@ -168,9 +174,8 @@ fn push(
         push(input, build, &keys, ty, stats).unwrap_or_else(|| LogicalPlan::Join {
             left: Box::new(input.clone()),
             right: Box::new(build.clone()),
-            on: keys,
+            condition: goose_ir::join_condition(keys, None),
             kind: goose_ir::JoinKind::Regular(ty),
-            filter: None,
             schema: input.schema(),
         })
     };
@@ -230,11 +235,17 @@ fn commute(p: &LogicalPlan, stats: Option<&dyn StatisticsProvider>) -> Option<Lo
         left,
         right,
         kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-        on,
-        filter: None,
+        condition,
         schema,
     } = p
     else {
+        return None;
+    };
+    let (on, None) = super::bindings::split_join_condition_infallible(
+        condition.as_ref(),
+        &left.schema_ref(),
+        &right.schema_ref(),
+    ) else {
         return None;
     };
     if on.is_empty() {
@@ -260,8 +271,7 @@ fn commute(p: &LogicalPlan, stats: Option<&dyn StatisticsProvider>) -> Option<Lo
             left: a,
             right: b,
             kind: goose_ir::JoinKind::Regular(ty @ (JoinType::LeftSemi | JoinType::LeftAnti)),
-            on: semi_keys,
-            filter: residual,
+            condition: semi_condition,
             ..
         } = child
         else {
@@ -299,16 +309,14 @@ fn commute(p: &LogicalPlan, stats: Option<&dyn StatisticsProvider>) -> Option<Lo
             left: a.clone(),
             right: dim.clone(),
             kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-            on: keys,
-            filter: None,
+            condition: goose_ir::join_condition(keys, None),
             schema: wide.clone(),
         };
         let semi = LogicalPlan::Join {
             left: Box::new(inner),
             right: b.clone(),
             kind: goose_ir::JoinKind::Regular(*ty),
-            on: semi_keys.clone(),
-            filter: residual.clone(),
+            condition: semi_condition.clone(),
             schema: wide,
         };
         return Some(LogicalPlan::Project {
@@ -350,8 +358,7 @@ mod tests {
                 } else {
                     scan("bk")
                 }),
-                on: vec![(col("ak"), col("bk"))],
-                filter: None,
+                condition: Some(col("ak").eq(col("bk"))),
                 kind: goose_ir::JoinKind::Regular(ty),
                 schema: preserved,
             };
@@ -363,8 +370,7 @@ mod tests {
             let plan = goose_ir::test_support::bind_test_plan(LogicalPlan::Join {
                 left: Box::new(dim),
                 right: Box::new(member),
-                on: vec![(col("ck"), col("ak"))],
-                filter: None,
+                condition: Some(col("ck").eq(col("ak"))),
                 kind: goose_ir::JoinKind::Regular(JoinType::Inner),
                 schema: schema.clone(),
             });
@@ -379,7 +385,7 @@ mod tests {
             let LogicalPlan::Join {
                 left,
                 right: member_right,
-                on,
+                condition,
                 kind: goose_ir::JoinKind::Regular(join_type),
                 ..
             } = input.as_ref()
@@ -392,8 +398,7 @@ mod tests {
                         left: left.clone(),
                         right: member_right.clone(),
                         kind: goose_ir::JoinKind::Regular(ty),
-                        on: on.clone(),
-                        filter: None,
+                        condition: condition.clone(),
                         schema: left.schema()
                     },
                     None
@@ -401,6 +406,11 @@ mod tests {
                 .is_none()
             );
             assert_eq!(*join_type, ty);
+            let (on, _) = crate::rules::bindings::split_join_condition_infallible(
+                condition.as_ref(),
+                &left.schema_ref(),
+                &member_right.schema_ref(),
+            );
             assert_eq!(on.len(), 1);
             assert_eq!(on[0].0.to_string(), "ak");
             assert_eq!(on[0].1.to_string(), "bk");
@@ -443,14 +453,24 @@ mod tests {
             left: Box::new(LogicalPlan::Join {
                 left: Box::new(probe.clone()),
                 right: Box::new(wide.clone()),
-                on: vec![(col("k"), col("k"))],
-                filter: neq("wx"),
+                condition: goose_ir::join_condition(
+                    vec![(
+                        col_ref(probe.schema().field(0)),
+                        col_ref(wide.schema().field(0)),
+                    )],
+                    neq("wx"),
+                ),
                 kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi),
                 schema: probe.schema(),
             }),
             right: Box::new(narrow.clone()),
-            on: vec![(col("k"), col("k"))],
-            filter: neq("nx"),
+            condition: goose_ir::join_condition(
+                vec![(
+                    col_ref(probe.schema().field(0)),
+                    col_ref(narrow.schema().field(0)),
+                )],
+                neq("nx"),
+            ),
             kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi),
             schema: probe.schema(),
         };
@@ -469,14 +489,18 @@ mod tests {
             left: Box::new(LogicalPlan::Join {
                 left: Box::new(probe.clone()),
                 right: Box::new(wide.clone()),
-                on: vec![(col("k"), col("k"))],
-                filter: neq("wx"),
+                condition: goose_ir::join_condition(
+                    vec![(
+                        col_ref(probe.schema().field(0)),
+                        col_ref(wide.schema().field(0)),
+                    )],
+                    neq("wx"),
+                ),
                 kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi),
                 schema: probe.schema(),
             }),
             right: Box::new(narrow.clone()),
-            on: vec![(col("k"), col("k"))],
-            filter: None,
+            condition: Some(col_ref(probe.schema().field(0)).eq(col_ref(narrow.schema().field(0)))),
             kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi),
             schema: probe.schema(),
         };
@@ -485,14 +509,14 @@ mod tests {
             left: Box::new(LogicalPlan::Join {
                 left: Box::new(probe.clone()),
                 right: Box::new(wide.clone()),
-                on: vec![(col("k"), col("k"))],
-                filter: None,
+                condition: Some(
+                    col_ref(probe.schema().field(0)).eq(col_ref(wide.schema().field(0))),
+                ),
                 kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi),
                 schema: probe.schema(),
             }),
             right: Box::new(narrow.clone()),
-            on: vec![(col("k"), col("k"))],
-            filter: None,
+            condition: Some(col_ref(probe.schema().field(0)).eq(col_ref(narrow.schema().field(0)))),
             kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi),
             schema: probe.schema(),
         };
@@ -513,15 +537,25 @@ mod tests {
         let fallible = LogicalPlan::Join {
             left: Box::new(LogicalPlan::Join {
                 left: Box::new(probe.clone()),
-                right: Box::new(wide),
-                on: vec![(col("k"), col("k"))],
-                filter: neq("wx"),
+                right: Box::new(wide.clone()),
+                condition: goose_ir::join_condition(
+                    vec![(
+                        col_ref(probe.schema().field(0)),
+                        col_ref(wide.schema().field(0)),
+                    )],
+                    neq("wx"),
+                ),
                 kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi),
                 schema: probe.schema(),
             }),
-            right: Box::new(narrow),
-            on: vec![(col("k"), col("k"))],
-            filter: div_filter,
+            right: Box::new(narrow.clone()),
+            condition: goose_ir::join_condition(
+                vec![(
+                    col_ref(probe.schema().field(0)),
+                    col_ref(narrow.schema().field(0)),
+                )],
+                div_filter,
+            ),
             kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi),
             schema: probe.schema(),
         };

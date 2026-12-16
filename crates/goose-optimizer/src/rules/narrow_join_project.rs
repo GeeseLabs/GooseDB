@@ -71,8 +71,7 @@ fn narrow_project_node(node: &mut LogicalPlan) -> bool {
         left,
         right,
         kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-        on,
-        filter,
+        condition,
         schema: join_schema,
     } = input.as_mut()
     else {
@@ -87,8 +86,7 @@ fn narrow_project_node(node: &mut LogicalPlan) -> bool {
         exprs,
         &left_schema,
         &right_schema,
-        on,
-        filter.as_ref(),
+        condition.as_ref(),
         false,
     ) {
         let orig_right = right.take();
@@ -104,17 +102,18 @@ fn narrow_project_node(node: &mut LogicalPlan) -> bool {
     // 2. Also narrow a joined `left` subtree when `right` is an unfiltered scan (non-selective
     //    partner): narrows streaming probe batches and enables physical build-side flipping into a
     //    compact hash table.
-    if filter.is_none() && contains_join(left) && is_unfiltered_scan(right) {
+    if contains_join(left) && is_unfiltered_scan(right) {
         let left_schema = left.schema();
         let right_schema = right.schema();
-        if let Some((new_exprs, new_left_exprs, new_left_schema, new_join_schema)) = try_narrow_side(
-            exprs,
-            &right_schema,
+        let (_, residual) = super::bindings::split_join_condition_infallible(
+            condition.as_ref(),
             &left_schema,
-            on,
-            filter.as_ref(),
-            true,
-        ) {
+            &right_schema,
+        );
+        if residual.is_none()
+            && let Some((new_exprs, new_left_exprs, new_left_schema, new_join_schema)) =
+                try_narrow_side(exprs, &right_schema, &left_schema, condition.as_ref(), true)
+        {
             let orig_left = left.take();
             **left = LogicalPlan::Project {
                 exprs: new_left_exprs,
@@ -533,17 +532,12 @@ fn try_narrow_side(
     exprs: &[Expr],
     other_schema: &Schema,
     target_schema: &Schema,
-    on: &[(Expr, Expr)],
-    filter: Option<&Expr>,
+    condition: Option<&Expr>,
     target_is_left: bool,
 ) -> Option<(Vec<Expr>, Vec<Expr>, Schema, Schema)> {
     let mut pinned_slots = HashSet::new();
-    for (l, r) in on {
-        collect_referenced_right_slots(l, target_schema, &mut pinned_slots);
-        collect_referenced_right_slots(r, target_schema, &mut pinned_slots);
-    }
-    if let Some(flt) = filter {
-        collect_referenced_right_slots(flt, target_schema, &mut pinned_slots);
+    if let Some(cond) = condition {
+        collect_referenced_right_slots(cond, target_schema, &mut pinned_slots);
     }
 
     let mut candidates: Vec<Candidate> = Vec::new();
@@ -788,8 +782,7 @@ mod tests {
                     right_schema.clone(),
                 ))),
                 kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-                on: vec![(col_ref(&lk), col_ref(&rk))],
-                filter: None,
+                condition: Some(col_ref(&lk).eq(col_ref(&rk))),
                 schema: join_schema.clone(),
             }),
             schema: out_schema.clone(),
@@ -824,8 +817,7 @@ mod tests {
                     right_schema.clone(),
                 ))),
                 kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-                on: vec![(col_ref(&lk), col_ref(&rk))],
-                filter: None,
+                condition: Some(col_ref(&lk).eq(col_ref(&rk))),
                 schema: join_schema.clone(),
             }),
             schema: Schema::new(vec![
@@ -849,8 +841,7 @@ mod tests {
                     right_schema.clone(),
                 ))),
                 kind: goose_ir::JoinKind::Regular(JoinType::Left),
-                on: vec![(col_ref(&lk), col_ref(&rk))],
-                filter: None,
+                condition: Some(col_ref(&lk).eq(col_ref(&rk))),
                 schema: join_schema.clone(),
             }),
             schema: out_schema.clone(),
@@ -870,8 +861,7 @@ mod tests {
                 Schema::new(vec![c.clone(), d.clone()]),
             ))),
             kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-            on: vec![],
-            filter: None,
+            condition: None,
             schema: right_schema.clone(),
         };
         let mut flipped_join_fields = right_schema.fields.clone();
@@ -890,8 +880,7 @@ mod tests {
                 left: Box::new(inner_join.clone()),
                 right: Box::new(LogicalPlan::TableScan(filtered_right)),
                 kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-                on: vec![(col_ref(&rk), col_ref(&lk))],
-                filter: None,
+                condition: Some(col_ref(&rk).eq(col_ref(&lk))),
                 schema: flipped_join_schema.clone(),
             }),
             schema: out_schema.clone(),
@@ -904,8 +893,7 @@ mod tests {
                 left: Box::new(inner_join),
                 right: Box::new(LogicalPlan::TableScan(TableScanSpec::new("l", left_schema))),
                 kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-                on: vec![(col_ref(&rk), col_ref(&lk))],
-                filter: None,
+                condition: Some(col_ref(&rk).eq(col_ref(&lk))),
                 schema: flipped_join_schema,
             }),
             schema: out_schema,
@@ -949,8 +937,7 @@ mod tests {
             left: Box::new(c),
             right: Box::new(ca),
             kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-            on: vec![(col_ref(&f_c_a), col_ref(&f_ca_k))],
-            filter: None,
+            condition: Some(col_ref(&f_c_a).eq(col_ref(&f_ca_k))),
             schema: Schema::new(vec![
                 f_c_k.clone(),
                 f_c_a.clone(),
@@ -972,8 +959,7 @@ mod tests {
             left: Box::new(cs),
             right: Box::new(c_ca),
             kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-            on: vec![(col_ref(&f_cs_k), col_ref(&f_c_k))],
-            filter: None,
+            condition: Some(col_ref(&f_cs_k).eq(col_ref(&f_c_k))),
             schema: join_schema.clone(),
         };
 
@@ -1063,7 +1049,7 @@ mod tests {
         let LogicalPlan::Join {
             ref left,
             ref right,
-            ref on,
+            ref condition,
             ref schema,
             ..
         } = outer_join
@@ -1075,8 +1061,7 @@ mod tests {
                 left: left.clone(),
                 right: right.clone(),
                 kind: goose_ir::JoinKind::Regular(JoinType::Left),
-                on: on.clone(),
-                filter: None,
+                condition: condition.clone(),
                 schema: schema.clone(),
             }),
             predicate: pred.clone(),
@@ -1150,8 +1135,7 @@ mod tests {
             left: Box::new(dup_left),
             right: Box::new(dup_right),
             kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-            on: vec![(col_ref(&dup_k1), col_ref(&dup_k2))],
-            filter: None,
+            condition: Some(col_ref(&dup_k1).eq(col_ref(&dup_k2))),
             schema: Schema::new(vec![dup_k1, dup_b.clone(), dup_k2, dup_a.clone()]),
         };
         let dup_pred = Expr::InList {
@@ -1219,8 +1203,7 @@ mod tests {
                 left: Box::new(left_scan.clone()),
                 right: Box::new(right_plan),
                 kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-                on: vec![(col_ref(&f_lk), col_ref(&f_rk))],
-                filter: None,
+                condition: Some(col_ref(&f_lk).eq(col_ref(&f_rk))),
                 schema: Schema::new(vec![
                     f_lk.clone(),
                     f_lzip.clone(),

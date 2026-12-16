@@ -241,15 +241,11 @@ impl Rewrite {
                         goose_ir::JoinKind::Regular(
                             JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full,
                         ),
-                    on,
-                    filter,
+                    condition,
                     ..
-                } if filter
+                } if condition
                     .as_ref()
-                    .is_some_and(|p| p.any_expr(&mut is_subquery))
-                    || on.iter().any(|(a, b)| {
-                        a.any_expr(&mut is_subquery) || b.any_expr(&mut is_subquery)
-                    }) =>
+                    .is_some_and(|p| p.any_expr(&mut is_subquery)) =>
                 {
                     self.lift_join_on(node)?
                 }
@@ -777,8 +773,7 @@ impl Rewrite {
                             left: Box::new(evaluated),
                             right: Box::new(wrap_filter(left.clone(), vec![mask.clone()])),
                             kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi),
-                            on: vec![],
-                            filter: None,
+                            condition: None,
                             schema,
                         }
                     } else {
@@ -822,27 +817,36 @@ impl Rewrite {
             split_correlation_predicates_in(renamed_predicates, &left_schema)?;
         residual.extend(guard.cloned());
         let right_value = value_slot.map(|i| names.replacements[&i].clone());
-        let (ty, output, mut result) = if let Some(defaults) = empty {
-            self.attach_empty_group_defaults(
+        let (join_kind, ty, output, mut result) = if let Some(defaults) = empty {
+            let (ty, output, result) = self.attach_empty_group_defaults(
                 &mut right,
                 (kind, probe, value_slot, right_value),
                 (&original, &names),
                 &defaults,
                 valid,
-            )?
+            )?;
+            (goose_ir::JoinKind::Regular(ty), ty, output, result)
         } else {
-            if let Some(probe) = probe {
-                keys.push((
-                    probe,
-                    right_value.ok_or_else(|| IrError::invalid_plan("Missing IN value"))?,
-                ));
-            }
             let ty = match (kind, top, negative) {
                 (Kind::Exists, true, false) | (Kind::In, true, false) => JoinType::LeftSemi,
                 (Kind::Exists, true, true) => JoinType::LeftAnti,
                 (Kind::Exists, ..) => JoinType::LeftMark,
                 (Kind::In, ..) => JoinType::LeftMarkIn,
                 (Kind::Scalar, ..) => JoinType::Single,
+            };
+            let join_kind = if ty == JoinType::LeftMarkIn {
+                let probe = probe.ok_or_else(|| IrError::invalid_plan("Missing IN probe"))?;
+                let right_value =
+                    right_value.ok_or_else(|| IrError::invalid_plan("Missing IN value"))?;
+                goose_ir::JoinKind::mark_in(probe, right_value)
+            } else {
+                if let Some(probe) = probe {
+                    keys.push((
+                        probe,
+                        right_value.ok_or_else(|| IrError::invalid_plan("Missing IN value"))?,
+                    ));
+                }
+                goose_ir::JoinKind::Regular(ty)
             };
             if ty.appends_subquery_value() {
                 let field = if ty == JoinType::Single {
@@ -852,9 +856,9 @@ impl Rewrite {
                         .with_id(next_column_id())
                 };
                 let value = col_ref(&field);
-                (ty, vec![field], value)
+                (join_kind, ty, vec![field], value)
             } else {
-                (ty, vec![], lit(true))
+                (join_kind, ty, vec![], lit(true))
             }
         };
         let mut fields = left_schema.fields;
@@ -862,9 +866,8 @@ impl Rewrite {
         let mut join = LogicalPlan::Join {
             left: Box::new(left),
             right: Box::new(right),
-            kind: goose_ir::JoinKind::Regular(ty),
-            on: keys,
-            filter: combine_conjunction(residual),
+            kind: join_kind,
+            condition: goose_ir::join_condition(keys, combine_conjunction(residual)),
             schema: Schema::new(fields),
         };
         if negative && ty != JoinType::LeftAnti {

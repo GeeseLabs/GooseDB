@@ -290,7 +290,7 @@ pub fn eval_oracle(
             left,
             right,
             kind: goose_ir::JoinKind::Asof(asof),
-            on,
+            condition,
             ..
         } => {
             let goose_ir::AsofJoinSpec {
@@ -301,6 +301,7 @@ pub fn eval_oracle(
             } = asof.as_ref();
             let ls = left.schema();
             let rs = right.schema();
+            let combined_schema = ls.merge(&rs);
             let left = eval_oracle(left, ctx)?;
             let right = eval_oracle(right, ctx)?;
             let mut rows = Vec::new();
@@ -312,15 +313,16 @@ pub fn eval_oracle(
                     if !lt.sql_partial_cmp(&rt).is_some_and(|o| match_op.matches(o)) {
                         continue;
                     }
-                    let mut equal = true;
-                    for (le, re) in on {
-                        let lk = eval_expr(Some(ctx), le, &ls, &l)?;
-                        let rk = eval_expr(Some(ctx), re, &rs, r)?;
-                        if lk.sql_partial_cmp(&rk) != Some(Ordering::Equal) {
-                            equal = false;
-                            break;
+                    let equal = match condition {
+                        Some(cond) => {
+                            let combined = [l.as_slice(), r.as_slice()].concat();
+                            matches!(
+                                eval_expr(Some(ctx), cond, &combined_schema, &combined)?,
+                                ScalarValue::Boolean(true)
+                            )
                         }
-                    }
+                        None => true,
+                    };
                     let improves = best.as_ref().is_none_or(|(_, bt)| {
                         rt.sql_partial_cmp(bt).is_some_and(|o| {
                             if match_op.is_backward() {
@@ -351,11 +353,13 @@ pub fn eval_oracle(
         LogicalPlan::Join {
             left,
             right,
-            kind: goose_ir::JoinKind::Regular(join_type),
-            on,
-            filter,
+            kind,
+            condition,
             ..
         } => {
+            let Some(join_type) = kind.non_asof_join_type() else {
+                unreachable!("asof handled above");
+            };
             let l_schema = left.schema();
             let r_schema = right.schema();
             let combined_schema = l_schema.merge(&r_schema);
@@ -369,26 +373,20 @@ pub fn eval_oracle(
                     let mut matches = Vec::new();
                     let mut unknown = false;
                     for right in &r_rows {
-                        let mut domain = true;
-                        let mut membership = Some(true);
-                        for (i, (l, r)) in on.iter().enumerate() {
-                            let l = eval_expr(Some(ctx), l, &l_schema, left)?;
-                            let r = eval_expr(Some(ctx), r, &r_schema, right)?;
-                            let eq = l.sql_partial_cmp(&r).map(|o| o.is_eq());
-                            if *join_type == JoinType::LeftMarkIn && i + 1 == on.len() {
-                                membership = eq;
-                            } else {
-                                domain &= eq == Some(true);
-                            }
-                        }
                         let combined = [left.as_slice(), right.as_slice()].concat();
-                        if domain
-                            && filter
-                                .as_ref()
-                                .map(|f| eval_expr(Some(ctx), f, &combined_schema, &combined))
-                                .transpose()?
-                                .is_none_or(|v| v == ScalarValue::Boolean(true))
-                        {
+                        let domain = condition
+                            .as_ref()
+                            .map(|f| eval_expr(Some(ctx), f, &combined_schema, &combined))
+                            .transpose()?
+                            .is_none_or(|v| v == ScalarValue::Boolean(true));
+                        if domain {
+                            let membership = if let Some(spec) = kind.as_mark_in() {
+                                let lv = eval_expr(Some(ctx), &spec.left_expr, &l_schema, left)?;
+                                let rv = eval_expr(Some(ctx), &spec.right_expr, &r_schema, right)?;
+                                lv.sql_partial_cmp(&rv).map(|o| o.is_eq())
+                            } else {
+                                Some(true)
+                            };
                             unknown |= membership.is_none();
                             if membership == Some(true) {
                                 matches.push(right);
@@ -420,24 +418,9 @@ pub fn eval_oracle(
             for lr in &l_rows {
                 let mut l_any = false;
                 for (ri, rr) in r_rows.iter().enumerate() {
-                    let mut eq_ok = true;
-                    for (le, re) in on {
-                        let lv = eval_expr(Some(ctx), le, &l_schema, lr)?;
-                        let rv = eval_expr(Some(ctx), re, &r_schema, rr)?;
-                        if lv.is_null()
-                            || rv.is_null()
-                            || !lv.sql_partial_cmp(&rv).is_some_and(|o| o.is_eq())
-                        {
-                            eq_ok = false;
-                            break;
-                        }
-                    }
-                    if !eq_ok {
-                        continue;
-                    }
                     let mut comb = lr.clone();
                     comb.extend(rr.iter().cloned());
-                    let flt_ok = match filter {
+                    let flt_ok = match condition {
                         Some(f) => matches!(
                             eval_expr(Some(ctx), f, &combined_schema, &comb)?,
                             ScalarValue::Boolean(true)
@@ -496,7 +479,7 @@ pub fn eval_oracle(
                     }
                 }
             }
-            if *join_type == JoinType::RightSemi {
+            if join_type == JoinType::RightSemi {
                 out.extend(
                     r_rows
                         .iter()

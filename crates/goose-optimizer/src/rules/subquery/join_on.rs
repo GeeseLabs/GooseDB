@@ -61,8 +61,7 @@ impl Rewrite {
         let LogicalPlan::Join {
             left,
             right,
-            on,
-            filter,
+            condition,
             kind: goose_ir::JoinKind::Regular(join_type),
             schema,
         } = &mut node
@@ -75,29 +74,17 @@ impl Rewrite {
         let right_id = matches!(join_type, JoinType::Right | JoinType::Full)
             .then(|| self.identify_join_rows(right))
             .transpose()?;
-        let mut predicates: Vec<_> = filter
+        let (nested, plain): (Vec<_>, Vec<_>) = condition
             .take()
             .into_iter()
             .flat_map(split_conjunction)
-            .collect();
-        let mut keys = Vec::new();
-        for (a, b) in std::mem::take(on) {
-            if a.any_expr(&mut is_subquery) || b.any_expr(&mut is_subquery) {
-                predicates.push(a.eq(b));
-            } else {
-                keys.push((a, b));
-            }
-        }
-        let (nested, plain): (Vec<_>, Vec<_>) = predicates
-            .into_iter()
             .partition(|e| e.any_expr(&mut is_subquery));
         let mut pairs = LogicalPlan::Join {
             schema: left.schema().merge(&right.schema()),
             left: left.clone(),
             right: right.clone(),
             kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-            on: keys,
-            filter: combine_conjunction(plain),
+            condition: combine_conjunction(plain),
         };
         // The right input of LATERAL is evaluated for each left row before ON
         // decides which candidate pairs satisfy the outer join.
@@ -125,8 +112,7 @@ impl Rewrite {
             let unmatched = LogicalPlan::Join {
                 left: Box::new(side.take()),
                 right: Box::new(seen),
-                on: vec![(col_ref(&id), col_ref(&alias))],
-                filter: None,
+                condition: Some(col_ref(&id).eq(col_ref(&alias))),
                 kind: goose_ir::JoinKind::Regular(JoinType::LeftAnti),
                 schema: retained.clone(),
             };

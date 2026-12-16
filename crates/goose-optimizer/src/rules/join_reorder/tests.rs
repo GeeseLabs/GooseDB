@@ -740,9 +740,14 @@ fn reorders_inner_joins_across_intermediate_residual_filter() {
             LogicalPlan::Join {
                 left,
                 right,
-                filter,
+                condition,
                 ..
             } => {
+                let (_, filter) = super::split_reorder_condition(
+                    condition.as_ref(),
+                    &left.schema_ref(),
+                    &right.schema_ref(),
+                );
                 if filter.is_some() {
                     *saw_join_filter = true;
                 }

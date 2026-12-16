@@ -724,8 +724,7 @@ mod tests {
             left: Box::new(left),
             right: Box::new(right),
             kind: goose_ir::JoinKind::Regular(JoinType::Inner),
-            on: vec![(col(lk), col(rk))],
-            filter: None,
+            condition: Some(col(lk).eq(col(rk))),
             schema,
         })
     }
@@ -1252,24 +1251,21 @@ mod tests {
             left: Box::new(inner_core),
             right: Box::new(opt),
             kind: goose_ir::JoinKind::Regular(JoinType::Left),
-            on: vec![(col("k3"), col("opt_k"))],
-            filter: None,
+            condition: Some(col("k3").eq(col("opt_k"))),
             schema: with_left_schema.clone(),
         };
         let with_semi = LogicalPlan::Join {
             left: Box::new(with_left),
             right: Box::new(semi),
             kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi),
-            on: vec![(col("k1"), col("semi_k"))],
-            filter: None,
+            condition: Some(col("k1").eq(col("semi_k"))),
             schema: with_left_schema.clone(),
         };
         let with_anti = LogicalPlan::Join {
             left: Box::new(with_semi),
             right: Box::new(anti),
             kind: goose_ir::JoinKind::Regular(JoinType::LeftAnti),
-            on: vec![(col("k2"), col("anti_k"))],
-            filter: None,
+            condition: Some(col("k2").eq(col("anti_k"))),
             schema: with_left_schema,
         };
         let full_plan = inner_join(with_anti, top, "k3", "top_k");
@@ -1700,8 +1696,7 @@ mod tests {
                 left: Box::new(inner_bad_order.clone()),
                 right: Box::new(r_left.clone()),
                 kind: goose_ir::JoinKind::Regular(parent_kind),
-                on: vec![(col("k1"), col("rl_k"))],
-                filter: None,
+                condition: Some(col("k1").eq(col("rl_k"))),
                 schema: parent_schema,
             });
             let (reordered, _) = rule_no_bcast.search(plan, Some(&stats), None).unwrap();
@@ -1713,9 +1708,20 @@ mod tests {
                 LogicalPlan::Project { input, .. } => input.as_ref(),
                 other => other,
             };
-            let LogicalPlan::Join { on: top_on, .. } = top_inner else {
+            let LogicalPlan::Join {
+                left: tl,
+                right: tr,
+                condition: top_cond,
+                ..
+            } = top_inner
+            else {
                 panic!("expected inner join under {parent_kind:?}");
             };
+            let (top_on, _) = super::split_reorder_condition(
+                top_cond.as_ref(),
+                &tl.schema_ref(),
+                &tr.schema_ref(),
+            );
             let uses_k1 = top_on
                 .iter()
                 .any(|(l, r)| l.to_string().contains("k1") || r.to_string().contains("k1"));
@@ -1735,16 +1741,14 @@ mod tests {
             left: Box::new(inner_bad_order),
             right: Box::new(tiny),
             kind: goose_ir::JoinKind::Regular(JoinType::Left),
-            on: vec![(col("k2"), col("t_k"))],
-            filter: None,
+            condition: Some(col("k2").eq(col("t_k"))),
             schema: through_tiny_schema.clone(),
         };
         let wrapped_anti = goose_ir::test_support::bind_test_plan(LogicalPlan::Join {
             left: Box::new(through_tiny),
             right: Box::new(r_left.clone()),
             kind: goose_ir::JoinKind::Regular(JoinType::LeftAnti),
-            on: vec![(col("k1"), col("rl_k"))],
-            filter: None,
+            condition: Some(col("k1").eq(col("rl_k"))),
             schema: through_tiny_schema,
         });
         let (reordered_through, _) = rule_with_bcast
@@ -1763,9 +1767,17 @@ mod tests {
             LogicalPlan::Project { input, .. } => input.as_ref(),
             other => other,
         };
-        let LogicalPlan::Join { on: top_on, .. } = top_inner else {
+        let LogicalPlan::Join {
+            left: tl,
+            right: tr,
+            condition: top_cond,
+            ..
+        } = top_inner
+        else {
             panic!("expected inner join under broadcast LeftJoin");
         };
+        let (top_on, _) =
+            super::split_reorder_condition(top_cond.as_ref(), &tl.schema_ref(), &tr.schema_ref());
         assert!(
             top_on
                 .iter()
@@ -1781,8 +1793,7 @@ mod tests {
             left: Box::new(fact),
             right: Box::new(r_left),
             kind: goose_ir::JoinKind::Regular(JoinType::Left),
-            on: vec![(col("k1"), col("rl_k"))],
-            filter: None,
+            condition: Some(col("k1").eq(col("rl_k"))),
             schema: left_leaf_schema,
         });
         let cx_dist = Context {
@@ -1821,9 +1832,20 @@ mod tests {
             LogicalPlan::Project { input, .. } => input.as_ref(),
             other => other,
         };
-        let LogicalPlan::Join { on: bu_top_on, .. } = top_bu else {
+        let LogicalPlan::Join {
+            left: bl,
+            right: br,
+            condition: bu_top_cond,
+            ..
+        } = top_bu
+        else {
             panic!("expected top inner join");
         };
+        let (bu_top_on, _) = super::split_reorder_condition(
+            bu_top_cond.as_ref(),
+            &bl.schema_ref(),
+            &br.schema_ref(),
+        );
         // Top join should now be on k2 (meaning k1 joined FIRST with the LeftJoin leaf).
         assert!(
             bu_top_on
