@@ -21,6 +21,7 @@ pub mod limit;
 pub mod project;
 pub mod sort;
 
+pub(crate) mod asof_join;
 pub(crate) mod subquery_join;
 
 pub mod expand;

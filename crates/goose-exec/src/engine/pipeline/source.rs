@@ -930,7 +930,7 @@ pub(super) fn build_pipeline_source<'plan>(
                 execute_filtered_union(inputs, schema, &runtime_filters, ctx, &mut None)?;
             Ok(PipelineSource::replay(batches, schema.clone(), profile))
         }
-        PhysicalPlan::AsofJoin { .. } => crate::engine::asof_join::build_source(plan, ctx),
+        PhysicalPlan::AsofJoin { .. } => build_asof_source(plan, ctx),
         other => {
             let (batches, child_prof) = match other {
                 PhysicalPlan::HashAgg {
@@ -1019,6 +1019,84 @@ pub(super) fn build_pipeline_source<'plan>(
             Ok(PipelineSource::replay(batches, other.schema(), child_prof))
         }
     }
+}
+
+fn build_asof_source(
+    plan: &PhysicalPlan,
+    ctx: &ExecutionContext<'_>,
+) -> exn::Result<PipelineSource<'static>, ExecError> {
+    let PhysicalPlan::AsofJoin {
+        left,
+        right,
+        join_type,
+        on,
+        left_time,
+        right_time,
+        match_op,
+        schema,
+        output_projection,
+    } = plan
+    else {
+        unreachable!("ASOF source requires AsofJoin")
+    };
+    let (left_keys, right_keys): (Vec<_>, Vec<_>) = on.iter().cloned().unzip();
+    let left_sort = crate::operators::asof_join::sort_order(&left_keys, left_time, *match_op);
+    let right_sort = crate::operators::asof_join::sort_order(&right_keys, right_time, *match_op);
+    // With a finite pool and spill available, release the left sort footprint before
+    // reserving space for the right sort.
+    let (sorted_left, lp) =
+        crate::engine::execute_sort_node_with_spill_output(left, &left_sort, ctx, true)?;
+    // Equal right times select the first matching input row. Keep source ranges
+    // in order as the sorted runs are built, even when drivers finish out of order.
+    let (sorted_right, rp) = crate::engine::run_sort(
+        right,
+        &right_sort,
+        ctx,
+        crate::engine::SortOutput::Buffer,
+        true,
+        0..usize::MAX,
+        OperatorMetrics::new_arc(),
+    )?;
+    let metrics = OperatorMetrics::new_arc();
+    ctx.register_flow_plan(plan, &metrics);
+    metrics.add_rows_in(
+        sorted_left
+            .num_rows()
+            .saturating_add(sorted_right.num_rows()) as u64,
+    );
+    metrics.add_batches_in(
+        sorted_left
+            .num_batches()
+            .saturating_add(sorted_right.num_batches()) as u64,
+    );
+
+    let batches =
+        crate::operators::asof_join::merge_stream(crate::operators::asof_join::AsofMergeSpec {
+            sorted_left,
+            sorted_right,
+            left_keys,
+            right_keys,
+            left_time: left_time.clone(),
+            right_time: right_time.clone(),
+            left_schema: left.schema(),
+            right_schema: right.schema(),
+            output_schema: Arc::new(schema.clone()),
+            output_projection: output_projection.clone(),
+            join_type: *join_type,
+            match_op: *match_op,
+            pool: ctx.memory_pool.clone(),
+            batch_size: ctx.config.batch_size,
+        });
+    Ok(PipelineSource::Materialized {
+        batches,
+        schema: schema.clone(),
+        metrics,
+        profile_kind: crate::ProfileOperatorKind::AsofJoin,
+        rf_meta: Default::default(),
+        preserved_metrics: None,
+        name: format!("AsofJoinExec ({join_type:?})"),
+        children_profiles: vec![lp, rp],
+    })
 }
 
 #[cfg(test)]

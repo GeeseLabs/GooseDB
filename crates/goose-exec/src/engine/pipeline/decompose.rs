@@ -64,25 +64,6 @@ pub(super) fn decompose_for_sink<'plan>(
     let mut crossed_mark = false;
     let mut copartitioned_plan = None;
     loop {
-        if ctx.paired_exchanges.is_some()
-            && runtime_filters.is_empty()
-            && rank.is_none()
-            && rev_nodes.iter().all(|n| {
-                matches!(
-                    n,
-                    PhysicalPlan::Project { .. } | PhysicalPlan::Filter { .. }
-                )
-            })
-            && let Some((source, step)) =
-                crate::engine::witness::final_extrema::try_build(plan, ctx)?
-        {
-            let mut steps: Vec<_> = step.into_iter().collect();
-            for node in rev_nodes.into_iter().rev() {
-                let added = try_push_simple_step(&mut steps, node, ctx)?;
-                debug_assert!(added);
-            }
-            return Ok((source, steps));
-        }
         // A reversed semi join materializes its own probe side. Keep incoming
         // scan filters on the ordinary pipeline, including mandatory elisions.
         if runtime_filters.is_empty()

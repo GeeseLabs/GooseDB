@@ -454,7 +454,6 @@ fn steps_are_probe_safe(steps: &[StreamStep]) -> bool {
         | StreamStep::Expand(_)
         | StreamStep::Unnest(_)
         | StreamStep::NotIn(_)
-        | StreamStep::FinalExtrema(_)
         | StreamStep::CandidateJoin(_) => true,
         StreamStep::HashJoinProbe { table, .. } => {
             !crate::operators::hash_join::emits_build_after_probe(table.join_type)
