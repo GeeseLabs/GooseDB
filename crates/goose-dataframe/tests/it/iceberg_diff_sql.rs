@@ -152,7 +152,60 @@ fn sql_iceberg_diff_end_to_end_and_pure_replace() {
         50
     );
 
-    // 6. Negative SQL validation: reversed snapshots, negative snapshot ID, unknown arg.
+    // 6. Compound synthetic + data column predicates (`_weight`, `_file LIKE`, `_pos`) + LIMIT.
+    assert_eq!(
+        query_single_i64(
+            &mut ctx,
+            &format!(
+                "SELECT id FROM iceberg_diff('{loc}', {s2}, {s3}) \
+                 WHERE _weight = -1 AND id > 2 ORDER BY id LIMIT 1"
+            )
+        ),
+        3
+    );
+    assert_eq!(
+        query_single_i64(
+            &mut ctx,
+            &format!(
+                "SELECT COUNT(*) FROM (\
+                   SELECT id FROM iceberg_diff('{loc}', {s2}, {s3}) \
+                   WHERE _file LIKE '%.parquet' AND _pos >= 1 LIMIT 2\
+                 ) t"
+            )
+        ),
+        2
+    );
+
+    // 7. Identical snapshots (`from == to`) return 0 rows cleanly.
+    assert_eq!(
+        query_single_i64(
+            &mut ctx,
+            &format!("SELECT COUNT(*) FROM iceberg_diff('{loc}', {s2}, {s2})")
+        ),
+        0
+    );
+
+    // 8. Empty Iceberg table (zero snapshots): `from => NULL` returns 0 rows; non-NULL `from`
+    // fails closed with InvalidSql.
+    let empty_dir = dir.path().join("empty_events");
+    let empty_loc = empty_dir.to_string_lossy().replace('\'', "''");
+    ctx.execute_etl_sql(&format!(
+        "CREATE TABLE empty_events (id BIGINT, val BIGINT) USING ICEBERG LOCATION '{empty_loc}'"
+    ))
+    .unwrap();
+    assert_eq!(
+        query_single_i64(
+            &mut ctx,
+            &format!("SELECT COUNT(*) FROM iceberg_diff('{empty_loc}', NULL)")
+        ),
+        0
+    );
+    let empty_err = ctx
+        .execute_etl_sql(&format!("SELECT * FROM iceberg_diff('{empty_loc}', 12345)"))
+        .unwrap_err();
+    assert_eq!(empty_err.code, ErrorCode::InvalidSql);
+
+    // 9. Negative SQL validation: reversed snapshots, negative snapshot ID, unknown arg.
     for bad_sql in [
         format!("SELECT * FROM iceberg_diff('{loc}', {s2}, {s1})"),
         format!("SELECT * FROM iceberg_diff('{loc}', -1, {s1})"),

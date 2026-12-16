@@ -579,6 +579,34 @@ fn surviving_file_puffin_dv_delta_prunes_disjoint_rgs_and_rejects_non_monotonic(
         snapshot_multiset(&table_dir, s2)
     );
 
+    // Verify `keep_positions` combined with data-column filter (`id > 250`) + virtual filter
+    // (`_weight = -1`) returns only row 251 without misalignment or panic.
+    let filter_exprs = vec![
+        goose_ir::binary(
+            goose_ir::col("id"),
+            goose_ir::BinaryOp::Gt,
+            goose_ir::lit(250_i64),
+        ),
+        goose_ir::binary(
+            goose_ir::col(DIFF_COL_WEIGHT),
+            goose_ir::BinaryOp::Eq,
+            goose_ir::lit(-1_i64),
+        ),
+    ];
+    let (filt_morsels, _) = d12.plan_morsels(None, &filter_exprs, 64).unwrap();
+    let mut filt_rows = Vec::new();
+    for m in &filt_morsels {
+        for b in d12.read_morsel(m, 64).unwrap() {
+            for r in 0..b.num_rows {
+                filt_rows.push((b.column(0).get_scalar(r), b.column(3).get_scalar(r)));
+            }
+        }
+    }
+    assert_eq!(
+        filt_rows,
+        vec![(ScalarValue::Int64(251), ScalarValue::Int64(251))]
+    );
+
     // S3: non-monotonic delete (drops row 5 from DV -> {10, 250, 251}) MUST fail closed!
     let s3 = s2 + 10;
     append_dv_snapshot(&mut meta, v1 + 2, s3, s2, 3, &[10, 250, 251]);
