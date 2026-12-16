@@ -526,14 +526,14 @@ class DatabaseTest(unittest.TestCase):
             config = root / "config"
             config.mkdir()
             for parent, count in ((root, 1), (config, 1000)):
-                with goose.connect(str(parent / "store.goose")) as db:
+                with goose.connect(str(parent / "store")) as db:
                     db.sql(f"CREATE TABLE sequence_ids AS SELECT * FROM range({count})").fetchall()
             (config / "secret file.txt").write_text("test-value", encoding="utf-8")
             workspace = config / "Goosefile"
             workspace.write_text(
                 '# unused path "./not-a-mount"\n'
                 '[auth.api]\ntype="bearer"\ntoken.file="secret file.txt"\n'
-                '[catalogs.db]\nuri="./store.goose"\nread_only=false\n[defaults]\nuse="db"\n',
+                '[catalogs.db]\nuri="./store"\nread_only=false\n[defaults]\nuse="db"\n',
                 encoding="utf-8",
             )
             previous = Path.cwd()
