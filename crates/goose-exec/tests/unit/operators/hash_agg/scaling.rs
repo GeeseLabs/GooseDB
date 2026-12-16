@@ -330,25 +330,6 @@ fn string_group_counts_survive_parallel_reduction_and_mixed_promotion() {
 }
 
 #[test]
-fn cached_inline_groups_reject_new_keys_and_distinguish_null_from_empty() {
-    let mut table = Utf8AggTable::new(Arc::new(vec![]), 16);
-    let empty = StringView::new_inline(b"");
-    let one = StringView::new_inline(b"x");
-    table.find_or_insert_null();
-    let mut ids = Vec::new();
-    assert!(!table.try_inline_groups(&[empty; 128], &mut ids));
-    let first = table.find_or_insert_view(empty, &[], 71);
-    let second = table.find_or_insert_view(one, &[], 93);
-    let rows = [empty, one].repeat(64);
-    assert!(table.try_inline_groups(&rows, &mut ids));
-    assert_eq!(ids, [first, second].repeat(64));
-    let mut changed = rows;
-    changed[127] = StringView::new_inline(b"unseen");
-    assert!(!table.try_inline_groups(&changed, &mut ids));
-    assert_eq!(table.num_groups, 3);
-}
-
-#[test]
 fn shared_utf8_slabs_adopt_zero_copy_while_transient_slabs_copy() {
     use goose_vector::StringViewBuilder;
 

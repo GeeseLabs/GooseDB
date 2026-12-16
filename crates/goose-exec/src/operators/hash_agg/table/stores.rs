@@ -457,41 +457,6 @@ impl Utf8AggTable {
         Self::with_config(&(), specs, init_cap)
     }
 
-    /// Resolve a dense batch against a small established set of inline keys. A
-    /// collision, new key, or external value falls back to the ordinary hash table.
-    pub fn try_inline_groups(&self, input: &[StringView], groups: &mut Vec<u32>) -> bool {
-        const SLOTS: usize = 64;
-        if self.num_groups == 0 || self.num_groups > SLOTS / 2 || input.len() < SLOTS {
-            return false;
-        }
-        let slot = |v: StringView| {
-            let tail = v.payload_u64_le();
-            let tag = v.prefix_u32_le() ^ tail as u32 ^ (tail >> 32) as u32;
-            goose_ir::hash::hash_u64(u64::from(tag)) as usize & (SLOTS - 1)
-        };
-        let mut cache = [(StringView::default(), u32::MAX); SLOTS];
-        for (group, &view) in self.keys.views.iter().enumerate() {
-            if self.keys.null_group == Some(group as u32) {
-                continue;
-            }
-            let entry = &mut cache[slot(view)];
-            if !view.is_inline() || entry.1 != u32::MAX {
-                return false;
-            }
-            *entry = (view, group as u32);
-        }
-        groups.clear();
-        groups.reserve(input.len());
-        for &view in input {
-            let (stored, group) = cache[slot(view)];
-            if group == u32::MAX || stored.len != view.len || !stored.eq_inline(&view) {
-                return false;
-            }
-            groups.push(group);
-        }
-        true
-    }
-
     #[cfg(feature = "test-utils")]
     #[inline]
     pub fn find_or_insert_view(

@@ -68,10 +68,9 @@ These run inside `HashAggExec` (`operators/hash_agg/`). The generic path is the 
 
 | Id | Selection point | Selected when | Generic path when off | TPC-H / TPC-DS |
 | --- | --- | --- | --- | --- |
-| `agg-fused-decimal` | `crates/goose-exec/src/operators/hash_agg/exec.rs:1794,1811,1836` | Every aggregate is SUM/AVG of a decimal product form or COUNT(*), there are at most 16 groups, and the state is global or keyed by two dictionary columns. | Evaluate arguments, then update each accumulator. | Observed: TPC-H Q19. SF5 Parquet: TPC-H Q01, Q19. |
-| `agg-radix` | `crates/goose-exec/src/operators/hash_agg/exec.rs:792,1551,1641` | Several drivers group on many distinct keys: at least 75% of rows start a group, or memory runs short. | Per-driver partitioned tables merged at the end. | SF5 Parquet: TPC-H Q11, Q13; 23 TPC-DS queries. |
-| `agg-dictionary-pairs` | `crates/goose-exec/src/operators/hash_agg/exec.rs:1207,1212` | Two dictionary-encoded keys with at most 64 code pairs. | Hash both keys. | SF5 Parquet: TPC-H Q01 when `agg-fused-decimal` is disabled. |
-| `agg-utf8-inline` | `crates/goose-exec/src/operators/hash_agg/exec.rs:1125,1128` | One text key with at most 32 short values. | Hash each value. | Observed: TPC-H Q12. SF5 Parquet: TPC-H Q05, Q12; TPC-DS DS08. |
+| `agg-fused-decimal` | `crates/goose-exec/src/operators/hash_agg/exec.rs:1785,1802,1827` | Every aggregate is SUM/AVG of a decimal product form or COUNT(*), there are at most 16 groups, and the state is global or keyed by two dictionary columns. | Evaluate arguments, then update each accumulator. | Observed: TPC-H Q19. SF5 Parquet: TPC-H Q01, Q19. |
+| `agg-radix` | `crates/goose-exec/src/operators/hash_agg/exec.rs:792,1542,1632` | Several drivers group on many distinct keys: at least 75% of rows start a group, or memory runs short. | Per-driver partitioned tables merged at the end. | SF5 Parquet: TPC-H Q11, Q13; 23 TPC-DS queries. |
+| `agg-dictionary-pairs` | `crates/goose-exec/src/operators/hash_agg/exec.rs:1198,1203` | Two dictionary-encoded keys with at most 64 code pairs. | Hash both keys. | SF5 Parquet: TPC-H Q01 when `agg-fused-decimal` is disabled. |
 
 ### Joins
 
@@ -80,12 +79,10 @@ The generic join builds a `HashJoinTable` with hashed keys (`Storage::Generic`) 
 | Id | Selection point | Selected when | Generic path when off | TPC-H / TPC-DS |
 | --- | --- | --- | --- | --- |
 | `join-direct-lookup` | `crates/goose-exec/src/operators/hash_join/lookup.rs:496,523` | One integer build key whose value span fits the direct-table memory budget and size heuristic. | A packed 64-bit hashed table. | Observed: 18 TPC-H queries. SF5 Parquet: 13 TPC-H queries; 80 TPC-DS queries. |
-| `join-direct-probe` | `crates/goose-exec/src/operators/hash_join/probe.rs:896,900` | A unique direct-mapped build probed by an inner, left, semi or anti join without a residual. | The general probe loop. | Observed: 16 TPC-H queries. SF5 Parquet: 11 TPC-H queries; 70 TPC-DS queries. |
 | `join-existence-bitset` | `crates/goose-exec/src/operators/hash_join/build.rs:1309,1329`<br>`crates/goose-exec/src/operators/hash_join/lookup.rs:466,485` | A semi/anti join or EXISTS mark join that needs only the existence of one integer key. | A direct or hashed table. | Observed: TPC-H Q04, Q20, Q22. SF5 Parquet: TPC-H Q22; TPC-DS DS10, DS16, DS33, DS35. |
 | `join-packed-keys` | `crates/goose-exec/src/operators/hash_join/lookup.rs:568,584` | Two or more integer build keys whose value ranges fit in 128 bits. | Hashed keys. | Observed: TPC-H Q05, Q09, Q20. SF5 Parquet: TPC-H Q05, Q09, Q20; 18 TPC-DS queries. |
 | `join-sharded-build` | `crates/goose-exec/src/operators/hash_join/lookup.rs:619,636` | More than 131,072 build rows and several drivers. | Atomic chaining of every row. | SF5 Parquet: 9 TPC-H queries; 13 TPC-DS queries. |
-| `join-block-probe` | `crates/goose-exec/src/operators/hash_join/probe.rs:932,1327` | A packed 64-bit build with at least 131,072 buckets. | The general probe loop. | SF5 Parquet: 9 TPC-H queries; 14 TPC-DS queries. |
-| `join-dictionary-probe` | `crates/goose-exec/src/operators/hash_join/probe.rs:853` | One dictionary-encoded probe key with fewer values than rows. | Probe each row's key. | SF5 Parquet: TPC-DS DS08. |
+| `join-dictionary-probe` | `crates/goose-exec/src/operators/hash_join/probe.rs:599` | One dictionary-encoded probe key with fewer values than rows. | Probe each row's key. | SF5 Parquet: TPC-DS DS08. |
 | `join-right-semi-early-stop` | `crates/goose-exec/src/engine/pipeline/stage.rs:184` | A right semi join behind infallible steps. | Read the whole probe. | SF5 Parquet: TPC-H Q04; 8 TPC-DS queries. |
 | `join-elided-exact-filter` | `crates/goose-exec/src/engine/pipeline/join_build.rs:322` | A single-key inner or semi join that outputs no build columns, has unique keys and an exact runtime filter the scan accepts. | Hash join. | SF5 Parquet: 7 TPC-H queries; 73 TPC-DS queries. |
 | `join-reversed-membership` | `crates/goose-exec/src/engine/pipeline/decompose.rs:81` | A small preserved side of a semi or anti join filters the build scan first. | Hash join with the build on the right. | Observed: TPC-H Q04, Q22. SF5 Parquet: TPC-H Q22; 10 TPC-DS queries. |

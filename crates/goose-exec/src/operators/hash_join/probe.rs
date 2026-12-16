@@ -79,15 +79,6 @@ pub trait MatchRows {
     fn visit(&self, row: usize, next: impl FnMut(u32) -> bool);
 }
 
-/// Engage split-phase block probing once the hash directory exceeds L2 cache
-/// (131,072 u32 buckets = 512 KiB; combined with build keys + links >= 1.5 MiB).
-pub const PACKED_BLOCK_MIN_BUCKETS: usize = 131_072;
-
-/// Number of probe rows overlapped per split-phase block. 64 slots decouple
-/// hashing from bucket loads so hardware out-of-order execution overlaps memory
-/// latency across architectures while keeping stack buffers in L1 (~1.75 KiB).
-const PACKED_BLOCK_SIZE: usize = 64;
-
 pub struct PackedRows<'a> {
     pub build: &'a [u64],
     pub buckets: &'a [u32],
@@ -312,185 +303,6 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
         Ok(identity)
     }
 
-    pub fn probe_packed_u64(
-        &mut self,
-        packed: &PackedRows<'_>,
-        probe: &mut Vec<u32>,
-        build: &mut Vec<u32>,
-    ) -> exn::Result<bool, ExecError> {
-        let _phase = goose_ir::timeline::phase("packed u64 block");
-        macro_rules! emit_as {
-            ($kind:ident) => {
-                self.emit_packed_u64::<
-                    { matches!(JoinType::$kind, JoinType::Right | JoinType::Full) },
-                    { matches!(JoinType::$kind, JoinType::Left | JoinType::Full | JoinType::LeftAnti) },
-                    { matches!(JoinType::$kind, JoinType::LeftSemi) },
-                    { matches!(JoinType::$kind, JoinType::LeftAnti) },
-                    PACKED_BLOCK_SIZE,
-                >(packed, probe, build)
-            };
-        }
-        match self.table.join_type {
-            JoinType::Inner => emit_as!(Inner),
-            JoinType::Left => emit_as!(Left),
-            JoinType::Right => emit_as!(Right),
-            JoinType::Full => emit_as!(Full),
-            JoinType::LeftSemi => emit_as!(LeftSemi),
-            JoinType::LeftAnti => emit_as!(LeftAnti),
-            JoinType::RightSemi => self.mark_build_rows(packed),
-            _ => unreachable!("cross and subquery joins have dedicated probes"),
-        }
-    }
-
-    fn emit_packed_u64<
-        const MARK: bool,
-        const UNMATCHED: bool,
-        const SEMI: bool,
-        const ANTI: bool,
-        const BLOCK: usize,
-    >(
-        &mut self,
-        packed: &PackedRows<'_>,
-        out_probe: &mut Vec<u32>,
-        out_build: &mut Vec<u32>,
-    ) -> exn::Result<bool, ExecError> {
-        let batch = self.probe;
-        let mut identity = batch.selection.is_none();
-        let mut rows_buf = [0usize; BLOCK];
-        if let Some(sel) = &batch.selection {
-            let mut count = 0usize;
-            for row in sel.iter_selected() {
-                rows_buf[count] = row;
-                count += 1;
-                if count == BLOCK {
-                    self.process_packed_block::<MARK, UNMATCHED, SEMI, ANTI, BLOCK>(
-                        &rows_buf[..count],
-                        packed,
-                        out_probe,
-                        out_build,
-                        &mut identity,
-                    )?;
-                    count = 0;
-                }
-            }
-            if count > 0 {
-                self.process_packed_block::<MARK, UNMATCHED, SEMI, ANTI, BLOCK>(
-                    &rows_buf[..count],
-                    packed,
-                    out_probe,
-                    out_build,
-                    &mut identity,
-                )?;
-            }
-        } else {
-            let mut base = 0usize;
-            while base < batch.num_rows {
-                let count = (batch.num_rows - base).min(BLOCK);
-                for (k, slot) in rows_buf[..count].iter_mut().enumerate() {
-                    *slot = base + k;
-                }
-                self.process_packed_block::<MARK, UNMATCHED, SEMI, ANTI, BLOCK>(
-                    &rows_buf[..count],
-                    packed,
-                    out_probe,
-                    out_build,
-                    &mut identity,
-                )?;
-                base += count;
-            }
-        }
-        Ok(identity)
-    }
-
-    #[inline(always)]
-    fn process_packed_block<
-        const MARK: bool,
-        const UNMATCHED: bool,
-        const SEMI: bool,
-        const ANTI: bool,
-        const BLOCK: usize,
-    >(
-        &mut self,
-        rows: &[usize],
-        packed: &PackedRows<'_>,
-        out_probe: &mut Vec<u32>,
-        out_build: &mut Vec<u32>,
-        identity: &mut bool,
-    ) -> exn::Result<(), ExecError> {
-        let count = rows.len();
-        let mask = packed.buckets.len() - 1;
-        let mut keys_buf = [0u64; BLOCK];
-        let mut slots_buf = [usize::MAX; BLOCK];
-        let mut hits_buf = [EMPTY_BUCKET; BLOCK];
-
-        // Stage 1: hash probe keys and record bucket directory slots.
-        if let Some(valid) = packed.valid {
-            for k in 0..count {
-                let row = rows[k];
-                if valid.is_set(row) {
-                    let key = packed.probe[row];
-                    let slot = hash_u64(key) as usize & mask;
-                    keys_buf[k] = key;
-                    slots_buf[k] = slot;
-                }
-            }
-        } else {
-            for k in 0..count {
-                let key = packed.probe[rows[k]];
-                let slot = hash_u64(key) as usize & mask;
-                keys_buf[k] = key;
-                slots_buf[k] = slot;
-            }
-        }
-
-        // Stage 2: load bucket heads in an independent pass for memory-level parallelism.
-        for k in 0..count {
-            let slot = slots_buf[k];
-            if slot != usize::MAX {
-                hits_buf[k] = packed.buckets[slot];
-            }
-        }
-
-        // Stage 3: walk chains and emit pairs in exact input row order.
-        for k in 0..count {
-            let row = rows[k];
-            let start = out_probe.len();
-            let mut matched = false;
-            let mut hit = hits_buf[k];
-            if hit != EMPTY_BUCKET {
-                let key = keys_buf[k];
-                loop {
-                    let i = hit as usize;
-                    if packed.build[i] == key {
-                        matched = true;
-                        if ANTI {
-                            break;
-                        }
-                        if MARK {
-                            let flag = &self.table.matched_build[i];
-                            if !flag.load(Ordering::Relaxed) {
-                                flag.store(true, Ordering::Relaxed);
-                            }
-                        }
-                        self.push_pair(row, hit, out_probe, out_build)?;
-                        if SEMI {
-                            break;
-                        }
-                    }
-                    hit = packed.links[i];
-                    if hit == EMPTY_BUCKET {
-                        break;
-                    }
-                }
-            }
-            if UNMATCHED && !matched {
-                self.push_pair(row, NULL_ROW_SENTINEL, out_probe, out_build)?;
-            }
-            *identity &= !self.flushed_any && out_probe.len() == start + 1;
-        }
-        Ok(())
-    }
-
     #[inline]
     fn finish_wall(&self, t0: Instant) {
         let total_ns = t0.elapsed().as_nanos() as u64;
@@ -541,72 +353,6 @@ fn probe_bitset_slice<const ANTI: bool, T: Copy + Into<i64>>(
         (None, None) => {
             for (row, &value) in values.iter().enumerate() {
                 emit(row, contains(value));
-            }
-        }
-    }
-}
-
-fn probe_direct_slice<const LEFT: bool, const ANTI: bool, T: Copy + Into<i64>>(
-    values: &[T],
-    sel: Option<&SelectivityVector>,
-    valid: Option<&Bitmap>,
-    lo: u64,
-    buckets: &[u32],
-    probe: &mut Vec<u32>,
-    build: &mut Vec<u32>,
-) {
-    let lookup = |value: T| {
-        let offset = (value.into() as u64).wrapping_sub(lo);
-        if offset < buckets.len() as u64 {
-            buckets[offset as usize]
-        } else {
-            EMPTY_BUCKET
-        }
-    };
-    let mut emit = |row: usize, hit: u32| {
-        if hit != EMPTY_BUCKET {
-            if !ANTI {
-                probe.push(row as u32);
-                build.push(hit);
-            }
-        } else if LEFT || ANTI {
-            probe.push(row as u32);
-            build.push(NULL_ROW_SENTINEL);
-        }
-    };
-    match (sel, valid) {
-        (Some(rows), Some(valid)) => {
-            for row in rows.iter_selected() {
-                emit(
-                    row,
-                    if valid.is_set(row) {
-                        lookup(values[row])
-                    } else {
-                        EMPTY_BUCKET
-                    },
-                );
-            }
-        }
-        (Some(rows), None) => {
-            for row in rows.iter_selected() {
-                emit(row, lookup(values[row]));
-            }
-        }
-        (None, Some(valid)) => {
-            for (row, &value) in values.iter().enumerate() {
-                emit(
-                    row,
-                    if valid.is_set(row) {
-                        lookup(value)
-                    } else {
-                        EMPTY_BUCKET
-                    },
-                );
-            }
-        }
-        (None, None) => {
-            for (row, &value) in values.iter().enumerate() {
-                emit(row, lookup(value));
             }
         }
     }
@@ -868,47 +614,26 @@ impl HashJoinTable {
         };
         let flat = Self::flatten_probe_keys(inputs, &mut keys_charge)?;
 
-        // Tight vectorized batch fast path for unique direct-mapped integer build tables
-        // and existence-only integer bitsets (LeftSemi / LeftAnti).
+        // Tight vectorized batch fast path for existence-only integer bitsets (LeftSemi /
+        // LeftAnti).
         if dictionary.is_none()
             && probe_keys.len() == 1
             && active_in <= chunk_limit
-            && matches!(
-                self.join_type,
-                JoinType::Inner | JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti
-            )
+            && matches!(self.join_type, JoinType::LeftSemi | JoinType::LeftAnti)
+            && let Some((min, span, words, build_dt)) = index.int_bitset_info()
+            && let Some(dkey) = DirectIntKey::from_flat(&flat[0], &build_dt)
         {
-            if let Some((min, span, words, build_dt)) = index.int_bitset_info()
-                && let Some(dkey) = DirectIntKey::from_flat(&flat[0], &build_dt)
-            {
-                return self.probe_int_bitset(
-                    probe_batch,
-                    dkey,
-                    sel,
-                    min,
-                    span,
-                    words,
-                    scratch,
-                    &mut emitter,
-                    t0,
-                );
-            }
-            if self.fast_paths.enabled(FastPath::JoinDirectProbe)
-                && let Some((lo, buckets, build_dt)) = index.unique_direct_info()
-                && let Some(dkey) = DirectIntKey::from_flat(&flat[0], &build_dt)
-            {
-                self.fast_paths.record(FastPath::JoinDirectProbe);
-                return self.probe_direct_unique(
-                    probe_batch,
-                    dkey,
-                    sel,
-                    lo,
-                    buckets,
-                    scratch,
-                    &mut emitter,
-                    t0,
-                );
-            }
+            return self.probe_int_bitset(
+                probe_batch,
+                dkey,
+                sel,
+                min,
+                span,
+                words,
+                scratch,
+                &mut emitter,
+                t0,
+            );
         }
 
         let probe = index.probe(
@@ -928,13 +653,7 @@ impl HashJoinTable {
                     probe: values,
                     valid,
                 };
-                if buckets.len() >= PACKED_BLOCK_MIN_BUCKETS
-                    && self.fast_paths.select(FastPath::JoinBlockProbe)
-                {
-                    emitter.probe_packed_u64(&packed, out_probe_indices, out_build_indices)
-                } else {
-                    emitter.probe_matches(&packed, out_probe_indices, out_build_indices)
-                }
+                emitter.probe_matches(&packed, out_probe_indices, out_build_indices)
             }
             _ => emitter.probe_matches(
                 &LookupRows {
@@ -1000,48 +719,6 @@ impl HashJoinTable {
                             out_b,
                         );
                     }
-                }
-            };
-        }
-        match dkey {
-            DirectIntKey::I32(values, valid) => probe_as!(values, valid),
-            DirectIntKey::I64(values, valid) => probe_as!(values, valid),
-        }
-        emitter.flush(out_p, out_b, sel.is_none() && out_p.len() == probe_rows)?;
-        emitter.finish_wall(t0);
-        Ok(())
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Direct-mapped unique integer probe fast path"
-    )]
-    fn probe_direct_unique<F: FnMut(RowVector) -> exn::Result<(), ExecError>>(
-        &self,
-        probe_batch: &RowVector,
-        dkey: DirectIntKey<'_>,
-        sel: Option<&SelectivityVector>,
-        lo: u64,
-        buckets: &[u32],
-        scratch: &mut JoinProbeScratch,
-        emitter: &mut ProbeEmitter<'_, F>,
-        t0: Instant,
-    ) -> exn::Result<(), ExecError> {
-        let probe_rows = probe_batch.num_rows;
-        let out_p = &mut scratch.out_probe_indices;
-        let out_b = &mut scratch.out_build_indices;
-        macro_rules! probe_as {
-            ($values:expr, $valid:expr) => {
-                match self.join_type {
-                    JoinType::Left => probe_direct_slice::<true, false, _>(
-                        $values, sel, $valid, lo, buckets, out_p, out_b,
-                    ),
-                    JoinType::LeftAnti => probe_direct_slice::<false, true, _>(
-                        $values, sel, $valid, lo, buckets, out_p, out_b,
-                    ),
-                    _ => probe_direct_slice::<false, false, _>(
-                        $values, sel, $valid, lo, buckets, out_p, out_b,
-                    ),
                 }
             };
         }
@@ -1321,21 +998,6 @@ impl HashJoinTable {
             num_rows,
             (&mut scratch.probe_hashes, &mut scratch.packed_wide),
         );
-        if let (Some((build, buckets, links)), Some((values, valid))) =
-            (index.hashed_u64_info(), probe.hashed_u64_slices())
-            && buckets.len() >= PACKED_BLOCK_MIN_BUCKETS
-            && self.fast_paths.select(FastPath::JoinBlockProbe)
-        {
-            let packed = PackedRows {
-                build,
-                buckets,
-                links,
-                probe: values,
-                valid,
-            };
-            mark_packed_u64_batched::<PACKED_BLOCK_SIZE>(&packed, num_rows, sel, keep);
-            return;
-        }
         if let Some(sel) = sel {
             for row in sel.iter_selected() {
                 if !keep[row] && probe.contains(row) {
@@ -1346,102 +1008,6 @@ impl HashJoinTable {
             for (row, kept) in keep.iter_mut().enumerate().take(num_rows) {
                 if !*kept && probe.contains(row) {
                     *kept = true;
-                }
-            }
-        }
-    }
-}
-
-fn mark_packed_u64_batched<const BLOCK: usize>(
-    packed: &PackedRows<'_>,
-    num_rows: usize,
-    sel: Option<&SelectivityVector>,
-    keep: &mut [bool],
-) {
-    let mut rows_buf = [0usize; BLOCK];
-    let mut count = 0usize;
-    if let Some(sel) = sel {
-        for row in sel.iter_selected() {
-            if !keep[row] {
-                rows_buf[count] = row;
-                count += 1;
-                if count == BLOCK {
-                    mark_packed_u64_block::<BLOCK>(&rows_buf[..count], packed, keep);
-                    count = 0;
-                }
-            }
-        }
-    } else {
-        for row in 0..num_rows {
-            if !keep[row] {
-                rows_buf[count] = row;
-                count += 1;
-                if count == BLOCK {
-                    mark_packed_u64_block::<BLOCK>(&rows_buf[..count], packed, keep);
-                    count = 0;
-                }
-            }
-        }
-    }
-    if count > 0 {
-        mark_packed_u64_block::<BLOCK>(&rows_buf[..count], packed, keep);
-    }
-}
-
-#[inline(always)]
-fn mark_packed_u64_block<const BLOCK: usize>(
-    rows: &[usize],
-    packed: &PackedRows<'_>,
-    keep: &mut [bool],
-) {
-    let count = rows.len();
-    let mask = packed.buckets.len() - 1;
-    let mut keys_buf = [0u64; BLOCK];
-    let mut slots_buf = [usize::MAX; BLOCK];
-    let mut hits_buf = [EMPTY_BUCKET; BLOCK];
-
-    // Stage 1: hash probe keys and record bucket directory slots.
-    if let Some(valid) = packed.valid {
-        for k in 0..count {
-            let row = rows[k];
-            if valid.is_set(row) {
-                let key = packed.probe[row];
-                let slot = hash_u64(key) as usize & mask;
-                keys_buf[k] = key;
-                slots_buf[k] = slot;
-            }
-        }
-    } else {
-        for k in 0..count {
-            let key = packed.probe[rows[k]];
-            let slot = hash_u64(key) as usize & mask;
-            keys_buf[k] = key;
-            slots_buf[k] = slot;
-        }
-    }
-
-    // Stage 2: load bucket heads in an independent pass for memory-level parallelism.
-    for k in 0..count {
-        let slot = slots_buf[k];
-        if slot != usize::MAX {
-            hits_buf[k] = packed.buckets[slot];
-        }
-    }
-
-    // Stage 3: walk chains and mark the first key match.
-    for k in 0..count {
-        let mut hit = hits_buf[k];
-        if hit != EMPTY_BUCKET {
-            let key = keys_buf[k];
-            loop {
-                let i = hit as usize;
-                if packed.build[i] == key {
-                    keep[rows[k]] = true;
-                    break;
-                }
-                hit = packed.links[i];
-                if hit == EMPTY_BUCKET {
-                    break;
                 }
             }
         }

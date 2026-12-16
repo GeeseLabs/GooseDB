@@ -79,22 +79,16 @@ fast_paths! {
     AggRadix => "agg-radix",
     /// Two dictionary-encoded keys grouped by code pair.
     AggDictionaryPairs => "agg-dictionary-pairs",
-    /// A few short text keys matched inline without hashing.
-    AggUtf8Inline => "agg-utf8-inline",
     /// Join of two pure deduplicating aggregates as co-partitioned radix aggregation.
     CopartitionAggJoin => "copartition-agg-join",
     /// Single integer build key stored in a direct-mapped array.
     JoinDirectLookup => "join-direct-lookup",
-    /// Vectorized probe of a unique direct-mapped build.
-    JoinDirectProbe => "join-direct-probe",
     /// Existence-only integer build stored as an exact bitset.
     JoinExistenceBitset => "join-existence-bitset",
     /// Several integer build keys packed into one 64- or 128-bit word.
     JoinPackedKeys => "join-packed-keys",
     /// Large builds bucketed by parallel shards.
     JoinShardedBuild => "join-sharded-build",
-    /// Prefetching block probe of large packed builds.
-    JoinBlockProbe => "join-block-probe",
     /// Dictionary-encoded probe keys looked up once per dictionary value.
     JoinDictionaryProbe => "join-dictionary-probe",
     /// Right semi join stops reading its probe once every build row matched.
