@@ -300,18 +300,6 @@ impl ControlCatalog {
         )
     }
 
-    /// The opened table's spec is authoritative, including when a caller supplies
-    /// identity columns from an older registration.
-    pub fn register_iceberg_with_partitions(
-        &self,
-        name: impl Into<String>,
-        table_dir: impl AsRef<Path>,
-        snapshot_id: Option<i64>,
-        _partition_by: Vec<String>,
-    ) -> exn::Result<TableRecord, ControlError> {
-        self.register_iceberg(name, table_dir, snapshot_id)
-    }
-
     fn commit_iceberg_source(
         &self,
         name_s: String,

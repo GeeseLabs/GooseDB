@@ -176,7 +176,7 @@ struct CheckVersionsBody {
     versions: Vec<SourceVersionDto>,
 }
 
-fn local_mtime_ms(meta: &std::fs::Metadata) -> Option<u64> {
+pub(super) fn local_mtime_ms(meta: &std::fs::Metadata) -> Option<u64> {
     let modified = meta.modified().ok()?;
     let dur = modified.duration_since(UNIX_EPOCH).ok()?;
     u64::try_from(dur.as_millis()).ok()
