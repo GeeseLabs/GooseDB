@@ -205,7 +205,8 @@ pub(super) fn try_execute(
             1,
             OperatorMetrics::new_arc(),
         )?
-        .with_memory_pool(ctx.memory_pool.as_ref()),
+        .with_memory_pool(ctx.memory_pool.as_ref())
+        .with_fast_paths(&ctx.config.fast_paths),
     );
     let scan_metrics = OperatorMetrics::new_arc();
     let filter = filter.map(|filter| filter.clone_with_metrics(OperatorMetrics::new_arc()));

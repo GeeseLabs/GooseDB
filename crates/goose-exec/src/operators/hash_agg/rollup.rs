@@ -455,7 +455,8 @@ pub fn execute(
             config.aggregate_partitions(),
             metrics.clone(),
         )?
-        .with_memory_pool(pool);
+        .with_memory_pool(pool)
+        .with_fast_paths(&config.fast_paths);
         let specs = agg.agg_specs.clone();
         let indices = keys
             .iter()

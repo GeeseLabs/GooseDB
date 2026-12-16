@@ -32,6 +32,7 @@ use super::grouping::sink::AggregateSink;
 use super::pull::PhysicalPullSink;
 use crate::ProfileOperatorKind as Kind;
 use crate::ProfileRuntimeFilterMeta as RfMeta;
+use crate::config::FastPath;
 use crate::distributed::shuffle::DriverShuffleWriter;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
@@ -259,7 +260,9 @@ pub(super) fn try_push_simple_step(
     node: &PhysicalPlan,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<bool, ExecError> {
-    if let Some(spec) = super::not_in::Spec::new(node) {
+    if let Some(spec) = super::not_in::Spec::new(node)
+        && ctx.config.fast_paths.select(FastPath::JoinNotInFused)
+    {
         steps.push(StreamStep::NotIn(Box::new(spec.build(ctx)?)));
         return Ok(true);
     }

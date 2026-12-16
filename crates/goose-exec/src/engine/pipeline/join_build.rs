@@ -32,6 +32,7 @@ use super::run_pipeline_with_filters;
 use super::stage::run_decomposed_pipeline;
 use crate::ProfileOperatorKind as Kind;
 use crate::ProfileRuntimeFilterMeta as RfMeta;
+use crate::config::FastPath;
 use crate::engine::ExecutionContext;
 use crate::engine::execute_node;
 use crate::engine::steps::GlobalSinkResult;
@@ -315,18 +316,23 @@ pub fn build_one_join(
         };
 
     if can_elide
-        && let Some(elided) = try_build_elided_exact_rf(
-            scan_table_source,
-            scan_proj_schema,
-            keys,
-            right,
-            &on[0].1,
-            *join_type,
-            &build_batches,
-            &join_metrics,
-            &right_prof,
-            ctx,
-        )?
+        && let Some(elided) =
+            ctx.config
+                .fast_paths
+                .try_attempt(FastPath::JoinElidedExactFilter, || {
+                    try_build_elided_exact_rf(
+                        scan_table_source,
+                        scan_proj_schema,
+                        keys,
+                        right,
+                        &on[0].1,
+                        *join_type,
+                        &build_batches,
+                        &join_metrics,
+                        &right_prof,
+                        ctx,
+                    )
+                })?
     {
         return Ok(elided);
     }
@@ -361,6 +367,7 @@ pub fn build_one_join(
                     retained: retain_for_grace,
                 }),
             null_equals_null,
+            &ctx.config.fast_paths,
         )
     };
     let mut ht = match build_result {

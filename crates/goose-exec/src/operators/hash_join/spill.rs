@@ -45,6 +45,7 @@ use super::JoinProbeScratch;
 use super::ProbeSpec;
 use super::assemble::projected_batch;
 use super::hash_u64;
+use crate::config::FastPathSwitches;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
@@ -1089,6 +1090,7 @@ impl GraceSource {
             memory_pool: ctx.memory_pool.clone(),
             cancelled: ctx.cancelled,
             parent_cancelled: ctx.parent_cancelled,
+            fast_paths: ctx.fast_paths,
         };
         check_cancelled(params.cancelled, params.parent_cancelled)?;
         execute_single_partition(build, probe, 0, parallel, &params, emit)
@@ -1101,6 +1103,7 @@ pub(crate) struct GracePartitionContext<'a> {
     pub(crate) memory_pool: Option<Arc<MemoryPool>>,
     pub(crate) cancelled: Option<&'a AtomicBool>,
     pub(crate) parent_cancelled: Option<&'a AtomicBool>,
+    pub(crate) fast_paths: &'a FastPathSwitches,
 }
 
 type Emit<'a> = dyn FnMut(RowVector) -> exn::Result<(), ExecError> + 'a;
@@ -1112,6 +1115,7 @@ pub struct GraceJoinParams<'a> {
     pub memory_pool: Option<Arc<MemoryPool>>,
     pub cancelled: Option<&'a AtomicBool>,
     pub parent_cancelled: Option<&'a AtomicBool>,
+    pub fast_paths: &'a FastPathSwitches,
 }
 impl std::ops::Deref for GraceJoinParams<'_> {
     type Target = GraceSource;
@@ -1301,6 +1305,7 @@ pub fn execute_single_partition(
                         retained: false,
                     }),
                     &params.null_equals_null,
+                    params.fast_paths,
                 ) {
                     Ok(table) => Some(table),
                     // A partition beyond the row-ID range repartitions like one
@@ -1551,6 +1556,7 @@ pub fn chunked_join(
                     retained: false,
                 }),
                 &params.null_equals_null,
+                params.fast_paths,
             )?;
             charge.shrink(charge.bytes());
             probe_charge.try_grow(probe_reserve)?;

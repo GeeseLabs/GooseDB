@@ -63,6 +63,7 @@ impl Membership {
         num_drivers: usize,
         memory_pool: Option<Arc<MemoryPool>>,
         metrics: Arc<OperatorMetrics>,
+        fast_paths: &crate::FastPathSwitches,
         right_profile: ExecutionProfileNode,
     ) -> exn::Result<Self, ExecError> {
         let state = if batch.num_rows == 0 {
@@ -85,6 +86,7 @@ impl Membership {
                     num_drivers,
                     memory_pool,
                     Some(&mut decode),
+                    fast_paths,
                 )?;
                 State::Keys(Box::new((index, charge)))
             }

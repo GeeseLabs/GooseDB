@@ -38,6 +38,7 @@ use goose_vector::RowVector;
 use lookup::Lookup;
 use parking_lot::Mutex;
 
+use crate::config::FastPathSwitches;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
@@ -239,6 +240,7 @@ pub struct HashJoinTable {
     pub(super) unmatched_build: Option<AtomicUsize>,
     pub(super) drivers: usize,
     pub rf_memory_budget: usize,
+    pub(super) fast_paths: FastPathSwitches,
     pub join_type: JoinType,
     pub metrics: Arc<OperatorMetrics>,
     pub _reservation: MemoryReservation,

@@ -56,6 +56,7 @@ impl<'a> Spec<'a> {
             ctx.config.num_drivers,
             ctx.memory_pool.clone(),
             Arc::clone(&metrics),
+            &ctx.config.fast_paths,
             right_profile,
         )?;
         metrics.add_wall_ns(start.elapsed().as_nanos() as u64);

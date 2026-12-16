@@ -346,10 +346,18 @@ fn direct_layout_can_fall_back_after_pricing_payload_and_links() {
     let mut charge =
         goose_exec::memory_pool::MemoryReservation::new(Some(pool.clone()), "HashJoinBuild");
     let mut attempts = 0;
-    let actual = Lookup::build_reserved(vec![key], vals.len(), 1, usize::MAX, &[], |layout| {
-        attempts += 1;
-        charge.try_resize(payload + layout)
-    })
+    let actual = Lookup::build_reserved(
+        vec![key],
+        vals.len(),
+        1,
+        usize::MAX,
+        &[],
+        |layout| {
+            attempts += 1;
+            charge.try_resize(payload + layout)
+        },
+        &goose_exec::FastPathSwitches::default(),
+    )
     .unwrap();
     assert_eq!(attempts, 2);
     assert!(!actual.is_direct_int());

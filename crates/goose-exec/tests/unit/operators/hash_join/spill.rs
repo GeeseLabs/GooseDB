@@ -938,6 +938,7 @@ fn computed_join_keys_and_guarded_residual_survive_spill() {
         memory_pool: None,
         cancelled: None,
         parent_cancelled: None,
+        fast_paths: &goose_exec::FastPathSwitches::default(),
     };
     let mut rows = vec![];
     for (b, p) in spill(build, key("b"))
@@ -1046,6 +1047,7 @@ fn chunked_join_packs_build_frames_into_few_probe_passes() {
             memory_pool: pool.clone(),
             cancelled: None,
             parent_cancelled: None,
+            fast_paths: &goose_exec::FastPathSwitches::default(),
         };
         let (mut rows, mut matched) = (0, 0);
         chunked_join(&*build, &*probe, &params, &mut |batch| {
@@ -1139,6 +1141,7 @@ fn chunked_join_copies_rows_of_a_build_frame_larger_than_the_pool_headroom() {
         memory_pool: Some(pool.clone()),
         cancelled: None,
         parent_cancelled: None,
+        fast_paths: &goose_exec::FastPathSwitches::default(),
     };
     // Each probe row with key 1 meets every build row once; key 2 is unmatched.
     let mut seen = vec![0; ROWS];
@@ -1250,6 +1253,7 @@ fn chunked_join_halves_build_chunk_to_leave_room_for_large_probe_frames() {
         memory_pool: Some(pool.clone()),
         cancelled: None,
         parent_cancelled: None,
+        fast_paths: &goose_exec::FastPathSwitches::default(),
     };
     let mut matched = 0usize;
     let mut unmatched = 0usize;

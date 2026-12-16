@@ -82,7 +82,17 @@ fn pooled(
     let metrics = OperatorMetrics::new_arc();
     let pool = pool.cloned();
     HashJoinTable::build_with_input_charge(
-        batches, schema, keys, join_type, columns, metrics, drivers, pool, None, null_safe,
+        batches,
+        schema,
+        keys,
+        join_type,
+        columns,
+        metrics,
+        drivers,
+        pool,
+        None,
+        null_safe,
+        &goose_exec::FastPathSwitches::default(),
     )
 }
 
@@ -112,6 +122,7 @@ fn charged(
         pool,
         charge,
         &[],
+        &goose_exec::FastPathSwitches::default(),
     )
 }
 
@@ -2056,8 +2067,16 @@ fn parallel_sharded_and_atomic_lookup_match_single_worker() {
         .to_flat();
     let probe_keys = [probe_k0, probe_k1];
 
-    let seq =
-        Lookup::build_reserved(vec![k0.clone(), k1.clone()], n, 1, 0, &[], |_| Ok(())).unwrap();
+    let seq = Lookup::build_reserved(
+        vec![k0.clone(), k1.clone()],
+        n,
+        1,
+        0,
+        &[],
+        |_| Ok(()),
+        &goose_exec::FastPathSwitches::default(),
+    )
+    .unwrap();
     let (mut s64, mut s128) = (Vec::new(), Vec::new());
     let p_seq = seq.probe(&probe_keys, 4, (&mut s64, &mut s128));
     let expected: Vec<Vec<u32>> = (0..4).map(|row| hits(&p_seq, row)).collect();
@@ -2068,9 +2087,16 @@ fn parallel_sharded_and_atomic_lookup_match_single_worker() {
 
     // Sharded parallel path with both power-of-two and non-power-of-two driver counts.
     for workers in [3usize, 4] {
-        let par =
-            Lookup::build_reserved(vec![k0.clone(), k1.clone()], n, workers, 0, &[], |_| Ok(()))
-                .unwrap();
+        let par = Lookup::build_reserved(
+            vec![k0.clone(), k1.clone()],
+            n,
+            workers,
+            0,
+            &[],
+            |_| Ok(()),
+            &goose_exec::FastPathSwitches::default(),
+        )
+        .unwrap();
         let (mut p64, mut p128) = (Vec::new(), Vec::new());
         let p_par = par.probe(&probe_keys, 4, (&mut p64, &mut p128));
         for (row, exp) in expected.iter().enumerate() {
@@ -2085,18 +2111,26 @@ fn parallel_sharded_and_atomic_lookup_match_single_worker() {
     // Tight reserve callback denies the sharded workspace and exercises the parallel atomic
     // fallback.
     let mut retained_cap = None;
-    let atomic = Lookup::build_reserved(vec![k0, k1], n, 4, 0, &[], |bytes| {
-        if let Some(cap) = retained_cap {
-            if bytes > cap {
-                return Err(exn::Exn::new(ExecError::memory_limit_exceeded(
-                    "decline sharded workspace",
-                )));
+    let atomic = Lookup::build_reserved(
+        vec![k0, k1],
+        n,
+        4,
+        0,
+        &[],
+        |bytes| {
+            if let Some(cap) = retained_cap {
+                if bytes > cap {
+                    return Err(exn::Exn::new(ExecError::memory_limit_exceeded(
+                        "decline sharded workspace",
+                    )));
+                }
+            } else {
+                retained_cap = Some(bytes);
             }
-        } else {
-            retained_cap = Some(bytes);
-        }
-        Ok(())
-    })
+            Ok(())
+        },
+        &goose_exec::FastPathSwitches::default(),
+    )
     .unwrap();
     let (mut a64, mut a128) = (Vec::new(), Vec::new());
     let p_atomic = atomic.probe(&probe_keys, 4, (&mut a64, &mut a128));

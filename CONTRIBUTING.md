@@ -113,6 +113,16 @@ cargo x bench --query-suite suite.json --save-baseline before.json
 cargo x bench --query-suite suite.json --compare-baseline before.json
 ```
 
+### Measure a specialized execution path
+
+[docs/fast-paths.md](docs/fast-paths.md) lists each specialized aggregation and join path, the generic path that replaces it, and its id. `--disable-fast-path <id>[,<id>]` runs a suite with those paths replaced. `--fast-path-matrix <all|id[,id]>` first runs a baseline. It then reruns the queries that selected each path with only that path disabled. It prints a Markdown table of medians and fails when any result changes. The script generates TPC-H data at the given scale factor and runs the matrix:
+
+```sh
+scripts/bench-fast-paths.sh 1 Q03,Q18 5 agg-radix,join-direct-lookup 8
+```
+
+`cargo test -p goose-dataframe --test behavior fast_path_switches` checks that every TPC-H query returns identical rows with each path it selected disabled, on one and four drivers.
+
 ### Compare join estimates across storage formats
 
 Build the probe and pass a read-only query to the comparison script. The probe uses

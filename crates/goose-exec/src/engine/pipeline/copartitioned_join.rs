@@ -395,7 +395,8 @@ pub(super) fn prepare_copartitioned_agg_join<'plan>(
         ctx.config.aggregate_partitions(),
         Arc::clone(&left_metrics),
     )?
-    .with_memory_pool(ctx.memory_pool.as_ref());
+    .with_memory_pool(ctx.memory_pool.as_ref())
+    .with_fast_paths(&ctx.config.fast_paths);
     left_exec_inner.positional_groups = left_side.positional_groups;
 
     let mut right_exec_inner = HashAggExec::new(
@@ -407,7 +408,8 @@ pub(super) fn prepare_copartitioned_agg_join<'plan>(
         ctx.config.aggregate_partitions(),
         Arc::clone(&right_metrics),
     )?
-    .with_memory_pool(ctx.memory_pool.as_ref());
+    .with_memory_pool(ctx.memory_pool.as_ref())
+    .with_fast_paths(&ctx.config.fast_paths);
     right_exec_inner.positional_groups = right_side.positional_groups;
 
     if !left_exec_inner.supports_copartitioned_radix()

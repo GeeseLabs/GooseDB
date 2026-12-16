@@ -16,6 +16,7 @@ mod comparison_semantics;
 mod distributed_plan_golden;
 mod dynamic_pivot;
 mod eager_distinct;
+mod fast_path_switches;
 mod iceberg;
 mod optimizer_plans;
 mod plan_verification;
