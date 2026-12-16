@@ -1149,3 +1149,151 @@ async fn remote_s3_iceberg_time_travel_version_timestamp_and_expiry() {
     let _ = server_handle.await;
     result.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_s3_iceberg_metadata_tables_and_maintenance_receipts() {
+    use std::time::Duration;
+    use std::time::UNIX_EPOCH;
+
+    use goose_dataframe::SqlOutput;
+    use goose_io::iceberg::expire_snapshots_location;
+    use goose_ir::GlobalContext;
+
+    const BUCKET: &str = "meta-bucket";
+    const BASE_TS_MS: u64 = 1_767_225_600_000; // 2026-01-01T00:00:00.000Z
+
+    let state = Arc::new(MockS3Server::new(HashMap::new()));
+    let (addr, shutdown, server_handle) = common::mock_s3::start(state, BUCKET, None).await;
+
+    let result = tokio::task::spawn_blocking(move || {
+        let mut cfg = HashMap::new();
+        cfg.insert("s3.endpoint".into(), format!("http://{addr}"));
+        cfg.insert("s3.region".into(), "us-east-1".into());
+        cfg.insert("s3.access-key-id".into(), "meta-ak".into());
+        cfg.insert("s3.secret-access-key".into(), "meta-sk".into());
+        cfg.insert("s3.path-style-access".into(), "true".into());
+        let creds = StorageCredentials::from_properties(format!("s3://{BUCKET}"), cfg).unwrap();
+        let uri = format!("s3://{BUCKET}/warehouse/sales");
+
+        let fixed_ctx = |ts_ms: u64| {
+            let global = GlobalContext::builder_from_host()
+                .fixed_time(UNIX_EPOCH + Duration::from_millis(ts_ms))
+                .build();
+            let mut c = SessionContext::new().with_global_context(global);
+            c.set_storage_credentials(creds.clone());
+            c
+        };
+
+        let single_i64 = |ctx: &mut SessionContext, sql: &str| -> i64 {
+            let SqlOutput::Rows { batches, .. } = ctx
+                .execute_etl_sql(sql)
+                .unwrap_or_else(|e| panic!("query failed:\nSQL: {sql}\nERR: {e}"))
+            else {
+                panic!("expected rows from {sql}");
+            };
+            let mut vals = Vec::new();
+            for batch in batches {
+                for r in 0..batch.num_rows {
+                    match batch.column(0).get_scalar(r) {
+                        ScalarValue::Int64(v) => vals.push(v),
+                        ScalarValue::Int32(v) => vals.push(i64::from(v)),
+                        ScalarValue::Decimal128(v, _, 0) => vals.push(v as i64),
+                        other => panic!("expected integer from {sql}, got {other:?}"),
+                    }
+                }
+            }
+            assert_eq!(vals.len(), 1, "expected 1 row from {sql}, got {vals:?}");
+            vals[0]
+        };
+
+        // Write 3 partitioned snapshots to remote S3.
+        fixed_ctx(BASE_TS_MS + 10_000)
+            .execute_etl_sql(&format!(
+                "COPY (SELECT 1::BIGINT AS id, 'us' AS region, 10::BIGINT AS val \
+                       UNION ALL SELECT 2::BIGINT, 'eu', 20::BIGINT) \
+                 TO '{uri}' (FORMAT ICEBERG, MODE 'overwrite', PARTITION_BY (region))"
+            ))
+            .unwrap();
+        fixed_ctx(BASE_TS_MS + 20_000)
+            .execute_etl_sql(&format!(
+                "COPY (SELECT 3::BIGINT AS id, 'us' AS region, 30::BIGINT AS val) \
+                 TO '{uri}' (FORMAT ICEBERG, MODE 'append', PARTITION_BY (region))"
+            ))
+            .unwrap();
+        fixed_ctx(BASE_TS_MS + 30_000)
+            .execute_etl_sql(&format!(
+                "COPY (SELECT 4::BIGINT AS id, 'eu' AS region, 40::BIGINT AS val) \
+                 TO '{uri}' (FORMAT ICEBERG, MODE 'append', PARTITION_BY (region))"
+            ))
+            .unwrap();
+
+        let mut ctx = fixed_ctx(BASE_TS_MS + 60_000);
+        ctx.register_iceberg_location("remote_sales", &uri, None, creds.clone())
+            .unwrap();
+
+        // Verify all 5 metadata tables over remote S3.
+        assert_eq!(
+            single_i64(&mut ctx, "SELECT COUNT(*) FROM remote_sales.snapshots"),
+            3
+        );
+        assert_eq!(
+            single_i64(
+                &mut ctx,
+                "SELECT COUNT(*) FROM remote_sales.history WHERE is_current_ancestor"
+            ),
+            3
+        );
+        assert_eq!(
+            single_i64(&mut ctx, "SELECT COUNT(*) FROM remote_sales.files"),
+            4
+        );
+        assert_eq!(
+            single_i64(&mut ctx, "SELECT SUM(record_count) FROM remote_sales.files"),
+            4
+        );
+        assert_eq!(
+            single_i64(&mut ctx, "SELECT COUNT(*) FROM remote_sales.manifests"),
+            3
+        );
+        assert_eq!(
+            single_i64(&mut ctx, "SELECT COUNT(*) FROM remote_sales.partitions"),
+            2
+        );
+        assert_eq!(
+            single_i64(
+                &mut ctx,
+                "SELECT SUM(file_count) FROM remote_sales.partitions"
+            ),
+            4
+        );
+
+        // Expire older snapshots on remote S3 and verify metadata tables reflect the receipt.
+        let report =
+            expire_snapshots_location(&uri, 1, Some((BASE_TS_MS + 30_000) as i64), &creds).unwrap();
+        assert_eq!(report.snapshots_expired, 2);
+        ctx.register_iceberg_location("remote_sales", &uri, None, creds)
+            .unwrap();
+
+        assert_eq!(
+            single_i64(&mut ctx, "SELECT COUNT(*) FROM remote_sales.snapshots"),
+            1
+        );
+        assert_eq!(
+            single_i64(&mut ctx, "SELECT COUNT(*) FROM remote_sales.history"),
+            1
+        );
+        assert_eq!(
+            single_i64(&mut ctx, "SELECT COUNT(*) FROM remote_sales.files"),
+            4
+        );
+        assert_eq!(
+            single_i64(&mut ctx, "SELECT COUNT(*) FROM remote_sales.partitions"),
+            2
+        );
+    })
+    .await;
+
+    shutdown.request_shutdown();
+    let _ = server_handle.await;
+    result.unwrap();
+}

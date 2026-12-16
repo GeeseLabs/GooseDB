@@ -48,6 +48,10 @@ pub enum TableFunctionSpec {
         snapshot_id: Option<i64>,
         timestamp_ms: Option<i64>,
     },
+    IcebergMetadata {
+        table: String,
+        metadata_table: String,
+    },
     IcebergDiff {
         location: String,
         from_snapshot_id: Option<i64>,

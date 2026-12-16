@@ -187,7 +187,8 @@ impl SessionContext {
         &self,
         name: &str,
     ) -> exn::Result<Option<Arc<dyn TableSource>>, goose_io::IoError> {
-        {
+        let always_refresh = name.starts_with("goose_scan://iceberg_metadata?");
+        if !always_refresh {
             let guard = self.adhoc_sources.read();
             if let Some(src) = guard.get(name) {
                 return Ok(Some(Arc::clone(src)));
@@ -197,6 +198,13 @@ impl SessionContext {
             return Ok(None);
         };
         let mut guard = self.adhoc_sources.write();
+        if always_refresh {
+            if guard.len() >= MAX_ADHOC_SOURCES && !guard.contains_key(name) {
+                guard.clear();
+            }
+            guard.insert(name.to_owned(), Arc::clone(&arc));
+            return Ok(Some(arc));
+        }
         Ok(Some(cache_adhoc_source(&mut guard, name, arc)))
     }
 
@@ -324,6 +332,14 @@ pub(super) fn encode_table_function_uri(
             }
             Ok(out)
         }
+        TableFunctionSpec::IcebergMetadata {
+            table,
+            metadata_table,
+        } => Ok(format!(
+            "goose_scan://iceberg_metadata?uri={}&metadata_table={}",
+            encode_sql_scan_param(table),
+            encode_sql_scan_param(metadata_table),
+        )),
         TableFunctionSpec::IcebergDiff {
             location,
             from_snapshot_id,
@@ -468,6 +484,7 @@ fn percent_decode_scan_param(raw: &str) -> exn::Result<String, goose_io::IoError
 struct ScanUriOptions {
     uri: String,
     table: Option<String>,
+    metadata_table: Option<String>,
     snapshot_id: Option<i64>,
     as_of_timestamp_ms: Option<i64>,
     from_snapshot_id: Option<i64>,
@@ -482,6 +499,7 @@ fn parse_scan_uri_options(
 ) -> exn::Result<ScanUriOptions, goose_io::IoError> {
     let mut uri: Option<String> = None;
     let mut table = None;
+    let mut metadata_table = None;
     let mut snapshot_id: Option<i64> = None;
     let mut as_of_timestamp_ms: Option<i64> = None;
     let mut from_snapshot_id: Option<i64> = None;
@@ -495,6 +513,9 @@ fn parse_scan_uri_options(
         match k {
             "uri" => uri = Some(percent_decode_scan_param(v)?),
             "table" if kind == "goose" => table = Some(percent_decode_scan_param(v)?),
+            "metadata_table" if kind == "iceberg_metadata" => {
+                metadata_table = Some(percent_decode_scan_param(v)?);
+            }
             "snapshot_id" => {
                 snapshot_id = Some(v.parse::<i64>().map_err(|e| {
                     goose_io::IoError::invalid_sql(format!(
@@ -589,6 +610,7 @@ fn parse_scan_uri_options(
     Ok(ScanUriOptions {
         uri,
         table,
+        metadata_table,
         snapshot_id,
         as_of_timestamp_ms,
         from_snapshot_id,
@@ -672,6 +694,34 @@ impl SessionContext {
                 goose_io::IcebergSnapshotSelector::TimestampMs(ts),
                 credentials,
             )?));
+        }
+        if kind == "iceberg_metadata" {
+            let meta_name = params.metadata_table.as_deref().ok_or_else(|| {
+                goose_io::IoError::invalid_sql("Missing Iceberg metadata_table parameter")
+            })?;
+            let meta_kind = goose_io::IcebergMetadataTable::parse(meta_name).ok_or_else(|| {
+                goose_io::IoError::invalid_sql(format!(
+                    "Unsupported Iceberg metadata table '{meta_name}'"
+                ))
+            })?;
+            let table = match self.registered_source(&params.uri) {
+                Some(source) => source,
+                None => self.mounted_table(&params.uri)?.ok_or_else(|| {
+                    goose_io::IoError::table_not_found(format!("Unknown table '{}'", params.uri))
+                })?,
+            };
+            let source = table
+                .as_any()
+                .downcast_ref::<IcebergTableSource>()
+                .ok_or_else(|| {
+                    goose_io::IoError::invalid_sql(format!(
+                        "Iceberg metadata table '{}' requires an Iceberg table",
+                        meta_kind.as_str()
+                    ))
+                })?;
+            return Ok(Arc::new(
+                source.open_metadata_table(canonical_name, meta_kind)?,
+            ));
         }
         if kind == "iceberg_diff" {
             self.location_policy().check_read_path(&params.uri)?;

@@ -627,7 +627,9 @@ impl ControlPlane {
             for (key, value) in query.split('&').filter_map(|p| p.split_once('=')) {
                 if goose_io::percent::decode_lossy(key) == "uri" {
                     let uri = goose_io::percent::decode_lossy(value);
-                    if kind == "iceberg_snapshot" && !uri.starts_with("goose_scan://") {
+                    if matches!(kind, "iceberg_snapshot" | "iceberg_metadata")
+                        && !uri.starts_with("goose_scan://")
+                    {
                         self.check_table_location(state, &uri, access)?;
                     } else {
                         self.check_resource(session, name, None, &uri, access)?;

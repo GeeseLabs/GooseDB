@@ -53,6 +53,10 @@ WITH (FORMAT_VERSION = 3, COMPRESSION = 'snappy');
 - **Persisted write properties**: Table properties under `goose.write.*` preserve `profile`, `compression`, per-column encodings/codecs, and stripe/row-group sizing across `INSERT` and `OPTIMIZE TABLE`.
 - **Manifest pruning & row-level deletes**: Prunes manifests and data files across `identity`, `year`, `month`, `day`, `hour`, `bucket[N]`, and `truncate[W]` transforms. Scans lazily apply v2 positional and equality delete files as well as v3 Puffin Deletion Vectors (`deletion-vector-v1`).
 - **Schema evolution & atomic commits**: Resolves columns by Parquet field ID, falling back to `schema.name-mapping.default` and column names across type promotions (`Int32 → Int64`, `Float32 → Float64`, `Decimal` widening, `Utf8 → Variant`). Supports v3 default values and row-lineage fields (`_row_id`, `_last_updated_sequence_number`), and retries remote compare-and-swap metadata commits up to 3 attempts.
+- **Metadata tables**: Named Iceberg tables expose five read-only metadata relations via dotted suffixes — `<table>.snapshots`, `<table>.history`, `<table>.files`, `<table>.manifests`, and `<table>.partitions` (also inspectable with `DESCRIBE`):
+  - **Nested-namespace precedence**: Relation lookup always checks for an exact table match first. If a real table exists at `sales.snapshots`, `FROM sales.snapshots` resolves to that real table, while `FROM sales.snapshots.snapshots` resolves to its `snapshots` metadata relation.
+  - **Column-name scoping**: Metadata suffixes only apply in relation (`FROM`/`JOIN`/`DESCRIBE`) position; qualified column references such as `SELECT events.snapshots FROM events` resolve to columns in the active query scope, and both can coexist in the same query (`SELECT e.snapshots, s.snapshot_id FROM events AS e CROSS JOIN events.snapshots AS s`).
+  - **Read-only & Iceberg-only**: Metadata relations cannot be mutated (`INSERT`/`DROP`/`OPTIMIZE`), and applying a metadata suffix to a non-Iceberg table or CTE fails closed.
 
 ## CSV, TSV & JSONL / NDJSON
 
