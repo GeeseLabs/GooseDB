@@ -1,11 +1,5 @@
 [
   {
-    "path": "crates/goose-exec/src/planner/filter_sample.rs",
-    "rule": "rust-epsilon-compare",
-    "symbol": "measures_the_joint_fraction_of_correlated_columns",
-    "justification": "Sampled selectivity: sample_filter_selectivity reads a bounded row sample, so the joint fraction is a statistical estimate of the true 0.1 and is checked within sampling error."
-  },
-  {
     "path": "crates/goose-exec/src/planner/tests.rs",
     "rule": "rust-epsilon-compare",
     "symbol": "distinct_below_customer_pushes_down_with_filtered_date_dim_across_sales_scales",

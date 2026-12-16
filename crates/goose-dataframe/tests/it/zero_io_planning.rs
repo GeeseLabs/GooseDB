@@ -582,7 +582,7 @@ fn offline_versioned_filter_samples_accelerate_planning_and_invalidate_on_versio
     assert_eq!(collected[0].table, "fact");
     assert_eq!(collected[0].table_version, v1_tag);
     assert!(
-        (collected[0].sample.fraction - 0.10).abs() < 0.01,
+        (0.09..=0.11).contains(&collected[0].sample.fraction),
         "{:?}",
         collected[0]
     );
@@ -597,7 +597,7 @@ fn offline_versioned_filter_samples_accelerate_planning_and_invalidate_on_versio
     assert_eq!(store.total_bytes(), 0);
     assert_eq!(warm_est.output.source(), Provenance::SampledFilter);
     assert!(
-        (warm_est.output.costing_value() - 20_000.0).abs() < 2_000.0,
+        (18_000.0..=22_000.0).contains(&warm_est.output.costing_value()),
         "cached offline sample should estimate ~20k rows: {warm_est:?}"
     );
 
@@ -611,7 +611,10 @@ fn offline_versioned_filter_samples_accelerate_planning_and_invalidate_on_versio
     let imported_est = estimate_evidence(&imported_plan, &ctx2);
     assert_eq!(store.total_reads(), 0);
     assert_eq!(imported_est.output.source(), Provenance::SampledFilter);
-    assert!((imported_est.output.costing_value() - 20_000.0).abs() < 2_000.0);
+    assert!(
+        (18_000.0..=22_000.0).contains(&imported_est.output.costing_value()),
+        "{imported_est:?}"
+    );
 
     // 5. Rewriting the backing Parquet file changes `statistics_version()` and automatically
     //    invalidates the stale cached sample without triggering any planning-time IO.

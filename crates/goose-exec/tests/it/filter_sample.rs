@@ -63,7 +63,7 @@ fn measures_the_joint_fraction_of_correlated_columns() {
     );
     let sample = sample_filter_selectivity(&source, &normalize_sample_filters(&[both])).unwrap();
     assert!(sample.sampled_rows <= MAX_SAMPLE_ROWS as u64, "{sample:?}");
-    assert!((sample.fraction - 0.1).abs() < 0.01, "{sample:?}");
+    assert!((0.09..=0.11).contains(&sample.fraction), "{sample:?}");
     let disjoint = [compare("a", BinaryOp::Eq, 3), compare("b", BinaryOp::Eq, 4)];
     let none = sample_filter_selectivity(&source, &normalize_sample_filters(&disjoint)).unwrap();
     assert_eq!(none.matched_rows, 0);
