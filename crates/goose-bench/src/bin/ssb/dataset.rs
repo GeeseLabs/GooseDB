@@ -35,6 +35,8 @@ use goose_vector::MutableBuffer;
 use goose_vector::RowVector;
 use goose_vector::StringViewBuilder;
 
+use super::shard::shard_row_range;
+
 const REGIONS_NATIONS: [(&str, [&str; 5]); 5] = [
     (
         "AFRICA",
@@ -667,11 +669,6 @@ fn clean_table_path(data_dir: &Path, table: &str) -> exn::Result<(), BenchError>
     Ok(())
 }
 
-fn shard_row_range(shard: usize, shards: usize, rows: usize) -> (usize, usize) {
-    let partition = |i| ((i as u128 * rows as u128) / shards as u128) as usize;
-    (partition(shard), partition(shard + 1))
-}
-
 fn shard_seed(base: u64, shard_idx: usize) -> u64 {
     if shard_idx == 0 {
         base
@@ -901,36 +898,4 @@ pub(super) fn ensure_ssb_dataset(
         part: part_paths,
         lineorder: lineorder_paths,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shard_ranges_cover_the_rows_once() {
-        for (rows, shards) in [(19, 4), (4, 7), (600_000_000, 50)] {
-            let bounds: Vec<_> = (0..shards)
-                .map(|s| shard_row_range(s, shards, rows))
-                .collect();
-            assert_eq!(bounds[0].0, 0);
-            assert_eq!(bounds.last().unwrap().1, rows);
-            assert!(bounds.windows(2).all(|pair| pair[0].1 == pair[1].0));
-            assert!(
-                bounds
-                    .iter()
-                    .all(|(start, end)| (end - start).abs_diff(rows / shards) <= 1)
-            );
-        }
-    }
-
-    #[test]
-    fn interrupted_generation_is_not_reused() {
-        let dir = std::env::temp_dir().join(format!("goose-ssb-incomplete-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
-        std::fs::write(dir.join(".ssb-incomplete"), "").unwrap();
-        let result = ensure_ssb_dataset(&dir, 100, 8192, 50, 4, false);
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert!(result.err().unwrap().message.contains("incomplete"));
-    }
 }

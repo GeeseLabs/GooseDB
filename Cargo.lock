@@ -1402,6 +1402,7 @@ version = "0.1.0"
 dependencies = [
  "exn",
  "fastant",
+ "goose-bench",
  "goose-dataframe",
  "goose-exec",
  "goose-io",

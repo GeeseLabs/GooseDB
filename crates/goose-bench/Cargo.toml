@@ -27,6 +27,9 @@ version.workspace = true
 [lints]
 workspace = true
 
+[features]
+test-utils = []
+
 [dependencies]
 exn = { workspace = true }
 fastant = { workspace = true }
@@ -41,3 +44,6 @@ goose-vector = { workspace = true }
 parking_lot = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+[dev-dependencies]
+goose-bench = { workspace = true, features = ["test-utils"] }

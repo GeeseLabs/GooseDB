@@ -14,6 +14,7 @@
 
 mod dataset;
 mod queries;
+mod shard;
 
 use std::path::PathBuf;
 use std::sync::Arc;
