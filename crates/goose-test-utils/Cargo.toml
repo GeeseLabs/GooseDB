@@ -13,6 +13,7 @@
 # limitations under the License.
 
 [package]
+autobins = false
 description = "SQL logic tests and differential execution tools for Goose"
 edition.workspace = true
 homepage.workspace = true
@@ -26,6 +27,13 @@ version.workspace = true
 
 [lints]
 workspace = true
+
+[[bin]]
+name = "goose-dst"
+path = "src/bin/goose-dst.rs"
+
+[features]
+test-utils = []
 
 [dependencies]
 exn = { workspace = true }
@@ -44,4 +52,5 @@ tempfile = { workspace = true }
 [dev-dependencies]
 goose-ir = { workspace = true, features = ["test-utils"] }
 goose-optimizer = { workspace = true }
+goose-test-utils = { workspace = true, features = ["test-utils"] }
 serde_json = { workspace = true }

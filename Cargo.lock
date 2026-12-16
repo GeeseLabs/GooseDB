@@ -1744,6 +1744,7 @@ dependencies = [
  "goose-optimizer",
  "goose-sample",
  "goose-sql",
+ "goose-test-utils",
  "goose-vector",
  "serde_json",
  "stacksafe",
