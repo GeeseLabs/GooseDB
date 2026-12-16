@@ -100,7 +100,7 @@ impl PhysicalColumns {
         } else {
             crate::parquet_reader::stream_planned_parquet_morsel(
                 &scan,
-                morsel.pages.as_deref(),
+                morsel.pages.clone(),
                 Some(cache),
                 scan.num_rows,
                 max_bytes.max(1),

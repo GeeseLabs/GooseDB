@@ -26,7 +26,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use parking_lot::MutexGuard;
 
 use crate::error::IoError;
 use crate::pread::ColumnChunkSlice;
@@ -99,11 +98,6 @@ impl LocalUringDriver {
     /// The driver's ring, for a cursor that reads on demand after the split opens.
     pub(crate) fn ring_arc(&self) -> Arc<Mutex<PooledUring>> {
         Arc::clone(&self.ring)
-    }
-
-    /// Locks the driver's ring for a read that runs to completion.
-    pub(crate) fn lock_ring(&self) -> MutexGuard<'_, PooledUring> {
-        self.ring.lock()
     }
 
     /// Submits a speculative read of `reqs` from `pread`. Returns `None`, leaving the split to
