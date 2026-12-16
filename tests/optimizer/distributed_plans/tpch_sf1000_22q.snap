@@ -50,7 +50,7 @@ source: crates/goose-dataframe/tests/behavior/distributed_plan_golden.rs
   w=4  ex=4(H:3,B:0,S:1,RR:0) joins=[Inner(k=1,b=R,H(1):orders+H(1):lineitem)] aggs=[F,P] sort
   w=16 ex=4(H:3,B:0,S:1,RR:0) joins=[Inner(k=1,b=R,H(1):orders+H(1):lineitem)] aggs=[F,P] sort
 === Q13 ===
-  w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[Left(k=1,b=L:Mem,Scan(customer)+Agg(S))] aggs=[S,S,S] sort
+  w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[Left(k=1,b=R,Scan(customer)+Agg(S))] aggs=[S,S,S] sort
   w=4  ex=4(H:3,B:0,S:1,RR:0) joins=[Left(k=1,b=R,H(1):customer+Agg(F))] aggs=[F,P,S,F,P] sort
   w=16 ex=4(H:3,B:0,S:1,RR:0) joins=[Left(k=1,b=R,H(1):customer+Agg(F))] aggs=[F,P,S,F,P] sort
 === Q14 ===

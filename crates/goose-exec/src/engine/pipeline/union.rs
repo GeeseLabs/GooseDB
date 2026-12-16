@@ -897,11 +897,7 @@ mod tests {
         };
         let config = ExecutionConfig::default();
         let ctx = ExecutionContext::local(&config, &catalog);
-        for (ty, n) in [
-            (JoinType::LeftSemi, 2),
-            (JoinType::LeftAnti, 1),
-            (JoinType::Left, 3335),
-        ] {
+        for (ty, n) in [(JoinType::LeftSemi, 2), (JoinType::LeftAnti, 1)] {
             let mut plan = join(ty);
             crate::planner::build_side::prepare(&mut plan, &catalog);
             let PhysicalPlan::HashJoin {
@@ -937,6 +933,19 @@ mod tests {
                 "{profile}"
             );
         }
+        // Left outer joins stay on ordinary right-side build so high-coverage
+        // preserved tables (e.g. TPC-H Q13) are not materialized and replayed.
+        let mut left_plan = join(JoinType::Left);
+        crate::planner::build_side::prepare(&mut left_plan, &catalog);
+        assert!(matches!(
+            left_plan,
+            PhysicalPlan::HashJoin {
+                build_side: crate::planner::BuildSide::Right,
+                ..
+            }
+        ));
+        let (out, _) = crate::engine::execute_node(&left_plan, &ctx, &mut None).unwrap();
+        assert_eq!(out.iter().map(RowVector::active_rows).sum::<usize>(), 3335);
         let children = vec![join(JoinType::LeftSemi), join(JoinType::LeftAnti)];
         let public = Schema::new(vec![
             Field::new("time_alias", DataType::TimestampMicros, true),

@@ -2131,17 +2131,34 @@ fn release_redundant_keys_drops_encoded_keys_shrinks_pool_and_preserves_probe() 
     assert_eq!(probe_hits(&wide_ht, &wide_probe, 1), [vec![42]]);
     drop(wide_ht);
 
-    // 3. DomainU64 ShortUtf8 frees redundant keys; Generic (>16B Utf8) retains keys and charge.
+    // 3. DomainU64 narrow multi-key (Int32 + Int32) frees redundant keys; Generic Utf8 (short and
+    //    long) retains keys and charge.
+    let narrow_schema = Arc::new(Schema::new(vec![
+        Field::new("k0", DataType::Int32, false),
+        Field::new("k1", DataType::Int32, false),
+    ]));
+    let narrow_i32 = |offset: i32| {
+        (0..64i32)
+            .map(|i| ScalarValue::Int32(i + offset))
+            .collect::<Vec<_>>()
+    };
+    let narrow_batch = scalar_batch(narrow_schema, &[&narrow_i32(0), &narrow_i32(100)]);
+    let mut narrow_ht = build(narrow_batch, &[col("k0"), col("k1")]);
+    release(&mut narrow_ht, &[DataType::Int32, DataType::Int32], true);
+    let narrow_probe = [19i32, 119i32].map(|k| flat(&DataType::Int32, &[ScalarValue::Int32(k)]));
+    assert_eq!(probe_hits(&narrow_ht, &narrow_probe, 1), [vec![19]]);
+    drop(narrow_ht);
+
     let utf8_schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
     let utf8 = |name: &dyn Fn(i32) -> String, rows: std::ops::Range<i32>| {
         rows.map(|i| ScalarValue::Utf8(name(i))).collect::<Vec<_>>()
     };
     let short = |i| format!("key_{i}");
     let long = |i| format!("long_generic_key_value_{i:016}");
-    for (name, shrinks) in [(&short as &dyn Fn(i32) -> String, true), (&long, false)] {
+    for name in [&short as &dyn Fn(i32) -> String, &long] {
         let batch = scalar_batch(utf8_schema.clone(), &[&utf8(name, 0..64)]);
         let mut utf8_ht = build(batch, &[col("s")]);
-        release(&mut utf8_ht, &[DataType::Utf8], shrinks);
+        release(&mut utf8_ht, &[DataType::Utf8], false);
         let probe = [flat(&DataType::Utf8, &utf8(name, 19..20))];
         assert_eq!(probe_hits(&utf8_ht, &probe, 1), [vec![19]]);
     }

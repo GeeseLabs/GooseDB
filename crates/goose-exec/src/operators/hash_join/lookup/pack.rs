@@ -18,7 +18,6 @@ use goose_ir::DataType;
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
-use goose_vector::StringView;
 use goose_vector::Vector;
 
 use crate::pool::MorselThreadPool;
@@ -38,9 +37,6 @@ pub(super) struct DomainField {
 pub(super) enum NarrowDomain {
     SingleInt,
     Integer(Vec<DomainField>),
-    Text(ShortText),
-    Scalar,
-    Decimal(i8),
 }
 
 #[inline(always)]
@@ -64,79 +60,6 @@ macro_rules! with_int_slice {
     };
 }
 pub(super) use with_int_slice;
-
-#[derive(Clone, Copy)]
-pub(super) struct ShortText {
-    pub(super) prefix: Option<u32>,
-}
-
-/// Injective encodings for a single non-null key.
-pub(super) fn pack_scalar(key: &FlatVector, start: usize, out: &mut [u64]) {
-    macro_rules! encode {
-        ($values:expr, $convert:expr) => {
-            for (dst, &value) in out.iter_mut().zip(&$values.as_slice()[start..]) {
-                *dst = ($convert)(value);
-            }
-        };
-    }
-    match key {
-        FlatVector::Int8 { values, .. } => encode!(values, |v| v as u64),
-        FlatVector::Int16 { values, .. } => encode!(values, |v| v as u64),
-        FlatVector::UInt8 { values, .. } => encode!(values, |v| v as u64),
-        FlatVector::UInt16 { values, .. } => encode!(values, |v| v as u64),
-        FlatVector::UInt32 { values, .. } => encode!(values, |v| v as u64),
-        FlatVector::UInt64 { values, .. } => {
-            out.copy_from_slice(&values.as_slice()[start..start + out.len()])
-        }
-        FlatVector::Boolean { values, .. } => {
-            for (i, dst) in out.iter_mut().enumerate() {
-                *dst = u64::from(values.is_set(start + i));
-            }
-        }
-        FlatVector::Float32 { values, .. } => encode!(values, |v| u64::from(
-            goose_ir::types::canonical_f32_bits(v)
-        )),
-        FlatVector::Float64 { values, .. } => encode!(values, goose_ir::types::canonical_f64_bits),
-        _ => unreachable!(),
-    }
-}
-
-/// Map only exactly representable probe coefficients into the build-side decimal scale.
-pub(super) fn pack_decimal_probe(
-    key: &FlatVector,
-    target: i8,
-    out: &mut [u64],
-    valid: Option<Bitmap>,
-) -> Option<Bitmap> {
-    let FlatVector::Decimal128 { values, scale, .. } = key else {
-        unreachable!()
-    };
-    let factor = 10i128.checked_pow(u32::from(scale.abs_diff(target)));
-    let mut rejected = None;
-    let rows = out.len();
-    for (row, (&value, dst)) in values.as_slice().iter().zip(out).enumerate() {
-        let scaled = match scale.cmp(&target) {
-            std::cmp::Ordering::Equal => Some(value),
-            _ if value == 0 => Some(0),
-            std::cmp::Ordering::Less => factor.and_then(|n| value.checked_mul(n)),
-            std::cmp::Ordering::Greater => factor.filter(|n| value % n == 0).map(|n| value / n),
-        };
-        if let Some(v) = scaled.and_then(|n| i64::try_from(n).ok()) {
-            *dst = v as u64;
-        } else {
-            rejected
-                .get_or_insert_with(|| MutableBitmap::new_all_set(rows))
-                .unset(row);
-        }
-    }
-    match rejected {
-        None => valid,
-        Some(bits) => {
-            let representable = bits.freeze();
-            Some(valid.map_or_else(|| representable.clone(), |v| v.bitwise_and(&representable)))
-        }
-    }
-}
 
 /// Microseconds in one calendar day, used to align `Date32` and `TimestampMicros` keys.
 const MICROS_PER_DAY: i64 = 86_400_000_000;
@@ -211,46 +134,6 @@ pub(super) fn pack_cross_type_int_probe(
         Some(v) => v.bitwise_and(&representable),
         None => representable,
     })
-}
-
-pub(super) fn short_text_domain<'a>(
-    mut views: impl Iterator<Item = &'a StringView>,
-) -> Option<ShortText> {
-    let first = views.next()?;
-    let prefix = first.prefix_u32_le();
-    let mut short = true;
-    let mut common_prefix = true;
-    for v in std::iter::once(first).chain(views) {
-        short &= v.len <= 7;
-        common_prefix &= (4..=11).contains(&v.len) && v.prefix_u32_le() == prefix;
-        if !short && !common_prefix {
-            return None;
-        }
-    }
-    Some(ShortText {
-        prefix: (!short).then_some(prefix),
-    })
-}
-
-pub(super) fn pack_short_text(views: &[StringView], prefix: Option<u32>, output: &mut [u64]) {
-    for (key, v) in output.iter_mut().zip(views) {
-        let (size, bytes) = match prefix {
-            None if v.len <= 7 => (
-                v.len,
-                u64::from(v.prefix_u32_le()) | (v.payload_u64_le() << 32),
-            ),
-            Some(p) if (4..=11).contains(&v.len) && v.prefix_u32_le() == p => {
-                (v.len - 4, v.payload_u64_le())
-            }
-            _ => {
-                *key = u64::MAX; // Outside the build domain, including long probe values.
-                continue;
-            }
-        };
-        // The marker distinguishes trailing NUL bytes, independently of inline padding.
-        let marker = 1u64 << (size * 8);
-        *key = marker | (bytes & (marker - 1));
-    }
 }
 
 pub(super) fn width(t: &DataType) -> Option<u32> {

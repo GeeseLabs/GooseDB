@@ -66,7 +66,7 @@ fn select(
     plan.for_each_child_mut(|child| select(child, catalog, ctes));
     let PhysicalPlan::HashJoin {
         left,
-        join_type: JoinType::LeftSemi | JoinType::LeftAnti | JoinType::Left,
+        join_type: JoinType::LeftSemi | JoinType::LeftAnti,
         ..
     } = plan
     else {
@@ -323,9 +323,7 @@ fn membership(
                 && super::cardinality::estimated_filter_rows(right, catalog)
                     .is_some_and(|rows| preserved < rows)
         }
-        JoinType::LeftSemi | JoinType::LeftAnti | JoinType::Left => {
-            small_preserved(preserved, base as f64)
-        }
+        JoinType::LeftSemi | JoinType::LeftAnti => small_preserved(preserved, base as f64),
         _ => false,
     };
     if !eligible {

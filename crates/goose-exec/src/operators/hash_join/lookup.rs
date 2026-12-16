@@ -582,54 +582,8 @@ impl Lookup {
             }
         } else {
             reserve(cost(hashed_slots, 8))?;
-            let layout = match &keys[..] {
-                [_] if null_equals_null.contains(&true) => None,
-                [FlatVector::Utf8 { views, .. }] => match &valid {
-                    Some(bits) => short_text_domain(bits.iter_set_bits().map(|row| &views[row])),
-                    None => short_text_domain(views.as_slice().iter()),
-                }
-                .map(NarrowDomain::Text),
-                [FlatVector::Decimal128 { values, scale, .. }]
-                    if values.as_slice().iter().all(|&v| i64::try_from(v).is_ok()) =>
-                {
-                    Some(NarrowDomain::Decimal(*scale))
-                }
-                [key]
-                    if matches!(
-                        key.data_type(),
-                        DataType::Boolean
-                            | DataType::Int8
-                            | DataType::Int16
-                            | DataType::UInt8
-                            | DataType::UInt16
-                            | DataType::UInt32
-                            | DataType::UInt64
-                            | DataType::Float32
-                            | DataType::Float64
-                    ) =>
-                {
-                    Some(NarrowDomain::Scalar)
-                }
-                _ => None,
-            };
-            if let Some(layout) = layout {
-                let values = fill_chunks(rows, workers, |start, out| match (&layout, &keys[0]) {
-                    (NarrowDomain::Text(text), FlatVector::Utf8 { views, .. }) => {
-                        pack_short_text(&views.as_slice()[start..], text.prefix, out)
-                    }
-                    (NarrowDomain::Decimal(_), FlatVector::Decimal128 { values, .. }) => {
-                        for (dst, &v) in out.iter_mut().zip(&values.as_slice()[start..]) {
-                            *dst = v as u64;
-                        }
-                    }
-                    (NarrowDomain::Scalar, key) => pack_scalar(key, start, out),
-                    _ => unreachable!(),
-                });
-                Storage::DomainU64 { values, layout }
-            } else {
-                let hashes = fill_chunks(rows, workers, |start, out| hashed(&keys, start, out));
-                Storage::Generic(hashes)
-            }
+            let hashes = fill_chunks(rows, workers, |start, out| hashed(&keys, start, out));
+            Storage::Generic(hashes)
         };
         let slots = hashed_slots;
         let packed_width = if matches!(storage, Storage::DomainU128 { .. }) {
@@ -712,10 +666,6 @@ impl Lookup {
                             )
                     }
                 }
-                Storage::DomainU64 {
-                    layout: NarrowDomain::Decimal(_),
-                    ..
-                } => len == 1 && matches!(probe_type(0), DataType::Decimal(..)),
                 Storage::Direct { .. } | Storage::DomainU64 { .. } | Storage::DomainU128 { .. } => {
                     len == self.key_types.len()
                         && (0..len).all(|i| {
@@ -1032,30 +982,6 @@ impl Lookup {
                 } => {
                     scratch.0.resize(rows, 0);
                     pack_single_u64(&keys[0], 0, scratch.0);
-                }
-                Storage::DomainU64 {
-                    layout: NarrowDomain::Scalar,
-                    ..
-                } => {
-                    scratch.0.resize(rows, 0);
-                    pack_scalar(&keys[0], 0, scratch.0);
-                }
-                Storage::DomainU64 {
-                    layout: NarrowDomain::Decimal(scale),
-                    ..
-                } => {
-                    scratch.0.resize(rows, 0);
-                    probe_valid = pack_decimal_probe(&keys[0], *scale, scratch.0, probe_valid);
-                }
-                Storage::DomainU64 {
-                    layout: NarrowDomain::Text(layout),
-                    ..
-                } => {
-                    let FlatVector::Utf8 { views, .. } = &keys[0] else {
-                        unreachable!()
-                    };
-                    scratch.0.resize(rows, 0);
-                    pack_short_text(views.as_slice(), layout.prefix, scratch.0);
                 }
                 Storage::DomainU64 {
                     layout: NarrowDomain::Integer(fields),

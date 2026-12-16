@@ -808,7 +808,7 @@ SortExec: [custdist DESC NULLS LAST, c_count DESC NULLS LAST]
    └─ HashAggExec (Single): keys=[c_count], aggs=[COUNT(*)]
       └─ ProjectExec
          └─ HashAggExec (Single): keys=[c_custkey], aggs=[SUM(COALESCE(__outer_state_0, 0))]
-            └─ HashJoinExec (Left): on=[c_custkey = o_custkey], pruned_cols=(1+1), build=left (membership filter)
+            └─ HashJoinExec (Left): on=[c_custkey = o_custkey], pruned_cols=(1+1), build=right
                ├─ MorselScanExec: customer projection=[c_custkey]
                └─ HashAggExec (Single): keys=[o_custkey], aggs=[COUNT(o_orderkey)]
                   └─ MorselScanExec: orders projection=[o_orderkey, o_custkey], filters=[NOT LIKE(o_comment, '%special%requests%')]
