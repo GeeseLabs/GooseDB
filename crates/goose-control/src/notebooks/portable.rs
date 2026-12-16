@@ -16,11 +16,11 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::Ordering;
-use std::time::UNIX_EPOCH;
 
 use super::MAX_NOTEBOOK_BYTES;
 use super::NotebookMetaDto;
 use super::TEMP_SEQ;
+use super::local_mtime_ms;
 use super::probe_notebook_title;
 use super::read_notebook_text;
 use super::validate_notebook_name;
@@ -68,12 +68,7 @@ pub(super) fn list_notebooks(dir: &Path) -> exn::Result<Vec<NotebookMetaDto>, Co
         if meta.file_type().is_symlink() || !meta.is_file() {
             continue;
         }
-        let updated_at_ms = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .and_then(|d| u64::try_from(d.as_millis()).ok())
-            .unwrap_or(0);
+        let updated_at_ms = local_mtime_ms(&meta).unwrap_or(0);
         let title = std::fs::File::open(&path)
             .ok()
             .and_then(probe_notebook_title);
@@ -118,12 +113,7 @@ pub(super) fn read_notebook(
     let file = std::fs::File::open(&path)
         .map_err(|e| ControlError::internal(format!("Cannot read notebook '{name}': {e}")))?;
     let content = read_notebook_text(file, name)?;
-    let updated_at_ms = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .and_then(|d| u64::try_from(d.as_millis()).ok())
-        .unwrap_or(0);
+    let updated_at_ms = local_mtime_ms(&meta).unwrap_or(0);
     let size = content.len() as u64;
     Ok((content, updated_at_ms, size))
 }
@@ -173,12 +163,7 @@ pub(super) fn write_notebook_atomic(
     }
     let meta = std::fs::metadata(&target)
         .map_err(|e| ControlError::internal(format!("Failed to stat saved notebook: {e}")))?;
-    let updated_at_ms = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .and_then(|d| u64::try_from(d.as_millis()).ok())
-        .unwrap_or(0);
+    let updated_at_ms = local_mtime_ms(&meta).unwrap_or(0);
     Ok((updated_at_ms, meta.len()))
 }
 
