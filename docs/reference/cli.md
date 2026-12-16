@@ -59,6 +59,24 @@ Use `--evidence-out` for one foreground SQL statement. Supply a new local direct
 
 Connection settings, credentials and execution plans are excluded from the metadata. The exporter refuses recognized credential markers in SQL, field names and result values. Treat the directory as sensitive query data. Do not select secrets for export. Existing destinations, parent traversal and symlinks in the destination path are rejected.
 
+### Reuse results and bind script parameters
+
+```sh
+goose sql --scratch-dir ./drafts --format agent --input sales=sales.csv \
+  --param floor=10 -c 'SELECT id, amount FROM sales WHERE amount >= :floor'
+# Copy summary.scratch_id from the first response into RESULT_ID.
+goose sql --scratch-dir ./drafts --input prior="$RESULT_ID" \
+  -c 'SELECT sum(amount) AS total FROM prior'
+goose sql --param low=10 --param high=50 --format agent \
+  -c 'SELECT :low AS lower_bound; SELECT $high AS upper_bound'
+```
+
+An explicit SQL `--scratch-dir` retains each foreground tabular result in a new `<query_id>.goose` file with one table named `result`. The client saves the full result before printing the preview. Agent output includes `summary.scratch_id`. Other formats print the filename on stderr. Environment and configuration defaults alone never enable retention. Use a private directory under an existing parent and remove drafts when finished. The exporter rejects recognized credential markers. Keep secrets out of parameters and result data.
+
+Locally, repeat `--input` to bind regular CSV, JSON, JSONL, NDJSON, Parquet or single-table Goose files as session views. A bare ID selects a draft in the explicit scratch directory. Paths cannot traverse parents or symlinks. With a coordinator, inputs refer to retained remote jobs and local files are never uploaded.
+
+Bind `:name` or `$name` in SQL supplied by `-c`, `-f` or stdin. Values use JSON scalar syntax, with unquoted text treated as a string. Use `--param 'code="001"'` to force a string. Parameters supply values only. Quoted text and comments remain unchanged. Binding covers the entire script before execution. Statements run in order and stop on error. Earlier completed statements and drafts are retained. Use `--format agent` for one JSON object per result, each with its own execution summary.
+
 ### `goose sql`
 
 ```sh
@@ -74,7 +92,8 @@ goose sql [WAREHOUSE] [SQL] [OPTIONS]
 | `--command <SQL>` | `-c`, `<SQL>` | — | Interactive REPL | Execute SQL string and exit. |
 | `--file <FILE>` | `-f` | — | none | Execute SQL statements from `FILE` (`-f -` reads `stdin`). |
 | `--detach` | — | — | `false` | Submit a remote job and print its job ID (or `{job_id, coordinator_id}` with `--format json`) without waiting. |
-| `--input <ALIAS=JOB_ID>` | — | — | none | Bind a retained remote job result as table `ALIAS` on the coordinator (repeatable). |
+| `--input <ALIAS=FILE_OR_ID>` | — | — | none | Bind a file, local draft ID or remote job ID as a relation (repeatable). |
+| `--param <NAME=VALUE>` | — | — | none | Bind a named scalar across SQL statements (repeatable). |
 | `--coordinator-id <ID>` | — | — | none | Pin remote SQL submission and `--input` references to a specific coordinator instance (HTTP 409 on mismatch). |
 | `--format <FMT>` | — | — | `box` (TTY) / `table` | `box`, `table`, `markdown`, `agent`, `json`, `jsonl` (`ndjson`), `csv`, `tsv`, or `line`. |
 | `--timing` / `--no-timing` | — | `GOOSE_TIMING=1` | `false` | Enable or suppress elapsed `Time: <ms> ms` output on `stderr`. |
@@ -84,7 +103,7 @@ goose sql [WAREHOUSE] [SQL] [OPTIONS]
 | `--export <FILE>` | — | — | none | Export captured profile report (requires `--profile`; add `--no-sql` to redact query text). |
 | `--threads <N>` | — | `GOOSE_THREADS` | Host CPUs | Morsel execution thread count (`>= 1`). |
 | `--memory-limit <SIZE>` | — | `GOOSE_MEMORY_LIMIT` | Unbounded (`L / 2` in cgroup) | Per-query execution memory pool cap. |
-| `--scratch-dir <DIR>` | — | `GOOSE_SCRATCH_DIR` | none (zero disk writes) | Enables `<DIR>/spill` and defaults `<DIR>/cache` (except on Linux `tmpfs`/`ramfs`). |
+| `--scratch-dir <DIR>` | — | `GOOSE_SCRATCH_DIR` | none (zero disk writes) | The explicit SQL flag also retains result files. Enables `<DIR>/spill` and defaults `<DIR>/cache` (except on Linux `tmpfs`/`ramfs`). |
 | `--cache-dir <DIR>` | — | `GOOSE_CACHE_DIR` | `<scratch-dir>/cache` | L2 disk object cache directory. |
 | `--cache-disk <SIZE>` | — | `GOOSE_CACHE_DISK` | `M / 8`, at most `8GiB` (`1GiB` if `M` is unknown) | L2 disk object cache capacity (`256 KiB` blocks). `M` is the cgroup limit, otherwise host memory. |
 | `--cache-memory <SIZE>` | — | `GOOSE_CACHE_MEMORY` | `M / 16` clamped to `256MiB`–`2GiB`; `M / 4` if `M` ≤ `1GiB` (`256MiB` if `M` is unknown) | In-RAM object cache capacity. |

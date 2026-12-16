@@ -67,10 +67,23 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
         Some(ref path) => Some(repl::read_script_input(path, sql_from_stdin)?),
         None => args.command.or(args.sql),
     };
+    if (args.evidence_out.is_some()
+        || !args.params.is_empty()
+        || args.options.common.scratch_dir.is_some()
+        || !args.inputs.is_empty())
+        && script.is_none()
+        && !io::stdin().is_terminal()
+    {
+        script = Some(repl::read_script_input(std::path::Path::new("-"), true)?);
+    }
+    if !args.params.is_empty() {
+        let sql = script
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| CliError::invalid_arg("--param requires SQL input"))?;
+        script = Some(crate::drilldown::bind(sql, &args.params)?);
+    }
     if let Some(dir) = &args.evidence_out {
-        if script.is_none() && !io::stdin().is_terminal() {
-            script = Some(repl::read_script_input(std::path::Path::new("-"), true)?);
-        }
         let sql = script.as_deref().unwrap_or_default();
         if split_sql_statement_ranges(sql).len() != 1
             || workspace::is_declaration(sql)
@@ -85,10 +98,11 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
     }
     let interactive = script.is_none() && io::stdin().is_terminal() && io::stdout().is_terminal();
     let settings = config::client::ClientSettings::resolve(&args.options, interactive, false)?;
-    let parsed_inputs = parse_job_inputs(&args.inputs)?;
+    let target = settings.target()?;
+    let remote_inputs = args.detach || target.is_some();
+    let parsed_inputs = parse_inputs(&args.inputs, remote_inputs)?;
     let coordinator_id = args.coordinator_id.clone();
     if args.detach {
-        let target = settings.target()?;
         let sql = match script {
             Some(sql) => sql,
             None if !io::stdin().is_terminal() => {
@@ -154,13 +168,20 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
     if let Some(path) = &args.export {
         crate::profile::export::validate_html_path(path).map_err(CliError::invalid_arg)?;
     }
+    if let Some(dir) = &args.options.common.scratch_dir {
+        if let Some(sql) = &script {
+            crate::evidence::check_text(sql).map_err(|e| CliError::invalid_arg(e.to_string()))?;
+        }
+        mode.render.drafts =
+            Some(crate::drilldown::prepare(dir).map_err(|e| CliError::invalid_arg(e.to_string()))?);
+    }
     mode.render.evidence_out = args.evidence_out;
     mode.render.profile_export = args.export;
     mode.render.no_sql = args.no_sql;
     mode.timer = settings.timing;
     mode.editor = settings.editor.clone();
     mode.render.color = mode.editor.color;
-    if let Some(target) = settings.target()? {
+    if let Some(target) = target {
         if crate::profile::capture_path().is_some()
             && script
                 .as_deref()
@@ -176,15 +197,13 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
             ))?;
         }
         if !parsed_inputs.is_empty() || coordinator_id.is_some() {
-            let sql = script.as_deref().ok_or_else(|| {
-                CliError::invalid_arg("--input and --coordinator-id require a single SQL statement")
-            })?;
+            let sql = script.as_deref().unwrap_or_default();
             let statements = split_sql_statement_ranges(sql);
-            let [range] = statements.as_slice() else {
+            if statements.is_empty() {
                 exn::bail!(CliError::invalid_arg(
-                    "--input and --coordinator-id require exactly one SQL statement"
+                    "--input and --coordinator-id require SQL input"
                 ));
-            };
+            }
             let spec = workspace::load(
                 settings.workspace.as_deref(),
                 WorkspacePosture::RemoteUntrusted,
@@ -192,19 +211,22 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
             .await?;
             let remote = client::Remote::from_target(&target)?.with_workspace(spec)?;
             let mut out = io::BufWriter::new(io::stdout());
-            let elapsed = remote
-                .query_timed_with_inputs(
-                    &sql[range.clone()],
-                    &parsed_inputs,
-                    coordinator_id.as_deref(),
-                    &mode,
-                    &mut out,
-                    None,
-                )
-                .await
-                .map_err(|e| CliError::at_source(e, sql, range.clone(), &source_name))?;
-            out.flush().map_err(CliError::from_output)?;
-            return mode.report_time(elapsed);
+            for range in statements {
+                let elapsed = remote
+                    .query_timed_with_inputs(
+                        &sql[range.clone()],
+                        &parsed_inputs,
+                        coordinator_id.as_deref(),
+                        &mode,
+                        &mut out,
+                        None,
+                    )
+                    .await
+                    .map_err(|e| CliError::at_source(e, sql, range.clone(), &source_name))?;
+                out.flush().map_err(CliError::from_output)?;
+                mode.report_time(elapsed)?;
+            }
+            return Ok(());
         }
         if let Some(sql) = script.as_deref()
             && is_explain_placement_only(sql)
@@ -234,16 +256,19 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
         )
         .await;
     }
-    if !parsed_inputs.is_empty() || coordinator_id.is_some() {
+    if coordinator_id.is_some() {
         exn::bail!(CliError::invalid_arg(
-            "--input and --coordinator-id require a coordinator (--endpoint, --connection, or --flock)"
+            "--coordinator-id requires a coordinator (--endpoint, --connection, or --flock)"
         ));
     }
 
+    let mut spec =
+        workspace::load(settings.workspace.as_deref(), WorkspacePosture::TrustedHost).await?;
+    crate::drilldown::add_inputs(&mut spec, parsed_inputs, mode.render.drafts.as_deref())?;
     run_local_sql(LocalSqlConfig {
         compute: settings.compute,
         warehouse: settings.warehouse,
-        spec: workspace::load(settings.workspace.as_deref(), WorkspacePosture::TrustedHost).await?,
+        spec,
         script,
         sql_from_stdin,
         source_name,
@@ -256,33 +281,27 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
     .await
 }
 
-fn parse_job_inputs(
+fn parse_inputs(
     raw: &[String],
+    remote: bool,
 ) -> exn::Result<std::collections::BTreeMap<String, String>, CliError> {
     let mut map = std::collections::BTreeMap::new();
     for entry in raw {
         let Some((alias, id_str)) = entry.split_once('=') else {
-            exn::bail!(CliError::invalid_arg(format!(
-                "Invalid --input '{entry}'. Expected ALIAS=JOB_ID"
-            )));
+            exn::bail!(CliError::invalid_arg("Expected --input ALIAS=FILE_OR_ID"));
         };
-        let valid_alias = !alias.is_empty()
-            && alias
-                .bytes()
-                .next()
-                .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-            && alias
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_');
-        if !valid_alias {
-            exn::bail!(CliError::invalid_arg(format!(
-                "Invalid --input alias '{alias}'. Expected an SQL identifier"
-            )));
+        if !crate::drilldown::identifier(alias) || id_str.is_empty() {
+            exn::bail!(CliError::invalid_arg(
+                "Expected --input ALIAS=FILE_OR_ID with an SQL identifier"
+            ));
         }
-        if !goose_control::jobs::is_valid_job_id(id_str) {
+        if remote && !goose_control::jobs::is_valid_job_id(id_str) {
             exn::bail!(CliError::invalid_arg("Invalid --input job ID"));
         }
-        if map.insert(alias.to_owned(), id_str.to_owned()).is_some() {
+        if map
+            .insert(alias.to_ascii_lowercase(), id_str.to_owned())
+            .is_some()
+        {
             exn::bail!(CliError::invalid_arg(format!(
                 "Duplicate --input alias '{alias}'"
             )));

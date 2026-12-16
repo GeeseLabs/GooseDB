@@ -25,7 +25,7 @@ use serde_json::Value;
 
 use crate::output::QueryOutput;
 
-fn check_text(value: &str) -> io::Result<()> {
+pub(crate) fn check_text(value: &str) -> io::Result<()> {
     let upper = value.to_ascii_uppercase();
     if !crate::repl::safe_to_echo_sql(value)
         || [
@@ -53,7 +53,7 @@ fn check_text(value: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn check_value(value: &Value) -> io::Result<()> {
+pub(crate) fn check_value(value: &Value) -> io::Result<()> {
     match value {
         Value::String(s) => check_text(s),
         Value::Array(values) => values.iter().try_for_each(check_value),
@@ -65,35 +65,44 @@ fn check_value(value: &Value) -> io::Result<()> {
     }
 }
 
-pub(crate) fn validate(path: &Path, sql: &str) -> io::Result<PathBuf> {
-    check_text(sql)?;
+pub(crate) fn local_path(path: &Path) -> io::Result<PathBuf> {
     if path.file_name().is_none()
         || path.components().any(|c| c == Component::ParentDir)
         || path.to_string_lossy().contains("://")
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Expected a new local evidence directory without parent traversal",
+            "Expected a local path without parent traversal",
         ));
     }
     let host = GlobalContext::current();
-    let dest = host.absolute_path(path)?;
+    // Strip a trailing slash or dot so metadata checks the final link itself.
+    let dest: PathBuf = host.absolute_path(path)?.components().collect();
     let parent = dest.parent().ok_or(io::ErrorKind::InvalidInput)?;
     // Consult the host before creating even a temporary directory.
     if host.host_file_regular_status(parent)? || !parent.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Expected a directory as evidence parent",
+            "Expected an existing parent directory",
         ));
     }
     for ancestor in parent.ancestors() {
         if fs::symlink_metadata(ancestor)?.is_symlink() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Symlink in evidence path",
+                "Symlink in local path",
             ));
         }
     }
+    if fs::symlink_metadata(&dest).is_ok_and(|m| m.is_symlink()) {
+        return Err(io::Error::other("Symlink in local path"));
+    }
+    Ok(dest)
+}
+
+pub(crate) fn validate(path: &Path, sql: &str) -> io::Result<PathBuf> {
+    check_text(sql)?;
+    let dest = local_path(path)?;
     match fs::symlink_metadata(&dest) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(dest),
         Err(e) => Err(e),
@@ -104,17 +113,21 @@ pub(crate) fn validate(path: &Path, sql: &str) -> io::Result<PathBuf> {
     }
 }
 
-pub(crate) fn save(path: &Path, sql: &str, result: &QueryOutput) -> io::Result<()> {
-    let dest = validate(path, sql)?;
-    let parent = dest.parent().ok_or(io::ErrorKind::InvalidInput)?;
+pub(crate) fn staging_dir(parent: &Path, prefix: &str) -> io::Result<tempfile::TempDir> {
     let mut builder = tempfile::Builder::new();
-    builder.prefix(".goose-evidence-");
+    builder.prefix(prefix);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         builder.permissions(fs::Permissions::from_mode(0o700));
     }
-    let stage = builder.tempdir_in(parent)?;
+    builder.tempdir_in(parent)
+}
+
+pub(crate) fn save(path: &Path, sql: &str, result: &QueryOutput) -> io::Result<()> {
+    let dest = validate(path, sql)?;
+    let parent = dest.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let stage = staging_dir(parent, ".goose-evidence-")?;
     let host = GlobalContext::current();
     let write = |name: &str, bytes: &[u8]| -> io::Result<()> {
         let file = stage.path().join(name);

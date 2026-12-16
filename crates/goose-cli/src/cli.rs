@@ -150,6 +150,7 @@ fn promote_sql_warehouse(args: &mut Vec<std::ffi::OsString>) {
         "--connection",
         "--flock",
         "--input",
+        "--param",
         "--coordinator-id",
         "--evidence-out",
         "--token",
@@ -518,6 +519,7 @@ pub struct ExecutionArgs {
     #[arg(help_heading = "Execution & Output", long, value_name = "SIZE")]
     pub memory_limit: Option<ByteSize>,
     /// Disposable scratch space for cache, operator spill, and server query results.
+    /// In SQL mode the explicit flag also retains foreground results as <query_id>.goose.
     /// The server clears its previous results at startup (env: GOOSE_SCRATCH_DIR).
     #[arg(help_heading = "Execution & Output", long, value_name = "DIR")]
     pub scratch_dir: Option<PathBuf>,
@@ -696,13 +698,20 @@ pub struct SqlArgs {
     /// and exit.
     #[arg(long, conflicts_with_all=["explain", "profile", "export", "timing"])]
     pub detach: bool,
-    /// Bind a retained remote job result as a table input (`ALIAS=JOB_ID`; repeatable)
+    /// Bind a local file, scratch ID or retained remote job as a table (repeatable)
     #[arg(
         long = "input",
-        value_name = "ALIAS=JOB_ID",
+        value_name = "ALIAS=FILE_OR_ID",
         help_heading = "Connection"
     )]
     pub inputs: Vec<String>,
+    /// Bind a named scalar to :name or $name throughout a SQL script (repeatable)
+    #[arg(
+        long = "param",
+        value_name = "NAME=VALUE",
+        help_heading = "Execution & Output"
+    )]
+    pub params: Vec<String>,
     /// Pin submitted remote queries (and `--input` bindings) to a specific coordinator ID
     #[arg(long, value_name = "ID", help_heading = "Connection")]
     pub coordinator_id: Option<String>,

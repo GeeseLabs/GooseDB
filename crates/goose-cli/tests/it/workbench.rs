@@ -241,6 +241,217 @@ fn evidence_rejects_sensitive_or_invalid_input_without_partial_files() {
 }
 
 #[test]
+fn scratch_results_are_reusable_by_id_and_file() {
+    let home = CliFixture::new();
+    let root = &home.0;
+    fs::write(root.join("team's.csv"), "id\n1\n2\n3\n").unwrap();
+    let first = report(
+        root,
+        &[
+            "sql",
+            "--format",
+            "agent",
+            "--scratch-dir",
+            "drafts",
+            "--input",
+            "sales=team's.csv",
+            "--param",
+            "min=2",
+            "-c",
+            "SELECT id FROM sales WHERE id >= :min ORDER BY id",
+        ],
+    );
+    assert_eq!(first["rows"], json!([[2], [3]]));
+    let id = first["summary"]["scratch_id"].as_str().unwrap();
+    let file = format!("drafts/{id}.goose");
+    assert!(root.join(&file).is_file());
+    let second = report(
+        root,
+        &[
+            "sql",
+            "--format",
+            "agent",
+            "--scratch-dir",
+            "drafts",
+            "--input",
+            &format!("a={id}"),
+            "--input",
+            &format!("b={file}"),
+            "-c",
+            "SELECT SUM(a.id) AS n FROM a JOIN b ON a.id=b.id",
+        ],
+    );
+    assert_eq!(second["rows"], json!([[5]]));
+    assert_ne!(
+        first["summary"]["scratch_id"],
+        second["summary"]["scratch_id"]
+    );
+    let third = report(
+        root,
+        &[
+            "--format",
+            "agent",
+            "--input",
+            &format!("prev={file}"),
+            "-c",
+            "SELECT count(*) AS n FROM prev",
+        ],
+    );
+    assert_eq!(third["rows"], json!([[2]]));
+    assert!(third["summary"].get("scratch_id").is_none());
+    let implicit = goose(root)
+        .env("GOOSE_SCRATCH_DIR", "implicit")
+        .args(["-c", "SELECT 42 AS id"])
+        .output()
+        .unwrap();
+    assert!(implicit.status.success());
+    assert!(
+        !root
+            .join("implicit")
+            .read_dir()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| e.path().extension().is_some_and(|ext| ext == "goose"))
+    );
+}
+
+#[test]
+fn named_values_are_literal_and_reusable_across_script_statements() {
+    let home = CliFixture::new();
+    let root = &home.0;
+    let sql = "-- :ignored\nSELECT :n+1 AS x, $label AS label; SELECT $n*2 AS x, ':n' AS label, :flag AS flag, :absent AS absent";
+    fs::write(root.join("batch.sql"), sql).unwrap();
+    let label = "O'Brien; SELECT 999 --";
+    for source in [["-f", "batch.sql"], ["-c", sql]] {
+        let run = run(
+            root,
+            &[
+                "sql",
+                "--format",
+                "agent",
+                "--param",
+                "n=7",
+                "--param",
+                &format!("label={label}"),
+                "--param",
+                "flag=true",
+                "--param",
+                "absent=null",
+                source[0],
+                source[1],
+            ],
+        );
+        let rows: Vec<Value> = String::from_utf8(run.stdout)
+            .unwrap()
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["rows"], json!([[8, label]]));
+        assert_eq!(rows[1]["rows"], json!([[14, ":n", true, null]]));
+        assert!(rows.iter().all(|r| r["summary"]["wall_ms"].is_number()));
+    }
+    for arg in ["bad", "n=3", "n=[1]", "password=sample"] {
+        let out = goose(root)
+            .args(["--param", "n=1", "--param", arg, "-c", "SELECT :n"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{arg}");
+    }
+    let out = goose(root)
+        .args(["--param", "n=1", "-c", "SELECT :n; SELECT :missing"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn draft_paths_and_sensitive_results_are_rejected() {
+    let home = CliFixture::new();
+    let root = &home.0;
+    fs::write(root.join("input.csv"), "label\nBearer example-canary\n").unwrap();
+    fs::create_dir(root.join("drafts")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root, root.join("alias")).unwrap();
+    for (dir, input, sql) in [
+        ("drafts", "t=input.csv", "SELECT * FROM t"),
+        ("drafts", "t=../input.csv", "SELECT 1"),
+        ("drafts", "t=alias/input.csv", "SELECT 1"),
+        ("drafts/../proof", "t=input.csv", "SELECT 1"),
+        ("alias/proof", "t=input.csv", "SELECT 1"),
+        (
+            "drafts",
+            "t=input.csv",
+            "SELECT 'example-canary' AS password",
+        ),
+        ("drafts", "t=no_such_id", "SELECT * FROM t"),
+    ] {
+        let out = goose(root)
+            .args(["sql", "--scratch-dir", dir, "--input", input, "-c", sql])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{dir} {input} {sql}");
+        assert!(out.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("example-canary"));
+    }
+    assert!(!root.join("proof").exists());
+    assert!(
+        !root
+            .join("drafts")
+            .read_dir()
+            .unwrap()
+            .flatten()
+            .any(|e| e.path().is_file())
+    );
+}
+
+#[test]
+fn remote_job_can_feed_multiple_parameterized_queries() {
+    let home = CliFixture::new();
+    let root = &home.0;
+    let (_server, endpoint) = start_server(goose(root), &[]);
+    let first = report(
+        root,
+        &[
+            "sql",
+            "--endpoint",
+            &endpoint,
+            "--format",
+            "agent",
+            "-c",
+            "SELECT 5 AS n",
+        ],
+    );
+    let id = first["summary"]["query_id"].as_str().unwrap();
+    let out = run(
+        root,
+        &[
+            "sql",
+            "--endpoint",
+            &endpoint,
+            "--input",
+            &format!("prior={id}"),
+            "--format",
+            "agent",
+            "--param",
+            "x=2",
+            "-c",
+            "SELECT n+:x AS v FROM prior; SELECT n*$x AS v FROM prior",
+        ],
+    );
+    let rows: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["rows"], json!([[7]]));
+    assert_eq!(rows[1]["rows"], json!([[10]]));
+}
+
+#[test]
 fn remote_agent_evidence_omits_connection_configuration() {
     let home = CliFixture::new();
     let root = &home.0;

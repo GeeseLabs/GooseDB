@@ -66,6 +66,7 @@ pub(crate) fn memory_limit(limit: Option<usize>) -> String {
 #[derive(Clone)]
 pub(crate) struct RenderOptions {
     pub(crate) no_sql: bool,
+    pub(crate) drafts: Option<std::path::PathBuf>,
     pub(crate) evidence_out: Option<std::path::PathBuf>,
     pub(crate) profile_export: Option<std::path::PathBuf>,
     pub(crate) format: OutputFormat,
@@ -85,8 +86,18 @@ impl RenderOptions {
         sql: &str,
         enabled: bool,
     ) -> io::Result<()> {
-        if let Some(path) = &self.evidence_out {
+        if self.drafts.is_some() || self.evidence_out.is_some() {
             validate_batch_widths(&result.schema, &result.batches)?;
+        }
+        if let Some(dir) = &self.drafts
+            && !result.schema.fields.is_empty()
+        {
+            crate::drilldown::save(dir, sql, result)?;
+            if self.format != OutputFormat::Agent {
+                writeln!(io::stderr().lock(), "scratch: {}.goose", result.query_id)?;
+            }
+        }
+        if let Some(path) = &self.evidence_out {
             crate::evidence::save(path, sql, result)?;
         }
         if let Some(path) = self.profile_export.as_deref().filter(|_| enabled) {
@@ -97,6 +108,7 @@ impl RenderOptions {
 
     pub(crate) fn new(format: OutputFormat) -> Self {
         Self {
+            drafts: None,
             evidence_out: None,
             profile_export: None,
             no_sql: false,
@@ -1073,6 +1085,9 @@ pub(crate) fn render_sql_output(
             truncated |= payload_truncated;
             let mut envelope = res.metadata(count, rows.len(), truncated);
             envelope["rows"] = rows.into();
+            if options.drafts.is_some() && !res.schema.fields.is_empty() {
+                envelope["summary"]["scratch_id"] = json!(res.query_id);
+            }
             if let Some(text) = &res.explain_text {
                 envelope["explain"] = json!(text);
             }
