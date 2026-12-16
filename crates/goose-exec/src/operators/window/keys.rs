@@ -37,19 +37,7 @@ fn scatter_by_ids(rows: Vec<u32>, ids: Vec<u32>, counts: Vec<u32>) -> (Vec<u32>,
 }
 
 pub(super) fn is_single_int(keys: &[FlatVector]) -> bool {
-    matches!(
-        keys,
-        [FlatVector::Int8 { .. }
-            | FlatVector::Int16 { .. }
-            | FlatVector::Int32 { .. }
-            | FlatVector::Date32 { .. }
-            | FlatVector::Int64 { .. }
-            | FlatVector::TimestampMicros { .. }
-            | FlatVector::UInt8 { .. }
-            | FlatVector::UInt16 { .. }
-            | FlatVector::UInt32 { .. }
-            | FlatVector::UInt64 { .. }]
-    )
+    matches!(keys, [single] if goose_vector::for_each_ord_int_flat!(single, |_, _| true, false))
 }
 
 fn groups_single_int<T: Copy>(
@@ -123,39 +111,15 @@ pub(super) fn groups(
         return (rows, vec![0, n]);
     }
     if let [single] = keys {
-        match single {
-            FlatVector::Int8 { values, nulls } => {
+        goose_vector::for_each_ord_int_flat!(
+            single,
+            |values, nulls| {
                 return groups_single_int(rows, values.as_slice(), nulls.as_ref(), |v| {
-                    v as u8 as u64
+                    i128::from(v) as u64
                 });
-            }
-            FlatVector::Int16 { values, nulls } => {
-                return groups_single_int(rows, values.as_slice(), nulls.as_ref(), |v| {
-                    v as u16 as u64
-                });
-            }
-            FlatVector::Int32 { values, nulls } | FlatVector::Date32 { values, nulls } => {
-                return groups_single_int(rows, values.as_slice(), nulls.as_ref(), |v| {
-                    v as u32 as u64
-                });
-            }
-            FlatVector::Int64 { values, nulls } | FlatVector::TimestampMicros { values, nulls } => {
-                return groups_single_int(rows, values.as_slice(), nulls.as_ref(), |v| v as u64);
-            }
-            FlatVector::UInt8 { values, nulls } => {
-                return groups_single_int(rows, values.as_slice(), nulls.as_ref(), u64::from);
-            }
-            FlatVector::UInt16 { values, nulls } => {
-                return groups_single_int(rows, values.as_slice(), nulls.as_ref(), u64::from);
-            }
-            FlatVector::UInt32 { values, nulls } => {
-                return groups_single_int(rows, values.as_slice(), nulls.as_ref(), u64::from);
-            }
-            FlatVector::UInt64 { values, nulls } => {
-                return groups_single_int(rows, values.as_slice(), nulls.as_ref(), |v| v);
-            }
-            _ => {}
-        }
+            },
+            {}
+        );
     }
     const EMPTY: u32 = u32::MAX;
     let key_vecs: Vec<Arc<Vector>> = keys

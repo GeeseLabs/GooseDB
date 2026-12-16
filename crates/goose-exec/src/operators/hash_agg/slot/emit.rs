@@ -44,6 +44,38 @@ fn map_aligned_buffer<S: Copy, D: Copy + Default + Send + Sync + 'static>(
     mb.freeze()
 }
 
+fn emit_count_col(counts: &[u64], collapse_constant: bool) -> Arc<Vector> {
+    if collapse_constant
+        && let Some(&first) = counts.first()
+        && counts[1..].iter().all(|&c| c == first)
+    {
+        return Arc::new(Vector::new_constant(
+            ScalarValue::Int64(first as i64),
+            counts.len(),
+        ));
+    }
+    Arc::new(Vector::Flat(FlatVector::Int64 {
+        values: map_aligned_buffer(counts, |c| c as i64),
+        nulls: None,
+    }))
+}
+
+fn try_map_valid_buffer<D: Copy + Default + Send + Sync + 'static>(
+    sums: &[i128],
+    flags: &[u8],
+    convert: impl Fn(i128) -> Result<D, ExecError>,
+) -> exn::Result<AlignedBuffer<D>, ExecError> {
+    let mut values = MutableBuffer::with_capacity(sums.len());
+    for (&sum, &flag) in sums.iter().zip(flags) {
+        values.push(if flag != 0 {
+            convert(sum)?
+        } else {
+            D::default()
+        });
+    }
+    Ok(values.freeze())
+}
+
 impl TypedAccCol {
     pub(in crate::operators::hash_agg) fn emit_slice(
         &self,
@@ -54,50 +86,32 @@ impl TypedAccCol {
     ) -> exn::Result<Vec<Arc<Vector>>, ExecError> {
         let end = start + len;
         match self {
-            Self::Count(counts) => {
-                let slice = &counts[start..end];
-                if mode == HashAggMode::Partial
-                    && let Some(&first) = slice.first()
-                    && slice[1..].iter().all(|&c| c == first)
-                {
-                    return Ok(vec![Arc::new(Vector::new_constant(
-                        ScalarValue::Int64(first as i64),
-                        slice.len(),
-                    ))]);
-                }
-                Ok(vec![Arc::new(Vector::Flat(FlatVector::Int64 {
-                    values: map_aligned_buffer(slice, |c| c as i64),
-                    nulls: None,
-                }))])
-            }
+            Self::Count(counts) => Ok(vec![emit_count_col(
+                &counts[start..end],
+                mode == HashAggMode::Partial,
+            )]),
             Self::SumI64 { sums, has_val } => {
                 let flags = &has_val[start..end];
+                let sums = &sums[start..end];
+                let nulls = build_validity_from_flags(flags);
                 if mode == HashAggMode::Partial && spec.has_signed_sum_state() {
-                    let sums = &sums[start..end];
-                    let nulls = build_validity_from_flags(flags);
-                    let high = if nulls.is_none() {
-                        if let Some(&first) = sums.first() {
-                            let first_hi = (first >> 64) as i64;
-                            if sums[1..].iter().all(|&s| (s >> 64) as i64 == first_hi) {
-                                Some(Arc::new(Vector::new_constant(
-                                    ScalarValue::Int64(first_hi),
-                                    sums.len(),
-                                )))
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                    let high = high.unwrap_or_else(|| {
-                        Arc::new(Vector::Flat(FlatVector::Int64 {
-                            values: map_aligned_buffer(sums, |sum| (sum >> 64) as i64),
-                            nulls: nulls.clone(),
-                        }))
-                    });
+                    let high = nulls
+                        .is_none()
+                        .then(|| sums.first().map(|&first| (first >> 64) as i64))
+                        .flatten()
+                        .filter(|&first_hi| sums[1..].iter().all(|&s| (s >> 64) as i64 == first_hi))
+                        .map(|first_hi| {
+                            Arc::new(Vector::new_constant(
+                                ScalarValue::Int64(first_hi),
+                                sums.len(),
+                            ))
+                        })
+                        .unwrap_or_else(|| {
+                            Arc::new(Vector::Flat(FlatVector::Int64 {
+                                values: map_aligned_buffer(sums, |sum| (sum >> 64) as i64),
+                                nulls: nulls.clone(),
+                            }))
+                        });
                     return Ok(vec![
                         Arc::new(Vector::Flat(FlatVector::Int64 {
                             values: map_aligned_buffer(sums, |sum| sum as i64),
@@ -106,46 +120,33 @@ impl TypedAccCol {
                         high,
                     ]);
                 }
-                if spec.output_type == DataType::UInt64 {
-                    let mut values = MutableBuffer::with_capacity(len);
-                    for &sum in &sums[start..end] {
-                        values.push(
-                            u64::try_from(sum)
-                                .map_err(|_| ExecError::overflow("Unsigned SUM overflow"))?,
-                        );
+                let flat = match spec.output_type {
+                    DataType::UInt64 => {
+                        let mut values = MutableBuffer::with_capacity(len);
+                        for &sum in sums {
+                            values.push(
+                                u64::try_from(sum)
+                                    .map_err(|_| ExecError::overflow("Unsigned SUM overflow"))?,
+                            );
+                        }
+                        FlatVector::UInt64 {
+                            values: values.freeze(),
+                            nulls,
+                        }
                     }
-                    return Ok(vec![Arc::new(Vector::Flat(FlatVector::UInt64 {
-                        values: values.freeze(),
-                        nulls: build_validity_from_flags(flags),
-                    }))]);
-                }
-                if spec.output_type == DataType::Int32 {
-                    let mut values = MutableBuffer::with_capacity(len);
-                    for (&sum, &flag) in sums[start..end].iter().zip(flags) {
-                        values.push(if flag != 0 {
+                    DataType::Int32 => FlatVector::Int32 {
+                        values: try_map_valid_buffer(sums, flags, |sum| {
                             i32::try_from(sum)
-                                .map_err(|_| ExecError::overflow("Integer SUM overflow"))?
-                        } else {
-                            0
-                        });
-                    }
-                    return Ok(vec![Arc::new(Vector::Flat(FlatVector::Int32 {
-                        values: values.freeze(),
-                        nulls: build_validity_from_flags(flags),
-                    }))]);
-                }
-                let mut values = MutableBuffer::with_capacity(len);
-                for (&sum, &flag) in sums[start..end].iter().zip(flags) {
-                    values.push(if flag != 0 {
-                        finish_signed_sum(sum)?
-                    } else {
-                        0
-                    });
-                }
-                Ok(vec![Arc::new(Vector::Flat(FlatVector::Int64 {
-                    values: values.freeze(),
-                    nulls: build_validity_from_flags(flags),
-                }))])
+                                .map_err(|_| ExecError::overflow("Integer SUM overflow"))
+                        })?,
+                        nulls,
+                    },
+                    _ => FlatVector::Int64 {
+                        values: try_map_valid_buffer(sums, flags, finish_signed_sum)?,
+                        nulls,
+                    },
+                };
+                Ok(vec![Arc::new(Vector::Flat(flat))])
             }
             Self::SumF64 { sums, has_val } => {
                 Ok(vec![Arc::new(Vector::Flat(FlatVector::Float64 {
@@ -155,31 +156,12 @@ impl TypedAccCol {
             }
             Self::Avg { sums, counts } => {
                 if mode == HashAggMode::Partial {
-                    let count_slice = &counts[start..end];
-                    let count_vec = if let Some(&first) = count_slice.first() {
-                        if count_slice[1..].iter().all(|&c| c == first) {
-                            Arc::new(Vector::new_constant(
-                                ScalarValue::Int64(first as i64),
-                                count_slice.len(),
-                            ))
-                        } else {
-                            Arc::new(Vector::Flat(FlatVector::Int64 {
-                                values: map_aligned_buffer(count_slice, |c| c as i64),
-                                nulls: None,
-                            }))
-                        }
-                    } else {
-                        Arc::new(Vector::Flat(FlatVector::Int64 {
-                            values: map_aligned_buffer(count_slice, |c| c as i64),
-                            nulls: None,
-                        }))
-                    };
                     Ok(vec![
                         Arc::new(Vector::Flat(FlatVector::Float64 {
                             values: AlignedBuffer::from_slice(&sums[start..end]),
                             nulls: None,
                         })),
-                        count_vec,
+                        emit_count_col(&counts[start..end], true),
                     ])
                 } else {
                     let mut mb = MutableBuffer::<f64>::with_capacity(len);
