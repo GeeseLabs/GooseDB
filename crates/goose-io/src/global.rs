@@ -207,6 +207,21 @@ impl IoGlobalContext {
         let mut permit = self.admit_read(store, bytes).await?;
         crate::io_scheduler::scope_read(permit.as_mut(), &self.weighted_io, read).await
     }
+    pub(crate) async fn read_transferred<T>(
+        &self,
+        store: &dyn crate::ObjectStore,
+        bytes: u64,
+        read: impl std::future::Future<Output = exn::Result<T, crate::IoError>>,
+        transferred: impl FnOnce(&T) -> u64,
+    ) -> exn::Result<T, crate::IoError> {
+        let mut lease = self.admit_read(store, bytes).await?;
+        let value =
+            crate::io_scheduler::scope_read(lease.as_mut(), &self.weighted_io, read).await?;
+        if let Some(lease) = &mut lease {
+            lease.transferred(transferred(&value));
+        }
+        Ok(value)
+    }
     pub(crate) async fn admit_object(
         &self,
         bytes: u64,

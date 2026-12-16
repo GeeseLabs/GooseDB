@@ -14,9 +14,6 @@
 
 use std::collections::VecDeque;
 use std::future::Future;
-use std::io::BufReader;
-use std::io::Read;
-use std::io::{self};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -30,11 +27,7 @@ use std::task::Waker;
 pub use bytes::Bytes;
 use goose_ir::ErrorCode;
 use parking_lot::Mutex;
-use parquet::errors::ParquetError;
-use parquet::errors::Result as ParquetResult;
 use parquet::file::metadata::ParquetMetaData;
-use parquet::file::reader::ChunkReader;
-use parquet::file::reader::Length;
 
 use crate::error::IoError;
 
@@ -169,20 +162,6 @@ pub(crate) async fn before_deadline<T>(
     }
 }
 
-struct CatchUnwindFuture<F>(Pin<Box<F>>);
-
-impl<F: Future> Future for CatchUnwindFuture<F> {
-    type Output = std::thread::Result<F::Output>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.0.as_mut().poll(cx))) {
-            Ok(Poll::Ready(out)) => Poll::Ready(Ok(out)),
-            Ok(Poll::Pending) => Poll::Pending,
-            Err(payload) => Poll::Ready(Err(payload)),
-        }
-    }
-}
-
 struct AbortTaskOnDrop(Option<tokio::task::AbortHandle>);
 
 impl Drop for AbortTaskOnDrop {
@@ -232,7 +211,7 @@ where
     let (tx, rx) = crate::io_channel::io_oneshot();
     let scoped = scope_io(deadline, fut);
     let task = io_runtime().spawn(async move {
-        let outcome = CatchUnwindFuture(Box::pin(scoped)).await;
+        let outcome = crate::io_channel::CatchUnwindFuture(Box::pin(scoped)).await;
         tx.send(outcome);
     });
     let mut abort_guard = AbortTaskOnDrop(Some(task.abort_handle()));
@@ -1366,164 +1345,34 @@ async fn fetch_parquet_footer_bytes_inner(
     })
 }
 
-/// Fallback synchronous `parquet::file::reader::ChunkReader` backed by `ObjectStore`
-/// (used only if a column falls back outside the native zero-copy Parquet decoder).
-#[derive(Clone)]
-pub struct ObjectStoreChunkReader {
-    store: Arc<dyn ObjectStore>,
-    key: String,
-    file_len: u64,
-    small_chunks: Option<Arc<SmallColumnChunks>>,
-    admitted: bool,
-}
-
-struct SmallColumnChunks {
-    ranges: Box<[ByteRange]>,
-    recent: Mutex<Option<(u64, Bytes, goose_vector::RetainedBuffer)>>,
-}
-
-impl SmallColumnChunks {
-    fn remaining(&self, offset: u64) -> Option<usize> {
-        let index = self
-            .ranges
-            .partition_point(|range| range.start <= offset)
-            .checked_sub(1)?;
-        let end = self.ranges[index].end()?;
-        (offset < end).then(|| (end - offset) as usize)
-    }
-
-    fn cached(&self, start: u64, length: usize) -> Option<Bytes> {
-        let recent = self.recent.lock();
-        let (base, data, _) = recent.as_ref()?;
-        let offset = usize::try_from(start.checked_sub(*base)?).ok()?;
-        let end = offset.checked_add(length)?;
-        (end <= data.len()).then(|| data.slice(offset..end))
-    }
-}
-
-impl ObjectStoreChunkReader {
-    pub fn new(store: Arc<dyn ObjectStore>, key: impl Into<String>, file_len: u64) -> Self {
-        Self {
-            store,
-            key: key.into(),
-            file_len,
-            small_chunks: None,
-            admitted: false,
-        }
-    }
-
-    /// Transfers for a standalone reader share host admission with other scans.
-    /// Parquet's prefetch tickets already own a permit for their range group.
-    pub(crate) fn with_transfer_admission(mut self) -> Self {
-        self.admitted = true;
-        self
-    }
-
-    /// A page header and its body are requested separately by the structural reader.
-    /// Keep at most one buffer-sized column chunk for those two reads.
-    pub(crate) fn with_small_chunks(mut self, ranges: impl Iterator<Item = ByteRange>) -> Self {
-        let mut ranges: Vec<_> = ranges
-            .filter(|r| {
-                r.len > 0
-                    && r.len <= OBJECT_STORE_READ_BUFFER
-                    && r.end().is_some_and(|end| end <= self.file_len)
-            })
-            .collect();
-        if !ranges.is_empty() {
-            ranges.sort_unstable_by_key(|r| r.start);
-            self.small_chunks = Some(Arc::new(SmallColumnChunks {
-                ranges: ranges.into_boxed_slice(),
-                recent: Mutex::default(),
-            }));
-        }
-        self
-    }
-
-    pub(crate) fn stream(&self, position: u64) -> ObjectStoreReadStream {
-        ObjectStoreReadStream {
-            reader: self.clone(),
-            position,
-        }
-    }
-
-    fn load_bytes(&self, start: u64, length: usize) -> exn::Result<Bytes, IoError> {
-        let range = ByteRange::new(start, length);
-        if range.end().is_none_or(|end| end > self.file_len) {
-            exn::bail!(IoError::data_corruption(format!(
-                "ObjectStore range {range:?} exceeds file length {}",
-                self.file_len
-            )));
-        }
-        if let Some(hit) = self
-            .small_chunks
-            .as_ref()
-            .and_then(|chunks| chunks.cached(start, length))
-        {
-            self.store.authorize_read(&self.key)?;
-            return Ok(hit);
-        }
-        let bytes = if self.admitted {
-            admitted_range(&self.store, &self.key, start, length)?
-        } else {
-            let store = Arc::clone(&self.store);
-            let key = self.key.clone();
-            run_io(async move { store.get_range(&key, start, length).await })?
-        };
-        validate_range_len(range, bytes.len())?;
-        if let Some(chunks) = self
-            .small_chunks
-            .as_ref()
-            .filter(|chunks| chunks.remaining(start) == Some(length))
-        {
-            let mut recent = chunks.recent.lock();
-            *recent = None;
-            if let Some(lease) = goose_vector::ContainerMemory::try_retain_buffer(
-                goose_vector::ContainerMemory::current(),
-                length,
-            ) {
-                *recent = Some((start, bytes.clone(), lease));
-            }
-        }
-        Ok(bytes)
-    }
-}
-
 pub(crate) async fn admitted_range_async(
     store: &dyn ObjectStore,
     key: &str,
     start: u64,
     length: usize,
 ) -> exn::Result<Bytes, IoError> {
-    let io = crate::IoGlobalContext::current();
-    let mut lease = io.admit_read(store, length as u64).await?;
-    let bytes = crate::io_scheduler::scope_read(
-        lease.as_mut(),
-        &io.weighted_io,
-        store.get_range(key, start, length),
-    )
-    .await?;
-    if let Some(lease) = &mut lease {
-        lease.transferred(bytes.len() as u64);
-    }
-    Ok(bytes)
+    crate::IoGlobalContext::current()
+        .read_transferred(
+            store,
+            length as u64,
+            store.get_range(key, start, length),
+            |bytes| bytes.len() as u64,
+        )
+        .await
 }
 
 pub(crate) async fn admitted_hot_bytes_async(
     store: &dyn ObjectStore,
     key: &str,
 ) -> exn::Result<Bytes, IoError> {
-    let io = crate::IoGlobalContext::current();
-    let mut lease = io.admit_read(store, 0).await?;
-    let bytes = crate::io_scheduler::scope_read(
-        lease.as_mut(),
-        &io.weighted_io,
-        store.read_all_with_hint(key, crate::CacheHint::HotMetadata),
-    )
-    .await?;
-    if let Some(lease) = &mut lease {
-        lease.transferred(bytes.len() as u64);
-    }
-    Ok(bytes)
+    crate::IoGlobalContext::current()
+        .read_transferred(
+            store,
+            0,
+            store.read_all_with_hint(key, crate::CacheHint::HotMetadata),
+            |bytes| bytes.len() as u64,
+        )
+        .await
 }
 
 pub(crate) fn admitted_range(
@@ -1591,13 +1440,8 @@ where
     let deadline = io_deadline();
     run_io(before_deadline(deadline, async move {
         let io = crate::IoGlobalContext::current();
-        let mut lease = io.admit_read(store.as_ref(), bytes).await?;
-        let value =
-            crate::io_scheduler::scope_read(lease.as_mut(), &io.weighted_io, read(store)).await?;
-        if let Some(lease) = &mut lease {
-            lease.transferred(transferred(&value));
-        }
-        Ok(value)
+        io.read_transferred(store.as_ref(), bytes, read(Arc::clone(&store)), transferred)
+            .await
     }))
 }
 
@@ -1605,74 +1449,13 @@ pub(crate) fn admitted_file_len(
     store: &Arc<dyn ObjectStore>,
     key: &str,
 ) -> exn::Result<u64, IoError> {
-    let store = Arc::clone(store);
     let key = key.to_owned();
-    let deadline = io_deadline();
-    run_io(before_deadline(deadline, async move {
-        let io = crate::IoGlobalContext::current();
-        io.read(store.as_ref(), 0, store.file_len(&key)).await
-    }))
-}
-
-const OBJECT_STORE_READ_BUFFER: usize = 64 * 1024;
-
-pub struct ObjectStoreReadStream {
-    reader: ObjectStoreChunkReader,
-    position: u64,
-}
-
-impl Read for ObjectStoreReadStream {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let buffer_limit = self
-            .reader
-            .small_chunks
-            .as_ref()
-            .and_then(|chunks| chunks.remaining(self.position))
-            .unwrap_or(OBJECT_STORE_READ_BUFFER);
-        let len = self
-            .reader
-            .file_len
-            .saturating_sub(self.position)
-            .min(buf.len().min(buffer_limit) as u64) as usize;
-        if len == 0 {
-            return Ok(0);
-        }
-        let bytes = self
-            .reader
-            .load_bytes(self.position, len)
-            .map_err(|error| io::Error::other((*error).clone()))?;
-        buf[..len].copy_from_slice(&bytes);
-        self.position += len as u64;
-        Ok(len)
-    }
-}
-
-impl Length for ObjectStoreChunkReader {
-    fn len(&self) -> u64 {
-        self.file_len
-    }
-}
-
-impl ChunkReader for ObjectStoreChunkReader {
-    type T = BufReader<ObjectStoreReadStream>;
-
-    fn get_read(&self, start: u64) -> ParquetResult<Self::T> {
-        if start > self.file_len {
-            return Err(ParquetError::EOF(format!(
-                "ObjectStoreChunkReader start {start} exceeds file_len {}",
-                self.file_len
-            )));
-        }
-        Ok(BufReader::with_capacity(
-            OBJECT_STORE_READ_BUFFER,
-            self.stream(start),
-        ))
-    }
-
-    fn get_bytes(&self, start: u64, length: usize) -> ParquetResult<Bytes> {
-        self.load_bytes(start, length)
-            .map_err(|error| ParquetError::External(Box::new((*error).clone())))
-    }
+    admitted_transfer(
+        store,
+        0,
+        move |st| async move { st.file_len(&key).await },
+        |_| 0,
+    )
 }
 
 pub(crate) use goose_parquet::parquet_error_to_io;

@@ -153,7 +153,7 @@ fn normalize_scheme(location: &str) -> std::borrow::Cow<'_, str> {
     ] {
         if let Some(rest) = aliases
             .iter()
-            .find_map(|prefix| strip_prefix_ci(location, prefix))
+            .find_map(|prefix| crate::opendal_store::uri::strip_scheme_ci(location, prefix))
         {
             return std::borrow::Cow::Owned(format!("{scheme}://{rest}"));
         }
@@ -161,15 +161,11 @@ fn normalize_scheme(location: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Borrowed(location)
 }
 
-fn strip_prefix_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
-    if input
-        .get(..prefix.len())
-        .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
-    {
-        Some(&input[prefix.len()..])
-    } else {
-        None
-    }
+pub(crate) fn path_within_prefix(location: &str, prefix: &str) -> bool {
+    location == prefix
+        || location
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Decodes a single `/`-separated path segment while rejecting percent-encoded path separators
@@ -233,11 +229,6 @@ pub(crate) fn current_epoch_ms() -> i64 {
 
 /// Serde-free wire representation of a single scoped grant for coordinator-to-worker RPCs.
 pub use goose_vector::WireGrantEntry;
-
-/// Credentials for a session that runs on this machine for this user.
-pub fn local_session_credentials(posture: WorkspacePosture) -> StorageCredentials {
-    local_session_credentials_from(StorageCredentials::default(), posture)
-}
 
 /// Remove host resolution capability when switching to an untrusted workspace.
 pub fn local_session_credentials_from(
@@ -360,19 +351,13 @@ impl StorageCredentials {
         self.2 = None;
         let root = canonicalize_location_for_prefix(root)
             .ok_or_else(|| IoError::auth_required("Invalid delegated table location"))?;
-        let within = |location: &str, prefix: &str| {
-            location == prefix
-                || location
-                    .strip_prefix(prefix)
-                    .is_some_and(|rest| rest.starts_with('/'))
-        };
         self.0.retain_mut(|(grant, expires)| {
             let Some(prefix) = canonicalize_location_for_prefix(&grant.prefix) else {
                 return false;
             };
-            if within(&root, &prefix) {
+            if path_within_prefix(&root, &prefix) {
                 grant.prefix.clone_from(&root);
-            } else if !within(&prefix, &root) {
+            } else if !path_within_prefix(&prefix, &root) {
                 return false;
             }
             let end = expires.unwrap_or(expiry_ms).min(expiry_ms);
@@ -491,19 +476,18 @@ impl StorageCredentials {
         self.0.is_empty()
     }
 
+    fn find_matching_entry(&self, norm_loc: &str) -> Option<&GrantEntry> {
+        self.0.iter().find(|(g, _)| {
+            canonicalize_location_for_prefix(&g.prefix)
+                .is_some_and(|prefix| path_within_prefix(norm_loc, &prefix))
+        })
+    }
+
     /// Resolves the most specific enclosing grant and its deterministic fingerprint in a single
     /// timestamp check (`now_ms`).
     pub fn resolve_location(&self, location: &str, now_ms: i64) -> Option<(&ScopedGrant, u64)> {
         let norm_loc = canonicalize_location_for_prefix(location)?;
-        let (grant, exp) = self.0.iter().find(|(g, _)| {
-            let Some(prefix) = canonicalize_location_for_prefix(&g.prefix) else {
-                return false;
-            };
-            norm_loc == prefix
-                || norm_loc
-                    .strip_prefix(&prefix)
-                    .is_some_and(|rest| rest.starts_with('/'))
-        })?;
+        let (grant, exp) = self.find_matching_entry(&norm_loc)?;
         if exp.is_some_and(|t| t <= now_ms) {
             return None;
         }
@@ -555,15 +539,7 @@ impl StorageCredentials {
                 crate::redact_uri(location)
             ))));
         };
-        let Some(entry) = self.0.iter().find(|(g, _)| {
-            let Some(prefix) = canonicalize_location_for_prefix(&g.prefix) else {
-                return false;
-            };
-            norm_loc == prefix
-                || norm_loc
-                    .strip_prefix(&prefix)
-                    .is_some_and(|rest| rest.starts_with('/'))
-        }) else {
+        let Some(entry) = self.find_matching_entry(&norm_loc) else {
             return Err(exn::Exn::new(IoError::auth_required(format!(
                 "No scoped storage credential grant covers location '{}'",
                 crate::redact_uri(location)

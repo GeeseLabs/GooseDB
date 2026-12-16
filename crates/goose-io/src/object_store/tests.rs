@@ -12,8 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::io::Read;
 use std::time::Duration;
 
+use parquet::file::reader::ChunkReader;
 use parquet::file::reader::FileReader;
 use parquet::file::reader::SerializedFileReader;
 
@@ -66,8 +68,11 @@ fn small_column_header_and_body_share_one_exact_range() {
         data: Bytes::from_static(b"0123456789abcdef"),
         metrics: ObjectStoreMetrics::default(),
     });
-    let reader = ObjectStoreChunkReader::new(store.clone(), "test", 16)
-        .with_small_chunks([ByteRange::new(3, 5)].into_iter());
+    let reader = crate::CachedChunkReader::new(
+        crate::CachedObjectReader::new(store.clone(), "test").without_scan_byte_budget(),
+        16,
+    )
+    .with_small_chunks([ByteRange::new(3, 5)].into_iter());
     let mut header = [0; 1];
     reader.get_read(3).unwrap().read_exact(&mut header).unwrap();
     assert_eq!(&header, b"3");

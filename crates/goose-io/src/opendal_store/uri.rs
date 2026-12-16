@@ -433,7 +433,7 @@ fn strip_any_scheme<'a>(input: &'a str, schemes: &[&str]) -> Option<&'a str> {
         .find_map(|scheme| strip_scheme_ci(input, scheme))
 }
 
-fn strip_scheme_ci<'a>(input: &'a str, scheme: &str) -> Option<&'a str> {
+pub(crate) fn strip_scheme_ci<'a>(input: &'a str, scheme: &str) -> Option<&'a str> {
     input
         .get(..scheme.len())
         .is_some_and(|s| s.eq_ignore_ascii_case(scheme))

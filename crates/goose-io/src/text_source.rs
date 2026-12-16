@@ -34,6 +34,8 @@ use goose_vector::ConstantVector;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 
+use crate::CachedObjectReader;
+use crate::CachedObjectStream;
 use crate::credentials::StorageCredentials;
 use crate::error::IoError;
 use crate::glob_hive::ExpandedFile;
@@ -43,7 +45,6 @@ use crate::glob_hive::expand_locations_with_roots;
 use crate::glob_hive::is_text_data_extension;
 use crate::local_io::AdmittedFile;
 use crate::object_store::ObjectStore;
-use crate::object_store::ObjectStoreChunkReader;
 use crate::opendal_store::is_remote_uri;
 use crate::opendal_store::open_store_for_location;
 use crate::table_source::CustomMorsel;
@@ -2013,11 +2014,10 @@ fn open_text_file(
     len: u64,
 ) -> exn::Result<Box<dyn Read + Send>, IoError> {
     if let Some(store) = store.filter(|_| is_remote_uri(key)) {
-        Ok(Box::new(
-            ObjectStoreChunkReader::new(store.clone(), key, len)
-                .with_transfer_admission()
-                .stream(0),
-        ))
+        Ok(Box::new(CachedObjectStream::new(
+            CachedObjectReader::new(store.clone(), key).without_scan_byte_budget(),
+            len,
+        )))
     } else {
         Ok(Box::new(AdmittedFile::open(key).map_err(|e| {
             crate::local_access_error(Path::new(key), e)

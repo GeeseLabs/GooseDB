@@ -58,6 +58,8 @@ use parquet::file::reader::SerializedFileReader;
 use partition::PartitionPruner;
 use serde_json::Value;
 
+use crate::CachedChunkReader;
+use crate::CachedObjectReader;
 use crate::error::IoError;
 use crate::iceberg::manifest::DataFileEntry;
 use crate::iceberg::manifest::LAST_UPDATED_SEQUENCE;
@@ -79,7 +81,6 @@ use crate::iceberg::metadata::resolve_iceberg_location;
 use crate::iceberg::metadata::resolve_iceberg_path_with_location;
 use crate::local_scan::LocalUringDriver;
 use crate::object_store::ObjectStore;
-use crate::object_store::ObjectStoreChunkReader;
 use crate::object_store::load_parquet_metadata_and_tail_with_len;
 use crate::parquet_reader::page_index::PageIndexCache;
 use crate::parquet_reader::parquet_supports_exact_filter;
@@ -119,7 +120,7 @@ struct IcebergOpenContext {
 #[derive(Clone)]
 pub(crate) enum IcebergParquetReader {
     Local(Arc<SerializedFileReader<PreadFile>>),
-    Store(Arc<SerializedFileReader<ObjectStoreChunkReader>>),
+    Store(Arc<SerializedFileReader<CachedChunkReader>>),
 }
 
 impl IcebergParquetReader {
@@ -1326,8 +1327,11 @@ impl IcebergTableSource {
                 let key = key.to_owned();
                 crate::run_io(async move { store.file_len(&key).await })?
             };
-            let chunk_reader =
-                ObjectStoreChunkReader::new(Arc::clone(store), key.to_owned(), file_len);
+            let chunk_reader = CachedChunkReader::new(
+                CachedObjectReader::new(Arc::clone(store), key.to_owned())
+                    .without_scan_byte_budget(),
+                file_len,
+            );
             let reader = Arc::new(
                 SerializedFileReader::new(chunk_reader)
                     .map_err(crate::object_store::parquet_error_to_io)?,

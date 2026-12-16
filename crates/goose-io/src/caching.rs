@@ -1221,11 +1221,7 @@ impl CachingObjectStore {
         let mut leases = self.leases.lock();
         leases.generation = leases.generation.wrapping_add(1);
         leases.entries.retain(|candidate, _| {
-            candidate.location != prefix
-                && !candidate
-                    .location
-                    .strip_prefix(prefix)
-                    .is_some_and(|tail| tail.starts_with('/'))
+            !crate::credentials::path_within_prefix(&candidate.location, prefix)
         });
     }
 
@@ -1980,14 +1976,14 @@ pub fn hot_reader_from_store(
     key: &str,
 ) -> exn::Result<Box<dyn Read>, IoError> {
     let length = crate::object_store::admitted_file_len(store, key)?;
-    Ok(Box::new(MetadataReader {
-        store: Arc::clone(store),
-        key: key.to_owned(),
-        block: 128 << 10,
-        length,
-        pos: 0,
-        bytes: Bytes::new(),
-    }))
+    let reader = crate::CachedObjectReader::new(Arc::clone(store), key.to_owned())
+        .with_cache_hint(CacheHint::HotMetadata)
+        .with_read_options(crate::ReadOptions {
+            stream_buffer_bytes: 128 << 10,
+            ..Default::default()
+        })
+        .without_scan_byte_budget();
+    Ok(Box::new(crate::CachedObjectStream::new(reader, length)))
 }
 /// Reads an entire metadata object via `store` with [`CacheHint::HotMetadata`].
 pub fn hot_bytes_from_store(
@@ -1998,56 +1994,8 @@ pub fn hot_bytes_from_store(
     let key = key.to_owned();
     let deadline = crate::object_store::io_deadline();
     crate::run_io(crate::object_store::before_deadline(deadline, async move {
-        let io = crate::IoGlobalContext::current();
-        let mut lease = io.admit_read(store.as_ref(), 0).await?;
-        let data = crate::io_scheduler::scope_read(
-            lease.as_mut(),
-            &io.weighted_io,
-            store.read_all_with_hint(&key, CacheHint::HotMetadata),
-        )
-        .await?;
-        if let Some(lease) = &mut lease {
-            lease.transferred(data.len() as u64);
-        }
-        Ok(data)
+        crate::object_store::admitted_hot_bytes_async(store.as_ref(), &key).await
     }))
-}
-struct MetadataReader {
-    store: Arc<dyn ObjectStore>,
-    key: String,
-    block: usize,
-    length: u64,
-    pos: u64,
-    bytes: Bytes,
-}
-impl Read for MetadataReader {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        if self.pos == self.length || out.is_empty() {
-            return Ok(0);
-        }
-        if self.bytes.is_empty() {
-            let n = (self.length - self.pos).min(self.block as u64) as usize;
-            let store = Arc::clone(&self.store);
-            let key = self.key.clone();
-            let pos = self.pos;
-            let deadline = crate::object_store::io_deadline();
-            self.bytes =
-                crate::run_io(crate::object_store::before_deadline(deadline, async move {
-                    let io = crate::IoGlobalContext::current();
-                    io.read(
-                        store.as_ref(),
-                        n as u64,
-                        store.get_with_hint(&key, pos, n, CacheHint::HotMetadata),
-                    )
-                    .await
-                }))
-                .map_err(|error| std::io::Error::other((*error).clone()))?;
-        }
-        let n = out.len().min(self.bytes.len());
-        out[..n].copy_from_slice(&self.bytes.split_to(n));
-        self.pos += n as u64;
-        Ok(n)
-    }
 }
 
 #[cfg(test)]
