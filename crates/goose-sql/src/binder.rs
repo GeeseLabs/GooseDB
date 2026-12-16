@@ -282,10 +282,15 @@ pub trait SchemaProvider {
 pub enum SqlStatement {
     Context(Box<ContextStatement>),
     Query(LogicalPlan),
+    Sink {
+        input: LogicalPlan,
+        spec: Box<goose_ir::SinkSpec>,
+    },
     DynamicPivot(Box<DynamicPivot>),
     LoadSample(Box<SampleLoadSpec>),
     Explain {
         plan: LogicalPlan,
+        sink: Option<Box<goose_ir::SinkSpec>>,
         verbose: bool,
         analyze: bool,
         format: crate::ExplainFormat,
@@ -302,7 +307,7 @@ pub enum SqlStatement {
         location: String,
         format: SinkFormat,
         format_version: u8,
-        options: goose_ir::SinkOptions,
+        options: Box<goose_ir::SinkOptions>,
         or_replace: bool,
         if_not_exists: bool,
     },
@@ -369,7 +374,9 @@ impl<'a> SqlBinder<'a> {
         self.folded_relation.set(false);
         let mut statement = self.bind_sql(sql)?;
         let plan = match &mut statement {
-            SqlStatement::Query(plan) | SqlStatement::Explain { plan, .. } => plan,
+            SqlStatement::Query(plan)
+            | SqlStatement::Sink { input: plan, .. }
+            | SqlStatement::Explain { plan, .. } => plan,
             SqlStatement::DynamicPivot(pivot) => &mut pivot.input,
             _ => return Ok(statement),
         };
@@ -453,9 +460,7 @@ impl<'a> SqlBinder<'a> {
                 columns,
                 source,
                 overwrite,
-            } => Ok(SqlStatement::Query(
-                self.bind_insert(&table, &columns, &source, overwrite)?,
-            )),
+            } => self.bind_insert(&table, &columns, &source, overwrite),
             Statement::ShowTables => Ok(SqlStatement::ShowTables),
             Statement::Describe(table_name) => {
                 let name = self.resolve_table_reference(&table_name)?;
@@ -499,6 +504,14 @@ impl<'a> SqlBinder<'a> {
                 match inner? {
                     SqlStatement::Query(plan) => Ok(SqlStatement::Explain {
                         plan,
+                        sink: None,
+                        verbose: options.verbose,
+                        format: options.format,
+                        analyze: options.analyze,
+                    }),
+                    SqlStatement::Sink { input, spec } => Ok(SqlStatement::Explain {
+                        plan: input,
+                        sink: Some(spec),
                         verbose: options.verbose,
                         format: options.format,
                         analyze: options.analyze,

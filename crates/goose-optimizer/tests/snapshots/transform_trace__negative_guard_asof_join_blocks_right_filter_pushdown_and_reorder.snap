@@ -1,0 +1,23 @@
+---
+source: crates/goose-optimizer/tests/transform_trace.rs
+expression: rendered
+---
+== Initial Logical Plan == [verify: ok]
+Filter: (price > 100)
+│ facts: fallible, not_null=[price], bounds={price: [101, 9223372036854775807]}
+└─ AsofJoin (Inner): on=[sym = r_sym], match=ts >= r_ts
+   │ facts: fallible
+   ├─ TableScan: quotes projection=[*]
+   └─ TableScan: ticks projection=[*]
+
+== Optimization Passes ==
+[main iter 0] PredicatePushdown (unchanged) -- why-not: 1 Filter(s) and 0 residual Join filter(s) already at lowest valid boundary
+(0 passes modified the plan)
+
+== Final Logical Plan == [verify: ok]
+Filter: (price > 100)
+│ facts: fallible, not_null=[price], bounds={price: [101, 9223372036854775807]}
+└─ AsofJoin (Inner): on=[sym = r_sym], match=ts >= r_ts
+   │ facts: fallible
+   ├─ TableScan: quotes projection=[*]
+   └─ TableScan: ticks projection=[*]

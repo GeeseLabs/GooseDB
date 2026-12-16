@@ -46,11 +46,10 @@ fn shareable(p: &LogicalPlan, allow_reorderable_joins: bool) -> bool {
     }
     match p {
         LogicalPlan::Join {
-            join_type: JoinType::Inner | JoinType::Cross,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner | JoinType::Cross),
             ..
         } => allow_reorderable_joins,
         LogicalPlan::Join { .. }
-        | LogicalPlan::AsofJoin { .. }
         | LogicalPlan::Aggregate { .. }
         | LogicalPlan::Expand { .. }
         | LogicalPlan::Union { .. } => true,
@@ -104,7 +103,7 @@ fn join_lineage(p: &LogicalPlan) -> Option<(LogicalPlan, Vec<usize>)> {
         LogicalPlan::Join {
             left,
             right,
-            join_type: JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
             on,
             filter: None,
             ..
@@ -127,7 +126,7 @@ fn join_lineage(p: &LogicalPlan) -> Option<(LogicalPlan, Vec<usize>)> {
                 LogicalPlan::Join {
                     left: Box::new(l),
                     right: Box::new(r),
-                    join_type: JoinType::Inner,
+                    kind: goose_ir::JoinKind::Regular(JoinType::Inner),
                     on: keys,
                     filter: None,
                     schema: left_full.merge(&right_full),
@@ -317,7 +316,7 @@ impl<'a> Candidates<'a> {
             _ => inside,
         };
         if let Some(lookup) = consumer
-            && matches!(p, LogicalPlan::Join { join_type: JoinType::Inner, left, right, filter: None, .. }
+            && matches!(p, LogicalPlan::Join { kind: goose_ir::JoinKind::Regular(JoinType::Inner), left, right, filter: None, .. }
                 if base_scan(left).is_some() && base_scan(right).is_some())
         {
             self.lookups.insert(pos, lookup);
@@ -329,7 +328,7 @@ impl<'a> Candidates<'a> {
                     left,
                     right,
                     on,
-                    join_type: JoinType::Inner,
+                    kind: goose_ir::JoinKind::Regular(JoinType::Inner),
                     filter: None,
                     ..
                 } if on.len() == 1 => {
@@ -387,20 +386,10 @@ impl<'a> Candidates<'a> {
 }
 
 fn optimize_common_subplans(
-    mut plan: LogicalPlan,
+    plan: LogicalPlan,
     stats: Option<&dyn StatisticsProvider>,
     allow_inner_joins: bool,
 ) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
-    // Keep `LogicalPlan::Sink` at the root so post-commit catalog registration and distributed
-    // sink staging always see `Sink` as the root operator.
-    if let LogicalPlan::Sink { input, spec } = &mut plan {
-        let (opt_input, changed) =
-            optimize_common_subplans(input.take(), stats, allow_inner_joins)?;
-        **input = opt_input;
-        let _ = spec;
-        return Ok((plan, changed));
-    }
-
     fn apply(
         p: LogicalPlan,
         pos: &mut usize,
@@ -708,7 +697,7 @@ mod tests {
         let p = LogicalPlan::Join {
             left: Box::new(left),
             right: Box::new(right),
-            join_type: JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
             on: vec![(qualified_col("d1", "id"), qualified_col("d2", "id"))],
             filter: None,
             schema,

@@ -102,7 +102,7 @@ def main():
   endpoint = "{store}"
   region = "us-east-1"
 [catalogs.lake]
-type = "goose"
+type = "directory"
 auth = "local"
 read_only = false
 uri = "s3://{bucket}"

@@ -20,7 +20,6 @@ use goose_ir::Field;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::SinkFormat;
-use goose_ir::SinkOptions;
 use goose_ir::SinkSpec;
 use goose_ir::SinkWriteMode;
 use goose_ir::TableScanSpec;
@@ -125,7 +124,7 @@ impl SqlBinder<'_> {
             location: spec.target_path,
             format: spec.format,
             format_version,
-            options: spec.options,
+            options: Box::new(spec.options),
             or_replace,
             if_not_exists,
         })
@@ -249,7 +248,7 @@ impl SqlBinder<'_> {
         columns: &[ObjectName],
         source: &crate::syntax::ast::Query,
         overwrite: bool,
-    ) -> exn::Result<LogicalPlan, SqlError> {
+    ) -> exn::Result<SqlStatement, SqlError> {
         let table_name = self.resolve_table_reference(name)?;
         let target = self.resolve_insert_target(&table_name)?;
         let input_plan = self.bind_query(source)?;
@@ -283,7 +282,7 @@ impl SqlBinder<'_> {
         mut input_plan: LogicalPlan,
         columns: &[ObjectName],
         write_mode: SinkWriteMode,
-    ) -> exn::Result<LogicalPlan, SqlError> {
+    ) -> exn::Result<SqlStatement, SqlError> {
         if let Some(target_schema) = self.provider.table_schema_checked(&table_name)? {
             input_plan = align_insert_source(input_plan, &table_name, columns, &target_schema)?;
         }
@@ -295,16 +294,16 @@ impl SqlBinder<'_> {
             &input_plan.schema(),
         )?;
 
-        Ok(LogicalPlan::Sink {
-            input: Box::new(input_plan),
-            spec: SinkSpec {
+        Ok(SqlStatement::Sink {
+            input: input_plan,
+            spec: Box::new(SinkSpec {
                 target_path: target.path,
                 table_name: Some(table_name),
                 format: target.format,
                 write_mode,
                 partition_by: normalized_parts,
                 options: target.options,
-            },
+            }),
         })
     }
 
@@ -352,18 +351,17 @@ impl SqlBinder<'_> {
         options.resolve_columns(&input.schema())?;
         let partition_by = options.bind_partitions(&input.schema(), true)?;
 
-        let plan = LogicalPlan::Sink {
-            input: Box::new(input),
-            spec: SinkSpec {
+        Ok(SqlStatement::Sink {
+            input,
+            spec: Box::new(SinkSpec {
                 target_path,
                 table_name: None,
                 format: options.format,
                 write_mode: options.write_mode,
                 partition_by,
                 options: options.options,
-            },
-        };
-        Ok(SqlStatement::Query(plan))
+            }),
+        })
     }
 
     pub(super) fn bind_copy_from(
@@ -406,8 +404,7 @@ impl SqlBinder<'_> {
             resolved.table_name,
             resolved.schema.with_global_ids(),
         ));
-        let plan = self.plan_insert_into(table_name, target, input, &[], SinkWriteMode::Append)?;
-        Ok(SqlStatement::Query(plan))
+        self.plan_insert_into(table_name, target, input, &[], SinkWriteMode::Append)
     }
 
     pub(super) fn bind_create_table(
@@ -508,7 +505,7 @@ impl SqlBinder<'_> {
                     partition_by: Vec::new(),
                     format: SinkFormat::Memory,
                     format_version: 0,
-                    options: SinkOptions::default(),
+                    options: Box::default(),
                     or_replace,
                     if_not_exists,
                 });
@@ -555,11 +552,10 @@ impl SqlBinder<'_> {
         } else {
             self.resolve_create_table_sink(table_name, &input.schema(), or_replace, options, true)?
         };
-        let plan = LogicalPlan::Sink {
-            input: Box::new(input),
-            spec,
-        };
-        Ok(SqlStatement::Query(plan))
+        Ok(SqlStatement::Sink {
+            input,
+            spec: Box::new(spec),
+        })
     }
 }
 

@@ -49,7 +49,6 @@ pub fn materializes(plan: &LogicalPlan) -> bool {
     while let Some(node) = pending.pop() {
         match node {
             LogicalPlan::Join { .. }
-            | LogicalPlan::AsofJoin { .. }
             | LogicalPlan::Window { .. }
             | LogicalPlan::Sort { .. }
             | LogicalPlan::SetOperation { .. }

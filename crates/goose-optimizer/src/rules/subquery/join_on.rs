@@ -63,7 +63,7 @@ impl Rewrite {
             right,
             on,
             filter,
-            join_type,
+            kind: goose_ir::JoinKind::Regular(join_type),
             schema,
         } = &mut node
         else {
@@ -95,7 +95,7 @@ impl Rewrite {
             schema: left.schema().merge(&right.schema()),
             left: left.clone(),
             right: right.clone(),
-            join_type: JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
             on: keys,
             filter: combine_conjunction(plain),
         };
@@ -127,7 +127,7 @@ impl Rewrite {
                 right: Box::new(seen),
                 on: vec![(col_ref(&id), col_ref(&alias))],
                 filter: None,
-                join_type: JoinType::LeftAnti,
+                kind: goose_ir::JoinKind::Regular(JoinType::LeftAnti),
                 schema: retained.clone(),
             };
             let exprs = schema

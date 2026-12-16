@@ -1,0 +1,56 @@
+---
+source: crates/goose-optimizer/tests/transform_trace.rs
+expression: rendered
+---
+== Initial Logical Plan == [verify: ok]
+Project: [id, price]
+│ facts: fallible
+└─ Filter: (sym > 10)
+   │ facts: fallible, not_null=[sym], bounds={sym: [11, 9223372036854775807]}
+   └─ AsofJoin (Left): on=[sym = r_sym], match=ts >= r_ts
+      │ facts: fallible
+      ├─ TableScan: quotes projection=[*]
+      └─ TableScan: ticks projection=[*]
+
+== Optimization Passes ==
+[main iter 0] PredicatePushdown (APPLIED) [verify: ok]
+Project: [id, price]
+│ facts: fallible
+└─ AsofJoin (Left): on=[sym = r_sym], match=ts >= r_ts
+   │ facts: fallible, not_null=[sym], bounds={sym: [11, 9223372036854775807]}
+   ├─ Filter: (sym > 10)
+   │  │ facts: not_null=[sym], bounds={sym: [11, 9223372036854775807]}
+   │  └─ TableScan: quotes projection=[*], filters=[(sym > 10)]
+   └─ TableScan: ticks projection=[*]
+[main iter 0] ProjectionPruning (APPLIED) [verify: ok]
+Project: [id, price]
+│ facts: fallible
+└─ AsofJoin (Left): on=[sym = r_sym], match=ts >= r_ts
+   │ facts: fallible, not_null=[sym], bounds={sym: [11, 9223372036854775807]}
+   ├─ Filter: (sym > 10)
+   │  │ facts: not_null=[sym], bounds={sym: [11, 9223372036854775807]}
+   │  └─ TableScan: quotes projection=[sym, ts, id], filters=[(sym > 10)]
+   └─ TableScan: ticks projection=[r_sym, r_ts, price]
+[main iter 1] EquivalencePropagation (APPLIED) [verify: ok]
+Project: [id, price]
+│ facts: fallible
+└─ AsofJoin (Left): on=[sym = r_sym], match=ts >= r_ts
+   │ facts: fallible, not_null=[sym], bounds={sym: [11, 9223372036854775807]}
+   ├─ Filter: (sym > 10)
+   │  │ facts: not_null=[sym], bounds={sym: [11, 9223372036854775807]}
+   │  └─ TableScan: quotes projection=[sym, ts, id], filters=[(sym > 10)]
+   └─ Filter: (r_sym > 10)
+      │ facts: not_null=[r_sym], bounds={r_sym: [11, 9223372036854775807]}
+      └─ TableScan: ticks projection=[r_sym, r_ts, price], filters=[(r_sym > 10)]
+
+== Final Logical Plan == [verify: ok]
+Project: [id, price]
+│ facts: fallible
+└─ AsofJoin (Left): on=[sym = r_sym], match=ts >= r_ts
+   │ facts: fallible, not_null=[sym], bounds={sym: [11, 9223372036854775807]}
+   ├─ Filter: (sym > 10)
+   │  │ facts: not_null=[sym], bounds={sym: [11, 9223372036854775807]}
+   │  └─ TableScan: quotes projection=[sym, ts, id], filters=[(sym > 10)]
+   └─ Filter: (r_sym > 10)
+      │ facts: not_null=[r_sym], bounds={r_sym: [11, 9223372036854775807]}
+      └─ TableScan: ticks projection=[r_sym, r_ts, price], filters=[(r_sym > 10)]

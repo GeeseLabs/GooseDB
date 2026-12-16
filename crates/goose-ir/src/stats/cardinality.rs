@@ -290,13 +290,14 @@ fn resolve_column_origin<'a>(
         LogicalPlan::Join {
             left,
             right,
-            join_type,
+            kind,
             schema,
             ..
         } => {
+            let join_type = kind.schema_join_type();
             let pos = schema.resolve_column(id, qualifier, name)?;
             let left_len = left.schema_ref().len();
-            let (input, pos, padded) = if *join_type == JoinType::RightSemi {
+            let (input, pos, padded) = if join_type == JoinType::RightSemi {
                 (right, pos, false)
             } else if pos < left_len {
                 (
@@ -322,26 +323,6 @@ fn resolve_column_origin<'a>(
                 )
             };
             join_column_origin(input, pos, padded, ctes)
-        }
-        LogicalPlan::AsofJoin {
-            left,
-            right,
-            join_type,
-            schema,
-            ..
-        } => {
-            let pos = schema.resolve_column(id, qualifier, name)?;
-            let left_len = left.schema_ref().len();
-            if pos < left_len {
-                join_column_origin(left, pos, false, ctes)
-            } else {
-                join_column_origin(
-                    right,
-                    pos - left_len,
-                    *join_type == crate::AsofJoinType::Left,
-                    ctes,
-                )
-            }
         }
         _ => None,
     }
@@ -525,12 +506,11 @@ pub fn grouped_rows(keys: &[Expr], rows: f64, ndv: impl FnMut(&Expr) -> Option<u
     super::estimate_group_count(rows, &keys.iter().map(ndv).collect::<Vec<_>>())
 }
 
-/// Exact cardinality of literal inputs and the one-row sink summary.
+/// Exact cardinality of literal inputs.
 pub fn literal_rows(plan: &LogicalPlan) -> CardinalityEstimate {
     let rows = match plan {
         LogicalPlan::Values { rows, .. } => rows.len() as f64,
-        LogicalPlan::Sink { .. } => 1.0,
-        _ => unreachable!("literal cardinality requires values or a sink"),
+        _ => unreachable!("literal cardinality requires values"),
     };
     CardinalityEstimate {
         est_rows: rows,
@@ -598,31 +578,35 @@ pub fn join_rows(
         LogicalPlan::Join {
             left,
             right,
-            join_type,
+            kind,
             on,
             filter,
             ..
-        } => {
-            let keys: Vec<_> = on
-                .iter()
-                .map(|(lk, rk)| (ndv(left, lk), ndv(right, rk)))
-                .collect();
-            super::estimate_join_cardinality_with_ndvs(
-                left_rows,
-                right_rows,
-                *join_type,
-                on.len(),
-                &keys,
-                filter.as_ref(),
-            )
-        }
-        LogicalPlan::AsofJoin { join_type, .. } => CardinalityEstimate {
-            est_rows: if *join_type == crate::AsofJoinType::Inner && right_rows.est_rows == 0.0 {
-                0.0
-            } else {
-                left_rows.est_rows
+        } => match kind {
+            crate::JoinKind::Regular(join_type) => {
+                let keys: Vec<_> = on
+                    .iter()
+                    .map(|(lk, rk)| (ndv(left, lk), ndv(right, rk)))
+                    .collect();
+                super::estimate_join_cardinality_with_ndvs(
+                    left_rows,
+                    right_rows,
+                    *join_type,
+                    on.len(),
+                    &keys,
+                    filter.as_ref(),
+                )
+            }
+            crate::JoinKind::Asof(asof) => CardinalityEstimate {
+                est_rows: if asof.join_type == crate::AsofJoinType::Inner
+                    && right_rows.est_rows == 0.0
+                {
+                    0.0
+                } else {
+                    left_rows.est_rows
+                },
+                ..left_rows
             },
-            ..left_rows
         },
         _ => unreachable!("join row estimate requires a join"),
     }
@@ -748,7 +732,7 @@ fn estimate_node<'a>(
             );
         }
         LogicalPlan::TableScan(spec) => return estimate_scan(spec, &spec.filters, stats),
-        LogicalPlan::Values { .. } | LogicalPlan::Sink { .. } => {
+        LogicalPlan::Values { .. } => {
             let rows = Estimate::Exact {
                 value: literal_rows(plan).est_rows,
                 source: Provenance::Logical,
@@ -902,7 +886,7 @@ fn estimate_node<'a>(
                 base_rows: bound.base_rows.max(1.0),
             }
         }
-        LogicalPlan::Join { left, right, .. } | LogicalPlan::AsofJoin { left, right, .. } => {
+        LogicalPlan::Join { left, right, .. } => {
             let (l, r) = (child_estimate(left, ctes), child_estimate(right, ctes));
             join_rows(plan, l, r, ndv)
         }

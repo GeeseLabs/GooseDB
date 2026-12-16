@@ -250,6 +250,7 @@ impl SinkConfig {
             .to_sink_options()
             .with_format_version(self.format_version)
             .with_max_file_size_bytes(self.max_file_size_bytes);
+        options.page_rows = self.goose_options.as_ref().and_then(|g| g.page_rows);
         options
             .iceberg_partitions
             .clone_from(&self.iceberg_partitions);
@@ -779,6 +780,17 @@ pub fn prepare_remote_sink(config: &SinkConfig, schema: &Schema) -> exn::Result<
     config.validate_write_options(schema)?;
     validate_partition_columns(config, schema)?;
     config.validate_dataset_target(&target_loc)?;
+    if config.is_single_file_target() && config.write_mode == SinkWriteMode::Append {
+        let suffix = if config.format == SinkFormat::Parquet {
+            "; use a directory target or Iceberg format"
+        } else {
+            "; use a directory target"
+        };
+        exn::bail!(IoError::data_corruption(format!(
+            "Cannot APPEND to a single .{} file{suffix}",
+            config.part_file_extension()
+        )));
+    }
     if !is_remote_uri(&target_loc) {
         return Ok(());
     }
@@ -1318,6 +1330,20 @@ impl DriverSinkWriter {
             || config.is_single_file_target(),
             |driver| driver.is_single_file_sink_target(&target_loc),
         );
+        if single_file_target && config.write_mode == SinkWriteMode::Append {
+            let ext = custom_driver.as_ref().map_or_else(
+                || config.part_file_extension(),
+                |driver| driver.sink_file_extension(),
+            );
+            let suffix = if config.format == SinkFormat::Parquet {
+                "; use a directory target or Iceberg format"
+            } else {
+                "; use a directory target"
+            };
+            exn::bail!(IoError::data_corruption(format!(
+                "Cannot APPEND to a single .{ext} file{suffix}"
+            )));
+        }
         if single_file_target && !config.partition_by.is_empty() {
             let ext = custom_driver.as_ref().map_or_else(
                 || config.part_file_extension(),

@@ -51,7 +51,10 @@ pub struct SampleLoadTable {
 }
 
 impl SampleLoadTable {
-    pub fn plan(&self, session: &SessionContext) -> exn::Result<LogicalPlan, DataFrameError> {
+    pub fn plan(
+        &self,
+        session: &SessionContext,
+    ) -> exn::Result<(LogicalPlan, SinkSpec), DataFrameError> {
         if self.skipped {
             exn::bail!(DataFrameError::invalid_sql(
                 "Cannot plan a skipped sample table"
@@ -65,10 +68,7 @@ impl SampleLoadTable {
             &self.input_uri,
             source.schema().with_global_ids(),
         ));
-        Ok(LogicalPlan::Sink {
-            input: Box::new(input),
-            spec: self.sink.clone(),
-        })
+        Ok((input, self.sink.clone()))
     }
 
     pub fn summary_row(&self, rows: u64, bytes: u64) -> Vec<ScalarValue> {
@@ -527,9 +527,12 @@ impl SessionContext {
                 rows.push(table.summary_row(0, 0));
                 continue;
             }
-            let plan = table.plan(self)?;
+            let (input, sink_spec) = table.plan(self)?;
             let SqlOutput::Rows { profile, .. } =
-                self.execute_bound_etl_statement(SqlStatement::Query(plan))?
+                self.execute_bound_etl_statement(SqlStatement::Sink {
+                    input,
+                    spec: Box::new(sink_spec),
+                })?
             else {
                 unreachable!("Sample sinks return rows");
             };

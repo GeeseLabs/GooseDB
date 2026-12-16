@@ -380,7 +380,7 @@ fn build_multi_table_case(
         let mut combined = LogicalPlan::Join {
             left: Box::new(left),
             right: Box::new(right),
-            join_type: step.join_type,
+            kind: goose_ir::JoinKind::Regular(step.join_type),
             on: vec![(left_on, right_on)],
             filter: None,
             schema: out_schema,
@@ -1029,7 +1029,7 @@ fn composite_key_logical_reorder_matches_physical_colocation_and_parity() {
         LogicalPlan::Join {
             left: Box::new(left),
             right: Box::new(right),
-            join_type: JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
             on,
             filter: None,
             schema,
@@ -1179,7 +1179,7 @@ fn left_semi_anti_probe_distribution_and_multitable_reorder_parity() {
         LogicalPlan::Join {
             left: Box::new(left),
             right: Box::new(right),
-            join_type,
+            kind: goose_ir::JoinKind::Regular(join_type),
             on: vec![(col(lk), col(rk))],
             filter: None,
             schema,

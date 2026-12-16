@@ -151,7 +151,7 @@ fn join(
     LogicalPlan::Join {
         left: scan(left, left_schema),
         right: scan(right, right_schema),
-        join_type,
+        kind: goose_ir::JoinKind::Regular(join_type),
         on: vec![on],
         filter: None,
         schema: if matches!(join_type, JoinType::LeftSemi | JoinType::LeftAnti) {

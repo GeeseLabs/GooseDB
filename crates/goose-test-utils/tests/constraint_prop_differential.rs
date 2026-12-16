@@ -745,7 +745,7 @@ fn mixed_column_identities() {
     let join = LogicalPlan::Join {
         left: Box::new(values(l, vec![99, 2])),
         right: Box::new(values(r, vec![1])),
-        join_type: JoinType::Cross,
+        kind: goose_ir::JoinKind::Regular(JoinType::Cross),
         on: vec![],
         filter: None,
         schema: schema.clone(),
@@ -816,7 +816,7 @@ fn mark_and_scalar_filters_read_the_appended_boolean() {
             on,
             left: Box::new(left),
             right: Box::new(right),
-            join_type,
+            kind: goose_ir::JoinKind::Regular(join_type),
             filter: None,
             schema,
         };
@@ -982,7 +982,7 @@ fn exists_private_join_key_ignores_unused_duplicate_payloads() {
         schema: left.schema().merge(&right.schema()),
         left: Box::new(left),
         right: Box::new(right),
-        join_type: JoinType::Cross,
+        kind: goose_ir::JoinKind::Regular(JoinType::Cross),
         on: vec![],
         filter: None,
     };
@@ -1013,7 +1013,7 @@ fn private_join_projection_retains_consumers_and_unaliased_keys() {
         schema: left.schema().merge(&right.schema()),
         left: Box::new(left),
         right: Box::new(right),
-        join_type: JoinType::Inner,
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
         on: vec![(col("x"), col("k"))],
         filter: Some(col("f").eq(lit(4i64))),
     };
@@ -1046,7 +1046,7 @@ fn lifted_correlation_keeps_the_right_child_slot() {
             schema: left.schema().merge(&right.schema()),
             left: Box::new(left),
             right: Box::new(right),
-            join_type: JoinType::Cross,
+            kind: goose_ir::JoinKind::Regular(JoinType::Cross),
             on: vec![],
             filter: None,
         };
@@ -1076,7 +1076,7 @@ fn lateral_filter_binds_the_local_operand_before_merging_inputs() {
         schema: left.schema().merge(&right.schema()),
         left: Box::new(left),
         right: Box::new(right),
-        join_type: JoinType::Cross,
+        kind: goose_ir::JoinKind::Regular(JoinType::Cross),
         on: vec![],
         filter: None,
     };
@@ -1105,7 +1105,7 @@ fn lateral_empty_group_defaults_follow_qualified_output_slots() {
         schema: left.schema().merge(&right.schema()),
         left: Box::new(left.clone()),
         right: Box::new(right),
-        join_type,
+        kind: goose_ir::JoinKind::Regular(join_type),
         on,
         filter: None,
     };
@@ -1164,7 +1164,7 @@ fn lateral_projection_resolves_local_and_outer_columns_separately() {
             schema: left.schema().merge(&right.schema()),
             left: Box::new(left),
             right: Box::new(right),
-            join_type: JoinType::Cross,
+            kind: goose_ir::JoinKind::Regular(JoinType::Cross),
             on: vec![],
             filter: None,
         };
@@ -1217,7 +1217,7 @@ fn lateral_on_preserves_both_operands_with_and_without_empty_defaults() {
                 schema: left.schema().merge(&right.schema()),
                 left: Box::new(left.clone()),
                 right: Box::new(right.clone()),
-                join_type: JoinType::Inner,
+                kind: goose_ir::JoinKind::Regular(JoinType::Inner),
                 on: if residual {
                     vec![]
                 } else {
@@ -1360,7 +1360,7 @@ fn reordered_cte_offset_cannot_overflow_on_unmatched_rows() {
     let joined = LogicalPlan::Join {
         left: Box::new(left),
         right: Box::new(right),
-        join_type: JoinType::Inner,
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
         on,
         filter: None,
         schema,
@@ -1488,7 +1488,7 @@ fn qualified_idless_join_conditions() {
         left: Box::new(left.clone()),
         right: Box::new(right.clone()),
         schema: left.schema().merge(&right.schema()),
-        join_type: JoinType::Inner,
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
         on,
         filter: residual,
     };

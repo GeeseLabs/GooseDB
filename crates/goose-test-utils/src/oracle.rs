@@ -203,10 +203,6 @@ pub fn eval_oracle(
             eval_oracle(body, ctx)
         }
         LogicalPlan::CteRef { id, .. } => oracle_cte_lookup(*id),
-        LogicalPlan::Sink { .. } => Err(TestUtilError::invalid_sql(
-            "Oracle does not execute side-effecting Sink plans",
-        )
-        .into()),
         LogicalPlan::Filter { input, predicate } => {
             let in_schema = input.schema();
             let rows = eval_oracle(input, ctx)?;
@@ -280,16 +276,19 @@ pub fn eval_oracle(
             }
             Ok(out)
         }
-        LogicalPlan::AsofJoin {
+        LogicalPlan::Join {
             left,
             right,
-            join_type,
+            kind: goose_ir::JoinKind::Asof(asof),
             on,
-            left_time,
-            right_time,
-            match_op,
             ..
         } => {
+            let goose_ir::AsofJoinSpec {
+                join_type,
+                left_time,
+                right_time,
+                match_op,
+            } = asof.as_ref();
             let ls = left.schema();
             let rs = right.schema();
             let left = eval_oracle(left, ctx)?;
@@ -342,7 +341,7 @@ pub fn eval_oracle(
         LogicalPlan::Join {
             left,
             right,
-            join_type,
+            kind: goose_ir::JoinKind::Regular(join_type),
             on,
             filter,
             ..

@@ -55,12 +55,17 @@ fn child_mode(p: &LogicalPlan, insensitive: bool, index: usize) -> bool {
             insensitive
         }
         LogicalPlan::Join {
-            join_type:
-                JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark | JoinType::LeftMarkIn,
+            kind:
+                goose_ir::JoinKind::Regular(
+                    JoinType::LeftSemi
+                    | JoinType::LeftAnti
+                    | JoinType::LeftMark
+                    | JoinType::LeftMarkIn,
+                ),
             ..
         } => index == 1 || insensitive,
         LogicalPlan::Join {
-            join_type: JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
             ..
         } => insensitive,
         _ => false,
@@ -111,7 +116,7 @@ fn analyze(join: &LogicalPlan) -> Option<SelfJoin> {
     let LogicalPlan::Join {
         left,
         right,
-        join_type: JoinType::Inner,
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
         on,
         filter: Some(filter),
         ..
@@ -283,7 +288,7 @@ fn direct(p: &LogicalPlan) -> Option<LogicalPlan> {
             on,
             filter: None,
             schema,
-            join_type: ty @ (JoinType::LeftSemi | JoinType::LeftAnti),
+            kind: goose_ir::JoinKind::Regular(ty @ (JoinType::LeftSemi | JoinType::LeftAnti)),
         } => {
             let keys = on.iter().map(|(_, e)| e.clone()).collect::<Vec<_>>();
             let fields = keys
@@ -301,7 +306,7 @@ fn direct(p: &LogicalPlan) -> Option<LogicalPlan> {
                     .zip(&out_schema.fields)
                     .map(|((l, _), f)| (l.clone(), col_ref(f)))
                     .collect(),
-                join_type: *ty,
+                kind: goose_ir::JoinKind::Regular(*ty),
                 filter: None,
                 schema: schema.clone(),
             })
@@ -313,7 +318,7 @@ fn direct(p: &LogicalPlan) -> Option<LogicalPlan> {
                 right,
                 on,
                 filter,
-                join_type: JoinType::Inner,
+                kind: goose_ir::JoinKind::Regular(JoinType::Inner),
                 schema,
             } = input
             else {
@@ -330,7 +335,7 @@ fn direct(p: &LogicalPlan) -> Option<LogicalPlan> {
                 right: Box::new(LogicalPlan::distinct((**right).clone())),
                 on: on.clone(),
                 filter: filter.clone(),
-                join_type: JoinType::Inner,
+                kind: goose_ir::JoinKind::Regular(JoinType::Inner),
                 schema: schema.clone(),
             })
         }
@@ -359,7 +364,7 @@ fn dedup_unprojected_join_side(
     let LogicalPlan::Join {
         left,
         right,
-        join_type: JoinType::Inner,
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
         on,
         filter: None,
         schema: join_schema,
@@ -481,7 +486,7 @@ fn dedup_unprojected_join_side(
         input: Box::new(LogicalPlan::Join {
             left: Box::new(new_left),
             right: Box::new(new_right),
-            join_type: JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
             on: on.clone(),
             filter: None,
             schema: new_join_schema,
@@ -529,7 +534,7 @@ fn semi_unprojected_join_side(
     let LogicalPlan::Join {
         left,
         right,
-        join_type: JoinType::Inner,
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
         on,
         filter: None,
         schema: join_schema,
@@ -626,7 +631,7 @@ fn semi_unprojected_join_side(
     let semi_join = LogicalPlan::Join {
         left: new_left,
         right: new_right,
-        join_type: JoinType::LeftSemi,
+        kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi),
         on: semi_on,
         filter: None,
         schema: dim_schema,
@@ -806,7 +811,7 @@ mod tests {
                 schema: sales.schema().merge(&item.schema()),
                 left: Box::new(sales.clone()),
                 right: Box::new(item.clone()),
-                join_type: JoinType::Inner,
+                kind: goose_ir::JoinKind::Regular(JoinType::Inner),
                 on: vec![(col("s_item_sk"), col("i_item_sk"))],
                 filter: None,
             };
@@ -861,7 +866,7 @@ mod tests {
             schema: item.schema().merge(&inv.schema()),
             left: Box::new(item.clone()),
             right: Box::new(inv),
-            join_type: JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
             on: vec![(col("i_item_sk"), col("inv_item_sk"))],
             filter: None,
         };
@@ -873,7 +878,7 @@ mod tests {
                 schema: dim.schema().merge(&sales.schema()),
                 left: Box::new(dim.clone()),
                 right: Box::new(sales.clone()),
-                join_type: JoinType::Inner,
+                kind: goose_ir::JoinKind::Regular(JoinType::Inner),
                 on: vec![(col("i_item_sk"), col("ss_item_sk"))],
                 filter: None,
             }),
@@ -895,7 +900,7 @@ mod tests {
             panic!("expected Aggregate");
         };
         let LogicalPlan::Join {
-            join_type,
+            kind: goose_ir::JoinKind::Regular(join_type),
             left,
             right,
             on,
@@ -923,7 +928,7 @@ mod tests {
                     schema: sales.schema().merge(&dim.schema()),
                     left: Box::new(sales.clone()),
                     right: Box::new(dim.clone()),
-                    join_type: JoinType::Inner,
+                    kind: goose_ir::JoinKind::Regular(JoinType::Inner),
                     on: vec![(col("ss_item_sk"), col("i_item_sk"))],
                     filter: None,
                 }),
@@ -943,7 +948,7 @@ mod tests {
             count_nodes(&out, |p| matches!(
                 p,
                 LogicalPlan::Join {
-                    join_type: JoinType::LeftSemi,
+                    kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi),
                     ..
                 }
             )),
@@ -967,7 +972,7 @@ mod tests {
                 schema: item.schema().merge(&sales.schema()),
                 left: Box::new(item),
                 right: Box::new(sales),
-                join_type: JoinType::Inner,
+                kind: goose_ir::JoinKind::Regular(JoinType::Inner),
                 on: vec![(col("i_item_sk"), col("ss_item_sk"))],
                 filter: None,
             }),

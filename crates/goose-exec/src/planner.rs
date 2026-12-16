@@ -93,7 +93,12 @@ fn all_field_keys(schema: &Schema) -> HashSet<ColumnId> {
 
 fn uses_cte_as_asof_build(plan: &LogicalPlan) -> bool {
     plan.try_visit(&mut |node| -> Result<(), ()> {
-        if let LogicalPlan::AsofJoin { right, .. } = node {
+        if let LogicalPlan::Join {
+            right,
+            kind: goose_ir::JoinKind::Asof(_),
+            ..
+        } = node
+        {
             right.try_visit(&mut |input| match input {
                 LogicalPlan::CteRef { .. } => Err(()),
                 _ => Ok(()),
@@ -180,10 +185,32 @@ impl<'a> PhysicalPlanner<'a> {
         tree
     }
 
+    /// Plan a top-level sink statement over `input` using the configured execution mode.
+    pub fn plan_sink(
+        &self,
+        input: &LogicalPlan,
+        spec: &goose_ir::SinkSpec,
+    ) -> exn::Result<PhysicalPlan, ExecError> {
+        Ok(self
+            .plan_optional_sink_with_choices(input, Some(spec), 1, false)?
+            .0)
+    }
+
     /// Plan the query and optionally retain the physical search trace.
     pub fn plan_with_choices(
         &self,
         logical: &LogicalPlan,
+        target_workers: usize,
+        trace: bool,
+    ) -> exn::Result<(PhysicalPlan, Vec<String>), ExecError> {
+        self.plan_optional_sink_with_choices(logical, None, target_workers, trace)
+    }
+
+    /// Plan a query or top-level sink statement and optionally retain the physical search trace.
+    pub fn plan_optional_sink_with_choices(
+        &self,
+        logical: &LogicalPlan,
+        sink: Option<&goose_ir::SinkSpec>,
         target_workers: usize,
         trace: bool,
     ) -> exn::Result<(PhysicalPlan, Vec<String>), ExecError> {
@@ -215,7 +242,10 @@ impl<'a> PhysicalPlanner<'a> {
         let num_workers = self.config.planning_workers(target_workers);
         let mut sizes = size::PlanSizer::new_with_stats(self.catalog, self.stats);
         sizes.search.trace = trace.then(Vec::new);
-        let mut phys = self.plan_node(logical, num_workers, &mut sizes)?;
+        let mut phys = match sink {
+            Some(spec) => self.plan_sink_node(logical, spec, num_workers, &mut sizes)?,
+            None => self.plan_node(logical, num_workers, &mut sizes)?,
+        };
         let root_req = all_field_keys(&phys.schema());
         prune_join_outputs(&mut phys, &root_req, self.catalog);
         build_side::prepare(&mut phys, self.catalog);
@@ -538,22 +568,26 @@ impl<'a> PhysicalPlanner<'a> {
             LogicalPlan::Join {
                 left,
                 right,
-                join_type,
+                kind,
                 on,
                 filter,
                 schema,
-            } => self.plan_join(
-                left,
-                right,
-                *join_type,
-                on,
-                filter,
-                schema,
-                num_workers,
-                sizes,
-                preferred,
-            ),
-            asof @ LogicalPlan::AsofJoin { .. } => self.plan_asof_join(asof, num_workers, sizes),
+            } => match kind {
+                goose_ir::JoinKind::Regular(join_type) => self.plan_join(
+                    left,
+                    right,
+                    *join_type,
+                    on,
+                    filter,
+                    schema,
+                    num_workers,
+                    sizes,
+                    preferred,
+                ),
+                goose_ir::JoinKind::Asof(asof) => {
+                    self.plan_asof_join(left, right, asof, on, schema, num_workers, sizes)
+                }
+            },
             LogicalPlan::Sort { input, exprs } => {
                 let required = Required::ordered(exprs, num_workers);
                 if let Some(winner) = sizes.search.cached(logical, &required) {
@@ -719,50 +753,53 @@ impl<'a> PhysicalPlanner<'a> {
                     Ok(plan_distinct(u, num_workers))
                 }
             }
-            LogicalPlan::Sink { input, spec } => {
-                // Each worker writes a file for every partition value it holds. Hashing
-                // rows by the partition columns gives each value a single writer.
-                let input_schema = input.schema();
-                let part_exprs = (num_workers > 1
-                    && !spec.partition_by.is_empty()
-                    && !spec.is_single_file_target()
-                    && !matches!(spec.format, SinkFormat::Memory | SinkFormat::Custom(_)))
-                .then(|| {
-                    spec.partition_by
-                        .iter()
-                        .map(|name| Some(col_ref(input_schema.field(input_schema.index_of(name)?))))
-                        .collect::<Option<Vec<_>>>()
-                })
-                .flatten();
-                let mut inp = match &part_exprs {
-                    Some(keys) => {
-                        let inp = sizes.with_preference_benefit(None, |sizes| {
-                            self.plan_with_preference(input, num_workers, sizes, keys)
-                        })?;
-                        // A single stream, or a hash on any subset of the partition
-                        // columns, already gives every partition value one writer.
-                        let part = Partitioning::Hash(keys.clone(), num_workers);
-                        if properties::delivered_distribution(&inp).colocates(
-                            &inp.schema(),
-                            &part,
-                            true,
-                        ) {
-                            inp
-                        } else {
-                            Required::partition(part, num_workers, true).enforce(inp)
-                        }
-                    }
-                    None => self.plan_node(input, num_workers, sizes)?,
-                };
-                if spec.is_single_file_target() {
-                    inp = wrap_single_exchange(inp, num_workers);
-                }
-                Ok(PhysicalPlan::Sink {
-                    input: Box::new(inp),
-                    spec: spec.clone(),
-                })
-            }
         }
+    }
+
+    fn plan_sink_node(
+        &self,
+        input: &LogicalPlan,
+        spec: &goose_ir::SinkSpec,
+        num_workers: usize,
+        sizes: &mut size::PlanSizer,
+    ) -> exn::Result<PhysicalPlan, ExecError> {
+        // Each worker writes a file for every partition value it holds. Hashing
+        // rows by the partition columns gives each value a single writer.
+        let input_schema = input.schema();
+        let part_exprs = (num_workers > 1
+            && !spec.partition_by.is_empty()
+            && !spec.is_single_file_target()
+            && !matches!(spec.format, SinkFormat::Memory | SinkFormat::Custom(_)))
+        .then(|| {
+            spec.partition_by
+                .iter()
+                .map(|name| Some(col_ref(input_schema.field(input_schema.index_of(name)?))))
+                .collect::<Option<Vec<_>>>()
+        })
+        .flatten();
+        let mut inp = match &part_exprs {
+            Some(keys) => {
+                let inp = sizes.with_preference_benefit(None, |sizes| {
+                    self.plan_with_preference(input, num_workers, sizes, keys)
+                })?;
+                // A single stream, or a hash on any subset of the partition
+                // columns, already gives every partition value one writer.
+                let part = Partitioning::Hash(keys.clone(), num_workers);
+                if properties::delivered_distribution(&inp).colocates(&inp.schema(), &part, true) {
+                    inp
+                } else {
+                    Required::partition(part, num_workers, true).enforce(inp)
+                }
+            }
+            None => self.plan_node(input, num_workers, sizes)?,
+        };
+        if spec.is_single_file_target() {
+            inp = wrap_single_exchange(inp, num_workers);
+        }
+        Ok(PhysicalPlan::Sink {
+            input: Box::new(inp),
+            spec: spec.clone(),
+        })
     }
 
     fn push_filter_into_scan(&self, inp: PhysicalPlan, predicate: &Expr) -> PhysicalPlan {
@@ -1300,7 +1337,7 @@ fn visit_cte_consumers(
         LogicalPlan::Join {
             left,
             right,
-            join_type,
+            kind: goose_ir::JoinKind::Regular(join_type),
             on,
             ..
         } => {

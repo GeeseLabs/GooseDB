@@ -18,7 +18,6 @@ use std::collections::HashMap;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Field;
-use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::SinkFormat;
 use goose_ir::SinkSpec;
@@ -70,7 +69,7 @@ fn options_catalog() -> OptionsCatalog {
 
 fn bind_sink(sql: &str, catalog: &OptionsCatalog) -> SinkSpec {
     match sql_to_plan(sql, catalog) {
-        Ok(SqlStatement::Query(LogicalPlan::Sink { ref spec, .. })) => spec.clone(),
+        Ok(SqlStatement::Sink { ref spec, .. }) => (**spec).clone(),
         Ok(other) => panic!("{sql}: expected Sink, got {other:?}"),
         Err(err) => panic!("{sql}: {err}"),
     }

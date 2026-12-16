@@ -193,7 +193,7 @@ fn scalar_cross_join_respects_the_aggregate_evaluation_domain() {
     let scalar = "SELECT k, SUM(CAST(txt AS BIGINT)), MIN(x) FROM m CROSS JOIN (SELECT AVG(k) AS x FROM m) AS s GROUP BY k";
     let plan = ctx.fixture_query(scalar).unwrap().optimized_plan().unwrap();
     fn cross_above_aggregate(plan: &goose_ir::LogicalPlan) -> bool {
-        matches!(plan, goose_ir::LogicalPlan::Join {join_type: goose_ir::JoinType::Cross, left, ..} if matches!(&**left, goose_ir::LogicalPlan::Aggregate {..}))
+        matches!(plan, goose_ir::LogicalPlan::Join {kind: goose_ir::JoinKind::Regular(goose_ir::JoinType::Cross), left, ..} if matches!(&**left, goose_ir::LogicalPlan::Aggregate {..}))
             || plan.children().into_iter().any(cross_above_aggregate)
     }
     assert!(cross_above_aggregate(&plan), "{}", plan.display_tree());

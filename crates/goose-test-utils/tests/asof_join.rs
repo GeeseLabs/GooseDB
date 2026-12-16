@@ -322,6 +322,10 @@ fn distributed_asof_broadcast_hash_and_single_match_local_oracle() {
 
 #[test]
 fn asof_with_unbounded_pool_keeps_sorted_inputs_in_memory() {
+    let host = goose_ir::GlobalContext::builder_from_host()
+        .cgroup_memory_limit_bytes(None)
+        .build();
+    let _host = host.enter();
     let dir = TestDir::new("asof_unbounded_pool");
     let config = ExecutionConfig::default()
         .with_num_drivers(2)

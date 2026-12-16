@@ -447,7 +447,7 @@ fn derive_variant_facts(plan: &LogicalPlan, mut child_facts: Vec<VariantFacts>) 
         LogicalPlan::Join {
             left,
             right,
-            join_type: JoinType::Inner | JoinType::Cross,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner | JoinType::Cross),
             on,
             filter,
             ..
@@ -744,7 +744,7 @@ impl<'a> Facts<'a> {
             LogicalPlan::Join {
                 left,
                 right,
-                join_type: JoinType::Inner | JoinType::Cross,
+                kind: goose_ir::JoinKind::Regular(JoinType::Inner | JoinType::Cross),
                 on,
                 filter,
                 ..
@@ -949,7 +949,7 @@ fn constraints(plan: &LogicalPlan, key: usize, bare_only: bool) -> Vec<Expr> {
         LogicalPlan::Join {
             left,
             right,
-            join_type,
+            kind: goose_ir::JoinKind::Regular(join_type),
             ..
         } => {
             let width = left.schema_ref().len();
@@ -1052,7 +1052,7 @@ pub(super) fn node_is_structurally_infallible(plan: &LogicalPlan, cte_safe: &Saf
             right,
             on,
             filter,
-            join_type: JoinType::Inner | JoinType::Cross,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner | JoinType::Cross),
             ..
         } => {
             let ls = left.schema_ref();
@@ -1133,7 +1133,7 @@ pub(super) fn node_is_infallible(plan: &LogicalPlan, scope: &Scope) -> bool {
             right,
             on,
             filter,
-            join_type: JoinType::Inner | JoinType::Cross,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner | JoinType::Cross),
             ..
         } => join_exprs_safe(&left.schema_ref(), &right.schema_ref(), on, filter.as_ref()),
         LogicalPlan::Union { .. } | LogicalPlan::Values { .. } | LogicalPlan::Limit { .. } => true,
@@ -1288,7 +1288,9 @@ fn derive_direct_consts(plan: &LogicalPlan, mut children: Vec<DirectConsts>) -> 
             out
         }
         LogicalPlan::Join {
-            left, join_type, ..
+            left,
+            kind: goose_ir::JoinKind::Regular(join_type),
+            ..
         } => {
             let mut kids = children.into_iter();
             let l = kids.next().unwrap_or_default();
@@ -1385,12 +1387,15 @@ fn substitute_constant_columns(
         let mut children_safe = true;
         let children_transformed = match &mut plan {
             LogicalPlan::Join {
-                join_type: JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti,
+                kind:
+                    goose_ir::JoinKind::Regular(
+                        JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti,
+                    )
+                    | goose_ir::JoinKind::Asof(_),
                 left,
                 right,
                 ..
-            }
-            | LogicalPlan::AsofJoin { left, right, .. } => {
+            } => {
                 let (r_res, r_props, r_safe, r_direct) =
                     walk(right.take(), scope, analysis, allow_ineq)?;
                 **right = r_res.data;
@@ -1404,7 +1409,7 @@ fn substitute_constant_columns(
                 l_res.transformed || r_res.transformed
             }
             LogicalPlan::Join {
-                join_type: JoinType::Right,
+                kind: goose_ir::JoinKind::Regular(JoinType::Right),
                 left,
                 right,
                 ..
@@ -1422,7 +1427,7 @@ fn substitute_constant_columns(
                 l_res.transformed || r_res.transformed
             }
             LogicalPlan::Join {
-                join_type: JoinType::Full,
+                kind: goose_ir::JoinKind::Regular(JoinType::Full),
                 left,
                 right,
                 ..
@@ -1674,7 +1679,7 @@ fn substitute_constant_columns(
             LogicalPlan::Join {
                 left,
                 right,
-                join_type,
+                kind: goose_ir::JoinKind::Regular(join_type),
                 on,
                 ..
             } if matches!(
@@ -2154,7 +2159,7 @@ fn check_enforced(
         LogicalPlan::Join {
             left,
             right,
-            join_type: JoinType::Inner | JoinType::Cross,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner | JoinType::Cross),
             on,
             filter,
             schema,
@@ -2405,7 +2410,7 @@ fn in_region(p: &LogicalPlan) -> bool {
         p,
         LogicalPlan::Filter { .. }
             | LogicalPlan::Join {
-                join_type: JoinType::Inner | JoinType::Cross,
+                kind: goose_ir::JoinKind::Regular(JoinType::Inner | JoinType::Cross),
                 ..
             }
     )
@@ -2554,12 +2559,13 @@ impl CteBlockAnalysis {
             }
             match plan {
                 LogicalPlan::Join {
-                    join_type: JoinType::Left | JoinType::LeftAnti,
+                    kind:
+                        goose_ir::JoinKind::Regular(JoinType::Left | JoinType::LeftAnti)
+                        | goose_ir::JoinKind::Asof(_),
                     left,
                     right,
                     ..
-                }
-                | LogicalPlan::AsofJoin { left, right, .. } => {
+                } => {
                     let right_safe = node_safe
                         .get(&(right.as_ref() as *const LogicalPlan as usize))
                         .copied()
@@ -2584,7 +2590,7 @@ impl CteBlockAnalysis {
                     );
                 }
                 LogicalPlan::Join {
-                    join_type: JoinType::Right,
+                    kind: goose_ir::JoinKind::Regular(JoinType::Right),
                     left,
                     right,
                     ..
@@ -2742,7 +2748,6 @@ impl CteBlockAnalysis {
             | LogicalPlan::Values { schema, .. }
             | LogicalPlan::Window { schema, .. }
             | LogicalPlan::Expand { schema, .. }
-            | LogicalPlan::AsofJoin { schema, .. }
             | LogicalPlan::CteRef { schema, .. } => schema.len(),
             LogicalPlan::Filter { input, .. }
             | LogicalPlan::Sort { input, .. }
@@ -3390,7 +3395,7 @@ fn derive_enforced_state(
             st
         }
         LogicalPlan::Join {
-            join_type: JoinType::Inner | JoinType::Cross,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner | JoinType::Cross),
             on,
             filter,
             ..
@@ -3790,12 +3795,13 @@ fn propagate(
     // infallibility and LogicalProperties feed `propagate_key_bounds` in O(N) total time.
     match &mut plan {
         LogicalPlan::Join {
-            join_type: JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti,
+            kind:
+                goose_ir::JoinKind::Regular(JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti)
+                | goose_ir::JoinKind::Asof(_),
             left,
             right,
             ..
-        }
-        | LogicalPlan::AsofJoin { left, right, .. } => {
+        } => {
             let r_out = propagate(
                 right.take(),
                 scope,
@@ -3859,7 +3865,7 @@ fn propagate(
             });
         }
         LogicalPlan::Join {
-            join_type: JoinType::Right,
+            kind: goose_ir::JoinKind::Regular(JoinType::Right),
             left,
             right,
             ..
@@ -3927,7 +3933,7 @@ fn propagate(
             });
         }
         LogicalPlan::Join {
-            join_type: JoinType::Full,
+            kind: goose_ir::JoinKind::Regular(JoinType::Full),
             left,
             right,
             ..
@@ -4352,7 +4358,7 @@ impl OptimizerRule for EquivalencePropagation {
             let inputs = ctx.inputs;
             let changed = match &mut p {
                 LogicalPlan::Join {
-                    join_type: JoinType::Right,
+                    kind: goose_ir::JoinKind::Regular(JoinType::Right),
                     left,
                     right,
                     on,
@@ -4373,7 +4379,10 @@ impl OptimizerRule for EquivalencePropagation {
                     )?)
                 }
                 LogicalPlan::Join {
-                    join_type: JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti,
+                    kind:
+                        goose_ir::JoinKind::Regular(
+                            JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti,
+                        ),
                     left,
                     right,
                     on,
@@ -4393,15 +4402,14 @@ impl OptimizerRule for EquivalencePropagation {
                         inputs[1],
                     )?)
                 }
-                LogicalPlan::AsofJoin {
+                LogicalPlan::Join {
                     left,
                     right,
+                    kind: goose_ir::JoinKind::Asof(asof),
                     on,
-                    left_time,
-                    right_time,
                     ..
-                } if expr_is_infallible(left_time, Some(&left.schema_ref()))
-                    && expr_is_infallible(right_time, Some(&right.schema_ref())) =>
+                } if expr_is_infallible(&asof.left_time, Some(&left.schema_ref()))
+                    && expr_is_infallible(&asof.right_time, Some(&right.schema_ref())) =>
                 {
                     let [left_props, right_props] = ctx.child_props else {
                         unreachable!("asof join requires two child property entries");
@@ -5597,7 +5605,7 @@ mod tests {
             left: Box::new(a),
             right: Box::new(b),
             on: vec![(col(key), col(to))],
-            join_type: ty,
+            kind: goose_ir::JoinKind::Regular(ty),
             filter: None,
         };
         let input = join(
@@ -5668,7 +5676,7 @@ mod tests {
             left: Box::new(fact),
             right: Box::new(dim),
             on: vec![(col("s_date_sk"), col("d_date_sk"))],
-            join_type: JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
             filter: None,
         };
         let agg = goose_ir::test_support::bind_test_plan(LogicalPlan::Aggregate {
@@ -5722,7 +5730,7 @@ mod tests {
             plan = LogicalPlan::Join {
                 left: Box::new(left),
                 right: Box::new(plan),
-                join_type: JoinType::LeftSemi,
+                kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi),
                 on: vec![(col("k"), col("k"))],
                 filter: None,
                 schema,
@@ -5942,7 +5950,7 @@ mod tests {
         let cte_join = LogicalPlan::Join {
             left: Box::new(cte_left),
             right: Box::new(cte_right),
-            join_type: JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
             on: vec![],
             filter: Some(col("x").lt(col("v"))),
             schema: cte_join_schema,
@@ -5963,7 +5971,7 @@ mod tests {
         let lim_join = goose_ir::test_support::bind_test_plan(LogicalPlan::Join {
             left: Box::new(lim_inner),
             right: Box::new(lim_rhs),
-            join_type: JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
             on: vec![(col("k"), col("j"))],
             filter: None,
             schema: lim_join_schema,
@@ -6035,7 +6043,7 @@ mod tests {
         let v_left_fallible = LogicalPlan::Join {
             left: Box::new(v_inner2),
             right: Box::new(vr_proj),
-            join_type: JoinType::Left,
+            kind: goose_ir::JoinKind::Regular(JoinType::Left),
             on: vec![(col("b"), col("c"))],
             filter: None,
             schema: lj_schema,
@@ -6110,7 +6118,7 @@ mod tests {
             deep_v = LogicalPlan::Join {
                 left: Box::new(l),
                 right: Box::new(deep_v),
-                join_type: JoinType::Cross,
+                kind: goose_ir::JoinKind::Regular(JoinType::Cross),
                 on: vec![],
                 filter: None,
                 schema: s,
@@ -6216,7 +6224,7 @@ mod tests {
             rd_plan = LogicalPlan::Join {
                 left: Box::new(leaf),
                 right: Box::new(rd_plan),
-                join_type: JoinType::Inner,
+                kind: goose_ir::JoinKind::Regular(JoinType::Inner),
                 on: vec![(col(&jname), col("j0"))],
                 filter: None,
                 schema: rs.merge(&ls),
@@ -6318,7 +6326,7 @@ mod tests {
                 schema: flt.schema().merge(&right_scan.schema()),
                 left: Box::new(flt),
                 right: Box::new(right_scan),
-                join_type: JoinType::Cross,
+                kind: goose_ir::JoinKind::Regular(JoinType::Cross),
                 on: vec![],
                 filter: None,
             };
@@ -6354,7 +6362,7 @@ mod tests {
             schema: Schema::new(vec![leak_x_field, leak_y_field.clone()]),
             left: Box::new(leak_proj),
             right: Box::new(leak_b_scan),
-            join_type: JoinType::Cross,
+            kind: goose_ir::JoinKind::Regular(JoinType::Cross),
             on: vec![],
             filter: None,
         });
@@ -6362,7 +6370,7 @@ mod tests {
             schema: leak_l.schema().merge(&leak_rhs.schema()),
             left: Box::new(filter(leak_l, col_ref(&leak_a_field).neq(lit(1i64)))),
             right: Box::new(leak_rhs),
-            join_type: JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
             on: vec![(col_ref(&leak_a_field), col_ref(&leak_y_field))],
             filter: None,
         });
@@ -6408,7 +6416,7 @@ mod tests {
             schema: dt_l_proj.schema().merge(&dt_r_flt.schema()),
             left: Box::new(dt_l_proj),
             right: Box::new(dt_r_flt),
-            join_type: JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
             on: vec![],
             filter: Some(col_ref(&dt_x).lt(col_ref(&dt_b))),
         };
@@ -6440,7 +6448,7 @@ mod tests {
             schema: l_in.schema().merge(&r_in.schema()),
             left: Box::new(l_in),
             right: Box::new(r_in),
-            join_type: JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
             on: vec![(
                 col_ref(l_scan.schema_ref().field(0)),
                 col_ref(r_scan.schema_ref().field(0)),
@@ -6483,7 +6491,7 @@ mod tests {
             schema: l_in2.schema().merge(&r_cast.schema()),
             left: Box::new(l_in2),
             right: Box::new(r_cast),
-            join_type: JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
             on: vec![(col_ref(l_scan.schema_ref().field(0)), col_ref(&b64_field))],
             filter: None,
         };
@@ -6672,7 +6680,7 @@ mod tests {
         let wj = LogicalPlan::Join {
             left: Box::new(l_filt),
             right: Box::new(r_proj),
-            join_type: JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
             on: vec![],
             filter: Some(col_typed(None, "a", DataType::Int64).lt(col_typed(
                 None,
@@ -6722,7 +6730,7 @@ mod tests {
         let uj = LogicalPlan::Join {
             left: Box::new(left_u),
             right: Box::new(union_side),
-            join_type: JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
             on: vec![(
                 col_typed(None, "a", DataType::Int64),
                 col_typed(None, "u", DataType::Int64),
@@ -6766,7 +6774,7 @@ mod tests {
         let gj = LogicalPlan::Join {
             left: Box::new(left_gap),
             right: Box::new(right_gap),
-            join_type: JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
             on: vec![(
                 col_typed(None, "a", DataType::Int64),
                 col_typed(None, "b", DataType::Int64),
@@ -6824,7 +6832,7 @@ mod tests {
             rd = LogicalPlan::Join {
                 left: Box::new(l),
                 right: Box::new(rd),
-                join_type: JoinType::Cross,
+                kind: goose_ir::JoinKind::Regular(JoinType::Cross),
                 on: vec![],
                 filter: None,
                 schema: s,
@@ -6887,7 +6895,7 @@ mod tests {
         let odd_join = LogicalPlan::Join {
             left: Box::new(left_y),
             right: Box::new(right_odd),
-            join_type: JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
             on: vec![],
             filter: Some(col_typed(None, "y", DataType::Int64).lte(col_typed(
                 None,
@@ -6943,7 +6951,7 @@ mod tests {
         let reproj_join = LogicalPlan::Join {
             left: Box::new(l_odd64),
             right: Box::new(r_reproj),
-            join_type: JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
             on: vec![(
                 col_typed(None, "a", DataType::Int64),
                 col_typed(None, "v", DataType::Int64),
@@ -7037,7 +7045,7 @@ mod tests {
         let nb_join = LogicalPlan::Join {
             left: Box::new(nb_left),
             right: Box::new(nb_right),
-            join_type: JoinType::Left,
+            kind: goose_ir::JoinKind::Regular(JoinType::Left),
             on: vec![(
                 col_typed(None, "a", DataType::Int64),
                 col_typed(None, "b", DataType::Int64),
@@ -7082,7 +7090,7 @@ mod tests {
         let uy_join = LogicalPlan::Join {
             left: Box::new(uy_left),
             right: Box::new(ux_union),
-            join_type: JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
             on: vec![],
             filter: Some(col_typed(None, "y", DataType::Int64).lte(col_typed(
                 None,
@@ -7189,7 +7197,7 @@ mod tests {
         let alt_join = goose_ir::test_support::bind_test_plan(LogicalPlan::Join {
             left: Box::new(alt_left),
             right: Box::new(alt_aliases),
-            join_type: JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
             on: vec![],
             filter: Some(alt_eqs),
             schema: alt_join_schema,

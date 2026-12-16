@@ -206,7 +206,7 @@ fn rejects_non_boolean_predicates() {
     let join = LogicalPlan::Join {
         left: Box::new(scan()),
         right: Box::new(scan()),
-        join_type: JoinType::LeftSemi,
+        kind: JoinType::LeftSemi.into(),
         on: vec![(col_ref(&a), col_ref(&b))],
         filter: Some(col_ref(&b)),
         schema: Schema::new(fields().to_vec()),
@@ -223,7 +223,7 @@ fn rejects_incomparable_join_keys() {
     let join = LogicalPlan::Join {
         left: Box::new(scan()),
         right: Box::new(right),
-        join_type: JoinType::LeftSemi,
+        kind: JoinType::LeftSemi.into(),
         on: vec![(col_ref(&a), col_ref(&flag))],
         filter: None,
         schema: Schema::new(fields().to_vec()),

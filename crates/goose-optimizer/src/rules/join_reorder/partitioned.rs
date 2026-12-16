@@ -723,7 +723,7 @@ mod tests {
         goose_ir::test_support::bind_test_plan(LogicalPlan::Join {
             left: Box::new(left),
             right: Box::new(right),
-            join_type: JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
             on: vec![(col(lk), col(rk))],
             filter: None,
             schema,
@@ -1251,7 +1251,7 @@ mod tests {
         let with_left = LogicalPlan::Join {
             left: Box::new(inner_core),
             right: Box::new(opt),
-            join_type: JoinType::Left,
+            kind: goose_ir::JoinKind::Regular(JoinType::Left),
             on: vec![(col("k3"), col("opt_k"))],
             filter: None,
             schema: with_left_schema.clone(),
@@ -1259,7 +1259,7 @@ mod tests {
         let with_semi = LogicalPlan::Join {
             left: Box::new(with_left),
             right: Box::new(semi),
-            join_type: JoinType::LeftSemi,
+            kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi),
             on: vec![(col("k1"), col("semi_k"))],
             filter: None,
             schema: with_left_schema.clone(),
@@ -1267,7 +1267,7 @@ mod tests {
         let with_anti = LogicalPlan::Join {
             left: Box::new(with_semi),
             right: Box::new(anti),
-            join_type: JoinType::LeftAnti,
+            kind: goose_ir::JoinKind::Regular(JoinType::LeftAnti),
             on: vec![(col("k2"), col("anti_k"))],
             filter: None,
             schema: with_left_schema,
@@ -1699,7 +1699,7 @@ mod tests {
             let plan = goose_ir::test_support::bind_test_plan(LogicalPlan::Join {
                 left: Box::new(inner_bad_order.clone()),
                 right: Box::new(r_left.clone()),
-                join_type: parent_kind,
+                kind: goose_ir::JoinKind::Regular(parent_kind),
                 on: vec![(col("k1"), col("rl_k"))],
                 filter: None,
                 schema: parent_schema,
@@ -1734,7 +1734,7 @@ mod tests {
         let through_tiny = LogicalPlan::Join {
             left: Box::new(inner_bad_order),
             right: Box::new(tiny),
-            join_type: JoinType::Left,
+            kind: goose_ir::JoinKind::Regular(JoinType::Left),
             on: vec![(col("k2"), col("t_k"))],
             filter: None,
             schema: through_tiny_schema.clone(),
@@ -1742,7 +1742,7 @@ mod tests {
         let wrapped_anti = goose_ir::test_support::bind_test_plan(LogicalPlan::Join {
             left: Box::new(through_tiny),
             right: Box::new(r_left.clone()),
-            join_type: JoinType::LeftAnti,
+            kind: goose_ir::JoinKind::Regular(JoinType::LeftAnti),
             on: vec![(col("k1"), col("rl_k"))],
             filter: None,
             schema: through_tiny_schema,
@@ -1780,7 +1780,7 @@ mod tests {
         let left_leaf = goose_ir::test_support::bind_test_plan(LogicalPlan::Join {
             left: Box::new(fact),
             right: Box::new(r_left),
-            join_type: JoinType::Left,
+            kind: goose_ir::JoinKind::Regular(JoinType::Left),
             on: vec![(col("k1"), col("rl_k"))],
             filter: None,
             schema: left_leaf_schema,

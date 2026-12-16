@@ -28,7 +28,7 @@ use bytes::Bytes;
 use goose_format::catalog::MergedColumnSummary;
 use goose_format::catalog::SortKey;
 use goose_format::catalog::WriteOptions;
-use goose_format::file::DATA_START_V3;
+use goose_format::file::DATA_START;
 use goose_format::file::DEFAULT_TAIL_READ_BYTES;
 use goose_format::file::FILE_TRAILER_BYTES;
 use goose_format::file::FILE_VERSION;
@@ -509,7 +509,7 @@ fn nan_is_not_a_zone_map_bound() {
         ]],
     );
     let mut out = Cursor::new(Vec::new());
-    out.set_position(DATA_START_V3);
+    out.set_position(DATA_START);
     let (stripe, _) = write_stripe(&mut out, &schema, &values, &StripeOptions::default()).unwrap();
     assert!(stripe.columns[0].min.is_none());
     assert!(stripe.columns[0].max.is_none());
@@ -1353,7 +1353,7 @@ fn parallel_stripe_encoding_matches_sequential_bytes_and_round_trips() {
     let options = StripeOptions::default();
     let encode = |schema: &Schema, threads: usize| {
         let mut out = Cursor::new(Vec::new());
-        out.seek(SeekFrom::Start(DATA_START_V3)).unwrap();
+        out.seek(SeekFrom::Start(DATA_START)).unwrap();
         write_stripe_with_threads(&mut out, schema, &data, &options, threads).map(|(meta, hlls)| {
             let hlls: Vec<_> = hlls.into_iter().map(|h| h.map(|h| h.regs)).collect();
             (out.into_inner(), format!("{meta:?}"), hlls)

@@ -289,15 +289,27 @@ impl QueryPreview {
             .map_err(ControlError::from_dataframe)?;
         self.rows = None;
         let label = match statement {
-            SqlStatement::Query(plan) | SqlStatement::Explain { plan, .. } => {
+            SqlStatement::Query(plan)
+            | SqlStatement::Sink { input: plan, .. }
+            | SqlStatement::Explain { plan, .. } => {
+                let sink = match statement {
+                    SqlStatement::Sink { spec, .. }
+                    | SqlStatement::Explain {
+                        sink: Some(spec), ..
+                    } => Some(spec.as_ref()),
+                    _ => None,
+                };
                 let optimized = session
                     .optimize_logical(goose_dataframe::context::StatementPlan::standalone(plan))
                     .map_err(ControlError::from_dataframe)?;
                 let catalog = control.catalog_for_plan(session, &optimized, true)?;
-                let physical =
-                    PhysicalPlanner::new_with_stats(session.config(), &catalog, Some(session))
-                        .plan(&optimized)
-                        .map_err(ControlError::from_exec)?;
+                let planner =
+                    PhysicalPlanner::new_with_stats(session.config(), &catalog, Some(session));
+                let physical = match sink {
+                    Some(spec) => planner.plan_sink(&optimized, spec),
+                    None => planner.plan(&optimized),
+                }
+                .map_err(ControlError::from_exec)?;
                 let bytes = crate::cluster::estimate_logical_scan_bytes_with_stats(
                     &optimized,
                     &catalog,
@@ -323,6 +335,8 @@ impl QueryPreview {
                         goose_ir::DataType::Utf8,
                         false,
                     )]);
+                    self.rows = Some(1);
+                } else if sink.is_some() {
                     self.rows = Some(1);
                 } else {
                     let estimate = goose_ir::stats::cardinality::estimate_with_evidence(
@@ -398,6 +412,7 @@ pub struct PreparedSql {
     pub(super) explain: Option<ExplainOptions>,
     pub logical_tree: Option<Box<ExplainNode>>,
     pub optimized: goose_optimizer::PreRoutingPlan,
+    pub sink: Option<Box<goose_ir::SinkSpec>>,
     pub bytes: u64,
 }
 pub enum PreparedStatement {
@@ -437,7 +452,9 @@ impl ControlPlane {
             return Vec::new();
         }
         match sql_to_plan(sql, &self.schema_provider(&state, PivotDiscovery::Reject)) {
-            Ok(SqlStatement::Query(plan)) => plan.referenced_tables(),
+            Ok(SqlStatement::Query(plan) | SqlStatement::Sink { input: plan, .. }) => {
+                plan.referenced_tables()
+            }
             _ => Vec::new(),
         }
     }
@@ -651,8 +668,14 @@ impl ControlPlane {
         stmt: &SqlStatement,
     ) -> exn::Result<(), ControlError> {
         match stmt {
-            SqlStatement::Query(plan) | SqlStatement::Explain { plan, .. } => {
-                if let LogicalPlan::Sink { spec, .. } = plan {
+            SqlStatement::Query(plan)
+            | SqlStatement::Sink { input: plan, .. }
+            | SqlStatement::Explain { plan, .. } => {
+                if let SqlStatement::Sink { spec, .. }
+                | SqlStatement::Explain {
+                    sink: Some(spec), ..
+                } = stmt
+                {
                     self.check_output(
                         &state.session,
                         spec.table_name.as_deref(),
@@ -731,7 +754,9 @@ impl ControlPlane {
             _ => {}
         }
         if !self.principal.scopes.contains("query:read")
-            && let SqlStatement::Query(plan) | SqlStatement::Explain { plan, .. } = stmt
+            && let SqlStatement::Query(plan)
+            | SqlStatement::Sink { input: plan, .. }
+            | SqlStatement::Explain { plan, .. } = stmt
             && !plan.referenced_tables().is_empty()
         {
             return Err(
@@ -807,15 +832,15 @@ impl ControlPlane {
                         SinkTableTarget {
                             path: location,
                             format,
-                            options,
+                            options: *options,
                             partition_by,
                         },
                     ))
                 }
-                SqlStatement::Query(LogicalPlan::Sink {
+                SqlStatement::Sink {
                     ref spec,
                     ref input,
-                }) if spec.write_mode != goose_ir::SinkWriteMode::Append => {
+                } if spec.write_mode != goose_ir::SinkWriteMode::Append => {
                     spec.table_name.clone().map(|name| {
                         (
                             name,
@@ -949,16 +974,19 @@ impl ControlPlane {
         session
             .validate_statement_location(&bound)
             .map_err(ControlError::from_dataframe)?;
-        let (logical, explain) = match bound {
+        let (logical, sink, explain) = match bound {
             SqlStatement::DynamicPivot(_) => unreachable!("dynamic pivot resolved during binding"),
-            SqlStatement::Query(plan) => (plan, None),
+            SqlStatement::Query(plan) => (plan, None, None),
+            SqlStatement::Sink { input, spec } => (input, Some(spec), None),
             SqlStatement::Explain {
                 plan,
+                sink,
                 verbose,
                 analyze,
                 format,
             } => (
                 plan,
+                sink,
                 Some(ExplainOptions {
                     verbose,
                     analyze,
@@ -973,7 +1001,7 @@ impl ControlPlane {
             | SqlStatement::DropTable { .. }
             | SqlStatement::NoOp { .. }) => return Ok(Some(PreparedStatement::Direct(direct))),
         };
-        self.prepare_logical_plan(logical, explain, capture, session)
+        self.prepare_logical_plan(logical, sink, explain, capture, session)
             .map(|plan| Some(PreparedStatement::Plan(plan)))
     }
 
@@ -1009,12 +1037,13 @@ impl ControlPlane {
 
     pub(super) fn prepare_logical_plan(
         &self,
-        mut logical: LogicalPlan,
+        logical: LogicalPlan,
+        mut sink: Option<Box<goose_ir::SinkSpec>>,
         explain: Option<ExplainOptions>,
         capture: PlanCapture,
         session: &SessionContext,
     ) -> exn::Result<PreparedSql, ControlError> {
-        if let LogicalPlan::Sink { spec, .. } = &mut logical
+        if let Some(spec) = sink.as_deref_mut()
             && spec.format != goose_ir::SinkFormat::Memory
             && spec.format.custom_driver().is_none()
             && crate::catalog::is_relative_local_sink(&spec.target_path)
@@ -1033,7 +1062,13 @@ impl ControlPlane {
         // The optimizer takes ownership of the bound plan. Capture its original tree
         // only for callers that return it, before the first rewrite.
         let referenced_tables = Some(logical.referenced_tables());
-        let logical_tree = (capture != PlanCapture::None).then(|| Box::new(logical.explain_tree()));
+        let logical_tree = (capture != PlanCapture::None).then(|| {
+            let tree = logical.explain_tree();
+            Box::new(match sink.as_ref() {
+                Some(spec) => spec.explain_node(tree),
+                None => tree,
+            })
+        });
         let need_rbo_trace = capture == PlanCapture::Trace
             || (capture != PlanCapture::None && explain.is_some_and(|options| options.verbose));
         session
@@ -1056,6 +1091,7 @@ impl ControlPlane {
             explain,
             logical_tree,
             optimized,
+            sink,
             bytes,
         })
     }
@@ -1097,6 +1133,7 @@ impl ControlPlane {
                 let trace = p.admission_trace.take().map(std::cell::RefCell::new);
                 let demand = self.worker_demand(
                     &p.optimized.plan,
+                    p.sink.as_deref(),
                     bytes,
                     cfg,
                     state,

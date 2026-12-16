@@ -18,25 +18,26 @@ use super::*;
 use crate::config::JoinDistribution;
 
 impl PhysicalPlanner<'_> {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Mirrors LogicalPlan::Join asof fields alongside planner state"
+    )]
     pub(super) fn plan_asof_join(
         &self,
-        plan: &LogicalPlan,
+        left: &LogicalPlan,
+        right: &LogicalPlan,
+        asof: &goose_ir::AsofJoinSpec,
+        on: &[(Expr, Expr)],
+        schema: &Schema,
         workers: usize,
         sizes: &mut size::PlanSizer,
     ) -> exn::Result<PhysicalPlan, ExecError> {
-        let LogicalPlan::AsofJoin {
-            left,
-            right,
+        let goose_ir::AsofJoinSpec {
             join_type,
-            on,
             left_time,
             right_time,
             match_op,
-            schema,
-        } = plan
-        else {
-            unreachable!("plan_asof_join requires AsofJoin");
-        };
+        } = asof;
         let mut probe = self.plan_node(left, workers, sizes)?;
         let build_schema = right.schema_ref();
         let (keys, has_wide_float_key) =
@@ -119,7 +120,13 @@ impl PhysicalPlanner<'_> {
         while let LogicalPlan::Project { input, .. } | LogicalPlan::Filter { input, .. } = base {
             base = input;
         }
-        if matches!(base, LogicalPlan::Join { .. } | LogicalPlan::Union { .. }) {
+        if matches!(
+            base,
+            LogicalPlan::Join {
+                kind: goose_ir::JoinKind::Regular(_),
+                ..
+            } | LogicalPlan::Union { .. }
+        ) {
             return sizes.with_preference_benefit(benefit, |sizes| {
                 self.plan_with_preference(logical, workers, sizes, required)
             });

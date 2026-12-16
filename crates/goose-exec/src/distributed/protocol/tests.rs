@@ -418,18 +418,15 @@ fn sink_plan_displays_sorted_keys_without_option_values() {
         ("access".into(), "opaque-setting".into()),
     ]
     .into();
-    let logical = LogicalPlan::Sink {
-        input: Box::new(LogicalPlan::empty(Schema::empty())),
-        spec: spec.clone(),
-    };
+    let logical = LogicalPlan::empty(Schema::empty());
     let physical = PhysicalPlan::Sink {
         input: Box::new(PhysicalPlan::EmptyRelation {
             produce_one_row: false,
             schema: Schema::empty(),
         }),
-        spec,
+        spec: spec.clone(),
     };
-    for tree in [logical.display_tree(), physical.display_tree()] {
+    for tree in [spec.display_tree(&logical), physical.display_tree()] {
         assert!(tree.contains("format=bcol"));
         assert!(tree.contains("format_options=[\"access\", \"mode\"]"));
         assert!(!tree.contains("setting"));

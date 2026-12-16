@@ -71,7 +71,7 @@ fn inner_join(left: LogicalPlan, right: LogicalPlan, on: Vec<(Expr, Expr)>) -> L
         left: Box::new(left),
         right: Box::new(right),
         schema,
-        join_type: JoinType::Inner,
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
         on,
         filter: None,
     }
@@ -366,17 +366,11 @@ fn test_optimizer_rules_through_sink_preserve_output_and_prune_deep() {
     );
     spec.partition_by = vec!["c_mktsegment".into()];
     spec.options = SinkOptions::new().with_profile(ParquetEncoderProfile::FastQuery);
-    let sink = goose_ir::test_support::bind_test_plan(LogicalPlan::Sink {
-        input: Box::new(proj),
-        spec,
-    });
-    let LogicalPlan::Sink { input: orig_in, .. } = &sink else {
-        panic!("expected Sink");
-    };
-    let proj_schema = orig_in.schema();
+    let proj = goose_ir::test_support::bind_test_plan(proj);
+    let proj_schema = proj.schema();
 
-    let opt = Optimizer::new().optimize_with_trace(sink).unwrap();
-    let tree = opt.plan.display_tree();
+    let opt = Optimizer::new().optimize_with_trace(proj).unwrap();
+    let tree = spec.display_tree(&opt.plan);
     assert!(
         tree.contains("filters=[(o_totalprice > 150)]"),
         "constant filter must reach orders: {tree}"
@@ -390,12 +384,9 @@ fn test_optimizer_rules_through_sink_preserve_output_and_prune_deep() {
         "unused scan columns: {tree}"
     );
     insta::assert_snapshot!("sink_filter_projection", tree);
-    assert_eq!(opt.plan.schema(), SinkSpec::output_schema());
+    assert_eq!(SinkSpec::output_schema().len(), 4);
     // Sink input keeps both projected columns (o_orderkey, c_mktsegment)
-    let LogicalPlan::Sink { input, .. } = &opt.plan else {
-        panic!("expected Sink");
-    };
-    assert_eq!(input.schema(), proj_schema);
+    assert_eq!(opt.plan.schema(), proj_schema);
 }
 
 #[test]
@@ -604,7 +595,7 @@ fn common_subplans_defers_inner_joins_until_after_join_reorder() {
     let plan = goose_ir::test_support::bind_test_plan(LogicalPlan::Join {
         left: Box::new(left),
         right: Box::new(right),
-        join_type: JoinType::Cross,
+        kind: goose_ir::JoinKind::Regular(JoinType::Cross),
         on: vec![],
         filter: None,
         schema,

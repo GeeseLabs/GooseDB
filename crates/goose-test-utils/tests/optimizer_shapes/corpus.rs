@@ -167,8 +167,14 @@ fn operator_name(plan: &LogicalPlan) -> &'static str {
     match plan {
         LogicalPlan::TableScan(_) => "TableScan",
         LogicalPlan::WithCtes { .. } => "WithCtes",
-        LogicalPlan::Join { .. } => "Join",
-        LogicalPlan::AsofJoin { .. } => "AsofJoin",
+        LogicalPlan::Join {
+            kind: goose_ir::JoinKind::Regular(_),
+            ..
+        } => "Join",
+        LogicalPlan::Join {
+            kind: goose_ir::JoinKind::Asof(_),
+            ..
+        } => "AsofJoin",
         LogicalPlan::SetOperation { .. } => "SetOperation",
         LogicalPlan::Union { .. } => "Union",
         LogicalPlan::Filter { .. } => "Filter",
@@ -179,7 +185,6 @@ fn operator_name(plan: &LogicalPlan) -> &'static str {
         LogicalPlan::Aggregate { .. } => "Aggregate",
         LogicalPlan::Sort { .. } => "Sort",
         LogicalPlan::Limit { .. } => "Limit",
-        LogicalPlan::Sink { .. } => "Sink",
         LogicalPlan::CteRef { .. } => "CteRef",
         LogicalPlan::Values { .. } => "Values",
     }

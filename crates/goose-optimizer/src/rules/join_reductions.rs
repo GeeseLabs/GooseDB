@@ -118,7 +118,7 @@ fn pull_scalar_cross_above_aggregate(
     let LogicalPlan::Join {
         left,
         right,
-        join_type: JoinType::Cross,
+        kind: goose_ir::JoinKind::Regular(JoinType::Cross),
         on,
         filter: None,
         ..
@@ -240,7 +240,7 @@ fn pull_scalar_cross_above_aggregate(
     let cross = LogicalPlan::Join {
         left: Box::new(inner_agg),
         right: scalar.clone(),
-        join_type: JoinType::Cross,
+        kind: goose_ir::JoinKind::Regular(JoinType::Cross),
         on: vec![],
         filter: None,
         schema: cross_schema,
@@ -275,7 +275,7 @@ fn reduce(input: &LogicalPlan, predicate: &Expr) -> Option<LogicalPlan> {
     let LogicalPlan::Join {
         left,
         right,
-        join_type,
+        kind: goose_ir::JoinKind::Regular(join_type),
         on,
         filter: None,
         schema,
@@ -321,7 +321,7 @@ fn reduce(input: &LogicalPlan, predicate: &Expr) -> Option<LogicalPlan> {
             let anti = LogicalPlan::Join {
                 left: left.clone(),
                 right: right.clone(),
-                join_type: JoinType::LeftAnti,
+                kind: goose_ir::JoinKind::Regular(JoinType::LeftAnti),
                 on: on.clone(),
                 filter: None,
                 schema: ls.clone(),
@@ -376,7 +376,7 @@ fn reduce(input: &LogicalPlan, predicate: &Expr) -> Option<LogicalPlan> {
             let scalar = LogicalPlan::Join {
                 left: Box::new(LogicalPlan::one_row()),
                 right: right.clone(),
-                join_type: JoinType::Single,
+                kind: goose_ir::JoinKind::Regular(JoinType::Single),
                 on: vec![],
                 filter: None,
                 schema: Schema::new(vec![field.clone()]),
@@ -384,7 +384,7 @@ fn reduce(input: &LogicalPlan, predicate: &Expr) -> Option<LogicalPlan> {
             LogicalPlan::Join {
                 left: left.clone(),
                 right: Box::new(scalar),
-                join_type: JoinType::Inner,
+                kind: goose_ir::JoinKind::Regular(JoinType::Inner),
                 on: vec![(key, col_ref(field))],
                 filter: None,
                 schema: schema.clone(),
@@ -430,7 +430,7 @@ mod tests {
             right: Box::new(right),
             on: vec![(col("lk"), col("rk"))],
             filter: None,
-            join_type: JoinType::Left,
+            kind: goose_ir::JoinKind::Regular(JoinType::Left),
             schema,
         });
         let schema = join.schema();
@@ -443,7 +443,7 @@ mod tests {
         assert!(matches!(
             input.as_ref(),
             LogicalPlan::Join {
-                join_type: JoinType::LeftAnti,
+                kind: goose_ir::JoinKind::Regular(JoinType::LeftAnti),
                 ..
             }
         ));
@@ -476,7 +476,7 @@ mod tests {
             schema: fact.schema().merge(&scalar.schema()),
             left: Box::new(fact),
             right: Box::new(scalar),
-            join_type: JoinType::Cross,
+            kind: goose_ir::JoinKind::Regular(JoinType::Cross),
             on: vec![],
             filter: None,
         };
@@ -498,7 +498,7 @@ mod tests {
         };
         let LogicalPlan::Join {
             left,
-            join_type: JoinType::Cross,
+            kind: goose_ir::JoinKind::Regular(JoinType::Cross),
             ..
         } = input.as_ref()
         else {
@@ -525,7 +525,7 @@ mod tests {
                 schema,
                 left: Box::new(left),
                 right: Box::new(right),
-                join_type: JoinType::Left,
+                kind: goose_ir::JoinKind::Regular(JoinType::Left),
                 on: vec![(col(key), col(other))],
                 filter: None,
             }
@@ -560,7 +560,7 @@ mod tests {
                 schema: node.schema().merge(&next.schema()),
                 left: Box::new(node),
                 right: Box::new(next),
-                join_type: JoinType::Left,
+                kind: goose_ir::JoinKind::Regular(JoinType::Left),
                 on: vec![(col(format!("k{}", i - 1)), col(format!("k{i}")))],
                 filter: None,
             };
@@ -573,7 +573,11 @@ mod tests {
             .unwrap();
         assert!(changed);
         out.try_visit(&mut |p| {
-            if let LogicalPlan::Join { join_type, .. } = p {
+            if let LogicalPlan::Join {
+                kind: goose_ir::JoinKind::Regular(join_type),
+                ..
+            } = p
+            {
                 assert_eq!(*join_type, JoinType::Inner);
             }
             Ok::<_, ()>(())

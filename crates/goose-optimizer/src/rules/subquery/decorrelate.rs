@@ -90,7 +90,7 @@ impl Rewrite {
         let LogicalPlan::Join {
             left,
             right,
-            join_type,
+            kind: goose_ir::JoinKind::Regular(join_type),
             on,
             filter: condition,
             schema,
@@ -236,7 +236,7 @@ impl Rewrite {
         let joined = LogicalPlan::Join {
             left,
             right: Box::new(plan),
-            join_type: kind,
+            kind: goose_ir::JoinKind::Regular(kind),
             on: keys,
             filter: combine_conjunction(residual),
             schema: left_schema.merge(&right_schema),
@@ -380,7 +380,7 @@ impl Rewrite {
             LogicalPlan::Join {
                 left,
                 right,
-                join_type: jt @ (JoinType::Inner | JoinType::Cross),
+                kind: goose_ir::JoinKind::Regular(jt @ (JoinType::Inner | JoinType::Cross)),
                 on,
                 filter: residual,
                 ..
@@ -388,7 +388,7 @@ impl Rewrite {
             LogicalPlan::Join {
                 left,
                 right,
-                join_type,
+                kind: goose_ir::JoinKind::Regular(join_type),
                 on,
                 filter,
                 schema,
@@ -855,7 +855,7 @@ impl Rewrite {
         let plan = LogicalPlan::Join {
             left: Box::new(l.plan),
             right: Box::new(r.plan),
-            join_type,
+            kind: goose_ir::JoinKind::Regular(join_type),
             on: keys,
             filter: combine_conjunction(local),
             schema,
@@ -913,7 +913,7 @@ impl Rewrite {
         child.plan = LogicalPlan::Join {
             left: Box::new(child.plan),
             right: Box::new(right.take()),
-            join_type,
+            kind: goose_ir::JoinKind::Regular(join_type),
             on: std::mem::take(on),
             filter: filter.take(),
             schema: Schema::new(fields),

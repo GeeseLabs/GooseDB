@@ -56,7 +56,6 @@ impl OptimizerRule for ConstantFolding {
                     | LogicalPlan::CteRef { .. }
                     | LogicalPlan::Union { .. }
                     | LogicalPlan::SetOperation { .. }
-                    | LogicalPlan::Sink { .. }
             ) {
                 return Ok(Transformed::no(node));
             }

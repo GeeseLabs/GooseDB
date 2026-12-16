@@ -24,11 +24,13 @@ use crate::expr::Expr;
 use crate::expr::ScalarFunc;
 use crate::expr::UnaryOp;
 use crate::plan::AsofMatchOp;
+use crate::plan::JoinKind;
 use crate::plan::JoinType;
 use crate::plan::LogicalPlan;
 use crate::plan::ParquetEncoderProfile;
 use crate::plan::Partitioning;
 use crate::plan::SinkFormat;
+use crate::plan::SinkSpec;
 use crate::plan::SinkWriteMode;
 use crate::plan::SortExpr;
 
@@ -563,32 +565,25 @@ impl LogicalPlan {
                 .attr("groupBy", format!("[[{}]]", labels.list(group_exprs)))
                 .attr("aggr", format!("[[{}]]", labels.list(aggr_exprs))),
             Self::Join {
-                join_type,
-                on,
-                filter,
-                ..
-            } => ExplainNode::new("Join")
-                .attr("join_type", join_type)
-                .attr("on", keys(on))
-                .optional("filter", filter.as_ref().map(|e| labels.expr(e))),
-            Self::AsofJoin {
-                join_type,
-                on,
-                left_time,
-                right_time,
-                match_op,
-                ..
-            } => ExplainNode::new("AsofJoin")
-                .attr("join_type", format!("{join_type:?}"))
-                .attr("on", keys(on))
-                .attr(
-                    "match",
-                    format!(
-                        "{} {match_op} {}",
-                        labels.expr(left_time),
-                        labels.expr(right_time)
+                kind, on, filter, ..
+            } => match kind {
+                JoinKind::Regular(join_type) => ExplainNode::new("Join")
+                    .attr("join_type", join_type)
+                    .attr("on", keys(on))
+                    .optional("filter", filter.as_ref().map(|e| labels.expr(e))),
+                JoinKind::Asof(asof) => ExplainNode::new("AsofJoin")
+                    .attr("join_type", format!("{:?}", asof.join_type))
+                    .attr("on", keys(on))
+                    .attr(
+                        "match",
+                        format!(
+                            "{} {} {}",
+                            labels.expr(&asof.left_time),
+                            asof.match_op,
+                            labels.expr(&asof.right_time)
+                        ),
                     ),
-                ),
+            },
             Self::Sort { exprs, .. } => {
                 ExplainNode::new("Sort").attr("exprs", format!("[{}]", labels.sort(exprs)))
             }
@@ -657,44 +652,6 @@ impl LogicalPlan {
             Self::Values { rows, schema } => ExplainNode::new("Values")
                 .attr("rows", rows.len())
                 .attr("schema", schema),
-            Self::Sink { spec, .. } => {
-                let options = &spec.options;
-                ExplainNode::new("Sink")
-                    .attr("target", &spec.target_path)
-                    .attr("format", &spec.format)
-                    .attr("mode", spec.write_mode)
-                    .attr("profile", options.profile)
-                    .optional(
-                        "format_version",
-                        (spec.format == SinkFormat::Iceberg)
-                            .then(|| options.effective_iceberg_format_version()),
-                    )
-                    .optional("table", spec.table_name.as_ref())
-                    .sink_options(spec)
-                    .optional(
-                        "col_options",
-                        (!options.column_options.is_empty()).then(|| {
-                            let entries = options
-                                .column_options
-                                .iter()
-                                .map(|(name, opts)| {
-                                    format!(
-                                        "{name}: {}/{}",
-                                        opts.encoding.as_deref().unwrap_or("auto"),
-                                        opts.compression.as_deref().unwrap_or("default")
-                                    )
-                                })
-                                .collect::<Vec<_>>();
-                            format!("{{{}}}", entries.join(", "))
-                        }),
-                    )
-                    .optional(
-                        "format_options",
-                        (!options.format_options.is_empty()).then(|| {
-                            format!("{:?}", options.format_options.keys().collect::<Vec<_>>())
-                        }),
-                    )
-            }
         };
         node.children = self
             .children()
@@ -702,6 +659,55 @@ impl LogicalPlan {
             .map(|child| child.format_node(labels))
             .collect();
         node
+    }
+}
+
+impl SinkSpec {
+    /// Wrap a child explain tree under a top-level `Sink` header.
+    pub fn explain_node(&self, child: ExplainNode) -> ExplainNode {
+        let options = &self.options;
+        let mut node = ExplainNode::new("Sink")
+            .attr("target", &self.target_path)
+            .attr("format", &self.format)
+            .attr("mode", self.write_mode)
+            .attr("profile", options.profile)
+            .optional(
+                "format_version",
+                (self.format == SinkFormat::Iceberg)
+                    .then(|| options.effective_iceberg_format_version()),
+            )
+            .optional("table", self.table_name.as_ref())
+            .sink_options(self)
+            .optional(
+                "col_options",
+                (!options.column_options.is_empty()).then(|| {
+                    let entries = options
+                        .column_options
+                        .iter()
+                        .map(|(name, opts)| {
+                            format!(
+                                "{name}: {}/{}",
+                                opts.encoding.as_deref().unwrap_or("auto"),
+                                opts.compression.as_deref().unwrap_or("default")
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    format!("{{{}}}", entries.join(", "))
+                }),
+            )
+            .optional(
+                "format_options",
+                (!options.format_options.is_empty())
+                    .then(|| format!("{:?}", options.format_options.keys().collect::<Vec<_>>())),
+            );
+        node.children = vec![child];
+        node
+    }
+
+    /// Format a top-level sink statement together with its input plan as a text tree.
+    pub fn display_tree(&self, input: &LogicalPlan) -> String {
+        self.explain_node(input.explain_tree())
+            .render(ExplainFormat::Text)
     }
 }
 

@@ -361,7 +361,7 @@ mod tests {
             let join = LogicalPlan::Join {
                 left: Box::new(l),
                 right: Box::new(r),
-                join_type: jt,
+                kind: goose_ir::JoinKind::Regular(jt),
                 on: vec![],
                 filter: None,
                 schema,

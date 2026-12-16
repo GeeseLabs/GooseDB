@@ -122,7 +122,7 @@ fn join(l: L, r: L, kind: JoinType) -> L {
     L::Join {
         left: Box::new(l),
         right: Box::new(r),
-        join_type: kind,
+        kind: goose_ir::JoinKind::Regular(kind),
         on: vec![(col(&ls.field(0).name), col(&rs.field(0).name))],
         filter: None,
         schema,
@@ -1428,7 +1428,7 @@ fn orients_local_builds_by_outer_cost_and_inner_memory_pressure() {
             l_schema.clone(),
         ))),
         right: Box::new(L::TableScan(TableScanSpec::new("big_r", r_schema.clone()))),
-        join_type: JoinType::Left,
+        kind: goose_ir::JoinKind::Regular(JoinType::Left),
         on: vec![(col("lk"), col("rk"))],
         filter: None,
         schema: l_schema.merge(&r_schema),
@@ -1441,7 +1441,11 @@ fn orients_local_builds_by_outer_cost_and_inner_memory_pressure() {
         tree.contains("HashJoinExec (Right)"),
         "expected Left -> Right flip when left << right:\n{tree}"
     );
-    let L::Join { join_type, .. } = &mut logical else {
+    let L::Join {
+        kind: goose_ir::JoinKind::Regular(join_type),
+        ..
+    } = &mut logical
+    else {
         unreachable!()
     };
     *join_type = JoinType::Inner;
@@ -2389,7 +2393,7 @@ fn filtered_superset_pk_join_does_not_broadcast_while_base_scan_broadcasts() {
     let sales_date = L::Join {
         left: Box::new(sales_scan.clone()),
         right: Box::new(L::TableScan(date_scan)),
-        join_type: JoinType::Inner,
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
         on: vec![(col("ss_date_sk"), col("d_date_sk"))],
         filter: None,
         schema: sales_date_schema.clone(),
@@ -2408,7 +2412,7 @@ fn filtered_superset_pk_join_does_not_broadcast_while_base_scan_broadcasts() {
             "customer",
             cust_schema.clone(),
         ))),
-        join_type: JoinType::Inner,
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
         on: vec![(col("ss_cust_sk"), col("c_cust_sk"))],
         filter: None,
         schema: outer_schema,
@@ -2438,7 +2442,7 @@ fn filtered_superset_pk_join_does_not_broadcast_while_base_scan_broadcasts() {
     let item_join = L::Join {
         left: Box::new(sales_scan),
         right: Box::new(L::TableScan(TableScanSpec::new("item", item_schema))),
-        join_type: JoinType::Inner,
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
         on: vec![(col("ss_item_sk"), col("i_item_sk"))],
         filter: None,
         schema: item_join_schema,
@@ -2508,7 +2512,7 @@ fn multi_key_join_aligns_on_preferred_high_ndv_subset_and_elides_agg_exchange() 
             "returns",
             ret_schema.clone(),
         ))),
-        join_type: JoinType::LeftAnti,
+        kind: goose_ir::JoinKind::Regular(JoinType::LeftAnti),
         on: vec![
             (col("ss_ticket"), col("sr_ticket")),
             (col("ss_item"), col("sr_item")),
@@ -2558,7 +2562,7 @@ fn multi_key_join_aligns_on_preferred_high_ndv_subset_and_elides_agg_exchange() 
             sales_schema.clone(),
         ))),
         right: Box::new(L::TableScan(TableScanSpec::new("returns", ret_schema))),
-        join_type: JoinType::LeftAnti,
+        kind: goose_ir::JoinKind::Regular(JoinType::LeftAnti),
         on: vec![
             (col("ss_ticket"), col("sr_ticket")),
             (col("ss_year"), col("sr_year")),
@@ -2699,7 +2703,7 @@ fn shared_cte_union_infers_join_key_preference_and_colocates_self_join() {
         body: Box::new(L::Join {
             left: Box::new(ref_a),
             right: Box::new(ref_b),
-            join_type: JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
             on: vec![(col("cid"), col("cid"))],
             filter: None,
             schema: body_schema,
@@ -3258,7 +3262,7 @@ fn small_preserved_semi_join_builds_the_preserved_rows() {
             l_schema.clone(),
         ))),
         right: Box::new(L::TableScan(TableScanSpec::new("big_r", r_schema.clone()))),
-        join_type: JoinType::LeftSemi,
+        kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi),
         on: vec![(col("lk"), col("rk"))],
         filter,
         schema: l_schema.clone(),
@@ -3423,7 +3427,7 @@ fn local_inner_join_flips_wide_right_subtree_onto_narrow_left_build() {
             "dim_t",
             dim_schema.clone(),
         ))),
-        join_type: JoinType::Inner,
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
         on: vec![(col("lk"), col("dk"))],
         filter: None,
         schema: left_schema.merge(&dim_schema),
@@ -3438,7 +3442,7 @@ fn local_inner_join_flips_wide_right_subtree_onto_narrow_left_build() {
     let logical = bind_test_plan(LogicalPlan::Join {
         left: Box::new(left_proj),
         right: Box::new(right_sub),
-        join_type: JoinType::Inner,
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
         on: vec![(col("lk"), col("rk"))],
         filter: None,
         schema: top_schema.clone(),
@@ -3513,7 +3517,7 @@ fn logical_join(
     L::Join {
         left: Box::new(left),
         right: Box::new(right),
-        join_type,
+        kind: goose_ir::JoinKind::Regular(join_type),
         on,
         filter,
         schema,
@@ -3852,10 +3856,7 @@ fn partitioned_sink_hashes_rows_by_partition_columns() {
         let mut spec = SinkSpec::new(target, format, SinkWriteMode::Overwrite);
         spec.partition_by = partition_by.iter().map(|c| c.to_string()).collect();
         let plan = PhysicalPlanner::new(&cfg, &catalog)
-            .plan(&L::Sink {
-                input: Box::new(input.clone()),
-                spec,
-            })
+            .plan_sink(input, &spec)
             .unwrap();
         let PhysicalPlan::Sink { input, .. } = plan else {
             panic!("expected sink root")
@@ -4800,7 +4801,7 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
         body: Box::new(L::Join {
             left: Box::new(alias_ref(1, &base_schema, "a")),
             right: Box::new(alias_ref(1, &base_schema, "b")),
-            join_type: JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
             on: vec![(col("b_k1"), col("b_k1"))],
             filter: None,
             schema: base_schema
@@ -4860,13 +4861,13 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
                     "big_probe",
                     big_schema.clone(),
                 ))),
-                join_type: JoinType::Inner,
+                kind: goose_ir::JoinKind::Regular(JoinType::Inner),
                 on: vec![(col("b_k1"), col("p_k1")), (col("b_k2"), col("p_k2"))],
                 filter: None,
                 schema: base_schema.merge(&big_schema),
             }),
             right: Box::new(consumer_agg),
-            join_type: JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
             on: vec![(col("b_k1"), col("b_k1"))],
             filter: None,
             schema: base_schema.merge(&big_schema).merge(&subset_agg_schema),
@@ -4969,7 +4970,7 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
         input: Box::new(L::Join {
             left: Box::new(tiny_k1("t1", 1, 2)),
             right: Box::new(tiny_k1("t2", 2, 2)),
-            join_type: JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
             on: vec![(col("p_k1"), col("p_k1"))],
             filter: None,
             schema: k1_pair_schema,
@@ -5003,7 +5004,7 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
         body: Box::new(L::Join {
             left: Box::new(k1_pair),
             right: Box::new(big_k2),
-            join_type: JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
             on: vec![(col("t1_k2"), col("p_k2"))],
             filter: None,
             schema: k1_pair_proj_schema.merge(&big_k2_schema),
@@ -5044,7 +5045,7 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
         body: Box::new(L::Join {
             left: Box::new(filtered_ref("f1", 1)),
             right: Box::new(filtered_ref("f2", 2)),
-            join_type: JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
             on: vec![(col("p_k1"), col("p_k1"))],
             filter: None,
             schema: big_schema
@@ -5087,7 +5088,7 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
             id: 5,
             schema: small_schema.clone(),
         }),
-        join_type: JoinType::Inner,
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
         on: vec![(col("p_k1"), col("d_k1"))],
         filter: None,
         schema: big_schema.merge(&small_schema),
@@ -5104,7 +5105,7 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
                 id: 5,
                 schema: small_schema.clone(),
             }),
-            join_type: JoinType::Left,
+            kind: goose_ir::JoinKind::Regular(JoinType::Left),
             on: vec![(col("p_k2"), col("d_k2"))],
             filter: None,
             schema: big_schema.merge(&small_schema).merge(&small_schema),
@@ -5139,7 +5140,7 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
         body: Box::new(L::Join {
             left: Box::new(alias_ref(6, &small_schema, "probe_cte")),
             right: Box::new(alias_ref(6, &small_schema, "build_cte")),
-            join_type: JoinType::Left,
+            kind: goose_ir::JoinKind::Regular(JoinType::Left),
             on: vec![(col("d_k1"), col("d_k1"))],
             filter: None,
             schema: small_schema
@@ -5200,13 +5201,13 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
                     big_schema.clone(),
                 ))),
                 right: Box::new(filtered_build(7, 1)),
-                join_type: JoinType::Inner,
+                kind: goose_ir::JoinKind::Regular(JoinType::Inner),
                 on: vec![(col("p_k1"), col("d_k1"))],
                 filter: None,
                 schema: big_schema.merge(&small_schema),
             }),
             right: Box::new(filtered_build(7, 2)),
-            join_type: JoinType::Left,
+            kind: goose_ir::JoinKind::Regular(JoinType::Left),
             on: vec![(col("p_k2"), col("d_k2"))],
             filter: None,
             schema: big_schema.merge(&small_schema).merge(&small_schema),
@@ -5269,7 +5270,7 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
                     id: 8,
                     schema: small_schema.clone(),
                 }),
-                join_type: JoinType::Inner,
+                kind: goose_ir::JoinKind::Regular(JoinType::Inner),
                 on: vec![(col("p_k1"), col("d_k1"))],
                 filter: None,
                 schema: hashed_probe_schema.merge(&small_schema),
@@ -5278,7 +5279,7 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
                 id: 8,
                 schema: small_schema.clone(),
             }),
-            join_type: JoinType::Left,
+            kind: goose_ir::JoinKind::Regular(JoinType::Left),
             on: vec![(col("p_k2"), col("d_k2"))],
             filter: None,
             schema: hashed_probe_schema
@@ -5327,7 +5328,7 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
                     "big_probe",
                     big_schema.clone(),
                 ))),
-                join_type: JoinType::Inner,
+                kind: goose_ir::JoinKind::Regular(JoinType::Inner),
                 on: vec![(col("b_bool"), col("p_bool")), (col("b_k2"), col("p_k2"))],
                 filter: None,
                 schema: base_schema.merge(&big_schema),
@@ -5342,7 +5343,7 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
                 default_groups: vec![],
                 schema: skew_agg_schema.clone(),
             }),
-            join_type: JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
             on: vec![(col("b_k3"), col("b_k3"))],
             filter: None,
             schema: base_schema.merge(&big_schema).merge(&skew_agg_schema),
@@ -5445,7 +5446,7 @@ fn ssa_cte_ref_prune_remaps_hash_partitioning_for_verify() {
         body: Box::new(L::Join {
             left: Box::new(left),
             right: Box::new(right),
-            join_type: JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
             on: vec![(c1_k, c2_k)],
             filter: None,
             schema: join_schema,

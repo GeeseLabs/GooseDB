@@ -109,10 +109,12 @@ pub use expr::split_conjunction;
 pub use expr::sum;
 pub use expr::try_cast;
 pub use expr::unary;
+pub use plan::AsofJoinSpec;
 pub use plan::AsofJoinType;
 pub use plan::AsofMatchOp;
 pub use plan::ColumnWriteOptions;
 pub use plan::CteDef;
+pub use plan::JoinKind;
 pub use plan::JoinType;
 pub use plan::LogicalPlan;
 pub use plan::ParquetEncoderProfile;
@@ -363,24 +365,17 @@ mod tests {
             .with_profile(ParquetEncoderProfile::CompactArchive)
             .with_compression("zstd");
 
-        let sink = LogicalPlan::Sink {
-            input: Box::new(scan.clone()),
-            spec: spec.clone(),
-        };
-        assert_eq!(sink.schema(), SinkSpec::output_schema());
-        assert_eq!(sink.schema().len(), 4);
-        assert_eq!(sink.schema().field(0).name, "rows_written");
-        assert_eq!(sink.schema().field(3).name, "target");
-        assert_eq!(sink.children().len(), 1);
+        let summary = SinkSpec::output_schema();
+        assert_eq!(summary.len(), 4);
+        assert_eq!(summary.field(0).name, "rows_written");
+        assert_eq!(summary.field(3).name, "target");
 
         let filtered = LogicalPlan::Filter {
             input: Box::new(scan),
             predicate: col("qty").gt(lit(5_i32)),
         };
-        let replaced = sink.with_new_children(vec![filtered]).unwrap();
-        assert_eq!(replaced.children().len(), 1);
 
-        let rewritten = transform_plan_up(replaced, &mut |mut node| match &mut node {
+        let rewritten = transform_plan_up(filtered, &mut |mut node| match &mut node {
             LogicalPlan::TableScan(ts) => {
                 ts.limit = Some(100);
                 Ok(Transformed::yes(node))
@@ -389,7 +384,7 @@ mod tests {
         })
         .unwrap();
         assert!(rewritten.transformed);
-        let tree = rewritten.data.display_tree();
+        let tree = spec.display_tree(&rewritten.data);
         assert!(tree.contains("Sink: target='/tmp/out.parquet', format=Parquet, mode=Overwrite, profile=CompactArchive"));
         assert!(tree.contains("table=enriched"));
         assert!(tree.contains("partition_by=[shipdate]"));

@@ -14,7 +14,6 @@
 
 use std::sync::Arc;
 
-use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::SinkFormat;
 use goose_ir::SinkSpec;
@@ -80,11 +79,12 @@ impl SessionContext {
                 location,
                 format,
                 format_version,
-                mut options,
+                options,
                 or_replace,
                 if_not_exists,
                 ..
             } => {
+                let mut options = *options;
                 let msg = if temporary {
                     let mode = if or_replace {
                         goose_ir::SinkWriteMode::Overwrite
@@ -408,10 +408,9 @@ impl SessionContext {
             SqlStatement::DropTable { name, .. } | SqlStatement::CreateTable { name, .. } => {
                 Some(name.as_str())
             }
-            SqlStatement::Query(LogicalPlan::Sink { spec, .. })
+            SqlStatement::Sink { spec, .. }
             | SqlStatement::Explain {
-                plan: LogicalPlan::Sink { spec, .. },
-                ..
+                sink: Some(spec), ..
             } => spec.table_name.as_deref(),
             _ => None,
         };
@@ -424,10 +423,9 @@ impl SessionContext {
                 temporary: false,
                 ..
             } => Some(name.as_str()),
-            SqlStatement::Query(LogicalPlan::Sink { spec, .. })
+            SqlStatement::Sink { spec, .. }
             | SqlStatement::Explain {
-                plan: LogicalPlan::Sink { spec, .. },
-                ..
+                sink: Some(spec), ..
             } if spec.format != SinkFormat::Memory => spec.table_name.as_deref(),
             _ => None,
         };
@@ -445,9 +443,10 @@ impl SessionContext {
                     .map_err(DataFrameError::from)?;
                 Self::validate_storage_options(format, options, schema, false)?;
             }
-            SqlStatement::Query(LogicalPlan::Sink { spec, input })
+            SqlStatement::Sink { spec, input }
             | SqlStatement::Explain {
-                plan: LogicalPlan::Sink { spec, input },
+                plan: input,
+                sink: Some(spec),
                 ..
             } => {
                 spec.options
@@ -469,33 +468,17 @@ impl SessionContext {
             SqlStatement::CreateTable {
                 temporary: true, ..
             } => (),
-            SqlStatement::Query(LogicalPlan::Sink { spec, .. })
+            SqlStatement::Sink { spec, .. }
             | SqlStatement::Explain {
-                plan: LogicalPlan::Sink { spec, .. },
-                ..
+                sink: Some(spec), ..
             } if spec.format == SinkFormat::Memory => (),
-            SqlStatement::CreateTable { location, .. }
-            | SqlStatement::Query(LogicalPlan::Sink {
-                spec:
-                    SinkSpec {
-                        target_path: location,
-                        ..
-                    },
-                ..
-            })
+            SqlStatement::CreateTable { location, .. } => check(location)?,
+            SqlStatement::Sink { spec, .. }
             | SqlStatement::Explain {
-                plan:
-                    LogicalPlan::Sink {
-                        spec:
-                            SinkSpec {
-                                target_path: location,
-                                ..
-                            },
-                        ..
-                    },
+                sink: Some(spec),
                 analyze: true,
                 ..
-            } => check(location)?,
+            } => check(&spec.target_path)?,
             _ => {}
         }
         Ok(())

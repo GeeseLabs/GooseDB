@@ -252,7 +252,7 @@ fn aggregate_fusion_factors_common_conjuncts_and_preserves_partial_overlap() {
         count_nodes(&optimized, |p| matches!(
             p,
             LogicalPlan::Join {
-                join_type: JoinType::Inner,
+                kind: goose_ir::JoinKind::Regular(JoinType::Inner),
                 on,
                 ..
             } if !on.is_empty()
@@ -360,7 +360,7 @@ fn anti_moves_through_computed_projection_to_owning_input_and_stabilizes() {
         panic!("project")
     };
     assert!(
-        matches!(input.as_ref(),LogicalPlan::Join{left,..} if matches!(left.as_ref(),LogicalPlan::Join{join_type:JoinType::LeftAnti,..}))
+        matches!(input.as_ref(),LogicalPlan::Join{left,..} if matches!(left.as_ref(),LogicalPlan::Join{kind: goose_ir::JoinKind::Regular(JoinType::LeftAnti),..}))
     );
     assert_eq!(rule.optimize(out.clone()).unwrap(), (out, false));
 }
@@ -583,7 +583,7 @@ fn sparse_unfiltered_anti_build_allows_the_selective_inner_join_first() {
         panic!("restore original output")
     };
     assert!(
-        matches!(input.as_ref(),LogicalPlan::Join{left,join_type:JoinType::LeftAnti,..} if matches!(left.as_ref(),LogicalPlan::Join{join_type:JoinType::Inner,..}))
+        matches!(input.as_ref(),LogicalPlan::Join{left,kind: goose_ir::JoinKind::Regular(JoinType::LeftAnti),..} if matches!(left.as_ref(),LogicalPlan::Join{kind: goose_ir::JoinKind::Regular(JoinType::Inner),..}))
     );
     assert_eq!(rule.optimize(next.clone()).unwrap(), (next, false));
 }
@@ -668,7 +668,7 @@ fn inner_below_left_preserves_fields_and_rebinds_only_preserved_columns() {
         vec!["a.k", "a.v", "b.k", "c.k"]
     );
     let LogicalPlan::Join {
-        join_type: JoinType::Left,
+        kind: goose_ir::JoinKind::Regular(JoinType::Left),
         left,
         filter,
         ..
@@ -681,7 +681,7 @@ fn inner_below_left_preserves_fields_and_rebinds_only_preserved_columns() {
         Some("(a.v > b.k)".into())
     );
     assert!(
-        matches!(left.as_ref(), LogicalPlan::Join { join_type: JoinType::Inner, on, .. } if on.len() == 1 && on[0].0.to_string() == "a.k" && on[0].1.to_string() == "c.k")
+        matches!(left.as_ref(), LogicalPlan::Join { kind: goose_ir::JoinKind::Regular(JoinType::Inner), on, .. } if on.len() == 1 && on[0].0.to_string() == "a.k" && on[0].1.to_string() == "c.k")
     );
     // Strengthening may independently make a null-rejecting join inner. Neither
     // the B-dependent key nor residual can be pushed through the outer join.

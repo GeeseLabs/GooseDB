@@ -95,7 +95,7 @@ impl Rewrite {
         *input = LogicalPlan::Join {
             left: Box::new(input.take()),
             right: Box::new(summary),
-            join_type: JoinType::Cross,
+            kind: goose_ir::JoinKind::Regular(JoinType::Cross),
             on: vec![],
             filter: None,
             schema: joined,

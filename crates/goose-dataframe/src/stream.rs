@@ -27,6 +27,7 @@ use goose_exec::PhysicalPlanner;
 use goose_exec::metrics::CardinalitySummary;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
+use goose_ir::SinkSpec;
 use goose_ir::StatisticsProvider;
 use goose_ir::display::ExplainFormat;
 use goose_ir::display::ExplainNode;
@@ -41,6 +42,7 @@ use crate::SessionContext;
 pub(crate) struct PlannedQuery<'a> {
     pub(crate) ctx: &'a SessionContext,
     pub(crate) plan: LogicalPlan,
+    pub(crate) sink: Option<SinkSpec>,
 }
 
 /// Pull-based query result. Dropping the stream cancels any active local producer.
@@ -215,13 +217,17 @@ impl SessionContext {
         analyze: bool,
     ) -> exn::Result<(Vec<PricedSubset>, Option<CardinalitySummary>), DataFrameError> {
         let _context = self.enter_context();
-        let crate::context::StatementPlan { plan, state } = self.query_logical_plan(sql)?;
-        if matches!(plan, LogicalPlan::Sink { .. }) {
+        let crate::context::StatementPlan { plan, sink, state } = self.query_logical_plan(sql)?;
+        if sink.is_some() {
             exn::bail!(DataFrameError::invalid_sql(
                 "Join assessment requires a read-only query"
             ));
         }
-        let query = PlannedQuery { ctx: self, plan };
+        let query = PlannedQuery {
+            ctx: self,
+            plan,
+            sink: None,
+        };
         let result = query.optimization_trace()?;
         let summary = if analyze {
             let (physical, catalog) = self.plan_optimized(&result.plan, false)?;
@@ -241,10 +247,22 @@ impl SessionContext {
         opt: &LogicalPlan,
         schema_only: bool,
     ) -> exn::Result<(PhysicalPlan, SourceCatalog), DataFrameError> {
+        self.plan_optimized_with_sink(opt, None, schema_only)
+    }
+
+    pub(crate) fn plan_optimized_with_sink(
+        &self,
+        opt: &LogicalPlan,
+        sink: Option<&SinkSpec>,
+        schema_only: bool,
+    ) -> exn::Result<(PhysicalPlan, SourceCatalog), DataFrameError> {
         let catalog = self.catalog_for_plan_tables(&opt.referenced_tables(), schema_only)?;
-        let physical = PhysicalPlanner::new_with_stats(self.config(), &catalog, Some(self))
-            .plan(opt)
-            .map_err(DataFrameError::from_exec)?;
+        let planner = PhysicalPlanner::new_with_stats(self.config(), &catalog, Some(self));
+        let physical = match sink {
+            Some(spec) => planner.plan_sink(opt, spec),
+            None => planner.plan(opt),
+        }
+        .map_err(DataFrameError::from_exec)?;
         Ok((physical, catalog))
     }
 
@@ -269,7 +287,11 @@ impl SessionContext {
 
 impl PlannedQuery<'_> {
     pub(crate) fn schema(&self) -> Schema {
-        self.plan.schema()
+        if self.sink.is_some() {
+            SinkSpec::output_schema()
+        } else {
+            self.plan.schema()
+        }
     }
     pub fn optimization_trace(&self) -> exn::Result<OptimizationResult, DataFrameError> {
         self.ctx.prepare_statistics(&self.plan)?;
@@ -295,7 +317,7 @@ impl PlannedQuery<'_> {
         let catalog = self.ctx.catalog_for_plan_tables(&tables, true)?;
         let (physical, choices) =
             PhysicalPlanner::new_with_stats(self.ctx.config(), &catalog, Some(self.ctx))
-                .plan_with_choices(&opt, 1, true)
+                .plan_optional_sink_with_choices(&opt, self.sink.as_ref(), 1, true)
                 .map_err(DataFrameError::from_exec)?;
         let pruning = physical
             .scan_pruning(&catalog)
@@ -318,9 +340,13 @@ impl PlannedQuery<'_> {
                 let _ = write!(text, " bytes={bytes}");
             }
         }
+        let wrap_sink = |node: ExplainNode| match self.sink.as_ref() {
+            Some(spec) => spec.explain_node(node),
+            None => node,
+        };
         let tree = ExplainNode::plans(
-            verbose.then(|| self.plan.explain_tree()),
-            opt.explain_tree(),
+            verbose.then(|| wrap_sink(self.plan.explain_tree())),
+            wrap_sink(opt.explain_tree()),
             physical.explain_tree(&pruning),
         )
         .optional("optimization_trace", trace)
@@ -337,10 +363,15 @@ impl PlannedQuery<'_> {
         state: Option<&crate::context::StatementState>,
     ) -> exn::Result<(Vec<RowVector>, ExecutionProfile), DataFrameError> {
         let _context = self.ctx.enter_context();
-        let sink = crate::context::logical_sink(&self.plan);
-        self.ctx.with_statement_config(state, sink, |config| {
+        let sink_meta = self
+            .sink
+            .as_ref()
+            .map(|spec| (spec.clone(), self.plan.schema()));
+        self.ctx.with_statement_config(state, sink_meta, |config| {
             let logical = self.ctx.optimize_owned_plan(self.plan)?;
-            let (phys, catalog) = self.ctx.plan_optimized(&logical, false)?;
+            let (phys, catalog) =
+                self.ctx
+                    .plan_optimized_with_sink(&logical, self.sink.as_ref(), false)?;
             self.ctx
                 .execute_physical_with_catalog(config, &phys, catalog)
         })
