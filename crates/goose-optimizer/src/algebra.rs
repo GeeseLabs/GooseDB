@@ -188,6 +188,19 @@ pub(crate) type Scope = HashMap<u64, LogicalProperties>;
 /// Only infallible CTE producers are present. A consumer must also replay safely.
 pub(crate) type SafeCtes = HashMap<u64, Arc<Schema>>;
 
+pub(crate) fn restore_scope<V>(map: &mut HashMap<u64, V>, undo: Vec<(u64, Option<V>)>) {
+    for (id, prev) in undo.into_iter().rev() {
+        match prev {
+            Some(v) => {
+                map.insert(id, v);
+            }
+            None => {
+                map.remove(&id);
+            }
+        }
+    }
+}
+
 pub(crate) fn safe_replay(producer: &Schema, consumer: &Schema) -> bool {
     producer == consumer
         || cte_replay_slots(producer, consumer)
@@ -340,16 +353,7 @@ pub(crate) fn plan_is_structurally_infallible(plan: &LogicalPlan, cte_safe: &mut
             }
         }
         let body_safe = plan_is_structurally_infallible(body, cte_safe);
-        for (id, prev) in undo.into_iter().rev() {
-            match prev {
-                Some(v) => {
-                    cte_safe.insert(id, v);
-                }
-                None => {
-                    cte_safe.remove(&id);
-                }
-            }
-        }
+        restore_scope(cte_safe, undo);
         return safe && body_safe;
     }
     node_is_structurally_infallible(plan, cte_safe)
@@ -437,16 +441,7 @@ impl CteBlockAnalysis {
                     }
                 }
                 let body_safe = pass1_safe(body, in_subquery, cte_safe, node_safe, subquery_nodes);
-                for (id, prev) in undo.into_iter().rev() {
-                    match prev {
-                        Some(v) => {
-                            cte_safe.insert(id, v);
-                        }
-                        None => {
-                            cte_safe.remove(&id);
-                        }
-                    }
-                }
+                restore_scope(cte_safe, undo);
                 let total = safe && body_safe;
                 node_safe.insert(ptr, total);
                 return total;
@@ -779,16 +774,7 @@ impl CteBlockAnalysis {
                 scope.insert(def.id, props);
             }
             let body_safe = self.is_safe_plan(body, scope);
-            for (id, prev) in undo.into_iter().rev() {
-                match prev {
-                    Some(p) => {
-                        scope.insert(id, p);
-                    }
-                    None => {
-                        scope.remove(&id);
-                    }
-                }
-            }
+            restore_scope(scope, undo);
             all_safe && body_safe
         } else if let LogicalPlan::Filter { input, predicate } = plan {
             expr_is_infallible(predicate, Some(&input.schema_ref()))

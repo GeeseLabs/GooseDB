@@ -1,0 +1,112 @@
+---
+source: crates/goose-optimizer/tests/transform_trace.rs
+expression: rendered
+---
+== Initial Logical Plan == [verify: ok]
+Project: [k1, (tag_l + 1) AS next_tag, cnt]
+│ facts: fallible, unique=[(k1)], const={next_tag=8}, not_null=[k1, next_tag, cnt]
+└─ Aggregate: groupBy=[[k1, tag_l]], aggr=[[COUNT(*) AS cnt]]
+   │ facts: fallible, unique=[(k1)], const={tag_l=7}, not_null=[k1, tag_l, cnt]
+   └─ Join (Inner): on=[k1 = k2, tag_l = tag_r]
+      │ facts: const={tag_l=7, tag_r=7}, not_null=[k1, tag_l, k2, tag_r], equiv=[[k1, k2], [tag_l, tag_r]]
+      ├─ Filter: (tag_l = 7)
+      │  │ facts: const={tag_l=7}, not_null=[tag_l]
+      │  └─ TableScan: orders projection=[*]
+      └─ Filter: (tag_r = 7)
+         │ facts: const={tag_r=7}, not_null=[tag_r]
+         └─ TableScan: dim projection=[*]
+
+== Optimization Passes ==
+[main iter 0] EquivalencePropagation (APPLIED) [verify: ok]
+Project: [k1, (7 + 1) AS next_tag, cnt]
+│ facts: fallible, unique=[(k1)], const={next_tag=8}, not_null=[k1, next_tag, cnt]
+└─ Project: [k1, 7 AS tag_l, cnt]
+   │ facts: fallible, unique=[(k1)], const={tag_l=7}, not_null=[k1, tag_l, cnt]
+   └─ Aggregate: groupBy=[[k1]], aggr=[[COUNT(*) AS cnt]]
+      │ facts: fallible, unique=[(k1)], not_null=[k1, cnt]
+      └─ Join (Inner): on=[k1 = k2]
+         │ facts: const={tag_l=7, tag_r=7}, not_null=[k1, tag_l, k2, tag_r], equiv=[[k1, k2]]
+         ├─ Filter: (tag_l = 7)
+         │  │ facts: const={tag_l=7}, not_null=[tag_l]
+         │  └─ TableScan: orders projection=[*]
+         └─ Filter: (tag_r = 7)
+            │ facts: const={tag_r=7}, not_null=[tag_r]
+            └─ TableScan: dim projection=[*]
+[main iter 0] PredicatePushdown (APPLIED) [verify: ok]
+Project: [k1, (7 + 1) AS next_tag, cnt]
+│ facts: fallible, unique=[(k1)], const={next_tag=8}, not_null=[k1, next_tag, cnt]
+└─ Project: [k1, 7 AS tag_l, cnt]
+   │ facts: fallible, unique=[(k1)], const={tag_l=7}, not_null=[k1, tag_l, cnt]
+   └─ Aggregate: groupBy=[[k1]], aggr=[[COUNT(*) AS cnt]]
+      │ facts: fallible, unique=[(k1)], not_null=[k1, cnt]
+      └─ Join (Inner): on=[k1 = k2]
+         │ facts: const={tag_l=7, tag_r=7}, not_null=[k1, tag_l, k2, tag_r], equiv=[[k1, k2]]
+         ├─ Filter: (tag_l = 7)
+         │  │ facts: const={tag_l=7}, not_null=[tag_l]
+         │  └─ TableScan: orders projection=[*], filters=[(tag_l = 7)]
+         └─ Filter: (tag_r = 7)
+            │ facts: const={tag_r=7}, not_null=[tag_r]
+            └─ TableScan: dim projection=[*], filters=[(tag_r = 7)]
+[main iter 0] ProjectionPruning (APPLIED) [verify: ok]
+Project: [k1, (7 + 1) AS next_tag, cnt]
+│ facts: fallible, unique=[(k1)], const={next_tag=8}, not_null=[k1, next_tag, cnt]
+└─ Project: [k1, cnt]
+   │ facts: fallible, unique=[(k1)], not_null=[k1, cnt]
+   └─ Aggregate: groupBy=[[k1]], aggr=[[COUNT(*) AS cnt]]
+      │ facts: fallible, unique=[(k1)], not_null=[k1, cnt]
+      └─ Join (Inner): on=[k1 = k2]
+         │ facts: const={tag_l=7, tag_r=7}, not_null=[k1, tag_l, k2, tag_r], equiv=[[k1, k2]]
+         ├─ Filter: (tag_l = 7)
+         │  │ facts: const={tag_l=7}, not_null=[tag_l]
+         │  └─ TableScan: orders projection=[k1, tag_l], filters=[(tag_l = 7)]
+         └─ Filter: (tag_r = 7)
+            │ facts: const={tag_r=7}, not_null=[tag_r]
+            └─ TableScan: dim projection=[*], filters=[(tag_r = 7)]
+[main iter 0] RedundantElimination (APPLIED) [verify: ok]
+Project: [k1, (7 + 1) AS next_tag, cnt]
+│ facts: fallible, unique=[(k1)], const={next_tag=8}, not_null=[k1, next_tag, cnt]
+└─ Aggregate: groupBy=[[k1]], aggr=[[COUNT(*) AS cnt]]
+   │ facts: fallible, unique=[(k1)], not_null=[k1, cnt]
+   └─ Join (Inner): on=[k1 = k2]
+      │ facts: const={tag_l=7, tag_r=7}, not_null=[k1, tag_l, k2, tag_r], equiv=[[k1, k2]]
+      ├─ Filter: (tag_l = 7)
+      │  │ facts: const={tag_l=7}, not_null=[tag_l]
+      │  └─ TableScan: orders projection=[k1, tag_l], filters=[(tag_l = 7)]
+      └─ Filter: (tag_r = 7)
+         │ facts: const={tag_r=7}, not_null=[tag_r]
+         └─ TableScan: dim projection=[*], filters=[(tag_r = 7)]
+[main iter 1] ConstantFolding (APPLIED) [verify: ok]
+Project: [k1, 8 AS next_tag, cnt]
+│ facts: fallible, unique=[(k1)], const={next_tag=8}, not_null=[k1, next_tag, cnt]
+└─ Aggregate: groupBy=[[k1]], aggr=[[COUNT(*) AS cnt]]
+   │ facts: fallible, unique=[(k1)], not_null=[k1, cnt]
+   └─ Join (Inner): on=[k1 = k2]
+      │ facts: const={tag_l=7, tag_r=7}, not_null=[k1, tag_l, k2, tag_r], equiv=[[k1, k2]]
+      ├─ Filter: (tag_l = 7)
+      │  │ facts: const={tag_l=7}, not_null=[tag_l]
+      │  └─ TableScan: orders projection=[k1, tag_l], filters=[(tag_l = 7)]
+      └─ Filter: (tag_r = 7)
+         │ facts: const={tag_r=7}, not_null=[tag_r]
+         └─ TableScan: dim projection=[*], filters=[(tag_r = 7)]
+
+== Join Search Trace ==
+join component=0 path=two-table leaves=2
+leaf id=0 table=orders base=10000 rows=500 base_evidence=stats(default:base-rows):point=10000 rows_evidence=stats(default:predicate-selectivity):point=500
+leaf id=1 table=dim base=10000 rows=500 base_evidence=stats(default:base-rows):point=10000 rows_evidence=stats(default:predicate-selectivity):point=500
+edge left=0 right=1 keys=k1=k2
+join estimate basis=0 mask=3 assumed_domain=10000 capped_floor=25 floor_source=default:max-base-selectivity risk=244.69015090110958 risk_source=risk:unknown-key-multiplicity upper=unknown
+chosen tree=(0,1)
+
+== Final Logical Plan == [verify: ok]
+Project: [k1, 8 AS next_tag, cnt]
+│ facts: fallible, unique=[(k1)], const={next_tag=8}, not_null=[k1, next_tag, cnt]
+└─ Aggregate: groupBy=[[k1]], aggr=[[COUNT(*) AS cnt]]
+   │ facts: fallible, unique=[(k1)], not_null=[k1, cnt]
+   └─ Join (Inner): on=[k1 = k2]
+      │ facts: const={tag_l=7, tag_r=7}, not_null=[k1, tag_l, k2, tag_r], equiv=[[k1, k2]]
+      ├─ Filter: (tag_l = 7)
+      │  │ facts: const={tag_l=7}, not_null=[tag_l]
+      │  └─ TableScan: orders projection=[k1, tag_l], filters=[(tag_l = 7)]
+      └─ Filter: (tag_r = 7)
+         │ facts: const={tag_r=7}, not_null=[tag_r]
+         └─ TableScan: dim projection=[*], filters=[(tag_r = 7)]

@@ -1,0 +1,39 @@
+---
+source: crates/goose-optimizer/tests/transform_trace.rs
+expression: rendered
+---
+== Initial Logical Plan == [verify: ok]
+Join (Left): on=[lk = rk]
+│ facts: fallible
+├─ Project: [lk, b]
+│  └─ Filter: (((a = 5) AND (a <= b)) AND (b <= a))
+│     │ facts: const={a=5}, not_null=[a]
+│     └─ TableScan: lhs projection=[*]
+└─ Project: [rk, CAST(raw AS Int64) AS parsed]
+   │ facts: fallible
+   └─ TableScan: rhs projection=[*]
+
+== Optimization Passes ==
+[main iter 0] EquivalencePropagation (unchanged) -- why-not: proven equalities/constants/bounds yielded no new derivable predicates or rewrites
+[main iter 0] PredicatePushdown (APPLIED) [verify: ok]
+Join (Left): on=[lk = rk]
+│ facts: fallible
+├─ Project: [lk, b]
+│  └─ Filter: (((a = 5) AND (a <= b)) AND (b <= a))
+│     │ facts: const={a=5}, not_null=[a]
+│     └─ TableScan: lhs projection=[*], filters=[(a = 5), (a <= b), (b <= a)]
+└─ Project: [rk, CAST(raw AS Int64) AS parsed]
+   │ facts: fallible
+   └─ TableScan: rhs projection=[*]
+[main iter 1] EquivalencePropagation (unchanged) -- why-not: proven equalities/constants/bounds yielded no new derivable predicates or rewrites
+
+== Final Logical Plan == [verify: ok]
+Join (Left): on=[lk = rk]
+│ facts: fallible
+├─ Project: [lk, b]
+│  └─ Filter: (((a = 5) AND (a <= b)) AND (b <= a))
+│     │ facts: const={a=5}, not_null=[a]
+│     └─ TableScan: lhs projection=[*], filters=[(a = 5), (a <= b), (b <= a)]
+└─ Project: [rk, CAST(raw AS Int64) AS parsed]
+   │ facts: fallible
+   └─ TableScan: rhs projection=[*]

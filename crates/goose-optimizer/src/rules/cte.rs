@@ -1557,16 +1557,7 @@ impl OptimizerRule for SharedCteFilters {
                     body_props.infallible &= safe;
                     Ok((changed, body_props, safe && body_out.safe, uses))
                 })();
-                for (id, prev) in undo.into_iter().rev() {
-                    match prev {
-                        Some(p) => {
-                            scope.insert(id, p);
-                        }
-                        None => {
-                            scope.remove(&id);
-                        }
-                    }
-                }
+                crate::algebra::restore_scope(scope, undo);
                 let (transformed, props, safe, mut uses) = res?;
                 merge_uses(&mut uses, sub_uses);
                 return Ok(PushSharedOut {
