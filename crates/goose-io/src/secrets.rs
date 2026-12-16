@@ -213,7 +213,7 @@ impl SecretSpec {
         Ok(spec)
     }
 
-    pub(crate) fn aws_workload(
+    pub fn aws_workload(
         name: &str,
         kind: &str,
         values: &BTreeMap<String, serde_json::Value>,

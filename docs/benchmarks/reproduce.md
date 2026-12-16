@@ -56,7 +56,7 @@ Both engines run inside a fresh Python subprocess per query repetition under ide
 - **GooseDB (`pygoose`)**:
   ```python
   db = pygoose.connect(
-      workspace=f'mount data directory "{parquet_dir}"; use data',
+      workspace=f'[catalogs.data]\nuri="{parquet_dir}"\n[defaults]\nuse="data"',
       num_threads=16,
       memory_limit_bytes=96 << 30,
   )

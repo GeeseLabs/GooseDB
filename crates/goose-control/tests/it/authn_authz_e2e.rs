@@ -261,7 +261,7 @@ async fn jobs_bind_scopes_ownership_cache_and_quota_at_the_http_boundary() {
             jobs,
             "first",
             None,
-            Some(json!({"sql":"SELECT 1","workspace":{"settings":{"timezone":"UTC"}}}))
+            Some(json!({"sql":"SELECT 1","workspace":{"defaults":{"timezone":"UTC"}}}))
         )
         .await
         .0,
@@ -630,7 +630,7 @@ async fn verified_oidc_delegates_catalog_and_storage_access() {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
-    use goose_io::workspace::WorkspacePosture;
+    use goose_io::workspace::TrustPosture;
     use goose_io::workspace::WorkspaceSpec;
     use tokio::io::AsyncReadExt;
 
@@ -737,14 +737,16 @@ async fn verified_oidc_delegates_catalog_and_storage_access() {
             reader.get_mut().write_all(wire.as_bytes()).await.unwrap();
         }
     });
-    let spec: WorkspaceSpec = serde_json::from_value(json!({"mounts":{
-        "direct":{"kind":"iceberg_rest","uri":endpoint,"auth":{"mode":"passthrough"}},
-        "exchanged":{"kind":"iceberg_rest","uri":endpoint,"auth":{"mode":"passthrough"},
-            "token_exchange_uri":format!("{endpoint}/exchange"),"scope":"read","audience":"catalog"},
-        "cloud":{"kind":"directory","uri":"s3://bucket/events","auth":{"mode":"oidc_sts"},
-            "sts_endpoint":format!("{endpoint}/sts"),"role_arn":"arn:aws:iam::123456789012:role/reader",
-            "session_policy":"{\"Version\":\"2012-10-17\"}"}
-    }})).unwrap();
+    let config = json!({"catalogs":{
+        "direct":{"type":"iceberg_rest","uri":endpoint,"auth":"direct"},
+        "exchanged":{"type":"iceberg_rest","uri":endpoint,"auth":"exchanged"},
+        "cloud":{"type":"directory","uri":"s3://bucket/events","auth":"cloud"}
+    },"auth":{
+        "direct":{"type":"passthrough"},
+        "exchanged":{"type":"passthrough","token_exchange_uri":format!("{endpoint}/exchange"),"scope":"read","audience":"catalog"},
+        "cloud":{"type":"oidc_sts","region":"us-east-1","sts_endpoint":format!("{endpoint}/sts"),"role_arn":"arn:aws:iam::123456789012:role/reader","session_policy":"{\"Version\":\"2012-10-17\"}"}
+    }});
+    let spec: WorkspaceSpec = serde_json::from_value(config.clone()).unwrap();
     let keys = format!("{endpoint}/keys");
     let plane = control(Authenticator::Jwt(
         JwtVerifier::oidc(policy(), &keys).unwrap(),
@@ -773,13 +775,15 @@ async fn verified_oidc_delegates_catalog_and_storage_access() {
             let verifier = JwtVerifier::oidc(policy(), &keys).unwrap();
             let (_, identity) = verifier.verify_caller(&jwt).await.unwrap();
             assert!(!format!("{identity:?}").contains(&jwt));
-            let mount = |name: &str| {
-                spec.mounts[name]
-                    .compile(name, WorkspacePosture::TrustedHost, &Default::default())
-                    .unwrap()
+            let mount = |config: &serde_json::Value, name: &str| {
+                let spec: WorkspaceSpec = serde_json::from_value(config.clone()).unwrap();
+                let mut ctx = goose_dataframe::SessionContext::new();
+                ctx.apply_workspace(&spec, TrustPosture::TrustedHost)
+                    .unwrap();
+                ctx.runtime_context().mounts().get(name).unwrap().clone()
             };
-            let rest = mount("exchanged");
-            let cloud = mount("cloud");
+            let rest = mount(&config, "exchanged");
+            let cloud = mount(&config, "cloud");
             for _ in 0..2 {
                 let client = rest
                     .rest_client_for(&Default::default(), Some(&identity))
@@ -800,18 +804,10 @@ async fn verified_oidc_delegates_catalog_and_storage_access() {
             }
             assert_eq!(exchanges.load(Ordering::SeqCst), 1);
             assert_eq!(assumes.load(Ordering::SeqCst), 1);
-            let mut invalid_exchange = spec.mounts["exchanged"].clone();
-            invalid_exchange.options.insert(
-                "token_exchange_uri".into(),
-                json!(format!("{endpoint}/wrong-token-type")),
-            );
-            let invalid_exchange = invalid_exchange
-                .compile(
-                    "exchanged",
-                    WorkspacePosture::TrustedHost,
-                    &Default::default(),
-                )
-                .unwrap();
+            let mut invalid = config.clone();
+            invalid["auth"]["exchanged"]["token_exchange_uri"] =
+                json!(format!("{endpoint}/wrong-token-type"));
+            let invalid_exchange = mount(&invalid, "exchanged");
             let error = invalid_exchange
                 .rest_client_for(&Default::default(), Some(&identity))
                 .expect_err("invalid token type rejected");
@@ -820,50 +816,30 @@ async fn verified_oidc_delegates_catalog_and_storage_access() {
                 ("sts-error", "Credential exchange rejected"),
                 ("sts-expired", "Invalid or expired STS credentials"),
             ] {
-                let mut cloud = spec.mounts["cloud"].clone();
-                cloud
-                    .options
-                    .insert("sts_endpoint".into(), json!(format!("{endpoint}/{path}")));
-                let cloud = cloud
-                    .compile("cloud", WorkspacePosture::TrustedHost, &Default::default())
-                    .unwrap();
+                let mut changed = config.clone();
+                changed["auth"]["cloud"]["sts_endpoint"] = json!(format!("{endpoint}/{path}"));
+                let cloud = mount(&changed, "cloud");
                 let error = cloud
                     .delegated_storage(Some(&identity), "s3://bucket/events/data")
                     .unwrap_err();
                 assert_eq!(error.code, goose_ir::ErrorCode::AuthRequired);
                 assert_eq!(error.message, message);
             }
-            let mut second_role = spec.mounts["cloud"].clone();
-            second_role.options.insert(
-                "role_arn".into(),
-                json!("arn:aws:iam::123456789012:role/SecondReader"),
-            );
-            let second = second_role
-                .compile("cloud", WorkspacePosture::TrustedHost, &Default::default())
-                .unwrap();
+            let mut second_role = config.clone();
+            second_role["auth"]["cloud"]["role_arn"] =
+                json!("arn:aws:iam::123456789012:role/SecondReader");
+            let second = mount(&second_role, "cloud");
             second
                 .delegated_storage(Some(&identity), "s3://bucket/events/data")
                 .unwrap();
             assert_eq!(assumes.load(Ordering::SeqCst), 2);
-            second_role
-                .options
-                .insert("session_policy".into(), json!("{\"Statement\":[]}"));
-            second_role
-                .compile("cloud", WorkspacePosture::TrustedHost, &Default::default())
-                .unwrap()
+            second_role["auth"]["cloud"]["session_policy"] = json!("{\"Statement\":[]}");
+            mount(&second_role, "cloud")
                 .delegated_storage(Some(&identity), "s3://bucket/events/data")
                 .unwrap();
             assert_eq!(assumes.load(Ordering::SeqCst), 3);
 
-            assert!(
-                spec.mounts["cloud"]
-                    .compile(
-                        "cloud",
-                        WorkspacePosture::RemoteUntrusted,
-                        &Default::default()
-                    )
-                    .is_err()
-            );
+            assert!(spec.validate(TrustPosture::RemoteUntrusted).is_err());
         })
         .await;
     http_server.stop().await;
@@ -872,8 +848,6 @@ async fn verified_oidc_delegates_catalog_and_storage_access() {
 
 #[tokio::test]
 async fn mount_policies_cover_catalog_jobs_paths_and_workspace_overrides() {
-    use goose_io::workspace::WorkspaceParseMode;
-    use goose_io::workspace::WorkspacePosture;
     use goose_io::workspace::WorkspaceSpec;
 
     let mut tokens = StaticTokens::default();
@@ -902,15 +876,15 @@ async fn mount_policies_cover_catalog_jobs_paths_and_workspace_overrides() {
     let input = dir.path().join("ledger.jsonl");
     std::fs::write(&input, "{\"amount\":42}\n").unwrap();
     let dsl = format!(
-        r#"mount finance directory {} {{ allow_roles = ["analyst"] write_roles = "accountant" }}"#,
+        r#"[catalogs.finance]
+type="directory"
+uri={}
+allow_roles=["analyst"]
+write_roles=["accountant"]
+read_only=false"#,
         json!(dir.path())
     );
-    let spec = WorkspaceSpec::parse(
-        &dsl,
-        WorkspaceParseMode::File,
-        WorkspacePosture::TrustedHost,
-    )
-    .unwrap();
+    let spec = WorkspaceSpec::parse(&dsl).unwrap();
     let plane = control(Authenticator::Static(tokens));
     plane.reload_workspace(None, Some(&spec)).unwrap();
     let http_server = crate::common::TestHttpServer::start(plane).await;
@@ -949,7 +923,7 @@ async fn mount_policies_cover_catalog_jobs_paths_and_workspace_overrides() {
         );
     }
     let jobs = "/api/v1/jobs";
-    let workspace = json!({"settings":{"timezone":"UTC"}});
+    let workspace = json!({"defaults":{"timezone":"UTC"}});
     for (key, status) in [("sql-key", 403), ("overlay-key", 200)] {
         assert_eq!(
             request(
@@ -1008,7 +982,7 @@ async fn mount_policies_cover_catalog_jobs_paths_and_workspace_overrides() {
         .await;
         assert_eq!(status, 403, "{sql}: {body}");
     }
-    let shadow = json!({"sql":"SELECT * FROM finance.orders","workspace":{"mounts":{"finance":{"kind":"sample","uri":"sample://tpch"}}}});
+    let shadow = json!({"sql":"SELECT * FROM finance.orders","workspace":{"catalogs":{"finance":{"type":"sample","dataset":"tpch"}}}});
     assert_eq!(
         request(&base, "POST", jobs, "overlay-key", None, Some(shadow))
             .await

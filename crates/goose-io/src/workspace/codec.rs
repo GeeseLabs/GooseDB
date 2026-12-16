@@ -65,7 +65,9 @@ impl WorkspaceFormat {
             .map(str::trim_start)
             .find(|line| !line.is_empty() && !line.starts_with('#'))
             .unwrap_or_default();
-        if first.starts_with('{') {
+        if first.is_empty() {
+            Self::Toml
+        } else if first.starts_with('{') {
             if serde_json::from_str::<de::IgnoredAny>(trimmed).is_ok() {
                 Self::Json
             } else {
@@ -84,9 +86,14 @@ impl WorkspaceFormat {
 }
 
 fn read(path: &Path) -> exn::Result<String, IoError> {
-    GlobalContext::current()
-        .read_host_to_string(path)
-        .map_err(|err| crate::local_access_error(path, err).into())
+    const LIMIT: usize = 8 << 20;
+    let bytes = GlobalContext::current()
+        .read_host_file_limited(path, LIMIT + 1)
+        .map_err(|err| crate::local_access_error(path, err))?;
+    if bytes.len() > LIMIT {
+        exn::bail!(IoError::invalid_sql("Goosefile exceeds 8 MiB"));
+    }
+    String::from_utf8(bytes).map_err(|_| IoError::invalid_sql("Goosefile must be UTF-8").into())
 }
 
 pub(super) fn read_document(path: &Path) -> exn::Result<Value, IoError> {
@@ -209,9 +216,9 @@ fn stringify_large_byte_sizes_for_toml(value: &mut Value) {
 }
 
 // Keep decoder snippets and unexpected scalar values out of diagnostics.
-fn document(src: &str, format: WorkspaceFormat) -> exn::Result<Value, IoError> {
+pub(super) fn document(src: &str, format: WorkspaceFormat) -> exn::Result<Value, IoError> {
     let src = src.trim_start_matches('\u{feff}');
-    let CheckedValue(value) = match format {
+    let CheckedValue(mut value) = match format {
         WorkspaceFormat::Toml => toml::from_str::<CheckedValue>(src).map_err(|e| {
             IoError::invalid_sql(format!(
                 "Invalid TOML at byte {}",
@@ -239,10 +246,28 @@ fn document(src: &str, format: WorkspaceFormat) -> exn::Result<Value, IoError> {
             })?
         }
     };
-    if value.get("version").and_then(Value::as_u64) != Some(2) {
+    if value.get("version").is_some_and(|v| v.as_u64() != Some(1)) {
         exn::bail!(IoError::invalid_sql(
-            "Missing or unsupported Goosefile version, expected version 2"
+            "Unsupported Goosefile version, expected version 1"
         ));
+    }
+    if let Some(catalogs) = value.get_mut("catalogs").and_then(Value::as_object_mut) {
+        for catalog in catalogs.values_mut() {
+            if catalog.get("type").is_some() {
+                continue;
+            }
+            let Some(uri) = catalog.get("uri").and_then(Value::as_str) else {
+                continue;
+            };
+            let kind = if uri.ends_with(".goose") {
+                "goose"
+            } else if !uri.is_empty() && !uri.contains("://") && !uri.contains(':') {
+                "directory"
+            } else {
+                continue;
+            };
+            catalog["type"] = json!(kind);
+        }
     }
     Ok(value)
 }
@@ -354,7 +379,7 @@ pub(super) fn decode_at<T: serde::de::DeserializeOwned>(
         } else {
             format!(" at {}", path.join("."))
         };
-        IoError::invalid_sql(format!("Invalid Goosefile v2{location}: {reason}")).into()
+        IoError::invalid_sql(format!("Invalid Goosefile{location}: {reason}")).into()
     })
 }
 
@@ -365,8 +390,8 @@ pub fn parse_str(src: &str, format: WorkspaceFormat) -> exn::Result<WorkspaceSpe
 
 /// Renders credentials as supplied. Call redacted() first for diagnostic output.
 pub fn to_string(spec: &WorkspaceSpec, format: WorkspaceFormat) -> exn::Result<String, IoError> {
-    if spec.version != 2 {
-        exn::bail!(IoError::invalid_sql("Expected Goosefile version 2"));
+    if spec.version != 1 {
+        exn::bail!(IoError::invalid_sql("Expected Goosefile version 1"));
     }
     // Route externally tagged secrets through maps in every encoding.
     let mut value = serde_json::to_value(spec)
@@ -382,10 +407,13 @@ pub fn to_string(spec: &WorkspaceSpec, format: WorkspaceFormat) -> exn::Result<S
     })
 }
 
+pub(super) fn default_version() -> u32 {
+    1
+}
 pub(super) fn version<'de, D: Deserializer<'de>>(de: D) -> Result<u32, D::Error> {
     match u32::deserialize(de)? {
-        2 => Ok(2),
-        _ => Err(D::Error::custom("Expected Goosefile version 2")),
+        1 => Ok(1),
+        _ => Err(D::Error::custom("Expected Goosefile version 1")),
     }
 }
 

@@ -119,7 +119,11 @@ fn write_sample_parquet(path: &Path, start_id: i64, rows: usize) {
 async fn active_coordinators_keep_http_batches_isolated() {
     let a = FullCoord::start(Some("test-password"), 1, false).await;
     let b = FullCoord::start(Some("test-password"), 1, false).await;
-    let initial = crate::common::workspace(r#"mount shared sample "sample://market""#);
+    let initial = crate::common::workspace(
+        r#"[catalogs.shared]
+type="sample"
+dataset="market""#,
+    );
     let auth = [("Authorization", "Bearer test-password")];
     for coordinator in [&a, &b] {
         coordinator
@@ -130,7 +134,7 @@ async fn active_coordinators_keep_http_batches_isolated() {
         for with_workspace in [true, false] {
             let mut request = json!({"sql":"SHOW DATABASES"});
             if with_workspace {
-                request["workspace"] = json!({"secrets":{"isolated":{"kind":"bearer","token":"sample-value"}},"mounts":{"private_data":{"kind":"sample","uri":"sample://tpch"}}});
+                request["workspace"] = json!({"auth":{"isolated":{"type":"bearer","token":{"literal":"sample-value"}}},"catalogs":{"private_data":{"type":"sample","dataset":"tpch"}}});
             }
             let response = http_request(
                 "POST",
@@ -158,13 +162,18 @@ async fn active_coordinators_keep_http_batches_isolated() {
         .reload_workspace(
             None,
             Some(&crate::common::workspace(
-                r#"mount replacement sample "sample://market""#,
+                r#"[catalogs.replacement]
+type="sample"
+dataset="market""#,
             )),
         )
         .unwrap();
     assert!(
         a.control
-            .reload_workspace(None, Some(&crate::common::workspace("use missing")))
+            .reload_workspace(
+                None,
+                Some(&crate::common::workspace("[defaults]\nuse='missing'"))
+            )
             .is_err()
     );
     assert!(
@@ -341,10 +350,24 @@ async fn mounted_catalog_is_visible_to_http() {
         .reload_workspace(
             None,
             Some(&crate::common::workspace(&format!(
-                r#"mount ledger goose "{}"; use ledger
-        mount lake directory "{}"
-        mount reachable iceberg_rest "http://{empty_address}"
-        mount unreachable iceberg_rest "http://{dead_address}""#,
+                r#"[defaults]
+use="ledger"
+[catalogs.ledger]
+type="goose"
+uri="{}"
+read_only=false
+[catalogs.lake]
+type="directory"
+uri="{}"
+read_only=false
+[catalogs.reachable]
+type="iceberg_rest"
+uri="http://{empty_address}"
+read_only=false
+[catalogs.unreachable]
+type="iceberg_rest"
+uri="http://{dead_address}"
+read_only=false"#,
                 db.display(),
                 lake.display()
             ))),
@@ -480,7 +503,10 @@ async fn mounted_catalog_is_visible_to_http() {
         .reload_workspace(
             None,
             Some(&crate::common::workspace(&format!(
-                r#"mount ledger goose "{}" {{read_only=true}}"#,
+                r#"[catalogs.ledger]
+type="goose"
+uri="{}"
+read_only=true"#,
                 db.display()
             ))),
         )

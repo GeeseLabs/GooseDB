@@ -47,7 +47,7 @@ async fn read_only_blocks_workspace_and_notebook_mutations_even_for_operators() 
         (
             "POST",
             "/api/v1/workspaces/validate",
-            json!({"settings":{"timezone":"UTC"}}),
+            json!({"defaults":{"timezone":"UTC"}}),
         ),
         (
             "PUT",

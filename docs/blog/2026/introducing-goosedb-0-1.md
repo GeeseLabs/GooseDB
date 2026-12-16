@@ -32,7 +32,7 @@ An analytical engine embedded in an application or shared across tenants should 
 
 - **Per-query memory caps and external spill**: Every query runs under a tracked memory pool. Hash aggregation, Grace hash joins, external sorts, window functions, and set operations reserve memory before allocating and spill LZ4-compressed blocks to `--scratch-dir` when a reservation is refused. Without `--scratch-dir`, disk stays untouched and memory exhaustion returns a typed `MemoryLimitExceeded` error instead of an OOM kill.
 - **Scan budgets and deadlines**: Queries can set `max_scan_bytes` to cap logical decompressed bytes and a deadline for deterministic cancellation.
-- **Declarative `Goosefile` workspaces**: Mounts, scoped credentials, and session settings live in a `Goosefile` checked with `goose workspace check` / `plan` / `fmt`, keeping secrets out of SQL scripts.
+- **Declarative `Goosefile` workspaces**: Mounts, scoped credentials, and session settings live in a `Goosefile` checked with `goose workspace check` / `plan` / `diff`, keeping secrets out of SQL scripts.
 - **Zero-file sample catalog**: Built-in read-only `sample` datasets (`tpch`, `telemetry`, `market`) let you run `goose "CALL tpch(6)"` immediately without downloading files.
 
 ## Single-machine SF100 benchmark snapshot

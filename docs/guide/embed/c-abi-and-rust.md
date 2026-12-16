@@ -63,17 +63,17 @@ docker build --target cabi --output dist .   # exports Linux libgoose_dataframe.
 
 ### Lifecycle & Arrow C Stream Contract
 
-`goose.h` exports **12** C functions covering library version lookup, database and session lifecycles, Workspace DSL configuration, zero-copy Arrow C Stream import and query execution, lock-free cancellation and progress snapshots, and plain-text or structured JSON error inspection:
+`goose.h` exports **12** C functions covering library version lookup, database and session lifecycles, Goosefile configuration, zero-copy Arrow C Stream import and query execution, lock-free cancellation and progress snapshots, and plain-text or structured JSON error inspection:
 
 1. **Open handles**: Initialize `GooseDbOptions.struct_size = sizeof(GooseDbOptions)` and call `goose_db_open`, then open one or more sessions with `goose_session_open` (`GooseSessionOptions.struct_size = sizeof(GooseSessionOptions)`).
-2. **Configure mounts & import Arrow inputs**: Apply `Goosefile` statements with `goose_session_apply_workspace`. Register external `ArrowArrayStream` inputs with `goose_session_import_arrow_stream` (transfers stream ownership on both success and failure).
+2. **Configure mounts & import Arrow inputs**: Apply a `Goosefile` with `goose_session_apply_workspace`. Register external `ArrowArrayStream` inputs with `goose_session_import_arrow_stream` (transfers stream ownership on both success and failure).
 3. **Execute queries**: Call `goose_session_query_arrow_stream` with one pure SQL statement and an optional 1-row `"+s"` Arrow struct of named `$param` scalars, then pull batches from `out_stream->get_next` and call `out_stream->release`.
 4. **Observe, cancel & inspect errors**: Poll `goose_session_progress` (`GooseProgress`, including `remaining_table_bytes`) or call `goose_session_cancel` concurrently from another thread. When a session call returns `-1`, inspect human-readable text via `goose_session_last_error` or structured diagnostics (`error`, `error_code`, `category`, `retryable`, `context`, `causes`, `truncated`) via `goose_session_last_error_json`.
 5. **Close cleanly**: After all concurrent calls and streams finish, release handles with `goose_session_close` and `goose_db_close`.
 
 ### Workspace input
 
-Both `GooseDbOptions.workspace_dsl` and `goose_session_apply_workspace` accept inline DSL. For a file, pass a UTF-8 JSON object containing the original source and the absolute directory containing the file, for example `{"dsl":"mount lake iceberg \"./warehouse\"","base_dir":"/project"}`. File inputs follow the [Goosefile rules](../../reference/workspace-dsl.md). The caller's existing path restrictions still apply.
+Both `GooseDbOptions.workspace_dsl` and `goose_session_apply_workspace` accept inline TOML, YAML or JSON. For a file, pass a UTF-8 JSON object containing the original source and the absolute directory containing the file, for example `{"dsl":"[catalogs.lake]\ntype=\"iceberg\"\nuri=\"./warehouse\"","base_dir":"/project"}`. File inputs follow the [Goosefile rules](../../reference/workspace-dsl.md). The caller's existing path restrictions still apply.
 
 ### Minimal C11 Example
 

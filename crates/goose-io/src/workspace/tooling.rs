@@ -157,6 +157,23 @@ pub(super) fn byte_size_schema(_: &mut SchemaGenerator) -> Schema {
 pub fn json_schema() -> Value {
     let mut schema = schemars::schema_for!(WorkspaceSpec).to_value();
     let defs = &mut schema["$defs"];
+    // Each inferred variant needs a disjoint URI pattern for oneOf.
+    if let Some(variants) = defs["CatalogSpec"]["oneOf"].as_array_mut() {
+        let mut inferred = Vec::new();
+        for variant in variants.iter() {
+            let pattern = match variant["properties"]["type"]["const"].as_str() {
+                Some("goose") => r"\.goose$",
+                Some("directory") => r"^(?!.*\.goose$)[^:]+$",
+                _ => continue,
+            };
+            let mut implicit = variant.clone();
+            implicit["required"] = json!(["uri"]);
+            implicit["properties"]["type"] = json!(false);
+            implicit["properties"]["uri"]["pattern"] = json!(pattern);
+            inferred.push(implicit);
+        }
+        variants.extend(inferred);
+    }
     let defaults = &mut defs["WorkspaceDefaults"];
     defaults["properties"]["database"] = defaults["properties"]["use"].clone();
     defaults["not"] = json!({"required":["use","database"]});

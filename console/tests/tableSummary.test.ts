@@ -25,8 +25,8 @@ test("tableSummaryCacheKey scopes by table, snapshot, and workspace", () => {
   assert.equal(tableSummaryCacheKey("sample.tpch.orders", undefined), "sample.tpch.orders::latest");
   assert.equal(tableSummaryCacheKey("lake.events", 42), "lake.events::42");
   assert.notEqual(
-    tableSummaryCacheKey("lake.events", 42, 'mount lake iceberg "s3://a/b"'),
-    tableSummaryCacheKey("lake.events", 42, 'mount lake iceberg "s3://a/c"'),
+    tableSummaryCacheKey("lake.events", 42, '[catalogs.lake]\ntype = "iceberg"\nuri = "s3://a/b"'),
+    tableSummaryCacheKey("lake.events", 42, '[catalogs.lake]\ntype = "iceberg"\nuri = "s3://a/c"'),
   );
   assert.equal(
     tableSummaryCacheKey("lake.events", 42, "   "),

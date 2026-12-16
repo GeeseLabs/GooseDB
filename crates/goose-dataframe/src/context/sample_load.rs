@@ -727,27 +727,40 @@ mod tests {
         .unwrap();
         assert!(rows_for(&mut ctx, "CALL tpch(6)")[0][0].is_null());
         ctx.execute_etl_sql("DROP TABLE lineitem").unwrap();
-        ctx.edit_workspace(r#"mount tiny sample "sample://tpch?sf=0"; use tiny"#)
-            .unwrap();
+        ctx.edit_workspace(
+            r#"[defaults]
+use="tiny"
+[catalogs.tiny]
+type="sample"
+dataset="tpch"
+sf=0"#,
+        )
+        .unwrap();
         assert!(rows_for(&mut ctx, "CALL tpch(6)")[0][0].is_null());
-        ctx.edit_workspace(r#"unmount tiny; mount sample sample "sample://market""#)
-            .unwrap();
+        ctx.edit_workspace(
+            r#"[catalogs.sample]
+type="sample"
+dataset="market""#,
+        )
+        .unwrap();
         assert!(
             ctx.execute_etl_sql("SELECT * FROM sample.tpch.lineitem")
                 .is_err()
         );
         assert!(ctx.execute_etl_sql("CALL tpch(6)").is_err());
         assert!(!rows_for(&mut ctx, "SELECT * FROM sample.trades LIMIT 1").is_empty());
-        ctx.edit_workspace("unmount sample").unwrap();
+        ctx.edit_workspace("{}").unwrap();
         assert_eq!(rows_for(&mut ctx, "CALL tpch(6)"), builtin);
     }
 
     #[test]
     fn workspace_preserves_implicit_sample_and_requires_delegated_credentials() {
         let mut ctx = SessionContext::new();
-        ctx.edit_workspace("use sample.tpch").unwrap();
-        ctx.edit_workspace("unmount sample").unwrap();
-        assert_eq!(ctx.workspace().database.as_deref(), Some("sample.tpch"));
+        ctx.edit_workspace("[defaults]\nuse='sample.tpch'").unwrap();
+        assert_eq!(
+            ctx.workspace().defaults.database.as_deref(),
+            Some("sample.tpch")
+        );
         assert_eq!(
             rows_for(&mut ctx, r#"SELECT COUNT(*) FROM sample."TPCH"."LINEITEM""#)[0][0],
             ScalarValue::Int64(60000)
@@ -756,8 +769,20 @@ mod tests {
             ("iceberg_rest", "https://catalog.example", "passthrough"),
             ("goose", "s3://example/db.goose", "oidc_sts"),
         ] {
+            let details = if auth == "oidc_sts" {
+                "role_arn='arn:aws:iam::123456789012:role/reader'\nregion='us-east-1'"
+            } else {
+                ""
+            };
             ctx.edit_workspace(&format!(
-                r#"mount remote {kind} "{uri}" {{ auth = auth.{auth} }}"#
+                r#"[auth.delegated]
+type="{auth}"
+{details}
+[catalogs.remote]
+type="{kind}"
+uri="{uri}"
+auth="delegated"
+read_only=false"#
             ))
             .unwrap();
             let read = ctx.inspect_mount_table("remote", None, "events", "remote.events");
@@ -772,7 +797,10 @@ mod tests {
         let path = std::env::temp_dir().join(format!("{}.goose", goose_io::new_run_id()));
         let mut ctx = SessionContext::new();
         ctx.edit_workspace(&format!(
-            r#"mount sample goose "{}""#,
+            r#"[catalogs.sample]
+type="goose"
+uri="{}"
+read_only=false"#,
             path.to_string_lossy().replace('\\', "\\\\")
         ))
         .unwrap();
@@ -783,7 +811,7 @@ mod tests {
             ScalarValue::Int64(17)
         );
         ctx.execute_etl_sql("DROP TABLE sample.local_data").unwrap();
-        ctx.edit_workspace("unmount sample").unwrap();
+        ctx.edit_workspace("{}").unwrap();
         assert_eq!(
             rows_for(&mut ctx, "SELECT COUNT(*) FROM sample.tpch.lineitem")[0][0],
             ScalarValue::Int64(60_000)
@@ -818,8 +846,16 @@ mod tests {
             rows_for(&mut ctx, "SELECT count(*) FROM a_nation_b")[0][0],
             ScalarValue::Int64(25)
         );
-        ctx.edit_workspace(r#"mount tpch sample "tpch" {sf=0.01 seed=42}; use tpch"#)
-            .unwrap();
+        ctx.edit_workspace(
+            r#"[defaults]
+use="tpch"
+[catalogs.tpch]
+type="sample"
+dataset="tpch"
+sf=0.01
+seed=42"#,
+        )
+        .unwrap();
         let err = ctx
             .execute_etl_sql("CALL dbgen(0.01, prefix = 'missing_')")
             .unwrap_err();
@@ -930,7 +966,12 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let container = root.join("dataset.goose");
         ctx.edit_workspace(&format!(
-            r#"mount container goose "{}"; use container"#,
+            r#"[defaults]
+use="container"
+[catalogs.container]
+type="goose"
+uri="{}"
+read_only=false"#,
             container.to_string_lossy().replace('\\', "\\\\")
         ))
         .unwrap();
@@ -943,7 +984,15 @@ mod tests {
         assert!(!container.exists());
 
         ctx.edit_workspace(&format!(
-            r#"mount lake directory "{}"; mount tpch sample "sample://tpch"; use lake"#,
+            r#"[defaults]
+use="lake"
+[catalogs.lake]
+type="directory"
+uri="{}"
+read_only=false
+[catalogs.tpch]
+type="sample"
+dataset="tpch""#,
             root.to_string_lossy().replace('\\', "\\\\")
         ))
         .unwrap();

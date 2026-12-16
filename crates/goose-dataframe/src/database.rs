@@ -27,9 +27,8 @@ use goose_io::caching::CachingObjectStore;
 use goose_io::caching::LocalFileStore;
 use goose_io::caching::close_process_cache;
 use goose_io::caching::install_process_cache;
-use goose_io::workspace::WorkspaceMount;
-use goose_io::workspace::WorkspaceParseMode;
-use goose_io::workspace::WorkspacePosture;
+use goose_io::workspace::CatalogSpec;
+use goose_io::workspace::TrustPosture;
 use goose_io::workspace::WorkspaceSpec;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
@@ -153,20 +152,19 @@ impl Database {
         }
         let restricted = policy != LocationPolicy::default();
         let posture = if restricted {
-            WorkspacePosture::RemoteUntrusted
+            TrustPosture::RemoteUntrusted
         } else {
-            WorkspacePosture::TrustedHost
+            TrustPosture::TrustedHost
         };
         let mut ctx = SessionContext::with_config(config).with_location_policy(policy);
         let mut workspace = opts.workspace.unwrap_or_default();
         if let Some(dsl) = opts.workspace_dsl {
-            workspace = workspace
-                .overlay_embedded(&dsl, WorkspaceParseMode::File, posture)
-                .map_err(DataFrameError::from_io)?;
+            workspace =
+                WorkspaceSpec::parse_embedded(&dsl, &posture).map_err(DataFrameError::from_io)?;
         }
         if !matches!(uri_or_path, "" | ":memory:") {
             if let std::collections::btree_map::Entry::Vacant(entry) =
-                workspace.mounts.entry("main".into())
+                workspace.catalogs.entry("main".into())
             {
                 let mount = goose_io::mounts::MountSpec::new(
                     uri_or_path,
@@ -179,18 +177,19 @@ impl Database {
                     // The host supplied this path and MountSpec checked its allowed roots.
                     ctx.install_database_mount(mount.with_restricted(true));
                 } else {
-                    entry.insert(WorkspaceMount {
-                        kind: mount.kind.as_str().into(),
-                        uri: uri_or_path.into(),
-                        auth: None,
-                        options: Default::default(),
-                    });
+                    entry.insert(
+                        CatalogSpec::from_location(mount.kind, uri_or_path.into())
+                            .map_err(DataFrameError::from_io)?,
+                    );
                 }
             }
-            workspace.database.get_or_insert_with(|| "main".into());
+            workspace
+                .defaults
+                .database
+                .get_or_insert_with(|| "main".into());
         }
         ctx = ctx.with_restricted_runtime(restricted);
-        ctx.apply_workspace(&workspace, posture)?;
+        ctx.apply_workspace(&workspace, posture.clone())?;
         let settings = opts.cache_settings.unwrap_or_else(|| {
             let defaults = goose_io::CacheSettings::default();
             goose_io::CacheSettings {
@@ -292,9 +291,9 @@ impl Database {
             ctx: Mutex::new(ctx),
             state: Mutex::new(state),
             posture: if restricted {
-                WorkspacePosture::RemoteUntrusted
+                TrustPosture::RemoteUntrusted
             } else {
-                WorkspacePosture::TrustedHost
+                TrustPosture::TrustedHost
             },
         })
     }
@@ -401,7 +400,7 @@ impl Default for QueryState {
 }
 
 pub struct Session {
-    posture: WorkspacePosture,
+    posture: TrustPosture,
     db: Arc<Database>,
     ctx: Mutex<SessionContext>,
     state: Mutex<Arc<QueryState>>,
@@ -475,32 +474,28 @@ impl Session {
         self.ctx.lock().workspace_digest().map(str::to_owned)
     }
 
-    pub fn apply_workspace_v2(
+    pub fn apply_workspace(
         &self,
-        spec: &goose_io::workspace_v2::WorkspaceSpec,
-        posture: goose_io::workspace_v2::TrustPosture,
+        spec: &goose_io::workspace::WorkspaceSpec,
+        posture: goose_io::workspace::TrustPosture,
     ) -> exn::Result<(), DataFrameError> {
         let mut ctx = self.ctx.lock();
         let _global = self.db.global.enter();
         let _tenant = ctx.tenant().enter();
         let shared = self.db.baseline.lock();
-        ctx.apply_workspace_v2_with_catalog(spec, posture, Some(&shared))?;
+        ctx.apply_workspace_with_catalog(spec, posture, Some(&shared))?;
         self.table_budget.publish(&ctx);
         Ok(())
     }
 
-    pub fn apply_workspace(&self, spec: &WorkspaceSpec) -> exn::Result<(), DataFrameError> {
-        let mut ctx = self.ctx.lock();
-        let _global = self.db.global.enter();
-        let _tenant = ctx.tenant().enter();
-        ctx.apply_workspace(spec, self.posture)
+    pub fn set_workspace(&self, spec: &WorkspaceSpec) -> exn::Result<(), DataFrameError> {
+        self.apply_workspace(spec, self.posture.clone())
     }
 
-    pub fn apply_workspace_dsl(&self, dsl: &str) -> exn::Result<(), DataFrameError> {
-        let mut ctx = self.ctx.lock();
-        let _global = self.db.global.enter();
-        let _tenant = ctx.tenant().enter();
-        ctx.apply_workspace_dsl(dsl, WorkspaceParseMode::Interactive, self.posture)
+    pub fn apply_workspace_text(&self, text: &str) -> exn::Result<(), DataFrameError> {
+        let spec =
+            WorkspaceSpec::parse_embedded(text, &self.posture).map_err(DataFrameError::from_io)?;
+        self.set_workspace(&spec)
     }
 
     /// Takes ownership of an Arrow C Stream, including its release callback.

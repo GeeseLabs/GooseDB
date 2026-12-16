@@ -194,8 +194,6 @@ impl ControlPlane {
 
 #[cfg(test)]
 mod tests {
-    use goose_io::workspace::WorkspaceParseMode;
-    use goose_io::workspace::WorkspacePosture;
 
     use super::*;
 
@@ -240,11 +238,25 @@ mod tests {
     #[test]
     fn role_checks_apply_to_every_matching_root_and_respect_component_boundaries() {
         let control = ControlPlane::new(Default::default());
-        let spec = WorkspaceSpec::parse(r#"
-            mount finance directory "s3://corp/finance" { allow_roles = "analyst" write_roles = ["writer"] }
-            mount audits directory "s3://corp/finance/audits" { allow_roles = "auditor" }
-            mount exports directory "s3://corp/exports" { write_roles = "writer" }
-        "#, WorkspaceParseMode::File, WorkspacePosture::TrustedHost).unwrap();
+        let spec = WorkspaceSpec::parse(
+            r#"[catalogs.finance]
+type="directory"
+uri="s3://corp/finance"
+allow_roles=["analyst"]
+write_roles=["writer"]
+read_only=false
+[catalogs.audits]
+type="directory"
+uri="s3://corp/finance/audits"
+allow_roles=["auditor"]
+read_only=false
+[catalogs.exports]
+type="directory"
+uri="s3://corp/exports"
+write_roles=["writer"]
+read_only=false"#,
+        )
+        .unwrap();
         control.reload_workspace(None, Some(&spec)).unwrap();
         let policy = control.table_policy();
         let permits = |roles: &[&str], access, path: &str| {

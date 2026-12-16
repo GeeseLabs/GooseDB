@@ -12,339 +12,436 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Declarative workspace state shared by embedded sessions and stateless jobs.
+//! Goosefile. Parsing and rendering never materialize credentials.
+//! Load a file under an explicit trust posture before using its resources.
 
-pub mod document;
-mod parser;
+mod auth;
+pub use auth::compile_auth;
+mod codec;
+mod composition;
+mod tooling;
+mod validate;
+
+#[cfg(test)]
+mod tests;
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::path::Path;
+use std::path::PathBuf;
 
+use goose_sample::SampleDataset;
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::IoError;
-use crate::LocationPolicy;
-pub use crate::credentials::WorkspacePosture;
-pub use crate::mounts::AuthMode;
-use crate::mounts::MountKind;
-use crate::mounts::MountSpec;
-use crate::secrets::SecretSpec;
-use crate::secrets::SecretType;
+pub use self::codec::WorkspaceFormat;
+pub use self::codec::parse_str;
+pub use self::codec::to_string;
+pub use self::composition::LoadedWorkspace;
+pub use self::composition::ProfileOverlay;
+pub use self::composition::ResourcePatch;
+pub use self::composition::discover_in_dir;
+pub use self::composition::load_from_path;
+pub use self::tooling::Change;
+pub use self::tooling::ChangeKind;
+pub use self::tooling::WorkspaceDiff;
+pub use self::tooling::diff;
+pub use self::tooling::json_schema;
+pub use self::validate::LintWarning;
+pub use self::validate::TrustPosture;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum WorkspaceParseMode {
-    File,
-    Interactive,
-}
-
-#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(try_from = "WorkspaceFields")]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct WorkspaceSpec {
-    #[serde(rename = "use", default, skip_serializing_if = "Option::is_none")]
-    pub database: Option<String>,
+    #[serde(
+        default = "codec::default_version",
+        deserialize_with = "codec::version"
+    )]
+    #[schemars(extend("const" = 1))]
+    pub version: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include: Vec<PathBuf>,
+    #[serde(default)]
+    pub defaults: WorkspaceDefaults,
+    #[serde(default)]
+    pub limits: WorkspaceLimits,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub settings: BTreeMap<String, Value>,
+    pub auth: BTreeMap<String, AuthSpec>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub secrets: BTreeMap<String, WorkspaceSecret>,
+    pub catalogs: BTreeMap<String, CatalogSpec>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub mounts: BTreeMap<String, WorkspaceMount>,
+    pub tables: BTreeMap<String, TableSpec>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub views: BTreeMap<String, ViewSpec>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profiles: BTreeMap<String, ProfileOverlay>,
 }
-// Deserialize the untrusted envelope before resolving any caller-specific capabilities.
-#[derive(Default, Deserialize)]
+
+impl Default for WorkspaceSpec {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            include: Vec::new(),
+            defaults: WorkspaceDefaults::default(),
+            limits: WorkspaceLimits::default(),
+            auth: BTreeMap::new(),
+            catalogs: BTreeMap::new(),
+            tables: BTreeMap::new(),
+            views: BTreeMap::new(),
+            profiles: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
-struct WorkspaceFields {
-    #[serde(rename = "use")]
-    database: Option<String>,
-    settings: BTreeMap<String, Value>,
-    secrets: BTreeMap<String, WorkspaceSecret>,
-    mounts: BTreeMap<String, WorkspaceMount>,
+pub struct WorkspaceDefaults {
+    #[serde(rename = "use", alias = "database")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    #[schemars(extend("enum"=["auto","interactive","batch",null]))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage_execution_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
 }
 
-impl WorkspaceFields {
-    fn into_spec(self) -> WorkspaceSpec {
-        WorkspaceSpec {
-            database: self.database,
-            settings: self.settings,
-            secrets: self.secrets,
-            mounts: self.mounts,
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorkspaceLimits {
+    #[schemars(range(min = 1))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(deserialize_with = "codec::byte_size")]
+    #[schemars(schema_with = "tooling::byte_size_schema")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_scan_bytes: Option<u64>,
+    #[schemars(range(min = 1))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_inflight_reads: Option<u32>,
+    #[schemars(range(min = 1))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_cell_input_rows: Option<usize>,
+    #[schemars(range(min = 1))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_cell_input_bytes: Option<usize>,
+}
+
+pub type SourceLimits = WorkspaceLimits;
+
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretValue {
+    Env(String),
+    File(PathBuf),
+    Literal(String),
+}
+
+impl fmt::Debug for SecretValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Env(key) => f.debug_tuple("Env").field(key).finish(),
+            Self::File(path) => f.debug_tuple("File").field(path).finish(),
+            Self::Literal(_) => f.write_str("Literal(***)"),
         }
     }
 }
 
-impl TryFrom<WorkspaceFields> for WorkspaceSpec {
-    type Error = IoError;
-    fn try_from(fields: WorkspaceFields) -> Result<Self, Self::Error> {
-        let spec = fields.into_spec();
-        spec.validate(WorkspacePosture::TrustedHost)
-            .map_err(|err| IoError::invalid_sql(err.message.clone()))?;
-        Ok(spec)
-    }
-}
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-pub struct WorkspaceSecret {
-    pub kind: String,
-    #[serde(flatten)]
-    pub options: BTreeMap<String, Value>,
-}
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-pub struct WorkspaceMount {
-    pub kind: String,
-    pub uri: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auth: Option<AuthMode>,
-    #[serde(flatten)]
-    pub options: BTreeMap<String, Value>,
-}
-
-fn ident(s: &str) -> bool {
-    s.as_bytes()
-        .first()
-        .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
-        && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-}
-
-fn compute_ident(s: &str) -> bool {
-    s.as_bytes()
-        .first()
-        .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
-        && s.bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
-}
-fn parse_workspace_byte_size(raw: &str) -> Option<u64> {
-    let s = raw.trim().replace('_', "");
-    s.parse::<bsize::BSize64>().ok().map(bsize::BSize64::bytes)
-}
-
-const STAGE_MODE: &str = "stage_execution_mode";
-const INFLIGHT_READS: &str = "max_inflight_reads";
-const CELL_ROWS: &str = "max_cell_input_rows";
-const CELL_BYTES: &str = "max_cell_input_bytes";
-const TIMEZONE: &str = "timezone";
-const SETTINGS: &[&str] = &[STAGE_MODE, INFLIGHT_READS, CELL_ROWS, CELL_BYTES, TIMEZONE];
-
-fn check_key(key: &str) -> exn::Result<(), IoError> {
-    let k = key.to_ascii_lowercase();
-    let normalized = k
-        .strip_prefix("goose.")
-        .or_else(|| k.strip_prefix("goose_"))
-        .unwrap_or(&k);
-    if matches!(
-        normalized,
-        "threads"
-            | "num_threads"
-            | "memory_limit"
-            | "memory_limit_bytes"
-            | "scratch_dir"
-            | "cache_dir"
-            | "cache_disk"
-            | "cache_memory"
-            | "scale_out_threshold"
-    ) {
-        exn::bail!(IoError::invalid_sql(
-            "Startup resource limits must be configured at launch, not via workspace 'set'"
-        ));
-    }
-    if key != k
-        || matches!(normalized, "tenant" | "tenant_id" | "tenant_weight")
-        || !key.split('.').all(ident)
-    {
-        exn::bail!(IoError::invalid_sql(
-            "Invalid or reserved workspace setting"
-        ));
-    }
-    if SETTINGS.contains(&key) || key.starts_with("custom.") {
-        return Ok(());
-    }
-    let suggestion = SETTINGS
-        .iter()
-        .filter(|name| name.len().abs_diff(key.len()) <= 2)
-        .map(|name| (levenshtein(key, name), name))
-        .filter(|(distance, _)| *distance <= 2)
-        .min();
-    exn::bail!(IoError::invalid_sql(match suggestion {
-        Some((_, name)) => format!("Unknown workspace setting. Did you mean '{name}'?"),
-        None => "Unknown workspace setting. Use 'custom.<name>' for application values".into(),
-    }))
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AuthSpec {
+    S3 {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        internal: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        region: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        endpoint: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        url_style: Option<String>,
+        access_key_id: SecretValue,
+        secret_access_key: SecretValue,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        session_token: Option<SecretValue>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+    },
+    AwsChain {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        region: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        endpoint: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+    },
+    OidcSts {
+        role_arn: String,
+        region: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sts_endpoint: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        role_session_name: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        session_policy: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+    },
+    Gcs {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        credential_file: Option<PathBuf>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        token: Option<SecretValue>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+    },
+    Azure {
+        account_name: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        endpoint: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sas_token: Option<SecretValue>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        access_key: Option<SecretValue>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+    },
+    Bearer {
+        token: SecretValue,
+    },
+    #[serde(rename = "oauth2")]
+    OAuth2 {
+        token_url: String,
+        client_id: SecretValue,
+        client_secret: SecretValue,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        audience: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+    },
+    Passthrough {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        token_exchange_uri: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        audience: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+    },
 }
 
-fn levenshtein(a: &str, b: &str) -> usize {
-    let b_chars: Vec<char> = b.chars().collect();
-    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
-    let mut curr = vec![0; b_chars.len() + 1];
-    for (i, ca) in a.chars().enumerate() {
-        curr[0] = i + 1;
-        for (j, &cb) in b_chars.iter().enumerate() {
-            let cost = usize::from(ca != cb);
-            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
-        }
-        std::mem::swap(&mut prev, &mut curr);
-    }
-    prev[b_chars.len()]
-}
-pub fn scalar_text(value: &Value) -> exn::Result<String, IoError> {
-    match value {
-        Value::String(s) => Ok(s.clone()),
-        Value::Bool(_) | Value::Number(_) => Ok(value.to_string()),
-        Value::Array(v)
-            if v.iter()
-                .all(|i| matches!(i, Value::String(_) | Value::Bool(_) | Value::Number(_))) =>
-        {
-            Ok(value.to_string())
-        }
-        _ => exn::bail!(IoError::invalid_sql("Expected a workspace scalar")),
-    }
-}
-fn options(
-    values: &BTreeMap<String, Value>,
-    mount: bool,
-) -> exn::Result<BTreeMap<String, String>, IoError> {
-    values
-        .iter()
-        .map(|(k, v)| {
-            let roles = mount && matches!(k.as_str(), "allow_roles" | "write_roles");
-            if (roles && !v.is_string() && !v.is_array())
-                || (!roles && v.is_array())
-                || !ident(k)
-                || k.to_ascii_lowercase() != *k
-                || matches!(
-                    k.as_str(),
-                    "type" | "kind" | "provider" | "profile" | "auth" | "uri"
-                )
-            {
-                exn::bail!(IoError::invalid_sql("Unsupported workspace property"));
-            }
-            Ok((k.clone(), scalar_text(v)?))
-        })
-        .collect()
+fn read_only_default() -> bool {
+    true
 }
 
-impl WorkspaceSecret {
-    pub fn compile(
-        &self,
-        name: &str,
-        posture: WorkspacePosture,
-    ) -> exn::Result<SecretSpec, IoError> {
-        if self.options.contains_key("sources") {
-            if posture != WorkspacePosture::TrustedHost
-                || self.options.get("auth").and_then(Value::as_str) != Some("aws_chain")
-            {
-                exn::bail!(IoError::access_denied(
-                    "AWS sources require a trusted aws_chain secret"
-                ));
-            }
-            return SecretSpec::aws_workload(name, &self.kind, &self.options);
-        }
-        let mut props = options(&self.options, false)?;
-        props.insert("type".into(), self.kind.clone());
-        let secret = SecretSpec::new(name, props)?;
-        if posture == WorkspacePosture::RemoteUntrusted {
-            secret.confined()
-        } else {
-            Ok(secret)
-        }
-    }
+fn hive_partitioning_default() -> bool {
+    true
 }
-impl WorkspaceMount {
-    /// Client-side catalog binding. The physical mount lives on the coordinator.
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CatalogSpec {
+    IcebergRest {
+        uri: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        warehouse: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        prefix: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        auth: Option<String>,
+        #[serde(default = "read_only_default")]
+        read_only: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        limits: Option<SourceLimits>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allow_roles: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        write_roles: Vec<String>,
+    },
+    Iceberg {
+        uri: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        auth: Option<String>,
+        #[serde(default = "read_only_default")]
+        read_only: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        limits: Option<SourceLimits>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allow_roles: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        write_roles: Vec<String>,
+    },
+    Directory {
+        uri: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        auth: Option<String>,
+        #[serde(default = "read_only_default")]
+        read_only: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        limits: Option<SourceLimits>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allow_roles: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        write_roles: Vec<String>,
+    },
+    Goose {
+        uri: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        auth: Option<String>,
+        #[serde(default = "read_only_default")]
+        read_only: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allow_roles: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        write_roles: Vec<String>,
+    },
+    Sample {
+        #[schemars(schema_with = "tooling::dataset_schema")]
+        dataset: SampleDataset,
+        #[schemars(range(min = 0, max = 1000))]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sf: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        seed: Option<u64>,
+    },
+    Remote {
+        compute: String,
+    },
+    Plugin {
+        driver: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        uri: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        auth: Option<String>,
+        #[serde(default = "read_only_default")]
+        read_only: bool,
+        #[serde(default)]
+        options: BTreeMap<String, Value>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allow_roles: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        write_roles: Vec<String>,
+    },
+}
+
+impl CatalogSpec {
     pub fn compute(&self) -> Option<&str> {
-        (self.kind == "remote").then_some(&self.uri)
+        match self {
+            Self::Remote { compute } => Some(compute.as_str()),
+            _ => None,
+        }
     }
 
-    pub fn compile(
-        &self,
-        name: &str,
-        posture: WorkspacePosture,
-        policy: &LocationPolicy,
-    ) -> exn::Result<MountSpec, IoError> {
-        if posture == WorkspacePosture::RemoteUntrusted
-            && self
-                .options
-                .keys()
-                .any(|key| matches!(key.as_str(), "allow_roles" | "write_roles"))
-        {
-            exn::bail!(IoError::access_denied("Mount roles are server policy"));
+    pub fn allow_roles(&self) -> &[String] {
+        match self {
+            Self::IcebergRest { allow_roles, .. }
+            | Self::Iceberg { allow_roles, .. }
+            | Self::Directory { allow_roles, .. }
+            | Self::Goose { allow_roles, .. }
+            | Self::Plugin { allow_roles, .. } => allow_roles,
+            Self::Sample { .. } | Self::Remote { .. } => &[],
         }
-        let mut props = options(&self.options, true)?;
-        props.remove("max_inflight_reads");
-        props.insert("type".into(), self.kind.clone());
-        if props.contains_key("secret") {
-            exn::bail!(IoError::invalid_sql(
-                "Use auth=secret.<name> for mount credentials"
-            ));
+    }
+
+    pub fn write_roles(&self) -> &[String] {
+        match self {
+            Self::IcebergRest { write_roles, .. }
+            | Self::Iceberg { write_roles, .. }
+            | Self::Directory { write_roles, .. }
+            | Self::Goose { write_roles, .. }
+            | Self::Plugin { write_roles, .. } => write_roles,
+            Self::Sample { .. } | Self::Remote { .. } => &[],
         }
-        if let Some(auth) = &self.auth {
-            if matches!(auth,AuthMode::SecretRef{name} if !ident(name)|| *name != name.to_ascii_lowercase())
-            {
-                exn::bail!(IoError::invalid_sql("Invalid credential reference"));
-            }
-            if let AuthMode::SecretRef { name } = auth {
-                props.insert("secret".into(), name.clone());
-            }
-        }
-        let remote = posture == WorkspacePosture::RemoteUntrusted;
-        let confined;
-        let policy = if remote {
-            confined = LocationPolicy::confined(Vec::new());
-            &confined
-        } else {
-            policy
-        };
-        let mut delegation = BTreeMap::new();
-        let keys: &[&str] = match self.auth {
-            Some(AuthMode::Passthrough) => &[
-                "token_exchange_uri",
-                "oauth2_server_uri",
-                "scope",
-                "audience",
-                "subject_token_type",
-                "requested_token_type",
-            ],
-            Some(AuthMode::OidcSts) => &[
-                "role_arn",
-                "sts_endpoint",
-                "region",
-                "role_session_name",
-                "session_policy",
-            ],
-            _ => &[],
-        };
-        for &key in keys {
-            if let Some(value) = props.remove(key) {
-                if key.ends_with("_uri") || key == "sts_endpoint" {
-                    crate::delegation::secure_url(&value, policy.http)?;
-                }
-                delegation.insert(key.to_owned(), value);
-            }
-        }
-        let mut mount = MountSpec::new(self.uri.clone(), Some(name.to_owned()), props, policy)?
-            .with_restricted(remote);
-        if let Some(auth @ (AuthMode::Passthrough | AuthMode::OidcSts)) = &self.auth {
-            if mount.kind == MountKind::Sample
-                || (matches!(auth, AuthMode::Passthrough) && mount.kind != MountKind::IcebergRest)
-            {
-                exn::bail!(IoError::invalid_sql(
-                    "Incompatible delegated mount authentication"
-                ));
-            }
-            mount.delegation = delegation;
-            mount.delegated_auth = Some(auth.clone());
-        }
-        Ok(mount)
     }
 }
 
-#[derive(Clone, Default)]
-pub struct SessionSettings {
-    pub baseline: BTreeMap<String, Value>,
-    pub overrides: std::collections::BTreeSet<String>,
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum OneOrMany<T> {
+    One(T),
+    Many(#[schemars(length(min = 1))] Vec<T>),
 }
 
-/// A client resolves the connection locally and forwards just the projected workspace.
-/// Storage mounts and host credentials remain in the original workspace.
-#[derive(Debug, Serialize)]
+impl<T> AsRef<[T]> for OneOrMany<T> {
+    fn as_ref(&self) -> &[T] {
+        match self {
+            Self::One(item) => std::slice::from_ref(item),
+            Self::Many(items) => items,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TableSpec {
+    pub uri: OneOrMany<String>,
+    #[serde(default, deserialize_with = "codec::table_format")]
+    #[schemars(schema_with = "tooling::format_schema")]
+    pub format: TableFormatSpec,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth: Option<String>,
+    #[serde(default = "read_only_default")]
+    pub read_only: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limits: Option<SourceLimits>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TableFormatSpec {
+    #[default]
+    Auto,
+    Parquet {
+        #[serde(default = "hive_partitioning_default")]
+        hive_partitioning: bool,
+    },
+    Csv {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        delimiter: Option<char>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        header: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        compression: Option<String>,
+    },
+    Tsv {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        header: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        compression: Option<String>,
+    },
+    Jsonl {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        compression: Option<String>,
+    },
+    Avro,
+    Iceberg {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        snapshot_id: Option<i64>,
+    },
+    Goose,
+    Plugin {
+        driver: String,
+        #[serde(default)]
+        options: BTreeMap<String, Value>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ViewSpec {
+    pub sql: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Client-side projection forwarded to a remote compute connection.
+/// Host credentials, local mounts, and unrelated catalogs are never forwarded.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RemoteRoute {
     pub compute: String,
     pub workspace: WorkspaceSpec,
@@ -352,21 +449,22 @@ pub struct RemoteRoute {
 
 impl WorkspaceSpec {
     pub fn remote_route(&self, compute: &str) -> RemoteRoute {
-        let mut workspace = WorkspaceSpec::default();
-        if let Some(db) = &self.database
+        let mut workspace = WorkspaceSpec {
+            limits: self.limits.clone(),
+            ..WorkspaceSpec::default()
+        };
+        if let Some(db) = &self.defaults.database
             && self
-                .mounts
+                .catalogs
                 .get(db.split('.').next().unwrap_or_default())
-                .and_then(WorkspaceMount::compute)
+                .and_then(CatalogSpec::compute)
                 == Some(compute)
         {
-            workspace.database = Some(db.clone());
+            workspace.defaults.database = Some(db.clone());
         }
-        for (key, value) in &self.settings {
-            if SETTINGS.contains(&key.as_str()) {
-                workspace.settings.insert(key.clone(), value.clone());
-            }
-        }
+        workspace.defaults.timezone = self.defaults.timezone.clone();
+        workspace.defaults.stage_execution_mode = self.defaults.stage_execution_mode.clone();
+        workspace.defaults.read_only = self.defaults.read_only;
         RemoteRoute {
             compute: compute.to_owned(),
             workspace,
@@ -380,778 +478,110 @@ impl WorkspaceSpec {
             |r| serde_json::to_string(r).expect("route fields are JSON values"),
         )
     }
+}
 
-    /// Decode an untrusted envelope directly under remote policy.
-    pub fn from_remote_json(value: Value) -> exn::Result<Self, IoError> {
-        let fields: WorkspaceFields = serde_json::from_value(value)
-            .map_err(|_| IoError::invalid_sql("Invalid workspace object"))?;
-        let spec = fields.into_spec();
-        spec.validate(WorkspacePosture::RemoteUntrusted)?;
-        Ok(spec)
-    }
-
-    pub fn parse(
-        dsl: &str,
-        mode: WorkspaceParseMode,
-        posture: WorkspacePosture,
-    ) -> exn::Result<Self, IoError> {
-        Self::parse_with_base_dir(dsl, mode, posture, None)
-    }
-
-    /// Resolve trusted Goosefile paths relative to the directory containing the file.
-    pub fn parse_with_base_dir(
-        dsl: &str,
-        mode: WorkspaceParseMode,
-        posture: WorkspacePosture,
-        base_dir: Option<&Path>,
-    ) -> exn::Result<Self, IoError> {
-        parser::parse(Self::default(), dsl, mode, posture, base_dir, None, None)
-    }
-
-    pub fn overlay_dsl(
-        &self,
-        dsl: &str,
-        mode: WorkspaceParseMode,
-        posture: WorkspacePosture,
-    ) -> exn::Result<Self, IoError> {
-        parser::parse(self.clone(), dsl, mode, posture, None, None, None)
-    }
-
-    /// Embedded callers can pass inline DSL or a Goosefile's text and absolute
-    /// parent directory through the same C string. Only the host sets the posture.
-    pub fn overlay_embedded(
-        &self,
-        source: &str,
-        mode: WorkspaceParseMode,
-        posture: WorkspacePosture,
-    ) -> exn::Result<Self, IoError> {
-        if !source.trim_start().starts_with('{') {
-            return self.overlay_dsl(source, mode, posture);
+pub fn scalar_text(value: &Value) -> exn::Result<String, crate::IoError> {
+    match value {
+        Value::String(s) => Ok(s.clone()),
+        Value::Bool(_) | Value::Number(_) => Ok(value.to_string()),
+        Value::Array(v)
+            if v.iter()
+                .all(|i| matches!(i, Value::String(_) | Value::Bool(_) | Value::Number(_))) =>
+        {
+            Ok(value.to_string())
         }
+        _ => exn::bail!(crate::IoError::invalid_sql("Expected a workspace scalar")),
+    }
+}
+
+impl CatalogSpec {
+    pub fn from_location(
+        kind: crate::mounts::MountKind,
+        uri: String,
+    ) -> exn::Result<Self, crate::IoError> {
+        use crate::mounts::MountKind;
+        let kind = match kind {
+            MountKind::Goose => "goose",
+            MountKind::Directory => "directory",
+            MountKind::IcebergDirectory => "iceberg",
+            MountKind::IcebergRest => "iceberg_rest",
+            MountKind::Sample => {
+                let sample = goose_sample::SampleMountSpec::from_uri(&uri)?;
+                return Ok(Self::Sample {
+                    dataset: sample.dataset,
+                    sf: Some(sample.scale_factor),
+                    seed: Some(sample.seed),
+                });
+            }
+        };
+        serde_json::from_value(serde_json::json!({"type":kind,"uri":uri,"read_only":false}))
+            .map_err(|_| crate::IoError::invalid_sql("Invalid catalog location").into())
+    }
+}
+
+impl WorkspaceSpec {
+    pub fn parse(text: &str) -> exn::Result<Self, crate::IoError> {
+        parse_str(text, WorkspaceFormat::sniff(text))
+    }
+
+    /// File callers of the embedded C ABI supply the source and its directory together.
+    pub fn parse_embedded(text: &str, posture: &TrustPosture) -> exn::Result<Self, crate::IoError> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
-        struct Goosefile {
+        struct FileInput {
             dsl: String,
-            base_dir: String,
+            base_dir: PathBuf,
         }
-        let file: Goosefile = serde_json::from_str(source)
-            .map_err(|_| IoError::invalid_sql("Expected Goosefile dsl and base_dir"))?;
-        let base_dir = Path::new(&file.base_dir);
-        if !base_dir.is_absolute() || file.base_dir.contains('\0') || file.dsl.contains('\0') {
-            exn::bail!(IoError::invalid_sql(
-                "Goosefile requires an absolute base_dir and NUL-free input"
-            ));
+        if let Ok(input) = serde_json::from_str::<FileInput>(text) {
+            if !input.base_dir.is_absolute() {
+                exn::bail!(crate::IoError::invalid_sql(
+                    "Expected an absolute Goosefile directory"
+                ));
+            }
+            let mut value = codec::document(&input.dsl, WorkspaceFormat::sniff(&input.dsl))?;
+            composition::anchor(&mut value, &input.base_dir, posture)?;
+            codec::decode(value)
+        } else {
+            Self::parse(text)
         }
-        parser::parse(
-            self.clone(),
-            &file.dsl,
-            WorkspaceParseMode::File,
-            posture,
-            Some(base_dir),
-            None,
-            None,
-        )
     }
 
-    pub fn edit_session(
-        &self,
-        dsl: &str,
-        posture: WorkspacePosture,
-        layers: &mut SessionSettings,
-    ) -> exn::Result<Self, IoError> {
-        parser::parse(
-            self.clone(),
-            dsl,
-            WorkspaceParseMode::Interactive,
-            posture,
-            None,
-            None,
-            Some(layers),
-        )
-    }
-
-    /// Optional per-worker caps for all reads in one query and for individual remote stores.
-    pub fn read_limits(&self) -> exn::Result<goose_vector::ReadLimits, IoError> {
-        let positive = |value: &Value| -> exn::Result<std::num::NonZeroU32, IoError> {
-            scalar_text(value)?.parse().map_err(|_| {
-                IoError::invalid_sql("max_inflight_reads requires a positive 32-bit integer").into()
-            })
-        };
-        let mut limits = goose_vector::ReadLimits {
+    pub fn read_limits(&self) -> exn::Result<goose_vector::ReadLimits, crate::IoError> {
+        let mut reads = goose_vector::ReadLimits {
             max_inflight: self
-                .settings
-                .get(INFLIGHT_READS)
-                .map(positive)
-                .transpose()?,
+                .limits
+                .max_inflight_reads
+                .and_then(std::num::NonZeroU32::new),
             ..Default::default()
         };
-        for mount in self.mounts.values() {
-            if let Some(value) = mount.options.get(INFLIGHT_READS) {
-                let limit = positive(value)?;
-                let key = crate::opendal_store::read_limit_scope(&mount.uri)?;
-                limits
+        for catalog in self.catalogs.values() {
+            if let CatalogSpec::Iceberg {
+                uri,
+                limits: Some(limits),
+                ..
+            }
+            | CatalogSpec::Directory {
+                uri,
+                limits: Some(limits),
+                ..
+            }
+            | CatalogSpec::IcebergRest {
+                uri,
+                limits: Some(limits),
+                ..
+            } = catalog
+                && let Some(limit) = limits
+                    .max_inflight_reads
+                    .and_then(std::num::NonZeroU32::new)
+            {
+                let scope = crate::opendal_store::read_limit_scope(uri)?;
+                reads
                     .stores
-                    .entry(key)
-                    .and_modify(|old| *old = (*old).min(limit))
+                    .entry(scope)
+                    .and_modify(|n| *n = (*n).min(limit))
                     .or_insert(limit);
             }
         }
-        Ok(limits)
-    }
-
-    /// Optional distributed execution preference declared by this workspace.
-    pub fn stage_execution_mode(
-        &self,
-    ) -> exn::Result<Option<goose_ir::StageExecutionMode>, IoError> {
-        self.settings
-            .get(STAGE_MODE)
-            .map(|value| {
-                value
-                    .as_str()
-                    .unwrap_or_default()
-                    .parse()
-                    .map_err(|e: goose_ir::IrError| {
-                        exn::Exn::new(IoError::invalid_sql(e.to_string()))
-                    })
-            })
-            .transpose()
-    }
-
-    /// Optional cell materialized input row cap (`set max_cell_input_rows = 2000000`).
-    pub fn max_cell_input_rows(&self) -> exn::Result<Option<usize>, IoError> {
-        let Some(value) = self.settings.get(CELL_ROWS) else {
-            return Ok(None);
-        };
-        let n = match value {
-            Value::Number(num) => num.as_u64(),
-            Value::String(s) => s.trim().replace('_', "").parse::<u64>().ok(),
-            _ => None,
-        }
-        .and_then(|v| usize::try_from(v).ok())
-        .filter(|&v| v > 0)
-        .ok_or_else(|| {
-            IoError::invalid_sql(
-                "Setting 'max_cell_input_rows' must be a positive integer (e.g. 1000000)",
-            )
-        })?;
-        Ok(Some(n))
-    }
-
-    /// Optional cell materialized input byte cap (`set max_cell_input_bytes = "256MiB"` or integer
-    /// bytes).
-    pub fn max_cell_input_bytes(&self) -> exn::Result<Option<usize>, IoError> {
-        let Some(value) = self.settings.get(CELL_BYTES) else {
-            return Ok(None);
-        };
-        let bytes = match value {
-            Value::Number(num) => num.as_u64(),
-            Value::String(s) => parse_workspace_byte_size(s),
-            _ => None,
-        }
-        .and_then(|v| usize::try_from(v).ok())
-        .filter(|&v| v > 0)
-        .ok_or_else(|| {
-            IoError::invalid_sql(
-                "Setting 'max_cell_input_bytes' must be a positive byte count or size string (e.g. \"128MiB\")",
-            )
-        })?;
-        Ok(Some(bytes))
-    }
-
-    pub fn validate(&self, posture: WorkspacePosture) -> exn::Result<(), IoError> {
-        self.validate_fields(posture)?;
-        self.validate_scopes(|_| false, |name| format!("secret '{name}'"))
-    }
-
-    fn validate_scopes(
-        &self,
-        deferred: impl Fn(&str) -> bool,
-        describe: impl Fn(&str) -> String,
-    ) -> exn::Result<(), IoError> {
-        let mut scopes = BTreeMap::new();
-        for (name, secret) in &self.secrets {
-            let Some(scope) = secret.options.get("scope").and_then(Value::as_str) else {
-                continue;
-            };
-            if deferred(name) {
-                continue;
-            }
-            let family = match secret.kind.as_str() {
-                "s3" | "aws" | "r2" => "s3",
-                other => other,
-            };
-            // Field validation has already checked that every scope is canonicalizable.
-            let canonical = crate::credentials::canonicalize_location_for_prefix(scope)
-                .ok_or_else(|| IoError::invalid_sql("Invalid secret scope"))?;
-            if let Some(previous) = scopes.insert((family, canonical), name.as_str()) {
-                exn::bail!(IoError::invalid_sql(format!(
-                    "Workspace scope conflict between {} and {}",
-                    describe(previous),
-                    describe(name),
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    fn validate_fields(&self, posture: WorkspacePosture) -> exn::Result<(), IoError> {
-        if let Some(name) = &self.database
-            && (*name != name.to_ascii_lowercase()
-                || !name.split('.').all(ident)
-                || name.split('.').count() > 2)
-        {
-            exn::bail!(IoError::invalid_sql(
-                "Invalid workspace catalog or namespace"
-            ));
-        }
-        self.stage_execution_mode()?;
-        self.max_cell_input_rows()?;
-        self.max_cell_input_bytes()?;
-        self.read_limits()?;
-        for (key, val) in &self.settings {
-            check_key(key)
-                .map_err(|err| IoError::invalid_sql(format!("Setting '{key}': {}", err.message)))?;
-            if key == TIMEZONE && val.as_str().is_none_or(|s| s.trim().is_empty()) {
-                exn::bail!(IoError::invalid_sql(
-                    "Setting 'timezone' must be a nonempty string"
-                ));
-            }
-            scalar_text(val)?;
-        }
-        for (name, secret) in &self.secrets {
-            if !ident(name)
-                || *name != name.to_ascii_lowercase()
-                || secret.kind != secret.kind.to_ascii_lowercase()
-            {
-                exn::bail!(IoError::invalid_sql("Invalid secret identifier"));
-            }
-            secret.compile(name, posture)?;
-        }
-        for (name, mount) in &self.mounts {
-            if !ident(name)
-                || *name != name.to_ascii_lowercase()
-                || mount.kind != mount.kind.to_ascii_lowercase()
-            {
-                exn::bail!(IoError::invalid_sql("Invalid mount identifier"));
-            }
-            if let Some(compute) = mount.compute() {
-                if posture != WorkspacePosture::TrustedHost {
-                    exn::bail!(IoError::invalid_sql(
-                        "Remote catalog bindings are client-only"
-                    ));
-                }
-                if !compute_ident(compute) || mount.auth.is_some() || !mount.options.is_empty() {
-                    exn::bail!(IoError::invalid_sql(format!(
-                        "Remote mount '{name}' expects a named connection ([a-zA-Z_][a-zA-Z0-9_-]*) without credentials or options"
-                    )));
-                }
-                if matches!(name.as_str(), "information_schema" | "sample") {
-                    exn::bail!(IoError::invalid_sql(format!(
-                        "Reserved remote mount '{name}'"
-                    )));
-                }
-                continue;
-            }
-            let compiled = mount.compile(name, posture, &LocationPolicy::default())?;
-            if let Some(secret_name) = &compiled.secret_name {
-                let secret = self.secrets.get(secret_name).ok_or_else(|| {
-                    IoError::invalid_sql(format!(
-                        "Undefined secret '{secret_name}' for mount '{name}'"
-                    ))
-                })?;
-                let kind = secret.compile(secret_name, posture)?.kind();
-                let catalog_secret = matches!(
-                    kind,
-                    SecretType::Bearer | SecretType::OAuth2 | SecretType::Iceberg
-                );
-                if (compiled.kind == MountKind::IcebergRest) != catalog_secret {
-                    exn::bail!(IoError::invalid_sql(format!(
-                        "Incompatible secret for mount '{name}'"
-                    )));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    pub fn fingerprint(&self) -> [u8; 32] {
-        *blake3::hash(&serde_json::to_vec(self).expect("workspace fields are JSON values"))
-            .as_bytes()
-    }
-
-    pub fn to_redacted_dsl(&self) -> String {
-        use std::fmt::Write as _;
-        let mut out = String::new();
-        for (name, secret) in &self.secrets {
-            writeln!(out, "secret {name} {} {{", secret.kind).unwrap();
-            for key in secret.options.keys() {
-                writeln!(out, "  {key} = \"[redacted]\"").unwrap();
-            }
-            out.push_str("}\n");
-        }
-        for (name, mount) in &self.mounts {
-            let uri = Value::String(crate::redact_uri(&mount.uri));
-            writeln!(out, "mount {name} {} {uri} {{", mount.kind).unwrap();
-            if let Some(auth) = &mount.auth {
-                let mode = match auth {
-                    AuthMode::SecretRef { name } => format!("secret.{name}"),
-                    AuthMode::Passthrough => "auth.passthrough".into(),
-                    AuthMode::OidcSts => "auth.oidc_sts".into(),
-                };
-                writeln!(out, "  auth = {mode}").unwrap();
-            }
-            for (k, v) in &mount.options {
-                let safe = if !v.is_boolean() && !v.is_number() {
-                    Value::String("[redacted]".into())
-                } else {
-                    v.clone()
-                };
-                writeln!(out, "  {k} = {safe}").unwrap();
-            }
-            out.push_str("}\n");
-        }
-        for (k, v) in &self.settings {
-            writeln!(out, "set {k} = {v}").unwrap();
-        }
-        if let Some(name) = &self.database {
-            writeln!(out, "use {name}").unwrap();
-        }
-        out
-    }
-}
-
-impl fmt::Debug for WorkspaceSpec {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self, f)
-    }
-}
-impl fmt::Display for WorkspaceSpec {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_redacted_dsl())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use WorkspaceParseMode::File;
-    use WorkspaceParseMode::Interactive;
-    use WorkspacePosture::RemoteUntrusted;
-    use WorkspacePosture::TrustedHost;
-
-    use super::*;
-
-    #[test]
-    fn mount_roles_accept_lists_and_csv_only_on_the_server() {
-        let dsl = r#"mount finance directory "s3://corp/finance" {
-            allow_roles = [" analyst ", "reporting"]
-            write_roles = " accounting, manager "
-        }"#;
-        let spec = WorkspaceSpec::parse(dsl, File, TrustedHost).unwrap();
-        let mount = spec.mounts["finance"]
-            .compile("finance", TrustedHost, &LocationPolicy::default())
-            .unwrap();
-        assert_eq!(mount.allow_roles, ["analyst", "reporting"]);
-        assert_eq!(mount.write_roles, ["accounting", "manager"]);
-        assert!(WorkspaceSpec::parse(dsl, File, RemoteUntrusted).is_err());
-        for key in ["allow_roles", "write_roles"] {
-            for value in [
-                r#"" ""#,
-                r#""one,,two""#,
-                r#"["one",""]"#,
-                r#"["a\nb"]"#,
-                r#"[1]"#,
-                "false",
-            ] {
-                let bad = format!(r#"mount x directory "s3://corp/data" {{ {key} = {value} }}"#);
-                assert!(
-                    WorkspaceSpec::parse(&bad, File, TrustedHost).is_err(),
-                    "{bad}"
-                );
-            }
-            let json = serde_json::json!({"mounts":{"x":{"kind":"directory","uri":"s3://corp/data",(key):["r"]}}});
-            assert!(WorkspaceSpec::from_remote_json(json).is_err());
-        }
-    }
-
-    #[test]
-    fn startup_settings_require_launch_configuration() {
-        for key in [
-            "threads",
-            "num_threads",
-            "memory_limit",
-            "memory_limit_bytes",
-            "scratch_dir",
-            "cache_dir",
-            "cache_disk",
-            "cache_memory",
-            "scale_out_threshold",
-            "goose.threads",
-            "GOOSE_MEMORY_LIMIT",
-        ] {
-            let error =
-                WorkspaceSpec::parse(&format!("set {key} = 1"), File, TrustedHost).unwrap_err();
-            assert!(
-                error.message.contains("Startup resource limits"),
-                "{key}: {error}"
-            );
-        }
-        WorkspaceSpec::parse("set timezone = \"UTC\"", File, TrustedHost).unwrap();
-    }
-
-    #[test]
-    fn files_reject_duplicate_declarations_but_edits_can_override_them() {
-        let base = WorkspaceSpec::parse(
-            r#"use sample.tpch; set stage_execution_mode = "batch""#,
-            File,
-            TrustedHost,
-        )
-        .unwrap();
-        for (first, second) in [
-            ("use sample.tpch", "USE sample.market"),
-            (
-                "set timezone = \"UTC\"",
-                "set TIMEZONE = \"Asia/Singapore\"",
-            ),
-            ("set custom.enabled = true", "set custom.enabled = false"),
-        ] {
-            let dsl = format!("{first}\n  {second}");
-            let err = base.overlay_dsl(&dsl, File, TrustedHost).unwrap_err();
-            assert!(err.message.contains("line 2, column 3: Duplicate"), "{err}");
-            let edited = base.overlay_dsl(&dsl, Interactive, TrustedHost).unwrap();
-            let layered = base.overlay_dsl(second, File, TrustedHost).unwrap();
-            assert_eq!(edited, layered);
-        }
-    }
-
-    #[test]
-    fn settings_have_known_names_and_typed_values_in_dsl_and_json() {
-        for (key, value) in [
-            ("stage_execution_mod", serde_json::json!("batch")),
-            ("timezone", serde_json::json!(false)),
-            ("enabled", serde_json::json!(true)),
-        ] {
-            let dsl = format!("use sample.tpch\nset {key} = {value}");
-            let error = WorkspaceSpec::parse(&dsl, File, TrustedHost).unwrap_err();
-            assert!(error.message.contains("line 2, column 1"), "{error}");
-            let json = serde_json::json!({"settings":{(key):value}});
-            assert!(WorkspaceSpec::from_remote_json(json).is_err());
-        }
-        let dsl = "unset stage_execution_mod";
-        let error = WorkspaceSpec::parse(dsl, Interactive, TrustedHost).unwrap_err();
-        assert!(
-            error
-                .message
-                .contains("Did you mean 'stage_execution_mode'?")
-        );
-    }
-
-    #[test]
-    fn file_backed_secrets_resolve_from_the_trusted_workspace_directory() {
-        use crate::iceberg::rest_client::RestCatalogAuth;
-
-        let config = std::env::temp_dir().join(crate::new_run_id());
-        std::fs::create_dir(&config).unwrap();
-        std::fs::write(config.join("creds.json"), "{}").unwrap();
-        let dsl = r#"secret catalog bearer {token_file="token"}
-                     secret storage gcs {credential_path="creds.json"}"#;
-        let spec =
-            WorkspaceSpec::parse_with_base_dir(dsl, File, TrustedHost, Some(&config)).unwrap();
-        let auth = spec.secrets["catalog"]
-            .compile("catalog", TrustedHost)
-            .unwrap()
-            .rest_auth("https://catalog.example")
-            .unwrap();
-        assert!(matches!(auth, RestCatalogAuth::BearerFile(path) if path == config.join("token")));
-        let uri = "gs://example/data";
-        let credentials = spec.secrets["storage"]
-            .compile("storage", TrustedHost)
-            .unwrap()
-            .storage_credentials(uri)
-            .unwrap();
-        assert_eq!(
-            credentials.for_location_now(uri).unwrap().config["gcs.credential"],
-            "e30="
-        );
-        assert!(
-            WorkspaceSpec::parse_with_base_dir(dsl, File, RemoteUntrusted, Some(&config)).is_err()
-        );
-        let source = serde_json::json!({"base_dir":config,"dsl":dsl}).to_string();
-        let base = WorkspaceSpec::default();
-        assert_eq!(
-            base.overlay_embedded(&source, File, TrustedHost).unwrap(),
-            spec
-        );
-        assert!(
-            base.overlay_embedded(&source, Interactive, RemoteUntrusted)
-                .is_err()
-        );
-        std::fs::remove_dir_all(config).unwrap();
-    }
-
-    #[test]
-    fn trusted_workload_resolves_and_cannot_be_confined() {
-        let host = goose_ir::GlobalContext::isolated()
-            .env("AWS_ACCESS_KEY_ID", "fixture-id")
-            .env("AWS_SECRET_ACCESS_KEY", "fixture-secret")
-            .build();
-        let _guard = host.enter();
-        let spec = WorkspaceSpec::parse(
-            r#"secret data s3 { auth = aws_chain() sources = ["env"] }"#,
-            File,
-            TrustedHost,
-        )
-        .unwrap();
-        let secret = spec.secrets["data"].compile("data", TrustedHost).unwrap();
-        let uri = "s3://fixture/object";
-        let credentials = secret.storage_credentials(uri).unwrap();
-        assert_eq!(
-            credentials.for_location_now(uri).unwrap().config["s3.access-key-id"],
-            "fixture-id"
-        );
-        assert!(secret.confined().is_err());
-        assert!(
-            spec.secrets["data"]
-                .compile("data", RemoteUntrusted)
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn oss_workload_requires_a_trusted_host_and_an_oss_endpoint() {
-        let endpoint = "https://s3.oss-cn-hangzhou-internal.aliyuncs.com";
-        let dsl = format!(
-            r#"secret test s3 {{ sources = ["aliyun_ecs"] auth = aws_chain() endpoint = "{endpoint}" }}"#
-        );
-        assert!(WorkspaceSpec::parse(&dsl, File, TrustedHost).is_ok());
-        assert!(WorkspaceSpec::parse(&dsl, File, RemoteUntrusted).is_err());
-        for invalid in [
-            "http://s3.oss-cn-hangzhou.aliyuncs.com",
-            "https://oss-cn-hangzhou-internal.aliyuncs.com",
-            "https://s3.oss-cn-hangzhou.aliyuncs.com.example.org",
-        ] {
-            assert!(
-                WorkspaceSpec::parse(&dsl.replace(endpoint, invalid), File, TrustedHost).is_err()
-            );
-        }
-    }
-
-    #[test]
-    fn workload_sources_are_trusted_configuration_only() {
-        let dsl =
-            r#"secret test s3 { sources = ["imds"] auth = aws_chain() region = "us-east-1" }"#;
-        let spec = WorkspaceSpec::parse(dsl, File, TrustedHost).unwrap();
-        let json = serde_json::to_value(&spec).unwrap();
-        assert_eq!(
-            json["secrets"]["test"]["sources"],
-            serde_json::json!(["imds"])
-        );
-        assert!(WorkspaceSpec::parse(dsl, File, RemoteUntrusted).is_err());
-        let copy: WorkspaceSpec = serde_json::from_value(json).unwrap();
-        assert!(copy.validate(RemoteUntrusted).is_err());
-        assert_eq!(copy.fingerprint(), spec.fingerprint());
-        for endpoint in [
-            "https://example.invalid",
-            "http://169.254.169.254",
-            "https://sts.eu-west-1.amazonaws.com",
-        ] {
-            let configured = dsl.replace(" }", &format!(" sts_endpoint = \"{endpoint}\" }}"));
-            assert!(WorkspaceSpec::parse(&configured, File, TrustedHost).is_err());
-        }
-        for sources in ["[]", r#"["url"]"#, r#"["env","env"]"#] {
-            assert!(
-                WorkspaceSpec::parse(&dsl.replace(r#"["imds"]"#, sources), File, TrustedHost)
-                    .is_err()
-            );
-        }
-    }
-
-    #[test]
-    fn missing_named_config_is_optional_only_for_legacy_aws_chain() {
-        let host = goose_ir::GlobalContext::isolated()
-            .env("AWS_PROFILE", "reader")
-            .env("AWS_CONFIG_FILE", "/fixture/missing")
-            .env("AWS_SHARED_CREDENTIALS_FILE", "/fixture/credentials")
-            .host_file(
-                "/fixture/credentials",
-                "[reader]\naws_access_key_id=fixture-id\naws_secret_access_key=fixture-secret\n",
-            )
-            .build();
-        let _guard = host.enter();
-        let dsl = "secret data s3 { auth = aws_chain() }";
-        let legacy = WorkspaceSpec::parse(dsl, File, TrustedHost).unwrap();
-        assert_eq!(legacy.secrets["data"].options["key_id"], "fixture-id");
-        let explicit = WorkspaceSpec::parse(
-            r#"secret data s3 { auth = aws_chain() sources = ["profile"] }"#,
-            File,
-            TrustedHost,
-        )
-        .unwrap();
-        let secret = explicit.secrets["data"]
-            .compile("data", TrustedHost)
-            .unwrap();
-        assert!(secret.storage_credentials("s3://fixture/object").is_err());
-    }
-    #[test]
-    fn existing_aws_chain_fingerprint_matches_static_workspace() {
-        let host = goose_ir::GlobalContext::isolated()
-            .env("AWS_ACCESS_KEY_ID", "fixture-id")
-            .env("AWS_SECRET_ACCESS_KEY", "fixture-secret")
-            .env("AWS_CONFIG_FILE", "/fixture/config")
-            .env("AWS_SHARED_CREDENTIALS_FILE", "/fixture/credentials")
-            .host_file("/fixture/config", "[default]\nregion = eu-west-1\n")
-            .host_file("/fixture/credentials", "[default]\nregion = us-west-2\n")
-            .build();
-        let _guard = host.enter();
-        let spec = WorkspaceSpec::parse("secret data s3 { auth = aws_chain() }", File, TrustedHost)
-            .unwrap();
-        let canonical = br#"{"secrets":{"data":{"kind":"s3","key_id":"fixture-id","region":"eu-west-1","secret":"fixture-secret"}}}"#;
-        assert_eq!(serde_json::to_vec(&spec).unwrap(), canonical);
-        assert_eq!(spec.fingerprint(), *blake3::hash(canonical).as_bytes());
-    }
-
-    #[test]
-    fn workspace_refs_order_roundtrip_and_redaction() {
-        let host = goose_ir::GlobalContext::isolated()
-            .env("CLIENT", "test-client")
-            .host_file("/test/credential", "unit-test-secret\r\n")
-            .build();
-        let _guard = host.enter();
-        let dsl = r#"
-        # A mount can precede its credential.
-        use lake.analytics
-        mount lake iceberg_rest "https://catalog.example.com" { auth = secret.cred }
-        secret cred oauth2 { client_id = env("CLIENT") client_secret = file("/test/credential") token_url = "https://idp.example.com/token" audience = "catalog" }
-        set custom.enabled = [true, 12, "x"] // list
-        "#;
-        let spec = WorkspaceSpec::parse(dsl, File, TrustedHost).unwrap();
-        assert_eq!(
-            spec.secrets["cred"].options["client_secret"],
-            "unit-test-secret"
-        );
-        assert!(!format!("{spec:?}").contains("test-client"));
-        assert!(!spec.to_string().contains("unit-test-secret"));
-        let json = serde_json::to_value(&spec).unwrap();
-        assert_eq!(json["mounts"]["lake"]["auth"]["name"], "cred");
-        let copy: WorkspaceSpec = serde_json::from_value(json).unwrap();
-        assert_eq!(spec.fingerprint(), copy.fingerprint());
-        assert_ne!(
-            spec.fingerprint(),
-            spec.overlay_dsl("unset custom.enabled", Interactive, TrustedHost)
-                .unwrap()
-                .fingerprint()
-        );
-        assert!(WorkspaceSpec::parse(dsl, File, RemoteUntrusted).is_err());
-        for dsl in [
-            "mount x sample \"tpch\"\nmount x sample \"market\"",
-            "unset key",
-            "unmount x",
-            "set Goose.TENANT_weight=3",
-            "mount c iceberg_rest \"https://catalog.example.com\" { auth=secret.missing }",
-        ] {
-            let error = WorkspaceSpec::parse(dsl, File, TrustedHost).unwrap_err();
-            assert!(error.message.contains("line") && error.message.contains("column"));
-        }
-        let spec = WorkspaceSpec::parse(
-            "use x.main; mount x sample \"tpch\"; mount x sample \"market\"",
-            Interactive,
-            RemoteUntrusted,
-        )
-        .unwrap();
-        assert_eq!(spec.mounts["x"].uri, "market");
-        let spec = spec
-            .overlay_dsl("unmount x", Interactive, RemoteUntrusted)
-            .unwrap();
-        assert!(spec.mounts.is_empty() && spec.database.is_none());
-    }
-    #[test]
-    fn json_envelopes_validate_before_use() {
-        for value in [
-            r#"{"use":"a.b.c"}"#,
-            r#"{"settings":{"tenant_id":42}}"#,
-            r#"{"mounts":{"Mixed":{"kind":"sample","uri":"tpch"}}}"#,
-            r#"{"mounts":{"m":{"kind":"sample","uri":"tpch","sf":[1]}}}"#,
-            r#"{"secrets":{"s":{"kind":"wrong"}}}"#,
-            r#"{"mounts":{"m":{"kind":"iceberg_rest","uri":"https://example.com","auth":{"mode":"secret","name":"unknown"}}}}"#,
-        ] {
-            assert!(serde_json::from_str::<WorkspaceSpec>(value).is_err());
-        }
-    }
-    #[test]
-    fn remote_workspace_confines_host_capabilities_and_preserves_auth_mode() {
-        for dsl in [
-            "mount work goose \"./test.goose\"",
-            "mount dir directory \"/tmp\"",
-            "secret k s3 {auth=aws_chain()}",
-            "secret k bearer {token_file=\"/token\"}",
-            "secret k s3 {credential_path=\"/cred\"}",
-            "secret k bearer {token=file(\"/token\")}",
-            "mount lake iceberg_rest \"http://127.0.0.1\"",
-            "secret s s3 {endpoint=\"http://169.254.169.254\"}",
-            "secret s s3 {}; mount lake iceberg_rest \"https://catalog.example.com\" {auth=secret.s}",
-        ] {
-            assert!(
-                WorkspaceSpec::parse(dsl, File, RemoteUntrusted).is_err(),
-                "{dsl}"
-            );
-        }
-        for mode in ["passthrough", "oidc_sts"] {
-            let spec = WorkspaceSpec::parse(
-                &format!(
-                    "mount lake iceberg_rest \"https://catalog.example.com\" {{auth=auth.{mode}}}"
-                ),
-                File,
-                RemoteUntrusted,
-            )
-            .unwrap();
-            assert_eq!(
-                serde_json::to_value(&spec).unwrap()["mounts"]["lake"]["auth"]["mode"],
-                mode
-            );
-            let mount = spec.mounts["lake"]
-                .compile("lake", RemoteUntrusted, &LocationPolicy::default())
-                .unwrap();
-            assert!(mount.check_auth().is_err());
-        }
-    }
-    #[test]
-    fn workspace_limits_share_a_bucket_and_reject_zero() {
-        let spec: WorkspaceSpec = serde_json::from_value(serde_json::json!({
-            "settings":{"max_inflight_reads":64},
-            "mounts":{
-                "a":{"kind":"directory","uri":"s3://events/one","max_inflight_reads":24},
-                "b":{"kind":"directory","uri":"s3://events/two","max_inflight_reads":12}
-            }
-        }))
-        .unwrap();
-        let limits = spec.read_limits().unwrap();
-        assert_eq!(limits.max_inflight.unwrap().get(), 64);
-        assert_eq!(limits.stores["s3://events"].get(), 12);
-        assert!(
-            serde_json::from_value::<WorkspaceSpec>(serde_json::json!({
-                "settings":{"max_inflight_reads":0}
-            }))
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn workspace_byte_sizes_use_bsize_si_and_iec_units() {
-        let si = serde_json::from_value::<WorkspaceSpec>(serde_json::json!({
-            "settings": { "max_cell_input_bytes": "1GB" }
-        }))
-        .unwrap();
-        assert_eq!(si.max_cell_input_bytes().unwrap(), Some(1_000_000_000));
-
-        let iec = serde_json::from_value::<WorkspaceSpec>(serde_json::json!({
-            "settings": { "max_cell_input_bytes": "1GiB" }
-        }))
-        .unwrap();
-        assert_eq!(iec.max_cell_input_bytes().unwrap(), Some(1 << 30));
-
-        let frac = serde_json::from_value::<WorkspaceSpec>(serde_json::json!({
-            "settings": { "max_cell_input_bytes": "1.5MiB" }
-        }))
-        .unwrap();
-        assert_eq!(frac.max_cell_input_bytes().unwrap(), Some(1536 << 10));
+        Ok(reads)
     }
 }

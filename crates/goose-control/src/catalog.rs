@@ -1123,8 +1123,7 @@ mod tests {
 
     use goose_io::auth::JwtClaimsPolicy;
     use goose_io::auth::JwtVerifier;
-    use goose_io::workspace::WorkspaceParseMode;
-    use goose_io::workspace::WorkspacePosture;
+    use goose_io::workspace::TrustPosture;
     use goose_io::workspace::WorkspaceSpec;
     use tokio::io::AsyncBufReadExt;
     use tokio::io::AsyncWriteExt;
@@ -1161,17 +1160,19 @@ mod tests {
         let (_, identity) = global.scope(verifier.verify_caller(&jwt)).await.unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = listener.local_addr().unwrap();
-        let spec = WorkspaceSpec::parse(
-            &format!(
-                r#"mount lake iceberg_rest "http://{endpoint}" {{ auth = auth.passthrough }}"#
-            ),
-            WorkspaceParseMode::File,
-            WorkspacePosture::TrustedHost,
-        )
+        let spec = WorkspaceSpec::parse(&format!(
+            r#"[auth.delegated]
+type="passthrough"
+[catalogs.lake]
+type="iceberg_rest"
+uri="http://{endpoint}"
+auth="delegated"
+read_only=false"#
+        ))
         .unwrap();
         // Use an existing session so session_overlay cannot install the caller on our behalf.
         control
-            .apply_workspace(&spec, WorkspacePosture::TrustedHost)
+            .apply_workspace(&spec, TrustPosture::TrustedHost)
             .unwrap();
         control.caller = Some(identity);
         assert!(control.tenant.is_none());

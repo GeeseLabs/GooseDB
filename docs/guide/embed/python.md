@@ -23,7 +23,7 @@ For named compute connections and job recovery, [build from the same checkout as
 
 Open an in-memory database with an inline workspace or pass a `Goosefile` path to mount local and cloud data. Child sessions share the object cache and scheduler while keeping their own settings.
 
-Passing a file path to `connect` or `apply_workspace` resolves local mounts and credential files relative to the Goosefile directory. Inline DSL uses the working directory. A file follows the [workspace declaration rules](../../reference/workspace-dsl.md) even when applied to an open session.
+Passing a file path to `connect` or `apply_workspace` resolves local mounts and credential files relative to the Goosefile directory. Inline text uses the working directory. A file follows the [workspace declaration rules](../../reference/workspace-dsl.md) even when applied to an open session.
 
 ```python
 import pygoose
@@ -32,13 +32,13 @@ import pygoose
 pygoose.sql("CALL tpch(6)").show()
 
 with pygoose.connect(
-    workspace='set timezone = "UTC"',
+    workspace='[defaults]\ntimezone = "UTC"',
     memory_limit_bytes=512 * 1024 * 1024,
     num_threads=4,
     scratch_dir="./goose-py",
     tenant_id="analytics",
 ) as db:
-    db.apply_workspace('set timezone = "Asia/Shanghai"')
+    db.apply_workspace('[defaults]\ntimezone = "Asia/Shanghai"')
 
     res = db.sql(
         """
@@ -66,7 +66,7 @@ with pygoose.connect(
 
 For a complete example with two local processes, follow [From local to cluster](../local-to-cluster.md). These features use the current checkout of the bindings, native library and coordinator.
 
-For a shared cluster, replace the example URL with your own HTTPS endpoint and set `SG_TOKEN`. The coordinator needs a `prod` catalog. Use `mount prod sample "tpch"` on the server for the example counts. The inline client workspace below can also live in a [Goosefile](../../reference/workspace-dsl.md).
+For a shared cluster, replace the example URL with your own HTTPS endpoint and set `SG_TOKEN`. The coordinator needs a `prod` catalog. Use `[catalogs.prod]\ntype="sample"\ndataset="tpch"` on the server for the example counts. The inline client workspace below can also live in a [Goosefile](../../reference/workspace-dsl.md).
 
 ```python
 import os
@@ -74,7 +74,7 @@ import pygoose
 
 def connect():
     sg = pygoose.connect("https://sg.example.com", token=os.environ["SG_TOKEN"])
-    return pygoose.connect(workspace='mount prod remote "sg"', compute={"sg": sg})
+    return pygoose.connect(workspace='[catalogs.prod]\ntype="remote"\ncompute="sg"', compute={"sg": sg})
 
 with connect() as db:
     print(db.sql("SELECT 1").fetchone())
@@ -131,7 +131,7 @@ import pygoose
 with pygoose.connect(
     "https://goose.example.com",
     token=os.environ["GOOSE_TOKEN"],
-    workspace={"use": "sample.tpch"},
+    workspace={"defaults": {"use": "sample.tpch"}},
     timeout=30,
 ) as cluster:
     job = cluster.submit(

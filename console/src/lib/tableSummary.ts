@@ -86,7 +86,7 @@ function hashString(input: string): string {
 
 /**
  * Compute a deterministic cache key scoped by table identity, snapshot version,
- * and optional active workspace DSL.
+ * and optional active Goosefile.
  */
 export function tableSummaryCacheKey(
   tableKey: string,

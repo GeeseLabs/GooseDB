@@ -113,7 +113,7 @@ class RemoteHttpTest(unittest.TestCase):
                 calls.append(("attach", coordinator_id))
                 return goose.connect(old.url, token="original-reader")
 
-        with goose.connect(workspace='mount prod remote "pool"', compute={"pool": Provider()}) as db:
+        with goose.connect(workspace='[catalogs.prod]\ntype="remote"\ncompute="pool"', compute={"pool": Provider()}) as db:
             for bad_id, owner in [(False, "old"), (7, "old"), ("job_7", None), ("job_7", "invalid\n")]:
                 with self.assertRaises(ValueError):
                     db.resume("pool", bad_id, coordinator_id=owner)
@@ -145,11 +145,11 @@ class RemoteHttpTest(unittest.TestCase):
 
         ready = threading.Barrier(2, timeout=10)
         with OnDemandCompute(start) as pool:
-            with goose.connect(workspace='mount prod remote "pool"', compute={"pool": pool}) as db:
+            with goose.connect(workspace='[catalogs.prod]\ntype="remote"\ncompute="pool"', compute={"pool": pool}) as db:
                 def read(default):
                     with db.session() as child:
                         if default:
-                            child.apply_workspace("use prod")
+                            child.apply_workspace('[defaults]\nuse="prod"\n[catalogs.prod]\ntype="remote"\ncompute="pool"')
                         ready.wait()
                         child.submit("SELECT * FROM prod.x")
 
@@ -158,7 +158,7 @@ class RemoteHttpTest(unittest.TestCase):
             self.assertEqual(events, ["start"])
         pool.close()
         self.assertEqual(events, ["start", "stop"])
-        self.assertCountEqual([r[3]["workspace"] for r in api.requests], [{"use": "prod"}, {}])
+        self.assertCountEqual([r[3]["workspace"] for r in api.requests], [{"version": 1, "defaults": {"use": "prod"}, "limits": {}}, {"version": 1, "defaults": {}, "limits": {}}])
         with self.assertRaisesRegex(goose.GooseError, "closed"):
             pool.acquire()
 
@@ -176,7 +176,7 @@ class RemoteHttpTest(unittest.TestCase):
                 events.append("cleanup")
 
         with OnDemandCompute(start) as pool:
-            with goose.connect(workspace='mount prod remote "pool"', compute={"pool": pool}) as db:
+            with goose.connect(workspace='[catalogs.prod]\ntype="remote"\ncompute="pool"', compute={"pool": pool}) as db:
                 with self.assertRaisesRegex(TimeoutError, "cold start"):
                     db.submit("SELECT * FROM prod.x")
                 with self.assertRaisesRegex(TypeError, "RemoteSession"):
@@ -194,7 +194,7 @@ class RemoteHttpTest(unittest.TestCase):
         api = self.serve(reply)
         credentials = iter(["first", "second", "expired"])
         remote = goose.connect(api.url, token=lambda: next(credentials))
-        with remote, goose.connect(workspace='mount prod remote "east"', compute={"east": remote}) as db:
+        with remote, goose.connect(workspace='[catalogs.prod]\ntype="remote"\ncompute="east"', compute={"east": remote}) as db:
             self.assertEqual(db.sql("SELECT 1").fetchone(), (1,))
             job = db.submit("SELECT * FROM prod.x")
             job.cancel()
@@ -239,12 +239,16 @@ class RemoteHttpTest(unittest.TestCase):
         coordinator = self.serve(lambda h, _: send(h, 200, {
             "job_id": "job_7", "state": "SUCCEEDED", "coordinator_id": "sg-1"}))
         workspace = """
-            mount prod remote "sg"
-            mount raw directory "./local-files"
-            secret local bearer { token = "private-token" }
-            set custom.note = "local-only"
-            set stage_execution_mode = "batch"
-            use prod
+            [catalogs.prod]\ntype="remote"\ncompute="sg"
+            [catalogs.raw]
+            type = "directory"
+            uri = "./local-files"
+            [auth.local]
+            type = "bearer"
+            token.literal = "private-token"
+            [defaults]
+            stage_execution_mode = "batch"
+            use = "prod"
         """
         with goose.connect(workspace=workspace, compute={"sg": coordinator.url}) as db:
             self.assertEqual(db.sql("SELECT 3").fetchone(), (3,))
@@ -259,7 +263,7 @@ class RemoteHttpTest(unittest.TestCase):
         method, path, headers, body = coordinator.requests[0]
         self.assertEqual((method, path), ("POST", "/api/v1/jobs"))
         self.assertNotIn("Authorization", headers)
-        self.assertEqual(body["workspace"], {"use": "prod", "settings": {"stage_execution_mode": "batch"}})
+        self.assertEqual(body["workspace"], {"version": 1, "defaults": {"use": "prod", "stage_execution_mode": "batch"}, "limits": {}})
         self.assertEqual(body["params"], {"n": 7})
 
     def test_resume_checks_both_ids_before_fetching_rows(self):

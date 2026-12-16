@@ -1063,7 +1063,12 @@ mod tests {
     fn read_only_mount_rejects_named_ddl_and_sink_at_unrelated_locations() {
         let mut session = SessionContext::new();
         session
-            .edit_workspace(r#"mount mounted directory "/unused/catalog" {read_only=true}"#)
+            .edit_workspace(
+                r#"[catalogs.mounted]
+type="directory"
+uri="/unused/catalog"
+read_only=true"#,
+            )
             .unwrap();
         let location = "/unused/elsewhere";
         let name = "mounted.table".to_owned();
@@ -1112,7 +1117,12 @@ mod tests {
     fn read_only_remote_mount_rejects_every_spelling_of_its_locations() {
         let mut session = SessionContext::new();
         session
-            .edit_workspace(r#"mount archive directory "s3://corp/ro" {read_only=true}"#)
+            .edit_workspace(
+                r#"[catalogs.archive]
+type="directory"
+uri="s3://corp/ro"
+read_only=true"#,
+            )
             .unwrap();
         for location in [
             "s3://corp/ro",
@@ -1168,7 +1178,10 @@ mod tests {
         let mut reader = SessionContext::new();
         reader
             .edit_workspace(&format!(
-                r#"mount reference directory "{}" {{read_only=true}}"#,
+                r#"[catalogs.reference]
+type="directory"
+uri="{}"
+read_only=true"#,
                 root.join("ref").to_string_lossy().replace('\\', "\\\\")
             ))
             .unwrap();

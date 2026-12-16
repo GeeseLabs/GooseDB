@@ -94,14 +94,18 @@ def main():
     # The store is reached through a scoped credential in the workspace, which is the
     # supported way to point a session at a non-AWS endpoint.
     workspace = f"""
-secret local s3 {{
+[auth.local]
+  type = "s3"
   scope = "s3://{bucket}/"
-  access_key_id = "test"
-  secret_access_key = "test"
+  access_key_id.literal = "test"
+  secret_access_key.literal = "test"
   endpoint = "{store}"
   region = "us-east-1"
-}}
-mount lake goose "s3://{bucket}"
+[catalogs.lake]
+type = "goose"
+auth = "local"
+read_only = false
+uri = "s3://{bucket}"
 """
 
     scratch = tempfile.mkdtemp()
@@ -119,7 +123,7 @@ mount lake goose "s3://{bucket}"
                 f"'s3://{bucket}/events' AS SELECT * FROM (VALUES (1, 2), (3, 4)) AS t(a, b)"
             )
 
-        catalog_workspace = workspace + f'\nmount catalog iceberg "s3://{bucket}/warehouse" {{ auth = secret.local }}'
+        catalog_workspace = workspace + f'\n[catalogs.catalog]\ntype = "iceberg"\nauth = "local"\nread_only = false\nuri = "s3://{bucket}/warehouse"'
         with pygoose.connect(workspace=catalog_workspace) as db:
             db.sql("CREATE TABLE catalog.sales.named (id BIGINT)")
         with pygoose.connect(workspace=catalog_workspace) as db:

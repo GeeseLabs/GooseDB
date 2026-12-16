@@ -17,8 +17,8 @@ use super::*;
 #[test]
 fn validator_keeps_multiline_sql_until_all_statements_are_complete() {
     assert!(is_complete("set note = '{'"));
-    assert!(!is_complete("mount a directory '.' { note = '}'"));
-    assert!(is_complete("mount a directory '.' { note = '}' }"));
+    assert!(!is_complete("set timezone = 'UTC"));
+    assert!(is_complete("set timezone = 'UTC'"));
     for input in [
         "",
         " \t",
@@ -122,7 +122,9 @@ fn remote_completion_includes_catalog_only_tables() {
 fn local_completion_supplies_the_catalog_when_matching_a_table_leaf() {
     let db = goose_dataframe::Database::open(":memory:", Default::default()).unwrap();
     let session = db.session(Default::default()).unwrap();
-    session.apply_workspace_dsl("use sample").unwrap();
+    session
+        .apply_workspace_text("[defaults]\nuse='sample'")
+        .unwrap();
     let snapshot = CatalogSnapshot::local(&session);
     let helper = GooseReplHelper::new(|| snapshot.clone(), false);
     assert_eq!(

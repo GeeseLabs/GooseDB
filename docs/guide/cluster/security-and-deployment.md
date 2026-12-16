@@ -60,7 +60,7 @@ quota = { max_memory_bytes = 1073741824, max_timeout_ms = 30000, max_scan_bytes 
 
 ## Outbound Catalog & S3 Delegation
 
-JWT-authenticated jobs can delegate verified identity to mounts (static, dev, cluster, and anonymous callers cannot). Configure `auth.passthrough` on Iceberg REST mounts (direct JWT forward or RFC 8693 `token_exchange_uri`, delivering table-scoped vended credentials to workers) or `auth.oidc_sts` on S3 mounts. Exchanged credentials cache in memory bounded by caller token, mount config, and earliest expiration while enforcing SSRF checks ([Workspace DSL](../../reference/workspace-dsl.md)).
+JWT-authenticated jobs can delegate verified identity to mounts (static, dev, cluster, and anonymous callers cannot). Configure `auth.passthrough` on Iceberg REST mounts (direct JWT forward or RFC 8693 `token_exchange_uri`, delivering table-scoped vended credentials to workers) or `auth.oidc_sts` on S3 mounts. Exchanged credentials cache in memory bounded by caller token, mount config, and earliest expiration while enforcing SSRF checks ([Goosefile](../../reference/workspace-dsl.md)).
 
 ## Authorization, Quotas & Transport Guards
 
@@ -85,10 +85,12 @@ Scopes are independent (`cluster:admin` does not grant `query:read` or `query:wr
 Set role lists on a server Goosefile mount. Remote workspaces cannot set either field.
 
 ```text
-mount finance directory "s3://corp/finance" {
-    allow_roles = ["analyst", "auditor"]
-    write_roles = "accountant,manager"
-}
+[catalogs.finance]
+type = "directory"
+uri = "s3://corp/finance"
+allow_roles = ["analyst", "auditor"]
+write_roles = ["accountant", "manager"]
+read_only = false
 ```
 
 An empty `allow_roles` permits reads. Otherwise a caller needs a role in either list to see or read the mount. Writes require a role in `write_roles` when set, falling back to `allow_roles` when empty. Two empty lists impose no role restriction. Role names are case-sensitive. The admin scope bypasses role checks. Read-only mounts still block writes.

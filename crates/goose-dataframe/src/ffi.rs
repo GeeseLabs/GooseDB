@@ -367,9 +367,9 @@ pub unsafe extern "C" fn goose_session_apply_workspace(
     // SAFETY: The caller provides a valid session and a borrowed string or null.
     unsafe {
         run(session.as_ref(), |s| {
-            s.apply_workspace_dsl(
+            s.apply_workspace_text(
                 &optional_text(dsl)?
-                    .ok_or_else(|| DataFrameError::invalid_sql("Missing workspace DSL"))?,
+                    .ok_or_else(|| DataFrameError::invalid_sql("Missing Goosefile"))?,
             )
         })
     }

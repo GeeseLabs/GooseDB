@@ -97,7 +97,7 @@ Quote mixed-case columns as `'encoding."MixedCol"'`. Duplicate inline column and
 REGISTER TABLE <catalog>.<namespace>.<table> USING ICEBERG LOCATION '<uri_or_metadata_json>';
 ```
 
-When the active [Workspace DSL](../workspace-dsl.md) sets `use <catalog>.<namespace>`, `<table_name>` may omit the prefix:
+When the active [Goosefile](../workspace-dsl.md) sets `use <catalog>.<namespace>`, `<table_name>` may omit the prefix:
 
 ```sql
 REGISTER TABLE analytics.sales.events USING ICEBERG LOCATION 's3://warehouse/sales/events';

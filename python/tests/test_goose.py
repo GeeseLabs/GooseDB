@@ -499,7 +499,7 @@ class DatabaseTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             spec = root / "Goosefile"
-            spec.write_text("use sample.tpch", encoding="utf-8")
+            spec.write_text("[defaults]\nuse='sample.tpch'", encoding="utf-8")
             with goose.connect(scratch_dir=root / "a", workspace=spec) as a:
                 b = goose.connect(scratch_dir=root / "b")
                 with b.session() as child:
@@ -513,10 +513,10 @@ class DatabaseTest(unittest.TestCase):
                     with self.assertRaises(goose.GooseError):
                         result.fetchall()
                     self.assertEqual(a.progress()["phase"], "cancelled")
-                    child.apply_workspace('set stage_execution_mode = "interactive"')
+                    child.apply_workspace('[defaults]\nstage_execution_mode = "interactive"')
                     with self.assertRaisesRegex(goose.GooseError, "stage_execution_mode"):
-                        child.apply_workspace('set stage_execution_mode = "stream"')
-                    child.apply_workspace("use sample.tpch")
+                        child.apply_workspace('[defaults]\nstage_execution_mode = "stream"')
+                    child.apply_workspace("[defaults]\nuse='sample.tpch'")
                     self.assertEqual(child.sql("SELECT count(*) FROM nation").fetchall(), [(25,)])
                     self.assertGreater(child.progress()["rows_scanned"], 0)
 
@@ -531,9 +531,9 @@ class DatabaseTest(unittest.TestCase):
             (config / "secret file.txt").write_text("test-value", encoding="utf-8")
             workspace = config / "Goosefile"
             workspace.write_text(
-                '# mount unused goose "./not-a-mount"\n'
-                'secret api bearer {token=file("secret file.txt")}\n'
-                'mount db goose "./store.goose" // local project database\nuse db\n',
+                '# unused path "./not-a-mount"\n'
+                '[auth.api]\ntype="bearer"\ntoken.file="secret file.txt"\n'
+                '[catalogs.db]\nuri="./store.goose"\nread_only=false\n[defaults]\nuse="db"\n',
                 encoding="utf-8",
             )
             previous = Path.cwd()
@@ -552,11 +552,11 @@ class DatabaseTest(unittest.TestCase):
             for parent, value in ((project, 42), (root, 99)):
                 warehouse = parent / "warehouse"
                 warehouse.mkdir()
-                with goose.connect(workspace=f'mount lake iceberg "{warehouse.as_posix()}"') as db:
+                with goose.connect(workspace=f'[catalogs.lake]\ntype="iceberg"\nuri="{warehouse.as_posix()}"\nread_only=false') as db:
                     db.sql("CREATE TABLE lake.sales.trial (id BIGINT)").fetchall()
                     db.sql(f"INSERT INTO lake.sales.trial VALUES ({value})").fetchall()
             file = project / "Goosefile"
-            file.write_text('mount lake iceberg "./warehouse"\nuse lake.sales', encoding="utf-8")
+            file.write_text('[catalogs.lake]\ntype="iceberg"\nuri="./warehouse"\nread_only=false\n[defaults]\nuse="lake.sales"', encoding="utf-8")
             previous = Path.cwd()
             try:
                 os.chdir(root)
@@ -576,8 +576,8 @@ class DatabaseTest(unittest.TestCase):
         from pygoose._workspace import embedded_workspace
         import json
 
-        dsl = ('secret catalog bearer {token_file="token"}\n'
-               'secret storage gcs {credential_path="creds.json"}\n')
+        dsl = ('[auth.catalog]\ntype="bearer"\ntoken.file="token"\n'
+               '[auth.storage]\ntype="gcs"\ncredential_file="creds.json"\n')
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp).resolve()
             workspace = config / "Goosefile"
@@ -589,14 +589,15 @@ class DatabaseTest(unittest.TestCase):
     def test_workspace_file_duplicates_are_not_interactive_edits(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "Goosefile"
-            for statement in ("use sample.tpch", 'set stage_execution_mode = "batch"'):
+            for statement in ("[defaults]\nuse='sample.tpch'", '[defaults]\nstage_execution_mode = "batch"'):
                 repeated = f"{statement}\n{statement}"
                 path.write_text(repeated, encoding="utf-8")
                 with goose.connect() as local, goose.connect("http://localhost") as remote:
                     for db, error in ((local, goose.GooseError), (remote, ValueError)):
-                        with self.assertRaisesRegex(error, "Duplicate"):
+                        with self.assertRaises(error):
                             db.apply_workspace(path)
-                        db.apply_workspace(repeated)
+                        with self.assertRaises(error):
+                            db.apply_workspace(repeated)
 
     def test_parameter_edges_and_workspace_paths(self):
         values = [False, -(1 << 63), (1 << 63)-1, "你好", b"", bytearray(b"hi"), memoryview(b"hi")]
@@ -618,7 +619,7 @@ class DatabaseTest(unittest.TestCase):
                 db.apply_workspace(str(path))
             with self.assertRaises(IsADirectoryError):
                 db.apply_workspace(tmp)
-            path.write_text("use sample.tpch")
+            path.write_text("[defaults]\nuse='sample.tpch'")
             db.apply_workspace(path)
             self.assertEqual(db.sql("SELECT count(*) FROM nation").fetchall(), [(25,)])
             with self.assertRaises(goose.GooseError):

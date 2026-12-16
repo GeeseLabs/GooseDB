@@ -1576,7 +1576,6 @@ dependencies = [
  "aws-lc-rs",
  "base64",
  "blake3",
- "bsize",
  "bytes",
  "cache2",
  "clap",

@@ -174,10 +174,15 @@ fn session_formats_are_inherited_and_copy_on_write() {
 
     // An attached directory discovers registered extensions and opens them through the same SPI.
     session
-        .apply_workspace_dsl(
-            &format!(r#"mount files directory "{}""#, dir.path().display()),
-            goose_io::workspace::WorkspaceParseMode::Interactive,
-            goose_io::workspace::WorkspacePosture::TrustedHost,
+        .apply_workspace_text(
+            &format!(
+                r#"[catalogs.files]
+type="directory"
+uri="{}"
+read_only=false"#,
+                dir.path().display()
+            ),
+            goose_io::workspace::TrustPosture::TrustedHost,
         )
         .unwrap();
     assert_eq!(

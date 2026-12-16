@@ -59,27 +59,22 @@ pub fn local_coordinator(threads: usize, scale_out_threshold_bytes: u64) -> Cont
 }
 
 pub fn workspace(dsl: &str) -> goose_io::workspace::WorkspaceSpec {
-    goose_io::workspace::WorkspaceSpec::parse(
-        dsl,
-        goose_io::workspace::WorkspaceParseMode::File,
-        goose_io::workspace::WorkspacePosture::TrustedHost,
-    )
-    .unwrap()
+    goose_io::workspace::WorkspaceSpec::parse(dsl).unwrap()
 }
 
 pub fn edit_workspace(control: &ControlPlane, dsl: &str) {
-    let spec = control
-        .catalog
-        .read_session()
-        .workspace()
-        .overlay_dsl(
-            dsl,
-            goose_io::workspace::WorkspaceParseMode::Interactive,
-            goose_io::workspace::WorkspacePosture::TrustedHost,
-        )
-        .unwrap();
+    let mut spec = control.catalog.read_session().workspace().clone();
+    let patch = workspace(dsl);
+    if patch == Default::default() {
+        spec = patch;
+    } else {
+        spec.catalogs.extend(patch.catalogs);
+        if patch.defaults.database.is_some() {
+            spec.defaults.database = patch.defaults.database;
+        }
+    }
     control
-        .apply_workspace(&spec, goose_io::workspace::WorkspacePosture::TrustedHost)
+        .apply_workspace(&spec, goose_io::workspace::TrustPosture::TrustedHost)
         .unwrap();
 }
 

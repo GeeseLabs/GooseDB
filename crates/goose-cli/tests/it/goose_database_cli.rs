@@ -131,7 +131,7 @@ fn directory_warehouse_and_startup_sql_are_available_to_local_queries() {
     std::fs::write(
         &setup,
         format!(
-            "mount data directory {}; use data",
+            "[defaults]\nuse='data'\n[catalogs.data]\ntype='directory'\nuri={}\nread_only=false",
             serde_json::to_string(&warehouse).unwrap()
         ),
     )
@@ -159,7 +159,7 @@ fn named_iceberg_writes_survive_independent_cli_processes() {
     std::fs::write(
         &workspace,
         format!(
-            "mount lake iceberg {}; use lake.sales",
+            "[defaults]\nuse='lake.sales'\n[catalogs.lake]\ntype='iceberg'\nuri={}\nread_only=false",
             serde_json::to_string(&root).unwrap()
         ),
     )
@@ -352,7 +352,14 @@ fn project_files_catalog_and_workspace_resolve_independently() {
     std::fs::write(project.0.join("config/secret.txt"), "fixture-token").unwrap();
     std::fs::write(
         project.0.join("config/Goosefile"),
-        "secret api bearer {token=file(\"./secret.txt\")}\nmount db goose \"./store.goose\"\nuse db",
+        r#"[auth.api]
+type="bearer"
+token.file="./secret.txt"
+[catalogs.db]
+uri="./store.goose"
+read_only=false
+[defaults]
+use="db""#,
     )
     .unwrap();
 
@@ -463,13 +470,10 @@ fn project_files_catalog_and_workspace_resolve_independently() {
         "{message}"
     );
     std::fs::write(
-        project.0.join("config/invalid"),
-        "mount db iceberg-rest \"./store.goose\"",
+        project.0.join("config/invalid.toml"),
+        "[catalogs.db]\ntype='invalid'\nuri='store.goose'",
     )
     .unwrap();
-    let message = error(&["-w", "config/invalid", "SHOW TABLES"]);
-    assert!(
-        message.contains("'goose', 'directory', 'iceberg', 'iceberg_rest', or 'sample'"),
-        "{message}"
-    );
+    let message = error(&["-w", "config/invalid.toml", "SHOW TABLES"]);
+    assert!(message.contains("Goosefile"), "{message}");
 }

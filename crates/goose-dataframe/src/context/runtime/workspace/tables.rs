@@ -23,10 +23,10 @@ use goose_io::TextFormat;
 use goose_io::TextScanOptions;
 use goose_io::TextTableSource;
 use goose_io::credentials::StorageCredentials;
-use goose_io::workspace_v2::TableFormatSpec;
-use goose_io::workspace_v2::TableSpec;
-use goose_io::workspace_v2::TrustPosture;
-use goose_io::workspace_v2::WorkspaceSpec;
+use goose_io::workspace::TableFormatSpec;
+use goose_io::workspace::TableSpec;
+use goose_io::workspace::TrustPosture;
+use goose_io::workspace::WorkspaceSpec;
 
 use super::ExternalTable;
 use super::SessionContext;
@@ -190,7 +190,7 @@ impl SessionContext {
             TableFormatSpec::Plugin { driver, options } => {
                 let options = options
                     .iter()
-                    .map(|(k, v)| Ok((k.clone(), goose_io::workspace_v2::scalar_text(v)?)))
+                    .map(|(k, v)| Ok((k.clone(), goose_io::workspace::scalar_text(v)?)))
                     .collect::<exn::Result<_, IoError>>()?;
                 goose_io::open_with_format(
                     name,

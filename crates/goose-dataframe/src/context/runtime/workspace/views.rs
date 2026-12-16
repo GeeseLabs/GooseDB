@@ -15,8 +15,8 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
-use goose_io::workspace_v2::TrustPosture;
-use goose_io::workspace_v2::WorkspaceSpec;
+use goose_io::workspace::TrustPosture;
+use goose_io::workspace::WorkspaceSpec;
 use goose_ir::CteDef;
 use goose_ir::ErrorCode;
 use goose_ir::Expr;
@@ -248,7 +248,7 @@ impl SessionContext {
     }
 
     pub fn views(&self) -> impl Iterator<Item = (&String, &Schema)> {
-        self.runtime.v2.iter().flat_map(|w| {
+        self.runtime.bound.iter().flat_map(|w| {
             w.views
                 .iter()
                 .filter(|(name, _)| self.registered_source(name).is_none())
@@ -267,7 +267,7 @@ impl SessionContext {
                 continue;
             }
             if self.registered_source(name).is_none()
-                && let Some(view) = self.runtime.v2.as_ref().and_then(|w| w.views.get(name))
+                && let Some(view) = self.runtime.bound.as_ref().and_then(|w| w.views.get(name))
             {
                 pending.extend(view.dependencies.keys().map(String::as_str));
             } else {
@@ -281,7 +281,7 @@ impl SessionContext {
         if self.registered_source(name).is_some() {
             return None;
         }
-        Some(&self.runtime.v2.as_ref()?.views.get(name)?.schema)
+        Some(&self.runtime.bound.as_ref()?.views.get(name)?.schema)
     }
 
     pub(in crate::context) fn expand_workspace_views(
@@ -289,7 +289,7 @@ impl SessionContext {
         plan: &mut LogicalPlan,
         binder: &SqlBinder<'_>,
     ) -> exn::Result<(), DataFrameError> {
-        let Some(workspace) = self.runtime.v2.as_ref().filter(|w| !w.views.is_empty()) else {
+        let Some(workspace) = self.runtime.bound.as_ref().filter(|w| !w.views.is_empty()) else {
             return Ok(());
         };
         let body = match plan {

@@ -218,18 +218,18 @@ class LocalFlockTest(unittest.TestCase):
     def test_named_and_catalog_routes_share_one_read_only_coordinator(self):
         with tempfile.TemporaryDirectory() as tmp:
             workspace = Path(tmp) / "Goosefile"
-            workspace.write_text('mount prod sample "tpch"', encoding="utf-8")
+            workspace.write_text('[catalogs.prod]\ntype="sample"\ndataset="tpch"', encoding="utf-8")
             with LocalFlock("analytics", binary=self.binary, workspace=workspace) as pool:
                 with self.assertRaisesRegex(pygoose.GooseError, "already bound"):
                     with LocalFlock("analytics", binary=self.binary):
                         pass
                 bindings = {"lake": pool}
                 # An untrusted workspace cannot opt into a context-bound Flock by name.
-                with pygoose.connect(workspace='mount prod remote "analytics"', compute=bindings) as db:
+                with pygoose.connect(workspace='[catalogs.prod]\ntype="remote"\ncompute="analytics"', compute=bindings) as db:
                     with self.assertRaisesRegex(pygoose.GooseError, "Configure compute"):
                         db.sql("SELECT * FROM prod.region")
                 self.assertEqual(pool.status().state, "Suspended")
-                with pygoose.connect(workspace='mount prod remote "lake"', compute=bindings) as db:
+                with pygoose.connect(workspace='[catalogs.prod]\ntype="remote"\ncompute="lake"', compute=bindings) as db:
                     query = "SELECT count(*) FROM prod.region"
                     self.assertEqual(db.sql("SELECT 1").fetchone(), (1,))
                     self.assertIn('"lake"', db.sql("EXPLAIN PLACEMENT " + query).fetchone()[0])

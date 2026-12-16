@@ -389,7 +389,12 @@ async fn test_iceberg_rest_catalog_discovery_query_and_maintenance_e2e() {
         .reload_workspace(
             None,
             Some(&crate::common::workspace(&format!(
-                r#"mount remote iceberg_rest "{rest_url}"; use remote"#
+                r#"[defaults]
+use="remote"
+[catalogs.remote]
+type="iceberg_rest"
+uri="{rest_url}"
+read_only=false"#
             ))),
         )
         .unwrap();

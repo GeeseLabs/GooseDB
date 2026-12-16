@@ -33,4 +33,4 @@ fn fixture_output(
 }
 
 mod worker_fixture;
-mod workspace_v2;
+mod workspace;

@@ -14,14 +14,13 @@
 
 use std::collections::BTreeMap;
 
-use goose_io::IoError;
-use goose_io::mounts::AuthMode;
-use goose_io::secrets::SecretSpec;
-use goose_io::workspace_v2::AuthSpec;
-use goose_io::workspace_v2::SecretValue;
-use goose_io::workspace_v2::TrustPosture;
-use goose_io::workspace_v2::WorkspaceSpec;
 use goose_ir::GlobalContext;
+
+use crate::IoError;
+use crate::secrets::SecretSpec;
+use crate::workspace::AuthSpec;
+use crate::workspace::SecretValue;
+use crate::workspace::TrustPosture;
 
 fn resolve(value: &SecretValue, posture: &TrustPosture) -> exn::Result<String, IoError> {
     let host = GlobalContext::current();
@@ -40,7 +39,7 @@ fn resolve(value: &SecretValue, posture: &TrustPosture) -> exn::Result<String, I
     }
 }
 
-pub(super) fn compile(
+pub fn compile_auth(
     name: &str,
     auth: &AuthSpec,
     posture: &TrustPosture,
@@ -53,6 +52,7 @@ pub(super) fn compile(
     };
     let kind = match auth {
         AuthSpec::S3 {
+            internal,
             region,
             endpoint,
             url_style,
@@ -65,6 +65,9 @@ pub(super) fn compile(
             put("endpoint", endpoint);
             put("url_style", url_style);
             put("scope", scope);
+            if *internal {
+                props.insert("internal", "true".into());
+            }
             props.insert("key_id", resolve(access_key_id, posture)?);
             props.insert("secret", resolve(secret_access_key, posture)?);
             if let Some(token) = session_token {
@@ -81,7 +84,7 @@ pub(super) fn compile(
             if *posture != TrustPosture::TrustedHost {
                 exn::bail!(IoError::access_denied("AWS credentials require trust"));
             }
-            let identity = goose_io::aws_credentials::resolve_aws_credentials(profile.as_deref())?;
+            let identity = crate::aws_credentials::resolve_aws_credentials(profile.as_deref())?;
             put("region", &region.clone().or(identity.region));
             put("endpoint", endpoint);
             put("scope", scope);
@@ -154,70 +157,4 @@ pub(super) fn compile(
     } else {
         secret.confined()?
     }))
-}
-
-/// Delegated grants belong to the resource and are resolved with the current caller.
-pub(super) fn attach(
-    kind: &str,
-    uri: &str,
-    props: &mut BTreeMap<String, String>,
-    delegation: &mut BTreeMap<String, String>,
-    spec: &WorkspaceSpec,
-    auth: Option<&str>,
-) -> exn::Result<Option<AuthMode>, IoError> {
-    let Some(name) = auth.filter(|n| *n != "none") else {
-        return Ok(None);
-    };
-    let auth = &spec.auth[name];
-    let mut put = |key: &str, value: Option<&String>| {
-        if let Some(value) = value {
-            delegation.insert(key.into(), value.clone());
-        }
-    };
-    let mode = match auth {
-        AuthSpec::OidcSts {
-            role_arn,
-            region,
-            sts_endpoint,
-            role_session_name,
-            session_policy,
-            scope,
-        } => {
-            if kind == "iceberg_rest"
-                || scope
-                    .as_ref()
-                    .is_some_and(|root| !super::super::location_within_directory(root, uri))
-            {
-                exn::bail!(IoError::access_denied("Invalid delegated storage scope"));
-            }
-            put("role_arn", Some(role_arn));
-            put("region", Some(region));
-            put("sts_endpoint", sts_endpoint.as_ref());
-            put("role_session_name", role_session_name.as_ref());
-            put("session_policy", session_policy.as_ref());
-            AuthMode::OidcSts
-        }
-        AuthSpec::Passthrough {
-            token_exchange_uri,
-            audience,
-            scope,
-        } => {
-            put("token_exchange_uri", token_exchange_uri.as_ref());
-            put("audience", audience.as_ref());
-            put("scope", scope.as_ref());
-            AuthMode::Passthrough
-        }
-        _ => {
-            if (kind == "iceberg_rest")
-                != matches!(auth, AuthSpec::Bearer { .. } | AuthSpec::OAuth2 { .. })
-            {
-                exn::bail!(IoError::invalid_sql(
-                    "Incompatible workspace authentication"
-                ));
-            }
-            props.insert("secret".into(), name.to_owned());
-            return Ok(None);
-        }
-    };
-    Ok(Some(mode))
 }

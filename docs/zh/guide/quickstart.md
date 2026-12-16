@@ -163,4 +163,4 @@ docker compose -f deploy/compose.yaml down
 - [安装与构建](./installation.md) · [数据源、Iceberg 与云对象存储](./data-sources.md) · [内置示例数据集](./sample-datasets.md)
 - [CLI 与交互式 REPL](./cli-and-repl.md) · [缓存、内存预算与外部落盘](./caching-and-spill.md) · [查询剖析与执行流回放](./profiling.md)
 - [Python 嵌入（`pygoose`）](./embed/python.md) · [C ABI 与 Rust 嵌入](./embed/c-abi-and-rust.md) · [TypeScript 与 Go 客户端](./embed/sdks.md)
-- [Coordinator 与 Worker 集群](./cluster/coordinator-and-workers.md) · [Workspace DSL（`Goosefile`）](../reference/workspace-dsl.md)
+- [Coordinator 与 Worker 集群](./cluster/coordinator-and-workers.md) · [Goosefile（`Goosefile`）](../reference/workspace-dsl.md)

@@ -30,7 +30,7 @@ For open multi-engine lakehouse tables with partition evolution and concurrent e
 
 ## Reading & Writing `.goose` Files
 
-Mount a `.goose` container as a catalog in a [Workspace `Goosefile`](../workspace-dsl.md) (`mount work goose "./app.goose"`), pass it directly to `goose ./app.goose`, scan a specific table with `read_goose('./app.goose', table = 'orders')`, or export query results with `CREATE TABLE` and `COPY ... TO`:
+Mount a `.goose` container as a catalog in a [Workspace `Goosefile`](../workspace-dsl.md) (`catalogs.work.uri = "./app.goose"`), pass it directly to `goose ./app.goose`, scan a specific table with `read_goose('./app.goose', table = 'orders')`, or export query results with `CREATE TABLE` and `COPY ... TO`:
 
 ```sql
 CREATE TABLE work.metrics (

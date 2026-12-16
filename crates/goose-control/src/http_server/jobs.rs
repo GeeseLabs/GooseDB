@@ -298,55 +298,76 @@ pub(super) fn validate_workspace(req: &ParsedHttpRequest, control: &ControlPlane
     let Ok(value) = serde_json::from_slice::<&serde_json::value::RawValue>(&req.body) else {
         return error(400, "Expected workspace text or object");
     };
-    let dsl = serde_json::from_str::<String>(value.get()).ok();
+
     match crate::jobs::parse_remote_workspace(value) {
         Ok(spec) => {
-            if let Err(err) = spec.authorize(control) {
+            if let Err(err) = control.authorize_workspace(&spec) {
                 return HttpOut::error(&err);
             }
             let overlay = control.session_overlay();
             let session = overlay.catalog.read_session();
             let mut mode = session.config().stage_execution_mode.as_str();
-            let declarations = match &spec {
-                crate::jobs::RemoteWorkspace::Legacy(spec) => {
-                    match spec.stage_execution_mode() {
-                        Ok(Some(submitted)) => mode = submitted.as_str(),
-                        Ok(None) => {}
-                        Err(error) => return HttpOut::error(&ControlError::from_io(error)),
-                    }
-                    spec.mounts.len() + spec.secrets.len()
+            let declarations = {
+                if let Err(error) = session
+                    .validate_workspace(&spec, &goose_io::workspace::TrustPosture::RemoteUntrusted)
+                {
+                    return HttpOut::error(&ControlError::from_dataframe(error));
                 }
-                crate::jobs::RemoteWorkspace::V2(spec) => {
-                    if let Err(error) = session.validate_workspace_v2(
-                        spec,
-                        &goose_io::workspace_v2::TrustPosture::RemoteUntrusted,
-                    ) {
-                        return HttpOut::error(&ControlError::from_dataframe(error));
-                    }
-                    mode = spec
-                        .defaults
-                        .stage_execution_mode
-                        .as_deref()
-                        .unwrap_or(mode);
-                    spec.catalogs.len() + spec.auth.len() + spec.tables.len() + spec.views.len()
-                }
+                mode = spec
+                    .defaults
+                    .stage_execution_mode
+                    .as_deref()
+                    .unwrap_or(mode);
+                spec.catalogs.len() + spec.auth.len() + spec.tables.len() + spec.views.len()
             };
             let mut body = serde_json::json!({
                 "declarations": declarations,
                 "default_stage_execution_mode": mode,
             });
-            if let crate::jobs::RemoteWorkspace::V2(spec) = &spec {
-                body["digest"] = json!(spec.canonical_digest());
-            }
-            if let Some(source) = dsl
-                && let Ok(inspection) = goose_io::workspace::document::Document::inspect(
-                    &source,
-                    goose_io::workspace::WorkspacePosture::RemoteUntrusted,
+            body["digest"] = json!(spec.canonical_digest());
+            let plan = spec.redacted();
+            if plan.auth.is_empty()
+                && let Ok(text) = goose_io::workspace::to_string(
+                    &plan,
+                    goose_io::workspace::WorkspaceFormat::Toml,
                 )
             {
-                body["plan"] = serde_json::json!(inspection.plan);
-                body["formatted"] = serde_json::json!(inspection.formatted);
+                body["formatted"] = json!(text);
             }
+            let mounts = plan
+                .catalogs
+                .iter()
+                .map(|(name, catalog)| {
+                    let value = json!(catalog);
+                    let tables = value["dataset"]
+                        .as_str()
+                        .and_then(|dataset| goose_sample::sample_dataset_tables(dataset).ok());
+                    json!({
+                        "name": name,
+                        "kind": value["type"],
+                        "uri": value["uri"].as_str().unwrap_or_default(),
+                        "auth": value["auth"].as_str().unwrap_or("none"),
+                        "tables": tables,
+                        "deferred_fields": []
+                    })
+                })
+                .collect::<Vec<_>>();
+            let secrets = plan
+                .auth
+                .iter()
+                .map(|(name, auth)| {
+                    let value = json!(auth);
+                    json!({
+                        "name": name,
+                        "kind": value["type"],
+                        "scope": value["scope"],
+                        "sources": [],
+                        "deferred_fields": []
+                    })
+                })
+                .collect::<Vec<_>>();
+            body["plan"] =
+                json!({"database":plan.defaults.database,"mounts":mounts,"secrets":secrets});
             HttpOut::json(200, &body)
         }
         Err(e) => HttpOut::error(&e),

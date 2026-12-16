@@ -65,7 +65,7 @@ For catalog routing, set the server workspace with `pygoose.flock.LocalProvision
 
 ## Open a coordinator on demand
 
-In Python, bind a provider to the same connection name used in the client Goosefile. This example opens a connection to an existing service on first use. Set `GOOSE_ENDPOINT` to its HTTPS URL and `GOOSE_TOKEN_FILE` to a file holding a reader token. The server needs a `prod` catalog with a `region` table, for example `mount prod sample "tpch"`.
+In Python, bind a provider to the same connection name used in the client Goosefile. This example opens a connection to an existing service on first use. Set `GOOSE_ENDPOINT` to its HTTPS URL and `GOOSE_TOKEN_FILE` to a file holding a reader token. The server needs a `prod` catalog with a `region` table, for example `[catalogs.prod]\ntype="sample"\ndataset="tpch"`.
 
 ```python
 import os
@@ -78,7 +78,7 @@ def open_reader():
     return pygoose.connect(os.environ["GOOSE_ENDPOINT"], token=lambda: path.read_text().strip())
 
 with OnDemandCompute(open_reader) as pool:
-    options = dict(workspace='mount prod remote "lake"', compute={"lake": pool})
+    options = dict(workspace='[catalogs.prod]\ntype="remote"\ncompute="lake"', compute={"lake": pool})
     with pygoose.connect(**options) as db:
         print(db.sql("SELECT 1").fetchone())  # Local, no credential read
         ref = db.submit("SELECT count(*) FROM prod.region").reference

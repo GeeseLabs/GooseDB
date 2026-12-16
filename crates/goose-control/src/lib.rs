@@ -625,10 +625,10 @@ impl ControlPlane {
             .fork()
             .with_runtime_context(Arc::default());
         session.set_location_policy(goose_io::LocationPolicy::default());
-        use goose_io::workspace::WorkspaceMount;
-        use goose_io::workspace::WorkspacePosture;
+        use goose_io::workspace::CatalogSpec;
+        use goose_io::workspace::TrustPosture;
         let mut full = spec.cloned().unwrap_or_default();
-        if full.mounts.values().any(|m| m.compute().is_some()) {
+        if full.catalogs.values().any(|m| m.compute().is_some()) {
             exn::bail!(ControlError::invalid_sql(
                 "Remote catalog bindings are client-only. Configure the storage mount on the coordinator"
             ));
@@ -641,16 +641,14 @@ impl ControlPlane {
                 session.location_policy(),
             )
             .map_err(ControlError::from_io)?;
-            full.mounts.entry("main".into()).or_insert(WorkspaceMount {
-                kind: inferred.kind.as_str().into(),
-                uri: location.into(),
-                auth: None,
-                options: Default::default(),
-            });
-            full.database.get_or_insert_with(|| "main".into());
+            full.catalogs.entry("main".into()).or_insert(
+                CatalogSpec::from_location(inferred.kind, location.into())
+                    .map_err(ControlError::from_io)?,
+            );
+            full.defaults.database.get_or_insert_with(|| "main".into());
         }
         session
-            .apply_workspace(&full, WorkspacePosture::TrustedHost)
+            .apply_workspace(&full, TrustPosture::TrustedHost)
             .map_err(ControlError::from_dataframe)?;
         let runtime = session.runtime_context();
         let mut local_roots = Vec::new();
@@ -871,11 +869,14 @@ impl ControlPlane {
         Limits(deadline, budget)
     }
 
-    fn apply_remote_workspace_v2(
+    fn apply_remote_workspace(
         &self,
-        spec: &goose_io::workspace_v2::WorkspaceSpec,
+        spec: &goose_io::workspace::WorkspaceSpec,
     ) -> exn::Result<(), ControlError> {
-        self.authorize_workspace_override()?;
+        if spec == &goose_io::workspace::WorkspaceSpec::default() {
+            return Ok(());
+        }
+        self.authorize_workspace(spec)?;
         if !self.principal.scopes.contains("query:read")
             && (!spec.tables.is_empty() || !spec.views.is_empty())
         {
@@ -891,14 +892,14 @@ impl ControlPlane {
         }
         state
             .session
-            .apply_workspace_v2(spec, goose_io::workspace_v2::TrustPosture::RemoteUntrusted)
+            .apply_workspace(spec, goose_io::workspace::TrustPosture::RemoteUntrusted)
             .map_err(ControlError::from_dataframe)
     }
 
     pub fn apply_workspace(
         &self,
         spec: &goose_io::workspace::WorkspaceSpec,
-        posture: goose_io::workspace::WorkspacePosture,
+        posture: goose_io::workspace::TrustPosture,
     ) -> exn::Result<(), ControlError> {
         self.catalog
             .write_state()
@@ -1049,8 +1050,7 @@ impl ControlPlane {
 
 #[cfg(test)]
 mod shuffle_tests {
-    use goose_io::workspace::WorkspaceParseMode;
-    use goose_io::workspace::WorkspacePosture;
+    use goose_io::workspace::TrustPosture;
     use goose_io::workspace::WorkspaceSpec;
 
     use super::*;
@@ -1058,9 +1058,9 @@ mod shuffle_tests {
     #[test]
     fn coordinator_rejects_client_compute_bindings() {
         let spec = WorkspaceSpec::parse(
-            r#"mount prod remote "sg""#,
-            WorkspaceParseMode::File,
-            WorkspacePosture::TrustedHost,
+            r#"[catalogs.prod]
+type="remote"
+compute="sg""#,
         )
         .unwrap();
         let control = ControlPlane::new(ControlPlaneConfig::default());
@@ -1070,11 +1070,14 @@ mod shuffle_tests {
     #[test]
     fn shuffle_uses_the_operator_snapshot_with_a_prefix_limited_grant() {
         let workspace = |region| {
-            WorkspaceSpec::parse(
-                &format!(r#"secret warehouse s3 {{ scope="s3://warehouse" region="{region}" }};"#),
-                WorkspaceParseMode::File,
-                WorkspacePosture::TrustedHost,
-            )
+            WorkspaceSpec::parse(&format!(
+                r#"[auth.warehouse]
+type="s3"
+scope="s3://warehouse"
+region="{region}"
+access_key_id.literal="fixture"
+secret_access_key.literal="fixture""#
+            ))
             .unwrap()
         };
         let root = "s3://warehouse/tmp/shuffle";
@@ -1090,8 +1093,11 @@ mod shuffle_tests {
         control
             .reload_workspace(None, Some(&workspace("two")))
             .unwrap();
+        let mut request = workspace("request");
+        let auth = request.auth.remove("warehouse").unwrap();
+        request.auth.insert("request".into(), auth);
         session
-            .apply_workspace(&workspace("request"), WorkspacePosture::TrustedHost)
+            .apply_workspace(&request, TrustPosture::RemoteUntrusted)
             .unwrap();
         for (request, region) in [(session, "one"), (control.session_overlay(), "two")] {
             let mut cfg = request
@@ -1114,18 +1120,14 @@ mod shuffle_tests {
     fn internal_shuffle_secret_and_explicit_shuffle_credentials_are_isolated_from_user_sessions() {
         let root = "s3://flock/shuffle";
         let spec = WorkspaceSpec::parse(
-            r#"
-            secret shuffle_r2 r2 {
-                scope = "s3://flock/shuffle/"
-                region = "auto"
-                endpoint = "https://objects.invalid"
-                key_id = "sample-id"
-                secret = "sample-secret"
-                internal = true
-            }
-            "#,
-            WorkspaceParseMode::File,
-            WorkspacePosture::TrustedHost,
+            r#"[auth.shuffle_r2]
+type="s3"
+scope="s3://flock/shuffle/"
+region="auto"
+endpoint="https://objects.invalid"
+access_key_id.literal="sample-id"
+secret_access_key.literal="sample-secret"
+internal=true"#,
         )
         .unwrap();
         let control = ControlPlane::new(ControlPlaneConfig {

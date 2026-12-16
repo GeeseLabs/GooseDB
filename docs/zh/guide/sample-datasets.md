@@ -68,9 +68,15 @@ SELECT symbol, venue FROM sample('market', 'instruments', sf => 0.01, seed => 42
 
 如需在整个会话中固定更大的比例因子，可在 `Goosefile` 中挂载 `sample` 类型 `Catalog`：
 
-```hcl
-mount bench sample "tpch" { sf = 1.0, seed = 42 }
-use bench
+```toml
+[catalogs.bench]
+type = "sample"
+dataset = "tpch"
+sf = 1.0
+seed = 42
+
+[defaults]
+use = "bench"
 ```
 
 ## 物化到本地存储（`CALL dbgen` 与 `CALL load_sample`）

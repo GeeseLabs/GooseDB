@@ -1171,7 +1171,7 @@ impl SessionContext {
         let credentials = if self
             .runtime
             .workspace_posture()
-            .is_some_and(|p| *p != goose_io::workspace_v2::TrustPosture::TrustedHost)
+            .is_some_and(|p| *p != goose_io::workspace::TrustPosture::TrustedHost)
         {
             Default::default()
         } else {
@@ -1199,11 +1199,11 @@ impl SessionContext {
     /// Attaches a Goose database and selects it as the default.
     pub fn open_goose(path: impl AsRef<Path>) -> exn::Result<Self, DataFrameError> {
         let mut session = Self::new();
-        let mut spec = goose_io::workspace_v2::WorkspaceSpec::default();
+        let mut spec = goose_io::workspace::WorkspaceSpec::default();
         spec.defaults.database = Some("main".into());
         spec.catalogs.insert(
             "main".into(),
-            goose_io::workspace_v2::CatalogSpec::Goose {
+            goose_io::workspace::CatalogSpec::Goose {
                 uri: path.as_ref().to_string_lossy().into_owned(),
                 auth: None,
                 read_only: false,
@@ -1211,7 +1211,7 @@ impl SessionContext {
                 write_roles: Vec::new(),
             },
         );
-        session.apply_workspace_v2(&spec, goose_io::workspace_v2::TrustPosture::TrustedHost)?;
+        session.apply_workspace(&spec, goose_io::workspace::TrustPosture::TrustedHost)?;
         Ok(session)
     }
 

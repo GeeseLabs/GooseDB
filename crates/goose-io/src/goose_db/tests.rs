@@ -273,7 +273,10 @@ fn projected_remote_ranges_and_stage_pruning() {
 
 #[test]
 fn torn_tail_slot_fallback_and_append_recovery() {
-    let context = goose_ir::GlobalContext::builder_from_host().build();
+    // The catalog cache is disabled when the host reports a container limit.
+    let context = goose_ir::GlobalContext::builder_from_host()
+        .cgroup_memory_limit_bytes(None)
+        .build();
     let _guard = context.enter();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("recovery.goose");

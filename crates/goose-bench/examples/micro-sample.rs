@@ -30,8 +30,7 @@ use goose_dataframe::SessionContext;
 use goose_dataframe::SqlOutput;
 use goose_dataframe::context::micro_sample::MICRO_SAMPLE_ENV;
 use goose_exec::ExecutionConfig;
-use goose_io::workspace::WorkspaceParseMode;
-use goose_io::workspace::WorkspacePosture;
+use goose_io::workspace::TrustPosture;
 use goose_ir::GlobalContext;
 use goose_ir::ScalarValue;
 use goose_test_utils::comparison::canonical_text;
@@ -215,10 +214,14 @@ fn generate(dir: &Path, fact_rows: u64, sf: &str) -> Res<()> {
     for sql in synthetic_sql(&dir.join("synthetic"), fact_rows) {
         ctx.execute_etl_sql(&sql)?;
     }
-    ctx.apply_workspace_dsl(
-        &format!(r#"mount gen sample "sample://tpch?sf={sf}""#),
-        WorkspaceParseMode::Interactive,
-        WorkspacePosture::TrustedHost,
+    ctx.apply_workspace_text(
+        &format!(
+            r#"[catalogs.gen]
+type="sample"
+dataset="tpch"
+sf={sf}"#
+        ),
+        TrustPosture::TrustedHost,
     )?;
     for table in goose_sample::sample_dataset_tables("tpch")? {
         let path = dir.join("tpch").join(format!("{table}.parquet"));

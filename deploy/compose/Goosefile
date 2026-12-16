@@ -1,15 +1,4 @@
-# Starter Goosefile mounted by deploy/compose.yaml.
-# Built-in `sample` datasets (sample.tpch.*, sample.market.*, sample.telemetry.*)
-# are ready immediately without external credentials.
-#
-# Uncomment to mount an object-store lakehouse or local dataset:
-#
-# secret s3_creds s3 {
-#   access_key_id     = env("AWS_ACCESS_KEY_ID")
-#   secret_access_key = env("AWS_SECRET_ACCESS_KEY")
-#   region            = env("AWS_REGION")
-# }
-#
-# mount lake iceberg "s3://my-bucket/warehouse" {
-#   auth = secret.s3_creds
-# }
+# Built-in sample datasets are ready without external credentials.
+# Uncomment the following section to register a local catalog.
+# [catalogs.files]
+# uri = "./data"

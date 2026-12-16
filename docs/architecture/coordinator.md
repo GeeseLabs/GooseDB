@@ -14,11 +14,11 @@ The coordinator is the HTTP service that accepts SQL jobs, plans them, runs them
 | `profile` | Profiles one query locally or on a coordinator; see [Observability](observability.md#profiling-a-local-query). |
 | `config` | Shows the effective client configuration and setting sources (`goose config show`). |
 | `job` | Lists, inspects, waits for, reads results of, or cancels remote coordinator jobs (`ls`, `show`, `wait`, `result`, `cancel`). |
-| `workspace` | Validates, summarizes, or formats a `Goosefile` offline (`check`, `plan`, `fmt`). |
+| `workspace` | Manages Goosefiles (`init`, `check`, `plan`, `diff`, `schema`). |
 
 **Local mode.** `goose sql` runs in-process, on an embedded database and session. Settings are resolved in this order, first wins: command-line flags, `GOOSE_*` environment variables, the `--config` TOML file, defaults.
 
-**Workspace discovery.** The CLI loads `./Goosefile`, or else `~/.config/goose/workspace.goose`.
+**Workspace discovery.** The CLI discovers a Goosefile in the working directory and reports its path.
 
 **REPL.** The REPL supports `.connect` and `.workspace` commands. Secrets are never written to the history file, `~/.goose_history`.
 

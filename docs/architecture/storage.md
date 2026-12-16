@@ -4,12 +4,11 @@ Engine file, object-store and catalog access goes through `goose-io`. It impleme
 
 ## Workspace
 
-A workspace describes where data lives and how to reach it: mounts, secrets and settings. It is written in a small language, in a `Goosefile` or typed in the REPL. `goose_io::workspace` compiles it into a `WorkspaceSpec`. The language is described in the [Workspace DSL reference](../reference/workspace-dsl.md).
+A [Goosefile](../reference/workspace-dsl.md) declares catalogs, tables, views, credentials, defaults and limits in TOML, YAML or JSON. `goose_io::workspace` loads these declarations into a `WorkspaceSpec`. Its `canonical_digest()` hashes the sorted configuration with BLAKE3.
 
-A compiled workspace has a fingerprint, a `blake3` hash from `fingerprint()`, so two equal workspaces can be recognized.
+The caller selects a `TrustPosture`.
 
-A workspace runs under one of two postures (`WorkspacePosture`):
-
+- `UntrustedProject` confines local paths to the project root.
 - `TrustedHost`: a local user's workspace. It may read host environment variables and files.
 - `RemoteUntrusted`: a workspace submitted to a coordinator. Host environment and files are blocked, and outbound URLs are checked against SSRF; see [Security](security.md).
 
@@ -171,7 +170,7 @@ Each of these has its own capacity:
 
 ## Code entry points
 
-- `crates/goose-io/src/workspace/`: workspace language.
+- `crates/goose-io/src/workspace/`: Goosefile parsing and validation.
 - `crates/goose-io/src/secrets.rs`, `credentials.rs`, `aws_credentials.rs`, `delegation.rs`: secrets.
 - `crates/goose-io/src/mounts.rs`, `sample/`: mounts and samples.
 - `crates/goose-format/src/`: portable `.goose` v2 metadata (`rkyv`), column encodings, and pruning indexes.

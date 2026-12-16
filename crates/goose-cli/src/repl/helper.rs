@@ -372,13 +372,15 @@ impl Hinter for GooseReplHelper<'_> {
 
 impl Validator for GooseReplHelper<'_> {}
 
-pub(super) fn is_complete(input: &str) -> bool {
+pub(super) fn is_complete(mut input: &str) -> bool {
+    while crate::workspace::is_declaration(input) {
+        let Some(end) = declaration_end(input) else {
+            return false;
+        };
+        input = &input[end..];
+    }
     if input.trim().is_empty() || commands::is_meta(input) {
         return true;
-    }
-    if crate::workspace::is_declaration(input) {
-        let end = declaration_prefix(input, false);
-        return end > 0 && is_complete(&input[end..]);
     }
     if !tokens(input).any(|(start, end, token)| token == Token::Other && &input[start..end] == ";")
     {
@@ -390,20 +392,9 @@ pub(super) fn is_complete(input: &str) -> bool {
     offset == entered.len()
 }
 
-/// Returns the length of the leading run of workspace declarations in `input`, or 0 while
-/// one of them is unfinished. The run ends at a top-level `;` followed by text that is not a
-/// declaration, so `use db; SELECT 1` submits the declaration and the query separately. At
-/// `eof`, an unfinished declaration extends to the end of the input.
+/// Keep each session command distinct when several share a line with SQL.
 pub(super) fn declaration_prefix(input: &str, eof: bool) -> usize {
-    let mut start = 0;
-    while crate::workspace::is_declaration(&input[start..]) {
-        match declaration_end(&input[start..]) {
-            Some(end) => start += end,
-            None if eof => return input.len(),
-            None => return 0,
-        }
-    }
-    start
+    declaration_end(input).unwrap_or(if eof { input.len() } else { 0 })
 }
 
 /// Scans one workspace declaration. Returns the offset just past its top-level `;`, the end of

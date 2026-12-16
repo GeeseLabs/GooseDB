@@ -46,7 +46,7 @@ impl SessionContext {
         if self
             .runtime
             .workspace_posture()
-            .is_some_and(|p| *p != goose_io::workspace_v2::TrustPosture::TrustedHost)
+            .is_some_and(|p| *p != goose_io::workspace::TrustPosture::TrustedHost)
         {
             exn::bail!(goose_io::IoError::access_denied(
                 "Untrusted workspaces cannot use stdin"

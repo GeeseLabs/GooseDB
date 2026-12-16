@@ -188,13 +188,6 @@ fn promote_sql_warehouse(args: &mut Vec<std::ffi::OsString>) {
         }
         if !arg.starts_with('-') || arg == "-" {
             first_positional.get_or_insert(index);
-        } else if option == "--init-workspace" && !inline_value {
-            if args
-                .get(index + 1)
-                .is_some_and(|v| !v.to_string_lossy().starts_with('-'))
-            {
-                index += 1;
-            }
         } else if !inline_value && VALUE_OPTIONS.contains(&option) {
             index += 1;
         }
@@ -277,7 +270,7 @@ pub enum Command {
     /// Inspect the effective client configuration
     #[command(subcommand)]
     Config(ConfigCommand),
-    /// Check, format, or inspect a Goosefile offline
+    /// Create, check, or inspect a Goosefile offline
     #[command(subcommand)]
     Workspace(crate::workspace_tools::Tools),
 }
@@ -696,19 +689,20 @@ pub struct SqlOptions {
 pub struct SqlArgs {
     /// Submit one SQL statement to the coordinator, print its job ID (or JSON with --format json),
     /// and exit.
-    #[arg(long, conflicts_with_all=["init_workspace", "explain", "profile", "export", "timing"])]
+    #[arg(long, conflicts_with_all=["explain", "profile", "export", "timing"])]
     pub detach: bool,
     /// Bind a retained remote job result as a table input (`ALIAS=JOB_ID`; repeatable)
-    #[arg(long = "input", value_name = "ALIAS=JOB_ID", conflicts_with_all = ["init_workspace"], help_heading = "Connection")]
+    #[arg(
+        long = "input",
+        value_name = "ALIAS=JOB_ID",
+        help_heading = "Connection"
+    )]
     pub inputs: Vec<String>,
     /// Pin submitted remote queries (and `--input` bindings) to a specific coordinator ID
-    #[arg(long, value_name = "ID", conflicts_with_all = ["init_workspace"], help_heading = "Connection")]
+    #[arg(long, value_name = "ID", help_heading = "Connection")]
     pub coordinator_id: Option<String>,
     #[arg(skip)]
     pub shorthand_directory: bool,
-    /// Write a starter workspace (default: ./Goosefile), then exit.
-    #[arg(help_heading = "Workspace & Data", long, num_args=0..=1, value_name="PATH", default_missing_value="Goosefile", conflicts_with_all=["file", "command", "sql", "warehouse", "workspace", "endpoint", "no_workspace"])]
-    pub init_workspace: Option<PathBuf>,
     #[command(flatten)]
     pub options: SqlOptions,
     /// Print logical, optimized, and physical plans

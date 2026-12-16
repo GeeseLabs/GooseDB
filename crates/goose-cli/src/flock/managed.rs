@@ -32,7 +32,7 @@ use goose_exec::distributed::transport::RpcAuthToken;
 use goose_io::auth::Principal;
 use goose_io::auth::StaticTokens;
 use goose_io::auth::generate_dev_token;
-use goose_io::workspace::WorkspacePosture;
+use goose_io::workspace::TrustPosture as WorkspacePosture;
 use parking_lot::Mutex;
 use reqwest::Method;
 use serde::Deserialize;

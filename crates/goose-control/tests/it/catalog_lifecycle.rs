@@ -113,9 +113,15 @@ fn directory_mount_can_append_purge_and_detach_cached_tables() {
     let session = control();
     crate::common::edit_workspace(
         &session,
-        &format!(r#"mount main directory "{}""#, mount.display()),
+        &format!(
+            r#"[catalogs.main]
+type="directory"
+uri="{}"
+read_only=false"#,
+            mount.display()
+        ),
     );
-    crate::common::edit_workspace(&session, "use main");
+    crate::common::edit_workspace(&session, "[defaults]\nuse='main'");
     writer
         .execute_sql(
             &format!(
@@ -169,7 +175,10 @@ fn directory_mount_can_append_purge_and_detach_cached_tables() {
     crate::common::edit_workspace(
         &session,
         &format!(
-            r#"mount locked directory "{}" {{read_only=true}}"#,
+            r#"[catalogs.locked]
+type="directory"
+uri="{}"
+read_only=true"#,
             sibling.display()
         ),
     );
@@ -186,7 +195,7 @@ fn directory_mount_can_append_purge_and_detach_cached_tables() {
         assert_eq!(denied.code, ErrorCode::AccessDenied);
         assert!(sibling.join("keep").exists());
     }
-    crate::common::edit_workspace(&session, "unmount main");
+    crate::common::edit_workspace(&session, "{}");
     assert!(session.catalog.get_table("cached").is_none());
     assert_eq!(
         session
@@ -217,11 +226,23 @@ fn explicitly_qualified_creates_use_the_named_mount_without_use() {
     });
     crate::common::edit_workspace(
         &control,
-        &format!(r#"mount d directory "{}""#, lake.display()),
+        &format!(
+            r#"[catalogs.d]
+type="directory"
+uri="{}"
+read_only=false"#,
+            lake.display()
+        ),
     );
     crate::common::edit_workspace(
         &control,
-        &format!(r#"mount native goose "{}""#, db.display()),
+        &format!(
+            r#"[catalogs.native]
+type="goose"
+uri="{}"
+read_only=false"#,
+            db.display()
+        ),
     );
     control
         .execute_sql("CREATE TABLE d.orders (id INT) USING ICEBERG", None)

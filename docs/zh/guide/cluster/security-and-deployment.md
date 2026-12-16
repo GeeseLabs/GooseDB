@@ -70,7 +70,7 @@ quota = { max_memory_bytes = 1073741824, max_timeout_ms = 30000, max_scan_bytes 
 
 ## 出站 Catalog 与对象存储身份委派
 
-使用 JWT 认证的调用方可将已验签身份向下游存储委派（静态令牌、`--dev-token`、集群令牌与匿名会话不可委派）。在 Iceberg REST 挂载上配置 `auth.passthrough` 可直接透传 JWT 或执行 RFC 8693 令牌交换（`token_exchange_uri`），将表级临时凭据下发给 Worker；在 S3 挂载上配置 `auth.oidc_sts` 可按调用方身份换取 STS 临时凭据。所有交换凭据仅在内存中按调用方令牌与最早过期时间隔离缓存，并强制执行 SSRF 校验（详见 [Workspace DSL 参考手册](../../reference/workspace-dsl.md)）。
+使用 JWT 认证的调用方可将已验签身份向下游存储委派（静态令牌、`--dev-token`、集群令牌与匿名会话不可委派）。在 Iceberg REST 挂载上配置 `auth.passthrough` 可直接透传 JWT 或执行 RFC 8693 令牌交换（`token_exchange_uri`），将表级临时凭据下发给 Worker；在 S3 挂载上配置 `auth.oidc_sts` 可按调用方身份换取 STS 临时凭据。所有交换凭据仅在内存中按调用方令牌与最早过期时间隔离缓存，并强制执行 SSRF 校验（详见 [Goosefile 参考手册](../../reference/workspace-dsl.md)）。
 
 ## 精细权限作用域、多租户 WFQ 与传输层防护
 
@@ -99,10 +99,12 @@ quota = { max_memory_bytes = 1073741824, max_timeout_ms = 30000, max_scan_bytes 
 仅服务端 Goosefile 可以设置以下角色字段，远程工作区禁止声明这些字段。
 
 ```text
-mount finance directory "s3://corp/finance" {
-    allow_roles = ["analyst", "auditor"]
-    write_roles = "accountant,manager"
-}
+[catalogs.finance]
+type = "directory"
+uri = "s3://corp/finance"
+allow_roles = ["analyst", "auditor"]
+write_roles = ["accountant", "manager"]
+read_only = false
 ```
 
 `allow_roles` 为空时允许读取，否则调用方至少要匹配任一列表中的一个角色才能查看和读取挂载。写入优先匹配 `write_roles`，该列表为空时沿用读取角色列表。两个列表均为空时不限制角色。角色名称区分大小写。管理员可跳过角色检查，但只读挂载仍禁止写入。

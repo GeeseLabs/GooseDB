@@ -204,7 +204,10 @@ async fn jobs_http_restart_auth_guards_and_cancellation() {
             409
         );
         changed_mode["idempotency_key"] = json!("job-override");
-        changed_mode["workspace"] = json!(r#"set stage_execution_mode = "interactive""#);
+        changed_mode["workspace"] = json!(
+            r#"[defaults]
+stage_execution_mode = "interactive""#
+        );
         let (code, batch) = call(&base, "POST", "/api/v1/jobs", Some(changed_mode.clone())).await;
         assert_eq!(code, 200, "{batch}");
         assert_eq!(batch["stage_execution_mode"], "batch");
@@ -514,7 +517,7 @@ async fn result_formats_and_workspace_bound_retries() {
         rejected["error"]
             .as_str()
             .unwrap()
-            .contains("Workspace line 1, column"),
+            .contains("Invalid Goosefile"),
         "{rejected}"
     );
     let (_, job) = call(
@@ -582,8 +585,8 @@ async fn result_formats_and_workspace_bound_retries() {
         ("stage_execution_mode", json!("invalid")),
         ("stage_execution_mod", json!("batch")),
     ] {
-        let dsl = json!(format!("set {key} = {value}"));
-        let envelope = json!({"settings":{(key):value}});
+        let dsl = json!(format!("[defaults]\n{key} = {value}"));
+        let envelope = json!({"defaults":{(key):value}});
         for workspace in [dsl, envelope] {
             for (path, body) in [
                 ("/api/v1/workspaces/validate", workspace.clone()),
@@ -599,7 +602,7 @@ async fn result_formats_and_workspace_bound_retries() {
         }
     }
     let sql = "select ';,' as label, cast('9007199254740992' as bigint) as n, cast('18446744073709551615' as uint64) as u, cast(12.34 as decimal(8,2)) as d, unhex('00AB') as b, parse_json('[1]') as v";
-    let mut payload = json!({"sql":sql, "result_mode": "spill_parquet", "idempotency_key":"workspace-retry","workspace":{"secrets":{"demo":{"kind":"bearer","token":"fixture-only-first"}}}});
+    let mut payload = json!({"sql":sql, "result_mode": "spill_parquet", "idempotency_key":"workspace-retry","workspace":{"auth":{"demo":{"type":"bearer","token":{"literal":"fixture-only-first"}}}}});
     let (status, job) = call(&base, "POST", "/api/v1/jobs", Some(payload.clone())).await;
     assert_eq!(status, 200, "{job}");
     assert_eq!(job["state"], "SUCCEEDED", "{job}");
@@ -611,7 +614,7 @@ async fn result_formats_and_workspace_bound_retries() {
     assert_eq!(job["progress"]["phase"], "succeeded");
     let (_, retry) = call(&base, "POST", "/api/v1/jobs", Some(payload.clone())).await;
     assert_eq!(retry["job_id"], id);
-    payload["workspace"]["secrets"]["demo"]["token"] = json!("fixture-only-second");
+    payload["workspace"]["auth"]["demo"]["token"]["literal"] = json!("fixture-only-second");
     assert_eq!(
         call(&base, "POST", "/api/v1/jobs", Some(payload)).await.0,
         409
@@ -1598,7 +1601,10 @@ async fn sql_cannot_access_internal_storage_or_write_to_read_only_prefixes() {
     c.reload_workspace(
         None,
         Some(&crate::common::workspace(
-            r#"mount locked directory "s3://bucket/ro/" {read_only=true}"#,
+            r#"[catalogs.locked]
+type="directory"
+uri="s3://bucket/ro/"
+read_only=true"#,
         )),
     )
     .unwrap();
@@ -1845,7 +1851,7 @@ async fn dry_run_checks_server_and_caller_permissions() {
         let server = TestHttpServer::start(control.clone()).await;
         for body in [
             json!({"sql":"SELECT 1; CREATE TABLE blocked (n BIGINT)","dry_run":true}),
-            json!({"sql":"SELECT 1","workspace":{"settings":{"timezone":"UTC"}},"dry_run":true}),
+            json!({"sql":"SELECT 1","workspace":{"defaults":{"timezone":"UTC"}},"dry_run":true}),
         ] {
             let (status, page) = call(&server.url(), "POST", "/api/v1/query", Some(body)).await;
             assert_eq!(status, 403, "{page}");
@@ -2169,15 +2175,15 @@ impl goose_io::FormatDriver for FixtureReader {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn workspace_v2_query_discovery_and_isolation() {
-    let dir = crate::common::test_dir::TestDir::new("workspace-v2-query");
+async fn workspace_query_discovery_and_isolation() {
+    let dir = crate::common::test_dir::TestDir::new("workspace-query");
     let (control, _) = plane(dir.path());
     control
         .register_format_driver(Arc::new(FixtureReader))
         .unwrap();
     let server = TestHttpServer::start(control).await;
     let base = server.url();
-    let workspace = json!({"version":2,"catalogs":{"demo":{"type":"sample","dataset":"tpch","sf":0.01}},
+    let workspace = json!({"version":1,"catalogs":{"demo":{"type":"sample","dataset":"tpch","sf":0.01}},
         "tables":{"events":{"uri":"https://data.example/events.fixture"}},
         "views":{"summary":{"sql":"select * from visible"},"visible":{"sql":"select id from events where id>0"}}
     });
@@ -2247,7 +2253,8 @@ async fn workspace_v2_query_discovery_and_isolation() {
     assert_eq!(status, 200, "{validated}");
     assert_eq!(validated["declarations"], 4);
     assert_eq!(validated["digest"].as_str().unwrap().len(), 64);
-    let mut payload = json!({"sql":"select id from summary","workspace":workspace,"idempotency_key":"workspace-v2"});
+    let mut payload =
+        json!({"sql":"select id from summary","workspace":workspace,"idempotency_key":"workspace"});
     let (status, job) = call(&base, "POST", "/api/v1/jobs", Some(payload.clone())).await;
     assert_eq!(status, 200, "{job}");
     assert_eq!(job["state"], "SUCCEEDED");
@@ -2260,21 +2267,21 @@ async fn workspace_v2_query_discovery_and_isolation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn workspace_v2_http_denies_host_authority_and_writes() {
-    let dir = crate::common::test_dir::TestDir::new("workspace-v2-denied");
+async fn workspace_http_denies_host_authority_and_writes() {
+    let dir = crate::common::test_dir::TestDir::new("workspace-denied");
     let (control, _) = plane(dir.path());
     let server = TestHttpServer::start(control).await;
     let base = server.url();
     for workspace in [
-        json!({"version":2,"auth":{"a":{"type":"aws_chain"}}}),
-        json!({"version":2,"auth":{"a":{"type":"bearer","token":{"file":"private"}}}}),
-        json!({"version":2,"auth":{"a":{"type":"bearer","token":{"env":"TOKEN"}}}}),
-        json!({"version":2,"tables":{"t":{"uri":"file:///private"}}}),
-        json!({"version":2,"tables":{"t":{"uri":"https://127.0.0.1/file.csv"}}}),
-        json!({"version":2,"catalogs":{"c":{"type":"directory","uri":dir.path()}}}),
-        json!({"version":2,"views":{"v":{"sql":"select * from '/private.csv'"}}}),
-        json!({"version":2,"views":{"v":{"sql":r#"select * from "/private.csv""#}}}),
-        json!({"version":2,"include":["private"]}),
+        json!({"version":1,"auth":{"a":{"type":"aws_chain"}}}),
+        json!({"version":1,"auth":{"a":{"type":"bearer","token":{"file":"private"}}}}),
+        json!({"version":1,"auth":{"a":{"type":"bearer","token":{"env":"TOKEN"}}}}),
+        json!({"version":1,"tables":{"t":{"uri":"file:///private"}}}),
+        json!({"version":1,"tables":{"t":{"uri":"https://127.0.0.1/file.csv"}}}),
+        json!({"version":1,"catalogs":{"c":{"type":"directory","uri":dir.path()}}}),
+        json!({"version":1,"views":{"v":{"sql":"select * from '/private.csv'"}}}),
+        json!({"version":1,"views":{"v":{"sql":r#"select * from "/private.csv""#}}}),
+        json!({"version":1,"include":["private"]}),
     ] {
         let (status, body) = call(
             &base,
@@ -2305,7 +2312,7 @@ async fn workspace_v2_http_denies_host_authority_and_writes() {
         json!({"paced": {"sql": "SELECT 1"}}),
         json!({"Base": {"sql": "SELECT 1"}, "base": {"sql": "SELECT 2"}}),
     ] {
-        let workspace = json!({"version": 2, "views": views});
+        let workspace = json!({"version": 1, "views": views});
         let (status, body) = call(
             &base,
             "POST",
@@ -2328,7 +2335,7 @@ async fn workspace_v2_http_denies_host_authority_and_writes() {
         "POST",
         "/api/v1/query",
         Some(json!({
-            "workspace": {"version": 2, "defaults": {"read_only": true}},
+            "workspace": {"version": 1, "defaults": {"read_only": true}},
             "sql": "drop table paced"
         })),
     )
@@ -2338,7 +2345,7 @@ async fn workspace_v2_http_denies_host_authority_and_writes() {
 }
 
 #[tokio::test]
-async fn workspace_v2_dry_run_rejects_pivot_discovery_without_reads_or_jobs() {
+async fn workspace_dry_run_rejects_pivot_discovery_without_reads_or_jobs() {
     let control = ControlPlane::new(Default::default());
     let source = register_paced_source(&control);
     let server = TestHttpServer::start(control.clone()).await;
@@ -2348,7 +2355,7 @@ async fn workspace_v2_dry_run_rejects_pivot_discovery_without_reads_or_jobs() {
         "WITH p AS (SELECT * FROM paced PIVOT(COUNT(*) FOR n IN (ANY))) SELECT * FROM p",
         "PIVOT paced ON n USING COUNT(*) LIMIT 1",
     ] {
-        let workspace = json!({"version":2, "views":{"wide":{"sql":sql}}});
+        let workspace = json!({"version":1, "views":{"wide":{"sql":sql}}});
         for (path, body) in [
             ("/api/v1/workspaces/validate", workspace.clone()),
             (
@@ -2366,7 +2373,7 @@ async fn workspace_v2_dry_run_rejects_pivot_discovery_without_reads_or_jobs() {
         }
     }
     let (status, body) = call(&base, "POST", "/api/v1/query", Some(json!({
-        "workspace":{"version":2,"views":{"wide":{"sql":"SELECT * FROM paced PIVOT(COUNT(*) FOR n IN (7))"}}},
+        "workspace":{"version":1,"views":{"wide":{"sql":"SELECT * FROM paced PIVOT(COUNT(*) FOR n IN (7))"}}},
         "sql":"SELECT * FROM wide","dry_run":true
     }))).await;
     assert_eq!(status, 200, "{body}");
@@ -2376,7 +2383,7 @@ async fn workspace_v2_dry_run_rejects_pivot_discovery_without_reads_or_jobs() {
 }
 
 #[tokio::test]
-async fn workspace_v2_settings_match_validation_and_query() {
+async fn workspace_settings_match_validation_and_query() {
     let control = ControlPlane::new(Default::default());
     let server = TestHttpServer::start(control).await;
     let base = server.url();
@@ -2384,7 +2391,7 @@ async fn workspace_v2_settings_match_validation_and_query() {
         json!({"timezone":" \t "}),
         json!({"stage_execution_mode":"invalid"}),
     ] {
-        let workspace = json!({"version":2,"defaults":defaults});
+        let workspace = json!({"version":1,"defaults":defaults});
         for (path, body) in [
             ("/api/v1/workspaces/validate", workspace.clone()),
             (
@@ -2396,7 +2403,7 @@ async fn workspace_v2_settings_match_validation_and_query() {
             assert_eq!(status, 400, "{error}");
         }
     }
-    let missing = json!({"version":2,"defaults":{"use":"missing"}});
+    let missing = json!({"version":1,"defaults":{"use":"missing"}});
     let (status, validation) = call(
         &base,
         "POST",
@@ -2419,7 +2426,7 @@ async fn workspace_v2_settings_match_validation_and_query() {
     assert_eq!(preview["error"]["message"], validation["error"]);
     for mode in ["batch", "interactive", "auto"] {
         let workspace =
-            json!({"version":2, "defaults":{"timezone":"UTC","stage_execution_mode":mode}});
+            json!({"version":1, "defaults":{"timezone":"UTC","stage_execution_mode":mode}});
         let (status, checked) = call(
             &base,
             "POST",
@@ -2450,7 +2457,7 @@ async fn notebook_job_tracks_workspace_source_through_two_views() {
         .register_format_driver(Arc::new(FixtureReader))
         .unwrap();
     let server = TestHttpServer::start(control).await;
-    let workspace = json!({"version":2,
+    let workspace = json!({"version":1,
         "tables":{"events":{"uri":"https://data.example/events.fixture"}},
         "views":{"detail":{"sql":"SELECT id FROM events"},"report":{"sql":"SELECT id FROM detail"}}
     });
@@ -2487,7 +2494,7 @@ async fn notebook_tracks_parameterized_prelude_and_ignores_unicode_substrings() 
         .register_format_driver(Arc::new(FixtureReader))
         .unwrap();
     let server = TestHttpServer::start(control).await;
-    let workspace = json!({"version":2,
+    let workspace = json!({"version":1,
         "tables":{"数":{"uri":"https://data.example/events.fixture"}},
         "views":{"report":{"sql":"SELECT id FROM \"数\""},
                  "regions":{"sql":"SELECT * FROM sample.tpch.region"}}
@@ -2543,7 +2550,7 @@ async fn notebook_tracks_parameterized_prelude_and_ignores_unicode_substrings() 
 #[tokio::test]
 async fn notebook_describe_records_the_views_physical_sources() {
     let server = TestHttpServer::start(ControlPlane::new(Default::default())).await;
-    let workspace = json!({"version":2,"views":{
+    let workspace = json!({"version":1,"views":{
         "report":{"sql":"SELECT * FROM sample.tpch.region"},
         "nested":{"sql":"SELECT * FROM report"}
     }});

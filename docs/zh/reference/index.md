@@ -1,6 +1,6 @@
 ---
 title: 参考手册
-description: GooseDB SQL 方言、Workspace DSL (Goosefile)、CLI 与客户端 API、文件格式、HTTP 协议、监控指标、Web Console 与术语表的技术规格索引。
+description: GooseDB SQL 方言、Goosefile (Goosefile)、CLI 与客户端 API、文件格式、HTTP 协议、监控指标、Web Console 与术语表的技术规格索引。
 source: /reference/index
 ---
 
@@ -13,7 +13,7 @@ source: /reference/index
 | 页面 | 涵盖内容 |
 | --- | --- |
 | [v1.0 稳定接口与约定契约](./stability.md) | 五大产品不变量、Tier 1/2/3 兼容分层、`bsize` 单位规则、C11 前缀兼容与公开 `GOOSE_*` 环境变量白名单 |
-| [Workspace DSL (`Goosefile`)](./workspace-dsl.md) | 声明式 Catalog 挂载、作用域凭据（S3 / 阿里云 OSS ECS RAM Role / GCS / Azure / OAuth2）、会话参数、`goose workspace` 子命令以及受信任宿主与远程作业安全策略 |
+| [Goosefile (`Goosefile`)](./workspace-dsl.md) | 声明式 Catalog 挂载、作用域凭据（S3 / 阿里云 OSS ECS RAM Role / GCS / Azure / OAuth2）、会话参数、`goose workspace` 子命令以及受信任宿主与远程作业安全策略 |
 
 ## SQL 语言与函数
 

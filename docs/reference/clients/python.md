@@ -71,7 +71,7 @@ The methods below are available identically on both `Database` (delegating to it
 | `submit(sql, params=None)` | `Job` | Runs local SQL on a background thread or submits a remote read to its named coordinator. |
 | `resume(compute, job_id, *, coordinator_id)` | `Job` | Reopen a retained job with `db.resume("sg", **job.reference)`. |
 | `cursor()` | `Cursor` | Creates a DB-API 2.0 row cursor bound to this database or session. |
-| `apply_workspace(workspace)` | `None` | Applies [Workspace DSL](../workspace-dsl.md) text, a `Path` to a `Goosefile`, or a workspace `dict` (including `mount`, `unmount`, `secret`, `use`, and `set`). `read_only=True` enforces `RemoteUntrusted` posture rules. |
+| `apply_workspace(workspace)` | `None` | Applies [Goosefile](../workspace-dsl.md) text, a `Path` to a `Goosefile`, or a workspace `dict`. `read_only=True` enforces `RemoteUntrusted` posture rules. |
 | `import_arrow_stream(name, obj)` / `register(name, obj)` | `None` | Registers an Arrow C Stream (`__arrow_c_stream__`), Arrow C Array (`__arrow_c_array__`), `pyarrow` Table/RecordBatch/Array, `Polars` DataFrame/LazyFrame, or `pandas` DataFrame/Series (`__dataframe__`) as a named session table. |
 | `progress()` | `dict[str, int \| str]` | Atomic snapshot containing `phase`, `current_stage`, `total_stages`, `splits_done`, `splits_total`, `rows_scanned`, `bytes_scanned`, `spilled_bytes`, and `remaining_table_bytes` (`None` when unlimited). |
 | `cancel()` | `None` | Thread-safe, lock-free cancellation of the currently running statement on this session. |
@@ -154,7 +154,7 @@ Both `connect` and `RemoteSession` accept a bearer token string or a zero-argume
 | `sql(sql, params=None, *, stage_execution_mode=None)` / `execute(...)` | `QueryResult` | Submits `sql` with `result_mode="stream_arrow"` (falling back automatically for multi-statement or DDL/DML scripts) and returns a streaming `QueryResult`. |
 | `submit(sql, params=None, *, stage_execution_mode=None)` | `Job` | Submits an asynchronous remote job (`stage_execution_mode`: `"auto"`, `"interactive"`, or `"batch"`) and returns its `Job` handle immediately. |
 | `resume(job_id, *, coordinator_id)` | `Job` | Retrieve metadata for the original job with `remote.resume(**job.reference)`. |
-| `apply_workspace(workspace)` | `None` | Merges Workspace DSL text, a file path, or a JSON-compatible `dict` into the session's per-request `workspace` overlay (validated under `RemoteUntrusted` rules). |
+| `apply_workspace(workspace)` | `None` | Applies Goosefile text, a file path, or a JSON-compatible `dict` into the session's per-request `workspace` overlay (validated under `RemoteUntrusted` rules). |
 | `mount(name, kind, uri, **options)` | `None` | Adds or replaces a mount entry (`iceberg_rest`, `iceberg`, `directory`, `goose`, `sample`) in the session's workspace overlay. |
 | `unmount(name)` | `None` | Removes `name` from the session's workspace mounts. |
 | `session(*, workspace=None, tenant_id=None)` | `RemoteSession` | Clones a child `RemoteSession` inheriting connection settings and optionally overriding `workspace` or `tenant_id`. |

@@ -158,11 +158,18 @@ with pygoose.Flock("analytics", threads=4, memory_limit="4GiB"):
 
 Declare mounts, Iceberg warehouses, and mount-scoped credentials in `./Goosefile` (loaded automatically):
 
-```hcl
-use lake
 
-mount raw  directory "./events" { read_only = true }
-mount lake iceberg   "./warehouse"
+```toml
+[defaults]
+use = "lake"
+
+[catalogs.raw]
+uri = "./events"
+
+[catalogs.lake]
+type = "iceberg"
+uri = "./warehouse"
+read_only = false
 ```
 
 ```sql
@@ -171,7 +178,7 @@ INSERT INTO lake.sales.clicks VALUES (1, 'click'), (2, 'view');
 SELECT * FROM lake.sales.clicks;
 ```
 
-Validate or inspect a workspace with `goose workspace check`, `goose workspace plan`, and `goose workspace fmt --check`, or generate a starter file with `goose sql --init-workspace`. [Workspace DSL](docs/reference/workspace-dsl.md)
+Create a starter with `goose workspace init`. Check it with `goose workspace check` and inspect it with `goose workspace plan`. [Goosefile](docs/reference/workspace-dsl.md)
 
 ## Profiling & Diagnostics
 

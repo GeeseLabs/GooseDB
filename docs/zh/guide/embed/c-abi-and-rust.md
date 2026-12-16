@@ -75,7 +75,7 @@ docker build --target cabi --output dist .
 | 3 | `void goose_db_close(GooseDatabase* db)` | 释放数据库句柄（传 `NULL` 为空操作）；活跃子会话与结果流通过内部引用计数保持底层资源存活 |
 | 4 | `GooseSession* goose_session_open(GooseDatabase* db, const GooseSessionOptions* options, const char** out_error)` | 开启隔离的写时复制会话（`db == NULL` 时自动创建私有 `:memory:` 数据库） |
 | 5 | `void goose_session_close(GooseSession* session)` | 释放会话句柄（传 `NULL` 为空操作；须在所有并发调用返回后关闭） |
-| 6 | `int goose_session_apply_workspace(GooseSession* session, const char* dsl_text)` | 应用 Workspace DSL（可写会话使用 `TrustedHost` 策略，`read_only != 0` 强制使用 `RemoteUntrusted` 策略）；成功返回 `0`，失败返回 `-1` |
+| 6 | `int goose_session_apply_workspace(GooseSession* session, const char* dsl_text)` | 应用 Goosefile（可写会话使用 `TrustedHost` 策略，`read_only != 0` 强制使用 `RemoteUntrusted` 策略）；成功返回 `0`，失败返回 `-1` |
 | 7 | `int goose_session_import_arrow_stream(GooseSession* session, const char* table_name, struct ArrowArrayStream* stream)` | 接管 `stream` 所有权并注册为内存表，计入 `memory_limit_bytes`；成功返回 `0`，失败返回 `-1` |
 | 8 | `int goose_session_query_arrow_stream(GooseSession* session, const char* sql, const struct ArrowSchema* params_schema, const struct ArrowArray* params_row, struct ArrowArrayStream* out_stream)` | 执行单条纯 SQL 语句（可选传入单行 `"+s"` Struct 命名参数），将结果流写入调用方持有的 `*out_stream`；成功返回 `0`，失败返回 `-1` |
 | 9 | `int goose_session_cancel(GooseSession* session)` | 线程安全、无锁取消当前会话正在规划或执行的查询；成功返回 `0`，失败返回 `-1` |
@@ -85,7 +85,7 @@ docker build --target cabi --output dist .
 
 ### 工作区输入
 
-`GooseDbOptions.workspace_dsl` 和 `goose_session_apply_workspace` 都支持直接传入 DSL。加载文件时，传入包含原文和文件所在目录绝对路径的 UTF-8 JSON 对象，例如 `{"dsl":"mount lake iceberg \"./warehouse\"","base_dir":"/project"}`。引擎按 [Goosefile 文件规则](../../reference/workspace-dsl.md) 解析，调用方原有的路径访问限制仍然生效。
+`GooseDbOptions.workspace_dsl` 和 `goose_session_apply_workspace` 都支持直接传入 Goosefile 文本。加载文件时，传入包含原文和文件所在目录绝对路径的 UTF-8 JSON 对象，例如 `{"dsl":"[catalogs.lake]\ntype=\"iceberg\"\nuri=\"./warehouse\"","base_dir":"/project"}`。引擎按 [Goosefile 文件规则](../../reference/workspace-dsl.md) 解析，调用方原有的路径访问限制仍然生效。
 
 ### 结构化 JSON 错误（`goose_session_last_error_json`）
 

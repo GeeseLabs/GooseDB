@@ -6,26 +6,24 @@ import { tags } from "@lezer/highlight";
 import { useEffect, useRef } from "react";
 
 const GOOSEFILE_KEYWORDS = new Set([
-  "mount",
-  "secret",
-  "use",
-  "catalog",
-  "database",
-  "table",
-  "tables",
-  "format",
+  "version",
+  "include",
+  "defaults",
+  "limits",
+  "catalogs",
+  "profiles",
   "auth",
-  "scope",
-  "endpoint",
-  "region",
+  "tables",
+  "views",
+  "use",
+  "uri",
+  "type",
+  "format",
+  "read_only",
+  "sql",
   "env",
   "file",
-  "default",
-  "from",
-  "as",
-  "with",
-  "options",
-  "set",
+  "literal",
   "true",
   "false",
   "null",
@@ -65,7 +63,7 @@ const goosefileLanguage = StreamLanguage.define({
   token(stream) {
     if (stream.eatSpace()) return null;
 
-    if (stream.match(/^#.*$/) || stream.match(/^\/\/.*$/) || stream.match(/^--.*$/)) {
+    if (stream.match(/^#.*$/)) {
       return "comment";
     }
 
@@ -93,7 +91,7 @@ const goosefileLanguage = StreamLanguage.define({
     if (stream.match(/^[A-Za-z_][\w.-]*/)) {
       const word = stream.current();
       const lower = word.toLowerCase();
-      if (GOOSEFILE_KEYWORDS.has(lower)) return "keyword";
+      if (GOOSEFILE_KEYWORDS.has(lower.split(".")[0])) return "keyword";
       if (GOOSEFILE_TYPES.has(lower)) return "typeName";
       if (stream.match(/^\s*[=:]/, false)) return "propertyName";
       return "variableName";
@@ -172,7 +170,7 @@ export function WorkspaceEditor({
   value,
   onChange,
   onCheck,
-  placeholderText = 'mount lake iceberg "s3://bucket/warehouse"',
+  placeholderText = '[catalogs.lake]\ntype = "iceberg"\nuri = "s3://bucket/warehouse"',
 }: {
   id?: string;
   value: string;

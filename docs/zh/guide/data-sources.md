@@ -9,73 +9,31 @@ GooseDB 直接在本地文件系统与云对象存储上读写 Apache Parquet、
 
 ## 显式凭证安全边界（`Goosefile`）
 
-GooseDB 默认**绝不隐式读取**宿主机的 `AWS_*` 环境变量、`~/.aws/credentials` 共享配置文件或云主机实例元数据服务（IMDS）。只有当你在 `Goosefile` 或 `apply_workspace(...)` 中显式声明 `secret` 块时，引擎才会按最长路径前缀（`scope`）匹配并注入凭证；所有密钥在 `.workspace show`、错误诊断、执行日志与 REPL 历史记录中均自动脱敏。
+在受信任的工作区中用 auth 引用环境变量或凭据文件。远程作业无法读取宿主机凭据。
 
-> [!IMPORTANT]
-> `env(...)`、`file(...)`、`aws_chain(...)` 以及 `sources = ["imds"]` / `["aliyun_ecs"]` 等宿主机凭证源仅允许在**受信宿主机**（如本地 `goose sql -w`、`goose serve -w` 或可写嵌入式会话）上求值；通过 `POST /api/v1/jobs` 提交的远程作业与 `read_only` 嵌入会话仅接受字面量作用域临时凭证、`auth.passthrough` 或 `auth.oidc_sts`。
+```toml
+[auth.s3_lake]
+type = "s3"
+scope = "s3://company-analytics/"
+region = "us-east-1"
+access_key_id.env = "AWS_ACCESS_KEY_ID"
+secret_access_key.env = "AWS_SECRET_ACCESS_KEY"
 
-以下 `Goosefile` 片段展示了主流云对象存储的标准 `secret` 声明语法：
+[auth.analytics_gcs]
+type = "gcs"
+credential_file = "./secrets/account.json"
+scope = "gs://analytics-gcs/"
 
-```hcl
-# 1. Amazon S3：静态密钥或显式读取指定环境变量 / 文件
-secret s3_lake s3 {
-  scope  = "s3://company-analytics/lake/"
-  region = "ap-southeast-1"
-  key_id = env("GOOSE_S3_KEY_ID")
-  secret = file("./secrets/s3_secret_key")
-}
+[auth.warehouse_az]
+type = "azure"
+account_name = "warehouse"
+sas_token.env = "AZURE_SAS_TOKEN"
 
-# 2. Amazon EC2 实例角色：必须显式声明 aws_chain() 与 sources = ["imds"]（使用 IMDSv2）
-secret ec2_warehouse s3 {
-  scope   = "s3://company-analytics/warehouse/"
-  region  = "us-east-1"
-  auth    = aws_chain()
-  sources = ["imds"]
-}
-
-# 3. 阿里云 OSS（静态 AccessKey，使用 S3 兼容 HTTPS 端点）
-secret oss_static s3 {
-  scope    = "s3://my-oss-bucket/events/"
-  region   = "cn-hangzhou"
-  endpoint = "https://s3.oss-cn-hangzhou.aliyuncs.com"
-  key_id   = env("OSS_ACCESS_KEY_ID")
-  secret   = env("OSS_ACCESS_KEY_SECRET")
-}
-
-# 4. 阿里云 ECS 实例 RAM 角色（受信宿主机 Goosefile，通过 IMDSv2 自动获取并在到期前刷新）
-secret oss_ecs_ram s3 {
-  scope          = "s3://my-oss-bucket/"
-  region         = "cn-hangzhou"
-  endpoint       = "https://s3.oss-cn-hangzhou-internal.aliyuncs.com"
-  auth           = aws_chain()
-  sources        = ["aliyun_ecs"]
-  refresh_before = "2m"
-}
-
-# 5. Cloudflare R2（S3 兼容端点，region 设为 "auto"）
-secret cf_r2 r2 {
-  scope    = "s3://my-r2-bucket/"
-  region   = "auto"
-  endpoint = "https://<account_id>.r2.cloudflarestorage.com"
-  key_id   = env("R2_ACCESS_KEY_ID")
-  secret   = env("R2_SECRET_ACCESS_KEY")
-}
-
-# 6. Google Cloud Storage（支持 credential_path、token 或 token_file）
-secret gcs_lake gcs {
-  scope           = "gs://analytics-gcs-bucket/"
-  credential_path = "./secrets/gcp-service-account.json"
-}
-
-# 7. Azure Blob Storage / ADLS Gen2（支持 account_name + sas_token 或 key_id + secret）
-secret az_lake azure {
-  scope        = "abfss://lake@myaccount.dfs.core.windows.net/"
-  account_name = "myaccount"
-  sas_token    = env("AZURE_STORAGE_SAS_TOKEN")
-}
+[auth.ec2_warehouse]
+type = "aws_chain"
+profile = "analytics"
+scope = "s3://company-analytics/warehouse/"
 ```
-
-配置阿里云 ECS 实例 RAM 角色（`sources = ["aliyun_ecs"]`）时，`endpoint` 必须使用 HTTPS S3 兼容 OSS 域名（公网 `s3.oss-<region>.aliyuncs.com` 或内网 `s3.oss-<region>-internal.aliyuncs.com`，默认采用虚拟主机寻址），不可使用原生 OSS 域名且不可同时指定 `role_arn`。你可以使用 `goose workspace check` 在离线状态下验证 `Goosefile` 语法与作用域冲突，详见 [Workspace DSL（`Goosefile`）](../reference/workspace-dsl.md)。
 
 ## 查询与写入 Parquet、CSV 及 JSONL
 
@@ -112,11 +70,12 @@ TO './exports/orders/' (FORMAT PARQUET, PARTITION_BY (o_orderstatus), PROFILE 'b
 
 在 `Goosefile` 中使用 `mount <alias> directory "<uri>"` 可将本地或对象存储路径挂载为 `Catalog`，其下的 `.parquet`、`.csv`、`.tsv`、`.jsonl` 与 `.goose` 文件可作为 `Catalog` 表按名称查询：
 
-```hcl
-mount raw directory "s3://company-analytics/lake/landing" {
-  read_only = true
-  auth      = secret.s3_lake
-}
+
+```toml
+[catalogs.raw]
+type = "directory"
+uri = "s3://company-analytics/lake/landing"
+auth = "s3_lake"
 ```
 
 ```sql
@@ -150,11 +109,16 @@ SELECT * FROM iceberg_scan('s3://company-analytics/warehouse/orders', snapshot_i
 
 将本地或对象存储前缀挂载为 `iceberg` 类型的 `Catalog` 后，既可以通过 `REGISTER TABLE` 原地注册已有 Iceberg 表（不移动任何底层数据文件），也可以通过标准 DDL/DML 创建与更新表：
 
-```hcl
-mount lake iceberg "s3://company-analytics/warehouse" {
-  auth = secret.ec2_warehouse
-}
-use lake.sales
+
+```toml
+[catalogs.lake]
+type = "iceberg"
+uri = "s3://company-analytics/warehouse"
+auth = "ec2_warehouse"
+read_only = false
+
+[defaults]
+use = "lake.sales"
 ```
 
 ```sql
@@ -179,18 +143,21 @@ SELECT * FROM lake.sales.orders VERSION AS OF 48291042;
 
 对接标准 Apache Iceberg REST Catalog 时，支持 `oauth2`、`bearer`、`iceberg` 密钥、服务端下发临时存储凭证（`vended-credentials`）以及调用方 JWT 透传或交换（`auth.passthrough`）：
 
-```hcl
-secret catalog_oauth oauth2 {
-  token_url     = "https://idp.example.com/oauth/token"
-  client_id     = env("GOOSE_CATALOG_CLIENT_ID")
-  client_secret = file("./secrets/catalog_client_secret")
-  audience      = "iceberg-prod"
-}
 
-mount prod_lake iceberg_rest "https://catalog.example.com" {
-  warehouse = "analytics"
-  auth      = secret.catalog_oauth
-}
+```toml
+[auth.catalog_oauth]
+type = "oauth2"
+token_url = "https://idp.example.com/oauth/token"
+client_id.env = "ICEBERG_CLIENT_ID"
+client_secret.file = "./secrets/iceberg_client_secret"
+audience = "iceberg-prod"
+
+[catalogs.prod_lake]
+type = "iceberg_rest"
+uri = "https://catalog.example.com"
+warehouse = "prod"
+auth = "catalog_oauth"
+read_only = false
 ```
 
 ```sql

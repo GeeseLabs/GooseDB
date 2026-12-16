@@ -42,7 +42,7 @@ pub struct LintWarning {
 
 pub(super) fn trust_required(reason: &str) -> IoError {
     IoError::access_denied(format!(
-        "{reason}. Review the Goosefile, then run 'goose workspace trust' or select it explicitly with -w"
+        "{reason}. Review the Goosefile, then select it explicitly with -w"
     ))
 }
 
@@ -88,6 +88,8 @@ impl WorkspaceLimits {
         if self.timeout_ms == Some(0)
             || self.max_scan_bytes == Some(0)
             || self.max_inflight_reads == Some(0)
+            || self.max_cell_input_rows == Some(0)
+            || self.max_cell_input_bytes == Some(0)
         {
             exn::bail!(IoError::invalid_sql(
                 "Workspace and source limits must be positive"
@@ -154,7 +156,8 @@ impl AuthSpec {
         }
         if *posture == TrustPosture::RemoteUntrusted {
             let endpoint = match self {
-                Self::AwsChain { .. }
+                Self::S3 { internal: true, .. }
+                | Self::AwsChain { .. }
                 | Self::Gcs {
                     credential_file: Some(_),
                     ..
@@ -251,8 +254,8 @@ impl WorkspaceSpec {
         &self,
         posture: TrustPosture,
     ) -> exn::Result<Vec<LintWarning>, IoError> {
-        if self.version != 2 {
-            exn::bail!(IoError::invalid_sql("Expected Goosefile version 2"));
+        if self.version != 1 {
+            exn::bail!(IoError::invalid_sql("Expected Goosefile version 1"));
         }
         if !self.include.is_empty() {
             exn::bail!(IoError::invalid_sql(
@@ -367,7 +370,14 @@ impl WorkspaceSpec {
                     reference(auth)?;
                     check_uri(uri, *read_only, &posture)?;
                 }
-                CatalogSpec::Directory {
+                CatalogSpec::Iceberg {
+                    uri,
+                    auth,
+                    read_only,
+                    limits,
+                    ..
+                }
+                | CatalogSpec::Directory {
                     uri,
                     auth,
                     read_only,

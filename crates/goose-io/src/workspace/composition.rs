@@ -125,6 +125,7 @@ fn validate_section_patches(
                     "type",
                     "region",
                     "endpoint",
+                    "internal",
                     "url_style",
                     "access_key_id",
                     "secret_access_key",
@@ -166,6 +167,7 @@ fn validate_section_patches(
                 None => &[
                     "region",
                     "endpoint",
+                    "internal",
                     "url_style",
                     "access_key_id",
                     "secret_access_key",
@@ -198,7 +200,8 @@ fn validate_section_patches(
                     "read_only",
                     "limits",
                 ],
-                Some("directory") => &["type", "uri", "auth", "read_only", "limits"],
+                Some("remote") => &["type", "compute"],
+                Some("iceberg" | "directory") => &["type", "uri", "auth", "read_only", "limits"],
                 Some("goose") => &["type", "uri", "auth", "read_only"],
                 Some("sample") => &["type", "dataset", "sf", "seed"],
                 Some("plugin") => &["type", "driver", "uri", "auth", "read_only", "options"],
@@ -257,6 +260,8 @@ impl WorkspaceLimits {
     fn overlay(&mut self, other: Self) {
         self.timeout_ms = other.timeout_ms.or(self.timeout_ms);
         self.max_scan_bytes = other.max_scan_bytes.or(self.max_scan_bytes);
+        self.max_cell_input_rows = other.max_cell_input_rows.or(self.max_cell_input_rows);
+        self.max_cell_input_bytes = other.max_cell_input_bytes.or(self.max_cell_input_bytes);
         self.max_inflight_reads = other.max_inflight_reads.or(self.max_inflight_reads);
     }
 }
@@ -350,7 +355,11 @@ impl WorkspaceSpec {
 }
 
 // Anchor before merging. A partial profile contributes only its own paths.
-fn anchor(section: &mut Value, dir: &Path, posture: &TrustPosture) -> exn::Result<(), IoError> {
+pub(super) fn anchor(
+    section: &mut Value,
+    dir: &Path,
+    posture: &TrustPosture,
+) -> exn::Result<(), IoError> {
     let join = |value: &mut Value, uri: bool| -> exn::Result<(), IoError> {
         if let Value::String(s) = value
             && !s.trim().is_empty()

@@ -491,14 +491,14 @@ pub(crate) fn collect_source_versions(
 /// Stops between tables once `cancel` is set or the current inspection deadline expires.
 pub(crate) fn check_source_versions(
     control: &ControlPlane,
-    workspace: Option<&crate::jobs::RemoteWorkspace>,
+    workspace: Option<&goose_io::workspace::WorkspaceSpec>,
     previous: &[SourceVersionDto],
     cancel: &AtomicBool,
 ) -> exn::Result<Vec<SourceVersionDriftDto>, ControlError> {
     let probe = control.session_overlay();
     if let Some(spec) = workspace {
-        spec.authorize(&probe)?;
-        spec.apply(&probe)?;
+        probe.authorize_workspace(spec)?;
+        probe.apply_remote_workspace(spec)?;
     }
 
     let mut drifts = Vec::new();
