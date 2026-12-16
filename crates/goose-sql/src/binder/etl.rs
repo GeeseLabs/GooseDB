@@ -37,14 +37,12 @@ use super::SqlBinder;
 use super::SqlStatement;
 use super::declared_name;
 use super::etl_options::EtlOptionBuilder;
-use super::etl_options::infer_copy_format_from_target;
 use super::etl_options::normalize_partition_cols;
 use super::etl_options::partition_source;
 use super::etl_options::resolve_partition_col;
-use super::etl_options::validate_goose_sink;
 use super::expr::alias_if_renamed;
 use super::expr::bind_data_type;
-use super::scan::custom_scan_uri;
+use super::scan::custom_format_spec;
 use super::scope::IdentRef;
 use super::scope::ident_parts;
 use crate::error::SqlError;
@@ -156,12 +154,9 @@ impl SqlBinder<'_> {
                 .provider
                 .goose_table_for_overwrite(&table_name, &target_path)?;
         }
-        validate_goose_sink(
-            &opts.format,
-            &target_path,
-            &opts.partition_by,
-            &opts.options,
-        )?;
+        opts.format
+            .validate_persistent_target(&target_path, !opts.partition_by.is_empty())
+            .map_err(SqlError::from)?;
         Ok(SinkSpec {
             target_path,
             table_name: Some(table_name),
@@ -189,7 +184,7 @@ impl SqlBinder<'_> {
 
     fn use_goose_default(&self, name: &str, location: Option<&str>) -> bool {
         match location {
-            Some(location) => infer_copy_format_from_target(location) == SinkFormat::Goose,
+            Some(location) => SinkFormat::infer_from_path(location) == SinkFormat::Goose,
             None => self.provider.default_table_format_for(name) == Some(SinkFormat::Goose),
         }
     }
@@ -327,7 +322,7 @@ impl SqlBinder<'_> {
         } = copy;
         let target_path = copy_location(target_path)?;
         let mut options = EtlOptionBuilder::new(
-            infer_copy_format_from_target(&target_path),
+            SinkFormat::infer_from_path(&target_path),
             false,
             SinkWriteMode::Overwrite,
         );
@@ -344,12 +339,10 @@ impl SqlBinder<'_> {
             ));
         }
         // Leave an omitted COPY TABLE unresolved until storage publication.
-        validate_goose_sink(
-            &options.format,
-            &target_path,
-            &options.partition_by,
-            &options.options,
-        )?;
+        options
+            .format
+            .validate_persistent_target(&target_path, !options.partition_by.is_empty())
+            .map_err(SqlError::from)?;
         self.validate_registered_format(&options.format)?;
         let input = match source {
             CopySource::Query(query) => self.bind_query(&query)?,
@@ -410,12 +403,15 @@ impl SqlBinder<'_> {
         let table_name = self.resolve_table_reference(&copy.name)?;
         let target = self.resolve_insert_target(&table_name)?;
         self.provider.validate_source_read()?;
-        let source = custom_scan_uri(format.as_str(), &location, &options)?;
-        let schema = self
+        let spec = custom_format_spec(format.as_str(), &location, options)?;
+        let resolved = self
             .provider
-            .table_schema_checked(&source)?
+            .resolve_table_function(&spec)?
             .ok_or_else(|| SqlError::table_not_found("Could not resolve COPY FROM source"))?;
-        let input = LogicalPlan::TableScan(TableScanSpec::new(source, schema.with_global_ids()));
+        let input = LogicalPlan::TableScan(TableScanSpec::new(
+            resolved.table_name,
+            resolved.schema.with_global_ids(),
+        ));
         let plan = self.plan_insert_into(table_name, target, input, &[], SinkWriteMode::Append)?;
         Ok(SqlStatement::Query(plan))
     }
@@ -511,7 +507,7 @@ impl SqlBinder<'_> {
         let (query, declared) = match (source, declared) {
             (CreateSource::Columns(_), Some(schema)) if temporary => {
                 return Ok(SqlStatement::CreateTable {
-                    location: format!("memory://{table_name}"),
+                    location: self.provider.temporary_table_location(&table_name),
                     name: table_name,
                     temporary,
                     schema,
@@ -556,7 +552,7 @@ impl SqlBinder<'_> {
         };
         let spec = if temporary {
             let mut spec = SinkSpec::new(
-                format!("memory://{table_name}"),
+                self.provider.temporary_table_location(&table_name),
                 SinkFormat::Memory,
                 options.write_mode,
             );

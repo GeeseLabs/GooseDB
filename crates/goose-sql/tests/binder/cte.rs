@@ -1,0 +1,147 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use goose_ir::CteDef;
+use goose_ir::DataType;
+use goose_ir::ErrorCode;
+use goose_ir::LogicalPlan;
+
+use super::support::bind;
+use super::support::bind_error;
+use super::support::find_plan;
+
+fn definitions(plan: &LogicalPlan) -> &[CteDef] {
+    match find_plan(plan, &|p| matches!(p, LogicalPlan::WithCtes { .. })) {
+        Some(LogicalPlan::WithCtes { ctes, .. }) => ctes,
+        _ => &[],
+    }
+}
+
+fn output_names(plan: &LogicalPlan) -> Vec<String> {
+    plan.schema()
+        .fields
+        .iter()
+        .map(|f| f.name.clone())
+        .collect()
+}
+
+#[test]
+fn only_referenced_definitions_are_bound() {
+    let plan = bind(
+        "WITH unused AS (SELECT x FROM v), y AS (SELECT 1 AS n), \
+         z AS (SELECT n + 1 AS m FROM y) SELECT m FROM z",
+    );
+    let defs = definitions(&plan);
+    assert_eq!(defs.len(), 2);
+    let mut names: Vec<_> = defs
+        .iter()
+        .map(|d| d.plan.schema().field(0).name.clone())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["m", "n"]);
+    assert_ne!(defs[0].id, defs[1].id);
+    assert!(plan.referenced_tables().is_empty());
+    // A WITH clause without references leaves the body unwrapped.
+    let plan = bind("WITH unused AS (SELECT x FROM v) SELECT a FROM t");
+    assert!(definitions(&plan).is_empty());
+    assert_eq!(plan.referenced_tables(), ["t"]);
+}
+
+#[test]
+fn a_definition_sees_earlier_siblings_but_not_itself_or_later_ones() {
+    // Inside its own definition, `t` still names the base table.
+    let plan = bind("WITH t AS (SELECT a + 1 AS a FROM t) SELECT a FROM t");
+    assert_eq!(plan.referenced_tables(), ["t"]);
+    assert_eq!(definitions(&plan).len(), 1);
+    for sql in [
+        "WITH early AS (SELECT * FROM late), late AS (SELECT 1 AS n) SELECT * FROM early",
+        "WITH selfref AS (SELECT * FROM selfref) SELECT * FROM selfref",
+    ] {
+        assert_eq!(bind_error(sql).code, ErrorCode::TableNotFound, "{sql}");
+    }
+}
+
+#[test]
+fn names_fold_unless_quoted_and_inner_scopes_shadow_outer_ones() {
+    let error = bind_error("WITH x AS (SELECT 1 AS n), X AS (SELECT 2 AS n) SELECT n FROM x");
+    assert_eq!(
+        (error.code, error.message.as_str()),
+        (ErrorCode::InvalidSql, "Duplicate CTE name 'x'")
+    );
+    // A quoted name keeps its case, so it is distinct from the folded one.
+    let both = r#"WITH "X" AS (SELECT 1 AS n), x AS (SELECT 'two' AS n)"#;
+    let plan = bind(&format!(r#"{both} SELECT n FROM "X""#));
+    assert_eq!(plan.schema().field(0).data_type, DataType::Int64);
+    // An unquoted reference matches both and is ambiguous.
+    let error = bind_error(&format!("{both} SELECT n FROM x"));
+    assert_eq!(
+        (error.code, error.message.as_str()),
+        (ErrorCode::InvalidSql, "Ambiguous CTE name 'x'")
+    );
+    let plan = bind(
+        "WITH x AS (SELECT 1 AS n) \
+         SELECT * FROM (WITH x AS (SELECT 'inner' AS s) SELECT s FROM x) q",
+    );
+    assert_eq!(output_names(&plan), ["s"]);
+    let plan = bind("WITH x AS (SELECT 1 AS n) SELECT * FROM (SELECT n FROM x) q");
+    assert_eq!(output_names(&plan), ["n"]);
+}
+
+#[test]
+fn column_alias_lists_rename_a_prefix_of_the_output() {
+    let plan = bind(r#"WITH x(p, "Q") AS (SELECT a, b, c FROM t) SELECT * FROM x"#);
+    assert_eq!(output_names(&plan), ["p", "Q", "c"]);
+    let error = bind_error("WITH x(p, q, r, s) AS (SELECT a, b, c FROM t) SELECT * FROM x");
+    assert_eq!(
+        (error.code, error.message.as_str()),
+        (
+            ErrorCode::InvalidSql,
+            "Column alias list names 4 columns, but the relation has 3"
+        )
+    );
+}
+
+#[test]
+fn materialization_hints_are_recorded() {
+    for (hint, materialized) in [
+        ("MATERIALIZED", true),
+        ("NOT MATERIALIZED", false),
+        ("", false),
+    ] {
+        let plan = bind(&format!(
+            "WITH x AS {hint} (SELECT a FROM t) SELECT a FROM x"
+        ));
+        let defs = definitions(&plan);
+        assert_eq!(defs.len(), 1, "{hint}");
+        assert_eq!(defs[0].materialized, materialized, "{hint}");
+    }
+}
+
+#[test]
+fn recursive_definitions_are_rejected() {
+    for sql in [
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5) \
+         SELECT i FROM n",
+        "WITH RECURSIVE n AS (SELECT 1 AS i) SELECT i FROM n",
+        "SELECT * FROM (WITH RECURSIVE n AS (SELECT 1 AS i) SELECT i FROM n) q",
+        "SELECT (WITH RECURSIVE n AS (SELECT 1 AS i) SELECT i FROM n)",
+    ] {
+        let error = bind_error(sql);
+        assert_eq!(
+            (error.code, error.message.as_str()),
+            (ErrorCode::InvalidSql, "Recursive CTEs are not supported"),
+            "{sql}"
+        );
+    }
+}

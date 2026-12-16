@@ -505,13 +505,36 @@ impl SchemaProvider for TestCatalog {
     }
 
     fn table_schema_checked(&self, name: &str) -> exn::Result<Option<Schema>, SqlError> {
-        if name == "goose_scan://bcol?uri=s3://restricted/private.bcol" {
+        Ok(self.table_schema(name))
+    }
+
+    fn resolve_table_function(
+        &self,
+        spec: &TableFunctionSpec,
+    ) -> exn::Result<Option<ResolvedTableSource>, SqlError> {
+        let TableFunctionSpec::CustomFormat {
+            driver,
+            location,
+            options,
+        } = spec
+        else {
+            return Ok(None);
+        };
+        if driver == "bcol" && location == "s3://restricted/private.bcol" {
             exn::bail!(SqlError::new(
                 ErrorCode::AuthRequired,
                 "Credentials required"
             ));
         }
-        Ok(self.table_schema(name))
+        let mut key = format!("{driver}:{location}");
+        for (k, v) in options {
+            key.push_str(&format!(";{k}={v}"));
+        }
+        Ok(self
+            .tables
+            .get(&key)
+            .cloned()
+            .map(|schema| ResolvedTableSource::new(key, schema)))
     }
 
     fn sink_target(&self, name: &str) -> Option<SinkTableTarget> {
@@ -1108,8 +1131,8 @@ fn custom_catalog() -> TestCatalog {
     catalog.custom_formats.push("bcol".to_owned());
     let schema = Schema::new(vec![Field::new("n", DataType::Int64, false)]);
     for name in [
-        "goose_scan://bcol?uri=fixture.bcol&marker=A%26B%3D%25",
-        "goose_scan://bcol?uri=fixture.bcol",
+        "bcol:fixture.bcol;marker=A&B=%",
+        "bcol:fixture.bcol",
         "loaded",
         "read_only",
     ] {
@@ -1146,7 +1169,7 @@ fn custom_read_functions_require_registered_drivers_and_encode_options() {
     };
     assert_eq!(
         first_table_scan(&plan),
-        Some("goose_scan://bcol?uri=fixture.bcol&marker=A%26B%3D%25")
+        Some("bcol:fixture.bcol;marker=A&B=%")
     );
 
     for sql in [
@@ -1333,7 +1356,7 @@ fn copy_from_plans_a_custom_scan_and_appends_to_a_writable_table() {
     assert_eq!(spec.write_mode, SinkWriteMode::Append);
     assert_eq!(
         first_table_scan(input),
-        Some("goose_scan://bcol?uri=fixture.bcol&marker=A%26B%3D%25")
+        Some("bcol:fixture.bcol;marker=A&B=%")
     );
     validate_sql_syntax(sql).unwrap();
     validate_read_only_sql(sql).unwrap_err();

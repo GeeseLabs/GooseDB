@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Shared fixtures for binder unit tests.
+//! Shared fixtures for binder integration tests.
 
 use std::collections::HashMap;
 
@@ -21,13 +21,12 @@ use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
+use goose_sql::SchemaProvider;
+use goose_sql::SqlError;
+use goose_sql::SqlStatement;
+use goose_sql::sql_to_plan;
 
-use super::SchemaProvider;
-use super::SqlStatement;
-use crate::SqlError;
-use crate::sql_to_plan;
-
-pub(super) struct TestCatalog(HashMap<String, Schema>);
+pub struct TestCatalog(pub HashMap<String, Schema>);
 
 impl SchemaProvider for TestCatalog {
     fn table_schema(&self, name: &str) -> Option<Schema> {
@@ -37,7 +36,7 @@ impl SchemaProvider for TestCatalog {
 
 /// Tables `t(a BIGINT NOT NULL, b VARCHAR, c INT)`, `u(k BIGINT NOT NULL, d DOUBLE, b VARCHAR)`,
 /// `w(a INT, b VARCHAR NOT NULL, e BOOLEAN)` and `v(x INT)`.
-pub(super) fn catalog() -> TestCatalog {
+pub fn catalog() -> TestCatalog {
     let table = |fields: &[(&str, DataType, bool)]| {
         Schema::new(
             fields
@@ -76,7 +75,7 @@ pub(super) fn catalog() -> TestCatalog {
 }
 
 /// Binds a query against [`catalog`] and panics on failure.
-pub(super) fn bind(sql: &str) -> LogicalPlan {
+pub fn bind(sql: &str) -> LogicalPlan {
     match sql_to_plan(sql, &catalog()) {
         Ok(SqlStatement::Query(plan)) => plan,
         Ok(other) => panic!("{sql}: expected a query, got {other:?}"),
@@ -85,7 +84,7 @@ pub(super) fn bind(sql: &str) -> LogicalPlan {
 }
 
 /// Binds a statement against [`catalog`] and returns the error it must raise.
-pub(super) fn bind_error(sql: &str) -> SqlError {
+pub fn bind_error(sql: &str) -> SqlError {
     match sql_to_plan(sql, &catalog()) {
         Ok(statement) => panic!("{sql}: expected an error, got {statement:?}"),
         Err(error) => (*error).clone(),
@@ -93,7 +92,7 @@ pub(super) fn bind_error(sql: &str) -> SqlError {
 }
 
 /// Returns the first node in pre-order that satisfies `predicate`.
-pub(super) fn find_plan<'a>(
+pub fn find_plan<'a>(
     plan: &'a LogicalPlan,
     predicate: &dyn Fn(&LogicalPlan) -> bool,
 ) -> Option<&'a LogicalPlan> {
@@ -106,7 +105,7 @@ pub(super) fn find_plan<'a>(
 }
 
 /// Name and type of every column an expression references, in visiting order.
-pub(super) fn columns(expr: &Expr) -> Vec<(String, DataType)> {
+pub fn columns(expr: &Expr) -> Vec<(String, DataType)> {
     let mut out = Vec::new();
     expr.any_expr(&mut |e| {
         if let Expr::Column {

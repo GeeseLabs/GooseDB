@@ -115,6 +115,26 @@ impl SchemaProvider for ControlSchemaProvider<'_> {
         self.session.table_scan_schema_checked(name)
     }
 
+    fn resolve_table_function(
+        &self,
+        spec: &goose_sql::TableFunctionSpec,
+    ) -> exn::Result<Option<goose_sql::ResolvedTableSource>, goose_sql::SqlError> {
+        let key = SessionContext::table_function_source_key(spec)
+            .map_err(|e| goose_sql::SqlError::new(e.code, e.message.clone()))?;
+        self.check_source(&key)?;
+        self.session.resolve_table_function(spec)
+    }
+
+    fn resolve_sample_fallback_table(
+        &self,
+        dataset: &str,
+        table: &str,
+    ) -> exn::Result<Option<goose_sql::ResolvedTableSource>, goose_sql::SqlError> {
+        let name = format!("sample.{dataset}.{table}");
+        self.check_source(&name)?;
+        self.session.resolve_sample_fallback_table(dataset, table)
+    }
+
     fn expand_views(
         &self,
         plan: &mut LogicalPlan,
