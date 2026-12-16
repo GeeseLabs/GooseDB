@@ -108,9 +108,6 @@ pub(crate) enum AdaptiveState<K: GroupKeyStore> {
         part_gids: Vec<Vec<u32>>,
         rows_seen: usize,
         radix_decided: bool,
-        preagg_prev_rows: usize,
-        preagg_prev_groups: usize,
-        preagg_next_check_rows: usize,
     },
 }
 
@@ -318,9 +315,6 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
             part_gids: Vec::new(),
             rows_seen: 0,
             radix_decided: false,
-            preagg_prev_rows: 0,
-            preagg_prev_groups: 0,
-            preagg_next_check_rows: 0,
         };
         if let Self::Local {
             table,
@@ -336,9 +330,6 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
                 part_gids: vec![Vec::new(); num_partitions],
                 rows_seen,
                 radix_decided: false,
-                preagg_prev_rows: 0,
-                preagg_prev_groups: 0,
-                preagg_next_check_rows: 0,
             };
         }
     }
@@ -390,20 +381,8 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
     }
 
     fn mark_radix_decided(&mut self) {
-        if let Self::Partitioned {
-            partitions,
-            rows_seen,
-            radix_decided,
-            preagg_prev_rows,
-            preagg_prev_groups,
-            preagg_next_check_rows,
-            ..
-        } = self
-        {
+        if let Self::Partitioned { radix_decided, .. } = self {
             *radix_decided = true;
-            *preagg_prev_rows = *rows_seen;
-            *preagg_prev_groups = partitions.iter().map(|t| t.num_groups).sum();
-            *preagg_next_check_rows = rows_seen.saturating_add(16_384);
         }
     }
 
@@ -420,7 +399,6 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
             return Ok(vec![]);
         }
         if !states.iter().any(Self::is_partitioned) {
-            let total_local_groups: usize = states.iter().map(Self::local_groups).sum();
             let mut states: Vec<_> = states
                 .into_iter()
                 .map(|s| {
@@ -443,26 +421,6 @@ impl<K: GroupKeyStore> AdaptiveState<K> {
                 merge_or_spill(table, rhs, &mut a.1, spill)?;
                 Ok(a)
             };
-            let merge_workers =
-                MorselThreadPool::effective_workers(total_local_groups, 128, num_drivers);
-            if merge_workers > 1 && states.len() >= 4 {
-                while states.len() > 1 {
-                    let mut iter = states.into_iter();
-                    let pairs: Vec<_> =
-                        std::iter::from_fn(|| Some(Mutex::new(Some((iter.next()?, iter.next())))))
-                            .collect();
-                    states = MorselThreadPool::global()
-                        .map(pairs.len(), merge_workers, |i| {
-                            let (a, b) = pairs[i].lock().take().unwrap();
-                            match b {
-                                Some(b) => merge(a, b),
-                                None => Ok(a),
-                            }
-                        })
-                        .into_iter()
-                        .collect::<exn::Result<_, _>>()?;
-                }
-            }
             let base = take_largest(&mut states, |(state, _)| state.local_groups()).unwrap();
             let (Self::Local { table, .. }, _charge) = states
                 .into_iter()

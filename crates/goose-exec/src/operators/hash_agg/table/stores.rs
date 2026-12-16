@@ -240,14 +240,6 @@ pub(in super::super) fn integer_group_ids<K: Copy + Eq>(
 }
 
 impl I64AggTable {
-    /// A cold key, including one further down a collision chain, can use the
-    /// ordinary batch probe. The fast path only updates a known group's state.
-    pub(in super::super) fn primary_group(&self, key: i64, hash: u64) -> Option<usize> {
-        let home = Self::slot_key(hash) as usize & (self.slots.len() - 1);
-        let group = *self.slots.get(home)? as usize;
-        (self.keys.keys.get(group) == Some(&key)).then_some(group)
-    }
-
     pub(in super::super) fn probe_integer_batch(
         &mut self,
         flat: &FlatVector,
@@ -353,8 +345,6 @@ impl I64AggTable {
 // ---- Utf8KeyStore ----------------------------------------------------------
 
 pub(crate) struct Utf8KeyStore {
-    /// Identity of the dictionary whose hashes and group IDs occupy local probe scratch.
-    pub(in super::super) dictionary: Weak<Vector>,
     pub(in super::super) views: Vec<StringView>,
     pub(in super::super) arena: StringArena,
     null_group: Option<u32>,
@@ -382,7 +372,6 @@ impl GroupKeyStore for Utf8KeyStore {
 
     fn new_store(_cfg: &()) -> Self {
         Self {
-            dictionary: Weak::new(),
             views: Vec::new(),
             arena: StringArena::default(),
             null_group: None,
@@ -655,7 +644,6 @@ impl Utf8AggTable {
 pub(crate) struct RowKeyStore {
     pub(in super::super) dictionaries: [Weak<Vector>; 2],
     pub(in super::super) pair_groups: Vec<u32>,
-    pub(in super::super) short_pairs: Option<Box<crate::operators::hash_agg::probe::ShortPairs>>,
     pub(in super::super) key_cols: Vec<StoredKeyCol>,
     pub(in super::super) key_types: Vec<DataType>,
     pub(in super::super) compare_order: Vec<usize>,
@@ -740,7 +728,6 @@ impl GroupKeyStore for RowKeyStore {
         Self {
             dictionaries: Default::default(),
             pair_groups: Vec::new(),
-            short_pairs: None,
             key_cols,
             key_types: key_types.clone(),
             compare_order,
@@ -768,7 +755,6 @@ impl GroupKeyStore for RowKeyStore {
             })
             .sum::<usize>();
         column_bytes
-            + self.short_pairs.as_deref().map_or(0, size_of_val)
             + self.pair_groups.capacity() * size_of::<u32>()
             + self
                 .packed

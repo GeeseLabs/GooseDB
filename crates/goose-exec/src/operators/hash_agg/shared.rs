@@ -61,14 +61,11 @@ use super::table::AggHashTable;
 use super::table::GenericAggTable;
 use super::table::GroupKeyStore;
 use super::table::I64AggTable;
-use super::table::I64KeyStore;
 use super::table::KeyColReader;
 use super::table::ResolvedKeyVec;
-use super::table::RowKeyStore;
 use super::table::StoredKeyCol;
 use super::table::StringArena;
 use super::table::Utf8AggTable;
-use super::table::Utf8KeyStore;
 use super::table::build_nulls_from_u8;
 use super::table::push_null_flag;
 use crate::error::ExecError;
@@ -100,102 +97,6 @@ pub(super) enum SavedLocal {
     I64(Vec<I64AggTable>),
     Utf8(Vec<Utf8AggTable>),
     Row(Vec<GenericAggTable>),
-}
-
-/// Bounded L2-resident per-driver pre-aggregation table that periodically flushes partial
-/// states directly into a 256-way `DriverRadixStage` (`final_stage = true`).
-pub(super) enum PreAggBuffer {
-    I64(AdaptiveState<I64KeyStore>),
-    Utf8(AdaptiveState<Utf8KeyStore>),
-    Row(AdaptiveState<RowKeyStore>),
-}
-
-macro_rules! on_preagg {
-    ($buf:expr, $s:ident => $body:expr) => {
-        match $buf {
-            PreAggBuffer::I64($s) => $body,
-            PreAggBuffer::Utf8($s) => $body,
-            PreAggBuffer::Row($s) => $body,
-        }
-    };
-}
-
-impl PreAggBuffer {
-    pub(super) fn num_groups(&self) -> usize {
-        on_preagg!(self, s => match s {
-            AdaptiveState::Local { table, .. } => table.num_groups,
-            AdaptiveState::Partitioned { .. } => unreachable!("PreAggBuffer stays Local"),
-        })
-    }
-
-    pub(super) fn has_groups(&self) -> bool {
-        on_preagg!(self, s => s.has_groups())
-    }
-
-    pub(super) fn approx_memory_bytes(&self) -> usize {
-        on_preagg!(self, s => s.approx_memory_bytes())
-    }
-
-    pub(super) fn approx_memory_bytes_dedup(&self, slabs: &mut SharedSlabs) -> usize {
-        on_preagg!(self, s => s.approx_memory_bytes_dedup(slabs))
-    }
-
-    pub(super) fn flush_into_stage(
-        &mut self,
-        stage: &mut DriverRadixStage,
-        init_cap: usize,
-    ) -> exn::Result<usize, ExecError> {
-        on_preagg!(self, s => match s {
-            AdaptiveState::Local { table, .. } => {
-                if table.num_groups == 0 {
-                    return Ok(0);
-                }
-                let specs = Arc::clone(&table.accs.specs);
-                let fresh = AggHashTable::with_config(&table.keys.config(), specs, init_cap);
-                let full = std::mem::replace(table, fresh);
-                flush_table_into_stage(full, stage)
-            }
-            AdaptiveState::Partitioned { .. } => unreachable!("PreAggBuffer stays Local"),
-        })
-    }
-
-    pub(super) fn spill_partials(
-        self,
-        schema: &Arc<Schema>,
-        batch_size: usize,
-        mut emit: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
-    ) -> exn::Result<(), ExecError> {
-        on_preagg!(self, s => match s {
-            AdaptiveState::Local { table, .. } => {
-                if table.num_groups > 0 {
-                    table.emit_batches_with(schema, &HashAggMode::Partial, batch_size, &mut emit)?;
-                }
-                Ok(())
-            }
-            AdaptiveState::Partitioned { .. } => unreachable!("PreAggBuffer stays Local"),
-        })
-    }
-}
-
-fn flush_table_into_stage<K: GroupKeyStore>(
-    mut table: AggHashTable<K>,
-    stage: &mut DriverRadixStage,
-) -> exn::Result<usize, ExecError> {
-    let total = table.num_groups;
-    if total == 0 {
-        return Ok(0);
-    }
-    let backing = table.keys.prepare_emit();
-    let key_vecs = table.keys.emit_keys(0, total, &backing);
-    let partial_cols = table.accs.emit_columns(0, total, HashAggMode::Partial)?;
-    let arg_vecs: Vec<Option<Arc<Vector>>> = partial_cols.into_iter().map(Some).collect();
-    stage.hash_buf.clear();
-    stage.hash_buf.reserve(total);
-    for gid in 0..total {
-        stage.hash_buf.push(table.keys.hash_at(&table.hashes, gid));
-    }
-    stage.scatter_batch(&key_vecs, &arg_vecs, &[], total)?;
-    Ok(total)
 }
 
 macro_rules! on_saved {

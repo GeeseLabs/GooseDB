@@ -28,7 +28,6 @@ mod ordered;
 mod packed;
 mod probe;
 pub(crate) mod rollup;
-mod runs;
 #[cfg(test)]
 mod scaling_tests;
 mod shared;
@@ -43,6 +42,7 @@ use std::sync::Arc;
 
 pub use adaptive::DriverAggState;
 pub(crate) use adaptive::run_partition_merge_tasks;
+#[cfg(test)]
 use adaptive::*;
 pub use exec::HashAggExec;
 pub(crate) use exec::Ingest;

@@ -798,7 +798,7 @@ fn goose_high_cardinality_q20_narrow_decimal_radix_staging_parity() {
     ]);
 
     // 4 stripes * 8,192 = 32,768 rows with 24,000 distinct (l_partkey, l_suppkey) groups so
-    // multi-driver execution promotes into bare `DriverAggState::Radix` (`pre_agg = None`) while
+    // multi-driver execution promotes into `DriverAggState::Radix` while
     // overlapping groups merge across bitpacked, dictionary, constant (1.50), and NULL stripes:
     for s in 0..4_usize {
         let n = 8_192usize;
