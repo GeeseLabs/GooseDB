@@ -1,5 +1,5 @@
 ---
-source: crates/goose-sql/src/syntax/parser/tests.rs
+source: crates/goose-parser/tests/parser.rs
 expression: out
 ---
 WITH t AS (SELECT '大阪' +

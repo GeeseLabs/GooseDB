@@ -19,7 +19,6 @@
 pub mod binder;
 pub mod error;
 mod parameters;
-mod split;
 mod syntax;
 
 pub use binder::ContextOptions;
@@ -45,17 +44,22 @@ pub use error::SqlError;
 pub use goose_function::FuncRegistry;
 pub use goose_function::temporal::parse_timestamp_literal;
 pub use goose_ir::display::ExplainFormat;
+pub use goose_parser::ParseError;
+pub use goose_parser::SourceSpan;
+pub use goose_parser::ast::ExplainOptions;
+pub use goose_parser::did_you_mean;
+pub use goose_parser::edit_distance;
+pub use goose_parser::render_span_snippet;
+pub use goose_parser::split_sql_prefix;
+pub use goose_parser::split_sql_statement_ranges;
+pub use goose_parser::split_sql_statements;
+pub use goose_parser::strip_leading_sql_comments;
+pub use goose_parser::suggest_similar;
 pub use parameters::BoundSql;
 pub use parameters::bind_named_literals;
 pub use parameters::bind_named_literals_mapped;
 pub use parameters::bind_positional_literals;
 pub use parameters::max_positional_parameter;
-pub use split::split_sql_prefix;
-pub use split::split_sql_statement_ranges;
-pub use split::split_sql_statements;
-pub use split::strip_leading_sql_comments;
-pub use syntax::SourceSpan;
-pub use syntax::ast::ExplainOptions;
 
 pub fn sql_to_plan(
     sql: &str,
@@ -64,6 +68,3 @@ pub fn sql_to_plan(
     let mut binder = SqlBinder::new(provider);
     binder.sql_to_statement(sql)
 }
-
-#[cfg(test)]
-mod tests;

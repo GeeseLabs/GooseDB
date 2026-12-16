@@ -14,7 +14,7 @@
 
 use super::query::with_clause;
 use super::*;
-use crate::syntax::exploratory::Exploratory;
+use crate::exploratory::Exploratory;
 
 pub(super) fn statement(i: Grammar<'_>) -> Parsed<'_, Statement> {
     fn head(i: Grammar<'_>) -> Parsed<'_, Token<'_>> {

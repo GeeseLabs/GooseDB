@@ -14,15 +14,15 @@
 
 use goose_ir::PartitionTransform;
 
-use super::Kind;
-use super::Token;
 use super::ast::ColumnDef;
 use super::ast::Ident;
 use super::ast::Query;
 use crate::SourceSpan;
+use crate::lexer::Kind;
+use crate::lexer::Token;
 
 #[derive(Debug)]
-pub(crate) struct SqlOption {
+pub struct SqlOption {
     pub key: String,
     pub member: Option<Ident>,
     pub value: OptionValue,
@@ -30,7 +30,7 @@ pub(crate) struct SqlOption {
 }
 
 impl SqlOption {
-    pub(crate) fn key_text(&self) -> std::borrow::Cow<'_, str> {
+    pub fn key_text(&self) -> std::borrow::Cow<'_, str> {
         match &self.member {
             Some(id) => format!("{}.{}", self.key, id.value).into(),
             None => self.key.as_str().into(),
@@ -39,14 +39,14 @@ impl SqlOption {
 }
 
 #[derive(Debug)]
-pub(crate) enum OptionValue {
+pub enum OptionValue {
     Flag,
     Scalar(OptionAtom),
     List(Vec<OptionAtom>),
 }
 
 #[derive(Debug)]
-pub(crate) enum OptionAtom {
+pub enum OptionAtom {
     Identifier(Ident),
     String(String, StringSource),
     Number(String),
@@ -55,7 +55,7 @@ pub(crate) enum OptionAtom {
 /// Byte positions in a decoded option can diverge from the submitted SQL at
 /// doubled quotes and escape sequences. Store only the changes in that offset.
 #[derive(Debug)]
-pub(crate) struct StringSource {
+pub struct StringSource {
     pub span: SourceSpan,
     shifts: Vec<(usize, usize)>,
 }
@@ -68,7 +68,7 @@ impl StringSource {
 }
 
 impl OptionAtom {
-    pub(super) fn string(token: Token<'_>) -> Self {
+    pub(crate) fn string(token: Token<'_>) -> Self {
         let prefix = if token.kind == Kind::String { 1 } else { 2 };
         let span = SourceSpan {
             start: token.span.start + prefix,
@@ -84,7 +84,7 @@ impl OptionAtom {
                     shifts.push((pos, shift));
                 }
             };
-            super::escape_literal(token.text, |raw, ch| {
+            crate::lexer::escape_literal(token.text, |raw, ch| {
                 record(text.len(), raw);
                 text.push(ch);
             })
@@ -103,7 +103,7 @@ impl OptionAtom {
         Self::String(value, StringSource { span, shifts })
     }
 
-    pub(crate) fn into_text(self) -> String {
+    pub fn into_text(self) -> String {
         match self {
             Self::Identifier(id) => id.value,
             Self::String(value, _) | Self::Number(value) => value,
@@ -112,13 +112,13 @@ impl OptionAtom {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum ColumnSetting {
+pub enum ColumnSetting {
     Encoding,
     Compression,
 }
 
 #[derive(Debug)]
-pub(crate) struct ColumnOverride {
+pub struct ColumnOverride {
     pub column: Ident,
     pub setting: ColumnSetting,
     pub value: String,
@@ -126,33 +126,33 @@ pub(crate) struct ColumnOverride {
 }
 
 #[derive(Debug)]
-pub(crate) enum CopySource {
+pub enum CopySource {
     Query(Box<Query>),
     Table(super::ast::ObjectName),
 }
 
 #[derive(Debug)]
-pub(crate) struct ParsedCopy {
-    pub(crate) source: CopySource,
-    pub(crate) target_path: (String, SourceSpan),
-    pub(crate) options: Vec<SqlOption>,
+pub struct ParsedCopy {
+    pub source: CopySource,
+    pub target_path: (String, SourceSpan),
+    pub options: Vec<SqlOption>,
 }
 
 #[derive(Debug)]
-pub(crate) struct ParsedCopyFrom {
-    pub(crate) name: super::ast::ObjectName,
-    pub(crate) location: (String, SourceSpan),
-    pub(crate) options: Vec<SqlOption>,
+pub struct ParsedCopyFrom {
+    pub name: super::ast::ObjectName,
+    pub location: (String, SourceSpan),
+    pub options: Vec<SqlOption>,
 }
 
 #[derive(Debug)]
-pub(crate) enum CreateSource {
+pub enum CreateSource {
     Columns(Vec<ColumnDef>),
     Query(Box<Query>, Option<Vec<ColumnDef>>),
 }
 
 #[derive(Debug)]
-pub(crate) struct PartitionExpr {
+pub struct PartitionExpr {
     pub column: Ident,
     pub transform: PartitionTransform,
     pub span: Option<SourceSpan>,
@@ -169,17 +169,17 @@ impl From<Ident> for PartitionExpr {
 }
 
 #[derive(Debug)]
-pub(crate) struct ParsedCreate {
-    pub(crate) temporary: bool,
-    pub(crate) table_name: super::ast::ObjectName,
-    pub(crate) source: CreateSource,
-    pub(crate) partition_fields: Vec<PartitionExpr>,
-    pub(crate) partition_span: Option<SourceSpan>,
-    pub(crate) partition_columns: Vec<ColumnDef>,
-    pub(crate) storage_span: Option<SourceSpan>,
-    pub(crate) options: Vec<SqlOption>,
-    pub(crate) iceberg: bool,
-    pub(crate) column_overrides: Vec<ColumnOverride>,
-    pub(crate) or_replace: bool,
-    pub(crate) if_not_exists: bool,
+pub struct ParsedCreate {
+    pub temporary: bool,
+    pub table_name: super::ast::ObjectName,
+    pub source: CreateSource,
+    pub partition_fields: Vec<PartitionExpr>,
+    pub partition_span: Option<SourceSpan>,
+    pub partition_columns: Vec<ColumnDef>,
+    pub storage_span: Option<SourceSpan>,
+    pub options: Vec<SqlOption>,
+    pub iceberg: bool,
+    pub column_overrides: Vec<ColumnOverride>,
+    pub or_replace: bool,
+    pub if_not_exists: bool,
 }

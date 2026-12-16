@@ -115,12 +115,12 @@ fn dependencies(package: &Package) -> Result<(), String> {
             "stacksafe",
         ]),
         "goose-optimizer" => Some(&["goose-function", "goose-ir", "goose-vector", "stacksafe"]),
+        "goose-parser" => Some(&["goose-ir", "exn", "nom", "nom-rule", "stacksafe"]),
         "goose-sql" => Some(&[
             "goose-function",
             "goose-ir",
+            "goose-parser",
             "exn",
-            "nom",
-            "nom-rule",
             "stacksafe",
         ]),
         "goose-exec" => Some(&[
@@ -191,6 +191,7 @@ fn dependencies(package: &Package) -> Result<(), String> {
             | "goose-vector"
             | "goose-function"
             | "goose-optimizer"
+            | "goose-parser"
             | "goose-exec"
     ) {
         for forbidden in [
@@ -219,6 +220,7 @@ fn dependencies(package: &Package) -> Result<(), String> {
 
     if package.name == "goose-io" {
         for forbidden in [
+            "goose-parser",
             "goose-sql",
             "goose-optimizer",
             "goose-exec",
@@ -255,6 +257,7 @@ fn dependencies(package: &Package) -> Result<(), String> {
             "arrow-ipc",
             "arrow-schema",
             "flatbuffers",
+            "goose-parser",
             "goose-sql",
             "goose-optimizer",
             "goose-exec",
@@ -275,6 +278,7 @@ fn dependencies(package: &Package) -> Result<(), String> {
         "goose-parquet" => &[
             "goose-io",
             "goose-format",
+            "goose-parser",
             "goose-sql",
             "goose-optimizer",
             "goose-exec",
@@ -380,6 +384,7 @@ const LIBRARIES: &[&str] = &[
     "goose-vector",
     "goose-function",
     "goose-optimizer",
+    "goose-parser",
     "goose-sql",
     "goose-format",
     "goose-io",
@@ -404,6 +409,7 @@ const PORTABLE_CORE: &[&str] = &[
     "goose-vector",
     "goose-function",
     "goose-optimizer",
+    "goose-parser",
     "goose-sql",
     "goose-format",
     "goose-io",
@@ -908,6 +914,7 @@ const MANAGED_CRATES: &[&str] = &[
     "goose-vector",
     "goose-function",
     "goose-optimizer",
+    "goose-parser",
     "goose-sql",
     "goose-format",
     "goose-io",
