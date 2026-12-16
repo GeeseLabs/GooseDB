@@ -459,6 +459,300 @@ fn shared_hash_cte_stays_on_its_producer_workers_without_remote_pushes() {
 }
 
 #[test]
+fn default_groups_use_the_owners_of_their_own_union_branch_exchange() {
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::ScalarValue;
+    use goose_ir::Schema;
+    use goose_ir::col;
+    use goose_ir::count_star;
+
+    use crate::operators::hash_agg::HashAggMode;
+
+    let base = ExecutionConfig {
+        aqe_enabled: false,
+        ..ExecutionConfig::default().with_num_drivers(1)
+    };
+    let mut workers: Vec<_> = (0..4)
+        .map(|_| WorkerNode::start("127.0.0.1:0", base.clone()).unwrap())
+        .collect();
+    let cfg = base
+        .clone()
+        .with_execution_mode(ExecutionMode::DistributedTcp {
+            worker_addrs: workers.iter().map(WorkerNode::addr).collect(),
+        });
+    let int = ScalarValue::Int64;
+    let schema = Schema::new(vec![
+        Field::new("g", DataType::Int64, false),
+        Field::new("c", DataType::Int64, false),
+    ]);
+    let values = |rows: Vec<i64>| PhysicalPlan::Values {
+        schema: schema.clone(),
+        rows: rows.into_iter().map(|g| vec![int(g), int(1)]).collect(),
+    };
+    let exchange = |input, partitioning| PhysicalPlan::Exchange {
+        input: Box::new(input),
+        partitioning,
+    };
+    let sorted_rows = |batches: Vec<RowVector>| {
+        let mut rows = batches
+            .iter()
+            .flat_map(|b| {
+                b.active_indices().map(|i| {
+                    b.columns
+                        .iter()
+                        .map(|c| c.get_scalar(i))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect::<Vec<_>>();
+        rows.sort();
+        rows
+    };
+    for gathered_rows in [(0..16).collect(), vec![]] {
+        // Every default group is owned by worker 0, which reads the whole gathered input.
+        let gathered = PhysicalPlan::HashAgg {
+            default_key_positions: vec![],
+            default_groups: (0..8).map(|g| vec![int(g)]).collect(),
+            input: Box::new(exchange(
+                values(gathered_rows.clone()),
+                Partitioning::Single,
+            )),
+            group_exprs: vec![col("g")],
+            aggr_exprs: vec![count_star()],
+            mode: HashAggMode::Single,
+            schema: schema.clone(),
+        };
+        let hashed = exchange(
+            values((0..64).collect()),
+            Partitioning::Hash(vec![col("g")], 4),
+        );
+        for inputs in [
+            vec![hashed.clone(), gathered.clone()],
+            vec![gathered, hashed],
+        ] {
+            let plan = PhysicalPlan::Union {
+                inputs,
+                schema: schema.clone(),
+            };
+            let expected = sorted_rows(
+                Coordinator::execute(&plan, &base, &HashMap::new())
+                    .unwrap()
+                    .0,
+            );
+            assert_eq!(expected.len(), 64 + gathered_rows.len().max(8));
+            let actual = sorted_rows(
+                Coordinator::execute(&plan, &cfg, &HashMap::new())
+                    .unwrap()
+                    .0,
+            );
+            assert_eq!(actual, expected);
+        }
+    }
+    for worker in &mut workers {
+        worker.stop();
+    }
+}
+
+#[test]
+fn hash_cte_consumers_colocate_keys_after_stage_width_changes() {
+    use goose_ir::DataType;
+    use goose_ir::Field;
+    use goose_ir::JoinType;
+    use goose_ir::ScalarValue;
+    use goose_ir::Schema;
+    use goose_ir::col;
+
+    use super::StageMembership;
+    use crate::planner::PhysicalCteDef;
+
+    let base = ExecutionConfig {
+        stage_execution_mode: crate::StageExecutionMode::Batch,
+        broadcast_threshold_bytes: 0,
+        aqe_broadcast_join_threshold_bytes: 0,
+        ..ExecutionConfig::default().with_num_drivers(2)
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let cte_dispatched = Arc::new(AtomicBool::new(false));
+    // (writes the shared CTE, reads it, stage width) of every dispatched fragment.
+    let fragments = Arc::new(Mutex::new(Vec::new()));
+    let mut workers = Vec::new();
+    let mut endpoints = Vec::new();
+    let mut listeners = Vec::new();
+    for _ in 0..4 {
+        let worker = WorkerNode::start("127.0.0.1:0", base.clone()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        endpoints.push(listener.local_addr().unwrap().to_string());
+        let (st, sh, dispatched, seen) = (
+            worker.state.clone(),
+            stop.clone(),
+            cte_dispatched.clone(),
+            fragments.clone(),
+        );
+        listeners.push(
+            start_listener(listener, stop.clone(), false, move |msg| {
+                if let WireMessage::RunStage {
+                    outgoing,
+                    incoming_exchanges,
+                    num_workers,
+                    ..
+                } = &msg
+                {
+                    let shared = |id: u64| id & SHARED_EXCHANGE != 0;
+                    let writes = outgoing.as_ref().is_some_and(|o| shared(o.exchange_id));
+                    let reads = incoming_exchanges.iter().any(|s| shared(s.exchange_id));
+                    dispatched.fetch_or(writes, Ordering::AcqRel);
+                    seen.lock().push((writes, reads, *num_workers));
+                }
+                handle_worker_request(msg, &st, &sh)
+            })
+            .unwrap(),
+        );
+        workers.push(worker);
+    }
+
+    let int = ScalarValue::Int64;
+    let field = |name| Field::new(name, DataType::Int64, false);
+    let schema = Schema::new(vec![field("k"), field("v")]);
+    let table = |value, keys: Vec<i64>| PhysicalPlan::Values {
+        schema: Schema::new(vec![field("k"), field(value)]),
+        rows: keys
+            .into_iter()
+            .map(|k| vec![int(k), int(k * 10)])
+            .collect(),
+    };
+    let plan = |width| {
+        let hash = |input| PhysicalPlan::Exchange {
+            input: Box::new(input),
+            partitioning: Partitioning::Hash(vec![col("k")], width),
+        };
+        // Hash-distributed without a root exchange, so the CTE stage keeps its layout.
+        let definition = PhysicalPlan::Project {
+            input: Box::new(hash(table("v", (0..200).collect()))),
+            exprs: vec![col("k"), col("v")],
+            schema: schema.clone(),
+        };
+        let join = |right, join_type, output_projection| PhysicalPlan::HashJoin {
+            left: Box::new(PhysicalPlan::CteRef {
+                id: 1,
+                schema: schema.clone(),
+                partitioning: None,
+            }),
+            right: Box::new(hash(right)),
+            join_type,
+            on: vec![(col("k"), col("k"))],
+            filter: None,
+            null_equals_null: vec![],
+            build_side: Default::default(),
+            schema: schema.clone(),
+            output_projection,
+        };
+        let matches = (0..200)
+            .filter(|k| k % 3 == 0)
+            .flat_map(|k| [k, k])
+            .collect();
+        let excluded = (0..200).filter(|k| k % 2 == 0).collect();
+        PhysicalPlan::WithCtes {
+            ctes: vec![PhysicalCteDef {
+                id: 1,
+                plan: definition,
+            }],
+            body: Box::new(PhysicalPlan::Union {
+                inputs: vec![
+                    join(
+                        table("w", matches),
+                        JoinType::Inner,
+                        Some((vec![0, 1], vec![])),
+                    ),
+                    join(table("x", excluded), JoinType::LeftAnti, None),
+                ],
+                schema: schema.clone(),
+            }),
+        }
+    };
+    let sorted_rows = |batches: Vec<RowVector>| {
+        let mut rows = batches
+            .iter()
+            .flat_map(|b| {
+                b.active_indices().map(|i| {
+                    b.columns
+                        .iter()
+                        .map(|c| c.get_scalar(i))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect::<Vec<_>>();
+        rows.sort();
+        rows
+    };
+
+    for (initial, current) in [(4, 3), (3, 4)] {
+        cte_dispatched.store(false, Ordering::Release);
+        fragments.lock().clear();
+        let plan = plan(initial);
+        let expected = sorted_rows(
+            Coordinator::execute(&plan, &base, &HashMap::new())
+                .unwrap()
+                .0,
+        );
+        assert_eq!(expected.len(), 2 * 67 + 100);
+        let discover = || {
+            let width = if cte_dispatched.load(Ordering::Acquire) {
+                current
+            } else {
+                initial
+            };
+            endpoints[..width]
+                .iter()
+                .zip(&workers)
+                .map(|(addr, worker)| (addr.clone(), worker.instance_id(), addr.clone()))
+                .collect()
+        };
+        let cfg = base
+            .clone()
+            .with_execution_mode(ExecutionMode::DistributedTcp {
+                worker_addrs: endpoints[..initial].to_vec(),
+            });
+        let (batches, _) = Coordinator::default()
+            .execute_plan_with_stage_membership(
+                &plan,
+                &cfg,
+                &HashMap::new(),
+                None,
+                None,
+                Some(StageMembership {
+                    capacity: 4,
+                    discover: &discover,
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            sorted_rows(batches),
+            expected,
+            "{initial} -> {current} workers"
+        );
+        let seen = fragments.lock();
+        let widths = |pick: fn(&(bool, bool, usize)) -> bool| {
+            let mut widths = seen
+                .iter()
+                .filter(|f| pick(f))
+                .map(|f| f.2)
+                .collect::<Vec<_>>();
+            widths.sort_unstable();
+            widths.dedup();
+            widths
+        };
+        assert_eq!(widths(|f| f.0), [initial]);
+        assert_eq!(widths(|f| f.1), [current]);
+    }
+    stop.store(true, Ordering::Release);
+    for listener in listeners {
+        listener.thread().unpark();
+        listener.join().unwrap();
+    }
+}
+
+#[test]
 fn single_worker_stage_uses_the_callers_context() {
     let caller = std::thread::current().id();
     let ids = run_workers(&Mutex::new(None), 1, &["one".into()], 1, |i, _| {

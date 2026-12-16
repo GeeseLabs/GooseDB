@@ -49,6 +49,7 @@ use crate::metrics::ExecutionProfileNode;
 use crate::metrics::OperatorMetrics;
 use crate::operators::hash_agg::HashAggExec;
 use crate::operators::hash_agg::HashAggMode;
+use crate::planner::PhysicalPlan;
 use crate::spill_buffer::SpillableBatchBuffer;
 
 /// Trace a direct ORDER BY back through pure projections. No other expressions or
@@ -661,9 +662,7 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
             req.default_groups,
             req.default_key_positions,
             ctx.worker_shard,
-            ctx.virtual_bucket_assignment
-                .as_ref()
-                .map(|(m, assigned)| (*m, assigned.as_slice())),
+            input_bucket_owner(req.input, ctx)?.map(|(m, assigned)| (*m, assigned.as_slice())),
         )?;
         out_batches = completed.finish()?;
     }
@@ -713,6 +712,29 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
         *sink_dicts = dictionaries;
     }
     Ok(GroupingOutput::Complete(out_batches, profile))
+}
+
+/// Bucket ownership of the exchanges read by one aggregate input. Another input of
+/// the same stage, such as a union branch, can read an exchange with other owners.
+fn input_bucket_owner<'c>(
+    input: &PhysicalPlan,
+    ctx: &'c ExecutionContext<'_>,
+) -> exn::Result<Option<&'c (usize, Vec<u16>)>, ExecError> {
+    let mut owner = None;
+    let mut ambiguous = false;
+    input.visit(&mut |node| {
+        if let PhysicalPlan::ExchangeSource { exchange_id, .. } = node
+            && let Some(found) = ctx.virtual_bucket_assignments.get(exchange_id)
+        {
+            ambiguous |= owner.replace(found).is_some_and(|prior| prior != found);
+        }
+    });
+    if ambiguous {
+        exn::bail!(ExecError::internal(
+            "Aggregate default groups read exchanges with different bucket owners"
+        ));
+    }
+    Ok(owner)
 }
 
 fn try_enable_narrow_decimal_scan(

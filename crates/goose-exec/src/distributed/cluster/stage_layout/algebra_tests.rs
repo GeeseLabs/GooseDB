@@ -194,7 +194,7 @@ fn register(
     let part = layout
         .partition(schema, workers)
         .unwrap_or(Partitioning::RoundRobin(workers));
-    layouts.publish(id, &part, &source(id, schema), Distribution::Any);
+    layouts.publish(id, &part, &source(id, schema));
     if matches!(layout, Layout::Single) {
         state.single.lock().insert(id);
     }

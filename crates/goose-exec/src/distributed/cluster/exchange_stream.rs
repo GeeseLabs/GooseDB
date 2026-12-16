@@ -279,18 +279,22 @@ pub(super) fn build_stage_exchange_stream_override(
     }))
 }
 
-pub(super) fn virtual_bucket_assignment_for_stage(
+pub(super) fn virtual_bucket_assignments(
     incoming_exchanges: &[IncomingExchangeSpec],
-) -> Option<(usize, Arc<Vec<u16>>)> {
+) -> HashMap<u64, (usize, Vec<u16>)> {
     incoming_exchanges
         .iter()
-        .find(|spec| !spec.is_broadcast && spec.total_buckets > 0)
+        .filter(|spec| !spec.is_broadcast && spec.total_buckets > 0)
         .map(|spec| {
             (
-                usize::from(spec.total_buckets),
-                Arc::new(spec.assigned_buckets.clone()),
+                spec.exchange_id,
+                (
+                    usize::from(spec.total_buckets),
+                    spec.assigned_buckets.clone(),
+                ),
             )
         })
+        .collect()
 }
 
 #[derive(Debug, Clone)]
