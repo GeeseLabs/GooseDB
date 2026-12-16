@@ -133,7 +133,7 @@ pub(super) enum StreamStep {
     },
 
     Expand(ExpandOp),
-    Unnest(UnnestOp),
+    Unnest(Box<UnnestOp>),
     RuntimeFilter {
         filters: Arc<Vec<RuntimeFilter>>,
         col_slots: Vec<Option<usize>>,
@@ -299,7 +299,7 @@ pub(super) fn try_push_simple_step(
                 ctx.memory_pool.clone(),
             );
             ctx.register_flow_plan(node, &op.metrics);
-            steps.push(StreamStep::Unnest(op));
+            steps.push(StreamStep::Unnest(Box::new(op)));
             true
         }
         PhysicalPlan::Expand {
