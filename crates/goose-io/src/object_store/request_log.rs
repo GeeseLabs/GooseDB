@@ -127,11 +127,11 @@ impl ObjectStore for RequestLogStore {
         })
     }
 
-    fn try_read_suffix<'a>(
+    fn try_read_suffix_with_metadata<'a>(
         &'a self,
         key: &'a str,
         max_bytes: usize,
-    ) -> BoxFuture<'a, exn::Result<Option<(u64, Bytes)>, IoError>> {
+    ) -> BoxFuture<'a, exn::Result<Option<(crate::ObjectReadMetadata, Bytes)>, IoError>> {
         Box::pin(async move {
             if !self.suffix_reads {
                 return Ok(None);
@@ -141,7 +141,13 @@ impl ObjectStore for RequestLogStore {
                 .push(Request::Suffix(key.to_owned(), max_bytes));
             let data = self.object(key)?;
             let start = data.len().saturating_sub(max_bytes);
-            Ok(Some((data.len() as u64, data.slice(start..))))
+            Ok(Some((
+                crate::ObjectReadMetadata {
+                    length: data.len() as u64,
+                    version: None,
+                },
+                data.slice(start..),
+            )))
         })
     }
 }

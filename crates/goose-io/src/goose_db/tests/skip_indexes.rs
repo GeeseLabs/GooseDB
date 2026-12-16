@@ -56,18 +56,27 @@ impl ObjectStore for RootOpenStore {
         })
     }
 
-    fn try_read_suffix<'a>(
+    fn try_read_suffix_with_metadata<'a>(
         &'a self,
         _key: &'a str,
         max_bytes: usize,
-    ) -> crate::object_store::BoxFuture<'a, exn::Result<Option<(u64, Bytes)>, IoError>> {
+    ) -> crate::object_store::BoxFuture<
+        'a,
+        exn::Result<Option<(crate::ObjectReadMetadata, Bytes)>, IoError>,
+    > {
         Box::pin(async move {
             if !self.suffix_reads {
                 return Ok(None);
             }
             self.gets.fetch_add(1, Ordering::SeqCst);
             let start = self.bytes.len().saturating_sub(max_bytes);
-            Ok(Some((self.bytes.len() as u64, self.bytes.slice(start..))))
+            Ok(Some((
+                crate::ObjectReadMetadata {
+                    length: self.bytes.len() as u64,
+                    version: None,
+                },
+                self.bytes.slice(start..),
+            )))
         })
     }
 }

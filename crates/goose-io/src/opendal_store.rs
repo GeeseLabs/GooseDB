@@ -177,28 +177,35 @@ pub(crate) fn is_oss_endpoint(endpoint: &str) -> bool {
         })
 }
 
+fn grant_prop<'a>(grant: Option<&'a ScopedGrant>, keys: &[&str]) -> Option<&'a str> {
+    let cfg = &grant?.config;
+    keys.iter()
+        .find_map(|key| cfg.get(*key).map(String::as_str).filter(|s| !s.is_empty()))
+}
+
+fn parse_content_length(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+}
+
 fn gcs_config(
     bucket: &str,
     grant: Option<&ScopedGrant>,
     policy: crate::HttpUrlPolicy,
 ) -> exn::Result<opendal::services::GcsConfig, IoError> {
-    let prop = |key| {
-        grant
-            .and_then(|g| g.config.get(key))
-            .filter(|s| !s.is_empty())
-            .cloned()
-    };
     let mut config = opendal::services::GcsConfig::default();
     config.bucket = bucket.into();
     config.disable_config_load = true;
     config.disable_vm_metadata = true;
-    config.endpoint = prop("gcs.service.host");
+    config.endpoint = grant_prop(grant, &["gcs.service.host"]).map(str::to_owned);
     if let Some(endpoint) = &config.endpoint {
         policy.validate_http_url(endpoint)?;
     }
-    config.token = prop("gcs.oauth2.token");
+    config.token = grant_prop(grant, &["gcs.oauth2.token"]).map(str::to_owned);
     if config.token.is_none() {
-        config.credential = prop("gcs.credential");
+        config.credential = grant_prop(grant, &["gcs.credential"]).map(str::to_owned);
     }
     config.skip_signature = config.token.is_none() && config.credential.is_none();
     Ok(config)
@@ -631,8 +638,7 @@ impl OpenDalObjectStore {
         let endpoint_policy = grant
             .map(ScopedGrant::endpoint_policy)
             .unwrap_or(self.credentials.location_policy().http);
-        let cfg = grant.map(|grant| &grant.config);
-        let prop = |key| cfg.and_then(|config| config.get(key)).map(String::as_str);
+        let prop = |keys: &[&str]| grant_prop(grant, keys);
         let op = match scheme {
             ParsedScheme::S3 { bucket } => {
                 let mut builder = opendal::services::S3::default()
@@ -640,38 +646,28 @@ impl OpenDalObjectStore {
                     .disable_config_load()
                     .disable_ec2_metadata();
                 // A scoped secret always wins and is never merged with the environment.
-                let scoped = match (
-                    prop("s3.access-key-id").filter(|s| !s.is_empty()),
-                    prop("s3.secret-access-key").filter(|s| !s.is_empty()),
-                ) {
+                let scoped = match (prop(&["s3.access-key-id"]), prop(&["s3.secret-access-key"])) {
                     (Some(id), Some(secret)) => Some((
-                        id.to_owned(),
-                        secret.to_owned(),
-                        prop("s3.session-token")
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned),
-                        prop("s3.region")
-                            .or_else(|| prop("client.region"))
-                            .map(str::to_owned),
+                        id,
+                        secret,
+                        prop(&["s3.session-token"]),
+                        prop(&["s3.region", "client.region"]),
                     )),
-                    (None, None)
-                        if prop("s3.session-token").filter(|s| !s.is_empty()).is_none() =>
-                    {
-                        None
-                    }
+                    (None, None) if prop(&["s3.session-token"]).is_none() => None,
                     _ => exn::bail!(IoError::auth_required("Incomplete scoped S3 credentials")),
                 };
-                let region = scoped
-                    .as_ref()
-                    .and_then(|(_, _, _, region)| region.as_deref())
-                    .unwrap_or("us-east-1");
-                builder = builder.region(region);
-                let endpoint = prop("s3.endpoint");
+                builder = builder.region(
+                    scoped
+                        .as_ref()
+                        .and_then(|(_, _, _, region)| *region)
+                        .unwrap_or("us-east-1"),
+                );
+                let endpoint = prop(&["s3.endpoint"]);
                 if let Some(endpoint) = endpoint {
                     endpoint_policy.validate_http_url(endpoint)?;
                     builder = builder.endpoint(endpoint);
                 }
-                if prop("s3.path-style-access").map_or_else(
+                if prop(&["s3.path-style-access"]).map_or_else(
                     || endpoint.is_some_and(is_oss_endpoint),
                     |v| v.eq_ignore_ascii_case("false"),
                 ) {
@@ -679,9 +675,9 @@ impl OpenDalObjectStore {
                 }
                 match scoped {
                     Some((id, secret, token, _)) => {
-                        builder = builder.access_key_id(&id).secret_access_key(&secret);
+                        builder = builder.access_key_id(id).secret_access_key(secret);
                         if let Some(token) = token {
-                            builder = builder.session_token(&token);
+                            builder = builder.session_token(token);
                         }
                     }
                     None => builder = builder.skip_signature(),
@@ -700,33 +696,20 @@ impl OpenDalObjectStore {
                 let mut builder = opendal::services::Azblob::default().container(container);
                 if let Some(grant) = grant {
                     // Scoped/vended grant: strictly isolate from host AZURE_STORAGE_* env vars.
-                    let cfg = &grant.config;
-                    let acct = cfg
-                        .get("adls.account-name")
-                        .or_else(|| cfg.get("azure.account-name"))
-                        .cloned()
-                        .or_else(|| account.clone());
-                    if let Some(ref acct_name) = acct {
+                    let acct =
+                        prop(&["adls.account-name", "azure.account-name"]).or(account.as_deref());
+                    if let Some(acct_name) = acct {
                         builder = builder.account_name(acct_name);
                     }
-                    let endpoint = cfg
-                        .get("adls.endpoint")
-                        .or_else(|| cfg.get("azure.endpoint"))
-                        .cloned()
-                        .or_else(|| {
-                            acct.as_ref()
-                                .map(|a| format!("https://{a}.blob.core.windows.net"))
-                        });
+                    let endpoint = prop(&["adls.endpoint", "azure.endpoint"])
+                        .map(str::to_owned)
+                        .or_else(|| acct.map(|a| format!("https://{a}.blob.core.windows.net")));
                     if let Some(ep) = endpoint {
                         endpoint_policy.validate_http_url(&ep)?;
                         builder = builder.endpoint(&ep);
                     }
                     let mut has_explicit_auth = false;
-                    if let Some(key) = cfg
-                        .get("adls.account-key")
-                        .or_else(|| cfg.get("azure.account-key"))
-                        .filter(|value| !value.is_empty())
-                    {
+                    if let Some(key) = prop(&["adls.account-key", "azure.account-key"]) {
                         if acct.is_none() {
                             exn::bail!(IoError::auth_required(format!(
                                 "Azure scoped grant for '{}' requires an account name alongside account-key",
@@ -736,7 +719,8 @@ impl OpenDalObjectStore {
                         builder = builder.account_key(key);
                         has_explicit_auth = true;
                     }
-                    let sas = cfg
+                    let sas = grant
+                        .config
                         .iter()
                         .find(|(k, _)| {
                             k.starts_with("adls.sas-token.") || k.as_str() == "azure.sas-token"
@@ -797,21 +781,18 @@ impl OpenDalObjectStore {
         self.resolve_target_with_cred(key, parsed, resolved_cred.as_deref(), false)
     }
 
-    async fn resolve_target_async(&self, key: &str) -> exn::Result<ResolvedTarget, IoError> {
+    async fn resolve_target_async(
+        &self,
+        key: &str,
+        for_write: bool,
+    ) -> exn::Result<ResolvedTarget, IoError> {
         self.credentials.location_policy().check_read_path(key)?;
         let parsed = parse_location(key)?;
         // Single timestamp check BEFORE any scheme early-return (including HttpDirect): rejects
         // expired or out-of-prefix locations whenever scoped credentials are configured,
         // eliminating both confused-deputy fallback and clock TOCTOU.
         let resolved_cred = self.credentials.lookup_enclosing_async(key).await?;
-        self.resolve_target_with_cred(key, parsed, resolved_cred.as_deref(), false)
-    }
-
-    async fn resolve_write_target_async(&self, key: &str) -> exn::Result<ResolvedTarget, IoError> {
-        self.credentials.location_policy().check_read_path(key)?;
-        let parsed = parse_location(key)?;
-        let resolved_cred = self.credentials.lookup_enclosing_async(key).await?;
-        self.resolve_target_with_cred(key, parsed, resolved_cred.as_deref(), true)
+        self.resolve_target_with_cred(key, parsed, resolved_cred.as_deref(), for_write)
     }
 
     fn resolve_target_with_cred(
@@ -975,20 +956,10 @@ impl OpenDalObjectStore {
     async fn open_dal_target_async(
         &self,
         key: &str,
+        for_write: bool,
         http_direct_err: impl FnOnce() -> String,
     ) -> exn::Result<(Operator, ParsedLocation), IoError> {
-        match self.resolve_target_async(key).await? {
-            ResolvedTarget::OpenDal(op, parsed, _) => Ok((op, parsed)),
-            ResolvedTarget::HttpDirect(_) => exn::bail!(IoError::invalid_sql(http_direct_err())),
-        }
-    }
-
-    async fn open_dal_write_target_async(
-        &self,
-        key: &str,
-        http_direct_err: impl FnOnce() -> String,
-    ) -> exn::Result<(Operator, ParsedLocation), IoError> {
-        match self.resolve_write_target_async(key).await? {
+        match self.resolve_target_async(key, for_write).await? {
             ResolvedTarget::OpenDal(op, parsed, _) => Ok((op, parsed)),
             ResolvedTarget::HttpDirect(_) => exn::bail!(IoError::invalid_sql(http_direct_err())),
         }
@@ -1023,17 +994,12 @@ impl OpenDalObjectStore {
         if !resp.status().is_success() {
             return Err(map_http_status_error(resp.status(), "HEAD", url));
         }
-        let len = resp
-            .headers()
-            .get(reqwest::header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<u64>().ok())
-            .ok_or_else(|| {
-                IoError::transport(format!(
-                    "HTTP HEAD response for '{}' missing Content-Length",
-                    redact_uri(url)
-                ))
-            })?;
+        let len = parse_content_length(resp.headers()).ok_or_else(|| {
+            IoError::transport(format!(
+                "HTTP HEAD response for '{}' missing Content-Length",
+                redact_uri(url)
+            ))
+        })?;
         let ver = version_hash_from_http_headers(len, resp.headers());
         Ok((len, ver))
     }
@@ -1062,11 +1028,7 @@ impl OpenDalObjectStore {
                 .and_then(|s| s.parse::<u64>().ok())
                 .filter(|n| *n > 0),
             416 if range == Some("*/0") => Some(0),
-            200 => response
-                .headers()
-                .get(reqwest::header::CONTENT_LENGTH)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<u64>().ok()),
+            200 => parse_content_length(response.headers()),
             _ => return Err(map_http_status_error(response.status(), "GET", url)),
         }
         .ok_or_else(|| {
@@ -1188,7 +1150,7 @@ impl OpenDalObjectStore {
         before_deadline(io_deadline(), async {
             let _transfer = self.admit_file(prefix_uri, 0).await?;
             let (op, parsed) = self
-                .open_dal_target_async(prefix_uri, || {
+                .open_dal_target_async(prefix_uri, false, || {
                     format!(
                         "Cannot list directory prefix on query-bearing HTTP URL '{}'",
                         redact_uri(prefix_uri)
@@ -1242,7 +1204,7 @@ impl OpenDalObjectStore {
     ) -> exn::Result<opendal::Writer, IoError> {
         self.credentials.location_policy().check_write_path(key)?;
         let (op, parsed) = self
-            .open_dal_write_target_async(key, || {
+            .open_dal_target_async(key, true, || {
                 "Cannot write shuffle to a query-bearing URL".into()
             })
             .await?;
@@ -1269,7 +1231,7 @@ impl OpenDalObjectStore {
             }
             let end = u64::try_from(max_len)
                 .map_err(|_| IoError::data_corruption("Prefix read length overflow"))?;
-            match self.resolve_target_async(key).await? {
+            match self.resolve_target_async(key, false).await? {
                 ResolvedTarget::HttpDirect(_) => {
                     let file_len = self.file_len(key).await?;
                     let want = usize::try_from(file_len).unwrap_or(usize::MAX).min(max_len);
@@ -1366,28 +1328,51 @@ impl OpenDalObjectStore {
         Ok(())
     }
 
+    async fn run_write_op<F, Fut>(
+        &self,
+        key: &str,
+        bytes: u64,
+        http_direct_err: impl FnOnce() -> String,
+        action: F,
+    ) -> exn::Result<(), IoError>
+    where
+        F: FnOnce(Operator, ParsedLocation) -> Fut,
+        Fut: std::future::Future<Output = exn::Result<(), IoError>>,
+    {
+        self.credentials.location_policy().check_write_path(key)?;
+        let _invalidate = InvalidateCacheLease::Object(key);
+        before_deadline(io_deadline(), async {
+            let _transfer = self.admit_file(key, bytes).await?;
+            let (op, parsed) = self
+                .open_dal_target_async(key, true, http_direct_err)
+                .await?;
+            action(op, parsed).await
+        })
+        .await
+    }
+
     pub(crate) async fn write_buffer(
         &self,
         key: &str,
         bytes: opendal::Buffer,
     ) -> exn::Result<(), IoError> {
-        self.credentials.location_policy().check_write_path(key)?;
-        let _invalidate = InvalidateCacheLease::Object(key);
-        before_deadline(io_deadline(), async {
-            let _transfer = self.admit_file(key, bytes.len() as u64).await?;
-            let (op, parsed) = self
-                .open_dal_write_target_async(key, || {
-                    format!(
-                        "Cannot write to query-bearing HTTP URL '{}'",
-                        redact_uri(key)
-                    )
-                })
-                .await?;
-            op.write(&parsed.rel_key, bytes)
-                .await
-                .map_err(|e| map_opendal_error(e, "write", key))?;
-            Ok(())
-        })
+        let len = bytes.len() as u64;
+        self.run_write_op(
+            key,
+            len,
+            || {
+                format!(
+                    "Cannot write to query-bearing HTTP URL '{}'",
+                    redact_uri(key)
+                )
+            },
+            |op, parsed| async move {
+                op.write(&parsed.rel_key, bytes)
+                    .await
+                    .map_err(|e| map_opendal_error(e, "write", key))?;
+                Ok(())
+            },
+        )
         .await
     }
 
@@ -1401,60 +1386,63 @@ impl OpenDalObjectStore {
         key: &str,
         bytes: impl Into<Bytes>,
     ) -> exn::Result<(), IoError> {
-        self.credentials.location_policy().check_write_path(key)?;
-        let _invalidate = InvalidateCacheLease::Object(key);
-        before_deadline(io_deadline(), async {
-            let bytes = bytes.into();
-            let _transfer = self.admit_file(key, bytes.len() as u64).await?;
-            let (op, parsed) = self
-                .open_dal_write_target_async(key, || {
-                    format!(
-                        "Cannot conditionally write to query-bearing HTTP URL '{}'",
-                        redact_uri(key)
-                    )
-                })
-                .await?;
-            if let ParsedScheme::Fs { ref root } = parsed.scheme {
-                let path = PathBuf::from(root).join(&parsed.rel_key);
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|e| crate::local_access_error(parent, e))?;
+        let bytes = bytes.into();
+        let len = bytes.len() as u64;
+        self.run_write_op(
+            key,
+            len,
+            || {
+                format!(
+                    "Cannot conditionally write to query-bearing HTTP URL '{}'",
+                    redact_uri(key)
+                )
+            },
+            |op, parsed| async move {
+                if let ParsedScheme::Fs { ref root } = parsed.scheme {
+                    let path = PathBuf::from(root).join(&parsed.rel_key);
+                    if let Some(parent) = path.parent() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| crate::local_access_error(parent, e))?;
+                    }
+                    use std::io::Write;
+                    let mut f = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&path)
+                        .map_err(|e| {
+                            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                                exn::Exn::new(IoError::cas_conflict(format!(
+                                    "Object already exists at '{}'",
+                                    redact_uri(key)
+                                )))
+                            } else {
+                                exn::Exn::new(crate::local_access_error(&path, e))
+                            }
+                        })?;
+                    if let Err(error) = f.write_all(&bytes).and_then(|()| f.sync_all()) {
+                        drop(f);
+                        let _ = std::fs::remove_file(&path);
+                        return Err(crate::local_access_error(&path, error).into());
+                    }
+                    return Ok(());
                 }
-                let data = bytes;
-                use std::io::Write;
-                let mut f = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&path)
-                    .map_err(|e| {
-                        if e.kind() == std::io::ErrorKind::AlreadyExists {
-                            exn::Exn::new(IoError::cas_conflict(format!(
-                                "Object already exists at '{}'",
-                                redact_uri(key)
-                            )))
-                        } else {
-                            exn::Exn::new(crate::local_access_error(&path, e))
-                        }
-                    })?;
-                if let Err(error) = f.write_all(&data).and_then(|()| f.sync_all()) {
-                    drop(f);
-                    let _ = std::fs::remove_file(&path);
-                    return Err(crate::local_access_error(&path, error).into());
-                }
-                return Ok(());
-            }
-            op.write_with(&parsed.rel_key, bytes)
-                .if_not_exists(true)
-                .await
-                .map_err(|e| map_opendal_error(e, "write_if_not_exists", key))?;
-            Ok(())
-        })
+                op.write_with(&parsed.rel_key, bytes)
+                    .if_not_exists(true)
+                    .await
+                    .map_err(|e| map_opendal_error(e, "write_if_not_exists", key))?;
+                Ok(())
+            },
+        )
         .await
     }
 
     /// Returns the ETag required to publish a new generation without losing another write.
     pub(crate) async fn write_etag(&self, key: &str) -> exn::Result<Option<String>, IoError> {
-        let (op, parsed) = self.conditional_target_async(key).await?;
+        let (op, parsed) = self
+            .open_dal_target_async(key, false, || {
+                "Goose object writes require a writable object store URL".to_owned()
+            })
+            .await?;
         before_deadline(io_deadline(), async {
             let _transfer = self.admit_file(key, 0).await?;
             match op.stat(&parsed.rel_key).await {
@@ -1469,7 +1457,11 @@ impl OpenDalObjectStore {
     }
 
     pub(crate) async fn read_if_match(&self, key: &str, etag: &str) -> exn::Result<Bytes, IoError> {
-        let (op, parsed) = self.conditional_target_async(key).await?;
+        let (op, parsed) = self
+            .open_dal_target_async(key, false, || {
+                "Goose object writes require a writable object store URL".to_owned()
+            })
+            .await?;
         let result = before_deadline(io_deadline(), async {
             let mut transfer = self.admit_file(key, 0).await?;
             let data = op
@@ -1500,37 +1492,19 @@ impl OpenDalObjectStore {
         etag: &str,
         data: Vec<u8>,
     ) -> exn::Result<(), IoError> {
-        self.credentials.location_policy().check_write_path(key)?;
-        let _invalidate = InvalidateCacheLease::Object(key);
-        let (op, parsed) = self.conditional_write_target_async(key).await?;
-        before_deadline(io_deadline(), async {
-            let _transfer = self.admit_file(key, data.len() as u64).await?;
-            op.write_with(&parsed.rel_key, data)
-                .if_match(etag)
-                .await
-                .map_err(|error| map_opendal_error(error, "write_if_match", key))?;
-            Ok(())
-        })
-        .await
-    }
-
-    async fn conditional_target_async(
-        &self,
-        key: &str,
-    ) -> exn::Result<(Operator, ParsedLocation), IoError> {
-        self.open_dal_target_async(key, || {
-            "Goose object writes require a writable object store URL".to_owned()
-        })
-        .await
-    }
-
-    async fn conditional_write_target_async(
-        &self,
-        key: &str,
-    ) -> exn::Result<(Operator, ParsedLocation), IoError> {
-        self.open_dal_write_target_async(key, || {
-            "Goose object writes require a writable object store URL".to_owned()
-        })
+        let len = data.len() as u64;
+        self.run_write_op(
+            key,
+            len,
+            || "Goose object writes require a writable object store URL".to_owned(),
+            |op, parsed| async move {
+                op.write_with(&parsed.rel_key, data)
+                    .if_match(etag)
+                    .await
+                    .map_err(|error| map_opendal_error(error, "write_if_match", key))?;
+                Ok(())
+            },
+        )
         .await
     }
 
@@ -1539,20 +1513,17 @@ impl OpenDalObjectStore {
     /// Enforces scoped/unexpired credentials via `resolve_target` and rejects query-bearing
     /// `HttpDirect` URLs with [`IoError::invalid_sql`].
     pub async fn delete_object(&self, key: &str) -> exn::Result<(), IoError> {
-        self.credentials.location_policy().check_write_path(key)?;
-        let _invalidate = InvalidateCacheLease::Object(key);
-        before_deadline(io_deadline(), async {
-            let _transfer = self.admit_file(key, 0).await?;
-            let (op, parsed) = self
-                .open_dal_write_target_async(key, || {
-                    format!("Cannot delete query-bearing HTTP URL '{}'", redact_uri(key))
-                })
-                .await?;
-            op.delete(&parsed.rel_key)
-                .await
-                .map_err(|e| map_opendal_error(e, "delete", key))?;
-            Ok(())
-        })
+        self.run_write_op(
+            key,
+            0,
+            || format!("Cannot delete query-bearing HTTP URL '{}'", redact_uri(key)),
+            |op, parsed| async move {
+                op.delete(&parsed.rel_key)
+                    .await
+                    .map_err(|e| map_opendal_error(e, "delete", key))?;
+                Ok(())
+            },
+        )
         .await
     }
 
@@ -1565,7 +1536,7 @@ impl OpenDalObjectStore {
             return Ok(());
         }
         let (op, parent) = self
-            .open_dal_write_target_async(prefix, || "Invalid shuffle prefix".into())
+            .open_dal_target_async(prefix, true, || "Invalid shuffle prefix".into())
             .await?;
         let fingerprint = self
             .credentials
@@ -1640,27 +1611,33 @@ impl OpenDalObjectStore {
 
     /// Reads the entire object at `key` in a single request.
     pub async fn read_all(&self, key: &str) -> exn::Result<Bytes, IoError> {
+        self.read_whole(key, true).await
+    }
+
+    async fn read_whole(&self, key: &str, admit_local: bool) -> exn::Result<Bytes, IoError> {
         before_deadline(io_deadline(), async {
-            let mut transfer = self.admit_file(key, 0).await?;
-            let bytes = match self.resolve_target_async(key).await? {
-                ResolvedTarget::HttpDirect(url) => self.http_direct_get(&url, None).await,
+            let mut transfer = if admit_local {
+                self.admit_file(key, 0).await?
+            } else {
+                None
+            };
+            let bytes = match self.resolve_target_async(key, false).await? {
+                ResolvedTarget::HttpDirect(url) => self.http_direct_get(&url, None).await?,
                 ResolvedTarget::OpenDal(op, parsed, _) => {
-                    let buf = op
+                    let t0 = fastant::Instant::now();
+                    let _inflight = is_local_location(key).then(|| self.metrics.enter_inflight());
+                    let bytes = op
                         .read(&parsed.rel_key)
                         .await
-                        .map_err(|e| map_opendal_error(e, "read", key))?;
-                    let bytes = buf.to_bytes();
-                    self.metrics.get_requests.fetch_add(1, Ordering::Relaxed);
+                        .map_err(|e| map_opendal_error(e, "read", key))?
+                        .to_bytes();
                     self.metrics
                         .bytes_requested
                         .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                    self.metrics
-                        .bytes_transferred
-                        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                    crate::object_store::query_scan().observe_s3_read(bytes.len() as u64);
-                    Ok(bytes)
+                    self.metrics.record_timed_get(bytes.len(), t0);
+                    bytes
                 }
-            }?;
+            };
             if let Some(p) = &mut transfer {
                 p.transferred(bytes.len() as u64);
             }
@@ -1676,29 +1653,26 @@ impl OpenDalObjectStore {
     ) -> Option<String> {
         let grant = credential.map(|(grant, _)| grant);
         let namespace = match scheme {
-            ParsedScheme::S3 { .. } => grant
-                .and_then(|g| g.config.get("s3.endpoint"))
-                .map(|e| format!("s3:{}", redact_uri(e))),
-            ParsedScheme::Gcs { .. } => grant
-                .and_then(|g| g.config.get("gcs.service.host"))
-                .map(|e| format!("gcs:{}", redact_uri(e))),
-            ParsedScheme::Azblob { account, .. } => {
-                let ep = if let Some(g) = grant {
-                    g.config
-                        .get("adls.endpoint")
-                        .or_else(|| g.config.get("azure.endpoint"))
-                        .cloned()
-                        .or_else(|| {
-                            g.config
-                                .get("adls.account-name")
-                                .or_else(|| g.config.get("azure.account-name"))
-                                .cloned()
-                        })
-                } else {
-                    account
-                };
-                ep.map(|e| format!("az:{}", redact_uri(&e)))
+            ParsedScheme::S3 { .. } => {
+                grant_prop(grant, &["s3.endpoint"]).map(|e| format!("s3:{}", redact_uri(e)))
             }
+            ParsedScheme::Gcs { .. } => {
+                grant_prop(grant, &["gcs.service.host"]).map(|e| format!("gcs:{}", redact_uri(e)))
+            }
+            ParsedScheme::Azblob { account, .. } => if grant.is_some() {
+                grant_prop(
+                    grant,
+                    &[
+                        "adls.endpoint",
+                        "azure.endpoint",
+                        "adls.account-name",
+                        "azure.account-name",
+                    ],
+                )
+            } else {
+                account.as_deref()
+            }
+            .map(|e| format!("az:{}", redact_uri(e))),
             ParsedScheme::Http { .. } | ParsedScheme::HttpDirect { .. }
                 if self.credentials.location_policy().http
                     == crate::HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback =>
@@ -1717,6 +1691,13 @@ impl OpenDalObjectStore {
         } else {
             namespace
         }
+    }
+    fn namespace_for_cred(
+        &self,
+        scheme: ParsedScheme,
+        credential: Option<(std::borrow::Cow<'_, ScopedGrant>, u64)>,
+    ) -> Option<String> {
+        self.namespace_for(scheme, credential.as_ref().map(|(g, fp)| (g.as_ref(), *fp)))
     }
 }
 
@@ -1742,10 +1723,7 @@ impl ObjectStore for OpenDalObjectStore {
         self.credentials.location_policy().check_read_path(key)?;
         let parsed = parse_location(key)?;
         let credential = self.credentials.lookup_location_now(key)?;
-        Ok(self.namespace_for(
-            parsed.scheme,
-            credential.as_ref().map(|(g, fp)| (g.as_ref(), *fp)),
-        ))
+        Ok(self.namespace_for_cred(parsed.scheme, credential))
     }
 
     fn authorized_cache_namespace_async<'a>(
@@ -1756,10 +1734,7 @@ impl ObjectStore for OpenDalObjectStore {
             self.credentials.location_policy().check_read_path(key)?;
             let parsed = parse_location(key)?;
             let credential = self.credentials.lookup_location_now_async(key).await?;
-            Ok(self.namespace_for(
-                parsed.scheme,
-                credential.as_ref().map(|(g, fp)| (g.as_ref(), *fp)),
-            ))
+            Ok(self.namespace_for_cred(parsed.scheme, credential))
         })
     }
 
@@ -1792,27 +1767,12 @@ impl ObjectStore for OpenDalObjectStore {
         self.authorized_cache_namespace(key).ok().flatten()
     }
 
-    fn try_read_suffix<'a>(
-        &'a self,
-        key: &'a str,
-        max_bytes: usize,
-    ) -> BoxFuture<'a, exn::Result<Option<(u64, Bytes)>, IoError>> {
-        Box::pin(async move {
-            Ok(self
-                .try_read_suffix_with_metadata(key, max_bytes)
-                .await?
-                .map(|(meta, bytes)| (meta.length, bytes)))
-        })
-    }
-
     fn try_read_suffix_with_metadata<'a>(
         &'a self,
         key: &'a str,
         max_bytes: usize,
     ) -> BoxFuture<'a, exn::Result<Option<(ObjectReadMetadata, Bytes)>, IoError>> {
-        if !key.split_once("://").is_some_and(|(scheme, _)| {
-            scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
-        }) {
+        if !uri::is_http_uri(key) {
             return Box::pin(async { Ok(None) });
         }
         Box::pin(before_deadline(
@@ -1831,7 +1791,7 @@ impl ObjectStore for OpenDalObjectStore {
     ) -> BoxFuture<'a, exn::Result<ObjectReadMetadata, IoError>> {
         Box::pin(before_deadline(io_deadline(), async move {
             let _transfer = self.admit_file(key, 0).await?;
-            match self.resolve_target_async(key).await? {
+            match self.resolve_target_async(key, false).await? {
                 ResolvedTarget::HttpDirect(url) => {
                     let (length, version) = self.http_direct_head(&url).await?;
                     Ok(ObjectReadMetadata { length, version })
@@ -1866,7 +1826,7 @@ impl ObjectStore for OpenDalObjectStore {
             }
             let end = ByteRange::new(start, len).checked_end()?;
             let _transfer = self.admit_file(key, len as u64).await?;
-            match self.resolve_target_async(key).await? {
+            match self.resolve_target_async(key, false).await? {
                 ResolvedTarget::HttpDirect(url) => {
                     self.http_direct_get(&url, Some((start, end))).await
                 }
@@ -1895,26 +1855,7 @@ impl ObjectStore for OpenDalObjectStore {
         key: &'a str,
         _hint: crate::CacheHint,
     ) -> BoxFuture<'a, exn::Result<Bytes, IoError>> {
-        Box::pin(before_deadline(io_deadline(), async move {
-            match self.resolve_target_async(key).await? {
-                ResolvedTarget::HttpDirect(url) => self.http_direct_get(&url, None).await,
-                ResolvedTarget::OpenDal(op, parsed, _) => {
-                    // Admission control needs a size, and asking for it here would be
-                    // the round trip this avoids; a whole-object read is admitted as
-                    // it arrives.
-                    let t0 = fastant::Instant::now();
-                    let _inflight = is_local_location(key).then(|| self.metrics.enter_inflight());
-                    let res = op.read(&parsed.rel_key).await;
-                    let buf = res.map_err(|e| map_opendal_error(e, "read_all", key))?;
-                    let bytes = buf.to_bytes();
-                    self.metrics
-                        .bytes_requested
-                        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                    self.metrics.record_timed_get(bytes.len(), t0);
-                    Ok(bytes)
-                }
-            }
-        }))
+        Box::pin(self.read_whole(key, false))
     }
 
     fn metrics(&self) -> Option<&ObjectStoreMetrics> {

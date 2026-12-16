@@ -78,6 +78,11 @@ pub fn is_remote_uri(location: &str) -> bool {
     strip_any_scheme(location, REMOTE_SCHEMES).is_some()
 }
 
+/// Returns true when `location` uses an `http://` or `https://` scheme.
+pub(crate) fn is_http_uri(location: &str) -> bool {
+    strip_any_scheme(location, &["http://", "https://"]).is_some()
+}
+
 /// Returns true when `location` is a `file://` URI or local filesystem path.
 pub fn is_local_location(location: &str) -> bool {
     !is_remote_uri(location)
@@ -279,27 +284,27 @@ pub(super) fn parse_location(key: &str) -> exn::Result<ParsedLocation, IoError> 
     if key.is_empty() {
         exn::bail!(IoError::invalid_sql("Object storage key must not be empty"));
     }
-    if let Some(rest) = strip_any_scheme(key, &["s3://", "s3a://", "s3n://"]) {
-        reject_cloud_uri_special_chars(key)?;
-        let (bucket, rel) = split_bucket_and_key(rest, key)?;
-        return Ok(ParsedLocation {
-            scheme: ParsedScheme::S3 {
-                bucket: bucket.to_owned(),
-            },
-            rel_key: decode_cloud_rel_key(rel, key)?,
-            base_uri: format!("s3://{bucket}"),
-        });
-    }
-    if let Some(rest) = strip_any_scheme(key, &["gs://", "gcs://"]) {
-        reject_cloud_uri_special_chars(key)?;
-        let (bucket, rel) = split_bucket_and_key(rest, key)?;
-        return Ok(ParsedLocation {
-            scheme: ParsedScheme::Gcs {
-                bucket: bucket.to_owned(),
-            },
-            rel_key: decode_cloud_rel_key(rel, key)?,
-            base_uri: format!("gs://{bucket}"),
-        });
+    for (aliases, base_prefix, make_scheme) in [
+        (
+            &["s3://", "s3a://", "s3n://"][..],
+            "s3",
+            (|b: String| ParsedScheme::S3 { bucket: b }) as fn(String) -> ParsedScheme,
+        ),
+        (
+            &["gs://", "gcs://"][..],
+            "gs",
+            (|b: String| ParsedScheme::Gcs { bucket: b }) as fn(String) -> ParsedScheme,
+        ),
+    ] {
+        if let Some(rest) = strip_any_scheme(key, aliases) {
+            reject_cloud_uri_special_chars(key)?;
+            let (bucket, rel) = split_bucket_and_key(rest, key)?;
+            return Ok(ParsedLocation {
+                scheme: make_scheme(bucket.to_owned()),
+                rel_key: decode_cloud_rel_key(rel, key)?,
+                base_uri: format!("{base_prefix}://{bucket}"),
+            });
+        }
     }
     if let Some(rest) = strip_any_scheme(key, &["az://", "azblob://", "abfs://", "abfss://"]) {
         reject_cloud_uri_special_chars(key)?;
@@ -360,18 +365,11 @@ pub(super) fn parse_location(key: &str) -> exn::Result<ParsedLocation, IoError> 
             base_uri: endpoint,
         });
     }
-    if strip_scheme_ci(key, "file://").is_some() {
-        let path = local_path_from_location(key)?;
-        let raw = path.to_string_lossy();
-        let (root, rel_key) = split_fs_root_and_rel(&raw, key)?;
-        return Ok(ParsedLocation {
-            scheme: ParsedScheme::Fs { root },
-            rel_key,
-            base_uri: String::new(),
-        });
-    }
-    // Plain local filesystem path (absolute or relative).
-    let abs = if Path::new(key).is_absolute() {
+    let local_raw = if strip_scheme_ci(key, "file://").is_some() {
+        local_path_from_location(key)?
+            .to_string_lossy()
+            .into_owned()
+    } else if Path::new(key).is_absolute() {
         key.to_owned()
     } else {
         goose_ir::GlobalContext::current()
@@ -380,7 +378,7 @@ pub(super) fn parse_location(key: &str) -> exn::Result<ParsedLocation, IoError> 
             .to_string_lossy()
             .into_owned()
     };
-    let (root, rel_key) = split_fs_root_and_rel(&abs, key)?;
+    let (root, rel_key) = split_fs_root_and_rel(&local_raw, key)?;
     Ok(ParsedLocation {
         scheme: ParsedScheme::Fs { root },
         rel_key,
@@ -470,6 +468,10 @@ fn percent_decode_path(path: &str) -> exn::Result<String, IoError> {
     })
 }
 
+fn is_uri_text_delimiter(c: char) -> bool {
+    c.is_whitespace() || matches!(c, ')' | '}' | '\'' | '"')
+}
+
 /// Removes query values, fragments, and URL credentials from embedded URIs.
 pub fn redact_uri_in_text(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
@@ -480,7 +482,7 @@ pub fn redact_uri_in_text(text: &str) -> String {
             .rfind(|(_, ch)| !ch.is_ascii_alphanumeric() && !matches!(ch, '+' | '-' | '.'))
             .map_or(0, |(offset, ch)| offset + ch.len_utf8());
         let end = rest[separator + 3..]
-            .find(|c: char| c.is_whitespace() || matches!(c, ')' | '}' | '\'' | '"'))
+            .find(is_uri_text_delimiter)
             .map_or(rest.len(), |offset| separator + 3 + offset);
         result.push_str(&rest[..scheme]);
         result.push_str(&redact_uri(&rest[scheme..end]));
@@ -513,9 +515,7 @@ fn redact_request_queries(text: &str) -> String {
     while let Some(query) = rest.find('?') {
         safe.push_str(&rest[..query]);
         rest = &rest[query + 1..];
-        let end = rest
-            .find(|c: char| c.is_whitespace() || matches!(c, ')' | '}' | '\'' | '"'))
-            .unwrap_or(rest.len());
+        let end = rest.find(is_uri_text_delimiter).unwrap_or(rest.len());
         rest = &rest[end..];
     }
     safe.push_str(rest);
