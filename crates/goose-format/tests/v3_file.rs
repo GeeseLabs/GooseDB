@@ -32,7 +32,7 @@ use goose_format::file::FOOTER_CODEC_NONE;
 use goose_format::file::FileHeader;
 use goose_format::file::FileTrailer;
 use goose_format::file::GooseFileView;
-use goose_format::file::GooseV3Writer;
+use goose_format::file::GooseFileWriter;
 use goose_format::file::MAX_FOOTER_BYTES;
 use goose_format::fsst::FsstTable;
 use goose_format::paged::PageDecodeScratch;
@@ -164,7 +164,7 @@ fn write_sample_v3(rows: usize, target_stripe_rows: usize) -> Vec<u8> {
 
     let field_ids: Vec<i32> = (101..101 + schema.len() as i32).collect();
     let mut writer =
-        GooseV3Writer::new(Cursor::new(Vec::new()), &schema, opts, sort_keys, metadata)
+        GooseFileWriter::new(Cursor::new(Vec::new()), &schema, opts, sort_keys, metadata)
             .unwrap()
             .with_assigned_field_ids(&field_ids)
             .unwrap();
@@ -193,7 +193,7 @@ fn empty_table_round_trip() {
     assert_eq!(&bytes[0..8], MAGIC);
 
     let header = FileHeader::decode(&bytes).unwrap();
-    assert_eq!(header, FileHeader::v3());
+    assert_eq!(header, FileHeader::v1());
 
     let view = GooseFileView::open_bytes(&bytes).unwrap();
     assert_eq!(view.trailer.version, FILE_VERSION);
@@ -206,8 +206,8 @@ fn empty_table_round_trip() {
         Some("fmt1-test")
     );
     assert_eq!(
-        view.assigned_field_ids().unwrap(),
-        Some((101..111).collect::<Vec<i32>>())
+        view.assigned_field_ids(),
+        Some((101..111).collect::<Vec<u32>>())
     );
     view.validate_all_stripes().unwrap();
 
@@ -374,7 +374,7 @@ fn large_footer_uses_lz4_and_round_trips() {
             format!("compressible_metadata_value_for_fmt1_lz4_footer_test_{i:04}_padding_padding"),
         );
     }
-    let mut writer = GooseV3Writer::new(
+    let mut writer = GooseFileWriter::new(
         Cursor::new(Vec::new()),
         &schema,
         WriteOptions::default(),
@@ -459,7 +459,7 @@ fn trailer_and_header_fail_closed_validation_matrix() {
     );
 
     // 4. Unsupported version (v2 and v4) fail closed even with valid trailer CRC.
-    for bad_ver in [1u16, 2u16, 4u16] {
+    for bad_ver in [0u16, 2u16, 3u16] {
         let mut buf = valid.clone();
         buf[t_start + 22..t_start + 24].copy_from_slice(&bad_ver.to_le_bytes());
         resign_trailer(&mut buf);
@@ -591,11 +591,11 @@ fn trailer_and_header_fail_closed_validation_matrix() {
         ErrorCode::DataCorruption
     );
 
-    // 15. GooseV3Writer requires output positioned at offset 0.
+    // 15. GooseFileWriter requires output positioned at offset 0.
     let mut cursor = Cursor::new(vec![0u8; 4]);
     cursor.seek(SeekFrom::Start(4)).unwrap();
     assert!(
-        GooseV3Writer::new(
+        GooseFileWriter::new(
             cursor,
             &sample_schema(),
             WriteOptions::default(),

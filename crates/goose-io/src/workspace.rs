@@ -294,19 +294,6 @@ pub enum CatalogSpec {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         write_roles: Vec<String>,
     },
-    Goose {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        description: Option<String>,
-        uri: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        auth: Option<String>,
-        #[serde(default = "read_only_default")]
-        read_only: bool,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        allow_roles: Vec<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        write_roles: Vec<String>,
-    },
     Sample {
         #[serde(skip_serializing_if = "Option::is_none")]
         description: Option<String>,
@@ -355,7 +342,6 @@ impl CatalogSpec {
             Self::IcebergRest { allow_roles, .. }
             | Self::Iceberg { allow_roles, .. }
             | Self::Directory { allow_roles, .. }
-            | Self::Goose { allow_roles, .. }
             | Self::Plugin { allow_roles, .. } => allow_roles,
             Self::Sample { .. } | Self::Remote { .. } => &[],
         }
@@ -366,7 +352,6 @@ impl CatalogSpec {
             Self::IcebergRest { write_roles, .. }
             | Self::Iceberg { write_roles, .. }
             | Self::Directory { write_roles, .. }
-            | Self::Goose { write_roles, .. }
             | Self::Plugin { write_roles, .. } => write_roles,
             Self::Sample { .. } | Self::Remote { .. } => &[],
         }
@@ -516,7 +501,6 @@ impl CatalogSpec {
     ) -> exn::Result<Self, crate::IoError> {
         use crate::mounts::MountKind;
         let kind = match kind {
-            MountKind::Goose => "goose",
             MountKind::Directory => "directory",
             MountKind::IcebergDirectory => "iceberg",
             MountKind::IcebergRest => "iceberg_rest",

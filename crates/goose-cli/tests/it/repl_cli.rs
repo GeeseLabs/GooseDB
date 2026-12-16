@@ -90,7 +90,8 @@ fn local_workspace_reset_restores_the_startup_mount_and_warehouse() {
         "[defaults]\nuse='fixture'\n[catalogs.fixture]\ntype='sample'\ndataset='tpch'",
     )
     .unwrap();
-    let db = home.0.join("test.goose");
+    let db = home.0.join("test_warehouse");
+    std::fs::create_dir(&db).unwrap();
     let output = pipe(
         command(&home.0),
         &[
@@ -133,13 +134,14 @@ fn positional_sql_runs_samples_with_an_empty_workspace() {
 #[test]
 fn repl_catalog_commands_accept_aliases_and_qualified_identifiers() {
     let home = CliFixture::new();
-    let db = home.0.join("test.goose");
+    let db = home.0.join("test_catalog");
+    std::fs::create_dir(&db).unwrap();
     let db = db.to_str().unwrap();
     let setup = command(&home.0)
         .args([
             db,
             "-c",
-            "CREATE TABLE turtles AS SELECT 42 AS age; CREATE TABLE dogs AS SELECT 18 AS age;",
+            "CREATE TABLE turtles USING GOOSE AS SELECT 42 AS age; CREATE TABLE dogs USING GOOSE AS SELECT 18 AS age;",
         ])
         .output()
         .unwrap();
@@ -302,10 +304,11 @@ fn workspace_scaffolding_refuses_overwrite_and_uses_the_loaded_workspace() {
 #[test]
 fn connect_switches_local_and_remote_sessions_with_fresh_workspaces() {
     let home = CliFixture::new();
+    std::fs::create_dir(home.0.join("local dir")).unwrap();
     std::fs::write(home.0.join("test token"), "fixture-token\n").unwrap();
     let (_server, endpoint) = start_server(command(&home.0), &["--token", "fixture-token"]);
     let input = format!(
-        "CREATE TEMP TABLE private_rows AS SELECT 1 AS n;\n.connect {endpoint} --token-file 'test token'\nSELECT 42 AS remote_answer;\n.connect 'local file.goose'\nCREATE TABLE persistent AS SELECT 7 AS n;\n.connect :memory:\nSELECT 9 AS memory_answer;\n.connect 'local file.goose'\nSELECT n FROM persistent;\n"
+        "CREATE TEMP TABLE private_rows AS SELECT 1 AS n;\n.connect {endpoint} --token-file 'test token'\nSELECT 42 AS remote_answer;\n.connect 'local dir'\nCREATE TABLE persistent USING GOOSE AS SELECT 7 AS n;\n.connect :memory:\nSELECT 9 AS memory_answer;\n.connect 'local dir'\nSELECT n FROM persistent;\n"
     );
     let output = pipe(
         command(&home.0),

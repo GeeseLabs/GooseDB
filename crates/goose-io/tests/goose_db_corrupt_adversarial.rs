@@ -12,16 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Corrupt, truncated, bit-flipped and maliciously re-sealed `.goose` inputs.
+//! Corrupt, truncated, bit-flipped and maliciously re-sealed `.goose` v3 inputs.
 //!
-//! Every test writes valid multi-stripe `.goose` v2 files through the public writer, mutates
+//! Every test writes valid multi-stripe `.goose` v3 files through the public writer, mutates
 //! the bytes, and reads them back through the local-file reader and an in-memory
 //! [`ObjectStore`]. A read must either fail with an error or return exactly the original rows.
 //! It must never panic, hang or abort on an oversized allocation.
 //!
-//! Catalog mutations decompress the rkyv catalog, overwrite fields in place, and re-seal
-//! the catalog checksum and both root copies so the corruption reaches the stripe, page and
-//! statistics decoders instead of stopping at the catalog checksum.
+//! Footer mutations decompress the rkyv footer, overwrite fields in place, and re-seal
+//! the footer checksum and 56-byte tail trailer so the corruption reaches the stripe, page and
+//! statistics decoders instead of stopping at the footer checksum.
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -37,15 +37,19 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use goose_format::catalog::VerifiedSegment;
+use goose_format::file::FILE_HEADER_BYTES;
+use goose_format::file::FILE_TRAILER_BYTES;
+use goose_format::file::FILE_VERSION;
+use goose_format::file::GooseFileView;
 use goose_io::BoxFuture;
 use goose_io::GooseColumnWriteOptions;
-use goose_io::GooseDb;
+use goose_io::GooseFile;
 use goose_io::GooseFileWriter;
 use goose_io::GooseSortKey;
 use goose_io::GooseWriteOptions;
 use goose_io::IoError;
 use goose_io::ObjectStore;
+use goose_io::SinkWriteMode;
 use goose_io::credentials::StorageCredentials;
 use goose_io::stage_scan::decode_stage_source;
 use goose_ir::DataType;
@@ -60,8 +64,8 @@ use goose_vector::Vector;
 
 /// Upper bound for one corrupted read. A decoder that loops on corrupt input trips this.
 const CASE_DEADLINE: Duration = Duration::from_secs(120);
-const ROOT_BYTES: usize = 80;
-const DATA_START: usize = 2 * ROOT_BYTES;
+const TRAILER_BYTES: usize = FILE_TRAILER_BYTES;
+const DATA_START: usize = FILE_HEADER_BYTES;
 
 // ---------------------------------------------------------------------------------------------
 // Fixtures
@@ -174,12 +178,11 @@ fn column_option(encoding: Option<&str>, compression: Option<&str>) -> GooseColu
     }
 }
 
-/// Writes a two-table `.goose` file: a multi-stripe, multi-page table with explicit encodings
-/// and a default-encoded sorted table.
+/// Writes a multi-stripe, multi-page single-table `.goose` v3 file with explicit encodings and a
+/// declared sort key.
 fn write_multi_stripe_fixture(path: &Path, rows: usize) {
     let schema = wide_schema();
     let data = wide_rows(rows);
-    let mut writer = GooseFileWriter::create(path).unwrap();
     let options = GooseWriteOptions {
         column_options: BTreeMap::from([
             ("run".into(), column_option(Some("rle"), None)),
@@ -195,51 +198,23 @@ fn write_multi_stripe_fixture(path: &Path, rows: usize) {
         page_rows: Some(128),
         ..GooseWriteOptions::default()
     };
-    let mut table = writer.begin_table("events", &schema, options, &[]).unwrap();
+    let mut writer = GooseFileWriter::create_with_options(
+        path,
+        &schema,
+        options,
+        &[GooseSortKey::asc("id")],
+        SinkWriteMode::Overwrite,
+    )
+    .unwrap();
     for chunk_start in (0..rows).step_by(250) {
         let end = (chunk_start + 250).min(rows);
         let chunk: Vec<Vec<ScalarValue>> = data
             .iter()
             .map(|column| column[chunk_start..end].to_vec())
             .collect();
-        table.write_batch(&batch(&schema, &chunk)).unwrap();
+        writer.write_batch(&batch(&schema, &chunk)).unwrap();
     }
-    assert_eq!(table.finish().unwrap(), rows as u64);
-
-    let small_schema = Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("name", DataType::Utf8, true),
-    ]);
-    let small_rows = 300;
-    let small = batch(
-        &small_schema,
-        &[
-            (0..small_rows).map(ScalarValue::Int64).collect(),
-            (0..small_rows)
-                .map(|i| {
-                    if i % 4 == 0 {
-                        ScalarValue::Null(DataType::Utf8)
-                    } else {
-                        ScalarValue::Utf8(format!("n{}", i % 6))
-                    }
-                })
-                .collect(),
-        ],
-    );
-    let mut table = writer
-        .begin_table(
-            "dims",
-            &small_schema,
-            GooseWriteOptions {
-                stripe_rows: Some(100),
-                ..GooseWriteOptions::default()
-            },
-            &[GooseSortKey::asc("id")],
-        )
-        .unwrap();
-    table.write_batch(&small).unwrap();
-    table.finish().unwrap();
-    writer.finish().unwrap();
+    assert_eq!(writer.finish().unwrap().rows, rows as u64);
 }
 
 /// A valid multi-stripe file shared by the tests.
@@ -276,17 +251,12 @@ fn tiny_fixture() -> &'static Fixture {
                 ],
             ],
         );
-        let mut writer = GooseFileWriter::create(&path).unwrap();
-        let mut table = writer
-            .begin_table("tiny", &schema, GooseWriteOptions::default(), &[])
-            .unwrap();
-        table.write_batch(&data).unwrap();
-        table.finish().unwrap();
+        let mut writer =
+            GooseFileWriter::create(&path, &schema, GooseWriteOptions::default()).unwrap();
+        writer.write_batch(&data).unwrap();
         writer.finish().unwrap();
         let bytes = std::fs::read(&path).unwrap();
-        // The stripe data fits in well under 1 KiB; the rest is the root slots, the catalog
-        // with its column summaries, and the footer.
-        let data_bytes = footer(&bytes).catalog_offset as usize - DATA_START;
+        let data_bytes = trailer(&bytes).footer_offset as usize - DATA_START;
         assert!(
             data_bytes <= 1024,
             "tiny fixture stores {data_bytes} data bytes"
@@ -386,63 +356,61 @@ fn render(batches: &[RowVector], out: &mut Vec<String>, table: &str) {
     }
 }
 
-/// Exercises every read entry point of every table: statistics, a full scan, a projected and
+/// Exercises every read entry point of the file: statistics, a full scan, a projected and
 /// filtered scan, a streaming scan, and optionally a stage-scan round trip.
-fn drain(db: &GooseDb, stage: bool) -> exn::Result<Vec<String>, IoError> {
-    let mut out = Vec::new();
-    let _ = db.storage_stats();
-    let _ = db.page_index_bytes();
-    for (name, schema) in db.tables()? {
-        let _ = db.table_sort_keys(&name);
-        let source = db.open_table(name.clone(), Some(&name))?;
-        let _ = source.prepare_statistics();
-        let _ = source.estimated_row_count();
-        let _ = source.row_count_upper_bound();
-        let _ = source.estimated_size_bytes();
-        for field in &schema.fields {
-            let _ = source.column_stats(&field.name);
-            let _ = source.integer_bounds(&field.name);
-            let _ = source.distinct_estimate(&field.name);
-        }
-
-        let (morsels, _) = source.plan_morsels(None, &[], 4_096)?;
-        let mut rows = Vec::new();
-        for morsel in &morsels {
-            render(&source.read_morsel(morsel, 1_000)?, &mut rows, &name);
-        }
-
-        let filter = goose_ir::col("id").gt(Expr::Literal(ScalarValue::Int64(10)));
-        let (morsels, _) = source.plan_morsels(Some(&[0]), std::slice::from_ref(&filter), 512)?;
-        for morsel in &morsels {
-            source.read_morsel(morsel, 97)?;
-        }
-
-        let (morsels, _) = source.plan_morsels(None, &[], 4_096)?;
-        for morsel in &morsels {
-            source.read_morsel_streaming(morsel, 333, 64 * 1024, &mut |_| Ok(true))?;
-        }
-
-        if stage && let Some(payload) = source.encode_stage_source(&[])? {
-            let remote = decode_stage_source(&name, &schema, &payload, Vec::new())?;
-            let (morsels, _) = remote.plan_morsels(None, &[], 4_096)?;
-            for morsel in &morsels {
-                remote.read_morsel(morsel, 1_000)?;
-            }
-        }
-        out.extend(rows);
+fn drain(file: &GooseFile, stage: bool) -> exn::Result<Vec<String>, IoError> {
+    let name = "events";
+    let schema = file.schema().clone();
+    let _ = file.file_bytes();
+    let _ = file.page_index_bytes();
+    let _ = file.sort_keys();
+    let source = file.open_table(name);
+    let _ = source.prepare_statistics();
+    let _ = source.estimated_row_count();
+    let _ = source.row_count_upper_bound();
+    let _ = source.estimated_size_bytes();
+    for field in &schema.fields {
+        let _ = source.column_stats(&field.name);
+        let _ = source.integer_bounds(&field.name);
+        let _ = source.distinct_estimate(&field.name);
     }
-    Ok(out)
+
+    let (morsels, _) = source.plan_morsels(None, &[], 4_096)?;
+    let mut rows = Vec::new();
+    for morsel in &morsels {
+        render(&source.read_morsel(morsel, 1_000)?, &mut rows, name);
+    }
+
+    let filter = goose_ir::col("id").gt(Expr::Literal(ScalarValue::Int64(10)));
+    let (morsels, _) = source.plan_morsels(Some(&[0]), std::slice::from_ref(&filter), 512)?;
+    for morsel in &morsels {
+        source.read_morsel(morsel, 97)?;
+    }
+
+    let (morsels, _) = source.plan_morsels(None, &[], 4_096)?;
+    for morsel in &morsels {
+        source.read_morsel_streaming(morsel, 333, 64 * 1024, &mut |_| Ok(true))?;
+    }
+
+    if stage && let Some(payload) = source.encode_stage_source(&[])? {
+        let remote = decode_stage_source(name, &schema, &payload, Vec::new())?;
+        let (morsels, _) = remote.plan_morsels(None, &[], 4_096)?;
+        for morsel in &morsels {
+            remote.read_morsel(morsel, 1_000)?;
+        }
+    }
+    Ok(rows)
 }
 
 fn read_local(path: &Path, stage: bool) -> exn::Result<Vec<String>, IoError> {
-    let db = GooseDb::inspect_location(&path.to_string_lossy(), StorageCredentials::default())?;
-    drain(&db, stage)
+    let file = GooseFile::open_location(&path.to_string_lossy(), StorageCredentials::default())?;
+    drain(&file, stage)
 }
 
 fn read_in_memory(bytes: &[u8]) -> exn::Result<Vec<String>, IoError> {
     let key = "memory/corrupt.goose";
-    let db = GooseDb::inspect_with_store(key, MemoryStore::with(key, bytes))?;
-    drain(&db, false)
+    let file = GooseFile::open_with_store(key, MemoryStore::with(key, bytes))?;
+    drain(&file, false)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -600,46 +568,21 @@ const BOTH: &[Path_] = &[Path_::Local, Path_::Memory];
 const MEMORY: &[Path_] = &[Path_::Memory];
 
 // ---------------------------------------------------------------------------------------------
-// Root and catalog helpers. The layout mirrors the documented 80-byte v2 root.
+// Trailer and footer helpers. The layout mirrors the documented 56-byte v3 FileTrailer.
 // ---------------------------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug)]
-struct RootLayout {
-    magic: usize,
-    version: usize,
-    features: usize,
-    fields: usize,
-    crc: usize,
-}
-
-const HEADER: RootLayout = RootLayout {
-    magic: 0,
-    version: 8,
-    features: 16,
-    fields: 32,
-    crc: 76,
-};
-const FOOTER: RootLayout = RootLayout {
-    magic: 72,
-    version: 60,
-    features: 44,
-    fields: 0,
-    crc: 68,
-};
-
-#[derive(Clone, Copy, Debug)]
-struct Root {
-    version: u16,
+struct RawTrailer {
+    footer_offset: u64,
+    comp_len: u32,
+    uncomp_len: u32,
+    footer_crc: u32,
     codec: u8,
-    reserved: [u8; 5],
+    reserved: u8,
+    version: u16,
     incompat: u64,
     ro_compat: u64,
-    generation: u64,
-    committed_len: u64,
-    catalog_offset: u64,
-    compressed_len: u64,
-    uncompressed_len: u64,
-    catalog_crc: u32,
+    reserved2: u32,
 }
 
 fn u64_at(bytes: &[u8], at: usize) -> u64 {
@@ -650,111 +593,88 @@ fn u32_at(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
 }
 
-impl Root {
-    fn decode(bytes: &[u8], layout: RootLayout) -> Self {
-        let field = |i: usize| u64_at(bytes, layout.fields + 8 * i);
+impl RawTrailer {
+    fn decode(bytes: &[u8]) -> Self {
         Self {
-            version: u16::from_le_bytes([bytes[layout.version], bytes[layout.version + 1]]),
-            codec: bytes[layout.version + 2],
-            reserved: bytes[layout.version + 3..layout.version + 8]
-                .try_into()
-                .unwrap(),
-            incompat: u64_at(bytes, layout.features),
-            ro_compat: u64_at(bytes, layout.features + 8),
-            generation: field(0),
-            committed_len: field(1),
-            catalog_offset: field(2),
-            compressed_len: field(3),
-            uncompressed_len: field(4),
-            catalog_crc: u32_at(bytes, layout.fields + 40),
+            footer_offset: u64_at(bytes, 0),
+            comp_len: u32_at(bytes, 8),
+            uncomp_len: u32_at(bytes, 12),
+            footer_crc: u32_at(bytes, 16),
+            codec: bytes[20],
+            reserved: bytes[21],
+            version: u16::from_le_bytes([bytes[22], bytes[23]]),
+            incompat: u64_at(bytes, 24),
+            ro_compat: u64_at(bytes, 32),
+            reserved2: u32_at(bytes, 40),
         }
     }
 
-    fn encode(&self, layout: RootLayout) -> [u8; ROOT_BYTES] {
-        let mut out = [0; ROOT_BYTES];
-        out[layout.magic..layout.magic + 8].copy_from_slice(b"GOOSEDB1");
-        out[layout.version..layout.version + 2].copy_from_slice(&self.version.to_le_bytes());
-        out[layout.version + 2] = self.codec;
-        out[layout.version + 3..layout.version + 8].copy_from_slice(&self.reserved);
-        out[layout.features..layout.features + 8].copy_from_slice(&self.incompat.to_le_bytes());
-        out[layout.features + 8..layout.features + 16]
-            .copy_from_slice(&self.ro_compat.to_le_bytes());
-        for (i, value) in [
-            self.generation,
-            self.committed_len,
-            self.catalog_offset,
-            self.compressed_len,
-            self.uncompressed_len,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let at = layout.fields + 8 * i;
-            out[at..at + 8].copy_from_slice(&value.to_le_bytes());
-        }
-        out[layout.fields + 40..layout.fields + 44]
-            .copy_from_slice(&self.catalog_crc.to_le_bytes());
-        let crc = crc32fast::hash(&out[..layout.crc]);
-        out[layout.crc..layout.crc + 4].copy_from_slice(&crc.to_le_bytes());
+    fn encode(&self) -> [u8; TRAILER_BYTES] {
+        let mut out = [0u8; TRAILER_BYTES];
+        out[0..8].copy_from_slice(&self.footer_offset.to_le_bytes());
+        out[8..12].copy_from_slice(&self.comp_len.to_le_bytes());
+        out[12..16].copy_from_slice(&self.uncomp_len.to_le_bytes());
+        out[16..20].copy_from_slice(&self.footer_crc.to_le_bytes());
+        out[20] = self.codec;
+        out[21] = self.reserved;
+        out[22..24].copy_from_slice(&self.version.to_le_bytes());
+        out[24..32].copy_from_slice(&self.incompat.to_le_bytes());
+        out[32..40].copy_from_slice(&self.ro_compat.to_le_bytes());
+        out[40..44].copy_from_slice(&self.reserved2.to_le_bytes());
+        let crc = crc32fast::hash(&out[0..44]);
+        out[44..48].copy_from_slice(&crc.to_le_bytes());
+        out[48..56].copy_from_slice(b"GOOSEDB1");
         out
     }
-
-    fn slot(&self) -> usize {
-        (self.generation.wrapping_sub(1) % 2) as usize * ROOT_BYTES
-    }
 }
 
-type RootEdit = Box<dyn Fn(&mut Root)>;
+type TrailerEdit = Box<dyn Fn(&mut RawTrailer)>;
 
-fn footer(file: &[u8]) -> Root {
-    Root::decode(&file[file.len() - ROOT_BYTES..], FOOTER)
+fn trailer(file: &[u8]) -> RawTrailer {
+    RawTrailer::decode(&file[file.len() - TRAILER_BYTES..])
 }
 
-/// Writes `root` into its header slot and as the trailing footer, re-sealing both checksums.
-fn reseal(file: &[u8], root: Root, slot: usize) -> Vec<u8> {
+/// Writes `t` as the trailing 56-byte trailer, re-sealing its trailer checksum.
+fn reseal_trailer(file: &[u8], t: RawTrailer) -> Vec<u8> {
     let mut out = file.to_vec();
     let len = out.len();
-    out[len - ROOT_BYTES..].copy_from_slice(&root.encode(FOOTER));
-    out[slot..slot + ROOT_BYTES].copy_from_slice(&root.encode(HEADER));
+    out[len - TRAILER_BYTES..].copy_from_slice(&t.encode());
     out
 }
 
-fn with_root(file: &[u8], edit: impl FnOnce(&mut Root)) -> Vec<u8> {
-    let original = footer(file);
-    let mut root = original;
-    edit(&mut root);
-    reseal(file, root, original.slot())
+fn with_trailer(file: &[u8], edit: impl FnOnce(&mut RawTrailer)) -> Vec<u8> {
+    let mut t = trailer(file);
+    edit(&mut t);
+    reseal_trailer(file, t)
 }
 
-/// Returns the uncompressed rkyv catalog of a single-generation file.
-fn catalog(file: &[u8]) -> Vec<u8> {
-    let root = footer(file);
-    let start = root.catalog_offset as usize;
-    let raw = &file[start..start + root.compressed_len as usize];
-    match root.codec {
+/// Returns the uncompressed rkyv footer of a v3 file.
+fn footer_bytes(file: &[u8]) -> Vec<u8> {
+    let t = trailer(file);
+    let start = t.footer_offset as usize;
+    let raw = &file[start..start + t.comp_len as usize];
+    match t.codec {
         0 => raw.to_vec(),
-        1 => lz4_flex::block::decompress(raw, root.uncompressed_len as usize).unwrap(),
-        other => panic!("unexpected catalog codec {other}"),
+        1 => lz4_flex::block::decompress(raw, t.uncomp_len as usize).unwrap(),
+        other => panic!("unexpected footer codec {other}"),
     }
 }
 
-/// Replaces the catalog with `archive` stored uncompressed and re-seals the catalog checksum and
-/// both root copies.
-fn with_catalog(file: &[u8], archive: &[u8]) -> Vec<u8> {
-    let mut root = footer(file);
-    let slot = root.slot();
-    let mut out = file[..root.catalog_offset as usize].to_vec();
+/// Replaces the footer with `archive` stored uncompressed and re-seals the footer checksum and
+/// 56-byte tail trailer.
+fn with_footer(file: &[u8], archive: &[u8]) -> Vec<u8> {
+    let mut t = trailer(file);
+    let mut out = file[..t.footer_offset as usize].to_vec();
     out.extend_from_slice(archive);
-    out.extend_from_slice(&[0; ROOT_BYTES]);
-    root.codec = 0;
-    root.compressed_len = archive.len() as u64;
-    root.uncompressed_len = archive.len() as u64;
-    root.catalog_crc = crc32fast::hash(archive);
-    root.committed_len = out.len() as u64;
-    reseal(&out, root, slot)
+    out.extend_from_slice(&[0; TRAILER_BYTES]);
+    t.codec = 0;
+    t.comp_len = archive.len() as u32;
+    t.uncomp_len = archive.len() as u32;
+    t.footer_crc = crc32fast::hash(archive);
+    reseal_trailer(&out, t)
 }
 
-/// One mutable scalar slot inside the catalog.
+/// One mutable scalar slot inside the footer.
 #[derive(Clone, Debug)]
 struct Slot {
     label: String,
@@ -765,7 +685,7 @@ struct Slot {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SlotKind {
-    /// Row counts for a stripe or a table.
+    /// Row counts for a stripe or the file.
     Rows,
     /// Byte offset of a physical span.
     SpanOffset,
@@ -785,117 +705,115 @@ fn sample(count: usize) -> Vec<usize> {
     picks
 }
 
-/// Compute offsets from a checked aligned copy of the same archive. Mutations
-/// target the original file bytes, never the validated references.
-fn offset<T>(segment: &VerifiedSegment, value: &T) -> usize {
-    std::ptr::from_ref(value) as usize - segment.bytes().as_ptr() as usize
+fn view_from_footer(bytes: &[u8]) -> GooseFileView {
+    GooseFileView::from_footer_bytes(bytes, u64::MAX / 2).unwrap()
 }
 
-fn catalog_slots(bytes: &[u8]) -> Vec<Slot> {
+/// Compute offsets from a checked aligned copy of the same archive. Mutations
+/// target the original file bytes, never the validated references.
+fn offset<T>(view: &GooseFileView, value: &T) -> usize {
+    std::ptr::from_ref(value) as usize - view.raw_footer_bytes().as_ptr() as usize
+}
+
+fn footer_slots(bytes: &[u8]) -> Vec<Slot> {
     use SlotKind::*;
-    let segment = VerifiedSegment::new(Bytes::copy_from_slice(bytes)).unwrap();
+    let view = view_from_footer(bytes);
+    let archived = view.archived_footer();
     let mut slots = Vec::new();
     macro_rules! scalar {
         ($field:expr, $label:expr, $kind:expr) => {{
             let value = &$field;
             slots.push(Slot {
                 label: $label,
-                at: offset(&segment, value),
+                at: offset(&view, value),
                 width: size_of_val(value),
                 kind: $kind,
             });
         }};
     }
-    for (t, table) in segment.snapshot_tables().unwrap().iter().enumerate() {
-        let prefix = format!("table{t}");
-        scalar!(table.total_rows, format!("{prefix}.total_rows"), Rows);
+    let prefix = "file";
+    scalar!(archived.total_rows, format!("{prefix}.total_rows"), Rows);
+    scalar!(
+        archived.total_storage_bytes,
+        format!("{prefix}.total_storage_bytes"),
+        Other
+    );
+    for (i, summary) in archived.column_summaries.iter().enumerate() {
         scalar!(
-            table.next_stripe_id,
-            format!("{prefix}.next_stripe_id"),
+            summary.null_count,
+            format!("{prefix}.summary[{i}].null_count"),
             Other
         );
-        scalar!(
-            table.total_storage_bytes,
-            format!("{prefix}.total_storage_bytes"),
-            Other
-        );
-        for (i, summary) in table.column_summaries.iter().enumerate() {
-            scalar!(
-                summary.null_count,
-                format!("{prefix}.summary[{i}].null_count"),
-                Other
-            );
-            for (key, bytes) in [
-                ("min", &summary.min_scalar),
-                ("max", &summary.max_scalar),
-                ("hll", &summary.hll_registers),
-            ] {
-                for j in sample(bytes.len()) {
-                    scalar!(bytes[j], format!("{prefix}.summary[{i}].{key}[{j}]"), Other);
-                }
+        for (key, bytes) in [
+            ("min", &summary.min_scalar),
+            ("max", &summary.max_scalar),
+            ("hll", &summary.hll_registers),
+        ] {
+            for j in sample(bytes.len()) {
+                scalar!(bytes[j], format!("{prefix}.summary[{i}].{key}[{j}]"), Other);
             }
         }
-        let b = &table.stripes;
-        scalar!(b.num_columns, format!("{prefix}.num_columns"), Other);
-        macro_rules! vector {
-            ($field:ident,$kind:expr) => {
-                for i in sample(b.$field.len()) {
-                    scalar!(
-                        b.$field[i],
-                        format!("{prefix}.{}[{i}]", stringify!($field)),
-                        $kind
-                    );
-                }
-            };
-        }
-        vector!(stripe_ids, Other);
-        vector!(stripe_rows, Rows);
-        vector!(uncompressed_len, Other);
-        vector!(logical_bytes, Other);
-        vector!(null_count, Other);
-        vector!(distinct_kind, Other);
-        vector!(distinct_value, Other);
-        vector!(paged_data_offset, SpanOffset);
-        vector!(paged_data_len, SpanLen);
-        vector!(paged_page_count, PageCount);
-        vector!(paged_physical_type, Other);
-        for (key, pool) in [("min", &b.min_scalars), ("max", &b.max_scalars)] {
-            for i in sample(pool.offsets.len()) {
+    }
+    let b = &archived.stripes;
+    scalar!(b.num_columns, format!("{prefix}.num_columns"), Other);
+    macro_rules! vector {
+        ($field:ident,$kind:expr) => {
+            for i in sample(b.$field.len()) {
                 scalar!(
-                    pool.offsets[i],
-                    format!("{prefix}.{key}.offsets[{i}]"),
-                    Other
+                    b.$field[i],
+                    format!("{prefix}.{}[{i}]", stringify!($field)),
+                    $kind
                 );
             }
-            for i in sample(pool.data.len()) {
-                scalar!(pool.data[i], format!("{prefix}.{key}.data[{i}]"), Other);
-            }
-        }
-        let mut span_slots = |span: &goose_format::stripe::ArchivedBlockSpan, name: String| {
-            scalar!(span.offset, format!("{name}.offset"), SpanOffset);
-            scalar!(
-                span.compressed_len,
-                format!("{name}.compressed_len"),
-                SpanLen
-            );
-            scalar!(
-                span.uncompressed_len,
-                format!("{name}.uncompressed_len"),
-                SpanLen
-            );
-            scalar!(span.crc32, format!("{name}.crc32"), Other);
         };
-        for i in sample(b.paged_page_index.len()) {
-            span_slots(&b.paged_page_index[i], format!("{prefix}.page_index[{i}]"));
+    }
+    vector!(stripe_ids, Other);
+    vector!(stripe_rows, Rows);
+    vector!(uncompressed_len, Other);
+    vector!(logical_bytes, Other);
+    vector!(null_count, Other);
+    vector!(distinct_kind, Other);
+    vector!(distinct_value, Other);
+    vector!(paged_data_offset, SpanOffset);
+    vector!(paged_data_len, SpanLen);
+    vector!(paged_page_count, PageCount);
+    vector!(paged_physical_type, Other);
+    for (key, pool) in [("min", &b.min_scalars), ("max", &b.max_scalars)] {
+        for i in sample(pool.offsets.len()) {
+            scalar!(
+                pool.offsets[i],
+                format!("{prefix}.{key}.offsets[{i}]"),
+                Other
+            );
         }
-        for (key, spans) in [
-            ("dict", &b.dict_spans),
-            ("fsst", &b.fsst_spans),
-            ("zstd", &b.zstd_dict_spans),
-        ] {
-            for i in sample(spans.len()) {
-                span_slots(&spans[i].span, format!("{prefix}.{key}[{i}]"));
-            }
+        for i in sample(pool.data.len()) {
+            scalar!(pool.data[i], format!("{prefix}.{key}.data[{i}]"), Other);
+        }
+    }
+    let mut span_slots = |span: &goose_format::stripe::ArchivedBlockSpan, name: String| {
+        scalar!(span.offset, format!("{name}.offset"), SpanOffset);
+        scalar!(
+            span.compressed_len,
+            format!("{name}.compressed_len"),
+            SpanLen
+        );
+        scalar!(
+            span.uncompressed_len,
+            format!("{name}.uncompressed_len"),
+            SpanLen
+        );
+        scalar!(span.crc32, format!("{name}.crc32"), Other);
+    };
+    for i in sample(b.paged_page_index.len()) {
+        span_slots(&b.paged_page_index[i], format!("{prefix}.page_index[{i}]"));
+    }
+    for (key, spans) in [
+        ("dict", &b.dict_spans),
+        ("fsst", &b.fsst_spans),
+        ("zstd", &b.zstd_dict_spans),
+    ] {
+        for i in sample(spans.len()) {
+            span_slots(&spans[i].span, format!("{prefix}.{key}[{i}]"));
         }
     }
     slots
@@ -960,7 +878,7 @@ fn hostile_values(slot: &Slot, original: u64, file_len: u64) -> Vec<(u64, Expect
 #[test]
 fn valid_fixtures_round_trip_through_every_reader() {
     let fixture = fixture();
-    assert_eq!(fixture.expected.len(), 1_500 + 300);
+    assert_eq!(fixture.expected.len(), 1_500);
     assert!(
         fixture
             .expected
@@ -971,8 +889,8 @@ fn valid_fixtures_round_trip_through_every_reader() {
     assert_eq!(tiny.expected.len(), 5);
 
     // The fixture must cover several stripes, paged columns and page indexes.
-    let archive = catalog(&fixture.bytes);
-    let slots = catalog_slots(&archive);
+    let archive = footer_bytes(&fixture.bytes);
+    let slots = footer_slots(&archive);
     for needle in [
         "stripe_rows[2]",
         "page_index",
@@ -981,18 +899,18 @@ fn valid_fixtures_round_trip_through_every_reader() {
     ] {
         assert!(
             slots.iter().any(|slot| slot.label.contains(needle)),
-            "fixture catalog lacks {needle}: {:?}",
+            "fixture footer lacks {needle}: {:?}",
             slots.iter().map(|s| &s.label).collect::<Vec<_>>()
         );
     }
     let db_dir = TestDir::new("stats");
     let path = db_dir.file("stats.goose");
     std::fs::write(&path, fixture.bytes.as_slice()).unwrap();
-    let db =
-        GooseDb::inspect_location(&path.to_string_lossy(), StorageCredentials::default()).unwrap();
-    assert_eq!(db.format_version(), 2);
-    assert!(db.page_index_bytes() > 0);
-    assert!(db.storage_stats().stripes >= 3 + 3);
+    let file =
+        GooseFile::open_location(&path.to_string_lossy(), StorageCredentials::default()).unwrap();
+    assert_eq!(file.format_version(), FILE_VERSION);
+    assert!(file.page_index_bytes() > 0);
+    assert!(file.view().num_stripes() >= 3);
 }
 
 #[test]
@@ -1000,7 +918,7 @@ fn truncation_at_every_offset_is_rejected() {
     let mut report = Report::default();
     for (name, fixture) in [("tiny", tiny_fixture()), ("multi", fixture())] {
         let bytes = &fixture.bytes;
-        let root = footer(bytes);
+        let t = trailer(bytes);
         // Every prefix through the in-memory store, including zero bytes and a partial magic.
         for len in 0..bytes.len() {
             report.check_against(
@@ -1012,24 +930,22 @@ fn truncation_at_every_offset_is_rejected() {
             );
         }
         // Critical boundaries and a stride through the local-file reader.
-        let catalog = root.catalog_offset as usize;
+        let f_off = t.footer_offset as usize;
         let mut cuts = vec![
             0,
             1,
             4,
             7,
             8,
-            ROOT_BYTES - 1,
-            ROOT_BYTES,
             DATA_START - 1,
             DATA_START,
             DATA_START + 1,
-            (DATA_START + catalog) / 2,
-            catalog - 1,
-            catalog,
-            catalog + 1,
-            bytes.len() - ROOT_BYTES - 1,
-            bytes.len() - ROOT_BYTES,
+            (DATA_START + f_off) / 2,
+            f_off - 1,
+            f_off,
+            f_off + 1,
+            bytes.len() - TRAILER_BYTES - 1,
+            bytes.len() - TRAILER_BYTES,
             bytes.len() - 8,
             bytes.len() - 1,
         ];
@@ -1045,23 +961,23 @@ fn truncation_at_every_offset_is_rejected() {
                 &fixture.expected,
             );
         }
-        // Removing the committed footer but keeping the length (zeroed tail).
+        // Removing the committed trailer but keeping the length (zeroed tail).
         let mut zeroed = bytes.to_vec();
         let len = zeroed.len();
-        zeroed[len - ROOT_BYTES..].fill(0);
+        zeroed[len - TRAILER_BYTES..].fill(0);
         report.check_against(
-            &format!("{name} zeroed footer"),
+            &format!("{name} zeroed trailer"),
             zeroed,
             Expect::Error,
             BOTH,
             &fixture.expected,
         );
-        // Removing the catalog bytes but keeping the footer.
-        let mut no_catalog = bytes[..catalog].to_vec();
-        no_catalog.extend_from_slice(&bytes[len - ROOT_BYTES..]);
+        // Removing the footer bytes but keeping the trailer.
+        let mut no_footer = bytes[..f_off].to_vec();
+        no_footer.extend_from_slice(&bytes[len - TRAILER_BYTES..]);
         report.check_against(
-            &format!("{name} catalog removed"),
-            no_catalog,
+            &format!("{name} footer removed"),
+            no_footer,
             Expect::Error,
             BOTH,
             &fixture.expected,
@@ -1081,23 +997,23 @@ fn truncation_at_every_offset_is_rejected() {
 }
 
 #[test]
-fn trailing_garbage_never_changes_committed_rows() {
+fn trailing_garbage_is_rejected() {
     let fixture = fixture();
     let mut report = Report::default();
-    for extra in [1usize, 7, ROOT_BYTES, 4_096, 70_000] {
+    for extra in [1usize, 7, TRAILER_BYTES, 4_096, 70_000] {
         let mut bytes = fixture.bytes.to_vec();
         bytes.extend((0..extra).map(|i| (i * 31 + 7) as u8));
         report.check(
             &format!("{extra} trailing bytes"),
             bytes,
-            Expect::ErrorOrOriginal,
+            Expect::Error,
             BOTH,
         );
     }
-    // A stale copy of the footer appended past the committed length.
+    // A duplicated copy of the trailer appended past EOF.
     let mut bytes = fixture.bytes.to_vec();
-    bytes.extend_from_slice(&fixture.bytes[fixture.bytes.len() - ROOT_BYTES..]);
-    report.check("duplicated footer", bytes, Expect::ErrorOrOriginal, BOTH);
+    bytes.extend_from_slice(&fixture.bytes[fixture.bytes.len() - TRAILER_BYTES..]);
+    report.check("duplicated trailer", bytes, Expect::Error, BOTH);
     report.finish("trailing garbage");
 }
 
@@ -1106,19 +1022,19 @@ fn bit_flips_are_detected_or_harmless() {
     let mut report = Report::default();
     for (name, fixture) in [("tiny", tiny_fixture()), ("multi", fixture())] {
         let bytes = &fixture.bytes;
-        let root = footer(bytes);
-        let catalog = root.catalog_offset as usize;
+        let t = trailer(bytes);
+        let f_off = t.footer_offset as usize;
         let len = bytes.len();
         let mut positions: Vec<usize> = (0..DATA_START).collect();
-        positions.extend(catalog.saturating_sub(16)..len);
+        positions.extend(f_off.saturating_sub(16)..len);
         // Data and page-index bytes: a stride plus a seeded scatter.
-        positions.extend((DATA_START..catalog).step_by(if len > 4_096 { 37 } else { 1 }));
+        positions.extend((DATA_START..f_off).step_by(if len > 4_096 { 37 } else { 1 }));
         let mut state = 0x005E_ED0F_C0DE_u64;
         for _ in 0..400 {
             state = state
                 .wrapping_mul(6_364_136_223_846_793_005)
                 .wrapping_add(1);
-            positions.push(DATA_START + (state >> 17) as usize % (catalog - DATA_START));
+            positions.push(DATA_START + (state >> 17) as usize % (f_off - DATA_START));
         }
         positions.sort_unstable();
         positions.dedup();
@@ -1132,7 +1048,7 @@ fn bit_flips_are_detected_or_harmless() {
                 MEMORY,
                 &fixture.expected,
             );
-            if n % 5 == 0 || at < DATA_START || at >= len - ROOT_BYTES {
+            if n % 5 == 0 || at < DATA_START || at >= len - TRAILER_BYTES {
                 report.check_against(
                     &format!("{name} bit {} of byte {at}", n % 8),
                     flipped,
@@ -1151,148 +1067,126 @@ fn magic_version_feature_and_checksum_corruption_is_rejected() {
     let fixture = fixture();
     let bytes: &[u8] = &fixture.bytes;
     let len = bytes.len();
-    let slot = footer(bytes).slot();
     let mut report = Report::default();
 
-    // Flipped magic in both root copies.
+    // Flipped magic in header and trailer.
     for at in 0..8 {
         let mut flipped = bytes.to_vec();
-        flipped[slot + at] ^= 0x20;
+        flipped[at] ^= 0x20;
         flipped[len - 8 + at] ^= 0x20;
         report.check(&format!("magic byte {at}"), flipped, Expect::Error, BOTH);
     }
-    // Wrong magic family with correct checksums elsewhere.
+    // Wrong magic family.
     let mut foreign = bytes.to_vec();
-    foreign[slot..slot + 8].copy_from_slice(b"PAR1PAR1");
+    foreign[0..8].copy_from_slice(b"PAR1PAR1");
     foreign[len - 8..].copy_from_slice(b"PAR1PAR1");
     report.check("foreign magic", foreign, Expect::Error, BOTH);
-    // Root checksums alone.
+    // Trailer checksum alone.
     let mut bad_crc = bytes.to_vec();
-    bad_crc[slot + 76] ^= 0xFF;
-    bad_crc[len - ROOT_BYTES + 68] ^= 0xFF;
-    report.check("root crc", bad_crc, Expect::Error, BOTH);
+    bad_crc[len - TRAILER_BYTES + 44] ^= 0xFF;
+    report.check("trailer crc", bad_crc, Expect::Error, BOTH);
 
-    // Re-sealed roots with unsupported or inconsistent contents. Each root copy carries a
-    // valid checksum, so the reader must reject the decoded values themselves.
-    let reseal_cases: Vec<(&str, RootEdit)> = vec![
-        ("version 0", Box::new(|r: &mut Root| r.version = 0)),
-        ("version 1", Box::new(|r: &mut Root| r.version = 1)),
+    // Re-sealed trailers with unsupported or inconsistent contents.
+    let reseal_cases: Vec<(&str, TrailerEdit)> = vec![
+        ("version 0", Box::new(|t: &mut RawTrailer| t.version = 0)),
+        ("version 2", Box::new(|t: &mut RawTrailer| t.version = 2)),
+        ("version 3", Box::new(|t: &mut RawTrailer| t.version = 3)),
         (
             "version u16::MAX",
-            Box::new(|r: &mut Root| r.version = u16::MAX),
+            Box::new(|t: &mut RawTrailer| t.version = u16::MAX),
         ),
-        ("catalog codec 2", Box::new(|r: &mut Root| r.codec = 2)),
-        ("catalog codec 255", Box::new(|r: &mut Root| r.codec = 255)),
-        ("reserved byte", Box::new(|r: &mut Root| r.reserved[2] = 1)),
-        ("incompat bit 0", Box::new(|r: &mut Root| r.incompat = 1)),
+        ("footer codec 2", Box::new(|t: &mut RawTrailer| t.codec = 2)),
+        (
+            "footer codec 255",
+            Box::new(|t: &mut RawTrailer| t.codec = 255),
+        ),
+        (
+            "reserved byte",
+            Box::new(|t: &mut RawTrailer| t.reserved = 1),
+        ),
+        (
+            "reserved2 dword",
+            Box::new(|t: &mut RawTrailer| t.reserved2 = 1),
+        ),
+        (
+            "incompat bit 0",
+            Box::new(|t: &mut RawTrailer| t.incompat = 1),
+        ),
         (
             "incompat all bits",
-            Box::new(|r: &mut Root| r.incompat = u64::MAX),
-        ),
-        ("generation 0", Box::new(|r: &mut Root| r.generation = 0)),
-        (
-            "committed_len 0",
-            Box::new(|r: &mut Root| r.committed_len = 0),
+            Box::new(|t: &mut RawTrailer| t.incompat = u64::MAX),
         ),
         (
-            "committed_len past end",
-            Box::new(move |r: &mut Root| r.committed_len = len as u64 + 1),
+            "footer_offset 0",
+            Box::new(|t: &mut RawTrailer| t.footer_offset = 0),
         ),
         (
-            "committed_len u64::MAX",
-            Box::new(|r: &mut Root| r.committed_len = u64::MAX),
+            "footer_offset inside header",
+            Box::new(|t: &mut RawTrailer| t.footer_offset = DATA_START as u64 - 1),
         ),
         (
-            "catalog_offset 0",
-            Box::new(|r: &mut Root| r.catalog_offset = 0),
+            "footer_offset u64::MAX",
+            Box::new(|t: &mut RawTrailer| t.footer_offset = u64::MAX),
         ),
         (
-            "catalog_offset inside root slots",
-            Box::new(|r: &mut Root| r.catalog_offset = DATA_START as u64 - 1),
+            "footer offset+len wraps",
+            Box::new(|t: &mut RawTrailer| {
+                t.footer_offset = u64::MAX - 10;
+                t.comp_len = 100;
+            }),
+        ),
+        ("comp_len 0", Box::new(|t: &mut RawTrailer| t.comp_len = 0)),
+        (
+            "comp_len u32::MAX",
+            Box::new(|t: &mut RawTrailer| t.comp_len = u32::MAX),
         ),
         (
-            "catalog_offset u64::MAX",
-            Box::new(|r: &mut Root| r.catalog_offset = u64::MAX),
-        ),
-        (
-            "catalog offset+len wraps",
-            Box::new(|r: &mut Root| {
-                r.catalog_offset = u64::MAX - 10;
-                r.compressed_len = 100;
+            "footer shifted left",
+            Box::new(|t: &mut RawTrailer| {
+                t.footer_offset -= 8;
+                t.comp_len += 8;
             }),
         ),
         (
-            "compressed_len 0",
-            Box::new(|r: &mut Root| r.compressed_len = 0),
+            "uncomp_len 0",
+            Box::new(|t: &mut RawTrailer| t.uncomp_len = 0),
         ),
         (
-            "compressed_len u64::MAX",
-            Box::new(|r: &mut Root| r.compressed_len = u64::MAX),
+            "uncomp_len u32::MAX",
+            Box::new(|t: &mut RawTrailer| t.uncomp_len = u32::MAX),
         ),
         (
-            "compressed_len shifted with matching committed_len",
-            Box::new(|r: &mut Root| {
-                r.catalog_offset -= 8;
-                r.compressed_len += 8;
-            }),
+            "uncomp_len above 64 MiB limit",
+            Box::new(|t: &mut RawTrailer| t.uncomp_len = (64 << 20) + 1),
         ),
         (
-            "uncompressed_len 0",
-            Box::new(|r: &mut Root| r.uncompressed_len = 0),
+            "uncomp_len at 64 MiB limit",
+            Box::new(|t: &mut RawTrailer| t.uncomp_len = 64 << 20),
         ),
         (
-            "uncompressed_len u64::MAX",
-            Box::new(|r: &mut Root| r.uncompressed_len = u64::MAX),
+            "uncomp_len off by one",
+            Box::new(|t: &mut RawTrailer| t.uncomp_len += 1),
         ),
         (
-            "uncompressed_len above catalog limit",
-            Box::new(|r: &mut Root| r.uncompressed_len = (64 << 20) + 1),
+            "footer crc",
+            Box::new(|t: &mut RawTrailer| t.footer_crc ^= 1),
         ),
         (
-            "uncompressed_len at catalog limit",
-            Box::new(|r: &mut Root| r.uncompressed_len = 64 << 20),
-        ),
-        (
-            "uncompressed_len off by one",
-            Box::new(|r: &mut Root| r.uncompressed_len += 1),
-        ),
-        ("catalog crc", Box::new(|r: &mut Root| r.catalog_crc ^= 1)),
-        (
-            "lz4 codec over plain catalog",
-            Box::new(|r: &mut Root| {
-                r.codec = 1 - r.codec.min(1);
+            "lz4 codec over plain footer",
+            Box::new(|t: &mut RawTrailer| {
+                t.codec = 1 - t.codec.min(1);
             }),
         ),
     ];
     for (name, edit) in &reseal_cases {
-        report.check(name, with_root(bytes, edit), Expect::Error, BOTH);
+        report.check(name, with_trailer(bytes, edit), Expect::Error, BOTH);
     }
 
-    // A valid root written into the slot reserved for the other generation parity.
-    let root = footer(bytes);
-    let mut misplaced = bytes.to_vec();
-    misplaced[..DATA_START].fill(0);
-    let other = ROOT_BYTES - slot;
-    misplaced[other..other + ROOT_BYTES].copy_from_slice(&root.encode(HEADER));
-    misplaced[len - ROOT_BYTES..].copy_from_slice(&[0; ROOT_BYTES]);
-    report.check("root in wrong slot", misplaced, Expect::Error, BOTH);
-    // A header root that disagrees with the footer.
-    let mut disagree = bytes.to_vec();
-    let mut newer = root;
-    newer.generation += 2;
-    disagree[slot..slot + ROOT_BYTES].copy_from_slice(&newer.encode(HEADER));
-    report.check(
-        "header and footer disagree",
-        disagree,
-        Expect::ErrorOrOriginal,
-        BOTH,
-    );
-    // Header copy destroyed, footer intact: local reads need a header, remote reads may
-    // recover from the footer.
+    // Front header destroyed: local reads check header; remote reads may still open from tail.
     let mut no_header = bytes.to_vec();
     no_header[..DATA_START].fill(0xAA);
     report.check(
-        "header slots destroyed",
+        "front header destroyed",
         no_header,
         Expect::ErrorOrOriginal,
         BOTH,
@@ -1300,30 +1194,25 @@ fn magic_version_feature_and_checksum_corruption_is_rejected() {
     // Unknown read-only-compatible features still allow reads.
     report.check(
         "unknown ro-compat feature",
-        with_root(bytes, |r| r.ro_compat = 1 << 63),
+        with_trailer(bytes, |t| t.ro_compat = 1 << 63),
         Expect::ErrorOrOriginal,
         BOTH,
     );
-    report.finish("root corruption");
+    report.finish("trailer corruption");
 
     // Unknown read-only-compatible features must keep returning the original rows.
-    let compat = with_root(bytes, |r| r.ro_compat = 1 << 40);
+    let compat = with_trailer(bytes, |t| t.ro_compat = 1 << 40);
     assert_eq!(read_in_memory(&compat).unwrap(), fixture.expected);
 }
 
 #[test]
-fn resealed_catalog_garbage_is_rejected() {
+fn resealed_footer_garbage_is_rejected() {
     let fixture = fixture();
     let bytes: &[u8] = &fixture.bytes;
-    let archive = catalog(bytes);
+    let archive = footer_bytes(bytes);
     let mut report = Report::default();
-    // An empty, a random and a truncated catalog that each pass the catalog checksum.
-    report.check(
-        "empty catalog",
-        with_catalog(bytes, &[]),
-        Expect::Error,
-        BOTH,
-    );
+    // An empty, a random and a truncated footer that each pass the footer checksum.
+    report.check("empty footer", with_footer(bytes, &[]), Expect::Error, BOTH);
     let mut state = 0x00DD_BA11_u64;
     let random: Vec<u8> = (0..512)
         .map(|_| {
@@ -1334,8 +1223,8 @@ fn resealed_catalog_garbage_is_rejected() {
         })
         .collect();
     report.check(
-        "random catalog",
-        with_catalog(bytes, &random),
+        "random footer",
+        with_footer(bytes, &random),
         Expect::Error,
         BOTH,
     );
@@ -1348,47 +1237,46 @@ fn resealed_catalog_garbage_is_rejected() {
         archive.len() - 4,
     ] {
         report.check(
-            &format!("catalog truncated to {cut}"),
-            with_catalog(bytes, &archive[..cut]),
+            &format!("footer truncated to {cut}"),
+            with_footer(bytes, &archive[..cut]),
             Expect::Error,
             BOTH,
         );
     }
-    let segment = VerifiedSegment::new(Bytes::copy_from_slice(&archive)).unwrap();
-    let table = &segment.snapshot_tables().unwrap()[0];
-    let fields = offset(&segment, &table.schema.fields);
-    let tag = offset(&segment, &table.schema.fields[0].physical_type);
-    let name = table.name.as_str().as_ptr() as usize - segment.bytes().as_ptr() as usize;
+    let view = view_from_footer(&archive);
+    let archived = view.archived_footer();
+    let fields = offset(&view, &archived.schema.fields);
+    let tag = offset(&view, &archived.schema.fields[0].physical_type);
+    let name = archived.schema.fields[0].name.as_str().as_ptr() as usize
+        - view.raw_footer_bytes().as_ptr() as usize;
     for (label, at, data) in [
-        ("identifier", 0, b"XXXX".as_slice()),
         (
             "out of bounds relative pointer",
             fields,
-            &i32::MAX.to_le_bytes(),
+            &i32::MAX.to_le_bytes()[..],
         ),
         ("huge field count", fields + 4, &u32::MAX.to_le_bytes()),
         ("invalid physical type", tag, &[255]),
-        ("invalid UTF-8", name, &[255]),
-        ("huge stripe count", 8, &u32::MAX.to_le_bytes()),
+        ("invalid UTF-8", name, &[0x80]),
     ] {
         let mut mutated = archive.clone();
         mutated[at..at + data.len()].copy_from_slice(data);
-        report.check(label, with_catalog(bytes, &mutated), Expect::Error, BOTH);
+        report.check(label, with_footer(bytes, &mutated), Expect::Error, BOTH);
     }
-    // Unchanged catalog re-sealed uncompressed still reads the original rows.
+    // Unchanged footer re-sealed uncompressed still reads the original rows.
     report.check(
-        "re-sealed catalog",
-        with_catalog(bytes, &archive),
+        "re-sealed footer",
+        with_footer(bytes, &archive),
         Expect::ErrorOrOriginal,
         BOTH,
     );
-    report.finish("catalog garbage");
+    report.finish("footer garbage");
     assert_eq!(
-        read_in_memory(&with_catalog(bytes, &archive)).unwrap(),
+        read_in_memory(&with_footer(bytes, &archive)).unwrap(),
         fixture.expected
     );
 
-    // Seeded multi-byte mutations of the re-sealed catalog never panic.
+    // Seeded multi-byte mutations of the re-sealed footer never panic.
     let mut report = Report::default();
     for i in 0..300usize {
         let mut mutated = archive.clone();
@@ -1396,25 +1284,25 @@ fn resealed_catalog_garbage_is_rejected() {
             state = state
                 .wrapping_mul(6_364_136_223_846_793_005)
                 .wrapping_add(1);
-            let at = 8 + (state >> 20) as usize % (mutated.len() - 8);
+            let at = (state >> 20) as usize % mutated.len();
             mutated[at] ^= (state >> 7) as u8 | 1;
         }
         report.check(
-            &format!("catalog mutation {i}"),
-            with_catalog(bytes, &mutated),
+            &format!("footer mutation {i}"),
+            with_footer(bytes, &mutated),
             Expect::NoPanic,
             if i % 10 == 0 { BOTH } else { MEMORY },
         );
     }
-    report.finish("catalog mutations");
+    report.finish("footer mutations");
 }
 
 #[test]
 fn out_of_bounds_overlapping_and_overflowing_spans_are_rejected() {
     let fixture = fixture();
     let bytes: &[u8] = &fixture.bytes;
-    let archive = catalog(bytes);
-    let slots = catalog_slots(&archive);
+    let archive = footer_bytes(bytes);
+    let slots = footer_slots(&archive);
     let file_len = bytes.len() as u64;
     let mut report = Report::default();
     for slot in &slots {
@@ -1424,13 +1312,13 @@ fn out_of_bounds_overlapping_and_overflowing_spans_are_rejected() {
             write_slot(&mut mutated, slot, value);
             report.check(
                 &format!("{} = {value:#x} (was {original:#x})", slot.label),
-                with_catalog(bytes, &mutated),
+                with_footer(bytes, &mutated),
                 expect,
                 MEMORY,
             );
         }
     }
-    report.finish("catalog slots (memory)");
+    report.finish("footer slots (memory)");
 
     // Local-file reads of the span-shaped slots, plus targeted overlaps.
     let mut report = Report::default();
@@ -1444,20 +1332,21 @@ fn out_of_bounds_overlapping_and_overflowing_spans_are_rejected() {
             write_slot(&mut mutated, slot, value);
             report.check(
                 &format!("{} = {value:#x} (was {original:#x})", slot.label),
-                with_catalog(bytes, &mutated),
+                with_footer(bytes, &mutated),
                 expect,
                 &[Path_::Local],
             );
         }
     }
     // Overlapping spans: point every paged column chunk of the first stripe at the first one,
-    // and point a page index at the catalog and at the root slots.
-    let segment = VerifiedSegment::new(Bytes::copy_from_slice(&archive)).unwrap();
-    let stripes = &segment.snapshot_tables().unwrap()[0].stripes;
+    // and point a page index at the footer and at the front header.
+    let view = view_from_footer(&archive);
+    let archived = view.archived_footer();
+    let stripes = &archived.stripes;
     if !stripes.paged_data_offset.is_empty() {
         let n = stripes.paged_data_offset.len();
-        let offsets = offset(&segment, &stripes.paged_data_offset[0]);
-        let lens = offset(&segment, &stripes.paged_data_len[0]);
+        let offsets = offset(&view, &stripes.paged_data_offset[0]);
+        let lens = offset(&view, &stripes.paged_data_len[0]);
         let mut overlap = archive.clone();
         let first = u64_at(&archive, offsets);
         let first_len = u64_at(&archive, lens);
@@ -1467,7 +1356,7 @@ fn out_of_bounds_overlapping_and_overflowing_spans_are_rejected() {
         }
         report.check(
             "all paged chunks alias the first",
-            with_catalog(bytes, &overlap),
+            with_footer(bytes, &overlap),
             Expect::NoPanic,
             BOTH,
         );
@@ -1476,15 +1365,15 @@ fn out_of_bounds_overlapping_and_overflowing_spans_are_rejected() {
         shifted[offsets..offsets + 8].copy_from_slice(&(first + half).to_le_bytes());
         report.check(
             "paged chunk starts mid-chunk",
-            with_catalog(bytes, &shifted),
+            with_footer(bytes, &shifted),
             Expect::Error,
             BOTH,
         );
         for (name, target, len) in [
-            ("paged chunk inside root slots", 0u64, first_len),
+            ("paged chunk inside front header", 0u64, first_len),
             (
-                "paged chunk overlapping the catalog",
-                footer(bytes).catalog_offset - 4,
+                "paged chunk overlapping the footer",
+                trailer(bytes).footer_offset - 4,
                 first_len,
             ),
             ("paged chunk offset+len wraps", u64::MAX - 3, 64),
@@ -1492,37 +1381,37 @@ fn out_of_bounds_overlapping_and_overflowing_spans_are_rejected() {
             let mut moved = archive.clone();
             moved[offsets..offsets + 8].copy_from_slice(&target.to_le_bytes());
             moved[lens..lens + 8].copy_from_slice(&len.to_le_bytes());
-            report.check(name, with_catalog(bytes, &moved), Expect::Error, BOTH);
+            report.check(name, with_footer(bytes, &moved), Expect::Error, BOTH);
         }
     }
     if !stripes.paged_page_index.is_empty() {
-        let catalog_offset = footer(bytes).catalog_offset;
-        for (name, offset, len) in [
-            ("page index inside root slots", 0u64, 64u32),
-            ("page index over the catalog", catalog_offset, 64),
+        let f_off = trailer(bytes).footer_offset;
+        for (name, off, len) in [
+            ("page index inside front header", 0u64, 64u32),
+            ("page index over the footer", f_off, 64),
             ("page index offset+len wraps", u64::MAX - 7, 64),
             ("page index absurd length", DATA_START as u64, u32::MAX),
         ] {
             let mut moved = archive.clone();
             for entry in stripes.paged_page_index.iter() {
-                let span = self::offset(&segment, &entry.offset);
-                moved[span..span + 8].copy_from_slice(&offset.to_le_bytes());
+                let span = self::offset(&view, &entry.offset);
+                moved[span..span + 8].copy_from_slice(&off.to_le_bytes());
                 moved[span + 8..span + 12].copy_from_slice(&len.to_le_bytes());
                 moved[span + 12..span + 16].copy_from_slice(&len.to_le_bytes());
             }
-            report.check(name, with_catalog(bytes, &moved), Expect::Error, BOTH);
+            report.check(name, with_footer(bytes, &moved), Expect::Error, BOTH);
         }
     }
-    report.finish("catalog spans (local)");
+    report.finish("footer spans (local)");
 }
 
 #[test]
 fn absurd_row_count_metadata_on_tiny_file() {
     let tiny = tiny_fixture();
     let bytes: &[u8] = &tiny.bytes;
-    assert!(footer(bytes).catalog_offset as usize - DATA_START <= 1024);
-    let archive = catalog(bytes);
-    let slots = catalog_slots(&archive);
+    assert!(trailer(bytes).footer_offset as usize - DATA_START <= 1024);
+    let archive = footer_bytes(bytes);
+    let slots = footer_slots(&archive);
     let mut report = Report::default();
     for claimed in [3_000_000_000u64, 1 << 40, u64::MAX / 2, u64::MAX] {
         for slot in slots.iter().filter(|slot| slot.kind == SlotKind::Rows) {
@@ -1530,7 +1419,7 @@ fn absurd_row_count_metadata_on_tiny_file() {
             write_slot(&mut mutated, slot, claimed);
             report.check_against(
                 &format!("{} claims {claimed} rows", slot.label),
-                with_catalog(bytes, &mutated),
+                with_footer(bytes, &mutated),
                 Expect::Error,
                 BOTH,
                 &tiny.expected,
@@ -1548,7 +1437,7 @@ fn absurd_row_count_metadata_on_tiny_file() {
         }
         report.check_against(
             &format!("all counts claim {claimed}"),
-            with_catalog(bytes, &all),
+            with_footer(bytes, &all),
             Expect::Error,
             BOTH,
             &tiny.expected,
@@ -1560,7 +1449,7 @@ fn absurd_row_count_metadata_on_tiny_file() {
         write_slot(&mut mutated, slot, 0);
         report.check_against(
             &format!("{} claims zero rows", slot.label),
-            with_catalog(bytes, &mutated),
+            with_footer(bytes, &mutated),
             Expect::NoPanic,
             BOTH,
             &tiny.expected,
@@ -1575,7 +1464,7 @@ fn absurd_row_count_metadata_on_tiny_file() {
             write_slot(&mut mutated, slot, claimed);
             report.check_against(
                 &format!("{} claims {claimed} bytes", slot.label),
-                with_catalog(bytes, &mutated),
+                with_footer(bytes, &mutated),
                 Expect::NoPanic,
                 BOTH,
                 &tiny.expected,

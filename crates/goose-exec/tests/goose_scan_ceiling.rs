@@ -38,13 +38,17 @@ use goose_exec::ExecutionConfig;
 use goose_exec::pool::MorselThreadPool;
 use goose_io::BoxFuture;
 use goose_io::CoalesceOptions;
-use goose_io::GooseDb;
+use goose_io::GooseFile;
+use goose_io::GooseFileWriter;
+use goose_io::GooseWriteOptions;
 use goose_io::IoError;
 use goose_io::LocalFileStore;
 use goose_io::LocalPathPolicy;
 use goose_io::ObjectStore;
 use goose_io::ObjectStoreScanMode;
 use goose_io::ObjectStoreScanOptions;
+use goose_io::credentials::StorageCredentials;
+use goose_io::sink::SinkWriteMode;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::GlobalContext;
@@ -57,6 +61,23 @@ use goose_vector::RowVector;
 use goose_vector::ScanByteBudget;
 use goose_vector::Vector;
 use parking_lot::Mutex;
+
+fn write_stripes_v3(path: &std::path::Path, schema: &Schema, batches: &[RowVector]) {
+    let stripe_rows = batches.first().map(|b| b.num_rows.max(1));
+    let opts = GooseWriteOptions {
+        stripe_rows,
+        ..GooseWriteOptions::default()
+    };
+    let mut writer = GooseFileWriter::create(path, schema, opts).unwrap();
+    for batch in batches {
+        writer.write_batch(batch).unwrap();
+    }
+    writer.finish().unwrap();
+}
+
+fn open_local_v3(path: &std::path::Path) -> GooseFile {
+    GooseFile::open_location(&path.to_string_lossy(), StorageCredentials::default()).unwrap()
+}
 
 fn exec_sql(ctx: &SessionContext, sql: &str) -> Vec<RowVector> {
     let logical = ctx.query_logical_plan(sql).unwrap();
@@ -190,6 +211,7 @@ fn goose_cooperative_cursor_steals_ready_stripes_and_yields_sole_worker_on_two_p
     // Ready-First work-stealing on a 1-worker MorselThreadPool!
     let straggler_path = tmp.path().join("straggler.goose");
     let s_schema = Schema::new(vec![Field::new("v", DataType::Int64, false)]);
+    let mut s_batches = Vec::new();
     for stripe_i in 0..8_i64 {
         let vals: Vec<i64> = (0..512_i64).map(|r| stripe_i * 512 + r).collect();
         let batch = RowVector::new(
@@ -200,8 +222,9 @@ fn goose_cooperative_cursor_steals_ready_stripes_and_yields_sole_worker_on_two_p
             })],
         )
         .unwrap();
-        GooseDb::append_batches(&straggler_path, "t", &s_schema, &[batch]).unwrap();
+        s_batches.push(batch);
     }
+    write_stripes_v3(&straggler_path, &s_schema, &s_batches);
 
     let gate = Arc::new(AsyncGate::default());
     let (s0_tx, s0_rx) = mpsc::channel();
@@ -209,8 +232,10 @@ fn goose_cooperative_cursor_steals_ready_stripes_and_yields_sole_worker_on_two_p
         inner: LocalFileStore::with_policy(LocalPathPolicy::default()),
         armed: AtomicBool::new(false),
         gate_first_data_get: AtomicBool::new(true),
-        // Stripe 0 starts immediately at DATA_START = 160 (2 * 80B root slots).
-        should_gate: Box::new(|start, _len| start == 160),
+        // Stripe 0 starts immediately after the 12-byte fixed file header.
+        should_gate: Box::new(|start, _len| {
+            start == goose_io::goose_format::file::FILE_HEADER_BYTES as u64
+        }),
         entered_tx: Mutex::new(Some(s0_tx)),
         gated_hits: AtomicUsize::new(0),
         total_gets: AtomicUsize::new(0),
@@ -218,10 +243,9 @@ fn goose_cooperative_cursor_steals_ready_stripes_and_yields_sole_worker_on_two_p
         gate: Arc::clone(&gate),
     });
     let store_dyn: Arc<dyn ObjectStore> = Arc::clone(&store) as _;
-    let db = GooseDb::inspect_with_store(straggler_path.to_str().unwrap(), store_dyn).unwrap();
+    let db = GooseFile::open_with_store(straggler_path.to_str().unwrap(), store_dyn).unwrap();
     let src = db
-        .open_table("t", None)
-        .unwrap()
+        .open_table("t")
         .with_scan_options(ObjectStoreScanOptions {
             io_concurrency: 8,
             prefetch_morsels: 8,
@@ -295,7 +319,14 @@ fn goose_cooperative_cursor_steals_ready_stripes_and_yields_sole_worker_on_two_p
         ],
     )
     .unwrap();
-    GooseDb::append_batches(&late_path, "t", &l_schema, &[l_batch]).unwrap();
+    GooseFile::write_batches(
+        &late_path,
+        &l_schema,
+        &[l_batch],
+        GooseWriteOptions::default(),
+        SinkWriteMode::Overwrite,
+    )
+    .unwrap();
 
     // First run un-gated to find the Phase 2 `payload` byte offset (> column `k`'s end).
     let probe_store = Arc::new(GatedCountingStore {
@@ -309,25 +340,23 @@ fn goose_cooperative_cursor_steals_ready_stripes_and_yields_sole_worker_on_two_p
         recorded_ranges: Mutex::new(Vec::new()),
         gate: Arc::new(AsyncGate::default()),
     });
-    let probe_db = GooseDb::inspect_with_store(
+    let probe_db = GooseFile::open_with_store(
         late_path.to_str().unwrap(),
         Arc::clone(&probe_store) as Arc<dyn ObjectStore>,
     )
     .unwrap();
-    let probe_src =
-        probe_db
-            .open_table("t", None)
-            .unwrap()
-            .with_scan_options(ObjectStoreScanOptions {
-                io_concurrency: 4,
-                prefetch_morsels: 4,
-                coalesce: CoalesceOptions {
-                    max_gap_bytes: 0,
-                    ..CoalesceOptions::default()
-                },
-                mode: ObjectStoreScanMode::AsyncPrefetchCoalesced,
-                ..Default::default()
-            });
+    let probe_src = probe_db
+        .open_table("t")
+        .with_scan_options(ObjectStoreScanOptions {
+            io_concurrency: 4,
+            prefetch_morsels: 4,
+            coalesce: CoalesceOptions {
+                max_gap_bytes: 0,
+                ..CoalesceOptions::default()
+            },
+            mode: ObjectStoreScanMode::AsyncPrefetchCoalesced,
+            ..Default::default()
+        });
     probe_store.armed.store(true, Ordering::Release);
     {
         let mut ctx = SessionContext::default();
@@ -355,14 +384,13 @@ fn goose_cooperative_cursor_steals_ready_stripes_and_yields_sole_worker_on_two_p
         recorded_ranges: Mutex::new(Vec::new()),
         gate: Arc::clone(&phase2_gate),
     });
-    let db2 = GooseDb::inspect_with_store(
+    let db2 = GooseFile::open_with_store(
         late_path.to_str().unwrap(),
         Arc::clone(&store2) as Arc<dyn ObjectStore>,
     )
     .unwrap();
     let src2 = db2
-        .open_table("t", None)
-        .unwrap()
+        .open_table("t")
         .with_scan_options(ObjectStoreScanOptions {
             io_concurrency: 4,
             prefetch_morsels: 4,
@@ -428,6 +456,7 @@ fn goose_gap_bridged_coalescing_adaptive_filter_feedback_and_limit_early_stop() 
     let schema = Schema::new(fields);
 
     // 4 stripes of 32,768 rows (8 pages of 4,096 rows each).
+    let mut stripe_batches = Vec::new();
     for s in 0..4_i64 {
         let n = 32_768usize;
         let base = s * (n as i64);
@@ -463,8 +492,9 @@ fn goose_gap_bridged_coalescing_adaptive_filter_feedback_and_limit_early_stop() 
             }));
         }
         let batch = RowVector::new(Arc::new(schema.clone()), cols).unwrap();
-        GooseDb::append_batches(&path, "t", &schema, &[batch]).unwrap();
+        stripe_batches.push(batch);
     }
+    write_stripes_v3(&path, &schema, &stripe_batches);
 
     let store = Arc::new(GatedCountingStore {
         inner: LocalFileStore::with_policy(LocalPathPolicy::default()),
@@ -477,12 +507,12 @@ fn goose_gap_bridged_coalescing_adaptive_filter_feedback_and_limit_early_stop() 
         recorded_ranges: Mutex::new(Vec::new()),
         gate: Arc::new(AsyncGate::default()),
     });
-    let db = GooseDb::inspect_with_store(
+    let db = GooseFile::open_with_store(
         path.to_str().unwrap(),
         Arc::clone(&store) as Arc<dyn ObjectStore>,
     )
     .unwrap();
-    let src = Arc::new(db.open_table("t", None).unwrap());
+    let src = Arc::new(db.open_table("t"));
     store.armed.store(true, Ordering::Release);
 
     let mut ctx = SessionContext::with_config(ExecutionConfig {
@@ -511,13 +541,13 @@ fn goose_gap_bridged_coalescing_adaptive_filter_feedback_and_limit_early_stop() 
     assert!(cnt > 0);
 
     // Verify `LIMIT 5` early stop reads only a tiny fraction of bytes compared to a full scan!
-    let db_lim = GooseDb::inspect_with_store(
+    let db_lim = GooseFile::open_with_store(
         path.to_str().unwrap(),
         Arc::new(LocalFileStore::with_policy(LocalPathPolicy::default())),
     )
     .unwrap();
-    let src_full = Arc::new(db_lim.open_table("t", None).unwrap());
-    let src_lim = Arc::new(db_lim.open_table("t", None).unwrap());
+    let src_full = Arc::new(db_lim.open_table("t"));
+    let src_lim = Arc::new(db_lim.open_table("t"));
     let mut ctx_full = SessionContext::with_config(ExecutionConfig {
         num_drivers: 1,
         batch_size: 16,
@@ -628,15 +658,9 @@ fn goose_always_true_zero_io_pushed_agg_narrow_decimal_and_local_uring_parity() 
             ],
         )
         .unwrap();
-        GooseDb::append_batches(
-            &goose_path,
-            "lineitem",
-            &schema,
-            std::slice::from_ref(&batch),
-        )
-        .unwrap();
         all_batches.push(batch);
     }
+    write_stripes_v3(&goose_path, &schema, &all_batches);
 
     let queries = [
         // 1. TPC-H Q01 shape (Always-True `l_shipdate` bypass + 64-bit NarrowDecimal + Dict64
@@ -692,8 +716,8 @@ fn goose_always_true_zero_io_pushed_agg_narrow_decimal_and_local_uring_parity() 
     // (`ObjectStore` async prefetch) across `num_drivers = 1` and `num_drivers = 4`!
     for num_drivers in [1_usize, 4] {
         // Local NVMe / `PooledUring` path
-        let local_db = GooseDb::open_or_create_local(&goose_path).unwrap();
-        let local_src = Arc::new(local_db.open_table("lineitem", None).unwrap());
+        let local_db = open_local_v3(&goose_path);
+        let local_src = Arc::new(local_db.open_table("lineitem"));
         let mut local_ctx = SessionContext::with_config(ExecutionConfig {
             num_drivers,
             batch_size: 1024,
@@ -720,12 +744,12 @@ fn goose_always_true_zero_io_pushed_agg_narrow_decimal_and_local_uring_parity() 
             recorded_ranges: Mutex::new(Vec::new()),
             gate: Arc::new(AsyncGate::default()),
         });
-        let remote_db = GooseDb::inspect_with_store(
+        let remote_db = GooseFile::open_with_store(
             goose_path.to_str().unwrap(),
             Arc::clone(&remote_store) as Arc<dyn ObjectStore>,
         )
         .unwrap();
-        let remote_src = Arc::new(remote_db.open_table("lineitem", None).unwrap());
+        let remote_src = Arc::new(remote_db.open_table("lineitem"));
         remote_store.armed.store(true, Ordering::Release);
 
         let mut remote_ctx = SessionContext::with_config(ExecutionConfig {
@@ -745,10 +769,10 @@ fn goose_always_true_zero_io_pushed_agg_narrow_decimal_and_local_uring_parity() 
 
     // Explicitly verify Always-True `l_shipdate` elimination saves bytes vs a boundary filter
     // that forces reading `l_shipdate` on every stripe!
-    let db_check = GooseDb::open_or_create_local(&goose_path).unwrap();
-    let src_always_true = Arc::new(db_check.open_table("lineitem", None).unwrap());
-    let src_partial = Arc::new(db_check.open_table("lineitem", None).unwrap());
-    let src_cnt = Arc::new(db_check.open_table("lineitem", None).unwrap());
+    let db_check = open_local_v3(&goose_path);
+    let src_always_true = Arc::new(db_check.open_table("lineitem"));
+    let src_partial = Arc::new(db_check.open_table("lineitem"));
+    let src_cnt = Arc::new(db_check.open_table("lineitem"));
     let mut m_ctx = SessionContext::default();
     m_ctx.register_table("at_tbl", Arc::clone(&src_always_true) as _);
     m_ctx.register_table("pt_tbl", Arc::clone(&src_partial) as _);
@@ -800,6 +824,7 @@ fn goose_high_cardinality_q20_narrow_decimal_radix_staging_parity() {
     // 4 stripes * 8,192 = 32,768 rows with 24,000 distinct (l_partkey, l_suppkey) groups so
     // multi-driver execution promotes into `DriverAggState::Radix` while
     // overlapping groups merge across bitpacked, dictionary, constant (1.50), and NULL stripes:
+    let mut q20_batches = Vec::new();
     for s in 0..4_usize {
         let n = 8_192usize;
         let pk: Vec<i64> = (0..n).map(|i| ((s * n + i) % 24_000) as i64).collect();
@@ -853,14 +878,9 @@ fn goose_high_cardinality_q20_narrow_decimal_radix_staging_parity() {
             ],
         )
         .unwrap();
-        GooseDb::append_batches(
-            &goose_path,
-            "lineitem",
-            &schema,
-            std::slice::from_ref(&batch),
-        )
-        .unwrap();
+        q20_batches.push(batch);
     }
+    write_stripes_v3(&goose_path, &schema, &q20_batches);
 
     let sql = "SELECT l_partkey, l_suppkey, \
                SUM(l_quantity), AVG(l_quantity), MIN(l_quantity), MAX(l_quantity), COUNT(l_quantity) \
@@ -868,29 +888,23 @@ fn goose_high_cardinality_q20_narrow_decimal_radix_staging_parity() {
                GROUP BY l_partkey, l_suppkey \
                ORDER BY l_partkey, l_suppkey";
 
-    let db1 = GooseDb::open_or_create_local(&goose_path).unwrap();
+    let db1 = open_local_v3(&goose_path);
     let mut ctx1 = SessionContext::with_config(ExecutionConfig {
         num_drivers: 1,
         batch_size: 1024,
         ..ExecutionConfig::default()
     });
-    ctx1.register_table(
-        "lineitem",
-        Arc::new(db1.open_table("lineitem", None).unwrap()),
-    );
+    ctx1.register_table("lineitem", Arc::new(db1.open_table("lineitem")));
     let expected = collect_rows(&ctx1, sql);
     assert_eq!(expected.len(), 24_000);
 
-    let db4 = GooseDb::open_or_create_local(&goose_path).unwrap();
+    let db4 = open_local_v3(&goose_path);
     let mut ctx4 = SessionContext::with_config(ExecutionConfig {
         num_drivers: 4,
         batch_size: 1024,
         ..ExecutionConfig::default()
     });
-    ctx4.register_table(
-        "lineitem",
-        Arc::new(db4.open_table("lineitem", None).unwrap()),
-    );
+    ctx4.register_table("lineitem", Arc::new(db4.open_table("lineitem")));
     let got = collect_rows(&ctx4, sql);
     assert_eq!(got, expected);
 }

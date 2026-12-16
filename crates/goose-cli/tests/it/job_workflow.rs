@@ -268,7 +268,8 @@ async fn job_result_reports_expiry_after_result_file_is_removed() {
 #[tokio::test]
 async fn remote_workspace_selects_operator_mount_for_durable_ddl() {
     let home = CliFixture::new();
-    let warehouse = home.0.join("warehouse.goose");
+    let warehouse = home.0.join("warehouse");
+    std::fs::create_dir(&warehouse).unwrap();
     let startup = home.0.join("Goosefile");
     std::fs::write(&startup, "[defaults]\nuse='main'").unwrap();
     let (_server, endpoint) = start_server(command(&home.0), &[warehouse.to_str().unwrap()]);
@@ -281,7 +282,7 @@ async fn remote_workspace_selects_operator_mount_for_durable_ddl() {
                 "-w",
                 startup.to_str().unwrap(),
                 "-c",
-                "CREATE TABLE seeded AS SELECT 7 AS n; SELECT n FROM seeded; SELECT n FROM seeded;",
+                "CREATE TABLE seeded USING GOOSE AS SELECT 7 AS n; SELECT n FROM seeded; SELECT n FROM seeded;",
                 "--format",
                 "jsonl",
             ])
@@ -385,14 +386,15 @@ fn signal(child: &ServerGuard, signal: &str) {
 #[tokio::test]
 async fn server_reloads_workspace_atomically_and_allows_a_fresh_confined_database() {
     let home = CliFixture::new();
-    let data = home.0.join("fresh.goose");
+    let data = home.0.join("fresh_db");
+    std::fs::create_dir(&data).unwrap();
     let init = home.0.join("initial.toml");
     let bootstrap = |name| {
         format!(
             r#"[defaults]
 use="db"
 [catalogs.db]
-type="goose"
+type="directory"
 uri="{}"
 read_only=false
 [catalogs.{name}]
@@ -406,7 +408,7 @@ dataset="market""#,
     let query = format!("{endpoint}/api/v1/jobs");
     let response = http_post_json(
         &query,
-        &json!({"sql":"CREATE TABLE items AS SELECT 42 AS id"}),
+        &json!({"sql":"CREATE TABLE items USING GOOSE AS SELECT 42 AS id"}),
     )
     .await
     .unwrap();
@@ -546,8 +548,8 @@ fn remote_sql_loads_only_an_explicit_workspace() {
     std::fs::write(
         home.0.join("Goosefile"),
         r#"[catalogs.work]
-type="goose"
-uri="./app.goose"
+type="directory"
+uri="./app_dir"
 read_only=false"#,
     )
     .unwrap();
@@ -595,11 +597,11 @@ async fn serve_writes_to_shared_targets_with_a_worker_in_a_different_directory()
     let coordinator = project.0.join("coordinator");
     let config = coordinator.join("config");
     let worker = project.0.join("worker");
-    std::fs::create_dir_all(&config).unwrap();
+    std::fs::create_dir_all(config.join("store")).unwrap();
     std::fs::create_dir(&worker).unwrap();
     std::fs::write(
         config.join("Goosefile"),
-        "[catalogs.db]\nuri='./store.goose'\nread_only=false\n[defaults]\nuse='db'",
+        "[catalogs.db]\ntype='directory'\nuri='./store'\nread_only=false\n[defaults]\nuse='db'",
     )
     .unwrap();
     let input = project.0.join("input.jsonl");
@@ -649,24 +651,26 @@ async fn serve_writes_to_shared_targets_with_a_worker_in_a_different_directory()
     .await
     .expect("worker did not join");
 
-    let optimize_target = coordinator.join("relative.goose");
+    let optimize_target = coordinator.join("relative_iceberg");
     checked_output(
         command(&project.0)
             .current_dir(&coordinator)
             .args([
-                "relative.goose",
-                "CREATE TABLE preserved AS SELECT 42 AS id",
+                "-c",
+                &format!(
+                    "CREATE TABLE preserved USING ICEBERG LOCATION '{}' AS SELECT 42 AS id",
+                    optimize_target.display()
+                ),
             ])
             .output()
             .unwrap(),
     );
-    let original = std::fs::read(&optimize_target).unwrap();
     let jobs = format!("{endpoint}/api/v1/jobs");
     for sql in [
         "COPY (SELECT 1 AS n) TO 'memory://out.parquet' (FORMAT PARQUET)",
         "CALL dbgen(sf = 0.01, table = 'region', location = './dbgen.goose')",
         "CALL load_sample('telemetry', sf = 0.01, table = 'users', location = './sample.goose')",
-        "OPTIMIZE TABLE './relative.goose'",
+        "OPTIMIZE TABLE './relative_iceberg'",
         "COPY (SELECT 1 AS id) TO './new-rel.goose' (FORMAT GOOSE)",
         "CREATE TABLE new_rel (id BIGINT) LOCATION './schema-rel.goose'",
     ] {
@@ -689,7 +693,6 @@ async fn serve_writes_to_shared_targets_with_a_worker_in_a_different_directory()
     assert_eq!(response.status, 200);
     let queue: Value = serde_json::from_slice(&response.body).unwrap();
     assert_eq!(queue["total_count"], 0, "{queue}");
-    assert_eq!(std::fs::read(&optimize_target).unwrap(), original);
 
     let query = |sql: &str| {
         let out = command(&project.0)
@@ -713,13 +716,13 @@ async fn serve_writes_to_shared_targets_with_a_worker_in_a_different_directory()
         ))["rows"],
         json!([[7], [9]])
     );
-    let created = query(&format!("CREATE TABLE events AS {source}"));
+    let created = query(&format!("CREATE TABLE events USING GOOSE AS {source}"));
     assert_eq!(created["routing_mode"], "DistributedCluster", "{created}");
     assert_eq!(
         query("SELECT id FROM events ORDER BY id")["rows"],
         json!([[7], [9]])
     );
-    assert!(config.join("store.goose").is_file());
+    assert!(config.join("store").join("events").is_dir());
     for dir in [&coordinator, &worker] {
         for name in [
             "new-rel.goose",

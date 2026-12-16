@@ -56,17 +56,18 @@ use crate::catalog::validate_stripe_batch;
 use crate::io_error;
 use crate::schema::GooseSchema;
 use crate::stripe::StripeBatch;
+use crate::stripe::StripeMeta;
 use crate::stripe::StripeWriter;
 
 /// Format version for pure self-describing single-table `.goose` files.
-pub const FILE_VERSION: u16 = 3;
+pub const FILE_VERSION: u16 = 1;
 /// Fixed front header size in bytes (`magic[8] + version[2] + flags[2]`).
 pub const FILE_HEADER_BYTES: usize = 12;
 /// Fixed tail trailer size in bytes.
 pub const FILE_TRAILER_BYTES: usize = 56;
-/// Minimum valid v3 file length (`FILE_HEADER_BYTES + FILE_TRAILER_BYTES`).
+/// Minimum valid `.goose` file length (`FILE_HEADER_BYTES + FILE_TRAILER_BYTES`).
 pub const MIN_FILE_BYTES: u64 = (FILE_HEADER_BYTES + FILE_TRAILER_BYTES) as u64;
-/// Byte offset where stripe payloads begin in a v3 file.
+/// Byte offset where stripe payloads begin in a `.goose` file.
 pub const DATA_START_V3: u64 = FILE_HEADER_BYTES as u64;
 /// Maximum uncompressed footer payload size (64 MiB anti-zip-bomb limit).
 pub const MAX_FOOTER_BYTES: usize = 64 << 20;
@@ -78,9 +79,9 @@ pub const FOOTER_CODEC_NONE: u8 = 0;
 pub const FOOTER_CODEC_LZ4: u8 = 1;
 const FOOTER_INLINE_UNCOMPRESSED_MAX: usize = 64 * 1024;
 
-/// Incompatible feature bits understood by this v3 reader.
+/// Incompatible feature bits understood by this reader.
 pub const SUPPORTED_FILE_INCOMPAT_FEATURES: u64 = 0;
-/// Read-only-compatible feature bits understood by this v3 writer.
+/// Read-only-compatible feature bits understood by this writer.
 pub const SUPPORTED_FILE_RO_COMPAT_FEATURES: u64 = 0;
 
 /// Fixed 12-byte front header written once at offset 0 and never rewritten.
@@ -91,7 +92,7 @@ pub struct FileHeader {
 }
 
 impl FileHeader {
-    pub const fn v3() -> Self {
+    pub const fn v1() -> Self {
         Self {
             version: FILE_VERSION,
             flags: 0,
@@ -177,7 +178,7 @@ impl FileTrailer {
 
     /// Parses and validates the trailing 56 bytes of `tail` against `file_len` in strict
     /// fail-closed order:
-    /// `file_len >= 68` -> `magic` -> `trailer_crc32` -> `version == 3` -> `reserved == 0` ->
+    /// `file_len >= 68` -> `magic` -> `trailer_crc32` -> `version == 1` -> `reserved == 0` ->
     /// `incompat_features == 0` -> `footer_codec` -> `footer_offset` + `footer_comp_len` ->
     /// `footer_uncomp_len` cap.
     pub fn decode(tail: &[u8], file_len: u64) -> Result<Self, IoError> {
@@ -264,6 +265,27 @@ impl FileTrailer {
     }
 }
 
+/// Recomputes footer and trailer CRC32 checksums on a mutated v3 `.goose` byte image so fuzz
+/// harnesses can exercise downstream `rkyv` and page decoders past checksum validation.
+#[doc(hidden)]
+pub fn reseal_trailer_checksums(image: &[u8]) -> Option<Vec<u8>> {
+    if (image.len() as u64) < MIN_FILE_BYTES {
+        return None;
+    }
+    let mut out = image.to_vec();
+    let t_start = out.len() - FILE_TRAILER_BYTES;
+    let footer_offset = u64::from_le_bytes(out[t_start..t_start + 8].try_into().ok()?) as usize;
+    let footer_comp_len =
+        u32::from_le_bytes(out[t_start + 8..t_start + 12].try_into().ok()?) as usize;
+    if footer_offset.checked_add(footer_comp_len) == Some(t_start) {
+        let fcrc = crc32fast::hash(&out[footer_offset..t_start]);
+        out[t_start + 16..t_start + 20].copy_from_slice(&fcrc.to_le_bytes());
+    }
+    let tcrc = crc32fast::hash(&out[t_start..t_start + 44]);
+    out[t_start + 44..t_start + 48].copy_from_slice(&tcrc.to_le_bytes());
+    Some(out)
+}
+
 /// Self-contained single-table metadata serialized at `[footer_offset .. EOF - 56)`.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 #[rkyv(derive(Debug))]
@@ -281,9 +303,64 @@ pub struct GooseFileFooter {
 }
 
 impl GooseFileFooter {
-    /// Serializes and optionally LZ4-compresses the footer payload.
-    /// Returns `(encoded_bytes, codec, uncompressed_len, crc32)`.
-    pub fn encode_payload(&self) -> Result<(Vec<u8>, u8, u32, u32), IoError> {
+    /// Builds a footer from an explicit set of surviving stripes (used for distributed stage
+    /// worker handoff and synthetic footers).
+    pub fn from_owned_stripes(
+        schema: &Schema,
+        stripes: &[StripeMeta],
+        column_summaries: &[MergedColumnSummary],
+        options: WriteOptions,
+        metadata: BTreeMap<String, String>,
+        sort_keys: Vec<SortKey>,
+    ) -> Result<Self, IoError> {
+        Self::from_owned_stripes_with_schema(
+            GooseSchema::from_ir(schema),
+            stripes,
+            column_summaries,
+            options,
+            metadata,
+            sort_keys,
+        )
+    }
+
+    /// Builds a footer using an explicit [`GooseSchema`] (preserving custom field IDs, extension
+    /// types, and per-field metadata).
+    pub fn from_owned_stripes_with_schema(
+        schema: GooseSchema,
+        stripes: &[StripeMeta],
+        column_summaries: &[MergedColumnSummary],
+        options: WriteOptions,
+        metadata: BTreeMap<String, String>,
+        sort_keys: Vec<SortKey>,
+    ) -> Result<Self, IoError> {
+        let total_rows = stripes
+            .iter()
+            .try_fold(0u64, |acc, s| acc.checked_add(s.num_rows))
+            .ok_or_else(|| IoError::overflow("Goose file row count overflow"))?;
+        let total_storage_bytes = stripes
+            .iter()
+            .flat_map(|s| s.columns.iter())
+            .fold(0u64, |acc, c| acc.saturating_add(c.storage_bytes()));
+        let encoded_summaries = column_summaries
+            .iter()
+            .map(MergedColumnSummary::encode)
+            .collect::<Result<Vec<_>, _>>()?;
+        let encoded_stripes = encode_stripes(schema.fields.len(), stripes)?;
+        Ok(Self {
+            schema,
+            total_rows,
+            total_storage_bytes,
+            stripes: encoded_stripes,
+            column_summaries: encoded_summaries,
+            options,
+            metadata,
+            sort_keys,
+            extensions: Vec::new(),
+        })
+    }
+
+    /// Serializes the uncompressed `rkyv` footer payload (used for distributed stage handoff).
+    pub fn encode_raw(&self) -> Result<Vec<u8>, IoError> {
         if self.stripes.stripe_ids.len() > MAX_STRIPES || self.schema.fields.len() > MAX_FIELDS {
             exn::bail!(IoError::overflow("Goose footer count exceeds limit"));
         }
@@ -292,6 +369,13 @@ impl GooseFileFooter {
         if raw.is_empty() || raw.len() > MAX_FOOTER_BYTES {
             exn::bail!(IoError::overflow("Goose footer exceeds 64 MiB"));
         }
+        Ok(raw.into_vec())
+    }
+
+    /// Serializes and optionally LZ4-compresses the footer payload.
+    /// Returns `(encoded_bytes, codec, uncompressed_len, crc32)`.
+    pub fn encode_payload(&self) -> Result<(Vec<u8>, u8, u32, u32), IoError> {
+        let raw = self.encode_raw()?;
         let uncomp_len = u32::try_from(raw.len())
             .map_err(|_| IoError::overflow("Goose footer length exceeds u32"))?;
         let (bytes, codec) = if raw.len() > FOOTER_INLINE_UNCOMPRESSED_MAX {
@@ -299,10 +383,10 @@ impl GooseFileFooter {
             if compressed.len() < raw.len() {
                 (compressed, FOOTER_CODEC_LZ4)
             } else {
-                (raw.into_vec(), FOOTER_CODEC_NONE)
+                (raw, FOOTER_CODEC_NONE)
             }
         } else {
-            (raw.into_vec(), FOOTER_CODEC_NONE)
+            (raw, FOOTER_CODEC_NONE)
         };
         let crc = crc32fast::hash(&bytes);
         Ok((bytes, codec, uncomp_len, crc))
@@ -406,6 +490,46 @@ impl GooseFileView {
             }
         }
 
+        Self::from_aligned_footer(aligned, trailer, file_len)
+    }
+
+    /// Reconstructs a validated [`GooseFileView`] from an uncompressed `rkyv` footer payload
+    /// (e.g., sent from a coordinator to a distributed stage worker) bounded by `data_end`.
+    pub fn from_footer_bytes(bytes: &[u8], data_end: u64) -> Result<Self, IoError> {
+        if bytes.is_empty() || bytes.len() > MAX_FOOTER_BYTES {
+            exn::bail!(IoError::data_corruption(
+                "Invalid Goose stage footer length"
+            ));
+        }
+        if data_end < DATA_START_V3 {
+            exn::bail!(IoError::data_corruption("Invalid Goose stage data bound"));
+        }
+        let mut aligned = AlignedVec::<16>::with_capacity(bytes.len());
+        aligned.extend_from_slice(bytes);
+        let len_u32 = u32::try_from(bytes.len())
+            .map_err(|_| IoError::data_corruption("Goose stage footer length overflow"))?;
+        let trailer = FileTrailer {
+            footer_offset: data_end,
+            footer_comp_len: len_u32,
+            footer_uncomp_len: len_u32,
+            footer_crc32: crc32fast::hash(bytes),
+            footer_codec: FOOTER_CODEC_NONE,
+            version: FILE_VERSION,
+            incompat_features: SUPPORTED_FILE_INCOMPAT_FEATURES,
+            ro_compat_features: SUPPORTED_FILE_RO_COMPAT_FEATURES,
+        };
+        let file_len = data_end
+            .checked_add(u64::from(len_u32))
+            .and_then(|v| v.checked_add(FILE_TRAILER_BYTES as u64))
+            .ok_or_else(|| IoError::data_corruption("Goose stage file length overflow"))?;
+        Self::from_aligned_footer(aligned, trailer, file_len)
+    }
+
+    fn from_aligned_footer(
+        aligned: AlignedVec<16>,
+        trailer: FileTrailer,
+        file_len: u64,
+    ) -> Result<Self, IoError> {
         let archived =
             rkyv::access::<ArchivedGooseFileFooter, Error>(&aligned).map_err(invalid_archive)?;
         if archived.stripes.stripe_ids.len() > MAX_STRIPES
@@ -459,6 +583,43 @@ impl GooseFileView {
         })
     }
 
+    #[inline]
+    pub fn footer_compressed_bytes(&self) -> u64 {
+        u64::from(self.trailer.footer_comp_len)
+    }
+
+    #[inline]
+    pub fn footer_uncompressed_bytes(&self) -> u64 {
+        u64::from(self.trailer.footer_uncomp_len)
+    }
+
+    /// Total on-disk bytes occupied by `PGI1` per-page zone-map indexes across all stripes.
+    pub fn page_index_bytes(&self) -> u64 {
+        let mut total = 0u64;
+        for s_idx in 0..self.total_stripes {
+            if let Ok(sv) = self.stripe(s_idx) {
+                for c_idx in 0..sv.num_columns() {
+                    if let Ok(cv) = sv.column(c_idx) {
+                        total = total.saturating_add(cv.page_index_bytes());
+                    }
+                }
+            }
+        }
+        total
+    }
+
+    /// Raw validated uncompressed `rkyv` footer buffer backing this view.
+    #[doc(hidden)]
+    pub fn raw_footer_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Validated zero-copy reference to the archived footer payload.
+    #[doc(hidden)]
+    pub fn archived_footer(&self) -> &ArchivedGooseFileFooter {
+        self.archived()
+    }
+
     fn archived(&self) -> &ArchivedGooseFileFooter {
         // SAFETY: `open_from_tail` validated this exact 16-byte-aligned buffer via `rkyv::access`
         // and stores it immutably inside `Arc<AlignedVec<16>>`.
@@ -489,42 +650,34 @@ impl GooseFileView {
         Ok(())
     }
 
-    /// Parses optional Iceberg assigned field IDs stored in `metadata`.
-    pub fn assigned_field_ids(&self) -> Result<Option<Vec<i32>>, IoError> {
-        let Some(raw) = self.metadata.get(ASSIGNED_FIELD_IDS_KEY) else {
-            return Ok(None);
-        };
-        if raw.is_empty() {
-            if self.ir_schema.is_empty() {
-                return Ok(Some(Vec::new()));
-            }
-            exn::bail!(IoError::data_corruption(
-                "Goose assigned field IDs count mismatch"
-            ));
-        }
-        let ids: Vec<i32> = raw
-            .split(',')
-            .map(|part| {
-                part.parse::<i32>().map_err(|_| {
-                    exn::Exn::new(IoError::data_corruption("Invalid Goose assigned field ID"))
-                })
-            })
-            .collect::<Result<_, _>>()?;
-        if ids.len() != self.ir_schema.len() {
-            exn::bail!(IoError::data_corruption(
-                "Goose assigned field IDs count mismatch"
-            ));
-        }
-        Ok(Some(ids))
+    /// Whether the writer assigned external field IDs (such as Apache Iceberg field IDs) in
+    /// `self.schema.fields[i].id` rather than positional IDs.
+    #[inline]
+    pub fn has_assigned_field_ids(&self) -> bool {
+        self.metadata
+            .get(ASSIGNED_FIELD_IDS_KEY)
+            .is_some_and(|v| v == "true")
+    }
+
+    /// Returns the stored field ID of every column in schema order.
+    pub fn field_ids(&self) -> Vec<u32> {
+        self.schema.fields.iter().map(|f| f.id).collect()
+    }
+
+    /// Returns external assigned field IDs when present; see [`Self::has_assigned_field_ids`].
+    pub fn assigned_field_ids(&self) -> Option<Vec<u32>> {
+        self.has_assigned_field_ids().then(|| self.field_ids())
     }
 }
 
-/// Receipt returned when [`GooseV3Writer::finish`] completes a single-table `.goose` v3 file.
+/// Receipt returned when [`GooseFileWriter::finish`] completes a single-table `.goose` file.
 #[derive(Clone, Debug)]
 pub struct GooseFileWriteReceipt {
+    pub schema: GooseSchema,
     pub rows: u64,
     pub file_bytes: u64,
     pub footer_uncompressed_bytes: u64,
+    pub footer_compressed_bytes: u64,
     pub column_summaries: Vec<MergedColumnSummary>,
 }
 
@@ -533,64 +686,15 @@ pub struct GooseFileWriteReceipt {
 /// Writes the 12-byte [`FileHeader`] at offset 0 on creation, streams immutable stripes without
 /// ever seeking back to offset 0, and terminates with a single [`GooseFileFooter`] + 56-byte
 /// [`FileTrailer`].
-pub struct GooseV3Writer<W: Seek + Write> {
+pub struct GooseFileWriter<W> {
     out: W,
+    ir_schema: Schema,
     table: OwnedTableEntry,
     stripes: StripeWriter,
     bytes_written: u64,
 }
 
-impl<W: Seek + Write> GooseV3Writer<W> {
-    pub fn new(
-        mut out: W,
-        schema: &Schema,
-        options: WriteOptions,
-        sort_keys: Vec<SortKey>,
-        metadata: BTreeMap<String, String>,
-    ) -> Result<Self, IoError> {
-        if out.stream_position().map_err(io_error)? != 0 {
-            exn::bail!(IoError::internal(
-                "GooseV3Writer requires output positioned at offset 0"
-            ));
-        }
-        let stripe_opts = options.prepare(schema)?;
-        let header = FileHeader::v3().encode();
-        out.write_all(&header).map_err(io_error)?;
-        let mut table = OwnedTableEntry::new("", schema, options);
-        table.sort_keys = sort_keys;
-        table.metadata = metadata;
-        Ok(Self {
-            out,
-            table,
-            stripes: StripeWriter::new(schema, stripe_opts),
-            bytes_written: FILE_HEADER_BYTES as u64,
-        })
-    }
-
-    pub fn with_assigned_field_ids(mut self, field_ids: &[i32]) -> Result<Self, IoError> {
-        if field_ids.len() != self.table.schema.fields.len() {
-            exn::bail!(IoError::invalid_sql(
-                "Goose assigned field IDs count does not match schema"
-            ));
-        }
-        let encoded = field_ids
-            .iter()
-            .map(i32::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        self.table
-            .metadata
-            .insert(ASSIGNED_FIELD_IDS_KEY.to_owned(), encoded);
-        Ok(self)
-    }
-
-    pub fn write_batch(&mut self, batch: &RowVector) -> Result<(), IoError> {
-        self.stripes
-            .push_to_table(&mut self.out, &mut self.table, batch)?;
-        self.bytes_written = self.out.stream_position().map_err(io_error)?;
-        Ok(())
-    }
-
+impl<W> GooseFileWriter<W> {
     pub fn pending_bytes(&self) -> usize {
         self.stripes.pending_bytes()
     }
@@ -600,8 +704,67 @@ impl<W: Seek + Write> GooseV3Writer<W> {
             .saturating_add(self.stripes.pending_bytes() as u64)
     }
 
+    pub fn stripe_count(&self) -> usize {
+        self.table.stripes.len()
+    }
+
+    pub fn schema(&self) -> &GooseSchema {
+        &self.table.schema
+    }
+
     pub fn output(&self) -> &W {
         &self.out
+    }
+}
+
+impl<W: Seek + Write> GooseFileWriter<W> {
+    pub fn new(
+        mut out: W,
+        schema: &Schema,
+        options: WriteOptions,
+        sort_keys: Vec<SortKey>,
+        metadata: BTreeMap<String, String>,
+    ) -> Result<Self, IoError> {
+        if out.stream_position().map_err(io_error)? != 0 {
+            exn::bail!(IoError::internal(
+                "GooseFileWriter requires output positioned at offset 0"
+            ));
+        }
+        let stripe_opts = options.prepare(schema)?;
+        let header = FileHeader::v1().encode();
+        out.write_all(&header).map_err(io_error)?;
+        let mut table = OwnedTableEntry::new("", schema, options);
+        table.sort_keys = sort_keys;
+        table.metadata = metadata;
+        Ok(Self {
+            out,
+            ir_schema: schema.clone(),
+            table,
+            stripes: StripeWriter::new(schema, stripe_opts),
+            bytes_written: FILE_HEADER_BYTES as u64,
+        })
+    }
+
+    pub fn with_assigned_field_ids(mut self, field_ids: &[i32]) -> Result<Self, IoError> {
+        self.table.schema = GooseSchema::from_ir_with_field_ids(&self.ir_schema, field_ids)?;
+        self.table
+            .metadata
+            .insert(ASSIGNED_FIELD_IDS_KEY.to_owned(), "true".to_owned());
+        Ok(self)
+    }
+
+    pub fn flush_stripe(&mut self) -> Result<(), IoError> {
+        self.stripes
+            .flush_to_table(&mut self.out, &mut self.table)?;
+        self.bytes_written = self.out.stream_position().map_err(io_error)?;
+        Ok(())
+    }
+
+    pub fn write_batch(&mut self, batch: &RowVector) -> Result<(), IoError> {
+        self.stripes
+            .push_to_table(&mut self.out, &mut self.table, batch)?;
+        self.bytes_written = self.out.stream_position().map_err(io_error)?;
+        Ok(())
     }
 
     pub fn finish(mut self) -> Result<(W, GooseFileWriteReceipt), IoError> {
@@ -614,8 +777,9 @@ impl<W: Seek + Write> GooseV3Writer<W> {
             .map(MergedColumnSummary::encode)
             .collect::<Result<Vec<_>, _>>()?;
         let stripes = encode_stripes(self.table.schema.fields.len(), &self.table.stripes)?;
+        let schema = self.table.schema;
         let footer = GooseFileFooter {
-            schema: self.table.schema,
+            schema: schema.clone(),
             total_rows: self.table.total_rows,
             total_storage_bytes: self.table.total_storage_bytes,
             stripes,
@@ -645,9 +809,11 @@ impl<W: Seek + Write> GooseV3Writer<W> {
         Ok((
             self.out,
             GooseFileWriteReceipt {
+                schema,
                 rows: self.table.total_rows,
                 file_bytes,
                 footer_uncompressed_bytes: u64::from(uncomp_len),
+                footer_compressed_bytes: u64::from(comp_len),
                 column_summaries,
             },
         ))

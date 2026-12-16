@@ -109,20 +109,18 @@ impl ProfileArg {
 enum GooseLayout {
     #[default]
     PerTable,
-    SingleFile,
 }
 
 impl GooseLayout {
     fn as_str(self) -> &'static str {
         match self {
             Self::PerTable => "per-table",
-            Self::SingleFile => "single-file",
         }
     }
 }
 
 #[derive(Parser)]
-#[command(about = "Generate eight TPC-H tables as tuned Parquet and/or .goose v2 files")]
+#[command(about = "Generate eight TPC-H tables as tuned Parquet and/or .goose v3 files")]
 struct Args {
     /// New output directory for this dataset or shard.
     #[arg(long)]
@@ -439,18 +437,12 @@ fn generate(args: &Args) -> Result<()> {
     });
 
     let goose_options = build_goose_options(args);
-    let mut single_goose_writer =
-        if args.format.writes_goose() && args.goose_layout == GooseLayout::SingleFile {
-            Some(GooseFileWriter::create(staging.path().join("tpch.goose"))?)
-        } else {
-            None
-        };
 
     let mut counts = BTreeMap::new();
     let mut parquet_bytes = BTreeMap::new();
     let mut parquet_compression_label = None;
     let mut goose_bytes = BTreeMap::new();
-    let mut goose_catalog_bytes = BTreeMap::new();
+    let mut goose_footer_bytes = BTreeMap::new();
 
     let mut write = |name: &str, reader: &mut dyn RecordBatchReader| -> Result<()> {
         let arrow_schema = reader.schema();
@@ -466,19 +458,14 @@ fn generate(args: &Args) -> Result<()> {
         };
 
         let sort_keys = tpch_sort_keys(name);
-        let mut per_table_goose =
-            if args.format.writes_goose() && args.goose_layout == GooseLayout::PerTable {
-                Some(GooseFileWriter::create(
-                    staging.path().join(format!("{name}.goose")),
-                )?)
-            } else {
-                None
-            };
-
-        let mut goose_table = if let Some(writer) = per_table_goose.as_mut() {
-            Some(writer.begin_table(name, &goose_schema, goose_options.clone(), &sort_keys)?)
-        } else if let Some(writer) = single_goose_writer.as_mut() {
-            Some(writer.begin_table(name, &goose_schema, goose_options.clone(), &sort_keys)?)
+        let mut per_table_goose = if args.format.writes_goose() {
+            Some(GooseFileWriter::create_with_options(
+                staging.path().join(format!("{name}.goose")),
+                &goose_schema,
+                goose_options.clone(),
+                &sort_keys,
+                goose_io::sink::SinkWriteMode::Overwrite,
+            )?)
         } else {
             None
         };
@@ -495,7 +482,7 @@ fn generate(args: &Args) -> Result<()> {
                 if let Some(writer) = pq_writer.as_mut() {
                     writer.write(&batch)?;
                 }
-                if let Some(writer) = goose_table.as_mut() {
+                if let Some(writer) = per_table_goose.as_mut() {
                     let rv = record_batch_to_row_vector(&batch, &goose_schema)?;
                     writer.write_batch(&rv)?;
                 }
@@ -506,13 +493,10 @@ fn generate(args: &Args) -> Result<()> {
             let size = fs::metadata(staging.path().join(format!("{name}.parquet")))?.len();
             parquet_bytes.insert(name.to_owned(), size);
         }
-        if let Some(writer) = goose_table {
-            writer.finish()?;
-        }
         if let Some(writer) = per_table_goose {
             let summary = writer.finish()?;
             goose_bytes.insert(name.to_owned(), summary.file_bytes);
-            goose_catalog_bytes.insert(name.to_owned(), summary.catalog_compressed_bytes);
+            goose_footer_bytes.insert(name.to_owned(), summary.footer_compressed_bytes);
         }
         counts.insert(name.to_owned(), rows);
         Ok(())
@@ -550,11 +534,6 @@ fn generate(args: &Args) -> Result<()> {
         &mut LineItemArrow::new(LineItemGenerator::new(sf, part, parts)),
     )?;
 
-    let single_goose_summary = match single_goose_writer {
-        Some(writer) => Some(writer.finish()?),
-        None => None,
-    };
-
     let mut manifest = json!({
         "version": 1,
         "format": args.format.as_str(),
@@ -580,13 +559,8 @@ fn generate(args: &Args) -> Result<()> {
         });
     }
     if args.format.writes_goose() {
-        let (total_bytes, total_catalog_bytes) = match single_goose_summary {
-            Some(summary) => (summary.file_bytes, summary.catalog_compressed_bytes),
-            None => (
-                goose_bytes.values().sum(),
-                goose_catalog_bytes.values().sum(),
-            ),
-        };
+        let total_bytes: u64 = goose_bytes.values().sum();
+        let total_footer_bytes: u64 = goose_footer_bytes.values().sum();
         manifest["goose"] = json!({
             "layout": args.goose_layout.as_str(),
             "profile": args.goose_profile.as_str(),
@@ -594,9 +568,9 @@ fn generate(args: &Args) -> Result<()> {
             "stripe_rows": args.goose_stripe_rows,
             "page_rows": args.goose_page_rows,
             "total_bytes": total_bytes,
-            "catalog_compressed_bytes": total_catalog_bytes,
+            "footer_compressed_bytes": total_footer_bytes,
             "bytes": goose_bytes,
-            "catalog_bytes": goose_catalog_bytes,
+            "footer_bytes": goose_footer_bytes,
         });
     }
     fs::write(
@@ -613,8 +587,9 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use goose_io::GooseDb;
+    use goose_io::GooseFile;
     use goose_io::TableSource;
+    use goose_io::credentials::StorageCredentials;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
     use super::*;
@@ -754,34 +729,28 @@ mod tests {
             pq_orderkeys.extend(col.values().iter().copied());
         }
 
-        // Verify `.goose` v2 file has matching rows, identical sort order, and declared sort_keys.
-        let db = GooseDb::open_or_create_local(args.out.join("lineitem.goose"))?;
-        assert_eq!(db.format_version(), 2);
+        // Verify `.goose` v1 file has matching rows, identical sort order, and declared sort_keys.
+        let file = GooseFile::open_location(
+            &args.out.join("lineitem.goose").to_string_lossy(),
+            StorageCredentials::default(),
+        )?;
         assert_eq!(
-            db.table_sort_keys("lineitem"),
-            Some(vec![
+            file.format_version(),
+            goose_io::goose_format::file::FILE_VERSION
+        );
+        assert_eq!(
+            file.sort_keys(),
+            vec![
                 GooseSortKey::asc("l_orderkey"),
                 GooseSortKey::asc("l_linenumber"),
-            ])
+            ]
         );
-        let source = db.open_table("lineitem", Some("lineitem"))?;
+        let source = file.open_table("lineitem");
         assert!(matches!(
             source.estimated_row_count(),
             Some(goose_ir::stats::Estimate::Exact { value, .. }) if value == pq_orderkeys.len() as u64
         ));
         assert!(pq_orderkeys.windows(2).all(|w| w[0] <= w[1]));
-
-        // Also verify single-file `.goose` container layout writes all 8 tables into `tpch.goose`.
-        let mut single_args = default_test_args(root.path().join("single"));
-        single_args.format = OutputFormat::Goose;
-        single_args.goose_layout = GooseLayout::SingleFile;
-        generate(&single_args)?;
-        let single_db = GooseDb::open_or_create_local(single_args.out.join("tpch.goose"))?;
-        assert_eq!(single_db.tables()?.len(), 8);
-        assert_eq!(
-            single_db.table_sort_keys("orders"),
-            Some(vec![GooseSortKey::asc("o_orderkey")])
-        );
         Ok(())
     }
 }

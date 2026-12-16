@@ -208,19 +208,27 @@ fn posture_checked_before_credentials_or_readers() {
 }
 
 #[test]
-fn native_catalog_default_and_replacement() {
+fn native_catalog_type_rejected_and_directory_goose_works() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("report.goose");
     let mut ctx = SessionContext::new();
-    let writer = spec(&format!(
-        "catalogs: {{report: {{type: goose, uri: '{}', read_only: false}}}}\ndefaults: {{use: report.main}}",
+    let rejected = format!(
+        "version: 1\ncatalogs: {{report: {{type: goose, uri: '{}', read_only: false}}}}",
         path.display()
+    );
+    assert!(parse_str(&rejected, WorkspaceFormat::Yaml).is_err());
+
+    let writer = spec(&format!(
+        "catalogs: {{report: {{type: directory, uri: '{}', read_only: false}}}}\ndefaults: {{use: report}}",
+        dir.path().display()
     ));
     ctx.apply_workspace(&writer, TrustedHost).unwrap();
-    ctx.execute_etl_sql("create table events(id bigint); insert into events values (4), (8)")
-        .unwrap();
+    ctx.execute_etl_sql(
+        "create table events(id bigint) using goose; insert into events values (4), (8)",
+    )
+    .unwrap();
     let reader = spec(
-        "catalogs: {report: {type: goose, uri: report.goose}}\nviews: {totals: {sql: 'select sum(id) as n from report.main.events'}}",
+        "catalogs: {report: {type: directory, uri: '.'}}\nviews: {totals: {sql: 'select sum(id) as n from report.events'}}",
     );
     ctx.apply_workspace(
         &reader,
@@ -235,7 +243,7 @@ fn native_catalog_default_and_replacement() {
     );
     assert!(ctx.execute_etl_sql("select * from events").is_err());
     assert!(
-        ctx.execute_etl_sql("insert into report.main.events values (9)")
+        ctx.execute_etl_sql("insert into report.events values (9)")
             .is_err()
     );
 }
@@ -1241,46 +1249,6 @@ fn directory_aliases_refresh_the_same_storage_after_writes() {
 }
 
 #[test]
-fn external_goose_table_survives_drop_through_writable_mount() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("db.goose");
-    let mount = format!(
-        "catalogs: {{db: {{type: goose, uri: '{}', read_only: false}}}}",
-        path.display()
-    );
-    let workspace = spec(&format!(
-        "{mount}\ntables: {{saved: {{uri: '{}'}}}}",
-        path.display()
-    ));
-    let mut ctx = SessionContext::new();
-    ctx.apply_workspace(&spec(&mount), TrustedHost).unwrap();
-    ctx.execute_etl_sql("CREATE TABLE db.events (id BIGINT); INSERT INTO db.events VALUES (7)")
-        .unwrap();
-    ctx.apply_workspace(&workspace, TrustedHost).unwrap();
-    assert_eq!(
-        first(&mut ctx, "SELECT id FROM saved"),
-        ScalarValue::Int64(7)
-    );
-    ctx.register_goose("registered", &path, Some("events"))
-        .unwrap();
-    for name in ["db.events", "registered"] {
-        let error = ctx
-            .execute_etl_sql(&format!("DROP TABLE {name}"))
-            .unwrap_err();
-        assert!(error.message.contains("read-only"), "{error}");
-    }
-    drop(ctx);
-    let mut reopened = SessionContext::new();
-    reopened.apply_workspace(&workspace, TrustedHost).unwrap();
-    for name in ["db.events", "saved"] {
-        assert_eq!(
-            first(&mut reopened, &format!("SELECT id FROM {name}")),
-            ScalarValue::Int64(7)
-        );
-    }
-}
-
-#[test]
 fn workspace_binding_sees_other_sessions_new_tables_without_an_intervening_query() {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::from_context(SessionContext::new());
@@ -1548,18 +1516,11 @@ fn remounted_native_replacement_keeps_one_physical_table() {
                 .unwrap();
             ctx.apply_workspace(&workspace, TrustedHost).unwrap();
             let definition =
-                definition.replace("PATH", dir.path().join("events.goose").to_str().unwrap());
+                definition.replace("PATH", dir.path().join("events").to_str().unwrap());
             ctx.execute_etl_sql(&format!("CREATE OR REPLACE TABLE {replaced} {definition}"))
                 .unwrap();
             drop(ctx);
-            let db = goose_io::GooseDb::inspect_location(
-                dir.path().join("events.goose").to_str().unwrap(),
-                Default::default(),
-            )
-            .unwrap();
-            let tables = db.tables().unwrap();
-            assert_eq!(tables.len(), 1);
-            assert_eq!(tables[0].0, created);
+            assert!(dir.path().join("events").is_dir());
             let mut reopened = SessionContext::new();
             reopened.apply_workspace(&workspace, TrustedHost).unwrap();
             for name in ["events", "files.events"] {
@@ -1888,13 +1849,8 @@ fn sample_overwrite_keeps_native_directory_identity() {
         .unwrap();
     ctx.execute_etl_sql("CALL dbgen(0.01, table='region', format='goose', overwrite=true)")
         .unwrap();
-    let path = dir.path().join("region.goose");
-    let tables = goose_io::GooseDb::inspect_location(path.to_str().unwrap(), Default::default())
-        .unwrap()
-        .tables()
-        .unwrap();
-    assert_eq!(tables.len(), 1);
-    assert_eq!(tables[0].0, "files.region");
+    let path = dir.path().join("region");
+    assert!(path.is_dir());
     let (mut reopened, _) = writable_directory(dir.path());
     assert_eq!(
         first(&mut reopened, "SELECT count(*) FROM files.region"),
@@ -1928,52 +1884,10 @@ fn qualified_native_table_appears_once_in_catalog_and_information_schema() {
 }
 
 #[test]
-fn named_native_overwrites_preserve_unrelated_tables_on_reopen() {
-    for (table, query, expected) in [
-        (
-            "orders",
-            "CREATE OR REPLACE TABLE orders USING GOOSE LOCATION 'PATH' AS SELECT 7 AS id",
-            7,
-        ),
-        (
-            "region",
-            "CALL dbgen(0.01, table='region', format='goose', location='PATH', overwrite=true)",
-            5,
-        ),
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("shared.goose");
-        let mut ctx = SessionContext::new();
-        ctx.execute_etl_sql(&format!(
-            "CREATE TABLE customers USING GOOSE LOCATION '{}' AS SELECT 42 AS id",
-            path.display()
-        ))
-        .unwrap();
-        ctx.execute_etl_sql(&query.replace("PATH", path.to_str().unwrap()))
-            .unwrap();
-        drop(ctx);
-        let mut reopened = SessionContext::new();
-        for name in ["customers", table] {
-            reopened.register_goose(name, &path, Some(name)).unwrap();
-        }
-        assert_eq!(
-            first(&mut reopened, "SELECT id FROM customers"),
-            ScalarValue::Int64(42)
-        );
-        let sql = if table == "orders" {
-            "SELECT id FROM orders"
-        } else {
-            "SELECT count(*) FROM region"
-        };
-        assert_eq!(first(&mut reopened, sql), ScalarValue::Int64(expected));
-    }
-}
-
-#[test]
 fn anonymous_copy_preserves_the_native_directory_leaf_on_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let (mut ctx, _) = writable_directory(dir.path());
-    let path = dir.path().join("events.goose");
+    let path = dir.path().join("events");
     ctx.execute_etl_sql("CREATE TABLE files.events USING GOOSE AS SELECT 42 AS id")
         .unwrap();
     ctx.execute_etl_sql(&format!(
@@ -1982,12 +1896,7 @@ fn anonymous_copy_preserves_the_native_directory_leaf_on_reopen() {
     ))
     .unwrap();
     drop(ctx);
-    let tables = goose_io::GooseDb::inspect_location(path.to_str().unwrap(), Default::default())
-        .unwrap()
-        .tables()
-        .unwrap();
-    assert_eq!(tables.len(), 1);
-    assert_eq!(tables[0].0, "files.events");
+    assert!(path.is_dir());
     let (mut reopened, _) = writable_directory(dir.path());
     for name in ["events", "files.events"] {
         assert_eq!(
@@ -1995,46 +1904,6 @@ fn anonymous_copy_preserves_the_native_directory_leaf_on_reopen() {
             ScalarValue::Int64(7)
         );
     }
-}
-
-#[test]
-fn directory_discovery_does_not_authorize_unrelated_native_overwrites() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("events.goose");
-    SessionContext::new()
-        .execute_etl_sql(&format!(
-            "CREATE TABLE customers USING GOOSE LOCATION '{}' AS SELECT 42 AS id",
-            path.display()
-        ))
-        .unwrap();
-    let (mut ctx, _) = writable_directory(dir.path());
-    let copy = format!(
-        "COPY (SELECT 7 AS id) TO '{}' (FORMAT GOOSE, OVERWRITE true)",
-        path.display()
-    );
-    for sql in [
-        "INSERT OVERWRITE files.events VALUES (7)",
-        "CREATE OR REPLACE TABLE files.events USING GOOSE AS SELECT 7 AS id",
-        "OPTIMIZE TABLE files.events",
-        &copy,
-    ] {
-        assert!(ctx.execute_etl_sql(sql).is_err(), "{sql}");
-    }
-    let mut reopened = SessionContext::new();
-    reopened
-        .register_goose("customers", &path, Some("customers"))
-        .unwrap();
-    assert_eq!(
-        first(&mut reopened, "SELECT id FROM customers"),
-        ScalarValue::Int64(42)
-    );
-    ctx.execute_etl_sql(&copy.replace("FORMAT GOOSE", "FORMAT GOOSE, TABLE 'customers'"))
-        .unwrap();
-    let (mut reopened, _) = writable_directory(dir.path());
-    assert_eq!(
-        first(&mut reopened, "SELECT id FROM files.events"),
-        ScalarValue::Int64(7)
-    );
 }
 
 fn execute_prepared_write(ctx: &SessionContext, sql: &str, physical: bool) {
@@ -2249,71 +2118,6 @@ fn two_workers_scan_csv_at_the_exact_byte_ceiling() {
 }
 
 #[test]
-fn registered_native_target_precedes_the_default_mount_leaf_on_reopen() {
-    for (sql, read, expected) in [
-        (
-            "CREATE OR REPLACE TABLE customers USING GOOSE AS SELECT id + 1 AS id FROM customers",
-            "SELECT id FROM orders",
-            18,
-        ),
-        (
-            "INSERT OVERWRITE customers VALUES (7)",
-            "SELECT id FROM orders",
-            7,
-        ),
-        (
-            "CALL dbgen(0.01, table='customer', suffix='s', format='goose', overwrite=true)",
-            "SELECT count(*) FROM orders",
-            1500,
-        ),
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("db.goose");
-        let mut ctx = SessionContext::new();
-        ctx.apply_workspace(&spec(&format!(
-            "catalogs: {{db: {{type: goose, uri: '{}', read_only: false}}}}\ndefaults: {{use: db.main}}",
-            path.display()
-        )), TrustedHost).unwrap();
-        ctx.execute_etl_sql(
-            "CREATE TABLE customers AS SELECT 42 AS id; CREATE TABLE orders AS SELECT 17 AS id",
-        )
-        .unwrap();
-        ctx.register_goose("customers", &path, Some("orders"))
-            .unwrap();
-        assert_eq!(
-            first(&mut ctx, "SELECT id FROM customers"),
-            ScalarValue::Int64(17)
-        );
-        ctx.execute_etl_sql(sql).unwrap();
-        assert_eq!(
-            first(&mut ctx, &read.replace("orders", "customers")),
-            ScalarValue::Int64(expected)
-        );
-        drop(ctx);
-        let mut reopened = SessionContext::open_goose(&path).unwrap();
-        assert_eq!(
-            first(&mut reopened, "SELECT id FROM customers"),
-            ScalarValue::Int64(42),
-            "{sql}"
-        );
-        assert_eq!(
-            first(&mut reopened, read),
-            ScalarValue::Int64(expected),
-            "{sql}"
-        );
-    }
-}
-
-fn assert_only_native_table(path: &Path, name: &str) {
-    let tables = goose_io::GooseDb::inspect_location(path.to_str().unwrap(), Default::default())
-        .unwrap()
-        .tables()
-        .unwrap();
-    assert_eq!(tables.len(), 1);
-    assert_eq!(tables[0].0, name);
-}
-
-#[test]
 fn prepared_anonymous_copy_uses_the_table_created_after_binding() {
     for (mode, expected) in [
         ("OVERWRITE true", &[7][..]),
@@ -2323,7 +2127,7 @@ fn prepared_anonymous_copy_uses_the_table_created_after_binding() {
         for physical in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let (mut ctx, _) = writable_directory(dir.path());
-            let path = dir.path().join("events.goose");
+            let path = dir.path().join("events");
             let logical = ctx
                 .query_logical_plan(&format!(
                     "COPY (SELECT 7 AS id) TO '{}' (FORMAT GOOSE, {mode})",
@@ -2345,7 +2149,7 @@ fn prepared_anonymous_copy_uses_the_table_created_after_binding() {
                 result.unwrap();
             }
             drop(ctx);
-            assert_only_native_table(&path, "files.events");
+            assert!(path.is_dir());
             let (mut reopened, _) = writable_directory(dir.path());
             for name in ["events", "files.events"] {
                 let SqlOutput::Rows { batches, .. } = reopened
@@ -2383,14 +2187,11 @@ fn namespaced_native_aliases_share_a_single_physical_destination() {
             ctx.apply_workspace(&workspace, TrustedHost).unwrap();
             ctx
         };
-        let path = dir
-            .path()
-            .join(namespace.replace('.', "/"))
-            .join("events.goose");
+        let path = dir.path().join(namespace.replace('.', "/")).join("events");
         let qualified = format!("files.{namespace}.events");
         let relative = format!("{namespace}.events");
         let check = |ctx: &mut SessionContext, expected| {
-            assert_only_native_table(&path, &qualified);
+            assert!(path.is_dir());
             for name in ["events", &relative, &qualified] {
                 assert_eq!(
                     first(ctx, &format!("SELECT id FROM {name}")),
@@ -2637,105 +2438,6 @@ fn private_explicit_reader_follows_commits_without_publishing_its_name() {
     assert!(writer.query("SELECT id FROM files.events", &[]).is_err());
 }
 
-fn writable_native(path: &Path) -> SessionContext {
-    let mut ctx = SessionContext::new();
-    ctx.apply_workspace(&spec(&format!(
-        "catalogs: {{files: {{type: goose, uri: '{}', read_only: false}}}}\ndefaults: {{use: files.main}}",
-        path.display()
-    )), TrustedHost).unwrap();
-    ctx
-}
-
-fn registered_customers(root: &Path) -> SessionContext {
-    let mut ctx = writable_native(&root.join("db.goose"));
-    ctx.execute_etl_sql("CREATE TABLE customers AS SELECT 42 AS id")
-        .unwrap();
-    let other = root.join("other.goose");
-    writable_native(&other)
-        .execute_etl_sql("CREATE TABLE orders AS SELECT 17 AS id")
-        .unwrap();
-    ctx.register_goose("customers", other, Some("orders"))
-        .unwrap();
-    assert_eq!(
-        first(&mut ctx, "SELECT id FROM customers"),
-        ScalarValue::Int64(17)
-    );
-    ctx
-}
-
-#[test]
-fn sample_overwrite_follows_registration_across_native_files() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut ctx = registered_customers(dir.path());
-    ctx.execute_etl_sql(
-        "CALL dbgen(0.01, table='customer', suffix='s', format='goose', overwrite=true)",
-    )
-    .unwrap();
-    drop(ctx);
-    let mut db = writable_native(&dir.path().join("db.goose"));
-    assert_eq!(
-        first(&mut db, "SELECT id FROM customers"),
-        ScalarValue::Int64(42)
-    );
-    let other = dir.path().join("other.goose");
-    assert_only_native_table(&other, "orders");
-    assert_eq!(
-        first(&mut writable_native(&other), "SELECT count(*) FROM orders"),
-        ScalarValue::Int64(1500)
-    );
-}
-
-#[test]
-fn drop_follows_registration_across_native_files() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut ctx = registered_customers(dir.path());
-    ctx.execute_etl_sql("DROP TABLE customers").unwrap();
-    assert!(!ctx.catalog().contains_key("customers"));
-    drop(ctx);
-    let mut db = writable_native(&dir.path().join("db.goose"));
-    assert_eq!(
-        first(&mut db, "SELECT id FROM customers"),
-        ScalarValue::Int64(42)
-    );
-    let other = dir.path().join("other.goose");
-    assert!(
-        goose_io::GooseDb::inspect_location(other.to_str().unwrap(), Default::default())
-            .unwrap()
-            .tables()
-            .unwrap()
-            .is_empty()
-    );
-}
-
-#[test]
-fn drop_rejects_unknown_native_namespace() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("db.goose");
-    writable_native(&path)
-        .execute_etl_sql("CREATE TABLE files.main.events AS SELECT 42 AS id")
-        .unwrap();
-    for name in ["files.wrong.events", "wrong.main.events"] {
-        let mut ctx = writable_native(&path);
-        ctx.execute_etl_sql(&format!("DROP TABLE IF EXISTS {name}"))
-            .unwrap();
-        assert_eq!(
-            ctx.execute_etl_sql(&format!("DROP TABLE {name}"))
-                .unwrap_err()
-                .code,
-            ErrorCode::TableNotFound
-        );
-        drop(ctx);
-        assert_only_native_table(&path, "events");
-        assert_eq!(
-            first(
-                &mut writable_native(&path),
-                "SELECT id FROM files.main.events"
-            ),
-            ScalarValue::Int64(42)
-        );
-    }
-}
-
 fn parquet_with_sibling(root: &Path, location: &str) -> SessionContext {
     let (mut ctx, _) = writable_directory(root);
     ctx.execute_etl_sql(&format!(
@@ -2802,33 +2504,6 @@ fn explicit_parquet_file_survives_sibling_directory_discovery() {
 }
 
 #[test]
-fn standalone_native_ctas_writes_the_mount_leaf() {
-    use goose_dataframe::context::StatementPlan;
-
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("db.goose");
-    let ctx = writable_native(&path);
-    let goose_sql::SqlStatement::Query(plan) = goose_sql::sql_to_plan(
-        "CREATE TABLE files.events USING GOOSE AS SELECT 42 AS id",
-        &ctx,
-    )
-    .unwrap() else {
-        panic!("expected sink")
-    };
-    ctx.execute_logical_plan(StatementPlan::standalone(plan))
-        .unwrap();
-    drop(ctx);
-    assert_only_native_table(&path, "events");
-    let mut reopened = writable_native(&path);
-    for name in ["events", "files.events"] {
-        assert_eq!(
-            first(&mut reopened, &format!("SELECT id FROM {name}")),
-            ScalarValue::Int64(42)
-        );
-    }
-}
-
-#[test]
 fn information_schema_keeps_active_directory_namespace_after_copy() {
     for namespace in ["ns", "ns.archive"] {
         let dir = tempfile::tempdir().unwrap();
@@ -2859,10 +2534,7 @@ fn information_schema_keeps_active_directory_namespace_after_copy() {
             );
         };
         check(&mut ctx);
-        let path = dir
-            .path()
-            .join(namespace.replace('.', "/"))
-            .join("events.goose");
+        let path = dir.path().join(namespace.replace('.', "/")).join("events");
         ctx.execute_etl_sql(&format!(
             "COPY (SELECT 7 AS id) TO '{}' (FORMAT GOOSE, OVERWRITE true)",
             path.display()
@@ -2918,108 +2590,6 @@ fn parquet_file_list_cannot_replace_its_parent_directory() {
             ScalarValue::Int64(42)
         );
     }
-}
-
-#[test]
-fn implicit_overwrite_cannot_bypass_discovered_parquet_file() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let path = root.join("customer.goose");
-    writable_native(&path)
-        .execute_etl_sql("CREATE TABLE customer AS SELECT 42 AS id")
-        .unwrap();
-    SessionContext::new()
-        .execute_etl_sql(&format!(
-            "COPY (SELECT 17 AS id) TO '{}/customer.parquet' (FORMAT PARQUET)",
-            root.display()
-        ))
-        .unwrap();
-    for sql in [
-        "CREATE OR REPLACE TABLE customer USING GOOSE AS SELECT 7 AS id",
-        "CALL dbgen(0.01, table='customer', format='goose', overwrite=true)",
-    ] {
-        let (mut ctx, _) = writable_directory(root);
-        assert_eq!(
-            first(&mut ctx, "SELECT id FROM customer"),
-            ScalarValue::Int64(17)
-        );
-        assert_no_implicit_sink(&mut ctx, sql);
-        drop(ctx);
-        assert_eq!(
-            first(&mut writable_directory(root).0, "SELECT id FROM customer"),
-            ScalarValue::Int64(17)
-        );
-        assert_eq!(
-            first(&mut writable_native(&path), "SELECT id FROM customer"),
-            ScalarValue::Int64(42)
-        );
-    }
-}
-
-#[test]
-fn implicit_overwrite_cannot_bypass_registration_without_sink() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("db.goose");
-    let mut ctx = writable_native(&path);
-    ctx.execute_etl_sql("CREATE TABLE customer AS SELECT 42 AS id")
-        .unwrap();
-    register_row(&mut ctx, "customer", "SELECT 17 AS id");
-    assert_no_implicit_sink(
-        &mut ctx,
-        "CREATE OR REPLACE TABLE customer USING GOOSE AS SELECT 7 AS id",
-    );
-    assert_eq!(
-        first(&mut ctx, "SELECT id FROM customer"),
-        ScalarValue::Int64(17)
-    );
-    drop(ctx);
-    assert_eq!(
-        first(&mut writable_native(&path), "SELECT id FROM customer"),
-        ScalarValue::Int64(42)
-    );
-}
-
-#[test]
-fn sample_preflight_rejects_aliases_of_the_same_native_table() {
-    assert_duplicate_native_destination(false);
-}
-
-#[cfg(unix)]
-#[test]
-fn sample_preflight_rejects_hard_links_to_the_same_native_table() {
-    assert_duplicate_native_destination(true);
-}
-
-fn assert_duplicate_native_destination(hard_link: bool) {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("db.goose");
-    let mut ctx = writable_native(&path);
-    ctx.execute_etl_sql("CREATE TABLE nation AS SELECT 42 AS id")
-        .unwrap();
-    let other = dir.path().join("other.goose");
-    if hard_link {
-        fs::hard_link(&path, &other).unwrap();
-    }
-    ctx.register_goose(
-        "customer",
-        if hard_link { &other } else { &path },
-        Some("nation"),
-    )
-    .unwrap();
-    let before = fs::read(&path).unwrap();
-    let err = ctx
-        .execute_etl_sql(
-            "CALL dbgen(0.01, tables=('customer', 'nation'), format='goose', overwrite=true)",
-        )
-        .unwrap_err();
-    assert_eq!(err.code, ErrorCode::InvalidSql);
-    assert!(err.message.contains("same physical destination"), "{err}");
-    drop(ctx);
-    assert_eq!(fs::read(&path).unwrap(), before);
-    assert_eq!(
-        first(&mut writable_native(&path), "SELECT id FROM nation"),
-        ScalarValue::Int64(42)
-    );
 }
 
 #[test]
@@ -3128,34 +2698,6 @@ fn assert_published_customer(ctx: &mut SessionContext, fresh: &mut SessionContex
 }
 
 #[test]
-fn optimize_validates_native_table_before_compaction() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("db.goose");
-    let mut ctx = writable_native(&path);
-    ctx.execute_etl_sql("CREATE TABLE files.main.events AS SELECT 42 AS id")
-        .unwrap();
-    ctx.execute_etl_sql("INSERT OVERWRITE files.main.events VALUES (43)")
-        .unwrap();
-    let before = fs::read(&path).unwrap();
-    for name in ["files.wrong.events", "files.main.missing", "files"] {
-        let err = ctx
-            .execute_etl_sql(&format!("OPTIMIZE TABLE {name}"))
-            .unwrap_err();
-        assert_eq!(err.code, ErrorCode::TableNotFound, "{name}: {err}");
-        assert_eq!(fs::read(&path).unwrap(), before);
-    }
-    ctx.execute_etl_sql("OPTIMIZE TABLE files.main.events")
-        .unwrap();
-    assert!(fs::metadata(&path).unwrap().len() < before.len() as u64);
-    ctx.execute_etl_sql("OPTIMIZE DATABASE files (DRY_RUN)")
-        .unwrap();
-    assert_eq!(
-        first(&mut writable_native(&path), "SELECT id FROM events"),
-        ScalarValue::Int64(43)
-    );
-}
-
-#[test]
 fn information_schema_lists_root_and_active_directory_namespace() {
     let dir = tempfile::tempdir().unwrap();
     let (mut ctx, mut workspace) = writable_directory(dir.path());
@@ -3196,21 +2738,21 @@ fn information_schema_lists_root_and_active_directory_namespace() {
 }
 
 #[test]
-fn directory_native_purge_removes_only_the_dedicated_file_before_and_after_reopen() {
+fn directory_native_purge_removes_only_the_dedicated_dataset_before_and_after_reopen() {
     for reopen in [false, true] {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("events.goose");
+        let path = dir.path().join("events");
         let (mut ctx, _) = writable_directory(dir.path());
         ctx.execute_etl_sql("CREATE TABLE files.events USING GOOSE AS SELECT 17 AS id")
             .unwrap();
         if reopen {
             ctx = writable_directory(dir.path()).0;
         }
-        let before = fs::read(&path).unwrap();
+        assert!(path.is_dir());
         let error = ctx.execute_etl_sql("DROP TABLE files.events").unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidSql);
         assert!(error.message.contains("PURGE"), "{error}");
-        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(path.is_dir());
         assert_eq!(
             first(&mut ctx, "SELECT id FROM files.events"),
             ScalarValue::Int64(17)
@@ -3227,82 +2769,12 @@ fn directory_native_purge_removes_only_the_dedicated_file_before_and_after_reope
     }
 }
 
-#[test]
-fn directory_native_purge_refuses_a_file_that_became_shared() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("events.goose");
-    let (mut ctx, _) = writable_directory(dir.path());
-    ctx.execute_etl_sql("CREATE TABLE files.events USING GOOSE AS SELECT 17 AS id")
-        .unwrap();
-    writable_native(&path)
-        .execute_etl_sql("CREATE TABLE other AS SELECT 42 AS id")
-        .unwrap();
-    let before = fs::read(&path).unwrap();
-    for mut reader in [ctx, writable_directory(dir.path()).0] {
-        let err = reader
-            .execute_etl_sql("DROP TABLE files.events PURGE")
-            .unwrap_err();
-        assert_eq!(err.code, ErrorCode::InvalidSql);
-        assert!(
-            err.message.contains("Mount it as a Goose database"),
-            "{err}"
-        );
-        assert_eq!(fs::read(&path).unwrap(), before);
-    }
-    assert_eq!(
-        first(&mut writable_native(&path), "SELECT id FROM other"),
-        ScalarValue::Int64(42)
-    );
-}
-
 fn directory_namespace(path: &Path, namespace: &str) -> SessionContext {
     let mut workspace = directory_workspace(path);
     workspace.defaults.database = Some(format!("files.{namespace}"));
     let mut ctx = SessionContext::new();
     ctx.apply_workspace(&workspace, TrustedHost).unwrap();
     ctx
-}
-
-#[test]
-fn namespace_purge_preserves_child_tables_and_shared_native_file() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let path = root.join("ns/events.goose");
-    let mut ctx = directory_namespace(root, "ns");
-    ctx.execute_etl_sql("CREATE TABLE files.ns.events USING GOOSE AS SELECT 42 AS id")
-        .unwrap();
-    ctx.execute_etl_sql("CREATE TABLE files.ns.orders USING PARQUET AS SELECT 17 AS id")
-        .unwrap();
-    writable_native(&path)
-        .execute_etl_sql("CREATE TABLE other AS SELECT 88 AS id")
-        .unwrap();
-    let before = fs::read(&path).unwrap();
-    for mut reader in [
-        ctx,
-        directory_namespace(root, "ns"),
-        writable_directory(root).0,
-    ] {
-        assert!(
-            !reader
-                .list_mounted_tables("files", None)
-                .unwrap()
-                .iter()
-                .any(|(table, _)| table == "ns")
-        );
-        for sql in ["SELECT * FROM files.ns", "DROP TABLE files.ns PURGE"] {
-            let error = reader.execute_etl_sql(sql).unwrap_err();
-            assert_eq!(error.code, ErrorCode::TableNotFound, "{sql}: {error}");
-        }
-        assert_eq!(fs::read(&path).unwrap(), before);
-        assert_eq!(
-            first(&mut reader, "SELECT id FROM files.ns.orders"),
-            ScalarValue::Int64(17)
-        );
-        assert_eq!(
-            first(&mut writable_native(&path), "SELECT id FROM other"),
-            ScalarValue::Int64(88)
-        );
-    }
 }
 
 #[test]
@@ -3386,71 +2858,6 @@ fn purge_accepts_only_populated_hive_partition_directories() {
     ctx.execute_etl_sql("DROP TABLE files.events PURGE")
         .unwrap();
     assert!(!dataset.exists());
-}
-
-#[test]
-fn optimize_rechecks_registered_physical_table_before_compaction() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("events.goose");
-    let mut ctx = writable_directory(dir.path()).0;
-    ctx.execute_etl_sql("CREATE TABLE events USING GOOSE AS SELECT 17 AS id")
-        .unwrap();
-    let mut registered = SessionContext::new();
-    registered
-        .register_goose("alias", &path, Some("events"))
-        .unwrap();
-    let mut native = writable_native(&path);
-    native
-        .execute_etl_sql("CREATE TABLE other AS SELECT 88 AS id")
-        .unwrap();
-    native.execute_etl_sql("DROP TABLE events").unwrap();
-    let before = fs::read(&path).unwrap();
-    for (mut reader, name) in [(ctx, "events"), (registered, "alias")] {
-        let error = reader
-            .execute_etl_sql(&format!("OPTIMIZE TABLE {name}"))
-            .unwrap_err();
-        assert_eq!(error.code, ErrorCode::TableNotFound, "{error}");
-        assert_eq!(fs::read(&path).unwrap(), before);
-    }
-    assert_eq!(
-        first(&mut writable_native(&path), "SELECT id FROM other"),
-        ScalarValue::Int64(88)
-    );
-}
-
-#[test]
-fn optimize_directory_native_table_before_and_after_reopen() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("events.goose");
-    let mut ctx = writable_directory(dir.path()).0;
-    ctx.execute_etl_sql("CREATE TABLE files.events USING GOOSE AS SELECT 1 AS id")
-        .unwrap();
-    ctx.execute_etl_sql("INSERT OVERWRITE files.events VALUES (2)")
-        .unwrap();
-    let before = fs::read(&path).unwrap();
-    for mut reader in [ctx, writable_directory(dir.path()).0] {
-        assert_eq!(
-            first(&mut reader, "SELECT id FROM files.events"),
-            ScalarValue::Int64(2)
-        );
-        assert_eq!(
-            first(&mut reader, "OPTIMIZE TABLE files.events (DRY_RUN)"),
-            ScalarValue::Utf8(path.to_string_lossy().into_owned())
-        );
-        assert_eq!(fs::read(&path).unwrap(), before);
-    }
-    writable_directory(dir.path())
-        .0
-        .execute_etl_sql("OPTIMIZE TABLE files.events")
-        .unwrap();
-    assert!(fs::metadata(&path).unwrap().len() < before.len() as u64);
-    assert_eq!(
-        first(
-            &mut writable_directory(dir.path()).0,
-            "SELECT id FROM files.events"
-        ),
-        ScalarValue::Int64(2)
-    );
 }
 
 #[test]
@@ -3595,46 +3002,6 @@ fn iceberg_snapshot_and_hive_partition_are_not_independent_tables() {
                 ScalarValue::Int64(42)
             );
         }
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn external_native_hard_link_is_read_only_for_every_mutation() {
-    let dir = tempfile::tempdir().unwrap();
-    let original = dir.path().join("orig.goose");
-    let alias = dir.path().join("alias.goose");
-    writable_native(&original)
-        .execute_etl_sql("CREATE TABLE nation AS SELECT 42 AS id")
-        .unwrap();
-    fs::hard_link(&original, &alias).unwrap();
-    let mut ctx = SessionContext::new();
-    ctx.apply_workspace(&spec(&format!(
-        "catalogs: {{db: {{type: goose, uri: '{}', read_only: false}}}}\ndefaults: {{use: db}}\ntables: {{saved: {{uri: '{}'}}}}",
-        alias.display(), original.display()
-    )), TrustedHost).unwrap();
-    assert_eq!(
-        first(&mut ctx, "SELECT id FROM saved"),
-        ScalarValue::Int64(42)
-    );
-    let before = fs::read(&original).unwrap();
-    for sql in [
-        "CALL dbgen(0.01, table='nation', format='goose', overwrite=true)",
-        "CREATE OR REPLACE TABLE db.nation USING GOOSE AS SELECT 99 AS id",
-        "INSERT OVERWRITE db.nation SELECT 99 AS id",
-        &format!(
-            "COPY (SELECT 99 AS id) TO '{}' (FORMAT GOOSE, OVERWRITE true)",
-            alias.display()
-        ),
-        "DROP TABLE db.nation",
-    ] {
-        let error = ctx.execute_etl_sql(sql).unwrap_err();
-        assert!(error.message.contains("read-only"), "{sql}: {error}");
-        assert_eq!(fs::read(&original).unwrap(), before);
-        assert_eq!(
-            first(&mut writable_native(&original), "SELECT id FROM nation"),
-            ScalarValue::Int64(42)
-        );
     }
 }
 
@@ -4031,45 +3398,12 @@ fn mounted_hive_values_survive_discovery_and_whole_dataset_overwrite() {
     }
 }
 
-#[cfg(unix)]
-#[test]
-fn read_only_native_mount_protects_hard_linked_writable_catalog() {
-    let dir = tempfile::tempdir().unwrap();
-    let original = dir.path().join("orig.goose");
-    let alias = dir.path().join("alias.goose");
-    writable_native(&original)
-        .execute_etl_sql("CREATE TABLE orig AS SELECT 42 AS id")
-        .unwrap();
-    fs::hard_link(&original, &alias).unwrap();
-    let workspace = spec(&format!(
-        "catalogs:\n  ro: {{type: goose, uri: '{}', read_only: true}}\n  db: {{type: goose, uri: '{}', read_only: false}}\ndefaults: {{use: db}}",
-        original.display(),
-        alias.display()
-    ));
-    let open = || {
-        let mut ctx = SessionContext::new();
-        ctx.apply_workspace(&workspace, TrustedHost).unwrap();
-        ctx
-    };
-    let before = fs::read(&original).unwrap();
-    let mut ctx = open();
-    for sql in [
-        "INSERT OVERWRITE db.orig SELECT 99 AS id",
-        "DROP TABLE db.orig",
-    ] {
-        let error = ctx.execute_etl_sql(sql).unwrap_err();
-        assert!(error.message.contains("read-only"), "{sql}: {error}");
-        assert_eq!(fs::read(&original).unwrap(), before);
-        assert_eq!(
-            first(&mut open(), "SELECT id FROM ro.orig"),
-            ScalarValue::Int64(42)
-        );
-    }
-}
-
 #[test]
 fn invalid_sample_storage_fails_before_the_first_table_is_published() {
-    for format in ["iceberg", "goose"] {
+    for (format, expected) in [
+        ("iceberg", ErrorCode::DataCorruption),
+        ("goose", ErrorCode::CasConflict),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let region = if format == "iceberg" {
@@ -4082,17 +3416,12 @@ fn invalid_sample_storage_fails_before_the_first_table_is_published() {
                 .unwrap();
             part
         } else {
-            let file = root.join("region.goose");
-            fs::write(&file, b"unrelated bytes").unwrap();
-            file
+            let part = root.join("region/unrelated.goose");
+            fs::create_dir_all(part.parent().unwrap()).unwrap();
+            fs::write(&part, b"unrelated bytes").unwrap();
+            part
         };
-        assert_sample_rejected(
-            root,
-            &region,
-            format,
-            "overwrite=true",
-            ErrorCode::DataCorruption,
-        );
+        assert_sample_rejected(root, &region, format, "overwrite=true", expected);
     }
 }
 
@@ -4172,69 +3501,6 @@ fn sample_overwrite_can_use_the_last_available_iceberg_row_ids() {
         .unwrap();
     let updated = fs::read_to_string(root.join("region/metadata/v2.metadata.json")).unwrap();
     assert!(updated.contains(&format!(r#""next-row-id": {}"#, i64::MAX)));
-}
-
-#[cfg(unix)]
-#[test]
-fn sample_overwrite_requires_a_writable_goose_catalog_before_publishing() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    writable_directory(root)
-        .0
-        .execute_etl_sql("CREATE TABLE files.region USING GOOSE AS SELECT 42 AS id")
-        .unwrap();
-    let region = root.join("region.goose");
-    fs::set_permissions(&region, fs::Permissions::from_mode(0o444)).unwrap();
-    assert_sample_rejected(
-        root,
-        &region,
-        "goose",
-        "overwrite=true",
-        ErrorCode::AuthRequired,
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn skipped_sample_can_use_a_read_only_goose_catalog() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let dir = tempfile::tempdir().unwrap();
-    let region = dir.path().join("region.goose");
-    writable_native(&region)
-        .execute_etl_sql("CREATE TABLE region AS SELECT 42 AS id")
-        .unwrap();
-    let before = fs::read(&region).unwrap();
-    fs::set_permissions(&region, fs::Permissions::from_mode(0o444)).unwrap();
-    let sql = format!(
-        "CALL dbgen(0.01, table='region', format='goose', if_not_exists=true, location='{}')",
-        dir.path().display()
-    );
-    let SqlOutput::Rows { batches, .. } = SessionContext::new().execute_etl_sql(&sql).unwrap()
-    else {
-        panic!("missing sample summary")
-    };
-    assert_eq!(batches[0].get_row(0)[4].to_string(), "skipped");
-    assert_eq!(fs::read(&region).unwrap(), before);
-}
-
-#[cfg(unix)]
-#[test]
-fn sample_creation_requires_a_writable_goose_catalog_before_publishing() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let region = root.join("region.goose");
-    writable_native(&region)
-        .execute_etl_sql("CREATE TABLE other AS SELECT 42 AS id")
-        .unwrap();
-    fs::set_permissions(&region, fs::Permissions::from_mode(0o444)).unwrap();
-    for mode in ["overwrite=false", "if_not_exists=true"] {
-        assert_sample_rejected(root, &region, "goose", mode, ErrorCode::AuthRequired);
-    }
 }
 
 #[test]

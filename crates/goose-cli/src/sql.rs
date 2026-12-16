@@ -1033,11 +1033,6 @@ mod tests {
             catalog.baseline.catalogs["main"],
             goose_io::workspace::CatalogSpec::IcebergRest { .. }
         ));
-        let native = local("https://catalog.example/data.GOOSE?version=1");
-        assert!(matches!(
-            native.baseline.catalogs["main"],
-            goose_io::workspace::CatalogSpec::Goose { .. }
-        ));
         let sql = local(":memory:");
         for mode in ["EXPLAIN", "EXPLAIN VERBOSE", "EXPLAIN ANALYZE"] {
             let query = format!("{mode} SELECT 'https://example.invalid/data?view=fixture' AS uri");

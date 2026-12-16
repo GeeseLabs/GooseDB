@@ -101,20 +101,7 @@ fn write_hex_table(path: &Path, rows: usize, stripe_rows: Option<usize>) -> Vec<
         stripe_rows,
         ..GooseWriteOptions::default()
     };
-    let _lock = lock_sink_target(path).unwrap();
-    write_table_local_locked(
-        path,
-        "t",
-        &schema,
-        SinkWriteMode::Append,
-        Some(&opts),
-        |file, target| {
-            let mut writer = StripeWriter::new(&schema, target.prepare_options(&schema)?);
-            target.push_batch(file, &mut writer, &data)?;
-            target.flush_writer(file, &mut writer)
-        },
-    )
-    .unwrap();
+    write_goose_file(path, &schema, &[data], opts, &[], SinkWriteMode::Overwrite).unwrap();
     ids.into_iter()
         .zip(labels)
         .map(|(id, label)| vec![id, label])
@@ -133,52 +120,43 @@ fn remote_open_requests(
         heads: Default::default(),
         gets: Default::default(),
     });
-    let db = GooseDb::inspect_with_store("s3://bucket/root_open.goose", store.clone()).unwrap();
+    let file = GooseFile::open_with_store("s3://bucket/root_open.goose", store.clone()).unwrap();
     let requests = store.requests();
-    let source = db.open_table("t", None).unwrap();
+    let source = file.open_table("t");
     assert_eq!(scanned_rows(&source), expected);
     requests
 }
 
 #[test]
-fn remote_open_reads_root_with_one_suffix_get() {
+fn remote_open_reads_trailer_and_footer_with_one_suffix_get() {
     let dir = tempfile::tempdir().unwrap();
-    let footer_root = |path: &Path| {
+    let trailer_of = |path: &Path| {
         let bytes = std::fs::read(path).unwrap();
-        match root_from_tail(&bytes, bytes.len() as u64) {
-            RootDecode::Valid(root) => root,
-            other => panic!("unexpected footer {other:?}"),
-        }
+        FileTrailer::decode(&bytes, bytes.len() as u64).unwrap()
     };
 
-    // A file shorter than the tail: the suffix holds the whole object.
+    // A file shorter than the 64 KiB tail: the suffix holds the whole object.
     let small = dir.path().join("small.goose");
     let small_rows = write_hex_table(&small, 16, None);
-    assert!(std::fs::metadata(&small).unwrap().len() < REMOTE_TAIL_BYTES);
-    // A file longer than the tail whose footer and catalog fit inside it.
+    assert!(std::fs::metadata(&small).unwrap().len() < DEFAULT_TAIL_READ_BYTES);
+    // A file longer than the 64 KiB tail whose footer fits inside it.
     let large = dir.path().join("large.goose");
     let large_rows = write_hex_table(&large, 24_576, Some(512));
-    assert_eq!(footer_root(&large).generation, 1);
-    assert_eq!(inspect(&large).chain.depth, 0);
-    assert!(std::fs::metadata(&large).unwrap().len() > REMOTE_TAIL_BYTES);
-    assert!(footer_root(&large).compressed_len + (ROOT_BYTES as u64) < REMOTE_TAIL_BYTES);
-    // The first table of a previously published empty file also opens from one tail.
-    let wide = dir.path().join("wide_catalog.goose");
-    GooseDb::open_or_create_local(&wide).unwrap();
-    let wide_rows = write_hex_table(&wide, 2_000, Some(2));
-    assert_eq!(footer_root(&wide).generation, 2);
-    assert_eq!(inspect(&wide).chain.depth, 0);
-    assert!(footer_root(&wide).compressed_len > 64 << 10);
-    assert_eq!(remote_open_requests(&wide, true, &wide_rows), (0, 1));
-    // Once the catalog exceeds the tail it needs one extra range GET.
-    let mut catalog = inspect(&wide).catalog.materialize_owned().unwrap();
-    catalog
-        .metadata
-        .insert("padding".into(), (0..10_000).map(hex_label).collect());
-    publish_next_generation(&wide, &encode_snapshot(&catalog).unwrap());
-    assert!(footer_root(&wide).compressed_len > REMOTE_TAIL_BYTES);
+    assert!(std::fs::metadata(&large).unwrap().len() > DEFAULT_TAIL_READ_BYTES);
+    assert!(
+        u64::from(trailer_of(&large).footer_comp_len) + (FILE_TRAILER_BYTES as u64)
+            < DEFAULT_TAIL_READ_BYTES
+    );
+    // A file whose footer exceeds the 64 KiB tail needs one extra range GET.
+    let wide = dir.path().join("wide_footer.goose");
+    let wide_rows = write_hex_table(&wide, 2_000, Some(512));
+    rewrite_v3_footer(&wide, |f| {
+        f.metadata
+            .insert("padding".into(), (0..10_000).map(hex_label).collect());
+    });
+    assert!(u64::from(trailer_of(&wide).footer_comp_len) > DEFAULT_TAIL_READ_BYTES);
 
-    for (path, rows, catalog_gets) in [
+    for (path, rows, extra_gets) in [
         (&small, &small_rows, 0),
         (&large, &large_rows, 0),
         (&wide, &wide_rows, 1),
@@ -191,13 +169,13 @@ fn remote_open_reads_root_with_one_suffix_get() {
         );
         assert_eq!(
             remote_open_requests(path, true, rows),
-            (0, 1 + catalog_gets),
+            (0, 1 + extra_gets),
             "suffix open of {}",
             path.display()
         );
         assert_eq!(
             remote_open_requests(path, false, rows),
-            (1, 1 + catalog_gets),
+            (1, 1 + extra_gets),
             "HEAD + range open of {}",
             path.display()
         );
@@ -205,29 +183,18 @@ fn remote_open_reads_root_with_one_suffix_get() {
 }
 
 fn local_rows_of(path: &Path) -> Vec<Vec<ScalarValue>> {
-    scanned_rows(&inspect(path).open_table("t", None).unwrap())
+    scanned_rows(&inspect(path).open_table("t"))
 }
 
-/// Rewrites the latest catalog with every column chunk passed through `edit`.
+/// Rewrites the v3 footer with every column chunk passed through `edit`.
 fn rewrite_chunk_metas(path: &Path, edit: impl Fn(&mut ColumnChunkMeta)) {
-    let db = inspect(path);
-    let mut owned = db.catalog.materialize_owned().unwrap();
-    for table in owned.tables.values_mut() {
-        for stripe in &mut table.stripes {
+    rewrite_v3_footer(path, |f| {
+        for stripe in &mut f.stripes {
             for col in &mut stripe.columns {
                 edit(col);
             }
         }
-    }
-    let fb_bytes = encode_snapshot(&owned).unwrap();
-    let mut out = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .unwrap();
-    out.seek(SeekFrom::End(0)).unwrap();
-    let mut admitted = crate::local_io::AdmittedFile::new(out).unwrap();
-    publish_local(&mut admitted, db.root.generation + 1, &fb_bytes).unwrap();
+    });
 }
 
 /// 8 pages of 4,096 rows. `cat` cycles through 16 dictionary values in every page, except that
@@ -264,19 +231,27 @@ fn page_dict_batch() -> (Schema, RowVector, Vec<Option<String>>) {
 /// One stripe holding `page_dict_batch`.
 fn page_dict_table(path: &Path) -> (Schema, Vec<Option<String>>) {
     let (schema, data, cats) = page_dict_batch();
-    GooseDb::append_batches(path, "t", &schema, std::slice::from_ref(&data)).unwrap();
+    write_single(path, &schema, std::slice::from_ref(&data));
     (schema, cats)
 }
 
-/// Scans table `t` of `db` with `filters` through `read_morsel`, or through the morsel cursor
-/// when `cursor`, and returns the number of selected rows and the scan's metrics.
+/// Scans `file` with `filters` through `read_morsel`, or through the morsel cursor when `cursor`,
+/// and returns the number of selected rows and the scan's metrics.
 fn dict_scan(
-    db: &GooseDb,
+    file: &GooseFile,
     projection: Option<&[usize]>,
     filters: &[Expr],
     cursor: bool,
 ) -> (usize, GooseScanMetrics) {
-    let src = db.open_table("t", None).unwrap();
+    dict_scan_source(&file.open_table("t"), projection, filters, cursor)
+}
+
+fn dict_scan_source(
+    src: &GooseTableSource,
+    projection: Option<&[usize]>,
+    filters: &[Expr],
+    cursor: bool,
+) -> (usize, GooseScanMetrics) {
     let (morsels, _) = src.plan_morsels(projection, filters, 4096).unwrap();
     let mut rows = 0;
     for m in &morsels {
@@ -312,14 +287,7 @@ fn page_dict_bitmap_reads_only_pages_holding_selected_codes() {
     assert!(!needle_rows.is_empty());
 
     let db = inspect(&path);
-    let col = db
-        .catalog
-        .table("t")
-        .unwrap()
-        .stripe(0)
-        .unwrap()
-        .column(0)
-        .unwrap();
+    let col = db.view().stripe(0).unwrap().column(0).unwrap();
     let paged = col.paged_meta().unwrap();
     assert!(paged.dict.is_some());
     assert_eq!(paged.page_count, 8);
@@ -332,7 +300,7 @@ fn page_dict_bitmap_reads_only_pages_holding_selected_codes() {
 
     // Every page's zone map spans `c07x`, so only the bitmap can skip pages 0, 1 and 3..=7.
     let eq = goose_ir::col("cat").eq(utf8_lit("c07x"));
-    let src = db.open_table("t", None).unwrap();
+    let src = db.open_table("t");
     let (rows, _) = scan_values(&src, std::slice::from_ref(&eq), 1);
     assert_eq!(rows, needle_rows);
     let metrics = src.scan_metrics();
@@ -343,13 +311,13 @@ fn page_dict_bitmap_reads_only_pages_holding_selected_codes() {
         list: vec![utf8_lit("c07x"), utf8_lit("c99")],
         negated: false,
     };
-    let src = db.open_table("t", None).unwrap();
+    let src = db.open_table("t");
     let (rows, _) = scan_values(&src, std::slice::from_ref(&in_list), 1);
     assert_eq!(rows, needle_rows);
     assert_eq!(src.scan_metrics().pruned_pages, 7);
 
     // A value present in every page skips nothing.
-    let src = db.open_table("t", None).unwrap();
+    let src = db.open_table("t");
     let (rows, _) = scan_values(&src, &[goose_ir::col("cat").eq(utf8_lit("c03"))], 0);
     let expected = cats.iter().filter(|c| c.as_deref() == Some("c03")).count();
     assert_eq!(rows.len(), expected);
@@ -397,7 +365,7 @@ fn null_selecting_predicates_never_skip_dictionary_pages() {
         (distinct, cats.len()),
         (or_null, cats.len()),
     ] {
-        let src = db.open_table("t", None).unwrap();
+        let src = db.open_table("t");
         let (rows, _) = scan_values(&src, std::slice::from_ref(&filter), 0);
         assert_eq!(rows.len(), expected, "{filter:?}");
         assert_eq!(
@@ -409,7 +377,7 @@ fn null_selecting_predicates_never_skip_dictionary_pages() {
     }
 
     // `= c07x AND IS NOT NULL` rejects NULL and still skips the seven pages without the code.
-    let src = db.open_table("t", None).unwrap();
+    let src = db.open_table("t");
     let filters = [
         goose_ir::col("cat").eq(utf8_lit("c07x")),
         Expr::IsNotNull(Box::new(goose_ir::col("cat"))),
@@ -426,6 +394,7 @@ fn bloom_table(path: &Path) -> Schema {
         Field::new("id", DataType::Int64, false),
         Field::new("name", DataType::Utf8, true),
     ]);
+    let mut batches = Vec::with_capacity(4);
     for s in 0..4i64 {
         let ids: Vec<i64> = (0..4_096).map(|i| 8 * i + s).collect();
         let names = ids
@@ -439,9 +408,9 @@ fn bloom_table(path: &Path) -> Schema {
             })
             .collect();
         let ids = ids.into_iter().map(ScalarValue::Int64).collect();
-        let data = batch(&schema, &[ids, names]);
-        GooseDb::append_batches(path, "u", &schema, std::slice::from_ref(&data)).unwrap();
+        batches.push(batch(&schema, &[ids, names]));
     }
+    write_multi_stripe(path, &schema, &batches, GooseWriteOptions::default());
     schema
 }
 
@@ -463,9 +432,9 @@ fn full_size_unique_and_dictionary_stripe_blooms() {
                 .collect(),
         ],
     );
-    GooseDb::append_batches(&path, "t", &schema, &[data]).unwrap();
+    write_single(&path, &schema, &[data]);
     let db = inspect(&path);
-    let table = db.catalog.table("t").unwrap();
+    let table = db.view();
     assert_eq!(table.num_stripes(), 1);
     let stripe = table.stripe(0).unwrap();
     assert!(
@@ -480,7 +449,7 @@ fn full_size_unique_and_dictionary_stripe_blooms() {
     let cat = stripe.column(1).unwrap();
     assert!(cat.paged_meta().unwrap().dict.is_some());
     assert_eq!(cat.bloom_span().unwrap().compressed_len, 8 + 2 * 32);
-    let src = db.open_table("t", None).unwrap();
+    let src = db.open_table("t");
     for (name, present, absent) in [
         ("id", ScalarValue::Int64(2), ScalarValue::Int64(1)),
         (
@@ -501,7 +470,7 @@ fn stripe_bloom_filters_skip_stripes_without_probed_values() {
     let path = dir.path().join("bloom.goose");
     bloom_table(&path);
     let db = inspect(&path);
-    let table = db.catalog.table("u").unwrap();
+    let table = db.view();
     assert_eq!(table.num_stripes(), 4);
     for s in 0..4 {
         let stripe = table.stripe(s).unwrap();
@@ -543,7 +512,7 @@ fn stripe_bloom_filters_skip_stripes_without_probed_values() {
         (goose_ir::col("id").eq(id(8 * 10 + 5)), vec![], 4),
     ];
     for (filter, expected, pruned) in cases {
-        let src = db.open_table("u", None).unwrap();
+        let src = db.open_table("u");
         let (mut rows, stats) = scan_values(&src, std::slice::from_ref(&filter), 0);
         rows.sort_by_key(|v| v.as_integer());
         let expected: Vec<ScalarValue> = expected.into_iter().map(ScalarValue::Int64).collect();
@@ -572,7 +541,7 @@ fn stripe_bloom_filters_skip_stripes_without_probed_values() {
         or_null,
         not_distinct_null,
     ] {
-        let src = db.open_table("u", None).unwrap();
+        let src = db.open_table("u");
         let (rows, stats) = scan_values(&src, std::slice::from_ref(&filter), 1);
         assert_eq!(
             rows.iter().filter(|v| v.is_null()).count(),
@@ -584,12 +553,12 @@ fn stripe_bloom_filters_skip_stripes_without_probed_values() {
 }
 
 /// Overwrites the bytes of every external Bloom filter in `path` with `corrupt` and, when
-/// `reseal`, records the checksum of the new bytes in the catalog.
+/// `reseal`, records the checksum of the new bytes in the footer.
 fn corrupt_bloom_bytes(path: &Path, corrupt: fn(&mut [u8]), reseal: bool) {
     let db = inspect(path);
     let mut image = std::fs::read(path).unwrap();
     let mut crcs = BTreeMap::new();
-    let tv = db.catalog.table("u").unwrap();
+    let tv = db.view();
     for s in 0..tv.num_stripes() {
         let stripe = tv.stripe(s).unwrap();
         for c in 0..stripe.num_columns() {
@@ -612,35 +581,34 @@ fn corrupt_bloom_bytes(path: &Path, corrupt: fn(&mut [u8]), reseal: bool) {
 
 #[test]
 fn disordered_skip_index_spans_fail_open() {
-    use goose_format::catalog::ArchivedCatalogPayload;
-    use goose_format::catalog::VerifiedSegment;
-
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("unordered.goose");
     let (schema, data, _) = page_dict_batch();
-    for _ in 0..2 {
-        GooseDb::append_batches(&path, "t", &schema, std::slice::from_ref(&data)).unwrap();
-    }
-    let catalog = inspect(&path).catalog.materialize_owned().unwrap();
+    write_multi_stripe(
+        &path,
+        &schema,
+        &[data.clone(), data],
+        GooseWriteOptions::default(),
+    );
+    let file = inspect(&path);
+    let view = file.view();
+    let raw_valid = view.raw_footer_bytes().to_vec();
     for bloom in [true, false] {
-        let mut payload = encode_snapshot(&catalog).unwrap();
-        let seg = VerifiedSegment::new(Bytes::copy_from_slice(&payload)).unwrap();
-        let ArchivedCatalogPayload::Snapshot(tables) = &seg.root().payload else {
-            panic!("expected snapshot payload");
-        };
-        let batch = &tables[0].stripes;
+        let archived = view.archived_footer();
+        let batch = &archived.stripes;
         let spans = if bloom {
             batch.bloom_spans.as_slice()
         } else {
             batch.page_dict_mask_spans.as_slice()
         };
         assert_eq!(spans.len(), 2);
-        let start = spans.as_ptr() as usize - seg.bytes().as_ptr() as usize;
+        let start = spans.as_ptr() as usize - view.raw_footer_bytes().as_ptr() as usize;
         let len = std::mem::size_of_val(spans);
+        let mut payload = raw_valid.clone();
         payload[start..start + len].rotate_left(len / 2);
-        publish_next_generation(&path, &payload);
+        rewrite_v3_raw_footer(&path, &payload);
         let db = inspect(&path);
-        let table = db.catalog.table("t").unwrap();
+        let table = db.view();
         for s in 0..2 {
             let stripe = table.stripe(s).unwrap();
             if bloom {
@@ -650,7 +618,7 @@ fn disordered_skip_index_spans_fail_open() {
             }
         }
         let eq = goose_ir::col("v").eq(Expr::Literal(ScalarValue::Int64(42)));
-        let src = db.open_table("t", None).unwrap();
+        let src = db.open_table("t");
         assert_eq!(
             scan_values(&src, &[eq], 1).0,
             vec![ScalarValue::Int64(42); 2]
@@ -694,7 +662,7 @@ fn corrupt_skip_indexes_fail_open_without_dropping_rows() {
     ];
     let check_bloom = |path: &Path, label: &str| {
         let db = inspect(path);
-        let src = db.open_table("u", None).unwrap();
+        let src = db.open_table("u");
         let filter = goose_ir::col("id").eq(Expr::Literal(ScalarValue::Int64(802)));
         let (rows, stats) = scan_values(&src, std::slice::from_ref(&filter), 0);
         assert_eq!(rows, vec![ScalarValue::Int64(802)], "{label}");
@@ -727,9 +695,7 @@ fn corrupt_skip_indexes_fail_open_without_dropping_rows() {
     let dict_path = dir.path().join("dict_bytes.goose");
     let (_, cats) = page_dict_table(&dict_path);
     let span = inspect(&dict_path)
-        .catalog
-        .table("t")
-        .unwrap()
+        .view()
         .stripe(0)
         .unwrap()
         .column(0)
@@ -782,12 +748,11 @@ fn external_bloom_table(path: &Path) -> GooseWriteSummary {
         Field::new("day", DataType::Date32, false),
         Field::new("note", DataType::Utf8, false),
     ]);
-    let mut writer = GooseFileWriter::create(path).unwrap();
     let options = GooseWriteOptions {
         stripe_rows: Some(8_192),
         ..GooseWriteOptions::default()
     };
-    let mut table = writer.begin_table("b", &schema, options, &[]).unwrap();
+    let mut writer = GooseFileWriter::create(path, &schema, options).unwrap();
     for s in 0..8i64 {
         let values: Vec<i64> = (0..8_192).map(|i| 8 * i + s).collect();
         let small = |make: fn(i32) -> ScalarValue| {
@@ -802,9 +767,8 @@ fn external_bloom_table(path: &Path) -> GooseWriteSummary {
                 .map(|v| ScalarValue::Utf8(format!("n{v:07}")))
                 .collect(),
         ];
-        table.write_batch(&batch(&schema, &columns)).unwrap();
+        writer.write_batch(&batch(&schema, &columns)).unwrap();
     }
-    table.finish().unwrap();
     writer.finish().unwrap()
 }
 
@@ -814,15 +778,11 @@ fn bloom_filters_live_in_the_data_area_after_their_stripe() {
     let path = dir.path().join("external_bloom.goose");
     let summary = external_bloom_table(&path);
     let db = inspect(&path);
-    let tv = db.catalog.table("b").unwrap();
+    let tv = db.view();
     assert_eq!(tv.num_stripes(), 8);
     let mut bloom_bytes = 0u64;
     for s in 0..tv.num_stripes() {
-        let stripe = tv
-            .stripe(s)
-            .unwrap()
-            .to_owned_meta(&tv.loc.ir_schema)
-            .unwrap();
+        let stripe = tv.stripe(s).unwrap().to_owned_meta(&tv.ir_schema).unwrap();
         // The stripe's filters are contiguous, in column order, right after its column chunks.
         let chunks_end = stripe
             .columns
@@ -849,14 +809,14 @@ fn bloom_filters_live_in_the_data_area_after_their_stripe() {
                 col.paged.storage_bytes() + u64::from(span.compressed_len)
             );
         }
-        assert!(next <= db.root.catalog_offset);
+        assert!(next <= tv.trailer.footer_offset);
     }
-    // The catalog carries only the 32-byte spans.
+    // The footer carries only the 32-byte spans.
     assert!(bloom_bytes > 250_000, "{bloom_bytes}");
     assert!(
-        summary.catalog_uncompressed_bytes * 20 < bloom_bytes,
-        "{} catalog bytes vs {bloom_bytes} Bloom bytes",
-        summary.catalog_uncompressed_bytes
+        summary.footer_uncompressed_bytes * 20 < bloom_bytes,
+        "{} footer bytes vs {bloom_bytes} Bloom bytes",
+        summary.footer_uncompressed_bytes
     );
 }
 
@@ -866,7 +826,7 @@ fn only_equality_and_in_predicates_read_bloom_filters() {
     let path = dir.path().join("lazy_bloom.goose");
     external_bloom_table(&path);
     let db = inspect(&path);
-    let tv = db.catalog.table("b").unwrap();
+    let tv = db.view();
     let column_bloom_bytes = |c: usize| -> u64 {
         (0..tv.num_stripes())
             .map(|s| {
@@ -900,7 +860,7 @@ fn only_equality_and_in_predicates_read_bloom_filters() {
         (None, vec![range]),
         (None, vec![not_eq]),
     ] {
-        let src = db.open_table("b", None).unwrap();
+        let src = db.open_table("b");
         let (_, stats) = src.plan_morsels(projection, &filters, 4096).unwrap();
         assert_eq!(stats.pruned_files, 0, "{filters:?}");
         assert_eq!(src.scan_metrics().bytes_read, 0, "{filters:?}");
@@ -952,14 +912,14 @@ fn only_equality_and_in_predicates_read_bloom_filters() {
         ),
     ];
     for (filter, column, pruned) in cases {
-        let src = db.open_table("b", None).unwrap();
+        let src = db.open_table("b");
         let (rows, stats) = scan_values(&src, std::slice::from_ref(&filter), column);
         assert_eq!(stats.pruned_files, pruned, "{filter:?}");
         assert_eq!(rows.len(), 8 - pruned, "{filter:?}");
         let planned = src.scan_metrics().bytes_read;
         assert!(planned >= column_bloom_bytes(column), "{filter:?}");
         // Planning reads filters; the surviving stripes add their column data.
-        let src = db.open_table("b", None).unwrap();
+        let src = db.open_table("b");
         src.plan_morsels(None, std::slice::from_ref(&filter), 4096)
             .unwrap();
         assert_eq!(
@@ -970,7 +930,7 @@ fn only_equality_and_in_predicates_read_bloom_filters() {
     }
 
     // An equality on a value outside every zone map reads no filter.
-    let src = db.open_table("b", None).unwrap();
+    let src = db.open_table("b");
     let (_, stats) = src
         .plan_morsels(
             None,
@@ -988,12 +948,8 @@ fn page_dict_masks_live_in_the_data_area_after_their_stripe() {
     let path = dir.path().join("external_page_dict.goose");
     page_dict_table(&path);
     let db = inspect(&path);
-    let tv = db.catalog.table("t").unwrap();
-    let stripe = tv
-        .stripe(0)
-        .unwrap()
-        .to_owned_meta(&tv.loc.ir_schema)
-        .unwrap();
+    let tv = db.view();
+    let stripe = tv.stripe(0).unwrap().to_owned_meta(&tv.ir_schema).unwrap();
     let (cat, v) = (&stripe.columns[0], &stripe.columns[1]);
     let span = cat.page_dict_mask.expect("bitmap span");
     assert!(v.page_dict_mask.is_none());
@@ -1007,7 +963,7 @@ fn page_dict_masks_live_in_the_data_area_after_their_stripe() {
         cat.paged.page_index.offset + u64::from(cat.paged.page_index.compressed_len)
     );
     assert!(span.offset + u64::from(span.compressed_len) <= v.paged.data_offset);
-    assert!(span.offset + u64::from(span.compressed_len) <= db.root.catalog_offset);
+    assert!(span.offset + u64::from(span.compressed_len) <= tv.trailer.footer_offset);
     assert_eq!(
         check_coalesce_whole_col(&cat.paged),
         usize::try_from(cat.paged.storage_bytes()).ok()
@@ -1020,9 +976,9 @@ fn page_dict_masks_live_in_the_data_area_after_their_stripe() {
     let bitmap = &image[span.offset as usize..][..span.compressed_len as usize];
     span.verify(bitmap).unwrap();
 
-    // The catalog carries the span but none of the bitmap bytes.
-    let catalog = encode_snapshot(&db.catalog.materialize_owned().unwrap()).unwrap();
-    assert!(!catalog.windows(bitmap.len()).any(|w| w == bitmap));
+    // The footer carries the span but none of the bitmap bytes.
+    let footer_bytes = &image[tv.trailer.footer_offset as usize..image.len() - FILE_TRAILER_BYTES];
+    assert!(!footer_bytes.windows(bitmap.len()).any(|w| w == bitmap));
 }
 
 #[test]
@@ -1037,9 +993,7 @@ fn only_null_rejecting_dictionary_filters_read_page_dict_masks() {
     rewrite_chunk_metas(&bare, |c| c.page_dict_mask = None);
     let (db, bare_db) = (inspect(&path), inspect(&bare));
     assert!(
-        db.catalog
-            .table("t")
-            .unwrap()
+        db.view()
             .stripe(0)
             .unwrap()
             .column(0)
@@ -1111,16 +1065,15 @@ fn only_null_rejecting_dictionary_filters_read_page_dict_masks() {
 }
 
 #[test]
-fn fragment_commit_relocates_page_dict_masks() {
+fn dataset_commit_preserves_page_dict_masks_across_parts() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("fragments.goose");
+    let dataset = dir.path().join("parts");
     let (schema, data, cats) = page_dict_batch();
-    let mut config = SinkConfig::new(&path);
-    config.table_name = Some("t".into());
+    let mut config = SinkConfig::new(&dataset);
     config.format = SinkFormat::Goose;
-    config.write_mode = SinkWriteMode::Append;
+    config.write_mode = SinkWriteMode::Overwrite;
     config.goose_options = Some(GooseWriteOptions::default());
-    let staging = staging_dir_for(&path, &new_run_id());
+    let staging = staging_dir_for(&dataset, &new_run_id());
     let mut outcomes = Vec::new();
     for worker in 0..2 {
         let mut writer =
@@ -1130,28 +1083,29 @@ fn fragment_commit_relocates_page_dict_masks() {
     }
     let summary = commit_sink(&config, &schema, outcomes).unwrap();
     assert_eq!(summary.rows_written, 2 * cats.len() as u64);
+    assert_eq!(summary.files_written, 2);
 
-    // Each fragment stripe keeps a bitmap that matches its checksum at its new offset, right
-    // after its column's relocated page index.
-    let db = inspect(&path);
-    let image = std::fs::read(&path).unwrap();
-    let tv = db.catalog.table("t").unwrap();
-    assert!(tv.num_stripes() >= 2);
-    for s in 0..tv.num_stripes() {
-        let stripe = tv
-            .stripe(s)
-            .unwrap()
-            .to_owned_meta(&tv.loc.ir_schema)
-            .unwrap();
-        let span = stripe.columns[0]
-            .page_dict_mask
-            .unwrap_or_else(|| panic!("stripe {s}"));
+    // Every committed `part-*.goose` file keeps a valid bitmap right after its page index.
+    let mut part_paths: Vec<String> = std::fs::read_dir(&dataset)
+        .unwrap()
+        .map(|e| e.unwrap().path().to_string_lossy().into_owned())
+        .filter(|p| p.ends_with(".goose"))
+        .collect();
+    part_paths.sort();
+    assert_eq!(part_paths.len(), 2);
+    for p in &part_paths {
+        let part_path = Path::new(p);
+        let file = inspect(part_path);
+        let image = std::fs::read(part_path).unwrap();
+        let tv = file.view();
+        assert_eq!(tv.num_stripes(), 1);
+        let stripe = tv.stripe(0).unwrap().to_owned_meta(&tv.ir_schema).unwrap();
+        let span = stripe.columns[0].page_dict_mask.expect("bitmap span");
         assert!(stripe.columns[1].page_dict_mask.is_none());
         let page_index = stripe.columns[0].paged.page_index;
         assert_eq!(
             span.offset,
-            page_index.offset + u64::from(page_index.compressed_len),
-            "stripe {s}"
+            page_index.offset + u64::from(page_index.compressed_len)
         );
         span.verify(&image[span.offset as usize..][..span.compressed_len as usize])
             .unwrap();
@@ -1160,7 +1114,13 @@ fn fragment_commit_relocates_page_dict_masks() {
     let needle_rows = cats.iter().filter(|c| c.as_deref() == Some("c07x")).count();
     let eq = goose_ir::col("cat").eq(utf8_lit("c07x"));
     for cursor in [false, true] {
-        let (rows, metrics) = dict_scan(&db, None, std::slice::from_ref(&eq), cursor);
+        let src = GooseTableSource::open_locations(
+            "t",
+            part_paths.clone(),
+            StorageCredentials::default(),
+        )
+        .unwrap();
+        let (rows, metrics) = dict_scan_source(&src, None, std::slice::from_ref(&eq), cursor);
         assert_eq!(rows, 2 * needle_rows, "cursor={cursor}");
         assert!(metrics.pruned_pages > 0, "cursor={cursor}");
     }

@@ -202,7 +202,6 @@ fn validate_section_patches(
                 ],
                 Some("remote") => &["type", "compute"],
                 Some("iceberg" | "directory") => &["type", "uri", "auth", "read_only", "limits"],
-                Some("goose") => &["type", "uri", "auth", "read_only"],
                 Some("sample") => &["type", "dataset", "sf", "seed"],
                 Some("plugin") => &["type", "driver", "uri", "auth", "read_only", "options"],
                 Some(_) => {

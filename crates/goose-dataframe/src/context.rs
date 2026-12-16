@@ -341,16 +341,6 @@ impl SessionContext {
             return Ok(SinkResolution::Absent);
         };
         match mount.kind {
-            MountKind::Goose if !mount.read_only => {
-                let Some(source) = self.mounted_table(name)? else {
-                    return Ok(SinkResolution::Absent);
-                };
-                let target = source
-                    .as_any()
-                    .downcast_ref::<goose_io::GooseTableSource>()
-                    .map(|source| registration::goose_sink_target(mount.source.clone(), source));
-                Ok(SinkResolution::existing(target))
-            }
             MountKind::IcebergDirectory if !mount.read_only => {
                 let credentials = self.mount_credentials(mount, &mount.source)?;
                 let catalog = goose_io::iceberg::directory_catalog::DirectoryCatalog::open(
@@ -688,14 +678,9 @@ impl SchemaProvider for SessionContext {
     }
 
     fn default_table_format_for(&self, name: &str) -> Option<SinkFormat> {
-        let (mount, namespace, _) = self.runtime_mount_for_table(name)?;
-        if !mount.read_only && mount.kind == goose_io::mounts::MountKind::IcebergDirectory {
-            return Some(SinkFormat::Iceberg);
-        }
-        (!mount.read_only
-            && mount.kind == goose_io::mounts::MountKind::Goose
-            && runtime::native_namespace(namespace))
-        .then_some(SinkFormat::Goose)
+        let (mount, _, _) = self.runtime_mount_for_table(name)?;
+        (!mount.read_only && mount.kind == goose_io::mounts::MountKind::IcebergDirectory)
+            .then_some(SinkFormat::Iceberg)
     }
 
     fn goose_table_for_overwrite(
@@ -705,34 +690,7 @@ impl SchemaProvider for SessionContext {
     ) -> exn::Result<Option<String>, goose_sql::SqlError> {
         self.validate_write_mount(Some(name)).map_err(df_to_sql)?;
         self.validate_write_location(location).map_err(df_to_sql)?;
-        if let Some(table) = self.goose_write_table(name, location) {
-            return Ok(Some(table));
-        }
-
-        let aliases = self.directory_goose_aliases(location);
-        if !aliases.iter().any(|alias| alias == name) {
-            return Ok(None);
-        }
-        let credentials = self
-            .credentials_for_sink(location, Some(name))
-            .map_err(io_to_sql)?;
-        let db = match goose_io::GooseDb::inspect_location(location, credentials) {
-            Ok(db) => db,
-            Err(e) if e.code == goose_ir::ErrorCode::TableNotFound => return Ok(None),
-            Err(e) => return Err(io_to_sql(e)),
-        };
-        let tables = db.tables().map_err(io_to_sql)?;
-        if let [(physical, _)] = tables.as_slice()
-            && aliases.contains(physical)
-        {
-            return Ok(Some(physical.clone()));
-        }
-        if tables.is_empty() || tables.iter().any(|(table, _)| table == name) {
-            return Ok(None);
-        }
-        exn::bail!(goose_sql::SqlError::invalid_sql(
-            "Mounted Goose file contains a different physical table"
-        ))
+        Ok(None)
     }
 
     fn iceberg_catalog_for_create(
@@ -781,7 +739,6 @@ impl SchemaProvider for SessionContext {
             return None;
         }
         match mount.kind {
-            MountKind::Goose if runtime::native_namespace(namespace) => Some(mount.source.clone()),
             MountKind::IcebergDirectory => Some(
                 goose_io::iceberg::directory_catalog::DirectoryCatalog::default_location(
                     &mount.source,
@@ -1242,26 +1199,6 @@ impl SessionContext {
             .unwrap_or(&self.location_policy)
     }
 
-    /// Attaches a Goose database and selects it as the default.
-    pub fn open_goose(path: impl AsRef<Path>) -> exn::Result<Self, DataFrameError> {
-        let mut session = Self::new();
-        let mut spec = goose_io::workspace::WorkspaceSpec::default();
-        spec.defaults.database = Some("main".into());
-        spec.catalogs.insert(
-            "main".into(),
-            goose_io::workspace::CatalogSpec::Goose {
-                description: None,
-                uri: path.as_ref().to_string_lossy().into_owned(),
-                auth: None,
-                read_only: false,
-                allow_roles: Vec::new(),
-                write_roles: Vec::new(),
-            },
-        );
-        session.apply_workspace(&spec, goose_io::workspace::TrustPosture::TrustedHost)?;
-        Ok(session)
-    }
-
     /// Applies a per-request ceiling to the session and each of its scheduled stages.
     pub fn clamp_memory_limit(&mut self, ceiling: usize) {
         self.config.remote_stage_memory_limit_bytes = Some(
@@ -1397,49 +1334,7 @@ impl SessionContext {
         Ok(statement)
     }
 
-    fn goose_write_table(&self, name: &str, location: &str) -> Option<String> {
-        if let Some(target) = self.registered_target(name)
-            && target.format == SinkFormat::Goose
-            && goose_io::same_storage_location(&target.path, location)
-            && let Some(table) = target.options.goose_table
-        {
-            return Some(table);
-        }
-        self.mounted_goose_table_name(name, location)
-            .map(str::to_owned)
-    }
-
-    /// Resolves the physical Goose table name for a sink into an attached database.
-    pub fn mounted_goose_table_name<'a>(&self, name: &'a str, location: &str) -> Option<&'a str> {
-        let (mount, namespace, _) = self.runtime_mount_for_table(name)?;
-        (mount.kind == goose_io::mounts::MountKind::Goose
-            && runtime::native_namespace(namespace)
-            && goose_io::same_storage_location(&mount.source, location))
-        .then(|| name.rsplit('.').next())
-        .flatten()
-    }
-
-    fn unresolved_goose_table(&self, spec: &SinkSpec) -> Option<String> {
-        if spec.format != SinkFormat::Goose || spec.options.goose_table.is_some() {
-            return None;
-        }
-        self.goose_write_table(spec.table_name.as_deref()?, &spec.target_path)
-    }
-
-    pub fn runtime_statement(&self, mut statement: SqlStatement) -> SqlStatement {
-        let sink = match &mut statement {
-            SqlStatement::Query(LogicalPlan::Sink { spec, .. })
-            | SqlStatement::Explain {
-                plan: LogicalPlan::Sink { spec, .. },
-                ..
-            } => Some(spec),
-            _ => None,
-        };
-        if let Some(spec) = sink
-            && let Some(table) = self.unresolved_goose_table(spec)
-        {
-            spec.options.goose_table = Some(table);
-        }
+    pub fn runtime_statement(&self, statement: SqlStatement) -> SqlStatement {
         statement
     }
 
@@ -1871,22 +1766,6 @@ impl SessionContext {
         catalog: HashMap<String, Arc<dyn TableSource>>,
     ) -> exn::Result<(Vec<RowVector>, ExecutionProfile), DataFrameError> {
         let _context = self.enter_context();
-        // Standalone plans can bypass runtime_statement. Give the writer and
-        // the post-commit registration the same resolved physical destination.
-        let normalized;
-        let plan = if let goose_exec::PhysicalPlan::Sink { spec, input } = plan
-            && let Some(table) = self.unresolved_goose_table(spec)
-        {
-            let mut spec = spec.clone();
-            spec.options.goose_table = Some(table);
-            normalized = goose_exec::PhysicalPlan::Sink {
-                spec,
-                input: input.clone(),
-            };
-            &normalized
-        } else {
-            plan
-        };
         let PhysicalResources { catalog, runtime } = self.execution_resources(plan, catalog)?;
         let output = Coordinator::with_sink_runtime(runtime)
             .execute_plan_cancellable(plan, config, &catalog, self.cancel_flag.clone())

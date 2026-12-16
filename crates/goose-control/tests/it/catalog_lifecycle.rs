@@ -218,8 +218,9 @@ read_only=true"#,
 fn explicitly_qualified_creates_use_the_named_mount_without_use() {
     let dir = common::test_dir::TestDir::new("named-create");
     let lake = dir.join("lake");
-    let db = dir.join("native.goose");
+    let native = dir.join("native");
     std::fs::create_dir(&lake).unwrap();
+    std::fs::create_dir(&native).unwrap();
     let control = ControlPlane::new(ControlPlaneConfig {
         allow_local_paths: true,
         ..Default::default()
@@ -238,10 +239,10 @@ read_only=false"#,
         &control,
         &format!(
             r#"[catalogs.native]
-type="goose"
+type="directory"
 uri="{}"
 read_only=false"#,
-            db.display()
+            native.display()
         ),
     );
     control
@@ -253,13 +254,21 @@ read_only=false"#,
         .unwrap();
     assert!(lake.join("ns").join("receipts").join("metadata").is_dir());
     control
-        .execute_sql("CREATE TABLE native.orders AS SELECT 42 AS id", None)
+        .execute_sql(
+            "CREATE TABLE native.orders USING GOOSE AS SELECT 42 AS id",
+            None,
+        )
         .unwrap();
     let selected = control
         .execute_sql("SELECT id FROM native.orders", Some(10))
         .unwrap();
     assert_eq!(selected.rows, vec![vec![serde_json::json!(42)]]);
-    let info =
-        goose_io::GooseDb::inspect_location(db.to_str().unwrap(), Default::default()).unwrap();
-    assert!(info.open_table("orders", Some("orders")).is_ok());
+    let parts: Vec<String> = std::fs::read_dir(native.join("orders"))
+        .unwrap()
+        .map(|e| e.unwrap().path().to_string_lossy().into_owned())
+        .filter(|p| p.ends_with(".goose"))
+        .collect();
+    assert!(!parts.is_empty());
+    let file = goose_io::GooseFile::open_location(&parts[0], Default::default()).unwrap();
+    assert_eq!(file.total_rows(), 1);
 }

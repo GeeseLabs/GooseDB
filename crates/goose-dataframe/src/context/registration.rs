@@ -629,12 +629,11 @@ impl SessionContext {
         )
     }
 
-    /// Registers a table from a local `.goose` container file.
+    /// Registers a table from a local `.goose` data file or multi-part `.goose` directory dataset.
     pub fn register_goose(
         &mut self,
         name: impl Into<String>,
         path: impl AsRef<Path>,
-        table: Option<&str>,
     ) -> exn::Result<(), DataFrameError> {
         let _context = self.enter_context();
         let name_s = name.into();
@@ -642,13 +641,20 @@ impl SessionContext {
         let credentials = self
             .credentials_for_location(&location)
             .map_err(DataFrameError::from_io)?;
-        let db = goose_io::GooseDb::inspect_location(&location, credentials)
-            .map_err(DataFrameError::from_io)?;
-        let source = db
-            .open_table(name_s.clone(), table)
-            .map_err(DataFrameError::from_io)?;
-        let target = goose_sink_target(location, &source);
-        self.register_table_with_sink_target(name_s, Arc::new(source), Some(target));
+        let source = goose_io::open_with_format(
+            &name_s,
+            &location,
+            "goose",
+            &Default::default(),
+            credentials,
+            self.format_registry(),
+        )
+        .map_err(DataFrameError::from_io)?;
+        let target = source
+            .as_any()
+            .downcast_ref::<goose_io::GooseTableSource>()
+            .map(|gs| goose_sink_target(location, gs));
+        self.register_table_with_sink_target(name_s, source, target);
         Ok(())
     }
 }
@@ -657,8 +663,7 @@ pub(super) fn goose_sink_target(
     path: String,
     source: &goose_io::GooseTableSource,
 ) -> SinkTableTarget {
-    let mut options = source.write_options().to_sink_options();
-    options.goose_table = Some(source.physical_table_name().to_owned());
+    let options = source.write_options().to_sink_options();
     SinkTableTarget {
         path,
         format: SinkFormat::Goose,
@@ -674,9 +679,17 @@ pub(super) fn infer_storage_ownership(
     if source.as_any().is::<MemoryTableSource>() {
         return TableStorageOwnership::Memory;
     }
-    if source.as_any().is::<goose_io::GooseTableSource>() {
-        return TableStorageOwnership::PinnedOrExternal {
-            reason: "a Goose database registration. Mount the database and drop its named table",
+    if let Some(goose) = source.as_any().downcast_ref::<goose_io::GooseTableSource>() {
+        if let Some(location) = sink
+            .map(|target| target.path.as_str())
+            .filter(|root| goose_io::is_dedicated_dir_location(root, goose.keys()))
+        {
+            return TableStorageOwnership::Directory {
+                location: location.to_owned(),
+            };
+        }
+        return TableStorageOwnership::Files {
+            paths: goose.keys().to_vec(),
         };
     }
     if let Some(pq) = source.as_any().downcast_ref::<ParquetTableSource>() {

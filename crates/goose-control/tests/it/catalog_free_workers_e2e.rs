@@ -51,9 +51,7 @@ use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
-use goose_vector::RowVector;
 use goose_vector::TableSource;
-use goose_vector::Vector;
 use serde_json::json;
 
 use crate::common;
@@ -1015,9 +1013,9 @@ async fn multihost_remote_s3_sinks_and_compaction_per_table_creds() {
 }
 
 #[test]
-fn goose_container_sink_and_scan_with_two_catalog_free_workers() {
+fn goose_file_sink_and_scan_with_two_catalog_free_workers() {
     let work = TestDir::new("goose_db");
-    let path = work.join("rows.goose");
+    let dir = work.join("rows_dataset");
     let control = ControlPlane::new(ControlPlaneConfig {
         allow_local_paths: true,
         mode: "coordinator".into(),
@@ -1028,22 +1026,16 @@ fn goose_container_sink_and_scan_with_two_catalog_free_workers() {
     control
         .execute_sql(
             &format!(
-                "COPY (SELECT 41::BIGINT AS id) TO '{}' (FORMAT GOOSE)",
-                path.display()
+                "CREATE TABLE rows_t USING GOOSE LOCATION '{}' AS SELECT 41::BIGINT AS id",
+                dir.display()
             ),
             None,
         )
         .unwrap();
-    let data = RowVector::new(
-        Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
-        vec![Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(1)]).unwrap()],
-    )
-    .unwrap();
-    let db =
-        goose_io::GooseDb::inspect_location(&path.to_string_lossy(), Default::default()).unwrap();
-    let (_, schema) = &db.tables().unwrap()[0];
-    goose_io::GooseDb::append_batches(&path, "rows", schema, &[data]).unwrap();
-    let sql = format!("SELECT SUM(id) FROM '{}'", path.display());
+    control
+        .execute_sql("INSERT INTO rows_t VALUES (1::BIGINT)", None)
+        .unwrap();
+    let sql = format!("SELECT SUM(id) FROM '{}'", dir.display());
     let local = control.execute_sql(&sql, Some(10)).unwrap();
     assert_eq!(local.rows, vec![vec![json!(42)]]);
     let mut workers = Vec::new();
@@ -1118,17 +1110,17 @@ fn generated_ranges_and_temp_tables_run_with_two_workers() {
     }
 }
 
-fn goose_warehouse(
+fn directory_warehouse(
     config: ControlPlaneConfig,
-    path: &std::path::Path,
+    dir: &std::path::Path,
     create: bool,
 ) -> ControlPlane {
     if create {
-        goose_io::GooseDb::open_or_create_local(path).unwrap();
+        std::fs::create_dir_all(dir).unwrap();
     }
     let control = ControlPlane::new(config);
     control
-        .reload_workspace(Some(&path.to_string_lossy()), None)
+        .reload_workspace(Some(&dir.to_string_lossy()), None)
         .unwrap();
     control.session_overlay()
 }
@@ -1136,10 +1128,11 @@ fn goose_warehouse(
 #[test]
 fn native_warehouse_replacement_preserves_other_physical_tables() {
     let work = TestDir::new("shared_goose_warehouse");
-    let path = work.join("shared.goose");
+    let dir = work.join("warehouse");
+    std::fs::create_dir_all(&dir).unwrap();
     let control = ControlPlane::new(ControlPlaneConfig {
         allow_local_paths: true,
-        warehouse_location: Some(path.to_string_lossy().into_owned()),
+        warehouse_location: Some(dir.to_string_lossy().into_owned()),
         ..Default::default()
     });
     control
@@ -1155,7 +1148,7 @@ fn native_warehouse_replacement_preserves_other_physical_tables() {
         )
         .unwrap();
     drop(control);
-    let reopened = goose_warehouse(ControlPlaneConfig::default(), &path, false);
+    let reopened = directory_warehouse(ControlPlaneConfig::default(), &dir, false);
     for (name, id) in [("customers", 42), ("orders", 7)] {
         assert_eq!(
             reopened
@@ -1168,45 +1161,20 @@ fn native_warehouse_replacement_preserves_other_physical_tables() {
 }
 
 #[test]
-fn attached_goose_warehouse_confines_paths_and_reopens() {
+fn attached_directory_warehouse_confines_paths_and_reopens_goose_tables() {
     let work = TestDir::new("goose_warehouse");
-    let path = work.join("warehouse.goose");
+    let dir = work.join("warehouse");
     let sibling = work.join("outside.csv");
     std::fs::write(&sibling, "id\n5\n").unwrap();
-    let control = goose_warehouse(ControlPlaneConfig::default(), &path, true);
+    let control = directory_warehouse(ControlPlaneConfig::default(), &dir, true);
     for sql in [
-        "CREATE TABLE t(id BIGINT NOT NULL)",
+        "CREATE TABLE t(id BIGINT NOT NULL) USING GOOSE",
         "INSERT INTO t VALUES (3+4), (9)",
-        "CREATE TABLE t_copy AS SELECT id FROM t",
+        "CREATE TABLE t_copy USING GOOSE AS SELECT id FROM t",
         "INSERT OVERWRITE t VALUES (10)",
     ] {
         control.execute_sql(sql, Some(10)).unwrap();
     }
-    let describe = format!("DESCRIBE '{}'", path.display());
-    assert_eq!(
-        control
-            .describe_sql_schema(&describe)
-            .unwrap()
-            .unwrap()
-            .field(0)
-            .name,
-        "table_name"
-    );
-    assert_eq!(
-        control.execute_sql(&describe, Some(10)).unwrap().total_rows,
-        2
-    );
-    assert_eq!(
-        control
-            .catalog_view()
-            .tables
-            .iter()
-            .find(|record| record.name == "main.t")
-            .unwrap()
-            .kind
-            .as_str(),
-        "goose"
-    );
     let scan = format!("SELECT * FROM read_csv('{}')", sibling.display());
     assert!(control.execute_sql(&scan, Some(10)).is_err());
     let outside = work.join("outside.goose");
@@ -1216,14 +1184,19 @@ fn attached_goose_warehouse_confines_paths_and_reopens() {
             .is_err()
     );
     assert!(!outside.exists());
-    control.execute_sql("DROP TABLE t_copy", None).unwrap();
-    let result = control
-        .execute_sql("OPTIMIZE DATABASE main", Some(1))
+    control
+        .execute_sql("DROP TABLE t_copy PURGE", None)
         .unwrap();
-    assert_eq!(result.rows[0][1], json!("goose"));
-    assert_eq!(control.catalog_view().tables.len(), 1);
+    assert!(
+        !control
+            .catalog_view()
+            .tables
+            .iter()
+            .any(|rec| rec.name == "t_copy" || rec.name == "main.t_copy")
+    );
+    assert!(control.execute_sql("SELECT * FROM t_copy", None).is_err());
     drop(control);
-    let reopened = goose_warehouse(ControlPlaneConfig::default(), &path, false);
+    let reopened = directory_warehouse(ControlPlaneConfig::default(), &dir, false);
     assert_eq!(
         reopened
             .execute_sql("SELECT id FROM t", Some(10))
@@ -1243,9 +1216,9 @@ fn attached_goose_warehouse_confines_paths_and_reopens() {
 }
 
 #[test]
-fn goose_write_options_survive_local_and_distributed_appends_and_compaction() {
+fn goose_write_options_survive_local_and_distributed_appends() {
     let work = TestDir::new("goose_write_options");
-    let path = work.join("warehouse.goose");
+    let dir = work.join("warehouse");
     let config = ControlPlaneConfig {
         allow_local_paths: true,
         mode: "coordinator".into(),
@@ -1253,10 +1226,10 @@ fn goose_write_options_survive_local_and_distributed_appends_and_compaction() {
         num_threads: 2,
         ..Default::default()
     };
-    let control = goose_warehouse(config.clone(), &path, true);
+    let control = directory_warehouse(config.clone(), &dir, true);
     control
         .execute_sql(
-            "CREATE TABLE measurements(id BIGINT NOT NULL ENCODING 'delta', label VARCHAR NOT NULL ENCODING 'frame' COMPRESSION 'lz4') WITH (
+            "CREATE TABLE measurements(id BIGINT NOT NULL ENCODING 'delta', label VARCHAR NOT NULL ENCODING 'frame' COMPRESSION 'lz4') USING GOOSE WITH (
                 profile = 'compact_archive', compression = 'zstd(1)',
                 target_stripe_bytes = 65536, target_column_chunk_bytes = 32768, stripe_rows = 4096
             )",
@@ -1273,12 +1246,20 @@ fn goose_write_options_survive_local_and_distributed_appends_and_compaction() {
     drop(control);
 
     let assert_stripes = |expected_rows: u64, full_stripes: usize| {
-        let db = goose_io::GooseDb::inspect_location(
-            &path.to_string_lossy(),
+        let table_dir = dir.join("measurements");
+        let mut parts: Vec<String> = std::fs::read_dir(&table_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path().to_string_lossy().into_owned())
+            .filter(|p| p.ends_with(".goose"))
+            .collect();
+        parts.sort();
+        assert!(!parts.is_empty());
+        let src = goose_io::GooseTableSource::open_locations(
+            "measurements",
+            parts.clone(),
             StorageCredentials::default(),
         )
         .unwrap();
-        let src = db.open_table("measurements", Some("measurements")).unwrap();
         assert_eq!(
             *src.write_options(),
             goose_io::GooseWriteOptions {
@@ -1315,13 +1296,12 @@ fn goose_write_options_survive_local_and_distributed_appends_and_compaction() {
             rows.iter().filter(|&&n| n == 4096).count() >= full_stripes,
             "{rows:?}"
         );
-        assert!(db.page_index_bytes() > 0);
         let payload = src.encode_stage_source(&[]).unwrap().unwrap();
         assert!(!payload.is_empty());
     };
     assert_stripes(2, 0);
 
-    let control = goose_warehouse(config, &path, false);
+    let control = directory_warehouse(config, &dir, false);
     let mut workers = Vec::new();
     for i in 0..2 {
         let worker = crate::common::start_local_worker(2);
@@ -1340,13 +1320,9 @@ fn goose_write_options_survive_local_and_distributed_appends_and_compaction() {
     assert_eq!(distributed.sink_summary.unwrap().rows_written, 100000);
     assert_stripes(100002, 22);
 
-    control
-        .execute_sql("OPTIMIZE DATABASE main", Some(1))
-        .unwrap();
-    assert_stripes(100002, 24);
     let sql = format!(
-        "SELECT COUNT(*), SUM(id), MIN(id), MAX(id) FROM read_goose('{}', 'measurements')",
-        path.display()
+        "SELECT COUNT(*), SUM(id), MIN(id), MAX(id) FROM '{}'",
+        dir.join("measurements").display()
     );
     assert_eq!(
         control.execute_sql(&sql, Some(1)).unwrap().rows,
@@ -1367,20 +1343,21 @@ fn goose_write_options_survive_local_and_distributed_appends_and_compaction() {
 #[test]
 fn goose_ctas_and_copy_validate_write_options_before_publication() {
     let work = TestDir::new("goose_invalid_write_options");
-    let path = work.join("warehouse.goose");
+    let dir = work.join("warehouse");
     let output = work.join("copy.goose");
-    let control = goose_warehouse(
+    let control = directory_warehouse(
         ControlPlaneConfig {
             allow_local_paths: true,
             ..Default::default()
         },
-        &path,
+        &dir,
         true,
     );
 
     for sql in [
-        "CREATE TABLE invalid(id BIGINT) WITH (encoding = 'unknown')".to_owned(),
-        "CREATE TABLE invalid WITH (stripe_rows = 1048577) AS SELECT 1 AS id".to_owned(),
+        "CREATE TABLE invalid(id BIGINT) USING GOOSE WITH (encoding = 'unknown')".to_owned(),
+        "CREATE TABLE invalid USING GOOSE WITH (stripe_rows = 1048577) AS SELECT 1 AS id"
+            .to_owned(),
         format!(
             "COPY (SELECT 1 AS id) TO '{}' (COMPRESSION 'zstd(23)')",
             output.display()
@@ -1394,24 +1371,32 @@ fn goose_ctas_and_copy_validate_write_options_before_publication() {
 
     control
         .execute_sql(
-            "CREATE TABLE derived WITH ('encoding.id' = 'for', compression = 'snappy', stripe_rows = 3)
+            "CREATE TABLE derived USING GOOSE WITH ('encoding.id' = 'for', compression = 'snappy', stripe_rows = 3)
         AS SELECT id FROM range(8) AS r(id)",
             None,
         )
         .unwrap();
-    control.execute_sql(
-        &format!(
-            "COPY (SELECT id FROM derived) TO '{}' ('encoding.id' = 'plain', COMPRESSION 'none', STRIPE_ROWS 3)",
-            output.display()
-        ),
-        None,
-    ).unwrap();
+    control
+        .execute_sql(
+            &format!(
+                "COPY (SELECT id FROM derived) TO '{}' ('encoding.id' = 'plain', COMPRESSION 'none', STRIPE_ROWS 3)",
+                output.display()
+            ),
+            None,
+        )
+        .unwrap();
 
-    let derived =
-        goose_io::GooseDb::inspect_location(&path.to_string_lossy(), StorageCredentials::default())
-            .unwrap()
-            .open_table("derived", Some("derived"))
-            .unwrap();
+    let derived_parts: Vec<String> = std::fs::read_dir(dir.join("derived"))
+        .unwrap()
+        .map(|e| e.unwrap().path().to_string_lossy().into_owned())
+        .filter(|p| p.ends_with(".goose"))
+        .collect();
+    let derived = goose_io::GooseTableSource::open_locations(
+        "derived",
+        derived_parts,
+        StorageCredentials::default(),
+    )
+    .unwrap();
     assert_eq!(
         derived.write_options().column_options["id"]
             .encoding
@@ -1422,13 +1407,12 @@ fn goose_ctas_and_copy_validate_write_options_before_publication() {
         derived.write_options().compression.as_deref(),
         Some("snappy")
     );
-    let copied = goose_io::GooseDb::inspect_location(
+    let copied = goose_io::GooseFile::open_location(
         &output.to_string_lossy(),
         StorageCredentials::default(),
     )
     .unwrap()
-    .open_table("copy", None)
-    .unwrap();
+    .open_table("copy");
     assert_eq!(copied.write_options().stripe_rows, Some(3));
     assert_eq!(
         copied.write_options().column_options["id"]
@@ -1655,7 +1639,7 @@ fn native_directory_copy_refreshes_registered_and_discovered_names() {
         .execute_sql(
             &format!(
                 "COPY (SELECT 7 AS id) TO '{}' (FORMAT GOOSE, OVERWRITE true)",
-                work.join("events.goose").display()
+                work.join("events").display()
             ),
             None,
         )
@@ -1695,7 +1679,7 @@ read_only=false"#,
     b.execute_sql(
         &format!(
             "COPY (SELECT 7 AS id) TO '{}' (FORMAT GOOSE, OVERWRITE true)",
-            work.join("events.goose").display()
+            work.join("events").display()
         ),
         None,
     )

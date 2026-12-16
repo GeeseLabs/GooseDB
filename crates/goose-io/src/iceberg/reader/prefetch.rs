@@ -299,7 +299,7 @@ impl IcebergTableSource {
                             }
                             StageJob::GooseTail { resolved_key, len } => {
                                 let (start, size) =
-                                    crate::goose_db::GooseDb::remote_tail_range(*len);
+                                    crate::goose_db::GooseFile::remote_tail_range(*len);
                                 // Catalog tails share the discovery byte window with footers.
                                 let _permit = budget.acquire(size.clamp(1, capacity)).await;
                                 let tail = io
@@ -385,13 +385,13 @@ impl IcebergTableSource {
                         Ok(())
                     }
                     (StageJob::GooseTail { resolved_key, len }, StageRaw::GooseTail(tail)) => {
-                        let db = crate::goose_db::GooseDb::inspect_remote_with_len(
+                        let opened = crate::goose_db::GooseFile::open_remote_with_len(
                             &resolved_key,
                             Arc::clone(store),
                             len,
                             Some(tail),
                         )?;
-                        let file = Arc::new(GooseDataFile::open(&db, &self.object_store_opts)?);
+                        let file = Arc::new(GooseDataFile::open(&opened, &self.object_store_opts)?);
                         goose_files
                             .lock()
                             .push(self.store_goose_file(resolved_key, file));

@@ -336,10 +336,11 @@ impl GooseTableSource {
                 }
             }
             if !ranges.is_empty() {
-                let (raw_bytes, read_bytes) = self.reader.read_ranges_coalesced_with_gap(
-                    &self.location,
+                let opened = &self.files[0];
+                let (raw_bytes, read_bytes) = opened.reader.read_ranges_coalesced_with_gap(
+                    &opened.location,
                     &ranges,
-                    self.coalesce_gap(false),
+                    self.coalesce_gap_for(&opened.reader, false),
                 )?;
                 self.scan_metrics
                     .bytes_read

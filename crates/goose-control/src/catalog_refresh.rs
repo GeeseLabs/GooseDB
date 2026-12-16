@@ -264,7 +264,7 @@ impl ControlCatalog {
                 .catalog()
                 .iter()
                 .filter_map(|(name, source)| {
-                    let native = source
+                    source
                         .as_any()
                         .downcast_ref::<goose_io::GooseTableSource>()?;
                     let location = state.session.registered_table_location(name)?;
@@ -275,19 +275,13 @@ impl ControlCatalog {
                     let Registration::Goose { credentials } = record.registration else {
                         return None;
                     };
-                    Some((
-                        name.clone(),
-                        location.to_owned(),
-                        native.physical_table_name().to_owned(),
-                        credentials,
-                    ))
+                    Some((name.clone(), location.to_owned(), credentials))
                 })
                 .collect::<Vec<_>>()
         };
         let mut changes = StorageChanges::default();
-        for (name, location, physical, credentials) in readers {
-            match staged.register_goose_table(name.clone(), &location, Some(&physical), credentials)
-            {
+        for (name, location, credentials) in readers {
+            match staged.register_goose_table(name.clone(), &location, credentials) {
                 Ok(record) => changes.records.push(record),
                 Err(error) if error.code == goose_ir::ErrorCode::TableNotFound => {
                     changes.removed.push(name)

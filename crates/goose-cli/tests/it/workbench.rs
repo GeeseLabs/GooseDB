@@ -72,9 +72,8 @@ fn inspect_files_directories_and_native_tables() {
         root,
         &[
             "sql",
-            "store.goose",
             "-c",
-            "CREATE TABLE t AS SELECT 42 AS id; CREATE TABLE u AS SELECT 7 AS code",
+            "COPY (SELECT 42 AS id UNION ALL SELECT 7 AS id) TO './store.goose' (FORMAT GOOSE)",
         ],
     );
     for file in ["sales.csv", "items.ndjson", "team's.json", "ids.parquet"] {
@@ -100,7 +99,7 @@ fn inspect_files_directories_and_native_tables() {
     assert!(entries.iter().all(|r| r["rows"] == json!([])));
     let db = report(root, &["inspect", "store.goose", "--format", "json"]);
     assert_eq!(db["row_count"], 2);
-    assert_eq!(db["relations"].as_array().unwrap().len(), 2);
+    assert_eq!(db["relations"].as_array().unwrap().len(), 1);
     let text = run(root, &["inspect", "data/sales.csv"]);
     assert!(String::from_utf8(text.stdout).unwrap().contains("price"));
 }

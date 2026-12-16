@@ -57,7 +57,7 @@ use super::evolution::planned_leaves;
 use super::evolution::promote_vector;
 use super::evolution::widen_scalar_stat;
 use crate::error::IoError;
-use crate::goose_db::GooseDb;
+use crate::goose_db::GooseFile;
 use crate::goose_db::GooseTableSource;
 use crate::goose_db::read_goose_morsel_streaming_with_driver;
 use crate::local_scan::LocalUringDriver;
@@ -87,9 +87,12 @@ pub(super) struct GooseDataFile {
 }
 
 impl GooseDataFile {
-    pub(super) fn open(db: &GooseDb, opts: &ObjectStoreScanOptions) -> exn::Result<Self, IoError> {
-        let source = db
-            .open_table("iceberg_goose_data_file", None)?
+    pub(super) fn open(
+        file: &GooseFile,
+        opts: &ObjectStoreScanOptions,
+    ) -> exn::Result<Self, IoError> {
+        let source = file
+            .open_table("iceberg_goose_data_file")
             .with_scan_options(opts.clone());
         let field_ids = if source.has_assigned_field_ids()? {
             Some(source.field_ids()?)
@@ -428,14 +431,14 @@ impl IcebergTableSource {
         if let Some(file) = self.goose_cache.read().get(resolved_key) {
             return Ok(file);
         }
-        let db = match (&self.store, known_len) {
+        let opened = match (&self.store, known_len) {
             (Some(store), Some(len)) => {
-                GooseDb::inspect_remote_with_len(resolved_key, Arc::clone(store), len, None)?
+                GooseFile::open_remote_with_len(resolved_key, Arc::clone(store), len, None)?
             }
-            (Some(store), None) => GooseDb::inspect_with_store(resolved_key, Arc::clone(store))?,
-            (None, _) => GooseDb::inspect_location(resolved_key, self.storage_credentials.clone())?,
+            (Some(store), None) => GooseFile::open_with_store(resolved_key, Arc::clone(store))?,
+            (None, _) => GooseFile::open_location(resolved_key, self.storage_credentials.clone())?,
         };
-        let file = Arc::new(GooseDataFile::open(&db, &self.object_store_opts)?);
+        let file = Arc::new(GooseDataFile::open(&opened, &self.object_store_opts)?);
         Ok(self.store_goose_file(resolved_key.to_owned(), file))
     }
 

@@ -563,11 +563,8 @@ impl SinkSpec {
                 ext.eq_ignore_ascii_case("jsonl") || ext.eq_ignore_ascii_case("ndjson")
             }
             SinkFormat::Csv => ext.eq_ignore_ascii_case("csv"),
-            // Goose publishes one file by merging independently encoded worker fragments.
-            SinkFormat::Goose
-            | SinkFormat::Iceberg
-            | SinkFormat::Memory
-            | SinkFormat::Custom(_) => false,
+            SinkFormat::Goose => ext.eq_ignore_ascii_case("goose"),
+            SinkFormat::Iceberg | SinkFormat::Memory | SinkFormat::Custom(_) => false,
         }
     }
 

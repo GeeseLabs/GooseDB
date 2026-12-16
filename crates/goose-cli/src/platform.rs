@@ -185,17 +185,6 @@ pub(crate) fn resolve_cache_settings(
     Ok(settings)
 }
 
-fn local_goose_warehouse(location: Option<&str>) -> exn::Result<Option<PathBuf>, CliError> {
-    location
-        .filter(|loc| !goose_io::is_remote_uri(loc) && goose_io::goose_db::is_goose_location(loc))
-        .map(|loc| {
-            goose_io::local_path_from_location(loc)
-                .map_err(|e| CliError::invalid_arg(e.to_string()).into())
-        })
-        .transpose()
-        .map(|path| path.filter(|path| !path.is_dir()))
-}
-
 pub(crate) fn prepare_local_warehouse(
     warehouse: Option<&str>,
     create: bool,
@@ -210,35 +199,28 @@ pub(crate) fn prepare_local_warehouse(
     if goose_io::is_stdin_location(location) {
         exn::bail!(CliError::invalid_arg("Stdin cannot be used as a warehouse"));
     }
-    if let Some(database) = local_goose_warehouse(Some(location))? {
-        if create {
-            goose_io::GooseDb::open_or_create_local(&database).map_err(CliError::from_io)?;
-        }
-        Ok(None)
-    } else {
-        let dir = goose_io::local_path_from_location(location).map_err(CliError::from_io)?;
-        if dir.is_file() {
-            let literal = location.replace('\'', "''");
-            let example = format!("SELECT * FROM '{literal}'")
-                .replace('\\', "\\\\")
-                .replace('"', "\\\"")
-                .replace('$', "\\$")
-                .replace('`', "\\`");
-            exn::bail!(CliError::invalid_arg(format!(
-                "Warehouse '{}' is a regular file, not a directory or .goose database; run: goose \"{example}\"",
-                dir.display(),
-            )));
-        }
-        if create {
-            std::fs::create_dir_all(&dir).map_err(|error| {
-                CliError::invalid_arg(format!(
-                    "Cannot open warehouse directory {}: {error}",
-                    dir.display()
-                ))
-            })?;
-        }
-        Ok(Some(dir))
+    let dir = goose_io::local_path_from_location(location).map_err(CliError::from_io)?;
+    if dir.is_file() || goose_io::goose_db::is_goose_location(location) {
+        let literal = location.replace('\'', "''");
+        let example = format!("SELECT * FROM '{literal}'")
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('$', "\\$")
+            .replace('`', "\\`");
+        exn::bail!(CliError::invalid_arg(format!(
+            "Warehouse '{}' is a data file, not a directory; run: goose \"{example}\"",
+            dir.display(),
+        )));
     }
+    if create {
+        std::fs::create_dir_all(&dir).map_err(|error| {
+            CliError::invalid_arg(format!(
+                "Cannot open warehouse directory {}: {error}",
+                dir.display()
+            ))
+        })?;
+    }
+    Ok(Some(dir))
 }
 
 pub(crate) async fn open_cache(

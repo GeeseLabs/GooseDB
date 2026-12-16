@@ -685,10 +685,8 @@ impl ControlPlane {
         let runtime = session.runtime_context();
         let mut local_roots = Vec::new();
         for mount in runtime.mounts().iter() {
-            if matches!(
-                mount.kind,
-                goose_io::mounts::MountKind::Goose | goose_io::mounts::MountKind::Directory
-            ) && !goose_io::is_remote_uri(&mount.source)
+            if mount.kind == goose_io::mounts::MountKind::Directory
+                && !goose_io::is_remote_uri(&mount.source)
             {
                 let path = goose_io::local_path_from_location(&mount.source)
                     .map_err(ControlError::from_io)?;

@@ -12,33 +12,51 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod catalog_recovery;
 mod format_bounds;
 mod pages;
 mod remote;
 mod selective_scan;
 mod skip_indexes;
 
-use std::fs::OpenOptions;
+use std::collections::BTreeMap;
+use std::io::Cursor;
+use std::io::Seek;
 use std::io::SeekFrom;
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
+use goose_format::catalog::MergedColumnSummary;
+use goose_format::catalog::SortKey;
+use goose_format::catalog::WriteOptions;
+use goose_format::file::DATA_START_V3;
+use goose_format::file::DEFAULT_TAIL_READ_BYTES;
+use goose_format::file::FILE_TRAILER_BYTES;
+use goose_format::file::FILE_VERSION;
+use goose_format::file::FOOTER_CODEC_LZ4;
+use goose_format::file::FOOTER_CODEC_NONE;
+use goose_format::file::FileTrailer;
+use goose_format::file::GooseFileFooter;
+use goose_format::file::SUPPORTED_FILE_INCOMPAT_FEATURES;
+use goose_format::file::SUPPORTED_FILE_RO_COMPAT_FEATURES;
+use goose_format::paged::PageCodec;
+use goose_format::paged::PageEncoding;
+use goose_format::paged::PageIndex;
+use goose_format::schema::GooseSchema;
+use goose_format::stripe::BlockSpan;
+use goose_format::stripe::ColumnChunkMeta;
+use goose_format::stripe::StripeMeta;
 use goose_ir::DataType;
+use goose_ir::ErrorCode;
 use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
-use goose_ir::SinkOptions;
 use goose_vector::GooseFrame;
 use goose_vector::RuntimeFilter;
 use goose_vector::ScanByteBudget;
 use goose_vector::ScanPlanStats;
+use goose_vector::TableSource;
 use goose_vector::Vector;
 
-use super::catalog::DeltaMutation;
-use super::catalog::VerifiedSegment;
-use super::catalog::encode_delta;
-use super::catalog::encode_snapshot;
 use super::codec::CodecChoice;
 use super::encoding::EncodingChoice;
 use super::paged::PageDecodeScratch;
@@ -46,10 +64,6 @@ use super::paged::PageMinMax;
 use super::paged::PagedColumnMeta;
 use super::paged::decode_v2_plain_bytes_owned;
 use super::paged::page_pruned_by_predicates;
-use super::root::read_committed_catalog;
-use super::root::root_from_tail;
-use super::root::write_footer;
-use super::root::write_slot;
 use super::scan::GooseMorsel;
 use super::scan::SharedStripeMeta;
 use super::scan::check_coalesce_whole_col;
@@ -58,7 +72,6 @@ use super::stripe::StripeOptions;
 use super::stripe::StripeSizing;
 use super::stripe::write_stripe;
 use super::stripe::write_stripe_with_threads;
-use super::write::publish_local;
 use super::*;
 use crate::object_store::SimulatedObjectStore;
 use crate::object_store::SimulatedObjectStoreConfig;
@@ -69,6 +82,8 @@ use crate::sink::SinkFormat;
 use crate::sink::commit_sink;
 use crate::sink::new_run_id;
 use crate::sink::staging_dir_for;
+
+const READ_BATCH_ROWS: usize = 65_536;
 
 fn batch(schema: &Schema, columns: &[Vec<ScalarValue>]) -> RowVector {
     let vectors = schema
@@ -88,8 +103,116 @@ fn ints(values: &[i64]) -> RowVector {
     )
 }
 
-fn inspect(path: &Path) -> GooseDb {
-    GooseDb::inspect_location(&path.to_string_lossy(), StorageCredentials::default()).unwrap()
+fn inspect(path: &Path) -> GooseFile {
+    GooseFile::open_location(&path.to_string_lossy(), StorageCredentials::default()).unwrap()
+}
+
+fn write_single(path: &Path, schema: &Schema, batches: &[RowVector]) -> GooseWriteSummary {
+    write_goose_file(
+        path,
+        schema,
+        batches,
+        GooseWriteOptions::default(),
+        &[],
+        SinkWriteMode::Overwrite,
+    )
+    .unwrap()
+}
+
+/// Writes each batch in `batches` as a separate stripe inside one immutable v3 `.goose` file.
+fn write_multi_stripe(
+    path: &Path,
+    schema: &Schema,
+    batches: &[RowVector],
+    options: GooseWriteOptions,
+) -> GooseWriteSummary {
+    let mut writer = GooseFileWriter::create(path, schema, options).unwrap();
+    for b in batches {
+        writer.write_batch(b).unwrap();
+        writer.flush_stripe().unwrap();
+    }
+    writer.finish().unwrap()
+}
+
+struct EditableFooter {
+    schema: GooseSchema,
+    stripes: Vec<StripeMeta>,
+    column_summaries: Vec<MergedColumnSummary>,
+    options: WriteOptions,
+    metadata: BTreeMap<String, String>,
+    sort_keys: Vec<SortKey>,
+}
+
+/// Rewrites the v3 footer and trailer of `path` while keeping its `[0 .. footer_offset)` data
+/// bytes intact.
+fn rewrite_v3_footer(path: &Path, edit: impl FnOnce(&mut EditableFooter)) {
+    let file = inspect(path);
+    let view = file.view();
+    let data_end = view.trailer.footer_offset as usize;
+    let raw = std::fs::read(path).unwrap();
+    let stripes: Vec<StripeMeta> = (0..view.num_stripes())
+        .map(|i| {
+            view.stripe(i)
+                .unwrap()
+                .to_owned_meta(&view.ir_schema)
+                .unwrap()
+        })
+        .collect();
+    let mut state = EditableFooter {
+        schema: view.schema.clone(),
+        stripes,
+        column_summaries: view.column_summaries.clone(),
+        options: view.options.clone(),
+        metadata: view.metadata.clone(),
+        sort_keys: view.sort_keys.clone(),
+    };
+    edit(&mut state);
+    let footer = GooseFileFooter::from_owned_stripes_with_schema(
+        state.schema,
+        &state.stripes,
+        &state.column_summaries,
+        state.options,
+        state.metadata,
+        state.sort_keys,
+    )
+    .unwrap();
+    let (payload, codec, uncomp_len, crc) = footer.encode_payload().unwrap();
+    let trailer = FileTrailer {
+        footer_offset: data_end as u64,
+        footer_comp_len: payload.len() as u32,
+        footer_uncomp_len: uncomp_len,
+        footer_crc32: crc,
+        footer_codec: codec,
+        version: FILE_VERSION,
+        incompat_features: SUPPORTED_FILE_INCOMPAT_FEATURES,
+        ro_compat_features: SUPPORTED_FILE_RO_COMPAT_FEATURES,
+    };
+    let mut out = raw[..data_end].to_vec();
+    out.extend_from_slice(&payload);
+    out.extend_from_slice(&trailer.encode());
+    std::fs::write(path, out).unwrap();
+}
+
+/// Replaces the uncompressed v3 footer of `path` with raw `rkyv` bytes and a freshly sealed
+/// trailer.
+fn rewrite_v3_raw_footer(path: &Path, raw_footer: &[u8]) {
+    let file = inspect(path);
+    let data_end = file.view().trailer.footer_offset as usize;
+    let image = std::fs::read(path).unwrap();
+    let trailer = FileTrailer {
+        footer_offset: data_end as u64,
+        footer_comp_len: raw_footer.len() as u32,
+        footer_uncomp_len: raw_footer.len() as u32,
+        footer_crc32: crc32fast::hash(raw_footer),
+        footer_codec: FOOTER_CODEC_NONE,
+        version: FILE_VERSION,
+        incompat_features: SUPPORTED_FILE_INCOMPAT_FEATURES,
+        ro_compat_features: SUPPORTED_FILE_RO_COMPAT_FEATURES,
+    };
+    let mut out = image[..data_end].to_vec();
+    out.extend_from_slice(raw_footer);
+    out.extend_from_slice(&trailer.encode());
+    std::fs::write(path, out).unwrap();
 }
 
 fn scan(source: &GooseTableSource) -> Vec<RowVector> {
@@ -101,17 +224,27 @@ fn scan(source: &GooseTableSource) -> Vec<RowVector> {
 }
 
 #[test]
-fn opening_an_existing_database_needs_no_sibling_write_lock() {
+fn opening_an_existing_file_is_lock_free_and_rejects_append() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("existing.goose");
-    GooseDb::open_or_create_local(&path).unwrap();
-    std::fs::create_dir(dir.path().join(".goose-lock-existing.goose")).unwrap();
-    let db = GooseDb::open_or_create_local(&path).unwrap();
-    assert!(db.tables().unwrap().is_empty());
+    let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+    write_single(&path, &schema, &[]);
+    let file = inspect(&path);
+    assert_eq!(file.total_rows(), 0);
+    assert_eq!(file.format_version(), FILE_VERSION);
+    let err = GooseFile::write_batches(
+        &path,
+        &schema,
+        &[ints(&[1])],
+        GooseWriteOptions::default(),
+        SinkWriteMode::Append,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidSql);
 }
 
 #[test]
-fn all_types_nulls_and_empty_tables() {
+fn all_types_nulls_and_empty_files() {
     let values = [
         ScalarValue::Boolean(true),
         ScalarValue::Int32(-3),
@@ -138,22 +271,16 @@ fn all_types_nulls_and_empty_tables() {
         .collect();
     let data = batch(&schema, &columns);
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("types.goose");
-    GooseDb::open_or_create_local(&path).unwrap();
-    GooseDb::append_batches(&path, "rows", &schema, std::slice::from_ref(&data)).unwrap();
-    GooseDb::create_table(&path, "empty", &schema).unwrap();
-    let db = inspect(&path);
-    assert_eq!(
-        db.tables().unwrap(),
-        [("empty".into(), schema.clone()), ("rows".into(), schema)]
-    );
-    assert_eq!(
-        scan(&db.open_table("rows", Some("rows")).unwrap()),
-        vec![data]
-    );
-    assert!(scan(&db.open_table("empty", Some("empty")).unwrap()).is_empty());
-    let error = db.open_table("auto", None).err().unwrap();
-    assert!(error.message.contains("empty, rows"));
+    let rows_path = dir.path().join("rows.goose");
+    let empty_path = dir.path().join("empty.goose");
+    write_single(&rows_path, &schema, std::slice::from_ref(&data));
+    write_single(&empty_path, &schema, &[]);
+    let rows_file = inspect(&rows_path);
+    let empty_file = inspect(&empty_path);
+    assert_eq!(rows_file.schema(), &schema);
+    assert_eq!(empty_file.schema(), &schema);
+    assert_eq!(scan(&rows_file.open_table("rows")), vec![data]);
+    assert!(scan(&empty_file.open_table("empty")).is_empty());
 }
 
 #[test]
@@ -162,12 +289,9 @@ fn file_writer_replaces_an_existing_file_only_after_finish() {
     let path = dir.path().join("atomic.goose");
     let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
     let write = |values: &[i64], finish: bool| {
-        let mut writer = GooseFileWriter::create(&path).unwrap();
-        let mut table = writer
-            .begin_table("rows", &schema, GooseWriteOptions::default(), &[])
-            .unwrap();
-        table.write_batch(&ints(values)).unwrap();
-        table.finish().unwrap();
+        let mut writer =
+            GooseFileWriter::create(&path, &schema, GooseWriteOptions::default()).unwrap();
+        writer.write_batch(&ints(values)).unwrap();
         if finish {
             writer.finish().unwrap();
         }
@@ -180,7 +304,7 @@ fn file_writer_replaces_an_existing_file_only_after_finish() {
         names.sort();
         names
     };
-    let rows = || scan(&inspect(&path).open_table("rows", None).unwrap());
+    let rows = || scan(&inspect(&path).open_table("rows"));
 
     write(&[1, 2, 3], true);
     let original = std::fs::read(&path).unwrap();
@@ -192,20 +316,35 @@ fn file_writer_replaces_an_existing_file_only_after_finish() {
     assert_eq!(std::fs::read(&path).unwrap(), original);
     assert_eq!(rows(), vec![ints(&[1, 2, 3])]);
     assert_eq!(entries(), ["atomic.goose"]);
-    let mut writer = GooseFileWriter::create(&path).unwrap();
     let missing = GooseSortKey {
         column: "missing".into(),
         descending: false,
         nulls_first: false,
     };
     assert!(
-        writer
-            .begin_table("rows", &schema, GooseWriteOptions::default(), &[missing])
-            .is_err()
+        GooseFileWriter::create_with_options(
+            &path,
+            &schema,
+            GooseWriteOptions::default(),
+            &[missing],
+            SinkWriteMode::Overwrite,
+        )
+        .is_err()
     );
-    drop(writer);
     assert_eq!(std::fs::read(&path).unwrap(), original);
     assert_eq!(entries(), ["atomic.goose"]);
+
+    // ErrorIfExists refuses to overwrite an existing file.
+    let conflict = GooseFileWriter::create_with_options(
+        &path,
+        &schema,
+        GooseWriteOptions::default(),
+        &[],
+        SinkWriteMode::ErrorIfExists,
+    )
+    .err()
+    .unwrap();
+    assert_eq!(conflict.code, ErrorCode::CasConflict);
 
     // A finished writer replaces the file, and readers observe the new contents.
     write(&[4, 5], true);
@@ -222,16 +361,19 @@ fn projected_remote_ranges_and_stage_pruning() {
         Field::new("id", DataType::Int64, false),
         Field::new("label", DataType::Utf8, false),
     ]);
-    for id in [1, 8] {
-        let data = batch(
-            &schema,
-            &[
-                vec![ScalarValue::Int64(id)],
-                vec![ScalarValue::Utf8("payload".repeat(10))],
-            ],
-        );
-        GooseDb::append_batches(&path, "data", &schema, &[data]).unwrap();
-    }
+    let batches: Vec<RowVector> = [1, 8]
+        .into_iter()
+        .map(|id| {
+            batch(
+                &schema,
+                &[
+                    vec![ScalarValue::Int64(id)],
+                    vec![ScalarValue::Utf8("payload".repeat(10))],
+                ],
+            )
+        })
+        .collect();
+    write_multi_stripe(&path, &schema, &batches, GooseWriteOptions::default());
     let store = Arc::new(SimulatedObjectStore::new(SimulatedObjectStoreConfig {
         ttfb_ms: 0.0,
         ttfb_jitter_ms: 0.0,
@@ -239,16 +381,10 @@ fn projected_remote_ranges_and_stage_pruning() {
         total_bandwidth_mb_s: 0.0,
         ..Default::default()
     }));
-    let db = GooseDb::inspect_reader(
-        key.to_string(),
-        LocationReader::Remote(store.clone()),
-        None,
-        Default::default(),
-    )
-    .unwrap();
+    let file = GooseFile::open_with_store(&key, store.clone()).unwrap();
     let metrics = store.metrics().unwrap();
     assert_eq!(metrics.snapshot().get_requests, 1);
-    let source = db.open_table("data", None).unwrap();
+    let source = file.open_table("data");
     let filter = goose_ir::col("id").gt(Expr::Literal(ScalarValue::Int64(5)));
     let (morsels, plan) = source
         .plan_morsels(Some(&[0]), std::slice::from_ref(&filter), READ_BATCH_ROWS)
@@ -272,64 +408,56 @@ fn projected_remote_ranges_and_stage_pruning() {
 }
 
 #[test]
-fn torn_tail_slot_fallback_and_append_recovery() {
-    // The catalog cache is disabled when the host reports a container limit.
+fn immutable_v3_file_rejects_trailing_garbage_and_corrupt_trailer() {
     let context = goose_ir::GlobalContext::builder_from_host()
         .cgroup_memory_limit_bytes(None)
         .build();
     let _guard = context.enter();
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("recovery.goose");
+    let path = dir.path().join("immutable.goose");
     let first = ints(&[1, 2]);
-    GooseDb::append_batches(&path, "data", &first.schema, std::slice::from_ref(&first)).unwrap();
-    let before = inspect(&path).root;
-    let second = ints(&[3, 4]);
-    GooseDb::append_batches(&path, "data", &second.schema, std::slice::from_ref(&second)).unwrap();
-    let latest = inspect(&path).root;
-    assert_eq!(latest.generation, before.generation + 1);
-    let mut file = OpenOptions::new().write(true).open(&path).unwrap();
-    file.seek(SeekFrom::End(0)).unwrap();
-    file.write_all(b"partial write").unwrap();
-    assert_eq!(inspect(&path).root, latest);
-    file.seek(SeekFrom::Start(latest.slot())).unwrap();
-    file.write_all(&[0; ROOT_BYTES]).unwrap();
-    // Model a filesystem where both writes landed in the same timestamp tick.
-    let cache = context.extension_or_init(|_| CatalogCache::default());
-    cache.0.lock().as_mut().unwrap().version = crate::caching::file_handle_version(&file).unwrap();
-    assert_eq!(inspect(&path).root, before);
-    let replacement = ints(&[9]);
-    GooseDb::append_batches(
-        &path,
-        "data",
-        &replacement.schema,
-        std::slice::from_ref(&replacement),
-    )
-    .unwrap();
-    let db = inspect(&path);
-    assert_eq!(db.root.generation, latest.generation);
-    assert_eq!(file.metadata().unwrap().len(), db.root.committed_len);
-    assert_eq!(
-        scan(&db.open_table("data", None).unwrap()),
-        vec![first, replacement]
-    );
+    write_single(&path, &first.schema, std::slice::from_ref(&first));
+    assert_eq!(scan(&inspect(&path).open_table("data")), vec![first]);
+
+    // Trailing garbage invalidates the tail trailer immediately.
+    let original = std::fs::read(&path).unwrap();
+    let mut with_garbage = original.clone();
+    with_garbage.extend_from_slice(b"partial write");
+    std::fs::write(&path, &with_garbage).unwrap();
+    let err = GooseFile::open_location(&path.to_string_lossy(), StorageCredentials::default())
+        .err()
+        .unwrap();
+    assert_eq!(err.code, ErrorCode::DataCorruption);
+
+    // Same-length in-place trailer corruption invalidates the local footer cache even when
+    // filesystem mtime ticks do not advance.
+    std::fs::write(&path, &original).unwrap();
+    let _warmed = inspect(&path);
+    let mut corrupt = original;
+    let tail_pos = corrupt.len() - FILE_TRAILER_BYTES;
+    corrupt[tail_pos] ^= 0xFF;
+    std::fs::write(&path, &corrupt).unwrap();
+    let err = GooseFile::open_location(&path.to_string_lossy(), StorageCredentials::default())
+        .err()
+        .unwrap();
+    assert_eq!(err.code, ErrorCode::DataCorruption);
 }
 
 #[test]
-fn fragments_commit_and_compaction_preserve_named_tables() {
+fn directory_dataset_sink_commits_and_appends_multiple_goose_parts() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("database.goose");
+    let dataset = dir.path().join("dataset");
     let first = ints(&[1, 2]);
-    let mut config = SinkConfig::new(&path);
-    config.table_name = Some("target".into());
+    let second = ints(&[3, 4]);
+    let mut config = SinkConfig::new(&dataset);
     config.format = SinkFormat::Goose;
-    config.write_mode = SinkWriteMode::Append;
-    let staging = staging_dir_for(&path, &new_run_id());
+    config.write_mode = SinkWriteMode::Overwrite;
+    let staging = staging_dir_for(&dataset, &new_run_id());
     let mut one =
         DriverSinkWriter::new(config.clone(), (*first.schema).clone(), &staging, 0, 0).unwrap();
     let mut two =
         DriverSinkWriter::new(config.clone(), (*first.schema).clone(), &staging, 1, 0).unwrap();
     one.write_batch(&first).unwrap();
-    let second = ints(&[3, 4]);
     two.write_batch(&second).unwrap();
     let summary = commit_sink(
         &config,
@@ -338,27 +466,36 @@ fn fragments_commit_and_compaction_preserve_named_tables() {
     )
     .unwrap();
     assert_eq!(summary.rows_written, 4);
-    GooseDb::create_table(&path, "empty", &first.schema).unwrap();
-    let prior = inspect(&path);
-    let dry = compact_goose_db(&path, true).unwrap();
-    assert_eq!(dry.stripes_after, 1);
-    assert_eq!(inspect(&path).root, prior.root);
-    let report = compact_goose_db(&path, false).unwrap();
-    assert_eq!(
-        (report.tables, report.stripes_before, report.stripes_after),
-        (2, 2, 1)
-    );
-    assert!(report.bytes_reclaimed > 0);
-    assert_eq!(
-        scan(&prior.open_table("target", Some("target")).unwrap()),
-        vec![first, second]
-    );
-    let compacted = inspect(&path);
-    assert_eq!(
-        scan(&compacted.open_table("target", Some("target")).unwrap()),
-        vec![ints(&[1, 2, 3, 4])]
-    );
-    assert!(scan(&compacted.open_table("empty", Some("empty")).unwrap()).is_empty());
+    assert_eq!(summary.files_written, 2);
+
+    // Appending into the same directory adds a third `part-*.goose` file.
+    let third = ints(&[5, 6]);
+    config.write_mode = SinkWriteMode::Append;
+    let staging2 = staging_dir_for(&dataset, &new_run_id());
+    let mut three =
+        DriverSinkWriter::new(config.clone(), (*third.schema).clone(), &staging2, 0, 0).unwrap();
+    three.write_batch(&third).unwrap();
+    let summary2 = commit_sink(&config, &third.schema, vec![three.finish().unwrap()]).unwrap();
+    assert_eq!(summary2.rows_written, 2);
+
+    let mut files: Vec<String> = std::fs::read_dir(&dataset)
+        .unwrap()
+        .map(|e| e.unwrap().path().to_string_lossy().into_owned())
+        .filter(|p| p.ends_with(".goose"))
+        .collect();
+    files.sort();
+    assert_eq!(files.len(), 3);
+    let source =
+        GooseTableSource::open_locations("dataset", files, StorageCredentials::default()).unwrap();
+    let mut got: Vec<i64> = scanned_rows(&source)
+        .into_iter()
+        .map(|row| match row[0] {
+            ScalarValue::Int64(v) => v,
+            _ => panic!("expected int64"),
+        })
+        .collect();
+    got.sort();
+    assert_eq!(got, vec![1, 2, 3, 4, 5, 6]);
 }
 
 #[test]
@@ -372,7 +509,7 @@ fn nan_is_not_a_zone_map_bound() {
         ]],
     );
     let mut out = Cursor::new(Vec::new());
-    out.set_position(DATA_START);
+    out.set_position(DATA_START_V3);
     let (stripe, _) = write_stripe(&mut out, &schema, &values, &StripeOptions::default()).unwrap();
     assert!(stripe.columns[0].min.is_none());
     assert!(stripe.columns[0].max.is_none());
@@ -388,12 +525,12 @@ fn read_page_index(path: &Path, chunk: &ColumnChunkMeta) -> PageIndex {
     PageIndex::decode(raw, chunk.paged.page_count, chunk.paged.data_len).unwrap()
 }
 
-/// Writes `data` as one `.goose` fragment with per-column `(encoding, compression)` options.
+/// Writes `data` as one `.goose` file with per-column `(encoding, compression)` options.
 fn write_with_options(
     path: &Path,
     data: &RowVector,
     columns: &[(&str, Option<&str>, Option<&str>)],
-) -> GooseDb {
+) -> GooseFile {
     let mut fragment = GooseFragment::new(
         Cursor::new(Vec::new()),
         &data.schema,
@@ -419,9 +556,9 @@ fn write_with_options(
     inspect(path)
 }
 
-/// Every row of the `data` table, in order.
-fn table_rows(db: &GooseDb) -> Vec<Vec<ScalarValue>> {
-    scan(&db.open_table("data", None).unwrap())
+/// Every row of `file`, in order.
+fn table_rows(file: &GooseFile) -> Vec<Vec<ScalarValue>> {
+    scan(&file.open_table("data"))
         .iter()
         .flat_map(|batch| {
             let batch = batch.compact();
@@ -436,10 +573,8 @@ fn rows_of(data: &RowVector) -> Vec<Vec<ScalarValue>> {
     (0..data.num_rows).map(|row| data.get_row(row)).collect()
 }
 
-fn first_chunk(db: &GooseDb, column: usize) -> ColumnChunkMeta {
-    db.catalog
-        .table("data")
-        .unwrap()
+fn first_chunk(file: &GooseFile, column: usize) -> ColumnChunkMeta {
+    file.view()
         .stripe(0)
         .unwrap()
         .column(column)
@@ -480,7 +615,7 @@ fn explicit_codecs_write_paged_pages_and_check_page_crc() {
             let mut bytes = std::fs::read(&path).unwrap();
             bytes[chunk.paged.data_offset as usize] ^= 0x80;
             std::fs::write(&path, bytes).unwrap();
-            let corrupted = inspect(&path).open_table("data", None).unwrap();
+            let corrupted = inspect(&path).open_table("data");
             let (morsels, _) = corrupted.plan_morsels(None, &[], READ_BATCH_ROWS).unwrap();
             let err = corrupted
                 .read_morsel(&morsels[0], READ_BATCH_ROWS)
@@ -584,11 +719,7 @@ fn frame_encoding_keeps_stripe_zone_maps_for_ordered_types() {
             "{}",
             data.schema.field(0).data_type
         );
-        let got = RowVector::concat(
-            data.schema.clone(),
-            &scan(&db.open_table("data", None).unwrap()),
-        )
-        .unwrap();
+        let got = RowVector::concat(data.schema.clone(), &scan(&db.open_table("data"))).unwrap();
         for row in 0..data.num_rows {
             assert_eq!(
                 format!("{:?}", got.get_row(row)),
@@ -681,7 +812,7 @@ fn nested_variant_column_frame_reads_only_complete_payloads() {
 
 /// Writes a two-column table whose `flag` pages follow `pages` (one entry per 4,096-row page:
 /// `Some(values)` cycles the values with every 7th row NULL, `None` is an all-NULL page).
-fn dict_mask_table(path: &Path, pages: &[Option<&[&str]>]) -> (GooseDb, usize) {
+fn dict_mask_table(path: &Path, pages: &[Option<&[&str]>]) -> (GooseFile, usize) {
     let schema = Schema::new(vec![
         Field::new("flag", DataType::Utf8, true),
         Field::new("id", DataType::Int64, false),
@@ -736,20 +867,14 @@ fn remote_dict_scan(path: &Path, filter: Expr) -> (usize, usize, u64, u64) {
         total_bandwidth_mb_s: 0.0,
         ..Default::default()
     }));
-    let db = GooseDb::inspect_reader(
-        path.to_string_lossy().into_owned(),
-        LocationReader::Remote(store.clone()),
-        None,
-        Default::default(),
-    )
-    .unwrap();
+    let file = GooseFile::open_with_store(&path.to_string_lossy(), store.clone()).unwrap();
     // Serial reads keep speculative cross-stripe prefetch out of the measured requests.
-    let source = db.open_table("data", None).unwrap().with_scan_options(
-        crate::prefetch::ObjectStoreScanOptions {
-            mode: crate::prefetch::ObjectStoreScanMode::NaiveSerial,
-            ..Default::default()
-        },
-    );
+    let source =
+        file.open_table("data")
+            .with_scan_options(crate::prefetch::ObjectStoreScanOptions {
+                mode: crate::prefetch::ObjectStoreScanMode::NaiveSerial,
+                ..Default::default()
+            });
     let (morsels, _) = source
         .plan_morsels(None, std::slice::from_ref(&filter), READ_BATCH_ROWS)
         .unwrap();
@@ -878,21 +1003,14 @@ fn compact_encodings_charge_logical_bytes_before_decode() {
         std::fs::write(&path, fragment.finish().unwrap().0.into_inner()).unwrap();
 
         let db = inspect(&path);
-        let chunk = db
-            .catalog
-            .table("data")
-            .unwrap()
-            .stripe(0)
-            .unwrap()
-            .column(0)
-            .unwrap();
+        let chunk = db.view().stripe(0).unwrap().column(0).unwrap();
         assert!(
             chunk.uncompressed_len() < 4096,
             "{name}: {}",
             chunk.uncompressed_len()
         );
         assert_eq!(chunk.logical_bytes(), 320_000);
-        let src = db.open_table("data", None).unwrap();
+        let src = db.open_table("data");
         let (morsels, _) = src.plan_morsels(None, &[], READ_BATCH_ROWS).unwrap();
         assert!(
             src.read_morsel_streaming(&morsels[0], READ_BATCH_ROWS, 4096, &mut |_| panic!(
@@ -920,9 +1038,9 @@ fn compact_encodings_charge_logical_bytes_before_decode() {
         })],
     )
     .unwrap();
-    GooseDb::append_batches(&path, "t", &schema, std::slice::from_ref(&batch)).unwrap();
+    write_single(&path, &schema, std::slice::from_ref(&batch));
     let db = inspect(&path);
-    let src = db.open_table("t", None).unwrap();
+    let src = db.open_table("t");
     let (morsels, _) = src.plan_morsels(None, &[], READ_BATCH_ROWS).unwrap();
     let mut streamed_rows = 0usize;
     src.read_morsel_streaming(&morsels[0], READ_BATCH_ROWS, 65_536, &mut |b| {
@@ -936,44 +1054,29 @@ fn compact_encodings_charge_logical_bytes_before_decode() {
 #[test]
 fn adaptive_stripes_use_payload_size_and_preserve_exact_row_counts() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("sizes.goose");
     let make_const = |ty: DataType, value, rows| {
         let schema = Arc::new(Schema::new(vec![Field::new("v", ty, false)]));
         RowVector::new(schema, vec![Vector::new_constant(value, rows)]).unwrap()
     };
-    // Narrow rows stay far below the byte targets, so only the row ceiling closes a stripe.
-    let narrow = make_const(DataType::Int32, ScalarValue::Int32(4), 2 * 1_048_576 + 9);
-    GooseDb::append_batches(
-        &path,
-        "narrow",
-        &narrow.schema,
-        std::slice::from_ref(&narrow),
-    )
-    .unwrap();
-    let wide = make_const(DataType::Utf8, ScalarValue::Utf8("a".repeat(8192)), 6000);
-    GooseDb::append_batches(&path, "wide", &wide.schema, std::slice::from_ref(&wide)).unwrap();
-    let huge = make_const(DataType::Utf8, ScalarValue::Utf8("b".repeat(1 << 20)), 70);
-    GooseDb::append_batches(&path, "huge", &huge.schema, std::slice::from_ref(&huge)).unwrap();
-    let value = goose_ir::variant::parse_json(&format!("\"{}\"", "c".repeat(8192))).unwrap();
-    let variant = make_const(DataType::Variant, ScalarValue::Variant(value), 6000);
-    GooseDb::append_batches(
-        &path,
-        "variant",
-        &variant.schema,
-        std::slice::from_ref(&variant),
-    )
-    .unwrap();
-    let db = inspect(&path);
-    let stripe_rows = |table: &str| {
-        let tv = db.catalog.table(table).unwrap();
-        (0..tv.num_stripes())
-            .map(|i| tv.stripe(i).unwrap().num_rows())
+    let stripe_rows = |name: &str, data: &RowVector| {
+        let path = dir.path().join(format!("{name}.goose"));
+        write_single(&path, &data.schema, std::slice::from_ref(data));
+        let file = inspect(&path);
+        let view = file.view();
+        (0..view.num_stripes())
+            .map(|i| view.stripe(i).unwrap().num_rows())
             .collect::<Vec<_>>()
     };
-    assert_eq!(stripe_rows("narrow"), [1_048_576, 1_048_576, 9]);
-    assert_eq!(stripe_rows("wide"), [2048, 2048, 1904]);
-    assert_eq!(stripe_rows("huge"), [63, 7]);
-    assert_eq!(stripe_rows("variant"), [2048, 2048, 1904]);
+    // Narrow rows stay far below the byte targets, so only the row ceiling closes a stripe.
+    let narrow = make_const(DataType::Int32, ScalarValue::Int32(4), 2 * 1_048_576 + 9);
+    let wide = make_const(DataType::Utf8, ScalarValue::Utf8("a".repeat(8192)), 6000);
+    let huge = make_const(DataType::Utf8, ScalarValue::Utf8("b".repeat(1 << 20)), 70);
+    let value = goose_ir::variant::parse_json(&format!("\"{}\"", "c".repeat(8192))).unwrap();
+    let variant = make_const(DataType::Variant, ScalarValue::Variant(value), 6000);
+    assert_eq!(stripe_rows("narrow", &narrow), [1_048_576, 1_048_576, 9]);
+    assert_eq!(stripe_rows("wide", &wide), [2048, 2048, 1904]);
+    assert_eq!(stripe_rows("huge", &huge), [63, 7]);
+    assert_eq!(stripe_rows("variant", &variant), [2048, 2048, 1904]);
 
     let mut fragment = GooseFragment::new(
         Cursor::new(Vec::new()),
@@ -990,10 +1093,10 @@ fn adaptive_stripes_use_payload_size_and_preserve_exact_row_counts() {
         .unwrap();
     let path = dir.path().join("exact.goose");
     std::fs::write(&path, fragment.finish().unwrap().0.into_inner()).unwrap();
-    let db = inspect(&path);
-    let tv = db.catalog.table("data").unwrap();
-    let rows: Vec<_> = (0..tv.num_stripes())
-        .map(|i| tv.stripe(i).unwrap().num_rows())
+    let file = inspect(&path);
+    let view = file.view();
+    let rows: Vec<_> = (0..view.num_stripes())
+        .map(|i| view.stripe(i).unwrap().num_rows())
         .collect();
     assert_eq!(rows, [100_000, 100_000, 62_153]);
     assert!(
@@ -1001,10 +1104,6 @@ fn adaptive_stripes_use_payload_size_and_preserve_exact_row_counts() {
             .with_exact_rows(Some(1_048_577))
             .is_err()
     );
-
-    let report = compact_goose_db(dir.path().join("sizes.goose"), true).unwrap();
-    assert_eq!(report.tables, 4);
-    assert_eq!(report.stripes_after, 11);
 }
 
 #[test]
@@ -1081,7 +1180,7 @@ fn native_types_round_trip_in_goose_encodings() {
             fragment.write_batch(&expected).unwrap();
             let path = dir.path().join("encoded.goose");
             std::fs::write(&path, fragment.finish().unwrap().0.into_inner()).unwrap();
-            let src = inspect(&path).open_table("data", None).unwrap();
+            let src = inspect(&path).open_table("data");
             assert_eq!(src.schema(), &schema);
             let (morsels, _) = src.plan_morsels(None, &[], READ_BATCH_ROWS).unwrap();
             let actual = src.read_morsel(&morsels[0], READ_BATCH_ROWS).unwrap();
@@ -1094,19 +1193,6 @@ fn native_types_round_trip_in_goose_encodings() {
             }
         }
     }
-}
-
-/// Publishes `payload` as the next catalog generation of a local file.
-fn publish_next_generation(path: &Path, payload: &[u8]) {
-    let generation = inspect(path).root.generation + 1;
-    let mut out = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .unwrap();
-    out.seek(SeekFrom::End(0)).unwrap();
-    let mut admitted = crate::local_io::AdmittedFile::new(out).unwrap();
-    publish_local(&mut admitted, generation, payload).unwrap();
 }
 
 fn compat_corpus_schema_and_batch() -> (Schema, RowVector) {
@@ -1267,7 +1353,7 @@ fn parallel_stripe_encoding_matches_sequential_bytes_and_round_trips() {
     let options = StripeOptions::default();
     let encode = |schema: &Schema, threads: usize| {
         let mut out = Cursor::new(Vec::new());
-        out.seek(SeekFrom::Start(DATA_START)).unwrap();
+        out.seek(SeekFrom::Start(DATA_START_V3)).unwrap();
         write_stripe_with_threads(&mut out, schema, &data, &options, threads).map(|(meta, hlls)| {
             let hlls: Vec<_> = hlls.into_iter().map(|h| h.map(|h| h.regs)).collect();
             (out.into_inner(), format!("{meta:?}"), hlls)
@@ -1297,22 +1383,20 @@ fn parallel_stripe_encoding_matches_sequential_bytes_and_round_trips() {
     let _guard = ctx.enter();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("parallel.goose");
-    let mut writer = GooseFileWriter::create(&path).unwrap();
     let options = GooseWriteOptions {
         stripe_rows: Some(8_192),
         ..GooseWriteOptions::default()
     };
-    let mut table = writer.begin_table("t", &schema, options, &[]).unwrap();
+    let mut writer = GooseFileWriter::create(&path, &schema, options).unwrap();
     for start in (0..rows as usize).step_by(5_000) {
         let len = 5_000.min(rows as usize - start);
-        table.write_batch(&data.slice(start, len)).unwrap();
+        writer.write_batch(&data.slice(start, len)).unwrap();
     }
-    table.finish().unwrap();
     writer.finish().unwrap();
-    let db = inspect(&path);
-    assert_eq!(db.catalog.table("t").unwrap().num_stripes(), 3);
+    let file = inspect(&path);
+    assert_eq!(file.view().num_stripes(), 3);
     let expected: Vec<Vec<ScalarValue>> = (0..data.num_rows).map(|r| data.get_row(r)).collect();
-    assert_eq!(scanned_rows(&db.open_table("t", None).unwrap()), expected);
+    assert_eq!(scanned_rows(&file.open_table("t")), expected);
 }
 
 #[test]
@@ -1351,20 +1435,18 @@ fn wide_decimal_tables_narrow_fitting_chunks_and_keep_exact_values() {
         ("overflowing", &overflowing, PhysicalType::Int128),
     ] {
         let path = dir.path().join(format!("{name}.goose"));
-        GooseDb::append_batches(
+        write_single(
             &path,
-            "data",
             &schema,
             &[batch(&schema, std::slice::from_ref(values))],
-        )
-        .unwrap();
+        );
         let db = inspect(&path);
         assert_eq!(
             first_chunk(&db, 0).paged.physical_type,
             physical_type,
             "{name}"
         );
-        let src = db.open_table("data", None).unwrap();
+        let src = db.open_table("data");
         let rows: Vec<ScalarValue> = scanned_rows(&src)
             .into_iter()
             .map(|mut row| row.remove(0))

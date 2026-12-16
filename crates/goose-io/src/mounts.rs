@@ -30,7 +30,6 @@ use crate::secrets::SecretType;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MountKind {
-    Goose,
     Directory,
     IcebergDirectory,
     IcebergRest,
@@ -49,12 +48,10 @@ pub enum AuthMode {
 }
 
 impl MountKind {
-    pub(crate) const EXPECTED: &str =
-        "'goose', 'directory', 'iceberg', 'iceberg_rest', or 'sample'";
+    pub(crate) const EXPECTED: &str = "'directory', 'iceberg', 'iceberg_rest', or 'sample'";
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Goose => "goose",
             Self::Directory => "directory",
             Self::IcebergDirectory => "iceberg",
             Self::IcebergRest => "iceberg_rest",
@@ -64,7 +61,11 @@ impl MountKind {
 
     fn read(value: Option<&str>, source: &str) -> exn::Result<Self, IoError> {
         Ok(match value.map(str::to_ascii_lowercase).as_deref() {
-            Some("goose") => Self::Goose,
+            Some("goose") => {
+                exn::bail!(IoError::invalid_sql(
+                    "Single .goose files are immutable single-table data files; mount a directory catalog or register the file as a table"
+                ));
+            }
             Some("directory") => Self::Directory,
             Some("iceberg")
                 if !(source.starts_with("https://") || source.starts_with("http://")) =>
@@ -86,7 +87,11 @@ impl MountKind {
                 )));
             }
             None if goose_sample::is_sample_uri(source) => Self::Sample,
-            None if crate::goose_db::is_goose_location(source) => Self::Goose,
+            None if crate::goose_db::is_goose_location(source) => {
+                exn::bail!(IoError::invalid_sql(
+                    "Single .goose files are immutable single-table data files; mount a directory catalog or register the file as a table"
+                ));
+            }
             None if source.starts_with("https://") || source.starts_with("http://") => {
                 Self::IcebergRest
             }
@@ -219,7 +224,7 @@ impl MountSpec {
             exn::bail!(IoError::invalid_sql("Unsupported mount option"));
         }
         match kind {
-            MountKind::Goose | MountKind::Directory | MountKind::IcebergDirectory => {
+            MountKind::Directory | MountKind::IcebergDirectory => {
                 if endpoint.is_some() || prefix.is_some() {
                     exn::bail!(IoError::invalid_sql(
                         "Endpoint and prefix require a catalog mount"
@@ -522,15 +527,13 @@ mod tests {
 
     #[test]
     fn warehouse_is_specific_to_iceberg_rest_mounts() {
-        for source in ["events.goose", "/some/directory"] {
-            let err = MountSpec::new(
-                source,
-                None,
-                [("warehouse".into(), "lake".into())],
-                &LocationPolicy::default(),
-            )
-            .unwrap_err();
-            assert_eq!(err.message, "WAREHOUSE requires an Iceberg REST mount");
-        }
+        let err = MountSpec::new(
+            "/some/directory",
+            None,
+            [("warehouse".into(), "lake".into())],
+            &LocationPolicy::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err.message, "WAREHOUSE requires an Iceberg REST mount");
     }
 }

@@ -308,30 +308,14 @@ pub fn run(args: Inspect) -> exn::Result<(), CliError> {
                 ));
             }
             let quoted = name.replace('\'', "''");
-            if function == "read_goose" {
-                let catalog = goose_io::GooseDb::inspect_location(name, Default::default())
-                    .map_err(CliError::from_io)?;
-                for (table, _) in catalog.tables().map_err(CliError::from_io)? {
-                    let source = format!("read_goose('{quoted}', '{}')", table.replace('\'', "''"));
-                    relations.push(scan(
-                        &db,
-                        format!("{name}:{table}"),
-                        &source,
-                        &mut remaining,
-                        max_scan_rows,
-                        agent_bounds,
-                    )?);
-                }
-            } else {
-                relations.push(scan(
-                    &db,
-                    name.to_owned(),
-                    &format!("{function}('{quoted}')"),
-                    &mut remaining,
-                    max_scan_rows,
-                    agent_bounds,
-                )?);
-            }
+            relations.push(scan(
+                &db,
+                name.to_owned(),
+                &format!("{function}('{quoted}')"),
+                &mut remaining,
+                max_scan_rows,
+                agent_bounds,
+            )?);
         }
     } else {
         let settings = crate::config::client::ClientSettings::resolve(

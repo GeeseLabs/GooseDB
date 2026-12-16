@@ -34,7 +34,6 @@ use goose_ir::Expr;
 use goose_ir::Schema;
 use goose_vector::CustomMorsel;
 use goose_vector::IoMorsel;
-use goose_vector::RowVector;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -45,18 +44,14 @@ pub(crate) use self::local_uring::read_goose_morsel_streaming_with_driver;
 pub(super) use self::prefetch::check_coalesce_whole_col;
 #[cfg(test)]
 pub(super) use self::prefetch::slice_coalesced_paged_col;
+use super::GooseFileView;
 use super::catalog;
-use super::catalog::CatalogView;
 use super::catalog::MergedColumnSummary;
-use super::catalog::StripeRun;
 use super::fsst::FsstTable;
 use super::paged::PageDecodeScratch;
 use super::paged::PageIndex;
 use super::paged::V2StripeDecomp;
 use super::root::LocationReader;
-#[cfg(test)]
-use super::stripe::ColumnChunkMeta;
-use super::stripe::READ_BATCH_ROWS;
 use super::write::GooseWriteOptions;
 use crate::IoError;
 use crate::credentials::StorageCredentials;
@@ -65,12 +60,24 @@ use crate::prefetch::PrefetchMorselTicket;
 use crate::stats::can_prune_with_filters;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct GooseStageFileEntry {
+    pub(super) location: String,
+    pub(super) data_end: u64,
+    pub(super) footer_bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct GooseStageScan {
-    location: String,
-    table_name: String,
-    data_end: u64,
-    pre_pruned: usize,
-    catalog_bytes: Vec<u8>,
+    pub(super) pre_pruned: usize,
+    pub(super) files: Vec<GooseStageFileEntry>,
+}
+
+#[derive(Clone)]
+pub(super) struct GooseOpenedFile {
+    pub(super) location: String,
+    pub(super) data_end: u64,
+    pub(super) file: Arc<GooseFileView>,
+    pub(super) reader: LocationReader,
 }
 
 /// Observed runtime page-pruning and I/O counters for a `GooseTableSource`.
@@ -218,18 +225,18 @@ fn extract_ordered_i128_bounds(
     any.then_some((lo, hi))
 }
 
-/// Native table scan over a committed local or remote rkyv catalog snapshot.
+/// Native table scan over one or more immutable single-table `.goose` v3 files.
 pub struct GooseTableSource {
     pub(super) name: String,
-    pub(super) table_name: String,
-    pub(super) location: String,
-    pub(super) data_end: u64,
+    pub(super) keys: Vec<String>,
+    pub(super) files: Vec<GooseOpenedFile>,
     pub(super) pre_pruned: usize,
     pub(super) schema: Schema,
-    pub(super) catalog: Arc<CatalogView>,
+    pub(super) total_rows: u64,
+    pub(super) total_storage_bytes: u64,
+    pub(super) column_summaries: Vec<MergedColumnSummary>,
     pub(super) write_options: GooseWriteOptions,
     pub(super) scan_options: ObjectStoreScanOptions,
-    pub(super) reader: LocationReader,
     pub(super) credentials: StorageCredentials,
     pub(super) scan_metrics: Arc<GooseScanCounters>,
     pub(super) stats_cache: Vec<OnceLock<Option<goose_ir::ColumnStatistics>>>,
@@ -355,9 +362,8 @@ pub(super) struct GoosePushedAggPlan {
 pub(crate) struct GooseMorsel {
     pub(super) source_ctx: Arc<GooseMorselSourceCtx>,
     pub(super) location: String,
-    pub(super) catalog: Arc<CatalogView>,
-    pub(super) stripe_run: StripeRun,
-    pub(super) stripe_local_idx: usize,
+    pub(super) file: Arc<GooseFileView>,
+    pub(super) stripe_idx: usize,
     pub(super) stripe_id: u64,
     pub(super) stripe_row_offset: u64,
     pub(super) delete_positions: Option<Arc<roaring::RoaringTreemap>>,
@@ -374,11 +380,6 @@ pub(crate) struct GooseMorsel {
     pub(super) estimated_bytes: u64,
     pub(super) needed_cols: Vec<usize>,
     pub(super) schema: Arc<Schema>,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "inspected by white-box morsel planning tests")
-    )]
-    pub(in crate::goose_db) predicates: Vec<(usize, Vec<EarlyPredicate>)>,
     pub(super) stages: Vec<GooseFilterStage>,
     pub(super) filter_feedback: Option<Arc<crate::table_source::AdaptiveFilterFeedback>>,
     pub(super) projection: Vec<usize>,
@@ -506,10 +507,7 @@ impl CustomMorsel for GooseMorsel {
         if self.pushed_agg.is_some() {
             return None;
         }
-        let sv = self
-            .catalog
-            .stripe_by_loc(self.stripe_run, self.stripe_local_idx)
-            .ok()?;
+        let sv = self.file.stripe(self.stripe_idx).ok()?;
         let mut narrow = self.narrow_decimal_cols.clone();
         if narrow.len() != self.needed_cols.len() {
             narrow.resize(self.needed_cols.len(), false);
@@ -546,10 +544,7 @@ impl CustomMorsel for GooseMorsel {
         if aggs.is_empty() {
             return None;
         }
-        let sv = self
-            .catalog
-            .stripe_by_loc(self.stripe_run, self.stripe_local_idx)
-            .ok()?;
+        let sv = self.file.stripe(self.stripe_idx).ok()?;
         let check_col = |local_col: usize| -> bool {
             let dt = &self.schema.field(local_col).data_type;
             if matches!(dt, goose_ir::DataType::Decimal(..)) {
@@ -626,12 +621,7 @@ impl CustomMorsel for GooseMorsel {
 }
 
 impl GooseTableSource {
-    /// The table stored in the database, independent of its registration name.
-    pub fn physical_table_name(&self) -> &str {
-        &self.table_name
-    }
-
-    /// The settings persisted for future appends and compaction.
+    /// The settings persisted in the file footer.
     pub fn write_options(&self) -> &GooseWriteOptions {
         &self.write_options
     }
@@ -647,8 +637,8 @@ impl GooseTableSource {
         &self.scan_options
     }
 
-    fn coalesce_gap(&self, split_morsel: bool) -> u64 {
-        match self.reader {
+    pub(super) fn coalesce_gap_for(&self, reader: &LocationReader, split_morsel: bool) -> u64 {
+        match reader {
             LocationReader::Remote(_) => self.scan_options.coalesce.max_gap_bytes as u64,
             LocationReader::Local(_) => {
                 if split_morsel {
@@ -665,11 +655,30 @@ impl GooseTableSource {
         self.scan_metrics.snapshot()
     }
 
-    fn table_view(&self) -> Result<catalog::TableView<'_>, IoError> {
-        self.catalog.table(&self.table_name).ok_or_else(|| {
-            IoError::table_not_found(format!("Goose table '{}' does not exist", self.table_name))
-                .into()
-        })
+    pub(super) fn total_stripes(&self) -> usize {
+        self.files.iter().map(|f| f.file.num_stripes()).sum()
+    }
+
+    pub(super) fn locate_global_stripe(
+        &self,
+        global_idx: usize,
+    ) -> Option<(&GooseOpenedFile, usize)> {
+        let mut rem = global_idx;
+        for f in &self.files {
+            let n = f.file.num_stripes();
+            if rem < n {
+                return Some((f, rem));
+            }
+            rem -= n;
+        }
+        None
+    }
+
+    pub(super) fn stripe_at(&self, global_idx: usize) -> Result<catalog::StripeView<'_>, IoError> {
+        let (f, local_idx) = self
+            .locate_global_stripe(global_idx)
+            .ok_or_else(|| IoError::data_corruption("Goose stripe index out of range"))?;
+        f.file.stripe(local_idx)
     }
 
     pub(crate) fn from_stage(
@@ -678,57 +687,57 @@ impl GooseTableSource {
         scan: GooseStageScan,
         credentials: StorageCredentials,
     ) -> Result<Self, IoError> {
-        let (reader, len) = LocationReader::open(&scan.location, credentials.clone())?;
-        if len.is_some_and(|len| scan.data_end > len) {
-            exn::bail!(IoError::data_corruption(
-                "Goose stage exceeds database length"
-            ));
+        if scan.files.is_empty() {
+            exn::bail!(IoError::data_corruption("Empty Goose stage scan"));
         }
-        let mut catalog =
-            CatalogView::from_snapshot(Bytes::from(scan.catalog_bytes), scan.data_end)?;
-        if catalog.tables.len() != 1 {
-            exn::bail!(IoError::data_corruption(
-                "Expected exactly one table in Goose stage catalog"
-            ));
-        }
-        // The stage carries the surviving stripes, so their metadata yields the column
-        // summaries that size projected reads on the worker.
-        let column_summaries = {
-            let tv = catalog
-                .table(&scan.table_name)
-                .ok_or_else(|| IoError::data_corruption("Missing table in Goose stage catalog"))?;
-            if !tv.loc.ir_schema.same_layout(schema) {
+        let mut keys = Vec::with_capacity(scan.files.len());
+        let mut files = Vec::with_capacity(scan.files.len());
+        let mut total_rows = 0u64;
+        let mut total_storage_bytes = 0u64;
+        let mut column_summaries = vec![MergedColumnSummary::default(); schema.len()];
+
+        for entry in scan.files {
+            let (reader, len) = LocationReader::open(&entry.location, credentials.clone())?;
+            if len.is_some_and(|len| entry.data_end > len) {
+                exn::bail!(IoError::data_corruption("Goose stage exceeds file length"));
+            }
+            let view = GooseFileView::from_footer_bytes(&entry.footer_bytes, entry.data_end)?;
+            if !view.ir_schema.same_layout(schema) {
                 exn::bail!(IoError::data_corruption(
-                    "Goose stage catalog schema does not match planned schema"
+                    "Goose stage footer schema does not match planned schema"
                 ));
             }
-            let mut summaries = vec![MergedColumnSummary::default(); schema.len()];
-            for i in 0..tv.num_stripes() {
-                let stripe = tv.stripe(i)?;
+            for i in 0..view.num_stripes() {
+                let stripe = view.stripe(i)?;
                 stripe.validate_for_schema(schema)?;
-                let owned = stripe.to_owned_meta(schema)?;
-                for (summary, column) in summaries.iter_mut().zip(&owned.columns) {
-                    summary.record_stripe_col(column, owned.num_rows, None);
+            }
+            total_rows = total_rows.saturating_add(view.total_rows);
+            total_storage_bytes = total_storage_bytes.saturating_add(view.total_storage_bytes);
+            if view.column_summaries.len() == schema.len() {
+                for (dst, src) in column_summaries.iter_mut().zip(&view.column_summaries) {
+                    dst.merge_from(src);
                 }
             }
-            summaries
-        };
-        if let Some(loc) = catalog.tables.get_mut(&scan.table_name) {
-            loc.column_summaries = column_summaries;
+            keys.push(entry.location.clone());
+            files.push(GooseOpenedFile {
+                location: entry.location,
+                data_end: entry.data_end,
+                file: Arc::new(view),
+                reader,
+            });
         }
-        let catalog = Arc::new(catalog);
         let col_count = schema.len();
         Ok(Self {
             name: name.to_owned(),
-            table_name: scan.table_name,
-            location: scan.location,
-            data_end: scan.data_end,
+            keys,
+            files,
             pre_pruned: scan.pre_pruned,
             schema: schema.clone(),
-            catalog,
+            total_rows,
+            total_storage_bytes,
+            column_summaries,
             write_options: GooseWriteOptions::default(),
             scan_options: ObjectStoreScanOptions::default(),
-            reader,
             credentials,
             scan_metrics: Arc::new(GooseScanCounters::default()),
             stats_cache: (0..col_count).map(|_| OnceLock::new()).collect(),
@@ -752,46 +761,5 @@ impl GooseTableSource {
             .map(|s| s.map(super::to_io_column_stats))
             .collect();
         Ok(can_prune_with_filters(filters, &self.schema, &stats))
-    }
-
-    #[cfg(test)]
-    pub(super) fn morsel_columns(&self, gm: &GooseMorsel) -> Result<Vec<ColumnChunkMeta>, IoError> {
-        let sv = gm
-            .catalog
-            .stripe_by_loc(gm.stripe_run, gm.stripe_local_idx)?;
-        let mut cols = Vec::with_capacity(gm.needed_cols.len());
-        for (local_i, &stripe_col_i) in gm.needed_cols.iter().enumerate() {
-            let cv = sv.column(stripe_col_i)?;
-            cv.validate_for_field(gm.schema.field(local_i))?;
-            cols.push(cv.to_owned_meta()?);
-        }
-        Ok(cols)
-    }
-
-    pub(super) fn read_stripe(
-        &self,
-        morsel: &IoMorsel,
-        max_window_bytes: usize,
-    ) -> Result<RowVector, IoError> {
-        let gm = morsel
-            .downcast_custom::<GooseMorsel>()
-            .ok_or_else(|| IoError::data_corruption("Expected a Goose morsel"))?;
-        let mut batches = Vec::new();
-        crate::TableSource::read_morsel_streaming(
-            self,
-            morsel,
-            READ_BATCH_ROWS,
-            max_window_bytes,
-            &mut |b| {
-                batches.push(b);
-                Ok(true)
-            },
-        )?;
-        if batches.len() <= 1 {
-            return Ok(batches
-                .pop()
-                .unwrap_or_else(|| RowVector::empty(gm.output_schema.clone())));
-        }
-        RowVector::concat(gm.output_schema.clone(), &batches).map_err(IoError::from_vector)
     }
 }

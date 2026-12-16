@@ -26,7 +26,6 @@ use goose_exec::distributed::transport::spawn_rpc;
 use goose_exec::pool::MorselThreadPool;
 use goose_io::IcebergTableSource;
 use goose_io::credentials::StorageCredentials;
-use goose_io::goose_db::GooseCompactionTarget;
 use goose_io::iceberg::CompactionGroupOutcome;
 use goose_io::iceberg::CompactionGroupTask;
 use goose_io::iceberg::DataCompactionConfig;
@@ -42,7 +41,6 @@ use goose_ir::SinkFormat;
 use goose_sql::ContextOptions;
 use goose_sql::ContextTarget;
 use goose_sql::OptimizeKind;
-use goose_sql::SchemaProvider;
 use parking_lot::Mutex;
 
 use super::SessionContext;
@@ -189,7 +187,6 @@ fn read_megabytes(map: &mut ContextOptions, key: &str) -> exn::Result<Option<u64
 
 #[derive(Clone, Debug)]
 pub struct OptimizeLocation {
-    pub goose_target: Option<GooseCompactionTarget>,
     pub location: String,
     pub format: SinkFormat,
     pub credentials: StorageCredentials,
@@ -203,18 +200,6 @@ impl SessionContext {
     ) -> exn::Result<OptimizeLocation, DataFrameError> {
         let _context = self.enter_context();
         let io = DataFrameError::from_io;
-        let selected = target
-            .and_then(|target| match target {
-                ContextTarget::Name(parts) if parts.len() == 1 => Some(parts[0].as_str()),
-                _ => None,
-            })
-            .or_else(|| target.is_none().then(|| self.runtime.database()).flatten());
-        if kind != OptimizeKind::Table
-            && let Some(opt) = self.resolve_mounted_goose_location(selected)?
-        {
-            return Ok(opt);
-        }
-
         let location = match target {
             Some(ContextTarget::Location(location)) => location.clone(),
             Some(ContextTarget::Name(parts)) => {
@@ -222,61 +207,26 @@ impl SessionContext {
                 return self
                     .resolve_named_optimize_target(&name, kind)?
                     .ok_or_else(|| {
-                        DataFrameError::table_not_found(
-                            "No Goose or Iceberg table matches OPTIMIZE target",
-                        )
-                        .into()
+                        DataFrameError::table_not_found("No Iceberg table matches OPTIMIZE target")
+                            .into()
                     });
             }
             None => exn::bail!(DataFrameError::invalid_sql(
-                "OPTIMIZE requires a target or a current Goose database"
+                "OPTIMIZE requires an Iceberg table target"
             )),
         };
         self.validate_write_location(&location)?;
-        let format = if goose_io::goose_db::is_goose_location(&location) {
-            SinkFormat::Goose
-        } else if kind == OptimizeKind::Database {
+        if goose_io::goose_db::is_goose_location(&location) || kind == OptimizeKind::Database {
             exn::bail!(DataFrameError::invalid_sql(
-                "OPTIMIZE DATABASE requires a Goose database"
+                "Immutable .goose files do not require database compaction; use OPTIMIZE on an Iceberg table"
             ));
-        } else {
-            SinkFormat::Iceberg
-        };
+        }
         let credentials = self.credentials_for_location(&location).map_err(io)?;
         Ok(OptimizeLocation {
-            goose_target: None,
             credentials,
             location,
-            format,
+            format: SinkFormat::Iceberg,
         })
-    }
-
-    fn resolve_mounted_goose_location(
-        &self,
-        selected: Option<&str>,
-    ) -> exn::Result<Option<OptimizeLocation>, DataFrameError> {
-        let Some(mount) = selected.and_then(|alias| self.runtime.mounts().resolve(alias)) else {
-            return Ok(None);
-        };
-        if mount.read_only {
-            exn::bail!(DataFrameError::invalid_sql(
-                "Cannot optimize a read-only mount"
-            ));
-        }
-        if mount.kind != MountKind::Goose {
-            exn::bail!(DataFrameError::invalid_sql(
-                "OPTIMIZE DATABASE requires a Goose database"
-            ));
-        }
-        let io = DataFrameError::from_io;
-        let location = mount.source.clone();
-        self.validate_write_location(&location)?;
-        Ok(Some(OptimizeLocation {
-            goose_target: None,
-            credentials: self.mount_credentials(mount, &location).map_err(io)?,
-            location,
-            format: SinkFormat::Goose,
-        }))
     }
 
     fn resolve_named_optimize_target(
@@ -300,37 +250,18 @@ impl SessionContext {
                 ));
             }
         }
-        if let Some(target) = self
+        if self
             .registered_target(name)
-            .filter(|t| t.format == SinkFormat::Goose)
+            .is_some_and(|t| t.format == SinkFormat::Goose)
         {
-            let location = target.path;
-            self.validate_write_location(&location)?;
-            let credentials = self
-                .credentials_for_sink(&location, Some(name))
-                .map_err(io)?;
-            let physical = target
-                .options
-                .goose_table
-                .unwrap_or_else(|| name.to_owned());
-            let goose_target = GooseCompactionTarget {
-                table: physical,
-                dedicated_file: self.sink_mount(name).is_some(),
-            };
-            let db =
-                goose_io::GooseDb::inspect_location(&location, credentials.clone()).map_err(io)?;
-            goose_target.validate(&db).map_err(io)?;
-            return Ok(Some(OptimizeLocation {
-                goose_target: Some(goose_target),
-                location,
-                format: SinkFormat::Goose,
-                credentials,
-            }));
+            exn::bail!(DataFrameError::invalid_sql(
+                "Immutable .goose files do not require database compaction; use OPTIMIZE on an Iceberg table"
+            ));
         }
         let source = if let Some(source) = self.registered_source(name) {
             source
         } else if let Some((mount, namespace, table)) = self.runtime_mount_for_table(name)
-            && matches!(mount.kind, MountKind::Goose | MountKind::Directory)
+            && mount.kind == MountKind::Directory
         {
             let Some(resolved) = self
                 .inspect_mount_table(&mount.alias, namespace, table, name)
@@ -338,30 +269,10 @@ impl SessionContext {
             else {
                 return Ok(None);
             };
-            if let Some(native) = resolved
-                .source
-                .as_any()
-                .downcast_ref::<goose_io::GooseTableSource>()
-            {
-                let physical = native.physical_table_name();
-                let dedicated_file = mount.kind == MountKind::Directory;
-                if dedicated_file
-                    && !self.matches_directory_goose_table(&resolved.location, name, physical)
-                {
-                    exn::bail!(DataFrameError::table_not_found(
-                        self.missing_table_message(name)
-                    ));
-                }
-                self.validate_write_location(&resolved.location)?;
-                return Ok(Some(OptimizeLocation {
-                    goose_target: Some(GooseCompactionTarget {
-                        table: physical.to_owned(),
-                        dedicated_file,
-                    }),
-                    location: resolved.location,
-                    format: SinkFormat::Goose,
-                    credentials: resolved.credentials,
-                }));
+            if resolved.source.as_any().is::<goose_io::GooseTableSource>() {
+                exn::bail!(DataFrameError::invalid_sql(
+                    "Immutable .goose files do not require database compaction; use OPTIMIZE on an Iceberg table"
+                ));
             }
             resolved.source
         } else if let Some(source) = self.resolve_adhoc_uri_source_checked(name).map_err(io)? {
@@ -381,14 +292,13 @@ impl SessionContext {
         self.validate_write_location(&location)?;
         if kind == OptimizeKind::Database {
             exn::bail!(DataFrameError::invalid_sql(
-                "OPTIMIZE DATABASE requires a Goose database"
+                "OPTIMIZE DATABASE is no longer supported; use OPTIMIZE on an Iceberg table"
             ));
         }
         let grants = StorageCredentials::from_wire_entries(source.storage_credentials_wire())
             .map_err(io)?
             .with_location_policy(self.location_policy().clone());
         Ok(Some(OptimizeLocation {
-            goose_target: None,
             location,
             format: SinkFormat::Iceberg,
             credentials: grants,
@@ -520,22 +430,9 @@ pub fn execute_optimize_target_with_cancel(
         .check_write_path(location)
         .map_err(io)?;
     if target.format == SinkFormat::Goose {
-        let path = goose_io::local_path_from_location(location).map_err(io)?;
-        let report = goose_io::goose_db::compact_goose_db_for_target(
-            &path,
-            options.dry_run,
-            target.goose_target.as_ref(),
-        )
-        .map_err(io)?;
-        *committed = !options.dry_run;
-        return Ok(MaintenanceCounts {
-            files_before: 1,
-            files_after: 1,
-            bytes_before: report.bytes_before,
-            bytes_after: report.bytes_after,
-            committed: !options.dry_run,
-            ..Default::default()
-        });
+        exn::bail!(DataFrameError::invalid_sql(
+            "Immutable .goose files do not require database compaction; use OPTIMIZE on an Iceberg table"
+        ));
     }
     if location.trim_end_matches('/').ends_with(".json") {
         exn::bail!(DataFrameError::invalid_sql(

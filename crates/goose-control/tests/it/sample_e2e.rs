@@ -130,15 +130,16 @@ fn assert_same_tpch(label: &str, expected: &[QuerySignature], actual: &[QuerySig
 #[test]
 fn sample_tpch_queries_match_virtual_and_imported_data_in_all_execution_modes() {
     let dir = TestDir::new("sample-tpch");
-    let container = dir.join("sample.goose");
+    let goose_dir = dir.join("goose_lake");
     let warehouse = dir.join("lake");
+    std::fs::create_dir(&goose_dir).unwrap();
     std::fs::create_dir(&warehouse).unwrap();
 
     let mut local = SessionContext::new();
-    let location = container.to_str().unwrap().replace('\'', "''");
-    let load_container = format!("CALL dbgen(sf = 0.01, location = '{location}')");
-    assert_load_output(local.execute_etl_sql(&load_container).unwrap());
-    let attach_container = attach_warehouse(&container);
+    let location = goose_dir.to_str().unwrap().replace('\'', "''");
+    let load_goose = format!("CALL dbgen(sf = 0.01, format = 'goose', location = '{location}')");
+    assert_load_output(local.execute_etl_sql(&load_goose).unwrap());
+    let attach_goose_dir = attach_warehouse(&goose_dir);
     let attach_directory = attach_warehouse(&warehouse);
     let mut local = SessionContext::new();
     local
@@ -169,7 +170,7 @@ fn sample_tpch_queries_match_virtual_and_imported_data_in_all_execution_modes() 
             ("built-in catalog", ""),
             ("virtual mount", MOUNT_TPCH),
             ("temporary tables", LOAD_TPCH),
-            ("reopened .goose", &attach_container),
+            ("reopened .goose directory", &attach_goose_dir),
             ("reopened directory", &attach_directory),
         ] {
             let mut ctx = SessionContext::with_config(config.clone());

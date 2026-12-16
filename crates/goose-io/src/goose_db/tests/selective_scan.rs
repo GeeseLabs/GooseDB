@@ -60,10 +60,10 @@ fn high_selectivity_scan_preserves_selection_and_utf8_dict_while_flattening_deci
         ],
     )
     .unwrap();
-    GooseDb::append_batches(&path, "lineitem", &schema, &[batch]).unwrap();
+    write_single(&path, &schema, &[batch]);
 
     let db = inspect(&path);
-    let src = db.open_table("lineitem", Some("lineitem")).unwrap();
+    let src = db.open_table("lineitem");
     // 95% selectivity (dt < 95): must emit zero-copy SelectionVector, keep Utf8 as Dictionary,
     // and materialize Decimal128 to Flat so fused_decimal kernels stay on their dense fast path.
     let filter_high = Expr::BinaryExpr {
@@ -273,10 +273,10 @@ fn sparse_selective_decode_matches_full_decode_across_encodings_and_nulls() {
         ],
     )
     .unwrap();
-    GooseDb::append_batches(&path, "mixed", &schema, std::slice::from_ref(&batch)).unwrap();
+    write_single(&path, &schema, std::slice::from_ref(&batch));
 
     let db = inspect(&path);
-    let src = db.open_table("mixed", Some("mixed")).unwrap();
+    let src = db.open_table("mixed");
     // ~1.3% selectivity across two predicates (filter_key < 4 AND filter_dict = 'MAIL'),
     // projecting BOTH a filter column (`filter_dict`) and every payload encoding.
     let f1 = Expr::BinaryExpr {
@@ -388,10 +388,10 @@ fn fsst_zero_alloc_deserialize_and_direct_like_not_like_pushdown() {
         ],
     )
     .unwrap();
-    GooseDb::append_batches(&path, "orders", &schema, &[batch]).unwrap();
+    write_single(&path, &schema, &[batch]);
 
     let db = inspect(&path);
-    let src = db.open_table("orders", Some("orders")).unwrap();
+    let src = db.open_table("orders");
     let col_expr = || Expr::Column {
         id: Default::default(),
         qualifier: None,
@@ -555,19 +555,19 @@ fn sub_stripe_page_morsels_preserve_exact_rows_metrics_and_bounds() {
         ],
     )
     .unwrap();
-    GooseDb::append_batches(&path, "items", &schema, std::slice::from_ref(&batch)).unwrap();
+    write_single(&path, &schema, std::slice::from_ref(&batch));
 
     let db = inspect(&path);
     // 1. Unfiltered 8-driver scan splits the 16-page stripe across drivers with exact rows &
     //    non-double-counted `total_pages`, and suppresses `replayable_integer_bounds`.
-    let src_1 = db.open_table("items", Some("items")).unwrap();
+    let src_1 = db.open_table("items");
     let (m1, _) = src_1
         .plan_morsels_for_drivers(None, &[], &[], READ_BATCH_ROWS, 1)
         .unwrap();
     assert_eq!(m1.len(), 1);
     assert!(src_1.replayable_integer_bounds(&m1[0], 0).is_some());
 
-    let src_1_unfiltered = db.open_table("items", Some("items")).unwrap();
+    let src_1_unfiltered = db.open_table("items");
     let (m1_u, _) = src_1_unfiltered
         .plan_morsels_for_drivers(None, &[], &[], READ_BATCH_ROWS, 1)
         .unwrap();
@@ -576,7 +576,7 @@ fn sub_stripe_page_morsels_preserve_exact_rows_metrics_and_bounds() {
     }
     let bytes_1_unfiltered = src_1_unfiltered.scan_metrics().bytes_read;
 
-    let src_8 = db.open_table("items", Some("items")).unwrap();
+    let src_8 = db.open_table("items");
     let (m8, _) = src_8
         .plan_morsels_for_drivers(None, &[], &[], READ_BATCH_ROWS, 8)
         .unwrap();
@@ -638,7 +638,7 @@ fn sub_stripe_page_morsels_preserve_exact_rows_metrics_and_bounds() {
         right: Box::new(Expr::Literal(ScalarValue::Int64(10_000))),
         data_type: DataType::Boolean,
     };
-    let src_f1 = db.open_table("items", Some("items")).unwrap();
+    let src_f1 = db.open_table("items");
     let (mf1, _) = src_f1
         .plan_morsels_for_drivers(
             None,
@@ -654,7 +654,7 @@ fn sub_stripe_page_morsels_preserve_exact_rows_metrics_and_bounds() {
             rows_f1 += b.active_rows();
         }
     }
-    let src_f8 = db.open_table("items", Some("items")).unwrap();
+    let src_f8 = db.open_table("items");
     let (mf8, _) = src_f8
         .plan_morsels_for_drivers(
             None,
@@ -702,7 +702,7 @@ fn sub_stripe_page_morsels_preserve_exact_rows_metrics_and_bounds() {
         right: Box::new(Expr::Literal(ScalarValue::Int64(12_345))),
         data_type: DataType::Boolean,
     };
-    let src_eq = db.open_table("items", Some("items")).unwrap();
+    let src_eq = db.open_table("items");
     let (meq, _) = src_eq
         .plan_morsels_for_drivers(None, &[eq_pred], &[], READ_BATCH_ROWS, 8)
         .unwrap();
@@ -810,11 +810,11 @@ fn plain_bytes_zero_copy_owned_and_selective_decode_handles_utf8_nulls_and_corru
     )
     .unwrap();
 
-    GooseDb::append_batches(&path, "t", &schema, &[batch]).unwrap();
+    write_single(&path, &schema, &[batch]);
 
     // 1. Full scan exercises zero-copy `decode_v2_plain_bytes_owned` + pooled `V2StripeDecomp`.
     let db = inspect(&path);
-    let src = db.open_table("t", Some("t")).unwrap();
+    let src = db.open_table("t");
     let (morsels, _) = src.plan_morsels(None, &[], READ_BATCH_ROWS).unwrap();
     let mut seen = 0usize;
     for m in &morsels {
@@ -954,10 +954,8 @@ fn ndv_exact_parity_and_sorted_stripe_binary_search_pruning() {
         25,
     )
     .unwrap();
-    GooseDb::append_batches(&dim_path, "nation", &dim_schema, &[dim_batch]).unwrap();
-    let dim_src = inspect(&dim_path)
-        .open_table("nation", Some("nation"))
-        .unwrap();
+    write_single(&dim_path, &dim_schema, &[dim_batch]);
+    let dim_src = inspect(&dim_path).open_table("nation");
     assert!(
         matches!(
             dim_src.distinct_estimate("n_key"),
@@ -990,6 +988,7 @@ fn ndv_exact_parity_and_sorted_stripe_binary_search_pruning() {
     ]));
     let num_stripes = 12usize;
     let rows_per_stripe = 1_000usize;
+    let mut fact_batches = Vec::with_capacity(num_stripes);
     for s in 0..num_stripes {
         // Deliberately overlap the boundary value `s * 1000` between stripe s-1 and stripe s.
         let mut ks = Vec::with_capacity(rows_per_stripe);
@@ -1022,12 +1021,16 @@ fn ndv_exact_parity_and_sorted_stripe_binary_search_pruning() {
             rows_per_stripe,
         )
         .unwrap();
-        GooseDb::append_batches(&fact_path, "fact", &fact_schema, &[b]).unwrap();
+        fact_batches.push(b);
     }
+    write_multi_stripe(
+        &fact_path,
+        &fact_schema,
+        &fact_batches,
+        GooseWriteOptions::default(),
+    );
 
-    let fact_src = inspect(&fact_path)
-        .open_table("fact", Some("fact"))
-        .unwrap();
+    let fact_src = inspect(&fact_path).open_table("fact");
     // Multi-stripe FK in 0..25 reports Exact(25) or Capped(25,25); near-unique string returns None.
     assert!(
         matches!(
@@ -1067,9 +1070,7 @@ fn ndv_exact_parity_and_sorted_stripe_binary_search_pruning() {
         })
     };
     let count_rows = |filters: &[Expr]| -> (usize, usize) {
-        let src = inspect(&fact_path)
-            .open_table("fact", Some("fact"))
-            .unwrap();
+        let src = inspect(&fact_path).open_table("fact");
         let (ms, stats) = src
             .plan_morsels(Some(&[0]), filters, READ_BATCH_ROWS)
             .unwrap();

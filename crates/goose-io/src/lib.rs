@@ -110,19 +110,14 @@ pub use glob_hive::contains_glob;
 pub use glob_hive::expand_locations_with_roots;
 pub use glob_hive::is_supported_data_extension;
 pub use glob_hive::is_text_data_extension;
-pub use goose_db::GooseAutoCompactPolicy;
 pub use goose_db::GooseColumnWriteOptions;
-pub use goose_db::GooseCompactionReport;
-pub use goose_db::GooseDb;
+pub use goose_db::GooseFile;
 pub use goose_db::GooseFileWriter;
 pub use goose_db::GooseSortKey;
-pub use goose_db::GooseStorageStats;
 pub use goose_db::GooseTableSource;
-pub use goose_db::GooseTableWriter;
 pub use goose_db::GooseWriteOptions;
 pub use goose_db::GooseWriteSummary;
-pub use goose_db::compact_goose_db;
-pub use goose_db::compact_goose_db_if_needed;
+pub use goose_db::write_goose_file;
 pub use goose_format;
 pub use iceberg::CompactionGroupOutcome;
 pub use iceberg::CompactionGroupTask;
@@ -386,7 +381,23 @@ impl BuiltinFileFormat {
         use std::sync::Arc;
         Ok(match self {
             Self::Goose => {
-                Arc::new(GooseDb::inspect_location(location, credentials)?.open_table(name, table)?)
+                if table.is_some() {
+                    exn::bail!(IoError::invalid_sql(
+                        "Single .goose files contain one table; TABLE option is unsupported"
+                    ));
+                }
+                if !contains_glob(location) && goose_db::is_goose_location(location) {
+                    Arc::new(GooseFile::open_location(location, credentials)?.open_table(name))
+                } else {
+                    let expanded = glob_hive::expand_with_listed_sizes(
+                        &[location.to_owned()],
+                        &credentials,
+                        Some(goose_db::is_goose_location),
+                        None,
+                    )?;
+                    let uris: Vec<String> = expanded.into_iter().map(|f| f.uri).collect();
+                    Arc::new(GooseTableSource::open_locations(name, uris, credentials)?)
+                }
             }
             Self::Parquet => {
                 parquet_reader::ParquetListing::expand(&[location.to_owned()], &credentials)?
@@ -506,7 +517,11 @@ pub fn open_any_location_with_registry(
 
     if !http_magic_probe {
         let mut listed_sizes = std::collections::HashMap::new();
-        let (text, parquet) = builtin_directory_files(
+        let BuiltinDirectoryFiles {
+            text,
+            parquet,
+            goose,
+        } = builtin_directory_files(
             trimmed,
             &credentials,
             non_glob && !is_dir && candidates.has_magic_probe(),
@@ -519,6 +534,14 @@ pub fn open_any_location_with_registry(
                 has_glob_or_dir: true,
             }
             .open_shared(&table_name, credentials, false)?);
+        }
+        if !goose.is_empty() {
+            let uris: Vec<String> = goose.into_iter().map(|f| f.uri).collect();
+            return Ok(std::sync::Arc::new(GooseTableSource::open_locations(
+                table_name,
+                uris,
+                credentials,
+            )?));
         }
         if !text.is_empty() {
             return Ok(std::sync::Arc::new(TextTableSource::open_expanded(
@@ -548,17 +571,25 @@ pub fn open_any_location_with_registry(
     )))
 }
 
+struct BuiltinDirectoryFiles {
+    text: Vec<glob_hive::ExpandedFile>,
+    parquet: Vec<glob_hive::ExpandedFile>,
+    goose: Vec<glob_hive::ExpandedFile>,
+}
+
 fn builtin_directory_files(
     trimmed: &str,
     credentials: &credentials::StorageCredentials,
     allow_missing: bool,
     listed_sizes: &mut std::collections::HashMap<String, u64>,
-) -> exn::Result<(Vec<glob_hive::ExpandedFile>, Vec<glob_hive::ExpandedFile>), IoError> {
-    // Plain directory or wildcard glob containing Parquet or Text files (incl. Hive k=v/)
+) -> exn::Result<BuiltinDirectoryFiles, IoError> {
+    let is_data =
+        |path: &str| is_supported_data_extension(path) || goose_db::is_goose_location(path);
+    // Plain directory or wildcard glob containing Parquet, Goose, or Text files (incl. Hive k=v/)
     let files = match glob_hive::expand_with_listed_sizes(
         &[trimmed.to_owned()],
         credentials,
-        Some(is_supported_data_extension),
+        Some(is_data),
         Some(listed_sizes),
     ) {
         Ok(files) => files,
@@ -567,26 +598,36 @@ fn builtin_directory_files(
         }
         Err(error) => return Err(error),
     };
-    let (text, parquet): (Vec<_>, Vec<_>) = files
-        .into_iter()
-        .filter(|f| {
-            is_supported_data_extension(&f.uri)
-                && f.scan_root.as_ref().is_none_or(|root| {
-                    f.uri
-                        .strip_prefix(root.trim_end_matches('/'))
-                        .is_none_or(|relative| {
-                            !relative
-                                .trim_start_matches('/')
-                                .rsplit_once('/')
-                                .is_some_and(|(dirs, _)| {
-                                    dirs.split('/').any(|dir| dir == "metadata")
-                                })
-                        })
+    let mut text = Vec::new();
+    let mut parquet = Vec::new();
+    let mut goose = Vec::new();
+    for f in files {
+        let in_metadata_dir = f.scan_root.as_ref().is_some_and(|root| {
+            f.uri
+                .strip_prefix(root.trim_end_matches('/'))
+                .is_some_and(|relative| {
+                    relative
+                        .trim_start_matches('/')
+                        .rsplit_once('/')
+                        .is_some_and(|(dirs, _)| dirs.split('/').any(|dir| dir == "metadata"))
                 })
-        })
-        .partition(|f| is_text_data_extension(&f.uri));
-
-    Ok((text, parquet))
+        });
+        if in_metadata_dir {
+            continue;
+        }
+        if goose_db::is_goose_location(&f.uri) {
+            goose.push(f);
+        } else if is_text_data_extension(&f.uri) {
+            text.push(f);
+        } else if is_supported_data_extension(&f.uri) {
+            parquet.push(f);
+        }
+    }
+    Ok(BuiltinDirectoryFiles {
+        text,
+        parquet,
+        goose,
+    })
 }
 
 /// Opens a dataset in an explicitly named built-in or registered format.

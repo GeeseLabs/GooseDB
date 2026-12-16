@@ -22,12 +22,18 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use goose_format::file::DATA_START_V3;
+use goose_format::file::FILE_HEADER_BYTES;
+use goose_format::file::FILE_TRAILER_BYTES;
+use goose_format::file::FILE_VERSION;
+use goose_format::file::FileTrailer;
 use goose_io::GooseColumnWriteOptions;
-use goose_io::GooseDb;
+use goose_io::GooseFile;
 use goose_io::GooseFileWriter;
 use goose_io::GooseTableSource;
 use goose_io::GooseWriteOptions;
 use goose_io::IoError;
+use goose_io::SinkWriteMode;
 use goose_io::TableSource;
 use goose_io::credentials::StorageCredentials;
 use goose_ir::BinaryOp;
@@ -99,20 +105,20 @@ fn batch(schema: &Schema, columns: &[Vec<ScalarValue>]) -> RowVector {
     RowVector::new(Arc::new(schema.clone()), vectors).unwrap()
 }
 
-/// Writes one generation-1 file holding `TABLE` through the streaming writer.
+/// Writes one immutable v3 `.goose` file through the streaming writer.
 fn write_file(path: &Path, schema: &Schema, batches: &[RowVector], options: GooseWriteOptions) {
-    let mut writer = GooseFileWriter::create(path).unwrap();
-    let mut table = writer.begin_table(TABLE, schema, options, &[]).unwrap();
+    let mut writer = GooseFileWriter::create(path, schema, options).unwrap();
     for b in batches {
-        table.write_batch(b).unwrap();
+        writer.write_batch(b).unwrap();
     }
-    table.finish().unwrap();
     writer.finish().unwrap();
 }
 
 fn open(path: &Path) -> exn::Result<GooseTableSource, IoError> {
-    GooseDb::inspect_location(&path.to_string_lossy(), StorageCredentials::default())?
-        .open_table(TABLE, Some(TABLE))
+    Ok(
+        GooseFile::open_location(&path.to_string_lossy(), StorageCredentials::default())?
+            .open_table(TABLE),
+    )
 }
 
 fn open_err(path: &Path, context: &str) -> exn::Exn<IoError> {
@@ -596,11 +602,15 @@ mod round_trips {
                 .collect(),
         ];
         let data = batch(&schema, &columns);
-        // Appending through separate generations gives each stripe its own encoding decisions.
+        // Flushing each half as its own stripe gives each stripe independent encoding decisions.
         let halves = [data.slice(0, 7_000), data.slice(7_000, 13_000)];
+        let mut writer =
+            GooseFileWriter::create(&path, &schema, GooseWriteOptions::default()).unwrap();
         for half in &halves {
-            GooseDb::append_batches(&path, TABLE, &schema, std::slice::from_ref(half)).unwrap();
+            writer.write_batch(half).unwrap();
+            writer.flush_stripe().unwrap();
         }
+        writer.finish().unwrap();
         let source = open(&path).unwrap();
         assert_eq!(
             exact_rows(&read_rows(&source, None, &[]).unwrap()),
@@ -1182,9 +1192,9 @@ mod corruption {
     }
 
     #[test]
-    fn every_truncation_fails_and_trailing_garbage_is_ignored() {
+    fn every_truncation_and_trailing_garbage_fail() {
         let dir = Scratch::new("truncate");
-        let (path, expected) = fixture(&dir);
+        let (path, _) = fixture(&dir);
         let original = fs::read(&path).unwrap();
         let probe = dir.file("probe.goose");
         for len in 0..original.len() {
@@ -1200,86 +1210,111 @@ mod corruption {
         let mut extended = original.clone();
         extended.extend_from_slice(&[0xA5; 4_099]);
         fs::write(&probe, &extended).unwrap();
-        assert_eq!(read_exact(&probe).unwrap(), expected);
+        let err = read_exact(&probe).expect_err("trailing garbage must fail in v3");
+        assert_eq!(err.code, ErrorCode::DataCorruption);
     }
 
-    /// Writes a root with a valid checksum around fields an attacker chose.
-    fn forge_header(bytes: &mut [u8], slot: usize, fields: [u64; 5], codec: u8) {
-        let root = &mut bytes[slot * 80..slot * 80 + 80];
-        root.fill(0);
-        root[..8].copy_from_slice(b"GOOSEDB1");
-        root[8..10].copy_from_slice(&1_u16.to_le_bytes());
-        root[10] = codec;
-        for (i, value) in fields.iter().enumerate() {
-            root[32 + i * 8..40 + i * 8].copy_from_slice(&value.to_le_bytes());
+    /// Writes a v3 56-byte trailer with a valid trailer CRC around attacker-chosen fields.
+    fn forge_trailer(
+        bytes: &mut [u8],
+        footer_offset: u64,
+        comp_len: u32,
+        uncomp_len: u32,
+        codec: u8,
+        version: u16,
+    ) {
+        let trailer = FileTrailer {
+            footer_offset,
+            footer_comp_len: comp_len,
+            footer_uncomp_len: uncomp_len,
+            footer_crc32: 0,
+            footer_codec: codec,
+            version,
+            incompat_features: 0,
+            ro_compat_features: 0,
         }
-        let crc = crc32fast::hash(&root[..76]);
-        root[76..].copy_from_slice(&crc.to_le_bytes());
+        .encode();
+        let len = bytes.len();
+        bytes[len - FILE_TRAILER_BYTES..].copy_from_slice(&trailer);
     }
 
     #[test]
-    fn forged_roots_with_valid_checksums_are_rejected_without_large_allocations() {
+    fn forged_trailers_with_valid_checksums_are_rejected_without_large_allocations() {
         let dir = Scratch::new("forged");
         let (path, _) = fixture(&dir);
         let original = fs::read(&path).unwrap();
         let len = original.len() as u64;
         let probe = dir.file("probe.goose");
-        let cases: [(&str, [u64; 5], u8); 7] = [
-            ("huge uncompressed catalog", [2, len, 160, 16, 1 << 40], 1),
+        let footer_end = len - FILE_TRAILER_BYTES as u64;
+        let cases: [(&str, u64, u32, u32, u8); 7] = [
+            ("huge uncompressed footer", footer_end - 16, 16, u32::MAX, 1),
             (
-                "u64::MAX catalog length",
-                [2, len, 160, u64::MAX, u64::MAX],
+                "u32::MAX footer length",
+                DATA_START_V3,
+                u32::MAX,
+                u32::MAX,
                 0,
             ),
-            ("offset overflow", [2, len, u64::MAX - 8, 16, 16], 0),
-            ("committed beyond file", [2, u64::MAX, 160, 16, 16], 0),
-            (
-                "catalog inside root slots",
-                [2, 80 + 16 + 80, 80, 16, 16],
-                0,
-            ),
-            ("zero-length catalog", [2, 160 + 80, 160, 0, 0], 0),
-            ("catalog codec mismatch", [2, len, len - 80 - 16, 16, 16], 1),
+            ("offset overflow", u64::MAX - 8, 16, 16, 0),
+            ("footer past EOF", footer_end, 16, 16, 0),
+            ("footer inside front header", 4, 16, 16, 0),
+            ("zero-length footer", footer_end, 0, 0, 0),
+            ("footer codec mismatch", footer_end - 16, 16, 16, 1),
         ];
-        for (label, fields, codec) in cases {
-            for slot in 0..2 {
-                let mut bytes = original.clone();
-                // The generation-2 root occupies slot 1; forging slot 0 makes generation 2
-                // appear in the wrong slot, which must also fail rather than roll back.
-                forge_header(&mut bytes, slot, fields, codec);
-                fs::write(&probe, &bytes).unwrap();
-                let err = open_err(&probe, label);
-                assert_eq!(
-                    err.code,
-                    ErrorCode::DataCorruption,
-                    "{label}: {}",
-                    err.message
-                );
-            }
+        for (label, offset, comp_len, uncomp_len, codec) in cases {
+            let mut bytes = original.clone();
+            forge_trailer(
+                &mut bytes,
+                offset,
+                comp_len,
+                uncomp_len,
+                codec,
+                FILE_VERSION,
+            );
+            fs::write(&probe, &bytes).unwrap();
+            let err = open_err(&probe, label);
+            assert_eq!(
+                err.code,
+                ErrorCode::DataCorruption,
+                "{label}: {}",
+                err.message
+            );
         }
     }
 
     #[test]
-    fn unknown_version_with_valid_checksum_is_rejected_not_rolled_back() {
+    fn unknown_version_with_valid_checksum_is_rejected() {
         let dir = Scratch::new("version");
         let (path, _) = fixture(&dir);
-        let mut bytes = fs::read(&path).unwrap();
-        // Re-seal slot 0 so the version check runs even with a valid v2 footer.
-        for version in [1, goose_format::VERSION + 1] {
+        let original = fs::read(&path).unwrap();
+        let trailer = FileTrailer::decode(&original, original.len() as u64).unwrap();
+        for version in [0u16, 2, FILE_VERSION + 1] {
+            let mut bytes = original.clone();
             bytes[8..10].copy_from_slice(&version.to_le_bytes());
-            let crc = crc32fast::hash(&bytes[..76]);
-            bytes[76..80].copy_from_slice(&crc.to_le_bytes());
+            forge_trailer(
+                &mut bytes,
+                trailer.footer_offset,
+                trailer.footer_comp_len,
+                trailer.footer_uncomp_len,
+                trailer.footer_codec,
+                version,
+            );
             fs::write(&path, &bytes).unwrap();
             let err = open_err(&path, "unsupported version");
             assert_eq!(err.code, ErrorCode::DataCorruption);
-            assert_eq!(
-                err.message,
-                format!(
-                    "Unsupported Goose format version {version} (supported: {})",
-                    goose_format::VERSION
-                )
+            assert!(
+                err.message.contains(&format!("version {version}")),
+                "unexpected error: {}",
+                err.message
             );
         }
+        // Corrupting only the front header version while keeping a valid v3 trailer must also fail.
+        let mut header_only = original;
+        header_only[8..10].copy_from_slice(&2u16.to_le_bytes());
+        assert!(header_only.len() >= FILE_HEADER_BYTES + FILE_TRAILER_BYTES);
+        fs::write(&path, &header_only).unwrap();
+        let err = open_err(&path, "mismatched header version");
+        assert_eq!(err.code, ErrorCode::DataCorruption);
     }
 
     #[cfg(feature = "test-utils")]
@@ -1301,8 +1336,8 @@ mod corruption {
             }))
         };
         let read = |probe: &Path| -> exn::Result<Vec<Vec<String>>, IoError> {
-            let db = GooseDb::inspect_with_store(&probe.to_string_lossy(), unthrottled())?;
-            let source = db.open_table(TABLE, Some(TABLE))?;
+            let db = GooseFile::open_with_store(&probe.to_string_lossy(), unthrottled())?;
+            let source = db.open_table(TABLE);
             Ok(exact_rows(&read_rows(&source, None, &[])?))
         };
         assert_eq!(read(&path).unwrap(), expected);
@@ -1375,12 +1410,9 @@ mod durability {
         );
         let before = fs::read(&path).unwrap();
         {
-            let mut writer = GooseFileWriter::create(&path).unwrap();
-            let mut table = writer
-                .begin_table(TABLE, &schema, GooseWriteOptions::default(), &[])
-                .unwrap();
-            table.write_batch(&ints(&[9; 5_000]).1).unwrap();
-            table.finish().unwrap();
+            let mut writer =
+                GooseFileWriter::create(&path, &schema, GooseWriteOptions::default()).unwrap();
+            writer.write_batch(&ints(&[9; 5_000]).1).unwrap();
             assert_eq!(
                 dir.leftover_staging_files().len(),
                 1,
@@ -1401,25 +1433,30 @@ mod durability {
         let (schema, data) = ints(&[1]);
         let blocker = dir.file("plain-file");
         fs::write(&blocker, b"not a directory").unwrap();
-        assert!(GooseFileWriter::create(blocker.join("t.goose")).is_err());
         assert!(
-            GooseDb::append_batches(
+            GooseFileWriter::create(
                 blocker.join("t.goose"),
-                TABLE,
                 &schema,
-                std::slice::from_ref(&data)
+                GooseWriteOptions::default()
+            )
+            .is_err()
+        );
+        assert!(
+            GooseFile::write_batches(
+                blocker.join("t.goose"),
+                &schema,
+                std::slice::from_ref(&data),
+                GooseWriteOptions::default(),
+                SinkWriteMode::Overwrite,
             )
             .is_err()
         );
         // Publishing over a directory fails and leaves the directory and no staging file behind.
         let target_dir = dir.file("occupied.goose");
         fs::create_dir(&target_dir).unwrap();
-        let mut writer = GooseFileWriter::create(&target_dir).unwrap();
-        let mut table = writer
-            .begin_table(TABLE, &schema, GooseWriteOptions::default(), &[])
-            .unwrap();
-        table.write_batch(&data).unwrap();
-        table.finish().unwrap();
+        let mut writer =
+            GooseFileWriter::create(&target_dir, &schema, GooseWriteOptions::default()).unwrap();
+        writer.write_batch(&data).unwrap();
         assert!(writer.finish().is_err());
         assert!(target_dir.is_dir());
         assert!(dir.leftover_staging_files().is_empty());
@@ -1447,12 +1484,9 @@ mod durability {
         let before = fs::read(&real).unwrap();
         let link = dir.file("link.goose");
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        let mut writer = GooseFileWriter::create(&link).unwrap();
-        let mut table = writer
-            .begin_table(TABLE, &schema, GooseWriteOptions::default(), &[])
-            .unwrap();
-        table.write_batch(&ints(&[2]).1).unwrap();
-        table.finish().unwrap();
+        let mut writer =
+            GooseFileWriter::create(&link, &schema, GooseWriteOptions::default()).unwrap();
+        writer.write_batch(&ints(&[2]).1).unwrap();
         assert!(writer.finish().is_err());
         assert!(
             fs::symlink_metadata(&link)
@@ -1465,13 +1499,18 @@ mod durability {
     }
 
     #[test]
-    fn failed_append_keeps_committed_rows_and_the_next_append_succeeds() {
-        let dir = Scratch::new("append");
+    fn failed_overwrite_keeps_committed_file_and_single_file_rejects_append() {
+        let dir = Scratch::new("overwrite");
         let path = dir.file("t.goose");
         let (schema, first) = ints(&[1, 2]);
-        GooseDb::append_batches(&path, TABLE, &schema, std::slice::from_ref(&first)).unwrap();
-        // A batch with a NULL in a non-nullable column fails after earlier bytes were written.
-        let nullable = Schema::new(vec![Field::new("id", DataType::Int64, true)]);
+        write_file(
+            &path,
+            &schema,
+            std::slice::from_ref(&first),
+            GooseWriteOptions::default(),
+        );
+        let original = fs::read(&path).unwrap();
+        // A batch with a NULL in a non-nullable column fails without modifying the committed file.
         let bad = RowVector::new(
             Arc::new(schema.clone()),
             vec![
@@ -1483,21 +1522,39 @@ mod durability {
             ],
         )
         .unwrap();
-        let committed = fs::metadata(&path).unwrap().len();
-        assert!(GooseDb::append_batches(&path, TABLE, &schema, &[first.clone(), bad]).is_err());
-        assert_eq!(
-            GooseDb::append_batches(&path, TABLE, &nullable, std::slice::from_ref(&first))
-                .expect_err("nullability is part of the table layout")
-                .code,
-            ErrorCode::TypeMismatch
+        assert!(
+            GooseFile::write_batches(
+                &path,
+                &schema,
+                &[first.clone(), bad],
+                GooseWriteOptions::default(),
+                SinkWriteMode::Overwrite,
+            )
+            .is_err()
         );
-        assert!(fs::metadata(&path).unwrap().len() >= committed);
+        assert_eq!(fs::read(&path).unwrap(), original);
+        // Single .goose files are strictly immutable and reject APPEND.
+        let err = GooseFile::write_batches(
+            &path,
+            &schema,
+            std::slice::from_ref(&first),
+            GooseWriteOptions::default(),
+            SinkWriteMode::Append,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidSql);
+        assert_eq!(fs::read(&path).unwrap(), original);
         assert_eq!(
             read_rows(&open(&path).unwrap(), None, &[]).unwrap(),
             rows_of(std::slice::from_ref(&first))
         );
         let (_, second) = ints(&[3]);
-        GooseDb::append_batches(&path, TABLE, &schema, std::slice::from_ref(&second)).unwrap();
+        write_file(
+            &path,
+            &schema,
+            &[first.clone(), second.clone()],
+            GooseWriteOptions::default(),
+        );
         assert_eq!(
             read_rows(&open(&path).unwrap(), None, &[]).unwrap(),
             rows_of(&[first, second])

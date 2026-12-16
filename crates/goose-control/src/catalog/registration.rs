@@ -353,21 +353,30 @@ impl ControlCatalog {
         &self,
         name: String,
         location: &str,
-        table: Option<&str>,
         credentials: goose_io::credentials::StorageCredentials,
     ) -> exn::Result<TableRecord, ControlError> {
         self.check_read_location(location)?;
         let credentials = self.scope_credentials(credentials);
-        let db = goose_io::GooseDb::inspect_location(location, credentials.clone())
+        let source = goose_io::BuiltinFileFormat::Goose
+            .open(
+                &name,
+                location,
+                credentials.clone(),
+                None,
+                None,
+                Default::default(),
+            )
             .map_err(ControlError::from_io)?;
-        let source = db
-            .open_table(&name, Some(table.unwrap_or(&name)))
-            .map_err(ControlError::from_io)?;
+        let goose = source
+            .as_any()
+            .downcast_ref::<goose_io::GooseTableSource>()
+            .ok_or_else(|| ControlError::internal("Expected GooseTableSource"))?;
         Ok(Self::register_goose_source(
             &mut self.state.write(),
             name,
             location,
-            source,
+            Arc::clone(&source),
+            goose,
             credentials,
         ))
     }
@@ -376,23 +385,23 @@ impl ControlCatalog {
         state: &mut CatalogState,
         name: String,
         location: &str,
-        source: goose_io::GooseTableSource,
+        source_arc: Arc<dyn goose_io::TableSource>,
+        source: &goose_io::GooseTableSource,
         credentials: goose_io::credentials::StorageCredentials,
     ) -> TableRecord {
         let record = TableRecord::new(
             name.clone(),
             TableKind::Goose,
             location.to_owned(),
-            vec![location.to_owned()],
+            source.keys().to_vec(),
             Registration::Goose { credentials },
             source.schema(),
         )
-        .with_source_stats(&source);
-        let mut options = source.write_options().to_sink_options();
-        options.goose_table = Some(source.physical_table_name().to_owned());
+        .with_source_stats(source);
+        let options = source.write_options().to_sink_options();
         state.session.register_table_with_sink_target(
             &name,
-            Arc::new(source),
+            source_arc,
             Some(goose_sql::SinkTableTarget {
                 path: location.to_owned(),
                 format: SinkFormat::Goose,
@@ -455,12 +464,7 @@ impl ControlCatalog {
             SinkFormat::Memory => exn::bail!(ControlError::invalid_sql(
                 "Memory sink requires TEMP execution"
             )),
-            SinkFormat::Goose => self.register_goose_table(
-                canonical_name,
-                trimmed,
-                options.goose_table.as_deref(),
-                credentials,
-            ),
+            SinkFormat::Goose => self.register_goose_table(canonical_name, trimmed, credentials),
             SinkFormat::Iceberg => {
                 self.register_iceberg_location(canonical_name, trimmed, None, credentials)
             }
@@ -641,7 +645,7 @@ impl ControlCatalog {
     ) -> exn::Result<TableRecord, ControlError> {
         let _context = self.read_session().global_context().enter();
         if goose_io::goose_db::is_goose_location(location) {
-            return self.register_goose_table(name.into(), location, None, credentials);
+            return self.register_goose_table(name.into(), location, credentials);
         }
         let credentials = self.scope_credentials(credentials);
         self.check_read_location(location)?;

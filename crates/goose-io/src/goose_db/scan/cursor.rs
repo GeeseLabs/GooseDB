@@ -335,9 +335,7 @@ pub(crate) fn open_goose_morsel_cursor(
         })));
     }
 
-    let sv = gm
-        .catalog
-        .stripe_by_loc(gm.stripe_run, gm.stripe_local_idx)?;
+    let sv = gm.file.stripe(gm.stripe_idx)?;
     let mut columns = Vec::with_capacity(gm.needed_cols.len());
     for (local_i, &stripe_col_i) in gm.needed_cols.iter().enumerate() {
         let cv = sv.column(stripe_col_i)?;
