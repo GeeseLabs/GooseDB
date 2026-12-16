@@ -27,7 +27,6 @@ use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::SchemaSlotIndex;
 
 use super::cte::Replay;
-use super::predicate_pushdown::schema_has_unique_legacy_keys;
 use crate::OptimizerRule;
 
 /// Top-down column pruning: tracks required column keys (`ColumnId` when bound) from root to
@@ -298,24 +297,39 @@ fn narrow_union_indices(
     schema: &Schema,
     required: &HashSet<ColumnId>,
 ) -> Option<Vec<usize>> {
-    let mut keep = required_indices(schema, required);
-    if keep.is_empty() {
-        keep.push(narrowest_slot(schema)?);
+    let keep = required_indices(schema, required);
+    if keep.len() >= schema.len() || schema.len() <= 1 {
+        return None;
     }
-    // Discarding a conflicting field can make a previously blocked pushdown
-    // eligible on a later pass, even if the conflicting branch has no rows.
-    let unique_keys = |s: &Schema| {
-        count_fields(s.len());
-        schema_has_unique_legacy_keys(s)
+    if inputs.iter().any(|p| p.schema_ref().len() != schema.len()) {
+        return None;
+    }
+    let schema_index = slot_index(schema);
+    let slot_unique_in_schema = |i: usize| {
+        count_fields(1);
+        schema_index.unique_slot(&col_ref(schema.field(i))) == Some(i)
     };
-    let valid = !keep.is_empty()
-        && keep.len() < schema.len()
-        && unique_keys(schema)
+    if keep.is_empty() {
+        // Under COUNT(*), pick the narrowest slot that maps unambiguously in the
+        // union output schema and every branch schema, ignoring discarded slots.
+        count_fields(schema.len());
+        let mut candidates: Vec<usize> = (0..schema.len())
+            .filter(|&i| slot_unique_in_schema(i))
+            .collect();
+        candidates.sort_by_key(|&i| schema.field(i).data_type.nominal_byte_width());
+        let branch_schemas: Vec<_> = inputs.iter().map(LogicalPlan::schema_ref).collect();
+        let branch_indices: Vec<_> = branch_schemas.iter().map(|s| slot_index(s)).collect();
+        let slot = candidates.into_iter().find(|&i| {
+            branch_schemas.iter().zip(&branch_indices).all(|(s, idx)| {
+                count_fields(1);
+                idx.unique_slot(&col_ref(s.field(i))) == Some(i)
+            })
+        })?;
+        return Some(vec![slot]);
+    }
+    let valid = keep.iter().all(|&i| slot_unique_in_schema(i))
         && inputs.iter().all(|p| {
             let s = p.schema_ref();
-            if s.len() != schema.len() || !unique_keys(&s) {
-                return false;
-            }
             let index = slot_index(&s);
             keep.iter().all(|&i| {
                 count_fields(1);

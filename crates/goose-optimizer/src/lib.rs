@@ -148,6 +148,11 @@ impl Default for Optimizer {
     }
 }
 
+const PRE_REORDER_RULES: &[&dyn OptimizerRule] = &[
+    &rules::aggregate_membership::GroupedMembership,
+    &rules::intersect_inputs::IntersectInputs,
+];
+
 const PRE_REORDER_LAYOUT_RULES: &[&dyn OptimizerRule] = &[
     &rules::common_subplans::PreReorderCommonSubplans,
     &rules::cte::SharedCteFilters,
@@ -220,6 +225,36 @@ impl Optimizer {
 
     pub fn max_iterations(&self) -> usize {
         self.max_iterations
+    }
+
+    /// Returns the deduplicated names of every rule registered in this optimizer
+    /// across all stages, in first-registration order.
+    pub fn registered_rule_names(&self) -> Vec<&'static str> {
+        let mut names = Vec::new();
+        let mut push = |name: &'static str| {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        };
+        for rule in &self.normalize_rules {
+            push(rule.name());
+        }
+        for rule in &self.rules {
+            push(rule.name());
+        }
+        if self.topology.is_some() {
+            for rule in PRE_REORDER_RULES {
+                push(rule.name());
+            }
+            for rule in PRE_REORDER_LAYOUT_RULES {
+                push(rule.name());
+            }
+            push(JoinReorder::NAME);
+            for rule in POST_LAYOUT_RULES {
+                push(rule.name());
+            }
+        }
+        names
     }
 
     /// Omit one named rewrite in every stage while preserving the other rules and topology.
@@ -545,13 +580,9 @@ impl Optimizer {
         // Defer inner-join CTE lifting until after JoinReorder so SQL FROM order cannot
         // freeze an unselective fact-dimension prefix across selective dimensions.
         if self.topology.is_some() {
-            let pre: &[&dyn OptimizerRule] = &[
-                &rules::aggregate_membership::GroupedMembership,
-                &rules::intersect_inputs::IntersectInputs,
-            ];
             let (next, _, halted) = self.apply_rules(
                 plan,
-                pre,
+                PRE_REORDER_RULES,
                 OptimizerStage::PreReorder,
                 (next_iter, checks),
                 stats,

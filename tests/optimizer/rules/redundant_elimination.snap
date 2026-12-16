@@ -1,0 +1,65 @@
+---
+source: crates/goose-test-utils/tests/optimizer_rule_snapshots.rs
+---
+== positive_merge_adjacent_infallible_projections
+SELECT t.k, COALESCE(t.x, 0) AS y
+FROM (SELECT k, COALESCE(qty, -1) AS x FROM fact) t
+ORDER BY t.k NULLS LAST, y NULLS LAST
+---- optimized
+Sort: [k ASC NULLS LAST, y ASC NULLS LAST]
+└─ Project: [k, COALESCE(COALESCE(qty, -1), 0) AS y]
+   └─ TableScan: fact projection=[k, qty]
+
+
+== positive_drop_dead_inner_sort_below_outer_sort
+SELECT t.k, t.qty
+FROM (SELECT k, qty FROM fact ORDER BY k NULLS LAST) t
+ORDER BY t.qty DESC NULLS LAST, t.k NULLS LAST
+---- optimized
+Sort: [qty DESC NULLS LAST, k ASC NULLS LAST]
+└─ Sort: [k ASC NULLS LAST]
+   └─ Project: [k, qty]
+      └─ TableScan: fact projection=[k, qty]
+
+
+== positive_drop_redundant_distinct_above_group_by_key
+SELECT DISTINCT t.k
+FROM (SELECT k, SUM(qty) AS total FROM fact GROUP BY k) t
+ORDER BY t.k NULLS LAST
+---- optimized
+Sort: [k ASC NULLS LAST]
+└─ Aggregate: groupBy=[[k]], aggr=[[]]
+   └─ TableScan: fact projection=[k]
+
+
+== positive_collapse_nested_limits
+SELECT t.id, t.val
+FROM (SELECT id, val FROM metrics ORDER BY id LIMIT 4) t
+LIMIT 2
+---- optimized
+Limit: skip=0, fetch=Some(2)
+└─ Limit: skip=0, fetch=Some(4)
+   └─ Sort: [id ASC NULLS LAST]
+      └─ Project: [id, val]
+         └─ TableScan: metrics projection=[id, val]
+
+
+== negative_multi_use_non_trivial_projection_not_duplicated
+SELECT COALESCE(t.x, 0) + COALESCE(t.x, 0) AS doubled
+FROM (SELECT COALESCE(val, 1) AS x FROM null_only) t
+ORDER BY doubled NULLS LAST
+---- optimized
+Sort: [doubled ASC NULLS LAST]
+└─ Project: [(COALESCE(x, 0) + COALESCE(x, 0)) AS doubled]
+   └─ Project: [COALESCE(val, 1) AS x]
+      └─ TableScan: null_only projection=[val]
+
+
+== negative_single_non_identity_project_has_no_redundant_nodes
+SELECT id, COALESCE(val, 1) AS v
+FROM null_only
+ORDER BY id
+---- optimized
+Sort: [id ASC NULLS LAST]
+└─ Project: [id, COALESCE(val, 1) AS v]
+   └─ TableScan: null_only projection=[*]

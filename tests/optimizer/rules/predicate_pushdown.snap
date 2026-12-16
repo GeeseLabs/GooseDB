@@ -1,0 +1,142 @@
+---
+source: crates/goose-test-utils/tests/optimizer_rule_snapshots.rs
+---
+== positive_push_conjuncts_through_inner_join_to_both_scans
+SELECT d.id, f.qty
+FROM dim d
+JOIN fact f ON d.id = f.k
+WHERE d.region = 'north' AND f.qty >= 5
+ORDER BY d.id, f.qty
+---- optimized
+Sort: [id ASC NULLS LAST, qty ASC NULLS LAST]
+└─ Project: [id, qty]
+   └─ Join (Inner): on=[k = id]
+      ├─ Filter: (qty >= 5)
+      │  └─ TableScan: fact projection=[k, qty], filters=[(qty >= 5)]
+      └─ Filter: (region = 'north')
+         └─ TableScan: dim projection=[id, region], filters=[(region = 'north')]
+
+
+== positive_push_preserved_side_and_on_right_filters_on_left_join
+SELECT d.id, f.qty
+FROM dim d
+LEFT JOIN fact f ON d.id = f.k AND f.qty >= 5
+WHERE d.region = 'north'
+ORDER BY d.id NULLS LAST, f.qty NULLS LAST
+---- optimized
+Sort: [id ASC NULLS LAST, qty ASC NULLS LAST]
+└─ Project: [id, qty]
+   └─ Join (Left): on=[id = k]
+      ├─ Filter: (region = 'north')
+      │  └─ TableScan: dim projection=[id, region], filters=[(region = 'north')]
+      └─ Filter: (qty >= 5)
+         └─ TableScan: fact projection=[k, qty], filters=[(qty >= 5)]
+
+
+== positive_push_null_rejecting_right_filter_after_left_to_inner_reduction
+SELECT d.id, f.qty
+FROM dim d
+LEFT JOIN fact f ON d.id = f.k
+WHERE f.qty >= 5
+ORDER BY d.id, f.qty
+---- optimized
+Sort: [id ASC NULLS LAST, qty ASC NULLS LAST]
+└─ Project: [id, qty]
+   └─ Join (Inner): on=[id = k]
+      ├─ TableScan: dim projection=[id]
+      └─ Filter: (qty >= 5)
+         └─ TableScan: fact projection=[k, qty], filters=[(qty >= 5)]
+
+
+== positive_push_group_key_having_below_aggregate
+SELECT k, SUM(qty) AS total
+FROM fact
+GROUP BY k
+HAVING k IN (1, 2) AND SUM(qty) > 5
+ORDER BY k
+---- optimized
+Sort: [k ASC NULLS LAST]
+└─ Project: [k, SUM(qty) AS total]
+   └─ Filter: (SUM(qty) > 5)
+      └─ Aggregate: groupBy=[[k]], aggr=[[SUM(qty)]]
+         └─ Filter: (k IN (1, 2))
+            └─ TableScan: fact projection=[k, qty], filters=[(k IN (1, 2)), (k >= 1), (k <= 2)]
+
+
+== positive_push_partition_key_filter_below_window
+SELECT t.id, t.grp, t.rn
+FROM (
+  SELECT id, grp, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY val DESC NULLS LAST, id) AS rn
+  FROM metrics
+) t
+WHERE t.grp = 1
+ORDER BY t.id
+---- optimized
+Sort: [id ASC NULLS LAST]
+└─ Project: [id, 1 AS grp, __col_0_window AS rn]
+   └─ Window: [ROW_NUMBER() OVER (PARTITION BY grp ORDER BY val DESC NULLS LAST, id ASC NULLS LAST) AS __col_0_window], partition_limit=None
+      └─ Filter: (grp = 1)
+         └─ TableScan: metrics projection=[id, grp, val], filters=[(grp = 1)]
+
+
+== positive_extract_disjunction_side_factors_to_join_inputs
+SELECT d.id, f.qty
+FROM dim d
+JOIN fact f ON d.id = f.k
+WHERE (d.region = 'north' AND f.qty >= 5) OR (d.region = 'south' AND f.qty <= 3)
+ORDER BY d.id, f.qty
+---- optimized
+Sort: [id ASC NULLS LAST, qty ASC NULLS LAST]
+└─ Project: [id, qty]
+   └─ Filter: (((region = 'north') AND (qty >= 5)) OR ((region = 'south') AND (qty <= 3)))
+      └─ Join (Inner): on=[k = id]
+         ├─ Filter: ((qty >= 5) OR (qty <= 3))
+         │  └─ TableScan: fact projection=[k, qty], filters=[((qty >= 5) OR (qty <= 3))]
+         └─ Filter: (region IN ('north', 'south'))
+            └─ TableScan: dim projection=[id, region], filters=[(region IN ('north', 'south')), (region >= 'north'), (region <= 'south')]
+
+
+== positive_push_filter_into_union_all_branches
+SELECT u.id, u.val
+FROM (
+  SELECT id, val FROM metrics
+  UNION ALL
+  SELECT id, val FROM empty_tbl
+) u
+WHERE u.id <= 3
+ORDER BY u.id
+---- optimized
+Sort: [id ASC NULLS LAST]
+└─ UnionAll
+   ├─ Filter: (id <= 3)
+   │  └─ TableScan: metrics projection=[id, val], filters=[(id <= 3)]
+   └─ Filter: (id <= 3)
+      └─ TableScan: empty_tbl projection=[*], filters=[(id <= 3)]
+
+
+== negative_non_partition_qualify_filter_not_pushed_below_window
+SELECT id, grp, val, ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id) AS rn
+FROM metrics
+QUALIFY val > 15
+ORDER BY id
+---- optimized
+Sort: [id ASC NULLS LAST]
+└─ Project: [id, grp, val, __col_0_window AS rn]
+   └─ Filter: (val > 15)
+      └─ Window: [ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id ASC NULLS LAST) AS __col_0_window], partition_limit=None
+         └─ TableScan: metrics projection=[id, grp, val]
+
+
+== negative_null_accepting_right_filter_not_pushed_into_left_join
+SELECT d.id, f.qty
+FROM dim d
+LEFT JOIN fact f ON d.id = f.k
+WHERE f.qty IS NULL OR f.qty > 10
+ORDER BY d.id NULLS LAST, f.qty NULLS LAST
+---- optimized
+Sort: [id ASC NULLS LAST, qty ASC NULLS LAST]
+└─ Project: [id, qty]
+   └─ Filter: ((qty IS NULL) OR (qty > 10))
+      └─ Join (Left): on=[id = k]
+         ├─ TableScan: dim projection=[id]
+         └─ TableScan: fact projection=[k, qty]

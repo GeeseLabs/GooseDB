@@ -1,0 +1,162 @@
+---
+source: crates/goose-test-utils/tests/optimizer_rule_snapshots.rs
+---
+== positive_prune_unused_columns_from_table_scan
+SELECT id
+FROM dim
+ORDER BY id NULLS LAST
+---- optimized
+Sort: [id ASC NULLS LAST]
+└─ TableScan: dim projection=[id]
+
+
+== positive_prune_unused_columns_across_inner_join
+SELECT d.region, f.qty
+FROM dim d
+JOIN fact f ON d.id = f.k
+ORDER BY d.region NULLS LAST, f.qty NULLS LAST
+---- optimized
+Sort: [region ASC NULLS LAST, qty ASC NULLS LAST]
+└─ Project: [region, qty]
+   └─ Join (Inner): on=[k = id]
+      ├─ TableScan: fact projection=[k, qty]
+      └─ TableScan: dim projection=[id, region]
+
+
+== positive_prune_unused_columns_across_outer_join_both_sides
+SELECT d.region, f.qty
+FROM dim d
+LEFT JOIN fact f ON d.id = f.k
+ORDER BY d.region NULLS LAST, f.qty NULLS LAST
+---- optimized
+Sort: [region ASC NULLS LAST, qty ASC NULLS LAST]
+└─ Project: [region, qty]
+   └─ Join (Left): on=[id = k]
+      ├─ TableScan: dim projection=[id, region]
+      └─ TableScan: fact projection=[k, qty]
+
+
+== positive_eliminate_unneeded_left_join_against_unique_keys
+SELECT d.id, d.region
+FROM dim d
+LEFT JOIN (SELECT k, SUM(qty) AS total FROM fact GROUP BY k) g ON d.id = g.k
+ORDER BY d.id NULLS LAST, d.region NULLS LAST
+---- optimized
+Sort: [id ASC NULLS LAST, region ASC NULLS LAST]
+└─ TableScan: dim projection=[id, region]
+
+
+== positive_prune_unused_columns_from_shared_materialized_cte
+WITH m AS MATERIALIZED (
+  SELECT id, grp, val, flag FROM metrics
+)
+SELECT a.id, b.val
+FROM m a
+JOIN m b ON a.id = b.id
+ORDER BY a.id
+---- optimized
+WithCtes
+├─ CTE 1:
+│  └─ TableScan: metrics projection=[id, val]
+└─ Body:
+   └─ Sort: [id ASC NULLS LAST]
+      └─ Project: [id, val]
+         └─ Join (Inner): on=[id = id]
+            ├─ CteRef 1
+            └─ CteRef 1
+
+
+== positive_prune_unused_columns_below_aggregate
+SELECT k, SUM(qty) AS total_qty
+FROM fact
+GROUP BY k
+ORDER BY k NULLS LAST
+---- optimized
+Sort: [k ASC NULLS LAST]
+└─ Project: [k, SUM(qty) AS total_qty]
+   └─ Aggregate: groupBy=[[k]], aggr=[[SUM(qty)]]
+      └─ TableScan: fact projection=[k, qty]
+
+
+== positive_prune_unused_columns_below_window_and_drop_dead_window
+SELECT t.id, t.grp
+FROM (
+  SELECT id, grp, val, flag,
+    ROW_NUMBER() OVER (PARTITION BY grp ORDER BY val DESC NULLS LAST, id) AS rn
+  FROM metrics
+) t
+ORDER BY t.id
+---- optimized
+Sort: [id ASC NULLS LAST]
+└─ TableScan: metrics projection=[id, grp]
+
+
+== positive_prune_unused_columns_across_union_all_branches
+SELECT u.k
+FROM (
+  SELECT id AS k, region, tag FROM dim
+  UNION ALL
+  SELECT k, 'fact' AS region, flag AS tag FROM fact
+) u
+ORDER BY u.k NULLS LAST
+---- optimized
+Sort: [k ASC NULLS LAST]
+└─ UnionAll
+   ├─ Project: [id AS k]
+   │  └─ TableScan: dim projection=[id]
+   └─ TableScan: fact projection=[k]
+
+
+== positive_prune_union_all_under_count_star_to_narrowest_slot
+SELECT COUNT(*) AS cnt
+FROM (
+  SELECT region, id, tag FROM dim
+  UNION ALL
+  SELECT 'fact' AS region, k AS id, flag AS tag FROM fact
+) u
+---- optimized
+Project: [COUNT(*) AS cnt]
+└─ Aggregate: groupBy=[[]], aggr=[[COUNT(*)]]
+   └─ UnionAll
+      ├─ TableScan: dim projection=[id]
+      └─ Project: [k AS id]
+         └─ TableScan: fact projection=[k]
+
+
+== positive_prune_union_all_ignoring_duplicate_discarded_columns
+SELECT u.k
+FROM (
+  SELECT a.id AS k, a.region AS r1, b.region AS r2
+  FROM dim a JOIN dim b ON a.id = b.id
+  UNION ALL
+  SELECT f.k, 'fact' AS r1, 'fact' AS r2 FROM fact f
+) u
+ORDER BY u.k NULLS LAST
+---- optimized
+Sort: [k ASC NULLS LAST]
+└─ UnionAll
+   ├─ Project: [id AS k]
+   │  └─ Join (Inner): on=[id = id]
+   │     ├─ TableScan: dim projection=[id]
+   │     └─ TableScan: dim projection=[id]
+   └─ TableScan: fact projection=[k]
+
+
+== negative_all_columns_projected_unchanged
+SELECT id, val
+FROM null_only
+ORDER BY id
+---- optimized
+Sort: [id ASC NULLS LAST]
+└─ TableScan: null_only projection=[*]
+
+
+== negative_unused_fallible_projection_retained
+SELECT t.id
+FROM (SELECT id, 100 % val AS rem FROM null_only) t
+ORDER BY t.id
+---- optimized
+Sort: [id ASC NULLS LAST]
+└─ Project: [id]
+   └─ Project: [id, (100 % val) AS rem]
+      └─ TableScan: null_only projection=[*]
