@@ -786,49 +786,9 @@ pub(super) fn column(
     Ok(vector)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_line_can_be_located_from_its_order_and_index() {
-        for orders in 1..=128 {
-            let sf = f64::from(orders) / 1_500_000.0;
-            for seed in [0, 42, u64::MAX] {
-                let g = Generator::new(sf, seed);
-                let mut next = 0;
-                for order in 0..g.orders {
-                    let lines = g.order_lines(order);
-                    assert_eq!(lines.start, next);
-                    assert!((1..=7).contains(&(lines.end - lines.start)));
-                    next = lines.end;
-                    for (index, row) in lines.enumerate() {
-                        assert_eq!(g.line_order_and_number(row), (order, (index + 1) as i32));
-                    }
-                }
-                assert_eq!(next, row_count("lineitem", sf));
-            }
-        }
-    }
-
-    #[test]
-    fn generated_keys_remain_valid_at_fractional_scales() {
-        for sf in [0.000001, 0.0002, 0.0004, 0.0009, 0.01] {
-            let g = Generator::new(sf, 42);
-            for part in 1..=g.parts {
-                let mut suppliers =
-                    std::array::from_fn::<_, 4, _>(|slot| g.part_supplier(part, slot as u64));
-                assert!(suppliers.iter().all(|key| (1..=g.suppliers).contains(key)));
-                if g.suppliers >= 4 {
-                    suppliers.sort_unstable();
-                    assert!(suppliers.windows(2).all(|pair| pair[0] < pair[1]));
-                }
-            }
-            for order in 0..g.orders {
-                let customer = g.order_customer(order);
-                assert!((1..=g.customers).contains(&customer));
-                assert_ne!(customer % 3, 0);
-            }
-        }
-    }
+#[doc(hidden)]
+#[cfg(feature = "test-utils")]
+pub fn order_line_ranges(sf: f64, seed: u64) -> impl Iterator<Item = Range<u64>> {
+    let generator = Generator::new(sf, seed);
+    (0..generator.orders).map(move |order| generator.order_lines(order))
 }

@@ -62,18 +62,3 @@ impl Clock for SimClock {
         self.now.load(Ordering::Acquire)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn virtual_clock_only_moves_forward() {
-        let clock = SimClock::new(10);
-        assert_eq!(clock.advance_to(5), 10);
-        assert_eq!(clock.advance_to(25), 25);
-        assert_eq!(clock.advance_by(5), 30);
-        assert_eq!(clock.advance_by(u64::MAX), u64::MAX);
-        assert_eq!(clock.now_ns(), u64::MAX);
-    }
-}
