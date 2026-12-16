@@ -1769,6 +1769,7 @@ version = "0.1.0"
 dependencies = [
  "goose-common",
  "goose-types",
+ "goose-variant",
  "rkyv",
  "stacksafe",
 ]

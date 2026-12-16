@@ -13,31 +13,30 @@
 // limitations under the License.
 
 use std::cmp::Ordering;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::Hash;
-use std::hash::Hasher;
 
 use goose_common::ErrorCode;
+use goose_variant::Entry;
+use goose_variant::VariantBuilder;
+use goose_variant::VariantRef;
+use goose_variant::VariantValue;
+use goose_variant::parse_json;
+use goose_variant::test_utils::validate_with_budget;
 
-use super::Entry;
-use super::VariantBuilder;
-use super::VariantRef;
-use super::VariantValue;
-use crate::parse_json;
+use super::hash_of;
 
 #[test]
 fn validation_budget_counts_nodes_and_text_bytes() {
-    let value = crate::parse_json(r#"{"x":["text",null]}"#).unwrap();
+    let value = parse_json(r#"{"x":["text",null]}"#).unwrap();
     let value = value.as_ref();
     let mut exact_budget = 9;
-    value.validate_with_budget(&mut exact_budget).unwrap();
+    validate_with_budget(value, &mut exact_budget).unwrap();
     assert_eq!(exact_budget, 0);
-    assert!(value.validate_with_budget(&mut 8).is_err());
+    assert!(validate_with_budget(value, &mut 8).is_err());
     value.validate_deep().unwrap();
 }
 
 fn decimal_bytes(value: i128, scale: i8, nested: bool) -> Vec<u8> {
-    let mut builder = super::VariantBuilder::new();
+    let mut builder = VariantBuilder::new();
     if nested {
         builder.begin_array();
     }
@@ -52,24 +51,21 @@ fn decimal_bytes(value: i128, scale: i8, nested: bool) -> Vec<u8> {
 fn decimal_payloads_reject_invalid_scale_and_digits() {
     let max = 10i128.pow(38) - 1;
     for (value, scale) in [(0, 0), (-12_345, 2), (max, 38), (-max, 0)] {
-        let decoded = super::VariantValue::from_bytes(&decimal_bytes(value, scale, false));
-        assert_eq!(
-            decoded.unwrap(),
-            super::VariantValue::decimal128(value, scale)
-        );
-        let nested = super::VariantValue::from_bytes(&decimal_bytes(value, scale, true));
+        let decoded = VariantValue::from_bytes(&decimal_bytes(value, scale, false));
+        assert_eq!(decoded.unwrap(), VariantValue::decimal128(value, scale));
+        let nested = VariantValue::from_bytes(&decimal_bytes(value, scale, true));
         let nested = nested.unwrap();
-        let super::VariantRef::Array(items) = nested.as_ref() else {
+        let VariantRef::Array(items) = nested.as_ref() else {
             panic!("expected an array");
         };
         assert!(matches!(
             items.iter().next(),
-            Some(super::VariantRef::Decimal(v, s)) if v == value && s == scale
+            Some(VariantRef::Decimal(v, s)) if v == value && s == scale
         ));
-        let built = super::VariantValue::try_decimal128(value, scale).unwrap();
+        let built = VariantValue::try_decimal128(value, scale).unwrap();
         assert!(matches!(
             built.as_ref(),
-            super::VariantRef::Decimal(v, s) if v == value && s == scale
+            VariantRef::Decimal(v, s) if v == value && s == scale
         ));
     }
     let invalid = [
@@ -83,21 +79,15 @@ fn decimal_payloads_reject_invalid_scale_and_digits() {
         (i128::MAX, 38),
     ];
     for (value, scale) in invalid {
-        assert!(super::VariantValue::try_decimal128(value, scale).is_err());
+        assert!(VariantValue::try_decimal128(value, scale).is_err());
         let root = decimal_bytes(value, scale, false);
-        assert!(super::VariantRef::from_bytes(&root).is_err());
-        assert!(super::VariantValue::from_bytes(&root).is_err());
+        assert!(VariantRef::from_bytes(&root).is_err());
+        assert!(VariantValue::from_bytes(&root).is_err());
         let nested = decimal_bytes(value, scale, true);
-        let array = super::VariantRef::from_bytes(&nested).unwrap();
+        let array = VariantRef::from_bytes(&nested).unwrap();
         assert!(array.validate_deep().is_err());
-        assert!(super::VariantValue::from_bytes(&nested).is_err());
+        assert!(VariantValue::from_bytes(&nested).is_err());
     }
-}
-
-fn hash_of(value: &VariantValue) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    value.hash(&mut hasher);
-    hasher.finish()
 }
 
 fn with_root(body: &[u8], root: Entry) -> Vec<u8> {
