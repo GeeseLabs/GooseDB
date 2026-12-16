@@ -122,8 +122,8 @@ fn absorb_project(input: &mut PhysicalPlan, exprs: &[Expr], output: &Schema) -> 
 
 struct CteDemand {
     producer: Schema,
-    demand: HashSet<ColumnKey>,
-    consumer_slots: HashMap<ColumnKey, usize>,
+    demand: HashSet<ColumnId>,
+    consumer_slots: HashMap<ColumnId, usize>,
     slot_conflict: bool,
 }
 
@@ -131,7 +131,7 @@ struct CteDemand {
 struct RestoredCteLayout {
     original: Schema,
     shared: Schema,
-    consumer_slots: HashMap<ColumnKey, usize>,
+    consumer_slots: HashMap<ColumnId, usize>,
 }
 
 struct Pruning<'a> {
@@ -141,7 +141,7 @@ struct Pruning<'a> {
 
 pub(crate) fn prune_join_outputs(
     plan: &mut PhysicalPlan,
-    required: &HashSet<ColumnKey>,
+    required: &HashSet<ColumnId>,
     catalog: &HashMap<String, Arc<dyn TableSource>>,
 ) {
     prune(
@@ -262,7 +262,7 @@ fn restore_cte_layouts(plan: &mut PhysicalPlan, layouts: &HashMap<u64, RestoredC
                         }
                         let orig_i = layout
                             .consumer_slots
-                            .get(&field.key())
+                            .get(&field.column_id())
                             .copied()
                             .or_else(|| (schema.len() == layout.original.len()).then_some(i))?;
                         let orig_field = layout.original.fields.get(orig_i)?;
@@ -352,18 +352,18 @@ fn restore_cte_layouts(plan: &mut PhysicalPlan, layouts: &HashMap<u64, RestoredC
 
 fn prune_with<'a>(
     input: &mut PhysicalPlan,
-    mut required: HashSet<ColumnKey>,
+    mut required: HashSet<ColumnId>,
     expressions: impl IntoIterator<Item = &'a Expr>,
     state: &mut Pruning<'_>,
 ) {
     let schema = input.schema();
     for expr in expressions {
-        expr.referenced_keys_in(&schema, &mut required);
+        expr.referenced_ids_in(&schema, &mut required);
     }
     prune(input, &required, state);
 }
 
-fn prune(plan: &mut PhysicalPlan, required: &HashSet<ColumnKey>, state: &mut Pruning<'_>) {
+fn prune(plan: &mut PhysicalPlan, required: &HashSet<ColumnId>, state: &mut Pruning<'_>) {
     let mut prune_all = |input: &mut PhysicalPlan| {
         prune(input, &all_field_keys(&input.schema_ref()), state);
     };
@@ -379,7 +379,7 @@ fn prune(plan: &mut PhysicalPlan, required: &HashSet<ColumnKey>, state: &mut Pru
                         spec.schema
                             .fields
                             .get(i)
-                            .is_some_and(|f| required.contains(&f.key()))
+                            .is_some_and(|f| required.contains(&f.column_id()))
                     });
                 } else {
                     let indices = spec.schema.required_indices(required);
@@ -401,7 +401,7 @@ fn prune(plan: &mut PhysicalPlan, required: &HashSet<ColumnKey>, state: &mut Pru
                 let mut keys = required.clone();
                 if let Some(Partitioning::Hash(exprs, _)) = partitioning {
                     for key in exprs {
-                        key.referenced_keys_in(schema, &mut keys);
+                        key.referenced_ids_in(schema, &mut keys);
                     }
                 }
                 let all_match_by_key = schema.fields.iter().all(|f| {
@@ -410,13 +410,15 @@ fn prune(plan: &mut PhysicalPlan, required: &HashSet<ColumnKey>, state: &mut Pru
                 if all_match_by_key {
                     // Plan the parent against the consumer's own layout. Once all
                     // uses are known, adapt the shared layout to these slots.
-                    schema.fields.retain(|f| keys.contains(&f.key()));
-                    entry.demand.extend(schema.fields.iter().map(Field::key));
+                    schema.fields.retain(|f| keys.contains(&f.column_id()));
+                    entry
+                        .demand
+                        .extend(schema.fields.iter().map(Field::column_id));
                 } else if schema.len() == entry.producer.len() {
                     let mut retained = Vec::with_capacity(schema.len());
                     for (i, f) in schema.fields.iter().enumerate() {
-                        if keys.contains(&f.key()) {
-                            let key = f.key();
+                        if keys.contains(&f.column_id()) {
+                            let key = f.column_id();
                             if let Some(&prev) = entry.consumer_slots.get(&key)
                                 && prev != i
                             {
@@ -424,7 +426,7 @@ fn prune(plan: &mut PhysicalPlan, required: &HashSet<ColumnKey>, state: &mut Pru
                             } else {
                                 entry.consumer_slots.insert(key, i);
                             }
-                            entry.demand.insert(entry.producer.field(i).key());
+                            entry.demand.insert(entry.producer.field(i).column_id());
                             retained.push(f.clone());
                         }
                     }
@@ -433,12 +435,12 @@ fn prune(plan: &mut PhysicalPlan, required: &HashSet<ColumnKey>, state: &mut Pru
                     } else {
                         entry
                             .demand
-                            .extend(entry.producer.fields.iter().map(Field::key));
+                            .extend(entry.producer.fields.iter().map(Field::column_id));
                     }
                 } else {
                     entry
                         .demand
-                        .extend(entry.producer.fields.iter().map(Field::key));
+                        .extend(entry.producer.fields.iter().map(Field::column_id));
                 }
             }
         }
@@ -456,10 +458,10 @@ fn prune(plan: &mut PhysicalPlan, required: &HashSet<ColumnKey>, state: &mut Pru
             let mut fields = std::mem::take(&mut schema.fields).into_iter();
             exprs.retain(|expr| {
                 let field = fields.next().expect("project field per expression");
-                if required.contains(&field.key())
+                if required.contains(&field.column_id())
                     || !goose_function::expr_is_infallible(expr, Some(&in_schema))
                 {
-                    expr.referenced_keys_in(&in_schema, &mut child_req);
+                    expr.referenced_ids_in(&in_schema, &mut child_req);
                     schema.fields.push(field);
                     true
                 } else {
@@ -574,10 +576,10 @@ fn prune(plan: &mut PhysicalPlan, required: &HashSet<ColumnKey>, state: &mut Pru
                     slot_conflict,
                 } = state.ctes.remove(&cte.id).expect("CTE in scope");
                 if slot_conflict {
-                    demand.extend(producer.fields.iter().map(Field::key));
+                    demand.extend(producer.fields.iter().map(Field::column_id));
                 } else if demand.is_empty() {
                     let schema = cte.plan.schema_ref();
-                    demand.extend(narrowest_slot(&schema).map(|i| schema.field(i).key()));
+                    demand.extend(narrowest_slot(&schema).map(|i| schema.field(i).column_id()));
                 }
                 prune(&mut cte.plan, &demand, state);
                 layouts.insert(
@@ -702,7 +704,7 @@ fn prune_join_node_outputs(
     times: Option<(&Expr, &Expr)>,
     schema: &mut Schema,
     output_projection: &mut Option<(Vec<usize>, Vec<usize>)>,
-    required: &HashSet<ColumnKey>,
+    required: &HashSet<ColumnId>,
     state: &mut Pruning<'_>,
 ) {
     // The dedicated subquery probe appends to the complete probe row and
@@ -1029,14 +1031,18 @@ mod tests {
             Schema::new(
                 names
                     .iter()
-                    .map(|&n| Field::new(n, DataType::Int64, false))
+                    .map(|&n| {
+                        Field::new(n, DataType::Int64, false).with_id(goose_ir::next_column_id())
+                    })
                     .collect(),
             )
         };
         let schema = fields(&["key", "val", "hidden"]);
         let branch = |names: &[&str]| {
-            let mut spec = TableScanSpec::new("t", fields(names));
-            spec.filters.push(goose_ir::is_not_null(col(names[2])));
+            let branch_schema = fields(names);
+            let mut spec = TableScanSpec::new("t", branch_schema.clone());
+            spec.filters
+                .push(goose_ir::is_not_null(col_ref(branch_schema.field(2))));
             PhysicalPlan::Scan { spec }
         };
         let project = |i| PhysicalPlan::Project {

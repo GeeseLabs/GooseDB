@@ -1,0 +1,36 @@
+---
+source: crates/goose-optimizer/tests/transform_trace.rs
+expression: rendered
+---
+== Initial Logical Plan == [verify: ok]
+Project: [k, v]
+│ facts: fallible, bounds={v: NULL}
+└─ Filter: (v IS NULL)
+   │ facts: fallible, bounds={v#4: NULL}
+   └─ Join (Left): on=[k = k]
+      │ facts: fallible
+      ├─ TableScan: a projection=[*]
+      └─ TableScan: b projection=[*]
+
+== Optimization Passes ==
+[main iter 0] JoinReductions (unchanged) -- why-not: 1 join(s) present (outer=1), no unique keys proven to justify join elimination or narrowing
+[main iter 0] ProjectionPruning (APPLIED) [verify: ok]
+Project: [k, v]
+│ facts: fallible, bounds={v: NULL}
+└─ Filter: (v IS NULL)
+   │ facts: fallible, bounds={v: NULL}
+   └─ Join (Left): on=[k = k]
+      │ facts: fallible
+      ├─ TableScan: a projection=[k]
+      └─ TableScan: b projection=[*]
+[main iter 1] JoinReductions (unchanged) -- why-not: 1 join(s) present (outer=1), no unique keys proven to justify join elimination or narrowing
+
+== Final Logical Plan == [verify: ok]
+Project: [k, v]
+│ facts: fallible, bounds={v: NULL}
+└─ Filter: (v IS NULL)
+   │ facts: fallible, bounds={v: NULL}
+   └─ Join (Left): on=[k = k]
+      │ facts: fallible
+      ├─ TableScan: a projection=[k]
+      └─ TableScan: b projection=[*]

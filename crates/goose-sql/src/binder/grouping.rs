@@ -313,12 +313,12 @@ impl Grouping {
         let schema = plan.schema();
         let mut raw = HashSet::new();
         for agg in aggs {
-            agg.referenced_column_keys(&mut raw);
+            agg.referenced_column_ids(&mut raw);
         }
         let passthrough_fields: Vec<&Field> = schema
             .fields
             .iter()
-            .filter(|f| raw.contains(&f.key()))
+            .filter(|f| raw.contains(&f.column_id()))
             .collect();
         let passthrough: Vec<_> = passthrough_fields.iter().map(|f| col_ref(f)).collect();
         let nulls = self

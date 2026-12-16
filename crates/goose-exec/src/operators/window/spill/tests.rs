@@ -69,15 +69,56 @@ fn spill_gathers_mixed_and_uniform_strings_without_retaining_unselected_values()
     }
 }
 
+fn bind_window_exprs(exprs: &[WindowExpr], schema: &Schema) -> Vec<WindowExpr> {
+    let bind = |expr: Expr| {
+        goose_ir::transform_expr_up_infallible(expr, &mut |e| {
+            if let Expr::Column {
+                id,
+                qualifier,
+                name,
+                ..
+            } = &e
+                && !id.is_bound()
+                && let Some(idx) = schema.resolve_column(*id, qualifier.as_deref(), name)
+            {
+                return goose_ir::Transformed::yes(goose_ir::col_ref(schema.field(idx)));
+            }
+            goose_ir::Transformed::no(e)
+        })
+        .data
+    };
+    exprs
+        .iter()
+        .cloned()
+        .map(|mut w| {
+            w.args = w.args.into_iter().map(&bind).collect();
+            w.partition_by = w.partition_by.into_iter().map(&bind).collect();
+            w.order_by = w
+                .order_by
+                .into_iter()
+                .map(|mut s| {
+                    s.expr = bind(s.expr);
+                    s
+                })
+                .collect();
+            w.filter = w.filter.map(|f| Box::new(bind(*f)));
+            w
+        })
+        .collect()
+}
+
 fn batches() -> (Arc<Schema>, Vec<RowVector>) {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("grp", DataType::Int64, false),
-        Field::new("ord", DataType::Float64, true),
-        Field::new("delta", DataType::Int64, false),
-        Field::new("wide", DataType::Decimal(38, 0), false),
-        Field::new("keep", DataType::Boolean, false),
-    ]));
+    let schema = Arc::new(
+        Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("grp", DataType::Int64, false),
+            Field::new("ord", DataType::Float64, true),
+            Field::new("delta", DataType::Int64, false),
+            Field::new("wide", DataType::Decimal(38, 0), false),
+            Field::new("keep", DataType::Boolean, false),
+        ])
+        .with_global_ids(),
+    );
     let batches = (0..32)
         .map(|chunk| {
             let columns = (0..schema.len())
@@ -1283,11 +1324,12 @@ fn spilled_window_preserves_rank_peer_prefix_and_fallible_frame_inputs() {
     let dir = std::env::temp_dir().join(goose_io::new_run_id());
     let runtime = Arc::new(goose_io::DiskSpillRuntime::new(&dir));
     let execute = |exprs: &[WindowExpr], limit| {
-        let schema = Arc::new(WindowExpr::stage_schema(exprs, limit, &input).unwrap());
+        let bound = bind_window_exprs(exprs, &input);
+        let schema = Arc::new(WindowExpr::stage_schema(&bound, limit, &input).unwrap());
         execute_stream(
             BatchStream::from_references(source.clone()),
             input.clone(),
-            exprs,
+            &bound,
             limit,
             schema,
             &config,
@@ -1300,8 +1342,10 @@ fn spilled_window_preserves_rank_peer_prefix_and_fallible_frame_inputs() {
         )
     };
     let limit = Some(2);
-    let schema = WindowExpr::stage_schema(&ranking, limit, &input).unwrap();
-    let expected = execute_batches(&source, &input, &ranking, limit, &schema, &config).unwrap();
+    let bound_ranking = bind_window_exprs(&ranking, &input);
+    let schema = WindowExpr::stage_schema(&bound_ranking, limit, &input).unwrap();
+    let expected =
+        execute_batches(&source, &input, &bound_ranking, limit, &schema, &config).unwrap();
     let actual = execute(&ranking, limit).unwrap().into_batches().unwrap();
     assert_eq!(rows(&actual), rows(&expected));
     assert_eq!(pool.reserved_bytes(), 0);
@@ -1324,9 +1368,10 @@ fn spilled_window_preserves_rank_peer_prefix_and_fallible_frame_inputs() {
         for expr in &mut expressions {
             expr.partition_by.clear();
         }
-        let schema = WindowExpr::stage_schema(&expressions, limit, &input).unwrap();
+        let bound_exprs = bind_window_exprs(&expressions, &input);
+        let schema = WindowExpr::stage_schema(&bound_exprs, limit, &input).unwrap();
         let expected =
-            execute_batches(&source, &input, &expressions, limit, &schema, &config).unwrap();
+            execute_batches(&source, &input, &bound_exprs, limit, &schema, &config).unwrap();
         let actual = execute(&expressions, limit)
             .unwrap()
             .into_batches()
@@ -1422,11 +1467,14 @@ fn shared_dictionary_input_batches_deduplicate_label_slab_charge() {
         .unwrap()
         .to_flat(),
     );
-    let input_schema = Arc::new(Schema::new(vec![
-        Field::new("grp", DataType::Int64, false),
-        Field::new("label", DataType::Utf8, true),
-        Field::new("metric", DataType::Int64, false),
-    ]));
+    let input_schema = Arc::new(
+        Schema::new(vec![
+            Field::new("grp", DataType::Int64, false),
+            Field::new("label", DataType::Utf8, true),
+            Field::new("metric", DataType::Int64, false),
+        ])
+        .with_global_ids(),
+    );
     let num_batches = 32usize;
     let rows_per_batch = 64usize;
     let pool = MemoryPool::new(2 << 20);
@@ -1469,16 +1517,19 @@ fn shared_dictionary_input_batches_deduplicate_label_slab_charge() {
     // and would spuriously trigger spilling inside a 2 MiB pool.
     assert!(naive_sum > pool.limit_bytes() * 4);
     let stream = upstream.finish().unwrap();
-    let exprs = vec![WindowExpr {
-        func: WindowFunc::Rank,
-        args: vec![],
-        partition_by: vec![col("grp")],
-        order_by: vec![SortExpr::new(col("metric"), false, false)],
-        frame: None,
-        filter: None,
-        data_type: DataType::Int64,
-        output_name: "rk".into(),
-    }];
+    let exprs = bind_window_exprs(
+        &[WindowExpr {
+            func: WindowFunc::Rank,
+            args: vec![],
+            partition_by: vec![col("grp")],
+            order_by: vec![SortExpr::new(col("metric"), false, false)],
+            frame: None,
+            filter: None,
+            data_type: DataType::Int64,
+            output_name: "rk".into(),
+        }],
+        &input_schema,
+    );
     let limit = Some(10);
     let out_schema = Arc::new(WindowExpr::stage_schema(&exprs, limit, &input_schema).unwrap());
     let config = ExecutionConfig::default().with_num_drivers(2);
@@ -1545,11 +1596,14 @@ fn dropping_first_batch_or_compacting_prefix_keeps_shared_slab_charged() {
         .visit_allocations(&mut |_, bytes| slab_bytes += bytes);
     assert!(slab_bytes > 200 * 1024);
 
-    let input_schema = Arc::new(Schema::new(vec![
-        Field::new("grp", DataType::Int64, false),
-        Field::new("label", DataType::Utf8, true),
-        Field::new("metric", DataType::Int64, false),
-    ]));
+    let input_schema = Arc::new(
+        Schema::new(vec![
+            Field::new("grp", DataType::Int64, false),
+            Field::new("label", DataType::Utf8, true),
+            Field::new("metric", DataType::Int64, false),
+        ])
+        .with_global_ids(),
+    );
     let mk_batch = |metric_base: i64| {
         let rows = 64usize;
         let grps = vec![ScalarValue::Int64(0); rows];
@@ -1612,16 +1666,19 @@ fn dropping_first_batch_or_compacting_prefix_keeps_shared_slab_charged() {
     //    (`strong_count > 1`), both `pool.reserved_bytes()` and `buffered_bytes` must stay >=
     //    `slab_bytes`; when all references are released (`strong_count == 1`), reservation tracks
     //    the materialized survivors accurately.
-    let exprs = vec![WindowExpr {
-        func: WindowFunc::Rank,
-        args: vec![],
-        partition_by: vec![col("grp")],
-        order_by: vec![SortExpr::new(col("metric"), false, false)],
-        frame: None,
-        filter: None,
-        data_type: DataType::Int64,
-        output_name: "rk".into(),
-    }];
+    let exprs = bind_window_exprs(
+        &[WindowExpr {
+            func: WindowFunc::Rank,
+            args: vec![],
+            partition_by: vec![col("grp")],
+            order_by: vec![SortExpr::new(col("metric"), false, false)],
+            frame: None,
+            filter: None,
+            data_type: DataType::Int64,
+            output_name: "rk".into(),
+        }],
+        &input_schema,
+    );
     let out_schema = Arc::new(WindowExpr::stage_schema(&exprs, Some(4), &input_schema).unwrap());
     let config = ExecutionConfig::default().with_num_drivers(2);
     let check = || Ok(());

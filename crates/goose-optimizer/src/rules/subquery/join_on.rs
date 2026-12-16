@@ -134,7 +134,7 @@ impl Rewrite {
                 .fields
                 .iter()
                 .map(|f| {
-                    if retained.index_of_key(&f.key()).is_some() {
+                    if retained.index_of_id(f.column_id()).is_some() {
                         col_ref(f)
                     } else {
                         lit(ScalarValue::Null(f.data_type.clone()))

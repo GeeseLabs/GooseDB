@@ -1551,6 +1551,7 @@ impl SessionContext {
                         })
                     })
                     .collect::<Vec<_>>();
+                let schema = schema.with_global_ids();
                 let plan = if rows.is_empty() {
                     LogicalPlan::EmptyRelation {
                         schema,

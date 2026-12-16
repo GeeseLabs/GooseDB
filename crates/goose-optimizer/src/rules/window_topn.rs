@@ -131,13 +131,16 @@ impl OptimizerRule for WindowTopNPushdown {
                         if !w.func.is_rank() {
                             continue;
                         }
-                        let rank_key = schema
+                        let Some(rank_id) = schema
                             .fields
                             .get(base_len + idx)
-                            .map(goose_ir::Field::key)
-                            .unwrap_or_else(|| goose_ir::ColumnKey::Name(w.output_name.clone()));
+                            .map(goose_ir::Field::column_id)
+                            .filter(|id| id.is_bound())
+                        else {
+                            continue;
+                        };
                         for e in &predicates {
-                            if let Some(k) = rank_limit(e, &rank_key)
+                            if let Some(k) = rank_limit(e, rank_id)
                                 && partition_limit.is_none_or(|old| k < old)
                                 && (k != 0 || *keys_safe)
                             {
@@ -176,7 +179,7 @@ fn prefix_safe(window: &WindowExpr, input: &Schema) -> bool {
 }
 
 #[stacksafe::stacksafe]
-fn rank_limit(expr: &Expr, rank: &goose_ir::ColumnKey) -> Option<usize> {
+fn rank_limit(expr: &Expr, rank: goose_ir::ColumnId) -> Option<usize> {
     fn positive(e: &Expr) -> Option<usize> {
         let Expr::Literal(value) = e else { return None };
         usize::try_from(value.as_integer()?).ok()
@@ -189,7 +192,7 @@ fn rank_limit(expr: &Expr, rank: &goose_ir::ColumnKey) -> Option<usize> {
             }
             e = expr;
         }
-        super::bindings::column_key(e).as_ref() == Some(rank)
+        super::bindings::column_id(e) == Some(rank)
     };
     let (expr, negated) = match expr {
         Expr::UnaryExpr {
@@ -246,13 +249,14 @@ fn rank_limit(expr: &Expr, rank: &goose_ir::ColumnKey) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use goose_ir::ColumnKey;
+    use goose_ir::ColumnId;
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::TableScanSpec;
     use goose_ir::binary;
     use goose_ir::cast;
-    use goose_ir::col;
+    use goose_ir::col_ref;
+    use goose_ir::col_with_id;
     use goose_ir::lit;
     use goose_ir::unary;
 
@@ -261,15 +265,24 @@ mod tests {
     #[test]
     fn disjunctions_require_every_arm_and_negation_flips_strictness() {
         use BinaryOp::*;
-        let rank = ColumnKey::Name("r".into());
-        let limit = |expr| rank_limit(&expr, &rank);
-        let a = binary(col("r"), Eq, lit(1_i64));
-        let b = binary(col("r"), LtEq, lit(3_i64));
+        let rank = ColumnId(1);
+        let other = ColumnId(2);
+        let col_r = || col_with_id(rank, None, "r", DataType::Int64);
+        let limit = |expr| rank_limit(&expr, rank);
+        let a = binary(col_r(), Eq, lit(1_i64));
+        let b = binary(col_r(), LtEq, lit(3_i64));
         assert_eq!(limit(binary(a.clone(), Or, b)), Some(3));
-        assert_eq!(limit(binary(a, Or, col("other"))), None);
+        assert_eq!(
+            limit(binary(
+                a,
+                Or,
+                col_with_id(other, None, "other", DataType::Int64)
+            )),
+            None
+        );
         for (op, k, expected) in [(Lt, 2, 2), (LtEq, 3, 2), (LtEq, 1, 0), (LtEq, 0, 0)] {
             assert_eq!(
-                limit(unary(UnaryOp::Not, binary(lit(k as i64), op, col("r")))),
+                limit(unary(UnaryOp::Not, binary(lit(k as i64), op, col_r()))),
                 Some(expected)
             );
         }
@@ -277,7 +290,9 @@ mod tests {
 
     #[test]
     fn narrowing_rank_cast_needs_a_proven_bound() {
-        let schema = Schema::new(vec![Field::new("v", DataType::Int64, false)]);
+        let schema = Schema::new(vec![
+            Field::new("v", DataType::Int64, false).with_id(ColumnId(1)),
+        ]);
         let scan = LogicalPlan::TableScan(TableScanSpec::new("t", schema));
         for bounded in [false, true] {
             let input = if bounded {
@@ -299,7 +314,10 @@ mod tests {
                 output_name: "r".into(),
                 data_type: DataType::Int64,
             }];
-            let schema = WindowExpr::stage_schema(&window_exprs, None, &input.schema()).unwrap();
+            let schema = WindowExpr::stage_schema(&window_exprs, None, &input.schema())
+                .unwrap()
+                .with_global_ids();
+            let rank_col = col_ref(schema.field(1));
             let window = LogicalPlan::Window {
                 input: Box::new(input),
                 window_exprs,
@@ -309,7 +327,7 @@ mod tests {
             for ty in [DataType::Int64, DataType::Int32] {
                 let plan = LogicalPlan::Filter {
                     input: Box::new(window.clone()),
-                    predicate: binary(cast(col("r"), ty.clone()), BinaryOp::Eq, lit(1_i64)),
+                    predicate: binary(cast(rank_col.clone(), ty.clone()), BinaryOp::Eq, lit(1_i64)),
                 };
                 assert_eq!(
                     WindowTopNPushdown.optimize(plan).unwrap().1,

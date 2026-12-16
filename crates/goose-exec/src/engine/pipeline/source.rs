@@ -136,10 +136,10 @@ fn fold_elided_join_projections(
         needed.clone_from(&left_out);
         let mut refs = HashSet::new();
         for key in keys {
-            key.referenced_keys_in(input, &mut refs);
+            key.referenced_ids_in(input, &mut refs);
         }
         for key in refs {
-            let Some(slot) = input.index_of_key(&key) else {
+            let Some(slot) = input.index_of_id(key) else {
                 return Ok(spec.projection.clone());
             };
             needed.push(slot);

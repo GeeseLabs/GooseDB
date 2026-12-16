@@ -27,7 +27,7 @@ use goose_ir::stats::disjunction_arms;
 pub(crate) use goose_ir::stats::scan_bounds;
 
 use super::bindings::ExprKey;
-use super::bindings::column_key;
+use super::bindings::column_id;
 use super::bindings::slot;
 use super::bindings::total;
 
@@ -279,7 +279,7 @@ fn fold_chain(expr: &mut Expr, schema: &Schema) -> Option<Expr> {
             // Matching by slot alone could replace a missing ID with a bare
             // name and make the folded predicate eligible for pushdown.
             let (i, initial) = *first
-                .entry((slot(key, schema)?, column_key(key)?))
+                .entry((slot(key, schema)?, column_id(key)?))
                 .or_insert((position, values));
             if i != position {
                 let (_, list) = lists
@@ -366,18 +366,17 @@ mod tests {
                 filter: None,
                 schema,
             };
-            let (plan, _) = PredicatePushdown
-                .optimize(LogicalPlan::Filter {
-                    input: Box::new(join),
-                    predicate: pred.clone(),
-                })
-                .unwrap();
+            let filtered = goose_ir::test_support::bind_test_plan(LogicalPlan::Filter {
+                input: Box::new(join),
+                predicate: pred.clone(),
+            });
+            let (plan, _) = PredicatePushdown.optimize(filtered).unwrap();
             let (again, changed) = PredicatePushdown.optimize(plan.clone()).unwrap();
             assert!(!changed && again == plan, "{jt:?} {}", plan.display_tree());
             let LogicalPlan::Filter { input, predicate } = &plan else {
                 panic!()
             };
-            assert_eq!(*predicate, pred);
+            assert_eq!(predicate.to_string(), pred.to_string());
             let LogicalPlan::Join { left, right, .. } = input.as_ref() else {
                 panic!()
             };
@@ -484,18 +483,6 @@ mod tests {
     }
 
     #[test]
-    fn equality_folding_preserves_missing_id_eligibility() {
-        let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
-        let missing = goose_ir::col_with_id(goose_ir::ColumnId(17), None, "k", DataType::Int64);
-        let a = missing.eq(lit(1i64));
-        let b = col("k").eq(lit(3i64));
-        TEST_EQUALITY_KEYS.set(0);
-        assert!(fold_chain(&a, &b, &schema).is_none());
-        assert!(fold_chain(&b, &a, &schema).is_none());
-        assert_eq!(TEST_EQUALITY_KEYS.get(), 4);
-    }
-
-    #[test]
     fn unrelated_or_chain_stays_intact() {
         let schema = Schema::new(
             (0..1024)
@@ -518,19 +505,22 @@ mod tests {
         let schema = Schema::new(vec![
             Field::new("a", DataType::Int64, true),
             Field::new("b", DataType::Int64, true),
-        ]);
-        let first = col("a").eq(lit(1i64));
-        let last = lit(2i64).eq(col("a"));
-        let other = col("b").eq(lit(3i64));
+        ])
+        .with_global_ids();
+        let a_col = goose_ir::col_ref(schema.field(0));
+        let b_col = goose_ir::col_ref(schema.field(1));
+        let first = a_col.clone().eq(lit(1i64));
+        let last = lit(2i64).eq(a_col.clone());
+        let other = b_col.clone().eq(lit(3i64));
         let result = fold_chain(&first.clone().or(other.clone()), &last, &schema).unwrap();
         let list = Expr::InList {
-            expr: Box::new(col("a")),
+            expr: Box::new(a_col),
             list: vec![lit(1i64), lit(2i64)],
             negated: false,
         };
         assert_eq!(result, list.clone().or(other.clone()));
         assert!(fold_chain(&list, &other, &schema).is_none());
-        let fallible = goose_ir::cast(col("b"), DataType::Int8).eq(lit(1i64));
+        let fallible = goose_ir::cast(b_col, DataType::Int8).eq(lit(1i64));
         assert!(fold_chain(&first.clone().or(fallible.clone()), &last, &schema).is_none());
         assert!(
             fold_chain(

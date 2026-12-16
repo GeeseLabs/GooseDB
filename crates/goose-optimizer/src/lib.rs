@@ -671,6 +671,8 @@ impl Optimizer {
 
 #[cfg(test)]
 fn assert_converges(plan: &LogicalPlan) {
+    let bound = goose_ir::test_support::bind_test_plan(plan.clone());
+    let plan = &bound;
     let opt = Optimizer::new();
     let mut changed = [false; 8];
     let checks = RuleChecks::for_input(plan);

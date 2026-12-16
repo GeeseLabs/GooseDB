@@ -411,7 +411,7 @@ fn join(
     if fs
         .fields
         .iter()
-        .any(|f| ds.index_of_key(&f.key()).is_some())
+        .any(|f| ds.index_of_id(f.column_id()).is_some())
     {
         return Ok(None);
     }
@@ -428,8 +428,8 @@ fn join(
     let mut dimension_key = false;
     for g in &groups {
         let mut columns = HashSet::new();
-        g.referenced_keys_in(&ds, &mut columns);
-        if !columns.is_empty() && columns.iter().all(|c| ds.index_of_key(c).is_some()) {
+        g.referenced_ids_in(&ds, &mut columns);
+        if !columns.is_empty() && columns.iter().all(|&c| ds.index_of_id(c).is_some()) {
             dimension_key = true;
         } else if !total_argument(g, &fs, None) {
             return Ok(None);
@@ -581,7 +581,7 @@ fn join(
     let mut key_keys = HashSet::new();
     if key_fields
         .iter()
-        .any(|f| !key_keys.insert(f.key()) || ds.index_of_key(&f.key()).is_some())
+        .any(|f| !key_keys.insert(f.column_id()) || ds.index_of_id(f.column_id()).is_some())
     {
         return Ok(None);
     }
@@ -963,7 +963,7 @@ pub(super) fn plan_distinct(
             .fields
             .iter()
             .enumerate()
-            .all(|(i, f)| schema.index_of_key(&f.key()) == Some(i))
+            .all(|(i, f)| schema.index_of_id(f.column_id()) == Some(i))
     {
         return Ok(None);
     }
@@ -992,7 +992,9 @@ mod tests {
         let values = |names: [&str; 2], n| PhysicalPlan::Values {
             schema: Schema::new(
                 names
-                    .map(|name| Field::new(name, DataType::Int64, false))
+                    .map(|name| {
+                        Field::new(name, DataType::Int64, false).with_id(goose_ir::next_column_id())
+                    })
                     .to_vec(),
             ),
             rows: vec![vec![ScalarValue::Int64(1), ScalarValue::Int64(2)]; n],
@@ -1000,11 +1002,14 @@ mod tests {
         let fact = values(["fk", "amount"], 1024);
         let dim = values(["pk", "label"], 2);
         let schema = dim.schema().merge(&fact.schema());
+        let fk = col_ref(fact.schema().field(0));
         let amount = col_ref(fact.schema().field(1));
+        let pk = col_ref(dim.schema().field(0));
+        let label = col_ref(dim.schema().field(1));
         for route in [
             Partitioning::Broadcast,
-            Partitioning::Hash(vec![col("fk")], 4),
-            Partitioning::Hash(vec![col("amount")], 4),
+            Partitioning::Hash(vec![fk.clone()], 4),
+            Partitioning::Hash(vec![amount.clone()], 4),
         ] {
             let input = PhysicalPlan::HashJoin {
                 build_side: Default::default(),
@@ -1015,7 +1020,7 @@ mod tests {
                 }),
                 schema: schema.clone(),
                 join_type: JoinType::Inner,
-                on: vec![(col("pk"), col("fk"))],
+                on: vec![(pk.clone(), fk.clone())],
                 filter: None,
                 null_equals_null: vec![],
                 output_projection: None,
@@ -1023,7 +1028,7 @@ mod tests {
             assert!(
                 plan(
                     &input,
-                    &[col("label")],
+                    std::slice::from_ref(&label),
                     &[goose_ir::count_distinct(amount.clone())],
                     &schema,
                     4,
@@ -1033,11 +1038,11 @@ mod tests {
                 .unwrap()
                 .is_none()
             );
-            if route == Partitioning::Hash(vec![col("fk")], 4) {
-                for retained in [col("pk"), col("fk")] {
+            if route == Partitioning::Hash(vec![fk.clone()], 4) {
+                for retained in [pk.clone(), fk.clone()] {
                     let rewritten = join(
                         &input,
-                        &[col("label"), retained],
+                        &[label.clone(), retained],
                         &[goose_ir::sum(amount.clone())],
                         &HashMap::new(),
                         None,
@@ -1060,7 +1065,7 @@ mod tests {
             for agg in [goose_ir::avg(amount.clone()), goose_ir::sum(amount.clone())] {
                 let rewritten = join(
                     &input,
-                    &[col("label")],
+                    std::slice::from_ref(&label),
                     &[agg],
                     &HashMap::new(),
                     None,
@@ -1075,7 +1080,7 @@ mod tests {
                 let PhysicalPlan::HashJoin { right, .. } = *input else {
                     panic!("expected join")
                 };
-                if route == Partitioning::Hash(vec![col("amount")], 4) {
+                if route == Partitioning::Hash(vec![amount.clone()], 4) {
                     assert!(matches!(
                         *right,
                         PhysicalPlan::HashAgg {

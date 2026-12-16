@@ -973,14 +973,14 @@ fn execute_charged(
     let mut names = std::collections::HashSet::new();
     for w in exprs {
         for e in w.expressions() {
-            e.referenced_keys_in(input, &mut names);
+            e.referenced_ids_in(input, &mut names);
         }
     }
     let indices: Vec<_> = input
         .fields
         .iter()
         .enumerate()
-        .filter_map(|(i, f)| names.contains(&f.key()).then_some(i))
+        .filter_map(|(i, f)| names.contains(&f.column_id()).then_some(i))
         .collect();
     let deferred = limit.is_some() && indices.len() < input.len();
     let workers = config.num_drivers.max(1);
@@ -2435,16 +2435,18 @@ mod prefilter_tests {
 
     #[test]
     fn bounded_rank_evaluates_only_selected_rows_and_charges_candidates() {
-        let schema = Arc::new(Schema::new(vec![Field::new("txt", DataType::Utf8, false)]));
+        let txt_field =
+            Field::new("txt", DataType::Utf8, false).with_id(goose_ir::next_column_id());
+        let schema = Arc::new(Schema::new(vec![txt_field.clone()]));
         let mut fields = schema.fields.clone();
-        fields.push(Field::new("rn", DataType::Int64, false));
+        fields.push(Field::new("rn", DataType::Int64, false).with_id(goose_ir::next_column_id()));
         let output = Schema::new(fields);
         let exprs = [WindowExpr {
             func: WindowFunc::RowNumber,
             args: vec![],
             partition_by: vec![],
             order_by: vec![SortExpr::new(
-                goose_ir::cast(col("txt"), DataType::Int64),
+                goose_ir::cast(goose_ir::col_ref(&txt_field), DataType::Int64),
                 true,
                 false,
             )],
@@ -2507,16 +2509,21 @@ mod prefilter_tests {
 
     #[test]
     fn streaming_bounded_rank_prefilter_matches_exact_window_with_ties_and_nulls() {
+        let p_field = Field::new("p", DataType::Utf8, true).with_id(goose_ir::next_column_id());
+        let o_field =
+            Field::new("o", DataType::Decimal(18, 2), true).with_id(goose_ir::next_column_id());
+        let payload_field =
+            Field::new("payload", DataType::Int32, false).with_id(goose_ir::next_column_id());
         let schema = Arc::new(Schema::new(vec![
-            Field::new("p", DataType::Utf8, true),
-            Field::new("o", DataType::Decimal(18, 2), true),
-            Field::new("payload", DataType::Int32, false),
+            p_field.clone(),
+            o_field.clone(),
+            payload_field.clone(),
         ]));
         let out_schema = Schema::new(vec![
-            Field::new("p", DataType::Utf8, true),
-            Field::new("o", DataType::Decimal(18, 2), true),
-            Field::new("payload", DataType::Int32, false),
-            Field::new("rk", DataType::Int64, false),
+            p_field.clone(),
+            o_field.clone(),
+            payload_field,
+            Field::new("rk", DataType::Int64, false).with_id(goose_ir::next_column_id()),
         ]);
 
         // Build 6 multi-batch chunks with 4 partitions (including NULL), NULL order keys,
@@ -2574,13 +2581,13 @@ mod prefilter_tests {
                 func,
                 args: vec![],
                 partition_by: if with_part {
-                    vec![col("p"), goose_ir::lit(1i64)]
+                    vec![goose_ir::col_ref(&p_field), goose_ir::lit(1i64)]
                 } else {
                     vec![]
                 },
                 order_by: vec![
-                    SortExpr::new(col("o"), asc, nulls_first),
-                    SortExpr::new(col("p"), !asc, !nulls_first),
+                    SortExpr::new(goose_ir::col_ref(&o_field), asc, nulls_first),
+                    SortExpr::new(goose_ir::col_ref(&p_field), !asc, !nulls_first),
                 ],
                 frame: None,
                 output_name: "rk".into(),

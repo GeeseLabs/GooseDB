@@ -54,6 +54,8 @@ mod span;
 pub use span::SourceSpan;
 pub use span::TypeDiagnostic;
 pub mod stats;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod test_support;
 pub mod tree;
 pub mod types {
     pub use goose_types::temporal::*;
@@ -152,7 +154,6 @@ pub use tree::try_transform_plan_exprs;
 pub use tree::try_transform_plan_up;
 pub use types::ColumnId;
 pub use types::ColumnIdGenerator;
-pub use types::ColumnKey;
 pub use types::DataType;
 pub use types::Field;
 pub use types::ScalarValue;

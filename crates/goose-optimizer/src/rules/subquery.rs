@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 
 use goose_ir::BinaryOp;
-use goose_ir::ColumnKey;
+use goose_ir::ColumnId;
 use goose_ir::CteDef;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -41,7 +41,7 @@ use goose_ir::properties::SchemaSlotIndex;
 use goose_ir::properties::resolved_col_ref;
 use goose_ir::transform_expr_up;
 
-use super::bindings::substitute_by_key;
+use super::bindings::substitute_by_id;
 use crate::OptimizerRule;
 
 pub struct SubqueryDecorrelation;
@@ -140,9 +140,9 @@ fn has_parent_reference(plan: &LogicalPlan) -> bool {
 // Only the left relation's own columns introduce a lateral join boundary here.
 fn refers_to_left(right: &LogicalPlan, left: &LogicalPlan) -> bool {
     let schema = left.schema();
-    let mut keys = HashSet::new();
-    right.outer_reference_keys_in(1, &schema, &mut keys);
-    keys.iter().any(|key| schema.index_of_key(key).is_some())
+    let mut ids = HashSet::new();
+    right.outer_reference_ids_in(1, &schema, &mut ids);
+    ids.iter().any(|&id| schema.index_of_id(id).is_some())
 }
 
 fn has_outer(e: &Expr) -> bool {
@@ -163,8 +163,14 @@ fn project(input: LogicalPlan, exprs: Vec<Expr>) -> Result<LogicalPlan, IrError>
     let schema = input.schema();
     let fields = exprs
         .iter()
-        .map(|e| e.to_field(&schema))
-        .collect::<Result<_, _>>()?;
+        .map(|e| {
+            let mut f = e.to_field(&schema)?;
+            if f.id.is_none() {
+                f = f.with_id(goose_ir::next_column_id());
+            }
+            Ok(f)
+        })
+        .collect::<Result<_, IrError>>()?;
     Ok(LogicalPlan::Project {
         input: Box::new(input),
         exprs,
@@ -184,8 +190,8 @@ fn restore(plan: LogicalPlan, schema: Schema) -> LogicalPlan {
     }
 }
 
-fn substitute(expr: Expr, replacements: &HashMap<ColumnKey, Expr>) -> Result<Expr, IrError> {
-    Ok(substitute_by_key(expr, replacements, true))
+fn substitute(expr: Expr, replacements: &HashMap<ColumnId, Expr>) -> Result<Expr, IrError> {
+    Ok(substitute_by_id(expr, replacements))
 }
 
 // A missing ID can resolve by qualifier to one of several same-named fields.

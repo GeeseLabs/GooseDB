@@ -490,7 +490,7 @@ fn build_multi_table_case(
         };
     }
 
-    (root, catalog)
+    (goose_ir::test_support::bind_test_plan(root), catalog)
 }
 
 fn verify_1w_vs_4w_parity(
@@ -1052,7 +1052,12 @@ fn composite_key_logical_reorder_matches_physical_colocation_and_parity() {
     // Un-reordered, this requires 4 Hash exchanges because Hash([k1, k2]) does not align
     // with single-key d1_k1 = d2_k1. Reordering to fact ⋈ (d1 ⋈ d2) reuses Hash([d1_k1])
     // by subset alignment on the composite join, dropping Hash exchanges from 4 to 3.
-    let subset_comp = inner(comp_first, d2, vec![(col("d1_k1"), col("d2_k1"))]);
+    let subset_comp = goose_ir::test_support::bind_test_plan(inner(
+        comp_first,
+        d2,
+        vec![(col("d1_k1"), col("d2_k1"))],
+    ));
+    let three_way_comp = goose_ir::test_support::bind_test_plan(three_way_comp);
 
     let cfg_1w = ExecutionConfig::default()
         .with_num_drivers(1)
@@ -1223,7 +1228,16 @@ fn left_semi_anti_probe_distribution_and_multitable_reorder_parity() {
         .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 4 });
     cfg_4w.broadcast_threshold_bytes = 0;
 
-    for (label, logical) in [("top_down_anti", top_down), ("bottom_up_left", bottom_up)] {
+    for (label, logical) in [
+        (
+            "top_down_anti",
+            goose_ir::test_support::bind_test_plan(top_down),
+        ),
+        (
+            "bottom_up_left",
+            goose_ir::test_support::bind_test_plan(bottom_up),
+        ),
+    ] {
         let unopt_4w = PhysicalPlanner::new(&cfg_4w, &catalog)
             .plan_for_workers(&logical, 4)
             .unwrap();

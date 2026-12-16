@@ -46,6 +46,7 @@ stacksafe = { workspace = true }
 divan = { workspace = true }
 goose-dataframe = { workspace = true }
 goose-io = { workspace = true }
+goose-ir = { workspace = true, features = ["test-utils"] }
 goose-optimizer = { workspace = true }
 goose-sample = { workspace = true }
 goose-test-utils = { workspace = true }

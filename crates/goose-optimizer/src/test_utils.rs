@@ -60,22 +60,52 @@ impl StatisticsProvider for MockStats {
     }
 }
 
+fn bind_expr(expr: Expr, schema: &Schema) -> Expr {
+    transform_expr_up_infallible(expr, &mut |e| {
+        if let Expr::Column {
+            id,
+            qualifier,
+            name,
+            ..
+        } = &e
+            && !id.is_bound()
+            && let Some(idx) = schema.resolve_column(*id, qualifier.as_deref(), name)
+            && schema.field(idx).column_id().is_bound()
+        {
+            return Transformed::yes(col_ref(schema.field(idx)));
+        }
+        Transformed::no(e)
+    })
+    .data
+}
+
 pub(crate) fn scan(table: &str, names: &[&str]) -> LogicalPlan {
     LogicalPlan::TableScan(TableScanSpec::new(
         table,
         Schema::new(
             names
                 .iter()
-                .map(|n| Field::new(*n, DataType::Int64, true))
+                .map(|n| Field::new(*n, DataType::Int64, true).with_id(next_column_id()))
                 .collect(),
         ),
     ))
 }
 pub(crate) fn project(input: LogicalPlan, exprs: Vec<Expr>) -> LogicalPlan {
+    let in_schema = input.schema();
+    let exprs: Vec<Expr> = exprs
+        .into_iter()
+        .map(|e| bind_expr(e, &in_schema))
+        .collect();
     let schema = Schema::new(
         exprs
             .iter()
-            .map(|e| e.to_field(&input.schema()).unwrap())
+            .map(|e| {
+                let mut f = e.to_field(&in_schema).unwrap();
+                if f.id.is_none() || matches!(e, Expr::Alias { .. }) {
+                    f = f.with_id(next_column_id());
+                }
+                f
+            })
             .collect(),
     );
     LogicalPlan::Project {
@@ -85,6 +115,7 @@ pub(crate) fn project(input: LogicalPlan, exprs: Vec<Expr>) -> LogicalPlan {
     }
 }
 pub(crate) fn filter(input: LogicalPlan, predicate: Expr) -> LogicalPlan {
+    let predicate = bind_expr(predicate, &input.schema());
     LogicalPlan::Filter {
         input: Box::new(input),
         predicate,
@@ -97,10 +128,18 @@ pub(crate) fn join(
     on: Vec<(Expr, Expr)>,
     filter: Option<Expr>,
 ) -> LogicalPlan {
+    let ls = l.schema();
+    let rs = r.schema();
+    let combined = ls.merge(&rs);
+    let on = on
+        .into_iter()
+        .map(|(le, re)| (bind_expr(le, &ls), bind_expr(re, &rs)))
+        .collect();
+    let filter = filter.map(|f| bind_expr(f, &combined));
     let schema = if matches!(ty, JoinType::LeftSemi | JoinType::LeftAnti) {
-        l.schema()
+        ls
     } else {
-        l.schema().merge(&r.schema())
+        combined
     };
     LogicalPlan::Join {
         left: Box::new(l),

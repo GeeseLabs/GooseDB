@@ -92,24 +92,31 @@ fn qualify_reuses_the_projected_window_and_pushes_partition_limit() {
 fn scalar_subquery_preserves_direct_aggregate_output_after_adding_correlation_keys() {
     use goose_ir::Expr;
     use goose_ir::LogicalPlan;
-    use goose_ir::col;
+    use goose_ir::col_ref;
     use goose_ir::count_star;
     use goose_ir::lit;
+    use goose_ir::next_column_id;
     let ctx = SessionContext::new();
-    let input = |name: &str, values: &[i64]| LogicalPlan::Values {
-        schema: Schema::new(vec![Field::new(name, DataType::Int64, false)]),
-        rows: values
-            .iter()
-            .map(|v| vec![ScalarValue::Int64(*v)])
-            .collect(),
+    let input = |name: &str, values: &[i64]| {
+        let field = Field::new(name, DataType::Int64, false).with_id(next_column_id());
+        let plan = LogicalPlan::Values {
+            schema: Schema::new(vec![field.clone()]),
+            rows: values
+                .iter()
+                .map(|v| vec![ScalarValue::Int64(*v)])
+                .collect(),
+        };
+        (field, plan)
     };
+    let (x_field, outer) = input("x", &[2, 3]);
+    let (k_field, inner) = input("k", &[2, 2]);
     let count = count_star();
     let sub = LogicalPlan::Aggregate {
         default_groups: vec![],
         input: Box::new(LogicalPlan::Filter {
-            input: Box::new(input("k", &[2, 2])),
-            predicate: col("k").eq(Expr::OuterColumn {
-                id: goose_ir::ColumnId::UNBOUND,
+            input: Box::new(inner),
+            predicate: col_ref(&k_field).eq(Expr::OuterColumn {
+                id: x_field.id.unwrap(),
                 qualifier: None,
                 name: "x".into(),
                 data_type: DataType::Int64,
@@ -118,19 +125,18 @@ fn scalar_subquery_preserves_direct_aggregate_output_after_adding_correlation_ke
             }),
         }),
         group_exprs: vec![],
-        schema: Schema::new(vec![Field::new(
-            count.output_name(),
-            DataType::Int64,
-            false,
-        )]),
+        schema: Schema::new(vec![
+            Field::new(count.output_name(), DataType::Int64, false).with_id(next_column_id()),
+        ]),
         aggr_exprs: vec![count],
     };
-    let outer = input("x", &[2, 3]);
     let scalar = Expr::ScalarSubquery(Box::new(sub)).alias("result");
     let plan = LogicalPlan::Project {
         input: Box::new(outer.clone()),
         exprs: vec![scalar],
-        schema: Schema::new(vec![Field::new("result", DataType::Int64, true)]),
+        schema: Schema::new(vec![
+            Field::new("result", DataType::Int64, true).with_id(next_column_id()),
+        ]),
     };
     let actual = ctx
         .execute_logical_plan(goose_dataframe::context::StatementPlan::standalone(plan))
@@ -144,16 +150,18 @@ fn scalar_subquery_preserves_direct_aggregate_output_after_adding_correlation_ke
     assert_eq!(vals, vec![ScalarValue::Int64(0), ScalarValue::Int64(2)]);
     let two = LogicalPlan::Project {
         input: Box::new(outer.clone()),
-        exprs: vec![col("x"), lit(1i64)],
+        exprs: vec![col_ref(&x_field), lit(1i64)],
         schema: Schema::new(vec![
-            Field::new("x", DataType::Int64, false),
-            Field::new("y", DataType::Int64, false),
+            x_field,
+            Field::new("y", DataType::Int64, false).with_id(next_column_id()),
         ]),
     };
     let invalid = LogicalPlan::Project {
         input: Box::new(outer),
         exprs: vec![Expr::ScalarSubquery(Box::new(two))],
-        schema: Schema::new(vec![Field::new("v", DataType::Int64, true)]),
+        schema: Schema::new(vec![
+            Field::new("v", DataType::Int64, true).with_id(next_column_id()),
+        ]),
     };
     assert!(
         ctx.execute_logical_plan(goose_dataframe::context::StatementPlan::standalone(invalid))
@@ -430,8 +438,8 @@ fn eager_grouping_uses_parquet_key_domains() {
         physical.schema().fields[1].name
     );
     assert_ne!(
-        physical.schema().fields[0].key(),
-        physical.schema().fields[1].key()
+        physical.schema().fields[0].column_id(),
+        physical.schema().fields[1].column_id()
     );
     let plan = physical.display_tree();
     assert!(
@@ -1421,7 +1429,7 @@ fn lifted_cte_topo_and_elided_join_projection_keys() {
         ]
     );
 
-    // 2. fold_elided_join_projections must resolve probe keys by ColumnKey (not bare name) in a
+    // 2. fold_elided_join_projections must resolve probe keys by ColumnId (not bare name) in a
     //    3-join pipeline with duplicate "k" column names across fact & dim1.
     register_i32_columns(
         &mut ctx,

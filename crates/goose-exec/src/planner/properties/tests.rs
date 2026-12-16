@@ -757,14 +757,14 @@ fn multihop_preference_broadcast_union_and_lookahead_e2e_parity() {
         filter: None,
         schema: ab_dim_schema.clone(),
     };
-    let top_bcast_chain = L::Join {
+    let top_bcast_chain = goose_ir::test_support::bind_test_plan(L::Join {
         left: Box::new(ab_dim_join),
         right: Box::new(c.clone()),
         join_type: JoinType::Inner,
         on: vec![(col("a_k1"), col("c_k1"))],
         filter: None,
         schema: ab_dim_schema.merge(&c.schema()),
-    };
+    });
     let p1 = PhysicalPlanner::new(&cfg_1w, &catalog)
         .plan_for_workers(&top_bcast_chain, 1)
         .unwrap();
@@ -822,14 +822,14 @@ fn multihop_preference_broadcast_union_and_lookahead_e2e_parity() {
         schema: union_schema.clone(),
     };
     let c_schema = c.schema();
-    let union_join = L::Join {
+    let union_join = goose_ir::test_support::bind_test_plan(L::Join {
         left: Box::new(union_plan),
         right: Box::new(c),
         join_type: JoinType::Inner,
         on: vec![(col("uk1"), col("c_k1"))],
         filter: None,
         schema: union_schema.merge(&c_schema),
-    };
+    });
     let u1 = PhysicalPlanner::new(&cfg_1w, &catalog)
         .plan_for_workers(&union_join, 1)
         .unwrap();
@@ -908,7 +908,7 @@ fn multihop_preference_broadcast_union_and_lookahead_e2e_parity() {
         default_groups: vec![],
         schema: agg_schema.clone(),
     };
-    let outer_join = L::Join {
+    let outer_join = goose_ir::test_support::bind_test_plan(L::Join {
         left: Box::new(agg_on_join),
         right: Box::new(L::TableScan(TableScanSpec::new(
             "tc",
@@ -918,7 +918,7 @@ fn multihop_preference_broadcast_union_and_lookahead_e2e_parity() {
         on: vec![(col("a_k1"), col("c_k1"))],
         filter: None,
         schema: agg_schema.merge(catalog["tc"].schema()),
-    };
+    });
     let s4 = PhysicalPlanner::new_with_stats(&cfg_4w_no_bcast, &catalog, Some(&SkewedK1))
         .plan_for_workers(&outer_join, 4)
         .unwrap();
@@ -947,7 +947,7 @@ fn multihop_preference_broadcast_union_and_lookahead_e2e_parity() {
         filter: None,
         schema: rs_schema.clone(),
     };
-    let rs_top = L::Join {
+    let rs_top = goose_ir::test_support::bind_test_plan(L::Join {
         left: Box::new(rs_inner),
         right: Box::new(L::TableScan(TableScanSpec::new(
             "tc",
@@ -957,7 +957,7 @@ fn multihop_preference_broadcast_union_and_lookahead_e2e_parity() {
         on: vec![(col("b_k1"), col("c_k1"))],
         filter: None,
         schema: rs_schema.merge(catalog["tc"].schema()),
-    };
+    });
     let rs4 = PhysicalPlanner::new(&cfg_4w_no_bcast, &catalog)
         .plan_for_workers(&rs_top, 4)
         .unwrap();

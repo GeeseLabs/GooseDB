@@ -82,29 +82,43 @@ fn uncertain_pair_fanout_needs_a_second_key_at_both_ends_of_a_cycle() {
         source: Provenance::NativeCatalog,
     });
     let estimate = uncertain_join(leaf, leaf, 10., [domain; 2], [None; 2]).unwrap();
+    let bound = |name: &str| {
+        goose_ir::col_with_id(
+            goose_ir::next_column_id(),
+            None,
+            name,
+            goose_ir::DataType::Int64,
+        )
+    };
+    let sold_item = bound("sold_item");
+    let stock_item = bound("stock_item");
+    let sold_day = bound("sold_day");
+    let stock_day = bound("stock_day");
+    let d1 = bound("d1");
+    let d2 = bound("d2");
     let pair = EquiEdge {
         left_leaf: 0,
         right_leaf: 1,
-        left_expr: col("sold_item"),
-        right_expr: col("stock_item"),
+        left_expr: sold_item.clone(),
+        right_expr: stock_item.clone(),
     };
     for (from_sales, from_stock, independent) in [
-        (col("sold_day"), col("stock_day"), true),
+        (sold_day.clone(), stock_day.clone(), true),
         (
-            Expr::IsNotNull(Box::new(col("sold_day"))),
-            col("stock_day"),
+            Expr::IsNotNull(Box::new(sold_day.clone())),
+            stock_day.clone(),
             true,
         ),
-        (col("sold_item"), col("stock_item"), false),
-        (col("sold_item"), col("stock_day"), false),
+        (sold_item.clone(), stock_item.clone(), false),
+        (sold_item.clone(), stock_day.clone(), false),
         (
-            Expr::IsNotNull(Box::new(col("sold_item"))),
-            col("stock_day"),
+            Expr::IsNotNull(Box::new(sold_item.clone())),
+            stock_day.clone(),
             false,
         ),
         (
-            col("sold_day"),
-            Expr::IsNull(Box::new(col("stock_item"))),
+            sold_day.clone(),
+            Expr::IsNull(Box::new(stock_item.clone())),
             false,
         ),
     ] {
@@ -114,12 +128,12 @@ fn uncertain_pair_fanout_needs_a_second_key_at_both_ends_of_a_cycle() {
                 left_leaf: 0,
                 right_leaf: 2,
                 left_expr: from_sales,
-                right_expr: col("d1"),
+                right_expr: d1.clone(),
             },
             EquiEdge {
                 left_leaf: 2,
                 right_leaf: 1,
-                left_expr: col("d2"),
+                left_expr: d2.clone(),
                 right_expr: from_stock,
             },
         ];
@@ -132,8 +146,8 @@ fn uncertain_pair_fanout_needs_a_second_key_at_both_ends_of_a_cycle() {
                 cycle_edge: Some(FanoutEdge {
                     left_leaf: 0,
                     right_leaf: 1,
-                    fanout_key_cols: bare_column_key(&pair.left_expr)
-                        .zip(bare_column_key(&pair.right_expr)),
+                    fanout_key_cols: bare_column_id(&pair.left_expr)
+                        .zip(bare_column_id(&pair.right_expr)),
                 }),
             }],
         };
@@ -185,8 +199,8 @@ fn an_independent_cycle_anchors_an_adjacent_risk_to_its_own_inputs() {
                 cycle_edge: Some(FanoutEdge {
                     left_leaf: 0,
                     right_leaf: 1,
-                    fanout_key_cols: bare_column_key(&edges[0].left_expr)
-                        .zip(bare_column_key(&edges[0].right_expr)),
+                    fanout_key_cols: bare_column_id(&edges[0].left_expr)
+                        .zip(bare_column_id(&edges[0].right_expr)),
                 }),
             },
             PairRisk {
@@ -406,6 +420,7 @@ fn cte_literal_count_and_limit_bound_an_unmeasured_composite_join() {
         }],
         body: Box::new(body),
     };
+    let plan = goose_ir::test_support::bind_test_plan(plan);
     let trace = std::cell::RefCell::new(JoinTrace::default());
     reorder(
         plan,
@@ -936,7 +951,8 @@ fn residual_bounds_use_only_leaf_domains() {
     use crate::test_utils::inner_join;
     use crate::test_utils::join;
 
-    let [a, b, c] = ["a", "b", "c"].map(|name| Field::new(name, DataType::Int64, false));
+    let [a, b, c] = ["a", "b", "c"]
+        .map(|name| Field::new(name, DataType::Int64, false).with_id(goose_ir::next_column_id()));
     let values = |field: &Field, n: i64| LogicalPlan::Values {
         schema: Schema::new(vec![field.clone()]),
         rows: vec![vec![n.into()]],
@@ -1165,41 +1181,6 @@ fn only_the_root_join_can_defer_a_fallible_residual() {
             }
         ));
     }
-}
-
-#[test]
-fn unbound_projection_alias_cannot_capture_a_sibling_output() {
-    use goose_ir::DataType;
-    use goose_ir::Field;
-
-    use crate::test_utils::inner_join;
-    use crate::test_utils::join;
-    use crate::test_utils::project;
-
-    let values = |names: &[&str], row: &[i64]| LogicalPlan::Values {
-        schema: Schema::new(
-            names
-                .iter()
-                .map(|&name| Field::new(name, DataType::Int64, false))
-                .collect(),
-        ),
-        rows: vec![row.iter().copied().map(Into::into).collect()],
-    };
-    let ad = join(
-        values(&["a"], &[1]),
-        values(&["d"], &[10]),
-        JoinType::Cross,
-        vec![],
-        None,
-    );
-    let left = project(ad, vec![col("a"), col("d").alias("x")]);
-    let right = values(&["b", "x"], &[1, 20]);
-    let root = inner_join(left, right, vec![(col("a"), col("b"))]);
-    let schema = root.schema();
-    assert_eq!(schema.field(1).key(), schema.field(3).key());
-    let (out, changed) = JoinReorder::LOCAL.search(root.clone(), None, None).unwrap();
-    assert!(!changed);
-    assert_eq!(out, root);
 }
 
 #[test]
@@ -1874,7 +1855,8 @@ fn opaque_bridge_keeps_the_optimized_projected_input() {
         inner_join(cross(p.clone(), q), r.clone(), on.clone()),
         vec![col("qk"), col("qx"), lit(1_i64).alias("dummy")],
     );
-    let h = |input| filter(cross(input, scan("c", &["ct"])), col("qx").lt(col("ct")));
+    let c = scan("c", &["ct"]);
+    let h = |input| filter(cross(input, c.clone()), col("qx").lt(col("ct")));
     let root = inner_join(
         h(x.clone()),
         scan("b", &["bk"]),
@@ -2031,17 +2013,11 @@ fn rejected_products_visit_each_projected_input_once() {
     let cross = |l, r| join(l, r, JoinType::Cross, vec![], None);
     let optimize = |depth: usize, change: bool| {
         let mut plan = scan("x", &["x"]);
-        let pr = inner_join(
-            scan("p", &["p"]),
-            scan("r", &["r"]),
-            vec![(col("p"), col("r"))],
-        );
+        let p = scan("p", &["p"]);
+        let r = scan("r", &["r"]);
+        let pr = inner_join(p.clone(), r.clone(), vec![(col("p"), col("r"))]);
         if change {
-            plan = inner_join(
-                cross(scan("p", &["p"]), plan),
-                scan("r", &["r"]),
-                vec![(col("p"), col("r"))],
-            );
+            plan = inner_join(cross(p, plan), r, vec![(col("p"), col("r"))]);
         }
         for i in 0..depth {
             let ab = inner_join(
