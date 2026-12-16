@@ -21,6 +21,7 @@ pub(crate) mod stacked;
 
 use self::stacked::*;
 use super::*;
+use crate::config::FastPath;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 pub(super) use crate::operators::witness::CandidateIndex;
@@ -62,7 +63,13 @@ pub fn build(
     spec: Spec,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<(PipelineSource<'static>, Option<StreamStep>), ExecError> {
-    if let Some(stacked) = match_stacked_witness(plan, spec, ctx) {
+    if let Some(stacked) = ctx
+        .config
+        .fast_paths
+        .attempt(FastPath::JoinWitnessStacked, || {
+            match_stacked_witness(plan, spec, ctx)
+        })
+    {
         return build_stacked(plan, stacked, ctx);
     }
     let PhysicalPlan::HashJoin {

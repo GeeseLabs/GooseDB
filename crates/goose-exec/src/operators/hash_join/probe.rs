@@ -36,6 +36,7 @@ use super::assemble::assemble_join_batch;
 use super::hash_u64;
 use super::lookup::Lookup;
 use super::lookup::Probe;
+use crate::config::FastPath;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
@@ -848,7 +849,8 @@ impl HashJoinTable {
             [key] => match key {
                 Vector::Dictionary(d)
                     if d.values.len() < active_in
-                        && (!index.is_null_safe_key(0) || d.nulls.is_none()) =>
+                        && (!index.is_null_safe_key(0) || d.nulls.is_none())
+                        && self.fast_paths.select(FastPath::JoinDictionaryProbe) =>
                 {
                     Some(d)
                 }
@@ -891,9 +893,11 @@ impl HashJoinTable {
                     t0,
                 );
             }
-            if let Some((lo, buckets, build_dt)) = index.unique_direct_info()
+            if self.fast_paths.enabled(FastPath::JoinDirectProbe)
+                && let Some((lo, buckets, build_dt)) = index.unique_direct_info()
                 && let Some(dkey) = DirectIntKey::from_flat(&flat[0], &build_dt)
             {
+                self.fast_paths.record(FastPath::JoinDirectProbe);
                 return self.probe_direct_unique(
                     probe_batch,
                     dkey,
@@ -924,7 +928,9 @@ impl HashJoinTable {
                     probe: values,
                     valid,
                 };
-                if buckets.len() >= PACKED_BLOCK_MIN_BUCKETS {
+                if buckets.len() >= PACKED_BLOCK_MIN_BUCKETS
+                    && self.fast_paths.select(FastPath::JoinBlockProbe)
+                {
                     emitter.probe_packed_u64(&packed, out_probe_indices, out_build_indices)
                 } else {
                     emitter.probe_matches(&packed, out_probe_indices, out_build_indices)
@@ -1318,6 +1324,7 @@ impl HashJoinTable {
         if let (Some((build, buckets, links)), Some((values, valid))) =
             (index.hashed_u64_info(), probe.hashed_u64_slices())
             && buckets.len() >= PACKED_BLOCK_MIN_BUCKETS
+            && self.fast_paths.select(FastPath::JoinBlockProbe)
         {
             let packed = PackedRows {
                 build,

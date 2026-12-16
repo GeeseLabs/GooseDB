@@ -33,6 +33,8 @@ use super::sink::build_driver_sink;
 use super::sink::collect_global_sink_result;
 use super::sink::needs_ordered_numbering;
 use super::table_scan::run_table_source;
+use crate::config::FastPath;
+use crate::config::FastPathSwitches;
 use crate::engine::ExecutionContext;
 use crate::engine::grouping::partial::PartialSink;
 use crate::engine::steps::DriverSink;
@@ -114,7 +116,11 @@ pub(super) fn seal_pipeline_output<'plan>(
 /// Once every matchable build row has been marked, no further probe row can affect
 /// the output or raise an error from the checked SQL filters and pipeline expressions
 /// (matching `LIMIT` early-stop semantics for unread source records).
-fn enable_right_semi_early_stop(source: &PipelineSource<'_>, steps: &mut [StreamStep]) {
+fn enable_right_semi_early_stop(
+    source: &PipelineSource<'_>,
+    steps: &mut [StreamStep],
+    fast_paths: &FastPathSwitches,
+) {
     let mut cur_schema: &goose_ir::Schema = match source {
         PipelineSource::Table {
             infallible_filters: true,
@@ -175,6 +181,7 @@ fn enable_right_semi_early_stop(source: &PipelineSource<'_>, steps: &mut [Stream
     }
     if let Some(idx) = target_idx
         && let StreamStep::HashJoinProbe { early_stop, .. } = &mut steps[idx]
+        && fast_paths.select(FastPath::JoinRightSemiEarlyStop)
     {
         *early_stop = true;
     }
@@ -224,7 +231,7 @@ pub(in crate::engine) fn run_decomposed_pipeline_in_stage(
         }
     }
     crate::engine::variant_projection::apply(&mut source, &mut steps, &mut sink_kind);
-    enable_right_semi_early_stop(&source, &mut steps);
+    enable_right_semi_early_stop(&source, &mut steps, &ctx.config.fast_paths);
     let num_drivers = if matches!(sink_kind, PipelineSinkKind::Branch { ordered: true, .. })
         || needs_ordered_numbering(&steps, &sink_kind)
     {
@@ -434,6 +441,7 @@ pub(in crate::engine) fn run_decomposed_pipeline_in_stage(
                 memory_pool: ctx.memory_pool.clone(),
                 cancelled: ctx.cancelled.or(ctx.shared_cancelled.as_deref()),
                 parent_cancelled: ctx.parent_cancelled,
+                fast_paths: &ctx.config.fast_paths,
             };
             let parts = Mutex::new(std::mem::take(&mut source.partitions).into_iter());
             let retry = Mutex::new(Vec::new());

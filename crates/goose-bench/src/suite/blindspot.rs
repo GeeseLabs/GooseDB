@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
+use goose_exec::FastPathSet;
 use goose_io::write_parquet_file;
 use goose_ir::DataType;
 use goose_ir::Field;
@@ -552,8 +553,10 @@ pub fn build_blindspot_context(
     dataset: &BlindspotDataset,
     threads: usize,
     spill_dir: Option<&Path>,
+    disabled_fast_paths: FastPathSet,
 ) -> exn::Result<SessionContext, BenchError> {
     let cfg = ExecutionConfig::default()
+        .with_disabled_fast_paths(disabled_fast_paths)
         .with_num_drivers(threads.max(1))
         .with_morsel_size(32_768)
         .with_batch_size(4_096);

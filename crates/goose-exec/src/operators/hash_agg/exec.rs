@@ -43,6 +43,8 @@ use super::slot::ColumnarAccs;
 use super::slot::HashAggMode;
 use super::table::KeyColReader;
 use super::table::ResolvedKeyVec;
+use crate::config::FastPath;
+use crate::config::FastPathSwitches;
 use crate::error::ExecError;
 use crate::expr_compile::CompiledProgram;
 use crate::expr_compile::ExprCompiler;
@@ -319,6 +321,7 @@ pub struct HashAggExec {
     pub num_partitions: usize,
     pub key_types: Vec<DataType>,
     pub metrics: Arc<OperatorMetrics>,
+    pub(crate) fast_paths: FastPathSwitches,
 }
 
 /// Admission denial leaves all accumulator values intact; callers may spill and replay this batch.
@@ -391,6 +394,11 @@ impl HashAggExec {
 
     pub fn with_memory_pool(mut self, pool: Option<&Arc<crate::memory_pool::MemoryPool>>) -> Self {
         self.memory_pool = pool.filter(|p| p.is_bounded()).cloned();
+        self
+    }
+
+    pub(crate) fn with_fast_paths(mut self, fast_paths: &FastPathSwitches) -> Self {
+        self.fast_paths = fast_paths.clone();
         self
     }
 
@@ -616,6 +624,7 @@ impl HashAggExec {
             num_partitions: num_partitions.max(1).next_power_of_two(),
             key_types,
             metrics,
+            fast_paths: FastPathSwitches::default(),
         })
     }
 
@@ -780,11 +789,13 @@ impl HashAggExec {
             return;
         }
         let final_stage = self.mode == HashAggMode::Final;
-        if self.agg_specs.iter().any(|s| {
-            !s.supports_radix_staging(final_stage)
-                || (!final_stage
-                    && (s.distinct || s.filter_expr.is_some() || s.conditional().is_some()))
-        }) {
+        if !self.fast_paths.enabled(FastPath::AggRadix)
+            || self.agg_specs.iter().any(|s| {
+                !s.supports_radix_staging(final_stage)
+                    || (!final_stage
+                        && (s.distinct || s.filter_expr.is_some() || s.conditional().is_some()))
+            })
+        {
             return;
         }
         self.radix_arg_types = shared::compute_arg_types(
@@ -1111,8 +1122,10 @@ impl HashAggExec {
                 *rows_seen += active_n;
                 if active_indices.is_empty()
                     && nulls.is_none()
+                    && self.fast_paths.enabled(FastPath::AggUtf8Inline)
                     && table.try_inline_groups(v_slice, gids_buf)
                 {
+                    self.fast_paths.record(FastPath::AggUtf8Inline);
                     return values_in.update_accs(&mut table.accs, gids_buf, active_indices);
                 }
                 hash_buf.resize(num_rows, 0);
@@ -1191,10 +1204,12 @@ impl HashAggExec {
             rows_seen,
             ..
         } = adaptive
+            && self.fast_paths.enabled(FastPath::AggDictionaryPairs)
             && table
                 .dictionary_pairs(key_vecs, active_indices, active_n, gids_buf)
                 .is_some()
         {
+            self.fast_paths.record(FastPath::AggDictionaryPairs);
             *rows_seen += active_n;
             return values_in.update_accs(&mut table.accs, gids_buf, active_indices);
         }
@@ -1533,6 +1548,7 @@ impl HashAggExec {
                         }
                         _ => unreachable!(),
                     };
+                    self.fast_paths.record(FastPath::AggRadix);
                     *state = DriverAggState::Radix(Box::new(shared::DriverRadixStage::new(
                         saved,
                         rows_seen,
@@ -1622,6 +1638,7 @@ impl HashAggExec {
                 }
                 _ => unreachable!(),
             };
+            self.fast_paths.record(FastPath::AggRadix);
             *state = DriverAggState::Radix(Box::new(shared::DriverRadixStage::new(
                 saved,
                 rows_seen,
@@ -1774,6 +1791,7 @@ impl HashAggExec {
         }
 
         if !final_stage
+            && self.fast_paths.enabled(FastPath::AggFusedDecimal)
             && let Some(fused) = self
                 .prepared_args
                 .as_ref()
@@ -1790,6 +1808,7 @@ impl HashAggExec {
                         &active_indices,
                         active_n,
                     ) {
+                        self.fast_paths.record(FastPath::AggFusedDecimal);
                         *has_rows = true;
                         return Ok(());
                     }
@@ -1814,6 +1833,7 @@ impl HashAggExec {
                             &active_indices,
                             active_n,
                         ) {
+                            self.fast_paths.record(FastPath::AggFusedDecimal);
                             *rows_seen += active_n;
                             return Ok(());
                         }

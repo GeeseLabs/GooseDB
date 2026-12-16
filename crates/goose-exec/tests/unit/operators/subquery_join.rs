@@ -90,6 +90,7 @@ fn exists_bitmap_tracks_only_present_non_null_keys_and_releases_memory() {
         2,
         64,
         Some(pool.clone()),
+        &goose_exec::FastPathSwitches::default(),
     )
     .unwrap();
     let (min, _, bits, _) = join.domain.int_bitset_info().unwrap();
@@ -139,6 +140,7 @@ fn exists_preserves_row_ids_for_residuals_and_falls_back_for_sparse_keys() {
             1,
             64,
             None,
+            &goose_exec::FastPathSwitches::default(),
         )
         .unwrap();
         assert!(join.domain.int_bitset_info().is_none());
@@ -180,6 +182,7 @@ fn correlated_membership_holds_all_indexes_with_deduplicated_key_buffers() {
             2,
             64,
             Some(pool),
+            &goose_exec::FastPathSwitches::default(),
         )
     };
     let pool = MemoryPool::unbounded();

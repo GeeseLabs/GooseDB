@@ -42,7 +42,7 @@ def main() -> None:
     parser.add_argument(
         "--sql-dir",
         type=Path,
-        default=Path(__file__).resolve().parents[2] / "crates/goose-io/src/sample/tpch_sql",
+        default=Path(__file__).resolve().parents[2] / "crates/goose-sample/src/tpch_sql",
         help="Directory containing q01.sql..q22.sql",
     )
     parser.add_argument(
