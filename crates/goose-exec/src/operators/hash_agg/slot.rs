@@ -53,20 +53,22 @@ use crate::operators::ordering::sql_cmp_f64;
 /// only the local top-K per partition in partial-state format) without materializing
 /// `RollupOutput` or a `SharedCte`; upper levels `complete_levels..` cascade from the
 /// prefix level and emit raw partial states directly to the downstream `HashAgg(Final)`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct RollupPruneSpec {
     /// Finalized aggregate output schema (`[group_keys..., finalized_aggs...]`, with exact
     /// `ColumnId`s) so `window_exprs` can be evaluated against finalized complete-level rows.
     pub final_schema: goose_ir::Schema,
     /// Number of leading rollup levels (`0..complete_levels`) complete on each worker.
+    #[rkyv(with = goose_ir::rkyv_ext::UsizeAsU64)]
     pub complete_levels: usize,
     /// Inclusive prefix ranking window expressions (`Rank`, `DenseRank`, or `RowNumber`).
     pub window_exprs: Vec<goose_ir::WindowExpr>,
     /// Non-zero per-partition rank bound (`rk <= partition_limit`).
+    #[rkyv(with = goose_ir::rkyv_ext::UsizeAsU64)]
     pub partition_limit: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub enum HashAggMode {
     /// Partial-state output still needs the SQL result types to merge widened states.
     RollupPartial(Vec<DataType>),

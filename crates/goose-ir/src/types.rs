@@ -26,7 +26,18 @@ pub use self::temporal::*;
 use crate::error::IrError;
 
 /// Logical data types supported by the Goose IR and execution engine.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+)]
 pub enum DataType {
     Boolean,
     Int32,
@@ -206,7 +217,20 @@ impl DataType {
 /// `ColumnId::UNBOUND` (`ColumnId(0)`) denotes an unbound / hand-constructed expression or field
 /// that falls back to `(qualifier, name)` lookup. Bound columns minted by `SqlBinder`,
 /// `DataFrame`, and optimizer rules always carry non-zero `ColumnId`s.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Default,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+)]
 pub struct ColumnId(pub u32);
 
 impl ColumnId {
@@ -298,7 +322,7 @@ impl ColumnKey {
 }
 
 /// A column field inside a `Schema`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct Field {
     pub id: Option<ColumnId>,
     pub qualifier: Option<String>,
@@ -375,7 +399,9 @@ impl Field {
 }
 
 /// Ordered collection of column fields describing a relation's rows.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, Default, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
 pub struct Schema {
     pub fields: Vec<Field>,
 }
@@ -585,7 +611,7 @@ pub fn canonical_f64_bits(v: f64) -> u64 {
 macro_rules! impl_ordered_float {
     ($Name:ident, $Float:ty, $canon:ident, $doc:literal) => {
         #[doc = $doc]
-        #[derive(Debug, Clone, Copy)]
+        #[derive(Debug, Clone, Copy, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
         pub struct $Name(pub $Float);
 
         impl $Name {
@@ -680,14 +706,14 @@ fn cmp_integer_f64(a: i128, b: f64) -> Option<Ordering> {
 }
 
 /// Typed scalar literal value used in IR expressions, tests, and constants.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub enum ScalarValue {
     Boolean(bool),
     Int32(i32),
     Int64(i64),
     Float32(f32),
     Float64(f64),
-    Decimal128(i128, u8, i8),
+    Decimal128(#[rkyv(with = rkyv::with::AsBox)] i128, u8, i8),
     Utf8(String),
     Date32(i32),
     TimestampMicros(i64),

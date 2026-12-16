@@ -24,7 +24,9 @@ use crate::decimal;
 use crate::display::CteLabels;
 use crate::types::OrderedF64;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
 pub enum WindowFunc {
     RowNumber,
     Rank,
@@ -70,12 +72,16 @@ impl WindowFunc {
         })
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
 pub enum WindowFrameUnits {
     Rows,
     Range,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
 pub enum RangeOffset {
     Exact(i128, i8),
     Float(OrderedF64),
@@ -114,7 +120,9 @@ impl RangeOffset {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
 pub enum WindowFrameBound {
     UnboundedPreceding,
     Preceding(u64),
@@ -138,7 +146,9 @@ impl WindowFrameBound {
         matches!(self, Self::Preceding(_) | Self::RangePreceding(_))
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
 pub struct WindowFrame {
     pub units: WindowFrameUnits,
     pub start: WindowFrameBound,
@@ -192,7 +202,7 @@ impl WindowFrame {
 use std::hash::Hash;
 use std::hash::Hasher;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct WindowExpr {
     pub func: WindowFunc,
     pub args: Vec<Expr>,

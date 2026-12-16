@@ -29,7 +29,7 @@ pub const MAX_TENANT_WEIGHT: u32 = 10_000;
 pub const MAX_TENANT_ID_LEN: usize = 128;
 
 /// Trusted scheduling identity. The default identity needs no heap storage.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct TenantTag {
     id: Option<Arc<str>>,
     weight: u32,

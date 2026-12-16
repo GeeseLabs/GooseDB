@@ -26,7 +26,9 @@ use crate::types::Field;
 use crate::types::ScalarValue;
 use crate::types::Schema;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, Default, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
 pub enum SinkFormat {
     #[default]
     Parquet,
@@ -146,7 +148,18 @@ mod sink_format_tests {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Default,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+)]
 pub enum SinkWriteMode {
     #[default]
     Overwrite,
@@ -175,7 +188,18 @@ impl SinkWriteMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Default,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+)]
 pub enum ParquetEncoderProfile {
     FastQuery,
     #[default]
@@ -206,14 +230,16 @@ impl ParquetEncoderProfile {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, Default, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
 pub struct ColumnWriteOptions {
     pub encoding: Option<String>,
     pub compression: Option<String>,
 }
 
 /// Publication authority and immutable base selected by the SQL catalog at bind time.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct IcebergCatalogWrite {
     pub warehouse: String,
     pub namespace: Vec<String>,
@@ -223,7 +249,9 @@ pub struct IcebergCatalogWrite {
 }
 
 /// Logical types that share their execution representation with another Iceberg type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
 pub enum IcebergTemporalType {
     Time,
     Timestamp,
@@ -249,7 +277,9 @@ impl IcebergTemporalType {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, Default, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
 pub struct SinkOptions {
     /// A named SQL table bound to an explicit LOCATION follows that path across writes.
     pub explicit_location: bool,
@@ -262,19 +292,23 @@ pub struct SinkOptions {
     /// Identity of the table that supplied the inherited spec.
     pub iceberg_base_table_uuid: Option<Box<str>>,
     /// Explicit declarations and inherited types. An inferred timestamp has no entry.
+    #[rkyv(with = crate::rkyv_ext::UniqueBTreeMap)]
     pub iceberg_temporal_columns: BTreeMap<String, IcebergTemporalType>,
     pub profile: ParquetEncoderProfile,
     pub target_row_group_bytes: Option<u64>,
     pub target_column_chunk_bytes: Option<u64>,
     pub max_file_size_bytes: Option<u64>,
+    #[rkyv(with = rkyv::with::Map<crate::rkyv_ext::UsizeAsU64>)]
     pub row_group_rows: Option<usize>,
     pub compression: Option<String>,
+    #[rkyv(with = crate::rkyv_ext::UniqueBTreeMap)]
     pub column_options: BTreeMap<String, ColumnWriteOptions>,
     /// Table selected inside a Goose container by COPY. Catalog writes use SinkSpec::table_name.
     pub goose_table: Option<String>,
     /// Iceberg format version when `SinkFormat::Iceberg` (None defaults to v3; supports 2 or 3).
     pub format_version: Option<u8>,
     /// Driver-specific options for a registered custom format.
+    #[rkyv(with = crate::rkyv_ext::UniqueBTreeMap)]
     pub format_options: BTreeMap<String, String>,
 }
 
@@ -413,7 +447,7 @@ impl SinkOptions {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct SinkSpec {
     pub target_path: String,
     pub table_name: Option<String>,
@@ -483,7 +517,19 @@ impl SinkSpec {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+)]
 pub enum JoinType {
     /// Append an EXISTS result to each probe row.
     LeftMark,
@@ -565,7 +611,7 @@ impl JoinType {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct SortExpr {
     pub expr: Expr,
     pub asc: bool,
@@ -582,7 +628,7 @@ impl SortExpr {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub enum Partitioning {
     Single,
     RoundRobin(usize),
@@ -591,7 +637,9 @@ pub enum Partitioning {
 }
 
 /// Whether an as-of join retains rows with no qualifying match.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
 pub enum AsofJoinType {
     Inner,
     Left,
@@ -607,7 +655,9 @@ impl From<AsofJoinType> for JoinType {
 }
 
 /// The comparison between left and right times in an as-of join.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
 pub enum AsofMatchOp {
     GtEq,
     Gt,
@@ -642,7 +692,7 @@ impl AsofMatchOp {
 
 /// Advisory membership from a completed exchange. An exact set is indexed from a
 /// word-aligned signed base; a Bloom set hashes every key into a power-of-two ring.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct ScanKeySet {
     pub slot: usize,
     pub base: i64,
@@ -652,7 +702,7 @@ pub struct ScanKeySet {
 }
 
 /// Pure IR table scan specification independent of any storage or I/O runtime.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct TableScanSpec {
     pub table_name: String,
     pub schema: Schema,
@@ -660,6 +710,7 @@ pub struct TableScanSpec {
     pub filters: Vec<Expr>,
     /// At most one conjunctive membership per scan column slot.
     pub key_sets: Vec<ScanKeySet>,
+    #[rkyv(with = rkyv::with::Map<crate::rkyv_ext::UsizeAsU64>)]
     pub limit: Option<usize>,
 }
 
@@ -695,7 +746,9 @@ impl TableScanSpec {
 }
 
 /// Relational logical algebra node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
 pub enum SetOp {
     Intersect,
     Except,

@@ -32,3 +32,4 @@ workspace = true
 exn = { workspace = true }
 goose-ir = { workspace = true }
 macroweave = { workspace = true }
+rkyv = { workspace = true }

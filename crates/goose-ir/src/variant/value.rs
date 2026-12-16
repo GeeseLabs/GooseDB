@@ -30,9 +30,52 @@ use super::path::VariantPath;
 use crate::error::IrError;
 use crate::types::write_date32;
 
+/// Validates serialized Variant payloads during `rkyv` deserialization so an invalid
+/// `VariantValue` cannot be constructed from untrusted wire bytes.
+struct ValidatedVariantBytes;
+
+impl rkyv::with::ArchiveWith<Box<[u8]>> for ValidatedVariantBytes {
+    type Archived = rkyv::Archived<Box<[u8]>>;
+    type Resolver = <Box<[u8]> as rkyv::Archive>::Resolver;
+
+    fn resolve_with(field: &Box<[u8]>, resolver: Self::Resolver, out: rkyv::Place<Self::Archived>) {
+        rkyv::Archive::resolve(field, resolver, out);
+    }
+}
+
+impl<S> rkyv::with::SerializeWith<Box<[u8]>, S> for ValidatedVariantBytes
+where
+    S: rkyv::rancor::Fallible + rkyv::ser::Allocator + rkyv::ser::Writer + ?Sized,
+{
+    fn serialize_with(field: &Box<[u8]>, serializer: &mut S) -> Result<Self::Resolver, S::Error> {
+        rkyv::Serialize::serialize(field, serializer)
+    }
+}
+
+impl<D> rkyv::with::DeserializeWith<rkyv::Archived<Box<[u8]>>, Box<[u8]>, D>
+    for ValidatedVariantBytes
+where
+    D: rkyv::rancor::Fallible + ?Sized,
+    D::Error: rkyv::rancor::Source,
+{
+    fn deserialize_with(
+        field: &rkyv::Archived<Box<[u8]>>,
+        _: &mut D,
+    ) -> Result<Box<[u8]>, D::Error> {
+        VariantValue::from_bytes(field.as_ref())
+            .map(|value| value.bytes)
+            .map_err(|_| {
+                <D::Error as rkyv::rancor::Source>::new(crate::rkyv_ext::WireDecodeError(
+                    "Invalid Variant wire bytes",
+                ))
+            })
+    }
+}
+
 /// Self-contained owned binary `Variant` buffer whose trailing 8 bytes store the root [`Entry`].
-#[derive(Clone)]
+#[derive(Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct VariantValue {
+    #[rkyv(with = ValidatedVariantBytes)]
     bytes: Box<[u8]>,
 }
 

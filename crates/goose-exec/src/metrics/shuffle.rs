@@ -23,14 +23,37 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+)]
 pub struct ShuffleEdge {
     pub exchange: u64,
     pub sender: Option<u32>,
     pub receiver: Option<u32>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+)]
 #[repr(u8)]
 pub enum ShuffleMetric {
     EncodedFrames,
@@ -229,9 +252,10 @@ fn admit<T>(edges: &BTreeMap<ShuffleEdge, T>, edge: ShuffleEdge) -> bool {
             < PER_EXCHANGE
 }
 
-#[derive(Default, Debug, Clone)]
+#[derive(Default, Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct OmittedEdges {
     // Keep the k smallest consistent hashes for a mergeable distinct count.
+    #[rkyv(with = goose_ir::rkyv_ext::UniqueBTreeSet)]
     pub(crate) smallest: BTreeSet<u64>,
     pub(crate) approximate: bool,
 }
@@ -269,11 +293,83 @@ impl OmittedEdges {
     }
 }
 
-#[derive(Debug, Default, Clone)]
+/// Serializes `BTreeMap<ShuffleEdge, ShuffleCounters>` as nested vecs and rejects duplicate
+/// edges or metrics on decode.
+struct ShuffleEdgesWire;
+
+impl rkyv::with::ArchiveWith<BTreeMap<ShuffleEdge, ShuffleCounters>> for ShuffleEdgesWire {
+    type Archived = rkyv::Archived<Vec<(ShuffleEdge, Vec<(ShuffleMetric, u64)>)>>;
+    type Resolver = <Vec<(ShuffleEdge, Vec<(ShuffleMetric, u64)>)> as rkyv::Archive>::Resolver;
+
+    fn resolve_with(
+        field: &BTreeMap<ShuffleEdge, ShuffleCounters>,
+        resolver: Self::Resolver,
+        out: rkyv::Place<Self::Archived>,
+    ) {
+        rkyv::vec::ArchivedVec::resolve_from_len(field.len(), resolver, out);
+    }
+}
+
+impl<S> rkyv::with::SerializeWith<BTreeMap<ShuffleEdge, ShuffleCounters>, S> for ShuffleEdgesWire
+where
+    S: rkyv::rancor::Fallible + rkyv::ser::Allocator + rkyv::ser::Writer + ?Sized,
+{
+    fn serialize_with(
+        field: &BTreeMap<ShuffleEdge, ShuffleCounters>,
+        serializer: &mut S,
+    ) -> Result<Self::Resolver, S::Error> {
+        let entries: Vec<(ShuffleEdge, Vec<(ShuffleMetric, u64)>)> = field
+            .iter()
+            .map(|(edge, counters)| (*edge, counters.iter().map(|(&m, &v)| (m, v)).collect()))
+            .collect();
+        rkyv::Serialize::serialize(&entries, serializer)
+    }
+}
+
+impl<D>
+    rkyv::with::DeserializeWith<
+        rkyv::Archived<Vec<(ShuffleEdge, Vec<(ShuffleMetric, u64)>)>>,
+        BTreeMap<ShuffleEdge, ShuffleCounters>,
+        D,
+    > for ShuffleEdgesWire
+where
+    D: rkyv::rancor::Fallible + ?Sized,
+    D::Error: rkyv::rancor::Source,
+{
+    fn deserialize_with(
+        field: &rkyv::Archived<Vec<(ShuffleEdge, Vec<(ShuffleMetric, u64)>)>>,
+        deserializer: &mut D,
+    ) -> Result<BTreeMap<ShuffleEdge, ShuffleCounters>, D::Error> {
+        let entries: Vec<(ShuffleEdge, Vec<(ShuffleMetric, u64)>)> =
+            rkyv::Deserialize::deserialize(field, deserializer)?;
+        let mut edges = BTreeMap::new();
+        for (edge, pairs) in entries {
+            let mut counters = ShuffleCounters::new();
+            for (metric, value) in pairs {
+                if counters.insert(metric, value).is_some() {
+                    return Err(<D::Error as rkyv::rancor::Source>::new(
+                        goose_ir::rkyv_ext::WireDecodeError("Duplicate shuffle metric"),
+                    ));
+                }
+            }
+            if edges.insert(edge, counters).is_some() {
+                return Err(<D::Error as rkyv::rancor::Source>::new(
+                    goose_ir::rkyv_ext::WireDecodeError("Duplicate shuffle edge"),
+                ));
+            }
+        }
+        Ok(edges)
+    }
+}
+
+#[derive(Debug, Default, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct ShuffleProfile {
+    #[rkyv(with = ShuffleEdgesWire)]
     pub edges: BTreeMap<ShuffleEdge, ShuffleCounters>,
+    #[rkyv(with = goose_ir::rkyv_ext::UniqueBTreeMap)]
     pub omitted: ShuffleCounters,
     pub omitted_edges: OmittedEdges,
+    #[rkyv(with = rkyv::with::Skip)]
     pub prior_attempt_missing: bool,
 }
 

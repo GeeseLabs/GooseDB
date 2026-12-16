@@ -74,7 +74,7 @@ pub const DEFAULT_FETCH_BATCH_BYTES: u32 = 4 * 1024 * 1024;
 pub const MAX_PIPELINED_WAIT_MS: u64 = 50;
 
 /// Status returned with a `FetchChunk` response.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub enum FetchStatus {
     /// Returned chunks (possibly empty if clipped) and more data remains within the requested
     /// slice.
@@ -111,7 +111,7 @@ impl FetchStatus {
 }
 
 /// Request to fetch framed chunks from one producer's partition byte range.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct FetchChunkRequest {
     pub job_id: u64,
     pub exchange_id: u64,
@@ -164,7 +164,7 @@ pub struct LocalFetchResponse {
 }
 
 /// Compact per-producer partition offset/length table reported once per stage (`P x 8B`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct CompactPartitionTable {
     pub attempt_id: u64,
     pub producer_id: u32,

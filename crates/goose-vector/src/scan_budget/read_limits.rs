@@ -19,9 +19,12 @@ use std::sync::Arc;
 use crate::io_scheduler::WeightedIoLimiter;
 
 /// Limits for one query on one worker. An absent limit inherits host admission.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
 pub struct ReadLimits {
     pub max_inflight: Option<NonZeroU32>,
+    #[rkyv(with = goose_ir::rkyv_ext::UniqueBTreeMap)]
     pub stores: BTreeMap<String, NonZeroU32>,
 }
 

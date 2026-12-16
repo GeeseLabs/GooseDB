@@ -20,14 +20,16 @@ use crate::DataType;
 use crate::IrError;
 
 /// The source and partition field names are independent in an Iceberg spec.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct PartitionConfig {
     pub source_col: String,
     pub partition_field_name: String,
     pub transform: PartitionTransform,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
 pub enum PartitionTransform {
     Identity,
     Year,

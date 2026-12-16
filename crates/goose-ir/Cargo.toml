@@ -29,4 +29,5 @@ workspace = true
 
 [dependencies]
 hashcrew = { workspace = true }
+rkyv = { workspace = true }
 stacksafe = { workspace = true }

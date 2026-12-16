@@ -21,7 +21,7 @@ use std::sync::atomic::Ordering;
 use super::ScanByteBudget;
 
 /// A scan contributes once even when pruning leaves no ranges for this shard.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct ScanInventory {
     pub scans: u64,
     pub bytes: Option<u64>,
@@ -43,7 +43,7 @@ impl ScanInventory {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct ShardSnapshot {
     pub stage: u64,
     pub shard: u64,
@@ -52,7 +52,7 @@ pub struct ShardSnapshot {
     pub completed: u64,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct WorkerScanSnapshot {
     pub cpu: Option<(u64, u64)>,
     pub counters: [u64; 5],

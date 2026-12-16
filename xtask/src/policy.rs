@@ -92,8 +92,8 @@ fn dependencies(package: &Package) -> Result<(), String> {
             "rkyv",
             "zstd",
         ]),
-        "goose-ir" => Some(&["hashcrew", "stacksafe"]),
-        "goose-vector" => Some(&["goose-ir", "exn", "macroweave"]),
+        "goose-ir" => Some(&["hashcrew", "rkyv", "stacksafe"]),
+        "goose-vector" => Some(&["goose-ir", "exn", "macroweave", "rkyv"]),
         "goose-function" => Some(&["goose-ir", "goose-vector", "exn", "regex", "stacksafe"]),
         "goose-optimizer" => Some(&["goose-function", "goose-ir", "goose-vector", "stacksafe"]),
         "goose-sql" => Some(&[
@@ -113,6 +113,7 @@ fn dependencies(package: &Package) -> Result<(), String> {
             "exn",
             "fastant",
             "parking_lot",
+            "rkyv",
             "stacksafe",
         ]),
         "goose-dataframe" => Some(&[

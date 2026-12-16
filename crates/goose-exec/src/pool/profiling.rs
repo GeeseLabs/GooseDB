@@ -26,7 +26,7 @@ use super::DriverBlock;
 use super::ScopeTask;
 
 /// Per-tenant driver counters captured in a worker slot snapshot.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct DriverUsage {
     pub tenant: String,
     pub weight: u32,

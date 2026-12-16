@@ -38,7 +38,7 @@ enum State {
 }
 
 /// First-to-last completion spread of one parallel scope. Driver IDs are local to that scope.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct DriverSkew {
     pub span_ns: u64,
     pub last_driver: u64,
@@ -52,14 +52,18 @@ pub struct DriverSkew {
 /// - `os_off_cpu_ns` captures off-CPU wall time while in `Running` outside explicit `Wait` guards
 ///   (OS scheduler preemption, mutex contention, and any page faults). Local table scans use
 ///   `pread` (not `mmap`) and are attributed to `scan_io_ns`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
 pub struct RestBreakdown {
+    #[rkyv(with = rkyv::with::Skip)]
     pub rpc_overhead_ns: u64,
     pub stage_setup_ns: u64,
     pub scan_io_ns: u64,
     pub pool_queue_wait_ns: u64,
     pub os_off_cpu_ns: u64,
     pub exchange_finish_ns: u64,
+    #[rkyv(with = rkyv::with::Skip)]
     pub residual_ns: u64,
 }
 
@@ -87,7 +91,9 @@ impl RestBreakdown {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
 pub struct Sample {
     /// Execution CPU, input wait, credit wait and spill wait on the sampled path.
     pub phases: [u64; 4],

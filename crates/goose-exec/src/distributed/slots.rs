@@ -50,7 +50,7 @@ pub(super) fn worker_memory_budget(stage_memory_bytes: Option<usize>) -> Option<
 
 pub(crate) const EVENT_HISTORY: usize = 4096;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 #[repr(u8)]
 pub enum SlotAction {
     Requested = 1,
@@ -62,22 +62,7 @@ pub enum SlotAction {
     StageRetired = 7,
 }
 
-impl SlotAction {
-    pub(super) fn decode(value: u8) -> Option<Self> {
-        match value {
-            1 => Some(Self::Requested),
-            2 => Some(Self::Granted),
-            3 => Some(Self::Released),
-            4 => Some(Self::Withdrawn),
-            5 => Some(Self::Started),
-            6 => Some(Self::StagePublished),
-            7 => Some(Self::StageRetired),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct SlotEvent {
     pub sequence: u64,
     pub elapsed_ns: u64,
@@ -90,7 +75,7 @@ pub struct SlotEvent {
     pub pending: usize,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct SlotSnapshot {
     pub occupied: usize,
     pub pending: usize,
