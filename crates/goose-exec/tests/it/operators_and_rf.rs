@@ -291,13 +291,12 @@ fn test_exact_filter_stripping_and_filter_only_column_pruning() {
         Field::new("id", DataType::Int32, false),
         Field::new("price", DataType::Int64, false),
     ]);
-    let make_plan = |tbl: &str, pred: Expr| {
+    let make_plan = |tbl: &str, pred: Expr, scan_filters: Vec<Expr>| {
+        let mut spec = TableScanSpec::new(tbl, schema.clone());
+        spec.filters = scan_filters;
         goose_ir::test_support::bind_test_plan(LogicalPlan::Project {
             input: Box::new(LogicalPlan::Filter {
-                input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
-                    tbl,
-                    schema.clone(),
-                ))),
+                input: Box::new(LogicalPlan::TableScan(spec)),
                 predicate: pred,
             }),
             exprs: vec![col("id"), col("price")],
@@ -305,8 +304,13 @@ fn test_exact_filter_stripping_and_filter_only_column_pruning() {
         })
     };
 
+    let exact_scan_filters = goose_ir::split_conjunction(pred_exact.clone());
     let phys_pq = PhysicalPlanner::new(&cfg, &cat)
-        .plan(&make_plan("items_pq", pred_exact.clone()))
+        .plan(&make_plan(
+            "items_pq",
+            pred_exact.clone(),
+            exact_scan_filters.clone(),
+        ))
         .unwrap();
     let tree_pq = phys_pq.display_tree();
     assert!(
@@ -319,7 +323,7 @@ fn test_exact_filter_stripping_and_filter_only_column_pruning() {
     );
 
     let phys_mem = PhysicalPlanner::new(&cfg, &cat)
-        .plan(&make_plan("items_mem", pred_exact))
+        .plan(&make_plan("items_mem", pred_exact, exact_scan_filters))
         .unwrap();
     assert!(
         phys_mem.display_tree().contains("FilterExec"),
@@ -349,8 +353,13 @@ fn test_exact_filter_stripping_and_filter_only_column_pruning() {
             right: Box::new(lit(ScalarValue::Int64(400))),
             data_type: DataType::Boolean,
         });
+    let partial_scan_filters = vec![col("cat").eq(lit(ScalarValue::Utf8("A".into())))];
     let phys_part = PhysicalPlanner::new(&cfg, &cat)
-        .plan(&make_plan("items_pq", pred_partial.clone()))
+        .plan(&make_plan(
+            "items_pq",
+            pred_partial.clone(),
+            partial_scan_filters.clone(),
+        ))
         .unwrap();
     let tree_part = phys_part.display_tree();
     assert!(
@@ -362,7 +371,7 @@ fn test_exact_filter_stripping_and_filter_only_column_pruning() {
         "Filter-only exact column `cat` must still be pruned:\n{tree_part}"
     );
     let phys_part_mem = PhysicalPlanner::new(&cfg, &cat)
-        .plan(&make_plan("items_mem", pred_partial))
+        .plan(&make_plan("items_mem", pred_partial, partial_scan_filters))
         .unwrap();
     let (bp1, _) = execute_physical_plan(&phys_part, &ExecutionContext::local(&cfg, &cat)).unwrap();
     let (bp2, _) =
@@ -373,14 +382,15 @@ fn test_exact_filter_stripping_and_filter_only_column_pruning() {
 
     // 3. Zero-column projection with exact filter: SELECT COUNT(*) FROM items_pq WHERE cat = 'A'
     let cnt_schema = Schema::new(vec![Field::new("COUNT(*)", DataType::Int64, false)]);
+    let cat_eq_a = col("cat").eq(lit(ScalarValue::Utf8("A".into())));
+    let mut cnt_spec = TableScanSpec::new("items_pq", schema);
+    cnt_spec.filters = vec![cat_eq_a.clone()];
     let plan_cnt = LogicalPlan::Aggregate {
         grouping_sets: vec![],
         default_groups: vec![],
         input: Box::new(LogicalPlan::Filter {
-            input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
-                "items_pq", schema,
-            ))),
-            predicate: col("cat").eq(lit(ScalarValue::Utf8("A".into()))),
+            input: Box::new(LogicalPlan::TableScan(cnt_spec)),
+            predicate: cat_eq_a,
         }),
         group_exprs: vec![],
         aggr_exprs: vec![count_star()],
