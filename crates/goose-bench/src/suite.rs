@@ -357,19 +357,10 @@ pub fn generate_or_load_dataset(
     let users_batch = RowVector::new_with_rows(
         Arc::new(users_schema.clone()),
         vec![
-            Arc::new(
-                Vector::from_scalars(&DataType::Int64, &u_id).map_err(BenchError::from_vector)?,
-            ),
-            Arc::new(
-                Vector::from_scalars(&DataType::Utf8, &u_seg).map_err(BenchError::from_vector)?,
-            ),
-            Arc::new(
-                Vector::from_scalars(&DataType::Utf8, &u_ctry).map_err(BenchError::from_vector)?,
-            ),
-            Arc::new(
-                Vector::from_scalars(&DataType::Boolean, &u_blk)
-                    .map_err(BenchError::from_vector)?,
-            ),
+            Vector::from_scalars(&DataType::Int64, &u_id).map_err(BenchError::from_vector)?,
+            Vector::from_scalars(&DataType::Utf8, &u_seg).map_err(BenchError::from_vector)?,
+            Vector::from_scalars(&DataType::Utf8, &u_ctry).map_err(BenchError::from_vector)?,
+            Vector::from_scalars(&DataType::Boolean, &u_blk).map_err(BenchError::from_vector)?,
         ],
         user_count,
     )
@@ -387,10 +378,10 @@ pub fn generate_or_load_dataset(
     let blocked_len = blocked_ids.len();
     let blocked_batch = RowVector::new_with_rows(
         Arc::new(blocked_schema.clone()),
-        vec![Arc::new(
+        vec![
             Vector::from_scalars(&DataType::Int64, &blocked_ids)
                 .map_err(BenchError::from_vector)?,
-        )],
+        ],
         blocked_len,
     )
     .map_err(BenchError::from_vector)?;
@@ -433,16 +424,9 @@ pub fn generate_or_load_dataset(
     let skus_batch = RowVector::new_with_rows(
         Arc::new(skus_schema.clone()),
         vec![
-            Arc::new(
-                Vector::from_scalars(&DataType::Int64, &s_id).map_err(BenchError::from_vector)?,
-            ),
-            Arc::new(
-                Vector::from_scalars(&DataType::Utf8, &s_cat).map_err(BenchError::from_vector)?,
-            ),
-            Arc::new(
-                Vector::from_scalars(&DataType::Float64, &s_cost)
-                    .map_err(BenchError::from_vector)?,
-            ),
+            Vector::from_scalars(&DataType::Int64, &s_id).map_err(BenchError::from_vector)?,
+            Vector::from_scalars(&DataType::Utf8, &s_cat).map_err(BenchError::from_vector)?,
+            Vector::from_scalars(&DataType::Float64, &s_cost).map_err(BenchError::from_vector)?,
         ],
         sku_count,
     )
@@ -542,54 +526,22 @@ pub fn generate_or_load_dataset(
         let batch = RowVector::new_with_rows(
             Arc::new(fact_schema.clone()),
             vec![
-                Arc::new(
-                    Vector::from_scalars(&DataType::Int64, &f_eid)
-                        .map_err(BenchError::from_vector)?,
-                ),
-                Arc::new(
-                    Vector::from_scalars(&DataType::Int64, &f_uid)
-                        .map_err(BenchError::from_vector)?,
-                ),
-                Arc::new(
-                    Vector::from_scalars(&DataType::Int64, &f_sid)
-                        .map_err(BenchError::from_vector)?,
-                ),
-                Arc::new(
-                    Vector::from_scalars(&DataType::Utf8, &f_reg)
-                        .map_err(BenchError::from_vector)?,
-                ),
-                Arc::new(
-                    Vector::from_scalars(&DataType::Utf8, &f_st)
-                        .map_err(BenchError::from_vector)?,
-                ),
-                Arc::new(
-                    Vector::from_scalars(&DataType::Utf8, &f_merch)
-                        .map_err(BenchError::from_vector)?,
-                ),
-                Arc::new(
-                    Vector::from_scalars(&DataType::Date32, &f_dt)
-                        .map_err(BenchError::from_vector)?,
-                ),
-                Arc::new(
-                    Vector::from_scalars(&DataType::Int64, &f_qty)
-                        .map_err(BenchError::from_vector)?,
-                ),
-                Arc::new(
-                    Vector::from_scalars(&DataType::Float64, &f_price)
-                        .map_err(BenchError::from_vector)?,
-                ),
-                Arc::new(
-                    Vector::from_scalars(&DataType::Float64, &f_disc)
-                        .map_err(BenchError::from_vector)?,
-                ),
-                Arc::new(
-                    Vector::from_scalars(&DataType::Float64, &f_tax)
-                        .map_err(BenchError::from_vector)?,
-                ),
-                Arc::new(
-                    Vector::from_scalars(&DataType::Variant, &f_var)
-                        .map_err(BenchError::from_vector)?,
-                ),
+                Vector::from_scalars(&DataType::Int64, &f_eid).map_err(BenchError::from_vector)?,
+                Vector::from_scalars(&DataType::Int64, &f_uid).map_err(BenchError::from_vector)?,
+                Vector::from_scalars(&DataType::Int64, &f_sid).map_err(BenchError::from_vector)?,
+                Vector::from_scalars(&DataType::Utf8, &f_reg).map_err(BenchError::from_vector)?,
+                Vector::from_scalars(&DataType::Utf8, &f_st).map_err(BenchError::from_vector)?,
+                Vector::from_scalars(&DataType::Utf8, &f_merch).map_err(BenchError::from_vector)?,
+                Vector::from_scalars(&DataType::Date32, &f_dt).map_err(BenchError::from_vector)?,
+                Vector::from_scalars(&DataType::Int64, &f_qty).map_err(BenchError::from_vector)?,
+                Vector::from_scalars(&DataType::Float64, &f_price)
+                    .map_err(BenchError::from_vector)?,
+                Vector::from_scalars(&DataType::Float64, &f_disc)
+                    .map_err(BenchError::from_vector)?,
+                Vector::from_scalars(&DataType::Float64, &f_tax)
+                    .map_err(BenchError::from_vector)?,
+                Vector::from_scalars(&DataType::Variant, &f_var)
+                    .map_err(BenchError::from_vector)?,
             ],
             take,
         )
@@ -1837,7 +1789,7 @@ mod signature_tests {
     fn signature(rows: &[(i64, f64)], bound_amount: bool) -> ResultSignature {
         let schema = Arc::new(schema());
         let column = |data_type: &DataType, values: Vec<ScalarValue>| {
-            Arc::new(Vector::from_scalars(data_type, &values).unwrap())
+            Vector::from_scalars(data_type, &values).unwrap()
         };
         let batch = RowVector::new(
             Arc::clone(&schema),

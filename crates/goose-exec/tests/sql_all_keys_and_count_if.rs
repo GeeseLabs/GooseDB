@@ -76,7 +76,7 @@ fn batches(chunk: usize) -> Vec<RowVector> {
                 .enumerate()
                 .map(|(c, field)| {
                     let values: Vec<_> = chunk.iter().map(|row| row[c].clone()).collect();
-                    Arc::new(Vector::from_scalars(&field.data_type, &values).unwrap())
+                    Vector::from_scalars(&field.data_type, &values).unwrap()
                 })
                 .collect();
             RowVector::new(Arc::clone(&schema), columns).unwrap()

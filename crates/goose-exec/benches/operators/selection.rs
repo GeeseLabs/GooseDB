@@ -79,32 +79,32 @@ fn wide_batches(schema: &Arc<Schema>, num_batches: usize) -> Vec<RowVector> {
     let batch = RowVector::new(
         Arc::clone(schema),
         vec![
-            Arc::new(Vector::Flat(FlatVector::Int64 {
+            Vector::Flat(FlatVector::Int64 {
                 values: AlignedBuffer::from_slice(&k),
                 nulls: None,
-            })),
-            Arc::new(Vector::Flat(FlatVector::Int64 {
+            }),
+            Vector::Flat(FlatVector::Int64 {
                 values: AlignedBuffer::from_slice(&pred),
                 nulls: None,
-            })),
-            Arc::new(Vector::Flat(FlatVector::Int64 {
+            }),
+            Vector::Flat(FlatVector::Int64 {
                 values: AlignedBuffer::from_slice(&v),
                 nulls: None,
-            })),
-            Arc::new(Vector::Flat(p1.finish())),
-            Arc::new(Vector::Flat(p2.finish())),
-            Arc::new(Vector::Flat(FlatVector::Int64 {
+            }),
+            Vector::Flat(p1.finish()),
+            Vector::Flat(p2.finish()),
+            Vector::Flat(FlatVector::Int64 {
                 values: AlignedBuffer::from_slice(&p3),
                 nulls: None,
-            })),
-            Arc::new(Vector::Flat(FlatVector::Int64 {
+            }),
+            Vector::Flat(FlatVector::Int64 {
                 values: AlignedBuffer::from_slice(&p4),
                 nulls: None,
-            })),
-            Arc::new(Vector::Flat(FlatVector::Int64 {
+            }),
+            Vector::Flat(FlatVector::Int64 {
                 values: AlignedBuffer::from_slice(&p5),
                 nulls: None,
-            })),
+            }),
         ],
     )
     .unwrap();
@@ -211,9 +211,7 @@ fn semi_join_hash_agg(bencher: Bencher, pct: i64) {
     let dim_vals: Vec<ScalarValue> = (0..pct).map(ScalarValue::Int64).collect();
     let dim_batch = RowVector::new(
         Arc::clone(&dim_schema),
-        vec![Arc::new(
-            Vector::from_scalars(&DataType::Int64, &dim_vals).unwrap(),
-        )],
+        vec![Vector::from_scalars(&DataType::Int64, &dim_vals).unwrap()],
     )
     .unwrap();
     let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([

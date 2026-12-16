@@ -807,84 +807,72 @@ mod tests {
         let batch = RowVector::new(
             Arc::clone(&in_schema),
             vec![
-                Arc::new(
-                    Vector::from_scalars(
-                        &DataType::Int64,
-                        &[
-                            ScalarValue::Int64(1),
-                            ScalarValue::Int64(1),
-                            ScalarValue::Int64(2),
-                            ScalarValue::Int64(2),
-                            ScalarValue::Int64(3),
-                        ],
-                    )
-                    .unwrap(),
-                ),
-                Arc::new(
-                    Vector::from_scalars(
-                        &DataType::Decimal(27, 2),
-                        &[
-                            ScalarValue::Decimal128(12345, 27, 2),
-                            ScalarValue::Decimal128(-5000, 27, 2),
-                            ScalarValue::Decimal128(huge, 27, 2),
-                            ScalarValue::Null(DataType::Decimal(27, 2)),
-                            ScalarValue::Null(DataType::Decimal(27, 2)),
-                        ],
-                    )
-                    .unwrap(),
-                ),
-                Arc::new(
-                    Vector::from_scalars(
-                        &DataType::Int64,
-                        &[
-                            ScalarValue::Int64(10),
-                            ScalarValue::Int64(-40),
-                            ScalarValue::Null(DataType::Int64),
-                            ScalarValue::Int64(7),
-                            ScalarValue::Null(DataType::Int64),
-                        ],
-                    )
-                    .unwrap(),
-                ),
-                Arc::new(
-                    Vector::from_scalars(
-                        &DataType::Float64,
-                        &[
-                            ScalarValue::Float64(1.5),
-                            ScalarValue::Float64(2.5),
-                            ScalarValue::Null(DataType::Float64),
-                            ScalarValue::Float64(-3.0),
-                            ScalarValue::Null(DataType::Float64),
-                        ],
-                    )
-                    .unwrap(),
-                ),
-                Arc::new(
-                    Vector::from_scalars(
-                        &DataType::Utf8,
-                        &[
-                            ScalarValue::Utf8("b".into()),
-                            ScalarValue::Utf8("a".into()),
-                            ScalarValue::Null(DataType::Utf8),
-                            ScalarValue::Utf8("z".into()),
-                            ScalarValue::Null(DataType::Utf8),
-                        ],
-                    )
-                    .unwrap(),
-                ),
-                Arc::new(
-                    Vector::from_scalars(
-                        &DataType::Boolean,
-                        &[
-                            ScalarValue::Boolean(true),
-                            ScalarValue::Boolean(false),
-                            ScalarValue::Boolean(true),
-                            ScalarValue::Null(DataType::Boolean),
-                            ScalarValue::Null(DataType::Boolean),
-                        ],
-                    )
-                    .unwrap(),
-                ),
+                Vector::from_scalars(
+                    &DataType::Int64,
+                    &[
+                        ScalarValue::Int64(1),
+                        ScalarValue::Int64(1),
+                        ScalarValue::Int64(2),
+                        ScalarValue::Int64(2),
+                        ScalarValue::Int64(3),
+                    ],
+                )
+                .unwrap(),
+                Vector::from_scalars(
+                    &DataType::Decimal(27, 2),
+                    &[
+                        ScalarValue::Decimal128(12345, 27, 2),
+                        ScalarValue::Decimal128(-5000, 27, 2),
+                        ScalarValue::Decimal128(huge, 27, 2),
+                        ScalarValue::Null(DataType::Decimal(27, 2)),
+                        ScalarValue::Null(DataType::Decimal(27, 2)),
+                    ],
+                )
+                .unwrap(),
+                Vector::from_scalars(
+                    &DataType::Int64,
+                    &[
+                        ScalarValue::Int64(10),
+                        ScalarValue::Int64(-40),
+                        ScalarValue::Null(DataType::Int64),
+                        ScalarValue::Int64(7),
+                        ScalarValue::Null(DataType::Int64),
+                    ],
+                )
+                .unwrap(),
+                Vector::from_scalars(
+                    &DataType::Float64,
+                    &[
+                        ScalarValue::Float64(1.5),
+                        ScalarValue::Float64(2.5),
+                        ScalarValue::Null(DataType::Float64),
+                        ScalarValue::Float64(-3.0),
+                        ScalarValue::Null(DataType::Float64),
+                    ],
+                )
+                .unwrap(),
+                Vector::from_scalars(
+                    &DataType::Utf8,
+                    &[
+                        ScalarValue::Utf8("b".into()),
+                        ScalarValue::Utf8("a".into()),
+                        ScalarValue::Null(DataType::Utf8),
+                        ScalarValue::Utf8("z".into()),
+                        ScalarValue::Null(DataType::Utf8),
+                    ],
+                )
+                .unwrap(),
+                Vector::from_scalars(
+                    &DataType::Boolean,
+                    &[
+                        ScalarValue::Boolean(true),
+                        ScalarValue::Boolean(false),
+                        ScalarValue::Boolean(true),
+                        ScalarValue::Null(DataType::Boolean),
+                        ScalarValue::Null(DataType::Boolean),
+                    ],
+                )
+                .unwrap(),
             ],
         )
         .unwrap();
@@ -1064,9 +1052,9 @@ mod tests {
                 RowVector::new(
                     Arc::clone(&schema),
                     vec![
-                        Arc::new(Vector::from_scalars(&DataType::Int64, &months).unwrap()),
-                        Arc::new(Vector::from_scalars(&DataType::Int64, &keys).unwrap()),
-                        Arc::new(Vector::from_scalars(&DataType::Int64, &vals).unwrap()),
+                        Vector::from_scalars(&DataType::Int64, &months).unwrap(),
+                        Vector::from_scalars(&DataType::Int64, &keys).unwrap(),
+                        Vector::from_scalars(&DataType::Int64, &vals).unwrap(),
                     ],
                 )
                 .unwrap(),
@@ -1239,8 +1227,8 @@ mod tests {
                 RowVector::new(
                     Arc::clone(&schema),
                     vec![
-                        Arc::new(Vector::from_scalars(&DataType::Int64, &ks).unwrap()),
-                        Arc::new(Vector::from_scalars(&DataType::Int64, &vs).unwrap()),
+                        Vector::from_scalars(&DataType::Int64, &ks).unwrap(),
+                        Vector::from_scalars(&DataType::Int64, &vs).unwrap(),
                     ],
                 )
                 .unwrap(),
@@ -1368,9 +1356,7 @@ mod tests {
             let values: Vec<_> = (start..start + 1000).map(ScalarValue::Int64).collect();
             RowVector::new(
                 schema.clone(),
-                vec![Arc::new(
-                    Vector::from_scalars(&DataType::Int64, &values).unwrap(),
-                )],
+                vec![Vector::from_scalars(&DataType::Int64, &values).unwrap()],
             )
             .unwrap()
         };

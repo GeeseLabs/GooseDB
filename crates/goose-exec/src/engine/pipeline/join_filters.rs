@@ -442,10 +442,10 @@ pub(super) fn detect_disjunctive_left_semi_filter(
                         let Some(src_key_slots) = shared_key_slots.filter(|_| keys_match) else {
                             continue;
                         };
-                        let null_cols: Vec<Arc<Vector>> = cur_schema
+                        let null_cols: Vec<Vector> = cur_schema
                             .fields
                             .iter()
-                            .map(|f| Arc::new(Vector::new_null(f.data_type.clone(), 1)))
+                            .map(|f| Vector::new_null(f.data_type.clone(), 1))
                             .collect();
                         let Ok(null_row) =
                             RowVector::new_with_rows(Arc::new(cur_schema.clone()), null_cols, 1)

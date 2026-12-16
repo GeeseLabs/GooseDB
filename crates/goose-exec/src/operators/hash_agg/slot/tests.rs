@@ -249,7 +249,7 @@ fn merge_partials_rejects_negative_count() {
     }]);
     let mut accs = ColumnarAccs::new(specs);
     accs.push_group();
-    let bad = Arc::new(Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(-1)]).unwrap());
+    let bad = Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(-1)]).unwrap();
     let err = accs.merge_partials(&[0], &[], &[bad]).unwrap_err();
     assert!(err.message.contains("Negative partial aggregate count"));
 }
@@ -318,7 +318,7 @@ fn signed_sum_partial_emits_constant_high_and_validates_null_consistency() {
     };
     let partial = col.emit_slice(0, 3, &spec, HashAggMode::Partial).unwrap();
     assert!(matches!(
-        partial[1].as_ref(),
+        &partial[1],
         Vector::Constant(c) if *c.value() == ScalarValue::Int64(0) && c.len == 3
     ));
     let mut dst = ColumnarAccs::new(Arc::new(vec![spec.clone()]));
@@ -331,14 +331,12 @@ fn signed_sum_partial_emits_constant_high_and_validates_null_consistency() {
     assert_eq!(out[0].get_scalar(2), ScalarValue::Int64(30));
 
     // Inconsistent validity (nullable low with non-null constant high) must error.
-    let bad_low = Arc::new(
-        Vector::from_scalars(
-            &DataType::Int64,
-            &[ScalarValue::Null(DataType::Int64), ScalarValue::Int64(1)],
-        )
-        .unwrap(),
-    );
-    let const_high = Arc::new(Vector::new_constant(ScalarValue::Int64(0), 2));
+    let bad_low = Vector::from_scalars(
+        &DataType::Int64,
+        &[ScalarValue::Null(DataType::Int64), ScalarValue::Int64(1)],
+    )
+    .unwrap();
+    let const_high = Vector::new_constant(ScalarValue::Int64(0), 2);
     let err = dst
         .merge_partials(&[0, 1], &[], &[bad_low, const_high])
         .unwrap_err();
@@ -363,37 +361,33 @@ fn finalize_partial_column_fast_paths_handle_constant_high_and_count() {
         distinct: false,
         name: "s".into(),
     };
-    let low = Arc::new(
-        Vector::from_scalars(
-            &DataType::Decimal(38, 2),
-            &[
-                ScalarValue::Decimal128(100, 38, 2),
-                ScalarValue::Decimal128(-250, 38, 2),
-                ScalarValue::Decimal128(500, 38, 2),
-            ],
-        )
-        .unwrap(),
-    );
-    let zero_hi = Arc::new(Vector::new_constant(ScalarValue::Decimal128(0, 38, 0), 3));
-    let const_one = Arc::new(Vector::new_constant(ScalarValue::Int64(1), 3));
-    let const_zero = Arc::new(Vector::new_constant(ScalarValue::Int64(0), 3));
-    let flat_counts = Arc::new(
-        Vector::from_scalars(
-            &DataType::Int64,
-            &[
-                ScalarValue::Int64(2),
-                ScalarValue::Int64(0),
-                ScalarValue::Int64(1),
-            ],
-        )
-        .unwrap(),
-    );
+    let low = Vector::from_scalars(
+        &DataType::Decimal(38, 2),
+        &[
+            ScalarValue::Decimal128(100, 38, 2),
+            ScalarValue::Decimal128(-250, 38, 2),
+            ScalarValue::Decimal128(500, 38, 2),
+        ],
+    )
+    .unwrap();
+    let zero_hi = Vector::new_constant(ScalarValue::Decimal128(0, 38, 0), 3);
+    let const_one = Vector::new_constant(ScalarValue::Int64(1), 3);
+    let const_zero = Vector::new_constant(ScalarValue::Int64(0), 3);
+    let flat_counts = Vector::from_scalars(
+        &DataType::Int64,
+        &[
+            ScalarValue::Int64(2),
+            ScalarValue::Int64(0),
+            ScalarValue::Int64(1),
+        ],
+    )
+    .unwrap();
 
     // Constant count >= 1 and constant zero high limb reuse `low` zero-copy.
     let reused = dec_spec
         .finalize_partial_column(&[const_one.clone(), low.clone(), zero_hi.clone()])
         .unwrap();
-    assert!(Arc::ptr_eq(&reused, &low));
+    assert_eq!(reused.storage_identity(), low.storage_identity());
 
     // Constant count == 0 produces all nulls of the output type.
     let all_null = dec_spec
@@ -418,18 +412,16 @@ fn finalize_partial_column_fast_paths_handle_constant_high_and_count() {
     assert_eq!(mixed.get_scalar(2), ScalarValue::Decimal128(500, 38, 2));
 
     // Overflow in low limb must still be rejected even on constant zero high limb.
-    let overflow_low = Arc::new(
-        Vector::from_scalars(
-            &DataType::Decimal(38, 2),
-            &[ScalarValue::Decimal128(i128::MIN, 38, 2)],
-        )
-        .unwrap(),
-    );
+    let overflow_low = Vector::from_scalars(
+        &DataType::Decimal(38, 2),
+        &[ScalarValue::Decimal128(i128::MIN, 38, 2)],
+    )
+    .unwrap();
     let err = dec_spec
         .finalize_partial_column(&[
-            Arc::new(Vector::new_constant(ScalarValue::Int64(1), 1)),
+            Vector::new_constant(ScalarValue::Int64(1), 1),
             overflow_low,
-            Arc::new(Vector::new_constant(ScalarValue::Decimal128(0, 38, 0), 1)),
+            Vector::new_constant(ScalarValue::Decimal128(0, 38, 0), 1),
         ])
         .unwrap_err();
     assert_eq!(err.code, goose_ir::ErrorCode::Overflow);
@@ -449,31 +441,27 @@ fn finalize_partial_column_fast_paths_handle_constant_high_and_count() {
         distinct: false,
         name: "si".into(),
     };
-    let pos_low = Arc::new(
-        Vector::from_scalars(
-            &DataType::Int64,
-            &[ScalarValue::Int64(10), ScalarValue::Int64(20)],
-        )
-        .unwrap(),
-    );
-    let hi0 = Arc::new(Vector::new_constant(ScalarValue::Int64(0), 2));
-    let hi_neg1 = Arc::new(Vector::new_constant(ScalarValue::Int64(-1), 2));
+    let pos_low = Vector::from_scalars(
+        &DataType::Int64,
+        &[ScalarValue::Int64(10), ScalarValue::Int64(20)],
+    )
+    .unwrap();
+    let hi0 = Vector::new_constant(ScalarValue::Int64(0), 2);
+    let hi_neg1 = Vector::new_constant(ScalarValue::Int64(-1), 2);
     let reused_pos = i64_spec
         .finalize_partial_column(&[pos_low.clone(), hi0.clone()])
         .unwrap();
-    assert!(Arc::ptr_eq(&reused_pos, &pos_low));
+    assert_eq!(reused_pos.storage_identity(), pos_low.storage_identity());
 
-    let neg_low = Arc::new(
-        Vector::from_scalars(
-            &DataType::Int64,
-            &[ScalarValue::Int64(-10), ScalarValue::Int64(-20)],
-        )
-        .unwrap(),
-    );
+    let neg_low = Vector::from_scalars(
+        &DataType::Int64,
+        &[ScalarValue::Int64(-10), ScalarValue::Int64(-20)],
+    )
+    .unwrap();
     let reused_neg = i64_spec
         .finalize_partial_column(&[neg_low.clone(), hi_neg1])
         .unwrap();
-    assert!(Arc::ptr_eq(&reused_neg, &neg_low));
+    assert_eq!(reused_neg.storage_identity(), neg_low.storage_identity());
 
     let overflow_signed = i64_spec
         .finalize_partial_column(&[neg_low, hi0])

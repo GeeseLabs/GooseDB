@@ -52,9 +52,9 @@ fn make_sales_batch(schema: &Arc<Schema>, start_id: i32, count: usize) -> RowVec
     RowVector::new(
         Arc::clone(schema),
         vec![
-            Arc::new(Vector::from_scalars(&DataType::Int32, &ids).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Utf8, &regs).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Float64, &amts).unwrap()),
+            Vector::from_scalars(&DataType::Int32, &ids).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &regs).unwrap(),
+            Vector::from_scalars(&DataType::Float64, &amts).unwrap(),
         ],
     )
     .unwrap()

@@ -227,9 +227,7 @@ fn progress_never_waits_for_a_statement_that_holds_the_catalog() {
     let values = (0..128).map(ScalarValue::Int64).collect::<Vec<_>>();
     let batch = RowVector::new(
         Arc::new(schema.clone()),
-        vec![Arc::new(
-            Vector::from_scalars(&DataType::Int64, &values).unwrap(),
-        )],
+        vec![Vector::from_scalars(&DataType::Int64, &values).unwrap()],
     )
     .unwrap();
     let (entered_tx, entered_rx) = mpsc::channel();
@@ -349,9 +347,7 @@ fn imported_stream_stops_at_the_first_over_budget_batch() {
     let values = (0..128).map(ScalarValue::Int64).collect::<Vec<_>>();
     let batch = RowVector::new(
         Arc::new(schema.clone()),
-        vec![Arc::new(
-            Vector::from_scalars(&DataType::Int64, &values).unwrap(),
-        )],
+        vec![Vector::from_scalars(&DataType::Int64, &values).unwrap()],
     )
     .unwrap();
     let read = Arc::new(AtomicUsize::new(0));
@@ -443,7 +439,7 @@ fn borrowed_parameters_require_named_scalar_fields_and_a_valid_struct_row() {
         &[goose_ir::ScalarValue::Int64(8)],
     )
     .unwrap();
-    let batch = goose_vector::RowVector::new(schema, vec![Arc::new(column)]).unwrap();
+    let batch = goose_vector::RowVector::new(schema, vec![column]).unwrap();
     let (schema, mut row) = goose_io::arrow_ffi::export_arrow_batch(&batch).unwrap();
     let import = |row: &ArrowArray| {
         // SAFETY: The export owns its buffers for the duration of each borrowed import.

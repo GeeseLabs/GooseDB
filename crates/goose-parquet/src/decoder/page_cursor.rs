@@ -57,7 +57,7 @@ pub(super) enum FilterDictState<'a> {
 }
 
 pub(super) enum DictionaryValues<'a> {
-    Vector(Arc<Vector>),
+    Vector(Vector),
     Bytes {
         buf: DictBytes<'a>,
         offsets: Vec<u32>,

@@ -324,9 +324,7 @@ mod maintenance_tests {
         let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
         let batch = RowVector::new(
             Arc::new(schema.clone()),
-            vec![Arc::new(
-                Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(42)]).unwrap(),
-            )],
+            vec![Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(42)]).unwrap()],
         )
         .unwrap();
         IcebergTableWriter::write_table(&orig, &schema, &[batch], None, 1024, &[]).unwrap();
@@ -390,13 +388,13 @@ mod maintenance_tests {
         let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
         let batch = RowVector::new(
             Arc::new(schema.clone()),
-            vec![Arc::new(
+            vec![
                 Vector::from_scalars(
                     &DataType::Int64,
                     &[ScalarValue::Int64(1), ScalarValue::Int64(2)],
                 )
                 .unwrap(),
-            )],
+            ],
         )
         .unwrap();
         let mut cfg = goose_io::sink::SinkConfig::new(&dir)

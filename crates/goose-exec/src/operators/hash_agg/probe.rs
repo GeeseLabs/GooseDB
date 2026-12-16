@@ -217,15 +217,14 @@ impl GenericAggTable {
     /// in a small lookup table. Real values still determine group identity.
     pub(super) fn dictionary_pairs(
         &mut self,
-        keys: &[Arc<Vector>],
+        keys: &[Vector],
         rows: &[usize],
         count: usize,
         gids: &mut Vec<u32>,
     ) -> Option<()> {
         const SLOTS: usize = 64;
         let [left, right] = keys else { return None };
-        let (Vector::Dictionary(left), Vector::Dictionary(right)) = (left.as_ref(), right.as_ref())
-        else {
+        let (Vector::Dictionary(left), Vector::Dictionary(right)) = (left, right) else {
             return None;
         };
         let width = right.values.len();

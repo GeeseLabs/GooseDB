@@ -928,7 +928,7 @@ pub(crate) fn estimate_batches_bytes(batches: &[RowVector]) -> usize {
             .saturating_add(
                 b.columns
                     .capacity()
-                    .saturating_mul(std::mem::size_of::<Arc<goose_vector::Vector>>()),
+                    .saturating_mul(std::mem::size_of::<goose_vector::Vector>()),
             );
         b.visit_allocations(|id, bytes| {
             if seen.insert(id) {

@@ -173,10 +173,7 @@ fn grace_retry_sink_defers_first_output_until_partition_reservations_drop() {
     let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
     let batch = RowVector::new(
         schema,
-        vec![Arc::new(goose_vector::Vector::new_constant(
-            ScalarValue::Int64(4),
-            3,
-        ))],
+        vec![goose_vector::Vector::new_constant(ScalarValue::Int64(4), 3)],
     )
     .unwrap();
     // This is the serial fallback's first batch for an idle first-pass driver.

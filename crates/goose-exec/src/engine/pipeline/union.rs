@@ -861,7 +861,7 @@ mod tests {
         let mut catalog = HashMap::<String, Arc<dyn TableSource>>::new();
         let mut scan = |name: &str, n: usize| {
             let flat = |ty: &DataType, make: &dyn Fn(usize) -> ScalarValue| {
-                Arc::new(Vector::from_scalars(ty, &(0..n).map(make).collect::<Vec<_>>()).unwrap())
+                Vector::from_scalars(ty, &(0..n).map(make).collect::<Vec<_>>()).unwrap()
             };
             let strings = flat(&DataType::Utf8, &|i| {
                 ScalarValue::Utf8(if i % 2 == 0 { "first" } else { "second" }.into())

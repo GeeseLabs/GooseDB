@@ -161,7 +161,7 @@ pub(super) fn widen_cached(
             if let Ok(dictionary) = dictionary {
                 return Ok(CachedFilterCol::Dict {
                     active_rows: std::mem::take(active_rows),
-                    dict_vec: Arc::new(dictionary),
+                    dict_vec: dictionary,
                     dict_ids: std::mem::take(dict_ids),
                 });
             }

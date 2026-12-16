@@ -154,9 +154,7 @@ impl<'a> Stack<'a> {
             .into_iter()
             .zip(&self.schema.fields)
             .map(|(values, field)| {
-                Vector::from_scalars(&field.data_type, &values)
-                    .map(Arc::new)
-                    .map_err(ExecError::from_vector)
+                Vector::from_scalars(&field.data_type, &values).map_err(ExecError::from_vector)
             })
             .collect::<exn::Result<Vec<_>, _>>()?;
         writer

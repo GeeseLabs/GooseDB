@@ -668,10 +668,10 @@ fn multihop_preference_broadcast_union_and_lookahead_e2e_parity() {
             let batch = RowVector::new(
                 Arc::new(schema.clone()),
                 vec![
-                    Arc::new(Vector::from_scalars(&DataType::Int64, &k1).unwrap()),
-                    Arc::new(Vector::from_scalars(&DataType::Int64, &k2).unwrap()),
-                    Arc::new(Vector::from_scalars(&DataType::Int64, &dk).unwrap()),
-                    Arc::new(Vector::from_scalars(&DataType::Int64, &v).unwrap()),
+                    Vector::from_scalars(&DataType::Int64, &k1).unwrap(),
+                    Vector::from_scalars(&DataType::Int64, &k2).unwrap(),
+                    Vector::from_scalars(&DataType::Int64, &dk).unwrap(),
+                    Vector::from_scalars(&DataType::Int64, &v).unwrap(),
                 ],
             )
             .unwrap();

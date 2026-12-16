@@ -617,7 +617,7 @@ impl HashJoinTable {
         &self,
         keys: &[Expr],
         batch: &RowVector,
-    ) -> exn::Result<(Vec<Arc<Vector>>, MemoryReservation), ExecError> {
+    ) -> exn::Result<(Vec<Vector>, MemoryReservation), ExecError> {
         let mut charge = MemoryReservation::new(self.probe_pool.clone(), "HashJoin probe");
         let scope = charge.pool().and_then(MemoryPool::enter_eval_memory_scope);
         let values = self
@@ -634,7 +634,7 @@ impl HashJoinTable {
     }
 
     fn flatten_probe_keys(
-        keys: &[Arc<Vector>],
+        keys: &[Vector],
         charge: &mut MemoryReservation,
     ) -> exn::Result<Vec<FlatVector>, ExecError> {
         keys.iter()
@@ -843,7 +843,7 @@ impl HashJoinTable {
         // Hash and pack each dictionary value once. The row's validity is distinct from
         // dictionary-value validity; null-safe probes with null indices use the general path.
         let dictionary = match probe_keys.as_slice() {
-            [key] => match key.as_ref() {
+            [key] => match key {
                 Vector::Dictionary(d)
                     if d.values.len() < active_in
                         && (!index.is_null_safe_key(0) || d.nulls.is_none()) =>
@@ -857,7 +857,7 @@ impl HashJoinTable {
 
         let dict_val_vec;
         let inputs = if let Some(d) = dictionary {
-            dict_val_vec = Arc::new(d.values.to_vector());
+            dict_val_vec = d.values.to_vector();
             std::slice::from_ref(&dict_val_vec)
         } else {
             probe_keys.as_slice()
@@ -1274,10 +1274,10 @@ impl HashJoinTable {
                         let l_len = compact_probe.columns.len();
                         let mut proj_cols = Vec::with_capacity(l_idxs.len() + r_idxs.len());
                         for &i in l_idxs {
-                            proj_cols.push(Arc::clone(&out.columns[i]));
+                            proj_cols.push(out.columns[i].clone());
                         }
                         for &j in r_idxs {
-                            proj_cols.push(Arc::clone(&out.columns[l_len + j]));
+                            proj_cols.push(out.columns[l_len + j].clone());
                         }
                         out = RowVector::new_with_rows(
                             Arc::clone(output_schema),
@@ -1499,14 +1499,14 @@ mod tests {
         let build_batch = RowVector::new(
             Arc::clone(&schema),
             vec![
-                Arc::new(Vector::Flat(FlatVector::Int32 {
+                Vector::Flat(FlatVector::Int32 {
                     values: AlignedBuffer::from(bk1),
                     nulls: None,
-                })),
-                Arc::new(Vector::Flat(FlatVector::Int32 {
+                }),
+                Vector::Flat(FlatVector::Int32 {
                     values: AlignedBuffer::from(bk2),
                     nulls: None,
-                })),
+                }),
             ],
         )
         .unwrap();
@@ -1544,14 +1544,14 @@ mod tests {
         let base_probe = RowVector::new(
             Arc::clone(&schema),
             vec![
-                Arc::new(Vector::Flat(FlatVector::Int32 {
+                Vector::Flat(FlatVector::Int32 {
                     values: AlignedBuffer::from(pk1),
                     nulls: Some(pvalid.freeze()),
-                })),
-                Arc::new(Vector::Flat(FlatVector::Int32 {
+                }),
+                Vector::Flat(FlatVector::Int32 {
                     values: AlignedBuffer::from(pk2),
                     nulls: None,
-                })),
+                }),
             ],
         )
         .unwrap();
@@ -1705,14 +1705,14 @@ mod tests {
         let build_batch = RowVector::new_with_rows(
             Arc::clone(&schema),
             vec![
-                Arc::new(Vector::Flat(FlatVector::Int32 {
+                Vector::Flat(FlatVector::Int32 {
                     values: AlignedBuffer::from_slice(&bk1),
                     nulls: None,
-                })),
-                Arc::new(Vector::Flat(FlatVector::Int32 {
+                }),
+                Vector::Flat(FlatVector::Int32 {
                     values: AlignedBuffer::from_slice(&bk2),
                     nulls: None,
-                })),
+                }),
             ],
             build_rows,
         )

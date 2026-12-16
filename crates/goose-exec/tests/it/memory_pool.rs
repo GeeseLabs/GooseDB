@@ -237,7 +237,7 @@ fn subquery_join_charges_build_and_probe_while_both_inputs_are_live() {
         let key =
             Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8("k".repeat(48 * 1024))])
                 .unwrap();
-        let batch = RowVector::new(Arc::new(schema.clone()), vec![Arc::new(key)]).unwrap();
+        let batch = RowVector::new(Arc::new(schema.clone()), vec![key]).unwrap();
         catalog.insert(
             table.into(),
             Arc::new(MemoryTableSource::new(table, schema.clone(), vec![batch])),
@@ -1921,8 +1921,8 @@ fn multi_driver_pull_stream_bounds_inflight_channel_charge_to_one_batch() {
                 RowVector::new_with_rows(
                     Arc::new(right_schema.clone()),
                     vec![
-                        Arc::new(Vector::from_scalars(&DataType::Int64, &keys).unwrap()),
-                        Arc::new(Vector::from_scalars(&DataType::Utf8, &pads).unwrap()),
+                        Vector::from_scalars(&DataType::Int64, &keys).unwrap(),
+                        Vector::from_scalars(&DataType::Utf8, &pads).unwrap(),
                     ],
                     len,
                 )
@@ -1946,8 +1946,8 @@ fn multi_driver_pull_stream_bounds_inflight_channel_charge_to_one_batch() {
                 RowVector::new_with_rows(
                     Arc::new(left_schema.clone()),
                     vec![
-                        Arc::new(Vector::from_scalars(&DataType::Int64, &keys).unwrap()),
-                        Arc::new(Vector::from_scalars(&DataType::Int64, &ids).unwrap()),
+                        Vector::from_scalars(&DataType::Int64, &keys).unwrap(),
+                        Vector::from_scalars(&DataType::Int64, &ids).unwrap(),
                     ],
                     len,
                 )
@@ -2411,7 +2411,7 @@ fn streaming_partial_string_agg_retries_large_batches_and_merges_in_input_order(
                         .cloned()
                         .map(ScalarValue::Utf8)
                         .collect::<Vec<_>>();
-                    Arc::new(Vector::from_scalars(&DataType::Utf8, &scalars).unwrap())
+                    Vector::from_scalars(&DataType::Utf8, &scalars).unwrap()
                 })
                 .collect();
             RowVector::new(Arc::new(input.clone()), columns).unwrap()

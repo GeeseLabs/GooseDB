@@ -510,14 +510,10 @@ fn write_table_deletes(
             .into_iter()
             .map(|pos| ScalarValue::Int64(pos as i64))
             .collect();
-        let c0 = Arc::new(
-            goose_vector::Vector::from_scalars(&DataType::Utf8, &paths)
-                .map_err(IoError::from_vector)?,
-        );
-        let c1 = Arc::new(
-            goose_vector::Vector::from_scalars(&DataType::Int64, &pos)
-                .map_err(IoError::from_vector)?,
-        );
+        let c0 = goose_vector::Vector::from_scalars(&DataType::Utf8, &paths)
+            .map_err(IoError::from_vector)?;
+        let c1 = goose_vector::Vector::from_scalars(&DataType::Int64, &pos)
+            .map_err(IoError::from_vector)?;
         let batch =
             RowVector::new(Arc::clone(&del_schema), vec![c0, c1]).map_err(IoError::from_vector)?;
         let rel_path = format!("data/deletes-{idx:05}.parquet");

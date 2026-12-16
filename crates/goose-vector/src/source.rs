@@ -1259,10 +1259,7 @@ impl TableSource for MemoryTableSource {
             let len = (end - pos).min(b_size);
             let slice = src.slice(pos, len);
             let cols = match &mm.projection {
-                Some(idxs) => idxs
-                    .iter()
-                    .map(|&i| Arc::clone(&slice.columns[i]))
-                    .collect(),
+                Some(idxs) => idxs.iter().map(|&i| slice.columns[i].clone()).collect(),
                 None => slice.columns,
             };
             out.push(
@@ -1678,7 +1675,7 @@ pub trait SpillFileWriter: Send {
             false,
         )]));
         let column = crate::Vector::new_constant(goose_ir::ScalarValue::Binary(bytes.to_vec()), 1);
-        let batch = RowVector::new(schema, vec![Arc::new(column)]).map_err(IoError::from_vector)?;
+        let batch = RowVector::new(schema, vec![column]).map_err(IoError::from_vector)?;
         self.write_batch(&batch)
     }
 
@@ -1810,7 +1807,7 @@ fn memory_bounds_ignore_nulls_and_cover_all_batches() {
             ];
             RowVector::new(
                 Arc::new(schema.clone()),
-                vec![Arc::new(Vector::from_scalars(&ty, &values).unwrap())],
+                vec![Vector::from_scalars(&ty, &values).unwrap()],
             )
             .unwrap()
         };
@@ -1823,11 +1820,8 @@ fn memory_bounds_ignore_nulls_and_cover_all_batches() {
         let table = MemoryTableSource::new("t", schema.clone(), vec![batch(hi), batch(lo)]);
         assert_eq!(table.integer_bounds("x"), Some((lo, hi)));
         assert_eq!(table.integer_bounds("other"), None);
-        let nulls = RowVector::new(
-            Arc::new(schema.clone()),
-            vec![Arc::new(Vector::new_null(ty, 2))],
-        )
-        .unwrap();
+        let nulls =
+            RowVector::new(Arc::new(schema.clone()), vec![Vector::new_null(ty, 2)]).unwrap();
         assert_eq!(
             MemoryTableSource::new("t", schema, vec![nulls]).integer_bounds("x"),
             None

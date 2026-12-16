@@ -504,7 +504,7 @@ fn batches(schema: &Schema, rows: Vec<Vec<ScalarValue>>, chunk: usize) -> Vec<Ro
                 .enumerate()
                 .map(|(c, field)| {
                     let values: Vec<_> = chunk.iter().map(|row| row[c].clone()).collect();
-                    Arc::new(Vector::from_scalars(&field.data_type, &values).unwrap())
+                    Vector::from_scalars(&field.data_type, &values).unwrap()
                 })
                 .collect();
             RowVector::new(Arc::new(schema.clone()), columns).unwrap()

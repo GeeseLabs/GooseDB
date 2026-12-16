@@ -64,7 +64,7 @@ fn explain_analyze_reports_matched_cardinality_and_maximum() {
     for (name, keys) in [("lhs", vec![1, 2, 3]), ("rhs", vec![2, 3, 4])] {
         let values = keys.into_iter().map(ScalarValue::Int64).collect::<Vec<_>>();
         let column = Vector::from_scalars(&DataType::Int64, &values).unwrap();
-        let batch = RowVector::new(Arc::new(schema.clone()), vec![Arc::new(column)]).unwrap();
+        let batch = RowVector::new(Arc::new(schema.clone()), vec![column]).unwrap();
         ctx.register_memory(name, schema.clone(), vec![batch]);
     }
     let SqlOutput::Explain(join) = ctx
@@ -270,9 +270,7 @@ fn arrow_import_counts_existing_memory_tables_before_registering() {
     let batch = || {
         RowVector::new(
             schema.clone(),
-            vec![Arc::new(
-                Vector::from_scalars(&DataType::Int64, &values).unwrap(),
-            )],
+            vec![Vector::from_scalars(&DataType::Int64, &values).unwrap()],
         )
         .unwrap()
     };

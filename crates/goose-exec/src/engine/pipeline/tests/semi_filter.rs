@@ -116,10 +116,10 @@ fn disjunctive_left_semi_filter_pushes_below_hash_agg_and_guards_unsound_cases()
             RowVector::new(
                 Arc::new(fact_schema.clone()),
                 vec![
-                    Arc::new(Vector::from_scalars(&DataType::Int32, k1).unwrap()),
-                    Arc::new(Vector::from_scalars(&DataType::Int32, k2).unwrap()),
-                    Arc::new(Vector::from_scalars(&DataType::Int32, qty).unwrap()),
-                    Arc::new(Vector::from_scalars(&DataType::Int64, big_vals).unwrap()),
+                    Vector::from_scalars(&DataType::Int32, k1).unwrap(),
+                    Vector::from_scalars(&DataType::Int32, k2).unwrap(),
+                    Vector::from_scalars(&DataType::Int32, qty).unwrap(),
+                    Vector::from_scalars(&DataType::Int64, big_vals).unwrap(),
                 ],
             )
             .unwrap()
@@ -127,66 +127,54 @@ fn disjunctive_left_semi_filter_pushes_below_hash_agg_and_guards_unsound_cases()
     let t1_batch = RowVector::new(
         Arc::new(t1_schema.clone()),
         vec![
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int32,
-                    &[
-                        ScalarValue::Int32(1),
-                        ScalarValue::Int32(3),
-                        ScalarValue::Int32(4),
-                    ],
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int32,
-                    &[
-                        ScalarValue::Int32(10),
-                        ScalarValue::Int32(30),
-                        ScalarValue::Int32(40),
-                    ],
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int64,
-                    &[
-                        ScalarValue::Int64(5),
-                        ScalarValue::Int64(0),
-                        ScalarValue::Int64(0),
-                    ],
-                )
-                .unwrap(),
-            ),
+            Vector::from_scalars(
+                &DataType::Int32,
+                &[
+                    ScalarValue::Int32(1),
+                    ScalarValue::Int32(3),
+                    ScalarValue::Int32(4),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Int32,
+                &[
+                    ScalarValue::Int32(10),
+                    ScalarValue::Int32(30),
+                    ScalarValue::Int32(40),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &[
+                    ScalarValue::Int64(5),
+                    ScalarValue::Int64(0),
+                    ScalarValue::Int64(0),
+                ],
+            )
+            .unwrap(),
         ],
     )
     .unwrap();
     let t2_batch = RowVector::new(
         Arc::new(t2_schema.clone()),
         vec![
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int32,
-                    &[ScalarValue::Int32(2), ScalarValue::Int32(3)],
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int32,
-                    &[ScalarValue::Int32(20), ScalarValue::Int32(30)],
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int64,
-                    &[ScalarValue::Int64(7), ScalarValue::Int64(9)],
-                )
-                .unwrap(),
-            ),
+            Vector::from_scalars(
+                &DataType::Int32,
+                &[ScalarValue::Int32(2), ScalarValue::Int32(3)],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Int32,
+                &[ScalarValue::Int32(20), ScalarValue::Int32(30)],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &[ScalarValue::Int64(7), ScalarValue::Int64(9)],
+            )
+            .unwrap(),
         ],
     )
     .unwrap();

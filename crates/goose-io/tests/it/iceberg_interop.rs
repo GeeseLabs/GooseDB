@@ -102,39 +102,33 @@ fn writer_embeds_parquet_field_ids_absolute_uris_and_spec_metadata() {
     let batch = RowVector::new(
         Arc::clone(&schema),
         vec![
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int32,
-                    &[
-                        ScalarValue::Int32(1),
-                        ScalarValue::Int32(2),
-                        ScalarValue::Int32(3),
-                    ],
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Utf8,
-                    &[
-                        ScalarValue::Utf8("us".into()),
-                        ScalarValue::Utf8("eu".into()),
-                        ScalarValue::Utf8("us".into()),
-                    ],
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Float64,
-                    &[
-                        ScalarValue::Float64(10.0),
-                        ScalarValue::Float64(20.0),
-                        ScalarValue::Null(DataType::Float64),
-                    ],
-                )
-                .unwrap(),
-            ),
+            Vector::from_scalars(
+                &DataType::Int32,
+                &[
+                    ScalarValue::Int32(1),
+                    ScalarValue::Int32(2),
+                    ScalarValue::Int32(3),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    ScalarValue::Utf8("us".into()),
+                    ScalarValue::Utf8("eu".into()),
+                    ScalarValue::Utf8("us".into()),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Float64,
+                &[
+                    ScalarValue::Float64(10.0),
+                    ScalarValue::Float64(20.0),
+                    ScalarValue::Null(DataType::Float64),
+                ],
+            )
+            .unwrap(),
         ],
     )
     .unwrap();
@@ -267,33 +261,27 @@ fn reader_handles_external_schema_evolution_name_mapping_and_catalog_free_discov
     let old_batch = RowVector::new(
         Arc::clone(&old_schema),
         vec![
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Utf8,
-                    &[
-                        ScalarValue::Utf8("alpha".into()),
-                        ScalarValue::Utf8("beta".into()),
-                    ],
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Utf8,
-                    &[
-                        ScalarValue::Utf8("trash1".into()),
-                        ScalarValue::Utf8("trash2".into()),
-                    ],
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int32,
-                    &[ScalarValue::Int32(10), ScalarValue::Int32(20)],
-                )
-                .unwrap(),
-            ),
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    ScalarValue::Utf8("alpha".into()),
+                    ScalarValue::Utf8("beta".into()),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    ScalarValue::Utf8("trash1".into()),
+                    ScalarValue::Utf8("trash2".into()),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Int32,
+                &[ScalarValue::Int32(10), ScalarValue::Int32(20)],
+            )
+            .unwrap(),
         ],
     )
     .unwrap();
@@ -319,18 +307,11 @@ fn reader_handles_external_schema_evolution_name_mapping_and_catalog_free_discov
     let legacy_batch = RowVector::new(
         Arc::clone(&legacy_schema),
         vec![
-            Arc::new(Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(30)]).unwrap()),
-            Arc::new(
-                Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8("gamma".into())])
-                    .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(&DataType::Float32, &[ScalarValue::Float32(12.5)]).unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8("old field".into())])
-                    .unwrap(),
-            ),
+            Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(30)]).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8("gamma".into())]).unwrap(),
+            Vector::from_scalars(&DataType::Float32, &[ScalarValue::Float32(12.5)]).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8("old field".into())])
+                .unwrap(),
         ],
     )
     .unwrap();
@@ -647,30 +628,26 @@ fn reader_handles_equality_deletes_and_pos_deletes_with_extra_columns() {
     let b1 = RowVector::new(
         Arc::clone(&schema),
         vec![
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int32,
-                    &[
-                        ScalarValue::Int32(1),
-                        ScalarValue::Int32(2),
-                        ScalarValue::Int32(3),
-                        ScalarValue::Int32(4),
-                    ],
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Utf8,
-                    &[
-                        ScalarValue::Utf8("a".into()),
-                        ScalarValue::Null(DataType::Utf8),
-                        ScalarValue::Utf8("c".into()),
-                        ScalarValue::Utf8("d".into()),
-                    ],
-                )
-                .unwrap(),
-            ),
+            Vector::from_scalars(
+                &DataType::Int32,
+                &[
+                    ScalarValue::Int32(1),
+                    ScalarValue::Int32(2),
+                    ScalarValue::Int32(3),
+                    ScalarValue::Int32(4),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    ScalarValue::Utf8("a".into()),
+                    ScalarValue::Null(DataType::Utf8),
+                    ScalarValue::Utf8("c".into()),
+                    ScalarValue::Utf8("d".into()),
+                ],
+            )
+            .unwrap(),
         ],
     )
     .unwrap();
@@ -682,10 +659,8 @@ fn reader_handles_equality_deletes_and_pos_deletes_with_extra_columns() {
     let b2 = RowVector::new(
         Arc::clone(&schema),
         vec![
-            Arc::new(Vector::from_scalars(&DataType::Int32, &[ScalarValue::Int32(1)]).unwrap()),
-            Arc::new(
-                Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8("a".into())]).unwrap(),
-            ),
+            Vector::from_scalars(&DataType::Int32, &[ScalarValue::Int32(1)]).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8("a".into())]).unwrap(),
         ],
     )
     .unwrap();
@@ -698,23 +673,19 @@ fn reader_handles_equality_deletes_and_pos_deletes_with_extra_columns() {
     let eq_batch = RowVector::new(
         Arc::clone(&schema),
         vec![
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int32,
-                    &[ScalarValue::Int32(1), ScalarValue::Int32(2)],
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Utf8,
-                    &[
-                        ScalarValue::Utf8("a".into()),
-                        ScalarValue::Null(DataType::Utf8),
-                    ],
-                )
-                .unwrap(),
-            ),
+            Vector::from_scalars(
+                &DataType::Int32,
+                &[ScalarValue::Int32(1), ScalarValue::Int32(2)],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    ScalarValue::Utf8("a".into()),
+                    ScalarValue::Null(DataType::Utf8),
+                ],
+            )
+            .unwrap(),
         ],
     )
     .unwrap();
@@ -733,15 +704,9 @@ fn reader_handles_equality_deletes_and_pos_deletes_with_extra_columns() {
     let pos_batch = RowVector::new(
         Arc::clone(&pos_schema),
         vec![
-            Arc::new(
-                Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8(d1_uri.clone())])
-                    .unwrap(),
-            ),
-            Arc::new(Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(2)]).unwrap()),
-            Arc::new(
-                Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8("ignored".into())])
-                    .unwrap(),
-            ),
+            Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8(d1_uri.clone())]).unwrap(),
+            Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(2)]).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8("ignored".into())]).unwrap(),
         ],
     )
     .unwrap();
@@ -1080,20 +1045,16 @@ fn reader_handles_equality_deletes_and_pos_deletes_with_extra_columns() {
     let date_batch = RowVector::new(
         Arc::clone(&date_schema),
         vec![
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int32,
-                    &[ScalarValue::Int32(1), ScalarValue::Int32(2)],
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Date32,
-                    &[ScalarValue::Date32(19000), ScalarValue::Date32(19001)],
-                )
-                .unwrap(),
-            ),
+            Vector::from_scalars(
+                &DataType::Int32,
+                &[ScalarValue::Int32(1), ScalarValue::Int32(2)],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Date32,
+                &[ScalarValue::Date32(19000), ScalarValue::Date32(19001)],
+            )
+            .unwrap(),
         ],
     )
     .unwrap();
@@ -1250,7 +1211,7 @@ fn iceberg_decimal_identity_partition_and_bounds_round_trip() {
     let small = ScalarValue::Decimal128(-129, 38, 9);
     let expected = vec![small.clone(), large.clone()];
     let col = Vector::from_scalars(&dt, &expected).unwrap();
-    let batch = RowVector::new(schema.clone(), vec![Arc::new(col)]).unwrap();
+    let batch = RowVector::new(schema.clone(), vec![col]).unwrap();
     IcebergTableWriter::write_table_v3(
         &dir,
         &schema,
@@ -1560,9 +1521,7 @@ fn local_error_if_exists_preserves_existing_table() {
     let batch = |value| {
         RowVector::new(
             schema.clone(),
-            vec![Arc::new(
-                Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(value)]).unwrap(),
-            )],
+            vec![Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(value)]).unwrap()],
         )
         .unwrap()
     };
@@ -1635,23 +1594,19 @@ fn equality_delete_decoding_respects_container_memory_limit() {
     let data_batch = RowVector::new(
         Arc::clone(&schema),
         vec![
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int32,
-                    &[ScalarValue::Int32(1), ScalarValue::Int32(2)],
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Utf8,
-                    &[
-                        ScalarValue::Utf8(drop_payload.clone()),
-                        ScalarValue::Utf8(keep_payload.clone()),
-                    ],
-                )
-                .unwrap(),
-            ),
+            Vector::from_scalars(
+                &DataType::Int32,
+                &[ScalarValue::Int32(1), ScalarValue::Int32(2)],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    ScalarValue::Utf8(drop_payload.clone()),
+                    ScalarValue::Utf8(keep_payload.clone()),
+                ],
+            )
+            .unwrap(),
         ],
     )
     .unwrap();
@@ -1676,9 +1631,7 @@ fn equality_delete_decoding_respects_container_memory_limit() {
     }
     let eq_batch = RowVector::new(
         Arc::clone(&eq_schema),
-        vec![Arc::new(
-            Vector::from_scalars(&DataType::Utf8, &eq_values).unwrap(),
-        )],
+        vec![Vector::from_scalars(&DataType::Utf8, &eq_values).unwrap()],
     )
     .unwrap();
     let eq_rel = "data/eq_del.parquet";
@@ -2169,9 +2122,7 @@ fn adapted_iceberg_morsel_streams_incrementally_via_cursor() {
     let ids: Vec<ScalarValue> = (0..25).map(ScalarValue::Int32).collect();
     let batch = RowVector::new(
         file_schema.clone(),
-        vec![Arc::new(
-            Vector::from_scalars(&DataType::Int32, &ids).unwrap(),
-        )],
+        vec![Vector::from_scalars(&DataType::Int32, &ids).unwrap()],
     )
     .unwrap();
     let pq_path = data_dir.join("d0.parquet");
@@ -2604,14 +2555,12 @@ fn rewrite_manifests_preserves_existing_null_origin_and_dropped_decimal_partitio
     let batch = RowVector::new(
         p_schema.clone(),
         vec![
-            Arc::new(Vector::from_scalars(&DataType::Int32, &[ScalarValue::Int32(1)]).unwrap()),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Decimal(10, 2),
-                    &[ScalarValue::Decimal128(12345, 10, 2)],
-                )
-                .unwrap(),
-            ),
+            Vector::from_scalars(&DataType::Int32, &[ScalarValue::Int32(1)]).unwrap(),
+            Vector::from_scalars(
+                &DataType::Decimal(10, 2),
+                &[ScalarValue::Decimal128(12345, 10, 2)],
+            )
+            .unwrap(),
         ],
     )
     .unwrap();

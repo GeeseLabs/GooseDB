@@ -63,8 +63,8 @@ fn nullable_not_in_observes_empty_and_null_members_across_workers() {
         ScalarValue::Null(DataType::Int64),
     ];
     let ids = [0, 1, 2, 3].map(ScalarValue::Int64);
-    let columns = [ids, keys]
-        .map(|values| Arc::new(Vector::from_scalars(&DataType::Int64, &values).unwrap()));
+    let columns =
+        [ids, keys].map(|values| Vector::from_scalars(&DataType::Int64, &values).unwrap());
     let batch = RowVector::new(schema.clone(), columns.into()).unwrap();
     // Place the only NULL in a separate file for both formats.
     let paths = (0..batch.num_rows)
@@ -152,7 +152,7 @@ fn correlated_membership_partitions_by_domain_and_keeps_null_members() {
             .map(|(i, &(g, v))| {
                 let columns = [g, v].map(|value| {
                     let scalar = value.map_or(Null(DataType::Int64), ScalarValue::Int64);
-                    Arc::new(Vector::from_scalars(&DataType::Int64, &[scalar]).unwrap())
+                    Vector::from_scalars(&DataType::Int64, &[scalar]).unwrap()
                 });
                 let batch = RowVector::new(schema.clone(), columns.into()).unwrap();
                 let path = dir.join(format!("{name}-{i}.parquet"));
@@ -700,10 +700,10 @@ fn shared_cte_reads_once_per_query_locally_and_on_two_workers() {
     let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
     let batch = RowVector::new(
         Arc::new(schema.clone()),
-        vec![Arc::new(
+        vec![
             Vector::from_scalars(&DataType::Int64, &[1i64, 1, 2, 3].map(ScalarValue::Int64))
                 .unwrap(),
-        )],
+        ],
     )
     .unwrap();
     let table = Arc::new(CountReads {
@@ -1089,7 +1089,7 @@ fn decimal_scans_windows_rollups_and_join_reductions_match_on_two_workers() {
                     }
                 })
                 .collect::<Vec<_>>();
-            Arc::new(Vector::from_scalars(ty, &values).unwrap())
+            Vector::from_scalars(ty, &values).unwrap()
         })
         .collect();
     let batch = RowVector::new(Arc::new(schema.clone()), cols).unwrap();
@@ -1287,7 +1287,7 @@ fn typed_groups_frames_cases_and_membership_match_on_two_workers() {
                         }
                     })
                     .collect::<Vec<_>>();
-                Arc::new(Vector::from_scalars(t, &vals).unwrap())
+                Vector::from_scalars(t, &vals).unwrap()
             })
             .collect();
         batches.push(RowVector::new(Arc::new(schema.clone()), cols).unwrap());
@@ -1336,8 +1336,8 @@ fn grouped_approx_distinct_preserves_explicit_precision_over_tcp_and_raw_spill()
     let values = (0..4 * cardinality)
         .map(|row| ScalarValue::Int64(row / 4))
         .collect::<Vec<_>>();
-    let columns = [&buckets, &values]
-        .map(|values| Arc::new(Vector::from_scalars(&DataType::Int64, values).unwrap()));
+    let columns =
+        [&buckets, &values].map(|values| Vector::from_scalars(&DataType::Int64, values).unwrap());
     let batch = RowVector::new(schema.clone(), columns.into()).unwrap();
     let rows_per_file = batch.num_rows / 2;
     let paths = (0..2)
@@ -1434,7 +1434,7 @@ fn decimal_distinct_sum_cancels_across_files_workers_and_spill() {
         values.push(ScalarValue::Decimal128(1, 38, 0));
         values.push(ScalarValue::Null(ty.clone()));
         let vector = Vector::from_scalars(&ty, &values).unwrap();
-        let batch = RowVector::new(schema.clone(), vec![Arc::new(vector)]).unwrap();
+        let batch = RowVector::new(schema.clone(), vec![vector]).unwrap();
         let path = dir.join(format!("part-{index}.parquet"));
         write_parquet_file(&path, &schema, &[batch], 512).unwrap();
         paths.push(path);

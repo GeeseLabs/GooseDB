@@ -756,7 +756,7 @@ pub(super) fn apply_steps_and_feed_with_bytes(
                 if let Some(l_idxs) = left_indices {
                     let mut cols = Vec::with_capacity(l_idxs.len());
                     for &ci in l_idxs {
-                        cols.push(Arc::clone(&batch.columns[ci]));
+                        cols.push(batch.columns[ci].clone());
                     }
                     let mut projected =
                         RowVector::new_with_rows(Arc::clone(output_schema), cols, batch.num_rows)
@@ -791,12 +791,12 @@ pub(super) fn apply_steps_and_feed_with_bytes(
                     values.push((first + i as u64) as i64);
                 }
                 let mut columns = dense.columns;
-                columns.push(Arc::new(goose_vector::Vector::Flat(
+                columns.push(goose_vector::Vector::Flat(
                     goose_vector::FlatVector::Int64 {
                         values: values.freeze(),
                         nulls: None,
                     },
-                )));
+                ));
                 batch = RowVector::new_with_rows(schema.clone(), columns, len)
                     .map_err(ExecError::from_vector)?;
                 metrics.add_rows_in(len as u64);

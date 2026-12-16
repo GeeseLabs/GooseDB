@@ -80,7 +80,7 @@ fn input(cycles: usize, dictionary: bool) -> RowVector {
                 })
                 .collect::<Vec<_>>();
             let values = Vector::from_scalars(&field.data_type, &values).unwrap();
-            Arc::new(if dictionary {
+            if dictionary {
                 Vector::Dictionary(DictionaryVector {
                     indices: indices.clone(),
                     values: Arc::new(values.to_flat()),
@@ -88,7 +88,7 @@ fn input(cycles: usize, dictionary: bool) -> RowVector {
                 })
             } else {
                 values.take(indices.as_slice())
-            })
+            }
         })
         .collect();
     RowVector::new(Arc::new(schema), columns).unwrap()

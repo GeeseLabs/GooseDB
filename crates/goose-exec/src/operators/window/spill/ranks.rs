@@ -84,7 +84,7 @@ impl WindowStage<'_> {
                         .saturating_add(decoded)
                         .saturating_add(transient);
                     scratch.absorb_eval_scope_resize(eval_scope, target)?;
-                    let refs = columns.iter().map(AsRef::as_ref).collect::<Vec<_>>();
+                    let refs = columns.iter().collect::<Vec<_>>();
                     let vector = Vector::concat(&columns[0].data_type(), &refs)
                         .and_then(|v| v.try_to_flat())
                         .map_err(ExecError::from_vector)?;
@@ -108,9 +108,9 @@ impl WindowStage<'_> {
         let output_bytes = n
             .saturating_mul(self.exprs.len())
             .saturating_mul(size_of::<i64>());
-        let batch_headers = batches.len().saturating_mul(
-            size_of::<RowVector>() + self.schema.len() * 2 * size_of::<Arc<Vector>>(),
-        );
+        let batch_headers = batches
+            .len()
+            .saturating_mul(size_of::<RowVector>() + self.schema.len() * 2 * size_of::<Vector>());
         charge.try_grow(output_bytes.saturating_add(batch_headers))?;
         let mut results: Vec<_> = self
             .exprs
@@ -152,10 +152,10 @@ impl WindowStage<'_> {
         for source in batches {
             let mut batch = source.clone();
             batch.columns.extend(results.iter().map(|b| {
-                Arc::new(Vector::Flat(FlatVector::Int64 {
+                Vector::Flat(FlatVector::Int64 {
                     values: b.slice(offset, batch.num_rows),
                     nulls: None,
-                }))
+                })
             }));
             offset += batch.num_rows;
             batch.schema = self.schema.clone();

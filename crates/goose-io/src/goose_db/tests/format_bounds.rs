@@ -342,13 +342,11 @@ fn large_binary_sub_blocks_byte_capped_stripes_pruning_and_projection() {
     let rv = RowVector::new(
         schema.clone(),
         vec![
-            Arc::new(goose_vector::Vector::Flat(
-                goose_vector::FlatVector::Int64 {
-                    values: ids.freeze(),
-                    nulls: None,
-                },
-            )),
-            Arc::new(goose_vector::Vector::Flat(bv.finish())),
+            goose_vector::Vector::Flat(goose_vector::FlatVector::Int64 {
+                values: ids.freeze(),
+                nulls: None,
+            }),
+            goose_vector::Vector::Flat(bv.finish()),
         ],
     )
     .unwrap();
@@ -773,13 +771,11 @@ fn bench_4096_x_1mib_large_binary_sub_blocks() {
                     let rv = RowVector::new(
                         schema.clone(),
                         vec![
-                            Arc::new(goose_vector::Vector::Flat(
-                                goose_vector::FlatVector::Int64 {
-                                    values: ids.freeze(),
-                                    nulls: None,
-                                },
-                            )),
-                            Arc::new(goose_vector::Vector::Flat(bv.finish())),
+                            goose_vector::Vector::Flat(goose_vector::FlatVector::Int64 {
+                                values: ids.freeze(),
+                                nulls: None,
+                            }),
+                            goose_vector::Vector::Flat(bv.finish()),
                         ],
                     )
                     .unwrap();

@@ -337,7 +337,7 @@ pub(crate) fn execute(
     defaults: &[Vec<ScalarValue>],
     partial_result_types: Option<&[DataType]>,
     prune: Option<&RollupPruneSpec>,
-    decode_slots: &[Option<Arc<Vector>>],
+    decode_slots: &[Option<Vector>],
     level0_grouped: bool,
     config: &ExecutionConfig,
     shard: Option<(usize, usize)>,
@@ -502,13 +502,13 @@ pub(crate) fn execute(
                 let mut cols = default
                     .iter()
                     .cloned()
-                    .map(|v| Arc::new(Vector::new_constant(v, 1)))
+                    .map(|v| Vector::new_constant(v, 1))
                     .collect::<Vec<_>>();
                 for spec in specs.iter() {
-                    cols.push(Arc::new(Vector::new_constant(
+                    cols.push(Vector::new_constant(
                         AggSlot::new(spec).finalize(&spec.output_type)?,
                         1,
-                    )));
+                    ));
                 }
                 output.push(
                     RowVector::new_with_rows(Arc::new(schema.clone()), cols, 1)
@@ -548,7 +548,7 @@ pub(crate) fn execute(
                                 col.clone()
                             }
                         }
-                        Expr::Literal(v) => Arc::new(Vector::new_constant(v.clone(), b.num_rows)),
+                        Expr::Literal(v) => Vector::new_constant(v.clone(), b.num_rows),
                         _ => unreachable!(),
                     });
                 }
@@ -699,7 +699,7 @@ pub(crate) fn execute(
                             col.clone()
                         }
                     }
-                    Expr::Literal(v) => Arc::new(Vector::new_constant(v.clone(), b.num_rows)),
+                    Expr::Literal(v) => Vector::new_constant(v.clone(), b.num_rows),
                     _ => unreachable!(),
                 });
             }
@@ -817,9 +817,9 @@ mod tests {
             states.push(ScalarValue::Binary(moments.encode()));
         }
         let finish_bin = |states: &[ScalarValue]| {
-            dec_spec.finalize_partial_column(&[Arc::new(
-                Vector::from_scalars(&DataType::Binary, states).unwrap(),
-            )])
+            dec_spec.finalize_partial_column(&[
+                Vector::from_scalars(&DataType::Binary, states).unwrap()
+            ])
         };
         let result = finish_bin(&states).unwrap();
         assert_eq!(result.get_scalar(0), ScalarValue::Null(DataType::Float64));
@@ -831,11 +831,9 @@ mod tests {
         // Int64 inputs use the 4-column flat partial state path.
         let int_schema = Schema::new(vec![Field::new("v", DataType::Int64, true)]);
         let int_spec = AggSpec::from_expr(&expr, &int_schema).unwrap();
-        let i64_col =
-            |vals: &[ScalarValue]| Arc::new(Vector::from_scalars(&DataType::Int64, vals).unwrap());
-        let f64_col = |vals: &[ScalarValue]| {
-            Arc::new(Vector::from_scalars(&DataType::Float64, vals).unwrap())
-        };
+        let i64_col = |vals: &[ScalarValue]| Vector::from_scalars(&DataType::Int64, vals).unwrap();
+        let f64_col =
+            |vals: &[ScalarValue]| Vector::from_scalars(&DataType::Float64, vals).unwrap();
         let flat_res = int_spec
             .finalize_partial_column(&[
                 i64_col(&[
@@ -890,9 +888,8 @@ mod tests {
     fn finalizes_signed_sum_from_two_state_columns() {
         let schema = Schema::new(vec![Field::new("v", DataType::Int64, true)]);
         let spec = AggSpec::from_expr(&goose_ir::sum(col("v")), &schema).unwrap();
-        let vector = |values: &[ScalarValue]| {
-            Arc::new(Vector::from_scalars(&DataType::Int64, values).unwrap())
-        };
+        let vector =
+            |values: &[ScalarValue]| Vector::from_scalars(&DataType::Int64, values).unwrap();
         let null = ScalarValue::Null(DataType::Int64);
         let result = spec
             .finalize_partial_column(&[
@@ -947,54 +944,46 @@ mod tests {
         ]);
 
         let make_batch = |rows: &[(&str, Option<i32>, i64)], active: Option<&[bool]>| {
-            let a = Arc::new(
-                Vector::from_scalars(
-                    &DataType::Utf8,
-                    &rows
-                        .iter()
-                        .map(|(s, _, _)| {
-                            if s.is_empty() {
-                                ScalarValue::Null(DataType::Utf8)
-                            } else {
-                                ScalarValue::Utf8((*s).into())
-                            }
-                        })
-                        .collect::<Vec<_>>(),
-                )
-                .unwrap(),
-            );
-            let b = Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int32,
-                    &rows
-                        .iter()
-                        .map(|(_, x, _)| {
-                            x.map_or(ScalarValue::Null(DataType::Int32), ScalarValue::Int32)
-                        })
-                        .collect::<Vec<_>>(),
-                )
-                .unwrap(),
-            );
-            let v = Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int64,
-                    &rows
-                        .iter()
-                        .map(|(_, _, x)| ScalarValue::Int64(*x))
-                        .collect::<Vec<_>>(),
-                )
-                .unwrap(),
-            );
-            let hi = Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int64,
-                    &rows
-                        .iter()
-                        .map(|(_, _, x)| ScalarValue::Int64(*x >> 63))
-                        .collect::<Vec<_>>(),
-                )
-                .unwrap(),
-            );
+            let a = Vector::from_scalars(
+                &DataType::Utf8,
+                &rows
+                    .iter()
+                    .map(|(s, _, _)| {
+                        if s.is_empty() {
+                            ScalarValue::Null(DataType::Utf8)
+                        } else {
+                            ScalarValue::Utf8((*s).into())
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let b = Vector::from_scalars(
+                &DataType::Int32,
+                &rows
+                    .iter()
+                    .map(|(_, x, _)| {
+                        x.map_or(ScalarValue::Null(DataType::Int32), ScalarValue::Int32)
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let v = Vector::from_scalars(
+                &DataType::Int64,
+                &rows
+                    .iter()
+                    .map(|(_, _, x)| ScalarValue::Int64(*x))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let hi = Vector::from_scalars(
+                &DataType::Int64,
+                &rows
+                    .iter()
+                    .map(|(_, _, x)| ScalarValue::Int64(*x >> 63))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
             let mut rv = RowVector::new(input_schema.clone(), vec![a, b, v, hi]).unwrap();
             if let Some(mask) = active {
                 rv.selection = Some(SelectivityVector::from_bitmap(Bitmap::from_bools(mask)));
@@ -1148,8 +1137,8 @@ mod tests {
             RowVector::new(
                 Arc::clone(&schema),
                 vec![
-                    Arc::new(Vector::from_scalars(&DataType::Int64, &ks).unwrap()),
-                    Arc::new(Vector::from_scalars(&DataType::Int64, &cs).unwrap()),
+                    Vector::from_scalars(&DataType::Int64, &ks).unwrap(),
+                    Vector::from_scalars(&DataType::Int64, &cs).unwrap(),
                 ],
             )
             .unwrap()
@@ -1235,46 +1224,38 @@ mod tests {
             ("y", 1, 2, BASE + 5, 1.0, 2.0),
         ];
         let mk_str = |vals: Vec<&str>| {
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Utf8,
-                    &vals
-                        .into_iter()
-                        .map(|s| ScalarValue::Utf8(s.into()))
-                        .collect::<Vec<_>>(),
-                )
-                .unwrap(),
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &vals
+                    .into_iter()
+                    .map(|s| ScalarValue::Utf8(s.into()))
+                    .collect::<Vec<_>>(),
             )
+            .unwrap()
         };
         let mk_i32 = |vals: Vec<i32>| {
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int32,
-                    &vals.into_iter().map(ScalarValue::Int32).collect::<Vec<_>>(),
-                )
-                .unwrap(),
+            Vector::from_scalars(
+                &DataType::Int32,
+                &vals.into_iter().map(ScalarValue::Int32).collect::<Vec<_>>(),
             )
+            .unwrap()
         };
         let mk_i64 = |vals: Vec<i64>| {
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int64,
-                    &vals.into_iter().map(ScalarValue::Int64).collect::<Vec<_>>(),
-                )
-                .unwrap(),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &vals.into_iter().map(ScalarValue::Int64).collect::<Vec<_>>(),
             )
+            .unwrap()
         };
         let mk_f64 = |vals: Vec<f64>| {
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Float64,
-                    &vals
-                        .into_iter()
-                        .map(ScalarValue::Float64)
-                        .collect::<Vec<_>>(),
-                )
-                .unwrap(),
+            Vector::from_scalars(
+                &DataType::Float64,
+                &vals
+                    .into_iter()
+                    .map(ScalarValue::Float64)
+                    .collect::<Vec<_>>(),
             )
+            .unwrap()
         };
         let batch = RowVector::new(
             input_schema.clone(),
@@ -1360,16 +1341,14 @@ mod tests {
 
     #[test]
     fn cascading_rollup_decodes_dictionary_slots_during_parallel_emit() {
-        let labels = Arc::new(
-            Vector::from_scalars(
-                &DataType::Utf8,
-                &[
-                    ScalarValue::Utf8("Electronics_Long_Category_Name".into()),
-                    ScalarValue::Utf8("Books_Long_Category_Name".into()),
-                ],
-            )
-            .unwrap(),
-        );
+        let labels = Vector::from_scalars(
+            &DataType::Utf8,
+            &[
+                ScalarValue::Utf8("Electronics_Long_Category_Name".into()),
+                ScalarValue::Utf8("Books_Long_Category_Name".into()),
+            ],
+        )
+        .unwrap();
         let encoded_schema = Arc::new(Schema::new(vec![
             Field::new("cat", DataType::UInt8, true),
             Field::new("sub", DataType::Int64, true),
@@ -1406,60 +1385,52 @@ mod tests {
         let enc_batch = RowVector::new(
             Arc::clone(&encoded_schema),
             vec![
-                Arc::new(
-                    Vector::from_scalars(
-                        &DataType::UInt8,
-                        &[
-                            ScalarValue::UInt8(0),
-                            ScalarValue::UInt8(0),
-                            ScalarValue::UInt8(1),
-                            ScalarValue::Null(DataType::UInt8),
-                        ],
-                    )
-                    .unwrap(),
-                ),
-                Arc::new(
-                    Vector::from_scalars(
-                        &DataType::Int64,
-                        &[
-                            ScalarValue::Int64(10),
-                            ScalarValue::Int64(20),
-                            ScalarValue::Int64(10),
-                            ScalarValue::Int64(30),
-                        ],
-                    )
-                    .unwrap(),
-                ),
-                Arc::new(
-                    Vector::from_scalars(
-                        &DataType::Int64,
-                        &[
-                            ScalarValue::Int64(5),
-                            ScalarValue::Int64(7),
-                            ScalarValue::Int64(11),
-                            ScalarValue::Int64(13),
-                        ],
-                    )
-                    .unwrap(),
-                ),
+                Vector::from_scalars(
+                    &DataType::UInt8,
+                    &[
+                        ScalarValue::UInt8(0),
+                        ScalarValue::UInt8(0),
+                        ScalarValue::UInt8(1),
+                        ScalarValue::Null(DataType::UInt8),
+                    ],
+                )
+                .unwrap(),
+                Vector::from_scalars(
+                    &DataType::Int64,
+                    &[
+                        ScalarValue::Int64(10),
+                        ScalarValue::Int64(20),
+                        ScalarValue::Int64(10),
+                        ScalarValue::Int64(30),
+                    ],
+                )
+                .unwrap(),
+                Vector::from_scalars(
+                    &DataType::Int64,
+                    &[
+                        ScalarValue::Int64(5),
+                        ScalarValue::Int64(7),
+                        ScalarValue::Int64(11),
+                        ScalarValue::Int64(13),
+                    ],
+                )
+                .unwrap(),
             ],
         )
         .unwrap();
         let plain_batch = RowVector::new(
             Arc::clone(&plain_schema),
             vec![
-                Arc::new(
-                    Vector::from_scalars(
-                        &DataType::Utf8,
-                        &[
-                            ScalarValue::Utf8("Electronics_Long_Category_Name".into()),
-                            ScalarValue::Utf8("Electronics_Long_Category_Name".into()),
-                            ScalarValue::Utf8("Books_Long_Category_Name".into()),
-                            ScalarValue::Null(DataType::Utf8),
-                        ],
-                    )
-                    .unwrap(),
-                ),
+                Vector::from_scalars(
+                    &DataType::Utf8,
+                    &[
+                        ScalarValue::Utf8("Electronics_Long_Category_Name".into()),
+                        ScalarValue::Utf8("Electronics_Long_Category_Name".into()),
+                        ScalarValue::Utf8("Books_Long_Category_Name".into()),
+                        ScalarValue::Null(DataType::Utf8),
+                    ],
+                )
+                .unwrap(),
                 enc_batch.column(1).clone(),
                 enc_batch.column(2).clone(),
             ],
@@ -1484,7 +1455,7 @@ mod tests {
             &[],
             None,
             None,
-            &[Some(Arc::clone(&labels)), None, None],
+            &[Some(labels.clone()), None, None],
             true,
             &cfg,
             None,
@@ -1498,7 +1469,7 @@ mod tests {
         // Verify dictionary-backed columns share the exact `labels` Arc on non-null levels.
         let mut saw_dict = false;
         for b in &enc_batches {
-            if let Vector::Dictionary(d) = b.column(0).as_ref() {
+            if let Vector::Dictionary(d) = b.column(0) {
                 assert!(d.values.to_vector().shares_storage(&labels));
                 saw_dict = true;
             }
@@ -1555,7 +1526,7 @@ mod tests {
             let values = range
                 .map(|i| ScalarValue::Int64(f(i as i64)))
                 .collect::<Vec<_>>();
-            Arc::new(Vector::from_scalars(&DataType::Int64, &values).unwrap())
+            Vector::from_scalars(&DataType::Int64, &values).unwrap()
         };
         let batches = (0..rows)
             .step_by(4096)

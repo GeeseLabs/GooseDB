@@ -1210,7 +1210,7 @@ fn non_fixed_dictionary<'a>(
     let vector = decode_plain_values(raw, values, dt, col_meta)?;
     let pass = eval_early_predicates(preds, &vector, None)?;
     let values = if keep_values {
-        DictionaryValues::Vector(Arc::new(vector))
+        DictionaryValues::Vector(vector)
     } else {
         DictionaryValues::Omitted
     };

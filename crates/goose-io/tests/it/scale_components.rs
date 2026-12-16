@@ -124,7 +124,7 @@ fn int_batch(values: impl Iterator<Item = i64>) -> RowVector {
     let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
     let values: Vec<ScalarValue> = values.map(ScalarValue::Int64).collect();
     let column = Vector::from_scalars(&DataType::Int64, &values).unwrap();
-    RowVector::new(schema, vec![Arc::new(column)]).unwrap()
+    RowVector::new(schema, vec![column]).unwrap()
 }
 
 fn assert_dir_empty_or_missing(dir: &Path) {

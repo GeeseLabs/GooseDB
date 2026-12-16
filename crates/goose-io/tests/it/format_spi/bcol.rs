@@ -657,9 +657,7 @@ impl TableSource for BcolSource {
                             _ => Err(corrupt("Invalid BCOL presence marker")),
                         })
                         .collect::<Result<Vec<_>, _>>()?;
-                    Vector::from_scalars(&DataType::Int64, &values)
-                        .map(Arc::new)
-                        .map_err(IoError::from_vector)
+                    Vector::from_scalars(&DataType::Int64, &values).map_err(IoError::from_vector)
                 })
                 .collect::<exn::Result<Vec<_>, IoError>>()?;
             let batch = RowVector::new_with_rows(Arc::clone(&schema), columns, rows)
@@ -844,7 +842,7 @@ pub fn dataset(groups: usize, rows: usize) -> (Schema, Vec<RowVector>) {
                 .collect();
             let columns = [ids, values, extra]
                 .iter()
-                .map(|values| Arc::new(Vector::from_scalars(&DataType::Int64, values).unwrap()))
+                .map(|values| Vector::from_scalars(&DataType::Int64, values).unwrap())
                 .collect();
             RowVector::new(Arc::new(schema.clone()), columns).unwrap()
         })

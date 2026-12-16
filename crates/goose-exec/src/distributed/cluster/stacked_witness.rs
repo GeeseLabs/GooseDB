@@ -865,7 +865,7 @@ mod tests {
                     .iter()
                     .map(|v| v.map_or(ScalarValue::Null(DataType::Int32), ScalarValue::Int32))
                     .collect();
-                Arc::new(Vector::from_scalars(&DataType::Int32, &scalars).unwrap())
+                Vector::from_scalars(&DataType::Int32, &scalars).unwrap()
             })
             .collect();
         RowVector::new(Arc::clone(schema), vecs).unwrap()

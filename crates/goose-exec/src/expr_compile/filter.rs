@@ -129,7 +129,7 @@ pub(super) fn borrows_bitmap(frame: Frame<'_>, slots: &[usize], ptr: usize) -> b
         bitmap.visit_allocation(&mut |id, _| found |= id == ptr);
         found
     };
-    slots.iter().any(|&slot| match frame.column(slot).as_ref() {
+    slots.iter().any(|&slot| match frame.column(slot) {
         Vector::Dictionary(d) => {
             d.nulls.as_ref().is_some_and(same)
                 || d.values.nulls().is_some_and(same)
@@ -650,7 +650,7 @@ impl CompiledFilter {
                                     source.nodes[node.inputs[2]].op.as_ref(),
                                 )
                             {
-                                if let Vector::Constant(c) = input.as_ref() {
+                                if let Vector::Constant(c) = input {
                                     let matched =
                                         goose_function::constant_matches_between(c, lo, hi)
                                             .map_err(ExecError::from_vector)?;
@@ -681,7 +681,7 @@ impl CompiledFilter {
                             }
                         }
                         Op::IsNull(negated) => null_selection(&args[0], *negated, active)?,
-                        Op::LiteralIn(set) if matches!(args[0].as_ref(), Vector::Constant(_)) => {
+                        Op::LiteralIn(set) if matches!(&args[0], Vector::Constant(_)) => {
                             scalar_selection(set.probe(&args[0], 0) == Some(true), n, active)?
                         }
                         Op::LiteralIn(set) => selection(set.filter_workspace(&args[0]), || {
@@ -696,7 +696,7 @@ impl CompiledFilter {
                                 sel
                             } else {
                                 drop(scratch);
-                                boolean_selection(&*fallback.value(frame, active)?, active)?
+                                boolean_selection(&fallback.value(frame, active)?, active)?
                             }
                         }
                         _ => boolean_selection(&args[0], active)?,

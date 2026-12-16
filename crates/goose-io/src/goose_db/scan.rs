@@ -242,7 +242,7 @@ pub struct GooseTableSource {
 /// split stripe reads and decodes its metadata exactly once.
 pub(super) struct SharedColMeta {
     pub(super) index: PageIndex,
-    pub(super) dict: Option<Arc<goose_vector::Vector>>,
+    pub(super) dict: Option<goose_vector::Vector>,
     pub(super) fsst: Option<Arc<FsstTable>>,
     pub(super) raw_zdict: Option<Bytes>,
     pub(super) narrow_decimal_i64: bool,

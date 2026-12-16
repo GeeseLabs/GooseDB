@@ -48,7 +48,7 @@ mod tests {
             ScalarValue::Int64(2),
         ];
         let column = Vector::from_scalars(&DataType::Int64, &values).unwrap();
-        RowVector::new(Arc::new(schema), vec![Arc::new(column)]).unwrap()
+        RowVector::new(Arc::new(schema), vec![column]).unwrap()
     }
 
     fn values(vector: &Vector) -> Vec<ScalarValue> {
@@ -70,7 +70,7 @@ mod tests {
             }
             let batch = RowVector::new(
                 Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)])),
-                vec![Arc::new(Vector::Flat(strings.finish()))],
+                vec![Vector::Flat(strings.finish())],
             )
             .unwrap();
             let value = scalar_fn(ScalarFunc::NullIf, vec![lit(literal), col("s")]);
@@ -98,7 +98,7 @@ mod tests {
                     assert_eq!(goose_vector::eval_memory::held_bytes(), 0);
                 } else {
                     let out = out.unwrap();
-                    assert!(matches!(out.as_ref(), Vector::Constant(c) if c.value().is_null()));
+                    assert!(matches!(&out, Vector::Constant(c) if c.value().is_null()));
                 }
             }
             assert!(pool.peak_bytes() < 512 << 10);
@@ -136,7 +136,7 @@ mod tests {
                 values,
                 nulls: None,
                 len,
-            }) = out.as_ref()
+            }) = &out
             else {
                 panic!("expected a non-null Boolean vector");
             };
@@ -186,7 +186,7 @@ mod tests {
                 values,
                 nulls: Some(valid),
                 len,
-            }) = out.as_ref()
+            }) = &out
             else {
                 panic!("expected nullable Boolean result");
             };
@@ -252,7 +252,7 @@ mod tests {
                 values,
                 nulls: Some(valid),
                 len,
-            }) = out.as_ref()
+            }) = &out
             else {
                 panic!("expected nullable Boolean result");
             };
@@ -296,7 +296,7 @@ mod tests {
                 values,
                 nulls: Some(valid),
                 len,
-            }) = out.as_ref()
+            }) = &out
             else {
                 panic!("expected nullable Boolean result");
             };
@@ -341,7 +341,7 @@ mod tests {
                 values,
                 nulls: Some(valid),
                 len,
-            }) = out.as_ref()
+            }) = &out
             else {
                 panic!("expected nullable Boolean result");
             };
@@ -387,9 +387,9 @@ mod tests {
                 values,
                 nulls: Some(valid),
                 len,
-            }) = out.as_ref()
+            }) = &out
             else {
-                panic!("expected flat Boolean result, got {:?}", out.as_ref());
+                panic!("expected flat Boolean result, got {out:?}");
             };
             assert_eq!(*len, n);
             for row in [0, 1, 2, 3, n - 2, n - 1] {
@@ -440,7 +440,7 @@ mod tests {
                 values,
                 nulls: Some(valid),
                 len,
-            }) = out.as_ref()
+            }) = &out
             else {
                 panic!("expected flat Boolean result");
             };
@@ -588,7 +588,7 @@ mod tests {
             let out = const_dist
                 .eval_one(&const_dist_batch, Some(&active_d))
                 .unwrap();
-            assert!(matches!(out.as_ref(), Vector::Flat(FlatVector::Boolean { .. })));
+            assert!(matches!(&out, Vector::Flat(FlatVector::Boolean { .. })));
             assert_eq!(out.get_scalar(0), ScalarValue::Boolean(false));
             assert!(out.is_null(1));
         }
@@ -859,7 +859,7 @@ mod tests {
         {
             let _scope = pool_1m.enter_eval_memory_scope();
             let out = md_prog.eval_one(&md_batch, Some(&active_md)).unwrap();
-            assert!(matches!(out.as_ref(), Vector::Dictionary(_)));
+            assert!(matches!(&out, Vector::Dictionary(_)));
             assert_eq!(out.get_scalar(0), ScalarValue::Int64(11));
             assert!(out.is_null(1));
         }
@@ -880,7 +880,7 @@ mod tests {
         {
             let _scope = pool_1m.enter_eval_memory_scope();
             let out = bool_const_prog.eval_one(&bool_const_batch, None).unwrap();
-            assert!(matches!(out.as_ref(), Vector::Constant(c) if *c.value() == ScalarValue::Boolean(false)));
+            assert!(matches!(&out, Vector::Constant(c) if *c.value() == ScalarValue::Boolean(false)));
         }
         let dec_const_batch = input(vec![(
             "d",
@@ -899,7 +899,7 @@ mod tests {
         {
             let _scope = pool_1m.enter_eval_memory_scope();
             let out = dec_neg_prog.eval_one(&dec_const_batch, None).unwrap();
-            assert!(matches!(out.as_ref(), Vector::Constant(c) if *c.value() == ScalarValue::Decimal128(-1234, 8, 2)));
+            assert!(matches!(&out, Vector::Constant(c) if *c.value() == ScalarValue::Decimal128(-1234, 8, 2)));
         }
         assert_eq!(pool_1m.reserved_bytes(), 0);
 
@@ -1259,7 +1259,7 @@ mod tests {
             let peak = bounded(1 << 20, || {
                 let out = program.eval_one(&batch, active).unwrap();
                 let (Vector::Dictionary(input), Vector::Dictionary(result)) =
-                    (batch.column(0).as_ref(), out.as_ref())
+                    (batch.column(0), &out)
                 else {
                     panic!("compact cast must preserve encoding");
                 };
@@ -1296,7 +1296,7 @@ mod tests {
             bounded(1 << 20, || {
                 let out = program.eval_one(&batch, Some(&mask)).unwrap();
                 assert!(matches!(
-                    out.as_ref(),
+                    &out,
                     Vector::Flat(FlatVector::Boolean { .. })
                 ));
                 assert_eq!(out.get_scalar(0), ScalarValue::Boolean(expected));
@@ -1321,7 +1321,7 @@ mod tests {
             let out = program.eval_one(&batch, Some(&mask)).unwrap();
             assert_eq!(out.get_scalar(0), ScalarValue::Int64(1));
             assert!(out.is_null(1));
-            assert!(matches!(out.as_ref(), Vector::Dictionary(_)));
+            assert!(matches!(&out, Vector::Dictionary(_)));
         });
         assert!(peak < 4096);
     }
@@ -1697,7 +1697,7 @@ mod tests {
                 bounded(1 << 20, || {
                     let out = program.eval_one(&batch, None).unwrap();
                     assert!(
-                        matches!(out.as_ref(), Vector::Constant(c) if *c.value() == ScalarValue::Boolean(flag))
+                        matches!(&out, Vector::Constant(c) if *c.value() == ScalarValue::Boolean(flag))
                     );
                     assert_eq!(held_bytes(), 0);
                 });
@@ -1786,7 +1786,7 @@ mod tests {
             bounded(420_000, || {
                 let out = program.eval_one(&batch, Some(&mask)).unwrap();
                 assert!(matches!(
-                    out.as_ref(),
+                    &out,
                     Vector::Flat(FlatVector::Int32 { .. })
                 ));
                 assert_eq!(out.get_scalar(0), ScalarValue::Int32(length));
@@ -1804,7 +1804,7 @@ mod tests {
         bounded(1 << 20, || {
             let out = program(ScalarFunc::Upper).eval_one(&batch, None).unwrap();
             assert!(matches!(
-                out.as_ref(),
+                &out,
                 Vector::Flat(FlatVector::Utf8 { .. })
             ));
             assert_eq!(out.get_scalar(0), ScalarValue::Utf8("ÉA".into()));
@@ -1943,7 +1943,7 @@ mod tests {
         let program = ExprCompiler::compile_one(&expr, &batch.schema, None).unwrap();
         bounded(4096, || {
             let out = program.eval_one(&batch, Some(&mask)).unwrap();
-            assert!(matches!(out.as_ref(), Vector::Constant(c) if c.value().is_null()));
+            assert!(matches!(&out, Vector::Constant(c) if c.value().is_null()));
             assert_eq!(held_bytes(), 0);
         });
         let batch = input(vec![("s", Vector::new_constant("x".into(), n))]);
@@ -1973,7 +1973,7 @@ mod tests {
         bounded(32 << 10, || {
             let out = program.eval_one(&batch, None).unwrap();
             let (Vector::Dictionary(src), Vector::Dictionary(dst)) =
-                (batch.column(0).as_ref(), out.as_ref())
+                (batch.column(0), &out)
             else {
                 panic!("expected shared dictionary encoding");
             };
@@ -2106,7 +2106,7 @@ mod tests {
                 let program = ExprCompiler::compile_one(&expr, &batch.schema, None).unwrap();
                 let _scope = pool.enter_eval_memory_scope();
                 let out = program.eval_one(&batch, None).unwrap();
-                assert!(matches!(out.as_ref(), Vector::Constant(c)
+                assert!(matches!(&out, Vector::Constant(c)
                     if c.len == n && *c.value() == ScalarValue::Boolean(expected)));
             }
         }
@@ -2151,14 +2151,14 @@ mod tests {
         let codes = AlignedBuffer::from_fn(1_000_000, |i| (i % 2) as u32);
         let batch = RowVector::new(
             Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)])),
-            vec![Arc::new(Vector::Dictionary(DictionaryVector {
+            vec![Vector::Dictionary(DictionaryVector {
                 values: Arc::new(FlatVector::Int64 {
                     values: AlignedBuffer::from_slice(&[4, 8]),
                     nulls: None,
                 }),
                 indices: codes.clone(),
                 nulls: None,
-            }))],
+            })],
         )
         .unwrap();
         let key = binary(col("k"), BinaryOp::Add, lit(1_i64));
@@ -2167,7 +2167,7 @@ mod tests {
         {
             let _scope = pool.enter_eval_memory_scope();
             let result = program.eval_one(&batch, None).unwrap();
-            let Vector::Dictionary(dict) = result.as_ref() else {
+            let Vector::Dictionary(dict) = &result else {
                 panic!("arithmetic should reuse input codes");
             };
             assert_eq!(dict.indices.as_slice().as_ptr(), codes.as_slice().as_ptr());
@@ -2185,14 +2185,14 @@ mod tests {
         let codes = AlignedBuffer::from_fn(1_000_000, |i| (i % 100_000) as u32);
         let batch = RowVector::new(
             Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)])),
-            vec![Arc::new(Vector::Dictionary(DictionaryVector {
+            vec![Vector::Dictionary(DictionaryVector {
                 values: Arc::new(FlatVector::Int64 {
                     values: AlignedBuffer::from_fn(100_000, |i| i as i64),
                     nulls: None,
                 }),
                 indices: codes.clone(),
                 nulls: None,
-            }))],
+            })],
         )
         .unwrap();
         let key = binary(lit(10_i64), BinaryOp::Sub, col("k"));
@@ -2201,7 +2201,7 @@ mod tests {
         {
             let _scope = pool.enter_eval_memory_scope();
             let result = program.eval_one(&batch, None).unwrap();
-            let Vector::Dictionary(dict) = result.as_ref() else {
+            let Vector::Dictionary(dict) = &result else {
                 panic!("expected dictionary result");
             };
             assert_eq!(dict.indices.as_slice().as_ptr(), codes.as_slice().as_ptr());
@@ -2228,14 +2228,14 @@ mod tests {
     fn unused_dictionary_divisor_requires_dense_admission_on_fallback() {
         let batch = RowVector::new(
             Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)])),
-            vec![Arc::new(Vector::Dictionary(DictionaryVector {
+            vec![Vector::Dictionary(DictionaryVector {
                 values: Arc::new(FlatVector::Int64 {
                     values: AlignedBuffer::from_slice(&[2, 0]),
                     nulls: None,
                 }),
                 indices: AlignedBuffer::new_filled(0, 100_000),
                 nulls: None,
-            }))],
+            })],
         )
         .unwrap();
         let key = binary(lit(8_i64), BinaryOp::IntDiv, col("k"));
@@ -2262,10 +2262,10 @@ mod tests {
     fn simple_case_retires_each_replaced_operand() {
         let batch = RowVector::new(
             Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)])),
-            vec![Arc::new(Vector::Flat(FlatVector::Int64 {
+            vec![Vector::Flat(FlatVector::Int64 {
                 values: AlignedBuffer::from_fn(100_000, |i| i as i64),
                 nulls: None,
-            }))],
+            })],
         )
         .unwrap();
         let expr = Expr::Case {
@@ -2396,20 +2396,16 @@ mod tests {
         let mixed_batch = RowVector::new(
             Arc::clone(&mixed_schema),
             vec![
-                Arc::new(
-                    Vector::from_scalars(
+                Vector::from_scalars(
                         &DataType::Int64,
                         &[ScalarValue::Int64(3), ScalarValue::Int64(i64::MAX)],
                     )
                     .unwrap(),
-                ),
-                Arc::new(
-                    Vector::from_scalars(
+                Vector::from_scalars(
                         &DataType::UInt64,
                         &[ScalarValue::UInt64(7), ScalarValue::UInt64(u64::MAX)],
                     )
                     .unwrap(),
-                ),
             ],
         )
         .unwrap();
@@ -2452,16 +2448,12 @@ mod tests {
         let special_batch = RowVector::new(
             Arc::clone(&special_schema),
             vec![
-                Arc::new(
-                    Vector::from_scalars(
+                Vector::from_scalars(
                         &DataType::Decimal(8, 2),
                         &[ScalarValue::Decimal128(12_345, 8, 2)],
                     )
                     .unwrap(),
-                ),
-                Arc::new(
-                    Vector::from_scalars(&DataType::Date32, &[ScalarValue::Date32(10)]).unwrap(),
-                ),
+                Vector::from_scalars(&DataType::Date32, &[ScalarValue::Date32(10)]).unwrap(),
             ],
         )
         .unwrap();
@@ -2513,14 +2505,10 @@ mod tests {
         let case_batch = RowVector::new(
             Arc::clone(&case_schema),
             vec![
-                Arc::new(
-                    Vector::from_scalars(&DataType::Boolean, &[ScalarValue::Boolean(true)])
+                Vector::from_scalars(&DataType::Boolean, &[ScalarValue::Boolean(true)])
                         .unwrap(),
-                ),
-                Arc::new(
-                    Vector::from_scalars(&DataType::Int32, &[ScalarValue::Int32(i32::MAX)])
+                Vector::from_scalars(&DataType::Int32, &[ScalarValue::Int32(i32::MAX)])
                         .unwrap(),
-                ),
             ],
         )
         .unwrap();
@@ -2563,13 +2551,11 @@ mod tests {
         )]));
         let round_cast_batch = RowVector::new(
             Arc::clone(&round_cast_schema),
-            vec![Arc::new(
-                Vector::from_scalars(
+            vec![Vector::from_scalars(
                     &DataType::Decimal(3, 2),
                     &[ScalarValue::Decimal128(999, 3, 2)],
                 )
-                .unwrap(),
-            )],
+                .unwrap()],
         )
         .unwrap();
         let round_cast = goose_ir::scalar_fn(
@@ -2599,9 +2585,7 @@ mod tests {
         let i32_schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int32, true)]));
         let i32_batch = RowVector::new(
             Arc::clone(&i32_schema),
-            vec![Arc::new(
-                Vector::from_scalars(&DataType::Int32, &[ScalarValue::Int32(i32::MAX)]).unwrap(),
-            )],
+            vec![Vector::from_scalars(&DataType::Int32, &[ScalarValue::Int32(i32::MAX)]).unwrap()],
         )
         .unwrap();
         let bound_coal_i32 = goose_function::type_check_expr(
@@ -2628,10 +2612,8 @@ mod tests {
         let f32_schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Float32, true)]));
         let f32_batch = RowVector::new(
             Arc::clone(&f32_schema),
-            vec![Arc::new(
-                Vector::from_scalars(&DataType::Float32, &[ScalarValue::Float32(16_777_216.0)])
-                    .unwrap(),
-            )],
+            vec![Vector::from_scalars(&DataType::Float32, &[ScalarValue::Float32(16_777_216.0)])
+                    .unwrap()],
         )
         .unwrap();
         let raw_f32_add = binary(
@@ -2669,13 +2651,11 @@ mod tests {
         )]));
         let dec5_batch = RowVector::new(
             Arc::clone(&dec5_schema),
-            vec![Arc::new(
-                Vector::from_scalars(
+            vec![Vector::from_scalars(
                     &DataType::Decimal(5, 0),
                     &[ScalarValue::Decimal128(100, 5, 0)],
                 )
-                .unwrap(),
-            )],
+                .unwrap()],
         )
         .unwrap();
         let prov_dec_add = binary(
@@ -2703,13 +2683,11 @@ mod tests {
         )]));
         let ts_batch = RowVector::new(
             Arc::clone(&ts_schema),
-            vec![Arc::new(
-                Vector::from_scalars(
+            vec![Vector::from_scalars(
                     &DataType::TimestampMicros,
                     &[ScalarValue::TimestampMicros(0)],
                 )
-                .unwrap(),
-            )],
+                .unwrap()],
         )
         .unwrap();
         let ts_lit = Expr::Cast {
@@ -2883,7 +2861,7 @@ mod tests {
         // Physical column vector type mismatch even when schema metadata matches.
         let bad_col =
             Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8("x".into())]).unwrap();
-        let bad_batch = RowVector::new(Arc::clone(schema), vec![Arc::new(bad_col)]).unwrap();
+        let bad_batch = RowVector::new(Arc::clone(schema), vec![bad_col]).unwrap();
         assert_eq!(
             program.eval(&bad_batch).unwrap_err().code,
             ErrorCode::TypeMismatch
@@ -2899,7 +2877,7 @@ mod tests {
         let narrow_col =
             Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(125)]).unwrap();
         let narrow_batch =
-            RowVector::new(Arc::clone(&dec_schema), vec![Arc::new(narrow_col)]).unwrap();
+            RowVector::new(Arc::clone(&dec_schema), vec![narrow_col]).unwrap();
         let dec_prog = ExprCompiler::compile_one(&col("d"), &dec_schema, None).unwrap();
         let out = dec_prog.eval_one(&narrow_batch, None).unwrap();
         assert_eq!(out.data_type(), DataType::Decimal(10, 2));
@@ -2913,7 +2891,7 @@ mod tests {
             nulls: None,
         });
         let bad_dict_batch =
-            RowVector::new(Arc::clone(&dec_schema), vec![Arc::new(bad_dict)]).unwrap();
+            RowVector::new(Arc::clone(&dec_schema), vec![bad_dict]).unwrap();
         assert_eq!(
             dec_prog.eval_one(&bad_dict_batch, None).unwrap_err().code,
             ErrorCode::TypeMismatch
@@ -2931,7 +2909,7 @@ mod tests {
         assert!(tight_prog.is_infallible());
         let overflow_const = RowVector::new(
             Arc::clone(&tight_dec_schema),
-            vec![Arc::new(Vector::new_constant(ScalarValue::Int64(99), 1))],
+            vec![Vector::new_constant(ScalarValue::Int64(99), 1)],
         )
         .unwrap();
         assert_eq!(
@@ -2940,9 +2918,7 @@ mod tests {
         );
         let overflow_flat = RowVector::new(
             Arc::clone(&tight_dec_schema),
-            vec![Arc::new(
-                Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(99)]).unwrap(),
-            )],
+            vec![Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(99)]).unwrap()],
         )
         .unwrap();
         assert_eq!(
@@ -2952,10 +2928,10 @@ mod tests {
         // Out-of-precision native Decimal128 storage must also be rejected before evaluation.
         let overflow_native_const = RowVector::new(
             Arc::clone(&tight_dec_schema),
-            vec![Arc::new(Vector::new_constant(
+            vec![Vector::new_constant(
                 ScalarValue::Decimal128(99, 1, 0),
                 1,
-            ))],
+            )],
         )
         .unwrap();
         assert_eq!(
@@ -2967,12 +2943,12 @@ mod tests {
         );
         let overflow_native_flat = RowVector::new(
             Arc::clone(&tight_dec_schema),
-            vec![Arc::new(Vector::Flat(FlatVector::Decimal128 {
+            vec![Vector::Flat(FlatVector::Decimal128 {
                 values: AlignedBuffer::from_slice(&[99_i128]),
                 precision: 1,
                 scale: 0,
                 nulls: None,
-            }))],
+            })],
         )
         .unwrap();
         assert_eq!(
@@ -3087,7 +3063,7 @@ mod tests {
             .iter()
             .map(|(name, v)| Field::new(*name, v.data_type(), true))
             .collect();
-        let columns = columns.into_iter().map(|(_, v)| Arc::new(v)).collect();
+        let columns = columns.into_iter().map(|(_, v)| v).collect();
         RowVector::new(Arc::new(Schema::new(fields)), columns).unwrap()
     }
 
@@ -3115,7 +3091,7 @@ mod tests {
         let expr = scalar_fn(ScalarFunc::Upper, vec![col("s")]);
         let program = ExprCompiler::compile_one(&expr, &batch.schema, None).unwrap();
         let result = program.eval_one(&batch, None).unwrap();
-        let Vector::Dictionary(output) = result.as_ref() else {
+        let Vector::Dictionary(output) = &result else {
             panic!("UPPER expanded repeated codes");
         };
         assert_eq!(output.values.len(), 2);
@@ -4046,7 +4022,7 @@ mod tests {
         let ty = DataType::Decimal(12, 2);
         let schema = Arc::new(Schema::new(vec![Field::new("d", ty.clone(), true)]));
         let v = Vector::from_scalars(&DataType::Int64, &[25_i64.into(), 75_i64.into()]).unwrap();
-        let batch = RowVector::new(schema, vec![Arc::new(v)]).unwrap();
+        let batch = RowVector::new(schema, vec![v]).unwrap();
         let adjust = binary(
             lit(ScalarValue::Decimal128(100, 3, 2)),
             BinaryOp::Sub,
@@ -4061,8 +4037,8 @@ mod tests {
         let p = differential(&[product.clone(), product, col("d"), col("d")], &batch);
         assert!(matches!(root(&p, 0), Op::AdjustedDecimalProduct(_)));
         let out = p.eval(&batch).unwrap();
-        assert!(Arc::ptr_eq(&out[0], &out[1]));
-        assert!(Arc::ptr_eq(&out[2], &out[3]));
+        assert_eq!(out[0].storage_identity(), out[1].storage_identity());
+        assert_eq!(out[2].storage_identity(), out[3].storage_identity());
         assert_eq!(out[2].data_type(), ty);
     }
 
@@ -4076,15 +4052,12 @@ mod tests {
         let batch = RowVector::new(
             Arc::clone(&schema),
             vec![
-                Arc::new(
-                    Vector::from_scalars(
+                Vector::from_scalars(
                         &DataType::Boolean,
                         &[ScalarValue::Boolean(true), ScalarValue::Boolean(false)],
                     )
                     .unwrap(),
-                ),
-                Arc::new(
-                    Vector::from_scalars(
+                Vector::from_scalars(
                         &DataType::Boolean,
                         &[
                             ScalarValue::Null(DataType::Boolean),
@@ -4092,14 +4065,11 @@ mod tests {
                         ],
                     )
                     .unwrap(),
-                ),
-                Arc::new(
-                    Vector::from_scalars(
+                Vector::from_scalars(
                         &DataType::Int64,
                         &[ScalarValue::Int64(i64::MAX), ScalarValue::Int64(0)],
                     )
                     .unwrap(),
-                ),
             ],
         )
         .unwrap();
@@ -4143,20 +4113,16 @@ mod tests {
         let batch = RowVector::new(
             Arc::clone(&schema),
             vec![
-                Arc::new(
-                    Vector::from_scalars(
+                Vector::from_scalars(
                         &DataType::Boolean,
                         &[ScalarValue::Boolean(true), ScalarValue::Boolean(false)],
                     )
                     .unwrap(),
-                ),
-                Arc::new(
-                    Vector::from_scalars(
+                Vector::from_scalars(
                         &DataType::Boolean,
                         &[ScalarValue::Boolean(false), ScalarValue::Boolean(true)],
                     )
                     .unwrap(),
-                ),
             ],
         )
         .unwrap();
@@ -4228,13 +4194,11 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, true)]));
         let batch = RowVector::new(
             Arc::clone(&schema),
-            vec![Arc::new(
-                Vector::from_scalars(
+            vec![Vector::from_scalars(
                     &DataType::Int64,
                     &[ScalarValue::Int64(0), ScalarValue::Int64(499)],
                 )
-                .unwrap(),
-            )],
+                .unwrap()],
         )
         .unwrap();
         let mut pred = binary(col("n"), BinaryOp::Eq, lit(0_i64));
@@ -4286,18 +4250,18 @@ mod tests {
         let passthrough_batch = RowVector::new(
             Arc::clone(&schema),
             vec![
-                Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                Vector::Flat(FlatVector::Decimal128 {
                     values: AlignedBuffer::from_slice(&[1i128, 2]),
                     precision: 2,
                     scale: 0,
                     nulls: None,
-                })),
-                Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                }),
+                Vector::Flat(FlatVector::Decimal128 {
                     values: AlignedBuffer::from_slice(&[1000i128, 2000]),
                     precision: 2,
                     scale: 0,
                     nulls: None,
-                })),
+                }),
             ],
         )
         .unwrap();
@@ -4315,17 +4279,17 @@ mod tests {
         let valid_sparse = RowVector::new(
             Arc::clone(&schema),
             vec![
-                Arc::new(Vector::Dictionary(DictionaryVector {
+                Vector::Dictionary(DictionaryVector {
                     values: Arc::clone(&dict_backing),
                     indices: AlignedBuffer::from_slice(&[0u32, 1]),
                     nulls: Some(Bitmap::from_bools(&[true, false])),
-                })),
-                Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                }),
+                Vector::Flat(FlatVector::Decimal128 {
                     values: AlignedBuffer::from_slice(&[1i128, 2]),
                     precision: 2,
                     scale: 0,
                     nulls: None,
-                })),
+                }),
             ],
         )
         .unwrap();
@@ -4334,17 +4298,17 @@ mod tests {
         let invalid_sparse = RowVector::new(
             Arc::clone(&schema),
             vec![
-                Arc::new(Vector::Dictionary(DictionaryVector {
+                Vector::Dictionary(DictionaryVector {
                     values: Arc::clone(&dict_backing),
                     indices: AlignedBuffer::from_slice(&[0u32, 1]),
                     nulls: None,
-                })),
-                Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                }),
+                Vector::Flat(FlatVector::Decimal128 {
                     values: AlignedBuffer::from_slice(&[1i128, 2]),
                     precision: 2,
                     scale: 0,
                     nulls: None,
-                })),
+                }),
             ],
         )
         .unwrap();
@@ -4359,20 +4323,18 @@ mod tests {
         let valid_nested = RowVector::new(
             Arc::clone(&schema),
             vec![
-                Arc::new(
-                    Vector::from_dictionary(
+                Vector::from_dictionary(
                         AlignedBuffer::from_slice(&[0u32, 1]),
                         inner_dict.clone(),
                         Some(Bitmap::from_bools(&[true, false])),
                     )
                     .unwrap(),
-                ),
-                Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                Vector::Flat(FlatVector::Decimal128 {
                     values: AlignedBuffer::from_slice(&[1i128, 2]),
                     precision: 2,
                     scale: 0,
                     nulls: None,
-                })),
+                }),
             ],
         )
         .unwrap();
@@ -4381,20 +4343,18 @@ mod tests {
         let invalid_nested = RowVector::new(
             schema,
             vec![
-                Arc::new(
-                    Vector::from_dictionary(
+                Vector::from_dictionary(
                         AlignedBuffer::from_slice(&[0u32, 1]),
                         inner_dict,
                         None,
                     )
                     .unwrap(),
-                ),
-                Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                Vector::Flat(FlatVector::Decimal128 {
                     values: AlignedBuffer::from_slice(&[1i128, 2]),
                     precision: 2,
                     scale: 0,
                     nulls: None,
-                })),
+                }),
             ],
         )
         .unwrap();

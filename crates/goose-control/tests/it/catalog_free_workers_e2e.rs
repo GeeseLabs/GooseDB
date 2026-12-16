@@ -1036,9 +1036,7 @@ fn goose_container_sink_and_scan_with_two_catalog_free_workers() {
         .unwrap();
     let data = RowVector::new(
         Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
-        vec![Arc::new(
-            Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(1)]).unwrap(),
-        )],
+        vec![Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(1)]).unwrap()],
     )
     .unwrap();
     let db =

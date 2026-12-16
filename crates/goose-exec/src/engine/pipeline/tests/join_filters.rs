@@ -43,7 +43,7 @@ fn split_file_charges_local_pruning_to_owned_row_groups() {
     let schema = Schema::new(vec![Field::new("v", DataType::Int64, false)]);
     let values: Vec<_> = (0..128).map(ScalarValue::Int64).collect();
     let column = Vector::from_scalars(&DataType::Int64, &values).unwrap();
-    let batch = RowVector::new(Arc::new(schema.clone()), vec![Arc::new(column)]).unwrap();
+    let batch = RowVector::new(Arc::new(schema.clone()), vec![column]).unwrap();
     goose_io::IcebergTableWriter::write_table(dir.path(), &schema, &[batch], None, 32, &[])
         .unwrap();
     let source: Arc<dyn TableSource> =
@@ -132,8 +132,7 @@ fn mixed_committed_and_worker_local_filters_keep_every_shared_row_once() {
     let mut writer = goose_io::StreamingParquetWriter::new(&path, &schema, 32).unwrap();
     let values: Vec<_> = (0..256).map(ScalarValue::Int64).collect();
     let col = Vector::from_scalars(&DataType::Int64, &values).unwrap();
-    let batch =
-        RowVector::new_with_rows(Arc::new(schema.clone()), vec![Arc::new(col)], 256).unwrap();
+    let batch = RowVector::new_with_rows(Arc::new(schema.clone()), vec![col], 256).unwrap();
     writer.write_batch(&batch).unwrap();
     writer.finish().unwrap();
     let source: Arc<dyn TableSource> =
@@ -249,16 +248,16 @@ fn incoming_advisory_rf_forwards_to_inner_build_and_skips_null_safe_or_outer() {
     let probe_batch = RowVector::new(
         Arc::new(probe_schema.clone()),
         vec![
-            Arc::new(Vector::from_scalars(&DataType::Int64, &p_keys).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Int64, &p_vals).unwrap()),
+            Vector::from_scalars(&DataType::Int64, &p_keys).unwrap(),
+            Vector::from_scalars(&DataType::Int64, &p_vals).unwrap(),
         ],
     )
     .unwrap();
     let build_batch = RowVector::new(
         Arc::new(build_schema.clone()),
         vec![
-            Arc::new(Vector::from_scalars(&DataType::Int64, &b_keys).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Int64, &b_vals).unwrap()),
+            Vector::from_scalars(&DataType::Int64, &b_keys).unwrap(),
+            Vector::from_scalars(&DataType::Int64, &b_vals).unwrap(),
         ],
     )
     .unwrap();
@@ -390,9 +389,7 @@ fn left_build_reuses_only_a_completed_inner_domain_and_preserves_unmatched_rows(
         let values: Vec<_> = keys.into_iter().map(ScalarValue::Int64).collect();
         let batch = RowVector::new(
             Arc::new(schema.clone()),
-            vec![Arc::new(
-                Vector::from_scalars(&DataType::Int64, &values).unwrap(),
-            )],
+            vec![Vector::from_scalars(&DataType::Int64, &values).unwrap()],
         )
         .unwrap();
         let source: Arc<dyn TableSource> = if name == "dk" {

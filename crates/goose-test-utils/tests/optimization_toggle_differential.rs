@@ -139,11 +139,11 @@ fn optimization_toggle_and_fast_path_differential_matrix() {
     let events_batch = RowVector::new_with_rows(
         Arc::new(events_schema.clone()),
         vec![
-            Arc::new(Vector::from_scalars(&DataType::Int32, &e_id).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Int32, &e_grp).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Int32, &e_ts).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Int32, &e_tag).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Int64, &e_val).unwrap()),
+            Vector::from_scalars(&DataType::Int32, &e_id).unwrap(),
+            Vector::from_scalars(&DataType::Int32, &e_grp).unwrap(),
+            Vector::from_scalars(&DataType::Int32, &e_ts).unwrap(),
+            Vector::from_scalars(&DataType::Int32, &e_tag).unwrap(),
+            Vector::from_scalars(&DataType::Int64, &e_val).unwrap(),
         ],
         n_events,
     )
@@ -193,10 +193,10 @@ fn optimization_toggle_and_fast_path_differential_matrix() {
     let probe_batch = RowVector::new_with_rows(
         Arc::new(probe_schema.clone()),
         vec![
-            Arc::new(Vector::from_scalars(&DataType::Int32, &p_grp).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Int32, &p_ts).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Int32, &p_tag).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Int64, &p_weight).unwrap()),
+            Vector::from_scalars(&DataType::Int32, &p_grp).unwrap(),
+            Vector::from_scalars(&DataType::Int32, &p_ts).unwrap(),
+            Vector::from_scalars(&DataType::Int32, &p_tag).unwrap(),
+            Vector::from_scalars(&DataType::Int64, &p_weight).unwrap(),
         ],
         n_probe,
     )

@@ -507,7 +507,7 @@ impl CandidateJoin {
         let n = batch.active_rows();
         if n != 0 {
             if let Some(cols) = &self.projection {
-                batch.columns = cols.iter().map(|i| Arc::clone(batch.column(*i))).collect();
+                batch.columns = cols.iter().map(|i| batch.column(*i).clone()).collect();
             }
             batch.schema = Arc::clone(&self.output);
             self.metrics.add_rows_out(n as u64);

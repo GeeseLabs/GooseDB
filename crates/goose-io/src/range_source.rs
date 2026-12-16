@@ -347,10 +347,10 @@ impl TableSource for RangeTableSource {
                 let values = (start..start + len as u64)
                     .map(|row| self.value(row))
                     .collect::<Result<Vec<_>, _>>()?;
-                vec![Arc::new(
+                vec![
                     Vector::from_scalars(&schema.field(0).data_type, &values)
                         .map_err(IoError::from_vector)?,
-                )]
+                ]
             } else {
                 Vec::new()
             };
@@ -403,10 +403,10 @@ impl goose_vector::MorselBatchCursor for RangeMorselCursor {
             let values = (start..start + len as u64)
                 .map(|row| self.value(row))
                 .collect::<Result<Vec<_>, _>>()?;
-            vec![Arc::new(
+            vec![
                 Vector::from_scalars(&self.schema.field(0).data_type, &values)
                     .map_err(IoError::from_vector)?,
-            )]
+            ]
         } else {
             Vec::new()
         };

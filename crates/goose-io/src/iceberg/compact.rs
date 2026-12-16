@@ -1215,7 +1215,7 @@ mod tests {
         let schema = Schema::new(vec![Field::new("p", DataType::Int32, false)]);
         let values = [1, 1, 2].map(ScalarValue::Int32);
         let column = Vector::from_scalars(&DataType::Int32, &values).unwrap();
-        let rows = RowVector::new(Arc::new(schema.clone()), vec![Arc::new(column)]).unwrap();
+        let rows = RowVector::new(Arc::new(schema.clone()), vec![column]).unwrap();
         IcebergTableWriter::write_table_v3(
             root,
             &schema,

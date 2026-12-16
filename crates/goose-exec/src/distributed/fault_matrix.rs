@@ -343,7 +343,7 @@ fn expected(shape: Shape, staged: bool, inline: bool) -> Lifecycle {
 }
 
 fn frame(schema: &Arc<Schema>, rows: usize) -> Vec<u8> {
-    let column = Arc::new(Vector::new_constant(ScalarValue::Int64(1), rows));
+    let column = Vector::new_constant(ScalarValue::Int64(1), rows);
     let batch = RowVector::new(schema.clone(), vec![column]).expect("valid batch");
     encode_row_vector_chunk(&[batch])
 }

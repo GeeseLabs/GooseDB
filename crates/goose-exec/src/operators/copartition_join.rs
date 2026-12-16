@@ -726,7 +726,7 @@ struct TableEmitter<K: GroupKeyStore> {
     table: AggHashTable<K>,
     backing: K::EmitBacking,
     num_keys: usize,
-    acc_cols: Option<Vec<Arc<Vector>>>,
+    acc_cols: Option<Vec<Vector>>,
 }
 
 impl<K: GroupKeyStore> TableEmitter<K> {
@@ -753,14 +753,14 @@ impl<K: GroupKeyStore> TableEmitter<K> {
         })
     }
 
-    fn emit_agg_col(&self, agg_idx: usize, gids: &[u32]) -> Arc<Vector> {
+    fn emit_agg_col(&self, agg_idx: usize, gids: &[u32]) -> Vector {
         let col = &self
             .acc_cols
             .as_ref()
             .expect("aggregate columns emitted when projected")[agg_idx];
         let len = gids.len();
         if len == 0 {
-            return Arc::new(col.slice(0, 0));
+            return col.slice(0, 0);
         }
         let first = gids[0] as usize;
         let last = gids[len - 1] as usize;
@@ -771,27 +771,22 @@ impl<K: GroupKeyStore> TableEmitter<K> {
                 .enumerate()
                 .all(|(i, &g)| g as usize == first + i);
         if is_contiguous {
-            Arc::new(col.slice(first, len))
+            col.slice(first, len)
         } else {
-            Arc::new(col.take(gids))
+            col.take(gids)
         }
     }
 }
 
 trait EmitKeyColumn: GroupKeyStore {
-    fn emit_key_col(
-        &self,
-        col_idx: usize,
-        gids: &[u32],
-        backing: &Self::EmitBacking,
-    ) -> Arc<Vector>;
+    fn emit_key_col(&self, col_idx: usize, gids: &[u32], backing: &Self::EmitBacking) -> Vector;
 }
 
 impl EmitKeyColumn for I64KeyStore {
-    fn emit_key_col(&self, _col_idx: usize, gids: &[u32], backing: &()) -> Arc<Vector> {
+    fn emit_key_col(&self, _col_idx: usize, gids: &[u32], backing: &()) -> Vector {
         let len = gids.len();
         if len == 0 {
-            return Arc::clone(&self.emit_keys(0, 0, backing)[0]);
+            return self.emit_keys(0, 0, backing)[0].clone();
         }
         let first = gids[0] as usize;
         let last = gids[len - 1] as usize;
@@ -802,7 +797,7 @@ impl EmitKeyColumn for I64KeyStore {
                 .enumerate()
                 .all(|(i, &g)| g as usize == first + i);
         if is_contiguous {
-            return Arc::clone(&self.emit_keys(first, len, backing)[0]);
+            return self.emit_keys(first, len, backing)[0].clone();
         }
         let dt = self.config();
         let null_g = self.null_group();
@@ -822,10 +817,10 @@ impl EmitKeyColumn for I64KeyStore {
                 for &g in gids {
                     out.push(self.keys[g as usize] as $ty);
                 }
-                Arc::new(Vector::Flat(FlatVector::$variant {
+                Vector::Flat(FlatVector::$variant {
                     values: out.freeze(),
                     nulls,
-                }))
+                })
             }};
         }
         match dt {
@@ -850,14 +845,14 @@ impl EmitKeyColumn for Utf8KeyStore {
         _col_idx: usize,
         gids: &[u32],
         backing: &Arc<Vec<StringBuffer>>,
-    ) -> Arc<Vector> {
+    ) -> Vector {
         let len = gids.len();
         if len == 0 {
-            return Arc::new(Vector::Flat(FlatVector::Utf8 {
+            return Vector::Flat(FlatVector::Utf8 {
                 views: AlignedBuffer::from_slice(&[]),
                 buffers: Arc::clone(backing),
                 nulls: None,
-            }));
+            });
         }
         let null_g = self.null_group();
         let nulls = null_g.and_then(|ng| {
@@ -874,11 +869,11 @@ impl EmitKeyColumn for Utf8KeyStore {
         for &g in gids {
             out.push(self.views[g as usize]);
         }
-        Arc::new(Vector::Flat(FlatVector::Utf8 {
+        Vector::Flat(FlatVector::Utf8 {
             views: out.freeze(),
             buffers: Arc::clone(backing),
             nulls,
-        }))
+        })
     }
 }
 
@@ -888,17 +883,13 @@ impl EmitKeyColumn for RowKeyStore {
         col_idx: usize,
         gids: &[u32],
         backing: &Vec<Arc<Vec<StringBuffer>>>,
-    ) -> Arc<Vector> {
-        Arc::new(gather_stored_key_col(
-            &self.key_cols[col_idx],
-            gids,
-            &backing[col_idx],
-        ))
+    ) -> Vector {
+        gather_stored_key_col(&self.key_cols[col_idx], gids, &backing[col_idx])
     }
 }
 
 impl<K: EmitKeyColumn> TableEmitter<K> {
-    fn emit_columns(&self, out_cols: &[usize], gids: &[u32]) -> Vec<Arc<Vector>> {
+    fn emit_columns(&self, out_cols: &[usize], gids: &[u32]) -> Vec<Vector> {
         out_cols
             .iter()
             .map(|&col| {
@@ -1127,10 +1118,10 @@ fn null_columns_for_slice(
     schema: &Schema,
     range: std::ops::Range<usize>,
     len: usize,
-) -> Vec<Arc<Vector>> {
+) -> Vec<Vector> {
     schema.fields[range]
         .iter()
-        .map(|f| Arc::new(Vector::new_null(f.data_type.clone(), len)))
+        .map(|f| Vector::new_null(f.data_type.clone(), len))
         .collect()
 }
 

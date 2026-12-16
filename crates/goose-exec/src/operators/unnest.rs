@@ -185,7 +185,7 @@ impl UnnestOp {
             .filter(|on| !matches!(on, Expr::Literal(ScalarValue::Boolean(true))));
         if vectors.len() == 1
             && condition.is_none()
-            && let Vector::Dictionary(dict) = vectors[0].as_ref()
+            && let Vector::Dictionary(dict) = &vectors[0]
             && self.try_process_dictionary(
                 &batch,
                 active,
@@ -206,12 +206,11 @@ impl UnnestOp {
                 let out = if let Some(row) = fallback {
                     charge.try_grow(fixed)?;
                     let mut columns = batch.take(&[row as u32]).columns;
-                    columns.extend(self.fields.iter().map(|f| {
-                        Arc::new(Vector::new_constant(
-                            ScalarValue::Null(f.data_type.clone()),
-                            1,
-                        ))
-                    }));
+                    columns.extend(
+                        self.fields.iter().map(|f| {
+                            Vector::new_constant(ScalarValue::Null(f.data_type.clone()), 1)
+                        }),
+                    );
                     RowVector::new(schema.clone(), columns).map_err(ExecError::from_vector)?
                 } else {
                     let out = chunk.take(&batch, &schema)?;
@@ -470,12 +469,11 @@ impl UnnestOp {
             let out = if let Some(row) = fallback {
                 charge.try_grow(fixed)?;
                 let mut columns = batch.take(&[row as u32]).columns;
-                columns.extend(self.fields.iter().map(|f| {
-                    Arc::new(Vector::new_constant(
-                        ScalarValue::Null(f.data_type.clone()),
-                        1,
-                    ))
-                }));
+                columns.extend(
+                    self.fields
+                        .iter()
+                        .map(|f| Vector::new_constant(ScalarValue::Null(f.data_type.clone()), 1)),
+                );
                 RowVector::new(schema.clone(), columns).map_err(ExecError::from_vector)?
             } else {
                 let count = row_indices.len();
@@ -484,18 +482,18 @@ impl UnnestOp {
                 }
                 let mut columns = take_input_columns(batch, schema.len(), row_indices);
                 let out_indices = AlignedBuffer::from_slice(elem_indices);
-                columns.push(Arc::new(Vector::Dictionary(DictionaryVector {
+                columns.push(Vector::Dictionary(DictionaryVector {
                     indices: out_indices,
                     values: elem_values.clone(),
                     nulls: None,
-                })));
+                }));
                 if let Some(ords) = ordinals {
                     let frozen =
                         std::mem::replace(ords, MutableBuffer::with_capacity(cap)).freeze();
-                    columns.push(Arc::new(Vector::Flat(FlatVector::Int64 {
+                    columns.push(Vector::Flat(FlatVector::Int64 {
                         values: frozen,
                         nulls: None,
-                    })));
+                    }));
                 }
                 row_indices.clear();
                 elem_indices.clear();
@@ -610,11 +608,11 @@ impl UnnestOp {
     }
 }
 
-fn take_input_columns(input: &RowVector, out_cols: usize, rows: &[u32]) -> Vec<Arc<Vector>> {
+fn take_input_columns(input: &RowVector, out_cols: usize, rows: &[u32]) -> Vec<Vector> {
     // Share input payloads across each repeat of a row, including variable-length constants.
     let mut columns = Vec::with_capacity(out_cols);
     for values in &input.columns {
-        columns.push(Arc::new(values.take_shared(rows)));
+        columns.push(values.take_shared(rows));
     }
     columns
 }
@@ -647,13 +645,13 @@ impl Chunk {
         for builder in &mut self.columns {
             let finished =
                 std::mem::replace(builder, VariantVectorBuilder::with_capacity(0)).finish();
-            columns.push(Arc::new(Vector::Flat(finished)));
+            columns.push(Vector::Flat(finished));
         }
         if let Some(ordinals) = &mut self.ordinals {
-            columns.push(Arc::new(Vector::Flat(goose_vector::FlatVector::Int64 {
+            columns.push(Vector::Flat(goose_vector::FlatVector::Int64 {
                 values: std::mem::take(ordinals).freeze(),
                 nulls: None,
-            })));
+            }));
         }
         let count = self.rows.len();
         self.rows = Vec::new();
@@ -684,7 +682,7 @@ mod tests {
             ],
         )
         .unwrap();
-        let batch = RowVector::new_with_rows(schema, vec![Arc::new(values)], 2)
+        let batch = RowVector::new_with_rows(schema, vec![values], 2)
             .unwrap()
             .with_selection(SelectivityVector::from_bitmap(Bitmap::from_bools(&[
                 true, false,
@@ -747,19 +745,18 @@ mod tests {
         });
         let flat_vec = Vector::Flat(dict_vec.to_flat());
         let ids: Vec<ScalarValue> = (0..indices.len() as i64).map(ScalarValue::Int64).collect();
-        let id_vec = Arc::new(Vector::from_scalars(&DataType::Int64, &ids).unwrap());
+        let id_vec = Vector::from_scalars(&DataType::Int64, &ids).unwrap();
 
         let dict_batch = RowVector::new_with_rows(
             schema.clone(),
-            vec![id_vec.clone(), Arc::new(dict_vec)],
+            vec![id_vec.clone(), dict_vec],
             indices.len(),
         )
         .unwrap()
         .with_selection(selection.clone());
-        let flat_batch =
-            RowVector::new_with_rows(schema, vec![id_vec, Arc::new(flat_vec)], indices.len())
-                .unwrap()
-                .with_selection(selection);
+        let flat_batch = RowVector::new_with_rows(schema, vec![id_vec, flat_vec], indices.len())
+            .unwrap()
+            .with_selection(selection);
 
         let collect = |batch: RowVector, outer: bool, with_ord: bool| {
             let mut fields = vec![Field::new("tag", DataType::Variant, true)];
@@ -776,7 +773,7 @@ mod tests {
             let mut rows = Vec::new();
             let mut saw_dict_out = false;
             op.process(batch, |chunk| {
-                if let Vector::Dictionary(d) = chunk.column(2).as_ref() {
+                if let Vector::Dictionary(d) = chunk.column(2) {
                     saw_dict_out = true;
                     // Distinct elements across active arrays are "a", "b", and json null (3 total).
                     assert_eq!(d.values.len(), 3);
@@ -827,8 +824,7 @@ mod tests {
             ),
             nulls: None,
         });
-        let bad_batch =
-            RowVector::new_with_rows(schema.clone(), vec![Arc::new(bad_dict)], 4).unwrap();
+        let bad_batch = RowVector::new_with_rows(schema.clone(), vec![bad_dict], 4).unwrap();
         let op = UnnestOp::new(
             None,
             vec![col_ref(&tags)],
@@ -853,7 +849,7 @@ mod tests {
             ),
             nulls: None,
         });
-        let tight_batch = RowVector::new_with_rows(schema, vec![Arc::new(tight_dict)], 8).unwrap();
+        let tight_batch = RowVector::new_with_rows(schema, vec![tight_dict], 8).unwrap();
         let pool = MemoryPool::new(4096);
         let tight_op = UnnestOp::new(
             None,

@@ -32,7 +32,7 @@ use super::dag::DagNode;
 use super::dag::Op;
 use super::*;
 
-type Value = Arc<Vector>;
+type Value = Vector;
 type Mask<'a> = Option<&'a SelectivityVector>;
 
 #[derive(Clone, Copy)]
@@ -109,18 +109,18 @@ fn copy_try_rows(
 /// shares its slabs and arena, so only their retained payload outlives concat.
 fn assemble_case(
     target: &DataType,
-    parts: &[Arc<Vector>],
+    parts: &[Vector],
     order: &[u32],
-) -> exn::Result<Arc<Vector>, ExecError> {
+) -> exn::Result<Vector, ExecError> {
     let mut scratch = EvalScratchGuard::default();
     if goose_vector::eval_memory::is_active() {
         scratch
             .try_reserve_total(crate::operators::window::concat_workspace_bytes(parts))
             .map_err(ExecError::from_vector)?;
     }
-    let vectors: Vec<_> = parts.iter().map(Arc::as_ref).collect();
-    let joined = Arc::new(Vector::concat(target, &vectors).map_err(ExecError::from_vector)?);
-    if joined.len() == order.len() && matches!(joined.as_ref(), Vector::Constant(_)) {
+    let vectors: Vec<_> = parts.iter().collect();
+    let joined = Vector::concat(target, &vectors).map_err(ExecError::from_vector)?;
+    if joined.len() == order.len() && matches!(&joined, Vector::Constant(_)) {
         scratch.transfer_to_scope();
         return Ok(joined);
     }
@@ -131,7 +131,7 @@ fn assemble_case(
         Vector::Flat(FlatVector::Variant { arena, .. }) => arena.len(),
         Vector::Flat(FlatVector::Utf8 { .. } | FlatVector::Binary { .. }) => parts
             .iter()
-            .map(|p| crate::operators::window::peeled_constant_payload_bytes(p))
+            .map(crate::operators::window::peeled_constant_payload_bytes)
             .sum(),
         _ => 0,
     };
@@ -140,44 +140,38 @@ fn assemble_case(
         .try_resize(retained)
         .map_err(ExecError::from_vector)?;
     scratch.transfer_to_scope();
-    Ok(Arc::new(out))
+    Ok(out)
 }
 
 pub(crate) fn widen_column(input: &Value, ty: &DataType) -> exn::Result<Value, ExecError> {
     let DataType::Decimal(precision, scale) = *ty else {
         return Ok(input.clone());
     };
-    Ok(match input.as_ref() {
+    Ok(match input {
         Vector::Flat(FlatVector::Int64 { values, nulls }) => {
             goose_vector::eval_memory::try_reserve_eval_bytes(
                 values.len().saturating_mul(size_of::<i128>()),
             )
             .map_err(ExecError::from_vector)?;
-            Arc::new(Vector::Flat(FlatVector::Decimal128 {
+            Vector::Flat(FlatVector::Decimal128 {
                 values: AlignedBuffer::from_fn(values.len(), |i| i128::from(values[i])),
                 precision,
                 scale,
                 nulls: nulls.clone(),
-            }))
+            })
         }
         Vector::Constant(c) => match *c.value() {
-            ScalarValue::Int64(v) => Arc::new(Vector::new_constant(
+            ScalarValue::Int64(v) => Vector::new_constant(
                 ScalarValue::Decimal128(i128::from(v), precision, scale),
                 c.len,
-            )),
-            ScalarValue::Null(DataType::Int64) => Arc::new(Vector::new_null(ty.clone(), c.len)),
+            ),
+            ScalarValue::Null(DataType::Int64) => Vector::new_null(ty.clone(), c.len),
             _ => input.clone(),
         },
         Vector::Dictionary(d) if d.values.data_type() == DataType::Int64 => {
-            let widened = widen_column(&Arc::new(d.values.to_vector()), ty)?;
-            Arc::new(
-                Vector::from_dictionary(
-                    d.indices.clone(),
-                    widened.as_ref().clone(),
-                    d.nulls.clone(),
-                )
-                .map_err(ExecError::from_vector)?,
-            )
+            let widened = widen_column(&d.values.to_vector(), ty)?;
+            Vector::from_dictionary(d.indices.clone(), widened, d.nulls.clone())
+                .map_err(ExecError::from_vector)?
         }
         _ => input.clone(),
     })
@@ -222,7 +216,7 @@ fn scalar(
     n: usize,
     preserve_dictionaries: bool,
 ) -> exn::Result<Vector, ExecError> {
-    let refs: Vec<_> = args.iter().map(Arc::as_ref).collect();
+    let refs: Vec<_> = args.iter().collect();
     if let [Vector::Dictionary(dict), rest @ ..] = refs.as_slice()
         && let Some(out) = if preserve_dictionaries {
             entry.eval_dictionary_any_density(dict, rest, active, ty)
@@ -590,7 +584,7 @@ impl DagBlock {
                     || node.is_nullif()
                     || matches!(node.op.as_ref(), Op::Cast(_));
                 slot.charge = allocations.retain(
-                    slot.value.as_deref().unwrap(),
+                    slot.value.as_ref().unwrap(),
                     delta,
                     metered.then_some(fixed),
                 )?;
@@ -598,7 +592,11 @@ impl DagBlock {
                 for (&id, arg) in node.inputs.iter().zip(args.drain(..)) {
                     if slots[id].remaining == 0 {
                         let mut charge = std::mem::take(&mut slots[id].charge);
-                        if Arc::strong_count(&arg) > 1 {
+                        if slot
+                            .value
+                            .as_ref()
+                            .is_some_and(|out| out.shares_storage(&arg))
+                        {
                             slot.charge.orphan += std::mem::take(&mut charge.orphan);
                         }
                         freed += allocations.release(charge);
@@ -646,7 +644,7 @@ impl DagBlock {
     ) -> exn::Result<Value, ExecError> {
         let n = frame.batch.num_rows;
         if n == 0 || active.is_some_and(SelectivityVector::is_empty_selection) {
-            return Ok(Arc::new(Vector::new_null(ty.clone(), n)));
+            return Ok(Vector::new_null(ty.clone(), n));
         }
         match self.value(frame, active) {
             Err(err) if err.code.is_try_recoverable() => {}
@@ -670,9 +668,7 @@ impl DagBlock {
             QueryDeadline::current(),
             rows.len() == n,
         )?;
-        Vector::from_scalars(ty, &out)
-            .map(Arc::new)
-            .map_err(ExecError::from_vector)
+        Vector::from_scalars(ty, &out).map_err(ExecError::from_vector)
     }
 
     fn recover(
@@ -730,8 +726,7 @@ impl DagNode {
         if let Op::Binary(entry) = self.op.as_ref()
             && entry.op.is_arithmetic()
             && let (Vector::Dictionary(dict), Vector::Constant(_))
-            | (Vector::Constant(_), Vector::Dictionary(dict)) =
-                (args[0].as_ref(), args[1].as_ref())
+            | (Vector::Constant(_), Vector::Dictionary(dict)) = (&args[0], &args[1])
             && dict.values.len() < dict.indices.len()
             && goose_ir::decimal::arithmetic_type(
                 &args[0].data_type(),
@@ -779,7 +774,7 @@ impl DagNode {
                 } else {
                     value
                 };
-                return Ok(Arc::new(masked));
+                return Ok(masked);
             }
             // An unused or inactive entry may fail. Admit dense evaluation before
             // retrying on referenced rows, preserving their error order.
@@ -808,10 +803,7 @@ impl DagNode {
         if ty.is_variable_width() && !self.is_nullif() {
             return 0;
         }
-        let all_constants = || {
-            args.iter()
-                .all(|v| matches!(v.as_ref(), Vector::Constant(_)))
-        };
+        let all_constants = || args.iter().all(|v| matches!(v, Vector::Constant(_)));
         match self.op.as_ref() {
             Op::Literal(_) | Op::Column(_) | Op::Case { .. } | Op::Try(_) => return 0,
             Op::NullIfValidity(_) if all_constants() => {
@@ -825,7 +817,7 @@ impl DagNode {
                 if !args[0].may_have_nulls() {
                     return 0;
                 }
-                let borrowed = matches!(args[0].as_ref(), Vector::Flat(_));
+                let borrowed = matches!(&args[0], Vector::Flat(_));
                 return bits * (usize::from(!borrowed) + usize::from(!*negated));
             }
             // Lower and upper comparisons plus their conjunction, each
@@ -842,9 +834,7 @@ impl DagNode {
             Op::InList(_) | Op::ShortPrefixIn(..) => return 2 * bits,
             _ => {}
         }
-        if self.is_nullif()
-            && matches!(args[0].as_ref(), Vector::Constant(c) if c.value().is_null())
-        {
+        if self.is_nullif() && matches!(&args[0], Vector::Constant(c) if c.value().is_null()) {
             return 0;
         }
         if all_constants() {
@@ -908,20 +898,18 @@ impl DagNode {
                     .as_ref()
                         != Some(ty)
                         || partial_active
-                            && (args
-                                .iter()
-                                .any(|v| matches!(v.as_ref(), Vector::Dictionary(_)))
+                            && (args.iter().any(|v| matches!(v, Vector::Dictionary(_)))
                                 || active.is_some_and(|m| m.active_count() < n.div_ceil(2))));
                 let fused_div = entry.op == BinaryOp::Div
                     && (!partial_active || native_division)
-                    && matches!(args[1].as_ref(), Vector::Constant(_))
-                    && matches!(args[0].as_ref(), Vector::Flat(FlatVector::Decimal128 { values, .. })
+                    && matches!(&args[1], Vector::Constant(_))
+                    && matches!(&args[0], Vector::Flat(FlatVector::Decimal128 { values, .. })
                         if goose_function::kernels::decimal_magnitude_bound(values.as_slice()) <= i64::MAX as u128);
                 let decoded = args
                     .iter()
                     .map(|v| {
                         if decimal_cast && v.data_type().is_integer() {
-                            return if matches!(v.as_ref(), Vector::Constant(_)) {
+                            return if matches!(v, Vector::Constant(_)) {
                                 v.cast_workspace(ty, partial_active)
                             } else {
                                 data.saturating_add(bits)
@@ -933,14 +921,14 @@ impl DagNode {
                         if decimal || integer_division || v.data_type() == *ty {
                             return v.dictionary_decode_bytes(bits);
                         }
-                        if matches!(v.as_ref(), Vector::Constant(_)) && !masked_cast {
+                        if matches!(v, Vector::Constant(_)) && !masked_cast {
                             return 0;
                         }
                         let cast = v.cast_workspace(ty, masked_cast);
                         // A cast that preserves codes must still be decoded at the
                         // promoted width for the primitive slice loop.
-                        if matches!(v.as_ref(), Vector::Dictionary(d) if d.values.len() < n)
-                            || matches!(v.as_ref(), Vector::Constant(_))
+                        if matches!(v, Vector::Dictionary(d) if d.values.len() < n)
+                            || matches!(v, Vector::Constant(_))
                         {
                             cast.saturating_add(data).saturating_add(bits)
                         } else {
@@ -1005,7 +993,7 @@ impl DagNode {
             Op::IsNull(negated) => goose_function::eval_is_null(&args[0], *negated),
             Op::NullIfValidity(negated) => {
                 let valid = if let (Vector::Constant(left), Vector::Constant(right)) =
-                    (args[0].as_ref(), args[1].as_ref())
+                    (&args[0], &args[1])
                 {
                     // Inactive rows are NULL. A non-null constant result
                     // therefore has exactly the active mask as its validity.
@@ -1015,10 +1003,10 @@ impl DagNode {
                             .sql_partial_cmp(right.value())
                             .is_some_and(|o| o.is_eq());
                     let Some(mask) = bitmap.filter(|_| !is_null) else {
-                        return Ok(Arc::new(Vector::new_constant(
+                        return Ok(Vector::new_constant(
                             ScalarValue::Boolean(is_null != *negated),
                             n,
-                        )));
+                        ));
                     };
                     mask.clone()
                 } else {
@@ -1063,17 +1051,17 @@ impl DagNode {
                     ty,
                     bitmap,
                 ) {
-                    return Ok(Arc::new(v));
+                    return Ok(v);
                 }
                 let literal = Vector::new_constant(a.literal.clone(), n);
                 let (l, r) = if a.left_constant {
-                    (&literal, input.as_ref())
+                    (&literal, input)
                 } else {
-                    (input.as_ref(), &literal)
+                    (input, &literal)
                 };
                 // The unfused adjustment stays live until multiplication finishes.
                 let mut intermediate = EvalScratchGuard::default();
-                let bytes = if matches!(input.as_ref(), Vector::Constant(_)) {
+                let bytes = if matches!(input, Vector::Constant(_)) {
                     input.cast_workspace(&a.inner_type, bitmap.is_some())
                 } else {
                     n.saturating_mul(a.inner_type.nominal_byte_width())
@@ -1084,9 +1072,9 @@ impl DagNode {
                     .map_err(ExecError::from_vector)?;
                 let adjusted = binary(a.inner, l, r, active, &a.inner_type)?;
                 let (l, r) = if a.factor_first {
-                    (factor.as_ref(), &adjusted)
+                    (factor, &adjusted)
                 } else {
-                    (&adjusted, factor.as_ref())
+                    (&adjusted, factor)
                 };
                 binary(a.mul, l, r, active, ty)?
             }
@@ -1119,7 +1107,6 @@ impl DagNode {
                 if remaining.is_empty_selection() {
                     return Vector::new_constant(ScalarValue::Boolean(entry.op == BinaryOp::Or), n)
                         .with_active_rows(bitmap)
-                        .map(Arc::new)
                         .map_err(ExecError::from_vector);
                 }
                 // The logical kernel builds fresh result words, so no RHS
@@ -1127,10 +1114,7 @@ impl DagNode {
                 let _rhs_memory = RunRollback::enter();
                 let rhs = right.value(frame, Some(&remaining))?;
                 let mut decoded = EvalScratchGuard::default();
-                if !matches!(
-                    (args[0].as_ref(), rhs.as_ref()),
-                    (Vector::Constant(_), Vector::Constant(_))
-                ) {
+                if !matches!((&args[0], &rhs), (Vector::Constant(_), Vector::Constant(_))) {
                     let bits = bitmap_bytes(n);
                     decoded
                         .try_reserve_total(
@@ -1184,7 +1168,7 @@ impl DagNode {
                 );
             }
         };
-        Ok(Arc::new(result))
+        Ok(result)
     }
 }
 
@@ -1222,7 +1206,7 @@ fn simple_case(
     }
     let other = match otherwise {
         Some(b) => b.value(frame, active)?,
-        None => Arc::new(Vector::new_null(ty.clone(), n)),
+        None => Vector::new_null(ty.clone(), n),
     };
     let mask = active.and_then(SelectivityVector::bitmap);
     if selected.is_empty_selection() {
@@ -1231,20 +1215,16 @@ fn simple_case(
                 .map_err(ExecError::from_vector)?;
         }
         return other
-            .as_ref()
             .clone()
             .with_active_rows(mask)
-            .map(Arc::new)
             .map_err(ExecError::from_vector);
     }
     if other.is_null(0) {
         let bytes = value.cast_workspace(ty, true);
         goose_vector::eval_memory::try_reserve_eval_bytes(bytes).map_err(ExecError::from_vector)?;
         return value
-            .as_ref()
             .clone()
             .with_active_rows(selected.bitmap())
-            .map(Arc::new)
             .map_err(ExecError::from_vector);
     }
     let mask = selected.into_bitmap();
@@ -1313,7 +1293,7 @@ fn simple_case(
                         .map_err(ExecError::from_vector)?;
                     }
                 }
-                return Ok(Arc::new(Vector::Flat(out.finish())));
+                return Ok(Vector::Flat(out.finish()));
             }
             (FlatVector::Binary { views, buffers, .. }, ScalarValue::Binary(v)) => {
                 let mut out = goose_vector::BinaryViewBuilder::try_with_capacity(len)
@@ -1330,12 +1310,12 @@ fn simple_case(
                         .map_err(ExecError::from_vector)?;
                     }
                 }
-                return Ok(Arc::new(Vector::Flat(out.finish())));
+                return Ok(Vector::Flat(out.finish()));
             }
             _ => exn::bail!(ExecError::internal("Unexpected simple CASE branch type")),
         }
     );
-    Ok(Arc::new(Vector::Flat(result.with_validity(validity))))
+    Ok(Vector::Flat(result.with_validity(validity)))
 }
 
 fn case(
@@ -1374,7 +1354,7 @@ fn case(
     // A gathered dictionary may still borrow the original operand's values,
     // and gathered views share its slabs. Keep that charge until the last use.
     let mut operand_bytes = goose_vector::eval_memory::held_bytes().saturating_sub(operand_mark);
-    let mut replacement_bytes = if matches!(base.as_deref(), Some(Vector::Flat(f)) if !f.data_type().is_variable_width())
+    let mut replacement_bytes = if matches!(base.as_ref(), Some(Vector::Flat(f)) if !f.data_type().is_variable_width())
     {
         std::mem::take(&mut operand_bytes)
     } else {
@@ -1391,7 +1371,7 @@ fn case(
         let v = if v.data_type() == *target {
             v
         } else {
-            Arc::new(goose_function::cast_vector(&v, target).map_err(ExecError::from_vector)?)
+            goose_function::cast_vector(&v, target).map_err(ExecError::from_vector)?
         };
         for &r in rows {
             order[r as usize] = written;
@@ -1461,10 +1441,9 @@ fn case(
             // Each gather owns just its fresh row buffers. The next gather
             // composes indices or copies views, so none of those buffers survive.
             let mark = goose_vector::eval_memory::held_bytes();
-            *v = Arc::new(
-                v.gather_with_indices(&base_rest, &mut None)
-                    .map_err(ExecError::from_vector)?,
-            );
+            *v = v
+                .gather_with_indices(&base_rest, &mut None)
+                .map_err(ExecError::from_vector)?;
             let bytes = goose_vector::eval_memory::held_bytes().saturating_sub(mark);
             goose_vector::eval_memory::release_eval_bytes(replacement_bytes);
             replacement_bytes = bytes;
@@ -1476,13 +1455,13 @@ fn case(
         assign(value, &indices(&remaining))?;
     }
     if parts.is_empty() {
-        return Ok(Arc::new(Vector::new_null(target.clone(), n)));
+        return Ok(Vector::new_null(target.clone(), n));
     }
     if parts.len() == 1 && written as usize == n {
         return Ok(parts.pop().unwrap());
     }
     if written as usize != n {
-        parts.push(Arc::new(Vector::new_null(target.clone(), 1)));
+        parts.push(Vector::new_null(target.clone(), 1));
         for v in &mut order {
             if *v == u32::MAX {
                 *v = written;

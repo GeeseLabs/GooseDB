@@ -81,7 +81,7 @@ pub fn decode_dict_vector(
     bytes: &[u8],
     data_type: &DataType,
     narrow_decimal_i64: bool,
-) -> Result<Arc<Vector>, IoError> {
+) -> Result<Vector, IoError> {
     let Some((header, body)) = bytes.split_first_chunk::<4>() else {
         exn::bail!(IoError::data_corruption("Truncated Goose v2 dictionary"));
     };
@@ -108,7 +108,7 @@ pub fn decode_dict_vector(
                 b.try_append_str(s).map_err(IoError::from_vector)?;
                 Ok(())
             })?;
-            Ok(Arc::new(Vector::Flat(b.finish())))
+            Ok(Vector::Flat(b.finish()))
         }
         DataType::Binary => {
             let mut b = BinaryViewBuilder::with_capacity(count);
@@ -116,7 +116,7 @@ pub fn decode_dict_vector(
                 b.try_append(entry).map_err(IoError::from_vector)?;
                 Ok(())
             })?;
-            Ok(Arc::new(Vector::Flat(b.finish())))
+            Ok(Vector::Flat(b.finish()))
         }
         dt => {
             let (kind, err_msg) = match dt {
@@ -140,7 +140,7 @@ pub fn decode_dict_vector(
                 .iter()
                 .map(|&c| i64::from_le_bytes(c))
                 .collect();
-            Ok(Arc::new(kind.vector_from_i64(&vals, None)))
+            Ok(kind.vector_from_i64(&vals, None))
         }
     }
 }
@@ -828,12 +828,12 @@ pub fn decode_plain_bytes_selected_to_vector(
 
 /// Decodes an uncompressed Goose v2 page directly into a `goose_vector::Vector`.
 pub fn materialize_dict_vector(
-    dict_vec: &Arc<Vector>,
+    dict_vec: &Vector,
     indices: AlignedBuffer<u32>,
     nulls: Option<Bitmap>,
 ) -> Vector {
     let nulls = nulls.filter(|bits| !bits.all_set());
-    let flat_width = match dict_vec.as_ref() {
+    let flat_width = match dict_vec {
         // Preserve DictionaryVector for Utf8 (avoids StringView/slab copies and enables
         // dictionary-pair grouping in HashAggExec). Materialize Decimal128 to flat so
         // fused_decimal and vectorized decimal arithmetic kernels stay on their dense fast path.
@@ -842,7 +842,7 @@ pub fn materialize_dict_vector(
     };
     if flat_width > 0
         && dict_vec.len() < indices.len()
-        && let Vector::Flat(flat_vals) = dict_vec.as_ref()
+        && let Vector::Flat(flat_vals) = dict_vec
     {
         let mut bytes = indices.len().saturating_mul(std::mem::size_of::<u32>());
         dict_vec.visit_allocations(&mut |_, size| bytes = bytes.saturating_add(size));
@@ -867,7 +867,7 @@ pub fn materialize_dict_vector(
         out.freeze()
     }
     let codes = indices.as_slice();
-    match dict_vec.as_ref() {
+    match dict_vec {
         Vector::Flat(FlatVector::Int32 { values, .. }) => Vector::Flat(FlatVector::Int32 {
             values: gather_flat(values.as_slice(), codes),
             nulls,
@@ -892,7 +892,7 @@ pub fn materialize_dict_vector(
             nulls,
         }),
         _ => Vector::Flat(
-            Vector::from_dictionary(indices, dict_vec.as_ref().clone(), nulls)
+            Vector::from_dictionary(indices, dict_vec.clone(), nulls)
                 .expect("valid paged dictionary")
                 .to_flat(),
         ),

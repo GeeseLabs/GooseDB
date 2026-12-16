@@ -292,8 +292,8 @@ fn bounded_integer_domain_radix_gate_guards_and_spills() {
             RowVector::new(
                 Arc::clone(&schema),
                 vec![
-                    Arc::new(Vector::from_scalars(&DataType::Int64, &ks).unwrap()),
-                    Arc::new(Vector::from_scalars(&DataType::Int64, &vs).unwrap()),
+                    Vector::from_scalars(&DataType::Int64, &ks).unwrap(),
+                    Vector::from_scalars(&DataType::Int64, &vs).unwrap(),
                 ],
             )
             .unwrap(),
@@ -379,8 +379,8 @@ fn streaming_distinct_matches_serial_with_nulls_global_empty_having_and_spill() 
             RowVector::new(
                 Arc::clone(&schema),
                 vec![
-                    Arc::new(Vector::from_scalars(&DataType::Int32, &gs).unwrap()),
-                    Arc::new(Vector::from_scalars(&DataType::Int64, &ds).unwrap()),
+                    Vector::from_scalars(&DataType::Int32, &gs).unwrap(),
+                    Vector::from_scalars(&DataType::Int64, &ds).unwrap(),
                 ],
             )
             .unwrap(),
@@ -572,14 +572,14 @@ fn raw_spill_rebinds_compiled_group_exprs_when_column_names_collide() {
             RowVector::new(
                 Arc::clone(&schema),
                 vec![
-                    Arc::new(Vector::Flat(FlatVector::Int64 {
+                    Vector::Flat(FlatVector::Int64 {
                         values: goose_vector::AlignedBuffer::from_slice(&v0),
                         nulls: None,
-                    })),
-                    Arc::new(Vector::Flat(FlatVector::Int64 {
+                    }),
+                    Vector::Flat(FlatVector::Int64 {
                         values: goose_vector::AlignedBuffer::from_slice(&v1),
                         nulls: None,
-                    })),
+                    }),
                 ],
             )
             .unwrap(),

@@ -14,8 +14,6 @@
 
 //! Emission of typed accumulator state as partial-state or final columns.
 
-use std::sync::Arc;
-
 use goose_ir::AggFunc;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
@@ -44,20 +42,17 @@ fn map_aligned_buffer<S: Copy, D: Copy + Default + Send + Sync + 'static>(
     mb.freeze()
 }
 
-fn emit_count_col(counts: &[u64], collapse_constant: bool) -> Arc<Vector> {
+fn emit_count_col(counts: &[u64], collapse_constant: bool) -> Vector {
     if collapse_constant
         && let Some(&first) = counts.first()
         && counts[1..].iter().all(|&c| c == first)
     {
-        return Arc::new(Vector::new_constant(
-            ScalarValue::Int64(first as i64),
-            counts.len(),
-        ));
+        return Vector::new_constant(ScalarValue::Int64(first as i64), counts.len());
     }
-    Arc::new(Vector::Flat(FlatVector::Int64 {
+    Vector::Flat(FlatVector::Int64 {
         values: map_aligned_buffer(counts, |c| c as i64),
         nulls: None,
-    }))
+    })
 }
 
 fn try_map_valid_buffer<D: Copy + Default + Send + Sync + 'static>(
@@ -83,7 +78,7 @@ impl TypedAccCol {
         len: usize,
         spec: &AggSpec,
         mode: HashAggMode,
-    ) -> exn::Result<Vec<Arc<Vector>>, ExecError> {
+    ) -> exn::Result<Vec<Vector>, ExecError> {
         let end = start + len;
         match self {
             Self::Count(counts) => Ok(vec![emit_count_col(
@@ -101,22 +96,19 @@ impl TypedAccCol {
                         .flatten()
                         .filter(|&first_hi| sums[1..].iter().all(|&s| (s >> 64) as i64 == first_hi))
                         .map(|first_hi| {
-                            Arc::new(Vector::new_constant(
-                                ScalarValue::Int64(first_hi),
-                                sums.len(),
-                            ))
+                            Vector::new_constant(ScalarValue::Int64(first_hi), sums.len())
                         })
                         .unwrap_or_else(|| {
-                            Arc::new(Vector::Flat(FlatVector::Int64 {
+                            Vector::Flat(FlatVector::Int64 {
                                 values: map_aligned_buffer(sums, |sum| (sum >> 64) as i64),
                                 nulls: nulls.clone(),
-                            }))
+                            })
                         });
                     return Ok(vec![
-                        Arc::new(Vector::Flat(FlatVector::Int64 {
+                        Vector::Flat(FlatVector::Int64 {
                             values: map_aligned_buffer(sums, |sum| sum as i64),
                             nulls,
-                        })),
+                        }),
                         high,
                     ]);
                 }
@@ -146,21 +138,19 @@ impl TypedAccCol {
                         nulls,
                     },
                 };
-                Ok(vec![Arc::new(Vector::Flat(flat))])
+                Ok(vec![Vector::Flat(flat)])
             }
-            Self::SumF64 { sums, has_val } => {
-                Ok(vec![Arc::new(Vector::Flat(FlatVector::Float64 {
-                    values: AlignedBuffer::from_slice(&sums[start..end]),
-                    nulls: build_validity_from_flags(&has_val[start..end]),
-                }))])
-            }
+            Self::SumF64 { sums, has_val } => Ok(vec![Vector::Flat(FlatVector::Float64 {
+                values: AlignedBuffer::from_slice(&sums[start..end]),
+                nulls: build_validity_from_flags(&has_val[start..end]),
+            })]),
             Self::Avg { sums, counts } => {
                 if mode == HashAggMode::Partial {
                     Ok(vec![
-                        Arc::new(Vector::Flat(FlatVector::Float64 {
+                        Vector::Flat(FlatVector::Float64 {
                             values: AlignedBuffer::from_slice(&sums[start..end]),
                             nulls: None,
-                        })),
+                        }),
                         emit_count_col(&counts[start..end], true),
                     ])
                 } else {
@@ -184,10 +174,10 @@ impl TypedAccCol {
                         }
                         Some(bm.freeze())
                     };
-                    Ok(vec![Arc::new(Vector::Flat(FlatVector::Float64 {
+                    Ok(vec![Vector::Flat(FlatVector::Float64 {
                         values: mb.freeze(),
                         nulls,
-                    }))])
+                    })])
                 }
             }
             Self::ExtremumI64 { vals, has_val, .. } => {
@@ -202,7 +192,7 @@ impl TypedAccCol {
                         _ => unreachable!(),
                     }
                 });
-                Ok(vec![Arc::new(Vector::Flat(vec))])
+                Ok(vec![Vector::Flat(vec)])
             }
             Self::ExtremumF64 { vals, has_val, .. } => {
                 let nulls = build_validity_from_flags(&has_val[start..end]);
@@ -217,12 +207,12 @@ impl TypedAccCol {
                         nulls,
                     }
                 };
-                Ok(vec![Arc::new(Vector::Flat(vec))])
+                Ok(vec![Vector::Flat(vec)])
             }
-            Self::ViewExtrema(col) => Ok(vec![Arc::new(
+            Self::ViewExtrema(col) => Ok(vec![
                 Vector::from_scalars(&spec.output_type, &col.values[start..end])
                     .map_err(ExecError::from_vector)?,
-            )]),
+            ]),
             Self::Distinct(col) => Ok(vec![col.emit(start, end)]),
             Self::Numeric(col) => col.emit(start..end, spec, mode),
             // STDDEV_SAMP over a NULL-typed argument keeps row state, but its partial
@@ -242,18 +232,18 @@ impl TypedAccCol {
                     m2s.push(*m2);
                 }
                 Ok(vec![
-                    Arc::new(Vector::Flat(FlatVector::Int64 {
+                    Vector::Flat(FlatVector::Int64 {
                         values: counts.freeze(),
                         nulls: None,
-                    })),
-                    Arc::new(Vector::Flat(FlatVector::Float64 {
+                    }),
+                    Vector::Flat(FlatVector::Float64 {
                         values: means.freeze(),
                         nulls: None,
-                    })),
-                    Arc::new(Vector::Flat(FlatVector::Float64 {
+                    }),
+                    Vector::Flat(FlatVector::Float64 {
                         values: m2s.freeze(),
                         nulls: None,
-                    })),
+                    }),
                 ])
             }
             Self::Fallback(slots) if spec.func.is_extended() && mode == HashAggMode::Partial => {
@@ -272,7 +262,6 @@ impl TypedAccCol {
                     .zip(values)
                     .map(|(field, values)| {
                         Vector::from_scalars(&field.data_type, &values)
-                            .map(Arc::new)
                             .map_err(ExecError::from_vector)
                     })
                     .collect()
@@ -282,10 +271,10 @@ impl TypedAccCol {
                 for slot in &slots[start..end] {
                     scalars.push(slot.finalize(&spec.output_type)?);
                 }
-                Ok(vec![Arc::new(
+                Ok(vec![
                     Vector::from_scalars(&spec.output_type, &scalars)
                         .map_err(ExecError::from_vector)?,
-                )])
+                ])
             }
         }
     }

@@ -116,13 +116,13 @@ fn goose_frame_zero_copy_alignment_pointer_identity_dedup_and_corruption() {
     let batch = RowVector::new_with_rows(
         Arc::clone(&schema),
         vec![
-            Arc::new(Vector::from_scalars(&DataType::Int64, &i64_vals).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Decimal(24, 2), &dec_vals).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Utf8, &str_vals).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Variant, &var_vals).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Boolean, &bool_vals).unwrap()),
-            Arc::new(Vector::new_constant(ScalarValue::Int64(42), n)),
-            Arc::new(dict_vec),
+            Vector::from_scalars(&DataType::Int64, &i64_vals).unwrap(),
+            Vector::from_scalars(&DataType::Decimal(24, 2), &dec_vals).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &str_vals).unwrap(),
+            Vector::from_scalars(&DataType::Variant, &var_vals).unwrap(),
+            Vector::from_scalars(&DataType::Boolean, &bool_vals).unwrap(),
+            Vector::new_constant(ScalarValue::Int64(42), n),
+            dict_vec,
         ],
         n,
     )
@@ -157,18 +157,18 @@ fn goose_frame_zero_copy_alignment_pointer_identity_dedup_and_corruption() {
     };
 
     let mut i64_alloc_id = 0usize;
-    if let Vector::Flat(FlatVector::Int64 { values, .. }) = mounted.column(0).as_ref() {
+    if let Vector::Flat(FlatVector::Int64 { values, .. }) = mounted.column(0) {
         assert_zero_copy_ptr(values.as_slice().as_ptr() as usize, "Int64 values");
         values.visit_allocation(&mut |id, _| i64_alloc_id = id);
     } else {
         panic!("expected FlatVector::Int64");
     }
-    if let Vector::Flat(FlatVector::Decimal128 { values, .. }) = mounted.column(1).as_ref() {
+    if let Vector::Flat(FlatVector::Decimal128 { values, .. }) = mounted.column(1) {
         assert_zero_copy_ptr(values.as_slice().as_ptr() as usize, "Decimal128 values");
     } else {
         panic!("expected FlatVector::Decimal128");
     }
-    if let Vector::Flat(FlatVector::Utf8 { buffers, .. }) = mounted.column(2).as_ref() {
+    if let Vector::Flat(FlatVector::Utf8 { buffers, .. }) = mounted.column(2) {
         assert_eq!(buffers.len(), 1);
         match &buffers[0] {
             StringBuffer::Aligned(buf) => {
@@ -179,13 +179,13 @@ fn goose_frame_zero_copy_alignment_pointer_identity_dedup_and_corruption() {
     } else {
         panic!("expected FlatVector::Utf8");
     }
-    if let Vector::Flat(FlatVector::Variant { slices, arena, .. }) = mounted.column(3).as_ref() {
+    if let Vector::Flat(FlatVector::Variant { slices, arena, .. }) = mounted.column(3) {
         assert_zero_copy_ptr(slices.as_slice().as_ptr() as usize, "Variant slices");
         assert_zero_copy_ptr(arena.as_slice().as_ptr() as usize, "Variant arena");
     } else {
         panic!("expected FlatVector::Variant");
     }
-    if let Vector::Flat(FlatVector::Boolean { values, .. }) = mounted.column(4).as_ref() {
+    if let Vector::Flat(FlatVector::Boolean { values, .. }) = mounted.column(4) {
         let mut bool_alloc_id = 0usize;
         values.visit_allocation(&mut |id, _| bool_alloc_id = id);
         assert_eq!(
@@ -195,8 +195,8 @@ fn goose_frame_zero_copy_alignment_pointer_identity_dedup_and_corruption() {
     } else {
         panic!("expected FlatVector::Boolean");
     }
-    assert!(matches!(mounted.column(5).as_ref(), Vector::Constant(_)));
-    if let Vector::Dictionary(dict) = mounted.column(6).as_ref() {
+    assert!(matches!(mounted.column(5), Vector::Constant(_)));
+    if let Vector::Dictionary(dict) = mounted.column(6) {
         assert_zero_copy_ptr(dict.indices.as_slice().as_ptr() as usize, "Dict indices");
     } else {
         panic!("expected Vector::Dictionary");

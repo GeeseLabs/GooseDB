@@ -61,62 +61,54 @@ fn nested_grouped_membership_allows_unfiltered_enclosing_lookup_and_guards_selec
     // ratio (100 <= 2000 / 2) triggers filtering when admitted.
     let fact_batch = RowVector::new(
         fact_schema.clone(),
-        vec![Arc::new(
+        vec![
             Vector::from_scalars(
                 &DataType::Int64,
                 &(0..100i64).map(ScalarValue::Int64).collect::<Vec<_>>(),
             )
             .unwrap(),
-        )],
+        ],
     )
     .unwrap();
     let cust_batch = RowVector::new(
         cust_schema.clone(),
         vec![
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int64,
-                    &(0..2000i64).map(ScalarValue::Int64).collect::<Vec<_>>(),
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int64,
-                    &(0..2000i64)
-                        .map(|i| ScalarValue::Int64(i % 5))
-                        .collect::<Vec<_>>(),
-                )
-                .unwrap(),
-            ),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(0..2000i64).map(ScalarValue::Int64).collect::<Vec<_>>(),
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(0..2000i64)
+                    .map(|i| ScalarValue::Int64(i % 5))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
         ],
     )
     .unwrap();
     let nat_batch = RowVector::new(
         nat_schema.clone(),
         vec![
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int64,
-                    &(0..5i64).map(ScalarValue::Int64).collect::<Vec<_>>(),
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int64,
-                    &(10..15i64).map(ScalarValue::Int64).collect::<Vec<_>>(),
-                )
-                .unwrap(),
-            ),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(0..5i64).map(ScalarValue::Int64).collect::<Vec<_>>(),
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(10..15i64).map(ScalarValue::Int64).collect::<Vec<_>>(),
+            )
+            .unwrap(),
         ],
     )
     .unwrap();
     let empty_nat_batch = RowVector::new(
         nat_schema.clone(),
         vec![
-            Arc::new(Vector::from_scalars(&DataType::Int64, &[]).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Int64, &[]).unwrap()),
+            Vector::from_scalars(&DataType::Int64, &[]).unwrap(),
+            Vector::from_scalars(&DataType::Int64, &[]).unwrap(),
         ],
     )
     .unwrap();
@@ -412,13 +404,13 @@ fn preceding_build_key_fires_with_spill_runtime_and_retains_one_shot_producer_on
 
     let fact_batch = RowVector::new(
         fact_schema.clone(),
-        vec![Arc::new(
+        vec![
             Vector::from_scalars(
                 &DataType::Int64,
                 &(0..fact_rows).map(ScalarValue::Int64).collect::<Vec<_>>(),
             )
             .unwrap(),
-        )],
+        ],
     )
     .unwrap();
     let orders_batches: Vec<RowVector> = (0..orders_rows)
@@ -428,31 +420,25 @@ fn preceding_build_key_fires_with_spill_runtime_and_retains_one_shot_producer_on
             RowVector::new(
                 orders_schema.clone(),
                 vec![
-                    Arc::new(
-                        Vector::from_scalars(
-                            &DataType::Int64,
-                            &(start..end).map(ScalarValue::Int64).collect::<Vec<_>>(),
-                        )
-                        .unwrap(),
-                    ),
-                    Arc::new(
-                        Vector::from_scalars(
-                            &DataType::Int64,
-                            &(start..end)
-                                .map(|i| ScalarValue::Int64(i % cust_rows))
-                                .collect::<Vec<_>>(),
-                        )
-                        .unwrap(),
-                    ),
-                    Arc::new(
-                        Vector::from_scalars(
-                            &DataType::Utf8,
-                            &(start..end)
-                                .map(|i| ScalarValue::Utf8(format!("{pad}{i}")))
-                                .collect::<Vec<_>>(),
-                        )
-                        .unwrap(),
-                    ),
+                    Vector::from_scalars(
+                        &DataType::Int64,
+                        &(start..end).map(ScalarValue::Int64).collect::<Vec<_>>(),
+                    )
+                    .unwrap(),
+                    Vector::from_scalars(
+                        &DataType::Int64,
+                        &(start..end)
+                            .map(|i| ScalarValue::Int64(i % cust_rows))
+                            .collect::<Vec<_>>(),
+                    )
+                    .unwrap(),
+                    Vector::from_scalars(
+                        &DataType::Utf8,
+                        &(start..end)
+                            .map(|i| ScalarValue::Utf8(format!("{pad}{i}")))
+                            .collect::<Vec<_>>(),
+                    )
+                    .unwrap(),
                 ],
             )
             .unwrap()
@@ -461,22 +447,18 @@ fn preceding_build_key_fires_with_spill_runtime_and_retains_one_shot_producer_on
     let cust_batch = RowVector::new(
         cust_schema.clone(),
         vec![
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int64,
-                    &(0..cust_rows).map(ScalarValue::Int64).collect::<Vec<_>>(),
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int64,
-                    &(0..cust_rows)
-                        .map(|i| ScalarValue::Int64(i % 10))
-                        .collect::<Vec<_>>(),
-                )
-                .unwrap(),
-            ),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(0..cust_rows).map(ScalarValue::Int64).collect::<Vec<_>>(),
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(0..cust_rows)
+                    .map(|i| ScalarValue::Int64(i % 10))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
         ],
     )
     .unwrap();
@@ -708,20 +690,16 @@ fn grace_spill_propagates_preceding_rf_retention_across_multi_hop_join_chain() {
     let fact_batch = RowVector::new(
         fact_schema.clone(),
         vec![
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int64,
-                    &(0..2_000i64).map(ScalarValue::Int64).collect::<Vec<_>>(),
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int64,
-                    &(0..2_000i64).map(ScalarValue::Int64).collect::<Vec<_>>(),
-                )
-                .unwrap(),
-            ),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(0..2_000i64).map(ScalarValue::Int64).collect::<Vec<_>>(),
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(0..2_000i64).map(ScalarValue::Int64).collect::<Vec<_>>(),
+            )
+            .unwrap(),
         ],
     )
     .unwrap();
@@ -733,22 +711,18 @@ fn grace_spill_propagates_preceding_rf_retention_across_multi_hop_join_chain() {
             RowVector::new(
                 j0_schema.clone(),
                 vec![
-                    Arc::new(
-                        Vector::from_scalars(
-                            &DataType::Int64,
-                            &(start..end).map(ScalarValue::Int64).collect::<Vec<_>>(),
-                        )
-                        .unwrap(),
-                    ),
-                    Arc::new(
-                        Vector::from_scalars(
-                            &DataType::Utf8,
-                            &(start..end)
-                                .map(|i| ScalarValue::Utf8(format!("{pad}{i}")))
-                                .collect::<Vec<_>>(),
-                        )
-                        .unwrap(),
-                    ),
+                    Vector::from_scalars(
+                        &DataType::Int64,
+                        &(start..end).map(ScalarValue::Int64).collect::<Vec<_>>(),
+                    )
+                    .unwrap(),
+                    Vector::from_scalars(
+                        &DataType::Utf8,
+                        &(start..end)
+                            .map(|i| ScalarValue::Utf8(format!("{pad}{i}")))
+                            .collect::<Vec<_>>(),
+                    )
+                    .unwrap(),
                 ],
             )
             .unwrap()
@@ -757,44 +731,36 @@ fn grace_spill_propagates_preceding_rf_retention_across_multi_hop_join_chain() {
     let j1_batch = RowVector::new(
         j1_schema.clone(),
         vec![
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int64,
-                    &(0..2_000i64).map(ScalarValue::Int64).collect::<Vec<_>>(),
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int64,
-                    &(0..2_000i64)
-                        .map(|i| ScalarValue::Int64(i % 200))
-                        .collect::<Vec<_>>(),
-                )
-                .unwrap(),
-            ),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(0..2_000i64).map(ScalarValue::Int64).collect::<Vec<_>>(),
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(0..2_000i64)
+                    .map(|i| ScalarValue::Int64(i % 200))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
         ],
     )
     .unwrap();
     let j2_batch = RowVector::new(
         j2_schema.clone(),
         vec![
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int64,
-                    &(0..200i64).map(ScalarValue::Int64).collect::<Vec<_>>(),
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int64,
-                    &(0..200i64)
-                        .map(|i| ScalarValue::Int64(i % 10))
-                        .collect::<Vec<_>>(),
-                )
-                .unwrap(),
-            ),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(0..200i64).map(ScalarValue::Int64).collect::<Vec<_>>(),
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(0..200i64)
+                    .map(|i| ScalarValue::Int64(i % 10))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
         ],
     )
     .unwrap();
@@ -999,13 +965,11 @@ fn preserved_membership_crosses_flipped_inner_join_into_grouped_probe() {
     }
 
     let int64 = |values: &mut dyn Iterator<Item = i64>| {
-        Arc::new(
-            Vector::from_scalars(
-                &DataType::Int64,
-                &values.map(ScalarValue::Int64).collect::<Vec<_>>(),
-            )
-            .unwrap(),
+        Vector::from_scalars(
+            &DataType::Int64,
+            &values.map(ScalarValue::Int64).collect::<Vec<_>>(),
         )
+        .unwrap()
     };
     let qty = DataType::Decimal(15, 2);
     let field = |name: &str, ty: &DataType| Field::new(name, ty.clone(), false);
@@ -1035,15 +999,13 @@ fn preserved_membership_crosses_flipped_inner_join_into_grouped_probe() {
         vec![
             int64(&mut (0..20_000).map(|i| line(i).0)),
             int64(&mut (0..20_000).map(|i| line(i).1)),
-            Arc::new(
-                Vector::from_scalars(
-                    &qty,
-                    &(0..20_000)
-                        .map(|i| ScalarValue::Decimal128(i128::from(line(i).2), 15, 2))
-                        .collect::<Vec<_>>(),
-                )
-                .unwrap(),
-            ),
+            Vector::from_scalars(
+                &qty,
+                &(0..20_000)
+                    .map(|i| ScalarValue::Decimal128(i128::from(line(i).2), 15, 2))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
         ],
     )
     .unwrap();
@@ -1059,15 +1021,13 @@ fn preserved_membership_crosses_flipped_inner_join_into_grouped_probe() {
         vec![
             int64(&mut (0..2_000).map(|n| stock(n).0)),
             int64(&mut (0..2_000).map(|n| stock(n).1)),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int32,
-                    &(0..2_000)
-                        .map(|n| ScalarValue::Int32(stock(n).2 as i32))
-                        .collect::<Vec<_>>(),
-                )
-                .unwrap(),
-            ),
+            Vector::from_scalars(
+                &DataType::Int32,
+                &(0..2_000)
+                    .map(|n| ScalarValue::Int32(stock(n).2 as i32))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
         ],
     )
     .unwrap();

@@ -1088,13 +1088,11 @@ mod tests {
             Arc::new(schema.clone()),
             [3, 1000]
                 .map(|width| {
-                    Arc::new(
-                        goose_vector::Vector::from_scalars(
-                            &DataType::Utf8,
-                            &[ScalarValue::Utf8("x".repeat(width))],
-                        )
-                        .unwrap(),
+                    goose_vector::Vector::from_scalars(
+                        &DataType::Utf8,
+                        &[ScalarValue::Utf8("x".repeat(width))],
                     )
+                    .unwrap()
                 })
                 .into(),
         )

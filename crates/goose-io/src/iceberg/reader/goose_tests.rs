@@ -75,9 +75,8 @@ fn schema() -> Schema {
 /// Rows `ids` with `name = NULL` for every tenth id and region `us` below 5000.
 fn batch(schema: &Schema, ids: std::ops::Range<i64>) -> RowVector {
     let ids: Vec<i64> = ids.collect();
-    let column = |dt: &DataType, values: Vec<ScalarValue>| {
-        Arc::new(Vector::from_scalars(dt, &values).unwrap())
-    };
+    let column =
+        |dt: &DataType, values: Vec<ScalarValue>| Vector::from_scalars(dt, &values).unwrap();
     let mut columns = vec![
         column(
             &DataType::Int64,
@@ -649,14 +648,9 @@ fn existing_goose_table_append_options_and_bound_normalization() {
     let batch1 = RowVector::new(
         Arc::new(schema.clone()),
         vec![
-            Arc::new(Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(1)]).unwrap()),
-            Arc::new(
-                Vector::from_scalars(&DataType::Float64, &[ScalarValue::Float64(-0.0)]).unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8(long_s.clone())])
-                    .unwrap(),
-            ),
+            Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(1)]).unwrap(),
+            Vector::from_scalars(&DataType::Float64, &[ScalarValue::Float64(-0.0)]).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8(long_s.clone())]).unwrap(),
         ],
     )
     .unwrap();
@@ -884,8 +878,8 @@ fn goose_splits_forward_narrow_decimal_outputs() {
     let rows = RowVector::new(
         Arc::new(schema.clone()),
         vec![
-            Arc::new(Vector::from_scalars(&DataType::Int64, &ids).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Decimal(15, 2), &prices).unwrap()),
+            Vector::from_scalars(&DataType::Int64, &ids).unwrap(),
+            Vector::from_scalars(&DataType::Decimal(15, 2), &prices).unwrap(),
         ],
     )
     .unwrap();

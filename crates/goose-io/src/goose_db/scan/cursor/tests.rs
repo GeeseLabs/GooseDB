@@ -37,16 +37,16 @@ fn roaring64_deletion_vectors_skip_deleted_pages_and_mask_pushed_aggregates_and_
     let batch = RowVector::new(
         Arc::new(schema.clone()),
         vec![
-            Arc::new(Vector::Flat(FlatVector::Int64 {
+            Vector::Flat(FlatVector::Int64 {
                 values: AlignedBuffer::from_slice(&ids),
                 nulls: None,
-            })),
-            Arc::new(Vector::Flat(FlatVector::Decimal128 {
+            }),
+            Vector::Flat(FlatVector::Decimal128 {
                 values: AlignedBuffer::from_slice(&vals),
                 precision: 15,
                 scale: 2,
                 nulls: None,
-            })),
+            }),
         ],
     )
     .unwrap();
@@ -191,12 +191,12 @@ fn filter_column_feeding_projection_or_pushed_aggregate_is_read_once() {
     let discounts: Vec<i128> = (0..n as i128).map(|i| i % 11).collect();
     let valid: Vec<bool> = (0..n).map(|i| i % 13 != 4).collect();
     let decimal = |values: &[i128], nulls| {
-        Arc::new(Vector::Flat(FlatVector::Decimal128 {
+        Vector::Flat(FlatVector::Decimal128 {
             values: AlignedBuffer::from_slice(values),
             precision: 15,
             scale: 2,
             nulls,
-        }))
+        })
     };
     let batch = RowVector::new(
         Arc::new(schema.clone()),

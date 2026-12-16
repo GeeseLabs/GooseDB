@@ -431,8 +431,8 @@ fn drain_grace_build(
             slabs.insert((id, bytes), bytes);
         });
         let mut lease = MemoryReservation::new(donor.pool().cloned(), "GraceBuildDrain");
-        let private = size_of::<RowVector>()
-            + batch.columns.capacity() * size_of::<Arc<goose_vector::Vector>>();
+        let private =
+            size_of::<RowVector>() + batch.columns.capacity() * size_of::<goose_vector::Vector>();
         lease.charge_batch(private, slabs, Some(&mut donor))?;
         pending.push(Mutex::new(Some((batch, lease))));
     }
@@ -693,7 +693,7 @@ mod tests {
             let input =
                 Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8(s.into())]).unwrap();
             collector
-                .ingest_batch(RowVector::new(schema.clone(), vec![Arc::new(input)]).unwrap())
+                .ingest_batch(RowVector::new(schema.clone(), vec![input]).unwrap())
                 .unwrap();
         }
         let GraceBuildOutcome::InMemory {
@@ -748,7 +748,7 @@ mod tests {
             1,
         ));
         let mut sink = AggregateSink::new(exec, Some(spill), Some(pool.clone()));
-        let key = Arc::new(Vector::new_constant(ScalarValue::Int64(42), 1));
+        let key = Vector::new_constant(ScalarValue::Int64(42), 1);
         sink.ingest(&RowVector::new(schema, vec![key]).unwrap(), None)
             .unwrap();
         assert!(pool.reserved_bytes() > 0);

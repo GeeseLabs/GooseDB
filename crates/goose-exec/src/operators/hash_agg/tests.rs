@@ -592,11 +592,11 @@ fn arg_extrema_match_row_at_a_time_reference_across_types_encodings_and_filters(
                             .enumerate()
                             .map(|(c, v)| {
                                 // Encode the text payload and both ordering keys.
-                                Arc::new(if encoded && matches!(c, 0 | 3 | 6) {
+                                if encoded && matches!(c, 0 | 3 | 6) {
                                     dictionary(&v, c == 3)
                                 } else {
                                     v
-                                })
+                                }
                             })
                             .collect::<Vec<_>>();
                         let mut batch = RowVector::new(Arc::clone(&schema), vectors).unwrap();
@@ -707,8 +707,8 @@ fn typed_state_comparison_rescales_decimals_and_falls_back_on_other_kinds() {
             &[0],
             &[],
             &[
-                Arc::new(Vector::new_constant(ScalarValue::Int64(-1), 1)),
-                Arc::new(Vector::new_constant(current.clone(), 1)),
+                Vector::new_constant(ScalarValue::Int64(-1), 1),
+                Vector::new_constant(current.clone(), 1),
             ],
         )
         .unwrap();
@@ -807,8 +807,8 @@ fn arg_winner_replacement_tracks_state_bytes_without_a_full_recount() {
             &[0],
             &[],
             &[
-                Arc::new(Vector::new_constant(ScalarValue::Utf8("kept".into()), 1)),
-                Arc::new(Vector::new_constant(ScalarValue::Float64(1.0), 1)),
+                Vector::new_constant(ScalarValue::Utf8("kept".into()), 1),
+                Vector::new_constant(ScalarValue::Float64(1.0), 1),
             ],
         )
         .unwrap();
@@ -1286,25 +1286,21 @@ fn global_constant_keys_stop_at_the_first_candidate() {
     let batch = RowVector::new(
         Arc::clone(&schema),
         vec![
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Utf8,
-                    &payloads.map(|v| {
-                        v.map_or(ScalarValue::Null(DataType::Utf8), |v| {
-                            ScalarValue::Utf8(v.into())
-                        })
-                    }),
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Boolean,
-                    &[true, true, false, true, true, true].map(ScalarValue::Boolean),
-                )
-                .unwrap(),
-            ),
-            Arc::new(Vector::new_constant(ScalarValue::Int64(5), payloads.len())),
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &payloads.map(|v| {
+                    v.map_or(ScalarValue::Null(DataType::Utf8), |v| {
+                        ScalarValue::Utf8(v.into())
+                    })
+                }),
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Boolean,
+                &[true, true, false, true, true, true].map(ScalarValue::Boolean),
+            )
+            .unwrap(),
+            Vector::new_constant(ScalarValue::Int64(5), payloads.len()),
         ],
     )
     .unwrap();
@@ -1368,9 +1364,7 @@ impl ArgQuery {
             .map(|start| {
                 let rows = start..(start + 1024).min(rows);
                 let column = |ty: &DataType, f: &dyn Fn(usize) -> ScalarValue| {
-                    Arc::new(
-                        Vector::from_scalars(ty, &rows.clone().map(f).collect::<Vec<_>>()).unwrap(),
-                    )
+                    Vector::from_scalars(ty, &rows.clone().map(f).collect::<Vec<_>>()).unwrap()
                 };
                 RowVector::new(
                     Arc::new(input.clone()),

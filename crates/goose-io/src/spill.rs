@@ -811,10 +811,10 @@ mod tests {
         let disk = DiskSpillRuntime::new(&root);
         let batch = RowVector::new(
             Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)])),
-            vec![Arc::new(Vector::new_constant(
+            vec![Vector::new_constant(
                 ScalarValue::Utf8("x".repeat(16_384)),
                 1,
-            ))],
+            )],
         )
         .unwrap();
         let bytes = goose_vector::encode_row_vector_chunk_compressed(&[batch]);
@@ -877,14 +877,12 @@ mod tests {
         )
         .unwrap();
         let indices: Vec<_> = (0..600u32).map(|i| i % 7).collect();
-        let col = Arc::new(
-            Vector::from_dictionary(
-                goose_vector::AlignedBuffer::from_slice(&indices),
-                inner,
-                None,
-            )
-            .unwrap(),
-        );
+        let col = Vector::from_dictionary(
+            goose_vector::AlignedBuffer::from_slice(&indices),
+            inner,
+            None,
+        )
+        .unwrap();
         let selection = goose_vector::SelectivityVector::from_bitmap(
             goose_vector::Bitmap::from_bools(&(0..600).map(|i| i % 2 == 1).collect::<Vec<_>>()),
         );
@@ -896,10 +894,10 @@ mod tests {
         writer.write_streaming_batch(&batch).unwrap();
         let constant = RowVector::new(
             schema.clone(),
-            vec![Arc::new(Vector::new_constant(
+            vec![Vector::new_constant(
                 ScalarValue::Utf8("wide".repeat(8192)),
                 4_096,
-            ))],
+            )],
         )
         .unwrap();
         writer.write_batch(&constant).unwrap();
@@ -945,8 +943,8 @@ mod tests {
             let batch = RowVector::new(
                 schema,
                 vec![
-                    Arc::new(Vector::from_scalars(&DataType::Int64, &ids).unwrap()),
-                    Arc::new(Vector::from_scalars(&DataType::Utf8, &strs).unwrap()),
+                    Vector::from_scalars(&DataType::Int64, &ids).unwrap(),
+                    Vector::from_scalars(&DataType::Utf8, &strs).unwrap(),
                 ],
             )
             .unwrap();
@@ -1004,9 +1002,7 @@ mod tests {
         let ids: Vec<ScalarValue> = (0..512).map(ScalarValue::Int64).collect();
         let batch = RowVector::new(
             schema,
-            vec![Arc::new(
-                Vector::from_scalars(&DataType::Int64, &ids).unwrap(),
-            )],
+            vec![Vector::from_scalars(&DataType::Int64, &ids).unwrap()],
         )
         .unwrap();
 

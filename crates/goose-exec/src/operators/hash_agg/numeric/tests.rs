@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Arc;
+
 use goose_ir::Expr;
 use goose_ir::Field;
 use goose_ir::Schema;
@@ -345,7 +347,7 @@ fn nullable_keys_and_numeric_partials_survive_partition_promotion() {
                         (_, _) => ScalarValue::Int32(ki as i32),
                     })
                     .collect::<Vec<_>>();
-                cols.push(Arc::new(Vector::from_scalars(&f.data_type, &vals).unwrap()));
+                cols.push(Vector::from_scalars(&f.data_type, &vals).unwrap());
             }
             let vals = (0..n)
                 .map(|i| {
@@ -356,7 +358,7 @@ fn nullable_keys_and_numeric_partials_survive_partition_promotion() {
                     }
                 })
                 .collect::<Vec<_>>();
-            cols.push(Arc::new(Vector::from_scalars(&ty, &vals).unwrap()));
+            cols.push(Vector::from_scalars(&ty, &vals).unwrap());
             let batch = RowVector::new(schema.clone(), cols).unwrap();
             let mut state = partial.new_driver_state();
             partial.ingest_batch(&mut state, &batch).unwrap();
@@ -395,12 +397,7 @@ fn nullable_keys_and_numeric_partials_survive_partition_promotion() {
                 let cols = b
                     .columns
                     .iter()
-                    .map(|v| {
-                        Arc::new(
-                            Vector::from_dictionary(indices.clone(), v.as_ref().clone(), None)
-                                .unwrap(),
-                        )
-                    })
+                    .map(|v| Vector::from_dictionary(indices.clone(), v.clone(), None).unwrap())
                     .collect();
                 let shuffled = RowVector::new(b.schema.clone(), cols).unwrap();
                 for parity in 0..2 {
@@ -455,21 +452,17 @@ fn nullable_keys_and_numeric_partials_survive_partition_promotion() {
 
 #[test]
 fn numeric_merge_partials_rejects_negative_counts() {
-    let low = Arc::new(
-        Vector::from_scalars(
-            &DataType::Decimal(38, 0),
-            &[ScalarValue::Decimal128(10, 38, 0)],
-        )
-        .unwrap(),
-    );
-    let high = Arc::new(
-        Vector::from_scalars(
-            &DataType::Decimal(38, 0),
-            &[ScalarValue::Decimal128(0, 38, 0)],
-        )
-        .unwrap(),
-    );
-    let neg = Arc::new(Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(-1)]).unwrap());
+    let low = Vector::from_scalars(
+        &DataType::Decimal(38, 0),
+        &[ScalarValue::Decimal128(10, 38, 0)],
+    )
+    .unwrap();
+    let high = Vector::from_scalars(
+        &DataType::Decimal(38, 0),
+        &[ScalarValue::Decimal128(0, 38, 0)],
+    )
+    .unwrap();
+    let neg = Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(-1)]).unwrap();
 
     let mut avg = NumericAcc::DecimalLimbs {
         sum: false,
@@ -479,7 +472,7 @@ fn numeric_merge_partials_rejects_negative_counts() {
     };
     let err = avg
         .merge_partials(
-            &[Arc::clone(&low), Arc::clone(&high), Arc::clone(&neg)],
+            &[low.clone(), high.clone(), neg.clone()],
             std::iter::once((0, 0)),
         )
         .unwrap_err();
@@ -496,7 +489,7 @@ fn numeric_merge_partials_rejects_negative_counts() {
         scale: 2,
     };
     let err = wide_sum
-        .merge_partials(&[Arc::clone(&neg), low, high], std::iter::once((0, 0)))
+        .merge_partials(&[neg.clone(), low, high], std::iter::once((0, 0)))
         .unwrap_err();
     assert!(err.message.contains("Negative partial aggregate count"));
     if let NumericAcc::DecimalLimbs { totals, counts, .. } = wide_sum {
@@ -510,9 +503,9 @@ fn numeric_merge_partials_rejects_negative_counts() {
         m2s: vec![0.0],
     };
     let stddev_states = [
-        Arc::new(Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(-1)]).unwrap()),
-        Arc::new(Vector::from_scalars(&DataType::Float64, &[ScalarValue::Float64(1.0)]).unwrap()),
-        Arc::new(Vector::from_scalars(&DataType::Float64, &[ScalarValue::Float64(0.0)]).unwrap()),
+        Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(-1)]).unwrap(),
+        Vector::from_scalars(&DataType::Float64, &[ScalarValue::Float64(1.0)]).unwrap(),
+        Vector::from_scalars(&DataType::Float64, &[ScalarValue::Float64(0.0)]).unwrap(),
     ];
     let err = stddev
         .merge_partials(&stddev_states, std::iter::once((0, 0)))
@@ -855,11 +848,11 @@ fn decimal_limbs_and_int_avg_partial_emit_constant_high_and_merge() {
     assert_eq!(partial.len(), 3);
     // Uniform count=1 and all-zero high limb both emit as Constant vectors.
     assert!(matches!(
-        partial[0].as_ref(),
+        &partial[0],
         Vector::Constant(c) if *c.value() == ScalarValue::Int64(1) && c.len == 4
     ));
     assert!(matches!(
-        partial[2].as_ref(),
+        &partial[2],
         Vector::Constant(c) if *c.value() == ScalarValue::Decimal128(0, 38, 0) && c.len == 4
     ));
 
@@ -868,8 +861,8 @@ fn decimal_limbs_and_int_avg_partial_emit_constant_high_and_merge() {
     let batch = goose_vector::RowVector::new(Arc::clone(&schema), partial).unwrap();
     let slab = goose_vector::GooseFrame::encode_batch_aligned(&batch);
     let decoded = goose_vector::GooseFrame::mount_slab(slab).unwrap();
-    assert!(matches!(decoded.columns[0].as_ref(), Vector::Constant(_)));
-    assert!(matches!(decoded.columns[2].as_ref(), Vector::Constant(_)));
+    assert!(matches!(&decoded.columns[0], Vector::Constant(_)));
+    assert!(matches!(&decoded.columns[2], Vector::Constant(_)));
 
     let mut merged = NumericAcc::new(&sum_spec).unwrap();
     for _ in 0..4 {
@@ -886,13 +879,13 @@ fn decimal_limbs_and_int_avg_partial_emit_constant_high_and_merge() {
     assert_eq!(out[0].get_scalar(2), ScalarValue::Decimal128(-100, 38, 2));
 
     // Negative constant count must still be rejected.
-    let neg_cnt = Arc::new(Vector::new_constant(ScalarValue::Int64(-1), 4));
+    let neg_cnt = Vector::new_constant(ScalarValue::Int64(-1), 4);
     let err = merged
         .merge_partials(
             &[
                 neg_cnt,
-                Arc::clone(&decoded.columns[1]),
-                Arc::clone(&decoded.columns[2]),
+                decoded.columns[1].clone(),
+                decoded.columns[2].clone(),
             ],
             std::iter::once((0, 0)),
         )
@@ -911,7 +904,7 @@ fn decimal_limbs_and_int_avg_partial_emit_constant_high_and_merge() {
     wide.update(&huge, std::iter::once((0, 0)));
     let wide_partial = wide.emit(0..1, &sum_spec, HashAggMode::Partial).unwrap();
     assert!(matches!(
-        wide_partial[2].as_ref(),
+        &wide_partial[2],
         Vector::Flat(FlatVector::Decimal128 { .. })
     ));
 }

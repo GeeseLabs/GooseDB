@@ -433,7 +433,7 @@ pub fn write_stripe_with_threads(
 fn encode_column(
     out: &mut (impl Seek + Write),
     field: &Field,
-    vector: &Arc<Vector>,
+    vector: &Vector,
     options: &StripeOptions,
 ) -> Result<(ColumnChunkMeta, Option<TableHll>), IoError> {
     if vector.data_type() != field.data_type {

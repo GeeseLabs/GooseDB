@@ -2574,17 +2574,15 @@ mod goose_memory_tests {
             })
             .collect();
         let columns = vec![
-            Arc::new(Vector::new_constant(ScalarValue::Int64(p), values.len())),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int64,
-                    &values
-                        .into_iter()
-                        .map(ScalarValue::Int64)
-                        .collect::<Vec<_>>(),
-                )
-                .unwrap(),
-            ),
+            Vector::new_constant(ScalarValue::Int64(p), values.len()),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &values
+                    .into_iter()
+                    .map(ScalarValue::Int64)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
         ];
         RowVector::new(Arc::new(schema()), columns).unwrap()
     }

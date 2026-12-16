@@ -96,11 +96,11 @@ fn write_test_parquet(path: &std::path::Path, num_rgs: usize, rows_per_rg: usize
         let batch = RowVector::new(
             Arc::new(schema.clone()),
             vec![
-                Arc::new(Vector::from_scalars(&DataType::Int64, &ids).unwrap()),
-                Arc::new(Vector::from_scalars(&DataType::Int64, &keys).unwrap()),
-                Arc::new(Vector::from_scalars(&DataType::Float64, &vals).unwrap()),
-                Arc::new(Vector::from_scalars(&DataType::Utf8, &tags).unwrap()),
-                Arc::new(Vector::from_scalars(&DataType::Utf8, &payloads).unwrap()),
+                Vector::from_scalars(&DataType::Int64, &ids).unwrap(),
+                Vector::from_scalars(&DataType::Int64, &keys).unwrap(),
+                Vector::from_scalars(&DataType::Float64, &vals).unwrap(),
+                Vector::from_scalars(&DataType::Utf8, &tags).unwrap(),
+                Vector::from_scalars(&DataType::Utf8, &payloads).unwrap(),
             ],
         )
         .unwrap();
@@ -403,18 +403,16 @@ fn remote_boolean_fallback_reuses_footer_and_refetches_released_ticket() {
     let batch = RowVector::new(
         Arc::clone(&schema),
         vec![
-            Arc::new(Vector::from_scalars(&DataType::Boolean, &values).unwrap()),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Utf8,
-                    &[
-                        ScalarValue::Utf8("first".into()),
-                        ScalarValue::Utf8("second".into()),
-                        ScalarValue::Utf8("third".into()),
-                    ],
-                )
-                .unwrap(),
-            ),
+            Vector::from_scalars(&DataType::Boolean, &values).unwrap(),
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    ScalarValue::Utf8("first".into()),
+                    ScalarValue::Utf8("second".into()),
+                    ScalarValue::Utf8("third".into()),
+                ],
+            )
+            .unwrap(),
         ],
     )
     .unwrap();
@@ -490,10 +488,8 @@ fn local_and_remote_parquet_align_reordered_columns_and_fill_missing_values() {
             .iter()
             .enumerate()
             .map(|(index, _)| {
-                Arc::new(
-                    Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(index as i64 + 1)])
-                        .unwrap(),
-                )
+                Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(index as i64 + 1)])
+                    .unwrap()
             })
             .collect();
         let batch = RowVector::new(Arc::clone(&schema), columns).unwrap();
@@ -772,7 +768,7 @@ fn windowed_parquet_scan_retains_dictionary_across_callbacks() {
         source
             .read_morsel_streaming(&splits[0], 128, 160 * 1024, &mut |batch| {
                 assert!(batch.num_rows <= 128);
-                assert!(matches!(batch.columns[0].as_ref(), Vector::Dictionary(_)));
+                assert!(matches!(batch.columns[0], Vector::Dictionary(_)));
                 for i in 0..batch.num_rows {
                     let expected = if (count + i).is_multiple_of(2) {
                         "alpha"
@@ -812,7 +808,7 @@ fn long_rle_page_uses_forward_reader_for_a_bounded_subrange() {
             128,
             160 * 1024,
             &mut |batch| {
-                assert!(matches!(batch.columns[0].as_ref(), Vector::Flat(_)));
+                assert!(matches!(batch.columns[0], Vector::Flat(_)));
                 for i in 0..batch.num_rows {
                     let expected = if (row / 4096).is_multiple_of(2) {
                         "alpha"
@@ -992,7 +988,7 @@ fn iceberg_prepares_snapshot_statistics_once_before_costing() {
         ScalarValue::Int64(9),
     ];
     let column = Vector::from_scalars(&DataType::Int64, &values).unwrap();
-    let batch = RowVector::new(Arc::new(schema.clone()), vec![Arc::new(column)]).unwrap();
+    let batch = RowVector::new(Arc::new(schema.clone()), vec![column]).unwrap();
     IcebergTableWriter::write_table_v3(&dir, &schema, &[batch], None, 1024, &[]).unwrap();
 
     let mut objects = std::collections::HashMap::new();

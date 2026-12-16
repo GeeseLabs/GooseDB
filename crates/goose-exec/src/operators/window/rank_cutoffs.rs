@@ -149,7 +149,7 @@ pub(super) fn filter_compiled(
         values,
         nulls: score_validity,
         ..
-    }) = score_vector.as_ref()
+    }) = score_vector
     else {
         return Ok(batch);
     };
@@ -167,7 +167,7 @@ pub(super) fn filter_compiled(
         ConstantNull,
         ConstantInline(StringView),
     }
-    let partition_key = match partition_vector.as_ref() {
+    let partition_key = match partition_vector {
         Vector::Flat(FlatVector::Utf8 { views, nulls, .. }) => PartitionKey::Flat {
             views: views.as_slice(),
             nulls: nulls.as_ref(),
@@ -316,8 +316,8 @@ mod tests {
             RowVector::new(
                 schema.clone(),
                 vec![
-                    Arc::new(Vector::from_scalars(&DataType::Utf8, &keys).unwrap()),
-                    Arc::new(Vector::from_scalars(&DataType::Decimal(12, 2), &scores).unwrap()),
+                    Vector::from_scalars(&DataType::Utf8, &keys).unwrap(),
+                    Vector::from_scalars(&DataType::Decimal(12, 2), &scores).unwrap(),
                 ],
             )
             .unwrap()
@@ -413,20 +413,18 @@ mod tests {
             .to_flat(),
         );
         let mk_scores = |vals: &[Option<i128>]| {
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Decimal(12, 2),
-                    &vals
-                        .iter()
-                        .map(|v| {
-                            v.map_or(ScalarValue::Null(DataType::Decimal(12, 2)), |n| {
-                                ScalarValue::Decimal128(n, 12, 2)
-                            })
+            Vector::from_scalars(
+                &DataType::Decimal(12, 2),
+                &vals
+                    .iter()
+                    .map(|v| {
+                        v.map_or(ScalarValue::Null(DataType::Decimal(12, 2)), |n| {
+                            ScalarValue::Decimal128(n, 12, 2)
                         })
-                        .collect::<Vec<_>>(),
-                )
-                .unwrap(),
+                    })
+                    .collect::<Vec<_>>(),
             )
+            .unwrap()
         };
         let rank = WindowExpr {
             func: WindowFunc::Rank,
@@ -447,11 +445,11 @@ mod tests {
         let first_dict = RowVector::new(
             Arc::clone(&schema),
             vec![
-                Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
+                Vector::Dictionary(goose_vector::DictionaryVector {
                     indices: goose_vector::AlignedBuffer::from_slice(&[0u32, 0, 2, 0]),
                     values: Arc::clone(&dict_labels),
                     nulls: Some(Bitmap::from_bools(&[true, true, true, false])),
-                })),
+                }),
                 mk_scores(&[Some(100), Some(90), Some(70), Some(60)]),
             ],
         )
@@ -459,7 +457,7 @@ mod tests {
         let first_flat = RowVector::new(
             Arc::clone(&schema),
             vec![
-                Arc::new(Vector::Flat(first_dict.column(0).to_flat())),
+                Vector::Flat(first_dict.column(0).to_flat()),
                 first_dict.column(1).clone(),
             ],
         )
@@ -483,13 +481,13 @@ mod tests {
         let next_dict = RowVector::new(
             Arc::clone(&schema),
             vec![
-                Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
+                Vector::Dictionary(goose_vector::DictionaryVector {
                     indices: goose_vector::AlignedBuffer::from_slice(&[0u32, 0, 1, 2, 0, 2, 0, 3]),
                     values: Arc::clone(&dict_labels),
                     nulls: Some(Bitmap::from_bools(&[
                         true, true, true, true, false, true, true, true,
                     ])),
-                })),
+                }),
                 mk_scores(&[
                     Some(50),
                     Some(90),
@@ -506,7 +504,7 @@ mod tests {
         let next_flat = RowVector::new(
             Arc::clone(&schema),
             vec![
-                Arc::new(Vector::Flat(next_dict.column(0).to_flat())),
+                Vector::Flat(next_dict.column(0).to_flat()),
                 next_dict.column(1).clone(),
             ],
         )
@@ -525,7 +523,7 @@ mod tests {
         let const_null = RowVector::new(
             Arc::clone(&schema),
             vec![
-                Arc::new(Vector::new_constant(ScalarValue::Null(DataType::Utf8), 3)),
+                Vector::new_constant(ScalarValue::Null(DataType::Utf8), 3),
                 mk_scores(&[Some(10), Some(60), Some(80)]),
             ],
         )

@@ -85,9 +85,9 @@ fn make_sales_batch(schema: &Arc<Schema>, start_id: i32, count: usize) -> RowVec
     RowVector::new(
         Arc::clone(schema),
         vec![
-            Arc::new(Vector::from_scalars(&DataType::Int32, &ids).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Utf8, &regs).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Float64, &amts).unwrap()),
+            Vector::from_scalars(&DataType::Int32, &ids).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &regs).unwrap(),
+            Vector::from_scalars(&DataType::Float64, &amts).unwrap(),
         ],
     )
     .unwrap()
@@ -145,30 +145,26 @@ fn compaction_absorbs_v3_deletion_vectors_and_rejects_concurrent_snapshot_confli
     let batch = RowVector::new(
         Arc::clone(&schema),
         vec![
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int32,
-                    &[
-                        ScalarValue::Int32(30),
-                        ScalarValue::Int32(10),
-                        ScalarValue::Int32(20),
-                        ScalarValue::Int32(40),
-                    ],
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Utf8,
-                    &[
-                        ScalarValue::Utf8("thirty".into()),
-                        ScalarValue::Utf8("ten".into()),
-                        ScalarValue::Utf8("twenty".into()),
-                        ScalarValue::Utf8("forty".into()),
-                    ],
-                )
-                .unwrap(),
-            ),
+            Vector::from_scalars(
+                &DataType::Int32,
+                &[
+                    ScalarValue::Int32(30),
+                    ScalarValue::Int32(10),
+                    ScalarValue::Int32(20),
+                    ScalarValue::Int32(40),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    ScalarValue::Utf8("thirty".into()),
+                    ScalarValue::Utf8("ten".into()),
+                    ScalarValue::Utf8("twenty".into()),
+                    ScalarValue::Utf8("forty".into()),
+                ],
+            )
+            .unwrap(),
         ],
     )
     .unwrap();
@@ -221,10 +217,8 @@ fn compaction_absorbs_v3_deletion_vectors_and_rejects_concurrent_snapshot_confli
     let extra = RowVector::new(
         Arc::clone(&schema),
         vec![
-            Arc::new(Vector::from_scalars(&DataType::Int32, &[ScalarValue::Int32(5)]).unwrap()),
-            Arc::new(
-                Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8("five".into())]).unwrap(),
-            ),
+            Vector::from_scalars(&DataType::Int32, &[ScalarValue::Int32(5)]).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8("five".into())]).unwrap(),
         ],
     )
     .unwrap();

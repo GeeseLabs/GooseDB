@@ -994,8 +994,7 @@ fn gather_payload_column_from_chunk(
                 } else if let Ok(values) =
                     decimal::plain(dict_slice, nv, col_meta, precision, scale)
                 {
-                    dict_state =
-                        GatherDictState::Decoded(DictionaryValues::Vector(Arc::new(values)), nv);
+                    dict_state = GatherDictState::Decoded(DictionaryValues::Vector(values), nv);
                 } else {
                     drop(scratch_guard);
                     return gather_integer(storage, precision, scale);
@@ -1023,9 +1022,7 @@ fn gather_payload_column_from_chunk(
                     };
                     DictionaryValues::Bytes { buf, offsets }
                 } else {
-                    DictionaryValues::Vector(Arc::new(decode_plain_values(
-                        dict_slice, nv, dt, col_meta,
-                    )?))
+                    DictionaryValues::Vector(decode_plain_values(dict_slice, nv, dt, col_meta)?)
                 };
                 dict_state = GatherDictState::Decoded(values, nv);
             }

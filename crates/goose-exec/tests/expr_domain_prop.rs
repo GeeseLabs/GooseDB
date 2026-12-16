@@ -38,7 +38,7 @@ fn register(ctx: &mut SessionContext, name: &str, columns: &[(&str, &[V])]) {
         .map(|(name, values)| {
             let ty = values[0].data_type();
             let vector = Vector::from_scalars(&ty, values).unwrap();
-            (Field::new(*name, ty, true), Arc::new(vector))
+            (Field::new(*name, ty, true), vector)
         })
         .unzip();
     let schema = Schema::new(fields);

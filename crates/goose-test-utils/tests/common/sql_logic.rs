@@ -188,7 +188,7 @@ fn register_evolved_tables(
         &[ScalarValue::Int32(1), ScalarValue::Int32(2)],
     )
     .unwrap();
-    let batch = RowVector::new(schema.clone(), vec![Arc::new(values)]).unwrap();
+    let batch = RowVector::new(schema.clone(), vec![values]).unwrap();
     let read_schemas: serde_json::Value =
         serde_json::from_slice(&std::fs::read(fixtures.join("read-schemas.json")).unwrap())
             .unwrap();

@@ -40,11 +40,9 @@ pub(crate) fn concat_batches(
             let parts = compact
                 .iter()
                 .filter(|b| b.num_rows > 0)
-                .map(|b| b.columns[i].as_ref())
+                .map(|b| &b.columns[i])
                 .collect::<Vec<_>>();
-            Vector::concat(&schema.field(i).data_type, &parts)
-                .map(Arc::new)
-                .map_err(ExecError::from_vector)
+            Vector::concat(&schema.field(i).data_type, &parts).map_err(ExecError::from_vector)
         })
         .into_iter()
         .collect::<Result<_, _>>()?;
@@ -285,7 +283,7 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Float64, false)]));
         let batch = RowVector::new_with_rows(
             Arc::clone(&schema),
-            vec![Arc::new(Vector::Flat(FlatVector::Float64 {
+            vec![Vector::Flat(FlatVector::Float64 {
                 values: AlignedBuffer::from_slice(&[
                     pos_nan,
                     5.0,
@@ -297,7 +295,7 @@ mod tests {
                     2.0,
                 ]),
                 nulls: None,
-            }))],
+            })],
             8,
         )
         .unwrap();

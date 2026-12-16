@@ -954,7 +954,7 @@ impl GooseFrame {
         let rows = batch.active_rows();
         let mut bytes = 2 * GOOSE_FRAME_HEADER_LEN;
         for (column, field) in batch.columns.iter().zip(&schema.fields) {
-            let width = match column.as_ref() {
+            let width = match column {
                 Vector::Constant(_) => flattened(column, &field.data_type, 1, None),
                 Vector::Dictionary(d) if d.values.len() <= rows => flattened(
                     &d.values.to_vector(),
@@ -1025,7 +1025,7 @@ impl GooseFrame {
                 write_u8(&mut meta, COL_ENC_NULL);
                 continue;
             }
-            match col.as_ref() {
+            match col {
                 Vector::Constant(c) => {
                     write_u8(&mut meta, COL_ENC_CONSTANT);
                     let one = Vector::Constant(c.with_len(1)).try_to_flat()?;
@@ -1035,7 +1035,7 @@ impl GooseFrame {
                     encode_dictionary_or_flat(
                         &mut meta,
                         &mut body,
-                        col.as_ref(),
+                        col,
                         d,
                         &field.data_type,
                         batch.num_rows,
@@ -1258,7 +1258,7 @@ impl GooseFrame {
                     "Unknown column encoding {other} in GooseFrame"
                 ))),
             };
-            cols.push(Arc::new(col));
+            cols.push(col);
         }
 
         if mpos != meta.len() {
@@ -1306,7 +1306,7 @@ mod tests {
             ],
         )
         .unwrap();
-        let batch = RowVector::new(schema, vec![Arc::new(column)]).unwrap();
+        let batch = RowVector::new(schema, vec![column]).unwrap();
         let encoded = GooseFrame::encode_batch(&batch);
         let start = encoded.windows(4).position(|part| part == b"wxyz").unwrap();
         for pair in [[0xc3, 0xa9], [0xff, 0x80]] {
@@ -1336,7 +1336,7 @@ mod tests {
             let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Variant, false)]));
             let column =
                 Vector::from_scalars(&DataType::Variant, &[ScalarValue::Variant(value)]).unwrap();
-            let batch = RowVector::new(schema, vec![Arc::new(column)]).unwrap();
+            let batch = RowVector::new(schema, vec![column]).unwrap();
             let encoded = GooseFrame::encode_batch(&batch);
             let at = encoded
                 .windows(16)
@@ -1362,64 +1362,54 @@ mod tests {
             Field::new("c", DataType::Int32, false),
             Field::new("dict", DataType::Utf8, true),
         ]));
-        let i_col = Arc::new(
-            Vector::from_scalars(
-                &DataType::Int64,
-                &[
-                    ScalarValue::Int64(10),
-                    ScalarValue::Null(DataType::Int64),
-                    ScalarValue::Int64(30),
-                ],
-            )
-            .unwrap(),
-        );
-        let d_col = Arc::new(
-            Vector::from_scalars(
-                &DataType::Decimal(12, 2),
-                &[
-                    ScalarValue::Decimal128(12345, 12, 2),
-                    ScalarValue::Decimal128(-67890, 12, 2),
-                    ScalarValue::Null(DataType::Decimal(12, 2)),
-                ],
-            )
-            .unwrap(),
-        );
-        let s_col = Arc::new(
-            Vector::from_scalars(
-                &DataType::Utf8,
-                &[
-                    ScalarValue::Utf8("short".into()),
-                    ScalarValue::Utf8("this_is_a_zero_copy_out_of_line_utf8_payload_12345".into()),
-                    ScalarValue::Null(DataType::Utf8),
-                ],
-            )
-            .unwrap(),
-        );
+        let i_col = Vector::from_scalars(
+            &DataType::Int64,
+            &[
+                ScalarValue::Int64(10),
+                ScalarValue::Null(DataType::Int64),
+                ScalarValue::Int64(30),
+            ],
+        )
+        .unwrap();
+        let d_col = Vector::from_scalars(
+            &DataType::Decimal(12, 2),
+            &[
+                ScalarValue::Decimal128(12345, 12, 2),
+                ScalarValue::Decimal128(-67890, 12, 2),
+                ScalarValue::Null(DataType::Decimal(12, 2)),
+            ],
+        )
+        .unwrap();
+        let s_col = Vector::from_scalars(
+            &DataType::Utf8,
+            &[
+                ScalarValue::Utf8("short".into()),
+                ScalarValue::Utf8("this_is_a_zero_copy_out_of_line_utf8_payload_12345".into()),
+                ScalarValue::Null(DataType::Utf8),
+            ],
+        )
+        .unwrap();
         let v0 = goose_ir::variant::parse_json(r#"{"k":[1,2,3],"s":"hello_variant"}"#).unwrap();
         let v2 = goose_ir::variant::parse_json(r#"{"nested":{"ok":true}}"#).unwrap();
-        let v_col = Arc::new(
-            Vector::from_scalars(
-                &DataType::Variant,
-                &[
-                    ScalarValue::Variant(v0),
-                    ScalarValue::Null(DataType::Variant),
-                    ScalarValue::Variant(v2),
-                ],
-            )
-            .unwrap(),
-        );
-        let b_col = Arc::new(
-            Vector::from_scalars(
-                &DataType::Boolean,
-                &[
-                    ScalarValue::Boolean(true),
-                    ScalarValue::Boolean(false),
-                    ScalarValue::Null(DataType::Boolean),
-                ],
-            )
-            .unwrap(),
-        );
-        let c_col = Arc::new(Vector::new_constant(ScalarValue::Int32(99), 3));
+        let v_col = Vector::from_scalars(
+            &DataType::Variant,
+            &[
+                ScalarValue::Variant(v0),
+                ScalarValue::Null(DataType::Variant),
+                ScalarValue::Variant(v2),
+            ],
+        )
+        .unwrap();
+        let b_col = Vector::from_scalars(
+            &DataType::Boolean,
+            &[
+                ScalarValue::Boolean(true),
+                ScalarValue::Boolean(false),
+                ScalarValue::Null(DataType::Boolean),
+            ],
+        )
+        .unwrap();
+        let c_col = Vector::new_constant(ScalarValue::Int32(99), 3);
         let dict_vals = Arc::new(
             Vector::from_scalars(
                 &DataType::Utf8,
@@ -1431,11 +1421,11 @@ mod tests {
             .unwrap()
             .to_flat(),
         );
-        let dict_col = Arc::new(Vector::Dictionary(DictionaryVector {
+        let dict_col = Vector::Dictionary(DictionaryVector {
             indices: AlignedBuffer::from_slice(&[0u32, 1, 0]),
             values: dict_vals,
             nulls: Some(Bitmap::from_bools(&[true, false, true])),
-        }));
+        });
 
         let batch = RowVector::new(
             schema,
@@ -1457,30 +1447,29 @@ mod tests {
                 "pointer {ptr:#x} must lie inside slab [{slab_start:#x}..{slab_end:#x})"
             );
         };
-        if let Vector::Flat(FlatVector::Int64 { values, .. }) = mounted.column(0).as_ref() {
+        if let Vector::Flat(FlatVector::Int64 { values, .. }) = mounted.column(0) {
             check_in_slab(values.as_ptr() as usize);
         } else {
             panic!("expected Int64");
         }
-        if let Vector::Flat(FlatVector::Decimal128 { values, .. }) = mounted.column(1).as_ref() {
+        if let Vector::Flat(FlatVector::Decimal128 { values, .. }) = mounted.column(1) {
             check_in_slab(values.as_ptr() as usize);
         } else {
             panic!("expected Decimal128");
         }
-        if let Vector::Flat(FlatVector::Utf8 { buffers, .. }) = mounted.column(2).as_ref() {
+        if let Vector::Flat(FlatVector::Utf8 { buffers, .. }) = mounted.column(2) {
             assert_eq!(buffers.len(), 1);
             check_in_slab(buffers[0].as_ptr() as usize);
         } else {
             panic!("expected Utf8");
         }
-        if let Vector::Flat(FlatVector::Variant { slices, arena, .. }) = mounted.column(3).as_ref()
-        {
+        if let Vector::Flat(FlatVector::Variant { slices, arena, .. }) = mounted.column(3) {
             check_in_slab(slices.as_ptr() as usize);
             check_in_slab(arena.as_ptr() as usize);
         } else {
             panic!("expected Variant");
         }
-        if let Vector::Dictionary(d) = mounted.column(6).as_ref() {
+        if let Vector::Dictionary(d) = mounted.column(6) {
             check_in_slab(d.indices.as_ptr() as usize);
         } else {
             panic!("expected Dictionary");
@@ -1511,11 +1500,11 @@ mod tests {
                 valid.push(true);
             }
         }
-        let dict_col = Arc::new(Vector::Dictionary(DictionaryVector {
+        let dict_col = Vector::Dictionary(DictionaryVector {
             indices: AlignedBuffer::from_slice(&indices),
             values: parent_vals,
             nulls: Some(Bitmap::from_bools(&valid)),
-        }));
+        });
         let schema = Arc::new(Schema::new(vec![Field::new("p", DataType::Utf8, true)]));
         let batch = RowVector::new(Arc::clone(&schema), vec![dict_col]).unwrap();
 
@@ -1530,7 +1519,7 @@ mod tests {
 
         let flat_batch = RowVector::new(
             Arc::clone(&schema),
-            vec![Arc::new(Vector::Flat(batch.column(0).to_flat()))],
+            vec![Vector::Flat(batch.column(0).to_flat())],
         )
         .unwrap();
         let flat_encoded = GooseFrame::encode_batch(&flat_batch);
@@ -1544,7 +1533,7 @@ mod tests {
         let mounted = GooseFrame::mount_slab(MutableAlignedSlab::from_slice(&encoded).freeze())
             .expect("mount compacted dictionary frame");
         assert_eq!(mounted, batch);
-        let Vector::Dictionary(d) = mounted.column(0).as_ref() else {
+        let Vector::Dictionary(d) = mounted.column(0) else {
             panic!("expected compacted dictionary column on mount");
         };
         assert_eq!(d.values.len(), picked.len());
@@ -1563,32 +1552,32 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, true)]));
 
         // 100% unique (64 distinct in 64 rows) -> falls back to flat.
-        let unique_col = Arc::new(Vector::Dictionary(DictionaryVector {
+        let unique_col = Vector::Dictionary(DictionaryVector {
             indices: AlignedBuffer::from_slice(&(0u32..64).collect::<Vec<_>>()),
             values: Arc::clone(&parent_vals),
             nulls: None,
-        }));
+        });
         let unique_batch = RowVector::new(Arc::clone(&schema), vec![unique_col]).unwrap();
         let mounted_unique =
             GooseFrame::mount_slab(GooseFrame::encode_batch_aligned(&unique_batch)).unwrap();
         assert_eq!(mounted_unique, unique_batch);
         assert!(matches!(
-            mounted_unique.column(0).as_ref(),
+            mounted_unique.column(0),
             Vector::Flat(FlatVector::Utf8 { .. })
         ));
 
         // All-null dictionary with OOB indices -> falls back to flat cleanly.
-        let all_null_col = Arc::new(Vector::Dictionary(DictionaryVector {
+        let all_null_col = Vector::Dictionary(DictionaryVector {
             indices: AlignedBuffer::from_slice(&[u32::MAX; 16]),
             values: parent_vals,
             nulls: Some(Bitmap::new_all_unset(16)),
-        }));
+        });
         let all_null_batch = RowVector::new(schema, vec![all_null_col]).unwrap();
         let mounted_null =
             GooseFrame::mount_slab(GooseFrame::encode_batch_aligned(&all_null_batch)).unwrap();
         assert_eq!(mounted_null, all_null_batch);
         assert!(matches!(
-            mounted_null.column(0).as_ref(),
+            mounted_null.column(0),
             Vector::Flat(FlatVector::Utf8 { .. })
         ));
     }

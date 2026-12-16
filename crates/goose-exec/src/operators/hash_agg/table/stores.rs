@@ -82,7 +82,7 @@ impl I64KeyStore {
 
 impl GroupKeyStore for I64KeyStore {
     const SEPARATE_NULL: bool = true;
-    fn equals_input(&self, group: usize, columns: &[Arc<Vector>], row: usize) -> bool {
+    fn equals_input(&self, group: usize, columns: &[Vector], row: usize) -> bool {
         let (reader, row) = KeyColReader::cell(&columns[0], row);
         let bits = reader.word(row).expect("non-null integral key");
         let key = match self.key_type {
@@ -164,7 +164,7 @@ impl GroupKeyStore for I64KeyStore {
 
     fn prepare_emit(&mut self) {}
 
-    fn emit_keys(&self, start: usize, len: usize, _backing: &()) -> Vec<Arc<Vector>> {
+    fn emit_keys(&self, start: usize, len: usize, _backing: &()) -> Vec<Vector> {
         let keys = &self.keys[start..start + len];
         let nulls = null_group_bitmap(self.null_group, start, len);
         let flat = goose_vector::macroweave::splice!((Kind, T) in [(Int8, i8), (Int16, i16), (Int32, i32), (UInt8, u8), (UInt16, u16), (UInt32, u32), (UInt64, u64), (Date32, i32)] {
@@ -190,7 +190,7 @@ impl GroupKeyStore for I64KeyStore {
                 _ => unreachable!("expected integral group key"),
             }
         });
-        vec![Arc::new(Vector::Flat(flat))]
+        vec![Vector::Flat(flat)]
     }
 }
 
@@ -325,7 +325,7 @@ pub(crate) struct Utf8KeyStore {
 
 impl GroupKeyStore for Utf8KeyStore {
     const SEPARATE_NULL: bool = true;
-    fn equals_input(&self, group: usize, columns: &[Arc<Vector>], row: usize) -> bool {
+    fn equals_input(&self, group: usize, columns: &[Vector], row: usize) -> bool {
         let (reader, row) = KeyColReader::cell(&columns[0], row);
         match &reader {
             KeyColReader::Utf8 { views, buffers, .. } => {
@@ -439,18 +439,13 @@ impl GroupKeyStore for Utf8KeyStore {
         self.arena.finish()
     }
 
-    fn emit_keys(
-        &self,
-        start: usize,
-        len: usize,
-        backing: &Arc<Vec<StringBuffer>>,
-    ) -> Vec<Arc<Vector>> {
+    fn emit_keys(&self, start: usize, len: usize, backing: &Arc<Vec<StringBuffer>>) -> Vec<Vector> {
         let nulls = null_group_bitmap(self.null_group, start, len);
-        vec![Arc::new(Vector::Flat(FlatVector::Utf8 {
+        vec![Vector::Flat(FlatVector::Utf8 {
             views: AlignedBuffer::from_slice(&self.views[start..start + len]),
             buffers: Arc::clone(backing),
             nulls,
-        }))]
+        })]
     }
 }
 
@@ -681,7 +676,7 @@ pub(crate) struct RowMergeCtx {
 }
 
 impl GroupKeyStore for RowKeyStore {
-    fn equals_input(&self, group: usize, columns: &[Arc<Vector>], row: usize) -> bool {
+    fn equals_input(&self, group: usize, columns: &[Vector], row: usize) -> bool {
         self.compare_order.iter().all(|&i| {
             let (reader, pos) = KeyColReader::cell(&columns[i], row);
             self.key_cols[i].eq_reader(group, &reader, pos)
@@ -849,11 +844,11 @@ impl GroupKeyStore for RowKeyStore {
         start: usize,
         len: usize,
         backing: &Vec<Arc<Vec<StringBuffer>>>,
-    ) -> Vec<Arc<Vector>> {
+    ) -> Vec<Vector> {
         self.key_cols
             .iter()
             .zip(backing)
-            .map(|(col, bufs)| Arc::new(col.emit_slice(start, len, bufs)))
+            .map(|(col, bufs)| col.emit_slice(start, len, bufs))
             .collect()
     }
 }
@@ -892,7 +887,7 @@ impl GenericAggTable {
         let keys: Vec<_> = batch
             .columns
             .iter()
-            .map(|v| ResolvedKeyVec::from_vector(v))
+            .map(ResolvedKeyVec::from_vector)
             .collect();
         let readers: Vec<_> = keys.iter().map(ResolvedKeyVec::as_reader).collect();
         for &row in rows {

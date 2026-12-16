@@ -592,8 +592,8 @@ mod tests {
         let batch = RowVector::new(
             schema,
             vec![
-                Arc::new(Vector::from_scalars(&DataType::Int64, &ids).unwrap()),
-                Arc::new(Vector::from_scalars(&DataType::Utf8, &tags).unwrap()),
+                Vector::from_scalars(&DataType::Int64, &ids).unwrap(),
+                Vector::from_scalars(&DataType::Utf8, &tags).unwrap(),
             ],
         )
         .unwrap();

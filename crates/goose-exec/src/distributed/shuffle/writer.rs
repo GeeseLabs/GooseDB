@@ -110,14 +110,14 @@ impl DriverShuffleWriter<'_> {
 
         let batch_priv_bytes = |b: &RowVector| {
             std::mem::size_of::<RowVector>()
-                + b.columns.capacity() * std::mem::size_of::<Arc<goose_vector::Vector>>()
+                + b.columns.capacity() * std::mem::size_of::<goose_vector::Vector>()
         };
 
         // A sparse view can pin a large parent arena. On a materialized exchange,
         // pack it before deciding whether its rows fit the scatter buffer.
         if s.exchange.attempt.is_some()
             && batch.columns.iter().all(|column| {
-                !matches!(column.as_ref(), goose_vector::Vector::Dictionary(dict) if dict.values.len() > rows)
+                !matches!(column, goose_vector::Vector::Dictionary(dict) if dict.values.len() > rows)
             })
         {
             let approx_mem = batch.approx_memory_bytes();
@@ -167,16 +167,12 @@ impl DriverShuffleWriter<'_> {
                     .copied()
                     .unwrap_or(ScatterColSharing::None);
                 let sharing = match pending.first() {
-                    None => match col.as_ref() {
+                    None => match col {
                         goose_vector::Vector::Dictionary(_) => ScatterColSharing::SharedDict,
                         goose_vector::Vector::Constant(_) => ScatterColSharing::SharedConst,
                         goose_vector::Vector::Flat(_) => ScatterColSharing::None,
                     },
-                    Some(first) => match (
-                        prev_sharing,
-                        first.columns.get(i).map(Arc::as_ref),
-                        col.as_ref(),
-                    ) {
+                    Some(first) => match (prev_sharing, first.columns.get(i), col) {
                         (
                             ScatterColSharing::SharedDict,
                             Some(goose_vector::Vector::Dictionary(a)),
@@ -347,7 +343,7 @@ impl DriverShuffleWriter<'_> {
                     }
                 }
             };
-            match (column.as_ref(), &b.selection) {
+            match (column, &b.selection) {
                 (
                     goose_vector::Vector::Flat(
                         goose_vector::FlatVector::Int64 {

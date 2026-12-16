@@ -95,18 +95,18 @@ pub(crate) type FinalGroupSink<'a> = &'a (
 /// constant) back into a `Vector::Dictionary` backed by `labels`.
 pub(crate) fn decode_dict_column(
     column: &Vector,
-    labels: &Arc<Vector>,
-) -> exn::Result<Arc<Vector>, crate::ExecError> {
+    labels: &Vector,
+) -> exn::Result<Vector, crate::ExecError> {
     if matches!(column, Vector::Constant(c) if c.value().is_null()) {
-        return Ok(Arc::new(Vector::new_constant(
+        return Ok(Vector::new_constant(
             ScalarValue::Null(DataType::Utf8),
             column.len(),
-        )));
+        ));
     }
     let (values, nulls) = widen_dict_indices(column)?;
-    let out = Vector::from_dictionary(values, labels.as_ref().clone(), nulls)
+    let out = Vector::from_dictionary(values, labels.clone(), nulls)
         .map_err(crate::ExecError::from_vector)?;
-    Ok(Arc::new(out))
+    Ok(out)
 }
 
 fn widen_dict_indices(

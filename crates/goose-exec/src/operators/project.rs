@@ -137,8 +137,7 @@ mod tests {
             Field::new("d", decimal.clone(), false),
             Field::new("n", DataType::Int64, false),
         ]));
-        let values =
-            Arc::new(Vector::from_scalars(&DataType::Int64, &[0i64.into(), 2i64.into()]).unwrap());
+        let values = Vector::from_scalars(&DataType::Int64, &[0i64.into(), 2i64.into()]).unwrap();
         let batch = RowVector::new(schema.clone(), vec![values.clone(), values])
             .unwrap()
             .with_selection(SelectivityVector::from_bitmap(Bitmap::from_bools(&[
@@ -156,7 +155,10 @@ mod tests {
         assert_eq!(op.compiled.get().unwrap().as_ref().unwrap().node_count(), 1);
         let out = op.process(batch.clone()).unwrap();
         assert_eq!(out.selection, batch.selection);
-        assert!(Arc::ptr_eq(out.column(0), out.column(1)));
+        assert_eq!(
+            out.column(0).storage_identity(),
+            out.column(1).storage_identity()
+        );
         assert_eq!(
             out.column(0).get_scalar(1),
             ScalarValue::Decimal128(2, 8, 2)
@@ -189,8 +191,8 @@ mod tests {
         let zero_active = RowVector::new(
             schema.clone(),
             vec![
-                Arc::new(Vector::new_constant(1i64.into(), 2)),
-                Arc::new(Vector::new_constant(2i64.into(), 2)),
+                Vector::new_constant(1i64.into(), 2),
+                Vector::new_constant(2i64.into(), 2),
             ],
         )
         .unwrap()

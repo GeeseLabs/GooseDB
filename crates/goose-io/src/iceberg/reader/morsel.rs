@@ -65,7 +65,7 @@ impl PhysicalColumns {
         columns: &[(usize, &DataType)],
         rows: Option<&[u32]>,
         max_bytes: usize,
-    ) -> exn::Result<Vec<Arc<Vector>>, IoError> {
+    ) -> exn::Result<Vec<Vector>, IoError> {
         if columns.is_empty() {
             return Ok(Vec::new());
         }
@@ -119,11 +119,9 @@ impl PhysicalColumns {
             .map(|(i, &(_, ty))| {
                 let parts = batches
                     .iter()
-                    .map(|batch| batch.columns[i].as_ref())
+                    .map(|batch| &batch.columns[i])
                     .collect::<Vec<_>>();
-                Vector::concat(ty, &parts)
-                    .map(Arc::new)
-                    .map_err(IoError::from_vector)
+                Vector::concat(ty, &parts).map_err(IoError::from_vector)
             })
             .collect()
     }
@@ -578,7 +576,7 @@ fn adapt_window(
         &morsel.runtime_filters,
         &morsel.scan_filters,
     );
-    let mut loaded_cols: HashMap<usize, Arc<Vector>> =
+    let mut loaded_cols: HashMap<usize, Vector> =
         HashMap::with_capacity(proj_indices.len() + early_preds.len());
 
     // 3. Evaluate scan filters & runtime filters on adapted columns.
@@ -604,7 +602,7 @@ fn adapt_window(
         let eq_vecs: Vec<_> = bound
             .table_col_indices
             .iter()
-            .map(|ci| Arc::clone(&loaded_cols[ci]))
+            .map(|ci| loaded_cols[ci].clone())
             .collect();
         if !bound.filter(&eq_vecs, morsel.num_rows, &mut sel) {
             return Ok(None);
@@ -623,7 +621,7 @@ fn adapt_window(
         }
         loaded_cols.retain(|ci, _| proj_indices.contains(ci));
         for col in loaded_cols.values_mut() {
-            *col = Arc::new(col.take(rows));
+            *col = col.take(rows);
         }
     }
     load_table_columns(
@@ -635,7 +633,7 @@ fn adapt_window(
     )?;
     let out_cols = proj_indices
         .iter()
-        .map(|ci| Arc::clone(&loaded_cols[ci]))
+        .map(|ci| loaded_cols[ci].clone())
         .collect();
     RowVector::new_with_rows(
         proj_schema,
@@ -657,7 +655,7 @@ fn build_pos_delete_selection(morsel: &IcebergAdaptedMorsel) -> Option<Selectivi
 
 fn load_table_columns(
     morsel: &IcebergAdaptedMorsel,
-    loaded: &mut HashMap<usize, Arc<Vector>>,
+    loaded: &mut HashMap<usize, Vector>,
     indices: &[usize],
     rows: Option<&[u32]>,
     max_bytes: usize,
@@ -710,27 +708,21 @@ fn load_table_columns(
         let stored = slot.map(|index| &vectors[index]);
         let value = match &morsel.column_sources[ci] {
             FileColumnSource::Direct { .. } | FileColumnSource::Nested { .. } => {
-                Arc::clone(stored.expect("requested physical column"))
+                stored.expect("requested physical column").clone()
             }
-            FileColumnSource::Promoted { .. } => Arc::new(promote_vector(
+            FileColumnSource::Promoted { .. } => promote_vector(
                 stored.expect("requested promoted column"),
                 &morsel.full_schema.field(ci).data_type,
-            )?),
+            )?,
             FileColumnSource::Lineage {
                 fallback,
                 add_position,
                 ..
-            } => Arc::new(eval_lineage_column(
-                morsel,
-                stored.map(AsRef::as_ref),
-                *fallback,
-                *add_position,
-                rows,
-            )?),
-            FileColumnSource::Constant(value) => Arc::new(Vector::Constant(ConstantVector::new(
+            } => eval_lineage_column(morsel, stored, *fallback, *add_position, rows)?,
+            FileColumnSource::Constant(value) => Vector::Constant(ConstantVector::new(
                 value.clone(),
                 rows.map_or(morsel.num_rows, <[u32]>::len),
-            ))),
+            )),
         };
         loaded.insert(ci, value);
     }

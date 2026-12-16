@@ -116,7 +116,7 @@ pub fn record_batch_to_row_vector(
         .columns()
         .iter()
         .zip(&schema.fields)
-        .map(|(arr, f)| ipc_array_to_vector(arr, &f.data_type).map(Arc::new))
+        .map(|(arr, f)| ipc_array_to_vector(arr, &f.data_type))
         .collect::<exn::Result<Vec<_>, _>>()?;
     RowVector::new_with_rows(Arc::clone(schema), cols, batch.num_rows())
         .map_err(IoError::from_vector)
@@ -307,7 +307,7 @@ impl<R: Read> ArrowIpcStreamReader<R> {
                     .columns()
                     .iter()
                     .zip(&self.schema.fields)
-                    .map(|(arr, f)| ipc_array_to_vector(arr, &f.data_type).map(Arc::new))
+                    .map(|(arr, f)| ipc_array_to_vector(arr, &f.data_type))
                     .collect::<exn::Result<Vec<_>, _>>()?;
                 Ok(Some(
                     RowVector::new_with_rows(self.schema.clone(), cols, batch.num_rows())
@@ -401,13 +401,11 @@ mod tests {
         let cols = vals
             .iter()
             .map(|v| {
-                Arc::new(
-                    Vector::from_scalars(
-                        &v.data_type(),
-                        &[v.clone(), ScalarValue::Null(v.data_type())],
-                    )
-                    .unwrap(),
+                Vector::from_scalars(
+                    &v.data_type(),
+                    &[v.clone(), ScalarValue::Null(v.data_type())],
                 )
+                .unwrap()
             })
             .collect();
         let batch = RowVector::new_with_rows(Arc::new(schema.clone()), cols, 2).unwrap();

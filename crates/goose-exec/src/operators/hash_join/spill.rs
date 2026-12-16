@@ -569,9 +569,10 @@ impl GracePartitionWriters {
         let keys = self.keys(&batch);
         let parts = self.writers.len();
         let base = scratch.bytes();
-        let broadcast = batch.columns.iter().any(|col| {
-            matches!(col.as_ref(), Vector::Constant(_)) && col.data_type().is_variable_width()
-        });
+        let broadcast = batch
+            .columns
+            .iter()
+            .any(|col| matches!(col, Vector::Constant(_)) && col.data_type().is_variable_width());
         let mut start = 0;
         let mut step = batch.num_rows;
         let mut validated = false;
@@ -913,7 +914,7 @@ impl GraceBuildCollector {
                     batch
                         .columns
                         .capacity()
-                        .saturating_mul(std::mem::size_of::<Arc<Vector>>()),
+                        .saturating_mul(std::mem::size_of::<Vector>()),
                 );
                 allocations.retain(|(id, _)| !seen_allocs.contains(id));
                 for (_, size) in &allocations {
@@ -997,7 +998,7 @@ impl GraceBuildCollector {
         // Assign each shared slab to its last consumer without reordering rows.
         let mut release = vec![0usize; batches.len()];
         for (batch, bytes) in batches.iter().zip(&mut release).rev() {
-            *bytes = size_of::<RowVector>() + batch.columns.capacity() * size_of::<Arc<Vector>>();
+            *bytes = size_of::<RowVector>() + batch.columns.capacity() * size_of::<Vector>();
             batch.visit_allocations(|id, size| {
                 if seen_allocs.remove(&id) {
                     *bytes = bytes.saturating_add(size);
@@ -1187,13 +1188,8 @@ fn emit_unmatched_build_only(
             params.output_projection.as_ref(),
             params.probe_schema.len(),
             Some(build_batch.columns.len()),
-            |i| {
-                Arc::new(Vector::new_null(
-                    params.probe_schema.field(i).data_type.clone(),
-                    n,
-                ))
-            },
-            |i| Arc::clone(&build_batch.columns[i]),
+            |i| Vector::new_null(params.probe_schema.field(i).data_type.clone(), n),
+            |i| build_batch.columns[i].clone(),
         )?;
         params.metrics.add_rows_in(n as u64);
         params.metrics.add_rows_out(n as u64);
@@ -1607,10 +1603,10 @@ fn chunked_join(
                 vec![false; if track { n } else { 0 }]
             };
             let mut cols = p.columns.clone();
-            cols.push(Arc::new(Vector::Flat(FlatVector::Int64 {
+            cols.push(Vector::Flat(FlatVector::Int64 {
                 values: goose_vector::AlignedBuffer::from((0..n as i64).collect::<Vec<_>>()),
                 nulls: None,
-            })));
+            }));
             let tagged_batch = RowVector::new_with_rows(tagged.clone(), cols, n)
                 .map_err(ExecError::from_vector)?;
             let spec = ProbeSpec {
@@ -1651,7 +1647,7 @@ fn chunked_join(
                     len: n,
                     nulls: None,
                 });
-                let b = RowVector::new(flag_schema.clone(), vec![Arc::new(bits)])
+                let b = RowVector::new(flag_schema.clone(), vec![bits])
                     .map_err(ExecError::from_vector)?;
                 params
                     .metrics
@@ -1779,12 +1775,7 @@ fn emit_probe_outcome(
         params.probe_schema.len(),
         (!left_only).then_some(params.build_schema.len()),
         |i| selected.columns[i].clone(),
-        |i| {
-            Arc::new(Vector::new_null(
-                params.build_schema.field(i).data_type.clone(),
-                rows.len(),
-            ))
-        },
+        |i| Vector::new_null(params.build_schema.field(i).data_type.clone(), rows.len()),
     )?)
 }
 
@@ -1812,7 +1803,7 @@ mod arbitration_tests {
             let make = |key| {
                 RowVector::new(
                     schema.clone(),
-                    vec![Arc::new(Vector::new_constant(ScalarValue::Int64(key), 128))],
+                    vec![Vector::new_constant(ScalarValue::Int64(key), 128)],
                 )
                 .unwrap()
             };
@@ -1895,9 +1886,7 @@ mod arbitration_tests {
         let new_batch = || {
             RowVector::new(
                 schema.clone(),
-                vec![Arc::new(
-                    Vector::from_scalars(&DataType::Int64, &keys).unwrap(),
-                )],
+                vec![Vector::from_scalars(&DataType::Int64, &keys).unwrap()],
             )
             .unwrap()
         };
@@ -1945,9 +1934,7 @@ mod arbitration_tests {
         let keys: Vec<_> = keys.map(ScalarValue::Int64).collect();
         RowVector::new(
             schema.clone(),
-            vec![Arc::new(
-                Vector::from_scalars(&DataType::Int64, &keys).unwrap(),
-            )],
+            vec![Vector::from_scalars(&DataType::Int64, &keys).unwrap()],
         )
         .unwrap()
     }
@@ -2018,7 +2005,7 @@ mod arbitration_tests {
         let batch = |key| {
             RowVector::new(
                 schema.clone(),
-                vec![Arc::new(Vector::new_constant(ScalarValue::Int64(key), 256))],
+                vec![Vector::new_constant(ScalarValue::Int64(key), 256)],
             )
             .unwrap()
         };
@@ -2094,9 +2081,7 @@ mod arbitration_tests {
         collector.spill(&mut work).unwrap();
         let batch = RowVector::new(
             Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)])),
-            vec![Arc::new(
-                Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8("a".into())]).unwrap(),
-            )],
+            vec![Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8("a".into())]).unwrap()],
         )
         .unwrap();
         let mut loan = MemoryReservation::new(Some(pool.clone()), "sibling evaluation");
@@ -2176,8 +2161,8 @@ mod arbitration_tests {
             RowVector::new(
                 schema.clone(),
                 vec![
-                    Arc::new(Vector::Flat(strings.finish())),
-                    Arc::new(Vector::new_constant(ScalarValue::Int64(count), rows)),
+                    Vector::Flat(strings.finish()),
+                    Vector::new_constant(ScalarValue::Int64(count), rows),
                 ],
             )
             .unwrap()
@@ -2241,11 +2226,11 @@ mod arbitration_tests {
     #[test]
     fn grace_dictionary_hash_table_is_optional_and_scoped() {
         let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
-        let column = Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
+        let column = Vector::Dictionary(goose_vector::DictionaryVector {
             values: Arc::new(int_batch(&schema, 0..4).column(0).to_flat()),
             indices: goose_vector::AlignedBuffer::from_fn(64, |i| (i % 4) as u32),
             nulls: None,
-        }));
+        });
         let batch = RowVector::new(schema.clone(), vec![column]).unwrap();
         let keys = [goose_ir::col("k")];
         let programs = KeyPrograms::new(&keys, &schema);
@@ -2280,7 +2265,7 @@ mod arbitration_tests {
         let payload = Vector::new_constant(ScalarValue::Utf8("a".repeat(2 << 20)), 1);
         let batch = RowVector::new(
             Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)])),
-            vec![Arc::new(dict(dict(payload)))],
+            vec![dict(dict(payload))],
         )
         .unwrap();
         collector.ingest_batch(batch).unwrap();
@@ -2322,8 +2307,8 @@ mod arbitration_tests {
         let batch = RowVector::new(
             schema,
             vec![
-                Arc::new(Vector::new_constant(ScalarValue::Int64(1), 2)),
-                Arc::new(Vector::new_constant(ScalarValue::Utf8("abc".into()), 2)),
+                Vector::new_constant(ScalarValue::Int64(1), 2),
+                Vector::new_constant(ScalarValue::Utf8("abc".into()), 2),
             ],
         )
         .unwrap();
@@ -2351,11 +2336,8 @@ mod arbitration_tests {
         .with_memory_pool(Some(pool.clone()));
         let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
         let n = 1_000_000;
-        let batch = RowVector::new(
-            schema,
-            vec![Arc::new(Vector::new_constant(ScalarValue::Int64(1), n))],
-        )
-        .unwrap();
+        let batch =
+            RowVector::new(schema, vec![Vector::new_constant(ScalarValue::Int64(1), n)]).unwrap();
         writers.write_batch(batch).unwrap();
         let parts = writers.finish_counted().unwrap();
         assert_eq!(parts.iter().map(|(_, rows)| rows).sum::<usize>(), n);
@@ -2396,11 +2378,9 @@ mod arbitration_tests {
         let batch = RowVector::new(
             schema,
             vec![
-                Arc::new(
-                    Vector::from_scalars(&DataType::Utf8, &vec![ScalarValue::Utf8("a".into()); n])
-                        .unwrap(),
-                ),
-                Arc::new(Vector::new_constant(ScalarValue::Utf8("v".into()), n)),
+                Vector::from_scalars(&DataType::Utf8, &vec![ScalarValue::Utf8("a".into()); n])
+                    .unwrap(),
+                Vector::new_constant(ScalarValue::Utf8("v".into()), n),
             ],
         )
         .unwrap();
@@ -2467,7 +2447,7 @@ mod arbitration_tests {
                 ScalarValue::Int64(d),
                 ScalarValue::Int64(k),
             ]
-            .map(|value| Arc::new(Vector::new_constant(value, 1)));
+            .map(|value| Vector::new_constant(value, 1));
             collector
                 .ingest_batch(RowVector::new(schema.clone(), columns.into()).unwrap())
                 .unwrap();
@@ -2527,8 +2507,8 @@ mod arbitration_tests {
         let batch = RowVector::new(
             schema,
             vec![
-                Arc::new(Vector::from_scalars(&DataType::Utf8, &text).unwrap()),
-                Arc::new(Vector::new_constant(ScalarValue::Int64(0), n)),
+                Vector::from_scalars(&DataType::Utf8, &text).unwrap(),
+                Vector::new_constant(ScalarValue::Int64(0), n),
             ],
         )
         .unwrap();

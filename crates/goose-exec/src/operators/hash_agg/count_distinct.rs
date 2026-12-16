@@ -633,7 +633,7 @@ impl DistinctCounts {
             _ => unreachable!(),
         }
     }
-    pub(super) fn emit(&self, start: usize, end: usize) -> Arc<Vector> {
+    pub(super) fn emit(&self, start: usize, end: usize) -> Vector {
         let mut v = MutableBuffer::with_capacity(end - start);
         for i in start..end {
             v.push(match self {
@@ -648,10 +648,10 @@ impl DistinctCounts {
                 Self::Decimal(s) => s.groups[i].len(),
             } as i64);
         }
-        Arc::new(Vector::Flat(FlatVector::Int64 {
+        Vector::Flat(FlatVector::Int64 {
             values: v.freeze(),
             nulls: None,
-        }))
+        })
     }
 
     pub(super) fn approx_memory_bytes(&self) -> usize {

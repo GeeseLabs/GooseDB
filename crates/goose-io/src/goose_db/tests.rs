@@ -75,7 +75,7 @@ fn batch(schema: &Schema, columns: &[Vec<ScalarValue>]) -> RowVector {
         .fields
         .iter()
         .zip(columns)
-        .map(|(f, col)| Arc::new(Vector::from_scalars(&f.data_type, col).unwrap()))
+        .map(|(f, col)| Vector::from_scalars(&f.data_type, col).unwrap())
         .collect();
     RowVector::new(Arc::new(schema.clone()), vectors).unwrap()
 }
@@ -855,7 +855,7 @@ fn compact_encodings_charge_logical_bytes_before_decode() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("budget.goose");
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
-        let vector = Arc::new(Vector::new_constant(ScalarValue::Int64(42), 40_000));
+        let vector = Vector::new_constant(ScalarValue::Int64(42), 40_000);
         let data = RowVector::new(schema.clone(), vec![vector]).unwrap();
         let mut fragment = GooseFragment::new(
             Cursor::new(Vec::new()),
@@ -914,10 +914,10 @@ fn compact_encodings_charge_logical_bytes_before_decode() {
     let rows = 16_384usize; // 4 pages of 4,096 rows = 131,072 logical bytes, 32,768 B/page
     let batch = RowVector::new(
         Arc::clone(&schema),
-        vec![Arc::new(Vector::Flat(goose_vector::FlatVector::Int64 {
+        vec![Vector::Flat(goose_vector::FlatVector::Int64 {
             values: goose_vector::AlignedBuffer::from_slice(&(0..rows as i64).collect::<Vec<_>>()),
             nulls: None,
-        }))],
+        })],
     )
     .unwrap();
     GooseDb::append_batches(&path, "t", &schema, std::slice::from_ref(&batch)).unwrap();
@@ -939,7 +939,7 @@ fn adaptive_stripes_use_payload_size_and_preserve_exact_row_counts() {
     let path = dir.path().join("sizes.goose");
     let make_const = |ty: DataType, value, rows| {
         let schema = Arc::new(Schema::new(vec![Field::new("v", ty, false)]));
-        RowVector::new(schema, vec![Arc::new(Vector::new_constant(value, rows))]).unwrap()
+        RowVector::new(schema, vec![Vector::new_constant(value, rows)]).unwrap()
     };
     // Narrow rows stay far below the byte targets, so only the row ceiling closes a stripe.
     let narrow = make_const(DataType::Int32, ScalarValue::Int32(4), 2 * 1_048_576 + 9);

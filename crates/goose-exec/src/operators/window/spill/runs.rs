@@ -79,7 +79,7 @@ pub(super) fn materialize_rows(
                 views,
                 buffers,
                 nulls,
-            }) = column.as_ref()
+            }) = column
             {
                 let valid = |row: usize| nulls.as_ref().is_none_or(|mask| mask.is_set(row));
                 // Hash collisions and NULLs can occur in the same bucket.
@@ -100,11 +100,11 @@ pub(super) fn materialize_rows(
                         } else {
                             ScalarValue::Null(DataType::Utf8)
                         };
-                        return Ok(Arc::new(Vector::new_constant(scalar, indices.len())));
+                        return Ok(Vector::new_constant(scalar, indices.len()));
                     }
                 }
                 if buffers.is_empty() {
-                    return Ok(Arc::new(column.take(indices)));
+                    return Ok(column.take(indices));
                 }
                 let ool_bytes: usize = indices
                     .iter()
@@ -132,12 +132,12 @@ pub(super) fn materialize_rows(
                         builder.append_null();
                     }
                 }
-                return Ok(Arc::new(Vector::Flat(builder.finish())));
+                return Ok(Vector::Flat(builder.finish()));
             }
             let data_type = column.data_type();
             // Dictionary values and variable-width views can otherwise pull
             // inaccessible payloads into an independently stored chunk.
-            let needs_pack = !matches!(column.as_ref(), Vector::Constant(_))
+            let needs_pack = !matches!(column, Vector::Constant(_))
                 && matches!(
                     data_type,
                     DataType::Utf8 | DataType::Binary | DataType::Variant
@@ -179,7 +179,7 @@ pub(super) fn materialize_rows(
                                 builder.append_null();
                             }
                         }
-                        Ok(Arc::new(Vector::Flat(builder.finish())))
+                        Ok(Vector::Flat(builder.finish()))
                     }
                     DataType::Binary => {
                         let bytes_at = |row: usize| -> Option<&[u8]> {
@@ -216,26 +216,24 @@ pub(super) fn materialize_rows(
                                 builder.append_null();
                             }
                         }
-                        Ok(Arc::new(Vector::Flat(builder.finish())))
+                        Ok(Vector::Flat(builder.finish()))
                     }
                     _ => {
                         let values = indices
                             .iter()
                             .map(|&index| column.get_scalar(index as usize))
                             .collect::<Vec<_>>();
-                        Vector::from_scalars(&data_type, &values)
-                            .map(Arc::new)
-                            .map_err(ExecError::from_vector)
+                        Vector::from_scalars(&data_type, &values).map_err(ExecError::from_vector)
                     }
                 }
             } else {
                 let taken = column.take(indices);
-                Ok(Arc::new(match taken {
+                Ok(match taken {
                     Vector::Dictionary(_) => {
                         Vector::Flat(taken.try_to_flat().map_err(ExecError::from_vector)?)
                     }
                     vector => vector,
-                }))
+                })
             }
         })
         .collect::<exn::Result<Vec<_>, _>>()?;
@@ -317,10 +315,7 @@ impl SpillRun {
                             // slot numbers stable and copy the key inputs off it.
                             for (column, &used) in batch.columns.iter_mut().zip(&referenced) {
                                 if !used {
-                                    *column = Arc::new(Vector::new_null(
-                                        column.data_type(),
-                                        batch.num_rows,
-                                    ));
+                                    *column = Vector::new_null(column.data_type(), batch.num_rows);
                                 }
                             }
                             charge.try_grow(materialization_bytes(&batch))?;
@@ -703,10 +698,10 @@ pub(super) fn sort_spill_reader_streaming(
                             .checked_add(1)
                             .ok_or_else(|| ExecError::overflow("Window input ordinal overflow"))?;
                     }
-                    chunk.columns.push(Arc::new(Vector::Flat(FlatVector::Int64 {
+                    chunk.columns.push(Vector::Flat(FlatVector::Int64 {
                         values: values.freeze(),
                         nulls: None,
-                    })));
+                    }));
                     chunk.schema = schema.clone();
                     // The sorter acquires the gathered chunk's retained allocation.
                     scratch.try_resize(headroom.max(input_bytes))?;

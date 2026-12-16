@@ -185,12 +185,10 @@ pub(super) fn can_use_native_morsel(
 
 pub(super) fn flatten_decimal_dictionaries(batch: &mut RowVector) -> exn::Result<(), IoError> {
     for column in &mut batch.columns {
-        if matches!(column.as_ref(), Vector::Dictionary(dict)
+        if matches!(column, Vector::Dictionary(dict)
             if matches!(dict.values.as_ref(), FlatVector::Decimal128 { .. }))
         {
-            *column = Arc::new(Vector::Flat(
-                column.try_to_flat().map_err(IoError::from_vector)?,
-            ));
+            *column = Vector::Flat(column.try_to_flat().map_err(IoError::from_vector)?);
         }
     }
     Ok(())

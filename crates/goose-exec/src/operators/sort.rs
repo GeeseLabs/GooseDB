@@ -203,7 +203,7 @@ impl SortPrograms {
         index: usize,
         batch: &RowVector,
         preserve_dictionaries: bool,
-    ) -> exn::Result<Arc<Vector>, ExecError> {
+    ) -> exn::Result<Vector, ExecError> {
         if preserve_dictionaries {
             self.values[index].eval_preserving_dictionaries(
                 &self.exprs[index].expr,
@@ -791,10 +791,10 @@ pub(crate) fn compact_dictionary_columns(
     let mut columns = Vec::with_capacity(batch.columns.len());
     for (col_idx, col) in batch.columns.iter().enumerate() {
         if !referenced.get(col_idx).copied().unwrap_or(false) {
-            columns.push(Arc::clone(col));
+            columns.push(col.clone());
             continue;
         }
-        if let Vector::Dictionary(dict) = col.as_ref()
+        if let Vector::Dictionary(dict) = col
             && dict.values.len() > 1
         {
             let col_base = scratch.bytes();
@@ -867,20 +867,20 @@ pub(crate) fn compact_dictionary_columns(
                     drop(used);
                     drop(indices);
                     scratch.shrink(temp_bytes);
-                    columns.push(Arc::new(Vector::new_constant(
+                    columns.push(Vector::new_constant(
                         ScalarValue::Null(dict.values.data_type()),
                         batch.num_rows,
-                    )));
+                    ));
                 } else {
                     let est_values =
                         take_shared_descriptor_bytes(&dict.values.to_vector(), used.len());
                     scratch.try_grow(est_values.saturating_add(indices_bytes))?;
                     let values = dict.values.to_vector().take_shared(&used).to_flat();
-                    let compacted = Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
+                    let compacted = Vector::Dictionary(goose_vector::DictionaryVector {
                         indices: goose_vector::AlignedBuffer::from_slice(&indices),
                         values: Arc::new(values),
                         nulls: dict.nulls.clone(),
-                    }));
+                    });
                     drop(used);
                     drop(indices);
                     let mut retained = 0usize;
@@ -901,7 +901,7 @@ pub(crate) fn compact_dictionary_columns(
             drop(indices);
             scratch.shrink(temp_bytes);
         }
-        columns.push(Arc::clone(col));
+        columns.push(col.clone());
     }
     if !changed {
         return Ok(batch.clone());
@@ -1008,26 +1008,22 @@ pub(super) fn merged_validation_input(
         ));
     }
     let referenced = exprs_referenced_columns(std::iter::once(key), schema);
-    memory.try_grow(
-        schema
-            .len()
-            .saturating_mul(size_of::<Arc<Vector>>() + size_of::<Vector>()),
-    )?;
+    memory.try_grow(schema.len().saturating_mul(size_of::<Vector>()))?;
     let mut columns = Vec::with_capacity(schema.len());
     let mut seen = goose_ir::hash::TableSet::default();
     for (index, used) in referenced.into_iter().enumerate() {
         if !used {
-            columns.push(Arc::new(Vector::new_null(
+            columns.push(Vector::new_null(
                 schema.field(index).data_type.clone(),
                 rows,
-            )));
+            ));
             continue;
         }
         let mut scratch = MemoryReservation::new(memory.pool().cloned(), "Validation inputs");
         scratch.try_grow(
             batches
                 .len()
-                .saturating_mul(size_of::<Arc<Vector>>() + size_of::<&Vector>()),
+                .saturating_mul(size_of::<Vector>() + size_of::<&Vector>()),
         )?;
         let mut parts = Vec::with_capacity(batches.len());
         for batch in batches {
@@ -1048,19 +1044,18 @@ pub(super) fn merged_validation_input(
                 drop(indices);
                 scratch.absorb_eval_scope(scope, goose_vector::eval_memory::held_bytes())?;
                 scratch.shrink(bytes);
-                parts.push(Arc::new(part));
+                parts.push(part);
             } else {
                 parts.push(column.clone());
             }
         }
         let mut retained = memory.bytes();
         memory.try_grow(super::window::concat_workspace_bytes(&parts))?;
-        let refs = parts.iter().map(Arc::as_ref).collect::<Vec<_>>();
+        let refs = parts.iter().collect::<Vec<_>>();
         let column =
-            Arc::new(Vector::concat(&parts[0].data_type(), &refs).map_err(ExecError::from_vector)?);
+            Vector::concat(&parts[0].data_type(), &refs).map_err(ExecError::from_vector)?;
         // Retire concat scratch before the next column. The outer Vector
         // was prepaid above, and shared slabs still belong to the input.
-        seen.insert(Arc::as_ptr(&column) as usize);
         column.visit_allocations(&mut |id, bytes| {
             if seen.insert(id) {
                 retained = retained.saturating_add(bytes);
@@ -1701,7 +1696,7 @@ fn topn_batch(items: &mut [HeapItem], schema: &Arc<Schema>) -> exn::Result<RowVe
             .collect();
         let column =
             Vector::from_scalars(&field.data_type, &scalars).map_err(ExecError::from_vector)?;
-        cols.push(Arc::new(column));
+        cols.push(column);
     }
     RowVector::new_with_rows(Arc::clone(schema), cols, items.len()).map_err(ExecError::from_vector)
 }
@@ -2093,8 +2088,7 @@ mod topn_budget_tests {
                 .map(|value| ScalarValue::Int64(i64::from(value)))
                 .collect();
             let column = Vector::from_scalars(&DataType::Int64, &values).unwrap();
-            let batch =
-                RowVector::new_with_rows(schema.clone(), vec![Arc::new(column)], 16).unwrap();
+            let batch = RowVector::new_with_rows(schema.clone(), vec![column], 16).unwrap();
             metrics.add_rows_in(batch.num_rows as u64);
             metrics.add_batches_in(1);
             state.ingest(&batch).unwrap();
@@ -2154,9 +2148,7 @@ mod topn_budget_tests {
             .collect();
         let batch = RowVector::new(
             schema.clone(),
-            vec![Arc::new(
-                Vector::from_scalars(&DataType::Utf8, &values).unwrap(),
-            )],
+            vec![Vector::from_scalars(&DataType::Utf8, &values).unwrap()],
         )
         .unwrap();
         let key = scalar_fn(ScalarFunc::Repeat, vec![col("s"), lit(1024_i64)]);
@@ -2249,16 +2241,16 @@ mod topn_budget_tests {
         codes.extend(1_u32..=1_024);
         codes.extend(1_u32..2_048);
         codes.push(1);
-        let col_vec = Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
+        let col_vec = Vector::Dictionary(goose_vector::DictionaryVector {
             indices: goose_vector::AlignedBuffer::from_slice(&codes),
             values: dict_vec.clone(),
             nulls: None,
-        }));
-        let payload_vec = Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
+        });
+        let payload_vec = Vector::Dictionary(goose_vector::DictionaryVector {
             indices: goose_vector::AlignedBuffer::from_slice(&codes),
             values: dict_vec,
             nulls: None,
-        }));
+        });
         let schema = Arc::new(Schema::new(vec![
             Field::new("s", DataType::Utf8, false),
             Field::new("p", DataType::Utf8, false),
@@ -2283,7 +2275,10 @@ mod topn_budget_tests {
         let compacted =
             compact_dictionary_columns(&slice, None, &[true, false], &mut scratch, &mut seen, None)
                 .unwrap();
-        assert!(Arc::ptr_eq(compacted.column(1), slice.column(1)));
+        assert_eq!(
+            compacted.column(1).storage_identity(),
+            slice.column(1).storage_identity()
+        );
         assert!(scratch.bytes() > 0);
         drop(scratch);
         assert_eq!(pool.reserved_bytes(), 0);
@@ -2301,11 +2296,11 @@ mod topn_budget_tests {
             .unwrap()
             .to_flat(),
         );
-        let var_col = Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
+        let var_col = Vector::Dictionary(goose_vector::DictionaryVector {
             indices: goose_vector::AlignedBuffer::from_slice(&[0_u32; 16]),
             values: var_dict,
             nulls: None,
-        }));
+        });
         let var_schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Variant, false)]));
         let var_batch = RowVector::new(var_schema, vec![var_col]).unwrap();
         let var_pool = MemoryPool::new(64 << 10);
@@ -2339,11 +2334,11 @@ mod topn_budget_tests {
         );
         let mut wide_codes = vec![0_u32; 16_384];
         wide_codes.extend(1_u32..16_385);
-        let wide_col = Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
+        let wide_col = Vector::Dictionary(goose_vector::DictionaryVector {
             indices: goose_vector::AlignedBuffer::from_slice(&wide_codes),
             values: wide_dict_vec,
             nulls: None,
-        }));
+        });
         let wide_schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
         let wide_batch = RowVector::new(wide_schema, vec![wide_col]).unwrap();
         let len_repeat_key = scalar_fn(
@@ -2377,9 +2372,9 @@ mod topn_budget_tests {
         let err_batch = RowVector::new(
             err_schema.clone(),
             vec![
-                Arc::new(Vector::from_scalars(&DataType::Utf8, &s_vals).unwrap()),
-                Arc::new(Vector::from_scalars(&DataType::Utf8, &c_vals).unwrap()),
-                Arc::new(Vector::from_scalars(&DataType::Int64, &d_vals).unwrap()),
+                Vector::from_scalars(&DataType::Utf8, &s_vals).unwrap(),
+                Vector::from_scalars(&DataType::Utf8, &c_vals).unwrap(),
+                Vector::from_scalars(&DataType::Int64, &d_vals).unwrap(),
             ],
         )
         .unwrap();
@@ -2492,8 +2487,8 @@ mod topn_budget_tests {
         let ext_batch = RowVector::new(
             ext_schema.clone(),
             vec![
-                Arc::new(Vector::from_scalars(&DataType::Utf8, &a_vals).unwrap()),
-                Arc::new(Vector::from_scalars(&DataType::Utf8, &b_vals).unwrap()),
+                Vector::from_scalars(&DataType::Utf8, &a_vals).unwrap(),
+                Vector::from_scalars(&DataType::Utf8, &b_vals).unwrap(),
             ],
         )
         .unwrap();
@@ -2548,9 +2543,7 @@ mod topn_budget_tests {
             .collect();
         let valid_batch = RowVector::new(
             valid_schema,
-            vec![Arc::new(
-                Vector::from_scalars(&DataType::Utf8, &valid_vals).unwrap(),
-            )],
+            vec![Vector::from_scalars(&DataType::Utf8, &valid_vals).unwrap()],
         )
         .unwrap();
         let valid_keys = Arc::new(vec![
@@ -2585,9 +2578,7 @@ mod topn_budget_tests {
             .collect();
         let bitnot_batch = RowVector::new(
             bitnot_schema.clone(),
-            vec![Arc::new(
-                Vector::from_scalars(&DataType::Utf8, &bitnot_vals).unwrap(),
-            )],
+            vec![Vector::from_scalars(&DataType::Utf8, &bitnot_vals).unwrap()],
         )
         .unwrap();
         let bitnot_expr = goose_ir::Expr::UnaryExpr {
@@ -2641,10 +2632,10 @@ mod topn_budget_tests {
         let nested_schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
         let nested_batch = RowVector::new(
             nested_schema.clone(),
-            vec![Arc::new(
+            vec![
                 Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8("abcd".to_owned())])
                     .unwrap(),
-            )],
+            ],
         )
         .unwrap();
         let mut nested_expr = col("s");
@@ -2674,8 +2665,8 @@ mod topn_budget_tests {
         let dyn_batch = RowVector::new(
             dyn_schema.clone(),
             vec![
-                Arc::new(Vector::from_scalars(&DataType::Utf8, &dyn_s).unwrap()),
-                Arc::new(Vector::from_scalars(&DataType::Int64, &dyn_n).unwrap()),
+                Vector::from_scalars(&DataType::Utf8, &dyn_s).unwrap(),
+                Vector::from_scalars(&DataType::Int64, &dyn_n).unwrap(),
             ],
         )
         .unwrap();
@@ -2703,8 +2694,8 @@ mod topn_budget_tests {
         let guard_batch = RowVector::new(
             guard_schema.clone(),
             vec![
-                Arc::new(Vector::new_constant(ScalarValue::Boolean(false), 16)),
-                Arc::new(Vector::new_constant(ScalarValue::Utf8("x".to_owned()), 16)),
+                Vector::new_constant(ScalarValue::Boolean(false), 16),
+                Vector::new_constant(ScalarValue::Utf8("x".to_owned()), 16),
             ],
         )
         .unwrap();
@@ -2767,28 +2758,24 @@ mod topn_budget_tests {
         let try_cast_batch = RowVector::new(
             try_cast_schema,
             vec![
-                Arc::new(
-                    Vector::from_scalars(
-                        &DataType::Int64,
-                        &[
-                            ScalarValue::Int64(1),
-                            ScalarValue::Int64(2),
-                            ScalarValue::Int64(3),
-                        ],
-                    )
-                    .unwrap(),
-                ),
-                Arc::new(
-                    Vector::from_scalars(
-                        &DataType::Binary,
-                        &[
-                            ScalarValue::Binary(vec![b'a'; 32 << 10]),
-                            ScalarValue::Binary(vec![b'b'; 24 << 10]),
-                            ScalarValue::Binary(vec![b'c'; 16 << 10]),
-                        ],
-                    )
-                    .unwrap(),
-                ),
+                Vector::from_scalars(
+                    &DataType::Int64,
+                    &[
+                        ScalarValue::Int64(1),
+                        ScalarValue::Int64(2),
+                        ScalarValue::Int64(3),
+                    ],
+                )
+                .unwrap(),
+                Vector::from_scalars(
+                    &DataType::Binary,
+                    &[
+                        ScalarValue::Binary(vec![b'a'; 32 << 10]),
+                        ScalarValue::Binary(vec![b'b'; 24 << 10]),
+                        ScalarValue::Binary(vec![b'c'; 16 << 10]),
+                    ],
+                )
+                .unwrap(),
             ],
         )
         .unwrap();
@@ -2822,30 +2809,26 @@ mod topn_budget_tests {
         let case_batch = RowVector::new(
             case_schema.clone(),
             vec![
-                Arc::new(
-                    Vector::from_scalars(
-                        &DataType::Boolean,
-                        &[
-                            ScalarValue::Boolean(true),
-                            ScalarValue::Boolean(false),
-                            ScalarValue::Boolean(true),
-                            ScalarValue::Boolean(false),
-                        ],
-                    )
-                    .unwrap(),
-                ),
-                Arc::new(
-                    Vector::from_scalars(
-                        &DataType::Utf8,
-                        &[
-                            ScalarValue::Utf8("x".repeat(64 << 10)),
-                            ScalarValue::Utf8("y".repeat(64 << 10)),
-                            ScalarValue::Utf8("z".repeat(64 << 10)),
-                            ScalarValue::Utf8("w".repeat(64 << 10)),
-                        ],
-                    )
-                    .unwrap(),
-                ),
+                Vector::from_scalars(
+                    &DataType::Boolean,
+                    &[
+                        ScalarValue::Boolean(true),
+                        ScalarValue::Boolean(false),
+                        ScalarValue::Boolean(true),
+                        ScalarValue::Boolean(false),
+                    ],
+                )
+                .unwrap(),
+                Vector::from_scalars(
+                    &DataType::Utf8,
+                    &[
+                        ScalarValue::Utf8("x".repeat(64 << 10)),
+                        ScalarValue::Utf8("y".repeat(64 << 10)),
+                        ScalarValue::Utf8("z".repeat(64 << 10)),
+                        ScalarValue::Utf8("w".repeat(64 << 10)),
+                    ],
+                )
+                .unwrap(),
             ],
         )
         .unwrap();
@@ -2871,7 +2854,7 @@ mod topn_budget_tests {
         let lit_schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
         let lit_batch = RowVector::new(
             lit_schema.clone(),
-            vec![Arc::new(
+            vec![
                 Vector::from_scalars(
                     &DataType::Utf8,
                     &[
@@ -2880,7 +2863,7 @@ mod topn_budget_tests {
                     ],
                 )
                 .unwrap(),
-            )],
+            ],
         )
         .unwrap();
         let big_literal = "L".repeat(256 << 10);
@@ -2912,11 +2895,11 @@ mod topn_budget_tests {
                 .unwrap()
                 .to_flat(),
         );
-        let mix_col = Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
+        let mix_col = Vector::Dictionary(goose_vector::DictionaryVector {
             indices: goose_vector::AlignedBuffer::from_slice(&vec![0_u32; 8192]),
             values: mix_dict,
             nulls: None,
-        }));
+        });
         let mix_batch = RowVector::new(mix_schema, vec![mix_col]).unwrap();
         let mix_expr = scalar_fn(
             ScalarFunc::Length,
@@ -2954,8 +2937,8 @@ mod topn_budget_tests {
         let flat_mix_batch = RowVector::new(
             flat_mix_schema,
             vec![
-                Arc::new(Vector::from_scalars(&DataType::Utf8, &flat_mix_s).unwrap()),
-                Arc::new(Vector::from_scalars(&DataType::Int64, &flat_mix_id).unwrap()),
+                Vector::from_scalars(&DataType::Utf8, &flat_mix_s).unwrap(),
+                Vector::from_scalars(&DataType::Int64, &flat_mix_id).unwrap(),
             ],
         )
         .unwrap();
@@ -2985,8 +2968,8 @@ mod topn_budget_tests {
         let big_mix_batch = RowVector::new(
             big_mix_schema,
             vec![
-                Arc::new(Vector::from_scalars(&DataType::Utf8, &big_mix_s).unwrap()),
-                Arc::new(Vector::from_scalars(&DataType::Int64, &big_mix_id).unwrap()),
+                Vector::from_scalars(&DataType::Utf8, &big_mix_s).unwrap(),
+                Vector::from_scalars(&DataType::Int64, &big_mix_id).unwrap(),
             ],
         )
         .unwrap();
@@ -3024,8 +3007,8 @@ mod topn_budget_tests {
         let try_batch = RowVector::new(
             try_schema,
             vec![
-                Arc::new(Vector::from_scalars(&DataType::Utf8, &try_s).unwrap()),
-                Arc::new(Vector::from_scalars(&DataType::Int64, &try_n).unwrap()),
+                Vector::from_scalars(&DataType::Utf8, &try_s).unwrap(),
+                Vector::from_scalars(&DataType::Int64, &try_n).unwrap(),
             ],
         )
         .unwrap();
@@ -3057,9 +3040,7 @@ mod topn_budget_tests {
         let inline_vals = vec![ScalarValue::Utf8("ab".to_owned()); 262_144];
         let inline_batch = RowVector::new(
             inline_schema,
-            vec![Arc::new(
-                Vector::from_scalars(&DataType::Utf8, &inline_vals).unwrap(),
-            )],
+            vec![Vector::from_scalars(&DataType::Utf8, &inline_vals).unwrap()],
         )
         .unwrap();
         let inline_expr = scalar_fn(
@@ -3084,9 +3065,7 @@ mod topn_budget_tests {
             .collect();
         let spill_batch = RowVector::new(
             spill_schema.clone(),
-            vec![Arc::new(
-                Vector::from_scalars(&DataType::Utf8, &spill_vals).unwrap(),
-            )],
+            vec![Vector::from_scalars(&DataType::Utf8, &spill_vals).unwrap()],
         )
         .unwrap();
         let spill_dir = tempfile::tempdir().unwrap();
@@ -3119,7 +3098,7 @@ mod topn_budget_tests {
         expr: &goose_ir::Expr,
         columns: Vec<(&str, Vector)>,
         limit: usize,
-    ) -> exn::Result<Arc<Vector>, ExecError> {
+    ) -> exn::Result<Vector, ExecError> {
         let schema = Arc::new(Schema::new(
             columns
                 .iter()
@@ -3128,7 +3107,7 @@ mod topn_budget_tests {
         ));
         let batch = RowVector::new(
             schema.clone(),
-            columns.into_iter().map(|(_, v)| Arc::new(v)).collect(),
+            columns.into_iter().map(|(_, v)| v).collect(),
         )
         .unwrap();
         let program = crate::expr_compile::ExprCompiler::compile_one(expr, &schema, None).unwrap();
@@ -3147,19 +3126,16 @@ mod topn_budget_tests {
                 .map(|i| Field::new(format!("s{i}"), DataType::Utf8, false))
                 .collect(),
         ));
-        let column = Arc::new(Vector::new_constant(
-            ScalarValue::Utf8("text".into()),
-            100001,
-        ));
+        let column = Vector::new_constant(ScalarValue::Utf8("text".into()), 100001);
         let batch = RowVector::new(schema, vec![column.clone(); 100]).unwrap();
         let pool = MemoryPool::new(400000);
         let (slice, lease) = spill_slice(&batch, 1, 100000, Some(&pool)).unwrap();
         assert_eq!(lease.bytes(), 0);
-        let Vector::Constant(orig) = column.as_ref() else {
+        let Vector::Constant(orig) = &column else {
             panic!("expected constant");
         };
         for i in [0, 99] {
-            let Vector::Constant(sliced) = slice.column(i).as_ref() else {
+            let Vector::Constant(sliced) = slice.column(i) else {
                 panic!("expected constant broadcast");
             };
             assert!(sliced.shares_storage(orig));
@@ -3180,17 +3156,15 @@ mod topn_budget_tests {
             Field::new("s2", DataType::Utf8, false),
             Field::new("s3", DataType::Utf8, false),
         ]));
-        let keys = Arc::new(
-            Vector::from_scalars(
-                &DataType::Int64,
-                &(0..rows as i64)
-                    .rev()
-                    .map(ScalarValue::Int64)
-                    .collect::<Vec<_>>(),
-            )
-            .unwrap(),
-        );
-        let text = Arc::new(Vector::new_constant(ScalarValue::Utf8("text".into()), rows));
+        let keys = Vector::from_scalars(
+            &DataType::Int64,
+            &(0..rows as i64)
+                .rev()
+                .map(ScalarValue::Int64)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let text = Vector::new_constant(ScalarValue::Utf8("text".into()), rows);
         let batch = RowVector::new(
             schema.clone(),
             vec![keys, text.clone(), text.clone(), text.clone(), text],
@@ -3646,19 +3620,14 @@ mod topn_budget_tests {
             Field::new("s", DataType::Utf8, false),
             Field::new("d", DataType::Int64, false),
         ]));
-        let source = Arc::new(Vector::new_constant(
-            ScalarValue::Utf8("x".repeat(8 << 20)),
-            4,
-        ));
+        let source = Vector::new_constant(ScalarValue::Utf8("x".repeat(8 << 20)), 4);
         let batch = RowVector::new(
             schema.clone(),
             vec![
-                Arc::new(Vector::new_constant(ScalarValue::Boolean(false), 4)),
+                Vector::new_constant(ScalarValue::Boolean(false), 4),
                 source.clone(),
-                Arc::new(
-                    Vector::from_scalars(&DataType::Int64, &[1, 0, 1, 1].map(ScalarValue::Int64))
-                        .unwrap(),
-                ),
+                Vector::from_scalars(&DataType::Int64, &[1, 0, 1, 1].map(ScalarValue::Int64))
+                    .unwrap(),
             ],
         )
         .unwrap();
@@ -3666,7 +3635,7 @@ mod topn_budget_tests {
         let pool = MemoryPool::new(1 << 20);
         let _scope = pool.enter_eval_memory_scope();
         let subset = batch.gather_selected(&[1], &[1, 3]).unwrap();
-        assert!(matches!(subset.column(0).as_ref(), Vector::Constant(_)));
+        assert!(matches!(subset.column(0), Vector::Constant(_)));
         assert!(subset.column(0).shares_storage(&source));
         for out in [
             crate::expr_eval::eval_expr(&expr, &batch),
@@ -3784,8 +3753,8 @@ mod topn_budget_tests {
         .unwrap();
         let strings = fragmented.take_shared(&[0, 0]);
         let parts = [
-            Arc::new(fragmented.clone()),
-            Arc::new(Vector::new_constant(ScalarValue::Utf8("v".into()), 1)),
+            fragmented.clone(),
+            Vector::new_constant(ScalarValue::Utf8("v".into()), 1),
         ];
         assert!(crate::operators::window::concat_workspace_bytes(&parts) > 1 << 20);
         let err = eval_in_pool(
@@ -3884,10 +3853,7 @@ mod topn_budget_tests {
     #[test]
     fn flattened_keys_release_temporary_broadcasts() {
         let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
-        let source = Arc::new(Vector::new_constant(
-            ScalarValue::Utf8("a".repeat(1 << 20)),
-            2,
-        ));
+        let source = Vector::new_constant(ScalarValue::Utf8("a".repeat(1 << 20)), 2);
         let batch = RowVector::new(schema, vec![source.clone()]).unwrap();
         let key = goose_ir::scalar_fn(goose_ir::ScalarFunc::Upper, vec![goose_ir::col("s")]);
         let programs = SortPrograms::new(Arc::new(vec![SortExpr::new(key, true, false)]));
@@ -3898,9 +3864,7 @@ mod topn_budget_tests {
         assert!(memory.bytes() < 2 << 20);
         assert_eq!(keys[0].len(), 2);
         let (slice, _charge) = spill_slice(&batch, 1, 1, memory.pool()).unwrap();
-        let (Vector::Constant(sliced), Vector::Constant(orig)) =
-            (slice.column(0).as_ref(), source.as_ref())
-        else {
+        let (Vector::Constant(sliced), Vector::Constant(orig)) = (slice.column(0), &source) else {
             panic!("expected shared constant broadcast")
         };
         assert!(sliced.shares_storage(orig));
@@ -3960,7 +3924,7 @@ mod topn_budget_tests {
             crate::operators::window::flatten_workspace_bytes(&value),
             required
         );
-        let batch = RowVector::new(schema, vec![Arc::new(value)]).unwrap();
+        let batch = RowVector::new(schema, vec![value]).unwrap();
         let flatten = |limit: usize| {
             let key = goose_ir::col("s");
             let cache = crate::expr_compile::ExprCompiler::compile_one(&key, &batch.schema, None)
@@ -3989,7 +3953,7 @@ mod topn_budget_tests {
             &vec![ScalarValue::Utf8("abc".into()); 10_000],
         )
         .unwrap();
-        let batch = RowVector::new(schema, vec![Arc::new(strings)]).unwrap();
+        let batch = RowVector::new(schema, vec![strings]).unwrap();
         let key = goose_ir::col("s");
         let upper = goose_ir::scalar_fn(goose_ir::ScalarFunc::Upper, vec![key.clone()]);
         let programs = SortPrograms::new(Arc::new(vec![
@@ -4019,7 +3983,7 @@ mod topn_budget_tests {
         let nullif_schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
         let nullif_batch = RowVector::new(
             nullif_schema.clone(),
-            vec![Arc::new(
+            vec![
                 Vector::from_scalars(
                     &DataType::Utf8,
                     &[
@@ -4028,7 +3992,7 @@ mod topn_budget_tests {
                     ],
                 )
                 .unwrap(),
-            )],
+            ],
         )
         .unwrap();
         let rev_nullif = scalar_fn(
@@ -4061,13 +4025,13 @@ mod topn_budget_tests {
         let bin_schema = Arc::new(Schema::new(vec![Field::new("b", DataType::Binary, false)]));
         let big_bin_batch = RowVector::new(
             bin_schema.clone(),
-            vec![Arc::new(
+            vec![
                 Vector::from_scalars(
                     &DataType::Binary,
                     &[ScalarValue::Binary(vec![0xab; 10 << 20])],
                 )
                 .unwrap(),
-            )],
+            ],
         )
         .unwrap();
         let bin_concat = scalar_fn(ScalarFunc::Concat, vec![col("b"), lit(42_i64)]);
@@ -4086,13 +4050,13 @@ mod topn_budget_tests {
 
         let med_bin_batch = RowVector::new(
             bin_schema,
-            vec![Arc::new(
+            vec![
                 Vector::from_scalars(
                     &DataType::Binary,
                     &[ScalarValue::Binary(vec![0xab; 1 << 20])],
                 )
                 .unwrap(),
-            )],
+            ],
         )
         .unwrap();
         let med_pool = MemoryPool::new(512 << 10);
@@ -4111,9 +4075,7 @@ mod topn_budget_tests {
         div_vals[100_000] = ScalarValue::Int64(0);
         let try_div_batch = RowVector::new(
             try_div_schema.clone(),
-            vec![Arc::new(
-                Vector::from_scalars(&DataType::Int64, &div_vals).unwrap(),
-            )],
+            vec![Vector::from_scalars(&DataType::Int64, &div_vals).unwrap()],
         )
         .unwrap();
         let try_div_expr =
@@ -4135,10 +4097,10 @@ mod topn_budget_tests {
         let scratch_schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
         let scratch_batch = RowVector::new(
             scratch_schema.clone(),
-            vec![Arc::new(
+            vec![
                 Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8("a".repeat(1 << 20))])
                     .unwrap(),
-            )],
+            ],
         )
         .unwrap();
         for func in [ScalarFunc::Hex, ScalarFunc::Upper] {
@@ -4165,9 +4127,7 @@ mod topn_budget_tests {
             .collect();
         let tc_batch = RowVector::new(
             tc_schema.clone(),
-            vec![Arc::new(
-                Vector::from_scalars(&DataType::Utf8, &tc_vals).unwrap(),
-            )],
+            vec![Vector::from_scalars(&DataType::Utf8, &tc_vals).unwrap()],
         )
         .unwrap();
         let tc_expr = scalar_fn(
@@ -4193,10 +4153,10 @@ mod topn_budget_tests {
         let const_sort_schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
         let const_sort_batch = RowVector::new(
             const_sort_schema.clone(),
-            vec![Arc::new(Vector::new_constant(
+            vec![Vector::new_constant(
                 ScalarValue::Utf8("ab".to_owned()),
                 262_144,
-            ))],
+            )],
         )
         .unwrap();
         let const_progs = SortPrograms::new(Arc::new(vec![SortExpr::new(col("s"), true, false)]));
@@ -4243,9 +4203,7 @@ mod topn_budget_tests {
             }
             RowVector::new(
                 mid_schema.clone(),
-                vec![Arc::new(
-                    Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(i)]).unwrap(),
-                )],
+                vec![Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(i)]).unwrap()],
             )
             .map_err(ExecError::from_vector)
         });
@@ -4318,9 +4276,9 @@ mod topn_selection_tests {
             .map(|&(_, t)| ScalarValue::Utf8(format!("row-{t}{}", "-".repeat(pad))))
             .collect();
         let columns = vec![
-            Arc::new(Vector::from_scalars(&DataType::Int64, &k).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Int64, &t).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Utf8, &p).unwrap()),
+            Vector::from_scalars(&DataType::Int64, &k).unwrap(),
+            Vector::from_scalars(&DataType::Int64, &t).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &p).unwrap(),
         ];
         let mut batch = RowVector::new_with_rows(schema, columns, rows.len()).unwrap();
         batch.selection = keep.map(|keep| SelectivityVector::from_bitmap(Bitmap::from_bools(keep)));
@@ -4745,9 +4703,7 @@ mod topn_selection_tests {
         let scalars: Vec<_> = values.iter().cloned().map(ScalarValue::Utf8).collect();
         RowVector::new(
             utf8_schema(),
-            vec![Arc::new(
-                Vector::from_scalars(&DataType::Utf8, &scalars).unwrap(),
-            )],
+            vec![Vector::from_scalars(&DataType::Utf8, &scalars).unwrap()],
         )
         .unwrap()
     }
@@ -4797,7 +4753,7 @@ mod topn_selection_tests {
             (DataType::Variant, variant),
             (DataType::Utf8, utf8),
         ] {
-            let flat = Arc::new(Vector::from_scalars(&data_type, &values).unwrap());
+            let flat = Vector::from_scalars(&data_type, &values).unwrap();
             let reversed: Vec<u32> = (0..values.len() as u32).rev().collect();
             let dictionary = Vector::Dictionary(goose_vector::DictionaryVector {
                 values: Arc::new(flat.to_flat()),
@@ -4844,9 +4800,7 @@ mod topn_selection_tests {
             let values: Vec<_> = bytes.iter().map(|&b| key(b)).collect();
             RowVector::new(
                 schema.clone(),
-                vec![Arc::new(
-                    Vector::from_scalars(&DataType::Binary, &values).unwrap(),
-                )],
+                vec![Vector::from_scalars(&DataType::Binary, &values).unwrap()],
             )
             .unwrap()
         };
@@ -4914,8 +4868,8 @@ mod topn_selection_tests {
         let batch = RowVector::new(
             schema.clone(),
             vec![
-                Arc::new(Vector::new_constant(ScalarValue::Utf8(wide.clone()), rows)),
-                Arc::new(Vector::from_scalars(&DataType::Int64, &t).unwrap()),
+                Vector::new_constant(ScalarValue::Utf8(wide.clone()), rows),
+                Vector::from_scalars(&DataType::Int64, &t).unwrap(),
             ],
         )
         .unwrap();

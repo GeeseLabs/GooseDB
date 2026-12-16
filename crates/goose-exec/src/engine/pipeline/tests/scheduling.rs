@@ -134,7 +134,7 @@ fn single_huge_morsel_cooperatively_yields_between_batches_on_one_worker() {
             }
             let col = Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(next as i64)])
                 .map_err(IoError::from_vector)?;
-            let batch = RowVector::new_with_rows(Arc::clone(&self.schema), vec![Arc::new(col)], 1)
+            let batch = RowVector::new_with_rows(Arc::clone(&self.schema), vec![col], 1)
                 .map_err(IoError::from_vector)?;
             Ok(MorselPoll::Batch(batch))
         }

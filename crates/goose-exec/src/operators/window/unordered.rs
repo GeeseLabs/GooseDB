@@ -461,10 +461,7 @@ fn parallel_ungrouped(
         check()?;
         if batch.num_rows != 0 {
             let mut columns = batch.columns.clone();
-            columns.push(Arc::new(Vector::new_constant(
-                scalar.clone(),
-                batch.num_rows,
-            )));
+            columns.push(Vector::new_constant(scalar.clone(), batch.num_rows));
             result.push(RowVector {
                 schema: out_schema.clone(),
                 columns,
@@ -729,7 +726,7 @@ fn parallel_partitioned(
                 };
 
                 let mut columns = batch.columns.clone();
-                columns.push(Arc::new(vector));
+                columns.push(vector);
                 chunk_out.push(RowVector {
                     schema: out_schema.clone(),
                     columns,
@@ -860,7 +857,7 @@ fn sequential_decimal_window(
         };
         if batch.num_rows != 0 {
             let mut columns = batch.columns.clone();
-            columns.push(Arc::new(vector));
+            columns.push(vector);
             result.push(RowVector {
                 schema: schema.clone(),
                 columns,
@@ -887,22 +884,22 @@ mod tests {
         vals: Vec<i128>,
         val_nulls: Option<Bitmap>,
     ) -> RowVector {
-        let mut cols: Vec<Arc<Vector>> = vec![Arc::new(Vector::Flat(FlatVector::Int64 {
+        let mut cols: Vec<Vector> = vec![Vector::Flat(FlatVector::Int64 {
             values: AlignedBuffer::from(k0),
             nulls: k0_nulls,
-        }))];
+        })];
         if let Some((k1_vals, k1_nulls)) = k1 {
-            cols.push(Arc::new(Vector::Flat(FlatVector::Int32 {
+            cols.push(Vector::Flat(FlatVector::Int32 {
                 values: AlignedBuffer::from(k1_vals),
                 nulls: k1_nulls,
-            })));
+            }));
         }
-        cols.push(Arc::new(Vector::Flat(FlatVector::Decimal128 {
+        cols.push(Vector::Flat(FlatVector::Decimal128 {
             values: AlignedBuffer::from(vals),
             precision: 15,
             scale: 2,
             nulls: val_nulls,
-        })));
+        }));
         RowVector::new(schema.clone(), cols).unwrap()
     }
 

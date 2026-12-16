@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::io::Cursor;
-use std::sync::Arc;
 
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
@@ -53,7 +52,7 @@ impl Written {
             .pages
     }
 
-    fn dict(&self) -> Option<Arc<Vector>> {
+    fn dict(&self) -> Option<Vector> {
         let span = self.result.meta.dict.as_ref()?;
         Some(decode_dict_vector(self.span(span), &self.data_type, false).unwrap())
     }

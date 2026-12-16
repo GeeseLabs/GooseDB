@@ -127,12 +127,12 @@ fn selected_key_hashes_match_batch_hashes_through_nested_dictionaries() {
         )
         .unwrap()
     };
-    let labels = Arc::new(dictionary(
+    let labels = dictionary(
         dictionary(values, &[0, 2, 1, 0], &[true, true, true, false]),
         &[0, 1, 2, 3, 1],
         &[true, true, true, true, false],
-    ));
-    let constant = Arc::new(Vector::new_constant(ScalarValue::Int64(-42), 5));
+    );
+    let constant = Vector::new_constant(ScalarValue::Int64(-42), 5);
     for columns in [
         vec![labels.clone()],
         vec![constant.clone(), labels.clone()],
@@ -434,7 +434,6 @@ fn hash_all_types_encodings_and_null_masks_agree_with_flat_and_row_oracle() {
         for dict in direct_dicts {
             let flat = Vector::Flat(dict.to_flat());
             let len = dict.len();
-            let arc_dict = Arc::new(dict.clone());
             for width in [1usize, 2, 3] {
                 for index in 0..width {
                     let mut hd = vec![0x55aa_u64; len];
@@ -449,12 +448,12 @@ fn hash_all_types_encodings_and_null_masks_agree_with_flat_and_row_oracle() {
             hash_key_column(&dict, &mut single, 0, 1);
             for (row, &expected) in single.iter().enumerate() {
                 assert_eq!(
-                    hash_key_row(std::slice::from_ref(&arc_dict), row),
+                    hash_key_row(std::slice::from_ref(&dict), row),
                     expected,
                     "{dt} row {row}"
                 );
             }
-            let pair_cols = [Arc::clone(&arc_dict), Arc::clone(&arc_dict)];
+            let pair_cols = [dict.clone(), dict.clone()];
             let mut pair = vec![0u64; len];
             hash_key_column(&dict, &mut pair, 0, 2);
             hash_key_column(&dict, &mut pair, 1, 2);

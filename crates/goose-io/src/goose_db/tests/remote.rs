@@ -32,16 +32,16 @@ async fn inspect_with_store_reads_s3_and_tracks_metrics() {
     let batch = RowVector::new(
         schema.clone(),
         vec![
-            Arc::new(Vector::Flat(FlatVector::Int64 {
+            Vector::Flat(FlatVector::Int64 {
                 values: goose_vector::AlignedBuffer::from_slice(&(0..512_i64).collect::<Vec<_>>()),
                 nulls: None,
-            })),
-            Arc::new(Vector::Flat(FlatVector::Int64 {
+            }),
+            Vector::Flat(FlatVector::Int64 {
                 values: goose_vector::AlignedBuffer::from_slice(
                     &(0..512_i64).map(|i| i * 3).collect::<Vec<_>>(),
                 ),
                 nulls: None,
-            })),
+            }),
         ],
     )
     .unwrap();
@@ -251,24 +251,24 @@ fn build_multi_stripe_remote_fixture(
         let batch = RowVector::new(
             Arc::clone(&schema),
             vec![
-                Arc::new(Vector::Flat(FlatVector::Int64 {
+                Vector::Flat(FlatVector::Int64 {
                     values: AlignedBuffer::from_slice(&ids),
                     nulls: None,
-                })),
-                Arc::new(Vector::Flat(FlatVector::Int32 {
+                }),
+                Vector::Flat(FlatVector::Int32 {
                     values: AlignedBuffer::from_slice(&parts),
                     nulls: None,
-                })),
-                Arc::new(Vector::Flat(tags.finish())),
-                Arc::new(Vector::Flat(FlatVector::Date32 {
+                }),
+                Vector::Flat(tags.finish()),
+                Vector::Flat(FlatVector::Date32 {
                     values: AlignedBuffer::from_slice(&dates),
                     nulls: None,
-                })),
-                Arc::new(Vector::Flat(FlatVector::Int64 {
+                }),
+                Vector::Flat(FlatVector::Int64 {
                     values: AlignedBuffer::from_slice(&amounts),
                     nulls: None,
-                })),
-                Arc::new(Vector::Flat(comments.finish())),
+                }),
+                Vector::Flat(comments.finish()),
             ],
         )
         .unwrap();
@@ -595,16 +595,16 @@ fn remote_prefetch_decimal38_extreme_span_does_not_overflow() {
     let batch = RowVector::new(
         Arc::clone(&schema),
         vec![
-            Arc::new(Vector::Flat(FlatVector::Decimal128 {
+            Vector::Flat(FlatVector::Decimal128 {
                 values: AlignedBuffer::from_slice(&ds),
                 precision: 38,
                 scale: 0,
                 nulls: None,
-            })),
-            Arc::new(Vector::Flat(FlatVector::Int64 {
+            }),
+            Vector::Flat(FlatVector::Int64 {
                 values: AlignedBuffer::from_slice(&vs),
                 nulls: None,
-            })),
+            }),
         ],
     )
     .unwrap();

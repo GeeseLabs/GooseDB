@@ -72,25 +72,21 @@ fn write_parquet_file(path: &Path, ids: &[i64], amounts: &[i64]) {
         Field::new("id", DataType::Int64, false),
         Field::new("amount", DataType::Int64, false),
     ]));
-    let id_vec = Arc::new(
-        Vector::from_scalars(
-            &DataType::Int64,
-            &ids.iter()
-                .map(|&v| ScalarValue::Int64(v))
-                .collect::<Vec<_>>(),
-        )
-        .unwrap(),
-    );
-    let amt_vec = Arc::new(
-        Vector::from_scalars(
-            &DataType::Int64,
-            &amounts
-                .iter()
-                .map(|&v| ScalarValue::Int64(v))
-                .collect::<Vec<_>>(),
-        )
-        .unwrap(),
-    );
+    let id_vec = Vector::from_scalars(
+        &DataType::Int64,
+        &ids.iter()
+            .map(|&v| ScalarValue::Int64(v))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let amt_vec = Vector::from_scalars(
+        &DataType::Int64,
+        &amounts
+            .iter()
+            .map(|&v| ScalarValue::Int64(v))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
     let batch = RowVector::new(schema.clone(), vec![id_vec, amt_vec]).unwrap();
     let mut writer = goose_io::StreamingParquetWriter::new(path, &schema, 65_536).unwrap();
     writer.write_batch(&batch).unwrap();
@@ -128,23 +124,19 @@ async fn cell_inputs_reuse_materialized_inline_and_spilled_results_without_reexe
     let dim_batch = RowVector::new(
         Arc::new(dim_schema.clone()),
         vec![
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int64,
-                    &[ScalarValue::Int64(3), ScalarValue::Int64(4)],
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Utf8,
-                    &[
-                        ScalarValue::Utf8("spike".into()),
-                        ScalarValue::Utf8("critical".into()),
-                    ],
-                )
-                .unwrap(),
-            ),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &[ScalarValue::Int64(3), ScalarValue::Int64(4)],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    ScalarValue::Utf8("spike".into()),
+                    ScalarValue::Utf8("critical".into()),
+                ],
+            )
+            .unwrap(),
         ],
     )
     .unwrap();
@@ -225,9 +217,7 @@ async fn cell_input_alias_rejects_exact_leaf_and_lazy_directory_mount_conflicts(
     let schema = Schema::new(vec![Field::new("x", DataType::Int64, false)]);
     let batch = RowVector::new(
         Arc::new(schema.clone()),
-        vec![Arc::new(
-            Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(1)]).unwrap(),
-        )],
+        vec![Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(1)]).unwrap()],
     )
     .unwrap();
     control.catalog.register_custom_table(

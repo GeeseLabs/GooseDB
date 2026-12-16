@@ -293,7 +293,7 @@ impl Layout {
         self.hash_row(|i| readers[i].word(row))
     }
 
-    pub(super) fn hash_input_row(&self, columns: &[Arc<Vector>], row: usize) -> u64 {
+    pub(super) fn hash_input_row(&self, columns: &[Vector], row: usize) -> u64 {
         self.hash_row(|i| {
             let (reader, pos) = KeyColReader::cell(&columns[i], row);
             reader.word(pos)
@@ -768,7 +768,7 @@ impl Packed {
 
 pub(super) fn fill_static_hashes(
     types: &[DataType],
-    key_vecs: &[Arc<Vector>],
+    key_vecs: &[Vector],
     hashes: &mut Vec<u64>,
 ) -> bool {
     let mut scratch = None;
@@ -777,7 +777,7 @@ pub(super) fn fill_static_hashes(
 
 pub(super) fn fill_static_hashes_with_scratch(
     types: &[DataType],
-    key_vecs: &[Arc<Vector>],
+    key_vecs: &[Vector],
     hashes: &mut Vec<u64>,
     scratch: &mut Option<Packed>,
 ) -> bool {
@@ -785,10 +785,8 @@ pub(super) fn fill_static_hashes_with_scratch(
         return false;
     };
     let n = key_vecs.first().map_or(0, |v| v.len());
-    let resolved: Vec<ResolvedKeyVec<'_>> = key_vecs
-        .iter()
-        .map(|kv| ResolvedKeyVec::from_vector(kv.as_ref()))
-        .collect();
+    let resolved: Vec<ResolvedKeyVec<'_>> =
+        key_vecs.iter().map(ResolvedKeyVec::from_vector).collect();
     let readers: Vec<KeyColReader<'_>> = resolved.iter().map(ResolvedKeyVec::as_reader).collect();
     let batch = Packed::batch_static(layout, &readers, n, scratch.take());
     batch.fill_hashes(hashes);
@@ -1299,43 +1297,31 @@ mod tests {
 
         // Same non-null row with nulls=None vs nulls=Some(mixed) vs Constant must hash identically.
         let batch_no_nulls = vec![
-            Arc::new(Vector::from_scalars(&UInt8, &[ScalarValue::UInt8(3)]).unwrap()),
-            Arc::new(Vector::from_scalars(&UInt16, &[ScalarValue::UInt16(711)]).unwrap()),
-            Arc::new(Vector::from_scalars(&UInt8, &[ScalarValue::UInt8(2)]).unwrap()),
-            Arc::new(Vector::from_scalars(&Int32, &[ScalarValue::Int32(1999)]).unwrap()),
-            Arc::new(Vector::from_scalars(&Int32, &[ScalarValue::Int32(12)]).unwrap()),
+            Vector::from_scalars(&UInt8, &[ScalarValue::UInt8(3)]).unwrap(),
+            Vector::from_scalars(&UInt16, &[ScalarValue::UInt16(711)]).unwrap(),
+            Vector::from_scalars(&UInt8, &[ScalarValue::UInt8(2)]).unwrap(),
+            Vector::from_scalars(&Int32, &[ScalarValue::Int32(1999)]).unwrap(),
+            Vector::from_scalars(&Int32, &[ScalarValue::Int32(12)]).unwrap(),
         ];
         let batch_mixed = vec![
-            Arc::new(
-                Vector::from_scalars(&UInt8, &[ScalarValue::UInt8(3), ScalarValue::Null(UInt8)])
-                    .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &UInt16,
-                    &[ScalarValue::UInt16(711), ScalarValue::Null(UInt16)],
-                )
+            Vector::from_scalars(&UInt8, &[ScalarValue::UInt8(3), ScalarValue::Null(UInt8)])
                 .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(&UInt8, &[ScalarValue::UInt8(2), ScalarValue::UInt8(0)])
-                    .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(&Int32, &[ScalarValue::Int32(1999), ScalarValue::Int32(0)])
-                    .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(&Int32, &[ScalarValue::Int32(12), ScalarValue::Int32(0)])
-                    .unwrap(),
-            ),
+            Vector::from_scalars(
+                &UInt16,
+                &[ScalarValue::UInt16(711), ScalarValue::Null(UInt16)],
+            )
+            .unwrap(),
+            Vector::from_scalars(&UInt8, &[ScalarValue::UInt8(2), ScalarValue::UInt8(0)]).unwrap(),
+            Vector::from_scalars(&Int32, &[ScalarValue::Int32(1999), ScalarValue::Int32(0)])
+                .unwrap(),
+            Vector::from_scalars(&Int32, &[ScalarValue::Int32(12), ScalarValue::Int32(0)]).unwrap(),
         ];
         let batch_const_null = vec![
-            Arc::new(Vector::new_constant(ScalarValue::Null(UInt8), 1)),
-            Arc::new(Vector::new_constant(ScalarValue::Null(UInt16), 1)),
-            Arc::new(Vector::new_constant(ScalarValue::UInt8(0), 1)),
-            Arc::new(Vector::new_constant(ScalarValue::Int32(0), 1)),
-            Arc::new(Vector::new_constant(ScalarValue::Int32(0), 1)),
+            Vector::new_constant(ScalarValue::Null(UInt8), 1),
+            Vector::new_constant(ScalarValue::Null(UInt16), 1),
+            Vector::new_constant(ScalarValue::UInt8(0), 1),
+            Vector::new_constant(ScalarValue::Int32(0), 1),
+            Vector::new_constant(ScalarValue::Int32(0), 1),
         ];
         let mut h_no_nulls = Vec::new();
         let mut h_mixed = Vec::new();
@@ -1353,7 +1339,7 @@ mod tests {
         assert_eq!(layout.hash_input_row(&batch_mixed, 1), h_mixed[1]);
         assert_eq!(layout.hash_input_row(&batch_const_null, 0), h_const[0]);
 
-        let dict_col0 = Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
+        let dict_col0 = Vector::Dictionary(goose_vector::DictionaryVector {
             indices: goose_vector::AlignedBuffer::from_slice(&[0, 1]),
             values: Arc::new(
                 Vector::from_scalars(&UInt8, &[ScalarValue::UInt8(3), ScalarValue::Null(UInt8)])
@@ -1361,7 +1347,7 @@ mod tests {
                     .to_flat(),
             ),
             nulls: None,
-        }));
+        });
         let batch_dict = vec![
             dict_col0,
             batch_mixed[1].clone(),
@@ -1376,14 +1362,10 @@ mod tests {
         let narrow_types = [UInt8, Int16];
         let narrow_layout = Layout::static_fixed(&narrow_types).unwrap();
         let narrow_batch = vec![
-            Arc::new(
-                Vector::from_scalars(&UInt8, &[ScalarValue::UInt8(7), ScalarValue::Null(UInt8)])
-                    .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(&Int16, &[ScalarValue::Int16(-12), ScalarValue::Int16(42)])
-                    .unwrap(),
-            ),
+            Vector::from_scalars(&UInt8, &[ScalarValue::UInt8(7), ScalarValue::Null(UInt8)])
+                .unwrap(),
+            Vector::from_scalars(&Int16, &[ScalarValue::Int16(-12), ScalarValue::Int16(42)])
+                .unwrap(),
         ];
         let mut narrow_hashes = Vec::new();
         assert!(fill_static_hashes(
@@ -1393,7 +1375,7 @@ mod tests {
         ));
         let resolved: Vec<ResolvedKeyVec<'_>> = narrow_batch
             .iter()
-            .map(|kv| ResolvedKeyVec::from_vector(kv.as_ref()))
+            .map(ResolvedKeyVec::from_vector)
             .collect();
         let readers: Vec<KeyColReader<'_>> =
             resolved.iter().map(ResolvedKeyVec::as_reader).collect();
@@ -1422,16 +1404,16 @@ mod tests {
         let left_indices: Vec<u32> = (0..n).map(|i| (i % 2) as u32).collect();
         let right_indices: Vec<u32> = (0..n).map(|i| ((i / 2) % 2) as u32).collect();
         let dict_keys = vec![
-            Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
+            Vector::Dictionary(goose_vector::DictionaryVector {
                 indices: goose_vector::AlignedBuffer::from_slice(&left_indices),
                 values: left_vals,
                 nulls: None,
-            })),
-            Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
+            }),
+            Vector::Dictionary(goose_vector::DictionaryVector {
                 indices: goose_vector::AlignedBuffer::from_slice(&right_indices),
                 values: right_vals,
                 nulls: None,
-            })),
+            }),
         ];
         let mut gids = Vec::new();
         assert!(
@@ -1442,35 +1424,29 @@ mod tests {
         assert_eq!(table.num_groups, 4);
 
         let flat_keys = [
-            Arc::new(
-                Vector::from_scalars(
-                    &UInt8,
-                    &[
-                        ScalarValue::UInt8(1),
-                        ScalarValue::UInt8(2),
-                        ScalarValue::UInt8(1),
-                        ScalarValue::UInt8(2),
-                    ],
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &Int16,
-                    &[
-                        ScalarValue::Int16(10),
-                        ScalarValue::Int16(10),
-                        ScalarValue::Int16(-20),
-                        ScalarValue::Int16(-20),
-                    ],
-                )
-                .unwrap(),
-            ),
+            Vector::from_scalars(
+                &UInt8,
+                &[
+                    ScalarValue::UInt8(1),
+                    ScalarValue::UInt8(2),
+                    ScalarValue::UInt8(1),
+                    ScalarValue::UInt8(2),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &Int16,
+                &[
+                    ScalarValue::Int16(10),
+                    ScalarValue::Int16(10),
+                    ScalarValue::Int16(-20),
+                    ScalarValue::Int16(-20),
+                ],
+            )
+            .unwrap(),
         ];
-        let resolved: Vec<ResolvedKeyVec<'_>> = flat_keys
-            .iter()
-            .map(|kv| ResolvedKeyVec::from_vector(kv.as_ref()))
-            .collect();
+        let resolved: Vec<ResolvedKeyVec<'_>> =
+            flat_keys.iter().map(ResolvedKeyVec::from_vector).collect();
         let readers: Vec<KeyColReader<'_>> =
             resolved.iter().map(ResolvedKeyVec::as_reader).collect();
         let layout = Layout::static_fixed(&key_types).unwrap();

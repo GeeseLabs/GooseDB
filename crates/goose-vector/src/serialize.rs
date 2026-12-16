@@ -314,15 +314,15 @@ mod chunk_tests {
                 DataType::Int32,
                 true,
             )])),
-            vec![Arc::new(Vector::Dictionary(DictionaryVector {
+            vec![Vector::Dictionary(DictionaryVector {
                 indices: vec![0, u32::MAX].into(),
                 values: Arc::new(Vector::new_constant(ScalarValue::Int32(7), 1).to_flat()),
                 nulls: Some(valid.freeze()),
-            }))],
+            })],
         )
         .unwrap();
         let round_trip = decode_row_vector_chunk(&encode_row_vector_chunk(&[batch])).unwrap();
-        let Vector::Dictionary(dictionary) = round_trip[0].column(0).as_ref() else {
+        let Vector::Dictionary(dictionary) = round_trip[0].column(0) else {
             panic!("expected dictionary")
         };
         assert_eq!(dictionary.indices.as_slice(), &[0, 0]);
@@ -336,11 +336,8 @@ mod chunk_tests {
     #[test]
     fn bounded_chunk_rejection_preserves_previously_accepted_frames() {
         let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
-        let batch = RowVector::new(
-            schema,
-            vec![Arc::new(Vector::new_constant(ScalarValue::Int64(7), 4))],
-        )
-        .unwrap();
+        let batch =
+            RowVector::new(schema, vec![Vector::new_constant(ScalarValue::Int64(7), 4)]).unwrap();
         let budget = encode_row_vector_chunk(std::slice::from_ref(&batch)).len() * 5
             + std::mem::size_of::<RowVector>();
         let mut encoder = RowVectorChunkEncoder::default();
@@ -391,13 +388,13 @@ mod chunk_tests {
         let batch = RowVector::new(
             schema,
             vec![
-                Arc::new(Vector::new_constant(ScalarValue::Int64(17), 3)),
-                Arc::new(Vector::Dictionary(DictionaryVector {
+                Vector::new_constant(ScalarValue::Int64(17), 3),
+                Vector::Dictionary(DictionaryVector {
                     indices: vec![0, 1, 2].into(),
                     values: values.clone(),
                     nulls: Some(Bitmap::from_bools(&[true, false, true])),
-                })),
-                Arc::new(values.to_vector()),
+                }),
+                values.to_vector(),
             ],
         )
         .unwrap();
@@ -405,15 +402,9 @@ mod chunk_tests {
         let wire = encode_row_vector_chunk(&[batch.clone(), selective.clone()]);
         let decoded = decode_row_vector_chunk(&wire).unwrap();
         assert!(Arc::ptr_eq(&decoded[0].schema, &decoded[1].schema));
-        assert!(matches!(
-            decoded[0].columns[0].as_ref(),
-            Vector::Constant(_)
-        ));
-        assert!(matches!(
-            decoded[0].columns[1].as_ref(),
-            Vector::Dictionary(_)
-        ));
-        assert!(matches!(decoded[1].columns[1].as_ref(), Vector::Flat(_)));
+        assert!(matches!(decoded[0].columns[0], Vector::Constant(_)));
+        assert!(matches!(decoded[0].columns[1], Vector::Dictionary(_)));
+        assert!(matches!(decoded[1].columns[1], Vector::Flat(_)));
         for (a, b) in decoded.iter().zip([batch, selective]) {
             for row in 0..b.num_rows {
                 assert_eq!(a.get_row(row), b.get_row(row));
@@ -435,9 +426,7 @@ mod chunk_tests {
         let s_schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
         let s_batch = RowVector::new(
             s_schema,
-            vec![Arc::new(
-                Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8("é".into())]).unwrap(),
-            )],
+            vec![Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8("é".into())]).unwrap()],
         )
         .unwrap();
         let mut s_frame = GooseFrame::encode_batch(&s_batch);
@@ -457,11 +446,11 @@ mod chunk_tests {
         let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int32, false)]));
         let batch = RowVector::new(
             schema,
-            vec![Arc::new(Vector::Dictionary(DictionaryVector {
+            vec![Vector::Dictionary(DictionaryVector {
                 indices: vec![0, 0].into(),
                 values: Arc::new(Vector::new_constant(ScalarValue::Int32(3), 1).to_flat()),
                 nulls: None,
-            }))],
+            })],
         )
         .unwrap();
         let mut wire = encode_row_vector_chunk(&[batch]);

@@ -412,6 +412,13 @@ pub fn reset_dictionary_flatten_count() {
     DICTIONARY_FLATTENS.set(0);
 }
 
+/// Exact shallow-clone identity of a non-constant [`Vector`] slice.
+///
+/// Two vectors with the same `Some(VectorIdentity)` point to the same underlying column slice
+/// and validity bitmap (even when stored inside a shared `GooseFrame` slab).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct VectorIdentity(u8, usize, usize, usize, usize, usize);
+
 /// Column vector with flat, constant, or dictionary encoding.
 #[derive(Clone, Debug)]
 pub enum Vector {
@@ -550,10 +557,6 @@ impl Vector {
         &self,
         visit: &mut impl FnMut(usize, usize),
     ) {
-        visit(
-            std::ptr::from_ref(self) as usize,
-            std::mem::size_of::<Vector>(),
-        );
         match self {
             Vector::Constant(c) => {
                 if !EXCLUSIVE || c.storage.is_exclusively_owned() {
@@ -943,12 +946,12 @@ impl Vector {
 
     /// Gather expression inputs without copying the payload of a broadcast.
     pub fn gather_with_indices(
-        self: &Arc<Self>,
+        &self,
         rows: &[u32],
         _zeros: &mut Option<AlignedBuffer<u32>>,
     ) -> exn::Result<Self, VectorError> {
         let n = rows.len();
-        let width = match self.as_ref() {
+        let width = match self {
             Self::Constant(c) => {
                 if rows.iter().any(|&i| i as usize >= c.len) {
                     exn::bail!(VectorError::internal("Constant gather index out of bounds"));
@@ -1044,6 +1047,67 @@ impl Vector {
     /// instead of repacking them (useful when the flattened vector is immediately serialized).
     pub fn try_to_flat_shared(&self) -> exn::Result<FlatVector, VectorError> {
         self.try_to_flat_impl(false)
+    }
+
+    /// Returns a collision-free identity for shallow-cloned non-constant column slices.
+    pub fn storage_identity(&self) -> Option<VectorIdentity> {
+        let nulls_parts = |n: Option<&Bitmap>| n.map_or((0, 0), Bitmap::storage_parts);
+        match self {
+            Self::Constant(_) => None,
+            Self::Dictionary(d) => {
+                let (np, no) = nulls_parts(d.nulls.as_ref());
+                Some(VectorIdentity(
+                    1,
+                    Arc::as_ptr(&d.values) as usize,
+                    d.indices.as_ptr() as usize,
+                    d.indices.len(),
+                    np,
+                    no,
+                ))
+            }
+            Self::Flat(f) => {
+                let (np, no) = nulls_parts(f.nulls());
+                let len = f.len();
+                let (tag, ptr, aux): (u8, usize, usize) = match f {
+                    FlatVector::Boolean { values, .. } => {
+                        let (p, o) = values.storage_parts();
+                        (2, p, o)
+                    }
+                    FlatVector::Int8 { values, .. } => (3, values.as_ptr() as usize, 0),
+                    FlatVector::Int16 { values, .. } => (4, values.as_ptr() as usize, 0),
+                    FlatVector::Int32 { values, .. } => (5, values.as_ptr() as usize, 0),
+                    FlatVector::Int64 { values, .. } => (6, values.as_ptr() as usize, 0),
+                    FlatVector::UInt8 { values, .. } => (7, values.as_ptr() as usize, 0),
+                    FlatVector::UInt16 { values, .. } => (8, values.as_ptr() as usize, 0),
+                    FlatVector::UInt32 { values, .. } => (9, values.as_ptr() as usize, 0),
+                    FlatVector::UInt64 { values, .. } => (10, values.as_ptr() as usize, 0),
+                    FlatVector::Float32 { values, .. } => (11, values.as_ptr() as usize, 0),
+                    FlatVector::Float64 { values, .. } => (12, values.as_ptr() as usize, 0),
+                    FlatVector::Date32 { values, .. } => (13, values.as_ptr() as usize, 0),
+                    FlatVector::TimestampMicros { values, .. } => (14, values.as_ptr() as usize, 0),
+                    FlatVector::Decimal128 {
+                        values,
+                        precision,
+                        scale,
+                        ..
+                    } => (
+                        15,
+                        values.as_ptr() as usize,
+                        ((usize::from(*precision)) << 8) | usize::from(*scale as u8),
+                    ),
+                    FlatVector::Utf8 { views, buffers, .. } => {
+                        (16, views.as_ptr() as usize, Arc::as_ptr(buffers) as usize)
+                    }
+                    FlatVector::Binary { views, buffers, .. } => {
+                        (17, views.as_ptr() as usize, Arc::as_ptr(buffers) as usize)
+                    }
+                    FlatVector::Variant { slices, arena, .. } => {
+                        (18, slices.as_ptr() as usize, arena.as_ptr() as usize)
+                    }
+                };
+                Some(VectorIdentity(tag, ptr, aux, len, np, no))
+            }
+        }
     }
 
     /// Returns true when `self` and `other` share backing payload storage without cloning.

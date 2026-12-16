@@ -1047,7 +1047,7 @@ impl CompiledProgram {
                     field.data_type
                 )));
             }
-            validate_physical_column(col.as_ref(), ty, i)?;
+            validate_physical_column(col, ty, i)?;
         }
         // Only a changed binding layout can alter a checked resolution. An
         // unrelated rename is still legal if each referenced slot resolves.

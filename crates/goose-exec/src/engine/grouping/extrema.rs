@@ -189,7 +189,7 @@ pub(super) fn witness_source(
         };
         drop(values);
         charge.shrink(scalar_bytes);
-        vectors.push(Arc::new(vector));
+        vectors.push(vector);
     }
     drop(charge);
     let metrics = OperatorMetrics::new_arc();

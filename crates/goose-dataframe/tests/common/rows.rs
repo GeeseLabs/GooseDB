@@ -25,7 +25,7 @@ pub fn batch_from_columns(schema: &Schema, cols: &[&[ScalarValue]], rows: usize)
         .fields()
         .iter()
         .zip(cols)
-        .map(|(field, values)| Arc::new(Vector::from_scalars(&field.data_type, values).unwrap()))
+        .map(|(field, values)| Vector::from_scalars(&field.data_type, values).unwrap())
         .collect();
     RowVector::new_with_rows(Arc::new(schema.clone()), vectors, rows).unwrap()
 }

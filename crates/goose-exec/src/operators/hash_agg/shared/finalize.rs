@@ -609,14 +609,12 @@ pub(in crate::operators) fn update_accs_from_stage(
     final_stage: bool,
 ) -> exn::Result<(), ExecError> {
     if final_stage {
-        let partials: Vec<Arc<Vector>> = arg_cols
+        let partials: Vec<Vector> = arg_cols
             .into_iter()
             .enumerate()
             .map(|(ai, c)| {
-                Arc::new(
-                    c.expect("partial state StageCol")
-                        .into_vector(arg_utf8_bufs[ai].as_ref()),
-                )
+                c.expect("partial state StageCol")
+                    .into_vector(arg_utf8_bufs[ai].as_ref())
             })
             .collect();
         accs.merge_partials(gids, &[], &partials)?;

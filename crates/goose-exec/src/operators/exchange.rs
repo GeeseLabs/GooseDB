@@ -187,15 +187,11 @@ impl CompiledKeys {
         Self::new(keys.iter().map(|k| k.expr.clone()).collect(), schema)
     }
 
-    pub(crate) fn eval(&self, batch: &RowVector) -> exn::Result<Vec<Arc<Vector>>, ExecError> {
+    pub(crate) fn eval(&self, batch: &RowVector) -> exn::Result<Vec<Vector>, ExecError> {
         self.programs.eval(&self.exprs, batch)
     }
 
-    pub(crate) fn eval_one(
-        &self,
-        i: usize,
-        batch: &RowVector,
-    ) -> exn::Result<Arc<Vector>, ExecError> {
+    pub(crate) fn eval_one(&self, i: usize, batch: &RowVector) -> exn::Result<Vector, ExecError> {
         self.programs.eval_one(i, &self.exprs[i], batch)
     }
 }
@@ -247,7 +243,7 @@ impl KeyPrograms {
         &self,
         exprs: &[Expr],
         batch: &RowVector,
-    ) -> exn::Result<Vec<Arc<Vector>>, ExecError> {
+    ) -> exn::Result<Vec<Vector>, ExecError> {
         if let Some(result) = self.shared(exprs)?.and_then(|p| p.try_eval_trusted(batch)) {
             return result;
         }
@@ -296,7 +292,7 @@ impl KeyPrograms {
         i: usize,
         expr: &Expr,
         batch: &RowVector,
-    ) -> exn::Result<Arc<Vector>, ExecError> {
+    ) -> exn::Result<Vector, ExecError> {
         self.single(i, expr)?
             .and_then(|p| p.try_eval_one_trusted(batch, batch.selection.as_ref()))
             .unwrap_or_else(|| eval_expr(expr, batch))
@@ -323,7 +319,7 @@ impl PreparedValue {
         expr: &Expr,
         batch: &RowVector,
         active: Option<&SelectivityVector>,
-    ) -> exn::Result<Arc<Vector>, ExecError> {
+    ) -> exn::Result<Vector, ExecError> {
         self.eval_inner(expr, batch, active, false)
     }
 
@@ -332,7 +328,7 @@ impl PreparedValue {
         expr: &Expr,
         batch: &RowVector,
         active: Option<&SelectivityVector>,
-    ) -> exn::Result<Arc<Vector>, ExecError> {
+    ) -> exn::Result<Vector, ExecError> {
         self.eval_inner(expr, batch, active, true)
     }
 
@@ -342,7 +338,7 @@ impl PreparedValue {
         batch: &RowVector,
         active: Option<&SelectivityVector>,
         preserve_dictionaries: bool,
-    ) -> exn::Result<Arc<Vector>, ExecError> {
+    ) -> exn::Result<Vector, ExecError> {
         self.0
             .get(std::slice::from_ref(expr), || {
                 ExprCompiler::compile_arc(std::slice::from_ref(expr), batch.schema.clone(), None)
@@ -588,7 +584,7 @@ fn scatter(
                 };
                 &gathered
             } else {
-                column.as_ref()
+                &column
             };
             goose_function::hash_key_column(column, &mut hashes, idx, exprs.len());
         }
@@ -666,7 +662,7 @@ fn scatter(
 }
 
 struct BoundedScatter {
-    keys: Vec<Arc<Vector>>,
+    keys: Vec<Vector>,
     gather_capacity: Option<usize>,
     _charge: MemoryReservation,
 }
@@ -693,9 +689,7 @@ fn prepare_bounded(
         .collect::<exn::Result<Vec<_>, _>>()?;
     charge.absorb_eval_scope(scope, goose_vector::eval_memory::held_bytes())?;
     let gather_capacity = if batch.active_rows() == batch.num_rows
-        && keys
-            .iter()
-            .all(|v| matches!(v.as_ref(), Vector::Constant(_)))
+        && keys.iter().all(|v| matches!(v, Vector::Constant(_)))
     {
         None
     } else {
@@ -775,8 +769,8 @@ mod tests {
         let batch = RowVector::new(
             schema.clone(),
             vec![
-                Arc::new(Vector::new_constant(ScalarValue::Int64(0), 1)),
-                Arc::new(Vector::new_constant(ScalarValue::Utf8("a".into()), 1)),
+                Vector::new_constant(ScalarValue::Int64(0), 1),
+                Vector::new_constant(ScalarValue::Utf8("a".into()), 1),
             ],
         )
         .unwrap();
@@ -824,10 +818,7 @@ mod tests {
         let rr = Default::default();
         let batch = RowVector::new(
             schema.clone(),
-            vec![Arc::new(Vector::new_constant(
-                ScalarValue::Int64(42),
-                1_000_000,
-            ))],
+            vec![Vector::new_constant(ScalarValue::Int64(42), 1_000_000)],
         )
         .unwrap();
         let out = compiled
@@ -838,10 +829,10 @@ mod tests {
 
         let batch = RowVector::new(
             schema,
-            vec![Arc::new(Vector::Flat(goose_vector::FlatVector::Int64 {
+            vec![Vector::Flat(goose_vector::FlatVector::Int64 {
                 values: goose_vector::AlignedBuffer::from_fn(100_000, |i| i as i64),
                 nulls: None,
-            }))],
+            })],
         )
         .unwrap();
         let expected = super::partition_batch(batch.clone(), &by, 4, &rr).unwrap();
@@ -858,10 +849,10 @@ mod tests {
     fn consecutive_ints(rows: usize) -> RowVector {
         RowVector::new(
             Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)])),
-            vec![Arc::new(Vector::Flat(goose_vector::FlatVector::Int64 {
+            vec![Vector::Flat(goose_vector::FlatVector::Int64 {
                 values: goose_vector::AlignedBuffer::from_fn(rows, |i| i as i64),
                 nulls: None,
-            }))],
+            })],
         )
         .unwrap()
     }
@@ -992,10 +983,10 @@ mod tests {
     fn bounded_exchange_admits_compilation_and_execution() {
         let batch = RowVector::new(
             Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)])),
-            vec![Arc::new(
+            vec![
                 Vector::from_scalars(&DataType::Utf8, &vec![ScalarValue::Utf8("ab".into()); 128])
                     .unwrap(),
-            )],
+            ],
         )
         .unwrap();
         let key = goose_ir::scalar_fn(
@@ -1034,10 +1025,7 @@ mod tests {
     fn invalid_literal_regex_is_recoverable_before_cache_admission() {
         let batch = RowVector::new(
             Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)])),
-            vec![Arc::new(Vector::new_constant(
-                ScalarValue::Utf8("a".into()),
-                1,
-            ))],
+            vec![Vector::new_constant(ScalarValue::Utf8("a".into()), 1)],
         )
         .unwrap();
         let pool = super::MemoryPool::new(1 << 20);
@@ -1057,7 +1045,7 @@ mod tests {
     fn interpreter_try_recovery_and_cache_refusal_are_bounded() {
         let batch = RowVector::new(
             Arc::new(Schema::new(vec![Field::new("d", DataType::Int64, false)])),
-            vec![Arc::new(Vector::new_constant(ScalarValue::Int64(0), 8192))],
+            vec![Vector::new_constant(ScalarValue::Int64(0), 8192)],
         )
         .unwrap();
         let expr = goose_ir::Expr::Try(Box::new(goose_ir::binary(
@@ -1095,7 +1083,7 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
         let programs = crate::pool::MorselThreadPool::new(4).map(4, 4, |i| {
             let value = Vector::new_constant(ScalarValue::Utf8(format!("item-{i}")), 8);
-            let batch = RowVector::new(schema.clone(), vec![Arc::new(value)]).unwrap();
+            let batch = RowVector::new(schema.clone(), vec![value]).unwrap();
             let shards = exchange
                 .partition_batch_compiled(batch, 4, &Default::default(), &|| Ok(()))
                 .unwrap();
@@ -1113,10 +1101,7 @@ mod tests {
         let tiny_exchange = super::CompiledPartitioning::new(&by).with_pool(Some(&tiny_pool));
         let batch = RowVector::new(
             schema.clone(),
-            vec![Arc::new(Vector::new_constant(
-                ScalarValue::Utf8("item-0".into()),
-                4,
-            ))],
+            vec![Vector::new_constant(ScalarValue::Utf8("item-0".into()), 4)],
         )
         .unwrap();
         let err = tiny_exchange
@@ -1134,10 +1119,7 @@ mod tests {
         let plain = super::CompiledPartitioning::new(&plain_by).with_pool(Some(&tight_pool));
         let batch = RowVector::new(
             schema,
-            vec![Arc::new(Vector::new_constant(
-                ScalarValue::Utf8("item-0".into()),
-                4,
-            ))],
+            vec![Vector::new_constant(ScalarValue::Utf8("item-0".into()), 4)],
         )
         .unwrap();
         assert_eq!(
@@ -1168,10 +1150,10 @@ mod tests {
         let dense_schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
         let dense_batch = RowVector::new(
             dense_schema,
-            vec![Arc::new(Vector::Flat(goose_vector::FlatVector::Int64 {
+            vec![Vector::Flat(goose_vector::FlatVector::Int64 {
                 values: goose_vector::AlignedBuffer::from_fn(n, |i| i as i64),
                 nulls: None,
-            }))],
+            })],
         )
         .unwrap();
         let computed_by = goose_ir::Partitioning::Hash(
@@ -1239,10 +1221,10 @@ mod tests {
         let dec_by = goose_ir::Partitioning::Hash(vec![col("k")], 4);
         let oversize_batch = RowVector::new(
             dec_schema.clone(),
-            vec![Arc::new(Vector::Flat(goose_vector::FlatVector::Int64 {
+            vec![Vector::Flat(goose_vector::FlatVector::Int64 {
                 values: goose_vector::AlignedBuffer::from_fn(n, |i| i as i64),
                 nulls: None,
-            }))],
+            })],
         )
         .unwrap();
         let oversize_pool = super::MemoryPool::new(1 << 20);
@@ -1266,10 +1248,10 @@ mod tests {
         let bounded_n = 50_000;
         let dec_batch = RowVector::new(
             dec_schema,
-            vec![Arc::new(Vector::Flat(goose_vector::FlatVector::Int64 {
+            vec![Vector::Flat(goose_vector::FlatVector::Int64 {
                 values: goose_vector::AlignedBuffer::from_fn(bounded_n, |i| i as i64),
                 nulls: None,
-            }))],
+            })],
         )
         .unwrap();
         let dec_expected =
@@ -1326,8 +1308,8 @@ mod tests {
                 Field::new("d", DataType::Int64, false),
             ])),
             vec![
-                Arc::new(Vector::new_null(DataType::Boolean, 1)),
-                Arc::new(Vector::new_constant(ScalarValue::Int64(0), 1)),
+                Vector::new_null(DataType::Boolean, 1),
+                Vector::new_constant(ScalarValue::Int64(0), 1),
             ],
         )
         .unwrap();
@@ -1356,9 +1338,9 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
         let mut batch = RowVector::new(
             schema,
-            vec![Arc::new(
+            vec![
                 Vector::from_scalars(&DataType::Int64, &[0, 1, 2].map(ScalarValue::Int64)).unwrap(),
-            )],
+            ],
         )
         .unwrap();
         let divide = binary(lit(8_i64), BinaryOp::IntDiv, col("x"));
@@ -1392,9 +1374,8 @@ mod tests {
             DataType::Decimal(1, 0),
             false,
         )]));
-        batch.columns[0] = Arc::new(
-            Vector::from_scalars(&DataType::Int64, &[1, 10, 3].map(ScalarValue::Int64)).unwrap(),
-        );
+        batch.columns[0] =
+            Vector::from_scalars(&DataType::Int64, &[1, 10, 3].map(ScalarValue::Int64)).unwrap();
         let sum = binary(col("x"), BinaryOp::Add, col("x"));
         let by = Partitioning::Hash(vec![sum.clone(), sum], 5);
         let compiled = CompiledPartitioning::new(&by);
@@ -1418,15 +1399,13 @@ mod tests {
         ]));
         let columns = [3, 1]
             .map(|stride| {
-                Arc::new(
-                    Vector::from_scalars(
-                        &DataType::Int64,
-                        &(0..60)
-                            .map(|i| ScalarValue::Int64(i / stride))
-                            .collect::<Vec<_>>(),
-                    )
-                    .unwrap(),
+                Vector::from_scalars(
+                    &DataType::Int64,
+                    &(0..60)
+                        .map(|i| ScalarValue::Int64(i / stride))
+                        .collect::<Vec<_>>(),
                 )
+                .unwrap()
             })
             .to_vec();
         let mut batch = RowVector::new(schema, columns).unwrap();
@@ -1473,7 +1452,7 @@ mod tests {
         .collect();
         let partitioning = Partitioning::Hash(vec![col("key")], 17);
         let counter = AtomicUsize::new(0);
-        let flat = Arc::new(Vector::from_scalars(&DataType::Utf8, &keys).unwrap());
+        let flat = Vector::from_scalars(&DataType::Utf8, &keys).unwrap();
         let batch = RowVector::new(Arc::clone(&schema), vec![flat]).unwrap();
         let mut flat_partitions = HashMap::new();
         for (partition, rows) in partition_batch(batch, &partitioning, 17, &counter).unwrap() {
@@ -1482,7 +1461,7 @@ mod tests {
             }
         }
         for key in keys {
-            let constant = Arc::new(Vector::new_constant(key.clone(), 1));
+            let constant = Vector::new_constant(key.clone(), 1);
             let batch = RowVector::new(Arc::clone(&schema), vec![constant]).unwrap();
             let result = partition_batch(batch, &partitioning, 17, &counter).unwrap();
             assert_eq!(result[0].0, flat_partitions[&key]);
@@ -1504,27 +1483,27 @@ mod tests {
         let counter = AtomicUsize::new(0);
 
         // 1. All rows hashing to the same bucket must take the zero-copy fast path.
-        let same_k = Arc::new(
-            Vector::from_scalars(&DataType::Int64, &vec![ScalarValue::Int64(42); 128]).unwrap(),
-        );
-        let seq_col = Arc::new(
-            Vector::from_scalars(
-                &DataType::Int64,
-                &(0..128).map(ScalarValue::Int64).collect::<Vec<_>>(),
-            )
-            .unwrap(),
-        );
-        let single_bucket_batch = RowVector::new(
-            Arc::clone(&schema),
-            vec![Arc::clone(&same_k), Arc::clone(&seq_col)],
+        let same_k =
+            Vector::from_scalars(&DataType::Int64, &vec![ScalarValue::Int64(42); 128]).unwrap();
+        let seq_col = Vector::from_scalars(
+            &DataType::Int64,
+            &(0..128).map(ScalarValue::Int64).collect::<Vec<_>>(),
         )
         .unwrap();
+        let single_bucket_batch =
+            RowVector::new(Arc::clone(&schema), vec![same_k.clone(), seq_col.clone()]).unwrap();
         let part64 = Partitioning::Hash(vec![col("k")], 64);
         let single_out = partition_batch(single_bucket_batch, &part64, 64, &counter).unwrap();
         assert_eq!(single_out.len(), 1);
         assert_eq!(single_out[0].1.num_rows, 128);
-        assert!(Arc::ptr_eq(&single_out[0].1.columns[0], &same_k));
-        assert!(Arc::ptr_eq(&single_out[0].1.columns[1], &seq_col));
+        assert_eq!(
+            single_out[0].1.columns[0].storage_identity(),
+            same_k.storage_identity()
+        );
+        assert_eq!(
+            single_out[0].1.columns[1].storage_identity(),
+            seq_col.storage_identity()
+        );
 
         // 2. Multi-bucket scatter preserves ascending row order within each bucket across both
         //    power-of-two (64) and prime (17) bucket counts.
@@ -1535,8 +1514,8 @@ mod tests {
         let multi_batch = RowVector::new(
             Arc::clone(&schema),
             vec![
-                Arc::new(Vector::from_scalars(&DataType::Int64, &keys).unwrap()),
-                Arc::new(Vector::from_scalars(&DataType::Int64, &seqs).unwrap()),
+                Vector::from_scalars(&DataType::Int64, &keys).unwrap(),
+                Vector::from_scalars(&DataType::Int64, &seqs).unwrap(),
             ],
         )
         .unwrap();

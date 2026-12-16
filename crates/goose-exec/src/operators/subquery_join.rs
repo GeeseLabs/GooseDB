@@ -140,12 +140,12 @@ impl Candidates<'_> {
         let columns = projection
             .left_filter_cols
             .iter()
-            .map(|&column| Arc::new(self.left.column(column).take(&self.repeated)))
+            .map(|&column| self.left.column(column).take(&self.repeated))
             .chain(
                 projection
                     .right_filter_cols
                     .iter()
-                    .map(|&column| Arc::new(self.right.column(column).take(&self.rows))),
+                    .map(|&column| self.right.column(column).take(&self.rows)),
             )
             .collect();
         let pairs = RowVector::new_with_rows(projection.schema.clone(), columns, self.rows.len())
@@ -447,7 +447,7 @@ impl<'a> SubqueryJoin<'a> {
                     continue;
                 }
                 let mut columns = b.columns.clone();
-                columns.push(Arc::new(Vector::new_constant(scalar.clone(), b.num_rows)));
+                columns.push(Vector::new_constant(scalar.clone(), b.num_rows));
                 out.push(RowVector {
                     schema: self.schema.clone(),
                     columns,
@@ -584,7 +584,7 @@ impl<'a> SubqueryJoin<'a> {
                 })
             };
             let mut columns = batch.columns;
-            columns.push(Arc::new(column));
+            columns.push(column);
             RowVector::new_with_rows(self.schema.clone(), columns, n)
                 .map_err(ExecError::from_vector)
         })
@@ -645,9 +645,7 @@ mod tests {
             .fields
             .iter()
             .zip(columns)
-            .map(|(field, values)| {
-                Arc::new(Vector::from_scalars(&field.data_type, &values).unwrap())
-            })
+            .map(|(field, values)| Vector::from_scalars(&field.data_type, &values).unwrap())
             .collect();
         RowVector::new(schema, columns).unwrap()
     }
@@ -915,7 +913,7 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].num_rows, 3);
         assert_eq!(out[0].active_rows(), 2);
-        assert!(matches!(out[0].column(1).as_ref(), Vector::Constant(_)));
+        assert!(matches!(out[0].column(1), Vector::Constant(_)));
         assert_eq!(out[0].column(1).get_scalar(0), Int64(99));
         assert_eq!(out[0].column(1).get_scalar(2), Int64(99));
 
@@ -932,10 +930,7 @@ mod tests {
             1024,
         )
         .unwrap();
-        assert!(matches!(
-            out_null[0].column(1).as_ref(),
-            Vector::Constant(_)
-        ));
+        assert!(matches!(out_null[0].column(1), Vector::Constant(_)));
         assert_eq!(out_null[0].column(1).get_scalar(0), Null(DataType::Int64));
 
         // >1 right rows with active left rows errors.
@@ -990,7 +985,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out_str.len(), 1);
-        assert!(matches!(out_str[0].column(1).as_ref(), Vector::Flat(_)));
+        assert!(matches!(out_str[0].column(1), Vector::Flat(_)));
         assert_eq!(out_str[0].column(1).get_scalar(0), Utf8("wide".repeat(64)));
     }
 }

@@ -656,11 +656,7 @@ fn custom_morsel_table_source_executes_without_goose_io() {
                 .collect();
             let k_vec = Vector::from_scalars(&DataType::Int64, &keys).unwrap();
             let v_vec = Vector::from_scalars(&DataType::Int64, &vals).unwrap();
-            let batch = RowVector::new(
-                Arc::new(self.schema.clone()),
-                vec![Arc::new(k_vec), Arc::new(v_vec)],
-            )
-            .unwrap();
+            let batch = RowVector::new(Arc::new(self.schema.clone()), vec![k_vec, v_vec]).unwrap();
             Ok(vec![batch])
         }
 

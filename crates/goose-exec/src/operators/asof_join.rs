@@ -149,8 +149,8 @@ fn cmp_group(left: &[ScalarValue], right: &[ScalarValue]) -> exn::Result<Orderin
 
 struct SortBatch {
     data: RowVector,
-    group: Vec<Arc<Vector>>,
-    time: Arc<Vector>,
+    group: Vec<Vector>,
+    time: Vector,
     _charge: MemoryReservation,
 }
 
@@ -205,7 +205,7 @@ impl Cursor {
             batch.visit_allocations(|id, _| {
                 seen.insert(id);
             });
-            let mut bytes = group.capacity().saturating_mul(size_of::<Arc<Vector>>());
+            let mut bytes = group.capacity().saturating_mul(size_of::<Vector>());
             for vec in group.iter().chain(std::iter::once(&time)) {
                 vec.visit_allocations(&mut |id, len| {
                     if seen.insert(id) {
@@ -376,16 +376,14 @@ impl AsofMerge {
                 .map(|&i| {
                     let column = &left.columns[i];
                     if selected.len() == remaining {
-                        Arc::new(column.slice(start, remaining))
+                        column.slice(start, remaining)
                     } else {
-                        Arc::new(column.take(&selected))
+                        column.take(&selected)
                     }
                 })
                 .collect::<Vec<_>>();
             for (ty, vals) in self.right_types.iter().zip(right_columns) {
-                columns.push(Arc::new(
-                    Vector::from_scalars(ty, &vals).map_err(ExecError::from_vector)?,
-                ));
+                columns.push(Vector::from_scalars(ty, &vals).map_err(ExecError::from_vector)?);
             }
             let batch =
                 RowVector::new_with_rows(self.output_schema.clone(), columns, selected.len())
@@ -402,7 +400,7 @@ fn asof_cursor_adopts_evaluated_keys_at_the_live_byte_limit() {
     let schema = Schema::new(vec![goose_ir::Field::new("t", DataType::Int64, false)]);
     let batch = RowVector::new(
         Arc::new(schema.clone()),
-        vec![Arc::new(Vector::new_constant(ScalarValue::Int64(1), 1))],
+        vec![Vector::new_constant(ScalarValue::Int64(1), 1)],
     )
     .unwrap();
     let run = |limit| {
@@ -448,9 +446,7 @@ fn computed_asof_cursors_match_interpreted_predecessors() {
             .collect::<Vec<_>>();
         let batch = RowVector::new(
             Arc::new(schema.clone()),
-            vec![Arc::new(
-                Vector::from_scalars(&DataType::Int64, &values).unwrap(),
-            )],
+            vec![Vector::from_scalars(&DataType::Int64, &values).unwrap()],
         )
         .unwrap();
         let groups = eval_expr(&group, &batch).unwrap();

@@ -94,7 +94,7 @@ fn batch(schema: &Schema, columns: &[Vec<ScalarValue>]) -> RowVector {
         .fields
         .iter()
         .zip(columns)
-        .map(|(f, values)| Arc::new(Vector::from_scalars(&f.data_type, values).unwrap()))
+        .map(|(f, values)| Vector::from_scalars(&f.data_type, values).unwrap())
         .collect();
     RowVector::new(Arc::new(schema.clone()), vectors).unwrap()
 }
@@ -1474,13 +1474,13 @@ mod durability {
         let nullable = Schema::new(vec![Field::new("id", DataType::Int64, true)]);
         let bad = RowVector::new(
             Arc::new(schema.clone()),
-            vec![Arc::new(
+            vec![
                 Vector::from_scalars(
                     &DataType::Int64,
                     &[ScalarValue::Int64(5), ScalarValue::Null(DataType::Int64)],
                 )
                 .unwrap(),
-            )],
+            ],
         )
         .unwrap();
         let committed = fs::metadata(&path).unwrap().len();

@@ -430,13 +430,13 @@ pub(super) fn reconstruct_deferred_fd_batches(
         let mut build_rows = None;
         for (gi, slot) in fd.group_slots.iter().enumerate() {
             match *slot {
-                Ok(reduced_idx) => cols.push(Arc::clone(&batch.columns[reduced_idx])),
+                Ok(reduced_idx) => cols.push(batch.columns[reduced_idx].clone()),
                 Err(orig_right_col) => {
                     if needed_output_cols.is_some_and(|need| !need[gi]) {
-                        cols.push(Arc::new(Vector::new_null(
+                        cols.push(Vector::new_null(
                             schema.field(gi).data_type.clone(),
                             batch.num_rows,
-                        )));
+                        ));
                     } else {
                         let rows = build_rows.get_or_insert_with(|| {
                             fd.table
@@ -448,7 +448,7 @@ pub(super) fn reconstruct_deferred_fd_batches(
             }
         }
         for agg_col in &batch.columns[fd.reduced_group_len..] {
-            cols.push(Arc::clone(agg_col));
+            cols.push(agg_col.clone());
         }
         RowVector::new_with_rows(Arc::clone(&out_schema), cols, batch.num_rows)
             .map_err(ExecError::from_vector)

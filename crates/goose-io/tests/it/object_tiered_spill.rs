@@ -257,8 +257,8 @@ fn make_test_batch(base: i64, rows: usize) -> RowVector {
     RowVector::new_with_rows(
         schema,
         vec![
-            Arc::new(Vector::from_scalars(&DataType::Int64, &ids).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Utf8, &payloads).unwrap()),
+            Vector::from_scalars(&DataType::Int64, &ids).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &payloads).unwrap(),
         ],
         rows,
     )

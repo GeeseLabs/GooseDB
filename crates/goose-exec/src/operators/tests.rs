@@ -43,7 +43,7 @@ pub(super) fn scalar_batch(schema: Arc<Schema>, columns: &[&[S]]) -> RowVector {
         .fields
         .iter()
         .zip(columns)
-        .map(|(field, values)| Arc::new(Vector::from_scalars(&field.data_type, values).unwrap()))
+        .map(|(field, values)| Vector::from_scalars(&field.data_type, values).unwrap())
         .collect();
     RowVector::new(schema, vectors).unwrap()
 }

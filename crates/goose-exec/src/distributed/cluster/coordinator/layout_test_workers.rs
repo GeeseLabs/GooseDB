@@ -64,7 +64,7 @@ pub(super) fn install(
     for (row_id, row) in input.iter().enumerate() {
         let columns = row
             .iter()
-            .map(|v| Arc::new(Vector::new_constant(v.clone(), 1)))
+            .map(|v| Vector::new_constant(v.clone(), 1))
             .collect();
         let batch = RowVector::new(Arc::new(schema.clone()), columns).unwrap();
         let destinations = partition_batch(batch, part, local.workers, &rr).unwrap();

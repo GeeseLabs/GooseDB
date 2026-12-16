@@ -123,10 +123,9 @@ impl BatchTransform {
 
     fn apply(&self, batch: &mut RowVector) {
         for value in &self.appended_constants {
-            batch.columns.push(Arc::new(Vector::new_constant(
-                value.clone(),
-                batch.num_rows,
-            )));
+            batch
+                .columns
+                .push(Vector::new_constant(value.clone(), batch.num_rows));
         }
         if let Some(schema) = &self.schema {
             batch.schema = Arc::clone(schema);
@@ -775,12 +774,8 @@ pub(crate) fn try_precharge_batch(
 }
 
 fn batch_private_bytes(batch: &RowVector) -> usize {
-    size_of::<BufferedBatch>().saturating_add(
-        batch
-            .columns
-            .capacity()
-            .saturating_mul(size_of::<Arc<Vector>>()),
-    )
+    size_of::<BufferedBatch>()
+        .saturating_add(batch.columns.capacity().saturating_mul(size_of::<Vector>()))
 }
 
 pub(crate) struct SpillableBatchBuffer {
@@ -1063,7 +1058,7 @@ mod tests {
         let values: Vec<_> = (start..start + rows as i64)
             .map(ScalarValue::Int64)
             .collect();
-        let column = Arc::new(Vector::from_scalars(&DataType::Int64, &values).unwrap());
+        let column = Vector::from_scalars(&DataType::Int64, &values).unwrap();
         RowVector::new_with_rows(schema, vec![column], rows).unwrap()
     }
 
@@ -1750,7 +1745,7 @@ mod tests {
         let mem = stream.memory_batches().unwrap();
         assert_eq!(mem.len(), 2);
         assert_eq!(mem[0].schema, schema2);
-        assert!(matches!(mem[0].column(1).as_ref(), Vector::Constant(_)));
+        assert!(matches!(mem[0].column(1), Vector::Constant(_)));
         assert_eq!(mem[0].column(1).get_scalar(2), ScalarValue::Float64(42.5));
         assert_eq!(
             mem[1].column(2).get_scalar(1),

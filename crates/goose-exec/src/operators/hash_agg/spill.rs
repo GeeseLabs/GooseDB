@@ -877,7 +877,7 @@ impl DistinctAggregation<'_> {
         use crate::operators::distinct::SetOperation;
         let mut columns = key
             .iter()
-            .map(|v| Arc::new(Vector::new_constant(v.clone(), 1)))
+            .map(|v| Vector::new_constant(v.clone(), 1))
             .collect::<Vec<_>>();
         for original in self.exec.agg_specs.iter() {
             if original.func.is_holistic() && !original.distinct {
@@ -887,7 +887,7 @@ impl DistinctAggregation<'_> {
                     }
                     _ => self.spilled_quantile(raw, original)?,
                 };
-                columns.push(Arc::new(Vector::new_constant(sample, 1)));
+                columns.push(Vector::new_constant(sample, 1));
                 continue;
             }
             let specs = Arc::new(vec![original.clone()]);
@@ -940,9 +940,9 @@ impl DistinctAggregation<'_> {
                         .zip(&prepared_exprs)
                         .map(|(expr, prepared)| {
                             let column = prepared.eval(expr, &b, b.selection.as_ref())?;
-                            Ok(match column.as_ref() {
+                            Ok(match &column {
                                 Vector::Flat(_) => column,
-                                other => Arc::new(Vector::Flat(other.to_flat())),
+                                other => Vector::Flat(other.to_flat()),
                             })
                         })
                         .collect::<exn::Result<Vec<_>, ExecError>>()?;
@@ -1085,7 +1085,7 @@ impl DistinctAggregation<'_> {
             let values = if indices.len() == values.len() {
                 values
             } else {
-                Arc::new(values.take(&indices))
+                values.take(&indices)
             };
             sorter.ingest(
                 RowVector::new(schema.clone(), vec![values]).map_err(ExecError::from_vector)?,
@@ -1261,7 +1261,7 @@ mod tests {
         let mut frames = 0;
         for k in 1..=3 {
             let col = Vector::new_constant(ScalarValue::Int64(k), 1);
-            let batch = RowVector::new(schema.clone(), vec![Arc::new(col)]).unwrap();
+            let batch = RowVector::new(schema.clone(), vec![col]).unwrap();
             partition
                 .push(batch, false, &mut |_, frame| {
                     assert_eq!(frame.num_rows, 1);
@@ -1292,8 +1292,8 @@ mod tests {
         let batch = RowVector::new(
             Arc::clone(&schema),
             vec![
-                Arc::new(Vector::from_scalars(&DataType::Utf8, &keys).unwrap()),
-                Arc::new(Vector::from_scalars(&DataType::Int64, &vals).unwrap()),
+                Vector::from_scalars(&DataType::Utf8, &keys).unwrap(),
+                Vector::from_scalars(&DataType::Int64, &vals).unwrap(),
             ],
         )
         .unwrap();
@@ -1379,31 +1379,22 @@ mod tests {
         let batch = RowVector::new(
             Arc::clone(&schema),
             vec![
-                Arc::new(
-                    Vector::from_scalars(
-                        &DataType::Utf8,
-                        &xs.iter()
-                            .map(|x| {
-                                if x.is_empty() {
-                                    ScalarValue::Null(DataType::Utf8)
-                                } else {
-                                    ScalarValue::Utf8((*x).into())
-                                }
-                            })
-                            .collect::<Vec<_>>(),
-                    )
-                    .unwrap(),
-                ),
-                Arc::new(
-                    Vector::from_scalars(&DataType::Int64, &ys.map(ScalarValue::Int64)).unwrap(),
-                ),
-                Arc::new(
-                    Vector::from_scalars(&DataType::Float64, &zs.map(ScalarValue::Float64))
-                        .unwrap(),
-                ),
-                Arc::new(
-                    Vector::from_scalars(&DataType::Int64, &ws.map(ScalarValue::Int64)).unwrap(),
-                ),
+                Vector::from_scalars(
+                    &DataType::Utf8,
+                    &xs.iter()
+                        .map(|x| {
+                            if x.is_empty() {
+                                ScalarValue::Null(DataType::Utf8)
+                            } else {
+                                ScalarValue::Utf8((*x).into())
+                            }
+                        })
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap(),
+                Vector::from_scalars(&DataType::Int64, &ys.map(ScalarValue::Int64)).unwrap(),
+                Vector::from_scalars(&DataType::Float64, &zs.map(ScalarValue::Float64)).unwrap(),
+                Vector::from_scalars(&DataType::Int64, &ws.map(ScalarValue::Int64)).unwrap(),
             ],
         )
         .unwrap();

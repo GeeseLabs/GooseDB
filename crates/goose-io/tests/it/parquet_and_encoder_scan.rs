@@ -105,7 +105,7 @@ fn exact_parquet_predicates_filter_unprojected_nullable_values() {
         ];
         let batch = RowVector::new(
             schema.clone(),
-            vec![Arc::new(Vector::from_scalars(&dt, &values).unwrap())],
+            vec![Vector::from_scalars(&dt, &values).unwrap()],
         )
         .unwrap();
         let path = dir.join("values.parquet");
@@ -173,7 +173,7 @@ fn unprojected_decimal_and_timestamp_exact_filters_match_physical_integer_pages(
                     }
                 })
                 .collect::<Vec<_>>();
-            Arc::new(Vector::from_scalars(ty, &vals).unwrap())
+            Vector::from_scalars(ty, &vals).unwrap()
         })
         .collect();
     let batch = RowVector::new(Arc::new(schema.clone()), columns).unwrap();
@@ -354,12 +354,12 @@ fn test_adaptive_encoder_decisions_and_roundtrip_all_profiles() {
     let batch = RowVector::new(
         Arc::new(schema.clone()),
         vec![
-            Arc::new(Vector::from_scalars(&DataType::Int64, &pk_ids).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Utf8, &region_vals).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Utf8, &rep_notes).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Int64, &rand_hashes).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Float64, &metrics).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Boolean, &flags).unwrap()),
+            Vector::from_scalars(&DataType::Int64, &pk_ids).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &region_vals).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &rep_notes).unwrap(),
+            Vector::from_scalars(&DataType::Int64, &rand_hashes).unwrap(),
+            Vector::from_scalars(&DataType::Float64, &metrics).unwrap(),
+            Vector::from_scalars(&DataType::Boolean, &flags).unwrap(),
         ],
     )
     .unwrap();
@@ -510,9 +510,9 @@ fn test_zstd_native_fast_page_scanner_filter_and_gather() {
     let batch = RowVector::new(
         Arc::new(schema.clone()),
         vec![
-            Arc::new(Vector::from_scalars(&DataType::Int64, &ids).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Utf8, &cities).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Float64, &scores).unwrap()),
+            Vector::from_scalars(&DataType::Int64, &ids).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &cities).unwrap(),
+            Vector::from_scalars(&DataType::Float64, &scores).unwrap(),
         ],
     )
     .unwrap();
@@ -670,17 +670,15 @@ fn parquet_stage_scan_preserves_nonzero_estimates_for_unloaded_hive_files() {
     let phys_schema = Schema::new(vec![Field::new("v", DataType::Int64, false)]);
     let batch_a = RowVector::new(
         Arc::new(phys_schema.clone()),
-        vec![Arc::new(
-            Vector::from_scalars(&DataType::Int64, &[1, 2, 3].map(ScalarValue::Int64)).unwrap(),
-        )],
+        vec![Vector::from_scalars(&DataType::Int64, &[1, 2, 3].map(ScalarValue::Int64)).unwrap()],
     )
     .unwrap();
     let batch_b = RowVector::new(
         Arc::new(phys_schema.clone()),
-        vec![Arc::new(
+        vec![
             Vector::from_scalars(&DataType::Int64, &[10, 20, 30, 40].map(ScalarValue::Int64))
                 .unwrap(),
-        )],
+        ],
     )
     .unwrap();
     let file_a = part_a.join("f0.parquet");
@@ -868,7 +866,7 @@ fn explicit_column_encodings_roundtrip_and_match_parquet_metadata() {
     for (name, ty, val, encoding, _) in &cases {
         options = options.with_column_encoding(*name, *encoding);
         let values = vec![val.clone(), ScalarValue::Null(ty.clone()), val.clone()];
-        columns.push(Arc::new(Vector::from_scalars(ty, &values).unwrap()));
+        columns.push(Vector::from_scalars(ty, &values).unwrap());
     }
     options = options.with_column_compression("id.a", "snappy");
     let batch = RowVector::new(Arc::new(schema.clone()), columns).unwrap();

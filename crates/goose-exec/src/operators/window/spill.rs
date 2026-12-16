@@ -54,12 +54,8 @@ use crate::spill_buffer::finish_spill_partitions;
 const MAX_SPILL_DEPTH: usize = 6;
 
 fn batch_unique_bytes(batch: &RowVector, seen: &mut TableSet<usize>) -> usize {
-    let mut total = size_of::<RowVector>().saturating_add(
-        batch
-            .columns
-            .capacity()
-            .saturating_mul(size_of::<Arc<Vector>>()),
-    );
+    let mut total = size_of::<RowVector>()
+        .saturating_add(batch.columns.capacity().saturating_mul(size_of::<Vector>()));
     batch.visit_allocations(|id, bytes| {
         if seen.insert(id) {
             total = total.saturating_add(bytes);

@@ -115,7 +115,7 @@ mod tests {
         let schema = Schema::new(vec![Field::new("k", DataType::Int64, true)]);
         let batch = RowVector::new(
             Arc::new(schema.clone()),
-            vec![Arc::new(Vector::new_constant(7i64.into(), 2))],
+            vec![Vector::new_constant(7i64.into(), 2)],
         )
         .unwrap();
         let sets = vec![

@@ -46,17 +46,17 @@ fn high_selectivity_scan_preserves_selection_and_utf8_dict_while_flattening_deci
     let batch = RowVector::new(
         Arc::clone(&schema),
         vec![
-            Arc::new(Vector::Flat(FlatVector::Int32 {
+            Vector::Flat(FlatVector::Int32 {
                 values: AlignedBuffer::from_slice(&dts),
                 nulls: None,
-            })),
-            Arc::new(Vector::Flat(flags.finish())),
-            Arc::new(Vector::Flat(FlatVector::Decimal128 {
+            }),
+            Vector::Flat(flags.finish()),
+            Vector::Flat(FlatVector::Decimal128 {
                 values: AlignedBuffer::from_slice(&discs),
                 precision: 15,
                 scale: 2,
                 nulls: None,
-            })),
+            }),
         ],
     )
     .unwrap();
@@ -98,14 +98,11 @@ fn high_selectivity_scan_preserves_selection_and_utf8_dict_while_flattening_deci
     );
     for b in &high_batches {
         assert!(
-            matches!(b.column(0).as_ref(), Vector::Dictionary(_)),
+            matches!(b.column(0), Vector::Dictionary(_)),
             "low-cardinality Utf8 column should stay DictionaryVector"
         );
         assert!(
-            matches!(
-                b.column(1).as_ref(),
-                Vector::Flat(FlatVector::Decimal128 { .. })
-            ),
+            matches!(b.column(1), Vector::Flat(FlatVector::Decimal128 { .. })),
             "Decimal128 column should materialize to FlatVector::Decimal128"
         );
     }
@@ -233,46 +230,46 @@ fn sparse_selective_decode_matches_full_decode_across_encodings_and_nulls() {
     let batch = RowVector::new(
         Arc::clone(&schema),
         vec![
-            Arc::new(Vector::Flat(FlatVector::Int32 {
+            Vector::Flat(FlatVector::Int32 {
                 values: AlignedBuffer::from_slice(&filter_keys),
                 nulls: None,
-            })),
-            Arc::new(Vector::Flat(filter_dicts.finish())),
-            Arc::new(Vector::Flat(FlatVector::Int64 {
+            }),
+            Vector::Flat(filter_dicts.finish()),
+            Vector::Flat(FlatVector::Int64 {
                 values: AlignedBuffer::from_slice(&for_i64s),
                 nulls: Some(for_i64_nulls.freeze()),
-            })),
-            Arc::new(Vector::Flat(FlatVector::Decimal128 {
+            }),
+            Vector::Flat(FlatVector::Decimal128 {
                 values: AlignedBuffer::from_slice(&for_decs),
                 precision: 15,
                 scale: 2,
                 nulls: Some(for_dec_nulls.freeze()),
-            })),
-            Arc::new(Vector::Flat(FlatVector::UInt64 {
+            }),
+            Vector::Flat(FlatVector::UInt64 {
                 values: AlignedBuffer::from_slice(&for_u64s),
                 nulls: None,
-            })),
-            Arc::new(Vector::Flat(dict_strs.finish())),
-            Arc::new(Vector::Flat(FlatVector::Decimal128 {
+            }),
+            Vector::Flat(dict_strs.finish()),
+            Vector::Flat(FlatVector::Decimal128 {
                 values: AlignedBuffer::from_slice(&dict_decs),
                 precision: 15,
                 scale: 2,
                 nulls: None,
-            })),
-            Arc::new(Vector::Flat(fsst_strs.finish())),
-            Arc::new(Vector::Flat(FlatVector::Float64 {
+            }),
+            Vector::Flat(fsst_strs.finish()),
+            Vector::Flat(FlatVector::Float64 {
                 values: AlignedBuffer::from_slice(&plain_f64s),
                 nulls: Some(plain_f64_nulls.freeze()),
-            })),
-            Arc::new(Vector::Flat(FlatVector::Boolean {
+            }),
+            Vector::Flat(FlatVector::Boolean {
                 values: plain_bools.freeze(),
                 nulls: Some(plain_bool_nulls.freeze()),
                 len: rows,
-            })),
-            Arc::new(Vector::Flat(FlatVector::Int64 {
+            }),
+            Vector::Flat(FlatVector::Int64 {
                 values: AlignedBuffer::from_slice(&const_i64s),
                 nulls: None,
-            })),
+            }),
         ],
     )
     .unwrap();
@@ -383,11 +380,11 @@ fn fsst_zero_alloc_deserialize_and_direct_like_not_like_pushdown() {
     let batch = RowVector::new(
         Arc::clone(&schema),
         vec![
-            Arc::new(Vector::Flat(FlatVector::Int64 {
+            Vector::Flat(FlatVector::Int64 {
                 values: AlignedBuffer::from_slice(&keys),
                 nulls: None,
-            })),
-            Arc::new(Vector::Flat(comments.finish())),
+            }),
+            Vector::Flat(comments.finish()),
         ],
     )
     .unwrap();
@@ -550,11 +547,11 @@ fn sub_stripe_page_morsels_preserve_exact_rows_metrics_and_bounds() {
     let batch = RowVector::new(
         Arc::clone(&schema),
         vec![
-            Arc::new(Vector::Flat(FlatVector::Int64 {
+            Vector::Flat(FlatVector::Int64 {
                 values: AlignedBuffer::from_slice(&keys),
                 nulls: None,
-            })),
-            Arc::new(Vector::Flat(tags.finish())),
+            }),
+            Vector::Flat(tags.finish()),
         ],
     )
     .unwrap();
@@ -799,15 +796,15 @@ fn plain_bytes_zero_copy_owned_and_selective_decode_handles_utf8_nulls_and_corru
     let batch = RowVector::new_with_rows(
         schema.clone(),
         vec![
-            Arc::new(Vector::Flat(FlatVector::Int64 {
+            Vector::Flat(FlatVector::Int64 {
                 values: ids.into(),
                 nulls: None,
-            })),
-            Arc::new(Vector::Flat(fixed_ascii.finish())),
-            Arc::new(Vector::Flat(fixed_inline.finish())),
-            Arc::new(Vector::Flat(var_utf8.finish())),
-            Arc::new(Vector::Flat(nullable_utf8.finish())),
-            Arc::new(Vector::Flat(bin_col.finish())),
+            }),
+            Vector::Flat(fixed_ascii.finish()),
+            Vector::Flat(fixed_inline.finish()),
+            Vector::Flat(var_utf8.finish()),
+            Vector::Flat(nullable_utf8.finish()),
+            Vector::Flat(bin_col.finish()),
         ],
         rows,
     )
@@ -947,12 +944,12 @@ fn ndv_exact_parity_and_sorted_stripe_binary_search_pruning() {
     let dim_batch = RowVector::new_with_rows(
         dim_schema.clone(),
         vec![
-            Arc::new(Vector::Flat(FlatVector::Int64 {
+            Vector::Flat(FlatVector::Int64 {
                 values: (0..25i64).collect::<Vec<_>>().into(),
                 nulls: None,
-            })),
-            Arc::new(Vector::Flat(names.finish())),
-            Arc::new(Vector::Flat(regions.finish())),
+            }),
+            Vector::Flat(names.finish()),
+            Vector::Flat(regions.finish()),
         ],
         25,
     )
@@ -1012,15 +1009,15 @@ fn ndv_exact_parity_and_sorted_stripe_binary_search_pruning() {
         let b = RowVector::new_with_rows(
             fact_schema.clone(),
             vec![
-                Arc::new(Vector::Flat(FlatVector::Int64 {
+                Vector::Flat(FlatVector::Int64 {
                     values: ks.into(),
                     nulls: None,
-                })),
-                Arc::new(Vector::Flat(FlatVector::Int64 {
+                }),
+                Vector::Flat(FlatVector::Int64 {
                     values: fks.into(),
                     nulls: None,
-                })),
-                Arc::new(Vector::Flat(tags.finish())),
+                }),
+                Vector::Flat(tags.finish()),
             ],
             rows_per_stripe,
         )

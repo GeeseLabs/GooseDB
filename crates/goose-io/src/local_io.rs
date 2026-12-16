@@ -437,10 +437,10 @@ mod tests {
         )]));
         let batch = goose_vector::RowVector::new(
             schema,
-            vec![Arc::new(goose_vector::Vector::new_constant(
+            vec![goose_vector::Vector::new_constant(
                 goose_ir::ScalarValue::Int64(7),
                 3,
-            ))],
+            )],
         )
         .unwrap();
         writer.write_batch(&batch).unwrap();
@@ -502,10 +502,10 @@ mod tests {
         )]));
         let batch = goose_vector::RowVector::new(
             schema,
-            vec![Arc::new(goose_vector::Vector::new_constant(
+            vec![goose_vector::Vector::new_constant(
                 goose_ir::ScalarValue::Int64(7),
                 3,
-            ))],
+            )],
         )
         .unwrap();
         writer.write_batch(&batch).unwrap();
