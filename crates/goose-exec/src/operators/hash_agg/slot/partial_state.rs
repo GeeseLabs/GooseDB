@@ -556,27 +556,6 @@ impl AggSpec {
                 .ok_or_else(|| ExecError::internal("Missing aggregate argument expression"))?;
             crate::expr_eval::eval_expr(expr, batch)
         };
-        let count_from_nulls = |nulls: Option<&Bitmap>| -> Arc<Vector> {
-            match nulls {
-                None => Arc::new(Vector::new_constant(ScalarValue::Int64(1), n)),
-                Some(bm) if bm.count_ones() == n => {
-                    Arc::new(Vector::new_constant(ScalarValue::Int64(1), n))
-                }
-                Some(bm) if bm.count_ones() == 0 => {
-                    Arc::new(Vector::new_constant(ScalarValue::Int64(0), n))
-                }
-                Some(bm) => {
-                    let mut counts = MutableBuffer::<i64>::with_capacity(n);
-                    for i in 0..n {
-                        counts.push(i64::from(bm.is_set(i)));
-                    }
-                    Arc::new(Vector::Flat(FlatVector::Int64 {
-                        values: counts.freeze(),
-                        nulls: None,
-                    }))
-                }
-            }
-        };
         match self.func {
             AggFunc::Count => match &self.arg_expr {
                 None => Ok(vec![Arc::new(Vector::new_constant(
@@ -590,7 +569,7 @@ impl AggSpec {
                             ScalarValue::Int64(i64::from(!c.value().is_null())),
                             n,
                         )),
-                        _ => count_from_nulls(v.to_flat().nulls()),
+                        _ => count_from_nulls(v.to_flat().nulls(), n),
                     };
                     Ok(vec![count])
                 }
@@ -608,17 +587,8 @@ impl AggSpec {
                 project_decimal_limbs_raw(&eval_arg()?, n, scale, false)
             }
             AggFunc::Sum if self.has_signed_sum_state() => {
-                let arg = eval_arg()?;
-                let cast = if arg.data_type() == DataType::Int64 {
-                    arg
-                } else {
-                    Arc::new(
-                        goose_vector::cast_vector(&arg, &DataType::Int64)
-                            .map_err(ExecError::from_vector)?,
-                    )
-                };
-                let flat = cast.to_flat();
-                let FlatVector::Int64 { values, nulls } = flat else {
+                let cast = cast_if_needed(eval_arg()?, &DataType::Int64)?;
+                let FlatVector::Int64 { values, nulls } = cast.to_flat() else {
                     exn::bail!(ExecError::internal("Expected Int64 for signed SUM state"));
                 };
                 let slice = values.as_slice();
@@ -651,20 +621,11 @@ impl AggSpec {
                 Ok(vec![lo, high])
             }
             AggFunc::Avg if self.has_int_avg_state() => {
-                let arg = eval_arg()?;
-                let cast = if arg.data_type() == DataType::Int64 {
-                    arg
-                } else {
-                    Arc::new(
-                        goose_vector::cast_vector(&arg, &DataType::Int64)
-                            .map_err(ExecError::from_vector)?,
-                    )
-                };
-                let flat = cast.to_flat();
-                let FlatVector::Int64 { values, nulls } = flat else {
+                let cast = cast_if_needed(eval_arg()?, &DataType::Int64)?;
+                let FlatVector::Int64 { values, nulls } = cast.to_flat() else {
                     exn::bail!(ExecError::internal("Expected Int64 for IntAvg state"));
                 };
-                let count = count_from_nulls(nulls.as_ref());
+                let count = count_from_nulls(nulls.as_ref(), n);
                 let slice = values.as_slice();
                 let mut lows = MutableBuffer::<i64>::with_capacity(n);
                 let mut first_hi = None;
@@ -703,20 +664,11 @@ impl AggSpec {
                 ])
             }
             AggFunc::Avg => {
-                let arg = eval_arg()?;
-                let cast = if arg.data_type() == DataType::Float64 {
-                    arg
-                } else {
-                    Arc::new(
-                        goose_vector::cast_vector(&arg, &DataType::Float64)
-                            .map_err(ExecError::from_vector)?,
-                    )
-                };
-                let flat = cast.to_flat();
-                let FlatVector::Float64 { values, nulls } = flat else {
+                let cast = cast_if_needed(eval_arg()?, &DataType::Float64)?;
+                let FlatVector::Float64 { values, nulls } = cast.to_flat() else {
                     exn::bail!(ExecError::internal("Expected Float64 for Avg state"));
                 };
-                let count = count_from_nulls(nulls.as_ref());
+                let count = count_from_nulls(nulls.as_ref(), n);
                 let sum = match nulls {
                     None => Arc::new(Vector::Flat(FlatVector::Float64 {
                         values,
@@ -736,15 +688,7 @@ impl AggSpec {
                 Ok(vec![sum, count])
             }
             AggFunc::Sum | AggFunc::Min | AggFunc::Max | AggFunc::BoolAnd | AggFunc::BoolOr => {
-                let arg = eval_arg()?;
-                if arg.data_type() == self.output_type {
-                    Ok(vec![arg])
-                } else {
-                    Ok(vec![Arc::new(
-                        goose_vector::cast_vector(&arg, &self.output_type)
-                            .map_err(ExecError::from_vector)?,
-                    )])
-                }
+                Ok(vec![cast_if_needed(eval_arg()?, &self.output_type)?])
             }
             _ => exn::bail!(ExecError::internal(
                 "Unsupported aggregate for raw partial projection"
@@ -753,31 +697,18 @@ impl AggSpec {
     }
 }
 
-fn project_decimal_limbs_raw(
-    arg: &Arc<Vector>,
-    n: usize,
-    scale: i8,
-    is_sum: bool,
-) -> exn::Result<Vec<Arc<Vector>>, ExecError> {
-    let cast = if matches!(arg.data_type(), DataType::Decimal(_, s) if s == scale) {
-        Arc::clone(arg)
+fn cast_if_needed(arg: Arc<Vector>, target: &DataType) -> exn::Result<Arc<Vector>, ExecError> {
+    if arg.data_type() == *target {
+        Ok(arg)
     } else {
-        let target = DataType::Decimal(38, scale);
-        Arc::new(goose_vector::cast_vector(arg, &target).map_err(ExecError::from_vector)?)
-    };
-    let flat = cast.to_flat();
-    let FlatVector::Decimal128 {
-        values,
-        scale: actual_scale,
-        nulls,
-        ..
-    } = flat
-    else {
-        exn::bail!(ExecError::internal("Expected Decimal128 for DecimalLimbs"));
-    };
-    debug_assert_eq!(actual_scale, scale);
-    let slice = values.as_slice();
-    let count = match &nulls {
+        Ok(Arc::new(
+            goose_vector::cast_vector(&arg, target).map_err(ExecError::from_vector)?,
+        ))
+    }
+}
+
+fn count_from_nulls(nulls: Option<&Bitmap>, n: usize) -> Arc<Vector> {
+    match nulls {
         None => Arc::new(Vector::new_constant(ScalarValue::Int64(1), n)),
         Some(bm) if bm.count_ones() == n => {
             Arc::new(Vector::new_constant(ScalarValue::Int64(1), n))
@@ -795,53 +726,65 @@ fn project_decimal_limbs_raw(
                 nulls: None,
             }))
         }
+    }
+}
+
+fn project_decimal_limbs_raw(
+    arg: &Arc<Vector>,
+    n: usize,
+    scale: i8,
+    is_sum: bool,
+) -> exn::Result<Vec<Arc<Vector>>, ExecError> {
+    let cast = if matches!(arg.data_type(), DataType::Decimal(_, s) if s == scale) {
+        Arc::clone(arg)
+    } else {
+        let target = DataType::Decimal(38, scale);
+        Arc::new(goose_vector::cast_vector(arg, &target).map_err(ExecError::from_vector)?)
     };
+    let FlatVector::Decimal128 {
+        values,
+        scale: actual_scale,
+        nulls,
+        ..
+    } = cast.to_flat()
+    else {
+        exn::bail!(ExecError::internal("Expected Decimal128 for DecimalLimbs"));
+    };
+    debug_assert_eq!(actual_scale, scale);
+    let decimal_col = |values: AlignedBuffer<i128>, scale: i8| {
+        Arc::new(Vector::Flat(FlatVector::Decimal128 {
+            values,
+            precision: 38,
+            scale,
+            nulls: None,
+        }))
+    };
+    let zero_high = || {
+        if n > 0 {
+            Arc::new(Vector::new_constant(ScalarValue::Decimal128(0, 38, 0), n))
+        } else {
+            decimal_col(AlignedBuffer::empty(), 0)
+        }
+    };
+    let slice = values.as_slice();
+    let count = count_from_nulls(nulls.as_ref(), n);
     let radix = WideDecimal::RADIX;
     let all_small = slice
         .iter()
         .enumerate()
         .all(|(i, &v)| nulls.as_ref().is_some_and(|b| !b.is_set(i)) || v.unsigned_abs() < radix);
-    let (low, high) = if nulls.is_none() && all_small {
-        let low = Arc::new(Vector::Flat(FlatVector::Decimal128 {
-            values,
-            precision: 38,
-            scale,
-            nulls: None,
-        }));
-        let high = if n > 0 {
-            Arc::new(Vector::new_constant(ScalarValue::Decimal128(0, 38, 0), n))
-        } else {
-            Arc::new(Vector::Flat(FlatVector::Decimal128 {
-                values: AlignedBuffer::empty(),
-                precision: 38,
-                scale: 0,
-                nulls: None,
-            }))
+    let (low, high) = if all_small {
+        let low = match nulls {
+            None => decimal_col(values, scale),
+            Some(bm) => {
+                let mut lows = MutableBuffer::<i128>::with_capacity(n);
+                for (i, &v) in slice.iter().enumerate() {
+                    lows.push(if bm.is_set(i) { v } else { 0 });
+                }
+                decimal_col(lows.freeze(), scale)
+            }
         };
-        (low, high)
-    } else if all_small {
-        let bm = nulls.as_ref().expect("nulls checked above");
-        let mut lows = MutableBuffer::<i128>::with_capacity(n);
-        for (i, &v) in slice.iter().enumerate() {
-            lows.push(if bm.is_set(i) { v } else { 0 });
-        }
-        let low = Arc::new(Vector::Flat(FlatVector::Decimal128 {
-            values: lows.freeze(),
-            precision: 38,
-            scale,
-            nulls: None,
-        }));
-        let high = if n > 0 {
-            Arc::new(Vector::new_constant(ScalarValue::Decimal128(0, 38, 0), n))
-        } else {
-            Arc::new(Vector::Flat(FlatVector::Decimal128 {
-                values: AlignedBuffer::empty(),
-                precision: 38,
-                scale: 0,
-                nulls: None,
-            }))
-        };
-        (low, high)
+        (low, zero_high())
     } else {
         let r = radix as i128;
         let mut lows = MutableBuffer::<i128>::with_capacity(n);
@@ -859,19 +802,10 @@ fn project_decimal_limbs_raw(
                 highs.push(v / r);
             }
         }
-        let low = Arc::new(Vector::Flat(FlatVector::Decimal128 {
-            values: lows.freeze(),
-            precision: 38,
-            scale,
-            nulls: None,
-        }));
-        let high = Arc::new(Vector::Flat(FlatVector::Decimal128 {
-            values: highs.freeze(),
-            precision: 38,
-            scale: 0,
-            nulls: None,
-        }));
-        (low, high)
+        (
+            decimal_col(lows.freeze(), scale),
+            decimal_col(highs.freeze(), 0),
+        )
     };
     if is_sum {
         Ok(vec![count, low, high])
