@@ -45,11 +45,13 @@ use crate::config::ExecutionConfig;
 use crate::config::ExecutionMode;
 use crate::distributed::DistributedError;
 use crate::distributed::inbox::WorkerInbox;
+use crate::distributed::partition_store::ShufflePartitionStore;
 use crate::distributed::protocol::BucketStat;
 use crate::distributed::protocol::EncodedStageScan;
 use crate::distributed::protocol::IncomingExchangeSpec;
 use crate::distributed::protocol::ObjectStoreShuffleSpec;
 use crate::distributed::protocol::OutgoingExchange;
+use crate::distributed::protocol::RpcLane;
 use crate::distributed::protocol::ScanCreditEndpoint;
 use crate::distributed::protocol::WireMessage;
 use crate::distributed::result_stream::ResultChannel;
@@ -65,12 +67,13 @@ use crate::distributed::transport::TUNNEL_FRAME_REQUEST;
 use crate::distributed::transport::TransferScopes;
 use crate::distributed::transport::TunnelSender;
 use crate::distributed::transport::clear_credit_connections;
+use crate::distributed::transport::data_server::DataFetchServer;
 use crate::distributed::transport::decode_tunnel_frame;
 use crate::distributed::transport::encode_tunnel_frame;
 use crate::distributed::transport::mux::MuxServer;
 use crate::distributed::transport::send_rpc_typed;
 use crate::distributed::transport::send_scan_charge;
-use crate::distributed::transport::start_stage_listener;
+use crate::distributed::transport::start_stage_listener_with_data;
 use crate::distributed::transport::tunnel::PendingCall;
 use crate::distributed::transport::tunnel::TunnelResultChannel;
 use crate::engine::ExchangeStreamOverride;
@@ -97,6 +100,7 @@ type TunnelStageCall = (u64, WireMessage, Option<Arc<PendingCall>>);
 pub struct WorkerTunnelDispatcher {
     stages: Arc<StageSessions<TunnelStageCall>>,
     control: Arc<StageSessions<(u64, WireMessage)>>,
+    data: Arc<StageSessions<(u64, WireMessage)>>,
     active_streams: Arc<Mutex<HashMap<u64, Arc<PendingCall>>>>,
     send_tx: TunnelSender,
     closed: AtomicBool,
@@ -140,9 +144,19 @@ impl WorkerTunnelDispatcher {
             let _ = (tx_ctrl)(frame);
         });
 
+        let st_data = Arc::clone(&state);
+        let sh_data = Arc::clone(&shutdown);
+        let tx_data = Arc::clone(&send_tx);
+        let data = StageSessions::new(1024, stage_threads.clamp(2, 8), move |(call_id, msg)| {
+            let reply = handle_stage_request(msg, &st_data, &sh_data, None);
+            let frame = encode_tunnel_frame(call_id, TUNNEL_FRAME_REPLY, &reply.encode());
+            let _ = (tx_data)(frame);
+        });
+
         Self {
             stages,
             control,
+            data,
             active_streams,
             send_tx,
             closed: AtomicBool::new(false),
@@ -170,7 +184,16 @@ impl WorkerTunnelDispatcher {
                         return Ok(());
                     }
                 };
-                if msg.is_blocking_stage_message() {
+                if msg.lane() == RpcLane::Data {
+                    if self.data.push((call_id, msg)).is_err() {
+                        let reply = WireMessage::error(
+                            ErrorCode::QuotaExceeded,
+                            "Worker data queue is saturated",
+                        );
+                        let out = encode_tunnel_frame(call_id, TUNNEL_FRAME_REPLY, &reply.encode());
+                        let _ = (self.send_tx)(out);
+                    }
+                } else if msg.is_blocking_stage_message() {
                     let stream_rx = if matches!(
                         msg,
                         WireMessage::RunStage {
@@ -222,6 +245,7 @@ impl WorkerTunnelDispatcher {
             rx.close("Control tunnel disconnected".to_owned());
         }
         self.control.close();
+        self.data.close();
         self.stages.close();
     }
 }
@@ -312,6 +336,7 @@ pub(crate) struct WorkerState {
     scan_credits: Mutex<HashMap<u64, Arc<WorkerScanCreditLease>>>,
     observer: Option<FragmentObserver>,
     retained: Arc<crate::distributed::retained::RetainedFrames>,
+    partition_store: Arc<ShufflePartitionStore>,
     slots: Arc<WorkerSlots>,
     cpu_pool: Arc<MorselThreadPool>,
     reads: Arc<super::exchange_stream::RemoteReads>,
@@ -430,6 +455,8 @@ impl WorkerState {
         match self.inbox.job_spill_arbiter(job_id, limit) {
             Some(arbiter) => {
                 self.retained.set_job_arbiter(job_id, arbiter.clone());
+                self.partition_store
+                    .set_job_arbiter(job_id, arbiter.clone());
                 self.memory.child_with_arbiter(limit, arbiter)
             }
             None => self.memory.child(limit),
@@ -570,6 +597,10 @@ impl WorkerNode {
                     config.shuffle_force_spill,
                 ),
             ),
+            partition_store: ShufflePartitionStore::new(
+                shuffle_pool.clone(),
+                config.shuffle_force_spill,
+            ),
             slots: Arc::new(WorkerSlots::new(worker_capacity(
                 config.num_drivers,
                 config.memory_limit_bytes,
@@ -590,7 +621,7 @@ impl WorkerNode {
             Some((listener, _)) => {
                 let st = Arc::clone(&state);
                 let sh = Arc::clone(&shutdown);
-                let handle = start_stage_listener(
+                let handle = start_stage_listener_with_data(
                     listener,
                     Arc::clone(&shutdown),
                     false,
@@ -601,6 +632,7 @@ impl WorkerNode {
                         state.config.exchange_credit_window_bytes,
                     )),
                     Some(transfer_scopes(&state.inbox)),
+                    Some(DataFetchServer::new(Arc::clone(&state.partition_store))),
                     move |msg, socket| {
                         handle_stage_request(msg, &st, &sh, socket.map(ResultChannel::Tcp))
                     },
@@ -617,6 +649,11 @@ impl WorkerNode {
             shutdown,
             handle,
         })
+    }
+
+    /// Returns this worker's unified pull-based shuffle partition store.
+    pub fn partition_store(&self) -> Arc<ShufflePartitionStore> {
+        Arc::clone(&self.state.partition_store)
     }
 
     pub fn instance_id(&self) -> u64 {
@@ -1000,6 +1037,7 @@ fn dispatch_worker_request(
             let profile = state.inbox.shuffle_profile(job_id);
             let drained = state.inbox.clear(job_id);
             state.retained.clear(job_id);
+            state.partition_store.clear_job(job_id);
             state.reads.clear_job_targets(job_id);
             let lease = state.scan_credits.lock().remove(&job_id);
             if drained.is_ok()
@@ -1034,6 +1072,10 @@ fn dispatch_worker_request(
             bucket_id,
             chunk_bytes,
         } => push_remote(state, job_id, exchange_id, bucket_id, chunk_bytes),
+        WireMessage::FetchShuffleChunk { req } => match state.partition_store.fetch_chunks(req) {
+            Ok(resp) => WireMessage::FetchShuffleChunkReply { resp },
+            Err(err) => wire_err(err),
+        },
         WireMessage::ReadCommittedChunk {
             route,
             job,

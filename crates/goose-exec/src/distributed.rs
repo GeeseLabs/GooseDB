@@ -28,9 +28,12 @@ use crate::error::ExecError;
 pub mod cluster;
 #[cfg(test)]
 mod fault_matrix;
+pub mod partition_store;
 pub mod protocol;
+pub mod pull_stream;
 mod result_stream;
 mod retained;
+pub mod runtime_filter_codec;
 pub(crate) mod slots;
 pub use slots::SlotAction;
 pub use slots::worker_capacity;
