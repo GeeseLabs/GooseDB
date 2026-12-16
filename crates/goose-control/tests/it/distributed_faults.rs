@@ -18,9 +18,12 @@
 mod codec {
     use std::sync::Arc;
 
+    use goose_exec::distributed::partition_store::FetchChunkRequest;
+    use goose_exec::distributed::partition_store::FetchChunkResponse;
+    use goose_exec::distributed::partition_store::FetchStatus;
     use goose_exec::distributed::protocol::BufReader;
+    use goose_exec::distributed::protocol::ChunkPayload;
     use goose_exec::distributed::protocol::PROTOCOL_VERSION;
-    use goose_exec::distributed::protocol::ShuffleStreamId;
     use goose_exec::distributed::protocol::WireMessage;
     use goose_ir::DataType;
     use goose_ir::ErrorCode;
@@ -388,11 +391,6 @@ mod codec {
     }
 
     fn sample_messages() -> Vec<WireMessage> {
-        let stream = ShuffleStreamId {
-            job: 9,
-            exchange: 3,
-            producer: 2,
-        };
         let chunk = encode_row_vector_chunk(&[wide_batch()]);
         vec![
             WireMessage::ping(),
@@ -400,63 +398,37 @@ mod codec {
             WireMessage::error(ErrorCode::Timeout, "Job timed out"),
             WireMessage::CancelJob { job_id: u64::MAX },
             WireMessage::ClearJob { job_id: 0 },
-            WireMessage::PushShuffleChunk {
-                job_id: 1,
-                exchange_id: 2,
-                bucket_id: u16::MAX - 1,
-                chunk_bytes: chunk.clone(),
+            WireMessage::OpenDataChannel,
+            WireMessage::OpenDataChannelAck,
+            WireMessage::FetchShuffleChunk {
+                req: FetchChunkRequest {
+                    job_id: 1,
+                    exchange_id: 2,
+                    attempt_id: 3,
+                    partition_id: u16::MAX - 1,
+                    byte_offset: 128,
+                    end_offset: 1 << 20,
+                    max_bytes: 65_536,
+                    wait_ms: 10,
+                    pipelined: true,
+                },
             },
-            WireMessage::PushShuffleChunk {
-                job_id: 1,
-                exchange_id: 2,
-                bucket_id: 0,
-                chunk_bytes: Vec::new(),
+            WireMessage::FetchShuffleChunkReply {
+                resp: FetchChunkResponse {
+                    status: FetchStatus::MoreData,
+                    next_offset: chunk.len() as u64,
+                    chunks: vec![
+                        ChunkPayload::from(chunk.clone()),
+                        ChunkPayload::from(Vec::new()),
+                    ],
+                },
             },
-            WireMessage::MuxStreamOpen {
-                receiver: 4,
-                stream,
-                producers: 8,
-            },
-            WireMessage::MuxShuffleChunk {
-                stream,
-                sequence: 17,
-                bucket: 5,
-                bytes: chunk.clone(),
-            },
-            WireMessage::MuxStreamReset {
-                stream,
-                code: ErrorCode::MemoryLimitExceeded,
-            },
-            WireMessage::MuxGrantCredit {
-                stream,
-                credit_bytes: 1 << 20,
-                acked_seq: 16,
-            },
-            WireMessage::ReadCommittedChunks {
-                route: Some((1, 2, 3)),
-                job: 4,
-                keys: vec![(1, 2, 3), (4, 5, 6)],
-                feedback: None,
-            },
-            WireMessage::RestoreExchangeChunks {
-                job_id: 1,
-                exchange_id: 2,
-                chunks: vec![(0, chunk.clone()), (1, Vec::new())],
-            },
-            WireMessage::ExchangeChunks {
-                chunks: vec![(3, chunk)],
-                more: true,
-            },
-            WireMessage::OpenStreamExchange {
-                job_id: 1,
-                exchange_id: 2,
-                expected_producers: 3,
-                credit_window_bytes: 4,
-            },
-            WireMessage::FinishShuffleStream {
-                job_id: 1,
-                exchange_id: 2,
-                producer_id: 3,
+            WireMessage::FetchShuffleChunkReply {
+                resp: FetchChunkResponse {
+                    status: FetchStatus::Eof,
+                    next_offset: 0,
+                    chunks: vec![ChunkPayload::from(chunk)],
+                },
             },
             WireMessage::ChargeScanBytes {
                 job_id: 1,

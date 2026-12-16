@@ -74,7 +74,7 @@ impl Layouts {
                 found
             });
             let live = if follows { pipeline.take() } else { None };
-            Coordinator::run_and_record_exchange(input, id, partition, &[], live, None, env)?;
+            Coordinator::run_and_record_exchange(input, id, partition, &[], live, env)?;
             Ok(())
         })
     }

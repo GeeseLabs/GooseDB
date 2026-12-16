@@ -29,7 +29,6 @@ use parking_lot::Mutex;
 
 use super::CONNECT_TIMEOUT;
 use super::MAX_FRAME_BYTES;
-use super::RpcTiming;
 use super::client::ResultReceiver;
 use crate::distributed::DistributedError;
 use crate::distributed::protocol::WireMessage;
@@ -259,7 +258,7 @@ impl TunnelSession {
     /// Sends a `WireMessage::ping()` over the tunnel and waits for `WireMessage::Pong`.
     pub(super) fn probe(&self, addr: &str) -> exn::Result<(), DistributedError> {
         let payload = WireMessage::ping().encode();
-        let (reply, _) = self.call_rpc(addr, &payload, CONNECT_TIMEOUT, None, None)?;
+        let reply = self.call_rpc(addr, &payload, CONNECT_TIMEOUT, None, None)?;
         match reply {
             WireMessage::Pong { .. } => Ok(()),
             WireMessage::Error {
@@ -286,7 +285,7 @@ impl TunnelSession {
         timeout: Duration,
         mut output: Option<ResultReceiver<'_>>,
         receive_pool: Option<&Arc<crate::MemoryPool>>,
-    ) -> exn::Result<(WireMessage, RpcTiming), DistributedError> {
+    ) -> exn::Result<WireMessage, DistributedError> {
         if payload.len() > MAX_FRAME_BYTES {
             exn::bail!(DistributedError::transport(format!(
                 "Worker {addr}: RPC frame exceeds {MAX_FRAME_BYTES} bytes"
@@ -314,7 +313,6 @@ impl TunnelSession {
             call_id,
         };
 
-        let started = Instant::now();
         let frame = encode_tunnel_frame(call_id, TUNNEL_FRAME_REQUEST, payload);
         if !(self.send_tx)(frame) {
             exn::bail!(DistributedError::transport(format!(
@@ -354,15 +352,7 @@ impl TunnelSession {
             let reply = WireMessage::decode(&raw)
                 .map_err(|e| super::client::prefix_worker_error(addr, e))?;
             let WireMessage::StageResultBatch { bytes } = reply else {
-                let rpc_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                return Ok((
-                    reply,
-                    RpcTiming {
-                        rpc_ns,
-                        reused: true,
-                        kernel_rtt_ns: None,
-                    },
-                ));
+                return Ok(reply);
             };
             let Some(receiver) = output.as_mut() else {
                 exn::bail!(DistributedError::data_corruption(

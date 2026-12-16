@@ -31,15 +31,75 @@ fn optional_fields_reject_invalid_presence_bytes() {
 
 #[test]
 fn owned_committed_response_keeps_its_socket_buffer_through_forwarding() {
-    let frame = vec![60, 3, 0, 0, 0, 11, 13, 17];
-    let original_body = frame[5..].as_ptr();
-    let message = WireMessage::decode_owned(frame).unwrap();
+    // 1. StageResultBatch keeps the socket buffer pointer intact through clone/payload_parts.
+    let result_frame = vec![WireMessage::RESULT_BATCH_TAG, 3, 0, 0, 0, 11, 13, 17];
+    let original_body = result_frame[5..].as_ptr();
+    let message = WireMessage::decode_owned(result_frame).unwrap();
     let forwarded = message.clone();
     drop(message);
     let (header, body) = forwarded.payload_parts();
-    assert_eq!(header, [60, 3, 0, 0, 0]);
+    assert_eq!(header, [WireMessage::RESULT_BATCH_TAG, 3, 0, 0, 0]);
     assert_eq!(body, [11, 13, 17]);
     assert_eq!(body.as_ptr(), original_body);
+
+    // 2. FetchShuffleChunkReply slices each returned chunk directly from the socket buffer.
+    let mut fetch_frame = Vec::new();
+    fetch_frame.push(WireMessage::FETCH_SHUFFLE_CHUNK_REPLY_TAG);
+    fetch_frame.extend_from_slice(&42u64.to_le_bytes()); // next_offset
+    fetch_frame.push(0); // FetchStatus::Data
+    fetch_frame.extend_from_slice(&2u32.to_le_bytes()); // 2 chunks
+    fetch_frame.extend_from_slice(&3u32.to_le_bytes());
+    let chunk0_off = fetch_frame.len();
+    fetch_frame.extend_from_slice(&[11, 13, 17]);
+    fetch_frame.extend_from_slice(&2u32.to_le_bytes());
+    let chunk1_off = fetch_frame.len();
+    fetch_frame.extend_from_slice(&[19, 23]);
+    let ptr0 = fetch_frame[chunk0_off..].as_ptr();
+    let ptr1 = fetch_frame[chunk1_off..].as_ptr();
+    let WireMessage::FetchShuffleChunkReply { resp } =
+        WireMessage::decode_owned(fetch_frame).unwrap()
+    else {
+        panic!("expected FetchShuffleChunkReply");
+    };
+    assert_eq!(resp.next_offset, 42);
+    assert_eq!(resp.chunks.len(), 2);
+    assert_eq!(&*resp.chunks[0], &[11, 13, 17]);
+    assert_eq!(&*resp.chunks[1], &[19, 23]);
+    assert_eq!(resp.chunks[0].as_ptr(), ptr0);
+    assert_eq!(resp.chunks[1].as_ptr(), ptr1);
+
+    // 3. FetchShuffleBatchReply slices chunks across multiple responses from the socket buffer.
+    let mut batch_frame = Vec::new();
+    batch_frame.push(WireMessage::FETCH_SHUFFLE_BATCH_REPLY_TAG);
+    batch_frame.extend_from_slice(&2u32.to_le_bytes()); // 2 responses
+    // resp 0: 1 chunk
+    batch_frame.extend_from_slice(&100u64.to_le_bytes());
+    batch_frame.push(1); // FetchStatus::Eof
+    batch_frame.extend_from_slice(&1u32.to_le_bytes());
+    batch_frame.extend_from_slice(&3u32.to_le_bytes());
+    let b0_off = batch_frame.len();
+    batch_frame.extend_from_slice(&[29, 31, 37]);
+    // resp 1: 0 chunks, then 1 chunk in resp 2? Just test 1 chunk in resp 1 as well.
+    batch_frame.extend_from_slice(&200u64.to_le_bytes());
+    batch_frame.push(0); // FetchStatus::MoreData
+    batch_frame.extend_from_slice(&1u32.to_le_bytes());
+    batch_frame.extend_from_slice(&2u32.to_le_bytes());
+    let b1_off = batch_frame.len();
+    batch_frame.extend_from_slice(&[41, 43]);
+    let b0_ptr = batch_frame[b0_off..].as_ptr();
+    let b1_ptr = batch_frame[b1_off..].as_ptr();
+    let WireMessage::FetchShuffleBatchReply { resps } =
+        WireMessage::decode_owned(batch_frame).unwrap()
+    else {
+        panic!("expected FetchShuffleBatchReply");
+    };
+    assert_eq!(resps.len(), 2);
+    assert_eq!(resps[0].next_offset, 100);
+    assert_eq!(&*resps[0].chunks[0], &[29, 31, 37]);
+    assert_eq!(resps[0].chunks[0].as_ptr(), b0_ptr);
+    assert_eq!(resps[1].next_offset, 200);
+    assert_eq!(&*resps[1].chunks[0], &[41, 43]);
+    assert_eq!(resps[1].chunks[0].as_ptr(), b1_ptr);
 }
 
 #[test]
@@ -754,81 +814,36 @@ mod scan_projection_tests {
     }
 
     #[test]
-    fn shuffle_mux_tags_roundtrip_all_stream_fields() {
-        use WireMessage::*;
+    fn round_trips_pull_shuffle_and_data_lane_wire_messages() {
+        use crate::distributed::partition_store::FetchChunkRequest;
+        use crate::distributed::partition_store::FetchChunkResponse;
+        use crate::distributed::partition_store::FetchStatus;
 
-        use crate::distributed::protocol::ShuffleStreamId;
-        let stream = ShuffleStreamId {
-            job: u64::MAX,
-            exchange: 300,
-            producer: 257,
-        };
-        let messages = [
-            OpenShuffleMux,
-            OpenShuffleMuxAck,
-            MuxStreamOpen {
-                receiver: 0,
-                stream,
-                producers: 3,
-            },
-            MuxShuffleChunk {
-                stream,
-                sequence: 900,
-                bucket: 17,
-                bytes: vec![4, 3, 2, 1],
-            },
-            MuxStreamFinish {
-                stream,
-                sequence: 901,
-            },
-            MuxStreamAbort { stream },
-            MuxGrantCredit {
-                stream,
-                credit_bytes: 10_000,
-                acked_seq: 901,
-            },
-            MuxStreamFinishAck { stream },
-            MuxStreamReset {
-                stream,
-                code: goose_ir::ErrorCode::Cancelled,
-            },
-            MuxPing,
-            MuxPong,
-        ];
-        for (tag, msg) in (65..=75).zip(messages) {
-            let bytes = msg.encode();
-            assert_eq!(bytes[0], tag);
-            assert_eq!(WireMessage::decode(&bytes).unwrap().encode(), bytes);
-        }
-    }
-
-    #[test]
-    fn round_trips_exchange_v2_wire_messages() {
         let msgs = vec![
-            WireMessage::OpenStreamExchange {
-                job_id: 99,
-                exchange_id: 7,
-                expected_producers: 4,
-                credit_window_bytes: 32 * 1024 * 1024,
+            WireMessage::OpenDataChannel,
+            WireMessage::OpenDataChannelAck,
+            WireMessage::FetchShuffleChunk {
+                req: FetchChunkRequest {
+                    job_id: 99,
+                    exchange_id: 7,
+                    attempt_id: 42,
+                    partition_id: 3,
+                    byte_offset: 128,
+                    end_offset: 4096,
+                    max_bytes: 65_536,
+                    wait_ms: 10,
+                    pipelined: true,
+                },
             },
-            WireMessage::FinishShuffleStream {
-                job_id: 99,
-                exchange_id: 7,
-                producer_id: 2,
-            },
-            WireMessage::PushShuffleBackpressure { retry_micros: 500 },
-            WireMessage::TakeExchangeChunks {
-                job_id: 99,
-                exchange_id: 7,
-                max_bytes: 8 << 20,
-            },
-            WireMessage::ExchangeChunks {
-                chunks: vec![(3, vec![1, 2, 3]), (17, vec![4, 5])],
-                more: true,
-            },
-            WireMessage::ExchangeChunks {
-                chunks: vec![],
-                more: false,
+            WireMessage::FetchShuffleChunkReply {
+                resp: FetchChunkResponse {
+                    status: FetchStatus::MoreData,
+                    next_offset: 256,
+                    chunks: vec![
+                        ChunkPayload::from(vec![1, 2, 3]),
+                        ChunkPayload::from(vec![4, 5]),
+                    ],
+                },
             },
         ];
         for msg in msgs {
@@ -1085,6 +1100,7 @@ fn exchange_membership_keeps_its_admitted_width_through_both_wire_hops() {
             peak_memory_bytes: 0,
             effective_memory_limit_bytes: Some(128 << 20),
             bucket_stats: stats,
+            partition_table: None,
         };
         let encoded = msg.encode();
         if last != Some(i64::MAX) {
@@ -1254,51 +1270,9 @@ fn claimed_collection_counts_reserve_at_most_the_remaining_payload() {
     union.resize(1004, 0xFF);
     assert!(decode_physical_plan(&mut BufReader::new(&union)).is_err());
 
-    // Fixed-width chunk keys are 18 bytes each; a count the payload cannot hold is rejected.
-    let keys = vec![(3, 1, 7), (3, 2, 8)];
-    let fb = crate::distributed::protocol::PeerLinkFeedback {
-        min_rtt_ns: 2_100_000,
-        wire_bytes: 524_288,
-        xfer_ns: 4_200_000,
-        age_ns: 500_000,
-        consumer_incast_bps: 720_000_000,
-    };
-    let encoded = WireMessage::ReadCommittedChunks {
-        route: None,
-        job: 9,
-        keys: keys.clone(),
-        feedback: Some(fb),
-    }
-    .encode();
-    let WireMessage::ReadCommittedChunks {
-        keys: decoded,
-        feedback: decoded_fb,
-        ..
-    } = WireMessage::decode(&encoded).unwrap()
-    else {
-        unreachable!()
-    };
-    assert_eq!(decoded, keys);
-    assert_eq!(decoded_fb, Some(fb));
-    let single = WireMessage::ReadCommittedChunk {
-        route: Some((4, 1, 2)),
-        job: 9,
-        attempt: 3,
-        bucket: 1,
-        seq: 7,
-        feedback: Some(fb),
-    }
-    .encode();
-    let WireMessage::ReadCommittedChunk {
-        feedback: single_fb,
-        ..
-    } = WireMessage::decode(&single).unwrap()
-    else {
-        unreachable!()
-    };
-    assert_eq!(single_fb, Some(fb));
-    let mut forged = vec![83u8, 0];
-    forged.extend_from_slice(&9u64.to_le_bytes());
+    // Forged FetchShuffleChunkReply chunk count exceeding remaining bytes is rejected.
+    let mut forged = vec![93u8, 0];
+    forged.extend_from_slice(&0u64.to_le_bytes());
     forged.extend_from_slice(&100u32.to_le_bytes());
     forged.resize(forged.len() + 100, 0);
     assert!(WireMessage::decode(&forged).is_err());
@@ -1333,6 +1307,7 @@ fn empty_membership_range_ignores_a_forged_ring_capacity() {
             digest: 0,
             output: None,
         }],
+        partition_table: None,
     };
     let mut encoded = msg.encode();
     // min, max, mask and a zero ring capacity: an empty range sends no words.
@@ -1538,6 +1513,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
             digest: 0,
             output: None,
         }],
+        partition_table: None,
     };
     let WireMessage::StageResult { bucket_stats, .. } =
         WireMessage::decode(&resp.encode()).unwrap()
@@ -1563,6 +1539,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
         peak_memory_bytes: 0,
         effective_memory_limit_bytes: None,
         bucket_stats,
+        partition_table: None,
     };
 
     // read_bucket_stats rejects > MAX_FILTER_KEYS entries.
@@ -1945,6 +1922,7 @@ fn explicit_bloom_memberships_round_trip_untruncated_with_several_scan_sets() {
             digest: 0,
             output: None,
         }],
+        partition_table: None,
     };
     let WireMessage::StageResult {
         mut bucket_stats, ..

@@ -30,6 +30,8 @@
 //!   offsets.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
@@ -126,6 +128,16 @@ pub struct FetchChunkRequest {
     pub max_bytes: u32,
     /// Optional bounded wait (ms) when the producer is still active (pipelined-over-pull).
     pub wait_ms: u32,
+    /// True when the consumer is pulling from a concurrently executing producer stage whose
+    /// attempt may not yet be registered or sealed.
+    pub pipelined: bool,
+}
+
+/// Spill telemetry returned when appending an encoded shuffle wire chunk.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpillWriteOutcome {
+    pub spilled_bytes: u64,
+    pub created_file: bool,
 }
 
 /// Response returned by `ShufflePartitionStore::fetch_chunks` and `FetchShuffleChunk` RPCs.
@@ -458,6 +470,94 @@ impl ExchangeDirectory {
         })
     }
 
+    /// Plans full-partition and exact byte-range skew-split fetch slices for one consumer worker.
+    ///
+    /// Each `(partition_id, slice_idx, slice_count)` entry in `skew_splits` deterministically
+    /// slices each producer's non-empty partition byte range `[0, total)` into disjoint contiguous
+    /// intervals `[j * total / k, (j + 1) * total / k)` so every chunk belongs to exactly one
+    /// slice with zero duplicates and zero dropped rows.
+    pub fn plan_worker_slices_with_skew(
+        &self,
+        assigned_partitions: &[u16],
+        skew_splits: &[(u16, u16, u16)],
+        worker_id: u32,
+        include_unsealed: bool,
+    ) -> Vec<PartitionByteSlice> {
+        let mut slices = self.plan_worker_slices(assigned_partitions, worker_id, include_unsealed);
+        let producer_count = self.entries.len();
+        if producer_count == 0 || skew_splits.is_empty() {
+            return slices;
+        }
+        let shift = (worker_id as usize) % producer_count;
+        for offset in 0..producer_count {
+            let entry = &self.entries[(shift + offset) % producer_count];
+            let addr = &self.producer_addrs[entry.addr_idx as usize];
+            for &(partition_id, slice_idx, slice_count) in skew_splits {
+                let k = u128::from(slice_count.max(1));
+                let j = u128::from(slice_idx).min(k.saturating_sub(1));
+                let Some(&bytes) = entry.partition_bytes.get(usize::from(partition_id)) else {
+                    continue;
+                };
+                if bytes == 0 {
+                    continue;
+                }
+                let total = u128::from(bytes);
+                let start = (total * j / k) as u64;
+                let end = (total * (j + 1) / k) as u64;
+                if start < end {
+                    slices.push(PartitionByteSlice {
+                        exchange_id: self.exchange_id,
+                        attempt_id: entry.attempt_id,
+                        producer_id: entry.producer_id,
+                        producer_addr: addr.clone(),
+                        partition_id,
+                        start_offset: start,
+                        end_offset: end,
+                    });
+                }
+            }
+        }
+        slices
+    }
+
+    /// Replaces one producer entry after fragment replay onto a surviving worker.
+    pub fn replace_producer(
+        &mut self,
+        producer_id: u32,
+        addr: String,
+        table: CompactPartitionTable,
+    ) {
+        let addr_idx = match self.producer_addrs.iter().position(|a| a == &addr) {
+            Some(idx) => idx as u32,
+            None => {
+                let idx = self.producer_addrs.len() as u32;
+                self.producer_addrs.push(addr);
+                idx
+            }
+        };
+        let mut partition_bytes = table.partition_bytes;
+        partition_bytes.resize(usize::from(self.num_partitions), 0);
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.producer_id == producer_id)
+        {
+            entry.attempt_id = table.attempt_id;
+            entry.addr_idx = addr_idx;
+            entry.total_rows = table.total_rows;
+            entry.partition_bytes = partition_bytes;
+        } else {
+            self.entries.push(ProducerPartitionEntry {
+                producer_id,
+                attempt_id: table.attempt_id,
+                addr_idx,
+                total_rows: table.total_rows,
+                partition_bytes,
+            });
+            self.entries.sort_by_key(|e| e.producer_id);
+        }
+    }
+
     /// Plans full-partition fetch slices for `assigned_partitions` on `worker_id`, rotating
     /// producers by `worker_id` (local producer first) to prevent N-to-1 incast.
     pub fn plan_worker_slices(
@@ -613,6 +713,8 @@ impl AsRef<[u8]> for ChargedWireBytes {
 struct OwnedSpan {
     bytes: Vec<u8>,
     _reservation: MemoryReservation,
+    // Dropped after `_reservation` so freed bytes are visible before waking waiting replays.
+    _replay_guard: ReplayActiveGuard,
 }
 
 struct SpanSlice {
@@ -623,6 +725,14 @@ struct SpanSlice {
 impl AsRef<[u8]> for SpanSlice {
     fn as_ref(&self) -> &[u8] {
         &self.span.bytes[self.range.clone()]
+    }
+}
+
+struct SharedVec(Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for SharedVec {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
     }
 }
 
@@ -668,7 +778,7 @@ type SpilledReadGroup = (Arc<dyn SpillFileReader>, Vec<(usize, usize, usize)>);
 
 #[derive(Default)]
 struct PartitionState {
-    chunks: Vec<PartitionChunk>,
+    chunks: VecDeque<PartitionChunk>,
     total_bytes: u64,
     readable_bytes: u64,
     pending_spill_count: usize,
@@ -683,7 +793,7 @@ impl PartitionState {
         if is_pending {
             self.pending_spill_count += 1;
         }
-        self.chunks.push(PartitionChunk {
+        self.chunks.push_back(PartitionChunk {
             byte_offset: offset,
             byte_len: stride,
             loc,
@@ -694,6 +804,23 @@ impl PartitionState {
         }
         offset
     }
+
+    /// Drops already-consumed prefix chunks (`chunk_end <= offset`) on a single-consumer
+    /// pipelined attempt and returns `true` if any hot memory was freed.
+    fn reclaim_consumed_before(&mut self, offset: u64) -> bool {
+        let mut freed = false;
+        while let Some(front) = self.chunks.front() {
+            let chunk_end = front.byte_offset.saturating_add(u64::from(front.byte_len));
+            if chunk_end <= offset {
+                let dropped = self.chunks.pop_front().expect("checked front");
+                drop(dropped);
+                freed = true;
+            } else {
+                break;
+            }
+        }
+        freed
+    }
 }
 
 struct AttemptPartitions {
@@ -701,13 +828,16 @@ struct AttemptPartitions {
     attempt_id: u64,
     producer_id: u32,
     num_partitions: u16,
+    consume_once: bool,
     partitions: Vec<Mutex<PartitionState>>,
+    completion: Mutex<Option<Arc<Vec<u8>>>>,
     ready_cv: Condvar,
     wait_mu: Mutex<()>,
     sealed: AtomicBool,
     aborted: Mutex<Option<DistributedError>>,
     total_rows: AtomicU64,
     cancelled: Arc<AtomicBool>,
+    spill: Option<Arc<dyn SpillRuntime>>,
 }
 
 impl AttemptPartitions {
@@ -716,7 +846,9 @@ impl AttemptPartitions {
         attempt_id: u64,
         producer_id: u32,
         num_partitions: u16,
+        consume_once: bool,
         cancelled: Arc<AtomicBool>,
+        spill: Option<Arc<dyn SpillRuntime>>,
     ) -> Self {
         let count = usize::from(num_partitions.max(1));
         Self {
@@ -724,13 +856,16 @@ impl AttemptPartitions {
             attempt_id,
             producer_id,
             num_partitions: num_partitions.max(1),
+            consume_once,
             partitions: (0..count).map(|_| Mutex::default()).collect(),
+            completion: Mutex::new(None),
             ready_cv: Condvar::new(),
             wait_mu: Mutex::new(()),
             sealed: AtomicBool::new(false),
             aborted: Mutex::new(None),
             total_rows: AtomicU64::new(0),
             cancelled,
+            spill,
         }
     }
 
@@ -765,6 +900,27 @@ struct SpillShardState {
 struct ReplayWaiters {
     users: Mutex<usize>,
     changed: Condvar,
+}
+
+struct ReplayActiveGuard {
+    waiters: Arc<ReplayWaiters>,
+}
+
+impl ReplayActiveGuard {
+    fn acquire(waiters: &Arc<ReplayWaiters>) -> Self {
+        *waiters.users.lock() += 1;
+        Self {
+            waiters: Arc::clone(waiters),
+        }
+    }
+}
+
+impl Drop for ReplayActiveGuard {
+    fn drop(&mut self) {
+        let mut users = self.waiters.users.lock();
+        *users = users.saturating_sub(1);
+        self.waiters.changed.notify_all();
+    }
 }
 
 struct ReplayLease {
@@ -803,20 +959,28 @@ impl ShuffleAttemptWriter {
         self.attempt.total_rows.fetch_add(rows, Ordering::Relaxed);
     }
 
-    /// Appends one encoded wire chunk to `partition_id`.
-    ///
-    /// Hot chunks stay in worker shuffle memory and immediately advance the pipelined-over-pull
-    /// readable watermark; when memory crosses the soft threshold (50% of the worker shuffle pool)
-    /// or `force_spill` is enabled, chunks seamlessly spill to a bounded coalesced shard writer
-    /// backed by `SpillRuntime` (`DiskSpillRuntime`, `ObjectStoreSpillRuntime`, or
-    /// `TieredSpillRuntime`).
-    ///
-    /// Returns bytes written to spill storage (`0` if kept hot in memory).
+    /// Appends one encoded wire chunk to `partition_id` and returns spill bytes written (`0` if
+    /// kept hot in memory).
     pub fn append_wire(
         &self,
         partition_id: u16,
         bytes: Arc<Vec<u8>>,
     ) -> Result<u64, DistributedError> {
+        self.append_wire_outcome(partition_id, bytes)
+            .map(|o| o.spilled_bytes)
+    }
+
+    /// Appends one encoded wire chunk to `partition_id`, returning both spilled bytes and whether
+    /// a new spill shard file was created.
+    ///
+    /// On a `consume_once` pipelined-over-pull attempt without a spill runtime, if the worker
+    /// shuffle pool is temporarily full (and the chunk itself fits within the pool ceiling),
+    /// waits cooperatively until the consumer drains earlier hot chunks and frees space.
+    pub fn append_wire_outcome(
+        &self,
+        partition_id: u16,
+        bytes: Arc<Vec<u8>>,
+    ) -> Result<SpillWriteOutcome, DistributedError> {
         self.attempt.check_open()?;
         let p_idx = usize::from(partition_id);
         if p_idx >= self.attempt.partitions.len() {
@@ -828,35 +992,60 @@ impl ShuffleAttemptWriter {
         let wire_len = u32::try_from(bytes.len())
             .map_err(|_| DistributedError::internal("Encoded shuffle chunk exceeds 4 GiB limit"))?;
         let force_spill = self.store.force_spill && self.spill.is_some();
+        let cap = bytes.capacity();
         let mut mem_err = None;
         if !force_spill {
-            let mut reservation =
-                MemoryReservation::new(Some(self.store.pool.clone()), "ShufflePartitionHotChunk");
-            match reservation.try_grow(bytes.capacity()) {
-                Ok(())
-                    if self.spill.is_none()
-                        || self.store.pool.reserved_bytes()
-                            <= self.store.pool.limit_bytes() / 2 =>
-                {
-                    let payload = ChunkPayload::from_owner(ChargedWireBytes {
-                        bytes,
-                        _reservation: reservation,
-                    });
-                    let mut part = self.attempt.partitions[p_idx].lock();
-                    self.attempt.check_open()?;
-                    let prev_readable = part.readable_bytes;
-                    part.push_chunk(wire_len, ChunkLoc::HotWire(payload));
-                    let advanced = part.readable_bytes > prev_readable;
-                    drop(part);
-                    if advanced {
-                        self.attempt.notify_waiters();
+            loop {
+                self.attempt.check_open()?;
+                let mut reservation = MemoryReservation::new(
+                    Some(self.store.pool.clone()),
+                    "ShufflePartitionHotChunk",
+                );
+                match reservation.try_grow(cap) {
+                    Ok(())
+                        if self.spill.is_none()
+                            || self.store.pool.reserved_bytes()
+                                <= self.store.pool.limit_bytes() / 2 =>
+                    {
+                        let payload = ChunkPayload::from_owner(ChargedWireBytes {
+                            bytes,
+                            _reservation: reservation,
+                        });
+                        let mut part = self.attempt.partitions[p_idx].lock();
+                        self.attempt.check_open()?;
+                        let prev_readable = part.readable_bytes;
+                        part.push_chunk(wire_len, ChunkLoc::HotWire(payload));
+                        let advanced = part.readable_bytes > prev_readable;
+                        drop(part);
+                        if advanced {
+                            self.attempt.notify_waiters();
+                        }
+                        return Ok(SpillWriteOutcome::default());
                     }
-                    return Ok(0);
-                }
-                Ok(()) => drop(reservation),
-                Err(err) => {
-                    drop(reservation);
-                    mem_err = Some(err);
+                    Ok(()) => {
+                        drop(reservation);
+                        break;
+                    }
+                    Err(err) => {
+                        drop(reservation);
+                        if self.attempt.consume_once
+                            && self.spill.is_none()
+                            && cap <= self.store.pool.limit_bytes()
+                        {
+                            // Wait for the live pipelined consumer to drain already-emitted hot
+                            // chunks and release shuffle pool memory.
+                            let mut guard = self.store.space_mu.lock();
+                            self.attempt.check_open()?;
+                            let wait = QueryDeadline::current().cap(Duration::from_millis(5));
+                            if wait.is_zero() {
+                                return Err(DistributedError::cancelled("Query deadline expired"));
+                            }
+                            self.store.space_cv.wait_for(&mut guard, wait);
+                            continue;
+                        }
+                        mem_err = Some(err);
+                        break;
+                    }
                 }
             }
         }
@@ -867,15 +1056,17 @@ impl ShuffleAttemptWriter {
         };
 
         let shard_idx = p_idx % self.shards.len();
-        let (chunk_idx, spilled_bytes) = {
+        let (chunk_idx, spilled_bytes, created_file) = {
             let mut shard = self.shards[shard_idx].lock();
             self.attempt.check_open()?;
+            let mut created = false;
             if shard.writer.is_none() {
                 shard.writer = Some(
                     spill
                         .create_spill_file("exchange")
                         .map_err(|e| DistributedError::from_io_value(&e))?,
                 );
+                created = true;
             }
             let writer = shard.writer.as_mut().expect("opened shard spill writer");
             let written = writer
@@ -883,7 +1074,7 @@ impl ShuffleAttemptWriter {
                 .map_err(|e| DistributedError::from_io_value(&e))?;
             let idx = shard.chunk_count;
             shard.chunk_count += 1;
-            (idx, written)
+            (idx, written, created)
         };
 
         let mut part = self.attempt.partitions[p_idx].lock();
@@ -895,7 +1086,10 @@ impl ShuffleAttemptWriter {
                 chunk_idx,
             },
         );
-        Ok(spilled_bytes)
+        Ok(SpillWriteOutcome {
+            spilled_bytes,
+            created_file,
+        })
     }
 
     /// Stores a local [`RowVector`] zero-copy for same-worker consumers when memory stays below
@@ -921,12 +1115,8 @@ impl ShuffleAttemptWriter {
         if self.store.pool.reserved_bytes() >= cap {
             return Ok(false);
         }
-        let mut wire_charge =
+        let wire_charge =
             MemoryReservation::new(Some(self.store.pool.clone()), "ShufflePartitionLocalEncode");
-        let bound = goose_vector::GooseFrame::encode_workspace_bound(batch).saturating_add(8);
-        if wire_charge.try_grow(bound).is_err() || self.store.pool.reserved_bytes() > cap {
-            return Ok(false);
-        }
         let compact = batch.compact();
         let Ok(row_charge) = crate::spill_buffer::charge_batch(
             &compact,
@@ -964,6 +1154,16 @@ impl ShuffleAttemptWriter {
     /// watermark to EOF, wakes waiting pipelined consumers, and returns the compact `P x 8B`
     /// [`CompactPartitionTable`].
     pub fn seal(mut self) -> Result<CompactPartitionTable, DistributedError> {
+        match self.seal_inner() {
+            Ok(table) => Ok(table),
+            Err(err) => {
+                self.abort(err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    fn seal_inner(&mut self) -> Result<CompactPartitionTable, DistributedError> {
         self.attempt.check_open()?;
         let mut sealed_readers: Vec<Option<Arc<dyn SpillFileReader>>> =
             Vec::with_capacity(self.shards.len());
@@ -1025,8 +1225,16 @@ impl ShuffleAttemptWriter {
     pub fn abort(mut self, err: DistributedError) {
         self.finished = true;
         self.shards.clear();
+        if self.attempt.consume_once {
+            self.store
+                .aborted_attempts
+                .lock()
+                .insert((self.attempt.job_id, self.attempt.attempt_id), err.clone());
+        }
         *self.attempt.aborted.lock() = Some(err);
         self.attempt.notify_waiters();
+        self.store.notify_attempt_change();
+        self.store.notify_space();
         self.store
             .discard_attempt(self.attempt.job_id, self.attempt.attempt_id);
     }
@@ -1036,14 +1244,24 @@ impl Drop for ShuffleAttemptWriter {
     fn drop(&mut self) {
         if !self.finished {
             self.shards.clear();
-            let mut aborted = self.attempt.aborted.lock();
-            if aborted.is_none() {
-                *aborted = Some(DistributedError::cancelled(
-                    "Shuffle producer attempt dropped before sealing",
-                ));
+            let err = {
+                let mut aborted = self.attempt.aborted.lock();
+                if aborted.is_none() {
+                    *aborted = Some(DistributedError::cancelled(
+                        "Shuffle producer attempt dropped before sealing",
+                    ));
+                }
+                aborted.clone().expect("populated above")
+            };
+            if self.attempt.consume_once {
+                self.store
+                    .aborted_attempts
+                    .lock()
+                    .insert((self.attempt.job_id, self.attempt.attempt_id), err);
             }
-            drop(aborted);
             self.attempt.notify_waiters();
+            self.store.notify_attempt_change();
+            self.store.notify_space();
             self.store
                 .discard_attempt(self.attempt.job_id, self.attempt.attempt_id);
         }
@@ -1055,6 +1273,11 @@ pub struct ShufflePartitionStore {
     pool: Arc<MemoryPool>,
     force_spill: bool,
     attempts: Mutex<HashMap<(u64, u64), Arc<AttemptPartitions>>>,
+    aborted_attempts: Mutex<HashMap<(u64, u64), DistributedError>>,
+    cancelled_jobs: Mutex<HashSet<u64>>,
+    attempt_cv: Condvar,
+    space_mu: Mutex<()>,
+    space_cv: Condvar,
     job_arbiters: Mutex<HashMap<u64, Arc<SpillArbiter>>>,
     replays: Arc<ReplayWaiters>,
 }
@@ -1066,9 +1289,73 @@ impl ShufflePartitionStore {
             pool,
             force_spill,
             attempts: Mutex::default(),
+            aborted_attempts: Mutex::default(),
+            cancelled_jobs: Mutex::default(),
+            attempt_cv: Condvar::new(),
+            space_mu: Mutex::new(()),
+            space_cv: Condvar::new(),
             job_arbiters: Mutex::default(),
             replays: Arc::default(),
         })
+    }
+
+    fn notify_attempt_change(&self) {
+        let _guard = self.attempts.lock();
+        self.attempt_cv.notify_all();
+    }
+
+    fn notify_space(&self) {
+        let _guard = self.space_mu.lock();
+        self.space_cv.notify_all();
+    }
+
+    /// Returns whether `force_spill` is enabled on this store.
+    pub fn force_spill(&self) -> bool {
+        self.force_spill
+    }
+
+    /// Returns `true` if `(job_id, attempt_id)` is currently hosted locally on this worker.
+    pub fn has_attempt(&self, job_id: u64, attempt_id: u64) -> bool {
+        self.attempts.lock().contains_key(&(job_id, attempt_id))
+    }
+
+    /// Marks `job_id` open for pipelined pull waits.
+    pub fn open_job(&self, job_id: u64) {
+        self.cancelled_jobs.lock().remove(&job_id);
+    }
+
+    /// Cancels `job_id`, waking any waiting pipelined producers and consumers immediately.
+    pub fn cancel_job(&self, job_id: u64) {
+        self.cancelled_jobs.lock().insert(job_id);
+        let active: Vec<Arc<AttemptPartitions>> = self
+            .attempts
+            .lock()
+            .iter()
+            .filter(|&(&(j, _), _)| j == job_id)
+            .map(|(_, attempt)| Arc::clone(attempt))
+            .collect();
+        for attempt in active {
+            let mut aborted = attempt.aborted.lock();
+            if aborted.is_none() && !attempt.sealed.load(Ordering::Acquire) {
+                *aborted = Some(DistributedError::cancelled("Shuffle job cancelled"));
+            }
+            drop(aborted);
+            attempt.notify_waiters();
+        }
+        self.notify_attempt_change();
+        self.notify_space();
+    }
+
+    /// Stores the serialized `StageResult` completion record for lost-reply recovery.
+    pub fn publish_completion(
+        &self,
+        job_id: u64,
+        attempt_id: u64,
+        bytes: Vec<u8>,
+    ) -> Result<(), DistributedError> {
+        let attempt = self.get_attempt(job_id, attempt_id)?;
+        *attempt.completion.lock() = Some(Arc::new(bytes));
+        Ok(())
     }
 
     /// Returns the memory ceiling of the worker shuffle pool.
@@ -1087,10 +1374,7 @@ impl ShufflePartitionStore {
         self.job_arbiters.lock().insert(job_id, arbiter);
     }
 
-    /// Opens a producer attempt for `num_partitions` partitions.
-    ///
-    /// Registers the attempt immediately so pipelined-over-pull consumers can begin fetching
-    /// hot chunks as soon as the producer appends them.
+    /// Opens a materialized producer attempt for `num_partitions` partitions.
     pub fn begin_attempt(
         self: &Arc<Self>,
         job_id: u64,
@@ -1100,13 +1384,62 @@ impl ShufflePartitionStore {
         spill: Option<Arc<dyn SpillRuntime>>,
         cancelled: Arc<AtomicBool>,
     ) -> Result<ShuffleAttemptWriter, DistributedError> {
+        self.begin_attempt_with_mode(
+            job_id,
+            attempt_id,
+            producer_id,
+            num_partitions,
+            false,
+            spill,
+            cancelled,
+        )
+    }
+
+    /// Opens a single-consumer pipelined-over-pull producer attempt whose already-fetched hot
+    /// chunks are reclaimed incrementally as the consumer advances its byte cursor.
+    pub fn begin_pipelined_attempt(
+        self: &Arc<Self>,
+        job_id: u64,
+        attempt_id: u64,
+        producer_id: u32,
+        num_partitions: u16,
+        spill: Option<Arc<dyn SpillRuntime>>,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<ShuffleAttemptWriter, DistributedError> {
+        self.begin_attempt_with_mode(
+            job_id,
+            attempt_id,
+            producer_id,
+            num_partitions,
+            true,
+            spill,
+            cancelled,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Internal attempt constructor groups explicit job/partition/mode parameters"
+    )]
+    fn begin_attempt_with_mode(
+        self: &Arc<Self>,
+        job_id: u64,
+        attempt_id: u64,
+        producer_id: u32,
+        num_partitions: u16,
+        consume_once: bool,
+        spill: Option<Arc<dyn SpillRuntime>>,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<ShuffleAttemptWriter, DistributedError> {
         let count = usize::from(num_partitions.max(1));
         let attempt = Arc::new(AttemptPartitions::new(
             job_id,
             attempt_id,
             producer_id,
             num_partitions.max(1),
+            consume_once,
             cancelled,
+            spill.clone(),
         ));
         {
             let mut map = self.attempts.lock();
@@ -1120,6 +1453,7 @@ impl ShufflePartitionStore {
                     )));
                 }
             }
+            self.attempt_cv.notify_all();
         }
         let shard_count = count.clamp(1, MAX_PARTITION_SPILL_SHARDS);
         Ok(ShuffleAttemptWriter {
@@ -1133,11 +1467,18 @@ impl ShufflePartitionStore {
 
     /// Releases every attempt and spill file owned by `job_id`.
     pub fn clear_job(&self, job_id: u64) {
+        self.cancelled_jobs.lock().remove(&job_id);
+        self.aborted_attempts
+            .lock()
+            .retain(|&(j, _), _| j != job_id);
         let removed: Vec<Arc<AttemptPartitions>> = {
             let mut map = self.attempts.lock();
-            map.extract_if(|&(j, _), _| j == job_id)
+            let out = map
+                .extract_if(|&(j, _), _| j == job_id)
                 .map(|(_, attempt)| attempt)
-                .collect()
+                .collect();
+            self.attempt_cv.notify_all();
+            out
         };
         self.job_arbiters.lock().remove(&job_id);
         for attempt in &removed {
@@ -1149,6 +1490,7 @@ impl ShufflePartitionStore {
             attempt.notify_waiters();
         }
         drop(removed);
+        self.notify_space();
     }
 
     /// Discards one specific `(job_id, attempt_id)` attempt and releases its resources.
@@ -1211,7 +1553,9 @@ impl ShufflePartitionStore {
             .attempts
             .lock()
             .iter()
-            .filter(|&(&(j, _), attempt)| j == job_id && attempt.sealed.load(Ordering::Acquire))
+            .filter(|&(&(j, _), attempt)| {
+                j == job_id && attempt.sealed.load(Ordering::Acquire) && !attempt.consume_once
+            })
             .map(|(_, attempt)| Arc::clone(attempt))
             .collect();
         let mut selected: Vec<(Arc<AttemptPartitions>, usize, usize, ChunkPayload)> = Vec::new();
@@ -1226,9 +1570,35 @@ impl ShufflePartitionStore {
                     if remaining == 0 {
                         break;
                     }
-                    if let ChunkLoc::HotWire(payload) = &chunk.loc {
-                        remaining = remaining.saturating_sub(payload.len());
-                        selected.push((Arc::clone(&attempt), p_idx, c_idx, payload.clone()));
+                    match &chunk.loc {
+                        ChunkLoc::HotWire(payload) => {
+                            remaining = remaining.saturating_sub(payload.len());
+                            selected.push((Arc::clone(&attempt), p_idx, c_idx, payload.clone()));
+                        }
+                        ChunkLoc::HotLocal {
+                            batch,
+                            _row_charge,
+                            wire_charge,
+                            wire,
+                        } => {
+                            let existing = wire.lock().clone();
+                            let bytes = if let Some(cached) = existing {
+                                ChunkPayload::from_owner(SharedVec(cached))
+                            } else {
+                                let mut encoder = RowVectorChunkEncoder::default();
+                                encoder
+                                    .try_push(batch)
+                                    .map_err(|e| DistributedError::from_vector_value(&e))?;
+                                ChunkPayload::from_owner(encoder.finish_maybe_compressed(false))
+                            };
+                            let freed = _row_charge
+                                .bytes()
+                                .saturating_add(wire_charge.lock().bytes())
+                                .max(bytes.len());
+                            remaining = remaining.saturating_sub(freed);
+                            selected.push((Arc::clone(&attempt), p_idx, c_idx, bytes));
+                        }
+                        ChunkLoc::PendingSpill { .. } | ChunkLoc::Spilled { .. } => {}
                     }
                 }
             }
@@ -1262,7 +1632,7 @@ impl ShufflePartitionStore {
             }
             let mut part = attempt.partitions[p_idx].lock();
             if let Some(chunk) = part.chunks.get_mut(c_idx)
-                && matches!(chunk.loc, ChunkLoc::HotWire(_))
+                && matches!(chunk.loc, ChunkLoc::HotWire(_) | ChunkLoc::HotLocal { .. })
             {
                 chunk.loc = ChunkLoc::Spilled {
                     reader: Arc::clone(&reader),
@@ -1298,14 +1668,46 @@ impl ShufflePartitionStore {
             || QueryDeadline::current().remaining_ms() == Some(0)
     }
 
+    fn job_spill_runtime(
+        &self,
+        job_id: u64,
+        attempt: &Arc<AttemptPartitions>,
+    ) -> Option<Arc<dyn SpillRuntime>> {
+        if let Some(spill) = attempt.spill.as_ref() {
+            return Some(Arc::clone(spill));
+        }
+        self.attempts
+            .lock()
+            .iter()
+            .find_map(|(&(j, _), a)| (j == job_id).then(|| a.spill.clone()).flatten())
+    }
+
+    fn evict_for_headroom(
+        &self,
+        job_id: u64,
+        attempt: &Arc<AttemptPartitions>,
+        target_bytes: usize,
+    ) -> Result<u64, DistributedError> {
+        let Some(spill) = self.job_spill_runtime(job_id, attempt) else {
+            return Ok(0);
+        };
+        let evicted = self.evict_hot(job_id, target_bytes, spill.as_ref(), &attempt.cancelled)?;
+        if evicted > 0 {
+            self.replays.changed.notify_all();
+        }
+        Ok(evicted)
+    }
+
     fn reserve_replay(
         &self,
         job_id: u64,
         attempt: &Arc<AttemptPartitions>,
         peak: usize,
-    ) -> Result<ReplayLease, DistributedError> {
+        non_blocking: bool,
+    ) -> Result<Option<ReplayLease>, DistributedError> {
         let mut users = self.replays.users.lock();
         let mut memory = MemoryReservation::new(Some(self.pool.clone()), "ShufflePartitionReplay");
+        let mut evicted_once = false;
         loop {
             if self.is_attempt_dropped(job_id, attempt) {
                 return Err(DistributedError::cancelled("Shuffle replay cancelled"));
@@ -1313,10 +1715,21 @@ impl ShufflePartitionStore {
             match memory.try_grow(peak) {
                 Ok(()) => {
                     *users += 1;
-                    return Ok(ReplayLease {
+                    return Ok(Some(ReplayLease {
                         memory,
                         waiters: Arc::clone(&self.replays),
-                    });
+                    }));
+                }
+                Err(_) if non_blocking => return Ok(None),
+                Err(_) if !evicted_once && peak <= self.pool.limit_bytes() => {
+                    evicted_once = true;
+                    let evict_target = peak.max(self.pool.limit_bytes() / 2);
+                    let evicted = MutexGuard::unlocked(&mut users, || {
+                        self.evict_for_headroom(job_id, attempt, evict_target)
+                    })?;
+                    if evicted > 0 {
+                        continue;
+                    }
                 }
                 Err(err) if *users == 0 && peak <= self.pool.limit_bytes() => {
                     let Some(arbiter) = self.job_arbiters.lock().get(&job_id).cloned() else {
@@ -1336,10 +1749,10 @@ impl ShufflePartitionStore {
                         return Err(DistributedError::cancelled("Shuffle replay cancelled"));
                     }
                     *users += 1;
-                    return Ok(ReplayLease {
+                    return Ok(Some(ReplayLease {
                         memory,
                         waiters: Arc::clone(&self.replays),
-                    });
+                    }));
                 }
                 Err(err) if *users == 0 || peak > self.pool.limit_bytes() => {
                     return Err(DistributedError::from_exec_value(&err));
@@ -1353,12 +1766,58 @@ impl ShufflePartitionStore {
         }
     }
 
+    fn resolve_attempt_for_fetch(
+        &self,
+        req: FetchChunkRequest,
+    ) -> Result<Option<Arc<AttemptPartitions>>, DistributedError> {
+        if !req.pipelined {
+            return self.get_attempt(req.job_id, req.attempt_id).map(Some);
+        }
+        let wait_cap_ms = u64::from(req.wait_ms).min(MAX_PIPELINED_WAIT_MS);
+        let deadline_ns = (wait_cap_ms > 0).then(|| {
+            GlobalContext::current()
+                .monotonic_ns()
+                .saturating_add(wait_cap_ms.saturating_mul(1_000_000))
+        });
+        let mut map = self.attempts.lock();
+        loop {
+            if let Some(attempt) = map.get(&(req.job_id, req.attempt_id)) {
+                return Ok(Some(Arc::clone(attempt)));
+            }
+            if let Some(err) = self
+                .aborted_attempts
+                .lock()
+                .get(&(req.job_id, req.attempt_id))
+                .cloned()
+            {
+                return Err(err);
+            }
+            if self.cancelled_jobs.lock().contains(&req.job_id) {
+                return Err(DistributedError::cancelled("Shuffle job cancelled"));
+            }
+            let Some(end_ns) = deadline_ns else {
+                return Ok(None);
+            };
+            let now_ns = GlobalContext::current().monotonic_ns();
+            if now_ns >= end_ns {
+                return Ok(None);
+            }
+            let wait = QueryDeadline::current().cap(Duration::from_nanos(end_ns - now_ns));
+            if wait.is_zero() {
+                return Err(DistributedError::cancelled("Query deadline expired"));
+            }
+            self.attempt_cv.wait_for(&mut map, wait);
+        }
+    }
+
     /// Selects chunks in `[req.byte_offset, req.end_offset)` up to `req.max_bytes`, waiting
     /// up to `wait_ms` when pipelined-over-pull has no readable bytes yet.
     fn select_chunks(
         &self,
         attempt: &Arc<AttemptPartitions>,
         req: FetchChunkRequest,
+        reclaim_selected: bool,
+        allow_reclaim_on_select: bool,
     ) -> Result<ChunkSelection, DistributedError> {
         let p_idx = usize::from(req.partition_id);
         if p_idx >= attempt.partitions.len() {
@@ -1377,6 +1836,11 @@ impl ShufflePartitionStore {
         }
 
         let max_bytes = u64::from(req.max_bytes.max(1));
+        let spilled_budget = if self.pool.is_bounded() {
+            max_bytes.min((self.pool.limit_bytes() / 4).max(1) as u64)
+        } else {
+            max_bytes
+        };
         let wait_cap_ms = u64::from(req.wait_ms).min(MAX_PIPELINED_WAIT_MS);
         let start_ns = (wait_cap_ms > 0).then(|| GlobalContext::current().monotonic_ns());
         let deadline_ns = start_ns.map(|s| s.saturating_add(wait_cap_ms.saturating_mul(1_000_000)));
@@ -1384,13 +1848,18 @@ impl ShufflePartitionStore {
         loop {
             attempt.check_open()?;
             {
-                let part = attempt.partitions[p_idx].lock();
+                let mut part = attempt.partitions[p_idx].lock();
+                let mut freed_space = false;
+                if attempt.consume_once && req.byte_offset > 0 {
+                    freed_space |= part.reclaim_consumed_before(req.byte_offset);
+                }
                 // Find the first chunk with `chunk.byte_offset >= req.byte_offset`.
                 let first_idx = part
                     .chunks
                     .partition_point(|c| c.byte_offset < req.byte_offset);
                 let mut selected = Vec::new();
                 let mut collected_bytes = 0u64;
+                let mut spilled_bytes = 0u64;
                 let mut next_offset = req.byte_offset;
                 let mut idx = first_idx;
                 let mut hit_unreadable = false;
@@ -1406,11 +1875,18 @@ impl ShufflePartitionStore {
                         break;
                     }
                     let sz = u64::from(chunk.byte_len);
-                    if !selected.is_empty() && collected_bytes.saturating_add(sz) > max_bytes {
+                    let is_spilled = matches!(chunk.loc, ChunkLoc::Spilled { .. });
+                    if !selected.is_empty()
+                        && (collected_bytes.saturating_add(sz) > max_bytes
+                            || (is_spilled && spilled_bytes.saturating_add(sz) > spilled_budget))
+                    {
                         break;
                     }
                     selected.push((chunk.byte_offset, chunk.byte_len, chunk.loc.clone()));
                     collected_bytes = collected_bytes.saturating_add(sz);
+                    if is_spilled {
+                        spilled_bytes = spilled_bytes.saturating_add(sz);
+                    }
                     next_offset = chunk_end;
                     idx += 1;
                 }
@@ -1422,6 +1898,19 @@ impl ShufflePartitionStore {
                     part.sealed || next_offset >= req.end_offset
                 };
 
+                if attempt.consume_once
+                    && allow_reclaim_on_select
+                    && (reclaim_selected || slice_done)
+                    && !selected.is_empty()
+                {
+                    freed_space |= part.reclaim_consumed_before(next_offset);
+                }
+                let sealed = part.sealed;
+                drop(part);
+                if freed_space {
+                    self.notify_space();
+                }
+
                 if !selected.is_empty() {
                     let status = if slice_done {
                         FetchStatus::Eof
@@ -1431,7 +1920,7 @@ impl ShufflePartitionStore {
                     return Ok((selected, next_offset, status));
                 }
 
-                if part.sealed || (!hit_unreadable && slice_done) {
+                if sealed || (!hit_unreadable && slice_done) {
                     return Ok((Vec::new(), next_offset, FetchStatus::Eof));
                 }
             }
@@ -1470,9 +1959,10 @@ impl ShufflePartitionStore {
         &self,
         attempt: &Arc<AttemptPartitions>,
         selected: Vec<SelectedChunk>,
-    ) -> Result<Vec<ChunkPayload>, DistributedError> {
+        non_blocking: bool,
+    ) -> Result<Option<Vec<ChunkPayload>>, DistributedError> {
         if selected.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
         let mut results: Vec<Option<ChunkPayload>> = vec![None; selected.len()];
         // Group spilled chunks by underlying reader pointer to coalesce range reads in one call.
@@ -1488,7 +1978,16 @@ impl ShufflePartitionStore {
                     wire,
                     ..
                 } => {
-                    let payload = self.encode_local_cached(attempt, &batch, &wire_charge, &wire)?;
+                    let Some(payload) = self.encode_local_cached(
+                        attempt,
+                        &batch,
+                        &wire_charge,
+                        &wire,
+                        non_blocking,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
                     results[out_idx] = Some(payload);
                 }
                 ChunkLoc::Spilled { reader, chunk_idx } => {
@@ -1515,7 +2014,11 @@ impl ShufflePartitionStore {
                 .iter()
                 .map(|&(_, _, len)| len)
                 .fold(0usize, usize::saturating_add);
-            let mut lease = self.reserve_replay(attempt.job_id, attempt, total_est)?;
+            let Some(mut lease) =
+                self.reserve_replay(attempt.job_id, attempt, total_est, non_blocking)?
+            else {
+                return Ok(None);
+            };
             let indices: Vec<usize> = group.iter().map(|&(_, chunk_idx, _)| chunk_idx).collect();
             let spans = reader
                 .read_wire_chunks(&indices)
@@ -1525,20 +2028,74 @@ impl ShufflePartitionStore {
                 let actual = span.bytes.capacity();
                 let mut span_res =
                     MemoryReservation::new(Some(self.pool.clone()), "ShufflePartitionReplaySpan");
-                span_res
-                    .take_charge(&mut lease.memory, actual)
-                    .map_err(|e| DistributedError::from_exec_value(&e))?;
-                let owned = Arc::new(OwnedSpan {
-                    bytes: span.bytes,
-                    _reservation: span_res,
-                });
-                for range in span.ranges {
-                    let (out_idx, _, _) = group[cursor];
-                    cursor += 1;
-                    results[out_idx] = Some(ChunkPayload::from_owner(SpanSlice {
-                        span: Arc::clone(&owned),
-                        range,
-                    }));
+                let charge_ok = match span_res.take_charge(&mut lease.memory, actual) {
+                    Ok(()) => true,
+                    Err(err) if err.code == goose_ir::ErrorCode::MemoryLimitExceeded => {
+                        if non_blocking {
+                            false
+                        } else {
+                            let deficit = actual.saturating_sub(lease.memory.bytes()).max(1);
+                            let _ = self.evict_for_headroom(attempt.job_id, attempt, deficit)?;
+                            span_res.take_charge(&mut lease.memory, actual).is_ok()
+                        }
+                    }
+                    Err(err) => return Err(DistributedError::from_exec_value(&err)),
+                };
+                if charge_ok {
+                    let owned = Arc::new(OwnedSpan {
+                        bytes: span.bytes,
+                        _reservation: span_res,
+                        _replay_guard: ReplayActiveGuard::acquire(&self.replays),
+                    });
+                    for range in span.ranges {
+                        let (out_idx, _, _) = group[cursor];
+                        cursor += 1;
+                        results[out_idx] = Some(ChunkPayload::from_owner(SpanSlice {
+                            span: Arc::clone(&owned),
+                            range,
+                        }));
+                    }
+                } else {
+                    // Tight pool: drop inter-chunk coalescing gaps by copying only live ranges
+                    // so replay stays strictly within the pre-reserved `total_est` bytes.
+                    let extracted: Vec<Vec<u8>> = span
+                        .ranges
+                        .iter()
+                        .map(|range| span.bytes[range.clone()].to_vec())
+                        .collect();
+                    drop(span);
+                    for slice in extracted {
+                        let (out_idx, _, _) = group[cursor];
+                        cursor += 1;
+                        let cap = slice.capacity();
+                        let mut item_res = MemoryReservation::new(
+                            Some(self.pool.clone()),
+                            "ShufflePartitionReplaySpan",
+                        );
+                        if let Err(err) = item_res.take_charge(&mut lease.memory, cap) {
+                            if err.code == goose_ir::ErrorCode::MemoryLimitExceeded {
+                                if non_blocking {
+                                    return Ok(None);
+                                }
+                                let _ = self.evict_for_headroom(attempt.job_id, attempt, cap)?;
+                                item_res
+                                    .take_charge(&mut lease.memory, cap)
+                                    .map_err(|e| DistributedError::from_exec_value(&e))?;
+                            } else {
+                                return Err(DistributedError::from_exec_value(&err));
+                            }
+                        }
+                        let len = slice.len();
+                        let owned = Arc::new(OwnedSpan {
+                            bytes: slice,
+                            _reservation: item_res,
+                            _replay_guard: ReplayActiveGuard::acquire(&self.replays),
+                        });
+                        results[out_idx] = Some(ChunkPayload::from_owner(SpanSlice {
+                            span: owned,
+                            range: 0..len,
+                        }));
+                    }
                 }
             }
             if cursor != group.len() {
@@ -1549,10 +2106,12 @@ impl ShufflePartitionStore {
             }
         }
 
-        Ok(results
-            .into_iter()
-            .map(|item| item.expect("every selected chunk materialized"))
-            .collect())
+        Ok(Some(
+            results
+                .into_iter()
+                .map(|item| item.expect("every selected chunk materialized"))
+                .collect(),
+        ))
     }
 
     fn encode_local_cached(
@@ -1561,13 +2120,14 @@ impl ShufflePartitionStore {
         batch: &RowVector,
         wire_charge: &Arc<Mutex<MemoryReservation>>,
         wire: &Arc<Mutex<Option<Arc<Vec<u8>>>>>,
-    ) -> Result<ChunkPayload, DistributedError> {
+        non_blocking: bool,
+    ) -> Result<Option<ChunkPayload>, DistributedError> {
         let mut cached = wire.lock();
         if let Some(existing) = cached.as_ref() {
-            return Ok(ChunkPayload::from_owner(LazyWirePayload {
+            return Ok(Some(ChunkPayload::from_owner(LazyWirePayload {
                 bytes: Arc::clone(existing),
                 _reservation: Arc::clone(wire_charge),
-            }));
+            })));
         }
         let mut encoder = RowVectorChunkEncoder::default();
         encoder
@@ -1576,34 +2136,55 @@ impl ShufflePartitionStore {
         let bytes = Arc::new(encoder.finish_maybe_compressed(false));
         let cap = bytes.capacity();
         if let Err(err) = wire_charge.lock().try_resize(cap) {
-            if err.code == goose_ir::ErrorCode::MemoryLimitExceeded
-                && let Some(arbiter) = self.job_arbiters.lock().get(&attempt.job_id).cloned()
-            {
-                let check_cancelled = || {
-                    if self.is_attempt_dropped(attempt.job_id, attempt) {
-                        exn::bail!(ExecError::cancelled("Shuffle encode cancelled"));
-                    }
-                    Ok(())
-                };
-                MutexGuard::unlocked(&mut cached, || {
-                    arbiter.retry(|| wire_charge.lock().try_resize(cap), check_cancelled)
-                })
-                .map_err(|e| DistributedError::from_exec_value(&e))?;
+            if non_blocking && err.code == goose_ir::ErrorCode::MemoryLimitExceeded {
+                return Ok(None);
+            }
+            if err.code == goose_ir::ErrorCode::MemoryLimitExceeded {
+                let evicted = MutexGuard::unlocked(&mut cached, || {
+                    self.evict_for_headroom(attempt.job_id, attempt, cap)
+                })?;
                 if let Some(existing) = cached.as_ref() {
-                    return Ok(ChunkPayload::from_owner(LazyWirePayload {
+                    return Ok(Some(ChunkPayload::from_owner(LazyWirePayload {
                         bytes: Arc::clone(existing),
                         _reservation: Arc::clone(wire_charge),
-                    }));
+                    })));
+                }
+                let retry_err = if evicted > 0 {
+                    wire_charge.lock().try_resize(cap)
+                } else {
+                    Err(err)
+                };
+                if let Err(err) = retry_err {
+                    if let Some(arbiter) = self.job_arbiters.lock().get(&attempt.job_id).cloned() {
+                        let check_cancelled = || {
+                            if self.is_attempt_dropped(attempt.job_id, attempt) {
+                                exn::bail!(ExecError::cancelled("Shuffle encode cancelled"));
+                            }
+                            Ok(())
+                        };
+                        MutexGuard::unlocked(&mut cached, || {
+                            arbiter.retry(|| wire_charge.lock().try_resize(cap), check_cancelled)
+                        })
+                        .map_err(|e| DistributedError::from_exec_value(&e))?;
+                        if let Some(existing) = cached.as_ref() {
+                            return Ok(Some(ChunkPayload::from_owner(LazyWirePayload {
+                                bytes: Arc::clone(existing),
+                                _reservation: Arc::clone(wire_charge),
+                            })));
+                        }
+                    } else {
+                        return Err(DistributedError::from_exec_value(&err));
+                    }
                 }
             } else {
                 return Err(DistributedError::from_exec_value(&err));
             }
         }
         *cached = Some(Arc::clone(&bytes));
-        Ok(ChunkPayload::from_owner(LazyWirePayload {
+        Ok(Some(ChunkPayload::from_owner(LazyWirePayload {
             bytes,
             _reservation: Arc::clone(wire_charge),
-        }))
+        })))
     }
 
     /// Fetches framed wire chunks for remote TCP data-lane requests.
@@ -1611,14 +2192,93 @@ impl ShufflePartitionStore {
         &self,
         req: FetchChunkRequest,
     ) -> Result<FetchChunkResponse, DistributedError> {
-        let attempt = self.get_attempt(req.job_id, req.attempt_id)?;
-        let (selected, next_offset, status) = self.select_chunks(&attempt, req)?;
-        let chunks = self.materialize_wire_chunks(&attempt, selected)?;
-        Ok(FetchChunkResponse {
-            chunks,
-            next_offset,
-            status,
+        self.fetch_chunks_inner(req, false).map(|opt| {
+            opt.expect("blocking fetch_chunks always produces a response")
+                .0
         })
+    }
+
+    /// Non-blocking variant of [`Self::fetch_chunks`] used for follow-up entries (`idx > 0`) in
+    /// `FetchShuffleBatch`. Returns `Ok(None)` if serving `req` would block on replay/encode
+    /// memory already held by earlier entries in the same batch.
+    ///
+    /// On `consume_once` attempts, reclaim of the fetched chunks is deferred into the returned
+    /// [`PendingConsumeReclaim`] handle so the caller only evicts them after committing the
+    /// response into the outgoing batch frame.
+    pub(crate) fn try_fetch_chunks_non_blocking(
+        &self,
+        mut req: FetchChunkRequest,
+    ) -> Result<Option<(FetchChunkResponse, Option<PendingConsumeReclaim>)>, DistributedError> {
+        req.wait_ms = 0;
+        self.fetch_chunks_inner(req, true)
+    }
+
+    /// Commits a deferred `consume_once` partition reclaim after the caller has committed the
+    /// fetched response into its outgoing frame or ready queue.
+    pub(crate) fn commit_consume_once_reclaim(&self, pending: PendingConsumeReclaim) {
+        if let Some(part) = pending
+            .attempt
+            .partitions
+            .get(usize::from(pending.partition_id))
+        {
+            let freed = part.lock().reclaim_consumed_before(pending.next_offset);
+            if freed {
+                self.notify_space();
+            }
+        }
+    }
+
+    fn fetch_chunks_inner(
+        &self,
+        req: FetchChunkRequest,
+        non_blocking: bool,
+    ) -> Result<Option<(FetchChunkResponse, Option<PendingConsumeReclaim>)>, DistributedError> {
+        if req.partition_id == super::protocol::COMPLETION_BUCKET {
+            let attempt = self.get_attempt(req.job_id, req.attempt_id)?;
+            let completion = attempt.completion.lock().clone().ok_or_else(|| {
+                DistributedError::transport("Committed producer output is unavailable")
+            })?;
+            let len = completion.len() as u64;
+            return Ok(Some((
+                FetchChunkResponse {
+                    chunks: vec![ChunkPayload::from_owner(SharedVec(completion))],
+                    next_offset: len,
+                    status: FetchStatus::Eof,
+                },
+                None,
+            )));
+        }
+        let Some(attempt) = self.resolve_attempt_for_fetch(req)? else {
+            return Ok(Some((
+                FetchChunkResponse {
+                    chunks: Vec::new(),
+                    next_offset: req.byte_offset,
+                    status: FetchStatus::Pending,
+                },
+                None,
+            )));
+        };
+        let (selected, next_offset, status) =
+            self.select_chunks(&attempt, req, false, !non_blocking)?;
+        let had_selected = !selected.is_empty();
+        let Some(chunks) = self.materialize_wire_chunks(&attempt, selected, non_blocking)? else {
+            return Ok(None);
+        };
+        let pending_reclaim =
+            (non_blocking && attempt.consume_once && had_selected && status == FetchStatus::Eof)
+                .then(|| PendingConsumeReclaim {
+                    attempt: Arc::clone(&attempt),
+                    partition_id: req.partition_id,
+                    next_offset,
+                });
+        Ok(Some((
+            FetchChunkResponse {
+                chunks,
+                next_offset,
+                status,
+            },
+            pending_reclaim,
+        )))
     }
 
     /// Fetches chunks for a same-worker consumer, bypassing wire encoding/decoding for
@@ -1627,14 +2287,52 @@ impl ShufflePartitionStore {
         &self,
         req: FetchChunkRequest,
     ) -> Result<LocalFetchResponse, DistributedError> {
-        let attempt = self.get_attempt(req.job_id, req.attempt_id)?;
-        let (selected, next_offset, status) = self.select_chunks(&attempt, req)?;
+        self.fetch_local_inner(req, false).map(|opt| {
+            opt.expect("blocking fetch_local always produces a response")
+                .0
+        })
+    }
+
+    /// Non-blocking variant of [`Self::fetch_local`] used for follow-up entries (`idx > 0`) in
+    /// local batched pulls so earlier spilled spans never self-deadlock on replay memory.
+    ///
+    /// On `consume_once` attempts, reclaim of the fetched chunks is deferred into the returned
+    /// [`PendingConsumeReclaim`] handle so the caller only evicts them after admitting the
+    /// response into its local ready queue.
+    pub(crate) fn try_fetch_local_non_blocking(
+        &self,
+        mut req: FetchChunkRequest,
+    ) -> Result<Option<(LocalFetchResponse, Option<PendingConsumeReclaim>)>, DistributedError> {
+        req.wait_ms = 0;
+        self.fetch_local_inner(req, true)
+    }
+
+    fn fetch_local_inner(
+        &self,
+        req: FetchChunkRequest,
+        non_blocking: bool,
+    ) -> Result<Option<(LocalFetchResponse, Option<PendingConsumeReclaim>)>, DistributedError> {
+        let Some(attempt) = self.resolve_attempt_for_fetch(req)? else {
+            return Ok(Some((
+                LocalFetchResponse {
+                    items: Vec::new(),
+                    next_offset: req.byte_offset,
+                    status: FetchStatus::Pending,
+                },
+                None,
+            )));
+        };
+        let (selected, next_offset, status) =
+            self.select_chunks(&attempt, req, true, !non_blocking)?;
         if selected.is_empty() {
-            return Ok(LocalFetchResponse {
-                items: Vec::new(),
-                next_offset,
-                status,
-            });
+            return Ok(Some((
+                LocalFetchResponse {
+                    items: Vec::new(),
+                    next_offset,
+                    status,
+                },
+                None,
+            )));
         }
         let mut out: Vec<Option<LocalFetchItem>> = vec![None; selected.len()];
         let mut need_wire = Vec::new();
@@ -1651,18 +2349,40 @@ impl ShufflePartitionStore {
             }
         }
         if !need_wire.is_empty() {
-            let wire_chunks = self.materialize_wire_chunks(&attempt, need_wire)?;
+            let Some(wire_chunks) =
+                self.materialize_wire_chunks(&attempt, need_wire, non_blocking)?
+            else {
+                return Ok(None);
+            };
             for (pos, payload) in wire_positions.into_iter().zip(wire_chunks) {
                 out[pos] = Some(LocalFetchItem::Wire(payload));
             }
         }
-        Ok(LocalFetchResponse {
-            items: out
-                .into_iter()
-                .map(|item| item.expect("every selected local item populated"))
-                .collect(),
-            next_offset,
-            status,
-        })
+        let pending_reclaim =
+            (non_blocking && attempt.consume_once).then(|| PendingConsumeReclaim {
+                attempt: Arc::clone(&attempt),
+                partition_id: req.partition_id,
+                next_offset,
+            });
+        Ok(Some((
+            LocalFetchResponse {
+                items: out
+                    .into_iter()
+                    .map(|item| item.expect("every selected local item populated"))
+                    .collect(),
+                next_offset,
+                status,
+            },
+            pending_reclaim,
+        )))
     }
+}
+
+/// Deferred `consume_once` reclaim handle returned by non-blocking batch fetch helpers.
+/// Dropping this handle without calling [`ShufflePartitionStore::commit_consume_once_reclaim`]
+/// leaves the partition's chunks intact for a subsequent retry fetch.
+pub(crate) struct PendingConsumeReclaim {
+    attempt: Arc<AttemptPartitions>,
+    partition_id: u16,
+    next_offset: u64,
 }

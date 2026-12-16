@@ -14,8 +14,10 @@
 
 //! Bounded, compressed cross-node runtime filter serialization primitives.
 //!
-//! Enforces the coordinator runtime-filter hard byte ceiling:
-//! - Caps each filter key's wire footprint at [`MAX_RF_WIRE_BYTES`] (default 4 MiB).
+//! Enforces the protocol runtime-filter hard byte ceiling while preserving coordinator-budgeted
+//! high-cardinality Bloom filters (up to `KeyRange::MAX_WORDS` = 128 MiB):
+//! - Caps each filter key's wire footprint at the caller's `max_bytes` (protocol ceiling
+//!   [`MAX_RF_WIRE_BYTES`]).
 //! - Oversized blocked Bloom filters are folded down to a smaller power-of-two width via exact
 //!   OR-folding (`folded[i & (target - 1)] |= words[i]`), preserving zero false negatives because
 //!   `BloomFilter::block_probe` indexes `hash & (len - 1)` with a length-independent probe mask.
@@ -25,6 +27,7 @@
 //!   `WireChunkCompression` codec (LZ4) whenever compression shrinks the wire image.
 //! - Decode pre-charges `MemoryReservation` before allocating word buffers.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use super::DistributedError;
@@ -34,8 +37,8 @@ use super::protocol::KeyRange;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 
-/// Hard per-key wire byte ceiling for cross-node runtime filters (4 MiB).
-pub const MAX_RF_WIRE_BYTES: usize = 4 * 1024 * 1024;
+/// Protocol per-key wire byte ceiling for cross-node runtime filters (`KeyRange::MAX_WORDS * 8`).
+pub const MAX_RF_WIRE_BYTES: usize = KeyRange::MAX_WORDS * 8;
 
 /// Minimum raw word payload size (bytes) eligible for LZ4 wire compression.
 pub const RF_COMPRESS_MIN_BYTES: usize = 4 * 1024;
@@ -156,15 +159,25 @@ pub fn compact_key_range_for_wire(range: &KeyRange, max_bytes: usize) -> KeyRang
 
 /// Encodes a [`KeyRange`] with hard byte cap (`max_bytes`) and optional LZ4 compression.
 pub fn encode_bounded_key_range(range: &KeyRange, max_bytes: usize, w: &mut BufWriter) {
-    let compacted = compact_key_range_for_wire(range, max_bytes);
+    if range.mask == 0 {
+        w.i64(range.min);
+        w.i64(range.max);
+        w.u64(0);
+        w.u8(0);
+        w.u32(0);
+        return;
+    }
+    // Borrow directly when already within `max_bytes` to avoid cloning multi-MiB Bloom buffers.
+    let compacted: Cow<'_, KeyRange> =
+        if range.words.is_empty() || range.words.len().saturating_mul(8) <= max_bytes {
+            Cow::Borrowed(range)
+        } else {
+            Cow::Owned(compact_key_range_for_wire(range, max_bytes))
+        };
     w.i64(compacted.min);
     w.i64(compacted.max);
     w.u64(compacted.mask);
-    let capacity = if compacted.mask == 0 {
-        0usize
-    } else {
-        compacted.words.len()
-    };
+    let capacity = compacted.words.len();
     let (start, count) = wire_span(
         compacted.min,
         compacted.max,

@@ -30,6 +30,9 @@ use super::client::*;
 use super::framing::*;
 use super::listener::*;
 use super::*;
+use crate::distributed::partition_store::FetchChunkRequest;
+use crate::distributed::partition_store::FetchChunkResponse;
+use crate::distributed::partition_store::FetchStatus;
 use crate::distributed::protocol::ChunkPayload;
 use crate::distributed::protocol::WireMessage;
 
@@ -292,11 +295,8 @@ fn transport_pools_scale_with_cpu() {
 #[test]
 fn bulk_shuffle_frames_use_the_transfer_budget() {
     for tag in [
-        WireMessage::PUSH_SHUFFLE_CHUNK_TAG,
-        WireMessage::RESTORE_EXCHANGE_CHUNKS_TAG,
-        WireMessage::CREDITED_CHUNK_TAG,
-        WireMessage::COMMITTED_CHUNK_TAG,
-        WireMessage::COMMITTED_CHUNKS_TAG,
+        WireMessage::FETCH_SHUFFLE_CHUNK_REPLY_TAG,
+        WireMessage::FETCH_SHUFFLE_BATCH_REPLY_TAG,
     ] {
         assert_eq!(frame_timeout(Some(tag)), TRANSFER_TIMEOUT);
     }
@@ -305,30 +305,27 @@ fn bulk_shuffle_frames_use_the_transfer_budget() {
         frame_timeout(Some(WireMessage::ping().encode()[0])),
         FRAME_TIMEOUT
     );
+    let sample_req = FetchChunkRequest {
+        job_id: 1,
+        exchange_id: 2,
+        attempt_id: 3,
+        partition_id: 0,
+        byte_offset: 0,
+        end_offset: 64,
+        max_bytes: 64,
+        wait_ms: 0,
+        pipelined: false,
+    };
     for msg in [
-        WireMessage::ReadCommittedChunk {
-            route: None,
-            job: 1,
-            attempt: 0,
-            bucket: 0,
-            seq: 0,
-            feedback: None,
+        WireMessage::FetchShuffleChunk { req: sample_req },
+        WireMessage::FetchShuffleBatch {
+            max_total_bytes: 64,
+            stop_on_incomplete: false,
+            reqs: vec![sample_req],
         },
-        WireMessage::ReadCommittedChunks {
-            route: None,
-            job: 1,
-            keys: vec![(0, 0, 0), (0, 0, 1)],
-            feedback: None,
-        },
-        WireMessage::RestoreExchangeChunks {
-            job_id: 1,
-            exchange_id: 0,
-            chunks: vec![(0, vec![1]), (1, vec![2])],
-        },
-        push_chunk(64),
     ] {
         assert_eq!(reply_timeout(&msg), TRANSFER_TIMEOUT);
-        assert_eq!(request_write_timeout(&msg), TRANSFER_TIMEOUT);
+        assert_eq!(request_write_timeout(&msg), FRAME_TIMEOUT);
     }
     assert_eq!(reply_timeout(&WireMessage::ping()), FRAME_TIMEOUT);
     // Control requests keep the control frame budget for their write, whatever their reply
@@ -343,12 +340,13 @@ fn bulk_shuffle_frames_use_the_transfer_budget() {
     assert!(TRANSFER_TIMEOUT > FRAME_TIMEOUT);
 }
 
-fn push_chunk(bytes: usize) -> WireMessage {
-    WireMessage::PushShuffleChunk {
-        job_id: 1,
-        exchange_id: 2,
-        bucket_id: 3,
-        chunk_bytes: vec![7; bytes],
+fn bulk_fetch_reply(bytes: usize) -> WireMessage {
+    WireMessage::FetchShuffleChunkReply {
+        resp: FetchChunkResponse {
+            status: FetchStatus::Eof,
+            next_offset: bytes as u64,
+            chunks: vec![ChunkPayload::from(vec![7; bytes])],
+        },
     }
 }
 
@@ -375,11 +373,8 @@ fn only_shuffle_transfer_headers_get_the_transfer_deadline() {
         deadline: Instant::now() + Duration::from_millis(100),
     };
     for tag in [
-        WireMessage::PUSH_SHUFFLE_CHUNK_TAG,
-        WireMessage::RESTORE_EXCHANGE_CHUNKS_TAG,
-        WireMessage::CREDITED_CHUNK_TAG,
-        WireMessage::COMMITTED_CHUNK_TAG,
-        WireMessage::COMMITTED_CHUNKS_TAG,
+        WireMessage::FETCH_SHUFFLE_CHUNK_REPLY_TAG,
+        WireMessage::FETCH_SHUFFLE_BATCH_REPLY_TAG,
     ] {
         let extended = header(tag).with_transfer_deadline().unwrap();
         let left = extended.deadline.saturating_duration_since(Instant::now());
@@ -400,7 +395,9 @@ fn only_shuffle_transfer_headers_get_the_transfer_deadline() {
 #[test]
 fn reading_a_header_does_not_extend_its_deadline() {
     let (mut client, mut server) = socket_pair();
-    client.write_all(&frame_bytes(&push_chunk(64))).unwrap();
+    client
+        .write_all(&frame_bytes(&bulk_fetch_reply(64)))
+        .unwrap();
     let before = Instant::now();
     let header = TimeoutCache::default()
         .read_header(&mut server, MAX_FRAME_BYTES, Duration::from_millis(100))
@@ -413,7 +410,7 @@ fn the_transfer_deadline_is_capped_by_the_query_deadline() {
     let _deadline = goose_vector::QueryDeadline::after_ms(Some(200)).enter();
     let header = FrameHeader {
         len: 64,
-        tag: WireMessage::PUSH_SHUFFLE_CHUNK_TAG,
+        tag: WireMessage::FETCH_SHUFFLE_CHUNK_REPLY_TAG,
         deadline: Instant::now(),
     };
     let extended = header.with_transfer_deadline().unwrap();
@@ -424,7 +421,7 @@ fn the_transfer_deadline_is_capped_by_the_query_deadline() {
     // A header read under a longer budget does not carry it past the query deadline.
     let outer = FrameHeader {
         len: 64,
-        tag: WireMessage::PUSH_SHUFFLE_CHUNK_TAG,
+        tag: WireMessage::FETCH_SHUFFLE_CHUNK_REPLY_TAG,
         deadline: Instant::now() + Duration::from_secs(600),
     };
     let capped = outer.with_transfer_deadline().unwrap();
@@ -435,7 +432,7 @@ fn the_transfer_deadline_is_capped_by_the_query_deadline() {
 fn the_transfer_deadline_never_exceeds_the_transfer_budget() {
     let header = FrameHeader {
         len: 64,
-        tag: WireMessage::CREDITED_CHUNK_TAG,
+        tag: WireMessage::FETCH_SHUFFLE_BATCH_REPLY_TAG,
         deadline: Instant::now() + Duration::from_secs(600),
     };
     let capped = header.with_transfer_deadline().unwrap();
@@ -447,7 +444,7 @@ fn an_expired_query_deadline_fails_the_transfer_deadline_at_once() {
     let _deadline = goose_vector::QueryDeadline::after_ms(Some(0)).enter();
     let header = FrameHeader {
         len: 64,
-        tag: WireMessage::PUSH_SHUFFLE_CHUNK_TAG,
+        tag: WireMessage::FETCH_SHUFFLE_CHUNK_REPLY_TAG,
         deadline: Instant::now() + Duration::from_secs(600),
     };
     let error = header
@@ -460,7 +457,7 @@ fn an_expired_query_deadline_fails_the_transfer_deadline_at_once() {
 #[test]
 fn an_expired_query_deadline_stops_a_partial_body_and_releases_its_memory() {
     let (mut client, mut server) = socket_pair();
-    let frame = frame_bytes(&push_chunk(4096));
+    let frame = frame_bytes(&bulk_fetch_reply(4096));
     // The header and half the body arrive; the rest never does.
     client.write_all(&frame[..frame.len() / 2]).unwrap();
     let pool = crate::MemoryPool::new(1 << 20);
@@ -483,7 +480,7 @@ fn an_expired_query_deadline_stops_a_partial_body_and_releases_its_memory() {
 #[test]
 fn an_interrupted_partial_body_fails_as_cancelled_and_releases_its_memory() {
     let (mut client, mut server) = socket_pair();
-    let frame = frame_bytes(&push_chunk(4096));
+    let frame = frame_bytes(&bulk_fetch_reply(4096));
     client.write_all(&frame[..frame.len() / 2]).unwrap();
     let pool = crate::MemoryPool::new(1 << 20);
     let mut timeouts = TimeoutCache::default();
@@ -511,7 +508,7 @@ fn an_interrupted_partial_body_fails_as_cancelled_and_releases_its_memory() {
 #[test]
 fn a_peer_closing_mid_body_is_a_transient_failure() {
     let (mut client, mut server) = socket_pair();
-    let frame = frame_bytes(&push_chunk(4096));
+    let frame = frame_bytes(&bulk_fetch_reply(4096));
     client.write_all(&frame[..frame.len() / 2]).unwrap();
     drop(client);
     let pool = crate::MemoryPool::new(1 << 20);
@@ -577,7 +574,9 @@ fn transient_failures_exclude_peer_replies_cancellation_and_local_errors() {
     assert!(!is_transient_failure(&reply));
     // Oversized frames and unresolvable addresses are permanent.
     let (mut client, mut server) = socket_pair();
-    client.write_all(&frame_bytes(&push_chunk(4096))).unwrap();
+    client
+        .write_all(&frame_bytes(&bulk_fetch_reply(4096)))
+        .unwrap();
     let oversized = TimeoutCache::default()
         .read_header(&mut server, 64, TRANSFER_TIMEOUT)
         .err()
@@ -680,7 +679,7 @@ fn reused_socket_closed_for_writing_retries_on_a_fresh_connection() {
     let ping = WireMessage::ping();
     let (prefix, body) = ping.payload_parts();
     let deadline = Instant::now() + FRAME_TIMEOUT;
-    let (_fresh, reused, _) = pool
+    let (_fresh, reused) = pool
         .send_request(&addr, &scope, &prefix, body, deadline)
         .unwrap();
     assert!(!reused);
@@ -731,11 +730,12 @@ fn shuffle_saturation_preserves_control_frames_and_recovers_on_the_same_socket()
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (mut peer, _) = listener.accept().unwrap();
-    let bulk = WireMessage::PushShuffleChunk {
-        job_id: 1,
-        exchange_id: 2,
-        bucket_id: 0,
-        chunk_bytes: vec![42; 8192],
+    let bulk = WireMessage::FetchShuffleChunkReply {
+        resp: FetchChunkResponse {
+            status: FetchStatus::MoreData,
+            next_offset: 8192,
+            chunks: vec![ChunkPayload::from(vec![42; 8192])],
+        },
     };
     {
         let _slot = scheduler
@@ -761,9 +761,10 @@ fn shuffle_saturation_preserves_control_frames_and_recovers_on_the_same_socket()
         ));
     }
     write_frame(&mut client, &bulk).unwrap();
-    assert!(
-        matches!(read_frame(&mut peer).unwrap(), WireMessage::PushShuffleChunk {chunk_bytes,..} if chunk_bytes.len()==8192)
-    );
+    assert!(matches!(
+        read_frame(&mut peer).unwrap(),
+        WireMessage::FetchShuffleChunkReply { resp } if resp.chunks.len() == 1 && resp.chunks[0].len() == 8192
+    ));
     assert_eq!(scheduler.network.available(), 1);
 }
 
@@ -779,19 +780,28 @@ fn worker_serves_control_requests_while_bulk_replies_wait_for_network_admission(
     let addr = listener.local_addr().unwrap();
     let shutdown = Arc::new(AtomicBool::new(false));
     let node = start_listener(listener, shutdown.clone(), false, |msg| match msg {
-        WireMessage::ReadCommittedChunk { .. } => WireMessage::CommittedChunk {
-            bytes: vec![9; 4096].into(),
+        WireMessage::FetchShuffleChunk { .. } => WireMessage::FetchShuffleChunkReply {
+            resp: FetchChunkResponse {
+                status: FetchStatus::Eof,
+                next_offset: 4096,
+                chunks: vec![ChunkPayload::from(vec![9; 4096])],
+            },
         },
         _ => WireMessage::Ack,
     })
     .unwrap();
-    let request = WireMessage::ReadCommittedChunk {
-        route: None,
-        job: 1,
-        attempt: 0,
-        bucket: 0,
-        seq: 0,
-        feedback: None,
+    let request = WireMessage::FetchShuffleChunk {
+        req: FetchChunkRequest {
+            job_id: 1,
+            exchange_id: 1,
+            attempt_id: 0,
+            partition_id: 0,
+            byte_offset: 0,
+            end_offset: u64::MAX,
+            max_bytes: 65_536,
+            wait_ms: 0,
+            pipelined: false,
+        },
     };
     let mut clients = Vec::new();
     for _ in 0..pool_sizes(host_cpus()).0 + 2 {
@@ -814,200 +824,15 @@ fn worker_serves_control_requests_while_bulk_replies_wait_for_network_admission(
     }
     drop(slot);
     for mut stream in clients {
-        assert!(
-            matches!(read_frame(&mut stream).unwrap(), WireMessage::CommittedChunk { bytes } if bytes.len()==4096)
-        );
+        assert!(matches!(
+            read_frame(&mut stream).unwrap(),
+            WireMessage::FetchShuffleChunkReply { resp } if resp.chunks.len() == 1 && resp.chunks[0].len() == 4096
+        ));
     }
     shutdown.store(true, Ordering::Release);
     node.join().unwrap();
     assert_eq!(scheduler.network.available(), 1);
     assert_eq!(scheduler.network_receive.available(), 1);
-}
-
-#[test]
-fn incoming_shuffle_waits_off_the_control_rpc_pool() {
-    let host = goose_ir::GlobalContext::builder_from_host().build();
-    let scheduler = Arc::new(goose_vector::io_scheduler::HostIoScheduler::new(1, 1, 1));
-    host.set_extension(scheduler.clone());
-    let _host = host.enter();
-    let slot = scheduler
-        .network_receive
-        .try_acquire(&goose_ir::TenantTag::default(), 1)
-        .unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let node = start_listener(listener, shutdown.clone(), false, |_| WireMessage::Ack).unwrap();
-    let mut clients = Vec::new();
-    for _ in 0..pool_sizes(host_cpus()).0 + 2 {
-        let mut s = TcpStream::connect(addr).unwrap();
-        write_frame(
-            &mut s,
-            &WireMessage::PushShuffleChunk {
-                job_id: 1,
-                exchange_id: 0,
-                bucket_id: 0,
-                chunk_bytes: vec![1; 1024],
-            },
-        )
-        .unwrap();
-        clients.push(s);
-    }
-    let mut control = TcpStream::connect(addr).unwrap();
-    for msg in [WireMessage::ping(), WireMessage::CancelJob { job_id: 1 }] {
-        write_frame(&mut control, &msg).unwrap();
-        assert!(matches!(
-            read_frame_bounded(&mut control, 4096, Duration::from_secs(2)).unwrap(),
-            WireMessage::Ack
-        ));
-    }
-    drop(slot);
-    for mut stream in clients {
-        assert!(matches!(read_frame(&mut stream).unwrap(), WireMessage::Ack));
-    }
-    shutdown.store(true, Ordering::Release);
-    node.join().unwrap();
-}
-
-#[test]
-fn refused_restore_frame_leaves_next_chunk_readable() {
-    let host = goose_ir::GlobalContext::builder_from_host().build();
-    let _host = host.enter();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let (mut peer, _) = listener.accept().unwrap();
-    let pool = crate::ExecGlobalContext::current().receive_pool();
-    let limit = pool.limit_bytes();
-    let mut charge = crate::MemoryReservation::new(Some(pool), "test restore admission");
-    charge.try_resize(limit - 128).unwrap();
-    write_frame(
-        &mut client,
-        &WireMessage::RestoreExchangeChunks {
-            job_id: 1,
-            exchange_id: 2,
-            chunks: vec![(1, vec![42; 80]), (2, vec![43; 80])],
-        },
-    )
-    .unwrap();
-    let mut tc = TimeoutCache::default();
-    let header = tc
-        .read_header(&mut peer, MAX_FRAME_BYTES, FRAME_TIMEOUT)
-        .unwrap();
-    let job = tc.read_transfer_job(&mut peer, &header).unwrap().unwrap();
-    assert_eq!(job, 1);
-    assert!(
-        read_transfer_request(&mut peer, &mut tc, header, job)
-            .unwrap()
-            .is_none()
-    );
-    write_frame(
-        &mut client,
-        &WireMessage::PushShuffleChunk {
-            job_id: 1,
-            exchange_id: 2,
-            bucket_id: 1,
-            chunk_bytes: vec![42; 80],
-        },
-    )
-    .unwrap();
-    assert!(matches!(
-        read_frame(&mut peer).unwrap(),
-        WireMessage::PushShuffleChunk { bucket_id: 1, .. }
-    ));
-}
-
-#[test]
-fn restore_exchange_chunks_batches_and_retries_only_unaccepted_suffix() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap().to_string();
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let accepted = Arc::new(Mutex::new(Vec::new()));
-    let seen = accepted.clone();
-    let handle = start_listener(listener, shutdown.clone(), false, move |msg| {
-        let mut seen = seen.lock();
-        match msg {
-            WireMessage::RestoreExchangeChunks {
-                job_id: 1,
-                exchange_id: 2,
-                chunks,
-            } => {
-                // The first 256 chunks fit the count limit. Reject its last two.
-                if seen.is_empty() {
-                    assert_eq!(chunks.len(), 256);
-                    seen.extend(chunks.into_iter().take(254));
-                    WireMessage::RestoredPrefix { count: 254 }
-                } else {
-                    assert_eq!(chunks.len(), 2);
-                    seen.extend(chunks);
-                    WireMessage::PushShuffleAck
-                }
-            }
-            WireMessage::PushShuffleChunk {
-                job_id: 1,
-                exchange_id: 2,
-                bucket_id,
-                chunk_bytes,
-            } => {
-                seen.push((bucket_id, chunk_bytes));
-                WireMessage::PushShuffleAck
-            }
-            _ => WireMessage::error(goose_ir::ErrorCode::Internal, "Unexpected restore request"),
-        }
-    })
-    .unwrap();
-    let mut chunks: Vec<_> = (0..258u16)
-        .map(|i| (i % 16, i.to_le_bytes().to_vec()))
-        .collect();
-    // An oversized singleton keeps the original vectored transport.
-    chunks.push((3, vec![1; 1024 * 1024]));
-    restore_exchange_chunks(&addr, 1, 2, chunks.clone(), &shutdown).unwrap();
-    assert_eq!(*accepted.lock(), chunks);
-    shutdown.store(true, Ordering::Release);
-    handle.thread().unpark();
-    handle.join().unwrap();
-}
-
-#[test]
-fn push_chunk_vectored_round_trips_wire_message_push_shuffle_chunk() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap().to_string();
-    let shutdown = Arc::new(AtomicBool::new(false));
-    type ReceivedChunk = (u64, u64, u16, Vec<u8>);
-    let received: Arc<Mutex<Option<ReceivedChunk>>> = Arc::new(Mutex::new(None));
-    let rx = Arc::clone(&received);
-    let handle = start_listener(
-        listener,
-        Arc::clone(&shutdown),
-        false,
-        move |msg| match msg {
-            WireMessage::PushShuffleChunk {
-                job_id,
-                exchange_id,
-                bucket_id,
-                chunk_bytes,
-            } => {
-                *rx.lock() = Some((job_id, exchange_id, bucket_id, chunk_bytes));
-                WireMessage::PushShuffleAck
-            }
-            other => WireMessage::error(
-                goose_ir::ErrorCode::Internal,
-                format!("unexpected message: {other:?}"),
-            ),
-        },
-    )
-    .unwrap();
-
-    let payload: Vec<u8> = (0..(1024 * 1024 + 37)).map(|i| (i % 251) as u8).collect();
-    push_chunk_vectored(&addr, 0x0123_4567_89ab_cdef, 42, 19, &payload).unwrap();
-    let (job_id, exchange_id, bucket_id, got) = received.lock().take().expect("missing chunk");
-    assert_eq!(job_id, 0x0123_4567_89ab_cdef);
-    assert_eq!(exchange_id, 42);
-    assert_eq!(bucket_id, 19);
-    assert_eq!(got, payload);
-
-    shutdown.store(true, Ordering::Release);
-    handle.thread().unpark();
-    handle.join().unwrap();
 }
 
 #[test]
@@ -1072,17 +897,36 @@ fn stage_pool_prevents_shuffle_deadlock_above_rpc_pool_size() {
         false,
         move |msg| match msg {
             WireMessage::RunStage { job_id, .. } => {
-                // Blocking stage pushes shuffle data back into the SAME worker listener.
+                // Blocking stage pulls shuffle data from the SAME worker listener.
                 // Because RunStage runs on the separate stage-execution pool, fast leaf
-                // PushShuffleChunk RPCs never deadlock behind 64+ active stages.
-                if let Err(e) = push_chunk_vectored(&addr_for_handler, job_id, 1, 0, b"chunk") {
+                // FetchShuffleChunk RPCs never deadlock behind 64+ active stages.
+                let fetch = WireMessage::FetchShuffleChunk {
+                    req: FetchChunkRequest {
+                        job_id,
+                        exchange_id: 1,
+                        attempt_id: 1,
+                        partition_id: 0,
+                        byte_offset: 0,
+                        end_offset: u64::MAX,
+                        max_bytes: 4096,
+                        wait_ms: 0,
+                        pipelined: false,
+                    },
+                };
+                if let Err(e) = send_data_rpc(&addr_for_handler, &fetch, None) {
                     return WireMessage::error(e.code, e.message.clone());
                 }
                 WireMessage::Ack
             }
-            WireMessage::PushShuffleChunk { .. } => {
+            WireMessage::FetchShuffleChunk { .. } => {
                 pushed_handler.fetch_add(1, Ordering::Relaxed);
-                WireMessage::PushShuffleAck
+                WireMessage::FetchShuffleChunkReply {
+                    resp: FetchChunkResponse {
+                        status: FetchStatus::Eof,
+                        next_offset: 5,
+                        chunks: vec![ChunkPayload::from(b"chunk".to_vec())],
+                    },
+                }
             }
             other => WireMessage::error(
                 goose_ir::ErrorCode::Internal,
@@ -1181,7 +1025,13 @@ fn reused_keepalive_connection_is_not_delayed_by_silent_idle_peers() {
     let shutdown = Arc::new(AtomicBool::new(false));
     let handle = start_listener(listener, Arc::clone(&shutdown), false, |msg| match msg {
         WireMessage::Ping { .. } => WireMessage::Ack,
-        WireMessage::PushShuffleChunk { .. } => WireMessage::PushShuffleAck,
+        WireMessage::FetchShuffleChunk { .. } => WireMessage::FetchShuffleChunkReply {
+            resp: FetchChunkResponse {
+                status: FetchStatus::MoreData,
+                next_offset: 640,
+                chunks: vec![ChunkPayload::from(vec![11; 640])],
+            },
+        },
         other => WireMessage::error(
             goose_ir::ErrorCode::Internal,
             format!("unexpected message: {other:?}"),
@@ -1203,24 +1053,31 @@ fn reused_keepalive_connection_is_not_delayed_by_silent_idle_peers() {
 
     let mut active = connect(&addr).unwrap();
     active.set_nodelay(true).unwrap();
-    let chunk = WireMessage::PushShuffleChunk {
-        job_id: 7,
-        exchange_id: 2,
-        bucket_id: 3,
-        chunk_bytes: vec![11; 640],
+    let fetch = WireMessage::FetchShuffleChunk {
+        req: FetchChunkRequest {
+            job_id: 7,
+            exchange_id: 2,
+            attempt_id: 1,
+            partition_id: 3,
+            byte_offset: 0,
+            end_offset: u64::MAX,
+            max_bytes: 65_536,
+            wait_ms: 0,
+            pipelined: false,
+        },
     };
     let t0 = Instant::now();
     for _ in 0..200 {
-        write_frame(&mut active, &chunk).unwrap();
+        write_frame(&mut active, &fetch).unwrap();
         assert!(matches!(
             read_frame(&mut active).unwrap(),
-            WireMessage::PushShuffleAck
+            WireMessage::FetchShuffleChunkReply { .. }
         ));
     }
     let elapsed = t0.elapsed();
     assert!(
         elapsed < Duration::from_millis(500),
-        "200 sequential reused-socket shuffle pushes took {elapsed:?} with {silent_count} silent peers"
+        "200 sequential reused-socket shuffle pulls took {elapsed:?} with {silent_count} silent peers"
     );
 
     let t_stop = Instant::now();
@@ -1239,8 +1096,8 @@ fn pull_committed_chunks_set_nodelay_and_complete_without_nagle_stalls() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     let shutdown = Arc::new(AtomicBool::new(false));
-    let single_chunk = crate::distributed::protocol::ChunkPayload::from(vec![0x5Au8; 256]);
-    let batch_chunk = crate::distributed::protocol::ChunkPayload::from(vec![0xA5u8; 64]);
+    let single_chunk = ChunkPayload::from(vec![0x5Au8; 256]);
+    let batch_chunk = ChunkPayload::from(vec![0xA5u8; 64]);
     let single_srv = single_chunk.clone();
     let batch_srv = batch_chunk.clone();
     let handle = start_listener(
@@ -1248,12 +1105,21 @@ fn pull_committed_chunks_set_nodelay_and_complete_without_nagle_stalls() {
         Arc::clone(&shutdown),
         false,
         move |msg| match msg {
-            WireMessage::ReadCommittedChunk { .. } => WireMessage::CommittedChunk {
-                bytes: single_srv.clone(),
-            },
-            WireMessage::ReadCommittedChunks { keys, .. } => WireMessage::CommittedChunks {
-                chunks: vec![batch_srv.clone(); keys.len()],
-                send_profile: None,
+            WireMessage::FetchShuffleChunk { req } if req.max_bytes == 1 => {
+                WireMessage::FetchShuffleChunkReply {
+                    resp: FetchChunkResponse {
+                        status: FetchStatus::MoreData,
+                        next_offset: 256,
+                        chunks: vec![single_srv.clone()],
+                    },
+                }
+            }
+            WireMessage::FetchShuffleChunk { req } => WireMessage::FetchShuffleChunkReply {
+                resp: FetchChunkResponse {
+                    status: FetchStatus::MoreData,
+                    next_offset: u64::from(req.max_bytes) * 64,
+                    chunks: vec![batch_srv.clone(); req.max_bytes as usize],
+                },
             },
             other => WireMessage::error(
                 goose_ir::ErrorCode::Internal,
@@ -1273,38 +1139,52 @@ fn pull_committed_chunks_set_nodelay_and_complete_without_nagle_stalls() {
     for seq in 0..50u64 {
         write_frame(
             &mut client,
-            &WireMessage::ReadCommittedChunk {
-                route: None,
-                job: 1,
-                attempt: 1,
-                bucket: 0,
-                seq,
-                feedback: None,
+            &WireMessage::FetchShuffleChunk {
+                req: FetchChunkRequest {
+                    job_id: 1,
+                    exchange_id: 1,
+                    attempt_id: 1,
+                    partition_id: 0,
+                    byte_offset: seq * 256,
+                    end_offset: u64::MAX,
+                    max_bytes: 1,
+                    wait_ms: 0,
+                    pipelined: false,
+                },
             },
         )
         .unwrap();
         match read_frame(&mut client).unwrap() {
-            WireMessage::CommittedChunk { bytes } => assert_eq!(bytes.len(), 256),
+            WireMessage::FetchShuffleChunkReply { resp } => {
+                assert_eq!(resp.chunks.len(), 1);
+                assert_eq!(resp.chunks[0].len(), 256);
+            }
             other => panic!("unexpected response: {other:?}"),
         }
     }
     for batch_len in [16usize, 64usize] {
-        let keys: Vec<(u64, u16, u64)> = (0..batch_len as u64).map(|s| (1, 0, s)).collect();
         for _ in 0..25 {
             write_frame(
                 &mut client,
-                &WireMessage::ReadCommittedChunks {
-                    route: None,
-                    job: 1,
-                    keys: keys.clone(),
-                    feedback: None,
+                &WireMessage::FetchShuffleChunk {
+                    req: FetchChunkRequest {
+                        job_id: 1,
+                        exchange_id: 1,
+                        attempt_id: 1,
+                        partition_id: 0,
+                        byte_offset: 0,
+                        end_offset: u64::MAX,
+                        max_bytes: batch_len as u32,
+                        wait_ms: 0,
+                        pipelined: false,
+                    },
                 },
             )
             .unwrap();
             match read_frame(&mut client).unwrap() {
-                WireMessage::CommittedChunks { chunks, .. } => {
-                    assert_eq!(chunks.len(), batch_len);
-                    assert_eq!(chunks[0].len(), 64);
+                WireMessage::FetchShuffleChunkReply { resp } => {
+                    assert_eq!(resp.chunks.len(), batch_len);
+                    assert_eq!(resp.chunks[0].len(), 64);
                 }
                 other => panic!("unexpected response: {other:?}"),
             }
@@ -1335,19 +1215,8 @@ fn timeout_cache_reuses_socket_settings_across_frames() {
     let writer_handle = thread::spawn(move || {
         let mut tx = TimeoutCache::default();
         for i in 0..64u64 {
-            tx.write_frame(
-                &mut client,
-                &WireMessage::MuxGrantCredit {
-                    stream: crate::distributed::protocol::ShuffleStreamId {
-                        job: 1,
-                        exchange: 2,
-                        producer: 3,
-                    },
-                    credit_bytes: 1024,
-                    acked_seq: i,
-                },
-            )
-            .unwrap();
+            tx.write_frame(&mut client, &WireMessage::CancelJob { job_id: i })
+                .unwrap();
         }
         tx.write_sets
     });
@@ -1362,10 +1231,7 @@ fn timeout_cache_reuses_socket_settings_across_frames() {
             _ => panic!("expected frame {i}"),
         };
         let msg = rx.read_body(&mut server, header).unwrap();
-        assert!(matches!(
-            msg,
-            WireMessage::MuxGrantCredit { acked_seq, .. } if acked_seq == i
-        ));
+        assert!(matches!(msg, WireMessage::CancelJob { job_id } if job_id == i));
     }
     let write_sets = writer_handle.join().unwrap();
     assert_eq!(write_sets, 1, "expected 1 SO_SNDTIMEO across 64 writes");
@@ -1378,7 +1244,7 @@ fn timeout_cache_reuses_socket_settings_across_frames() {
 #[test]
 fn timeout_cache_extends_poll_timeout_for_an_incomplete_header() {
     let (mut client, mut server) = tcp_pair();
-    let payload = WireMessage::MuxPing.encode();
+    let payload = WireMessage::OpenDataChannel.encode();
     let len = (payload.len() as u32).to_le_bytes();
     client.write_all(&len[..2]).unwrap();
 
@@ -1437,7 +1303,7 @@ fn timeout_cache_extends_poll_timeout_for_an_incomplete_header() {
     );
     assert!(matches!(
         rx.read_body(&mut server, header).unwrap(),
-        WireMessage::MuxPing
+        WireMessage::OpenDataChannel
     ));
     writer.join().unwrap();
 }
@@ -1467,61 +1333,6 @@ fn zero_frame_length_is_corruption_even_when_the_peer_closes_before_the_tag() {
         .err()
         .expect("zero-length frame must fail");
     assert_eq!(corrupt.code, goose_ir::ErrorCode::DataCorruption);
-}
-
-#[test]
-fn send_rpc_typed_timed_reports_connection_reuse_and_linux_kernel_rtt() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap().to_string();
-    let stopped = Arc::new(AtomicBool::new(false));
-    let worker = start_listener(listener, stopped.clone(), false, |req| match req {
-        WireMessage::Ping { .. } => WireMessage::Pong {
-            instance_id: 1,
-            cpu_cores: 1,
-            slot_capacity: 1,
-            active_tasks: 0,
-        },
-        other => WireMessage::error(
-            goose_ir::ErrorCode::Internal,
-            format!("unexpected {other:?}"),
-        ),
-    })
-    .unwrap();
-
-    let (resp1, t1) = send_rpc_typed_timed(&addr, &WireMessage::ping()).unwrap();
-    assert!(matches!(resp1, WireMessage::Pong { .. }));
-    assert!(
-        !t1.reused,
-        "first RPC on a fresh endpoint must not be reused"
-    );
-    assert!(t1.rpc_ns > 0);
-
-    let (resp2, t2) = send_rpc_typed_timed(&addr, &WireMessage::ping()).unwrap();
-    assert!(matches!(resp2, WireMessage::Pong { .. }));
-    assert!(t2.reused, "second RPC should reuse the pooled connection");
-    assert!(t2.rpc_ns > 0);
-
-    #[cfg(target_os = "linux")]
-    {
-        let rtt1 = t1
-            .kernel_rtt_ns
-            .expect("Linux TCP_INFO should report kernel RTT on first RPC");
-        let rtt2 = t2
-            .kernel_rtt_ns
-            .expect("Linux TCP_INFO should report kernel RTT on reused RPC");
-        assert!(
-            rtt1 > 0 && rtt1 < 1_500_000,
-            "loopback kernel RTT should be well under 1.5 ms, got {rtt1} ns"
-        );
-        assert!(
-            rtt2 > 0 && rtt2 < 1_500_000,
-            "loopback kernel RTT should be well under 1.5 ms, got {rtt2} ns"
-        );
-    }
-
-    stopped.store(true, Ordering::Release);
-    worker.thread().unpark();
-    worker.join().unwrap();
 }
 
 #[test]
@@ -1611,8 +1422,12 @@ fn rpc_reply_in_query_pool_succeeds_when_process_receive_pool_is_full() {
 
     let payload = vec![7u8; MAX_SPLIT_FRAME_BYTES + 1024];
     let serve_once = |payload: Vec<u8>| {
-        let reply_msg = WireMessage::CommittedChunk {
-            bytes: super::super::protocol::ChunkPayload::from(payload),
+        let reply_msg = WireMessage::FetchShuffleChunkReply {
+            resp: FetchChunkResponse {
+                status: FetchStatus::Eof,
+                next_offset: payload.len() as u64,
+                chunks: vec![ChunkPayload::from(payload)],
+            },
         };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
@@ -1631,7 +1446,10 @@ fn rpc_reply_in_query_pool_succeeds_when_process_receive_pool_is_full() {
     let (addr1, server1) = serve_once(payload.clone());
     let query_pool = crate::MemoryPool::new(4 * MAX_FRAME_BYTES);
     let got = send_rpc_typed_in_pool(&addr1, &WireMessage::ping(), &query_pool).unwrap();
-    assert!(matches!(got, WireMessage::CommittedChunk { bytes } if bytes.len() == payload.len()));
+    assert!(matches!(
+        got,
+        WireMessage::FetchShuffleChunkReply { resp } if resp.chunks.len() == 1 && resp.chunks[0].len() == payload.len()
+    ));
     assert_eq!(query_pool.reserved_bytes(), 0);
     server1.join().unwrap();
 
@@ -1761,38 +1579,32 @@ fn cancelling_a_job_stops_its_blocked_reply_and_releases_the_payload() {
         shutdown.clone(),
         false,
         None,
-        None,
         Some(scopes),
         move |msg, _| {
             assert!(matches!(
                 msg,
-                WireMessage::ReadCommittedChunk { job: 7, .. }
+                WireMessage::FetchShuffleChunk {
+                    req: FetchChunkRequest { job_id: 7, .. }
+                }
             ));
             let mut charge = crate::MemoryReservation::new(Some(reply_pool.clone()), "reply");
             charge.try_grow(REPLY_BYTES).unwrap();
             let _ = replied.send(());
-            WireMessage::CommittedChunk {
-                bytes: ChunkPayload::from_owner(Charged {
-                    bytes: vec![1; REPLY_BYTES],
-                    _charge: charge,
-                }),
+            WireMessage::FetchShuffleChunkReply {
+                resp: FetchChunkResponse {
+                    status: FetchStatus::Eof,
+                    next_offset: REPLY_BYTES as u64,
+                    chunks: vec![ChunkPayload::from_owner(Charged {
+                        bytes: vec![1; REPLY_BYTES],
+                        _charge: charge,
+                    })],
+                },
             }
         },
     )
     .unwrap();
     let mut client = TcpStream::connect(addr).unwrap();
-    write_frame(
-        &mut client,
-        &WireMessage::ReadCommittedChunk {
-            route: None,
-            job: 7,
-            attempt: 0,
-            bucket: 0,
-            seq: 0,
-            feedback: None,
-        },
-    )
-    .unwrap();
+    write_frame(&mut client, &test_fetch(7)).unwrap();
     let mut listener = ListenerGuard(shutdown, Some(server));
     reply_ready.recv_timeout(TEST_STEP).unwrap();
     assert_eq!(pool.reserved_bytes(), REPLY_BYTES);
@@ -1843,12 +1655,19 @@ impl Drop for ListenerGuard {
     }
 }
 
-fn test_push(job_id: u64) -> WireMessage {
-    WireMessage::PushShuffleChunk {
-        job_id,
-        exchange_id: 2,
-        bucket_id: 1,
-        chunk_bytes: vec![5; 64],
+fn test_fetch(job_id: u64) -> WireMessage {
+    WireMessage::FetchShuffleChunk {
+        req: FetchChunkRequest {
+            job_id,
+            exchange_id: 2,
+            attempt_id: 1,
+            partition_id: 0,
+            byte_offset: 0,
+            end_offset: 64,
+            max_bytes: 64,
+            wait_ms: 0,
+            pipelined: false,
+        },
     }
 }
 
@@ -1867,11 +1686,10 @@ fn scoped_listener(
         shutdown.clone(),
         false,
         None,
-        None,
         Some(scopes),
         move |msg, _| {
             seen.lock().push(msg);
-            WireMessage::PushShuffleAck
+            WireMessage::Ack
         },
     )
     .unwrap();
@@ -1883,54 +1701,6 @@ fn expect_cancelled(reply: WireMessage) {
         WireMessage::Error { code, .. } => assert_eq!(code, goose_ir::ErrorCode::Cancelled),
         other => panic!("expected a cancellation reply, got {other:?}"),
     }
-}
-
-#[test]
-fn a_truncated_transfer_job_id_fails_at_once_instead_of_spinning() {
-    let frame = frame_bytes(&test_push(7));
-    // Every length of the job ID short of its eight bytes, then end of stream.
-    for have in 0..8 {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let mut peer = accept_within(&listener, TEST_STEP).unwrap();
-        client.write_all(&frame[..5 + have]).unwrap();
-        client.shutdown(std::net::Shutdown::Write).unwrap();
-        let mut tc = TimeoutCache::default();
-        let header = tc
-            .read_header(&mut peer, MAX_FRAME_BYTES, FRAME_TIMEOUT)
-            .unwrap();
-        let started = Instant::now();
-        let error = tc.read_transfer_job(&mut peer, &header).unwrap_err();
-        assert!(started.elapsed() < Duration::from_secs(5), "{have} bytes");
-        assert_eq!(error.code, goose_ir::ErrorCode::Transport, "{have} bytes");
-    }
-    // Through the listener, the connection closes promptly and no transfer is handled.
-    let scopes: TransferScopes = Arc::new(|job| {
-        (job == 7).then(|| (Arc::default(), goose_vector::QueryDeadline::default()))
-    });
-    let (addr, handled, _listener) = scoped_listener(scopes);
-    for have in 0..8 {
-        let mut client = TcpStream::connect(&addr).unwrap();
-        client.write_all(&frame[..5 + have]).unwrap();
-        client.shutdown(std::net::Shutdown::Write).unwrap();
-        client.set_read_timeout(Some(TEST_STEP)).unwrap();
-        let started = Instant::now();
-        let mut rest = Vec::new();
-        match client.read_to_end(&mut rest) {
-            Ok(_) => {}
-            Err(error) => assert_ne!(error.kind(), io::ErrorKind::WouldBlock, "{have} bytes"),
-        }
-        assert!(started.elapsed() < Duration::from_secs(5), "{have} bytes");
-    }
-    assert!(handled.lock().is_empty());
-    // The listener still serves a whole transfer.
-    let mut client = TcpStream::connect(&addr).unwrap();
-    write_frame(&mut client, &test_push(7)).unwrap();
-    assert!(matches!(
-        read_frame(&mut client).unwrap(),
-        WireMessage::PushShuffleAck
-    ));
-    assert_eq!(handled.lock().len(), 1);
 }
 
 #[test]
@@ -1951,12 +1721,12 @@ fn transfers_of_stopped_or_absent_jobs_get_an_error_reply() {
     let (addr, handled, _listener) = scoped_listener(scopes);
     for job in [7, 9] {
         let mut client = TcpStream::connect(&addr).unwrap();
-        write_frame(&mut client, &test_push(job)).unwrap();
+        write_frame(&mut client, &test_fetch(job)).unwrap();
         expect_cancelled(read_frame(&mut client).unwrap());
     }
     // A job the worker does not know is reported as lost, like the inbox does.
     let mut client = TcpStream::connect(&addr).unwrap();
-    write_frame(&mut client, &test_push(8)).unwrap();
+    write_frame(&mut client, &test_fetch(8)).unwrap();
     match read_frame(&mut client).unwrap() {
         WireMessage::Error { code, message, .. } => {
             assert_eq!(code, goose_ir::ErrorCode::Transport);
@@ -1968,49 +1738,6 @@ fn transfers_of_stopped_or_absent_jobs_get_an_error_reply() {
 }
 
 #[test]
-fn a_transfer_keeps_the_job_generation_it_arrived_in() {
-    let generation = Arc::new(Mutex::new(Arc::new(AtomicBool::new(false))));
-    let (resolved, arrived) = std::sync::mpsc::channel();
-    let current = Arc::clone(&generation);
-    let resolved = Mutex::new(resolved);
-    let scopes: TransferScopes = Arc::new(move |job| {
-        let scope = (job == 7).then(|| {
-            (
-                Arc::clone(&current.lock()),
-                goose_vector::QueryDeadline::default(),
-            )
-        });
-        let _ = resolved.lock().send(());
-        scope
-    });
-    let (addr, handled, _listener) = scoped_listener(scopes);
-    // Everything but the end of the body: the transfer has arrived and resolved its job.
-    let frame = frame_bytes(&test_push(7));
-    let mut client = TcpStream::connect(&addr).unwrap();
-    client.write_all(&frame[..frame.len() - 10]).unwrap();
-    arrived
-        .recv_timeout(TEST_STEP)
-        .expect("the transfer resolves its job on arrival");
-    // The job is cleared and started again under the same ID before the transfer runs.
-    {
-        let mut generation = generation.lock();
-        generation.store(true, Ordering::Release);
-        *generation = Arc::new(AtomicBool::new(false));
-    }
-    // The transfer still belongs to the cleared generation: it is refused without its body.
-    expect_cancelled(read_frame(&mut client).unwrap());
-    assert!(handled.lock().is_empty());
-    // A transfer that arrives in the new generation is handled.
-    let mut client = TcpStream::connect(&addr).unwrap();
-    write_frame(&mut client, &test_push(7)).unwrap();
-    assert!(matches!(
-        read_frame(&mut client).unwrap(),
-        WireMessage::PushShuffleAck
-    ));
-    assert_eq!(handled.lock().len(), 1);
-}
-
-#[test]
 fn a_transfer_waiting_for_admission_holds_no_connection() {
     let host = goose_ir::GlobalContext::builder_from_host().build();
     let scheduler = Arc::new(goose_vector::io_scheduler::HostIoScheduler::new(1, 1, 1));
@@ -2018,8 +1745,8 @@ fn a_transfer_waiting_for_admission_holds_no_connection() {
     let _host = host.enter();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
-    let push = test_push(1);
-    let (prefix, body) = push.payload_parts();
+    let bulk = bulk_fetch_reply(64);
+    let (prefix, body) = bulk.payload_parts();
     let pool = ConnectionPool::default();
     {
         let _slot = scheduler
@@ -2045,7 +1772,7 @@ fn a_transfer_waiting_for_admission_holds_no_connection() {
         );
     }
     // Once admitted, the request connects and is sent.
-    let (conn, reused, _) = pool
+    let (conn, reused) = pool
         .send_request(
             &addr,
             &ConnectionScope::default(),
@@ -2058,7 +1785,7 @@ fn a_transfer_waiting_for_admission_holds_no_connection() {
     let mut peer = accept_within(&listener, TEST_STEP).unwrap();
     assert!(matches!(
         read_frame(&mut peer).unwrap(),
-        WireMessage::PushShuffleChunk { job_id: 1, .. }
+        WireMessage::FetchShuffleChunkReply { .. }
     ));
     drop(conn);
     assert_eq!(scheduler.network.available(), 1);
@@ -2100,82 +1827,6 @@ fn an_abandonable_wait_ends_at_its_deadline_or_interrupt() {
 }
 
 #[test]
-fn cancelling_a_push_stops_its_admission_wait_without_connecting() {
-    let host = goose_ir::GlobalContext::builder_from_host().build();
-    let scheduler = Arc::new(goose_vector::io_scheduler::HostIoScheduler::new(1, 1, 1));
-    host.set_extension(scheduler.clone());
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let addr = listener.local_addr().unwrap().to_string();
-    let slot = scheduler
-        .network
-        .try_acquire(&goose_ir::TenantTag::default(), 1)
-        .unwrap();
-    let cancelled = Arc::new(AtomicBool::new(false));
-    thread::scope(|scope| {
-        let push = scope.spawn(|| {
-            let _host = host.enter();
-            push_chunk_blocking(&addr, 1, 2, 0, &[7; 4096], Some(&cancelled))
-        });
-        let waiting = Instant::now();
-        while scheduler.network.statistics().queued == 0 {
-            assert!(
-                waiting.elapsed() < TEST_STEP,
-                "the push queues for admission"
-            );
-            thread::yield_now();
-        }
-        let started = Instant::now();
-        cancelled.store(true, Ordering::Release);
-        let error = push.join().unwrap().unwrap_err();
-        assert!(started.elapsed() < Duration::from_secs(5));
-        assert_eq!(error.code, goose_ir::ErrorCode::Cancelled);
-    });
-    assert_eq!(
-        listener.accept().unwrap_err().kind(),
-        io::ErrorKind::WouldBlock,
-        "a push cancelled in admission never connects"
-    );
-    drop(slot);
-    assert_eq!(scheduler.network.available(), 1);
-}
-
-#[test]
-fn cancelling_a_push_stops_its_acknowledgement_wait() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap().to_string();
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let (received, waiting) = std::sync::mpsc::channel();
-    let (finished, release) = std::sync::mpsc::channel::<()>();
-    thread::scope(|scope| {
-        // Owned by the scope body, so a failed assertion drops it and frees the server.
-        let finished = finished;
-        scope.spawn(move || {
-            // Read the push but never acknowledge it.
-            let Ok(mut peer) = accept_within(&listener, TEST_STEP) else {
-                return;
-            };
-            let _ = read_frame(&mut peer);
-            let _ = received.send(());
-            let _ = release.recv_timeout(TEST_STEP);
-        });
-        let push = scope.spawn(|| {
-            let _backstop = goose_vector::QueryDeadline::after_ms(Some(30_000)).enter();
-            push_chunk_blocking(&addr, 1, 2, 0, &[7; 4096], Some(&cancelled))
-        });
-        waiting
-            .recv_timeout(TEST_STEP)
-            .expect("the push reaches its peer");
-        let started = Instant::now();
-        cancelled.store(true, Ordering::Release);
-        let error = push.join().unwrap().unwrap_err();
-        assert!(started.elapsed() < Duration::from_secs(5));
-        assert_eq!(error.code, goose_ir::ErrorCode::Cancelled);
-        drop(finished);
-    });
-}
-
-#[test]
 fn a_stalled_transfer_body_fails_at_its_idle_deadline() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -2214,4 +1865,104 @@ fn a_stalled_transfer_body_fails_at_its_idle_deadline() {
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     assert!(started.elapsed() < TEST_STEP);
     drop(client);
+}
+
+#[test]
+fn fetch_batch_frame_overflow_and_local_abort_preserve_consume_once_chunks() {
+    use crate::distributed::inbox::WorkerInbox;
+    use crate::distributed::partition_store::FetchChunkRequest;
+    use crate::distributed::partition_store::FetchStatus;
+    use crate::distributed::partition_store::ShufflePartitionStore;
+    use crate::distributed::protocol::WireMessage;
+
+    let store = ShufflePartitionStore::new(crate::MemoryPool::new(16 * 1024 * 1024), false);
+    let inbox = WorkerInbox::default();
+    let job_id = 4242u64;
+    let attempt_id = 77u64;
+    let cancelled = Arc::new(AtomicBool::new(false));
+    store.open_job(job_id);
+    inbox.open(job_id);
+
+    let writer = store
+        .begin_pipelined_attempt(job_id, attempt_id, 0, 3, None, Arc::clone(&cancelled))
+        .unwrap();
+    let p0_payload = vec![0xAAu8; 128];
+    let p1_payload = vec![0xBBu8; 180];
+    let p2_payload = vec![0xCCu8; 128];
+    writer.append_wire(0, Arc::new(p0_payload.clone())).unwrap();
+    writer.append_wire(1, Arc::new(p1_payload.clone())).unwrap();
+    writer.append_wire(2, Arc::new(p2_payload.clone())).unwrap();
+    let _table = writer.seal().unwrap();
+
+    let mk_req = |partition_id: u16| FetchChunkRequest {
+        job_id,
+        exchange_id: 1,
+        attempt_id,
+        partition_id,
+        byte_offset: 0,
+        end_offset: u64::MAX,
+        max_bytes: 4096,
+        wait_ms: 0,
+        pipelined: true,
+    };
+
+    // Frame limit 320B (`max_batch_bytes = 160B`):
+    // - p0 (128B) fits (`used_bytes = 128 < 160`, `frame_wire_bytes = 5 + 145 = 150B`,
+    //   `remaining_frame = 153B > 0`), so idx=1 executes `try_fetch_chunks_non_blocking(p1)`.
+    // - p1 is a single 180B chunk (`resp_wire_len = 197B`), so `150 + 197 = 347 > 320` hits the
+    //   frame-overflow break and must drop `PendingConsumeReclaim` WITHOUT reclaiming p1.
+    let WireMessage::FetchShuffleBatchReply { resps } =
+        super::data_server::handle_fetch_batch_with_frame_limit(
+            &store,
+            &inbox,
+            4096,
+            false,
+            vec![mk_req(0), mk_req(1)],
+            320,
+        )
+    else {
+        panic!("expected FetchShuffleBatchReply");
+    };
+    assert_eq!(resps.len(), 1);
+    assert_eq!(resps[0].status, FetchStatus::Eof);
+    assert_eq!(resps[0].chunks.len(), 1);
+    assert_eq!(&*resps[0].chunks[0], p0_payload.as_slice());
+
+    // Follow-up fetch of p1 must still return its full payload (no silent row loss).
+    let retry_p1 = store.fetch_chunks(mk_req(1)).unwrap();
+    assert_eq!(retry_p1.status, FetchStatus::Eof);
+    assert_eq!(retry_p1.chunks.len(), 1);
+    assert_eq!(&*retry_p1.chunks[0], p1_payload.as_slice());
+
+    // Local non-blocking fetch: dropping `PendingConsumeReclaim` uncommitted (simulating a
+    // tight-pool abort before committing the slice) must leave p2 intact for retry.
+    let (local_first, pending) = store
+        .try_fetch_local_non_blocking(mk_req(2))
+        .unwrap()
+        .expect("p2 present");
+    assert_eq!(local_first.status, FetchStatus::Eof);
+    assert_eq!(local_first.items.len(), 1);
+    assert!(pending.is_some());
+    drop(pending);
+
+    let (local_retry, pending_commit) = store
+        .try_fetch_local_non_blocking(mk_req(2))
+        .unwrap()
+        .expect("p2 still intact after dropped reclaim");
+    assert_eq!(local_retry.status, FetchStatus::Eof);
+    assert_eq!(local_retry.items.len(), 1);
+    match &local_retry.items[0] {
+        crate::distributed::partition_store::LocalFetchItem::Wire(buf) => {
+            assert_eq!(&**buf, p2_payload.as_slice());
+        }
+        crate::distributed::partition_store::LocalFetchItem::Rows(_) => {
+            panic!("expected wire payload")
+        }
+    }
+    store.commit_consume_once_reclaim(pending_commit.expect("reclaim handle"));
+
+    // After committing reclaim, hot memory for p2 has been released.
+    let after_commit = store.fetch_chunks(mk_req(2)).unwrap();
+    assert_eq!(after_commit.status, FetchStatus::Eof);
+    assert!(after_commit.chunks.is_empty());
 }

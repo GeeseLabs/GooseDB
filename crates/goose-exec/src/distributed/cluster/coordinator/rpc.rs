@@ -198,17 +198,26 @@ pub(super) fn send_stage_rpc(
             } else {
                 match send_rpc_typed_in_pool(
                     addr,
-                    &WireMessage::ReadCommittedChunk {
-                        route: None,
-                        job: env.job_id,
-                        attempt,
-                        bucket,
-                        seq: 0,
-                        feedback: None,
+                    &WireMessage::FetchShuffleChunk {
+                        req: crate::distributed::partition_store::FetchChunkRequest {
+                            job_id: env.job_id,
+                            exchange_id: out.exchange_id,
+                            attempt_id: attempt,
+                            partition_id: bucket,
+                            byte_offset: 0,
+                            end_offset: u64::MAX,
+                            max_bytes: crate::distributed::transport::MAX_FRAME_BYTES as u32,
+                            wait_ms: 0,
+                            pipelined: false,
+                        },
                     },
                     &env.stages.coordinator_pool,
                 ) {
-                    Ok(WireMessage::CommittedChunk { bytes }) => Some(bytes),
+                    Ok(WireMessage::FetchShuffleChunkReply { mut resp })
+                        if resp.chunks.len() == 1 =>
+                    {
+                        resp.chunks.pop()
+                    }
                     _ => None,
                 }
             };
@@ -554,39 +563,6 @@ pub(super) fn build_outgoing_exchange_with_store(
     );
     out.stream_overlap = stream_overlap;
     out
-}
-
-pub(super) fn open_consumer_stream_exchange(
-    env: &TcpExecEnv<'_>,
-    eid: u64,
-    consumer_workers: usize,
-    expected_producers: usize,
-) -> Result<(), DistributedError> {
-    let expected = u16::try_from(expected_producers).unwrap_or(u16::MAX);
-    let credit = env.config.exchange_credit_window_bytes as u64;
-    run_workers(
-        &env.stages.failure,
-        env.job_id,
-        env.worker_addrs,
-        consumer_workers,
-        |_, addr| match send_rpc_typed(
-            addr,
-            &WireMessage::OpenStreamExchange {
-                job_id: env.job_id,
-                exchange_id: eid,
-                expected_producers: expected,
-                credit_window_bytes: credit,
-            },
-        )
-        .map_err(|e| (*e).clone())?
-        {
-            WireMessage::Ack => Ok(()),
-            other => Err(DistributedError::transport(format!(
-                "Unexpected OpenStreamExchange response: {other:?}"
-            ))),
-        },
-    )?;
-    Ok(())
 }
 
 pub(in super::super) fn run_workers<T: Send>(

@@ -45,6 +45,7 @@ use parking_lot::Mutex;
 
 use super::DEFAULT_CPU_QUANTUM_NS;
 use super::DriverBlock;
+#[cfg(test)]
 use super::DriverTicket;
 use super::MorselThreadPool;
 use super::NESTED_NS;
@@ -121,6 +122,7 @@ impl Continuation {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CreditWait {
     Resumed,
@@ -131,6 +133,7 @@ pub(crate) enum CreditWait {
 /// Suspends the current continuation until the scheduler grants credit. Without
 /// a scoped continuation, returns [`CreditWait::Blocking`] so the caller uses
 /// its ordinary blocking transport path.
+#[cfg(test)]
 pub(crate) fn wait_for_credit(ticket: Option<DriverTicket>) -> CreditWait {
     CURRENT.with_borrow(|slot| match slot {
         None => CreditWait::Blocking,

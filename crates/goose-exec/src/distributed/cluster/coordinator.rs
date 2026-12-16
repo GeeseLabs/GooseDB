@@ -89,8 +89,12 @@ use crate::planner::PhysicalPlan;
 
 pub(super) type WorkerSinkOutcomes = Vec<(usize, Vec<u8>)>;
 type StageRows<T = BucketStat> = (Vec<RowVector>, ExecutionProfileNode, Vec<T>);
+type PullTables = Vec<(
+    String,
+    crate::distributed::partition_store::CompactPartitionTable,
+)>;
 type QueryRows = (Vec<RowVector>, ExecutionProfileNode, Option<SinkCommitInfo>);
-type TcpStageResult = (StageRows, WorkerSinkOutcomes);
+type TcpStageResult = (StageRows, WorkerSinkOutcomes, PullTables);
 
 #[derive(Clone, Copy)]
 struct TcpSink<'a> {
@@ -790,7 +794,6 @@ impl Coordinator {
                 let live_pair = AtomicBool::new(false);
                 let mark_live_query = || live_pair.store(true, Ordering::Release);
                 let tcp_env = TcpExecEnv {
-                    direct_output: None,
                     mark_live_query: &mark_live_query,
                     output: guarded_output.as_ref(),
                     output_started: &output_started,
@@ -822,7 +825,7 @@ impl Coordinator {
                             Self::can_overlap_pipeline(&tcp_env),
                         )?;
                         Self::run_tcp_fragment(&root.plan, root.pipeline, &tcp_env, None, None)
-                            .map(|((rows, profile, _), _)| (rows, profile, None))
+                            .map(|((rows, profile, _), _, _)| (rows, profile, None))
                     }
                 };
                 // A static partition has no split-claim RPC. Sample its cumulative counters
@@ -962,10 +965,8 @@ impl Coordinator {
                 // Workers have stopped and the first execution's exchange state was cleared.
                 let lost_fragment = roster.restart_required.load(Ordering::Acquire);
                 if let (Some(checkpoint), Err(error)) = (&checkpoint, &res) {
-                    let live_failure = live_pair.load(Ordering::Acquire)
-                        && (error.code == ErrorCode::Transport
-                            || (error.code == ErrorCode::MemoryLimitExceeded
-                                && roster.owns_inboxes()));
+                    let live_failure =
+                        live_pair.load(Ordering::Acquire) && error.code == ErrorCode::Transport;
                     if (live_failure
                         || (lost_fragment
                             && matches!(error.code, ErrorCode::Transport | ErrorCode::CasConflict)))
@@ -1167,7 +1168,6 @@ impl Coordinator {
         part: Partitioning,
         filter_keys: &[(u32, bool)],
         pipeline: Option<super::stage_dag::PipelineEdge>,
-        push_estimate: Option<(u64, u64)>,
         env: &TcpExecEnv<'_>,
     ) -> Result<Vec<(u32, KeyRange)>, DistributedError> {
         let auto_offload = should_auto_offload_to_object_store(input, &part, None, env);
@@ -1201,19 +1201,7 @@ impl Coordinator {
                 })
                 .collect();
         }
-        let budget = env.direct_exchange_budget();
-        let retain = env.stages.retain_after_input(input, budget);
-        let paired = pipeline.is_some();
-        let direct = out.object_store.is_none()
-            && push_estimate.is_some()
-            && !retain
-            && env.roster.workers(env.job_id, env.credit_job)? == env.worker_addrs
-            && env.roster.pin_inboxes(env.worker_addrs);
-        let env = &TcpExecEnv {
-            direct_output: direct.then_some(eid),
-            ..*env
-        };
-        let ((_, mut prof, mut bucket_stats), _) =
+        let ((_, mut prof, mut bucket_stats), _, pull_tables) =
             Self::run_tcp_fragment(input, pipeline, env, Some(out.clone()), None)?;
         let key_ranges = bucket_stats
             .iter_mut()
@@ -1224,7 +1212,25 @@ impl Coordinator {
                     .map(|&(slot, _)| (slot, KeyRange::default()))
                     .collect()
             });
-        let mut completed = CompletedExchange::from_stage_result(&part, &out, &bucket_stats);
+        let pull_directory = if out.object_store.is_none() {
+            let num_parts = if matches!(part, Partitioning::Broadcast) {
+                1
+            } else {
+                out.num_buckets.max(1)
+            };
+            Some(
+                crate::distributed::partition_store::ExchangeDirectory::from_tables(
+                    eid,
+                    num_parts,
+                    pull_tables,
+                )?
+                .freeze(),
+            )
+        } else {
+            None
+        };
+        let mut completed =
+            CompletedExchange::from_stage_result(&part, &out, &bucket_stats, pull_directory);
         if auto_offload {
             prof.operator.push_str(" [auto object-store offload]");
         }
@@ -1236,21 +1242,6 @@ impl Coordinator {
             &mut prof,
             env,
         )?;
-        if let Some(estimate) = push_estimate.filter(|_| direct) {
-            completed.check_direct_volume(estimate, env.worker_addrs.len(), budget);
-            let next = if completed.retain_next {
-                ", retain downstream"
-            } else {
-                ""
-            };
-            prof.operator.push_str(&format!(
-                " [direct exchange, {} rows, {} bytes, 0 retained{next}]",
-                completed.total_rows, completed.total_bytes
-            ));
-        }
-        // A materialized intermediate still carries the observed decision to
-        // every dependent exchange. A paired input may only now be complete.
-        completed.retain_next |= retain || (paired && env.stages.retain_after_input(input, budget));
         env.stages.record_exchange_profile(eid, prof);
         env.stages.record_completed_exchange(eid, completed);
         Ok(key_ranges)
@@ -1374,9 +1365,7 @@ impl Coordinator {
         } else {
             OverlapStageGuard::run(env, || {
                 let overlap = prepare(true)?;
-                if overlap.is_some() {
-                    open_consumer_stream_exchange(env, eid, consumer_workers, producer_workers)?;
-                } else {
+                if overlap.is_none() {
                     prepare(false)?;
                 }
                 Ok(overlap)
@@ -1408,7 +1397,7 @@ impl Coordinator {
             env.stages.record_object_store_exchange(eid);
         }
         let Some(instances) = overlap else {
-            let ((_, mut profile, stats), _) = Self::dispatch_tcp(
+            let ((_, mut profile, stats), _, pull_tables) = Self::dispatch_tcp(
                 &resolved_prod,
                 env,
                 Some(prod_out.clone()),
@@ -1416,7 +1405,25 @@ impl Coordinator {
                 Some(producer_scans),
                 None,
             )?;
-            let mut completed = CompletedExchange::from_stage_result(&part, &prod_out, &stats);
+            let pull_directory = if prod_out.object_store.is_none() {
+                let num_parts = if matches!(part, Partitioning::Broadcast) {
+                    1
+                } else {
+                    prod_out.num_buckets.max(1)
+                };
+                Some(
+                    crate::distributed::partition_store::ExchangeDirectory::from_tables(
+                        eid,
+                        num_parts,
+                        pull_tables,
+                    )?
+                    .freeze(),
+                )
+            } else {
+                None
+            };
+            let mut completed =
+                CompletedExchange::from_stage_result(&part, &prod_out, &stats, pull_directory);
             if auto_offload {
                 profile.operator.push_str(" [auto object-store offload]");
             }
@@ -1439,23 +1446,59 @@ impl Coordinator {
             )?;
             return run_consumer(inputs);
         };
+        let attempt_ids: Vec<u64> = (0..producer_workers)
+            .map(|_| super::next_distributed_job_id())
+            .collect();
+        let num_parts = if matches!(part, Partitioning::Broadcast) {
+            1
+        } else {
+            prod_out.num_buckets.max(1)
+        };
+        let unsealed_tables: Vec<(
+            String,
+            crate::distributed::partition_store::CompactPartitionTable,
+        )> = (0..producer_workers)
+            .map(|w| {
+                (
+                    env.worker_addrs[w].clone(),
+                    crate::distributed::partition_store::CompactPartitionTable {
+                        attempt_id: attempt_ids[w],
+                        producer_id: w as u32,
+                        total_rows: 0,
+                        partition_bytes: vec![0; usize::from(num_parts)],
+                    },
+                )
+            })
+            .collect();
+        let live_dir = crate::distributed::partition_store::ExchangeDirectory::from_tables(
+            eid,
+            num_parts,
+            unsealed_tables,
+        )?
+        .freeze();
+        prod_inputs.preallocated_attempts = Some(attempt_ids);
         env.stages.record_completed_exchange(
             eid,
-            CompletedExchange::from_stage_result(&part, &prod_out, &[]),
+            CompletedExchange::from_stage_result(&part, &prod_out, &[], Some(live_dir.clone())),
         );
         let cons_inputs = StageInputPlan {
             reserved_stage: Some((consumer_stage, instances)),
+            preallocated_attempts: None,
             active_workers: consumer_workers,
             per_worker_specs: (0..consumer_workers)
                 .map(|w| {
-                    vec![IncomingExchangeSpec::assigned(
+                    let mut spec = IncomingExchangeSpec::assigned(
                         eid,
                         prod_out.num_buckets,
                         false,
                         (0..prod_out.num_buckets)
                             .filter(|b| usize::from(prod_out.bucket_owners[usize::from(*b)]) == w)
                             .collect(),
-                    )]
+                    );
+                    spec.producer_addrs = env.worker_addrs[..producer_workers].to_vec();
+                    spec.pull_directory = Some(live_dir.wire_arc());
+                    spec.pipelined = true;
+                    vec![spec]
                 })
                 .collect(),
         };
@@ -1515,11 +1558,34 @@ impl Coordinator {
         {
             return cons_res;
         }
-        let ((_, prod_prof, prod_stats), _) = prod_res?;
+        // If the concurrent consumer failed with a root non-cancellation error (e.g. Transport)
+        // and its OverlapStageGuard cancelled the producer, surface the consumer's root failure
+        // rather than the producer's secondary cancellation so live-pipeline retry can run.
+        if prod_res
+            .as_ref()
+            .is_err_and(|e| e.code == goose_ir::ErrorCode::Cancelled)
+            && cons_res
+                .as_ref()
+                .is_err_and(|e| e.code != goose_ir::ErrorCode::Cancelled)
+            && !env
+                .stages
+                .parent_cancelled
+                .is_some_and(|f| f.load(Ordering::Acquire))
+            && env.config.query_deadline.remaining_ms() != Some(0)
+        {
+            return cons_res;
+        }
+        let ((_, prod_prof, prod_stats), _, prod_tables) = prod_res?;
+        let sealed_dir = crate::distributed::partition_store::ExchangeDirectory::from_tables(
+            eid,
+            num_parts,
+            prod_tables,
+        )?
+        .freeze();
         env.stages.record_exchange_profile(eid, prod_prof);
         env.stages.record_completed_exchange(
             eid,
-            CompletedExchange::from_stage_result(&part, &prod_out, &prod_stats),
+            CompletedExchange::from_stage_result(&part, &prod_out, &prod_stats, Some(sealed_dir)),
         );
         cons_res
     }
@@ -1533,11 +1599,7 @@ impl Coordinator {
     ) -> Result<TcpStageResult, DistributedError> {
         let mut workers = env.roster.workers(env.job_id, env.credit_job)?;
         if let Some(producer) = pipeline {
-            if workers == env.worker_addrs
-                && !env
-                    .stages
-                    .retain_after_input(&producer.plan, env.direct_exchange_budget())
-            {
+            if workers == env.worker_addrs {
                 return Self::run_with_overlap_producer(producer, plan, outgoing, env, sink);
             }
             // A completed dependency may have replayed on a survivor. The initial
@@ -1551,7 +1613,6 @@ impl Coordinator {
                 producer.exchange,
                 producer.partition,
                 &[],
-                None,
                 None,
                 &live,
             )?;
@@ -1683,25 +1744,16 @@ impl Coordinator {
             }
         }
         let stage_t0 = Instant::now();
-        // Inbox partitions and overlapped streams may be consumed once. Stages with such
-        // assigned input cannot be retried independently of their producers.
+        // Pipelined streams are consumed once. Stages with pipelined input cannot be
+        // retried independently of their producers.
         let mut inputs = input_plan.per_worker_specs.iter().flatten();
-        let retained_output = matches!(stage_plan, PhysicalPlan::OrderedProducer { .. })
-            || env.config.stage_execution_mode != StageExecutionMode::Interactive
-            || env.shuffle_spec.is_some()
-            || outgoing.as_ref().is_some_and(|out| {
-                out.object_store.is_some() || out.exchange_id & SHARED_EXCHANGE != 0
-            });
         let stream_results = sink.is_none() && outgoing.is_none() && env.output.is_some();
         let materialized = sink.is_none()
-            && retained_output
-            && outgoing.as_ref().is_none_or(|out| {
-                !out.stream_overlap && Some(out.exchange_id) != env.direct_output
-            })
-            && (inputs.all(|spec| !spec.producer_addrs.is_empty())
+            && outgoing.as_ref().is_none_or(|out| !out.stream_overlap)
+            && (inputs.all(|spec| !spec.pipelined)
                 // Keep the output of an interior live pair as immutable runs. Its
                 // consumer cannot be re-executed separately against drained input.
-                || ((input_plan.reserved_stage.is_some() || env.roster.owns_inboxes()) && outgoing.is_some()));
+                || (input_plan.reserved_stage.is_some() && outgoing.is_some()));
         let merged_keys = Mutex::new(
             outgoing
                 .as_ref()
@@ -1717,6 +1769,24 @@ impl Coordinator {
             let wt0 = Instant::now();
             let mut out_opt = outgoing.clone();
             if let Some(out) = &mut out_opt {
+                if let Some(pre) = input_plan
+                    .preallocated_attempts
+                    .as_ref()
+                    .and_then(|ids| ids.get(wid))
+                    .copied()
+                {
+                    out.attempt = Some(pre);
+                } else if !materialized && out.attempt.is_none() {
+                    let attempt = super::next_distributed_job_id();
+                    if let Some(store) = env.shuffle_store {
+                        store.register_attempt(goose_vector::ShuffleSegmentId {
+                            job: env.job_id,
+                            attempt,
+                            fragment: wid as u32,
+                        });
+                    }
+                    out.attempt = Some(attempt);
+                }
                 if out.object_store.is_some() {
                     out.local_target_idx = None;
                 } else {
@@ -1782,6 +1852,7 @@ impl Coordinator {
                 memory_limit_bytes: env.config.remote_stage_memory_limit_bytes.map(|n| n as u64),
                 } };
             }
+            let attempt_id = out_opt.as_ref().and_then(|out| out.attempt);
             let msg = if let Some(sink) = sink {
                 request!(RunSinkStage,run_id:sink.run_id.to_owned(),sink_credentials:sink.credentials.to_vec())
             } else {
@@ -1793,66 +1864,70 @@ impl Coordinator {
             } else {
                 (
                     addr.to_owned(),
-                    send_tracked_stage(env, addr, &msg, None, false)?,
+                    send_tracked_stage(env, addr, &msg, attempt_id, false)?,
                 )
             };
 
-            let (batches, mut stats, outcome, profile, peak, effective_limit) = match resp {
-                WireMessage::StageResult {
-                    batches_bytes,
-                    profile,
-                    peak_memory_bytes,
-                    effective_memory_limit_bytes,
-                    bucket_stats,
-                    ..
-                } if sink.is_none() => {
-                    let batches = if stream_results {
-                        if !batches_bytes.is_empty() {
-                            return Err(DistributedError::data_corruption(
-                                "Unexpected materialized rows after result stream",
-                            ));
-                        }
-                        Vec::new()
-                    } else {
-                        let decode_t0 = outgoing.is_none().then(Instant::now);
-                        let decoded = decode_row_vector_chunk(&batches_bytes)
-                            .map_err(|e| DistributedError::from_vector_value(&e))?;
-                        if let Some(t0) = decode_t0 {
-                            env.stages
-                                .result_collect_ns
-                                .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                        }
-                        decoded
-                    };
-                    (
-                        batches,
-                        bucket_stats,
-                        None,
+            let (batches, mut stats, partition_table, outcome, profile, peak, effective_limit) =
+                match resp {
+                    WireMessage::StageResult {
+                        batches_bytes,
                         profile,
                         peak_memory_bytes,
                         effective_memory_limit_bytes,
-                    )
-                }
-                WireMessage::SinkStageResult {
-                    outcomes_json,
-                    effective_memory_limit_bytes,
-                    profile,
-                    peak_memory_bytes,
-                    ..
-                } if sink.is_some() => (
-                    Vec::new(),
-                    Vec::new(),
-                    Some((wid, outcomes_json)),
-                    profile,
-                    peak_memory_bytes,
-                    effective_memory_limit_bytes,
-                ),
-                other => {
-                    return Err(DistributedError::transport(format!(
-                        "Unexpected stage response: {other:?}"
-                    )));
-                }
-            };
+                        bucket_stats,
+                        partition_table,
+                        ..
+                    } if sink.is_none() => {
+                        let batches = if stream_results {
+                            if !batches_bytes.is_empty() {
+                                return Err(DistributedError::data_corruption(
+                                    "Unexpected materialized rows after result stream",
+                                ));
+                            }
+                            Vec::new()
+                        } else {
+                            let decode_t0 = outgoing.is_none().then(Instant::now);
+                            let decoded = decode_row_vector_chunk(&batches_bytes)
+                                .map_err(|e| DistributedError::from_vector_value(&e))?;
+                            if let Some(t0) = decode_t0 {
+                                env.stages
+                                    .result_collect_ns
+                                    .fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                            }
+                            decoded
+                        };
+                        (
+                            batches,
+                            bucket_stats,
+                            partition_table,
+                            None,
+                            profile,
+                            peak_memory_bytes,
+                            effective_memory_limit_bytes,
+                        )
+                    }
+                    WireMessage::SinkStageResult {
+                        outcomes_json,
+                        effective_memory_limit_bytes,
+                        profile,
+                        peak_memory_bytes,
+                        ..
+                    } if sink.is_some() => (
+                        Vec::new(),
+                        Vec::new(),
+                        None,
+                        Some((wid, outcomes_json)),
+                        profile,
+                        peak_memory_bytes,
+                        effective_memory_limit_bytes,
+                    ),
+                    other => {
+                        return Err(DistributedError::transport(format!(
+                            "Unexpected stage response: {other:?}"
+                        )));
+                    }
+                };
             let mut worker_ranges = Vec::new();
             for stat in &mut stats {
                 if !stat.key_ranges.is_empty() {
@@ -1867,13 +1942,14 @@ impl Coordinator {
                     }
                 }
             }
+            let pull_table = partition_table.map(|t| (actual.clone(), t));
             let mut sample =
                 worker_stage_sample(actual, wt0.elapsed().as_secs_f64() * 1000., &profile, peak);
             sample.remote_memory = Some(crate::metrics::RemoteStageMemory {
                 dispatched_bytes: env.config.remote_stage_memory_limit_bytes.map(|n| n as u64),
                 effective_bytes: effective_limit,
             });
-            Ok((batches, stats, outcome, profile, sample))
+            Ok((batches, stats, pull_table, outcome, profile, sample))
         };
         let responses = env.run_tasks(
             env.worker_addrs.iter().take(active_workers).enumerate(),
@@ -1884,10 +1960,12 @@ impl Coordinator {
         let mut all_batches = BoundedBatchCollector::new(env.stages.coordinator_pool.clone());
         let mut profiles = WorkerProfiles::default();
         let mut all_bucket_stats = Vec::new();
+        let mut pull_tables = Vec::new();
         let summary = merged_keys.into_inner();
         let mut outcomes = Vec::new();
-        for (bs, bstats, outcome, p, sample) in responses {
+        for (bs, bstats, ptable, outcome, p, sample) in responses {
             outcomes.extend(outcome);
+            pull_tables.extend(ptable);
             all_batches
                 .extend(bs)
                 .map_err(|e| DistributedError::from_exec_value(&e))?;
@@ -1923,6 +2001,7 @@ impl Coordinator {
                 all_bucket_stats,
             ),
             outcomes,
+            pull_tables,
         ))
     }
 
@@ -1940,7 +2019,7 @@ impl Coordinator {
             let credentials = sink_runtime
                 .try_sink_credentials_wire(spec)
                 .map_err(|error| DistributedError::from_io_value(&error))?;
-            let ((_, profile, _), outcomes) = Self::run_tcp_fragment(
+            let ((_, profile, _), outcomes, _) = Self::run_tcp_fragment(
                 &stage_plan,
                 pipeline,
                 env,

@@ -17,8 +17,11 @@ use std::sync::OnceLock;
 
 use goose_ir::GlobalContext;
 
+use crate::distributed::stage_sessions::StageSessions;
 use crate::distributed::transport::ConnectionPool;
 use crate::pool::MorselThreadPool;
+
+pub(crate) type PullPrefetchTask = Box<dyn FnOnce(bool) + Send>;
 
 /// Execution services attached to a host context. Registries belong to the context;
 /// default worker threads and pooled TCP connections can be shared across contexts.
@@ -31,6 +34,7 @@ pub struct ExecGlobalContext {
     simulated_pool: OnceLock<Arc<MorselThreadPool>>,
     rpc_pool: OnceLock<Arc<ConnectionPool>>,
     receive_pool: OnceLock<Arc<crate::MemoryPool>>,
+    pull_prefetch_pool: OnceLock<Arc<StageSessions<PullPrefetchTask>>>,
 }
 
 impl ExecGlobalContext {
@@ -124,6 +128,20 @@ impl ExecGlobalContext {
                     Arc::new(ConnectionPool::default())
                 } else {
                     process.rpc_pool()
+                }
+            })
+            .clone()
+    }
+
+    pub(crate) fn pull_prefetch_pool(&self) -> Arc<StageSessions<PullPrefetchTask>> {
+        self.pull_prefetch_pool
+            .get_or_init(|| {
+                let process = Self::process();
+                if std::ptr::eq(self, process.as_ref()) {
+                    let warm = GlobalContext::global().available_parallelism().clamp(2, 4);
+                    StageSessions::new(256, warm, |job: PullPrefetchTask| job(true))
+                } else {
+                    process.pull_prefetch_pool()
                 }
             })
             .clone()

@@ -36,9 +36,12 @@ use super::plan_codec::encode_schema;
 use crate::MemoryPool;
 use crate::config::StageSplitPolicy;
 use crate::distributed::DistributedError;
+use crate::distributed::partition_store::CompactPartitionTable;
 use crate::distributed::partition_store::FetchChunkRequest;
 use crate::distributed::partition_store::FetchChunkResponse;
 use crate::distributed::partition_store::FetchStatus;
+use crate::distributed::runtime_filter_codec::decode_bounded_key_range;
+use crate::distributed::runtime_filter_codec::encode_bounded_key_range;
 use crate::memory_pool::MemoryReservation;
 use crate::metrics::ExecutionProfileNode;
 use crate::planner::PhysicalPlan;
@@ -48,7 +51,6 @@ use crate::pool::DriverUsage;
 /// An incoming encoded RPC frame can expose its body without copying it.
 #[derive(Clone)]
 pub struct ChunkPayload {
-    pub(in crate::distributed) send_profile: Option<crate::metrics::shuffle::PeerCounters>,
     owner: Arc<dyn AsRef<[u8]> + Send + Sync>,
     offset: usize,
     len: usize,
@@ -61,7 +63,6 @@ impl ChunkPayload {
         let len = owner.as_ref().len();
         Self {
             owner: Arc::new(owner),
-            send_profile: None,
             offset: 0,
             len,
         }
@@ -72,12 +73,7 @@ impl ChunkPayload {
         offset: usize,
         len: usize,
     ) -> Self {
-        Self {
-            owner,
-            send_profile: None,
-            offset,
-            len,
-        }
+        Self { owner, offset, len }
     }
 }
 
@@ -286,20 +282,6 @@ impl KeyRange {
         max.div_euclid(64).abs_diff(min.div_euclid(64)) + 1
     }
 
-    // An exact ring only uses the words between its extrema, including wraparound.
-    // Bloom uses the full ring in its original order, independent of the observed minimum.
-    fn wire_span(min: i64, max: i64, mask: u64, capacity: usize, is_bloom: bool) -> (usize, usize) {
-        if capacity == 0 || mask == 0 {
-            return (0, 0);
-        }
-        let span = Self::word_count(min, max);
-        if is_bloom || span > capacity as u64 {
-            (0, capacity)
-        } else {
-            (min.div_euclid(64) as usize & (capacity - 1), span as usize)
-        }
-    }
-
     pub(crate) fn merge(&mut self, mut other: Self, pool: Option<&std::sync::Arc<MemoryPool>>) {
         if other.mask == 0 {
             return;
@@ -396,7 +378,8 @@ pub struct SkewChunkSlice {
     pub chunk_stride: u16,
 }
 
-/// Assigned virtual buckets and optional skew slices for one incoming `ExchangeSource` on a worker.
+/// Assigned virtual buckets, optional skew slices, and pull directory for one incoming
+/// `ExchangeSource` on a worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncomingExchangeSpec {
     pub exchange_id: u64,
@@ -406,6 +389,11 @@ pub struct IncomingExchangeSpec {
     pub skew_slices: Vec<SkewChunkSlice>,
     pub committed: Vec<ChunkRun>,
     pub producer_addrs: Vec<String>,
+    /// Pre-serialized `ExchangeDirectory` (`P x 8B` per producer) broadcast zero-copy to
+    /// consumers for pull-based `ShufflePartitionStore` exchanges.
+    pub pull_directory: Option<Arc<[u8]>>,
+    /// True when pulling from a concurrently executing producer stage (pipelined-over-pull).
+    pub pipelined: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -491,67 +479,6 @@ pub struct EncodedStageScan {
     pub credentials: Vec<goose_vector::WireGrantEntry>,
 }
 
-/// A producer owns a single ordered window to each receiving worker.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct ShuffleStreamId {
-    pub job: u64,
-    pub exchange: u64,
-    pub producer: u16,
-}
-
-impl ShuffleStreamId {
-    fn write(self, w: &mut BufWriter) {
-        w.u64(self.job);
-        w.u64(self.exchange);
-        w.u16(self.producer);
-    }
-
-    fn read(r: &mut BufReader<'_>) -> exn::Result<Self, DistributedError> {
-        Ok(Self {
-            job: r.u64()?,
-            exchange: r.u64()?,
-            producer: r.u16()?,
-        })
-    }
-}
-
-/// Consumer-observed link measurement piggybacked on committed-chunk pulls so the producer
-/// decides outbound compression from true `producer -> consumer` delivery throughput (immune
-/// to kernel `SO_SNDBUF` buffering) rather than reverse-direction pulls.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PeerLinkFeedback {
-    /// Baseline per-peer RTT observed by the consumer in nanoseconds (`0` if unknown).
-    pub min_rtt_ns: u64,
-    /// Actual wire bytes of the last un-reported bulk pull (`0` for RTT-only feedback).
-    pub wire_bytes: u64,
-    /// RTT-adjusted wire transfer duration in nanoseconds.
-    pub xfer_ns: u64,
-    /// Monotonic time elapsed on the consumer since that bulk pull finished.
-    pub age_ns: u64,
-    /// Consumer-side incast-adjusted ingress rate (B/s) when saturated (`0` if not incast).
-    pub consumer_incast_bps: u64,
-}
-
-impl PeerLinkFeedback {
-    fn write(self, w: &mut BufWriter) {
-        w.u64(self.min_rtt_ns);
-        w.u64(self.wire_bytes);
-        w.u64(self.xfer_ns);
-        w.u64(self.age_ns);
-        w.u64(self.consumer_incast_bps);
-    }
-
-    fn read(r: &mut BufReader<'_>) -> exn::Result<Self, DistributedError> {
-        Ok(Self {
-            min_rtt_ns: r.u64()?,
-            wire_bytes: r.u64()?,
-            xfer_ns: r.u64()?,
-            age_ns: r.u64()?,
-            consumer_incast_bps: r.u64()?,
-        })
-    }
-}
-
 /// Physical transport lane separating low-latency control messages from stage execution
 /// and bulk shuffle data fetches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -569,49 +496,6 @@ pub enum RpcLane {
 pub enum WireMessage {
     Authenticate {
         token: crate::distributed::transport::RpcAuthToken,
-    },
-
-    OpenShuffleMux,
-    OpenShuffleMuxAck,
-    MuxStreamOpen {
-        receiver: u32,
-        stream: ShuffleStreamId,
-        producers: u16,
-    },
-    MuxShuffleChunk {
-        stream: ShuffleStreamId,
-        sequence: u64,
-        bucket: u16,
-        bytes: Vec<u8>,
-    },
-    MuxStreamFinish {
-        stream: ShuffleStreamId,
-        sequence: u64,
-    },
-    MuxStreamAbort {
-        stream: ShuffleStreamId,
-    },
-    /// Receiver grants bytes and acknowledges prior frames; in the reverse direction the
-    /// producer reports total queued bytes and first-frame bytes, respectively.
-    MuxGrantCredit {
-        stream: ShuffleStreamId,
-        credit_bytes: u64,
-        acked_seq: u64,
-    },
-    MuxStreamFinishAck {
-        stream: ShuffleStreamId,
-    },
-    MuxStreamReset {
-        stream: ShuffleStreamId,
-        code: goose_ir::ErrorCode,
-    },
-    MuxPing,
-    MuxPong,
-    PushShuffleChunk {
-        job_id: u64,
-        exchange_id: u64,
-        bucket_id: u16,
-        chunk_bytes: Vec<u8>,
     },
     ChargeScanBytes {
         job_id: u64,
@@ -637,7 +521,6 @@ pub enum WireMessage {
     CancelJob {
         job_id: u64,
     },
-    PushShuffleAck,
     StageResultBatch {
         bytes: ChunkPayload,
     },
@@ -675,6 +558,9 @@ pub enum WireMessage {
         peak_memory_bytes: u64,
         effective_memory_limit_bytes: Option<u64>,
         bucket_stats: Vec<BucketStat>,
+        /// Compact `P x 8B` byte-offset table emitted by pull-based `ShufflePartitionStore`
+        /// producers for zero-copy coordinator directory broadcast.
+        partition_table: Option<CompactPartitionTable>,
     },
     ReadStaticProgress {
         job_id: u64,
@@ -694,27 +580,6 @@ pub enum WireMessage {
     Shutdown,
     Ping {
         version: u32,
-    },
-    ReadCommittedChunk {
-        route: Option<(u64, u32, u32)>,
-        job: u64,
-        attempt: u64,
-        bucket: u16,
-        seq: u64,
-        feedback: Option<PeerLinkFeedback>,
-    },
-    CommittedChunk {
-        bytes: ChunkPayload,
-    },
-    ReadCommittedChunks {
-        route: Option<(u64, u32, u32)>,
-        job: u64,
-        keys: Vec<(u64, u16, u64)>,
-        feedback: Option<PeerLinkFeedback>,
-    },
-    CommittedChunks {
-        chunks: Vec<ChunkPayload>,
-        send_profile: Option<crate::metrics::shuffle::PeerCounters>,
     },
     PreparePipelineStage {
         job_id: u64,
@@ -772,49 +637,6 @@ pub enum WireMessage {
     CompactionTaskResult {
         outcome_json: Vec<u8>,
     },
-    /// Coordinator leaf RPC draining queued `(bucket_id, wire_chunk_bytes)` for a small exchange
-    /// when AQE flips a join to Broadcast or coalesces virtual buckets onto fewer workers.
-    /// Takes the next page of about `max_bytes` (`0`: everything) of an exchange's chunks.
-    TakeExchangeChunks {
-        job_id: u64,
-        exchange_id: u64,
-        max_bytes: u64,
-    },
-    /// Restore a bounded group of drained chunks in their original sequence.
-    RestoreExchangeChunks {
-        job_id: u64,
-        exchange_id: u64,
-        chunks: Vec<(u16, Vec<u8>)>,
-    },
-    /// The remaining suffix was not admitted to the inbox.
-    RestoredPrefix {
-        count: u32,
-    },
-    ExchangeChunks {
-        chunks: Vec<(u16, Vec<u8>)>,
-        /// Whether the exchange has more pages to take.
-        more: bool,
-    },
-    /// Coordinator notice opening a consumer inbox exchange for credit-windowed concurrent stage
-    /// overlap prior to launching producer and consumer stages.
-    OpenStreamExchange {
-        job_id: u64,
-        exchange_id: u64,
-        expected_producers: u16,
-        credit_window_bytes: u64,
-    },
-    /// Producer end-of-stream marker sent to each consumer inbox after flushing all shuffle
-    /// chunks.
-    FinishShuffleStream {
-        job_id: u64,
-        exchange_id: u64,
-        producer_id: u16,
-    },
-    /// Non-blocking backpressure hint returned instead of `PushShuffleAck` when a consumer's
-    /// credit window is saturated, freeing RPC worker threads while producers yield and retry.
-    PushShuffleBackpressure {
-        retry_micros: u32,
-    },
     /// Tier-1 object-store shuffle coalescing task merging a group of committed producer
     /// segments into one coalesced segment without decoding row payloads.
     CoalesceShuffleSegments {
@@ -845,6 +667,18 @@ pub enum WireMessage {
     /// Zero-copy vectored chunk response for [`Self::FetchShuffleChunk`].
     FetchShuffleChunkReply {
         resp: FetchChunkResponse,
+    },
+    /// Batched pull-based byte-range fetch request over `RpcLane::Data` targeting one producer.
+    FetchShuffleBatch {
+        /// Shared response byte cap across all `reqs` in this batch.
+        max_total_bytes: u32,
+        /// Stop after the first response whose status is not [`FetchStatus::Eof`].
+        stop_on_incomplete: bool,
+        reqs: Vec<FetchChunkRequest>,
+    },
+    /// Zero-copy vectored chunk responses for a processed prefix of [`Self::FetchShuffleBatch`].
+    FetchShuffleBatchReply {
+        resps: Vec<FetchChunkResponse>,
     },
     /// Guided Self-Scheduling dynamic work-lease request sent over `RpcLane::Control`.
     LeaseWork {
@@ -950,6 +784,8 @@ fn write_incoming_exchanges(w: &mut BufWriter, specs: &[IncomingExchangeSpec]) {
             w.u16(sl.chunk_offset);
             w.u16(sl.chunk_stride);
         });
+        w.write_opt(s.pull_directory.as_deref(), |w, dir| w.bytes(dir));
+        w.bool(s.pipelined);
     });
 }
 
@@ -978,6 +814,8 @@ fn read_incoming_exchanges(
                 chunk_stride,
             })
         })?;
+        let pull_directory = r.read_opt(|r| Ok(Arc::<[u8]>::from(r.bytes()?)))?;
+        let pipelined = r.bool()?;
         Ok(IncomingExchangeSpec {
             producer_addrs,
             committed,
@@ -986,6 +824,8 @@ fn read_incoming_exchanges(
             is_broadcast,
             assigned_buckets,
             skew_slices,
+            pull_directory,
+            pipelined,
         })
     })
 }
@@ -1035,22 +875,12 @@ fn read_task_path(
 }
 
 fn write_bucket_stats(w: &mut BufWriter, stats: &[BucketStat]) {
+    let wire_cap = KeyRange::MAX_WORDS.saturating_mul(8);
     w.write_slice(stats, |w, st| {
         w.write_opt(st.output.as_ref(), write_run);
         w.write_slice(&st.key_ranges, |w, (slot, key)| {
             w.u32(*slot);
-            w.i64(key.min);
-            w.i64(key.max);
-            w.u64(key.mask);
-            w.bool(key.is_bloom);
-            // An empty range carries no membership words; its ring is never consulted.
-            let capacity = if key.mask == 0 { 0 } else { key.words.len() };
-            w.u32(capacity as u32);
-            let (start, count) =
-                KeyRange::wire_span(key.min, key.max, key.mask, capacity, key.is_bloom);
-            for i in 0..count {
-                w.u64(key.words[(start + i) & (capacity - 1)]);
-            }
+            encode_bounded_key_range(key, wire_cap, w);
         });
         w.u16(st.bucket_id);
         w.u64(st.digest);
@@ -1072,6 +902,7 @@ pub(super) fn read_key_words(r: &mut BufReader<'_>) -> exn::Result<Vec<u64>, Dis
 fn read_bucket_stats(r: &mut BufReader<'_>) -> exn::Result<Vec<BucketStat>, DistributedError> {
     // Each producer summarizes its stage once across all virtual buckets.
     let mut have_summary = false;
+    let wire_cap = KeyRange::MAX_WORDS.saturating_mul(8);
     r.read_vec(|r| {
         let output = r.read_opt(read_run)?;
         let n_ranges = r.collection_len()?;
@@ -1092,61 +923,17 @@ fn read_bucket_stats(r: &mut BufReader<'_>) -> exn::Result<Vec<BucketStat>, Dist
                     DistributedError::data_corruption("Duplicate integer membership key").into(),
                 );
             }
-            let min = r.i64()?;
-            let max = r.i64()?;
-            let mask = r.u64()?;
-            let is_bloom = r.bool()?;
-            let capacity = r.u32()? as usize;
-            if (mask != 0 && min > max)
-                || capacity > KeyRange::MAX_WORDS
-                || (capacity != 0 && !capacity.is_power_of_two())
-            {
-                return Err(
-                    DistributedError::data_corruption("Invalid integer membership range").into(),
-                );
+            let (range, _res) = decode_bounded_key_range(r, wire_cap, None)?;
+            if range.mask != 0 {
+                total_capacity = total_capacity.saturating_add(range.words.len());
+                if total_capacity > KeyRange::MAX_WORDS {
+                    return Err(DistributedError::data_corruption(
+                        "Excessive integer membership range",
+                    )
+                    .into());
+                }
             }
-            if mask == 0 {
-                // An empty range sends no words and is never merged or converted into a
-                // scan filter, so it must not reserve a ring from a claimed capacity.
-                key_ranges.push((
-                    slot,
-                    KeyRange {
-                        min,
-                        max,
-                        mask,
-                        is_bloom,
-                        words: Vec::new(),
-                    },
-                ));
-                continue;
-            }
-            total_capacity = total_capacity.saturating_add(capacity);
-            if total_capacity > KeyRange::MAX_WORDS {
-                return Err(DistributedError::data_corruption(
-                    "Excessive integer membership range",
-                )
-                .into());
-            }
-            let (start, count) = KeyRange::wire_span(min, max, mask, capacity, is_bloom);
-            if count > r.remaining() / 8 {
-                return Err(
-                    DistributedError::data_corruption("Truncated integer membership").into(),
-                );
-            }
-            let mut words = vec![0; capacity];
-            for i in 0..count {
-                words[(start + i) & (capacity - 1)] = r.u64()?;
-            }
-            key_ranges.push((
-                slot,
-                KeyRange {
-                    min,
-                    max,
-                    mask,
-                    is_bloom,
-                    words,
-                },
-            ));
+            key_ranges.push((slot, range));
         }
         Ok(BucketStat {
             output,
@@ -1445,7 +1232,7 @@ fn read_shuffle_counters(
 /// X3MC adds per-exchange object-store routing and two-tier shuffle segment coalescing RPCs.
 /// X3MD carries the completeness of file pruning counts in worker profiles.
 /// X3ME adds TopN work counters to profile nodes.
-const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X3ME");
+const WORKER_LAYOUT: u32 = u32::from_le_bytes(*b"X4PL");
 
 pub(crate) fn incompatible_version(peer: u32) -> DistributedError {
     DistributedError::data_corruption(format!(
@@ -1555,7 +1342,9 @@ impl WireMessage {
             Self::OpenDataChannel
             | Self::OpenDataChannelAck
             | Self::FetchShuffleChunk { .. }
-            | Self::FetchShuffleChunkReply { .. } => RpcLane::Data,
+            | Self::FetchShuffleChunkReply { .. }
+            | Self::FetchShuffleBatch { .. }
+            | Self::FetchShuffleBatchReply { .. } => RpcLane::Data,
             _ if self.is_blocking_stage_message() => RpcLane::Stage,
             _ => RpcLane::Control,
         }
@@ -1565,21 +1354,14 @@ impl WireMessage {
     pub(in crate::distributed) fn transfers_shuffle(&self) -> bool {
         matches!(
             self,
-            Self::ReadCommittedChunk { .. }
-                | Self::ReadCommittedChunks { .. }
-                | Self::FetchShuffleChunk { .. }
+            Self::FetchShuffleChunk { .. } | Self::FetchShuffleBatch { .. }
         )
     }
-    /// The job of a shuffle transfer request: a committed chunk pull, a pushed chunk or a
-    /// restore.
+    /// The job of a pull-shuffle transfer request.
     pub(in crate::distributed) fn transfer_job(&self) -> Option<u64> {
         match self {
-            Self::ReadCommittedChunk { job, .. } | Self::ReadCommittedChunks { job, .. } => {
-                Some(*job)
-            }
-            Self::PushShuffleChunk { job_id, .. } | Self::RestoreExchangeChunks { job_id, .. } => {
-                Some(*job_id)
-            }
+            Self::FetchShuffleChunk { req } => Some(req.job_id),
+            Self::FetchShuffleBatch { reqs, .. } => reqs.first().map(|r| r.job_id),
             _ => None,
         }
     }
@@ -1624,13 +1406,9 @@ impl WireMessage {
 
     /// Send retained bytes directly while their owner holds its reservation.
     pub(crate) fn payload_parts(&self) -> (Vec<u8>, &[u8]) {
-        if let Self::CommittedChunk { bytes } | Self::StageResultBatch { bytes } = self {
+        if let Self::StageResultBatch { bytes } = self {
             let mut header = BufWriter::new();
-            header.u8(if matches!(self, Self::StageResultBatch { .. }) {
-                Self::RESULT_BATCH_TAG
-            } else {
-                Self::COMMITTED_CHUNK_TAG
-            });
+            header.u8(Self::RESULT_BATCH_TAG);
             header.u32(bytes.len() as u32);
             return (header.buf, bytes);
         }
@@ -1638,7 +1416,6 @@ impl WireMessage {
     }
 
     // The first byte identifies the v1 message on every transport, including direct payload writes.
-    const PUSH_SHUFFLE_ACK_TAG: u8 = 2;
     const STAGE_RESULT_TAG: u8 = 4;
     const CLEAR_JOB_TAG: u8 = 5;
     const ACK_TAG: u8 = 6;
@@ -1649,21 +1426,9 @@ impl WireMessage {
     const SINK_STAGE_RESULT_TAG: u8 = 19;
     const RUN_COMPACTION_TASK_TAG: u8 = 20;
     const COMPACTION_TASK_RESULT_TAG: u8 = 21;
-    pub(crate) const PUSH_SHUFFLE_CHUNK_TAG: u8 = 22;
     const CANCEL_JOB_TAG: u8 = 23;
     const SHUFFLE_PROFILE_TAG: u8 = 80;
     const OPEN_JOB_TAG: u8 = 24;
-    pub(crate) const MAX_RESTORE_BYTES: usize = 1024 * 1024;
-    pub(crate) const MAX_RESTORE_CHUNKS: usize = 256;
-    /// About how many bytes one page of an AQE exchange drain carries.
-    pub(crate) const DRAIN_PAGE_BYTES: usize = 8 * 1024 * 1024;
-    pub(crate) const RESTORE_EXCHANGE_CHUNKS_TAG: u8 = 81;
-    const RESTORED_PREFIX_TAG: u8 = 82;
-    const TAKE_EXCHANGE_CHUNKS_TAG: u8 = 44;
-    const EXCHANGE_CHUNKS_TAG: u8 = 45;
-    const OPEN_STREAM_EXCHANGE_TAG: u8 = 46;
-    const FINISH_SHUFFLE_STREAM_TAG: u8 = 47;
-    const PUSH_SHUFFLE_BACKPRESSURE_TAG: u8 = 48;
     const RUN_STAGE_TAG: u8 = 49;
     const RUN_SINK_STAGE_TAG: u8 = 51;
     const AUTHENTICATE_TAG: u8 = 53;
@@ -1671,25 +1436,10 @@ impl WireMessage {
     const READ_STATIC_PROGRESS_TAG: u8 = 56;
     const READ_WORKER_SLOTS_TAG: u8 = 57;
     const WORKER_SLOTS_TAG: u8 = 58;
-    const READ_COMMITTED_CHUNK_TAG: u8 = 59;
-    pub(crate) const COMMITTED_CHUNK_TAG: u8 = 60;
-    const READ_COMMITTED_CHUNKS_TAG: u8 = 83;
-    pub(crate) const COMMITTED_CHUNKS_TAG: u8 = 84;
     const PREPARE_PIPELINE_STAGE_TAG: u8 = 61;
     const PIPELINE_BUSY_TAG: u8 = 62;
     const CHARGE_SCAN_BYTES_TAG: u8 = 64;
     const SCAN_CREDIT_GRANTED_TAG: u8 = 85;
-    const OPEN_SHUFFLE_MUX_TAG: u8 = 65;
-    const OPEN_SHUFFLE_MUX_ACK_TAG: u8 = 66;
-    const MUX_STREAM_OPEN_TAG: u8 = 67;
-    pub(crate) const CREDITED_CHUNK_TAG: u8 = 68;
-    const MUX_STREAM_FINISH_TAG: u8 = 69;
-    const MUX_STREAM_ABORT_TAG: u8 = 70;
-    const MUX_GRANT_CREDIT_TAG: u8 = 71;
-    const MUX_STREAM_FINISH_ACK_TAG: u8 = 72;
-    const MUX_STREAM_RESET_TAG: u8 = 73;
-    const MUX_PING_TAG: u8 = 74;
-    const MUX_PONG_TAG: u8 = 75;
     pub(crate) const RESULT_BATCH_TAG: u8 = 76;
     const RESULT_CREDIT_TAG: u8 = 77;
     const STOP_RESULT_STREAM_TAG: u8 = 78;
@@ -1701,12 +1451,86 @@ impl WireMessage {
     pub(crate) const FETCH_SHUFFLE_CHUNK_REPLY_TAG: u8 = 91;
     const LEASE_WORK_TAG: u8 = 92;
     const WORK_LEASE_REPLY_TAG: u8 = 93;
+    const FETCH_SHUFFLE_BATCH_TAG: u8 = 94;
+    pub(crate) const FETCH_SHUFFLE_BATCH_REPLY_TAG: u8 = 95;
+    const MAX_FETCH_BATCH_REQS: usize = 256;
 
     pub(crate) fn decode_owned(
         owner: impl AsRef<[u8]> + Send + Sync + 'static,
     ) -> exn::Result<Self, DistributedError> {
         let payload = owner.as_ref();
         let tag = payload.first().copied();
+        if tag == Some(Self::FETCH_SHUFFLE_BATCH_REPLY_TAG) {
+            if payload.len() < 5 {
+                exn::bail!(DistributedError::data_corruption(
+                    "Truncated fetch shuffle batch reply header"
+                ));
+            }
+            let resp_count = u32::from_le_bytes(payload[1..5].try_into().unwrap()) as usize;
+            let mut pos = 5usize;
+            if resp_count > Self::MAX_FETCH_BATCH_REQS || resp_count > (payload.len() - pos) / 13 {
+                exn::bail!(DistributedError::data_corruption(
+                    "Invalid fetch shuffle batch reply count"
+                ));
+            }
+            let mut resp_meta = Vec::with_capacity(resp_count);
+            for _ in 0..resp_count {
+                if payload.len().saturating_sub(pos) < 13 {
+                    exn::bail!(DistributedError::data_corruption(
+                        "Truncated fetch shuffle batch response entry"
+                    ));
+                }
+                let next_offset = u64::from_le_bytes(payload[pos..pos + 8].try_into().unwrap());
+                let status = FetchStatus::from_wire(payload[pos + 8])?;
+                let count =
+                    u32::from_le_bytes(payload[pos + 9..pos + 13].try_into().unwrap()) as usize;
+                pos += 13;
+                if count > (payload.len() - pos) / 4 {
+                    exn::bail!(DistributedError::data_corruption(
+                        "Invalid fetch shuffle batch chunk count"
+                    ));
+                }
+                let mut spans = Vec::with_capacity(count);
+                for _ in 0..count {
+                    if payload.len().saturating_sub(pos) < 4 {
+                        exn::bail!(DistributedError::data_corruption(
+                            "Truncated fetch shuffle batch chunk length"
+                        ));
+                    }
+                    let len =
+                        u32::from_le_bytes(payload[pos..pos + 4].try_into().unwrap()) as usize;
+                    pos += 4;
+                    if payload.len().saturating_sub(pos) < len {
+                        exn::bail!(DistributedError::data_corruption(
+                            "Invalid fetch shuffle batch chunk length"
+                        ));
+                    }
+                    spans.push((pos, len));
+                    pos += len;
+                }
+                resp_meta.push((next_offset, status, spans));
+            }
+            if pos != payload.len() {
+                exn::bail!(DistributedError::data_corruption(
+                    "Trailing bytes in fetch shuffle batch reply"
+                ));
+            }
+            let owner: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(owner);
+            let resps = resp_meta
+                .into_iter()
+                .map(|(next_offset, status, spans)| FetchChunkResponse {
+                    chunks: spans
+                        .into_iter()
+                        .map(|(offset, len)| {
+                            ChunkPayload::from_arc_slice(Arc::clone(&owner), offset, len)
+                        })
+                        .collect(),
+                    next_offset,
+                    status,
+                })
+                .collect();
+            return Ok(Self::FetchShuffleBatchReply { resps });
+        }
         if tag == Some(Self::FETCH_SHUFFLE_CHUNK_REPLY_TAG) {
             if payload.len() < 14 {
                 exn::bail!(DistributedError::data_corruption(
@@ -1757,70 +1581,18 @@ impl WireMessage {
                 },
             });
         }
-        if tag == Some(Self::COMMITTED_CHUNKS_TAG) {
-            if payload.len() < 5 {
-                exn::bail!(DistributedError::data_corruption(
-                    "Truncated committed chunks batch header"
-                ));
-            }
-            let count = u32::from_le_bytes(payload[1..5].try_into().unwrap()) as usize;
-            let mut pos = 5usize;
-            if count > (payload.len() - pos) / 4 {
-                exn::bail!(DistributedError::data_corruption(
-                    "Invalid committed chunks batch count"
-                ));
-            }
-            let mut spans = Vec::with_capacity(count);
-            for _ in 0..count {
-                if payload.len().saturating_sub(pos) < 4 {
-                    exn::bail!(DistributedError::data_corruption(
-                        "Truncated committed chunks item length"
-                    ));
-                }
-                let len = u32::from_le_bytes(payload[pos..pos + 4].try_into().unwrap()) as usize;
-                pos += 4;
-                if payload.len().saturating_sub(pos) < len {
-                    exn::bail!(DistributedError::data_corruption(
-                        "Invalid committed chunks batch length"
-                    ));
-                }
-                spans.push((pos, len));
-                pos += len;
-            }
-            if pos != payload.len() {
-                exn::bail!(DistributedError::data_corruption(
-                    "Trailing bytes in committed chunks batch"
-                ));
-            }
-            let owner: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(owner);
-            let chunks = spans
-                .into_iter()
-                .map(|(offset, len)| ChunkPayload::from_arc_slice(Arc::clone(&owner), offset, len))
-                .collect();
-            return Ok(Self::CommittedChunks {
-                chunks,
-                send_profile: None,
-            });
-        }
-        if !matches!(
-            tag,
-            Some(Self::COMMITTED_CHUNK_TAG | Self::RESULT_BATCH_TAG)
-        ) {
+        if tag != Some(Self::RESULT_BATCH_TAG) {
             return Self::decode(payload);
         }
         let mut header = BufReader::new(&payload[1..]);
         let len = header.u32()? as usize;
         if len != header.remaining() {
             exn::bail!(DistributedError::data_corruption(
-                "Invalid committed chunk length"
+                "Invalid result batch length"
             ));
         }
         let bytes = ChunkPayload::from_arc_slice(Arc::new(owner), 5, len);
-        Ok(if tag == Some(Self::RESULT_BATCH_TAG) {
-            Self::StageResultBatch { bytes }
-        } else {
-            Self::CommittedChunk { bytes }
-        })
+        Ok(Self::StageResultBatch { bytes })
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -1843,80 +1615,6 @@ impl WireMessage {
             WireMessage::Authenticate { token } => {
                 w.u8(Self::AUTHENTICATE_TAG);
                 w.str(token.value());
-            }
-            Self::OpenShuffleMux => {
-                w.u8(Self::OPEN_SHUFFLE_MUX_TAG);
-            }
-            Self::OpenShuffleMuxAck => {
-                w.u8(Self::OPEN_SHUFFLE_MUX_ACK_TAG);
-            }
-            Self::MuxStreamOpen {
-                stream,
-                producers,
-                receiver,
-            } => {
-                w.u8(Self::MUX_STREAM_OPEN_TAG);
-                stream.write(&mut w);
-                w.u16(*producers);
-                w.u32(*receiver);
-            }
-            Self::MuxShuffleChunk {
-                stream,
-                sequence,
-                bucket,
-                bytes,
-            } => {
-                w.u8(Self::CREDITED_CHUNK_TAG);
-                stream.write(&mut w);
-                w.u64(*sequence);
-                w.u16(*bucket);
-                w.bytes(bytes);
-            }
-            Self::MuxStreamFinish { stream, sequence } => {
-                w.u8(Self::MUX_STREAM_FINISH_TAG);
-                stream.write(&mut w);
-                w.u64(*sequence);
-            }
-            Self::MuxStreamAbort { stream } => {
-                w.u8(Self::MUX_STREAM_ABORT_TAG);
-                stream.write(&mut w);
-            }
-            Self::MuxGrantCredit {
-                stream,
-                credit_bytes,
-                acked_seq,
-            } => {
-                w.u8(Self::MUX_GRANT_CREDIT_TAG);
-                stream.write(&mut w);
-                w.u64(*credit_bytes);
-                w.u64(*acked_seq);
-            }
-            Self::MuxStreamFinishAck { stream } => {
-                w.u8(Self::MUX_STREAM_FINISH_ACK_TAG);
-                stream.write(&mut w);
-            }
-            Self::MuxStreamReset { stream, code } => {
-                w.u8(Self::MUX_STREAM_RESET_TAG);
-                stream.write(&mut w);
-                w.u8(code.as_u8());
-            }
-            Self::MuxPing => {
-                w.u8(Self::MUX_PING_TAG);
-            }
-            Self::MuxPong => {
-                w.u8(Self::MUX_PONG_TAG);
-            }
-            WireMessage::PushShuffleChunk {
-                job_id,
-                exchange_id,
-                bucket_id,
-                chunk_bytes,
-            } => {
-                w.u8(Self::PUSH_SHUFFLE_CHUNK_TAG);
-                w.u64(*job_id);
-                w.u64(*exchange_id);
-                w.u16(*bucket_id);
-                w.bytes(chunk_bytes);
             }
             WireMessage::ChargeScanBytes {
                 job_id,
@@ -1980,7 +1678,6 @@ impl WireMessage {
                 w.u8(Self::CANCEL_JOB_TAG);
                 w.u64(*job_id);
             }
-            WireMessage::PushShuffleAck => w.u8(Self::PUSH_SHUFFLE_ACK_TAG),
             WireMessage::StageResultBatch { bytes } => {
                 w.u8(Self::RESULT_BATCH_TAG);
                 w.bytes(bytes);
@@ -2036,6 +1733,7 @@ impl WireMessage {
                 peak_memory_bytes,
                 effective_memory_limit_bytes,
                 bucket_stats,
+                partition_table,
             } => {
                 w.u8(Self::STAGE_RESULT_TAG);
                 w.bytes(batches_bytes);
@@ -2043,6 +1741,7 @@ impl WireMessage {
                 w.u64(*peak_memory_bytes);
                 w.opt_u64(*effective_memory_limit_bytes);
                 write_bucket_stats(&mut w, bucket_stats);
+                w.write_opt(partition_table.as_ref(), |w, table| table.encode_into(w));
                 write_stage_snapshot(&mut w, progress);
                 w.write_opt(*task_path, write_task_path);
             }
@@ -2072,58 +1771,6 @@ impl WireMessage {
                 }
             }
             WireMessage::Shutdown => w.u8(Self::SHUTDOWN_TAG),
-            WireMessage::ReadCommittedChunk {
-                route,
-                job,
-                attempt,
-                bucket,
-                seq,
-                feedback,
-            } => {
-                w.u8(Self::READ_COMMITTED_CHUNK_TAG);
-                w.write_opt(*route, |w, (e, s, d)| {
-                    w.u64(e);
-                    w.u32(s);
-                    w.u32(d);
-                });
-                w.u64(*job);
-                w.u64(*attempt);
-                w.u16(*bucket);
-                w.u64(*seq);
-                w.write_opt(*feedback, |w, fb| fb.write(w));
-            }
-            WireMessage::CommittedChunk { bytes } => {
-                w.u8(Self::COMMITTED_CHUNK_TAG);
-                w.bytes(bytes);
-            }
-            WireMessage::ReadCommittedChunks {
-                route,
-                job,
-                keys,
-                feedback,
-            } => {
-                w.u8(Self::READ_COMMITTED_CHUNKS_TAG);
-                w.write_opt(*route, |w, (e, s, d)| {
-                    w.u64(e);
-                    w.u32(s);
-                    w.u32(d);
-                });
-                w.u64(*job);
-                w.u32(keys.len() as u32);
-                for &(attempt, bucket, seq) in keys {
-                    w.u64(attempt);
-                    w.u16(bucket);
-                    w.u64(seq);
-                }
-                w.write_opt(*feedback, |w, fb| fb.write(w));
-            }
-            WireMessage::CommittedChunks { chunks, .. } => {
-                w.u8(Self::COMMITTED_CHUNKS_TAG);
-                w.u32(chunks.len() as u32);
-                for chunk in chunks {
-                    w.bytes(chunk);
-                }
-            }
             WireMessage::ReadWorkerSlots { after } => {
                 w.u8(Self::READ_WORKER_SLOTS_TAG);
                 w.u64(*after);
@@ -2245,67 +1892,6 @@ impl WireMessage {
                 w.u8(Self::COMPACTION_TASK_RESULT_TAG);
                 w.bytes(outcome_json);
             }
-            WireMessage::TakeExchangeChunks {
-                job_id,
-                exchange_id,
-                max_bytes,
-            } => {
-                w.u8(Self::TAKE_EXCHANGE_CHUNKS_TAG);
-                w.u64(*job_id);
-                w.u64(*exchange_id);
-                w.u64(*max_bytes);
-            }
-            WireMessage::RestoreExchangeChunks {
-                job_id,
-                exchange_id,
-                chunks,
-            } => {
-                w.u8(Self::RESTORE_EXCHANGE_CHUNKS_TAG);
-                w.u64(*job_id);
-                w.u64(*exchange_id);
-                w.write_slice(chunks, |w, (bucket, bytes)| {
-                    w.u16(*bucket);
-                    w.bytes(bytes);
-                });
-            }
-            WireMessage::RestoredPrefix { count } => {
-                w.u8(Self::RESTORED_PREFIX_TAG);
-                w.u32(*count);
-            }
-            WireMessage::ExchangeChunks { chunks, more } => {
-                w.u8(Self::EXCHANGE_CHUNKS_TAG);
-                w.write_slice(chunks, |w, (bid, data)| {
-                    w.u16(*bid);
-                    w.bytes(data);
-                });
-                w.bool(*more);
-            }
-            WireMessage::OpenStreamExchange {
-                job_id,
-                exchange_id,
-                expected_producers,
-                credit_window_bytes,
-            } => {
-                w.u8(Self::OPEN_STREAM_EXCHANGE_TAG);
-                w.u64(*job_id);
-                w.u64(*exchange_id);
-                w.u16(*expected_producers);
-                w.u64(*credit_window_bytes);
-            }
-            WireMessage::FinishShuffleStream {
-                job_id,
-                exchange_id,
-                producer_id,
-            } => {
-                w.u8(Self::FINISH_SHUFFLE_STREAM_TAG);
-                w.u64(*job_id);
-                w.u64(*exchange_id);
-                w.u16(*producer_id);
-            }
-            WireMessage::PushShuffleBackpressure { retry_micros } => {
-                w.u8(Self::PUSH_SHUFFLE_BACKPRESSURE_TAG);
-                w.u32(*retry_micros);
-            }
             WireMessage::CoalesceShuffleSegments {
                 job_id,
                 exchange_id,
@@ -2343,23 +1929,25 @@ impl WireMessage {
             }
             WireMessage::FetchShuffleChunk { req } => {
                 w.u8(Self::FETCH_SHUFFLE_CHUNK_TAG);
-                w.u64(req.job_id);
-                w.u64(req.exchange_id);
-                w.u64(req.attempt_id);
-                w.u16(req.partition_id);
-                w.u64(req.byte_offset);
-                w.u64(req.end_offset);
-                w.u32(req.max_bytes);
-                w.u32(req.wait_ms);
+                write_fetch_chunk_req(&mut w, req);
             }
             WireMessage::FetchShuffleChunkReply { resp } => {
                 w.u8(Self::FETCH_SHUFFLE_CHUNK_REPLY_TAG);
-                w.u64(resp.next_offset);
-                w.u8(resp.status.to_wire());
-                w.u32(resp.chunks.len() as u32);
-                for chunk in &resp.chunks {
-                    w.bytes(chunk);
-                }
+                write_fetch_chunk_resp(&mut w, resp);
+            }
+            WireMessage::FetchShuffleBatch {
+                max_total_bytes,
+                stop_on_incomplete,
+                reqs,
+            } => {
+                w.u8(Self::FETCH_SHUFFLE_BATCH_TAG);
+                w.u32(*max_total_bytes);
+                w.bool(*stop_on_incomplete);
+                w.write_slice(reqs, write_fetch_chunk_req);
+            }
+            WireMessage::FetchShuffleBatchReply { resps } => {
+                w.u8(Self::FETCH_SHUFFLE_BATCH_REPLY_TAG);
+                w.write_slice(resps, write_fetch_chunk_resp);
             }
             WireMessage::LeaseWork {
                 job_id,
@@ -2389,48 +1977,6 @@ impl WireMessage {
     pub fn decode(data: &[u8]) -> exn::Result<Self, DistributedError> {
         let mut r = BufReader::new(data);
         let message = match r.u8()? {
-            Self::OPEN_SHUFFLE_MUX_TAG => Ok(Self::OpenShuffleMux),
-            Self::OPEN_SHUFFLE_MUX_ACK_TAG => Ok(Self::OpenShuffleMuxAck),
-            Self::MUX_STREAM_OPEN_TAG => Ok(Self::MuxStreamOpen {
-                stream: ShuffleStreamId::read(&mut r)?,
-                producers: r.u16()?,
-                receiver: r.u32()?,
-            }),
-            Self::CREDITED_CHUNK_TAG => Ok(Self::MuxShuffleChunk {
-                stream: ShuffleStreamId::read(&mut r)?,
-                sequence: r.u64()?,
-                bucket: r.u16()?,
-                bytes: r.bytes()?,
-            }),
-            Self::MUX_STREAM_FINISH_TAG => Ok(Self::MuxStreamFinish {
-                stream: ShuffleStreamId::read(&mut r)?,
-                sequence: r.u64()?,
-            }),
-            Self::MUX_STREAM_ABORT_TAG => Ok(Self::MuxStreamAbort {
-                stream: ShuffleStreamId::read(&mut r)?,
-            }),
-            Self::MUX_GRANT_CREDIT_TAG => Ok(Self::MuxGrantCredit {
-                stream: ShuffleStreamId::read(&mut r)?,
-                credit_bytes: r.u64()?,
-                acked_seq: r.u64()?,
-            }),
-            Self::MUX_STREAM_FINISH_ACK_TAG => Ok(Self::MuxStreamFinishAck {
-                stream: ShuffleStreamId::read(&mut r)?,
-            }),
-            Self::MUX_STREAM_RESET_TAG => Ok(Self::MuxStreamReset {
-                stream: ShuffleStreamId::read(&mut r)?,
-                code: ErrorCode::from_u8(r.u8()?).ok_or_else(|| {
-                    DistributedError::data_corruption("Unknown shuffle reset code")
-                })?,
-            }),
-            Self::MUX_PING_TAG => Ok(Self::MuxPing),
-            Self::MUX_PONG_TAG => Ok(Self::MuxPong),
-            Self::PUSH_SHUFFLE_CHUNK_TAG => Ok(WireMessage::PushShuffleChunk {
-                job_id: r.u64()?,
-                exchange_id: r.u64()?,
-                bucket_id: r.u16()?,
-                chunk_bytes: r.bytes()?,
-            }),
             Self::SHUFFLE_PROFILE_TAG => {
                 use crate::metrics::shuffle::HASH_SAMPLE;
                 use crate::metrics::shuffle::MAX_PEERS;
@@ -2485,7 +2031,6 @@ impl WireMessage {
                 read_limits: r.read_opt(read_limits)?.unwrap_or_default(),
             }),
             Self::CANCEL_JOB_TAG => Ok(WireMessage::CancelJob { job_id: r.u64()? }),
-            Self::PUSH_SHUFFLE_ACK_TAG => Ok(WireMessage::PushShuffleAck),
             Self::RESULT_BATCH_TAG => Ok(Self::StageResultBatch {
                 bytes: r.bytes()?.into(),
             }),
@@ -2551,6 +2096,7 @@ impl WireMessage {
                 peak_memory_bytes: r.u64()?,
                 effective_memory_limit_bytes: r.opt_u64()?,
                 bucket_stats: read_bucket_stats(&mut r)?,
+                partition_table: r.read_opt(CompactPartitionTable::decode)?,
                 progress: read_stage_snapshot(&mut r)?,
                 task_path: r.read_opt(read_task_path)?,
             }),
@@ -2593,46 +2139,6 @@ impl WireMessage {
                 })
             }
             Self::PIPELINE_BUSY_TAG => Ok(WireMessage::PipelineBusy),
-            Self::READ_COMMITTED_CHUNK_TAG => Ok(WireMessage::ReadCommittedChunk {
-                route: r.read_opt(|r| Ok((r.u64()?, r.u32()?, r.u32()?)))?,
-                job: r.u64()?,
-                attempt: r.u64()?,
-                bucket: r.u16()?,
-                seq: r.u64()?,
-                feedback: r.read_opt(PeerLinkFeedback::read)?,
-            }),
-            Self::COMMITTED_CHUNK_TAG => Ok(WireMessage::CommittedChunk {
-                bytes: r.bytes()?.into(),
-            }),
-            Self::READ_COMMITTED_CHUNKS_TAG => {
-                let route = r.read_opt(|r| Ok((r.u64()?, r.u32()?, r.u32()?)))?;
-                let job = r.u64()?;
-                // Each key is a u64 attempt, a u16 bucket and a u64 chunk index.
-                let count = r.collection_len_of(18)?;
-                let mut keys = Vec::with_capacity(r.initial_capacity::<(u64, u16, u64)>(count));
-                for _ in 0..count {
-                    keys.push((r.u64()?, r.u16()?, r.u64()?));
-                }
-                let feedback = r.read_opt(PeerLinkFeedback::read)?;
-                Ok(WireMessage::ReadCommittedChunks {
-                    route,
-                    job,
-                    keys,
-                    feedback,
-                })
-            }
-            Self::COMMITTED_CHUNKS_TAG => {
-                // Each chunk carries at least its u32 length prefix.
-                let count = r.collection_len_of(size_of::<u32>())?;
-                let mut chunks = Vec::with_capacity(r.initial_capacity::<ChunkPayload>(count));
-                for _ in 0..count {
-                    chunks.push(r.bytes()?.into());
-                }
-                Ok(WireMessage::CommittedChunks {
-                    chunks,
-                    send_profile: None,
-                })
-            }
             Self::READ_WORKER_SLOTS_TAG => Ok(WireMessage::ReadWorkerSlots { after: r.u64()? }),
             Self::WORKER_SLOTS_TAG => {
                 use crate::distributed::slots::SlotEvent;
@@ -2709,28 +2215,22 @@ impl WireMessage {
                     slot_capacity: r.u32()?,
                 })
             }
-            // Earlier layouts carried worker-side catalog registration or omitted self-contained
+            // Earlier layouts carried push/mux/retained tags or omitted self-contained
             // stage scans / sink credentials / stage split policy / object-store shuffle specs.
-            3
-            | 11
-            | 12
-            | 13
-            | 14
-            | 15
+            2
+            | 3
+            | 11..=15
             | 17
             | 18
+            | 22
             | 25
             | 26
-            | 28
-            | 29
-            | 30
-            | 31
-            | 32
-            | 33
-            | 34
-            | 35
-            | 36
-            | 40..=43 => Err(exn::Exn::new(DistributedError::data_corruption(
+            | 28..=36
+            | 40..=48
+            | 59
+            | 60
+            | 65..=75
+            | 81..=84 => Err(exn::Exn::new(DistributedError::data_corruption(
                 "Distributed wire protocol changed; use matching worker and coordinator versions",
             ))),
             Self::RUN_SINK_STAGE_TAG => {
@@ -2783,48 +2283,6 @@ impl WireMessage {
             Self::COMPACTION_TASK_RESULT_TAG => Ok(WireMessage::CompactionTaskResult {
                 outcome_json: r.bytes()?,
             }),
-            Self::TAKE_EXCHANGE_CHUNKS_TAG => Ok(WireMessage::TakeExchangeChunks {
-                job_id: r.u64()?,
-                exchange_id: r.u64()?,
-                max_bytes: r.u64()?,
-            }),
-            Self::RESTORE_EXCHANGE_CHUNKS_TAG => {
-                let job_id = r.u64()?;
-                let exchange_id = r.u64()?;
-                let count = r.collection_len()?;
-                if data.len() > Self::MAX_RESTORE_BYTES || count > Self::MAX_RESTORE_CHUNKS {
-                    exn::bail!(DistributedError::data_corruption(
-                        "Oversized exchange restore batch"
-                    ));
-                }
-                let chunks = (0..count)
-                    .map(|_| Ok((r.u16()?, r.bytes()?)))
-                    .collect::<exn::Result<Vec<_>, DistributedError>>()?;
-                Ok(Self::RestoreExchangeChunks {
-                    job_id,
-                    exchange_id,
-                    chunks,
-                })
-            }
-            Self::RESTORED_PREFIX_TAG => Ok(WireMessage::RestoredPrefix { count: r.u32()? }),
-            Self::EXCHANGE_CHUNKS_TAG => Ok(WireMessage::ExchangeChunks {
-                chunks: r.read_vec(|r| Ok((r.u16()?, r.bytes()?)))?,
-                more: r.bool()?,
-            }),
-            Self::OPEN_STREAM_EXCHANGE_TAG => Ok(WireMessage::OpenStreamExchange {
-                job_id: r.u64()?,
-                exchange_id: r.u64()?,
-                expected_producers: r.u16()?,
-                credit_window_bytes: r.u64()?,
-            }),
-            Self::FINISH_SHUFFLE_STREAM_TAG => Ok(WireMessage::FinishShuffleStream {
-                job_id: r.u64()?,
-                exchange_id: r.u64()?,
-                producer_id: r.u16()?,
-            }),
-            Self::PUSH_SHUFFLE_BACKPRESSURE_TAG => Ok(WireMessage::PushShuffleBackpressure {
-                retry_micros: r.u32()?,
-            }),
             Self::COALESCE_SHUFFLE_SEGMENTS_TAG => {
                 let job_id = r.u64()?;
                 let exchange_id = r.u64()?;
@@ -2859,32 +2317,34 @@ impl WireMessage {
             Self::OPEN_DATA_CHANNEL_TAG => Ok(WireMessage::OpenDataChannel),
             Self::OPEN_DATA_CHANNEL_ACK_TAG => Ok(WireMessage::OpenDataChannelAck),
             Self::FETCH_SHUFFLE_CHUNK_TAG => Ok(WireMessage::FetchShuffleChunk {
-                req: FetchChunkRequest {
-                    job_id: r.u64()?,
-                    exchange_id: r.u64()?,
-                    attempt_id: r.u64()?,
-                    partition_id: r.u16()?,
-                    byte_offset: r.u64()?,
-                    end_offset: r.u64()?,
-                    max_bytes: r.u32()?,
-                    wait_ms: r.u32()?,
-                },
+                req: read_fetch_chunk_req(&mut r)?,
             }),
-            Self::FETCH_SHUFFLE_CHUNK_REPLY_TAG => {
-                let next_offset = r.u64()?;
-                let status = FetchStatus::from_wire(r.u8()?)?;
-                let count = r.collection_len()?;
-                let mut chunks = Vec::with_capacity(count);
-                for _ in 0..count {
-                    chunks.push(ChunkPayload::from(r.bytes()?));
+            Self::FETCH_SHUFFLE_CHUNK_REPLY_TAG => Ok(WireMessage::FetchShuffleChunkReply {
+                resp: read_fetch_chunk_resp(&mut r)?,
+            }),
+            Self::FETCH_SHUFFLE_BATCH_TAG => {
+                let max_total_bytes = r.u32()?;
+                let stop_on_incomplete = r.bool()?;
+                let reqs = r.read_vec(read_fetch_chunk_req)?;
+                if reqs.len() > Self::MAX_FETCH_BATCH_REQS {
+                    exn::bail!(DistributedError::data_corruption(
+                        "Fetch shuffle batch request count exceeds limit"
+                    ));
                 }
-                Ok(WireMessage::FetchShuffleChunkReply {
-                    resp: FetchChunkResponse {
-                        chunks,
-                        next_offset,
-                        status,
-                    },
+                Ok(WireMessage::FetchShuffleBatch {
+                    max_total_bytes,
+                    stop_on_incomplete,
+                    reqs,
                 })
+            }
+            Self::FETCH_SHUFFLE_BATCH_REPLY_TAG => {
+                let resps = r.read_vec(read_fetch_chunk_resp)?;
+                if resps.len() > Self::MAX_FETCH_BATCH_REQS {
+                    exn::bail!(DistributedError::data_corruption(
+                        "Fetch shuffle batch reply count exceeds limit"
+                    ));
+                }
+                Ok(WireMessage::FetchShuffleBatchReply { resps })
             }
             Self::LEASE_WORK_TAG => Ok(WireMessage::LeaseWork {
                 job_id: r.u64()?,
@@ -2987,6 +2447,58 @@ fn decode_error_report(
     };
     report.enforce_bounds();
     Ok(report)
+}
+
+fn write_fetch_chunk_req(w: &mut BufWriter, req: &FetchChunkRequest) {
+    w.u64(req.job_id);
+    w.u64(req.exchange_id);
+    w.u64(req.attempt_id);
+    w.u16(req.partition_id);
+    w.u64(req.byte_offset);
+    w.u64(req.end_offset);
+    w.u32(req.max_bytes);
+    w.u32(req.wait_ms);
+    w.bool(req.pipelined);
+}
+
+fn read_fetch_chunk_req(r: &mut BufReader<'_>) -> exn::Result<FetchChunkRequest, DistributedError> {
+    Ok(FetchChunkRequest {
+        job_id: r.u64()?,
+        exchange_id: r.u64()?,
+        attempt_id: r.u64()?,
+        partition_id: r.u16()?,
+        byte_offset: r.u64()?,
+        end_offset: r.u64()?,
+        max_bytes: r.u32()?,
+        wait_ms: r.u32()?,
+        pipelined: r.bool()?,
+    })
+}
+
+fn write_fetch_chunk_resp(w: &mut BufWriter, resp: &FetchChunkResponse) {
+    w.u64(resp.next_offset);
+    w.u8(resp.status.to_wire());
+    w.u32(resp.chunks.len() as u32);
+    for chunk in &resp.chunks {
+        w.bytes(chunk);
+    }
+}
+
+fn read_fetch_chunk_resp(
+    r: &mut BufReader<'_>,
+) -> exn::Result<FetchChunkResponse, DistributedError> {
+    let next_offset = r.u64()?;
+    let status = FetchStatus::from_wire(r.u8()?)?;
+    let count = r.collection_len()?;
+    let mut chunks = Vec::with_capacity(count);
+    for _ in 0..count {
+        chunks.push(ChunkPayload::from(r.bytes()?));
+    }
+    Ok(FetchChunkResponse {
+        chunks,
+        next_offset,
+        status,
+    })
 }
 
 #[cfg(test)]

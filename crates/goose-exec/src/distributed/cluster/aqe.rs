@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
 use std::collections::HashMap;
 
 use super::FragmentSources;
@@ -22,12 +21,9 @@ use super::StageInputPlan;
 use super::TcpExecEnv;
 use super::exchange_stream::CompletedExchange;
 use crate::distributed::DistributedError;
+use crate::distributed::partition_store::PreSerializedDirectory;
 use crate::distributed::protocol::IncomingExchangeSpec;
 use crate::distributed::protocol::SkewChunkSlice;
-use crate::distributed::protocol::WireMessage;
-use crate::distributed::transport::push_chunk_blocking;
-use crate::distributed::transport::restore_exchange_chunks;
-use crate::distributed::transport::send_rpc_typed;
 use crate::operators::hash_agg::HashAggMode;
 use crate::planner::PhysicalPlan;
 
@@ -424,6 +420,8 @@ impl IncomingExchangeSpec {
             skew_slices: Vec::new(),
             committed: Vec::new(),
             producer_addrs: Vec::new(),
+            pull_directory: None,
+            pipelined: false,
         }
     }
 }
@@ -461,6 +459,7 @@ fn build_default_stage_inputs(
     }
     StageInputPlan {
         reserved_stage: None,
+        preallocated_attempts: None,
         active_workers,
         per_worker_specs,
     }
@@ -489,7 +488,6 @@ fn try_plan_skew_split(
     if !ce_probe.is_hash || !ce_probe.replayable {
         return None;
     }
-    let direct = env.shuffle_spec.is_none() && !env.stages.is_object_store_exchange(probe_eid);
     let m = usize::from(ce_probe.num_buckets);
     let n = env.worker_addrs.len();
     if m == 0 || n <= 1 || ce_probe.per_bucket_bytes.len() != m {
@@ -547,7 +545,6 @@ fn try_plan_skew_split(
     let mut worker_load = vec![0u64; n];
     let mut probe_assigned = vec![Vec::<u16>::new(); n];
     let mut probe_slices = vec![Vec::<SkewChunkSlice>::new(); n];
-    let mut probe_runs = vec![Vec::new(); n];
     let mut build_assigned = vec![vec![Vec::<u16>::new(); n]; build_exchanges.len()];
     let mut replicated = 0u64;
 
@@ -556,14 +553,7 @@ fn try_plan_skew_split(
         let build_bytes: u64 = build_exchanges.iter().fold(0u64, |acc, (_, ce)| {
             acc.saturating_add(ce.per_bucket_bytes[usize::from(b)])
         });
-        let mut k = bytes.div_ceil(target).clamp(2, n as u64) as usize;
-        let mut runs = Vec::new();
-        if direct {
-            runs.extend(ce_probe.committed.iter().filter(|r| r.bucket == b).copied());
-            k = k.min(runs.len());
-            // Whole producer runs retain their identity across replay and rechunking.
-            runs.sort_unstable_by_key(|r| Reverse(r.count));
-        }
+        let k = bytes.div_ceil(target).clamp(2, n as u64) as usize;
         // Both transports read the entire build bucket on every additional worker.
         let extra = build_bytes.saturating_mul(k.saturating_sub(1) as u64);
         if k < 2 || extra > replica_budget.saturating_sub(replicated) || extra >= bytes {
@@ -575,22 +565,17 @@ fn try_plan_skew_split(
         order.sort_by_key(|&w| (worker_load[w], w));
         let share = bytes.div_ceil(k as u64);
         for (j, &w) in order.iter().take(k).enumerate() {
-            if !direct {
-                probe_slices[w].push(SkewChunkSlice {
-                    bucket_id: b,
-                    chunk_offset: j as u16,
-                    chunk_stride: k as u16,
-                });
-            }
+            probe_slices[w].push(SkewChunkSlice {
+                bucket_id: b,
+                chunk_offset: j as u16,
+                chunk_stride: k as u16,
+            });
             for assigned in &mut build_assigned {
                 assigned[w].push(b);
             }
             worker_load[w] = worker_load[w]
                 .saturating_add(share)
                 .saturating_add(build_bytes);
-        }
-        for (idx, run) in runs.into_iter().enumerate() {
-            probe_runs[order[idx % k]].push(run);
         }
     }
     let hot = is_hot.iter().filter(|hot| **hot).count() as u64;
@@ -639,7 +624,6 @@ fn try_plan_skew_split(
             std::mem::take(&mut probe_assigned[w]),
         );
         probe.skew_slices = std::mem::take(&mut probe_slices[w]);
-        probe.committed = std::mem::take(&mut probe_runs[w]);
         let mut worker_specs = Vec::with_capacity(1 + build_exchanges.len() + bcast_specs.len());
         worker_specs.push(probe);
         for (bi, &(build_eid, ce_build)) in build_exchanges.iter().enumerate() {
@@ -656,102 +640,9 @@ fn try_plan_skew_split(
     }
     Some(StageInputPlan {
         reserved_stage: None,
+        preallocated_attempts: None,
         active_workers: n,
         per_worker_specs,
-    })
-}
-
-type DrainPage = Vec<(u16, Vec<u8>)>;
-
-/// Drains exchange `eid` from each source worker one bounded page at a time, handing each
-/// page to `deliver` before taking the next. The coordinator holds at most one page per
-/// source, and no reply grows with the size of the exchange.
-///
-/// The first `TakeExchangeChunks` round completes on every source worker before any page is
-/// delivered so that each source has already moved its pre-drain buckets out of `job.exchanges`
-/// into `job.draining`; broadcast chunks pushed back during `deliver` then land in the fresh
-/// `job.exchanges` slot and cannot be snapshotted and re-broadcast a second time.
-fn drain_exchange_pages(
-    source_workers: &[usize],
-    eid: u64,
-    env: &TcpExecEnv<'_>,
-    deliver: impl Fn(DrainPage) -> Result<(), DistributedError> + Sync,
-) -> Result<(), DistributedError> {
-    let take_page = |w: usize| -> Result<(DrainPage, bool), DistributedError> {
-        let addr = &env.worker_addrs[w];
-        let request = WireMessage::TakeExchangeChunks {
-            job_id: env.job_id,
-            exchange_id: eid,
-            max_bytes: WireMessage::DRAIN_PAGE_BYTES as u64,
-        };
-        match send_rpc_typed(addr, &request).map_err(|e| (*e).clone())? {
-            WireMessage::ExchangeChunks { chunks, more } => Ok((chunks, more)),
-            other => Err(DistributedError::transport(format!(
-                "Unexpected TakeExchangeChunks response: {other:?}"
-            ))),
-        }
-    };
-    let first_pages = env.run_tasks(source_workers, |&w| {
-        let (chunks, more) = take_page(w)?;
-        Ok((w, chunks, more))
-    })?;
-    env.run_tasks(first_pages, |(w, mut chunks, mut more)| {
-        loop {
-            if !chunks.is_empty() {
-                deliver(chunks)?;
-            }
-            if !more {
-                return Ok(());
-            }
-            (chunks, more) = take_page(w)?;
-        }
-    })?;
-    Ok(())
-}
-
-fn redistribute_inbox_buckets(
-    eid: u64,
-    old_owners: &[u16],
-    new_owners: &[u16],
-    env: &TcpExecEnv<'_>,
-) -> Result<(), DistributedError> {
-    if old_owners.len() != new_owners.len() {
-        return Err(DistributedError::internal(
-            "Bucket owner length mismatch during AQE bucket coalescing",
-        ));
-    }
-    let mut workers_to_drain: Vec<usize> = old_owners
-        .iter()
-        .enumerate()
-        .filter_map(|(b, &old_w)| (new_owners[b] != old_w).then_some(usize::from(old_w)))
-        .collect();
-    workers_to_drain.sort_unstable();
-    workers_to_drain.dedup();
-    if workers_to_drain.is_empty() {
-        return Ok(());
-    }
-    drain_exchange_pages(&workers_to_drain, eid, env, |page| {
-        let mut per_dest: BTreeMap<usize, Vec<(u16, Vec<u8>)>> = BTreeMap::new();
-        for (bid, bytes) in page {
-            let dst = *new_owners.get(usize::from(bid)).ok_or_else(|| {
-                DistributedError::data_corruption("Drained chunk bucket_id out of bounds")
-            })?;
-            per_dest
-                .entry(usize::from(dst))
-                .or_default()
-                .push((bid, bytes));
-        }
-        env.run_tasks(per_dest, |(dst, chunks)| {
-            restore_exchange_chunks(
-                &env.worker_addrs[dst],
-                env.job_id,
-                eid,
-                chunks,
-                &env.stages.cancelled,
-            )
-            .map_err(|e| (*e).clone())
-        })?;
-        Ok(())
     })
 }
 
@@ -797,15 +688,11 @@ fn try_plan_bucket_coalescing(
         .min(env.memory_limit_bytes.map_or(u64::MAX, |n| n / 4))
         .max(1);
     let row_target = env.config.morsel_size.max(1) as u64;
-    let is_object_store =
-        |eid: u64| env.shuffle_spec.is_some() || env.stages.is_object_store_exchange(eid);
     let any_object_store = env.shuffle_spec.is_some()
         || hash_eids
             .iter()
             .any(|&eid| env.stages.is_object_store_exchange(eid));
     let mut buckets = vec![(0u64, 0u64); m];
-    let mut pushed_bytes = 0u64;
-    let mut has_non_replayable_direct = false;
     {
         let guard = env.stages.completed_exchanges.lock();
         for &eid in &hash_eids {
@@ -816,11 +703,6 @@ fn try_plan_bucket_coalescing(
             {
                 *bytes = bytes.saturating_add(b);
                 *rows = rows.saturating_add(r);
-            }
-            if !is_object_store(eid) && !ce.replayable {
-                // Reassigning a pushed inbox may drain and repush all its chunks.
-                pushed_bytes = pushed_bytes.saturating_add(ce.total_bytes);
-                has_non_replayable_direct = true;
             }
         }
     }
@@ -836,40 +718,20 @@ fn try_plan_bucket_coalescing(
     let total_work = bucket_work
         .iter()
         .copied()
-        .fold(u128::from(pushed_bytes), u128::saturating_add);
+        .fold(0u128, u128::saturating_add);
     let w_eff = total_work
         .div_ceil(u128::from(byte_target))
         .clamp(1, env.worker_addrs.len() as u128) as usize;
-    if (!any_object_store || has_non_replayable_direct) && w_eff == env.worker_addrs.len() {
+    if !any_object_store && w_eff == env.worker_addrs.len() {
         return Ok(None);
     }
 
-    let (buckets_for_worker, new_owners) =
+    let (buckets_for_worker, _new_owners) =
         assign_buckets_to_workers(&bucket_work, w_eff, any_object_store);
     if w_eff < env.worker_addrs.len() {
         let mut counters = env.stages.aqe.lock();
         counters.bucket_coalesces += 1;
         counters.coalesced_workers_released += (env.worker_addrs.len() - w_eff) as u64;
-    }
-
-    if env.shuffle_spec.is_none() {
-        let to_move: Vec<(u64, Vec<u16>)> = {
-            let guard = env.stages.completed_exchanges.lock();
-            hash_eids
-                .iter()
-                .filter_map(|&eid| {
-                    let ce = &guard[&eid];
-                    (!is_object_store(eid) && !ce.replayable && ce.bucket_owners != new_owners)
-                        .then(|| (eid, ce.bucket_owners.clone()))
-                })
-                .collect()
-        };
-        for (eid, old_owners) in to_move {
-            redistribute_inbox_buckets(eid, &old_owners, &new_owners, env)?;
-            if let Some(ce) = env.stages.completed_exchanges.lock().get_mut(&eid) {
-                ce.bucket_owners = new_owners.clone();
-            }
-        }
     }
 
     let mut per_worker_specs = vec![Vec::new(); w_eff];
@@ -895,6 +757,7 @@ fn try_plan_bucket_coalescing(
     }
     Ok(Some(StageInputPlan {
         reserved_stage: None,
+        preallocated_attempts: None,
         active_workers: w_eff,
         per_worker_specs,
     }))
@@ -936,6 +799,10 @@ fn attach_committed_runs(
             continue;
         };
         spec.producer_addrs = producer_addrs.to_vec();
+        spec.pull_directory = exchange
+            .pull_directory
+            .as_ref()
+            .map(PreSerializedDirectory::wire_arc);
         wanted.clear();
         let buckets = spec.assigned_buckets.iter().copied();
         for bucket in buckets.chain(spec.skew_slices.iter().map(|s| s.bucket_id)) {
@@ -1119,63 +986,17 @@ pub(super) fn promote_exchange_to_broadcast(
     eid: u64,
     env: &TcpExecEnv<'_>,
 ) -> Result<(), DistributedError> {
-    if env
-        .stages
-        .completed_exchanges
-        .lock()
-        .get(&eid)
-        .is_some_and(|ce| ce.replayable)
-    {
-        let mut guard = env.stages.completed_exchanges.lock();
-        if let Some(ce) = guard.get_mut(&eid) {
-            ce.is_broadcast = true;
-            ce.is_hash = false;
-            ce.broadcast_buckets = (0..ce.num_buckets)
-                .filter(|&b| {
-                    let idx = usize::from(b);
-                    ce.per_bucket_rows.get(idx).copied().unwrap_or(0) > 0
-                        || ce.per_bucket_bytes.get(idx).copied().unwrap_or(0) > 0
-                })
-                .collect();
-        }
-        return Ok(());
-    }
-
-    let mut source_workers: Vec<usize> = {
-        let guard = env.stages.completed_exchanges.lock();
-        let Some(ce) = guard.get(&eid) else {
-            return Ok(());
-        };
-        ce.bucket_owners.iter().map(|&w| usize::from(w)).collect()
-    };
-    source_workers.sort_unstable();
-    source_workers.dedup();
-
-    // Each drained page is broadcast before the next is taken. Pages come from a snapshot of
-    // the source exchange, so the copies pushed back into it are not drained again.
-    let drained_any = std::sync::atomic::AtomicBool::new(false);
-    drain_exchange_pages(&source_workers, eid, env, |page| {
-        drained_any.store(true, std::sync::atomic::Ordering::Relaxed);
-        env.run_tasks(env.worker_addrs, |addr| {
-            for (_, bytes) in &page {
-                push_chunk_blocking(addr, env.job_id, eid, 0, bytes, Some(&env.stages.cancelled))
-                    .map_err(|e| (*e).clone())?;
-            }
-            Ok(())
-        })?;
-        Ok(())
-    })?;
-
-    if let Some(ce) = env.stages.completed_exchanges.lock().get_mut(&eid) {
+    let mut guard = env.stages.completed_exchanges.lock();
+    if let Some(ce) = guard.get_mut(&eid) {
         ce.is_broadcast = true;
         ce.is_hash = false;
-        ce.num_buckets = 1;
-        ce.bucket_owners = vec![0];
-        ce.broadcast_buckets = if !drained_any.into_inner() {
-            Vec::new()
-        } else {
-            vec![0]
-        };
+        ce.broadcast_buckets = (0..ce.num_buckets)
+            .filter(|&b| {
+                let idx = usize::from(b);
+                ce.per_bucket_rows.get(idx).copied().unwrap_or(0) > 0
+                    || ce.per_bucket_bytes.get(idx).copied().unwrap_or(0) > 0
+            })
+            .collect();
     }
     Ok(())
 }
@@ -1230,6 +1051,7 @@ fn assign_buckets_to_workers(
 #[cfg(test)]
 mod tests {
     use std::any::Any;
+    use std::collections::BTreeMap;
     use std::sync::Arc;
     use std::sync::Mutex;
 
@@ -1344,9 +1166,9 @@ mod tests {
         bytes: u64,
     ) -> CompletedExchange {
         CompletedExchange {
-            retain_next: false,
             replayable: false,
             committed: Vec::new(),
+            pull_directory: None,
             is_single,
             is_broadcast,
             is_hash: !is_broadcast && !is_single,
@@ -1355,7 +1177,6 @@ mod tests {
             total_bytes: bytes,
             per_bucket_rows: Vec::new(),
             per_bucket_bytes: Vec::new(),
-            bucket_owners: Vec::new(),
             broadcast_buckets: vec![0],
         }
     }
@@ -1988,9 +1809,9 @@ mod tests {
             })
             .collect();
         CompletedExchange {
-            retain_next: false,
             replayable: true,
             committed,
+            pull_directory: None,
             is_single: false,
             is_broadcast,
             is_hash: !is_broadcast,
@@ -1999,9 +1820,6 @@ mod tests {
             total_bytes: 0,
             per_bucket_rows: vec![0; usize::from(SCALE_BUCKETS)],
             per_bucket_bytes: vec![0; usize::from(SCALE_BUCKETS)],
-            bucket_owners: (0..SCALE_BUCKETS)
-                .map(|b| b % SCALE_WORKERS as u16)
-                .collect(),
             broadcast_buckets: if is_broadcast {
                 (0..SCALE_BUCKETS).collect()
             } else {
@@ -2132,15 +1950,14 @@ mod tests {
         per_bucket_rows: Vec<u64>,
         replayable: bool,
         committed: Vec<crate::distributed::protocol::ChunkRun>,
-        workers: usize,
+        _workers: usize,
     ) -> CompletedExchange {
         let total_bytes: u64 = per_bucket_bytes.iter().copied().sum();
         let total_rows: u64 = per_bucket_rows.iter().copied().sum();
-        let bucket_owners = (0..num_buckets).map(|b| b % workers as u16).collect();
         CompletedExchange {
-            retain_next: false,
             replayable,
             committed,
+            pull_directory: None,
             is_single: false,
             is_broadcast: false,
             is_hash: true,
@@ -2149,7 +1966,6 @@ mod tests {
             total_bytes,
             per_bucket_rows,
             per_bucket_bytes,
-            bucket_owners,
             broadcast_buckets: Vec::new(),
         }
     }
@@ -2183,7 +1999,6 @@ mod tests {
                 credentials: Vec::new(),
             });
         let env = TcpExecEnv {
-            direct_output: None,
             output: None,
             output_started: &output_started,
             mark_live_query: &noop,
@@ -2522,7 +2337,7 @@ mod tests {
         assert_eq!(plan.active_workers, 4);
         let mut build_a_hot = 0usize;
         let mut build_b_hot = 0usize;
-        let mut probe_runs = 0usize;
+        let mut probe_slice_offsets = Vec::new();
         for specs in &plan.per_worker_specs {
             assert_eq!(specs.len(), 4);
             assert_eq!(specs[0].exchange_id, 1);
@@ -2530,7 +2345,11 @@ mod tests {
             assert_eq!(specs[2].exchange_id, 2);
             assert_eq!(specs[3].exchange_id, 4);
             assert!(specs[3].is_broadcast);
-            probe_runs += specs[0].committed.len();
+            for slice in &specs[0].skew_slices {
+                assert_eq!(slice.bucket_id, 0);
+                assert_eq!(slice.chunk_stride, 3);
+                probe_slice_offsets.push(slice.chunk_offset);
+            }
             if specs[1].assigned_buckets.contains(&0) {
                 build_b_hot += 1;
             }
@@ -2555,7 +2374,8 @@ mod tests {
         }
         assert_eq!(build_a_hot, 3);
         assert_eq!(build_b_hot, 3);
-        assert_eq!(probe_runs, 4);
+        probe_slice_offsets.sort_unstable();
+        assert_eq!(probe_slice_offsets, vec![0, 1, 2]);
 
         // 2. Combined build replication budget guard: each build bucket is 35 KiB (sum = 70 KiB); k
         //    = 3 needs extra = 140 KiB > replica_budget (128 KiB), so skew split declines even
@@ -2779,7 +2599,9 @@ mod tests {
         assert!(plan.is_none());
         assert_eq!(aqe.skew_splits, 0);
 
-        // 2. Direct TCP with only 1 committed producer run on the hot bucket cannot split (k < 2).
+        // 2. Pull shuffle splits hot bucket 0 across k = ceil(300/128) = 3 workers via byte-range
+        //    skew_slices even when only 1 producer run wrote the hot bucket, and replicates build
+        //    bucket 0 to 3 workers.
         let hot_probe_one_run = hash_exchange_with_buckets(
             8,
             vec![
@@ -2806,11 +2628,28 @@ mod tests {
             None,
             |env| try_plan_skew_split(&join, &[1, 2], env, &env.stages.completed_exchanges.lock()),
         );
-        assert!(plan.is_none());
-        assert_eq!(aqe.skew_splits, 0);
+        let plan = plan.expect("pull shuffle skew split with single producer run");
+        assert_eq!(aqe.skew_splits, 1);
+        assert_eq!(aqe.skew_hot_buckets, 1);
+        assert_eq!(plan.active_workers, 4);
+        let mut build_hot_copies = 0usize;
+        let mut offsets = Vec::new();
+        for specs in &plan.per_worker_specs {
+            for slice in &specs[0].skew_slices {
+                assert_eq!(slice.bucket_id, 0);
+                assert_eq!(slice.chunk_stride, 3);
+                offsets.push(slice.chunk_offset);
+            }
+            if specs[1].assigned_buckets.contains(&0) {
+                build_hot_copies += 1;
+            }
+        }
+        offsets.sort_unstable();
+        assert_eq!(build_hot_copies, 3);
+        assert_eq!(offsets, vec![0, 1, 2]);
 
-        // 3. Direct TCP with 4 producer runs splits hot bucket 0 across k = ceil(300/128) = 3
-        //    workers via committed runs (skew_slices empty) and replicates build bucket 0 to 3.
+        // 3. Pull shuffle with 4 producer runs likewise splits hot bucket 0 across k = 3 workers
+        //    via exact SkewChunkSlice ranges and replicates build bucket 0 to 3 workers.
         let hot_probe_direct = hash_exchange_with_buckets(
             8,
             vec![
@@ -2837,21 +2676,25 @@ mod tests {
             None,
             |env| try_plan_skew_split(&join, &[1, 2], env, &env.stages.completed_exchanges.lock()),
         );
-        let plan = plan.expect("direct TCP skew split");
+        let plan = plan.expect("pull shuffle skew split");
         assert_eq!(aqe.skew_splits, 1);
         assert_eq!(aqe.skew_hot_buckets, 1);
         assert_eq!(plan.active_workers, 4);
         let mut build_hot_copies = 0usize;
-        let mut probe_hot_runs = 0usize;
+        let mut offsets = Vec::new();
         for specs in &plan.per_worker_specs {
-            assert!(specs[0].skew_slices.is_empty());
-            probe_hot_runs += specs[0].committed.len();
+            for slice in &specs[0].skew_slices {
+                assert_eq!(slice.bucket_id, 0);
+                assert_eq!(slice.chunk_stride, 3);
+                offsets.push(slice.chunk_offset);
+            }
             if specs[1].assigned_buckets.contains(&0) {
                 build_hot_copies += 1;
             }
         }
+        offsets.sort_unstable();
         assert_eq!(build_hot_copies, 3);
-        assert_eq!(probe_hot_runs, 4);
+        assert_eq!(offsets, vec![0, 1, 2]);
 
         // 4. ObjectStore splits hot bucket 0 with SkewChunkSlice { offset: 0..k, stride: k } even
         //    with empty committed runs, and covers every non-hot bucket 1..8 exactly once.
@@ -3297,16 +3140,16 @@ mod tests {
             .collect();
         assert_eq!(per_w, vec![vec![0, 1], vec![2, 3], vec![4, 5], vec![6, 7]]);
 
-        // 3. Mixed stage at full width (`w_eff == 4`) combining an auto-offloaded exchange with a
-        //    non-replayable pushed DirectTcp exchange skips contiguous reshuffling to avoid
-        //    draining and repushing the direct inbox.
-        let pushed_direct =
-            hash_exchange_with_buckets(8, vec![1_024; 8], vec![64; 8], false, Vec::new(), 4);
+        // 3. Mixed stage at full width (`w_eff == 4`) combining an auto-offloaded object-store
+        //    exchange with a pull exchange can freely co-assign contiguous bucket blocks because
+        //    pull exchanges never require draining or repushing worker inboxes.
+        let pull_exchange =
+            hash_exchange_with_buckets(8, vec![1_024; 8], vec![64; 8], true, Vec::new(), 4);
         let (plan, aqe) = with_test_tcp_env(
             &addrs,
             &cfg,
             &catalog,
-            HashMap::from([(10, wide_offloaded), (11, pushed_direct)]),
+            HashMap::from([(10, wide_offloaded), (11, pull_exchange)]),
             false,
             None,
             |env| {
@@ -3314,7 +3157,14 @@ mod tests {
                 try_plan_bucket_coalescing(&[10, 11], env).unwrap()
             },
         );
-        assert!(plan.is_none());
+        let plan = plan.expect("contiguous plan for mixed object-store and pull exchanges");
+        assert_eq!(plan.active_workers, 4);
         assert_eq!(aqe.bucket_coalesces, 0);
+        let per_w: Vec<Vec<u16>> = plan
+            .per_worker_specs
+            .iter()
+            .map(|s| s[0].assigned_buckets.clone())
+            .collect();
+        assert_eq!(per_w, vec![vec![0, 1], vec![2, 3], vec![4, 5], vec![6, 7]]);
     }
 }

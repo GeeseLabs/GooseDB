@@ -12,12 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Producer-side streaming shuffle scattering and chunk emission into pull-based
+//! `ShufflePartitionStore` or object-store `packed::Publisher`.
+
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
 use goose_ir::Partitioning;
 use goose_vector::RowVector;
@@ -30,7 +32,6 @@ use super::DistributedError;
 use super::protocol::BucketStat;
 use super::protocol::KeyRange;
 use super::protocol::OutgoingExchange;
-use super::transport::push_chunk_vectored;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
@@ -38,11 +39,7 @@ use crate::memory_pool::SharedSlabs;
 use crate::metrics::shuffle::ShuffleMetric as M;
 use crate::metrics::shuffle::{self};
 
-mod outbox;
 mod writer;
-use outbox::Outbox;
-use writer::check_shuffle;
-use writer::wait_for_shuffle_credit;
 
 const COMMITTED_CHUNK_TARGET_BYTES: usize = 512 * 1024;
 /// A membership above 128 KiB is one Bloom shared by every driver of a producer.
@@ -73,38 +70,11 @@ struct Chunk {
     rows: usize,
 }
 
-#[derive(Clone)]
-pub(super) struct Frame {
-    pub(super) bucket: u16,
-    sequence: u64,
-    pub(super) bytes: Arc<Vec<u8>>,
-    _charge: Arc<MemoryReservation>,
-}
-
-#[cfg(test)]
-impl Frame {
-    pub(in crate::distributed) fn for_test(
-        bucket: u16,
-        bytes: Vec<u8>,
-        pool: &Arc<MemoryPool>,
-    ) -> Self {
-        let mut charge = MemoryReservation::new(Some(pool.clone()), "Test shuffle frame");
-        charge.try_grow(bytes.capacity()).unwrap();
-        Self {
-            bucket,
-            sequence: 0,
-            bytes: Arc::new(bytes),
-            _charge: Arc::new(charge),
-        }
-    }
-}
-
 pub(crate) struct StreamingShuffle<'a> {
     encoding: Vec<shuffle::PeerCounters>,
     codec_workspace: Option<RwLock<()>>,
     retain_local: Option<&'a RetainLocal<'a>>,
-    inline_retained: Option<&'a RetainFrame<'a>>,
-    peer_compress: Option<&'a PeerCompress<'a>>,
+    retain: &'a RetainFrame<'a>,
     chunk_seq: &'a [AtomicU64],
     key_ranges: Mutex<Vec<(u32, KeyRange)>>,
     membership_words: Vec<usize>,
@@ -118,12 +88,8 @@ pub(crate) struct StreamingShuffle<'a> {
     decode_budget: Option<usize>,
     chunk_max_rows: usize,
     chunk_max_bytes: usize,
-    has_shuffle_store: bool,
     scatter_pool: Arc<MemoryPool>,
-    mux: &'a [Option<super::transport::mux_client::MuxStream>],
-    outbox: &'a Outbox,
     pool: &'a Arc<MemoryPool>,
-    remote: Vec<usize>,
     partitioning: crate::operators::exchange::CompiledPartitioning<'a>,
     round_robin: AtomicUsize,
     bucket_digest: Vec<AtomicU64>,
@@ -132,7 +98,6 @@ pub(crate) struct StreamingShuffle<'a> {
     cancelled: &'a AtomicBool,
     failed: &'a AtomicBool,
     error: &'a Mutex<Option<DistributedError>>,
-    deposit: &'a (dyn Fn(u16, RowVector) -> Result<(), DistributedError> + Sync),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -164,77 +129,14 @@ type RetainLocal<'a> =
 
 type RetainFrame<'a> = dyn Fn(u16, u64, Arc<Vec<u8>>) -> Result<(), DistributedError> + Sync + 'a;
 
-type PeerCompress<'a> = dyn Fn(&str) -> bool + Sync + 'a;
-
 pub(super) struct ShuffleTransport<'a> {
     pub(super) profile: Option<&'a shuffle::ShuffleRecorder>,
-    pub(super) memory_only: bool,
-    pub(super) mux_producers: Option<u16>,
     pub(super) retain_local: Option<&'a RetainLocal<'a>>,
     pub(super) stage_limit: usize,
     pub(super) pool: &'a Arc<MemoryPool>,
     pub(super) retain: Option<&'a RetainFrame<'a>>,
-    pub(super) peer_compress: Option<&'a PeerCompress<'a>>,
     pub(super) producer_worker_id: usize,
     pub(super) shuffle_store: Option<&'a Arc<dyn goose_vector::ShuffleStore>>,
-}
-
-impl ShuffleTransport<'_> {
-    fn send(
-        &self,
-        exchange: &OutgoingExchange,
-        job: u64,
-        target: usize,
-        frame: Frame,
-        segment: Option<&Mutex<super::packed::Publisher<'_>>>,
-    ) -> Result<Option<(Frame, Duration)>, DistributedError> {
-        let exchange_id = exchange.exchange_id;
-        let bucket = frame.bucket;
-        Ok(if let Some(segment) = segment {
-            segment
-                .lock()
-                .append(bucket, frame.sequence, Arc::unwrap_or_clone(frame.bytes))?;
-            None
-        } else if let (Some(_), Some(retain)) = (exchange.attempt, self.retain) {
-            retain(bucket, frame.sequence, frame.bytes)?;
-            None
-        } else {
-            let addr = &exchange.target_addrs[target];
-            let outcome = push_chunk_vectored(addr, job, exchange_id, bucket, &frame.bytes)
-                .map_err(|e| (*e).clone())?;
-            outcome.retry_delay().map(|delay| (frame, delay))
-        })
-    }
-}
-
-#[cfg(test)]
-pub(super) fn with_streaming_shuffle<T>(
-    exchange: &OutgoingExchange,
-    job: u64,
-    cancelled: &AtomicBool,
-    deposit: impl Fn(u16, RowVector) -> Result<(), DistributedError> + Sync,
-    produce: impl FnOnce(&StreamingShuffle<'_>) -> exn::Result<T, ExecError>,
-) -> Result<(T, Vec<BucketStat>), DistributedError> {
-    with_streaming_shuffle_with_transport(
-        exchange,
-        job,
-        cancelled,
-        ShuffleTransport {
-            profile: None,
-            memory_only: false,
-            mux_producers: None,
-            stage_limit: usize::MAX,
-            pool: &MemoryPool::unbounded(),
-            retain_local: None,
-            retain: None,
-            peer_compress: None,
-            producer_worker_id: 0,
-            shuffle_store: None,
-        },
-        deposit,
-        produce,
-    )
-    .map(|(value, stats, _)| (value, stats))
 }
 
 pub(super) fn with_streaming_shuffle_with_transport<T>(
@@ -242,7 +144,6 @@ pub(super) fn with_streaming_shuffle_with_transport<T>(
     job: u64,
     cancelled: &AtomicBool,
     transport: ShuffleTransport<'_>,
-    deposit: impl Fn(u16, RowVector) -> Result<(), DistributedError> + Sync,
     produce: impl FnOnce(&StreamingShuffle<'_>) -> exn::Result<T, ExecError>,
 ) -> Result<(T, Vec<BucketStat>, Option<super::packed::SealedSegment>), DistributedError> {
     let stage_limit = transport.stage_limit;
@@ -285,67 +186,19 @@ pub(super) fn with_streaming_shuffle_with_transport<T>(
     } else {
         None
     };
-    let has_shuffle_store = transport.shuffle_store.is_some() || exchange.attempt.is_some();
-    let remote: Vec<_> = if has_shuffle_store {
-        (0..num_buckets).collect()
-    } else {
-        (0..n)
-            .filter(|i| Some(*i) != exchange.local_target_idx)
-            .collect()
-    };
-    let mut mux = Vec::new();
-    if let Some(producers) = transport.mux_producers.filter(|_| !has_shuffle_store) {
-        let signal = Arc::default();
-        let stream = super::protocol::ShuffleStreamId {
-            job,
-            exchange: exchange.exchange_id,
-            producer: u16::try_from(producer_worker_id)
-                .map_err(|_| DistributedError::internal("Shuffle producer ID overflow"))?,
-        };
-        for (idx, addr) in exchange.target_addrs.iter().enumerate() {
-            let endpoint = (Some(idx) != exchange.local_target_idx)
-                .then(|| {
-                    super::transport::mux_client::MuxStream::open_profiled(
-                        addr,
-                        stream,
-                        producers,
-                        idx as u32,
-                        transport.profile.map(|profile| {
-                            profile.peer(shuffle::ShuffleEdge {
-                                exchange: exchange.exchange_id,
-                                sender: Some(producer_worker_id as u32),
-                                receiver: Some(idx as u32),
-                            })
-                        }),
-                        (transport.pool.limit_bytes() / n.max(1) / 8).clamp(64 << 10, 4 << 20),
-                        Arc::clone(&signal),
-                    )
-                })
-                .transpose()?;
-            mux.push(endpoint);
-        }
+    if segment.is_none() && transport.retain.is_none() {
+        return Err(DistributedError::internal(
+            "Shuffle producer requires a partition store or object shuffle store",
+        ));
     }
-    // Memory publication is a bounded map insert. Only storage-backed writes
-    // need a sender to perform blocking I/O independently of the compute driver.
-    let inline_retained = transport.retain.filter(|_| {
-        transport.memory_only && exchange.attempt.is_some() && transport.shuffle_store.is_none()
-    });
-    let count = if mux.is_empty() && inline_retained.is_none() {
-        remote.len().clamp(usize::from(has_shuffle_store), 8)
-    } else {
-        0
-    };
+
     let failed = AtomicBool::new(false);
     let error: Mutex<Option<DistributedError>> = Mutex::new(None);
     let chunk_seq: Vec<AtomicU64> = (0..num_buckets).map(|_| AtomicU64::new(0)).collect();
-    let (chunk_max_rows, mut chunk_max_bytes) = if has_shuffle_store {
-        (16_384, COMMITTED_CHUNK_TARGET_BYTES)
-    } else if exchange.stream_overlap {
+    let (chunk_max_rows, mut chunk_max_bytes) = if exchange.stream_overlap {
         (4_096, 64 * 1024)
-    } else if num_buckets > 8 {
-        (16_384, 256 * 1024)
     } else {
-        (16_384, 512 * 1024)
+        (16_384, COMMITTED_CHUNK_TARGET_BYTES)
     };
     if transport.pool.is_bounded() {
         chunk_max_bytes = chunk_max_bytes
@@ -354,11 +207,6 @@ pub(super) fn with_streaming_shuffle_with_transport<T>(
     let bucket_rows: Vec<AtomicU64> = (0..num_buckets).map(|_| AtomicU64::new(0)).collect();
     let bucket_bytes: Vec<AtomicU64> = (0..num_buckets).map(|_| AtomicU64::new(0)).collect();
 
-    let outbox = Outbox::new(
-        if has_shuffle_store { num_buckets } else { n },
-        num_buckets,
-        transport.pool.limit_bytes(),
-    );
     // Charged once per key: the merged ring, or the Bloom all drivers share. A
     // declined key still reports its range and residue mask without words.
     let mut summary_charge =
@@ -401,10 +249,25 @@ pub(super) fn with_streaming_shuffle_with_transport<T>(
         .iter()
         .map(|&(slot, _)| (slot, KeyRange::default()))
         .collect();
-    let mut _finish_wait = None;
-    let result = std::thread::scope(|scope| {
-        let failed = &failed;
-        let error = &error;
+
+    let emit_segment = |bucket: u16, seq: u64, bytes: Arc<Vec<u8>>| {
+        segment
+            .as_ref()
+            .expect("object-store segment publisher")
+            .lock()
+            .append(bucket, seq, Arc::unwrap_or_clone(bytes))
+    };
+    let retain: &RetainFrame<'_> = if segment.is_some() {
+        &emit_segment
+    } else if let Some(retain) = transport.retain {
+        retain
+    } else {
+        return Err(DistributedError::internal(
+            "Shuffle producer has no partition store or object shuffle store",
+        ));
+    };
+
+    let (result, _finish_wait) = {
         let shuffle = StreamingShuffle {
             encoding: transport
                 .profile
@@ -422,8 +285,7 @@ pub(super) fn with_streaming_shuffle_with_transport<T>(
                 .unwrap_or_default(),
             codec_workspace: transport.pool.is_bounded().then(RwLock::default),
             retain_local: transport.retain_local,
-            inline_retained,
-            peer_compress: transport.peer_compress,
+            retain,
             chunk_seq: &chunk_seq,
             key_ranges: Mutex::new(initial_ranges),
             membership_words,
@@ -438,16 +300,12 @@ pub(super) fn with_streaming_shuffle_with_transport<T>(
             decode_budget: (stage_limit / 4 <= DECODE_WINDOW_BYTES).then_some(stage_limit / 4),
             chunk_max_rows,
             chunk_max_bytes,
-            has_shuffle_store,
-            // All drivers share the staging allowance, leaving room for encoders and inboxes.
+            // All drivers share the staging allowance, leaving room for encoders and spill.
             scatter_pool: transport.pool.child(transport.pool.available_bytes() / 8),
-            remote,
-            mux: &mux,
-            outbox: &outbox,
             pool: transport.pool,
             cancelled,
-            failed,
-            error,
+            failed: &failed,
+            error: &error,
             partitioning: crate::operators::exchange::CompiledPartitioning::new(
                 &exchange.partitioning,
             )
@@ -456,41 +314,11 @@ pub(super) fn with_streaming_shuffle_with_transport<T>(
             bucket_digest: (0..num_buckets).map(|_| AtomicU64::new(0)).collect(),
             bucket_rows,
             bucket_bytes,
-            deposit: &deposit,
         };
-        for _ in 0..count {
-            super::transport::spawn_rpc(scope, || {
-                let run = || -> Result<(), DistributedError> {
-                    while let Some((target, frame)) =
-                        outbox.next(|| check_shuffle(cancelled, failed))?
-                    {
-                        let retry =
-                            transport.send(exchange, job, target, frame, segment.as_ref())?;
-                        outbox.complete(target, retry);
-                    }
-                    Ok(())
-                };
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
-                    Ok(Ok(())) => {}
-                    Ok(Err(err)) => record_shuffle_error(error, failed, &outbox, err),
-                    Err(panic) => {
-                        record_shuffle_error(
-                            error,
-                            failed,
-                            &outbox,
-                            DistributedError::internal("Shuffle sender panicked"),
-                        );
-                        std::panic::resume_unwind(panic);
-                    }
-                }
-            });
-        }
         let r = produce(&shuffle);
-        _finish_wait = Some(goose_ir::task_path::wait(
-            goose_ir::task_path::Wait::ExchangeFinish,
-        ));
+        let finish_wait = goose_ir::task_path::wait(goose_ir::task_path::Wait::ExchangeFinish);
         if let Err(e) = &r {
-            record_shuffle_error(error, failed, &outbox, DistributedError::from_exec_value(e));
+            record_shuffle_error(&error, &failed, DistributedError::from_exec_value(e));
         }
         let mut stats: Vec<BucketStat> = (0..num_buckets)
             .filter_map(|b| {
@@ -513,8 +341,8 @@ pub(super) fn with_streaming_shuffle_with_transport<T>(
             stat.key_ranges = std::mem::take(&mut *shuffle.key_ranges.lock());
         }
         let observed = std::mem::take(&mut *shuffle.observed_keys.lock());
-        r.map(|val| (val, stats, observed))
-    });
+        (r.map(|val| (val, stats, observed)), finish_wait)
+    };
     if let Some(e) = error.into_inner() {
         return Err(e);
     }
@@ -534,12 +362,6 @@ pub(super) fn with_streaming_shuffle_with_transport<T>(
     let sealed = segment
         .map(|segment| segment.into_inner().finish())
         .transpose()?;
-    for stream in mux.iter().flatten() {
-        stream.finish()?;
-    }
-    for stream in mux.iter().flatten() {
-        stream.wait_finished(cancelled)?;
-    }
     if let Some(attempt) = exchange.attempt {
         for stat in &mut stats {
             stat.output = Some(super::protocol::ChunkRun {
@@ -556,14 +378,10 @@ pub(super) fn with_streaming_shuffle_with_transport<T>(
 fn record_shuffle_error(
     slot: &Mutex<Option<DistributedError>>,
     failed: &AtomicBool,
-    outbox: &Outbox,
     err: DistributedError,
 ) {
     slot.lock().get_or_insert(err);
-    if !failed.swap(true, Ordering::AcqRel) {
-        // A failed sender will never return its credit. Wake producers and idle senders.
-        outbox.close();
-    }
+    failed.store(true, Ordering::Release);
 }
 
 impl StreamingShuffle<'_> {
@@ -572,7 +390,7 @@ impl StreamingShuffle<'_> {
     }
 
     /// Committed hash buckets replay by row multiset. Keep order-dependent
-    /// partitioners and live exchanges on their existing single writer.
+    /// partitioners and pipelined exchanges on their single writer.
     pub(crate) fn concurrent_writers(&self) -> bool {
         self.needs_reproducible_output()
             && !self.exchange.stream_overlap
@@ -604,28 +422,23 @@ impl StreamingShuffle<'_> {
             crate::ShuffleWireCompression::Always => true,
             crate::ShuffleWireCompression::Never => false,
             crate::ShuffleWireCompression::Auto => {
-                let Some(peer_compress) = self.peer_compress else {
-                    return false;
-                };
                 if matches!(self.exchange.partitioning, Partitioning::Broadcast) {
-                    self.exchange
-                        .target_addrs
-                        .iter()
-                        .enumerate()
-                        .any(|(idx, addr)| {
-                            Some(idx) != self.exchange.local_target_idx && peer_compress(addr)
-                        })
+                    self.exchange.target_addrs.len() > 1 || self.exchange.local_target_idx.is_none()
                 } else {
                     let owner = self.exchange.bucket_owners[bucket] as usize;
                     Some(owner) != self.exchange.local_target_idx
-                        && self
-                            .exchange
-                            .target_addrs
-                            .get(owner)
-                            .is_some_and(|addr| peer_compress(addr))
                 }
             }
         }
+    }
+
+    fn emit_frame(
+        &self,
+        bucket: u16,
+        seq: u64,
+        bytes: Arc<Vec<u8>>,
+    ) -> Result<(), DistributedError> {
+        (self.retain)(bucket, seq, bytes)
     }
 
     pub(crate) fn writer(&self) -> DriverShuffleWriter<'_> {
@@ -670,33 +483,6 @@ impl StreamingShuffle<'_> {
             charge: MemoryReservation::new(Some(self.pool.clone()), "Shuffle writer"),
         }
     }
-
-    fn credit_signal(&self, target: usize) -> &Arc<crate::pool::DriverSignal> {
-        self.mux
-            .get(target)
-            .and_then(Option::as_ref)
-            .map_or(&self.outbox.credit, |stream| stream.credit_signal())
-    }
-
-    fn offer(&self, target: usize, frame: &Frame) -> Result<bool, DistributedError> {
-        if let Some(Some(stream)) = self.mux.get(target) {
-            stream.offer(frame)
-        } else {
-            Ok(self.outbox.offer(target, frame.clone()).is_ok())
-        }
-    }
-
-    fn send_frame(&self, target: usize, frame: Frame) -> Result<(), DistributedError> {
-        loop {
-            let signal = self.credit_signal(target);
-            let observed = signal.generation();
-            check_shuffle(self.cancelled, self.failed)?;
-            if self.offer(target, &frame)? {
-                return Ok(());
-            }
-            wait_for_shuffle_credit(Some(crate::pool::DriverTicket::new(signal, observed)))?;
-        }
-    }
 }
 
 impl Drop for StreamingShuffle<'_> {
@@ -704,11 +490,8 @@ impl Drop for StreamingShuffle<'_> {
         if std::thread::panicking() {
             self.failed.store(true, Ordering::Release);
         }
-        self.outbox.close();
     }
 }
 
-#[cfg(test)]
-mod outbox_tests;
 #[cfg(test)]
 mod tests;

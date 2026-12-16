@@ -27,27 +27,9 @@ pub(super) fn check_shuffle(
         || failed.load(Ordering::Acquire)
         || goose_vector::QueryDeadline::current().remaining_ms() == Some(0)
     {
-        return Err(DistributedError::cancelled(
-            "Shuffle cancelled while waiting for credit",
-        ));
+        return Err(DistributedError::cancelled("Shuffle cancelled"));
     }
     Ok(())
-}
-
-pub(super) fn wait_for_shuffle_credit(
-    ticket: Option<crate::pool::DriverTicket>,
-) -> Result<(), DistributedError> {
-    let _wait = goose_ir::task_path::wait(goose_ir::task_path::Wait::Credit);
-    match crate::pool::credit::wait_for_credit(ticket.clone()) {
-        crate::pool::credit::CreditWait::Resumed => Ok(()),
-        crate::pool::credit::CreditWait::Blocking => {
-            crate::pool::DriverBlock::OutputCredit(ticket).wait_local();
-            Ok(())
-        }
-        crate::pool::credit::CreditWait::Stopped => {
-            Err(DistributedError::cancelled("Shuffle driver stopped"))
-        }
-    }
 }
 
 impl DriverShuffleWriter<'_> {
@@ -88,7 +70,7 @@ impl DriverShuffleWriter<'_> {
         // the administrative stop must not occupy the slot first.
         if !crate::pool::credit::retired() {
             let s = self.shuffle;
-            record_shuffle_error(s.error, s.failed, s.outbox, err);
+            record_shuffle_error(s.error, s.failed, err);
         }
         exn::Exn::new(exec_err)
     }
@@ -104,20 +86,13 @@ impl DriverShuffleWriter<'_> {
     fn stage_scatter(&mut self, batch: RowVector) -> Result<(), DistributedError> {
         let s = self.shuffle;
         // Scatter one dense input rather than encoding a short vector per bucket
-        // per input batch. Live consumers still receive their first batch immediately.
-        let (target, byte_target) = if s.has_shuffle_store {
-            (
-                s.num_buckets.saturating_mul(s.chunk_max_rows / 4),
-                s.num_buckets
-                    .saturating_mul(s.chunk_max_bytes)
-                    .min(32 << 20),
-            )
-        } else {
-            (
-                s.num_buckets.saturating_mul(256).min(s.chunk_max_rows * 4),
-                4 * COMMITTED_CHUNK_TARGET_BYTES,
-            )
-        };
+        // per input batch. Pipelined consumers still receive their first batch immediately.
+        let (target, byte_target) = (
+            s.num_buckets.saturating_mul(s.chunk_max_rows / 4),
+            s.num_buckets
+                .saturating_mul(s.chunk_max_bytes)
+                .min(32 << 20),
+        );
         if s.exchange.stream_overlap
             || s.num_buckets <= 8
             || !matches!(s.exchange.partitioning, Partitioning::Hash(_, _))
@@ -434,12 +409,27 @@ impl DriverShuffleWriter<'_> {
                 return Ok(());
             }
             self.record_rows(0, &b);
-            if !s.has_shuffle_store && s.exchange.local_target_idx.is_some() {
-                (s.deposit)(0, b.clone())?;
+            let local_only =
+                s.exchange.target_addrs.len() <= 1 && s.exchange.local_target_idx.is_some();
+            if let Some(retain) = s.retain_local.filter(|_| {
+                s.exchange.local_target_idx.is_some()
+                    && s.exchange.object_store.is_none()
+                    && self.chunks[0].rows == 0
+            }) {
+                let bound = goose_vector::GooseFrame::encoded_size_bound(&b).saturating_add(8);
+                let fits_remote = local_only
+                    || (bound <= COMMITTED_CHUNK_TARGET_BYTES
+                        && s.decode_budget.is_none_or(|limit| {
+                            bound
+                                .saturating_mul(4)
+                                .saturating_add(size_of::<RowVector>())
+                                <= limit
+                        }));
+                if fits_remote && retain(0, &s.chunk_seq[0], &b)? {
+                    return Ok(());
+                }
             }
-            if s.has_shuffle_store || !s.remote.is_empty() {
-                self.append(0, b)?;
-            }
+            self.append(0, b)?;
         } else if s.exchange.exchange_id & crate::distributed::cluster::SHARED_EXCHANGE != 0
             && matches!(s.exchange.partitioning, Partitioning::RoundRobin(_))
         {
@@ -475,8 +465,7 @@ impl DriverShuffleWriter<'_> {
             self.record_rows(b_idx, &pb);
             let owner = usize::from(s.exchange.bucket_owners[b_idx]);
             if let Some(retain) = s.retain_local.filter(|_| {
-                s.exchange.attempt.is_some()
-                    && s.exchange.object_store.is_none()
+                s.exchange.object_store.is_none()
                     && Some(owner) == s.exchange.local_target_idx
                     // A raw frame must not overtake this driver's pending encoded rows.
                     && self.chunks[b_idx].rows == 0
@@ -505,13 +494,7 @@ impl DriverShuffleWriter<'_> {
                     return Ok(());
                 }
             }
-            if !s.has_shuffle_store && Some(owner) == s.exchange.local_target_idx {
-                // Short-lived remote scatters can share the input payload. An inbox may
-                // retain its shard past this driver; repack sparse string slabs first.
-                (s.deposit)(b_idx as u16, pb.into_compact())?;
-            } else {
-                self.append(b_idx, pb)?;
-            }
+            self.append(b_idx, pb)?;
         }
         Ok(())
     }
@@ -561,19 +544,9 @@ impl DriverShuffleWriter<'_> {
                 let Some(lock) = &s.codec_workspace else {
                     return Err(DistributedError::from_exec_value(&error));
                 };
-                // Sample pending deliveries before the last reservation attempt. An ACK
-                // can free its frame and clear the outgoing queue between these checks.
-                let mut outstanding = s.outbox.has_outstanding();
-                for stream in s.mux.iter().flatten() {
-                    outstanding |= stream.outstanding()?;
-                }
                 let exclusive = lock.write();
                 if let Err(err) = self.charge.try_grow(workspace) {
                     drop(exclusive);
-                    if workspace <= s.pool.limit_bytes() && outstanding {
-                        wait_for_shuffle_credit(None)?;
-                        continue;
-                    }
                     return Err(DistributedError::from_exec_value(&err));
                 }
                 encoding = Some(RwLockWriteGuard::downgrade(exclusive));
@@ -663,51 +636,10 @@ impl DriverShuffleWriter<'_> {
             .try_resize(bytes.capacity())
             .map_err(|e| DistributedError::from_exec_value(&e))?;
         drop(encoding);
+        drop(charge);
         check_shuffle(s.cancelled, s.failed)?;
-        let frame = Frame {
-            bucket: bucket as u16,
-            // Number before enqueue: the writer can publish a later local frame
-            // while a remote sender is still picking up this encoded frame.
-            sequence: if s.has_shuffle_store {
-                s.chunk_seq[bucket].fetch_add(1, Ordering::Relaxed)
-            } else {
-                0
-            },
-            bytes: Arc::new(bytes),
-            _charge: Arc::new(charge),
-        };
-        if let Some(retain) = s.inline_retained {
-            retain(frame.bucket, frame.sequence, frame.bytes)?;
-        } else if s.has_shuffle_store {
-            s.send_frame(bucket, frame)?;
-        } else if matches!(s.exchange.partitioning, Partitioning::Broadcast) {
-            // Offer to every writable destination before waiting on a slow peer.
-            let mut pending = s.remote.clone();
-            while !pending.is_empty() {
-                let mut blocked = None;
-                let mut i = 0;
-                while i < pending.len() {
-                    let signal = s.credit_signal(pending[i]);
-                    let observed = signal.generation();
-                    if s.offer(pending[i], &frame)? {
-                        pending.swap_remove(i);
-                    } else {
-                        blocked.get_or_insert((signal, observed));
-                        i += 1;
-                    }
-                }
-                if pending.is_empty() {
-                    break;
-                }
-                check_shuffle(s.cancelled, s.failed)?;
-                wait_for_shuffle_credit(
-                    blocked.map(|(s, n)| crate::pool::DriverTicket::new(s, n)),
-                )?;
-            }
-        } else {
-            let owner = usize::from(s.exchange.bucket_owners[bucket]);
-            s.send_frame(owner, frame)?;
-        }
+        let seq = s.chunk_seq[bucket].fetch_add(1, Ordering::Relaxed);
+        s.emit_frame(bucket as u16, seq, Arc::new(bytes))?;
         Ok(())
     }
 

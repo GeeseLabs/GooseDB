@@ -39,6 +39,10 @@ use super::framing::PollHeader;
 use super::framing::TimeoutCache;
 use super::framing::host_cpus;
 use crate::distributed::DistributedError;
+use crate::distributed::inbox::WorkerInbox;
+use crate::distributed::partition_store::FetchChunkRequest;
+use crate::distributed::partition_store::FetchChunkResponse;
+use crate::distributed::partition_store::FetchStatus;
 use crate::distributed::partition_store::ShufflePartitionStore;
 use crate::distributed::protocol::WireMessage;
 use crate::distributed::stage_sessions::StageSessions;
@@ -62,14 +66,17 @@ pub(crate) struct DataFetchServer {
 
 impl DataFetchServer {
     /// Creates a new isolated data-plane server serving `store`.
-    pub(crate) fn new(store: Arc<ShufflePartitionStore>) -> Arc<Self> {
+    pub(in crate::distributed) fn new(
+        store: Arc<ShufflePartitionStore>,
+        inbox: Arc<WorkerInbox>,
+    ) -> Arc<Self> {
         let warm = host_cpus().clamp(4, 16);
         let active_sockets: Arc<Mutex<HashMap<u64, TcpStream>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let sockets_ref = Arc::clone(&active_sockets);
         let sessions =
             StageSessions::new(MAX_DATA_CONNECTIONS, warm, move |conn: ActiveConnection| {
-                serve_data_connection(&store, conn.socket, &conn.shutdown);
+                serve_data_connection(&store, &inbox, conn.socket, &conn.shutdown);
                 sockets_ref.lock().remove(&conn.id);
             });
         Arc::new(Self {
@@ -120,6 +127,7 @@ impl DataFetchServer {
 
 fn serve_data_connection(
     store: &ShufflePartitionStore,
+    inbox: &WorkerInbox,
     mut socket: TcpStream,
     shutdown: &AtomicBool,
 ) {
@@ -162,10 +170,12 @@ fn serve_data_connection(
         };
 
         let reply = match msg {
-            WireMessage::FetchShuffleChunk { req } => match store.fetch_chunks(req) {
-                Ok(resp) => WireMessage::FetchShuffleChunkReply { resp },
-                Err(err) => WireMessage::from_distributed(err),
-            },
+            WireMessage::FetchShuffleChunk { req } => handle_fetch_chunk(store, inbox, req),
+            WireMessage::FetchShuffleBatch {
+                max_total_bytes,
+                stop_on_incomplete,
+                reqs,
+            } => handle_fetch_batch(store, inbox, max_total_bytes, stop_on_incomplete, reqs),
             other => WireMessage::from_distributed(DistributedError::new(
                 ErrorCode::DataCorruption,
                 format!("Unexpected message on data fetch channel: {other:?}"),
@@ -178,4 +188,144 @@ fn serve_data_connection(
         last_activity_ns = GlobalContext::current().monotonic_ns();
     }
     let _ = socket.shutdown(Shutdown::Both);
+}
+
+fn record_sent_shuffle_chunks(
+    inbox: &WorkerInbox,
+    req: &FetchChunkRequest,
+    resp: &FetchChunkResponse,
+) {
+    if req.partition_id == crate::distributed::protocol::COMPLETION_BUCKET || resp.chunks.is_empty()
+    {
+        return;
+    }
+    let Some(recorder) = inbox.shuffle_profile(req.job_id) else {
+        return;
+    };
+    let frames = resp.chunks.len() as u64;
+    let bytes: u64 = resp
+        .chunks
+        .iter()
+        .fold(0u64, |acc, c| acc.saturating_add(c.len() as u64));
+    let peer = recorder.peer(crate::metrics::shuffle::ShuffleEdge {
+        exchange: req.exchange_id,
+        sender: None,
+        receiver: None,
+    });
+    crate::metrics::shuffle::record(
+        &peer,
+        &[
+            (crate::metrics::shuffle::ShuffleMetric::SentFrames, frames),
+            (crate::metrics::shuffle::ShuffleMetric::SentBytes, bytes),
+            (
+                crate::metrics::shuffle::ShuffleMetric::SentWireBytes,
+                bytes.saturating_add(frames.saturating_mul(4)),
+            ),
+        ],
+    );
+}
+
+pub(in crate::distributed) fn handle_fetch_chunk(
+    store: &ShufflePartitionStore,
+    inbox: &WorkerInbox,
+    req: FetchChunkRequest,
+) -> WireMessage {
+    match store.fetch_chunks(req) {
+        Ok(resp) => {
+            record_sent_shuffle_chunks(inbox, &req, &resp);
+            WireMessage::FetchShuffleChunkReply { resp }
+        }
+        Err(err) => WireMessage::from_distributed(err),
+    }
+}
+
+pub(in crate::distributed) fn handle_fetch_batch(
+    store: &ShufflePartitionStore,
+    inbox: &WorkerInbox,
+    max_total_bytes: u32,
+    stop_on_incomplete: bool,
+    reqs: Vec<FetchChunkRequest>,
+) -> WireMessage {
+    handle_fetch_batch_with_frame_limit(
+        store,
+        inbox,
+        max_total_bytes,
+        stop_on_incomplete,
+        reqs,
+        MAX_FRAME_BYTES,
+    )
+}
+
+pub(in crate::distributed) fn handle_fetch_batch_with_frame_limit(
+    store: &ShufflePartitionStore,
+    inbox: &WorkerInbox,
+    max_total_bytes: u32,
+    stop_on_incomplete: bool,
+    reqs: Vec<FetchChunkRequest>,
+    max_frame_bytes: usize,
+) -> WireMessage {
+    let max_batch_bytes = usize::try_from(max_total_bytes.max(1))
+        .unwrap_or(usize::MAX)
+        .min((max_frame_bytes / 2).max(1));
+    let mut used_bytes = 0usize;
+    let mut frame_wire_bytes = 5usize; // tag + resp_count
+    let mut resps = Vec::with_capacity(reqs.len());
+    for (idx, mut req) in reqs.into_iter().enumerate() {
+        if idx > 0 && used_bytes >= max_batch_bytes {
+            break;
+        }
+        let remaining_frame = max_frame_bytes
+            .saturating_sub(frame_wire_bytes)
+            .saturating_sub(17); // 13B entry header + at least one 4B chunk len
+        if idx > 0 && remaining_frame == 0 {
+            break;
+        }
+        let avail = if idx == 0 {
+            max_batch_bytes.saturating_sub(used_bytes).max(1)
+        } else {
+            max_batch_bytes
+                .saturating_sub(used_bytes)
+                .min(remaining_frame)
+                .max(1)
+        };
+        req.max_bytes = req
+            .max_bytes
+            .min(u32::try_from(avail).unwrap_or(u32::MAX))
+            .max(1);
+        let fetched = if idx == 0 {
+            store.fetch_chunks(req).map(|resp| Some((resp, None)))
+        } else {
+            store.try_fetch_chunks_non_blocking(req)
+        };
+        match fetched {
+            Ok(Some((resp, pending_reclaim))) => {
+                let resp_chunk_bytes: usize = resp
+                    .chunks
+                    .iter()
+                    .fold(0usize, |acc, c| acc.saturating_add(c.len()));
+                let resp_wire_len = 13usize
+                    .saturating_add(resp.chunks.len().saturating_mul(4))
+                    .saturating_add(resp_chunk_bytes);
+                if idx > 0 && frame_wire_bytes.saturating_add(resp_wire_len) > max_frame_bytes {
+                    // Drop `pending_reclaim` without committing so the partition's chunks stay
+                    // intact for the client's follow-up fetch.
+                    break;
+                }
+                record_sent_shuffle_chunks(inbox, &req, &resp);
+                let status = resp.status;
+                used_bytes = used_bytes.saturating_add(resp_chunk_bytes);
+                frame_wire_bytes = frame_wire_bytes.saturating_add(resp_wire_len);
+                resps.push(resp);
+                if let Some(reclaim) = pending_reclaim {
+                    store.commit_consume_once_reclaim(reclaim);
+                }
+                if stop_on_incomplete && status != FetchStatus::Eof {
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(err) => return WireMessage::from_distributed(err),
+        }
+    }
+    WireMessage::FetchShuffleBatchReply { resps }
 }

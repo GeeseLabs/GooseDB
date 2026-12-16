@@ -33,7 +33,6 @@ use super::MAX_SPLIT_FRAME_BYTES;
 use super::TRANSFER_IDLE_TIMEOUT;
 use super::TRANSFER_TIMEOUT;
 use crate::distributed::DistributedError;
-use crate::distributed::protocol::ChunkPayload;
 use crate::distributed::protocol::WireMessage;
 
 /// RPC/stage threads and bulk transfer threads for a host with `cpus` threads.
@@ -91,6 +90,7 @@ fn is_transient_io(error: &io::Error) -> bool {
 /// such as an expired frame deadline or a reset connection. The failure is recorded as the
 /// `io::Error` cause of the transport error (see [`link_error`]). A peer's error reply,
 /// cancellation and permanent local errors carry no such cause.
+#[cfg(test)]
 pub(in super::super) fn is_transient_failure(error: &Exn<DistributedError>) -> bool {
     fn has_transient_io(frame: &exn::Frame) -> bool {
         frame
@@ -119,10 +119,6 @@ pub(in super::super) fn deadline_after(max: Duration) -> exn::Result<Instant, Di
     Ok(Instant::now() + rpc_timeout(max)?)
 }
 
-pub(in super::super) fn frame_error(context: &str, error: io::Error) -> DistributedError {
-    reported_error(context, &error)
-}
-
 fn reported_error(context: &str, error: &io::Error) -> DistributedError {
     if goose_vector::QueryDeadline::current().remaining_ms() == Some(0) {
         DistributedError::cancelled("Query deadline expired")
@@ -133,8 +129,8 @@ fn reported_error(context: &str, error: &io::Error) -> DistributedError {
     }
 }
 
-/// Like [`frame_error`], but keeps a transient socket failure as the `io::Error` cause so
-/// [`is_transient_failure`] can recognize it.
+/// Converts a transport `io::Error` into a [`DistributedError`], keeping transient socket
+/// failures as the `io::Error` cause.
 pub(in super::super) fn link_error(context: &str, error: io::Error) -> Exn<DistributedError> {
     let reported = reported_error(context, &error);
     if reported.code == goose_ir::ErrorCode::Transport && is_transient_io(&error) {
@@ -244,32 +240,6 @@ impl TimeoutCache {
             self.set_write(stream, Self::cached_target(remaining))?;
         }
         Ok(())
-    }
-
-    /// Reads the job ID that starts the body of a pushed or restored chunk after `header`.
-    /// `Ok(None)` for other frames. The ID arrives with the header, so it gets at most
-    /// [`FRAME_TIMEOUT`]; a truncated ID fails at once when the peer closes.
-    pub(super) fn read_transfer_job(
-        &mut self,
-        stream: &mut TcpStream,
-        header: &FrameHeader,
-    ) -> exn::Result<Option<u64>, DistributedError> {
-        if !matches!(
-            header.tag,
-            WireMessage::PUSH_SHUFFLE_CHUNK_TAG | WireMessage::RESTORE_EXCHANGE_CHUNKS_TAG
-        ) {
-            return Ok(None);
-        }
-        if header.len < 9 {
-            exn::bail!(DistributedError::data_corruption(
-                "Truncated shuffle transfer header"
-            ));
-        }
-        let mut job = [0u8; 8];
-        let deadline = header.deadline.min(Instant::now() + FRAME_TIMEOUT);
-        self.read_exact_before(stream, &mut job, deadline)
-            .map_err(|e| link_error("TCP read shuffle job", e))?;
-        Ok(Some(u64::from_le_bytes(job)))
     }
 
     pub(in super::super) fn read_exact_before(
@@ -394,69 +364,6 @@ impl TimeoutCache {
                             slices[idx] = &slices[idx][n..];
                             n = 0;
                         }
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    if self.write.is_some_and(|cached| cached < remaining) {
-                        let next_rem = time_remaining(deadline)?;
-                        self.set_write(stream, Self::cached_target(wait_slice(next_rem)))?;
-                        continue;
-                    }
-                    return Err(e);
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(())
-    }
-
-    /// Writes `a` then `b` before `deadline`, adding the bytes written to `written`, so a
-    /// caller can tell a write that never started from a partial one.
-    pub(in super::super) fn write_vectored_before(
-        &mut self,
-        stream: &mut TcpStream,
-        mut a: &[u8],
-        mut b: &[u8],
-        deadline: Instant,
-        written: &mut usize,
-    ) -> io::Result<()> {
-        // Cap each socket write so cancellation and deadlines are observed on platforms
-        // (notably Windows Winsock) that otherwise buffer an entire large single send().
-        const MAX_WRITE_CHUNK: usize = 256 << 10;
-        while !a.is_empty() || !b.is_empty() {
-            let remaining = time_remaining(deadline)?;
-            self.ensure_write_within(stream, remaining)?;
-            let result = if a.is_empty() {
-                let len = b.len().min(MAX_WRITE_CHUNK);
-                stream.write(&b[..len])
-            } else if b.is_empty() {
-                let len = a.len().min(MAX_WRITE_CHUNK);
-                stream.write(&a[..len])
-            } else {
-                let a_len = a.len().min(MAX_WRITE_CHUNK);
-                let b_len = b.len().min(MAX_WRITE_CHUNK.saturating_sub(a_len));
-                if b_len == 0 {
-                    stream.write(&a[..a_len])
-                } else {
-                    stream.write_vectored(&[IoSlice::new(&a[..a_len]), IoSlice::new(&b[..b_len])])
-                }
-            };
-            match result {
-                Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
-                Ok(n) => {
-                    *written += n;
-                    if n >= a.len() {
-                        let rem = n - a.len();
-                        a = &[];
-                        b = &b[rem..];
-                    } else {
-                        a = &a[n..];
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -678,46 +585,6 @@ impl TimeoutCache {
         self.read_body_in(stream, frame, receive_pool)
     }
 
-    fn write_committed_chunks_vectored(
-        &mut self,
-        stream: &mut TcpStream,
-        chunks: &[ChunkPayload],
-        deadline: Instant,
-    ) -> exn::Result<(usize, usize), DistributedError> {
-        let mut payload_bytes = 0usize;
-        let mut frame_len = 1usize + 4usize; // tag + count
-        let mut chunk_lens = Vec::with_capacity(chunks.len());
-        for chunk in chunks {
-            let len = chunk.len();
-            payload_bytes = payload_bytes.saturating_add(len);
-            frame_len = frame_len.saturating_add(4).saturating_add(len);
-            chunk_lens.push((len as u32).to_le_bytes());
-        }
-        if frame_len > MAX_FRAME_BYTES {
-            exn::bail!(DistributedError::transport(format!(
-                "TCP frame exceeds {MAX_FRAME_BYTES} bytes"
-            )));
-        }
-        let mut header = [0u8; 9];
-        header[0..4].copy_from_slice(&(frame_len as u32).to_le_bytes());
-        header[4] = WireMessage::COMMITTED_CHUNKS_TAG;
-        header[5..9].copy_from_slice(&(chunks.len() as u32).to_le_bytes());
-        let mut slices: Vec<&[u8]> = Vec::with_capacity(1 + chunks.len() * 2);
-        slices.push(&header);
-        for (len_bytes, chunk) in chunk_lens.iter().zip(chunks.iter()) {
-            slices.push(len_bytes);
-            if !chunk.is_empty() {
-                slices.push(chunk);
-            }
-        }
-        let tag = Some(WireMessage::COMMITTED_CHUNKS_TAG);
-        with_scheduled_write(tag, frame_len, deadline, || {
-            self.write_slices_before(stream, &mut slices, deadline)
-                .map_err(|e| link_error("TCP write payload error", e))
-        })?;
-        Ok((payload_bytes, 4 + frame_len))
-    }
-
     fn write_payload_parts(
         &mut self,
         stream: &mut TcpStream,
@@ -798,6 +665,75 @@ impl TimeoutCache {
         })
     }
 
+    fn write_fetch_batch_reply_vectored(
+        &mut self,
+        stream: &mut TcpStream,
+        resps: &[crate::distributed::partition_store::FetchChunkResponse],
+        deadline: Instant,
+    ) -> exn::Result<(), DistributedError> {
+        let mut frame_len = 1usize + 4usize; // tag + resp_count
+        let mut meta_cap = 9usize;
+        let mut non_empty_chunks = 0usize;
+        for resp in resps {
+            frame_len = frame_len.saturating_add(13); // next_offset + status + chunk_count
+            meta_cap = meta_cap.saturating_add(13);
+            for chunk in &resp.chunks {
+                let len = chunk.len();
+                frame_len = frame_len.saturating_add(4).saturating_add(len);
+                meta_cap = meta_cap.saturating_add(4);
+                if len > 0 {
+                    non_empty_chunks += 1;
+                }
+            }
+        }
+        if frame_len > MAX_FRAME_BYTES {
+            exn::bail!(DistributedError::transport(format!(
+                "TCP frame exceeds {MAX_FRAME_BYTES} bytes"
+            )));
+        }
+        let mut meta = Vec::with_capacity(meta_cap);
+        meta.extend_from_slice(&(frame_len as u32).to_le_bytes());
+        meta.push(WireMessage::FETCH_SHUFFLE_BATCH_REPLY_TAG);
+        meta.extend_from_slice(&(resps.len() as u32).to_le_bytes());
+
+        enum Segment {
+            Meta(std::ops::Range<usize>),
+            Chunk(usize, usize),
+        }
+        let mut segments = Vec::with_capacity(non_empty_chunks.saturating_mul(2) + 1);
+        let mut meta_start = 0usize;
+        for (ri, resp) in resps.iter().enumerate() {
+            meta.extend_from_slice(&resp.next_offset.to_le_bytes());
+            meta.push(resp.status.to_wire());
+            meta.extend_from_slice(&(resp.chunks.len() as u32).to_le_bytes());
+            for (ci, chunk) in resp.chunks.iter().enumerate() {
+                meta.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+                if !chunk.is_empty() {
+                    if meta_start < meta.len() {
+                        segments.push(Segment::Meta(meta_start..meta.len()));
+                    }
+                    segments.push(Segment::Chunk(ri, ci));
+                    meta_start = meta.len();
+                }
+            }
+        }
+        if meta_start < meta.len() {
+            segments.push(Segment::Meta(meta_start..meta.len()));
+        }
+        let mut slices: Vec<&[u8]> = Vec::with_capacity(segments.len());
+        for seg in segments {
+            match seg {
+                Segment::Meta(range) => slices.push(&meta[range]),
+                Segment::Chunk(ri, ci) => slices.push(&resps[ri].chunks[ci]),
+            }
+        }
+        let tag = Some(WireMessage::FETCH_SHUFFLE_BATCH_REPLY_TAG);
+        with_scheduled_write(tag, frame_len, deadline, || {
+            self.write_slices_before(stream, &mut slices, deadline)
+                .map_err(|e| link_error("TCP write payload error", e))
+        })
+    }
+
     /// Writes `msg` within the frame timeout of its tag, capped by the query deadline.
     pub(in super::super) fn write_frame(
         &mut self,
@@ -823,64 +759,29 @@ impl TimeoutCache {
         msg: &WireMessage,
         deadline: Option<Instant>,
     ) -> exn::Result<(), DistributedError> {
-        use crate::metrics::shuffle::ShuffleMetric as M;
-        use crate::metrics::shuffle::{self};
-        if let WireMessage::FetchShuffleChunkReply { resp } = msg {
-            let deadline = match deadline {
-                Some(deadline) => deadline,
-                None => deadline_after(TRANSFER_TIMEOUT)?,
-            };
-            return self.write_fetch_reply_vectored(stream, resp, deadline);
-        }
-        if let WireMessage::CommittedChunks {
-            chunks,
-            send_profile,
-        } = msg
-        {
-            let peer = send_profile.as_ref();
-            let start = peer.and_then(|_| shuffle::cpu_now());
-            let deadline = match deadline {
-                Some(deadline) => deadline,
-                None => deadline_after(TRANSFER_TIMEOUT)?,
-            };
-            let (payload_bytes, wire_bytes) =
-                self.write_committed_chunks_vectored(stream, chunks, deadline)?;
-            if let Some(peer) = peer {
-                shuffle::record(
-                    peer,
-                    &[
-                        (M::SentFrames, chunks.len() as u64),
-                        (M::SentBytes, payload_bytes as u64),
-                        (M::SentWireBytes, wire_bytes as u64),
-                        shuffle::cpu_delta(M::PullSendCpuNs, start),
-                    ],
-                );
+        match msg {
+            WireMessage::FetchShuffleChunkReply { resp } => {
+                let deadline = match deadline {
+                    Some(deadline) => deadline,
+                    None => deadline_after(TRANSFER_TIMEOUT)?,
+                };
+                return self.write_fetch_reply_vectored(stream, resp, deadline);
             }
-            return Ok(());
+            WireMessage::FetchShuffleBatchReply { resps } => {
+                let deadline = match deadline {
+                    Some(deadline) => deadline,
+                    None => deadline_after(TRANSFER_TIMEOUT)?,
+                };
+                return self.write_fetch_batch_reply_vectored(stream, resps, deadline);
+            }
+            _ => {}
         }
-        let peer = match msg {
-            WireMessage::CommittedChunk { bytes } => bytes.send_profile.as_ref(),
-            _ => None,
-        };
-        let start = peer.and_then(|_| shuffle::cpu_now());
         let (prefix, body) = msg.payload_parts();
         let deadline = match deadline {
             Some(deadline) => deadline,
             None => deadline_after(frame_timeout(prefix.first().copied()))?,
         };
-        self.write_payload_parts(stream, &prefix, body, deadline)?;
-        if let Some(peer) = peer {
-            shuffle::record(
-                peer,
-                &[
-                    (M::SentFrames, 1),
-                    (M::SentBytes, body.len() as u64),
-                    (M::SentWireBytes, (4 + prefix.len() + body.len()) as u64),
-                    shuffle::cpu_delta(M::PullSendCpuNs, start),
-                ],
-            );
-        }
-        Ok(())
+        self.write_payload_parts(stream, &prefix, body, deadline)
     }
 }
 
@@ -913,11 +814,8 @@ pub(in super::super) fn with_scheduled_write<T>(
 pub(super) fn is_bulk_tag(tag: u8) -> bool {
     matches!(
         tag,
-        WireMessage::PUSH_SHUFFLE_CHUNK_TAG
-            | WireMessage::RESTORE_EXCHANGE_CHUNKS_TAG
-            | WireMessage::CREDITED_CHUNK_TAG
-            | WireMessage::COMMITTED_CHUNK_TAG
-            | WireMessage::COMMITTED_CHUNKS_TAG
+        WireMessage::FETCH_SHUFFLE_CHUNK_REPLY_TAG
+            | WireMessage::FETCH_SHUFFLE_BATCH_REPLY_TAG
             | WireMessage::RESULT_BATCH_TAG
     )
 }
@@ -1001,6 +899,7 @@ impl FrameHeader {
     /// by the query deadline, whatever budget read the header. That deadline bounds the rest
     /// of the request: queueing, admission, reading the body, handling and replying. Call it
     /// only where a shuffle transfer is expected; other frames keep their deadline.
+    #[cfg(test)]
     pub(in super::super) fn with_transfer_deadline(
         mut self,
     ) -> exn::Result<Self, DistributedError> {
@@ -1020,124 +919,6 @@ impl AsRef<[u8]> for ReceivedFrame {
     fn as_ref(&self) -> &[u8] {
         &self.bytes
     }
-}
-
-/// Reads the rest of a pushed or restored chunk frame after its job ID, straight into each
-/// chunk's own buffer: no frame-sized buffer is allocated and no chunk is copied. One charge
-/// covers the body while it is read. A combined restore may exceed the receive pool even when
-/// its individual chunks fit; it is consumed and refused with `None`.
-pub(super) fn read_transfer_request(
-    stream: &mut TcpStream,
-    timeouts: &mut TimeoutCache,
-    header: FrameHeader,
-    job_id: u64,
-) -> exn::Result<Option<WireMessage>, DistributedError> {
-    let corrupt = |message: &str| Exn::new(DistributedError::data_corruption(message));
-    let restore = match header.tag {
-        WireMessage::PUSH_SHUFFLE_CHUNK_TAG => false,
-        WireMessage::RESTORE_EXCHANGE_CHUNKS_TAG => true,
-        _ => return Err(corrupt("Unexpected shuffle transfer frame")),
-    };
-    if restore && header.len > WireMessage::MAX_RESTORE_BYTES {
-        return Err(corrupt("Oversized exchange restore batch"));
-    }
-    // The tag and the job ID are read already.
-    let body = header
-        .len
-        .checked_sub(9)
-        .ok_or_else(|| corrupt("Truncated shuffle transfer header"))?;
-    let pool = crate::ExecGlobalContext::current().receive_pool();
-    let mut charge = crate::MemoryReservation::new(Some(pool), "TCP receive");
-    if let Err(error) = charge.try_resize(body) {
-        let mut scratch = [0; MAX_SPLIT_FRAME_BYTES];
-        let mut left = body;
-        while left > 0 {
-            let n = left.min(scratch.len());
-            timeouts
-                .read_exact_before(stream, &mut scratch[..n], header.deadline)
-                .map_err(|e| link_error("TCP read payload error", e))?;
-            left -= n;
-        }
-        return if restore {
-            Ok(None)
-        } else {
-            Err(DistributedError::from_exec(error))
-        };
-    }
-    let receive = || {
-        let mut left = body;
-        let mut read = |buf: &mut [u8]| -> exn::Result<(), DistributedError> {
-            if buf.len() > left {
-                exn::bail!(DistributedError::data_corruption(
-                    "Shuffle transfer exceeds its frame"
-                ));
-            }
-            timeouts
-                .read_exact_progressing(stream, buf, header.deadline, TRANSFER_IDLE_TIMEOUT)
-                .map_err(|e| link_error("TCP read payload error", e))?;
-            left -= buf.len();
-            Ok(())
-        };
-        let chunk = |read: &mut dyn FnMut(&mut [u8]) -> exn::Result<(), DistributedError>| {
-            let mut head = [0u8; 6];
-            read(&mut head)?;
-            let bucket = u16::from_le_bytes([head[0], head[1]]);
-            let len = u32::from_le_bytes([head[2], head[3], head[4], head[5]]) as usize;
-            let mut bytes = vec![0; len.min(header.len)];
-            if bytes.len() != len {
-                exn::bail!(DistributedError::data_corruption(
-                    "Shuffle chunk exceeds its frame"
-                ));
-            }
-            read(&mut bytes)?;
-            Ok::<_, Exn<DistributedError>>((bucket, bytes))
-        };
-        let mut exchange = [0u8; 8];
-        read(&mut exchange)?;
-        let exchange_id = u64::from_le_bytes(exchange);
-        let message = if restore {
-            let mut count = [0u8; 4];
-            read(&mut count)?;
-            let count = u32::from_le_bytes(count) as usize;
-            if count > WireMessage::MAX_RESTORE_CHUNKS {
-                exn::bail!(DistributedError::data_corruption(
-                    "Oversized exchange restore batch"
-                ));
-            }
-            let mut chunks = Vec::with_capacity(count);
-            for _ in 0..count {
-                chunks.push(chunk(&mut read)?);
-            }
-            WireMessage::RestoreExchangeChunks {
-                job_id,
-                exchange_id,
-                chunks,
-            }
-        } else {
-            let (bucket_id, chunk_bytes) = chunk(&mut read)?;
-            WireMessage::PushShuffleChunk {
-                job_id,
-                exchange_id,
-                bucket_id,
-                chunk_bytes,
-            }
-        };
-        if left != 0 {
-            exn::bail!(DistributedError::data_corruption(
-                "Trailing bytes in shuffle transfer"
-            ));
-        }
-        Ok(Some(message))
-    };
-    let message = with_scheduled_transfer(
-        Some(header.tag),
-        header.len,
-        Direction::Receive,
-        header.deadline,
-        receive,
-    );
-    drop(charge);
-    message
 }
 
 pub(in super::super) fn connect(addr: &str) -> io::Result<TcpStream> {

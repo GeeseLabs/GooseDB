@@ -30,7 +30,7 @@ struct Sessions<T> {
     handles: Vec<JoinHandle<()>>,
 }
 
-pub(super) struct StageSessions<T> {
+pub(crate) struct StageSessions<T> {
     limit: usize,
     warm: usize,
     state: Mutex<Sessions<T>>,
@@ -39,7 +39,7 @@ pub(super) struct StageSessions<T> {
 }
 
 impl<T: Send + 'static> StageSessions<T> {
-    pub(super) fn new(
+    pub(crate) fn new(
         limit: usize,
         warm: usize,
         run: impl Fn(T) + Send + Sync + 'static,
@@ -59,7 +59,7 @@ impl<T: Send + 'static> StageSessions<T> {
         })
     }
 
-    pub(super) fn push(self: &Arc<Self>, item: T) -> Result<(), T> {
+    pub(crate) fn push(self: &Arc<Self>, item: T) -> Result<(), T> {
         let mut state = self.state.lock();
         if state.stopped {
             return Err(item);
@@ -108,7 +108,7 @@ impl<T: Send + 'static> StageSessions<T> {
         state.live -= 1;
     }
 
-    pub(super) fn close(&self) {
+    pub(crate) fn close(&self) {
         let handles = {
             let mut state = self.state.lock();
             state.stopped = true;

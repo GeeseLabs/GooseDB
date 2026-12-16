@@ -99,7 +99,6 @@ impl Drop for ActiveTaskGuard<'_> {
 
 #[derive(Clone, Copy)]
 struct TcpExecEnv<'a> {
-    direct_output: Option<u64>,
     output: Option<&'a crate::engine::RootOutput>,
     output_started: &'a AtomicBool,
     mark_live_query: &'a (dyn Fn() + Sync),
@@ -114,14 +113,6 @@ struct TcpExecEnv<'a> {
     memory_limit_bytes: Option<u64>,
 }
 
-// Bound a direct in-memory transfer even when all workers have ample inbox space.
-fn max_direct_exchange_bytes() -> u64 {
-    goose_ir::GlobalContext::current()
-        .memory_capacity_bytes()
-        .map(|bytes| ((bytes / 16) as u64).clamp(128 << 20, 1024 << 20))
-        .unwrap_or(256 << 20)
-}
-
 impl TcpExecEnv<'_> {
     fn effective_worker_memory_limit_bytes(&self) -> Option<u64> {
         self.config
@@ -130,15 +121,6 @@ impl TcpExecEnv<'_> {
             .into_iter()
             .chain(self.memory_limit_bytes)
             .min()
-    }
-
-    fn direct_exchange_budget(&self) -> u64 {
-        self.config
-            .aqe_target_stage_bytes_per_worker
-            .saturating_mul(self.worker_addrs.len() as u64)
-            .min((self.config.worker_inbox_limit_bytes / 4) as u64)
-            .min(max_direct_exchange_bytes())
-            .min(self.memory_limit_bytes.unwrap_or(u64::MAX) / 2)
     }
 
     // Repeated build buckets compete with the consumer hash table and its probe.
@@ -151,6 +133,7 @@ impl TcpExecEnv<'_> {
 
 struct StageInputPlan {
     reserved_stage: Option<(u64, Arc<[u64]>)>,
+    preallocated_attempts: Option<Vec<u64>>,
     active_workers: usize,
     per_worker_specs: Vec<Vec<IncomingExchangeSpec>>,
 }

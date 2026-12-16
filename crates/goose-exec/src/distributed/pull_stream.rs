@@ -15,16 +15,19 @@
 //! Consumer-side pull shuffle stream (`PullShuffleStream`) strictly bounded by
 //! `max_inflight_fetch_bytes`.
 //!
-//! Replaces the push inbox + credit-grant state machine with demand-driven `FetchChunk` pulls:
+//! Replaces the push inbox + credit-grant state machine with demand-driven `FetchChunk` /
+//! `FetchShuffleBatch` pulls:
 //! - Same-worker slices bypass TCP and read directly from [`ShufflePartitionStore::fetch_local`]
 //!   (zero-copy for [`LocalFetchItem::Rows`]).
-//! - Remote slices are fetched via a pluggable [`ShuffleChunkFetcher`] (TCP `RpcLane::Data` in
-//!   production, deterministic fault-injecting fetchers in tests).
+//! - Remote slices targeting the same producer are coalesced into batched `FetchShuffleBatch` RPCs
+//!   via [`ShuffleChunkFetcher::fetch_remote_batch`], cutting per-bucket round-trips from
+//!   `O(buckets)` to `O(producers)`.
 //! - Unsealed producers (pipelined-over-pull) return [`FetchStatus::Pending`], causing
 //!   [`PullShuffleStream::poll_batch`] to yield `Poll::Pending` cleanly without blocking or needing
 //!   credit grants.
-//! - Multi-slice remote streams optionally prefetch concurrently using a bounded worker session
-//!   pool while keeping `buffered_wire_bytes + inflight_fetch_bytes <= max_inflight_fetch_bytes`.
+//! - Multi-producer remote streams prefetch concurrently on the process-wide warm
+//!   `ExecGlobalContext::pull_prefetch_pool` (zero per-stream OS thread spawns/joins) while keeping
+//!   `buffered_wire_bytes + inflight_fetch_bytes <= max_inflight_fetch_bytes`.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -52,14 +55,19 @@ use super::protocol::ChunkPayload;
 use super::stage_sessions::StageSessions;
 use crate::engine::ExchangeBatchStream;
 use crate::error::ExecError;
+use crate::global::PullPrefetchTask;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
 
 /// Minimum in-flight fetch budget so every pull stream can make forward progress.
 pub const MIN_INFLIGHT_FETCH_BYTES: usize = 64 * 1024;
 
-/// Default maximum in-flight fetch budget on well-provisioned workers.
-pub const DEFAULT_MAX_INFLIGHT_FETCH_BYTES: usize = 32 * 1024 * 1024;
+/// Default maximum in-flight fetch budget on well-provisioned workers (`8 MiB` ready double-buffer
+/// plus `4 x 4 MiB` concurrent remote `FetchShuffleBatch` RPCs across distinct peers).
+pub const DEFAULT_MAX_INFLIGHT_FETCH_BYTES: usize = 24 * 1024 * 1024;
+
+/// Maximum number of same-producer partition slices coalesced into a single `FetchShuffleBatch`.
+const MAX_FETCH_BATCH_SLICES: usize = 64;
 
 /// Remote chunk fetch backend for [`PullShuffleStream`].
 pub trait ShuffleChunkFetcher: Send + Sync {
@@ -69,6 +77,45 @@ pub trait ShuffleChunkFetcher: Send + Sync {
         addr: &str,
         req: FetchChunkRequest,
     ) -> exn::Result<FetchChunkResponse, ExecError>;
+
+    /// Fetches a batch of slices from producer `addr` under a shared `max_total_bytes` cap.
+    ///
+    /// Returns responses for a processed prefix `resps[..k]` (`1 <= k <= reqs.len()` when
+    /// `reqs` is non-empty). When `stop_on_incomplete` is `true`, stops immediately after the
+    /// first slice whose reply is not [`FetchStatus::Eof`].
+    fn fetch_remote_batch(
+        &self,
+        addr: &str,
+        reqs: Vec<FetchChunkRequest>,
+        max_total_bytes: u32,
+        stop_on_incomplete: bool,
+    ) -> exn::Result<Vec<FetchChunkResponse>, ExecError> {
+        let cap = usize::try_from(max_total_bytes.max(1)).unwrap_or(usize::MAX);
+        let mut used = 0usize;
+        let mut resps = Vec::with_capacity(reqs.len());
+        for (idx, mut req) in reqs.into_iter().enumerate() {
+            if idx > 0 && used >= cap {
+                break;
+            }
+            let avail = cap.saturating_sub(used).max(1);
+            req.max_bytes = req
+                .max_bytes
+                .min(u32::try_from(avail).unwrap_or(u32::MAX))
+                .max(1);
+            let resp = self.fetch_remote(addr, req)?;
+            let status = resp.status;
+            let bytes: usize = resp
+                .chunks
+                .iter()
+                .fold(0usize, |acc, c| acc.saturating_add(c.len()));
+            used = used.saturating_add(bytes);
+            resps.push(resp);
+            if stop_on_incomplete && status != FetchStatus::Eof {
+                break;
+            }
+        }
+        Ok(resps)
+    }
 }
 
 /// Configuration knobs for [`PullShuffleStream`].
@@ -76,14 +123,16 @@ pub trait ShuffleChunkFetcher: Send + Sync {
 pub struct PullShuffleConfig {
     /// Strict ceiling on buffered unread wire bytes plus in-flight fetch budgets.
     pub max_inflight_fetch_bytes: usize,
-    /// Maximum encoded chunk bytes requested per `FetchChunk` RPC.
+    /// Maximum encoded chunk bytes requested per `FetchChunk` / `FetchShuffleBatch` RPC.
     pub max_batch_fetch_bytes: u32,
-    /// Number of background prefetch workers (`0` for synchronous on-demand pulls).
+    /// Number of concurrent background prefetch batches (`0` for synchronous on-demand pulls).
     pub prefetch_workers: usize,
     /// Wait hint (ms) passed to producers when pulling from unsealed (pipelined) partitions.
     pub pipelined_wait_ms: u32,
     /// When `true`, slices are drained strictly in input order (e.g. `OrderedProducer`).
     pub preserve_order: bool,
+    /// When `true`, producers may still be starting or unsealed (pipelined-over-pull).
+    pub pipelined: bool,
 }
 
 impl PullShuffleConfig {
@@ -93,7 +142,7 @@ impl PullShuffleConfig {
         let max_inflight = if limit == usize::MAX {
             DEFAULT_MAX_INFLIGHT_FETCH_BYTES
         } else {
-            (limit / 8).clamp(MIN_INFLIGHT_FETCH_BYTES, DEFAULT_MAX_INFLIGHT_FETCH_BYTES)
+            (limit / 16).clamp(MIN_INFLIGHT_FETCH_BYTES, DEFAULT_MAX_INFLIGHT_FETCH_BYTES)
         };
         let batch = (DEFAULT_FETCH_BATCH_BYTES as usize)
             .min(max_inflight)
@@ -109,7 +158,19 @@ impl PullShuffleConfig {
             prefetch_workers: effective_prefetch,
             pipelined_wait_ms: 0,
             preserve_order,
+            pipelined: false,
         }
+    }
+
+    /// Configures this stream for pipelined-over-pull execution against concurrently running
+    /// producer stages.
+    pub fn into_pipelined(mut self, wait_ms: u32) -> Self {
+        self.pipelined = true;
+        self.pipelined_wait_ms = wait_ms;
+        // Synchronous round-robin drains every bucket evenly and avoids prefetch threads holding
+        // stale backlogged buffers while another bucket needs memory reclaimed.
+        self.prefetch_workers = 0;
+        self
     }
 }
 
@@ -156,6 +217,23 @@ struct ActiveSlice {
     cursor: u64,
 }
 
+impl ActiveSlice {
+    fn estimated_remaining_bytes(&self) -> Option<u64> {
+        (self.slice.end_offset != u64::MAX)
+            .then(|| self.slice.end_offset.saturating_sub(self.cursor))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SliceFilter {
+    Any,
+    RemoteOnly,
+    LocalOnly,
+}
+
+type SliceOutcome = (FetchStatus, u64);
+type BatchPrepared = (Vec<SliceOutcome>, Vec<ReadyItem>);
+
 enum ReadyItem {
     LocalRows(RowVector),
     WireChunk {
@@ -189,6 +267,29 @@ impl StreamState {
     }
 }
 
+struct InflightGuard<'a> {
+    inner: &'a PullInner,
+    reserved_inflight: usize,
+    active: bool,
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut st = self.inner.state.lock();
+        st.inflight_fetch_bytes = st
+            .inflight_fetch_bytes
+            .saturating_sub(self.reserved_inflight);
+        st.inflight_requests = st.inflight_requests.saturating_sub(1);
+        self.inner.cv.notify_all();
+        if let Some(sig) = &self.inner.signal {
+            sig.notify();
+        }
+    }
+}
+
 struct PullInner {
     job_id: u64,
     config: PullShuffleConfig,
@@ -200,6 +301,11 @@ struct PullInner {
     counters: PullCounters,
     state: Mutex<StreamState>,
     cv: Condvar,
+    signal: Option<Arc<crate::pool::DriverSignal>>,
+    prefetch_pool: Option<Arc<StageSessions<PullPrefetchTask>>>,
+    host_context: Arc<goose_ir::GlobalContext>,
+    deadline: QueryDeadline,
+    tenant: goose_ir::TenantTag,
 }
 
 impl PullInner {
@@ -213,13 +319,20 @@ impl PullInner {
         Ok(())
     }
 
-    fn is_local_addr(&self, addr: &str) -> Option<&Arc<ShufflePartitionStore>> {
-        self.local
-            .as_ref()
-            .and_then(|(local_addr, store)| (local_addr == addr).then_some(store))
+    fn is_local_slice(&self, slice: &PartitionByteSlice) -> Option<&Arc<ShufflePartitionStore>> {
+        self.local.as_ref().and_then(|(local_addr, store)| {
+            ((!local_addr.is_empty() && local_addr == &slice.producer_addr)
+                || store.has_attempt(self.job_id, slice.attempt_id))
+            .then_some(store)
+        })
     }
 
-    fn make_request(&self, active: &ActiveSlice, budget_bytes: u32) -> FetchChunkRequest {
+    fn make_request(
+        &self,
+        active: &ActiveSlice,
+        budget_bytes: u32,
+        wait_ms: u32,
+    ) -> FetchChunkRequest {
         FetchChunkRequest {
             job_id: self.job_id,
             exchange_id: active.slice.exchange_id,
@@ -228,7 +341,8 @@ impl PullInner {
             byte_offset: active.cursor,
             end_offset: active.slice.end_offset,
             max_bytes: budget_bytes.max(1),
-            wait_ms: self.config.pipelined_wait_ms,
+            wait_ms,
+            pipelined: self.config.pipelined,
         }
     }
 
@@ -250,129 +364,440 @@ impl PullInner {
         Some(u32::try_from(avail.max(1)).unwrap_or(u32::MAX))
     }
 
-    fn record_wire_chunks(
+    /// Pops up to [`MAX_FETCH_BATCH_SLICES`] slices targeting the same producer that fit within
+    /// `budget_bytes`, preserving strict slice ordering when `preserve_order` is enabled.
+    fn pop_producer_batch(
         &self,
         st: &mut StreamState,
-        chunks: Vec<ChunkPayload>,
-    ) -> exn::Result<(), ExecError> {
-        for payload in chunks {
-            let len = payload.len();
-            let mut res = MemoryReservation::new(Some(self.pool.clone()), "PullShuffleWireChunk");
-            // On tight pools, still charge strictly so query memory bounds are enforced.
-            res.try_grow(len)?;
-            st.buffered_wire_bytes = st.buffered_wire_bytes.saturating_add(len);
-            self.counters
-                .wire_bytes_fetched
-                .fetch_add(len as u64, Ordering::Relaxed);
-            st.ready_items.push_back(ReadyItem::WireChunk {
-                payload,
-                charge_bytes: len,
-                _reservation: res,
-            });
+        budget_bytes: u32,
+        filter: SliceFilter,
+    ) -> Option<(bool, Vec<ActiveSlice>)> {
+        let first_idx = match filter {
+            SliceFilter::Any => (!st.slices.is_empty()).then_some(0),
+            SliceFilter::RemoteOnly => st
+                .slices
+                .iter()
+                .position(|a| self.is_local_slice(&a.slice).is_none()),
+            SliceFilter::LocalOnly => st
+                .slices
+                .iter()
+                .position(|a| self.is_local_slice(&a.slice).is_some()),
+        }?;
+        let first = st.slices.remove(first_idx)?;
+        let first_local = self.is_local_slice(&first.slice).is_some();
+        let target_addr = first.slice.producer_addr.clone();
+        let budget_u64 = u64::from(budget_bytes.max(1));
+        let mut est_bytes = first.estimated_remaining_bytes().unwrap_or(0);
+        let mut batch = vec![first];
+
+        if est_bytes < budget_u64 {
+            if self.config.preserve_order {
+                while batch.len() < MAX_FETCH_BATCH_SLICES {
+                    let Some(front) = st.slices.front() else {
+                        break;
+                    };
+                    if front.slice.producer_addr != target_addr
+                        || self.is_local_slice(&front.slice).is_some() != first_local
+                    {
+                        break;
+                    }
+                    let next_est = front.estimated_remaining_bytes().unwrap_or(0);
+                    if est_bytes > 0 && est_bytes.saturating_add(next_est) > budget_u64 {
+                        break;
+                    }
+                    let next = st.slices.pop_front().expect("checked front");
+                    est_bytes = est_bytes.saturating_add(next_est);
+                    batch.push(next);
+                    if est_bytes >= budget_u64 {
+                        break;
+                    }
+                }
+            } else {
+                let mut i = first_idx;
+                while i < st.slices.len() && batch.len() < MAX_FETCH_BATCH_SLICES {
+                    let cand = &st.slices[i];
+                    if cand.slice.producer_addr == target_addr
+                        && self.is_local_slice(&cand.slice).is_some() == first_local
+                    {
+                        let next_est = cand.estimated_remaining_bytes().unwrap_or(0);
+                        if est_bytes == 0 || est_bytes.saturating_add(next_est) <= budget_u64 {
+                            let next = st.slices.remove(i).expect("checked index");
+                            est_bytes = est_bytes.saturating_add(next_est);
+                            batch.push(next);
+                            if est_bytes >= budget_u64 {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                    i += 1;
+                }
+            }
         }
-        self.counters.observe_inflight(st.total_outstanding_bytes());
-        Ok(())
+        Some((first_local, batch))
     }
 
-    /// Executes one synchronous fetch for `active`, updating `state` on completion.
-    /// Returns `true` if the producer reported `FetchStatus::Pending`.
-    fn execute_fetch(
+    fn reserve_single_wire_chunk(
         &self,
-        mut active: ActiveSlice,
+        payload: ChunkPayload,
+    ) -> exn::Result<ReadyItem, ExecError> {
+        let len = payload.len();
+        let check_cancelled = || self.check_cancelled();
+        let mut res = MemoryReservation::new(Some(self.pool.clone()), "PullShuffleWireChunk");
+        self.pool
+            .spill_arbiter
+            .retry(|| res.try_grow(len), check_cancelled)?;
+        self.counters
+            .wire_bytes_fetched
+            .fetch_add(len as u64, Ordering::Relaxed);
+        Ok(ReadyItem::WireChunk {
+            payload,
+            charge_bytes: len,
+            _reservation: res,
+        })
+    }
+
+    fn reserve_wire_chunks(
+        &self,
+        chunks: Vec<ChunkPayload>,
+    ) -> exn::Result<Vec<ReadyItem>, ExecError> {
+        let mut items = Vec::with_capacity(chunks.len());
+        for payload in chunks {
+            items.push(self.reserve_single_wire_chunk(payload)?);
+        }
+        Ok(items)
+    }
+
+    fn push_reserved_wire_items(&self, st: &mut StreamState, items: Vec<ReadyItem>) {
+        for item in items {
+            if let ReadyItem::WireChunk { charge_bytes, .. } = &item {
+                st.buffered_wire_bytes = st.buffered_wire_bytes.saturating_add(*charge_bytes);
+            }
+            st.ready_items.push_back(item);
+        }
+        self.counters.observe_inflight(st.total_outstanding_bytes());
+    }
+
+    /// Executes one producer batch (local zero-copy loop or single `FetchShuffleBatch` RPC),
+    /// updating `state` on completion. Returns `(all_pending, processed_slice_count)`.
+    fn execute_batch(
+        &self,
+        is_local: bool,
+        batch: Vec<ActiveSlice>,
         budget_bytes: u32,
         reserved_inflight: usize,
-    ) -> exn::Result<bool, ExecError> {
-        let req = self.make_request(&active, budget_bytes);
-        let outcome = if let Some(store) = self.is_local_addr(&active.slice.producer_addr) {
-            self.counters.local_fetches.fetch_add(1, Ordering::Relaxed);
-            store
-                .fetch_local(req)
-                .map(FetchOutcome::Local)
-                .map_err(|e| exn::Exn::new(ExecError::from(e)))
+        wait_ms: u32,
+    ) -> exn::Result<(bool, usize), ExecError> {
+        let mut guard = InflightGuard {
+            inner: self,
+            reserved_inflight,
+            active: true,
+        };
+
+        // Reserve wire chunk memory (with SpillArbiter retry) BEFORE acquiring `self.state`
+        // so forced operator spills never deadlock behind the stream mutex.
+        let prepared: exn::Result<BatchPrepared, ExecError> = if is_local {
+            let Some(store) = self.is_local_slice(&batch[0].slice) else {
+                exn::bail!(ExecError::internal(
+                    "Local pull shuffle batch missing local partition store"
+                ));
+            };
+            let cap = usize::try_from(budget_bytes.max(1)).unwrap_or(usize::MAX);
+            let mut used_bytes = 0usize;
+            let mut outcomes = Vec::with_capacity(batch.len());
+            let mut items = Vec::new();
+            let mut local_err = None;
+            for (idx, active) in batch.iter().enumerate() {
+                if idx > 0 && used_bytes >= cap {
+                    break;
+                }
+                let avail = cap.saturating_sub(used_bytes).max(1);
+                let req =
+                    self.make_request(active, u32::try_from(avail).unwrap_or(u32::MAX), wait_ms);
+                self.counters.local_fetches.fetch_add(1, Ordering::Relaxed);
+                let fetched = if idx == 0 {
+                    store
+                        .fetch_local(req)
+                        .map(|resp| Some((resp, None)))
+                        .map_err(|e| exn::Exn::new(ExecError::from(e)))
+                } else {
+                    store
+                        .try_fetch_local_non_blocking(req)
+                        .map_err(|e| exn::Exn::new(ExecError::from(e)))
+                };
+                match fetched {
+                    Ok(Some((resp, pending_reclaim))) => {
+                        let status = resp.status;
+                        let next_offset = resp.next_offset;
+                        let mut slice_items = Vec::with_capacity(resp.items.len());
+                        let mut slice_bytes = 0usize;
+                        let mut pool_full = false;
+                        for item in resp.items {
+                            match item {
+                                LocalFetchItem::Rows(batch) => {
+                                    slice_bytes =
+                                        slice_bytes.saturating_add(batch.approx_memory_bytes());
+                                    self.counters
+                                        .local_zero_copy_batches
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    slice_items.push(ReadyItem::LocalRows(batch));
+                                }
+                                LocalFetchItem::Wire(payload) => {
+                                    let len = payload.len();
+                                    slice_bytes = slice_bytes.saturating_add(len);
+                                    if idx == 0 {
+                                        match self.reserve_single_wire_chunk(payload) {
+                                            Ok(ready) => slice_items.push(ready),
+                                            Err(err) => {
+                                                local_err = Some(err);
+                                                break;
+                                            }
+                                        }
+                                    } else {
+                                        let mut res = MemoryReservation::new(
+                                            Some(self.pool.clone()),
+                                            "PullShuffleWireChunk",
+                                        );
+                                        if res.try_grow(len).is_ok() {
+                                            self.counters
+                                                .wire_bytes_fetched
+                                                .fetch_add(len as u64, Ordering::Relaxed);
+                                            slice_items.push(ReadyItem::WireChunk {
+                                                payload,
+                                                charge_bytes: len,
+                                                _reservation: res,
+                                            });
+                                        } else {
+                                            pool_full = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if local_err.is_some() || pool_full {
+                            // Drop `pending_reclaim` without committing so the partition's chunks
+                            // stay intact for the follow-up local pull once memory frees.
+                            break;
+                        }
+                        used_bytes = used_bytes.saturating_add(slice_bytes);
+                        items.extend(slice_items);
+                        outcomes.push((status, next_offset));
+                        if let Some(reclaim) = pending_reclaim {
+                            store.commit_consume_once_reclaim(reclaim);
+                        }
+                        if self.config.preserve_order && status != FetchStatus::Eof {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        local_err = Some(err);
+                        break;
+                    }
+                }
+            }
+            match local_err {
+                Some(err) => Err(err),
+                None => Ok((outcomes, items)),
+            }
         } else {
+            let addr = batch[0].slice.producer_addr.clone();
+            let reqs: Vec<FetchChunkRequest> = batch
+                .iter()
+                .map(|active| self.make_request(active, budget_bytes, wait_ms))
+                .collect();
             self.counters.remote_fetches.fetch_add(1, Ordering::Relaxed);
-            self.fetcher
-                .fetch_remote(&active.slice.producer_addr, req)
-                .map(FetchOutcome::Remote)
+            let resps = self.fetcher.fetch_remote_batch(
+                &addr,
+                reqs,
+                budget_bytes,
+                self.config.preserve_order,
+            );
+            match resps {
+                Ok(resps) => {
+                    if resps.is_empty() || resps.len() > batch.len() {
+                        Err(ExecError::internal(format!(
+                            "Producer {addr} returned {} responses for {} batched pull slices",
+                            resps.len(),
+                            batch.len()
+                        ))
+                        .into())
+                    } else {
+                        let mut outcomes = Vec::with_capacity(resps.len());
+                        let mut items = Vec::new();
+                        let mut reserve_err = None;
+                        for resp in resps {
+                            outcomes.push((resp.status, resp.next_offset));
+                            match self.reserve_wire_chunks(resp.chunks) {
+                                Ok(wire_items) => items.extend(wire_items),
+                                Err(err) => {
+                                    reserve_err = Some(err);
+                                    break;
+                                }
+                            }
+                        }
+                        match reserve_err {
+                            Some(err) => Err(err),
+                            None => Ok((outcomes, items)),
+                        }
+                    }
+                }
+                Err(err) => Err(err),
+            }
         };
 
         let mut st = self.state.lock();
         st.inflight_fetch_bytes = st.inflight_fetch_bytes.saturating_sub(reserved_inflight);
         st.inflight_requests = st.inflight_requests.saturating_sub(1);
+        guard.active = false;
 
-        match outcome {
-            Ok(FetchOutcome::Remote(resp)) => {
-                let is_pending = resp.status == FetchStatus::Pending;
-                if is_pending {
-                    self.counters.pending_polls.fetch_add(1, Ordering::Relaxed);
+        match prepared {
+            Ok((outcomes, items)) => {
+                let processed = outcomes.len();
+                let mut pending_count = 0u64;
+                for &(status, _) in &outcomes {
+                    if status == FetchStatus::Pending {
+                        pending_count += 1;
+                    }
                 }
-                active.cursor = resp.next_offset;
-                if let Err(err) = self.record_wire_chunks(&mut st, resp.chunks) {
-                    st.fatal_error.get_or_insert_with(|| (*err).clone());
-                    self.cv.notify_all();
-                    return Err(err);
+                if pending_count > 0 {
+                    self.counters
+                        .pending_polls
+                        .fetch_add(pending_count, Ordering::Relaxed);
                 }
-                match resp.status {
-                    FetchStatus::Eof => {}
-                    FetchStatus::MoreData => {
-                        if self.config.preserve_order {
-                            st.slices.push_front(active);
-                        } else {
-                            st.slices.push_back(active);
+                let all_pending = processed > 0 && pending_count as usize == processed;
+
+                self.push_reserved_wire_items(&mut st, items);
+
+                let mut batch_iter = batch.into_iter();
+                let mut processed_slices: Vec<(ActiveSlice, FetchStatus)> =
+                    Vec::with_capacity(processed);
+                for (status, next_offset) in outcomes {
+                    let mut active = batch_iter.next().expect("checked outcomes <= batch");
+                    active.cursor = next_offset;
+                    processed_slices.push((active, status));
+                }
+                let unprocessed_tail: Vec<ActiveSlice> = batch_iter.collect();
+
+                if self.config.preserve_order {
+                    for slice in unprocessed_tail.into_iter().rev() {
+                        st.slices.push_front(slice);
+                    }
+                    for (active, status) in processed_slices.into_iter().rev() {
+                        match status {
+                            FetchStatus::Eof => {}
+                            FetchStatus::MoreData | FetchStatus::Pending => {
+                                st.slices.push_front(active);
+                            }
                         }
                     }
-                    FetchStatus::Pending => {
-                        st.slices.push_back(active);
+                } else {
+                    // Keep unprocessed tail slices at the front so remaining slices from the
+                    // same producer stay grouped for the next batch.
+                    for slice in unprocessed_tail.into_iter().rev() {
+                        st.slices.push_front(slice);
+                    }
+                    for (active, status) in processed_slices {
+                        match status {
+                            FetchStatus::Eof => {}
+                            FetchStatus::MoreData | FetchStatus::Pending => {
+                                st.slices.push_back(active);
+                            }
+                        }
                     }
                 }
+
                 self.cv.notify_all();
-                Ok(is_pending)
-            }
-            Ok(FetchOutcome::Local(resp)) => {
-                let is_pending = resp.status == FetchStatus::Pending;
-                if is_pending {
-                    self.counters.pending_polls.fetch_add(1, Ordering::Relaxed);
+                if let Some(sig) = &self.signal {
+                    sig.notify();
                 }
-                active.cursor = resp.next_offset;
-                let mut wire_chunks = Vec::new();
-                for item in resp.items {
-                    match item {
-                        LocalFetchItem::Rows(batch) => {
-                            self.counters
-                                .local_zero_copy_batches
-                                .fetch_add(1, Ordering::Relaxed);
-                            st.ready_items.push_back(ReadyItem::LocalRows(batch));
-                        }
-                        LocalFetchItem::Wire(payload) => wire_chunks.push(payload),
-                    }
-                }
-                if !wire_chunks.is_empty()
-                    && let Err(err) = self.record_wire_chunks(&mut st, wire_chunks)
-                {
-                    st.fatal_error.get_or_insert_with(|| (*err).clone());
-                    self.cv.notify_all();
-                    return Err(err);
-                }
-                match resp.status {
-                    FetchStatus::Eof => {}
-                    FetchStatus::MoreData => {
-                        if self.config.preserve_order {
-                            st.slices.push_front(active);
-                        } else {
-                            st.slices.push_back(active);
-                        }
-                    }
-                    FetchStatus::Pending => {
-                        st.slices.push_back(active);
-                    }
-                }
-                self.cv.notify_all();
-                Ok(is_pending)
+                Ok((all_pending, processed))
             }
             Err(err) => {
                 st.fatal_error.get_or_insert_with(|| (*err).clone());
                 self.cv.notify_all();
+                if let Some(sig) = &self.signal {
+                    sig.notify();
+                }
                 Err(err)
+            }
+        }
+    }
+
+    fn schedule_prefetch(self: &Arc<Self>) {
+        let Some(pool) = &self.prefetch_pool else {
+            return;
+        };
+        if self.stopped.load(Ordering::Acquire) || self.cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        let max_concurrent = self.config.prefetch_workers.clamp(1, 4);
+        let double_buffer_cap = (self.config.max_batch_fetch_bytes as usize)
+            .saturating_mul(2)
+            .min(self.config.max_inflight_fetch_bytes.max(1));
+        loop {
+            let work = {
+                let mut st = self.state.lock();
+                if st.fatal_error.is_some()
+                    || st.inflight_requests >= max_concurrent
+                    || st.slices.is_empty()
+                    || st.buffered_wire_bytes >= double_buffer_cap
+                {
+                    None
+                } else if let Some(budget) = self.next_fetch_budget(&st) {
+                    self.pop_producer_batch(&mut st, budget, SliceFilter::RemoteOnly)
+                        .map(|(is_local, batch)| {
+                            let reserve = budget as usize;
+                            st.inflight_fetch_bytes =
+                                st.inflight_fetch_bytes.saturating_add(reserve);
+                            st.inflight_requests += 1;
+                            self.counters.observe_inflight(st.total_outstanding_bytes());
+                            (is_local, batch, budget, reserve)
+                        })
+                } else {
+                    None
+                }
+            };
+            let Some((is_local, batch, budget, reserve)) = work else {
+                break;
+            };
+            let inner = Arc::clone(self);
+            let task: PullPrefetchTask = Box::new(move |execute: bool| {
+                if !execute {
+                    let mut st = inner.state.lock();
+                    st.inflight_fetch_bytes = st.inflight_fetch_bytes.saturating_sub(reserve);
+                    st.inflight_requests = st.inflight_requests.saturating_sub(1);
+                    for slice in batch.into_iter().rev() {
+                        st.slices.push_front(slice);
+                    }
+                    return;
+                }
+                let _host = inner.host_context.enter();
+                let _tenant = inner.tenant.enter();
+                let _deadline = inner.deadline.enter();
+                if inner.stopped.load(Ordering::Acquire) || inner.cancelled.load(Ordering::Acquire)
+                {
+                    let mut st = inner.state.lock();
+                    st.inflight_fetch_bytes = st.inflight_fetch_bytes.saturating_sub(reserve);
+                    st.inflight_requests = st.inflight_requests.saturating_sub(1);
+                    inner.cv.notify_all();
+                    if let Some(sig) = &inner.signal {
+                        sig.notify();
+                    }
+                    return;
+                }
+                let wait_ms = inner.config.pipelined_wait_ms;
+                if inner
+                    .execute_batch(is_local, batch, budget, reserve, wait_ms)
+                    .is_ok()
+                {
+                    inner.schedule_prefetch();
+                }
+            });
+            if let Err(rejected) = pool.push(task) {
+                rejected(false);
+                break;
             }
         }
     }
@@ -396,15 +821,29 @@ impl PullInner {
                 next
             };
             match item {
-                ReadyItem::LocalRows(batch) => return Ok(Some(batch)),
+                ReadyItem::LocalRows(batch) => {
+                    if batch.num_rows > 0 {
+                        return Ok(Some(batch));
+                    }
+                }
                 ReadyItem::WireChunk {
                     payload,
                     _reservation,
                     ..
                 } => {
-                    let batches =
+                    let check_cancelled = || self.check_cancelled();
+                    let decode_bytes = goose_vector::row_vector_chunk_decode_reservation(&payload)
+                        .map_err(ExecError::from_vector)?;
+                    let mut decode_charge =
+                        MemoryReservation::new(Some(self.pool.clone()), "PullShuffleDecode");
+                    self.pool
+                        .spill_arbiter
+                        .retry(|| decode_charge.try_grow(decode_bytes), check_cancelled)?;
+                    let mut batches =
                         decode_row_vector_chunk(&payload).map_err(ExecError::from_vector)?;
                     drop(_reservation);
+                    drop(decode_charge);
+                    batches.retain(|b| b.num_rows > 0);
                     let mut iter = batches.into_iter();
                     let Some(first) = iter.next() else {
                         continue;
@@ -418,15 +857,9 @@ impl PullInner {
     }
 }
 
-enum FetchOutcome {
-    Remote(FetchChunkResponse),
-    Local(super::partition_store::LocalFetchResponse),
-}
-
 /// Demand-driven pull shuffle consumer implementing [`ExchangeBatchStream`].
 pub struct PullShuffleStream {
     inner: Arc<PullInner>,
-    prefetch: Option<Arc<StageSessions<(ActiveSlice, u32, usize)>>>,
 }
 
 impl PullShuffleStream {
@@ -449,6 +882,18 @@ impl PullShuffleStream {
                 ActiveSlice { slice, cursor }
             })
             .collect();
+        let has_remote = active_slices.iter().any(|active| {
+            local.as_ref().is_none_or(|(local_addr, store)| {
+                !((!local_addr.is_empty() && local_addr == &active.slice.producer_addr)
+                    || store.has_attempt(job_id, active.slice.attempt_id))
+            })
+        });
+        let use_prefetch = has_remote
+            && config.prefetch_workers > 0
+            && !config.preserve_order
+            && !config.pipelined;
+        let prefetch_pool =
+            use_prefetch.then(|| crate::ExecGlobalContext::current().pull_prefetch_pool());
         let inner = Arc::new(PullInner {
             job_id,
             config,
@@ -468,77 +913,20 @@ impl PullShuffleStream {
                 fatal_error: None,
             }),
             cv: Condvar::new(),
+            signal: use_prefetch.then(|| Arc::new(crate::pool::DriverSignal::default())),
+            prefetch_pool,
+            host_context: goose_ir::GlobalContext::current(),
+            deadline: QueryDeadline::current(),
+            tenant: goose_ir::TenantTag::current(),
         });
 
-        let prefetch = (config.prefetch_workers > 0 && !config.preserve_order).then(|| {
-            let workers = config.prefetch_workers.clamp(1, 4);
-            let inner_ref = Arc::clone(&inner);
-            StageSessions::new(workers * 4, workers, move |(active, budget, reserved)| {
-                if inner_ref.stopped.load(Ordering::Acquire)
-                    || inner_ref.cancelled.load(Ordering::Acquire)
-                {
-                    let mut st = inner_ref.state.lock();
-                    st.inflight_fetch_bytes = st.inflight_fetch_bytes.saturating_sub(reserved);
-                    st.inflight_requests = st.inflight_requests.saturating_sub(1);
-                    inner_ref.cv.notify_all();
-                    return;
-                }
-                let _ = inner_ref.execute_fetch(active, budget, reserved);
-            })
-        });
-
-        let stream = Self { inner, prefetch };
-        stream.schedule_prefetch();
-        stream
+        inner.schedule_prefetch();
+        Self { inner }
     }
 
     /// Returns a snapshot of fetch/zero-copy/peak-inflight counters.
     pub fn stats(&self) -> PullShuffleStats {
         self.inner.counters.snapshot()
-    }
-
-    fn schedule_prefetch(&self) {
-        let Some(pool) = &self.prefetch else {
-            return;
-        };
-        if self.inner.stopped.load(Ordering::Acquire)
-            || self.inner.cancelled.load(Ordering::Acquire)
-        {
-            return;
-        }
-        let max_concurrent = self.inner.config.prefetch_workers.clamp(1, 4);
-        loop {
-            let work = {
-                let mut st = self.inner.state.lock();
-                if st.fatal_error.is_some()
-                    || st.inflight_requests >= max_concurrent
-                    || st.slices.is_empty()
-                {
-                    None
-                } else if let Some(budget) = self.inner.next_fetch_budget(&st) {
-                    let active = st.slices.pop_front().expect("checked non-empty");
-                    let reserve = budget as usize;
-                    st.inflight_fetch_bytes = st.inflight_fetch_bytes.saturating_add(reserve);
-                    st.inflight_requests += 1;
-                    self.inner
-                        .counters
-                        .observe_inflight(st.total_outstanding_bytes());
-                    Some((active, budget, reserve))
-                } else {
-                    None
-                }
-            };
-            let Some((active, budget, reserve)) = work else {
-                break;
-            };
-            if let Err((active, _, reserve)) = pool.push((active, budget, reserve)) {
-                let mut st = self.inner.state.lock();
-                st.inflight_fetch_bytes = st.inflight_fetch_bytes.saturating_sub(reserve);
-                st.inflight_requests = st.inflight_requests.saturating_sub(1);
-                st.slices.push_front(active);
-                break;
-            }
-        }
     }
 }
 
@@ -546,39 +934,98 @@ impl Drop for PullShuffleStream {
     fn drop(&mut self) {
         self.inner.stopped.store(true, Ordering::Release);
         self.inner.cv.notify_all();
-        if let Some(pool) = &self.prefetch {
-            pool.close();
+        if let Some(sig) = &self.inner.signal {
+            sig.notify();
+        }
+        // Wait for any in-flight background prefetch task on the shared pool to release its
+        // memory reservations before this stream drops. Zero-cost on normally drained streams.
+        let mut st = self.inner.state.lock();
+        while st.inflight_requests > 0 {
+            self.inner.cv.wait(&mut st);
         }
     }
 }
 
 impl ExchangeBatchStream for PullShuffleStream {
+    fn input_signal(&self) -> Option<&Arc<crate::pool::DriverSignal>> {
+        self.inner.signal.as_ref()
+    }
+
     fn poll_batch(&self) -> exn::Result<Poll<Option<RowVector>>, ExecError> {
         self.inner.check_cancelled()?;
         if let Some(batch) = self.inner.try_pop_decoded()? {
-            self.schedule_prefetch();
+            self.inner.schedule_prefetch();
             return Ok(Poll::Ready(Some(batch)));
         }
 
-        if self.prefetch.is_some() {
-            self.schedule_prefetch();
-            if let Some(batch) = self.inner.try_pop_decoded()? {
-                self.schedule_prefetch();
-                return Ok(Poll::Ready(Some(batch)));
+        if self.inner.prefetch_pool.is_some() {
+            loop {
+                self.inner.check_cancelled()?;
+                self.inner.schedule_prefetch();
+                if let Some(batch) = self.inner.try_pop_decoded()? {
+                    self.inner.schedule_prefetch();
+                    return Ok(Poll::Ready(Some(batch)));
+                }
+                let inline_work = {
+                    let mut st = self.inner.state.lock();
+                    if let Some(err) = st.fatal_error.clone() {
+                        return Err(exn::Exn::new(err));
+                    }
+                    if !st.ready_items.is_empty() || !st.ready_batches.is_empty() {
+                        None
+                    } else if st.is_drained() {
+                        return Ok(Poll::Ready(None));
+                    } else if let Some(budget) = self.inner.next_fetch_budget(&st) {
+                        // Drain same-worker local zero-copy slices inline without parking while
+                        // remote producer batches fly concurrently on the shared prefetch pool.
+                        // Also fall back to inline execution if the global pool is saturated.
+                        let filter = if st.inflight_requests == 0 {
+                            SliceFilter::Any
+                        } else {
+                            SliceFilter::LocalOnly
+                        };
+                        self.inner.pop_producer_batch(&mut st, budget, filter).map(
+                            |(is_local, batch)| {
+                                let reserve = budget as usize;
+                                st.inflight_fetch_bytes =
+                                    st.inflight_fetch_bytes.saturating_add(reserve);
+                                st.inflight_requests += 1;
+                                self.inner
+                                    .counters
+                                    .observe_inflight(st.total_outstanding_bytes());
+                                (is_local, batch, budget, reserve)
+                            },
+                        )
+                    } else {
+                        None
+                    }
+                };
+                if let Some((is_local, batch, budget, reserve)) = inline_work {
+                    self.inner
+                        .execute_batch(is_local, batch, budget, reserve, 0)?;
+                    self.inner.schedule_prefetch();
+                    continue;
+                }
+                let st = self.inner.state.lock();
+                if let Some(err) = st.fatal_error.clone() {
+                    return Err(exn::Exn::new(err));
+                }
+                if !st.ready_items.is_empty() || !st.ready_batches.is_empty() {
+                    drop(st);
+                    continue;
+                }
+                if st.is_drained() {
+                    return Ok(Poll::Ready(None));
+                }
+                return Ok(Poll::Pending);
             }
-            let st = self.inner.state.lock();
-            if let Some(err) = st.fatal_error.clone() {
-                return Err(exn::Exn::new(err));
-            }
-            if st.is_drained() {
-                return Ok(Poll::Ready(None));
-            }
-            return Ok(Poll::Pending);
         }
 
-        // Synchronous demand-driven fetch pass: keep advancing ready slices until we emit a
-        // batch, drain to EOF, or observe every active slice report `Pending`.
+        // Synchronous demand-driven fetch pass: probe at most one pass across currently queued
+        // slices before yielding `Poll::Pending` so concurrent drivers on a pipelined stream
+        // always relinquish their `MorselThreadPool` threads to the overlapping producer stage.
         let mut pending_probes = 0usize;
+        let mut max_probes: Option<usize> = None;
         loop {
             self.inner.check_cancelled()?;
             let next_work = {
@@ -589,13 +1036,17 @@ impl ExchangeBatchStream for PullShuffleStream {
                 if st.is_drained() {
                     return Ok(Poll::Ready(None));
                 }
-                if pending_probes >= st.slices.len() && st.inflight_requests == 0 {
+                let limit = *max_probes.get_or_insert_with(|| st.slices.len().max(1));
+                if pending_probes >= limit {
                     return Ok(Poll::Pending);
                 }
                 let Some(budget) = self.inner.next_fetch_budget(&st) else {
                     break;
                 };
-                let Some(active) = st.slices.pop_front() else {
+                let Some((is_local, batch)) =
+                    self.inner
+                        .pop_producer_batch(&mut st, budget, SliceFilter::Any)
+                else {
                     break;
                 };
                 let reserve = budget as usize;
@@ -604,13 +1055,15 @@ impl ExchangeBatchStream for PullShuffleStream {
                 self.inner
                     .counters
                     .observe_inflight(st.total_outstanding_bytes());
-                (active, budget, reserve)
+                (is_local, batch, budget, reserve)
             };
-            let is_pending = self
-                .inner
-                .execute_fetch(next_work.0, next_work.1, next_work.2)?;
-            if is_pending {
-                pending_probes += 1;
+            // `poll_batch` is non-blocking; cooperative sleep happens in `MorselThreadPool`
+            // (`UNNOTIFIED_POLL`) or `next_batch()` backoff.
+            let (all_pending, processed) =
+                self.inner
+                    .execute_batch(next_work.0, next_work.1, next_work.2, next_work.3, 0)?;
+            if all_pending {
+                pending_probes = pending_probes.saturating_add(processed.max(1));
             } else {
                 pending_probes = 0;
             }

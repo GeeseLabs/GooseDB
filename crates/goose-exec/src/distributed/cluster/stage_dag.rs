@@ -138,18 +138,6 @@ fn is_broadcast_source(
     }
 }
 
-fn direct_exchange_source(mut plan: &PhysicalPlan) -> Option<u64> {
-    loop {
-        match plan {
-            PhysicalPlan::ExchangeSource { exchange_id, .. } => return Some(*exchange_id),
-            PhysicalPlan::Project { input, .. } | PhysicalPlan::Filter { input, .. } => {
-                plan = input;
-            }
-            _ => return None,
-        }
-    }
-}
-
 #[stacksafe::stacksafe]
 fn estimate_plan_memory(
     plan: &PhysicalPlan,
@@ -517,266 +505,6 @@ fn effective_stage_memory_limit(
         .into_iter()
         .chain(env_memory_limit)
         .min()
-}
-
-fn collect_skew_splittable_hash_inputs(
-    plan: &PhysicalPlan,
-    exchange_to_stage: &HashMap<u64, usize>,
-    stages: &[StageSpec],
-) -> Vec<usize> {
-    fn is_hash_stage(
-        eid: u64,
-        exchange_to_stage: &HashMap<u64, usize>,
-        stages: &[StageSpec],
-    ) -> Option<usize> {
-        let &idx = exchange_to_stage.get(&eid)?;
-        matches!(stages[idx].partitioning, Partitioning::Hash(..)).then_some(idx)
-    }
-
-    fn is_broadcast_stage(
-        plan: &PhysicalPlan,
-        exchange_to_stage: &HashMap<u64, usize>,
-        stages: &[StageSpec],
-    ) -> bool {
-        direct_exchange_source(plan)
-            .and_then(|eid| exchange_to_stage.get(&eid))
-            .is_some_and(|&idx| matches!(stages[idx].partitioning, Partitioning::Broadcast))
-    }
-
-    fn push_unique(dst: &mut Vec<usize>, idx: usize) {
-        if !dst.contains(&idx) {
-            dst.push(idx);
-        }
-    }
-
-    #[stacksafe::stacksafe]
-    fn collect_build_hashes(
-        plan: &PhysicalPlan,
-        exchange_to_stage: &HashMap<u64, usize>,
-        stages: &[StageSpec],
-        out: &mut Vec<usize>,
-    ) -> bool {
-        match plan {
-            PhysicalPlan::ExchangeSource { exchange_id, .. } => {
-                if let Some(&idx) = exchange_to_stage.get(exchange_id) {
-                    match stages[idx].partitioning {
-                        Partitioning::Hash(..) => {
-                            push_unique(out, idx);
-                            true
-                        }
-                        Partitioning::Broadcast => true,
-                        _ => false,
-                    }
-                } else {
-                    false
-                }
-            }
-            PhysicalPlan::Filter { input, .. }
-            | PhysicalPlan::Project { input, .. }
-            | PhysicalPlan::Unnest { input, .. }
-            | PhysicalPlan::Expand { input, .. } => {
-                collect_build_hashes(input, exchange_to_stage, stages, out)
-            }
-            PhysicalPlan::HashAgg {
-                input,
-                mode: HashAggMode::Partial | HashAggMode::RollupPartial(_),
-                ..
-            }
-            | PhysicalPlan::Distinct {
-                input,
-                partial: true,
-            }
-            | PhysicalPlan::Window {
-                input,
-                partial: true,
-                ..
-            } => collect_build_hashes(input, exchange_to_stage, stages, out),
-            PhysicalPlan::HashJoin {
-                left,
-                right,
-                join_type,
-                on,
-                ..
-            } => {
-                if is_broadcast_stage(right, exchange_to_stage, stages) {
-                    return matches!(
-                        join_type,
-                        goose_ir::JoinType::Inner
-                            | goose_ir::JoinType::Left
-                            | goose_ir::JoinType::LeftSemi
-                            | goose_ir::JoinType::LeftAnti
-                            | goose_ir::JoinType::LeftMarkIn
-                            | goose_ir::JoinType::Cross
-                    ) && collect_build_hashes(left, exchange_to_stage, stages, out);
-                }
-                if is_broadcast_stage(left, exchange_to_stage, stages) {
-                    return matches!(
-                        join_type,
-                        goose_ir::JoinType::Inner
-                            | goose_ir::JoinType::Right
-                            | goose_ir::JoinType::RightSemi
-                            | goose_ir::JoinType::Cross
-                    ) && collect_build_hashes(right, exchange_to_stage, stages, out);
-                }
-                !on.is_empty()
-                    && matches!(
-                        join_type,
-                        goose_ir::JoinType::Inner
-                            | goose_ir::JoinType::Left
-                            | goose_ir::JoinType::LeftSemi
-                            | goose_ir::JoinType::LeftAnti
-                            | goose_ir::JoinType::LeftMarkIn
-                    )
-                    && collect_build_hashes(left, exchange_to_stage, stages, out)
-                    && collect_build_hashes(right, exchange_to_stage, stages, out)
-            }
-            _ => false,
-        }
-    }
-
-    #[stacksafe::stacksafe]
-    fn walk(
-        plan: &PhysicalPlan,
-        saw_join: bool,
-        exchange_to_stage: &HashMap<u64, usize>,
-        stages: &[StageSpec],
-        builds: &mut Vec<usize>,
-    ) -> Option<usize> {
-        match plan {
-            PhysicalPlan::Filter { input, .. }
-            | PhysicalPlan::Project { input, .. }
-            | PhysicalPlan::Unnest { input, .. }
-            | PhysicalPlan::Expand { input, .. } => {
-                walk(input, saw_join, exchange_to_stage, stages, builds)
-            }
-            PhysicalPlan::Sort { input, .. }
-            | PhysicalPlan::TopN { input, .. }
-            | PhysicalPlan::Limit { input, skip: 0, .. }
-            | PhysicalPlan::Distinct {
-                input,
-                partial: true,
-            }
-            | PhysicalPlan::Window {
-                input,
-                partial: true,
-                ..
-            }
-            | PhysicalPlan::Sink { input, .. }
-                if !saw_join =>
-            {
-                walk(input, false, exchange_to_stage, stages, builds)
-            }
-            PhysicalPlan::HashAgg {
-                input,
-                mode: HashAggMode::Partial | HashAggMode::RollupPartial(_),
-                ..
-            } if !saw_join => walk(input, false, exchange_to_stage, stages, builds),
-            PhysicalPlan::HashJoin {
-                left,
-                right,
-                join_type,
-                on,
-                ..
-            } => {
-                if is_broadcast_stage(right, exchange_to_stage, stages) {
-                    if !matches!(
-                        join_type,
-                        goose_ir::JoinType::Inner
-                            | goose_ir::JoinType::Left
-                            | goose_ir::JoinType::LeftSemi
-                            | goose_ir::JoinType::LeftAnti
-                            | goose_ir::JoinType::LeftMarkIn
-                            | goose_ir::JoinType::Cross
-                    ) {
-                        return None;
-                    }
-                    return walk(left, true, exchange_to_stage, stages, builds);
-                }
-                if is_broadcast_stage(left, exchange_to_stage, stages) {
-                    if !matches!(
-                        join_type,
-                        goose_ir::JoinType::Inner
-                            | goose_ir::JoinType::Right
-                            | goose_ir::JoinType::RightSemi
-                            | goose_ir::JoinType::Cross
-                    ) {
-                        return None;
-                    }
-                    return walk(right, true, exchange_to_stage, stages, builds);
-                }
-                if on.is_empty()
-                    || !matches!(
-                        join_type,
-                        goose_ir::JoinType::Inner
-                            | goose_ir::JoinType::Left
-                            | goose_ir::JoinType::LeftSemi
-                            | goose_ir::JoinType::LeftAnti
-                            | goose_ir::JoinType::LeftMarkIn
-                    )
-                {
-                    return None;
-                }
-                let mut r_builds = Vec::new();
-                if !collect_build_hashes(right, exchange_to_stage, stages, &mut r_builds)
-                    || r_builds.is_empty()
-                {
-                    return None;
-                }
-                for idx in r_builds {
-                    push_unique(builds, idx);
-                }
-                walk(left, true, exchange_to_stage, stages, builds)
-            }
-            PhysicalPlan::ExchangeSource { exchange_id, .. } if saw_join => {
-                is_hash_stage(*exchange_id, exchange_to_stage, stages)
-            }
-            _ => None,
-        }
-    }
-
-    let mut builds = Vec::new();
-    let Some(probe_idx) = walk(plan, false, exchange_to_stage, stages, &mut builds) else {
-        return Vec::new();
-    };
-    if builds.contains(&probe_idx) {
-        return Vec::new();
-    }
-    let mut all = Vec::with_capacity(1 + builds.len());
-    all.push(probe_idx);
-    all.extend(builds);
-    all
-}
-
-/// Marks hash exchange stages along a skew-splittable join spine (including chained co-partitioned
-/// hash builds and broadcast-joined hash probes) when any participating input can reach the AQE
-/// skew bucket threshold or has low static cardinality confidence. Keeping those inputs
-/// materialized (replayable) rather than direct-pushed unlocks runtime skew splitting and
-/// zero-redistribution bucket coalescing in `Auto` mode without penalizing tiny joins or
-/// non-splittable stages.
-fn mark_aqe_skew_join_inputs(
-    plan: &PhysicalPlan,
-    exchange_to_stage: &HashMap<u64, usize>,
-    stages: &[StageSpec],
-    estimates: &[StageMemoryEstimate],
-    skew_min_bytes: u64,
-    replay_needed: &mut [bool],
-) {
-    if skew_min_bytes == 0 {
-        return;
-    }
-    let hash_inputs = collect_skew_splittable_hash_inputs(plan, exchange_to_stage, stages);
-    if hash_inputs.is_empty() {
-        return;
-    }
-    let eligible = hash_inputs.iter().any(|&idx| {
-        let est = estimates[idx];
-        est.low_confidence || est.output_bytes.is_none_or(|b| b >= skew_min_bytes)
-    });
-    if eligible {
-        for idx in hash_inputs {
-            replay_needed[idx] = true;
-        }
-    }
 }
 
 struct Alternate {
@@ -1370,39 +1098,6 @@ impl StageDag {
         available
     }
 
-    /// Price a replayable leaf or a projection/filter over a sealed predecessor.
-    /// Expensive operators and sources without cardinality stay materialized.
-    fn short_push(stage: &StageSpec, env: &TcpExecEnv<'_>) -> Option<(u64, u64)> {
-        if !matches!(
-            stage.partitioning,
-            Partitioning::Hash(..) | Partitioning::RoundRobin(_)
-        ) {
-            return None;
-        }
-        let mut node = &stage.plan;
-        while let PhysicalPlan::Project { input, .. } | PhysicalPlan::Filter { input, .. } = node {
-            node = input;
-        }
-        if !matches!(
-            node,
-            PhysicalPlan::Scan { .. }
-                | PhysicalPlan::ExchangeSource { .. }
-                | PhysicalPlan::Values { .. }
-        ) {
-            return None;
-        }
-        let rows = crate::planner::cardinality::plan_base_rows(node, env.stages.catalog)?;
-        let budget = env.direct_exchange_budget();
-        if rows.saturating_mul(node.schema().nominal_row_bytes() as u64) > budget {
-            return None;
-        }
-        let rows =
-            crate::planner::cardinality::estimated_filter_rows(&stage.plan, env.stages.catalog)?
-                .ceil() as u64;
-        let output = rows.saturating_mul(stage.plan.schema().nominal_row_bytes().max(1) as u64);
-        (output <= budget).then_some((rows, output))
-    }
-
     pub(super) fn resolve_tcp(
         plan: &PhysicalPlan,
         env: &TcpExecEnv<'_>,
@@ -1422,7 +1117,6 @@ impl StageDag {
         // A single root cursor can stop its producer as soon as the global
         // LIMIT is satisfied. Other shortcuts lack a stage-wide completion signal.
         let mut pipelines = std::collections::HashSet::new();
-        let mut pushes = HashMap::new();
         if overlap {
             let mut read_only = true;
             plan.visit(&mut |node| read_only &= !matches!(node, PhysicalPlan::Sink { .. }));
@@ -1435,7 +1129,6 @@ impl StageDag {
             let cluster_workers = env.worker_addrs.len().max(1);
             let mut stage_estimates = Vec::new();
             let mut stage_workers = Vec::new();
-            let mut exchange_to_stage = HashMap::new();
             let mut root_est = StageMemoryEstimate::default();
             let mut root_workers = cluster_workers;
             let mut materialized_barriers = vec![false; graph.stages.len()];
@@ -1444,12 +1137,11 @@ impl StageDag {
                 let mut exchange_info = HashMap::with_capacity(graph.stages.len());
                 stage_estimates.reserve(graph.stages.len());
                 stage_workers.reserve(graph.stages.len());
-                for (i, stage) in graph.stages.iter().enumerate() {
+                for stage in &graph.stages {
                     let w = stage_active_workers(&stage.inputs, &graph.stages, cluster_workers);
                     let est =
                         estimate_plan_memory(&stage.plan, w, env.stages.catalog, &exchange_info);
                     exchange_info.insert(stage.exchange, (est, stage.partitioning.clone()));
-                    exchange_to_stage.insert(stage.exchange, i);
                     stage_workers.push(w);
                     stage_estimates.push(est);
                 }
@@ -1548,74 +1240,10 @@ impl StageDag {
                     pipelines.insert(graph.stages[source].exchange);
                 }
             }
-            if auto && read_only {
-                let mut uses = vec![0usize; graph.stages.len()];
-                let mut single_consumer: Vec<Option<Option<usize>>> =
-                    vec![None; graph.stages.len()];
-                for &source in &inputs.data {
-                    uses[source] += 1;
-                    single_consumer[source] = Some(None);
-                }
-                for (consumer_idx, stage) in graph.stages.iter().enumerate() {
-                    for &source in &stage.inputs.data {
-                        uses[source] += 1;
-                        single_consumer[source] = Some(Some(consumer_idx));
-                    }
-                }
-                let mut aqe_replay_needed = vec![false; graph.stages.len()];
-                if env.config.aqe_enabled && cluster_workers > 1 {
-                    let skew_min = env
-                        .config
-                        .aqe_skew_bucket_min_bytes
-                        .min(env.replication_budget());
-                    for stage in &graph.stages {
-                        mark_aqe_skew_join_inputs(
-                            &stage.plan,
-                            &exchange_to_stage,
-                            &graph.stages,
-                            &stage_estimates,
-                            skew_min,
-                            &mut aqe_replay_needed,
-                        );
-                    }
-                    mark_aqe_skew_join_inputs(
-                        &root,
-                        &exchange_to_stage,
-                        &graph.stages,
-                        &stage_estimates,
-                        skew_min,
-                        &mut aqe_replay_needed,
-                    );
-                }
-                for (i, stage) in graph.stages.iter().enumerate() {
-                    if available[i]
-                        && uses[i] == 1
-                        && !pipelines.contains(&stage.exchange)
-                        && let Some(bytes) = Self::short_push(stage, env)
-                    {
-                        let consumer_tight = stage_mem_limit.is_some_and(|mem_limit| {
-                            let cons = match single_consumer[i] {
-                                Some(Some(idx)) => stage_estimates[idx],
-                                Some(None) => root_est,
-                                None => return false,
-                            };
-                            cons.has_stateful_op && cons.stateful_bytes_per_worker > mem_limit / 2
-                        });
-                        if materialized_barriers[i] || aqe_replay_needed[i] || consumer_tight {
-                            if !materialized_barriers[i] {
-                                materialized_barriers[i] = true;
-                                auto_barriers += 1;
-                            }
-                        } else {
-                            pushes.insert(stage.exchange, bytes);
-                        }
-                    }
-                }
-            }
             if auto && env.config.aqe_enabled && auto_barriers > 0 {
                 env.stages.aqe.lock().auto_materialization_barriers += auto_barriers;
             }
-            if read_only && auto && (!pipelines.is_empty() || !pushes.is_empty()) {
+            if read_only && auto && !pipelines.is_empty() {
                 // Mark the execution before dispatching even an independent sibling.
                 (env.mark_live_query)();
             }
@@ -1807,7 +1435,6 @@ impl StageDag {
                     stage.partitioning,
                     &filter_keys,
                     pipeline,
-                    pushes.get(&stage.exchange).copied(),
                     env,
                 )?;
                 Ok(if !filter_keys.is_empty() {
@@ -2671,6 +2298,27 @@ mod tests {
             Some(2 * 1024 * 1024),
             true,
         ));
+
+        // 7. effective_stage_memory_limit honors remote_stage_memory_limit_bytes even when
+        //    coordinator memory_limit_bytes is unset, and picks the tighter bound when both are
+        //    set.
+        assert_eq!(effective_stage_memory_limit(None, None), None);
+        assert_eq!(
+            effective_stage_memory_limit(Some(8 << 20), None),
+            Some(8 << 20)
+        );
+        assert_eq!(
+            effective_stage_memory_limit(None, Some(4 << 20)),
+            Some(4 << 20)
+        );
+        assert_eq!(
+            effective_stage_memory_limit(Some(8 << 20), Some(4 << 20)),
+            Some(4 << 20)
+        );
+        assert_eq!(
+            effective_stage_memory_limit(Some(2 << 20), Some(4 << 20)),
+            Some(2 << 20)
+        );
     }
 
     #[test]
@@ -2808,257 +2456,6 @@ mod tests {
         assert_eq!(
             bcast_est.stateful_bytes_per_worker,
             hash_est.stateful_bytes_per_worker * 4
-        );
-    }
-
-    #[test]
-    fn mark_aqe_skew_join_inputs_protects_skew_eligible_and_skips_tiny_or_full_joins() {
-        use goose_ir::DataType;
-        use goose_ir::Field;
-        use goose_ir::JoinType;
-        use goose_ir::Schema;
-        use goose_ir::col;
-
-        let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
-        let mut s0 = empty_stage(10);
-        s0.partitioning = Partitioning::Hash(vec![col("k")], 4);
-        let mut s1 = empty_stage(11);
-        s1.partitioning = Partitioning::Hash(vec![col("k")], 4);
-        let stages = vec![s0, s1];
-        let exchange_to_stage = HashMap::from([(10, 0), (11, 1)]);
-
-        let make_join = |join_type| PhysicalPlan::HashJoin {
-            build_side: Default::default(),
-            left: Box::new(PhysicalPlan::ExchangeSource {
-                exchange_id: 10,
-                schema: schema.clone(),
-                has_filter_or_reduction: false,
-                estimated_base_rows: None,
-            }),
-            right: Box::new(PhysicalPlan::ExchangeSource {
-                exchange_id: 11,
-                schema: schema.clone(),
-                has_filter_or_reduction: false,
-                estimated_base_rows: None,
-            }),
-            join_type,
-            on: vec![(col("k"), col("k"))],
-            null_equals_null: vec![false],
-            filter: None,
-            schema: schema.merge(&schema),
-            output_projection: None,
-        };
-
-        // Tiny known inputs stay below skew_min -> allowed to short-push.
-        let tiny_ests = vec![
-            StageMemoryEstimate {
-                output_bytes: Some(4 * 1024),
-                ..Default::default()
-            },
-            StageMemoryEstimate {
-                output_bytes: Some(4 * 1024),
-                ..Default::default()
-            },
-        ];
-        let mut replay = vec![false; 2];
-        mark_aqe_skew_join_inputs(
-            &make_join(JoinType::Inner),
-            &exchange_to_stage,
-            &stages,
-            &tiny_ests,
-            32 * 1024,
-            &mut replay,
-        );
-        assert_eq!(replay, [false, false]);
-
-        // Once one side reaches skew_min, BOTH sides stay replayable so try_plan_skew_split can
-        // fire.
-        let large_probe_ests = vec![
-            StageMemoryEstimate {
-                output_bytes: Some(64 * 1024),
-                ..Default::default()
-            },
-            StageMemoryEstimate {
-                output_bytes: Some(4 * 1024),
-                ..Default::default()
-            },
-        ];
-        let mut replay = vec![false; 2];
-        mark_aqe_skew_join_inputs(
-            &make_join(JoinType::Inner),
-            &exchange_to_stage,
-            &stages,
-            &large_probe_ests,
-            32 * 1024,
-            &mut replay,
-        );
-        assert_eq!(replay, [true, true]);
-
-        // Full outer join is not skew-splittable -> stays unflagged.
-        let mut replay = vec![false; 2];
-        mark_aqe_skew_join_inputs(
-            &make_join(JoinType::Full),
-            &exchange_to_stage,
-            &stages,
-            &large_probe_ests,
-            32 * 1024,
-            &mut replay,
-        );
-        assert_eq!(replay, [false, false]);
-
-        // Co-partitioned HashAgg(Single) above HashJoin is not skew-splittable -> stays unflagged,
-        // whereas HashAgg(Partial) above HashJoin remains skew-splittable.
-        let single_agg_on_join = PhysicalPlan::HashAgg {
-            input: Box::new(make_join(JoinType::Inner)),
-            mode: HashAggMode::Single,
-            group_exprs: vec![col("k")],
-            aggr_exprs: vec![],
-            schema: schema.clone(),
-            default_groups: vec![],
-            default_key_positions: vec![],
-        };
-        let mut replay = vec![false; 2];
-        mark_aqe_skew_join_inputs(
-            &single_agg_on_join,
-            &exchange_to_stage,
-            &stages,
-            &large_probe_ests,
-            32 * 1024,
-            &mut replay,
-        );
-        assert_eq!(replay, [false, false]);
-
-        let partial_agg_on_join = PhysicalPlan::HashAgg {
-            input: Box::new(make_join(JoinType::Inner)),
-            mode: HashAggMode::Partial,
-            group_exprs: vec![col("k")],
-            aggr_exprs: vec![],
-            schema: schema.clone(),
-            default_groups: vec![],
-            default_key_positions: vec![],
-        };
-        let mut replay = vec![false; 2];
-        mark_aqe_skew_join_inputs(
-            &partial_agg_on_join,
-            &exchange_to_stage,
-            &stages,
-            &large_probe_ests,
-            32 * 1024,
-            &mut replay,
-        );
-        assert_eq!(replay, [true, true]);
-
-        // LeftMarkIn is skew-splittable (aligned with AQE skew split candidate discovery).
-        let mut replay = vec![false; 2];
-        mark_aqe_skew_join_inputs(
-            &make_join(JoinType::LeftMarkIn),
-            &exchange_to_stage,
-            &stages,
-            &large_probe_ests,
-            32 * 1024,
-            &mut replay,
-        );
-        assert_eq!(replay, [true, true]);
-
-        // Chained co-partitioned hash joins `((A ⋈ B) ⋈ C)` protect ALL three hash inputs
-        // along the spine so an outer build is not direct-pushed into a non-replayable inbox.
-        let mut stages3 = vec![empty_stage(10), empty_stage(11), empty_stage(12)];
-        for s in &mut stages3 {
-            s.partitioning = Partitioning::Hash(vec![col("k")], 4);
-        }
-        let ex3 = HashMap::from([(10, 0), (11, 1), (12, 2)]);
-        let ests3 = vec![
-            StageMemoryEstimate {
-                output_bytes: Some(64 * 1024),
-                ..Default::default()
-            },
-            StageMemoryEstimate {
-                output_bytes: Some(4 * 1024),
-                ..Default::default()
-            },
-            StageMemoryEstimate {
-                output_bytes: Some(4 * 1024),
-                ..Default::default()
-            },
-        ];
-        let inner_ab = make_join(JoinType::Inner);
-        let chained_abc = PhysicalPlan::HashJoin {
-            build_side: Default::default(),
-            left: Box::new(inner_ab.clone()),
-            right: Box::new(PhysicalPlan::ExchangeSource {
-                exchange_id: 12,
-                schema: schema.clone(),
-                has_filter_or_reduction: false,
-                estimated_base_rows: None,
-            }),
-            join_type: JoinType::Left,
-            on: vec![(col("k"), col("k"))],
-            null_equals_null: vec![false],
-            filter: None,
-            schema: inner_ab.schema().merge(&schema),
-            output_projection: None,
-        };
-        let mut replay3 = vec![false; 3];
-        mark_aqe_skew_join_inputs(
-            &chained_abc,
-            &ex3,
-            &stages3,
-            &ests3,
-            32 * 1024,
-            &mut replay3,
-        );
-        assert_eq!(replay3, [true, true, true]);
-
-        // A `Limit` nested BELOW an outer `HashJoin` blocks skew-split protection (`!saw_join`).
-        let nested_limit_below_join = PhysicalPlan::HashJoin {
-            build_side: Default::default(),
-            left: Box::new(PhysicalPlan::Limit {
-                input: Box::new(inner_ab.clone()),
-                skip: 0,
-                fetch: Some(10),
-            }),
-            right: Box::new(PhysicalPlan::ExchangeSource {
-                exchange_id: 12,
-                schema: schema.clone(),
-                has_filter_or_reduction: false,
-                estimated_base_rows: None,
-            }),
-            join_type: JoinType::Inner,
-            on: vec![(col("k"), col("k"))],
-            null_equals_null: vec![false],
-            filter: None,
-            schema: inner_ab.schema().merge(&schema),
-            output_projection: None,
-        };
-        let mut replay3 = vec![false; 3];
-        mark_aqe_skew_join_inputs(
-            &nested_limit_below_join,
-            &ex3,
-            &stages3,
-            &ests3,
-            32 * 1024,
-            &mut replay3,
-        );
-        assert_eq!(replay3, [false, false, false]);
-
-        // effective_stage_memory_limit honors remote_stage_memory_limit_bytes even when
-        // coordinator memory_limit_bytes is unset, and picks the tighter bound when both are set.
-        assert_eq!(effective_stage_memory_limit(None, None), None);
-        assert_eq!(
-            effective_stage_memory_limit(Some(8 << 20), None),
-            Some(8 << 20)
-        );
-        assert_eq!(
-            effective_stage_memory_limit(None, Some(4 << 20)),
-            Some(4 << 20)
-        );
-        assert_eq!(
-            effective_stage_memory_limit(Some(8 << 20), Some(4 << 20)),
-            Some(4 << 20)
-        );
-        assert_eq!(
-            effective_stage_memory_limit(Some(2 << 20), Some(4 << 20)),
-            Some(2 << 20)
         );
     }
 }

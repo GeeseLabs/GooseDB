@@ -22,7 +22,6 @@ use std::sync::atomic::Ordering;
 use fastant::Instant;
 use goose_ir::Partitioning;
 use goose_vector::RowVector;
-use goose_vector::encode_row_vector_chunk;
 use parking_lot::Mutex;
 
 use super::Coordinator;
@@ -98,12 +97,6 @@ fn prepared_consumer_rejects_replacement_at_the_same_address() {
         tenant: Default::default(),
         deadline: Default::default(),
     };
-    let open_exchange = WireMessage::OpenStreamExchange {
-        job_id: 81,
-        exchange_id: 7,
-        expected_producers: 1,
-        credit_window_bytes: 4096,
-    };
     let run = WireMessage::RunStage {
         job_id: 81,
         stage_id: stage,
@@ -132,42 +125,33 @@ fn prepared_consumer_rejects_replacement_at_the_same_address() {
     assert!(
         matches!(rpc(&prepare).unwrap(), WireMessage::Pong {instance_id, ..} if instance_id == original.instance_id())
     );
-    rpc(&open_exchange).unwrap();
     original.stop();
     let replacement = WorkerNode::start(&addr, ExecutionConfig::default()).unwrap();
     assert_ne!(original.instance_id(), replacement.instance_id());
-    // A producer can reach the replacement before the consumer RPC. Its failure
-    // must also permit pre-publication replay.
-    let stream = crate::distributed::protocol::ShuffleStreamId {
-        job: 81,
-        exchange: 7,
-        producer: 0,
-    };
-    let err = replacement
-        .state
-        .inbox
-        .mux_open(stream, 1, 4096, |_| {})
-        .err()
-        .unwrap();
-    assert_eq!(err.code, goose_ir::ErrorCode::Transport);
-    let finish = WireMessage::FinishShuffleStream {
-        job_id: 81,
-        exchange_id: 7,
-        producer_id: 0,
+    // A consumer pulling an attempt owned by the lost generation must observe a Transport error
+    // so recovery can restart before publication.
+    let fetch_missing = WireMessage::FetchShuffleChunk {
+        req: crate::distributed::partition_store::FetchChunkRequest {
+            job_id: 81,
+            exchange_id: 7,
+            attempt_id: 999,
+            partition_id: 0,
+            byte_offset: 0,
+            end_offset: u64::MAX,
+            max_bytes: 4096,
+            wait_ms: 0,
+            pipelined: false,
+        },
     };
     assert_eq!(
-        rpc(&finish).unwrap_err().code,
+        rpc(&fetch_missing).unwrap_err().code,
         goose_ir::ErrorCode::Transport
     );
     rpc(&open_job).unwrap();
     assert_eq!(rpc(&run).unwrap_err().code, goose_ir::ErrorCode::Transport);
-    // Even a freshly opened exchange does not recreate the other generation's seat.
-    rpc(&open_exchange).unwrap();
-    assert_eq!(rpc(&run).unwrap_err().code, goose_ir::ErrorCode::Transport);
     rpc(&WireMessage::ClearJob { job_id: 81 }).unwrap();
     rpc(&open_job).unwrap();
     rpc(&prepare).unwrap();
-    assert_eq!(rpc(&run).unwrap_err().code, goose_ir::ErrorCode::Transport);
     rpc(&WireMessage::ClearJob { job_id: 81 }).unwrap();
 }
 
@@ -392,20 +376,24 @@ fn shared_hash_cte_stays_on_its_producer_workers_without_remote_pushes() {
         );
         observed.push(
             start_listener(listener, stop.clone(), false, move |msg| {
-                if let WireMessage::PushShuffleChunk { exchange_id, .. } = &msg {
-                    if exchange_id & SHARED_EXCHANGE != 0 {
-                        &cte
-                    } else {
-                        &hash
-                    }
-                    .fetch_add(1, Ordering::Relaxed);
-                }
                 match &msg {
-                    WireMessage::ReadCommittedChunk { .. } => {
-                        hash.fetch_add(1, Ordering::Relaxed);
+                    WireMessage::FetchShuffleChunk { req } => {
+                        if req.exchange_id & SHARED_EXCHANGE != 0 {
+                            &cte
+                        } else {
+                            &hash
+                        }
+                        .fetch_add(1, Ordering::Relaxed);
                     }
-                    WireMessage::ReadCommittedChunks { keys, .. } => {
-                        hash.fetch_add(keys.len(), Ordering::Relaxed);
+                    WireMessage::FetchShuffleBatch { reqs, .. } => {
+                        for req in reqs {
+                            if req.exchange_id & SHARED_EXCHANGE != 0 {
+                                &cte
+                            } else {
+                                &hash
+                            }
+                            .fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                     _ => {}
                 }
@@ -449,8 +437,10 @@ fn shared_hash_cte_stays_on_its_producer_workers_without_remote_pushes() {
         .flat_map(|k| std::iter::repeat_n(vec![ScalarValue::Int64(k)], 2))
         .collect::<Vec<_>>();
     assert_eq!(got, want);
-    assert!(other.load(Ordering::Relaxed) > 0);
-    assert_eq!(shared.load(Ordering::Relaxed), 0);
+    // Remote consumers pull the shared CTE on demand from its producer workers; no other
+    // exchange is created or pushed.
+    assert!(shared.load(Ordering::Relaxed) > 0);
+    assert_eq!(other.load(Ordering::Relaxed), 0);
     stop.store(true, Ordering::Release);
     for h in observed {
         h.thread().unpark();
@@ -793,12 +783,8 @@ fn first_worker_error_cancels_sibling_before_its_stage_returns() {
 }
 
 #[test]
-fn over_limit_wire_push_keeps_worker_reachable_and_late_chunks_are_rejected() {
-    let config = ExecutionConfig {
-        worker_inbox_limit_bytes: 1,
-        ..Default::default()
-    };
-    let worker = WorkerNode::start("127.0.0.1:0", config).unwrap();
+fn missing_pull_attempt_keeps_worker_reachable_and_cancelled_job_is_rejected() {
+    let worker = WorkerNode::start("127.0.0.1:0", ExecutionConfig::default()).unwrap();
     let addr = worker.addr();
     send_rpc(
         &addr,
@@ -810,28 +796,44 @@ fn over_limit_wire_push_keeps_worker_reachable_and_late_chunks_are_rejected() {
         },
     )
     .unwrap();
-    let batch =
-        RowVector::new_with_rows(Arc::new(goose_ir::Schema::empty()), Vec::new(), 3).unwrap();
-    let push = WireMessage::PushShuffleChunk {
-        job_id: 5,
-        exchange_id: 1,
-        bucket_id: 0,
-        chunk_bytes: encode_row_vector_chunk(&[batch]),
+    let fetch = WireMessage::FetchShuffleChunk {
+        req: crate::distributed::partition_store::FetchChunkRequest {
+            job_id: 5,
+            exchange_id: 1,
+            attempt_id: 99,
+            partition_id: 0,
+            byte_offset: 0,
+            end_offset: u64::MAX,
+            max_bytes: 4096,
+            wait_ms: 0,
+            pipelined: false,
+        },
     };
-    assert!(
-        send_rpc(&addr, &push)
-            .unwrap_err()
-            .message
-            .contains("Worker shuffle inbox memory limit exceeded")
+    assert_eq!(
+        send_rpc(&addr, &fetch).unwrap_err().code,
+        goose_ir::ErrorCode::Transport
     );
     assert!(matches!(
         send_rpc(&addr, &WireMessage::ping()),
         Ok(WireMessage::Pong { .. })
     ));
     send_rpc(&addr, &WireMessage::CancelJob { job_id: 5 }).unwrap();
+    let fetch_pipelined = WireMessage::FetchShuffleChunk {
+        req: crate::distributed::partition_store::FetchChunkRequest {
+            job_id: 5,
+            exchange_id: 1,
+            attempt_id: 99,
+            partition_id: 0,
+            byte_offset: 0,
+            end_offset: u64::MAX,
+            max_bytes: 4096,
+            wait_ms: 50,
+            pipelined: true,
+        },
+    };
     assert_eq!(
-        send_rpc(&addr, &push).unwrap_err().code,
-        goose_ir::ErrorCode::Transport
+        send_rpc(&addr, &fetch_pipelined).unwrap_err().code,
+        goose_ir::ErrorCode::Cancelled
     );
 }
 
@@ -964,9 +966,9 @@ fn direct_exchange_loss_retries_once_materialized_and_respects_cancellation() {
         }),
         partitioning: Partitioning::RoundRobin(2),
     };
-    let plan = PhysicalPlan::Union {
-        inputs: vec![edge.clone(), edge],
-        schema,
+    let plan = PhysicalPlan::Sort {
+        input: Box::new(edge),
+        exprs: vec![goose_ir::SortExpr::new(goose_ir::col("k"), true, false)],
     };
     #[derive(Clone, Copy, PartialEq)]
     enum Failure {
@@ -994,17 +996,11 @@ fn direct_exchange_loss_retries_once_materialized_and_respects_cancellation() {
             let state = worker.state.clone();
             let stopped = stop.clone();
             let cancel = cancel.clone();
-            let mux = crate::distributed::transport::mux::MuxServer::new(
-                state.inbox.clone(),
-                cfg.worker_inbox_limit_bytes,
-                cfg.exchange_credit_window_bytes,
-            );
             let server = crate::distributed::transport::start_stage_listener(
                 listener,
                 stop.clone(),
                 false,
                 None,
-                Some(mux),
                 None,
                 move |msg, socket| {
                     if let WireMessage::RunStage {
@@ -1023,7 +1019,7 @@ fn direct_exchange_loss_retries_once_materialized_and_respects_cancellation() {
                         };
                         if first
                             && matches!(failure, Failure::Producer | Failure::Cancel)
-                            && outgoing.as_ref().is_some_and(|out| out.attempt.is_none())
+                            && outgoing.as_ref().is_some_and(|out| out.stream_overlap)
                         {
                             cancel.store(failure == Failure::Cancel, Ordering::Release);
                             return WireMessage::error(
@@ -1036,13 +1032,14 @@ fn direct_exchange_loss_retries_once_materialized_and_respects_cancellation() {
                                 failure,
                                 Failure::LostConsumer | Failure::LostConsumerAndRetry
                             )
-                            && incoming_exchanges
-                                .iter()
-                                .any(|edge| edge.producer_addrs.is_empty())
+                            && incoming_exchanges.iter().any(|edge| edge.pipelined)
                         {
-                            // Both producer edges have succeeded. A fresh instance at the
-                            // consumer's address has no copy of the pushed inbox.
-                            state.inbox.clear(*job_id).unwrap();
+                            // Simulate a fresh worker at the consumer's address that lost its
+                            // prepared job state without cancelling the co-located producer stage.
+                            return WireMessage::error(
+                                goose_ir::ErrorCode::Transport,
+                                "Prepared job missing on worker",
+                            );
                         }
                         if !first && failure == Failure::LostConsumerAndRetry && outgoing.is_none()
                         {
@@ -1091,7 +1088,6 @@ fn direct_exchange_loss_retries_once_materialized_and_respects_cancellation() {
                 .collect::<Vec<_>>();
             actual.sort();
             let mut expected = values.clone();
-            expected.extend(values.iter().cloned());
             expected.sort();
             assert_eq!(actual, expected);
             assert_eq!(jobs.lock().len(), 2);
@@ -1342,7 +1338,7 @@ fn two_workers_return_exchange_profile_by_peer() {
         if let Some(&frames) = counts.get(&M::SentFrames) {
             assert_eq!(
                 counts[&M::SentWireBytes],
-                counts[&M::SentBytes] + 37 * frames
+                counts[&M::SentBytes] + 4 * frames
             );
         }
         wire_bytes += counts.get(&M::SentBytes).copied().unwrap_or_default();
@@ -1422,7 +1418,6 @@ fn check_committed_producer_loss(width: usize, case: ProducerLoss) {
             false,
             None,
             None,
-            None,
             move |mut msg, stream| {
                 // Model a volatile producer with a controlled change after loss. Each
                 // evaluation keeps the same row count and duplicates, with visibly
@@ -1441,10 +1436,15 @@ fn check_committed_producer_loss(width: usize, case: ProducerLoss) {
                     }
                 }
                 let committed_pull = match &msg {
-                    WireMessage::ReadCommittedChunk { job, attempt, .. } => Some((*job, *attempt)),
-                    WireMessage::ReadCommittedChunks { job, keys, .. } => {
-                        keys.first().map(|&(attempt, _, _)| (*job, attempt))
+                    WireMessage::FetchShuffleChunk { req }
+                        if req.partition_id != crate::distributed::protocol::COMPLETION_BUCKET =>
+                    {
+                        Some((req.job_id, req.attempt_id))
                     }
+                    WireMessage::FetchShuffleBatch { reqs, .. } => reqs
+                        .iter()
+                        .find(|r| r.partition_id != crate::distributed::protocol::COMPLETION_BUCKET)
+                        .map(|r| (r.job_id, r.attempt_id)),
                     _ => None,
                 };
                 if let Some((job, attempt)) = committed_pull {
@@ -1474,11 +1474,22 @@ fn check_committed_producer_loss(width: usize, case: ProducerLoss) {
                         shutting_down.store(true, Ordering::Release);
                         return WireMessage::error(goose_ir::ErrorCode::Transport, "producer lost");
                     }
-                    if case != ProducerLoss::Published
-                        && first_run.get().is_none()
-                        && let WireMessage::ReadCommittedChunks { keys, .. } = &mut msg
-                    {
-                        keys.truncate(1);
+                    if first_run.get().is_none() {
+                        match &mut msg {
+                            WireMessage::FetchShuffleChunk { req } => req.max_bytes = 1,
+                            WireMessage::FetchShuffleBatch {
+                                max_total_bytes,
+                                reqs,
+                                ..
+                            } => {
+                                *max_total_bytes = 1;
+                                reqs.truncate(1);
+                                if let Some(req) = reqs.first_mut() {
+                                    req.max_bytes = 1;
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                     let reply = super::worker::handle_stage_request(
                         msg,
@@ -1488,7 +1499,8 @@ fn check_committed_producer_loss(width: usize, case: ProducerLoss) {
                     );
                     if matches!(
                         reply,
-                        WireMessage::CommittedChunk { .. } | WireMessage::CommittedChunks { .. }
+                        WireMessage::FetchShuffleChunkReply { .. }
+                            | WireMessage::FetchShuffleBatchReply { .. }
                     ) {
                         first_run.get_or_init(|| identity);
                     }

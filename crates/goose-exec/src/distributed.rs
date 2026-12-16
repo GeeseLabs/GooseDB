@@ -33,12 +33,11 @@ pub mod partition_store;
 pub mod protocol;
 pub mod pull_stream;
 mod result_stream;
-mod retained;
 pub mod runtime_filter_codec;
 pub(crate) mod slots;
 pub use slots::SlotAction;
 pub use slots::worker_capacity;
-mod stage_sessions;
+pub(crate) mod stage_sessions;
 pub mod transport;
 pub mod work_lease;
 
