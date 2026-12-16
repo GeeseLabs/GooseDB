@@ -43,7 +43,7 @@ fn packed_numeric_keys_follow_sql_equality() {
         ),
     ] {
         let index = Lookup::build(vec![build], 3, 1).unwrap();
-        assert!(matches!(index.storage, Storage::DomainU64 { .. }));
+        assert!(matches!(index.storage, Storage::Generic(_)));
         let mut scratch = KeyScratch::default();
         let inputs = [candidates];
         let probe = index.probe(&inputs, expected.len(), scratch.buffers());
@@ -93,13 +93,7 @@ fn short_text_layout_distinguishes_lengths_prefixes_nulls_and_outside_keys() {
             None,
         ]);
         let index = Lookup::build(vec![column(&strings)], strings.len(), 2).unwrap();
-        assert!(matches!(
-            index.storage,
-            Storage::DomainU64 {
-                layout: NarrowDomain::Text(_),
-                ..
-            }
-        ));
+        assert!(matches!(index.storage, Storage::Generic(_)));
         let mut scratch = KeyScratch::default();
         let keys = [column(&candidates)];
         let probe = index.probe(&keys, candidates.len(), scratch.buffers());

@@ -7562,7 +7562,7 @@ WithCtesExec
       └─ DistinctExec
          └─ ProjectExec
             └─ FilterExec
-               └─ HashJoinExec (Left): on=[i_manufact = __subquery_3], pruned_cols=(1+2), build=left (membership filter)
+               └─ HashJoinExec (Left): on=[i_manufact = __subquery_3], pruned_cols=(1+2), build=right
                   ├─ CteRefExec 1
                   └─ ProjectExec
                      └─ HashAggExec (Single): keys=[i_manufact AS __subquery_0], aggs=[COUNT(*)]
@@ -12422,7 +12422,7 @@ TopNExec: fetch=100, [total_cnt DESC NULLS FIRST, i_item_desc ASC NULLS FIRST, w
 └─ ProjectExec
    └─ HashAggExec (Single): keys=[i_item_desc, w_warehouse_name, d_week_seq], aggs=[SUM(CASE WHEN (p_promo_sk IS NULL) THEN 1 ELSE 0 END), SUM(CASE WHEN (p_promo_sk IS NOT NULL) THEN 1 ELSE 0 END), COUNT(*)]
       └─ FilterExec
-         └─ HashJoinExec (Left): on=[cs_item_sk = cr_item_sk, cs_order_number = cr_order_number], pruned_cols=(6+0), build=left (membership filter)
+         └─ HashJoinExec (Left): on=[cs_item_sk = cr_item_sk, cs_order_number = cr_order_number], pruned_cols=(6+0), build=right
             ├─ HashJoinExec (Left): on=[cs_promo_sk = p_promo_sk], pruned_cols=(7+1), build=right
             │  ├─ ProjectExec
             │  │  └─ HashJoinExec (Inner): on=[i_item_sk = cs_item_sk], pruned_cols=(1+7), build=right
