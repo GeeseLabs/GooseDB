@@ -48,9 +48,14 @@ pub(super) fn retry_after(headers: &http::HeaderMap) -> Option<Duration> {
     if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
         return Some(Duration::from_secs(text.parse().unwrap_or(u64::MAX)));
     }
-    let date = chrono::DateTime::parse_from_rfc2822(text).ok()?;
+    let ts = jiff::fmt::rfc2822::parse(text).ok()?.timestamp();
+    let Ok(secs) = u64::try_from(ts.as_second()) else {
+        return Some(Duration::ZERO);
+    };
+    let target =
+        SystemTime::UNIX_EPOCH.checked_add(Duration::new(secs, ts.subsec_nanosecond() as u32))?;
     Some(
-        SystemTime::from(date)
+        target
             .duration_since(goose_ir::GlobalContext::current().now_system_time())
             .unwrap_or_default(),
     )

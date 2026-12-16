@@ -18,7 +18,6 @@ use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 
-use chrono::Timelike;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::PartitionConfig;
@@ -81,13 +80,39 @@ impl IcebergField {
             let invalid =
                 || IoError::data_corruption(format!("Invalid Iceberg time default {value}"));
             let micros = if let Some(text) = value.as_str() {
-                let time = chrono::NaiveTime::parse_from_str(text, "%H:%M:%S%.f")
-                    .map_err(|_| invalid())?;
-                let nanos = time.nanosecond();
-                if nanos >= 1_000_000_000 || !nanos.is_multiple_of(1_000) {
+                let (hms, frac) = match text.split_once('.') {
+                    Some((hms, frac)) if !frac.is_empty() && frac.len() <= 6 => (hms, frac),
+                    Some(_) => return Err(invalid().into()),
+                    None => (text, ""),
+                };
+                let mut parts = hms.split(':');
+                let (Some(h), Some(m), Some(s), None) =
+                    (parts.next(), parts.next(), parts.next(), parts.next())
+                else {
+                    return Err(invalid().into());
+                };
+                if h.len() != 2
+                    || m.len() != 2
+                    || s.len() != 2
+                    || !frac.bytes().all(|b| b.is_ascii_digit())
+                {
                     return Err(invalid().into());
                 }
-                i64::from(time.num_seconds_from_midnight()) * 1_000_000 + i64::from(nanos / 1_000)
+                let h: i8 = h.parse().map_err(|_| invalid())?;
+                let m: i8 = m.parse().map_err(|_| invalid())?;
+                let s: i8 = s.parse().map_err(|_| invalid())?;
+                let mut scale = 100_000i32;
+                let mut subsec_micros = 0i32;
+                for b in frac.bytes() {
+                    subsec_micros += i32::from(b - b'0') * scale;
+                    scale /= 10;
+                }
+                let time = jiff::civil::Time::new(h, m, s, subsec_micros * 1_000)
+                    .map_err(|_| invalid())?;
+                let secs = i64::from(time.hour()) * 3_600
+                    + i64::from(time.minute()) * 60
+                    + i64::from(time.second());
+                secs * 1_000_000 + i64::from(time.subsec_nanosecond() / 1_000)
             } else {
                 value
                     .as_i64()
@@ -1183,12 +1208,14 @@ pub fn parse_iceberg_default_value(
         )),
         DataType::Date32 => {
             if let Some(s) = val.as_str() {
-                let date = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+                let date = s
+                    .parse::<jiff::civil::Date>()
                     .map_err(|e| IoError::data_corruption(e.to_string()))?;
-                Ok(ScalarValue::Date32(
-                    date.signed_duration_since(chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap())
-                        .num_days() as i32,
-                ))
+                let days = date
+                    .since(jiff::civil::date(1970, 1, 1))
+                    .map_err(|e| IoError::data_corruption(e.to_string()))?
+                    .get_days();
+                Ok(ScalarValue::Date32(days))
             } else if let Some(d) = val.as_i64().and_then(|v| i32::try_from(v).ok()) {
                 Ok(ScalarValue::Date32(d))
             } else {
@@ -1214,13 +1241,13 @@ pub fn parse_iceberg_default_value(
 
 fn parse_iso_timestamp_micros(raw: &str) -> exn::Result<i64, IoError> {
     let raw = raw.trim();
-    if let Ok(zoned) = chrono::DateTime::parse_from_rfc3339(raw) {
-        return Ok(zoned.timestamp_micros());
+    if let Ok(ts) = raw.parse::<jiff::Timestamp>() {
+        return Ok(ts.as_microsecond());
     }
-    for format in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"] {
-        if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(raw, format) {
-            return Ok(naive.and_utc().timestamp_micros());
-        }
+    if let Ok(naive) = raw.parse::<jiff::civil::DateTime>()
+        && let Ok(ts) = jiff::tz::Offset::UTC.to_timestamp(naive)
+    {
+        return Ok(ts.as_microsecond());
     }
     Err(exn::Exn::new(IoError::data_corruption(format!(
         "Invalid ISO-8601 timestamp '{raw}'"

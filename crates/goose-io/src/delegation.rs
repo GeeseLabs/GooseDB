@@ -315,9 +315,11 @@ impl MountSpec {
         let response: StsResponse = quick_xml::de::from_reader(body.as_slice())
             .map_err(|_| IoError::auth_required("Invalid STS credential response"))?;
         let c = response.result.credentials;
-        let end = chrono::DateTime::parse_from_rfc3339(&c.expiration)
+        let end = c
+            .expiration
+            .parse::<jiff::Timestamp>()
             .ok()
-            .and_then(|v| u64::try_from(v.timestamp()).ok())
+            .and_then(|v| u64::try_from(v.as_second()).ok())
             .unwrap_or_default()
             .min(caller.expires);
         if end <= epoch()

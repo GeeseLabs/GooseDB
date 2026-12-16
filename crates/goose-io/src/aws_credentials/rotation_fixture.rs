@@ -49,9 +49,9 @@ impl HttpSend for ArcClock {
         assert_eq!(req.uri().host(), Some("169.254.170.2"));
         let now = self.0.elapsed.load(Ordering::SeqCst);
         self.0.expires.store(now + LIFETIME_MS, Ordering::SeqCst);
-        let expiration = chrono::DateTime::from_timestamp_millis(now + LIFETIME_MS)
+        let expiration = jiff::Timestamp::from_millisecond(now + LIFETIME_MS)
             .unwrap()
-            .to_rfc3339();
+            .to_string();
         let generation = self.0.issued.fetch_add(1, Ordering::SeqCst) + 1;
         let body = serde_json::json!({"AccessKeyId":format!("fixture-{generation}"),"SecretAccessKey":"fixture","Token":format!("session-{generation}"),"Expiration":expiration});
         Ok(http::Response::new(Bytes::from(body.to_string())))

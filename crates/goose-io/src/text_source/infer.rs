@@ -15,7 +15,6 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use chrono::Timelike;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::Schema;
@@ -575,15 +574,15 @@ fn parse_iso_timestamp_micros(raw: &str) -> Option<i64> {
     if s.len() < 19 || (!s.contains('T') && !s.contains(' ')) {
         return None;
     }
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
-        return Some(dt.timestamp_micros());
+    if let Ok(dt) = s.parse::<jiff::Timestamp>() {
+        return Some(dt.as_microsecond());
     }
-    for fmt in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"] {
-        if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
-            return Some(naive.and_utc().timestamp_micros());
-        }
+    if let Ok(naive) = s.parse::<jiff::civil::DateTime>()
+        && let Ok(ts) = jiff::tz::Offset::UTC.to_timestamp(naive)
+    {
+        return Some(ts.as_microsecond());
     }
-    // TimestampMicros covers a wider year range than NaiveDateTime.
+    // TimestampMicros covers a wider year range than civil::DateTime.
     let (date, time) = s.split_once(['T', ' '])?;
     let mut fields = date.rsplitn(3, '-');
     let day: u32 = fields.next()?.parse().ok()?;
@@ -596,9 +595,12 @@ fn parse_iso_timestamp_micros(raw: &str) -> Option<i64> {
     if goose_ir::civil_from_days(i32::try_from(days).ok()?) != (year, month, day) {
         return None;
     }
-    let time = chrono::NaiveTime::parse_from_str(time, "%H:%M:%S%.f").ok()?;
-    let seconds = i128::from(days) * 86_400 + i128::from(time.num_seconds_from_midnight());
-    i64::try_from(seconds * 1_000_000 + i128::from(time.nanosecond() / 1000)).ok()
+    let time = time.parse::<jiff::civil::Time>().ok()?;
+    let secs_of_day = i128::from(time.hour()) * 3_600
+        + i128::from(time.minute()) * 60
+        + i128::from(time.second());
+    let seconds = i128::from(days) * 86_400 + secs_of_day;
+    i64::try_from(seconds * 1_000_000 + i128::from(time.subsec_nanosecond() / 1000)).ok()
 }
 
 #[cfg(test)]

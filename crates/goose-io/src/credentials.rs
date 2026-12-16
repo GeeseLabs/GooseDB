@@ -91,9 +91,9 @@ fn expires(properties: &HashMap<String, String>) -> exn::Result<Option<i64>, IoE
             s.parse::<i64>()
                 .ok()
                 .or_else(|| {
-                    chrono::DateTime::parse_from_rfc3339(s)
+                    s.parse::<jiff::Timestamp>()
                         .ok()
-                        .map(|d| d.timestamp_millis())
+                        .map(jiff::Timestamp::as_millisecond)
                 })
                 .ok_or_else(|| {
                     exn::Exn::new(IoError::auth_required(
