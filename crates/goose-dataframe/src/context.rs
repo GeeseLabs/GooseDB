@@ -607,6 +607,46 @@ impl SchemaProvider for SessionContext {
             .map_err(io_to_sql)
     }
 
+    fn resolve_table_function(
+        &self,
+        spec: &goose_sql::TableFunctionSpec,
+    ) -> exn::Result<Option<goose_sql::ResolvedTableSource>, goose_sql::SqlError> {
+        let key = scan_uri::encode_table_function_uri(spec).map_err(io_to_sql)?;
+        let Some(source) = self
+            .resolve_adhoc_uri_source_checked(&key)
+            .map_err(io_to_sql)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(
+            goose_sql::ResolvedTableSource::new(key, source.schema().clone())
+                .with_scan_schema(source.scan_schema().clone()),
+        ))
+    }
+
+    fn resolve_sample_fallback_table(
+        &self,
+        dataset: &str,
+        table: &str,
+    ) -> exn::Result<Option<goose_sql::ResolvedTableSource>, goose_sql::SqlError> {
+        if !self
+            .sample_dataset_tables(dataset)?
+            .is_some_and(|tables| tables.contains(&table))
+        {
+            return Ok(None);
+        }
+        let name = format!("sample.{dataset}.{table}");
+        let Some(schema) = self.table_schema_checked(&name)? else {
+            return Ok(None);
+        };
+        let scan_schema = self
+            .table_scan_schema_checked(&name)?
+            .unwrap_or_else(|| schema.clone());
+        Ok(Some(
+            goose_sql::ResolvedTableSource::new(name, schema).with_scan_schema(scan_schema),
+        ))
+    }
+
     fn expand_views(
         &self,
         plan: &mut LogicalPlan,

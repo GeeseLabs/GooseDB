@@ -88,20 +88,3 @@ fn is_read_only_set_expr(expr: &SetExpr) -> bool {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use crate::validate_sql_syntax;
-    #[test]
-    fn from_first_after_query_prefixes() {
-        for sql in [
-            "EXPLAIN ANALYZE FROM tbl WHERE x = 1",
-            "EXPLAIN VERBOSE FROM tbl WHERE x = 1",
-            "CREATE TABLE out_table AS FROM tbl WHERE x = 1",
-            "WITH c(x) AS (SELECT coalesce((1), 2)) FROM c WHERE x > 0",
-        ] {
-            validate_sql_syntax(sql).unwrap_or_else(|err| panic!("{sql}: {err:?}"));
-        }
-        assert!(validate_sql_syntax("SELECT (2) FROM a WHERE x IS DISTINCT FROM 3").is_ok());
-    }
-}

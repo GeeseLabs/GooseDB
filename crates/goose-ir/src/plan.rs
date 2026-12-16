@@ -87,6 +87,53 @@ impl SinkFormat {
         Ok(Self::Custom(Arc::from(name)))
     }
 
+    pub fn infer_from_path(target_path: &str) -> Self {
+        let clean = target_path
+            .trim()
+            .trim_end_matches('/')
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("");
+        let ext = clean.rsplit('.').next().unwrap_or("");
+        if ext.eq_ignore_ascii_case("jsonl") || ext.eq_ignore_ascii_case("ndjson") {
+            Self::Jsonl
+        } else if ext.eq_ignore_ascii_case("goose") {
+            Self::Goose
+        } else if ext.eq_ignore_ascii_case("csv") {
+            Self::Csv
+        } else {
+            Self::Parquet
+        }
+    }
+
+    pub fn supports_column_options(&self) -> bool {
+        !matches!(self, Self::Csv | Self::Jsonl | Self::Memory)
+    }
+
+    pub fn validate_persistent_target(
+        &self,
+        target: &str,
+        has_partitions: bool,
+    ) -> Result<(), IrError> {
+        if *self == Self::Memory {
+            return Err(IrError::invalid_sql(
+                "Use CREATE TEMP TABLE for in-memory tables",
+            ));
+        }
+        if *self == Self::Goose {
+            if has_partitions {
+                return Err(IrError::invalid_sql(
+                    "PARTITIONED BY is unsupported for Goose tables",
+                ));
+            }
+        } else if Self::infer_from_path(target) == Self::Goose {
+            return Err(IrError::invalid_sql(
+                "A .goose target requires FORMAT GOOSE. Specify a different LOCATION for other formats",
+            ));
+        }
+        Ok(())
+    }
+
     fn builtin_name(name: &str) -> Option<Self> {
         Some(match name {
             "parquet" => Self::Parquet,
@@ -387,6 +434,26 @@ impl SinkOptions {
     pub const MAX_FORMAT_OPTION_VALUE_BYTES: usize = 64 * 1024;
     pub const MAX_FORMAT_OPTION_TOTAL_BYTES: usize = 1024 * 1024;
 
+    pub fn validate_iceberg_format_version(version: u64) -> Result<u8, IrError> {
+        if version != 2 && version != 3 {
+            return Err(IrError::invalid_sql(format!(
+                "Unsupported Iceberg format_version '{version}'; expected 2 or 3"
+            )));
+        }
+        Ok(version as u8)
+    }
+
+    pub fn validate_iceberg_data_format(raw: &str) -> Result<String, IrError> {
+        let folded = raw.trim().to_ascii_lowercase();
+        if folded != "parquet" && folded != "goose" {
+            return Err(IrError::invalid_sql(format!(
+                "Unsupported Iceberg write.format.default '{}'; expected 'parquet' or 'goose'",
+                raw.trim()
+            )));
+        }
+        Ok(folded)
+    }
+
     pub fn validate_format_options(&self, format: &SinkFormat) -> Result<(), IrError> {
         if self.format_options.is_empty() {
             return Ok(());
@@ -398,14 +465,7 @@ impl SinkOptions {
                         "Unsupported Iceberg format option '{key}'"
                     )));
                 }
-                if !value.trim().eq_ignore_ascii_case("parquet")
-                    && !value.trim().eq_ignore_ascii_case("goose")
-                {
-                    return Err(IrError::invalid_sql(format!(
-                        "Unsupported Iceberg write.format.default '{}'; expected 'parquet' or 'goose'",
-                        value.trim()
-                    )));
-                }
+                Self::validate_iceberg_data_format(value)?;
             }
             return Ok(());
         }
@@ -459,6 +519,10 @@ pub struct SinkSpec {
 }
 
 impl SinkSpec {
+    pub fn memory_location(table_name: &str) -> String {
+        format!("memory://{table_name}")
+    }
+
     pub fn new(
         target_path: impl Into<String>,
         format: SinkFormat,

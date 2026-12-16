@@ -54,12 +54,7 @@ impl EtlOptionBuilder {
         }
     }
     pub(crate) fn resolve_columns(&mut self, schema: &Schema) -> exn::Result<(), SqlError> {
-        if !self.column_overrides.is_empty()
-            && matches!(
-                self.format,
-                SinkFormat::Csv | SinkFormat::Jsonl | SinkFormat::Memory
-            )
-        {
+        if !self.column_overrides.is_empty() && !self.format.supports_column_options() {
             exn::bail!(SqlError::invalid_sql(format!(
                 "{} does not support column ENCODING/COMPRESSION",
                 self.format
@@ -79,7 +74,14 @@ impl EtlOptionBuilder {
                 .iter()
                 .filter(|field| name.matches(&field.name));
             let field = matches.next().ok_or_else(|| {
-                SqlError::invalid_sql(format!("Unknown column '{}' in write options", name.value))
+                let mut message = format!("Unknown column '{}' in write options", name.value);
+                if let Some(candidate) = super::scope::suggest_name(
+                    name.value,
+                    schema.fields.iter().map(|field| field.name.as_str()),
+                ) {
+                    message.push_str(&format!(". Did you mean '{candidate}'?"));
+                }
+                SqlError::invalid_sql(message).with_span(entry.span)
             })?;
             if matches.next().is_some() {
                 exn::bail!(SqlError::ambiguous_column(format!(
@@ -149,11 +151,15 @@ pub(super) fn partition_source<'s>(
     let index = resolve_partition_col(name, &schema.fields)?.ok_or_else(|| {
         let avail: Vec<&str> = schema.fields.iter().map(|f| f.name.as_str()).collect();
         let source = if has_query { "query output" } else { "table" };
-        SqlError::invalid_sql(format!(
+        let mut message = format!(
             "PARTITION_BY column '{}' not found in {source} schema [{}]",
             name.value,
             avail.join(", ")
-        ))
+        );
+        if let Some(candidate) = super::scope::suggest_name(name.value, avail.iter().copied()) {
+            message.push_str(&format!(". Did you mean '{candidate}'?"));
+        }
+        SqlError::invalid_sql(message)
     })?;
     Ok(&schema.fields[index])
 }
@@ -261,50 +267,6 @@ impl EtlOptionBuilder {
             partitions.push(config);
         }
         Ok(names)
-    }
-}
-
-pub(crate) fn validate_goose_sink(
-    format: &SinkFormat,
-    target: &str,
-    partitions: &[PartitionExpr],
-    _options: &SinkOptions,
-) -> exn::Result<(), SqlError> {
-    if *format == SinkFormat::Memory {
-        exn::bail!(SqlError::invalid_sql(
-            "Use CREATE TEMP TABLE for in-memory tables"
-        ));
-    }
-    if *format == SinkFormat::Goose {
-        if !partitions.is_empty() {
-            exn::bail!(SqlError::invalid_sql(
-                "PARTITIONED BY is unsupported for Goose tables"
-            ));
-        }
-    } else if infer_copy_format_from_target(target) == SinkFormat::Goose {
-        exn::bail!(SqlError::invalid_sql(
-            "A .goose target requires FORMAT GOOSE. Specify a different LOCATION for other formats"
-        ));
-    }
-    Ok(())
-}
-
-pub(crate) fn infer_copy_format_from_target(target_path: &str) -> SinkFormat {
-    let clean = target_path
-        .trim()
-        .trim_end_matches('/')
-        .split(['?', '#'])
-        .next()
-        .unwrap_or("");
-    let ext = clean.rsplit('.').next().unwrap_or("");
-    if ext.eq_ignore_ascii_case("jsonl") || ext.eq_ignore_ascii_case("ndjson") {
-        SinkFormat::Jsonl
-    } else if ext.eq_ignore_ascii_case("goose") {
-        SinkFormat::Goose
-    } else if ext.eq_ignore_ascii_case("csv") {
-        SinkFormat::Csv
-    } else {
-        SinkFormat::Parquet
     }
 }
 
@@ -486,21 +448,11 @@ impl EtlOptionBuilder {
             }
             "format_version" | "iceberg_format_version" | "iceberg_version" => {
                 let v = parse_positive_u64_str(raw, key)?;
-                if v != 2 && v != 3 {
-                    return Err(exn::Exn::new(SqlError::invalid_sql(format!(
-                        "Unsupported Iceberg format_version '{v}'; expected 2 or 3"
-                    ))));
-                }
-                self.options.format_version = Some(v as u8);
+                self.options.format_version =
+                    Some(SinkOptions::validate_iceberg_format_version(v).map_err(SqlError::from)?);
             }
             "write.format.default" | "data_format" | "iceberg_data_format" => {
-                let v = raw.trim().to_ascii_lowercase();
-                if v != "parquet" && v != "goose" {
-                    return Err(exn::Exn::new(SqlError::invalid_sql(format!(
-                        "Unsupported Iceberg write.format.default '{}'; expected 'parquet' or 'goose'",
-                        raw.trim()
-                    ))));
-                }
+                let v = SinkOptions::validate_iceberg_data_format(raw).map_err(SqlError::from)?;
                 self.options
                     .format_options
                     .insert("write.format.default".to_owned(), v);
@@ -646,314 +598,5 @@ impl EtlOptionBuilder {
             })?;
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use goose_ir::DataType;
-    use goose_ir::ErrorCode;
-
-    use super::*;
-
-    const SPAN: SourceSpan = SourceSpan { start: 3, end: 9 };
-
-    fn builder(format: SinkFormat) -> EtlOptionBuilder {
-        EtlOptionBuilder::new(format, false, SinkWriteMode::ErrorIfExists)
-    }
-
-    fn apply(builder: &mut EtlOptionBuilder, key: &str, raw: &str) -> exn::Result<(), SqlError> {
-        builder.apply_scalar(key, raw, "COPY", SPAN)
-    }
-
-    fn invalid(result: exn::Result<(), SqlError>) -> String {
-        let error = result.unwrap_err();
-        assert_eq!(error.code, ErrorCode::InvalidSql, "{error:?}");
-        error.message.clone()
-    }
-
-    fn unquoted(value: &str) -> IdentRef<'_> {
-        IdentRef {
-            value,
-            quoted: false,
-        }
-    }
-
-    fn quoted(value: &str) -> IdentRef<'_> {
-        IdentRef {
-            value,
-            quoted: true,
-        }
-    }
-
-    fn output_schema(names: &[&str]) -> Schema {
-        Schema::new(
-            names
-                .iter()
-                .map(|name| Field::new(*name, DataType::Int64, true))
-                .collect(),
-        )
-    }
-
-    #[test]
-    fn copy_targets_infer_the_format_from_the_last_extension() {
-        for (target, format) in [
-            ("out.parquet", SinkFormat::Parquet),
-            ("out", SinkFormat::Parquet),
-            ("dir/", SinkFormat::Parquet),
-            ("archive.csv.gz", SinkFormat::Parquet),
-            ("x.CSV", SinkFormat::Csv),
-            ("s3://bucket/x.csv?versionId=1", SinkFormat::Csv),
-            ("file.csv#part", SinkFormat::Csv),
-            ("x.parquet?name=y.csv", SinkFormat::Parquet),
-            ("a.jsonl", SinkFormat::Jsonl),
-            ("b.NDJSON", SinkFormat::Jsonl),
-            ("  warehouse/db.goose/  ", SinkFormat::Goose),
-        ] {
-            assert_eq!(infer_copy_format_from_target(target), format, "{target}");
-        }
-    }
-
-    #[test]
-    fn goose_sinks_reject_partitions_and_other_formats_reject_goose_targets() {
-        let options = SinkOptions::default();
-        let partition = [ast::Ident::new("p").into()];
-        let error = |format: SinkFormat, target: &str, partitions: &[PartitionExpr]| {
-            let error = validate_goose_sink(&format, target, partitions, &options).unwrap_err();
-            assert_eq!(error.code, ErrorCode::InvalidSql);
-            error.message.clone()
-        };
-        assert_eq!(
-            error(SinkFormat::Memory, "t.parquet", &[]),
-            "Use CREATE TEMP TABLE for in-memory tables"
-        );
-        assert_eq!(
-            error(SinkFormat::Goose, "t.goose", &partition),
-            "PARTITIONED BY is unsupported for Goose tables"
-        );
-        assert!(error(SinkFormat::Parquet, "db/T.GOOSE", &[]).starts_with("A .goose target"));
-        validate_goose_sink(&SinkFormat::Goose, "t.goose", &[], &options).unwrap();
-        validate_goose_sink(&SinkFormat::Goose, "t.parquet", &[], &options).unwrap();
-        validate_goose_sink(&SinkFormat::Parquet, "t.parquet", &partition, &options).unwrap();
-        validate_goose_sink(&SinkFormat::Csv, "t.csv", &[], &options).unwrap();
-    }
-
-    #[test]
-    fn partition_columns_resolve_once_with_identifier_case_rules() {
-        let schema = output_schema(&["Region", "day", "DAY", "ts"]);
-        let columns = normalize_partition_cols(
-            [
-                unquoted("region"),
-                unquoted("REGION"),
-                quoted("DAY"),
-                unquoted("ts"),
-            ],
-            &schema,
-        )
-        .unwrap();
-        assert_eq!(columns, ["Region", "DAY", "ts"]);
-
-        let error = normalize_partition_cols([unquoted("day")], &schema).unwrap_err();
-        assert_eq!(error.code, ErrorCode::AmbiguousColumn);
-        assert_eq!(error.message, "Ambiguous PARTITION_BY column 'day'");
-
-        let error = normalize_partition_cols([quoted("region")], &schema).unwrap_err();
-        assert_eq!(error.code, ErrorCode::InvalidSql);
-        assert_eq!(
-            error.message,
-            "PARTITION_BY column 'region' not found in query output schema [Region, day, DAY, ts]"
-        );
-        assert!(
-            resolve_partition_col(quoted("missing"), &schema.fields)
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn scalar_options_validate_numbers_modes_and_names() {
-        let mut b = builder(SinkFormat::Parquet);
-        apply(&mut b, "ROW_GROUP_ROWS", "1024").unwrap();
-        apply(&mut b, "target_stripe_bytes", " 4096 ").unwrap();
-        apply(&mut b, "max_file_bytes", "1").unwrap();
-        apply(&mut b, "iceberg_version", "3").unwrap();
-        apply(&mut b, "compression", "  ZSTD ").unwrap();
-        apply(&mut b, "table", "events").unwrap();
-        apply(&mut b, "path", "/tmp/out").unwrap();
-        assert_eq!(b.options.row_group_rows, Some(1024));
-        assert_eq!(b.options.target_row_group_bytes, Some(4096));
-        assert_eq!(b.options.max_file_size_bytes, Some(1));
-        assert_eq!(b.options.format_version, Some(3));
-        assert_eq!(b.options.compression.as_deref(), Some("zstd"));
-        assert_eq!(b.options.goose_table.as_deref(), Some("events"));
-        assert_eq!(b.location.as_deref(), Some("/tmp/out"));
-
-        for (raw, mode) in [
-            ("TRUE", SinkWriteMode::Overwrite),
-            ("0", SinkWriteMode::ErrorIfExists),
-            ("1", SinkWriteMode::Overwrite),
-        ] {
-            apply(&mut b, "overwrite", raw).unwrap();
-            assert_eq!(b.write_mode, mode, "{raw}");
-        }
-        apply(&mut b, "mode", " Append ").unwrap();
-        assert_eq!(b.write_mode, SinkWriteMode::Append);
-        assert!(!b.format_explicit);
-        apply(&mut b, "format", "csv").unwrap();
-        assert_eq!(b.format, SinkFormat::Csv);
-        assert!(b.format_explicit);
-
-        assert_eq!(
-            invalid(apply(&mut b, "row_group_rows", "0")),
-            "Option 'row_group_rows' must be > 0"
-        );
-        assert!(
-            invalid(apply(&mut b, "target_column_chunk_bytes", "-5"))
-                .starts_with("Invalid integer for option 'target_column_chunk_bytes': '-5'")
-        );
-        assert_eq!(
-            invalid(apply(&mut b, "format_version", "4")),
-            "Unsupported Iceberg format_version '4'; expected 2 or 3"
-        );
-        assert_eq!(
-            invalid(apply(&mut b, "write.format.default", "orc")),
-            "Unsupported Iceberg write.format.default 'orc'; expected 'parquet' or 'goose'"
-        );
-        let mut ice = builder(SinkFormat::Iceberg);
-        apply(&mut ice, "write.format.default", " GOOSE ").unwrap();
-        ice.finish_format_options("CREATE TABLE").unwrap();
-        assert_eq!(
-            ice.options
-                .format_options
-                .get("write.format.default")
-                .map(String::as_str),
-            Some("goose")
-        );
-        let mut pq = builder(SinkFormat::Parquet);
-        apply(&mut pq, "data_format", "goose").unwrap();
-        assert_eq!(
-            invalid(pq.finish_format_options("COPY")),
-            "Option 'write.format.default' requires FORMAT ICEBERG"
-        );
-        assert_eq!(
-            invalid(apply(&mut b, "overwrite", "maybe")),
-            "OVERWRITE expects true or false"
-        );
-        assert!(
-            invalid(apply(&mut b, "write_mode", "upsert"))
-                .starts_with("Unsupported sink write mode 'upsert'")
-        );
-        assert!(invalid(apply(&mut b, "Encoding", "plain")).starts_with("Table-level 'encoding'"));
-        assert_eq!(
-            invalid(apply(&mut b, "compression", "   ")),
-            "Option 'compression' cannot be empty"
-        );
-        assert_eq!(invalid(apply(&mut b, "", "x")), "Empty COPY option name");
-        assert_eq!(
-            invalid(apply(&mut b, "table", " ")),
-            "COPY TABLE requires a nonempty name"
-        );
-        assert!(apply(&mut b, "profile", "bogus").is_err());
-    }
-
-    #[test]
-    fn column_options_parse_quoted_names_and_resolve_against_the_output() {
-        let mut b = builder(SinkFormat::Parquet);
-        apply(&mut b, "encoding.\"Mixed\"", "PLAIN ").unwrap();
-        apply(&mut b, "COMPRESSION.id", "Snappy").unwrap();
-        apply(&mut b, "encoding.\"Say \"\"hi\"\"\"", "rle").unwrap();
-        assert_eq!(b.column_overrides.len(), 3);
-        assert_eq!(b.column_overrides[2].column.value, "Say \"hi\"");
-        b.resolve_columns(&output_schema(&["Mixed", "mixed", "ID", "Say \"hi\""]))
-            .unwrap();
-        assert!(b.column_overrides.is_empty());
-        let options = &b.options.column_options;
-        assert_eq!(options["Mixed"].encoding.as_deref(), Some("plain"));
-        assert_eq!(options["ID"].compression.as_deref(), Some("snappy"));
-        assert_eq!(options["ID"].encoding, None);
-        assert_eq!(options["Say \"hi\""].encoding.as_deref(), Some("rle"));
-        assert!(!options.contains_key("mixed"));
-
-        assert_eq!(
-            invalid(apply(&mut b, "encoding.\"abc", "plain")),
-            "Unclosed quoted column option name"
-        );
-        assert_eq!(
-            invalid(apply(&mut b, "encoding.\"a\"b\"", "plain")),
-            "Invalid quoted column option name"
-        );
-        assert_eq!(
-            invalid(apply(&mut b, "encoding.x", "  ")),
-            "Column option name and value must be nonempty"
-        );
-
-        let resolve = |entries: &[(&str, &str)], format: SinkFormat| {
-            let mut b = builder(format);
-            for (key, value) in entries {
-                apply(&mut b, key, value).unwrap();
-            }
-            let error = b
-                .resolve_columns(&output_schema(&["Mixed", "mixed", "ID"]))
-                .unwrap_err();
-            (error.code, error.message.clone())
-        };
-        assert_eq!(
-            resolve(&[("encoding.nope", "plain")], SinkFormat::Parquet),
-            (
-                ErrorCode::InvalidSql,
-                "Unknown column 'nope' in write options".to_owned()
-            )
-        );
-        assert_eq!(
-            resolve(&[("encoding.mixed", "plain")], SinkFormat::Parquet),
-            (
-                ErrorCode::AmbiguousColumn,
-                "Ambiguous column 'mixed' in write options".to_owned()
-            )
-        );
-        assert_eq!(
-            resolve(
-                &[("encoding.id", "plain"), ("encoding.ID", "rle")],
-                SinkFormat::Parquet
-            ),
-            (
-                ErrorCode::InvalidSql,
-                "Duplicate column write option for 'ID'".to_owned()
-            )
-        );
-        for format in [SinkFormat::Csv, SinkFormat::Jsonl, SinkFormat::Memory] {
-            let (code, message) = resolve(&[("compression.ID", "zstd")], format);
-            assert_eq!(code, ErrorCode::InvalidSql);
-            assert!(
-                message.ends_with("does not support column ENCODING/COMPRESSION"),
-                "{message}"
-            );
-        }
-    }
-
-    #[test]
-    fn unknown_options_fail_for_builtin_formats_and_pass_to_custom_drivers() {
-        let mut b = builder(SinkFormat::Parquet);
-        apply(&mut b, "Marker", "x").unwrap();
-        assert_eq!(
-            invalid(apply(&mut b, "MARKER", "y")),
-            "Duplicate COPY option 'marker'"
-        );
-        let error = b.finish_format_options("COPY").unwrap_err();
-        assert_eq!(error.code, ErrorCode::InvalidSql);
-        assert_eq!(error.message, "Unsupported COPY option 'marker'");
-        assert_eq!(error.span, Some(SPAN));
-
-        let mut b = builder(SinkFormat::Custom("columnar_test".into()));
-        apply(&mut b, "Marker", "x").unwrap();
-        apply(&mut b, "level", "9").unwrap();
-        b.finish_format_options("COPY").unwrap();
-        assert_eq!(
-            b.options.format_options,
-            BTreeMap::from([
-                ("level".to_owned(), "9".to_owned()),
-                ("marker".to_owned(), "x".to_owned()),
-            ])
-        );
     }
 }

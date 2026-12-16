@@ -25,8 +25,10 @@ use goose_ir::TableScanSpec;
 use goose_ir::col_ref;
 use goose_ir::next_column_id;
 
+use super::ResolvedTableSource;
 use super::SchemaProvider;
 use super::SqlBinder;
+use super::TableFunctionSpec;
 use super::declared_name;
 use super::expr::SelectAliases;
 use super::expr::object_name_str;
@@ -45,11 +47,11 @@ use crate::syntax::ast::Value;
 use crate::syntax::ast::{self};
 
 impl SqlBinder<'_> {
-    fn range_scan_uri(
+    fn bind_range_table_function(
         &self,
         kind: &str,
         args: &[ast::FunctionArg],
-    ) -> exn::Result<String, SqlError> {
+    ) -> exn::Result<TableFunctionSpec, SqlError> {
         if args.is_empty() || args.len() > 3 {
             exn::bail!(SqlError::invalid_sql(format!(
                 "{kind}() requires one to three arguments"
@@ -157,12 +159,13 @@ impl SqlBinder<'_> {
         if step == 0 {
             exn::bail!(SqlError::invalid_sql("Range step must be nonzero"));
         }
-        let mut uri = format!("goose_scan://{kind}?start={start}&stop={stop}&step={step}");
-        if let Some(unit) = unit {
-            uri.push_str("&unit=");
-            uri.push_str(&unit);
-        }
-        Ok(uri)
+        Ok(TableFunctionSpec::Range {
+            inclusive: kind == "generate_series",
+            start,
+            stop,
+            step,
+            unit,
+        })
     }
 
     pub(super) fn unnest_field(&mut self, input: &Schema) -> Field {
@@ -290,6 +293,31 @@ impl SqlBinder<'_> {
             plan
         };
         Ok((plan, scope))
+    }
+
+    fn bind_resolved_source_scan(
+        &self,
+        resolved: ResolvedTableSource,
+        alias: Option<&ast::TableAlias>,
+        qualifier: String,
+    ) -> exn::Result<(LogicalPlan, BindScope), SqlError> {
+        let visible_len = resolved.schema.len();
+        let schema = resolved.scan_schema.with_global_ids();
+        let aliases = alias.map_or(&[][..], |a| a.columns.as_slice());
+        validate_column_aliases(aliases, visible_len)?;
+        let scan = LogicalPlan::TableScan(TableScanSpec::new(resolved.table_name, schema));
+        let scan = rename_table_columns(scan, aliases)?;
+        let (plan, qualifier) = if let Some(alias) = alias {
+            let name = declared_name(&alias.name);
+            (apply_relation_alias(scan, &name), name)
+        } else {
+            (scan, qualifier)
+        };
+        let schema = plan.schema();
+        Ok((
+            plan,
+            BindScope::from_scan_schema(Some(qualifier), &schema, visible_len),
+        ))
     }
 
     fn bind_source_scan(
@@ -582,45 +610,49 @@ impl SqlBinder<'_> {
                     }
                     let table = self.resolve_table_reference(&name)?;
                     let id = extract_table_fn_int_arg(id, &func_name, "snapshot_id")?;
-                    let uri = format!(
-                        "goose_scan://iceberg_snapshot?uri={}&snapshot_id={id}",
-                        percent_encode_scan_param(&table)
-                    );
-                    let schema = self.provider.table_schema_checked(&uri)?.ok_or_else(|| {
-                        SqlError::table_not_found(self.provider.missing_table_message(&table))
-                    })?;
-                    return self.bind_source_scan(
-                        uri,
-                        schema.len(),
+                    let spec = TableFunctionSpec::IcebergSnapshot {
+                        table: table.clone(),
+                        snapshot_id: id,
+                    };
+                    let resolved =
+                        self.provider
+                            .resolve_table_function(&spec)?
+                            .ok_or_else(|| {
+                                SqlError::table_not_found(
+                                    self.provider.missing_table_message(&table),
+                                )
+                            })?;
+                    return self.bind_resolved_source_scan(
+                        resolved,
                         alias.as_ref(),
                         name.0.last().map(declared_name).unwrap_or(table),
                     );
                 }
                 let is_range = matches!(func_name.as_str(), "range" | "generate_series");
                 let is_sample = sample::is_sample_table_function(&func_name);
-                let canonical_uri = if is_range || is_sample {
+                let spec = if is_range || is_sample {
                     if !matches!(ident_parts(name).as_slice(), [part] if !part.quoted) {
                         exn::bail!(SqlError::invalid_sql(format!(
                             "Unsupported table function '{name}'"
                         )));
                     }
                     if is_range {
-                        self.range_scan_uri(&func_name, &table_args.args)?
+                        self.bind_range_table_function(&func_name, &table_args.args)?
                     } else {
-                        sample::sample_scan_uri(&func_name, &table_args.args)?
+                        sample::bind_sample_table_function(&func_name, &table_args.args)?
                     }
                 } else {
-                    build_table_function_scan_uri(self.provider, &func_name, &table_args.args)?
+                    bind_file_table_function(self.provider, &func_name, &table_args.args)?
                 };
-                let schema = self
+                let resolved = self
                     .provider
-                    .table_schema_checked(&canonical_uri)?
+                    .resolve_table_function(&spec)?
                     .ok_or_else(|| {
                         SqlError::table_not_found(format!(
-                            "Table function '{func_name}' could not resolve source '{canonical_uri}'"
+                            "Table function '{func_name}' could not resolve source"
                         ))
                     })?;
-                self.bind_source_scan(canonical_uri, schema.len(), alias.as_ref(), func_name)
+                self.bind_resolved_source_scan(resolved, alias.as_ref(), func_name)
             }
             TableFactor::Table {
                 name,
@@ -691,19 +723,11 @@ impl SqlBinder<'_> {
                         .as_deref()
                         .filter(|_| parts.len() == 1)
                         .ok_or_else(missing)?;
-                    if !self
+                    let resolved = self
                         .provider
-                        .sample_dataset_tables(dataset)?
-                        .is_some_and(|tables| tables.contains(&lower.as_str()))
-                    {
-                        exn::bail!(missing());
-                    }
-                    let name = format!("sample.{dataset}.{lower}");
-                    let schema = self
-                        .provider
-                        .table_schema_checked(&name)?
+                        .resolve_sample_fallback_table(dataset, &lower)?
                         .ok_or_else(missing)?;
-                    return self.bind_source_scan(name, schema.len(), alias.as_ref(), lower);
+                    return self.bind_resolved_source_scan(resolved, alias.as_ref(), lower);
                 };
                 let folded = resolved_name != raw_name;
                 if folded {
@@ -822,21 +846,6 @@ fn apply_relation_alias(mut plan: LogicalPlan, alias: &str) -> LogicalPlan {
     plan
 }
 
-fn percent_encode_scan_param(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for b in raw.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
-                out.push(b as char);
-            }
-            _ => {
-                out.push_str(&format!("%{b:02X}"));
-            }
-        }
-    }
-    out
-}
-
 fn extract_table_fn_string_arg(expr: &SqlExpr, func_name: &str) -> exn::Result<String, SqlError> {
     match &expr.kind {
         ExprKind::Value(v) => match &v.value {
@@ -919,32 +928,26 @@ fn text_option_string<'a>(expr: &'a SqlExpr, key: &str) -> exn::Result<&'a str, 
     )))
 }
 
-pub(super) fn custom_scan_uri(
+pub(super) fn custom_format_spec(
     driver: &str,
     location: &str,
-    options: &BTreeMap<String, String>,
-) -> exn::Result<String, SqlError> {
+    options: BTreeMap<String, String>,
+) -> exn::Result<TableFunctionSpec, SqlError> {
     if options.contains_key("uri") || options.contains_key("") {
         exn::bail!(SqlError::invalid_sql("Invalid custom scan option name"));
     }
-    let mut out = format!(
-        "goose_scan://{driver}?uri={}",
-        percent_encode_scan_param(location)
-    );
-    for (name, value) in options {
-        out.push('&');
-        out.push_str(&percent_encode_scan_param(name));
-        out.push('=');
-        out.push_str(&percent_encode_scan_param(value));
-    }
-    Ok(out)
+    Ok(TableFunctionSpec::CustomFormat {
+        driver: driver.to_owned(),
+        location: location.to_owned(),
+        options,
+    })
 }
 
-fn build_table_function_scan_uri(
+fn bind_file_table_function(
     provider: &dyn SchemaProvider,
     func_name: &str,
     args: &[ast::FunctionArg],
-) -> exn::Result<String, SqlError> {
+) -> exn::Result<TableFunctionSpec, SqlError> {
     let mut custom = false;
     let kind = match func_name {
         "read_parquet" => "parquet",
@@ -1125,19 +1128,14 @@ fn build_table_function_scan_uri(
         SqlError::invalid_sql(format!("{func_name}() requires a path or URI argument"))
     })?;
     if custom {
-        return custom_scan_uri(kind, &uri, &custom_options);
+        return custom_format_spec(kind, &uri, custom_options);
     }
-    let mut out = format!(
-        "goose_scan://{kind}?uri={}",
-        percent_encode_scan_param(&uri)
-    );
-    if let Some(s) = snapshot_id {
-        out.push_str(&format!("&snapshot_id={s}"));
-    }
-    for (key, value) in options {
-        out.push_str(&format!("&{key}={}", percent_encode_scan_param(&value)));
-    }
-    Ok(out)
+    Ok(TableFunctionSpec::File {
+        format: kind.to_owned(),
+        location: uri,
+        snapshot_id,
+        options,
+    })
 }
 
 /// A column alias list may rename a prefix of the relation's columns, each to a distinct name.

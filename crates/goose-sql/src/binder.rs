@@ -30,8 +30,7 @@ mod sample;
 mod sample_options;
 mod scan;
 mod scope;
-#[cfg(test)]
-mod test_support;
+mod table_source;
 
 pub use catalog::ContextOptions;
 pub use catalog::ContextStatement;
@@ -45,6 +44,10 @@ pub use guardrails::validate_read_only_sql;
 pub use sample::load_sample_result_schema;
 pub use sample_options::SampleLoadSpec;
 use scope::BindScope;
+pub use scope::suggest_name;
+pub use table_source::ResolvedTableSource;
+pub use table_source::SampleCatalogKind;
+pub use table_source::TableFunctionSpec;
 
 use crate::error::SqlError;
 use crate::syntax::ast::Statement;
@@ -176,6 +179,30 @@ pub trait SchemaProvider {
     /// Returns the columns that may be addressed by an explicit scan projection.
     fn table_scan_schema_checked(&self, name: &str) -> exn::Result<Option<Schema>, SqlError> {
         self.table_schema_checked(name)
+    }
+
+    /// Resolves a structured SQL table-function or snapshot scan into its canonical
+    /// scan key and visible/full schemas without exposing transport URI encoding to the binder.
+    fn resolve_table_function(
+        &self,
+        _spec: &TableFunctionSpec,
+    ) -> exn::Result<Option<ResolvedTableSource>, SqlError> {
+        Ok(None)
+    }
+
+    /// Resolves an unqualified table reference inside a built-in sample query against the
+    /// provider's sample dataset catalog when no local table or view shadows it.
+    fn resolve_sample_fallback_table(
+        &self,
+        _dataset: &str,
+        _table: &str,
+    ) -> exn::Result<Option<ResolvedTableSource>, SqlError> {
+        Ok(None)
+    }
+
+    /// Returns the storage location used for session-local temporary in-memory tables.
+    fn temporary_table_location(&self, name: &str) -> String {
+        goose_ir::SinkSpec::memory_location(name)
     }
 
     /// Expand catalog views after binding, sharing the statement clock across definitions.

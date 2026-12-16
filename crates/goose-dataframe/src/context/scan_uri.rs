@@ -210,6 +210,14 @@ impl SessionContext {
         self.adhoc_sources.write().clear();
     }
 
+    /// Returns the canonical `goose_scan://` source key used to cache and execute a
+    /// structured SQL table function inside this session.
+    pub fn table_function_source_key(
+        spec: &goose_sql::TableFunctionSpec,
+    ) -> exn::Result<String, goose_io::IoError> {
+        encode_table_function_uri(spec)
+    }
+
     /// Returns the registered catalog merged with any ad-hoc URI table sources opened during
     /// SQL binding (e.g. `SELECT * FROM 's3://bucket/file.parquet'`).
     pub fn effective_catalog(&self) -> HashMap<String, Arc<dyn TableSource>> {
@@ -219,6 +227,126 @@ impl SessionContext {
             merged.entry(k.clone()).or_insert_with(|| Arc::clone(v));
         }
         merged
+    }
+}
+
+fn encode_sql_scan_param(raw: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
+                out.push(b as char);
+            }
+            _ => {
+                write!(out, "%{b:02X}").expect("writing to a string cannot fail");
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn encode_table_function_uri(
+    spec: &goose_sql::TableFunctionSpec,
+) -> exn::Result<String, goose_io::IoError> {
+    use std::fmt::Write;
+
+    use goose_sql::SampleCatalogKind;
+    use goose_sql::TableFunctionSpec;
+
+    match spec {
+        TableFunctionSpec::Range {
+            inclusive,
+            start,
+            stop,
+            step,
+            unit,
+        } => {
+            let kind = if *inclusive {
+                "generate_series"
+            } else {
+                "range"
+            };
+            let mut uri = format!("goose_scan://{kind}?start={start}&stop={stop}&step={step}");
+            if let Some(unit) = unit {
+                uri.push_str("&unit=");
+                uri.push_str(unit);
+            }
+            Ok(uri)
+        }
+        TableFunctionSpec::Sample {
+            dataset,
+            table,
+            scale_factor,
+            seed,
+        } => {
+            let mut uri = format!("goose_scan://sample?dataset={dataset}&table={table}");
+            if let Some(sf) = scale_factor {
+                write!(uri, "&sf={sf}").expect("writing to a string cannot fail");
+            }
+            if let Some(seed) = seed {
+                write!(uri, "&seed={seed}").expect("writing to a string cannot fail");
+            }
+            Ok(uri)
+        }
+        TableFunctionSpec::SampleCatalog(kind) => Ok(match kind {
+            SampleCatalogKind::TpchQueries => "goose_scan://tpch_queries?".to_owned(),
+            SampleCatalogKind::SampleDatasets => "goose_scan://sample_datasets?".to_owned(),
+            SampleCatalogKind::SampleQueries { dataset: None } => {
+                "goose_scan://sample_queries?".to_owned()
+            }
+            SampleCatalogKind::SampleQueries {
+                dataset: Some(dataset),
+            } => format!("goose_scan://sample_queries?dataset={dataset}"),
+        }),
+        TableFunctionSpec::IcebergSnapshot { table, snapshot_id } => Ok(format!(
+            "goose_scan://iceberg_snapshot?uri={}&snapshot_id={snapshot_id}",
+            encode_sql_scan_param(table)
+        )),
+        TableFunctionSpec::File {
+            format,
+            location,
+            snapshot_id,
+            options,
+        } => {
+            let mut out = format!(
+                "goose_scan://{format}?uri={}",
+                encode_sql_scan_param(location)
+            );
+            if let Some(id) = snapshot_id {
+                write!(out, "&snapshot_id={id}").expect("writing to a string cannot fail");
+            }
+            for (key, value) in options {
+                write!(out, "&{key}={}", encode_sql_scan_param(value))
+                    .expect("writing to a string cannot fail");
+            }
+            Ok(out)
+        }
+        TableFunctionSpec::CustomFormat {
+            driver,
+            location,
+            options,
+        } => {
+            if options.contains_key("uri") || options.contains_key("") {
+                exn::bail!(goose_io::IoError::invalid_sql(
+                    "Invalid custom scan option name"
+                ));
+            }
+            let mut out = format!(
+                "goose_scan://{driver}?uri={}",
+                encode_sql_scan_param(location)
+            );
+            for (name, value) in options {
+                write!(
+                    out,
+                    "&{}={}",
+                    encode_sql_scan_param(name),
+                    encode_sql_scan_param(value)
+                )
+                .expect("writing to a string cannot fail");
+            }
+            Ok(out)
+        }
     }
 }
 
