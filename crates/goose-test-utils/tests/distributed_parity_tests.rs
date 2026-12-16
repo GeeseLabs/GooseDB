@@ -1557,8 +1557,8 @@ fn shared_distributed_sink_keeps_its_root_and_writes_all_shards() {
     );
     let frame = ctx.fixture_query(&copy).unwrap();
     assert!(matches!(
-        *frame.optimized_plan().unwrap(),
-        goose_ir::LogicalPlan::Sink { .. }
+        *frame.physical_plan().unwrap(),
+        goose_exec::PhysicalPlan::Sink { .. }
     ));
     frame.collect().unwrap();
     ctx.register_parquet("copied", vec![path]).unwrap();

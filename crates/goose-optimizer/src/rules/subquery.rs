@@ -59,7 +59,7 @@ impl OptimizerRule for SubqueryDecorrelation {
         domain::reserve_cte_ids(&plan, &mut rewrite.cte_ids);
         let mut result = rewrite.plan(plan)?;
         if !rewrite.lifted_ctes.is_empty() {
-            result = super::cte::attach_ctes_below_sink(result, rewrite.lifted_ctes);
+            result = super::cte::wrap_or_merge_ctes(result, rewrite.lifted_ctes);
         }
         // Unsupported correlations must fail during planning, including when the outer input is
         // empty.

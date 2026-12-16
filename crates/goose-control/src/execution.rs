@@ -107,7 +107,7 @@ impl PreparedStatement {
         let PreparedStatement::Plan(plan) = self else {
             return false;
         };
-        let LogicalPlan::Sink { spec, .. } = &plan.optimized.plan else {
+        let Some(spec) = &plan.sink else {
             return false;
         };
         spec.table_name.is_some()
@@ -149,10 +149,10 @@ impl ControlPlane {
                 location,
                 ..
             } if *format != SinkFormat::Memory => Some((Some(name.as_str()), location.as_str())),
-            SqlStatement::Query(LogicalPlan::Sink { spec, .. })
+            SqlStatement::Sink { spec, .. }
             | SqlStatement::Explain {
                 analyze: true,
-                plan: LogicalPlan::Sink { spec, .. },
+                sink: Some(spec),
                 ..
             } if spec.format != SinkFormat::Memory => {
                 Some((spec.table_name.as_deref(), spec.target_path.as_str()))
@@ -743,10 +743,16 @@ impl ControlPlane {
             }
             let prepared = {
                 let state = self.catalog.read_state();
-                let plan = table
+                let (plan, sink) = table
                     .plan(&state.session)
                     .map_err(ControlError::from_dataframe)?;
-                self.prepare_logical_plan(plan, None, PlanCapture::None, &state.session)?
+                self.prepare_logical_plan(
+                    plan,
+                    Some(Box::new(sink)),
+                    None,
+                    PlanCapture::None,
+                    &state.session,
+                )?
             };
             let mut route = RoutingMode::LocalScaleUp;
             let executed = self.execute_planned_sql_inner(
@@ -859,16 +865,15 @@ impl ControlPlane {
                 explain: explain_mode,
                 logical_tree,
                 optimized: opt_res,
+                sink,
                 bytes: est_bytes,
                 ..
             } = prepared;
             let dry_run = explain_mode.is_some_and(|o| !o.analyze);
-            let plan = match &opt_res.plan {
-                LogicalPlan::Sink { input, spec } if spec.format == SinkFormat::Memory => {
-                    input.as_ref()
-                }
-                plan => plan,
-            };
+            let plan = &opt_res.plan;
+            let routing_sink = sink
+                .as_deref()
+                .filter(|spec| spec.format != SinkFormat::Memory);
             if max_scan_bytes.is_some_and(|cap| est_bytes > cap) {
                 exn::bail!(ControlError::new(
                     ErrorCode::InvalidSql,
@@ -879,7 +884,9 @@ impl ControlPlane {
                 ));
             }
             if self.mode == "serve"
-                && matches!(&opt_res.plan, LogicalPlan::Sink { spec, .. } if spec.format == SinkFormat::Memory)
+                && sink
+                    .as_ref()
+                    .is_some_and(|spec| spec.format == SinkFormat::Memory)
                 && !dry_run
             {
                 exn::bail!(stateless_temp_error());
@@ -888,13 +895,20 @@ impl ControlPlane {
             let admission_trace = admission_trace.map(std::cell::RefCell::new);
             let roster = goose_io::execution_log::enabled().then(|| self.cluster.list_workers());
             let (routing_mode, mode) = if dry_run {
-                self.preview_route(plan, est_bytes, state, guard, admission_trace.as_ref())
+                self.preview_route(
+                    plan,
+                    routing_sink,
+                    est_bytes,
+                    state,
+                    guard,
+                    admission_trace.as_ref(),
+                )
             } else {
                 match dispatch {
                     ExecutionDispatch::FixedWorkers { addrs, .. }
                         if !addrs.is_empty()
                             && self.scan_credit_available(addrs)
-                            && state.can_distribute(plan) =>
+                            && state.can_distribute(plan, routing_sink) =>
                     {
                         (
                             RoutingMode::DistributedCluster,
@@ -907,8 +921,14 @@ impl ControlPlane {
                         (RoutingMode::LocalScaleUp, ExecutionMode::Local)
                     }
                     ExecutionDispatch::Auto => {
-                        let (routing, worker_addrs) =
-                            self.choose_routing(plan, est_bytes, state, guard, roster.as_deref());
+                        let (routing, worker_addrs) = self.choose_routing(
+                            plan,
+                            routing_sink,
+                            est_bytes,
+                            state,
+                            guard,
+                            roster.as_deref(),
+                        );
                         let mode = match routing {
                             RoutingMode::LocalScaleUp => ExecutionMode::Local,
                             RoutingMode::DistributedCluster => {
@@ -1013,23 +1033,35 @@ impl ControlPlane {
                 )
                 .map_err(ControlError::from)?;
             let final_search = opt_res.take_join_search();
-            // TEMP planning removes the memory sink. Its original optimized tree
-            // remains observable unless distributed routing replaces the plan.
-            let temp_opt_tree = (logical_tree.is_some()
-                && matches!(&opt_res.plan, LogicalPlan::Sink { spec, .. } if spec.format == SinkFormat::Memory))
-                .then(|| opt_res.plan.explain_tree());
+            // Capture the sink-wrapped optimized tree before splitting TEMP sinks.
+            let temp_opt_tree = logical_tree
+                .is_some()
+                .then(|| {
+                    sink.as_ref()
+                        .map(|spec| spec.explain_node(opt_res.plan.explain_tree()))
+                })
+                .flatten();
             let rbo_trace = if explain_mode.is_some_and(|o| o.verbose) {
                 rbo_trace_to_dtos(&opt_res.trace)
             } else {
                 Vec::new()
             };
-            let out_schema = opt_res.plan.schema();
-            let (plan, temp_sink) = SessionContext::split_temp_sink(opt_res.plan);
-            let (sink_post_commit, sink_runtime_override, staged_commit) =
-                if let LogicalPlan::Sink { ref spec, .. } = plan {
-                    self.check_output(guard, spec.table_name.as_deref(), &spec.target_path)?;
-                    let target_rec = spec
-                        .table_name
+            let out_schema = if sink.is_some() {
+                goose_ir::SinkSpec::output_schema()
+            } else {
+                opt_res.plan.schema()
+            };
+            let plan = opt_res.plan;
+            let (durable_sink, temp_sink) = match sink {
+                Some(spec) if spec.format == SinkFormat::Memory => (None, Some(*spec)),
+                other => (other, None),
+            };
+            let (sink_post_commit, sink_runtime_override, staged_commit) = if let Some(ref spec) =
+                durable_sink
+            {
+                self.check_output(guard, spec.table_name.as_deref(), &spec.target_path)?;
+                let target_rec =
+                    spec.table_name
                         .as_deref()
                         .and_then(|name| state.table_record(name))
                         .or_else(|| {
@@ -1039,52 +1071,51 @@ impl ControlPlane {
                             })?;
                             state.table_record(name)
                         });
-                    let table_creds = target_rec
-                        .map(|record| record.storage_credentials())
-                        .unwrap_or_default();
-                    let effective_creds = if !table_creds.is_empty() {
-                        table_creds
-                    } else {
-                        guard
-                            .credentials_for_sink(&spec.target_path, spec.table_name.as_deref())
-                            .map_err(ControlError::from_io)?
-                    };
-                    let effective_creds =
-                        effective_creds.with_location_policy(guard.location_policy().clone());
-                    let runtime =
-                        goose_io::IoStorageProvider::with_credentials(effective_creds.clone())
-                            .with_spill_dir(self.spill_dir.clone())
-                            .with_format_registry(Arc::clone(guard.format_registry()));
-                    let runtime = guard.configure_sink_runtime(runtime, spec);
-                    let table_name = guard.sink_registration_name(spec);
-                    let mut post =
-                        (table_name.is_some() || spec.format == SinkFormat::Goose).then(|| {
-                            Box::new(SinkRegistration {
-                                table_name: table_name.map(str::to_owned),
-                                target_location: spec.target_path.clone(),
-                                format: spec.format.clone(),
-                                options: spec.options.clone(),
-                                partition_by: spec.partition_by.clone(),
-                                credentials: effective_creds,
-                            })
-                        });
-                    let staged_commit = stage_create.then(|| {
-                        Arc::new(CatalogSinkCommitter {
-                            control: self.clone(),
-                            update: post.take(),
-                            refresh_error: Default::default(),
-                            cancel: cancel.clone(),
+                let table_creds = target_rec
+                    .map(|record| record.storage_credentials())
+                    .unwrap_or_default();
+                let effective_creds = if !table_creds.is_empty() {
+                    table_creds
+                } else {
+                    guard
+                        .credentials_for_sink(&spec.target_path, spec.table_name.as_deref())
+                        .map_err(ControlError::from_io)?
+                };
+                let effective_creds =
+                    effective_creds.with_location_policy(guard.location_policy().clone());
+                let runtime =
+                    goose_io::IoStorageProvider::with_credentials(effective_creds.clone())
+                        .with_spill_dir(self.spill_dir.clone())
+                        .with_format_registry(Arc::clone(guard.format_registry()));
+                let runtime = guard.configure_sink_runtime(runtime, spec);
+                let table_name = guard.sink_registration_name(spec);
+                let mut post =
+                    (table_name.is_some() || spec.format == SinkFormat::Goose).then(|| {
+                        Box::new(SinkRegistration {
+                            table_name: table_name.map(str::to_owned),
+                            target_location: spec.target_path.clone(),
+                            format: spec.format.clone(),
+                            options: spec.options.clone(),
+                            partition_by: spec.partition_by.clone(),
+                            credentials: effective_creds,
                         })
                     });
-                    let runtime: Arc<dyn goose_vector::SinkRuntime> =
-                        Arc::new(match &staged_commit {
-                            Some(commit) => runtime.with_committer(commit.clone()),
-                            None => runtime,
-                        });
-                    (post, Some(runtime), staged_commit)
-                } else {
-                    (None, None, None)
-                };
+                let staged_commit = stage_create.then(|| {
+                    Arc::new(CatalogSinkCommitter {
+                        control: self.clone(),
+                        update: post.take(),
+                        refresh_error: Default::default(),
+                        cancel: cancel.clone(),
+                    })
+                });
+                let runtime: Arc<dyn goose_vector::SinkRuntime> = Arc::new(match &staged_commit {
+                    Some(commit) => runtime.with_committer(commit.clone()),
+                    None => runtime,
+                });
+                (post, Some(runtime), staged_commit)
+            } else {
+                (None, None, None)
+            };
 
             let catalog_snapshot = self.catalog_for_plan(guard, &plan, dry_run)?;
             if matches!(
@@ -1100,12 +1131,21 @@ impl ControlPlane {
             }
 
             let opt_plan = plan;
-            let cardinality = explain_mode
-                .is_some_and(|o| o.analyze)
-                .then(|| goose_exec::CardinalityProfile::new(&opt_plan, guard));
+            let cardinality = explain_mode.is_some_and(|o| o.analyze).then(|| {
+                goose_exec::CardinalityProfile::new_with_sink(
+                    &opt_plan,
+                    durable_sink.is_some(),
+                    guard,
+                )
+            });
             let (phys_plan, choices) =
                 PhysicalPlanner::new_with_stats(&exec_cfg, &catalog_snapshot, Some(guard))
-                    .plan_with_choices(&opt_plan, target_workers, explain_mode.is_some())
+                    .plan_optional_sink_with_choices(
+                        &opt_plan,
+                        durable_sink.as_deref(),
+                        target_workers,
+                        explain_mode.is_some(),
+                    )
                     .map_err(ControlError::from_exec)?;
             self.configure_shuffle(&mut exec_cfg)?;
             exec_cfg.query_deadline = goose_vector::QueryDeadline::current();

@@ -321,7 +321,6 @@ fn label(plan: &LogicalPlan) -> String {
         LogicalPlan::SetOperation { op, .. } => format!("SetOperation({op:?})"),
         LogicalPlan::Union { .. } => "Union".into(),
         LogicalPlan::Values { .. } => "Values".into(),
-        LogicalPlan::Sink { .. } => "Sink".into(),
     }
 }
 
@@ -600,7 +599,7 @@ impl<'a> Verifier<'a> {
                 }
                 Ok(())
             }
-            LogicalPlan::Limit { .. } | LogicalPlan::Sink { .. } => Ok(()),
+            LogicalPlan::Limit { .. } => Ok(()),
             LogicalPlan::SetOperation {
                 inputs, op, schema, ..
             } => {

@@ -37,6 +37,7 @@ impl SessionContext {
         Ok(match statement {
             SqlStatement::Context(statement) => statement.result_schema(),
             SqlStatement::Query(plan) => plan.schema(),
+            SqlStatement::Sink { .. } => goose_ir::SinkSpec::output_schema(),
             SqlStatement::LoadSample(_) => goose_sql::load_sample_result_schema(),
             SqlStatement::Explain { .. } => Schema::new(vec![goose_ir::Field::new(
                 "QUERY PLAN",

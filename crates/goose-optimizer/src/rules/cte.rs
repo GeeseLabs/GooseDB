@@ -69,16 +69,6 @@ pub(super) fn visit_direct_subqueries(plan: &LogicalPlan, f: &mut impl FnMut(&Lo
     });
 }
 
-/// Keep statement sinks at the root when attaching lifted subquery definitions.
-pub(super) fn attach_ctes_below_sink(mut plan: LogicalPlan, ctes: Vec<CteDef>) -> LogicalPlan {
-    if let LogicalPlan::Sink { input, .. } = &mut plan {
-        **input = attach_ctes_below_sink(input.take(), ctes);
-        plan
-    } else {
-        wrap_or_merge_ctes(plan, ctes)
-    }
-}
-
 pub(super) fn wrap_or_merge_ctes(mut plan: LogicalPlan, new_defs: Vec<CteDef>) -> LogicalPlan {
     if let LogicalPlan::WithCtes { ctes, .. } = &mut plan {
         ctes.extend(new_defs);

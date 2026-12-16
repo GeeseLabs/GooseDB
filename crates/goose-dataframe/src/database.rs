@@ -31,7 +31,6 @@ use goose_io::workspace::WorkspaceSpec;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::GlobalContext;
-use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::TenantTag;
@@ -707,9 +706,7 @@ impl Session {
             )));
         }
         let statement = ctx.bound_sql(sql)?;
-        if scoped
-            && !matches!(&statement, SqlStatement::Query(plan) if !matches!(plan, LogicalPlan::Sink { .. }))
-        {
+        if scoped && !matches!(&statement, SqlStatement::Query(_)) {
             exn::bail!(DataFrameError::invalid_sql(
                 "Table bindings apply to a read query"
             ));
@@ -717,9 +714,14 @@ impl Session {
         state.stages.store(1, Ordering::Release);
         state.phase.store(2, Ordering::Release);
         match statement {
-            SqlStatement::Query(plan) if !matches!(plan, LogicalPlan::Sink { .. }) => {
+            SqlStatement::Query(plan) => {
                 drop(shared);
-                let stream = PlannedQuery { ctx, plan }.execute_stream()?;
+                let stream = PlannedQuery {
+                    ctx,
+                    plan,
+                    sink: None,
+                }
+                .execute_stream()?;
                 Ok((stream, None, false))
             }
             statement => {

@@ -92,6 +92,7 @@ impl DynamicPivot {
         Ok(match explain {
             Some(opts) => SqlStatement::Explain {
                 plan,
+                sink: None,
                 analyze: opts.analyze,
                 verbose: opts.verbose,
                 format: opts.format,

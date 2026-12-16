@@ -3852,10 +3852,7 @@ fn partitioned_sink_hashes_rows_by_partition_columns() {
         let mut spec = SinkSpec::new(target, format, SinkWriteMode::Overwrite);
         spec.partition_by = partition_by.iter().map(|c| c.to_string()).collect();
         let plan = PhysicalPlanner::new(&cfg, &catalog)
-            .plan(&L::Sink {
-                input: Box::new(input.clone()),
-                spec,
-            })
+            .plan_sink(input, &spec)
             .unwrap();
         let PhysicalPlan::Sink { input, .. } = plan else {
             panic!("expected sink root")
