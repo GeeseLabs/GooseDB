@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::process::Command;
 
@@ -1821,6 +1822,82 @@ fn test_module_paths(path: &str, source: &str) -> Vec<String> {
     found
 }
 
+fn crate_source_path(path: &str) -> Option<&str> {
+    let (_, relative) = path.strip_prefix("crates/")?.split_once('/')?;
+    relative.strip_prefix("src/")
+}
+
+fn uses_test_cfg(attribute: &[Token<'_>]) -> bool {
+    let [name, open, args @ .., close] = attribute else {
+        return false;
+    };
+    if !matches!(name.text, "cfg" | "cfg_attr") || open.text != "(" || close.text != ")" {
+        return false;
+    }
+    let arguments = cfg_arguments(args);
+    let Some((predicate, attributes)) = arguments.split_first() else {
+        return false;
+    };
+    // Only the first argument is a predicate. Later attributes may have their own conditions.
+    predicate
+        .iter()
+        .enumerate()
+        .any(|(i, token)| token.text == "test" && text_at(predicate, i + 1) != "=")
+        || attributes.iter().any(|attr| uses_test_cfg(attr))
+}
+
+fn check_src_cfg(path: &str, source: &str) -> Result<(), String> {
+    if crate_source_path(path).is_none() {
+        return Ok(());
+    }
+    let tokens = rust_tokens(source, true);
+    for (index, token) in tokens.iter().enumerate() {
+        if token.text != "#" {
+            continue;
+        }
+        let open = index + 1 + usize::from(text_at(&tokens, index + 1) == "!");
+        if text_at(&tokens, open) != "[" {
+            continue;
+        }
+        let end = after_pair(&tokens, open, "[", "]");
+        if end > open + 1 && uses_test_cfg(&tokens[open + 1..end - 1]) {
+            return Err(source_violation(
+                path,
+                source,
+                token.offset,
+                r#"move unit tests to the crate's tests/ directory and gate test helpers with #[cfg(feature = "test-utils")]"#,
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_src_directories<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
+    let mut entries = BTreeMap::new();
+    for path in paths {
+        let Some(relative) = crate_source_path(path) else {
+            continue;
+        };
+        let mut current = path;
+        for _ in relative.matches('/') {
+            let (parent, child) = current.rsplit_once('/').unwrap();
+            entries
+                .entry(parent)
+                .or_insert_with(BTreeSet::new)
+                .insert(child);
+            current = parent;
+        }
+    }
+    for (directory, children) in entries {
+        if children.len() <= 1 {
+            return Err(format!(
+                "{directory}: flatten this single-entry source directory into its parent"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn check_src_snapshot_path(path: &str) -> Result<(), String> {
     if path.contains("/src/") && (path.ends_with(".snap") || path.contains("/snapshots/")) {
         return Err(format!(
@@ -1835,14 +1912,15 @@ fn check_repository() -> Result<(), String> {
         return Err("Clean-sheet source must not include docs/rfcs".to_owned());
     }
     let mut sources = Vec::new();
-    for path in git_files(&["--cached", "--others", "--exclude-standard", "--", "crates"])? {
-        if !std::path::Path::new(&path).exists() {
-            continue;
-        }
+    let mut paths = git_files(&["--cached", "--others", "--exclude-standard", "--", "crates"])?;
+    paths.retain(|path| std::path::Path::new(path).exists());
+    check_src_directories(paths.iter().map(String::as_str))?;
+    for path in paths {
         check_src_snapshot_path(&path)?;
         if path.ends_with(".rs") {
             let source =
                 std::fs::read_to_string(&path).map_err(|error| format!("{path}: {error}"))?;
+            check_src_cfg(&path, &source)?;
             sources.push((path, source));
         }
     }
@@ -2679,6 +2757,79 @@ mod tests {
         ] {
             assert!(!counts_unmanaged(path, false), "{path}");
         }
+    }
+
+    #[test]
+    fn rejects_test_conditions_in_crate_sources() {
+        for attr in [
+            "#[cfg(test)]",
+            "#![cfg(test)]",
+            r#"#[cfg(any(test, feature = "test-utils"))]"#,
+            "#[cfg(all(unix, test))]",
+            "#[cfg(not(test))]",
+            "#[cfg_attr(test, allow(dead_code))]",
+            "#![cfg_attr(any(unix, all(test, windows)), inline)]",
+            "#[cfg_attr(unix, inline, cfg(not(test)))]",
+            "#[cfg_attr(unix, cfg_attr(test, inline))]",
+            "# /* comment */ [cfg ( /* comment */ test )]",
+        ] {
+            let error = check_src_cfg(LIB, &format!("\n{attr}")).unwrap_err();
+            assert!(error.starts_with(&format!("{LIB}:2:")), "{error}");
+            assert!(error.contains("tests/") && error.contains("test-utils"));
+        }
+        assert!(check_src_cfg("crates/example/src/a/b.rs", "#[cfg(test)]").is_err());
+    }
+
+    #[test]
+    fn accepts_features_literals_and_tests_outside_crate_sources() {
+        for source in [
+            r#"#[cfg(feature = "test-utils")]"#,
+            r#"#[cfg(feature = "credential-test-fixtures")]"#,
+            r#"#[cfg(feature = "test")]"#,
+            "#[cfg(debug_assertions)]",
+            "#[cfg_attr(unix, test)]",
+            "#![cfg_attr(unix, allow(test))]",
+            "// #[cfg(test)]\n/* #![cfg_attr(test, inline)] */",
+            r##"const S: &str = "#[cfg(test)]"; const R: &str = r#"#![cfg(test)]"#;"##,
+        ] {
+            assert!(check_src_cfg(LIB, source).is_ok(), "{source}");
+        }
+        for path in ["crates/example/tests/unit.rs", "xtask/src/policy.rs"] {
+            assert!(check_src_cfg(path, "#[cfg(test)]").is_ok(), "{path}");
+        }
+    }
+
+    #[test]
+    fn rejects_single_files_and_single_child_directories_under_src() {
+        for paths in [
+            vec!["crates/example/src/a/only.rs"],
+            vec!["crates/example/src/a/b/x.rs", "crates/example/src/a/b/y.rs"],
+        ] {
+            let error = check_src_directories(paths).unwrap_err();
+            assert!(error.starts_with("crates/example/src/a:"), "{error}");
+        }
+        assert!(
+            check_src_directories([
+                "crates/example/src/a/file.rs",
+                "crates/example/src/a/b/only.rs",
+            ])
+            .unwrap_err()
+            .starts_with("crates/example/src/a/b:")
+        );
+    }
+
+    #[test]
+    fn counts_direct_entries_only_below_crate_source_roots() {
+        check_src_directories([
+            "crates/minimal/src/lib.rs",
+            "crates/example/src/a/file.rs",
+            "crates/example/src/a/b/x.rs",
+            "crates/example/src/a/b/data.txt",
+            "crates/example/tests/common/mod.rs",
+            "crates/example/tests/snapshots/only.snap",
+            "xtask/src/a/only.rs",
+        ])
+        .unwrap();
     }
 
     #[test]
