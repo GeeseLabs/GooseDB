@@ -511,17 +511,6 @@ pub fn eval_oracle(
                 None => iter.collect(),
             })
         }
-        LogicalPlan::Distinct { input } => {
-            let rows = eval_oracle(input, ctx)?;
-            let mut seen = HashSet::new();
-            let mut out = Vec::new();
-            for r in rows {
-                if seen.insert(r.clone()) {
-                    out.push(r);
-                }
-            }
-            Ok(out)
-        }
         LogicalPlan::SetOperation {
             inputs, op, all, ..
         } => {

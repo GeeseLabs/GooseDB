@@ -86,13 +86,38 @@ impl PhysicalPlanner<'_> {
         } else {
             None
         };
-        let inp = sizes.with_preference_benefit(agg_benefit, |sizes| {
+        let mut inp = sizes.with_preference_benefit(agg_benefit, |sizes| {
             self.plan_with_preference(input, num_workers, sizes, &child_pref)
         })?;
         goose_ir::plan::validate_default_groups(default_groups, group_exprs, &inp.schema(), schema)
             .map_err(ExecError::from)?;
         let phases = self.config.plan_overrides.aggregate_phases;
         let multi_phase = phases != AggregatePhases::Single;
+        let mut pushed_groups = None;
+        if multi_phase
+            && aggr_exprs.is_empty()
+            && default_groups.is_empty()
+            && !group_exprs.is_empty()
+            && let Some(pushed) = eager::plan_distinct_groups(
+                &inp,
+                group_exprs,
+                schema,
+                num_workers,
+                self.catalog,
+                self.stats,
+            )?
+        {
+            pushed_groups = Some(
+                pushed
+                    .schema()
+                    .fields
+                    .iter()
+                    .map(col_ref)
+                    .collect::<Vec<_>>(),
+            );
+            inp = pushed;
+        }
+        let group_exprs = pushed_groups.as_deref().unwrap_or(group_exprs);
         if multi_phase
             && default_groups.is_empty()
             && !group_exprs.is_empty()

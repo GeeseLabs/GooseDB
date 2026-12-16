@@ -1111,9 +1111,7 @@ fn lateral_empty_group_defaults_follow_qualified_output_slots() {
     };
     let row = ["Int64(0)", "Int64(0)", "Null(Int64)"];
     assert_decorrelated_row(join(aggregate.clone(), JoinType::Cross, vec![]), row);
-    let distinct = LogicalPlan::Distinct {
-        input: Box::new(aggregate.clone()),
-    };
+    let distinct = LogicalPlan::distinct(aggregate.clone());
     assert_decorrelated_row(join(distinct, JoinType::Cross, vec![]), row);
     let plan = goose_ir::test_support::bind_test_plan(join(
         aggregate.clone(),

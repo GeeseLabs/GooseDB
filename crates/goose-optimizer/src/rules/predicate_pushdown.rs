@@ -691,7 +691,6 @@ pub(super) fn existing_filter_nodes(mut plan: &LogicalPlan) -> usize {
     loop {
         match plan {
             LogicalPlan::Project { input, .. }
-            | LogicalPlan::Distinct { input }
             | LogicalPlan::Sort { input, .. }
             | LogicalPlan::Window { input, .. }
             | LogicalPlan::Expand { input, .. }
@@ -2444,29 +2443,6 @@ fn push_filter_through(
             push_child_filter_tracked(sort_input, vec![predicate], analysis);
             Ok((Transformed::yes(input), known_child_nodes))
         }
-        LogicalPlan::Distinct { input: dist_input } => {
-            let schema = dist_input.schema();
-            let (push, keep) = split_ordered(conjuncts, &schema, |c| {
-                expr_is_infallible(c, Some(&schema))
-                    && (respects_value_equality(c, &schema)
-                        || map_columns(c, |e| {
-                            let field = schema.field(slot(e, &schema)?);
-                            is_substitutable_eq_type(&field.data_type).then(|| col_ref(field))
-                        })
-                        .is_some())
-            });
-            let changed = push_child_filter_tracked(dist_input, push, analysis);
-            let next_known = (changed && keep.is_empty())
-                .then_some(known_child_nodes)
-                .flatten();
-            Ok((
-                Transformed {
-                    data: wrap_filter(input, keep),
-                    transformed: changed,
-                },
-                next_known,
-            ))
-        }
         LogicalPlan::WithCtes { body, .. }
             if expr_is_infallible(&predicate, Some(&body.schema_ref())) =>
         {
@@ -3823,9 +3799,7 @@ mod tests {
                 negated: false,
             },
         );
-        let distinct = LogicalPlan::Distinct {
-            input: Box::new(big_filter),
-        };
+        let distinct = LogicalPlan::distinct(big_filter);
         let proj_d = project(
             distinct,
             vec![scalar_fn(ScalarFunc::Coalesce, vec![col("b"), lit(0i64)]).alias("y")],
@@ -4948,13 +4922,11 @@ mod tests {
             Schema::new(vec![Field::new("a", DataType::Int64, true)]),
         ));
         for _ in 0..200 {
-            alt_dist = LogicalPlan::Distinct {
-                input: Box::new(LogicalPlan::Project {
-                    input: Box::new(alt_dist),
-                    exprs: vec![col_typed(None, "a", DataType::Int64)],
-                    schema: Schema::new(vec![Field::new("a", DataType::Int64, true)]),
-                }),
-            };
+            alt_dist = LogicalPlan::distinct(LogicalPlan::Project {
+                input: Box::new(alt_dist),
+                exprs: vec![col_typed(None, "a", DataType::Int64)],
+                schema: Schema::new(vec![Field::new("a", DataType::Int64, true)]),
+            });
         }
         let alt_dist_plan = LogicalPlan::Filter {
             input: Box::new(alt_dist),
@@ -5503,9 +5475,7 @@ mod tests {
                 Field::new("x", DataType::Int64, true).with_qualifier("r"),
             ]),
         };
-        let left = LogicalPlan::Distinct {
-            input: Box::new(projection),
-        };
+        let left = LogicalPlan::distinct(projection);
         let right = LogicalPlan::Values {
             schema: Schema::new(vec![Field::new("b", DataType::Int64, false)]),
             rows: vec![vec![ScalarValue::Int64(0)], vec![ScalarValue::Int64(10)]],
@@ -5523,10 +5493,14 @@ mod tests {
         let (pass1, changed1) = PredicatePushdown.optimize(plan).unwrap();
         assert!(changed1);
         assert_eq!(TEST_IMPLIED_PUSHDOWNS.with(std::cell::Cell::get), 2);
-        assert!(pass1.any_expr(
-            &mut |e| matches!(e, Expr::InList { expr, list, negated: false }
-            if matches!(expr.as_ref(), Expr::TryCast { .. }) && list == &[lit(0i64), lit(10i64)])
-        ));
+        assert!(
+            pass1.any_expr(
+                &mut |e| matches!(e, Expr::InList { expr, list, negated: false }
+                if matches!(expr.as_ref(), Expr::TryCast { .. }) && list == &[lit(0i64), lit(10i64)])
+            ),
+            "expected TryCast IN (0, 10) pushed below Aggregate/Project:\n{}",
+            pass1.display_tree()
+        );
         TEST_IMPLIED_PUSHDOWNS.with(|c| c.set(0));
         let (pass2, changed2) = PredicatePushdown.optimize(pass1.clone()).unwrap();
         assert_eq!(pass2, pass1);

@@ -724,3 +724,109 @@ fn negative_guard_fallible_zero_limit_sort_blocks_pushdown() {
         rendered
     );
 }
+
+#[test]
+fn positive_desugared_distinct_filter_pushdown_and_dedup_elision() {
+    let scan = bound_scan(
+        "events",
+        &[
+            (1, "k", DataType::Int64, false),
+            (2, "v", DataType::Int64, true),
+        ],
+    );
+    let inner_distinct = LogicalPlan::distinct(scan);
+    let outer_distinct = LogicalPlan::distinct(inner_distinct);
+    let k = col_with_id(ColumnId(1), None, "k", DataType::Int64);
+    let plan = LogicalPlan::Filter {
+        input: Box::new(outer_distinct),
+        predicate: k.gt(lit(10_i64)),
+    };
+
+    let options = TraceOptions::default().with_facts(true).with_verify(true);
+    let result = Optimizer::new()
+        .optimize_with_trace_options(plan, None, &options)
+        .unwrap();
+    assert!(!result.has_verify_errors(), "unexpected verify failure");
+
+    let mut agg_count = 0usize;
+    result
+        .plan
+        .try_visit(&mut |p| {
+            if matches!(p, LogicalPlan::Aggregate { .. }) {
+                agg_count += 1;
+            }
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+    assert_eq!(
+        agg_count,
+        1,
+        "redundant outer DISTINCT aggregate must be elided leaving 1 Aggregate:\n{}",
+        result.plan.display_tree()
+    );
+
+    let rendered = result.render_trace(&options);
+    insta::assert_snapshot!(
+        "positive_desugared_distinct_filter_pushdown_and_dedup_elision",
+        rendered
+    );
+}
+
+#[test]
+fn negative_guard_distinct_non_substitutable_float_and_zero_col_empty() {
+    // 1. Zero-column DISTINCT over an empty relation desugars to Limit(1) (never a global scalar
+    //    Aggregate that would synthesize 1 row) and collapses to 0 rows.
+    let zero_col_distinct = LogicalPlan::distinct(LogicalPlan::empty(Schema::empty()));
+    assert!(matches!(
+        zero_col_distinct,
+        LogicalPlan::Limit {
+            skip: 0,
+            fetch: Some(1),
+            ..
+        }
+    ));
+    let zero_col_opt = Optimizer::new().optimize(zero_col_distinct).unwrap();
+    assert!(
+        zero_col_opt.is_empty_values(),
+        "zero-column empty DISTINCT must stay empty:\n{}",
+        zero_col_opt.display_tree()
+    );
+
+    // 2. Float64 is not representation-substitutable (-0.0 vs +0.0 / NaN), so RedundantElimination
+    //    must NOT elide a nested DISTINCT Aggregate on Float64.
+    let scan = bound_scan("measurements", &[(1, "x", DataType::Float64, false)]);
+    let plan = LogicalPlan::distinct(LogicalPlan::distinct(scan));
+
+    let options = TraceOptions::default()
+        .with_facts(true)
+        .with_verify(true)
+        .with_why_not("RedundantElimination");
+    let result = Optimizer::new()
+        .optimize_with_trace_options(plan, None, &options)
+        .unwrap();
+    assert!(!result.has_verify_errors(), "unexpected verify failure");
+
+    let mut agg_count = 0usize;
+    result
+        .plan
+        .try_visit(&mut |p| {
+            if matches!(p, LogicalPlan::Aggregate { .. }) {
+                agg_count += 1;
+            }
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+    assert_eq!(
+        agg_count,
+        2,
+        "non-substitutable Float64 DISTINCT aggregate must not be elided:\n{}",
+        result.plan.display_tree()
+    );
+
+    let rendered = result.render_trace(&options);
+    assert!(rendered.contains("RedundantElimination (unchanged) -- why-not:"));
+    insta::assert_snapshot!(
+        "negative_guard_distinct_non_substitutable_float_and_zero_col_empty",
+        rendered
+    );
+}

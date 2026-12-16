@@ -595,7 +595,6 @@ impl LogicalPlan {
             Self::Limit { skip, fetch, .. } => ExplainNode::new("Limit")
                 .attr("skip", skip)
                 .attr("fetch", format!("{fetch:?}")),
-            Self::Distinct { .. } => ExplainNode::new("Distinct"),
             Self::SetOperation { op, all, .. } => {
                 ExplainNode::new(format!("{op:?}")).attr("all", all)
             }

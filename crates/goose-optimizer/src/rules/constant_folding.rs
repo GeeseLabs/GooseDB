@@ -52,7 +52,6 @@ impl OptimizerRule for ConstantFolding {
             if matches!(
                 node,
                 LogicalPlan::Limit { .. }
-                    | LogicalPlan::Distinct { .. }
                     | LogicalPlan::WithCtes { .. }
                     | LogicalPlan::CteRef { .. }
                     | LogicalPlan::Union { .. }

@@ -422,8 +422,10 @@ fn eager_grouping_uses_parquet_key_domains() {
         .physical_plan()
         .unwrap()
         .display_tree();
-    let (_, below_join) = plan.split_once("HashJoinExec").expect(&plan);
-    assert!(below_join.contains("HashAggExec"), "{plan}");
+    // Unifying `SELECT DISTINCT` into `Aggregate` lets `semi_unprojected_join_side`
+    // rewrite single-side distinct inner joins into `RightSemi` (avoiding join fanout
+    // and probing the small dimension build table directly without hashing `fact`).
+    assert!(plan.contains("HashJoinExec (RightSemi)"), "{plan}");
     assert_eq!(
         collect_formatted(&ctx, sql),
         (0..64).map(|id| vec![id.to_string()]).collect::<Vec<_>>()

@@ -277,9 +277,7 @@ mod tests {
                 .collect(),
         };
         if distinct {
-            LogicalPlan::Distinct {
-                input: Box::new(input),
-            }
+            LogicalPlan::distinct(input)
         } else {
             input
         }

@@ -56,7 +56,7 @@ fn existential_inequalities_preserve_composite_domains_and_observable_pairs() {
             vec![(col("lk"), col("rk")), (col("ln"), col("rn"))],
             Some(binary(col("lv"), op, col("rv")).and(col("rn").gt(lit(1i64)))),
         );
-        let distinct = |p| LogicalPlan::Distinct { input: Box::new(p) };
+        let distinct = LogicalPlan::distinct;
         let rule = existential::ExistentialSelfJoin;
         let (keys, changed) = rule
             .optimize(distinct(project(pairs.clone(), vec![col("rk"), col("ln")])))
@@ -76,10 +76,7 @@ fn existential_inequalities_preserve_composite_domains_and_observable_pairs() {
         }
         let (direct, changed) = rule.optimize(distinct(pairs.clone())).unwrap();
         assert!(changed && matches!(direct, LogicalPlan::Join { .. }));
-        assert_eq!(
-            count_nodes(&direct, |n| matches!(n, LogicalPlan::Distinct { .. })),
-            2
-        );
+        assert_eq!(count_nodes(&direct, LogicalPlan::is_distinct_aggregate), 2);
         let membership = join(
             scan("probes", &["p"]),
             pairs.clone(),
@@ -304,13 +301,11 @@ fn shared_windows_and_sets_bind_self_join_columns_by_position() {
             projections: vec![vec![col("k")], vec![col("rank")]],
             schema: schema.clone(),
         };
-        LogicalPlan::Distinct {
-            input: Box::new(LogicalPlan::Union {
-                inputs: vec![expanded.clone(), expanded],
-                all: true,
-                schema,
-            }),
-        }
+        LogicalPlan::distinct(LogicalPlan::Union {
+            inputs: vec![expanded.clone(), expanded],
+            all: true,
+            schema,
+        })
     };
     let a = make("a", "b", false);
     let b = make("x", "y", false);
@@ -731,9 +726,7 @@ fn variant_equality_propagates_filters_and_preserves_projected_columns() {
 
 #[test]
 fn unused_outer_join_requires_proof_on_every_fanout_path() {
-    let distinct = |input| LogicalPlan::Distinct {
-        input: Box::new(input),
-    };
+    let distinct = LogicalPlan::distinct;
     for one_build in [true, false] {
         let build = scan("c", &["c"]);
         let inner = join(

@@ -657,7 +657,6 @@ struct PlanInventory {
     windows: usize,
     limits: usize,
     sorts: usize,
-    distincts: usize,
     ctes: usize,
     subqueries: usize,
     set_ops: usize,
@@ -732,7 +731,6 @@ fn inspect_plan(
         LogicalPlan::Window { .. } => inv.windows += 1,
         LogicalPlan::Limit { .. } => inv.limits += 1,
         LogicalPlan::Sort { .. } => inv.sorts += 1,
-        LogicalPlan::Distinct { .. } => inv.distincts += 1,
         LogicalPlan::WithCtes { ctes, .. } => inv.ctes += ctes.len(),
         LogicalPlan::SetOperation { .. } => inv.set_ops += 1,
         _ => {}
@@ -910,14 +908,10 @@ pub fn diagnose_why_not(
             }
         }
         "RedundantElimination" => {
-            if inv.sorts == 0
-                && inv.distincts == 0
-                && inv.aggregates == 0
-                && !root_props.is_contradictory()
-            {
-                "no Sort, Distinct, Aggregate, or empty-subtree simplification targets".to_owned()
+            if inv.sorts == 0 && inv.aggregates == 0 && !root_props.is_contradictory() {
+                "no Sort, Aggregate, or empty-subtree simplification targets".to_owned()
             } else {
-                "no redundant Sort, Distinct, Project, or empty input proven by LogicalProperties"
+                "no redundant Sort, Aggregate, Project, or empty input proven by LogicalProperties"
                     .to_owned()
             }
         }

@@ -842,9 +842,6 @@ pub enum LogicalPlan {
         skip: usize,
         fetch: Option<usize>,
     },
-    Distinct {
-        input: Box<LogicalPlan>,
-    },
     SetOperation {
         inputs: Vec<LogicalPlan>,
         op: SetOp,
@@ -913,7 +910,6 @@ impl_plan_traits! {
     AsofJoin { left, right, join_type, on, left_time, right_time, match_op, schema },
     Sort { input, exprs },
     Limit { input, skip, fetch },
-    Distinct { input },
     SetOperation { inputs, op, all, schema },
     Union { inputs, all, schema },
     Values { schema, rows },
@@ -949,6 +945,87 @@ impl LogicalPlan {
         matches!(self, Self::Values { rows, .. } if rows.is_empty())
     }
 
+    /// Constructs a duplicate-eliminating plan over `input`.
+    ///
+    /// Non-empty schemas desugar to an identity-grouping `Aggregate` with no aggregate
+    /// expressions. Zero-column schemas desugar to `Limit { skip: 0, fetch: Some(1) }` so
+    /// an empty zero-column input still yields zero rows rather than a global aggregate's single
+    /// row.
+    pub fn distinct(input: Self) -> Self {
+        let schema = input.schema();
+        if schema.is_empty() {
+            return Self::Limit {
+                input: Box::new(input),
+                skip: 0,
+                fetch: Some(1),
+            };
+        }
+        let group_exprs = schema
+            .fields
+            .iter()
+            .map(|f| {
+                crate::col_with_id(
+                    f.column_id(),
+                    f.qualifier.clone(),
+                    f.name.clone(),
+                    f.data_type.clone(),
+                )
+            })
+            .collect();
+        Self::Aggregate {
+            input: Box::new(input),
+            group_exprs,
+            aggr_exprs: Vec::new(),
+            default_groups: Vec::new(),
+            schema,
+        }
+    }
+
+    /// Returns `input` when this node is a pure identity-grouping `Aggregate` (`DISTINCT` over
+    /// every input column in order with no aggregate expressions or default groups).
+    pub fn as_distinct_input(&self) -> Option<&Self> {
+        let Self::Aggregate {
+            input,
+            group_exprs,
+            aggr_exprs,
+            default_groups,
+            schema,
+        } = self
+        else {
+            return None;
+        };
+        if !aggr_exprs.is_empty() || !default_groups.is_empty() || group_exprs.is_empty() {
+            return None;
+        }
+        let input_schema = input.schema_ref();
+        if group_exprs.len() != input_schema.len() || schema.len() != input_schema.len() {
+            return None;
+        }
+        let identity = group_exprs
+            .iter()
+            .zip(&schema.fields)
+            .zip(&input_schema.fields)
+            .enumerate()
+            .all(|(i, ((expr, out_f), in_f))| {
+                let inner = match expr {
+                    Expr::Alias { expr, .. } => expr.as_ref(),
+                    other => other,
+                };
+                matches!(
+                    inner,
+                    Expr::Column { id, name, qualifier, .. }
+                        if input_schema.resolve_column(*id, qualifier.as_deref(), name) == Some(i)
+                ) && out_f == in_f
+                    && out_f.qualifier == in_f.qualifier
+            });
+        identity.then_some(input.as_ref())
+    }
+
+    /// Returns true when this node is an identity-grouping `Aggregate` equivalent to `DISTINCT`.
+    pub fn is_distinct_aggregate(&self) -> bool {
+        self.as_distinct_input().is_some()
+    }
+
     /// Replaces `self` with an empty placeholder relation and returns the previous value.
     pub fn take(&mut self) -> Self {
         std::mem::take(self)
@@ -978,7 +1055,6 @@ macro_rules! logical_inputs {
                 | Self::Unnest { input, .. } | Self::Window { input, .. }
                 | Self::Project { input, .. } | Self::Aggregate { input, .. }
                 | Self::Sort { input, .. } | Self::Limit { input, .. }
-                | Self::Distinct { input }
                 | Self::Sink { input, .. } => visit(input),
                 Self::TableScan(_) | Self::CteRef { .. } | Self::Values { .. } => Ok(()),
             }
@@ -1007,7 +1083,7 @@ macro_rules! logical_inputs {
                 }
                 Self::Sort { exprs, .. } =>
                     exprs.$iter().try_for_each(|key| visit(&$($mutable)? key.expr)),
-                Self::WithCtes { .. } | Self::CteRef { .. } | Self::Limit { .. } | Self::Distinct { .. }
+                Self::WithCtes { .. } | Self::CteRef { .. } | Self::Limit { .. }
                 | Self::SetOperation { .. } | Self::Union { .. }
                 | Self::Values { .. } | Self::Sink { .. } => Ok(()),
             }
@@ -1339,8 +1415,7 @@ impl LogicalPlan {
             LogicalPlan::TableScan(spec) => Cow::Owned(spec.projected_schema()),
             LogicalPlan::Filter { input, .. }
             | LogicalPlan::Sort { input, .. }
-            | LogicalPlan::Limit { input, .. }
-            | LogicalPlan::Distinct { input } => input.schema_ref(),
+            | LogicalPlan::Limit { input, .. } => input.schema_ref(),
             LogicalPlan::Unnest { input, fields, .. } => {
                 let mut schema = input.schema();
                 schema.fields.extend(fields.iter().cloned());
@@ -1459,7 +1534,6 @@ impl LogicalPlan {
             ),
             Self::Sort { exprs, .. } => unary!(Sort, "Sort takes 1 child", exprs),
             Self::Limit { skip, fetch, .. } => unary!(Limit, "Limit takes 1 child", skip, fetch),
-            Self::Distinct { .. } => unary!(Distinct, "Distinct takes 1 child"),
             Self::SetOperation {
                 op, all, schema, ..
             } => {

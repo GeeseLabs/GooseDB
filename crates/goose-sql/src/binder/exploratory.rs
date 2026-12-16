@@ -68,9 +68,7 @@ impl DynamicPivot {
             schema: Schema::new(vec![field.clone()]),
         };
         let input = LogicalPlan::Sort {
-            input: Box::new(LogicalPlan::Distinct {
-                input: Box::new(input),
-            }),
+            input: Box::new(LogicalPlan::distinct(input)),
             exprs: vec![SortExpr {
                 expr: col_ref(&field),
                 asc: true,

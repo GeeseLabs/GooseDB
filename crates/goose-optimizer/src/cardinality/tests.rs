@@ -235,9 +235,7 @@ fn bounded_stats_apply_to_stacked_scan_filters_and_projected_cte_columns() {
         evidence(&combined).output.source(),
         Provenance::MixedDefault
     );
-    let aggregate = LogicalPlan::Distinct {
-        input: Box::new(combined.clone()),
-    };
+    let aggregate = LogicalPlan::distinct(combined.clone());
     assert!(evidence(&aggregate).uses_default());
     let missing = LogicalPlan::CteRef {
         id: 99,
@@ -408,7 +406,7 @@ fn distinct_aggregate_and_join_resolve_cte_key_domains() {
         )
         .est_rows
     };
-    assert_eq!(estimate(LogicalPlan::Distinct { input: left() }), 10.0);
+    assert_eq!(estimate(LogicalPlan::distinct(*left())), 10.0);
     assert_eq!(
         estimate(LogicalPlan::Aggregate {
             input: left(),
@@ -449,9 +447,7 @@ fn leaf_estimates_follow_external_cte_definitions_and_nested_aliases() {
         exprs: vec![col_ref(&raw).alias("intermediate").alias("renamed")],
         schema: schema.clone(),
     };
-    let leaf = LogicalPlan::Distinct {
-        input: Box::new(LogicalPlan::CteRef { id: 1, schema }),
-    };
+    let leaf = LogicalPlan::distinct(LogicalPlan::CteRef { id: 1, schema });
     let estimates = HashMap::from([(1, estimate_cardinality(&definition, Some(&key_domains())))]);
     let definitions = HashMap::from([(1, definition)]);
     assert_eq!(

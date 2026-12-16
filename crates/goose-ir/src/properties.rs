@@ -1286,21 +1286,6 @@ impl LogicalProperties {
                 p.limit(*skip, *fetch);
                 p
             }
-            Distinct { input } => {
-                let p = next();
-                let width = child_schema(0, input).len();
-                Self {
-                    min_rows: p.min_rows.min(1),
-                    max_rows: p.max_rows,
-                    unique_keys: UniqueKeySet::one(
-                        (0..width)
-                            .filter(|i| !p.constants.contains_key(i))
-                            .collect(),
-                    ),
-                    ordering: Vec::new(),
-                    ..p
-                }
-            }
             Aggregate {
                 group_exprs,
                 aggr_exprs,
@@ -1544,7 +1529,6 @@ fn output_schema<S: Clone + From<Schema>>(
         LogicalPlan::Filter { .. }
         | LogicalPlan::Sort { .. }
         | LogicalPlan::Limit { .. }
-        | LogicalPlan::Distinct { .. }
         | LogicalPlan::WithCtes { .. } => last.cloned().unwrap_or_else(|| plan.schema().into()),
         LogicalPlan::Unnest { fields, .. } if let Some(input) = input => {
             let mut schema = input.clone();
@@ -1558,10 +1542,9 @@ fn output_schema<S: Clone + From<Schema>>(
 fn node_is_infallible(plan: &LogicalPlan, input_schemas: &[&Schema]) -> bool {
     match plan {
         LogicalPlan::TableScan(s) => s.filters.iter().all(Expr::is_infallible),
-        LogicalPlan::Values { .. }
-        | LogicalPlan::Limit { .. }
-        | LogicalPlan::Distinct { .. }
-        | LogicalPlan::WithCtes { .. } => true,
+        LogicalPlan::Values { .. } | LogicalPlan::Limit { .. } | LogicalPlan::WithCtes { .. } => {
+            true
+        }
         LogicalPlan::Filter { predicate, .. } => predicate.is_infallible(),
         LogicalPlan::Project { exprs, .. } => exprs.iter().all(Expr::is_infallible),
         LogicalPlan::Sort { exprs, .. } => exprs.iter().all(|s| s.expr.is_infallible()),
@@ -2380,9 +2363,7 @@ mod tests {
         };
         let p = LogicalProperties::derive(&one);
         assert_eq!((p.min_rows, p.max_rows), (1, Some(1)));
-        let distinct = LogicalPlan::Distinct {
-            input: Box::new(values),
-        };
+        let distinct = LogicalPlan::distinct(values);
         let sort = LogicalPlan::Sort {
             input: Box::new(distinct),
             exprs: vec![SortExpr::new(col("k"), false, true)],

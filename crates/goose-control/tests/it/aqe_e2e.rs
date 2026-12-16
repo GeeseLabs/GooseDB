@@ -2077,7 +2077,11 @@ fn aqe_skew_split_nested_stages_zipf_parity() {
              LEFT JOIN tiny_dim d ON b.grp = d.d_id \
              WHERE p.p_val < 95",
             true,
-            &["DistinctExec", "ShuffleExchangeExec: Broadcast"],
+            &[
+                "HashAggExec (Partial)",
+                "aggs=[]",
+                "ShuffleExchangeExec: Broadcast",
+            ],
         ),
         (
             "chained_hash_joins_plus_outer_bcast",

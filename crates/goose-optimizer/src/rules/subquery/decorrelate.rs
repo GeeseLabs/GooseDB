@@ -315,7 +315,68 @@ impl Rewrite {
                 group_exprs,
                 aggr_exprs,
                 schema,
-            } => self.pull_aggregate(default_groups, input, group_exprs, aggr_exprs, schema),
+            } => {
+                if aggr_exprs.is_empty() && default_groups.is_empty() && !group_exprs.is_empty() {
+                    let visible = input.schema();
+                    let is_identity = group_exprs.len() == visible.len()
+                        && schema.len() == visible.len()
+                        && group_exprs
+                            .iter()
+                            .zip(&schema.fields)
+                            .zip(&visible.fields)
+                            .enumerate()
+                            .all(|(i, ((expr, out_f), in_f))| {
+                                matches!(
+                                    crate::rules::bindings::unalias(expr),
+                                    Expr::Column { id, name, qualifier, .. }
+                                        if visible.resolve_column(*id, qualifier.as_deref(), name) == Some(i)
+                                ) && out_f == in_f
+                                    && out_f.qualifier == in_f.qualifier
+                            });
+                    if is_identity {
+                        let mut child = self.pull(input.take(), None)?;
+                        self.ensure_binding_keys(&mut child)?;
+                        // Compute each binding key before DISTINCT. Its operands can differ even
+                        // when two rows have identical visible values for the same outer binding.
+                        let mut exprs = if child.empty.is_some() {
+                            let columns = InnerColumns::new(&visible);
+                            (0..visible.len())
+                                .map(|i| columns.column(i))
+                                .collect::<Result<Vec<_>, _>>()?
+                        } else {
+                            visible.fields.iter().map(col_ref).collect()
+                        };
+                        let mut fields = visible.fields;
+                        let child_schema = child.plan.schema();
+                        for predicate in &mut child.predicates {
+                            let (outer, op, inner) =
+                                correlation_key(predicate).ok_or_else(|| {
+                                    IrError::invalid_plan("Expected a binding key below DISTINCT")
+                                })?;
+                            let key = inner.alias(self.fresh());
+                            let field = key.to_field(&child_schema)?.with_id(next_column_id());
+                            *predicate = goose_ir::binary(outer, op, col_ref(&field));
+                            fields.push(field);
+                            exprs.push(key);
+                        }
+                        if let Some(valid) = &child.valid {
+                            fields.push(valid.to_field(&child_schema)?);
+                            exprs.push(valid.clone());
+                        }
+                        if child.empty.is_some() {
+                            InnerColumns::new(&child_schema)
+                                .project_defaults(&mut child.empty, &exprs)?;
+                        }
+                        child.plan = LogicalPlan::distinct(LogicalPlan::Project {
+                            input: Box::new(child.plan),
+                            exprs,
+                            schema: Schema::new(fields),
+                        });
+                        return Ok(child);
+                    }
+                }
+                self.pull_aggregate(default_groups, input, group_exprs, aggr_exprs, schema)
+            }
             LogicalPlan::Join {
                 left,
                 right,
@@ -361,48 +422,6 @@ impl Rewrite {
                 Ok(pulled)
             }
             LogicalPlan::CteRef { .. } => Ok(Pulled::plain(node)),
-            LogicalPlan::Distinct { input } => {
-                let visible = input.schema();
-                let mut child = self.pull(input.take(), None)?;
-                self.ensure_binding_keys(&mut child)?;
-                // Compute each binding key before DISTINCT. Its operands can differ even
-                // when two rows have identical visible values for the same outer binding.
-                let mut exprs = if child.empty.is_some() {
-                    let columns = InnerColumns::new(&visible);
-                    (0..visible.len())
-                        .map(|i| columns.column(i))
-                        .collect::<Result<Vec<_>, _>>()?
-                } else {
-                    visible.fields.iter().map(col_ref).collect()
-                };
-                let mut fields = visible.fields;
-                let child_schema = child.plan.schema();
-                for predicate in &mut child.predicates {
-                    let (outer, op, inner) = correlation_key(predicate).ok_or_else(|| {
-                        IrError::invalid_plan("Expected a binding key below DISTINCT")
-                    })?;
-                    let key = inner.alias(self.fresh());
-                    let field = key.to_field(&child_schema)?.with_id(next_column_id());
-                    *predicate = goose_ir::binary(outer, op, col_ref(&field));
-                    fields.push(field);
-                    exprs.push(key);
-                }
-                if let Some(valid) = &child.valid {
-                    fields.push(valid.to_field(&child_schema)?);
-                    exprs.push(valid.clone());
-                }
-                if child.empty.is_some() {
-                    InnerColumns::new(&child_schema).project_defaults(&mut child.empty, &exprs)?;
-                }
-                child.plan = LogicalPlan::Distinct {
-                    input: Box::new(LogicalPlan::Project {
-                        input: Box::new(child.plan),
-                        exprs,
-                        schema: Schema::new(fields),
-                    }),
-                };
-                Ok(child)
-            }
             _ => Err(IrError::invalid_sql(
                 "Unsupported correlation across this relational operator",
             )),

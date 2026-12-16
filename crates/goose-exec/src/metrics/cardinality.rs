@@ -123,7 +123,6 @@ impl CardinalityProfile {
                 K::TopN
             }
             L::Limit { .. } => K::Limit,
-            L::Distinct { .. } => K::Distinct { partial: false },
             L::Window { .. } => K::Window,
             L::Unnest { .. } => K::Unnest,
             L::Expand { .. } => K::Expand,

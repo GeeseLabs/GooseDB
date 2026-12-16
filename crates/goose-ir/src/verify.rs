@@ -318,7 +318,6 @@ fn label(plan: &LogicalPlan) -> String {
         LogicalPlan::AsofJoin { .. } => "AsofJoin".into(),
         LogicalPlan::Sort { .. } => "Sort".into(),
         LogicalPlan::Limit { .. } => "Limit".into(),
-        LogicalPlan::Distinct { .. } => "Distinct".into(),
         LogicalPlan::SetOperation { op, .. } => format!("SetOperation({op:?})"),
         LogicalPlan::Union { .. } => "Union".into(),
         LogicalPlan::Values { .. } => "Values".into(),
@@ -601,9 +600,7 @@ impl<'a> Verifier<'a> {
                 }
                 Ok(())
             }
-            LogicalPlan::Limit { .. } | LogicalPlan::Distinct { .. } | LogicalPlan::Sink { .. } => {
-                Ok(())
-            }
+            LogicalPlan::Limit { .. } | LogicalPlan::Sink { .. } => Ok(()),
             LogicalPlan::SetOperation {
                 inputs, op, schema, ..
             } => {

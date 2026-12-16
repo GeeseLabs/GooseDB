@@ -658,15 +658,6 @@ impl<'a> PhysicalPlanner<'a> {
                     fetch: *fetch,
                 })
             }
-            LogicalPlan::Distinct { input } => {
-                let mut input = self.plan_node(input, num_workers, sizes)?;
-                if let Some(pushed) =
-                    eager::plan_distinct(&input, num_workers, self.catalog, self.stats)?
-                {
-                    input = pushed;
-                }
-                Ok(plan_distinct(input, num_workers))
-            }
             LogicalPlan::SetOperation {
                 inputs,
                 op,
@@ -1172,10 +1163,19 @@ fn push_local_window_prefix(
 fn set_input_provably_distinct(logical: &LogicalPlan, physical: &PhysicalPlan) -> bool {
     matches!(
         logical,
-        LogicalPlan::Distinct { .. }
-            | LogicalPlan::SetOperation { all: false, .. }
-            | LogicalPlan::Union { all: false, .. }
+        LogicalPlan::Aggregate { default_groups, .. } if default_groups.is_empty()
+    ) || matches!(
+        logical,
+        LogicalPlan::SetOperation { all: false, .. } | LogicalPlan::Union { all: false, .. }
     ) || matches!(physical, PhysicalPlan::Distinct { partial: false, .. })
+        || matches!(
+            physical,
+            PhysicalPlan::HashAgg {
+                mode: HashAggMode::Single | HashAggMode::Final,
+                default_groups,
+                ..
+            } if default_groups.is_empty()
+        )
 }
 
 /// Resolve a join key expression through pass-through `Filter`/`Project`
@@ -1233,18 +1233,6 @@ fn extract_hash_slots(plan: &PhysicalPlan, cte_schema: &Schema) -> Option<Vec<us
         }
     }
     (!slots.is_empty()).then_some(slots)
-}
-
-/// Returns true if `plan` is a pure pass-through (`Filter`/`Project`)
-/// directly over `CteRef { id: cte_id }`.
-fn is_direct_cte_ref(mut plan: &LogicalPlan, cte_id: u64) -> bool {
-    loop {
-        match plan {
-            LogicalPlan::CteRef { id, .. } => return *id == cte_id,
-            LogicalPlan::Filter { input, .. } | LogicalPlan::Project { input, .. } => plan = input,
-            _ => return false,
-        }
-    }
 }
 
 /// Returns true if `plan` is directly `CteRef { id: cte_id }`, without intervening physical unary
@@ -1444,31 +1432,6 @@ fn visit_cte_consumers(
                         slots,
                         bytes,
                         subset_ok: default_groups.is_empty(),
-                        broadcast_preferred: false,
-                    });
-                }
-            }
-            visit_cte_consumers(
-                input,
-                cte_id,
-                false,
-                sizes,
-                broadcast_threshold,
-                num_workers,
-                summary,
-            );
-        }
-        LogicalPlan::Distinct { input } => {
-            if is_direct_cte_ref(input, cte_id) {
-                let schema = input.schema();
-                let col_exprs: Vec<Expr> = schema.fields.iter().map(col_ref).collect();
-                let refs: Vec<&Expr> = col_exprs.iter().collect();
-                if let Some(slots) = resolve_cte_expr_slots(input, cte_id, &refs) {
-                    let bytes = sizes.size(input).est_bytes;
-                    summary.hash_demands.push(CteHashDemand {
-                        slots,
-                        bytes,
-                        subset_ok: true,
                         broadcast_preferred: false,
                     });
                 }

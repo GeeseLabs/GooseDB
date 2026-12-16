@@ -370,16 +370,6 @@ fn passthrough_input<'a>(
             required_for(input, required.clone(), exprs.iter().map(|e| &e.expr)),
         )),
         LogicalPlan::Limit { input, .. } => Some((input, required.clone())),
-        LogicalPlan::Distinct { input } => Some((
-            input,
-            input
-                .schema_ref()
-                .fields
-                .iter()
-                .map(Field::column_id)
-                .filter(|id| id.is_bound())
-                .collect(),
-        )),
         LogicalPlan::Sink { input, spec } => {
             Some((input, sink_required_keys(&input.schema_ref(), spec)))
         }

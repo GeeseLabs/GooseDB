@@ -57,12 +57,13 @@ impl OptimizerRule for IntersectInputs {
             for input in inputs {
                 if matches!(
                     input,
-                    LogicalPlan::Distinct { .. } | LogicalPlan::SetOperation { all: false, .. }
-                ) || !input
-                    .schema_ref()
-                    .fields
-                    .iter()
-                    .all(|f| is_substitutable_eq_type(&f.data_type))
+                    LogicalPlan::Aggregate { default_groups, .. } if default_groups.is_empty()
+                ) || matches!(input, LogicalPlan::SetOperation { all: false, .. })
+                    || !input
+                        .schema_ref()
+                        .fields
+                        .iter()
+                        .all(|f| is_substitutable_eq_type(&f.data_type))
                 {
                     continue;
                 }
@@ -72,9 +73,7 @@ impl OptimizerRule for IntersectInputs {
                 // A separate hash pass must at least halve the rows retained and
                 // rehashed by the binary set operator. Unknown domains keep the old plan.
                 if estimate_cardinality(input, Some(stats)).est_rows > 2.0 * groups as f64 {
-                    *input = LogicalPlan::Distinct {
-                        input: Box::new(input.take()),
-                    };
+                    *input = LogicalPlan::distinct(input.take());
                     changed = true;
                 }
             }
@@ -159,7 +158,7 @@ mod tests {
                 .optimize_with_stats(plan, Some(&stats))
                 .unwrap();
             assert_eq!(
-                count_nodes(&plan, |p| matches!(p, LogicalPlan::Distinct { .. })),
+                count_nodes(&plan, LogicalPlan::is_distinct_aggregate),
                 expected
             );
             assert!(

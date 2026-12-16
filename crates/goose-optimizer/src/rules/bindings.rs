@@ -351,7 +351,6 @@ pub(super) fn canonical(p: &LogicalPlan) -> Option<LogicalPlan> {
         | Project { input, .. }
         | Aggregate { input, .. }
         | Expand { input, .. }
-        | Distinct { input }
         | Window { input, .. } => input.schema(),
         Join { left, right, .. } => left.schema().merge(&right.schema()),
         Union { .. } | SetOperation { .. } => Schema::empty(),
