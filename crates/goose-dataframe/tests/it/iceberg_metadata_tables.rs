@@ -318,6 +318,41 @@ fn iceberg_metadata_resolution_precedence_columns_and_nested_namespaces() {
         ]]
     );
 
+    // Unpartitioned non-empty table `.partitions`: 1 aggregate row with spec_id = 0, `{}`
+    // partition, zero delete counts, and non-null last_updated_snapshot_id.
+    let unpart_rows = query_rows(
+        &mut ctx,
+        "SELECT CAST(partition AS VARCHAR), spec_id, record_count, file_count, \
+                position_delete_record_count, position_delete_file_count, \
+                equality_delete_record_count, equality_delete_file_count, \
+                last_updated_snapshot_id \
+         FROM events.partitions",
+    );
+    assert_eq!(unpart_rows.len(), 1);
+    assert_eq!(unpart_rows[0][0], ScalarValue::Utf8("{}".into()));
+    assert_eq!(unpart_rows[0][1], ScalarValue::Int32(0));
+    assert_eq!(unpart_rows[0][2], ScalarValue::Int64(1));
+    assert_eq!(unpart_rows[0][3], ScalarValue::Int32(1));
+    assert_eq!(unpart_rows[0][4], ScalarValue::Int64(0));
+    assert_eq!(unpart_rows[0][5], ScalarValue::Int32(0));
+    assert_eq!(unpart_rows[0][6], ScalarValue::Int64(0));
+    assert_eq!(unpart_rows[0][7], ScalarValue::Int32(0));
+    let ScalarValue::Int64(events_snap_id) = unpart_rows[0][8] else {
+        panic!("expected non-null last_updated_snapshot_id");
+    };
+
+    // Time travel on Iceberg metadata tables fails closed with InvalidSql (never silently ignored).
+    for bad_tt_meta in [
+        format!("SELECT * FROM events.files FOR VERSION AS OF {events_snap_id}"),
+        "SELECT * FROM events.snapshots FOR TIMESTAMP AS OF '2026-01-01T00:00:10Z'".to_owned(),
+    ] {
+        assert_eq!(
+            ctx.execute_etl_sql(&bad_tt_meta).unwrap_err().code,
+            ErrorCode::InvalidSql,
+            "expected InvalidSql for {bad_tt_meta}"
+        );
+    }
+
     // 2. Nested namespace / real table collision: real table `ns.snapshots` exists alongside `ns`.
     let ns_parent_dir = dir.path().join("ns_parent");
     let ns_parent_loc = ns_parent_dir.to_string_lossy().replace('\'', "''");
@@ -337,6 +372,14 @@ fn iceberg_metadata_resolution_precedence_columns_and_nested_namespaces() {
     // `real_col`).
     assert_eq!(
         single_i64(&mut ctx, "SELECT SUM(real_col) FROM ns.snapshots"),
+        85
+    );
+    let ns_snap_id = single_i64(&mut ctx, "SELECT snapshot_id FROM ns.snapshots.snapshots");
+    assert_eq!(
+        single_i64(
+            &mut ctx,
+            &format!("SELECT SUM(real_col) FROM ns.snapshots FOR VERSION AS OF {ns_snap_id}")
+        ),
         85
     );
     let desc_real: Vec<String> = query_rows(&mut ctx, "DESCRIBE ns.snapshots")

@@ -683,6 +683,28 @@ impl SqlBinder<'_> {
                 );
             }
             let table = self.resolve_table_reference(name)?;
+            if name.0.len() >= 2
+                && self.provider.table_schema_checked(&table)?.is_none()
+                && let Some(last) = name.0.last()
+                && matches!(
+                    declared_name(last).as_str(),
+                    "snapshots" | "history" | "files" | "manifests" | "partitions"
+                )
+            {
+                let parent_name = ast::ObjectName(name.0[..name.0.len() - 1].to_vec());
+                let parent_raw = object_name_str(&parent_name);
+                let parent_lower = fold_unquoted_parts(&parent_name);
+                for candidate in relation_candidates(&parent_raw, &parent_lower) {
+                    if self.provider.table_schema_checked(candidate)?.is_some() {
+                        exn::bail!(
+                            SqlError::invalid_sql(
+                                "Time travel (VERSION AS OF / TIMESTAMP AS OF) is not supported on Iceberg metadata tables"
+                            )
+                            .with_span(version.expr().span)
+                        );
+                    }
+                }
+            }
             let spec = TableFunctionSpec::IcebergSnapshot {
                 table: table.clone(),
                 snapshot_id,
