@@ -815,6 +815,3 @@ pub fn decode_alp_f32_selected(
 ) -> Result<MutableBuffer<f32>, IoError> {
     decode_body_selected(body, num_rows, active_rows)
 }
-
-#[cfg(test)]
-mod tests;

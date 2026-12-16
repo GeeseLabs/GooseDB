@@ -1540,6 +1540,7 @@ dependencies = [
  "bytes",
  "crc32fast",
  "exn",
+ "goose-format",
  "goose-function",
  "goose-ir",
  "goose-vector",

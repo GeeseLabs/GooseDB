@@ -44,3 +44,19 @@ fn io_error(e: io::Error) -> IoError {
         _ => IoError::transport(format!("Goose file: {e}")),
     }
 }
+
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub mod test_utils {
+    pub fn decode_fsst(
+        table: &crate::fsst::FsstTable,
+        encoded: &[u8],
+        dst: &mut Vec<u8>,
+    ) -> exn::Result<(usize, u64), crate::IoError> {
+        table.decode_into_padded(encoded, dst, 0)
+    }
+
+    pub use crate::paged::test_utils::*;
+    pub use crate::stripe::test_utils::*;
+    pub const MAX_BLOOM_KEYS: usize = crate::skip_index::MAX_BLOOM_KEYS;
+}
