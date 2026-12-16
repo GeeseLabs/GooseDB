@@ -852,7 +852,7 @@ fn sql_metamorphic_fuzzer_is_deterministic() {
     );
 }
 
-/// Fast deterministic CI gate: 300 seeds across all 9 query families (overrideable via
+/// Fast deterministic CI gate: 300 seeds across all 9 query families (overridable via
 /// `GOOSE_OPT_FUZZ_SEEDS` and `GOOSE_OPT_FUZZ_SEED_BASE`).
 #[test]
 fn sql_metamorphic_differential_gate() {
