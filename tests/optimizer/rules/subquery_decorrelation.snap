@@ -1,0 +1,299 @@
+---
+source: crates/goose-test-utils/tests/optimizer_rule_snapshots.rs
+---
+== positive_correlated_scalar_sum_with_empty_group
+SELECT d.id,
+  (SELECT SUM(f.qty) FROM fact f WHERE f.k = d.id) AS total_qty
+FROM dim d
+ORDER BY d.id NULLS LAST
+---- optimized
+Sort: [id ASC NULLS LAST]
+└─ Project: [id, CASE WHEN (__subquery_4 IS NULL) THEN NULL ELSE __subquery_2 END AS total_qty]
+   └─ Join (Left): on=[id = __subquery_3]
+      ├─ TableScan: dim projection=[id]
+      └─ Project: [SUM(qty) AS __subquery_2, __subquery_0 AS __subquery_3, true AS __subquery_4]
+         └─ Aggregate: groupBy=[[k AS __subquery_0]], aggr=[[SUM(qty)]]
+            └─ TableScan: fact projection=[k, qty]
+
+
+== positive_correlated_scalar_count_zero_on_empty_group
+SELECT d.id,
+  (SELECT COUNT(*) FROM fact f WHERE f.k = d.id) AS match_cnt
+FROM dim d
+ORDER BY d.id NULLS LAST
+---- optimized
+Sort: [id ASC NULLS LAST]
+└─ Project: [id, CASE WHEN (__subquery_4 IS NULL) THEN 0 ELSE __subquery_2 END AS match_cnt]
+   └─ Join (Left): on=[id = __subquery_3]
+      ├─ TableScan: dim projection=[id]
+      └─ Project: [COUNT(*) AS __subquery_2, __subquery_0 AS __subquery_3, true AS __subquery_4]
+         └─ Aggregate: groupBy=[[k AS __subquery_0]], aggr=[[COUNT(*)]]
+            └─ TableScan: fact projection=[k]
+
+
+== positive_correlated_scalar_having_distinguishes_rejected_vs_empty
+SELECT d.id,
+  (SELECT COUNT(*) FROM fact f WHERE f.k = d.id HAVING COUNT(*) >= 2) AS big_cnt
+FROM dim d
+ORDER BY d.id NULLS LAST
+---- optimized
+Sort: [id ASC NULLS LAST]
+└─ Project: [id, CASE WHEN CASE WHEN (__subquery_6 IS NULL) THEN false AS __subquery_2 ELSE __subquery_5 END THEN CASE WHEN (__subquery_6 IS NULL) THEN 0 ELSE __subquery_3 END ELSE NULL END AS big_cnt]
+   └─ Join (Left): on=[id = __subquery_4]
+      ├─ TableScan: dim projection=[id]
+      └─ Project: [COUNT(*) AS __subquery_3, __subquery_0 AS __subquery_4, (COUNT(*) >= 2) AS __subquery_5, true AS __subquery_6]
+         └─ Aggregate: groupBy=[[k AS __subquery_0]], aggr=[[COUNT(*)]]
+            └─ TableScan: fact projection=[k]
+
+
+== positive_correlated_exists_and_not_exists
+SELECT d.id, d.region
+FROM dim d
+WHERE EXISTS (SELECT 1 FROM fact f WHERE f.k = d.id AND f.flag = 1)
+  AND NOT EXISTS (SELECT 1 FROM fact f2 WHERE f2.k = d.id AND f2.qty = 0)
+ORDER BY d.id NULLS LAST, d.region NULLS LAST
+---- optimized
+Sort: [id ASC NULLS LAST, region ASC NULLS LAST]
+└─ Join (LeftAnti): on=[id = __subquery_6]
+   ├─ Join (LeftSemi): on=[id = __subquery_0]
+   │  ├─ TableScan: dim projection=[id, region]
+   │  └─ Project: [k AS __subquery_0]
+   │     └─ Filter: (flag = 1)
+   │        └─ TableScan: fact projection=[k, flag], filters=[(flag = 1)]
+   └─ Project: [k AS __subquery_6]
+      └─ Filter: (qty = 0)
+         └─ TableScan: fact projection=[k, qty], filters=[(qty = 0)]
+
+
+== positive_in_and_not_in_with_nulls
+SELECT m.id, m.val
+FROM metrics m
+WHERE m.grp IN (SELECT k FROM fact WHERE flag = 1)
+  AND m.val NOT IN (SELECT qty FROM fact WHERE k = 1 AND qty IS NOT NULL)
+ORDER BY m.id
+---- optimized
+Sort: [id ASC NULLS LAST]
+└─ Project: [id, val]
+   └─ Filter: NOT __subquery_2
+      └─ Join (LeftMarkIn): on=[val = __subquery_1]
+         ├─ Project: [id, val]
+         │  └─ Join (LeftSemi): on=[grp = __subquery_0]
+         │     ├─ TableScan: metrics projection=[id, grp, val]
+         │     └─ Project: [k AS __subquery_0]
+         │        └─ Filter: (flag = 1)
+         │           └─ TableScan: fact projection=[k, flag], filters=[(flag = 1)]
+         └─ Project: [qty AS __subquery_1]
+            └─ Filter: ((k = 1) AND (qty IS NOT NULL))
+               └─ TableScan: fact projection=[k, qty], filters=[(k = 1), (qty IS NOT NULL)]
+
+
+== positive_not_in_empty_and_null_only_subqueries
+SELECT m.id,
+  m.val NOT IN (SELECT val FROM empty_tbl) AS not_in_empty,
+  m.val NOT IN (SELECT val FROM null_only) AS not_in_nulls
+FROM metrics m
+ORDER BY m.id
+---- optimized
+Sort: [id ASC NULLS LAST]
+└─ Project: [id, NOT __subquery_1 AS not_in_empty, NOT __subquery_3 AS not_in_nulls]
+   └─ Join (LeftMarkIn): on=[val = __subquery_2]
+      ├─ Join (LeftMarkIn): on=[val = __subquery_0]
+      │  ├─ TableScan: metrics projection=[id, val]
+      │  └─ Project: [val AS __subquery_0]
+      │     └─ TableScan: empty_tbl projection=[val]
+      └─ Project: [val AS __subquery_2]
+         └─ TableScan: null_only projection=[val]
+
+
+== positive_quantified_any_all_with_nulls_and_empty
+SELECT m.id,
+  m.val > ANY (SELECT val FROM metrics WHERE grp = 1) AS gt_any_g1,
+  m.val > ALL (SELECT val FROM empty_tbl) AS gt_all_empty,
+  m.val > ALL (SELECT val FROM null_only) AS gt_all_nulls,
+  m.val <= ALL (SELECT val FROM metrics WHERE grp = 2) AS le_all_g2
+FROM metrics m
+ORDER BY m.id
+---- optimized
+Sort: [id ASC NULLS LAST]
+└─ Project: [id, CASE WHEN (__subquery_1 = 0) THEN false ELSE CASE WHEN (__subquery_0 > __subquery_3) THEN true ELSE CASE WHEN ((__subquery_0 IS NULL) OR (__subquery_2 < __subquery_1)) THEN NULL ELSE false END END END AS gt_any_g1, NOT CASE WHEN (__subquery_5 = 0) THEN false ELSE CASE WHEN (__subquery_4 <= __subquery_7) THEN true ELSE CASE WHEN ((__subquery_4 IS NULL) OR (__subquery_6 < __subquery_5)) THEN NULL ELSE false END END END AS gt_all_empty, NOT CASE WHEN (__subquery_9 = 0) THEN false ELSE CASE WHEN (__subquery_8 <= __subquery_11) THEN true ELSE CASE WHEN ((__subquery_8 IS NULL) OR (__subquery_10 < __subquery_9)) THEN NULL ELSE false END END END AS gt_all_nulls, NOT CASE WHEN (__subquery_13 = 0) THEN false ELSE CASE WHEN (__subquery_12 > __subquery_15) THEN true ELSE CASE WHEN ((__subquery_12 IS NULL) OR (__subquery_14 < __subquery_13)) THEN NULL ELSE false END END END AS le_all_g2]
+   └─ Join (Cross): on=[]
+      ├─ Project: [id, __subquery_0, __subquery_1, __subquery_2, __subquery_3, __subquery_4, __subquery_5, __subquery_6, __subquery_7, __subquery_8, __subquery_9, __subquery_10, __subquery_11, val AS __subquery_12]
+      │  └─ Join (Cross): on=[]
+      │     ├─ Project: [id, val, __subquery_0, __subquery_1, __subquery_2, __subquery_3, __subquery_4, __subquery_5, __subquery_6, __subquery_7, val AS __subquery_8]
+      │     │  └─ Join (Cross): on=[]
+      │     │     ├─ Project: [id, val, __subquery_0, __subquery_1, __subquery_2, __subquery_3, val AS __subquery_4]
+      │     │     │  └─ Join (Cross): on=[]
+      │     │     │     ├─ Project: [id, val, val AS __subquery_0]
+      │     │     │     │  └─ TableScan: metrics projection=[id, val]
+      │     │     │     └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*), COUNT(val), MIN(val)]]
+      │     │     │        └─ Project: [val]
+      │     │     │           └─ Filter: (grp = 1)
+      │     │     │              └─ TableScan: metrics projection=[grp, val], filters=[(grp = 1)]
+      │     │     └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*), COUNT(val), MAX(val)]]
+      │     │        └─ TableScan: empty_tbl projection=[val]
+      │     └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*), COUNT(val), MAX(val)]]
+      │        └─ TableScan: null_only projection=[val]
+      └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*), COUNT(val), MIN(val)]]
+         └─ Project: [val]
+            └─ Filter: (grp = 2)
+               └─ TableScan: metrics projection=[grp, val], filters=[(grp = 2)]
+
+
+== positive_correlated_scalar_window_sharing
+SELECT f.k, f.amt
+FROM fact f
+WHERE f.amt > (SELECT AVG(f2.amt) FROM fact f2 WHERE f2.k = f.k)
+ORDER BY f.k, f.amt
+---- optimized
+Sort: [k ASC NULLS LAST, amt ASC NULLS LAST]
+└─ Project: [k, amt]
+   └─ Filter: (CAST(amt AS Float64) > __subquery_0)
+      └─ Window: [AVG(amt) FILTER (WHERE (k IS NOT NULL)) OVER (PARTITION BY k) AS __subquery_0], partition_limit=None
+         └─ TableScan: fact projection=[k, amt]
+
+
+== positive_having_global_scalar_window_sharing
+SELECT k, SUM(amt) AS grp_amt
+FROM fact
+GROUP BY k
+HAVING SUM(amt) > (SELECT SUM(amt) / 4 FROM fact)
+ORDER BY k NULLS LAST
+---- optimized
+Sort: [k ASC NULLS LAST]
+└─ Project: [k, SUM(amt) AS grp_amt]
+   └─ Filter: (CAST(SUM(amt) AS Float64) > (__subquery_0 / 4))
+      └─ Window: [SUM(SUM(amt)) OVER () AS __subquery_0], partition_limit=None
+         └─ Aggregate: groupBy=[[k]], aggr=[[SUM(amt)]]
+            └─ TableScan: fact projection=[k, amt]
+
+
+== positive_subquery_in_left_join_on_preserves_unmatched_rows
+SELECT d.id, f.qty
+FROM dim d
+LEFT JOIN fact f
+  ON d.id = f.k
+ AND EXISTS (SELECT 1 FROM metrics m WHERE m.grp = f.k AND m.flag = 1)
+ORDER BY d.id NULLS LAST, f.qty NULLS LAST
+---- optimized
+WithCtes
+├─ CTE 1:
+│  └─ Window: [ROW_NUMBER() OVER () AS __subquery_0], partition_limit=None
+│     └─ TableScan: dim projection=[id]
+├─ CTE 2:
+│  └─ Project: [id, __subquery_0, k, qty]
+│     └─ Join (Inner): on=[k = id]
+│        ├─ TableScan: fact projection=[k, qty]
+│        └─ CteRef 1
+├─ CTE 3:
+│  └─ Project: [id, __subquery_0, qty]
+│     └─ Filter: __subquery_7
+│        └─ Join (LeftMark): on=[], filter=(k IS NOT DISTINCT FROM __subquery_6)
+│           ├─ CteRef 2
+│           └─ Project: [__subquery_1 AS __subquery_6]
+│              └─ Join (Inner): on=[__subquery_1 = grp]
+│                 ├─ Aggregate: groupBy=[[__subquery_1]], aggr=[[]]
+│                 │  └─ Project: [k AS __subquery_1]
+│                 │     └─ CteRef 2
+│                 └─ Filter: (flag = 1)
+│                    └─ TableScan: metrics projection=[grp, flag], filters=[(flag = 1)]
+└─ Body:
+   └─ Sort: [id ASC NULLS LAST, qty ASC NULLS LAST]
+      └─ UnionAll
+         ├─ Project: [id, qty]
+         │  └─ CteRef 3
+         └─ Project: [id, NULL AS qty]
+            └─ Join (LeftAnti): on=[__subquery_0 = __subquery_8]
+               ├─ CteRef 1
+               └─ Project: [__subquery_0 AS __subquery_8]
+                  └─ CteRef 3
+
+
+== positive_correlated_subquery_inside_case_guard
+SELECT m.id,
+  CASE WHEN m.flag = 1
+       THEN (SELECT MAX(f.qty) FROM fact f WHERE f.k = m.grp)
+       ELSE -1
+  END AS guarded_max
+FROM metrics m
+ORDER BY m.id
+---- optimized
+WithCtes
+├─ CTE 1:
+│  └─ Project: [id, grp, CASE WHEN (flag = 1) THEN true ELSE false END AS __subquery_0]
+│     └─ TableScan: metrics projection=[id, grp, flag]
+└─ Body:
+   └─ Sort: [id ASC NULLS LAST]
+      └─ Project: [id, CASE WHEN __subquery_0 THEN CASE WHEN (__subquery_6 IS NULL) THEN NULL ELSE __subquery_4 END ELSE -1 END AS guarded_max]
+         └─ Join (Left): on=[], filter=((grp IS NOT DISTINCT FROM __subquery_5) AND __subquery_0)
+            ├─ CteRef 1
+            └─ Project: [__outer_state_0 AS __subquery_4, __subquery_1 AS __subquery_5, true AS __subquery_6]
+               └─ Join (Inner): on=[k = __subquery_1]
+                  ├─ Aggregate: groupBy=[[k]], aggr=[[MAX(qty)]]
+                  │  └─ TableScan: fact projection=[k, qty]
+                  └─ Aggregate: groupBy=[[__subquery_1]], aggr=[[]]
+                     └─ Project: [grp AS __subquery_1]
+                        └─ Filter: __subquery_0
+                           └─ CteRef 1
+
+
+== positive_subquery_referencing_outer_cte
+WITH active_m AS (
+  SELECT id, grp, val FROM metrics WHERE flag = 1
+)
+SELECT a.id, a.val
+FROM active_m a
+WHERE EXISTS (
+  SELECT 1 FROM active_m b WHERE b.grp = a.grp AND b.val > a.val
+)
+ORDER BY a.id
+---- optimized
+Sort: [id ASC NULLS LAST]
+└─ Project: [id, val]
+   └─ Join (LeftSemi): on=[grp = __subquery_1], filter=(__subquery_2 > val)
+      ├─ Project: [id, grp, val]
+      │  └─ Filter: (flag = 1)
+      │     └─ TableScan: metrics projection=[*], filters=[(flag = 1)]
+      └─ Project: [grp AS __subquery_1, val AS __subquery_2]
+         └─ Filter: (flag = 1)
+            └─ TableScan: metrics projection=[grp, val, flag], filters=[(flag = 1)]
+
+
+== positive_disjunctive_exists_in_or_predicate
+SELECT m.id, m.grp
+FROM metrics m
+WHERE m.flag = 1
+   OR EXISTS (SELECT 1 FROM fact f WHERE f.k = m.grp AND f.qty >= 10)
+ORDER BY m.id
+---- optimized
+Sort: [id ASC NULLS LAST]
+└─ Project: [id, grp]
+   └─ Filter: ((flag = 1) OR __subquery_6)
+      └─ Join (LeftMark): on=[grp = __subquery_0]
+         ├─ TableScan: metrics projection=[id, grp, flag]
+         └─ Project: [k AS __subquery_0]
+            └─ Filter: (qty >= 10)
+               └─ TableScan: fact projection=[k, qty], filters=[(qty >= 10)]
+
+
+== negative_plain_join_without_subquery_unchanged
+SELECT d.id, f.qty
+FROM dim d
+JOIN fact f ON d.id = f.k
+ORDER BY d.id, f.qty NULLS LAST
+---- optimized
+Sort: [id ASC NULLS LAST, qty ASC NULLS LAST]
+└─ Project: [id, qty]
+   └─ Join (Inner): on=[k = id]
+      ├─ TableScan: fact projection=[k, qty]
+      └─ TableScan: dim projection=[id]
+
+
+== negative_uncorrelated_derived_table_in_from_unchanged
+SELECT t.grp, t.total_val
+FROM (SELECT grp, SUM(val) AS total_val FROM metrics GROUP BY grp) t
+ORDER BY t.grp NULLS LAST
+---- optimized
+Sort: [grp ASC NULLS LAST]
+└─ Project: [grp, SUM(val) AS total_val]
+   └─ Aggregate: groupBy=[[grp]], aggr=[[SUM(val)]]
+      └─ TableScan: metrics projection=[grp, val]

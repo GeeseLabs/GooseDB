@@ -1748,6 +1748,7 @@ dependencies = [
  "goose-sql",
  "goose-test-utils",
  "goose-vector",
+ "insta",
  "serde_json",
  "stacksafe",
  "tempfile",
