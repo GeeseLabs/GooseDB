@@ -171,6 +171,18 @@ fn execute() -> Result<(), String> {
             cmd.extend_from_slice(rest);
             run("cargo", &cmd)
         }
+        ["trace-opt", rest @ ..] => {
+            let mut cmd = vec![
+                "run",
+                "-p",
+                "goose-dataframe",
+                "--example",
+                "trace-opt",
+                "--",
+            ];
+            cmd.extend_from_slice(rest);
+            run("cargo", &cmd)
+        }
         ["-h" | "--help"] => {
             println!("{USAGE}");
             Ok(())
@@ -179,7 +191,7 @@ fn execute() -> Result<(), String> {
     }
 }
 
-const USAGE: &str = "Usage: cargo x check [args...] | test [--layer unit|behavior|integration] [args...] | lint [--fix] | policy | bench [args...] | tpchgen [args...]";
+const USAGE: &str = "Usage: cargo x check [args...] | test [--layer unit|behavior|integration] [args...] | lint [--fix] | policy | bench [args...] | tpchgen [args...] | trace-opt [args...]";
 
 fn main() -> ExitCode {
     match execute() {

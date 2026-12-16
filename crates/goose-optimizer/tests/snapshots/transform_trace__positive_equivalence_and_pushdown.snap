@@ -1,0 +1,68 @@
+---
+source: crates/goose-optimizer/tests/transform_trace.rs
+expression: rendered
+---
+== Initial Logical Plan == [verify: ok]
+Project: [o_id, c_id]
+│ facts: const={c_id=42}, not_null=[c_id]
+└─ Filter: ((o_cust = 42) AND (c_tier > 5))
+   │ facts: const={o_cust=42, c_id=42}, not_null=[o_cust, c_id, c_tier], bounds={c_tier: [6, 9223372036854775807]}, equiv=[[o_cust, c_id]]
+   └─ Join (Inner): on=[o_cust = c_id]
+      │ facts: not_null=[o_cust, c_id], equiv=[[o_cust, c_id]]
+      ├─ TableScan: orders projection=[*]
+      └─ TableScan: customers projection=[*]
+
+== Optimization Passes ==
+[main iter 0] EquivalencePropagation (APPLIED) [verify: ok]
+Project: [o_id, 42 AS c_id]
+│ facts: const={c_id=42}, not_null=[c_id]
+└─ Filter: (c_id = 42)
+   │ facts: const={o_cust=42, c_id=42}, not_null=[o_cust, c_id, c_tier], bounds={c_tier: [6, 9223372036854775807]}, equiv=[[o_cust, c_id]]
+   └─ Filter: ((o_cust = 42) AND (c_tier > 5))
+      │ facts: const={o_cust=42, c_id=42}, not_null=[o_cust, c_id, c_tier], bounds={c_tier: [6, 9223372036854775807]}, equiv=[[o_cust, c_id]]
+      └─ Join (Inner): on=[o_cust = c_id]
+         │ facts: not_null=[o_cust, c_id], equiv=[[o_cust, c_id]]
+         ├─ TableScan: orders projection=[*]
+         └─ TableScan: customers projection=[*]
+[main iter 0] PredicatePushdown (APPLIED) [verify: ok]
+Project: [o_id, 42 AS c_id]
+│ facts: const={c_id=42}, not_null=[c_id]
+└─ Join (Inner): on=[o_cust = c_id]
+   │ facts: const={o_cust=42, c_id=42}, not_null=[o_cust, c_id, c_tier], bounds={c_tier: [6, 9223372036854775807]}, equiv=[[o_cust, c_id]]
+   ├─ Filter: (o_cust = 42)
+   │  │ facts: const={o_cust=42}, not_null=[o_cust]
+   │  └─ TableScan: orders projection=[*], filters=[(o_cust = 42)]
+   └─ Filter: ((c_tier > 5) AND (c_id = 42))
+      │ facts: const={c_id=42}, not_null=[c_id, c_tier], bounds={c_tier: [6, 9223372036854775807]}
+      └─ TableScan: customers projection=[*], filters=[(c_tier > 5), (c_id = 42)]
+[main iter 0] ProjectionPruning (APPLIED) [verify: ok]
+Project: [o_id, 42 AS c_id]
+│ facts: const={c_id=42}, not_null=[c_id]
+└─ Join (Inner): on=[o_cust = c_id]
+   │ facts: const={o_cust=42, c_id=42}, not_null=[o_cust, c_id, c_tier], bounds={c_tier: [6, 9223372036854775807]}, equiv=[[o_cust, c_id]]
+   ├─ Filter: (o_cust = 42)
+   │  │ facts: const={o_cust=42}, not_null=[o_cust]
+   │  └─ TableScan: orders projection=[o_id, o_cust], filters=[(o_cust = 42)]
+   └─ Filter: ((c_tier > 5) AND (c_id = 42))
+      │ facts: const={c_id=42}, not_null=[c_id, c_tier], bounds={c_tier: [6, 9223372036854775807]}
+      └─ TableScan: customers projection=[*], filters=[(c_tier > 5), (c_id = 42)]
+
+== Join Search Trace ==
+join component=0 path=two-table leaves=2
+leaf id=0 table=orders base=10000 rows=500 base_evidence=stats(default:base-rows):point=10000 rows_evidence=stats(default:predicate-selectivity):point=500
+leaf id=1 table=customers base=10000 rows=165 base_evidence=stats(default:base-rows):point=10000 rows_evidence=stats(default:predicate-selectivity):point=165
+edge left=0 right=1 keys=o_cust=c_id
+join estimate basis=0 mask=3 assumed_domain=1 capped_floor=82500 floor_source=derived:key-domain risk=82500 risk_source=risk:unknown-key-multiplicity upper=unknown
+chosen tree=(0,1)
+
+== Final Logical Plan == [verify: ok]
+Project: [o_id, 42 AS c_id]
+│ facts: const={c_id=42}, not_null=[c_id]
+└─ Join (Inner): on=[o_cust = c_id]
+   │ facts: const={o_cust=42, c_id=42}, not_null=[o_cust, c_id, c_tier], bounds={c_tier: [6, 9223372036854775807]}, equiv=[[o_cust, c_id]]
+   ├─ Filter: (o_cust = 42)
+   │  │ facts: const={o_cust=42}, not_null=[o_cust]
+   │  └─ TableScan: orders projection=[o_id, o_cust], filters=[(o_cust = 42)]
+   └─ Filter: ((c_tier > 5) AND (c_id = 42))
+      │ facts: const={c_id=42}, not_null=[c_id, c_tier], bounds={c_tier: [6, 9223372036854775807]}
+      └─ TableScan: customers projection=[*], filters=[(c_tier > 5), (c_id = 42)]

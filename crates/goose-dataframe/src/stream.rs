@@ -247,6 +247,24 @@ impl SessionContext {
             .map_err(DataFrameError::from_exec)?;
         Ok((physical, catalog))
     }
+
+    /// Plans an already-optimized logical plan for `workers` and renders its physical plan tree.
+    #[doc(hidden)]
+    pub fn physical_plan_display_for_optimized(
+        &self,
+        opt: &LogicalPlan,
+        workers: usize,
+    ) -> exn::Result<String, DataFrameError> {
+        let _context = self.enter_context();
+        let catalog = self.catalog_for_plan_tables(&opt.referenced_tables(), true)?;
+        let (physical, _) = PhysicalPlanner::new_with_stats(self.config(), &catalog, Some(self))
+            .plan_with_choices(opt, workers.max(1), false)
+            .map_err(DataFrameError::from_exec)?;
+        let pruning = physical
+            .scan_pruning(&catalog)
+            .map_err(DataFrameError::from_exec)?;
+        Ok(physical.explain_tree(&pruning).render(ExplainFormat::Text))
+    }
 }
 
 impl PlannedQuery<'_> {

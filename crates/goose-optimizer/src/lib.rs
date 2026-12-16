@@ -17,6 +17,7 @@
 
 pub mod cardinality;
 pub mod rules;
+pub mod trace;
 pub mod verify;
 
 #[cfg(test)]
@@ -29,6 +30,11 @@ use goose_ir::LogicalPlan;
 use goose_ir::StatisticsProvider;
 pub use rules::join_reorder::JoinTrace;
 pub use rules::join_reorder::PricedSubset;
+pub use trace::OptimizationResult;
+pub use trace::OptimizerStage;
+pub use trace::RuleTraceEntry;
+pub use trace::TraceOptions;
+pub use trace::VerifyStatus;
 
 use crate::rules::ConstantFolding;
 use crate::rules::FilterMerge;
@@ -37,7 +43,9 @@ use crate::rules::LimitPushdown;
 use crate::rules::PredicatePushdown;
 use crate::rules::ProjectionPruning;
 use crate::rules::RedundantElimination;
+use crate::verify::Phase;
 use crate::verify::RuleChecks;
+use crate::verify::verify_plan;
 
 pub trait OptimizerRule: Send + Sync {
     fn name(&self) -> &'static str;
@@ -51,80 +59,81 @@ pub trait OptimizerRule: Send + Sync {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct RuleTraceEntry {
-    pub iteration: usize,
-    pub rule_name: &'static str,
-    pub changed: bool,
-    pub plan_tree: String,
-}
-
 /// Topology-independent work retained while a coordinator prices and admits the query.
 pub struct PreRoutingPlan {
     pub plan: LogicalPlan,
     pub trace: Option<Vec<RuleTraceEntry>>,
+    initial_plan_tree: Option<String>,
     next_iteration: usize,
     checks: RuleChecks,
 }
 
-fn record(
-    trace: &mut Vec<RuleTraceEntry>,
+#[derive(Clone, Copy)]
+struct RuleEvent<'a> {
+    stage: OptimizerStage,
     iteration: usize,
     rule_name: &'static str,
     changed: bool,
-    plan: &LogicalPlan,
-) {
+    skipped: bool,
+    plan: &'a LogicalPlan,
+}
+
+fn verify_status(plan: &LogicalPlan, phase: Phase) -> VerifyStatus {
+    match verify_plan(plan, phase) {
+        Ok(_) => VerifyStatus::Ok,
+        Err(err) => VerifyStatus::Error(err.to_string()),
+    }
+}
+
+fn record_entry(
+    trace: &mut Vec<RuleTraceEntry>,
+    event: RuleEvent<'_>,
+    options: &TraceOptions,
+    has_stats: bool,
+) -> bool {
+    let verify = if options.verify_each_pass && event.changed {
+        verify_status(event.plan, Phase::Bound)
+    } else {
+        VerifyStatus::NotRun
+    };
+    let verify_failed = verify.is_error();
+    let needs_why_not = !event.changed
+        && (options.matches_why_not(event.rule_name) || (options.all_passes && event.skipped));
+    let why_not = needs_why_not
+        .then(|| trace::diagnose_why_not(event.rule_name, event.plan, event.skipped, has_stats));
+    let plan_tree = if event.changed {
+        event.plan.display_tree()
+    } else {
+        String::new()
+    };
+    let plan_tree_with_facts = if event.changed && options.include_facts {
+        trace::display_tree_with_facts(event.plan)
+    } else {
+        String::new()
+    };
+    let root_facts = if event.changed && options.include_facts {
+        trace::summarize_root_facts(event.plan)
+    } else {
+        String::new()
+    };
     trace.push(RuleTraceEntry {
-        iteration,
-        rule_name,
-        changed,
-        plan_tree: if changed {
-            plan.display_tree()
-        } else {
-            String::new()
-        },
+        stage: event.stage,
+        iteration: event.iteration,
+        rule_name: event.rule_name,
+        changed: event.changed,
+        skipped: event.skipped,
+        plan_tree,
+        plan_tree_with_facts,
+        root_facts,
+        verify,
+        why_not,
     });
-}
-
-#[derive(Debug, Clone)]
-pub struct OptimizationResult {
-    pub plan: LogicalPlan,
-    pub trace: Vec<RuleTraceEntry>,
-    pub join_trace: String,
-    pub join_subsets: Vec<PricedSubset>,
-    join_scan_components: Vec<Vec<Option<String>>>,
-}
-
-impl OptimizationResult {
-    pub fn take_join_search(&mut self) -> JoinTrace {
-        JoinTrace {
-            text: std::mem::take(&mut self.join_trace),
-            scan_components: std::mem::take(&mut self.join_scan_components),
-            subsets: std::mem::take(&mut self.join_subsets),
-        }
-    }
-
-    pub fn format_trace(&self) -> String {
-        let mut out = String::new();
-        for entry in &self.trace {
-            if entry.changed {
-                out.push_str(&format!(
-                    "[iter {}] Rule {} APPLIED:\n{}\n",
-                    entry.iteration, entry.rule_name, entry.plan_tree
-                ));
-            }
-        }
-        if out.is_empty() {
-            out.push_str("No RBO rules modified the plan.\n");
-        }
-        out.push_str(&self.join_trace);
-        out
-    }
+    options.stop_on_verify_error && verify_failed
 }
 
 /// Staged Rule-Based & Cost-Based Optimizer with per-rule trace logging.
 pub struct Optimizer {
-    skipped_rule: Option<&'static str>,
+    skipped_rule: Option<String>,
     topology: Option<JoinReorder>,
     normalize_rules: Vec<Box<dyn OptimizerRule>>,
     rules: Vec<Box<dyn OptimizerRule>>,
@@ -211,9 +220,15 @@ impl Optimizer {
     }
 
     /// Omit one named rewrite in every stage while preserving the other rules and topology.
-    pub fn without_rule(mut self, name: &'static str) -> Self {
-        self.skipped_rule = Some(name);
+    pub fn without_rule(mut self, name: impl Into<String>) -> Self {
+        self.skipped_rule = Some(name.into());
         self
+    }
+
+    fn is_skipped(&self, rule_name: &str) -> bool {
+        self.skipped_rule
+            .as_deref()
+            .is_some_and(|skipped| skipped.eq_ignore_ascii_case(rule_name))
     }
 
     pub fn optimize(&self, plan: LogicalPlan) -> Result<LogicalPlan, IrError> {
@@ -237,23 +252,83 @@ impl Optimizer {
         plan: LogicalPlan,
         stats: Option<&dyn StatisticsProvider>,
     ) -> Result<OptimizationResult, IrError> {
+        self.optimize_with_trace_options(plan, stats, &TraceOptions::default())
+    }
+
+    /// Runs the optimizer with explicit [`TraceOptions`] controlling algebraic fact annotations,
+    /// per-pass verification, unchanged-pass visibility, and `why-not` diagnostics.
+    pub fn optimize_with_trace_options(
+        &self,
+        plan: LogicalPlan,
+        stats: Option<&dyn StatisticsProvider>,
+        options: &TraceOptions,
+    ) -> Result<OptimizationResult, IrError> {
+        let initial_plan_tree = plan.display_tree();
+        let initial_plan_tree_with_facts = if options.include_facts {
+            trace::display_tree_with_facts(&plan)
+        } else {
+            String::new()
+        };
+        let initial_verify = if options.verify_each_pass {
+            verify_status(&plan, Phase::Bound)
+        } else {
+            VerifyStatus::NotRun
+        };
         let mut trace = Vec::new();
         let join_trace = std::cell::RefCell::new(JoinTrace::default());
-        let mut observe = |iteration, name, changed, p: &LogicalPlan| {
-            record(&mut trace, iteration, name, changed, p)
+        let has_stats = stats.is_some();
+        let mut observe =
+            |event: RuleEvent<'_>| -> bool { record_entry(&mut trace, event, options, has_stats) };
+        // When diagnostic per-pass verification is enabled, record failures into the trace
+        // instead of discarding earlier passes via `RuleChecks` early-bail.
+        let checks = if options.verify_each_pass {
+            RuleChecks::disabled()
+        } else {
+            RuleChecks::for_input(&plan)
         };
-        let (plan, iteration, checks) = self.normalize(plan, stats, &mut observe)?;
-        let plan = self.finish(
-            plan,
-            self.topology,
-            stats,
-            (iteration, &checks),
-            Some(&join_trace),
-            &mut observe,
-        )?;
+        let (plan, iteration, halted) =
+            self.normalize_with_checks(plan, &checks, stats, &mut observe)?;
+        let (plan, halted) = if halted {
+            (plan, true)
+        } else {
+            self.finish(
+                plan,
+                self.topology,
+                stats,
+                (iteration, &checks),
+                Some(&join_trace),
+                &mut observe,
+            )?
+        };
+        let final_plan_tree = plan.display_tree();
+        let final_plan_tree_with_facts = if options.include_facts {
+            trace::display_tree_with_facts(&plan)
+        } else {
+            String::new()
+        };
+        let final_verify = if options.verify_each_pass {
+            if halted {
+                VerifyStatus::NotRun
+            } else {
+                let phase = if self.topology.is_some() && self.skipped_rule.is_none() {
+                    Phase::Optimized
+                } else {
+                    Phase::Bound
+                };
+                verify_status(&plan, phase)
+            }
+        } else {
+            VerifyStatus::NotRun
+        };
         let join_trace = join_trace.into_inner();
         Ok(OptimizationResult {
             plan,
+            initial_plan_tree,
+            initial_plan_tree_with_facts,
+            initial_verify,
+            final_plan_tree,
+            final_plan_tree_with_facts,
+            final_verify,
             trace,
             join_trace: join_trace.text,
             join_subsets: join_trace.subsets,
@@ -265,18 +340,24 @@ impl Optimizer {
         &self,
         plan: LogicalPlan,
         stats: Option<&dyn StatisticsProvider>,
-        trace: bool,
+        trace_enabled: bool,
     ) -> Result<PreRoutingPlan, IrError> {
-        let mut trace = trace.then(Vec::new);
-        let (plan, next_iteration, checks) =
-            self.normalize(plan, stats, &mut |iteration, name, changed, plan| {
+        let initial_plan_tree = trace_enabled.then(|| plan.display_tree());
+        let mut trace = trace_enabled.then(Vec::new);
+        let options = TraceOptions::default();
+        let has_stats = stats.is_some();
+        let checks = RuleChecks::for_input(&plan);
+        let (plan, next_iteration, _) =
+            self.normalize_with_checks(plan, &checks, stats, &mut |event| {
                 if let Some(trace) = &mut trace {
-                    record(trace, iteration, name, changed, plan);
+                    record_entry(trace, event, &options, has_stats);
                 }
+                false
             })?;
         Ok(PreRoutingPlan {
             plan,
             trace,
+            initial_plan_tree,
             next_iteration,
             checks,
         })
@@ -293,6 +374,7 @@ impl Optimizer {
         let PreRoutingPlan {
             plan,
             mut trace,
+            initial_plan_tree,
             next_iteration,
             checks,
         } = prepared;
@@ -303,23 +385,37 @@ impl Optimizer {
         let join_trace = trace
             .as_ref()
             .map(|_| std::cell::RefCell::new(JoinTrace::default()));
-        let plan = self.finish(
+        let options = TraceOptions::default();
+        let has_stats = stats.is_some();
+        let (plan, _) = self.finish(
             plan,
             pool,
             stats,
             (next_iteration, &checks),
             join_trace.as_ref(),
-            &mut |iteration, name, changed, plan| {
+            &mut |event| {
                 if let Some(trace) = &mut trace {
-                    record(trace, iteration, name, changed, plan);
+                    record_entry(trace, event, &options, has_stats);
                 }
+                false
             },
         )?;
+        let final_plan_tree = if trace.is_some() {
+            plan.display_tree()
+        } else {
+            String::new()
+        };
         let join_trace = join_trace
             .map(std::cell::RefCell::into_inner)
             .unwrap_or_default();
         Ok(OptimizationResult {
             plan,
+            initial_plan_tree: initial_plan_tree.unwrap_or_default(),
+            initial_plan_tree_with_facts: String::new(),
+            initial_verify: VerifyStatus::NotRun,
+            final_plan_tree,
+            final_plan_tree_with_facts: String::new(),
+            final_verify: VerifyStatus::NotRun,
             trace: trace.unwrap_or_default(),
             join_trace: join_trace.text,
             join_subsets: join_trace.subsets,
@@ -336,56 +432,107 @@ impl Optimizer {
         stats: Option<&dyn StatisticsProvider>,
         mut observe: impl FnMut(usize, &'static str, bool, &LogicalPlan),
     ) -> Result<LogicalPlan, IrError> {
-        let (plan, next_iteration, checks) = self.normalize(plan, stats, &mut observe)?;
+        let checks = RuleChecks::for_input(&plan);
+        let mut forward = |event: RuleEvent<'_>| -> bool {
+            if !event.skipped {
+                observe(event.iteration, event.rule_name, event.changed, event.plan);
+            }
+            false
+        };
+        let (plan, next_iteration, _) =
+            self.normalize_with_checks(plan, &checks, stats, &mut forward)?;
         self.finish(
             plan,
             self.topology,
             stats,
             (next_iteration, &checks),
             None,
-            &mut observe,
+            &mut forward,
         )
+        .map(|(plan, _)| plan)
     }
 
     fn apply_rules(
         &self,
         mut plan: LogicalPlan,
         rules: &[&dyn OptimizerRule],
+        stage: OptimizerStage,
         (iteration, checks): (usize, &RuleChecks),
         stats: Option<&dyn StatisticsProvider>,
-        observe: &mut impl FnMut(usize, &'static str, bool, &LogicalPlan),
-    ) -> Result<(LogicalPlan, bool), IrError> {
+        observe: &mut impl FnMut(RuleEvent<'_>) -> bool,
+    ) -> Result<(LogicalPlan, bool, bool), IrError> {
         let mut any_changed = false;
         for &rule in rules {
-            if self.skipped_rule == Some(rule.name()) {
+            if self.is_skipped(rule.name()) {
+                let halt = observe(RuleEvent {
+                    stage,
+                    iteration,
+                    rule_name: rule.name(),
+                    changed: false,
+                    skipped: true,
+                    plan: &plan,
+                });
+                if halt {
+                    return Ok((plan, any_changed, true));
+                }
                 continue;
             }
             let before = checks.before(&plan);
             let (next_plan, changed) = rule.optimize_with_stats(plan, stats)?;
             checks.after(rule.name(), before, &next_plan, changed)?;
-            observe(iteration, rule.name(), changed, &next_plan);
+            let halt = observe(RuleEvent {
+                stage,
+                iteration,
+                rule_name: rule.name(),
+                changed,
+                skipped: false,
+                plan: &next_plan,
+            });
             plan = next_plan;
             any_changed |= changed;
+            if halt {
+                return Ok((plan, any_changed, true));
+            }
         }
-        Ok((plan, any_changed))
+        Ok((plan, any_changed, false))
     }
 
-    fn normalize(
+    fn normalize_with_checks(
         &self,
         mut plan: LogicalPlan,
+        checks: &RuleChecks,
         stats: Option<&dyn StatisticsProvider>,
-        observe: &mut impl FnMut(usize, &'static str, bool, &LogicalPlan),
-    ) -> Result<(LogicalPlan, usize, RuleChecks), IrError> {
-        let checks = RuleChecks::for_input(&plan);
+        observe: &mut impl FnMut(RuleEvent<'_>) -> bool,
+    ) -> Result<(LogicalPlan, usize, bool), IrError> {
         let norm: Vec<_> = self.normalize_rules.iter().map(|r| r.as_ref()).collect();
-        (plan, _) = self.apply_rules(plan, &norm, (0, &checks), stats, observe)?;
+        let (next, _, halted) = self.apply_rules(
+            plan,
+            &norm,
+            OptimizerStage::Normalize,
+            (0, checks),
+            stats,
+            observe,
+        )?;
+        plan = next;
+        if halted {
+            return Ok((plan, 0, true));
+        }
         let main: Vec<_> = self.rules.iter().map(|r| r.as_ref()).collect();
         let mut next_iter = 0usize;
         for iteration in 0..self.max_iterations {
             next_iter = iteration + 1;
-            let (next_plan, any_changed) =
-                self.apply_rules(plan, &main, (iteration, &checks), stats, observe)?;
+            let (next_plan, any_changed, halted) = self.apply_rules(
+                plan,
+                &main,
+                OptimizerStage::Main,
+                (iteration, checks),
+                stats,
+                observe,
+            )?;
             plan = next_plan;
+            if halted {
+                return Ok((plan, next_iter, true));
+            }
             if !any_changed {
                 break;
             }
@@ -399,16 +546,32 @@ impl Optimizer {
                 &rules::aggregate_membership::GroupedMembership,
                 &rules::intersect_inputs::IntersectInputs,
             ];
-            (plan, _) = self.apply_rules(plan, pre, (next_iter, &checks), stats, observe)?;
-            (plan, _) = self.apply_rules(
+            let (next, _, halted) = self.apply_rules(
                 plan,
-                PRE_REORDER_LAYOUT_RULES,
-                (next_iter, &checks),
+                pre,
+                OptimizerStage::PreReorder,
+                (next_iter, checks),
                 stats,
                 observe,
             )?;
+            plan = next;
+            if halted {
+                return Ok((plan, next_iter, true));
+            }
+            let (next, _, halted) = self.apply_rules(
+                plan,
+                PRE_REORDER_LAYOUT_RULES,
+                OptimizerStage::PreReorder,
+                (next_iter, checks),
+                stats,
+                observe,
+            )?;
+            plan = next;
+            if halted {
+                return Ok((plan, next_iter, true));
+            }
         }
-        Ok((plan, next_iter, checks))
+        Ok((plan, next_iter, false))
     }
 
     fn finish(
@@ -418,8 +581,8 @@ impl Optimizer {
         stats: Option<&dyn StatisticsProvider>,
         (next_iter, checks): (usize, &RuleChecks),
         join_trace: Option<&std::cell::RefCell<JoinTrace>>,
-        observe: &mut impl FnMut(usize, &'static str, bool, &LogicalPlan),
-    ) -> Result<LogicalPlan, IrError> {
+        observe: &mut impl FnMut(RuleEvent<'_>) -> bool,
+    ) -> Result<(LogicalPlan, bool), IrError> {
         if let (Some(trace), Some(stats)) = (join_trace, stats) {
             for table in plan.referenced_tables() {
                 for reason in stats.ignored_statistics(&table) {
@@ -432,12 +595,34 @@ impl Optimizer {
             }
         }
         if let Some(rule) = pool {
-            if self.skipped_rule != Some(JoinReorder::NAME) {
+            if self.is_skipped(JoinReorder::NAME) {
+                let halt = observe(RuleEvent {
+                    stage: OptimizerStage::JoinReorder,
+                    iteration: next_iter,
+                    rule_name: JoinReorder::NAME,
+                    changed: false,
+                    skipped: true,
+                    plan: &plan,
+                });
+                if halt {
+                    return Ok((plan, true));
+                }
+            } else {
                 let before = checks.before(&plan);
                 let (next, changed) = rule.search(plan, stats, join_trace)?;
                 checks.after(JoinReorder::NAME, before, &next, changed)?;
-                observe(next_iter, JoinReorder::NAME, changed, &next);
+                let halt = observe(RuleEvent {
+                    stage: OptimizerStage::JoinReorder,
+                    iteration: next_iter,
+                    rule_name: JoinReorder::NAME,
+                    changed,
+                    skipped: false,
+                    plan: &next,
+                });
                 plan = next;
+                if halt {
+                    return Ok((plan, true));
+                }
                 // Reordering exposes new join inputs for predicate and aggregate
                 // placement. Revisit those rules without starting a second search.
                 if changed {
@@ -447,25 +632,40 @@ impl Optimizer {
                         &rules::existential::ExistentialSelfJoin,
                         &PredicatePushdown,
                     ];
-                    (plan, _) =
-                        self.apply_rules(plan, dependent, (next_iter + 1, checks), stats, observe)?;
+                    let (next, _, halted) = self.apply_rules(
+                        plan,
+                        dependent,
+                        OptimizerStage::PostReorder,
+                        (next_iter + 1, checks),
+                        stats,
+                        observe,
+                    )?;
+                    plan = next;
+                    if halted {
+                        return Ok((plan, true));
+                    }
                 }
             }
             // Lift shared inner-join subplans after JoinReorder has placed selective
             // dimensions at the bottom of each branch.
-            (plan, _) = self.apply_rules(
+            let (next, _, halted) = self.apply_rules(
                 plan,
                 POST_LAYOUT_RULES,
+                OptimizerStage::PostLayout,
                 (next_iter + 1, checks),
                 stats,
                 observe,
             )?;
+            plan = next;
+            if halted {
+                return Ok((plan, true));
+            }
         }
         // Only the complete pipeline promises a plan that physical planning accepts.
         if pool.is_some() && self.skipped_rule.is_none() {
             checks.output(&plan)?;
         }
-        Ok(plan)
+        Ok((plan, false))
     }
 }
 
@@ -473,11 +673,15 @@ impl Optimizer {
 fn assert_converges(plan: &LogicalPlan) {
     let opt = Optimizer::new();
     let mut changed = [false; 8];
+    let checks = RuleChecks::for_input(plan);
     let (_, rounds, _) = opt
-        .normalize(plan.clone(), None, &mut |round, _, did_change, _| {
-            if let Some(flag) = changed.get_mut(round) {
-                *flag |= did_change;
+        .normalize_with_checks(plan.clone(), &checks, None, &mut |event| {
+            if event.stage == OptimizerStage::Main
+                && let Some(flag) = changed.get_mut(event.iteration)
+            {
+                *flag |= event.changed;
             }
+            false
         })
         .unwrap();
     assert!(

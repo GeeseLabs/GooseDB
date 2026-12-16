@@ -212,6 +212,11 @@ impl ExplainNode {
         self.write_node(TreePrefix::default(), out, line);
     }
 
+    /// Writes one plan node line using the standard `EXPLAIN` layout and `pad` prefix.
+    pub fn write_plan_line(&self, pad: &TreePrefix, out: &mut String) {
+        self.write_plan(pad, out);
+    }
+
     #[stacksafe]
     fn write_node(
         &self,

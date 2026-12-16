@@ -144,8 +144,20 @@ impl RuleChecks {
         }
     }
 
+    #[cfg(debug_assertions)]
+    pub(crate) fn disabled() -> Self {
+        Self {
+            enabled: std::cell::Cell::new(false),
+        }
+    }
+
     #[cfg(not(debug_assertions))]
     pub(crate) fn for_input(_: &LogicalPlan) -> Self {
+        Self {}
+    }
+
+    #[cfg(not(debug_assertions))]
+    pub(crate) fn disabled() -> Self {
         Self {}
     }
 
