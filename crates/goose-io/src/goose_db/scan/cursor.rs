@@ -53,7 +53,6 @@ use super::SharedColMeta;
 use super::coalesce::CoalescePolicy;
 use super::coalesce::CoalescedReadPlan;
 use super::packed_exec::page_always_true_in_index;
-use super::packed_exec::try_eval_page_predicates_packed;
 use super::prefetch::PAGE_DICT_MASK_SLOT;
 use super::prefetch::check_coalesce_whole_col;
 use super::prefetch::slice_coalesced_paged_col;
@@ -1604,50 +1603,19 @@ impl MorselBatchCursor for GooseMorselCursor {
                                             .dict
                                             .as_ref()
                                             .filter(|dv| dv.data_type() == field.data_type);
-                                        let (sel, opt_vec) = if let Some((sel, opt_vec)) =
-                                            try_eval_page_predicates_packed(
-                                                raw,
-                                                &meta.shared.index,
-                                                p_idx,
-                                                &field,
-                                                meta.shared.narrow_decimal_i64,
-                                                &preds,
-                                                cur_sel.as_ref(),
-                                                need_out,
-                                                &mut pooled.0,
-                                            )? {
-                                            // The packed selection is final: decode a projected
-                                            // column once without evaluating `preds` again.
-                                            let opt_vec = match opt_vec {
-                                                None if need_out && sel.active_count() > 0 => {
-                                                    Some(decode_v2_page(
-                                                        raw,
-                                                        entry,
-                                                        &field,
-                                                        meta.shared.narrow_decimal_i64,
-                                                        eff_dict,
-                                                        meta.shared.fsst.as_deref(),
-                                                        &mut pooled.0,
-                                                    )?)
-                                                }
-                                                opt_vec => opt_vec,
-                                            };
-                                            (sel, opt_vec)
-                                        } else {
-                                            eval_v2_page_predicates(
-                                                raw,
-                                                entry,
-                                                &field,
-                                                meta.shared.narrow_decimal_i64,
-                                                eff_dict,
-                                                dict_mask.as_deref(),
-                                                meta.shared.fsst.as_deref(),
-                                                &preds,
-                                                cur_sel.as_ref(),
-                                                need_out,
-                                                &mut pooled.0,
-                                            )?
-                                        };
+                                        let (sel, opt_vec) = eval_v2_page_predicates(
+                                            raw,
+                                            entry,
+                                            &field,
+                                            meta.shared.narrow_decimal_i64,
+                                            eff_dict,
+                                            dict_mask.as_deref(),
+                                            meta.shared.fsst.as_deref(),
+                                            &preds,
+                                            cur_sel.as_ref(),
+                                            need_out,
+                                            &mut pooled.0,
+                                        )?;
                                         if retain && sel.active_count() > 0 {
                                             let kept = if entry.codec == PageCodec::None {
                                                 bytes.clone()
