@@ -13,7 +13,6 @@
 // limitations under the License.
 
 pub(crate) mod affinity;
-mod asof_join;
 mod grouped_topk;
 mod grouping;
 mod not_in;
