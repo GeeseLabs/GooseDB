@@ -20,8 +20,7 @@ use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::StatisticsProvider;
 use goose_ir::TableScanSpec;
-
-use super::*;
+use goose_optimizer::test_utils::cardinality::*;
 
 fn foreign_key_estimate(
     fact: (&LogicalPlan, &Expr, CardinalityEstimate),
@@ -39,14 +38,13 @@ fn foreign_key_estimate(
     )
 }
 
-use crate::test_utils::MockStats;
+use goose_optimizer::test_utils::MockStats;
 #[test]
 fn groups_from_a_join_are_bounded_by_the_source_domain_and_padding() {
     use goose_ir::TableStatistics;
     use goose_ir::col_ref;
-
-    use crate::test_utils::join;
-    use crate::test_utils::scan;
+    use goose_optimizer::test_utils::join;
+    use goose_optimizer::test_utils::scan;
 
     struct Inputs(Option<u64>);
     impl StatisticsProvider for Inputs {
@@ -117,9 +115,8 @@ fn group_certificates_follow_scan_occurrences_and_exclude_unnest_elements() {
     use goose_ir::Field;
     use goose_ir::col_ref;
     use goose_ir::lit;
-
-    use crate::test_utils::join;
-    use crate::test_utils::scan;
+    use goose_optimizer::test_utils::join;
+    use goose_optimizer::test_utils::scan;
 
     fn grouping(
         input: LogicalPlan,

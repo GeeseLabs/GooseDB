@@ -66,21 +66,36 @@ enum LiteralEncoding {
     Variant(Vec<u8>),
 }
 
-#[cfg(test)]
+#[cfg(feature = "test-utils")]
 std::thread_local! {
-    static TEST_IDENTITY_PLANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static TEST_IDENTITY_SCHEMAS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static TEST_IDENTITY_FIELDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub static TEST_IDENTITY_PLANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub static TEST_IDENTITY_SCHEMAS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub static TEST_IDENTITY_FIELDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Default, PartialEq, Eq, Hash)]
-struct SubqueryIdentity {
+pub struct SubqueryIdentity {
     names: Vec<(Option<String>, String)>,
     schemas: Vec<Vec<FieldIdentity>>,
     literals: Vec<LiteralEncoding>,
 }
 
 impl SubqueryIdentity {
+    #[cfg(feature = "test-utils")]
+    pub fn schema_count(&self) -> usize {
+        self.schemas.len()
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub fn schema_field_count(&self) -> usize {
+        self.schemas.iter().map(Vec::len).sum()
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub fn literal_count(&self) -> usize {
+        self.literals.len()
+    }
+
     fn literal(&mut self, value: &ScalarValue) {
         self.literals.push(match value {
             ScalarValue::Float32(v) => LiteralEncoding::Float32(v.to_bits()),
@@ -93,7 +108,7 @@ impl SubqueryIdentity {
     }
 
     fn fields(&mut self, fields: &[Field]) {
-        #[cfg(test)]
+        #[cfg(feature = "test-utils")]
         {
             TEST_IDENTITY_SCHEMAS.set(TEST_IDENTITY_SCHEMAS.get() + 1);
             TEST_IDENTITY_FIELDS.set(TEST_IDENTITY_FIELDS.get() + fields.len());
@@ -115,7 +130,7 @@ impl SubqueryIdentity {
 
     #[stacksafe::stacksafe]
     fn plan(&mut self, plan: &LogicalPlan) {
-        #[cfg(test)]
+        #[cfg(feature = "test-utils")]
         TEST_IDENTITY_PLANS.set(TEST_IDENTITY_PLANS.get() + 1);
         // Inherited fields are already recorded at their defining operator.
         // Values and empty-input grouping defaults live outside the expression walk.
@@ -175,7 +190,7 @@ impl SubqueryIdentity {
     }
 }
 
-fn subquery_key(expr: &Expr) -> (Expr, SubqueryIdentity) {
+pub fn subquery_key(expr: &Expr) -> (Expr, SubqueryIdentity) {
     let mut identity = SubqueryIdentity::default();
     expr.any_expr(&mut |node| identity.record(node));
     (expr.clone(), identity)
@@ -1012,66 +1027,5 @@ impl Rewrite {
             .map(|f| f.with_nullable(true))
             .collect::<Vec<_>>();
         Ok((JoinType::Left, output, result))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn scalar_key_visits_inherited_wide_schemas_once() {
-        const N: usize = 4096;
-        let schema = Schema::new(
-            (0..N)
-                .map(|i| Field::new(format!("k{i}"), DataType::Int64, false))
-                .collect(),
-        );
-        let output = schema.project(&[0]).unwrap();
-        let mut plan = LogicalPlan::Values {
-            schema,
-            rows: vec![],
-        };
-        for _ in 0..N {
-            plan = LogicalPlan::Limit {
-                input: Box::new(plan),
-                skip: 0,
-                fetch: Some(1),
-            };
-        }
-        let scalar = Expr::ScalarSubquery(Box::new(LogicalPlan::Project {
-            input: Box::new(plan),
-            exprs: vec![col_ref(output.field(0))],
-            schema: output,
-        }));
-        TEST_IDENTITY_PLANS.set(0);
-        TEST_IDENTITY_SCHEMAS.set(0);
-        TEST_IDENTITY_FIELDS.set(0);
-        let (_, identity) = subquery_key(&scalar);
-        assert_eq!(TEST_IDENTITY_PLANS.get(), N + 2);
-        assert_eq!(TEST_IDENTITY_SCHEMAS.get(), 2);
-        assert_eq!(TEST_IDENTITY_FIELDS.get(), N + 1);
-        assert_eq!(identity.schemas.iter().map(Vec::len).sum::<usize>(), N + 1);
-    }
-
-    #[test]
-    fn scalar_key_records_each_schema_and_literal_once() {
-        let key = |f: f32, decimal| {
-            let plan = LogicalPlan::Project {
-                input: Box::new(LogicalPlan::Values {
-                    schema: Schema::new(vec![Field::new("d", DataType::Decimal(5, 1), false)]),
-                    rows: vec![vec![decimal]],
-                }),
-                exprs: vec![lit(f)],
-                schema: Schema::new(vec![Field::new("f", DataType::Float32, false)]),
-            };
-            subquery_key(&Expr::ScalarSubquery(Box::new(plan)))
-        };
-        let original = key(-0.0, ScalarValue::Decimal128(10, 5, 1));
-        assert_eq!(original.1.schemas.len(), 2);
-        assert_eq!(original.1.literals.len(), 2);
-        assert!(original == key(-0.0, ScalarValue::Decimal128(10, 5, 1)));
-        assert!(original != key(0.0, ScalarValue::Decimal128(10, 5, 1)));
-        assert!(original != key(-0.0, ScalarValue::Decimal128(1, 5, 0)));
     }
 }

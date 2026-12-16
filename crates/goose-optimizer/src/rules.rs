@@ -20,10 +20,11 @@ pub mod filter_merge;
 pub(crate) mod intersect_inputs;
 pub mod join_reorder;
 pub mod limit_pushdown;
-mod membership;
+pub(crate) mod membership;
 pub(crate) mod narrow_join_project;
-mod outer;
-mod outer_aggregate;
+pub(crate) mod offset;
+pub(crate) mod outer;
+pub(crate) mod outer_aggregate;
 pub mod predicate_pushdown;
 pub mod projection_pruning;
 pub mod redundant_elim;
@@ -51,6 +52,3 @@ pub mod eager_distinct;
 pub mod existential;
 pub mod fuse_aggregates;
 pub mod join_reductions;
-
-#[cfg(test)]
-mod generalization_tests;

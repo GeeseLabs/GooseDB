@@ -18,6 +18,3 @@ pub(crate) use goose_ir::stats::cardinality::estimate_cardinality_with_ctes;
 pub(crate) use goose_ir::stats::cardinality::key_ndv_expr_with_ctes;
 pub use goose_ir::stats::estimate_predicate_selectivity;
 pub(crate) use goose_ir::stats::extra_key_selectivity;
-
-#[cfg(test)]
-mod tests;

@@ -15,10 +15,10 @@
 //! Lift predicates across query boundaries before ordinary join and scan optimization.
 mod cte;
 mod decorrelate;
-mod dependent;
-mod domain;
+pub(crate) mod dependent;
+pub(crate) mod domain;
 mod join_on;
-mod lift;
+pub(crate) mod lift;
 mod quantified;
 mod window;
 
@@ -73,12 +73,12 @@ impl OptimizerRule for SubqueryDecorrelation {
 }
 
 #[derive(Default)]
-struct Rewrite {
+pub(crate) struct Rewrite {
     next: usize,
     changed: bool,
     reserved: HashSet<String>,
-    lifted_ctes: Vec<CteDef>,
-    cte_ids: HashSet<u64>,
+    pub(crate) lifted_ctes: Vec<CteDef>,
+    pub(crate) cte_ids: HashSet<u64>,
     domain_source: Option<LogicalPlan>,
     guarded_domain: bool,
 }
@@ -102,8 +102,8 @@ enum Kind {
     Scalar,
 }
 
-struct Pulled {
-    plan: LogicalPlan,
+pub(crate) struct Pulled {
+    pub(crate) plan: LogicalPlan,
     predicates: Vec<Expr>,
     // Empty-group values in plan output order, including hidden binding keys.
     empty: Option<Vec<Expr>>,

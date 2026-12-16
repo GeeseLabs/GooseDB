@@ -41,7 +41,7 @@ pub(super) fn column_id(e: &Expr) -> Option<ColumnId> {
     }
 }
 
-pub(crate) fn unalias(e: &Expr) -> &Expr {
+pub fn unalias(e: &Expr) -> &Expr {
     if let Expr::Alias { expr, .. } = e {
         expr
     } else {
@@ -101,17 +101,17 @@ pub(super) fn substitute_by_id(expr: Expr, replacements: &HashMap<ColumnId, Expr
 
 // The IR crate is built as a dependency in optimizer tests. Count full
 // schema scans at their width and indexed probes at unit cost here too.
-#[cfg(test)]
+#[cfg(feature = "test-utils")]
 std::thread_local! {
-    pub(super) static TEST_SLOT_FIELDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub static TEST_SLOT_FIELDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(super) fn count_slot_fields(_n: usize) {
-    #[cfg(test)]
+    #[cfg(feature = "test-utils")]
     TEST_SLOT_FIELDS.set(TEST_SLOT_FIELDS.get() + _n);
 }
 
-pub(crate) fn slot(e: &Expr, schema: &Schema) -> Option<usize> {
+pub fn slot(e: &Expr, schema: &Schema) -> Option<usize> {
     count_slot_fields(schema.len());
     goose_ir::properties::column_slot(e, schema)
 }
@@ -122,7 +122,7 @@ pub(super) fn resolved_col_ref(schema: &Schema, i: usize) -> Option<Expr> {
 }
 
 /// Return the only slot referenced, rejecting unresolved or mixed inputs.
-pub(crate) fn single_slot(expr: &Expr, resolve: impl Fn(&Expr) -> Option<usize>) -> Option<usize> {
+pub fn single_slot(expr: &Expr, resolve: impl Fn(&Expr) -> Option<usize>) -> Option<usize> {
     let mut found = None;
     let invalid = expr.any_expr(&mut |e| {
         if !matches!(e, Expr::Column { .. }) {
@@ -150,7 +150,7 @@ pub(super) fn map_columns(e: &Expr, mut map: impl FnMut(&Expr) -> Option<Expr>) 
 /// Canonicalizes column references to dense positional [`ColumnId`] slots (`1..=N`) with empty
 /// display names so structural equality never relies on stringified slot indices.
 /// Only use these IDs for comparisons. A join's right input starts after its left input.
-pub(super) fn positional_key(e: &Expr, s: &Schema, start: usize) -> Option<Expr> {
+pub fn positional_key(e: &Expr, s: &Schema, start: usize) -> Option<Expr> {
     map_columns(e, |c| positional_column(s, slot(c, s)?, start))
 }
 
@@ -167,7 +167,7 @@ fn positional_column(s: &Schema, idx: usize, start: usize) -> Option<Expr> {
 /// Hash by structural identity, then verify cached types and literal encodings.
 /// Only resolved slots can participate in a rewrite within a schema.
 #[derive(Eq)]
-pub(super) struct ExprKey<T: Borrow<Expr> = Expr>(T);
+pub struct ExprKey<T: Borrow<Expr> = Expr>(T);
 
 impl ExprKey {
     /// Preserve original names, qualifiers, cached types and literal encodings.
@@ -175,7 +175,7 @@ impl ExprKey {
         (!e.contains_subquery()).then(|| Self(e.clone()))
     }
 
-    pub(super) fn new(e: &Expr, schema: &Schema) -> Option<Self> {
+    pub fn new(e: &Expr, schema: &Schema) -> Option<Self> {
         positional_key(e, schema, 0).map(Self)
     }
 
@@ -218,7 +218,7 @@ pub(super) fn same_in_schema(a: &Expr, b: &Expr, schema: &Schema) -> bool {
 
 /// Structural equality ignores cached types, bound names and some literal encodings.
 /// Walk equal trees in the same order to compare those details too.
-pub(super) fn same_physical_expr(a: &Expr, b: &Expr) -> bool {
+pub fn same_physical_expr(a: &Expr, b: &Expr) -> bool {
     use ScalarValue::*;
     if a != b {
         return false;
@@ -328,7 +328,7 @@ pub(super) fn same_scan_slots(
 }
 
 /// A structural equality key only. Its columns name positions, not SQL identifiers.
-pub(super) fn canonical(p: &LogicalPlan) -> Option<LogicalPlan> {
+pub fn canonical(p: &LogicalPlan) -> Option<LogicalPlan> {
     use LogicalPlan::*;
     let input_schema = match p {
         TableScan(s) if s.limit.is_none() => scan_schema(s),
@@ -414,11 +414,11 @@ pub(super) fn canonical(p: &LogicalPlan) -> Option<LogicalPlan> {
     }
     Some(key)
 }
-pub(super) fn total(e: &Expr, s: &Schema) -> bool {
+pub fn total(e: &Expr, s: &Schema) -> bool {
     goose_function::expr_is_infallible(e, Some(s))
 }
 
-pub(crate) fn split_join_condition_infallible(
+pub fn split_join_condition_infallible(
     condition: Option<&Expr>,
     left_schema: &Schema,
     right_schema: &Schema,

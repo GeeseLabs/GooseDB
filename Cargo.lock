@@ -1660,6 +1660,7 @@ version = "0.1.0"
 dependencies = [
  "goose-function",
  "goose-ir",
+ "goose-optimizer",
  "goose-vector",
  "insta",
  "stacksafe",
