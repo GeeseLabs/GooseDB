@@ -1692,7 +1692,6 @@ name = "goose-parser"
 version = "0.1.0"
 dependencies = [
  "exn",
- "goose-ir",
  "insta",
  "nom",
  "nom-rule",

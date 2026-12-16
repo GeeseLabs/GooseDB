@@ -16,7 +16,7 @@
 
 use std::fmt::Write as _;
 
-use goose_ir::SourceSpan;
+use crate::SourceSpan;
 
 /// Common SQL statement and clause keywords used for parser typo suggestions.
 pub(crate) const SQL_KEYWORDS: &[&str] = &[

@@ -34,6 +34,34 @@ pub struct SqlError {
     display_location: String,
 }
 
+pub(crate) trait IntoIrSpan {
+    fn into_ir_span(self) -> Option<crate::SourceSpan>;
+}
+
+impl IntoIrSpan for crate::SourceSpan {
+    fn into_ir_span(self) -> Option<crate::SourceSpan> {
+        Some(self)
+    }
+}
+
+impl IntoIrSpan for Option<crate::SourceSpan> {
+    fn into_ir_span(self) -> Option<crate::SourceSpan> {
+        self
+    }
+}
+
+impl IntoIrSpan for goose_parser::SourceSpan {
+    fn into_ir_span(self) -> Option<crate::SourceSpan> {
+        Some(crate::syntax::from_parser_span(self))
+    }
+}
+
+impl IntoIrSpan for Option<goose_parser::SourceSpan> {
+    fn into_ir_span(self) -> Option<crate::SourceSpan> {
+        self.map(crate::syntax::from_parser_span)
+    }
+}
+
 impl SqlError {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         Self {
@@ -47,8 +75,8 @@ impl SqlError {
         }
     }
 
-    pub(crate) fn with_span(mut self, span: impl Into<Option<crate::SourceSpan>>) -> Self {
-        self.span = self.span.or(span.into());
+    pub(crate) fn with_span(mut self, span: impl IntoIrSpan) -> Self {
+        self.span = self.span.or(span.into_ir_span());
         self
     }
 
@@ -114,10 +142,13 @@ impl SqlError {
         Self::new(ErrorCode::Internal, message)
     }
 
-    pub(crate) fn at_span(err: Exn<Self>, span: crate::SourceSpan) -> Exn<Self> {
+    pub(crate) fn at_span(err: Exn<Self>, span: impl IntoIrSpan) -> Exn<Self> {
         if err.span.is_some() {
             return err;
         }
+        let Some(span) = span.into_ir_span() else {
+            return err;
+        };
         let mut located = (*err).clone();
         located.span = Some(span);
         err.raise(located)
@@ -142,7 +173,7 @@ impl SqlError {
     /// Render the `^`-underlined source snippet for this error's span.
     pub fn snippet(&self, sql: &str) -> Option<String> {
         let span = self.span?;
-        goose_parser::render_span_snippet(sql, span, self.related_span)
+        crate::render_span_snippet(sql, span, self.related_span)
     }
 
     /// Format the error headline (including line/column) together with its source snippet.
@@ -156,9 +187,9 @@ impl SqlError {
     }
 
     pub fn from_parse(err: Exn<ParseError>) -> Exn<Self> {
-        let mut result = Self::new(err.code, err.message.clone());
-        result.span = err.span;
-        result.related_span = err.related_span;
+        let mut result = Self::invalid_sql(err.message.clone());
+        result.span = err.span.map(crate::syntax::from_parser_span);
+        result.related_span = err.related_span.map(crate::syntax::from_parser_span);
         result.display_location = err.display_location().to_string();
         err.raise(result)
     }

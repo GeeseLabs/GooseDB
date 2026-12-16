@@ -287,7 +287,7 @@ fn parse_load_spec(
         };
         apply().map_err(|e| {
             let mut err = (*e).clone();
-            err.span = Some(option.span);
+            err.span = Some(crate::syntax::from_parser_span(option.span));
             e.raise(err)
         })?;
     }

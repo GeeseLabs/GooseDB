@@ -14,15 +14,12 @@
 
 use std::fmt;
 
-use goose_ir::ErrorCode;
-use goose_ir::SourceSpan;
-
+use crate::SourceSpan;
 use crate::diagnostic;
 
 /// Structured SQL lexical and syntax error carrying a byte span and source coordinates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseError {
-    pub code: ErrorCode,
     pub message: String,
     /// Half-open byte range in the submitted UTF-8 SQL.
     pub span: Option<SourceSpan>,
@@ -31,9 +28,8 @@ pub struct ParseError {
 }
 
 impl ParseError {
-    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+    pub fn new(message: impl Into<String>) -> Self {
         Self {
-            code,
             message: message.into(),
             span: None,
             related_span: None,
@@ -42,7 +38,7 @@ impl ParseError {
     }
 
     pub fn invalid_sql(message: impl Into<String>) -> Self {
-        Self::new(ErrorCode::InvalidSql, message)
+        Self::new(message)
     }
 
     pub fn at(mut self, sql: &str, span: SourceSpan) -> Self {

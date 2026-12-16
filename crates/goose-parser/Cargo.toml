@@ -29,7 +29,6 @@ workspace = true
 
 [dependencies]
 exn = { workspace = true }
-goose-ir = { workspace = true }
 nom = { workspace = true }
 nom-rule = { workspace = true }
 stacksafe = { workspace = true }

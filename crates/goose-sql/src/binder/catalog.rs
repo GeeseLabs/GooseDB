@@ -12,13 +12,83 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
+use std::fmt;
+
+use goose_ir::DataType;
+use goose_ir::Field;
+use goose_ir::Schema;
+
 use crate::SqlError;
 use crate::syntax::catalog::CatalogCommand;
-pub use crate::syntax::catalog::ContextOptions;
-pub use crate::syntax::catalog::ContextStatement;
 pub use crate::syntax::catalog::ContextTarget;
 pub use crate::syntax::catalog::OptimizeKind;
 use crate::syntax::ddl::OptionValue;
+
+pub type ContextOptions = BTreeMap<String, String>;
+
+#[derive(Clone)]
+pub enum ContextStatement {
+    ShowDatabases,
+    ShowSchemas {
+        database: Option<String>,
+    },
+    ShowTablesFrom {
+        database: String,
+        namespace: Option<String>,
+    },
+    RegisterTable {
+        name: Vec<String>,
+        location: String,
+    },
+    Optimize {
+        kind: OptimizeKind,
+        target: Option<ContextTarget<String>>,
+        options: ContextOptions,
+    },
+}
+
+impl ContextStatement {
+    pub fn allowed_read_only(&self) -> bool {
+        matches!(
+            self,
+            Self::ShowDatabases | Self::ShowSchemas { .. } | Self::ShowTablesFrom { .. }
+        )
+    }
+
+    pub fn result_schema(&self) -> Schema {
+        let text = |name| Field::new(name, DataType::Utf8, false);
+        let flag = |name| Field::new(name, DataType::Boolean, false);
+        let size = |name| Field::new(name, DataType::Int64, false);
+        Schema::new(match self {
+            Self::ShowDatabases => vec![
+                text("name"),
+                text("kind"),
+                text("source"),
+                flag("read_only"),
+                flag("is_default"),
+            ],
+            Self::ShowSchemas { .. } => vec![text("schema_name"), text("catalog_name")],
+            Self::ShowTablesFrom { .. } => vec![text("table_name"), text("namespace")],
+            Self::RegisterTable { .. } => vec![text("table_name"), text("table_uuid")],
+            Self::Optimize { .. } => vec![
+                text("target"),
+                text("kind"),
+                size("files_before"),
+                size("files_after"),
+                size("bytes_before"),
+                size("bytes_after"),
+                flag("dry_run"),
+            ],
+        })
+    }
+}
+
+impl fmt::Debug for ContextStatement {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ContextStatement([redacted])")
+    }
+}
 
 fn catalog_name(id: crate::syntax::ast::Ident) -> exn::Result<String, SqlError> {
     if id.value.is_empty() {
