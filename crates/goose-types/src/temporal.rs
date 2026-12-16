@@ -14,10 +14,10 @@
 
 use std::fmt;
 
-use crate::error::IrError;
+use goose_common::IrError;
 
-pub(super) const MICROS_PER_DAY_I64: i64 = 86_400_000_000;
-pub(super) const MICROS_PER_DAY_I128: i128 = MICROS_PER_DAY_I64 as i128;
+pub const MICROS_PER_DAY_I64: i64 = 86_400_000_000;
+pub const MICROS_PER_DAY_I128: i128 = MICROS_PER_DAY_I64 as i128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TemporalUnit {

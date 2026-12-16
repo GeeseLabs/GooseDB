@@ -16,6 +16,8 @@
 
 use std::cmp::Ordering;
 
+use goose_common::IrError;
+
 use super::entry::Entry;
 use super::value::VariantRef;
 use super::value::VariantValue;
@@ -32,11 +34,11 @@ pub struct VariantBuilder {
     indices: Vec<usize>,
 }
 
-fn checked_payload_len(start: usize, added: usize) -> Result<u32, crate::IrError> {
+fn checked_payload_len(start: usize, added: usize) -> Result<u32, IrError> {
     start
         .checked_add(added)
         .and_then(|end| u32::try_from(end).ok())
-        .ok_or_else(|| crate::IrError::overflow("Variant exceeds 32-bit size limit"))
+        .ok_or_else(|| IrError::overflow("Variant exceeds 32-bit size limit"))
 }
 
 impl VariantBuilder {
@@ -199,17 +201,17 @@ impl VariantBuilder {
     }
 
     #[inline]
-    pub fn add_string(&mut self, v: &str) -> Result<(), crate::IrError> {
+    pub fn add_string(&mut self, v: &str) -> Result<(), IrError> {
         self.add_bytes(v.as_bytes(), Entry::string)
     }
 
     #[inline]
-    pub fn add_binary(&mut self, v: &[u8]) -> Result<(), crate::IrError> {
+    pub fn add_binary(&mut self, v: &[u8]) -> Result<(), IrError> {
         self.add_bytes(v, Entry::binary)
     }
 
     #[inline]
-    fn add_bytes(&mut self, bytes: &[u8], entry: fn(usize) -> Entry) -> Result<(), crate::IrError> {
+    fn add_bytes(&mut self, bytes: &[u8], entry: fn(usize) -> Entry) -> Result<(), IrError> {
         let len = checked_payload_len(0, bytes.len())?;
         let added = checked_payload_len(bytes.len(), 4)? as usize;
         self.reserve_payload(added)?;
@@ -219,19 +221,19 @@ impl VariantBuilder {
         Ok(())
     }
 
-    fn reserve_payload(&mut self, added: usize) -> Result<(), crate::IrError> {
+    fn reserve_payload(&mut self, added: usize) -> Result<(), IrError> {
         // Leave space for the trailer entry in a complete standalone value.
         checked_payload_len(checked_payload_len(self.buffer.len(), added)? as usize, 8)?;
         self.buffer
             .try_reserve(added)
-            .map_err(|_| crate::IrError::overflow("Could not reserve Variant payload"))
+            .map_err(|_| IrError::overflow("Could not reserve Variant payload"))
     }
 
-    fn reserve_container(&mut self, entries: usize, width: usize) -> Result<(), crate::IrError> {
+    fn reserve_container(&mut self, entries: usize, width: usize) -> Result<(), IrError> {
         let added = entries
             .checked_mul(width)
             .and_then(|size| size.checked_add(8))
-            .ok_or_else(|| crate::IrError::overflow("Variant container exceeds address space"))?;
+            .ok_or_else(|| IrError::overflow("Variant container exceeds address space"))?;
         self.reserve_payload(added)
     }
 
@@ -244,11 +246,11 @@ impl VariantBuilder {
 
     /// Finishes the innermost array container, emitting `| [Entry; len] | len: u32 | byte_size: u32
     /// |`.
-    pub fn end_array(&mut self) -> Result<(), crate::IrError> {
+    pub fn end_array(&mut self) -> Result<(), IrError> {
         let &(start, npointer) = self
             .container_starts
             .last()
-            .ok_or_else(|| crate::IrError::invalid_sql("Unmatched Variant array end"))?;
+            .ok_or_else(|| IrError::invalid_sql("Unmatched Variant array end"))?;
         let len = self.pointers.len() - npointer;
         let len_u32 = checked_payload_len(0, len)?;
         self.reserve_container(len, 8)?;
@@ -276,17 +278,17 @@ impl VariantBuilder {
     /// Finishes the innermost object container: sorts `(key_entry, val_entry)` pairs by UTF-8 key,
     /// deduplicates duplicate keys (last key wins, compacting dead payloads), and writes
     /// `| [(key_entry, val_entry); len] | len: u32 | byte_size: u32 |`.
-    pub fn end_object(&mut self) -> Result<(), crate::IrError> {
+    pub fn end_object(&mut self) -> Result<(), IrError> {
         self.end_object_with_key_count().map(|_| ())
     }
 
     /// Finish an object and return the number of distinct keys. Callers that
     /// require unique keys can compare this with the number of pairs they supplied.
-    pub fn end_object_with_key_count(&mut self) -> Result<usize, crate::IrError> {
+    pub fn end_object_with_key_count(&mut self) -> Result<usize, IrError> {
         let &(start, npointer) = self
             .container_starts
             .last()
-            .ok_or_else(|| crate::IrError::invalid_sql("Unmatched Variant object end"))?;
+            .ok_or_else(|| IrError::invalid_sql("Unmatched Variant object end"))?;
         let count = self.pointers.len() - npointer;
         assert_eq!(
             count % 2,
@@ -405,7 +407,7 @@ impl VariantBuilder {
 
     /// Appends an arbitrary [`VariantRef`]. Sub-arrays and sub-objects are copied in O(1) via a
     /// single contiguous `memcpy` thanks to relative container offsets.
-    pub fn add_value(&mut self, value: VariantRef<'_>) -> Result<(), crate::IrError> {
+    pub fn add_value(&mut self, value: VariantRef<'_>) -> Result<(), IrError> {
         match value {
             VariantRef::JsonNull => self.add_json_null(),
             VariantRef::Boolean(v) => self.add_bool(v),
@@ -433,54 +435,26 @@ impl VariantBuilder {
         Ok(())
     }
 
-    /// Appends a scalar, preserving its value type and representing SQL NULL as JSON null.
-    pub fn add_scalar(&mut self, value: &crate::ScalarValue) -> Result<(), crate::IrError> {
-        use crate::ScalarValue;
-        match value {
-            ScalarValue::Null(_) => self.add_json_null(),
-            ScalarValue::Boolean(v) => self.add_bool(*v),
-            ScalarValue::Int32(v) => self.add_i64(i64::from(*v)),
-            ScalarValue::Int64(v) => self.add_i64(*v),
-            ScalarValue::Int8(v) => self.add_i64(i64::from(*v)),
-            ScalarValue::Int16(v) => self.add_i64(i64::from(*v)),
-            ScalarValue::UInt8(v) => self.add_u64(u64::from(*v)),
-            ScalarValue::UInt16(v) => self.add_u64(u64::from(*v)),
-            ScalarValue::UInt32(v) => self.add_u64(u64::from(*v)),
-            ScalarValue::UInt64(v) => self.add_u64(*v),
-            ScalarValue::Binary(v) => self.add_binary(v)?,
-            ScalarValue::Float32(v) => self.add_f32(*v),
-            ScalarValue::Float64(v) => self.add_f64(*v),
-            ScalarValue::Decimal128(v, _, s) => self.add_decimal128(*v, *s),
-            ScalarValue::Utf8(v) => self.add_string(v)?,
-            ScalarValue::Date32(v) => self.add_date32(*v),
-            ScalarValue::TimestampMicros(v) => self.add_timestamp_micros(*v),
-            ScalarValue::Variant(v) => self.add_value(v.as_ref())?,
-        }
-        Ok(())
-    }
-
     /// Finalizes the built value into a self-contained trailer-rooted [`VariantValue`].
-    pub fn finish(mut self) -> Result<VariantValue, crate::IrError> {
+    pub fn finish(mut self) -> Result<VariantValue, IrError> {
         let bytes = self.finish_into_vec()?;
         Ok(VariantValue::from_trusted_bytes(bytes.into_boxed_slice()))
     }
 
     /// Finalizes the current value into a standalone buffer and resets the builder.
-    pub fn finish_into_vec(&mut self) -> Result<Vec<u8>, crate::IrError> {
+    pub fn finish_into_vec(&mut self) -> Result<Vec<u8>, IrError> {
         let root = self.checked_root()?;
         self.buffer
             .try_reserve(8)
-            .map_err(|_| crate::IrError::overflow("Could not reserve Variant trailer"))?;
+            .map_err(|_| IrError::overflow("Could not reserve Variant trailer"))?;
         self.buffer.extend_from_slice(root.as_bytes());
         self.pointers.clear();
         Ok(std::mem::take(&mut self.buffer))
     }
 
-    fn checked_root(&mut self) -> Result<Entry, crate::IrError> {
+    fn checked_root(&mut self) -> Result<Entry, IrError> {
         if !self.container_starts.is_empty() || self.pointers.len() != 1 {
-            return Err(crate::IrError::invalid_sql(
-                "Expected one complete Variant value",
-            ));
+            return Err(IrError::invalid_sql("Expected one complete Variant value"));
         }
         checked_payload_len(self.buffer.len(), 8)?;
         Ok(self.pointers[0])
@@ -488,12 +462,12 @@ impl VariantBuilder {
 
     /// Appends the finalized value directly to an existing vector arena.
     #[inline]
-    pub fn finish_append_to(&mut self, dst: &mut Vec<u8>) -> Result<usize, crate::IrError> {
+    pub fn finish_append_to(&mut self, dst: &mut Vec<u8>) -> Result<usize, IrError> {
         let root = self.checked_root()?;
         let len = checked_payload_len(self.buffer.len(), 8)? as usize;
         checked_payload_len(dst.len(), len)?;
         dst.try_reserve(len)
-            .map_err(|_| crate::IrError::overflow("Could not reserve Variant arena"))?;
+            .map_err(|_| IrError::overflow("Could not reserve Variant arena"))?;
         dst.extend_from_slice(&self.buffer);
         dst.extend_from_slice(root.as_bytes());
         self.buffer.clear();

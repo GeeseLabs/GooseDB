@@ -20,6 +20,7 @@ use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::SortExpr;
 use goose_ir::VariantBuilder;
+use goose_ir::VariantBuilderExt;
 use goose_ir::hash::TableMap;
 use goose_ir::types::canonical_f64_bits;
 

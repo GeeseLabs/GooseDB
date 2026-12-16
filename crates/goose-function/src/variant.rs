@@ -16,6 +16,7 @@
 
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
+use goose_ir::VariantBuilderExt;
 use goose_ir::variant::PathSegment;
 use goose_ir::variant::VariantBuilder;
 use goose_ir::variant::VariantPath;

@@ -16,7 +16,7 @@ use std::fs;
 use std::path::PathBuf;
 
 // Build scripts have no runtime dependencies. Reuse the same host boundary.
-#[path = "../goose-ir/src/global.rs"]
+#[path = "../goose-common/src/global.rs"]
 pub mod global;
 
 fn main() {
@@ -35,7 +35,7 @@ fn main() {
         "goose_session_last_error_json",
     ];
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=../goose-ir/src/global.rs");
+    println!("cargo:rerun-if-changed=../goose-common/src/global.rs");
     println!("cargo:rerun-if-changed=../../.cargo/goose-linker");
     let host = global::GlobalContext::global();
     let target = host.env_var("CARGO_CFG_TARGET_OS").expect("target OS");

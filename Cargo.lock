@@ -1447,6 +1447,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "goose-common"
+version = "0.1.0"
+dependencies = [
+ "hashcrew",
+ "rkyv",
+]
+
+[[package]]
 name = "goose-control"
 version = "0.1.0"
 dependencies = [
@@ -1632,7 +1640,10 @@ dependencies = [
 name = "goose-ir"
 version = "0.1.0"
 dependencies = [
- "hashcrew",
+ "goose-common",
+ "goose-types",
+ "goose-value",
+ "goose-variant",
  "rkyv",
  "stacksafe",
 ]
@@ -1720,6 +1731,34 @@ dependencies = [
  "serde_json",
  "stacksafe",
  "tempfile",
+]
+
+[[package]]
+name = "goose-types"
+version = "0.1.0"
+dependencies = [
+ "goose-common",
+ "rkyv",
+]
+
+[[package]]
+name = "goose-value"
+version = "0.1.0"
+dependencies = [
+ "goose-common",
+ "goose-types",
+ "goose-variant",
+ "rkyv",
+]
+
+[[package]]
+name = "goose-variant"
+version = "0.1.0"
+dependencies = [
+ "goose-common",
+ "goose-types",
+ "rkyv",
+ "stacksafe",
 ]
 
 [[package]]

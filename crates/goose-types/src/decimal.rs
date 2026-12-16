@@ -15,10 +15,9 @@
 //! Fixed-point SQL arithmetic. A coefficient is signed and its scale is nonnegative.
 use std::cmp::Ordering;
 
-use crate::BinaryOp;
+use goose_common::IrError;
+
 use crate::DataType;
-use crate::IrError;
-use crate::ScalarValue;
 
 pub fn decimal_type(precision: i32, scale: i32) -> Result<DataType, IrError> {
     if !(1..=38).contains(&precision) || !(0..=precision).contains(&scale) {
@@ -49,10 +48,6 @@ pub fn check_unbounded(value: i128, scale: i8) -> Result<(), IrError> {
         )));
     }
     Ok(())
-}
-
-pub fn checked(value: i128, p: u8, s: i8) -> Result<ScalarValue, IrError> {
-    checked_coefficient(value, p, s).map(|v| ScalarValue::Decimal128(v, p, s))
 }
 
 pub fn checked_coefficient(value: i128, p: u8, s: i8) -> Result<i128, IrError> {
@@ -117,10 +112,6 @@ pub fn write_decimal(
         mag % base,
         width = scale as usize
     )
-}
-
-pub fn parse(text: &str, p: u8, s: i8) -> Result<ScalarValue, IrError> {
-    parse_coefficient(text, p, s).map(|v| ScalarValue::Decimal128(v, p, s))
 }
 
 pub fn parse_coefficient(text: &str, p: u8, s: i8) -> Result<i128, IrError> {
@@ -202,264 +193,6 @@ pub fn parts(dt: &DataType) -> Option<(u8, i8)> {
     }
 }
 
-pub fn coefficient(v: &ScalarValue) -> Option<(i128, i8)> {
-    match v {
-        ScalarValue::Decimal128(c, _, s) => Some((*c, *s)),
-        other => other.as_integer().map(|value| (value, 0)),
-    }
-}
-
-pub fn arithmetic_type(a: &DataType, op: BinaryOp, b: &DataType) -> Option<DataType> {
-    if op == BinaryOp::IntDiv {
-        if [a, b]
-            .iter()
-            .any(|t| parts(t).is_none() && **t != DataType::Null)
-        {
-            return None;
-        }
-        return if matches!(a, DataType::Decimal(..)) || matches!(b, DataType::Decimal(..)) {
-            Some(DataType::Decimal(38, 0))
-        } else {
-            DataType::coerce(a, b)
-        };
-    }
-    if op == BinaryOp::Div
-        && [a, b]
-            .iter()
-            .all(|t| t.is_numeric() || **t == DataType::Null)
-        && (a.is_integer()
-            || b.is_integer()
-            || matches!(a, DataType::Decimal(..))
-            || matches!(b, DataType::Decimal(..)))
-    {
-        return Some(DataType::Float64);
-    }
-    if op.is_bitwise() {
-        return DataType::coerce(a, b).filter(|dt| dt.is_integer() || *dt == DataType::Null);
-    }
-    if !matches!(a, DataType::Decimal(..)) && !matches!(b, DataType::Decimal(..)) {
-        return DataType::coerce(a, b);
-    }
-    if [a, b]
-        .iter()
-        .any(|dt| !dt.is_numeric() && **dt != DataType::Null)
-    {
-        return None;
-    }
-    if a.is_float() || b.is_float() {
-        return Some(DataType::Float64);
-    }
-    let (p, s) = parts(if *a == DataType::Null { b } else { a })?;
-    let (q, t) = parts(if *b == DataType::Null { a } else { b })?;
-    let scale = s.max(t);
-    Some(match op {
-        BinaryOp::Mul => DataType::Decimal((p + q + 1).min(38), (s + t).min(38)),
-        BinaryOp::Mod => DataType::Decimal(
-            ((p - s as u8).min(q - t as u8) + scale as u8).clamp(1, 38),
-            scale,
-        ),
-        _ => DataType::Decimal(
-            ((p - s as u8).max(q - t as u8) + scale as u8 + 1).min(38),
-            scale,
-        ),
-    })
-}
-
-pub fn arithmetic(a: &ScalarValue, op: BinaryOp, b: &ScalarValue) -> Result<ScalarValue, IrError> {
-    let dt = arithmetic_type(&a.data_type(), op, &b.data_type())
-        .ok_or_else(|| IrError::type_mismatch("Incompatible decimal operands"))?;
-    if a.is_null() || b.is_null() {
-        return Ok(ScalarValue::Null(dt));
-    }
-    if dt == DataType::Float64 {
-        let (ScalarValue::Float64(x), ScalarValue::Float64(y)) = (a.cast_to(&dt)?, b.cast_to(&dt)?)
-        else {
-            unreachable!()
-        };
-        if op == BinaryOp::Div
-            && coefficient(a).is_some()
-            && coefficient(b).is_some_and(|(c, _)| c == 0)
-        {
-            return Err(IrError::division_by_zero("Division by zero"));
-        }
-        return Ok(ScalarValue::Float64(match op {
-            BinaryOp::Add => x + y,
-            BinaryOp::Sub => x - y,
-            BinaryOp::Mul => x * y,
-            BinaryOp::Div => x / y,
-            BinaryOp::Mod => x % y,
-            _ => return Err(IrError::type_mismatch("Expected arithmetic")),
-        }));
-    }
-    let DataType::Decimal(p, s) = dt else {
-        return Err(IrError::type_mismatch("Expected decimal result"));
-    };
-    let x = coefficient(a).ok_or_else(|| IrError::type_mismatch("Expected fixed-point operand"))?;
-    let y = coefficient(b).ok_or_else(|| IrError::type_mismatch("Expected fixed-point operand"))?;
-    Ok(ScalarValue::Decimal128(
-        fixed_arithmetic(x, op, y, p, s)?,
-        p,
-        s,
-    ))
-}
-
-/// Apply a bound arithmetic operation to scaled coefficients, checking the declared result
-/// precision.
-pub fn fixed_arithmetic(
-    (x, sx): (i128, i8),
-    op: BinaryOp,
-    (y, sy): (i128, i8),
-    p: u8,
-    s: i8,
-) -> Result<i128, IrError> {
-    let value = match op {
-        BinaryOp::IntDiv if s == 0 => Some(integer_quotient(x, y, i16::from(sy) - i16::from(sx))?),
-        BinaryOp::Mul => x
-            .checked_mul(y)
-            .map(|v| rescale(v, sx + sy, s))
-            .transpose()?,
-        BinaryOp::Add | BinaryOp::Sub => rescale(x, sx, s)
-            .ok()
-            .zip(rescale(y, sy, s).ok())
-            .and_then(|(x, y)| {
-                if op == BinaryOp::Add {
-                    x.checked_add(y)
-                } else {
-                    x.checked_sub(y)
-                }
-            }),
-        BinaryOp::Mod => {
-            if y == 0 {
-                return Err(IrError::division_by_zero("Modulo by zero"));
-            }
-            if sx >= sy {
-                Some(rescale(y, sy, s).map_or(x, |d| x % d))
-            } else {
-                let mut rem = x % y;
-                for _ in sx..sy {
-                    let (_, next) = next_quotient_digit(rem.unsigned_abs(), y.unsigned_abs());
-                    rem = (next as i128) * rem.signum();
-                }
-                Some(rem)
-            }
-        }
-        _ => return Err(IrError::type_mismatch("Expected decimal arithmetic")),
-    };
-    let v = match value {
-        Some(v) => v,
-        None => wide_arithmetic(x, sx, op, y, sy, s)?,
-    };
-    if v.unsigned_abs() >= 10u128.pow(p.into()) {
-        return Err(IrError::overflow(format!("DECIMAL({p},{s}) overflow")));
-    }
-    Ok(v)
-}
-
-// Long multiplication/addition is needed only when the intermediate coefficient exceeds i128.
-fn wide_arithmetic(x: i128, sx: i8, op: BinaryOp, y: i128, sy: i8, s: i8) -> Result<i128, IrError> {
-    let digits = |v: i128| {
-        v.unsigned_abs()
-            .to_string()
-            .bytes()
-            .rev()
-            .map(|b| i32::from(b - b'0'))
-            .collect::<Vec<_>>()
-    };
-    let (a, b) = (digits(x), digits(y));
-    let mut out = [0i32; 80];
-    let negative;
-    let mut discard = 0;
-    if op == BinaryOp::Mul {
-        negative = (x < 0) != (y < 0);
-        for (i, d) in a.iter().enumerate() {
-            for (j, e) in b.iter().enumerate() {
-                out[i + j] += d * e;
-            }
-        }
-        discard = (sx + sy - s) as usize;
-    } else {
-        let y = if op == BinaryOp::Sub { -y } else { y };
-        negative = if (x < 0) == (y < 0) || compare(x.abs(), sx, y.abs(), sy).is_ge() {
-            x < 0
-        } else {
-            y < 0
-        };
-        for (v, d, offset) in [(x, &a, s - sx), (y, &b, s - sy)] {
-            let sign = if (v < 0) == negative { 1 } else { -1 };
-            for (i, digit) in d.iter().enumerate() {
-                out[i + offset as usize] += sign * digit;
-            }
-        }
-    }
-    for i in 0..out.len() - 1 {
-        out[i + 1] += out[i].div_euclid(10);
-        out[i] = out[i].rem_euclid(10);
-    }
-    let mut v = 0i128;
-    for &digit in out[discard..].iter().rev() {
-        v = v
-            .checked_mul(10)
-            .and_then(|n| n.checked_add(digit as i128))
-            .ok_or_else(|| IrError::overflow("DECIMAL overflow"))?;
-    }
-    if discard > 0 && out[discard - 1] >= 5 {
-        v = v
-            .checked_add(1)
-            .ok_or_else(|| IrError::overflow("DECIMAL overflow"))?;
-    }
-    Ok(if negative { -v } else { v })
-}
-
-/// Truncate the exact scaled quotient toward zero. Removing decimal digits
-/// after integer division preserves the quotient when the left scale is larger.
-fn integer_quotient(x: i128, y: i128, shift: i16) -> Result<i128, IrError> {
-    if y == 0 {
-        return Err(IrError::division_by_zero("Division by zero"));
-    }
-    let overflow = || IrError::overflow("DECIMAL division overflow");
-    let (x_abs, y_abs) = (x.unsigned_abs(), y.unsigned_abs());
-    let mut quotient = x_abs / y_abs;
-    if shift < 0 {
-        quotient /= 10u128
-            .checked_pow(u32::from(shift.unsigned_abs()))
-            .ok_or_else(overflow)?;
-    } else {
-        let mut rem = x_abs % y_abs;
-        for _ in 0..shift {
-            let (digit, next) = next_quotient_digit(rem, y_abs);
-            quotient = quotient
-                .checked_mul(10)
-                .and_then(|q| q.checked_add(digit))
-                .ok_or_else(overflow)?;
-            rem = next;
-        }
-    }
-    let magnitude = i128::try_from(quotient).map_err(|_| overflow())?;
-    Ok(if (x < 0) != (y < 0) {
-        -magnitude
-    } else {
-        magnitude
-    })
-}
-
-/// Divide ten times a remainder by its divisor without overflowing at 38 digits.
-fn next_quotient_digit(remainder: u128, divisor: u128) -> (u128, u128) {
-    if let Some(scaled) = remainder.checked_mul(10) {
-        return (scaled / divisor, scaled % divisor);
-    }
-    let mut digit = 0;
-    let mut next = 0;
-    for _ in 0..10 {
-        if next >= divisor - remainder {
-            next -= divisor - remainder;
-            digit += 1;
-        } else {
-            next += remainder;
-        }
-    }
-    (digit, next)
-}
-
 /// Decode a signed, big-endian two's-complement coefficient used in Parquet and Iceberg.
 pub fn from_be_bytes(bytes: &[u8]) -> Result<i128, IrError> {
     let first = *bytes
@@ -478,6 +211,7 @@ pub fn from_be_bytes(bytes: &[u8]) -> Result<i128, IrError> {
     buf[16 - bytes.len()..].copy_from_slice(bytes);
     Ok(i128::from_be_bytes(buf))
 }
+
 pub fn minimal_be_bytes(v: i128) -> Vec<u8> {
     let b = v.to_be_bytes();
     let mut i = 0;
@@ -489,46 +223,9 @@ pub fn minimal_be_bytes(v: i128) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-    use std::collections::HashSet;
+    use goose_common::ErrorCode;
 
     use super::*;
-    use crate::ErrorCode;
-
-    #[test]
-    fn equivalent_decimal_keys_and_wide_intermediates() {
-        let a = parse("-1.20", 3, 2).unwrap();
-        let b = parse("-1.2", 38, 1).unwrap();
-        assert_eq!(a, b);
-        assert_eq!(HashSet::from([a.clone(), b.clone()]).len(), 1);
-        assert_eq!(BTreeSet::from([a, b]).len(), 1);
-        let hi = checked(10i128.pow(38) - 1, 38, 38).unwrap();
-        assert_eq!(
-            arithmetic(&hi, BinaryOp::Mul, &hi).unwrap(),
-            checked(10i128.pow(38) - 2, 38, 38).unwrap()
-        );
-        assert!(
-            arithmetic(
-                &checked(10i128.pow(38) - 1, 38, 0).unwrap(),
-                BinaryOp::Add,
-                &V_ONE
-            )
-            .is_err()
-        );
-        assert_eq!(parse("-1.255", 4, 2).unwrap().to_string(), "-1.26");
-        assert!(checked(1, 39, 2).is_err());
-        assert_eq!(parse("1e-5", 12, 6).unwrap().to_string(), "0.000010");
-        assert_eq!(parse("1.25E2", 5, 2).unwrap().to_string(), "125.00");
-        assert!(V_ONE.cast_to(&DataType::Decimal(38, 100)).is_err());
-        let zero = parse("0", 3, 2).unwrap();
-        for numerator in [&hi, &zero] {
-            assert!(matches!(
-                arithmetic(numerator, BinaryOp::Div, &zero),
-                Err(IrError::DivisionByZero(_))
-            ));
-        }
-    }
-    const V_ONE: ScalarValue = ScalarValue::Int64(1);
 
     #[test]
     fn exponents_beyond_32_bits_saturate_to_zero_or_overflow() {
@@ -585,107 +282,6 @@ mod tests {
                 "DECIMAL({p},{s})"
             );
             assert_eq!(err.code(), ErrorCode::InvalidSql);
-        }
-    }
-
-    #[test]
-    fn parse_rounds_half_away_from_zero_at_precision_and_scale_bounds() {
-        let cases: [(&str, u8, i8, i128); 24] = [
-            ("0", 1, 0, 0),
-            ("9", 1, 0, 9),
-            ("-9", 1, 0, -9),
-            ("+7", 1, 0, 7),
-            ("0.5", 1, 0, 1),
-            ("-0.5", 1, 0, -1),
-            ("0.49", 1, 0, 0),
-            ("1.5", 1, 0, 2),
-            ("0.05", 1, 0, 0),
-            (".5", 1, 1, 5),
-            ("5.", 1, 0, 5),
-            ("-0.95", 2, 1, -10),
-            ("  \t12.345\n ", 5, 2, 1_235),
-            ("-12.344", 5, 2, -1_234),
-            ("1.2349", 5, 2, 123),
-            ("-0", 1, 0, 0),
-            ("-0.000", 5, 2, 0),
-            ("1E2", 3, 0, 100),
-            ("1e-1", 1, 1, 1),
-            ("25e-2", 2, 1, 3),
-            ("1e-2147483648", 38, 38, 0),
-            ("00000000000000000000000000000000000000000001", 1, 0, 1),
-            ("0.000000000000000000000000000000000000001", 38, 38, 0),
-            ("0.000000000000000000000000000000000000005", 38, 38, 1),
-        ];
-        for (text, p, s, expected) in cases {
-            assert_eq!(
-                parse_coefficient(text, p, s).unwrap(),
-                expected,
-                "{text:?} as DECIMAL({p},{s})"
-            );
-            assert_eq!(
-                parse(text, p, s).unwrap(),
-                ScalarValue::Decimal128(expected, p, s)
-            );
-        }
-        let nines = "9".repeat(38);
-        let max = max_coefficient(38);
-        assert_eq!(parse_coefficient(&nines, 38, 0).unwrap(), max);
-        assert_eq!(
-            parse_coefficient(&format!("-{nines}"), 38, 0).unwrap(),
-            -max
-        );
-        assert_eq!(
-            parse_coefficient(&format!("0.{nines}"), 38, 38).unwrap(),
-            max
-        );
-        // A negative zero keeps no sign in the coefficient or the text.
-        assert_eq!(parse("-0.00", 3, 2).unwrap().to_string(), "0.00");
-    }
-
-    #[test]
-    fn parse_rejects_overflow_and_malformed_text_with_distinct_errors() {
-        let nines = "9".repeat(39);
-        let overflow: [(&str, u8, i8); 11] = [
-            ("10", 1, 0),
-            ("-10", 1, 0),
-            ("9.5", 1, 0),
-            ("-9.5", 1, 0),
-            ("1", 1, 1),
-            ("0.95", 1, 1),
-            ("1", 3, 3),
-            ("0.9995", 3, 3),
-            (&nines, 38, 0),
-            ("1e38", 38, 0),
-            ("1e2147483647", 38, 0),
-        ];
-        for (text, p, s) in overflow {
-            let err = parse_coefficient(text, p, s).unwrap_err();
-            assert!(
-                matches!(err, IrError::Overflow(_)),
-                "{text:?} as DECIMAL({p},{s}): {err:?}"
-            );
-            assert_eq!(err.code(), ErrorCode::Overflow);
-        }
-        let malformed = [
-            "", "   ", "+", "-", " - ", ".", "+.", "-.e5", "e5", "1.2.3", "1,5", "1 000", "- 1",
-            "+-1", "--1", "abc", "NaN", "inf", "0x10", "12_3", "1e", "1e+", "1e1.5", "1e5e5",
-            "\u{0661}",
-        ];
-        for text in malformed {
-            let err = parse_coefficient(text, 10, 2).unwrap_err();
-            assert!(
-                matches!(err, IrError::InvalidDecimal(_)),
-                "{text:?}: {err:?}"
-            );
-            assert_eq!(err.code(), ErrorCode::InvalidSql);
-        }
-        // A well-formed exponent beyond 32 bits saturates, so a huge one overflows.
-        assert!(matches!(
-            parse_coefficient("1e99999999999", 10, 2),
-            Err(IrError::Overflow(_))
-        ));
-        for (p, s) in [(0, 0), (39, 0), (5, -1), (5, 6)] {
-            assert!(matches!(parse("1", p, s), Err(IrError::InvalidDecimal(_))));
         }
     }
 

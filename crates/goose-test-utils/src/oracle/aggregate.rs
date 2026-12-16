@@ -20,6 +20,7 @@ use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::VariantBuilderExt;
 
 use super::eval_expr;
 use crate::TestUtilError;

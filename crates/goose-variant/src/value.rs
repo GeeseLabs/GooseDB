@@ -20,6 +20,8 @@ use std::fmt;
 use std::hash::Hash;
 use std::hash::Hasher;
 
+use goose_common::error::IrError;
+use goose_types::temporal::write_date32;
 use stacksafe::stacksafe;
 
 use super::builder::VariantBuilder;
@@ -27,8 +29,6 @@ use super::entry::Entry;
 use super::json::write_variant_json;
 use super::path::PathSegment;
 use super::path::VariantPath;
-use crate::error::IrError;
-use crate::types::write_date32;
 
 /// Validates serialized Variant payloads during `rkyv` deserialization so an invalid
 /// `VariantValue` cannot be constructed from untrusted wire bytes.
@@ -65,7 +65,7 @@ where
         VariantValue::from_bytes(field.as_ref())
             .map(|value| value.bytes)
             .map_err(|_| {
-                <D::Error as rkyv::rancor::Source>::new(crate::rkyv_ext::WireDecodeError(
+                <D::Error as rkyv::rancor::Source>::new(goose_common::rkyv_ext::WireDecodeError(
                     "Invalid Variant wire bytes",
                 ))
             })
@@ -152,7 +152,7 @@ impl VariantValue {
     /// Builds a decimal `Variant`, rejecting a scale outside `0..=38` or a coefficient with more
     /// than 38 digits.
     pub fn try_decimal128(v: i128, scale: i8) -> Result<Self, IrError> {
-        crate::decimal::check_unbounded(v, scale)?;
+        goose_types::decimal::check_unbounded(v, scale)?;
         let mut b = VariantBuilder::with_capacity(25);
         b.add_decimal128(v, scale);
         b.finish()
@@ -411,7 +411,7 @@ impl<'a> VariantRef<'a> {
                 let raw = need(17)?;
                 let scale = raw[0] as i8;
                 let value = i128::from_le_bytes(raw[1..17].try_into().unwrap());
-                crate::decimal::check_unbounded(value, scale).map_err(|e| {
+                goose_types::decimal::check_unbounded(value, scale).map_err(|e| {
                     IrError::invalid_sql(format!("Invalid Variant decimal payload: {e}"))
                 })?;
                 Ok(Self::Decimal(value, scale))
@@ -596,10 +596,12 @@ impl<'a> VariantRef<'a> {
             Self::Int(v) => write!(out, "{v}").expect("String write"),
             Self::UInt(v) => write!(out, "{v}").expect("String write"),
             Self::Float(v) => write!(out, "{v}").expect("String write"),
-            Self::Decimal(v, s) => crate::decimal::write_decimal(v, s, out).expect("String write"),
+            Self::Decimal(v, s) => {
+                goose_types::decimal::write_decimal(v, s, out).expect("String write")
+            }
             Self::Date32(d) => write_date32(d, out).expect("String write"),
             Self::TimestampMicros(us) => {
-                crate::write_timestamp_micros(us, out).expect("String write")
+                goose_types::temporal::write_timestamp_micros(us, out).expect("String write")
             }
             Self::Binary(bytes) => {
                 for b in bytes {
@@ -1068,7 +1070,7 @@ impl CanonicalNum {
     }
 
     fn from_decimal(v: i128, s: i8) -> Self {
-        let (nv, ns) = crate::decimal::normalize(v, s);
+        let (nv, ns) = goose_types::decimal::normalize(v, s);
         if ns <= 0 {
             if let Some(p10) = 10i128.checked_pow((-ns) as u32)
                 && let Some(exact) = nv.checked_mul(p10)
@@ -1161,11 +1163,11 @@ impl Ord for CanonicalNum {
             (_, PosInf) => Ordering::Less,
             (Int(a), Int(b)) => a.cmp(&b),
             (Float(a), Float(b)) => a.total_cmp(&b),
-            (Decimal(a, s), Decimal(b, t)) => crate::decimal::compare(a, s, b, t),
+            (Decimal(a, s), Decimal(b, t)) => goose_types::decimal::compare(a, s, b, t),
             (Int(a), Float(b)) => cmp_i128_f64(a, b),
             (Float(a), Int(b)) => cmp_i128_f64(b, a).reverse(),
-            (Int(a), Decimal(b, s)) => crate::decimal::compare(a, 0, b, s),
-            (Decimal(a, s), Int(b)) => crate::decimal::compare(a, s, b, 0),
+            (Int(a), Decimal(b, s)) => goose_types::decimal::compare(a, 0, b, s),
+            (Decimal(a, s), Int(b)) => goose_types::decimal::compare(a, s, b, 0),
             (Decimal(v, s), Float(f)) => cmp_decimal_f64(v, s, f),
             (Float(f), Decimal(v, s)) => cmp_decimal_f64(v, s, f).reverse(),
         }

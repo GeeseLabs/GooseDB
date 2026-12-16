@@ -17,16 +17,17 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::Hash;
 use std::hash::Hasher;
 
+use goose_common::ErrorCode;
+
 use super::Entry;
 use super::VariantBuilder;
 use super::VariantRef;
 use super::VariantValue;
-use crate::ErrorCode;
-use crate::variant::parse_json;
+use crate::parse_json;
 
 #[test]
 fn validation_budget_counts_nodes_and_text_bytes() {
-    let value = crate::variant::parse_json(r#"{"x":["text",null]}"#).unwrap();
+    let value = crate::parse_json(r#"{"x":["text",null]}"#).unwrap();
     let value = value.as_ref();
     let mut exact_budget = 9;
     value.validate_with_budget(&mut exact_budget).unwrap();

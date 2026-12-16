@@ -17,7 +17,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 // Build scripts have no runtime dependencies. Reuse the same host boundary.
-#[path = "../goose-ir/src/global.rs"]
+#[path = "../goose-common/src/global.rs"]
 pub mod global;
 
 fn resolve_git_dir(repo_root: &Path) -> Option<PathBuf> {
@@ -101,7 +101,7 @@ fn read_head_commit(repo_root: &Path) -> Option<String> {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=../goose-ir/src/global.rs");
+    println!("cargo:rerun-if-changed=../goose-common/src/global.rs");
     println!("cargo:rerun-if-env-changed=GOOSE_BUILD_COMMIT");
     let host = global::GlobalContext::global();
     let commit = host
