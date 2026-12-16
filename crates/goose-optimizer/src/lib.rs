@@ -155,31 +155,42 @@ impl Default for Optimizer {
     }
 }
 
-const PRE_REORDER_RULES: &[&dyn OptimizerRule] = &[
+const MAX_STAGE_ROUNDS: usize = 3;
+
+const PRE_REORDER_STRUCTURAL_RULES: &[&dyn OptimizerRule] = &[
     &rules::aggregate_membership::GroupedMembership,
     &rules::intersect_inputs::IntersectInputs,
-];
-
-const PRE_REORDER_LAYOUT_RULES: &[&dyn OptimizerRule] = &[
     &rules::common_subplans::PreReorderCommonSubplans,
     &rules::cte::SharedCteFilters,
+];
+
+const PRE_REORDER_NARROW_RULES: &[&dyn OptimizerRule] = &[
     &rules::projection_pruning::FinalProjectionPruning,
     &RedundantElimination,
 ];
 
-const POST_LAYOUT_RULES: &[&dyn OptimizerRule] = &[
+const POST_REORDER_RULES: &[&dyn OptimizerRule] = &[
+    &PredicatePushdown,
+    &rules::join_reductions::JoinReductions,
+    &rules::existential::ExistentialSelfJoin,
+    &PredicatePushdown,
+];
+
+const POST_LAYOUT_CTE_RULES: &[&dyn OptimizerRule] = &[
     &rules::common_subplans::CommonSubplans,
     &rules::cte::SharedCteFilters,
-    &rules::projection_pruning::FinalProjectionPruning,
-    &RedundantElimination,
-    &rules::narrow_join_project::NarrowJoinProject,
-    &rules::projection_pruning::FinalProjectionPruning,
-    &RedundantElimination,
-    &rules::narrow_join_project::NarrowJoinProject,
-    &rules::eager_distinct::EagerDistinctPushdown,
+];
+
+const POST_LAYOUT_NARROW_RULES: &[&dyn OptimizerRule] = &[
     &rules::projection_pruning::FinalProjectionPruning,
     &RedundantElimination,
 ];
+
+const POST_LAYOUT_NARROW_JOIN_PROJECT: &[&dyn OptimizerRule] =
+    &[&rules::narrow_join_project::NarrowJoinProject];
+
+const POST_LAYOUT_EAGER_DISTINCT: &[&dyn OptimizerRule] =
+    &[&rules::eager_distinct::EagerDistinctPushdown];
 
 impl Optimizer {
     pub fn new() -> Self {
@@ -253,14 +264,23 @@ impl Optimizer {
             push(rule.name());
         }
         if self.topology.is_some() {
-            for rule in PRE_REORDER_RULES {
+            for rule in PRE_REORDER_STRUCTURAL_RULES {
                 push(rule.name());
             }
-            for rule in PRE_REORDER_LAYOUT_RULES {
+            for rule in PRE_REORDER_NARROW_RULES {
                 push(rule.name());
             }
             push(JoinReorder::NAME);
-            for rule in POST_LAYOUT_RULES {
+            for rule in POST_LAYOUT_CTE_RULES {
+                push(rule.name());
+            }
+            for rule in POST_LAYOUT_NARROW_RULES {
+                push(rule.name());
+            }
+            for rule in POST_LAYOUT_NARROW_JOIN_PROJECT {
+                push(rule.name());
+            }
+            for rule in POST_LAYOUT_EAGER_DISTINCT {
                 push(rule.name());
             }
         }
@@ -290,6 +310,10 @@ impl Optimizer {
         self.skipped_rule
             .as_deref()
             .is_some_and(|skipped| skipped.eq_ignore_ascii_case(rule_name))
+    }
+
+    fn has_active_canonicalize(&self) -> bool {
+        self.rules.iter().any(|r| r.name() == "Canonicalize") && !self.is_skipped("Canonicalize")
     }
 
     pub fn optimize(&self, plan: LogicalPlan) -> Result<LogicalPlan, IrError> {
@@ -376,7 +400,8 @@ impl Optimizer {
                 } else {
                     Phase::Bound
                 };
-                verify_status(&plan, phase, false)
+                let check_canonical = phase == Phase::Optimized && self.has_active_canonicalize();
+                verify_status(&plan, phase, check_canonical)
             }
         } else {
             VerifyStatus::NotRun
@@ -558,29 +583,19 @@ impl Optimizer {
         Ok((plan, any_changed, false))
     }
 
-    fn normalize_with_checks(
+    fn run_main_fixpoint(
         &self,
         mut plan: LogicalPlan,
         checks: &RuleChecks,
         stats: Option<&dyn StatisticsProvider>,
+        start_iter: usize,
         observe: &mut impl FnMut(RuleEvent<'_>) -> bool,
-    ) -> Result<(LogicalPlan, usize, bool), IrError> {
-        let norm: Vec<_> = self.normalize_rules.iter().map(|r| r.as_ref()).collect();
-        let (next, _, halted) = self.apply_rules(
-            plan,
-            &norm,
-            OptimizerStage::Normalize,
-            (0, checks),
-            stats,
-            observe,
-        )?;
-        plan = next;
-        if halted {
-            return Ok((plan, 0, true));
-        }
+    ) -> Result<(LogicalPlan, bool, usize, bool), IrError> {
         let main: Vec<_> = self.rules.iter().map(|r| r.as_ref()).collect();
-        let mut next_iter = 0usize;
-        for iteration in 0..self.max_iterations {
+        let mut next_iter = start_iter;
+        let mut overall_changed = false;
+        for offset in 0..self.max_iterations {
+            let iteration = start_iter + offset;
             next_iter = iteration + 1;
             let (next_plan, any_changed, halted) = self.apply_rules(
                 plan,
@@ -591,21 +606,69 @@ impl Optimizer {
                 observe,
             )?;
             plan = next_plan;
+            overall_changed |= any_changed;
             if halted {
-                return Ok((plan, next_iter, true));
+                return Ok((plan, overall_changed, next_iter, true));
             }
             if !any_changed {
                 break;
             }
         }
-        // Admission and execution must see the same materialized scans and
-        // projected widths, including non-join common subplans and grouped membership.
-        // Defer inner-join CTE lifting until after JoinReorder so SQL FROM order cannot
-        // freeze an unselective fact-dimension prefix across selective dimensions.
-        if self.topology.is_some() {
-            let (next, _, halted) = self.apply_rules(
+        Ok((plan, overall_changed, next_iter, false))
+    }
+
+    fn normalize_with_checks(
+        &self,
+        mut plan: LogicalPlan,
+        checks: &RuleChecks,
+        stats: Option<&dyn StatisticsProvider>,
+        observe: &mut impl FnMut(RuleEvent<'_>) -> bool,
+    ) -> Result<(LogicalPlan, usize, bool), IrError> {
+        // Stage 1: budgeted fixpoint for decorrelation and CTE inlining.
+        if !self.normalize_rules.is_empty() {
+            let norm: Vec<_> = self.normalize_rules.iter().map(|r| r.as_ref()).collect();
+            let norm_budget = self.max_iterations.max(1);
+            for iteration in 0..norm_budget {
+                let (next, any_changed, halted) = self.apply_rules(
+                    plan,
+                    &norm,
+                    OptimizerStage::Normalize,
+                    (iteration, checks),
+                    stats,
+                    observe,
+                )?;
+                plan = next;
+                if halted {
+                    return Ok((plan, 0, true));
+                }
+                if !any_changed {
+                    break;
+                }
+            }
+        }
+        // Stage 2 + 3: budgeted fixpoint across Main and structural PreReorder rules so
+        // pre-reorder rewrites (e.g. GroupedMembership, IntersectInputs, SharedCteFilters)
+        // immediately expose follow-up Main simplifications before JoinReorder.
+        let mut next_iter = 0usize;
+        let max_rounds = if self.topology.is_some() && self.max_iterations > 0 {
+            MAX_STAGE_ROUNDS
+        } else {
+            1
+        };
+        for round in 0..max_rounds {
+            let (next, _, iter_after, halted) =
+                self.run_main_fixpoint(plan, checks, stats, next_iter, observe)?;
+            plan = next;
+            next_iter = iter_after;
+            if halted {
+                return Ok((plan, next_iter, true));
+            }
+            if self.topology.is_none() {
+                break;
+            }
+            let (next, pre_changed, halted) = self.apply_rules(
                 plan,
-                PRE_REORDER_RULES,
+                PRE_REORDER_STRUCTURAL_RULES,
                 OptimizerStage::PreReorder,
                 (next_iter, checks),
                 stats,
@@ -615,9 +678,18 @@ impl Optimizer {
             if halted {
                 return Ok((plan, next_iter, true));
             }
-            let (next, _, halted) = self.apply_rules(
+            if !pre_changed || round + 1 == max_rounds {
+                break;
+            }
+        }
+        // Admission and execution must see the same materialized scans and projected widths,
+        // including non-join common subplans and grouped membership.
+        // Defer inner-join CTE lifting until after JoinReorder so SQL FROM order cannot
+        // freeze an unselective fact-dimension prefix across selective dimensions.
+        if self.topology.is_some() {
+            let (next, pre_narrow_changed, halted) = self.apply_rules(
                 plan,
-                PRE_REORDER_LAYOUT_RULES,
+                PRE_REORDER_NARROW_RULES,
                 OptimizerStage::PreReorder,
                 (next_iter, checks),
                 stats,
@@ -626,6 +698,15 @@ impl Optimizer {
             plan = next;
             if halted {
                 return Ok((plan, next_iter, true));
+            }
+            if pre_narrow_changed {
+                let (next, _, iter_after, halted) =
+                    self.run_main_fixpoint(plan, checks, stats, next_iter, observe)?;
+                plan = next;
+                next_iter = iter_after;
+                if halted {
+                    return Ok((plan, next_iter, true));
+                }
             }
         }
         Ok((plan, next_iter, false))
@@ -636,7 +717,7 @@ impl Optimizer {
         mut plan: LogicalPlan,
         pool: Option<JoinReorder>,
         stats: Option<&dyn StatisticsProvider>,
-        (next_iter, checks): (usize, &RuleChecks),
+        (mut next_iter, checks): (usize, &RuleChecks),
         join_trace: Option<&std::cell::RefCell<JoinTrace>>,
         observe: &mut impl FnMut(RuleEvent<'_>) -> bool,
     ) -> Result<(LogicalPlan, bool), IrError> {
@@ -652,48 +733,138 @@ impl Optimizer {
             }
         }
         if let Some(rule) = pool {
-            if self.is_skipped(JoinReorder::NAME) {
-                let halt = observe(RuleEvent {
-                    stage: OptimizerStage::JoinReorder,
-                    iteration: next_iter,
-                    rule_name: JoinReorder::NAME,
-                    changed: false,
-                    skipped: true,
-                    plan: &plan,
-                });
-                if halt {
-                    return Ok((plan, true));
-                }
+            let max_rounds = if self.max_iterations == 0 {
+                1
             } else {
-                let before = checks.before(&plan);
-                let (next, changed) = rule.search(plan, stats, join_trace)?;
-                checks.after(JoinReorder::NAME, before, &next, changed)?;
-                let halt = observe(RuleEvent {
-                    stage: OptimizerStage::JoinReorder,
-                    iteration: next_iter,
-                    rule_name: JoinReorder::NAME,
-                    changed,
-                    skipped: false,
-                    plan: &next,
-                });
+                MAX_STAGE_ROUNDS
+            };
+            for round in 0..max_rounds {
+                let round_start = (round > 0).then(|| plan.clone());
+                let mut needs_another_round = false;
+                if self.is_skipped(JoinReorder::NAME) {
+                    if round == 0 {
+                        let halt = observe(RuleEvent {
+                            stage: OptimizerStage::JoinReorder,
+                            iteration: next_iter,
+                            rule_name: JoinReorder::NAME,
+                            changed: false,
+                            skipped: true,
+                            plan: &plan,
+                        });
+                        if halt {
+                            return Ok((plan, true));
+                        }
+                    }
+                } else {
+                    if round > 0
+                        && let Some(trace) = join_trace
+                    {
+                        let mut guard = trace.borrow_mut();
+                        guard.subsets.clear();
+                        guard.scan_components.clear();
+                    }
+                    let before = checks.before(&plan);
+                    let (next, changed) = rule.search(plan, stats, join_trace)?;
+                    checks.after(JoinReorder::NAME, before, &next, changed)?;
+                    let halt = observe(RuleEvent {
+                        stage: OptimizerStage::JoinReorder,
+                        iteration: next_iter,
+                        rule_name: JoinReorder::NAME,
+                        changed,
+                        skipped: false,
+                        plan: &next,
+                    });
+                    plan = next;
+                    if halt {
+                        return Ok((plan, true));
+                    }
+                    // Reordering exposes new join inputs for predicate, membership, and
+                    // existential placement. Revisit those rules and fold any new constants
+                    // or canonical forms before layout rules run.
+                    if changed {
+                        next_iter += 1;
+                        let (next, post_reorder_changed, halted) = self.apply_rules(
+                            plan,
+                            POST_REORDER_RULES,
+                            OptimizerStage::PostReorder,
+                            (next_iter, checks),
+                            stats,
+                            observe,
+                        )?;
+                        plan = next;
+                        if halted {
+                            return Ok((plan, true));
+                        }
+                        if post_reorder_changed {
+                            let (next, _, iter_after, halted) =
+                                self.run_main_fixpoint(plan, checks, stats, next_iter, observe)?;
+                            plan = next;
+                            next_iter = iter_after;
+                            if halted {
+                                return Ok((plan, true));
+                            }
+                            needs_another_round = true;
+                        }
+                    }
+                }
+                // Lift shared inner-join subplans and apply post-layout payload/distinct
+                // rules after JoinReorder has placed selective dimensions at the bottom
+                // of each branch.
+                let layout_iter = next_iter + 1;
+                let (next, cte_changed, halted) = self.apply_rules(
+                    plan,
+                    POST_LAYOUT_CTE_RULES,
+                    OptimizerStage::PostLayout,
+                    (layout_iter, checks),
+                    stats,
+                    observe,
+                )?;
                 plan = next;
-                if halt {
+                if halted {
                     return Ok((plan, true));
                 }
-                // Reordering exposes new join inputs for predicate and aggregate
-                // placement. Revisit those rules without starting a second search.
-                if changed {
-                    let dependent: &[&dyn OptimizerRule] = &[
-                        &PredicatePushdown,
-                        &rules::join_reductions::JoinReductions,
-                        &rules::existential::ExistentialSelfJoin,
-                        &PredicatePushdown,
-                    ];
+                let (next, narrow_prune_changed, halted) = self.apply_rules(
+                    plan,
+                    POST_LAYOUT_NARROW_RULES,
+                    OptimizerStage::PostLayout,
+                    (layout_iter, checks),
+                    stats,
+                    observe,
+                )?;
+                plan = next;
+                if halted {
+                    return Ok((plan, true));
+                }
+                let (next, narrow_changed, halted) = self.apply_rules(
+                    plan,
+                    POST_LAYOUT_NARROW_JOIN_PROJECT,
+                    OptimizerStage::PostLayout,
+                    (layout_iter, checks),
+                    stats,
+                    observe,
+                )?;
+                plan = next;
+                if halted {
+                    return Ok((plan, true));
+                }
+                if narrow_changed {
                     let (next, _, halted) = self.apply_rules(
                         plan,
-                        dependent,
-                        OptimizerStage::PostReorder,
-                        (next_iter + 1, checks),
+                        POST_LAYOUT_NARROW_RULES,
+                        OptimizerStage::PostLayout,
+                        (layout_iter, checks),
+                        stats,
+                        observe,
+                    )?;
+                    plan = next;
+                    if halted {
+                        return Ok((plan, true));
+                    }
+                    let (next, _, halted) = self.apply_rules(
+                        plan,
+                        POST_LAYOUT_NARROW_JOIN_PROJECT,
+                        OptimizerStage::PostLayout,
+                        (layout_iter, checks),
                         stats,
                         observe,
                     )?;
@@ -702,25 +873,69 @@ impl Optimizer {
                         return Ok((plan, true));
                     }
                 }
+                let (next, eager_changed, halted) = self.apply_rules(
+                    plan,
+                    POST_LAYOUT_EAGER_DISTINCT,
+                    OptimizerStage::PostLayout,
+                    (layout_iter, checks),
+                    stats,
+                    observe,
+                )?;
+                plan = next;
+                if halted {
+                    return Ok((plan, true));
+                }
+                let layout_structural = cte_changed || narrow_changed || eager_changed;
+                if layout_structural || narrow_prune_changed {
+                    let (next, main_changed, iter_after, halted) =
+                        self.run_main_fixpoint(plan, checks, stats, layout_iter, observe)?;
+                    plan = next;
+                    next_iter = iter_after;
+                    if halted {
+                        return Ok((plan, true));
+                    }
+                    if layout_structural || main_changed {
+                        let (next, _, halted) = self.apply_rules(
+                            plan,
+                            POST_LAYOUT_NARROW_RULES,
+                            OptimizerStage::PostLayout,
+                            (next_iter, checks),
+                            stats,
+                            observe,
+                        )?;
+                        plan = next;
+                        if halted {
+                            return Ok((plan, true));
+                        }
+                    }
+                    if eager_changed || cte_changed || main_changed {
+                        needs_another_round = true;
+                    }
+                } else {
+                    next_iter = layout_iter;
+                }
+                if !needs_another_round || round_start.as_ref().is_some_and(|prev| *prev == plan) {
+                    break;
+                }
             }
-            // Lift shared inner-join subplans after JoinReorder has placed selective
-            // dimensions at the bottom of each branch.
-            let (next, _, halted) = self.apply_rules(
-                plan,
-                POST_LAYOUT_RULES,
-                OptimizerStage::PostLayout,
-                (next_iter + 1, checks),
-                stats,
-                observe,
-            )?;
-            plan = next;
-            if halted {
-                return Ok((plan, true));
+            if self.has_active_canonicalize() {
+                let (next, _, halted) = self.apply_rules(
+                    plan,
+                    &[&Canonicalize],
+                    OptimizerStage::PostLayout,
+                    (next_iter, checks),
+                    stats,
+                    observe,
+                )?;
+                plan = next;
+                if halted {
+                    return Ok((plan, true));
+                }
             }
         }
         // Only the complete pipeline promises a plan that physical planning accepts.
         if pool.is_some() && self.skipped_rule.is_none() {
-            checks.output(&plan)?;
+            checks.output(&plan, self.has_active_canonicalize())?;
         }
         Ok((plan, false))
     }

@@ -1,5 +1,5 @@
 ---
-source: crates/goose-optimizer/src/tests.rs
+source: crates/goose-optimizer/tests/optimizer.rs
 expression: tree
 ---
 Project: [d_year, lo_revenue]
@@ -9,8 +9,10 @@ Project: [d_year, lo_revenue]
    │     ├─ Project: [lo_orderdate, lo_partkey, lo_revenue]
    │     │  └─ Join (Inner): on=[lo_suppkey = s_suppkey]
    │     │     ├─ TableScan: lineorder projection=[*]
-   │     │     └─ Filter: (s_region = 'EUROPE')
-   │     │        └─ TableScan: supplier projection=[*], filters=[(s_region = 'EUROPE')]
-   │     └─ Filter: (p_brand1 = 'MFGR#2239')
-   │        └─ TableScan: part projection=[*], filters=[(p_brand1 = 'MFGR#2239')]
+   │     │     └─ Project: [s_suppkey]
+   │     │        └─ Filter: (s_region = 'EUROPE')
+   │     │           └─ TableScan: supplier projection=[*], filters=[(s_region = 'EUROPE')]
+   │     └─ Project: [p_partkey]
+   │        └─ Filter: (p_brand1 = 'MFGR#2239')
+   │           └─ TableScan: part projection=[*], filters=[(p_brand1 = 'MFGR#2239')]
    └─ TableScan: ddate projection=[*]

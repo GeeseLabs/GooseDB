@@ -487,6 +487,50 @@ fn total_scan_expressions_allow_repeated_inlining() {
 }
 
 #[test]
+fn repeated_computed_filter_scan_cte_stays_shared_while_single_use_inlines() {
+    let base = scan("codes", &["code", "n"]);
+    let computed_filter = filter(
+        base,
+        scalar_fn(
+            ScalarFunc::Substring,
+            vec![col("code"), lit(1i64), lit(1i64)],
+        )
+        .eq(lit("a")),
+    );
+    let schema = computed_filter.schema();
+    let r = LogicalPlan::CteRef {
+        id: 1,
+        schema: schema.clone(),
+    };
+    let shared = LogicalPlan::WithCtes {
+        ctes: vec![CteDef {
+            id: 1,
+            materialized: false,
+            plan: computed_filter.clone(),
+        }],
+        body: Box::new(LogicalPlan::Union {
+            inputs: vec![r.clone(), filter(r.clone(), col("n").gt(lit(1i64)))],
+            schema: schema.clone(),
+        }),
+    };
+    let (kept, changed) = InlineCte.optimize(shared.clone()).unwrap();
+    assert!(!changed);
+    assert!(contains_cte(&kept));
+
+    let single = LogicalPlan::WithCtes {
+        ctes: vec![CteDef {
+            id: 1,
+            materialized: false,
+            plan: computed_filter,
+        }],
+        body: Box::new(r),
+    };
+    let (inlined, changed) = InlineCte.optimize(single).unwrap();
+    assert!(changed);
+    assert!(!contains_cte(&inlined));
+}
+
+#[test]
 fn inline_reaches_nested_expression_subqueries() {
     let scan = goose_optimizer::test_utils::scan("items", &["k"]);
     let body = |input: LogicalPlan| LogicalPlan::Filter {

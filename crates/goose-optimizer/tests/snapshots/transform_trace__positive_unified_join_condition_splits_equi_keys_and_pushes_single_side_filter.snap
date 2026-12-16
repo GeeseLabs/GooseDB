@@ -32,26 +32,6 @@ Join (Inner): on=[lk = rk], filter=(lx < ry)
 └─ Filter: (rk > 5)
    │ facts: not_null=[rk], bounds={rk: [6, 9223372036854775807]}
    └─ TableScan: r projection=[*], filters=[(rk > 5)]
-[join-reorder iter 3] JoinReorder (APPLIED) [verify: ok]
-Filter: (lx < ry)
-│ facts: not_null=[lk, rk], bounds={lk: [6, 9223372036854775807], rk: [6, 9223372036854775807]}, equiv=[[lk, rk]]
-└─ Join (Inner): on=[lk = rk]
-   │ facts: not_null=[lk, rk], bounds={lk: [6, 9223372036854775807], rk: [6, 9223372036854775807]}, equiv=[[lk, rk]]
-   ├─ Filter: (lk > 5)
-   │  │ facts: not_null=[lk], bounds={lk: [6, 9223372036854775807]}
-   │  └─ TableScan: l projection=[*], filters=[(lk > 5)]
-   └─ Filter: (rk > 5)
-      │ facts: not_null=[rk], bounds={rk: [6, 9223372036854775807]}
-      └─ TableScan: r projection=[*], filters=[(rk > 5)]
-[post-reorder iter 4] PredicatePushdown (APPLIED) [verify: ok]
-Join (Inner): on=[lk = rk], filter=(lx < ry)
-│ facts: not_null=[lk, rk], bounds={lk: [6, 9223372036854775807], rk: [6, 9223372036854775807]}, equiv=[[lk, rk]]
-├─ Filter: (lk > 5)
-│  │ facts: not_null=[lk], bounds={lk: [6, 9223372036854775807]}
-│  └─ TableScan: l projection=[*], filters=[(lk > 5)]
-└─ Filter: (rk > 5)
-   │ facts: not_null=[rk], bounds={rk: [6, 9223372036854775807]}
-   └─ TableScan: r projection=[*], filters=[(rk > 5)]
 
 == Join Search Trace ==
 join component=0 path=two-table leaves=2

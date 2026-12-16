@@ -64,8 +64,7 @@ WithCtes
       └─ UnionAll
          ├─ Project: [region, qty]
          │  └─ Filter: ((k2 + tag) > 25)
-         │     └─ Project: [k2, qty, region, tag]
-         │        └─ CteRef 1
+         │     └─ CteRef 1
          └─ Project: [region, qty]
             └─ Filter: ((k2 + tag) <= 25)
                └─ CteRef 1

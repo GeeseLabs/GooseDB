@@ -186,6 +186,19 @@ fn push(
                 let src = unalias(exprs.get(i)?);
                 matches!(src, Expr::Column { .. }).then(|| src.clone())
             })?;
+            if let Some(pushed) = push(input, build, &keys, ty, stats) {
+                return probe.with_new_children(vec![pushed]).ok();
+            }
+            // Pulling a non-widening column-only projection above a membership join never
+            // avoids expression computation and widens the probe payload (fighting
+            // `FinalProjectionPruning`).
+            let pure_columns = exprs.len() <= input.schema_ref().len()
+                && exprs
+                    .iter()
+                    .all(|e| matches!(unalias(e), Expr::Column { .. }));
+            if pure_columns {
+                return None;
+            }
             probe.with_new_children(vec![descend(input, keys)]).ok()
         }
         LogicalPlan::Join {

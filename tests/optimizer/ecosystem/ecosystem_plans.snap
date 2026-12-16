@@ -101,8 +101,9 @@ SortExec: [id ASC NULLS LAST]
    ├─ MorselScanExec: changes projection=[id, k]
    └─ HashJoinExec (Inner): on=[geo = geo], pruned_cols=(1+1), build=right
       ├─ MorselScanExec: accounts projection=[*]
-      └─ FilterExec
-         └─ MorselScanExec: places projection=[geo, region, city], filters=[(region = 'apac')]
+      └─ ProjectExec
+         └─ FilterExec
+            └─ MorselScanExec: places projection=[geo, region, city], filters=[(region = 'apac')]
 
 === reject_padding w=4 ===
 SortExec: [id ASC NULLS LAST]
@@ -113,8 +114,9 @@ SortExec: [id ASC NULLS LAST]
          └─ HashJoinExec (Inner): on=[geo = geo], pruned_cols=(1+1), build=right
             ├─ MorselScanExec: accounts projection=[*]
             └─ ShuffleExchangeExec: Broadcast
-               └─ FilterExec
-                  └─ MorselScanExec: places projection=[geo, region, city], filters=[(region = 'apac')]
+               └─ ProjectExec
+                  └─ FilterExec
+                     └─ MorselScanExec: places projection=[geo, region, city], filters=[(region = 'apac')]
 
 === keep_padding w=1 ===
 SortExec: [id ASC NULLS LAST]
@@ -373,51 +375,51 @@ TopNExec: fetch=3, [version_id ASC NULLS LAST]
 
 === exists w=1 ===
 SortExec: [id ASC NULLS LAST]
-└─ ProjectExec
-   └─ HashJoinExec (LeftSemi): on=[k = __subquery_1], pruned_cols=(2+0), build=right
-      ├─ HashJoinExec (Left): on=[k = k], pruned_cols=(2+1), build=right
-      │  ├─ MorselScanExec: changes projection=[id, k]
-      │  └─ MorselScanExec: accounts projection=[*]
-      └─ ProjectExec
-         └─ FilterExec
-            └─ MorselScanExec: prior projection=[k, v], filters=[(v < 1)]
+└─ HashJoinExec (LeftSemi): on=[k = __subquery_1], pruned_cols=(2+0), build=right
+   ├─ ProjectExec
+   │  └─ HashJoinExec (Left): on=[k = k], pruned_cols=(2+1), build=right
+   │     ├─ MorselScanExec: changes projection=[id, k]
+   │     └─ MorselScanExec: accounts projection=[*]
+   └─ ProjectExec
+      └─ FilterExec
+         └─ MorselScanExec: prior projection=[k, v], filters=[(v < 1)]
 
 === exists w=4 ===
 SortExec: [id ASC NULLS LAST]
 └─ ShuffleExchangeExec: Single
-   └─ ProjectExec
-      └─ HashJoinExec (LeftSemi): on=[k = __subquery_1], pruned_cols=(2+0), build=right
-         ├─ HashJoinExec (Left): on=[k = k], pruned_cols=(2+1), build=right
-         │  ├─ MorselScanExec: changes projection=[id, k]
-         │  └─ ShuffleExchangeExec: Broadcast
-         │     └─ MorselScanExec: accounts projection=[*]
-         └─ ShuffleExchangeExec: Broadcast
-            └─ ProjectExec
-               └─ FilterExec
-                  └─ MorselScanExec: prior projection=[k, v], filters=[(v < 1)]
+   └─ HashJoinExec (LeftSemi): on=[k = __subquery_1], pruned_cols=(2+0), build=right
+      ├─ ProjectExec
+      │  └─ HashJoinExec (Left): on=[k = k], pruned_cols=(2+1), build=right
+      │     ├─ MorselScanExec: changes projection=[id, k]
+      │     └─ ShuffleExchangeExec: Broadcast
+      │        └─ MorselScanExec: accounts projection=[*]
+      └─ ShuffleExchangeExec: Broadcast
+         └─ ProjectExec
+            └─ FilterExec
+               └─ MorselScanExec: prior projection=[k, v], filters=[(v < 1)]
 
 === not_exists w=1 ===
 SortExec: [id ASC NULLS LAST]
-└─ ProjectExec
-   └─ HashJoinExec (LeftAnti): on=[k = __subquery_1], pruned_cols=(2+0), build=right
-      ├─ HashJoinExec (Left): on=[k = k], pruned_cols=(2+1), build=right
-      │  ├─ MorselScanExec: changes projection=[id, k]
-      │  └─ MorselScanExec: accounts projection=[*]
-      └─ ProjectExec
-         └─ MorselScanExec: prior projection=[k]
+└─ HashJoinExec (LeftAnti): on=[k = __subquery_1], pruned_cols=(2+0), build=right
+   ├─ ProjectExec
+   │  └─ HashJoinExec (Left): on=[k = k], pruned_cols=(2+1), build=right
+   │     ├─ MorselScanExec: changes projection=[id, k]
+   │     └─ MorselScanExec: accounts projection=[*]
+   └─ ProjectExec
+      └─ MorselScanExec: prior projection=[k]
 
 === not_exists w=4 ===
 SortExec: [id ASC NULLS LAST]
 └─ ShuffleExchangeExec: Single
-   └─ ProjectExec
-      └─ HashJoinExec (LeftAnti): on=[k = __subquery_1], pruned_cols=(2+0), build=right
-         ├─ HashJoinExec (Left): on=[k = k], pruned_cols=(2+1), build=right
-         │  ├─ MorselScanExec: changes projection=[id, k]
-         │  └─ ShuffleExchangeExec: Broadcast
-         │     └─ MorselScanExec: accounts projection=[*]
-         └─ ShuffleExchangeExec: Broadcast
-            └─ ProjectExec
-               └─ MorselScanExec: prior projection=[k]
+   └─ HashJoinExec (LeftAnti): on=[k = __subquery_1], pruned_cols=(2+0), build=right
+      ├─ ProjectExec
+      │  └─ HashJoinExec (Left): on=[k = k], pruned_cols=(2+1), build=right
+      │     ├─ MorselScanExec: changes projection=[id, k]
+      │     └─ ShuffleExchangeExec: Broadcast
+      │        └─ MorselScanExec: accounts projection=[*]
+      └─ ShuffleExchangeExec: Broadcast
+         └─ ProjectExec
+            └─ MorselScanExec: prior projection=[k]
 
 === membership w=1 ===
 SortExec: [id ASC NULLS LAST]
@@ -793,15 +795,17 @@ TopNExec: fetch=6, [n DESC NULLS LAST, channel ASC NULLS LAST, label ASC NULLS L
          └─ HashJoinExec (Inner): on=[entity_id = k], pruned_cols=(2+1), build=right
             ├─ HashJoinExec (Inner): on=[((version_id % 3) + 1) = tier_id], pruned_cols=(2+1), build=right
             │  ├─ HashJoinExec (Inner): on=[channel = channel], pruned_cols=(2+1), build=right
-            │  │  ├─ FilterExec
-            │  │  │  └─ MorselScanExec: web projection=[version_id, entity_id, dt, channel], filters=[(dt >= DATE '2026-01-15')]
+            │  │  ├─ ProjectExec
+            │  │  │  └─ FilterExec
+            │  │  │     └─ MorselScanExec: web projection=[version_id, entity_id, dt, channel], filters=[(dt >= DATE '2026-01-15')]
             │  │  └─ MorselScanExec: channels projection=[channel]
             │  └─ MorselScanExec: tiers projection=[*]
             └─ HashJoinExec (Inner): on=[k = k], pruned_cols=(2+0), build=right
                ├─ HashJoinExec (Inner): on=[geo = geo], pruned_cols=(1+1), build=right
                │  ├─ MorselScanExec: accounts projection=[*]
-               │  └─ FilterExec
-               │     └─ MorselScanExec: places projection=[geo, region, country], filters=[(region IS NOT NULL)]
+               │  └─ ProjectExec
+               │     └─ FilterExec
+               │        └─ MorselScanExec: places projection=[geo, region, country], filters=[(region IS NOT NULL)]
                └─ MorselScanExec: prior projection=[k]
 
 === star w=4 ===
@@ -815,8 +819,9 @@ TopNExec: fetch=6, [n DESC NULLS LAST, channel ASC NULLS LAST, label ASC NULLS L
                   └─ HashJoinExec (Inner): on=[entity_id = k], pruned_cols=(2+1), build=right
                      ├─ HashJoinExec (Inner): on=[((version_id % 3) + 1) = tier_id], pruned_cols=(2+1), build=right
                      │  ├─ HashJoinExec (Inner): on=[channel = channel], pruned_cols=(2+1), build=right
-                     │  │  ├─ FilterExec
-                     │  │  │  └─ MorselScanExec: web projection=[version_id, entity_id, dt, channel], filters=[(dt >= DATE '2026-01-15')]
+                     │  │  ├─ ProjectExec
+                     │  │  │  └─ FilterExec
+                     │  │  │     └─ MorselScanExec: web projection=[version_id, entity_id, dt, channel], filters=[(dt >= DATE '2026-01-15')]
                      │  │  └─ ShuffleExchangeExec: Broadcast
                      │  │     └─ MorselScanExec: channels projection=[channel]
                      │  └─ ShuffleExchangeExec: Broadcast
@@ -826,8 +831,9 @@ TopNExec: fetch=6, [n DESC NULLS LAST, channel ASC NULLS LAST, label ASC NULLS L
                            ├─ HashJoinExec (Inner): on=[geo = geo], pruned_cols=(1+1), build=right
                            │  ├─ MorselScanExec: accounts projection=[*]
                            │  └─ ShuffleExchangeExec: Broadcast
-                           │     └─ FilterExec
-                           │        └─ MorselScanExec: places projection=[geo, region, country], filters=[(region IS NOT NULL)]
+                           │     └─ ProjectExec
+                           │        └─ FilterExec
+                           │           └─ MorselScanExec: places projection=[geo, region, country], filters=[(region IS NOT NULL)]
                            └─ ShuffleExchangeExec: Broadcast
                               └─ MorselScanExec: prior projection=[k]
 

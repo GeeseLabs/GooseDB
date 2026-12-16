@@ -526,6 +526,7 @@ fn prune_join_input(
                 kind: goose_ir::JoinKind::Regular(_) | goose_ir::JoinKind::MarkIn(_),
                 ..
             } | LogicalPlan::TableScan(_)
+                | LogicalPlan::Filter { .. }
         )
     {
         let schema = plan.schema();

@@ -16,8 +16,9 @@ Sort: [k ASC NULLS LAST, a1 ASC NULLS LAST, region ASC NULLS LAST]
       └─ Project: [id, a1]
          └─ Join (Inner): on=[id = id]
             ├─ TableScan: uniq_keys projection=[id, a1]
-            └─ Filter: (region = 'south')
-               └─ TableScan: dim projection=[id, region], filters=[(region = 'south')]
+            └─ Project: [id]
+               └─ Filter: (region = 'south')
+                  └─ TableScan: dim projection=[id, region], filters=[(region = 'south')]
 
 
 == positive_cross_prefix_reordered_to_connected_equi_joins
@@ -33,8 +34,9 @@ Sort: [k ASC NULLS LAST, region ASC NULLS LAST, a1 ASC NULLS LAST]
       └─ Project: [a1, id]
          └─ Join (Inner): on=[id = id]
             ├─ TableScan: uniq_keys projection=[id, a1]
-            └─ Filter: (region = 'south')
-               └─ TableScan: dim projection=[id, region], filters=[(region = 'south')]
+            └─ Project: [id]
+               └─ Filter: (region = 'south')
+                  └─ TableScan: dim projection=[id, region], filters=[(region = 'south')]
 
 
 == positive_four_way_join_reorders_most_selective_dimension_first
@@ -56,8 +58,9 @@ Sort: [k ASC NULLS LAST, a1 ASC NULLS LAST, region ASC NULLS LAST, val ASC NULLS
             └─ Project: [id, region, val]
                └─ Join (Inner): on=[id = grp]
                   ├─ TableScan: dim projection=[id, region]
-                  └─ Filter: (id = 1)
-                     └─ TableScan: metrics projection=[id, grp, val], filters=[(id = 1)]
+                  └─ Project: [grp, val]
+                     └─ Filter: (id = 1)
+                        └─ TableScan: metrics projection=[id, grp, val], filters=[(id = 1)]
 
 
 == negative_single_table_scan_unchanged

@@ -122,8 +122,9 @@ Sort: [region ASC NULLS LAST]
          │     └─ Filter: (SUM(qty) > 5)
          │        └─ Aggregate: groupBy=[[k]], aggr=[[SUM(qty)]]
          │           └─ TableScan: fact projection=[k, qty]
-         └─ Filter: (flag = 1)
-            └─ TableScan: fact projection=[k, qty, flag], filters=[(flag = 1)]
+         └─ Project: [k, qty]
+            └─ Filter: (flag = 1)
+               └─ TableScan: fact projection=[k, qty, flag], filters=[(flag = 1)]
 
 
 == negative_avg_aggregate_not_reusable

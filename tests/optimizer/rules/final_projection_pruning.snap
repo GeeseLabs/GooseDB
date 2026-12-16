@@ -16,8 +16,9 @@ Sort: [k ASC NULLS LAST, a1 ASC NULLS LAST, region ASC NULLS LAST]
       └─ Project: [id, a1]
          └─ Join (Inner): on=[id = id]
             ├─ TableScan: uniq_keys projection=[id, a1]
-            └─ Filter: (region = 'south')
-               └─ TableScan: dim projection=[id, region], filters=[(region = 'south')]
+            └─ Project: [id]
+               └─ Filter: (region = 'south')
+                  └─ TableScan: dim projection=[id, region], filters=[(region = 'south')]
 
 
 == positive_narrow_inner_join_payload_below_left_join
@@ -37,7 +38,7 @@ Sort: [region ASC NULLS LAST, a1 ASC NULLS LAST, val ASC NULLS LAST]
       └─ TableScan: metrics projection=[grp, val]
 
 
-== negative_filtered_scan_join_input_keeps_filter_column_past_filter
+== positive_filtered_scan_join_input_drops_filter_only_columns
 SELECT d.region, f.qty
 FROM dim d
 JOIN fact f ON d.id = f.k
@@ -47,10 +48,12 @@ ORDER BY d.region NULLS LAST, f.qty NULLS LAST
 Sort: [region ASC NULLS LAST, qty ASC NULLS LAST]
 └─ Project: [region, qty]
    └─ Join (Inner): on=[id = k]
-      ├─ Filter: (tag >= 10)
-      │  └─ TableScan: dim projection=[id, region, tag], filters=[(tag >= 10)]
-      └─ Filter: (flag = 1)
-         └─ TableScan: fact projection=[k, qty, flag], filters=[(flag = 1)]
+      ├─ Project: [id, region]
+      │  └─ Filter: (tag >= 10)
+      │     └─ TableScan: dim projection=[id, region, tag], filters=[(tag >= 10)]
+      └─ Project: [k, qty]
+         └─ Filter: (flag = 1)
+            └─ TableScan: fact projection=[k, qty, flag], filters=[(flag = 1)]
 
 
 == negative_single_table_scan_unchanged

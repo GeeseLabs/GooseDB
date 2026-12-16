@@ -381,9 +381,17 @@ fn run_rule_suite(
             opt_on.plan.display_tree()
         );
 
-        // 2. Idempotence: the target rule must never fire a second time on the optimized plan,
-        //    main-stage rules must be strictly 1-pass idempotent across the whole optimizer, and
-        //    post-main layout rules must converge to an exact fixed point without oscillation.
+        // 2. Canonicality & strict 1-pass idempotence: the optimized plan must satisfy
+        //    `verify_canonical`, the target rule must never fire a second time (except cooperating
+        //    `JoinReorder`/`FinalProjectionPruning` projection-flattening pairs), and every
+        //    registered rule must reach an exact 1-pass fixed point.
+        goose_optimizer::verify::verify_canonical(&opt_on.plan).unwrap_or_else(|e| {
+            panic!(
+                "[{snapshot_name}::{}] optimized plan is not canonical: {e}\n{}",
+                case.name,
+                opt_on.plan.display_tree()
+            )
+        });
         let second = Optimizer::new()
             .optimize_with_trace_and_stats(opt_on.plan.clone(), Some(ctx))
             .unwrap_or_else(|e| panic!("[{snapshot_name}::{}] re-optimize failed: {e}", case.name));
@@ -398,20 +406,7 @@ fn run_rule_suite(
             .trace
             .iter()
             .any(|step| step.rule_name == rule_name && step.changed);
-        // `JoinReorder` flattens narrow join projections inserted by `FinalProjectionPruning`
-        // after pass 1, and `FinalProjectionPruning` restores the exact same projection on pass 2.
-        // Require strict 1-pass plan idempotence for those two cooperating rules, and zero
-        // second-pass fires for every other rule.
-        if matches!(rule_name, "JoinReorder" | "FinalProjectionPruning") {
-            assert_eq!(
-                second.plan.display_tree(),
-                opt_on.plan.display_tree(),
-                "[{snapshot_name}::{}] `{rule_name}` is not 1-pass plan-idempotent\nPass 1:\n{}\nPass 2:\n{}",
-                case.name,
-                opt_on.plan.display_tree(),
-                second.plan.display_tree()
-            );
-        } else {
+        if !matches!(rule_name, "JoinReorder" | "FinalProjectionPruning") {
             assert!(
                 !fired_again,
                 "[{snapshot_name}::{}] rule `{rule_name}` fired a second time (not idempotent)\nPass 1:\n{}\nPass 2:\n{}",
@@ -420,41 +415,14 @@ fn run_rule_suite(
                 second.plan.display_tree()
             );
         }
-        let is_post_main_rule = matches!(
-            rule_name,
-            "GroupedMembership"
-                | "IntersectInputs"
-                | "CommonSubplans"
-                | "FinalProjectionPruning"
-                | "NarrowJoinProject"
-                | "EagerDistinctPushdown"
-                | "JoinReorder"
+        assert_eq!(
+            second.plan.display_tree(),
+            opt_on.plan.display_tree(),
+            "[{snapshot_name}::{}] optimizer is not 1-pass idempotent for `{rule_name}`\nPass 1:\n{}\nPass 2:\n{}",
+            case.name,
+            opt_on.plan.display_tree(),
+            second.plan.display_tree()
         );
-        if is_post_main_rule {
-            if second.plan.display_tree() != opt_on.plan.display_tree() {
-                let third = Optimizer::new()
-                    .optimize_with_stats(second.plan.clone(), Some(ctx))
-                    .unwrap_or_else(|e| {
-                        panic!(
-                            "[{snapshot_name}::{}] third-pass optimize failed: {e}",
-                            case.name
-                        )
-                    });
-                assert_eq!(
-                    third.display_tree(),
-                    second.plan.display_tree(),
-                    "[{snapshot_name}::{}] optimizer failed to converge for `{rule_name}`",
-                    case.name
-                );
-            }
-        } else {
-            assert_eq!(
-                second.plan.display_tree(),
-                opt_on.plan.display_tree(),
-                "[{snapshot_name}::{}] optimizer is not 1-pass idempotent for `{rule_name}`",
-                case.name
-            );
-        }
 
         // 3. Exact semantic parity: rule ON vs direct oracle AND vs rule OFF (`without_rule`).
         let outcome_on = normalize(execute_plan(ctx, &opt_on.plan), ordered);
@@ -1779,13 +1747,13 @@ ORDER BY d.region NULLS LAST, u.a1 NULLS LAST, m.val NULLS LAST",
                 expect_fired: true,
             },
             RuleCase {
-                name: "negative_filtered_scan_join_input_keeps_filter_column_past_filter",
+                name: "positive_filtered_scan_join_input_drops_filter_only_columns",
                 sql: "SELECT d.region, f.qty
 FROM dim d
 JOIN fact f ON d.id = f.k
 WHERE d.tag >= 10 AND f.flag = 1
 ORDER BY d.region NULLS LAST, f.qty NULLS LAST",
-                expect_fired: false,
+                expect_fired: true,
             },
             RuleCase {
                 name: "negative_single_table_scan_unchanged",
@@ -2420,6 +2388,131 @@ fn all_registered_rules_have_snapshot_coverage() {
         assert!(
             registered.contains(&rule),
             "stale rule `{rule}` in REGISTERED_RULE_SNAPSHOTS is not registered in Optimizer::new()"
+        );
+    }
+}
+
+#[test]
+fn multi_stage_fixpoint_converges_in_one_pass() {
+    let mut ctx = SessionContext::new();
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("k", DataType::Int64, true),
+        Field::new("v", DataType::Int64, true),
+        Field::new("f", DataType::Float64, true),
+        Field::new("s", DataType::Utf8, true),
+        Field::new("b", DataType::Boolean, true),
+    ]);
+    for (name, n) in [("t0", 8i64), ("t1", 6i64), ("t2", 4i64), ("t3", 2i64)] {
+        let cols = vec![
+            (0..n).map(ScalarValue::Int64).collect(),
+            (0..n).map(|i| ScalarValue::Int64(i % 3)).collect(),
+            (0..n).map(|i| ScalarValue::Int64(i * 5 - 2)).collect(),
+            (0..n)
+                .map(|i| ScalarValue::Float64(if i % 2 == 0 { 0.0 } else { -0.0 }))
+                .collect(),
+            (0..n).map(|i| ScalarValue::Utf8(format!("{i}"))).collect(),
+            (0..n).map(|i| ScalarValue::Boolean(i % 2 == 0)).collect(),
+        ];
+        ctx.register_memory(
+            name,
+            schema.clone(),
+            vec![goose_test_utils::fixtures::row_batch(&schema, &cols)],
+        );
+    }
+    ctx.register_memory(
+        "t_empty",
+        schema.clone(),
+        vec![goose_test_utils::fixtures::row_batch(
+            &schema,
+            &vec![Vec::new(); schema.len()],
+        )],
+    );
+    let cases = [
+        (
+            "narrow_join_project_or_factoring_converges",
+            "SELECT a.id AS id_0, a.k AS k_0, a.v AS v_0, b.id AS id_1, b.k AS k_1, b.v AS v_1, c.id AS id_2, c.k AS k_2, c.v AS v_2
+             FROM t2 AS a
+             INNER JOIN t1 AS b ON a.f = b.f
+             INNER JOIN t2 AS c ON COALESCE(b.k, -1) = COALESCE(c.k, -1)
+             WHERE (((b.f = -0.0 AND c.k NOT IN (10, 10)) OR (b.f = -0.0 AND c.v BETWEEN -1 AND 5))
+                 OR ((b.v IS NOT NULL AND a.k IS NOT DISTINCT FROM a.k) OR (b.v IS NOT NULL AND b.k IN (-1, -5, 5))))",
+        ),
+        (
+            "left_semi_lift_re_reorders_inner_join_in_pass_one",
+            "SELECT a.id AS id_0, a.k AS k_0, a.v AS v_0, c.id AS id_1, c.k AS k_1, c.v AS v_1, d.id AS id_2, d.k AS k_2, d.v AS v_2
+             FROM t0 AS a
+             LEFT SEMI JOIN t2 AS b ON a.k = b.k
+             INNER JOIN t2 AS c ON a.f = c.f
+             INNER JOIN t3 AS d ON c.k = d.k AND c.v > 0
+             WHERE d.k IS DISTINCT FROM 1",
+        ),
+        (
+            "count_star_over_chained_semi_anti_avoids_const_project",
+            "SELECT COUNT(*) AS cnt
+             FROM t0 AS a
+             LEFT ANTI JOIN t0 AS b ON a.k = b.k
+             LEFT SEMI JOIN t0 AS c ON a.f = c.f
+             WHERE a.k = a.k",
+        ),
+        (
+            "three_way_equijoin_constants_fold_completely_in_pass_one",
+            "SELECT a.id, b.id AS bid, c.id AS cid, a.k + b.k + c.k AS total_k
+             FROM t0 AS a
+             INNER JOIN t1 AS b ON a.k = b.k
+             INNER JOIN t2 AS c ON b.k = c.k
+             WHERE c.k = 1",
+        ),
+        (
+            "narrow_join_project_does_not_duplicate_pushed_or_flags",
+            "SELECT a.id AS id_0, a.k AS k_0, a.v AS v_0, b.id AS id_1, b.k AS k_1, b.v AS v_1, d.id AS id_2, d.k AS k_2, d.v AS v_2
+             FROM t2 AS a
+             INNER JOIN t1 AS b ON a.k = b.k AND (b.v + 0) >= (a.v * 1)
+             LEFT ANTI JOIN t_empty AS c ON a.k = c.k AND a.v > 0 AND c.v >= 0
+             RIGHT JOIN t0 AS d ON a.k = d.k AND a.v > 0
+             WHERE (((a.k IN (CAST(NULL AS BIGINT), 5, 2) AND (d.b OR NOT d.b)) OR (a.k IN (CAST(NULL AS BIGINT), 5, 2) AND a.f >= 2.5))
+                 OR ((CASE WHEN b.k = 1 THEN TRUE WHEN b.k = 2 THEN FALSE END) AND (COALESCE(d.k, 0) = 0)))",
+        ),
+        (
+            "shared_computed_filter_scan_cte_survives_fixpoint",
+            "SELECT COUNT(*), SUM(k) FROM t0 WHERE SUBSTRING(s, 1, 1) = '1'
+             UNION ALL
+             SELECT COUNT(*), SUM(k) FROM t0 WHERE k > 0 AND SUBSTRING(s, 1, 1) = '1'",
+        ),
+    ];
+    for (name, sql) in cases {
+        let goose_sql::SqlStatement::Query(plan) = goose_sql::sql_to_plan(sql, &ctx).unwrap()
+        else {
+            panic!("expected query for {name}")
+        };
+        let oracle = normalize(eval_oracle(&plan, &ctx).map_err(|e| e.code), false);
+        let opt = Optimizer::new();
+        let p1 = opt.optimize_with_trace_and_stats(plan, Some(&ctx)).unwrap();
+        verify_plan(&p1.plan, Phase::Optimized)
+            .unwrap_or_else(|e| panic!("[{name}] verify_plan failed: {e}"));
+        goose_optimizer::verify::verify_canonical(&p1.plan)
+            .unwrap_or_else(|e| panic!("[{name}] verify_canonical failed: {e}"));
+        if name == "shared_computed_filter_scan_cte_survives_fixpoint" {
+            assert!(
+                p1.plan.display_tree().contains("WithCtes"),
+                "[{name}] expected shared filtered-scan CTE:\n{}",
+                p1.plan.display_tree()
+            );
+        }
+        let p2 = opt
+            .optimize_with_trace_and_stats(p1.plan.clone(), Some(&ctx))
+            .unwrap();
+        assert_eq!(
+            p2.plan.display_tree(),
+            p1.plan.display_tree(),
+            "[{name}] optimizer did not converge in 1 pass\nP1:\n{}\nP2:\n{}",
+            p1.plan.display_tree(),
+            p2.plan.display_tree()
+        );
+        let actual = normalize(execute_plan(&ctx, &p1.plan), false);
+        assert_eq!(
+            actual, oracle,
+            "[{name}] optimized execution diverged from eval_oracle"
         );
     }
 }

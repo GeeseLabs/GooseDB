@@ -273,3 +273,31 @@ fn verify_each_explicit_mode_enforces_per_pass_plan_verification() {
         "expected StaleSchema attribution under explicit with_verify_each(true): {msg}"
     );
 }
+
+#[test]
+fn standard_optimizer_enforces_final_canonicality_and_allows_without_canonicalize() {
+    let [a, ..] = fields();
+    let non_canonical = LogicalPlan::Filter {
+        input: Box::new(scan()),
+        predicate: Expr::BinaryExpr {
+            left: Box::new(Expr::Literal(ScalarValue::Int64(5))),
+            op: BinaryOp::Lt,
+            right: Box::new(col_ref(&a)),
+            data_type: DataType::Boolean,
+        },
+    };
+    let full = Optimizer::new()
+        .with_verify_each(true)
+        .optimize(non_canonical.clone())
+        .unwrap();
+    verify_plan(&full, Phase::Optimized).unwrap();
+    verify_canonical(&full).unwrap();
+
+    // Skipping `Canonicalize` must not fail the final canonical check.
+    let skipped = Optimizer::new()
+        .without_rule("Canonicalize")
+        .with_verify_each(true)
+        .optimize(non_canonical)
+        .unwrap();
+    verify_plan(&skipped, Phase::Optimized).unwrap();
+}

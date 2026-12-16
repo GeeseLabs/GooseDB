@@ -13,8 +13,6 @@ Aggregate: groupBy=[[measurements.x]], aggr=[[]]
 [main iter 0] RedundantElimination (unchanged) -- why-not: no redundant Sort, Aggregate, Project, or empty input proven by LogicalProperties
 [pre-reorder iter 1] RedundantElimination (unchanged) -- why-not: no redundant Sort, Aggregate, Project, or empty input proven by LogicalProperties
 [post-layout iter 2] RedundantElimination (unchanged) -- why-not: no redundant Sort, Aggregate, Project, or empty input proven by LogicalProperties
-[post-layout iter 2] RedundantElimination (unchanged) -- why-not: no redundant Sort, Aggregate, Project, or empty input proven by LogicalProperties
-[post-layout iter 2] RedundantElimination (unchanged) -- why-not: no redundant Sort, Aggregate, Project, or empty input proven by LogicalProperties
 (0 passes modified the plan)
 
 == Final Logical Plan == [verify: ok]

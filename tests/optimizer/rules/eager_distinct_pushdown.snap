@@ -10,10 +10,10 @@ ORDER BY r.flag, u.id
 Sort: [flag ASC NULLS LAST, id ASC NULLS LAST]
 └─ Aggregate: groupBy=[[flag, id, a1, a2]], aggr=[[]]
    └─ Project: [flag, id, a1, a2]
-      └─ Join (Inner): on=[k = id]
-         ├─ Aggregate: groupBy=[[k, flag]], aggr=[[]]
-         │  └─ TableScan: rep_fact projection=[k, flag]
-         └─ TableScan: uniq_keys projection=[*]
+      └─ Join (Inner): on=[id = k]
+         ├─ TableScan: uniq_keys projection=[*]
+         └─ Aggregate: groupBy=[[k, flag]], aggr=[[]]
+            └─ TableScan: rep_fact projection=[k, flag]
 
 
 == positive_distinct_low_ndv_fact_join_key_with_wide_dim
@@ -25,10 +25,10 @@ ORDER BY r.k
 Sort: [k ASC NULLS LAST]
 └─ Aggregate: groupBy=[[k, a1, a2]], aggr=[[]]
    └─ Project: [k, a1, a2]
-      └─ Join (Inner): on=[k = id]
-         ├─ Aggregate: groupBy=[[k]], aggr=[[]]
-         │  └─ TableScan: rep_fact projection=[k]
-         └─ TableScan: uniq_keys projection=[*]
+      └─ Join (Inner): on=[id = k]
+         ├─ TableScan: uniq_keys projection=[*]
+         └─ Aggregate: groupBy=[[k]], aggr=[[]]
+            └─ TableScan: rep_fact projection=[k]
 
 
 == negative_aggregate_with_sum_not_pushed

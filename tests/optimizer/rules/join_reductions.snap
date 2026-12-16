@@ -39,8 +39,9 @@ ORDER BY d.id NULLS LAST, f.qty NULLS LAST
 Sort: [id ASC NULLS LAST, qty ASC NULLS LAST]
 └─ Project: [id, qty]
    └─ Join (Left): on=[id = k]
-      ├─ Filter: (region = 'north')
-      │  └─ TableScan: dim projection=[id, region], filters=[(region = 'north')]
+      ├─ Project: [id]
+      │  └─ Filter: (region = 'north')
+      │     └─ TableScan: dim projection=[id, region], filters=[(region = 'north')]
       └─ TableScan: fact projection=[k, qty]
 
 
@@ -56,8 +57,9 @@ Sort: [id ASC NULLS LAST, qty ASC NULLS LAST]
    └─ Join (Inner): on=[k = id]
       ├─ Filter: (qty > 0)
       │  └─ TableScan: fact projection=[k, qty], filters=[(qty > 0)]
-      └─ Filter: (region = 'north')
-         └─ TableScan: dim projection=[id, region], filters=[(region = 'north')]
+      └─ Project: [id]
+         └─ Filter: (region = 'north')
+            └─ TableScan: dim projection=[id, region], filters=[(region = 'north')]
 
 
 == positive_left_join_reduced_by_strict_coalesce_with_null
