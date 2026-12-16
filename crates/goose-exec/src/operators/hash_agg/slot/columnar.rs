@@ -113,6 +113,35 @@ impl ColumnarAccs {
             },
             Const(Option<i64>),
         }
+        impl Int64Col<'_> {
+            #[inline]
+            fn get(&self, row: usize) -> Option<i64> {
+                match self {
+                    Self::Flat { values, nulls } => nulls
+                        .is_none_or(|mask| mask.is_set(row))
+                        .then(|| values[row]),
+                    Self::Const(v) => *v,
+                }
+            }
+        }
+        #[inline]
+        fn non_negative_count(n: i64) -> Result<u64, ExecError> {
+            u64::try_from(n).map_err(|_| ExecError::internal("Negative partial aggregate count"))
+        }
+        #[inline]
+        fn add_signed_sum_parts(
+            sums: &mut [i128],
+            has_val: &mut [u8],
+            group: usize,
+            lo: i64,
+            hi: i64,
+        ) -> Result<(), ExecError> {
+            sums[group] = sums[group]
+                .checked_add(signed_sum_from_parts(lo, hi))
+                .ok_or_else(|| ExecError::overflow("Signed SUM partial state exceeds 128 bits"))?;
+            has_val[group] = 1;
+            Ok(())
+        }
         let mut offset = 0;
         for (col, spec) in self.cols.iter_mut().zip(self.specs.iter()) {
             let states = &columns[offset..];
@@ -156,10 +185,7 @@ impl ColumnarAccs {
                         Int64Col::Flat { values, nulls } => {
                             for (g, r) in pairs {
                                 if nulls.is_none_or(|n| n.is_set(r)) {
-                                    let partial = u64::try_from(values[r]).map_err(|_| {
-                                        ExecError::internal("Negative partial aggregate count")
-                                    })?;
-                                    counts[g] += partial;
+                                    counts[g] += non_negative_count(values[r])?;
                                 }
                             }
                         }
@@ -168,13 +194,7 @@ impl ColumnarAccs {
                             for (g, _) in pairs {
                                 let c = match partial {
                                     Some(c) => c,
-                                    None => {
-                                        let c = u64::try_from(v).map_err(|_| {
-                                            ExecError::internal("Negative partial aggregate count")
-                                        })?;
-                                        partial = Some(c);
-                                        c
-                                    }
+                                    None => *partial.insert(non_negative_count(v)?),
                                 };
                                 counts[g] += c;
                             }
@@ -201,40 +221,14 @@ impl ColumnarAccs {
                                         "Inconsistent signed SUM partial validity"
                                     ));
                                 }
-                                sums[group] = sums[group]
-                                    .checked_add(signed_sum_from_parts(low[row], high_val))
-                                    .ok_or_else(|| {
-                                        ExecError::overflow(
-                                            "Signed SUM partial state exceeds 128 bits",
-                                        )
-                                    })?;
-                                has_val[group] = 1;
+                                add_signed_sum_parts(sums, has_val, group, low[row], high_val)?;
                             }
                         }
                         (low_col, high_col) => {
                             for (group, row) in pairs {
-                                let lo = match low_col {
-                                    Int64Col::Flat { values, nulls } => nulls
-                                        .is_none_or(|mask| mask.is_set(row))
-                                        .then(|| values[row]),
-                                    Int64Col::Const(v) => v,
-                                };
-                                let hi = match high_col {
-                                    Int64Col::Flat { values, nulls } => nulls
-                                        .is_none_or(|mask| mask.is_set(row))
-                                        .then(|| values[row]),
-                                    Int64Col::Const(v) => v,
-                                };
-                                match (lo, hi) {
+                                match (low_col.get(row), high_col.get(row)) {
                                     (Some(l), Some(h)) => {
-                                        sums[group] = sums[group]
-                                            .checked_add(signed_sum_from_parts(l, h))
-                                            .ok_or_else(|| {
-                                                ExecError::overflow(
-                                                    "Signed SUM partial state exceeds 128 bits",
-                                                )
-                                            })?;
-                                        has_val[group] = 1;
+                                        add_signed_sum_parts(sums, has_val, group, l, h)?;
                                     }
                                     (None, None) => {}
                                     _ => {
@@ -266,9 +260,7 @@ impl ColumnarAccs {
                                 if sn.as_ref().is_none_or(|n| n.is_set(r))
                                     && cn.is_none_or(|n| n.is_set(r))
                                 {
-                                    let partial = u64::try_from(c[r]).map_err(|_| {
-                                        ExecError::internal("Negative partial aggregate count")
-                                    })?;
+                                    let partial = non_negative_count(c[r])?;
                                     sums[g] += s[r];
                                     counts[g] += partial;
                                 }
@@ -280,15 +272,7 @@ impl ColumnarAccs {
                                 if sn.as_ref().is_none_or(|n| n.is_set(r)) {
                                     let c = match partial {
                                         Some(c) => c,
-                                        None => {
-                                            let c = u64::try_from(c_val).map_err(|_| {
-                                                ExecError::internal(
-                                                    "Negative partial aggregate count",
-                                                )
-                                            })?;
-                                            partial = Some(c);
-                                            c
-                                        }
+                                        None => *partial.insert(non_negative_count(c_val)?),
                                     };
                                     sums[g] += s[r];
                                     counts[g] += c;

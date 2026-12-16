@@ -137,16 +137,11 @@ impl Storage {
             FlatVector::Float64 { values, .. } => {
                 self.number(i128::from(canonical_f64_bits(values[r])))
             }
-            FlatVector::Int8 { values, .. } => self.number(i128::from(values[r])),
-            FlatVector::Int16 { values, .. } => self.number(i128::from(values[r])),
-            FlatVector::Int32 { values, .. } => self.number(i128::from(values[r])),
-            FlatVector::Int64 { values, .. } => self.number(i128::from(values[r])),
-            FlatVector::UInt8 { values, .. } => self.number(i128::from(values[r])),
-            FlatVector::UInt16 { values, .. } => self.number(i128::from(values[r])),
-            FlatVector::UInt32 { values, .. } => self.number(i128::from(values[r])),
-            FlatVector::UInt64 { values, .. } => self.number(i128::from(values[r])),
-            FlatVector::Date32 { values, .. } => self.number(i128::from(values[r])),
-            FlatVector::TimestampMicros { values, .. } => self.number(i128::from(values[r])),
+            other => goose_vector::for_each_ord_int_flat!(
+                other,
+                |values, _| self.number(i128::from(values[r])),
+                unreachable!("non-integer FlatVector variant handled above"),
+            ),
         }
     }
 }

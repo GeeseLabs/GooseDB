@@ -167,37 +167,29 @@ impl GroupKeyStore for I64KeyStore {
     fn emit_keys(&self, start: usize, len: usize, _backing: &()) -> Vec<Arc<Vector>> {
         let keys = &self.keys[start..start + len];
         let nulls = null_group_bitmap(self.null_group, start, len);
-        macro_rules! typed {
-            ($variant:ident,$physical:ty) => {{
-                let mut values = MutableBuffer::with_capacity(len);
-                for &key in keys {
-                    values.push(key as $physical);
-                }
-                FlatVector::$variant {
-                    values: values.freeze(),
+        let flat = goose_vector::macroweave::splice!((Kind, T) in [(Int8, i8), (Int16, i16), (Int32, i32), (UInt8, u8), (UInt16, u16), (UInt32, u32), (UInt64, u64), (Date32, i32)] {
+            match self.key_type {
+                #(DataType::Kind => {
+                    let mut values = MutableBuffer::with_capacity(len);
+                    for &key in keys {
+                        values.push(key as T);
+                    }
+                    FlatVector::Kind {
+                        values: values.freeze(),
+                        nulls,
+                    }
+                })*
+                DataType::Int64 => FlatVector::Int64 {
+                    values: AlignedBuffer::from_slice(keys),
                     nulls,
-                }
-            }};
-        }
-        let flat = match self.key_type {
-            DataType::Int8 => typed!(Int8, i8),
-            DataType::Int16 => typed!(Int16, i16),
-            DataType::Int32 => typed!(Int32, i32),
-            DataType::Int64 => FlatVector::Int64 {
-                values: AlignedBuffer::from_slice(keys),
-                nulls,
-            },
-            DataType::UInt8 => typed!(UInt8, u8),
-            DataType::UInt16 => typed!(UInt16, u16),
-            DataType::UInt32 => typed!(UInt32, u32),
-            DataType::UInt64 => typed!(UInt64, u64),
-            DataType::Date32 => typed!(Date32, i32),
-            DataType::TimestampMicros => FlatVector::TimestampMicros {
-                values: AlignedBuffer::from_slice(keys),
-                nulls,
-            },
-            _ => unreachable!("expected integral group key"),
-        };
+                },
+                DataType::TimestampMicros => FlatVector::TimestampMicros {
+                    values: AlignedBuffer::from_slice(keys),
+                    nulls,
+                },
+                _ => unreachable!("expected integral group key"),
+            }
+        });
         vec![Arc::new(Vector::Flat(flat))]
     }
 }
@@ -291,39 +283,20 @@ impl I64AggTable {
                 integer_group_ids(rows, key, |r, k| table.find_or_insert(k, hash(r, k)), out);
             }
         }
-        macro_rules! typed {
-            ($values:expr,$nulls:expr) => {{
-                let keys = $values.as_slice();
-                let valid = $nulls.as_ref();
+        goose_vector::for_each_ord_int_flat!(
+            flat,
+            |values, nulls| {
+                let keys = values.as_slice();
+                let valid = nulls.as_ref();
+                let key = |r: usize| i128::from(keys[r]) as i64;
                 if selected.is_empty() {
-                    probe(self, |r| keys[r] as i64, valid, hashes, 0..keys.len(), out);
+                    probe(self, key, valid, hashes, 0..keys.len(), out);
                 } else {
-                    probe(
-                        self,
-                        |r| keys[r] as i64,
-                        valid,
-                        hashes,
-                        selected.iter().copied(),
-                        out,
-                    );
+                    probe(self, key, valid, hashes, selected.iter().copied(), out);
                 }
-            }};
-        }
-        match flat {
-            FlatVector::Int32 { values, nulls } | FlatVector::Date32 { values, nulls } => {
-                typed!(values, nulls)
-            }
-            FlatVector::Int64 { values, nulls } | FlatVector::TimestampMicros { values, nulls } => {
-                typed!(values, nulls)
-            }
-            FlatVector::Int8 { values, nulls } => typed!(values, nulls),
-            FlatVector::Int16 { values, nulls } => typed!(values, nulls),
-            FlatVector::UInt8 { values, nulls } => typed!(values, nulls),
-            FlatVector::UInt16 { values, nulls } => typed!(values, nulls),
-            FlatVector::UInt32 { values, nulls } => typed!(values, nulls),
-            FlatVector::UInt64 { values, nulls } => typed!(values, nulls),
-            _ => unreachable!("integer group table received a noninteger key"),
-        }
+            },
+            unreachable!("integer group table received a noninteger key"),
+        );
     }
 
     #[inline]

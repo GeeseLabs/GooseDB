@@ -205,6 +205,33 @@ pub(in crate::operators::hash_agg) enum TypedAccCol {
     Fallback(FallbackSlots),
 }
 
+#[inline]
+fn vec_bytes<T>(v: &Vec<T>) -> usize {
+    v.capacity().saturating_mul(std::mem::size_of::<T>())
+}
+
+#[inline]
+fn update_extremum<T: Copy>(
+    vals: &mut [T],
+    has_val: &mut [u8],
+    gid: usize,
+    v: T,
+    is_min: bool,
+    lt: fn(T, T) -> bool,
+    gt: fn(T, T) -> bool,
+) {
+    if has_val[gid] == 0
+        || if is_min {
+            lt(v, vals[gid])
+        } else {
+            gt(v, vals[gid])
+        }
+    {
+        vals[gid] = v;
+        has_val[gid] = 1;
+    }
+}
+
 impl TypedAccCol {
     pub(super) fn new(spec: &AggSpec) -> Self {
         if spec.distinct {
@@ -268,32 +295,18 @@ impl TypedAccCol {
             Self::Numeric(col) => col.approx_memory_bytes(),
             Self::ViewExtrema(col) => col.bytes(),
             Self::Distinct(col) => col.approx_memory_bytes(),
-            Self::Count(v) => v.capacity().saturating_mul(std::mem::size_of::<u64>()),
-            Self::SumI64 { sums, has_val } => sums
-                .capacity()
-                .saturating_mul(std::mem::size_of::<i128>())
-                .saturating_add(has_val.capacity()),
-            Self::ExtremumI64 {
-                vals: sums,
-                has_val,
-                ..
-            } => sums
-                .capacity()
-                .saturating_mul(std::mem::size_of::<i64>())
-                .saturating_add(has_val.capacity()),
+            Self::Count(v) => vec_bytes(v),
+            Self::SumI64 { sums, has_val } => vec_bytes(sums).saturating_add(has_val.capacity()),
+            Self::ExtremumI64 { vals, has_val, .. } => {
+                vec_bytes(vals).saturating_add(has_val.capacity())
+            }
             Self::SumF64 { sums, has_val }
             | Self::ExtremumF64 {
                 vals: sums,
                 has_val,
                 ..
-            } => sums
-                .capacity()
-                .saturating_mul(std::mem::size_of::<f64>())
-                .saturating_add(has_val.capacity()),
-            Self::Avg { sums, counts } => sums
-                .capacity()
-                .saturating_mul(std::mem::size_of::<f64>())
-                .saturating_add(counts.capacity().saturating_mul(std::mem::size_of::<u64>())),
+            } => vec_bytes(sums).saturating_add(has_val.capacity()),
+            Self::Avg { sums, counts } => vec_bytes(sums).saturating_add(vec_bytes(counts)),
             Self::Fallback(slots) => {
                 let dynamic = if spec.func.uses_moments() && !spec.distinct {
                     // Each group owns exactly one fixed-size ExtendedAgg with inline moments.
@@ -447,15 +460,7 @@ impl TypedAccCol {
                     ..
                 },
             ) if hb[src] != 0 => {
-                let better = if *is_min {
-                    vb[src] < va[dst]
-                } else {
-                    vb[src] > va[dst]
-                };
-                if ha[dst] == 0 || better {
-                    va[dst] = vb[src];
-                    ha[dst] = 1;
-                }
+                update_extremum(va, ha, dst, vb[src], *is_min, |a, b| a < b, |a, b| a > b);
             }
             (
                 Self::ExtremumF64 {
@@ -469,15 +474,7 @@ impl TypedAccCol {
                     ..
                 },
             ) if hb[src] != 0 => {
-                let better = if *is_min {
-                    f64_lt_sql(vb[src], va[dst])
-                } else {
-                    f64_gt_sql(vb[src], va[dst])
-                };
-                if ha[dst] == 0 || better {
-                    va[dst] = vb[src];
-                    ha[dst] = 1;
-                }
+                update_extremum(va, ha, dst, vb[src], *is_min, f64_lt_sql, f64_gt_sql);
             }
             (Self::SumI64 { .. }, Self::SumI64 { .. })
             | (Self::SumF64 { .. }, Self::SumF64 { .. })
@@ -530,32 +527,15 @@ impl TypedAccCol {
                         None => return,
                     },
                 };
-                if has_val[gid] == 0
-                    || if *is_min {
-                        v < vals[gid]
-                    } else {
-                        v > vals[gid]
-                    }
-                {
-                    vals[gid] = v;
-                    has_val[gid] = 1;
-                }
+                update_extremum(vals, has_val, gid, v, *is_min, |a, b| a < b, |a, b| a > b);
             }
             Self::ExtremumF64 {
                 vals,
                 has_val,
                 is_min,
             } => {
-                if let Some(v) = scalar_as_f64(sv)
-                    && (has_val[gid] == 0
-                        || if *is_min {
-                            f64_lt_sql(v, vals[gid])
-                        } else {
-                            f64_gt_sql(v, vals[gid])
-                        })
-                {
-                    vals[gid] = v;
-                    has_val[gid] = 1;
+                if let Some(v) = scalar_as_f64(sv) {
+                    update_extremum(vals, has_val, gid, v, *is_min, f64_lt_sql, f64_gt_sql);
                 }
             }
             Self::Distinct(col) => col.add(gid, sv),
