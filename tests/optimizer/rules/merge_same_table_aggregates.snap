@@ -1,0 +1,114 @@
+---
+source: crates/goose-test-utils/tests/optimizer_rule_snapshots.rs
+---
+== positive_disjoint_scalar_subqueries_in_select
+SELECT
+  (SELECT COUNT(*) FROM fact WHERE flag = 1) AS active_cnt,
+  (SELECT SUM(qty) FROM fact WHERE flag = 0) AS inactive_qty,
+  (SELECT AVG(qty) FROM fact WHERE qty > 0) AS pos_avg
+---- optimized
+Project: [__subquery_0 AS active_cnt, __subquery_1 AS inactive_qty, __subquery_2 AS pos_avg]
+└─ Join (Cross): on=[]
+   ├─ Values: 1 rows, schema=[]
+   └─ Aggregate: groupBy=[[]], aggr=[[COUNT(__fused_arg_0), SUM(__fused_arg_1), AVG(__fused_arg_2)]]
+      └─ Project: [CASE WHEN (flag = 1) THEN 1 END AS __fused_arg_0, CASE WHEN (flag = 0) THEN qty END AS __fused_arg_1, CASE WHEN (qty > 0) THEN qty END AS __fused_arg_2]
+         └─ Filter: ((flag IN (1, 0)) OR (qty > 0))
+            └─ TableScan: fact projection=[qty, flag], filters=[((flag IN (1, 0)) OR (qty > 0))]
+
+
+== positive_cross_joined_overlapping_predicates_with_nulls
+SELECT a.c1, b.s2, c.s3
+FROM (SELECT COUNT(*) AS c1 FROM metrics WHERE flag = 1) a
+CROSS JOIN (SELECT SUM(val) AS s2 FROM metrics WHERE grp = 1) b
+CROSS JOIN (SELECT SUM(val) AS s3 FROM metrics WHERE flag = 1 AND val > 10) c
+---- optimized
+Aggregate: groupBy=[[]], aggr=[[COUNT(__fused_arg_0), SUM(__fused_arg_1), SUM(__fused_arg_2)]]
+└─ Project: [CASE WHEN (flag = 1) THEN 1 END AS __fused_arg_0, CASE WHEN (grp = 1) THEN val END AS __fused_arg_1, CASE WHEN ((flag = 1) AND (val > 10)) THEN val END AS __fused_arg_2]
+   └─ Filter: (((flag = 1) OR (grp = 1)) OR ((flag = 1) AND (val > 10)))
+      └─ TableScan: metrics projection=[grp, val, flag], filters=[(((flag = 1) OR (grp = 1)) OR ((flag = 1) AND (val > 10)))]
+
+
+== positive_distinct_and_min_max_scalar_branches
+SELECT a.d_cnt, b.lo, c.hi
+FROM (SELECT COUNT(DISTINCT grp) AS d_cnt FROM metrics WHERE flag = 1) a
+CROSS JOIN (SELECT MIN(val) AS lo FROM metrics WHERE grp = 1) b
+CROSS JOIN (SELECT MAX(val) AS hi FROM metrics WHERE grp = 2) c
+---- optimized
+Aggregate: groupBy=[[]], aggr=[[COUNT(DISTINCT __fused_arg_0), MIN(__fused_arg_1), MAX(__fused_arg_2)]]
+└─ Project: [CASE WHEN (flag = 1) THEN grp END AS __fused_arg_0, CASE WHEN (grp = 1) THEN val END AS __fused_arg_1, CASE WHEN (grp = 2) THEN val END AS __fused_arg_2]
+   └─ Filter: ((flag = 1) OR (grp IN (1, 2)))
+      └─ TableScan: metrics projection=[grp, val, flag], filters=[((flag = 1) OR (grp IN (1, 2)))]
+
+
+== negative_different_tables_not_fused
+SELECT
+  (SELECT COUNT(*) FROM fact WHERE flag = 1) AS f_cnt,
+  (SELECT COUNT(*) FROM metrics WHERE flag = 1) AS m_cnt
+---- optimized
+Project: [__subquery_0 AS f_cnt, __subquery_1 AS m_cnt]
+└─ Join (Single): on=[]
+   ├─ Join (Single): on=[]
+   │  ├─ Values: 1 rows, schema=[]
+   │  └─ Project: [COUNT(*) AS __subquery_0]
+   │     └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*)]]
+   │        └─ Filter: (flag = 1)
+   │           └─ TableScan: fact projection=[flag], filters=[(flag = 1)]
+   └─ Project: [COUNT(*) AS __subquery_1]
+      └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*)]]
+         └─ Filter: (flag = 1)
+            └─ TableScan: metrics projection=[flag], filters=[(flag = 1)]
+
+
+== negative_grouped_branch_not_fused
+SELECT a.grp, a.s1, b.s2
+FROM (SELECT grp, SUM(val) AS s1 FROM metrics GROUP BY grp) a
+CROSS JOIN (SELECT SUM(val) AS s2 FROM metrics WHERE flag = 1) b
+ORDER BY a.grp NULLS LAST
+---- optimized
+Sort: [grp ASC NULLS LAST]
+└─ Join (Cross): on=[]
+   ├─ Project: [grp, SUM(val) AS s1]
+   │  └─ Aggregate: groupBy=[[grp]], aggr=[[SUM(val)]]
+   │     └─ TableScan: metrics projection=[grp, val]
+   └─ Project: [SUM(val) AS s2]
+      └─ Aggregate: groupBy=[[]], aggr=[[SUM(val)]]
+         └─ Filter: (flag = 1)
+            └─ TableScan: metrics projection=[val, flag], filters=[(flag = 1)]
+
+
+== negative_fallible_predicate_not_fused
+SELECT
+  (SELECT COUNT(*) FROM fact WHERE CASE WHEN qty > 0 THEN 100 / qty > 1 ELSE false END) AS safe_div,
+  (SELECT SUM(qty) FROM fact WHERE k = 2) AS other_sum
+---- optimized
+Project: [__subquery_0 AS safe_div, __subquery_1 AS other_sum]
+└─ Join (Single): on=[]
+   ├─ Join (Single): on=[]
+   │  ├─ Values: 1 rows, schema=[]
+   │  └─ Project: [COUNT(*) AS __subquery_0]
+   │     └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*)]]
+   │        └─ Filter: CASE WHEN (qty > 0) THEN ((100 / qty) > 1) ELSE false END
+   │           └─ TableScan: fact projection=[qty], filters=[CASE WHEN (qty > 0) THEN ((100 / qty) > 1) ELSE false END]
+   └─ Project: [SUM(qty) AS __subquery_1]
+      └─ Aggregate: groupBy=[[]], aggr=[[SUM(qty)]]
+         └─ Filter: (k = 2)
+            └─ TableScan: fact projection=[k, qty], filters=[(k = 2)]
+
+
+== negative_limited_scan_branch_not_fused
+SELECT a.s1, b.s2
+FROM (SELECT SUM(val) AS s1 FROM (SELECT val FROM metrics ORDER BY id LIMIT 3) t) a
+CROSS JOIN (SELECT SUM(val) AS s2 FROM metrics WHERE flag = 1) b
+---- optimized
+Join (Cross): on=[]
+├─ Project: [SUM(val) AS s1]
+│  └─ Aggregate: groupBy=[[]], aggr=[[SUM(val)]]
+│     └─ Project: [val]
+│        └─ Limit: skip=0, fetch=Some(3)
+│           └─ Sort: [__col_0_order ASC NULLS LAST]
+│              └─ Project: [val, id AS __col_0_order]
+│                 └─ TableScan: metrics projection=[id, val]
+└─ Project: [SUM(val) AS s2]
+   └─ Aggregate: groupBy=[[]], aggr=[[SUM(val)]]
+      └─ Filter: (flag = 1)
+         └─ TableScan: metrics projection=[val, flag], filters=[(flag = 1)]

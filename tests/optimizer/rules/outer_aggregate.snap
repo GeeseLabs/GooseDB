@@ -1,0 +1,155 @@
+---
+source: crates/goose-test-utils/tests/optimizer_rule_snapshots.rs
+---
+== positive_left_join_count_star_count_col_and_sum
+SELECT d.id, COUNT(*) AS all_rows, COUNT(f.amt) AS non_null_amt, SUM(f.amt) AS total_amt
+FROM dim d
+LEFT JOIN fact f ON d.id = f.k
+GROUP BY d.id
+ORDER BY d.id NULLS LAST
+---- optimized
+Sort: [id ASC NULLS LAST]
+└─ Project: [id, COUNT(*) AS all_rows, COUNT(amt) AS non_null_amt, SUM(amt) AS total_amt]
+   └─ Aggregate: groupBy=[[id]], aggr=[[SUM(COALESCE(__outer_state_0, 1)), SUM(COALESCE(__outer_state_1, 0)), SUM(__outer_state_2)]]
+      └─ Join (Left): on=[id = k]
+         ├─ TableScan: dim projection=[id]
+         └─ Aggregate: groupBy=[[k]], aggr=[[COUNT(*), COUNT(amt), SUM(amt)]]
+            └─ TableScan: fact projection=[k, amt]
+
+
+== positive_right_join_sum_and_count
+SELECT d.id, COUNT(f.amt) AS non_null_amt, SUM(f.amt) AS total_amt
+FROM fact f
+RIGHT JOIN dim d ON f.k = d.id
+GROUP BY d.id
+ORDER BY d.id NULLS LAST
+---- optimized
+Sort: [id ASC NULLS LAST]
+└─ Project: [id, COUNT(amt) AS non_null_amt, SUM(amt) AS total_amt]
+   └─ Aggregate: groupBy=[[id]], aggr=[[SUM(COALESCE(__outer_state_0, 0)), SUM(__outer_state_1)]]
+      └─ Join (Right): on=[k = id]
+         ├─ Aggregate: groupBy=[[k]], aggr=[[COUNT(amt), SUM(amt)]]
+         │  └─ TableScan: fact projection=[k, amt]
+         └─ TableScan: dim projection=[id]
+
+
+== positive_inner_join_unique_dim_collapses_outer_aggregate
+SELECT u.id, COUNT(*) AS row_cnt, SUM(f.amt) AS total_amt, MIN(f.qty) AS min_qty, MAX(f.qty) AS max_qty
+FROM (SELECT DISTINCT id FROM dim) u
+JOIN fact f ON u.id = f.k
+GROUP BY u.id
+ORDER BY u.id NULLS LAST
+---- optimized
+Sort: [id ASC NULLS LAST]
+└─ Project: [id, __outer_state_0 AS row_cnt, __outer_state_1 AS total_amt, __outer_state_2 AS min_qty, __outer_state_3 AS max_qty]
+   └─ Join (Inner): on=[k = id]
+      ├─ Aggregate: groupBy=[[k]], aggr=[[COUNT(*), SUM(amt), MIN(qty), MAX(qty)]]
+      │  └─ TableScan: fact projection=[k, qty, amt]
+      └─ Aggregate: groupBy=[[id]], aggr=[[]]
+         └─ TableScan: dim projection=[id]
+
+
+== positive_left_join_coarse_group_by_region
+SELECT d.region, COUNT(*) AS all_rows, SUM(f.amt) AS total_amt
+FROM dim d
+LEFT JOIN fact f ON d.id = f.k
+GROUP BY d.region
+ORDER BY d.region NULLS LAST
+---- optimized
+Sort: [region ASC NULLS LAST]
+└─ Project: [region, COUNT(*) AS all_rows, SUM(amt) AS total_amt]
+   └─ Aggregate: groupBy=[[region]], aggr=[[SUM(COALESCE(__outer_state_0, 1)), SUM(__outer_state_1)]]
+      └─ Join (Left): on=[id = k]
+         ├─ TableScan: dim projection=[id, region]
+         └─ Aggregate: groupBy=[[k]], aggr=[[COUNT(*), SUM(amt)]]
+            └─ TableScan: fact projection=[k, amt]
+
+
+== negative_left_join_unbounded_int64_sum_overflow_guard
+SELECT d.id, SUM(f.qty) AS total_qty
+FROM dim d
+LEFT JOIN fact f ON d.id = f.k
+GROUP BY d.id
+ORDER BY d.id NULLS LAST
+---- optimized
+Sort: [id ASC NULLS LAST]
+└─ Project: [id, SUM(qty) AS total_qty]
+   └─ Aggregate: groupBy=[[id]], aggr=[[SUM(qty)]]
+      └─ Join (Left): on=[id = k]
+         ├─ TableScan: dim projection=[id]
+         └─ TableScan: fact projection=[k, qty]
+
+
+== negative_left_join_min_max_not_pushed
+SELECT d.id, MIN(f.qty) AS min_qty, MAX(f.qty) AS max_qty
+FROM dim d
+LEFT JOIN fact f ON d.id = f.k
+GROUP BY d.id
+ORDER BY d.id NULLS LAST
+---- optimized
+Sort: [id ASC NULLS LAST]
+└─ Project: [id, MIN(qty) AS min_qty, MAX(qty) AS max_qty]
+   └─ Aggregate: groupBy=[[id]], aggr=[[MIN(qty), MAX(qty)]]
+      └─ Join (Left): on=[id = k]
+         ├─ TableScan: dim projection=[id]
+         └─ TableScan: fact projection=[k, qty]
+
+
+== negative_left_join_avg_not_pushed
+SELECT d.id, AVG(f.amt) AS avg_amt
+FROM dim d
+LEFT JOIN fact f ON d.id = f.k
+GROUP BY d.id
+ORDER BY d.id NULLS LAST
+---- optimized
+Sort: [id ASC NULLS LAST]
+└─ Project: [id, AVG(amt) AS avg_amt]
+   └─ Aggregate: groupBy=[[id]], aggr=[[AVG(amt)]]
+      └─ Join (Left): on=[id = k]
+         ├─ TableScan: dim projection=[id]
+         └─ TableScan: fact projection=[k, amt]
+
+
+== negative_left_join_non_equi_condition
+SELECT d.id, SUM(f.amt) AS total_amt
+FROM dim d
+LEFT JOIN fact f ON d.id = f.k AND d.tag < f.k2
+GROUP BY d.id
+ORDER BY d.id NULLS LAST
+---- optimized
+Sort: [id ASC NULLS LAST]
+└─ Project: [id, SUM(amt) AS total_amt]
+   └─ Aggregate: groupBy=[[id]], aggr=[[SUM(amt)]]
+      └─ Join (Left): on=[id = k], filter=(tag < k2)
+         ├─ TableScan: dim projection=[id, tag]
+         └─ TableScan: fact projection=[k, k2, amt]
+
+
+== negative_left_join_float_join_key
+SELECT d.id, SUM(f.amt) AS total_amt
+FROM dim d
+LEFT JOIN fact f ON d.fkey = f.fkey
+GROUP BY d.id
+ORDER BY d.id NULLS LAST
+---- optimized
+Sort: [id ASC NULLS LAST]
+└─ Project: [id, SUM(amt) AS total_amt]
+   └─ Aggregate: groupBy=[[id]], aggr=[[SUM(amt)]]
+      └─ Join (Left): on=[fkey = fkey]
+         ├─ TableScan: dim projection=[id, fkey]
+         └─ TableScan: fact projection=[amt, fkey]
+
+
+== negative_left_join_group_by_fact_column
+SELECT d.id, f.flag, SUM(f.amt) AS total_amt
+FROM dim d
+LEFT JOIN fact f ON d.id = f.k
+GROUP BY d.id, f.flag
+ORDER BY d.id NULLS LAST, f.flag NULLS LAST
+---- optimized
+Sort: [id ASC NULLS LAST, flag ASC NULLS LAST]
+└─ Project: [id, flag, SUM(amt) AS total_amt]
+   └─ Aggregate: groupBy=[[id, flag]], aggr=[[SUM(amt)]]
+      └─ Join (Left): on=[id = k]
+         ├─ TableScan: dim projection=[id]
+         └─ TableScan: fact projection=[k, amt, flag]

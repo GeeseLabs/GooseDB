@@ -1,0 +1,148 @@
+---
+source: crates/goose-test-utils/tests/optimizer_rule_snapshots.rs
+---
+== positive_sum_reused_across_coarse_group_and_duplicate_dim
+SELECT d.region, SUM(f.qty) AS total_qty
+FROM dim d
+JOIN fact f ON d.id = f.k
+WHERE d.id IN (SELECT k FROM fact GROUP BY k HAVING SUM(qty) > 5)
+GROUP BY d.region
+ORDER BY d.region NULLS LAST
+---- optimized
+Sort: [region ASC NULLS LAST]
+└─ Project: [region, SUM(qty) AS total_qty]
+   └─ Aggregate: groupBy=[[region]], aggr=[[SUM(SUM(qty))]]
+      └─ Join (Inner): on=[id = k]
+         ├─ TableScan: dim projection=[id, region]
+         └─ Filter: (SUM(qty) > 5)
+            └─ Aggregate: groupBy=[[k]], aggr=[[SUM(qty)]]
+               └─ TableScan: fact projection=[k, qty]
+
+
+== positive_count_star_reused_from_having
+SELECT d.region, COUNT(*) AS row_cnt
+FROM dim d
+JOIN fact f ON d.id = f.k
+WHERE d.id IN (SELECT k FROM fact GROUP BY k HAVING COUNT(*) >= 2)
+GROUP BY d.region
+ORDER BY d.region NULLS LAST
+---- optimized
+Sort: [region ASC NULLS LAST]
+└─ Project: [region, COUNT(*) AS row_cnt]
+   └─ Aggregate: groupBy=[[region]], aggr=[[SUM(COUNT(*))]]
+      └─ Join (Inner): on=[id = k]
+         ├─ TableScan: dim projection=[id, region]
+         └─ Filter: (COUNT(*) >= 2)
+            └─ Aggregate: groupBy=[[k]], aggr=[[COUNT(*)]]
+               └─ TableScan: fact projection=[k]
+
+
+== positive_composite_key_sum_reused
+SELECT d.region, SUM(f.qty) AS total_qty
+FROM dim d
+JOIN fact f ON d.id = f.k AND d.tag = f.k2
+WHERE EXISTS (
+  SELECT 1
+  FROM (SELECT k, k2 FROM fact GROUP BY k, k2 HAVING SUM(qty) > 5) m
+  WHERE m.k = d.id AND m.k2 = d.tag
+)
+GROUP BY d.region
+ORDER BY d.region NULLS LAST
+---- optimized
+Sort: [region ASC NULLS LAST]
+└─ Project: [region, SUM(qty) AS total_qty]
+   └─ Aggregate: groupBy=[[region]], aggr=[[SUM(SUM(qty))]]
+      └─ Join (Inner): on=[id = k, tag = k2]
+         ├─ TableScan: dim projection=[id, region, tag]
+         └─ Filter: (SUM(qty) > 5)
+            └─ Aggregate: groupBy=[[k, k2]], aggr=[[SUM(qty)]]
+               └─ TableScan: fact projection=[k, k2, qty]
+
+
+== negative_measure_not_demanded_by_having
+SELECT d.region, SUM(f.amt) AS total_amt
+FROM dim d
+JOIN fact f ON d.id = f.k
+WHERE d.id IN (SELECT k FROM fact GROUP BY k HAVING COUNT(*) >= 2)
+GROUP BY d.region
+ORDER BY d.region NULLS LAST
+---- optimized
+Sort: [region ASC NULLS LAST]
+└─ Project: [region, SUM(amt) AS total_amt]
+   └─ Aggregate: groupBy=[[region]], aggr=[[SUM(amt)]]
+      └─ Project: [region, amt]
+         └─ Join (Inner): on=[k = id]
+            ├─ TableScan: fact projection=[k, amt]
+            └─ Join (LeftSemi): on=[id = __subquery_0]
+               ├─ TableScan: dim projection=[id, region]
+               └─ Project: [k AS __subquery_0]
+                  └─ Filter: (COUNT(*) >= 2)
+                     └─ Aggregate: groupBy=[[k]], aggr=[[COUNT(*)]]
+                        └─ TableScan: fact projection=[k]
+
+
+== negative_float_join_key
+SELECT d.region, SUM(f.qty) AS total_qty
+FROM dim d
+JOIN fact f ON d.fkey = f.fkey
+WHERE d.fkey IN (SELECT fkey FROM fact GROUP BY fkey HAVING SUM(qty) > 5)
+GROUP BY d.region
+ORDER BY d.region NULLS LAST
+---- optimized
+Sort: [region ASC NULLS LAST]
+└─ Project: [region, SUM(qty) AS total_qty]
+   └─ Aggregate: groupBy=[[region]], aggr=[[SUM(qty)]]
+      └─ Project: [region, qty]
+         └─ Join (Inner): on=[fkey = fkey]
+            ├─ TableScan: fact projection=[qty, fkey]
+            └─ Join (LeftSemi): on=[fkey = __subquery_0]
+               ├─ TableScan: dim projection=[region, fkey]
+               └─ Project: [fkey AS __subquery_0]
+                  └─ Filter: (SUM(qty) > 5)
+                     └─ Aggregate: groupBy=[[fkey]], aggr=[[SUM(qty)]]
+                        └─ TableScan: fact projection=[qty, fkey]
+
+
+== negative_filtered_outer_fact_scan
+SELECT d.region, SUM(f.qty) AS total_qty
+FROM dim d
+JOIN fact f ON d.id = f.k
+WHERE f.flag = 1
+  AND d.id IN (SELECT k FROM fact GROUP BY k HAVING SUM(qty) > 5)
+GROUP BY d.region
+ORDER BY d.region NULLS LAST
+---- optimized
+Sort: [region ASC NULLS LAST]
+└─ Project: [region, SUM(qty) AS total_qty]
+   └─ Aggregate: groupBy=[[region]], aggr=[[SUM(qty)]]
+      └─ Join (Inner): on=[id = k]
+         ├─ Join (LeftSemi): on=[id = __subquery_0]
+         │  ├─ TableScan: dim projection=[id, region]
+         │  └─ Project: [k AS __subquery_0]
+         │     └─ Filter: (SUM(qty) > 5)
+         │        └─ Aggregate: groupBy=[[k]], aggr=[[SUM(qty)]]
+         │           └─ TableScan: fact projection=[k, qty]
+         └─ Filter: (flag = 1)
+            └─ TableScan: fact projection=[k, qty, flag], filters=[(flag = 1)]
+
+
+== negative_avg_aggregate_not_reusable
+SELECT d.region, AVG(f.qty) AS avg_qty
+FROM dim d
+JOIN fact f ON d.id = f.k
+WHERE d.id IN (SELECT k FROM fact GROUP BY k HAVING SUM(qty) > 5)
+GROUP BY d.region
+ORDER BY d.region NULLS LAST
+---- optimized
+Sort: [region ASC NULLS LAST]
+└─ Project: [region, AVG(qty) AS avg_qty]
+   └─ Aggregate: groupBy=[[region]], aggr=[[AVG(qty)]]
+      └─ Project: [region, qty]
+         └─ Join (Inner): on=[k = id]
+            ├─ TableScan: fact projection=[k, qty]
+            └─ Join (LeftSemi): on=[id = __subquery_0]
+               ├─ TableScan: dim projection=[id, region]
+               └─ Project: [k AS __subquery_0]
+                  └─ Filter: (SUM(qty) > 5)
+                     └─ Aggregate: groupBy=[[k]], aggr=[[SUM(qty)]]
+                        └─ TableScan: fact projection=[k, qty]
