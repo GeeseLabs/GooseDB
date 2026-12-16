@@ -27,8 +27,6 @@ mod index;
 mod pfor;
 mod pruning;
 mod snappy;
-#[cfg(test)]
-mod tests;
 mod zstd_dict;
 
 use bytes::Bytes;
@@ -238,4 +236,42 @@ impl PageCodec {
             ))),
         })
     }
+}
+
+#[cfg(feature = "test-utils")]
+pub(crate) mod test_utils {
+    pub use super::bitpack::compress_page;
+    pub use super::bitpack::encode_null_header;
+    pub use super::bitpack::low_bits_mask;
+    pub use super::bitpack::unpack_u64_selected;
+    pub use super::decode::decode_byte_stream_split;
+    pub use super::decode_bytes::decode_dict_codes;
+    pub use super::decode_bytes::decode_dict_codes_selected;
+    pub use super::encode::IntLikeKind;
+    pub use super::encode::PagedColumnWriteResult;
+    pub use super::encode::WriteColOpts;
+    pub use super::encode::sample_page_ranges;
+    pub use super::encode::write_u64_column;
+    pub use super::encode_bytes::dict_pays_off;
+    pub use super::encode_bytes::dict_prefix_too_distinct;
+    pub use super::encode_bytes::encode_dict_sidecar;
+    pub use super::encode_bytes::encode_plain_page;
+    pub use super::encode_bytes::encode_utf8_plain_body;
+    pub use super::encode_bytes::spread_sample_too_distinct;
+    pub use super::encode_bytes::write_bytes_column;
+    pub use super::fastlanes::FL_BLOCK;
+    pub use super::fastlanes::FlCmp;
+    pub use super::fastlanes::FlPredicate;
+    pub use super::fastlanes::PackedLanes;
+    pub use super::fastlanes::decode_fastlanes_1024;
+    pub use super::fastlanes::eval_fastlanes_1024_cmp_bitmap;
+    pub use super::fastlanes::fastlanes_packed_len;
+    pub use super::fastlanes::pack_fastlanes_1024;
+    pub use super::fastlanes::unpack_fastlanes_1024_selected;
+    pub use super::pfor::PforPage;
+    pub use super::pfor::decode_pfor_selected;
+    pub use super::pfor::decode_pfor_to_vector;
+    pub use super::pfor::encode_pfor_body;
+    pub use super::pfor::eval_pfor_predicates;
+    pub use super::pfor::pfor_supports_predicate;
 }

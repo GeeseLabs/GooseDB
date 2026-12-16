@@ -27,6 +27,9 @@ version.workspace = true
 [lints]
 workspace = true
 
+[features]
+test-utils = []
+
 [dependencies]
 bytes = { workspace = true }
 crc32fast = { workspace = true }
@@ -37,3 +40,6 @@ goose-vector = { workspace = true }
 lz4_flex = { workspace = true }
 rkyv = { workspace = true }
 zstd = { workspace = true }
+
+[dev-dependencies]
+goose-format = { workspace = true, features = ["test-utils"] }

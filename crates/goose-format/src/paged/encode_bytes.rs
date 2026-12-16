@@ -141,7 +141,7 @@ const ZSTD_DICT_MAX_AVG_PAGE_BYTES: usize = 512 << 10;
 /// which catches near-unique values in small stripes, and once at 4,096 rows. In stripes of at
 /// least `SPREAD_SAMPLE_MIN_ROWS` rows the 4,096-row result is only a candidate, confirmed by
 /// `spread_sample_too_distinct`.
-fn dict_prefix_too_distinct(valid_seen: usize, distinct: usize, num_rows: usize) -> bool {
+pub fn dict_prefix_too_distinct(valid_seen: usize, distinct: usize, num_rows: usize) -> bool {
     match valid_seen {
         512 => distinct > 480 && num_rows < 16_384,
         4_096 => {
@@ -155,7 +155,7 @@ fn dict_prefix_too_distinct(valid_seen: usize, distinct: usize, num_rows: usize)
 /// True when the non-null rows among `SPREAD_SAMPLE_ROWS` rows spaced evenly across the stripe
 /// repeat fewer than `MIN_DICT_PREFIX_REPEATS` values, so values repeating only after a unique
 /// prefix still get a dictionary while unique columns are abandoned after reading the sample.
-fn spread_sample_too_distinct<'a>(
+pub fn spread_sample_too_distinct<'a>(
     num_rows: usize,
     get_row: &impl Fn(usize) -> &'a [u8],
     nulls: Option<&Bitmap>,
@@ -175,7 +175,7 @@ fn spread_sample_too_distinct<'a>(
 /// `num_rows` rows whose values total `payload_bytes`) is worth writing: it holds at most one
 /// entry per two valid rows, and, beyond `SMALL_DICT_CARD` entries, its `sidecar_bytes` sidecar
 /// plus bit-packed codes take at most three quarters of the plain payload.
-fn dict_pays_off(
+pub fn dict_pays_off(
     entries: usize,
     sidecar_bytes: usize,
     valid_rows: usize,
@@ -197,7 +197,7 @@ fn dict_pays_off(
 /// entry. With a `zstd_level`, entries of `MIN_ZSTD_DICT_ENTRY_BYTES` to
 /// `MAX_ZSTD_DICT_ENTRY_BYTES` are stored as `[raw_len: u32][Zstd frame]` after the count, which
 /// is flagged with `DICT_ENTRIES_ZSTD`, when that saves at least 15%.
-fn encode_dict_sidecar(entries: &[&[u8]], zstd_level: Option<i32>) -> Result<Vec<u8>, IoError> {
+pub fn encode_dict_sidecar(entries: &[&[u8]], zstd_level: Option<i32>) -> Result<Vec<u8>, IoError> {
     let count = u32::try_from(entries.len())
         .map_err(|_| IoError::overflow("Goose dictionary exceeds u32 entries"))?;
     let raw_len = entries.iter().map(|s| 4 + s.len()).sum::<usize>();
@@ -245,7 +245,7 @@ impl StringCodecChoice {
 }
 
 /// Encodes rows `start..start + len` as an uncompressed `Plain` page into `buf`.
-fn encode_plain_page<'a>(
+pub fn encode_plain_page<'a>(
     start: usize,
     len: usize,
     nulls: Option<&Bitmap>,
@@ -804,6 +804,3 @@ pub fn write_bytes_column<'a>(
         hll,
     })
 }
-
-#[cfg(test)]
-mod tests;

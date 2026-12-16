@@ -42,7 +42,7 @@ pub(super) fn zigzag_decode(z: u64) -> i64 {
 
 /// Mask selecting the low `bw` bits (`bw` in `0..=64`).
 #[inline]
-pub(super) fn low_bits_mask(bw: u8) -> u64 {
+pub fn low_bits_mask(bw: u8) -> u64 {
     match bw {
         0 => 0,
         64.. => u64::MAX,
@@ -203,7 +203,7 @@ pub(super) fn read_varint_u32(src: &[u8], pos: &mut usize) -> Result<u32, IoErro
 // Page null header encoding / decoding
 // =============================================================================
 
-pub(super) fn encode_null_header(
+pub fn encode_null_header(
     num_rows: usize,
     nulls: Option<&Bitmap>,
     start: usize,
@@ -340,7 +340,7 @@ pub(super) fn decode_null_header_selected(
 // Per-page compression / decompression
 // =============================================================================
 
-pub(super) fn compress_page(
+pub fn compress_page(
     raw: &[u8],
     codec: PageCodec,
     zstd_level: i32,
