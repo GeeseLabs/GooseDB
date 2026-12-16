@@ -375,6 +375,13 @@ impl WorkspaceSpec {
                     limits,
                     ..
                 }
+                | CatalogSpec::IcebergS3 {
+                    uri,
+                    auth,
+                    read_only,
+                    limits,
+                    ..
+                }
                 | CatalogSpec::Directory {
                     uri,
                     auth,
@@ -400,6 +407,13 @@ impl WorkspaceSpec {
                             }
                         }
                     } else {
+                        if matches!(catalog, CatalogSpec::IcebergS3 { .. })
+                            && !crate::iceberg::s3_cas_catalog::is_s3_warehouse_uri(uri)
+                        {
+                            exn::bail!(IoError::invalid_sql(
+                                "Iceberg S3 catalog requires an s3:// warehouse URI"
+                            ));
+                        }
                         check_uri(uri, *read_only, &posture)?;
                     }
                     reference(auth)?;

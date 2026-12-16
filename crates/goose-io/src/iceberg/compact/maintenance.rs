@@ -131,10 +131,9 @@ pub fn expire_snapshots(
     retain_last: usize,
     older_than_ms: Option<i64>,
 ) -> exn::Result<ExpireSnapshotsReport, IoError> {
-    let t0 = Instant::now();
     let _lock = lock_sink_target(table_dir)?;
     let backend = CompactBackend::Local(table_dir.to_path_buf());
-    expire_snapshots_with_backend(&backend, retain_last, older_than_ms, t0)
+    expire_snapshots_with_backend(&backend, retain_last, older_than_ms)
 }
 
 /// Expires old snapshots for either a local path or a remote Iceberg location.
@@ -149,17 +148,28 @@ pub fn expire_snapshots_location(
         return expire_snapshots(&local, retain_last, older_than_ms);
     }
 
-    let t0 = Instant::now();
     let backend = CompactBackend::from_location(location, credentials)?;
-    expire_snapshots_with_backend(&backend, retain_last, older_than_ms, t0)
+    expire_snapshots_with_backend(&backend, retain_last, older_than_ms)
+}
+
+/// Expires old snapshots for a table managed by an `iceberg-s3` catalog.
+pub fn expire_snapshots_s3_cas(
+    location: &str,
+    target: &crate::iceberg::s3_cas_catalog::S3CasTableTarget,
+    retain_last: usize,
+    older_than_ms: Option<i64>,
+    credentials: &StorageCredentials,
+) -> exn::Result<ExpireSnapshotsReport, IoError> {
+    let backend = CompactBackend::from_s3_cas(location, target, credentials)?;
+    expire_snapshots_with_backend(&backend, retain_last, older_than_ms)
 }
 
 fn expire_snapshots_with_backend(
     backend: &CompactBackend,
     retain_last: usize,
     older_than_ms: Option<i64>,
-    t0: Instant,
 ) -> exn::Result<ExpireSnapshotsReport, IoError> {
+    let t0 = Instant::now();
     let mut loaded_table = backend.load_metadata("No Iceberg table found")?;
     let metadata = &mut loaded_table.metadata;
     let snapshots_before = metadata.snapshots.len();
@@ -264,7 +274,10 @@ fn expire_snapshots_with_backend(
             })
         }
         CompactBackend::Remote {
-            store, obj_store, ..
+            store,
+            obj_store,
+            s3_cas,
+            ..
         } => {
             let mut kept_keys =
                 collect_remote_snapshot_keys(obj_store, &metadata.location, &prep.kept_snapshots)?;
@@ -276,14 +289,27 @@ fn expire_snapshots_with_backend(
             )?;
 
             apply_expiration_to_metadata(metadata, prep.kept_snapshots, &prep.keep_ids);
-            write_remote_metadata_and_hint(
-                store,
-                &metadata.location,
-                metadata,
-                next_ver,
-                Some((loaded_table.prev_meta_ts, loaded_table.prev_meta_uri)),
-                None,
-            )?;
+            if let Some((target, creds)) = s3_cas {
+                let etag = loaded_table.s3_cas_etag.as_deref().ok_or_else(|| {
+                    IoError::internal("Missing S3-CAS ETag for snapshot expiration")
+                })?;
+                CompactBackend::publish_s3_cas_metadata(
+                    target,
+                    creds,
+                    etag,
+                    metadata,
+                    Some((loaded_table.prev_meta_ts, loaded_table.prev_meta_uri)),
+                )?;
+            } else {
+                write_remote_metadata_and_hint(
+                    store,
+                    &metadata.location,
+                    metadata,
+                    next_ver,
+                    Some((loaded_table.prev_meta_ts, loaded_table.prev_meta_uri)),
+                    None,
+                )?;
+            }
 
             let mut files_deleted = 0usize;
             let mut bytes_freed = 0u64;
@@ -436,12 +462,32 @@ pub fn remove_orphan_files_location(
         return remove_orphan_files(&local, older_than_ms, dry_run);
     }
 
-    let t0 = Instant::now();
     let backend = CompactBackend::from_location(location, credentials)?;
+    remove_orphan_files_remote(&backend, older_than_ms, dry_run)
+}
+
+/// Removes unreferenced orphan files for a table managed by an `iceberg-s3` catalog.
+pub fn remove_orphan_files_s3_cas(
+    location: &str,
+    target: &crate::iceberg::s3_cas_catalog::S3CasTableTarget,
+    older_than_ms: Option<i64>,
+    dry_run: bool,
+    credentials: &StorageCredentials,
+) -> exn::Result<OrphanFilesReport, IoError> {
+    let backend = CompactBackend::from_s3_cas(location, target, credentials)?;
+    remove_orphan_files_remote(&backend, older_than_ms, dry_run)
+}
+
+fn remove_orphan_files_remote(
+    backend: &CompactBackend,
+    older_than_ms: Option<i64>,
+    dry_run: bool,
+) -> exn::Result<OrphanFilesReport, IoError> {
+    let t0 = Instant::now();
     let mut head = backend.load_metadata("No Iceberg table found")?;
     let CompactBackend::Remote {
         store, obj_store, ..
-    } = &backend
+    } = backend
     else {
         unreachable!();
     };

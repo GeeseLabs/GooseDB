@@ -33,6 +33,7 @@ pub enum MountKind {
     Directory,
     IcebergDirectory,
     IcebergRest,
+    IcebergS3,
     Sample,
 }
 
@@ -48,13 +49,15 @@ pub enum AuthMode {
 }
 
 impl MountKind {
-    pub(crate) const EXPECTED: &str = "'directory', 'iceberg', 'iceberg_rest', or 'sample'";
+    pub(crate) const EXPECTED: &str =
+        "'directory', 'iceberg', 'iceberg_rest', 'iceberg-s3', or 'sample'";
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Directory => "directory",
             Self::IcebergDirectory => "iceberg",
             Self::IcebergRest => "iceberg_rest",
+            Self::IcebergS3 => "iceberg-s3",
             Self::Sample => "sample",
         }
     }
@@ -73,12 +76,13 @@ impl MountKind {
                 Self::IcebergDirectory
             }
             Some("iceberg" | "iceberg_rest" | "rest") => Self::IcebergRest,
+            Some("iceberg-s3" | "iceberg_s3") => Self::IcebergS3,
             Some("sample") => Self::Sample,
             Some(other) => {
                 let kind: String = other
                     .chars()
                     .take(32)
-                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
                     .collect();
                 let kind = if kind.is_empty() { "invalid" } else { &kind };
                 exn::bail!(IoError::invalid_sql(format!(
@@ -228,6 +232,19 @@ impl MountSpec {
                 if endpoint.is_some() || prefix.is_some() {
                     exn::bail!(IoError::invalid_sql(
                         "Endpoint and prefix require a catalog mount"
+                    ));
+                }
+                policy.check_read_path(&source)?;
+            }
+            MountKind::IcebergS3 => {
+                if endpoint.is_some() || prefix.is_some() {
+                    exn::bail!(IoError::invalid_sql(
+                        "Endpoint and prefix require a catalog mount"
+                    ));
+                }
+                if !crate::iceberg::s3_cas_catalog::is_s3_warehouse_uri(&source) {
+                    exn::bail!(IoError::invalid_sql(
+                        "Iceberg S3 catalog requires an s3:// warehouse URI"
                     ));
                 }
                 policy.check_read_path(&source)?;

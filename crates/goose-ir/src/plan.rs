@@ -237,13 +237,34 @@ pub struct ColumnWriteOptions {
     pub compression: Option<String>,
 }
 
+/// Catalog backend responsible for publishing an [`IcebergCatalogWrite`].
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    rkyv::Archive,
+    rkyv::Serialize,
+    rkyv::Deserialize,
+)]
+pub enum IcebergCatalogKind {
+    #[default]
+    Directory,
+    S3Cas,
+}
+
 /// Publication authority and immutable base selected by the SQL catalog at bind time.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct IcebergCatalogWrite {
+    pub kind: IcebergCatalogKind,
     pub warehouse: String,
     pub namespace: Vec<String>,
     pub name: String,
-    /// Current commit ID and metadata file. An absent base creates a new table.
+    /// Current commit ID (or object ETag for S3-CAS) and metadata file. An absent base creates a
+    /// new table.
     pub base: Option<(String, String)>,
 }
 

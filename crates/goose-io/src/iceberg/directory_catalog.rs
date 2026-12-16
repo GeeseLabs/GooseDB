@@ -494,6 +494,7 @@ impl DirectoryCatalog {
             }
         };
         Ok(goose_ir::plan::IcebergCatalogWrite {
+            kind: goose_ir::plan::IcebergCatalogKind::Directory,
             warehouse: self.store.root().to_owned(),
             namespace: id.namespace.clone(),
             name: id.name.clone(),
@@ -891,14 +892,25 @@ pub(super) fn pinned_write_metadata(
 pub(crate) mod test_internal {
     use super::*;
 
-    pub struct CatalogCommit {
+    pub(super) struct DirectoryCatalogCommit {
         pub(super) catalog: DirectoryCatalog,
         pub(super) identifier: TableIdentifier,
         pub(super) root: String,
         pub(super) previous: Option<(NamedTable, TableRevision)>,
     }
+
+    pub(super) enum CatalogCommitInner {
+        Directory(Box<DirectoryCatalogCommit>),
+        S3Cas(Box<super::super::s3_cas_catalog::S3CasCatalogCommit>),
+    }
+
+    pub struct CatalogCommit {
+        pub(super) inner: CatalogCommitInner,
+    }
 }
 pub(crate) use test_internal::CatalogCommit;
+use test_internal::CatalogCommitInner;
+use test_internal::DirectoryCatalogCommit;
 
 impl CatalogCommit {
     pub fn open(
@@ -906,6 +918,13 @@ impl CatalogCommit {
         location: &str,
         credentials: &StorageCredentials,
     ) -> exn::Result<Self, IoError> {
+        if target.kind == goose_ir::plan::IcebergCatalogKind::S3Cas {
+            let commit =
+                super::s3_cas_catalog::S3CasCatalogCommit::open(target, location, credentials)?;
+            return Ok(Self {
+                inner: CatalogCommitInner::S3Cas(Box::new(commit)),
+            });
+        }
         let catalog = DirectoryCatalog::open(&target.warehouse, credentials.clone())?;
         let identifier = TableIdentifier {
             namespace: target.namespace.clone(),
@@ -929,36 +948,42 @@ impl CatalogCommit {
             ));
         }
         Ok(Self {
-            catalog,
-            identifier,
-            root,
-            previous,
+            inner: CatalogCommitInner::Directory(Box::new(DirectoryCatalogCommit {
+                catalog,
+                identifier,
+                root,
+                previous,
+            })),
         })
     }
 
     pub fn existing(
         &self,
     ) -> exn::Result<Option<(u64, String, super::metadata::IcebergTableMetadata)>, IoError> {
-        self.previous
-            .as_ref()
-            .map(|(_, head)| {
-                let meta = self.catalog.store.metadata(&head.metadata_location)?;
-                let uri = if crate::is_remote_uri(&head.metadata_location) {
-                    head.metadata_location.clone()
-                } else {
-                    super::metadata::path_to_file_uri(std::path::Path::new(
-                        &head.metadata_location,
-                    ))?
-                };
-                let filename = uri.rsplit('/').next().unwrap_or_default();
-                // The catalog may pin an older snapshot. Keep its contents and lineage,
-                // but allocate the next filename above every physical revision.
-                let pinned = super::metadata::physical_metadata_version(filename)
-                    .unwrap_or(head.generation.saturating_add(1));
-                let highest = self.catalog.store.highest_metadata_version(&self.root)?;
-                Ok((pinned.max(highest), uri, meta))
-            })
-            .transpose()
+        match &self.inner {
+            CatalogCommitInner::S3Cas(commit) => commit.existing(),
+            CatalogCommitInner::Directory(dir) => dir
+                .previous
+                .as_ref()
+                .map(|(_, head)| {
+                    let meta = dir.catalog.store.metadata(&head.metadata_location)?;
+                    let uri = if crate::is_remote_uri(&head.metadata_location) {
+                        head.metadata_location.clone()
+                    } else {
+                        super::metadata::path_to_file_uri(std::path::Path::new(
+                            &head.metadata_location,
+                        ))?
+                    };
+                    let filename = uri.rsplit('/').next().unwrap_or_default();
+                    // The catalog may pin an older snapshot. Keep its contents and lineage,
+                    // but allocate the next filename above every physical revision.
+                    let pinned = super::metadata::physical_metadata_version(filename)
+                        .unwrap_or(head.generation.saturating_add(1));
+                    let highest = dir.catalog.store.highest_metadata_version(&dir.root)?;
+                    Ok((pinned.max(highest), uri, meta))
+                })
+                .transpose(),
+        }
     }
 
     pub fn publish(
@@ -967,29 +992,34 @@ impl CatalogCommit {
         version: u64,
         bytes: Vec<u8>,
     ) -> exn::Result<String, IoError> {
-        check_id(commit_id)?;
-        let filename = format!("catalog-v{version}-{commit_id}.metadata.json");
-        let key = child_location(&self.root, &format!("metadata/{filename}"))?;
-        self.catalog.store.write_immutable_metadata(&key, bytes)?;
-        if let Some((entry, head)) = &self.previous {
-            self.catalog.commit(entry, head, &key, commit_id)?;
-        } else {
-            self.catalog.register(self.identifier.clone(), &key)?;
+        match &self.inner {
+            CatalogCommitInner::S3Cas(commit) => commit.publish(bytes),
+            CatalogCommitInner::Directory(dir) => {
+                check_id(commit_id)?;
+                let filename = format!("catalog-v{version}-{commit_id}.metadata.json");
+                let key = child_location(&dir.root, &format!("metadata/{filename}"))?;
+                dir.catalog.store.write_immutable_metadata(&key, bytes)?;
+                if let Some((entry, head)) = &dir.previous {
+                    dir.catalog.commit(entry, head, &key, commit_id)?;
+                } else {
+                    dir.catalog.register(dir.identifier.clone(), &key)?;
+                }
+                // A losing writer must never expose its staged metadata to path readers.
+                // The catalog commit is durable. Reporting a failed write now could
+                // cause a retry to append the same rows twice.
+                if let Err(error) = dir
+                    .catalog
+                    .store
+                    .publish_hint(&dir.root, &filename, version)
+                {
+                    log::warn!(
+                        "Iceberg catalog committed but the directory hint update failed ({})",
+                        error.code
+                    );
+                }
+                Ok(key)
+            }
         }
-        // A losing writer must never expose its staged metadata to path readers.
-        // The catalog commit is durable. Reporting a failed write now could
-        // cause a retry to append the same rows twice.
-        if let Err(error) = self
-            .catalog
-            .store
-            .publish_hint(&self.root, &filename, version)
-        {
-            log::warn!(
-                "Iceberg catalog committed but the directory hint update failed ({})",
-                error.code
-            );
-        }
-        Ok(key)
     }
 }
 

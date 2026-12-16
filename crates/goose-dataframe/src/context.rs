@@ -381,6 +381,7 @@ impl SessionContext {
                 )?;
                 let mut options = source.write_options()?;
                 options.iceberg_catalog = Some(Box::new(goose_ir::plan::IcebergCatalogWrite {
+                    kind: goose_ir::plan::IcebergCatalogKind::Directory,
                     warehouse: mount.source.clone(),
                     namespace: id.namespace,
                     name: id.name,
@@ -389,6 +390,39 @@ impl SessionContext {
                 Ok(SinkResolution::ExistingWritable(Box::new(
                     SinkTableTarget {
                         path: entry.location,
+                        format: SinkFormat::Iceberg,
+                        partition_by: source.partition_columns(),
+                        options,
+                    },
+                )))
+            }
+            MountKind::IcebergS3 if !mount.read_only => {
+                let credentials = self.mount_credentials(mount, &mount.source)?;
+                let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+                    &mount.source,
+                    credentials.clone(),
+                )?;
+                let id = runtime::directory_table_id(namespace, table);
+                let Some(loaded) = catalog.load_table(&id.namespace, &id.name)? else {
+                    return Ok(SinkResolution::Absent);
+                };
+                let source = goose_io::IcebergTableSource::open_location(
+                    name,
+                    &loaded.pointer.metadata_location,
+                    None,
+                    credentials,
+                )?;
+                let mut options = source.write_options()?;
+                options.iceberg_catalog = Some(Box::new(goose_ir::plan::IcebergCatalogWrite {
+                    kind: goose_ir::plan::IcebergCatalogKind::S3Cas,
+                    warehouse: catalog.warehouse().to_owned(),
+                    namespace: id.namespace,
+                    name: id.name,
+                    base: Some((loaded.etag, loaded.pointer.metadata_location)),
+                }));
+                Ok(SinkResolution::ExistingWritable(Box::new(
+                    SinkTableTarget {
+                        path: source.table_location().to_owned(),
                         format: SinkFormat::Iceberg,
                         partition_by: source.partition_columns(),
                         options,
@@ -475,7 +509,7 @@ impl SchemaProvider for SessionContext {
         let active = self.runtime.database();
         for mount in self.runtime.mounts().catalogs() {
             if !self.visible_mount(mount)
-                || mount.kind == MountKind::IcebergRest
+                || matches!(mount.kind, MountKind::IcebergRest | MountKind::IcebergS3)
                 || mount.is_delegated()
                 || goose_io::is_remote_uri(&mount.source)
                 || (mount.kind != MountKind::Sample
@@ -701,8 +735,13 @@ impl SchemaProvider for SessionContext {
 
     fn default_table_format_for(&self, name: &str) -> Option<SinkFormat> {
         let (mount, _, _) = self.runtime_mount_for_table(name)?;
-        (!mount.read_only && mount.kind == goose_io::mounts::MountKind::IcebergDirectory)
-            .then_some(SinkFormat::Iceberg)
+        (!mount.read_only
+            && matches!(
+                mount.kind,
+                goose_io::mounts::MountKind::IcebergDirectory
+                    | goose_io::mounts::MountKind::IcebergS3
+            ))
+        .then_some(SinkFormat::Iceberg)
     }
 
     fn goose_table_for_overwrite(
@@ -725,7 +764,10 @@ impl SchemaProvider for SessionContext {
         let Some((mount, namespace, table)) = self.runtime_mount_for_table(name) else {
             return Ok(None);
         };
-        if mount.kind != goose_io::mounts::MountKind::IcebergDirectory {
+        if !matches!(
+            mount.kind,
+            goose_io::mounts::MountKind::IcebergDirectory | goose_io::mounts::MountKind::IcebergS3
+        ) {
             return Ok(None);
         }
         if mount.read_only || *format != SinkFormat::Iceberg {
@@ -736,17 +778,25 @@ impl SchemaProvider for SessionContext {
         let credentials = self
             .mount_credentials(mount, &mount.source)
             .map_err(io_to_sql)?;
+        let id = runtime::directory_table_id(namespace, table);
+        if mount.kind == goose_io::mounts::MountKind::IcebergS3 {
+            let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+                &mount.source,
+                credentials,
+            )
+            .map_err(io_to_sql)?;
+            return catalog
+                .bind_write(&id.namespace, &id.name, location, replace)
+                .map(Some)
+                .map_err(io_to_sql);
+        }
         let catalog = goose_io::iceberg::directory_catalog::DirectoryCatalog::open(
             &mount.source,
             credentials,
         )
         .map_err(io_to_sql)?;
         catalog
-            .bind_write(
-                &runtime::directory_table_id(namespace, table),
-                location,
-                replace,
-            )
+            .bind_write(&id, location, replace)
             .map(Some)
             .map_err(io_to_sql)
     }
@@ -767,6 +817,15 @@ impl SchemaProvider for SessionContext {
                     &runtime::directory_table_id(namespace, table),
                 ),
             ),
+            MountKind::IcebergS3 => {
+                let id = runtime::directory_table_id(namespace, table);
+                goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::default_location(
+                    &mount.source,
+                    &id.namespace,
+                    &id.name,
+                )
+                .ok()
+            }
             MountKind::Directory => {
                 let parent = match namespace {
                     Some(namespace) => runtime::namespace_root(&mount.source, namespace).ok()?,

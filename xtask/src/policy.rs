@@ -1133,11 +1133,11 @@ const UNMANAGED_ALLOWLIST: &[(&str, usize, usize, usize)] = &[
     ("crates/goose-io/src/caching/refill.rs", 4, 0, 0),
     ("crates/goose-io/src/global.rs", 2, 0, 1),
     ("crates/goose-io/src/goose_db/scan/cursor.rs", 1, 0, 0),
-    ("crates/goose-io/src/iceberg/compact/commit.rs", 4, 0, 0),
+    ("crates/goose-io/src/iceberg/compact/commit.rs", 3, 0, 0),
     ("crates/goose-io/src/iceberg/compact/execute.rs", 2, 0, 0),
     (
         "crates/goose-io/src/iceberg/compact/maintenance.rs",
-        5,
+        4,
         0,
         0,
     ),

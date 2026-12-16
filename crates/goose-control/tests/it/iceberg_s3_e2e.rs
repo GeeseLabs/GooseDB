@@ -1,0 +1,484 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::Barrier;
+use std::sync::atomic::Ordering;
+
+use goose_control::ControlPlane;
+use goose_control::ControlPlaneConfig;
+use goose_control::TableKind;
+use goose_dataframe::SessionContext;
+use goose_dataframe::SqlOutput;
+use goose_dataframe::context::OptimizeOptions;
+use goose_exec::ExecutionConfig;
+use goose_io::workspace::TrustPosture;
+use goose_ir::ErrorCode;
+use goose_ir::ScalarValue;
+
+use crate::common;
+use crate::common::mock_s3::MockS3Server;
+
+const BUCKET: &str = "iceberg-s3-e2e";
+
+fn workspace_toml(addr: std::net::SocketAddr, catalog_type: &str, read_only: bool) -> String {
+    format!(
+        r#"[auth.s3_lake]
+type = "s3"
+region = "us-east-1"
+endpoint = "http://{addr}"
+url_style = "path"
+access_key_id.literal = "test-ak"
+secret_access_key.literal = "test-sk"
+
+[catalogs.lake]
+type = "{catalog_type}"
+uri = "s3://{BUCKET}/warehouse"
+auth = "s3_lake"
+read_only = {read_only}
+"#
+    )
+}
+
+fn collect_rows(output: SqlOutput) -> Vec<Vec<ScalarValue>> {
+    match output {
+        SqlOutput::Rows { batches, .. } => {
+            let mut rows = Vec::new();
+            for batch in batches {
+                for r in 0..batch.num_rows {
+                    let row = (0..batch.columns.len())
+                        .map(|c| batch.column(c).get_scalar(r))
+                        .collect();
+                    rows.push(row);
+                }
+            }
+            rows
+        }
+        other => panic!("expected row output, got {other:?}"),
+    }
+}
+
+fn query_rows(ctx: &mut SessionContext, sql: &str) -> Vec<Vec<ScalarValue>> {
+    collect_rows(ctx.execute_etl_sql(sql).unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn iceberg_s3_sql_end_to_end_lifecycle_time_travel_metadata_diff_optimize() {
+    let state = Arc::new(MockS3Server::new(HashMap::new()));
+    let (addr, shutdown, handle) = common::mock_s3::start(Arc::clone(&state), BUCKET, None).await;
+    let state_check = Arc::clone(&state);
+
+    tokio::task::spawn_blocking(move || {
+        // Verify both `iceberg-s3` and `iceberg_s3` workspace catalog type aliases parse cleanly.
+        let mut alias_ctx = SessionContext::with_config(ExecutionConfig::default().with_num_drivers(1));
+        alias_ctx
+            .apply_workspace_text(&workspace_toml(addr, "iceberg_s3", false), TrustPosture::TrustedHost)
+            .unwrap();
+        let alias_dbs = query_rows(&mut alias_ctx, "SHOW CATALOGS");
+        assert!(
+            alias_dbs
+                .iter()
+                .any(|r| r[0] == ScalarValue::Utf8("lake".into())
+                    && r[1] == ScalarValue::Utf8("iceberg-s3".into())),
+            "{alias_dbs:?}"
+        );
+
+        let mut ctx = SessionContext::with_config(ExecutionConfig::default().with_num_drivers(1));
+        ctx.apply_workspace_text(
+            &workspace_toml(addr, "iceberg-s3", false),
+            TrustPosture::TrustedHost,
+        )
+        .unwrap();
+
+        // Create table + 2 incremental inserts.
+        ctx.execute_etl_sql(
+            "CREATE TABLE lake.analytics.orders (id BIGINT, amount BIGINT) WITH (FORMAT_VERSION = 3)",
+        )
+        .unwrap();
+
+        let schemas = query_rows(&mut ctx, "SHOW SCHEMAS IN lake");
+        assert!(
+            schemas
+                .iter()
+                .any(|r| r[0] == ScalarValue::Utf8("analytics".into())),
+            "{schemas:?}"
+        );
+        let tables = query_rows(&mut ctx, "SHOW TABLES IN lake.analytics");
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0][0], ScalarValue::Utf8("orders".into()));
+
+        ctx.execute_etl_sql("INSERT INTO lake.analytics.orders VALUES (1, 100), (2, 200)")
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        ctx.execute_etl_sql("INSERT INTO lake.analytics.orders VALUES (3, 300), (4, 400)")
+            .unwrap();
+
+        assert_eq!(
+            query_rows(
+                &mut ctx,
+                "SELECT COUNT(*), SUM(amount) FROM lake.analytics.orders"
+            ),
+            vec![vec![ScalarValue::Int64(4), ScalarValue::Int64(1000)]]
+        );
+
+        // COPY query result out to S3 Parquet and verify read-back.
+        ctx.execute_etl_sql(&format!(
+            "COPY (SELECT id, amount FROM lake.analytics.orders ORDER BY id) \
+             TO 's3://{BUCKET}/warehouse/exports/orders.parquet' (FORMAT PARQUET)"
+        ))
+        .unwrap();
+        assert_eq!(
+            query_rows(
+                &mut ctx,
+                &format!(
+                    "SELECT COUNT(*) FROM read_parquet('s3://{BUCKET}/warehouse/exports/orders.parquet')"
+                )
+            ),
+            vec![vec![ScalarValue::Int64(4)]]
+        );
+
+        // 5 Iceberg metadata tables + DESCRIBE.
+        let snaps = query_rows(
+            &mut ctx,
+            "SELECT snapshot_id, CAST(committed_at AS VARCHAR), operation FROM lake.analytics.orders.snapshots ORDER BY committed_at",
+        );
+        assert_eq!(snaps.len(), 2, "{snaps:?}");
+        let ScalarValue::Int64(snap1) = snaps[0][0] else {
+            panic!("expected Int64 snapshot_id");
+        };
+        let ScalarValue::Utf8(ref snap1_ts) = snaps[0][1] else {
+            panic!("expected Utf8 committed_at");
+        };
+        let ScalarValue::Int64(snap2) = snaps[1][0] else {
+            panic!("expected Int64 snapshot_id");
+        };
+        assert_eq!(snaps[0][2], ScalarValue::Utf8("append".into()));
+
+        assert_eq!(
+            query_rows(&mut ctx, "SELECT COUNT(*) FROM lake.analytics.orders.history"),
+            vec![vec![ScalarValue::Int64(2)]]
+        );
+        assert_eq!(
+            query_rows(&mut ctx, "SELECT COUNT(*) FROM lake.analytics.orders.files"),
+            vec![vec![ScalarValue::Int64(2)]]
+        );
+        assert_eq!(
+            query_rows(&mut ctx, "SELECT COUNT(*) FROM lake.analytics.orders.manifests"),
+            vec![vec![ScalarValue::Int64(2)]]
+        );
+        assert_eq!(
+            query_rows(
+                &mut ctx,
+                "SELECT SUM(record_count), SUM(file_count) FROM lake.analytics.orders.partitions"
+            ),
+            vec![vec![ScalarValue::Int64(4), ScalarValue::Int64(2)]]
+        );
+        assert!(!query_rows(&mut ctx, "DESCRIBE lake.analytics.orders.snapshots").is_empty());
+
+        // Time travel: FOR VERSION AS OF and FOR TIMESTAMP AS OF.
+        assert_eq!(
+            query_rows(
+                &mut ctx,
+                &format!(
+                    "SELECT COUNT(*), SUM(amount) FROM lake.analytics.orders FOR VERSION AS OF {snap1}"
+                )
+            ),
+            vec![vec![ScalarValue::Int64(2), ScalarValue::Int64(300)]]
+        );
+        assert_eq!(
+            query_rows(
+                &mut ctx,
+                &format!(
+                    "SELECT COUNT(*), SUM(amount) FROM lake.analytics.orders FOR TIMESTAMP AS OF '{snap1_ts}'"
+                )
+            ),
+            vec![vec![ScalarValue::Int64(2), ScalarValue::Int64(300)]]
+        );
+
+        // Incremental snapshot diff via named catalog table.
+        assert_eq!(
+            query_rows(
+                &mut ctx,
+                &format!(
+                    "SELECT _weight, id, amount FROM iceberg_diff('lake.analytics.orders', {snap1}, {snap2}) ORDER BY id"
+                )
+            ),
+            vec![
+                vec![
+                    ScalarValue::Int64(1),
+                    ScalarValue::Int64(3),
+                    ScalarValue::Int64(300),
+                ],
+                vec![
+                    ScalarValue::Int64(1),
+                    ScalarValue::Int64(4),
+                    ScalarValue::Int64(400),
+                ],
+            ]
+        );
+
+        // OPTIMIZE TABLE compacts 2 small files -> 1 file and commits via S3-CAS pointer.
+        let opt_rows = query_rows(
+            &mut ctx,
+            "OPTIMIZE TABLE lake.analytics.orders (TARGET_FILE_SIZE_MB = 1)",
+        );
+        assert_eq!(opt_rows.len(), 1);
+        assert_eq!(opt_rows[0][2], ScalarValue::Int64(2)); // files_before
+        assert_eq!(opt_rows[0][3], ScalarValue::Int64(1)); // files_after
+
+        assert_eq!(
+            query_rows(
+                &mut ctx,
+                "SELECT COUNT(*), SUM(amount) FROM lake.analytics.orders"
+            ),
+            vec![vec![ScalarValue::Int64(4), ScalarValue::Int64(1000)]]
+        );
+        assert_eq!(
+            query_rows(&mut ctx, "SELECT COUNT(*) FROM lake.analytics.orders.files"),
+            vec![vec![ScalarValue::Int64(1)]]
+        );
+        assert_eq!(
+            query_rows(&mut ctx, "SELECT COUNT(*) FROM lake.analytics.orders.snapshots"),
+            vec![vec![ScalarValue::Int64(3)]]
+        );
+
+        // CREATE OR REPLACE TABLE atomically advances the existing table pointer.
+        ctx.execute_etl_sql(
+            "CREATE OR REPLACE TABLE lake.analytics.orders AS SELECT CAST(99 AS BIGINT) AS id, CAST(999 AS BIGINT) AS amount",
+        )
+        .unwrap();
+        assert_eq!(
+            query_rows(
+                &mut ctx,
+                "SELECT id, amount FROM lake.analytics.orders"
+            ),
+            vec![vec![ScalarValue::Int64(99), ScalarValue::Int64(999)]]
+        );
+
+        // DROP TABLE PURGE removes pointer & table files cleanly.
+        ctx.execute_etl_sql("DROP TABLE lake.analytics.orders PURGE")
+            .unwrap();
+        assert!(query_rows(&mut ctx, "SHOW TABLES IN lake.analytics").is_empty());
+        ctx.execute_etl_sql("DROP TABLE IF EXISTS lake.analytics.orders")
+            .unwrap();
+        assert!(
+            state_check
+                .keys_with_prefix("warehouse/analytics/orders/")
+                .is_empty()
+        );
+        assert!(state_check.if_none_match_requests.load(Ordering::Relaxed) > 0);
+        assert!(state_check.if_match_requests.load(Ordering::Relaxed) >= 4);
+    })
+    .await
+    .unwrap();
+
+    shutdown.request_shutdown();
+    let _ = handle.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn iceberg_s3_concurrent_sql_writers_cas_conflict_and_retry() {
+    let state = Arc::new(MockS3Server::new(HashMap::new()));
+    let (addr, shutdown, handle) = common::mock_s3::start(Arc::clone(&state), BUCKET, None).await;
+    let state_check = Arc::clone(&state);
+
+    let ws = workspace_toml(addr, "iceberg-s3", false);
+
+    // Phase 1: Deterministic concurrent CAS conflict via RequestGate pausing Writer 1's pointer
+    // PUT.
+    let mut setup_ctx = SessionContext::with_config(ExecutionConfig::default().with_num_drivers(1));
+    setup_ctx
+        .apply_workspace_text(&ws, TrustPosture::TrustedHost)
+        .unwrap();
+    setup_ctx
+        .execute_etl_sql(
+            "CREATE TABLE lake.concurrent.events (worker BIGINT, seq BIGINT) WITH (FORMAT_VERSION = 3)",
+        )
+        .unwrap();
+    drop(setup_ctx);
+
+    let gate = state.pause_next("PUT", "warehouse/_catalog/tables/concurrent/events.json");
+    let ws1 = ws.clone();
+    let w1 = tokio::task::spawn_blocking(move || {
+        let mut ctx = SessionContext::with_config(ExecutionConfig::default().with_num_drivers(1));
+        ctx.apply_workspace_text(&ws1, TrustPosture::TrustedHost)
+            .unwrap();
+        ctx.execute_etl_sql("INSERT INTO lake.concurrent.events VALUES (1, 1)")
+    });
+
+    // Wait until Writer 1 is paused right on its conditional If-Match pointer PUT.
+    gate.wait().await;
+
+    // Writer 2 commits while Writer 1 is paused, advancing the pointer ETag.
+    let ws2 = ws.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut ctx = SessionContext::with_config(ExecutionConfig::default().with_num_drivers(1));
+        ctx.apply_workspace_text(&ws2, TrustPosture::TrustedHost)
+            .unwrap();
+        ctx.execute_etl_sql("INSERT INTO lake.concurrent.events VALUES (2, 1)")
+            .unwrap();
+    })
+    .await
+    .unwrap();
+
+    // Release Writer 1: its stale If-Match must fail with 412 -> ErrorCode::CasConflict and clean
+    // up its orphan metadata JSON.
+    gate.release.set();
+    let w1_err = w1.await.unwrap().unwrap_err();
+    assert_eq!(w1_err.code, ErrorCode::CasConflict);
+    assert!(state_check.if_match_conflicts.load(Ordering::Relaxed) >= 1);
+    assert_eq!(
+        state_check
+            .keys_with_prefix("warehouse/concurrent/events/metadata/v")
+            .len(),
+        2 // v1 (create) + v2 (writer 2); writer 1's orphan metadata JSON was deleted
+    );
+
+    // Phase 2: 4 concurrent SQL writers racing with retry on CasConflict -> 0 lost writes.
+    let ws_race = ws.clone();
+    tokio::task::spawn_blocking(move || {
+        const WRITERS: usize = 4;
+        const BATCHES: usize = 2;
+        let barrier = Barrier::new(WRITERS);
+
+        std::thread::scope(|s| {
+            let mut threads = Vec::with_capacity(WRITERS);
+            for worker in 0..WRITERS {
+                let ws_w = ws_race.clone();
+                let barrier = &barrier;
+                threads.push(s.spawn(move || {
+                    let mut ctx =
+                        SessionContext::with_config(ExecutionConfig::default().with_num_drivers(1));
+                    ctx.apply_workspace_text(&ws_w, TrustPosture::TrustedHost)
+                        .unwrap();
+                    barrier.wait();
+                    for batch in 0..BATCHES {
+                        let sql = format!(
+                            "INSERT INTO lake.concurrent.events VALUES ({}, {})",
+                            (worker + 10) as i64,
+                            batch as i64
+                        );
+                        let mut attempts = 0usize;
+                        loop {
+                            match ctx.execute_etl_sql(&sql) {
+                                Ok(_) => break,
+                                Err(err) if err.code == ErrorCode::CasConflict => {
+                                    attempts += 1;
+                                    assert!(attempts < 64, "exceeded SQL CAS retry budget");
+                                }
+                                Err(err) => panic!("unexpected SQL error: {err}"),
+                            }
+                        }
+                    }
+                }));
+            }
+            for t in threads {
+                t.join().unwrap();
+            }
+        });
+
+        let mut verify =
+            SessionContext::with_config(ExecutionConfig::default().with_num_drivers(1));
+        verify
+            .apply_workspace_text(&ws_race, TrustPosture::TrustedHost)
+            .unwrap();
+        assert_eq!(
+            query_rows(&mut verify, "SELECT COUNT(*) FROM lake.concurrent.events"),
+            vec![vec![ScalarValue::Int64(1 + (WRITERS * BATCHES) as i64)]]
+        );
+        // 1 initial + 1 from phase 1 + 8 from phase 2 = 10 metadata files, 0 orphans.
+        assert_eq!(
+            state_check
+                .keys_with_prefix("warehouse/concurrent/events/metadata/v")
+                .len(),
+            10
+        );
+    })
+    .await
+    .unwrap();
+
+    shutdown.request_shutdown();
+    let _ = handle.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn iceberg_s3_control_plane_e2e_and_read_only_guard() {
+    let state = Arc::new(MockS3Server::new(HashMap::new()));
+    let (addr, shutdown, handle) = common::mock_s3::start(Arc::clone(&state), BUCKET, None).await;
+
+    tokio::task::spawn_blocking(move || {
+        let ws = workspace_toml(addr, "iceberg-s3", false);
+        let spec = goose_io::workspace::WorkspaceSpec::parse(&ws).unwrap();
+        let control = ControlPlane::new(ControlPlaneConfig::default());
+        control
+            .apply_workspace(&spec, TrustPosture::TrustedHost)
+            .unwrap();
+
+        control
+            .execute_sql(
+                "CREATE TABLE lake.sales.items (id BIGINT, qty BIGINT) WITH (FORMAT_VERSION = 3)",
+                None,
+            )
+            .unwrap();
+        control
+            .execute_sql("INSERT INTO lake.sales.items VALUES (1, 10)", None)
+            .unwrap();
+        control
+            .execute_sql("INSERT INTO lake.sales.items VALUES (2, 20)", None)
+            .unwrap();
+
+        let (record, report) = control.describe_catalog_table("lake.sales.items").unwrap();
+        assert_eq!(record.kind, TableKind::IcebergS3);
+        assert_eq!(report.file_count, 2);
+
+        let resp = control
+            .execute_sql("SELECT COUNT(*), SUM(qty) FROM lake.sales.items", None)
+            .unwrap();
+        assert_eq!(resp.total_rows, 1);
+
+        let mut opt = OptimizeOptions::default();
+        opt.data_config.min_input_files = 2;
+        opt.data_config.target_file_size_bytes = 1024 * 1024;
+        let counts = control.optimize_table("lake.sales.items", &opt).unwrap();
+        assert_eq!(counts.files_before, 2);
+        assert_eq!(counts.files_after, 1);
+
+        // Read-only iceberg-s3 mount rejects writes and OPTIMIZE.
+        let ro_ws = workspace_toml(addr, "iceberg-s3", true);
+        let ro_spec = goose_io::workspace::WorkspaceSpec::parse(&ro_ws).unwrap();
+        let ro_control = ControlPlane::new(ControlPlaneConfig::default());
+        ro_control
+            .apply_workspace(&ro_spec, TrustPosture::TrustedHost)
+            .unwrap();
+        assert_eq!(
+            ro_control
+                .execute_sql("SELECT COUNT(*) FROM lake.sales.items", None)
+                .unwrap()
+                .total_rows,
+            1
+        );
+        assert!(
+            ro_control
+                .execute_sql("INSERT INTO lake.sales.items VALUES (3, 30)", None)
+                .is_err()
+        );
+        assert!(ro_control.optimize_table("lake.sales.items", &opt).is_err());
+    })
+    .await
+    .unwrap();
+
+    shutdown.request_shutdown();
+    let _ = handle.await;
+}

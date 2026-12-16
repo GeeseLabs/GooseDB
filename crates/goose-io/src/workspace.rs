@@ -276,6 +276,22 @@ pub enum CatalogSpec {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         write_roles: Vec<String>,
     },
+    #[serde(rename = "iceberg-s3", alias = "iceberg_s3")]
+    IcebergS3 {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        uri: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        auth: Option<String>,
+        #[serde(default = "read_only_default")]
+        read_only: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        limits: Option<SourceLimits>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allow_roles: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        write_roles: Vec<String>,
+    },
     Directory {
         #[serde(skip_serializing_if = "Option::is_none")]
         description: Option<String>,
@@ -338,6 +354,7 @@ impl CatalogSpec {
         match self {
             Self::IcebergRest { allow_roles, .. }
             | Self::Iceberg { allow_roles, .. }
+            | Self::IcebergS3 { allow_roles, .. }
             | Self::Directory { allow_roles, .. }
             | Self::Plugin { allow_roles, .. } => allow_roles,
             Self::Sample { .. } | Self::Remote { .. } => &[],
@@ -348,6 +365,7 @@ impl CatalogSpec {
         match self {
             Self::IcebergRest { write_roles, .. }
             | Self::Iceberg { write_roles, .. }
+            | Self::IcebergS3 { write_roles, .. }
             | Self::Directory { write_roles, .. }
             | Self::Plugin { write_roles, .. } => write_roles,
             Self::Sample { .. } | Self::Remote { .. } => &[],
@@ -501,6 +519,7 @@ impl CatalogSpec {
             MountKind::Directory => "directory",
             MountKind::IcebergDirectory => "iceberg",
             MountKind::IcebergRest => "iceberg_rest",
+            MountKind::IcebergS3 => "iceberg-s3",
             MountKind::Sample => {
                 let sample = goose_sample::SampleMountSpec::from_uri(&uri)?;
                 return Ok(Self::Sample {
@@ -554,6 +573,11 @@ impl WorkspaceSpec {
         };
         for catalog in self.catalogs.values() {
             if let CatalogSpec::Iceberg {
+                uri,
+                limits: Some(limits),
+                ..
+            }
+            | CatalogSpec::IcebergS3 {
                 uri,
                 limits: Some(limits),
                 ..

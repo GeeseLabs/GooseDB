@@ -26,6 +26,7 @@ mod external_spill_e2e;
 mod format_spi_e2e;
 mod gateway_drain_and_s2z_e2e;
 mod iceberg_compaction_e2e;
+mod iceberg_s3_e2e;
 mod jobs_http;
 mod open_data_lakehouse_e2e;
 mod pool_routing_e2e;

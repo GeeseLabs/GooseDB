@@ -64,6 +64,18 @@ pub fn plan_data_compaction_location(
     plan_with_backend(&backend, PathBuf::from(&base_uri), Some(base_uri), config)
 }
 
+/// Plans data compaction for a table managed by an `iceberg-s3` catalog.
+pub fn plan_data_compaction_s3_cas(
+    location: &str,
+    target: &crate::iceberg::s3_cas_catalog::S3CasTableTarget,
+    config: &DataCompactionConfig,
+    credentials: &StorageCredentials,
+) -> exn::Result<DataCompactionPlan, IoError> {
+    let base_uri = location.trim_end_matches('/').to_owned();
+    let backend = CompactBackend::from_s3_cas(&base_uri, target, credentials)?;
+    plan_with_backend(&backend, PathBuf::from(&base_uri), Some(base_uri), config)
+}
+
 fn plan_with_backend(
     backend: &CompactBackend,
     table_dir: PathBuf,
@@ -78,6 +90,7 @@ fn plan_with_backend(
             write_options,
             table_dir,
             table_location,
+            base_metadata_location: Some(loaded_table.prev_meta_uri),
             base_snapshot_id: -1,
             base_metadata_version: loaded_table.prev_ver,
             format_version: meta.format_version as u8,
@@ -221,6 +234,7 @@ fn plan_with_backend(
         write_options,
         table_dir,
         table_location,
+        base_metadata_location: Some(loaded_table.prev_meta_uri),
         base_snapshot_id: snapshot.snapshot_id,
         base_metadata_version: loaded_table.prev_ver,
         format_version: meta.format_version as u8,

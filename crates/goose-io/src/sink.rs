@@ -126,8 +126,21 @@ fn default_format_version() -> u8 {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(
+    remote = "goose_ir::plan::IcebergCatalogKind",
+    rename_all = "kebab-case"
+)]
+enum IcebergCatalogKindDef {
+    Directory,
+    #[serde(rename = "iceberg-s3", alias = "s3-cas", alias = "iceberg_s3")]
+    S3Cas,
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(remote = "goose_ir::plan::IcebergCatalogWrite")]
 struct IcebergCatalogWriteFields {
+    #[serde(default, with = "IcebergCatalogKindDef")]
+    kind: goose_ir::plan::IcebergCatalogKind,
     warehouse: String,
     namespace: Vec<String>,
     name: String,

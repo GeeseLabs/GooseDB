@@ -1329,16 +1329,16 @@ impl OpenDalObjectStore {
         Ok(())
     }
 
-    async fn run_write_op<F, Fut>(
+    async fn run_write_op<T, F, Fut>(
         &self,
         key: &str,
         bytes: u64,
         http_direct_err: impl FnOnce() -> String,
         action: F,
-    ) -> exn::Result<(), IoError>
+    ) -> exn::Result<T, IoError>
     where
         F: FnOnce(Operator, ParsedLocation) -> Fut,
-        Fut: std::future::Future<Output = exn::Result<(), IoError>>,
+        Fut: std::future::Future<Output = exn::Result<T, IoError>>,
     {
         self.credentials.location_policy().check_write_path(key)?;
         let _invalidate = InvalidateCacheLease::Object(key);
@@ -1504,6 +1504,139 @@ impl OpenDalObjectStore {
                     .await
                     .map_err(|error| map_opendal_error(error, "write_if_match", key))?;
                 Ok(())
+            },
+        )
+        .await
+    }
+
+    /// Reads an object paired with its consistent ETag, returning `Ok(None)` when absent.
+    pub(crate) async fn read_with_etag(
+        &self,
+        key: &str,
+    ) -> exn::Result<Option<(String, Bytes)>, IoError> {
+        for _ in 0..4 {
+            let Some(etag) = self.write_etag(key).await? else {
+                return Ok(None);
+            };
+            match self.read_if_match(key, &etag).await {
+                Ok(bytes) => return Ok(Some((etag, bytes))),
+                Err(error) if error.code == ErrorCode::TableNotFound => return Ok(None),
+                Err(error) if error.code == ErrorCode::CasConflict => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        exn::bail!(IoError::cas_conflict(format!(
+            "Concurrent updates prevented reading a consistent ETag snapshot of '{}'",
+            redact_uri(key)
+        )))
+    }
+
+    /// Conditionally creates an object (`If-None-Match: *`) and returns its new ETag,
+    /// or `Ok(None)` when the precondition fails.
+    pub(crate) async fn write_if_not_exists_returning_etag(
+        &self,
+        key: &str,
+        data: Vec<u8>,
+    ) -> exn::Result<Option<String>, IoError> {
+        let len = data.len() as u64;
+        self.run_write_op(
+            key,
+            len,
+            || "Conditional object writes require a writable object store URL".to_owned(),
+            |op, parsed| async move {
+                if matches!(parsed.scheme, ParsedScheme::Fs { .. })
+                    || !op.info().capability().write_with_if_not_exists
+                {
+                    exn::bail!(IoError::invalid_sql(
+                        "Conditional ETag object writes require an S3-compatible object store"
+                    ));
+                }
+                match op
+                    .write_with(&parsed.rel_key, data)
+                    .if_not_exists(true)
+                    .await
+                {
+                    Ok(meta) => {
+                        let etag = meta
+                            .etag()
+                            .filter(|tag| !tag.is_empty())
+                            .map(str::to_owned)
+                            .ok_or_else(|| {
+                                IoError::internal(format!(
+                                    "Conditional object write to '{}' returned no ETag",
+                                    redact_uri(key)
+                                ))
+                            })?;
+                        Ok(Some(etag))
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            opendal::ErrorKind::ConditionNotMatch
+                                | opendal::ErrorKind::AlreadyExists
+                                | opendal::ErrorKind::Conflict
+                        ) =>
+                    {
+                        Ok(None)
+                    }
+                    Err(error) => Err(map_opendal_error(error, "write_if_not_exists", key)),
+                }
+            },
+        )
+        .await
+    }
+
+    /// Conditionally replaces an object (`If-Match: <etag>`) and returns its new ETag,
+    /// or `Ok(None)` when the precondition fails or the object is missing.
+    pub(crate) async fn write_if_match_returning_etag(
+        &self,
+        key: &str,
+        expected_etag: &str,
+        data: Vec<u8>,
+    ) -> exn::Result<Option<String>, IoError> {
+        let len = data.len() as u64;
+        self.run_write_op(
+            key,
+            len,
+            || "Conditional object writes require a writable object store URL".to_owned(),
+            |op, parsed| async move {
+                if matches!(parsed.scheme, ParsedScheme::Fs { .. })
+                    || !op.info().capability().write_with_if_match
+                {
+                    exn::bail!(IoError::invalid_sql(
+                        "Conditional If-Match object writes require an S3-compatible object store"
+                    ));
+                }
+                match op
+                    .write_with(&parsed.rel_key, data)
+                    .if_match(expected_etag)
+                    .await
+                {
+                    Ok(meta) => {
+                        let etag = meta
+                            .etag()
+                            .filter(|tag| !tag.is_empty())
+                            .map(str::to_owned)
+                            .ok_or_else(|| {
+                                IoError::internal(format!(
+                                    "Conditional object write to '{}' returned no ETag",
+                                    redact_uri(key)
+                                ))
+                            })?;
+                        Ok(Some(etag))
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            opendal::ErrorKind::ConditionNotMatch
+                                | opendal::ErrorKind::Conflict
+                                | opendal::ErrorKind::NotFound
+                        ) =>
+                    {
+                        Ok(None)
+                    }
+                    Err(error) => Err(map_opendal_error(error, "write_if_match", key)),
+                }
             },
         )
         .await

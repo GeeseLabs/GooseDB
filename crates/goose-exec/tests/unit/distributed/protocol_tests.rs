@@ -144,6 +144,7 @@ fn catalog_sink_keeps_the_pinned_base_in_the_worker_plan() {
     );
     spec.options.explicit_location = true;
     spec.options.iceberg_catalog = Some(Box::new(goose_ir::plan::IcebergCatalogWrite {
+        kind: goose_ir::plan::IcebergCatalogKind::Directory,
         warehouse: "s3://bucket/lake".into(),
         namespace: vec!["sales".into()],
         name: "t".into(),
@@ -184,6 +185,7 @@ fn iceberg_partition_layout_round_trips_in_worker_plans() {
     ]
     .into();
     spec.options.iceberg_catalog = Some(Box::new(goose_ir::plan::IcebergCatalogWrite {
+        kind: goose_ir::plan::IcebergCatalogKind::Directory,
         warehouse: "lake".into(),
         namespace: vec!["sales".into()],
         name: "out".into(),

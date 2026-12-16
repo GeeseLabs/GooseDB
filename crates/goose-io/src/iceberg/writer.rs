@@ -47,6 +47,7 @@ pub(crate) use self::publish::CommitArtifacts;
 pub(crate) use self::publish::current_timestamp_ms;
 pub(crate) use self::publish::load_existing_metadata_version;
 pub(crate) use self::publish::move_file;
+pub(crate) use self::publish::serialize_iceberg_metadata_json;
 pub(crate) use self::publish::write_metadata_and_hint;
 pub(crate) use self::publish::write_remote_metadata_and_hint;
 pub use self::schema::resolve_existing_iceberg_write_format;
