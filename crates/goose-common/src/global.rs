@@ -235,7 +235,7 @@ fn parse_proc_open_file_limit(raw: &str) -> Option<usize> {
     None
 }
 
-fn parse_cgroup_limit(raw: &str) -> Option<usize> {
+pub(crate) fn parse_cgroup_limit(raw: &str) -> Option<usize> {
     let value = raw.trim().parse::<u64>().ok()?;
     if value == 0 || value >= 1 << 60 {
         return None;
@@ -861,10 +861,4 @@ pub fn sample_bits(counter: u64) -> u64 {
     let x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     let x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     x ^ (x >> 31)
-}
-
-#[doc(hidden)]
-#[cfg(feature = "test-utils")]
-pub fn parse_cgroup_limit_for_test(raw: &str) -> Option<usize> {
-    parse_cgroup_limit(raw)
 }
