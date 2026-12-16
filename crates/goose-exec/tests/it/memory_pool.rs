@@ -2899,3 +2899,147 @@ fn sequential_union_keeps_groups_across_an_affordable_join() {
         assert_eq!(pool.reserved_bytes(), 0);
     }
 }
+
+#[test]
+fn merge_minimum_workspace_pre_reserves_before_reading_run() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use goose_vector::IoError;
+    use goose_vector::SpillFileReader;
+    use goose_vector::SpillFileWriter;
+    use goose_vector::SpillRuntime;
+
+    struct CountingReader {
+        inner: Box<dyn SpillFileReader>,
+        working_bytes_override: usize,
+        read_calls: Arc<AtomicUsize>,
+    }
+
+    impl SpillFileReader for CountingReader {
+        fn num_batches(&self) -> usize {
+            self.inner.num_batches()
+        }
+        fn batch_rows(&self, idx: usize) -> Option<usize> {
+            self.inner.batch_rows(idx)
+        }
+        fn decoded_batch_bytes(&self, idx: usize) -> Option<usize> {
+            self.inner.decoded_batch_bytes(idx)
+        }
+        fn read_working_bytes(&self, _idx: usize) -> Option<usize> {
+            Some(self.working_bytes_override)
+        }
+        fn read_batch(&self, idx: usize) -> exn::Result<RowVector, IoError> {
+            self.read_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.read_batch(idx)
+        }
+    }
+
+    struct CountingWriter {
+        inner: Box<dyn SpillFileWriter>,
+        working_bytes_override: usize,
+        read_calls: Arc<AtomicUsize>,
+    }
+
+    impl SpillFileWriter for CountingWriter {
+        fn retained_bytes(&self) -> usize {
+            self.inner.retained_bytes()
+        }
+        fn write_batch(&mut self, batch: &RowVector) -> exn::Result<u64, IoError> {
+            self.inner.write_batch(batch)
+        }
+        fn write_streaming_batch(&mut self, batch: &RowVector) -> exn::Result<u64, IoError> {
+            self.inner.write_streaming_batch(batch)
+        }
+        fn finish(self: Box<Self>) -> exn::Result<Box<dyn SpillFileReader>, IoError> {
+            let reader = self.inner.finish()?;
+            Ok(Box::new(CountingReader {
+                inner: reader,
+                working_bytes_override: self.working_bytes_override,
+                read_calls: self.read_calls,
+            }))
+        }
+    }
+
+    struct CountingSpillRuntime {
+        inner: goose_io::DiskSpillRuntime,
+        working_bytes_override: usize,
+        read_calls: Arc<AtomicUsize>,
+    }
+
+    impl SpillRuntime for CountingSpillRuntime {
+        fn create_spill_file(&self, tag: &str) -> exn::Result<Box<dyn SpillFileWriter>, IoError> {
+            Ok(Box::new(CountingWriter {
+                inner: self.inner.create_spill_file(tag)?,
+                working_bytes_override: self.working_bytes_override,
+                read_calls: Arc::clone(&self.read_calls),
+            }))
+        }
+        fn bytes_spilled(&self) -> u64 {
+            self.inner.bytes_spilled()
+        }
+        fn files_created(&self) -> u64 {
+            self.inner.files_created()
+        }
+        fn live_bytes(&self) -> u64 {
+            self.inner.live_bytes()
+        }
+    }
+
+    let dir = crate::common::TestDir::new("merge_prereserve");
+    let schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Utf8, false),
+    ]);
+    let mut batches = Vec::new();
+    for chunk in 0..16i64 {
+        let keys: Vec<ScalarValue> = (0..512)
+            .map(|i| ScalarValue::Int64((chunk * 512 + i) * 37 % 4096))
+            .collect();
+        let vals: Vec<ScalarValue> = (0..512)
+            .map(|i| ScalarValue::Utf8(format!("payload_{chunk}_{i:04}_padding_padding")))
+            .collect();
+        batches.push(make_batch(&schema, vec![keys, vals]));
+    }
+    let catalog = memory_catalog("t", &schema, batches);
+    let plan = PhysicalPlan::Sort {
+        input: Box::new(PhysicalPlan::Scan {
+            spec: TableScanSpec::new("t", schema.clone()),
+        }),
+        exprs: vec![SortExpr::new(col("k"), true, false)],
+    };
+
+    let read_calls = Arc::new(AtomicUsize::new(0));
+    let pool = MemoryPool::new(512 * 1024);
+    // Report a working-bytes requirement larger than the 512 KiB pool so merge cursor
+    // pre-reservation MUST reject before issuing any `read_batch` allocation.
+    let runtime = Arc::new(CountingSpillRuntime {
+        inner: goose_io::DiskSpillRuntime::new(dir.path()),
+        working_bytes_override: 1024 * 1024,
+        read_calls: Arc::clone(&read_calls),
+    });
+    let config = ExecutionConfig {
+        num_drivers: 1,
+        batch_size: 256,
+        morsel_size: 512,
+        memory_limit_bytes: Some(512 * 1024),
+        ..ExecutionConfig::default()
+    };
+    let ctx = ExecutionContext::local(&config, &catalog)
+        .with_memory_pool(pool.clone())
+        .with_spill_runtime(runtime.clone());
+
+    let err = execute_physical_plan(&plan, &ctx)
+        .expect_err("oversized merge cursor working bytes must fail with MemoryLimitExceeded");
+    assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+    assert!(
+        runtime.files_created() > 0,
+        "sort must spill runs before merge cursor pre-reservation triggers"
+    );
+    assert_eq!(
+        read_calls.load(Ordering::SeqCst),
+        0,
+        "merge cursor must pre-reserve working memory BEFORE calling read_batch"
+    );
+    assert_eq!(pool.reserved_bytes(), 0);
+}
