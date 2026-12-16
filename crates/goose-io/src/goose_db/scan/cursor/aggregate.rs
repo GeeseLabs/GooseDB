@@ -30,16 +30,11 @@ use goose_vector::SelectivityVector;
 use goose_vector::Vector;
 
 use super::GooseMorselCursor;
-use super::PayloadSlotData;
 use super::V2ColMeta;
 use crate::IoError;
-use crate::goose_db::paged::PageCodec;
 use crate::goose_db::paged::PageDecodeScratch;
-use crate::goose_db::paged::PageEncoding;
 use crate::goose_db::paged::V2StripeDecomp;
 use crate::goose_db::scan::GoosePushedAggPlan;
-use crate::goose_db::scan::packed_exec::PackedColPage;
-use crate::goose_db::scan::packed_exec::try_update_packed_agg_on_page;
 
 pub(super) const WIDE_DECIMAL_RADIX: i128 = 10_000_000_000_000_000_000;
 
@@ -182,11 +177,6 @@ impl GooseMorselCursor {
             .pop()
             .unwrap_or_else(|| (PageDecodeScratch::new(), V2StripeDecomp::new()));
 
-        let col_count = self.columns.len();
-        let mut decomp_bufs: Vec<Vec<u8>> = (0..col_count).map(|_| Vec::new()).collect();
-        let mut has_decomp: Vec<bool> = vec![false; col_count];
-        let mut aux_i64: Vec<i64> = Vec::new();
-
         let active_pages = std::mem::take(&mut self.active_pages);
         for (slot, (p_idx, sel, mut decoded_cols)) in active_pages.into_iter().enumerate() {
             let (_, p_rows) = self.page_row_starts[p_idx];
@@ -194,131 +184,23 @@ impl GooseMorselCursor {
             if active_cnt == 0 {
                 continue;
             }
-            has_decomp.fill(false);
-
-            // Decompress full-page candidates once into reusable scratch (or borrow zero-copy when
-            // `PageCodec::None`) so packed aggregate kernels execute with zero Vector allocations.
-            for &col_idx in payload_cols {
-                let needs_values = plan.aggs.iter().any(|spec| match spec.op {
-                    ScanAggOp::CountStar => false,
-                    ScanAggOp::CountCol { output_slot } => output_slot == col_idx && sel.is_some(),
-                    ScanAggOp::SumCol { output_slot }
-                    | ScanAggOp::MinCol { output_slot }
-                    | ScanAggOp::MaxCol { output_slot } => output_slot == col_idx,
-                    ScanAggOp::SumAdjustedProduct {
-                        left_slot,
-                        right_slot,
-                        ..
-                    } => left_slot == col_idx || right_slot == col_idx,
-                });
-                if !needs_values || decoded_cols[col_idx].is_some() {
-                    continue;
-                }
-                let orig_nullable = self.morsel.schema.field(col_idx).nullable;
-                let Some(meta) = self.col_metas[col_idx].as_mut() else {
-                    continue;
-                };
-                let entry = &meta.shared.index.pages[p_idx];
-                if entry.encoding == PageEncoding::SubBlocks
-                    || (!orig_nullable && entry.null_count > 0)
-                {
-                    continue;
-                }
-                let bytes = match self.payload_raw[col_idx]
-                    .as_ref()
-                    .and_then(|slots| slots.get(slot))
-                {
-                    Some(PayloadSlotData::FullPage(bytes)) => bytes,
-                    Some(PayloadSlotData::Decompressed(_)) => {
-                        has_decomp[col_idx] = true;
-                        continue;
-                    }
-                    _ => continue,
-                };
-                if crc32fast::hash(bytes) != entry.crc32 {
-                    self.morsel.source_ctx.scratch_pool.lock().push(pooled);
-                    exn::bail!(IoError::data_corruption("Invalid Goose page checksum"));
-                }
-                if entry.codec == PageCodec::None {
-                    if bytes.len() != entry.uncompressed_len as usize {
-                        self.morsel.source_ctx.scratch_pool.lock().push(pooled);
-                        exn::bail!(IoError::data_corruption(
-                            "Uncompressed Goose page length mismatch"
-                        ));
-                    }
-                    has_decomp[col_idx] = true;
-                } else {
-                    let raw = meta.decomp.decompress(
-                        bytes,
-                        entry.uncompressed_len as usize,
-                        entry.codec,
-                        &mut pooled.1,
-                    )?;
-                    decomp_bufs[col_idx].clear();
-                    decomp_bufs[col_idx].extend_from_slice(raw);
-                    has_decomp[col_idx] = true;
-                }
-            }
 
             let mut agg_handled = vec![false; num_aggs];
-            {
-                let mut packed_pages: Vec<Option<PackedColPage<'_>>> =
-                    Vec::with_capacity(col_count);
-                for col_idx in 0..col_count {
-                    if !has_decomp[col_idx] {
-                        packed_pages.push(None);
-                        continue;
-                    }
-                    let meta = self.col_metas[col_idx].as_ref().expect("col meta");
-                    let entry = &meta.shared.index.pages[p_idx];
-                    let raw_slice: &[u8] =
-                        match self.payload_raw[col_idx].as_ref().and_then(|s| s.get(slot)) {
-                            Some(PayloadSlotData::Decompressed(raw)) => raw.as_ref(),
-                            Some(PayloadSlotData::FullPage(bytes))
-                                if entry.codec == PageCodec::None =>
-                            {
-                                bytes.as_ref()
-                            }
-                            _ => decomp_bufs[col_idx].as_slice(),
-                        };
-                    packed_pages.push(Some(PackedColPage {
-                        raw: raw_slice,
-                        index: &meta.shared.index,
-                        page_idx: p_idx,
-                        data_type: &self.morsel.schema.field(col_idx).data_type,
-                        narrow_decimal_i64: meta.shared.narrow_decimal_i64,
-                        dict: meta.shared.dict.as_deref(),
-                    }));
+            for (agg_i, spec) in plan.aggs.iter().enumerate() {
+                if matches!(spec.op, ScanAggOp::CountStar) {
+                    counts[agg_i] += active_cnt as u64;
+                    agg_handled[agg_i] = true;
+                    continue;
                 }
-
-                for (agg_i, spec) in plan.aggs.iter().enumerate() {
-                    if matches!(spec.op, ScanAggOp::CountStar) {
-                        counts[agg_i] += active_cnt as u64;
+                if matches!(spec.op, ScanAggOp::CountCol { .. }) && sel.is_none() {
+                    let ScanAggOp::CountCol { output_slot } = spec.op else {
+                        unreachable!()
+                    };
+                    if let Some(meta) = self.col_metas[output_slot].as_ref() {
+                        let entry = &meta.shared.index.pages[p_idx];
+                        counts[agg_i] += u64::from(entry.num_rows.saturating_sub(entry.null_count));
                         agg_handled[agg_i] = true;
                         continue;
-                    }
-                    if matches!(spec.op, ScanAggOp::CountCol { .. }) && sel.is_none() {
-                        let ScanAggOp::CountCol { output_slot } = spec.op else {
-                            unreachable!()
-                        };
-                        if let Some(meta) = self.col_metas[output_slot].as_ref() {
-                            let entry = &meta.shared.index.pages[p_idx];
-                            counts[agg_i] +=
-                                u64::from(entry.num_rows.saturating_sub(entry.null_count));
-                            agg_handled[agg_i] = true;
-                            continue;
-                        }
-                    }
-                    if try_update_packed_agg_on_page(
-                        spec,
-                        sel.as_ref(),
-                        &packed_pages,
-                        &mut pooled.0,
-                        &mut aux_i64,
-                        &mut counts[agg_i],
-                        &mut vals[agg_i],
-                    )? {
-                        agg_handled[agg_i] = true;
                     }
                 }
             }
