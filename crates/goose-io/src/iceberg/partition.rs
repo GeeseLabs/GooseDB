@@ -20,11 +20,11 @@ use goose_ir::civil_from_days;
 
 use crate::IoError;
 
-pub(crate) const MICROS_PER_DAY: i64 = 86_400_000_000;
+pub const MICROS_PER_DAY: i64 = 86_400_000_000;
 pub(crate) const MICROS_PER_HOUR: i64 = 3_600_000_000;
 
 /// The spec has been validated against the source schema before processing rows.
-pub(crate) fn transform_value(
+pub fn transform_value(
     transform: PartitionTransform,
     value: ScalarValue,
 ) -> exn::Result<ScalarValue, IoError> {
@@ -107,7 +107,7 @@ pub(crate) fn transform_value(
     })
 }
 
-pub(super) fn partition_hash(value: &ScalarValue) -> Option<u32> {
+pub(crate) fn partition_hash(value: &ScalarValue) -> Option<u32> {
     use goose_iceberg_spec::transform::murmur3;
     let hash = match value {
         ScalarValue::Int32(value) | ScalarValue::Date32(value) => {
@@ -162,86 +162,5 @@ pub(crate) mod serde_fields {
                 })
             })
             .collect()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use goose_ir::parse_date32;
-    use goose_ir::types::parse_iso_timestamp_micros;
-
-    use super::*;
-
-    #[test]
-    fn partition_hash_matches_iceberg_appendix_b() {
-        let day = parse_date32("2017-11-16").unwrap();
-        let time = parse_iso_timestamp_micros("2017-11-16T22:31:08").unwrap();
-        for (value, expected) in [
-            (ScalarValue::Int32(34), 2_017_239_379),
-            (ScalarValue::Int64(34), 2_017_239_379),
-            (ScalarValue::Decimal128(1420, 4, 2), -500_754_589),
-            (ScalarValue::Date32(day), -653_330_422),
-            (ScalarValue::Int64(81_068_000_000), -662_762_989), // 22:31:08
-            (ScalarValue::TimestampMicros(time), -2_047_944_441),
-            (ScalarValue::TimestampMicros(time + 1), -1_207_196_810),
-            (ScalarValue::Utf8("iceberg".into()), 1_210_000_089),
-            (ScalarValue::Binary(vec![0, 1, 2, 3]), -188_683_207),
-        ] {
-            assert_eq!(partition_hash(&value), Some(expected as u32), "{value:?}");
-            assert_eq!(
-                transform_value(PartitionTransform::Bucket(31), value).unwrap(),
-                ScalarValue::Int32((expected & i32::MAX) % 31),
-            );
-        }
-    }
-
-    #[test]
-    fn truncate_at_integer_limits_never_wraps() {
-        for value in [ScalarValue::Int32(i32::MIN), ScalarValue::Int64(i64::MIN)] {
-            assert_eq!(
-                transform_value(PartitionTransform::Truncate(2), value.clone()).unwrap(),
-                value
-            );
-            assert_eq!(
-                transform_value(PartitionTransform::Truncate(10), value)
-                    .unwrap_err()
-                    .code,
-                goose_ir::ErrorCode::Overflow
-            );
-        }
-        assert_eq!(
-            transform_value(
-                PartitionTransform::Truncate(10),
-                ScalarValue::Decimal128(-999, 3, 2)
-            )
-            .unwrap_err()
-            .code,
-            goose_ir::ErrorCode::Overflow
-        );
-    }
-
-    #[test]
-    fn temporal_offsets_floor_before_the_epoch() {
-        for (timestamp, month, day) in [
-            (-MICROS_PER_DAY - 1, -1, -2),
-            (-1, -1, -1),
-            (0, 0, 0),
-            (31 * MICROS_PER_DAY, 1, 31),
-            (-366 * MICROS_PER_DAY, -13, -366),
-        ] {
-            for input in [
-                ScalarValue::TimestampMicros(timestamp),
-                ScalarValue::Date32(day),
-            ] {
-                assert_eq!(
-                    transform_value(PartitionTransform::Month, input.clone()).unwrap(),
-                    ScalarValue::Int32(month)
-                );
-                assert_eq!(
-                    transform_value(PartitionTransform::Day, input).unwrap(),
-                    ScalarValue::Date32(day)
-                );
-            }
-        }
     }
 }

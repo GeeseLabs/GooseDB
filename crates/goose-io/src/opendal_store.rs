@@ -79,7 +79,7 @@ pub fn redact_storage_error(text: &str) -> String {
     }
 }
 
-fn service_detail(text: &str) -> String {
+pub(crate) fn service_detail(text: &str) -> String {
     #[derive(Default, serde::Deserialize)]
     #[serde(default, rename_all = "PascalCase")]
     struct XmlError {
@@ -190,7 +190,7 @@ fn parse_content_length(headers: &HeaderMap) -> Option<u64> {
         .and_then(|s| s.parse::<u64>().ok())
 }
 
-fn gcs_config(
+pub(crate) fn gcs_config(
     bucket: &str,
     grant: Option<&ScopedGrant>,
     policy: crate::HttpUrlPolicy,
@@ -212,9 +212,7 @@ fn gcs_config(
 }
 
 mod http_range;
-#[cfg(test)]
-mod tests;
-mod transport;
+pub(crate) mod transport;
 pub(crate) mod uri;
 
 use uri::ParsedLocation;
@@ -467,10 +465,10 @@ pub struct OpenDalObjectStore {
     queue: Arc<crate::io_scheduler::WeightedIoLimiter>,
     pub(crate) slots: Arc<asyncband::semaphore::Semaphore>,
     root_uri: Option<String>,
-    credentials: StorageCredentials,
+    pub(crate) credentials: StorageCredentials,
     client: Client,
     operators: Arc<Mutex<HashMap<OperatorCacheKey, (Operator, Operator)>>>,
-    metrics: Arc<ObjectStoreMetrics>,
+    pub(crate) metrics: Arc<ObjectStoreMetrics>,
     wire_reads: Arc<crate::object_store::WireReads>,
 }
 
@@ -975,7 +973,10 @@ impl OpenDalObjectStore {
         }
     }
 
-    async fn http_direct_head(&self, url: &str) -> exn::Result<(u64, Option<u64>), IoError> {
+    pub(crate) async fn http_direct_head(
+        &self,
+        url: &str,
+    ) -> exn::Result<(u64, Option<u64>), IoError> {
         let request = self
             .http_scan_client()
             .head(url)

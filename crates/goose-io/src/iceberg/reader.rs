@@ -12,19 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod deletes;
-mod evolution;
-mod goose_file;
-#[cfg(test)]
-mod goose_tests;
+pub(crate) mod deletes;
+pub(crate) mod evolution;
+pub(crate) mod goose_file;
 mod local_prefetch;
 mod morsel;
-mod partition;
+pub(crate) mod partition;
 mod planning;
 mod prefetch;
 mod statistics;
-#[cfg(test)]
-mod tests;
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -108,7 +104,7 @@ struct PrunedManifestScan<'a> {
 
 struct IcebergOpenContext {
     name: String,
-    table_dir: PathBuf,
+    pub(crate) table_dir: PathBuf,
     metadata: IcebergTableMetadata,
     snapshot_id: Option<i64>,
     allowed_keys: Option<HashSet<String>>,
@@ -136,16 +132,33 @@ impl IcebergParquetReader {
     }
 }
 
-struct FileOrigin {
-    snapshot_id: Option<i64>,
-    lineage: (Option<i64>, i64),
-}
+pub(crate) mod test_internal {
+    use super::*;
 
-struct ParsedManifest {
-    data: Vec<(TrackedFile, FileOrigin)>,
-    pos_deletes: Vec<TrackedFile>,
-    eq_deletes: Vec<TrackedFile>,
+    pub struct FileOrigin {
+        pub snapshot_id: Option<i64>,
+        pub lineage: (Option<i64>, i64),
+    }
+
+    pub struct ParsedManifest {
+        pub data: Vec<(TrackedFile, FileOrigin)>,
+        pub pos_deletes: Vec<TrackedFile>,
+        pub eq_deletes: Vec<TrackedFile>,
+    }
+
+    #[derive(Clone)]
+    pub struct TrackedFile {
+        pub file: DataFileEntry,
+        pub spec_id: i32,
+        pub sequence_number: i64,
+        // Earlier Goose writers put deletes in a data manifest and left
+        // their partition tuples unset. They still carry explicit data paths.
+        pub legacy_mixed_manifest: bool,
+    }
 }
+pub(crate) use test_internal::FileOrigin;
+pub(crate) use test_internal::ParsedManifest;
+pub(crate) use test_internal::TrackedFile;
 
 fn live_entries(manifest: &ManifestListEntry) -> Option<usize> {
     let added = usize::try_from(manifest.added_files_count).ok()?;
@@ -205,7 +218,7 @@ impl ParquetFooterCache {
             .filter_map(|(key, footer)| Some((key, footer.upgrade()?)))
     }
 
-    #[cfg(test)]
+    #[cfg(feature = "test-utils")]
     fn len(&self) -> usize {
         self.entries
             .values()
@@ -240,38 +253,38 @@ impl ParquetFooterCache {
 }
 
 pub struct IcebergTableSource {
-    metadata_location: Option<String>,
+    pub(crate) metadata_location: Option<String>,
     statistics: Option<statistics::SnapshotStatistics>,
     properties: HashMap<String, String>,
     storage_credentials: crate::credentials::StorageCredentials,
     store: Option<Arc<dyn ObjectStore>>,
     object_store_opts: ObjectStoreScanOptions,
     name: String,
-    table_dir: PathBuf,
-    table_location: String,
+    pub(crate) table_dir: PathBuf,
+    pub(crate) table_location: String,
     table_uuid: Option<Box<str>>,
     format_version: i32,
     current_snapshot_id: Option<i64>,
-    snapshots: Vec<IcebergSnapshot>,
-    active_snapshot_summary: HashMap<String, String>,
+    pub(crate) snapshots: Vec<IcebergSnapshot>,
+    pub(crate) active_snapshot_summary: HashMap<String, String>,
     next_row_id: Option<i64>,
-    schema: Schema,
-    ice_fields: Vec<IcebergField>,
-    all_schemas: Vec<IcebergSchema>,
+    pub(crate) schema: Schema,
+    pub(crate) ice_fields: Vec<IcebergField>,
+    pub(crate) all_schemas: Vec<IcebergSchema>,
     id_to_col_idx: HashMap<i32, usize>,
     name_mapping: Option<Arc<HashMap<String, i32>>>,
     default_spec_id: i32,
-    partition_specs: HashMap<i32, PartitionSpec>,
-    manifest_list: Vec<ManifestListEntry>,
-    data_manifest_indices: Vec<usize>,
-    delete_manifest_indices: Vec<usize>,
+    pub(crate) partition_specs: HashMap<i32, PartitionSpec>,
+    pub(crate) manifest_list: Vec<ManifestListEntry>,
+    pub(crate) data_manifest_indices: Vec<usize>,
+    pub(crate) delete_manifest_indices: Vec<usize>,
     allowed_keys: Option<HashSet<String>>,
-    manifest_cache: RwLock<HashMap<usize, Arc<ParsedManifest>>>,
+    pub(crate) manifest_cache: RwLock<HashMap<usize, Arc<ParsedManifest>>>,
     delete_cache: RwLock<LazyDeleteCache>,
     footer_cache: RwLock<ParquetFooterCache>,
     goose_cache: RwLock<GooseFileCache>,
     resolved_dirs: ResolvedDirs,
-    all_data_files: RwLock<Option<Vec<DataFileEntry>>>,
+    pub(crate) all_data_files: RwLock<Option<Vec<DataFileEntry>>>,
     manifests_loaded: AtomicUsize,
     delete_files_loaded: AtomicUsize,
     footer_reads: AtomicUsize,
@@ -527,7 +540,7 @@ impl IcebergTableSource {
         })
     }
 
-    fn open_local_metadata(
+    pub(crate) fn open_local_metadata(
         name: String,
         table_dir: PathBuf,
         metadata: IcebergTableMetadata,
@@ -954,23 +967,23 @@ impl IcebergTableSource {
         self.next_row_id
     }
 
-    #[cfg(test)]
-    pub(super) fn loaded_manifest_count(&self) -> usize {
+    #[cfg(feature = "test-utils")]
+    pub(crate) fn loaded_manifest_count(&self) -> usize {
         self.manifests_loaded.load(Ordering::Relaxed)
     }
 
-    #[cfg(test)]
-    pub(super) fn loaded_delete_file_count(&self) -> usize {
+    #[cfg(feature = "test-utils")]
+    pub(crate) fn loaded_delete_file_count(&self) -> usize {
         self.delete_files_loaded.load(Ordering::Relaxed)
     }
 
-    #[cfg(test)]
-    pub(super) fn cached_footer_count(&self) -> usize {
+    #[cfg(feature = "test-utils")]
+    pub(crate) fn cached_footer_count(&self) -> usize {
         self.footer_cache.read().len()
     }
 
-    #[cfg(test)]
-    pub(super) fn parquet_footer_reads(&self) -> usize {
+    #[cfg(feature = "test-utils")]
+    pub(crate) fn parquet_footer_reads(&self) -> usize {
         self.footer_reads.load(Ordering::Relaxed)
     }
 
@@ -1085,7 +1098,7 @@ impl IcebergTableSource {
     }
 
     /// Inspects Parquet field IDs and Iceberg temporal logical types from a data file footer.
-    #[cfg(any(test, feature = "test-utils"))]
+    #[cfg(feature = "test-utils")]
     pub fn parquet_column_temporal_types(
         &self,
         raw_file_path: &str,
@@ -1151,7 +1164,7 @@ impl IcebergTableSource {
             .and_then(|entry| (entry.manifest_length > 0).then_some(entry.manifest_length as usize))
     }
 
-    fn load_manifest_cached(
+    pub(crate) fn load_manifest_cached(
         &self,
         manifest_idx: usize,
     ) -> exn::Result<Arc<ParsedManifest>, IoError> {
@@ -1161,7 +1174,7 @@ impl IcebergTableSource {
         self.load_manifest(manifest_idx, expected)
     }
 
-    fn build_parsed_manifest(
+    pub(crate) fn build_parsed_manifest(
         &self,
         manifest_idx: usize,
         entries: Vec<ManifestEntry>,
@@ -1348,7 +1361,7 @@ impl IcebergTableSource {
         }
     }
 
-    pub(super) fn can_prune_manifest(
+    pub(crate) fn can_prune_manifest(
         &self,
         manifest: &ManifestListEntry,
         zone_filters: &[Expr],
@@ -1731,7 +1744,7 @@ impl IcebergTableSource {
             })
     }
 
-    fn manifest_column_stats<'a>(
+    pub(crate) fn manifest_column_stats<'a>(
         &self,
         index: usize,
         files: impl Iterator<Item = &'a DataFileEntry>,
@@ -2474,16 +2487,6 @@ fn derive_local_table_dir(meta_path: &Path, metadata_location: &str) -> PathBuf 
             .unwrap_or(meta_path)
             .to_path_buf()
     }
-}
-
-#[derive(Clone)]
-pub(crate) struct TrackedFile {
-    pub(crate) file: DataFileEntry,
-    pub(crate) spec_id: i32,
-    pub(crate) sequence_number: i64,
-    // Earlier Goose writers put deletes in a data manifest and left
-    // their partition tuples unset. They still carry explicit data paths.
-    pub(crate) legacy_mixed_manifest: bool,
 }
 
 pub(crate) fn pos_delete_applies(delete: &TrackedFile, data: &TrackedFile) -> bool {

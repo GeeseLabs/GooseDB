@@ -74,10 +74,14 @@ pub mod table_source;
 pub mod text_source;
 mod text_stream;
 mod uring;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, feature = "test-utils"))]
 mod windows_file;
 pub mod workspace;
 pub mod ws;
+
+#[doc(hidden)]
+#[cfg(feature = "test-utils")]
+pub mod test_utils;
 
 pub use adaptive_encoder::AdaptiveEncoderConfig;
 pub use adaptive_encoder::AdaptiveParquetWriter;
@@ -170,10 +174,10 @@ pub use object_store::ObjectReadMetadata;
 pub use object_store::ObjectStore;
 pub use object_store::ObjectStoreMetrics;
 pub use object_store::ObjectStoreMetricsSnapshot;
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(feature = "test-utils")]
 #[doc(hidden)]
 pub use object_store::SimulatedObjectStore;
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(feature = "test-utils")]
 #[doc(hidden)]
 pub use object_store::SimulatedObjectStoreConfig;
 pub use object_store::io_runtime;
@@ -232,7 +236,7 @@ pub use spill::governor::ShedOutcome;
 pub use spill::governor::ShedVictim;
 pub use spill::governor::SpillCapacityPolicy;
 pub use spill::governor::SpillExtentReservation;
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(feature = "test-utils")]
 #[doc(hidden)]
 pub use spill::governor::SpillFaultHook;
 pub use spill::governor::SpillGovernor;

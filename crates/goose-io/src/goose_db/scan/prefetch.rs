@@ -12,48 +12,48 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[cfg(test)]
+#[cfg(feature = "test-utils")]
 use std::collections::HashMap;
-#[cfg(test)]
+#[cfg(feature = "test-utils")]
 use std::sync::Arc;
-#[cfg(test)]
+#[cfg(feature = "test-utils")]
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use exn::Result;
 use goose_format::predicate::EarlyPredicate;
-#[cfg(test)]
+#[cfg(feature = "test-utils")]
 use goose_ir::Schema;
 
 use super::GooseFilterStage;
-#[cfg(test)]
+#[cfg(feature = "test-utils")]
 use super::GooseTableSource;
-#[cfg(test)]
+#[cfg(feature = "test-utils")]
 use super::SharedColMeta;
-#[cfg(test)]
+#[cfg(feature = "test-utils")]
 use super::SharedStripeMeta;
 use super::extract_ordered_i128_bounds;
 use super::scalar_to_ordered_i128;
 use crate::IoError;
 use crate::goose_db::catalog;
-#[cfg(test)]
+#[cfg(feature = "test-utils")]
 use crate::goose_db::fsst::FsstTable;
-#[cfg(test)]
+#[cfg(feature = "test-utils")]
 use crate::goose_db::paged::PageIndex;
 use crate::goose_db::paged::PagedColumnMeta;
-#[cfg(test)]
+#[cfg(feature = "test-utils")]
 use crate::goose_db::paged::decode_dict_vector;
 use crate::goose_db::skip_index::predicates_reject_nulls;
 use crate::goose_db::stripe;
 use crate::goose_db::stripe::BlockSpan;
 use crate::goose_db::stripe::ColumnChunkMeta;
-#[cfg(test)]
+#[cfg(feature = "test-utils")]
 use crate::pread::ColumnChunkSlice;
 
 /// Validates that a paged column's data and its optional dict/FSST/Zstd dict spans exactly tile
 /// one byte window that starts at `data_offset` and ends with the page index, and returns the
 /// window's length. Overlapping, out-of-window, or gapped spans are read separately instead.
-pub(in crate::goose_db) fn check_coalesce_whole_col(p: &PagedColumnMeta) -> Option<usize> {
+pub fn check_coalesce_whole_col(p: &PagedColumnMeta) -> Option<usize> {
     let span = |s: &BlockSpan| Some((s.offset, u64::from(s.compressed_len)));
     let mut spans = [
         Some((p.data_offset, p.data_len)),
@@ -117,7 +117,7 @@ type CoalescedColSlices = (Bytes, Bytes, Option<Bytes>, Option<Bytes>, Option<By
 
 /// Splits a coalesced `[data .. page_index]` byte slice into verified `(data, idx, dict, fsst,
 /// zdict)`.
-pub(in crate::goose_db) fn slice_coalesced_paged_col(
+pub fn slice_coalesced_paged_col(
     p: &PagedColumnMeta,
     bytes: &Bytes,
 ) -> Result<CoalescedColSlices, IoError> {
@@ -228,12 +228,12 @@ pub(super) fn estimate_col_selectivity(
     col_sel
 }
 
-#[cfg(test)]
+#[cfg(feature = "test-utils")]
 impl GooseTableSource {
     /// Loads any uncached `Paged` column metadata for `col_indices` into `shared` using a single
     /// coalesced range read, returning shared handles for all requested paged columns.
-    #[cfg(test)]
-    pub(in crate::goose_db) fn load_shared_v2_col_metas(
+    #[cfg(feature = "test-utils")]
+    pub(crate) fn load_shared_v2_col_metas(
         &self,
         shared: &SharedStripeMeta,
         col_indices: &[usize],
@@ -259,7 +259,7 @@ impl GooseTableSource {
     /// `local_col -> needed_cols[local_col]` when consulting cross-stripe `prefetched` chunks.
     /// A column that one of `stages` filters also loads its page-level dictionary bitmap when
     /// `wanted_page_dict_mask` allows.
-    #[cfg(test)]
+    #[cfg(feature = "test-utils")]
     #[expect(
         clippy::too_many_arguments,
         reason = "Maps local morsel column slots to physical stripe column indices for prefetched chunks"

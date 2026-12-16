@@ -503,82 +503,15 @@ impl Jwks {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[cfg(feature = "test-utils")]
+pub(crate) struct CachedSigningKeysFixture {
+    jwks: Box<Jwks>,
+    signing: Arc<Jwk>,
+}
 
-    #[test]
-    fn scoped_static_credentials_and_dev_entropy() {
-        let mut tokens = StaticTokens::default();
-        let key = generate_dev_token().unwrap();
-        assert_eq!(B64.decode(&key).unwrap().len(), 32);
-        assert_ne!(generate_dev_token().unwrap(), key);
-        for _ in 0..256 {
-            let candidate = generate_dev_token().unwrap();
-            assert!(
-                candidate.as_bytes()[0].is_ascii_alphanumeric(),
-                "dev token must not start with punctuation: {candidate}"
-            );
-            assert_eq!(B64.decode(&candidate).unwrap().len(), 32);
-        }
-        let principal = Principal::operator();
-        tokens.add(&key, principal.clone()).unwrap();
-        assert!(tokens.add(&key, principal.clone()).is_err());
-        assert_eq!(tokens.verify(&key), Some(principal));
-        assert!(tokens.verify("unregistered").is_none());
-    }
-
-    #[tokio::test]
-    async fn signed_claims_validate_time_audience_issuer_and_scope() {
-        let policy = JwtClaimsPolicy {
-            issuer: "issuer".into(),
-            audience: "goose".into(),
-            tenant_claim: "organization".into(),
-        };
-        let secret = [17; 32];
-        let verifier = JwtVerifier::hmac(policy, &secret).unwrap();
-        let key = hmac::Key::new(hmac::HMAC_SHA256, &secret);
-        let now = 1_700_000_000_u64;
-        let clock = GlobalContext::isolated()
-            .unix_micros((now * 1_000_000) as i64)
-            .build();
-        let _clock = clock.enter();
-        let claims = serde_json::json!({"iss":"issuer","aud":["goose"],"exp":now+300,"sub":"reader","organization":"alpha","scp":["query:read"],"quota":{"max_scan_bytes":100}});
-        let sign = |claims: &Value| {
-            let data = format!(
-                "{}.{}",
-                B64.encode(br#"{"alg":"HS256"}"#),
-                B64.encode(claims.to_string())
-            );
-            format!(
-                "{data}.{}",
-                B64.encode(hmac::sign(&key, data.as_bytes()).as_ref())
-            )
-        };
-        let p = verifier.verify(&sign(&claims)).await.unwrap();
-        assert_eq!((p.subject.as_str(), p.tenant.as_str()), ("reader", "alpha"));
-        assert_eq!(p.quota.max_scan_bytes, Some(100));
-        assert_eq!(p.scopes, ["query:read".to_string()].into());
-        let mut all = claims.clone();
-        all["scope"] = Value::from("query:write workspace:override notebook:read");
-        all["scp"] = serde_json::json!(["query:read", "notebook:write", "cluster:admin"]);
-        assert_eq!(
-            verifier.verify(&sign(&all)).await.unwrap().scopes,
-            Principal::operator().scopes
-        );
-        for (field, value) in [
-            ("aud", Value::from("other")),
-            ("exp", Value::from(now - 61)),
-            ("nbf", Value::from(now + 61)),
-            ("iss", Value::from("other")),
-        ] {
-            let mut different = claims.clone();
-            different[field] = value;
-            assert!(verifier.verify(&sign(&different)).await.is_none());
-        }
-    }
-    #[tokio::test]
-    async fn cached_signing_keys_remain_available_during_refresh() {
+#[cfg(feature = "test-utils")]
+impl CachedSigningKeysFixture {
+    pub(crate) fn new(now: Instant) -> Self {
         let policy = JwtClaimsPolicy {
             issuer: "issuer".into(),
             audience: "goose".into(),
@@ -593,32 +526,17 @@ mod tests {
         {
             let mut cache = jwks.cache.write();
             cache.keys = vec![signing.clone(), encryption];
-            cache.loaded = Some(Instant::now());
+            cache.loaded = Some(now);
         }
-        let _refresh = jwks.refresh.lock().await;
-        for kid in [Some("a"), None] {
-            let key = tokio::time::timeout(Duration::from_millis(100), jwks.key(kid, "RS256"))
-                .await
-                .unwrap()
-                .unwrap();
-            assert!(Arc::ptr_eq(&key, &signing));
-        }
+        Self { jwks, signing }
     }
 
-    #[test]
-    fn invalid_static_credentials_and_policy_are_rejected_without_echo() {
-        let mut table = StaticTokens::default();
-        let p = Principal::operator();
-        for s in ["", " ", "test bad", "é"] {
-            assert!(table.add(s, p.clone()).is_err());
-            assert!(table.verify(s).is_none());
-        }
-        assert!(table.add_digest(token_digest(""), p).is_err());
-        let invalid = JwtClaimsPolicy {
-            issuer: "".into(),
-            audience: "goose".into(),
-            tenant_claim: "tenant".into(),
-        };
-        assert!(JwtVerifier::hmac(invalid, &[0; 32]).is_err());
+    pub(crate) async fn lock_refresh(&self) -> asyncband::mutex::MutexGuard<'_, ()> {
+        self.jwks.refresh.lock().await
+    }
+
+    pub(crate) async fn key_matches_signing(&self, kid: Option<&str>) -> bool {
+        let key = self.jwks.key(kid, "RS256").await.unwrap();
+        Arc::ptr_eq(&key, &self.signing)
     }
 }

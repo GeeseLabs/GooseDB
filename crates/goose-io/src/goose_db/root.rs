@@ -102,7 +102,7 @@ pub(super) fn read_remote_file_view_with_len(
 
 /// The byte range `[start, start + size)` holding the tail that a remote open of a `len`-byte
 /// `.goose` file reads first. A footer larger than [`REMOTE_TAIL_BYTES`] costs one extra range GET.
-pub(super) fn remote_tail_range(len: u64) -> (u64, usize) {
+pub(crate) fn remote_tail_range(len: u64) -> (u64, usize) {
     let start = len.saturating_sub(REMOTE_TAIL_BYTES);
     (start, (len - start) as usize)
 }

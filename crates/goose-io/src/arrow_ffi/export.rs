@@ -74,14 +74,16 @@ unsafe extern "C" fn release_arrow_schema(schema: *mut ArrowSchema) {
     );
 }
 
-pub(super) struct ArrayPrivateData {
-    pub(super) _kept_alive: Vec<Box<dyn Any>>,
-    pub(super) _buffer_ptrs: Vec<*const c_void>,
-    pub(super) _children_ptrs: Vec<*mut ArrowArray>,
-    pub(super) _children: Box<[ArrowArray]>,
+pub struct ArrayPrivateData {
+    pub _kept_alive: Vec<Box<dyn Any>>,
+    pub _buffer_ptrs: Vec<*const c_void>,
+    pub _children_ptrs: Vec<*mut ArrowArray>,
+    pub _children: Box<[ArrowArray]>,
 }
 
-pub(super) unsafe extern "C" fn release_arrow_array(array: *mut ArrowArray) {
+/// # Safety
+/// `array` must be null or point to a valid `ArrowArray` produced by Goose's Arrow C Data exporter.
+pub unsafe extern "C" fn release_arrow_array(array: *mut ArrowArray) {
     catch_ffi_panic(
         || {
             if array.is_null() {
@@ -169,7 +171,13 @@ unsafe extern "C" fn stream_get_schema(
     unsafe { with_stream_out(stream, out, |data| export_arrow_schema(&data.schema)) }
 }
 
-unsafe extern "C" fn stream_get_next(stream: *mut ArrowArrayStream, out: *mut ArrowArray) -> c_int {
+/// # Safety
+/// `stream` and `out` must be null or point to valid Arrow C Stream / `ArrowArray` structs
+/// conforming to the Arrow C Stream interface.
+pub unsafe extern "C" fn stream_get_next(
+    stream: *mut ArrowArrayStream,
+    out: *mut ArrowArray,
+) -> c_int {
     // SAFETY: Caller provides valid `stream` and `out` pointers per Arrow C Stream spec.
     unsafe {
         with_stream_out(stream, out, |data| {
@@ -523,7 +531,7 @@ fn arrow_utf8_column_bytes(flat: &FlatVector, len: usize) -> exn::Result<usize, 
     })
 }
 
-pub(super) fn split_arrow_batch(
+pub fn split_arrow_batch(
     batch: RowVector,
     byte_cap: usize,
 ) -> exn::Result<VecDeque<RowVector>, IoError> {
@@ -821,73 +829,5 @@ pub fn export_arrow_stream_from_iter(
         get_last_error: Some(stream_get_last_error),
         release: Some(stream_release),
         private_data: Box::into_raw(priv_data) as *mut c_void,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::atomic::Ordering;
-
-    use super::*;
-
-    struct TrackedIterator {
-        calls: Arc<AtomicUsize>,
-        dropped: Arc<AtomicBool>,
-        fail: bool,
-    }
-
-    impl Iterator for TrackedIterator {
-        type Item = exn::Result<RowVector, IoError>;
-
-        fn next(&mut self) -> Option<Self::Item> {
-            match self.calls.fetch_add(1, Ordering::Relaxed) {
-                0 => Some(Ok(RowVector::empty(Arc::new(Schema::empty())))),
-                1 if self.fail => Some(Err(IoError::internal("Iterator failed").into())),
-                _ => None,
-            }
-        }
-    }
-
-    impl Drop for TrackedIterator {
-        fn drop(&mut self) {
-            self.dropped.store(true, Ordering::Relaxed);
-        }
-    }
-
-    #[test]
-    fn arrow_stream_pulls_one_batch_and_releases_source_on_terminal_next() {
-        for fail in [false, true] {
-            let calls = Arc::new(AtomicUsize::new(0));
-            let dropped = Arc::new(AtomicBool::new(false));
-            let mut stream = export_arrow_stream_from_iter(
-                Schema::empty(),
-                TrackedIterator {
-                    calls: Arc::clone(&calls),
-                    dropped: Arc::clone(&dropped),
-                    fail,
-                },
-            );
-            assert_eq!(calls.load(Ordering::Relaxed), 0);
-            let mut array = ArrowArray::empty();
-            // SAFETY: the stream and output slot use Goose's Arrow C layout.
-            assert_eq!(unsafe { stream_get_next(&mut stream, &mut array) }, 0);
-            assert!(!array.is_released());
-            assert_eq!(calls.load(Ordering::Relaxed), 1);
-            assert!(!dropped.load(Ordering::Relaxed));
-            drop(array);
-
-            let mut end = ArrowArray::empty();
-            // SAFETY: end is an empty output slot and stream remains valid.
-            let code = unsafe { stream_get_next(&mut stream, &mut end) };
-            assert_eq!(code, if fail { ERRNO_EIO } else { 0 });
-            assert!(end.is_released());
-            assert!(dropped.load(Ordering::Relaxed));
-            // SAFETY: the terminal callback leaves a valid reusable empty slot.
-            assert_eq!(unsafe { stream_get_next(&mut stream, &mut end) }, 0);
-            assert_eq!(calls.load(Ordering::Relaxed), 2);
-        }
     }
 }

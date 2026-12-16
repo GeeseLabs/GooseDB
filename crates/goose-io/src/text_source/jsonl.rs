@@ -135,7 +135,7 @@ pub(super) fn json_objects(
 struct Key<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
 
 #[derive(Default)]
-pub(super) struct Cell<'a> {
+pub struct Cell<'a> {
     value: Option<&'a serde_json::value::RawValue>,
     exact: bool,
     fallback: Option<std::borrow::Cow<'a, str>>,
@@ -143,7 +143,7 @@ pub(super) struct Cell<'a> {
 }
 
 impl<'a> Cell<'a> {
-    pub(super) fn get(&self) -> Option<&'a serde_json::value::RawValue> {
+    pub fn get(&self) -> Option<&'a serde_json::value::RawValue> {
         self.value.filter(|_| self.exact || !self.ambiguous)
     }
 }
@@ -168,14 +168,14 @@ impl<'a> Cell<'a> {
     }
 }
 
-pub(super) struct Projection {
+pub struct Projection {
     capture: usize,
     pub(super) cells: usize,
     exact: std::collections::HashMap<String, usize>,
     folded: std::collections::HashMap<String, usize>,
 }
 impl Projection {
-    pub(super) fn new(schema: &goose_ir::Schema, indices: &[usize]) -> Self {
+    pub fn new(schema: &goose_ir::Schema, indices: &[usize]) -> Self {
         let names = crate::unique_folded_names(schema.fields.iter().map(|f| (f.name.as_str(), ())));
         let mut exact = std::collections::HashMap::new();
         let mut folded = std::collections::HashMap::new();
@@ -201,7 +201,7 @@ impl Projection {
         }
     }
 
-    pub(super) fn read<'a>(
+    pub fn read<'a>(
         &self,
         line: &'a str,
         cells: &mut [Cell<'a>],
@@ -269,46 +269,5 @@ impl<'de> serde::de::Visitor<'de> for ProjectedRow<'_, 'de> {
             ));
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sparse_projection_validates_skipped_objects_and_resolves_case_collisions() {
-        let schema = goose_ir::Schema::new(vec![goose_ir::Field::new(
-            "Id",
-            goose_ir::DataType::Int64,
-            true,
-        )]);
-        let proj = Projection::new(&schema, &[0]);
-        let wide = (0..60)
-            .map(|n| format!(r#""extra_{n}":{{"unused":[null,true]}}"#))
-            .collect::<Vec<_>>()
-            .join(",");
-        let read = |body: &str| {
-            let mut cells = [Cell::default()];
-            proj.read(body, &mut cells, &mut String::new())
-                .map(|()| cells[0].get().map(|v| v.get().to_owned()))
-        };
-        assert_eq!(
-            read(&format!(r#"{{{wide},"id":42}}"#)).unwrap().as_deref(),
-            Some("42")
-        );
-        assert!(read(r#"{"id":1,"ID":2}"#).is_err());
-        assert_eq!(
-            read(r#"{"ID":2,"Id":3,"id":1}"#).unwrap().as_deref(),
-            Some("3")
-        );
-        for bad in [
-            r#"{"Id":1,"extra":[false,]}"#,
-            r#"{"Id":1,"extra":[1e999]}"#,
-            r#"{"Id":1,"extra":{"x":"\uD800"}}"#,
-            r#"{"id":1e999,"Id":1}"#,
-        ] {
-            assert!(read(bad).is_err(), "{bad}");
-        }
     }
 }

@@ -1603,6 +1603,7 @@ dependencies = [
  "goose-format",
  "goose-function",
  "goose-iceberg-spec",
+ "goose-io",
  "goose-ir",
  "goose-parquet",
  "goose-sample",

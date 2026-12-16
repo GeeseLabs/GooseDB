@@ -172,7 +172,7 @@ fn single_pred_always_true_stats(
 
 /// Sound certificate returning `true` only when every row in a stripe of `num_rows` rows is
 /// guaranteed to satisfy all `preds` without reading or decoding the column.
-pub(in crate::goose_db) fn stripe_always_true_by_predicates(
+pub fn stripe_always_true_by_predicates(
     stats: &ColumnStats,
     num_rows: u64,
     data_type: &DataType,
@@ -332,6 +332,3 @@ pub(in crate::goose_db) fn page_always_true_in_index(
         .iter()
         .all(|p| single_pred_always_true_page(index, page_idx, data_type, p))
 }
-
-#[cfg(test)]
-mod tests;

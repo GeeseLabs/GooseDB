@@ -92,7 +92,7 @@ impl PreparedCommitState {
     }
 }
 
-pub(super) fn new_empty_metadata(
+pub fn new_empty_metadata(
     format_version: u8,
     location: String,
     now_ms: i64,

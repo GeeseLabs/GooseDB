@@ -14,9 +14,9 @@
 
 //! Self-describing, strictly immutable single-table `.goose` v3 columnar files.
 
-mod root;
-mod scan;
-mod write;
+pub(crate) mod root;
+pub(crate) mod scan;
+pub(crate) mod write;
 
 use std::collections::HashMap;
 use std::io;
@@ -27,10 +27,6 @@ use std::sync::OnceLock;
 use bytes::Bytes;
 use exn::Result;
 pub(super) use goose_format::catalog;
-#[cfg(test)]
-pub(super) use goose_format::codec;
-#[cfg(test)]
-pub(super) use goose_format::encoding;
 pub(super) use goose_format::file::FILE_TRAILER_BYTES;
 pub(super) use goose_format::file::GooseFileView;
 pub(super) use goose_format::file::MIN_FILE_BYTES;
@@ -561,6 +557,3 @@ impl GooseTableSource {
             .collect())
     }
 }
-
-#[cfg(test)]
-mod tests;

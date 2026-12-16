@@ -26,24 +26,24 @@ use super::Leader;
 use super::RefillMode;
 
 // Limit optional writes independently of the number and size of running scans.
-pub(super) const MAX_REFILL_BATCHES: usize = 8;
+pub const MAX_REFILL_BATCHES: usize = 8;
 
-pub(super) struct ScanRefill {
-    pub(super) slots: Arc<Semaphore>,
-    pub(super) bytes: Arc<Semaphore>,
-    pub(super) publish: asyncband::mutex::Mutex<()>,
+pub struct ScanRefill {
+    pub slots: Arc<Semaphore>,
+    pub bytes: Arc<Semaphore>,
+    pub publish: asyncband::mutex::Mutex<()>,
     batch_bytes: usize,
     waiters: Semaphore,
     closed: AtomicBool,
 }
 
 impl ScanRefill {
-    pub(super) async fn close(&self) {
+    pub async fn close(&self) {
         self.closed.store(true, Ordering::Release);
         let _drained = self.slots.acquire(MAX_REFILL_BATCHES).await;
     }
 
-    pub(super) fn new(byte_limit: usize) -> Self {
+    pub fn new(byte_limit: usize) -> Self {
         Self {
             slots: Arc::new(Semaphore::new(MAX_REFILL_BATCHES)),
             bytes: Arc::new(Semaphore::new(byte_limit)),
@@ -57,7 +57,7 @@ impl ScanRefill {
 
 impl CachingObjectStore {
     /// Wait for pending scan writes to release their shared results before measuring cache hits.
-    #[cfg(any(test, feature = "test-utils"))]
+    #[cfg(feature = "test-utils")]
     pub async fn wait_for_scan_refills(&self) {
         let _drained = tokio::time::timeout(
             Duration::from_secs(10),
@@ -67,7 +67,7 @@ impl CachingObjectStore {
         .expect("scan cache writes did not finish");
     }
 
-    pub(super) async fn publish_scan(
+    pub async fn publish_scan(
         &self,
         fills: impl ExactSizeIterator<Item = (Leader, Bytes)>,
         mode: RefillMode,

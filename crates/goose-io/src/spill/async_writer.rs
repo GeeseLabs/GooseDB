@@ -773,7 +773,7 @@ fn write_chunk_to_file(
 ) -> Result<(), IoError> {
     let mut written = 0usize;
     while written < buf.len() {
-        #[cfg(any(test, feature = "test-utils"))]
+        #[cfg(feature = "test-utils")]
         let slice_end = if let Some(hook) = governor.fault_hook() {
             match hook.before_write(path, *file_offset, buf.len() - written) {
                 Ok(None) => buf.len(),
@@ -786,7 +786,7 @@ fn write_chunk_to_file(
         } else {
             buf.len()
         };
-        #[cfg(not(any(test, feature = "test-utils")))]
+        #[cfg(not(feature = "test-utils"))]
         let slice_end = {
             let _ = governor;
             buf.len()
@@ -832,12 +832,12 @@ fn flush_file(
     path: &Path,
     governor: &SpillGovernor,
 ) -> Result<(), IoError> {
-    #[cfg(any(test, feature = "test-utils"))]
+    #[cfg(feature = "test-utils")]
     if let Some(hook) = governor.fault_hook() {
         hook.before_flush(path)
             .map_err(|err| classify_spill_write_error(path, err))?;
     }
-    #[cfg(not(any(test, feature = "test-utils")))]
+    #[cfg(not(feature = "test-utils"))]
     let _ = governor;
 
     file.flush()

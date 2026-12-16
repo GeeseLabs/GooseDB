@@ -134,7 +134,7 @@ impl Read for BudgetedReader {
     }
 }
 
-pub(crate) fn text_read_error(error: io::Error) -> IoError {
+pub fn text_read_error(error: io::Error) -> IoError {
     if let Some(error) = error.get_ref().and_then(|e| e.downcast_ref::<IoError>()) {
         return error.clone();
     }

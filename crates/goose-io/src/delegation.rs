@@ -35,7 +35,7 @@ fn epoch() -> u64 {
         .as_secs()
 }
 
-pub(crate) fn secure_url(value: &str, policy: HttpUrlPolicy) -> exn::Result<(), IoError> {
+pub fn secure_url(value: &str, policy: HttpUrlPolicy) -> exn::Result<(), IoError> {
     let url = policy.validate_http_url(value)?;
     let local = matches!(url.host_str(), Some("localhost" | "[::1]" | "127.0.0.1"));
     if (url.scheme() != "https" && !local)
@@ -338,37 +338,5 @@ impl MountSpec {
         host.delegation_cache
             .insert(key, end, Grant::Aws(grant.clone()));
         Ok((end, grant))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn expired_caller_is_rejected_before_catalog_passthrough() {
-        let mut mount = MountSpec::new(
-            "https://catalog.example",
-            Some("lake".into()),
-            [],
-            &crate::LocationPolicy::default(),
-        )
-        .unwrap();
-        mount.delegated_auth = Some(AuthMode::Passthrough);
-        let caller = CallerIdentity {
-            subject: "test".into(),
-            jwt: "expired-fixture".into(),
-            expires: 0,
-        };
-        let error = mount.delegated_token(&caller).await.unwrap_err();
-        assert_eq!(error.code, goose_ir::ErrorCode::AuthRequired);
-    }
-
-    #[test]
-    fn exchange_requires_https_outside_loopback() {
-        let policy = HttpUrlPolicy::default();
-        assert!(secure_url("http://127.0.0.1/token", policy).is_ok());
-        let error = secure_url("http://identity.example/token", policy).unwrap_err();
-        assert_eq!(error.code, goose_ir::ErrorCode::AccessDenied);
     }
 }

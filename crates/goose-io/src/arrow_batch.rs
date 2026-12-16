@@ -101,7 +101,7 @@ fn shared_buffer<T: ArrowNativeType>(values: AlignedBuffer<T>) -> Buffer {
     Buffer::from(bytes::Bytes::from_owner(SharedValues(values)))
 }
 
-fn shared_values<T: ArrowNativeType>(values: AlignedBuffer<T>) -> ScalarBuffer<T> {
+pub fn shared_values<T: ArrowNativeType>(values: AlignedBuffer<T>) -> ScalarBuffer<T> {
     ScalarBuffer::from(shared_buffer(values))
 }
 
@@ -161,7 +161,7 @@ macro_rules! primitive_array {
     };
 }
 
-pub(crate) fn to_record_batch(
+pub fn to_record_batch(
     arrow_schema: &Arc<ArrowSchema>,
     batch: &RowVector,
 ) -> exn::Result<RecordBatch, IoError> {
@@ -300,35 +300,4 @@ pub(crate) fn to_record_batch(
         &arrow_array::RecordBatchOptions::new().with_row_count(Some(batch.num_rows)),
     )
     .map_err(|e| exn::Exn::new(IoError::internal(format!("RecordBatch build error: {e}"))))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn record_batch_rejects_mismatched_schema_width() {
-        let batch = RowVector::empty(Arc::new(goose_ir::Schema::new(vec![goose_ir::Field::new(
-            "t",
-            DataType::Int64,
-            true,
-        )])));
-        for width in [0, 2] {
-            let fields = vec![ArrowField::new("t", ArrowDataType::Int64, true); width];
-            let schema = Arc::new(ArrowSchema::new(fields));
-            let err = to_record_batch(&schema, &batch).unwrap_err();
-            assert!(err.to_string().contains("does not match batch width 1"));
-        }
-    }
-
-    #[test]
-    fn arrow_owns_the_same_sliced_primitive_storage() {
-        let source = AlignedBuffer::from_slice(&[5i64, 7, 11, 13]);
-        let slice = source.slice(1, 2);
-        let ptr = slice.as_ptr();
-        let arrow = shared_values(slice);
-        drop(source);
-        assert_eq!(arrow.as_ptr(), ptr);
-        assert_eq!(arrow.as_ref(), &[7, 11]);
-    }
 }

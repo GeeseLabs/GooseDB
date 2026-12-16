@@ -27,10 +27,8 @@ use std::os::raw::c_int;
 use std::os::raw::c_void;
 use std::ptr;
 
-mod export;
+pub(crate) mod export;
 mod import;
-#[cfg(test)]
-mod tests;
 
 pub use export::export_arrow_array;
 pub use export::export_arrow_batch;
@@ -55,7 +53,7 @@ pub const ARROW_EXTENSION_NAME_KEY: &str = "ARROW:extension:name";
 pub const VARIANT_EXTENSION_NAME: &str = "goose.variant_json";
 
 const ERRNO_EINVAL: c_int = 22;
-const ERRNO_EIO: c_int = 5;
+pub(crate) const ERRNO_EIO: c_int = 5;
 
 /// Official `#[repr(C)]` Apache Arrow C Data Interface schema descriptor.
 #[repr(C)]

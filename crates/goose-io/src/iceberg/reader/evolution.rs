@@ -36,7 +36,7 @@ use crate::parquet_reader::map_parquet_type;
 use crate::stats::ColumnStats;
 
 #[derive(Debug, Clone)]
-pub(crate) enum FileColumnSource {
+pub enum FileColumnSource {
     /// Column read directly from Parquet leaf column `file_col_idx` with matching type.
     Direct {
         file_col_idx: usize,
@@ -334,7 +334,7 @@ pub(super) fn lineage_source(
 
 /// A column the data file does not store: its identity partition value, its v3
 /// `initial-default`, or NULL when the column is optional.
-pub(super) fn absent_column_source(
+pub fn absent_column_source(
     field: &goose_ir::Field,
     ice_field: &IcebergField,
     df: &DataFileEntry,

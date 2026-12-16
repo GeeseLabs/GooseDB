@@ -55,7 +55,7 @@ impl WireReads {
         snapshot
     }
 
-    pub(super) fn start(self: &Arc<Self>, bytes: Option<u64>) -> WireRead {
+    pub fn start(self: &Arc<Self>, bytes: Option<u64>) -> WireRead {
         let mut state = self.0.lock();
         let snap = &mut state.snapshot;
         snap.active += 1;
@@ -71,7 +71,7 @@ impl WireReads {
     }
 }
 
-pub(super) struct WireRead {
+pub struct WireRead {
     stats: Arc<WireReads>,
     bytes: Option<u64>,
     start: fastant::Instant,
@@ -88,32 +88,5 @@ impl Drop for WireRead {
             state.recent_us.pop_front();
         }
         state.recent_us.push_back(elapsed);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn outstanding_spans_and_unknown_sizes_retire_independently() {
-        let stats = Arc::new(WireReads::default());
-        assert_eq!(stats.snapshot().attempt_p99_us, None);
-        let first = stats.start(Some(4096));
-        let second = stats.start(None);
-        let third = stats.start(Some(6144));
-        assert_eq!(stats.snapshot().requested_bytes, 10240);
-        assert_eq!(stats.snapshot().active_unknown_size, 1);
-        drop(second);
-        drop(first);
-        assert_eq!(stats.snapshot().requested_bytes, 6144);
-        drop(third);
-        let finished = stats.snapshot();
-        assert_eq!(finished.active, 0);
-        assert_eq!(finished.active_unknown_size, 0);
-        assert_eq!(finished.requested_bytes, 0);
-        assert_eq!(finished.peak_active, 3);
-        assert_eq!(finished.peak_requested_bytes, 10240);
-        assert!(finished.attempt_p99_us.is_some());
     }
 }

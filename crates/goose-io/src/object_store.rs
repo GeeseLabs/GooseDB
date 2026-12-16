@@ -32,17 +32,13 @@ use parquet::file::metadata::ParquetMetaData;
 use crate::error::IoError;
 
 pub(crate) mod meta_pipeline;
-#[cfg(test)]
-pub(crate) mod request_log;
-#[cfg(any(test, feature = "test-utils"))]
-mod sim;
-#[cfg(test)]
-mod tests;
-mod wire_reads;
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(feature = "test-utils")]
+pub(crate) mod sim;
+pub(crate) mod wire_reads;
+#[cfg(feature = "test-utils")]
 #[doc(hidden)]
 pub use sim::SimulatedObjectStore;
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(feature = "test-utils")]
 #[doc(hidden)]
 pub use sim::SimulatedObjectStoreConfig;
 pub use wire_reads::WireReadSnapshot;
@@ -444,14 +440,18 @@ pub(crate) fn validate_range_batch(
     Ok(())
 }
 
-/// Planned coalesced byte span mapping back to one or more original requested ranges.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CoalescedSpan {
-    pub start: u64,
-    pub end: u64,
-    /// `(original_index, range_start, range_end)` for every input range satisfied by this span.
-    pub members: Vec<(usize, u64, u64)>,
+pub(crate) mod span_internal {
+    /// Planned coalesced byte span mapping back to one or more original requested ranges.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct CoalescedSpan {
+        pub start: u64,
+        pub end: u64,
+        /// `(original_index, range_start, range_end)` for every input range satisfied by this
+        /// span.
+        pub members: Vec<(usize, u64, u64)>,
+    }
 }
+pub(crate) use span_internal::CoalescedSpan;
 
 /// Plans sorted, merged byte spans from arbitrary (possibly unsorted, duplicate, or zero-length)
 /// input ranges, honoring `max_gap_bytes` and `max_coalesced_bytes`.
@@ -663,18 +663,23 @@ impl Wake for SlotWaker {
     }
 }
 
-/// Zero-dependency concurrent future join combinator for borrowed futures (`Pin<Box<dyn Future +
-/// Send + '_>>`) with O(1)-per-wakeup readiness tracking.
-pub(crate) struct JoinAllResults<'a, T> {
-    futures: Vec<Option<BoxFuture<'a, exn::Result<T, IoError>>>>,
-    results: Vec<Option<T>>,
-    wakers: Vec<Waker>,
-    ready: Arc<ReadyQueue>,
-    remaining: usize,
+pub(crate) mod test_internal {
+    use super::*;
+
+    /// Zero-dependency concurrent future join combinator for borrowed futures (`Pin<Box<dyn Future
+    /// + Send + '_>>`) with O(1)-per-wakeup readiness tracking.
+    pub struct JoinAllResults<'a, T> {
+        pub(super) futures: Vec<Option<BoxFuture<'a, exn::Result<T, IoError>>>>,
+        pub(super) results: Vec<Option<T>>,
+        pub(super) wakers: Vec<Waker>,
+        pub(super) ready: Arc<ReadyQueue>,
+        pub(super) remaining: usize,
+    }
 }
+pub(crate) use test_internal::JoinAllResults;
 
 impl<'a, T: Unpin> JoinAllResults<'a, T> {
-    pub(crate) fn new(futures: Vec<BoxFuture<'a, exn::Result<T, IoError>>>) -> Self {
+    pub fn new(futures: Vec<BoxFuture<'a, exn::Result<T, IoError>>>) -> Self {
         let len = futures.len();
         let ready = Arc::new(ReadyQueue {
             state: Mutex::new(ReadyState {

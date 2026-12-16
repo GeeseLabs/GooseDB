@@ -447,30 +447,26 @@ pub fn write_goose_file(
 
 /// Streaming single-table `.goose` v3 writer over an arbitrary `Seek + Write` sink (used by
 /// dataset sinks, remote object-store sinks, and Iceberg `.goose` DataFile writers).
-pub(crate) struct GooseFragment<W> {
+pub struct GooseFragment<W> {
     inner: FormatFileWriter<W>,
 }
 
 impl<W> GooseFragment<W> {
-    pub(crate) fn pending_bytes(&self) -> usize {
+    pub fn pending_bytes(&self) -> usize {
         self.inner.pending_bytes()
     }
 
-    pub(crate) fn stripe_count(&self) -> usize {
+    pub fn stripe_count(&self) -> usize {
         self.inner.stripe_count()
     }
 
-    pub(crate) fn output(&self) -> &W {
+    pub fn output(&self) -> &W {
         self.inner.output()
     }
 }
 
 impl<W: Seek + Write> GooseFragment<W> {
-    pub(crate) fn new(
-        out: W,
-        schema: &Schema,
-        options: &GooseWriteOptions,
-    ) -> Result<Self, IoError> {
+    pub fn new(out: W, schema: &Schema, options: &GooseWriteOptions) -> Result<Self, IoError> {
         let inner = FormatFileWriter::new(
             out,
             schema,
@@ -483,7 +479,7 @@ impl<W: Seek + Write> GooseFragment<W> {
 
     /// Starts a `.goose` file whose columns carry caller-assigned field IDs (such as Apache
     /// Iceberg field IDs) so readers can resolve renamed and reordered columns by ID.
-    pub(crate) fn new_with_field_ids(
+    pub fn new_with_field_ids(
         out: W,
         schema: &Schema,
         options: &GooseWriteOptions,
@@ -500,26 +496,26 @@ impl<W: Seek + Write> GooseFragment<W> {
         Ok(Self { inner })
     }
 
-    pub(crate) fn write_batch(&mut self, batch: &RowVector) -> Result<(), IoError> {
+    pub fn write_batch(&mut self, batch: &RowVector) -> Result<(), IoError> {
         self.inner.write_batch(batch)
     }
 
-    pub(crate) fn flush_stripe(&mut self) -> Result<(), IoError> {
+    pub fn flush_stripe(&mut self) -> Result<(), IoError> {
         self.inner.flush_stripe()
     }
 
-    pub(crate) fn estimated_bytes_written(&mut self) -> u64 {
+    pub fn estimated_bytes_written(&mut self) -> u64 {
         self.inner.estimated_bytes_written()
     }
 
-    pub(crate) fn finish(self) -> Result<(W, u64, u64), IoError> {
+    pub fn finish(self) -> Result<(W, u64, u64), IoError> {
         let (out, rows, len, _) = self.finish_with_columns()?;
         Ok((out, rows, len))
     }
 
     /// Finalizes the `.goose` file and returns `(out, rows, file_bytes, column_summaries)`
     /// directly from the footer summaries it wrote, requiring no post-write readback.
-    pub(crate) fn finish_with_columns(self) -> Result<(W, u64, u64, ColumnSummaries), IoError> {
+    pub fn finish_with_columns(self) -> Result<(W, u64, u64, ColumnSummaries), IoError> {
         let (out, receipt) = self.inner.finish()?;
         let columns = super::to_io_column_summaries(summarize_columns(
             &receipt.schema,

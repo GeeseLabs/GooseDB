@@ -78,8 +78,8 @@ use crate::table_source::ScanPlanStats;
 use crate::table_source::TableSource;
 
 /// An opened `.goose` data file and the row layout of its stripes.
-pub(super) struct GooseDataFile {
-    pub(super) source: Arc<GooseTableSource>,
+pub struct GooseDataFile {
+    pub source: Arc<GooseTableSource>,
     /// Iceberg field IDs of the stored columns, when the writer assigned them.
     field_ids: Option<Vec<u32>>,
     /// `stripe_id -> (first_row, num_rows, stripe_idx)`, positions counted in row order.
@@ -158,7 +158,7 @@ impl GooseFileCache {
 }
 
 /// Per-file work that turns stored `.goose` batches into rows of the scanned schema.
-pub(super) struct GooseAdaptPlan {
+pub struct GooseAdaptPlan {
     full_schema: Schema,
     projection: Vec<usize>,
     output_schema: Arc<Schema>,
@@ -177,10 +177,10 @@ pub(super) struct GooseAdaptPlan {
 /// A scan split over one `.goose` data file of an Iceberg table. `inner` is a split of the
 /// file's own source; `adapt` is absent when its batches already have the scanned schema.
 #[derive(Clone)]
-pub(crate) struct IcebergGooseMorsel {
-    pub(super) file: Arc<GooseDataFile>,
-    pub(super) inner: IoMorsel,
-    pub(super) adapt: Option<Arc<GooseAdaptPlan>>,
+pub struct IcebergGooseMorsel {
+    pub file: Arc<GooseDataFile>,
+    pub inner: IoMorsel,
+    pub adapt: Option<Arc<GooseAdaptPlan>>,
     /// Position in the file of the first row `inner` reads.
     pub(super) first_row: u64,
 }

@@ -14,13 +14,16 @@
 
 pub use goose_vector::MemoryTableSource;
 
-/// A lease on the process-wide cgroup budget for memory retained by an I/O resource.
-#[derive(Default)]
-pub(crate) struct IoMemoryCharge {
-    budget: Option<goose_vector::ContainerMemory>,
-    bytes: usize,
-    spill_workspace: bool,
+pub(crate) mod test_internal {
+    /// A lease on the process-wide cgroup budget for memory retained by an I/O resource.
+    #[derive(Default)]
+    pub struct IoMemoryCharge {
+        pub(super) budget: Option<goose_vector::ContainerMemory>,
+        pub(super) bytes: usize,
+        pub(super) spill_workspace: bool,
+    }
 }
+pub(crate) use test_internal::IoMemoryCharge;
 
 impl IoMemoryCharge {
     pub(crate) fn new(budget: Option<goose_vector::ContainerMemory>) -> Self {

@@ -59,34 +59,34 @@ use crate::object_store::reassemble_span_into_outputs;
 use crate::object_store::verify_pinned_metadata;
 use crate::object_store::verify_pinned_ranges;
 
-mod origins;
-mod refill;
+pub(crate) mod origins;
+pub(crate) mod refill;
 mod suffix;
 
 /// cache2 packs a Region id into 20 bits of every index location.
-const MAX_CACHE_REGIONS: u64 = 1 << 20;
+pub(crate) const MAX_CACHE_REGIONS: u64 = 1 << 20;
 /// cache2 packs Region offsets as 20 bits of 32-byte units, so a Region holds at most 32 MiB.
-const MAX_REGION_BYTES: u64 = 32 << 20;
+pub(crate) const MAX_REGION_BYTES: u64 = 32 << 20;
 /// Sizing target, not a limit: larger caches grow their Regions instead of their Region
 /// count until Regions reach [`MAX_REGION_BYTES`]. cache2 charges managed memory and recovery
 /// metadata per Region, and a larger Region is a longer sequential write.
-const TARGET_CACHE_REGIONS: u64 = 1 << 16;
+pub(crate) const TARGET_CACHE_REGIONS: u64 = 1 << 16;
 /// The metadata tier holds footers and indexes, a small fraction of the scanned bytes.
-const MAX_HOT_DISK_BYTES: u64 = 16 << 30;
-const MIN_HOT_DISK_BYTES: u64 = 3 << 20;
+pub(crate) const MAX_HOT_DISK_BYTES: u64 = 16 << 30;
+pub(crate) const MIN_HOT_DISK_BYTES: u64 = 3 << 20;
 /// Host threads served by each append shard, and the most shards a tier uses.
 const THREADS_PER_APPEND_SHARD: usize = 16;
-const MAX_APPEND_SHARDS: u32 = 8;
+pub(crate) const MAX_APPEND_SHARDS: u32 = 8;
 /// Each append shard keeps an Active Region. Leave most Regions available for eviction.
-const REGIONS_PER_APPEND_SHARD: u64 = 8;
+pub(crate) const REGIONS_PER_APPEND_SHARD: u64 = 8;
 /// Background fill pacing for each append shard.
-const FILL_BYTES_PER_SECOND_PER_SHARD: u64 = 1 << 30;
+pub(crate) const FILL_BYTES_PER_SECOND_PER_SHARD: u64 = 1 << 30;
 const FILL_RECORDS_PER_SECOND_PER_SHARD: u32 = 100_000;
 
 /// The preferred Region size for `disk_bytes`: the smallest power of two of at least two
 /// blocks and 1 MiB that keeps the Region count at or below [`TARGET_CACHE_REGIONS`], or
 /// [`MAX_REGION_BYTES`] for larger budgets.
-fn region_bytes(disk_bytes: u64, block: u64) -> u64 {
+pub(crate) fn region_bytes(disk_bytes: u64, block: u64) -> u64 {
     let mut region = (block * 2).max(1 << 20);
     while region < MAX_REGION_BYTES && disk_bytes / region > TARGET_CACHE_REGIONS {
         region *= 2;
@@ -94,7 +94,7 @@ fn region_bytes(disk_bytes: u64, block: u64) -> u64 {
     region
 }
 
-fn is_transient_cache_error(kind: CacheErrorKind) -> bool {
+pub(crate) fn is_transient_cache_error(kind: CacheErrorKind) -> bool {
     matches!(
         kind,
         CacheErrorKind::Overloaded | CacheErrorKind::Busy | CacheErrorKind::ResourceExhausted
@@ -122,7 +122,7 @@ impl Default for CacheSettings {
     }
 }
 impl CacheSettings {
-    fn for_container(limit: Option<usize>) -> Self {
+    pub(crate) fn for_container(limit: Option<usize>) -> Self {
         const FALLBACK_MEMORY_BYTES: usize = 256 << 20;
         const MAX_AUTO_MEMORY_BYTES: usize = 2 << 30;
         const FALLBACK_DISK_BYTES: u64 = 1 << 30;
@@ -185,11 +185,14 @@ impl CacheSettings {
         self.configs().map(drop)
     }
 
-    fn configs(&self) -> exn::Result<(CacheConfig, CacheConfig), IoError> {
+    pub(crate) fn configs(&self) -> exn::Result<(CacheConfig, CacheConfig), IoError> {
         self.configs_for(goose_ir::GlobalContext::current().available_parallelism())
     }
 
-    fn configs_for(&self, parallelism: usize) -> exn::Result<(CacheConfig, CacheConfig), IoError> {
+    pub(crate) fn configs_for(
+        &self,
+        parallelism: usize,
+    ) -> exn::Result<(CacheConfig, CacheConfig), IoError> {
         // cache2 promotes successful L2 reads. Isolate scan pages in a zero-L1 cache
         // so even reused small blocks and EOF tails cannot evict hot metadata.
         let overhead = self
@@ -222,7 +225,11 @@ impl CacheSettings {
     /// two Region buffers and each reclaimer one, so when that topology does not fit the
     /// memory budget, smaller Regions are tried down to two blocks, below the preferred
     /// 1 MiB minimum.
-    fn config(&self, read_wait: Duration, parallelism: usize) -> exn::Result<CacheConfig, IoError> {
+    pub(crate) fn config(
+        &self,
+        read_wait: Duration,
+        parallelism: usize,
+    ) -> exn::Result<CacheConfig, IoError> {
         let block = self.cache_block_bytes;
         if !block.is_power_of_two() || !(4096..=(16 << 20)).contains(&block) {
             return Err(exn::Exn::new(IoError::transport(
@@ -239,7 +246,7 @@ impl CacheSettings {
         }
     }
 
-    fn config_with_region(
+    pub(crate) fn config_with_region(
         &self,
         read_wait: Duration,
         parallelism: usize,
@@ -347,7 +354,7 @@ pub struct CacheStats {
 
 #[derive(Default)]
 pub struct LocalFileStore {
-    metrics: ObjectStoreMetrics,
+    pub(crate) metrics: ObjectStoreMetrics,
     local_policy: crate::LocalPathPolicy,
     handles: Mutex<HashMap<PathBuf, (u64, crate::PreadFile)>>,
 }
@@ -642,22 +649,67 @@ impl ObjectStore for LocalFileStore {
         Some(&self.metrics)
     }
 }
-struct Flight {
-    ready: ManualResetEvent,
-    // Byte offset within the block. A non-admitting scan can return a partial block.
-    result: OnceLock<Result<(usize, Bytes), IoError>>,
+pub(crate) mod test_internal {
+    use super::*;
+
+    pub struct Flight {
+        pub ready: ManualResetEvent,
+        // Byte offset within the block. A non-admitting scan can return a partial block.
+        pub result: OnceLock<Result<(usize, Bytes), IoError>>,
+    }
+
+    pub type Flights = Mutex<HashMap<Vec<u8>, Arc<Flight>>>;
+
+    pub struct Leader {
+        pub key: Vec<u8>,
+        pub flight: Arc<Flight>,
+        pub table: Arc<Flights>,
+    }
+
+    #[derive(Hash, PartialEq, Eq)]
+    pub struct LeaseKey {
+        // Keep the location for prefix invalidation without retaining signed query strings.
+        pub location: String,
+        pub identity: [u8; 32],
+    }
+
+    pub struct VersionLease {
+        pub published: Instant,
+        pub ttl: Duration,
+        pub metadata: ObjectReadMetadata,
+    }
+
+    pub struct LazyTier {
+        pub(super) read_admission_fallbacks: AtomicU64,
+        pub(super) path: PathBuf,
+        pub config: CacheConfig,
+        pub(super) persisted: asyncband::once::OnceCell<bool>,
+        pub(super) device: OnceLock<crate::local_io::Device>,
+        pub opened: OnceLock<(Cache, crate::memory::IoMemoryCharge)>,
+        pub opening: Arc<asyncband::mutex::Mutex<()>>,
+        pub(super) closed: AtomicBool,
+    }
+
+    #[derive(Clone, Copy)]
+    pub enum RefillMode {
+        Bypass,
+        Optional,
+        WorkingSet,
+    }
 }
-type Flights = Mutex<HashMap<Vec<u8>, Arc<Flight>>>;
-struct Leader {
-    key: Vec<u8>,
-    flight: Arc<Flight>,
-    table: Arc<Flights>,
-}
+pub(crate) use test_internal::Flight;
+pub(crate) use test_internal::Flights;
+pub(crate) use test_internal::LazyTier;
+pub(crate) use test_internal::Leader;
+pub(crate) use test_internal::LeaseKey;
+pub(crate) use test_internal::RefillMode;
+pub(crate) use test_internal::VersionLease;
+
 impl Leader {
-    fn finish(&self, result: Result<Bytes, IoError>) {
+    pub fn finish(&self, result: Result<Bytes, IoError>) {
         self.finish_at(0, result);
     }
-    fn finish_at(&self, offset: usize, result: Result<Bytes, IoError>) {
+    pub fn finish_at(&self, offset: usize, result: Result<Bytes, IoError>) {
         let _ = self.flight.result.set(result.map(|bytes| (offset, bytes)));
         self.flight.ready.set();
     }
@@ -678,19 +730,6 @@ impl Drop for Leader {
 const MAX_VERSION_LEASES: usize = 32_768;
 const MAX_LEASE_PATH_BYTES: usize = 4096;
 
-#[derive(Hash, PartialEq, Eq)]
-struct LeaseKey {
-    // Keep the location for prefix invalidation without retaining signed query strings.
-    location: String,
-    identity: [u8; 32],
-}
-
-struct VersionLease {
-    published: Instant,
-    ttl: Duration,
-    metadata: ObjectReadMetadata,
-}
-
 struct LeaseProbe {
     key: LeaseKey,
     ttl: Duration,
@@ -700,7 +739,7 @@ struct LeaseProbe {
 
 /// Drops the older half of live leases so a working set larger than the cap keeps reusing its
 /// newer half instead of losing every lease at once.
-fn evict_oldest_half(entries: &mut HashMap<LeaseKey, VersionLease>) {
+pub(crate) fn evict_oldest_half(entries: &mut HashMap<LeaseKey, VersionLease>) {
     let mut published: Vec<Instant> = entries.values().map(|lease| lease.published).collect();
     let evict = published.len() / 2;
     if evict == 0 {
@@ -737,19 +776,8 @@ fn invalidation_location(key: &str) -> String {
     }
 }
 
-struct LazyTier {
-    read_admission_fallbacks: AtomicU64,
-    path: PathBuf,
-    config: CacheConfig,
-    persisted: asyncband::once::OnceCell<bool>,
-    device: OnceLock<crate::local_io::Device>,
-    opened: OnceLock<(Cache, crate::memory::IoMemoryCharge)>,
-    opening: Arc<asyncband::mutex::Mutex<()>>,
-    closed: AtomicBool,
-}
-
 impl LazyTier {
-    fn new(path: PathBuf, config: CacheConfig) -> Self {
+    pub fn new(path: PathBuf, config: CacheConfig) -> Self {
         Self {
             read_admission_fallbacks: AtomicU64::new(0),
             path,
@@ -762,7 +790,7 @@ impl LazyTier {
         }
     }
 
-    async fn open(self: &Arc<Self>) -> exn::Result<&Cache, IoError> {
+    pub async fn open(self: &Arc<Self>) -> exn::Result<&Cache, IoError> {
         if self.closed.load(Ordering::Acquire) {
             exn::bail!(IoError::transport("Object cache tier is closed"));
         }
@@ -826,7 +854,7 @@ impl LazyTier {
         Ok(&self.opened.get().expect("completed cache open").0)
     }
 
-    async fn close_warm(&self) -> exn::Result<(), IoError> {
+    pub async fn close_warm(&self) -> exn::Result<(), IoError> {
         let _opening = self.opening.lock().await;
         self.closed.store(true, Ordering::Release);
         if let Some((cache, _)) = self.opened.get() {
@@ -847,19 +875,22 @@ impl LazyTier {
 
 // Scope only the synchronous construction of the scan. Its bound cache view
 // travels with the source into demand, lookahead and late column reads.
-tokio::task_local! { pub(crate) static REPLAY_SOURCE: (); }
+pub(crate) mod replay_internal {
+    tokio::task_local! { pub static REPLAY_SOURCE: (); }
+}
+pub(crate) use replay_internal::REPLAY_SOURCE;
 
 pub struct CachingObjectStore {
     allow_scan_fill: bool,
     inner: Arc<dyn ObjectStore>,
     origins: Arc<origins::CacheOrigins>,
-    hot: Arc<LazyTier>,
-    scan: Arc<LazyTier>,
+    pub(crate) hot: Arc<LazyTier>,
+    pub(crate) scan: Arc<LazyTier>,
     block: usize,
-    flights: Arc<Flights>,
+    pub(crate) flights: Arc<Flights>,
     leases: Arc<Mutex<VersionLeases>>,
-    refill: Arc<ScanRefill>,
-    bypasses: Arc<AtomicU64>,
+    pub(crate) refill: Arc<ScanRefill>,
+    pub(crate) bypasses: Arc<AtomicU64>,
 }
 impl Drop for CachingObjectStore {
     fn drop(&mut self) {
@@ -890,13 +921,6 @@ async fn open_cache(path: PathBuf, config: CacheConfig) -> exn::Result<Cache, Io
     result.map_err(|error| exn::Exn::new(IoError::transport(error.to_string())))
 }
 
-#[derive(Clone, Copy)]
-enum RefillMode {
-    Bypass,
-    Optional,
-    WorkingSet,
-}
-
 impl CachingObjectStore {
     pub async fn open(
         dir: &Path,
@@ -908,7 +932,7 @@ impl CachingObjectStore {
 
     /// Opens the tiers with configurations already derived from `settings`, so tests can
     /// pick the host parallelism that shapes them.
-    fn open_configured(
+    pub(crate) fn open_configured(
         dir: &Path,
         settings: &CacheSettings,
         (meta_config, data_config): (CacheConfig, CacheConfig),
@@ -1016,7 +1040,7 @@ impl CachingObjectStore {
         *hash.finalize().as_bytes()
     }
 
-    fn lease_key(key: &str, namespace: Option<&str>) -> LeaseKey {
+    pub(crate) fn lease_key(key: &str, namespace: Option<&str>) -> LeaseKey {
         LeaseKey {
             location: invalidation_location(key),
             identity: Self::lease_identity(key, namespace),
@@ -1226,7 +1250,7 @@ impl CachingObjectStore {
             );
         }
     }
-    fn block_keys(
+    pub(crate) fn block_keys(
         &self,
         obj_key: &str,
         namespace: Option<&str>,
@@ -1260,7 +1284,7 @@ impl CachingObjectStore {
         }
     }
 
-    async fn read(
+    pub(crate) async fn read(
         &self,
         obj_key: &str,
         ranges: &[ByteRange],
@@ -1275,7 +1299,7 @@ impl CachingObjectStore {
         .await
     }
 
-    async fn read_cached(
+    pub(crate) async fn read_cached(
         &self,
         obj_key: &str,
         ranges: &[ByteRange],
@@ -1954,29 +1978,3 @@ pub fn hot_bytes_from_store(
         crate::object_store::admitted_hot_bytes_async(store.as_ref(), &key).await
     }))
 }
-
-#[cfg(test)]
-pub(crate) fn replace_with_matching_times(path: &Path, replacement: &Path) {
-    #[cfg(windows)]
-    use std::os::windows::fs::FileTimesExt;
-
-    let original = std::fs::metadata(path).unwrap();
-    let times = std::fs::FileTimes::new().set_modified(original.modified().unwrap());
-    #[cfg(windows)]
-    let times = times.set_created(original.created().unwrap());
-    File::options()
-        .write(true)
-        .open(replacement)
-        .unwrap()
-        .set_times(times)
-        .unwrap();
-    std::fs::rename(replacement, path).unwrap();
-    let current = std::fs::metadata(path).unwrap();
-    assert_eq!(current.len(), original.len());
-    assert_eq!(current.modified().unwrap(), original.modified().unwrap());
-    #[cfg(windows)]
-    assert_eq!(current.created().unwrap(), original.created().unwrap());
-}
-
-#[cfg(test)]
-mod tests;

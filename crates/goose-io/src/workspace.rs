@@ -22,9 +22,6 @@ mod composition;
 mod tooling;
 mod validate;
 
-#[cfg(test)]
-mod tests;
-
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;

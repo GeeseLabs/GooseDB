@@ -29,7 +29,7 @@ use crate::text_stream::MAX_TEXT_RECORD_BYTES;
 /// Streaming O(1)-memory state machine that computes quote-safe, record-aligned `(start, end)`
 /// byte stripes for an RFC 4180 CSV/TSV stream, skipping an optional UTF-8 BOM and the header row
 /// without buffering the entire file in RAM.
-pub(super) struct CsvStripeScanner {
+pub struct CsvStripeScanner {
     stripe_bytes: u64,
     offset: u64,
     bom_buf: [u8; 3],
@@ -80,7 +80,7 @@ impl PlainChunk {
 }
 
 impl CsvStripeScanner {
-    pub(super) fn new(
+    pub fn new(
         stripe_bytes: u64,
         delimiter: u8,
         options: &TextScanOptions,
@@ -109,7 +109,7 @@ impl CsvStripeScanner {
         }
     }
 
-    pub(super) fn set_record_window(&mut self, bytes: usize) {
+    pub fn set_record_window(&mut self, bytes: usize) {
         self.record_window = Some(bytes.clamp(1, MAX_TEXT_RECORD_BYTES) as u64);
     }
 
@@ -128,7 +128,7 @@ impl CsvStripeScanner {
         }
     }
 
-    pub(super) fn feed(&mut self, mut chunk: &[u8]) {
+    pub fn feed(&mut self, mut chunk: &[u8]) {
         if chunk.is_empty() {
             return;
         }
@@ -154,7 +154,7 @@ impl CsvStripeScanner {
         self.feed_bytes(chunk);
     }
 
-    pub(super) fn feed_checked(&mut self, chunk: &[u8]) -> exn::Result<(), IoError> {
+    pub fn feed_checked(&mut self, chunk: &[u8]) -> exn::Result<(), IoError> {
         self.feed(chunk);
         if self.oversized_record || self.offset - self.record_start > self.record_limit() + 1 {
             exn::bail!(self.record_error());
@@ -284,13 +284,13 @@ impl CsvStripeScanner {
     }
 
     /// Claims all completed, unskipped records after feeding a bounded scan window.
-    pub(super) fn take_complete_records(&mut self) -> (u64, u64) {
+    pub fn take_complete_records(&mut self) -> (u64, u64) {
         let start = self.stripe_start;
         self.stripe_start = self.record_start.max(start);
         (start, self.stripe_start)
     }
 
-    pub(super) fn finish_checked(mut self) -> exn::Result<(u64, Vec<(u64, u64)>), IoError> {
+    pub fn finish_checked(mut self) -> exn::Result<(u64, Vec<(u64, u64)>), IoError> {
         if !self.bom_resolved && self.bom_len > 0 {
             self.bom_resolved = true;
             let mut tmp = [0u8; 3];

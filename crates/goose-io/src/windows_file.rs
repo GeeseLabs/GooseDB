@@ -30,7 +30,7 @@ use goose_ir::hash::Xxh3_64;
 
 /// Tagged Windows file identity separating native 128-bit IDs from 64-bit fallback indices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WindowsFileId {
+pub enum WindowsFileId {
     /// Win32 `FILE_ID_INFO` (64-bit volume serial number + 128-bit file identifier).
     FileId128 { volume: u64, id: [u8; 16] },
     /// Legacy `BY_HANDLE_FILE_INFORMATION` (32-bit volume serial + 64-bit file index).
@@ -38,7 +38,7 @@ pub(crate) enum WindowsFileId {
 }
 
 impl WindowsFileId {
-    pub(crate) fn update_hash(&self, hash: &mut Xxh3_64) {
+    pub fn update_hash(&self, hash: &mut Xxh3_64) {
         match *self {
             Self::FileId128 { volume, id } => {
                 hash.update(&[1]);
@@ -94,7 +94,7 @@ unsafe extern "system" {
 
 /// Returns true only when `GetFileInformationByHandleEx(FileIdInfo)` failed because the
 /// filesystem does not implement the `FileIdInfo` information class.
-fn is_file_id_info_unsupported(err: &io::Error) -> bool {
+pub fn is_file_id_info_unsupported(err: &io::Error) -> bool {
     const ERROR_INVALID_FUNCTION: i32 = 1;
     const ERROR_NOT_SUPPORTED: i32 = 50;
     const ERROR_INVALID_PARAMETER: i32 = 87;
@@ -111,7 +111,7 @@ fn is_file_id_info_unsupported(err: &io::Error) -> bool {
     )
 }
 
-fn fallback_identity_from_raw(
+pub fn fallback_identity_from_raw(
     volume: u32,
     index_high: u32,
     index_low: u32,
@@ -129,7 +129,7 @@ fn fallback_identity_from_raw(
 /// Open a metadata-only handle (`dwDesiredAccess = 0`) that also works on directories and
 /// read-restricted paths, matching `std::fs::metadata` semantics on Windows.
 #[cfg(windows)]
-pub(crate) fn open_metadata_handle(path: &Path) -> io::Result<File> {
+pub fn open_metadata_handle(path: &Path) -> io::Result<File> {
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     OpenOptions::new()
         .access_mode(0)
@@ -170,67 +170,4 @@ pub(crate) fn file_handle_identity(file: &File) -> io::Result<WindowsFileId> {
         return Err(io::Error::last_os_error());
     }
     fallback_identity_from_raw(info.volume, info.index_high, info.index_low)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn native_and_fallback_identities_with_identical_numeric_payloads_do_not_collide() {
-        let native = WindowsFileId::FileId128 {
-            volume: 0x1234_5678,
-            id: u128::from(0xDEAD_BEEF_u64).to_le_bytes(),
-        };
-        let fallback = fallback_identity_from_raw(0x1234_5678, 0, 0xDEAD_BEEF)
-            .expect("non-zero fallback identity");
-
-        assert_ne!(native, fallback);
-
-        let mut h1 = Xxh3_64::new();
-        native.update_hash(&mut h1);
-        let mut h2 = Xxh3_64::new();
-        fallback.update_hash(&mut h2);
-        assert_ne!(h1.digest(), h2.digest());
-    }
-
-    #[test]
-    fn fallback_gate_only_allows_unsupported_info_class_errors() {
-        for code in [1, 50, 87, 120] {
-            assert!(is_file_id_info_unsupported(&io::Error::from_raw_os_error(
-                code
-            )));
-        }
-        for code in [2, 5, 6, 32, 1117] {
-            assert!(!is_file_id_info_unsupported(&io::Error::from_raw_os_error(
-                code
-            )));
-        }
-        assert!(!is_file_id_info_unsupported(&io::Error::other(
-            "non-os error"
-        )));
-    }
-
-    #[test]
-    fn fallback_rejects_zero_volume_and_zero_index() {
-        let err = fallback_identity_from_raw(0, 0, 0).expect_err("all-zero fallback must fail");
-        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn win32_abi_struct_sizes_match_microsoft_docs() {
-        assert_eq!(size_of::<FileIdInfo>(), 24);
-        assert_eq!(align_of::<FileIdInfo>(), 8);
-        assert_eq!(size_of::<ByHandleFileInformation>(), 52);
-        assert_eq!(align_of::<ByHandleFileInformation>(), 4);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn metadata_handle_opens_directories_without_auth_error() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let handle = open_metadata_handle(dir.path()).expect("open directory metadata handle");
-        assert!(handle.metadata().expect("metadata").is_dir());
-    }
 }

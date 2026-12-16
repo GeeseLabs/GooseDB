@@ -47,7 +47,7 @@ fn short_number_text(raw: &str) -> Option<&str> {
     Some(if trimmed == "-0" { "0" } else { trimmed })
 }
 
-pub(super) enum Column {
+pub enum Column {
     Siblings {
         paths: goose_ir::variant::json::FieldProjection,
         values: Vec<Column>,
@@ -70,7 +70,7 @@ pub(super) enum Column {
 }
 
 impl Column {
-    pub(super) fn new(dt: &DataType, cap: usize) -> Self {
+    pub fn new(dt: &DataType, cap: usize) -> Self {
         if *dt == DataType::Utf8 {
             return Self::Strings(StringViewBuilder::with_capacity(cap));
         }
@@ -89,7 +89,7 @@ impl Column {
         Self::Fixed(FixedColumnBuilder::with_capacity(dt, cap).expect("fixed-width text column"))
     }
 
-    pub(super) fn leaves(leaves: &[&goose_vector::VariantLeaf], cap: usize) -> Self {
+    pub fn leaves(leaves: &[&goose_vector::VariantLeaf], cap: usize) -> Self {
         if let [leaf] = leaves {
             return Self::leaf(leaf, cap);
         }
@@ -105,14 +105,14 @@ impl Column {
         }
     }
 
-    pub(super) fn take_leaf(&mut self, index: usize, dt: &DataType, cap: usize) -> Vector {
+    pub fn take_leaf(&mut self, index: usize, dt: &DataType, cap: usize) -> Vector {
         match self {
             Self::Siblings { values, .. } => values[index].take(dt, cap),
             _ => self.take(dt, cap),
         }
     }
 
-    pub(super) fn leaf(leaf: &goose_vector::VariantLeaf, cap: usize) -> Self {
+    pub fn leaf(leaf: &goose_vector::VariantLeaf, cap: usize) -> Self {
         Self::Leaf {
             path: leaf.path.clone(),
             values: Box::new(Self::new(&leaf.data_type(), cap)),
@@ -226,7 +226,7 @@ impl Column {
         Ok(())
     }
 
-    pub(super) fn json(
+    pub fn json(
         &mut self,
         raw: Option<&serde_json::value::RawValue>,
         dt: &DataType,
@@ -298,7 +298,7 @@ impl Column {
         self.primitive(raw, |raw, scratch| json_word(raw, dt, scratch))
     }
 
-    pub(super) fn truncate(&mut self, len: usize) {
+    pub fn truncate(&mut self, len: usize) {
         match self {
             Self::Siblings { values, .. } => values.iter_mut().for_each(|c| c.truncate(len)),
             Self::Leaf { values, .. } => values.truncate(len),
@@ -309,7 +309,7 @@ impl Column {
         }
     }
 
-    pub(super) fn take(&mut self, dt: &DataType, cap: usize) -> Vector {
+    pub fn take(&mut self, dt: &DataType, cap: usize) -> Vector {
         match self {
             Self::Siblings { values, .. } => values[0].take(dt, cap),
             Self::Leaf { values, .. } => values.take(dt, cap),
