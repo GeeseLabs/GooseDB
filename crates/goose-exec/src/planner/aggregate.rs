@@ -116,32 +116,6 @@ impl PhysicalPlanner<'_> {
         };
         let phases = self.config.plan_overrides.aggregate_phases;
         let multi_phase = phases != AggregatePhases::Single;
-        let mut pushed_groups = None;
-        if multi_phase
-            && grouping_sets.is_empty()
-            && aggr_exprs.is_empty()
-            && default_groups.is_empty()
-            && !group_exprs.is_empty()
-            && let Some(pushed) = eager::plan_distinct_groups(
-                &inp,
-                group_exprs,
-                schema,
-                num_workers,
-                self.catalog,
-                self.stats,
-            )?
-        {
-            pushed_groups = Some(
-                pushed
-                    .schema()
-                    .fields
-                    .iter()
-                    .map(col_ref)
-                    .collect::<Vec<_>>(),
-            );
-            inp = pushed;
-        }
-        let group_exprs = pushed_groups.as_deref().unwrap_or(group_exprs);
         if multi_phase
             && grouping_sets.is_empty()
             && default_groups.is_empty()

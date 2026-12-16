@@ -1,0 +1,33 @@
+---
+source: crates/goose-dataframe/tests/behavior/eager_distinct.rs
+assertion_line: 157
+---
+== positive_inner_equi_join_distinct_pushes_dedup_below_join
+SELECT DISTINCT d.label, f.tag FROM fact f JOIN dim d ON f.fk = d.pk ORDER BY d.label, f.tag
+---- physical plan
+SortExec: [label ASC NULLS LAST, tag ASC NULLS LAST]
+└─ HashAggExec (Single): keys=[label, tag], aggs=[]
+   └─ HashJoinExec (Inner): on=[fk = pk], pruned_cols=(1+1), build=right
+      ├─ HashAggExec (Single): keys=[fk, tag], aggs=[]
+      │  └─ MorselScanExec: fact projection=[fk, tag]
+      └─ MorselScanExec: dim projection=[pk, label]
+
+
+== negative_left_join_distinct_does_not_push_dedup_below_join
+SELECT DISTINCT d.label, f.tag FROM fact f LEFT JOIN dim d ON f.fk = d.pk ORDER BY d.label NULLS LAST, f.tag
+---- physical plan
+SortExec: [label ASC NULLS LAST, tag ASC NULLS LAST]
+└─ HashAggExec (Single): keys=[label, tag], aggs=[]
+   └─ HashJoinExec (Left): on=[fk = pk], pruned_cols=(1+1), build=right
+      ├─ MorselScanExec: fact projection=[fk, tag]
+      └─ MorselScanExec: dim projection=[pk, label]
+
+
+== negative_non_equi_inner_join_distinct_does_not_push_dedup_below_join
+SELECT DISTINCT d.label, f.tag FROM fact f JOIN dim d ON f.fk = d.pk AND f.val > d.thresh ORDER BY d.label, f.tag
+---- physical plan
+SortExec: [label ASC NULLS LAST, tag ASC NULLS LAST]
+└─ HashAggExec (Single): keys=[label, tag], aggs=[]
+   └─ HashJoinExec (Inner): on=[fk = pk], filter=(val > thresh), pruned_cols=(1+1), build=right
+      ├─ MorselScanExec: fact projection=[fk, tag, val]
+      └─ MorselScanExec: dim projection=[pk, thresh, label]

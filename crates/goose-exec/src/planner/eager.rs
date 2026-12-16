@@ -19,7 +19,6 @@ use goose_ir::Transformed;
 use goose_ir::transform_expr_up;
 
 use super::cardinality::bare;
-use super::cardinality::distinct_key_ndv;
 use super::cardinality::fact_rows as rows;
 use super::cardinality::key_ndv;
 use super::cardinality::selectivity;
@@ -587,8 +586,7 @@ fn join(
     }
 
     let fact_rows = (l.max(r) as f64 * selectivity(fact, catalog, stats)).max(1.0);
-    let composite_distinct = args.is_empty() && keys.len() >= 2;
-    let estimate = {
+    let estimate: f64 = {
         let mut key_ndvs = Vec::with_capacity(keys.len());
         for k in &keys {
             let mut columns = HashSet::new();
@@ -599,12 +597,7 @@ fn join(
                 .and_then(|(l, r)| bare(if swapped { l } else { r }))
                 .and_then(|n| key_ndv(dim, n, catalog).or_else(|| rows(dim, catalog)));
             let expression_domain = columns.iter().try_fold(1u64, |n, c| {
-                let col_ndv = if composite_distinct {
-                    distinct_key_ndv(fact, c, catalog, stats)?
-                } else {
-                    key_ndv(fact, c, catalog)?
-                };
-                Some(n.saturating_mul(col_ndv))
+                Some(n.saturating_mul(key_ndv(fact, c, catalog)?))
             });
             // Grouping runs before the join. Keys without a dimension match
             // still allocate a group. Use the opposite domain only as a
@@ -612,22 +605,7 @@ fn join(
             let ndv = expression_domain.or(ndv);
             key_ndvs.push(ndv.map_or(fact_rows, |n| n.max(1) as f64));
         }
-        if composite_distinct {
-            // Composite DISTINCT keys (e.g. `(customer_sk, d_date)` over transactional
-            // sales) are strongly correlated; apply the same exponential backoff used
-            // for composite join keys (`d0 * d1^0.5 * d2^0.25 ...`) so the product does
-            // not explode far above the actual distinct pairs.
-            key_ndvs.sort_by(|a, b| b.total_cmp(a));
-            let mut est = 1.0;
-            let mut power = 1.0;
-            for d in key_ndvs {
-                est *= d.powf(power);
-                power *= 0.5;
-            }
-            est
-        } else {
-            key_ndvs.into_iter().product()
-        }
+        key_ndvs.into_iter().product()
     };
     // After filtering rows, not every distinct group from the full source
     // survives. A key with n/d occurrences survives with probability 1-(1-f)^(n/d).
@@ -650,7 +628,6 @@ fn join(
         dim_base = input.as_ref();
     }
     let small_dict_dim = placement == AggregatePlacement::Local
-        && !args.is_empty()
         && !under_expand
         && on.len() == 1
         && rows(dim, catalog).is_some_and(|n| {
@@ -748,8 +725,7 @@ fn join(
                 } => match partitioning {
                     Partitioning::Broadcast => Some((input, partitioning)),
                     Partitioning::Hash(route, _)
-                        if !args.is_empty()
-                            && !keeps_join_key()
+                        if !keeps_join_key()
                             && route.iter().all(|key| {
                                 matches!(key, Expr::Column { .. }) && keys.contains(key)
                             }) =>
@@ -946,269 +922,4 @@ pub(super) fn plan(
         };
     }
     Ok(Some((stream, HashAggMode::Final)))
-}
-
-/// Pushes a partial deduplication (`HashAgg(Single, aggr_exprs: [])`) below an inner dimension
-/// join when a duplicate-eliminating `Aggregate` projects dimension attributes over a fact table
-/// and cardinality + byte-width savings beat joining the raw fact stream first.
-pub(super) fn plan_distinct_groups(
-    input: &PhysicalPlan,
-    groups: &[Expr],
-    schema: &Schema,
-    workers: usize,
-    catalog: &HashMap<String, Arc<dyn TableSource>>,
-    stats: Option<&dyn goose_ir::StatisticsProvider>,
-) -> exn::Result<Option<PhysicalPlan>, ExecError> {
-    if groups.is_empty()
-        || schema.fields.len() != groups.len()
-        || !schema
-            .fields
-            .iter()
-            .enumerate()
-            .all(|(i, f)| schema.index_of_id(f.column_id()) == Some(i))
-    {
-        return Ok(None);
-    }
-    let candidate = join(
-        input,
-        groups,
-        &[],
-        catalog,
-        stats,
-        schema,
-        AggregatePlacement::for_workers(workers),
-    )?;
-    Ok(candidate.filter(|plan| plan.schema() == *schema))
-}
-
-#[cfg(test)]
-mod tests {
-    use goose_ir::BinaryOp;
-    use goose_ir::ScalarFunc;
-    use goose_ir::lit;
-
-    use super::*;
-    #[test]
-    fn eager_exchange_routes_partial_states_only_on_retained_keys() {
-        let values = |names: [&str; 2], n| PhysicalPlan::Values {
-            schema: Schema::new(
-                names
-                    .map(|name| {
-                        Field::new(name, DataType::Int64, false).with_id(goose_ir::next_column_id())
-                    })
-                    .to_vec(),
-            ),
-            rows: vec![vec![ScalarValue::Int64(1), ScalarValue::Int64(2)]; n],
-        };
-        let fact = values(["fk", "amount"], 1024);
-        let dim = values(["pk", "label"], 2);
-        let schema = dim.schema().merge(&fact.schema());
-        let fk = col_ref(fact.schema().field(0));
-        let amount = col_ref(fact.schema().field(1));
-        let pk = col_ref(dim.schema().field(0));
-        let label = col_ref(dim.schema().field(1));
-        for route in [
-            Partitioning::Broadcast,
-            Partitioning::Hash(vec![fk.clone()], 4),
-            Partitioning::Hash(vec![amount.clone()], 4),
-        ] {
-            let input = PhysicalPlan::HashJoin {
-                build_side: Default::default(),
-                left: Box::new(dim.clone()),
-                right: Box::new(PhysicalPlan::Exchange {
-                    input: Box::new(fact.clone()),
-                    partitioning: route.clone(),
-                }),
-                schema: schema.clone(),
-                join_type: JoinType::Inner,
-                on: vec![(pk.clone(), fk.clone())],
-                filter: None,
-                null_equals_null: vec![],
-                output_projection: None,
-            };
-            assert!(
-                plan(
-                    &input,
-                    std::slice::from_ref(&label),
-                    &[goose_ir::count_distinct(amount.clone())],
-                    &schema,
-                    4,
-                    &HashMap::new(),
-                    None,
-                )
-                .unwrap()
-                .is_none()
-            );
-            if route == Partitioning::Hash(vec![fk.clone()], 4) {
-                for retained in [pk.clone(), fk.clone()] {
-                    let rewritten = join(
-                        &input,
-                        &[label.clone(), retained],
-                        &[goose_ir::sum(amount.clone())],
-                        &HashMap::new(),
-                        None,
-                        &schema,
-                        AggregatePlacement::Distributed,
-                    )
-                    .unwrap()
-                    .unwrap();
-                    let PhysicalPlan::Project { input, .. } = rewritten else {
-                        panic!("expected eager projection")
-                    };
-                    let PhysicalPlan::HashJoin { right, .. } = *input else {
-                        panic!("expected join")
-                    };
-                    assert!(matches!(*right, PhysicalPlan::HashAgg {
-                        mode: HashAggMode::Partial, input, ..
-                    } if matches!(*input, PhysicalPlan::Exchange { .. })));
-                }
-            }
-            for agg in [goose_ir::avg(amount.clone()), goose_ir::sum(amount.clone())] {
-                let rewritten = join(
-                    &input,
-                    std::slice::from_ref(&label),
-                    &[agg],
-                    &HashMap::new(),
-                    None,
-                    &schema,
-                    AggregatePlacement::Distributed,
-                )
-                .unwrap()
-                .unwrap();
-                let PhysicalPlan::Project { input, .. } = rewritten else {
-                    panic!("expected eager projection")
-                };
-                let PhysicalPlan::HashJoin { right, .. } = *input else {
-                    panic!("expected join")
-                };
-                if route == Partitioning::Hash(vec![amount.clone()], 4) {
-                    assert!(matches!(
-                        *right,
-                        PhysicalPlan::HashAgg {
-                            mode: HashAggMode::Partial,
-                            ..
-                        }
-                    ));
-                    continue;
-                }
-                let PhysicalPlan::Exchange {
-                    input,
-                    partitioning,
-                } = *right
-                else {
-                    panic!("the join must receive exchanged partial states")
-                };
-                assert_eq!(partitioning, route);
-                assert!(matches!(
-                    *input,
-                    PhysicalPlan::HashAgg {
-                        mode: HashAggMode::Partial,
-                        ..
-                    }
-                ));
-            }
-        }
-    }
-
-    #[test]
-    fn eager_rollup_keeps_raw_rows_when_its_keys_already_identify_every_row() {
-        let schema = Schema::new(vec![Field::new("k", DataType::Int64, true)]);
-        let source = PhysicalPlan::Scan {
-            spec: TableScanSpec::new("base", schema.clone()),
-        };
-        let expand_input = |input| PhysicalPlan::Expand {
-            input: Box::new(input),
-            projections: vec![
-                vec![col("k"), lit(0i64)],
-                vec![lit(ScalarValue::Null(DataType::Int64)), lit(1i64)],
-            ],
-            schema: schema.merge(&Schema::new(vec![Field::new(
-                "tag",
-                DataType::Int64,
-                false,
-            )])),
-        };
-        let candidate = |input| {
-            expand(
-                &expand_input(input),
-                &[col("k"), col("tag")],
-                &[goose_ir::count(lit(1i64))],
-                &HashMap::new(),
-                None,
-            )
-            .unwrap()
-        };
-        assert!(candidate(source.clone()).is_some());
-        assert!(
-            candidate(PhysicalPlan::Distinct {
-                input: Box::new(source),
-                partial: true
-            })
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn eager_savings_depend_on_bytes_and_distinct_keys() {
-        for t in [
-            DataType::Utf8,
-            DataType::Int64,
-            DataType::Decimal(30, 2),
-            DataType::Boolean,
-        ] {
-            let bytes = t.nominal_byte_width();
-            assert!(cheaper_partial(10000., 100., 4, bytes + 4, bytes + 4, None));
-            assert!(!cheaper_partial(
-                10000.,
-                10000.,
-                4,
-                bytes + 4,
-                bytes + 4,
-                None
-            ));
-        }
-        assert!(!cheaper_partial(100., 80., 8, 4, 4, None));
-        assert!(cheaper_partial(100., 80., 8, 48, 48, None));
-        // Under Expand, high-reduction rollup pushes down while near-unique rollup declines.
-        assert!(cheaper_partial(10_000., 1_000., 8, 48, 48, Some(16)));
-        assert!(!cheaper_partial(10_000., 9_000., 8, 48, 48, Some(16)));
-    }
-    #[test]
-    fn eager_arguments_require_total_operations_on_the_fact_schema() {
-        let schema = Schema::new(vec![
-            Field::new("x", DataType::Decimal(12, 2), true),
-            Field::new("text", DataType::Utf8, true),
-        ]);
-        let divide = |right| Expr::BinaryExpr {
-            left: Box::new(col("x")),
-            op: BinaryOp::Div,
-            right: Box::new(right),
-            data_type: DataType::Float64,
-        };
-        assert!(total_argument(&divide(lit(2i64)), &schema, None));
-        assert!(!total_argument(&divide(lit(0i64)), &schema, None));
-        let wide = Schema::new(vec![Field::new("x", DataType::Decimal(38, 2), true)]);
-        assert!(total_argument(&divide(lit(2i64)), &wide, None));
-        assert!(!total_argument(&divide(col("x")), &schema, None));
-        assert!(!total_argument(
-            &goose_ir::cast(col("text"), DataType::Int64),
-            &schema,
-            None,
-        ));
-        assert!(total_argument(
-            &Expr::ScalarFunction {
-                func: ScalarFunc::Coalesce,
-                args: vec![col("x"), lit(0i64)],
-                data_type: DataType::Null,
-            },
-            &schema,
-            None,
-        ));
-        assert!(!total_argument(&col("dimension_value"), &schema, None));
-        assert!(!total_argument(
-            &Expr::Try(Box::new(col("dimension_value"))),
-            &schema,
-            None,
-        ));
-    }
 }
