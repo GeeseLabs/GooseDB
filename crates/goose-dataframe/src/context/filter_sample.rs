@@ -15,14 +15,16 @@
 //! Offline, versioned filter selectivity cache for cardinality estimation.
 //!
 //! Planning (`optimize`, `physical_plan`, `EXPLAIN`) performs zero data-file I/O:
-//! [`FilterSampleCache::lookup`] reads only pre-populated entries whose recorded
-//! `table_version` matches the source's current [`TableSource::statistics_version`].
+//! cache lookups read only pre-populated entries whose recorded `table_version`
+//! matches the source's current [`TableSource::statistics_version`].
 //! Missing or stale entries return `None` so the planner falls back to resident
 //! metadata and heuristic estimates without touching storage.
 //!
 //! Offline callers can populate or import versioned samples outside planning via
-//! [`SessionContext::collect_filter_sample`], [`SessionContext::collect_filter_samples_for_sql`],
-//! [`SessionContext::insert_filter_sample`], or [`SessionContext::import_filter_samples`].
+//! [`crate::SessionContext::collect_filter_sample`],
+//! [`crate::SessionContext::collect_filter_samples_for_sql`],
+//! [`crate::SessionContext::insert_filter_sample`], or
+//! [`crate::SessionContext::import_filter_samples`].
 
 use std::collections::HashMap;
 
