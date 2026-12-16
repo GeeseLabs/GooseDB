@@ -371,7 +371,7 @@ mutations (`cargo test -p goose-test-utils --test fuzz_smoke`). When you change 
 parser, run its target for a few minutes. Add a seeded regression test for any crash it
 finds. See [fuzz/README.md](fuzz/README.md).
 
-### Optimizer plan snapshots
+### Optimizer plan snapshots and transform traces
 
 SQL fixtures in `tests/optimizer/` run through the public EXPLAIN entry point and snapshot
 both logical and physical plans. Run `cargo test -p goose-dataframe sql_optimizer_plans`.
@@ -380,6 +380,20 @@ pushed predicates and join keys. Run `cargo test -p goose-optimizer`. On a misma
 inspect the diff and the adjacent `.snap.new` file. To accept an intentional plan
 change, run the affected test with `INSTA_UPDATE=always`, review the resulting
 `.snap` diff, and commit it with the optimizer change.
+
+When diagnosing an optimizer issue (missed rewrite, unexpected plan shape, fixed-point
+drift, or verification failure), start by tracing the query with `cargo x trace-opt` to
+locate the first diverging pass before modifying any rule:
+
+```sh
+cargo x trace-opt --facts --verify "CREATE TEMP TABLE t(a INT, b INT); SELECT a FROM t WHERE a = b AND a = 1"
+cargo x trace-opt --all-passes --why-not JoinReductions --tpch 0.01 "SELECT * FROM lineitem LIMIT 5"
+```
+
+Every optimizer PR must include both a **positive** transform-trace snapshot (rule fires:
+`initial -> [pass + facts] -> final`) and a **negative** guard trace snapshot (rule does
+not fire, verified with `--all-passes` / `--why-not`) under `crates/goose-optimizer/tests/`
+(never under `src/`).
 
 Debug builds verify the plan after every optimizer rule that changes it and fail the
 query with an internal error that names the rule and shows the plan before and after it.
