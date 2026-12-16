@@ -512,16 +512,19 @@ async fn run_local_sql(cfg: LocalSqlConfig) -> exn::Result<(), CliError> {
     .map_err(|e| CliError::internal(format!("Query task failed: {e}")))?
 }
 
-struct LocalSql {
+pub struct LocalSql {
     compute: ComputeConnections,
-    session: Session,
-    baseline: WorkspaceSpec,
+    pub session: Session,
+    pub baseline: WorkspaceSpec,
     layers: Mutex<workspace::SessionSettings>,
-    catalog: Mutex<Option<(fastant::Instant, repl::CatalogSnapshot)>>,
+    pub catalog: Mutex<Option<(fastant::Instant, repl::CatalogSnapshot)>>,
 }
 
 impl LocalSql {
-    fn new(db: &Arc<Database>, compute: ComputeConnections) -> exn::Result<Arc<Self>, CliError> {
+    pub fn new(
+        db: &Arc<Database>,
+        compute: ComputeConnections,
+    ) -> exn::Result<Arc<Self>, CliError> {
         let session = db
             .session(Default::default())
             .map_err(CliError::from_dataframe)?;
@@ -549,7 +552,7 @@ impl LocalSql {
         ))
     }
 
-    fn execute(
+    pub fn execute(
         &self,
         sql: &str,
         explain: bool,
@@ -665,7 +668,7 @@ impl LocalSql {
         })
     }
 
-    fn edit_workspace(&self, text: &str, out: &mut dyn Write) -> exn::Result<bool, CliError> {
+    pub fn edit_workspace(&self, text: &str, out: &mut dyn Write) -> exn::Result<bool, CliError> {
         let mut saved = self.layers.lock();
         let mut layers = saved.clone();
         let handled = workspace::edit(
@@ -691,7 +694,7 @@ impl LocalSql {
         self.catalog.lock().take();
     }
 
-    fn catalog_snapshot(&self) -> repl::CatalogSnapshot {
+    pub fn catalog_snapshot(&self) -> repl::CatalogSnapshot {
         let mut cache = self.catalog.lock();
         if let Some((_, snapshot)) = cache
             .as_ref()
@@ -974,72 +977,5 @@ fn run_interactive_repl(
                 .borrow_mut()
                 .execute(text, mode, out, &mut interrupt)
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn local(warehouse: &str) -> LocalSql {
-        let db = Database::open(warehouse, DatabaseOptions::default()).unwrap();
-        Arc::into_inner(LocalSql::new(&db, Default::default()).unwrap()).unwrap()
-    }
-
-    #[test]
-    fn local_catalog_retains_component_names_and_invalidates_on_changes() {
-        let sql = local(":memory:");
-        sql.edit_workspace("use sample", &mut io::sink()).unwrap();
-        let before = sql.catalog_snapshot();
-        assert!(before.columns_by_table.contains_key("sample.tpch.nation"));
-        assert!(!before.tables.iter().any(|name| name == "nation"));
-        sql.edit_workspace(".workspace reset", &mut io::sink())
-            .unwrap();
-        let output = sql
-            .execute(
-                r#"CREATE TEMP TABLE "literal.dot" AS SELECT 42 AS n"#,
-                false,
-                &AtomicBool::new(false),
-            )
-            .unwrap();
-        assert!(output.sink_summary.is_some());
-        assert!(sql.catalog.lock().is_none());
-        let after = sql.catalog_snapshot();
-        assert_eq!(after.columns_by_table[r#""literal.dot""#], ["n"]);
-        assert_eq!(after.tables.len(), before.tables.len() + 1);
-        sql.execute("SELECT 1", false, &AtomicBool::new(false))
-            .unwrap();
-        assert!(sql.catalog.lock().is_some());
-    }
-
-    #[test]
-    fn interrupted_submission_preserves_the_session_before_explain_or_execution() {
-        let sql = local(":memory:");
-        for explain in [true, false] {
-            let result = sql.execute(
-                "CREATE TEMP TABLE t AS SELECT 1",
-                explain,
-                &AtomicBool::new(true),
-            );
-            assert!(matches!(result, Err(error) if error.is_interrupted()));
-            assert_eq!(sql.session.progress().phase, "idle");
-        }
-    }
-
-    #[test]
-    fn embedded_warehouse_kind_and_explain_display() {
-        let catalog = local("https://catalog.example");
-        assert!(matches!(
-            catalog.baseline.catalogs["main"],
-            goose_io::workspace::CatalogSpec::IcebergRest { .. }
-        ));
-        let sql = local(":memory:");
-        for mode in ["EXPLAIN", "EXPLAIN VERBOSE", "EXPLAIN ANALYZE"] {
-            let query = format!("{mode} SELECT 'https://example.invalid/data?view=fixture' AS uri");
-            let result = sql.execute(&query, true, &AtomicBool::new(false)).unwrap();
-            assert!(result.plans.is_empty());
-            let text = result.explain_text.unwrap();
-            assert!(!text.contains("view=fixture"), "{text}");
-        }
     }
 }

@@ -1,0 +1,189 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+pub mod cli {
+    pub use crate::cli::Cli;
+    pub use crate::cli::Command;
+    pub use crate::cli::ConfigFiles;
+    pub use crate::cli::OutputFormat;
+    pub use crate::cli::ProvisionerKind;
+    pub use crate::cli::ShuffleCompressionArg;
+    pub use crate::cli::parse_cli_from;
+}
+pub mod client {
+    pub use crate::client::JobRef;
+    pub use crate::client::Remote;
+    pub use crate::client::RemoteCatalogCache;
+    pub use crate::client::parse_http_error;
+}
+pub mod config {
+    pub use crate::config::ByteSize;
+    pub use crate::config::ServerConfigFile;
+    pub use crate::config::cluster_credentials;
+    pub use crate::config::resolve_bool_env;
+    pub mod client {
+        pub use crate::config::client::ClientSettings;
+    }
+    pub mod diagnostic {
+        pub use crate::config::diagnostic::diagnostic;
+        pub use crate::config::diagnostic::parse;
+    }
+    pub mod layers {
+        pub use crate::config::layers::Settings;
+    }
+}
+pub mod entry {
+    #[cfg(target_os = "linux")]
+    pub use crate::entry::NR_OPEN_PATH;
+    pub use crate::entry::clamp_nofile_target;
+    #[cfg(target_os = "linux")]
+    pub use crate::entry::nr_open_ceiling;
+    pub use crate::entry::parse_nr_open;
+}
+pub mod error {
+    pub use crate::error::CliError;
+}
+pub mod flock {
+    pub use crate::flock::LocalWorkers;
+    pub mod profile {
+        pub use crate::flock::profile::GIB;
+        pub use crate::flock::profile::LocalFlockSpec;
+        pub use crate::flock::profile::NodeLimits;
+        pub use crate::flock::profile::lookup_profile;
+        pub use crate::flock::profile::max_local_nodes;
+    }
+}
+pub mod output {
+    pub use crate::output::HumanRows;
+    pub use crate::output::OutputColumn;
+    pub use crate::output::QueryOutput;
+    pub use crate::output::RenderOptions;
+    pub use crate::output::clipped;
+    pub use crate::output::render_human;
+    pub use crate::output::render_sql_output;
+}
+pub mod platform {
+    pub use crate::platform::derive_memory_envelope;
+    pub use crate::platform::resolve_cache_settings;
+    pub use crate::platform::resolve_memory_limit_bytes;
+}
+pub mod profile {
+    pub use crate::profile::finish_reports;
+    pub mod export {
+        pub use crate::profile::export::LIMIT;
+        pub use crate::profile::export::Limited;
+        pub use crate::profile::export::Report;
+        pub use crate::profile::export::from_capture;
+        pub use crate::profile::export::oversize_message;
+        pub use crate::profile::export::write_report;
+        pub mod charts {
+            pub use crate::profile::export::charts::Bar;
+            pub use crate::profile::export::charts::Chart;
+            pub use crate::profile::export::charts::CpuProfile;
+            pub use crate::profile::export::charts::Lane;
+            pub use crate::profile::export::charts::flame;
+        }
+        pub mod heap {
+            pub use crate::profile::export::heap::flame_from_str;
+            pub use crate::profile::export::heap::unbias_sampled_bytes;
+        }
+        pub mod memory {
+            pub use crate::profile::export::memory::build_report;
+        }
+        pub mod timeline {
+            pub use crate::profile::export::timeline::compact;
+        }
+    }
+    pub mod memory {
+        pub use crate::profile::memory::MemoryCapture;
+        #[cfg(target_os = "linux")]
+        pub use crate::profile::memory::parse_statm_rss_bytes;
+        #[cfg(target_os = "linux")]
+        pub use crate::profile::memory::parse_status_vm_hwm_bytes;
+        #[cfg(target_os = "linux")]
+        pub use crate::profile::memory::read_jemalloc_stats;
+    }
+    pub mod recorder {
+
+        pub use crate::profile::recorder::current_operator;
+        pub use crate::profile::recorder::recorded_input_rows;
+        pub use crate::profile::recorder::start;
+    }
+    pub mod samples {
+        pub use crate::profile::samples::id;
+        pub use crate::profile::samples::retain_samples;
+    }
+    pub mod scheduler {
+        pub use crate::profile::scheduler::Snapshot;
+        #[cfg(target_os = "linux")]
+        pub mod linux {
+            pub use crate::profile::scheduler::linux::steal;
+            pub use crate::profile::scheduler::linux::thread;
+        }
+    }
+}
+pub mod repl {
+    pub use crate::repl::DEFAULT_HISTORY_SIZE;
+    pub use crate::repl::Destination;
+    pub use crate::repl::OutputFile;
+    pub use crate::repl::ReplSettings;
+    pub use crate::repl::Session;
+    pub use crate::repl::color_enabled;
+    pub use crate::repl::output_error;
+    pub use crate::repl::run;
+    pub mod commands {
+        pub use crate::repl::commands::help;
+        pub use crate::repl::commands::table_matches;
+    }
+    pub mod helper {
+        pub use crate::repl::helper::CatalogSnapshot;
+        pub use crate::repl::helper::GooseReplHelper;
+        pub use crate::repl::helper::declaration_prefix;
+        pub use crate::repl::helper::first_sql_word;
+        pub use crate::repl::helper::is_complete;
+    }
+    pub mod history {
+        pub use crate::repl::history::ReplHistory;
+        pub use crate::repl::history::clear;
+        pub use crate::repl::history::config;
+        pub use crate::repl::history::load;
+        pub use crate::repl::history::path;
+        pub use crate::repl::history::save;
+        pub use crate::repl::history::should_persist_history;
+    }
+    pub mod progress {
+        pub use crate::repl::progress::CPU_STEP;
+        pub use crate::repl::progress::CpuWindow;
+        pub use crate::repl::progress::DisplayState;
+        pub use crate::repl::progress::LineFields;
+    }
+}
+pub mod serve {
+    pub use crate::serve::parse_shuffle_compression_env;
+    pub use crate::serve::resolve_serve_config;
+}
+pub mod sql {
+    pub use crate::sql::LocalSql;
+}
+pub mod worker {
+    pub use crate::worker::connect_tunnel_seeds;
+    pub use crate::worker::resolve_worker_config;
+}
+pub mod workspace {
+    pub use crate::workspace::SessionSettings;
+    pub use crate::workspace::edit;
+    pub use crate::workspace::load;
+    pub use crate::workspace::parse_text;
+    pub use crate::workspace::remote_script_credentials;
+}

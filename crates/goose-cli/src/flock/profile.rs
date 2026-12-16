@@ -20,19 +20,19 @@ use crate::config::ByteSize;
 use crate::error::CliError;
 use crate::output::stdout_line;
 
-const GIB: usize = 1 << 30;
+pub const GIB: usize = 1 << 30;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct NodeLimits {
+pub struct NodeLimits {
     pub threads: usize,
     pub memory_bytes: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
-struct RecommendedProfile {
+pub struct RecommendedProfile {
     name: &'static str,
-    threads: usize,
-    memory_bytes: usize,
+    pub threads: usize,
+    pub memory_bytes: usize,
     description: &'static str,
 }
 
@@ -63,7 +63,7 @@ const PROFILES: [RecommendedProfile; 4] = [
     },
 ];
 
-fn lookup_profile(name: &str) -> exn::Result<RecommendedProfile, CliError> {
+pub fn lookup_profile(name: &str) -> exn::Result<RecommendedProfile, CliError> {
     PROFILES
         .into_iter()
         .find(|p| p.name.eq_ignore_ascii_case(name))
@@ -75,7 +75,7 @@ fn lookup_profile(name: &str) -> exn::Result<RecommendedProfile, CliError> {
         })
 }
 
-fn max_local_nodes(
+pub fn max_local_nodes(
     threads: usize,
     memory_bytes: Option<usize>,
     cores: usize,
@@ -90,7 +90,7 @@ fn max_local_nodes(
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct LocalFlockSpec {
+pub struct LocalFlockSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
     pub threads: usize,
@@ -100,7 +100,7 @@ pub(crate) struct LocalFlockSpec {
 }
 
 impl LocalFlockSpec {
-    pub(crate) fn resolve(
+    pub fn resolve(
         profile: Option<&str>,
         threads: Option<usize>,
         memory_limit: Option<ByteSize>,
@@ -259,24 +259,4 @@ pub(crate) fn show_profiles(
         ))?;
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn capacity_counts_whole_nodes_and_uses_both_limits() {
-        let small = lookup_profile("small").unwrap();
-        assert_eq!(small.threads, 4);
-        assert_eq!(small.memory_bytes, 8 * GIB);
-        assert_eq!(max_local_nodes(8, Some(32 * GIB), 16, Some(63 * GIB)), 1);
-        assert_eq!(max_local_nodes(8, Some(32 * GIB), 7, Some(64 * GIB)), 0);
-        assert_eq!(max_local_nodes(8, Some(32 * GIB), 16, None), 2);
-        assert_eq!(max_local_nodes(4, None, 16, Some(8 * GIB)), 4);
-        assert!(lookup_profile("unknown").is_err());
-        assert!(LocalFlockSpec::resolve(None, Some(0), None, 0, 0).is_err());
-        assert!(LocalFlockSpec::resolve(None, None, Some(ByteSize(0)), 0, 0).is_err());
-        assert!(LocalFlockSpec::resolve(None, Some(1), None, 2, 1).is_err());
-    }
 }

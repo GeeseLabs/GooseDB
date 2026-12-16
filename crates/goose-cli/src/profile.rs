@@ -16,10 +16,10 @@
 mod clocks;
 mod counters;
 pub(crate) mod export;
-mod memory;
-mod recorder;
-mod samples;
-mod scheduler;
+pub(crate) mod memory;
+pub(crate) mod recorder;
+pub(crate) mod samples;
+pub(crate) mod scheduler;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
@@ -37,7 +37,7 @@ const CAPTURE_DIR: &str = "GOOSE_PROFILE_CAPTURE_DIR";
 
 #[derive(clap::Args, Debug)]
 #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
-pub(crate) struct Args {
+pub struct Args {
     #[command(subcommand)]
     command: Option<ProfileCommand>,
     /// One SQL statement
@@ -259,7 +259,7 @@ pub(crate) fn run(args: &Args) -> io::Result<()> {
     finish_reports(&out, args.no_sql, args.svg, io::stderr().lock())
 }
 
-fn finish_reports(out: &Path, no_sql: bool, svg: bool, mut log: impl Write) -> io::Result<()> {
+pub fn finish_reports(out: &Path, no_sql: bool, svg: bool, mut log: impl Write) -> io::Result<()> {
     writeln!(
         log,
         "Timeline: {}\nCPU flame graph: samply load {}",
@@ -285,36 +285,4 @@ fn finish_reports(out: &Path, no_sql: bool, svg: bool, mut log: impl Write) -> i
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn successful_capture_keeps_raw_paths_and_attempts_svg_when_html_fails() {
-        let dir = tempfile::tempdir().unwrap();
-        let out = dir.path();
-        fs::write(
-            out.join("profile.json"),
-            r#"{"pid":1,"query_id":"1-test","query_wall_ns":0,"groups":[]}"#,
-        )
-        .unwrap();
-        fs::write(out.join("trace.json"), r#"{"traceEvents":[],"dropped":0}"#).unwrap();
-        fs::create_dir(out.join("profile.html")).unwrap();
-        let mut log = Vec::new();
-        finish_reports(out, true, true, &mut log).unwrap();
-        let log = String::from_utf8(log).unwrap();
-        for part in [
-            "trace.json",
-            "samply load",
-            "cpu.json",
-            "warning: could not export",
-            "profile.html",
-            "profile.svg",
-        ] {
-            assert!(log.contains(part), "{log}");
-        }
-        assert!(out.join("profile.svg").is_file());
-    }
 }

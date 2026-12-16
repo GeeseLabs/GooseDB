@@ -55,33 +55,33 @@ use crate::workspace;
 
 const AUTO_COMPACT_INTERVAL_SECS: u64 = 60;
 
-pub(crate) struct ResolvedServeConfig {
+pub struct ResolvedServeConfig {
     allow_local_paths: bool,
     read_only: bool,
     cors_allow_origins: Vec<String>,
     warehouse: Option<String>,
-    pub(crate) http_addr: String,
+    pub http_addr: String,
     scratch_dir: Option<PathBuf>,
     auto_compact: bool,
     shuffle_mode: ShuffleModeArg,
     shuffle_compression: ShuffleCompressionArg,
     shuffle_uri: Option<String>,
-    pub(crate) state_uri: Option<String>,
-    pub(crate) job_store_tier: goose_control::JobStoreTier,
+    pub state_uri: Option<String>,
+    pub job_store_tier: goose_control::JobStoreTier,
     default_timeout_ms: Option<u64>,
     default_max_scan_bytes: Option<u64>,
     max_cell_input_rows: Option<usize>,
     max_cell_input_bytes: Option<usize>,
     notebooks_dir: Option<PathBuf>,
     drain_timeout: Duration,
-    pub(crate) idle_exit_secs: Option<u64>,
-    pub(crate) bearer: Option<String>,
+    pub idle_exit_secs: Option<u64>,
+    pub bearer: Option<String>,
     cluster_tokens: ClusterTokens,
-    pub(crate) common_threads: Option<usize>,
-    pub(crate) memory_limit_bytes: Option<usize>,
+    pub common_threads: Option<usize>,
+    pub memory_limit_bytes: Option<usize>,
     cache: goose_io::caching::CacheSettings,
-    pub(crate) pool: goose_control::PoolConfig,
-    pub(crate) provisioner: ProvisionerKind,
+    pub pool: goose_control::PoolConfig,
+    pub provisioner: ProvisionerKind,
     provisioner_webhook: Option<String>,
     provisioner_webhook_token: Option<String>,
 }
@@ -155,7 +155,7 @@ fn resolve_pool_config(
     Ok(pool)
 }
 
-pub(crate) fn resolve_serve_config(
+pub fn resolve_serve_config(
     args: &ServeArgs,
     file: &ServerConfigFile,
 ) -> exn::Result<ResolvedServeConfig, CliError> {
@@ -938,7 +938,7 @@ pub(crate) async fn run(args: ServeArgs) -> exn::Result<(), CliError> {
     Ok(())
 }
 
-fn parse_shuffle_compression_env(raw: &str) -> exn::Result<ShuffleCompressionArg, CliError> {
+pub fn parse_shuffle_compression_env(raw: &str) -> exn::Result<ShuffleCompressionArg, CliError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "auto" => Ok(ShuffleCompressionArg::Auto),
         "always" | "on" | "true" | "1" => Ok(ShuffleCompressionArg::Always),
@@ -946,43 +946,5 @@ fn parse_shuffle_compression_env(raw: &str) -> exn::Result<ShuffleCompressionArg
         other => exn::bail!(CliError::invalid_arg(format!(
             "Invalid GOOSE_SHUFFLE_COMPRESSION={other:?}; expected auto, always/on, or never/off"
         ))),
-    }
-}
-
-#[cfg(test)]
-mod shuffle_compression_tests {
-    use super::*;
-
-    #[test]
-    fn parse_shuffle_compression_env_accepts_aliases_and_rejects_invalid() {
-        assert_eq!(
-            parse_shuffle_compression_env("auto").unwrap(),
-            ShuffleCompressionArg::Auto
-        );
-        assert_eq!(
-            parse_shuffle_compression_env(" ON ").unwrap(),
-            ShuffleCompressionArg::Always
-        );
-        assert_eq!(
-            parse_shuffle_compression_env("always").unwrap(),
-            ShuffleCompressionArg::Always
-        );
-        assert_eq!(
-            parse_shuffle_compression_env("1").unwrap(),
-            ShuffleCompressionArg::Always
-        );
-        assert_eq!(
-            parse_shuffle_compression_env("off").unwrap(),
-            ShuffleCompressionArg::Never
-        );
-        assert_eq!(
-            parse_shuffle_compression_env("NEVER").unwrap(),
-            ShuffleCompressionArg::Never
-        );
-        assert_eq!(
-            parse_shuffle_compression_env("0").unwrap(),
-            ShuffleCompressionArg::Never
-        );
-        assert!(parse_shuffle_compression_env("lz4").is_err());
     }
 }

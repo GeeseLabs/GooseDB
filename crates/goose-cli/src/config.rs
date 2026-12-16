@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 pub(crate) mod client;
-mod diagnostic;
+pub(crate) mod diagnostic;
 pub(crate) mod layers;
 
 use std::collections::BTreeMap;
@@ -404,11 +404,7 @@ pub(crate) fn insecure_no_auth(flag: bool) -> exn::Result<bool, CliError> {
     }
 }
 
-pub(crate) fn resolve_bool_env(
-    flag: bool,
-    key: &str,
-    fallback: bool,
-) -> exn::Result<bool, CliError> {
+pub fn resolve_bool_env(flag: bool, key: &str, fallback: bool) -> exn::Result<bool, CliError> {
     if flag {
         return Ok(true);
     }

@@ -136,7 +136,7 @@ pub(super) fn parse(line: &str) -> (String, &str) {
     )
 }
 
-pub(super) fn help(value: &str) -> exn::Result<String, CliError> {
+pub fn help(value: &str) -> exn::Result<String, CliError> {
     if !value.is_empty() {
         let value = value.to_ascii_lowercase();
         let dotted = if value.starts_with(['.', '\\']) {
@@ -250,7 +250,7 @@ pub(crate) fn quote_table(value: &str) -> exn::Result<String, CliError> {
         .join("."))
 }
 
-pub(crate) fn table_matches(table: &str, pattern: &str) -> bool {
+pub fn table_matches(table: &str, pattern: &str) -> bool {
     let pattern = pattern.to_lowercase();
     let table = table.to_lowercase();
     if !pattern.contains(['*', '%', '?']) {
@@ -274,20 +274,4 @@ pub(crate) fn table_matches(table: &str, pattern: &str) -> bool {
         }
     }
     matches[table.len()]
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn table_patterns_keep_snake_case_searches_literal() {
-        assert!(table_matches("lake.user_events", "USER_EVENTS"));
-        assert!(table_matches("user_events_v2", "user_events"));
-        assert!(!table_matches("userXevents", "user_events"));
-        assert!(table_matches("lake.user_events", "*.user_events"));
-        assert!(!table_matches("lake.userXevents", "*.user_events"));
-        assert!(table_matches("userXevents_v2", "user_events%"));
-        assert!(table_matches("user_events", "user?events"));
-    }
 }

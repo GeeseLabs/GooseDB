@@ -1425,6 +1425,7 @@ dependencies = [
  "clap",
  "exn",
  "fastant",
+ "goose-cli",
  "goose-control",
  "goose-dataframe",
  "goose-exec",

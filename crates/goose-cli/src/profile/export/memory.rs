@@ -30,7 +30,7 @@ use crate::profile::memory::MemorySample;
 const VM_HWM_WARNING_RATIO: f64 = 1.05;
 
 #[derive(Debug, Serialize)]
-pub(super) struct MemoryReport {
+pub struct MemoryReport {
     pub(super) interval_ms: u64,
     pub(super) extent_us: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -38,12 +38,12 @@ pub(super) struct MemoryReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) sampled_peak_rss_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) vm_hwm_gap_pct: Option<f64>,
-    pub(super) between_samples_warning: bool,
+    pub vm_hwm_gap_pct: Option<f64>,
+    pub between_samples_warning: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) heap_dump: Option<HeapDumpInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) peak_rss: Option<MemoryPeak>,
+    pub peak_rss: Option<MemoryPeak>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) peak_allocated: Option<MemoryPeak>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -52,8 +52,8 @@ pub(super) struct MemoryReport {
 }
 
 #[derive(Debug, Serialize)]
-pub(super) struct MemoryPeak {
-    pub(super) t_us: f64,
+pub struct MemoryPeak {
+    pub t_us: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) rss_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -67,8 +67,8 @@ pub(super) struct MemoryPeak {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) mapped_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) breakdown: Option<RssBreakdown>,
-    pub(super) active_operators: Vec<ActiveOperator>,
+    pub breakdown: Option<RssBreakdown>,
+    pub active_operators: Vec<ActiveOperator>,
 }
 
 /// Four-way decomposition of OS RSS at a sample point when both OS RSS and jemalloc stats exist:
@@ -81,11 +81,11 @@ pub(super) struct MemoryPeak {
 ///   text/data, thread stacks, glibc/libc allocations, mmap'd file pages, and foreign Arrow buffers
 /// - `retained_bytes`: virtual extents retained by jemalloc (`stats.retained`, not necessarily RSS)
 #[derive(Debug, Serialize)]
-pub(super) struct RssBreakdown {
-    pub(super) allocated_bytes: u64,
-    pub(super) slab_overhead_bytes: u64,
-    pub(super) dirty_pages_bytes: u64,
-    pub(super) non_jemalloc_rss_bytes: u64,
+pub struct RssBreakdown {
+    pub allocated_bytes: u64,
+    pub slab_overhead_bytes: u64,
+    pub dirty_pages_bytes: u64,
+    pub non_jemalloc_rss_bytes: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) retained_bytes: Option<u64>,
 }
@@ -163,7 +163,7 @@ fn first_max_index(
     best.map(|(i, _)| i)
 }
 
-pub(super) fn build_report(
+pub fn build_report(
     capture: MemoryCapture,
     expected_pid: u64,
     timeline_extent_us: f64,
@@ -242,83 +242,4 @@ pub(super) fn build_report(
         peak_resident,
         samples: points,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn computes_peak_breakdown_warning_and_active_operators() {
-        let dir = tempfile::tempdir().unwrap();
-        let trace_path = dir.path().join("trace.json");
-        std::fs::write(
-            &trace_path,
-            r#"{
-                "traceEvents": [
-                    {"ph":"X","name":"HashAgg","cat":"compute","pid":42,"tid":1,"ts":10000.0,"dur":20000.0,"args":{"operator_id":7,"phase":"radix_finalize"}},
-                    {"ph":"X","name":"HashAgg","cat":"compute","pid":42,"tid":2,"ts":12000.0,"dur":18000.0,"args":{"operator_id":7,"phase":"radix_finalize"}},
-                    {"ph":"X","name":"Scan","cat":"compute","pid":42,"tid":3,"ts":0.0,"dur":5000.0,"args":{"operator_id":1}}
-                ],
-                "dropped": 0
-            }"#,
-        )
-        .unwrap();
-
-        let mib = 1024 * 1024;
-        let capture = MemoryCapture {
-            pid: 42,
-            interval_ms: 15,
-            vm_hwm_bytes: Some(1_100 * mib), // > 5% above 1000 MiB sampled peak
-            heap_dump: None,
-            samples: vec![
-                MemorySample {
-                    t_ns: 2_000_000,
-                    rss_bytes: Some(200 * mib),
-                    allocated_bytes: Some(120 * mib),
-                    active_bytes: Some(130 * mib),
-                    resident_bytes: Some(150 * mib),
-                    retained_bytes: Some(300 * mib),
-                    mapped_bytes: Some(160 * mib),
-                },
-                MemorySample {
-                    t_ns: 15_000_000,
-                    rss_bytes: Some(1_000 * mib),
-                    allocated_bytes: Some(600 * mib),
-                    active_bytes: Some(650 * mib),
-                    resident_bytes: Some(820 * mib),
-                    retained_bytes: Some(1_200 * mib),
-                    mapped_bytes: Some(900 * mib),
-                },
-            ],
-        };
-
-        let report = build_report(capture, 42, 30_000.0, &trace_path).unwrap();
-        assert!(report.between_samples_warning);
-        assert_eq!(report.vm_hwm_gap_pct, Some(10.0));
-        let peak = report.peak_rss.as_ref().unwrap();
-        assert_eq!(peak.t_us, 15_000.0);
-        let bd = peak.breakdown.as_ref().unwrap();
-        assert_eq!(bd.allocated_bytes, 600 * mib);
-        assert_eq!(bd.slab_overhead_bytes, 50 * mib);
-        assert_eq!(bd.dirty_pages_bytes, 170 * mib);
-        assert_eq!(bd.non_jemalloc_rss_bytes, 180 * mib);
-        assert_eq!(peak.active_operators.len(), 1);
-        assert_eq!(peak.active_operators[0].operator, "HashAgg");
-        assert_eq!(
-            peak.active_operators[0].phase.as_deref(),
-            Some("radix_finalize")
-        );
-        assert_eq!(peak.active_operators[0].threads, 2);
-
-        // Wrong PID is rejected.
-        let wrong = MemoryCapture {
-            pid: 99,
-            interval_ms: 15,
-            vm_hwm_bytes: None,
-            heap_dump: None,
-            samples: vec![],
-        };
-        assert!(build_report(wrong, 42, 30_000.0, &trace_path).is_err());
-    }
 }

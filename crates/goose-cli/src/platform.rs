@@ -65,12 +65,12 @@ pub(crate) fn detect_cgroup_memory_limit_bytes() -> Option<usize> {
     goose_ir::GlobalContext::current().cgroup_memory_limit_bytes()
 }
 
-pub(crate) fn derive_memory_envelope(bytes: usize) -> (usize, usize) {
+pub fn derive_memory_envelope(bytes: usize) -> (usize, usize) {
     let fraction = |pct| bytes / 100 * pct + bytes % 100 * pct / 100;
     (bytes / 2, fraction(15))
 }
 
-pub(crate) fn resolve_memory_limit_bytes(
+pub fn resolve_memory_limit_bytes(
     cli: Option<ByteSize>,
     toml: Option<ByteSize>,
     concurrent_slots: usize,
@@ -162,7 +162,7 @@ pub(crate) fn resolve_path(
         .or_else(|| toml.map(Path::to_path_buf))
 }
 
-pub(crate) fn resolve_cache_settings(
+pub fn resolve_cache_settings(
     cli: &ObjectCacheArgs,
     toml: &config::CacheSection,
     scratch_dir: Option<&Path>,

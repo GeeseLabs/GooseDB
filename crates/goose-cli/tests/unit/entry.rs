@@ -14,19 +14,19 @@
 
 use std::str::FromStr;
 
+use api::cli::Cli;
+use api::cli::Command;
+use api::cli::OutputFormat;
+use api::cli::ProvisionerKind;
+use api::config::ByteSize;
+use api::config::ServerConfigFile;
 use clap::CommandFactory;
 use clap::Parser;
-
-use crate::cli::Cli;
-use crate::cli::Command;
-use crate::cli::OutputFormat;
-use crate::cli::ProvisionerKind;
-use crate::config::ByteSize;
-use crate::config::ServerConfigFile;
+use goose_cli::test_utils as api;
 
 #[test]
 fn container_memory_envelope_reserves_process_headroom() {
-    use crate::platform::derive_memory_envelope;
+    use api::platform::derive_memory_envelope;
     let limit = 4_294_967_296usize;
     let (query, inbox) = derive_memory_envelope(limit);
     assert_eq!(query, limit / 2);
@@ -39,7 +39,7 @@ fn automatic_query_limits_share_memory_across_server_slots() {
         .cgroup_memory_limit_bytes(Some(512 << 20))
         .build();
     let _host = host.enter();
-    let resolve = crate::platform::resolve_memory_limit_bytes;
+    let resolve = api::platform::resolve_memory_limit_bytes;
     assert_eq!(resolve(None, None, 1).unwrap(), Some(256 << 20));
     assert_eq!(resolve(None, None, 4).unwrap(), Some(64 << 20));
     assert_eq!(
@@ -58,9 +58,9 @@ fn job_commands_require_url_safe_ids() {
 
 #[test]
 fn clap_command_tree_exposes_the_supported_subcommands() {
-    assert!(super::cli::parse_cli_from(["goose", "mcp"]).is_err());
+    assert!(api::cli::parse_cli_from(["goose", "mcp"]).is_err());
     for kind in ["ecs", "k8s"] {
-        assert!(super::cli::parse_cli_from(["goose", "serve", "--provisioner", kind]).is_err());
+        assert!(api::cli::parse_cli_from(["goose", "serve", "--provisioner", kind]).is_err());
     }
     let cmd = Cli::command();
     cmd.clone().debug_assert();
@@ -123,7 +123,7 @@ fn help_groups_visible_options_and_keeps_advanced_options_parseable() {
             ],
         ),
     ] {
-        let help = super::cli::parse_cli_from(["goose", subcommand, "--help"])
+        let help = api::cli::parse_cli_from(["goose", subcommand, "--help"])
             .unwrap_err()
             .to_string();
         assert!(help.contains("Network & Auth") && help.contains("Execution & Output"));
@@ -134,21 +134,21 @@ fn help_groups_visible_options_and_keeps_advanced_options_parseable() {
                 "{subcommand} {flag}"
             );
         }
-        super::cli::parse_cli_from(["goose", subcommand].into_iter().chain(advanced)).unwrap();
+        api::cli::parse_cli_from(["goose", subcommand].into_iter().chain(advanced)).unwrap();
     }
 }
 
 #[test]
 fn all_subcommands_accept_both_version_flags() {
     assert_eq!(
-        super::cli::parse_cli_from(["goose", "help"])
+        api::cli::parse_cli_from(["goose", "help"])
             .unwrap_err()
             .exit_code(),
         0
     );
     for command in Cli::command().get_subcommands() {
         for flag in ["-V", "--version"] {
-            let error = match super::cli::parse_cli_from(["goose", command.get_name(), flag]) {
+            let error = match api::cli::parse_cli_from(["goose", command.get_name(), flag]) {
                 Err(error) => error,
                 Ok(_) => panic!("{flag} should display the version and exit"),
             };
@@ -163,7 +163,7 @@ fn all_subcommands_accept_both_version_flags() {
 fn empty_tables_hint_is_interactive_and_scoped_to_the_default_session() {
     let control = goose_control::ControlPlane::new(Default::default());
     let mut result =
-        crate::output::QueryOutput::from(control.execute_sql("SHOW TABLES", None).unwrap());
+        api::output::QueryOutput::from(control.execute_sql("SHOW TABLES", None).unwrap());
     assert_eq!(result.total_rows, 0);
     for (terminal, pattern, expected) in [
         (true, Some(""), true),
@@ -171,27 +171,27 @@ fn empty_tables_hint_is_interactive_and_scoped_to_the_default_session() {
         (true, Some("missing"), false),
         (true, None, false),
     ] {
-        let mut mode = crate::output::RenderOptions::new(OutputFormat::Table);
+        let mut mode = api::output::RenderOptions::new(OutputFormat::Table);
         mode.terminal = terminal;
         mode.table_pattern = pattern.map(str::to_owned);
         let mut err = Vec::new();
-        crate::output::render_sql_output(&result, &mode, false, false, &mut Vec::new(), &mut err)
+        api::output::render_sql_output(&result, &mode, false, false, &mut Vec::new(), &mut err)
             .unwrap();
         assert_eq!(
             String::from_utf8(err).unwrap().contains("Hint: no tables"),
             expected
         );
     }
-    result = crate::output::QueryOutput::from(
+    result = api::output::QueryOutput::from(
         control
             .execute_sql("SHOW TABLES FROM sample.tpch", None)
             .unwrap(),
     );
-    let mut mode = crate::output::RenderOptions::new(OutputFormat::Table);
+    let mut mode = api::output::RenderOptions::new(OutputFormat::Table);
     mode.terminal = true;
     mode.table_pattern = Some(String::new());
     let mut err = Vec::new();
-    crate::output::render_sql_output(&result, &mode, false, false, &mut Vec::new(), &mut err)
+    api::output::render_sql_output(&result, &mode, false, false, &mut Vec::new(), &mut err)
         .unwrap();
     assert!(err.is_empty());
 }
@@ -211,7 +211,7 @@ fn sql_output_keeps_csv_data_separate_from_diagnostics() {
             None,
         )
         .unwrap();
-    let copy = crate::output::QueryOutput::from(copy);
+    let copy = api::output::QueryOutput::from(copy);
     let mut out = Vec::new();
     let mut err = Vec::new();
     for (format, diagnostic) in [
@@ -227,9 +227,9 @@ fn sql_output_keeps_csv_data_separate_from_diagnostics() {
         for profile in [false, true] {
             out.clear();
             err.clear();
-            crate::output::render_sql_output(
+            api::output::render_sql_output(
                 &copy,
-                &crate::output::RenderOptions::new(format),
+                &api::output::RenderOptions::new(format),
                 false,
                 profile,
                 &mut out,
@@ -255,12 +255,12 @@ fn sql_output_keeps_csv_data_separate_from_diagnostics() {
     assert!(path.is_file());
 
     let query = control.execute_sql("SELECT 1 AS n", None).unwrap();
-    let query = crate::output::QueryOutput::from(query);
+    let query = api::output::QueryOutput::from(query);
     out.clear();
     err.clear();
-    crate::output::render_sql_output(
+    api::output::render_sql_output(
         &query,
-        &crate::output::RenderOptions::new(OutputFormat::Csv),
+        &api::output::RenderOptions::new(OutputFormat::Csv),
         true,
         true,
         &mut out,
@@ -273,12 +273,12 @@ fn sql_output_keeps_csv_data_separate_from_diagnostics() {
     assert!(diagnostics.contains("White-Box Profile"));
 
     let explain = control.execute_sql("EXPLAIN SELECT 1 AS n", None).unwrap();
-    let explain = crate::output::QueryOutput::from(explain);
+    let explain = api::output::QueryOutput::from(explain);
     out.clear();
     err = Vec::new();
-    crate::output::render_sql_output(
+    api::output::render_sql_output(
         &explain,
-        &crate::output::RenderOptions::new(OutputFormat::Csv),
+        &api::output::RenderOptions::new(OutputFormat::Csv),
         false,
         false,
         &mut out,
@@ -305,9 +305,9 @@ fn sql_output_keeps_csv_data_separate_from_diagnostics() {
     }
     let mut buffered_out = std::io::BufWriter::with_capacity(64 * 1024, SharedOut(log.clone()));
     let mut shared_err = SharedOut(log.clone());
-    crate::output::render_sql_output(
+    api::output::render_sql_output(
         &query,
-        &crate::output::RenderOptions::new(OutputFormat::Csv),
+        &api::output::RenderOptions::new(OutputFormat::Csv),
         false,
         true,
         &mut buffered_out,
@@ -537,7 +537,7 @@ max_local_scan = "48MiB"
     let Command::Serve(serve_args) = serve_cli.command else {
         panic!("expected serve");
     };
-    let resolved_serve = crate::serve::resolve_serve_config(&serve_args, &file).unwrap();
+    let resolved_serve = api::serve::resolve_serve_config(&serve_args, &file).unwrap();
     // CLI beats Env & TOML
     assert_eq!(resolved_serve.http_addr, "127.0.0.1:9999");
     assert_eq!(resolved_serve.pool.scale_out_threshold_bytes, 128 << 20);
@@ -549,7 +549,7 @@ max_local_scan = "48MiB"
     assert_eq!(resolved_serve.bearer.as_deref(), Some("toml-secret"));
     assert_eq!(resolved_serve.common_threads, Some(4));
     let cache =
-        crate::platform::resolve_cache_settings(&serve_args.cache, &file.cache, None).unwrap();
+        api::platform::resolve_cache_settings(&serve_args.cache, &file.cache, None).unwrap();
     assert_eq!(cache.cache_memory_bytes, 128 << 20);
     assert_eq!(cache.cache_l1_bytes, 16 << 20);
     assert_eq!(resolved_serve.provisioner, ProvisionerKind::Manual);
@@ -559,7 +559,7 @@ max_local_scan = "48MiB"
     let Command::Worker(worker_args) = worker_cli.command else {
         panic!("expected worker");
     };
-    let resolved_worker = crate::worker::resolve_worker_config(&worker_args, &file).unwrap();
+    let resolved_worker = api::worker::resolve_worker_config(&worker_args, &file).unwrap();
     assert_eq!(
         resolved_worker.idle_exit,
         Some(std::time::Duration::from_secs(45))
@@ -575,7 +575,7 @@ max_local_scan = "48MiB"
         .env("GOOSE_MEMORY_LIMIT", "12GiB")
         .build();
     let _large_cgroup_ctx = host_large_cgroup.enter();
-    let resolved_shared_worker = crate::worker::resolve_worker_config(&worker_args, &file).unwrap();
+    let resolved_shared_worker = api::worker::resolve_worker_config(&worker_args, &file).unwrap();
     assert_eq!(
         resolved_shared_worker.memory_limit_bytes,
         Some(12usize << 30)
@@ -592,7 +592,7 @@ max_local_scan = "48MiB"
         .env("GOOSE_MEMORY_LIMIT", "512MiB")
         .build();
     let _no_cgroup_ctx = host_no_cgroup.enter();
-    let resolved_bare_worker = crate::worker::resolve_worker_config(&worker_args, &file).unwrap();
+    let resolved_bare_worker = api::worker::resolve_worker_config(&worker_args, &file).unwrap();
     assert_eq!(resolved_bare_worker.memory_limit_bytes, Some(512 << 20));
     assert_eq!(
         resolved_bare_worker.shuffle_inbox_limit_bytes,
@@ -630,7 +630,7 @@ fn stale_config_token_file_does_not_override_explicit_or_env_bearer() {
     else {
         panic!("expected serve");
     };
-    assert!(crate::serve::resolve_serve_config(&serve_bare, &file).is_err());
+    assert!(api::serve::resolve_serve_config(&serve_bare, &file).is_err());
 
     drop(_g);
 
@@ -642,7 +642,7 @@ fn stale_config_token_file_does_not_override_explicit_or_env_bearer() {
     else {
         panic!("expected serve");
     };
-    let resolved = crate::serve::resolve_serve_config(&serve_cli, &file).unwrap();
+    let resolved = api::serve::resolve_serve_config(&serve_cli, &file).unwrap();
     assert_eq!(resolved.bearer.as_deref(), Some("cli-secret"));
 
     assert!(Cli::try_parse_from(["goose", "worker", "--token", "cli-secret"]).is_err());
@@ -652,10 +652,10 @@ fn stale_config_token_file_does_not_override_explicit_or_env_bearer() {
         .env("GOOSE_TOKEN", "env-secret")
         .build();
     let _g_env = host_env.enter();
-    let resolved_env = crate::serve::resolve_serve_config(&serve_bare, &file).unwrap();
+    let resolved_env = api::serve::resolve_serve_config(&serve_bare, &file).unwrap();
     assert_eq!(resolved_env.bearer.as_deref(), Some("env-secret"));
     assert!(
-        crate::config::cluster_credentials(None, &file.auth)
+        api::config::cluster_credentials(None, &file.auth)
             .unwrap()
             .is_empty()
     );
@@ -663,7 +663,7 @@ fn stale_config_token_file_does_not_override_explicit_or_env_bearer() {
 
 #[test]
 fn retired_server_worker_and_cache_options_are_rejected() {
-    assert!(super::cli::parse_cli_from(["goose", "--cache-l1", "1", "SELECT 1"]).is_err());
+    assert!(api::cli::parse_cli_from(["goose", "--cache-l1", "1", "SELECT 1"]).is_err());
     for (scope, section, key) in [
         ("serve", "server", "pg"),
         ("serve", "server", "reverse_worker_bind"),
@@ -706,7 +706,7 @@ fn retired_server_worker_and_cache_options_are_rejected() {
 
 #[test]
 fn token_flags_accept_leading_hyphen_values() {
-    let Command::Sql(sql_bare) = super::cli::parse_cli_from([
+    let Command::Sql(sql_bare) = api::cli::parse_cli_from([
         "goose",
         "--endpoint",
         "http://127.0.0.1:8080",
@@ -723,7 +723,7 @@ fn token_flags_accept_leading_hyphen_values() {
     assert_eq!(sql_bare.sql.as_deref(), Some("SELECT 1"));
 
     let Command::Sql(sql_cmd) =
-        super::cli::parse_cli_from(["goose", "sql", "--token", "-I_secret", "SELECT 1"])
+        api::cli::parse_cli_from(["goose", "sql", "--token", "-I_secret", "SELECT 1"])
             .unwrap()
             .command
     else {
@@ -733,7 +733,7 @@ fn token_flags_accept_leading_hyphen_values() {
     assert_eq!(sql_cmd.sql.as_deref(), Some("SELECT 1"));
 
     let Command::Serve(serve_cmd) =
-        super::cli::parse_cli_from(["goose", "serve", "--token", "-I_secret"])
+        api::cli::parse_cli_from(["goose", "serve", "--token", "-I_secret"])
             .unwrap()
             .command
     else {
@@ -744,7 +744,7 @@ fn token_flags_accept_leading_hyphen_values() {
 
 #[test]
 fn file_limit_target_respects_the_hard_limit_and_kernel_ceiling() {
-    use super::clamp_nofile_target as clamp;
+    use api::entry::clamp_nofile_target as clamp;
     const INFINITY: u64 = u64::MAX;
     // An unlimited hard limit is lowered to the kernel ceiling.
     assert_eq!(
@@ -772,7 +772,7 @@ fn file_limit_target_respects_the_hard_limit_and_kernel_ceiling() {
 
 #[test]
 fn malformed_nr_open_text_is_ignored() {
-    use super::parse_nr_open;
+    use api::entry::parse_nr_open;
     assert_eq!(parse_nr_open::<u64>("1048576\n"), Some(1_048_576));
     assert_eq!(parse_nr_open::<u64>(" 4096 "), Some(4096));
     for text in [
@@ -793,19 +793,19 @@ fn malformed_nr_open_text_is_ignored() {
 fn nr_open_ceiling_reads_through_the_host_boundary() {
     for (text, expected) in [("65536\n", Some(65_536)), ("garbage", None)] {
         let host = goose_ir::GlobalContext::isolated()
-            .host_file(super::NR_OPEN_PATH, text)
+            .host_file(api::entry::NR_OPEN_PATH, text)
             .build();
         let _host = host.enter();
-        assert_eq!(super::nr_open_ceiling(), expected, "{text:?}");
+        assert_eq!(api::entry::nr_open_ceiling(), expected, "{text:?}");
     }
     let missing = goose_ir::GlobalContext::isolated().build();
     let _missing = missing.enter();
-    assert_eq!(super::nr_open_ceiling(), None);
+    assert_eq!(api::entry::nr_open_ceiling(), None);
 }
 
 #[test]
 fn serve_read_only_resolves_from_flag_env_and_server_config() {
-    let Command::Serve(args_flag) = super::cli::parse_cli_from(["goose", "serve", "--read-only"])
+    let Command::Serve(args_flag) = api::cli::parse_cli_from(["goose", "serve", "--read-only"])
         .unwrap()
         .command
     else {
@@ -820,7 +820,7 @@ fn serve_read_only_resolves_from_flag_env_and_server_config() {
         .env("GOOSE_READ_ONLY", "true")
         .build();
     let _guard = host.enter();
-    assert!(super::config::resolve_bool_env(false, "GOOSE_READ_ONLY", false).unwrap());
+    assert!(api::config::resolve_bool_env(false, "GOOSE_READ_ONLY", false).unwrap());
 }
 
 #[test]
@@ -836,7 +836,7 @@ fn serve_job_storage_resolves_cli_env_and_toml() {
         else {
             unreachable!()
         };
-        crate::serve::resolve_serve_config(&args, &toml::from_str(config).unwrap())
+        api::serve::resolve_serve_config(&args, &toml::from_str(config).unwrap())
     };
     let host = goose_ir::GlobalContext::isolated().build();
     let _guard = host.enter();

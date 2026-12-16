@@ -36,18 +36,18 @@ use crate::platform::resolve_size;
 use crate::platform::resolve_threads;
 use crate::platform::wait_for_shutdown_signal;
 
-pub(crate) struct ResolvedWorkerConfig {
+pub struct ResolvedWorkerConfig {
     scratch_dir: Option<PathBuf>,
     cache: goose_io::caching::CacheSettings,
-    pub(crate) threads: usize,
-    pub(crate) memory_limit_bytes: Option<usize>,
-    pub(crate) shuffle_inbox_limit_bytes: Option<usize>,
+    pub threads: usize,
+    pub memory_limit_bytes: Option<usize>,
+    pub shuffle_inbox_limit_bytes: Option<usize>,
     pub(crate) shuffle_force_spill: bool,
-    pub(crate) idle_exit: Option<Duration>,
+    pub idle_exit: Option<Duration>,
     drain_timeout: Duration,
 }
 
-pub(crate) fn resolve_worker_config(
+pub fn resolve_worker_config(
     args: &WorkerArgs,
     file: &ServerConfigFile,
 ) -> exn::Result<ResolvedWorkerConfig, CliError> {
@@ -500,7 +500,7 @@ async fn run_tunnel_worker(run: TunnelWorkerRun) -> exn::Result<(), CliError> {
     Ok(())
 }
 
-async fn connect_tunnel_seeds(
+pub async fn connect_tunnel_seeds(
     worker: &WorkerNode,
     wid: &str,
     seed_urls: &[String],
@@ -627,69 +627,4 @@ async fn register_worker_session(
         .as_str()
         .and_then(|value| value.parse().ok())
         .ok_or_else(|| CliError::transport("Worker registration response lacks generation").into())
-}
-
-#[cfg(test)]
-mod tests {
-    use asyncband::shutdown as async_shutdown;
-    use goose_control::ControlPlane;
-    use goose_control::ControlPlaneConfig;
-    use goose_control::HttpControlServer;
-    use goose_dataframe::ExecutionConfig;
-    use goose_exec::distributed::WorkerNode;
-
-    use super::connect_tunnel_seeds;
-
-    #[tokio::test]
-    async fn connect_tunnel_seeds_uses_explicit_seed_and_ignores_private_bootstrap_url() {
-        let control = ControlPlane::new(ControlPlaneConfig {
-            mode: "serve".into(),
-            num_threads: 1,
-            ..Default::default()
-        });
-        // Simulate a container-private IP advertised via /api/v1/internal/worker/bootstrap
-        // behind an L7 proxy or serverless edge endpoint.
-        control.set_coordinator_http_url("http://10.255.255.1:8080".into());
-        let http_server = HttpControlServer::bind("127.0.0.1:0", control.clone())
-            .await
-            .unwrap();
-        let seed_url = format!("http://{}", http_server.local_addr());
-        let (shutdown, guard) = async_shutdown::new();
-        let watch_http = guard.watch();
-        let server_task = tokio::spawn(async move {
-            let _ = http_server.serve(watch_http).await;
-        });
-
-        let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let dead_url = format!("http://{}", dead_listener.local_addr().unwrap());
-        drop(dead_listener);
-
-        let mut worker = WorkerNode::start_tunnel_only(
-            ExecutionConfig::default(),
-            goose_io::io_storage_provider_with_spill_dir(None),
-            None,
-            None,
-        )
-        .unwrap();
-        let seeds = vec![dead_url, seed_url.clone()];
-        let mut coord_url = seeds[0].clone();
-        let channel = connect_tunnel_seeds(&worker, "w-tunnel-seed", &seeds, &mut coord_url, None)
-            .await
-            .unwrap();
-
-        assert_eq!(coord_url, seed_url);
-        assert!(channel.rpc_addr().starts_with("tunnel://w-tunnel-seed#"));
-        assert!(
-            control
-                .cluster
-                .list_workers()
-                .iter()
-                .any(|w| w.worker_id == "w-tunnel-seed")
-        );
-
-        channel.close().await;
-        worker.stop();
-        shutdown.request_shutdown();
-        let _ = server_task.await;
-    }
 }

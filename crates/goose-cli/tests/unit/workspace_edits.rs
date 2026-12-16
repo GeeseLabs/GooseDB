@@ -1,0 +1,272 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use api::client::*;
+use api::repl;
+use goose_cli::test_utils as api;
+use goose_io::workspace::WorkspaceSpec;
+use reqwest::Method;
+use serde_json::Value;
+use serde_json::json;
+use tokio::io::AsyncBufReadExt;
+use tokio::io::AsyncReadExt;
+use tokio::io::AsyncWriteExt;
+use tokio::io::BufReader;
+
+#[tokio::test]
+async fn only_successful_job_reads_can_cross_coordinators() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let record = r#"{"job_id":"job_7","state":"SUCCEEDED","coordinator_id":"one"}"#;
+        for (prefix, status, body) in [
+            ("GET /api/v1/jobs/job_7?", "409 Conflict", "{}"),
+            ("GET /api/v1/jobs/job_7?", "200 OK", r#"{"job_id":"job_8"}"#),
+            ("GET /api/v1/jobs/job_7?", "200 OK", record),
+            ("GET /api/v1/jobs/job_7/results ", "200 OK", "rows"),
+            ("GET /api/v1/jobs/job_7/results ", "409 Conflict", "{}"),
+            ("DELETE /api/v1/jobs/job_7 ", "200 OK", record),
+            ("GET /api/v1/cluster/autoscaler ", "200 OK", "{}"),
+            ("POST /api/v1/jobs ", "200 OK", record),
+        ] {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with(prefix), "{line}");
+            let mut length = 0;
+            let mut pinned = false;
+            loop {
+                line.clear();
+                assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+                pinned |= line
+                    .trim()
+                    .eq_ignore_ascii_case("x-goose-coordinator-id: one");
+            }
+            assert!(pinned);
+            stream.read_exact(&mut vec![0; length]).await.unwrap();
+            let response = format!(
+                "HTTP/1.1 {status}\r\nX-Goose-Coordinator-Id: two\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+    let remote = Remote::from_endpoint_and_token(&format!("http://{address}"), None).unwrap();
+    let reference = JobRef {
+        id: "job_7".into(),
+        coordinator: Some("one".into()),
+    };
+    let error = remote.wait(&reference, false).await.unwrap_err();
+    assert!(error.to_string().contains("Coordinator changed"));
+    let error = remote.wait(&reference, false).await.unwrap_err();
+    assert!(error.to_string().contains("Unexpected job ID"));
+    assert_eq!(
+        remote.wait(&reference, false).await.unwrap()["job_id"],
+        "job_7"
+    );
+    let pin = reference.coordinator.as_deref();
+    let rows = remote.fetch_results(&reference, None, pin).await.unwrap();
+    assert_eq!(rows.bytes().await.unwrap().as_ref(), b"rows");
+    let error = remote
+        .fetch_results(&reference, None, pin)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("Coordinator changed"));
+    for (method, path, body) in [
+        (Method::DELETE, "/api/v1/jobs/job_7", None),
+        (Method::GET, "/api/v1/cluster/autoscaler", None),
+        (
+            Method::POST,
+            "/api/v1/jobs",
+            Some(json!({"inputs":{"prior":"job_7"}})),
+        ),
+    ] {
+        let error = remote
+            .call_on(method, path, body.as_ref(), pin)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Coordinator changed"));
+    }
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn remote_submissions_snapshot_settings_and_rejected_edits_leave_no_trace() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut submissions = Vec::new();
+        for _ in 0..6 {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut first = String::new();
+            stream.read_line(&mut first).await.unwrap();
+            let mut size = None;
+            loop {
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((key, value)) = line.split_once(':')
+                    && key.eq_ignore_ascii_case("content-length")
+                {
+                    size = Some(value.trim().parse::<usize>().unwrap());
+                }
+            }
+            let mut body = vec![0; size.unwrap()];
+            stream.read_exact(&mut body).await.unwrap();
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            let (status, response) = if first.contains("/workspaces/validate ") {
+                if body["defaults"]["stage_execution_mode"] == "auto" {
+                    (
+                        "400 Bad Request",
+                        json!({"error":"stage_execution_mode rejected by coordinator"}),
+                    )
+                } else {
+                    ("200 OK", json!({"declarations":0}))
+                }
+            } else {
+                assert!(first.starts_with("POST /api/v1/jobs "));
+                submissions.push(body["workspace"]["defaults"]["stage_execution_mode"].clone());
+                (
+                    "200 OK",
+                    json!({"job_id":format!("job_{}", submissions.len())}),
+                )
+            };
+            let reply = response.to_string();
+            let wire = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            stream.get_mut().write_all(wire.as_bytes()).await.unwrap();
+        }
+        submissions
+    });
+    let mut base = WorkspaceSpec::default();
+    base.defaults.stage_execution_mode = Some("interactive".into());
+    let mut remote = Remote::from_endpoint_and_token(&format!("http://{address}"), None)
+        .unwrap()
+        .with_workspace(base)
+        .unwrap();
+    let settings = repl::ReplSettings::new(api::cli::OutputFormat::Table, false, false, false);
+    let mut out = Vec::new();
+    remote.submit("select 1").await.unwrap();
+    assert!(
+        remote
+            .query_timed(
+                "set stage_execution_mode = \"auto\"",
+                &settings,
+                &mut out,
+                None
+            )
+            .await
+            .is_err()
+    );
+    remote
+        .query_timed(".settings stage_execution_mode", &settings, &mut out, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(out.clone()).unwrap(),
+        "stage_execution_mode = \"interactive\" (Goosefile)\n"
+    );
+    remote
+        .query_timed(
+            "set stage_execution_mode = \"batch\"",
+            &settings,
+            &mut out,
+            None,
+        )
+        .await
+        .unwrap();
+    remote.submit("select 2").await.unwrap();
+    remote
+        .query_timed("unset stage_execution_mode", &settings, &mut out, None)
+        .await
+        .unwrap();
+    remote.submit("select 3").await.unwrap();
+    assert_eq!(
+        server.await.unwrap(),
+        vec![json!("interactive"), json!("batch"), json!("interactive")]
+    );
+}
+
+#[test]
+fn parse_http_error_preserves_long_messages_and_error_detail() {
+    let long_msg = format!("Division by zero in expression: {}", "x".repeat(600));
+    let payload = serde_json::to_vec(&json!({
+        "error": long_msg,
+        "error_code": "division_by_zero",
+        "error_detail": {
+            "category": "user",
+            "retryable": false,
+            "context": {
+                "query_id": "42",
+                "stage_id": 1,
+                "worker_id": "worker-0"
+            },
+            "causes": [
+                {
+                    "code": "division_by_zero",
+                    "message": "Division by zero",
+                    "location": "crates/goose-vector/src/kernels/arith.rs:445"
+                }
+            ],
+            "truncated": false
+        }
+    }))
+    .unwrap();
+
+    let err = parse_http_error(
+        reqwest::StatusCode::BAD_REQUEST,
+        &payload,
+        Some("Cannot fetch job results"),
+    );
+    assert_eq!(err.code, goose_ir::ErrorCode::DivisionByZero);
+    assert!(
+        err.message.len() > 600,
+        "error message should not be truncated at 256 chars: len={}",
+        err.message.len()
+    );
+    let detail = err.detail.as_deref().expect("error_detail parsed");
+    assert_eq!(detail.category, "user");
+    assert!(!detail.retryable);
+    assert_eq!(
+        detail.context.as_ref().and_then(|c| c.worker_id.as_deref()),
+        Some("worker-0")
+    );
+    let trace = err.format_trace();
+    assert!(trace.contains("query=42"));
+    assert!(trace.contains("worker=worker-0"));
+    assert!(trace.contains("crates/goose-vector/src/kernels/arith.rs:445"));
+
+    // Empty body falls back to the caller-supplied fallback message.
+    let empty_err = parse_http_error(reqwest::StatusCode::GONE, b"", Some("Job results expired"));
+    assert_eq!(empty_err.code, goose_ir::ErrorCode::Expired);
+    assert_eq!(empty_err.message, "Job results expired");
+}
