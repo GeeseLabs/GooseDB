@@ -19,6 +19,7 @@ use goose_ir::AggFunc;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_ir::VariantBuilder;
+use goose_ir::VariantBuilderExt;
 use goose_ir::VariantValue;
 use goose_ir::variant::VariantRef;
 

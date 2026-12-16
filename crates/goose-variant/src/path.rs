@@ -14,7 +14,7 @@
 
 //! JSONPath / dot-bracket path parsing and navigation over [`super::VariantRef`].
 
-use crate::error::IrError;
+use goose_common::error::IrError;
 
 /// One navigation step in a [`VariantPath`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

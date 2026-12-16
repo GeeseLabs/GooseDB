@@ -28,6 +28,9 @@ version.workspace = true
 workspace = true
 
 [dependencies]
-hashcrew = { workspace = true }
+goose-common = { workspace = true }
+goose-types = { workspace = true }
+goose-value = { workspace = true }
+goose-variant = { workspace = true }
 rkyv = { workspace = true }
 stacksafe = { workspace = true }

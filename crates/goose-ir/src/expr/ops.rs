@@ -735,37 +735,3 @@ pub fn split_conjunction(expr: Expr) -> Vec<Expr> {
 pub fn combine_conjunction(exprs: Vec<Expr>) -> Option<Expr> {
     exprs.into_iter().reduce(|acc, e| acc.and(e))
 }
-
-macro_rules! scalar_from {
-    ($($ty:ty => $variant:ident),* $(,)?) => {
-        $(
-            impl From<$ty> for ScalarValue {
-                fn from(v: $ty) -> Self {
-                    ScalarValue::$variant(v)
-                }
-            }
-        )*
-    };
-}
-
-scalar_from! {
-    bool => Boolean,
-    i32 => Int32,
-    i64 => Int64,
-    i8 => Int8,
-    i16 => Int16,
-    u8 => UInt8,
-    u16 => UInt16,
-    u32 => UInt32,
-    u64 => UInt64,
-    Vec<u8> => Binary,
-    f32 => Float32,
-    f64 => Float64,
-    String => Utf8,
-}
-
-impl From<&str> for ScalarValue {
-    fn from(v: &str) -> Self {
-        ScalarValue::Utf8(v.to_string())
-    }
-}

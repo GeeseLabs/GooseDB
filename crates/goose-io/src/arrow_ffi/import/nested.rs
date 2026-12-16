@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use goose_ir::ScalarValue;
+use goose_ir::VariantBuilderExt;
 
 use super::*;
 

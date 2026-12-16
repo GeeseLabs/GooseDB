@@ -13,20 +13,37 @@
 // limitations under the License.
 
 //! Pure logical relational algebra (`LogicalPlan`), untyped/typed expressions (`UntypedExpr`,
-//! `Expr`), query-unique `ColumnId` identity, 8-byte trailer-rooted binary
-//! `Variant`, `SinkSpec`, and `StatisticsProvider`. Shared query hashing uses XXH3 from `hashcrew`.
+//! `Expr`), `SinkSpec`, and `StatisticsProvider`. Re-exports foundation types from
+//! `goose-common`, `goose-types`, `goose-variant`, and `goose-value` during crate migration.
 
-pub mod decimal;
+pub mod decimal {
+    pub use goose_types::decimal::*;
+    pub use goose_value::decimal::*;
+
+    pub use crate::expr::decimal::*;
+}
 pub mod display;
 pub mod domain;
-pub mod error;
+pub use goose_common::error;
 pub mod expr;
-mod global;
-pub mod task_path;
-pub mod timeline;
-pub use global::runtime;
-pub use global::sample_bits;
-pub mod hash;
+pub use goose_common::GlobalContext;
+pub use goose_common::GlobalContextBuilder;
+pub use goose_common::GlobalContextGuard;
+pub use goose_common::StageExecutionMode;
+pub use goose_common::TenantScope;
+pub use goose_common::TenantTag;
+pub use goose_common::TenantTagError;
+pub use goose_common::TenantWfqSnapshot;
+pub use goose_common::WfqClock;
+pub use goose_common::WithGlobalContext;
+pub use goose_common::WithTenantTag;
+pub use goose_common::hash;
+pub use goose_common::runtime;
+pub use goose_common::sample_bits;
+pub use goose_common::task_path;
+pub use goose_common::tenant;
+pub use goose_common::timeline;
+pub use goose_common::wfq;
 mod partition;
 pub use partition::PartitionConfig;
 pub use partition::PartitionTransform;
@@ -37,52 +54,22 @@ mod span;
 pub use span::SourceSpan;
 pub use span::TypeDiagnostic;
 pub mod stats;
-pub mod tenant;
-pub mod wfq;
-/// Execution policy for distributed stage boundaries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum StageExecutionMode {
-    #[default]
-    Auto,
-    Interactive,
-    Batch,
-}
-
-impl StageExecutionMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Interactive => "interactive",
-            Self::Batch => "batch",
-        }
-    }
-}
-
-impl std::str::FromStr for StageExecutionMode {
-    type Err = IrError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "auto" => Ok(Self::Auto),
-            "interactive" => Ok(Self::Interactive),
-            "batch" => Ok(Self::Batch),
-            _ => Err(IrError::invalid_plan(
-                "stage_execution_mode must be auto, interactive or batch",
-            )),
-        }
-    }
-}
-
-pub use tenant::TenantScope;
-pub use tenant::TenantTag;
-pub use tenant::TenantTagError;
-pub use tenant::WithTenantTag;
-pub use wfq::TenantWfqSnapshot;
-pub use wfq::WfqClock;
 pub mod tree;
-pub mod types;
+pub mod types {
+    pub use goose_types::temporal::*;
+    pub use goose_types::types::*;
+    pub use goose_value::ScalarValue;
+    pub use goose_value::VariantBuilderExt;
+    pub use goose_value::cast_variant_ref;
+    pub use goose_value::decode_hex;
+    pub use goose_value::decode_hex_into;
+    pub use goose_value::float_to_bool;
+    pub use goose_value::parse_cast_bool;
+    pub use goose_value::parse_int_text;
+    pub use goose_value::rounded_integer;
+}
 pub mod untyped_expr;
-pub mod variant;
+pub use goose_variant as variant;
 pub mod verify;
 
 mod window;
@@ -120,10 +107,6 @@ pub use expr::split_conjunction;
 pub use expr::sum;
 pub use expr::try_cast;
 pub use expr::unary;
-pub use global::GlobalContext;
-pub use global::GlobalContextBuilder;
-pub use global::GlobalContextGuard;
-pub use global::WithGlobalContext;
 pub use plan::AsofJoinType;
 pub use plan::AsofMatchOp;
 pub use plan::ColumnWriteOptions;
@@ -174,6 +157,7 @@ pub use types::DataType;
 pub use types::Field;
 pub use types::ScalarValue;
 pub use types::Schema;
+pub use types::VariantBuilderExt;
 pub use types::cast_variant_ref;
 pub use types::civil_from_days;
 pub use types::days_from_civil;
