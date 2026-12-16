@@ -31,6 +31,9 @@ extend-exclude = [
   # Extracted TPC-H/TPC-DS Parquet column stats and SQL/plan snapshots contain upstream benchmark strings.
   "/tests/optimizer/real_stats/*.json",
   "/crates/goose-dataframe/tests/snapshots/physical_plans_*.snap",
+  # Intentional spelling mistakes used to test SQL "did you mean" diagnostic suggestions.
+  "/crates/goose-parser/tests/parser.rs",
+  "/crates/goose-parser/tests/snapshots/parser__diagnostic_snippets.snap",
 ]
 ignore-hidden = false
 
