@@ -46,6 +46,37 @@ use super::decode::PageDecodeScratch;
 use super::encode::IntLikeKind;
 use crate::IoError;
 
+fn read_dict_entries(
+    body: &[u8],
+    count: usize,
+    label: &str,
+    mut on_entry: impl FnMut(&[u8]) -> Result<(), IoError>,
+) -> Result<(), IoError> {
+    let mut pos = 0usize;
+    for _ in 0..count {
+        let end_len = pos
+            .checked_add(4)
+            .filter(|&e| e <= body.len())
+            .ok_or_else(|| {
+                IoError::data_corruption(format!("Truncated {label} dict entry length"))
+            })?;
+        let slen = u32::from_le_bytes(body[pos..end_len].try_into().unwrap()) as usize;
+        pos = end_len;
+        let end = pos
+            .checked_add(slen)
+            .filter(|&e| e <= body.len())
+            .ok_or_else(|| IoError::data_corruption(format!("Truncated {label} dict entry")))?;
+        on_entry(&body[pos..end])?;
+        pos = end;
+    }
+    if pos != body.len() {
+        exn::bail!(IoError::data_corruption(format!(
+            "Trailing bytes in {label} dict"
+        )));
+    }
+    Ok(())
+}
+
 pub fn decode_dict_vector(
     bytes: &[u8],
     data_type: &DataType,
@@ -70,74 +101,38 @@ pub fn decode_dict_vector(
     };
     match data_type {
         DataType::Utf8 => {
-            let mut pos = 0usize;
             let mut b = StringViewBuilder::with_capacity(count);
-            for _ in 0..count {
-                let end_len = pos
-                    .checked_add(4)
-                    .filter(|&e| e <= body.len())
-                    .ok_or_else(|| IoError::data_corruption("Truncated Utf8 dict entry length"))?;
-                let slen = u32::from_le_bytes(body[pos..end_len].try_into().unwrap()) as usize;
-                pos = end_len;
-                let end = pos
-                    .checked_add(slen)
-                    .filter(|&e| e <= body.len())
-                    .ok_or_else(|| IoError::data_corruption("Truncated Utf8 dict entry"))?;
-                let s = std::str::from_utf8(&body[pos..end])
+            read_dict_entries(body, count, "Utf8", |entry| {
+                let s = std::str::from_utf8(entry)
                     .map_err(|_| IoError::data_corruption("Invalid UTF-8 in Goose v2 dict"))?;
                 b.try_append_str(s).map_err(IoError::from_vector)?;
-                pos = end;
-            }
-            if pos != body.len() {
-                exn::bail!(IoError::data_corruption("Trailing bytes in Utf8 dict"));
-            }
+                Ok(())
+            })?;
             Ok(Arc::new(Vector::Flat(b.finish())))
         }
         DataType::Binary => {
-            let mut pos = 0usize;
             let mut b = BinaryViewBuilder::with_capacity(count);
-            for _ in 0..count {
-                let end_len = pos
-                    .checked_add(4)
-                    .filter(|&e| e <= body.len())
-                    .ok_or_else(|| {
-                        IoError::data_corruption("Truncated Binary dict entry length")
-                    })?;
-                let slen = u32::from_le_bytes(body[pos..end_len].try_into().unwrap()) as usize;
-                pos = end_len;
-                let end = pos
-                    .checked_add(slen)
-                    .filter(|&e| e <= body.len())
-                    .ok_or_else(|| IoError::data_corruption("Truncated Binary dict entry"))?;
-                b.try_append(&body[pos..end])
-                    .map_err(IoError::from_vector)?;
-                pos = end;
-            }
-            if pos != body.len() {
-                exn::bail!(IoError::data_corruption("Trailing bytes in Binary dict"));
-            }
+            read_dict_entries(body, count, "Binary", |entry| {
+                b.try_append(entry).map_err(IoError::from_vector)?;
+                Ok(())
+            })?;
             Ok(Arc::new(Vector::Flat(b.finish())))
         }
-        DataType::Decimal(p, s) if narrow_decimal_i64 => {
-            if body.len() != count * 8 {
-                exn::bail!(IoError::data_corruption("Invalid Decimal dict length"));
-            }
-            let vals: Vec<i64> = body
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .map(|&c| i64::from_le_bytes(c))
-                .collect();
-            Ok(Arc::new(
-                IntLikeKind::NarrowDecimal(*p, *s).vector_from_i64(&vals, None),
-            ))
-        }
         dt => {
-            let kind = IntLikeKind::from_data_type(dt).ok_or_else(|| {
-                IoError::data_corruption("Unsupported data type for Goose v2 dict")
-            })?;
+            let (kind, err_msg) = match dt {
+                DataType::Decimal(p, s) if narrow_decimal_i64 => (
+                    IntLikeKind::NarrowDecimal(*p, *s),
+                    "Invalid Decimal dict length",
+                ),
+                _ => (
+                    IntLikeKind::from_data_type(dt).ok_or_else(|| {
+                        IoError::data_corruption("Unsupported data type for Goose v2 dict")
+                    })?,
+                    "Invalid integer dict length",
+                ),
+            };
             if body.len() != count * 8 {
-                exn::bail!(IoError::data_corruption("Invalid integer dict length"));
+                exn::bail!(IoError::data_corruption(err_msg));
             }
             let vals: Vec<i64> = body
                 .as_chunks::<8>()
@@ -544,62 +539,80 @@ fn build_plain_byte_views(
         2
     };
 
+    #[inline(always)]
+    fn push_view(
+        views: &mut MutableBuffer<StringView>,
+        used_slab: &mut bool,
+        data: &[u8],
+        (pos, end): (usize, usize),
+        slab_base: usize,
+    ) -> Result<(), IoError> {
+        let slice = &data[pos..end];
+        if slice.len() <= StringView::INLINE_MAX {
+            views.push(StringView::new_inline(slice));
+        } else {
+            *used_slab = true;
+            let off = u32::try_from(slab_base + pos)
+                .map_err(|_| IoError::overflow("Plain string buffer offset exceeds u32"))?;
+            views.push(
+                StringView::try_new_out_of_line(slice, 0, off).map_err(IoError::from_vector)?,
+            );
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn push_checked_view(
+        views: &mut MutableBuffer<StringView>,
+        used_slab: &mut bool,
+        data: &[u8],
+        (pos, end): (usize, usize),
+        slab_base: usize,
+        is_null: bool,
+        utf8_mode: u8,
+    ) -> Result<(), IoError> {
+        if is_null {
+            views.push(StringView::default());
+            return Ok(());
+        }
+        if utf8_mode == 1 {
+            if end < data.len() && (data[end] & 0xC0) == 0x80 {
+                exn::bail!(IoError::data_corruption("Invalid UTF-8 in Goose v2 page"));
+            }
+        } else if utf8_mode == 2 && std::str::from_utf8(&data[pos..end]).is_err() {
+            exn::bail!(IoError::data_corruption("Invalid UTF-8 in Goose v2 page"));
+        }
+        push_view(views, used_slab, data, (pos, end), slab_base)
+    }
+
     let mut views = MutableBuffer::<StringView>::with_capacity(num_rows);
     let mut used_slab = false;
     let mut pos = 0usize;
 
     if bw == 0 {
-        let total_needed = num_rows
+        let _ = num_rows
             .checked_mul(min_l)
             .filter(|&n| n <= data.len())
             .ok_or_else(|| IoError::data_corruption("Truncated plain string payload"))?;
-        let _ = total_needed;
         if nulls.is_none() && utf8_mode == 0 {
-            if min_l <= StringView::INLINE_MAX {
-                for _ in 0..num_rows {
-                    let end = pos + min_l;
-                    views.push(StringView::new_inline(&data[pos..end]));
-                    pos = end;
-                }
-            } else {
-                used_slab = num_rows > 0;
-                for _ in 0..num_rows {
-                    let end = pos + min_l;
-                    let off = u32::try_from(slab_base + pos)
-                        .map_err(|_| IoError::overflow("Plain string buffer offset exceeds u32"))?;
-                    views.push(
-                        StringView::try_new_out_of_line(&data[pos..end], 0, off)
-                            .map_err(IoError::from_vector)?,
-                    );
-                    pos = end;
-                }
+            for _ in 0..num_rows {
+                let end = pos + min_l;
+                push_view(&mut views, &mut used_slab, data, (pos, end), slab_base)?;
+                pos = end;
             }
         } else {
             for i in 0..num_rows {
                 let end = pos + min_l;
-                if nulls.is_some_and(|n| !n.is_set(i)) {
-                    views.push(StringView::default());
-                } else {
-                    if utf8_mode == 1 {
-                        if end < data.len() && (data[end] & 0xC0) == 0x80 {
-                            exn::bail!(IoError::data_corruption("Invalid UTF-8 in Goose v2 page"));
-                        }
-                    } else if utf8_mode == 2 && std::str::from_utf8(&data[pos..end]).is_err() {
-                        exn::bail!(IoError::data_corruption("Invalid UTF-8 in Goose v2 page"));
-                    }
-                    if min_l <= StringView::INLINE_MAX {
-                        views.push(StringView::new_inline(&data[pos..end]));
-                    } else {
-                        used_slab = true;
-                        let off = u32::try_from(slab_base + pos).map_err(|_| {
-                            IoError::overflow("Plain string buffer offset exceeds u32")
-                        })?;
-                        views.push(
-                            StringView::try_new_out_of_line(&data[pos..end], 0, off)
-                                .map_err(IoError::from_vector)?,
-                        );
-                    }
-                }
+                let is_null = nulls.is_some_and(|n| !n.is_set(i));
+                push_checked_view(
+                    &mut views,
+                    &mut used_slab,
+                    data,
+                    (pos, end),
+                    slab_base,
+                    is_null,
+                    utf8_mode,
+                )?;
                 pos = end;
             }
         }
@@ -614,17 +627,7 @@ fn build_plain_byte_views(
                     .checked_add(slen)
                     .filter(|&e| e <= data.len())
                     .ok_or_else(|| IoError::data_corruption("Truncated plain string payload"))?;
-                if slen <= StringView::INLINE_MAX {
-                    views.push(StringView::new_inline(&data[pos..end]));
-                } else {
-                    used_slab = true;
-                    let off = u32::try_from(slab_base + pos)
-                        .map_err(|_| IoError::overflow("Plain string buffer offset exceeds u32"))?;
-                    views.push(
-                        StringView::try_new_out_of_line(&data[pos..end], 0, off)
-                            .map_err(IoError::from_vector)?,
-                    );
-                }
+                push_view(&mut views, &mut used_slab, data, (pos, end), slab_base)?;
                 pos = end;
             }
         } else {
@@ -636,29 +639,16 @@ fn build_plain_byte_views(
                     .checked_add(slen)
                     .filter(|&e| e <= data.len())
                     .ok_or_else(|| IoError::data_corruption("Truncated plain string payload"))?;
-                if nulls.is_some_and(|n| !n.is_set(i)) {
-                    views.push(StringView::default());
-                } else {
-                    if utf8_mode == 1 {
-                        if end < data.len() && (data[end] & 0xC0) == 0x80 {
-                            exn::bail!(IoError::data_corruption("Invalid UTF-8 in Goose v2 page"));
-                        }
-                    } else if utf8_mode == 2 && std::str::from_utf8(&data[pos..end]).is_err() {
-                        exn::bail!(IoError::data_corruption("Invalid UTF-8 in Goose v2 page"));
-                    }
-                    if slen <= StringView::INLINE_MAX {
-                        views.push(StringView::new_inline(&data[pos..end]));
-                    } else {
-                        used_slab = true;
-                        let off = u32::try_from(slab_base + pos).map_err(|_| {
-                            IoError::overflow("Plain string buffer offset exceeds u32")
-                        })?;
-                        views.push(
-                            StringView::try_new_out_of_line(&data[pos..end], 0, off)
-                                .map_err(IoError::from_vector)?,
-                        );
-                    }
-                }
+                let is_null = nulls.is_some_and(|n| !n.is_set(i));
+                push_checked_view(
+                    &mut views,
+                    &mut used_slab,
+                    data,
+                    (pos, end),
+                    slab_base,
+                    is_null,
+                    utf8_mode,
+                )?;
                 pos = end;
             }
         }
@@ -864,63 +854,43 @@ pub fn materialize_dict_vector(
             });
         }
     }
+    #[inline(always)]
+    fn gather_flat<T: Copy + Default + Send + Sync + 'static>(
+        d: &[T],
+        codes: &[u32],
+    ) -> AlignedBuffer<T> {
+        let mut out = MutableBuffer::<T>::with_capacity(codes.len());
+        out.resize(codes.len(), T::default());
+        for (dst, &c) in out.as_mut_slice().iter_mut().zip(codes) {
+            *dst = d[c as usize];
+        }
+        out.freeze()
+    }
     let codes = indices.as_slice();
     match dict_vec.as_ref() {
-        Vector::Flat(FlatVector::Int32 { values, .. }) => {
-            let d = values.as_slice();
-            let mut out = MutableBuffer::<i32>::with_capacity(codes.len());
-            out.resize(codes.len(), 0);
-            for (dst, &c) in out.as_mut_slice().iter_mut().zip(codes) {
-                *dst = d[c as usize];
-            }
-            Vector::Flat(FlatVector::Int32 {
-                values: out.freeze(),
-                nulls,
-            })
-        }
-        Vector::Flat(FlatVector::Int64 { values, .. }) => {
-            let d = values.as_slice();
-            let mut out = MutableBuffer::<i64>::with_capacity(codes.len());
-            out.resize(codes.len(), 0);
-            for (dst, &c) in out.as_mut_slice().iter_mut().zip(codes) {
-                *dst = d[c as usize];
-            }
-            Vector::Flat(FlatVector::Int64 {
-                values: out.freeze(),
-                nulls,
-            })
-        }
-        Vector::Flat(FlatVector::Date32 { values, .. }) => {
-            let d = values.as_slice();
-            let mut out = MutableBuffer::<i32>::with_capacity(codes.len());
-            out.resize(codes.len(), 0);
-            for (dst, &c) in out.as_mut_slice().iter_mut().zip(codes) {
-                *dst = d[c as usize];
-            }
-            Vector::Flat(FlatVector::Date32 {
-                values: out.freeze(),
-                nulls,
-            })
-        }
+        Vector::Flat(FlatVector::Int32 { values, .. }) => Vector::Flat(FlatVector::Int32 {
+            values: gather_flat(values.as_slice(), codes),
+            nulls,
+        }),
+        Vector::Flat(FlatVector::Int64 { values, .. }) => Vector::Flat(FlatVector::Int64 {
+            values: gather_flat(values.as_slice(), codes),
+            nulls,
+        }),
+        Vector::Flat(FlatVector::Date32 { values, .. }) => Vector::Flat(FlatVector::Date32 {
+            values: gather_flat(values.as_slice(), codes),
+            nulls,
+        }),
         Vector::Flat(FlatVector::Decimal128 {
             values,
             precision,
             scale,
             ..
-        }) => {
-            let d = values.as_slice();
-            let mut out = MutableBuffer::<i128>::with_capacity(codes.len());
-            out.resize(codes.len(), 0);
-            for (dst, &c) in out.as_mut_slice().iter_mut().zip(codes) {
-                *dst = d[c as usize];
-            }
-            Vector::Flat(FlatVector::Decimal128 {
-                values: out.freeze(),
-                precision: *precision,
-                scale: *scale,
-                nulls,
-            })
-        }
+        }) => Vector::Flat(FlatVector::Decimal128 {
+            values: gather_flat(values.as_slice(), codes),
+            precision: *precision,
+            scale: *scale,
+            nulls,
+        }),
         _ => Vector::Flat(
             Vector::from_dictionary(indices, dict_vec.as_ref().clone(), nulls)
                 .expect("valid paged dictionary")
