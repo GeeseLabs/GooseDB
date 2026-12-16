@@ -451,6 +451,22 @@ impl<T: Copy + Default + Send + Sync + 'static> AlignedBuffer<T> {
         }
     }
 
+    pub(crate) fn backing_bytes(&self) -> usize {
+        match &self.backing {
+            BufferBacking::Owned(raw) => raw.cap * std::mem::size_of::<T>(),
+            BufferBacking::SharedSlab(slab) => slab.cap,
+        }
+    }
+
+    /// Copies into a tightly-sized buffer when the backing allocation exceeds `min_bytes` and
+    /// holds more than 4x the active slice bytes, releasing the oversized backing `Arc`.
+    pub(crate) fn shrink_if_sparse(&self, min_bytes: usize) -> Option<Self> {
+        let backing = self.backing_bytes();
+        let live = self.len * std::mem::size_of::<T>();
+        (backing > min_bytes && live.saturating_mul(4) < backing)
+            .then(|| Self::from_slice(self.as_slice()))
+    }
+
     pub fn visit_allocation(&self, visit: &mut impl FnMut(usize, usize)) {
         self.visit_backing::<false>(visit);
     }

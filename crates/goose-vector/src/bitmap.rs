@@ -287,6 +287,22 @@ impl Bitmap {
         mb.freeze()
     }
 
+    /// Copies into a tightly-sized bitmap when the backing word buffer exceeds `min_bytes` and
+    /// holds more than 4x the active word bytes, releasing the oversized backing `Arc`.
+    pub(crate) fn shrink_if_sparse(&self, min_bytes: usize) -> Option<Self> {
+        let backing = self.words.backing_bytes();
+        let live = self.num_words() * std::mem::size_of::<u64>();
+        if backing <= min_bytes || live.saturating_mul(4) >= backing {
+            return None;
+        }
+        let nw = self.num_words();
+        let mut mb = MutableBuffer::with_capacity(nw);
+        for i in 0..nw {
+            mb.push(self.get_word(i));
+        }
+        Some(Self::from_raw_words(mb.freeze(), self.len))
+    }
+
     pub fn from_raw_words(words: AlignedBuffer<u64>, len: usize) -> Self {
         Self {
             words,

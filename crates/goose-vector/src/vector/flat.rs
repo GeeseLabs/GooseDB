@@ -107,9 +107,16 @@ pub enum FlatVector {
     },
 }
 
-/// Minimum retained slab/arena size before sparse selective slices are repacked so small slices
+/// Minimum retained slab/arena/buffer size before sparse slices are repacked so small slices
 /// never pin multi-MB scan buffers.
-const SPARSE_REPACK_MIN_BYTES: usize = 64 * 1024;
+pub(crate) const SPARSE_REPACK_MIN_BYTES: usize = 64 * 1024;
+
+fn shrink_nulls(nulls: &Option<Bitmap>) -> Option<Option<Bitmap>> {
+    nulls
+        .as_ref()
+        .and_then(|n| n.shrink_if_sparse(SPARSE_REPACK_MIN_BYTES))
+        .map(Some)
+}
 
 fn sparse_live_bytes<T>(
     items: &[T],
@@ -159,12 +166,16 @@ pub(crate) fn repack_sparse_utf8_opt(
             }
             out.freeze()
         } else {
-            views.clone()
+            views
+                .shrink_if_sparse(SPARSE_REPACK_MIN_BYTES)
+                .unwrap_or_else(|| views.clone())
         };
         return Some(FlatVector::Utf8 {
             views: clean_views,
             buffers: Arc::new(Vec::new()),
-            nulls: nulls.cloned(),
+            nulls: nulls
+                .and_then(|n| n.shrink_if_sparse(SPARSE_REPACK_MIN_BYTES))
+                .or_else(|| nulls.cloned()),
         });
     }
     let mut builder = StringViewBuilder::with_capacity_and_bytes(slice.len(), live_ool_bytes);
@@ -229,7 +240,9 @@ pub(crate) fn repack_sparse_variant_opt(
         return Some(FlatVector::Variant {
             slices: AlignedBuffer::new_filled(VariantSlice::default(), s.len()),
             arena: AlignedBuffer::empty(),
-            nulls: nulls.cloned(),
+            nulls: nulls
+                .and_then(|n| n.shrink_if_sparse(SPARSE_REPACK_MIN_BYTES))
+                .or_else(|| nulls.cloned()),
         });
     }
     let arena_bytes = arena.as_slice();
@@ -303,27 +316,85 @@ impl FlatVector {
         })
     }
 
-    /// Repacks sparse UTF-8 string slabs (`< 25%`) or Variant arenas (`< 50%`) above 64 KiB,
-    /// returning `None` when the vector is already compact.
+    /// Repacks sparse variable-width slabs/arenas and oversized sliced buffers/bitmaps above
+    /// 64 KiB, returning `None` when the vector is already compact.
     pub fn repack_sparse_slabs_opt(&self) -> Option<Self> {
-        match self {
-            FlatVector::Utf8 {
-                views,
-                buffers,
-                nulls,
-            } => repack_sparse_utf8_opt(views, buffers, nulls.as_ref()),
-            FlatVector::Binary {
-                views,
-                buffers,
-                nulls,
-            } => repack_sparse_binary_opt(views, buffers, nulls.as_ref()),
-            FlatVector::Variant {
-                slices,
-                arena,
-                nulls,
-            } => repack_sparse_variant_opt(slices, arena, nulls.as_ref()),
-            _ => None,
-        }
+        crate::match_primitive_types!(|Kind, Prim| {
+            match self {
+                #(FlatVector::Kind { values, nulls } => {
+                    let v = values.shrink_if_sparse(SPARSE_REPACK_MIN_BYTES);
+                    let n = shrink_nulls(nulls);
+                    (v.is_some() || n.is_some()).then(|| FlatVector::Kind {
+                        values: v.unwrap_or_else(|| values.clone()),
+                        nulls: n.unwrap_or_else(|| nulls.clone()),
+                    })
+                })*
+                FlatVector::Boolean { values, nulls, len } => {
+                    let v = values.shrink_if_sparse(SPARSE_REPACK_MIN_BYTES);
+                    let n = shrink_nulls(nulls);
+                    (v.is_some() || n.is_some()).then(|| FlatVector::Boolean {
+                        values: v.unwrap_or_else(|| values.clone()),
+                        nulls: n.unwrap_or_else(|| nulls.clone()),
+                        len: *len,
+                    })
+                }
+                FlatVector::Decimal128 {
+                    values,
+                    precision,
+                    scale,
+                    nulls,
+                } => {
+                    let v = values.shrink_if_sparse(SPARSE_REPACK_MIN_BYTES);
+                    let n = shrink_nulls(nulls);
+                    (v.is_some() || n.is_some()).then(|| FlatVector::Decimal128 {
+                        values: v.unwrap_or_else(|| values.clone()),
+                        precision: *precision,
+                        scale: *scale,
+                        nulls: n.unwrap_or_else(|| nulls.clone()),
+                    })
+                }
+                FlatVector::Utf8 {
+                    views,
+                    buffers,
+                    nulls,
+                } => repack_sparse_utf8_opt(views, buffers, nulls.as_ref()).or_else(|| {
+                    let v = views.shrink_if_sparse(SPARSE_REPACK_MIN_BYTES);
+                    let n = shrink_nulls(nulls);
+                    (v.is_some() || n.is_some()).then(|| FlatVector::Utf8 {
+                        views: v.unwrap_or_else(|| views.clone()),
+                        buffers: Arc::clone(buffers),
+                        nulls: n.unwrap_or_else(|| nulls.clone()),
+                    })
+                }),
+                FlatVector::Binary {
+                    views,
+                    buffers,
+                    nulls,
+                } => repack_sparse_binary_opt(views, buffers, nulls.as_ref()).or_else(|| {
+                    let v = views.shrink_if_sparse(SPARSE_REPACK_MIN_BYTES);
+                    let n = shrink_nulls(nulls);
+                    (v.is_some() || n.is_some()).then(|| FlatVector::Binary {
+                        views: v.unwrap_or_else(|| views.clone()),
+                        buffers: Arc::clone(buffers),
+                        nulls: n.unwrap_or_else(|| nulls.clone()),
+                    })
+                }),
+                FlatVector::Variant {
+                    slices,
+                    arena,
+                    nulls,
+                } => repack_sparse_variant_opt(slices, arena, nulls.as_ref()).or_else(|| {
+                    let s = slices.shrink_if_sparse(SPARSE_REPACK_MIN_BYTES);
+                    let a = arena.shrink_if_sparse(SPARSE_REPACK_MIN_BYTES);
+                    let n = shrink_nulls(nulls);
+                    (s.is_some() || a.is_some() || n.is_some()).then(|| FlatVector::Variant {
+                        slices: s.unwrap_or_else(|| slices.clone()),
+                        arena: a.unwrap_or_else(|| arena.clone()),
+                        nulls: n.unwrap_or_else(|| nulls.clone()),
+                    })
+                }),
+            }
+        })
     }
 
     /// Repacks sparse out-of-line UTF-8 string slabs in place if utilization is below 25% above
