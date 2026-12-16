@@ -18,6 +18,7 @@
 
 mod container_memory;
 mod deadline;
+mod dispatch;
 pub mod eval_memory;
 pub mod io_scheduler;
 mod scan_budget;

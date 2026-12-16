@@ -590,54 +590,41 @@ impl DistinctCounts {
                     s.insert(g, val, size);
                 }
             }
-            (Self::I32(s), FlatVector::Float32 { values, .. }) => {
-                for (g, r) in rows {
-                    s.insert_key(g, canonical_f32_bits(values[r]) as i32);
+            (Self::I32(s), v) => match v {
+                FlatVector::Int32 { values, .. } | FlatVector::Date32 { values, .. } => {
+                    insert(s, values.as_slice(), rows);
                 }
-            }
-            (Self::I64(s), FlatVector::Float64 { values, .. }) => {
-                for (g, r) in rows {
-                    s.insert_key(g, canonical_f64_bits(values[r]) as i64);
+                FlatVector::Float32 { values, .. } => {
+                    for (g, r) in rows {
+                        s.insert_key(g, canonical_f32_bits(values[r]) as i32);
+                    }
                 }
-            }
-            (
-                Self::I32(s),
-                FlatVector::Int32 { values, .. } | FlatVector::Date32 { values, .. },
-            ) => insert(s, values.as_slice(), rows),
-            (
-                Self::I64(s),
-                FlatVector::Int64 { values, .. } | FlatVector::TimestampMicros { values, .. },
-            ) => insert(s, values.as_slice(), rows),
-            (Self::I32(s), FlatVector::Int8 { values, .. }) => {
-                for (g, r) in rows {
-                    s.insert_key(g, values[r] as i32);
+                v => goose_vector::for_each_int_flat!(
+                    v,
+                    |values, _| {
+                        for (g, r) in rows {
+                            s.insert_key(g, i128::from(values[r]) as i32);
+                        }
+                    },
+                    unreachable!()
+                ),
+            },
+            (Self::I64(s), v) => match v {
+                FlatVector::Int64 { values, .. } | FlatVector::TimestampMicros { values, .. } => {
+                    insert(s, values.as_slice(), rows);
                 }
-            }
-            (Self::I32(s), FlatVector::Int16 { values, .. }) => {
-                for (g, r) in rows {
-                    s.insert_key(g, values[r] as i32);
+                FlatVector::Float64 { values, .. } => {
+                    for (g, r) in rows {
+                        s.insert_key(g, canonical_f64_bits(values[r]) as i64);
+                    }
                 }
-            }
-            (Self::I32(s), FlatVector::UInt8 { values, .. }) => {
-                for (g, r) in rows {
-                    s.insert_key(g, values[r] as i32);
+                FlatVector::UInt64 { values, .. } => {
+                    for (g, r) in rows {
+                        s.insert_key(g, values[r] as i64);
+                    }
                 }
-            }
-            (Self::I32(s), FlatVector::UInt16 { values, .. }) => {
-                for (g, r) in rows {
-                    s.insert_key(g, values[r] as i32);
-                }
-            }
-            (Self::I32(s), FlatVector::UInt32 { values, .. }) => {
-                for (g, r) in rows {
-                    s.insert_key(g, values[r] as i32);
-                }
-            }
-            (Self::I64(s), FlatVector::UInt64 { values, .. }) => {
-                for (g, r) in rows {
-                    s.insert_key(g, values[r] as i64);
-                }
-            }
+                _ => unreachable!(),
+            },
             (Self::Decimal(s), FlatVector::Decimal128 { values, .. }) => {
                 for (g, r) in rows {
                     s.insert(g, values[r], 0);

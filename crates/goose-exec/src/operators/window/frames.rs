@@ -288,21 +288,18 @@ impl SlidingNumericAcc {
             return;
         }
         let s = i128::from(sign);
-        match vals.unwrap() {
-            FlatVector::Decimal128 { values, .. } if sign > 0 => self.decimal.add(values[row]),
-            FlatVector::Decimal128 { values, .. } => self.decimal.sub(values[row]),
-            FlatVector::Int8 { values, .. } => self.integer += i128::from(values[row]) * s,
-            FlatVector::Int16 { values, .. } => self.integer += i128::from(values[row]) * s,
-            FlatVector::Int32 { values, .. } => self.integer += i128::from(values[row]) * s,
-            FlatVector::Int64 { values, .. } => self.integer += i128::from(values[row]) * s,
-            FlatVector::UInt8 { values, .. } => self.integer += i128::from(values[row]) * s,
-            FlatVector::UInt16 { values, .. } => self.integer += i128::from(values[row]) * s,
-            FlatVector::UInt32 { values, .. } => self.integer += i128::from(values[row]) * s,
-            FlatVector::UInt64 { values, .. } => self.integer += i128::from(values[row]) * s,
-            FlatVector::Float32 { values, .. } => self.add_float(f64::from(values[row]), sign),
-            FlatVector::Float64 { values, .. } => self.add_float(values[row], sign),
-            _ => {}
-        }
+        let vals = vals.unwrap();
+        goose_vector::for_each_int_flat!(
+            vals,
+            |values, _| self.integer += i128::from(values[row]) * s,
+            match vals {
+                FlatVector::Decimal128 { values, .. } if sign > 0 => self.decimal.add(values[row]),
+                FlatVector::Decimal128 { values, .. } => self.decimal.sub(values[row]),
+                FlatVector::Float32 { values, .. } => self.add_float(f64::from(values[row]), sign),
+                FlatVector::Float64 { values, .. } => self.add_float(values[row], sign),
+                _ => {}
+            }
+        );
     }
 
     pub(super) fn add_scalar(&mut self, func: WindowFunc, value: ScalarValue, sign: i64) {
