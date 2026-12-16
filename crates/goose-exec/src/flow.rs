@@ -341,53 +341,33 @@ impl PlanDagBuilder {
             }
             PhysicalPlan::OrderedProducer { input } => self.build(input),
             PhysicalPlan::Scan { spec } => {
-                let pipe = self.alloc_pipeline();
-                let idx = self.push_node(
+                let (id, pipe, idx) = self.push_leaf(
                     plan,
-                    "ParquetScan".to_string(),
+                    "ParquetScan",
                     Some(spec.table_name.clone()),
-                    pipe,
                     Vec::new(),
                     true,
                 );
                 self.spec_ptrs
                     .insert(std::ptr::from_ref(spec) as usize, idx);
-                (self.nodes[idx].id.clone(), pipe, false)
+                (id, pipe, false)
             }
             PhysicalPlan::Values { .. } => {
-                let pipe = self.alloc_pipeline();
-                let idx = self.push_node(plan, "Values".to_string(), None, pipe, Vec::new(), false);
-                (self.nodes[idx].id.clone(), pipe, false)
+                let (id, pipe, _) = self.push_leaf(plan, "Values", None, Vec::new(), false);
+                (id, pipe, false)
             }
             PhysicalPlan::EmptyRelation { .. } => {
-                let pipe = self.alloc_pipeline();
-                let idx = self.push_node(
-                    plan,
-                    "EmptyRelation".to_string(),
-                    None,
-                    pipe,
-                    Vec::new(),
-                    false,
-                );
-                (self.nodes[idx].id.clone(), pipe, false)
+                let (id, pipe, _) = self.push_leaf(plan, "EmptyRelation", None, Vec::new(), false);
+                (id, pipe, false)
             }
             PhysicalPlan::ExchangeSource { .. } => {
-                let pipe = self.alloc_pipeline();
-                let idx = self.push_node(
-                    plan,
-                    "ExchangeSource".to_string(),
-                    None,
-                    pipe,
-                    Vec::new(),
-                    false,
-                );
-                (self.nodes[idx].id.clone(), pipe, false)
+                let (id, pipe, _) = self.push_leaf(plan, "ExchangeSource", None, Vec::new(), false);
+                (id, pipe, false)
             }
             PhysicalPlan::CteRef { id, .. } => {
-                let pipe = self.alloc_pipeline();
                 let children = self.cte_roots.get(id).cloned().into_iter().collect();
-                let idx = self.push_node(plan, "CteRef".to_string(), None, pipe, children, false);
-                (self.nodes[idx].id.clone(), pipe, false)
+                let (node_id, pipe, _) = self.push_leaf(plan, "CteRef", None, children, false);
+                (node_id, pipe, false)
             }
             PhysicalPlan::Filter { input, .. } => self.build_unary(plan, input, "Filter", false),
             PhysicalPlan::Project { input, .. } => self.build_unary(plan, input, "Project", false),
@@ -419,40 +399,16 @@ impl PlanDagBuilder {
             }
             PhysicalPlan::Exchange { input, .. } => self.build_unary(plan, input, "Exchange", true),
             PhysicalPlan::HashJoin { left, right, .. } => {
-                // Build side runs before probe; visit build first so build nodes precede probe.
-                let (right_id, _, _) = self.build(right);
-                let (left_id, left_pipe, left_broke) = self.build(left);
-                let pipe = if left_broke {
-                    self.alloc_pipeline()
-                } else {
-                    left_pipe
-                };
                 let right_tables = right.base_tables();
                 let kind = if right_tables.len() == 1 {
                     format!("HashJoin({})", right_tables[0])
                 } else {
                     "HashJoin".to_string()
                 };
-                let idx = self.push_node(plan, kind, None, pipe, vec![left_id, right_id], false);
-                (self.nodes[idx].id.clone(), pipe, false)
+                self.build_binary(plan, left, right, kind)
             }
             PhysicalPlan::AsofJoin { left, right, .. } => {
-                let (right_id, _, _) = self.build(right);
-                let (left_id, left_pipe, left_broke) = self.build(left);
-                let pipe = if left_broke {
-                    self.alloc_pipeline()
-                } else {
-                    left_pipe
-                };
-                let idx = self.push_node(
-                    plan,
-                    "AsofJoin".to_string(),
-                    None,
-                    pipe,
-                    vec![left_id, right_id],
-                    false,
-                );
-                (self.nodes[idx].id.clone(), pipe, false)
+                self.build_binary(plan, left, right, "AsofJoin".to_string())
             }
             PhysicalPlan::Union { inputs, .. } => {
                 let mut children = Vec::with_capacity(inputs.len());
@@ -486,6 +442,38 @@ impl PlanDagBuilder {
                 (self.nodes[idx].id.clone(), pipe, true)
             }
         }
+    }
+
+    fn push_leaf(
+        &mut self,
+        plan: &PhysicalPlan,
+        kind: &str,
+        table: Option<String>,
+        children: Vec<String>,
+        is_scan: bool,
+    ) -> (String, usize, usize) {
+        let pipe = self.alloc_pipeline();
+        let idx = self.push_node(plan, kind.to_string(), table, pipe, children, is_scan);
+        (self.nodes[idx].id.clone(), pipe, idx)
+    }
+
+    fn build_binary(
+        &mut self,
+        plan: &PhysicalPlan,
+        left: &PhysicalPlan,
+        right: &PhysicalPlan,
+        kind: String,
+    ) -> (String, usize, bool) {
+        // Build side runs before probe; visit build first so build nodes precede probe.
+        let (right_id, _, _) = self.build(right);
+        let (left_id, left_pipe, left_broke) = self.build(left);
+        let pipe = if left_broke {
+            self.alloc_pipeline()
+        } else {
+            left_pipe
+        };
+        let idx = self.push_node(plan, kind, None, pipe, vec![left_id, right_id], false);
+        (self.nodes[idx].id.clone(), pipe, false)
     }
 
     fn build_unary(
@@ -717,17 +705,8 @@ impl FlowSampler {
         query_hash: Option<&str>,
         build_commit: Option<&str>,
     ) -> Option<Self> {
-        let cfg = resolve_config()?;
-        let registry = FlowRegistry::from_plan(plan);
-        let query_hash = query_hash
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| hash_query_text(&plan.display_tree()));
-        let commit = build_commit
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| default_build_commit().to_owned());
-        Self::spawn(
-            cfg,
-            registry,
+        Self::start_with_source(
+            plan,
             WorkerSource::Local {
                 pool,
                 spill,
@@ -735,13 +714,30 @@ impl FlowSampler {
             },
             vec!["w0".to_string()],
             query_hash,
-            commit,
+            build_commit,
         )
     }
 
     pub fn start_distributed(
         plan: &PhysicalPlan,
         workers: Arc<DistributedFlowWorkers>,
+        query_hash: Option<&str>,
+        build_commit: Option<&str>,
+    ) -> Option<Self> {
+        let worker_ids = workers.worker_ids();
+        Self::start_with_source(
+            plan,
+            WorkerSource::Distributed { workers },
+            worker_ids,
+            query_hash,
+            build_commit,
+        )
+    }
+
+    fn start_with_source(
+        plan: &PhysicalPlan,
+        source: WorkerSource,
+        worker_ids: Vec<String>,
         query_hash: Option<&str>,
         build_commit: Option<&str>,
     ) -> Option<Self> {
@@ -753,15 +749,7 @@ impl FlowSampler {
         let commit = build_commit
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| default_build_commit().to_owned());
-        let worker_ids = workers.worker_ids();
-        Self::spawn(
-            cfg,
-            registry,
-            WorkerSource::Distributed { workers },
-            worker_ids,
-            query_hash,
-            commit,
-        )
+        Self::spawn(cfg, registry, source, worker_ids, query_hash, commit)
     }
 
     fn spawn(
@@ -807,25 +795,7 @@ impl FlowSampler {
                 let mut buf = String::with_capacity(2048);
                 let mut cpu_trackers: HashMap<String, CpuTracker> = HashMap::new();
                 let mut thread_tracker = ThreadCpuTracker::new();
-                // Emit t_ms=0 baseline sample immediately.
-                emit_tick(
-                    &mut writer,
-                    &mut buf,
-                    started,
-                    &thread_registry,
-                    &source,
-                    &mut cpu_trackers,
-                    &mut thread_tracker,
-                );
-                let _ = writer.flush();
-
-                let mut guard = thread_stop.stopped.lock();
-                while !*guard {
-                    let _ = thread_stop.wake.wait_for(&mut guard, interval);
-                    if *guard {
-                        break;
-                    }
-                    drop(guard);
+                let mut tick = || {
                     emit_tick(
                         &mut writer,
                         &mut buf,
@@ -836,20 +806,23 @@ impl FlowSampler {
                         &mut thread_tracker,
                     );
                     let _ = writer.flush();
+                };
+                // Emit t_ms=0 baseline sample immediately.
+                tick();
+
+                let mut guard = thread_stop.stopped.lock();
+                while !*guard {
+                    let _ = thread_stop.wake.wait_for(&mut guard, interval);
+                    if *guard {
+                        break;
+                    }
+                    drop(guard);
+                    tick();
                     guard = thread_stop.stopped.lock();
                 }
                 drop(guard);
                 // Emit final terminal sample so final cumulative counters reconcile with profile.
-                emit_tick(
-                    &mut writer,
-                    &mut buf,
-                    started,
-                    &thread_registry,
-                    &source,
-                    &mut cpu_trackers,
-                    &mut thread_tracker,
-                );
-                let _ = writer.flush();
+                tick();
             });
 
         match handle {

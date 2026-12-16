@@ -262,12 +262,7 @@ pub(super) fn run_table_source<'a>(
         let sequence = scan_sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _morsel =
             goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Morsel { id: sequence });
-        let _scan = goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Compute {
-            operator: "Scan",
-            instance: Some(source_metrics.profile_id()),
-            rows: 0,
-        });
-        let _flow_op = crate::flow::enter_op(source_metrics);
+        let _scan = source_metrics.enter_compute("Scan", || 0);
         let mut timer = ScanReadTimer::new(sequence);
         let headroom = if decoder_slot > 0 {
             (decoder_slot / 2).max(1)
@@ -380,12 +375,7 @@ pub(super) fn run_table_source<'a>(
             let _morsel = goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Morsel {
                 id: active.sequence,
             });
-            let _scan = goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Compute {
-                operator: "Scan",
-                instance: Some(source_metrics.profile_id()),
-                rows: 0,
-            });
-            let _flow_op = crate::flow::enter_op(source_metrics);
+            let _scan = source_metrics.enter_compute("Scan", || 0);
             active.timer.start();
             let res = active.cursor.poll_next_batch();
             source_metrics.add_wall_ns(active.timer.stop());

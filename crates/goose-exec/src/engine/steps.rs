@@ -478,17 +478,11 @@ pub(super) fn apply_steps_and_feed_with_bytes(
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<(), ExecError> {
     let track_flow_bytes = ctx.flow_sampling_active();
+    let observe_steps = track_flow_bytes || goose_ir::timeline::is_active();
     for (idx, step) in steps.iter().enumerate() {
-        let _flow_op = track_flow_bytes
-            .then(|| crate::flow::enter_op(step.profile_label().1))
-            .flatten();
-        let _span = goose_ir::timeline::enter(|| {
+        let _op = observe_steps.then(|| {
             let (operator, metrics) = step.profile_label();
-            goose_ir::timeline::Activity::Compute {
-                operator,
-                instance: Some(metrics.profile_id()),
-                rows: batch.active_rows(),
-            }
+            metrics.enter_compute(operator, || batch.active_rows())
         });
         let step_in_bytes = in_bytes.take();
         if track_flow_bytes {
