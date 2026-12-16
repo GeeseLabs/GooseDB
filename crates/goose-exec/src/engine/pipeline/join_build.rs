@@ -17,8 +17,6 @@
 
 use std::sync::Arc;
 
-use fastant::Instant;
-use goose_ir::Expr;
 use goose_ir::JoinType;
 use goose_ir::Schema;
 use goose_vector::RowVector;
@@ -247,49 +245,19 @@ pub(super) fn build_one_join(
         && matches!(join_type, JoinType::Inner | JoinType::LeftSemi)
         && zero_right_cols;
 
-    let spilled_membership = scan_table_source
-        .filter(|s| {
-            can_elide
-                && right_schema.len() == 1
-                && matches!(build_keys.as_slice(), [Expr::Column { .. }])
-                && s.supports_unprojected_filters()
-        })
-        .zip(spill_filter.as_deref());
-    let finish_spill = |build_readers: Vec<Option<Box<dyn SpillFileReader>>>,
-                        right_profile|
-     -> exn::Result<BuiltJoin, ExecError> {
-        if let Some((source, range)) = spilled_membership {
-            let start = Instant::now();
-            let mut charge =
-                MemoryReservation::new(ctx.memory_pool.clone(), "GraceExactMembership");
-            if let Some((rf, rows)) = range.exact_spilled_membership(
-                &build_readers,
-                *join_type == JoinType::Inner,
-                &mut charge,
-                || ctx.check_cancelled(),
-            )? && source.supports_exact_runtime_filter(&rf)
-            {
-                join_metrics.add_rows_in(rows as u64);
-                join_metrics.add_wall_ns(start.elapsed().as_nanos() as u64);
-                return Ok(BuiltJoin::ElidedExactRf {
-                    charge,
-                    rf: rf.with_producer_join_id(join_metrics.join_id),
-                    metrics: Arc::clone(&join_metrics),
-                    right_profile,
-                });
-            }
-        }
-        Ok(BuiltJoin::GraceSpilled(GraceSpilledJoin {
-            filter: spill_filter
-                .as_ref()
-                .map(|f| f.finish(join_metrics.join_id)),
-            build_readers,
-            metrics: Arc::clone(&join_metrics),
-            right_profile,
-            probe_keys: probe_keys.clone(),
-            build_keys: build_keys.clone(),
-        }))
-    };
+    let finish_spill =
+        |build_readers: Vec<Option<Box<dyn SpillFileReader>>>, right_profile| -> BuiltJoin {
+            BuiltJoin::GraceSpilled(GraceSpilledJoin {
+                filter: spill_filter
+                    .as_ref()
+                    .map(|f| f.finish(join_metrics.join_id)),
+                build_readers,
+                metrics: Arc::clone(&join_metrics),
+                right_profile,
+                probe_keys: probe_keys.clone(),
+                build_keys: build_keys.clone(),
+            })
+        };
     let (mut build_batches, right_prof, grace_writers, mut input_charge) =
         if let Some(spill_rt) = grace_spill_rt {
             let collector = Arc::new(
@@ -320,7 +288,7 @@ pub(super) fn build_one_join(
                 .into_outcome()?;
             match outcome {
                 GraceBuildOutcome::Spilled(build_readers) => {
-                    return finish_spill(build_readers, right_pipe.profile);
+                    return Ok(finish_spill(build_readers, right_pipe.profile));
                 }
                 GraceBuildOutcome::InMemory {
                     batches,
@@ -423,7 +391,7 @@ pub(super) fn build_one_join(
                 &|| ctx.check_cancelled(),
             )?;
             let build_readers = writers.finish()?;
-            return finish_spill(build_readers, right_prof);
+            return Ok(finish_spill(build_readers, right_prof));
         }
         Err(err) => return Err(err),
     };

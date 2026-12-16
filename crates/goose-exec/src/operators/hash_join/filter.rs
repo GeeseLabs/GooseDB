@@ -175,7 +175,7 @@ pub(super) fn visit_int_chunk(
 }
 
 #[inline]
-pub(super) fn fill_exact_bitset_chunk(
+fn fill_exact_bitset_chunk(
     bits: &mut [u64],
     chunk: &IntKeyChunk<'_>,
     (lo, hi): (i64, i64),
