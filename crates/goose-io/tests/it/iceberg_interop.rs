@@ -1618,3 +1618,267 @@ fn local_error_if_exists_preserves_existing_table() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn equality_delete_decoding_respects_container_memory_limit() {
+    let dir = unique_dir("eq-delete-memory-limit");
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    std::fs::create_dir_all(dir.join("metadata")).unwrap();
+    let table_uri = path_to_file_uri(&dir).unwrap();
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+    let keep_payload = format!("keep-{}", "x".repeat(120));
+    let drop_payload = format!("drop-0000-{}", "y".repeat(120));
+    let data_batch = RowVector::new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(
+                Vector::from_scalars(
+                    &DataType::Int32,
+                    &[ScalarValue::Int32(1), ScalarValue::Int32(2)],
+                )
+                .unwrap(),
+            ),
+            Arc::new(
+                Vector::from_scalars(
+                    &DataType::Utf8,
+                    &[
+                        ScalarValue::Utf8(drop_payload.clone()),
+                        ScalarValue::Utf8(keep_payload.clone()),
+                    ],
+                )
+                .unwrap(),
+            ),
+        ],
+    )
+    .unwrap();
+    let d_rel = "data/d1.parquet";
+    write_parquet_file_with_field_ids(&dir.join(d_rel), &schema, &[1, 2], &[data_batch], 1024)
+        .unwrap();
+    let d_uri = child_uri(&table_uri, d_rel);
+
+    // Build an equality-delete file with 5,000 unique 130-byte strings (~900 KiB decoded).
+    let eq_count = 5_000usize;
+    let eq_schema = Arc::new(Schema::new(vec![Field::new(
+        "payload",
+        DataType::Utf8,
+        false,
+    )]));
+    let mut eq_values = Vec::with_capacity(eq_count);
+    for i in 0..eq_count {
+        eq_values.push(ScalarValue::Utf8(format!(
+            "drop-{i:04}-{}",
+            "y".repeat(120)
+        )));
+    }
+    let eq_batch = RowVector::new(
+        Arc::clone(&eq_schema),
+        vec![Arc::new(
+            Vector::from_scalars(&DataType::Utf8, &eq_values).unwrap(),
+        )],
+    )
+    .unwrap();
+    let eq_rel = "data/eq_del.parquet";
+    write_parquet_file_with_field_ids(&dir.join(eq_rel), &eq_schema, &[2], &[eq_batch], 2048)
+        .unwrap();
+    let eq_uri = child_uri(&table_uri, eq_rel);
+
+    let ice_schema = IcebergSchema {
+        schema_type: "struct".into(),
+        schema_id: 0,
+        fields: vec![
+            IcebergField {
+                id: 1,
+                name: "id".into(),
+                required: true,
+                field_type: serde_json::json!("int"),
+                initial_default: None,
+                write_default: None,
+            },
+            IcebergField {
+                id: 2,
+                name: "payload".into(),
+                required: true,
+                field_type: serde_json::json!("string"),
+                initial_default: None,
+                write_default: None,
+            },
+        ],
+    };
+    let empty_spec = PartitionSpec {
+        spec_id: 0,
+        fields: Vec::new(),
+    };
+
+    let data_m_rel = "metadata/data_m.avro";
+    write_manifest_file(
+        &dir.join(data_m_rel),
+        &ice_schema,
+        Some(&empty_spec),
+        &[ManifestEntry {
+            status: 1,
+            snapshot_id: Some(1),
+            sequence_number: Some(1),
+            file_sequence_number: Some(1),
+            first_row_id: None,
+            data_file: DataFileEntry {
+                content: 0,
+                file_path: d_uri,
+                file_format: "PARQUET".into(),
+                partition: HashMap::new(),
+                record_count: 2,
+                file_size_in_bytes: std::fs::metadata(dir.join(d_rel)).unwrap().len() as i64,
+                column_sizes: HashMap::new(),
+                value_counts: HashMap::new(),
+                null_value_counts: HashMap::new(),
+                nan_value_counts: HashMap::new(),
+                lower_bounds: HashMap::new(),
+                upper_bounds: HashMap::new(),
+                split_offsets: Vec::new(),
+                equality_ids: Vec::new(),
+                referenced_data_file: None,
+                content_offset: None,
+                content_size_in_bytes: None,
+            },
+        }],
+    )
+    .unwrap();
+    let del_m_rel = "metadata/del_m.avro";
+    write_manifest_file(
+        &dir.join(del_m_rel),
+        &ice_schema,
+        Some(&empty_spec),
+        &[ManifestEntry {
+            status: 1,
+            snapshot_id: Some(2),
+            sequence_number: Some(2),
+            file_sequence_number: Some(2),
+            first_row_id: None,
+            data_file: DataFileEntry {
+                content: 2,
+                file_path: eq_uri,
+                file_format: "PARQUET".into(),
+                partition: HashMap::new(),
+                record_count: eq_count as i64,
+                file_size_in_bytes: std::fs::metadata(dir.join(eq_rel)).unwrap().len() as i64,
+                column_sizes: HashMap::new(),
+                value_counts: HashMap::new(),
+                null_value_counts: HashMap::new(),
+                nan_value_counts: HashMap::new(),
+                lower_bounds: HashMap::new(),
+                upper_bounds: HashMap::new(),
+                split_offsets: Vec::new(),
+                equality_ids: vec![2],
+                referenced_data_file: None,
+                content_offset: None,
+                content_size_in_bytes: None,
+            },
+        }],
+    )
+    .unwrap();
+    let ml_rel = "metadata/snap-2.avro";
+    write_manifest_list_with_meta(
+        &dir.join(ml_rel),
+        &[
+            ManifestListEntry {
+                manifest_path: child_uri(&table_uri, data_m_rel),
+                manifest_length: std::fs::metadata(dir.join(data_m_rel)).unwrap().len() as i64,
+                partition_spec_id: 0,
+                content: 0,
+                sequence_number: 1,
+                min_sequence_number: 1,
+                added_snapshot_id: 1,
+                added_files_count: 1,
+                existing_files_count: 0,
+                deleted_files_count: 0,
+                added_rows_count: Some(2),
+                existing_rows_count: Some(0),
+                deleted_rows_count: 0,
+                partitions: None,
+                first_row_id: None,
+            },
+            ManifestListEntry {
+                manifest_path: child_uri(&table_uri, del_m_rel),
+                manifest_length: std::fs::metadata(dir.join(del_m_rel)).unwrap().len() as i64,
+                partition_spec_id: 0,
+                content: 1,
+                sequence_number: 2,
+                min_sequence_number: 2,
+                added_snapshot_id: 2,
+                added_files_count: 1,
+                existing_files_count: 0,
+                deleted_files_count: 0,
+                added_rows_count: Some(eq_count as i64),
+                existing_rows_count: Some(0),
+                deleted_rows_count: 0,
+                partitions: None,
+                first_row_id: None,
+            },
+        ],
+        2,
+        2,
+        None,
+        2,
+    )
+    .unwrap();
+    let meta = serde_json::json!({
+        "format-version": 2,
+        "table-uuid": "11111111-2222-3333-4444-555555555555",
+        "location": table_uri,
+        "last-sequence-number": 2,
+        "last-updated-ms": 1700000000000i64,
+        "last-column-id": 2,
+        "current-schema-id": 0,
+        "schemas": [ice_schema],
+        "default-spec-id": 0,
+        "partition-specs": [empty_spec],
+        "last-partition-id": 999,
+        "properties": {},
+        "current-snapshot-id": 2,
+        "snapshots": [{
+            "snapshot-id": 2,
+            "sequence-number": 2,
+            "timestamp-ms": 1700000000000i64,
+            "manifest-list": child_uri(&table_uri, ml_rel),
+            "summary": {"operation": "delete"},
+            "schema-id": 0
+        }]
+    });
+    std::fs::write(
+        dir.join("metadata/v1.metadata.json"),
+        serde_json::to_vec_pretty(&meta).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(dir.join("metadata/version-hint.text"), "1").unwrap();
+
+    // Under a tight ContainerMemory budget (256 KiB cgroup -> 128 KiB limit), decoding the
+    // ~900 KiB equality-delete set must fail cleanly with MemoryLimitExceeded.
+    let tight = goose_ir::GlobalContext::isolated()
+        .cgroup_memory_limit_bytes(Some(256 * 1024))
+        .build();
+    let err = {
+        let _guard = tight.enter();
+        let source = IcebergTableSource::open("eq_tight", &dir, None).unwrap();
+        source.plan_morsels(None, &[], 4)
+    };
+    let err = err.expect_err("expected MemoryLimitExceeded under tight ContainerMemory");
+    assert_eq!(err.code, goose_ir::ErrorCode::MemoryLimitExceeded);
+
+    // Under an unconstrained context, the exact same table scans cleanly and filters row 1.
+    let unconstrained = goose_ir::GlobalContext::isolated()
+        .cgroup_memory_limit_bytes(None)
+        .build();
+    let rows = {
+        let _guard = unconstrained.enter();
+        let source = IcebergTableSource::open("eq_ok", &dir, None).unwrap();
+        scan_all_rows(&source, None, &[])
+    };
+    assert_eq!(
+        rows,
+        vec![vec![ScalarValue::Int32(2), ScalarValue::Utf8(keep_payload)]]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
