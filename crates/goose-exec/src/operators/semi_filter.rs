@@ -143,87 +143,55 @@ pub(crate) fn build_probe_filters(
 // Walk resident vectors twice, first for the domain and then for membership. Even
 // a sparse dictionary or selection retains only its original backing allocation.
 fn visit_batch_integers(batch: &RowVector, slot: usize, mut observe: impl FnMut(i64)) {
+    #[inline]
+    fn visit_slice<T: Copy + Into<i64>>(
+        slice: &[T],
+        nulls: Option<&goose_vector::Bitmap>,
+        sel: Option<&goose_vector::SelectivityVector>,
+        observe: &mut impl FnMut(i64),
+    ) {
+        match (nulls, sel) {
+            (None, None) => {
+                for &v in slice {
+                    observe(v.into());
+                }
+            }
+            (Some(valid), None) => {
+                for row in valid.iter_set_bits() {
+                    observe(slice[row].into());
+                }
+            }
+            (None, Some(sel)) => {
+                for row in sel.iter_selected() {
+                    observe(slice[row].into());
+                }
+            }
+            (Some(valid), Some(sel)) => {
+                for row in sel.iter_selected() {
+                    if valid.is_set(row) {
+                        observe(slice[row].into());
+                    }
+                }
+            }
+        }
+    }
     let column = batch.column(slot);
-    match (column.as_ref(), batch.selection.as_ref()) {
-        (
-            Vector::Flat(FlatVector::Int64 {
-                values,
-                nulls: None,
-            }),
-            None,
-        ) => {
-            for &v in values.as_slice() {
-                observe(v);
-            }
+    match column.as_ref() {
+        Vector::Flat(FlatVector::Int64 { values, nulls }) => {
+            visit_slice(
+                values.as_slice(),
+                nulls.as_ref(),
+                batch.selection.as_ref(),
+                &mut observe,
+            );
         }
-        (
-            Vector::Flat(FlatVector::Int32 {
-                values,
-                nulls: None,
-            }),
-            None,
-        ) => {
-            for &v in values.as_slice() {
-                observe(i64::from(v));
-            }
-        }
-        (
-            Vector::Flat(FlatVector::Int64 {
-                values,
-                nulls: Some(valid),
-            }),
-            None,
-        ) => {
-            let slice = values.as_slice();
-            for row in valid.iter_set_bits() {
-                observe(slice[row]);
-            }
-        }
-        (
-            Vector::Flat(FlatVector::Int32 {
-                values,
-                nulls: Some(valid),
-            }),
-            None,
-        ) => {
-            let slice = values.as_slice();
-            for row in valid.iter_set_bits() {
-                observe(i64::from(slice[row]));
-            }
-        }
-        (Vector::Flat(FlatVector::Int64 { values, nulls }), Some(sel)) => {
-            let slice = values.as_slice();
-            match nulls {
-                None => {
-                    for row in sel.iter_selected() {
-                        observe(slice[row]);
-                    }
-                }
-                Some(valid) => {
-                    for row in sel.iter_selected() {
-                        if valid.is_set(row) {
-                            observe(slice[row]);
-                        }
-                    }
-                }
-            }
-        }
-        (Vector::Flat(FlatVector::Int32 { values, nulls }), Some(sel)) => {
-            let slice = values.as_slice();
-            match nulls {
-                None => {
-                    for row in sel.iter_selected() {
-                        observe(i64::from(slice[row]));
-                    }
-                }
-                Some(valid) => {
-                    for row in sel.iter_selected() {
-                        if valid.is_set(row) {
-                            observe(i64::from(slice[row]));
-                        }
-                    }
-                }
-            }
+        Vector::Flat(FlatVector::Int32 { values, nulls }) => {
+            visit_slice(
+                values.as_slice(),
+                nulls.as_ref(),
+                batch.selection.as_ref(),
+                &mut observe,
+            );
         }
         _ => {
             for value in batch

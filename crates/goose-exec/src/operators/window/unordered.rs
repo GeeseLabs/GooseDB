@@ -181,17 +181,15 @@ impl<'a> IntKeyView<'a> {
     #[inline(always)]
     fn get(&self, row: usize) -> (i64, bool) {
         match self {
-            Self::I32(vals, None) => (i64::from(vals[row]), false),
-            Self::I32(vals, Some(nulls)) => {
-                if nulls.is_set(row) {
+            Self::I32(vals, nulls) => {
+                if nulls.is_none_or(|b| b.is_set(row)) {
                     (i64::from(vals[row]), false)
                 } else {
                     (0, true)
                 }
             }
-            Self::I64(vals, None) => (vals[row], false),
-            Self::I64(vals, Some(nulls)) => {
-                if nulls.is_set(row) {
+            Self::I64(vals, nulls) => {
+                if nulls.is_none_or(|b| b.is_set(row)) {
                     (vals[row], false)
                 } else {
                     (0, true)
@@ -199,6 +197,81 @@ impl<'a> IntKeyView<'a> {
             }
         }
     }
+}
+
+#[inline(always)]
+fn read_packed_key(
+    k0_view: &IntKeyView<'_>,
+    k1_view: Option<&IntKeyView<'_>>,
+    row: usize,
+) -> (i64, i64, u8) {
+    let (k0, k0_null) = k0_view.get(row);
+    let (k1, k1_null) = k1_view.map_or((0, false), |v| v.get(row));
+    let key_nulls = (u8::from(k0_null) * FLAG_K0_NULL) | (u8::from(k1_null) * FLAG_K1_NULL);
+    (k0, k1, key_nulls)
+}
+
+#[inline]
+fn for_each_batch_key(
+    batch: &RowVector,
+    keys: &[usize],
+    mut visit: impl FnMut(usize, i64, i64, u8),
+) -> exn::Result<(), ExecError> {
+    let k0_flat = batch.column(keys[0]).to_flat();
+    let k0_view = IntKeyView::from_flat(&k0_flat)?;
+    if keys.len() == 1 {
+        for row in 0..batch.num_rows {
+            let (k0, _, key_nulls) = read_packed_key(&k0_view, None, row);
+            visit(row, k0, 0, key_nulls);
+        }
+    } else {
+        let k1_flat = batch.column(keys[1]).to_flat();
+        let k1_view = IntKeyView::from_flat(&k1_flat)?;
+        for row in 0..batch.num_rows {
+            let (k0, k1, key_nulls) = read_packed_key(&k0_view, Some(&k1_view), row);
+            visit(row, k0, k1, key_nulls);
+        }
+    }
+    Ok(())
+}
+
+fn emit_parallel_col<T: Copy + Default + Send + Sync + 'static>(
+    batch: &RowVector,
+    keys: &[usize],
+    part_maps: &[TableMap<PackedKey, GroupSlot>],
+    part_mask: usize,
+    extract: impl Fn(FinalValue) -> Option<T>,
+) -> exn::Result<(goose_vector::AlignedBuffer<T>, Option<Bitmap>), ExecError> {
+    let n = batch.num_rows;
+    let mut vals = MutableBuffer::<T>::with_capacity(n);
+    let mut valid = MutableBitmap::with_capacity(n);
+    let mut has_null = false;
+    for_each_batch_key(batch, keys, |_, k0, k1, key_nulls| {
+        let p = partition_index(k0, k1, key_nulls, part_mask);
+        let key = PackedKey {
+            k0,
+            k1,
+            nulls: key_nulls,
+        };
+        let GroupSlot::Done(done) = *part_maps[p]
+            .get(&key)
+            .expect("every input key was inserted in pass 2")
+        else {
+            unreachable!("Pass 2 finalizes all slots");
+        };
+        match extract(done) {
+            Some(v) => {
+                vals.push(v);
+                valid.push(true);
+            }
+            None => {
+                vals.push(T::default());
+                valid.push(false);
+                has_null = true;
+            }
+        }
+    })?;
+    Ok((vals.freeze(), has_null.then(|| valid.freeze())))
 }
 
 #[derive(Default)]
@@ -454,25 +527,9 @@ fn parallel_partitioned(
                 if batch.num_rows == 0 {
                     continue;
                 }
-                let k0_flat = batch.column(keys[0]).to_flat();
-                let k0_view = IntKeyView::from_flat(&k0_flat)?;
-                if keys.len() == 1 {
-                    for row in 0..batch.num_rows {
-                        let (k0, k0_null) = k0_view.get(row);
-                        let key_nulls = u8::from(k0_null) * FLAG_K0_NULL;
-                        counts[partition_index(k0, 0, key_nulls, part_mask)] += 1;
-                    }
-                } else {
-                    let k1_flat = batch.column(keys[1]).to_flat();
-                    let k1_view = IntKeyView::from_flat(&k1_flat)?;
-                    for row in 0..batch.num_rows {
-                        let (k0, k0_null) = k0_view.get(row);
-                        let (k1, k1_null) = k1_view.get(row);
-                        let key_nulls =
-                            (u8::from(k0_null) * FLAG_K0_NULL) | (u8::from(k1_null) * FLAG_K1_NULL);
-                        counts[partition_index(k0, k1, key_nulls, part_mask)] += 1;
-                    }
-                }
+                for_each_batch_key(batch, keys, |_, k0, k1, key_nulls| {
+                    counts[partition_index(k0, k1, key_nulls, part_mask)] += 1;
+                })?;
             }
             let mut shards: Vec<ScatterShard> = counts
                 .iter()
@@ -493,37 +550,14 @@ fn parallel_partitioned(
                     return Err(ExecError::internal("Invalid decimal window input").into());
                 };
                 let vals = values.as_slice();
-                let k0_flat = batch.column(keys[0]).to_flat();
-                let k0_view = IntKeyView::from_flat(&k0_flat)?;
-                if keys.len() == 1 {
-                    for (row, &val) in vals.iter().enumerate() {
-                        let (k0, k0_null) = k0_view.get(row);
-                        let key_nulls = u8::from(k0_null) * FLAG_K0_NULL;
-                        let val_valid = nulls.as_ref().is_none_or(|b| b.is_set(row));
-                        let flags = key_nulls | (u8::from(val_valid) * FLAG_VAL_VALID);
-                        let p = partition_index(k0, 0, key_nulls, part_mask);
-                        let shard = &mut shards[p];
-                        shard.keys.push((k0, 0));
-                        shard.values.push(val);
-                        shard.flags.push(flags);
-                    }
-                } else {
-                    let k1_flat = batch.column(keys[1]).to_flat();
-                    let k1_view = IntKeyView::from_flat(&k1_flat)?;
-                    for (row, &val) in vals.iter().enumerate() {
-                        let (k0, k0_null) = k0_view.get(row);
-                        let (k1, k1_null) = k1_view.get(row);
-                        let key_nulls =
-                            (u8::from(k0_null) * FLAG_K0_NULL) | (u8::from(k1_null) * FLAG_K1_NULL);
-                        let val_valid = nulls.as_ref().is_none_or(|b| b.is_set(row));
-                        let flags = key_nulls | (u8::from(val_valid) * FLAG_VAL_VALID);
-                        let p = partition_index(k0, k1, key_nulls, part_mask);
-                        let shard = &mut shards[p];
-                        shard.keys.push((k0, k1));
-                        shard.values.push(val);
-                        shard.flags.push(flags);
-                    }
-                }
+                for_each_batch_key(batch, keys, |row, k0, k1, key_nulls| {
+                    let val_valid = nulls.as_ref().is_none_or(|b| b.is_set(row));
+                    let flags = key_nulls | (u8::from(val_valid) * FLAG_VAL_VALID);
+                    let shard = &mut shards[partition_index(k0, k1, key_nulls, part_mask)];
+                    shard.keys.push((k0, k1));
+                    shard.values.push(vals[row]);
+                    shard.flags.push(flags);
+                })?;
             }
             Ok(shards)
         });
@@ -670,83 +704,27 @@ fn parallel_partitioned(
                     continue;
                 }
                 let n = batch.num_rows;
-                let k0_flat = batch.column(keys[0]).to_flat();
-                let k0_view = IntKeyView::from_flat(&k0_flat)?;
-                let k1_flat = (keys.len() == 2).then(|| batch.column(keys[1]).to_flat());
-                let k1_view = k1_flat.as_ref().map(IntKeyView::from_flat).transpose()?;
-
                 let vector = if func == WindowFunc::Avg {
-                    let mut vals = MutableBuffer::<f64>::with_capacity(n);
-                    let mut valid = MutableBitmap::with_capacity(n);
-                    let mut has_null = false;
-                    for row in 0..n {
-                        let (k0, k0_null) = k0_view.get(row);
-                        let (k1, k1_null) = k1_view.as_ref().map_or((0, false), |v| v.get(row));
-                        let key_nulls =
-                            (u8::from(k0_null) * FLAG_K0_NULL) | (u8::from(k1_null) * FLAG_K1_NULL);
-                        let p = partition_index(k0, k1, key_nulls, part_mask);
-                        let key = PackedKey {
-                            k0,
-                            k1,
-                            nulls: key_nulls,
-                        };
-                        match *part_maps[p]
-                            .get(&key)
-                            .expect("every input key was inserted in pass 2")
-                        {
-                            GroupSlot::Done(FinalValue::Float(v)) => {
-                                vals.push(v);
-                                valid.push(true);
-                            }
-                            GroupSlot::Done(FinalValue::Null) => {
-                                vals.push(0.0);
-                                valid.push(false);
-                                has_null = true;
-                            }
+                    let (values, nulls) =
+                        emit_parallel_col(batch, keys, &part_maps, part_mask, |done| match done {
+                            FinalValue::Float(v) => Some(v),
+                            FinalValue::Null => None,
                             _ => unreachable!("Avg returns finalized Float or Null"),
-                        }
-                    }
-                    Vector::Flat(FlatVector::Float64 {
-                        values: vals.freeze(),
-                        nulls: has_null.then(|| valid.freeze()),
-                    })
+                        })?;
+                    Vector::Flat(FlatVector::Float64 { values, nulls })
                 } else {
                     let (precision, out_scale) = dec_meta.expect("Decimal result type");
-                    let mut vals = MutableBuffer::<i128>::with_capacity(n);
-                    let mut valid = MutableBitmap::with_capacity(n);
-                    let mut has_null = false;
-                    for row in 0..n {
-                        let (k0, k0_null) = k0_view.get(row);
-                        let (k1, k1_null) = k1_view.as_ref().map_or((0, false), |v| v.get(row));
-                        let key_nulls =
-                            (u8::from(k0_null) * FLAG_K0_NULL) | (u8::from(k1_null) * FLAG_K1_NULL);
-                        let p = partition_index(k0, k1, key_nulls, part_mask);
-                        let key = PackedKey {
-                            k0,
-                            k1,
-                            nulls: key_nulls,
-                        };
-                        match *part_maps[p]
-                            .get(&key)
-                            .expect("every input key was inserted in pass 2")
-                        {
-                            GroupSlot::Done(FinalValue::Decimal(c)) => {
-                                vals.push(c);
-                                valid.push(true);
-                            }
-                            GroupSlot::Done(FinalValue::Null) => {
-                                vals.push(0);
-                                valid.push(false);
-                                has_null = true;
-                            }
+                    let (values, nulls) =
+                        emit_parallel_col(batch, keys, &part_maps, part_mask, |done| match done {
+                            FinalValue::Decimal(c) => Some(c),
+                            FinalValue::Null => None,
                             _ => unreachable!("Min/Max/Sum returns finalized Decimal or Null"),
-                        }
-                    }
+                        })?;
                     Vector::Flat(FlatVector::Decimal128 {
-                        values: vals.freeze(),
+                        values,
                         precision,
                         scale: out_scale,
-                        nulls: has_null.then(|| valid.freeze()),
+                        nulls,
                     })
                 };
 
