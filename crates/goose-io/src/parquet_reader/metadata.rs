@@ -348,7 +348,7 @@ fn load_local_parquet_file(
     Ok(file)
 }
 
-/// [`load_single_parquet_file_with`] without interrupts.
+/// Loads a single Parquet file without interrupts.
 #[cfg(feature = "test-utils")]
 pub fn load_single_parquet_file(
     key: &str,
