@@ -1204,6 +1204,7 @@ impl SessionContext {
         spec.catalogs.insert(
             "main".into(),
             goose_io::workspace::CatalogSpec::Goose {
+                description: None,
                 uri: path.as_ref().to_string_lossy().into_owned(),
                 auth: None,
                 read_only: false,

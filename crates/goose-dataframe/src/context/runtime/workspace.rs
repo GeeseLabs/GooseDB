@@ -212,7 +212,9 @@ impl Binding<'_> {
 
     fn catalog(&self, name: &str, catalog: &CatalogSpec) -> exn::Result<MountSpec, IoError> {
         match catalog {
-            CatalogSpec::Sample { dataset, sf, seed } => {
+            CatalogSpec::Sample {
+                dataset, sf, seed, ..
+            } => {
                 let mut sample = SampleMountSpec::for_dataset(*dataset);
                 sample.scale_factor = sf.unwrap_or(sample.scale_factor);
                 sample.seed = seed.unwrap_or(sample.seed);

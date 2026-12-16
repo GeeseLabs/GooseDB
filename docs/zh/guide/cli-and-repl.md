@@ -19,7 +19,7 @@ description: goose 命令行工具的 7 个子命令概览、管道与输出模�
 | `goose profile` | 在独立子进程中采样单条查询的线程时间线与 CPU 栈，或将已有采样导出为 HTML/SVG |
 | `goose config` | `goose config show` 展示当前生效的客户端配置及其来源层级（自动隐藏令牌明文） |
 | `goose job` | 管理远程后台作业（`ls`、`show`、`wait`、`cancel`、`result`） |
-| `goose workspace` | 离线校验、预览挂载计划或比较 `Goosefile`（`check`、`plan`、`diff`） |
+| `goose workspace` | 创建、检查、预览、比较和保存 `Goosefile` |
 
 当第一个参数不是子命令时，`goose` 会自动补入 `sql` 子命令并识别本地 `.goose` 数据库、文件目录、`sample://` 或远端对象存储 URI 简写：
 
@@ -83,7 +83,7 @@ token_file = "prod.token"
 | --- | --- | --- |
 | **Catalog 探索** | `.databases`（`\l`）/ `.tables [pattern]`（`\dt`） | 列出已挂载的 `Catalog` 或按通配符筛选 `Catalog` 表 |
 | **表结构与摘要** | `.schema [table]`（`\d`）/ `.describe <table>` / `.summarize <table>` | 查看表列定义或快速计算各列统计摘要 |
-| **工作区与会话** | `.workspace [show\|init\|load <file>\|reset]` / `.settings [key]` | 查看脱敏工作区、加载 `Goosefile` 或检查会话参数（用 `set k = v;` 修改） |
+| **工作区与会话** | `.workspace [show\|init\|load <file>\|save [path]\|reset]` / `.settings [key]` | 查看脱敏工作区、加载或保存 `Goosefile`、检查会话参数（用 `set k = v;` 修改） |
 | **连接与脚本** | `.connect <target> [--token ...]` / `.read <path>`（`\i`） | 在线切换 `:memory:`、本地 `.goose` 或远程 Coordinator；执行 SQL 文件 |
 | **显示与重定向** | `.mode <fmt>` / `.maxrows <N\|off>` / `.output [path\|stdout]` / `.once <path>` | 切换输出格式、调整终端预览行数上限（默认 `40`）或将结果重定向到文件 |
 | **计时与剖析** | `.timer [on\|off]` / `.explain [on\|off]` / `.profile [on\|off\|--export FILE]` | 打印耗时、展示执行计划或将算子剖析导出为离线 HTML 报告 |

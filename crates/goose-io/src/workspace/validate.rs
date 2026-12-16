@@ -100,6 +100,13 @@ impl WorkspaceLimits {
 }
 
 impl AuthSpec {
+    pub fn contains_literal(&self) -> bool {
+        self.secrets()
+            .into_iter()
+            .flatten()
+            .any(|s| matches!(s, SecretValue::Literal(_)))
+    }
+
     fn secrets(&self) -> [Option<&SecretValue>; 3] {
         match self {
             Self::S3 {
@@ -340,7 +347,7 @@ impl WorkspaceSpec {
                         goose_sample::validate_scale_factor(*sf)?;
                     }
                 }
-                CatalogSpec::Remote { compute } => {
+                CatalogSpec::Remote { compute, .. } => {
                     if posture == TrustPosture::RemoteUntrusted {
                         exn::bail!(IoError::access_denied(
                             "Remote compute bindings are client-only"

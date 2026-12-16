@@ -25,8 +25,8 @@ const HELP: &[(&str, &str)] = &[
         "List tables, optionally filtered without regard to case",
     ),
     (
-        ".workspace [show|init [path]|load <file>|reset]",
-        "Inspect or replace the workspace",
+        ".workspace [show|init [path]|load <file>|save [path]|reset]",
+        "Inspect, load or save the workspace",
     ),
     (".databases", "List databases"),
     (

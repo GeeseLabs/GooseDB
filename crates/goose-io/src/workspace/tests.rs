@@ -728,3 +728,71 @@ uri="./lake"
     ));
     assert!(parse_str("[catalogs.lake]\nuri='s3://bucket/path'", Toml).is_err());
 }
+
+#[test]
+fn local_file_extensions_require_an_explicit_catalog_type() {
+    for uri in [
+        "./orders.parquet",
+        "data.csv",
+        "events.json",
+        "dir.x/report.csv",
+    ] {
+        let input = format!("[catalogs.data]\nuri = '{uri}'");
+        assert!(parse_str(&input, Toml).is_err(), "{uri}");
+    }
+    for uri in ["./orders.parquet/", "dir.x/data", "./lake", ".hidden"] {
+        let input = format!("[catalogs.data]\nuri = '{uri}'");
+        assert!(matches!(
+            parse_str(&input, Toml).unwrap().catalogs["data"],
+            CatalogSpec::Directory { .. }
+        ));
+    }
+}
+
+#[test]
+fn origins_follow_include_order_and_only_the_active_profile() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("base.toml"),
+        r#"
+[defaults]
+database="lake"
+timezone="UTC"
+[catalogs.lake]
+uri="./lake"
+description="historical"
+[auth.storage]
+type="bearer"
+token.env="SOURCE_TOKEN"
+[profiles.dev.catalogs.lake]
+description="testing"
+[profiles.dev.auth.storage]
+token.file="token.txt"
+[views.removed]
+sql="select 1"
+[profiles.dev.views.removed]
+remove=true
+"#,
+    )
+    .unwrap();
+    let file = dir.path().join("main.toml");
+    fs::write(
+        &file,
+        "include=['base.toml']\n[defaults]\ntimezone='Asia/Shanghai'",
+    )
+    .unwrap();
+    let (loaded, sources) = load_with_sources(&file, Some("dev"), TrustedHost).unwrap();
+    assert_eq!(sources["/version"], "default");
+    assert!(sources["/defaults/use"].ends_with("base.toml"));
+    assert!(sources["/defaults/timezone"].ends_with("main.toml"));
+    assert_eq!(sources["/catalogs/lake/type"], "inferred from uri");
+    assert!(sources["/catalogs/lake/description"].ends_with("base.toml (profile dev)"));
+    assert!(sources["/auth/storage/token/file"].ends_with("base.toml (profile dev)"));
+    assert!(!sources.contains_key("/auth/storage/token/env"));
+    assert!(!sources.contains_key("/views/removed/sql"));
+    assert_eq!(
+        json!(loaded.spec)["catalogs"]["lake"]["description"],
+        "testing"
+    );
+    assert!(loaded.spec.profiles.is_empty());
+}

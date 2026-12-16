@@ -15,7 +15,7 @@ The single `goose` binary runs local in-process SQL, connects to remote coordina
 | `goose serve` | Start a stateless HTTP coordinator exposing `/api/v1/*`, `/metrics`, and the Web Console |
 | `goose worker` | Join a coordinator as a stateless direct-TCP execution worker |
 | `goose profile` | Capture thread timelines, operator metrics, and CPU stack samples in an offline HTML report |
-| `goose workspace` | Validate (`check`), inspect (`plan`), and compare (`diff`) a `Goosefile` offline |
+| `goose workspace` | Manage a `Goosefile` with `init`, `check`, `plan`, `diff`, `schema` and `save` |
 | `goose job` | List (`ls`), inspect (`show`), wait for (`wait`), fetch (`result`), or cancel (`cancel`) remote jobs |
 | `goose config show` | Print effective client settings and their TOML, environment, or flag sources |
 
@@ -60,7 +60,7 @@ goose (remote:http://127.0.0.1:8080)> .quit
 | `.help [cmd]` | `help`, `\?` | Show grouped REPL commands and sample queries |
 | `.tables [pattern]` / `.databases` | `\dt` / `\l` | List tables (with `*`/`%` wildcards) or mounted catalogs |
 | `.schema [table]` / `.summarize <table>` | `\d` | Run `DESCRIBE` or `SUMMARIZE` on a table |
-| `.workspace [show\|init\|load <file>\|reset]` | — | Inspect redacted workspace, scaffold a `Goosefile`, or reload mounts |
+| `.workspace [show\|init\|load <file>\|save [path]\|reset]` | — | Inspect, create, load or save a `Goosefile` |
 | `.settings [key]` | — | Inspect SQL session settings (`set key = val;` / `unset key;`) |
 | `.mode <fmt>` / `.maxrows <N\|off>` / `.timer [on\|off]` | `.format` / `\timing` | Switch output format, TTY row cap (default `40`), or elapsed timing |
 | `.explain [on\|off]` / `.profile [on\|off\|--export FILE]` | — | Toggle query plans or export per-query HTML operator profiles |

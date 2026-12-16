@@ -270,7 +270,7 @@ pub enum Command {
     /// Inspect the effective client configuration
     #[command(subcommand)]
     Config(ConfigCommand),
-    /// Create, check, or inspect a Goosefile offline
+    /// Create, check, inspect, or save a Goosefile
     #[command(subcommand)]
     Workspace(crate::workspace_tools::Tools),
 }

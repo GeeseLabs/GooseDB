@@ -43,6 +43,7 @@ pub use self::composition::ProfileOverlay;
 pub use self::composition::ResourcePatch;
 pub use self::composition::discover_in_dir;
 pub use self::composition::load_from_path;
+pub use self::composition::load_with_sources;
 pub use self::tooling::Change;
 pub use self::tooling::ChangeKind;
 pub use self::tooling::WorkspaceDiff;
@@ -245,6 +246,8 @@ fn hive_partitioning_default() -> bool {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CatalogSpec {
     IcebergRest {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
         uri: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         warehouse: Option<String>,
@@ -262,6 +265,8 @@ pub enum CatalogSpec {
         write_roles: Vec<String>,
     },
     Iceberg {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
         uri: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         auth: Option<String>,
@@ -275,6 +280,8 @@ pub enum CatalogSpec {
         write_roles: Vec<String>,
     },
     Directory {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
         uri: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         auth: Option<String>,
@@ -288,6 +295,8 @@ pub enum CatalogSpec {
         write_roles: Vec<String>,
     },
     Goose {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
         uri: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         auth: Option<String>,
@@ -299,6 +308,8 @@ pub enum CatalogSpec {
         write_roles: Vec<String>,
     },
     Sample {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
         #[schemars(schema_with = "tooling::dataset_schema")]
         dataset: SampleDataset,
         #[schemars(range(min = 0, max = 1000))]
@@ -308,9 +319,13 @@ pub enum CatalogSpec {
         seed: Option<u64>,
     },
     Remote {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
         compute: String,
     },
     Plugin {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
         driver: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         uri: Option<String>,
@@ -330,7 +345,7 @@ pub enum CatalogSpec {
 impl CatalogSpec {
     pub fn compute(&self) -> Option<&str> {
         match self {
-            Self::Remote { compute } => Some(compute.as_str()),
+            Self::Remote { compute, .. } => Some(compute.as_str()),
             _ => None,
         }
     }
@@ -508,6 +523,7 @@ impl CatalogSpec {
             MountKind::Sample => {
                 let sample = goose_sample::SampleMountSpec::from_uri(&uri)?;
                 return Ok(Self::Sample {
+                    description: None,
                     dataset: sample.dataset,
                     sf: Some(sample.scale_factor),
                     seed: Some(sample.seed),
@@ -539,6 +555,7 @@ impl WorkspaceSpec {
                 ));
             }
             let mut value = codec::document(&input.dsl, WorkspaceFormat::sniff(&input.dsl))?;
+            codec::infer_catalogs(&mut value);
             composition::anchor(&mut value, &input.base_dir, posture)?;
             codec::decode(value)
         } else {
