@@ -41,6 +41,8 @@ use goose_ir::Expr;
 use goose_ir::Schema;
 use goose_vector::ConstantVector;
 use goose_vector::CustomMorsel;
+use goose_vector::MorselBatchCursor;
+use goose_vector::MorselPoll;
 use goose_vector::RowVector;
 use goose_vector::Vector;
 use roaring::RoaringTreemap;
@@ -699,6 +701,65 @@ fn file_column_filters(
         })
         .collect();
     (filters, runtime_filters)
+}
+
+struct AdaptedGooseCursor {
+    inner: Box<dyn MorselBatchCursor>,
+    plan: Arc<GooseAdaptPlan>,
+    position: u64,
+    empty: bool,
+}
+
+impl MorselBatchCursor for AdaptedGooseCursor {
+    fn poll_next_batch(&mut self) -> exn::Result<MorselPoll, IoError> {
+        if self.empty {
+            return Ok(MorselPoll::Done);
+        }
+        loop {
+            match self.inner.poll_next_batch()? {
+                MorselPoll::Done => return Ok(MorselPoll::Done),
+                MorselPoll::PendingIo { signal, observed } => {
+                    return Ok(MorselPoll::PendingIo { signal, observed });
+                }
+                MorselPoll::Batch(batch) => {
+                    let batch = if batch.active_rows() == batch.num_rows {
+                        batch
+                    } else if self.plan.positional {
+                        exn::bail!(IoError::internal(
+                            "Unfiltered Goose split returned a filtered batch"
+                        ));
+                    } else {
+                        batch.compact()
+                    };
+                    let start = self.position;
+                    self.position = self.position.saturating_add(batch.num_rows as u64);
+                    if let Some(rows) = adapt_goose_batch(&self.plan, &batch, start)? {
+                        return Ok(MorselPoll::Batch(rows));
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn wrap_adapted_goose_cursor(
+    morsel: &IcebergGooseMorsel,
+    inner: Option<Box<dyn MorselBatchCursor>>,
+) -> Option<Box<dyn MorselBatchCursor>> {
+    let inner = inner?;
+    let Some(plan) = &morsel.adapt else {
+        return Some(inner);
+    };
+    let empty = plan
+        .runtime_filters
+        .iter()
+        .any(|rf| matches!(rf.kind, RuntimeFilterKind::Empty));
+    Some(Box::new(AdaptedGooseCursor {
+        inner,
+        plan: Arc::clone(plan),
+        position: morsel.first_row,
+        empty,
+    }))
 }
 
 /// Streams the rows of a `.goose` split in the scanned schema. Adapted splits read at most

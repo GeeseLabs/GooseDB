@@ -24,6 +24,8 @@ use goose_vector::RowVector;
 use super::IcebergAdaptedMorsel;
 use super::goose_file::IcebergGooseMorsel;
 use super::goose_file::stream_goose_morsel_with_driver;
+use super::goose_file::wrap_adapted_goose_cursor;
+use super::morsel::AdaptedIcebergCursor;
 use crate::error::IoError;
 use crate::goose_db::open_goose_morsel_cursor_with_driver;
 use crate::goose_db::prefetch_goose_morsel;
@@ -52,8 +54,6 @@ impl LocalScanPrefetcher for IcebergLocalPrefetcher {
         prefetch_parquet_morsel(&self.driver, morsel, budget_bytes)
     }
 
-    /// Adapted `.goose` and Parquet splits open no cursor and leave `handle` for
-    /// `read_morsel_streaming`.
     fn open_morsel_cursor(
         &mut self,
         _source: &dyn TableSource,
@@ -63,19 +63,21 @@ impl LocalScanPrefetcher for IcebergLocalPrefetcher {
         max_window_bytes: usize,
     ) -> exn::Result<Option<Box<dyn MorselBatchCursor>>, IoError> {
         if let Some(goose) = morsel.downcast_custom::<IcebergGooseMorsel>() {
-            if goose.adapt.is_some() {
-                return Ok(None);
-            }
-            return open_goose_morsel_cursor_with_driver(
+            let inner = open_goose_morsel_cursor_with_driver(
                 &self.driver,
                 &goose.inner,
                 handle,
                 batch_size,
                 max_window_bytes,
-            );
+            )?;
+            return Ok(wrap_adapted_goose_cursor(goose, inner));
         }
-        if morsel.downcast_custom::<IcebergAdaptedMorsel>().is_some() {
-            return Ok(None);
+        if let Some(adapted) = morsel.downcast_custom::<IcebergAdaptedMorsel>() {
+            return Ok(Some(Box::new(AdaptedIcebergCursor::new(
+                adapted,
+                batch_size,
+                max_window_bytes,
+            ))));
         }
         open_parquet_morsel_cursor(&self.driver, morsel, handle, batch_size, max_window_bytes)
     }

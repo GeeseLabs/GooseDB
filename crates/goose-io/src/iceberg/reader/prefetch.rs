@@ -121,7 +121,12 @@ impl IcebergTableSource {
             }
         }
 
-        let mut queued: HashSet<String> = self.footer_cache.read().keys().cloned().collect();
+        let mut queued: HashSet<String> = self
+            .footer_cache
+            .read()
+            .live()
+            .map(|(key, _)| key.clone())
+            .collect();
         let mut open_goose_files = Vec::new();
         for (key, file) in self.goose_cache.read().live() {
             queued.insert(key.clone());

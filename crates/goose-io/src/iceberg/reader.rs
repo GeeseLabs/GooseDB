@@ -162,12 +162,80 @@ fn live_entries(manifest: &ManifestListEntry) -> Option<usize> {
     added.checked_add(existing)
 }
 
+/// Maximum number of Parquet footers kept resident per table source.
+const RESIDENT_PARQUET_FOOTERS: usize = 256;
+/// Soft byte cap for resident Parquet footers + tail buffers per table source.
+const MAX_FOOTER_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
 struct CachedIcebergFooter {
     indexes: PageIndexCache,
     file_len: u64,
     metadata: Arc<ParquetMetaData>,
     tail_bytes: Option<bytes::Bytes>,
     local: Option<(PreadFile, Arc<SerializedFileReader<PreadFile>>)>,
+}
+
+impl CachedIcebergFooter {
+    fn estimated_bytes(&self) -> usize {
+        let tail = self.tail_bytes.as_ref().map_or(0, bytes::Bytes::len);
+        let rg_meta = self.metadata.num_row_groups().saturating_mul(4096);
+        tail.saturating_add(rg_meta).saturating_add(8192)
+    }
+}
+
+/// Bounded LRU-ish Parquet footer cache mirroring [`GooseFileCache`]: keeps up to
+/// [`RESIDENT_PARQUET_FOOTERS`] entries and [`MAX_FOOTER_CACHE_BYTES`] resident while
+/// allowing live planned scans holding an `Arc` to share hits via `Weak` entries.
+#[derive(Default)]
+struct ParquetFooterCache {
+    entries: HashMap<String, std::sync::Weak<CachedIcebergFooter>>,
+    resident: std::collections::VecDeque<(Arc<CachedIcebergFooter>, usize)>,
+    resident_bytes: usize,
+}
+
+impl ParquetFooterCache {
+    fn get(&self, key: &str) -> Option<Arc<CachedIcebergFooter>> {
+        self.entries.get(key)?.upgrade()
+    }
+
+    fn live(&self) -> impl Iterator<Item = (&String, Arc<CachedIcebergFooter>)> {
+        self.entries
+            .iter()
+            .filter_map(|(key, footer)| Some((key, footer.upgrade()?)))
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|weak| weak.strong_count() > 0)
+            .count()
+    }
+
+    fn insert(
+        &mut self,
+        key: String,
+        footer: Arc<CachedIcebergFooter>,
+    ) -> (Arc<CachedIcebergFooter>, bool) {
+        if let Some(existing) = self.get(&key) {
+            return (existing, false);
+        }
+        if self.entries.len() >= 2 * RESIDENT_PARQUET_FOOTERS {
+            self.entries.retain(|_, weak| weak.strong_count() > 0);
+        }
+        let bytes = footer.estimated_bytes();
+        self.entries.insert(key, Arc::downgrade(&footer));
+        self.resident.push_back((Arc::clone(&footer), bytes));
+        self.resident_bytes = self.resident_bytes.saturating_add(bytes);
+        while self.resident.len() > RESIDENT_PARQUET_FOOTERS
+            || (self.resident_bytes > MAX_FOOTER_CACHE_BYTES && self.resident.len() > 1)
+        {
+            if let Some((_, evicted)) = self.resident.pop_front() {
+                self.resident_bytes = self.resident_bytes.saturating_sub(evicted);
+            }
+        }
+        (footer, true)
+    }
 }
 
 pub struct IcebergTableSource {
@@ -199,7 +267,7 @@ pub struct IcebergTableSource {
     allowed_keys: Option<HashSet<String>>,
     manifest_cache: RwLock<HashMap<usize, Arc<ParsedManifest>>>,
     delete_cache: RwLock<LazyDeleteCache>,
-    footer_cache: RwLock<HashMap<String, Arc<CachedIcebergFooter>>>,
+    footer_cache: RwLock<ParquetFooterCache>,
     goose_cache: RwLock<GooseFileCache>,
     resolved_dirs: ResolvedDirs,
     all_data_files: RwLock<Option<Vec<DataFileEntry>>>,
@@ -442,7 +510,7 @@ impl IcebergTableSource {
             allowed_keys: None,
             manifest_cache: RwLock::new(manifest_cache),
             delete_cache: RwLock::new(LazyDeleteCache::default()),
-            footer_cache: RwLock::new(HashMap::new()),
+            footer_cache: RwLock::new(ParquetFooterCache::default()),
             goose_cache: RwLock::new(GooseFileCache::default()),
             resolved_dirs: ResolvedDirs::default(),
             all_data_files: RwLock::new(None),
@@ -827,7 +895,7 @@ impl IcebergTableSource {
             allowed_keys,
             manifest_cache: RwLock::new(HashMap::new()),
             delete_cache: RwLock::new(LazyDeleteCache::default()),
-            footer_cache: RwLock::new(HashMap::new()),
+            footer_cache: RwLock::new(ParquetFooterCache::default()),
             goose_cache: RwLock::new(GooseFileCache::default()),
             resolved_dirs: ResolvedDirs::default(),
             all_data_files: RwLock::new(None),
@@ -1190,13 +1258,11 @@ impl IcebergTableSource {
         footer: Arc<CachedIcebergFooter>,
     ) -> Arc<CachedIcebergFooter> {
         let mut guard = self.footer_cache.write();
-        match guard.entry(resolved_key) {
-            std::collections::hash_map::Entry::Occupied(entry) => Arc::clone(entry.get()),
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                self.footer_reads.fetch_add(1, Ordering::Relaxed);
-                Arc::clone(slot.insert(footer))
-            }
+        let (cached, inserted) = guard.insert(resolved_key, footer);
+        if inserted {
+            self.footer_reads.fetch_add(1, Ordering::Relaxed);
         }
+        cached
     }
 
     fn load_footer_cached(
@@ -1207,7 +1273,7 @@ impl IcebergTableSource {
         {
             let guard = self.footer_cache.read();
             if let Some(footer) = guard.get(resolved_key) {
-                return Ok(Arc::clone(footer));
+                return Ok(footer);
             }
         }
         let footer = if let Some(ref store) = self.store {
@@ -1627,7 +1693,7 @@ impl IcebergTableSource {
         } else {
             resolve_iceberg_location(&self.table_dir, Some(&self.table_location), raw)
         };
-        self.footer_cache.read().get(&key).cloned()
+        self.footer_cache.read().get(&key)
     }
 
     /// Live data-file rows bound the surviving rows even when the snapshot has deletes.
@@ -2208,8 +2274,12 @@ impl TableSource for IcebergTableSource {
         if self.store.is_some() {
             return Vec::new();
         }
-        let footers: Vec<Arc<CachedIcebergFooter>> =
-            self.footer_cache.read().values().cloned().collect();
+        let footers: Vec<Arc<CachedIcebergFooter>> = self
+            .footer_cache
+            .read()
+            .live()
+            .map(|(_, footer)| footer)
+            .collect();
         let goose_files: Vec<Arc<GooseDataFile>> = self
             .goose_cache
             .read()
@@ -2236,17 +2306,19 @@ impl TableSource for IcebergTableSource {
         max_window_bytes: usize,
     ) -> exn::Result<Option<Box<dyn goose_vector::MorselBatchCursor>>, IoError> {
         if let Some(goose) = morsel.downcast_custom::<IcebergGooseMorsel>() {
-            if goose.adapt.is_some() {
-                return Ok(None);
-            }
-            return goose.file.source.open_morsel_cursor(
-                &goose.inner,
+            let inner =
+                goose
+                    .file
+                    .source
+                    .open_morsel_cursor(&goose.inner, batch_size, max_window_bytes)?;
+            return Ok(goose_file::wrap_adapted_goose_cursor(goose, inner));
+        }
+        if let Some(adapted) = morsel.downcast_custom::<IcebergAdaptedMorsel>() {
+            return Ok(Some(Box::new(morsel::AdaptedIcebergCursor::new(
+                adapted,
                 batch_size,
                 max_window_bytes,
-            );
-        }
-        if morsel.downcast_custom::<IcebergAdaptedMorsel>().is_some() {
-            return Ok(None);
+            ))));
         }
         crate::parquet_reader::cursor::open_parquet_or_hive_cursor(
             morsel,

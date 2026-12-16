@@ -2146,3 +2146,182 @@ fn id_less_partially_idd_and_explicit_empty_name_mapping_follow_iceberg_spec() {
         ]]
     );
 }
+
+#[test]
+fn adapted_iceberg_morsel_streams_incrementally_via_cursor() {
+    use goose_io::iceberg::manifest::DataFileEntry;
+    use goose_io::iceberg::manifest::ManifestEntry;
+    use goose_io::iceberg::manifest::write_manifest_file_with_version;
+    use goose_io::iceberg::manifest::write_manifest_list_with_meta;
+    use goose_io::iceberg::metadata::IcebergField;
+    use goose_io::iceberg::metadata::IcebergSchema;
+    use goose_vector::MorselPoll;
+
+    let dir = unique_dir("adapted-streaming-cursor");
+    let table = dir.join("table");
+    let data_dir = table.join("data");
+    let meta_dir = table.join("metadata");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&meta_dir).unwrap();
+
+    // Write a single-row-group Parquet file with 25 rows for schema (id INT).
+    let file_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+    let ids: Vec<ScalarValue> = (0..25).map(ScalarValue::Int32).collect();
+    let batch = RowVector::new(
+        file_schema.clone(),
+        vec![Arc::new(
+            Vector::from_scalars(&DataType::Int32, &ids).unwrap(),
+        )],
+    )
+    .unwrap();
+    let pq_path = data_dir.join("d0.parquet");
+    write_parquet_file(&pq_path, &file_schema, &[batch], 100).unwrap();
+    let file_size = std::fs::metadata(&pq_path).unwrap().len() as i64;
+
+    // Evolved table schema adds a nullable `tag` column -> forces `IcebergAdaptedMorsel`.
+    let ice_schema = IcebergSchema {
+        schema_type: "struct".into(),
+        schema_id: 0,
+        fields: vec![
+            IcebergField {
+                id: 1,
+                name: "id".into(),
+                required: true,
+                field_type: serde_json::json!("int"),
+                initial_default: None,
+                write_default: None,
+            },
+            IcebergField {
+                id: 2,
+                name: "tag".into(),
+                required: false,
+                field_type: serde_json::json!("string"),
+                initial_default: None,
+                write_default: None,
+            },
+        ],
+    };
+    let entry = ManifestEntry {
+        status: 1,
+        snapshot_id: Some(1),
+        sequence_number: Some(1),
+        file_sequence_number: Some(1),
+        first_row_id: None,
+        data_file: DataFileEntry {
+            content: 0,
+            file_path: pq_path.to_string_lossy().to_string(),
+            file_format: "PARQUET".into(),
+            partition: HashMap::new(),
+            record_count: 25,
+            file_size_in_bytes: file_size,
+            column_sizes: HashMap::new(),
+            value_counts: HashMap::new(),
+            null_value_counts: HashMap::new(),
+            nan_value_counts: HashMap::new(),
+            lower_bounds: HashMap::new(),
+            upper_bounds: HashMap::new(),
+            split_offsets: Vec::new(),
+            equality_ids: Vec::new(),
+            referenced_data_file: None,
+            content_offset: None,
+            content_size_in_bytes: None,
+        },
+    };
+    let m_path = meta_dir.join("m0.avro");
+    write_manifest_file_with_version(&m_path, &ice_schema, None, &[entry], 2).unwrap();
+    let m_len = std::fs::metadata(&m_path).unwrap().len() as i64;
+    let ml_path = meta_dir.join("snap-1-ml.avro");
+    write_manifest_list_with_meta(
+        &ml_path,
+        &[ManifestListEntry {
+            manifest_path: m_path.to_string_lossy().to_string(),
+            manifest_length: m_len,
+            partition_spec_id: 0,
+            content: 0,
+            sequence_number: 1,
+            min_sequence_number: 1,
+            added_snapshot_id: 1,
+            added_files_count: 1,
+            existing_files_count: 0,
+            deleted_files_count: 0,
+            added_rows_count: Some(25),
+            existing_rows_count: Some(0),
+            deleted_rows_count: 0,
+            partitions: None,
+            first_row_id: None,
+        }],
+        2,
+        1,
+        None,
+        1,
+    )
+    .unwrap();
+    let meta_json = serde_json::json!({
+        "format-version": 2,
+        "table-uuid": "00000000-0000-0000-0000-000000000011",
+        "location": table.to_string_lossy(),
+        "last-sequence-number": 1,
+        "last-updated-ms": 1,
+        "last-column-id": 2,
+        "current-schema-id": 0,
+        "schemas": [{
+            "type": "struct",
+            "schema-id": 0,
+            "fields": [
+                {"id": 1, "name": "id", "required": true, "type": "int"},
+                {"id": 2, "name": "tag", "required": false, "type": "string"}
+            ]
+        }],
+        "default-spec-id": 0,
+        "partition-specs": [{"spec-id": 0, "fields": []}],
+        "last-partition-id": 999,
+        "current-snapshot-id": 1,
+        "snapshots": [{
+            "snapshot-id": 1,
+            "sequence-number": 1,
+            "timestamp-ms": 1,
+            "manifest-list": ml_path.to_string_lossy(),
+            "summary": {"operation": "append"},
+            "schema-id": 0
+        }],
+        "snapshot-log": [{"timestamp-ms": 1, "snapshot-id": 1}]
+    })
+    .to_string();
+    std::fs::write(meta_dir.join("v1.metadata.json"), meta_json).unwrap();
+    std::fs::write(meta_dir.join("version-hint.text"), "1").unwrap();
+
+    let source = IcebergTableSource::open("adapted_cursor", &table, None).unwrap();
+    let (morsels, _) = source.plan_morsels(None, &[], 1024).unwrap();
+    assert_eq!(morsels.len(), 1);
+    let mut cursor = source
+        .open_morsel_cursor(&morsels[0], 8, 1024 * 1024)
+        .unwrap()
+        .expect("adapted Iceberg morsel must open a streaming cursor");
+
+    let mut batch_sizes = Vec::new();
+    let mut seen_ids = Vec::new();
+    loop {
+        match cursor.poll_next_batch().unwrap() {
+            MorselPoll::Batch(rv) => {
+                assert!(
+                    rv.num_rows <= 8,
+                    "batch exceeded batch_size: {}",
+                    rv.num_rows
+                );
+                batch_sizes.push(rv.num_rows);
+                for r in 0..rv.num_rows {
+                    seen_ids.push(rv.columns[0].get_scalar(r));
+                    assert_eq!(
+                        rv.columns[1].get_scalar(r),
+                        ScalarValue::Null(DataType::Utf8)
+                    );
+                }
+            }
+            MorselPoll::PendingIo { .. } => continue,
+            MorselPoll::Done => break,
+        }
+    }
+    assert_eq!(batch_sizes, vec![8, 8, 8, 1]);
+    assert_eq!(seen_ids, ids);
+    std::fs::remove_dir_all(dir).unwrap();
+}
