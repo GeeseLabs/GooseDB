@@ -1,0 +1,671 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Serverless S3-CAS Iceberg catalog integration backed by `goose_iceberg_catalog::S3CasCatalog`
+//! and [`OpenDalObjectStore`].
+
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::fmt;
+use std::sync::Arc;
+
+use goose_iceberg_catalog::CasObjectStore;
+use goose_iceberg_catalog::ConditionalWrite;
+use goose_iceberg_catalog::DurabilityUncertain;
+use goose_iceberg_catalog::ObjectIO;
+use goose_iceberg_catalog::S3CasCatalog;
+use goose_iceberg_catalog::S3CasError;
+use goose_iceberg_catalog::VersionedObject;
+use goose_iceberg_catalog::s3_cas::CommittedTable;
+use goose_iceberg_catalog::s3_cas::LoadedNamespace;
+use goose_iceberg_catalog::s3_cas::LoadedTable;
+use goose_iceberg_catalog::s3_cas::Namespace;
+use goose_iceberg_catalog::s3_cas::NamespacePropertiesUpdate;
+use goose_iceberg_catalog::s3_cas::TableIdent;
+use goose_iceberg_spec::TableMetadata;
+use goose_ir::ErrorCode;
+use goose_ir::plan::IcebergCatalogKind;
+use goose_ir::plan::IcebergCatalogWrite;
+
+use super::metadata::IcebergTableMetadata;
+use crate::IoError;
+use crate::OpenDalObjectStore;
+use crate::credentials::StorageCredentials;
+use crate::run_io;
+
+/// Identifies a table inside an `iceberg-s3` catalog for maintenance commits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct S3CasTableTarget {
+    pub warehouse: String,
+    pub namespace: Vec<String>,
+    pub name: String,
+}
+
+/// Returns true when `uri` uses an S3-compatible scheme (`s3://`, `s3a://`, `s3n://`)
+/// without query strings, fragments, or traversal segments.
+pub fn is_s3_warehouse_uri(uri: &str) -> bool {
+    let Some((scheme, rest)) = uri.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("s3")
+        && !scheme.eq_ignore_ascii_case("s3a")
+        && !scheme.eq_ignore_ascii_case("s3n")
+    {
+        return false;
+    }
+    if rest.is_empty()
+        || rest.contains(['?', '#', '\0'])
+        || rest.split('/').any(|seg| matches!(seg, "." | ".."))
+    {
+        return false;
+    }
+    let bucket = rest.split('/').next().unwrap_or_default();
+    !bucket.is_empty()
+}
+
+pub(crate) fn canonical_s3_warehouse(uri: &str) -> exn::Result<String, IoError> {
+    if !is_s3_warehouse_uri(uri) {
+        exn::bail!(IoError::invalid_sql(
+            "Iceberg S3 catalog requires an s3:// warehouse URI"
+        ));
+    }
+    Ok(crate::canonicalize_remote_uri(uri)?
+        .trim_end_matches('/')
+        .to_owned())
+}
+
+#[derive(Debug)]
+struct IoErrBridge {
+    code: ErrorCode,
+    message: String,
+}
+
+impl fmt::Display for IoErrBridge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for IoErrBridge {}
+
+fn io_to_anyhow(err: exn::Exn<IoError>) -> anyhow::Error {
+    anyhow::Error::new(IoErrBridge {
+        code: err.code,
+        message: err.message.clone(),
+    })
+}
+
+fn map_cas_error(err: anyhow::Error) -> exn::Exn<IoError> {
+    if let Some(bridge) = err.downcast_ref::<IoErrBridge>() {
+        return IoError::new(bridge.code, bridge.message.clone()).into();
+    }
+    if let Some(cas) = err.downcast_ref::<S3CasError>() {
+        let io = match cas {
+            S3CasError::CommitConflict { .. }
+            | S3CasError::NamespaceConflict { .. }
+            | S3CasError::TableAlreadyExists(_)
+            | S3CasError::NamespaceAlreadyExists(_) => IoError::cas_conflict(cas.to_string()),
+            S3CasError::TableNotFound(_) | S3CasError::NamespaceNotFound(_) => {
+                IoError::table_not_found(cas.to_string())
+            }
+            S3CasError::NamespaceNotEmpty(_) | S3CasError::InvalidIdentifier(_) => {
+                IoError::invalid_sql(cas.to_string())
+            }
+            S3CasError::CorruptPointer { .. } => IoError::data_corruption(cas.to_string()),
+        };
+        return io.into();
+    }
+    if err.is::<DurabilityUncertain>() {
+        return IoError::internal(format!("{err:#}")).into();
+    }
+    IoError::internal(format!("{err:#}")).into()
+}
+
+struct OpenDalCasStore {
+    store: OpenDalObjectStore,
+    credentials: StorageCredentials,
+}
+
+impl OpenDalCasStore {
+    fn new(credentials: StorageCredentials) -> Self {
+        let store = OpenDalObjectStore::with_credentials(credentials.clone());
+        Self { store, credentials }
+    }
+}
+
+impl ObjectIO for OpenDalCasStore {
+    fn validate_object_path(&self, path: &str) -> anyhow::Result<()> {
+        if !is_s3_warehouse_uri(path) {
+            anyhow::bail!("invalid S3 object path: {}", crate::redact_uri(path));
+        }
+        self.credentials
+            .location_policy()
+            .check_read_path(path)
+            .map_err(io_to_anyhow)?;
+        Ok(())
+    }
+
+    fn get(&self, path: &str) -> anyhow::Result<Vec<u8>> {
+        self.validate_object_path(path)?;
+        let store = self.store.clone();
+        let key = path.to_owned();
+        let bytes = run_io(async move { store.read_all(&key).await }).map_err(io_to_anyhow)?;
+        Ok(bytes.to_vec())
+    }
+
+    fn put(&self, path: &str, bytes: &[u8]) -> anyhow::Result<()> {
+        self.validate_object_path(path)?;
+        self.credentials
+            .location_policy()
+            .check_write_path(path)
+            .map_err(io_to_anyhow)?;
+        let store = self.store.clone();
+        let key = path.to_owned();
+        let payload = bytes.to_vec();
+        match run_io(async move { store.write_if_not_exists(&key, payload).await }) {
+            Ok(()) => Ok(()),
+            Err(err) if err.code == ErrorCode::CasConflict => {
+                let existing = self.get(path)?;
+                if existing == bytes {
+                    Ok(())
+                } else {
+                    Err(io_to_anyhow(err))
+                }
+            }
+            Err(err) => Err(io_to_anyhow(err)),
+        }
+    }
+}
+
+impl CasObjectStore for OpenDalCasStore {
+    fn get_with_etag(&self, path: &str) -> anyhow::Result<Option<VersionedObject>> {
+        self.validate_object_path(path)?;
+        let store = self.store.clone();
+        let key = path.to_owned();
+        let found =
+            run_io(async move { store.read_with_etag(&key).await }).map_err(io_to_anyhow)?;
+        Ok(found.map(|(etag, bytes)| VersionedObject {
+            etag,
+            bytes: bytes.to_vec(),
+        }))
+    }
+
+    fn put_if_not_exists(&self, path: &str, bytes: &[u8]) -> anyhow::Result<ConditionalWrite> {
+        self.validate_object_path(path)?;
+        let store = self.store.clone();
+        let key = path.to_owned();
+        let payload = bytes.to_vec();
+        match run_io(async move {
+            store
+                .write_if_not_exists_returning_etag(&key, payload)
+                .await
+        })
+        .map_err(io_to_anyhow)?
+        {
+            Some(etag) => Ok(ConditionalWrite::Written { etag }),
+            None => Ok(ConditionalWrite::PreconditionFailed),
+        }
+    }
+
+    fn put_if_match(
+        &self,
+        path: &str,
+        expected_etag: &str,
+        bytes: &[u8],
+    ) -> anyhow::Result<ConditionalWrite> {
+        self.validate_object_path(path)?;
+        let store = self.store.clone();
+        let key = path.to_owned();
+        let etag = expected_etag.to_owned();
+        let payload = bytes.to_vec();
+        match run_io(async move {
+            store
+                .write_if_match_returning_etag(&key, &etag, payload)
+                .await
+        })
+        .map_err(io_to_anyhow)?
+        {
+            Some(etag) => Ok(ConditionalWrite::Written { etag }),
+            None => Ok(ConditionalWrite::PreconditionFailed),
+        }
+    }
+
+    fn delete(&self, path: &str) -> anyhow::Result<()> {
+        self.validate_object_path(path)?;
+        let store = self.store.clone();
+        let key = path.to_owned();
+        match run_io(async move { store.delete_object(&key).await }) {
+            Ok(()) => Ok(()),
+            Err(err) if err.code == ErrorCode::TableNotFound => Ok(()),
+            Err(err) => Err(io_to_anyhow(err)),
+        }
+    }
+
+    fn list_prefix(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
+        self.credentials
+            .location_policy()
+            .check_read_path(prefix)
+            .map_err(io_to_anyhow)?;
+        let store = self.store.clone();
+        let key = prefix.to_owned();
+        let entries = match run_io(async move { store.list_entries(&key, true).await }) {
+            Ok(entries) => entries,
+            Err(err) if err.code == ErrorCode::TableNotFound => return Ok(Vec::new()),
+            Err(err) => return Err(io_to_anyhow(err)),
+        };
+        let mut paths: Vec<String> = entries
+            .into_iter()
+            .filter(|e| !e.is_dir && e.uri.starts_with(prefix))
+            .map(|e| e.uri)
+            .collect();
+        paths.sort();
+        Ok(paths)
+    }
+}
+
+/// Thin `goose-io` adapter over `goose_iceberg_catalog::S3CasCatalog`.
+#[derive(Clone)]
+pub struct S3CasCatalogAdapter {
+    warehouse: String,
+    credentials: StorageCredentials,
+    inner: S3CasCatalog,
+}
+
+impl S3CasCatalogAdapter {
+    pub fn open(warehouse: &str, credentials: StorageCredentials) -> exn::Result<Self, IoError> {
+        let warehouse = canonical_s3_warehouse(warehouse)?;
+        credentials.location_policy().check_read_path(&warehouse)?;
+        let store = Arc::new(OpenDalCasStore::new(credentials.clone()));
+        let inner = S3CasCatalog::new(&warehouse, store).map_err(map_cas_error)?;
+        Ok(Self {
+            warehouse,
+            credentials,
+            inner,
+        })
+    }
+
+    pub fn warehouse(&self) -> &str {
+        &self.warehouse
+    }
+
+    pub fn default_location(
+        warehouse: &str,
+        namespace: &[String],
+        name: &str,
+    ) -> exn::Result<String, IoError> {
+        let warehouse = canonical_s3_warehouse(warehouse)?;
+        let ident = build_ident(namespace, name)?;
+        let dummy = Arc::new(OpenDalCasStore::new(StorageCredentials::default()));
+        let cat = S3CasCatalog::new(&warehouse, dummy).map_err(map_cas_error)?;
+        cat.default_table_location(&ident).map_err(map_cas_error)
+    }
+
+    pub fn create_namespace(
+        &self,
+        namespace: &[String],
+        properties: BTreeMap<String, String>,
+    ) -> exn::Result<LoadedNamespace, IoError> {
+        let ns = build_namespace(namespace)?;
+        self.inner
+            .create_namespace(&ns, properties)
+            .map_err(map_cas_error)
+    }
+
+    /// Creates each missing prefix level in `namespace` idempotently.
+    pub fn ensure_namespace_path(&self, namespace: &[String]) -> exn::Result<(), IoError> {
+        if namespace.is_empty() {
+            exn::bail!(IoError::invalid_sql("Iceberg namespace cannot be empty"));
+        }
+        for depth in 1..=namespace.len() {
+            let ns = build_namespace(&namespace[..depth])?;
+            match self.inner.create_namespace(&ns, BTreeMap::new()) {
+                Ok(_) => {}
+                Err(err)
+                    if matches!(
+                        err.downcast_ref::<S3CasError>(),
+                        Some(S3CasError::NamespaceAlreadyExists(_))
+                    ) => {}
+                Err(err) => return Err(map_cas_error(err)),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn namespace_exists(&self, namespace: &[String]) -> exn::Result<bool, IoError> {
+        let ns = build_namespace(namespace)?;
+        self.inner.namespace_exists(&ns).map_err(map_cas_error)
+    }
+
+    pub fn load_namespace_properties(
+        &self,
+        namespace: &[String],
+    ) -> exn::Result<BTreeMap<String, String>, IoError> {
+        let ns = build_namespace(namespace)?;
+        self.inner
+            .load_namespace_properties(&ns)
+            .map_err(map_cas_error)
+    }
+
+    pub fn update_namespace_properties(
+        &self,
+        namespace: &[String],
+        updates: BTreeMap<String, String>,
+        removals: &[String],
+    ) -> exn::Result<NamespacePropertiesUpdate, IoError> {
+        let ns = build_namespace(namespace)?;
+        self.inner
+            .update_namespace_properties(&ns, updates, removals)
+            .map_err(map_cas_error)
+    }
+
+    pub fn list_namespaces(
+        &self,
+        parent: Option<&[String]>,
+    ) -> exn::Result<Vec<Vec<String>>, IoError> {
+        let parent_ns = parent.map(build_namespace).transpose()?;
+        let found = self
+            .inner
+            .list_namespaces(parent_ns.as_ref())
+            .map_err(map_cas_error)?;
+        Ok(found.into_iter().map(|n| n.levels().to_vec()).collect())
+    }
+
+    /// Lists all namespaces recursively (depth-first) across the warehouse.
+    pub fn list_all_namespaces(&self) -> exn::Result<Vec<Vec<String>>, IoError> {
+        let mut out = BTreeSet::new();
+        let mut stack = self.inner.list_namespaces(None).map_err(map_cas_error)?;
+        while let Some(ns) = stack.pop() {
+            let children = self
+                .inner
+                .list_namespaces(Some(&ns))
+                .map_err(map_cas_error)?;
+            out.insert(ns.levels().to_vec());
+            stack.extend(children);
+        }
+        Ok(out.into_iter().collect())
+    }
+
+    pub fn drop_namespace(&self, namespace: &[String]) -> exn::Result<(), IoError> {
+        let ns = build_namespace(namespace)?;
+        self.inner.drop_namespace(&ns).map_err(map_cas_error)
+    }
+
+    pub fn create_table(
+        &self,
+        namespace: &[String],
+        name: &str,
+        metadata: &TableMetadata,
+    ) -> exn::Result<CommittedTable, IoError> {
+        let ident = build_ident(namespace, name)?;
+        self.inner
+            .create_table(&ident, metadata)
+            .map_err(map_cas_error)
+    }
+
+    pub fn load_table(
+        &self,
+        namespace: &[String],
+        name: &str,
+    ) -> exn::Result<Option<LoadedTable>, IoError> {
+        let ident = build_ident(namespace, name)?;
+        match self.inner.load_table(&ident) {
+            Ok(loaded) => Ok(Some(loaded)),
+            Err(err)
+                if matches!(
+                    err.downcast_ref::<S3CasError>(),
+                    Some(S3CasError::TableNotFound(_))
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(map_cas_error(err)),
+        }
+    }
+
+    pub fn table_exists(&self, namespace: &[String], name: &str) -> exn::Result<bool, IoError> {
+        let ident = build_ident(namespace, name)?;
+        self.inner.table_exists(&ident).map_err(map_cas_error)
+    }
+
+    pub fn list_tables(&self, namespace: &[String]) -> exn::Result<Vec<String>, IoError> {
+        let ns = build_namespace(namespace)?;
+        let tables = self.inner.list_tables(&ns).map_err(map_cas_error)?;
+        Ok(tables.into_iter().map(|t| t.name).collect())
+    }
+
+    /// Lists `(namespace_levels, table_name)` across all namespaces in the warehouse.
+    pub fn list_all_tables(&self) -> exn::Result<Vec<(Vec<String>, String)>, IoError> {
+        let mut out = Vec::new();
+        for ns in self.list_all_namespaces()? {
+            for table in self.list_tables(&ns)? {
+                out.push((ns.clone(), table));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn commit_table(
+        &self,
+        namespace: &[String],
+        name: &str,
+        expected_etag: &str,
+        next: &TableMetadata,
+    ) -> exn::Result<CommittedTable, IoError> {
+        let ident = build_ident(namespace, name)?;
+        self.inner
+            .commit_table(&ident, expected_etag, next)
+            .map_err(map_cas_error)
+    }
+
+    pub fn drop_table(
+        &self,
+        namespace: &[String],
+        name: &str,
+        purge: bool,
+    ) -> exn::Result<(), IoError> {
+        let ident = build_ident(namespace, name)?;
+        self.inner.drop_table(&ident, purge).map_err(map_cas_error)
+    }
+
+    pub fn rename_table(
+        &self,
+        from_namespace: &[String],
+        from_name: &str,
+        to_namespace: &[String],
+        to_name: &str,
+    ) -> exn::Result<LoadedTable, IoError> {
+        let from = build_ident(from_namespace, from_name)?;
+        let to = build_ident(to_namespace, to_name)?;
+        self.inner.rename_table(&from, &to).map_err(map_cas_error)
+    }
+
+    /// Registers an existing Iceberg table at `location` (table root or `.metadata.json`)
+    /// into this catalog using atomic `If-None-Match: *` pointer creation.
+    pub fn register_table(
+        &self,
+        namespace: &[String],
+        name: &str,
+        location: &str,
+    ) -> exn::Result<CommittedTable, IoError> {
+        let canonical = canonical_s3_warehouse(location)?;
+        self.check_warehouse_child(&canonical)?;
+        let store = OpenDalObjectStore::with_credentials(self.credentials.clone());
+        let meta_path = if canonical.ends_with(".json") {
+            canonical
+        } else {
+            super::metadata::find_latest_metadata_location_in_store(&store, &canonical)?
+                .map(|(_, path, _)| path)
+                .ok_or_else(|| IoError::table_not_found("No Iceberg metadata in table directory"))?
+        };
+        let key = meta_path.clone();
+        let bytes = run_io(async move { store.read_all(&key).await })?;
+        let parsed = TableMetadata::parse(&bytes).map_err(map_cas_error)?;
+        self.ensure_namespace_path(namespace)?;
+        self.create_table(namespace, name, &parsed)
+    }
+
+    /// Binds a SQL `CREATE [OR REPLACE] TABLE` target against the current S3-CAS pointer.
+    pub fn bind_write(
+        &self,
+        namespace: &[String],
+        name: &str,
+        location: &str,
+        replace: bool,
+    ) -> exn::Result<IcebergCatalogWrite, IoError> {
+        let canonical = canonical_s3_warehouse(location)?;
+        self.check_warehouse_child(&canonical)?;
+        let existing = self.load_table(namespace, name)?;
+        let base = match existing {
+            Some(loaded) => {
+                if !replace {
+                    exn::bail!(IoError::cas_conflict(format!(
+                        "Table '{}.{name}' already exists in Iceberg S3 catalog",
+                        namespace.join(".")
+                    )));
+                }
+                let table_loc = loaded
+                    .metadata
+                    .json()
+                    .get("location")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim_end_matches('/'))
+                    .unwrap_or_default();
+                if table_loc != canonical {
+                    exn::bail!(IoError::invalid_sql(
+                        "CREATE OR REPLACE TABLE cannot change the location of a catalog table"
+                    ));
+                }
+                Some((loaded.etag, loaded.pointer.metadata_location))
+            }
+            None => None,
+        };
+        Ok(IcebergCatalogWrite {
+            kind: IcebergCatalogKind::S3Cas,
+            warehouse: self.warehouse.clone(),
+            namespace: namespace.to_vec(),
+            name: name.to_owned(),
+            base,
+        })
+    }
+
+    pub(crate) fn check_warehouse_child(&self, location: &str) -> exn::Result<(), IoError> {
+        let prefix = format!("{}/", self.warehouse);
+        if !location.starts_with(&prefix) || location.starts_with(&format!("{prefix}_catalog")) {
+            exn::bail!(IoError::access_denied(
+                "Iceberg S3 table location must reside inside the mounted warehouse"
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn load_goose_metadata(
+        &self,
+        metadata_location: &str,
+    ) -> exn::Result<IcebergTableMetadata, IoError> {
+        let store: Arc<dyn crate::ObjectStore> = Arc::new(OpenDalObjectStore::with_credentials(
+            self.credentials.clone(),
+        ));
+        IcebergTableMetadata::load_from_store(&store, metadata_location)
+    }
+}
+
+pub(crate) struct S3CasCatalogCommit {
+    catalog: S3CasCatalogAdapter,
+    namespace: Vec<String>,
+    name: String,
+    previous: Option<LoadedTable>,
+}
+
+impl S3CasCatalogCommit {
+    pub(crate) fn open(
+        target: &IcebergCatalogWrite,
+        location: &str,
+        credentials: &StorageCredentials,
+    ) -> exn::Result<Self, IoError> {
+        let catalog = S3CasCatalogAdapter::open(&target.warehouse, credentials.clone())?;
+        let canonical = canonical_s3_warehouse(location)?;
+        catalog.check_warehouse_child(&canonical)?;
+        let previous = catalog.load_table(&target.namespace, &target.name)?;
+        let matches = match (&previous, &target.base) {
+            (None, None) => true,
+            (Some(loaded), Some((expected_etag, expected_meta))) => {
+                let table_loc = loaded
+                    .metadata
+                    .json()
+                    .get("location")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim_end_matches('/'))
+                    .unwrap_or_default();
+                table_loc == canonical
+                    && loaded.etag == *expected_etag
+                    && loaded.pointer.metadata_location == *expected_meta
+            }
+            _ => false,
+        };
+        if !matches {
+            exn::bail!(IoError::cas_conflict(
+                "Iceberg S3 catalog table changed since binding"
+            ));
+        }
+        Ok(Self {
+            catalog,
+            namespace: target.namespace.clone(),
+            name: target.name.clone(),
+            previous,
+        })
+    }
+
+    pub(crate) fn existing(
+        &self,
+    ) -> exn::Result<Option<(u64, String, IcebergTableMetadata)>, IoError> {
+        self.previous
+            .as_ref()
+            .map(|loaded| {
+                let meta = self
+                    .catalog
+                    .load_goose_metadata(&loaded.pointer.metadata_location)?;
+                Ok((
+                    loaded.pointer.metadata_version,
+                    loaded.pointer.metadata_location.clone(),
+                    meta,
+                ))
+            })
+            .transpose()
+    }
+
+    pub(crate) fn publish(&self, bytes: Vec<u8>) -> exn::Result<String, IoError> {
+        let next = TableMetadata::parse(&bytes).map_err(map_cas_error)?;
+        let committed = match &self.previous {
+            Some(loaded) => {
+                self.catalog
+                    .commit_table(&self.namespace, &self.name, &loaded.etag, &next)?
+            }
+            None => {
+                self.catalog.ensure_namespace_path(&self.namespace)?;
+                self.catalog
+                    .create_table(&self.namespace, &self.name, &next)?
+            }
+        };
+        Ok(committed.pointer.metadata_location)
+    }
+}
+
+fn build_namespace(levels: &[String]) -> exn::Result<Namespace, IoError> {
+    Namespace::new(levels.iter().cloned()).map_err(map_cas_error)
+}
+
+fn build_ident(namespace: &[String], name: &str) -> exn::Result<TableIdent, IoError> {
+    let ns = build_namespace(namespace)?;
+    TableIdent::new(ns, name).map_err(map_cas_error)
+}

@@ -5297,6 +5297,7 @@ mod iceberg_tables {
         goose_io::CompactionGroupTask {
             table_dir: plan.table_dir.clone(),
             table_location: None,
+            base_metadata_location: None,
             storage_credentials: Vec::new(),
             base_snapshot_id: plan.base_snapshot_id,
             group_id: group.group_id,

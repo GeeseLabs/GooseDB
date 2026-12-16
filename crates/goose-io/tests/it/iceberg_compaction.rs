@@ -53,6 +53,7 @@ fn compact(
             execute_compaction_group(&CompactionGroupTask {
                 table_dir: plan.table_dir.clone(),
                 table_location: plan.table_location.clone(),
+                base_metadata_location: plan.base_metadata_location.clone(),
                 storage_credentials: vec![],
                 base_snapshot_id: plan.base_snapshot_id,
                 group_id: group.group_id,
@@ -195,6 +196,7 @@ fn compaction_absorbs_v3_deletion_vectors_and_rejects_concurrent_snapshot_confli
     let stale_task = CompactionGroupTask {
         table_dir: dir.path().to_path_buf(),
         table_location: None,
+        base_metadata_location: None,
         storage_credentials: Vec::new(),
         base_snapshot_id: stale_plan.base_snapshot_id,
         group_id: 0,

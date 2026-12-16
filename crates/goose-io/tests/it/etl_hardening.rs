@@ -401,6 +401,7 @@ fn iceberg_replace_keeps_next_row_id_and_append_preserves_delete_summaries() {
     let task = CompactionGroupTask {
         table_dir: table_dir.clone(),
         table_location: None,
+        base_metadata_location: None,
         storage_credentials: Vec::new(),
         base_snapshot_id: plan.base_snapshot_id,
         group_id: g.group_id,

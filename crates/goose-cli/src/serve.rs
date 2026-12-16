@@ -429,8 +429,11 @@ fn spawn_auto_compact(
                     let ctrl = control.clone();
                     let compact = tokio::task::spawn_blocking(move || {
                         for rec in ctrl.catalog_view().tables {
-                            if rec.kind != goose_control::TableKind::Iceberg
-                                || rec.pinned_snapshot_id().is_some()
+                            if !matches!(
+                                rec.kind,
+                                goose_control::TableKind::Iceberg
+                                    | goose_control::TableKind::IcebergS3
+                            ) || rec.pinned_snapshot_id().is_some()
                             {
                                 continue;
                             }

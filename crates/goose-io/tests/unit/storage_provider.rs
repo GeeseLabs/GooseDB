@@ -44,6 +44,7 @@ fn named_iceberg_workers_receive_only_the_table_prefix() {
         goose_ir::SinkWriteMode::Append,
     );
     spec.options.iceberg_catalog = Some(Box::new(goose_ir::plan::IcebergCatalogWrite {
+        kind: goose_ir::plan::IcebergCatalogKind::Directory,
         warehouse: warehouse.into(),
         namespace: vec!["sales".into()],
         name: "events".into(),

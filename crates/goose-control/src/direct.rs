@@ -101,7 +101,7 @@ impl ControlPlane {
         }
         validate_optimize_record(&table.record)?;
         let format = match table.record.kind {
-            TableKind::Goose => {
+            TableKind::Goose | TableKind::IcebergS3 => {
                 let target = snapshot
                     .catalog
                     .read_session()
@@ -124,6 +124,7 @@ impl ControlPlane {
                 .storage_credentials()
                 .with_location_policy(snapshot.catalog.location_policy()),
             location: table.record.location,
+            s3_cas_catalog: None,
         };
         snapshot.run_optimize(&target, options, None)
     }
@@ -341,7 +342,8 @@ fn validate_optimize_record(record: &TableRecord) -> exn::Result<(), ControlErro
         ));
     }
     if record.pinned_snapshot_id().is_some()
-        || record.location.trim_end_matches('/').ends_with(".json")
+        || (record.kind != TableKind::IcebergS3
+            && record.location.trim_end_matches('/').ends_with(".json"))
     {
         exn::bail!(ControlError::invalid_sql(
             "OPTIMIZE requires an Iceberg table root"

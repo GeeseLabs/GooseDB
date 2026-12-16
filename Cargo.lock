@@ -1565,9 +1565,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "goose-iceberg-catalog"
+version = "0.1.0"
+source = "git+https://github.com/GeeseLabs/goose-iceberg.git?rev=468e2ed29de58a074ef9179ff24f13b5eaab0628#468e2ed29de58a074ef9179ff24f13b5eaab0628"
+dependencies = [
+ "anyhow",
+ "goose-iceberg-spec",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "goose-iceberg-spec"
 version = "0.1.0"
-source = "git+https://github.com/GeeseLabs/goose-iceberg.git?rev=2141474c9369b84ee2450bc74db49c1296ed743d#2141474c9369b84ee2450bc74db49c1296ed743d"
+source = "git+https://github.com/GeeseLabs/goose-iceberg.git?rev=468e2ed29de58a074ef9179ff24f13b5eaab0628#468e2ed29de58a074ef9179ff24f13b5eaab0628"
 dependencies = [
  "anyhow",
  "apache-avro",
@@ -1584,6 +1597,7 @@ dependencies = [
 name = "goose-io"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "arrow-array",
  "arrow-buffer",
  "arrow-ipc",
@@ -1603,6 +1617,7 @@ dependencies = [
  "futures-core",
  "goose-format",
  "goose-function",
+ "goose-iceberg-catalog",
  "goose-iceberg-spec",
  "goose-io",
  "goose-ir",

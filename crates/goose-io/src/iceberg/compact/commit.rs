@@ -179,10 +179,33 @@ pub fn commit_data_compaction_location(
         return commit_data_compaction(plan, outcomes);
     }
 
+    commit_data_compaction_remote(plan, None, outcomes, credentials)
+}
+
+/// Atomically commits data compaction outputs through an `iceberg-s3` catalog CAS pointer.
+pub fn commit_data_compaction_s3_cas(
+    plan: &DataCompactionPlan,
+    target: &crate::iceberg::s3_cas_catalog::S3CasTableTarget,
+    outcomes: Vec<CompactionGroupOutcome>,
+    credentials: &StorageCredentials,
+) -> exn::Result<DataCompactionReport, IoError> {
+    commit_data_compaction_remote(plan, Some(target), outcomes, credentials)
+}
+
+fn commit_data_compaction_remote(
+    plan: &DataCompactionPlan,
+    s3_cas: Option<&crate::iceberg::s3_cas_catalog::S3CasTableTarget>,
+    outcomes: Vec<CompactionGroupOutcome>,
+    credentials: &StorageCredentials,
+) -> exn::Result<DataCompactionReport, IoError> {
+    let location = plan.location();
     let t0 = Instant::now();
     let staging_dirs: BTreeSet<PathBuf> = outcomes.iter().map(|o| o.staging_dir.clone()).collect();
     let res = crate::canonicalize_remote_uri(&location).and_then(|canonical| {
-        let backend = CompactBackend::from_location(&canonical, credentials)?;
+        let backend = match s3_cas {
+            Some(target) => CompactBackend::from_s3_cas(&canonical, target, credentials)?,
+            None => CompactBackend::from_location(&canonical, credentials)?,
+        };
         commit_data_compaction_with_backend(plan, &backend, Some(&canonical), outcomes, t0)
     });
     for dir in &staging_dirs {
@@ -243,7 +266,7 @@ fn commit_data_compaction_with_backend(
     // can refer to objects that a previous attempt already published.
     let mut guard = match backend {
         CompactBackend::Local(dir) => ManifestWriteGuard::local(dir),
-        CompactBackend::Remote { store, .. } => {
+        CompactBackend::Remote { store, s3_cas, .. } => {
             let mut remote_artifacts = RemoteCommitArtifacts::new(Arc::clone(store));
             for outcome in &outcomes {
                 for out_file in &outcome.outputs {
@@ -252,7 +275,13 @@ fn commit_data_compaction_with_backend(
                     }
                 }
             }
-            ManifestWriteGuard::remote(Arc::clone(store), remote_artifacts)
+            let cas = s3_cas.as_ref().and_then(|(target, creds)| {
+                loaded_table
+                    .s3_cas_etag
+                    .as_ref()
+                    .map(|etag| (target.clone(), creds.clone(), etag.clone()))
+            });
+            ManifestWriteGuard::remote(Arc::clone(store), remote_artifacts, cas)
         }
     };
 
@@ -675,10 +704,9 @@ pub fn rewrite_manifests(
     table_dir: &Path,
     target_manifest_size_bytes: u64,
 ) -> exn::Result<RewriteManifestsReport, IoError> {
-    let t0 = Instant::now();
     let _lock = lock_sink_target(table_dir)?;
     let backend = CompactBackend::Local(table_dir.to_path_buf());
-    rewrite_manifests_with_backend(&backend, target_manifest_size_bytes, t0)
+    rewrite_manifests_with_backend(&backend, target_manifest_size_bytes)
 }
 
 /// Rewrites fragmented manifests for either a local path or a remote Iceberg location.
@@ -692,16 +720,26 @@ pub fn rewrite_manifests_location(
         return rewrite_manifests(&local, target_manifest_size_bytes);
     }
 
-    let t0 = Instant::now();
     let backend = CompactBackend::from_location(location, credentials)?;
-    rewrite_manifests_with_backend(&backend, target_manifest_size_bytes, t0)
+    rewrite_manifests_with_backend(&backend, target_manifest_size_bytes)
+}
+
+/// Rewrites fragmented manifests for a table managed by an `iceberg-s3` catalog.
+pub fn rewrite_manifests_s3_cas(
+    location: &str,
+    target: &crate::iceberg::s3_cas_catalog::S3CasTableTarget,
+    target_manifest_size_bytes: u64,
+    credentials: &StorageCredentials,
+) -> exn::Result<RewriteManifestsReport, IoError> {
+    let backend = CompactBackend::from_s3_cas(location, target, credentials)?;
+    rewrite_manifests_with_backend(&backend, target_manifest_size_bytes)
 }
 
 fn rewrite_manifests_with_backend(
     backend: &CompactBackend,
     target_manifest_size_bytes: u64,
-    t0: Instant,
 ) -> exn::Result<RewriteManifestsReport, IoError> {
+    let t0 = Instant::now();
     let mut loaded_table = backend.load_metadata("No Iceberg table found")?;
     let metadata = &mut loaded_table.metadata;
     let Some(prev_snap) = metadata.resolve_snapshot(None)?.cloned() else {
@@ -743,10 +781,19 @@ fn rewrite_manifests_with_backend(
     let base_uri = metadata.location.clone();
     let mut guard = match backend {
         CompactBackend::Local(dir) => ManifestWriteGuard::local(dir),
-        CompactBackend::Remote { store, .. } => ManifestWriteGuard::remote(
-            Arc::clone(store),
-            RemoteCommitArtifacts::new(Arc::clone(store)),
-        ),
+        CompactBackend::Remote { store, s3_cas, .. } => {
+            let cas = s3_cas.as_ref().and_then(|(target, creds)| {
+                loaded_table
+                    .s3_cas_etag
+                    .as_ref()
+                    .map(|etag| (target.clone(), creds.clone(), etag.clone()))
+            });
+            ManifestWriteGuard::remote(
+                Arc::clone(store),
+                RemoteCommitArtifacts::new(Arc::clone(store)),
+                cas,
+            )
+        }
     };
     let commit_id = new_run_id();
 

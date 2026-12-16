@@ -724,6 +724,37 @@ impl SessionContext {
             ));
         }
         if kind == "iceberg_diff" {
+            let named = match self.registered_source(&params.uri) {
+                Some(source) => Some(source),
+                None => self.mounted_table(&params.uri)?,
+            };
+            if let Some(table) = named {
+                let source = table
+                    .as_any()
+                    .downcast_ref::<IcebergTableSource>()
+                    .ok_or_else(|| {
+                        goose_io::IoError::invalid_sql("iceberg_diff requires an Iceberg table")
+                    })?;
+                let meta_loc = source
+                    .metadata_location()
+                    .unwrap_or_else(|| source.table_location());
+                let creds = goose_io::credentials::StorageCredentials::from_wire_entries(
+                    source.storage_credentials_wire(),
+                )?
+                .with_location_policy(self.location_policy().clone());
+                let creds = if creds.is_empty() {
+                    self.credentials_for_location(meta_loc)?
+                } else {
+                    creds
+                };
+                return Ok(Arc::new(goose_io::IcebergDiffTableSource::open_location(
+                    canonical_name,
+                    meta_loc,
+                    params.from_snapshot_id,
+                    params.to_snapshot_id,
+                    creds,
+                )?));
+            }
             self.location_policy().check_read_path(&params.uri)?;
             let credentials = self.credentials_for_location(&params.uri)?;
             return Ok(Arc::new(goose_io::IcebergDiffTableSource::open_location(

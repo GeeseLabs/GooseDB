@@ -80,7 +80,7 @@ pub fn load_existing_metadata_version(
     Ok(Some((ver, path, meta)))
 }
 
-pub(super) fn serialize_iceberg_metadata_json(
+pub(crate) fn serialize_iceberg_metadata_json(
     metadata: &IcebergTableMetadata,
     prior_meta_log: Option<(i64, String)>,
 ) -> exn::Result<Vec<u8>, IoError> {

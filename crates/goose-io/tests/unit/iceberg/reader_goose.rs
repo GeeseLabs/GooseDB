@@ -559,6 +559,7 @@ fn compaction_rewrites_mixed_files_into_goose() {
             goose_io::iceberg::execute_compaction_group(&CompactionGroupTask {
                 table_dir: plan.table_dir.clone(),
                 table_location: plan.table_location.clone(),
+                base_metadata_location: plan.base_metadata_location.clone(),
                 storage_credentials: vec![],
                 base_snapshot_id: plan.base_snapshot_id,
                 group_id: group.group_id,

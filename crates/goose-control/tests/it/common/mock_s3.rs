@@ -47,6 +47,10 @@ pub struct MockS3Server {
     pub bytes_served: AtomicU64,
     pub signed_with_session_token: AtomicUsize,
     pub cas_conflicts_injected: AtomicUsize,
+    pub if_match_requests: AtomicUsize,
+    pub if_match_conflicts: AtomicUsize,
+    pub if_none_match_requests: AtomicUsize,
+    pub if_none_match_conflicts: AtomicUsize,
     pub cas_inject_once: RwLock<Option<(String, Vec<u8>)>>,
     pub expected_session_token: RwLock<String>,
     pub forced_etag: Option<String>,
@@ -406,7 +410,9 @@ async fn handle_s3_conn(
             let if_none_match = headers
                 .get("if-none-match")
                 .is_some_and(|v| v.trim() == "*");
+            let if_match = headers.get("if-match").map(|v| v.trim().to_owned());
             if if_none_match {
+                state.if_none_match_requests.fetch_add(1, Ordering::Relaxed);
                 let injected = {
                     let mut hook = state.cas_inject_once.write().unwrap();
                     if hook.as_ref().is_some_and(|(k, _)| k == &obj_key) {
@@ -422,6 +428,9 @@ async fn handle_s3_conn(
                         .unwrap()
                         .insert(obj_key.clone(), competing_bytes);
                     state.cas_conflicts_injected.fetch_add(1, Ordering::Relaxed);
+                    state
+                        .if_none_match_conflicts
+                        .fetch_add(1, Ordering::Relaxed);
                     let xml = "<Error><Code>PreconditionFailed</Code><Message>Conditional write conflict</Message></Error>";
                     let resp = format!(
                         "HTTP/1.1 412 Precondition Failed\r\nContent-Type: application/xml\r\nContent-Length: {}\r\n\r\n{xml}",
@@ -433,10 +442,27 @@ async fn handle_s3_conn(
                     continue;
                 }
             }
+            if if_match.is_some() {
+                state.if_match_requests.fetch_add(1, Ordering::Relaxed);
+            }
             let conflict = {
                 let mut objs = state.objects.write().unwrap();
                 if if_none_match && objs.contains_key(&obj_key) {
+                    state
+                        .if_none_match_conflicts
+                        .fetch_add(1, Ordering::Relaxed);
                     true
+                } else if let Some(expected_etag) = if_match.as_deref() {
+                    let matched = objs
+                        .get(&obj_key)
+                        .is_some_and(|current| state.etag(current) == expected_etag);
+                    if !matched {
+                        state.if_match_conflicts.fetch_add(1, Ordering::Relaxed);
+                        true
+                    } else {
+                        objs.insert(obj_key.clone(), body.clone());
+                        false
+                    }
                 } else {
                     objs.insert(obj_key.clone(), body.clone());
                     false
@@ -584,6 +610,19 @@ async fn handle_s3_conn(
         }
 
         if method == "GET" {
+            if let Some(expected_etag) = headers.get("if-match").map(|v| v.trim())
+                && expected_etag != etag
+            {
+                let xml = "<Error><Code>PreconditionFailed</Code></Error>";
+                let resp = format!(
+                    "HTTP/1.1 412 Precondition Failed\r\nContent-Type: application/xml\r\nContent-Length: {}\r\n\r\n{xml}",
+                    xml.len()
+                );
+                if sock.write_all(resp.as_bytes()).await.is_err() {
+                    return;
+                }
+                continue;
+            }
             state.get_requests.fetch_add(1, Ordering::Relaxed);
             state.get_log.write().unwrap().push(obj_key.clone());
             state

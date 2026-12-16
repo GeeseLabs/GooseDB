@@ -180,11 +180,22 @@ pub fn execute_compaction_group_location(
         &location,
         effective_creds.clone(),
     )?);
-    let Some((_, _, meta)) = find_latest_metadata_location_in_store(&opendal, &location)? else {
-        return Err(exn::Exn::new(IoError::table_not_found(format!(
-            "No Iceberg table found at '{}'",
-            redact_uri(&location)
-        ))));
+    let (meta_source, meta) = if let Some(meta_loc) = task.base_metadata_location.as_deref() {
+        let obj_store: Arc<dyn crate::ObjectStore> =
+            Arc::clone(&opendal) as Arc<dyn crate::ObjectStore>;
+        (
+            meta_loc,
+            crate::iceberg::metadata::IcebergTableMetadata::load_from_store(&obj_store, meta_loc)?,
+        )
+    } else {
+        let Some((_, _, meta)) = find_latest_metadata_location_in_store(&opendal, &location)?
+        else {
+            return Err(exn::Exn::new(IoError::table_not_found(format!(
+                "No Iceberg table found at '{}'",
+                redact_uri(&location)
+            ))));
+        };
+        (location.as_str(), meta)
     };
     validate_output_spec(&meta, task.partition_spec_id)?;
     let active_schema = meta.current_schema()?.clone();
@@ -196,7 +207,7 @@ pub fn execute_compaction_group_location(
 
     let src = IcebergTableSource::open_location_for_compaction(
         format!("compact_g{}", task.group_id),
-        &location,
+        meta_source,
         task.base_snapshot_id,
         &allowed_keys,
         effective_creds,

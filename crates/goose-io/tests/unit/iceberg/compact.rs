@@ -95,6 +95,7 @@ fn compaction_resolves_unrecorded_size_of_untouched_partition() {
     let outcome = execute_compaction_group(&CompactionGroupTask {
         table_dir: root.to_owned(),
         table_location: None,
+        base_metadata_location: None,
         storage_credentials: vec![],
         base_snapshot_id: plan.base_snapshot_id,
         group_id: group.group_id,

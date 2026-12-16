@@ -743,13 +743,21 @@ impl IcebergTableSource {
             credentials.clone(),
         )?);
         let store = crate::caching::wrap_with_process_cache(opendal.clone());
-        let Some((_, _, metadata)) =
-            crate::iceberg::metadata::find_latest_metadata_location_in_store(&opendal, location)?
-        else {
-            return Err(exn::Exn::new(IoError::table_not_found(format!(
-                "No Iceberg *.metadata.json found under '{}'",
-                crate::redact_uri(location)
-            ))));
+        let metadata = if location.trim_end_matches('/').ends_with(".json") {
+            let obj_store: Arc<dyn ObjectStore> = opendal.clone();
+            IcebergTableMetadata::load_from_store(&obj_store, location)?
+        } else {
+            let Some((_, _, metadata)) =
+                crate::iceberg::metadata::find_latest_metadata_location_in_store(
+                    &opendal, location,
+                )?
+            else {
+                return Err(exn::Exn::new(IoError::table_not_found(format!(
+                    "No Iceberg *.metadata.json found under '{}'",
+                    crate::redact_uri(location)
+                ))));
+            };
+            metadata
         };
         Self::from_metadata_filtered(IcebergOpenContext {
             name,

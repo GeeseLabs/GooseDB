@@ -28,19 +28,24 @@ use std::sync::Arc;
 pub use commit::cleanup_aborted_remote_compaction;
 pub use commit::commit_data_compaction;
 pub use commit::commit_data_compaction_location;
+pub use commit::commit_data_compaction_s3_cas;
 pub use commit::rewrite_manifests;
 pub use commit::rewrite_manifests_location;
+pub use commit::rewrite_manifests_s3_cas;
 pub use execute::execute_compaction_group;
 pub use execute::execute_compaction_group_location;
 pub use execute::execute_managed_compaction_group;
 use goose_ir::ScalarValue;
 pub use maintenance::expire_snapshots;
 pub use maintenance::expire_snapshots_location;
+pub use maintenance::expire_snapshots_s3_cas;
 pub(crate) use maintenance::purge_files;
 pub use maintenance::remove_orphan_files;
 pub use maintenance::remove_orphan_files_location;
+pub use maintenance::remove_orphan_files_s3_cas;
 pub use plan::plan_data_compaction;
 pub use plan::plan_data_compaction_location;
+pub use plan::plan_data_compaction_s3_cas;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -71,11 +76,14 @@ use crate::iceberg::reader::TrackedFile;
 use crate::iceberg::reader::data_file_key;
 use crate::iceberg::reader::eq_delete_applies;
 use crate::iceberg::reader::pos_delete_applies;
+use crate::iceberg::s3_cas_catalog::S3CasCatalogAdapter;
+use crate::iceberg::s3_cas_catalog::S3CasTableTarget;
 use crate::iceberg::writer::CommitArtifacts;
 use crate::iceberg::writer::allocate_snapshot_id;
 use crate::iceberg::writer::compute_partition_summaries;
 use crate::iceberg::writer::current_timestamp_ms;
 use crate::iceberg::writer::load_existing_metadata_version;
+use crate::iceberg::writer::serialize_iceberg_metadata_json;
 use crate::iceberg::writer::write_metadata_and_hint;
 use crate::iceberg::writer::write_remote_metadata_and_hint;
 use crate::object_store::ObjectStore;
@@ -139,6 +147,7 @@ pub struct DataCompactionPlan {
     pub table_dir: PathBuf,
     /// Unified location URI (remote `s3://`/`gs://`/`az://` or local path).
     pub table_location: Option<String>,
+    pub base_metadata_location: Option<String>,
     pub base_snapshot_id: i64,
     pub base_metadata_version: u64,
     pub format_version: u8,
@@ -163,6 +172,8 @@ pub struct CompactionGroupTask {
     pub table_dir: PathBuf,
     #[serde(default)]
     pub table_location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_metadata_location: Option<String>,
     #[serde(default)]
     pub storage_credentials: Vec<goose_vector::WireGrantEntry>,
     pub base_snapshot_id: i64,
@@ -493,6 +504,7 @@ pub(super) enum CompactBackend {
         base_uri: String,
         store: Arc<OpenDalObjectStore>,
         obj_store: Arc<dyn ObjectStore>,
+        s3_cas: Option<(S3CasTableTarget, StorageCredentials)>,
     },
 }
 
@@ -501,6 +513,7 @@ pub(super) struct LoadedTable {
     pub(super) prev_meta_uri: String,
     pub(super) prev_meta_ts: i64,
     pub(super) metadata: IcebergTableMetadata,
+    pub(super) s3_cas_etag: Option<String>,
 }
 
 fn validate_maintenance_version(metadata: &IcebergTableMetadata) -> exn::Result<(), IoError> {
@@ -558,6 +571,26 @@ impl CompactBackend {
             base_uri,
             store,
             obj_store,
+            s3_cas: None,
+        })
+    }
+
+    pub(super) fn from_s3_cas(
+        location: &str,
+        target: &S3CasTableTarget,
+        credentials: &StorageCredentials,
+    ) -> exn::Result<Self, IoError> {
+        let base_uri = location.trim_end_matches('/').to_owned();
+        let store = Arc::new(OpenDalObjectStore::from_uri(
+            &base_uri,
+            credentials.clone(),
+        )?);
+        let obj_store: Arc<dyn ObjectStore> = Arc::clone(&store) as Arc<dyn ObjectStore>;
+        Ok(Self::Remote {
+            base_uri,
+            store,
+            obj_store,
+            s3_cas: Some((target.clone(), credentials.clone())),
         })
     }
 
@@ -569,7 +602,7 @@ impl CompactBackend {
     }
 
     pub(super) fn load_metadata(&self, missing_prefix: &str) -> exn::Result<LoadedTable, IoError> {
-        let (prev_ver, prev_meta_uri, metadata) = match self {
+        let (prev_ver, prev_meta_uri, metadata, s3_cas_etag) = match self {
             Self::Local(table_dir) => {
                 validate_maintenance_layout(table_dir)?;
                 let Some((prev_ver, prev_meta_path, metadata)) =
@@ -580,13 +613,42 @@ impl CompactBackend {
                         table_dir.display()
                     ))));
                 };
-                (prev_ver, path_to_file_uri(&prev_meta_path)?, metadata)
+                (prev_ver, path_to_file_uri(&prev_meta_path)?, metadata, None)
+            }
+            Self::Remote {
+                base_uri,
+                s3_cas: Some((target, creds)),
+                ..
+            } => {
+                let catalog = S3CasCatalogAdapter::open(&target.warehouse, creds.clone())?;
+                let loaded = catalog
+                    .load_table(&target.namespace, &target.name)?
+                    .ok_or_else(|| {
+                        IoError::table_not_found(format!(
+                            "{missing_prefix} at '{}'",
+                            redact_uri(base_uri)
+                        ))
+                    })?;
+                let meta = catalog.load_goose_metadata(&loaded.pointer.metadata_location)?;
+                (
+                    loaded.pointer.metadata_version,
+                    loaded.pointer.metadata_location,
+                    meta,
+                    Some(loaded.etag),
+                )
             }
             Self::Remote {
                 base_uri, store, ..
-            } => find_latest_metadata_location_in_store(store, base_uri)?.ok_or_else(|| {
-                IoError::table_not_found(format!("{missing_prefix} at '{}'", redact_uri(base_uri)))
-            })?,
+            } => {
+                let (ver, uri, meta) = find_latest_metadata_location_in_store(store, base_uri)?
+                    .ok_or_else(|| {
+                        IoError::table_not_found(format!(
+                            "{missing_prefix} at '{}'",
+                            redact_uri(base_uri)
+                        ))
+                    })?;
+                (ver, uri, meta, None)
+            }
         };
         validate_maintenance_version(&metadata)?;
         Ok(LoadedTable {
@@ -594,7 +656,24 @@ impl CompactBackend {
             prev_meta_uri,
             prev_meta_ts: metadata.last_updated_ms,
             metadata,
+            s3_cas_etag,
         })
+    }
+
+    pub(super) fn publish_s3_cas_metadata(
+        target: &S3CasTableTarget,
+        credentials: &StorageCredentials,
+        expected_etag: &str,
+        metadata: &IcebergTableMetadata,
+        prior_log: Option<(i64, String)>,
+    ) -> exn::Result<(), IoError> {
+        let bytes = serialize_iceberg_metadata_json(metadata, prior_log)?;
+        let parsed = goose_iceberg_spec::TableMetadata::parse(&bytes).map_err(|e| {
+            IoError::data_corruption(format!("Invalid Iceberg metadata for S3-CAS commit: {e}"))
+        })?;
+        let catalog = S3CasCatalogAdapter::open(&target.warehouse, credentials.clone())?;
+        catalog.commit_table(&target.namespace, &target.name, expected_etag, &parsed)?;
+        Ok(())
     }
 
     pub(super) fn normalize_local_location(
@@ -884,6 +963,7 @@ pub(super) enum ManifestWriteGuard<'a> {
     Remote {
         store: Arc<OpenDalObjectStore>,
         artifacts: RemoteCommitArtifacts,
+        s3_cas: Option<(S3CasTableTarget, StorageCredentials, String)>,
     },
 }
 
@@ -895,8 +975,16 @@ impl<'a> ManifestWriteGuard<'a> {
         }
     }
 
-    pub(super) fn remote(store: Arc<OpenDalObjectStore>, artifacts: RemoteCommitArtifacts) -> Self {
-        Self::Remote { store, artifacts }
+    pub(super) fn remote(
+        store: Arc<OpenDalObjectStore>,
+        artifacts: RemoteCommitArtifacts,
+        s3_cas: Option<(S3CasTableTarget, StorageCredentials, String)>,
+    ) -> Self {
+        Self::Remote {
+            store,
+            artifacts,
+            s3_cas,
+        }
     }
 
     pub(super) fn track_remote_uri(&mut self, uri: String) {
@@ -944,7 +1032,9 @@ impl<'a> ManifestWriteGuard<'a> {
                     })?
                     .len() as i64
             }
-            Self::Remote { store, artifacts } => {
+            Self::Remote {
+                store, artifacts, ..
+            } => {
                 let bytes = write_manifest_file_to_bytes_with_partition_schema(
                     ctx.active_schema,
                     partition_schema,
@@ -988,7 +1078,9 @@ impl<'a> ManifestWriteGuard<'a> {
                     ids.next_seq,
                 )?;
             }
-            Self::Remote { store, artifacts } => {
+            Self::Remote {
+                store, artifacts, ..
+            } => {
                 let ml_bytes = write_manifest_list_to_bytes(
                     entries,
                     ids.eff_ver,
@@ -1028,16 +1120,37 @@ impl<'a> ManifestWriteGuard<'a> {
                 artifacts.paths.clear();
                 Ok(())
             }
-            Self::Remote { store, artifacts } => {
-                write_remote_metadata_and_hint(
-                    store,
-                    &metadata.location,
-                    metadata,
-                    next_ver,
-                    prior_log,
-                    Some(artifacts),
-                )?;
-                Ok(())
+            Self::Remote {
+                store,
+                artifacts,
+                s3_cas,
+            } => {
+                if let Some((target, creds, etag)) = s3_cas {
+                    let result = CompactBackend::publish_s3_cas_metadata(
+                        target, creds, etag, metadata, prior_log,
+                    );
+                    match result {
+                        Ok(()) => {
+                            artifacts.keys.clear();
+                            Ok(())
+                        }
+                        Err(err) if err.code == goose_ir::ErrorCode::CasConflict => Err(err),
+                        Err(err) => {
+                            artifacts.keys.clear();
+                            Err(err)
+                        }
+                    }
+                } else {
+                    write_remote_metadata_and_hint(
+                        store,
+                        &metadata.location,
+                        metadata,
+                        next_ver,
+                        prior_log,
+                        Some(artifacts),
+                    )?;
+                    Ok(())
+                }
             }
         }
     }

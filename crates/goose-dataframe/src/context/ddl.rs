@@ -627,6 +627,41 @@ impl SessionContext {
                 "Cannot modify a read-only mounted table"
             ));
         }
+        if mount.kind == goose_io::mounts::MountKind::IcebergS3 {
+            let credentials = self
+                .mount_credentials(mount, &mount.source)
+                .map_err(DataFrameError::from_io)?;
+            let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+                &mount.source,
+                credentials,
+            )
+            .map_err(DataFrameError::from_io)?;
+            let id = super::runtime::directory_table_id(namespace, table);
+            let Some(loaded) = catalog
+                .load_table(&id.namespace, &id.name)
+                .map_err(DataFrameError::from_io)?
+            else {
+                return Ok(None);
+            };
+            let table_loc = loaded
+                .metadata
+                .json()
+                .get("location")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&mount.source)
+                .to_owned();
+            catalog
+                .drop_table(&id.namespace, &id.name, purge)
+                .map_err(DataFrameError::from_io)?;
+            self.unregister_sinks_at(|path| goose_io::same_storage_location(path, &table_loc));
+            self.clear_adhoc_sources();
+            self.storage_committed(&table_loc);
+            return Ok(Some(if purge {
+                format!("Dropped and purged table '{name}'")
+            } else {
+                format!("Dropped table '{name}'")
+            }));
+        }
         if mount.kind != goose_io::mounts::MountKind::Directory {
             return Ok(None);
         }
@@ -761,8 +796,11 @@ impl SessionContext {
             TableStorageOwnership::Directory { location } => {
                 self.validate_sink_path(location, true)?;
                 for mount in self.runtime.mounts().iter() {
-                    if mount.kind == goose_io::mounts::MountKind::IcebergDirectory
-                        && location_within_directory(location, &mount.source)
+                    if matches!(
+                        mount.kind,
+                        goose_io::mounts::MountKind::IcebergDirectory
+                            | goose_io::mounts::MountKind::IcebergS3
+                    ) && location_within_directory(location, &mount.source)
                     {
                         exn::bail!(DataFrameError::invalid_sql(format!(
                             "Refusing to PURGE table '{name}' at a mount or namespace root"

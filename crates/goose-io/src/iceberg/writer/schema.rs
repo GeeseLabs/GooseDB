@@ -182,6 +182,8 @@ pub(super) fn evolve_overwrite_schema(
         if let Some(prior) = matched {
             field.id = prior.id;
             field.field_type = prior.field_type.clone();
+            // Iceberg schema evolution forbids tightening an optional field to required.
+            field.required &= prior.required;
         } else {
             updated.last_column_id = updated
                 .last_column_id

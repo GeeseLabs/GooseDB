@@ -1012,6 +1012,7 @@ fn reader_handles_equality_deletes_and_pos_deletes_with_extra_columns() {
         let task = goose_io::CompactionGroupTask {
             table_dir: dir.clone(),
             table_location: None,
+            base_metadata_location: None,
             storage_credentials: Vec::new(),
             base_snapshot_id: plan.base_snapshot_id,
             group_id: g.group_id,

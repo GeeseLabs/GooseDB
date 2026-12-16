@@ -190,6 +190,7 @@ pub struct OptimizeLocation {
     pub location: String,
     pub format: SinkFormat,
     pub credentials: StorageCredentials,
+    pub s3_cas_catalog: Option<goose_io::iceberg::s3_cas_catalog::S3CasTableTarget>,
 }
 
 impl SessionContext {
@@ -226,6 +227,7 @@ impl SessionContext {
             credentials,
             location,
             format: SinkFormat::Iceberg,
+            s3_cas_catalog: None,
         })
     }
 
@@ -235,11 +237,48 @@ impl SessionContext {
         kind: OptimizeKind,
     ) -> exn::Result<Option<OptimizeLocation>, DataFrameError> {
         let io = DataFrameError::from_io;
-        if let Some((mount, _, _)) = self.runtime_mount_for_table(name) {
+        if let Some((mount, namespace, table)) = self.runtime_mount_for_table(name) {
             if mount.read_only {
                 exn::bail!(DataFrameError::invalid_sql(
                     "Cannot optimize a read-only mount"
                 ));
+            }
+            if mount.kind == MountKind::IcebergS3 {
+                if kind == OptimizeKind::Database {
+                    exn::bail!(DataFrameError::invalid_sql(
+                        "OPTIMIZE DATABASE is no longer supported; use OPTIMIZE on an Iceberg table"
+                    ));
+                }
+                let credentials = self.mount_credentials(mount, &mount.source).map_err(io)?;
+                let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+                    &mount.source,
+                    credentials.clone(),
+                )
+                .map_err(io)?;
+                let id = super::runtime::directory_table_id(namespace, table);
+                let Some(loaded) = catalog.load_table(&id.namespace, &id.name).map_err(io)? else {
+                    return Ok(None);
+                };
+                let location = loaded
+                    .metadata
+                    .json()
+                    .get("location")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim_end_matches('/').to_owned())
+                    .ok_or_else(|| {
+                        DataFrameError::invalid_sql("Iceberg S3 table metadata missing location")
+                    })?;
+                self.validate_write_location(&location)?;
+                return Ok(Some(OptimizeLocation {
+                    location,
+                    format: SinkFormat::Iceberg,
+                    credentials,
+                    s3_cas_catalog: Some(goose_io::iceberg::s3_cas_catalog::S3CasTableTarget {
+                        warehouse: catalog.warehouse().to_owned(),
+                        namespace: id.namespace,
+                        name: id.name,
+                    }),
+                }));
             }
             if matches!(
                 mount.kind,
@@ -302,6 +341,7 @@ impl SessionContext {
             location,
             format: SinkFormat::Iceberg,
             credentials: grants,
+            s3_cas_catalog: None,
         }))
     }
 
@@ -440,9 +480,13 @@ pub fn execute_optimize_target_with_cancel(
         ));
     }
     let mut counts = MaintenanceCounts::default();
+    let s3_cas = target.s3_cas_catalog.as_ref();
     if options.data {
-        let plan =
-            plan_data_compaction_location(location, &options.data_config, creds).map_err(io)?;
+        let plan = if let Some(cas) = s3_cas {
+            plan_data_compaction_s3_cas(location, cas, &options.data_config, creds).map_err(io)?
+        } else {
+            plan_data_compaction_location(location, &options.data_config, creds).map_err(io)?
+        };
         counts.files_before =
             (plan.total_data_files_before + plan.total_delete_files_before) as u64;
         counts.files_after = counts.files_before;
@@ -457,6 +501,7 @@ pub fn execute_optimize_target_with_cancel(
             }
             let (report, _, workers_used) = execute_data_compaction_with_cancel(
                 &plan,
+                s3_cas,
                 &config,
                 worker_addrs,
                 local_threads,
@@ -475,8 +520,13 @@ pub fn execute_optimize_target_with_cancel(
         return cancelled_maintenance(counts);
     }
     if options.manifests && !options.dry_run {
-        let report = rewrite_manifests_location(location, DEFAULT_COMPACT_MANIFEST_BYTES, creds)
-            .map_err(io)?;
+        let report = if let Some(cas) = s3_cas {
+            rewrite_manifests_s3_cas(location, cas, DEFAULT_COMPACT_MANIFEST_BYTES, creds)
+                .map_err(io)?
+        } else {
+            rewrite_manifests_location(location, DEFAULT_COMPACT_MANIFEST_BYTES, creds)
+                .map_err(io)?
+        };
         counts.files_before += report.manifests_before as u64;
         counts.files_after += report.manifests_after as u64;
         counts.committed |= report.committed;
@@ -494,8 +544,12 @@ pub fn execute_optimize_target_with_cancel(
         return cancelled_maintenance(counts);
     }
     if options.expire_snapshots && !options.dry_run {
-        let report =
-            expire_snapshots_location(location, options.retain_last, cutoff, creds).map_err(io)?;
+        let report = if let Some(cas) = s3_cas {
+            expire_snapshots_s3_cas(location, cas, options.retain_last, cutoff, creds)
+                .map_err(io)?
+        } else {
+            expire_snapshots_location(location, options.retain_last, cutoff, creds).map_err(io)?
+        };
         counts.files_before += report.files_deleted as u64;
         counts.bytes_before += report.bytes_freed;
         counts.committed |= report.snapshots_expired != 0;
@@ -505,8 +559,11 @@ pub fn execute_optimize_target_with_cancel(
         return cancelled_maintenance(counts);
     }
     if options.remove_orphans {
-        let report =
-            remove_orphan_files_location(location, cutoff, options.dry_run, creds).map_err(io)?;
+        let report = if let Some(cas) = s3_cas {
+            remove_orphan_files_s3_cas(location, cas, cutoff, options.dry_run, creds).map_err(io)?
+        } else {
+            remove_orphan_files_location(location, cutoff, options.dry_run, creds).map_err(io)?
+        };
         counts.files_before += report.orphan_files_found as u64;
         counts.files_after += report
             .orphan_files_found
@@ -558,6 +615,7 @@ impl Drop for RemoteCompactionCleanup<'_> {
 
 fn execute_data_compaction_with_cancel(
     plan: &DataCompactionPlan,
+    s3_cas: Option<&goose_io::iceberg::s3_cas_catalog::S3CasTableTarget>,
     config: &DataCompactionConfig,
     worker_addrs: &[String],
     local_threads: usize,
@@ -567,11 +625,12 @@ fn execute_data_compaction_with_cancel(
     use goose_io::iceberg::*;
     let io = DistributedError::from_io;
     if plan.groups.is_empty() {
-        return Ok((
-            commit_data_compaction_location(plan, Vec::new(), credentials).map_err(io)?,
-            false,
-            0,
-        ));
+        let report = if let Some(cas) = s3_cas {
+            commit_data_compaction_s3_cas(plan, cas, Vec::new(), credentials).map_err(io)?
+        } else {
+            commit_data_compaction_location(plan, Vec::new(), credentials).map_err(io)?
+        };
+        return Ok((report, false, 0));
     }
     let remote_location = plan
         .table_location
@@ -617,6 +676,7 @@ fn execute_data_compaction_with_cancel(
             let task = CompactionGroupTask {
                 table_dir: plan.table_dir.clone(),
                 table_location: plan.table_location.clone(),
+                base_metadata_location: plan.base_metadata_location.clone(),
                 storage_credentials: wire_creds.clone(),
                 base_snapshot_id: plan.base_snapshot_id,
                 group_id: group.group_id,
@@ -672,7 +732,12 @@ fn execute_data_compaction_with_cancel(
         } else {
             0
         };
-        commit_data_compaction_location(plan, outcomes, credentials)
+        let commit_result = if let Some(cas) = s3_cas {
+            commit_data_compaction_s3_cas(plan, cas, outcomes, credentials)
+        } else {
+            commit_data_compaction_location(plan, outcomes, credentials)
+        };
+        commit_result
             .map_err(io)
             .map(|report| (report, distributed, used))
     };

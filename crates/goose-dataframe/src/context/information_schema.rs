@@ -224,6 +224,17 @@ impl SessionContext {
                             .map(|t| t.identifier.namespace.join("."))
                             .collect()
                     }
+                    MountKind::IcebergS3 => {
+                        let catalog = goose_io::iceberg::s3_cas_catalog::S3CasCatalogAdapter::open(
+                            &mount.source,
+                            self.mount_credentials(mount, &mount.source)?,
+                        )?;
+                        catalog
+                            .list_all_namespaces()?
+                            .into_iter()
+                            .map(|parts| parts.join("."))
+                            .collect()
+                    }
                     MountKind::IcebergRest => {
                         let client =
                             mount.rest_client_for(self.runtime.secrets(), self.caller.as_ref())?;

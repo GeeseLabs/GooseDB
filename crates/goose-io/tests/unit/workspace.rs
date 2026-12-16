@@ -517,7 +517,7 @@ fn draft_schema_is_closed_and_all_references_resolve() {
             .as_array()
             .unwrap()
             .len(),
-        7
+        8
     );
     assert_eq!(
         schema["$defs"]["ProfileOverlay"]["additionalProperties"],
