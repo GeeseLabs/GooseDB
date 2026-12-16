@@ -22,7 +22,7 @@ use bytes::Bytes;
 use goose_format::MAGIC;
 use goose_format::WriteOptions;
 use goose_format::catalog::SortKey;
-use goose_format::file::DATA_START_V3;
+use goose_format::file::DATA_START;
 use goose_format::file::DEFAULT_TAIL_READ_BYTES;
 use goose_format::file::FILE_HEADER_BYTES;
 use goose_format::file::FILE_TRAILER_BYTES;
@@ -148,7 +148,7 @@ fn make_batch(schema: &Schema, start: i64, len: usize) -> RowVector {
     RowVector::new(Arc::new(schema.clone()), cols).unwrap()
 }
 
-fn write_sample_v3(rows: usize, target_stripe_rows: usize) -> Vec<u8> {
+fn write_sample(rows: usize, target_stripe_rows: usize) -> Vec<u8> {
     let schema = sample_schema();
     let opts = WriteOptions {
         stripe_rows: Some(target_stripe_rows),
@@ -188,7 +188,7 @@ fn write_sample_v3(rows: usize, target_stripe_rows: usize) -> Vec<u8> {
 
 #[test]
 fn empty_table_round_trip() {
-    let bytes = write_sample_v3(0, 64);
+    let bytes = write_sample(0, 64);
     assert!(bytes.len() as u64 >= (FILE_HEADER_BYTES + FILE_TRAILER_BYTES) as u64);
     assert_eq!(&bytes[0..8], MAGIC);
 
@@ -197,7 +197,7 @@ fn empty_table_round_trip() {
 
     let view = GooseFileView::open_bytes(&bytes).unwrap();
     assert_eq!(view.trailer.version, FILE_VERSION);
-    assert_eq!(view.trailer.footer_offset, DATA_START_V3);
+    assert_eq!(view.trailer.footer_offset, DATA_START);
     assert_eq!(view.trailer.footer_codec, FOOTER_CODEC_NONE);
     assert_eq!(view.total_rows, 0);
     assert_eq!(view.num_stripes(), 0);
@@ -222,7 +222,7 @@ fn empty_table_round_trip() {
 #[test]
 fn multi_stripe_all_types_round_trip_and_page_decode() {
     let total_rows = 200;
-    let bytes = write_sample_v3(total_rows, 64);
+    let bytes = write_sample(total_rows, 64);
     let view = GooseFileView::open_bytes(&bytes).unwrap();
     assert_eq!(view.total_rows, total_rows as u64);
     assert!(
@@ -234,11 +234,11 @@ fn multi_stripe_all_types_round_trip_and_page_decode() {
     assert_eq!(view.sort_keys[0].field_id, 2);
     view.validate_all_stripes().unwrap();
 
-    // Verify stripe 0 begins right at or after DATA_START_V3 (12), never wasting 160B v2 roots.
+    // Verify stripe 0 begins right at or after DATA_START (12), never wasting 160B v2 roots.
     let s0 = view.stripe(0).unwrap();
     let c0_meta = s0.column(0).unwrap().paged_meta().unwrap();
     assert!(
-        c0_meta.data_offset >= DATA_START_V3 && c0_meta.data_offset < 160,
+        c0_meta.data_offset >= DATA_START && c0_meta.data_offset < 160,
         "expected v3 stripe 0 data near offset 12, got {}",
         c0_meta.data_offset
     );
@@ -319,7 +319,7 @@ fn multi_stripe_all_types_round_trip_and_page_decode() {
 
 #[test]
 fn open_from_tail_one_get_and_two_get_paths() {
-    let bytes = write_sample_v3(180, 64);
+    let bytes = write_sample(180, 64);
     let file_len = bytes.len() as u64;
 
     // 1-GET path: 64 KiB tail window covers the entire footer.
@@ -424,7 +424,7 @@ fn large_footer_uses_lz4_and_round_trips() {
 
 #[test]
 fn trailer_and_header_fail_closed_validation_matrix() {
-    let valid = write_sample_v3(32, 32);
+    let valid = write_sample(32, 32);
     let len = valid.len() as u64;
 
     // 1. File too small (< 68 bytes).
@@ -608,7 +608,7 @@ fn trailer_and_header_fail_closed_validation_matrix() {
 
 #[test]
 fn truncation_and_bit_flip_fuzz_never_panics() {
-    let valid = write_sample_v3(64, 32);
+    let valid = write_sample(64, 32);
     let view = GooseFileView::open_bytes(&valid).unwrap();
     let f_start = view.trailer.footer_offset as usize;
     let t_start = valid.len() - FILE_TRAILER_BYTES;
@@ -643,4 +643,71 @@ fn truncation_and_bit_flip_fuzz_never_panics() {
             let _ = v.validate_all_stripes();
         }
     }
+}
+
+#[test]
+fn large_page_rows_fsst_sub_blocks_stay_compressed() {
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "comment",
+        DataType::Utf8,
+        false,
+    )]));
+    let rows = 32_768usize;
+    let phrases = [
+        "carefully slyly ironic packages wake quickly around the ",
+        "furiously regular deposits haggle boldly across special ",
+        "blithely pending accounts sleep silently along express ",
+        "quietly unusual instructions boost swiftly beside bold ",
+    ];
+    let strings: Vec<ScalarValue> = (0..rows)
+        .map(|i| ScalarValue::Utf8(format!("{}{:06}", phrases[i % phrases.len()], i)))
+        .collect();
+    let raw_bytes: usize = strings
+        .iter()
+        .map(|s| match s {
+            ScalarValue::Utf8(v) => v.len(),
+            _ => 0,
+        })
+        .sum();
+    let batch = RowVector::new(
+        Arc::clone(&schema),
+        vec![Vector::from_scalars(&DataType::Utf8, &strings).unwrap()],
+    )
+    .unwrap();
+
+    let encode = |page_rows: usize| {
+        let mut writer = GooseFileWriter::new(
+            Cursor::new(Vec::new()),
+            &schema,
+            WriteOptions {
+                page_rows: Some(page_rows),
+                ..Default::default()
+            },
+            Vec::new(),
+            BTreeMap::new(),
+        )
+        .unwrap();
+        writer.write_batch(&batch).unwrap();
+        let (cursor, receipt) = writer.finish().unwrap();
+        assert_eq!(receipt.rows, rows as u64);
+        cursor.into_inner()
+    };
+
+    let bytes_4k = encode(4_096);
+    let bytes_64k = encode(65_536);
+    assert!(
+        bytes_64k.len() * 2 < raw_bytes,
+        "expected 64K sub-block page to stay compressed: {} vs raw {}",
+        bytes_64k.len(),
+        raw_bytes
+    );
+    assert!(
+        bytes_64k.len() <= bytes_4k.len() * 115 / 100,
+        "64K page regressed sharply vs 4K: 64K={} vs 4K={}",
+        bytes_64k.len(),
+        bytes_4k.len()
+    );
+    let view = GooseFileView::open_bytes(&bytes_64k).unwrap();
+    view.validate_all_stripes().unwrap();
+    assert_eq!(view.options.page_rows, Some(65_536));
 }

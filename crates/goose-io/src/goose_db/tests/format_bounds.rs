@@ -422,7 +422,7 @@ fn overlapping_stripes_report_true_bounds_and_corrupt_lz4_trailer_never_overflow
     // 1. Corrupt LZ4 trailer with `footer_uncomp_len = u32::MAX` must return DataCorruption (no
     //    overflow!).
     let bad_trailer = FileTrailer {
-        footer_offset: DATA_START_V3,
+        footer_offset: DATA_START,
         footer_comp_len: 16,
         footer_uncomp_len: u32::MAX,
         footer_crc32: 0,
@@ -432,7 +432,7 @@ fn overlapping_stripes_report_true_bounds_and_corrupt_lz4_trailer_never_overflow
         ro_compat_features: 0,
     };
     let encoded = bad_trailer.encode();
-    let file_len = DATA_START_V3 + 16 + FILE_TRAILER_BYTES as u64;
+    let file_len = DATA_START + 16 + FILE_TRAILER_BYTES as u64;
     assert_eq!(
         FileTrailer::decode(&encoded, file_len).unwrap_err().code,
         ErrorCode::DataCorruption

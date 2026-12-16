@@ -348,6 +348,8 @@ pub struct SinkOptions {
     pub max_file_size_bytes: Option<u64>,
     #[rkyv(with = rkyv::with::Map<crate::rkyv_ext::UsizeAsU64>)]
     pub row_group_rows: Option<usize>,
+    #[rkyv(with = rkyv::with::Map<crate::rkyv_ext::UsizeAsU64>)]
+    pub page_rows: Option<usize>,
     pub compression: Option<String>,
     #[rkyv(with = crate::rkyv_ext::UniqueBTreeMap)]
     pub column_options: BTreeMap<String, ColumnWriteOptions>,
@@ -387,6 +389,11 @@ impl SinkOptions {
 
     pub fn with_row_group_rows(mut self, rows: usize) -> Self {
         self.row_group_rows = Some(rows);
+        self
+    }
+
+    pub fn with_page_rows(mut self, rows: usize) -> Self {
+        self.page_rows = Some(rows);
         self
     }
 
@@ -455,6 +462,14 @@ impl SinkOptions {
     }
 
     pub fn validate_format_options(&self, format: &SinkFormat) -> Result<(), IrError> {
+        if self.page_rows.is_some()
+            && !matches!(format, SinkFormat::Goose | SinkFormat::Iceberg)
+            && format.custom_driver().is_none()
+        {
+            return Err(IrError::invalid_sql(
+                "Option 'page_rows' is only supported for FORMAT GOOSE or ICEBERG",
+            ));
+        }
         if self.format_options.is_empty() {
             return Ok(());
         }

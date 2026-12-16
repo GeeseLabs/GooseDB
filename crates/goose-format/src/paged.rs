@@ -56,7 +56,7 @@ pub use self::index::PageMinMax;
 pub use self::index::SubBlockEntry;
 pub use self::pruning::page_pruned_by_predicates;
 pub use self::zstd_dict::write_zstd_dict_utf8_column;
-use super::DATA_START;
+use super::file::DATA_START;
 use super::stripe;
 use super::stripe::BlockSpan;
 use crate::IoError;

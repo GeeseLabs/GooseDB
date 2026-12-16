@@ -628,13 +628,22 @@ pub fn write_bytes_column<'a>(
                     },
                     &mut raw,
                 );
+                // Sub-blocks store plain bytes rather than FSST-coded symbols; when the stripe
+                // selected FSST without an outer codec, compress each sub-block with Zstd so
+                // large pages (`page_rows >= 64K`) never silently drop string compression.
+                let sub_codec =
+                    if chosen_enc == PageEncoding::Fsst && chosen_codec == PageCodec::None {
+                        PageCodec::Zstd
+                    } else {
+                        chosen_codec
+                    };
                 let compressed =
-                    compress_page(&raw, chosen_codec, sink.zstd_level, zstd_dict.as_deref())?;
+                    compress_page(&raw, sub_codec, sink.zstd_level, zstd_dict.as_deref())?;
                 let (final_bytes, final_codec) =
-                    if chosen_codec != PageCodec::None && compressed.len() >= raw.len() {
+                    if sub_codec != PageCodec::None && compressed.len() >= raw.len() {
                         (raw.as_slice(), PageCodec::None)
                     } else {
-                        (compressed.as_slice(), chosen_codec)
+                        (compressed.as_slice(), sub_codec)
                     };
                 let sb_crc = crc32fast::hash(final_bytes);
                 page_hasher.update(final_bytes);
