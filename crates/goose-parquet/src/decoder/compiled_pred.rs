@@ -12,9 +12,30 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::hash::Hash;
+
 use goose_vector::runtime_filter::ExactBitset;
 
 use super::*;
+
+fn eval_inset_targets<T: Copy + Eq + Hash>(
+    len: usize,
+    active_bm: Option<&Bitmap>,
+    nulls_bm: Option<&Bitmap>,
+    targets: Vec<T>,
+    mut get: impl FnMut(usize) -> T,
+) -> SelectivityVector {
+    if targets.is_empty() {
+        return SelectivityVector::empty(len);
+    }
+    let bm = if targets.len() <= 8 {
+        eval_words_mask(len, active_bm, nulls_bm, |i| targets.contains(&get(i)))
+    } else {
+        let set: TableSet<T> = targets.into_iter().collect();
+        eval_words_mask(len, active_bm, nulls_bm, |i| set.contains(&get(i)))
+    };
+    SelectivityVector::from_bitmap(bm)
+}
 
 pub(super) fn eval_inset_fast(
     vals: &[ScalarValue],
@@ -44,76 +65,40 @@ pub(super) fn eval_inset_fast(
                     _ => return Ok(None),
                 }
             }
-            if targets.is_empty() {
-                return Ok(Some(SelectivityVector::empty(len)));
-            }
             let vs = views.as_slice();
-            let bm = if targets.len() <= 8 {
-                eval_words_mask(len, active_bm, nulls.as_ref(), |i| {
-                    let s = vs[i].as_str(buffers);
-                    targets.contains(&s)
-                })
-            } else {
-                let set: TableSet<&str> = targets.into_iter().collect();
-                eval_words_mask(len, active_bm, nulls.as_ref(), |i| {
-                    set.contains(vs[i].as_str(buffers))
-                })
-            };
-            Ok(Some(SelectivityVector::from_bitmap(bm)))
+            Ok(Some(eval_inset_targets(
+                len,
+                active_bm,
+                nulls.as_ref(),
+                targets,
+                |i| vs[i].as_str(buffers),
+            )))
         }
         FlatVector::Int32 { values, nulls } | FlatVector::Date32 { values, nulls } => {
-            let mut targets: Vec<i32> = Vec::with_capacity(vals.len());
-            for sv in vals {
-                match sv {
-                    ScalarValue::Int32(x) | ScalarValue::Date32(x) => targets.push(*x),
-                    ScalarValue::Int64(x) => {
-                        if let Ok(x32) = i32::try_from(*x) {
-                            targets.push(x32);
-                        }
-                    }
-                    ScalarValue::Null(_) => {}
-                    _ => return Ok(None),
-                }
-            }
-            if targets.is_empty() {
-                return Ok(Some(SelectivityVector::empty(len)));
-            }
-            let slice = values.as_slice();
-            let bm = if targets.len() <= 8 {
-                eval_words_mask(len, active_bm, nulls.as_ref(), |i| {
-                    let v = slice[i];
-                    targets.contains(&v)
-                })
-            } else {
-                let set: TableSet<i32> = targets.into_iter().collect();
-                eval_words_mask(len, active_bm, nulls.as_ref(), |i| set.contains(&slice[i]))
+            let Some(targets) = collect_int_set::<i32>(vals) else {
+                return Ok(None);
             };
-            Ok(Some(SelectivityVector::from_bitmap(bm)))
+            let slice = values.as_slice();
+            Ok(Some(eval_inset_targets(
+                len,
+                active_bm,
+                nulls.as_ref(),
+                targets,
+                |i| slice[i],
+            )))
         }
         FlatVector::Int64 { values, nulls } | FlatVector::TimestampMicros { values, nulls } => {
-            let mut targets: Vec<i64> = Vec::with_capacity(vals.len());
-            for sv in vals {
-                match sv {
-                    ScalarValue::Int64(x) | ScalarValue::TimestampMicros(x) => targets.push(*x),
-                    ScalarValue::Int32(x) | ScalarValue::Date32(x) => targets.push(*x as i64),
-                    ScalarValue::Null(_) => {}
-                    _ => return Ok(None),
-                }
-            }
-            if targets.is_empty() {
-                return Ok(Some(SelectivityVector::empty(len)));
-            }
-            let slice = values.as_slice();
-            let bm = if targets.len() <= 8 {
-                eval_words_mask(len, active_bm, nulls.as_ref(), |i| {
-                    let v = slice[i];
-                    targets.contains(&v)
-                })
-            } else {
-                let set: TableSet<i64> = targets.into_iter().collect();
-                eval_words_mask(len, active_bm, nulls.as_ref(), |i| set.contains(&slice[i]))
+            let Some(targets) = collect_int_set::<i64>(vals) else {
+                return Ok(None);
             };
-            Ok(Some(SelectivityVector::from_bitmap(bm)))
+            let slice = values.as_slice();
+            Ok(Some(eval_inset_targets(
+                len,
+                active_bm,
+                nulls.as_ref(),
+                targets,
+                |i| slice[i],
+            )))
         }
         _ => Ok(None),
     }
@@ -213,15 +198,112 @@ pub(super) fn rf_bitset_i64(v: i64, min: i64, span: u64, bitset: &ExactBitset) -
     bitset.might_contain_offset(off)
 }
 
-pub(super) enum I32Atom<'a> {
+pub(super) trait CompiledIntKey: FixedLe + Copy + Ord + Eq + Hash {
+    type Span: Copy + Ord;
+    const MIN_I128: i128;
+    const MAX_I128: i128;
+
+    fn from_i128(v: i128) -> Self;
+    fn try_from_i64(v: i64) -> Option<Self>;
+    fn as_i64(self) -> i64;
+    fn span_from_bounds(min: Self, max: Self) -> Self::Span;
+    fn rf_bitset(self, min: Self, span: Self::Span, bitset: &ExactBitset) -> bool;
+    fn scalar_to_i64(sv: &ScalarValue) -> Option<i64>;
+}
+
+impl CompiledIntKey for i32 {
+    type Span = u32;
+    const MIN_I128: i128 = i32::MIN as i128;
+    const MAX_I128: i128 = i32::MAX as i128;
+
+    #[inline(always)]
+    fn from_i128(v: i128) -> Self {
+        v as i32
+    }
+    #[inline(always)]
+    fn try_from_i64(v: i64) -> Option<Self> {
+        i32::try_from(v).ok()
+    }
+    #[inline(always)]
+    fn as_i64(self) -> i64 {
+        i64::from(self)
+    }
+    #[inline(always)]
+    fn span_from_bounds(min: Self, max: Self) -> Self::Span {
+        (i64::from(max) - i64::from(min)) as u32
+    }
+    #[inline(always)]
+    fn rf_bitset(self, min: Self, span: Self::Span, bitset: &ExactBitset) -> bool {
+        rf_bitset_i32(self, min, span, bitset)
+    }
+    #[inline(always)]
+    fn scalar_to_i64(sv: &ScalarValue) -> Option<i64> {
+        match sv {
+            ScalarValue::Int32(x) | ScalarValue::Date32(x) => Some(i64::from(*x)),
+            ScalarValue::Int64(x) => Some(*x),
+            _ => None,
+        }
+    }
+}
+
+impl CompiledIntKey for i64 {
+    type Span = u64;
+    const MIN_I128: i128 = i64::MIN as i128;
+    const MAX_I128: i128 = i64::MAX as i128;
+
+    #[inline(always)]
+    fn from_i128(v: i128) -> Self {
+        v as i64
+    }
+    #[inline(always)]
+    fn try_from_i64(v: i64) -> Option<Self> {
+        Some(v)
+    }
+    #[inline(always)]
+    fn as_i64(self) -> i64 {
+        self
+    }
+    #[inline(always)]
+    fn span_from_bounds(min: Self, max: Self) -> Self::Span {
+        (i128::from(max) - i128::from(min)) as u64
+    }
+    #[inline(always)]
+    fn rf_bitset(self, min: Self, span: Self::Span, bitset: &ExactBitset) -> bool {
+        rf_bitset_i64(self, min, span, bitset)
+    }
+    #[inline(always)]
+    fn scalar_to_i64(sv: &ScalarValue) -> Option<i64> {
+        match sv {
+            ScalarValue::Int64(x) | ScalarValue::TimestampMicros(x) => Some(*x),
+            ScalarValue::Int32(x) | ScalarValue::Date32(x) => Some(i64::from(*x)),
+            _ => None,
+        }
+    }
+}
+
+fn collect_int_set<T: CompiledIntKey>(vals: &[ScalarValue]) -> Option<Vec<T>> {
+    let mut set = Vec::with_capacity(vals.len());
+    for sv in vals {
+        if sv.is_null() {
+            continue;
+        }
+        let x64 = T::scalar_to_i64(sv)?;
+        if let Some(x) = T::try_from_i64(x64) {
+            set.push(x);
+        }
+    }
+    Some(set)
+}
+
+pub(super) enum IntAtom<'a, T: CompiledIntKey> {
     RfBitset {
-        min: i32,
-        span: u32,
+        min: T,
+        span: T::Span,
         bitset: &'a ExactBitset,
     },
     RfBloom {
-        min: i32,
-        max: i32,
+        min: T,
+        max: T,
         bloom: &'a BloomFilter,
     },
     RfBitsetI64 {
@@ -234,98 +316,90 @@ pub(super) enum I32Atom<'a> {
         max: i64,
         bloom: &'a BloomFilter,
     },
-    RfRangeI64 {
-        lo: i64,
-        hi: i64,
-    },
     Cmp {
         op: BinaryOp,
-        lit: i32,
+        lit: T,
     },
     CmpI64 {
         op: BinaryOp,
         lit: i64,
     },
     Between {
-        lo: i32,
-        hi: i32,
+        lo: T,
+        hi: T,
     },
     BetweenI64 {
         lo: i64,
         hi: i64,
     },
-    InSet(Vec<i32>),
+    InSet(Vec<T>),
 }
 
-impl<'a> I32Atom<'a> {
+impl<'a, T: CompiledIntKey> IntAtom<'a, T> {
     #[inline(always)]
-    pub(super) fn matches(&self, v: i32) -> bool {
+    pub(super) fn matches(&self, v: T) -> bool {
         match self {
-            I32Atom::RfBitset { min, span, bitset } => rf_bitset_i32(v, *min, *span, bitset),
-            I32Atom::RfBloom { min, max, bloom } => {
-                v >= *min && v <= *max && bloom.might_contain_i64(i64::from(v))
+            Self::RfBitset { min, span, bitset } => v.rf_bitset(*min, *span, bitset),
+            Self::RfBloom { min, max, bloom } => {
+                v >= *min && v <= *max && bloom.might_contain_i64(v.as_i64())
             }
-            I32Atom::RfBitsetI64 { min, span, bitset } => {
-                rf_bitset_i64(v as i64, *min, *span, bitset)
+            Self::RfBitsetI64 { min, span, bitset } => {
+                rf_bitset_i64(v.as_i64(), *min, *span, bitset)
             }
-            I32Atom::RfBloomI64 { min, max, bloom } => {
-                let v64 = v as i64;
+            Self::RfBloomI64 { min, max, bloom } => {
+                let v64 = v.as_i64();
                 v64 >= *min && v64 <= *max && bloom.might_contain_i64(v64)
             }
-            I32Atom::RfRangeI64 { lo, hi } => {
-                let v64 = v as i64;
+            Self::Cmp { op, lit } => cmp_ord(v, *op, *lit),
+            Self::CmpI64 { op, lit } => cmp_ord(v.as_i64(), *op, *lit),
+            Self::Between { lo, hi } => v >= *lo && v <= *hi,
+            Self::BetweenI64 { lo, hi } => {
+                let v64 = v.as_i64();
                 v64 >= *lo && v64 <= *hi
             }
-            I32Atom::Cmp { op, lit } => cmp_ord(v, *op, *lit),
-            I32Atom::CmpI64 { op, lit } => cmp_ord(v as i64, *op, *lit),
-            I32Atom::Between { lo, hi } => v >= *lo && v <= *hi,
-            I32Atom::BetweenI64 { lo, hi } => {
-                let v64 = v as i64;
-                v64 >= *lo && v64 <= *hi
-            }
-            I32Atom::InSet(vals) => vals.contains(&v),
+            Self::InSet(vals) => vals.contains(&v),
         }
     }
 }
 
-pub(super) enum CompiledI32<'a> {
+pub(super) enum CompiledInt<'a, T: CompiledIntKey> {
     AlwaysTrue,
     AlwaysFalse,
     SingleRfBitset {
-        min: i32,
-        span: u32,
+        min: T,
+        span: T::Span,
         bitset: &'a ExactBitset,
     },
     SingleRfBloom {
-        min: i32,
-        max: i32,
+        min: T,
+        max: T,
         bloom: &'a BloomFilter,
     },
     SingleBetween {
-        lo: i32,
-        hi: i32,
+        lo: T,
+        hi: T,
     },
     SingleCmp {
         op: BinaryOp,
-        lit: i32,
+        lit: T,
     },
-    Multi(Vec<I32Atom<'a>>),
+    Multi(Vec<IntAtom<'a, T>>),
 }
 
-impl<'a> CompiledI32<'a> {
+pub(super) type CompiledI32<'a> = CompiledInt<'a, i32>;
+pub(super) type CompiledI64<'a> = CompiledInt<'a, i64>;
+
+impl<'a, T: CompiledIntKey> CompiledInt<'a, T> {
     pub(super) fn compile(preds: &'a [EarlyPredicate]) -> Option<Self> {
-        if let Some((lo, hi)) = integer_bounds(preds, i32::MIN.into(), i32::MAX.into(), |v| match v
-        {
-            ScalarValue::Int32(n) | ScalarValue::Date32(n) => Some((*n).into()),
-            ScalarValue::Int64(n) => Some((*n).into()),
-            _ => None,
+        if let Some((lo, hi)) = integer_bounds(preds, T::MIN_I128, T::MAX_I128, |v| {
+            T::scalar_to_i64(v).map(i128::from)
         }) {
             return Some(if lo > hi {
                 Self::AlwaysFalse
             } else {
                 Self::SingleBetween {
-                    lo: lo as i32,
-                    hi: hi as i32,
+                    lo: T::from_i128(lo),
+                    hi: T::from_i128(hi),
                 }
             });
         }
@@ -336,64 +410,67 @@ impl<'a> CompiledI32<'a> {
                 | EarlyPredicate::NotLike(_)
                 | EarlyPredicate::IsNull
                 | EarlyPredicate::IsNotNull => return None,
-                EarlyPredicate::Runtime(rf) => match &rf.kind {
-                    RuntimeFilterKind::Empty => return Some(Self::AlwaysFalse),
-                    RuntimeFilterKind::Int32 {
-                        min,
-                        max,
-                        exact_bitset,
-                        bloom,
-                    } => {
-                        if *min > *max {
-                            return Some(Self::AlwaysFalse);
+                EarlyPredicate::Runtime(rf) => {
+                    let (min64, max64, exact_bitset, bloom) = match &rf.kind {
+                        RuntimeFilterKind::Empty => return Some(Self::AlwaysFalse),
+                        RuntimeFilterKind::Int32 {
+                            min,
+                            max,
+                            exact_bitset,
+                            bloom,
+                        } => (i64::from(*min), i64::from(*max), exact_bitset, bloom),
+                        RuntimeFilterKind::Int64 {
+                            min,
+                            max,
+                            exact_bitset,
+                            bloom,
+                        } => (*min, *max, exact_bitset, bloom),
+                        RuntimeFilterKind::Utf8 { .. } | RuntimeFilterKind::Range { .. } => {
+                            return None;
                         }
+                    };
+                    if min64 > max64
+                        || i128::from(min64) > T::MAX_I128
+                        || i128::from(max64) < T::MIN_I128
+                    {
+                        return Some(Self::AlwaysFalse);
+                    }
+                    if let (Some(lo), Some(hi)) = (T::try_from_i64(min64), T::try_from_i64(max64)) {
                         if let Some(bs) = exact_bitset {
-                            let span = (*max as i64 - *min as i64) as u32;
-                            atoms.push(I32Atom::RfBitset {
-                                min: *min,
-                                span,
+                            atoms.push(IntAtom::RfBitset {
+                                min: lo,
+                                span: T::span_from_bounds(lo, hi),
                                 bitset: bs,
                             });
                         } else if let Some(bf) = bloom {
-                            atoms.push(I32Atom::RfBloom {
-                                min: *min,
-                                max: *max,
+                            atoms.push(IntAtom::RfBloom {
+                                min: lo,
+                                max: hi,
                                 bloom: bf,
                             });
                         } else {
-                            atoms.push(I32Atom::Between { lo: *min, hi: *max });
+                            atoms.push(IntAtom::Between { lo, hi });
                         }
+                    } else if let Some(bs) = exact_bitset {
+                        let span = (i128::from(max64) - i128::from(min64)) as u64;
+                        atoms.push(IntAtom::RfBitsetI64 {
+                            min: min64,
+                            span,
+                            bitset: bs,
+                        });
+                    } else if let Some(bf) = bloom {
+                        atoms.push(IntAtom::RfBloomI64 {
+                            min: min64,
+                            max: max64,
+                            bloom: bf,
+                        });
+                    } else {
+                        atoms.push(IntAtom::BetweenI64 {
+                            lo: min64,
+                            hi: max64,
+                        });
                     }
-                    RuntimeFilterKind::Int64 {
-                        min,
-                        max,
-                        exact_bitset,
-                        bloom,
-                    } => {
-                        if *min > *max || *min > i32::MAX as i64 || *max < i32::MIN as i64 {
-                            return Some(Self::AlwaysFalse);
-                        }
-                        if let Some(bs) = exact_bitset {
-                            let span = (*max as i128 - *min as i128) as u64;
-                            atoms.push(I32Atom::RfBitsetI64 {
-                                min: *min,
-                                span,
-                                bitset: bs,
-                            });
-                        } else if let Some(bf) = bloom {
-                            atoms.push(I32Atom::RfBloomI64 {
-                                min: *min,
-                                max: *max,
-                                bloom: bf,
-                            });
-                        } else {
-                            atoms.push(I32Atom::RfRangeI64 { lo: *min, hi: *max });
-                        }
-                    }
-                    RuntimeFilterKind::Utf8 { .. } | RuntimeFilterKind::Range { .. } => {
-                        return None;
-                    }
-                },
+                }
                 EarlyPredicate::Cmp { op, lit } => {
                     if !op.is_comparison() {
                         return None;
@@ -401,70 +478,43 @@ impl<'a> CompiledI32<'a> {
                     if lit.is_null() {
                         return Some(Self::AlwaysFalse);
                     }
-                    match lit {
-                        ScalarValue::Int32(x) | ScalarValue::Date32(x) => {
-                            atoms.push(I32Atom::Cmp { op: *op, lit: *x });
-                        }
-                        ScalarValue::Int64(x) => {
-                            if let Ok(x32) = i32::try_from(*x) {
-                                atoms.push(I32Atom::Cmp { op: *op, lit: x32 });
-                            } else {
-                                atoms.push(I32Atom::CmpI64 { op: *op, lit: *x });
-                            }
-                        }
-                        _ => return None,
+                    let x64 = T::scalar_to_i64(lit)?;
+                    if let Some(x) = T::try_from_i64(x64) {
+                        atoms.push(IntAtom::Cmp { op: *op, lit: x });
+                    } else {
+                        atoms.push(IntAtom::CmpI64 { op: *op, lit: x64 });
                     }
                 }
                 EarlyPredicate::Between { low, high } => {
                     if low.is_null() || high.is_null() {
                         return Some(Self::AlwaysFalse);
                     }
-                    let lo64 = match low {
-                        ScalarValue::Int32(x) | ScalarValue::Date32(x) => *x as i64,
-                        ScalarValue::Int64(x) => *x,
-                        _ => return None,
-                    };
-                    let hi64 = match high {
-                        ScalarValue::Int32(x) | ScalarValue::Date32(x) => *x as i64,
-                        ScalarValue::Int64(x) => *x,
-                        _ => return None,
-                    };
+                    let lo64 = T::scalar_to_i64(low)?;
+                    let hi64 = T::scalar_to_i64(high)?;
                     if lo64 > hi64 {
                         return Some(Self::AlwaysFalse);
                     }
-                    if let (Ok(lo), Ok(hi)) = (i32::try_from(lo64), i32::try_from(hi64)) {
-                        atoms.push(I32Atom::Between { lo, hi });
+                    if let (Some(lo), Some(hi)) = (T::try_from_i64(lo64), T::try_from_i64(hi64)) {
+                        atoms.push(IntAtom::Between { lo, hi });
                     } else {
-                        atoms.push(I32Atom::BetweenI64 { lo: lo64, hi: hi64 });
+                        atoms.push(IntAtom::BetweenI64 { lo: lo64, hi: hi64 });
                     }
                 }
                 EarlyPredicate::InSet(vals) => {
                     if vals.is_empty() {
                         return Some(Self::AlwaysFalse);
                     }
-                    let mut set = Vec::with_capacity(vals.len());
-                    for sv in vals {
-                        match sv {
-                            ScalarValue::Int32(x) | ScalarValue::Date32(x) => set.push(*x),
-                            ScalarValue::Int64(x) => {
-                                if let Ok(x32) = i32::try_from(*x) {
-                                    set.push(x32);
-                                }
-                            }
-                            ScalarValue::Null(_) => {}
-                            _ => return None,
-                        }
-                    }
+                    let set = collect_int_set::<T>(vals)?;
                     if set.is_empty() {
                         return Some(Self::AlwaysFalse);
                     }
                     if set.len() == 1 {
-                        atoms.push(I32Atom::Cmp {
+                        atoms.push(IntAtom::Cmp {
                             op: BinaryOp::Eq,
                             lit: set[0],
                         });
                     } else {
-                        atoms.push(I32Atom::InSet(set));
+                        atoms.push(IntAtom::InSet(set));
                     }
                 }
             }
@@ -474,244 +524,12 @@ impl<'a> CompiledI32<'a> {
         }
         if atoms.len() == 1 {
             return Some(match atoms.pop().unwrap() {
-                I32Atom::RfBitset { min, span, bitset } => {
+                IntAtom::RfBitset { min, span, bitset } => {
                     Self::SingleRfBitset { min, span, bitset }
                 }
-                I32Atom::RfBloom { min, max, bloom } => Self::SingleRfBloom { min, max, bloom },
-                I32Atom::Between { lo, hi } => Self::SingleBetween { lo, hi },
-                I32Atom::Cmp { op, lit } => Self::SingleCmp { op, lit },
-                other => Self::Multi(vec![other]),
-            });
-        }
-        Some(Self::Multi(atoms))
-    }
-}
-
-pub(super) enum I64Atom<'a> {
-    RfBitset {
-        min: i64,
-        span: u64,
-        bitset: &'a ExactBitset,
-    },
-    RfBloom {
-        min: i64,
-        max: i64,
-        bloom: &'a BloomFilter,
-    },
-    Cmp {
-        op: BinaryOp,
-        lit: i64,
-    },
-    Between {
-        lo: i64,
-        hi: i64,
-    },
-    InSet(Vec<i64>),
-}
-
-impl<'a> I64Atom<'a> {
-    #[inline(always)]
-    pub(super) fn matches(&self, v: i64) -> bool {
-        match self {
-            I64Atom::RfBitset { min, span, bitset } => rf_bitset_i64(v, *min, *span, bitset),
-            I64Atom::RfBloom { min, max, bloom } => {
-                v >= *min && v <= *max && bloom.might_contain_i64(v)
-            }
-            I64Atom::Cmp { op, lit } => cmp_ord(v, *op, *lit),
-            I64Atom::Between { lo, hi } => v >= *lo && v <= *hi,
-            I64Atom::InSet(vals) => vals.contains(&v),
-        }
-    }
-}
-
-pub(super) enum CompiledI64<'a> {
-    AlwaysTrue,
-    AlwaysFalse,
-    SingleRfBitset {
-        min: i64,
-        span: u64,
-        bitset: &'a ExactBitset,
-    },
-    SingleRfBloom {
-        min: i64,
-        max: i64,
-        bloom: &'a BloomFilter,
-    },
-    SingleBetween {
-        lo: i64,
-        hi: i64,
-    },
-    SingleCmp {
-        op: BinaryOp,
-        lit: i64,
-    },
-    Multi(Vec<I64Atom<'a>>),
-}
-
-impl<'a> CompiledI64<'a> {
-    pub(super) fn compile(preds: &'a [EarlyPredicate]) -> Option<Self> {
-        if let Some((lo, hi)) = integer_bounds(preds, i64::MIN.into(), i64::MAX.into(), |v| match v
-        {
-            ScalarValue::Int32(n) | ScalarValue::Date32(n) => Some((*n).into()),
-            ScalarValue::Int64(n) | ScalarValue::TimestampMicros(n) => Some((*n).into()),
-            _ => None,
-        }) {
-            return Some(if lo > hi {
-                Self::AlwaysFalse
-            } else {
-                Self::SingleBetween {
-                    lo: lo as i64,
-                    hi: hi as i64,
-                }
-            });
-        }
-        let mut atoms = Vec::with_capacity(preds.len());
-        for pred in preds {
-            match pred {
-                EarlyPredicate::Like(_)
-                | EarlyPredicate::NotLike(_)
-                | EarlyPredicate::IsNull
-                | EarlyPredicate::IsNotNull => return None,
-                EarlyPredicate::Runtime(rf) => match &rf.kind {
-                    RuntimeFilterKind::Empty => return Some(Self::AlwaysFalse),
-                    RuntimeFilterKind::Int64 {
-                        min,
-                        max,
-                        exact_bitset,
-                        bloom,
-                    } => {
-                        if *min > *max {
-                            return Some(Self::AlwaysFalse);
-                        }
-                        if let Some(bs) = exact_bitset {
-                            let span = (*max as i128 - *min as i128) as u64;
-                            atoms.push(I64Atom::RfBitset {
-                                min: *min,
-                                span,
-                                bitset: bs,
-                            });
-                        } else if let Some(bf) = bloom {
-                            atoms.push(I64Atom::RfBloom {
-                                min: *min,
-                                max: *max,
-                                bloom: bf,
-                            });
-                        } else {
-                            atoms.push(I64Atom::Between { lo: *min, hi: *max });
-                        }
-                    }
-                    RuntimeFilterKind::Int32 {
-                        min,
-                        max,
-                        exact_bitset,
-                        bloom,
-                    } => {
-                        let min64 = *min as i64;
-                        let max64 = *max as i64;
-                        if min64 > max64 {
-                            return Some(Self::AlwaysFalse);
-                        }
-                        if let Some(bs) = exact_bitset {
-                            let span = (max64 - min64) as u64;
-                            atoms.push(I64Atom::RfBitset {
-                                min: min64,
-                                span,
-                                bitset: bs,
-                            });
-                        } else if let Some(bf) = bloom {
-                            atoms.push(I64Atom::RfBloom {
-                                min: min64,
-                                max: max64,
-                                bloom: bf,
-                            });
-                        } else {
-                            atoms.push(I64Atom::Between {
-                                lo: min64,
-                                hi: max64,
-                            });
-                        }
-                    }
-                    RuntimeFilterKind::Utf8 { .. } | RuntimeFilterKind::Range { .. } => {
-                        return None;
-                    }
-                },
-                EarlyPredicate::Cmp { op, lit } => {
-                    if !op.is_comparison() {
-                        return None;
-                    }
-                    if lit.is_null() {
-                        return Some(Self::AlwaysFalse);
-                    }
-                    match lit {
-                        ScalarValue::Int64(x) | ScalarValue::TimestampMicros(x) => {
-                            atoms.push(I64Atom::Cmp { op: *op, lit: *x });
-                        }
-                        ScalarValue::Int32(x) | ScalarValue::Date32(x) => {
-                            atoms.push(I64Atom::Cmp {
-                                op: *op,
-                                lit: *x as i64,
-                            });
-                        }
-                        _ => return None,
-                    }
-                }
-                EarlyPredicate::Between { low, high } => {
-                    if low.is_null() || high.is_null() {
-                        return Some(Self::AlwaysFalse);
-                    }
-                    let lo = match low {
-                        ScalarValue::Int64(x) | ScalarValue::TimestampMicros(x) => *x,
-                        ScalarValue::Int32(x) | ScalarValue::Date32(x) => *x as i64,
-                        _ => return None,
-                    };
-                    let hi = match high {
-                        ScalarValue::Int64(x) | ScalarValue::TimestampMicros(x) => *x,
-                        ScalarValue::Int32(x) | ScalarValue::Date32(x) => *x as i64,
-                        _ => return None,
-                    };
-                    if lo > hi {
-                        return Some(Self::AlwaysFalse);
-                    }
-                    atoms.push(I64Atom::Between { lo, hi });
-                }
-                EarlyPredicate::InSet(vals) => {
-                    if vals.is_empty() {
-                        return Some(Self::AlwaysFalse);
-                    }
-                    let mut set = Vec::with_capacity(vals.len());
-                    for sv in vals {
-                        match sv {
-                            ScalarValue::Int64(x) | ScalarValue::TimestampMicros(x) => set.push(*x),
-                            ScalarValue::Int32(x) | ScalarValue::Date32(x) => set.push(*x as i64),
-                            ScalarValue::Null(_) => {}
-                            _ => return None,
-                        }
-                    }
-                    if set.is_empty() {
-                        return Some(Self::AlwaysFalse);
-                    }
-                    if set.len() == 1 {
-                        atoms.push(I64Atom::Cmp {
-                            op: BinaryOp::Eq,
-                            lit: set[0],
-                        });
-                    } else {
-                        atoms.push(I64Atom::InSet(set));
-                    }
-                }
-            }
-        }
-        if atoms.is_empty() {
-            return Some(Self::AlwaysTrue);
-        }
-        if atoms.len() == 1 {
-            return Some(match atoms.pop().unwrap() {
-                I64Atom::RfBitset { min, span, bitset } => {
-                    Self::SingleRfBitset { min, span, bitset }
-                }
-                I64Atom::RfBloom { min, max, bloom } => Self::SingleRfBloom { min, max, bloom },
-                I64Atom::Between { lo, hi } => Self::SingleBetween { lo, hi },
-                I64Atom::Cmp { op, lit } => Self::SingleCmp { op, lit },
+                IntAtom::RfBloom { min, max, bloom } => Self::SingleRfBloom { min, max, bloom },
+                IntAtom::Between { lo, hi } => Self::SingleBetween { lo, hi },
+                IntAtom::Cmp { op, lit } => Self::SingleCmp { op, lit },
                 other => Self::Multi(vec![other]),
             });
         }
@@ -878,11 +696,150 @@ impl<'a> CompiledPreds<'a> {
     pub(super) fn is_always_false(&self) -> bool {
         matches!(
             self,
-            Self::I32(CompiledI32::AlwaysFalse)
-                | Self::I64(CompiledI64::AlwaysFalse)
+            Self::I32(CompiledInt::AlwaysFalse)
+                | Self::I64(CompiledInt::AlwaysFalse)
                 | Self::F32(CompiledFloat::AlwaysFalse)
                 | Self::F64(CompiledFloat::AlwaysFalse)
         )
+    }
+}
+
+fn fill_raw_dict_words_const(words: &mut Vec<u64>, num_values: usize, all_true: bool) -> usize {
+    words.clear();
+    let nw = num_values.div_ceil(64);
+    if !all_true {
+        words.resize(nw, 0);
+        return 0;
+    }
+    words.resize(nw, u64::MAX);
+    if let Some(last) = words.last_mut() {
+        let rem = num_values % 64;
+        if rem != 0 {
+            *last = (1u64 << rem) - 1;
+        }
+    }
+    num_values
+}
+
+fn eval_raw_dict_with<T: FixedLe>(
+    raw_buf: &[u8],
+    num_values: usize,
+    words: &mut Vec<u64>,
+    mut pred: impl FnMut(T) -> bool,
+) -> usize {
+    let nw = num_values.div_ceil(64);
+    words.clear();
+    words.reserve(nw);
+    let full_words = num_values / 64;
+    let mut count = 0usize;
+    let sz = T::SIZE;
+    for w_idx in 0..full_words {
+        let base = w_idx * 64 * sz;
+        let mut w = 0u64;
+        for bit in 0..64 {
+            let off = base + bit * sz;
+            let v = T::from_le_slice(&raw_buf[off..off + sz]);
+            w |= u64::from(pred(v)) << bit;
+        }
+        count += w.count_ones() as usize;
+        words.push(w);
+    }
+    let rem = num_values % 64;
+    if rem != 0 {
+        let base = full_words * 64 * sz;
+        let mut w = 0u64;
+        for bit in 0..rem {
+            let off = base + bit * sz;
+            let v = T::from_le_slice(&raw_buf[off..off + sz]);
+            w |= u64::from(pred(v)) << bit;
+        }
+        count += w.count_ones() as usize;
+        words.push(w);
+    }
+    count
+}
+
+fn eval_int_on_raw_dict<T: CompiledIntKey>(
+    compiled: &CompiledInt<'_, T>,
+    raw_buf: &[u8],
+    num_values: usize,
+    words: &mut Vec<u64>,
+) -> usize {
+    match compiled {
+        CompiledInt::AlwaysFalse => fill_raw_dict_words_const(words, num_values, false),
+        CompiledInt::AlwaysTrue => fill_raw_dict_words_const(words, num_values, true),
+        CompiledInt::SingleRfBitset { min, span, bitset } => {
+            let (min, span, bitset) = (*min, *span, *bitset);
+            eval_raw_dict_with::<T>(raw_buf, num_values, words, move |v| {
+                v.rf_bitset(min, span, bitset)
+            })
+        }
+        CompiledInt::SingleRfBloom { min, max, bloom } => {
+            let (min, max, bloom) = (*min, *max, *bloom);
+            let blocks = bloom.blocks_slice();
+            if let Some(rb) = bloom.range_block() {
+                eval_raw_dict_with::<T>(raw_buf, num_values, words, move |v| {
+                    if v < min || v > max {
+                        return false;
+                    }
+                    let v64 = v.as_i64();
+                    rb.block_index(v64).is_some_and(|idx| {
+                        let m =
+                            goose_vector::runtime_filter::probe_mask_for_hash(hash_u64(v64 as u64));
+                        (blocks[idx] & m) == m
+                    })
+                })
+            } else {
+                let mask = blocks.len() - 1;
+                eval_raw_dict_with::<T>(raw_buf, num_values, words, move |v| {
+                    if v < min || v > max {
+                        return false;
+                    }
+                    let h = hash_u64(v.as_i64() as u64);
+                    let m = goose_vector::runtime_filter::probe_mask_for_hash(h);
+                    (blocks[(h as usize) & mask] & m) == m
+                })
+            }
+        }
+        CompiledInt::SingleBetween { lo, hi } => {
+            let (lo, hi) = (*lo, *hi);
+            eval_raw_dict_with::<T>(raw_buf, num_values, words, move |v| v >= lo && v <= hi)
+        }
+        CompiledInt::SingleCmp { op, lit } => {
+            let (op, lit) = (*op, *lit);
+            eval_raw_dict_with::<T>(raw_buf, num_values, words, move |v| cmp_ord(v, op, lit))
+        }
+        CompiledInt::Multi(atoms) => eval_raw_dict_with::<T>(raw_buf, num_values, words, |v| {
+            atoms.iter().all(|a| a.matches(v))
+        }),
+    }
+}
+
+fn eval_float_on_raw_dict<T: FixedLe, K: Copy + Ord>(
+    compiled: &CompiledFloat<K>,
+    raw_buf: &[u8],
+    num_values: usize,
+    words: &mut Vec<u64>,
+    key: impl Fn(T) -> K + Copy,
+) -> usize {
+    match compiled {
+        CompiledFloat::AlwaysFalse => fill_raw_dict_words_const(words, num_values, false),
+        CompiledFloat::AlwaysTrue => fill_raw_dict_words_const(words, num_values, true),
+        CompiledFloat::SingleBetween { lo, hi } => {
+            let (lo, hi) = (*lo, *hi);
+            eval_raw_dict_with::<T>(raw_buf, num_values, words, move |v| {
+                (lo..=hi).contains(&key(v))
+            })
+        }
+        CompiledFloat::SingleCmp { op, lit } => {
+            let (op, lit) = (*op, *lit);
+            eval_raw_dict_with::<T>(raw_buf, num_values, words, move |v| {
+                cmp_ord(key(v), op, lit)
+            })
+        }
+        CompiledFloat::Multi(atoms) => eval_raw_dict_with::<T>(raw_buf, num_values, words, |v| {
+            atoms.iter().all(|a| a.matches(key(v)))
+        }),
     }
 }
 
@@ -895,236 +852,23 @@ pub(super) fn eval_compiled_on_raw_dict(
     num_values: usize,
     words: &mut Vec<u64>,
 ) -> usize {
-    fn run_raw<T: FixedLe>(
-        raw_buf: &[u8],
-        num_values: usize,
-        words: &mut Vec<u64>,
-        mut pred: impl FnMut(T) -> bool,
-    ) -> usize {
-        let nw = num_values.div_ceil(64);
-        words.clear();
-        words.reserve(nw);
-        let full_words = num_values / 64;
-        let mut count = 0usize;
-        let sz = T::SIZE;
-        for w_idx in 0..full_words {
-            let base = w_idx * 64 * sz;
-            let mut w = 0u64;
-            for bit in 0..64 {
-                let off = base + bit * sz;
-                let v = T::from_le_slice(&raw_buf[off..off + sz]);
-                w |= u64::from(pred(v)) << bit;
-            }
-            count += w.count_ones() as usize;
-            words.push(w);
-        }
-        let rem = num_values % 64;
-        if rem != 0 {
-            let base = full_words * 64 * sz;
-            let mut w = 0u64;
-            for bit in 0..rem {
-                let off = base + bit * sz;
-                let v = T::from_le_slice(&raw_buf[off..off + sz]);
-                w |= u64::from(pred(v)) << bit;
-            }
-            count += w.count_ones() as usize;
-            words.push(w);
-        }
-        count
-    }
-
     match compiled {
-        CompiledPreds::I32(c) => match c {
-            CompiledI32::AlwaysFalse => {
-                words.clear();
-                words.resize(num_values.div_ceil(64), 0);
-                0
-            }
-            CompiledI32::AlwaysTrue => {
-                words.clear();
-                words.resize(num_values.div_ceil(64), u64::MAX);
-                if let Some(last) = words.last_mut() {
-                    let rem = num_values % 64;
-                    if rem != 0 {
-                        *last = (1u64 << rem) - 1;
-                    }
-                }
-                num_values
-            }
-            CompiledI32::SingleRfBitset { min, span, bitset } => {
-                let (min, span, bitset) = (*min, *span, *bitset);
-                run_raw::<i32>(raw_buf, num_values, words, move |v| {
-                    rf_bitset_i32(v, min, span, bitset)
-                })
-            }
-            CompiledI32::SingleRfBloom { min, max, bloom } => {
-                let (min, max, bloom) = (*min, *max, *bloom);
-                let blocks = bloom.blocks_slice();
-                if let Some(rb) = bloom.range_block() {
-                    run_raw::<i32>(raw_buf, num_values, words, move |v| {
-                        if v < min || v > max {
-                            return false;
-                        }
-                        let v64 = i64::from(v);
-                        rb.block_index(v64).is_some_and(|idx| {
-                            let m = goose_vector::runtime_filter::probe_mask_for_hash(hash_u64(
-                                v64 as u64,
-                            ));
-                            (blocks[idx] & m) == m
-                        })
-                    })
-                } else {
-                    let mask = blocks.len() - 1;
-                    run_raw::<i32>(raw_buf, num_values, words, move |v| {
-                        if v < min || v > max {
-                            return false;
-                        }
-                        let h = hash_u64(i64::from(v) as u64);
-                        let m = goose_vector::runtime_filter::probe_mask_for_hash(h);
-                        (blocks[(h as usize) & mask] & m) == m
-                    })
-                }
-            }
-            CompiledI32::SingleBetween { lo, hi } => {
-                let (lo, hi) = (*lo, *hi);
-                run_raw::<i32>(raw_buf, num_values, words, move |v| v >= lo && v <= hi)
-            }
-            CompiledI32::SingleCmp { op, lit } => {
-                let (op, lit) = (*op, *lit);
-                run_raw::<i32>(raw_buf, num_values, words, move |v| cmp_ord(v, op, lit))
-            }
-            CompiledI32::Multi(atoms) => run_raw::<i32>(raw_buf, num_values, words, |v| {
-                atoms.iter().all(|a| a.matches(v))
-            }),
-        },
-        CompiledPreds::I64(c) => match c {
-            CompiledI64::AlwaysFalse => {
-                words.clear();
-                words.resize(num_values.div_ceil(64), 0);
-                0
-            }
-            CompiledI64::AlwaysTrue => {
-                words.clear();
-                words.resize(num_values.div_ceil(64), u64::MAX);
-                if let Some(last) = words.last_mut() {
-                    let rem = num_values % 64;
-                    if rem != 0 {
-                        *last = (1u64 << rem) - 1;
-                    }
-                }
-                num_values
-            }
-            CompiledI64::SingleRfBitset { min, span, bitset } => {
-                let (min, span, bitset) = (*min, *span, *bitset);
-                run_raw::<i64>(raw_buf, num_values, words, move |v| {
-                    rf_bitset_i64(v, min, span, bitset)
-                })
-            }
-            CompiledI64::SingleRfBloom { min, max, bloom } => {
-                let (min, max, bloom) = (*min, *max, *bloom);
-                let blocks = bloom.blocks_slice();
-                if let Some(rb) = bloom.range_block() {
-                    run_raw::<i64>(raw_buf, num_values, words, move |v| {
-                        if v < min || v > max {
-                            return false;
-                        }
-                        rb.block_index(v).is_some_and(|idx| {
-                            let m = goose_vector::runtime_filter::probe_mask_for_hash(hash_u64(
-                                v as u64,
-                            ));
-                            (blocks[idx] & m) == m
-                        })
-                    })
-                } else {
-                    let mask = blocks.len() - 1;
-                    run_raw::<i64>(raw_buf, num_values, words, move |v| {
-                        if v < min || v > max {
-                            return false;
-                        }
-                        let h = hash_u64(v as u64);
-                        let m = goose_vector::runtime_filter::probe_mask_for_hash(h);
-                        (blocks[(h as usize) & mask] & m) == m
-                    })
-                }
-            }
-            CompiledI64::SingleBetween { lo, hi } => {
-                let (lo, hi) = (*lo, *hi);
-                run_raw::<i64>(raw_buf, num_values, words, move |v| v >= lo && v <= hi)
-            }
-            CompiledI64::SingleCmp { op, lit } => {
-                let (op, lit) = (*op, *lit);
-                run_raw::<i64>(raw_buf, num_values, words, move |v| cmp_ord(v, op, lit))
-            }
-            CompiledI64::Multi(atoms) => run_raw::<i64>(raw_buf, num_values, words, |v| {
-                atoms.iter().all(|a| a.matches(v))
-            }),
-        },
-        CompiledPreds::F32(c) => match c {
-            CompiledFloat::AlwaysFalse => {
-                words.clear();
-                words.resize(num_values.div_ceil(64), 0);
-                0
-            }
-            CompiledFloat::AlwaysTrue => {
-                words.clear();
-                words.resize(num_values.div_ceil(64), u64::MAX);
-                if let Some(last) = words.last_mut() {
-                    let rem = num_values % 64;
-                    if rem != 0 {
-                        *last = (1u64 << rem) - 1;
-                    }
-                }
-                num_values
-            }
-            CompiledFloat::SingleBetween { lo, hi } => {
-                let (lo, hi) = (*lo, *hi);
-                run_raw::<f32>(raw_buf, num_values, words, move |v| {
-                    (lo..=hi).contains(&goose_vector::OrderedF32(v))
-                })
-            }
-            CompiledFloat::SingleCmp { op, lit } => {
-                let (op, lit) = (*op, *lit);
-                run_raw::<f32>(raw_buf, num_values, words, move |v| {
-                    cmp_ord(goose_vector::OrderedF32(v), op, lit)
-                })
-            }
-            CompiledFloat::Multi(atoms) => run_raw::<f32>(raw_buf, num_values, words, |v| {
-                atoms.iter().all(|a| a.matches(goose_vector::OrderedF32(v)))
-            }),
-        },
-        CompiledPreds::F64(c) => match c {
-            CompiledFloat::AlwaysFalse => {
-                words.clear();
-                words.resize(num_values.div_ceil(64), 0);
-                0
-            }
-            CompiledFloat::AlwaysTrue => {
-                words.clear();
-                words.resize(num_values.div_ceil(64), u64::MAX);
-                if let Some(last) = words.last_mut() {
-                    let rem = num_values % 64;
-                    if rem != 0 {
-                        *last = (1u64 << rem) - 1;
-                    }
-                }
-                num_values
-            }
-            CompiledFloat::SingleBetween { lo, hi } => {
-                let (lo, hi) = (*lo, *hi);
-                run_raw::<f64>(raw_buf, num_values, words, move |v| {
-                    (lo..=hi).contains(&goose_vector::OrderedF64(v))
-                })
-            }
-            CompiledFloat::SingleCmp { op, lit } => {
-                let (op, lit) = (*op, *lit);
-                run_raw::<f64>(raw_buf, num_values, words, move |v| {
-                    cmp_ord(goose_vector::OrderedF64(v), op, lit)
-                })
-            }
-            CompiledFloat::Multi(atoms) => run_raw::<f64>(raw_buf, num_values, words, |v| {
-                atoms.iter().all(|a| a.matches(goose_vector::OrderedF64(v)))
-            }),
-        },
+        CompiledPreds::I32(c) => eval_int_on_raw_dict(c, raw_buf, num_values, words),
+        CompiledPreds::I64(c) => eval_int_on_raw_dict(c, raw_buf, num_values, words),
+        CompiledPreds::F32(c) => eval_float_on_raw_dict::<f32, _>(
+            c,
+            raw_buf,
+            num_values,
+            words,
+            goose_vector::OrderedF32,
+        ),
+        CompiledPreds::F64(c) => eval_float_on_raw_dict::<f64, _>(
+            c,
+            raw_buf,
+            num_values,
+            words,
+            goose_vector::OrderedF64,
+        ),
     }
 }
 

@@ -160,15 +160,15 @@ pub(super) fn filter_rle_dict_dense(
 }
 
 macro_rules! dispatch_int_compiled {
-    ($c:expr, $s:expr, $pred_ty:ident, $rf_bitset:ident, $hash_expr:expr, $on_false:expr, $run:ident) => {
+    ($c:expr, $s:expr, $rf_bitset:ident, $hash_expr:expr, $on_false:expr, $run:ident) => {
         match $c {
-            $pred_ty::AlwaysFalse => $on_false,
-            $pred_ty::AlwaysTrue => $run!($s, |_| true),
-            $pred_ty::SingleRfBitset { min, span, bitset } => {
+            compiled_pred::CompiledInt::AlwaysFalse => $on_false,
+            compiled_pred::CompiledInt::AlwaysTrue => $run!($s, |_| true),
+            compiled_pred::CompiledInt::SingleRfBitset { min, span, bitset } => {
                 let (min, span, bitset) = (*min, *span, *bitset);
                 $run!($s, move |v| $rf_bitset(v, min, span, bitset))
             }
-            $pred_ty::SingleRfBloom { min, max, bloom } => {
+            compiled_pred::CompiledInt::SingleRfBloom { min, max, bloom } => {
                 let (min, max, bloom) = (*min, *max, *bloom);
                 let blocks = bloom.blocks_slice();
                 if let Some(rb) = bloom.range_block() {
@@ -196,15 +196,17 @@ macro_rules! dispatch_int_compiled {
                     })
                 }
             }
-            $pred_ty::SingleBetween { lo, hi } => {
+            compiled_pred::CompiledInt::SingleBetween { lo, hi } => {
                 let (lo, hi) = (*lo, *hi);
                 $run!($s, move |v| v >= lo && v <= hi)
             }
-            $pred_ty::SingleCmp { op, lit } => {
+            compiled_pred::CompiledInt::SingleCmp { op, lit } => {
                 let (op, lit) = (*op, *lit);
                 $run!($s, move |v| cmp_ord(v, op, lit))
             }
-            $pred_ty::Multi(atoms) => $run!($s, |v| atoms.iter().all(|a| a.matches(v))),
+            compiled_pred::CompiledInt::Multi(atoms) => {
+                $run!($s, |v| atoms.iter().all(|a| a.matches(v)))
+            }
         }
     };
 }
@@ -233,21 +235,14 @@ macro_rules! dispatch_compiled_preds {
             (CompiledPreds::I32(c), TypedSink::I32(s)) => dispatch_int_compiled!(
                 c,
                 s,
-                CompiledI32,
                 rf_bitset_i32,
                 |v: i32| v as i64 as u64,
                 $on_false,
                 $run
             ),
-            (CompiledPreds::I64(c), TypedSink::I64(s)) => dispatch_int_compiled!(
-                c,
-                s,
-                CompiledI64,
-                rf_bitset_i64,
-                |v: i64| v as u64,
-                $on_false,
-                $run
-            ),
+            (CompiledPreds::I64(c), TypedSink::I64(s)) => {
+                dispatch_int_compiled!(c, s, rf_bitset_i64, |v: i64| v as u64, $on_false, $run)
+            }
             (CompiledPreds::F32(c), TypedSink::F32(s)) => {
                 dispatch_float_compiled!(c, s, goose_vector::OrderedF32, $on_false, $run)
             }
@@ -1252,6 +1247,157 @@ fn restore_packed_positions(rows: &mut [u32], valid: &Bitmap, base: u32) {
     debug_assert_eq!(next, rows.len());
 }
 
+struct RleDictPage<'a> {
+    valid_bm: Option<&'a Bitmap>,
+    rle_data: &'a [u8],
+    bit_width: u8,
+    non_null_count: usize,
+    dict_len: usize,
+    pass_count: usize,
+    local_start: usize,
+    local_end: usize,
+    ov_start: usize,
+    ov_end: usize,
+    morsel_start: usize,
+    page_row_base: usize,
+    page_active: Option<&'a [u32]>,
+    init_cap: usize,
+    keep_values: bool,
+}
+
+fn filter_rle_dict_page(
+    p: RleDictPage<'_>,
+    pass_words: Option<&[u64]>,
+    rle_buf: &mut Vec<u32>,
+    out_active: &mut Vec<u32>,
+    kept_dict_ids: &mut Vec<u32>,
+    selected: impl Fn(u32) -> bool,
+) -> exn::Result<(), IoError> {
+    if p.pass_count == 0 {
+        return Ok(());
+    }
+    if p.keep_values && kept_dict_ids.capacity() == 0 {
+        kept_dict_ids.reserve(p.init_cap);
+    }
+    let kept = p.keep_values.then_some(kept_dict_ids);
+    if p.pass_count == p.dict_len {
+        return filter_rle_all_pass(
+            p.valid_bm,
+            p.rle_data,
+            p.bit_width,
+            p.non_null_count,
+            p.dict_len,
+            p.local_start,
+            p.local_end,
+            p.ov_start,
+            p.ov_end,
+            p.morsel_start,
+            p.page_row_base,
+            p.page_active,
+            rle_buf,
+            out_active,
+            kept,
+        );
+    }
+    match p.valid_bm {
+        None => {
+            if let Some(act_slice) = p.page_active {
+                filter_rle_active_with(
+                    p.rle_data,
+                    p.bit_width,
+                    p.non_null_count,
+                    p.morsel_start,
+                    p.page_row_base,
+                    act_slice,
+                    p.dict_len,
+                    rle_buf,
+                    out_active,
+                    kept,
+                    selected,
+                )
+            } else {
+                let base_m = (p.ov_start - p.morsel_start) as u32;
+                if let Some(words) = pass_words {
+                    filter_rle_dict_dense(
+                        p.rle_data,
+                        p.bit_width,
+                        p.non_null_count,
+                        p.local_start,
+                        p.local_end,
+                        base_m,
+                        words,
+                        p.dict_len,
+                        out_active,
+                        kept,
+                    )
+                } else {
+                    decode_dict_ids(
+                        p.rle_data,
+                        p.bit_width,
+                        p.non_null_count,
+                        p.dict_len,
+                        rle_buf,
+                    )?;
+                    let mut kept = kept;
+                    for (rel, &dict_id) in rle_buf[p.local_start..p.local_end].iter().enumerate() {
+                        if selected(dict_id) {
+                            out_active.push(base_m + rel as u32);
+                            if let Some(ids) = kept.as_deref_mut() {
+                                ids.push(dict_id);
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+            }
+        }
+        Some(bm) => {
+            if let Some(words) = pass_words
+                && p.page_active.is_none()
+                && p.local_start == 0
+                && p.local_end == bm.len()
+                && p.pass_count <= p.dict_len / 8
+            {
+                // For a sparse dictionary, unpack and filter in blocks. Process the entire
+                // ID stream so validation still sees every code; only hits need physical rows.
+                let before = out_active.len();
+                let base = (p.ov_start - p.morsel_start) as u32;
+                filter_rle_dict_dense(
+                    p.rle_data,
+                    p.bit_width,
+                    p.non_null_count,
+                    0,
+                    p.non_null_count,
+                    base,
+                    words,
+                    p.dict_len,
+                    out_active,
+                    kept,
+                )?;
+                restore_packed_positions(&mut out_active[before..], bm, base);
+                Ok(())
+            } else {
+                filter_rle_nullable_with(
+                    bm,
+                    p.rle_data,
+                    p.bit_width,
+                    p.non_null_count,
+                    p.dict_len,
+                    p.local_start,
+                    p.local_end,
+                    p.ov_start,
+                    p.morsel_start,
+                    p.page_active,
+                    rle_buf,
+                    out_active,
+                    kept,
+                    selected,
+                )
+            }
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "The decoder passes parallel predicate and selection buffers to its hot path"
@@ -1609,234 +1755,97 @@ fn filter_column_morsel_from_chunk(
                         let raw_buf = raw_buf_ref.as_slice(&scratch.dict_buf);
                         let comp = compiled.as_ref().unwrap();
                         let dict_len = *dict_nv;
-                        match &parsed.valid_bm {
-                            None => {
-                                if let Some(act_slice) = page_active {
-                                    if pass_count.is_none() && plain_pieces.is_empty() {
-                                        // Lazy sparse path: evaluate predicate ONLY on active rows,
-                                        // writing surviving values directly into `typed_sink` (or
-                                        // discarding).
-                                        if typed_sink.is_none() {
-                                            typed_sink = TypedSink::with_capacity_or_discard(
-                                                dt,
-                                                init_cap,
-                                                keep_values,
-                                            );
-                                        }
-                                        let sink = typed_sink.as_mut().unwrap();
-                                        filter_rle_raw_dict_lazy_active(
-                                            comp,
-                                            raw_buf,
-                                            rle_data,
-                                            bit_width,
-                                            parsed.non_null_count,
-                                            morsel_start,
-                                            page_row_base,
-                                            act_slice,
-                                            &mut scratch.rle_buf,
-                                            &mut out_active,
-                                            sink,
-                                        )?;
-                                    } else {
-                                        let pc = ensure_pass_count(
-                                            pass_count,
-                                            comp,
-                                            raw_buf,
-                                            dict_len,
-                                            &mut scratch.dict_pass_words,
-                                        );
-                                        if pc == 0 {
-                                            continue;
-                                        }
-                                        if keep_values && kept_dict_ids.capacity() == 0 {
-                                            kept_dict_ids.reserve(init_cap);
-                                        }
-                                        if pc == dict_len {
-                                            filter_rle_all_pass(
-                                                None,
-                                                rle_data,
-                                                bit_width,
-                                                parsed.non_null_count,
-                                                dict_len,
-                                                local_start,
-                                                local_end,
-                                                ov_start,
-                                                ov_end,
-                                                morsel_start,
-                                                page_row_base,
-                                                Some(act_slice),
-                                                &mut scratch.rle_buf,
-                                                &mut out_active,
-                                                keep_values.then_some(&mut kept_dict_ids),
-                                            )?;
-                                        } else {
-                                            filter_rle_active_with(
-                                                rle_data,
-                                                bit_width,
-                                                parsed.non_null_count,
-                                                morsel_start,
-                                                page_row_base,
-                                                act_slice,
-                                                dict_len,
-                                                &mut scratch.rle_buf,
-                                                &mut out_active,
-                                                keep_values.then_some(&mut kept_dict_ids),
-                                                |dict_id| {
-                                                    dict_word_is_set(
-                                                        &scratch.dict_pass_words,
-                                                        dict_len,
-                                                        dict_id,
-                                                    )
-                                                },
-                                            )?;
-                                        }
-                                    }
-                                } else {
-                                    let pc = ensure_pass_count(
-                                        pass_count,
-                                        comp,
-                                        raw_buf,
-                                        dict_len,
-                                        &mut scratch.dict_pass_words,
-                                    );
-                                    if pc == 0 {
-                                        continue;
-                                    }
-                                    if keep_values && kept_dict_ids.capacity() == 0 {
-                                        kept_dict_ids.reserve(init_cap);
-                                    }
-                                    if pc == dict_len {
-                                        filter_rle_all_pass(
-                                            None,
-                                            rle_data,
-                                            bit_width,
-                                            parsed.non_null_count,
-                                            dict_len,
-                                            local_start,
-                                            local_end,
-                                            ov_start,
-                                            ov_end,
-                                            morsel_start,
-                                            page_row_base,
-                                            None,
-                                            &mut scratch.rle_buf,
-                                            &mut out_active,
-                                            keep_values.then_some(&mut kept_dict_ids),
-                                        )?;
-                                    } else {
-                                        let base_m = (ov_start - morsel_start) as u32;
-                                        filter_rle_dict_dense(
-                                            rle_data,
-                                            bit_width,
-                                            parsed.non_null_count,
-                                            local_start,
-                                            local_end,
-                                            base_m,
-                                            &scratch.dict_pass_words,
-                                            dict_len,
-                                            &mut out_active,
-                                            keep_values.then_some(&mut kept_dict_ids),
-                                        )?;
-                                    }
-                                }
+                        if parsed.valid_bm.is_none()
+                            && let Some(act_slice) = page_active
+                            && pass_count.is_none()
+                            && plain_pieces.is_empty()
+                        {
+                            // Lazy sparse path: evaluate predicate ONLY on active rows,
+                            // writing surviving values directly into `typed_sink` (or discarding).
+                            if typed_sink.is_none() {
+                                typed_sink =
+                                    TypedSink::with_capacity_or_discard(dt, init_cap, keep_values);
                             }
-                            Some(bm) => {
-                                let pc = ensure_pass_count(
-                                    pass_count,
-                                    comp,
-                                    raw_buf,
+                            filter_rle_raw_dict_lazy_active(
+                                comp,
+                                raw_buf,
+                                rle_data,
+                                bit_width,
+                                parsed.non_null_count,
+                                morsel_start,
+                                page_row_base,
+                                act_slice,
+                                &mut scratch.rle_buf,
+                                &mut out_active,
+                                typed_sink.as_mut().unwrap(),
+                            )?;
+                        } else {
+                            let pc = ensure_pass_count(
+                                pass_count,
+                                comp,
+                                raw_buf,
+                                dict_len,
+                                &mut scratch.dict_pass_words,
+                            );
+                            let words = &scratch.dict_pass_words;
+                            filter_rle_dict_page(
+                                RleDictPage {
+                                    valid_bm: parsed.valid_bm.as_ref(),
+                                    rle_data,
+                                    bit_width,
+                                    non_null_count: parsed.non_null_count,
                                     dict_len,
-                                    &mut scratch.dict_pass_words,
-                                );
-                                if pc == 0 {
-                                    continue;
-                                }
-                                if keep_values && kept_dict_ids.capacity() == 0 {
-                                    kept_dict_ids.reserve(init_cap);
-                                }
-                                if pc == dict_len {
-                                    filter_rle_all_pass(
-                                        Some(bm),
-                                        rle_data,
-                                        bit_width,
-                                        parsed.non_null_count,
-                                        dict_len,
-                                        local_start,
-                                        local_end,
-                                        ov_start,
-                                        ov_end,
-                                        morsel_start,
-                                        page_row_base,
-                                        page_active,
-                                        &mut scratch.rle_buf,
-                                        &mut out_active,
-                                        keep_values.then_some(&mut kept_dict_ids),
-                                    )?;
-                                } else if page_active.is_none()
-                                    && local_start == 0
-                                    && local_end == bm.len()
-                                    && pc <= dict_len / 8
-                                {
-                                    // For a sparse dictionary, unpack and filter in blocks.
-                                    // Process the entire ID stream so validation still sees
-                                    // every code. Only hits need a physical row number.
-                                    let before = out_active.len();
-                                    let base = (ov_start - morsel_start) as u32;
-                                    filter_rle_dict_dense(
-                                        rle_data,
-                                        bit_width,
-                                        parsed.non_null_count,
-                                        0,
-                                        parsed.non_null_count,
-                                        base,
-                                        &scratch.dict_pass_words,
-                                        dict_len,
-                                        &mut out_active,
-                                        keep_values.then_some(&mut kept_dict_ids),
-                                    )?;
-                                    restore_packed_positions(&mut out_active[before..], bm, base);
-                                } else {
-                                    filter_rle_nullable_with(
-                                        bm,
-                                        rle_data,
-                                        bit_width,
-                                        parsed.non_null_count,
-                                        dict_len,
-                                        local_start,
-                                        local_end,
-                                        ov_start,
-                                        morsel_start,
-                                        page_active,
-                                        &mut scratch.rle_buf,
-                                        &mut out_active,
-                                        keep_values.then_some(&mut kept_dict_ids),
-                                        |dict_id| {
-                                            dict_word_is_set(
-                                                &scratch.dict_pass_words,
-                                                dict_len,
-                                                dict_id,
-                                            )
-                                        },
-                                    )?;
-                                }
-                            }
+                                    pass_count: pc,
+                                    local_start,
+                                    local_end,
+                                    ov_start,
+                                    ov_end,
+                                    morsel_start,
+                                    page_row_base,
+                                    page_active,
+                                    init_cap,
+                                    keep_values,
+                                },
+                                Some(words),
+                                &mut scratch.rle_buf,
+                                &mut out_active,
+                                &mut kept_dict_ids,
+                                |dict_id| dict_word_is_set(words, dict_len, dict_id),
+                            )?;
                         }
                     }
                     FilterDictState::Decoded { pass: d_sel, .. } => {
                         let count = d_sel.active_count();
-                        if count == 0 {
-                            continue;
+                        let dict_len = d_sel.len();
+                        let single = (count == 1)
+                            .then(|| d_sel.as_bitmap().and_then(|b| b.iter_set_bits().next()))
+                            .flatten();
+                        let selected = |id: u32| {
+                            single.map_or_else(
+                                || d_sel.is_selected(id as usize),
+                                |value| value == id as usize,
+                            )
+                        };
+                        let has_dense_words = count > 0
+                            && count < dict_len
+                            && page_active.is_none()
+                            && d_sel.as_bitmap().is_some();
+                        if has_dense_words && let Some(bm) = d_sel.as_bitmap() {
+                            let nw = bm.num_words();
+                            scratch.dict_pass_words.clear();
+                            scratch.dict_pass_words.reserve(nw);
+                            for w in 0..nw {
+                                scratch.dict_pass_words.push(bm.get_word(w));
+                            }
                         }
-                        if keep_values && kept_dict_ids.capacity() == 0 {
-                            kept_dict_ids.reserve(init_cap);
-                        }
-                        if count == d_sel.len() {
-                            filter_rle_all_pass(
-                                parsed.valid_bm.as_ref(),
+                        filter_rle_dict_page(
+                            RleDictPage {
+                                valid_bm: parsed.valid_bm.as_ref(),
                                 rle_data,
                                 bit_width,
-                                parsed.non_null_count,
-                                d_sel.len(),
+                                non_null_count: parsed.non_null_count,
+                                dict_len,
+                                pass_count: count,
                                 local_start,
                                 local_end,
                                 ov_start,
@@ -1844,102 +1853,15 @@ fn filter_column_morsel_from_chunk(
                                 morsel_start,
                                 page_row_base,
                                 page_active,
-                                &mut scratch.rle_buf,
-                                &mut out_active,
-                                keep_values.then_some(&mut kept_dict_ids),
-                            )?;
-                        } else {
-                            let single = if count == 1 {
-                                d_sel.as_bitmap().and_then(|b| b.iter_set_bits().next())
-                            } else {
-                                None
-                            };
-                            let selected = |id: u32| {
-                                single.map_or_else(
-                                    || d_sel.is_selected(id as usize),
-                                    |value| value == id as usize,
-                                )
-                            };
-                            match &parsed.valid_bm {
-                                None => {
-                                    if let Some(act_slice) = page_active {
-                                        filter_rle_active_with(
-                                            rle_data,
-                                            bit_width,
-                                            parsed.non_null_count,
-                                            morsel_start,
-                                            page_row_base,
-                                            act_slice,
-                                            d_sel.len(),
-                                            &mut scratch.rle_buf,
-                                            &mut out_active,
-                                            keep_values.then_some(&mut kept_dict_ids),
-                                            selected,
-                                        )?;
-                                    } else {
-                                        let base_m = (ov_start - morsel_start) as u32;
-                                        if let Some(bm) = d_sel.as_bitmap() {
-                                            let nw = bm.num_words();
-                                            scratch.dict_pass_words.clear();
-                                            scratch.dict_pass_words.reserve(nw);
-                                            for w in 0..nw {
-                                                scratch.dict_pass_words.push(bm.get_word(w));
-                                            }
-                                            filter_rle_dict_dense(
-                                                rle_data,
-                                                bit_width,
-                                                parsed.non_null_count,
-                                                local_start,
-                                                local_end,
-                                                base_m,
-                                                &scratch.dict_pass_words,
-                                                d_sel.len(),
-                                                &mut out_active,
-                                                keep_values.then_some(&mut kept_dict_ids),
-                                            )?;
-                                        } else {
-                                            decode_dict_ids(
-                                                rle_data,
-                                                bit_width,
-                                                parsed.non_null_count,
-                                                d_sel.len(),
-                                                &mut scratch.rle_buf,
-                                            )?;
-                                            for (rel, &dict_id) in scratch.rle_buf
-                                                [local_start..local_end]
-                                                .iter()
-                                                .enumerate()
-                                            {
-                                                if selected(dict_id) {
-                                                    out_active.push(base_m + rel as u32);
-                                                    if keep_values {
-                                                        kept_dict_ids.push(dict_id);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                Some(bm) => {
-                                    filter_rle_nullable_with(
-                                        bm,
-                                        rle_data,
-                                        bit_width,
-                                        parsed.non_null_count,
-                                        d_sel.len(),
-                                        local_start,
-                                        local_end,
-                                        ov_start,
-                                        morsel_start,
-                                        page_active,
-                                        &mut scratch.rle_buf,
-                                        &mut out_active,
-                                        keep_values.then_some(&mut kept_dict_ids),
-                                        selected,
-                                    )?;
-                                }
-                            }
-                        }
+                                init_cap,
+                                keep_values,
+                            },
+                            has_dense_words.then_some(scratch.dict_pass_words.as_slice()),
+                            &mut scratch.rle_buf,
+                            &mut out_active,
+                            &mut kept_dict_ids,
+                            selected,
+                        )?;
                     }
                 }
                 if !kept_dict_ids.is_empty() {
