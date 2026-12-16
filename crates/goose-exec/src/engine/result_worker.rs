@@ -25,7 +25,7 @@ use crate::metrics::ExecutionProfile;
 type Profile = Option<Box<ExecutionProfile>>;
 type Job = Box<dyn FnOnce() -> Profile + Send>;
 
-struct Worker {
+pub struct Worker {
     jobs: mpsc::Sender<Job>,
     results: mpsc::Receiver<Profile>,
     thread: thread::JoinHandle<()>,
@@ -63,20 +63,20 @@ impl Worker {
 
 /// A slow reader can park its producer on output credit. Limit the number
 /// retained between streams, while letting each live stream make progress.
-pub(super) struct ResultWorkers {
-    idle: Mutex<Vec<Worker>>,
+pub struct ResultWorkers {
+    pub idle: Mutex<Vec<Worker>>,
     max_idle: usize,
 }
 
 impl ResultWorkers {
-    pub(super) fn new(max_idle: usize) -> Self {
+    pub fn new(max_idle: usize) -> Self {
         Self {
             idle: Mutex::new(Vec::new()),
             max_idle,
         }
     }
 
-    pub(super) fn start(
+    pub fn start(
         self: &Arc<Self>,
         run: impl FnOnce() -> Profile + Send + 'static,
     ) -> io::Result<ResultProducer> {
@@ -104,7 +104,7 @@ impl Drop for ResultWorkers {
     }
 }
 
-pub(super) struct ResultProducer {
+pub struct ResultProducer {
     worker: Worker,
     pool: Arc<ResultWorkers>,
 }
@@ -112,7 +112,7 @@ pub(super) struct ResultProducer {
 impl ResultProducer {
     /// Waits for the job and returns what it reported. A worker that stopped before
     /// reporting, because its job panicked outside every panic boundary, is an error.
-    pub(super) fn finish(self) -> Result<Profile, ExecError> {
+    pub fn finish(self) -> Result<Profile, ExecError> {
         let Self { worker, pool } = self;
         let Ok(profile) = worker.results.recv() else {
             worker.stop();
@@ -129,49 +129,5 @@ impl ResultProducer {
         }
         worker.stop();
         Ok(profile)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_parked_reader_does_not_block_another_producer() {
-        let pool = Arc::new(ResultWorkers::new(1));
-        let (release, wait) = mpsc::channel();
-        let parked = pool
-            .start(move || {
-                wait.recv().unwrap();
-                None
-            })
-            .unwrap();
-
-        let (ids, observed) = mpsc::channel();
-        for _ in 0..2 {
-            let ids = ids.clone();
-            let producer = pool
-                .start(move || {
-                    ids.send(thread::current().id()).unwrap();
-                    None
-                })
-                .unwrap();
-            producer.finish().unwrap();
-        }
-        assert_eq!(observed.recv().unwrap(), observed.recv().unwrap());
-        release.send(()).unwrap();
-        parked.finish().unwrap();
-        assert_eq!(pool.idle.lock().len(), 1);
-    }
-
-    #[test]
-    fn a_panicked_producer_is_discarded() {
-        let pool = Arc::new(ResultWorkers::new(1));
-        let failed = pool.start(|| panic!("injected producer failure")).unwrap();
-        let error = failed.finish().unwrap_err();
-        assert_eq!(error.code, goose_ir::ErrorCode::Internal);
-        assert!(pool.idle.lock().is_empty());
-        pool.start(|| None).unwrap().finish().unwrap();
-        assert_eq!(pool.idle.lock().len(), 1);
     }
 }

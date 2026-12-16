@@ -15,54 +15,24 @@
 //! Synchronous framed TCP transport, RPC connection pooling, pull-shuffle data channels,
 //! and worker listener queues for distributed execution.
 
-mod client;
+pub(crate) mod client;
 pub(crate) mod data_server;
-mod framing;
-mod listener;
-mod reactor;
-#[cfg(test)]
-mod tests;
+pub(crate) mod framing;
+pub(crate) mod listener;
+pub(crate) mod reactor;
+
 pub mod tunnel;
 
 use std::time::Duration;
 
-/// Accepts one connection within `limit`, so a test whose client never connects fails
-/// instead of hanging in `accept`.
-#[cfg(test)]
-pub(crate) fn accept_within(
-    listener: &std::net::TcpListener,
-    limit: Duration,
-) -> std::io::Result<std::net::TcpStream> {
-    listener.set_nonblocking(true)?;
-    let deadline = fastant::Instant::now() + limit;
-    loop {
-        match listener.accept() {
-            Ok((socket, _)) => {
-                socket.set_nonblocking(false)?;
-                return Ok(socket);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                if fastant::Instant::now() >= deadline {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "no connection arrived",
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            Err(error) => return Err(error),
-        }
-    }
-}
-
 pub(crate) const MAX_FRAME_BYTES: usize = 256 * 1024 * 1024;
-const MAX_SPLIT_FRAME_BYTES: usize = 16 * 1024;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-pub(super) const FRAME_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const MAX_SPLIT_FRAME_BYTES: usize = 16 * 1024;
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const FRAME_TIMEOUT: Duration = Duration::from_secs(15);
 /// Bulk shuffle frames (committed chunk pulls, pushed and restored chunks, credited mux
 /// chunks) can wait behind local spill I/O on either peer. They get this budget instead of
 /// [`FRAME_TIMEOUT`], always capped by the query deadline.
-pub(super) const TRANSFER_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const TRANSFER_TIMEOUT: Duration = Duration::from_secs(60);
 /// Once a transfer body is admitted and arriving, a wait this long for its next byte fails
 /// the transfer as stalled, well before [`TRANSFER_TIMEOUT`] runs out.
 pub(super) const TRANSFER_IDLE_TIMEOUT: Duration = FRAME_TIMEOUT;
@@ -94,11 +64,7 @@ pub use framing::read_frame;
 pub(crate) use framing::read_frame_bounded;
 pub use framing::write_frame;
 pub(crate) use listener::TransferScopes;
-#[cfg(test)]
-pub(crate) use listener::start_listener;
 pub(crate) use listener::start_listener_with_auth;
-#[cfg(test)]
-pub(crate) use listener::start_stage_listener;
 pub(crate) use listener::start_stage_listener_with_data;
 pub use tunnel::TUNNEL_ADDR_PREFIX;
 pub use tunnel::TUNNEL_COORDINATOR_ADDR;

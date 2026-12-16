@@ -63,7 +63,7 @@ fn union_branch_is_streaming(plan: &PhysicalPlan) -> bool {
     }
 }
 
-pub(in crate::engine) fn run_decomposed_pipeline(
+pub fn run_decomposed_pipeline(
     source: PipelineSource,
     steps: Vec<StreamStep>,
     ordered: bool,

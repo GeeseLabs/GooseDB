@@ -714,7 +714,7 @@ impl HashAggExec {
 
     /// Returns true if this `HashAggMode::Partial` operator can bypass partial hash-table
     /// aggregation by projecting each input row 1:1 into its partial-state columns.
-    pub(crate) fn can_bypass_partial(&self) -> bool {
+    pub fn can_bypass_partial(&self) -> bool {
         if self.mode != HashAggMode::Partial
             || self.group_exprs.is_empty()
             || self.positional_groups
@@ -734,7 +734,7 @@ impl HashAggExec {
     /// Projects one raw input batch 1:1 into `HashAggMode::Partial` output batches without
     /// building or probing a partial hash table. `decode_group` lets callers restore
     /// dictionary-encoded join build keys as zero-copy `Vector::Dictionary` columns.
-    pub(crate) fn project_raw_to_partial(
+    pub fn project_raw_to_partial(
         &self,
         batch: &RowVector,
         output_schema: &Arc<Schema>,

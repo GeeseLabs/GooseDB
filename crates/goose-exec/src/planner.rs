@@ -17,14 +17,14 @@ mod display;
 mod join;
 mod order;
 mod physical;
-mod prune;
+pub(crate) mod prune;
 pub use display::ScanPruning;
 pub(crate) use join::swap_build_side;
 pub use physical::PhysicalCteDef;
 pub use physical::PhysicalPlan;
 pub(crate) use prune::prune_join_outputs;
 pub(crate) mod build_side;
-mod eager;
+pub(crate) mod eager;
 pub use build_side::BuildSide;
 pub use build_side::LeftBuild;
 pub use build_side::WitnessSpec;
@@ -34,7 +34,7 @@ use properties::Required;
 pub(crate) use properties::hash_partitioning;
 pub(crate) mod cardinality;
 pub(crate) mod filter_lineage;
-mod size;
+pub(crate) mod size;
 mod verify;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -80,7 +80,7 @@ fn join_display<T: Display>(items: &[T]) -> String {
         .join(", ")
 }
 
-fn all_field_keys(schema: &Schema) -> HashSet<ColumnId> {
+pub(crate) fn all_field_keys(schema: &Schema) -> HashSet<ColumnId> {
     schema
         .fields
         .iter()
@@ -1692,6 +1692,3 @@ pub fn estimate_scan_work_with_stats(
     });
     output_work.max(input_bytes.unwrap_or_default())
 }
-
-#[cfg(test)]
-mod tests;

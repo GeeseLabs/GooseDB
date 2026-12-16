@@ -20,7 +20,7 @@ use goose_ir::stats::literal_domain;
 
 use super::*;
 
-type Catalog = HashMap<String, Arc<dyn TableSource>>;
+pub type Catalog = HashMap<String, Arc<dyn TableSource>>;
 
 /// Adapts a live `Catalog` with an optional external `StatisticsProvider` into a
 /// single `StatisticsProvider` for logical and physical cardinality estimation.
@@ -149,18 +149,14 @@ pub(crate) fn plan_has_filter_or_reduction(plan: &PhysicalPlan) -> bool {
     }
 }
 
-pub(crate) fn estimated_filter_rows(p: &PhysicalPlan, catalog: &Catalog) -> Option<f64> {
+pub fn estimated_filter_rows(p: &PhysicalPlan, catalog: &Catalog) -> Option<f64> {
     filter_rows(p, catalog, &HashMap::new())
 }
 
 /// Estimate distinct values originating on an inner join's probe. A build
 /// duplicate may repeat a probe row, but cannot add a distinct probe value.
 /// This estimate only prices publishing an already-required broadcast.
-pub(crate) fn published_probe_keys(
-    plan: &PhysicalPlan,
-    slot: usize,
-    catalog: &Catalog,
-) -> Option<f64> {
+pub fn published_probe_keys(plan: &PhysicalPlan, slot: usize, catalog: &Catalog) -> Option<f64> {
     let PhysicalPlan::Exchange {
         input,
         partitioning: Partitioning::Broadcast,
@@ -193,10 +189,7 @@ pub(crate) fn published_probe_keys(
         .reduce(f64::min)
 }
 
-pub(crate) fn estimated_scan_rows(
-    spec: &goose_ir::TableScanSpec,
-    catalog: &Catalog,
-) -> Option<f64> {
+pub fn estimated_scan_rows(spec: &goose_ir::TableScanSpec, catalog: &Catalog) -> Option<f64> {
     scan(spec, &spec.filters, catalog, None, None).map(|e| e.est_rows)
 }
 
@@ -219,11 +212,7 @@ fn filter_input(mut plan: &PhysicalPlan) -> (&PhysicalPlan, f64) {
     }
 }
 
-pub(crate) fn filter_rows(
-    p: &PhysicalPlan,
-    catalog: &Catalog,
-    ctes: &HashMap<u64, f64>,
-) -> Option<f64> {
+pub fn filter_rows(p: &PhysicalPlan, catalog: &Catalog, ctes: &HashMap<u64, f64>) -> Option<f64> {
     use PhysicalPlan::*;
     let (node, factor) = filter_input(p);
     let rows = match node {

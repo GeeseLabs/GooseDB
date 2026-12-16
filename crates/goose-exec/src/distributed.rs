@@ -27,12 +27,11 @@ use crate::error::ExecError;
 
 pub mod cluster;
 pub mod event_dag;
-#[cfg(test)]
-mod fault_matrix;
+
 pub mod partition_store;
 pub mod protocol;
 pub mod pull_stream;
-mod result_stream;
+pub(crate) mod result_stream;
 pub mod runtime_filter_codec;
 pub(crate) mod slots;
 pub use slots::SlotAction;
@@ -46,8 +45,8 @@ pub use cluster::WorkerNode;
 pub use cluster::WorkerTunnelDispatcher;
 pub use cluster::verify_plan_layouts;
 
-mod inbox;
-mod packed;
+pub(crate) mod inbox;
+pub(crate) mod packed;
 pub(crate) mod shuffle;
 
 /// Typed error for distributed stage execution and wire RPCs, carrying an optional
@@ -180,95 +179,3 @@ impl fmt::Display for DistributedError {
 }
 
 impl std::error::Error for DistributedError {}
-
-#[cfg(test)]
-mod tests {
-    use exn::Exn;
-    use goose_vector::IoError;
-
-    use super::protocol::WireMessage;
-    use super::*;
-
-    #[test]
-    fn corrupt_parquet_eof_is_data_corruption_not_transport() {
-        let io_err = Exn::new(IoError::data_corruption(
-            "Parquet error: EOF: Unexpected EOF while reading page",
-        ));
-        let err = DistributedError::from_io(io_err);
-        assert_eq!(err.code, ErrorCode::DataCorruption);
-        let wire = WireMessage::error(err.code, err.message.clone());
-        let decoded = WireMessage::decode(&wire.encode()).unwrap();
-        match decoded {
-            WireMessage::Error { code, message, .. } => {
-                assert_eq!(code, ErrorCode::DataCorruption);
-                assert_eq!(message, err.message);
-            }
-            other => panic!("unexpected decoded message: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn wire_error_preserves_exn_report_and_decodes_legacy_frames() {
-        use goose_ir::ErrorContext;
-
-        let root = Exn::new(IoError::data_corruption("truncated parquet page"));
-        let wrapped = root.raise(IoError::data_corruption("scan morsel failed"));
-        let err = (*DistributedError::from_io(wrapped))
-            .clone()
-            .with_context(ErrorContext {
-                query_id: Some("q-99".into()),
-                stage_id: Some(2),
-                attempt: Some(1),
-                worker_id: Some("10.0.0.9:9001".into()),
-                operator: Some("ParquetScan".into()),
-            });
-        let wire = WireMessage::from_distributed(err);
-        let decoded = WireMessage::decode(&wire.encode()).unwrap();
-        match decoded {
-            WireMessage::Error {
-                code,
-                message,
-                report,
-            } => {
-                assert_eq!(code, ErrorCode::DataCorruption);
-                assert_eq!(message, "scan morsel failed");
-                let report = report.expect("structured error report preserved across wire");
-                assert_eq!(report.code, ErrorCode::DataCorruption);
-                assert_eq!(report.context.query_id.as_deref(), Some("q-99"));
-                assert_eq!(report.context.stage_id, Some(2));
-                assert_eq!(report.context.attempt, Some(1));
-                assert_eq!(report.context.worker_id.as_deref(), Some("10.0.0.9:9001"));
-                assert!(
-                    report.causes.len() >= 2,
-                    "expected exn cause chain frames, got {:?}",
-                    report.causes
-                );
-                assert!(
-                    report
-                        .causes
-                        .iter()
-                        .any(|f| f.message.contains("truncated parquet page")),
-                    "root cause must survive wire roundtrip: {:?}",
-                    report.causes
-                );
-            }
-            other => panic!("unexpected decoded message: {other:?}"),
-        }
-
-        // Legacy Error frame (without trailing report block) still decodes cleanly.
-        let legacy = WireMessage::error(ErrorCode::Transport, "legacy peer error");
-        let legacy_bytes = legacy.encode();
-        match WireMessage::decode(&legacy_bytes).unwrap() {
-            WireMessage::Error {
-                code,
-                message,
-                report,
-            } => {
-                assert_eq!(code, ErrorCode::Transport);
-                assert_eq!(message, "legacy peer error");
-                assert!(report.is_none());
-            }
-            other => panic!("unexpected decoded legacy message: {other:?}"),
-        }
-    }
-}

@@ -49,13 +49,13 @@ pub(super) fn run_driver_tasks<T: Send>(
 }
 
 /// Keeps one sink, join scratch set, and source cursor with each logical driver.
-pub(super) struct SinkDriverState<'a, S> {
-    pub(super) sink: DriverSink<'a>,
-    pub(super) scratches: Vec<JoinProbeScratch>,
-    pub(super) cursor: S,
-    pub(super) blocked: Option<DriverBlock>,
+pub struct SinkDriverState<'a, S> {
+    pub sink: DriverSink<'a>,
+    pub scratches: Vec<JoinProbeScratch>,
+    pub cursor: S,
+    pub blocked: Option<DriverBlock>,
     // A leased scan must acknowledge its claimed indices even after a sibling reaches LIMIT.
-    pub(super) has_open_claim: bool,
+    pub has_open_claim: bool,
 }
 
 pub(super) fn run_sink_driver_tasks_quanta<'a, S: Send>(
@@ -87,7 +87,7 @@ pub(super) fn run_sink_driver_tasks_quanta<'a, S: Send>(
     schedule_sink_drivers(sink_kind, count, &init, &more)
 }
 
-pub(super) fn schedule_sink_drivers<'a, S: Send>(
+pub fn schedule_sink_drivers<'a, S: Send>(
     sink_kind: &PipelineSinkKind<'a>,
     count: usize,
     init: &(impl Fn(usize) -> exn::Result<SinkDriverState<'a, S>, ExecError> + Sync),
@@ -157,7 +157,7 @@ pub(super) fn schedule_sink_drivers<'a, S: Send>(
     run_driver_tasks_quanta(count, init, more)
 }
 
-pub(super) fn run_driver_tasks_quanta<'a, S: Send>(
+pub fn run_driver_tasks_quanta<'a, S: Send>(
     count: usize,
     init: &(impl Fn(usize) -> exn::Result<SinkDriverState<'a, S>, ExecError> + Sync),
     advance: &(impl Fn(&mut SinkDriverState<'a, S>) -> exn::Result<bool, ExecError> + Sync),
@@ -292,51 +292,4 @@ fn run_scoped_sink_drivers<T: Send>(
                 .ok_or_else(|| ExecError::internal(missing_msg).into())
         })
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::atomic::AtomicBool;
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::atomic::Ordering;
-
-    use super::*;
-    use crate::engine::RootOutput;
-    use crate::engine::pull::PhysicalPullSink;
-    use crate::memory_pool::MemoryPool;
-    use crate::spill_buffer::SpillableBatchBuffer;
-
-    #[test]
-    fn a_native_single_driver_pull_never_creates_the_worker_pool() {
-        let host = goose_ir::GlobalContext::isolated().build();
-        let _entered = host.enter();
-        let exec = crate::ExecGlobalContext::current();
-        let output: RootOutput = Arc::new(|_| Ok(()));
-        let sink = PhysicalPullSink::for_output(
-            output,
-            MemoryPool::new(1 << 20),
-            Arc::new(AtomicBool::new(false)),
-        );
-        let kind = PipelineSinkKind::Pull(&sink);
-        let init = |_| {
-            Ok(SinkDriverState {
-                sink: DriverSink::Collect(SpillableBatchBuffer::new(
-                    None,
-                    None,
-                    OperatorMetrics::new_arc(),
-                    "Native pull test",
-                )),
-                scratches: Vec::new(),
-                cursor: (),
-                blocked: None,
-                has_open_claim: false,
-            })
-        };
-        let steps = AtomicUsize::new(0);
-        let more = |_: &mut SinkDriverState<'_, ()>| Ok(steps.fetch_add(1, Ordering::Relaxed) < 3);
-        let sinks = schedule_sink_drivers(&kind, 1, &init, &more).unwrap();
-        assert_eq!(sinks.len(), 1);
-        assert_eq!(steps.into_inner(), 4);
-        assert!(!exec.has_morsel_pool(), "a single native driver ran inline");
-    }
 }

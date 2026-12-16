@@ -20,7 +20,7 @@ use crate::operators::semi_filter::build_probe_filters;
 
 /// Materialize the small preserved side once. A necessary membership filter on the
 /// opposite scan can discard rows even for ANTI because the preserved side is untouched.
-pub(super) fn build(
+pub fn build(
     plan: &PhysicalPlan,
     keys: &[(usize, String)],
     base: u64,

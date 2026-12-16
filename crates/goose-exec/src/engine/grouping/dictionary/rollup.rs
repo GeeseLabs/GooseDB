@@ -408,7 +408,7 @@ impl UnifiedRollupColumn {
     }
 }
 
-pub(in crate::engine) struct UnifiedRollupInput {
+pub struct UnifiedRollupInput {
     pub stream: BatchStream,
     pub schema: Schema,
     pub decode_slots: Vec<Option<Vector>>,
@@ -419,7 +419,7 @@ pub(in crate::engine) struct UnifiedRollupInput {
 /// rollup keys arrive dictionary-encoded (for example across a distributed shuffle exchange),
 /// unifies per-chunk dictionaries into compact per-worker integer codes (`UInt8`/`UInt16`/`UInt32`)
 /// so rollup levels can use packed fixed-width keys and decode once on output.
-pub(in crate::engine) fn drain_and_unify_rollup_input(
+pub fn drain_and_unify_rollup_input(
     source: BatchStream,
     orig_child_schema: &Schema,
     projections: &[Vec<Expr>],

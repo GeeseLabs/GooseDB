@@ -170,7 +170,7 @@ fn reorder_agg_keys(
     (new_exprs, Schema::new(new_fields), inv_perm)
 }
 
-pub(in super::super) struct CoPartitionedJoinSource {
+pub struct CoPartitionedJoinSource {
     pub(super) tables: CoPartitionedJoinTables,
     pub(super) left_operator: String,
     pub(super) right_operator: String,

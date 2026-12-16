@@ -23,7 +23,7 @@ use super::*;
 
 /// Drop a duplicate layout boundary while keeping the outer boundary available
 /// for a join's key publication. Only direct projections can move across it.
-pub(crate) fn collapse_hash_exchange(plan: &mut P) {
+pub fn collapse_hash_exchange(plan: &mut P) {
     let P::Exchange {
         input,
         partitioning: part @ Partitioning::Hash(_, _),
@@ -331,7 +331,7 @@ pub(crate) fn filter_origin(
 }
 
 /// Earlier-stage consumers restrict publication to scans behind an exchange.
-pub(crate) fn probe_columns<'a>(
+pub fn probe_columns<'a>(
     plan: &'a mut PhysicalPlan,
     slot: usize,
     cross_joins: bool,
@@ -416,7 +416,7 @@ type TypedKeys = Vec<(Expr, DataType)>;
 
 /// Ordered, typed hash keys name the worker that owns each matching row.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Distribution {
+pub enum Distribution {
     Any,
     Single,
     Broadcast,
@@ -449,7 +449,7 @@ fn typed_keys(exprs: &[Expr], schema: &Schema) -> Option<TypedKeys> {
 }
 
 impl Distribution {
-    pub(crate) fn from_partition(part: &Partitioning, schema: &Schema) -> Self {
+    pub fn from_partition(part: &Partitioning, schema: &Schema) -> Self {
         match part {
             Partitioning::Single => Distribution::Single,
             Partitioning::Broadcast => Distribution::Broadcast,
@@ -503,16 +503,11 @@ impl Distribution {
         Distribution::Hash(out_classes, n)
     }
 
-    pub(crate) fn colocates(&self, schema: &Schema, keys: &Partitioning, subset: bool) -> bool {
+    pub fn colocates(&self, schema: &Schema, keys: &Partitioning, subset: bool) -> bool {
         *self == Distribution::Single || self.satisfies(schema, keys, subset)
     }
 
-    pub(crate) fn satisfies(
-        &self,
-        schema: &Schema,
-        part: &Partitioning,
-        allow_subset: bool,
-    ) -> bool {
+    pub fn satisfies(&self, schema: &Schema, part: &Partitioning, allow_subset: bool) -> bool {
         match (part, self) {
             (Partitioning::Single, Distribution::Single)
             | (Partitioning::Broadcast, Distribution::Broadcast)
@@ -579,7 +574,7 @@ fn remap<I: IntoIterator<Item = usize>>(
     Distribution::Hash(mapped, n)
 }
 
-pub(crate) fn hash_partitioning(plan: &P) -> Option<Partitioning> {
+pub fn hash_partitioning(plan: &P) -> Option<Partitioning> {
     match delivered_distribution(plan) {
         Distribution::Hash(keys, n) if !keys.is_empty() => Some(Partitioning::Hash(
             keys.into_iter()
@@ -594,7 +589,7 @@ pub(crate) fn hash_partitioning(plan: &P) -> Option<Partitioning> {
     }
 }
 
-pub(super) fn delivered_distribution(plan: &P) -> Distribution {
+pub fn delivered_distribution(plan: &P) -> Distribution {
     distribution_from_children(plan, |_, child| delivered_distribution(child))
 }
 
@@ -874,21 +869,21 @@ pub(crate) fn input_layout_requirement(
     }
 }
 
-fn exchange(input: P, partitioning: Partitioning) -> P {
+pub fn exchange(input: P, partitioning: Partitioning) -> P {
     P::Exchange {
         input: Box::new(input),
         partitioning,
     }
 }
 
-pub(crate) struct JoinAlignment {
+pub struct JoinAlignment {
     workers: usize,
-    pub(crate) left: Option<Vec<Expr>>,
-    pub(crate) right: Option<Vec<Expr>>,
+    pub left: Option<Vec<Expr>>,
+    pub right: Option<Vec<Expr>>,
 }
 
 impl JoinAlignment {
-    pub(super) fn new(
+    pub fn new(
         left: &P,
         right: &P,
         on: &[(Expr, Expr)],
@@ -950,7 +945,7 @@ impl JoinAlignment {
         clippy::too_many_arguments,
         reason = "Compares greedy single-join alignment against two-step parent-preferred lookahead"
     )]
-    pub(super) fn with_lookahead(
+    pub fn with_lookahead(
         left: &P,
         right: &P,
         on: &[(Expr, Expr)],
@@ -1071,7 +1066,7 @@ impl JoinAlignment {
             .saturating_add(self.right.as_ref().map_or(0, |_| rbytes))
     }
 
-    pub(super) fn apply(self, left: P, right: P) -> (P, P) {
+    pub fn apply(self, left: P, right: P) -> (P, P) {
         let partition = |p, keys: Option<Vec<Expr>>| match keys {
             Some(keys) => exchange(p, Partitioning::Hash(keys, self.workers)),
             None => p,
@@ -1080,8 +1075,8 @@ impl JoinAlignment {
     }
 }
 
-#[cfg(test)]
-pub(super) fn align_set(inputs: Vec<P>, n: usize) -> Vec<P> {
+#[cfg(feature = "test-utils")]
+pub fn align_set(inputs: Vec<P>, n: usize) -> Vec<P> {
     let layouts = inputs
         .iter()
         .map(delivered_distribution)
@@ -1181,7 +1176,7 @@ pub(super) fn partition_keys_of(plan: &PhysicalPlan) -> UniqueKeySet {
 
 // Logical keys describe a completed relation. A join may consume replicated
 // copies as its build, but rows owned by a replicated probe are still copies.
-fn complete_rows(plan: &PhysicalPlan, workers: usize) -> bool {
+pub fn complete_rows(plan: &PhysicalPlan, workers: usize) -> bool {
     use PhysicalPlan::*;
     let colocated = |input: &PhysicalPlan, keys: &Partitioning, subset| {
         workers == 1 || delivered_distribution(input).colocates(&input.schema(), keys, subset)
@@ -1274,10 +1269,10 @@ fn complete_rows(plan: &PhysicalPlan, workers: usize) -> bool {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct KeyFacts {
-    global: UniqueKeySet,
-    local: UniqueKeySet,
-    lineage: Vec<(usize, Option<String>, ColumnId)>,
+pub struct KeyFacts {
+    pub global: UniqueKeySet,
+    pub local: UniqueKeySet,
+    pub lineage: Vec<(usize, Option<String>, ColumnId)>,
 }
 
 impl KeyFacts {
@@ -1348,18 +1343,18 @@ impl KeyFacts {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Required {
+pub struct Required {
     workers: usize,
-    pub(super) keys: KeyFacts,
-    partition: Option<Partitioning>,
+    pub keys: KeyFacts,
+    pub partition: Option<Partitioning>,
     subset: bool,
-    distinct: bool,
-    pub(super) order: Vec<SortExpr>,
+    pub distinct: bool,
+    pub order: Vec<SortExpr>,
 }
 
-pub(super) struct Delivered {
+pub struct Delivered {
     workers: usize,
-    pub(super) keys: KeyFacts,
+    pub keys: KeyFacts,
     distribution: Distribution,
     order: Option<Vec<OrderKey>>,
 }
@@ -1401,7 +1396,7 @@ impl Delivered {
             self.keys.global, self.keys.local, self.keys.lineage
         )
     }
-    pub(super) fn of(plan: &PhysicalPlan, logical: &LogicalPlan, request: &Required) -> Self {
+    pub fn of(plan: &PhysicalPlan, logical: &LogicalPlan, request: &Required) -> Self {
         let workers = request.workers;
         let distribution = if workers == 1 {
             Distribution::Single
@@ -1427,7 +1422,7 @@ pub(crate) fn row_partitioning(schema: &Schema, num_workers: usize) -> Partition
 /// A completed global dedup survives row-preserving movement. Broadcast only
 /// preserves the proof within each copy. Following it by a gather or shuffle
 /// can bring those copies back together.
-fn rows_already_distinct(mut plan: &P, workers: usize, mut allow_replica: bool) -> bool {
+pub fn rows_already_distinct(mut plan: &P, workers: usize, mut allow_replica: bool) -> bool {
     loop {
         match plan {
             P::Sort { input, .. } | P::Filter { input, .. } => plan = input,
@@ -1459,18 +1454,18 @@ fn rows_already_distinct(mut plan: &P, workers: usize, mut allow_replica: bool) 
 }
 
 impl Required {
-    pub(super) fn ordered(keys: &[SortExpr], workers: usize) -> Self {
+    pub fn ordered(keys: &[SortExpr], workers: usize) -> Self {
         Self {
             order: keys.to_vec(),
             ..Self::partition(Partitioning::Single, workers, false)
         }
     }
 
-    pub(super) fn hash_subset(keys: &[Expr], workers: usize) -> Self {
+    pub fn hash_subset(keys: &[Expr], workers: usize) -> Self {
         Self::partition(Partitioning::Hash(keys.to_vec(), workers), workers, true)
     }
 
-    pub(super) fn partition(partition: Partitioning, workers: usize, subset: bool) -> Self {
+    pub fn partition(partition: Partitioning, workers: usize, subset: bool) -> Self {
         Self {
             workers,
             keys: KeyFacts::default(),
@@ -1481,15 +1476,15 @@ impl Required {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn distinct(schema: &Schema, workers: usize) -> Self {
+    #[cfg(feature = "test-utils")]
+    pub fn distinct(schema: &Schema, workers: usize) -> Self {
         Self {
             distinct: true,
             ..Self::partition(row_partitioning(schema, workers), workers, true)
         }
     }
 
-    pub(super) fn satisfied_by(&self, plan: &PhysicalPlan, actual: &Delivered) -> bool {
+    pub fn satisfied_by(&self, plan: &PhysicalPlan, actual: &Delivered) -> bool {
         let schema = plan.schema();
         self.workers == actual.workers
             && actual.keys.covers(&self.keys)
@@ -1537,7 +1532,7 @@ impl Required {
     /// SQL DISTINCT with ORDER BY requires deduplicated, ordered output. Both
     /// the exchange and the spillable hash dedup can reorder rows. Install the
     /// requested ordering once, after the last operator which could destroy it.
-    pub(super) fn enforce(&self, mut plan: PhysicalPlan) -> PhysicalPlan {
+    pub fn enforce(&self, mut plan: PhysicalPlan) -> PhysicalPlan {
         // Distinct may change representation for some types. Elide it only for
         // types whose SQL equality can substitute a stored representative.
         if self.distinct
@@ -1618,19 +1613,15 @@ pub(super) struct Winner {
 }
 
 #[derive(Default)]
-pub(super) struct Search {
+pub struct Search {
     // Structural equality retains bound column IDs. Each query owns a fresh memo.
     pub(super) groups: HashMap<LogicalPlan, Vec<Winner>>,
-    pub(super) trace: Option<Vec<String>>,
+    pub trace: Option<Vec<String>>,
     reservations: usize,
 }
 
 impl Search {
-    pub(super) fn cached(
-        &mut self,
-        logical: &LogicalPlan,
-        required: &Required,
-    ) -> Option<PhysicalPlan> {
+    pub fn cached(&mut self, logical: &LogicalPlan, required: &Required) -> Option<PhysicalPlan> {
         if self.groups.is_empty() || !cacheable_group(logical) {
             return None;
         }
@@ -1666,12 +1657,7 @@ impl Search {
         true
     }
 
-    pub(super) fn remember(
-        &mut self,
-        logical: &LogicalPlan,
-        required: Required,
-        plan: &PhysicalPlan,
-    ) {
+    pub fn remember(&mut self, logical: &LogicalPlan, required: Required, plan: &PhysicalPlan) {
         let cacheable = cacheable_group(logical);
         if !cacheable && self.trace.is_none() {
             return;
@@ -1696,7 +1682,7 @@ impl Search {
 
 /// A memo key is structural. Avoid copying a deeply nested group or an inline
 /// dataset into a second logical and physical tree just to remember a winner.
-fn cacheable_group(plan: &LogicalPlan) -> bool {
+pub fn cacheable_group(plan: &LogicalPlan) -> bool {
     let mut stack = vec![plan];
     let mut nodes = 0;
     let mut inline_bytes = 0usize;
@@ -1719,9 +1705,3 @@ fn cacheable_group(plan: &LogicalPlan) -> bool {
     }
     true
 }
-
-#[cfg(test)]
-mod tests;
-
-#[cfg(test)]
-mod algebra_tests;

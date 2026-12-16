@@ -146,7 +146,7 @@ pub(in crate::engine) fn configure_parallel_groups(
     configure_parallel_groups_with_domain(exec, schema, None, ctx);
 }
 
-pub(super) fn configure_parallel_groups_with_domain(
+pub fn configure_parallel_groups_with_domain(
     exec: &mut HashAggExec,
     schema: &Schema,
     certified_max_groups: Option<usize>,
@@ -177,7 +177,7 @@ pub(super) fn configure_parallel_groups_with_domain(
 /// Traces a bare single-column integral group key backward through strictly domain-preserving
 /// pipeline steps (and join probe sides) to a base `TableSource`, returning the certified upper
 /// bound `(max - min + 1) + 1(NULL)` on distinct groups from `TableSource::integer_bounds`.
-pub(super) fn certified_single_int_group_domain(
+pub fn certified_single_int_group_domain(
     source: &PipelineSource<'_>,
     steps: &[StreamStep],
     eff_input_schema: &Schema,

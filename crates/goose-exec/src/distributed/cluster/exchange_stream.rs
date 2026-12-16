@@ -15,9 +15,8 @@
 //! Stage exchange stream construction (unified pull `PullShuffleStream` + object-store
 //! `packed::Segment` stream) and coordinator exchange lifecycle tracking.
 
-mod committed;
-#[cfg(test)]
-mod tests;
+#[path = "exchange_stream_committed.rs"]
+pub(crate) mod committed;
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -66,7 +65,7 @@ use crate::metrics::StageExecutionSummary;
 use crate::metrics::shuffle;
 use crate::planner::PhysicalPlan;
 
-pub(super) type StageInboxes = Arc<Mutex<HashMap<(usize, u64), Vec<RowVector>>>>;
+pub type StageInboxes = Arc<Mutex<HashMap<(usize, u64), Vec<RowVector>>>>;
 
 pub(super) struct StageStreamParams<'a> {
     pub(super) worker_id: u32,
@@ -378,21 +377,21 @@ pub(super) fn virtual_bucket_assignments(
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct CompletedExchange {
-    pub(super) replayable: bool,
-    pub(super) committed: Vec<crate::distributed::protocol::ChunkRun>,
+pub struct CompletedExchange {
+    pub replayable: bool,
+    pub committed: Vec<crate::distributed::protocol::ChunkRun>,
     /// Pre-serialized compact `P x 8B` exchange directory for pull-based `ShufflePartitionStore`
     /// exchanges (`None` for object-store packed-segment exchanges).
-    pub(super) pull_directory: Option<PreSerializedDirectory>,
-    pub(super) is_single: bool,
-    pub(super) is_broadcast: bool,
-    pub(super) is_hash: bool,
-    pub(super) num_buckets: u16,
-    pub(super) total_rows: u64,
-    pub(super) total_bytes: u64,
-    pub(super) per_bucket_rows: Vec<u64>,
-    pub(super) per_bucket_bytes: Vec<u64>,
-    pub(super) broadcast_buckets: Vec<u16>,
+    pub pull_directory: Option<PreSerializedDirectory>,
+    pub is_single: bool,
+    pub is_broadcast: bool,
+    pub is_hash: bool,
+    pub num_buckets: u16,
+    pub total_rows: u64,
+    pub total_bytes: u64,
+    pub per_bucket_rows: Vec<u64>,
+    pub per_bucket_bytes: Vec<u64>,
+    pub broadcast_buckets: Vec<u16>,
 }
 
 impl CompletedExchange {
@@ -439,44 +438,41 @@ impl CompletedExchange {
     }
 }
 
-pub(super) struct StageExchanges<'a> {
+pub struct StageExchanges<'a> {
     pub(super) coordinator_pool: Arc<MemoryPool>,
     pub(super) filter_state: Mutex<MemoryReservation>,
     pub(super) static_progress: Mutex<HashMap<String, [u64; 5]>>,
-    pub(super) catalog: &'a HashMap<String, Arc<dyn TableSource>>,
-    pub(super) next_exchange: AtomicU64,
+    pub catalog: &'a HashMap<String, Arc<dyn TableSource>>,
+    pub next_exchange: AtomicU64,
     pub(super) next_stage: AtomicU64,
     pub(super) task_origin: fastant::Instant,
-    pub(super) task_tails: Option<Mutex<crate::metrics::tails::TaskTails>>,
+    pub task_tails: Option<Mutex<crate::metrics::tails::TaskTails>>,
     pub(super) task_details: bool,
-    pub(super) single: Mutex<HashSet<u64>>,
-    pub(super) replicated: Mutex<HashSet<u64>>,
-    pub(super) single_reader_outputs: Mutex<HashSet<u64>>,
+    pub single: Mutex<HashSet<u64>>,
+    pub replicated: Mutex<HashSet<u64>>,
+    pub single_reader_outputs: Mutex<HashSet<u64>>,
     pub(super) failure: Mutex<Option<DistributedError>>,
-    pub(super) cancelled: Arc<AtomicBool>,
+    pub cancelled: Arc<AtomicBool>,
     pub(super) parent_cancelled: Option<&'a AtomicBool>,
     pub(super) peak_memory_bytes: AtomicU64,
     pub(super) final_stage_ns: AtomicU64,
     pub(super) result_collect_ns: AtomicU64,
     pub(super) stage_telemetry: Mutex<Vec<StageExecutionSummary>>,
     pub(super) exchange_profiles: Mutex<HashMap<u64, ExecutionProfileNode>>,
-    pub(super) completed_exchanges: Mutex<HashMap<u64, CompletedExchange>>,
+    pub completed_exchanges: Mutex<HashMap<u64, CompletedExchange>>,
     pub(super) object_store_exchanges: Mutex<HashSet<u64>>,
     pub(super) auto_shuffle_spec: Option<ObjectStoreShuffleSpec>,
     pub(super) shuffle_used: Arc<AtomicBool>,
-    pub(super) aqe: Mutex<crate::metrics::AqeCounters>,
+    pub aqe: Mutex<crate::metrics::AqeCounters>,
 }
 
 impl<'a> StageExchanges<'a> {
-    #[cfg(test)]
-    pub(super) fn new(
-        catalog: &'a HashMap<String, Arc<dyn TableSource>>,
-        limit: Option<usize>,
-    ) -> Self {
+    #[cfg(feature = "test-utils")]
+    pub fn new(catalog: &'a HashMap<String, Arc<dyn TableSource>>, limit: Option<usize>) -> Self {
         Self::with_workers(catalog, limit, 1)
     }
 
-    pub(super) fn with_workers(
+    pub fn with_workers(
         catalog: &'a HashMap<String, Arc<dyn TableSource>>,
         limit: Option<usize>,
         workers: usize,
@@ -554,7 +550,7 @@ impl<'a> StageExchanges<'a> {
         self.completed_exchanges.lock().insert(exchange_id, info);
     }
 
-    pub(super) fn record_object_store_exchange(&self, exchange_id: u64) {
+    pub fn record_object_store_exchange(&self, exchange_id: u64) {
         self.object_store_exchanges.lock().insert(exchange_id);
     }
 
@@ -590,7 +586,7 @@ impl<'a> StageExchanges<'a> {
         }
     }
 
-    pub(super) fn resolve(
+    pub fn resolve(
         &self,
         plan: &mut PhysicalPlan,
         workers: usize,

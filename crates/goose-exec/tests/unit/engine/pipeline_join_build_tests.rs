@@ -1,0 +1,110 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use goose_exec::memory_pool::MemoryPool;
+use goose_ir::DataType;
+use goose_ir::Field;
+use goose_ir::ScalarValue;
+use goose_ir::col;
+use goose_ir::count_star;
+use goose_vector::SpillRuntime;
+use goose_vector::Vector;
+
+use super::*;
+use crate::engine::grouping::sink::AggregateSink;
+use crate::operators::hash_agg::HashAggExec;
+use crate::operators::hash_agg::HashAggMode;
+use crate::operators::hash_agg::spill::AggSpillCoordinator;
+
+#[test]
+fn computed_grace_drain_leaves_room_for_repeat_output() {
+    let pool = MemoryPool::new(1 << 20);
+    let collector = GraceBuildCollector::new(
+        vec![goose_ir::scalar_fn(
+            goose_ir::ScalarFunc::Repeat,
+            vec![col("s"), goose_ir::lit(409600_i64)],
+        )],
+        Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir())),
+        OperatorMetrics::new_arc(),
+        Some(pool.clone()),
+        2,
+        2,
+    );
+    let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
+    for s in ["a", "b"] {
+        let input = Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8(s.into())]).unwrap();
+        collector
+            .ingest_batch(RowVector::new(schema.clone(), vec![input]).unwrap())
+            .unwrap();
+    }
+    let GraceBuildOutcome::InMemory {
+        batches,
+        writers,
+        reservation,
+        scratch,
+    } = collector.into_outcome().unwrap()
+    else {
+        panic!("expected two buffered batches");
+    };
+    assert_eq!(batches.len(), 2);
+    drain_grace_build(&writers, batches, reservation, scratch, 2, &|| Ok(())).unwrap();
+    let mut rows = 0;
+    for reader in writers.finish().unwrap().into_iter().flatten() {
+        for index in 0..reader.num_batches() {
+            rows += reader.read_batch(index).unwrap().num_rows;
+        }
+    }
+    assert_eq!(rows, 2);
+    assert!(pool.peak_bytes() <= pool.limit_bytes());
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn aggregate_sink_flush_releases_partition_staging() {
+    let pool = MemoryPool::new(16 << 20);
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+    let output = Arc::new(Schema::new(vec![
+        schema.fields[0].clone(),
+        Field::new("n", DataType::Int64, false),
+    ]));
+    let exec = Arc::new(
+        HashAggExec::new(
+            vec![col("k")],
+            &[count_star()],
+            &schema,
+            HashAggMode::Single,
+            output,
+            1,
+            OperatorMetrics::new_arc(),
+        )
+        .unwrap()
+        .with_memory_pool(Some(&pool)),
+    );
+    let runtime = Arc::new(goose_io::DiskSpillRuntime::new(std::env::temp_dir()));
+    let spill = Arc::new(AggSpillCoordinator::new(
+        exec.clone(),
+        runtime.clone(),
+        256,
+        Some(&pool),
+        1,
+    ));
+    let mut sink = AggregateSink::new(exec, Some(spill), Some(pool.clone()));
+    let key = Vector::new_constant(ScalarValue::Int64(42), 1);
+    sink.ingest(&RowVector::new(schema, vec![key]).unwrap(), None)
+        .unwrap();
+    assert!(pool.reserved_bytes() > 0);
+    sink.flush_memory().unwrap();
+    assert!(runtime.files_created() > 0);
+    assert_eq!(pool.reserved_bytes(), 0);
+}

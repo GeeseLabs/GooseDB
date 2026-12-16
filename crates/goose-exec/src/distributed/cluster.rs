@@ -14,21 +14,19 @@
 
 //! Distributed worker/coordinator runtime and adaptive exchange planning.
 
-mod aqe;
-#[cfg(test)]
-mod cancellation_tests;
-mod coordinator;
-mod exchange_stream;
-mod join_filter;
-mod scan_credit;
+pub(crate) mod aqe;
+
+pub(crate) mod coordinator;
+pub(crate) mod exchange_stream;
+pub(crate) mod join_filter;
+pub(crate) mod scan_credit;
 mod stacked_witness;
-mod stage_dag;
-mod stage_join;
-mod stage_layout;
-mod stage_recovery;
-#[cfg(test)]
-mod tests;
-mod worker;
+pub(crate) mod stage_dag;
+pub(crate) mod stage_join;
+pub(crate) mod stage_layout;
+pub(crate) mod stage_recovery;
+
+pub(crate) mod worker;
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -69,10 +67,10 @@ use crate::metrics::WorkerStageSample;
 use crate::planner::PhysicalPlan;
 
 // Shared CTE partitions live until the query finishes. Ordinary exchanges are consumed once.
-pub(super) const SHARED_EXCHANGE: u64 = 1 << 63;
+pub(crate) const SHARED_EXCHANGE: u64 = 1 << 63;
 
 // Marked stages must consume the seat granted by this worker instance at prepare time.
-const PREPARED_STAGE: u64 = 1 << 63;
+pub(crate) const PREPARED_STAGE: u64 = 1 << 63;
 
 static NEXT_DISTRIBUTED_ID: LazyLock<AtomicU64> =
     LazyLock::new(|| AtomicU64::new(RandomState::new().hash_one(0_u8)));
@@ -97,47 +95,51 @@ impl Drop for ActiveTaskGuard<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
-struct TcpExecEnv<'a> {
-    output: Option<&'a crate::engine::RootOutput>,
-    output_started: &'a AtomicBool,
-    mark_live_query: &'a (dyn Fn() + Sync),
-    roster: &'a stage_recovery::StageRoster<'a>,
-    job_id: u64,
-    worker_addrs: &'a [String],
-    stages: &'a StageExchanges<'a>,
-    config: &'a ExecutionConfig,
-    credit_job: Option<&'a scan_credit::CreditJob>,
-    shuffle_spec: Option<&'a ObjectStoreShuffleSpec>,
-    shuffle_store: Option<&'a Arc<dyn goose_vector::ShuffleStore>>,
-    memory_limit_bytes: Option<u64>,
-}
-
-impl TcpExecEnv<'_> {
-    fn effective_worker_memory_limit_bytes(&self) -> Option<u64> {
-        self.config
-            .remote_stage_memory_limit_bytes
-            .map(|n| n as u64)
-            .into_iter()
-            .chain(self.memory_limit_bytes)
-            .min()
+pub(crate) mod context {
+    use super::*;
+    #[derive(Clone, Copy)]
+    pub struct TcpExecEnv<'a> {
+        pub output: Option<&'a crate::engine::RootOutput>,
+        pub output_started: &'a AtomicBool,
+        pub mark_live_query: &'a (dyn Fn() + Sync),
+        pub roster: &'a stage_recovery::StageRoster<'a>,
+        pub job_id: u64,
+        pub worker_addrs: &'a [String],
+        pub stages: &'a StageExchanges<'a>,
+        pub config: &'a ExecutionConfig,
+        pub credit_job: Option<&'a scan_credit::CreditJob>,
+        pub shuffle_spec: Option<&'a ObjectStoreShuffleSpec>,
+        pub shuffle_store: Option<&'a Arc<dyn goose_vector::ShuffleStore>>,
+        pub memory_limit_bytes: Option<u64>,
     }
 
-    // Repeated build buckets compete with the consumer hash table and its probe.
-    fn replication_budget(&self) -> u64 {
-        self.config
-            .aqe_target_stage_bytes_per_worker
-            .min(self.memory_limit_bytes.unwrap_or(u64::MAX) / 4)
+    impl TcpExecEnv<'_> {
+        pub fn effective_worker_memory_limit_bytes(&self) -> Option<u64> {
+            self.config
+                .remote_stage_memory_limit_bytes
+                .map(|n| n as u64)
+                .into_iter()
+                .chain(self.memory_limit_bytes)
+                .min()
+        }
+
+        // Repeated build buckets compete with the consumer hash table and its probe.
+        pub fn replication_budget(&self) -> u64 {
+            self.config
+                .aqe_target_stage_bytes_per_worker
+                .min(self.memory_limit_bytes.unwrap_or(u64::MAX) / 4)
+        }
+    }
+
+    pub struct StageInputPlan {
+        pub reserved_stage: Option<(u64, Arc<[u64]>)>,
+        pub preallocated_attempts: Option<Vec<u64>>,
+        pub active_workers: usize,
+        pub per_worker_specs: Vec<Vec<IncomingExchangeSpec>>,
     }
 }
-
-struct StageInputPlan {
-    reserved_stage: Option<(u64, Arc<[u64]>)>,
-    preallocated_attempts: Option<Vec<u64>>,
-    active_workers: usize,
-    per_worker_specs: Vec<Vec<IncomingExchangeSpec>>,
-}
-
+use context::StageInputPlan;
+use context::TcpExecEnv;
 /// A successful job drain can refresh admission pressure using the same worker reply.
 pub trait WorkerActivityObserver: Send + Sync {
     fn observe(&self, addr: &str, instance: u64, sampled_after: fastant::Instant, active: usize);

@@ -16,9 +16,8 @@
 
 use fastant::Instant;
 
-mod stacked;
-#[cfg(test)]
-mod tests;
+#[path = "witness_stacked.rs"]
+pub(crate) mod stacked;
 
 use self::stacked::*;
 use super::*;
@@ -26,24 +25,16 @@ use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 pub(super) use crate::operators::witness::CandidateIndex;
 pub(super) use crate::operators::witness::CandidateJoin;
-#[cfg(test)]
-pub(super) use crate::operators::witness::Extrema;
 pub(super) use crate::operators::witness::FusedObserve;
 pub(super) use crate::operators::witness::NotEqState;
 pub(super) use crate::operators::witness::StackedFilterSpec;
-#[cfg(test)]
-pub(super) use crate::operators::witness::WitnessGroups;
-#[cfg(test)]
-pub(super) use crate::operators::witness::WitnessTable;
-#[cfg(test)]
-pub(super) use crate::operators::witness::repeated_probes_favor_exact;
 use crate::planner::WitnessSpec as Spec;
 
-pub(super) fn admitted(spec: &Spec, ctx: &ExecutionContext<'_>) -> bool {
+pub fn admitted(spec: &Spec, ctx: &ExecutionContext<'_>) -> bool {
     crate::operators::witness::admitted(spec, ctx.spill_runtime.is_some(), ctx.memory_pool.as_ref())
 }
 
-pub(super) fn scan_filter_for_plan(
+pub fn scan_filter_for_plan(
     index: &CandidateIndex,
     right: &PhysicalPlan,
     ctx: &ExecutionContext<'_>,
@@ -66,7 +57,7 @@ pub(super) fn scan_filter_for_plan(
     index.build_scan_filter(&name, dt, domain, ctx.memory_pool.as_ref(), charge)
 }
 
-pub(super) fn build(
+pub fn build(
     plan: &PhysicalPlan,
     spec: Spec,
     ctx: &ExecutionContext<'_>,

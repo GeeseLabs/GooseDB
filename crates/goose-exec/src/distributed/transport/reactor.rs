@@ -32,14 +32,14 @@ pub(super) const KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 #[cfg(unix)]
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
-pub(super) struct QueuedConn {
-    pub(super) stream: TcpStream,
-    pub(super) last_activity: Instant,
-    pub(super) served_any: bool,
-    pub(super) timeouts: super::TimeoutCache,
+pub struct QueuedConn {
+    pub stream: TcpStream,
+    pub last_activity: Instant,
+    pub served_any: bool,
+    pub timeouts: super::TimeoutCache,
 }
 
-pub(super) struct ReadyQueue {
+pub struct ReadyQueue {
     state: Mutex<(VecDeque<QueuedConn>, VecDeque<QueuedConn>)>,
     available: Condvar,
     closed: AtomicBool,
@@ -47,7 +47,7 @@ pub(super) struct ReadyQueue {
 }
 
 impl ReadyQueue {
-    pub(super) fn new(max_len: usize) -> Self {
+    pub fn new(max_len: usize) -> Self {
         Self {
             state: Mutex::new((VecDeque::new(), VecDeque::new())),
             available: Condvar::new(),
@@ -93,7 +93,7 @@ impl ReadyQueue {
         }
     }
 
-    pub(super) fn close(&self) {
+    pub fn close(&self) {
         let mut q = self.state.lock();
         self.closed.store(true, Ordering::Release);
         q.0.clear();
@@ -103,7 +103,7 @@ impl ReadyQueue {
 }
 
 #[cfg(unix)]
-mod unix {
+pub mod unix {
     use std::ffi::c_int;
     use std::ffi::c_short;
     use std::io::Read;
@@ -175,7 +175,7 @@ mod unix {
         }
     }
 
-    pub(in crate::distributed::transport) struct IdleReturn {
+    pub struct IdleReturn {
         inbox: Mutex<Vec<QueuedConn>>,
         closed: AtomicBool,
         wake_pending: AtomicBool,
@@ -183,15 +183,13 @@ mod unix {
         max_len: usize,
     }
 
-    pub(in crate::distributed::transport) struct IdleReceiver {
+    pub struct IdleReceiver {
         shared: Arc<IdleReturn>,
         wake_rx: UnixStream,
     }
 
     impl IdleReturn {
-        pub(in crate::distributed::transport) fn channel(
-            max_len: usize,
-        ) -> io::Result<(Arc<Self>, IdleReceiver)> {
+        pub fn channel(max_len: usize) -> io::Result<(Arc<Self>, IdleReceiver)> {
             let (wake_rx, wake_tx) = UnixStream::pair()?;
             wake_rx.set_nonblocking(true)?;
             wake_tx.set_nonblocking(true)?;
@@ -209,7 +207,7 @@ mod unix {
             Ok((shared, receiver))
         }
 
-        pub(in crate::distributed::transport) fn return_idle(&self, conn: QueuedConn) -> bool {
+        pub fn return_idle(&self, conn: QueuedConn) -> bool {
             let accepted = {
                 let mut inbox = self.inbox.lock();
                 if self.closed.load(Ordering::Acquire) || inbox.len() >= self.max_len {
@@ -225,7 +223,7 @@ mod unix {
             accepted
         }
 
-        pub(in crate::distributed::transport) fn close(&self) {
+        pub fn close(&self) {
             {
                 let mut inbox = self.inbox.lock();
                 self.closed.store(true, Ordering::Release);
@@ -291,7 +289,7 @@ mod unix {
         );
     }
 
-    pub(super) fn run_reactor_inner(
+    pub fn run_reactor_inner(
         listener: TcpListener,
         shutdown: &AtomicBool,
         idle_rx: &mut IdleReceiver,
@@ -597,76 +595,3 @@ pub(super) use fallback::run_reactor;
 pub(super) use unix::IdleReturn;
 #[cfg(unix)]
 pub(super) use unix::run_reactor;
-
-#[cfg(all(test, unix))]
-mod tests {
-    use std::net::TcpListener;
-    use std::net::TcpStream;
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::atomic::Ordering;
-    use std::thread;
-    use std::time::Duration;
-
-    use fastant::Instant;
-
-    use super::*;
-
-    #[test]
-    fn idle_reactor_does_not_busy_poll_with_silent_keepalive_sockets() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let poll_count = Arc::new(AtomicUsize::new(0));
-        let (idle_return, mut idle_rx) = IdleReturn::channel(64).unwrap();
-        let ready_queue = Arc::new(ReadyQueue::new(64));
-
-        // Seed 32 silent keep-alive connections into the reactor before starting it.
-        let mut clients = Vec::with_capacity(32);
-        for _ in 0..32 {
-            let client = TcpStream::connect(addr).unwrap();
-            let (server, _) = listener.accept().unwrap();
-            assert!(idle_return.return_idle(QueuedConn {
-                stream: server,
-                last_activity: Instant::now(),
-                served_any: true,
-                timeouts: crate::distributed::transport::TimeoutCache::default(),
-            }));
-            clients.push(client);
-        }
-        listener.set_nonblocking(true).unwrap();
-
-        let sh = Arc::clone(&shutdown);
-        let rq = Arc::clone(&ready_queue);
-        let polls = Arc::clone(&poll_count);
-        let handle = thread::spawn(move || {
-            unix::run_reactor_inner(
-                listener,
-                &sh,
-                &mut idle_rx,
-                &rq,
-                64,
-                Duration::from_secs(5),
-                Some(&polls),
-            );
-        });
-
-        // Let the reactor ingest the initial 32 sockets and enter its idle wait.
-        thread::sleep(Duration::from_millis(50));
-        let before = poll_count.load(Ordering::Relaxed);
-        thread::sleep(Duration::from_millis(500));
-        let delta = poll_count.load(Ordering::Relaxed) - before;
-
-        shutdown.store(true, Ordering::Release);
-        idle_return.close();
-        ready_queue.close();
-        handle.join().unwrap();
-        drop(clients);
-
-        assert!(
-            delta <= 5,
-            "idle reactor with 32 silent keep-alive sockets should sleep on poll() without spinning (woke {delta} times in 500ms)"
-        );
-    }
-}

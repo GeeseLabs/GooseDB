@@ -55,7 +55,7 @@ use crate::planner::PhysicalPlan;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::SpillableBatchBuffer;
 
-pub(super) enum PipelineSource<'plan> {
+pub enum PipelineSource<'plan> {
     Union(&'plan [PhysicalPlan], Arc<Schema>, Vec<RuntimeFilter>),
     Grace {
         source: Box<crate::operators::hash_join::spill::GraceSource>,
@@ -99,11 +99,7 @@ pub(super) enum PipelineSource<'plan> {
 
 impl PipelineSource<'_> {
     /// Replay materialized rows while retaining the child operator's original profile.
-    pub(super) fn replay(
-        batches: BatchStream,
-        schema: Schema,
-        profile: ExecutionProfileNode,
-    ) -> Self {
+    pub fn replay(batches: BatchStream, schema: Schema, profile: ExecutionProfileNode) -> Self {
         Self::Materialized {
             batches,
             schema,
@@ -117,7 +113,7 @@ impl PipelineSource<'_> {
     }
 }
 
-pub(super) enum StreamStep {
+pub enum StreamStep {
     UniqueGroup {
         agg: Arc<HashAggExec>,
         project: Option<ProjectOp>,
@@ -213,7 +209,7 @@ pub(super) type ForwardBatch<'a> = dyn Fn(usize, RowVector, Option<&mut MemoryRe
     + Sync
     + 'a;
 
-pub(super) enum DriverSink<'a> {
+pub enum DriverSink<'a> {
     Branch(&'a ForwardBatch<'a>, usize),
 
     Stream(DriverShuffleWriter<'a>),
@@ -242,7 +238,7 @@ pub(super) enum DriverSink<'a> {
     SharedTableSink(Arc<Mutex<Box<dyn SinkDriverWriter>>>, Arc<OperatorMetrics>),
 }
 
-pub(super) enum GlobalSinkResult {
+pub enum GlobalSinkResult {
     Batches(BatchStream),
     SetInput(BatchStream),
     AggStates(Vec<(DriverAggState, MemoryReservation)>),
@@ -251,9 +247,9 @@ pub(super) enum GlobalSinkResult {
     SinkOutcomes(Vec<Vec<u8>>),
 }
 
-pub(super) struct PipelineResult {
-    pub(super) sink_result: GlobalSinkResult,
-    pub(super) profile: ExecutionProfileNode,
+pub struct PipelineResult {
+    pub sink_result: GlobalSinkResult,
+    pub profile: ExecutionProfileNode,
 }
 
 /// Pushes unary streaming physical nodes (`Filter`, `Unnest`, `Expand`, `Project`, `Limit`)
@@ -358,7 +354,7 @@ pub(super) fn streams_row_numbers(plan: &PhysicalPlan) -> bool {
 
 // The plan holds paired, borrowed expressions. Admit the split arrays before
 // cloning any subtree, including lists, literal payloads and the residual.
-pub(super) fn join_keys(
+pub fn join_keys(
     on: &[(Expr, Expr)],
     left: &Schema,
     right: &Schema,
@@ -459,7 +455,7 @@ pub(super) fn pipeline_limit_exhausted(steps: &[StreamStep]) -> bool {
     })
 }
 
-pub(super) fn apply_steps_and_feed(
+pub fn apply_steps_and_feed(
     batch: RowVector,
     steps: &[StreamStep],
     join_scratches: &mut [JoinProbeScratch],

@@ -47,7 +47,7 @@ use crate::spill_buffer::SpillableBatchBuffer;
 
 /// Returns a source of witness rows when every aggregate is a plain MIN or MAX of a
 /// scanned column and the table proves each column's endpoints for an unfiltered scan.
-pub(super) fn witness_source(
+pub fn witness_source(
     req: &GroupingRequest<'_, '_>,
     runtime_filters: &[RuntimeFilter],
     ctx: &ExecutionContext<'_>,

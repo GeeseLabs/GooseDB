@@ -22,20 +22,19 @@
 //! - [`sink`] builds per-driver sinks and merges them; [`scheduling`] runs the driver tasks.
 
 mod copartitioned_join;
-mod decompose;
+pub(crate) mod decompose;
 mod driver_source;
-mod join_build;
+pub(crate) mod join_build;
 mod join_filters;
-pub(super) mod output;
-mod scan_timer;
-mod scheduling;
-mod sink;
-mod source;
-mod stage;
+pub(crate) mod output;
+pub(crate) mod scan_timer;
+pub(crate) mod scheduling;
+pub(crate) mod sink;
+pub(crate) mod source;
+pub(crate) mod stage;
 mod table_scan;
-#[cfg(test)]
-mod tests;
-mod union;
+
+pub(crate) mod union;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -78,14 +77,14 @@ use crate::planner::PhysicalPlan;
 /// A global TopN consuming a pipeline: the rows it keeps, their order, and the primary-key
 /// cutoff its drivers share with the pipeline's scan.
 #[derive(Clone, Copy)]
-pub(super) struct Rank<'a> {
+pub struct Rank<'a> {
     pub(super) fetch: usize,
     pub(super) order: &'a [SortExpr],
     pub(super) cutoff: Option<&'a Arc<TopNCutoff>>,
 }
 
 #[derive(Clone)]
-pub(super) enum PipelineSinkKind<'a> {
+pub enum PipelineSinkKind<'a> {
     Branch {
         push: &'a ForwardBatch<'a>,
         target: &'a PipelineSinkKind<'a>,
@@ -190,7 +189,7 @@ pub(super) fn plan_is_simple_single_stage(plan: &PhysicalPlan) -> bool {
     }
 }
 
-pub(super) fn run_streaming_pipeline(
+pub fn run_streaming_pipeline(
     plan: &PhysicalPlan,
     sink_kind: PipelineSinkKind,
     ctx: &ExecutionContext<'_>,
@@ -198,7 +197,7 @@ pub(super) fn run_streaming_pipeline(
     run_pipeline_with_filters(plan, sink_kind, ctx, vec![])
 }
 
-pub(super) fn run_pipeline_with_filters(
+pub fn run_pipeline_with_filters(
     plan: &PhysicalPlan,
     sink_kind: PipelineSinkKind,
     ctx: &ExecutionContext<'_>,

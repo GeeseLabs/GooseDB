@@ -113,13 +113,13 @@ impl JobsInner {
 /// Per-worker registry tracking open distributed jobs, cancellation flags, active stages,
 /// shared spill arbiters, resource snapshots, and pipelined-stage admission leases.
 #[derive(Default)]
-pub(super) struct WorkerInbox {
+pub struct WorkerInbox {
     pipeline_changed: Condvar,
     inner: Mutex<JobsInner>,
     stage_done_cv: Condvar,
 }
 
-pub(super) struct WorkerStageGuard<'a> {
+pub struct WorkerStageGuard<'a> {
     inbox: &'a WorkerInbox,
     job_id: u64,
 }
@@ -341,7 +341,7 @@ impl WorkerInbox {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(feature = "test-utils")]
     pub fn open(&self, job_id: u64) {
         self.open_with_read_limits(job_id, None, None, Default::default(), false)
             .unwrap();

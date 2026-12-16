@@ -13,11 +13,9 @@
 // limitations under the License.
 
 //! Encode a low-cardinality build payload once, then recover its SQL value after grouping.
-mod encode;
-mod rollup;
+pub(crate) mod encode;
+pub(crate) mod rollup;
 mod table;
-#[cfg(test)]
-mod tests;
 
 use std::sync::Arc;
 
@@ -41,7 +39,7 @@ use crate::planner::properties::join_input_slots;
 const MIN_PROBE_ROWS_PER_BUILD_ROW: usize = 4;
 const MIN_INLINE_PROBE_ROWS_PER_BUILD_ROW: usize = 8;
 const MIN_BUILD_ROWS_PER_LABEL: usize = 4;
-const PARALLEL_ENCODE_MIN_ROWS: usize = 65_536;
+pub const PARALLEL_ENCODE_MIN_ROWS: usize = 65_536;
 const PARALLEL_ENCODE_MIN_CHUNK_ROWS: usize = 16_384;
 const SMALL_BUILD_LABEL_CAP: usize = 4096;
 const MIN_PROBE_ROWS_PER_LABEL: usize = 64;
@@ -51,12 +49,12 @@ const MIN_PROBE_ROWS_PER_LABEL: usize = 64;
 const MIN_PROBE_ROWS_PER_UNIQUE_BUILD_ROW: usize = 32;
 const MAX_UNIQUE_BUILD_DICT_ROWS: usize = 512_000;
 // Packed keys already encode strings of 3 bytes or fewer directly without a dictionary.
-const PACKED_INLINE_STR_MAX: u32 = 3;
+pub const PACKED_INLINE_STR_MAX: u32 = 3;
 
 // For long strings, merging chunk-local dictionaries hashes labels a second time.
 // Prefer independent columns when they already provide enough parallel work.
 // Inline strings have cheap merges and benefit from splitting rows earlier.
-fn split_dictionary_rows<'a>(
+pub fn split_dictionary_rows<'a>(
     rows: usize,
     drivers: usize,
     mut columns: impl ExactSizeIterator<Item = &'a Vector>,
@@ -72,13 +70,13 @@ fn split_dictionary_rows<'a>(
         })
 }
 
-pub(in crate::engine) struct GroupDictionary {
+pub struct GroupDictionary {
     pub input_slot: usize,
     pub group_slot: usize,
     pub code_type: DataType,
     pub description: String,
-    labels: Vector,
-    _reservation: MemoryReservation,
+    pub labels: Vector,
+    pub _reservation: MemoryReservation,
 }
 
 impl GroupDictionary {
@@ -87,7 +85,7 @@ impl GroupDictionary {
     }
 }
 
-pub(in crate::engine) fn decode_all(
+pub fn decode_all(
     dictionaries: &mut [GroupDictionary],
     batches: BatchStream,
     schema: &Schema,
@@ -231,7 +229,7 @@ fn probe_rows(
     }
 }
 
-pub(super) fn prepare(
+pub fn prepare(
     steps: &mut [StreamStep],
     req: &GroupingRequest<'_, '_>,
     ctx: &ExecutionContext<'_>,

@@ -37,7 +37,7 @@ use super::witness_groups::DualWitnessValue;
 pub use super::witness_groups::Extrema;
 pub(crate) use super::witness_groups::NotEqState;
 pub use super::witness_groups::WitnessGroups;
-pub(crate) use super::witness_groups::WitnessTable;
+pub use super::witness_groups::WitnessTable;
 use crate::ProfileOperatorKind as Kind;
 use crate::ProfileRuntimeFilterMeta as RfMeta;
 use crate::error::ExecError;
@@ -71,14 +71,14 @@ pub fn integer(vector: &Vector, row: usize) -> Option<i64> {
     }
 }
 
-pub(crate) struct FusedObserve {
+pub struct FusedObserve {
     pub(crate) unfiltered_val: usize,
     pub(crate) filtered_val: usize,
     pub(crate) cond_pred: Option<Expr>,
-    pub(crate) compact_not_eq: bool,
+    pub compact_not_eq: bool,
 }
 
-pub(crate) struct StackedFilterSpec {
+pub struct StackedFilterSpec {
     /// Extrema slot 0 check (unfiltered side).
     pub(crate) val0: usize,
     pub(crate) cmp0: BinaryOp,
@@ -89,27 +89,27 @@ pub(crate) struct StackedFilterSpec {
     pub(crate) semi1: bool,
 }
 
-pub(crate) struct CandidateIndex {
-    pub(crate) spec: Spec,
+pub struct CandidateIndex {
+    pub spec: Spec,
     #[cfg(feature = "test-utils")]
-    pub(crate) groups: WitnessTable,
+    pub groups: WitnessTable,
     #[cfg(not(feature = "test-utils"))]
     groups: WitnessTable,
     #[cfg(feature = "test-utils")]
-    pub(crate) fused: Option<(FusedObserve, PreparedFilter)>,
+    pub fused: Option<(FusedObserve, PreparedFilter)>,
     #[cfg(not(feature = "test-utils"))]
     fused: Option<(FusedObserve, PreparedFilter)>,
     #[cfg(feature = "test-utils")]
-    pub(crate) charge: MemoryReservation,
+    pub charge: MemoryReservation,
     #[cfg(not(feature = "test-utils"))]
     charge: MemoryReservation,
-    pub(crate) metrics: Arc<OperatorMetrics>,
+    pub metrics: Arc<OperatorMetrics>,
 }
 
 // For a frequently probed witness filter, a larger exact bitmap can avoid materializing
 // Bloom false positives. Limit the extra space by both its footprint relative to Bloom
 // and the headroom available to this query and its ancestors.
-pub(crate) fn repeated_probes_favor_exact(
+pub fn repeated_probes_favor_exact(
     keys: usize,
     probe_rows: u64,
     exact_bytes: usize,
@@ -149,7 +149,7 @@ pub fn admitted(spec: &Spec, has_spill: bool, memory_pool: Option<&Arc<MemoryPoo
 }
 
 impl CandidateIndex {
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.groups.len()
     }
 
@@ -433,13 +433,13 @@ impl CandidateIndex {
     }
 }
 
-pub(crate) struct CandidateJoin {
+pub struct CandidateJoin {
     index: CandidateIndex,
     semi: bool,
     stacked: Option<StackedFilterSpec>,
     output: Arc<Schema>,
     projection: Option<Vec<usize>>,
-    pub(crate) metrics: Arc<OperatorMetrics>,
+    pub metrics: Arc<OperatorMetrics>,
     witness: ExecutionProfileNode,
     name: String,
 }

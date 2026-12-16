@@ -39,7 +39,7 @@ pub fn worker_capacity(drivers: usize, stage_memory_bytes: Option<usize>) -> usi
     }
 }
 
-pub(super) fn worker_memory_budget(stage_memory_bytes: Option<usize>) -> Option<usize> {
+pub fn worker_memory_budget(stage_memory_bytes: Option<usize>) -> Option<usize> {
     // Keep automatic sizing conservative. An operator who budgets more than
     // half a host for a single stage also opts into that shared pool size.
     // It still admits only one slot and cannot exceed the container limit.
@@ -104,15 +104,15 @@ struct Tenant {
     tag: TenantTag,
 }
 
-struct State {
-    clock: WfqClock,
+pub struct State {
+    pub clock: WfqClock,
     start: Instant,
     accounted: Instant,
     tenants: BTreeMap<String, Tenant>,
     tickets: BTreeMap<u64, Ticket>,
     next_demand: u64,
     next_ticket: u64,
-    occupied: usize,
+    pub occupied: usize,
     peak: usize,
     conflicts: u64,
     sequence: u64,
@@ -193,14 +193,14 @@ impl State {
 }
 
 /// A single allocator is shared by all incoming coordinator connections to this worker.
-pub(crate) struct WorkerSlots {
+pub struct WorkerSlots {
     capacity: usize,
-    state: Mutex<State>,
+    pub state: Mutex<State>,
     changed: Condvar,
 }
 
 impl WorkerSlots {
-    pub(crate) fn new(capacity: usize) -> Self {
+    pub fn new(capacity: usize) -> Self {
         let now = Instant::now();
         Self {
             capacity: capacity.max(1),
@@ -230,7 +230,7 @@ impl WorkerSlots {
         self.capacity
     }
 
-    pub(crate) fn snapshot(&self, after: u64) -> SlotSnapshot {
+    pub fn snapshot(&self, after: u64) -> SlotSnapshot {
         let mut state = self.state.lock();
         state.account(Instant::now());
         SlotSnapshot {
@@ -255,7 +255,7 @@ impl WorkerSlots {
         }
     }
 
-    pub(crate) fn demand(
+    pub fn demand(
         self: &Arc<Self>,
         tag: TenantTag,
         work: (u64, u64),
@@ -305,7 +305,7 @@ impl WorkerSlots {
     }
 }
 
-pub(crate) struct SlotDemand {
+pub struct SlotDemand {
     order: u64,
     work: (u64, u64),
     slots: Arc<WorkerSlots>,
@@ -345,7 +345,7 @@ impl SlotDemand {
         Ok(())
     }
 
-    pub(crate) fn request(self: &Arc<Self>) -> Result<SlotTicket, ExecError> {
+    pub fn request(self: &Arc<Self>) -> Result<SlotTicket, ExecError> {
         self.check()?;
         let mut state = self.slots.state.lock();
         let now = Instant::now();
@@ -371,7 +371,7 @@ impl SlotDemand {
         })
     }
 
-    pub(crate) fn acquire(self: &Arc<Self>) -> Result<SlotTicket, ExecError> {
+    pub fn acquire(self: &Arc<Self>) -> Result<SlotTicket, ExecError> {
         let ticket = self.request()?;
         let mut state = self.slots.state.lock();
         while !state.tickets[&ticket.id].granted {
@@ -386,13 +386,13 @@ impl SlotDemand {
     }
 }
 
-pub(crate) struct SlotTicket {
+pub struct SlotTicket {
     demand: Arc<SlotDemand>,
     id: u64,
 }
 
 impl SlotTicket {
-    pub(super) fn granted(&self) -> bool {
+    pub fn granted(&self) -> bool {
         self.start(&mut self.demand.slots.state.lock())
     }
 
@@ -443,127 +443,5 @@ impl Drop for SlotTicket {
         );
         state.grant(slots.capacity, now);
         slots.changed.notify_all();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn admission_accounts_for_memory_independently_of_driver_count() {
-        let host = goose_ir::GlobalContext::isolated()
-            .parallelism(8)
-            .cgroup_memory_limit_bytes(Some(1 << 30))
-            .build();
-        let _host = host.enter();
-        assert_eq!(worker_capacity(8, Some(256 << 20)), 2);
-        assert_eq!(worker_memory_budget(None), Some(512 << 20));
-        assert_eq!(worker_capacity(8, Some(1 << 30)), 1);
-        assert!(worker_capacity(8, None) > 2);
-    }
-
-    #[test]
-    fn grants_across_connections_charge_running_slots_and_reject_weight_drift() {
-        let worker = Arc::new(WorkerSlots::new(2));
-        let open = |id: &str, weight| {
-            worker.demand(
-                TenantTag::new(id, weight).unwrap(),
-                (1, 1),
-                Arc::new(AtomicBool::new(false)),
-                QueryDeadline::default(),
-            )
-        };
-        let first = open("shared", 4).unwrap();
-        let second = open("shared", 4).unwrap();
-        let a = first.acquire().unwrap();
-        let b = second.acquire().unwrap();
-        let other = open("other", 1).unwrap();
-        let waiting = other.request().unwrap();
-        assert!(!waiting.granted());
-        assert!(matches!(
-            open("shared", 1),
-            Err(ExecError {
-                code: ErrorCode::CasConflict,
-                ..
-            })
-        ));
-        let withdrawn = second.request().unwrap();
-        assert!(!withdrawn.granted());
-        drop(withdrawn);
-        let snapshot = worker.snapshot(0);
-        assert_eq!(
-            (snapshot.capacity, snapshot.peak, snapshot.conflicts),
-            (2, 2, 1)
-        );
-        drop(a);
-        assert!(waiting.granted());
-        assert_eq!(worker.state.lock().occupied, 2);
-        drop((b, first, second));
-        assert!(open("shared", 1).is_ok());
-        drop(waiting);
-        let state = worker.state.lock();
-        assert_eq!(state.occupied, 0);
-        assert!(
-            state
-                .clock
-                .snapshot()
-                .iter()
-                .find(|t| t.tenant_id == "shared")
-                .unwrap()
-                .total_cost
-                > 0
-        );
-    }
-
-    #[test]
-    fn runnable_quanta_of_an_earlier_stage_go_first_within_a_tenant() {
-        let slots = Arc::new(WorkerSlots::new(1));
-        let open = |job| {
-            slots
-                .demand(
-                    TenantTag::default(),
-                    (job, 1),
-                    Arc::new(AtomicBool::new(false)),
-                    QueryDeadline::default(),
-                )
-                .unwrap()
-        };
-        let first = open(1);
-        let second = open(2);
-        let occupied = first.acquire().unwrap();
-        let later = second.request().unwrap();
-        let next = first.request().unwrap();
-        drop(occupied);
-        assert!(next.granted());
-        assert!(!later.granted());
-        drop(next);
-        assert!(later.granted());
-    }
-
-    #[test]
-    fn cancelling_queued_demand_leaves_the_running_attempt_in_its_slot() {
-        let worker = Arc::new(WorkerSlots::new(1));
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let demand = worker
-            .demand(
-                TenantTag::default(),
-                (1, 1),
-                cancelled.clone(),
-                QueryDeadline::default(),
-            )
-            .unwrap();
-        let first = demand.acquire().unwrap();
-        cancelled.store(true, Ordering::Release);
-        assert!(matches!(
-            demand.acquire(),
-            Err(ExecError {
-                code: ErrorCode::Cancelled,
-                ..
-            })
-        ));
-        assert_eq!(worker.state.lock().occupied, 1);
-        drop(first);
-        assert_eq!(worker.state.lock().occupied, 0);
     }
 }

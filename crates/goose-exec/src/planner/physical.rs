@@ -376,12 +376,12 @@ impl PhysicalPlan {
         )
     }
 
-    pub(super) fn ordered_on(&self, keys: &[SortExpr]) -> bool {
+    pub(crate) fn ordered_on(&self, keys: &[SortExpr]) -> bool {
         self.delivered_ordering()
             .is_some_and(|order| OrderKey::satisfies(&order, keys, &self.schema()))
     }
 
-    pub(super) fn require_order(self, keys: &[SortExpr]) -> Self {
+    pub(crate) fn require_order(self, keys: &[SortExpr]) -> Self {
         if self.ordered_on(keys) {
             self
         } else {

@@ -215,7 +215,7 @@ fn unfiltered_dimension(p: &PhysicalPlan) -> bool {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum AggregatePlacement {
+pub enum AggregatePlacement {
     Local,
     Distributed,
     UnderExpand,
@@ -290,7 +290,7 @@ fn agg_expr(func: AggFunc, args: Vec<Expr>, data_type: DataType) -> Expr {
     }
 }
 
-fn join(
+pub fn join(
     input: &PhysicalPlan,
     groups: &[Expr],
     args: &[Expr],
@@ -847,7 +847,7 @@ fn join(
     }))
 }
 
-pub(super) fn plan(
+pub fn plan(
     input: &PhysicalPlan,
     groups: &[Expr],
     args: &[Expr],

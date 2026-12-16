@@ -35,15 +35,15 @@ use crate::planner::properties::input_layout_requirement;
 
 /// Layouts of the exchange outputs selected by this execution. An inlined
 /// producer has no entry: its operators are visited in the consuming fragment.
-pub(super) struct Layouts {
+pub struct Layouts {
     sources: Mutex<HashMap<u64, (Option<goose_ir::Schema>, Distribution)>>,
     observer: Option<crate::config::DispatchObserver>,
     execution: u64,
-    pub(super) reject: bool,
+    pub reject: bool,
 }
 
 impl Layouts {
-    pub(super) fn new(observer: Option<crate::config::DispatchObserver>, execution: u64) -> Self {
+    pub fn new(observer: Option<crate::config::DispatchObserver>, execution: u64) -> Self {
         Self {
             sources: Mutex::default(),
             observer,
@@ -52,13 +52,13 @@ impl Layouts {
         }
     }
 
-    pub(super) fn promoted(&self, id: u64) {
+    pub fn promoted(&self, id: u64) {
         self.sources
             .lock()
             .insert(id, (None, Distribution::Broadcast));
     }
 
-    pub(super) fn publish(&self, id: u64, part: &Partitioning, plan: &P) {
+    pub fn publish(&self, id: u64, part: &Partitioning, plan: &P) {
         let schema = plan.schema();
         let layout = Distribution::from_partition(part, &schema);
         self.sources.lock().insert(id, (Some(schema), layout));
@@ -82,7 +82,7 @@ impl Layouts {
         })
     }
 
-    pub(super) fn check_fragment(
+    pub fn check_fragment(
         &self,
         plan: &mut P,
         workers: usize,
@@ -377,347 +377,3 @@ pub fn verify_plan_layouts(
     layouts.reject = true;
     super::stage_dag::StageDag::resolve(&mut cloned, workers, &state, &layouts, &|_, _, _| Ok(()))
 }
-
-#[cfg(test)]
-mod tests {
-    use goose_ir::DataType;
-    use goose_ir::Field;
-    use goose_ir::Schema;
-    use goose_ir::col;
-
-    use super::*;
-
-    #[test]
-    fn window_distinct_and_set_require_colocated_rows() {
-        use goose_ir::SetOp;
-        use goose_ir::WindowExpr;
-        use goose_ir::WindowFunc;
-        let schema = Schema::new(vec![Field::new("k", DataType::Int32, false)]);
-        let source = P::ExchangeSource {
-            exchange_id: 1,
-            schema: schema.clone(),
-            has_filter_or_reduction: false,
-            estimated_base_rows: None,
-        };
-        let window = P::Window {
-            input: Box::new(source.clone()),
-            partition_limit: None,
-            partial: false,
-            window_exprs: vec![WindowExpr {
-                func: WindowFunc::RowNumber,
-                args: vec![],
-                partition_by: vec![col("k")],
-                order_by: vec![],
-                frame: None,
-                filter: None,
-                output_name: "rn".into(),
-                data_type: DataType::Int64,
-            }],
-            schema: schema.clone(),
-        };
-        let distinct = P::Distinct {
-            input: Box::new(source.clone()),
-            partial: false,
-        };
-        let set = |op| P::SetOperation {
-            inputs: vec![source.clone(), source.clone()],
-            op,
-            all: true,
-            schema: schema.clone(),
-        };
-        for (mut plan, operator) in [
-            (window, "Window"),
-            (distinct, "Distinct"),
-            (set(SetOp::Intersect), "Set operation"),
-            (set(SetOp::Except), "Set operation"),
-        ] {
-            let layouts = Layouts::new(None, 0);
-            let catalog = HashMap::new();
-            let state = StageExchanges::new(&catalog, None);
-            let mut run = |_: &P, _: u64, _: Partitioning| panic!("unexpected dispatch");
-            layouts.publish(1, &Partitioning::RoundRobin(4), &source);
-            let error = layouts
-                .check_fragment(&mut plan, 4, &state, &mut run)
-                .unwrap_err();
-            assert!(error.message.starts_with(operator), "{}", error.message);
-            layouts.publish(1, &Partitioning::Hash(vec![col("k")], 4), &source);
-            layouts
-                .check_fragment(&mut plan, 4, &state, &mut run)
-                .unwrap();
-        }
-    }
-
-    #[test]
-    fn missing_probe_exchange_needs_the_build_key_position() {
-        let schema = Schema::new(vec![Field::new("k", DataType::Int32, false)]);
-        let source = |exchange_id| P::ExchangeSource {
-            exchange_id,
-            schema: schema.clone(),
-            has_filter_or_reduction: false,
-            estimated_base_rows: None,
-        };
-        let mut join = P::HashJoin {
-            left: Box::new(source(1)),
-            right: Box::new(source(2)),
-            on: vec![(col("k"), col("k"))],
-            join_type: JoinType::Inner,
-            null_equals_null: vec![],
-            output_projection: None,
-            filter: None,
-            build_side: Default::default(),
-            schema: schema.merge(&schema),
-        };
-        let layouts = Layouts::new(None, 0);
-        let part = Partitioning::Hash(vec![col("k")], 4);
-        layouts.publish(1, &Partitioning::RoundRobin(4), &source(1));
-        layouts.publish(2, &part, &source(2));
-        let catalog = HashMap::new();
-        let state = StageExchanges::new(&catalog, None);
-        let mut run = |_: &P, _: u64, _: Partitioning| panic!("debug validation must not dispatch");
-        let error = layouts
-            .check_fragment(&mut join, 4, &state, &mut run)
-            .unwrap_err();
-        assert!(
-            error
-                .message
-                .contains("Join requires an additional distributed exchange Hash")
-        );
-        layouts.publish(1, &part, &source(1));
-        layouts
-            .check_fragment(&mut join, 4, &state, &mut run)
-            .unwrap();
-        layouts.promoted(2);
-        layouts
-            .check_fragment(&mut join, 4, &state, &mut run)
-            .unwrap();
-    }
-
-    #[test]
-    fn partial_window_and_prefix_colocated_rollup_validate_soundly() {
-        use goose_ir::AggFunc;
-        use goose_ir::ScalarValue;
-        use goose_ir::SortExpr;
-        use goose_ir::WindowExpr;
-        use goose_ir::WindowFunc;
-
-        let schema = Schema::new(vec![
-            Field::new("k0", DataType::Int64, true),
-            Field::new("k1", DataType::Int64, true),
-            Field::new("k2", DataType::Int64, true),
-            Field::new("v", DataType::Int64, true),
-        ]);
-        let source = P::ExchangeSource {
-            exchange_id: 1,
-            schema: schema.clone(),
-            has_filter_or_reduction: false,
-            estimated_base_rows: None,
-        };
-        let layouts = Layouts::new(None, 0);
-        let catalog = HashMap::new();
-        let state = StageExchanges::new(&catalog, None);
-        let mut run = |_: &P, _: u64, _: Partitioning| panic!("unexpected dispatch");
-
-        // 1. Pre-exchange partial Window passes over unpartitioned RoundRobin input.
-        layouts.publish(1, &Partitioning::RoundRobin(4), &source);
-        let win_expr = WindowExpr {
-            func: WindowFunc::Rank,
-            args: vec![],
-            partition_by: vec![col("k0")],
-            order_by: vec![SortExpr::new(col("v"), false, false)],
-            frame: None,
-            filter: None,
-            output_name: "rk".into(),
-            data_type: DataType::Int64,
-        };
-        let mut partial_win = P::Window {
-            input: Box::new(source.clone()),
-            window_exprs: vec![win_expr],
-            partition_limit: Some(5),
-            partial: true,
-            schema: schema.merge(&Schema::new(vec![Field::new("rk", DataType::Int64, false)])),
-        };
-        layouts
-            .check_fragment(&mut partial_win, 4, &state, &mut run)
-            .unwrap();
-
-        // 2. Prefix-colocated Rollup passes when Expand retains [k0, k1] and input is Hash([k0,
-        //    k1]).
-        let expand_schema = Schema::new(vec![
-            Field::new("k0", DataType::Int64, true),
-            Field::new("k1", DataType::Int64, true),
-            Field::new("k2", DataType::Int64, true),
-            Field::new("gid", DataType::Int64, false),
-            Field::new("v", DataType::Int64, true),
-        ]);
-        let lower_expand = P::Expand {
-            input: Box::new(source.clone()),
-            projections: vec![
-                vec![
-                    col("k0"),
-                    col("k1"),
-                    col("k2"),
-                    goose_ir::lit(0i64),
-                    col("v"),
-                ],
-                vec![
-                    col("k0"),
-                    col("k1"),
-                    goose_ir::Expr::Literal(ScalarValue::Null(DataType::Int64)),
-                    goose_ir::lit(1i64),
-                    col("v"),
-                ],
-            ],
-            schema: expand_schema.clone(),
-        };
-        let agg_expr = goose_ir::Expr::Aggregate {
-            func: AggFunc::Sum,
-            args: vec![col("v")],
-            distinct: false,
-            filter: None,
-            order_by: vec![],
-            data_type: DataType::Int64,
-        };
-        let mut lower_rollup = P::HashAgg {
-            input: Box::new(lower_expand),
-            group_exprs: vec![col("k0"), col("k1"), col("k2"), col("gid")],
-            aggr_exprs: vec![agg_expr.clone()],
-            mode: HashAggMode::Rollup,
-            default_groups: vec![],
-            default_key_positions: vec![],
-            schema: expand_schema.clone(),
-        };
-        // RoundRobin fails; Hash([k0, k1], 4) passes.
-        let err = layouts
-            .check_fragment(&mut lower_rollup, 4, &state, &mut run)
-            .unwrap_err();
-        assert!(err.message.starts_with("Rollup"), "{}", err.message);
-        layouts.publish(
-            1,
-            &Partitioning::Hash(vec![col("k0"), col("k1")], 4),
-            &source,
-        );
-        layouts
-            .check_fragment(&mut lower_rollup, 4, &state, &mut run)
-            .unwrap();
-
-        // 3. Full Rollup including grand-total row fails on Hash([k0, k1], 4) and requires Single.
-        let full_expand = P::Expand {
-            input: Box::new(source),
-            projections: vec![
-                vec![
-                    col("k0"),
-                    col("k1"),
-                    col("k2"),
-                    goose_ir::lit(0i64),
-                    col("v"),
-                ],
-                vec![
-                    goose_ir::Expr::Literal(ScalarValue::Null(DataType::Int64)),
-                    goose_ir::Expr::Literal(ScalarValue::Null(DataType::Int64)),
-                    goose_ir::Expr::Literal(ScalarValue::Null(DataType::Int64)),
-                    goose_ir::lit(1i64),
-                    col("v"),
-                ],
-            ],
-            schema: expand_schema.clone(),
-        };
-        let mut full_rollup = P::HashAgg {
-            input: Box::new(full_expand),
-            group_exprs: vec![col("k0"), col("k1"), col("k2"), col("gid")],
-            aggr_exprs: vec![agg_expr],
-            mode: HashAggMode::Rollup,
-            default_groups: vec![],
-            default_key_positions: vec![],
-            schema: expand_schema.clone(),
-        };
-        let err = layouts
-            .check_fragment(&mut full_rollup, 4, &state, &mut run)
-            .unwrap_err();
-        assert!(err.message.starts_with("Rollup"), "{}", err.message);
-
-        // 4. RollupPrunedPartial requires prefix co-location only for `0..complete_levels`.
-        let pruned_expand = P::Expand {
-            input: Box::new(P::ExchangeSource {
-                exchange_id: 1,
-                schema: schema.clone(),
-                has_filter_or_reduction: false,
-                estimated_base_rows: None,
-            }),
-            projections: vec![
-                vec![
-                    col("k0"),
-                    col("k1"),
-                    col("k2"),
-                    goose_ir::lit(0i64),
-                    col("v"),
-                ],
-                vec![
-                    col("k0"),
-                    col("k1"),
-                    goose_ir::Expr::Literal(ScalarValue::Null(DataType::Int64)),
-                    goose_ir::lit(1i64),
-                    col("v"),
-                ],
-                vec![
-                    goose_ir::Expr::Literal(ScalarValue::Null(DataType::Int64)),
-                    goose_ir::Expr::Literal(ScalarValue::Null(DataType::Int64)),
-                    goose_ir::Expr::Literal(ScalarValue::Null(DataType::Int64)),
-                    goose_ir::lit(2i64),
-                    col("v"),
-                ],
-            ],
-            schema: expand_schema.clone(),
-        };
-        let mut pruned_rollup = P::HashAgg {
-            input: Box::new(pruned_expand),
-            group_exprs: vec![col("k0"), col("k1"), col("k2"), col("gid")],
-            aggr_exprs: vec![goose_ir::Expr::Aggregate {
-                func: AggFunc::Sum,
-                args: vec![col("v")],
-                distinct: false,
-                filter: None,
-                order_by: vec![],
-                data_type: DataType::Int64,
-            }],
-            mode: HashAggMode::RollupPrunedPartial(Box::new(
-                crate::operators::hash_agg::RollupPruneSpec {
-                    final_schema: expand_schema.clone(),
-                    complete_levels: 2,
-                    window_exprs: vec![WindowExpr {
-                        func: WindowFunc::Rank,
-                        args: vec![],
-                        partition_by: vec![col("k0")],
-                        order_by: vec![SortExpr::new(col("v"), false, false)],
-                        frame: None,
-                        filter: None,
-                        output_name: "rk".into(),
-                        data_type: DataType::Int64,
-                    }],
-                    partition_limit: 5,
-                },
-            )),
-            default_groups: vec![],
-            default_key_positions: vec![],
-            schema: expand_schema,
-        };
-        // Still published as Hash([k0, k1], 4): passes because complete_levels=2 keeps [k0, k1].
-        layouts
-            .check_fragment(&mut pruned_rollup, 4, &state, &mut run)
-            .unwrap();
-        // RoundRobin fails.
-        let rr_src = P::ExchangeSource {
-            exchange_id: 1,
-            schema,
-            has_filter_or_reduction: false,
-            estimated_base_rows: None,
-        };
-        layouts.publish(1, &Partitioning::RoundRobin(4), &rr_src);
-        let err = layouts
-            .check_fragment(&mut pruned_rollup, 4, &state, &mut run)
-            .unwrap_err();
-        assert!(err.message.starts_with("Rollup"), "{}", err.message);
-    }
-}
-
-#[cfg(test)]
-mod algebra_tests;

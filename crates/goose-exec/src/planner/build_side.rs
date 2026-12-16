@@ -36,12 +36,12 @@ pub enum LeftBuild {
     },
 }
 
-pub(crate) fn prepare(plan: &mut PhysicalPlan, catalog: &HashMap<String, Arc<dyn TableSource>>) {
+pub fn prepare(plan: &mut PhysicalPlan, catalog: &HashMap<String, Arc<dyn TableSource>>) {
     select(plan, catalog, &HashMap::new());
 }
 
 #[stacksafe::stacksafe]
-fn select(
+pub fn select(
     plan: &mut PhysicalPlan,
     catalog: &HashMap<String, Arc<dyn TableSource>>,
     ctes: &HashMap<u64, f64>,
@@ -380,128 +380,4 @@ fn membership(
         base,
         replay_bytes: (preserved * left_schema.nominal_row_bytes() as f64) as usize,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use goose_ir::ScalarValue;
-
-    use super::*;
-    use crate::Coordinator;
-    use crate::ExecutionConfig;
-    use crate::distributed::protocol::BufReader;
-    use crate::distributed::protocol::BufWriter;
-    use crate::distributed::protocol::decode_physical_plan;
-    use crate::distributed::protocol::encode_physical_plan;
-
-    #[test]
-    fn witness_extrema_merge_across_shards_and_preserve_duplicate_candidates() {
-        let required = Field::new("k", DataType::Int32, false);
-        for nullable in [true, false] {
-            let schema = Schema::new(vec![
-                required.clone(),
-                Field::new("v", DataType::Int32, nullable),
-            ]);
-            let null = ScalarValue::Null(DataType::Int32);
-            let row = |k, v: Option<i32>| {
-                vec![
-                    ScalarValue::Int32(k),
-                    v.map_or_else(|| null.clone(), ScalarValue::Int32),
-                ]
-            };
-            let mut shards = [
-                vec![row(1, Some(7)), row(2, Some(5)), row(4, Some(6))],
-                vec![row(1, Some(9)), row(2, Some(5)), row(4, Some(2))],
-            ];
-            if nullable {
-                shards[0].extend([row(3, None), row(1, None)]);
-            }
-            for op in [
-                BinaryOp::NotEq,
-                BinaryOp::Lt,
-                BinaryOp::LtEq,
-                BinaryOp::Gt,
-                BinaryOp::GtEq,
-            ] {
-                let spec = WitnessSpec {
-                    left_key: 0,
-                    right_key: 0,
-                    left_value: 1,
-                    right_value: 1,
-                    comparison: op,
-                    witness_rows: 0,
-                    candidate_rows: None,
-                    candidate_width: 0,
-                    can_filter_scan: true,
-                };
-                let left = Schema::new(vec![
-                    Field::new("p", DataType::Int32, true),
-                    Field::new("x", DataType::Int32, true),
-                ]);
-                let candidates = PhysicalPlan::Values {
-                    schema: left.clone(),
-                    rows: vec![
-                        row(1, Some(7)),
-                        row(1, Some(7)),
-                        row(2, Some(5)),
-                        row(3, Some(1)),
-                        row(4, None),
-                        row(5, Some(3)),
-                        vec![null.clone(), ScalarValue::Int32(7)],
-                    ],
-                };
-                let plan = |summarize, join_type| PhysicalPlan::HashJoin {
-                    left: Box::new(candidates.clone()),
-                    right: Box::new(PhysicalPlan::Union {
-                        schema: schema.clone(),
-                        inputs: shards
-                            .iter()
-                            .map(|rows| {
-                                let input = PhysicalPlan::Values {
-                                    schema: schema.clone(),
-                                    rows: rows.clone(),
-                                };
-                                if summarize {
-                                    spec.summarize(input).unwrap()
-                                } else {
-                                    input
-                                }
-                            })
-                            .collect(),
-                    }),
-                    join_type,
-                    build_side: BuildSide::Right,
-                    on: vec![(col("p"), col("k"))],
-                    null_equals_null: vec![],
-                    filter: Some(goose_ir::binary(col("x"), op, col("v"))),
-                    schema: left.clone(),
-                    output_projection: None,
-                };
-                let execute = |plan| {
-                    let mut writer = BufWriter::new();
-                    encode_physical_plan(&mut writer, &plan);
-                    let decoded = decode_physical_plan(&mut BufReader::new(&writer.buf)).unwrap();
-                    let (batches, _) = Coordinator::execute(
-                        &decoded,
-                        &ExecutionConfig::default(),
-                        &HashMap::new(),
-                    )
-                    .unwrap();
-                    let mut rows: Vec<_> = batches
-                        .iter()
-                        .flat_map(|batch| (0..batch.num_rows).map(|i| batch.get_row(i)))
-                        .collect();
-                    rows.sort_by_key(|row| format!("{row:?}"));
-                    rows
-                };
-                for kind in [JoinType::LeftSemi, JoinType::LeftAnti] {
-                    let expected = execute(plan(false, kind));
-                    assert_eq!(execute(plan(true, kind)), expected);
-                    if kind == JoinType::LeftSemi && op == BinaryOp::NotEq {
-                        assert_eq!(expected, [row(1, Some(7)), row(1, Some(7))]);
-                    }
-                }
-            }
-        }
-    }
 }

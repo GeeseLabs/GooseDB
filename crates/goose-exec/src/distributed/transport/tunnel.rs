@@ -141,7 +141,7 @@ impl PendingCall {
 }
 
 /// Worker-side streaming channel used by `result_stream::sender` over a control tunnel.
-pub(crate) struct TunnelResultChannel {
+pub struct TunnelResultChannel {
     call_id: u64,
     send_tx: TunnelSender,
     rx: Arc<PendingCall>,

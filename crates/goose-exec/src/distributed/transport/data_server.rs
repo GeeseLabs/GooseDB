@@ -256,7 +256,7 @@ pub(in crate::distributed) fn handle_fetch_batch(
     )
 }
 
-pub(in crate::distributed) fn handle_fetch_batch_with_frame_limit(
+pub fn handle_fetch_batch_with_frame_limit(
     store: &ShufflePartitionStore,
     inbox: &WorkerInbox,
     max_total_bytes: u32,
