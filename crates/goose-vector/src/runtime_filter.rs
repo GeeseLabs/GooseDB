@@ -40,7 +40,7 @@ use crate::MutableBuffer;
 use crate::SelectivityVector;
 use crate::Vector;
 use crate::bitmap::combine_nulls;
-use crate::concrete::ConcreteFlatVector;
+use crate::concrete::ConcreteFlatView;
 
 // Exact keys improve pruning, but their total budget is bounded relative to a Bloom-only filter.
 const EXACT_FILTER_BUDGET_MULTIPLIER: usize = 4;
@@ -743,7 +743,7 @@ impl RuntimeFilter {
                 let active_rows = active.map_or(len, SelectivityVector::active_count);
                 if dict.values.len() > active_rows {
                     if let RuntimeFilterKind::Utf8 { min, max, bloom } = &self.kind
-                        && let Some(utf8) = dict.values.downcast::<crate::Utf8Type>()
+                        && let Some(utf8) = dict.values.view::<crate::Utf8Type>()
                     {
                         return SelectivityVector::from_bitmap(eval_words_with_masks(
                             len,

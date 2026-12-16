@@ -19,14 +19,14 @@ use std::sync::Arc;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
 use goose_vector::Bitmap;
-use goose_vector::ConcreteVector;
 use goose_vector::FlatVector;
 use goose_vector::MutableBitmap;
 use goose_vector::SelectivityVector;
 use goose_vector::StringView;
-use goose_vector::Utf8FlatVector;
+use goose_vector::Utf8FlatView;
 use goose_vector::Utf8Type;
 use goose_vector::Vector;
+use goose_vector::VectorView;
 
 use super::find_literal;
 use super::match_text;
@@ -66,7 +66,7 @@ impl<'a> LiteralPattern<'a> {
 
     pub(crate) fn eval(
         self,
-        input: &ConcreteVector<Utf8Type>,
+        input: VectorView<'_, Utf8Type>,
         active: Option<&SelectivityVector>,
     ) -> exn::Result<Vector, FunctionError> {
         LiteralLikeMatcher::build(Pattern::Literal(self), input.len()).eval(input, false, active)
@@ -305,10 +305,10 @@ fn literal_search(needle: &str) -> Option<std::sync::Arc<regex::bytes::Regex>> {
     })
 }
 
-fn match_views(flat: &Utf8FlatVector, matches: impl Fn(&StringView) -> bool) -> Bitmap {
+fn match_views(flat: Utf8FlatView<'_>, matches: impl Fn(&StringView) -> bool) -> Bitmap {
     let mut bits = MutableBitmap::new_all_unset(flat.views.len());
     for (i, view) in flat.views.iter().enumerate() {
-        if flat.nulls.as_ref().is_none_or(|valid| valid.is_set(i)) && matches(view) {
+        if flat.nulls.is_none_or(|valid| valid.is_set(i)) && matches(view) {
             bits.set(i);
         }
     }
@@ -318,7 +318,7 @@ fn match_views(flat: &Utf8FlatVector, matches: impl Fn(&StringView) -> bool) -> 
 // Every view carries its first four bytes. Reject mismatches before fetching
 // an out-of-line string or interpreting any remaining wildcard tokens.
 fn match_prefix(
-    flat: &Utf8FlatVector,
+    flat: Utf8FlatView<'_>,
     prefix: &str,
     confirm: impl Fn(&StringView) -> bool,
 ) -> Bitmap {
@@ -331,7 +331,7 @@ fn match_prefix(
     match_views(flat, |view| {
         view.len as usize >= needle.len()
             && (view.prefix_u32_le() & mask) == word
-            && (needle.len() <= 4 || view.as_bytes(&flat.buffers)[4..].starts_with(&needle[4..]))
+            && (needle.len() <= 4 || view.as_bytes(flat.buffers)[4..].starts_with(&needle[4..]))
             && confirm(view)
     })
 }
@@ -397,15 +397,15 @@ impl<'a> LiteralLikeMatcher<'a> {
         }
     }
 
-    fn match_flat(&self, flat: &Utf8FlatVector) -> Option<Vector> {
+    fn match_flat(&self, flat: Utf8FlatView<'_>) -> Option<Vector> {
         let len = flat.views.len();
         let values = match &self.pattern {
             Pattern::Literal(LiteralPattern::Contains("")) => flat
                 .nulls
-                .clone()
+                .cloned()
                 .unwrap_or_else(|| Bitmap::new_all_set(len)),
             Pattern::Literal(LiteralPattern::Suffix(s)) => match_views(flat, |view| {
-                view.as_bytes(&flat.buffers).ends_with(s.as_bytes())
+                view.as_bytes(flat.buffers).ends_with(s.as_bytes())
             }),
             Pattern::Literal(LiteralPattern::Prefix(s)) => match_prefix(flat, s, |_| true),
             Pattern::Literal(LiteralPattern::Exact(s)) => {
@@ -416,7 +416,7 @@ impl<'a> LiteralLikeMatcher<'a> {
             {
                 let first = &source[*a..*b];
                 match_prefix(flat, first, |view| {
-                    let text = view.as_str(&flat.buffers);
+                    let text = view.as_str(flat.buffers);
                     wildcard_match(
                         &text[first.len()..],
                         rest.iter().map(|s| s.token(source)),
@@ -426,42 +426,36 @@ impl<'a> LiteralLikeMatcher<'a> {
             }
             _ => match &self.substring {
                 Some(search) => self.match_slabs(flat, search)?,
-                None => match_views(flat, |view| {
-                    self.pattern.matches(view.as_str(&flat.buffers))
-                }),
+                None => match_views(flat, |view| self.pattern.matches(view.as_str(flat.buffers))),
             },
         };
         Some(Vector::Flat(FlatVector::Boolean {
             values,
-            nulls: flat.nulls.clone(),
+            nulls: flat.nulls.cloned(),
             len,
         }))
     }
 
-    fn match_slabs(&self, flat: &Utf8FlatVector, search: &regex::bytes::Regex) -> Option<Bitmap> {
-        let views = flat.views.as_slice();
+    fn match_slabs(&self, flat: Utf8FlatView<'_>, search: &regex::bytes::Regex) -> Option<Bitmap> {
+        let views = flat.views;
         let mut bits = MutableBitmap::new_all_unset(views.len());
         // A complete literal hit needs no UTF-8 decoding or wildcard confirmation.
         let contains = matches!(self.pattern, Pattern::Literal(LiteralPattern::Contains(_)));
         let mut first = 0;
         while first < views.len() {
             let view = &views[first];
-            if flat
-                .nulls
-                .as_ref()
-                .is_some_and(|valid| !valid.is_set(first))
-            {
+            if flat.nulls.is_some_and(|valid| !valid.is_set(first)) {
                 first += 1;
                 continue;
             }
             let scalar = |row: usize| {
                 let view = &views[row];
                 if contains {
-                    return search.is_match(view.as_bytes(&flat.buffers));
+                    return search.is_match(view.as_bytes(flat.buffers));
                 }
                 search
-                    .find(view.as_bytes(&flat.buffers))
-                    .is_some_and(|m| self.pattern.confirm(view.as_str(&flat.buffers), m.start()))
+                    .find(view.as_bytes(flat.buffers))
+                    .is_some_and(|m| self.pattern.confirm(view.as_str(flat.buffers), m.start()))
             };
             if view.is_inline() {
                 if scalar(first) {
@@ -476,8 +470,7 @@ impl<'a> LiteralLikeMatcher<'a> {
             // Flat views can share slabs across batches. Search only neighboring
             // physical spans; dictionaries, gaps, and reordered rows remain bounded.
             while let Some(next) = views.get(last) {
-                if next.is_inline() || flat.nulls.as_ref().is_some_and(|valid| !valid.is_set(last))
-                {
+                if next.is_inline() || flat.nulls.is_some_and(|valid| !valid.is_set(last)) {
                     break;
                 }
                 let (next_buffer, pos) = next.out_of_line_loc();
@@ -506,10 +499,9 @@ impl<'a> LiteralLikeMatcher<'a> {
                         Some(m)
                             if m.end() <= stop
                                 && (contains
-                                    || self.pattern.confirm(
-                                        view.as_str(&flat.buffers),
-                                        m.start() - start,
-                                    )) =>
+                                    || self
+                                        .pattern
+                                        .confirm(view.as_str(flat.buffers), m.start() - start)) =>
                         {
                             bits.set(row)
                         }
@@ -672,14 +664,14 @@ impl CompiledLikeMatcher {
                 .map_err(FunctionError::from_vector);
         }
         let text = input
-            .downcast::<Utf8Type>()
+            .view::<Utf8Type>()
             .ok_or_else(|| FunctionError::type_mismatch("Expected LIKE input text"))?;
-        self.matcher().eval(&text, self.lowercase, active)
+        self.matcher().eval(text, self.lowercase, active)
     }
 }
 
 pub fn match_literal_like(
-    input: &ConcreteVector<Utf8Type>,
+    input: VectorView<'_, Utf8Type>,
     pattern: &str,
     lowercase: bool,
     active: Option<&SelectivityVector>,
@@ -688,7 +680,7 @@ pub fn match_literal_like(
 }
 
 pub(super) fn match_escaped_like(
-    input: &ConcreteVector<Utf8Type>,
+    input: VectorView<'_, Utf8Type>,
     pattern: &str,
     escape: &str,
     active: Option<&SelectivityVector>,
@@ -710,21 +702,21 @@ pub(super) fn match_escaped_like(
 impl LiteralLikeMatcher<'_> {
     fn eval(
         mut self,
-        input: &ConcreteVector<Utf8Type>,
+        input: VectorView<'_, Utf8Type>,
         lowercase: bool,
         active: Option<&SelectivityVector>,
     ) -> exn::Result<Vector, FunctionError> {
         if !lowercase
             && active.is_none_or(|v| v.active_count() >= input.len().div_ceil(2))
-            && let ConcreteVector::Flat(flat) = input
+            && let VectorView::Flat(flat) = input
         {
-            let masked;
+            let masked_nulls;
             let flat = if active.and_then(SelectivityVector::bitmap).is_some() {
-                masked = Utf8FlatVector {
-                    nulls: valid_rows(&flat.nulls, active),
-                    ..flat.clone()
-                };
-                &masked
+                masked_nulls = valid_rows(flat.nulls, active);
+                Utf8FlatView {
+                    nulls: masked_nulls.as_ref(),
+                    ..flat
+                }
             } else {
                 flat
             };
@@ -815,9 +807,9 @@ mod tests {
         .unwrap();
         let constant = Vector::new_constant(value, 4);
         for input in [&constant, &flat] {
-            let text = input.downcast::<Utf8Type>().unwrap();
+            let text = input.view::<Utf8Type>().unwrap();
             for pattern in ["%", "he%", "hello", "_el%", "%ell%"] {
-                let result = match_literal_like(&text, pattern, false, Some(&selected)).unwrap();
+                let result = match_literal_like(text, pattern, false, Some(&selected)).unwrap();
                 let Vector::Flat(FlatVector::Boolean { values, nulls, .. }) = result else {
                     panic!("expected a flat hit mask");
                 };
@@ -914,9 +906,8 @@ mod tests {
         for text in samples.iter().cycle().take(70) {
             builder.try_append_str(text).unwrap();
         }
-        let source = Vector::Flat(builder.finish())
-            .downcast::<Utf8Type>()
-            .unwrap();
+        let vec = Vector::Flat(builder.finish());
+        let source = vec.view::<Utf8Type>().unwrap();
         for pattern in [
             "%special%requests%",
             "begin%special%requests%end",
@@ -932,7 +923,7 @@ mod tests {
             "",
             "%",
         ] {
-            let vector = match_literal_like(&source, pattern, false, None).unwrap();
+            let vector = match_literal_like(source, pattern, false, None).unwrap();
             let mut scratch = LikeScratch::default();
             for (row, text) in samples.iter().cycle().take(70).enumerate() {
                 assert_eq!(
@@ -952,7 +943,7 @@ mod tests {
         use goose_vector::Bitmap;
         use goose_vector::StringBuffer;
         use goose_vector::StringView;
-        use goose_vector::Utf8FlatVector;
+        use goose_vector::Utf8FlatView;
         let texts = [
             "ends with letter a",
             "aa begins this line",
@@ -982,12 +973,13 @@ mod tests {
             }
         }
         let order = [0, 1, 2, 3, 4, 1, 0, 4, 3];
-        let flat = Utf8FlatVector {
-            views: AlignedBuffer::from_slice(&order.map(|i| views[i])),
-            buffers: std::sync::Arc::new(buffers.into_iter().map(StringBuffer::from).collect()),
-            nulls: Some(Bitmap::from_bools(&[
-                true, true, true, true, true, false, true, true, true,
-            ])),
+        let views_buf = AlignedBuffer::from_slice(&order.map(|i| views[i]));
+        let buffers_vec: Vec<StringBuffer> = buffers.into_iter().map(StringBuffer::from).collect();
+        let nulls = Bitmap::from_bools(&[true, true, true, true, true, false, true, true, true]);
+        let flat = Utf8FlatView {
+            views: views_buf.as_slice(),
+            buffers: &buffers_vec,
+            nulls: Some(&nulls),
         };
         for pat in [
             "%aa%",
@@ -1007,12 +999,11 @@ mod tests {
             "absentx%",
             "%🫛%",
         ] {
-            let result = LiteralLikeMatcher::new(pat, 64).match_flat(&flat).unwrap();
+            let result = LiteralLikeMatcher::new(pat, 64).match_flat(flat).unwrap();
             let active: Vec<_> = (0..order.len()).map(|i| i % 3 != 0).collect();
             let mask = SelectivityVector::from_bitmap(Bitmap::from_bools(&active));
             let masked =
-                match_literal_like(&ConcreteVector::Flat(flat.clone()), pat, false, Some(&mask))
-                    .unwrap();
+                match_literal_like(VectorView::Flat(flat), pat, false, Some(&mask)).unwrap();
             let mut oracle = LikeScratch::default();
             for (row, &src) in order.iter().enumerate() {
                 let expected = if row == 5 {
@@ -1042,21 +1033,10 @@ mod tests {
         for text in texts {
             builder.append_str(text);
         }
-        let FlatVector::Utf8 {
-            views,
-            buffers,
-            nulls,
-        } = builder.finish()
-        else {
-            unreachable!()
-        };
-        let flat = goose_vector::Utf8FlatVector {
-            views,
-            buffers,
-            nulls,
-        };
+        let built = builder.finish();
+        let flat = built.view::<Utf8Type>().unwrap();
         let matches = LiteralLikeMatcher::new("%test%", 64)
-            .match_flat(&flat)
+            .match_flat(flat)
             .unwrap();
         for (i, text) in texts.iter().enumerate() {
             assert_eq!(

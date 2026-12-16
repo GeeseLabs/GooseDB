@@ -19,10 +19,8 @@ use goose_ir::ScalarFunc;
 use goose_ir::civil_from_days;
 use goose_ir::types::TemporalUnit;
 use goose_ir::types::days_from_civil_wide;
-use goose_vector::ConcreteFlatVector;
 use goose_vector::ConcreteFlatVectorBuilder;
 use goose_vector::ConcreteType;
-use goose_vector::ConcreteVector;
 use goose_vector::Date32;
 use goose_vector::Date32Type;
 use goose_vector::Float64;
@@ -37,6 +35,7 @@ use goose_vector::TimestampMicros;
 use goose_vector::TimestampMicrosType;
 use goose_vector::Utf8Type;
 use goose_vector::Vector;
+use goose_vector::VectorView;
 use goose_vector::eval_extract_year as vec_eval_extract_year;
 
 use crate::cast::eval_cast;
@@ -71,18 +70,22 @@ pub fn eval_extract_part(
         &date_vec
     };
     let c = date_ref
-        .downcast::<Date32Type>()
+        .view::<Date32Type>()
         .ok_or_else(|| FunctionError::type_mismatch("Expected Date32"))?;
-    let out = vectorize_1::<Date32Type, Int32Type, _>(&c, active, (), |days| {
-        let (y, m, d) = civil_from_days(days.0);
-        Int32(match func {
-            ScalarFunc::ExtractYear => y,
-            ScalarFunc::ExtractMonth => m as i32,
-            ScalarFunc::ExtractDay => d as i32,
-            _ => unreachable!(),
-        })
-    });
-    Ok(out.upcast())
+    Ok(vectorize_1::<Date32Type, Int32Type, _>(
+        c,
+        active,
+        (),
+        |days| {
+            let (y, m, d) = civil_from_days(days.0);
+            Int32(match func {
+                ScalarFunc::ExtractYear => y,
+                ScalarFunc::ExtractMonth => m as i32,
+                ScalarFunc::ExtractDay => d as i32,
+                _ => unreachable!(),
+            })
+        },
+    ))
 }
 
 pub const MICROS_PER_DAY: i64 = 86_400_000_000;
@@ -106,15 +109,15 @@ fn parse_unit(unit: &str) -> exn::Result<TemporalUnit, FunctionError> {
 
 // Only successful parses may be reused. Invalid units must still be
 // reported lazily, after checking the selection and all argument validities.
-fn constant_unit(unit: &ConcreteVector<Utf8Type>) -> Option<TemporalUnit> {
+fn constant_unit(unit: VectorView<'_, Utf8Type>) -> Option<TemporalUnit> {
     match unit {
-        ConcreteVector::Const { value: Some(s), .. } => TemporalUnit::parse(s),
+        VectorView::Const { value: Some(s), .. } => TemporalUnit::parse(s),
         _ => None,
     }
 }
 
 fn unit_parser(
-    units: &ConcreteVector<Utf8Type>,
+    units: VectorView<'_, Utf8Type>,
 ) -> impl Fn(&str) -> exn::Result<TemporalUnit, FunctionError> + use<> {
     let unit = constant_unit(units);
     move |s| unit.map_or_else(|| parse_unit(s), Ok)
@@ -290,8 +293,8 @@ impl TemporalType for TimestampMicrosType {
     }
 }
 
-fn typed<T: ConcreteType>(arg: &Vector) -> exn::Result<ConcreteVector<T>, FunctionError> {
-    arg.downcast::<T>().ok_or_else(|| {
+fn typed<T: ConcreteType>(arg: &Vector) -> exn::Result<VectorView<'_, T>, FunctionError> {
+    arg.view::<T>().ok_or_else(|| {
         FunctionError::type_mismatch(format!("Unexpected scalar input {}", arg.data_type())).into()
     })
 }
@@ -332,30 +335,28 @@ pub fn eval_date_add(
         return Ok(Vector::new_null(out.clone(), len));
     }
     let unit = typed::<Utf8Type>(args[0])?;
-    let parse = unit_parser(&unit);
+    let parse = unit_parser(unit);
     let count = typed::<Int64Type>(args[1])?;
     with_temporal!(args[2], Input, values, {
-        Ok(if *out == DataType::Date32 {
+        if *out == DataType::Date32 {
             vectorize_3_fallible::<Utf8Type, Int64Type, Input, Date32Type, _>(
-                &unit,
-                &count,
-                &values,
+                unit,
+                count,
+                values,
                 active,
                 (),
                 |u, n, v| day_of(date_add(parse(u)?, n.0, Input::micros(v))?).map(Date32),
-            )?
-            .upcast()
+            )
         } else {
             vectorize_3_fallible::<Utf8Type, Int64Type, Input, TimestampMicrosType, _>(
-                &unit,
-                &count,
-                &values,
+                unit,
+                count,
+                values,
                 active,
                 (),
                 |u, n, v| timestamp(date_add(parse(u)?, n.0, Input::micros(v))?),
-            )?
-            .upcast()
-        })
+            )
+        }
     })
 }
 
@@ -435,13 +436,13 @@ impl BucketGrid {
     }
 }
 
-enum TemporalColumn {
-    Date(ConcreteVector<Date32Type>),
-    Timestamp(ConcreteVector<TimestampMicrosType>),
+enum TemporalColumn<'a> {
+    Date(VectorView<'a, Date32Type>),
+    Timestamp(VectorView<'a, TimestampMicrosType>),
 }
 
-impl TemporalColumn {
-    fn new(arg: &Vector) -> exn::Result<Self, FunctionError> {
+impl<'a> TemporalColumn<'a> {
+    fn new(arg: &'a Vector) -> exn::Result<Self, FunctionError> {
         Ok(match arg.data_type() {
             DataType::Date32 => Self::Date(typed(arg)?),
             DataType::TimestampMicros => Self::Timestamp(typed(arg)?),
@@ -531,7 +532,7 @@ pub(crate) fn eval_bucket(
             for row in 0..len {
                 builder.append_option(evaluate(row)?.map($convert).transpose()?);
             }
-            Vector::Flat(builder.finish().upcast())
+            Vector::Flat(builder.finish())
         }};
     }
     Ok(if *out == DataType::Date32 {
@@ -551,27 +552,25 @@ pub fn eval_date_trunc(
         return Ok(Vector::new_null(out.clone(), len));
     }
     let unit = typed::<Utf8Type>(args[0])?;
-    let parse = unit_parser(&unit);
+    let parse = unit_parser(unit);
     with_temporal!(args[1], Input, values, {
-        Ok(if *out == DataType::Date32 {
+        if *out == DataType::Date32 {
             vectorize_2_fallible::<Utf8Type, Input, Date32Type, _>(
-                &unit,
-                &values,
+                unit,
+                values,
                 active,
                 (),
                 |u, v| day_of(date_trunc(parse(u)?, Input::micros(v))?).map(Date32),
-            )?
-            .upcast()
+            )
         } else {
             vectorize_2_fallible::<Utf8Type, Input, TimestampMicrosType, _>(
-                &unit,
-                &values,
+                unit,
+                values,
                 active,
                 (),
                 |u, v| timestamp(date_trunc(parse(u)?, Input::micros(v))?),
-            )?
-            .upcast()
-        })
+            )
+        }
     })
 }
 
@@ -585,13 +584,13 @@ pub fn eval_date_diff(
         return Ok(Vector::new_null(out.clone(), len));
     }
     let unit = typed::<Utf8Type>(args[0])?;
-    let parse = unit_parser(&unit);
+    let parse = unit_parser(unit);
     with_temporal!(args[1], Start, starts, {
         with_temporal!(args[2], End, ends, {
-            Ok(vectorize_3_fallible::<Utf8Type, Start, End, Int64Type, _>(
-                &unit,
-                &starts,
-                &ends,
+            vectorize_3_fallible::<Utf8Type, Start, End, Int64Type, _>(
+                unit,
+                starts,
+                ends,
                 active,
                 (),
                 |u, start, end| {
@@ -600,8 +599,7 @@ pub fn eval_date_diff(
                         - boundary_index(unit, Start::micros(start))?;
                     Ok(Int64(i64::try_from(delta).map_err(|_| date_overflow())?))
                 },
-            )?
-            .upcast())
+            )
         })
     })
 }
@@ -616,16 +614,11 @@ pub fn eval_date_part(
         return Ok(Vector::new_null(out.clone(), len));
     }
     let part = typed::<Utf8Type>(args[0])?;
-    let unit = constant_unit(&part);
+    let unit = constant_unit(part);
     with_temporal!(args[1], Input, values, {
-        Ok(vectorize_2_fallible::<Utf8Type, Input, Int64Type, _>(
-            &part,
-            &values,
-            active,
-            (),
-            |p, v| date_part(p, unit, Input::micros(v)),
-        )?
-        .upcast())
+        vectorize_2_fallible::<Utf8Type, Input, Int64Type, _>(part, values, active, (), |p, v| {
+            date_part(p, unit, Input::micros(v))
+        })
     })
 }
 
@@ -639,12 +632,12 @@ pub fn eval_epoch(
         return Ok(Vector::new_null(out.clone(), len));
     }
     with_temporal!(args[0], Input, values, {
-        Ok(
-            vectorize_1::<Input, Float64Type, _>(&values, active, (), |v| {
-                Float64(Input::micros(v) as f64 / 1_000_000.0)
-            })
-            .upcast(),
-        )
+        Ok(vectorize_1::<Input, Float64Type, _>(
+            values,
+            active,
+            (),
+            |v| Float64(Input::micros(v) as f64 / 1_000_000.0),
+        ))
     })
 }
 
@@ -697,22 +690,19 @@ pub fn eval_strptime(
     }
     let text = typed::<Utf8Type>(args[0])?;
     let fmt = typed::<Utf8Type>(args[1])?;
-    Ok(
-        vectorize_2_fallible::<Utf8Type, Utf8Type, TimestampMicrosType, _>(
-            &text,
-            &fmt,
-            active,
-            (),
-            |text, fmt| {
-                format::parse(text, fmt, format::FormatStyle::Posix).ok_or_else(|| {
-                    FunctionError::invalid_sql(
-                        "STRPTIME could not parse input with the supplied format",
-                    )
-                    .into()
-                })
-            },
-        )?
-        .upcast(),
+    vectorize_2_fallible::<Utf8Type, Utf8Type, TimestampMicrosType, _>(
+        text,
+        fmt,
+        active,
+        (),
+        |text, fmt| {
+            format::parse(text, fmt, format::FormatStyle::Posix).ok_or_else(|| {
+                FunctionError::invalid_sql(
+                    "STRPTIME could not parse input with the supplied format",
+                )
+                .into()
+            })
+        },
     )
 }
 
@@ -727,22 +717,19 @@ pub fn eval_date_parse(
     }
     let text = typed::<Utf8Type>(args[0])?;
     let fmt = typed::<Utf8Type>(args[1])?;
-    Ok(
-        vectorize_2_fallible::<Utf8Type, Utf8Type, TimestampMicrosType, _>(
-            &text,
-            &fmt,
-            active,
-            (),
-            |text, fmt| {
-                format::parse(text, fmt, format::FormatStyle::DateParse).ok_or_else(|| {
-                    FunctionError::invalid_sql(
-                        "DATE_PARSE could not parse input with the supplied format",
-                    )
-                    .into()
-                })
-            },
-        )?
-        .upcast(),
+    vectorize_2_fallible::<Utf8Type, Utf8Type, TimestampMicrosType, _>(
+        text,
+        fmt,
+        active,
+        (),
+        |text, fmt| {
+            format::parse(text, fmt, format::FormatStyle::DateParse).ok_or_else(|| {
+                FunctionError::invalid_sql(
+                    "DATE_PARSE could not parse input with the supplied format",
+                )
+                .into()
+            })
+        },
     )
 }
 
@@ -767,10 +754,7 @@ pub fn eval_from_unixtime(
     macro_rules! convert {
         ($ty:ty, $convert:expr) => {{
             let values = typed::<$ty>(args[0])?;
-            Ok(
-                vectorize_1_fallible::<$ty, TimestampMicrosType, _>(&values, active, (), $convert)?
-                    .upcast(),
-            )
+            vectorize_1_fallible::<$ty, TimestampMicrosType, _>(values, active, (), $convert)
         }};
     }
     macro_rules! integer {
@@ -813,16 +797,14 @@ pub fn eval_try_strptime(
     }
     let text = typed::<Utf8Type>(args[0])?;
     let fmt = typed::<Utf8Type>(args[1])?;
-    Ok(
-        vectorize_2_nullable::<Utf8Type, Utf8Type, TimestampMicrosType, _>(
-            &text,
-            &fmt,
-            active,
-            (),
-            |text, fmt| format::parse(text?, fmt?, format::FormatStyle::Posix),
-        )
-        .upcast(),
-    )
+    Ok(vectorize_2_nullable::<
+        Utf8Type,
+        Utf8Type,
+        TimestampMicrosType,
+        _,
+    >(text, fmt, active, (), |text, fmt| {
+        format::parse(text?, fmt?, format::FormatStyle::Posix)
+    }))
 }
 
 /// Parses an ISO date or timestamp literal in UTC.

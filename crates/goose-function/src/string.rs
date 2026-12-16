@@ -14,6 +14,7 @@
 
 //! String scalar functions (`UPPER`, `LOWER`, `LENGTH`, `SUBSTRING`, `CONCAT`, `||`, `LIKE`).
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use goose_ir::DataType;
@@ -21,9 +22,8 @@ use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
 use goose_vector::BinaryViewBuilder;
 use goose_vector::Bitmap;
-use goose_vector::ConcreteFlatVector;
 use goose_vector::ConcreteFlatVectorBuilder;
-use goose_vector::ConcreteVector;
+use goose_vector::ConcreteFlatView;
 use goose_vector::FlatVector;
 use goose_vector::Int64Type;
 use goose_vector::MutableBitmap;
@@ -31,6 +31,7 @@ use goose_vector::SelectivityVector;
 use goose_vector::StringViewBuilder;
 use goose_vector::Utf8Type;
 use goose_vector::Vector;
+use goose_vector::VectorView;
 use goose_vector::concrete::BooleanBuilder;
 
 pub use self::like::CompiledLikeMatcher;
@@ -180,10 +181,10 @@ pub fn eval_unhex(
         return Ok(Vector::new_null(DataType::Binary, len));
     }
     let text = arg
-        .downcast::<Utf8Type>()
+        .view::<Utf8Type>()
         .ok_or_else(|| FunctionError::type_mismatch("UNHEX expects text"))?;
     let mut bytes = Vec::new();
-    if let ConcreteVector::Const { value, .. } = &text {
+    if let VectorView::Const { value, .. } = text {
         return if let Some(value) = value {
             goose_ir::types::decode_hex_into(value, &mut bytes).map_err(FunctionError::from_ir)?;
             Ok(Vector::new_constant(ScalarValue::Binary(bytes), len))
@@ -494,7 +495,7 @@ fn append_repeated(
 
 struct Transform<'a> {
     len: usize,
-    input: ConcreteVector<Utf8Type>,
+    input: VectorView<'a, Utf8Type>,
     active: Option<&'a SelectivityVector>,
     constant: bool,
 }
@@ -568,32 +569,38 @@ fn eval_transform(
     {
         return Ok(Vector::new_null(DataType::Utf8, len));
     }
-    let text = |v: &Vector| {
-        v.downcast::<Utf8Type>()
+    fn text(v: &Vector) -> Result<VectorView<'_, Utf8Type>, FunctionError> {
+        v.view::<Utf8Type>()
             .ok_or_else(|| FunctionError::type_mismatch("Expected text"))
-    };
+    }
     let constant = args.iter().all(|v| matches!(v, Vector::Constant(_)));
-    let number = |v: &Vector| -> exn::Result<_, FunctionError> {
-        let cast;
-        let v = if v.data_type() != DataType::Int64 {
-            cast = goose_vector::cast_vector_with_active(
-                v,
-                if constant {
-                    None
-                } else {
-                    active.and_then(SelectivityVector::bitmap)
-                },
-                &DataType::Int64,
-                false,
+    fn cast_number<'a>(
+        v: &'a Vector,
+        constant: bool,
+        active: Option<&SelectivityVector>,
+    ) -> exn::Result<Cow<'a, Vector>, FunctionError> {
+        let cow = if v.data_type() != DataType::Int64 {
+            Cow::Owned(
+                goose_vector::cast_vector_with_active(
+                    v,
+                    if constant {
+                        None
+                    } else {
+                        active.and_then(SelectivityVector::bitmap)
+                    },
+                    &DataType::Int64,
+                    false,
+                )
+                .map_err(FunctionError::from_vector)?,
             )
-            .map_err(FunctionError::from_vector)?;
-            &cast
         } else {
-            v
+            Cow::Borrowed(v)
         };
-        v.downcast::<Int64Type>()
-            .ok_or_else(|| FunctionError::type_mismatch("Expected integer").into())
-    };
+        if cow.view::<Int64Type>().is_none() {
+            exn::bail!(FunctionError::type_mismatch("Expected integer"));
+        }
+        Ok(cow)
+    }
     let batch = Transform {
         len,
         input: text(args[0])?,
@@ -602,12 +609,14 @@ fn eval_transform(
     };
     match func {
         Left | Right => {
-            let count = number(args[1])?;
+            let count_vec = cast_number(args[1], constant, active)?;
+            let count = count_vec.view::<Int64Type>().expect("checked Int64");
             batch.map(|row, s, _, _| Ok(count.get(row).map(|n| edge_slice(s, n.0, func == Left))))
         }
         SplitPart => {
             let delimiter = text(args[1])?;
-            let index = number(args[2])?;
+            let index_vec = cast_number(args[2], constant, active)?;
+            let index = index_vec.view::<Int64Type>().expect("checked Int64");
             batch.map(|row, s, _, _| {
                 Ok(delimiter
                     .get(row)
@@ -626,7 +635,8 @@ fn eval_transform(
             })
         }
         Lpad | Rpad => {
-            let count = number(args[1])?;
+            let count_vec = cast_number(args[1], constant, active)?;
+            let count = count_vec.view::<Int64Type>().expect("checked Int64");
             let pad = args.get(2).map(|v| text(v)).transpose()?;
             batch.map(|row, s, scratch, guard| {
                 let pad = pad.as_ref().map_or(Some(" "), |v| v.get(row));
@@ -638,7 +648,8 @@ fn eval_transform(
             })
         }
         Repeat => {
-            let count = number(args[1])?;
+            let count_vec = cast_number(args[1], constant, active)?;
+            let count = count_vec.view::<Int64Type>().expect("checked Int64");
             batch.map(|row, s, scratch, guard| {
                 let Some(n) = count.get(row) else {
                     return Ok(None);
@@ -661,19 +672,19 @@ fn eval_transform(
     }
 }
 
-fn valid_rows(nulls: &Option<Bitmap>, active: Option<&SelectivityVector>) -> Option<Bitmap> {
-    goose_vector::bitmap::combine_nulls(nulls.as_ref(), active.and_then(SelectivityVector::bitmap))
+fn valid_rows(nulls: Option<&Bitmap>, active: Option<&SelectivityVector>) -> Option<Bitmap> {
+    goose_vector::bitmap::combine_nulls(nulls, active.and_then(SelectivityVector::bitmap))
 }
 
 // Storage predicates consume the flat hit bitmap directly. A NULL or
 // unselected row must have both its hit bit and its validity bit cleared.
 pub(crate) fn match_text(
-    input: &ConcreteVector<Utf8Type>,
+    input: VectorView<'_, Utf8Type>,
     active: Option<&SelectivityVector>,
     mut matcher: impl FnMut(&str) -> exn::Result<bool, FunctionError>,
 ) -> exn::Result<Vector, FunctionError> {
     let len = input.len();
-    if let ConcreteVector::Const { value, .. } = input {
+    if let VectorView::Const { value, .. } = input {
         let mut nulls = active.and_then(SelectivityVector::bitmap).cloned();
         let hit = match value {
             Some(text) => {
@@ -691,11 +702,11 @@ pub(crate) fn match_text(
         };
         return Ok(Vector::Flat(FlatVector::Boolean { values, nulls, len }));
     }
-    if let ConcreteVector::Flat(flat) = input {
-        let nulls = valid_rows(&flat.nulls, active);
+    if let VectorView::Flat(flat) = input {
+        let nulls = valid_rows(flat.nulls, active);
         let mut bits = MutableBitmap::new_all_unset(len);
         let evaluate = |row: usize| -> exn::Result<(), FunctionError> {
-            if matcher(flat.views[row].as_str(&flat.buffers))? {
+            if matcher(flat.views[row].as_str(flat.buffers))? {
                 bits.set(row);
             }
             Ok(())
@@ -713,7 +724,7 @@ pub(crate) fn match_text(
     }
     let mut out = BooleanBuilder::with_capacity(len);
     let dictionary = match input {
-        ConcreteVector::Dictionary {
+        VectorView::Dictionary {
             values,
             indices,
             nulls,
@@ -723,9 +734,8 @@ pub(crate) fn match_text(
     if let Some((values, indices, nulls)) = dictionary {
         // Evaluate only referenced codes on active rows, retaining lazy error semantics.
         let mut cache = vec![None; values.len()];
-        for (row, &code) in indices.as_slice().iter().enumerate() {
-            if active.is_some_and(|a| !a.is_selected(row))
-                || nulls.as_ref().is_some_and(|m| !m.is_set(row))
+        for (row, &code) in indices.iter().enumerate() {
+            if active.is_some_and(|a| !a.is_selected(row)) || nulls.is_some_and(|m| !m.is_set(row))
             {
                 out.append_null();
             } else {
@@ -745,18 +755,18 @@ pub(crate) fn match_text(
             });
         }
     }
-    Ok(Vector::Flat(out.finish().upcast()))
+    Ok(Vector::Flat(out.finish()))
 }
 
 fn eval_typed_text(
     func: ScalarFunc,
-    inputs: &[ConcreteVector<Utf8Type>],
+    inputs: &[VectorView<'_, Utf8Type>],
     active: Option<&SelectivityVector>,
     len: usize,
 ) -> exn::Result<Vector, FunctionError> {
     if let [
         input,
-        ConcreteVector::Const {
+        VectorView::Const {
             value: Some(needle),
             ..
         },
@@ -769,13 +779,13 @@ fn eval_typed_text(
             _ => None,
         };
         if let Some(literal) = literal {
-            return literal.eval(input, active);
+            return literal.eval(*input, active);
         }
     }
     if func == ScalarFunc::Like
         && let [
             input,
-            ConcreteVector::Const {
+            VectorView::Const {
                 value: Some(pattern),
                 ..
             },
@@ -783,14 +793,14 @@ fn eval_typed_text(
         ] = inputs
     {
         match rest {
-            [] => return match_literal_like(input, pattern, false, active),
+            [] => return match_literal_like(*input, pattern, false, active),
             [
-                ConcreteVector::Const {
+                VectorView::Const {
                     value: Some(escape),
                     ..
                 },
             ] => {
-                return like::match_escaped_like(input, pattern, escape, active);
+                return like::match_escaped_like(*input, pattern, escape, active);
             }
             _ => {}
         }
@@ -826,7 +836,7 @@ fn eval_typed_text(
                 };
                 out.append_option(result);
             }
-            Ok(Vector::Flat(out.finish().upcast()))
+            Ok(Vector::Flat(out.finish()))
         }
         ScalarFunc::Concat | ScalarFunc::ConcatStrict => {
             let mut output =
@@ -883,9 +893,9 @@ fn eval_typed_text(
 }
 
 fn eval_substring(
-    text: &ConcreteVector<Utf8Type>,
-    start: &ConcreteVector<Int64Type>,
-    length: Option<ConcreteVector<Int64Type>>,
+    text: VectorView<'_, Utf8Type>,
+    start: VectorView<'_, Int64Type>,
+    length: Option<VectorView<'_, Int64Type>>,
     active: Option<&SelectivityVector>,
 ) -> exn::Result<Vector, FunctionError> {
     let mut out =
@@ -895,7 +905,7 @@ fn eval_substring(
             out.append_null();
             continue;
         }
-        let length = length.as_ref().map(|v| v.get(row));
+        let length = length.map(|v| v.get(row));
         if let (Some(text), Some(start), None | Some(Some(_))) =
             (text.get(row), start.get(row), length)
         {
@@ -936,39 +946,41 @@ pub fn eval_generic_string_func(
         if args.iter().any(|v| v.data_type() == DataType::Null) {
             return Ok(Vector::new_null(DataType::Int64, len));
         }
-        let text = |v: &Vector| {
-            v.downcast::<Utf8Type>()
+        fn text(v: &Vector) -> Result<VectorView<'_, Utf8Type>, FunctionError> {
+            v.view::<Utf8Type>()
                 .ok_or_else(|| FunctionError::type_mismatch("Expected text"))
-        };
-        return Ok(
-            crate::vectorize::vectorize_2::<Utf8Type, Utf8Type, Int64Type, _>(
-                &text(args[0])?,
-                &text(args[1])?,
-                active,
-                (),
-                |s, search| {
-                    goose_vector::Int64(
-                        find_literal(s, search).map_or(0, |at| s[..at].chars().count() as i64 + 1),
-                    )
-                },
-            )
-            .upcast(),
-        );
+        }
+        return Ok(crate::vectorize::vectorize_2::<
+            Utf8Type,
+            Utf8Type,
+            Int64Type,
+            _,
+        >(
+            text(args[0])?,
+            text(args[1])?,
+            active,
+            (),
+            |s, search| {
+                goose_vector::Int64(
+                    find_literal(s, search).map_or(0, |at| s[..at].chars().count() as i64 + 1),
+                )
+            },
+        ));
     }
     if func == ScalarFunc::Substring
         && (2..=3).contains(&args.len())
         && args.iter().any(|arg| !matches!(arg, Vector::Constant(_)))
     {
         let length = match args.get(2) {
-            Some(arg) => arg.downcast::<Int64Type>().map(Some),
+            Some(arg) => arg.view::<Int64Type>().map(Some),
             None => Some(None),
         };
         if let (Some(text), Some(start), Some(length)) = (
-            args[0].downcast::<Utf8Type>(),
-            args[1].downcast::<Int64Type>(),
+            args[0].view::<Utf8Type>(),
+            args[1].view::<Int64Type>(),
             length,
         ) {
-            return eval_substring(&text, &start, length, active);
+            return eval_substring(text, start, length, active);
         }
     }
     let typed_arity = match func {
@@ -981,8 +993,7 @@ pub fn eval_generic_string_func(
         ScalarFunc::Concat | ScalarFunc::ConcatWs => true,
         _ => false,
     };
-    // Both typed downcasts and scalar fallback own their constants. Keep
-    // broadcasts borrowed, including all-constant and dictionary calls.
+    // Keep broadcasts borrowed, including all-constant and dictionary calls.
     if matches!(
         func,
         ScalarFunc::Concat | ScalarFunc::ConcatWs | ScalarFunc::ConcatStrict
@@ -997,13 +1008,13 @@ pub fn eval_generic_string_func(
             .iter()
             .map(|arg| {
                 if arg.data_type() == DataType::Null {
-                    Some(ConcreteVector::Const {
+                    Some(VectorView::Const {
                         value: None,
                         len,
                         meta: (),
                     })
                 } else {
-                    arg.downcast::<Utf8Type>()
+                    arg.view::<Utf8Type>()
                 }
             })
             .collect();

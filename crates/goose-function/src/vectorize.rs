@@ -21,14 +21,13 @@
 
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
-use goose_vector::AlignedBuffer;
 use goose_vector::ConcreteDatum;
-use goose_vector::ConcreteFlatVector;
 use goose_vector::ConcreteFlatVectorBuilder;
+use goose_vector::ConcreteFlatView;
 use goose_vector::ConcreteType;
-use goose_vector::ConcreteVector;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
+use goose_vector::VectorView;
 
 use crate::error::FunctionError;
 
@@ -42,49 +41,60 @@ fn has_no_active_rows(len: usize, active: Option<&SelectivityVector>) -> bool {
     len == 0 || active.is_some_and(|sel| sel.is_empty_selection())
 }
 
+#[inline]
+fn empty_null_vector<T: ConcreteType>(len: usize, meta: T::Meta) -> Vector {
+    Vector::new_null(T::data_type_with_meta(meta), len)
+}
+
 /// The caller has already ruled out an empty selection before evaluating the callback.
 fn folded_constant<T: ConcreteType>(
     value: Option<T::Datum>,
     len: usize,
     meta: T::Meta,
     active: Option<&SelectivityVector>,
-) -> ConcreteVector<T> {
-    if let Some(mask) = active
-        .and_then(SelectivityVector::bitmap)
-        .filter(|_| value.is_some())
-    {
-        return ConcreteVector::Dictionary {
-            values: Box::new(ConcreteVector::Const {
-                value,
-                meta,
-                len: 1,
-            }),
-            indices: AlignedBuffer::new_filled(0, len),
-            nulls: Some(mask.clone()),
-        };
-    }
-    ConcreteVector::Const { value, meta, len }
+) -> Vector {
+    let scalar = match value {
+        Some(d) => d.upcast(meta),
+        None => ScalarValue::Null(T::data_type_with_meta(meta)),
+    };
+    Vector::new_constant(scalar, len)
+        .with_active_rows(active.and_then(SelectivityVector::bitmap))
+        .expect("masked folded constant")
+}
+
+fn folded_constant_fallible<T: ConcreteType>(
+    value: Option<T::Datum>,
+    len: usize,
+    meta: T::Meta,
+    active: Option<&SelectivityVector>,
+) -> exn::Result<Vector, FunctionError> {
+    let scalar = match value {
+        Some(d) => d.upcast(meta),
+        None => ScalarValue::Null(T::data_type_with_meta(meta)),
+    };
+    Vector::new_constant(scalar, len)
+        .with_active_rows(active.and_then(SelectivityVector::bitmap))
+        .map_err(FunctionError::from_vector)
 }
 
 macro_rules! with_getter {
     ($input:expr, $get:ident => $body:expr) => {
         match $input {
-            ConcreteVector::Flat(flat) => {
+            VectorView::Flat(flat) => {
                 let $get = |row| flat.get(row);
                 $body
             }
-            ConcreteVector::Const { value, .. } => {
-                let value = value.as_ref().map(ConcreteDatum::as_ref);
+            VectorView::Const { value, .. } => {
                 let $get = |_| value;
                 $body
             }
-            ConcreteVector::Dictionary {
+            VectorView::Dictionary {
                 values,
                 indices,
                 nulls,
             } => {
                 let $get = |row: usize| {
-                    if nulls.as_ref().is_some_and(|valid| !valid.is_set(row)) {
+                    if nulls.is_some_and(|valid| !valid.is_set(row)) {
                         None
                     } else {
                         values.get(indices[row] as usize)
@@ -97,39 +107,41 @@ macro_rules! with_getter {
 }
 
 pub fn vectorize_1<I, O, F>(
-    arg: &ConcreteVector<I>,
+    arg: VectorView<'_, I>,
     active: Option<&SelectivityVector>,
     out_meta: O::Meta,
     mut f: F,
-) -> ConcreteVector<O>
+) -> Vector
 where
     I: ConcreteType,
     O: ConcreteType,
     F: FnMut(I::DatumRef<'_>) -> O::Datum,
 {
-    vectorize_1_nullable(arg, active, out_meta, |value| value.map(&mut f))
+    vectorize_1_nullable::<I, O, _>(arg, active, out_meta, |value| value.map(&mut f))
 }
 
 pub fn vectorize_1_fallible<I, O, F>(
-    arg: &ConcreteVector<I>,
+    arg: VectorView<'_, I>,
     active: Option<&SelectivityVector>,
     out_meta: O::Meta,
     mut f: F,
-) -> exn::Result<ConcreteVector<O>, FunctionError>
+) -> exn::Result<Vector, FunctionError>
 where
     I: ConcreteType,
     O: ConcreteType,
     F: FnMut(I::DatumRef<'_>) -> exn::Result<O::Datum, FunctionError>,
 {
-    vectorize_1_nullable_fallible(arg, active, out_meta, |value| value.map(&mut f).transpose())
+    vectorize_1_nullable_fallible::<I, O, _>(arg, active, out_meta, |value| {
+        value.map(&mut f).transpose()
+    })
 }
 
 pub fn vectorize_1_nullable<I, O, F>(
-    arg: &ConcreteVector<I>,
+    arg: VectorView<'_, I>,
     active: Option<&SelectivityVector>,
     out_meta: O::Meta,
     mut f: F,
-) -> ConcreteVector<O>
+) -> Vector
 where
     I: ConcreteType,
     O: ConcreteType,
@@ -137,15 +149,11 @@ where
 {
     let len = arg.len();
     if has_no_active_rows(len, active) {
-        return ConcreteVector::Const {
-            value: None,
-            len,
-            meta: out_meta,
-        };
+        return empty_null_vector::<O>(len, out_meta);
     }
-    if let ConcreteVector::Const { value, .. } = arg {
-        let out_val = f(value.as_ref().map(ConcreteDatum::as_ref));
-        return folded_constant(out_val, len, out_meta, active);
+    if let VectorView::Const { value, .. } = arg {
+        let out_val = f(value);
+        return folded_constant::<O>(out_val, len, out_meta, active);
     }
     let mut builder = O::Builder::with_capacity_and_meta(len, out_meta);
     let mask = active.and_then(SelectivityVector::bitmap);
@@ -161,15 +169,15 @@ where
             }
         }
     });
-    ConcreteVector::Flat(builder.finish())
+    Vector::Flat(builder.finish())
 }
 
 pub fn vectorize_1_nullable_fallible<I, O, F>(
-    arg: &ConcreteVector<I>,
+    arg: VectorView<'_, I>,
     active: Option<&SelectivityVector>,
     out_meta: O::Meta,
     mut f: F,
-) -> exn::Result<ConcreteVector<O>, FunctionError>
+) -> exn::Result<Vector, FunctionError>
 where
     I: ConcreteType,
     O: ConcreteType,
@@ -177,15 +185,11 @@ where
 {
     let len = arg.len();
     if has_no_active_rows(len, active) {
-        return Ok(ConcreteVector::Const {
-            value: None,
-            len,
-            meta: out_meta,
-        });
+        return Ok(empty_null_vector::<O>(len, out_meta));
     }
-    if let ConcreteVector::Const { value, .. } = arg {
-        let out_val = f(value.as_ref().map(ConcreteDatum::as_ref))?;
-        return Ok(folded_constant(out_val, len, out_meta, active));
+    if let VectorView::Const { value, .. } = arg {
+        let out_val = f(value)?;
+        return folded_constant_fallible::<O>(out_val, len, out_meta, active);
     }
     let mut builder = O::Builder::with_capacity_and_meta(len, out_meta);
     let mask = active.and_then(SelectivityVector::bitmap);
@@ -201,52 +205,52 @@ where
             }
         }
     });
-    Ok(ConcreteVector::Flat(builder.finish()))
+    Ok(Vector::Flat(builder.finish()))
 }
 
 pub fn vectorize_2<L, R, O, F>(
-    lhs: &ConcreteVector<L>,
-    rhs: &ConcreteVector<R>,
+    lhs: VectorView<'_, L>,
+    rhs: VectorView<'_, R>,
     active: Option<&SelectivityVector>,
     out_meta: O::Meta,
     mut f: F,
-) -> ConcreteVector<O>
+) -> Vector
 where
     L: ConcreteType,
     R: ConcreteType,
     O: ConcreteType,
     F: FnMut(L::DatumRef<'_>, R::DatumRef<'_>) -> O::Datum,
 {
-    vectorize_2_nullable(lhs, rhs, active, out_meta, |l, r| {
+    vectorize_2_nullable::<L, R, O, _>(lhs, rhs, active, out_meta, |l, r| {
         l.zip(r).map(|(l, r)| f(l, r))
     })
 }
 
 pub fn vectorize_2_fallible<L, R, O, F>(
-    lhs: &ConcreteVector<L>,
-    rhs: &ConcreteVector<R>,
+    lhs: VectorView<'_, L>,
+    rhs: VectorView<'_, R>,
     active: Option<&SelectivityVector>,
     out_meta: O::Meta,
     mut f: F,
-) -> exn::Result<ConcreteVector<O>, FunctionError>
+) -> exn::Result<Vector, FunctionError>
 where
     L: ConcreteType,
     R: ConcreteType,
     O: ConcreteType,
     F: FnMut(L::DatumRef<'_>, R::DatumRef<'_>) -> exn::Result<O::Datum, FunctionError>,
 {
-    vectorize_2_nullable_fallible(lhs, rhs, active, out_meta, |l, r| {
+    vectorize_2_nullable_fallible::<L, R, O, _>(lhs, rhs, active, out_meta, |l, r| {
         l.zip(r).map(|(l, r)| f(l, r)).transpose()
     })
 }
 
 pub fn vectorize_2_nullable<L, R, O, F>(
-    lhs: &ConcreteVector<L>,
-    rhs: &ConcreteVector<R>,
+    lhs: VectorView<'_, L>,
+    rhs: VectorView<'_, R>,
     active: Option<&SelectivityVector>,
     out_meta: O::Meta,
     mut f: F,
-) -> ConcreteVector<O>
+) -> Vector
 where
     L: ConcreteType,
     R: ConcreteType,
@@ -255,20 +259,11 @@ where
 {
     let len = lhs.len();
     if has_no_active_rows(len, active) {
-        return ConcreteVector::Const {
-            value: None,
-            len,
-            meta: out_meta,
-        };
+        return empty_null_vector::<O>(len, out_meta);
     }
-    if let (ConcreteVector::Const { value: lv, .. }, ConcreteVector::Const { value: rv, .. }) =
-        (lhs, rhs)
-    {
-        let out_val = f(
-            lv.as_ref().map(ConcreteDatum::as_ref),
-            rv.as_ref().map(ConcreteDatum::as_ref),
-        );
-        return folded_constant(out_val, len, out_meta, active);
+    if let (VectorView::Const { value: lv, .. }, VectorView::Const { value: rv, .. }) = (lhs, rhs) {
+        let out_val = f(lv, rv);
+        return folded_constant::<O>(out_val, len, out_meta, active);
     }
     let mut builder = O::Builder::with_capacity_and_meta(len, out_meta);
     let mask = active.and_then(SelectivityVector::bitmap);
@@ -284,16 +279,16 @@ where
             }
         }
     }));
-    ConcreteVector::Flat(builder.finish())
+    Vector::Flat(builder.finish())
 }
 
 pub fn vectorize_2_nullable_fallible<L, R, O, F>(
-    lhs: &ConcreteVector<L>,
-    rhs: &ConcreteVector<R>,
+    lhs: VectorView<'_, L>,
+    rhs: VectorView<'_, R>,
     active: Option<&SelectivityVector>,
     out_meta: O::Meta,
     mut f: F,
-) -> exn::Result<ConcreteVector<O>, FunctionError>
+) -> exn::Result<Vector, FunctionError>
 where
     L: ConcreteType,
     R: ConcreteType,
@@ -305,20 +300,11 @@ where
 {
     let len = lhs.len();
     if has_no_active_rows(len, active) {
-        return Ok(ConcreteVector::Const {
-            value: None,
-            len,
-            meta: out_meta,
-        });
+        return Ok(empty_null_vector::<O>(len, out_meta));
     }
-    if let (ConcreteVector::Const { value: lv, .. }, ConcreteVector::Const { value: rv, .. }) =
-        (lhs, rhs)
-    {
-        let out_val = f(
-            lv.as_ref().map(ConcreteDatum::as_ref),
-            rv.as_ref().map(ConcreteDatum::as_ref),
-        )?;
-        return Ok(folded_constant(out_val, len, out_meta, active));
+    if let (VectorView::Const { value: lv, .. }, VectorView::Const { value: rv, .. }) = (lhs, rhs) {
+        let out_val = f(lv, rv)?;
+        return folded_constant_fallible::<O>(out_val, len, out_meta, active);
     }
     let mut builder = O::Builder::with_capacity_and_meta(len, out_meta);
     let mask = active.and_then(SelectivityVector::bitmap);
@@ -334,17 +320,17 @@ where
             }
         }
     }));
-    Ok(ConcreteVector::Flat(builder.finish()))
+    Ok(Vector::Flat(builder.finish()))
 }
 
 pub fn vectorize_3<A, B, C, O, F>(
-    a: &ConcreteVector<A>,
-    b: &ConcreteVector<B>,
-    c: &ConcreteVector<C>,
+    a: VectorView<'_, A>,
+    b: VectorView<'_, B>,
+    c: VectorView<'_, C>,
     active: Option<&SelectivityVector>,
     out_meta: O::Meta,
     mut f: F,
-) -> ConcreteVector<O>
+) -> Vector
 where
     A: ConcreteType,
     B: ConcreteType,
@@ -354,23 +340,19 @@ where
 {
     let len = a.len();
     if has_no_active_rows(len, active) {
-        return ConcreteVector::Const {
-            value: None,
-            len,
-            meta: out_meta,
-        };
+        return empty_null_vector::<O>(len, out_meta);
     }
     if let (
-        ConcreteVector::Const { value: av, .. },
-        ConcreteVector::Const { value: bv, .. },
-        ConcreteVector::Const { value: cv, .. },
+        VectorView::Const { value: av, .. },
+        VectorView::Const { value: bv, .. },
+        VectorView::Const { value: cv, .. },
     ) = (a, b, c)
     {
         let out_val = match (av, bv, cv) {
-            (Some(av), Some(bv), Some(cv)) => Some(f(av.as_ref(), bv.as_ref(), cv.as_ref())),
+            (Some(av), Some(bv), Some(cv)) => Some(f(av, bv, cv)),
             _ => None,
         };
-        return folded_constant(out_val, len, out_meta, active);
+        return folded_constant::<O>(out_val, len, out_meta, active);
     }
     let mut builder = O::Builder::with_capacity_and_meta(len, out_meta);
     for i in 0..len {
@@ -386,17 +368,17 @@ where
             _ => builder.append_null(),
         }
     }
-    ConcreteVector::Flat(builder.finish())
+    Vector::Flat(builder.finish())
 }
 
 pub fn vectorize_3_fallible<A, B, C, O, F>(
-    a: &ConcreteVector<A>,
-    b: &ConcreteVector<B>,
-    c: &ConcreteVector<C>,
+    a: VectorView<'_, A>,
+    b: VectorView<'_, B>,
+    c: VectorView<'_, C>,
     active: Option<&SelectivityVector>,
     out_meta: O::Meta,
     mut f: F,
-) -> exn::Result<ConcreteVector<O>, FunctionError>
+) -> exn::Result<Vector, FunctionError>
 where
     A: ConcreteType,
     B: ConcreteType,
@@ -410,37 +392,32 @@ where
 {
     let len = a.len();
     if has_no_active_rows(len, active) {
-        return Ok(ConcreteVector::Const {
-            value: None,
-            len,
-            meta: out_meta,
-        });
+        return Ok(empty_null_vector::<O>(len, out_meta));
     }
     if let (
-        ConcreteVector::Const { value: av, .. },
-        ConcreteVector::Const { value: bv, .. },
-        ConcreteVector::Const { value: cv, .. },
+        VectorView::Const { value: av, .. },
+        VectorView::Const { value: bv, .. },
+        VectorView::Const { value: cv, .. },
     ) = (a, b, c)
     {
         let out_val = match (av, bv, cv) {
-            (Some(av), Some(bv), Some(cv)) => Some(f(av.as_ref(), bv.as_ref(), cv.as_ref())?),
+            (Some(av), Some(bv), Some(cv)) => Some(f(av, bv, cv)?),
             _ => None,
         };
-        return Ok(folded_constant(out_val, len, out_meta, active));
+        return folded_constant_fallible::<O>(out_val, len, out_meta, active);
     }
     // Two fixed parameters leave a unary operation. Dispatch on the
     // remaining vector once and preserve the unary kernel's null and mask handling.
     if let (
-        ConcreteVector::Const {
+        VectorView::Const {
             value: Some(av), ..
         },
-        ConcreteVector::Const {
+        VectorView::Const {
             value: Some(bv), ..
         },
     ) = (a, b)
         && c.len() == len
     {
-        let (av, bv) = (av.as_ref(), bv.as_ref());
         return vectorize_1_fallible::<C, O, _>(c, active, out_meta, |cv| f(av, bv, cv));
     }
     let mut builder = O::Builder::with_capacity_and_meta(len, out_meta);
@@ -459,7 +436,7 @@ where
             _ => builder.append_null(),
         }
     }
-    Ok(ConcreteVector::Flat(builder.finish()))
+    Ok(Vector::Flat(builder.finish()))
 }
 
 /// Evaluate a scalar row callback over the active lanes, preserving constant vectors.

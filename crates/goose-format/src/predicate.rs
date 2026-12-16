@@ -74,15 +74,11 @@ pub fn eval_early_predicates(
             EarlyPredicate::Runtime(rf) => rf.eval_on_vector(vec, sel.as_ref()),
             EarlyPredicate::Like(pattern) | EarlyPredicate::NotLike(pattern) => {
                 let input = vec
-                    .downcast::<goose_vector::Utf8Type>()
+                    .view::<goose_vector::Utf8Type>()
                     .ok_or_else(|| IoError::type_mismatch("LIKE requires a UTF8 column"))?;
-                let result = goose_function::string::match_literal_like(
-                    &input,
-                    pattern,
-                    false,
-                    sel.as_ref(),
-                )
-                .map_err(from_function_error)?;
+                let result =
+                    goose_function::string::match_literal_like(input, pattern, false, sel.as_ref())
+                        .map_err(from_function_error)?;
                 let Vector::Flat(FlatVector::Boolean { values, nulls, .. }) = result else {
                     return Err(exn::Exn::new(IoError::internal(
                         "LIKE kernel returned a non-boolean mask",

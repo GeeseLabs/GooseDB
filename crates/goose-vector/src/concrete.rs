@@ -17,7 +17,6 @@
 
 use std::hash::Hash;
 use std::marker::PhantomData;
-use std::sync::Arc;
 
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
@@ -28,12 +27,11 @@ pub use goose_ir::types::OrderedF64;
 
 use crate::bitmap::Bitmap;
 use crate::bitmap::MutableBitmap;
-use crate::buffer::AlignedBuffer;
 use crate::buffer::MutableBuffer;
 use crate::vector::BinaryView;
 use crate::vector::BinaryViewBuilder;
-use crate::vector::ConstantVector;
 use crate::vector::FlatVector;
+use crate::vector::StringBuffer;
 use crate::vector::StringView;
 use crate::vector::StringViewBuilder;
 use crate::vector::VariantSlice;
@@ -214,12 +212,12 @@ impl DataRange {
 }
 
 /// Type-level descriptor linking each Goose logical type to its concrete datum, borrowed datum,
-/// Arrow-free flat vector, builder, range summary, and runtime type metadata (e.g. `(p, s)` for
+/// zero-copy flat view, builder, range summary, and runtime type metadata (e.g. `(p, s)` for
 /// `Decimal128`).
 pub trait ConcreteType: Sized + 'static {
     type Datum: ConcreteDatum<Type = Self>;
     type DatumRef<'a>: ConcreteDatumRef<'a, Type = Self>;
-    type FlatVector: ConcreteFlatVector<Type = Self>;
+    type FlatView<'a>: ConcreteFlatView<'a, Type = Self>;
     type Builder: ConcreteFlatVectorBuilder<Type = Self>;
     type DataRange: ConcreteRange<Type = Self>;
     type Meta: Copy + Clone + PartialEq + Eq + Default + std::fmt::Debug + Send + Sync + 'static;
@@ -249,19 +247,19 @@ pub trait ConcreteDatumRef<'a>: Sized + Copy {
     fn upcast(&self, meta: <Self::Type as ConcreteType>::Meta) -> ScalarValue;
 }
 
-pub trait ConcreteFlatVector: Sized + Clone + 'static {
-    type Type: ConcreteType<FlatVector = Self>;
+/// Zero-copy borrowed view over a typed [`FlatVector`].
+pub trait ConcreteFlatView<'a>: Copy + Sized {
+    type Type: ConcreteType<FlatView<'a> = Self>;
 
-    fn meta(&self) -> <Self::Type as ConcreteType>::Meta;
-    fn len(&self) -> usize;
-    fn is_empty(&self) -> bool {
+    fn meta(self) -> <Self::Type as ConcreteType>::Meta;
+    fn len(self) -> usize;
+    fn is_empty(self) -> bool {
         self.len() == 0
     }
-    fn is_null(&self, i: usize) -> bool;
-    fn nulls(&self) -> Option<&Bitmap>;
-    fn get(&self, i: usize) -> Option<<Self::Type as ConcreteType>::DatumRef<'_>>;
-    fn downcast(v: &FlatVector) -> Option<Self>;
-    fn upcast(self) -> FlatVector;
+    fn is_null(self, i: usize) -> bool;
+    fn nulls(self) -> Option<&'a Bitmap>;
+    fn get(self, i: usize) -> Option<<Self::Type as ConcreteType>::DatumRef<'a>>;
+    fn borrow(v: &'a FlatVector) -> Option<Self>;
 }
 
 pub trait ConcreteFlatVectorBuilder: Sized + 'static {
@@ -283,7 +281,7 @@ pub trait ConcreteFlatVectorBuilder: Sized + 'static {
         self.append(v);
         Ok(())
     }
-    fn finish(self) -> <Self::Type as ConcreteType>::FlatVector;
+    fn finish(self) -> FlatVector;
 
     #[inline]
     fn append_option(&mut self, v: Option<<Self::Type as ConcreteType>::DatumRef<'_>>) {
@@ -303,71 +301,62 @@ pub trait ConcreteRange: Sized + 'static {
     fn max(&self, meta: <Self::Type as ConcreteType>::Meta) -> Option<ScalarValue>;
 }
 
-/// Typed polymorphic vector over a single [`ConcreteType`], preserving Flat, Dictionary, and
-/// Constant encodings without eager `.to_flat()` materialization.
-pub enum ConcreteVector<T: ConcreteType> {
-    Flat(T::FlatVector),
+/// Zero-copy borrowed typed view over a [`Vector`], preserving Flat, single-layer Dictionary,
+/// and Constant encodings with zero buffer cloning or heap allocation.
+pub enum VectorView<'a, T: ConcreteType> {
+    Flat(T::FlatView<'a>),
     Dictionary {
-        values: Box<ConcreteVector<T>>,
-        indices: AlignedBuffer<u32>,
-        nulls: Option<Bitmap>,
+        values: T::FlatView<'a>,
+        indices: &'a [u32],
+        nulls: Option<&'a Bitmap>,
     },
     Const {
-        value: Option<T::Datum>,
+        value: Option<T::DatumRef<'a>>,
         meta: T::Meta,
         len: usize,
     },
 }
 
-impl<T: ConcreteType> Clone for ConcreteVector<T> {
+impl<'a, T: ConcreteType> Clone for VectorView<'a, T> {
+    #[inline]
     fn clone(&self) -> Self {
-        match self {
-            Self::Flat(v) => Self::Flat(v.clone()),
-            Self::Dictionary {
-                values,
-                indices,
-                nulls,
-            } => Self::Dictionary {
-                values: values.clone(),
-                indices: indices.clone(),
-                nulls: nulls.clone(),
-            },
-            Self::Const { value, meta, len } => Self::Const {
-                value: value.clone(),
-                meta: *meta,
-                len: *len,
-            },
-        }
+        *self
     }
 }
 
-impl<T: ConcreteType> ConcreteVector<T> {
-    pub fn meta(&self) -> T::Meta {
+impl<'a, T: ConcreteType> Copy for VectorView<'a, T> {}
+
+impl<'a, T: ConcreteType> VectorView<'a, T> {
+    #[inline]
+    pub fn meta(self) -> T::Meta {
         match self {
             Self::Flat(v) => v.meta(),
             Self::Dictionary { values, .. } => values.meta(),
-            Self::Const { meta, .. } => *meta,
+            Self::Const { meta, .. } => meta,
         }
     }
 
-    pub fn data_type(&self) -> DataType {
+    #[inline]
+    pub fn data_type(self) -> DataType {
         T::data_type_with_meta(self.meta())
     }
 
-    pub fn len(&self) -> usize {
+    #[inline]
+    pub fn len(self) -> usize {
         match self {
             Self::Flat(v) => v.len(),
             Self::Dictionary { indices, .. } => indices.len(),
-            Self::Const { len, .. } => *len,
+            Self::Const { len, .. } => len,
         }
     }
 
-    pub fn is_empty(&self) -> bool {
+    #[inline]
+    pub fn is_empty(self) -> bool {
         self.len() == 0
     }
 
     #[inline]
-    pub fn is_null(&self, i: usize) -> bool {
+    pub fn is_null(self, i: usize) -> bool {
         match self {
             Self::Flat(v) => v.is_null(i),
             Self::Dictionary {
@@ -375,28 +364,29 @@ impl<T: ConcreteType> ConcreteVector<T> {
                 indices,
                 nulls,
             } => {
-                if nulls.as_ref().is_some_and(|n| !n.is_set(i)) {
+                if nulls.is_some_and(|n| !n.is_set(i)) {
                     return true;
                 }
                 values.is_null(indices[i] as usize)
             }
             Self::Const { value, len, .. } => {
-                debug_assert!(i < *len);
+                debug_assert!(i < len);
                 value.is_none()
             }
         }
     }
 
-    pub fn may_have_nulls(&self) -> bool {
+    #[inline]
+    pub fn may_have_nulls(self) -> bool {
         match self {
             Self::Flat(v) => v.nulls().is_some(),
-            Self::Dictionary { values, nulls, .. } => nulls.is_some() || values.may_have_nulls(),
+            Self::Dictionary { values, nulls, .. } => nulls.is_some() || values.nulls().is_some(),
             Self::Const { value, .. } => value.is_none(),
         }
     }
 
     #[inline]
-    pub fn get(&self, i: usize) -> Option<T::DatumRef<'_>> {
+    pub fn get(self, i: usize) -> Option<T::DatumRef<'a>> {
         match self {
             Self::Flat(v) => v.get(i),
             Self::Dictionary {
@@ -404,29 +394,26 @@ impl<T: ConcreteType> ConcreteVector<T> {
                 indices,
                 nulls,
             } => {
-                if nulls.as_ref().is_some_and(|n| !n.is_set(i)) {
+                if nulls.is_some_and(|n| !n.is_set(i)) {
                     return None;
                 }
                 values.get(indices[i] as usize)
             }
             Self::Const { value, len, .. } => {
-                debug_assert!(i < *len);
-                value.as_ref().map(ConcreteDatum::as_ref)
+                debug_assert!(i < len);
+                value
             }
         }
     }
 
-    pub fn downcast(v: &Vector) -> Option<Self> {
+    pub fn borrow(v: &'a Vector) -> Option<Self> {
         match v {
-            Vector::Flat(f) => T::FlatVector::downcast(f).map(Self::Flat),
-            Vector::Dictionary(d) => {
-                let values = T::FlatVector::downcast(&d.values)?;
-                Some(Self::Dictionary {
-                    values: Box::new(Self::Flat(values)),
-                    indices: d.indices.clone(),
-                    nulls: d.nulls.clone(),
-                })
-            }
+            Vector::Flat(f) => T::FlatView::borrow(f).map(Self::Flat),
+            Vector::Dictionary(d) => Some(Self::Dictionary {
+                values: T::FlatView::borrow(&d.values)?,
+                indices: d.indices.as_slice(),
+                nulls: d.nulls.as_ref(),
+            }),
             Vector::Constant(c) => {
                 let dt = c.value().data_type();
                 if dt == DataType::Null {
@@ -440,7 +427,7 @@ impl<T: ConcreteType> ConcreteVector<T> {
                 let value = if c.value().is_null() {
                     None
                 } else {
-                    Some(T::Datum::downcast(c.value().clone())?)
+                    Some(T::DatumRef::downcast(c.value())?)
                 };
                 Some(Self::Const {
                     value,
@@ -451,41 +438,24 @@ impl<T: ConcreteType> ConcreteVector<T> {
         }
     }
 
-    pub fn upcast(self) -> Vector {
-        match self {
-            Self::Flat(v) => Vector::Flat(v.upcast()),
-            Self::Dictionary {
-                values,
-                indices,
-                nulls,
-            } => Vector::from_dictionary(indices, values.upcast(), nulls)
-                .expect("valid concrete dictionary"),
-            Self::Const { value, meta, len } => {
-                let sv = match value {
-                    Some(d) => d.upcast(meta),
-                    None => ScalarValue::Null(T::data_type_with_meta(meta)),
-                };
-                Vector::Constant(ConstantVector::new(sv, len))
-            }
-        }
-    }
-
-    pub fn iter(&self) -> impl DoubleEndedIterator<Item = Option<T::DatumRef<'_>>> + '_ {
+    pub fn iter(self) -> impl DoubleEndedIterator<Item = Option<T::DatumRef<'a>>> + 'a {
         (0..self.len()).map(move |i| self.get(i))
     }
 }
 
 impl Vector {
-    /// Downcasts this polymorphic [`Vector`] into a zero-copy typed [`ConcreteVector<T>`].
-    pub fn downcast<T: ConcreteType>(&self) -> Option<ConcreteVector<T>> {
-        ConcreteVector::downcast(self)
+    /// Borrows this polymorphic [`Vector`] as a zero-copy typed [`VectorView`].
+    #[inline]
+    pub fn view<T: ConcreteType>(&self) -> Option<VectorView<'_, T>> {
+        VectorView::borrow(self)
     }
 }
 
 impl FlatVector {
-    /// Downcasts this [`FlatVector`] into a zero-copy typed `T::FlatVector`.
-    pub fn downcast<T: ConcreteType>(&self) -> Option<T::FlatVector> {
-        T::FlatVector::downcast(self)
+    /// Borrows this [`FlatVector`] as a zero-copy typed `T::FlatView<'_>`.
+    #[inline]
+    pub fn view<T: ConcreteType>(&self) -> Option<T::FlatView<'_>> {
+        T::FlatView::borrow(self)
     }
 }
 
@@ -499,14 +469,14 @@ macro_rules! impl_unit_meta_type {
         $DataVariant:ident,
         $Datum:ty,
         $DatumRef:ty,
-        $Flat:ty,
+        $FlatView:ty,
         $Builder:ty,
         $DataRange:ty
     ) => {
         impl ConcreteType for $TypeName {
             type Datum = $Datum;
             type DatumRef<'a> = $DatumRef;
-            type FlatVector = $Flat;
+            type FlatView<'a> = $FlatView;
             type Builder = $Builder;
             type DataRange = $DataRange;
             type Meta = ();
@@ -589,10 +559,10 @@ macro_rules! impl_struct_range {
 /// Boolean concrete type.
 pub struct BooleanType;
 
-#[derive(Clone, Debug)]
-pub struct BooleanFlatVector {
-    pub values: Bitmap,
-    pub nulls: Option<Bitmap>,
+#[derive(Clone, Copy, Debug)]
+pub struct BooleanFlatView<'a> {
+    pub values: &'a Bitmap,
+    pub nulls: Option<&'a Bitmap>,
     pub len: usize,
 }
 
@@ -608,7 +578,7 @@ impl_unit_meta_type!(
     Boolean,
     bool,
     bool,
-    BooleanFlatVector,
+    BooleanFlatView<'a>,
     BooleanBuilder,
     (bool, bool)
 );
@@ -647,45 +617,38 @@ impl<'a> ConcreteDatumRef<'a> for bool {
     }
 }
 
-impl ConcreteFlatVector for BooleanFlatVector {
+impl<'a> ConcreteFlatView<'a> for BooleanFlatView<'a> {
     type Type = BooleanType;
     #[inline]
-    fn meta(&self) {}
+    fn meta(self) {}
     #[inline]
-    fn len(&self) -> usize {
+    fn len(self) -> usize {
         self.len
     }
     #[inline]
-    fn is_null(&self, i: usize) -> bool {
-        self.nulls.as_ref().is_some_and(|n| !n.is_set(i))
+    fn is_null(self, i: usize) -> bool {
+        self.nulls.is_some_and(|n| !n.is_set(i))
     }
     #[inline]
-    fn nulls(&self) -> Option<&Bitmap> {
-        self.nulls.as_ref()
+    fn nulls(self) -> Option<&'a Bitmap> {
+        self.nulls
     }
     #[inline]
-    fn get(&self, i: usize) -> Option<bool> {
+    fn get(self, i: usize) -> Option<bool> {
         if self.is_null(i) {
             None
         } else {
             Some(self.values.is_set(i))
         }
     }
-    fn downcast(v: &FlatVector) -> Option<Self> {
+    fn borrow(v: &'a FlatVector) -> Option<Self> {
         match v {
             FlatVector::Boolean { values, nulls, len } => Some(Self {
-                values: values.clone(),
-                nulls: nulls.clone(),
+                values,
+                nulls: nulls.as_ref(),
                 len: *len,
             }),
             _ => None,
-        }
-    }
-    fn upcast(self) -> FlatVector {
-        FlatVector::Boolean {
-            values: self.values,
-            nulls: self.nulls,
-            len: self.len,
         }
     }
 }
@@ -713,8 +676,8 @@ impl ConcreteFlatVectorBuilder for BooleanBuilder {
         self.nulls.push(true);
         self.len += 1;
     }
-    fn finish(self) -> BooleanFlatVector {
-        BooleanFlatVector {
+    fn finish(self) -> FlatVector {
+        FlatVector::Boolean {
             values: self.values.freeze(),
             nulls: self.has_nulls.then(|| self.nulls.freeze()),
             len: self.len,
@@ -724,27 +687,26 @@ impl ConcreteFlatVectorBuilder for BooleanBuilder {
 
 impl_tuple_range!(BooleanType, Boolean, bool, |v| ScalarValue::Boolean(*v));
 
-// Generic primitive flat vector & builder shared across Int32, Int64, Float32, Float64, Date32,
-// TimestampMicros.
+// Generic primitive flat view & builder shared across integer, float, and temporal types.
 #[derive(Debug)]
-pub struct PrimFlatVector<T, P: Copy + Default + Send + Sync + 'static> {
-    pub values: AlignedBuffer<P>,
-    pub nulls: Option<Bitmap>,
+pub struct PrimFlatView<'a, T, P: Copy + Default + Send + Sync + 'static> {
+    pub values: &'a [P],
+    pub nulls: Option<&'a Bitmap>,
     _marker: PhantomData<T>,
 }
 
-impl<T, P: Copy + Default + Send + Sync + 'static> Clone for PrimFlatVector<T, P> {
+impl<'a, T, P: Copy + Default + Send + Sync + 'static> Clone for PrimFlatView<'a, T, P> {
+    #[inline]
     fn clone(&self) -> Self {
-        Self {
-            values: self.values.clone(),
-            nulls: self.nulls.clone(),
-            _marker: PhantomData,
-        }
+        *self
     }
 }
 
-impl<T, P: Copy + Default + Send + Sync + 'static> PrimFlatVector<T, P> {
-    pub fn new(values: AlignedBuffer<P>, nulls: Option<Bitmap>) -> Self {
+impl<'a, T, P: Copy + Default + Send + Sync + 'static> Copy for PrimFlatView<'a, T, P> {}
+
+impl<'a, T, P: Copy + Default + Send + Sync + 'static> PrimFlatView<'a, T, P> {
+    #[inline]
+    pub fn new(values: &'a [P], nulls: Option<&'a Bitmap>) -> Self {
         Self {
             values,
             nulls,
@@ -753,8 +715,8 @@ impl<T, P: Copy + Default + Send + Sync + 'static> PrimFlatVector<T, P> {
     }
 
     #[inline]
-    pub fn as_slice(&self) -> &[P] {
-        self.values.as_slice()
+    pub fn as_slice(self) -> &'a [P] {
+        self.values
     }
 }
 
@@ -787,13 +749,6 @@ impl<T, P: Copy + Default + Send + Sync + 'static> PrimBuilder<T, P> {
         self.values.push(v);
         self.nulls.push(true);
     }
-
-    pub fn freeze_inner(self) -> PrimFlatVector<T, P> {
-        PrimFlatVector::new(
-            self.values.freeze(),
-            self.has_nulls.then(|| self.nulls.freeze()),
-        )
-    }
 }
 
 macro_rules! impl_prim_concrete_core {
@@ -809,7 +764,7 @@ macro_rules! impl_prim_concrete_core {
             $Variant,
             $Variant,
             $Variant,
-            PrimFlatVector<$TypeName, $Prim>,
+            PrimFlatView<'a, $TypeName, $Prim>,
             PrimBuilder<$TypeName, $Prim>,
             $DataRange
         );
@@ -848,42 +803,36 @@ macro_rules! impl_prim_concrete_core {
             }
         }
 
-        impl ConcreteFlatVector for PrimFlatVector<$TypeName, $Prim> {
+        impl<'a> ConcreteFlatView<'a> for PrimFlatView<'a, $TypeName, $Prim> {
             type Type = $TypeName;
             #[inline]
-            fn meta(&self) {}
+            fn meta(self) {}
             #[inline]
-            fn len(&self) -> usize {
+            fn len(self) -> usize {
                 self.values.len()
             }
             #[inline]
-            fn is_null(&self, i: usize) -> bool {
-                self.nulls.as_ref().is_some_and(|n| !n.is_set(i))
+            fn is_null(self, i: usize) -> bool {
+                self.nulls.is_some_and(|n| !n.is_set(i))
             }
             #[inline]
-            fn nulls(&self) -> Option<&Bitmap> {
-                self.nulls.as_ref()
+            fn nulls(self) -> Option<&'a Bitmap> {
+                self.nulls
             }
             #[inline]
-            fn get(&self, i: usize) -> Option<$Variant> {
+            fn get(self, i: usize) -> Option<$Variant> {
                 if self.is_null(i) {
                     None
                 } else {
                     Some($Variant(self.values[i]))
                 }
             }
-            fn downcast(v: &FlatVector) -> Option<Self> {
+            fn borrow(v: &'a FlatVector) -> Option<Self> {
                 match v {
                     FlatVector::$Variant { values, nulls } => {
-                        Some(Self::new(values.clone(), nulls.clone()))
+                        Some(Self::new(values.as_slice(), nulls.as_ref()))
                     }
                     _ => None,
-                }
-            }
-            fn upcast(self) -> FlatVector {
-                FlatVector::$Variant {
-                    values: self.values,
-                    nulls: self.nulls,
                 }
             }
         }
@@ -901,8 +850,11 @@ macro_rules! impl_prim_concrete_core {
             fn append(&mut self, v: $Variant) {
                 self.push_value(v.0);
             }
-            fn finish(self) -> PrimFlatVector<$TypeName, $Prim> {
-                self.freeze_inner()
+            fn finish(self) -> FlatVector {
+                FlatVector::$Variant {
+                    values: self.values.freeze(),
+                    nulls: self.has_nulls.then(|| self.nulls.freeze()),
+                }
             }
         }
     };
@@ -999,12 +951,12 @@ pub struct Decimal128Type;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Decimal128(pub i128);
 
-#[derive(Clone, Debug)]
-pub struct Decimal128FlatVector {
-    pub values: AlignedBuffer<i128>,
+#[derive(Clone, Copy, Debug)]
+pub struct Decimal128FlatView<'a> {
+    pub values: &'a [i128],
     pub precision: u8,
     pub scale: i8,
-    pub nulls: Option<Bitmap>,
+    pub nulls: Option<&'a Bitmap>,
 }
 
 pub struct Decimal128Builder {
@@ -1050,7 +1002,7 @@ impl From<(u8, i8)> for DecimalMeta {
 impl ConcreteType for Decimal128Type {
     type Datum = Decimal128;
     type DatumRef<'a> = Decimal128;
-    type FlatVector = Decimal128FlatVector;
+    type FlatView<'a> = Decimal128FlatView<'a>;
     type Builder = Decimal128Builder;
     type DataRange = Decimal128Range;
     type Meta = DecimalMeta;
@@ -1101,33 +1053,33 @@ impl<'a> ConcreteDatumRef<'a> for Decimal128 {
     }
 }
 
-impl ConcreteFlatVector for Decimal128FlatVector {
+impl<'a> ConcreteFlatView<'a> for Decimal128FlatView<'a> {
     type Type = Decimal128Type;
     #[inline]
-    fn meta(&self) -> DecimalMeta {
+    fn meta(self) -> DecimalMeta {
         DecimalMeta::new(self.precision, self.scale)
     }
     #[inline]
-    fn len(&self) -> usize {
+    fn len(self) -> usize {
         self.values.len()
     }
     #[inline]
-    fn is_null(&self, i: usize) -> bool {
-        self.nulls.as_ref().is_some_and(|n| !n.is_set(i))
+    fn is_null(self, i: usize) -> bool {
+        self.nulls.is_some_and(|n| !n.is_set(i))
     }
     #[inline]
-    fn nulls(&self) -> Option<&Bitmap> {
-        self.nulls.as_ref()
+    fn nulls(self) -> Option<&'a Bitmap> {
+        self.nulls
     }
     #[inline]
-    fn get(&self, i: usize) -> Option<Decimal128> {
+    fn get(self, i: usize) -> Option<Decimal128> {
         if self.is_null(i) {
             None
         } else {
             Some(Decimal128(self.values[i]))
         }
     }
-    fn downcast(v: &FlatVector) -> Option<Self> {
+    fn borrow(v: &'a FlatVector) -> Option<Self> {
         match v {
             FlatVector::Decimal128 {
                 values,
@@ -1135,20 +1087,12 @@ impl ConcreteFlatVector for Decimal128FlatVector {
                 scale,
                 nulls,
             } => Some(Self {
-                values: values.clone(),
+                values: values.as_slice(),
                 precision: *precision,
                 scale: *scale,
-                nulls: nulls.clone(),
+                nulls: nulls.as_ref(),
             }),
             _ => None,
-        }
-    }
-    fn upcast(self) -> FlatVector {
-        FlatVector::Decimal128 {
-            values: self.values,
-            precision: self.precision,
-            scale: self.scale,
-            nulls: self.nulls,
         }
     }
 }
@@ -1175,8 +1119,8 @@ impl ConcreteFlatVectorBuilder for Decimal128Builder {
         self.values.push(v.0);
         self.nulls.push(true);
     }
-    fn finish(self) -> Decimal128FlatVector {
-        Decimal128FlatVector {
+    fn finish(self) -> FlatVector {
+        FlatVector::Decimal128 {
             values: self.values.freeze(),
             precision: self.precision,
             scale: self.scale,
@@ -1268,47 +1212,40 @@ macro_rules! impl_view_datum {
     };
 }
 
-macro_rules! impl_view_flat_vector {
+macro_rules! impl_view_flat_view {
     ($kind:ident, $ty:ident, $flat:ident, $indices:ident, $storage:ident) => {
-        impl ConcreteFlatVector for $flat {
+        impl<'a> ConcreteFlatView<'a> for $flat<'a> {
             type Type = $ty;
             #[inline]
-            fn meta(&self) {}
+            fn meta(self) {}
             #[inline]
-            fn len(&self) -> usize {
+            fn len(self) -> usize {
                 self.$indices.len()
             }
             #[inline]
-            fn is_null(&self, i: usize) -> bool {
-                self.nulls.as_ref().is_some_and(|n| !n.is_set(i))
+            fn is_null(self, i: usize) -> bool {
+                self.nulls.is_some_and(|n| !n.is_set(i))
             }
             #[inline]
-            fn nulls(&self) -> Option<&Bitmap> {
-                self.nulls.as_ref()
+            fn nulls(self) -> Option<&'a Bitmap> {
+                self.nulls
             }
             #[inline]
-            fn get(&self, i: usize) -> Option<<$ty as ConcreteType>::DatumRef<'_>> {
+            fn get(self, i: usize) -> Option<<$ty as ConcreteType>::DatumRef<'a>> {
                 (!self.is_null(i)).then(|| self.value(i))
             }
-            fn downcast(value: &FlatVector) -> Option<Self> {
+            fn borrow(value: &'a FlatVector) -> Option<Self> {
                 match value {
                     FlatVector::$kind {
                         $indices,
                         $storage,
                         nulls,
                     } => Some(Self {
-                        $indices: $indices.clone(),
-                        $storage: $storage.clone(),
-                        nulls: nulls.clone(),
+                        $indices: $indices.as_slice(),
+                        $storage: $storage.as_slice(),
+                        nulls: nulls.as_ref(),
                     }),
                     _ => None,
-                }
-            }
-            fn upcast(self) -> FlatVector {
-                FlatVector::$kind {
-                    $indices: self.$indices,
-                    $storage: self.$storage,
-                    nulls: self.nulls,
                 }
             }
         }
@@ -1318,11 +1255,11 @@ macro_rules! impl_view_flat_vector {
 /// UTF-8 string concrete type backed by [`StringView`] slabs.
 pub struct Utf8Type;
 
-#[derive(Clone, Debug)]
-pub struct Utf8FlatVector {
-    pub views: AlignedBuffer<StringView>,
-    pub buffers: Arc<Vec<crate::vector::StringBuffer>>,
-    pub nulls: Option<Bitmap>,
+#[derive(Clone, Copy, Debug)]
+pub struct Utf8FlatView<'a> {
+    pub views: &'a [StringView],
+    pub buffers: &'a [StringBuffer],
+    pub nulls: Option<&'a Bitmap>,
 }
 
 pub struct Utf8Builder(StringViewBuilder);
@@ -1332,18 +1269,18 @@ impl_unit_meta_type!(
     Utf8,
     String,
     &'a str,
-    Utf8FlatVector,
+    Utf8FlatView<'a>,
     Utf8Builder,
     (String, String)
 );
 
 impl_view_datum!(Utf8, Utf8Type, String, &'a str, as_str);
-impl_view_flat_vector!(Utf8, Utf8Type, Utf8FlatVector, views, buffers);
+impl_view_flat_view!(Utf8, Utf8Type, Utf8FlatView, views, buffers);
 
-impl Utf8FlatVector {
+impl<'a> Utf8FlatView<'a> {
     #[inline]
-    fn value(&self, i: usize) -> &str {
-        self.views[i].as_str(&self.buffers)
+    fn value(self, i: usize) -> &'a str {
+        self.views[i].as_str(self.buffers)
     }
 }
 
@@ -1363,20 +1300,8 @@ impl ConcreteFlatVectorBuilder for Utf8Builder {
     fn try_append(&mut self, value: &str) -> exn::Result<(), crate::VectorError> {
         self.0.try_append_str(value)
     }
-    fn finish(self) -> Utf8FlatVector {
-        let FlatVector::Utf8 {
-            views,
-            buffers,
-            nulls,
-        } = self.0.finish()
-        else {
-            unreachable!()
-        };
-        Utf8FlatVector {
-            views,
-            buffers,
-            nulls,
-        }
+    fn finish(self) -> FlatVector {
+        self.0.finish()
     }
 }
 
@@ -1385,11 +1310,11 @@ impl_tuple_range!(Utf8Type, Utf8, String, |v| ScalarValue::Utf8(v.clone()));
 /// Raw bytes concrete type backed by [`BinaryView`] slabs.
 pub struct BinaryType;
 
-#[derive(Clone, Debug)]
-pub struct BinaryFlatVector {
-    pub views: AlignedBuffer<BinaryView>,
-    pub buffers: Arc<Vec<crate::vector::StringBuffer>>,
-    pub nulls: Option<Bitmap>,
+#[derive(Clone, Copy, Debug)]
+pub struct BinaryFlatView<'a> {
+    pub views: &'a [BinaryView],
+    pub buffers: &'a [StringBuffer],
+    pub nulls: Option<&'a Bitmap>,
 }
 
 pub struct BinaryBuilder(BinaryViewBuilder);
@@ -1399,18 +1324,18 @@ impl_unit_meta_type!(
     Binary,
     Vec<u8>,
     &'a [u8],
-    BinaryFlatVector,
+    BinaryFlatView<'a>,
     BinaryBuilder,
     (Vec<u8>, Vec<u8>)
 );
 
 impl_view_datum!(Binary, BinaryType, Vec<u8>, &'a [u8], as_slice);
-impl_view_flat_vector!(Binary, BinaryType, BinaryFlatVector, views, buffers);
+impl_view_flat_view!(Binary, BinaryType, BinaryFlatView, views, buffers);
 
-impl BinaryFlatVector {
+impl<'a> BinaryFlatView<'a> {
     #[inline]
-    fn value(&self, i: usize) -> &[u8] {
-        self.views[i].0.as_bytes(&self.buffers)
+    fn value(self, i: usize) -> &'a [u8] {
+        self.views[i].0.as_bytes(self.buffers)
     }
 }
 
@@ -1430,20 +1355,8 @@ impl ConcreteFlatVectorBuilder for BinaryBuilder {
     fn try_append(&mut self, value: &[u8]) -> exn::Result<(), crate::VectorError> {
         self.0.try_append(value)
     }
-    fn finish(self) -> BinaryFlatVector {
-        let FlatVector::Binary {
-            views,
-            buffers,
-            nulls,
-        } = self.0.finish()
-        else {
-            unreachable!()
-        };
-        BinaryFlatVector {
-            views,
-            buffers,
-            nulls,
-        }
+    fn finish(self) -> FlatVector {
+        self.0.finish()
     }
 }
 
@@ -1454,11 +1367,11 @@ impl_tuple_range!(BinaryType, Binary, Vec<u8>, |v| ScalarValue::Binary(
 /// Semi-structured `Variant` concrete type backed by `FlatVector::Variant`.
 pub struct VariantType;
 
-#[derive(Clone, Debug)]
-pub struct VariantFlatVector {
-    pub slices: AlignedBuffer<VariantSlice>,
-    pub arena: AlignedBuffer<u8>,
-    pub nulls: Option<Bitmap>,
+#[derive(Clone, Copy, Debug)]
+pub struct VariantFlatView<'a> {
+    pub slices: &'a [VariantSlice],
+    pub arena: &'a [u8],
+    pub nulls: Option<&'a Bitmap>,
 }
 
 pub struct VariantBuilderAdapter(VariantVectorBuilder);
@@ -1468,18 +1381,18 @@ impl_unit_meta_type!(
     Variant,
     VariantValue,
     VariantRef<'a>,
-    VariantFlatVector,
+    VariantFlatView<'a>,
     VariantBuilderAdapter,
     (VariantValue, VariantValue)
 );
 
 impl_view_datum!(Variant, VariantType, VariantValue, VariantRef<'a>, as_ref);
-impl_view_flat_vector!(Variant, VariantType, VariantFlatVector, slices, arena);
+impl_view_flat_view!(Variant, VariantType, VariantFlatView, slices, arena);
 
-impl VariantFlatVector {
+impl<'a> VariantFlatView<'a> {
     #[inline]
-    fn value(&self, i: usize) -> VariantRef<'_> {
-        self.slices[i].as_variant(self.arena.as_slice())
+    fn value(self, i: usize) -> VariantRef<'a> {
+        self.slices[i].as_variant(self.arena)
     }
 }
 
@@ -1499,20 +1412,8 @@ impl ConcreteFlatVectorBuilder for VariantBuilderAdapter {
     fn try_append(&mut self, value: VariantRef<'_>) -> exn::Result<(), crate::VectorError> {
         self.0.try_append_variant(value)
     }
-    fn finish(self) -> VariantFlatVector {
-        let FlatVector::Variant {
-            slices,
-            arena,
-            nulls,
-        } = self.0.finish()
-        else {
-            unreachable!()
-        };
-        VariantFlatVector {
-            slices,
-            arena,
-            nulls,
-        }
+    fn finish(self) -> FlatVector {
+        self.0.finish()
     }
 }
 
@@ -1696,17 +1597,18 @@ mod tests {
         builder.append(Int8(i8::MAX));
         let flat = builder.finish();
         assert_eq!(flat.len(), 3);
-        assert_eq!(flat.as_slice(), &[i8::MIN, 0, i8::MAX]);
-        assert_eq!(flat.get(0), Some(Int8(i8::MIN)));
-        assert_eq!(flat.get(1), None);
-        assert!(flat.is_null(1) && !flat.is_null(2));
-        assert!(flat.nulls().is_some());
+        let view = flat.view::<Int8Type>().unwrap();
+        assert_eq!(view.as_slice(), &[i8::MIN, 0, i8::MAX]);
+        assert_eq!(view.get(0), Some(Int8(i8::MIN)));
+        assert_eq!(view.get(1), None);
+        assert!(view.is_null(1) && !view.is_null(2));
+        assert!(view.nulls().is_some());
 
-        let vector = Vector::Flat(flat.upcast());
+        let vector = Vector::Flat(flat);
         assert_eq!(vector.data_type(), DataType::Int8);
-        assert!(vector.downcast::<UInt8Type>().is_none());
-        assert!(vector.downcast::<Int16Type>().is_none());
-        let typed = vector.downcast::<Int8Type>().unwrap();
+        assert!(vector.view::<UInt8Type>().is_none());
+        assert!(vector.view::<Int16Type>().is_none());
+        let typed = vector.view::<Int8Type>().unwrap();
         assert!(typed.may_have_nulls());
         assert_eq!(
             typed.iter().collect::<Vec<_>>(),
@@ -1719,9 +1621,12 @@ mod tests {
         builder.append(UInt64(u64::MAX));
         let flat = builder.finish();
         assert!(flat.nulls().is_none());
-        assert_eq!(flat.get(1), Some(UInt64(u64::MAX)));
         assert_eq!(
-            Vector::Flat(flat.upcast()).get_scalar(1),
+            flat.view::<UInt64Type>().unwrap().get(1),
+            Some(UInt64(u64::MAX))
+        );
+        assert_eq!(
+            Vector::Flat(flat).get_scalar(1),
             ScalarValue::UInt64(u64::MAX)
         );
 
@@ -1731,8 +1636,9 @@ mod tests {
             builder.append(Float64(v));
         }
         let flat = builder.finish();
-        assert_eq!(flat.get(0).unwrap().0.to_bits(), (-0.0f64).to_bits());
-        assert!(flat.get(1).unwrap().0.is_nan());
+        let fv = flat.view::<Float64Type>().unwrap();
+        assert_eq!(fv.get(0).unwrap().0.to_bits(), (-0.0f64).to_bits());
+        assert!(fv.get(1).unwrap().0.is_nan());
         assert_eq!(Float64(-0.0).to_range_elem(), OrderedF64(0.0));
         assert_eq!(Float64(f64::NAN).to_range_elem(), OrderedF64(-f64::NAN));
         assert!(Float64(f64::NAN).to_range_elem() > OrderedF64(f64::INFINITY));
@@ -1745,8 +1651,9 @@ mod tests {
         builder.append_option(None);
         builder.append_option(Some(false));
         let flat = builder.finish();
+        let bv = flat.view::<BooleanType>().unwrap();
         assert_eq!(
-            [flat.get(0), flat.get(1), flat.get(2)],
+            [bv.get(0), bv.get(1), bv.get(2)],
             [Some(true), None, Some(false)]
         );
         let mut builder = BooleanBuilder::with_capacity(1);
@@ -1761,54 +1668,44 @@ mod tests {
         builder.append(Decimal128(max));
         builder.append(Decimal128(-max));
         let flat = builder.finish();
-        assert_eq!(flat.meta(), DecimalMeta::new(38, 38));
+        assert_eq!(
+            flat.view::<Decimal128Type>().unwrap().meta(),
+            DecimalMeta::new(38, 38)
+        );
         assert!(flat.nulls().is_none());
-        let vector = Vector::Flat(flat.upcast());
+        let vector = Vector::Flat(flat);
         assert_eq!(vector.data_type(), DataType::Decimal(38, 38));
         assert_eq!(vector.get_scalar(1), ScalarValue::Decimal128(-max, 38, 38));
-        let typed = vector.downcast::<Decimal128Type>().unwrap();
+        let typed = vector.view::<Decimal128Type>().unwrap();
         assert_eq!(typed.data_type(), DataType::Decimal(38, 38));
 
-        let constant = Vector::new_constant(ScalarValue::Decimal128(-5, 3, 2), 2)
-            .downcast::<Decimal128Type>()
-            .unwrap();
+        let constant_vec = Vector::new_constant(ScalarValue::Decimal128(-5, 3, 2), 2);
+        let constant = constant_vec.view::<Decimal128Type>().unwrap();
         assert_eq!(constant.meta(), DecimalMeta::new(3, 2));
         assert_eq!(constant.get(1), Some(Decimal128(-5)));
-        let Vector::Constant(c) = constant.upcast() else {
-            panic!("a constant stays constant");
-        };
-        assert!(matches!(c.value(), ScalarValue::Decimal128(-5, 3, 2)));
-        assert_eq!(c.len, 2);
 
         // A typed NULL keeps its declared metadata; an untyped NULL takes the valid default.
-        let typed_null = Vector::new_null(DataType::Decimal(5, 2), 2)
-            .downcast::<Decimal128Type>()
-            .unwrap();
+        let typed_null_vec = Vector::new_null(DataType::Decimal(5, 2), 2);
+        let typed_null = typed_null_vec.view::<Decimal128Type>().unwrap();
         assert_eq!(typed_null.meta(), DecimalMeta::new(5, 2));
         assert!(typed_null.is_null(1) && typed_null.may_have_nulls());
         assert_eq!(typed_null.get(0), None);
-        let untyped = Vector::new_null(DataType::Null, 2)
-            .downcast::<Decimal128Type>()
-            .unwrap();
+        let untyped_vec = Vector::new_null(DataType::Null, 2);
+        let untyped = untyped_vec.view::<Decimal128Type>().unwrap();
         assert_eq!(untyped.data_type(), DataType::Decimal(38, 0));
         assert_eq!(
             Decimal128Type::default_data_type(),
             DataType::Decimal(38, 0)
         );
-        let Vector::Constant(c) = untyped.upcast() else {
-            panic!("a constant stays constant");
-        };
-        assert_eq!(c.value().data_type(), DataType::Decimal(38, 0));
-        assert!(c.value().is_null());
     }
 
     #[test]
-    fn constant_and_dictionary_downcasts_respect_logical_types_and_nulls() {
+    fn constant_and_dictionary_views_respect_logical_types_and_nulls() {
         let constant = Vector::new_constant(ScalarValue::Int16(i16::MIN), 3);
-        let typed = constant.downcast::<Int16Type>().unwrap();
+        let typed = constant.view::<Int16Type>().unwrap();
         assert!(matches!(
             typed,
-            ConcreteVector::Const {
+            VectorView::Const {
                 value: Some(Int16(i16::MIN)),
                 len: 3,
                 ..
@@ -1818,12 +1715,12 @@ mod tests {
         assert!(!typed.may_have_nulls());
         // Physically identical integer and temporal payloads are distinct logical types.
         let int = Vector::new_constant(ScalarValue::Int32(1), 1);
-        assert!(int.downcast::<Int16Type>().is_none());
-        assert!(int.downcast::<Date32Type>().is_none());
+        assert!(int.view::<Int16Type>().is_none());
+        assert!(int.view::<Date32Type>().is_none());
         let ts = Vector::new_constant(ScalarValue::TimestampMicros(i64::MIN), 1);
-        assert!(ts.downcast::<Int64Type>().is_none());
+        assert!(ts.view::<Int64Type>().is_none());
         assert_eq!(
-            ts.downcast::<TimestampMicrosType>().unwrap().get(0),
+            ts.view::<TimestampMicrosType>().unwrap().get(0),
             Some(TimestampMicros(i64::MIN))
         );
 
@@ -1834,11 +1731,11 @@ mod tests {
         .unwrap()
         .to_flat();
         let dictionary = Vector::Dictionary(crate::vector::DictionaryVector {
-            indices: AlignedBuffer::from_slice(&[0, 1, 0, 0]),
-            values: Arc::new(values),
+            indices: crate::buffer::AlignedBuffer::from_slice(&[0, 1, 0, 0]),
+            values: std::sync::Arc::new(values),
             nulls: Some(Bitmap::from_bools(&[true, true, false, true])),
         });
-        let typed = dictionary.downcast::<Utf8Type>().unwrap();
+        let typed = dictionary.view::<Utf8Type>().unwrap();
         assert_eq!(typed.len(), 4);
         assert!(typed.may_have_nulls());
         assert_eq!(
@@ -1849,10 +1746,6 @@ mod tests {
             typed.iter().rev().map(|v| v.is_some()).collect::<Vec<_>>(),
             [true, false, false, true]
         );
-        let round_trip = typed.upcast();
-        assert!(matches!(round_trip, Vector::Dictionary(_)));
-        assert_eq!(round_trip.get_scalar(3), ScalarValue::Utf8("x".into()));
-        assert!(round_trip.is_null(1) && round_trip.is_null(2));
     }
 
     #[test]
@@ -1865,13 +1758,14 @@ mod tests {
         builder.append("\u{e9}\u{6c34}");
         let flat = builder.finish();
         assert_eq!(flat.len(), 4);
+        let uv = flat.view::<Utf8Type>().unwrap();
         assert_eq!(
-            (0..4).map(|i| flat.get(i)).collect::<Vec<_>>(),
+            (0..4).map(|i| uv.get(i)).collect::<Vec<_>>(),
             [Some(""), None, Some(long), Some("\u{e9}\u{6c34}")]
         );
-        let vector = Vector::Flat(flat.upcast());
-        assert!(vector.downcast::<BinaryType>().is_none());
-        assert_eq!(vector.downcast::<Utf8Type>().unwrap().get(2), Some(long));
+        let vector = Vector::Flat(flat);
+        assert!(vector.view::<BinaryType>().is_none());
+        assert_eq!(vector.view::<Utf8Type>().unwrap().get(2), Some(long));
 
         let blob = [0xaa_u8; 40];
         let mut builder = BinaryBuilder::with_capacity(4);
@@ -1880,10 +1774,11 @@ mod tests {
         builder.append(&[0x00, 0xff]);
         builder.try_append(&blob).unwrap();
         let flat = builder.finish();
-        assert_eq!(flat.get(0), Some(&[][..]));
-        assert!(flat.is_null(1));
-        assert_eq!(flat.get(2), Some(&[0x00, 0xff][..]));
-        assert_eq!(flat.get(3), Some(&blob[..]));
+        let bv = flat.view::<BinaryType>().unwrap();
+        assert_eq!(bv.get(0), Some(&[][..]));
+        assert!(bv.is_null(1));
+        assert_eq!(bv.get(2), Some(&[0x00, 0xff][..]));
+        assert_eq!(bv.get(3), Some(&blob[..]));
 
         let one = VariantValue::uint(1);
         let text = VariantValue::string("").unwrap();
@@ -1892,15 +1787,19 @@ mod tests {
         builder.append_null();
         builder.append(text.as_ref());
         let flat = builder.finish();
-        assert!(matches!(flat.get(0), Some(VariantRef::UInt(1))));
-        assert!(flat.is_null(1));
-        assert!(matches!(flat.get(2), Some(VariantRef::String(""))));
+        let vv = flat.view::<VariantType>().unwrap();
+        assert!(matches!(vv.get(0), Some(VariantRef::UInt(1))));
+        assert!(vv.is_null(1));
+        assert!(matches!(vv.get(2), Some(VariantRef::String(""))));
         // A Variant JSON null is a value, not a SQL NULL.
         let mut builder = VariantBuilderAdapter::with_capacity(1);
         builder.append(VariantValue::json_null().as_ref());
         let flat = builder.finish();
         assert!(!flat.is_null(0));
-        assert!(matches!(flat.get(0), Some(VariantRef::JsonNull)));
+        assert!(matches!(
+            flat.view::<VariantType>().unwrap().get(0),
+            Some(VariantRef::JsonNull)
+        ));
     }
 
     #[test]

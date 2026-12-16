@@ -20,7 +20,6 @@ use goose_ir::DataType;
 use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
 use goose_vector::Bitmap;
-use goose_vector::ConcreteFlatVector;
 use goose_vector::ConcreteFlatVectorBuilder;
 #[cfg(test)]
 use goose_vector::DictionaryVector;
@@ -389,7 +388,7 @@ impl<'a> TextOp<'a> {
             }
         } else {
             let text = source
-                .downcast::<Utf8Type>()
+                .view::<Utf8Type>()
                 .ok_or_else(|| FunctionError::type_mismatch("Expected regex input text"))?;
             for row in 0..source.len() {
                 append(
@@ -574,9 +573,9 @@ impl CompiledRegexMatcher {
                 .map_err(FunctionError::from_vector);
         }
         let text = input
-            .downcast::<Utf8Type>()
+            .view::<Utf8Type>()
             .ok_or_else(|| FunctionError::type_mismatch("Expected regex input text"))?;
-        crate::string::match_text(&text, active, |s| Ok(regex.is_match(s)))
+        crate::string::match_text(text, active, |s| Ok(regex.is_match(s)))
     }
 }
 
@@ -612,13 +611,13 @@ pub(crate) fn eval_regex(
     };
     if let (Some(ScalarValue::Utf8(pattern)), Some(flags)) = (literal(1), flags) {
         if func == ScalarFunc::RegexpMatches
-            && let Some(text) = args[0].downcast::<Utf8Type>()
+            && let Some(text) = args[0].view::<Utf8Type>()
         {
             if let Some(literal) = literal_regex(pattern, flags) {
-                return literal.eval(&text, active);
+                return literal.eval(text, active);
             }
             let mut compiled = None;
-            return crate::string::match_text(&text, active, |s| {
+            return crate::string::match_text(text, active, |s| {
                 let p = Program::get(&mut compiled, pattern, flags, false)?;
                 Ok(p.regex.is_match(s))
             });
@@ -630,10 +629,10 @@ pub(crate) fn eval_regex(
             return op.eval(args[0], active, pattern, flags, None);
         }
     }
-    let strings = |v: &Vector| {
-        v.downcast::<Utf8Type>()
+    fn strings(v: &Vector) -> Result<goose_vector::VectorView<'_, Utf8Type>, FunctionError> {
+        v.view::<Utf8Type>()
             .ok_or_else(|| FunctionError::type_mismatch("Expected strings for regex matching"))
-    };
+    }
     let text = strings(args[0])?;
     let patterns = strings(args[1])?;
     let flags = args.get(flags_idx).copied().map(strings).transpose()?;
@@ -663,7 +662,7 @@ pub(crate) fn eval_regex(
                 None => programs.get(pattern, flags)?.regex.is_match(value),
             });
         }
-        return Ok(Vector::Flat(out.finish().upcast()));
+        return Ok(Vector::Flat(out.finish()));
     }
 
     let replacements = if func == ScalarFunc::RegexpReplace {
@@ -674,7 +673,7 @@ pub(crate) fn eval_regex(
     let groups = if func == ScalarFunc::RegexpExtract && args.len() >= 3 {
         Some(
             args[2]
-                .downcast::<Int64Type>()
+                .view::<Int64Type>()
                 .ok_or_else(|| FunctionError::type_mismatch("Expected integer capture group"))?,
         )
     } else {
