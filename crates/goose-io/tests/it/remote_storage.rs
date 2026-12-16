@@ -33,7 +33,7 @@ use crate::common::TestDir;
     reason = "The I/O and coordinator suites exercise different mock routes"
 )]
 #[path = "../../../goose-control/tests/it/common/mock_s3.rs"]
-mod mock_s3;
+pub(crate) mod mock_s3;
 use mock_s3::MockS3Server;
 
 const BUCKET: &str = "fixture-bucket";

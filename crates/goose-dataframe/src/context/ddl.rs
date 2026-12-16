@@ -555,7 +555,11 @@ impl SessionContext {
             &creds,
         ) {
             Ok(_) => {}
-            Err(err) if if_not_exists && err.code == goose_ir::ErrorCode::CasConflict => {
+            Err(err)
+                if if_not_exists
+                    && options.iceberg_expected_snapshot_id.is_none()
+                    && err.code == goose_ir::ErrorCode::CasConflict =>
+            {
                 if options.iceberg_catalog.is_some() {
                     if self
                         .mounted_table(name)

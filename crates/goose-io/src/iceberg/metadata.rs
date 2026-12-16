@@ -448,6 +448,12 @@ pub(super) fn validate_iceberg_write_options(
     schema: &goose_ir::Schema,
     fallback_format: Option<IcebergDataFormat>,
 ) -> exn::Result<(), IoError> {
+    options
+        .validate_iceberg_expected_snapshot_id()
+        .map_err(|e| IoError::invalid_sql(e.to_string()))?;
+    options
+        .validate_iceberg_summary_properties()
+        .map_err(|e| IoError::invalid_sql(e.to_string()))?;
     let format = match options.format_options.get(WRITE_FORMAT_DEFAULT) {
         Some(value) => IcebergDataFormat::parse(value)?,
         None => fallback_format.unwrap_or(IcebergDataFormat::Parquet),

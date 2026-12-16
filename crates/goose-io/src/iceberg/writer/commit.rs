@@ -69,6 +69,30 @@ impl IcebergTableWriter {
         )
     }
 
+    /// Atomically commits pre-written staged data files into a local Iceberg table using
+    /// caller-supplied [`SinkOptions`] (including optimistic CAS `iceberg_expected_snapshot_id`
+    /// and custom `iceberg_summary_properties`).
+    pub fn commit_parquet_files_with_options(
+        table_dir: &Path,
+        schema: &Schema,
+        partition_by: &[String],
+        staged_files: &[IcebergStagedFile],
+        mode: IcebergCommitMode,
+        options: &SinkOptions,
+    ) -> exn::Result<IcebergCommitResult, IoError> {
+        let _lock = lock_sink_target(table_dir)?;
+        Self::commit_parquet_files_locked(
+            table_dir,
+            schema,
+            partition_by,
+            staged_files,
+            mode,
+            false,
+            options,
+            &StorageCredentials::default(),
+        )
+    }
+
     /// Commits staged files while the caller holds the table's sink lock.
     ///
     /// With `error_if_exists`, an existing table is checked under that lock and the
@@ -204,6 +228,7 @@ impl IcebergTableWriter {
             &commit_id,
             prepared,
             committed_files,
+            &options.iceberg_summary_properties,
             |rel, bytes| {
                 let abs = table_dir.join(rel);
                 if let Some(parent) = abs.parent() {

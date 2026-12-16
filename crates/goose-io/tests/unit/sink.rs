@@ -19,7 +19,6 @@ use std::sync::atomic::Ordering;
 use goose_io::credentials::StorageCredentials;
 use goose_io::iceberg::writer::IcebergTableWriter;
 use goose_io::sink::*;
-use goose_io::test_utils::iceberg::writer::IcebergTableWriterTestExt;
 use goose_io::test_utils::sink::lock::lock_sink_target;
 use goose_io::test_utils::sink::*;
 use goose_ir::DataType;

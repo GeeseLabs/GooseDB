@@ -169,6 +169,38 @@ mod temporal_columns {
     }
 }
 
+mod expected_snapshot {
+    use serde::Deserialize;
+    use serde::Deserializer;
+    use serde::Serialize;
+    use serde::Serializer;
+
+    #[derive(Serialize, Deserialize)]
+    struct Wrapper {
+        snapshot_id: Option<i64>,
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        value: &Option<Option<i64>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            None => serializer.serialize_none(),
+            Some(snapshot_id) => Wrapper {
+                snapshot_id: *snapshot_id,
+            }
+            .serialize(serializer),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Option<i64>>, D::Error> {
+        Option::<Wrapper>::deserialize(deserializer)
+            .map(|opt| opt.map(|wrapper| wrapper.snapshot_id))
+    }
+}
+
 /// Configuration for sharded streaming writes and atomic commit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SinkConfig {
@@ -197,6 +229,14 @@ pub struct SinkConfig {
         with = "temporal_columns"
     )]
     pub iceberg_temporal_columns: BTreeMap<String, IcebergTemporalType>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "expected_snapshot"
+    )]
+    pub iceberg_expected_snapshot_id: Option<Option<i64>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub iceberg_summary_properties: BTreeMap<String, String>,
     pub max_file_size_bytes: u64,
     pub encoder: AdaptiveEncoderConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -230,6 +270,8 @@ impl SinkConfig {
             iceberg_base_spec_id: None,
             iceberg_base_table_uuid: None,
             iceberg_temporal_columns: BTreeMap::new(),
+            iceberg_expected_snapshot_id: None,
+            iceberg_summary_properties: BTreeMap::new(),
             max_file_size_bytes: DEFAULT_MAX_FILE_SIZE_BYTES,
             encoder: AdaptiveEncoderConfig::default(),
             goose_options: None,
@@ -259,6 +301,10 @@ impl SinkConfig {
         options
             .iceberg_temporal_columns
             .clone_from(&self.iceberg_temporal_columns);
+        options.iceberg_expected_snapshot_id = self.iceberg_expected_snapshot_id;
+        options
+            .iceberg_summary_properties
+            .clone_from(&self.iceberg_summary_properties);
         options.iceberg_catalog = self
             .iceberg_catalog
             .as_ref()
@@ -282,6 +328,23 @@ impl SinkConfig {
         self
     }
 
+    /// Requires the Iceberg table's current snapshot ID to match `expected` atomically at commit.
+    pub fn with_iceberg_expected_snapshot_id(mut self, expected: Option<i64>) -> Self {
+        self.iceberg_expected_snapshot_id = Some(expected);
+        self
+    }
+
+    /// Adds a custom key/value property to the committed Iceberg `snapshot.summary`.
+    pub fn with_iceberg_summary_property(
+        mut self,
+        key: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Self {
+        self.iceberg_summary_properties
+            .insert(key.into(), value.into());
+        self
+    }
+
     /// The Iceberg data file format this write requested explicitly, if any.
     fn requested_iceberg_data_format(&self) -> exn::Result<Option<IcebergDataFormat>, IoError> {
         if self.format != SinkFormat::Iceberg || self.is_custom() {
@@ -296,40 +359,22 @@ impl SinkConfig {
     fn validate_write_options(&self, schema: &Schema) -> exn::Result<(), IoError> {
         match self.format {
             SinkFormat::Goose => self.goose_write_options().validate_for_schema(schema),
-            SinkFormat::Iceberg => match self.requested_iceberg_data_format()? {
-                Some(IcebergDataFormat::Goose) => {
-                    self.goose_write_options().validate_for_schema(schema)
-                }
-                Some(IcebergDataFormat::Parquet) => self.encoder.validate_for_schema(schema),
-                None => {
-                    let loc = self.target_location();
-                    if !is_remote_uri(&loc) {
-                        let effective =
-                            crate::iceberg::writer::resolve_existing_iceberg_write_format(
-                                &loc,
-                                &self.credentials,
-                                self.iceberg_catalog.as_ref().map(|v| &v.0),
-                            )?
-                            .unwrap_or(IcebergDataFormat::Parquet);
-                        return match effective {
-                            IcebergDataFormat::Goose => {
-                                self.goose_write_options().validate_for_schema(schema)
-                            }
-                            IcebergDataFormat::Parquet => self.encoder.validate_for_schema(schema),
-                        };
+            SinkFormat::Iceberg => {
+                let ice_opts = self.iceberg_write_options();
+                ice_opts
+                    .validate_iceberg_expected_snapshot_id()
+                    .map_err(|e| IoError::invalid_sql(e.to_string()))?;
+                ice_opts
+                    .validate_iceberg_summary_properties()
+                    .map_err(|e| IoError::invalid_sql(e.to_string()))?;
+                match self.requested_iceberg_data_format()? {
+                    Some(IcebergDataFormat::Goose) => {
+                        self.goose_write_options().validate_for_schema(schema)
                     }
-                    // For remote URIs, avoid network I/O when options are valid for Parquet or
-                    // invalid for both formats (e.g. unknown column names before connecting).
-                    match self.encoder.validate_for_schema(schema) {
-                        Ok(()) => Ok(()),
-                        Err(pq_err) => {
-                            if self
-                                .goose_write_options()
-                                .validate_for_schema(schema)
-                                .is_err()
-                            {
-                                return Err(pq_err);
-                            }
+                    Some(IcebergDataFormat::Parquet) => self.encoder.validate_for_schema(schema),
+                    None => {
+                        let loc = self.target_location();
+                        if !is_remote_uri(&loc) {
                             let effective =
                                 crate::iceberg::writer::resolve_existing_iceberg_write_format(
                                     &loc,
@@ -337,14 +382,43 @@ impl SinkConfig {
                                     self.iceberg_catalog.as_ref().map(|v| &v.0),
                                 )?
                                 .unwrap_or(IcebergDataFormat::Parquet);
-                            match effective {
-                                IcebergDataFormat::Goose => Ok(()),
-                                IcebergDataFormat::Parquet => Err(pq_err),
+                            return match effective {
+                                IcebergDataFormat::Goose => {
+                                    self.goose_write_options().validate_for_schema(schema)
+                                }
+                                IcebergDataFormat::Parquet => {
+                                    self.encoder.validate_for_schema(schema)
+                                }
+                            };
+                        }
+                        // For remote URIs, avoid network I/O when options are valid for Parquet or
+                        // invalid for both formats (e.g. unknown column names before connecting).
+                        match self.encoder.validate_for_schema(schema) {
+                            Ok(()) => Ok(()),
+                            Err(pq_err) => {
+                                if self
+                                    .goose_write_options()
+                                    .validate_for_schema(schema)
+                                    .is_err()
+                                {
+                                    return Err(pq_err);
+                                }
+                                let effective =
+                                    crate::iceberg::writer::resolve_existing_iceberg_write_format(
+                                        &loc,
+                                        &self.credentials,
+                                        self.iceberg_catalog.as_ref().map(|v| &v.0),
+                                    )?
+                                    .unwrap_or(IcebergDataFormat::Parquet);
+                                match effective {
+                                    IcebergDataFormat::Goose => Ok(()),
+                                    IcebergDataFormat::Parquet => Err(pq_err),
+                                }
                             }
                         }
                     }
                 }
-            },
+            }
             SinkFormat::Parquet => self.encoder.validate_for_schema(schema),
             _ => Ok(()),
         }
@@ -542,6 +616,9 @@ pub fn sink_spec_to_config(spec: &SinkSpec) -> SinkConfig {
                 .clone_from(&spec.options.iceberg_base_table_uuid);
             cfg.iceberg_temporal_columns
                 .clone_from(&spec.options.iceberg_temporal_columns);
+            cfg.iceberg_expected_snapshot_id = spec.options.iceberg_expected_snapshot_id;
+            cfg.iceberg_summary_properties
+                .clone_from(&spec.options.iceberg_summary_properties);
             cfg.custom_options.clone_from(&spec.options.format_options);
             SinkFormat::Iceberg
         }
@@ -813,6 +890,14 @@ pub fn prepare_remote_sink(config: &SinkConfig, schema: &Schema) -> exn::Result<
                     "Iceberg table already exists at '{}'",
                     redact_uri(trimmed)
                 ))));
+            }
+            if config.iceberg_expected_snapshot_id.is_some() {
+                crate::iceberg::writer::preflight_expected_snapshot_id(
+                    trimmed,
+                    &store,
+                    &config.iceberg_write_options(),
+                    &config.credentials,
+                )?;
             }
             if config.write_mode == SinkWriteMode::Append || config.iceberg_base_spec_id.is_some() {
                 resolve_iceberg_write_layout_location(

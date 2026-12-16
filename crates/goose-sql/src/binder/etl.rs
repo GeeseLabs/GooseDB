@@ -102,6 +102,11 @@ impl SqlBinder<'_> {
                 "Empty CREATE TABLE requires Iceberg, Goose, or a custom format"
             ));
         }
+        if !options.options.iceberg_summary_properties.is_empty() {
+            exn::bail!(SqlError::invalid_sql(
+                "Iceberg snapshot summary options ('summary.*') require a snapshot commit (use COPY or CREATE TABLE ... AS SELECT)"
+            ));
+        }
         if if_not_exists && already_exists {
             return Ok(SqlStatement::NoOp {
                 message: format!("Table '{name}' already exists; skipped"),

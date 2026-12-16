@@ -357,6 +357,14 @@ pub struct SinkOptions {
     pub goose_table: Option<String>,
     /// Iceberg format version when `SinkFormat::Iceberg` (None defaults to v3; supports 2 or 3).
     pub format_version: Option<u8>,
+    /// Optimistic concurrency precondition for Iceberg commits:
+    /// - `None`: unchecked
+    /// - `Some(None)`: require no current snapshot (new or empty table)
+    /// - `Some(Some(id))`: require `current_snapshot_id == Some(id)`
+    pub iceberg_expected_snapshot_id: Option<Option<i64>>,
+    /// Custom key/value entries merged into the committed Iceberg `snapshot.summary`.
+    #[rkyv(with = crate::rkyv_ext::UniqueBTreeMap)]
+    pub iceberg_summary_properties: BTreeMap<String, String>,
     /// Driver-specific options for a registered custom format.
     #[rkyv(with = crate::rkyv_ext::UniqueBTreeMap)]
     pub format_options: BTreeMap<String, String>,
@@ -431,6 +439,32 @@ impl SinkOptions {
         self
     }
 
+    /// Requires the Iceberg table's current snapshot ID to match `expected` atomically at commit.
+    pub fn with_iceberg_expected_snapshot_id(mut self, expected: Option<i64>) -> Self {
+        self.iceberg_expected_snapshot_id = Some(expected);
+        self
+    }
+
+    /// Adds a custom key/value property to the committed Iceberg `snapshot.summary`.
+    pub fn with_iceberg_summary_property(
+        mut self,
+        key: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Self {
+        self.iceberg_summary_properties
+            .insert(key.into(), value.into());
+        self
+    }
+
+    /// Adds multiple custom key/value properties to the committed Iceberg `snapshot.summary`.
+    pub fn with_iceberg_summary_properties(
+        mut self,
+        properties: impl IntoIterator<Item = (String, String)>,
+    ) -> Self {
+        self.iceberg_summary_properties.extend(properties);
+        self
+    }
+
     /// Effective Iceberg format version (defaults to 3 per Iceberg v3 priority).
     pub fn effective_iceberg_format_version(&self) -> u8 {
         self.format_version.unwrap_or(3)
@@ -440,6 +474,94 @@ impl SinkOptions {
     pub const MAX_FORMAT_OPTION_KEY_BYTES: usize = 1024;
     pub const MAX_FORMAT_OPTION_VALUE_BYTES: usize = 64 * 1024;
     pub const MAX_FORMAT_OPTION_TOTAL_BYTES: usize = 1024 * 1024;
+    pub const MAX_ICEBERG_SUMMARY_PROPERTIES: usize = 128;
+    pub const MAX_ICEBERG_SUMMARY_KEY_BYTES: usize = 1024;
+    pub const MAX_ICEBERG_SUMMARY_VALUE_BYTES: usize = 64 * 1024;
+    pub const MAX_ICEBERG_SUMMARY_TOTAL_BYTES: usize = 256 * 1024;
+
+    pub fn is_reserved_iceberg_summary_key(key: &str) -> bool {
+        matches!(
+            key,
+            "operation"
+                | "added-data-files"
+                | "deleted-data-files"
+                | "added-records"
+                | "deleted-records"
+                | "added-files-size"
+                | "removed-files-size"
+                | "changed-partition-count"
+                | "total-data-files"
+                | "total-records"
+                | "total-files-size"
+                | "total-delete-files"
+                | "total-position-deletes"
+                | "total-equality-deletes"
+                | "added-delete-files"
+                | "removed-delete-files"
+                | "added-position-deletes"
+                | "removed-position-deletes"
+                | "added-equality-deletes"
+                | "removed-equality-deletes"
+                | "added-position-delete-files"
+                | "removed-position-delete-files"
+                | "added-equality-delete-files"
+                | "removed-equality-delete-files"
+        )
+    }
+
+    pub fn validate_iceberg_expected_snapshot_id(&self) -> Result<(), IrError> {
+        if let Some(Some(id)) = self.iceberg_expected_snapshot_id
+            && id < 0
+        {
+            return Err(IrError::invalid_sql(format!(
+                "Option 'expected_snapshot_id' must be >= 0 or NULL, got {id}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn validate_iceberg_summary_entry(key: &str, value: &str) -> Result<(), IrError> {
+        if key.is_empty()
+            || key.trim() != key
+            || key.len() > Self::MAX_ICEBERG_SUMMARY_KEY_BYTES
+            || key.chars().any(char::is_control)
+        {
+            return Err(IrError::invalid_sql(format!(
+                "Invalid Iceberg snapshot summary key '{key}'"
+            )));
+        }
+        if Self::is_reserved_iceberg_summary_key(key) {
+            return Err(IrError::invalid_sql(format!(
+                "Cannot overwrite reserved Iceberg snapshot summary key '{key}'"
+            )));
+        }
+        if value.is_empty() || value.len() > Self::MAX_ICEBERG_SUMMARY_VALUE_BYTES {
+            return Err(IrError::invalid_sql(format!(
+                "Invalid Iceberg snapshot summary value for key '{key}'"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn validate_iceberg_summary_properties(&self) -> Result<(), IrError> {
+        if self.iceberg_summary_properties.len() > Self::MAX_ICEBERG_SUMMARY_PROPERTIES {
+            return Err(IrError::invalid_sql(format!(
+                "Iceberg commit supports at most {} custom snapshot summary properties",
+                Self::MAX_ICEBERG_SUMMARY_PROPERTIES
+            )));
+        }
+        let mut total_bytes = 0usize;
+        for (key, value) in &self.iceberg_summary_properties {
+            Self::validate_iceberg_summary_entry(key, value)?;
+            total_bytes = total_bytes.saturating_add(key.len() + value.len());
+            if total_bytes > Self::MAX_ICEBERG_SUMMARY_TOTAL_BYTES {
+                return Err(IrError::invalid_sql(
+                    "Iceberg custom snapshot summary properties exceed total byte limit",
+                ));
+            }
+        }
+        Ok(())
+    }
 
     pub fn validate_iceberg_format_version(version: u64) -> Result<u8, IrError> {
         if version != 2 && version != 3 {
@@ -469,6 +591,22 @@ impl SinkOptions {
             return Err(IrError::invalid_sql(
                 "Option 'page_rows' is only supported for FORMAT GOOSE or ICEBERG",
             ));
+        }
+        if self.iceberg_expected_snapshot_id.is_some() {
+            if *format != SinkFormat::Iceberg {
+                return Err(IrError::invalid_sql(
+                    "Option 'expected_snapshot_id' requires FORMAT ICEBERG",
+                ));
+            }
+            self.validate_iceberg_expected_snapshot_id()?;
+        }
+        if !self.iceberg_summary_properties.is_empty() {
+            if *format != SinkFormat::Iceberg {
+                return Err(IrError::invalid_sql(
+                    "Iceberg snapshot summary options ('summary.*') require FORMAT ICEBERG",
+                ));
+            }
+            self.validate_iceberg_summary_properties()?;
         }
         if self.format_options.is_empty() {
             return Ok(());

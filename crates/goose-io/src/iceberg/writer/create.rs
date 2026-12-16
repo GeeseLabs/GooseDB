@@ -24,6 +24,7 @@ use super::commit::validate_format_version;
 use super::prepare::new_empty_metadata;
 use super::prepare::upgrade_table_format;
 use super::prepare::validate_bound_table;
+use super::prepare::validate_expected_snapshot_id;
 use super::publish::current_timestamp_ms;
 use super::publish::load_existing_metadata_version;
 use super::publish::serialize_iceberg_metadata_json;
@@ -204,7 +205,16 @@ fn build_empty_table_metadata(
     existing: Option<(u64, String, IcebergTableMetadata)>,
     spec: EmptyTableBuildSpec<'_>,
 ) -> exn::Result<BuiltTableMetadata, IoError> {
+    if !spec.options.iceberg_summary_properties.is_empty() {
+        exn::bail!(IoError::invalid_sql(
+            "Iceberg snapshot summary properties require a snapshot commit"
+        ));
+    }
     validate_bound_table(existing.as_ref().map(|(_, _, meta)| meta), spec.options)?;
+    validate_expected_snapshot_id(
+        existing.as_ref().map(|(_, _, meta)| meta),
+        spec.options.iceberg_expected_snapshot_id,
+    )?;
     if let Some((prev_ver, prev_uri, prev_meta)) = existing {
         if !spec.replace {
             return Err(exn::Exn::new(IoError::cas_conflict(format!(

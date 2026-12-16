@@ -366,6 +366,47 @@ pub(super) fn validate_bound_table(
     Ok(())
 }
 
+/// Checks an optional optimistic concurrency precondition against the table's current snapshot.
+pub(crate) fn validate_expected_snapshot_id(
+    metadata: Option<&IcebergTableMetadata>,
+    expected: Option<Option<i64>>,
+) -> exn::Result<(), IoError> {
+    let Some(expected_id) = expected else {
+        return Ok(());
+    };
+    let actual_id = metadata.and_then(|meta| meta.current_snapshot_id.filter(|&id| id >= 0));
+    if actual_id != expected_id {
+        exn::bail!(IoError::cas_conflict(format!(
+            "Iceberg CAS precondition failed: expected current snapshot {expected_id:?}, found {actual_id:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Checks `options.iceberg_expected_snapshot_id` against a remote Iceberg location before
+/// distributed workers stage or upload objects.
+pub(crate) fn preflight_expected_snapshot_id(
+    location: &str,
+    store: &crate::OpenDalObjectStore,
+    options: &SinkOptions,
+    credentials: &StorageCredentials,
+) -> exn::Result<(), IoError> {
+    if options.iceberg_expected_snapshot_id.is_none() {
+        return Ok(());
+    }
+    let existing = match options.iceberg_catalog.as_deref() {
+        Some(target) => {
+            crate::iceberg::directory_catalog::CatalogCommit::open(target, location, credentials)?
+                .existing()?
+        }
+        None => find_latest_metadata_location_in_store(store, location)?,
+    };
+    validate_expected_snapshot_id(
+        existing.as_ref().map(|(_, _, meta)| meta),
+        options.iceberg_expected_snapshot_id,
+    )
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Unified commit state preparation takes explicit store/location and schema arguments"
@@ -384,6 +425,10 @@ pub(super) fn prepare_commit_state(
     now_ms: i64,
 ) -> exn::Result<PreparedCommitState, IoError> {
     validate_bound_table(existing.as_ref().map(|(_, _, meta)| meta), options)?;
+    validate_expected_snapshot_id(
+        existing.as_ref().map(|(_, _, meta)| meta),
+        options.iceberg_expected_snapshot_id,
+    )?;
     let requested_format_version = options.effective_iceberg_format_version();
     let next_snapshot_id = allocate_snapshot_id(existing.as_ref().map(|(_, _, m)| m), retry_id)?;
     let Some((version_floor, prev_meta_uri, prev_meta)) = existing else {
