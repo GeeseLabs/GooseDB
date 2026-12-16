@@ -410,3 +410,58 @@ pub struct ViewSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
 }
+
+/// Client-side projection forwarded to a remote compute connection.
+/// Host credentials, local mounts, and unrelated catalogs are never forwarded.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RemoteRoute {
+    pub compute: String,
+    pub workspace: WorkspaceSpec,
+}
+
+impl WorkspaceSpec {
+    pub fn remote_route(&self, compute: &str) -> RemoteRoute {
+        let mut workspace = WorkspaceSpec {
+            limits: self.limits.clone(),
+            ..WorkspaceSpec::default()
+        };
+        if let Some(db) = &self.defaults.database
+            && self
+                .catalogs
+                .get(db.split('.').next().unwrap_or_default())
+                .and_then(CatalogSpec::compute)
+                == Some(compute)
+        {
+            workspace.defaults.database = Some(db.clone());
+        }
+        workspace.defaults.timezone = self.defaults.timezone.clone();
+        workspace.defaults.stage_execution_mode = self.defaults.stage_execution_mode.clone();
+        workspace.defaults.read_only = self.defaults.read_only;
+        RemoteRoute {
+            compute: compute.to_owned(),
+            workspace,
+        }
+    }
+
+    /// Machine-readable EXPLAIN PLACEMENT output, also available through Arrow.
+    pub fn placement_json(route: Option<&RemoteRoute>) -> String {
+        route.map_or_else(
+            || r#"{"compute":null}"#.to_owned(),
+            |r| serde_json::to_string(r).expect("route fields are JSON values"),
+        )
+    }
+}
+
+pub fn scalar_text(value: &Value) -> exn::Result<String, crate::IoError> {
+    match value {
+        Value::String(s) => Ok(s.clone()),
+        Value::Bool(_) | Value::Number(_) => Ok(value.to_string()),
+        Value::Array(v)
+            if v.iter()
+                .all(|i| matches!(i, Value::String(_) | Value::Bool(_) | Value::Number(_))) =>
+        {
+            Ok(value.to_string())
+        }
+        _ => exn::bail!(crate::IoError::invalid_sql("Expected a workspace scalar")),
+    }
+}

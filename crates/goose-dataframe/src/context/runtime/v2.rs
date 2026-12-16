@@ -27,8 +27,6 @@ use goose_io::LocationPolicy;
 use goose_io::TableSource;
 use goose_io::mounts::MountSpec;
 use goose_io::sample::SampleMountSpec;
-use goose_io::workspace::WorkspaceMount;
-use goose_io::workspace::WorkspacePosture;
 use goose_io::workspace_v2::CatalogSpec;
 use goose_io::workspace_v2::TrustPosture;
 use goose_io::workspace_v2::WorkspaceLimits;
@@ -43,6 +41,7 @@ use crate::DataFrameError;
 
 #[derive(Clone)]
 pub(super) struct BoundWorkspace {
+    spec: WorkspaceSpec,
     digest: String,
     limits: WorkspaceLimits,
     host_reads: ReadLimits,
@@ -86,6 +85,10 @@ pub fn workspace_limits(spec: &WorkspaceSpec) -> WorkspaceLimits {
 }
 
 impl RuntimeContext {
+    pub fn workspace_v2(&self) -> Option<&WorkspaceSpec> {
+        self.v2.as_ref().map(|w| &w.spec)
+    }
+
     pub fn workspace_digest(&self) -> Option<&str> {
         self.v2.as_ref().map(|w| w.digest.as_str())
     }
@@ -150,21 +153,12 @@ impl Binding<'_> {
         auth: Option<&str>,
         read_only: bool,
     ) -> exn::Result<MountSpec, IoError> {
-        let mut decl = WorkspaceMount {
-            kind: kind.into(),
-            uri: location(uri, self.posture)?,
-            options: BTreeMap::from([("read_only".into(), read_only.into())]),
-            auth: None,
-        };
+        let resolved_uri = location(uri, self.posture)?;
+        let mut props = BTreeMap::from([
+            ("type".into(), kind.into()),
+            ("read_only".into(), read_only.to_string()),
+        ]);
         let catalog = &self.spec.catalogs[name];
-        if !catalog.allow_roles().is_empty() {
-            decl.options
-                .insert("allow_roles".into(), catalog.allow_roles().into());
-        }
-        if !catalog.write_roles().is_empty() {
-            decl.options
-                .insert("write_roles".into(), catalog.write_roles().into());
-        }
         if kind == "iceberg_rest"
             && let CatalogSpec::IcebergRest {
                 prefix, warehouse, ..
@@ -172,17 +166,37 @@ impl Binding<'_> {
         {
             for (key, value) in [("prefix", prefix), ("warehouse", warehouse)] {
                 if let Some(value) = value {
-                    decl.options.insert(key.into(), value.clone().into());
+                    props.insert(key.into(), value.clone());
                 }
             }
         }
-        auth::attach(&mut decl, self.spec, auth)?;
-        let posture = if *self.posture == TrustPosture::RemoteUntrusted {
-            WorkspacePosture::RemoteUntrusted
+        let mut delegation = BTreeMap::new();
+        let delegated_auth =
+            auth::attach(kind, &resolved_uri, &mut props, &mut delegation, self.spec, auth)?;
+        let remote = *self.posture == TrustPosture::RemoteUntrusted;
+        let confined;
+        let policy = if remote {
+            confined = LocationPolicy::confined(Vec::new());
+            &confined
         } else {
-            WorkspacePosture::TrustedHost
+            self.policy
         };
-        decl.compile(name, posture, self.policy)
+        let mut mount = MountSpec::new(resolved_uri, Some(name.to_owned()), props, policy)?
+            .with_restricted(remote);
+        mount.allow_roles = catalog
+            .allow_roles()
+            .iter()
+            .map(|r| r.trim().to_owned())
+            .collect();
+        mount.write_roles = catalog
+            .write_roles()
+            .iter()
+            .map(|r| r.trim().to_owned())
+            .collect();
+        match delegated_auth {
+            Some(mode) => mount.with_delegation(mode, delegation),
+            None => Ok(mount),
+        }
     }
 
     fn catalog(&self, name: &str, catalog: &CatalogSpec) -> exn::Result<MountSpec, IoError> {
@@ -227,6 +241,10 @@ impl SessionContext {
                 .as_mut()
                 .expect("workspace installed before binding relations"),
         )
+    }
+
+    pub fn workspace_v2(&self) -> Option<&WorkspaceSpec> {
+        self.runtime.workspace_v2()
     }
 
     pub fn workspace_digest(&self) -> Option<&str> {
@@ -516,6 +534,7 @@ impl SessionContext {
             self.runtime.read_limits()?
         };
         runtime.v2 = Some(Arc::new(BoundWorkspace {
+            spec: spec.clone(),
             host_reads,
             digest: spec.canonical_digest(),
             limits,

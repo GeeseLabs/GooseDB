@@ -244,6 +244,31 @@ impl MountSpec {
         self
     }
 
+    /// Attaches delegated caller authentication (`Passthrough` or `OidcSts`) validated
+    /// against this mount's HTTP policy.
+    pub fn with_delegation(
+        mut self,
+        auth: crate::workspace::AuthMode,
+        delegation: BTreeMap<String, String>,
+    ) -> exn::Result<Self, IoError> {
+        use crate::workspace::AuthMode;
+        if self.kind == MountKind::Sample
+            || (matches!(auth, AuthMode::Passthrough) && self.kind != MountKind::IcebergRest)
+        {
+            exn::bail!(IoError::invalid_sql(
+                "Incompatible delegated mount authentication"
+            ));
+        }
+        for (key, value) in &delegation {
+            if key.ends_with("_uri") || key == "sts_endpoint" {
+                crate::delegation::secure_url(value, self.http_policy)?;
+            }
+        }
+        self.delegated_auth = Some(auth);
+        self.delegation = delegation;
+        Ok(self)
+    }
+
     /// Indicates that this mount was created by a restricted SQL session.
     pub fn is_confined(&self) -> bool {
         self.restricted || self.http_policy == HttpUrlPolicy::BlockMetadataLinkLocalAndLoopback

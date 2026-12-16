@@ -190,7 +190,7 @@ impl SessionContext {
             TableFormatSpec::Plugin { driver, options } => {
                 let options = options
                     .iter()
-                    .map(|(k, v)| Ok((k.clone(), goose_io::workspace::scalar_text(v)?)))
+                    .map(|(k, v)| Ok((k.clone(), goose_io::workspace_v2::scalar_text(v)?)))
                     .collect::<exn::Result<_, IoError>>()?;
                 goose_io::open_with_format(
                     name,
