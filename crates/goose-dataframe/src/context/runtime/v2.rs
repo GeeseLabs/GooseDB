@@ -171,8 +171,14 @@ impl Binding<'_> {
             }
         }
         let mut delegation = BTreeMap::new();
-        let delegated_auth =
-            auth::attach(kind, &resolved_uri, &mut props, &mut delegation, self.spec, auth)?;
+        let delegated_auth = auth::attach(
+            kind,
+            &resolved_uri,
+            &mut props,
+            &mut delegation,
+            self.spec,
+            auth,
+        )?;
         let remote = *self.posture == TrustPosture::RemoteUntrusted;
         let confined;
         let policy = if remote {

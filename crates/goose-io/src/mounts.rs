@@ -17,6 +17,9 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use serde::Deserialize;
+use serde::Serialize;
+
 use crate::HttpUrlPolicy;
 use crate::IoError;
 use crate::LocationPolicy;
@@ -32,6 +35,17 @@ pub enum MountKind {
     IcebergDirectory,
     IcebergRest,
     Sample,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AuthMode {
+    #[serde(rename = "secret")]
+    SecretRef {
+        name: String,
+    },
+    Passthrough,
+    OidcSts,
 }
 
 impl MountKind {
@@ -91,7 +105,7 @@ pub struct MountSpec {
     pub write_roles: Vec<String>,
     pub restricted: bool,
     pub secret_name: Option<String>,
-    pub(crate) delegated_auth: Option<crate::workspace::AuthMode>,
+    pub(crate) delegated_auth: Option<AuthMode>,
     pub(crate) delegation: BTreeMap<String, String>,
     pub endpoint: Option<String>,
     pub prefix: Option<String>,
@@ -248,10 +262,9 @@ impl MountSpec {
     /// against this mount's HTTP policy.
     pub fn with_delegation(
         mut self,
-        auth: crate::workspace::AuthMode,
+        auth: AuthMode,
         delegation: BTreeMap<String, String>,
     ) -> exn::Result<Self, IoError> {
-        use crate::workspace::AuthMode;
         if self.kind == MountKind::Sample
             || (matches!(auth, AuthMode::Passthrough) && self.kind != MountKind::IcebergRest)
         {

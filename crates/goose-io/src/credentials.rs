@@ -23,6 +23,12 @@ use crate::aws_credentials::chain::Resolver;
 use crate::aws_credentials::chain::expiry;
 use crate::error::IoError;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WorkspacePosture {
+    TrustedHost,
+    RemoteUntrusted,
+}
+
 type GrantEntry = (ScopedGrant, Option<i64>);
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -229,18 +235,16 @@ pub(crate) fn current_epoch_ms() -> i64 {
 pub use goose_vector::WireGrantEntry;
 
 /// Credentials for a session that runs on this machine for this user.
-pub fn local_session_credentials(
-    posture: crate::workspace::WorkspacePosture,
-) -> StorageCredentials {
+pub fn local_session_credentials(posture: WorkspacePosture) -> StorageCredentials {
     local_session_credentials_from(StorageCredentials::default(), posture)
 }
 
 /// Remove host resolution capability when switching to an untrusted workspace.
 pub fn local_session_credentials_from(
     mut credentials: StorageCredentials,
-    posture: crate::workspace::WorkspacePosture,
+    posture: WorkspacePosture,
 ) -> StorageCredentials {
-    if posture == crate::workspace::WorkspacePosture::RemoteUntrusted {
+    if posture == WorkspacePosture::RemoteUntrusted {
         credentials.2 = None;
     }
     credentials
@@ -620,7 +624,6 @@ impl StorageCredentials {
 #[cfg(test)]
 mod ambient_tests {
     use super::*;
-    use crate::workspace::WorkspacePosture;
 
     #[test]
     fn scoped_s3_operator_key_matches_existing_cache_format() {

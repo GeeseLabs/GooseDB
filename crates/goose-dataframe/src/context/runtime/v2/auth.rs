@@ -15,8 +15,8 @@
 use std::collections::BTreeMap;
 
 use goose_io::IoError;
+use goose_io::mounts::AuthMode;
 use goose_io::secrets::SecretSpec;
-use goose_io::workspace::AuthMode;
 use goose_io::workspace_v2::AuthSpec;
 use goose_io::workspace_v2::SecretValue;
 use goose_io::workspace_v2::TrustPosture;

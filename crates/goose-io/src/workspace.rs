@@ -27,6 +27,8 @@ use serde_json::Value;
 
 use crate::IoError;
 use crate::LocationPolicy;
+pub use crate::credentials::WorkspacePosture;
+pub use crate::mounts::AuthMode;
 use crate::mounts::MountKind;
 use crate::mounts::MountSpec;
 use crate::secrets::SecretSpec;
@@ -36,22 +38,6 @@ use crate::secrets::SecretType;
 pub enum WorkspaceParseMode {
     File,
     Interactive,
-}
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum WorkspacePosture {
-    TrustedHost,
-    RemoteUntrusted,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
-pub enum AuthMode {
-    #[serde(rename = "secret")]
-    SecretRef {
-        name: String,
-    },
-    Passthrough,
-    OidcSts,
 }
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
