@@ -1,0 +1,89 @@
+---
+source: crates/goose-test-utils/tests/optimizer_rule_snapshots.rs
+---
+== positive_distinct_one_side_inner_join_reduces_to_left_semi
+SELECT DISTINCT d.region
+FROM dim d
+JOIN fact f ON d.id = f.k
+ORDER BY d.region NULLS LAST
+---- optimized
+Sort: [region ASC NULLS LAST]
+└─ Aggregate: groupBy=[[region]], aggr=[[]]
+   └─ Project: [region]
+      └─ Join (LeftSemi): on=[id = k]
+         ├─ TableScan: dim projection=[id, region]
+         └─ TableScan: fact projection=[k]
+
+
+== positive_distinct_inequality_self_join_collapses_to_min_max
+SELECT DISTINCT a.k
+FROM fact a
+JOIN fact b ON a.k = b.k AND a.qty < b.qty
+ORDER BY a.k
+---- optimized
+Sort: [k ASC NULLS LAST]
+└─ Project: [k]
+   └─ Filter: (MIN(qty) != MAX(qty))
+      └─ Aggregate: groupBy=[[k]], aggr=[[MIN(qty), MAX(qty)]]
+         └─ Filter: (k IS NOT NULL)
+            └─ TableScan: fact projection=[k, qty], filters=[(k IS NOT NULL)]
+
+
+== positive_in_inequality_self_join_collapses_to_min_max
+SELECT d.id
+FROM dim d
+WHERE d.id IN (
+  SELECT a.k FROM fact a JOIN fact b ON a.k = b.k AND a.k2 <> b.k2
+)
+ORDER BY d.id
+---- optimized
+Sort: [id ASC NULLS LAST]
+└─ Join (LeftSemi): on=[id = __subquery_0]
+   ├─ TableScan: dim projection=[id]
+   └─ Project: [k AS __subquery_0]
+      └─ Filter: (MIN(k2) != MAX(k2))
+         └─ Aggregate: groupBy=[[k]], aggr=[[MIN(k2), MAX(k2)]]
+            └─ Filter: (k IS NOT NULL)
+               └─ TableScan: fact projection=[k, k2], filters=[(k IS NOT NULL)]
+
+
+== negative_bag_self_join_preserves_multiplicity
+SELECT a.k, a.qty
+FROM fact a
+JOIN fact b ON a.k = b.k AND a.qty < b.qty
+ORDER BY a.k, a.qty
+---- optimized
+Sort: [k ASC NULLS LAST, qty ASC NULLS LAST]
+└─ Project: [k, qty]
+   └─ Join (Inner): on=[k = k], filter=(qty < qty)
+      ├─ TableScan: fact projection=[k, qty]
+      └─ TableScan: fact projection=[k, qty]
+
+
+== negative_distinct_both_sides_inner_join_unchanged
+SELECT DISTINCT d.region, f.flag
+FROM dim d
+JOIN fact f ON d.id = f.k
+ORDER BY d.region NULLS LAST, f.flag NULLS LAST
+---- optimized
+Sort: [region ASC NULLS LAST, flag ASC NULLS LAST]
+└─ Aggregate: groupBy=[[region, flag]], aggr=[[]]
+   └─ Project: [region, flag]
+      └─ Join (Inner): on=[k = id]
+         ├─ TableScan: fact projection=[k, flag]
+         └─ TableScan: dim projection=[id, region]
+
+
+== negative_exists_against_different_table_unchanged
+SELECT a.k, a.qty
+FROM fact a
+WHERE EXISTS (
+  SELECT 1 FROM metrics m WHERE m.grp = a.k AND m.val > a.qty
+)
+ORDER BY a.k, a.qty
+---- optimized
+Sort: [k ASC NULLS LAST, qty ASC NULLS LAST]
+└─ Join (LeftSemi): on=[k = __subquery_1], filter=(__subquery_2 > qty)
+   ├─ TableScan: fact projection=[k, qty]
+   └─ Project: [grp AS __subquery_1, val AS __subquery_2]
+      └─ TableScan: metrics projection=[grp, val]
