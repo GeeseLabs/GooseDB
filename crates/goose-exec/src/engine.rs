@@ -284,6 +284,7 @@ impl<'a> ExecutionContext<'a> {
         {
             return Err(exn::Exn::new(ExecError::cancelled("Worker job cancelled")));
         }
+        goose_vector::maybe_flush_active_query_cpu();
         Ok(())
     }
 

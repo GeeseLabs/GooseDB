@@ -28,6 +28,8 @@ pub use cpu::ThreadCpuSnapshot;
 pub use cpu::ThreadFlowOpGuard;
 pub use cpu::current_thread_flow_op;
 pub use cpu::enter_thread_flow_op;
+pub use cpu::flush_active_query_cpu;
+pub use cpu::maybe_flush_active_query_cpu;
 mod read_limits;
 mod work;
 use read_limits::ReadAdmission;
@@ -579,6 +581,7 @@ impl ScanByteBudget {
                 .update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                     v.saturating_add(bytes as u64)
                 });
+            cpu::maybe_flush_active_query_cpu();
         }
     }
 
