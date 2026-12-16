@@ -660,21 +660,13 @@ pub(crate) fn execute_to_output(
     let _deadline = ctx.config.query_deadline.enter();
     let pool = MemoryPool::for_execution(ctx.memory_pool.as_ref(), ctx.config.memory_limit_bytes);
     let cache = CteResults::default();
-    let (mut flow_sampler, _flow_scan, _flow_cpu, flow_registry) =
-        match super::start_local_flow_sampler(plan, ctx, &pool) {
-            Some((sampler, budget, cpu_scope)) => {
-                let reg = sampler.registry();
-                let scan = budget.enter();
-                (Some(sampler), Some(scan), Some(cpu_scope), Some(reg))
-            }
-            None => (None, None, None, ctx.flow_registry.clone()),
-        };
+    let mut flow = super::LocalFlowScope::start(plan, ctx, &pool, false);
     // The output sink and every check derived from this context share one flag.
     let cancelled = ctx.shared_cancelled.clone().unwrap_or_default();
     let ctx = ExecutionContext {
         cte_results: Some(&cache),
         memory_pool: Some(pool.clone()),
-        flow_registry,
+        flow_registry: flow.registry(),
         shared_cancelled: Some(Arc::clone(&cancelled)),
         ..ctx.clone()
     };
@@ -686,9 +678,7 @@ pub(crate) fn execute_to_output(
     // Drivers stop early once the output cancels the query; that is not a full result.
     ctx.check_cancelled()?;
     let profile = finish_physical_profile(started, node, summary, &ctx, &pool);
-    if let Some(sampler) = &mut flow_sampler {
-        sampler.finish();
-    }
+    flow.finish();
     Ok((Vec::new(), profile))
 }
 
@@ -770,6 +760,22 @@ impl LocalStreamContext {
             .map_err(|e| super::spill_guidance(e, &ctx))
     }
 
+    fn start_flow_sampler(
+        &self,
+        plan: &PhysicalPlan,
+        pool: &Arc<MemoryPool>,
+        ctx: &ExecutionContext<'_>,
+    ) -> Option<crate::flow::FlowSampler> {
+        crate::flow::FlowSampler::start_local(
+            plan,
+            Arc::clone(pool),
+            ctx.spill_runtime.clone(),
+            self.config.scan_byte_budget.clone(),
+            ctx.config.query_hash.as_deref(),
+            ctx.config.build_commit.as_deref(),
+        )
+    }
+
     /// Streams the plan into `sink` and returns its profile.
     fn produce(
         &self,
@@ -781,18 +787,9 @@ impl LocalStreamContext {
         self.run(catalog, None, |ctx| {
             let started = ProfileStart::now();
             let mut summary = None;
-            let mut flow_sampler = if flow_enabled {
-                crate::flow::FlowSampler::start_local(
-                    plan,
-                    Arc::clone(&sink.pool),
-                    ctx.spill_runtime.clone(),
-                    self.config.scan_byte_budget.clone(),
-                    ctx.config.query_hash.as_deref(),
-                    ctx.config.build_commit.as_deref(),
-                )
-            } else {
-                None
-            };
+            let mut flow_sampler = flow_enabled
+                .then(|| self.start_flow_sampler(plan, &sink.pool, ctx))
+                .flatten();
             let flow_registry = flow_sampler
                 .as_ref()
                 .map(crate::flow::FlowSampler::registry);
@@ -866,15 +863,10 @@ impl LocalStreamContext {
             super::flow_sampling_enabled()
         };
         if flow_enabled {
-            if !self.config.scan_byte_budget.tracks_progress() {
-                self.config.scan_byte_budget =
-                    ScanByteBudget::tracked(self.config.scan_byte_budget.remaining());
-            }
-            if self.config.scan_byte_budget.query_cpu().is_none() {
-                self.config
-                    .scan_byte_budget
-                    .set_cpu_capacity(self.config.num_drivers.max(1));
-            }
+            self.config.scan_byte_budget = super::ensure_tracked_flow_budget(
+                &self.config.scan_byte_budget,
+                self.config.num_drivers,
+            );
         }
         let source = if inline_root(&plan) {
             let mut output = None;
@@ -889,14 +881,7 @@ impl LocalStreamContext {
                         let started = ProfileStart::now();
                         let mut summary = None;
                         if flow_enabled && flow_sampler.is_none() {
-                            flow_sampler = crate::flow::FlowSampler::start_local(
-                                &plan,
-                                Arc::clone(&pool),
-                                ctx.spill_runtime.clone(),
-                                self.config.scan_byte_budget.clone(),
-                                ctx.config.query_hash.as_deref(),
-                                ctx.config.build_commit.as_deref(),
-                            );
+                            flow_sampler = self.start_flow_sampler(&plan, &pool, ctx);
                         }
                         let flow_registry = flow_sampler
                             .as_ref()

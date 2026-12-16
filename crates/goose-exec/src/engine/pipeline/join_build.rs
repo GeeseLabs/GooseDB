@@ -344,12 +344,7 @@ pub(super) fn build_one_join(
         std::mem::take(&mut build_batches)
     };
     let build_result = {
-        let _flow_op = crate::flow::enter_op(&join_metrics);
-        let _span = goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Compute {
-            operator: "HashJoinBuild",
-            instance: Some(join_metrics.profile_id()),
-            rows: build_rows,
-        });
+        let _op = join_metrics.enter_compute("HashJoinBuild", || build_rows);
         HashJoinTable::build_with_input_charge(
             build_input,
             Arc::new(right_schema),

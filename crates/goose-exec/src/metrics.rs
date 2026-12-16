@@ -148,6 +148,13 @@ impl TopNCounters {
     }
 }
 
+/// Combined RAII guard for timeline profiling and flow thread-heat tracking.
+#[must_use]
+pub(crate) struct OperatorSpan {
+    _timeline: goose_ir::timeline::Span,
+    _flow: Option<goose_vector::ThreadFlowOpGuard>,
+}
+
 #[derive(Debug, Default)]
 pub struct OperatorMetrics {
     pub(crate) join_id: u64,
@@ -192,6 +199,23 @@ impl OperatorMetrics {
     #[inline]
     pub(crate) fn flow_op(&self) -> u32 {
         self.flow_op.load(Ordering::Relaxed)
+    }
+
+    /// Enter both timeline profiling and flow thread-heat tracking for a compute boundary
+    /// under a single RAII guard. Both probes are zero-cost when their collectors are inactive.
+    #[inline]
+    pub(crate) fn enter_compute(
+        &self,
+        operator: &'static str,
+        rows: impl FnOnce() -> usize,
+    ) -> OperatorSpan {
+        let _timeline = goose_ir::timeline::enter(|| goose_ir::timeline::Activity::Compute {
+            operator,
+            instance: Some(self.profile_id()),
+            rows: rows(),
+        });
+        let _flow = crate::flow::enter_op(self);
+        OperatorSpan { _timeline, _flow }
     }
 
     pub(crate) fn new_join() -> Arc<Self> {

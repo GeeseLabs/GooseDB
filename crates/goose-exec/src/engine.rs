@@ -442,38 +442,78 @@ fn virtual_now_ns() -> Option<u64> {
         .and_then(|context| context.simulation().map(|runtime| runtime.now_ns()))
 }
 
-pub(crate) fn start_local_flow_sampler(
-    plan: &PhysicalPlan,
-    ctx: &ExecutionContext<'_>,
-    memory_pool: &Arc<MemoryPool>,
-) -> Option<(
-    crate::flow::FlowSampler,
-    goose_vector::ScanByteBudget,
-    goose_vector::QueryCpuScope,
-)> {
-    if ctx.flow_registry.is_some() || ctx.worker_shard.is_some() || !flow_sampling_enabled() {
-        return None;
+/// Manages an optional local [`crate::flow::FlowSampler`] alongside its scan-budget and
+/// query-CPU tracking guards so all local execution entry points share one lifecycle.
+pub(crate) struct LocalFlowScope {
+    sampler: Option<crate::flow::FlowSampler>,
+    _scan_guard: Option<goose_vector::ScanBudgetScope>,
+    _cpu_scope: Option<goose_vector::QueryCpuScope>,
+    registry: Option<Arc<crate::flow::FlowRegistry>>,
+}
+
+impl LocalFlowScope {
+    pub(crate) fn start(
+        plan: &PhysicalPlan,
+        ctx: &ExecutionContext<'_>,
+        memory_pool: &Arc<MemoryPool>,
+        enter_fallback_cpu: bool,
+    ) -> Self {
+        if ctx.flow_registry.is_none() && ctx.worker_shard.is_none() && flow_sampling_enabled() {
+            let budget =
+                ensure_tracked_flow_budget(&ctx.config.scan_byte_budget, ctx.config.num_drivers);
+            // Enter query CPU tracking on the caller thread before spawning the sampler so the
+            // coordinator thread is already visible on the t_ms=0 baseline sample.
+            let cpu_scope = budget.enter_query_cpu();
+            if let Some(sampler) = crate::flow::FlowSampler::start_local(
+                plan,
+                Arc::clone(memory_pool),
+                ctx.spill_runtime.clone(),
+                budget.clone(),
+                ctx.config.query_hash.as_deref(),
+                ctx.config.build_commit.as_deref(),
+            ) {
+                let registry = Some(sampler.registry());
+                let scan_guard = Some(budget.enter());
+                return Self {
+                    sampler: Some(sampler),
+                    _scan_guard: scan_guard,
+                    _cpu_scope: Some(cpu_scope),
+                    registry,
+                };
+            }
+        }
+        Self {
+            sampler: None,
+            _scan_guard: None,
+            _cpu_scope: enter_fallback_cpu.then(|| ctx.config.scan_byte_budget.enter_query_cpu()),
+            registry: ctx.flow_registry.clone(),
+        }
     }
-    let budget = if ctx.config.scan_byte_budget.tracks_progress() {
-        ctx.config.scan_byte_budget.clone()
+
+    pub(crate) fn registry(&self) -> Option<Arc<crate::flow::FlowRegistry>> {
+        self.registry.clone()
+    }
+
+    pub(crate) fn finish(&mut self) {
+        if let Some(sampler) = &mut self.sampler {
+            sampler.finish();
+        }
+    }
+}
+
+pub(crate) fn ensure_tracked_flow_budget(
+    budget: &goose_vector::ScanByteBudget,
+    num_drivers: usize,
+) -> goose_vector::ScanByteBudget {
+    let tracked = if budget.tracks_progress() {
+        budget.clone()
     } else {
-        goose_vector::ScanByteBudget::tracked(ctx.config.scan_byte_budget.remaining())
+        goose_vector::ScanByteBudget::tracked(budget.remaining())
     };
-    if budget.query_cpu().is_none() {
-        budget.set_cpu_capacity(ctx.config.num_drivers.max(1));
+    if tracked.query_cpu().is_none() {
+        tracked.set_cpu_capacity(num_drivers.max(1));
     }
-    // Enter query CPU tracking on the caller thread before spawning the sampler so the
-    // coordinator thread is already visible on the t_ms=0 baseline sample.
-    let cpu_scope = budget.enter_query_cpu();
-    let sampler = crate::flow::FlowSampler::start_local(
-        plan,
-        Arc::clone(memory_pool),
-        ctx.spill_runtime.clone(),
-        budget.clone(),
-        ctx.config.query_hash.as_deref(),
-        ctx.config.build_commit.as_deref(),
-    )?;
-    Some((sampler, budget, cpu_scope))
+    tracked
 }
 
 pub fn execute_physical_plan(
@@ -488,24 +528,11 @@ pub fn execute_physical_plan(
     let cache = CteResults::default();
     let memory_pool =
         MemoryPool::for_execution(ctx.memory_pool.as_ref(), ctx.config.memory_limit_bytes);
-    let (mut flow_sampler, _flow_scan, _cpu, flow_registry) =
-        match start_local_flow_sampler(plan, ctx, &memory_pool) {
-            Some((sampler, budget, cpu_scope)) => {
-                let reg = sampler.registry();
-                let scan = budget.enter();
-                (Some(sampler), Some(scan), cpu_scope, Some(reg))
-            }
-            None => (
-                None,
-                None,
-                ctx.config.scan_byte_budget.enter_query_cpu(),
-                ctx.flow_registry.clone(),
-            ),
-        };
+    let mut flow = LocalFlowScope::start(plan, ctx, &memory_pool, true);
     let ctx = ExecutionContext {
         cte_results: Some(&cache),
         memory_pool: Some(Arc::clone(&memory_pool)),
-        flow_registry,
+        flow_registry: flow.registry(),
         ..ctx.clone()
     };
     let (stream, profile_node) =
@@ -513,9 +540,7 @@ pub fn execute_physical_plan(
     let batches = BoundedBatchCollector::collect(&stream, &memory_pool, &|| ctx.check_cancelled())
         .map_err(|e| spill_guidance(e, &ctx))?;
     let profile = finish_physical_profile(started, profile_node, sink_summary, &ctx, &memory_pool);
-    if let Some(sampler) = &mut flow_sampler {
-        sampler.finish();
-    }
+    flow.finish();
     Ok((batches, profile))
 }
 
