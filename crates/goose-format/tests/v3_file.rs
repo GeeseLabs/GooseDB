@@ -134,16 +134,16 @@ fn make_batch(schema: &Schema, start: i64, len: usize) -> RowVector {
     }
 
     let cols = vec![
-        Arc::new(Vector::from_scalars(&DataType::Boolean, &flags).unwrap()),
-        Arc::new(Vector::from_scalars(&DataType::Int32, &i32s).unwrap()),
-        Arc::new(Vector::from_scalars(&DataType::Int64, &i64s).unwrap()),
-        Arc::new(Vector::from_scalars(&DataType::Float64, &f64s).unwrap()),
-        Arc::new(Vector::from_scalars(&DataType::Date32, &dates).unwrap()),
-        Arc::new(Vector::from_scalars(&DataType::TimestampMicros, &tss).unwrap()),
-        Arc::new(Vector::from_scalars(&DataType::Decimal(10, 2), &dec_narrow).unwrap()),
-        Arc::new(Vector::from_scalars(&DataType::Decimal(28, 4), &dec_wide).unwrap()),
-        Arc::new(Vector::from_scalars(&DataType::Utf8, &strs).unwrap()),
-        Arc::new(Vector::from_scalars(&DataType::Binary, &bins).unwrap()),
+        Vector::from_scalars(&DataType::Boolean, &flags).unwrap(),
+        Vector::from_scalars(&DataType::Int32, &i32s).unwrap(),
+        Vector::from_scalars(&DataType::Int64, &i64s).unwrap(),
+        Vector::from_scalars(&DataType::Float64, &f64s).unwrap(),
+        Vector::from_scalars(&DataType::Date32, &dates).unwrap(),
+        Vector::from_scalars(&DataType::TimestampMicros, &tss).unwrap(),
+        Vector::from_scalars(&DataType::Decimal(10, 2), &dec_narrow).unwrap(),
+        Vector::from_scalars(&DataType::Decimal(28, 4), &dec_wide).unwrap(),
+        Vector::from_scalars(&DataType::Utf8, &strs).unwrap(),
+        Vector::from_scalars(&DataType::Binary, &bins).unwrap(),
     ];
     RowVector::new(Arc::new(schema.clone()), cols).unwrap()
 }
@@ -384,7 +384,7 @@ fn large_footer_uses_lz4_and_round_trips() {
     .unwrap();
     let batch = RowVector::new(
         Arc::new(schema.clone()),
-        vec![Arc::new(
+        vec![
             Vector::from_scalars(
                 &DataType::Int64,
                 &[
@@ -395,7 +395,7 @@ fn large_footer_uses_lz4_and_round_trips() {
                 ],
             )
             .unwrap(),
-        )],
+        ],
     )
     .unwrap();
     writer.write_batch(&batch).unwrap();
