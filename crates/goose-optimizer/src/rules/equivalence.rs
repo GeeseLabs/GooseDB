@@ -771,7 +771,6 @@ impl<'a> Facts<'a> {
             | LogicalPlan::Distinct { .. }
             | LogicalPlan::Sort { .. }
             | LogicalPlan::Limit { .. }
-            | LogicalPlan::TopN { .. }
             | LogicalPlan::Window { .. }
             | LogicalPlan::CteRef { .. }
             | LogicalPlan::WithCtes { .. }
@@ -1044,7 +1043,6 @@ pub(super) fn node_is_structurally_infallible(plan: &LogicalPlan, cte_safe: &Saf
     match plan {
         LogicalPlan::TableScan(s) => s.filters.iter().all(Expr::is_infallible),
         LogicalPlan::Values { .. }
-        | LogicalPlan::EmptyRelation { .. }
         | LogicalPlan::Limit { .. }
         | LogicalPlan::Distinct { .. }
         | LogicalPlan::WithCtes { .. } => true,
@@ -1142,7 +1140,6 @@ pub(super) fn node_is_infallible(plan: &LogicalPlan, scope: &Scope) -> bool {
         } => join_exprs_safe(&left.schema_ref(), &right.schema_ref(), on, filter.as_ref()),
         LogicalPlan::Union { .. }
         | LogicalPlan::Values { .. }
-        | LogicalPlan::EmptyRelation { .. }
         | LogicalPlan::Limit { .. }
         | LogicalPlan::Distinct { .. } => true,
         LogicalPlan::Sort { exprs, .. } => exprs.iter().all(|s| s.expr.is_infallible()),
@@ -1500,10 +1497,7 @@ fn substitute_constant_columns(
                     child_directs = kept_directs;
                     Transformed::no(plan)
                 } else if kept_inputs.is_empty() {
-                    let empty = LogicalPlan::EmptyRelation {
-                        produce_one_row: false,
-                        schema: schema.clone(),
-                    };
+                    let empty = LogicalPlan::empty(schema.clone());
                     custom_props = Some(LogicalProperties::from_children(&empty, vec![]));
                     custom_direct = Some(DirectConsts::new());
                     Transformed::yes(empty)
@@ -1842,7 +1836,7 @@ fn propagate_key_bounds(
     if !super::predicate_pushdown::push_implied(target, implied.clone())? {
         return Ok(false);
     }
-    if matches!(target, LogicalPlan::EmptyRelation { .. }) {
+    if target.is_empty_values() {
         *target_props = LogicalProperties::from_children(target, vec![]);
     } else {
         target_props.min_rows = 0;
@@ -2246,7 +2240,6 @@ fn check_enforced(
                     LogicalPlan::TableScan(_)
                         | LogicalPlan::Values { .. }
                         | LogicalPlan::CteRef { .. }
-                        | LogicalPlan::EmptyRelation { .. }
                 )
             };
             let branches = inputs
@@ -2744,7 +2737,6 @@ impl CteBlockAnalysis {
             | LogicalPlan::Union { schema, .. }
             | LogicalPlan::SetOperation { schema, .. }
             | LogicalPlan::Values { schema, .. }
-            | LogicalPlan::EmptyRelation { schema, .. }
             | LogicalPlan::Window { schema, .. }
             | LogicalPlan::Expand { schema, .. }
             | LogicalPlan::AsofJoin { schema, .. }
@@ -2752,7 +2744,6 @@ impl CteBlockAnalysis {
             LogicalPlan::Filter { input, .. }
             | LogicalPlan::Sort { input, .. }
             | LogicalPlan::Limit { input, .. }
-            | LogicalPlan::TopN { input, .. }
             | LogicalPlan::Distinct { input } => self.cached_schema_len(input),
             LogicalPlan::WithCtes { body, .. } => self.cached_schema_len(body),
             _ => plan.schema_ref().len(),
@@ -2847,7 +2838,6 @@ fn is_boundary_node(p: &LogicalPlan) -> bool {
             | LogicalPlan::Distinct { .. }
             | LogicalPlan::Sort { .. }
             | LogicalPlan::Limit { .. }
-            | LogicalPlan::TopN { .. }
             | LogicalPlan::Window { .. }
             | LogicalPlan::CteRef { .. }
             | LogicalPlan::WithCtes { .. }
@@ -3441,7 +3431,6 @@ fn derive_enforced_state(
         LogicalPlan::Distinct { .. }
         | LogicalPlan::Sort { .. }
         | LogicalPlan::Limit { .. }
-        | LogicalPlan::TopN { .. }
         | LogicalPlan::Window { .. } => {
             let mut st = child_states.into_iter().next().unwrap_or_default();
             if !defer {
@@ -3597,7 +3586,9 @@ fn derive_rewritten_props(
     scope: &mut Scope,
 ) -> LogicalProperties {
     match rewritten {
-        LogicalPlan::EmptyRelation { .. } => LogicalProperties::from_children(rewritten, vec![]),
+        LogicalPlan::Values { rows, .. } if rows.is_empty() => {
+            LogicalProperties::from_children(rewritten, vec![])
+        }
         LogicalPlan::Filter { .. } => LogicalProperties::from_children_with_schemas(
             rewritten,
             vec![orig_props],
@@ -4012,7 +4003,6 @@ fn propagate(
         | LogicalPlan::Distinct { .. }
         | LogicalPlan::Sort { .. }
         | LogicalPlan::Limit { .. }
-        | LogicalPlan::TopN { .. }
         | LogicalPlan::Window { .. }
         | LogicalPlan::Aggregate { .. }
         | LogicalPlan::Expand { .. }
@@ -4429,10 +4419,7 @@ impl OptimizerRule for EquivalencePropagation {
             // no tighter bound can circulate through the cycle next round.
             if props.is_contradictory() || facts.strict_cycle() {
                 return Ok(if allow_ineq && (props.infallible || safe) {
-                    Transformed::yes(LogicalPlan::EmptyRelation {
-                        produce_one_row: false,
-                        schema: p.schema(),
-                    })
+                    Transformed::yes(LogicalPlan::empty(p.schema()))
                 } else {
                     Transformed::no(p)
                 });
@@ -5393,13 +5380,7 @@ mod tests {
             Some(col("a").lt(col("b")).and(col("b").lt(col("a")))),
         );
         let out = infer(filter(join, (lit(1i64) / col("c")).gt(lit(0.0))));
-        assert!(matches!(
-            out.children()[0],
-            LogicalPlan::EmptyRelation {
-                produce_one_row: false,
-                ..
-            }
-        ));
+        assert!(out.children()[0].is_empty_values());
     }
 
     #[test]
@@ -5438,13 +5419,7 @@ mod tests {
             .and(col("a").lt(col("b")))
             .and(col("b").lt(col("a")));
         let t = scan("t", &["a", "b"]);
-        assert!(matches!(
-            infer(filter(t.clone(), cycle.clone())),
-            LogicalPlan::EmptyRelation {
-                produce_one_row: false,
-                ..
-            }
-        ));
+        assert!(infer(filter(t.clone(), cycle.clone())).is_empty_values());
         let plan = filter(t, (lit(1i64) / col("a")).gt(lit(0.0)).and(cycle));
         crate::assert_converges(&plan);
         assert_eq!(
@@ -5567,13 +5542,7 @@ mod tests {
             vec![(col("a"), col("b"))],
         );
         for p in [dead.clone(), join] {
-            assert!(matches!(
-                infer(p),
-                LogicalPlan::EmptyRelation {
-                    produce_one_row: false,
-                    ..
-                }
-            ));
+            assert!(infer(p).is_empty_values());
         }
         let union = |inputs| LogicalPlan::Union {
             all: false,
@@ -5998,10 +5967,7 @@ mod tests {
         // Malformed Expand schema (Float64 literal for Int64 output) must not collapse on
         // contradiction in EquivalencePropagation.
         let bad_expand = LogicalPlan::Expand {
-            input: Box::new(LogicalPlan::EmptyRelation {
-                produce_one_row: true,
-                schema: Schema::empty(),
-            }),
+            input: Box::new(LogicalPlan::one_row()),
             projections: vec![vec![lit(ScalarValue::Float64(f64::NAN))]],
             schema: Schema::new(vec![Field::new("k", DataType::Int64, true)]),
         };
@@ -6012,7 +5978,7 @@ mod tests {
             ))
             .unwrap();
         assert!(!bad_changed);
-        assert!(!matches!(bad_out, LogicalPlan::EmptyRelation { .. }));
+        assert!(!bad_out.is_empty_values());
 
         // Cached Variant facts must NOT replay when `allow_ineq` is false (fallible outer join
         // right side): extending `v_join` with a fallible LEFT JOIN must not push `c = lit`.

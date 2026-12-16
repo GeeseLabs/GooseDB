@@ -170,13 +170,7 @@ impl SessionContext {
         if let LogicalPlan::Sink { input, spec } = &mut plan
             && spec.format == SinkFormat::Memory
         {
-            let input = std::mem::replace(
-                input.as_mut(),
-                LogicalPlan::EmptyRelation {
-                    produce_one_row: false,
-                    schema: Schema::empty(),
-                },
-            );
+            let input = std::mem::replace(input.as_mut(), LogicalPlan::empty(Schema::empty()));
             return (input, Some(spec.clone()));
         }
         (plan, None)

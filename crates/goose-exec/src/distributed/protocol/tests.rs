@@ -419,10 +419,7 @@ fn sink_plan_displays_sorted_keys_without_option_values() {
     ]
     .into();
     let logical = LogicalPlan::Sink {
-        input: Box::new(LogicalPlan::EmptyRelation {
-            produce_one_row: false,
-            schema: Schema::empty(),
-        }),
+        input: Box::new(LogicalPlan::empty(Schema::empty())),
         spec: spec.clone(),
     };
     let physical = PhysicalPlan::Sink {

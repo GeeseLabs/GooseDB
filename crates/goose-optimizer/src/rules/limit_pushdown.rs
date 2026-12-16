@@ -73,17 +73,13 @@ fn push_in_scope(
 #[stacksafe::stacksafe]
 fn push_node(mut node: LogicalPlan, scope: &CteScope) -> Transformed<LogicalPlan> {
     let changed = match &mut node {
-        LogicalPlan::TopN {
-            input,
-            exprs,
-            fetch,
-        } => push_order(input, exprs, *fetch, scope),
         LogicalPlan::Limit {
             input,
             skip,
             fetch: Some(fetch),
         } => {
             let bound = skip.saturating_add(*fetch);
+            let mut crossed_project = false;
             let mut child = input.as_mut();
             while let LogicalPlan::Project { input, exprs, .. } = child {
                 let schema = input.schema_ref();
@@ -93,6 +89,7 @@ fn push_node(mut node: LogicalPlan, scope: &CteScope) -> Transformed<LogicalPlan
                 {
                     return Transformed::no(node);
                 }
+                crossed_project = true;
                 child = input;
             }
             match child {
@@ -108,7 +105,7 @@ fn push_node(mut node: LogicalPlan, scope: &CteScope) -> Transformed<LogicalPlan
                     input: source,
                     exprs,
                 } => {
-                    // An empty TopN skips the key evaluation performed by Sort.
+                    // An empty ordered limit must not skip key evaluation performed by Sort.
                     if bound == 0 {
                         let schema = source.schema_ref();
                         if !exprs
@@ -118,16 +115,23 @@ fn push_node(mut node: LogicalPlan, scope: &CteScope) -> Transformed<LogicalPlan
                             return Transformed::no(node);
                         }
                     }
-                    push_order(source, exprs, bound, scope);
-                    *child = LogicalPlan::TopN {
-                        input: Box::new(source.take()),
-                        exprs: std::mem::take(exprs),
-                        fetch: bound,
-                    };
-                    if *skip == 0 {
-                        return Transformed::yes(input.take());
+                    let pushed = push_order(source, exprs, bound, scope);
+                    if crossed_project {
+                        *child = LogicalPlan::Limit {
+                            input: Box::new(LogicalPlan::Sort {
+                                input: Box::new(source.take()),
+                                exprs: std::mem::take(exprs),
+                            }),
+                            skip: 0,
+                            fetch: Some(bound),
+                        };
+                        if *skip == 0 {
+                            return Transformed::yes(input.take());
+                        }
+                        true
+                    } else {
+                        pushed
                     }
-                    true
                 }
                 LogicalPlan::Union {
                     all: true, inputs, ..
@@ -235,10 +239,10 @@ fn bound_branches(
         }
         let input = Box::new(branch.take());
         let bounded = match order {
-            Some(exprs) => LogicalPlan::TopN {
-                input,
-                exprs,
-                fetch,
+            Some(exprs) => LogicalPlan::Limit {
+                input: Box::new(LogicalPlan::Sort { input, exprs }),
+                skip: 0,
+                fetch: Some(fetch),
             },
             None => LogicalPlan::Limit {
                 input,
@@ -307,27 +311,30 @@ mod tests {
         };
         let (plan, changed) = LimitPushdown.optimize(page(sort, usize::MAX)).unwrap();
         assert!(changed);
-        let LogicalPlan::Limit { input, .. } = &plan else {
+        let LogicalPlan::Limit {
+            input,
+            skip: usize::MAX,
+            fetch: Some(3),
+        } = &plan
+        else {
             panic!()
         };
-        let LogicalPlan::TopN {
-            input,
-            fetch: usize::MAX,
-            ..
-        } = input.as_ref()
-        else {
+        let LogicalPlan::Sort { input, .. } = input.as_ref() else {
             panic!()
         };
         let LogicalPlan::Union { inputs, .. } = input.as_ref() else {
             panic!()
         };
         for branch in inputs {
-            let LogicalPlan::TopN {
+            let LogicalPlan::Limit {
                 input,
-                exprs,
-                fetch: usize::MAX,
+                skip: 0,
+                fetch: Some(usize::MAX),
             } = branch
             else {
+                panic!()
+            };
+            let LogicalPlan::Sort { input, exprs } = input.as_ref() else {
                 panic!()
             };
             assert_eq!(
@@ -349,11 +356,13 @@ mod tests {
             if !all {
                 assert!(!LimitPushdown.optimize(page(union.clone(), 0)).unwrap().1);
             }
-            let plan = LogicalPlan::TopN {
-                input: Box::new(union),
-                exprs: vec![SortExpr::new(col(key), true, false)],
-                fetch: 3,
-            };
+            let plan = page(
+                LogicalPlan::Sort {
+                    input: Box::new(union),
+                    exprs: vec![SortExpr::new(col(key), true, false)],
+                },
+                0,
+            );
             assert!(!LimitPushdown.optimize(plan).unwrap().1);
         }
     }
@@ -394,9 +403,17 @@ mod tests {
             let mut leaves = 0;
             once.try_visit(&mut |p| {
                 match p {
-                    LogicalPlan::TopN {
-                        input, fetch: 3, ..
-                    } if ordered && matches!(input.as_ref(), LogicalPlan::TableScan(_)) => {
+                    LogicalPlan::Limit {
+                        input,
+                        skip: 0,
+                        fetch: Some(3),
+                    } if ordered
+                        && matches!(
+                            input.as_ref(),
+                            LogicalPlan::Sort { input, .. }
+                                if matches!(input.as_ref(), LogicalPlan::TableScan(_))
+                        ) =>
+                    {
                         leaves += 1
                     }
                     LogicalPlan::TableScan(s) if !ordered && s.limit == Some(3) => leaves += 1,

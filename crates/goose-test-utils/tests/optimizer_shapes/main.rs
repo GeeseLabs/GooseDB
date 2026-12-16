@@ -389,7 +389,7 @@ fn compare_interior(
 // An ORDER BY inside a window or a join input does not order the outer result.
 fn has_outer_order(plan: &LogicalPlan) -> bool {
     match plan {
-        LogicalPlan::Sort { .. } | LogicalPlan::TopN { .. } => true,
+        LogicalPlan::Sort { .. } => true,
         LogicalPlan::Project { input, .. } | LogicalPlan::Limit { input, .. } => {
             has_outer_order(input)
         }

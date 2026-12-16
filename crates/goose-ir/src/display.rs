@@ -595,9 +595,6 @@ impl LogicalPlan {
             Self::Limit { skip, fetch, .. } => ExplainNode::new("Limit")
                 .attr("skip", skip)
                 .attr("fetch", format!("{fetch:?}")),
-            Self::TopN { exprs, fetch, .. } => ExplainNode::new("TopN")
-                .attr("fetch", fetch)
-                .attr("sort", format!("[{}]", labels.sort(exprs))),
             Self::Distinct { .. } => ExplainNode::new("Distinct"),
             Self::SetOperation { op, all, .. } => {
                 ExplainNode::new(format!("{op:?}")).attr("all", all)
@@ -660,12 +657,6 @@ impl LogicalPlan {
             Self::CteRef { id, .. } => ExplainNode::new("CteRef").attr("id", labels.label(*id)),
             Self::Values { rows, schema } => ExplainNode::new("Values")
                 .attr("rows", rows.len())
-                .attr("schema", schema),
-            Self::EmptyRelation {
-                produce_one_row,
-                schema,
-            } => ExplainNode::new("EmptyRelation")
-                .attr("produce_one_row", produce_one_row)
                 .attr("schema", schema),
             Self::Sink { spec, .. } => {
                 let options = &spec.options;

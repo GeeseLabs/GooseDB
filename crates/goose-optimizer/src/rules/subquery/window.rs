@@ -489,9 +489,7 @@ impl Rewrite {
 fn repeatable_input(plan: &LogicalPlan) -> bool {
     match plan {
         LogicalPlan::TableScan(scan) => scan.limit.is_none(),
-        LogicalPlan::CteRef { .. }
-        | LogicalPlan::Values { .. }
-        | LogicalPlan::EmptyRelation { .. } => true,
+        LogicalPlan::CteRef { .. } | LogicalPlan::Values { .. } => true,
         LogicalPlan::Filter { input, .. } | LogicalPlan::Project { input, .. } => {
             repeatable_input(input)
         }

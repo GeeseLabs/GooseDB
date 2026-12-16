@@ -1198,7 +1198,7 @@ impl LogicalProperties {
     }
 
     /// Derive one node using precomputed child schemas so pass-through nodes (`Sort`, `Filter`,
-    /// `Distinct`, `TopN`) never recursively walk down to a leaf to recompute `input.schema()`.
+    /// `Distinct`) never recursively walk down to a leaf to recompute `input.schema()`.
     pub fn from_children_with_schemas(
         plan: &LogicalPlan,
         children: Vec<Self>,
@@ -1238,23 +1238,15 @@ impl LogicalProperties {
         match plan {
             Values { rows, schema } => {
                 let mut p = exact(rows.len());
-                if rows.iter().all(|r| r.len() == schema.fields.len()) {
+                if rows.is_empty() {
+                    for (i, f) in schema.fields.iter().enumerate() {
+                        p.record_domain(i, ProvenDomain::empty(f.data_type.clone()));
+                    }
+                } else if rows.iter().all(|r| r.len() == schema.fields.len()) {
                     for (i, f) in schema.fields.iter().enumerate() {
                         if let Some(d) = scalar_domain(&f.data_type, rows.iter().map(|r| &r[i])) {
                             p.record_domain(i, d);
                         }
-                    }
-                }
-                p
-            }
-            EmptyRelation {
-                produce_one_row,
-                schema,
-            } => {
-                let mut p = exact(usize::from(*produce_one_row));
-                if !produce_one_row {
-                    for (i, f) in schema.fields.iter().enumerate() {
-                        p.record_domain(i, ProvenDomain::empty(f.data_type.clone()));
                     }
                 }
                 p
@@ -1283,13 +1275,10 @@ impl LogicalProperties {
                 p.apply_filter_predicate(predicate, &child_schema(0, input));
                 p
             }
-            Sort { input, exprs } | TopN { input, exprs, .. } => {
+            Sort { input, exprs } => {
                 let mut p = next();
                 let schema = child_schema(0, input);
                 p.ordering = OrderKey::prefix(exprs, &schema);
-                if let TopN { fetch, .. } = plan {
-                    p.limit(0, Some(*fetch));
-                }
                 p
             }
             Limit { skip, fetch, .. } => {
@@ -1555,7 +1544,6 @@ fn output_schema<S: Clone + From<Schema>>(
         LogicalPlan::Filter { .. }
         | LogicalPlan::Sort { .. }
         | LogicalPlan::Limit { .. }
-        | LogicalPlan::TopN { .. }
         | LogicalPlan::Distinct { .. }
         | LogicalPlan::WithCtes { .. } => last.cloned().unwrap_or_else(|| plan.schema().into()),
         LogicalPlan::Unnest { fields, .. } if let Some(input) = input => {
@@ -1571,7 +1559,6 @@ fn node_is_infallible(plan: &LogicalPlan, input_schemas: &[&Schema]) -> bool {
     match plan {
         LogicalPlan::TableScan(s) => s.filters.iter().all(Expr::is_infallible),
         LogicalPlan::Values { .. }
-        | LogicalPlan::EmptyRelation { .. }
         | LogicalPlan::Limit { .. }
         | LogicalPlan::Distinct { .. }
         | LogicalPlan::WithCtes { .. } => true,
@@ -2348,10 +2335,7 @@ mod tests {
         });
         bounds(&p, 2, 3, 8);
         assert!(!p.is_non_null(1) && !p.is_non_null(2));
-        let p = aggregate(LogicalPlan::EmptyRelation {
-            schema: input.schema(),
-            produce_one_row: false,
-        });
+        let p = aggregate(LogicalPlan::empty(input.schema()));
         assert_eq!(p.min_rows, 1);
         assert_eq!(p.constants[&0], ScalarValue::Int64(0));
         assert_eq!(p.domain(1), Some(&ProvenDomain::null_only(DataType::Int64)));

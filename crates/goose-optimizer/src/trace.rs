@@ -730,7 +730,7 @@ fn inspect_plan(
             }
         }
         LogicalPlan::Window { .. } => inv.windows += 1,
-        LogicalPlan::Limit { .. } | LogicalPlan::TopN { .. } => inv.limits += 1,
+        LogicalPlan::Limit { .. } => inv.limits += 1,
         LogicalPlan::Sort { .. } => inv.sorts += 1,
         LogicalPlan::Distinct { .. } => inv.distincts += 1,
         LogicalPlan::WithCtes { ctes, .. } => inv.ctes += ctes.len(),
@@ -901,10 +901,10 @@ pub fn diagnose_why_not(
         }
         "LimitPushdown" => {
             if inv.limits == 0 {
-                "no Limit or TopN nodes in plan".to_owned()
+                "no Limit nodes in plan".to_owned()
             } else {
                 format!(
-                    "{} Limit/TopN node(s) already at lowest valid pushdown boundary",
+                    "{} Limit node(s) already at lowest valid pushdown boundary",
                     inv.limits
                 )
             }

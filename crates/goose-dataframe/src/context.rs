@@ -1552,14 +1552,7 @@ impl SessionContext {
                     })
                     .collect::<Vec<_>>();
                 let schema = schema.with_global_ids();
-                let plan = if rows.is_empty() {
-                    LogicalPlan::EmptyRelation {
-                        schema,
-                        produce_one_row: false,
-                    }
-                } else {
-                    LogicalPlan::Values { schema, rows }
-                };
+                let plan = LogicalPlan::Values { schema, rows };
                 Ok(plan)
             }
             SqlStatement::Context(_) => exn::bail!(DataFrameError::invalid_sql(

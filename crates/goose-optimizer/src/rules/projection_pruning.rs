@@ -365,7 +365,7 @@ fn passthrough_input<'a>(
             input,
             required_for(input, required.clone(), exprs.iter().chain(outer_on)),
         )),
-        LogicalPlan::Sort { input, exprs } | LogicalPlan::TopN { input, exprs, .. } => Some((
+        LogicalPlan::Sort { input, exprs } => Some((
             input,
             required_for(input, required.clone(), exprs.iter().map(|e| &e.expr)),
         )),

@@ -333,17 +333,16 @@ pub(super) fn canonical(p: &LogicalPlan) -> Option<LogicalPlan> {
     let input_schema = match p {
         TableScan(s) if s.limit.is_none() => scan_schema(s),
         Values { rows, .. } if rows.iter().flatten().any(is_repr_sensitive) => return None,
-        CteRef { .. } | Values { .. } | EmptyRelation { .. } => return Some(p.clone()),
+        CteRef { .. } | Values { .. } => return Some(p.clone()),
         WithCtes { .. } => return None,
         Aggregate { default_groups, .. }
             if default_groups.iter().flatten().any(is_repr_sensitive) =>
         {
             return None;
         }
-        TopN { input, exprs, .. } if orders_full_rows(exprs, &input.schema()) => input.schema(),
         Limit { input, .. }
-            if matches!(&**input, Values { .. } | EmptyRelation { .. })
-                || matches!(&**input,Sort{input,exprs} if orders_full_rows(exprs,&input.schema())) =>
+            if matches!(&**input, Values { .. })
+                || matches!(&**input, Sort { input, exprs } if orders_full_rows(exprs, &input.schema())) =>
         {
             input.schema()
         }

@@ -138,15 +138,13 @@ impl SubqueryIdentity {
             | LogicalPlan::Join { schema, .. }
             | LogicalPlan::AsofJoin { schema, .. }
             | LogicalPlan::SetOperation { schema, .. }
-            | LogicalPlan::Union { schema, .. }
-            | LogicalPlan::EmptyRelation { schema, .. } => self.fields(&schema.fields),
+            | LogicalPlan::Union { schema, .. } => self.fields(&schema.fields),
             LogicalPlan::TableScan(spec) => self.fields(&spec.projected_schema().fields),
             LogicalPlan::Unnest { fields, .. } => self.fields(fields),
             LogicalPlan::WithCtes { .. }
             | LogicalPlan::Filter { .. }
             | LogicalPlan::Sort { .. }
             | LogicalPlan::Limit { .. }
-            | LogicalPlan::TopN { .. }
             | LogicalPlan::Distinct { .. }
             | LogicalPlan::Sink { .. } => {}
         }

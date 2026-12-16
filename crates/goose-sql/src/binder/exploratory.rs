@@ -114,10 +114,7 @@ impl DynamicPivot {
 
     fn plan(self, values: Vec<(Expr, Option<ast::Ident>)>) -> exn::Result<LogicalPlan, SqlError> {
         if values.is_empty() && self.groups.is_empty() {
-            return Ok(LogicalPlan::EmptyRelation {
-                schema: Schema::empty(),
-                produce_one_row: false,
-            });
+            return Ok(LogicalPlan::empty(Schema::empty()));
         }
         if values.len() > PIVOT_MAX_VALUES {
             exn::bail!(SqlError::invalid_sql(format!(
@@ -523,10 +520,7 @@ fn summarize(input: LogicalPlan) -> exn::Result<LogicalPlan, SqlError> {
             .collect(),
     );
     if columns.is_empty() {
-        return Ok(LogicalPlan::EmptyRelation {
-            schema,
-            produce_one_row: false,
-        });
+        return Ok(LogicalPlan::empty(schema));
     }
     let mut aggs = vec![summary_agg(
         AggFunc::Count,

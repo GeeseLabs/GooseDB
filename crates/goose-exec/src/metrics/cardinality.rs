@@ -106,16 +106,35 @@ impl CardinalityProfile {
             L::Aggregate { .. } => K::HashAgg(ProfileHashAggMode::Single),
             L::Join { .. } => K::HashJoin,
             L::AsofJoin { .. } => K::AsofJoin,
-            L::TopN { .. } => K::TopN,
             L::Sort { .. } => K::Sort,
+            L::Limit {
+                input,
+                skip: 0,
+                fetch: Some(fetch),
+            } if matches!(
+                input.as_ref(),
+                L::Sort { input: source, exprs }
+                    if *fetch > 0
+                        || exprs.iter().all(|s| {
+                            goose_function::expr_is_infallible(&s.expr, Some(&source.schema_ref()))
+                        })
+            ) =>
+            {
+                K::TopN
+            }
             L::Limit { .. } => K::Limit,
             L::Distinct { .. } => K::Distinct { partial: false },
             L::Window { .. } => K::Window,
             L::Unnest { .. } => K::Unnest,
             L::Expand { .. } => K::Expand,
             L::Union { .. } => K::Union,
-            L::Values { .. } => K::Values,
-            L::EmptyRelation { .. } => K::EmptyRelation,
+            L::Values { rows, schema } => {
+                if rows.is_empty() || (rows.len() == 1 && schema.is_empty()) {
+                    K::EmptyRelation
+                } else {
+                    K::Values
+                }
+            }
             L::SetOperation { op, .. } => match op {
                 goose_ir::SetOp::Intersect => K::Intersect,
                 goose_ir::SetOp::Except => K::Except,
@@ -136,7 +155,15 @@ impl CardinalityProfile {
                 .join(", ")
         }
         let detail = match p {
-            L::Sort { exprs, .. } | L::TopN { exprs, .. } => {
+            L::Sort { exprs, .. } => format!("order by {}", expressions(exprs)),
+            L::Limit {
+                input,
+                skip: 0,
+                fetch: Some(_),
+            } if matches!(key.0, K::TopN) => {
+                let L::Sort { exprs, .. } = input.as_ref() else {
+                    unreachable!("K::TopN requires a Sort child")
+                };
                 format!("order by {}", expressions(exprs))
             }
             L::Aggregate { group_exprs, .. } if !group_exprs.is_empty() => {

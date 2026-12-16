@@ -116,9 +116,7 @@ fn reads_rows_fallibly(plan: &LogicalPlan) -> bool {
                     || on.iter().any(|(l, r)| fallible(l) || fallible(r))
                     || filter.as_ref().is_some_and(fallible)
             }
-            LogicalPlan::Sort { exprs, .. } | LogicalPlan::TopN { exprs, .. } => {
-                exprs.iter().any(|key| fallible(&key.expr))
-            }
+            LogicalPlan::Sort { exprs, .. } => exprs.iter().any(|key| fallible(&key.expr)),
             LogicalPlan::TableScan(spec) => spec.filters.iter().any(fallible),
             LogicalPlan::Window { window_exprs, .. } => window_exprs
                 .iter()
@@ -267,10 +265,7 @@ impl Rewrite {
             // This also prevents eager computation of fallible build-side join keys.
             if matches!(
                 node,
-                LogicalPlan::TableScan(_)
-                    | LogicalPlan::CteRef { .. }
-                    | LogicalPlan::Values { .. }
-                    | LogicalPlan::EmptyRelation { .. }
+                LogicalPlan::TableScan(_) | LogicalPlan::CteRef { .. } | LogicalPlan::Values { .. }
             ) {
                 return Ok(Transformed::yes(LogicalPlan::Join {
                     left: Box::new(node),
@@ -293,7 +288,7 @@ impl Rewrite {
                 | LogicalPlan::Window { input, .. }
                 | LogicalPlan::Unnest { input, .. }
                 | LogicalPlan::Expand { input, .. } => input,
-                LogicalPlan::Sort { exprs, input } | LogicalPlan::TopN { exprs, input, .. }
+                LogicalPlan::Sort { exprs, input }
                     if exprs.iter().any(|s| !s.expr.is_infallible()) =>
                 {
                     input

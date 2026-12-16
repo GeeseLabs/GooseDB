@@ -153,10 +153,7 @@ mod tests {
 
     #[test]
     fn global_aggregate_admission_tracks_growing_state() {
-        let input = LogicalPlan::EmptyRelation {
-            schema: goose_ir::Schema::empty(),
-            produce_one_row: false,
-        };
+        let input = LogicalPlan::empty(goose_ir::Schema::empty());
         let aggregate = |func, distinct| LogicalPlan::Aggregate {
             input: Box::new(input.clone()),
             default_groups: Vec::new(),

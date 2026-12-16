@@ -15,6 +15,7 @@
 //! Positive and negative transform-trace snapshot tests, `why-not` diagnostics,
 //! per-pass verification linkage, and `WithCtes` algebraic facts rendering.
 
+use goose_ir::BinaryOp;
 use goose_ir::ColumnId;
 use goose_ir::CteDef;
 use goose_ir::DataType;
@@ -24,7 +25,9 @@ use goose_ir::IrError;
 use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
+use goose_ir::SortExpr;
 use goose_ir::TableScanSpec;
+use goose_ir::binary;
 use goose_ir::col_with_id;
 use goose_ir::lit;
 use goose_optimizer::Optimizer;
@@ -555,7 +558,7 @@ fn negative_guard_same_name_distinct_column_ids_left_join_snapshot() {
     // b.v#4 IS NULL must NOT be folded to false using a.v#2's non-nullability despite identical
     // name "v".
     assert!(
-        !matches!(result.plan, LogicalPlan::EmptyRelation { .. }),
+        !result.plan.is_empty_values(),
         "must not confuse b.v#4 with non-null a.v#2:\n{}",
         result.plan.display_tree()
     );
@@ -564,6 +567,160 @@ fn negative_guard_same_name_distinct_column_ids_left_join_snapshot() {
     assert!(rendered.contains("JoinReductions (unchanged) -- why-not:"));
     insta::assert_snapshot!(
         "negative_guard_same_name_distinct_column_ids_left_join",
+        rendered
+    );
+}
+
+#[test]
+fn positive_ordered_limit_union_pushdown_and_empty_values_collapse() {
+    let live_a = bound_scan(
+        "live_a",
+        &[
+            (1, "k", DataType::Int64, false),
+            (2, "v", DataType::Int64, true),
+        ],
+    );
+    let live_b = bound_scan(
+        "live_b",
+        &[
+            (3, "k", DataType::Int64, false),
+            (4, "v", DataType::Int64, true),
+        ],
+    );
+    let dead_c = bound_scan(
+        "dead_c",
+        &[
+            (5, "k", DataType::Int64, false),
+            (6, "v", DataType::Int64, true),
+        ],
+    );
+    let c_k = col_with_id(ColumnId(5), None, "k", DataType::Int64);
+    let dead_branch = LogicalPlan::Filter {
+        input: Box::new(dead_c),
+        predicate: c_k.clone().gt(lit(10_i64)).and(c_k.lt(lit(5_i64))),
+    };
+
+    let union_schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, false).with_id(ColumnId(7)),
+        Field::new("v", DataType::Int64, true).with_id(ColumnId(8)),
+    ]);
+    let u_k = col_with_id(ColumnId(7), None, "k", DataType::Int64);
+    let union = LogicalPlan::Union {
+        inputs: vec![live_a, live_b, dead_branch],
+        schema: union_schema,
+        all: true,
+    };
+    let sorted = LogicalPlan::Sort {
+        input: Box::new(union),
+        exprs: vec![SortExpr::new(u_k.clone(), false, true)],
+    };
+    let projected = LogicalPlan::Project {
+        input: Box::new(sorted),
+        exprs: vec![u_k],
+        schema: Schema::new(vec![
+            Field::new("k", DataType::Int64, false).with_id(ColumnId(9)),
+        ]),
+    };
+    let plan = LogicalPlan::Limit {
+        input: Box::new(projected),
+        skip: 0,
+        fetch: Some(5),
+    };
+
+    let options = TraceOptions::default().with_facts(true).with_verify(true);
+    let result = Optimizer::new()
+        .optimize_with_trace_options(plan, None, &options)
+        .unwrap();
+    assert!(!result.has_verify_errors(), "unexpected verify failure");
+
+    let mut branch_ordered_limits = 0usize;
+    result
+        .plan
+        .try_visit(&mut |p| {
+            if let LogicalPlan::Limit {
+                input,
+                skip: 0,
+                fetch: Some(5),
+            } = p
+                && let LogicalPlan::Sort { input: src, .. } = input.as_ref()
+                && matches!(src.as_ref(), LogicalPlan::TableScan(_))
+            {
+                branch_ordered_limits += 1;
+            }
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+    assert_eq!(
+        branch_ordered_limits,
+        2,
+        "expected pushed Limit(Sort) on both surviving UnionAll branches:\n{}",
+        result.plan.display_tree()
+    );
+
+    let rendered = result.render_trace(&options);
+    insta::assert_snapshot!(
+        "positive_ordered_limit_union_pushdown_and_empty_values_collapse",
+        rendered
+    );
+}
+
+#[test]
+fn negative_guard_fallible_zero_limit_sort_blocks_pushdown() {
+    let a = bound_scan("a", &[(1, "k", DataType::Int64, false)]);
+    let b = bound_scan("b", &[(2, "k", DataType::Int64, false)]);
+    let union_schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, false).with_id(ColumnId(3)),
+    ]);
+    let u_k = col_with_id(ColumnId(3), None, "k", DataType::Int64);
+    let union = LogicalPlan::Union {
+        inputs: vec![a, b],
+        schema: union_schema,
+        all: true,
+    };
+    let sorted = LogicalPlan::Sort {
+        input: Box::new(union),
+        exprs: vec![SortExpr::new(
+            binary(lit(1_i64), BinaryOp::Div, u_k),
+            true,
+            false,
+        )],
+    };
+    let plan = LogicalPlan::Limit {
+        input: Box::new(sorted),
+        skip: 0,
+        fetch: Some(0),
+    };
+
+    let options = TraceOptions::default()
+        .with_facts(true)
+        .with_verify(true)
+        .with_why_not("LimitPushdown");
+    let result = Optimizer::new()
+        .optimize_with_trace_options(plan, None, &options)
+        .unwrap();
+    assert!(!result.has_verify_errors(), "unexpected verify failure");
+
+    let mut limit_count = 0usize;
+    result
+        .plan
+        .try_visit(&mut |p| {
+            if matches!(p, LogicalPlan::Limit { .. }) {
+                limit_count += 1;
+            }
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+    assert_eq!(
+        limit_count,
+        1,
+        "fallible LIMIT 0 over Sort must not push Limit into UnionAll branches:\n{}",
+        result.plan.display_tree()
+    );
+
+    let rendered = result.render_trace(&options);
+    assert!(rendered.contains("LimitPushdown (unchanged) -- why-not:"));
+    insta::assert_snapshot!(
+        "negative_guard_fallible_zero_limit_sort_blocks_pushdown",
         rendered
     );
 }

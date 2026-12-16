@@ -1606,7 +1606,7 @@ fn reserve_set_copies(plan: &LogicalPlan, remaining: &mut usize) -> Result<(), (
             *remaining = remaining.checked_sub(inputs.len()).ok_or(())?;
         }
         LogicalPlan::WithCtes { body, .. } => return reserve_set_copies(body, remaining),
-        LogicalPlan::Limit { .. } | LogicalPlan::TopN { .. } | LogicalPlan::Sink { .. } => {
+        LogicalPlan::Limit { .. } | LogicalPlan::Sink { .. } => {
             return Ok(());
         }
         _ => {}
@@ -1724,13 +1724,7 @@ fn push_filter_through(
                 if projections.iter().all(dead) {
                     if child_safe && allow_inverse {
                         analysis.forget_subtree(child);
-                        return Ok((
-                            Transformed::yes(LogicalPlan::EmptyRelation {
-                                produce_one_row: false,
-                                schema: schema.clone(),
-                            }),
-                            None,
-                        ));
+                        return Ok((Transformed::yes(LogicalPlan::empty(schema.clone())), None));
                     }
                 } else {
                     projections.retain(|row| !dead(row));
@@ -4853,11 +4847,16 @@ mod tests {
                 .or(col("l").eq(lit(2i64)).and(col("r").eq(lit(2i64)))),
         };
         let (cj_out, _) = PredicatePushdown.optimize(cj_filter).unwrap();
-        let has_empty = matches!(cj_out, LogicalPlan::EmptyRelation { .. })
-            || format!("{cj_out}").contains("EmptyRelation");
+        let mut has_empty = false;
+        cj_out
+            .try_visit(&mut |p| {
+                has_empty |= p.is_empty_values();
+                Ok::<_, ()>(())
+            })
+            .unwrap();
         assert!(
             !has_empty,
-            "fallible Expand under CrossJoin must never collapse to EmptyRelation: {cj_out}"
+            "fallible Expand under CrossJoin must never collapse to empty Values: {cj_out}"
         );
 
         // 5b. Discarded expression subqueries (`TRUE OR EXISTS(<safe Sort chain>)`) must never
@@ -4931,11 +4930,16 @@ mod tests {
                 ),
         };
         let (cj_sub_out, _) = PredicatePushdown.optimize(cj_sub_filter).unwrap();
-        let has_empty_sub = matches!(cj_sub_out, LogicalPlan::EmptyRelation { .. })
-            || format!("{cj_sub_out}").contains("EmptyRelation");
+        let mut has_empty_sub = false;
+        cj_sub_out
+            .try_visit(&mut |p| {
+                has_empty_sub |= p.is_empty_values();
+                Ok::<_, ()>(())
+            })
+            .unwrap();
         assert!(
             !has_empty_sub,
-            "folded EXISTS subquery must never authorize EmptyRelation on fallible Expand: {cj_sub_out}"
+            "folded EXISTS subquery must never authorize empty Values on fallible Expand: {cj_sub_out}"
         );
 
         // 5c. Alternating Project + Distinct chain forwards `known_child_nodes` linearly.
@@ -5242,14 +5246,17 @@ mod tests {
                     fetch: Some(10),
                 }
             } else {
-                LogicalPlan::TopN {
-                    input: Box::new(deep_topn),
-                    exprs: vec![goose_ir::SortExpr {
-                        expr: col_typed(None, "x", DataType::Int64),
-                        asc: true,
-                        nulls_first: false,
-                    }],
-                    fetch: 10,
+                LogicalPlan::Limit {
+                    input: Box::new(LogicalPlan::Sort {
+                        input: Box::new(deep_topn),
+                        exprs: vec![goose_ir::SortExpr {
+                            expr: col_typed(None, "x", DataType::Int64),
+                            asc: true,
+                            nulls_first: false,
+                        }],
+                    }),
+                    skip: 0,
+                    fetch: Some(10),
                 }
             };
         }
@@ -5282,8 +5289,8 @@ mod tests {
         let (_, topn_changed) = PredicatePushdown.optimize(deep_topn_plan).unwrap();
         let (_, topn_props_nodes, topn_slots) = offset::test_counters();
         assert!(
-            topn_changed && topn_props_nodes <= 120 && topn_slots <= 120,
-            "5 conjuncts over 100 stacked Limit/TopN must derive properties once ({topn_props_nodes} nodes)"
+            topn_changed && topn_props_nodes <= 165 && topn_slots <= 165,
+            "5 conjuncts over 100 stacked Limit / Limit(Sort) layers must derive properties once ({topn_props_nodes} nodes)"
         );
 
         // 11. 50-deep left-deep chain of fallible cross joins with `t0.x0 + 1 = t1.x1` must cache

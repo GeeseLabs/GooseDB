@@ -510,20 +510,14 @@ fn advisory_filters_and_malformed_expand() {
         ScalarValue::Null(DataType::Null),
     ] {
         let expand = LogicalPlan::Expand {
-            input: Box::new(LogicalPlan::EmptyRelation {
-                produce_one_row: true,
-                schema: Schema::empty(),
-            }),
+            input: Box::new(LogicalPlan::one_row()),
             projections: vec![vec![lit(v.clone())]],
             schema: schema.clone(),
         };
         compare(&ctx, filter(expand, col("k").eq(lit(1i64))), true);
         // Contradiction detected only by EquivalencePropagation must not collapse malformed Expand.
         let malformed_cycle = LogicalPlan::Expand {
-            input: Box::new(LogicalPlan::EmptyRelation {
-                produce_one_row: true,
-                schema: Schema::empty(),
-            }),
+            input: Box::new(LogicalPlan::one_row()),
             projections: vec![vec![lit(v), lit(1i64)]],
             schema: schema2.clone(),
         };
@@ -546,10 +540,7 @@ fn common_expand_preserves_signed_zero_in_values_and_project_literals() {
         let expand = |v: f64| {
             let input = if projected {
                 LogicalPlan::Project {
-                    input: Box::new(LogicalPlan::EmptyRelation {
-                        produce_one_row: true,
-                        schema: Schema::empty(),
-                    }),
+                    input: Box::new(LogicalPlan::one_row()),
                     exprs: vec![lit(v)],
                     schema: schema.clone(),
                 }
@@ -848,10 +839,7 @@ fn qualified_pair(first: &str, second: &str) -> Schema {
 
 fn compare_scalar_expand(exprs: [Expr; 2], data_type: DataType, expected: [&str; 2]) {
     let ctx = Catalog::default();
-    let input = Box::new(LogicalPlan::EmptyRelation {
-        produce_one_row: true,
-        schema: Schema::empty(),
-    });
+    let input = Box::new(LogicalPlan::one_row());
     let schema = Schema::new(
         ["a", "b"]
             .map(|name| Field::new(name, data_type.clone(), true))
@@ -964,10 +952,7 @@ fn exists_ignores_duplicate_unused_input_names() {
         schema: Schema::new(vec![Field::new("one", DataType::Int64, false)]),
     };
     let plan = LogicalPlan::Project {
-        input: Box::new(LogicalPlan::EmptyRelation {
-            produce_one_row: true,
-            schema: Schema::empty(),
-        }),
+        input: Box::new(LogicalPlan::one_row()),
         exprs: vec![Expr::Exists {
             subquery: Box::new(inner),
             negated: false,

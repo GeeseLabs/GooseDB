@@ -91,15 +91,6 @@ pub fn eval_oracle(
             Ok(rows)
         }
         LogicalPlan::Values { rows, .. } => Ok(rows.clone()),
-        LogicalPlan::EmptyRelation {
-            produce_one_row, ..
-        } => {
-            if *produce_one_row {
-                Ok(vec![vec![]])
-            } else {
-                Ok(vec![])
-            }
-        }
         LogicalPlan::Unnest {
             outer_on,
             input,
@@ -511,17 +502,6 @@ pub fn eval_oracle(
             let schema = input.schema();
             let rows = eval_oracle(input, ctx)?;
             sort_oracle_rows(ctx, rows, &schema, exprs)
-        }
-        LogicalPlan::TopN {
-            input,
-            exprs,
-            fetch,
-        } => {
-            let schema = input.schema();
-            let rows = eval_oracle(input, ctx)?;
-            let mut sorted = sort_oracle_rows(ctx, rows, &schema, exprs)?;
-            sorted.truncate(*fetch);
-            Ok(sorted)
         }
         LogicalPlan::Limit { input, skip, fetch } => {
             let rows = eval_oracle(input, ctx)?;

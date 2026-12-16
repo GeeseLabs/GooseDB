@@ -168,12 +168,12 @@ pub fn queries(direction: &str, rng: &mut SplitMixRng) -> Vec<String> {
         "aggregate_window" => vec![
             format!("SELECT * FROM (SELECT SUM(v) AS s FROM t0 WHERE k={k}) a CROSS JOIN (SELECT COUNT(*) AS c FROM t0 WHERE v>{n}) b"),
             format!("SELECT k,id FROM (SELECT k,id,ROW_NUMBER() OVER (PARTITION BY k ORDER BY id) AS rn FROM t0) w WHERE rn<={n}"),
-            format!("SELECT k,COUNT(DISTINCT v) AS c FROM t0 GROUP BY k HAVING COUNT(*)>0 ORDER BY c DESC,k NULLS LAST LIMIT {n}"),
+            format!("SELECT k FROM (SELECT k,COUNT(DISTINCT v) AS c FROM t0 GROUP BY k HAVING COUNT(*)>0 ORDER BY c DESC,k NULLS LAST) s LIMIT {n}"),
         ],
         "sets_ctes" => vec![
             format!("WITH x AS (SELECT k,v FROM t0 WHERE v>0) SELECT k FROM x {op} SELECT k FROM t1 WHERE v<{n}"),
             format!("WITH x AS MATERIALIZED (SELECT k,v FROM t0) SELECT k FROM x WHERE v={k} UNION ALL SELECT k FROM x WHERE v={n}"),
-            format!("SELECT k FROM (SELECT k FROM t0 {op} SELECT k FROM t1) s ORDER BY k NULLS LAST LIMIT {n}"),
+            format!("SELECT k FROM (SELECT k FROM t0 UNION ALL SELECT k FROM t1) s ORDER BY k NULLS LAST LIMIT {n}"),
             format!("SELECT k,COUNT(*) FROM t0 WHERE v>{k} GROUP BY k UNION ALL SELECT k,COUNT(*) FROM t0 WHERE v>{k} GROUP BY k"),
         ],
         "predicates" => vec![
