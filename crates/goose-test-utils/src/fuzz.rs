@@ -22,7 +22,7 @@
 
 pub mod arrow_ffi;
 pub mod goose_file;
-mod mutate;
+pub(crate) mod mutate;
 pub mod sql;
 pub mod variant;
 pub mod wire;

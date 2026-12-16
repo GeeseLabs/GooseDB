@@ -20,7 +20,7 @@ use std::panic::catch_unwind;
 use std::panic::resume_unwind;
 
 /// Largest mutated input; keeps one smoke case cheap even after repeated insertions.
-const MAX_INPUT_BYTES: usize = 1 << 16;
+pub const MAX_INPUT_BYTES: usize = 1 << 16;
 /// Little-endian words that commonly sit on length, offset, and sign boundaries.
 const BOUNDARY_WORDS: [u32; 9] = [
     0,
@@ -154,33 +154,5 @@ pub fn smoke(seed: u64, iterations: usize, corpus: &[Vec<u8>], mut fuzz_once: im
         };
         mutator.mutate(&mut input, corpus);
         run(corpus.len() + case, &input);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mutations_are_deterministic_and_bounded() {
-        let corpus = vec![b"SELECT 1".to_vec(), vec![0; 32]];
-        let mut first = Vec::new();
-        let mut second = Vec::new();
-        smoke(7, 200, &corpus, |input| first.push(input.to_vec()));
-        smoke(7, 200, &corpus, |input| second.push(input.to_vec()));
-        assert_eq!(first, second);
-        assert_eq!(first.len(), 202);
-        assert!(first.iter().all(|input| input.len() <= MAX_INPUT_BYTES));
-        assert!(first.iter().skip(2).any(|input| !corpus.contains(input)));
-    }
-
-    #[test]
-    fn panics_report_the_failing_input() {
-        let err = catch_unwind(|| smoke(1, 0, &[vec![0xAB]], |_| panic!("boom"))).unwrap_err();
-        let message = err.downcast_ref::<String>().unwrap();
-        assert!(
-            message.contains("boom") && message.ends_with("input: ab"),
-            "{message}"
-        );
     }
 }

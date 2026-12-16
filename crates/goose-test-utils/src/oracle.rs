@@ -13,7 +13,7 @@
 // limitations under the License.
 
 mod aggregate;
-mod scalar_ref;
+pub(crate) mod scalar_ref;
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -1180,7 +1180,7 @@ fn scalar_round(
         .map_err(TestUtilError::from_ir)
 }
 
-fn scalar_kernel_function(
+pub(crate) fn scalar_kernel_function(
     func: ScalarFunc,
     values: &[ScalarValue],
     target: &DataType,

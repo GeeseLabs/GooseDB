@@ -33,9 +33,6 @@ use goose_ir::ScalarValue;
 
 use crate::TestUtilError;
 
-#[cfg(test)]
-mod tests;
-
 type Reference = exn::Result<Option<ScalarValue>, TestUtilError>;
 
 /// Largest string, in bytes, that a scalar function may produce.
@@ -76,7 +73,7 @@ pub(super) fn cast(
         .unwrap_or_else(|| value.cast_to(target).map_err(TestUtilError::from_ir))
 }
 
-fn reference_cast(
+pub fn reference_cast(
     value: &ScalarValue,
     target: &DataType,
 ) -> Option<exn::Result<ScalarValue, TestUtilError>> {
@@ -334,7 +331,7 @@ fn float_math(func: ScalarFunc, values: &[ScalarValue], target: &DataType) -> Re
 /// `0.0`. Integers and decimals compare exactly with each other and with floats, except that
 /// a decimal compares with a float as the nearest double. A date is midnight of its day when
 /// compared with a timestamp. `None` for pairs that are not modeled.
-fn compare(a: &ScalarValue, b: &ScalarValue) -> Option<Ordering> {
+pub fn compare(a: &ScalarValue, b: &ScalarValue) -> Option<Ordering> {
     use ScalarValue as V;
     Some(match (a, b) {
         (V::Boolean(x), V::Boolean(y)) => x.cmp(y),
@@ -772,7 +769,7 @@ fn month_days(year: i64, month: u32) -> i64 {
 
 /// Converts days since 1970-01-01 to `(year, month, day)` by skipping whole 400-year cycles
 /// and then walking years and months.
-fn civil(days: i64) -> (i64, u32, u32) {
+pub fn civil(days: i64) -> (i64, u32, u32) {
     let mut year = 1970 + 400 * days.div_euclid(DAYS_PER_400_YEARS);
     let mut rest = days.rem_euclid(DAYS_PER_400_YEARS);
     while rest >= year_days(year) {
@@ -788,7 +785,7 @@ fn civil(days: i64) -> (i64, u32, u32) {
 }
 
 /// Inverse of [`civil`] for a valid date.
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+pub fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let cycles = (year - 1970).div_euclid(400);
     let mut days = cycles * DAYS_PER_400_YEARS;
     for y in 1970 + 400 * cycles..year {

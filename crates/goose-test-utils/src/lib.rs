@@ -43,3 +43,7 @@ pub use oracle::eval_oracle;
 pub use oracle::eval_oracle_expr;
 pub use slt::run_slt_file;
 pub use slt::run_slt_str;
+
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub mod test_utils;

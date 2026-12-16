@@ -23,13 +23,12 @@ use goose_ir::Expr;
 use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
 use goose_ir::scalar_fn;
+use goose_test_utils::test_utils::civil;
+use goose_test_utils::test_utils::compare;
+use goose_test_utils::test_utils::days_from_civil;
+use goose_test_utils::test_utils::reference_cast;
+use goose_test_utils::test_utils::scalar_kernel_function;
 use goose_vector::Vector;
-
-use super::civil;
-use super::compare;
-use super::days_from_civil;
-use super::reference_cast;
-use crate::oracle::scalar_kernel_function;
 
 type Outcome = Result<ScalarValue, ErrorCode>;
 
@@ -1054,7 +1053,7 @@ fn binder_argument_types_of_modeled_functions_have_a_reference() {
                 .collect();
             let values: Vec<ScalarValue> = args
                 .iter()
-                .map(|arg| crate::oracle::eval_oracle_expr(arg, &schema, &row).unwrap())
+                .map(|arg| goose_test_utils::eval_oracle_expr(arg, &schema, &row).unwrap())
                 .collect();
             let types: Vec<DataType> = values.iter().map(ScalarValue::data_type).collect();
             let data_type = &if *data_type == DataType::Null {
