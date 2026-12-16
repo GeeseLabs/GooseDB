@@ -990,17 +990,6 @@ impl SessionContext {
         self.apply_workspace(&spec, posture)
     }
 
-    #[cfg(test)]
-    pub(crate) fn edit_workspace(&mut self, text: &str) -> exn::Result<(), DataFrameError> {
-        self.apply_workspace_text(
-            text,
-            if self.restricted_runtime {
-                goose_io::workspace::TrustPosture::RemoteUntrusted
-            } else {
-                goose_io::workspace::TrustPosture::TrustedHost
-            },
-        )
-    }
     fn retains_mount(&self, name: &str, runtime: &RuntimeContext) -> bool {
         self.runtime.name_parts(name) == runtime.name_parts(name)
     }
@@ -1175,5 +1164,25 @@ pub(super) fn rows_batch(
     super::metadata::row_vector_from_columns(schema, &columns, num_rows)
 }
 
-#[cfg(test)]
-mod tests;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+impl SessionContext {
+    pub fn mount_credentials_for_test(
+        &self,
+        mount: &goose_io::mounts::MountSpec,
+        location: &str,
+    ) -> exn::Result<goose_io::credentials::StorageCredentials, goose_io::IoError> {
+        self.mount_credentials(mount, location)
+    }
+
+    pub fn set_scan_byte_budget_for_test(&mut self, budget: goose_vector::ScanByteBudget) {
+        self.config.scan_byte_budget = budget;
+    }
+
+    pub fn workspace_budget_for_test(
+        &self,
+        limits: &goose_io::workspace::WorkspaceLimits,
+    ) -> exn::Result<goose_vector::ScanByteBudget, DataFrameError> {
+        self.workspace_budget(limits, None, None)
+    }
+}

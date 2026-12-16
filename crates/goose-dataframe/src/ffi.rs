@@ -23,6 +23,7 @@ use std::ffi::c_char;
 use std::ffi::c_int;
 use std::ptr;
 use std::sync::Arc;
+use std::thread::LocalKey;
 
 use goose_io::arrow_ffi::catch_ffi_panic;
 use parking_lot::Mutex;
@@ -90,23 +91,49 @@ thread_local! {
 fn diagnostic(s: &str) -> CString {
     CString::new(s.replace('\0', " ")).expect("NUL bytes replaced")
 }
-fn thread_error(value: Option<CString>) -> *const c_char {
-    ERROR
-        .try_with(|cell| {
-            let mut slot = cell.borrow_mut();
-            *slot = value;
-            slot.as_ref().map_or(ptr::null(), |v| v.as_ptr())
-        })
-        .unwrap_or(ptr::null())
+fn store_thread_cstring(
+    key: &'static LocalKey<RefCell<Option<CString>>>,
+    value: Option<CString>,
+) -> *const c_char {
+    key.try_with(|cell| {
+        let mut slot = cell.borrow_mut();
+        *slot = value;
+        slot.as_ref().map_or(ptr::null(), |v| v.as_ptr())
+    })
+    .unwrap_or(ptr::null())
 }
-fn thread_error_json(value: Option<CString>) -> *const c_char {
-    ERROR_JSON
-        .try_with(|cell| {
-            let mut slot = cell.borrow_mut();
-            *slot = value;
-            slot.as_ref().map_or(ptr::null(), |v| v.as_ptr())
-        })
-        .unwrap_or(ptr::null())
+
+/// # Safety
+/// `handle` must be null or an owned boxed handle being closed once, outside concurrent calls.
+unsafe fn close_handle<T>(handle: *mut T) {
+    if !handle.is_null() {
+        catch_ffi_panic(
+            || {
+                // SAFETY: The caller transfers this open box back to the library.
+                drop(unsafe { Box::from_raw(handle) });
+            },
+            |_| (),
+        );
+    }
+}
+
+/// # Safety
+/// `session` must be null or a live handle.
+unsafe fn session_error_slot(
+    session: *const GooseSession,
+    key: &'static LocalKey<RefCell<Option<CString>>>,
+    slot: impl FnOnce(&GooseSession) -> Option<CString>,
+) -> *const c_char {
+    catch_ffi_panic(
+        || {
+            // SAFETY: The caller retains the session while obtaining the error snapshot.
+            let Some(s) = (unsafe { session.as_ref() }) else {
+                return ptr::null();
+            };
+            store_thread_cstring(key, slot(s))
+        },
+        |_| ptr::null(),
+    )
 }
 fn memory_limit(value: u64) -> exn::Result<Option<usize>, DataFrameError> {
     if value == 0 {
@@ -224,7 +251,7 @@ unsafe fn open_handle<T>(
         Err(e) => (ptr::null_mut(), Some(e)),
     };
     let text = catch_ffi_panic(
-        || thread_error(message),
+        || store_thread_cstring(&ERROR, message),
         |_| c"Error reporting unavailable".as_ptr(),
     );
     if !out_error.is_null() {
@@ -300,15 +327,8 @@ pub unsafe extern "C" fn goose_db_open(
 /// db must be null or an open handle being closed exactly once, outside concurrent calls.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn goose_db_close(db: *mut GooseDatabase) {
-    if !db.is_null() {
-        catch_ffi_panic(
-            || {
-                // SAFETY: The caller transfers this open box back to the library.
-                drop(unsafe { Box::from_raw(db) });
-            },
-            |_| (),
-        );
-    }
+    // SAFETY: Caller upholds the single-close contract documented above.
+    unsafe { close_handle(db) };
 }
 
 /// # Safety
@@ -346,15 +366,8 @@ pub unsafe extern "C" fn goose_session_open(
 /// session must be null or an owned handle being closed once, outside concurrent calls.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn goose_session_close(session: *mut GooseSession) {
-    if !session.is_null() {
-        catch_ffi_panic(
-            || {
-                // SAFETY: The caller transfers ownership of the boxed handle.
-                drop(unsafe { Box::from_raw(session) });
-            },
-            |_| (),
-        );
-    }
+    // SAFETY: Caller upholds the single-close contract documented above.
+    unsafe { close_handle(session) };
 }
 
 /// # Safety
@@ -521,16 +534,8 @@ pub unsafe extern "C" fn goose_session_progress(
 /// session must be null or a live handle. The returned text is thread-local.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn goose_session_last_error(session: *const GooseSession) -> *const c_char {
-    catch_ffi_panic(
-        || {
-            // SAFETY: The caller retains the session while obtaining the error snapshot.
-            let Some(s) = (unsafe { session.as_ref() }) else {
-                return ptr::null();
-            };
-            thread_error(s.error.lock().clone())
-        },
-        |_| ptr::null(),
-    )
+    // SAFETY: The caller retains the session while obtaining the error snapshot.
+    unsafe { session_error_slot(session, &ERROR, |s| s.error.lock().clone()) }
 }
 
 /// # Safety
@@ -539,17 +544,38 @@ pub unsafe extern "C" fn goose_session_last_error(session: *const GooseSession) 
 pub unsafe extern "C" fn goose_session_last_error_json(
     session: *const GooseSession,
 ) -> *const c_char {
-    catch_ffi_panic(
-        || {
-            // SAFETY: The caller retains the session while obtaining the error snapshot.
-            let Some(s) = (unsafe { session.as_ref() }) else {
-                return ptr::null();
-            };
-            thread_error_json(s.error_json.lock().clone())
-        },
-        |_| ptr::null(),
-    )
+    // SAFETY: The caller retains the session while obtaining the error snapshot.
+    unsafe { session_error_slot(session, &ERROR_JSON, |s| s.error_json.lock().clone()) }
 }
 
-#[cfg(test)]
-mod tests;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+impl GooseDatabase {
+    pub fn from_database_for_test(db: Arc<Database>) -> Self {
+        Self(db)
+    }
+}
+
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+impl GooseSession {
+    pub fn session_for_test(&self) -> &Session {
+        &self.session
+    }
+}
+
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub const V1_SESSION_OPTIONS_SIZE_FOR_TEST: usize = V1_SESSION_OPTIONS_SIZE;
+
+/// # Safety
+/// Matches [`options`].
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub unsafe fn read_options_for_test<T: Copy>(
+    pointer: *const T,
+    min_size: usize,
+) -> exn::Result<Option<T>, DataFrameError> {
+    // SAFETY: Caller upholds the C options layout contract.
+    unsafe { options(pointer, min_size) }
+}

@@ -371,19 +371,11 @@ pub(crate) fn row_vector_from_columns(
         .map_err(DataFrameError::from_vector)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn partition_flags_use_exact_column_names() {
-        let schema = Schema::new(vec![
-            goose_ir::Field::new("Part", goose_ir::DataType::Int64, false),
-            goose_ir::Field::new("part", goose_ir::DataType::Int64, false),
-        ]);
-        let (batches, _) = describe_fields_batch(&schema, &["Part".to_owned()]).unwrap();
-        let flags = &batches[0].columns[3];
-        assert_eq!(flags.get_scalar(0), ScalarValue::Boolean(true));
-        assert_eq!(flags.get_scalar(1), ScalarValue::Boolean(false));
-    }
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub fn describe_fields_batch_for_test(
+    schema: &Schema,
+    partition_by: &[String],
+) -> exn::Result<(Vec<RowVector>, Schema), DataFrameError> {
+    describe_fields_batch(schema, partition_by)
 }

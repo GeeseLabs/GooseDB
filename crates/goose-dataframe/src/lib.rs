@@ -32,6 +32,12 @@ pub use database::ExecutionProgressSnapshot;
 pub use database::QueryStream;
 pub use database::Session;
 pub use database::SessionOptions;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub use database::bind_params_for_test;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub use stream::RecordBatchStream;
 pub mod error;
 pub mod ffi;
 
@@ -78,11 +84,3 @@ pub use goose_ir::SinkWriteMode;
 pub use goose_ir::VariantValue;
 pub use goose_vector::RowVector;
 pub use goose_vector::Vector;
-
-#[cfg(test)]
-extern crate self as goose_dataframe;
-#[cfg(test)]
-#[path = "../../goose-test-utils/src/sql_fixture.rs"]
-pub mod sql_fixture;
-#[cfg(test)]
-mod tests;

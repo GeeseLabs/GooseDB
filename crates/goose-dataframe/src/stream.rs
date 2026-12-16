@@ -44,7 +44,7 @@ pub(crate) struct PlannedQuery<'a> {
 }
 
 /// Pull-based query result. Dropping the stream cancels any active local producer.
-pub(crate) struct RecordBatchStream {
+pub struct RecordBatchStream {
     schema: Schema,
     batches: RecordBatchSource,
 }
@@ -359,38 +359,19 @@ impl PlannedQuery<'_> {
     }
 }
 
-#[cfg(test)]
-mod distributed_pull_tests {
-    use super::*;
-
-    #[test]
-    fn releases_blocked_root_on_drop_and_preserves_terminal_profile() {
-        for consume_all in [false, true] {
-            let cancelled = Arc::new(AtomicBool::new(false));
-            let schema = Arc::new(Schema::new(Vec::new()));
-            let (started, receiving) = mpsc::channel();
-            let mut stream = RecordBatchStream::distributed(
-                schema.as_ref().clone(),
-                cancelled.clone(),
-                goose_vector::QueryDeadline::default(),
-                move |output| {
-                    output(RowVector::empty(schema.clone())).map_err(DataFrameError::from_exec)?;
-                    started.send(()).unwrap();
-                    output(RowVector::empty(schema)).map_err(DataFrameError::from_exec)?;
-                    Ok(ExecutionProfile::default())
-                },
-            )
-            .unwrap();
-            assert!(stream.next().unwrap().is_ok());
-            receiving.recv_timeout(Duration::from_secs(3)).unwrap();
-            assert!(stream.profile().is_none());
-            if consume_all {
-                assert!(stream.next().unwrap().is_ok());
-                assert!(stream.next().is_none());
-                assert!(stream.profile().is_some());
-            }
-            drop(stream);
-            assert_eq!(cancelled.load(Ordering::Acquire), !consume_all);
-        }
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+impl RecordBatchStream {
+    pub fn distributed_for_test(
+        schema: Schema,
+        cancelled: Arc<AtomicBool>,
+        deadline: goose_vector::QueryDeadline,
+        producer: impl FnOnce(
+            goose_exec::engine::RootOutput,
+        ) -> exn::Result<ExecutionProfile, DataFrameError>
+        + Send
+        + 'static,
+    ) -> exn::Result<Self, DataFrameError> {
+        Self::distributed(schema, cancelled, deadline, producer)
     }
 }

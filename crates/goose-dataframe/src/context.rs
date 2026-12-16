@@ -17,6 +17,12 @@ mod information_schema;
 mod metadata;
 pub mod micro_sample;
 pub mod optimize;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub use metadata::describe_fields_batch_for_test;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub use scan_uri::scan_uri_key_for_test;
 mod registration;
 mod runtime;
 mod sample_load;
@@ -1931,6 +1937,3 @@ pub(super) fn ddl_status_output(msg: &str) -> exn::Result<SqlOutput, DataFrameEr
     let (batches, schema) = build_ddl_status_batch(msg)?;
     Ok(rows_output(batches, schema))
 }
-
-#[cfg(test)]
-mod tests;

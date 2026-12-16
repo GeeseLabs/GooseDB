@@ -659,24 +659,6 @@ impl Drop for RemoteCompactionCleanup<'_> {
     }
 }
 
-/// Executes one immutable compaction plan and commits the outcomes together.
-pub fn execute_data_compaction(
-    plan: &DataCompactionPlan,
-    config: &DataCompactionConfig,
-    worker_addrs: &[String],
-    local_threads: usize,
-    credentials: &StorageCredentials,
-) -> exn::Result<(DataCompactionReport, bool, usize), DistributedError> {
-    execute_data_compaction_with_cancel(
-        plan,
-        config,
-        worker_addrs,
-        local_threads,
-        credentials,
-        None,
-    )
-}
-
 fn execute_data_compaction_with_cancel(
     plan: &DataCompactionPlan,
     config: &DataCompactionConfig,

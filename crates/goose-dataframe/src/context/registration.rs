@@ -764,51 +764,37 @@ pub(super) fn directory_sink_target(
     }))
 }
 
-#[cfg(test)]
-mod revision_tests {
-    use super::*;
-    #[test]
-    fn compacted_storage_history_invalidates_lagging_private_mounts() {
-        let mut shared = SessionContext::new();
-        let mut local = shared.fork();
-        local.register_memory("private", Schema::empty(), vec![]);
-        local
-            .sink_origins
-            .insert("private".into(), SinkOrigin::Mounted("files".into()));
-        local.register_memory("independent", Schema::empty(), vec![]);
-        for i in 0..=MAX_STORAGE_REVISIONS {
-            shared.catalog_changed();
-            shared.storage_revision = shared.catalog_revision;
-            shared
-                .storage_revisions
-                .record(format!("export-{i}"), shared.storage_revision);
-        }
-        assert!(shared.storage_revisions.paths.len() <= MAX_STORAGE_REVISIONS);
-        assert!(shared.storage_revisions.floor > local.storage_revision);
-        local.refresh_shared_catalog(&shared);
-        assert!(!local.catalog.contains_key("private"));
-        assert!(local.catalog.contains_key("independent"));
-        assert_eq!(local.storage_revision, shared.storage_revision);
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+impl SessionContext {
+    pub fn refresh_shared_catalog_for_test(&mut self, shared: &Self) {
+        self.refresh_shared_catalog(shared);
     }
 
-    #[test]
-    fn refreshing_an_unchanged_catalog_keeps_local_shadows_and_reveals_removed_shadows() {
-        let mut baseline = SessionContext::new();
-        baseline.register_memory("t", Schema::empty(), vec![]);
-        let mut local = baseline.fork();
-        let before = local.catalog_revision;
-        local.refresh_shared_catalog(&baseline);
-        assert_eq!(local.catalog_revision, before);
-        local.register_memory("t", Schema::empty(), vec![]);
-        let private = Arc::clone(&local.catalog["t"]);
-        baseline.register_memory("t", Schema::empty(), vec![]);
-        local.refresh_shared_catalog(&baseline);
-        assert!(Arc::ptr_eq(&private, &local.catalog["t"]));
-        local.unregister_table("t");
-        local.refresh_shared_catalog(&baseline);
-        assert!(Arc::ptr_eq(&baseline.catalog["t"], &local.catalog["t"]));
-        baseline.unregister_table("t");
-        local.refresh_shared_catalog(&baseline);
-        assert!(!local.catalog.contains_key("t"));
+    pub fn catalog_revision_for_test(&self) -> u64 {
+        self.catalog_revision
+    }
+
+    pub fn storage_revision_for_test(&self) -> u64 {
+        self.storage_revision
+    }
+
+    pub fn mark_mounted_sink_for_test(&mut self, name: &str, mount: &str) {
+        self.sink_origins
+            .insert(name.to_owned(), SinkOrigin::Mounted(mount.to_owned()));
+    }
+
+    pub fn record_compacted_storage_revisions_for_test(&mut self) -> (usize, usize, u64) {
+        for i in 0..=MAX_STORAGE_REVISIONS {
+            self.catalog_changed();
+            self.storage_revision = self.catalog_revision;
+            self.storage_revisions
+                .record(format!("export-{i}"), self.storage_revision);
+        }
+        (
+            self.storage_revisions.paths.len(),
+            MAX_STORAGE_REVISIONS,
+            self.storage_revisions.floor,
+        )
     }
 }
