@@ -21,6 +21,7 @@ use crate::ScalarValue;
 use crate::Schema;
 use crate::SortExpr;
 use crate::decimal;
+use crate::display::CteLabels;
 use crate::types::OrderedF64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -437,13 +438,16 @@ impl std::fmt::Display for WindowFrameBound {
 }
 impl std::fmt::Display for WindowExpr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        fn list<T: std::fmt::Display>(items: &[T]) -> String {
-            items
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        }
+        self.fmt_with_labels(f, &CteLabels::raw())
+    }
+}
+
+impl WindowExpr {
+    pub(crate) fn fmt_with_labels(
+        &self,
+        f: &mut std::fmt::Formatter<'_>,
+        labels: &CteLabels,
+    ) -> std::fmt::Result {
         let func = match self.func {
             WindowFunc::RowNumber => "ROW_NUMBER",
             WindowFunc::Rank => "RANK",
@@ -461,14 +465,14 @@ impl std::fmt::Display for WindowExpr {
         let args = if self.func == WindowFunc::Count && self.args.is_empty() {
             "*".to_owned()
         } else {
-            list(&self.args)
+            labels.list(&self.args)
         };
         let mut clauses = Vec::new();
         if !self.partition_by.is_empty() {
-            clauses.push(format!("PARTITION BY {}", list(&self.partition_by)));
+            clauses.push(format!("PARTITION BY {}", labels.list(&self.partition_by)));
         }
         if !self.order_by.is_empty() {
-            clauses.push(format!("ORDER BY {}", list(&self.order_by)));
+            clauses.push(format!("ORDER BY {}", labels.sort(&self.order_by)));
         }
         if let Some(frame) = self.frame {
             let units = match frame.units {
@@ -479,7 +483,7 @@ impl std::fmt::Display for WindowExpr {
         }
         write!(f, "{func}({args})")?;
         if let Some(predicate) = &self.filter {
-            write!(f, " FILTER (WHERE {predicate})")?;
+            write!(f, " FILTER (WHERE {})", labels.expr(predicate))?;
         }
         write!(f, " OVER ({})", clauses.join(" "))
     }

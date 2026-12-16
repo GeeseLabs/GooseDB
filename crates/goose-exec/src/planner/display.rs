@@ -14,11 +14,9 @@
 
 //! Physical EXPLAIN output.
 
-use std::fmt::Write as _;
-
-use goose_ir::display::TreePrefix;
-use goose_ir::display::cte_label;
-use goose_ir::display::with_cte_labels;
+use goose_ir::display::CteLabels;
+use goose_ir::display::ExplainFormat;
+use goose_ir::display::ExplainNode;
 use goose_vector::source::PlannedFilePruning;
 
 use super::*;
@@ -72,67 +70,46 @@ impl PhysicalPlan {
     }
 
     pub fn display_tree_with_pruning(&self, pruning: &ScanPruning<'_>) -> String {
-        with_cte_labels(|| {
-            let mut out = String::new();
-            self.fmt_node(TreePrefix::default(), &mut out, pruning);
-            out
-        })
+        self.explain_tree(pruning).render(ExplainFormat::Text)
     }
 
-    fn fmt_node(&self, pad: TreePrefix, out: &mut String, pruning: &ScanPruning<'_>) {
-        match self {
-            PhysicalPlan::Scan { spec } => {
-                let proj = match &spec.projection {
-                    Some(idxs) => {
-                        let names: Vec<&str> = idxs
-                            .iter()
-                            .filter_map(|&i| spec.schema.fields.get(i).map(|f| f.name.as_str()))
-                            .collect();
-                        format!("projection=[{}]", names.join(", "))
-                    }
-                    None => "projection=[*]".to_string(),
-                };
-                let _ = write!(out, "{pad}MorselScanExec: {} {proj}", spec.table_name);
-                if !spec.filters.is_empty() {
-                    let _ = write!(out, ", filters=[{}]", join_display(&spec.filters));
-                }
-                if !spec.key_sets.is_empty() {
-                    let _ = write!(out, ", key_sets={}", spec.key_sets.len());
-                }
-                if let Some(limit) = spec.limit {
-                    let _ = write!(out, ", limit={limit}");
-                }
-                if let Some(Some(counts)) = pruning
+    pub fn explain_tree(&self, pruning: &ScanPruning<'_>) -> ExplainNode {
+        self.fmt_node(&CteLabels::default(), pruning)
+    }
+
+    #[stacksafe::stacksafe]
+    fn fmt_node(&self, labels: &CteLabels, pruning: &ScanPruning<'_>) -> ExplainNode {
+        let mut node = match self {
+            Self::Scan { spec } => {
+                let counts = pruning
                     .tables
                     .get(spec.table_name.as_str())
                     .and_then(|scans| scans.get(spec.filters.as_slice()))
-                {
-                    let _ = write!(
-                        out,
-                        ", planned_pruned_files={}/{}",
-                        counts.pruned_files, counts.total_files
-                    );
-                }
-                out.push('\n');
+                    .copied()
+                    .flatten();
+                ExplainNode::scan("MorselScanExec", spec, labels)
+                    .optional(
+                        "key_sets",
+                        (!spec.key_sets.is_empty()).then_some(spec.key_sets.len()),
+                    )
+                    .optional("limit", spec.limit)
+                    .optional(
+                        "planned_pruned_files",
+                        counts.map(|c| format!("{}/{}", c.pruned_files, c.total_files)),
+                    )
             }
-            PhysicalPlan::OrderedProducer { .. } => {
-                let _ = writeln!(out, "{pad}OrderedProducerExec");
-            }
-            PhysicalPlan::Values { rows, .. } => {
-                let _ = writeln!(out, "{pad}ValuesExec: {} rows", rows.len());
-            }
-            PhysicalPlan::EmptyRelation {
+            Self::OrderedProducer { .. } => ExplainNode::new("OrderedProducerExec"),
+            Self::Values { rows, .. } => ExplainNode::new("ValuesExec").attr("rows", rows.len()),
+            Self::EmptyRelation {
                 produce_one_row, ..
-            } => {
-                let _ = writeln!(out, "{pad}EmptyRelationExec: one_row={produce_one_row}");
+            } => ExplainNode::new("EmptyRelationExec").attr("one_row", produce_one_row),
+            Self::Filter { predicate, .. } => {
+                ExplainNode::new("FilterExec").attr("predicate", predicate)
             }
-            PhysicalPlan::Filter { predicate, .. } => {
-                let _ = writeln!(out, "{pad}FilterExec: {predicate}");
+            Self::Project { exprs, .. } => {
+                ExplainNode::new("ProjectExec").attr("exprs", format!("[{}]", join_display(exprs)))
             }
-            PhysicalPlan::Project { exprs, .. } => {
-                let _ = writeln!(out, "{pad}ProjectExec: [{}]", join_display(exprs));
-            }
-            PhysicalPlan::HashAgg {
+            Self::HashAgg {
                 group_exprs,
                 aggr_exprs,
                 mode,
@@ -146,14 +123,12 @@ impl PhysicalPlan {
                     HashAggMode::Final => "Final",
                     HashAggMode::Single => "Single",
                 };
-                let _ = writeln!(
-                    out,
-                    "{pad}HashAggExec ({label}): keys=[{}], aggs=[{}]",
-                    join_display(group_exprs),
-                    join_display(aggr_exprs)
-                );
+                ExplainNode::new("HashAggExec")
+                    .attr("phase", label)
+                    .attr("keys", format!("[{}]", join_display(group_exprs)))
+                    .attr("aggs", format!("[{}]", join_display(aggr_exprs)))
             }
-            PhysicalPlan::HashJoin {
+            Self::HashJoin {
                 build_side,
                 join_type,
                 on,
@@ -174,35 +149,29 @@ impl PhysicalPlan {
                         format!("{l} {op} {r}")
                     })
                     .collect();
-                let proj_note = match output_projection {
-                    Some((l_idxs, r_idxs)) => {
-                        format!(", pruned_cols=({}+{})", l_idxs.len(), r_idxs.len())
-                    }
-                    None => String::new(),
-                };
                 let side = match build_side {
-                    BuildSide::Right => ", build=right",
+                    BuildSide::Right => "right",
                     BuildSide::Left(LeftBuild::Membership { .. })
                         if *join_type == JoinType::Inner =>
                     {
-                        ", build=right (filtered by grouped probe)"
+                        "right (filtered by grouped probe)"
                     }
-                    BuildSide::Left(LeftBuild::Membership { .. }) => {
-                        ", build=left (membership filter)"
-                    }
-                    BuildSide::Left(LeftBuild::Witness(_)) => ", build=left (witness)",
+                    BuildSide::Left(LeftBuild::Membership { .. }) => "left (membership filter)",
+                    BuildSide::Left(LeftBuild::Witness(_)) => "left (witness)",
                 };
-                let _ = write!(
-                    out,
-                    "{pad}HashJoinExec ({join_type}): on=[{}]",
-                    ons.join(", ")
-                );
-                if let Some(filter) = filter {
-                    let _ = write!(out, ", filter={filter}");
-                }
-                let _ = writeln!(out, "{proj_note}{side}");
+                ExplainNode::new("HashJoinExec")
+                    .attr("join_type", join_type)
+                    .attr("on", format!("[{}]", ons.join(", ")))
+                    .optional("filter", filter.as_ref())
+                    .optional(
+                        "pruned_cols",
+                        output_projection
+                            .as_ref()
+                            .map(|(l, r)| format!("({}+{})", l.len(), r.len())),
+                    )
+                    .attr("build", side)
             }
-            PhysicalPlan::AsofJoin {
+            Self::AsofJoin {
                 join_type,
                 on,
                 left_time,
@@ -214,61 +183,41 @@ impl PhysicalPlan {
                     .iter()
                     .map(|(l, r)| format!("{l} = {r}"))
                     .collect::<Vec<_>>();
-                let _ = writeln!(
-                    out,
-                    "{pad}AsofJoinExec ({join_type:?}): on=[{}], match={left_time} {match_op} {right_time}",
-                    keys.join(", ")
-                );
+                ExplainNode::new("AsofJoinExec")
+                    .attr("join_type", format!("{join_type:?}"))
+                    .attr("on", format!("[{}]", keys.join(", ")))
+                    .attr("match", format!("{left_time} {match_op} {right_time}"))
             }
-            PhysicalPlan::Sort { exprs, .. } => {
-                let _ = writeln!(out, "{pad}SortExec: [{}]", join_display(exprs));
+            Self::Sort { exprs, .. } => {
+                ExplainNode::new("SortExec").attr("exprs", format!("[{}]", join_display(exprs)))
             }
-            PhysicalPlan::TopN { exprs, fetch, .. } => {
-                let _ = writeln!(
-                    out,
-                    "{pad}TopNExec: fetch={fetch}, [{}]",
-                    join_display(exprs)
-                );
+            Self::TopN { exprs, fetch, .. } => ExplainNode::new("TopNExec")
+                .attr("fetch", fetch)
+                .attr("exprs", format!("[{}]", join_display(exprs))),
+            Self::Limit { skip, fetch, .. } => ExplainNode::new("LimitExec")
+                .attr("skip", skip)
+                .optional("fetch", *fetch),
+            Self::Distinct { .. } => ExplainNode::new("DistinctExec"),
+            Self::SetOperation { op, all, .. } => {
+                ExplainNode::new(format!("{op:?}Exec")).attr("all", all)
             }
-            PhysicalPlan::Limit { skip, fetch, .. } => {
-                let _ = write!(out, "{pad}LimitExec: skip={skip}");
-                if let Some(fetch) = fetch {
-                    let _ = write!(out, ", fetch={fetch}");
-                }
-                out.push('\n');
+            Self::Union { .. } => ExplainNode::new("UnionExec"),
+            Self::Exchange { partitioning, .. } => {
+                ExplainNode::new("ShuffleExchangeExec").attr("partitioning", partitioning)
             }
-            PhysicalPlan::Distinct { .. } => {
-                let _ = writeln!(out, "{pad}DistinctExec");
-            }
-            PhysicalPlan::SetOperation { op, all, .. } => {
-                let _ = writeln!(out, "{pad}{op:?}Exec (all={all})");
-            }
-            PhysicalPlan::Union { .. } => {
-                let _ = writeln!(out, "{pad}UnionExec");
-            }
-            PhysicalPlan::Exchange { partitioning, .. } => {
-                let _ = writeln!(out, "{pad}ShuffleExchangeExec: {partitioning}");
-            }
-            PhysicalPlan::Unnest {
+            Self::Unnest {
                 exprs,
                 fields,
                 outer_on,
                 ..
-            } => {
-                let ord = fields
-                    .get(exprs.len())
-                    .map(|f| format!(" WITH ORDINALITY AS {}", f.name))
-                    .unwrap_or_default();
-                let left = outer_on
-                    .as_ref()
-                    .map(|on| format!(" LEFT ON {on}"))
-                    .unwrap_or_default();
-                let _ = writeln!(out, "{pad}UnnestExec: {} arrays{ord}{left}", exprs.len());
+            } => ExplainNode::new("UnnestExec")
+                .attr("arrays", exprs.len())
+                .optional("ordinality", fields.get(exprs.len()).map(|f| &f.name))
+                .optional("outer_on", outer_on.as_ref()),
+            Self::Expand { projections, .. } => {
+                ExplainNode::new("ExpandExec").attr("grouping_sets", projections.len())
             }
-            PhysicalPlan::Expand { projections, .. } => {
-                let _ = writeln!(out, "{pad}ExpandExec: {} grouping sets", projections.len());
-            }
-            PhysicalPlan::Window {
+            Self::Window {
                 window_exprs,
                 partition_limit,
                 partial,
@@ -279,93 +228,49 @@ impl PhysicalPlan {
                     .map(|w| format!("{w} AS {}", w.output_name))
                     .collect::<Vec<_>>()
                     .join(", ");
-                let kind = if *partial {
-                    "WindowExec (Partial)"
-                } else {
-                    "WindowExec"
-                };
-                let _ = write!(out, "{pad}{kind}: [{exprs}]");
-                if let Some(limit) = partition_limit {
-                    let _ = write!(out, ", partition_limit={limit}");
-                }
-                out.push('\n');
+                ExplainNode::new("WindowExec")
+                    .optional("phase", partial.then_some("Partial"))
+                    .attr("exprs", format!("[{exprs}]"))
+                    .optional("partition_limit", *partition_limit)
             }
-            PhysicalPlan::WithCtes { ctes, body } => {
-                let _ = writeln!(out, "{pad}WithCtesExec");
-                let child_pad = pad.child(false);
+            Self::WithCtes { ctes, body } => {
+                let mut node = ExplainNode::new("WithCtesExec");
                 for cte in ctes {
-                    let _ = writeln!(out, "{child_pad}SharedCteExec {}:", cte_label(cte.id));
-                    cte.plan.fmt_node(child_pad.child(true), out, pruning);
+                    node.children.push(
+                        ExplainNode::new("SharedCteExec")
+                            .attr("id", labels.label(cte.id))
+                            .child(cte.plan.fmt_node(labels, pruning)),
+                    );
                 }
-                let child_pad = pad.child(true);
-                let _ = writeln!(out, "{child_pad}Body:");
-                body.fmt_node(child_pad.child(true), out, pruning);
-                return;
+                return node.child(ExplainNode::new("Body").child(body.fmt_node(labels, pruning)));
             }
-            PhysicalPlan::CteRef { id, .. } => {
-                let _ = writeln!(out, "{pad}CteRefExec {}", cte_label(*id));
+            Self::CteRef { id, .. } => ExplainNode::new("CteRefExec").attr("id", labels.label(*id)),
+            Self::ExchangeSource { exchange_id, .. } => {
+                ExplainNode::new("ExchangeSourceExec").attr("id", exchange_id)
             }
-            PhysicalPlan::ExchangeSource { exchange_id, .. } => {
-                let _ = writeln!(out, "{pad}ExchangeSourceExec: id={exchange_id}");
+            Self::Sink { spec, .. } => {
+                let options = &spec.options;
+                ExplainNode::new("SinkExec")
+                    .attr("format", spec.format.as_str())
+                    .attr("mode", spec.write_mode.as_str())
+                    .attr("profile", options.profile.as_str())
+                    .attr("target", &spec.target_path)
+                    .optional("table", spec.table_name.as_ref())
+                    .optional(
+                        "format_version",
+                        (spec.format == SinkFormat::Iceberg)
+                            .then(|| format!("v{}", options.effective_iceberg_format_version())),
+                    )
+                    .sink_options(spec)
+                    .optional(
+                        "format_options",
+                        (!options.format_options.is_empty()).then(|| {
+                            format!("{:?}", options.format_options.keys().collect::<Vec<_>>())
+                        }),
+                    )
             }
-            PhysicalPlan::Sink { spec, .. } => {
-                let mut extras = Vec::new();
-                if let Some(ref tbl) = spec.table_name {
-                    extras.push(format!("table={tbl}"));
-                }
-                if spec.format == SinkFormat::Iceberg {
-                    extras.push(format!(
-                        "format_version=v{}",
-                        spec.options.effective_iceberg_format_version()
-                    ));
-                }
-                if !spec.partition_by.is_empty() {
-                    extras.push(format!("partition_by=[{}]", spec.partition_by.join(", ")));
-                } else if !spec.options.iceberg_partitions.is_empty() {
-                    let entries = spec
-                        .options
-                        .iceberg_partitions
-                        .iter()
-                        .map(|p| {
-                            if p.transform == goose_ir::PartitionTransform::Identity {
-                                p.source_col.clone()
-                            } else {
-                                format!("{}({})", p.transform, p.source_col)
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    extras.push(format!("partition_by=[{entries}]"));
-                }
-                if let Some(ref codec) = spec.options.compression {
-                    extras.push(format!("compression={codec}"));
-                }
-                if !spec.options.format_options.is_empty() {
-                    extras.push(format!(
-                        "format_options={:?}",
-                        spec.options.format_options.keys().collect::<Vec<_>>()
-                    ));
-                }
-                let extra_s = if extras.is_empty() {
-                    String::new()
-                } else {
-                    format!(", {}", extras.join(", "))
-                };
-                let _ = writeln!(
-                    out,
-                    "{pad}SinkExec: format={}, mode={}, profile={}, target='{}'{extra_s}",
-                    spec.format.as_str(),
-                    spec.write_mode.as_str(),
-                    spec.options.profile.as_str(),
-                    spec.target_path
-                );
-            }
-        }
-        let mut remaining = 0usize;
-        self.for_each_child(|_| remaining += 1);
-        self.for_each_child(|child| {
-            remaining -= 1;
-            child.fmt_node(pad.child(remaining == 0), out, pruning);
-        });
+        };
+        self.for_each_child(|child| node.children.push(child.fmt_node(labels, pruning)));
+        node
     }
 }

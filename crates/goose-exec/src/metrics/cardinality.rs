@@ -14,10 +14,11 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::fmt::Write;
 
 use goose_ir::LogicalPlan;
 use goose_ir::StatisticsProvider;
+use goose_ir::display::ExplainFormat;
+use goose_ir::display::ExplainNode;
 use goose_ir::stats::Estimate;
 use goose_ir::stats::cardinality::LogicalCardinalities;
 use goose_ir::stats::cardinality::profile_cardinalities;
@@ -200,32 +201,47 @@ impl CardinalityProfile {
     }
 
     pub fn format_with_search(
-        mut self,
+        self,
         profile: &ExecutionProfile,
         verbose: bool,
         pruning: &ScanPruning<'_>,
         write_search: impl FnOnce(&mut String, &HashMap<String, Option<usize>>),
     ) -> String {
+        self.explain_tree(profile, verbose, ExplainFormat::Text, pruning, write_search)
+            .render(ExplainFormat::Text)
+    }
+
+    pub fn explain_tree(
+        mut self,
+        profile: &ExecutionProfile,
+        verbose: bool,
+        format: ExplainFormat,
+        pruning: &ScanPruning<'_>,
+        write_search: impl FnOnce(&mut String, &HashMap<String, Option<usize>>),
+    ) -> ExplainNode {
         let (summary, by_node) = self.assess(profile, pruning);
         let mut scans = HashMap::new();
-        let mut out = super::analysis_tree::render(profile, &by_node, verbose, &mut scans);
-        writeln!(out, "bound_violations={}", summary.bound_violations).unwrap();
-        writeln!(
-            out,
-            "max_q_error={} matched={} operators={} zero_actual={}",
+        // TEXT profiles retain the recorded operator names, including execution IDs.
+        // JSON exposes CTE references as attributes with document-local labels.
+        let labels = (format == ExplainFormat::Json).then(Default::default);
+        let mut root = super::analysis_tree::build(profile, &by_node, verbose, &mut scans, labels);
+        root.metric("bound_violations", summary.bound_violations);
+        root.metric(
+            "max_q_error",
             summary
                 .max_q_error
                 .map_or_else(|| "unknown".to_owned(), |v| v.to_string()),
-            summary.matched,
-            summary.operators,
-            summary.zero_actual
-        )
-        .unwrap();
+        );
+        root.metric("matched", summary.matched);
+        root.metric("operators", summary.operators);
+        root.metric("zero_actual", summary.zero_actual);
+        let mut search = String::new();
         if verbose {
-            write_search(&mut out, &scans);
+            write_search(&mut search, &scans);
         }
-        out
+        root.optional("join_search", (!search.is_empty()).then_some(search))
     }
+
     pub fn summary(mut self, profile: &ExecutionProfile) -> CardinalitySummary {
         self.assess(profile, &ScanPruning::default()).0
     }

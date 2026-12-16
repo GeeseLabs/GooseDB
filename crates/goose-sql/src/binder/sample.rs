@@ -403,6 +403,7 @@ mod tests {
                         plan,
                         analyze: true,
                         verbose: true,
+                        ..
                     } => {
                         assert!(sql.starts_with("EXPLAIN"));
                         plan

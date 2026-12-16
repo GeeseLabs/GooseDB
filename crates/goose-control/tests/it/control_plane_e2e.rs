@@ -1752,3 +1752,37 @@ fn readers_finish_during_ctas_and_competing_creates_rebind_after_publication() {
         vec![vec![json!(7)]]
     );
 }
+
+#[test]
+fn explain_json_survives_inspection_and_execution() {
+    let control = ControlPlane::new(ControlPlaneConfig::default());
+    let sql = "EXPLAIN FORMAT JSON SELECT 1";
+    let plans = control.explain_sql(sql).unwrap();
+    for tree in [
+        plans.logical_plan,
+        plans.optimized_plan,
+        plans.physical_plan,
+    ] {
+        let plan = goose_ir::variant::parse_json(&tree).unwrap();
+        assert!(plan.as_ref().get_field("children").is_some());
+    }
+    for (sql, operator) in [
+        (sql, "Explain"),
+        (
+            "EXPLAIN ANALYZE VERBOSE FORMAT JSON SELECT 1",
+            "Execution Profile",
+        ),
+    ] {
+        let result = control.execute_sql(sql, None).unwrap();
+        assert_eq!(result.total_rows, 1);
+        assert_eq!(result.schema.len(), 1);
+        assert_eq!(result.schema.field(0).data_type, DataType::Utf8);
+        let text = result.explain_text.unwrap();
+        let doc = goose_ir::variant::parse_json(&text).unwrap();
+        assert_eq!(result.batches[0].get_row(0), vec![ScalarValue::Utf8(text)]);
+        assert_eq!(
+            doc.as_ref().get_field("operator").unwrap().as_str(),
+            Some(operator)
+        );
+    }
+}

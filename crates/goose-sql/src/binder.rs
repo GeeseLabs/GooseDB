@@ -261,6 +261,7 @@ pub enum SqlStatement {
         plan: LogicalPlan,
         verbose: bool,
         analyze: bool,
+        format: crate::ExplainFormat,
     },
     ShowTables,
     DescribeTable {
@@ -470,6 +471,7 @@ impl<'a> SqlBinder<'a> {
                     SqlStatement::Query(plan) => Ok(SqlStatement::Explain {
                         plan,
                         verbose: options.verbose,
+                        format: options.format,
                         analyze: options.analyze,
                     }),
                     SqlStatement::DynamicPivot(mut pivot) => {

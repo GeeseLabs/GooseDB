@@ -40,6 +40,8 @@ use goose_ir::SinkFormat;
 use goose_ir::SinkSpec;
 use goose_ir::StatisticsProvider;
 use goose_ir::TableStatistics;
+use goose_ir::display::ExplainFormat;
+use goose_ir::display::ExplainNode;
 use goose_optimizer::Optimizer;
 use goose_sql::SchemaProvider;
 use goose_sql::SinkResolution;
@@ -1662,20 +1664,15 @@ impl SessionContext {
                 plan,
                 verbose,
                 analyze,
+                format,
             } => {
                 let result = if analyze {
-                    self.explain_analyze_with_trace(plan, verbose)
+                    self.explain_analyze_with_trace(plan, verbose, format)
                 } else {
-                    let df = PlannedQuery { ctx: self, plan };
-                    if verbose {
-                        df.explain_verbose()
-                    } else {
-                        df.explain()
-                    }
+                    PlannedQuery { ctx: self, plan }.explain(verbose, format)
                 };
                 self.flush_pending_tables();
-                let text = result?;
-                Ok(SqlOutput::Explain(goose_io::redact_uri_in_text(&text)))
+                result.map(SqlOutput::Explain)
             }
             direct => self.execute_direct_ddl_or_metadata(direct, |_| None),
         }
@@ -1703,6 +1700,7 @@ impl SessionContext {
         &mut self,
         plan: LogicalPlan,
         verbose: bool,
+        format: ExplainFormat,
     ) -> exn::Result<String, DataFrameError> {
         let _context = self.enter_context();
         let (plan, temp) = Self::split_temp_sink(plan);
@@ -1732,20 +1730,17 @@ impl SessionContext {
             let (_, info) = self.commit_temp_sink(&spec, plan.schema(), batches)?;
             profile.sink_summary = Some(info);
         }
-        let mut text = String::new();
+        let mut tree = estimates.explain_tree(&profile, verbose, format, &pruning, |out, scans| {
+            trace.append_to(out, scans)
+        });
+        tree.metric("output_rows", total_rows);
         if verbose {
-            text = format!(
-                "== Physical Plan ==\n{}\n",
-                phys.display_tree_with_pruning(&pruning)
+            tree.children.insert(
+                0,
+                ExplainNode::new("Physical Plan").child(phys.explain_tree(&pruning)),
             );
         }
-        text.push_str(
-            &estimates.format_with_search(&profile, verbose, &pruning, |out, scans| {
-                trace.append_to(out, scans)
-            }),
-        );
-        text.push_str(&format!("Output rows: {total_rows}\n"));
-        Ok(text)
+        Ok(tree.render_redacted(format, goose_io::redact_uri_in_text))
     }
 
     pub(crate) fn execute_physical_stream(

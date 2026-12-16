@@ -29,23 +29,38 @@ pub(super) fn statement(i: Grammar<'_>) -> Parsed<'_, Statement> {
 }
 
 fn explain(i: Grammar<'_>) -> Parsed<'_, Statement> {
-    fn flags(i: Grammar<'_>) -> Parsed<'_, ExplainOptions> {
-        let (rest, flags) = rule! {("ANALYZE"|"VERBOSE")*}.parse(i)?;
+    fn flags(mut i: Grammar<'_>) -> Parsed<'_, ExplainOptions> {
         let mut options = ExplainOptions::default();
-        for t in flags {
-            let flag = if t.word("ANALYZE") {
-                &mut options.analyze
+        let mut has_format = false;
+        while let Some(t) = i.peek() {
+            let duplicate = if i.eat("ANALYZE") {
+                std::mem::replace(&mut options.analyze, true)
+            } else if i.eat("VERBOSE") {
+                std::mem::replace(&mut options.verbose, true)
+            } else if i.eat("FORMAT") {
+                if !has_format {
+                    options.format = if i.eat("TEXT") {
+                        crate::ExplainFormat::Text
+                    } else if i.eat("JSON") {
+                        crate::ExplainFormat::Json
+                    } else {
+                        return Err(nom::Err::Failure(
+                            i.error("Expected TEXT or JSON after FORMAT"),
+                        ));
+                    };
+                }
+                std::mem::replace(&mut has_format, true)
             } else {
-                &mut options.verbose
+                break;
             };
-            if std::mem::replace(flag, true) {
+            if duplicate {
                 return Err(nom::Err::Failure(SyntaxError::at_span(
                     t.span,
                     "Duplicate EXPLAIN option",
                 )));
             }
         }
-        Ok((rest, options))
+        Ok((i, options))
     }
     let (rest, (keyword, options, _, body)) =
         rule! {"EXPLAIN" ~ #flags ~ ^!"EXPLAIN" ~ ^#statement_body}.parse(i)?;
