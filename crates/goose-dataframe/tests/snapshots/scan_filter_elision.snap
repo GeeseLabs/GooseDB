@@ -1,0 +1,34 @@
+---
+source: crates/goose-dataframe/tests/behavior/scan_filter_elision.rs
+---
+== positive_parquet_exact_filter_elided
+SELECT id, v FROM events WHERE id = 10
+---- physical plan
+ProjectExec: [10 AS id, v]
+└─ MorselScanExec: events projection=[v], filters=[(id = 10)]
+
+
+== positive_parquet_partial_elision_keeps_residual
+SELECT id, v FROM events WHERE id >= 28 AND (id + v) > 320 ORDER BY id
+---- physical plan
+SortExec: [id ASC NULLS LAST]
+└─ FilterExec: ((id + v) > 320)
+   └─ MorselScanExec: events projection=[id, v], filters=[(id >= 28), ((id + v) > 320)]
+
+
+== negative_memory_source_keeps_filter_exec
+SELECT id, v FROM mem_events WHERE id = 10
+---- physical plan
+ProjectExec: [10 AS id, v]
+└─ FilterExec: (id = 10)
+   └─ MorselScanExec: mem_events projection=[*], filters=[(id = 10)]
+
+
+== negative_filter_above_limited_parquet_scan_preserves_limit_before_filter
+SELECT id, v FROM (SELECT id, v FROM events LIMIT 5) t WHERE id = 10
+---- physical plan
+ProjectExec: [10 AS id, v]
+└─ FilterExec: (id = 10)
+   └─ LimitExec: skip=0, fetch=5
+      └─ ProjectExec: [id, v]
+         └─ MorselScanExec: events projection=[id, v], limit=5
