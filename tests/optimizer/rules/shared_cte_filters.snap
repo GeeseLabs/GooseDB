@@ -16,7 +16,7 @@ WithCtes
 │  └─ Project: [k, SUM(qty) AS total]
 │     └─ Aggregate: groupBy=[[k]], aggr=[[SUM(qty)]]
 │        └─ Filter: (k IN (1, 2))
-│           └─ TableScan: fact projection=[k, qty], filters=[(k IN (1, 2)), (k >= 1), (k <= 2)]
+│           └─ TableScan: fact projection=[k, qty], filters=[(k >= 1), (k <= 2), (k IN (1, 2))]
 └─ Body:
    └─ Sort: [k ASC NULLS LAST]
       └─ Project: [k, total, total AS b_total]
@@ -42,7 +42,7 @@ WithCtes
 │  └─ Project: [k, COUNT(*) AS cnt]
 │     └─ Aggregate: groupBy=[[k]], aggr=[[COUNT(*)]]
 │        └─ Filter: (k IN (1, 2))
-│           └─ TableScan: fact projection=[k], filters=[(k IN (1, 2)), (k >= 1), (k <= 2)]
+│           └─ TableScan: fact projection=[k], filters=[(k >= 1), (k <= 2), (k IN (1, 2))]
 └─ Body:
    └─ Sort: [k ASC NULLS LAST]
       └─ Project: [k, cnt, cnt AS b_cnt]
@@ -67,16 +67,14 @@ WithCtes
 │  └─ Project: [k, COUNT(*) AS cnt]
 │     └─ Aggregate: groupBy=[[k]], aggr=[[COUNT(*)]]
 │        └─ Filter: (k IN (1, 2))
-│           └─ TableScan: fact projection=[k], filters=[(k IN (1, 2)), (k >= 1), (k <= 2)]
+│           └─ TableScan: fact projection=[k], filters=[(k >= 1), (k <= 2), (k IN (1, 2))]
 └─ Body:
    └─ Sort: [k ASC NULLS LAST]
       └─ UnionAll
-         ├─ Project: [1 AS k, cnt]
-         │  └─ Filter: (k = 1)
-         │     └─ CteRef 1
-         └─ Project: [2 AS k, cnt]
-            └─ Filter: (k = 2)
-               └─ CteRef 1
+         ├─ Filter: (k = 1)
+         │  └─ CteRef 1
+         └─ Filter: (k = 2)
+            └─ CteRef 1
 
 
 == positive_push_disjoint_range_filters_into_shared_cte
@@ -90,8 +88,8 @@ ORDER BY id
 ---- optimized
 WithCtes
 ├─ CTE 1:
-│  └─ Filter: ((id <= 2) OR (id >= 4))
-│     └─ TableScan: metrics projection=[id, val], filters=[((id <= 2) OR (id >= 4)), (id IS NOT NULL)]
+│  └─ Filter: ((id >= 4) OR (id <= 2))
+│     └─ TableScan: metrics projection=[id, val], filters=[((id >= 4) OR (id <= 2)), (id IS NOT NULL)]
 └─ Body:
    └─ Sort: [id ASC NULLS LAST]
       └─ UnionAll
@@ -118,9 +116,8 @@ WithCtes
 └─ Body:
    └─ Sort: [k ASC NULLS LAST, cnt ASC NULLS LAST]
       └─ UnionAll
-         ├─ Project: [1 AS k, cnt]
-         │  └─ Filter: (k = 1)
-         │     └─ CteRef 1
+         ├─ Filter: (k = 1)
+         │  └─ CteRef 1
          └─ CteRef 1
 
 

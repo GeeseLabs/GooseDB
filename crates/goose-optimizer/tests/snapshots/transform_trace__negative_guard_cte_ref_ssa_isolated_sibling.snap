@@ -1,6 +1,5 @@
 ---
 source: crates/goose-optimizer/tests/transform_trace.rs
-assertion_line: 443
 expression: rendered
 ---
 == Initial Logical Plan == [verify: ok]
@@ -22,6 +21,7 @@ WithCtes
 [main iter 0] ConstantFolding (unchanged)
 [main iter 0] MergeSameTableAggregates (unchanged)
 [main iter 0] FilterMerge (unchanged)
+[main iter 0] Canonicalize (unchanged) [verify: ok]
 [main iter 0] JoinReductions (unchanged)
 [main iter 0] EquivalencePropagation (unchanged)
 [main iter 0] PredicatePushdown (unchanged) -- why-not: 1 Filter(s) and 0 residual Join filter(s) already at lowest valid boundary

@@ -60,7 +60,7 @@ Sort: [k ASC NULLS LAST]
    └─ Filter: (SUM(qty) > 5)
       └─ Aggregate: groupBy=[[k]], aggr=[[SUM(qty)]]
          └─ Filter: (k IN (1, 2))
-            └─ TableScan: fact projection=[k, qty], filters=[(k IN (1, 2)), (k >= 1), (k <= 2)]
+            └─ TableScan: fact projection=[k, qty], filters=[(k >= 1), (k <= 2), (k IN (1, 2))]
 
 
 == positive_push_partition_key_filter_below_window
@@ -88,12 +88,12 @@ ORDER BY d.id, f.qty
 ---- optimized
 Sort: [id ASC NULLS LAST, qty ASC NULLS LAST]
 └─ Project: [id, qty]
-   └─ Filter: (((region = 'north') AND (qty >= 5)) OR ((region = 'south') AND (qty <= 3)))
+   └─ Filter: (((qty >= 5) AND (region = 'north')) OR ((qty <= 3) AND (region = 'south')))
       └─ Join (Inner): on=[k = id]
          ├─ Filter: ((qty >= 5) OR (qty <= 3))
          │  └─ TableScan: fact projection=[k, qty], filters=[((qty >= 5) OR (qty <= 3))]
          └─ Filter: (region IN ('north', 'south'))
-            └─ TableScan: dim projection=[id, region], filters=[(region IN ('north', 'south')), (region >= 'north'), (region <= 'south')]
+            └─ TableScan: dim projection=[id, region], filters=[(region >= 'north'), (region <= 'south'), (region IN ('north', 'south'))]
 
 
 == positive_push_filter_into_union_all_branches
@@ -136,7 +136,7 @@ ORDER BY d.id NULLS LAST, f.qty NULLS LAST
 ---- optimized
 Sort: [id ASC NULLS LAST, qty ASC NULLS LAST]
 └─ Project: [id, qty]
-   └─ Filter: ((qty IS NULL) OR (qty > 10))
+   └─ Filter: ((qty > 10) OR (qty IS NULL))
       └─ Join (Left): on=[id = k]
          ├─ TableScan: dim projection=[id]
          └─ TableScan: fact projection=[k, qty]

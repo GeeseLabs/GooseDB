@@ -63,11 +63,11 @@ WithCtes
    └─ Sort: [region ASC NULLS LAST, qty ASC NULLS LAST]
       └─ UnionAll
          ├─ Project: [region, qty]
-         │  └─ Filter: ((tag + k2) > 25)
+         │  └─ Filter: ((k2 + tag) > 25)
          │     └─ Project: [k2, qty, region, tag]
          │        └─ CteRef 1
          └─ Project: [region, qty]
-            └─ Filter: ((tag + k2) <= 25)
+            └─ Filter: ((k2 + tag) <= 25)
                └─ CteRef 1
 
 

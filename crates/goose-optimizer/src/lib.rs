@@ -38,6 +38,7 @@ pub use trace::RuleTraceEntry;
 pub use trace::TraceOptions;
 pub use trace::VerifyStatus;
 
+use crate::rules::Canonicalize;
 use crate::rules::ConstantFolding;
 use crate::rules::FilterMerge;
 use crate::rules::JoinReorder;
@@ -47,6 +48,7 @@ use crate::rules::ProjectionPruning;
 use crate::rules::RedundantElimination;
 use crate::verify::Phase;
 use crate::verify::RuleChecks;
+use crate::verify::verify_canonical;
 use crate::verify::verify_plan;
 
 pub trait OptimizerRule: Send + Sync {
@@ -80,11 +82,14 @@ struct RuleEvent<'a> {
     plan: &'a LogicalPlan,
 }
 
-fn verify_status(plan: &LogicalPlan, phase: Phase) -> VerifyStatus {
-    match verify_plan(plan, phase) {
-        Ok(_) => VerifyStatus::Ok,
-        Err(err) => VerifyStatus::Error(err.to_string()),
+fn verify_status(plan: &LogicalPlan, phase: Phase, check_canonical: bool) -> VerifyStatus {
+    if let Err(err) = verify_plan(plan, phase) {
+        return VerifyStatus::Error(err.to_string());
     }
+    if check_canonical && let Err(err) = verify_canonical(plan) {
+        return VerifyStatus::Error(format!("canonical violation: {err}"));
+    }
+    VerifyStatus::Ok
 }
 
 fn record_entry(
@@ -93,8 +98,9 @@ fn record_entry(
     options: &TraceOptions,
     has_stats: bool,
 ) -> bool {
-    let verify = if options.verify_each_pass && event.changed {
-        verify_status(event.plan, Phase::Bound)
+    let is_canon = event.rule_name == "Canonicalize" && !event.skipped;
+    let verify = if options.verify_each_pass && (event.changed || is_canon) {
+        verify_status(event.plan, Phase::Bound, is_canon)
     } else {
         VerifyStatus::NotRun
     };
@@ -140,6 +146,7 @@ pub struct Optimizer {
     normalize_rules: Vec<Box<dyn OptimizerRule>>,
     rules: Vec<Box<dyn OptimizerRule>>,
     max_iterations: usize,
+    verify_each: bool,
 }
 
 impl Default for Optimizer {
@@ -199,6 +206,7 @@ impl Optimizer {
                 Box::new(ConstantFolding),
                 Box::new(rules::fuse_aggregates::MergeSameTableAggregates),
                 Box::new(FilterMerge),
+                Box::new(Canonicalize),
                 Box::new(rules::join_reductions::JoinReductions),
                 Box::new(rules::EquivalencePropagation),
                 Box::new(PredicatePushdown),
@@ -210,6 +218,7 @@ impl Optimizer {
                 Box::new(RedundantElimination),
             ],
             max_iterations: 8,
+            verify_each: cfg!(debug_assertions),
         }
     }
 
@@ -220,6 +229,7 @@ impl Optimizer {
             normalize_rules: Vec::new(),
             rules,
             max_iterations,
+            verify_each: cfg!(debug_assertions),
         }
     }
 
@@ -255,6 +265,19 @@ impl Optimizer {
             }
         }
         names
+    }
+
+    /// Enable or disable per-pass verification (`-verify-each`) across every
+    /// changing pass and canonical verification after [`Canonicalize`].
+    /// Defaults to `true` in debug/test builds and `false` in release builds.
+    pub fn with_verify_each(mut self, enabled: bool) -> Self {
+        self.verify_each = enabled;
+        self
+    }
+
+    /// Returns whether per-pass verification (`-verify-each`) is active.
+    pub fn verify_each(&self) -> bool {
+        self.verify_each
     }
 
     /// Omit one named rewrite in every stage while preserving the other rules and topology.
@@ -308,7 +331,7 @@ impl Optimizer {
             String::new()
         };
         let initial_verify = if options.verify_each_pass {
-            verify_status(&plan, Phase::Bound)
+            verify_status(&plan, Phase::Bound, false)
         } else {
             VerifyStatus::NotRun
         };
@@ -322,7 +345,7 @@ impl Optimizer {
         let checks = if options.verify_each_pass {
             RuleChecks::disabled()
         } else {
-            RuleChecks::for_input(&plan)
+            RuleChecks::for_input_with_mode(&plan, self.verify_each)
         };
         let (plan, iteration, halted) =
             self.normalize_with_checks(plan, &checks, stats, &mut observe)?;
@@ -353,7 +376,7 @@ impl Optimizer {
                 } else {
                     Phase::Bound
                 };
-                verify_status(&plan, phase)
+                verify_status(&plan, phase, false)
             }
         } else {
             VerifyStatus::NotRun
@@ -384,7 +407,7 @@ impl Optimizer {
         let mut trace = trace_enabled.then(Vec::new);
         let options = TraceOptions::default();
         let has_stats = stats.is_some();
-        let checks = RuleChecks::for_input(&plan);
+        let checks = RuleChecks::for_input_with_mode(&plan, self.verify_each);
         let (plan, next_iteration, _) =
             self.normalize_with_checks(plan, &checks, stats, &mut |event| {
                 if let Some(trace) = &mut trace {
@@ -470,7 +493,7 @@ impl Optimizer {
         stats: Option<&dyn StatisticsProvider>,
         mut observe: impl FnMut(usize, &'static str, bool, &LogicalPlan),
     ) -> Result<LogicalPlan, IrError> {
-        let checks = RuleChecks::for_input(&plan);
+        let checks = RuleChecks::for_input_with_mode(&plan, self.verify_each);
         let mut forward = |event: RuleEvent<'_>| -> bool {
             if !event.skipped {
                 observe(event.iteration, event.rule_name, event.changed, event.plan);

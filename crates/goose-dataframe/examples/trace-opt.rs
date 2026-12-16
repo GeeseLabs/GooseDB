@@ -39,7 +39,7 @@ Options:
   --tpcds <sf>                 Mount built-in TPC-DS sample dataset at scale factor <sf>
   --all-passes                 Print unchanged and skipped passes in addition to applied passes
   --facts                      Annotate plan trees with derived LogicalProperties facts
-  --verify                     Verify plan invariants on input, after every applied pass, and on output
+  --verify, --verify-each      Verify plan & canonical invariants on input, after every applied pass, and on output
   --stop-on-verify-error       Halt optimization immediately after the first failing pass (implies --verify)
   --why-not <rule|all>         Explain why <rule> (or every unchanged rule) did not fire
   --without-rule <name>        Skip one named optimizer rule across all stages
@@ -97,7 +97,9 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<CliArgs, String>
             }
             "--all-passes" => cli.trace_options.all_passes = true,
             "--facts" => cli.trace_options.include_facts = true,
-            "--verify" => cli.trace_options.verify_each_pass = true,
+            "--verify" | "--verify-each" | "-verify-each" => {
+                cli.trace_options.verify_each_pass = true;
+            }
             "--stop-on-verify-error" => {
                 cli.trace_options.verify_each_pass = true;
                 cli.trace_options.stop_on_verify_error = true;

@@ -28,7 +28,7 @@ Project: [events.k, events.v]
    └─ Filter: (events.k > 10)
       │ facts: not_null=[k], bounds={k: [11, 9223372036854775807]}
       └─ TableScan: events projection=[*], filters=[(events.k > 10)]
-[main iter 1] RedundantElimination (APPLIED) [verify: ok]
+[main iter 1] Canonicalize (APPLIED) [verify: ok]
 Aggregate: groupBy=[[events.k, events.v]], aggr=[[]]
 │ facts: unique=[(k, v)], not_null=[k], bounds={k: [11, 9223372036854775807]}
 └─ Filter: (events.k > 10)

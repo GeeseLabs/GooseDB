@@ -836,6 +836,7 @@ pub fn diagnose_why_not(
             }
         }
         "ConstantFolding" => "no foldable constant or simplifiable scalar expressions".to_owned(),
+        "Canonicalize" => "plan and scalar expressions are already in canonical form".to_owned(),
         "MergeSameTableAggregates" => {
             if inv.aggregates < 2 {
                 format!("fewer than 2 Aggregate nodes in plan ({})", inv.aggregates)

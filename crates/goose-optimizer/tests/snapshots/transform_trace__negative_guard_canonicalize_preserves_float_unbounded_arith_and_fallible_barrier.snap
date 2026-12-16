@@ -1,0 +1,27 @@
+---
+source: crates/goose-optimizer/tests/transform_trace.rs
+expression: rendered
+---
+== Initial Logical Plan == [verify: ok]
+Project: [((f + 0) + 1) AS f_out, ((a + 10) - 5) AS i_out]
+│ facts: fallible, not_null=[i_out]
+└─ Filter: ((a != 0) AND ((10 / a) > 1))
+   │ facts: fallible, not_null=[a], bounds={a: [-9223372036854775808, -1] | [1, 9223372036854775807]}
+   └─ TableScan: raw projection=[*]
+
+== Optimization Passes ==
+[main iter 0] Canonicalize (unchanged) [verify: ok] -- why-not: plan and scalar expressions are already in canonical form
+[main iter 0] PredicatePushdown (APPLIED) [verify: ok]
+Project: [((f + 0) + 1) AS f_out, ((a + 10) - 5) AS i_out]
+│ facts: fallible, not_null=[i_out]
+└─ Filter: ((a != 0) AND ((10 / a) > 1))
+   │ facts: fallible, not_null=[a], bounds={a: [-9223372036854775808, -1] | [1, 9223372036854775807]}
+   └─ TableScan: raw projection=[*], filters=[(a != 0), ((10 / a) > 1)]
+[main iter 1] Canonicalize (unchanged) [verify: ok] -- why-not: plan and scalar expressions are already in canonical form
+
+== Final Logical Plan == [verify: ok]
+Project: [((f + 0) + 1) AS f_out, ((a + 10) - 5) AS i_out]
+│ facts: fallible, not_null=[i_out]
+└─ Filter: ((a != 0) AND ((10 / a) > 1))
+   │ facts: fallible, not_null=[a], bounds={a: [-9223372036854775808, -1] | [1, 9223372036854775807]}
+   └─ TableScan: raw projection=[*], filters=[(a != 0), ((10 / a) > 1)]

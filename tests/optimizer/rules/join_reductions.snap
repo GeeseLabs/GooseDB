@@ -114,7 +114,7 @@ ORDER BY d.id NULLS LAST, f.qty NULLS LAST
 ---- optimized
 Sort: [id ASC NULLS LAST, qty ASC NULLS LAST]
 └─ Project: [id, qty]
-   └─ Filter: ((region = 'west') OR (qty > 0))
+   └─ Filter: ((qty > 0) OR (region = 'west'))
       └─ Join (Left): on=[id = k]
          ├─ TableScan: dim projection=[id, region]
          └─ TableScan: fact projection=[k, qty]

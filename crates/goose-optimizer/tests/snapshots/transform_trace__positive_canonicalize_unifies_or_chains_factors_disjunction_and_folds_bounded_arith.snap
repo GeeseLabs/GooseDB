@@ -1,0 +1,49 @@
+---
+source: crates/goose-optimizer/tests/transform_trace.rs
+expression: rendered
+---
+== Initial Logical Plan == [verify: ok]
+Project: [((a + 10) - 3) AS shifted, b]
+│ facts: fallible, not_null=[shifted], bounds={shifted: [7, 107]}
+└─ Filter: (((0 <= a) AND (a <= 100)) AND (((a = 10) AND (3 = b)) OR ((10 = a) AND (b = 2))))
+   │ facts: not_null=[a], bounds={a: [0, 100]}
+   └─ TableScan: items projection=[*]
+
+== Optimization Passes ==
+[main iter 0] Canonicalize (APPLIED) [verify: ok]
+Project: [(a + 7) AS shifted, b]
+│ facts: fallible, const={shifted=17}, not_null=[shifted, b], bounds={b: [2, 3]}
+└─ Filter: ((((a = 10) AND (a >= 0)) AND (a <= 100)) AND (b IN (2, 3)))
+   │ facts: const={a=10}, not_null=[a, b], bounds={b: [2, 3]}
+   └─ TableScan: items projection=[*]
+[main iter 0] EquivalencePropagation (APPLIED) [verify: ok]
+Project: [(10 + 7) AS shifted, b]
+│ facts: fallible, const={shifted=17}, not_null=[shifted, b], bounds={b: [2, 3]}
+└─ Filter: ((((a = 10) AND (a >= 0)) AND (a <= 100)) AND (b IN (2, 3)))
+   │ facts: const={a=10}, not_null=[a, b], bounds={b: [2, 3]}
+   └─ TableScan: items projection=[*]
+[main iter 0] PredicatePushdown (APPLIED) [verify: ok]
+Project: [(10 + 7) AS shifted, b]
+│ facts: fallible, const={shifted=17}, not_null=[shifted, b], bounds={b: [2, 3]}
+└─ Filter: ((((a = 10) AND (a >= 0)) AND (a <= 100)) AND (b IN (2, 3)))
+   │ facts: const={a=10}, not_null=[a, b], bounds={b: [2, 3]}
+   └─ TableScan: items projection=[*], filters=[(a = 10), (a >= 0), (a <= 100), (b IN (2, 3)), (b >= 2), (b <= 3)]
+[main iter 1] ConstantFolding (APPLIED) [verify: ok]
+Project: [17 AS shifted, b]
+│ facts: const={shifted=17}, not_null=[shifted, b], bounds={b: [2, 3]}
+└─ Filter: ((((a = 10) AND (a >= 0)) AND (a <= 100)) AND (b IN (2, 3)))
+   │ facts: const={a=10}, not_null=[a, b], bounds={b: [2, 3]}
+   └─ TableScan: items projection=[*], filters=[(a = 10), (a >= 0), (a <= 100), (b IN (2, 3)), (b >= 2), (b <= 3)]
+[main iter 1] Canonicalize (APPLIED) [verify: ok]
+Project: [17 AS shifted, b]
+│ facts: const={shifted=17}, not_null=[shifted, b], bounds={b: [2, 3]}
+└─ Filter: ((((a = 10) AND (a >= 0)) AND (a <= 100)) AND (b IN (2, 3)))
+   │ facts: const={a=10}, not_null=[a, b], bounds={b: [2, 3]}
+   └─ TableScan: items projection=[*], filters=[(a = 10), (a >= 0), (a <= 100), (b >= 2), (b <= 3), (b IN (2, 3))]
+
+== Final Logical Plan == [verify: ok]
+Project: [17 AS shifted, b]
+│ facts: const={shifted=17}, not_null=[shifted, b], bounds={b: [2, 3]}
+└─ Filter: ((((a = 10) AND (a >= 0)) AND (a <= 100)) AND (b IN (2, 3)))
+   │ facts: const={a=10}, not_null=[a, b], bounds={b: [2, 3]}
+   └─ TableScan: items projection=[*], filters=[(a = 10), (a >= 0), (a <= 100), (b >= 2), (b <= 3), (b IN (2, 3))]
