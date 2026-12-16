@@ -95,3 +95,17 @@ REPL 历史默认以 `0600` 权限保存在 `~/.goose_history`（可通过 `GOOS
 
 - [CLI 完整参数参考 (EN)](../../reference/cli.md) — `goose sql`、`goose serve`、`goose worker` 等全部子命令的完整参数、环境变量与 `config.toml` 键名对照表。
 - [查询剖析与执行流回放](./profiling.md) — 使用 `EXPLAIN ANALYZE`、`goose profile` 与执行流采样定位性能瓶颈。
+
+## 检查数据和导出查询证据
+
+```sh
+goose inspect ./sales.parquet --sample 3
+goose inspect lake.orders -w Goosefile.toml --format agent
+goose sql --format agent --evidence-out ./run-01 -c "SELECT id FROM orders ORDER BY id"
+```
+
+`inspect` 支持 Parquet、CSV、JSON、JSONL、NDJSON、`.goose`、本地目录和工作区中的表或视图。检查会分批扫描完整数据，统计行数、空值比例和极值。`--sample` 只限制整个目标的预览行数，默认 5，设为 0 可省略样本。
+
+批量查询使用 `--format agent` 时，每条查询输出一个紧凑 JSON 对象。按 `schema` 顺序读取 `rows` 中的值。预览最多返回 100 行，`row_count` 为完整行数，`returned_rows` 为预览行数，`truncated` 标记截断，`summary` 给出执行摘要。
+
+`--evidence-out` 仅接受一条前台 SQL。指定已存在父目录下的新目录，客户端通过重命名一次性发布 `query.sql`、`metadata.json` 和包含全部结果的 `rows.jsonl`。导出会拒绝已存在的目标、父目录跳转、符号链接及识别到的凭据标记。请勿将机密数据选入结果集。

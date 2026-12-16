@@ -711,6 +711,14 @@ impl Remote {
             .map_err(repl::output_error)?;
             return Ok(Some(result.wall_ms));
         }
+        settings
+            .render
+            .export_artifacts(
+                &result,
+                submitted_sql.unwrap_or(&stored_sql),
+                settings.profile,
+            )
+            .map_err(repl::output_error)?;
         crate::output::render_sql_output(
             &result,
             &settings.render,
@@ -720,14 +728,6 @@ impl Remote {
             &mut io::stderr().lock(),
         )
         .map_err(repl::output_error)?;
-        settings
-            .render
-            .export_profile(
-                &result,
-                submitted_sql.unwrap_or(&stored_sql),
-                settings.profile,
-            )
-            .map_err(repl::output_error)?;
         Ok(Some(result.wall_ms))
     }
 

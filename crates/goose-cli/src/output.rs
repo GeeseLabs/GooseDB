@@ -66,6 +66,7 @@ pub(crate) fn memory_limit(limit: Option<usize>) -> String {
 #[derive(Clone)]
 pub(crate) struct RenderOptions {
     pub(crate) no_sql: bool,
+    pub(crate) evidence_out: Option<std::path::PathBuf>,
     pub(crate) profile_export: Option<std::path::PathBuf>,
     pub(crate) format: OutputFormat,
     pub(crate) max_rows: usize,
@@ -78,12 +79,16 @@ pub(crate) struct RenderOptions {
 }
 
 impl RenderOptions {
-    pub(crate) fn export_profile(
+    pub(crate) fn export_artifacts(
         &self,
         result: &QueryOutput,
         sql: &str,
         enabled: bool,
     ) -> io::Result<()> {
+        if let Some(path) = &self.evidence_out {
+            validate_batch_widths(&result.schema, &result.batches)?;
+            crate::evidence::save(path, sql, result)?;
+        }
         if let Some(path) = self.profile_export.as_deref().filter(|_| enabled) {
             crate::profile::export::operator_report(path, result, sql, self.no_sql)?;
         }
@@ -92,6 +97,7 @@ impl RenderOptions {
 
     pub(crate) fn new(format: OutputFormat) -> Self {
         Self {
+            evidence_out: None,
             profile_export: None,
             no_sql: false,
             format,
@@ -900,6 +906,88 @@ pub(crate) struct QueryOutput {
     pub explain_text: Option<String>,
 }
 
+pub(crate) const AGENT_MAX_VALUE_CHARS: usize = 512;
+pub(crate) const AGENT_MAX_PAYLOAD_BYTES: usize = 256 * 1024;
+
+pub(crate) fn truncate_agent_value(value: serde_json::Value) -> (serde_json::Value, bool) {
+    match value {
+        serde_json::Value::String(s) => {
+            let total = s.chars().count();
+            if total > AGENT_MAX_VALUE_CHARS {
+                let prefix: String = s.chars().take(AGENT_MAX_VALUE_CHARS).collect();
+                (
+                    serde_json::Value::String(format!("{prefix}...[truncated, {total} chars]")),
+                    true,
+                )
+            } else {
+                (serde_json::Value::String(s), false)
+            }
+        }
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+            let serialized = serde_json::to_string(&value).unwrap_or_default();
+            let total = serialized.chars().count();
+            if total > AGENT_MAX_VALUE_CHARS {
+                let prefix: String = serialized.chars().take(AGENT_MAX_VALUE_CHARS).collect();
+                (
+                    serde_json::Value::String(format!("{prefix}...[truncated, {total} chars]")),
+                    true,
+                )
+            } else {
+                (value, false)
+            }
+        }
+        other => (other, false),
+    }
+}
+
+pub(crate) fn bound_agent_rows(
+    rows: Vec<Vec<serde_json::Value>>,
+    max_bytes: usize,
+) -> (Vec<Vec<serde_json::Value>>, bool) {
+    let mut bounded = Vec::with_capacity(rows.len());
+    let mut truncated = false;
+    let mut used_bytes = 0usize;
+    for row in rows {
+        let mut clipped_row = Vec::with_capacity(row.len());
+        let mut row_clipped = false;
+        for cell in row {
+            let (cell, did_clip) = truncate_agent_value(cell);
+            row_clipped |= did_clip;
+            clipped_row.push(cell);
+        }
+        let row_bytes = serde_json::to_string(&clipped_row).map_or(0, |s| s.len());
+        if !bounded.is_empty() && used_bytes.saturating_add(row_bytes) > max_bytes {
+            truncated = true;
+            break;
+        }
+        used_bytes = used_bytes.saturating_add(row_bytes);
+        truncated |= row_clipped;
+        bounded.push(clipped_row);
+    }
+    (bounded, truncated)
+}
+
+impl QueryOutput {
+    pub(crate) fn metadata(
+        &self,
+        count: usize,
+        returned: usize,
+        truncated: bool,
+    ) -> serde_json::Value {
+        json!({
+            "version": 1,
+            "schema": goose_control::catalog::schema_to_field_dtos(&self.schema),
+            "row_count": count, "returned_rows": returned, "truncated": truncated,
+            "summary": {
+                "query_id": self.query_id, "wall_ms": self.wall_ms, "bytes_scanned": self.bytes_scanned,
+                "routing_mode": self.routing_mode, "pruned_files": self.pruned_files,
+                "pruned_row_groups": self.pruned_row_groups,
+                "rows_written": self.sink_summary.as_ref().map(|s| s.rows_written),
+            }
+        })
+    }
+}
+
 impl From<goose_control::QueryExecutionResponse> for QueryOutput {
     fn from(res: goose_control::QueryExecutionResponse) -> Self {
         Self {
@@ -938,7 +1026,9 @@ pub(crate) fn render_sql_output(
         err.flush()?;
     }
 
-    if let Some(ref explain_txt) = res.explain_text {
+    if let Some(ref explain_txt) = res.explain_text
+        && options.format != OutputFormat::Agent
+    {
         writeln!(out, "{explain_txt}")?;
         return Ok(());
     }
@@ -971,6 +1061,24 @@ pub(crate) fn render_sql_output(
             print_delimited(out, &res.schema, batches, options)?
         }
         OutputFormat::Jsonl => print_jsonl(out, &res.schema, batches)?,
+        OutputFormat::Agent => {
+            let limit = if options.max_rows == 0 {
+                100
+            } else {
+                options.max_rows
+            };
+            let (_, raw_rows, count, mut truncated) =
+                goose_control::batches_to_json_rows(&res.schema, batches, limit);
+            let (rows, payload_truncated) = bound_agent_rows(raw_rows, AGENT_MAX_PAYLOAD_BYTES);
+            truncated |= payload_truncated;
+            let mut envelope = res.metadata(count, rows.len(), truncated);
+            envelope["rows"] = rows.into();
+            if let Some(text) = &res.explain_text {
+                envelope["explain"] = json!(text);
+            }
+            serde_json::to_writer(&mut *out, &envelope)?;
+            writeln!(out)?;
+        }
         OutputFormat::Json => {
             let (cols, rows, total_rows, _) =
                 goose_control::batches_to_json_rows(&res.schema, batches, usize::MAX);

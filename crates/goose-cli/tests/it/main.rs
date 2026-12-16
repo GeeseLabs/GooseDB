@@ -20,3 +20,4 @@ mod idle_exit_cli;
 mod job_workflow;
 mod jsonl_streaming_cli;
 mod repl_cli;
+mod workbench;

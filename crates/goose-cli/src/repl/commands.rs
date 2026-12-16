@@ -219,7 +219,7 @@ pub(super) fn resolve_path(value: &str) -> PathBuf {
     PathBuf::from(value)
 }
 
-pub(super) fn quote_table(value: &str) -> exn::Result<String, CliError> {
+pub(crate) fn quote_table(value: &str) -> exn::Result<String, CliError> {
     let invalid =
         || CliError::invalid_arg("Expected a table name with nonempty identifier segments");
     let mut parts = Vec::new();
