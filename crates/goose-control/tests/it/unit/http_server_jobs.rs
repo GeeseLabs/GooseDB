@@ -1,0 +1,47 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::io::Write;
+
+use goose_control::http_protocol::HttpOut;
+use goose_control::http_server::jobs::*;
+use tokio::io::AsyncReadExt;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panicking_result_encoder_never_terminates_the_body() {
+    for panics in [true, false] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap());
+        let (client, server) = tokio::join!(client, listener.accept());
+        let mut client = client.unwrap();
+        let (mut server, _) = server.unwrap();
+        let mut out = HttpOut::empty(200);
+        out.stream = Some(spawn_chunk_producer(move |mut writer| {
+            writer.write_all(b"partial,")?;
+            if panics {
+                panic!("encoder failure");
+            }
+            writer.write_all(b"rest")
+        }));
+        let written =
+            goose_control::http_protocol::write_http_response(&mut server, out, false, true).await;
+        assert_eq!(written.is_ok(), !panics);
+        drop(server);
+        let mut bytes = Vec::new();
+        client.read_to_end(&mut bytes).await.unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("partial,"), "{text}");
+        assert_eq!(text.ends_with("0\r\n\r\n"), !panics, "{text}");
+    }
+}

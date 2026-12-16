@@ -28,13 +28,13 @@ use tokio::net::TcpStream;
 use crate::ControlError;
 
 pub(super) const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
-const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// A declared `Content-Length` reserves at most this much before body bytes arrive. Larger
 /// bodies grow as the peer actually sends them, so idle connections cannot claim the body limit.
-const INITIAL_HTTP_BODY_CAPACITY: usize = 64 * 1024;
+pub const INITIAL_HTTP_BODY_CAPACITY: usize = 64 * 1024;
 
 #[derive(Debug)]
-pub(super) enum HttpFrameError {
+pub enum HttpFrameError {
     HeadersTooLarge,
     BodyTooLarge(usize),
     /// A large body arrived without the bearer credential its route requires.
@@ -44,7 +44,7 @@ pub(super) enum HttpFrameError {
 }
 
 impl HttpFrameError {
-    pub(super) const fn http_status(&self) -> u16 {
+    pub const fn http_status(&self) -> u16 {
         match self {
             Self::HeadersTooLarge => 431,
             Self::BodyTooLarge(_) => 413,
@@ -68,13 +68,13 @@ impl fmt::Display for HttpFrameError {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Authority<'a> {
+pub struct Authority<'a> {
     host: &'a str,
     port: Option<u16>,
 }
 
 impl<'a> Authority<'a> {
-    pub(super) fn parse(value: &'a str) -> Option<Self> {
+    pub fn parse(value: &'a str) -> Option<Self> {
         let (host, port) = if let Some(ip) = value.strip_prefix('[') {
             let (host, suffix) = ip.split_once(']')?;
             host.parse::<std::net::Ipv6Addr>().ok()?;
@@ -116,7 +116,7 @@ impl<'a> Authority<'a> {
         Some(Self { host, port })
     }
 
-    pub(super) fn matches_socket(self, local: std::net::SocketAddr) -> bool {
+    pub fn matches_socket(self, local: std::net::SocketAddr) -> bool {
         if self.port.is_some_and(|port| port != local.port()) {
             return false;
         }
@@ -129,7 +129,7 @@ impl<'a> Authority<'a> {
                     || matches!(self.host, "127.0.0.1" | "::1")))
     }
 
-    pub(super) fn matches_origin(self, origin: &str) -> bool {
+    pub fn matches_origin(self, origin: &str) -> bool {
         let Some((scheme, authority)) = origin.split_once("://") else {
             return false;
         };
@@ -147,15 +147,15 @@ impl<'a> Authority<'a> {
     }
 }
 
-pub(super) struct ParsedHttpRequest {
-    pub(crate) method: String,
-    pub(crate) path: String,
-    pub(crate) query: HashMap<String, String>,
-    pub(crate) headers: HashMap<String, String>,
-    pub(crate) body: Vec<u8>,
-    pub(crate) keep_alive: bool,
+pub struct ParsedHttpRequest {
+    pub method: String,
+    pub path: String,
+    pub query: HashMap<String, String>,
+    pub headers: HashMap<String, String>,
+    pub body: Vec<u8>,
+    pub keep_alive: bool,
     /// HTTP/1.0 peers cannot decode chunked transfer coding.
-    pub(crate) http_11: bool,
+    pub http_11: bool,
 }
 
 impl ParsedHttpRequest {
@@ -174,7 +174,7 @@ impl ParsedHttpRequest {
 /// Reads one request. `refuses_credential(path, authorization)` reports whether the route
 /// rejects the presented credential without further I/O; such requests are refused before a
 /// large body is read.
-pub(super) async fn read_http_request<S: AsyncRead + AsyncWrite + Unpin>(
+pub async fn read_http_request<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     buf: &mut Vec<u8>,
     refuses_credential: impl FnOnce(&str, Option<&str>) -> bool,
@@ -376,7 +376,7 @@ pub(super) async fn read_http_request<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 /// Starts a body of declared length `content_len` with the bytes already received.
-fn body_buffer(content_len: usize, received: &[u8]) -> Vec<u8> {
+pub fn body_buffer(content_len: usize, received: &[u8]) -> Vec<u8> {
     let mut body = Vec::with_capacity(content_len.min(INITIAL_HTTP_BODY_CAPACITY));
     body.extend_from_slice(received);
     body
@@ -386,13 +386,13 @@ pub(crate) fn is_header_name_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
 }
 
-pub(crate) struct HttpOut {
-    pub(crate) status: u16,
-    pub(crate) content_type: Cow<'static, str>,
-    pub(crate) body: Vec<u8>,
-    pub(crate) extra_headers: Vec<(String, String)>,
-    pub(crate) live: Option<crate::jobs::live::LiveBody>,
-    pub(crate) stream: Option<crate::jobs::live::Body>,
+pub struct HttpOut {
+    pub status: u16,
+    pub content_type: Cow<'static, str>,
+    pub body: Vec<u8>,
+    pub extra_headers: Vec<(String, String)>,
+    pub live: Option<crate::jobs::live::LiveBody>,
+    pub stream: Option<crate::jobs::live::Body>,
 }
 
 impl HttpOut {
@@ -465,11 +465,11 @@ impl HttpOut {
         Self::json(400, &json!({ "error": format!("Invalid JSON: {err}") }))
     }
 
-    pub(crate) fn error(err: &ControlError) -> Self {
+    pub fn error(err: &ControlError) -> Self {
         Self::error_with_status(err.code.http_status(), err)
     }
 
-    pub(crate) fn empty(status: u16) -> Self {
+    pub fn empty(status: u16) -> Self {
         Self::bytes(status, "text/plain; charset=utf-8", Vec::new())
     }
 }
@@ -532,7 +532,7 @@ async fn write_chunk(stream: &mut TcpStream, bytes: &[u8]) -> exn::Result<(), Co
 /// Writes one response. A streamed body uses chunked coding for an HTTP/1.1 peer. An HTTP/1.0
 /// peer cannot decode chunked coding, so its streamed body is delimited by closing the
 /// connection; the caller must not reuse the connection afterwards.
-pub(super) async fn write_http_response(
+pub async fn write_http_response(
     stream: &mut TcpStream,
     mut resp: HttpOut,
     keep_alive: bool,
@@ -609,140 +609,4 @@ pub(super) async fn write_http_response(
         write_part(stream, &resp.body).await?;
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-    use std::time::Duration;
-
-    use super::*;
-    use crate::jobs::format::Format;
-    use crate::jobs::live::Attachment;
-    use crate::jobs::live::LiveArrow;
-
-    #[tokio::test]
-    async fn declared_body_length_is_not_reserved_before_bytes_arrive() {
-        assert_eq!(
-            body_buffer(MAX_HTTP_BODY_BYTES, b"abc").capacity(),
-            INITIAL_HTTP_BODY_CAPACITY
-        );
-        assert_eq!(body_buffer(3, b"abc").capacity(), 3);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let head = format!(
-            "POST /api/v1/jobs HTTP/1.1\r\nHost: localhost\r\nContent-Length: {MAX_HTTP_BODY_BYTES}\r\n"
-        );
-        for (credential, requires_bearer, status) in [
-            ("", true, 401),
-            ("Authorization: Bearer \r\n", true, 401),
-            ("Authorization: Bearer fixture\r\n", true, 400),
-            ("", false, 400),
-        ] {
-            let mut client = TcpStream::connect(listener.local_addr().unwrap())
-                .await
-                .unwrap();
-            let (mut server, _) = listener.accept().await.unwrap();
-            client
-                .write_all(format!("{head}{credential}\r\npartial").as_bytes())
-                .await
-                .unwrap();
-            if status == 400 {
-                // A credentialed or public request waits for the body; the peer then closes.
-                client.shutdown().await.unwrap();
-            }
-            let error = tokio::time::timeout(
-                Duration::from_secs(5),
-                read_http_request(&mut server, &mut Vec::new(), |path, authorization| {
-                    assert_eq!(path, "/api/v1/jobs");
-                    requires_bearer && !authorization.is_some_and(|v| v.ends_with("fixture"))
-                }),
-            )
-            .await
-            .expect("an unauthenticated body is refused without waiting for it")
-            .err()
-            .unwrap();
-            assert_eq!(error.http_status(), status);
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn arrow_and_http_terminators_require_successful_publication() {
-        let mut responses = Vec::new();
-        for committed in [false, true] {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let client = TcpStream::connect(listener.local_addr().unwrap());
-            let (client, server) = tokio::join!(client, listener.accept());
-            let mut client = client.unwrap();
-            let (mut server, _) = server.unwrap();
-            let stream = Arc::new(LiveArrow::new(Arc::default()));
-            let producer = stream.clone();
-            let worker = std::thread::spawn(move || {
-                producer
-                    .start_empty(&goose_ir::Schema::new(vec![]))
-                    .unwrap();
-                producer.finish_encoder().unwrap();
-                producer.publish(committed);
-            });
-            stream.wait(Duration::from_secs(5)).await;
-            let Attachment::Attached(body, guard) = stream.attach(Format::Arrow) else {
-                panic!("expected schema")
-            };
-            let mut out = HttpOut::empty(200);
-            out.stream = Some(body);
-            out.live = Some(guard);
-            assert_eq!(
-                write_http_response(&mut server, out, false, true)
-                    .await
-                    .is_ok(),
-                committed
-            );
-            drop(server);
-            worker.join().unwrap();
-            let mut bytes = Vec::new();
-            client.read_to_end(&mut bytes).await.unwrap();
-            assert!(bytes.starts_with(b"HTTP/1.1 200 OK"));
-            responses.push(bytes);
-        }
-        // The schema is identical. Only a committed result adds the complete
-        // eight-byte Arrow EOS chunk and the zero-length HTTP terminator.
-        assert_eq!(
-            responses[1].strip_prefix(responses[0].as_slice()),
-            Some(b"8\r\n\xff\xff\xff\xff\0\0\0\0\r\n0\r\n\r\n".as_slice())
-        );
-    }
-
-    #[test]
-    fn socket_authority_validates_literals_and_port() {
-        for (host, socket, matches) in [
-            ("127.0.0.2:8080", "127.0.0.2:8080", true),
-            ("[0:0:0:0:0:0:0:1]:8080", "[::1]:8080", true),
-            ("[::ffff:127.0.0.1]", "127.0.0.1:80", true),
-            ("127.0.0.1", "[::ffff:127.0.0.1]:80", true),
-            ("192.0.2.3:8080", "192.0.2.3:8080", true),
-            ("192.0.2.4:8080", "192.0.2.3:8080", false),
-            ("127.0.0.2:8081", "127.0.0.2:8080", false),
-        ] {
-            assert_eq!(
-                Authority::parse(host)
-                    .unwrap()
-                    .matches_socket(socket.parse().unwrap()),
-                matches,
-                "{host}"
-            );
-        }
-        for invalid in ["", "localhost:", "[::1", "a..b", "localhost:65536"] {
-            assert!(Authority::parse(invalid).is_none(), "{invalid}");
-        }
-    }
-
-    #[test]
-    fn origins_normalize_default_ports() {
-        let host = Authority::parse("service.example").unwrap();
-        assert!(host.matches_origin("http://SERVICE.example:80"));
-        assert!(host.matches_origin("https://service.example:443"));
-        assert!(!host.matches_origin("https://service.example:80"));
-        let host = Authority::parse("service.example:443").unwrap();
-        assert!(host.matches_origin("https://service.example"));
-        assert!(!host.matches_origin("http://service.example"));
-    }
 }

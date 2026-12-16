@@ -41,7 +41,7 @@ pub(crate) fn metric(
     writeln!(out, "{name} {value}").unwrap();
 }
 
-fn write_object_cache_metrics(
+pub fn write_object_cache_metrics(
     out: &mut String,
     caches: &[(&str, String, goose_io::caching::CacheStats)],
 ) {
@@ -423,96 +423,9 @@ impl ControlPlane {
         out
     }
 }
-#[cfg(test)]
-mod tests {
-    use std::collections::BTreeSet;
-
-    use super::*;
-    #[test]
-    fn prometheus_families_have_one_header_and_contiguous_samples() {
-        fn check(text: &str) {
-            let mut seen = BTreeSet::new();
-            let mut family = None;
-            let mut typed = false;
-            for line in text.lines() {
-                if let Some(def) = line.strip_prefix("# HELP ") {
-                    assert!(family.is_none() || typed, "missing TYPE for {family:?}");
-                    let (name, help) = def.split_once(' ').unwrap();
-                    assert!(!help.is_empty());
-                    assert!(seen.insert(name), "duplicate HELP for {name}");
-                    family = Some(name);
-                    typed = false;
-                } else if let Some(def) = line.strip_prefix("# TYPE ") {
-                    let (name, kind) = def.split_once(' ').unwrap();
-                    assert_eq!(Some(name), family);
-                    assert!(!typed, "duplicate TYPE for {name}");
-                    assert!(matches!(kind, "gauge" | "counter"));
-                    typed = true;
-                } else {
-                    let name = line.split(['{', ' ']).next().unwrap();
-                    assert_eq!(
-                        Some(name),
-                        family,
-                        "interleaved or undocumented sample {line}"
-                    );
-                    assert!(typed, "sample before TYPE for {name}");
-                }
-            }
-            assert!(!seen.is_empty() && typed);
-        }
-
-        let control = ControlPlane::new(Default::default());
-        control.execute_sql("SELECT 1", None).unwrap();
-        for id in ["metric-a", "metric-b"] {
-            let _scope = goose_ir::TenantTag::new(id, 150).unwrap().enter();
-            drop(control.cluster.begin_query());
-        }
-        let metrics = control.prometheus_metrics();
-        check(&metrics);
-        for suffix in [
-            "weight",
-            "active_queries",
-            "leased_slots",
-            "cpu_seconds_total",
-            "io_bytes_total",
-            "queries_total",
-        ] {
-            for tenant in ["metric-a", "metric-b"] {
-                assert!(
-                    metrics.contains(&format!(r#"goose_tenant_{suffix}{{tenant="{tenant}"}} "#))
-                );
-            }
-        }
-
-        let mut metrics = String::new();
-        let worker = "worker\\name\"with\nnewline";
-        write_object_cache_metrics(
-            &mut metrics,
-            &[
-                ("coordinator", String::new(), Default::default()),
-                ("worker", worker.into(), Default::default()),
-                ("worker", "other".into(), Default::default()),
-            ],
-        );
-        check(&metrics);
-        for tier in ["metadata", "scan"] {
-            assert!(metrics.contains(&format!(
-                "goose_object_cache_{tier}_read_admission_fallbacks{{role=\"coordinator\""
-            )));
-        }
-        assert_eq!(metrics.matches("role=\"coordinator\"").count(), 16);
-        assert_eq!(metrics.matches("role=\"worker\"").count(), 32);
-        assert_eq!(
-            metrics
-                .matches(r#"worker="worker\\name\"with\nnewline""#)
-                .count(),
-            16
-        );
-    }
-}
 
 #[derive(Default)]
-pub(crate) struct TenantUtilization {
+pub struct TenantUtilization {
     pub tenant_id: String,
     pub weight: u64,
     pub active_queries: u64,
@@ -536,7 +449,7 @@ impl TenantUtilization {
     }
 }
 
-pub(crate) fn tenant_utilizations(cluster: &crate::ClusterState) -> Vec<TenantUtilization> {
+pub fn tenant_utilizations(cluster: &crate::ClusterState) -> Vec<TenantUtilization> {
     let mut rows = BTreeMap::<String, TenantUtilization>::new();
     // An active layer takes precedence over an idle observation of an earlier weight.
     fn row<'a>(

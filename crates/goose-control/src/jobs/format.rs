@@ -20,7 +20,7 @@ use serde_json::Value;
 
 use super::PageError;
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Format {
+pub enum Format {
     Arrow,
     Json,
     Ndjson,

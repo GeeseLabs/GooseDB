@@ -12,12 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub mod discovery;
+#[cfg(not(feature = "test-utils"))]
 mod discovery;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub mod jobs;
+#[cfg(not(feature = "test-utils"))]
 mod jobs;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub mod query;
+#[cfg(not(feature = "test-utils"))]
 mod query;
 
-#[cfg(test)]
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -939,5 +949,26 @@ fn unknown_route(req: &ParsedHttpRequest) -> HttpOut {
     )
 }
 
-#[cfg(test)]
-mod deadline_tests;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+impl HttpControlServer {
+    pub fn set_max_external_connections_for_test(&mut self, max: usize) {
+        self.max_external_connections = max;
+    }
+}
+
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub async fn route_request_for_test(
+    req: ParsedHttpRequest,
+    local: SocketAddr,
+    control: &ControlPlane,
+) -> HttpOut {
+    route_request(req, local, control).await
+}
+
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub fn request_timeout_ms_for_test(req: &ParsedHttpRequest, body: Option<u64>) -> Option<u64> {
+    request_timeout_ms(req, body)
+}

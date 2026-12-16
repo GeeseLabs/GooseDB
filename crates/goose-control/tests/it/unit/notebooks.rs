@@ -14,24 +14,31 @@
 
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use goose_control::ControlPlane;
+use goose_control::ControlPlaneConfig;
+use goose_control::JobOptions;
+use goose_control::JobRequest;
+use goose_control::JobState;
+use goose_control::JobStore;
+use goose_control::MemoryJobStore;
+use goose_control::http_protocol::ParsedHttpRequest;
+use goose_control::http_server::route_request_for_test as route_request;
+use goose_control::notebooks::test_support::*;
+use goose_control::notebooks::*;
+use goose_io::workspace::WorkspaceSpec;
 use goose_ir::DataType;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_vector::RowVector;
 use goose_vector::Vector;
-
-use super::*;
-use crate::ControlPlaneConfig;
-use crate::JobOptions;
-use crate::JobRequest;
-use crate::JobState;
-use crate::JobStore;
-use crate::MemoryJobStore;
-use crate::http_server::route_request;
+use serde_json::json;
 
 fn make_req(
     method: &str,
@@ -56,7 +63,7 @@ fn make_req(
     }
 }
 
-async fn wait_job(control: &ControlPlane, id: String) -> crate::JobRecord {
+async fn wait_job(control: &ControlPlane, id: String) -> goose_control::JobRecord {
     for _ in 0..100 {
         if let Some(rec) = control.jobs.wait(&id, Duration::from_millis(200)).await
             && rec.state.terminal()
@@ -106,7 +113,7 @@ async fn cell_inputs_reuse_materialized_inline_and_spilled_results_without_reexe
     .with_job_store(
         Arc::new(MemoryJobStore::new(32)),
         JobOptions {
-            job_store_tier: crate::JobStoreTier::Scratch,
+            job_store_tier: goose_control::JobStoreTier::Scratch,
             scratch_dir: Some(dir.path().join("scratch")),
             ..Default::default()
         },
@@ -512,7 +519,7 @@ async fn evicted_non_succeeded_cross_tenant_and_idempotency_inputs_behave_correc
         .unwrap();
     let tenant_a = control2
         .clone()
-        .with_tenant(crate::parse_tenant(Some("tenant-a")).unwrap());
+        .with_tenant(goose_control::parse_tenant_for_test(Some("tenant-a")).unwrap());
     let ja = wait_job(
         &control2,
         control2
@@ -534,7 +541,7 @@ async fn evicted_non_succeeded_cross_tenant_and_idempotency_inputs_behave_correc
 
     let tenant_b = control2
         .clone()
-        .with_tenant(crate::parse_tenant(Some("tenant-b")).unwrap());
+        .with_tenant(goose_control::parse_tenant_for_test(Some("tenant-b")).unwrap());
     let mut req_xtenant = JobRequest::sql("SELECT * FROM cell_1");
     req_xtenant
         .inputs
@@ -874,7 +881,7 @@ async fn notebook_read_and_write_scopes_are_independent() {
         .with_job_store(
             Arc::new(MemoryJobStore::new(8)),
             JobOptions {
-                authenticator: Some(crate::jobs::Authenticator::Static(tokens)),
+                authenticator: Some(goose_control::jobs::Authenticator::Static(tokens)),
                 notebooks_dir: Some(nb_dir),
                 ..Default::default()
             },
@@ -946,7 +953,7 @@ async fn cell_input_rejects_cross_owner_job_reference() {
         .unwrap();
 
     let mut owner_a = control.clone();
-    owner_a.principal = Arc::new(goose_io::auth::Principal {
+    *owner_a.principal_mut_for_test() = Arc::new(goose_io::auth::Principal {
         subject: "alice".into(),
         tenant: "default".into(),
         scopes: BTreeSet::from(["query:read".into()]),
@@ -965,7 +972,7 @@ async fn cell_input_rejects_cross_owner_job_reference() {
     assert_eq!(j1.state, JobState::Succeeded);
 
     let mut owner_b = control.clone();
-    owner_b.principal = Arc::new(goose_io::auth::Principal {
+    *owner_b.principal_mut_for_test() = Arc::new(goose_io::auth::Principal {
         subject: "bob".into(),
         tenant: "default".into(),
         scopes: BTreeSet::from(["query:read".into()]),
@@ -1102,7 +1109,7 @@ async fn check_versions_bounds_input_concurrency_and_lifetime() {
     assert_eq!(post_check_versions(&control, &duplicate).await, 400);
 
     // Every slot is busy: the request is refused instead of queueing on the blocking pool.
-    let held: Vec<_> = std::iter::from_fn(VersionCheckSlot::acquire).collect();
+    let held: Vec<_> = std::iter::from_fn(acquire_version_check_slot).collect();
     assert_eq!(held.len(), MAX_CONCURRENT_VERSION_CHECKS);
     assert_eq!(post_check_versions(&control, &one).await, 429);
     drop(held);
@@ -1112,7 +1119,7 @@ async fn check_versions_bounds_input_concurrency_and_lifetime() {
     let abandoned = check_source_versions(&control, None, &one, &AtomicBool::new(true));
     assert_eq!(abandoned.unwrap_err().code, goose_ir::ErrorCode::Cancelled);
     let expired = {
-        let _limits = control.enter_inspection_limits(Some(0));
+        let _limits = control.enter_inspection_limits_for_test(Some(0));
         check_source_versions(&control, None, &one, &AtomicBool::new(false))
     };
     assert_eq!(expired.unwrap_err().code, goose_ir::ErrorCode::Timeout);
@@ -1132,9 +1139,9 @@ fn notebook_title_survives_a_multibyte_character_at_the_probe_boundary() {
 
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("snow.goose.sql"), &text).unwrap();
-    let listed = safe_fs::list_notebooks(dir.path()).unwrap();
+    let listed = list_notebooks(dir.path()).unwrap();
     assert_eq!(listed[0].title.as_deref(), Some(title.as_str()));
-    let (content, _, size) = safe_fs::read_notebook(dir.path(), "snow.goose.sql").unwrap();
+    let (content, _, size) = read_notebook(dir.path(), "snow.goose.sql").unwrap();
     assert_eq!((content.as_str(), size), (text.as_str(), text.len() as u64));
 }
 
@@ -1152,9 +1159,10 @@ fn notebook_reads_stop_at_the_size_limit_even_if_the_file_grows() {
 
 #[tokio::test]
 async fn workspace_reader_grants_stamp_replaced_objects_at_the_same_uri() {
-    let store = Arc::new(mock_s3::MockS3Server::default());
+    let store = Arc::new(crate::common::mock_s3::MockS3Server::default());
     let (addr, shutdown, service) =
-        mock_s3::start(store.clone(), "fixture", Some(("reader", "fixture-token"))).await;
+        crate::common::mock_s3::start(store.clone(), "fixture", Some(("reader", "fixture-token")))
+            .await;
     tokio::task::spawn_blocking(move || {
         use goose_io::workspace::{TrustPosture, WorkspaceFormat, parse_str};
 
@@ -1178,9 +1186,9 @@ async fn workspace_reader_grants_stamp_replaced_objects_at_the_same_uri() {
         let control = ControlPlane::new(ControlPlaneConfig {
             allow_local_paths: true, mode: "sql".into(), ..Default::default()
         });
-        control.catalog.write_state().session.apply_workspace(&spec, TrustPosture::TrustedHost).unwrap();
+        control.catalog.with_session_mut_for_test(|session| session.apply_workspace(&spec, TrustPosture::TrustedHost)).unwrap();
         let record = control.catalog.get_table("events").unwrap();
-        assert!(matches!(record.registration, crate::catalog::Registration::Other));
+        assert!(record.is_other_registration_for_test());
         assert!(!serde_json::to_string(&record).unwrap().contains("fixture-secret"));
         let inspect = || {
             let before = store.signed_with_session_token.load(Ordering::Relaxed);

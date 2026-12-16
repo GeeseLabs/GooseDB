@@ -33,15 +33,15 @@ use super::format::Encoder;
 use super::format::Format;
 use crate::ControlError;
 
-pub(crate) enum ResultChunk {
+pub enum ResultChunk {
     Data(Vec<u8>),
     Final(Vec<u8>),
 }
 
-pub(crate) type Packet = io::Result<ResultChunk>;
-pub(crate) type Body = BoundedReceiver<Packet>;
+pub type Packet = io::Result<ResultChunk>;
+pub type Body = BoundedReceiver<Packet>;
 
-pub(crate) fn blocking_send_packet(
+pub fn blocking_send_packet(
     runtime: &tokio::runtime::Handle,
     send: &BoundedSender<Packet>,
     packet: Packet,
@@ -136,14 +136,14 @@ enum Cursor {
     Closed,
 }
 
-pub(crate) enum Attachment {
+pub enum Attachment {
     Pending,
     AlreadyAttached,
     Closed,
     Attached(Body, LiveBody),
 }
 
-pub(crate) struct LiveArrow {
+pub struct LiveArrow {
     writer: Mutex<Option<Encoder<Writer>>>,
     sender: Mutex<Option<Arc<BoundedSender<Packet>>>>,
     cursor: Mutex<Cursor>,
@@ -297,7 +297,7 @@ impl LiveArrow {
     }
 }
 
-pub(crate) struct LiveBody(Arc<LiveArrow>);
+pub struct LiveBody(Arc<LiveArrow>);
 impl LiveBody {
     pub fn complete(&self) -> bool {
         self.0.succeeded.load(Ordering::Acquire)
@@ -309,72 +309,5 @@ impl Drop for LiveBody {
             self.0.disconnected.store(true, Ordering::Release);
             self.0.cancel.store(true, Ordering::Release);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn encoder_failure_precedes_terminal_publication() {
-        let stream = Arc::new(LiveArrow::new(Arc::default()));
-        assert!(matches!(stream.attach(Format::Arrow), Attachment::Pending));
-        assert!(stream.may_retry());
-        let encoder = stream.clone();
-        let encoded = Arc::new(ManualResetEvent::default());
-        let ready = encoded.clone();
-        let run = std::thread::spawn(move || {
-            encoder
-                .start_empty(&Schema::new(vec![goose_ir::Field::new(
-                    "n",
-                    goose_ir::DataType::Int64,
-                    false,
-                )]))
-                .unwrap();
-            ready.set();
-        });
-        stream.wait(Duration::from_secs(2)).await;
-        assert!(!stream.may_retry());
-        let Attachment::Attached(mut reader, guard) = stream.attach(Format::Arrow) else {
-            panic!("schema should be ready")
-        };
-        loop {
-            tokio::select! {
-                ()=encoded.wait()=>break,
-                chunk=reader.recv()=>{chunk.unwrap().unwrap();}
-            }
-        }
-        run.join().unwrap();
-        // Disconnect only the byte receiver. This forces the EOS write itself
-        // to report failure independently of a cancellation flag.
-        drop(reader);
-        let encoder = stream.clone();
-        assert!(
-            std::thread::spawn(move || encoder.finish_encoder())
-                .join()
-                .unwrap()
-                .is_err()
-        );
-        stream.publish(false);
-        assert!(!guard.complete());
-        assert!(matches!(stream.attach(Format::Arrow), Attachment::Closed));
-    }
-
-    #[test]
-    fn blocking_send_packet_returns_broken_pipe_when_runtime_shuts_down() {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .unwrap();
-        let handle = rt.handle().clone();
-        let (send, _recv) = asyncband::mpsc::bounded(1);
-        // Fill capacity=1 so the next send must park on the runtime.
-        send.try_send(Ok(ResultChunk::Data(vec![1]))).unwrap();
-        drop(rt);
-        let err = blocking_send_packet(&handle, &send, Ok(ResultChunk::Data(vec![2])))
-            .expect_err("shut-down runtime must immediately drop oneshot sender and fail");
-        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
     }
 }

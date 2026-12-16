@@ -260,7 +260,7 @@ impl SchemaProvider for ControlSchemaProvider<'_> {
 
 /// Diagnostics requested by the caller that consumes the prepared statement.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum PlanCapture {
+pub enum PlanCapture {
     None,
     Trees,
     Trace,
@@ -391,29 +391,29 @@ impl QueryPreview {
     }
 }
 
-pub(super) struct PreparedSql {
+pub struct PreparedSql {
     pub(super) referenced_tables: Option<Vec<String>>,
     pub(super) admission_trace: Option<goose_optimizer::JoinTrace>,
     pub(super) discovery_snapshot: Option<Arc<CatalogState>>,
     pub(super) explain: Option<ExplainOptions>,
-    pub(super) logical_tree: Option<Box<ExplainNode>>,
-    pub(super) optimized: goose_optimizer::PreRoutingPlan,
-    pub(super) bytes: u64,
+    pub logical_tree: Option<Box<ExplainNode>>,
+    pub optimized: goose_optimizer::PreRoutingPlan,
+    pub bytes: u64,
 }
-pub(super) enum PreparedStatement {
+pub enum PreparedStatement {
     Plan(PreparedSql),
     Direct(SqlStatement),
 }
 impl PreparedStatement {
-    pub(super) fn bytes(&self) -> u64 {
+    pub fn bytes(&self) -> u64 {
         match self {
             Self::Plan(p) => p.bytes,
             Self::Direct(_) => 0,
         }
     }
 }
-pub(super) struct AdmissionPlan {
-    pub(super) prepared: PreparedStatement,
+pub struct AdmissionPlan {
+    pub prepared: PreparedStatement,
     sources: std::collections::HashMap<String, Arc<dyn goose_io::TableSource>>,
 }
 impl AdmissionPlan {
@@ -1112,53 +1112,35 @@ impl ControlPlane {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn estimation_skips_plan_text_and_rule_trace() {
-        let control = ControlPlane::new(Default::default());
-        let state = control.catalog.read_state();
-        let sql = "EXPLAIN VERBOSE SELECT 1 + 1";
-        let PreparedStatement::Plan(prepared) =
-            control.prepare_sql(sql, &state, PlanCapture::None).unwrap()
-        else {
-            panic!("expected a query plan");
-        };
-        assert!(prepared.logical_tree.is_none());
-        assert!(prepared.optimized.trace.is_none());
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+impl ControlPlane {
+    pub fn prepare_sql_for_test(
+        &self,
+        sql: &str,
+        capture: PlanCapture,
+    ) -> exn::Result<PreparedStatement, ControlError> {
+        let state = self.catalog.read_state();
+        self.prepare_sql(sql, &state, capture)
     }
 
-    #[test]
-    fn binding_defers_only_dynamic_pivot_discovery() {
-        let control = ControlPlane::new(Default::default());
-        let state = control.catalog.read_state();
-        for sql in [
-            "WITH pivot_events AS (SELECT 'pivot' AS msg) SELECT msg FROM pivot_events",
-            "PIVOT (VALUES ('blue', 1)) t(k,v) ON k IN ('blue') USING SUM(v)",
-            "UNPIVOT (VALUES (1,10,20)) t(id,a,b) ON a,b INTO NAME field VALUE metric",
-            "EXPLAIN PIVOT (VALUES ('blue', 1)) t(k,v) ON k USING SUM(v)",
-        ] {
-            assert!(
-                control
-                    .try_prepare_sql(sql, &state, PlanCapture::Trees, false)
-                    .unwrap()
-                    .is_some(),
-                "{sql}"
-            );
-        }
-        for sql in [
-            "PIVOT (VALUES ('blue', 1)) t(k,v) ON k USING SUM(v)",
-            "SELECT * FROM (VALUES ('blue', 1)) t(k,v) PIVOT(SUM(v) FOR k IN (ANY))",
-        ] {
-            assert!(
-                control
-                    .try_prepare_sql(sql, &state, PlanCapture::Trees, false)
-                    .unwrap()
-                    .is_none(),
-                "{sql}"
-            );
-        }
+    pub fn try_prepare_sql_for_test(
+        &self,
+        sql: &str,
+        capture: PlanCapture,
+        discover: bool,
+    ) -> exn::Result<Option<PreparedStatement>, ControlError> {
+        let state = self.catalog.read_state();
+        self.try_prepare_sql(sql, &state, capture, discover)
+    }
+
+    pub fn admission_plan_for_test(
+        &self,
+        sql: &str,
+        cfg: &PoolConfig,
+        cap: Option<u64>,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> exn::Result<(AdmissionPlan, crate::routing::WorkerDemand), ControlError> {
+        self.admission_plan(sql, cfg, cap, cancel)
     }
 }

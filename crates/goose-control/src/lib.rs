@@ -24,7 +24,7 @@ pub mod cluster;
 mod direct;
 pub mod error;
 mod execution;
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(feature = "test-utils")]
 #[doc(hidden)]
 pub mod fuzzing;
 pub mod history;
@@ -53,16 +53,48 @@ pub use jobs::JobStoreTier;
 pub use jobs::MemoryJobStore;
 pub use notebooks::SourceVersionDriftDto;
 pub use notebooks::SourceVersionDto;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub mod catalog_refresh;
+#[cfg(not(feature = "test-utils"))]
 mod catalog_refresh;
 mod http_client;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub mod http_protocol;
+#[cfg(not(feature = "test-utils"))]
 mod http_protocol;
 pub mod http_server;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub mod local_admission;
+#[cfg(not(feature = "test-utils"))]
 mod local_admission;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub mod metrics;
+#[cfg(not(feature = "test-utils"))]
 mod metrics;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub mod planning;
+#[cfg(not(feature = "test-utils"))]
 mod planning;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub mod pool;
+#[cfg(not(feature = "test-utils"))]
 mod pool;
 pub mod provisioner;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub mod routing;
+#[cfg(not(feature = "test-utils"))]
 mod routing;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub mod worker_bootstrap;
+#[cfg(not(feature = "test-utils"))]
 mod worker_bootstrap;
 pub mod worker_channel;
 use std::path::Path;
@@ -1048,158 +1080,59 @@ impl ControlPlane {
     }
 }
 
-#[cfg(test)]
-mod shuffle_tests {
-    use goose_io::workspace::TrustPosture;
-    use goose_io::workspace::WorkspaceSpec;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub fn parse_tenant_for_test(id: Option<&str>) -> Result<goose_ir::TenantTag, ControlError> {
+    parse_tenant(id)
+}
 
-    use super::*;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+impl QueryExecutionResponse {
+    pub fn committed_for_test(&self) -> bool {
+        self.committed
+    }
+}
 
-    #[test]
-    fn coordinator_rejects_client_compute_bindings() {
-        let spec = WorkspaceSpec::parse(
-            r#"[catalogs.prod]
-type="remote"
-compute="sg""#,
-        )
-        .unwrap();
-        let control = ControlPlane::new(ControlPlaneConfig::default());
-        assert!(control.reload_workspace(None, Some(&spec)).is_err());
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+impl ControlPlane {
+    pub fn set_caller_for_test(&mut self, caller: Option<goose_io::auth::CallerIdentity>) {
+        self.caller = caller;
     }
 
-    #[test]
-    fn shuffle_uses_the_operator_snapshot_with_a_prefix_limited_grant() {
-        let workspace = |region| {
-            WorkspaceSpec::parse(&format!(
-                r#"[auth.warehouse]
-type="s3"
-scope="s3://warehouse"
-region="{region}"
-access_key_id.literal="fixture"
-secret_access_key.literal="fixture""#
-            ))
-            .unwrap()
-        };
-        let root = "s3://warehouse/tmp/shuffle";
-        let control = ControlPlane::new(ControlPlaneConfig {
-            shuffle_uri: Some(root.into()),
-            shuffle_mode: goose_exec::ShuffleMode::ObjectStore,
-            ..Default::default()
-        });
-        control
-            .reload_workspace(None, Some(&workspace("one")))
-            .unwrap();
-        let session = control.session_overlay();
-        control
-            .reload_workspace(None, Some(&workspace("two")))
-            .unwrap();
-        let mut request = workspace("request");
-        let auth = request.auth.remove("warehouse").unwrap();
-        request.auth.insert("request".into(), auth);
-        session
-            .apply_workspace(&request, TrustPosture::RemoteUntrusted)
-            .unwrap();
-        for (request, region) in [(session, "one"), (control.session_overlay(), "two")] {
-            let mut cfg = request
-                .catalog
-                .read_session()
-                .config()
-                .clone()
-                .with_execution_mode(goose_exec::ExecutionMode::DistributedTcp {
-                    worker_addrs: vec!["worker:1".into()],
-                });
-            request.configure_shuffle(&mut cfg).unwrap();
-            assert_eq!(cfg.shuffle_credentials.len(), 1);
-            let (prefix, properties, _) = &cfg.shuffle_credentials[0];
-            assert_eq!(prefix, root);
-            assert!(properties.contains(&("s3.region".into(), region.into())));
-        }
+    pub fn has_tenant_for_test(&self) -> bool {
+        self.tenant.is_some()
     }
 
-    #[test]
-    fn internal_shuffle_secret_and_explicit_shuffle_credentials_are_isolated_from_user_sessions() {
-        let root = "s3://flock/shuffle";
-        let spec = WorkspaceSpec::parse(
-            r#"[auth.shuffle_r2]
-type="s3"
-scope="s3://flock/shuffle/"
-region="auto"
-endpoint="https://objects.invalid"
-access_key_id.literal="sample-id"
-secret_access_key.literal="sample-secret"
-internal=true"#,
-        )
-        .unwrap();
-        let control = ControlPlane::new(ControlPlaneConfig {
-            shuffle_uri: Some(root.into()),
-            shuffle_mode: goose_exec::ShuffleMode::Auto,
-            ..Default::default()
-        });
-        control.reload_workspace(None, Some(&spec)).unwrap();
-        let session = control.session_overlay();
+    pub fn principal_mut_for_test(&mut self) -> &mut Arc<goose_io::auth::Principal> {
+        &mut self.principal
+    }
 
-        // User SQL sessions cannot resolve the internal shuffle secret for direct reads or writes.
-        let user_creds = session
-            .catalog
-            .read_session()
-            .credentials_for_location("s3://flock/shuffle/part_0.parquet")
-            .unwrap();
-        assert!(user_creds.is_empty());
+    pub fn auth_state_for_test(&self) -> Arc<AuthState> {
+        self.auth_state()
+    }
 
-        // Multi-worker tunnel execution still resolves the internal secret for object-store
-        // shuffle.
-        let mut cfg = session
-            .catalog
-            .read_session()
-            .config()
-            .clone()
-            .with_execution_mode(goose_exec::ExecutionMode::DistributedTcp {
-                worker_addrs: vec!["tunnel://w-1#1".into(), "tunnel://w-2#2".into()],
-            });
-        session.configure_shuffle(&mut cfg).unwrap();
-        assert_eq!(cfg.shuffle_mode, goose_exec::ShuffleMode::ObjectStore);
-        assert_eq!(cfg.shuffle_credentials.len(), 1);
-        let (prefix, properties, _) = &cfg.shuffle_credentials[0];
-        assert_eq!(prefix, root);
-        assert!(properties.contains(&("s3.endpoint".into(), "https://objects.invalid".into())));
+    pub fn request_snapshot_for_test(&self) -> Self {
+        self.request_snapshot()
+    }
 
-        // Explicit ControlPlaneConfig::shuffle_credentials takes precedence and stays isolated.
-        let explicit = goose_io::credentials::StorageCredentials::from_properties(
-            root,
-            std::collections::HashMap::from([
-                ("s3.region".into(), "explicit-region".into()),
-                ("s3.endpoint".into(), "https://explicit.invalid".into()),
-            ]),
-        )
-        .unwrap();
-        let isolated = ControlPlane::new(ControlPlaneConfig {
-            shuffle_uri: Some(root.into()),
-            shuffle_mode: goose_exec::ShuffleMode::ObjectStore,
-            shuffle_credentials: Some(explicit),
-            ..Default::default()
-        });
-        isolated.reload_workspace(None, Some(&spec)).unwrap();
-        let isolated_session = isolated.session_overlay();
-        assert!(
-            isolated_session
-                .catalog
-                .read_session()
-                .credentials_for_location("s3://flock/shuffle/part_0.parquet")
-                .unwrap()
-                .is_empty()
-        );
-        let mut isolated_cfg = isolated_session
-            .catalog
-            .read_session()
-            .config()
-            .clone()
-            .with_execution_mode(goose_exec::ExecutionMode::DistributedTcp {
-                worker_addrs: vec!["worker:1".into()],
-            });
-        isolated_session
-            .configure_shuffle(&mut isolated_cfg)
-            .unwrap();
-        let (_, explicit_props, _) = &isolated_cfg.shuffle_credentials[0];
-        assert!(explicit_props.contains(&("s3.region".into(), "explicit-region".into())));
+    pub fn configure_shuffle_for_test(
+        &self,
+        config: &mut ExecutionConfig,
+    ) -> exn::Result<(), ControlError> {
+        self.configure_shuffle(config)
+    }
+
+    pub fn enter_inspection_limits_for_test(&self, timeout_ms: Option<u64>) -> impl Drop {
+        self.enter_inspection_limits(timeout_ms)
+    }
+
+    pub fn lock_catalog_update_read_for_test(&self) -> impl Drop + '_ {
+        self.catalog_update.read()
+    }
+
+    pub fn is_catalog_update_locked_for_test(&self) -> bool {
+        self.catalog_update.snapshot.try_read().is_none()
     }
 }

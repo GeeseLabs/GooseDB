@@ -118,13 +118,13 @@ impl PoolConfig {
             .min(self.max_workers)
             .min(splits.unwrap_or(usize::MAX).max(1))
     }
-    pub(crate) fn retry(&self, read_only: bool, used: usize, code: ErrorCode) -> Option<usize> {
+    pub fn retry(&self, read_only: bool, used: usize, code: ErrorCode) -> Option<usize> {
         let retryable = code == ErrorCode::MemoryLimitExceeded;
         (read_only && self.oom_retry_enabled && used > 0 && used < self.max_workers && retryable)
             .then(|| used.saturating_mul(2).min(self.max_workers))
     }
 }
-pub(crate) fn split_count(
+pub fn split_count(
     plan: &LogicalPlan,
     catalog: &std::collections::HashMap<String, Arc<dyn TableSource>>,
     size: usize,
@@ -144,14 +144,14 @@ pub(crate) fn split_count(
     .ok()?;
     Some(total)
 }
-struct Waiting {
-    tenant: goose_ir::TenantTag,
-    need: usize,
-    bytes: u64,
-    since: Instant,
+pub struct Waiting {
+    pub tenant: goose_ir::TenantTag,
+    pub need: usize,
+    pub bytes: u64,
+    pub since: Instant,
 }
 impl Waiting {
-    fn priority_at(&self, now: Instant) -> (bool, u64) {
+    pub fn priority_at(&self, now: Instant) -> (bool, u64) {
         let old = now.saturating_duration_since(self.since) >= Duration::from_secs(30);
         (!old, if old { 0 } else { self.bytes })
     }
@@ -165,15 +165,15 @@ struct ActiveLease {
     width: usize,
     provisioning_target: usize,
 }
-struct State {
-    clock: goose_ir::WfqClock,
-    pending: BTreeMap<String, Waiting>,
+pub struct State {
+    pub clock: goose_ir::WfqClock,
+    pub pending: BTreeMap<String, Waiting>,
     active_leases: BTreeMap<String, ActiveLease>,
     leased_slots: BTreeMap<String, usize>,
     prewarm: Option<PrewarmHint>,
     stopped: bool,
     epoch: u64,
-    provisioning: BTreeSet<String>,
+    pub provisioning: BTreeSet<String>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -194,7 +194,7 @@ impl State {
         self.head_at(Instant::now())
     }
 
-    fn head_at(&self, now: Instant) -> Option<&str> {
+    pub fn head_at(&self, now: Instant) -> Option<&str> {
         self.pending
             .iter()
             .min_by_key(|(id, waiting)| {
@@ -232,7 +232,7 @@ impl State {
             .map_or(0, |hint| hint.workers)
     }
 
-    fn demand(&self, limits: &PoolConfig) -> usize {
+    pub fn demand(&self, limits: &PoolConfig) -> usize {
         let max_single_job_need = self
             .active_leases
             .values()
@@ -273,11 +273,11 @@ impl State {
         now_idle
     }
 }
-pub(crate) struct Pool {
+pub struct Pool {
     pub cfg: PoolConfig,
     pub(super) name: &'static str,
     url: String,
-    state: Mutex<State>,
+    pub state: Mutex<State>,
     changed: Condvar,
 }
 pub struct PoolGuard {
@@ -317,7 +317,7 @@ impl Drop for Registration<'_> {
     }
 }
 
-pub(crate) struct Lease<'a> {
+pub struct Lease<'a> {
     tenant: goose_ir::TenantTag,
     granted: Instant,
     pool: &'a Pool,
@@ -342,11 +342,11 @@ impl Drop for Lease<'_> {
         self.pool.notify(&mut state);
     }
 }
-pub(crate) enum AcquireOutcome<'a> {
+pub enum AcquireOutcome<'a> {
     Leased(Lease<'a>),
     TimedOut,
 }
-pub(super) enum WarmAdmission<'a> {
+pub enum WarmAdmission<'a> {
     Unavailable,
     Local,
     Published(Lease<'a>),
@@ -379,7 +379,7 @@ impl Pool {
         (workers, idle)
     }
 
-    pub(super) fn preview_width(&self, cluster: &ClusterState, demand: &WorkerDemand) -> usize {
+    pub fn preview_width(&self, cluster: &ClusterState, demand: &WorkerDemand) -> usize {
         if demand.cold == 0 {
             return 0;
         }
@@ -392,7 +392,7 @@ impl Pool {
         }
     }
 
-    pub(super) fn try_publish_warm<'a>(
+    pub fn try_publish_warm<'a>(
         &'a self,
         cluster: &'a ClusterState,
         id: &str,
@@ -508,7 +508,7 @@ impl Pool {
         }
     }
 }
-pub(crate) struct PoolMetrics {
+pub struct PoolMetrics {
     pub plan: ProvisioningPlan,
     pub drain_worker_ids: Vec<String>,
     pub provisioner: &'static str,
@@ -630,7 +630,7 @@ impl Pool {
         self.metrics_locked(&state, workers, cluster.coordinator_id(), None, None)
     }
 
-    pub(crate) fn provisioning_plan(
+    pub fn provisioning_plan(
         &self,
         cluster: &ClusterState,
         coordinator_id: &str,
@@ -649,7 +649,7 @@ impl Pool {
     }
 
     /// Pending jobs and held worker slots for each tenant in the pool clock.
-    pub(crate) fn tenant_slots(&self) -> Vec<(goose_ir::TenantWfqSnapshot, usize, usize)> {
+    pub fn tenant_slots(&self) -> Vec<(goose_ir::TenantWfqSnapshot, usize, usize)> {
         let state = self.state.lock();
         let mut counts = BTreeMap::<&str, (usize, usize)>::new();
         for w in state.pending.values() {
@@ -764,7 +764,8 @@ impl Pool {
             }
         }
     }
-    #[cfg(test)]
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
     pub fn acquire<'a>(
         &'a self,
         cluster: &'a ClusterState,
@@ -889,5 +890,10 @@ impl Pool {
     }
 }
 
-#[cfg(test)]
-mod tests;
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+impl PoolGuard {
+    pub fn pool_for_test(&self) -> &Arc<Pool> {
+        &self.pool
+    }
+}

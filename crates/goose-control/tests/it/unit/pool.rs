@@ -12,8 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::*;
-use crate::ManualProvisioner;
+use std::sync::Arc;
+use std::time::Duration;
+
+use fastant::Instant;
+use goose_control::ClusterState;
+use goose_control::ManualProvisioner;
+use goose_control::PoolConfig;
+use goose_control::pool::*;
+use goose_control::routing::WorkerDemand;
+use goose_ir::ErrorCode;
+use goose_ir::LogicalPlan;
 #[test]
 fn capacity_bounds_and_retry_guardrails() {
     let c = PoolConfig::default();
@@ -52,16 +61,17 @@ fn capacity_bounds_and_retry_guardrails() {
 }
 fn register(c: &ClusterState, id: &str, addr: &str) {
     let w = c
-        .start_worker_registration(
+        .start_worker_registration_for_test(
             id.into(),
             addr.into(),
             None,
             (1, 1),
             1,
-            c.registration_snapshot(id).map(|entry| entry.generation),
+            c.registration_snapshot_for_test(id)
+                .map(|entry| entry.generation),
         )
         .unwrap();
-    c.finish_worker_registration(&w).unwrap();
+    c.finish_worker_registration_for_test(&w).unwrap();
 }
 
 #[test]
@@ -75,12 +85,12 @@ fn provisioning_plan_retains_draining_workers_until_all_leases_and_tasks_finish(
             Box::new(ManualProvisioner),
         )
         .unwrap();
-    let pool = &guard.pool;
+    let pool = guard.pool_for_test();
     let plan = || pool.provisioning_plan(&cluster, "site").unwrap();
     let initial = plan();
     assert_eq!(initial.desired_workers, 1);
     assert!(!initial.workers[0].releasable);
-    let maintenance = cluster.lease_warm_workers();
+    let maintenance = cluster.lease_warm_workers_for_test();
     let lease = pool
         .acquire(&cluster, "job_1", 1, 1, None, |_| Ok(()))
         .unwrap();
@@ -111,9 +121,14 @@ fn provisioning_plan_protects_maintenance_without_a_query_lease() {
             Box::new(ManualProvisioner),
         )
         .unwrap();
-    let lease = cluster.lease_warm_workers();
+    let lease = cluster.lease_warm_workers_for_test();
     cluster.drain_worker("worker").unwrap();
-    let plan = || guard.pool.provisioning_plan(&cluster, "site").unwrap();
+    let plan = || {
+        guard
+            .pool_for_test()
+            .provisioning_plan(&cluster, "site")
+            .unwrap()
+    };
     assert!(!plan().workers[0].releasable);
     drop(lease);
     assert!(plan().workers[0].releasable);
@@ -130,7 +145,7 @@ fn saturated_queue_admits_shortest_first_and_aged_jobs_take_priority() {
     let guard = c
         .start_pool(cfg, "http://localhost".into(), Box::new(ManualProvisioner))
         .unwrap();
-    let p = &guard.pool;
+    let p = guard.pool_for_test();
     let held = p.acquire(&c, "job_1", 1, 1, None, |_| Ok(())).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
@@ -179,7 +194,7 @@ fn pending_requests_age_across_tenant_weights() {
             Box::new(ManualProvisioner),
         )
         .unwrap();
-    let pool = &guard.pool;
+    let pool = guard.pool_for_test();
     let a = goose_ir::TenantTag::new("bulk", 100).unwrap();
     let b = goose_ir::TenantTag::new("priority", 300).unwrap();
     let mut state = pool.state.lock();
@@ -224,7 +239,7 @@ fn panicking_admission_callback_releases_queue_and_tenant_reference() {
             Box::new(ManualProvisioner),
         )
         .unwrap();
-    let pool = &guard.pool;
+    let pool = guard.pool_for_test();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = pool.acquire(&cluster, "job_101", 1, 20, None, |_| {
             panic!("status failed")
@@ -255,7 +270,7 @@ fn warm_publication_uses_idle_splits_without_raising_provisioning_demand() {
     let guard = cluster
         .start_pool(cfg, "local".into(), Box::new(ManualProvisioner))
         .unwrap();
-    let pool = &guard.pool;
+    let pool = guard.pool_for_test();
     for i in 0..4 {
         register(&cluster, &format!("w{i}"), &format!("addr{i}"));
     }
@@ -302,7 +317,7 @@ fn warm_first_attempt_can_start_while_the_provisioner_fills_the_pool() {
     let guard = cluster
         .start_pool(cfg, "local".into(), Box::new(ManualProvisioner))
         .unwrap();
-    let pool = &guard.pool;
+    let pool = guard.pool_for_test();
     register(&cluster, "w1", "addr1");
     let demand = WorkerDemand::new(3, 160 << 20, Some(8), 8, 1);
     assert_eq!(pool.preview_width(&cluster, &demand), 1);
@@ -479,7 +494,7 @@ fn spare_slot_is_available_when_lower_runtime_lease_already_holds_worker() {
         // Historical service puts light ahead of heavy on the fair clock.
         drop(
             guard
-                .pool
+                .pool_for_test()
                 .acquire(&cluster, "job_1", 1, 1, None, |_| Ok(()))
                 .unwrap(),
         );
@@ -487,13 +502,13 @@ fn spare_slot_is_available_when_lower_runtime_lease_already_holds_worker() {
     let lease_heavy = {
         let _tag = heavy.enter();
         guard
-            .pool
+            .pool_for_test()
             .acquire(&cluster, "job_2", 1, 1, None, |_| Ok(()))
             .unwrap()
     };
     let _tag = light.enter();
     let lease_light = guard
-        .pool
+        .pool_for_test()
         .acquire(&cluster, "job_3", 1, 1, None, |_| Ok(()))
         .unwrap();
     assert_eq!(lease_heavy.addrs, ["addr1"]);
@@ -514,7 +529,7 @@ fn grace_allows_partial_capacity_and_timeout_cleans_up_demand() {
         .unwrap();
     assert_eq!(
         guard
-            .pool
+            .pool_for_test()
             .acquire(&cluster, "job_1", 2, 10, None, |_| Ok(()))
             .err()
             .unwrap()
@@ -524,7 +539,7 @@ fn grace_allows_partial_capacity_and_timeout_cleans_up_demand() {
     assert_eq!(cluster.autoscaler_metrics().desired_workers, 0);
     register(&cluster, "only", "addr");
     let lease = guard
-        .pool
+        .pool_for_test()
         .acquire(&cluster, "job_2", 2, 10, None, |_| Ok(()))
         .unwrap();
     assert_eq!(lease.addrs, vec!["addr"]);
@@ -551,7 +566,7 @@ async fn webhook_retries_and_sends_exact_lifo_ids_and_warm_minimum() {
         .start_pool(
             cfg,
             "http://coordinator".into(),
-            Box::new(crate::WebhookProvisioner::new(url)),
+            Box::new(goose_control::WebhookProvisioner::new(url)),
         )
         .unwrap();
     for code in [503, 200] {
@@ -628,7 +643,7 @@ fn slot_multiplexed_demand_and_prewarm_behavior() {
     let guard = cluster
         .start_pool(cfg, "http://localhost".into(), Box::new(ManualProvisioner))
         .unwrap();
-    let p = &guard.pool;
+    let p = guard.pool_for_test();
 
     // 4 concurrent queries needing 1 worker share 1 warm worker (desired_workers == 1).
     let l1 = p
