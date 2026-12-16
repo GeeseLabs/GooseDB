@@ -240,15 +240,25 @@ impl RowVector {
     }
 
     pub fn concat(schema: Arc<Schema>, batches: &[RowVector]) -> exn::Result<Self, VectorError> {
-        let compacted: Vec<RowVector> = batches
+        let materialized: Vec<RowVector> = batches
             .iter()
-            .map(|b| b.compact())
-            .filter(|b| b.num_rows > 0)
+            .filter_map(|b| {
+                let b = if let Some(sel) = b.selection.as_ref().filter(|s| !s.is_all_selected()) {
+                    b.take_shared(&sel.to_indices())
+                } else if b.selection.is_some() {
+                    let mut dense = b.clone();
+                    dense.selection = None;
+                    dense
+                } else {
+                    b.clone()
+                };
+                (b.num_rows > 0).then_some(b)
+            })
             .collect();
-        if compacted.is_empty() {
+        if materialized.is_empty() {
             return Ok(Self::empty(schema));
         }
-        if let Some(batch) = compacted
+        if let Some(batch) = materialized
             .iter()
             .find(|batch| batch.columns.len() != schema.len())
         {
@@ -258,18 +268,18 @@ impl RowVector {
                 schema.len(),
             )));
         }
-        if compacted.len() == 1 {
-            return Ok(compacted.into_iter().next().unwrap());
+        if materialized.len() == 1 {
+            return Ok(materialized.into_iter().next().unwrap().into_compact());
         }
         let mut columns = Vec::with_capacity(schema.len());
-        let total_rows: usize = compacted.iter().map(|b| b.num_rows).sum();
+        let total_rows: usize = materialized.iter().map(|b| b.num_rows).sum();
         for (col_idx, field) in schema.fields.iter().enumerate() {
-            let col_vecs: Vec<&Vector> = compacted
+            let col_vecs: Vec<&Vector> = materialized
                 .iter()
                 .map(|b| b.columns[col_idx].as_ref())
                 .collect();
             let merged = Vector::concat(&field.data_type, &col_vecs)?;
-            columns.push(Arc::new(merged));
+            columns.push(Arc::new(merged.repack_sparse_slabs()));
         }
         Self::new_with_rows(schema, columns, total_rows)
     }
