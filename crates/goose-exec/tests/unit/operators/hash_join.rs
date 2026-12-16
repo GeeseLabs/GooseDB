@@ -3529,3 +3529,165 @@ fn right_semi_early_stops_probe_when_all_matchable_build_rows_match_and_respects
         "null-safe RightSemi must scan through morsel 5 to match NULL build row then stop early"
     );
 }
+
+#[test]
+fn cross_join_residual_filter_lazy_materialization_and_edge_cases() {
+    use std::collections::HashMap;
+
+    use goose_exec::ExecutionConfig;
+    use goose_exec::PhysicalPlan;
+    use goose_ir::BinaryOp;
+    use goose_ir::TableScanSpec;
+    use goose_ir::binary;
+    use goose_vector::AlignedBuffer;
+    use goose_vector::MemoryTableSource;
+    use goose_vector::TableSource;
+
+    let probe_schema = Arc::new(Schema::new(vec![
+        Field::new("p_keep", DataType::Int64, false),
+        Field::new("p_flt", DataType::Int64, false),
+        Field::new("p_drop", DataType::Int64, false),
+    ]));
+    let build_schema = Arc::new(Schema::new(vec![
+        Field::new("b_drop", DataType::Int64, false),
+        Field::new("b_flt", DataType::Int64, false),
+        Field::new("b_keep", DataType::Int64, false),
+    ]));
+    let out_schema = Schema::new(vec![
+        Field::new("p_keep", DataType::Int64, false),
+        Field::new("b_keep", DataType::Int64, false),
+    ]);
+
+    let make_batch = |schema: &Arc<Schema>, triples: &[(i64, i64, i64)]| {
+        RowVector::new(
+            Arc::clone(schema),
+            vec![
+                Vector::Flat(FlatVector::Int64 {
+                    values: AlignedBuffer::from_slice(
+                        &triples.iter().map(|t| t.0).collect::<Vec<_>>(),
+                    ),
+                    nulls: None,
+                }),
+                Vector::Flat(FlatVector::Int64 {
+                    values: AlignedBuffer::from_slice(
+                        &triples.iter().map(|t| t.1).collect::<Vec<_>>(),
+                    ),
+                    nulls: None,
+                }),
+                Vector::Flat(FlatVector::Int64 {
+                    values: AlignedBuffer::from_slice(
+                        &triples.iter().map(|t| t.2).collect::<Vec<_>>(),
+                    ),
+                    nulls: None,
+                }),
+            ],
+        )
+        .unwrap()
+    };
+
+    let run = |join_type: JoinType,
+               probe_rows: &[(i64, i64, i64)],
+               build_rows: &[(i64, i64, i64)],
+               filter: Option<Expr>|
+     -> Vec<(i64, i64)> {
+        let mut catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
+        catalog.insert(
+            "probe".to_string(),
+            Arc::new(MemoryTableSource::new(
+                "probe",
+                probe_schema.as_ref().clone(),
+                if probe_rows.is_empty() {
+                    vec![]
+                } else {
+                    vec![make_batch(&probe_schema, probe_rows)]
+                },
+            )),
+        );
+        catalog.insert(
+            "build".to_string(),
+            Arc::new(MemoryTableSource::new(
+                "build",
+                build_schema.as_ref().clone(),
+                if build_rows.is_empty() {
+                    vec![]
+                } else {
+                    vec![make_batch(&build_schema, build_rows)]
+                },
+            )),
+        );
+        let plan = PhysicalPlan::HashJoin {
+            build_side: Default::default(),
+            left: Box::new(PhysicalPlan::Scan {
+                spec: TableScanSpec::new("probe", probe_schema.as_ref().clone()),
+            }),
+            right: Box::new(PhysicalPlan::Scan {
+                spec: TableScanSpec::new("build", build_schema.as_ref().clone()),
+            }),
+            join_type,
+            on: vec![],
+            null_equals_null: vec![],
+            filter,
+            schema: out_schema.clone(),
+            output_projection: Some((vec![0], vec![2])),
+        };
+        let mut cfg = ExecutionConfig::default().with_num_drivers(1);
+        cfg.batch_size = 3;
+        let (batches, _) = goose_exec::Coordinator::execute(&plan, &cfg, &catalog).unwrap();
+        let mut out = Vec::new();
+        for batch in batches {
+            for r in 0..batch.num_rows {
+                let (ScalarValue::Int64(l), ScalarValue::Int64(rv)) =
+                    (batch.column(0).get_scalar(r), batch.column(1).get_scalar(r))
+                else {
+                    unreachable!()
+                };
+                out.push((l, rv));
+            }
+        }
+        out.sort_unstable();
+        out
+    };
+
+    let probe_data = [(10, 1, 901), (20, 3, 902), (30, 5, 903), (40, 7, 904)];
+    let build_data = [(801, 2, 100), (802, 4, 200), (803, 6, 300)];
+
+    for join_type in [JoinType::Cross, JoinType::Inner] {
+        // 1. Predicate references only non-projected columns (p_flt < b_flt), crosses
+        //    chunk_limit=3.
+        let lt = binary(col("p_flt"), BinaryOp::Lt, col("b_flt"));
+        assert_eq!(
+            run(join_type, &probe_data, &build_data, Some(lt.clone())),
+            vec![
+                (10, 100),
+                (10, 200),
+                (10, 300),
+                (20, 200),
+                (20, 300),
+                (30, 300),
+            ]
+        );
+
+        // 2. Zero matches under selective residual predicate.
+        let no_match = binary(col("p_flt"), BinaryOp::Gt, lit(100_i64));
+        assert!(run(join_type, &probe_data, &build_data, Some(no_match)).is_empty());
+
+        // 3. Empty probe or empty build with residual filter.
+        assert!(run(join_type, &[], &build_data, Some(lt.clone())).is_empty());
+        assert!(run(join_type, &probe_data, &[], Some(lt)).is_empty());
+
+        // 4. Constant residual predicates (empty residual_inputs: 0 columns materialized for
+        //    filter).
+        let always_true = binary(lit(1_i64), BinaryOp::Eq, lit(1_i64));
+        let always_false = binary(lit(1_i64), BinaryOp::Eq, lit(2_i64));
+        assert_eq!(
+            run(
+                join_type,
+                &probe_data[..2],
+                &build_data[..2],
+                Some(always_true)
+            ),
+            vec![(10, 100), (10, 200), (20, 100), (20, 200)]
+        );
+        assert!(run(join_type, &probe_data, &build_data, Some(always_false)).is_empty());
+    }
+}

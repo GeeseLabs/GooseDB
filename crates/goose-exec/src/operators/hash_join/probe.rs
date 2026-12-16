@@ -742,7 +742,9 @@ impl HashJoinTable {
             return Ok(());
         }
 
-        if self.join_type == JoinType::Cross {
+        if self.join_type == JoinType::Cross
+            || (self.join_type == JoinType::Inner && spec.probe_keys.is_empty())
+        {
             let compact_probe = probe_batch.compact();
             return self.probe_cross(&compact_probe, spec, t0, emit_batch);
         }
@@ -1215,11 +1217,8 @@ impl HashJoinTable {
         compact_probe: &RowVector,
         spec: &ProbeSpec<'_>,
         t0: Instant,
-        mut emit_batch: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
+        emit_batch: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
     ) -> exn::Result<(), ExecError> {
-        let residual_filter = spec.residual_filter;
-        let output_schema = spec.output_schema;
-        let output_projection = spec.output_projection;
         let chunk_limit = spec.batch_size.max(1);
         let probe_rows = compact_probe.num_rows;
         let bn = self.build_batch.num_rows;
@@ -1227,86 +1226,74 @@ impl HashJoinTable {
             self.metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
             return Ok(());
         }
-        let full_or_proj_schema = if residual_filter.is_some() {
-            Arc::new(compact_probe.schema.merge(&self.build_batch.schema))
-        } else {
-            Arc::clone(output_schema)
-        };
-        let assemble_spec = AssembleSpec {
-            probe_is_identity: false,
-            build_schema: &self.build_batch.schema,
-            output_schema: &full_or_proj_schema,
-            left_only: false,
-            can_have_null_build: false,
-            output_projection: if residual_filter.is_some() {
-                None
-            } else {
-                output_projection
-            },
-            right_col_map: self.right_col_map.as_deref(),
-        };
         let cap = (probe_rows.saturating_mul(bn)).min(chunk_limit);
-        let mut p_idx = Vec::with_capacity(cap);
-        let mut b_idx = Vec::with_capacity(cap);
-        let mut downstream_ns = 0u64;
+        let mut emitter = ProbeEmitter::new(self, compact_probe, spec, emit_batch);
+        let mut out_p = Vec::with_capacity(cap);
+        let mut out_b = Vec::with_capacity(cap);
 
-        let mut flush_cross =
-            |p_idxs: &mut Vec<u32>, b_idxs: &mut Vec<u32>| -> exn::Result<(), ExecError> {
-                if p_idxs.is_empty() {
+        if let Some(flt) = spec.residual_filter {
+            // Materialize only columns referenced by the residual predicate before
+            // gathering full output columns for surviving pairs.
+            let (candidate_schema, inputs) =
+                residual_inputs(flt, &compact_probe.schema, &self.build_batch.schema);
+            let candidate_schema = Arc::new(candidate_schema);
+            let cand_assemble = AssembleSpec {
+                probe_is_identity: false,
+                build_schema: &self.build_batch.schema,
+                output_schema: &candidate_schema,
+                left_only: false,
+                can_have_null_build: false,
+                output_projection: Some(&inputs),
+                right_col_map: None,
+            };
+            let mut cand_p = Vec::with_capacity(cap);
+            let mut cand_b = Vec::with_capacity(cap);
+            let mut eval_candidates = |cp: &mut Vec<u32>,
+                                       cb: &mut Vec<u32>,
+                                       out_p: &mut Vec<u32>,
+                                       out_b: &mut Vec<u32>|
+             -> exn::Result<(), ExecError> {
+                if cp.is_empty() {
                     return Ok(());
                 }
-                let mut out = assemble_join_batch(
-                    compact_probe,
-                    &self.build_batch,
-                    p_idxs,
-                    b_idxs,
-                    &assemble_spec,
-                )?;
-                p_idxs.clear();
-                b_idxs.clear();
-                if let Some(flt) = residual_filter {
-                    let (sel, _filter_charge) = self.eval_residual(flt, &out)?;
-                    if sel.active_count() == 0 {
-                        return Ok(());
-                    }
-                    out = out.with_selection(sel).compact();
-                    if let Some((l_idxs, r_idxs)) = output_projection {
-                        let l_len = compact_probe.columns.len();
-                        let mut proj_cols = Vec::with_capacity(l_idxs.len() + r_idxs.len());
-                        for &i in l_idxs {
-                            proj_cols.push(out.columns[i].clone());
-                        }
-                        for &j in r_idxs {
-                            proj_cols.push(out.columns[l_len + j].clone());
-                        }
-                        out = RowVector::new_with_rows(
-                            Arc::clone(output_schema),
-                            proj_cols,
-                            out.num_rows,
-                        )
-                        .map_err(ExecError::from_vector)?;
+                let cand_batch =
+                    assemble_join_batch(compact_probe, &self.build_batch, cp, cb, &cand_assemble)?;
+                let (sel, _filter_charge) = self.eval_residual(flt, &cand_batch)?;
+                for i in sel.iter_selected() {
+                    out_p.push(cp[i]);
+                    out_b.push(cb[i]);
+                    if out_p.len() >= chunk_limit {
+                        emitter.flush(out_p, out_b, false)?;
                     }
                 }
-                self.metrics.add_rows_out(out.num_rows as u64);
-                self.metrics.add_batches_out(1);
-                let d0 = Instant::now();
-                let res = emit_batch(out);
-                downstream_ns = downstream_ns.saturating_add(d0.elapsed().as_nanos() as u64);
-                res
+                cp.clear();
+                cb.clear();
+                Ok(())
             };
-
-        for pr in 0..probe_rows as u32 {
-            for br in 0..bn as u32 {
-                p_idx.push(pr);
-                b_idx.push(br);
-                if p_idx.len() >= chunk_limit {
-                    flush_cross(&mut p_idx, &mut b_idx)?;
+            for pr in 0..probe_rows as u32 {
+                for br in 0..bn as u32 {
+                    cand_p.push(pr);
+                    cand_b.push(br);
+                    if cand_p.len() >= chunk_limit {
+                        eval_candidates(&mut cand_p, &mut cand_b, &mut out_p, &mut out_b)?;
+                    }
                 }
             }
+            eval_candidates(&mut cand_p, &mut cand_b, &mut out_p, &mut out_b)?;
+            emitter.flush(&mut out_p, &mut out_b, false)?;
+        } else {
+            for pr in 0..probe_rows as u32 {
+                for br in 0..bn as u32 {
+                    out_p.push(pr);
+                    out_b.push(br);
+                    if out_p.len() >= chunk_limit {
+                        emitter.flush(&mut out_p, &mut out_b, false)?;
+                    }
+                }
+            }
+            emitter.flush(&mut out_p, &mut out_b, false)?;
         }
-        flush_cross(&mut p_idx, &mut b_idx)?;
-        self.metrics
-            .add_wall_ns((t0.elapsed().as_nanos() as u64).saturating_sub(downstream_ns));
+        emitter.finish_wall(t0);
         Ok(())
     }
 

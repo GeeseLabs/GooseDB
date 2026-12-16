@@ -1093,10 +1093,10 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
 
     macro_rules! checked_pairs {
         ($pairs:expr, $nulls:expr, $out:expr, $method:ident) => {{
-            $out.resize(len, 0);
-            let slots = $out.as_mut_slice().iter_mut().zip($pairs);
             let mut overflow = false;
             if let Some(valid) = $nulls {
+                $out.resize(len, 0);
+                let slots = $out.as_mut_slice().iter_mut().zip($pairs);
                 for (i, (slot, (a, b))) in slots.enumerate() {
                     if valid.is_set(i) {
                         let (value, failed) = a.$method(b);
@@ -1105,11 +1105,11 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
                     }
                 }
             } else {
-                for (slot, (a, b)) in slots {
+                $out.extend_exact($pairs.map(|(a, b)| {
                     let (value, failed) = a.$method(b);
-                    *slot = value;
                     overflow |= failed;
-                }
+                    value
+                }));
             }
             if overflow {
                 exn::bail!(VectorError::overflow("Integer arithmetic overflow"));
@@ -1129,7 +1129,7 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
                     };
                     let (right, nulls) = flat_prim_pair!($kind, rhs_cast);
                     $kernel!(
-                        std::iter::repeat(left).zip(right.as_slice().iter().copied()),
+                        std::iter::repeat_n(left, len).zip(right.as_slice().iter().copied()),
                         nulls.as_ref(),
                         out
                     );
@@ -1144,7 +1144,7 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
                         left.as_slice()
                             .iter()
                             .copied()
-                            .zip(std::iter::repeat(right)),
+                            .zip(std::iter::repeat_n(right, len)),
                         nulls.as_ref(),
                         out
                     );
@@ -1187,9 +1187,9 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
     macro_rules! float_lanes {
         ($pairs:expr, $nulls:expr, $out:expr) => {{
             match op {
-                BinaryOp::Add => $pairs.for_each(|(a, b)| $out.push(a + b)),
-                BinaryOp::Sub => $pairs.for_each(|(a, b)| $out.push(a - b)),
-                BinaryOp::Mul => $pairs.for_each(|(a, b)| $out.push(a * b)),
+                BinaryOp::Add => $out.extend_exact($pairs.map(|(a, b)| a + b)),
+                BinaryOp::Sub => $out.extend_exact($pairs.map(|(a, b)| a - b)),
+                BinaryOp::Mul => $out.extend_exact($pairs.map(|(a, b)| a * b)),
                 BinaryOp::Div | BinaryOp::Mod => {
                     for (i, (a, b)) in $pairs.enumerate() {
                         $out.push(if $nulls.is_some_and(|valid| !valid.is_set(i)) {

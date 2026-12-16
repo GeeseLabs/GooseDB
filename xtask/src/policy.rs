@@ -1106,7 +1106,7 @@ const UNMANAGED_ALLOWLIST: &[(&str, usize, usize, usize)] = &[
     ),
     (
         "crates/goose-exec/src/operators/hash_join/probe.rs",
-        3,
+        2,
         0,
         0,
     ),

@@ -642,6 +642,26 @@ impl<T: Copy + Default + Send + Sync + 'static> MutableBuffer<T> {
         self.len += slice.len();
     }
 
+    /// Writes every item from an exact-size iterator directly into uninitialized
+    /// spare capacity without a prior zero-fill pass.
+    #[inline]
+    pub fn extend_exact<I>(&mut self, iter: I)
+    where
+        I: ExactSizeIterator<Item = T>,
+    {
+        let count = iter.len();
+        self.reserve(count);
+        let spare = &mut self.spare_capacity_mut()[..count];
+        let mut written = 0;
+        for (slot, value) in spare.iter_mut().zip(iter) {
+            slot.write(value);
+            written += 1;
+        }
+        debug_assert_eq!(written, count);
+        // SAFETY: `written` elements starting at `self.len` were initialized above.
+        unsafe { self.set_len(self.len + written) };
+    }
+
     pub fn resize(&mut self, new_len: usize, val: T) {
         if new_len > self.len {
             let add = new_len - self.len;

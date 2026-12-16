@@ -200,3 +200,22 @@ fn from_take_small_dict_lut_matches_scalar_and_checks_bounds() {
         );
     }
 }
+
+#[test]
+fn extend_exact_handles_empty_prereserved_and_growing_buffers() {
+    let mut empty = MutableBuffer::<i64>::with_capacity(0);
+    empty.extend_exact(std::iter::empty());
+    assert!(empty.is_empty());
+
+    let mut exact = MutableBuffer::<i64>::with_capacity(4);
+    exact.extend_exact([10, 20, 30, 40].into_iter());
+    assert_eq!(exact.as_slice(), &[10, 20, 30, 40]);
+
+    let mut growing = MutableBuffer::<i64>::with_capacity(2);
+    growing.push(1);
+    growing.extend_exact((2_i32..11).map(|v| i64::from(v) * 3));
+    assert_eq!(
+        growing.freeze().as_slice(),
+        &[1, 6, 9, 12, 15, 18, 21, 24, 27, 30]
+    );
+}
