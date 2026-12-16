@@ -13,14 +13,14 @@
 // limitations under the License.
 
 use goose_ir::*;
-
-use super::*;
-use crate::OptimizerRule;
-use crate::test_utils::count_nodes;
-use crate::test_utils::filter;
-use crate::test_utils::join;
-use crate::test_utils::project;
-use crate::test_utils::scan;
+use goose_optimizer::OptimizerRule;
+use goose_optimizer::rules::*;
+use goose_optimizer::test_utils::bindings;
+use goose_optimizer::test_utils::count_nodes;
+use goose_optimizer::test_utils::filter;
+use goose_optimizer::test_utils::join;
+use goose_optimizer::test_utils::project;
+use goose_optimizer::test_utils::scan;
 
 fn scalar(p: LogicalPlan, name: &str) -> LogicalPlan {
     let agg = count_star();
@@ -239,7 +239,7 @@ fn aggregate_fusion_factors_common_conjuncts_and_preserves_partial_overlap() {
         scalar(filter(s2.clone(), arith_pred(8)), "x"),
         scalar(filter(s2, arith_pred(9)), "y"),
     );
-    let optimized = crate::Optimizer::new().optimize(tree2).unwrap();
+    let optimized = goose_optimizer::Optimizer::new().optimize(tree2).unwrap();
     assert_eq!(
         count_nodes(
             &optimized,
@@ -258,7 +258,7 @@ fn aggregate_fusion_factors_common_conjuncts_and_preserves_partial_overlap() {
                 right,
                 condition,
                 ..
-            } if !super::bindings::split_join_condition_infallible(
+            } if !goose_optimizer::test_utils::bindings::split_join_condition_infallible(
                 condition.as_ref(),
                 &left.schema_ref(),
                 &right.schema_ref(),
@@ -679,7 +679,7 @@ fn inner_below_left_preserves_fields_and_rebinds_only_preserved_columns() {
         )
     };
     let orig = make(qualified_col("a", "k"), Some(col("a.v").lt(col("c.k"))));
-    let out = super::outer::rewrite(orig.clone());
+    let out = goose_optimizer::test_utils::outer::rewrite(orig.clone());
     assert!(out.transformed);
     assert_eq!(out.data.schema(), orig.schema());
     let LogicalPlan::Project { input, exprs, .. } = &out.data else {
@@ -699,7 +699,7 @@ fn inner_below_left_preserves_fields_and_rebinds_only_preserved_columns() {
     else {
         panic!()
     };
-    let (_, filter) = super::bindings::split_join_condition_infallible(
+    let (_, filter) = goose_optimizer::test_utils::bindings::split_join_condition_infallible(
         condition.as_ref(),
         &left.schema_ref(),
         &right.schema_ref(),
@@ -717,7 +717,7 @@ fn inner_below_left_preserves_fields_and_rebinds_only_preserved_columns() {
             condition: ic,
             ..
         } if {
-            let (on, _) = super::bindings::split_join_condition_infallible(
+            let (on, _) = goose_optimizer::test_utils::bindings::split_join_condition_infallible(
                 ic.as_ref(),
                 &il.schema_ref(),
                 &ir.schema_ref(),
@@ -732,7 +732,7 @@ fn inner_below_left_preserves_fields_and_rebinds_only_preserved_columns() {
         make(col("a.k"), Some(col("b.k").gt(lit(0i64)))),
     ] {
         assert!(!matches!(
-            super::outer::rewrite(plan).data,
+            goose_optimizer::test_utils::outer::rewrite(plan).data,
             LogicalPlan::Project { .. }
         ));
     }

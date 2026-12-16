@@ -39,7 +39,7 @@ use crate::rules::bindings::resolved_col_ref;
 use crate::rules::bindings::same_physical_expr;
 use crate::rules::bindings::unalias;
 
-pub(super) struct DependentJoin {
+pub struct DependentJoin {
     domain: LogicalPlan,
     bindings: Vec<(Expr, Field)>,
 }
@@ -89,7 +89,7 @@ pub(super) fn has_deep_binding(plan: &LogicalPlan, source: &Schema) -> bool {
 
 impl DependentJoin {
     #[stacksafe::stacksafe]
-    pub(super) fn required(plan: &LogicalPlan, above_aggregate: bool) -> bool {
+    pub fn required(plan: &LogicalPlan, above_aggregate: bool) -> bool {
         let aggregate = matches!(plan, LogicalPlan::Aggregate { .. });
         if let LogicalPlan::Aggregate {
             group_exprs,
@@ -126,7 +126,7 @@ impl DependentJoin {
             .any(|p| Self::required(p, aggregate || above_aggregate))
     }
 
-    pub(super) fn new(
+    pub(crate) fn new(
         source: LogicalPlan,
         inner: &LogicalPlan,
         rewrite: &mut Rewrite,
@@ -178,7 +178,7 @@ impl DependentJoin {
         schema
     }
 
-    pub(super) fn eliminate(
+    pub(crate) fn eliminate(
         &self,
         plan: LogicalPlan,
         rewrite: &mut Rewrite,
@@ -558,68 +558,5 @@ impl DependentJoin {
             exprs,
             schema: self.extended(original),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use goose_ir::ColumnId;
-    use goose_ir::DataType;
-    use goose_ir::split_conjunction;
-
-    use super::*;
-    use crate::test_utils::join;
-    use crate::test_utils::scan;
-
-    #[test]
-    fn binding_equalities_guard_the_original_join_condition() {
-        let mut rewrite = Rewrite::default();
-        let outer = Expr::OuterColumn {
-            id: ColumnId::UNBOUND,
-            qualifier: None,
-            name: "o".into(),
-            data_type: DataType::Int64,
-            nullable: true,
-            depth: 1,
-        };
-        // A row from another binding may have o = 0, so the division must wait
-        // until the pair is known to share a binding.
-        let condition = binary(goose_ir::col("x"), BinaryOp::Div, outer).gt(lit(1i64));
-        let inner = join(
-            scan("l", &["x"]),
-            scan("r", &["y"]),
-            JoinType::Left,
-            vec![],
-            Some(condition),
-        );
-        let dependent = DependentJoin::new(scan("outer", &["o"]), &inner, &mut rewrite).unwrap();
-        let pulled = dependent.eliminate(inner, &mut rewrite).unwrap();
-        let mut node = &pulled.plan;
-        while let LogicalPlan::Project { input, .. } = node {
-            node = input;
-        }
-        let LogicalPlan::Join {
-            condition: Some(filter),
-            ..
-        } = node
-        else {
-            panic!("{}", pulled.plan.display_tree())
-        };
-        let conjuncts = split_conjunction(filter.clone());
-        assert_eq!(conjuncts.len(), 2, "{filter}");
-        assert!(matches!(
-            &conjuncts[0],
-            Expr::BinaryExpr {
-                op: BinaryOp::IsNotDistinctFrom,
-                ..
-            }
-        ));
-        assert!(matches!(
-            &conjuncts[1],
-            Expr::BinaryExpr {
-                op: BinaryOp::Gt,
-                ..
-            }
-        ));
     }
 }

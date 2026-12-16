@@ -13,17 +13,33 @@
 // limitations under the License.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
+use goose_ir::Expr;
+use goose_ir::JoinType;
+use goose_ir::LogicalPlan;
+use goose_ir::Schema;
+use goose_ir::StatisticsProvider;
 use goose_ir::TableStatistics;
 use goose_ir::col;
-
-use super::*;
+use goose_ir::col_ref;
+use goose_ir::properties::NumericBound;
+use goose_ir::properties::expr_numeric_bound;
+use goose_ir::properties::expr_supports_numeric_bound;
+use goose_ir::stats::CardinalityEstimate;
+use goose_ir::stats::Estimate;
+use goose_ir::stats::Provenance;
+use goose_ir::stats::cardinality::price_join_uncertainty;
+use goose_ir::stats::cardinality::uncertain_join;
+use goose_ir::stats::estimate_predicate_selectivity;
+use goose_optimizer::test_utils::join_reorder::*;
 
 fn assert_join_reorder_snapshot(name: &str, value: impl AsRef<str>) {
     insta::with_settings!({
-        snapshot_path => "../../../tests/snapshots",
+        snapshot_path => "../snapshots",
         prepend_module_to_snapshot => false,
     }, {
         insta::assert_snapshot!(format!("join_reorder__{name}"), value.as_ref());
@@ -154,7 +170,7 @@ fn uncertain_pair_fanout_needs_a_second_key_at_both_ends_of_a_cycle() {
         };
         let (_, rows, _) = price_subsets(&[leaf; 3], &edges, &pricing, None);
         assert_eq!(rows[3], estimate.risk);
-        let point = 1000. * crate::cardinality::extra_key_selectivity(1);
+        let point = 1000. * goose_optimizer::test_utils::cardinality::extra_key_selectivity(1);
         let expected = if independent {
             point
         } else {
@@ -216,7 +232,7 @@ fn an_independent_cycle_anchors_an_adjacent_risk_to_its_own_inputs() {
     let (_, open, _) = price_subsets(&estimates, &edges[..2], &pricing, None);
     assert_eq!(closed[5], sales_date.risk);
     assert_eq!(closed[3], stock_sales.risk);
-    let extra = crate::cardinality::extra_key_selectivity(1);
+    let extra = goose_optimizer::test_utils::cardinality::extra_key_selectivity(1);
     assert_eq!(
         closed[7],
         (1000. * extra * (sales_date.risk / 1000.)).max(2000. * extra)
@@ -259,10 +275,9 @@ fn an_independent_cycle_anchors_an_adjacent_risk_to_its_own_inputs() {
 #[test]
 fn binary_joins_choose_the_smaller_build_without_join_output_statistics() {
     use goose_ir::stats::TableStatistics;
-
-    use crate::test_utils::MockStats;
-    use crate::test_utils::inner_join;
-    use crate::test_utils::scan;
+    use goose_optimizer::test_utils::MockStats;
+    use goose_optimizer::test_utils::inner_join;
+    use goose_optimizer::test_utils::scan;
 
     struct InputsOnly(MockStats);
     impl StatisticsProvider for InputsOnly {
@@ -295,9 +310,9 @@ fn binary_joins_choose_the_smaller_build_without_join_output_statistics() {
 
 #[test]
 fn missing_key_multiplicity_plans() {
-    use crate::test_utils::MockStats;
-    use crate::test_utils::inner_join;
-    use crate::test_utils::scan;
+    use goose_optimizer::test_utils::MockStats;
+    use goose_optimizer::test_utils::inner_join;
+    use goose_optimizer::test_utils::scan;
     let rows = [
         ("people", 1500000),
         ("purchases", 15000000),
@@ -354,9 +369,9 @@ fn missing_key_multiplicity_plans() {
 
 #[test]
 fn binary_unmeasured_join_reports_point_risk_and_an_independent_bound() {
-    use crate::test_utils::MockStats;
-    use crate::test_utils::inner_join;
-    use crate::test_utils::scan;
+    use goose_optimizer::test_utils::MockStats;
+    use goose_optimizer::test_utils::inner_join;
+    use goose_optimizer::test_utils::scan;
     let stats = MockStats::rows([("people", 25), ("vendors", 100)]);
     let plan = inner_join(
         scan("people", &["p_zone"]),
@@ -391,9 +406,8 @@ fn cte_literal_count_and_limit_bound_an_unmeasured_composite_join() {
     use goose_ir::Field;
     use goose_ir::ScalarValue;
     use goose_ir::Schema;
-
-    use crate::test_utils::inner_join;
-    use crate::test_utils::scan;
+    use goose_optimizer::test_utils::inner_join;
+    use goose_optimizer::test_utils::scan;
 
     let schema = Schema::new(vec![
         Field::new("x", DataType::Int64, false),
@@ -496,11 +510,10 @@ fn reorders_three_way_join_through_trivial_using_projects_with_fk_ndv() {
     use goose_ir::DataType;
     use goose_ir::col_ref;
     use goose_ir::lit;
-
-    use crate::test_utils::MockStats;
-    use crate::test_utils::bound_field;
-    use crate::test_utils::bound_scan;
-    use crate::test_utils::inner_join;
+    use goose_optimizer::test_utils::MockStats;
+    use goose_optimizer::test_utils::bound_field;
+    use goose_optimizer::test_utils::bound_scan;
+    use goose_optimizer::test_utils::inner_join;
 
     let stats = MockStats::rows([("fact", 1_000_000), ("dim_a", 50_000), ("dim_b", 50_000)])
         .with_ndvs([
@@ -560,11 +573,10 @@ fn cyclic_mn_join_keeps_cycle_closing_dimension_before_large_fact() {
     use goose_ir::DataType;
     use goose_ir::col_ref;
     use goose_ir::lit;
-
-    use crate::test_utils::MockStats;
-    use crate::test_utils::bound_field;
-    use crate::test_utils::bound_scan;
-    use crate::test_utils::inner_join;
+    use goose_optimizer::test_utils::MockStats;
+    use goose_optimizer::test_utils::bound_field;
+    use goose_optimizer::test_utils::bound_scan;
+    use goose_optimizer::test_utils::inner_join;
 
     // Models a cyclic 4-way join:
     //   inv(399M) --(item_sk, M:N)--> sales(144M) --(sold_date_sk)--> d1(filtered 365/73k)
@@ -646,11 +658,10 @@ fn cyclic_mn_join_keeps_cycle_closing_dimension_before_large_fact() {
 fn reorders_inner_joins_across_intermediate_residual_filter() {
     use goose_ir::DataType;
     use goose_ir::lit;
-
-    use crate::test_utils::MockStats;
-    use crate::test_utils::bound_field;
-    use crate::test_utils::bound_scan;
-    use crate::test_utils::inner_join;
+    use goose_optimizer::test_utils::MockStats;
+    use goose_optimizer::test_utils::bound_field;
+    use goose_optimizer::test_utils::bound_scan;
+    use goose_optimizer::test_utils::inner_join;
 
     let stats = MockStats::rows([
         ("store_sales", 14_400_000),
@@ -744,11 +755,12 @@ fn reorders_inner_joins_across_intermediate_residual_filter() {
                 condition,
                 ..
             } => {
-                let (_, filter) = super::split_reorder_condition(
-                    condition.as_ref(),
-                    &left.schema_ref(),
-                    &right.schema_ref(),
-                );
+                let (_, filter) =
+                    goose_optimizer::test_utils::join_reorder::split_reorder_condition(
+                        condition.as_ref(),
+                        &left.schema_ref(),
+                        &right.schema_ref(),
+                    );
                 if filter.is_some() {
                     *saw_join_filter = true;
                 }
@@ -804,11 +816,10 @@ fn reorders_inner_joins_across_intermediate_residual_filter() {
 fn fallible_intermediate_filter_blocks_reordering_across_join() {
     use goose_ir::DataType;
     use goose_ir::lit;
-
-    use crate::test_utils::MockStats;
-    use crate::test_utils::bound_field;
-    use crate::test_utils::bound_scan;
-    use crate::test_utils::inner_join;
+    use goose_optimizer::test_utils::MockStats;
+    use goose_optimizer::test_utils::bound_field;
+    use goose_optimizer::test_utils::bound_scan;
+    use goose_optimizer::test_utils::inner_join;
 
     let stats = MockStats::rows([
         ("store_sales", 14_400_000),
@@ -859,11 +870,10 @@ fn fallible_intermediate_filter_blocks_reordering_across_join() {
 fn reorders_through_stacked_project_and_filter_preserving_output_schema() {
     use goose_ir::DataType;
     use goose_ir::lit;
-
-    use crate::test_utils::MockStats;
-    use crate::test_utils::bound_field;
-    use crate::test_utils::bound_scan;
-    use crate::test_utils::inner_join;
+    use goose_optimizer::test_utils::MockStats;
+    use goose_optimizer::test_utils::bound_field;
+    use goose_optimizer::test_utils::bound_scan;
+    use goose_optimizer::test_utils::inner_join;
 
     let stats = MockStats::rows([
         ("store_sales", 10_000_000),
@@ -913,10 +923,10 @@ fn reorders_through_stacked_project_and_filter_preserving_output_schema() {
 
 #[test]
 fn disconnected_search_has_local_masks_and_preserves_admission_boundary() {
-    use crate::test_utils::MockStats;
-    use crate::test_utils::inner_join;
-    use crate::test_utils::join;
-    use crate::test_utils::scan;
+    use goose_optimizer::test_utils::MockStats;
+    use goose_optimizer::test_utils::inner_join;
+    use goose_optimizer::test_utils::join;
+    use goose_optimizer::test_utils::scan;
 
     let cross = |l, r| join(l, r, JoinType::Cross, vec![], None);
     let a = scan("a", &["ak"]);
@@ -940,7 +950,7 @@ fn disconnected_search_has_local_masks_and_preserves_admission_boundary() {
     assert!(changed);
     assert_eq!(plan.schema(), original);
     let trace = trace.into_inner();
-    assert_eq!(trace.scan_components.len(), 2);
+    assert_eq!(scan_components(&trace).len(), 2);
     assert_eq!(trace.subsets.len(), 7);
     assert!(trace.subsets.iter().all(|p| p.component == 0 && p.mask < 8));
     let tree = plan.display_tree();
@@ -953,9 +963,8 @@ fn residual_bounds_use_only_leaf_domains() {
     use goose_ir::DataType;
     use goose_ir::Field;
     use goose_ir::lit;
-
-    use crate::test_utils::inner_join;
-    use crate::test_utils::join;
+    use goose_optimizer::test_utils::inner_join;
+    use goose_optimizer::test_utils::join;
 
     let [a, b, c] = ["a", "b", "c"]
         .map(|name| Field::new(name, DataType::Int64, false).with_id(goose_ir::next_column_id()));
@@ -1008,10 +1017,9 @@ impl StatisticsProvider for CountingStats {
 fn repeated_projected_operands_visit_each_slot_once() {
     use goose_ir::DataType;
     use goose_ir::lit;
-
-    use crate::test_utils::bound_field;
-    use crate::test_utils::bound_scan;
-    use crate::test_utils::project;
+    use goose_optimizer::test_utils::bound_field;
+    use goose_optimizer::test_utils::bound_scan;
+    use goose_optimizer::test_utils::project;
 
     let x = bound_field("x", DataType::Int8);
     let mut plan = bound_scan("t", &[&x], vec![]);
@@ -1035,7 +1043,7 @@ fn repeated_projected_operands_visit_each_slot_once() {
             interval,
             calls: AtomicUsize::new(0),
         };
-        let bounds = crate::algebra::BoundLookup::new(Some(&stats), &ctes);
+        let bounds = goose_optimizer::test_utils::algebra::BoundLookup::new(Some(&stats), &ctes);
         let schema = plan.schema();
         let key = col_ref(schema.field(0)) * lit(2_i8);
         for _ in 0..2 {
@@ -1069,12 +1077,11 @@ fn assert_subtree(plan: &LogicalPlan, expected: &LogicalPlan) {
 #[test]
 fn selective_bridge_precedes_many_to_many_join() {
     use goose_ir::DataType;
-
-    use crate::test_utils::MockStats;
-    use crate::test_utils::bound_field;
-    use crate::test_utils::bound_scan;
-    use crate::test_utils::inner_join;
-    use crate::test_utils::join;
+    use goose_optimizer::test_utils::MockStats;
+    use goose_optimizer::test_utils::bound_field;
+    use goose_optimizer::test_utils::bound_scan;
+    use goose_optimizer::test_utils::inner_join;
+    use goose_optimizer::test_utils::join;
     let stats = MockStats::rows([("a", 10000), ("b", 10000), ("c", 1)]).with_ndvs(vec![
         ("a", "k", 1),
         ("b", "k", 1),
@@ -1103,9 +1110,8 @@ fn deferred_root_filter_requires_every_referenced_key() {
     use goose_ir::BinaryOp;
     use goose_ir::binary;
     use goose_ir::lit;
-
-    use crate::test_utils::join;
-    use crate::test_utils::scan;
+    use goose_optimizer::test_utils::join;
+    use goose_optimizer::test_utils::scan;
     let ab = join(
         scan("a", &["a"]),
         scan("b", &["b"]),
@@ -1132,10 +1138,9 @@ fn only_the_root_join_can_defer_a_fallible_residual() {
     use goose_ir::DataType;
     use goose_ir::binary;
     use goose_ir::lit;
-
-    use crate::test_utils::bound_field;
-    use crate::test_utils::bound_scan;
-    use crate::test_utils::join;
+    use goose_optimizer::test_utils::bound_field;
+    use goose_optimizer::test_utils::bound_scan;
+    use goose_optimizer::test_utils::join;
     let [a, b, c, x, y] = ["a", "b", "c", "x", "y"].map(|name| bound_field(name, DataType::Int64));
     let reciprocal = |expr| binary(lit(1_i64), BinaryOp::IntDiv, expr).eq(lit(1_i64));
     for lower in [true, false] {
@@ -1191,13 +1196,12 @@ fn only_the_root_join_can_defer_a_fallible_residual() {
 #[test]
 fn later_equalities_cannot_delay_a_selective_product() {
     use goose_ir::DataType;
-
-    use crate::test_utils::MockStats;
-    use crate::test_utils::bound_field;
-    use crate::test_utils::bound_scan;
-    use crate::test_utils::filter;
-    use crate::test_utils::inner_join;
-    use crate::test_utils::join;
+    use goose_optimizer::test_utils::MockStats;
+    use goose_optimizer::test_utils::bound_field;
+    use goose_optimizer::test_utils::bound_scan;
+    use goose_optimizer::test_utils::filter;
+    use goose_optimizer::test_utils::inner_join;
+    use goose_optimizer::test_utils::join;
 
     let stats = MockStats::rows([("a", 10_000), ("b", 10_000), ("c", 2), ("d", 2)]).with_ndvs([
         ("a", "k", 1),
@@ -1246,10 +1250,9 @@ fn floating_division_never_requests_integer_statistics() {
     use goose_ir::DataType;
     use goose_ir::binary;
     use goose_ir::cast;
-
-    use crate::test_utils::bound_field;
-    use crate::test_utils::bound_scan;
-    use crate::test_utils::join;
+    use goose_optimizer::test_utils::bound_field;
+    use goose_optimizer::test_utils::bound_scan;
+    use goose_optimizer::test_utils::join;
 
     let [ak, x, y, bk, threshold] =
         ["k", "x", "y", "k", "threshold"].map(|name| bound_field(name, DataType::Int64));
@@ -1262,7 +1265,7 @@ fn floating_division_never_requests_integer_statistics() {
     let div = binary(col_ref(&x), BinaryOp::Div, col_ref(&y));
     assert_eq!(div.get_type(), DataType::Float64);
     let ctes = HashMap::new();
-    let bounds = crate::algebra::BoundLookup::new(Some(&stats), &ctes);
+    let bounds = goose_optimizer::test_utils::algebra::BoundLookup::new(Some(&stats), &ctes);
     let casted = cast(div.clone(), DataType::Int64);
     let nested = col_ref(&x) + casted.clone();
     for expr in [&div, &casted, &nested] {
@@ -1322,13 +1325,12 @@ fn floating_division_never_requests_integer_statistics() {
 #[test]
 fn selective_product_can_move_through_measured_one_to_one_edges() {
     use goose_ir::DataType;
-
-    use crate::test_utils::MockStats;
-    use crate::test_utils::bound_field;
-    use crate::test_utils::bound_scan;
-    use crate::test_utils::filter;
-    use crate::test_utils::inner_join;
-    use crate::test_utils::join;
+    use goose_optimizer::test_utils::MockStats;
+    use goose_optimizer::test_utils::bound_field;
+    use goose_optimizer::test_utils::bound_scan;
+    use goose_optimizer::test_utils::filter;
+    use goose_optimizer::test_utils::inner_join;
+    use goose_optimizer::test_utils::join;
 
     let [ak, x, ck, t, ka, kc] =
         ["k", "x", "k", "t", "ka", "kc"].map(|n| bound_field(n, DataType::Int64));
@@ -1389,12 +1391,11 @@ fn selective_product_can_move_through_measured_one_to_one_edges() {
 #[test]
 fn unrelated_equality_does_not_connect_an_early_residual() {
     use goose_ir::DataType;
-
-    use crate::test_utils::MockStats;
-    use crate::test_utils::bound_field;
-    use crate::test_utils::bound_scan;
-    use crate::test_utils::inner_join;
-    use crate::test_utils::join;
+    use goose_optimizer::test_utils::MockStats;
+    use goose_optimizer::test_utils::bound_field;
+    use goose_optimizer::test_utils::bound_scan;
+    use goose_optimizer::test_utils::inner_join;
+    use goose_optimizer::test_utils::join;
 
     let stats = MockStats::rows([("a", 10_000), ("b", 10_000), ("c", 2), ("d", 2), ("e", 1)])
         .with_ndvs([
@@ -1453,10 +1454,10 @@ fn unrelated_equality_does_not_connect_an_early_residual() {
 
 #[test]
 fn disconnected_rewrite_must_be_strictly_cheaper() {
-    use crate::test_utils::MockStats;
-    use crate::test_utils::inner_join;
-    use crate::test_utils::join;
-    use crate::test_utils::scan;
+    use goose_optimizer::test_utils::MockStats;
+    use goose_optimizer::test_utils::inner_join;
+    use goose_optimizer::test_utils::join;
+    use goose_optimizer::test_utils::scan;
     let stats = MockStats::rows([("a", 1), ("b", 1), ("c", 1)]);
     let ab = join(
         scan("a", &["a"]),
@@ -1495,11 +1496,11 @@ fn directional_cost_uses_the_strongest_measured_endpoint() {
 
 #[test]
 fn redundant_equality_cannot_subsidize_delaying_a_bridge() {
-    use crate::test_utils::MockStats;
-    use crate::test_utils::filter;
-    use crate::test_utils::inner_join;
-    use crate::test_utils::join;
-    use crate::test_utils::scan;
+    use goose_optimizer::test_utils::MockStats;
+    use goose_optimizer::test_utils::filter;
+    use goose_optimizer::test_utils::inner_join;
+    use goose_optimizer::test_utils::join;
+    use goose_optimizer::test_utils::scan;
 
     let n = 10_000;
     let cross = |l, r| join(l, r, JoinType::Cross, vec![], None);
@@ -1558,11 +1559,11 @@ fn redundant_equality_cannot_subsidize_delaying_a_bridge() {
 
 #[test]
 fn selective_side_join_reduces_a_filtered_product() {
-    use crate::test_utils::MockStats;
-    use crate::test_utils::filter;
-    use crate::test_utils::inner_join;
-    use crate::test_utils::join;
-    use crate::test_utils::scan;
+    use goose_optimizer::test_utils::MockStats;
+    use goose_optimizer::test_utils::filter;
+    use goose_optimizer::test_utils::inner_join;
+    use goose_optimizer::test_utils::join;
+    use goose_optimizer::test_utils::scan;
 
     let n = 10_000;
     let stats =
@@ -1610,11 +1611,11 @@ fn selective_side_join_reduces_a_filtered_product() {
 
 #[test]
 fn unrelated_product_savings_cannot_pay_for_a_delayed_bridge() {
-    use crate::test_utils::MockStats;
-    use crate::test_utils::inner_join;
-    use crate::test_utils::join;
-    use crate::test_utils::project;
-    use crate::test_utils::scan;
+    use goose_optimizer::test_utils::MockStats;
+    use goose_optimizer::test_utils::inner_join;
+    use goose_optimizer::test_utils::join;
+    use goose_optimizer::test_utils::project;
+    use goose_optimizer::test_utils::scan;
 
     let predicate = col("ax").lt(col("ct"));
     let n = 10_000;
@@ -1683,10 +1684,10 @@ fn unrelated_product_savings_cannot_pay_for_a_delayed_bridge() {
 
 #[test]
 fn rejected_bridge_still_optimizes_the_independent_child() {
-    use crate::test_utils::MockStats;
-    use crate::test_utils::inner_join;
-    use crate::test_utils::join;
-    use crate::test_utils::scan;
+    use goose_optimizer::test_utils::MockStats;
+    use goose_optimizer::test_utils::inner_join;
+    use goose_optimizer::test_utils::join;
+    use goose_optimizer::test_utils::scan;
 
     let n = 10_000;
     let stats = MockStats::rows([("a", n), ("c", n), ("x", n), ("y", n), ("z", n)]).with_ndvs([
@@ -1736,11 +1737,11 @@ fn rejected_bridge_still_optimizes_the_independent_child() {
 
 #[test]
 fn opaque_retry_can_hide_the_only_equality() {
-    use crate::test_utils::MockStats;
-    use crate::test_utils::filter;
-    use crate::test_utils::inner_join;
-    use crate::test_utils::join;
-    use crate::test_utils::scan;
+    use goose_optimizer::test_utils::MockStats;
+    use goose_optimizer::test_utils::filter;
+    use goose_optimizer::test_utils::inner_join;
+    use goose_optimizer::test_utils::join;
+    use goose_optimizer::test_utils::scan;
 
     let stats = MockStats::rows([
         ("a", 100),
@@ -1772,11 +1773,11 @@ fn opaque_retry_can_hide_the_only_equality() {
 
 #[test]
 fn nested_bridges_are_priced_independently() {
-    use crate::test_utils::MockStats;
-    use crate::test_utils::filter;
-    use crate::test_utils::inner_join;
-    use crate::test_utils::join;
-    use crate::test_utils::scan;
+    use goose_optimizer::test_utils::MockStats;
+    use goose_optimizer::test_utils::filter;
+    use goose_optimizer::test_utils::inner_join;
+    use goose_optimizer::test_utils::join;
+    use goose_optimizer::test_utils::scan;
 
     let stats = MockStats::rows([
         ("a", 100_000),
@@ -1830,13 +1831,12 @@ fn nested_bridges_are_priced_independently() {
 #[test]
 fn opaque_bridge_keeps_the_optimized_projected_input() {
     use goose_ir::lit;
-
-    use crate::test_utils::MockStats;
-    use crate::test_utils::filter;
-    use crate::test_utils::inner_join;
-    use crate::test_utils::join;
-    use crate::test_utils::project;
-    use crate::test_utils::scan;
+    use goose_optimizer::test_utils::MockStats;
+    use goose_optimizer::test_utils::filter;
+    use goose_optimizer::test_utils::inner_join;
+    use goose_optimizer::test_utils::join;
+    use goose_optimizer::test_utils::project;
+    use goose_optimizer::test_utils::scan;
 
     let stats = MockStats::rows([
         ("p", 100_000),
@@ -1882,10 +1882,10 @@ fn opaque_bridge_keeps_the_optimized_projected_input() {
 
 #[test]
 fn admission_cannot_use_a_delay_without_a_baseline() {
-    use crate::test_utils::MockStats;
-    use crate::test_utils::inner_join;
-    use crate::test_utils::join;
-    use crate::test_utils::scan;
+    use goose_optimizer::test_utils::MockStats;
+    use goose_optimizer::test_utils::inner_join;
+    use goose_optimizer::test_utils::join;
+    use goose_optimizer::test_utils::scan;
 
     let n = 10_000;
     let stats =
@@ -1913,7 +1913,7 @@ fn admission_cannot_use_a_delay_without_a_baseline() {
 
 #[test]
 fn protected_trial_cannot_win_with_unmeasured_delay() {
-    let nodes = std::array::from_fn::<_, 3, _>(|_| crate::test_utils::scan("t", &["k"]));
+    let nodes = std::array::from_fn::<_, 3, _>(|_| goose_optimizer::test_utils::scan("t", &["k"]));
     let candidate = |mask: u8| Candidate {
         plan: nodes[0].clone(),
         guard_cost: true,
@@ -1944,11 +1944,11 @@ fn protected_trial_cannot_win_with_unmeasured_delay() {
 
 #[test]
 fn sibling_bridges_keep_both_selective_products() {
-    use crate::test_utils::MockStats;
-    use crate::test_utils::filter;
-    use crate::test_utils::inner_join;
-    use crate::test_utils::join;
-    use crate::test_utils::scan;
+    use goose_optimizer::test_utils::MockStats;
+    use goose_optimizer::test_utils::filter;
+    use goose_optimizer::test_utils::inner_join;
+    use goose_optimizer::test_utils::join;
+    use goose_optimizer::test_utils::scan;
     let n = 10_000;
     let stats = MockStats::rows([("a", n), ("b", n), ("c", 1), ("d", 1)])
         .with_ndvs([("a", "ak", 1), ("b", "bk", 1)]);
@@ -1991,11 +1991,10 @@ fn sibling_bridges_keep_both_selective_products() {
 #[test]
 fn rejected_products_visit_each_projected_input_once() {
     use goose_ir::lit;
-
-    use crate::test_utils::inner_join;
-    use crate::test_utils::join;
-    use crate::test_utils::project;
-    use crate::test_utils::scan;
+    use goose_optimizer::test_utils::inner_join;
+    use goose_optimizer::test_utils::join;
+    use goose_optimizer::test_utils::project;
+    use goose_optimizer::test_utils::scan;
 
     struct Visits(AtomicUsize);
     impl StatisticsProvider for Visits {

@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod equivalent;
-mod partitioned;
+pub(crate) mod equivalent;
+pub(crate) mod partitioned;
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -60,13 +60,95 @@ pub struct JoinReorder {
     pub workers: usize,
     pub broadcast_threshold: u64,
 }
-#[derive(Clone, Copy)]
-struct Context<'a> {
-    stats: Option<&'a dyn StatisticsProvider>,
-    pool: JoinReorder,
-    admission: bool,
-    trace: Option<&'a std::cell::RefCell<JoinTrace>>,
+pub(crate) mod types {
+    use super::*;
+
+    #[derive(Clone, Copy)]
+    pub struct Context<'a> {
+        pub stats: Option<&'a dyn StatisticsProvider>,
+        pub pool: JoinReorder,
+        pub admission: bool,
+        pub trace: Option<&'a std::cell::RefCell<JoinTrace>>,
+    }
+
+    #[derive(Clone)]
+    pub struct EquiEdge {
+        pub left_leaf: usize,
+        pub right_leaf: usize,
+        pub left_expr: Expr,
+        pub right_expr: Expr,
+    }
+
+    // Node addresses identify occurrences within a single borrowed input tree.
+    pub type PlanNodes = HashSet<*const LogicalPlan>;
+
+    #[derive(Clone, Copy)]
+    pub enum SubsetSource {
+        Leaf,
+        Uniform,
+        UniformDefaultInputs,
+        Factors,
+        Mixed,
+        Disconnected,
+        Uncertain,
+    }
+
+    /// Work and output are separate: even a very selective residual must first
+    /// examine the pairs produced by the equality keys (or the entire product).
+    pub struct JoinCost {
+        pub work: f64,
+        pub rows: CardinalityEstimate,
+    }
+
+    pub struct Candidate {
+        pub plan: LogicalPlan,
+        pub guard_cost: bool,
+        pub delayed: Vec<*const LogicalPlan>,
+        pub unknown: PlanNodes,
+    }
+
+    pub enum JoinTree {
+        Leaf(usize),
+        Join(Box<Self>, Box<Self>),
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum FactorModel {
+        ForeignKey,
+        ManyToMany,
+        Composite,
+    }
+
+    #[derive(Default)]
+    pub struct PairPricing {
+        pub factors: Vec<PairFactor>,
+        pub risks: Vec<PairRisk>,
+    }
+
+    pub struct PairFactor {
+        pub model: FactorModel,
+        // Retain only inputs to an accepted pricing adjustment when verbose output is requested.
+        pub inputs: Vec<(String, String, Estimate<u64>, Estimate<u64>)>,
+        pub pair: usize,
+        pub factor: f64,
+        pub edge: FanoutEdge,
+    }
+
+    pub struct PairRisk {
+        pub pair: usize,
+        pub input_base: f64,
+        pub estimate: JoinEstimate,
+        // Present only for a single column pair with an independent path in the component.
+        pub cycle_edge: Option<FanoutEdge>,
+    }
+
+    pub struct FanoutEdge {
+        pub left_leaf: usize,
+        pub right_leaf: usize,
+        pub fanout_key_cols: Option<(ColumnId, ColumnId)>,
+    }
 }
+use types::*;
 
 impl Context<'_> {
     fn report(self, write: impl FnOnce(&mut String)) {
@@ -157,7 +239,7 @@ struct KeyEstimates {
     matching: OnceLock<Option<Estimate<u64>>>,
 }
 
-fn split_reorder_condition(
+pub(crate) fn split_reorder_condition(
     condition: Option<&Expr>,
     left: &Schema,
     right: &Schema,
@@ -380,7 +462,7 @@ fn filter_desired_for_schema(desired: &[ColumnId], schema: &Schema) -> Vec<Colum
 /// `Right`, `RightSemi`, and distribution-preserving unary operators (`Filter`,
 /// `Project`). Operators that gather to `Single` (`Sort`,
 /// `Limit`, `TopN`) or repartition globally (`Distinct`) stop propagation.
-fn estimated_leaf_layout(
+pub(crate) fn estimated_leaf_layout(
     plan: &LogicalPlan,
     cx: Context,
     cte_plans: &HashMap<u64, &LogicalPlan>,
@@ -501,7 +583,7 @@ fn estimated_leaf_layout(
     }
 }
 
-fn reorder(
+pub(crate) fn reorder(
     mut plan: LogicalPlan,
     cx: Context,
     cte_plans: &HashMap<u64, &LogicalPlan>,
@@ -629,14 +711,6 @@ fn reorder(
     }
 }
 
-#[derive(Clone)]
-struct EquiEdge {
-    left_leaf: usize,
-    right_leaf: usize,
-    left_expr: Expr,
-    right_expr: Expr,
-}
-
 /// Returns a column remapping if `Project` only renames, reorders, or subsets bare columns from
 /// its input schema without computing derived expressions or duplicating keys.
 fn trivial_project_map(
@@ -665,9 +739,6 @@ fn trivial_project_map(
 fn rewrite_with_map(expr: &Expr, remap: &HashMap<ColumnId, Expr>) -> Expr {
     substitute_by_id(expr.clone(), remap)
 }
-
-// Node addresses identify occurrences within a single borrowed input tree.
-type PlanNodes = HashSet<*const LogicalPlan>;
 
 struct Residual {
     node: *const LogicalPlan,
@@ -762,7 +833,7 @@ impl<'a> JoinRegion<'a> {
 }
 
 /// Keep leaf order within each search so that masks and tie breaks are stable.
-fn components(n: usize, edges: Vec<EquiEdge>) -> Vec<(Vec<usize>, Vec<EquiEdge>)> {
+pub(crate) fn components(n: usize, edges: Vec<EquiEdge>) -> Vec<(Vec<usize>, Vec<EquiEdge>)> {
     let mut eq = crate::algebra::EquivClasses::new();
     for i in 0..n {
         eq.add(i);
@@ -880,17 +951,6 @@ impl SearchPath {
     }
 }
 
-#[derive(Clone, Copy)]
-enum SubsetSource {
-    Leaf,
-    Uniform,
-    UniformDefaultInputs,
-    Factors,
-    Mixed,
-    Disconnected,
-    Uncertain,
-}
-
 impl SubsetSource {
     fn label(self) -> &'static str {
         match self {
@@ -905,15 +965,8 @@ impl SubsetSource {
     }
 }
 
-/// Work and output are separate: even a very selective residual must first
-/// examine the pairs produced by the equality keys (or the entire product).
-struct JoinCost {
-    work: f64,
-    rows: CardinalityEstimate,
-}
-
 impl JoinCost {
-    fn join(self, right: Self, kind: JoinType, ndvs: &[(Option<u64>, Option<u64>)]) -> Self {
+    pub fn join(self, right: Self, kind: JoinType, ndvs: &[(Option<u64>, Option<u64>)]) -> Self {
         let mut rows = estimate_join_cardinality_with_ndvs(
             self.rows,
             right.rows,
@@ -950,7 +1003,7 @@ impl JoinCost {
     }
 }
 
-fn join_domain(
+pub(crate) fn join_domain(
     plan: &LogicalPlan,
     key: &Expr,
     stats: Option<&dyn StatisticsProvider>,
@@ -966,7 +1019,7 @@ fn join_domain(
 /// Opacity limits enumeration only. Charge all three plans for the work inside
 /// retained joins, applying each residual after counting its candidate pairs.
 #[stacksafe::stacksafe]
-fn join_plan_cost(
+pub(crate) fn join_plan_cost(
     plan: &LogicalPlan,
     stats: Option<&dyn StatisticsProvider>,
     ctes: &HashMap<u64, &LogicalPlan>,
@@ -1096,18 +1149,11 @@ impl Bridge {
     }
 }
 
-struct Candidate {
-    plan: LogicalPlan,
-    guard_cost: bool,
-    delayed: Vec<*const LogicalPlan>,
-    unknown: PlanNodes,
-}
-
 /// Compare a flattened candidate with delayed bridge filters against single-pass
 /// opaque baselines (each delayed bridge individually, plus all together).
 /// A candidate is eligible to win only when every bridge it delays has a measured
 /// known baseline (`protected ∪ {d}`).
-fn select_bridges(
+pub(crate) fn select_bridges(
     best: Candidate,
     flat: f64,
     mut search: impl FnMut(&PlanNodes) -> Result<Option<(Candidate, f64)>, goose_ir::IrError>,
@@ -1938,11 +1984,6 @@ fn search_connected(
     Some((tree, edges))
 }
 
-enum JoinTree {
-    Leaf(usize),
-    Join(Box<Self>, Box<Self>),
-}
-
 impl std::fmt::Display for JoinTree {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -2013,13 +2054,6 @@ fn join_inputs(
     })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FactorModel {
-    ForeignKey,
-    ManyToMany,
-    Composite,
-}
-
 impl std::fmt::Display for FactorModel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
@@ -2028,12 +2062,6 @@ impl std::fmt::Display for FactorModel {
             Self::Composite => "composite-domain",
         })
     }
-}
-
-#[derive(Default)]
-struct PairPricing {
-    factors: Vec<PairFactor>,
-    risks: Vec<PairRisk>,
 }
 
 impl PairPricing {
@@ -2057,30 +2085,7 @@ impl PairPricing {
     }
 }
 
-struct PairFactor {
-    model: FactorModel,
-    // Retain only inputs to an accepted pricing adjustment when verbose output is requested.
-    inputs: Vec<(String, String, Estimate<u64>, Estimate<u64>)>,
-    pair: usize,
-    factor: f64,
-    edge: FanoutEdge,
-}
-
-struct PairRisk {
-    pair: usize,
-    input_base: f64,
-    estimate: JoinEstimate,
-    // Present only for a single column pair with an independent path in the component.
-    cycle_edge: Option<FanoutEdge>,
-}
-
-struct FanoutEdge {
-    left_leaf: usize,
-    right_leaf: usize,
-    fanout_key_cols: Option<(ColumnId, ColumnId)>,
-}
-
-fn bare_column_id(expr: &Expr) -> Option<ColumnId> {
+pub(crate) fn bare_column_id(expr: &Expr) -> Option<ColumnId> {
     column_id(unalias(expr))
 }
 
@@ -2139,7 +2144,7 @@ fn uniform_join_estimate(ei: CardinalityEstimate, ej: CardinalityEstimate) -> f6
 }
 
 /// Select a single-key model from the distinct counts reported with its factor.
-fn single_key_factor(
+pub(crate) fn single_key_factor(
     ei: CardinalityEstimate,
     ej: CardinalityEstimate,
     left_ndv: Estimate<u64>,
@@ -2345,13 +2350,16 @@ fn price_join_pairs(
     PairPricing { factors, risks }
 }
 
-#[cfg(test)]
-fn subset_estimates(ests: &[CardinalityEstimate], edges: &[EquiEdge]) -> (Vec<usize>, Vec<f64>) {
+#[cfg(feature = "test-utils")]
+pub(crate) fn subset_estimates(
+    ests: &[CardinalityEstimate],
+    edges: &[EquiEdge],
+) -> (Vec<usize>, Vec<f64>) {
     let (neighbors, rows, _) = price_subsets(ests, edges, &PairPricing::default(), None);
     (neighbors, rows)
 }
 
-fn price_subsets(
+pub(crate) fn price_subsets(
     ests: &[CardinalityEstimate],
     edges: &[EquiEdge],
     pricing: &PairPricing,
@@ -2471,8 +2479,8 @@ fn price_subsets(
 }
 
 /// The local cost ignores delivery, so a single winner per subset suffices.
-#[cfg(test)]
-fn best_connected_tree(neighbors: &[usize], rows: &[f64]) -> Option<JoinTree> {
+#[cfg(feature = "test-utils")]
+pub(crate) fn best_connected_tree(neighbors: &[usize], rows: &[f64]) -> Option<JoinTree> {
     partitioned::search::<1>(neighbors, rows, None).map(|(tree, _)| tree)
 }
 
@@ -2491,7 +2499,7 @@ fn join_work(rows: &[f64], left: usize, right: usize) -> f64 {
     join_step_work(rows[left], rows[right], rows[left | right])
 }
 
-fn join_step_work(probe: f64, build: f64, pairs: f64) -> f64 {
+pub(crate) fn join_step_work(probe: f64, build: f64, pairs: f64) -> f64 {
     probe + 2.75 * build + pairs
 }
 
@@ -2560,7 +2568,7 @@ fn admission_tree(
     forest.pop().map(|(_, tree)| tree)
 }
 
-fn greedy_tree(
+pub(crate) fn greedy_tree(
     ests: &[CardinalityEstimate],
     edges: &[EquiEdge],
     trace: Option<&std::cell::RefCell<JoinTrace>>,
@@ -2625,6 +2633,3 @@ fn greedy_tree(
     }
     order.into_iter().map(JoinTree::Leaf).reduce(JoinTree::join)
 }
-
-#[cfg(test)]
-mod tests;

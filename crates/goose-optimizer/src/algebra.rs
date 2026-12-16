@@ -43,10 +43,10 @@ use crate::rules::bindings::single_slot;
 use crate::rules::bindings::slot;
 use crate::rules::bindings::unalias;
 
-#[cfg(test)]
+#[cfg(feature = "test-utils")]
 std::thread_local! {
-    pub(crate) static TEST_CROSS_INVALIDATE_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub(crate) static TEST_SAFETY_FALLBACK_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub static TEST_CROSS_INVALIDATE_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub static TEST_SAFETY_FALLBACK_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TEST_COLUMN_BOUNDS_COMPUTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TEST_EXACT_SLOTS_EXTRACTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TEST_EXACT_PROPS_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -55,8 +55,8 @@ std::thread_local! {
     static TEST_FILTER_SCHEMA_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(test)]
-pub(crate) fn reset_bounds_test_counters() {
+#[cfg(feature = "test-utils")]
+pub fn reset_bounds_test_counters() {
     TEST_COLUMN_BOUNDS_COMPUTES.with(|c| c.set(0));
     TEST_EXACT_PROPS_NODES.with(|c| c.set(0));
     TEST_EXACT_SLOTS_EXTRACTED.with(|c| c.set(0));
@@ -65,8 +65,8 @@ pub(crate) fn reset_bounds_test_counters() {
     TEST_FILTER_SCHEMA_LOADS.with(|c| c.set(0));
 }
 
-#[cfg(test)]
-pub(crate) fn bounds_test_counters() -> (usize, usize, usize) {
+#[cfg(feature = "test-utils")]
+pub fn bounds_test_counters() -> (usize, usize, usize) {
     (
         TEST_COLUMN_BOUNDS_COMPUTES.with(std::cell::Cell::get),
         TEST_EXACT_PROPS_NODES.with(std::cell::Cell::get),
@@ -74,8 +74,8 @@ pub(crate) fn bounds_test_counters() -> (usize, usize, usize) {
     )
 }
 
-#[cfg(test)]
-pub(crate) fn filter_bounds_test_counters() -> (usize, usize, usize) {
+#[cfg(feature = "test-utils")]
+pub fn filter_bounds_test_counters() -> (usize, usize, usize) {
     (
         TEST_FILTER_CONJUNCTS_EXAMINED.with(std::cell::Cell::get),
         TEST_FILTER_RANGE_WORK.with(std::cell::Cell::get),
@@ -183,7 +183,7 @@ impl<K: Ord + Copy> EquivClasses<K> {
 // 2. Plan infallibility, properties, and CTE-blocking analysis
 // ---------------------------------------------------------------------------
 
-pub(crate) type Scope = HashMap<u64, LogicalProperties>;
+pub type Scope = HashMap<u64, LogicalProperties>;
 
 /// Only infallible CTE producers are present. A consumer must also replay safely.
 pub(crate) type SafeCtes = HashMap<u64, Arc<Schema>>;
@@ -405,7 +405,7 @@ pub(crate) fn derive_node_props_with_schemas(
 /// Two-pass O(N) analysis precomputing which CTE definitions in each `WithCtes`
 /// node are reachable from the preserved side of a fallible outer/semi/anti/ASOF join,
 /// plus precomputed per-node infallibility keyed by stable heap address.
-pub(crate) struct CteBlockAnalysis {
+pub struct CteBlockAnalysis {
     blocked_by_with: HashMap<usize, HashSet<u64>>,
     node_safe: HashMap<usize, bool>,
     cross_eq_cache: HashMap<usize, HashMap<[usize; 4], bool>>,
@@ -414,7 +414,7 @@ pub(crate) struct CteBlockAnalysis {
 }
 
 impl CteBlockAnalysis {
-    pub(crate) fn analyze(root: &LogicalPlan) -> Self {
+    pub fn analyze(root: &LogicalPlan) -> Self {
         #[stacksafe::stacksafe]
         fn pass1_safe(
             plan: &LogicalPlan,
@@ -687,7 +687,7 @@ impl CteBlockAnalysis {
             .unwrap_or(false)
     }
 
-    pub(crate) fn get_cross_eq(&self, ptr: usize, spans: &[usize; 4]) -> Option<bool> {
+    pub fn get_cross_eq(&self, ptr: usize, spans: &[usize; 4]) -> Option<bool> {
         self.cross_eq_cache.get(&ptr)?.get(spans).copied()
     }
 
@@ -723,11 +723,11 @@ impl CteBlockAnalysis {
     }
 
     /// Taking or replacing a node invalidates every proof keyed by its address.
-    pub(crate) fn forget_node(&mut self, plan: &LogicalPlan) -> Option<bool> {
+    pub fn forget_node(&mut self, plan: &LogicalPlan) -> Option<bool> {
         let ptr = std::ptr::from_ref(plan) as usize;
         self.schema_lens.remove(&ptr);
         self.bounds.forget_node(ptr);
-        #[cfg(test)]
+        #[cfg(feature = "test-utils")]
         TEST_CROSS_INVALIDATE_STEPS.with(|c| c.set(c.get() + 1));
         self.cross_eq_cache.remove(&ptr);
         self.node_safe.remove(&ptr)
@@ -739,7 +739,7 @@ impl CteBlockAnalysis {
     }
 
     #[stacksafe::stacksafe]
-    pub(crate) fn forget_subtree(&mut self, plan: &LogicalPlan) {
+    pub fn forget_subtree(&mut self, plan: &LogicalPlan) {
         self.forget_node(plan);
         if let LogicalPlan::WithCtes { ctes, .. } = plan {
             self.blocked_by_with.remove(&(ctes.as_ptr() as usize));
@@ -751,12 +751,12 @@ impl CteBlockAnalysis {
     }
 
     #[stacksafe::stacksafe]
-    pub(crate) fn is_safe_plan(&mut self, plan: &LogicalPlan, scope: &mut Scope) -> bool {
+    pub fn is_safe_plan(&mut self, plan: &LogicalPlan, scope: &mut Scope) -> bool {
         let ptr = plan as *const LogicalPlan as usize;
         if let Some(&safe) = self.node_safe.get(&ptr) {
             return safe;
         }
-        #[cfg(test)]
+        #[cfg(feature = "test-utils")]
         TEST_SAFETY_FALLBACK_NODES.with(|c| c.set(c.get() + 1));
         let safe = if let LogicalPlan::WithCtes { ctes, body } = plan {
             let mut undo = Vec::with_capacity(ctes.len());
@@ -795,12 +795,12 @@ impl CteBlockAnalysis {
 // 3. Certified integer column bounds (shared across pushdown & join reorder)
 // ---------------------------------------------------------------------------
 
-pub(crate) type IntBound = (i128, i128);
+pub type IntBound = (i128, i128);
 
 /// Bounds enclose non-null values only. Caches misses as well as proofs, and
 /// drops a node's entire bucket when a mutable rewrite takes or replaces it.
 #[derive(Default)]
-pub(crate) struct BoundsCache {
+pub struct BoundsCache {
     producer_schemas: HashMap<usize, Schema>,
     replay_slots: HashMap<usize, Vec<Option<usize>>>,
     bounds: HashMap<usize, HashMap<usize, Option<IntBound>>>,
@@ -808,28 +808,28 @@ pub(crate) struct BoundsCache {
 }
 
 impl BoundsCache {
-    pub(crate) fn forget_node(&mut self, ptr: usize) {
+    pub fn forget_node(&mut self, ptr: usize) {
         self.producer_schemas.remove(&ptr);
         self.replay_slots.remove(&ptr);
         self.bounds.remove(&ptr);
         self.filter_bounds.remove(&ptr);
     }
 
-    #[cfg(test)]
-    pub(crate) fn cached_slot_count(&self) -> usize {
+    #[cfg(feature = "test-utils")]
+    pub fn cached_slot_count(&self) -> usize {
         self.bounds.values().map(HashMap::len).sum()
     }
 }
 
 /// Read-only scoped view over a `BoundsCache` for immutable region walks such as join reorder.
-pub(crate) struct BoundLookup<'a> {
+pub struct BoundLookup<'a> {
     stats: Option<&'a dyn StatisticsProvider>,
     ctes: &'a HashMap<u64, &'a LogicalPlan>,
     cache: RefCell<BoundsCache>,
 }
 
 impl<'a> BoundLookup<'a> {
-    pub(crate) fn new(
+    pub fn new(
         stats: Option<&'a dyn StatisticsProvider>,
         ctes: &'a HashMap<u64, &'a LogicalPlan>,
     ) -> Self {
@@ -840,7 +840,7 @@ impl<'a> BoundLookup<'a> {
         }
     }
 
-    pub(crate) fn column(&self, plan: &LogicalPlan, slot: usize) -> Option<NumericBound> {
+    pub fn column(&self, plan: &LogicalPlan, slot: usize) -> Option<NumericBound> {
         column_bounds(
             plan,
             slot,
@@ -851,8 +851,8 @@ impl<'a> BoundLookup<'a> {
         .map(|(lo, hi)| NumericBound::Integer(lo, hi))
     }
 
-    #[cfg(test)]
-    pub(crate) fn cached_slot_count(&self) -> usize {
+    #[cfg(feature = "test-utils")]
+    pub fn cached_slot_count(&self) -> usize {
         self.cache.borrow().cached_slot_count()
     }
 }
@@ -868,7 +868,7 @@ fn filter_slot_restriction(
         .filter_bounds
         .entry(plan_ptr)
         .or_insert_with(|| {
-            #[cfg(test)]
+            #[cfg(feature = "test-utils")]
             TEST_FILTER_SCHEMA_LOADS.with(|c| c.set(c.get() + 1));
             let schema_cow = input.schema_ref();
             let schema = schema_cow.as_ref();
@@ -892,7 +892,7 @@ fn filter_slot_restriction(
                 (terms.len() > 8 && schema.len() > 16).then(|| SchemaSlotIndex::new(schema));
             let mut slot_hulls: HashMap<usize, IntBound> = HashMap::new();
             for term in terms {
-                #[cfg(test)]
+                #[cfg(feature = "test-utils")]
                 TEST_FILTER_CONJUNCTS_EXAMINED.with(|c| c.set(c.get() + 1));
                 let resolved = if let Some(idx) = &fast_index {
                     let Some(col_slot) = single_slot(term, |e| idx.unique_slot(e)) else {
@@ -910,7 +910,7 @@ fn filter_slot_restriction(
                 let Some((col_slot, domain)) = resolved else {
                     continue;
                 };
-                #[cfg(test)]
+                #[cfg(feature = "test-utils")]
                 TEST_FILTER_RANGE_WORK.with(|c| c.set(c.get() + 1));
                 if let Some(NumericBound::Integer(lo, hi)) = domain.to_numeric_bound() {
                     slot_hulls
@@ -947,7 +947,7 @@ pub(crate) fn expr_bounds(
 }
 
 #[stacksafe::stacksafe]
-pub(crate) fn column_bounds(
+pub fn column_bounds(
     plan: &LogicalPlan,
     index: usize,
     definitions: &HashMap<u64, &LogicalPlan>,
@@ -959,7 +959,7 @@ pub(crate) fn column_bounds(
     if let Some(&cached) = bucket.get(&index) {
         return cached;
     }
-    #[cfg(test)]
+    #[cfg(feature = "test-utils")]
     {
         TEST_COLUMN_BOUNDS_COMPUTES.with(|c| c.set(c.get() + 1));
         if bucket.is_empty() {
@@ -1011,7 +1011,7 @@ fn exact_column_bound(
 ) -> Option<IntBound> {
     use LogicalPlan::*;
 
-    #[cfg(test)]
+    #[cfg(feature = "test-utils")]
     TEST_EXACT_SLOTS_EXTRACTED.with(|c| c.set(c.get() + 1));
     let child = |input: &LogicalPlan, i, cache: &mut BoundsCache| {
         column_bounds(input, i, definitions, stats, cache)

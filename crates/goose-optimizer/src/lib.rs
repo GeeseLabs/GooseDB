@@ -21,8 +21,9 @@ pub mod rules;
 pub mod trace;
 pub mod verify;
 
-#[cfg(test)]
-mod test_utils;
+#[doc(hidden)]
+#[cfg(feature = "test-utils")]
+pub mod test_utils;
 
 use std::fmt::Write;
 
@@ -669,46 +670,4 @@ impl Optimizer {
         }
         Ok((plan, false))
     }
-}
-
-#[cfg(test)]
-fn assert_converges(plan: &LogicalPlan) {
-    let bound = goose_ir::test_support::bind_test_plan(plan.clone());
-    let plan = &bound;
-    let opt = Optimizer::new();
-    let mut changed = [false; 8];
-    let checks = RuleChecks::for_input(plan);
-    let (_, rounds, _) = opt
-        .normalize_with_checks(plan.clone(), &checks, None, &mut |event| {
-            if event.stage == OptimizerStage::Main
-                && let Some(flag) = changed.get_mut(event.iteration)
-            {
-                *flag |= event.changed;
-            }
-            false
-        })
-        .unwrap();
-    assert!(
-        rounds < 8 || !changed[7],
-        "fixed point not reached for {plan}"
-    );
-    opt.optimize(plan.clone()).unwrap();
-}
-
-#[test]
-fn ordered_join_filters_reach_a_fixed_point() {
-    use goose_ir::col;
-    use goose_ir::lit;
-    use test_utils::filter;
-    use test_utils::inner_join;
-    use test_utils::scan;
-    let join = inner_join(
-        scan("l", &["a", "b"]),
-        scan("r", &["k"]),
-        vec![(col("a"), col("k"))],
-    );
-    assert_converges(&filter(
-        join,
-        col("a").lt(col("b")).and(col("b").lte(lit(10i64))),
-    ));
 }

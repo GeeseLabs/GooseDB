@@ -27,6 +27,9 @@ version.workspace = true
 [lints]
 workspace = true
 
+[features]
+test-utils = []
+
 # Pure IR + function constant-folding optimizer (no tokio, serde, arrow, parquet, or cache2).
 [dependencies]
 goose-function = { workspace = true }
@@ -36,4 +39,5 @@ stacksafe = { workspace = true }
 
 [dev-dependencies]
 goose-ir = { workspace = true, features = ["test-utils"] }
+goose-optimizer = { workspace = true, features = ["test-utils"] }
 insta.workspace = true

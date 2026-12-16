@@ -12,10 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Internal hooks and plan builders re-exported exclusively under the `test-utils`
+//! feature for unit tests in `tests/unit.rs`. Default production builds never
+//! compile this module.
+
 use goose_ir::*;
 
 #[derive(Default)]
-pub(crate) struct MockStats {
+pub struct MockStats {
     pub rows: Vec<(&'static str, u64)>,
     pub ndvs: Vec<(&'static str, &'static str, u64)>,
     pub column: Option<(&'static str, &'static str, stats::ColumnStatistics)>,
@@ -79,7 +83,7 @@ fn bind_expr(expr: Expr, schema: &Schema) -> Expr {
     .data
 }
 
-pub(crate) fn scan(table: &str, names: &[&str]) -> LogicalPlan {
+pub fn scan(table: &str, names: &[&str]) -> LogicalPlan {
     LogicalPlan::TableScan(TableScanSpec::new(
         table,
         Schema::new(
@@ -90,7 +94,8 @@ pub(crate) fn scan(table: &str, names: &[&str]) -> LogicalPlan {
         ),
     ))
 }
-pub(crate) fn project(input: LogicalPlan, exprs: Vec<Expr>) -> LogicalPlan {
+
+pub fn project(input: LogicalPlan, exprs: Vec<Expr>) -> LogicalPlan {
     let in_schema = input.schema();
     let exprs: Vec<Expr> = exprs
         .into_iter()
@@ -114,14 +119,16 @@ pub(crate) fn project(input: LogicalPlan, exprs: Vec<Expr>) -> LogicalPlan {
         schema,
     }
 }
-pub(crate) fn filter(input: LogicalPlan, predicate: Expr) -> LogicalPlan {
+
+pub fn filter(input: LogicalPlan, predicate: Expr) -> LogicalPlan {
     let predicate = bind_expr(predicate, &input.schema());
     LogicalPlan::Filter {
         input: Box::new(input),
         predicate,
     }
 }
-pub(crate) fn join(
+
+pub fn join(
     l: LogicalPlan,
     r: LogicalPlan,
     ty: JoinType,
@@ -149,28 +156,544 @@ pub(crate) fn join(
         condition: goose_ir::join_condition(on, filter),
     }
 }
-pub(crate) fn count_nodes(p: &LogicalPlan, test: fn(&LogicalPlan) -> bool) -> usize {
+
+pub fn count_nodes(p: &LogicalPlan, test: fn(&LogicalPlan) -> bool) -> usize {
     usize::from(test(p))
         + p.children()
             .into_iter()
             .map(|c| count_nodes(c, test))
             .sum::<usize>()
 }
-pub(crate) fn inner_join(
-    left: LogicalPlan,
-    right: LogicalPlan,
-    on: Vec<(Expr, Expr)>,
-) -> LogicalPlan {
+
+pub fn inner_join(left: LogicalPlan, right: LogicalPlan, on: Vec<(Expr, Expr)>) -> LogicalPlan {
     join(left, right, JoinType::Inner, on, None)
 }
 
-pub(crate) fn bound_field(name: &str, ty: DataType) -> Field {
+pub fn bound_field(name: &str, ty: DataType) -> Field {
     Field::new(name, ty, false).with_id(next_column_id())
 }
 
-pub(crate) fn bound_scan(name: &str, fields: &[&Field], filters: Vec<Expr>) -> LogicalPlan {
+pub fn bound_scan(name: &str, fields: &[&Field], filters: Vec<Expr>) -> LogicalPlan {
     let schema = Schema::new(fields.iter().map(|field| (*field).clone()).collect());
     let mut spec = TableScanSpec::new(name, schema);
     spec.filters = filters;
     LogicalPlan::TableScan(spec)
+}
+
+pub fn assert_converges_bound(plan: &LogicalPlan) {
+    let opt = crate::Optimizer::new();
+    let mut changed = [false; 8];
+    let checks = crate::verify::RuleChecks::for_input(plan);
+    let (_, rounds, _) = opt
+        .normalize_with_checks(plan.clone(), &checks, None, &mut |event| {
+            if event.stage == crate::OptimizerStage::Main
+                && let Some(flag) = changed.get_mut(event.iteration)
+            {
+                *flag |= event.changed;
+            }
+            false
+        })
+        .unwrap();
+    assert!(
+        rounds < 8 || !changed[7],
+        "fixed point not reached for {plan}"
+    );
+    opt.optimize(plan.clone()).unwrap();
+}
+
+pub mod algebra {
+    pub use crate::algebra::BoundLookup;
+    pub use crate::algebra::BoundsCache;
+    pub use crate::algebra::CteBlockAnalysis;
+    pub use crate::algebra::IntBound;
+    pub use crate::algebra::Scope;
+    pub use crate::algebra::TEST_CROSS_INVALIDATE_STEPS;
+    pub use crate::algebra::TEST_SAFETY_FALLBACK_NODES;
+    pub use crate::algebra::bounds_test_counters;
+    pub use crate::algebra::column_bounds;
+    pub use crate::algebra::filter_bounds_test_counters;
+    pub use crate::algebra::reset_bounds_test_counters;
+}
+
+pub mod bindings {
+    pub use crate::rules::bindings::ExprKey;
+    pub use crate::rules::bindings::TEST_SLOT_FIELDS;
+    pub use crate::rules::bindings::canonical;
+    pub use crate::rules::bindings::positional_key;
+    pub use crate::rules::bindings::same_physical_expr;
+    pub use crate::rules::bindings::single_slot;
+    pub use crate::rules::bindings::slot;
+    pub use crate::rules::bindings::split_join_condition_infallible;
+    pub use crate::rules::bindings::total;
+    pub use crate::rules::bindings::unalias;
+}
+
+pub mod cardinality {
+    pub use goose_ir::stats::CardinalityEstimate;
+    pub use goose_ir::stats::cardinality::estimate_cardinality;
+    pub use goose_ir::stats::cardinality::estimate_cardinality_with_ctes;
+    pub use goose_ir::stats::cardinality::key_ndv_expr_with_ctes;
+    pub use goose_ir::stats::estimate_predicate_selectivity;
+    pub use goose_ir::stats::extra_key_selectivity;
+}
+
+pub mod constant_folding {
+    use goose_ir::Expr;
+    use goose_ir::IrError;
+    use goose_ir::Schema;
+    use goose_ir::Transformed;
+
+    pub use crate::rules::ConstantFolding;
+
+    pub fn simplify(
+        expr: Expr,
+        schema: &Schema,
+        normalize_not: bool,
+    ) -> Result<Transformed<Expr>, IrError> {
+        crate::rules::constant_folding::simplify(expr, schema, normalize_not)
+    }
+}
+
+pub mod cte {
+    use std::collections::HashMap;
+
+    use goose_ir::CteDef;
+    use goose_ir::Expr;
+    use goose_ir::LogicalPlan;
+
+    pub use crate::rules::cte::InlineCte;
+    pub use crate::rules::cte::SharedCteFilters;
+    pub use crate::rules::cte::statistics_tables;
+    pub use crate::rules::cte::test_counters::*;
+
+    pub const MAX_CTE_PREDICATE_NODES: usize = crate::rules::cte::MAX_CTE_PREDICATE_NODES;
+
+    pub fn contains_cte(plan: &LogicalPlan) -> bool {
+        crate::rules::cte::contains_cte(plan)
+    }
+
+    pub fn expr_node_count(e: &Expr) -> usize {
+        crate::rules::cte::expr_node_count(e)
+    }
+
+    pub fn topo_sort_ctes(ctes: Vec<CteDef>) -> Vec<CteDef> {
+        crate::rules::cte::topo_sort_ctes(ctes)
+    }
+
+    pub fn visit_reachable(
+        plan: &LogicalPlan,
+        counts: &mut HashMap<u64, usize>,
+        on_node: &mut impl FnMut(&LogicalPlan),
+    ) {
+        crate::rules::cte::visit_reachable(plan, counts, on_node);
+    }
+}
+
+pub mod disjunction {
+    pub use crate::rules::disjunction::TEST_EQUALITY_KEYS;
+    pub use crate::rules::disjunction::TEST_FOLD_EXPR_NODES;
+    pub use crate::rules::disjunction::fold_chain;
+    pub use crate::rules::disjunction::fold_equalities;
+}
+
+pub mod equivalence {
+    use goose_ir::Expr;
+    use goose_ir::LogicalPlan;
+    use goose_ir::Schema;
+    use goose_ir::domain::ProvenDomain;
+
+    pub use crate::algebra::Scope;
+    pub use crate::rules::EquivalencePropagation;
+    pub use crate::rules::equivalence::test_counters::*;
+    pub use crate::rules::equivalence::types::*;
+
+    pub const MAX_PROP_DOMAIN_RANGES: usize = crate::rules::equivalence::MAX_PROP_DOMAIN_RANGES;
+
+    pub fn constrained_column(e: &Expr, schema: &Schema) -> Option<usize> {
+        crate::rules::equivalence::constrained_column(e, schema)
+    }
+
+    pub fn derive_direct_consts(plan: &LogicalPlan, children: Vec<DirectConsts>) -> DirectConsts {
+        crate::rules::equivalence::derive_direct_consts(plan, children)
+    }
+
+    pub fn domain_to_predicates(schema: &Schema, i: usize, domain: &ProvenDomain) -> Vec<Expr> {
+        crate::rules::equivalence::domain_to_predicates(schema, i, domain)
+    }
+
+    pub fn enforced(plan: &LogicalPlan, pred: &Expr, scope: &mut Scope) -> Enforced {
+        crate::rules::equivalence::enforced(plan, pred, scope)
+    }
+}
+
+pub mod filter_merge {
+    use goose_ir::Expr;
+    use goose_ir::Schema;
+
+    pub use crate::rules::FilterMerge;
+
+    pub fn simplify(predicate: &Expr, schema: &Schema) -> Option<Expr> {
+        crate::rules::filter_merge::simplify(predicate, schema)
+    }
+}
+
+pub mod intersect_inputs {
+    pub use crate::rules::intersect_inputs::IntersectInputs;
+}
+
+pub mod join_reductions {
+    use goose_ir::Expr;
+    use goose_ir::LogicalPlan;
+
+    pub use crate::rules::join_reductions::JoinReductions;
+
+    pub fn reduce(input: &LogicalPlan, predicate: &Expr) -> Option<LogicalPlan> {
+        crate::rules::join_reductions::reduce(input, predicate)
+    }
+}
+
+pub mod join_reorder {
+    use std::collections::HashMap;
+
+    use goose_ir::ColumnId;
+    use goose_ir::Expr;
+    use goose_ir::IrError;
+    use goose_ir::LogicalPlan;
+    use goose_ir::Schema;
+    use goose_ir::StatisticsProvider;
+    use goose_ir::Transformed;
+    use goose_ir::stats::CardinalityEstimate;
+    use goose_ir::stats::Estimate;
+    use goose_ir::stats::RowEstimate;
+
+    pub use crate::rules::join_reorder::JoinReorder;
+    pub use crate::rules::join_reorder::JoinTrace;
+    pub use crate::rules::join_reorder::PricedSubset;
+    pub use crate::rules::join_reorder::types::*;
+
+    pub mod equivalent {
+        pub use crate::rules::join_reorder::equivalent::*;
+    }
+
+    pub mod partitioned {
+        pub use crate::rules::join_reorder::partitioned::*;
+    }
+
+    pub trait JoinReorderTestExt {
+        fn search(
+            &self,
+            plan: LogicalPlan,
+            stats: Option<&dyn StatisticsProvider>,
+            trace: Option<&std::cell::RefCell<JoinTrace>>,
+        ) -> Result<(LogicalPlan, bool), IrError>;
+    }
+
+    impl JoinReorderTestExt for JoinReorder {
+        fn search(
+            &self,
+            plan: LogicalPlan,
+            stats: Option<&dyn StatisticsProvider>,
+            trace: Option<&std::cell::RefCell<JoinTrace>>,
+        ) -> Result<(LogicalPlan, bool), IrError> {
+            JoinReorder::search(self, plan, stats, trace)
+        }
+    }
+
+    pub fn scan_components(trace: &JoinTrace) -> &[Vec<Option<String>>] {
+        &trace.scan_components
+    }
+
+    pub fn bare_column_id(expr: &Expr) -> Option<ColumnId> {
+        crate::rules::join_reorder::bare_column_id(expr)
+    }
+
+    pub fn components(n: usize, edges: Vec<EquiEdge>) -> Vec<(Vec<usize>, Vec<EquiEdge>)> {
+        crate::rules::join_reorder::components(n, edges)
+    }
+
+    pub fn estimated_leaf_layout(
+        plan: &LogicalPlan,
+        cx: Context,
+        cte_plans: &HashMap<u64, &LogicalPlan>,
+        cte_ests: &HashMap<u64, RowEstimate>,
+    ) -> Option<Vec<usize>> {
+        crate::rules::join_reorder::estimated_leaf_layout(plan, cx, cte_plans, cte_ests)
+    }
+
+    pub fn best_connected_tree(neighbors: &[usize], rows: &[f64]) -> Option<JoinTree> {
+        crate::rules::join_reorder::best_connected_tree(neighbors, rows)
+    }
+
+    pub fn greedy_tree(
+        ests: &[CardinalityEstimate],
+        edges: &[EquiEdge],
+        trace: Option<&std::cell::RefCell<JoinTrace>>,
+    ) -> Option<JoinTree> {
+        crate::rules::join_reorder::greedy_tree(ests, edges, trace)
+    }
+
+    pub fn join_domain(
+        plan: &LogicalPlan,
+        key: &Expr,
+        stats: Option<&dyn StatisticsProvider>,
+        cte_plans: &HashMap<u64, &LogicalPlan>,
+    ) -> Option<u64> {
+        crate::rules::join_reorder::join_domain(plan, key, stats, cte_plans)
+    }
+
+    pub fn join_plan_cost(
+        plan: &LogicalPlan,
+        stats: Option<&dyn StatisticsProvider>,
+        cte_plans: &HashMap<u64, &LogicalPlan>,
+        cte_ests: &HashMap<u64, RowEstimate>,
+    ) -> JoinCost {
+        crate::rules::join_reorder::join_plan_cost(plan, stats, cte_plans, cte_ests)
+    }
+
+    pub fn join_step_work(probe: f64, build: f64, pairs: f64) -> f64 {
+        crate::rules::join_reorder::join_step_work(probe, build, pairs)
+    }
+
+    pub fn price_subsets(
+        ests: &[CardinalityEstimate],
+        edges: &[EquiEdge],
+        pricing: &PairPricing,
+        sources: Option<&[RowEstimate]>,
+    ) -> (Vec<usize>, Vec<f64>, Vec<SubsetSource>) {
+        crate::rules::join_reorder::price_subsets(ests, edges, pricing, sources)
+    }
+
+    pub fn reorder(
+        plan: LogicalPlan,
+        cx: Context<'_>,
+        cte_plans: &HashMap<u64, &LogicalPlan>,
+        cte_ests: &HashMap<u64, RowEstimate>,
+        desired: &[ColumnId],
+    ) -> Result<Transformed<LogicalPlan>, IrError> {
+        crate::rules::join_reorder::reorder(plan, cx, cte_plans, cte_ests, desired)
+    }
+
+    pub fn select_bridges(
+        best: Candidate,
+        flat: f64,
+        search: impl FnMut(&PlanNodes) -> Result<Option<(Candidate, f64)>, IrError>,
+    ) -> Result<Option<(Candidate, f64)>, IrError> {
+        crate::rules::join_reorder::select_bridges(best, flat, search)
+    }
+
+    pub fn single_key_factor(
+        left: CardinalityEstimate,
+        right: CardinalityEstimate,
+        left_ndv: Estimate<u64>,
+        right_ndv: Estimate<u64>,
+        ranges_overlap: impl FnOnce() -> bool,
+    ) -> Option<(f64, FactorModel)> {
+        crate::rules::join_reorder::single_key_factor(
+            left,
+            right,
+            left_ndv,
+            right_ndv,
+            ranges_overlap,
+        )
+    }
+
+    pub fn split_reorder_condition(
+        condition: Option<&Expr>,
+        left: &Schema,
+        right: &Schema,
+    ) -> (Vec<(Expr, Expr)>, Option<Expr>) {
+        crate::rules::join_reorder::split_reorder_condition(condition, left, right)
+    }
+
+    pub fn subset_estimates(
+        ests: &[CardinalityEstimate],
+        edges: &[EquiEdge],
+    ) -> (Vec<usize>, Vec<f64>) {
+        crate::rules::join_reorder::subset_estimates(ests, edges)
+    }
+}
+
+pub mod membership {
+    pub use crate::rules::membership::commute;
+    pub use crate::rules::membership::place;
+}
+
+pub mod narrow_join_project {
+    pub use crate::rules::narrow_join_project::NarrowJoinProject;
+}
+
+pub mod outer {
+    pub use crate::rules::outer::inner_below_left;
+    pub use crate::rules::outer::projected_join;
+    pub use crate::rules::outer::rejects;
+    pub use crate::rules::outer::rewrite;
+    pub use crate::rules::outer::strict;
+}
+
+pub mod predicate_pushdown {
+    use goose_ir::Expr;
+    use goose_ir::IrError;
+    use goose_ir::LogicalPlan;
+    use goose_ir::Schema;
+    use goose_ir::Transformed;
+
+    pub use crate::rules::PredicatePushdown;
+    pub use crate::rules::predicate_pushdown::test_counters::*;
+    pub use crate::rules::predicate_pushdown::types::*;
+
+    pub const MAX_PROJECTED_PREDICATE_BYTES: usize =
+        crate::rules::predicate_pushdown::MAX_PROJECTED_PREDICATE_BYTES;
+    pub const MAX_SUBSTITUTED_PREDICATE_NODES: usize =
+        crate::rules::predicate_pushdown::MAX_SUBSTITUTED_PREDICATE_NODES;
+
+    pub fn existing_filter_nodes(plan: &LogicalPlan) -> usize {
+        crate::rules::predicate_pushdown::existing_filter_nodes(plan)
+    }
+
+    pub fn expr_is_total_for_filter(expr: &Expr, schema: &Schema) -> bool {
+        crate::rules::predicate_pushdown::expr_is_total_for_filter(expr, schema)
+    }
+
+    pub fn factor_common_conjuncts(expr: Expr) -> Result<Transformed<Expr>, IrError> {
+        crate::rules::predicate_pushdown::factor_common_conjuncts(expr)
+    }
+
+    pub fn is_cross_side_in_join(
+        pred: &Expr,
+        target: &LogicalPlan,
+        target_schema: &Schema,
+        analysis: &mut crate::algebra::CteBlockAnalysis,
+    ) -> bool {
+        crate::rules::predicate_pushdown::is_cross_side_in_join(
+            pred,
+            target,
+            target_schema,
+            analysis,
+        )
+    }
+
+    pub fn normalize_predicate(
+        predicate: Expr,
+        schema: &Schema,
+    ) -> Result<Transformed<Expr>, IrError> {
+        crate::rules::predicate_pushdown::normalize_predicate(predicate, schema)
+    }
+
+    pub fn partition_filter(
+        c: &Expr,
+        schema: &Schema,
+        child_schema: &Schema,
+        partitions: &[PartitionKeys],
+        child_infallible: impl FnMut() -> bool,
+    ) -> bool {
+        crate::rules::predicate_pushdown::partition_filter(
+            c,
+            schema,
+            child_schema,
+            partitions,
+            child_infallible,
+        )
+    }
+
+    pub fn predicate_bytes(predicate: &Expr) -> usize {
+        crate::rules::predicate_pushdown::predicate_bytes(predicate)
+    }
+
+    pub fn push_implied(child: &mut LogicalPlan, predicate: Expr) -> Result<bool, IrError> {
+        crate::rules::predicate_pushdown::push_implied(child, predicate)
+    }
+
+    pub fn respects_value_equality(e: &Expr, schema: &Schema) -> bool {
+        crate::rules::predicate_pushdown::respects_value_equality(e, schema)
+    }
+
+    pub fn unnest_arg_is_safe_array(expr: &Expr, schema: &Schema) -> bool {
+        crate::rules::predicate_pushdown::unnest_arg_is_safe_array(expr, schema)
+    }
+}
+
+pub mod projection_pruning {
+    use std::collections::HashSet;
+
+    use goose_ir::ColumnId;
+    use goose_ir::IrError;
+    use goose_ir::LogicalPlan;
+
+    pub use crate::rules::ProjectionPruning;
+    pub use crate::rules::projection_pruning::test_counters::*;
+    pub use crate::rules::projection_pruning::types::*;
+
+    pub fn collect_cte_uses<'a>(
+        plan: &'a LogicalPlan,
+        required: &HashSet<ColumnId>,
+        uses: &mut CteUses<'a>,
+    ) -> Result<(), IrError> {
+        crate::rules::projection_pruning::collect_cte_uses(plan, required, uses)
+    }
+
+    pub fn prune_node(
+        plan: LogicalPlan,
+        required: &HashSet<ColumnId>,
+        allow_drop_unused: bool,
+    ) -> Result<(LogicalPlan, bool), IrError> {
+        crate::rules::projection_pruning::prune_node(plan, required, allow_drop_unused)
+    }
+}
+
+pub mod redundant_elim {
+    use goose_ir::LogicalPlan;
+    use goose_ir::Schema;
+
+    pub use crate::rules::RedundantElimination;
+    pub use crate::rules::redundant_elim::test_counters::*;
+
+    pub fn empty(schema: Schema) -> LogicalPlan {
+        crate::rules::redundant_elim::empty(schema)
+    }
+
+    pub fn is_empty(plan: &LogicalPlan) -> bool {
+        crate::rules::redundant_elim::is_empty(plan)
+    }
+}
+
+pub mod subquery {
+    use goose_ir::CteDef;
+    use goose_ir::IrError;
+    use goose_ir::LogicalPlan;
+
+    pub use crate::rules::subquery::SubqueryDecorrelation;
+    pub use crate::rules::subquery::domain::reserve_cte_ids;
+    pub use crate::rules::subquery::lift::TEST_IDENTITY_FIELDS;
+    pub use crate::rules::subquery::lift::TEST_IDENTITY_PLANS;
+    pub use crate::rules::subquery::lift::TEST_IDENTITY_SCHEMAS;
+    pub use crate::rules::subquery::lift::subquery_key;
+
+    pub fn eliminate_dependent_join(
+        source: LogicalPlan,
+        inner: LogicalPlan,
+    ) -> Result<LogicalPlan, IrError> {
+        let mut rewrite = crate::rules::subquery::Rewrite::default();
+        let dependent =
+            crate::rules::subquery::dependent::DependentJoin::new(source, &inner, &mut rewrite)?;
+        Ok(dependent.eliminate(inner, &mut rewrite)?.plan)
+    }
+
+    pub fn share_outer_twice(outer: &mut LogicalPlan) -> Vec<CteDef> {
+        let mut rewrite = crate::rules::subquery::Rewrite::default();
+        reserve_cte_ids(outer, &mut rewrite.cte_ids);
+        rewrite.share_outer(outer);
+        rewrite.share_outer(outer);
+        rewrite.lifted_ctes
+    }
+}
+
+pub mod window_topn {
+    use goose_ir::ColumnId;
+    use goose_ir::Expr;
+
+    pub use crate::rules::WindowTopNPushdown;
+
+    pub fn rank_limit(expr: &Expr, rank: ColumnId) -> Option<usize> {
+        crate::rules::window_topn::rank_limit(expr, rank)
+    }
 }
