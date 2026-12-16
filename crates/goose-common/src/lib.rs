@@ -36,6 +36,9 @@ pub use global::GlobalContext;
 pub use global::GlobalContextBuilder;
 pub use global::GlobalContextGuard;
 pub use global::WithGlobalContext;
+#[doc(hidden)]
+#[cfg(feature = "test-utils")]
+pub use global::parse_cgroup_limit_for_test as parse_cgroup_limit;
 pub use global::runtime;
 pub use global::sample_bits;
 pub use stage_mode::StageExecutionMode;

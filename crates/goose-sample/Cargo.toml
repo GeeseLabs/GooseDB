@@ -27,9 +27,15 @@ version.workspace = true
 [lints]
 workspace = true
 
+[features]
+test-utils = []
+
 [dependencies]
 exn = { workspace = true }
 goose-ir = { workspace = true }
 goose-vector = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+[dev-dependencies]
+goose-sample = { workspace = true, features = ["test-utils"] }

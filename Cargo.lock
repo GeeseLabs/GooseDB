@@ -1450,6 +1450,7 @@ dependencies = [
 name = "goose-common"
 version = "0.1.0"
 dependencies = [
+ "goose-common",
  "hashcrew",
  "rkyv",
 ]
@@ -1696,6 +1697,7 @@ version = "0.1.0"
 dependencies = [
  "exn",
  "goose-ir",
+ "goose-sample",
  "goose-vector",
  "serde",
  "serde_json",
