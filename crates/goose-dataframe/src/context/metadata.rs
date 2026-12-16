@@ -258,9 +258,34 @@ impl SessionContext {
                 .map_err(DataFrameError::from_io)?
             {
                 Some(s) => (table_name.to_owned(), s),
-                None => exn::bail!(DataFrameError::table_not_found(
-                    self.missing_table_message(table_name)
-                )),
+                None => {
+                    if let Some((parent, suffix)) = table_name.rsplit_once('.')
+                        && let Some(meta_kind) = goose_io::IcebergMetadataTable::parse(suffix)
+                    {
+                        let parent_src = match self.registered_source(parent) {
+                            Some(source) => Some(source),
+                            None => self
+                                .mounted_table(parent)
+                                .map_err(DataFrameError::from_io)?,
+                        };
+                        if let Some(src) = parent_src {
+                            if src
+                                .as_any()
+                                .downcast_ref::<goose_io::IcebergTableSource>()
+                                .is_some()
+                            {
+                                return describe_fields_batch(&meta_kind.schema(), &[]);
+                            }
+                            exn::bail!(DataFrameError::invalid_sql(format!(
+                                "Iceberg metadata table '{}' requires an Iceberg table",
+                                meta_kind.as_str()
+                            )));
+                        }
+                    }
+                    exn::bail!(DataFrameError::table_not_found(
+                        self.missing_table_message(table_name)
+                    ))
+                }
             },
         };
         let mut part_cols: Vec<String> = self

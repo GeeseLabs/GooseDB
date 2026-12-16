@@ -131,6 +131,7 @@ pub use iceberg::DataCompactionConfig;
 pub use iceberg::DataCompactionReport;
 pub use iceberg::ExpireSnapshotsReport;
 pub use iceberg::IcebergDiffTableSource;
+pub use iceberg::IcebergMetadataTable;
 pub use iceberg::IcebergSnapshot;
 pub use iceberg::IcebergSnapshotSelector;
 pub use iceberg::IcebergTableMetadata;

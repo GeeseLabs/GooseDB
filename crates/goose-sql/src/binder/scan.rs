@@ -683,6 +683,28 @@ impl SqlBinder<'_> {
                 );
             }
             let table = self.resolve_table_reference(name)?;
+            if name.0.len() >= 2
+                && self.provider.table_schema_checked(&table)?.is_none()
+                && let Some(last) = name.0.last()
+                && matches!(
+                    declared_name(last).as_str(),
+                    "snapshots" | "history" | "files" | "manifests" | "partitions"
+                )
+            {
+                let parent_name = ast::ObjectName(name.0[..name.0.len() - 1].to_vec());
+                let parent_raw = object_name_str(&parent_name);
+                let parent_lower = fold_unquoted_parts(&parent_name);
+                for candidate in relation_candidates(&parent_raw, &parent_lower) {
+                    if self.provider.table_schema_checked(candidate)?.is_some() {
+                        exn::bail!(
+                            SqlError::invalid_sql(
+                                "Time travel (VERSION AS OF / TIMESTAMP AS OF) is not supported on Iceberg metadata tables"
+                            )
+                            .with_span(version.expr().span)
+                        );
+                    }
+                }
+            }
             let spec = TableFunctionSpec::IcebergSnapshot {
                 table: table.clone(),
                 snapshot_id,
@@ -795,6 +817,53 @@ impl SqlBinder<'_> {
                     }
                 }
                 let Some((resolved_name, schema)) = resolved else {
+                    if name.0.len() >= 2
+                        && let Some(last) = name.0.last()
+                    {
+                        let suffix = declared_name(last);
+                        if matches!(
+                            suffix.as_str(),
+                            "snapshots" | "history" | "files" | "manifests" | "partitions"
+                        ) {
+                            let parent_name = ast::ObjectName(name.0[..name.0.len() - 1].to_vec());
+                            let parent_parts = ident_parts(&parent_name);
+                            if let [part] = parent_parts.as_slice()
+                                && self.resolve_cte(*part)?.is_some()
+                            {
+                                exn::bail!(SqlError::invalid_sql(format!(
+                                    "Iceberg metadata table '{suffix}' requires a named Iceberg table"
+                                )));
+                            }
+                            let parent_raw = object_name_str(&parent_name);
+                            let parent_lower = fold_unquoted_parts(&parent_name);
+                            let mut parent_table = None;
+                            for candidate in relation_candidates(&parent_raw, &parent_lower) {
+                                if self.provider.table_schema_checked(candidate)?.is_some() {
+                                    parent_table = Some(candidate.to_owned());
+                                    break;
+                                }
+                            }
+                            if let Some(table) = parent_table {
+                                let spec = TableFunctionSpec::IcebergMetadata {
+                                    table: table.clone(),
+                                    metadata_table: suffix.clone(),
+                                };
+                                let resolved = self
+                                    .provider
+                                    .resolve_table_function(&spec)?
+                                    .ok_or_else(|| {
+                                        SqlError::table_not_found(
+                                            self.provider.missing_table_message(&table),
+                                        )
+                                    })?;
+                                return self.bind_resolved_source_scan(
+                                    resolved,
+                                    alias.as_ref(),
+                                    suffix,
+                                );
+                            }
+                        }
+                    }
                     let missing = || {
                         let path_literal = name.0.iter().any(|part| part.quote_style == Some('\''));
                         SqlError::table_not_found(if path_literal {

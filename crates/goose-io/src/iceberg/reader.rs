@@ -1031,6 +1031,10 @@ impl IcebergTableSource {
         &self.table_location
     }
 
+    pub fn metadata_location(&self) -> Option<&str> {
+        self.metadata_location.as_deref()
+    }
+
     pub fn object_store(&self) -> Option<&Arc<dyn ObjectStore>> {
         self.store.as_ref()
     }
