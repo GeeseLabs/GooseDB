@@ -1,0 +1,103 @@
+---
+source: crates/goose-test-utils/tests/optimizer_rule_snapshots.rs
+---
+== positive_repeated_aggregate_subquery_lifted_to_shared_cte
+SELECT a.k, a.total_qty, b.total_qty AS other_qty
+FROM (SELECT k, SUM(qty) AS total_qty FROM fact GROUP BY k) a
+JOIN (SELECT k, SUM(qty) AS total_qty FROM fact GROUP BY k) b
+  ON a.k = b.k
+ORDER BY a.k NULLS LAST
+---- optimized
+WithCtes
+├─ CTE 1:
+│  └─ Aggregate: groupBy=[[k]], aggr=[[SUM(qty)]]
+│     └─ TableScan: fact projection=[k, qty]
+└─ Body:
+   └─ Sort: [k ASC NULLS LAST]
+      └─ Project: [k, total_qty, total_qty AS other_qty]
+         └─ Join (Inner): on=[k = k]
+            ├─ Project: [k, SUM(qty) AS total_qty]
+            │  └─ CteRef 1
+            └─ Project: [k, SUM(qty) AS total_qty]
+               └─ CteRef 1
+
+
+== positive_repeated_aggregate_in_union_all_lifted_to_shared_cte
+SELECT k, total_qty FROM (SELECT k, SUM(qty) AS total_qty FROM fact GROUP BY k) a
+UNION ALL
+SELECT k, total_qty FROM (SELECT k, SUM(qty) AS total_qty FROM fact GROUP BY k) b
+ORDER BY k NULLS LAST, total_qty
+---- optimized
+WithCtes
+├─ CTE 1:
+│  └─ Aggregate: groupBy=[[k]], aggr=[[SUM(qty)]]
+│     └─ TableScan: fact projection=[k, qty]
+└─ Body:
+   └─ Sort: [k ASC NULLS LAST, total_qty ASC NULLS LAST]
+      └─ UnionAll
+         ├─ Project: [k, SUM(qty) AS total_qty]
+         │  └─ CteRef 1
+         └─ Project: [k, SUM(qty) AS total_qty]
+            └─ CteRef 1
+
+
+== positive_repeated_inner_join_subplan_lifted_to_shared_cte
+SELECT d.region, f.qty
+FROM dim d
+JOIN fact f ON d.id = f.k
+WHERE d.tag + f.k2 > 25
+UNION ALL
+SELECT d.region, f.qty
+FROM dim d
+JOIN fact f ON d.id = f.k
+WHERE d.tag + f.k2 <= 25
+ORDER BY region NULLS LAST, qty NULLS LAST
+---- optimized
+WithCtes
+├─ CTE 1:
+│  └─ Project: [k2, qty, region, tag]
+│     └─ Join (Inner): on=[k = id]
+│        ├─ TableScan: fact projection=[k, k2, qty]
+│        └─ TableScan: dim projection=[id, region, tag]
+└─ Body:
+   └─ Sort: [region ASC NULLS LAST, qty ASC NULLS LAST]
+      └─ UnionAll
+         ├─ Project: [region, qty]
+         │  └─ Filter: ((tag + k2) > 25)
+         │     └─ Project: [k2, qty, region, tag]
+         │        └─ CteRef 1
+         └─ Project: [region, qty]
+            └─ Filter: ((tag + k2) <= 25)
+               └─ CteRef 1
+
+
+== negative_single_use_aggregate_not_lifted
+SELECT k, SUM(qty) AS total_qty
+FROM fact
+GROUP BY k
+ORDER BY k NULLS LAST
+---- optimized
+Sort: [k ASC NULLS LAST]
+└─ Project: [k, SUM(qty) AS total_qty]
+   └─ Aggregate: groupBy=[[k]], aggr=[[SUM(qty)]]
+      └─ TableScan: fact projection=[k, qty]
+
+
+== negative_distinct_filters_not_shared
+SELECT a.k, a.total_qty, b.total_qty AS other_qty
+FROM (SELECT k, SUM(qty) AS total_qty FROM fact WHERE flag = 1 GROUP BY k) a
+JOIN (SELECT k, SUM(qty) AS total_qty FROM fact WHERE flag = 0 GROUP BY k) b
+  ON a.k = b.k
+ORDER BY a.k NULLS LAST
+---- optimized
+Sort: [k ASC NULLS LAST]
+└─ Project: [k, total_qty, total_qty AS other_qty]
+   └─ Join (Inner): on=[k = k]
+      ├─ Project: [k, SUM(qty) AS total_qty]
+      │  └─ Aggregate: groupBy=[[k]], aggr=[[SUM(qty)]]
+      │     └─ Filter: (flag = 1)
+      │        └─ TableScan: fact projection=[k, qty, flag], filters=[(flag = 1)]
+      └─ Project: [k, SUM(qty) AS total_qty]
+         └─ Aggregate: groupBy=[[k]], aggr=[[SUM(qty)]]
+            └─ Filter: (flag = 0)
+               └─ TableScan: fact projection=[k, qty, flag], filters=[(flag = 0)]

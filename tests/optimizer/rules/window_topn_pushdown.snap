@@ -1,0 +1,120 @@
+---
+source: crates/goose-test-utils/tests/optimizer_rule_snapshots.rs
+---
+== positive_row_number_lte_pushes_partition_limit
+SELECT id, grp, val, rn
+FROM (
+  SELECT id, grp, val,
+    ROW_NUMBER() OVER (PARTITION BY grp ORDER BY val DESC NULLS LAST, id ASC) AS rn
+  FROM metrics
+) t
+WHERE rn <= 2
+ORDER BY grp NULLS LAST, rn, id
+---- optimized
+Sort: [grp ASC NULLS LAST, rn ASC NULLS LAST, id ASC NULLS LAST]
+└─ Project: [id, grp, val, __col_0_window AS rn]
+   └─ Filter: (__col_0_window <= 2)
+      └─ Window: [ROW_NUMBER() OVER (PARTITION BY grp ORDER BY val DESC NULLS LAST, id ASC NULLS LAST) AS __col_0_window], partition_limit=Some(2)
+         └─ TableScan: metrics projection=[id, grp, val]
+
+
+== positive_rank_lt_pushes_partition_limit
+SELECT id, grp, rnk
+FROM (
+  SELECT id, grp,
+    RANK() OVER (PARTITION BY grp ORDER BY val ASC NULLS LAST) AS rnk
+  FROM metrics
+) t
+WHERE rnk < 3
+ORDER BY grp NULLS LAST, rnk, id
+---- optimized
+Sort: [grp ASC NULLS LAST, rnk ASC NULLS LAST, id ASC NULLS LAST]
+└─ Project: [id, grp, __col_0_window AS rnk]
+   └─ Filter: (__col_0_window < 3)
+      └─ Window: [RANK() OVER (PARTITION BY grp ORDER BY val ASC NULLS LAST) AS __col_0_window], partition_limit=Some(2)
+         └─ TableScan: metrics projection=[id, grp, val]
+
+
+== positive_row_number_eq_one_pushes_limit_one
+SELECT id, grp, val
+FROM (
+  SELECT id, grp, val,
+    ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id ASC) AS rn
+  FROM metrics
+) t
+WHERE rn = 1
+ORDER BY grp NULLS LAST, id
+---- optimized
+Sort: [grp ASC NULLS LAST, id ASC NULLS LAST]
+└─ Project: [id, grp, val]
+   └─ Filter: (__col_0_window = 1)
+      └─ Window: [ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id ASC NULLS LAST) AS __col_0_window], partition_limit=Some(1)
+         └─ TableScan: metrics projection=[id, grp, val]
+
+
+== negative_row_number_lower_bound_only_unchanged
+SELECT id, grp, rn
+FROM (
+  SELECT id, grp,
+    ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id ASC) AS rn
+  FROM metrics
+) t
+WHERE rn >= 2
+ORDER BY grp NULLS LAST, rn, id
+---- optimized
+Sort: [grp ASC NULLS LAST, rn ASC NULLS LAST, id ASC NULLS LAST]
+└─ Project: [id, grp, __col_0_window AS rn]
+   └─ Filter: (__col_0_window >= 2)
+      └─ Window: [ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id ASC NULLS LAST) AS __col_0_window], partition_limit=None
+         └─ TableScan: metrics projection=[id, grp]
+
+
+== negative_non_ranking_sum_window_unchanged
+SELECT id, grp, running_sum
+FROM (
+  SELECT id, grp,
+    SUM(val) OVER (PARTITION BY grp ORDER BY id ASC) AS running_sum
+  FROM metrics
+) t
+WHERE running_sum <= 30
+ORDER BY grp NULLS LAST, id
+---- optimized
+Sort: [grp ASC NULLS LAST, id ASC NULLS LAST]
+└─ Project: [id, grp, __col_0_window AS running_sum]
+   └─ Filter: (__col_0_window <= 30)
+      └─ Window: [SUM(val) OVER (PARTITION BY grp ORDER BY id ASC NULLS LAST) AS __col_0_window], partition_limit=None
+         └─ TableScan: metrics projection=[id, grp, val]
+
+
+== negative_disjunction_with_unbounded_arm_unchanged
+SELECT id, grp, val, rn
+FROM (
+  SELECT id, grp, val,
+    ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id ASC) AS rn
+  FROM metrics
+) t
+WHERE rn <= 1 OR val > 25
+ORDER BY grp NULLS LAST, id
+---- optimized
+Sort: [grp ASC NULLS LAST, id ASC NULLS LAST]
+└─ Project: [id, grp, val, __col_0_window AS rn]
+   └─ Filter: ((__col_0_window <= 1) OR (val > 25))
+      └─ Window: [ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id ASC NULLS LAST) AS __col_0_window], partition_limit=None
+         └─ TableScan: metrics projection=[id, grp, val]
+
+
+== negative_narrowing_cast_on_unbounded_rank_unchanged
+SELECT id, grp, rn
+FROM (
+  SELECT id, grp,
+    ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id ASC) AS rn
+  FROM metrics
+) t
+WHERE CAST(rn AS INTEGER) = 1
+ORDER BY grp NULLS LAST, id
+---- optimized
+Sort: [grp ASC NULLS LAST, id ASC NULLS LAST]
+└─ Project: [id, grp, __col_0_window AS rn]
+   └─ Filter: (CAST(__col_0_window AS Int32) = 1)
+      └─ Window: [ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id ASC NULLS LAST) AS __col_0_window], partition_limit=None
+         └─ TableScan: metrics projection=[id, grp]

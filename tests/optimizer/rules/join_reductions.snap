@@ -1,0 +1,120 @@
+---
+source: crates/goose-test-utils/tests/optimizer_rule_snapshots.rs
+---
+== positive_left_join_reduced_to_inner_by_null_rejecting_where
+SELECT d.id, f.qty
+FROM dim d
+LEFT JOIN fact f ON d.id = f.k
+WHERE f.qty > 0
+ORDER BY d.id, f.qty
+---- optimized
+Sort: [id ASC NULLS LAST, qty ASC NULLS LAST]
+└─ Project: [id, qty]
+   └─ Join (Inner): on=[id = k]
+      ├─ TableScan: dim projection=[id]
+      └─ Filter: (qty > 0)
+         └─ TableScan: fact projection=[k, qty], filters=[(qty > 0)]
+
+
+== positive_left_join_is_null_reduced_to_left_anti
+SELECT d.id, d.region
+FROM dim d
+LEFT JOIN fact f ON d.id = f.k
+WHERE f.k IS NULL
+ORDER BY d.id NULLS LAST, d.region NULLS LAST
+---- optimized
+Sort: [id ASC NULLS LAST, region ASC NULLS LAST]
+└─ Join (LeftAnti): on=[id = k]
+   ├─ TableScan: dim projection=[id, region]
+   └─ TableScan: fact projection=[k]
+
+
+== positive_full_join_reduced_to_left_by_left_null_rejecting_where
+SELECT d.id, f.qty
+FROM dim d
+FULL OUTER JOIN fact f ON d.id = f.k
+WHERE d.region = 'north'
+ORDER BY d.id NULLS LAST, f.qty NULLS LAST
+---- optimized
+Sort: [id ASC NULLS LAST, qty ASC NULLS LAST]
+└─ Project: [id, qty]
+   └─ Join (Left): on=[id = k]
+      ├─ Filter: (region = 'north')
+      │  └─ TableScan: dim projection=[id, region], filters=[(region = 'north')]
+      └─ TableScan: fact projection=[k, qty]
+
+
+== positive_full_join_reduced_to_inner_when_both_sides_reject_null
+SELECT d.id, f.qty
+FROM dim d
+FULL OUTER JOIN fact f ON d.id = f.k
+WHERE d.region = 'north' AND f.qty > 0
+ORDER BY d.id, f.qty
+---- optimized
+Sort: [id ASC NULLS LAST, qty ASC NULLS LAST]
+└─ Project: [id, qty]
+   └─ Join (Inner): on=[k = id]
+      ├─ Filter: (qty > 0)
+      │  └─ TableScan: fact projection=[k, qty], filters=[(qty > 0)]
+      └─ Filter: (region = 'north')
+         └─ TableScan: dim projection=[id, region], filters=[(region = 'north')]
+
+
+== positive_left_join_reduced_by_strict_coalesce_with_null
+SELECT d.id, f.qty
+FROM dim d
+LEFT JOIN fact f ON d.id = f.k
+WHERE COALESCE(f.qty, NULL) > 0
+ORDER BY d.id, f.qty
+---- optimized
+Sort: [id ASC NULLS LAST, qty ASC NULLS LAST]
+└─ Project: [id, qty]
+   └─ Join (Inner): on=[id = k]
+      ├─ TableScan: dim projection=[id]
+      └─ Filter: (COALESCE(qty, NULL) > 0)
+         └─ TableScan: fact projection=[k, qty], filters=[(COALESCE(qty, NULL) > 0)]
+
+
+== negative_left_join_preserved_for_coalesce_with_non_null_default
+SELECT d.id, f.qty
+FROM dim d
+LEFT JOIN fact f ON d.id = f.k
+WHERE COALESCE(f.qty, 10) > 5
+ORDER BY d.id NULLS LAST, f.qty NULLS LAST
+---- optimized
+Sort: [id ASC NULLS LAST, qty ASC NULLS LAST]
+└─ Project: [id, qty]
+   └─ Filter: (COALESCE(qty, 10) > 5)
+      └─ Join (Left): on=[id = k]
+         ├─ TableScan: dim projection=[id]
+         └─ TableScan: fact projection=[k, qty]
+
+
+== negative_left_join_preserved_for_is_not_distinct_from_null
+SELECT d.id, f.qty
+FROM dim d
+LEFT JOIN fact f ON d.id = f.k
+WHERE f.qty IS NOT DISTINCT FROM NULL
+ORDER BY d.id NULLS LAST, f.qty NULLS LAST
+---- optimized
+Sort: [id ASC NULLS LAST, qty ASC NULLS LAST]
+└─ Project: [id, qty]
+   └─ Filter: (qty IS NOT DISTINCT FROM NULL)
+      └─ Join (Left): on=[id = k]
+         ├─ TableScan: dim projection=[id]
+         └─ TableScan: fact projection=[k, qty]
+
+
+== negative_left_join_preserved_for_or_passing_unmatched_rows
+SELECT d.id, f.qty
+FROM dim d
+LEFT JOIN fact f ON d.id = f.k
+WHERE d.region = 'west' OR f.qty > 0
+ORDER BY d.id NULLS LAST, f.qty NULLS LAST
+---- optimized
+Sort: [id ASC NULLS LAST, qty ASC NULLS LAST]
+└─ Project: [id, qty]
+   └─ Filter: ((region = 'west') OR (qty > 0))
+      └─ Join (Left): on=[id = k]
+         ├─ TableScan: dim projection=[id, region]
+         └─ TableScan: fact projection=[k, qty]

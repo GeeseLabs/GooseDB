@@ -1,0 +1,57 @@
+---
+source: crates/goose-test-utils/tests/optimizer_rule_snapshots.rs
+---
+== positive_arithmetic_and_boolean_identities_folded
+SELECT k, qty + (2 * 3) AS adj_qty
+FROM fact
+WHERE true AND NOT (qty < 1 + 4)
+ORDER BY k NULLS LAST, adj_qty
+---- optimized
+Sort: [k ASC NULLS LAST, adj_qty ASC NULLS LAST]
+└─ Project: [k, (qty + 6) AS adj_qty]
+   └─ Filter: (qty >= 5)
+      └─ TableScan: fact projection=[k, qty], filters=[(qty >= 5)]
+
+
+== positive_literal_in_list_with_null_three_valued_semantics
+SELECT
+  1 IN (1, NULL) AS hit_with_null,
+  2 IN (1, NULL) AS miss_with_null,
+  2 NOT IN (1, NULL) AS not_in_with_null
+---- optimized
+Project: [true AS hit_with_null, NULL AS miss_with_null, NULL AS not_in_with_null]
+└─ Values: 1 rows, schema=[]
+
+
+== positive_constant_case_short_circuits_dead_div_by_zero
+SELECT k,
+  CASE WHEN 1 = 1 THEN CAST(qty AS DOUBLE) ELSE 1 / 0 END AS safe_val
+FROM fact
+ORDER BY k NULLS LAST, safe_val NULLS LAST
+---- optimized
+Sort: [k ASC NULLS LAST, safe_val ASC NULLS LAST]
+└─ Project: [k, CAST(qty AS Float64) AS safe_val]
+   └─ TableScan: fact projection=[k, qty]
+
+
+== negative_pure_column_predicate_unchanged
+SELECT k, qty
+FROM fact
+WHERE flag = 1 AND qty > 5
+ORDER BY k, qty
+---- optimized
+Sort: [k ASC NULLS LAST, qty ASC NULLS LAST]
+└─ Project: [k, qty]
+   └─ Filter: ((flag = 1) AND (qty > 5))
+      └─ TableScan: fact projection=[k, qty, flag], filters=[(flag = 1), (qty > 5)]
+
+
+== negative_runtime_guarded_div_by_zero_not_eagerly_folded
+SELECT k,
+  CASE WHEN flag = 999 THEN 1 / 0 ELSE CAST(qty AS DOUBLE) END AS guarded_val
+FROM fact
+ORDER BY k NULLS LAST, guarded_val NULLS LAST
+---- optimized
+Sort: [k ASC NULLS LAST, guarded_val ASC NULLS LAST]
+└─ Project: [k, CASE WHEN (flag = 999) THEN (1 / 0) ELSE CAST(qty AS Float64) END AS guarded_val]
+   └─ TableScan: fact projection=[k, qty, flag]

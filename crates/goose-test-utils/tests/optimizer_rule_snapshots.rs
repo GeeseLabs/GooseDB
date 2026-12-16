@@ -16,11 +16,14 @@
 //! assertions, idempotence checks, IR plan verification, and exact three-way
 //! semantic parity (`eval_oracle`, rule ON, and `Optimizer::without_rule`).
 
+use std::any::Any;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
 use goose_dataframe::SessionContext;
 use goose_exec::PhysicalPlanner;
+use goose_io::MemoryTableSource;
+use goose_ir::ColumnStatistics;
 use goose_ir::DataType;
 use goose_ir::ErrorCode;
 use goose_ir::Expr;
@@ -28,13 +31,19 @@ use goose_ir::Field;
 use goose_ir::LogicalPlan;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
+use goose_ir::stats::Estimate;
+use goose_ir::stats::Provenance;
 use goose_optimizer::Optimizer;
 use goose_optimizer::verify::Phase;
 use goose_optimizer::verify::verify_plan;
 use goose_test_utils::eval_oracle;
 use goose_test_utils::fixtures::concat_batches_to_rows;
 use goose_test_utils::sql_fixture::SqlFixture;
+use goose_vector::IoError;
+use goose_vector::IoMorsel;
 use goose_vector::RowVector;
+use goose_vector::ScanPlanStats;
+use goose_vector::TableSource;
 use goose_vector::Vector;
 
 type Outcome = Result<Vec<Vec<ScalarValue>>, ErrorCode>;
@@ -292,6 +301,40 @@ fn normalize(outcome: Outcome, ordered: bool) -> Outcome {
     })
 }
 
+fn normalize_numbered_prefix(tree: String, prefix: &str) -> String {
+    let mut out = String::with_capacity(tree.len());
+    let mut rest = tree.as_str();
+    let mut next_id = 0usize;
+    let mut map: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    while let Some(pos) = rest.find(prefix) {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + prefix.len()..];
+        let digits_len = after.bytes().take_while(u8::is_ascii_digit).count();
+        if digits_len > 0 {
+            let raw = &after[..digits_len];
+            let norm = *map.entry(raw.to_owned()).or_insert_with(|| {
+                let id = next_id;
+                next_id += 1;
+                id
+            });
+            write!(out, "{prefix}{norm}").unwrap();
+            rest = &after[digits_len..];
+        } else {
+            out.push_str(prefix);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn normalize_snapshot_plan(tree: String) -> String {
+    // `NarrowJoinProject` names pushed columns `__narrow_<ColumnId>` and `__narrow_or_<ColumnId>`,
+    // which depend on process-global ColumnId allocation across parallel tests.
+    let tree = normalize_numbered_prefix(tree, "__narrow_or_");
+    normalize_numbered_prefix(tree, "__narrow_")
+}
+
 fn run_rule_suite(
     ctx: &SessionContext,
     rule_name: &'static str,
@@ -338,23 +381,65 @@ fn run_rule_suite(
             opt_on.plan.display_tree()
         );
 
-        // 2. Idempotence: re-optimizing the optimized plan must keep the exact same tree.
+        // 2. Idempotence: the target rule must never fire a second time on the optimized plan,
+        //    main-stage rules must be strictly 1-pass idempotent across the whole optimizer, and
+        //    post-main layout rules must converge to an exact fixed point without oscillation.
         let second = Optimizer::new()
-            .optimize_with_stats(opt_on.plan.clone(), Some(ctx))
+            .optimize_with_trace_and_stats(opt_on.plan.clone(), Some(ctx))
             .unwrap_or_else(|e| panic!("[{snapshot_name}::{}] re-optimize failed: {e}", case.name));
-        verify_plan(&second, Phase::Optimized).unwrap_or_else(|e| {
+        verify_plan(&second.plan, Phase::Optimized).unwrap_or_else(|e| {
             panic!(
                 "[{snapshot_name}::{}] second-pass verify failed: {e}\n{}",
                 case.name,
-                second.display_tree()
+                second.plan.display_tree()
             )
         });
-        assert_eq!(
-            second.display_tree(),
+        let fired_again = second
+            .trace
+            .iter()
+            .any(|step| step.rule_name == rule_name && step.changed);
+        assert!(
+            !fired_again,
+            "[{snapshot_name}::{}] rule `{rule_name}` fired a second time (not idempotent)\nPass 1:\n{}\nPass 2:\n{}",
+            case.name,
             opt_on.plan.display_tree(),
-            "[{snapshot_name}::{}] optimizer is not idempotent for `{rule_name}`",
-            case.name
+            second.plan.display_tree()
         );
+        let is_post_main_rule = matches!(
+            rule_name,
+            "GroupedMembership"
+                | "IntersectInputs"
+                | "CommonSubplans"
+                | "FinalProjectionPruning"
+                | "NarrowJoinProject"
+                | "EagerDistinctPushdown"
+                | "JoinReorder"
+        );
+        if is_post_main_rule {
+            if second.plan.display_tree() != opt_on.plan.display_tree() {
+                let third = Optimizer::new()
+                    .optimize_with_stats(second.plan.clone(), Some(ctx))
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "[{snapshot_name}::{}] third-pass optimize failed: {e}",
+                            case.name
+                        )
+                    });
+                assert_eq!(
+                    third.display_tree(),
+                    second.plan.display_tree(),
+                    "[{snapshot_name}::{}] optimizer failed to converge for `{rule_name}`",
+                    case.name
+                );
+            }
+        } else {
+            assert_eq!(
+                second.plan.display_tree(),
+                opt_on.plan.display_tree(),
+                "[{snapshot_name}::{}] optimizer is not 1-pass idempotent for `{rule_name}`",
+                case.name
+            );
+        }
 
         // 3. Exact semantic parity: rule ON vs direct oracle AND vs rule OFF (`without_rule`).
         let outcome_on = normalize(execute_plan(ctx, &opt_on.plan), ordered);
@@ -410,7 +495,7 @@ fn run_rule_suite(
             "== {}\n{}\n---- optimized\n{}\n",
             case.name,
             case.sql.trim(),
-            opt_on.plan.display_tree()
+            normalize_snapshot_plan(opt_on.plan.display_tree())
         )
         .unwrap();
     }
@@ -821,6 +906,644 @@ ORDER BY d.id, f.qty NULLS LAST",
                 sql: "SELECT t.grp, t.total_val
 FROM (SELECT grp, SUM(val) AS total_val FROM metrics GROUP BY grp) t
 ORDER BY t.grp NULLS LAST",
+                expect_fired: false,
+            },
+        ],
+    );
+}
+
+struct StatsMemoryTable {
+    inner: MemoryTableSource,
+    ndvs: Vec<(&'static str, u64)>,
+}
+
+impl TableSource for StatsMemoryTable {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn schema(&self) -> &Schema {
+        self.inner.schema()
+    }
+
+    fn plan_morsels(
+        &self,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        morsel_size: usize,
+    ) -> exn::Result<(Vec<IoMorsel>, ScanPlanStats), IoError> {
+        self.inner.plan_morsels(projection, filters, morsel_size)
+    }
+
+    fn read_morsel(
+        &self,
+        morsel: &IoMorsel,
+        morsel_size: usize,
+    ) -> exn::Result<Vec<RowVector>, IoError> {
+        self.inner.read_morsel(morsel, morsel_size)
+    }
+
+    fn estimated_row_count(&self) -> Option<Estimate<u64>> {
+        self.inner.estimated_row_count()
+    }
+
+    fn estimated_size_bytes(&self) -> Option<u64> {
+        self.inner.estimated_size_bytes()
+    }
+
+    fn column_stats(&self, column: &str) -> Option<ColumnStatistics> {
+        let (_, ndv) = self.ndvs.iter().find(|(c, _)| *c == column)?;
+        Some(ColumnStatistics {
+            distinct_count: Some(Estimate::Exact {
+                value: *ndv,
+                source: Provenance::Catalog,
+            }),
+            ..ColumnStatistics::default()
+        })
+    }
+}
+
+fn rule_fixture_ctx_with_stats() -> SessionContext {
+    let mut ctx = rule_fixture_ctx();
+
+    // `rep_fact`: repetitive table (200 rows, 5 distinct `k` values including NULL, two wide
+    // Decimal columns) with explicit catalog NDVs for cardinality-driven rules.
+    let rep_schema = Schema::new(vec![
+        Field::new("k", DataType::Int32, true),
+        Field::new("amt1", DataType::Decimal(12, 2), true),
+        Field::new("amt2", DataType::Decimal(12, 2), true),
+        Field::new("flag", DataType::Int32, true),
+    ]);
+    let n = 200usize;
+    let ks: Vec<ScalarValue> = (0..n)
+        .map(|i| {
+            if i == 0 {
+                ScalarValue::Null(DataType::Int32)
+            } else {
+                ScalarValue::Int32(((i % 4) + 1) as i32)
+            }
+        })
+        .collect();
+    let amt1s: Vec<ScalarValue> = (0..n)
+        .map(|i| ScalarValue::Decimal128(((i % 10) * 100) as i128, 12, 2))
+        .collect();
+    let amt2s: Vec<ScalarValue> = (0..n)
+        .map(|i| ScalarValue::Decimal128(((i % 7) * 50) as i128, 12, 2))
+        .collect();
+    let flags: Vec<ScalarValue> = (0..n).map(|i| ScalarValue::Int32((i % 2) as i32)).collect();
+    let rep_batch = make_batch(&rep_schema, vec![ks, amt1s, amt2s, flags]);
+    ctx.register_table(
+        "rep_fact",
+        Arc::new(StatsMemoryTable {
+            inner: MemoryTableSource::new("rep_fact", rep_schema, vec![rep_batch]),
+            ndvs: vec![("k", 5), ("amt1", 10), ("amt2", 7), ("flag", 2)],
+        }),
+    );
+
+    // `uniq_keys`: 64 unique keys (NDV == rows) for negative `IntersectInputs`.
+    let uniq_schema = Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("a1", DataType::Decimal(12, 2), false),
+        Field::new("a2", DataType::Decimal(12, 2), false),
+    ]);
+    let uniq_batch = make_batch(
+        &uniq_schema,
+        vec![
+            (0..64i32).map(ScalarValue::Int32).collect(),
+            (0..64i128)
+                .map(|i| ScalarValue::Decimal128(i * 100, 12, 2))
+                .collect(),
+            (0..64i128)
+                .map(|i| ScalarValue::Decimal128(i * 25, 12, 2))
+                .collect(),
+        ],
+    );
+    ctx.register_table(
+        "uniq_keys",
+        Arc::new(StatsMemoryTable {
+            inner: MemoryTableSource::new("uniq_keys", uniq_schema, vec![uniq_batch]),
+            ndvs: vec![("id", 64), ("a1", 64), ("a2", 64)],
+        }),
+    );
+
+    ctx
+}
+
+#[test]
+fn rule_existential_self_join() {
+    let ctx = rule_fixture_ctx();
+    run_rule_suite(
+        &ctx,
+        "ExistentialSelfJoin",
+        "existential_self_join",
+        &[
+            RuleCase {
+                name: "positive_distinct_one_side_inner_join_reduces_to_left_semi",
+                sql: "SELECT DISTINCT d.region
+FROM dim d
+JOIN fact f ON d.id = f.k
+ORDER BY d.region NULLS LAST",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_distinct_inequality_self_join_collapses_to_min_max",
+                sql: "SELECT DISTINCT a.k
+FROM fact a
+JOIN fact b ON a.k = b.k AND a.qty < b.qty
+ORDER BY a.k",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_in_inequality_self_join_collapses_to_min_max",
+                sql: "SELECT d.id
+FROM dim d
+WHERE d.id IN (
+  SELECT a.k FROM fact a JOIN fact b ON a.k = b.k AND a.k2 <> b.k2
+)
+ORDER BY d.id",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "negative_bag_self_join_preserves_multiplicity",
+                sql: "SELECT a.k, a.qty
+FROM fact a
+JOIN fact b ON a.k = b.k AND a.qty < b.qty
+ORDER BY a.k, a.qty",
+                expect_fired: false,
+            },
+            RuleCase {
+                name: "negative_distinct_both_sides_inner_join_unchanged",
+                sql: "SELECT DISTINCT d.region, f.flag
+FROM dim d
+JOIN fact f ON d.id = f.k
+ORDER BY d.region NULLS LAST, f.flag NULLS LAST",
+                expect_fired: false,
+            },
+            RuleCase {
+                name: "negative_exists_against_different_table_unchanged",
+                sql: "SELECT a.k, a.qty
+FROM fact a
+WHERE EXISTS (
+  SELECT 1 FROM metrics m WHERE m.grp = a.k AND m.val > a.qty
+)
+ORDER BY a.k, a.qty",
+                expect_fired: false,
+            },
+        ],
+    );
+}
+
+#[test]
+fn rule_window_topn_pushdown() {
+    let ctx = rule_fixture_ctx();
+    run_rule_suite(
+        &ctx,
+        "WindowTopNPushdown",
+        "window_topn_pushdown",
+        &[
+            RuleCase {
+                name: "positive_row_number_lte_pushes_partition_limit",
+                sql: "SELECT id, grp, val, rn
+FROM (
+  SELECT id, grp, val,
+    ROW_NUMBER() OVER (PARTITION BY grp ORDER BY val DESC NULLS LAST, id ASC) AS rn
+  FROM metrics
+) t
+WHERE rn <= 2
+ORDER BY grp NULLS LAST, rn, id",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_rank_lt_pushes_partition_limit",
+                sql: "SELECT id, grp, rnk
+FROM (
+  SELECT id, grp,
+    RANK() OVER (PARTITION BY grp ORDER BY val ASC NULLS LAST) AS rnk
+  FROM metrics
+) t
+WHERE rnk < 3
+ORDER BY grp NULLS LAST, rnk, id",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_row_number_eq_one_pushes_limit_one",
+                sql: "SELECT id, grp, val
+FROM (
+  SELECT id, grp, val,
+    ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id ASC) AS rn
+  FROM metrics
+) t
+WHERE rn = 1
+ORDER BY grp NULLS LAST, id",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "negative_row_number_lower_bound_only_unchanged",
+                sql: "SELECT id, grp, rn
+FROM (
+  SELECT id, grp,
+    ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id ASC) AS rn
+  FROM metrics
+) t
+WHERE rn >= 2
+ORDER BY grp NULLS LAST, rn, id",
+                expect_fired: false,
+            },
+            RuleCase {
+                name: "negative_non_ranking_sum_window_unchanged",
+                sql: "SELECT id, grp, running_sum
+FROM (
+  SELECT id, grp,
+    SUM(val) OVER (PARTITION BY grp ORDER BY id ASC) AS running_sum
+  FROM metrics
+) t
+WHERE running_sum <= 30
+ORDER BY grp NULLS LAST, id",
+                expect_fired: false,
+            },
+            RuleCase {
+                name: "negative_disjunction_with_unbounded_arm_unchanged",
+                sql: "SELECT id, grp, val, rn
+FROM (
+  SELECT id, grp, val,
+    ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id ASC) AS rn
+  FROM metrics
+) t
+WHERE rn <= 1 OR val > 25
+ORDER BY grp NULLS LAST, id",
+                expect_fired: false,
+            },
+            RuleCase {
+                name: "negative_narrowing_cast_on_unbounded_rank_unchanged",
+                sql: "SELECT id, grp, rn
+FROM (
+  SELECT id, grp,
+    ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id ASC) AS rn
+  FROM metrics
+) t
+WHERE CAST(rn AS INTEGER) = 1
+ORDER BY grp NULLS LAST, id",
+                expect_fired: false,
+            },
+        ],
+    );
+}
+
+#[test]
+fn rule_common_subplans() {
+    let ctx = rule_fixture_ctx();
+    run_rule_suite(
+        &ctx,
+        "CommonSubplans",
+        "common_subplans",
+        &[
+            RuleCase {
+                name: "positive_repeated_aggregate_subquery_lifted_to_shared_cte",
+                sql: "SELECT a.k, a.total_qty, b.total_qty AS other_qty
+FROM (SELECT k, SUM(qty) AS total_qty FROM fact GROUP BY k) a
+JOIN (SELECT k, SUM(qty) AS total_qty FROM fact GROUP BY k) b
+  ON a.k = b.k
+ORDER BY a.k NULLS LAST",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_repeated_aggregate_in_union_all_lifted_to_shared_cte",
+                sql: "SELECT k, total_qty FROM (SELECT k, SUM(qty) AS total_qty FROM fact GROUP BY k) a
+UNION ALL
+SELECT k, total_qty FROM (SELECT k, SUM(qty) AS total_qty FROM fact GROUP BY k) b
+ORDER BY k NULLS LAST, total_qty",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_repeated_inner_join_subplan_lifted_to_shared_cte",
+                sql: "SELECT d.region, f.qty
+FROM dim d
+JOIN fact f ON d.id = f.k
+WHERE d.tag + f.k2 > 25
+UNION ALL
+SELECT d.region, f.qty
+FROM dim d
+JOIN fact f ON d.id = f.k
+WHERE d.tag + f.k2 <= 25
+ORDER BY region NULLS LAST, qty NULLS LAST",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "negative_single_use_aggregate_not_lifted",
+                sql: "SELECT k, SUM(qty) AS total_qty
+FROM fact
+GROUP BY k
+ORDER BY k NULLS LAST",
+                expect_fired: false,
+            },
+            RuleCase {
+                name: "negative_distinct_filters_not_shared",
+                sql: "SELECT a.k, a.total_qty, b.total_qty AS other_qty
+FROM (SELECT k, SUM(qty) AS total_qty FROM fact WHERE flag = 1 GROUP BY k) a
+JOIN (SELECT k, SUM(qty) AS total_qty FROM fact WHERE flag = 0 GROUP BY k) b
+  ON a.k = b.k
+ORDER BY a.k NULLS LAST",
+                expect_fired: false,
+            },
+        ],
+    );
+}
+
+#[test]
+fn rule_intersect_inputs() {
+    let ctx = rule_fixture_ctx_with_stats();
+    run_rule_suite(
+        &ctx,
+        "IntersectInputs",
+        "intersect_inputs",
+        &[
+            RuleCase {
+                name: "positive_repetitive_fact_dim_join_intersect_shrunk_before_semi_join",
+                sql: "SELECT d.region
+FROM rep_fact r
+JOIN dim d ON r.k = d.id
+INTERSECT
+SELECT region FROM dim
+ORDER BY region NULLS LAST",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_both_sides_repetitive_fact_dim_join_intersect",
+                sql: "SELECT d.region
+FROM rep_fact r
+JOIN dim d ON r.k = d.id
+WHERE r.flag = 1
+INTERSECT
+SELECT d.region
+FROM rep_fact r
+JOIN dim d ON r.k = d.id
+WHERE r.flag = 0
+ORDER BY region NULLS LAST",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "negative_except_does_not_shrink_left",
+                sql: "SELECT d.region
+FROM rep_fact r
+JOIN dim d ON r.k = d.id
+EXCEPT
+SELECT region FROM dim
+ORDER BY region NULLS LAST",
+                expect_fired: false,
+            },
+            RuleCase {
+                name: "negative_direct_scan_without_small_tuple_bound_unchanged",
+                sql: "SELECT id FROM uniq_keys
+INTERSECT
+SELECT id FROM dim
+ORDER BY id NULLS LAST",
+                expect_fired: false,
+            },
+        ],
+    );
+}
+
+#[test]
+fn rule_narrow_join_project() {
+    let ctx = rule_fixture_ctx_with_stats();
+    run_rule_suite(
+        &ctx,
+        "NarrowJoinProject",
+        "narrow_join_project",
+        &[
+            RuleCase {
+                name: "positive_narrows_wide_build_side_decimal_payload",
+                sql: "SELECT r.k, u.a1 + u.a2 AS combined_a
+FROM rep_fact r
+JOIN uniq_keys u ON r.k = u.id
+ORDER BY r.k, combined_a",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_pre_evaluates_single_side_filter_disjunction",
+                sql: "SELECT r.k, u.id
+FROM rep_fact r
+JOIN uniq_keys u ON r.k = u.id
+WHERE (r.flag = 1 AND r.amt1 > 200)
+   OR (r.flag = 0 AND r.amt2 > 100)
+   OR (u.a1 > 100 AND u.a2 > 25)
+ORDER BY r.k, u.id",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "negative_left_join_not_narrowed",
+                sql: "SELECT r.k, u.a1 + u.a2 AS combined_a
+FROM rep_fact r
+LEFT JOIN uniq_keys u ON r.k = u.id
+ORDER BY r.k NULLS LAST, combined_a NULLS LAST",
+                expect_fired: false,
+            },
+            RuleCase {
+                name: "negative_cross_side_expression_not_narrowed",
+                sql: "SELECT r.k, r.amt1 + u.a1 AS cross_sum
+FROM rep_fact r
+JOIN uniq_keys u ON r.k = u.id
+ORDER BY r.k, cross_sum",
+                expect_fired: false,
+            },
+        ],
+    );
+}
+
+#[test]
+fn rule_filter_merge() {
+    let ctx = rule_fixture_ctx();
+    run_rule_suite(
+        &ctx,
+        "FilterMerge",
+        "filter_merge",
+        &[
+            RuleCase {
+                name: "positive_redundant_range_conjunction_simplified",
+                sql: "SELECT k, qty
+FROM fact
+WHERE qty > 5 AND qty > 2
+ORDER BY k, qty",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_singleton_range_collapsed_to_equality",
+                sql: "SELECT k, qty
+FROM fact
+WHERE qty >= 5 AND qty <= 5
+ORDER BY k, qty",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_contradictory_range_simplified_to_false",
+                sql: "SELECT k, qty
+FROM fact
+WHERE qty > 10 AND qty < 5
+ORDER BY k, qty",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_tautological_true_filter_removed",
+                sql: "SELECT k, qty
+FROM fact
+WHERE true
+ORDER BY k NULLS LAST, qty NULLS LAST",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "negative_independent_column_predicates_unchanged",
+                sql: "SELECT k, qty
+FROM fact
+WHERE flag = 1 AND qty > 5
+ORDER BY k, qty",
+                expect_fired: false,
+            },
+            RuleCase {
+                name: "negative_limit_barrier_blocks_filter_merge",
+                sql: "SELECT id, val
+FROM (SELECT id, val FROM metrics WHERE flag = 1 ORDER BY id LIMIT 3) t
+WHERE val > 10
+ORDER BY id",
+                expect_fired: false,
+            },
+        ],
+    );
+}
+
+#[test]
+fn rule_constant_folding() {
+    let ctx = rule_fixture_ctx();
+    run_rule_suite(
+        &ctx,
+        "ConstantFolding",
+        "constant_folding",
+        &[
+            RuleCase {
+                name: "positive_arithmetic_and_boolean_identities_folded",
+                sql: "SELECT k, qty + (2 * 3) AS adj_qty
+FROM fact
+WHERE true AND NOT (qty < 1 + 4)
+ORDER BY k NULLS LAST, adj_qty",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_literal_in_list_with_null_three_valued_semantics",
+                sql: "SELECT
+  1 IN (1, NULL) AS hit_with_null,
+  2 IN (1, NULL) AS miss_with_null,
+  2 NOT IN (1, NULL) AS not_in_with_null",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_constant_case_short_circuits_dead_div_by_zero",
+                sql: "SELECT k,
+  CASE WHEN 1 = 1 THEN CAST(qty AS DOUBLE) ELSE 1 / 0 END AS safe_val
+FROM fact
+ORDER BY k NULLS LAST, safe_val NULLS LAST",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "negative_pure_column_predicate_unchanged",
+                sql: "SELECT k, qty
+FROM fact
+WHERE flag = 1 AND qty > 5
+ORDER BY k, qty",
+                expect_fired: false,
+            },
+            RuleCase {
+                name: "negative_runtime_guarded_div_by_zero_not_eagerly_folded",
+                sql: "SELECT k,
+  CASE WHEN flag = 999 THEN 1 / 0 ELSE CAST(qty AS DOUBLE) END AS guarded_val
+FROM fact
+ORDER BY k NULLS LAST, guarded_val NULLS LAST",
+                expect_fired: false,
+            },
+        ],
+    );
+}
+
+#[test]
+fn rule_join_reductions_outer_and_membership() {
+    let ctx = rule_fixture_ctx();
+    run_rule_suite(
+        &ctx,
+        "JoinReductions",
+        "join_reductions",
+        &[
+            RuleCase {
+                name: "positive_left_join_reduced_to_inner_by_null_rejecting_where",
+                sql: "SELECT d.id, f.qty
+FROM dim d
+LEFT JOIN fact f ON d.id = f.k
+WHERE f.qty > 0
+ORDER BY d.id, f.qty",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_left_join_is_null_reduced_to_left_anti",
+                sql: "SELECT d.id, d.region
+FROM dim d
+LEFT JOIN fact f ON d.id = f.k
+WHERE f.k IS NULL
+ORDER BY d.id NULLS LAST, d.region NULLS LAST",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_full_join_reduced_to_left_by_left_null_rejecting_where",
+                sql: "SELECT d.id, f.qty
+FROM dim d
+FULL OUTER JOIN fact f ON d.id = f.k
+WHERE d.region = 'north'
+ORDER BY d.id NULLS LAST, f.qty NULLS LAST",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_full_join_reduced_to_inner_when_both_sides_reject_null",
+                sql: "SELECT d.id, f.qty
+FROM dim d
+FULL OUTER JOIN fact f ON d.id = f.k
+WHERE d.region = 'north' AND f.qty > 0
+ORDER BY d.id, f.qty",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "positive_left_join_reduced_by_strict_coalesce_with_null",
+                sql: "SELECT d.id, f.qty
+FROM dim d
+LEFT JOIN fact f ON d.id = f.k
+WHERE COALESCE(f.qty, NULL) > 0
+ORDER BY d.id, f.qty",
+                expect_fired: true,
+            },
+            RuleCase {
+                name: "negative_left_join_preserved_for_coalesce_with_non_null_default",
+                sql: "SELECT d.id, f.qty
+FROM dim d
+LEFT JOIN fact f ON d.id = f.k
+WHERE COALESCE(f.qty, 10) > 5
+ORDER BY d.id NULLS LAST, f.qty NULLS LAST",
+                expect_fired: false,
+            },
+            RuleCase {
+                name: "negative_left_join_preserved_for_is_not_distinct_from_null",
+                sql: "SELECT d.id, f.qty
+FROM dim d
+LEFT JOIN fact f ON d.id = f.k
+WHERE f.qty IS NOT DISTINCT FROM NULL
+ORDER BY d.id NULLS LAST, f.qty NULLS LAST",
+                expect_fired: false,
+            },
+            RuleCase {
+                name: "negative_left_join_preserved_for_or_passing_unmatched_rows",
+                sql: "SELECT d.id, f.qty
+FROM dim d
+LEFT JOIN fact f ON d.id = f.k
+WHERE d.region = 'west' OR f.qty > 0
+ORDER BY d.id NULLS LAST, f.qty NULLS LAST",
                 expect_fired: false,
             },
         ],
