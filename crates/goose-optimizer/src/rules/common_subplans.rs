@@ -53,7 +53,6 @@ fn shareable(p: &LogicalPlan, allow_reorderable_joins: bool) -> bool {
         | LogicalPlan::AsofJoin { .. }
         | LogicalPlan::Aggregate { .. }
         | LogicalPlan::Expand { .. }
-        | LogicalPlan::Distinct { .. }
         | LogicalPlan::Union { .. } => true,
         _ => false,
     }
@@ -352,7 +351,18 @@ impl<'a> Candidates<'a> {
                 _ => None,
             };
             let distinct = match p {
-                LogicalPlan::Distinct { input } => Some(input.as_ref()),
+                LogicalPlan::Aggregate {
+                    input,
+                    group_exprs,
+                    aggr_exprs,
+                    default_groups,
+                    ..
+                } if !group_exprs.is_empty()
+                    && aggr_exprs.is_empty()
+                    && default_groups.is_empty() =>
+                {
+                    Some(input.as_ref())
+                }
                 LogicalPlan::Project { .. } => distinct,
                 _ => None,
             };
@@ -667,9 +677,7 @@ mod tests {
         let output = |input| crate::test_utils::project(input, vec![col("id")]);
         let divergent = union(
             output(branch("month", 1_i64)),
-            LogicalPlan::Distinct {
-                input: Box::new(output(branch("year", 1999))),
-            },
+            LogicalPlan::distinct(output(branch("year", 1999))),
         );
         assert!(CommonSubplans.optimize(divergent.clone()).unwrap().1);
         assert!(

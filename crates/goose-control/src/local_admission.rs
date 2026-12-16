@@ -52,7 +52,6 @@ fn materializes(plan: &LogicalPlan) -> bool {
             | LogicalPlan::AsofJoin { .. }
             | LogicalPlan::Window { .. }
             | LogicalPlan::Sort { .. }
-            | LogicalPlan::Distinct { .. }
             | LogicalPlan::SetOperation { .. }
             | LogicalPlan::Union { all: false, .. } => return true,
             LogicalPlan::Aggregate {

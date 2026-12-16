@@ -42,9 +42,9 @@ use crate::cardinality::estimate_cardinality_with_ctes;
 pub struct ExistentialSelfJoin;
 fn child_mode(p: &LogicalPlan, insensitive: bool, index: usize) -> bool {
     match p {
-        LogicalPlan::Distinct { .. }
-        | LogicalPlan::SetOperation { all: false, .. }
-        | LogicalPlan::Union { all: false, .. } => true,
+        LogicalPlan::SetOperation { all: false, .. } | LogicalPlan::Union { all: false, .. } => {
+            true
+        }
         LogicalPlan::Aggregate {
             group_exprs,
             aggr_exprs,
@@ -306,7 +306,8 @@ fn direct(p: &LogicalPlan) -> Option<LogicalPlan> {
                 schema: schema.clone(),
             })
         }
-        LogicalPlan::Distinct { input } => {
+        plan if plan.is_distinct_aggregate() => {
+            let input = plan.as_distinct_input().expect("distinct aggregate input");
             let LogicalPlan::Join {
                 left,
                 right,
@@ -314,7 +315,7 @@ fn direct(p: &LogicalPlan) -> Option<LogicalPlan> {
                 filter,
                 join_type: JoinType::Inner,
                 schema,
-            } = input.as_ref()
+            } = input
             else {
                 return None;
             };
@@ -325,12 +326,8 @@ fn direct(p: &LogicalPlan) -> Option<LogicalPlan> {
                 return None;
             }
             Some(LogicalPlan::Join {
-                left: Box::new(LogicalPlan::Distinct {
-                    input: left.clone(),
-                }),
-                right: Box::new(LogicalPlan::Distinct {
-                    input: right.clone(),
-                }),
+                left: Box::new(LogicalPlan::distinct((**left).clone())),
+                right: Box::new(LogicalPlan::distinct((**right).clone())),
                 on: on.clone(),
                 filter: filter.clone(),
                 join_type: JoinType::Inner,
@@ -412,10 +409,7 @@ fn dedup_unprojected_join_side(
     } else {
         (right.as_ref(), left.as_ref(), &rs)
     };
-    if matches!(
-        fact,
-        LogicalPlan::Distinct { .. } | LogicalPlan::Aggregate { .. }
-    ) {
+    if matches!(fact, LogicalPlan::Aggregate { .. }) {
         return None;
     }
     let mut key_fields = Vec::new();
@@ -472,13 +466,11 @@ fn dedup_unprojected_join_side(
 
     let proj_exprs = key_fields.iter().map(col_ref).collect();
     let proj_schema = Schema::new(key_fields);
-    let dedup_fact = LogicalPlan::Distinct {
-        input: Box::new(LogicalPlan::Project {
-            input: Box::new(fact.clone()),
-            exprs: proj_exprs,
-            schema: proj_schema,
-        }),
-    };
+    let dedup_fact = LogicalPlan::distinct(LogicalPlan::Project {
+        input: Box::new(fact.clone()),
+        exprs: proj_exprs,
+        schema: proj_schema,
+    });
     let (new_left, new_right) = if fact_is_left {
         (dedup_fact, dim.clone())
     } else {
@@ -842,7 +834,7 @@ mod tests {
                 .unwrap();
             assert!(expected == 0 || changed);
             assert_eq!(
-                count_nodes(&plan, |p| matches!(p, LogicalPlan::Distinct { .. })),
+                count_nodes(&plan, LogicalPlan::is_distinct_aggregate),
                 expected
             );
         }

@@ -424,9 +424,7 @@ fn recursive_size_uses_projected_bytes_domains_and_query_scoped_ctes() {
     assert_eq!(s.size(&cte).est_rows, 2.);
     let top = L::Limit {
         input: Box::new(L::Sort {
-            input: Box::new(L::Distinct {
-                input: Box::new(cte_ref),
-            }),
+            input: Box::new(L::distinct(cte_ref)),
             exprs: vec![],
         }),
         skip: 0,
@@ -1884,15 +1882,9 @@ fn distinct_set_operations_lower_to_parallel_null_safe_joins_while_bag_ops_stay_
         (SetOp::Except, JoinType::LeftAnti),
         (SetOp::Intersect, JoinType::LeftSemi),
     ] {
-        let a = L::Distinct {
-            input: Box::new(mk_vals(&s1, &[("a", 1), ("a", 1), ("b", 2), ("c", 3)])),
-        };
-        let b = L::Distinct {
-            input: Box::new(mk_vals(&s2, &[("b", 2), ("b", 2)])),
-        };
-        let c = L::Distinct {
-            input: Box::new(mk_vals(&s3, &[("c", 3), ("c", 3)])),
-        };
+        let a = L::distinct(mk_vals(&s1, &[("a", 1), ("a", 1), ("b", 2), ("c", 3)]));
+        let b = L::distinct(mk_vals(&s2, &[("b", 2), ("b", 2)]));
+        let c = L::distinct(mk_vals(&s3, &[("c", 3), ("c", 3)]));
         let inner = L::SetOperation {
             inputs: vec![a, b],
             op,
@@ -1908,6 +1900,7 @@ fn distinct_set_operations_lower_to_parallel_null_safe_joins_while_bag_ops_stay_
         let plan = planner.plan(&bind_test_plan(outer)).unwrap();
         let mut joins = 0usize;
         let mut distincts = 0usize;
+        let mut aggs = 0usize;
         let mut setops = 0usize;
         plan.visit(&mut |node| match node {
             PhysicalPlan::HashJoin {
@@ -1920,13 +1913,15 @@ fn distinct_set_operations_lower_to_parallel_null_safe_joins_while_bag_ops_stay_
                 joins += 1;
             }
             PhysicalPlan::Distinct { .. } => distincts += 1,
+            PhysicalPlan::HashAgg { aggr_exprs, .. } if aggr_exprs.is_empty() => aggs += 1,
             PhysicalPlan::SetOperation { .. } => setops += 1,
             _ => {}
         });
         assert_eq!(setops, 0, "all=false {op:?} must not use SetOperation");
         assert_eq!(joins, 2, "3-way {op:?} should produce 2 parallel joins");
         assert_eq!(
-            distincts, 3,
+            (distincts, aggs),
+            (0, 3),
             "provably distinct left inputs must not add post-join Distinct"
         );
     }
@@ -2038,8 +2033,8 @@ fn lowered_set_operations_handle_nulls_duplicates_empty_left_and_all_null_right(
                 rows: right_rows,
             };
             if wrap_distinct {
-                l = L::Distinct { input: Box::new(l) };
-                r = L::Distinct { input: Box::new(r) };
+                l = L::distinct(l);
+                r = L::distinct(r);
             }
             let plan = planner
                 .plan(&L::SetOperation {
@@ -2185,18 +2180,14 @@ fn lowered_set_operations_spill_under_tight_memory_preserving_null_equality() {
         let os = mk_schema("lk", "lv");
         let logical = L::SetOperation {
             inputs: vec![
-                L::Distinct {
-                    input: Box::new(L::Values {
-                        schema: ls,
-                        rows: make_rows(0..2000, true),
-                    }),
-                },
-                L::Distinct {
-                    input: Box::new(L::Values {
-                        schema: rs,
-                        rows: make_rows(1000..3000, true),
-                    }),
-                },
+                L::distinct(L::Values {
+                    schema: ls,
+                    rows: make_rows(0..2000, true),
+                }),
+                L::distinct(L::Values {
+                    schema: rs,
+                    rows: make_rows(1000..3000, true),
+                }),
             ],
             op,
             all: false,
@@ -4204,7 +4195,11 @@ fn distinct_below_customer_pushes_down_with_filtered_date_dim_across_sales_scale
         let sel = super::cardinality::selectivity(&sales_date, &catalog, None);
         assert!((sel - (366.0 / 1805.0)).abs() < 0.01, "sel={sel}");
 
-        let pushed = eager::plan_distinct(&projected, 1, &catalog, None).unwrap();
+        let proj_schema = projected.schema();
+        let proj_groups: Vec<Expr> = proj_schema.fields.iter().map(col_ref).collect();
+        let pushed =
+            eager::plan_distinct_groups(&projected, &proj_groups, &proj_schema, 1, &catalog, None)
+                .unwrap();
         assert!(
             pushed.is_some(),
             "expected pre-join deduplication below customer for sales_rows={sales_rows}"
@@ -4248,10 +4243,19 @@ fn distinct_below_customer_pushes_down_with_filtered_date_dim_across_sales_scale
             }) as Arc<dyn TableSource>,
         ),
     ]);
+    let proj_schema = projected.schema();
+    let proj_groups: Vec<Expr> = proj_schema.fields.iter().map(col_ref).collect();
     assert!(
-        eager::plan_distinct(&projected, 1, &unique_catalog, None)
-            .unwrap()
-            .is_none()
+        eager::plan_distinct_groups(
+            &projected,
+            &proj_groups,
+            &proj_schema,
+            1,
+            &unique_catalog,
+            None
+        )
+        .unwrap()
+        .is_none()
     );
 }
 
@@ -4340,11 +4344,20 @@ fn filtered_fact_unique_key_declines_eager_agg_and_composite_distinct() {
         exprs: vec![col("label"), col("k2")],
         schema: Schema::new(vec![label_field, k2_field]),
     };
+    let proj_schema = projected.schema();
+    let proj_groups: Vec<Expr> = proj_schema.fields.iter().map(col_ref).collect();
     for workers in [1, 4] {
         assert!(
-            eager::plan_distinct(&projected, workers, &catalog, None)
-                .unwrap()
-                .is_none(),
+            eager::plan_distinct_groups(
+                &projected,
+                &proj_groups,
+                &proj_schema,
+                workers,
+                &catalog,
+                None
+            )
+            .unwrap()
+            .is_none(),
             "filtered unique fact key must not split composite DISTINCT for workers={workers}"
         );
     }

@@ -785,8 +785,7 @@ impl OptimizerRule for SharedCteFilters {
                         m,
                     );
                 }
-                LogicalPlan::Distinct { input }
-                | LogicalPlan::Sort { input, .. }
+                LogicalPlan::Sort { input, .. }
                 | LogicalPlan::Limit { input, .. }
                 | LogicalPlan::Aggregate { input, .. }
                 | LogicalPlan::Expand { input, .. }
@@ -1090,7 +1089,6 @@ impl OptimizerRule for SharedCteFilters {
                         return max_nodes;
                     }
                     LogicalPlan::Filter { input, .. }
-                    | LogicalPlan::Distinct { input }
                     | LogicalPlan::Sort { input, .. }
                     | LogicalPlan::Window { input, .. }
                     | LogicalPlan::Unnest { input, .. } => plan = input,
@@ -1598,8 +1596,7 @@ impl OptimizerRule for SharedCteFilters {
                         fallible_above,
                     )
                 }
-                LogicalPlan::Distinct { .. }
-                | LogicalPlan::Sort { .. }
+                LogicalPlan::Sort { .. }
                 | LogicalPlan::Limit { .. }
                 | LogicalPlan::Aggregate { .. }
                 | LogicalPlan::Expand { .. }

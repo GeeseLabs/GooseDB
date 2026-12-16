@@ -336,20 +336,18 @@ LimitExec: skip=50, fetch=25
 
 === distinct_page w=1 ===
 TopNExec: fetch=5, [amount DESC NULLS LAST, entity_id ASC NULLS LAST]
-└─ DistinctExec
-   └─ ProjectExec
-      └─ FilterExec
-         └─ MorselScanExec: web projection=[entity_id, amount], filters=[(entity_id IN (1, 4)), (entity_id >= 1), (entity_id <= 4)]
+└─ HashAggExec (Single): keys=[entity_id, amount], aggs=[]
+   └─ FilterExec
+      └─ MorselScanExec: web projection=[entity_id, amount], filters=[(entity_id IN (1, 4)), (entity_id >= 1), (entity_id <= 4)]
 
 === distinct_page w=4 ===
 TopNExec: fetch=5, [amount DESC NULLS LAST, entity_id ASC NULLS LAST]
 └─ ShuffleExchangeExec: Single
-   └─ DistinctExec
+   └─ HashAggExec (Final): keys=[entity_id, amount], aggs=[]
       └─ ShuffleExchangeExec: Hash([entity_id, amount], 4)
-         └─ DistinctExec
-            └─ ProjectExec
-               └─ FilterExec
-                  └─ MorselScanExec: web projection=[entity_id, amount], filters=[(entity_id IN (1, 4)), (entity_id >= 1), (entity_id <= 4)]
+         └─ HashAggExec (Partial): keys=[entity_id, amount], aggs=[]
+            └─ FilterExec
+               └─ MorselScanExec: web projection=[entity_id, amount], filters=[(entity_id IN (1, 4)), (entity_id >= 1), (entity_id <= 4)]
 
 === first_in_group w=1 ===
 TopNExec: fetch=3, [version_id ASC NULLS LAST]

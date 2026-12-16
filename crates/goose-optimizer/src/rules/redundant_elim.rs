@@ -421,10 +421,6 @@ fn flatten_union(
                 changed = true;
                 pending.extend(std::mem::take(inputs).into_iter().rev());
             }
-            LogicalPlan::Distinct { input } if !all || outer_distinct => {
-                changed = true;
-                pending.push(input.take());
-            }
             LogicalPlan::Aggregate {
                 input,
                 group_exprs,
@@ -507,11 +503,18 @@ impl OptimizerRule for RedundantElimination {
             LogicalPlan::Filter { input, .. }
             | LogicalPlan::Sort { input, .. }
             | LogicalPlan::Limit { input, .. }
-            | LogicalPlan::Distinct { input }
             | LogicalPlan::Window { input, .. }
             | LogicalPlan::Unnest { input, .. }
                 if is_empty(input) =>
             {
+                Ok(Transformed::yes(empty(node.schema())))
+            }
+            LogicalPlan::Aggregate {
+                input,
+                group_exprs,
+                default_groups,
+                ..
+            } if is_empty(input) && !group_exprs.is_empty() && default_groups.is_empty() => {
                 Ok(Transformed::yes(empty(node.schema())))
             }
             LogicalPlan::Project { input, exprs, .. }
@@ -534,18 +537,6 @@ impl OptimizerRule for RedundantElimination {
             }
             LogicalPlan::Sort { input, exprs }
                 if children[0].ordered_on(exprs, &input.schema()) =>
-            {
-                Ok(Transformed::yes(input.take()))
-            }
-            LogicalPlan::Distinct { input }
-                if {
-                    let schema = input.schema();
-                    schema
-                        .fields
-                        .iter()
-                        .all(|f| is_substitutable_eq_type(&f.data_type))
-                        && children[0].unique_on(&(0..schema.len()).collect::<Vec<_>>())
-                } =>
             {
                 Ok(Transformed::yes(input.take()))
             }
@@ -610,29 +601,6 @@ impl OptimizerRule for RedundantElimination {
                 false,
                 std::mem::replace(schema, goose_ir::Schema::empty()),
             )),
-            LogicalPlan::Distinct { input } => match input.as_mut() {
-                LogicalPlan::Union {
-                    inputs,
-                    all,
-                    schema,
-                } => {
-                    let prev_all = *all;
-                    let result = flatten_union(
-                        children,
-                        std::mem::take(inputs),
-                        true,
-                        true,
-                        std::mem::replace(schema, goose_ir::Schema::empty()),
-                    );
-                    let changed = !prev_all || result.transformed;
-                    **input = result.data;
-                    Ok(Transformed {
-                        data: node,
-                        transformed: changed,
-                    })
-                }
-                _ => Ok(Transformed::no(node)),
-            },
             LogicalPlan::Aggregate {
                 input,
                 group_exprs,
@@ -976,9 +944,7 @@ mod tests {
             skip: 1,
             fetch: None,
         };
-        node = LogicalPlan::Distinct {
-            input: Box::new(node),
-        };
+        node = LogicalPlan::distinct(node);
         node = LogicalPlan::Window {
             input: Box::new(node),
             window_exprs: vec![],

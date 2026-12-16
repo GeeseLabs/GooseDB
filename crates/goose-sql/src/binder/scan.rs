@@ -824,8 +824,7 @@ fn apply_relation_alias(mut plan: LogicalPlan, alias: &str) -> LogicalPlan {
         }
         LogicalPlan::Filter { input, .. }
         | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. }
-        | LogicalPlan::Distinct { input } => {
+        | LogicalPlan::Limit { input, .. } => {
             **input = apply_relation_alias(input.take(), alias);
         }
         LogicalPlan::WithCtes { body, .. } => {

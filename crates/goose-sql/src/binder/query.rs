@@ -413,9 +413,7 @@ impl SqlBinder<'_> {
             schema: final_schema,
         };
         if distinct {
-            plan = LogicalPlan::Distinct {
-                input: Box::new(plan),
-            };
+            plan = LogicalPlan::distinct(plan);
         }
 
         self.apply_planned_order(plan, out_scope, order)

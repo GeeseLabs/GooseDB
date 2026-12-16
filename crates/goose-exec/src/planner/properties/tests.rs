@@ -18,9 +18,7 @@ use super::*;
 fn distinct_reestablishes_replication_and_round_robin_after_global_dedup() {
     let schema = Schema::new(vec![Field::new("k", DataType::Int64, true)]);
     let spec = TableScanSpec::new("base", schema.clone());
-    let logical = LogicalPlan::Distinct {
-        input: Box::new(LogicalPlan::TableScan(spec.clone())),
-    };
+    let logical = LogicalPlan::distinct(LogicalPlan::TableScan(spec.clone()));
     for partition in [Partitioning::Broadcast, Partitioning::RoundRobin(3)] {
         let mut demand = Required::partition(partition.clone(), 3, false);
         demand.distinct = true;
@@ -113,9 +111,7 @@ fn compound_plans_do_not_promote_replicated_keys() {
 fn partition_keys_do_not_escape_an_exchange_or_a_streaming_partial() {
     let schema = Schema::new(vec![Field::new("key", DataType::Int64, true)]);
     let spec = TableScanSpec::new("t", schema.clone());
-    let logical = LogicalPlan::Distinct {
-        input: Box::new(LogicalPlan::TableScan(spec.clone())),
-    };
+    let logical = LogicalPlan::distinct(LogicalPlan::TableScan(spec.clone()));
     let scan = PhysicalPlan::Scan { spec };
     let row = Required::distinct(&schema, 4);
     let partial = PhysicalPlan::Distinct {

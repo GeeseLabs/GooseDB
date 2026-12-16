@@ -145,7 +145,6 @@ impl SubqueryIdentity {
             | LogicalPlan::Filter { .. }
             | LogicalPlan::Sort { .. }
             | LogicalPlan::Limit { .. }
-            | LogicalPlan::Distinct { .. }
             | LogicalPlan::Sink { .. } => {}
         }
         plan.any_direct_expr(&mut |node| self.record(node));

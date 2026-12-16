@@ -164,10 +164,6 @@ impl FanoutEstimate {
             LogicalPlan::Window { input, .. } => {
                 ExchangeVolume::Partition(sizes.size(input).est_bytes)
             }
-            LogicalPlan::Distinct { input, .. } => ExchangeVolume::Partial {
-                input: sizes.size(input).est_bytes,
-                groups: sizes.size(plan).est_bytes,
-            },
             _ => return,
         };
         self.exchanges.push(movement);
@@ -853,7 +849,7 @@ impl<'a> PlanSizer<'a> {
                 reshape(c, c.est_rows, &input.schema(), schema)
             }
             LogicalPlan::Sort { input, .. } => self.size(input),
-            LogicalPlan::Limit { input, .. } | LogicalPlan::Distinct { input } => {
+            LogicalPlan::Limit { input, .. } => {
                 let c = self.size(input);
                 scaled(c, rows::unary_rows(p, c.est_rows, |e| self.ndv(input, e)))
             }

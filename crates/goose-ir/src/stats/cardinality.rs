@@ -241,9 +241,7 @@ fn resolve_column_origin<'a>(
             let pos = p.schema_ref().resolve_column(id, qualifier, name)?;
             join_column_origin(input, pos, false, ctes)
         }
-        LogicalPlan::Limit { input, .. }
-        | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Distinct { input } => {
+        LogicalPlan::Limit { input, .. } | LogicalPlan::Sort { input, .. } => {
             let i = input.schema().resolve_column(id, qualifier, name)?;
             join_column_origin(input, i, !matches!(p, LogicalPlan::Sort { .. }), ctes)
         }
@@ -555,15 +553,6 @@ pub fn unary_rows(
     ndv: impl FnMut(&Expr) -> Option<u64>,
 ) -> f64 {
     match plan {
-        LogicalPlan::Distinct { input } => {
-            let keys: Vec<_> = input
-                .schema_ref()
-                .fields
-                .iter()
-                .map(crate::col_ref)
-                .collect();
-            grouped_rows(&keys, input_rows, ndv)
-        }
         LogicalPlan::Aggregate { group_exprs, .. } => grouped_rows(group_exprs, input_rows, ndv),
         LogicalPlan::Unnest { .. } => input_rows * crate::plan::DEFAULT_UNNEST_FANOUT,
         LogicalPlan::Expand { projections, .. } => input_rows * projections.len() as f64,
@@ -816,7 +805,6 @@ fn estimate_node<'a>(
         LogicalPlan::Unnest { input, .. }
         | LogicalPlan::Expand { input, .. }
         | LogicalPlan::Aggregate { input, .. }
-        | LogicalPlan::Distinct { input }
         | LogicalPlan::Limit { input, .. } => {
             let input_estimate = assess(input, ctes);
             used_default = input_estimate.uses_default();

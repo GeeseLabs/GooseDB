@@ -134,9 +134,7 @@ fn needs_domain(plan: &LogicalPlan, per_binding: bool) -> bool {
     let per_binding = per_binding
         || matches!(
             plan,
-            LogicalPlan::Aggregate { .. }
-                | LogicalPlan::Limit { .. }
-                | LogicalPlan::Distinct { .. }
+            LogicalPlan::Aggregate { .. } | LogicalPlan::Limit { .. }
         );
     if per_binding {
         let needs = |predicate: &Expr| {
@@ -383,13 +381,11 @@ impl Rewrite {
             fields.push(field);
         }
         let domain_schema = Schema::new(fields);
-        let domain = LogicalPlan::Distinct {
-            input: Box::new(LogicalPlan::Project {
-                input: Box::new(source),
-                exprs,
-                schema: domain_schema.clone(),
-            }),
-        };
+        let domain = LogicalPlan::distinct(LogicalPlan::Project {
+            input: Box::new(source),
+            exprs,
+            schema: domain_schema.clone(),
+        });
         let merged = pulled.plan.schema().merge(&domain_schema);
         let predicates = std::mem::replace(&mut pulled.predicates, keys)
             .into_iter()

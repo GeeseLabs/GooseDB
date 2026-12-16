@@ -163,13 +163,11 @@ impl DependentJoin {
             return Err(IrError::invalid_sql("Unresolved dependent join binding"));
         }
         let schema = Schema::new(bindings.iter().map(|(_, f)| f.clone()).collect());
-        let domain = LogicalPlan::Distinct {
-            input: Box::new(LogicalPlan::Project {
-                input: Box::new(source),
-                exprs,
-                schema,
-            }),
-        };
+        let domain = LogicalPlan::distinct(LogicalPlan::Project {
+            input: Box::new(source),
+            exprs,
+            schema,
+        });
         Ok(Self { domain, bindings })
     }
 
@@ -261,9 +259,7 @@ impl DependentJoin {
         }
         let mut plan = transform_plan_exprs(plan, &mut |expr| self.rebind(expr, 1))?.data;
         match &mut plan {
-            LogicalPlan::Filter { input, .. }
-            | LogicalPlan::Distinct { input }
-            | LogicalPlan::Sort { input, .. } => {
+            LogicalPlan::Filter { input, .. } | LogicalPlan::Sort { input, .. } => {
                 **input = self.push(input.take(), rewrite)?;
             }
             LogicalPlan::Limit { input, skip, fetch } => {

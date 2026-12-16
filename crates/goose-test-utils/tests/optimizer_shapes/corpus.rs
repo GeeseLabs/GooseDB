@@ -179,7 +179,6 @@ fn operator_name(plan: &LogicalPlan) -> &'static str {
         LogicalPlan::Aggregate { .. } => "Aggregate",
         LogicalPlan::Sort { .. } => "Sort",
         LogicalPlan::Limit { .. } => "Limit",
-        LogicalPlan::Distinct { .. } => "Distinct",
         LogicalPlan::Sink { .. } => "Sink",
         LogicalPlan::CteRef { .. } => "CteRef",
         LogicalPlan::Values { .. } => "Values",

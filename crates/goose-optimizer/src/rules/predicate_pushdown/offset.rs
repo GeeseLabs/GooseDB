@@ -388,7 +388,7 @@ fn exact_column_bound(
                 None
             }
         }
-        Sort { input, .. } | Distinct { input } | Limit { input, .. } => child(input, index, cache),
+        Sort { input, .. } | Limit { input, .. } => child(input, index, cache),
         Join {
             left,
             right,
@@ -800,9 +800,7 @@ mod tests {
             input: Box::new(cte),
             exprs: vec![],
         };
-        let distinct = LogicalPlan::Distinct {
-            input: Box::new(sorted),
-        };
+        let distinct = LogicalPlan::distinct(sorted);
         assert_eq!(range(&distinct, 0), Some((1, 9)));
     }
 

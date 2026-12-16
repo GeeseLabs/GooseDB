@@ -949,16 +949,18 @@ pub(super) fn plan(
 }
 
 /// Pushes a partial deduplication (`HashAgg(Single, aggr_exprs: [])`) below an inner dimension
-/// join when `SELECT DISTINCT` projects dimension attributes over a fact table and cardinality +
-/// byte-width savings beat joining the raw fact stream first.
-pub(super) fn plan_distinct(
+/// join when a duplicate-eliminating `Aggregate` projects dimension attributes over a fact table
+/// and cardinality + byte-width savings beat joining the raw fact stream first.
+pub(super) fn plan_distinct_groups(
     input: &PhysicalPlan,
+    groups: &[Expr],
+    schema: &Schema,
     workers: usize,
     catalog: &HashMap<String, Arc<dyn TableSource>>,
     stats: Option<&dyn goose_ir::StatisticsProvider>,
 ) -> exn::Result<Option<PhysicalPlan>, ExecError> {
-    let schema = input.schema();
-    if schema.fields.is_empty()
+    if groups.is_empty()
+        || schema.fields.len() != groups.len()
         || !schema
             .fields
             .iter()
@@ -967,17 +969,16 @@ pub(super) fn plan_distinct(
     {
         return Ok(None);
     }
-    let groups: Vec<Expr> = schema.fields.iter().map(col_ref).collect();
     let candidate = join(
         input,
-        &groups,
+        groups,
         &[],
         catalog,
         stats,
-        &schema,
+        schema,
         AggregatePlacement::for_workers(workers),
     )?;
-    Ok(candidate.filter(|plan| plan.schema() == schema))
+    Ok(candidate.filter(|plan| plan.schema() == *schema))
 }
 
 #[cfg(test)]

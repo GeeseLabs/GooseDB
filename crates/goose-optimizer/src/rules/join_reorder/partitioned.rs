@@ -1807,9 +1807,7 @@ mod tests {
             estimated_leaf_layout(&limited_leaf, cx_dist, &HashMap::new(), &HashMap::new()),
             None
         );
-        let distinct_leaf = LogicalPlan::Distinct {
-            input: Box::new(left_leaf.clone()),
-        };
+        let distinct_leaf = LogicalPlan::distinct(left_leaf.clone());
         assert_eq!(
             estimated_leaf_layout(&distinct_leaf, cx_dist, &HashMap::new(), &HashMap::new()),
             None

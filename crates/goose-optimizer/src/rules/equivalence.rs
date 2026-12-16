@@ -768,7 +768,6 @@ impl<'a> Facts<'a> {
             }
             LogicalPlan::Union { .. }
             | LogicalPlan::SetOperation { .. }
-            | LogicalPlan::Distinct { .. }
             | LogicalPlan::Sort { .. }
             | LogicalPlan::Limit { .. }
             | LogicalPlan::Window { .. }
@@ -1042,10 +1041,9 @@ fn node_is_infallible_bool(plan: &LogicalPlan, cte_safe: &SafeCtes) -> bool {
 pub(super) fn node_is_structurally_infallible(plan: &LogicalPlan, cte_safe: &SafeCtes) -> bool {
     match plan {
         LogicalPlan::TableScan(s) => s.filters.iter().all(Expr::is_infallible),
-        LogicalPlan::Values { .. }
-        | LogicalPlan::Limit { .. }
-        | LogicalPlan::Distinct { .. }
-        | LogicalPlan::WithCtes { .. } => true,
+        LogicalPlan::Values { .. } | LogicalPlan::Limit { .. } | LogicalPlan::WithCtes { .. } => {
+            true
+        }
         LogicalPlan::Filter { predicate, .. } => predicate.is_infallible(),
         LogicalPlan::Project { exprs, .. } => exprs.iter().all(Expr::is_infallible),
         LogicalPlan::Sort { exprs, .. } => exprs.iter().all(|s| s.expr.is_infallible()),
@@ -1138,10 +1136,7 @@ pub(super) fn node_is_infallible(plan: &LogicalPlan, scope: &Scope) -> bool {
             join_type: JoinType::Inner | JoinType::Cross,
             ..
         } => join_exprs_safe(&left.schema_ref(), &right.schema_ref(), on, filter.as_ref()),
-        LogicalPlan::Union { .. }
-        | LogicalPlan::Values { .. }
-        | LogicalPlan::Limit { .. }
-        | LogicalPlan::Distinct { .. } => true,
+        LogicalPlan::Union { .. } | LogicalPlan::Values { .. } | LogicalPlan::Limit { .. } => true,
         LogicalPlan::Sort { exprs, .. } => exprs.iter().all(|s| s.expr.is_infallible()),
         LogicalPlan::Expand {
             input,
@@ -1531,9 +1526,7 @@ fn substitute_constant_columns(
                         DirectConsts::new()
                     };
                     if distinct {
-                        let dist = LogicalPlan::Distinct {
-                            input: Box::new(single),
-                        };
+                        let dist = LogicalPlan::distinct(single);
                         custom_props =
                             Some(LogicalProperties::from_children(&dist, vec![single_prop]));
                         custom_direct = Some(DirectConsts::new());
@@ -2276,8 +2269,7 @@ fn check_enforced(
             }
             Enforced::Yes
         }
-        LogicalPlan::Distinct { input }
-        | LogicalPlan::Limit { input, .. }
+        LogicalPlan::Limit { input, .. }
         | LogicalPlan::Sort { input, .. }
         | LogicalPlan::Window { input, .. } => enforced_in_scope(
             input,
@@ -2295,6 +2287,17 @@ fn check_enforced(
             schema,
             ..
         } if default_groups.is_empty() && !group_exprs.is_empty() => {
+            if plan.is_distinct_aggregate() {
+                return enforced_in_scope(
+                    input,
+                    proof,
+                    scope,
+                    pending_ctes,
+                    cached_scope,
+                    active_layer,
+                    state,
+                );
+            }
             let replacement = |c: &Expr| group_exprs.get(slot(c, schema)?).map(unalias);
             match state.substitute(pred, replacement) {
                 Ok(mapped) => mapped_enforced(input, mapped, scope, state),
@@ -2743,8 +2746,7 @@ impl CteBlockAnalysis {
             | LogicalPlan::CteRef { schema, .. } => schema.len(),
             LogicalPlan::Filter { input, .. }
             | LogicalPlan::Sort { input, .. }
-            | LogicalPlan::Limit { input, .. }
-            | LogicalPlan::Distinct { input } => self.cached_schema_len(input),
+            | LogicalPlan::Limit { input, .. } => self.cached_schema_len(input),
             LogicalPlan::WithCtes { body, .. } => self.cached_schema_len(body),
             _ => plan.schema_ref().len(),
         };
@@ -2835,7 +2837,6 @@ fn is_boundary_node(p: &LogicalPlan) -> bool {
         p,
         LogicalPlan::Union { .. }
             | LogicalPlan::SetOperation { .. }
-            | LogicalPlan::Distinct { .. }
             | LogicalPlan::Sort { .. }
             | LogicalPlan::Limit { .. }
             | LogicalPlan::Window { .. }
@@ -3428,10 +3429,32 @@ fn derive_enforced_state(
             }
             st
         }
-        LogicalPlan::Distinct { .. }
-        | LogicalPlan::Sort { .. }
-        | LogicalPlan::Limit { .. }
-        | LogicalPlan::Window { .. } => {
+        LogicalPlan::Sort { .. } | LogicalPlan::Limit { .. } | LogicalPlan::Window { .. } => {
+            let mut st = child_states.into_iter().next().unwrap_or_default();
+            if !defer {
+                st.flush();
+            }
+            st
+        }
+        LogicalPlan::Aggregate {
+            group_exprs,
+            aggr_exprs,
+            default_groups,
+            ..
+        } if default_groups.is_empty()
+            && aggr_exprs.is_empty()
+            && !group_exprs.is_empty()
+            && group_exprs.len() == out_schema.len()
+            && child_schemas.first().is_some_and(|src| {
+                src.len() == out_schema.len()
+                    && group_exprs.iter().zip(&out_schema.fields).enumerate().all(
+                        |(i, (expr, of))| {
+                            slot(unalias(expr), src) == Some(i)
+                                && src.field(i).data_type == of.data_type
+                        },
+                    )
+            }) =>
+        {
             let mut st = child_states.into_iter().next().unwrap_or_default();
             if !defer {
                 st.flush();
@@ -4000,7 +4023,6 @@ fn propagate(
     })?;
     let forwarded_scope = match &children.data {
         LogicalPlan::Project { .. }
-        | LogicalPlan::Distinct { .. }
         | LogicalPlan::Sort { .. }
         | LogicalPlan::Limit { .. }
         | LogicalPlan::Window { .. }
@@ -5194,7 +5216,7 @@ mod tests {
         for i in 0..500 {
             let input = Box::new(plan);
             plan = match i % 3 {
-                0 => LogicalPlan::Distinct { input },
+                0 => LogicalPlan::distinct(*input),
                 1 => LogicalPlan::Limit {
                     input,
                     skip: 0,
@@ -5304,9 +5326,7 @@ mod tests {
             all: false,
             op: goose_ir::SetOp::Intersect,
         };
-        let distinct = LogicalPlan::Distinct {
-            input: Box::new(q.clone()),
-        };
+        let distinct = LogicalPlan::distinct(q.clone());
         let sort = LogicalPlan::Sort {
             input: Box::new(q.clone()),
             exprs: vec![goose_ir::SortExpr::new(
@@ -5549,10 +5569,7 @@ mod tests {
             inputs,
             schema: t.schema(),
         };
-        assert!(matches!(
-            infer(union(vec![dead, t.clone()])),
-            LogicalPlan::Distinct { .. }
-        ));
+        assert!(infer(union(vec![dead, t.clone()])).is_distinct_aggregate());
         let fail = filter(
             t.clone(),
             (lit(1i64) / col("a"))
@@ -5718,9 +5735,7 @@ mod tests {
         // without retaining intermediate Filter copies.
         let mut alt = scan("t", &["k"]);
         for _ in 0..256 {
-            let distinct = LogicalPlan::Distinct {
-                input: Box::new(alt),
-            };
+            let distinct = LogicalPlan::distinct(alt);
             alt = filter(distinct, col("k").gt(lit(0i64)));
         }
         let (_, changed) = EquivalencePropagation.optimize(alt).unwrap();
@@ -6266,9 +6281,7 @@ mod tests {
         };
         for i in 1..=200i64 {
             nested_dist = filter(
-                LogicalPlan::Distinct {
-                    input: Box::new(nested_dist),
-                },
+                LogicalPlan::distinct(nested_dist),
                 col("x").lt(col("y")).and(col("x").gt(lit(i))),
             );
         }
@@ -6285,9 +6298,7 @@ mod tests {
         let mut nested_neq: LogicalPlan = filter(neq_scan, goose_ir::is_not_null(col_ref(&neq_x)));
         for i in 1..=200i64 {
             nested_neq = filter(
-                LogicalPlan::Distinct {
-                    input: Box::new(nested_neq),
-                },
+                LogicalPlan::distinct(nested_neq),
                 col_ref(&neq_x)
                     .eq(col_ref(&neq_y))
                     .and(col_ref(&neq_x).neq(lit(i))),
@@ -6339,16 +6350,14 @@ mod tests {
             exprs: vec![col_ref(&leak_x_field)],
             schema: Schema::new(vec![leak_x_field.clone()]),
         };
-        let leak_rhs = LogicalPlan::Distinct {
-            input: Box::new(LogicalPlan::Join {
-                schema: Schema::new(vec![leak_x_field, leak_y_field.clone()]),
-                left: Box::new(leak_proj),
-                right: Box::new(leak_b_scan),
-                join_type: JoinType::Cross,
-                on: vec![],
-                filter: None,
-            }),
-        };
+        let leak_rhs = LogicalPlan::distinct(LogicalPlan::Join {
+            schema: Schema::new(vec![leak_x_field, leak_y_field.clone()]),
+            left: Box::new(leak_proj),
+            right: Box::new(leak_b_scan),
+            join_type: JoinType::Cross,
+            on: vec![],
+            filter: None,
+        });
         let leak_join = goose_ir::test_support::bind_test_plan(LogicalPlan::Join {
             schema: leak_l.schema().merge(&leak_rhs.schema()),
             left: Box::new(filter(leak_l, col_ref(&leak_a_field).neq(lit(1i64)))),
@@ -6425,9 +6434,8 @@ mod tests {
             }
         };
         let l_in = filter(l_scan.clone(), weaker_in(l_scan.schema_ref().field(0)));
-        let r_in = LogicalPlan::Distinct {
-            input: Box::new(filter(r_scan.clone(), big_in(r_scan.schema_ref().field(0)))),
-        };
+        let r_in =
+            LogicalPlan::distinct(filter(r_scan.clone(), big_in(r_scan.schema_ref().field(0))));
         let join_in = LogicalPlan::Join {
             schema: l_in.schema().merge(&r_in.schema()),
             left: Box::new(l_in),
@@ -6741,21 +6749,19 @@ mod tests {
             },
         );
         let even_list: Vec<Expr> = (1..=64i64).map(|i| lit(i * 2)).collect();
-        let right_gap = LogicalPlan::Distinct {
-            input: Box::new(filter(
-                LogicalPlan::TableScan(TableScanSpec::new(
-                    "gr",
-                    Schema::new(vec![Field::new("b", DataType::Int64, true)]),
-                )),
-                col_typed(None, "b", DataType::Int64)
-                    .neq(lit(1i64))
-                    .and(Expr::InList {
-                        expr: Box::new(col_typed(None, "b", DataType::Int64)),
-                        list: even_list,
-                        negated: true,
-                    }),
+        let right_gap = LogicalPlan::distinct(filter(
+            LogicalPlan::TableScan(TableScanSpec::new(
+                "gr",
+                Schema::new(vec![Field::new("b", DataType::Int64, true)]),
             )),
-        };
+            col_typed(None, "b", DataType::Int64)
+                .neq(lit(1i64))
+                .and(Expr::InList {
+                    expr: Box::new(col_typed(None, "b", DataType::Int64)),
+                    list: even_list,
+                    negated: true,
+                }),
+        ));
         let gj_schema = left_gap.schema().merge(&right_gap.schema());
         let gj = LogicalPlan::Join {
             left: Box::new(left_gap),
@@ -6844,17 +6850,15 @@ mod tests {
             },
         );
         for _ in 0..500 {
-            s_plan = LogicalPlan::Distinct {
-                input: Box::new(filter(
-                    s_plan,
-                    Expr::Between {
-                        expr: Box::new(col_typed(None, "s", DataType::Utf8)),
-                        low: Box::new(lit("y")),
-                        high: Box::new(lit("z")),
-                        negated: true,
-                    },
-                )),
-            };
+            s_plan = LogicalPlan::distinct(filter(
+                s_plan,
+                Expr::Between {
+                    expr: Box::new(col_typed(None, "s", DataType::Utf8)),
+                    low: Box::new(lit("y")),
+                    high: Box::new(lit("z")),
+                    negated: true,
+                },
+            ));
         }
         let (_, s_changed) = EquivalencePropagation.optimize(s_plan).unwrap();
         assert!(!s_changed);
@@ -6862,16 +6866,14 @@ mod tests {
         // 7. Single-interval inference `x >= 3` on `Distinct(Filter(x IN (1,3,...,129) AND x > 1))`
         //    must consult `ExactDomainMap` so widened `[2, 129]` does not re-emit `x >= 3`.
         let odd65: Vec<i64> = (0..65).map(|i| i * 2 + 1).collect();
-        let right_odd = LogicalPlan::Distinct {
-            input: Box::new(filter(
-                LogicalPlan::TableScan(TableScanSpec::new(
-                    "odd_r",
-                    Schema::new(vec![Field::new("x", DataType::Int64, true)]),
-                )),
-                mk_in(col_typed(None, "x", DataType::Int64), odd65.clone())
-                    .and(col_typed(None, "x", DataType::Int64).gt(lit(1i64))),
+        let right_odd = LogicalPlan::distinct(filter(
+            LogicalPlan::TableScan(TableScanSpec::new(
+                "odd_r",
+                Schema::new(vec![Field::new("x", DataType::Int64, true)]),
             )),
-        };
+            mk_in(col_typed(None, "x", DataType::Int64), odd65.clone())
+                .and(col_typed(None, "x", DataType::Int64).gt(lit(1i64))),
+        ));
         let left_y = filter(
             LogicalPlan::TableScan(TableScanSpec::new(
                 "odd_l",
