@@ -2336,6 +2336,38 @@ impl TableSource for ParquetTableSource {
         })
     }
 
+    fn statistics_version(&self) -> Option<String> {
+        let mut fp = crate::stats::StatsFingerprint::new("parquet");
+        fp.u64(self.files.len() as u64);
+        for file in &self.files {
+            fp.str(&file.key);
+            fp.u64(file.file_size);
+            fp.u64(file.total_rows);
+            if let Some(footer) = &file.footer_bytes {
+                fp.u64(1);
+                fp.bytes(footer);
+            } else {
+                fp.u64(0);
+                fp.u64(file.metadata.num_row_groups() as u64);
+                for rg in file.metadata.row_groups() {
+                    fp.u64(rg.num_rows() as u64);
+                    fp.u64(rg.total_byte_size() as u64);
+                    for col in rg.columns() {
+                        fp.u64(col.compressed_size() as u64);
+                        fp.u64(col.data_page_offset() as u64);
+                    }
+                }
+            }
+        }
+        fp.u64(self.lazy_files.len() as u64);
+        for lazy in &self.lazy_files {
+            fp.str(&lazy.key);
+            fp.opt_u64(lazy.known_size);
+            fp.opt_u64(lazy.known_rows);
+        }
+        Some(fp.finish("parquet"))
+    }
+
     fn estimated_decoded_column_bytes(&self, index: usize) -> Option<u64> {
         let field = self.physical_schema.fields.get(index)?;
         if !field.data_type.is_variable_width() {

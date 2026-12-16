@@ -22,6 +22,7 @@ pub mod engine;
 pub mod error;
 pub mod expr_compile;
 pub(crate) mod expr_eval;
+pub mod filter_sample;
 pub mod flow;
 mod global;
 pub mod memory_pool;

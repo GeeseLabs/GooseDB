@@ -13,9 +13,9 @@
 // limitations under the License.
 
 mod ddl;
+pub mod filter_sample;
 mod information_schema;
 mod metadata;
-pub mod micro_sample;
 pub mod optimize;
 #[cfg(feature = "test-utils")]
 #[doc(hidden)]
@@ -277,7 +277,7 @@ pub struct SessionContext {
     spill_dir: Option<PathBuf>,
     remote_spill_uri: Option<String>,
     optimizer: Optimizer,
-    micro_samples: Arc<micro_sample::MicroSampleCache>,
+    filter_samples: Arc<filter_sample::FilterSampleCache>,
 }
 
 impl Default for SessionContext {
@@ -832,12 +832,9 @@ impl StatisticsProvider for SessionContext {
     }
 
     fn sampled_selectivity(&self, table: &str, filters: &[goose_ir::Expr]) -> Option<f64> {
-        if !self.micro_samples.enabled() {
-            return None;
-        }
         let source = self.resident_source(table)?;
-        self.micro_samples
-            .selectivity(&self.global, table, &source, filters)
+        let version = source.statistics_version()?;
+        self.filter_samples.lookup(table, &version, filters)
     }
 
     fn ignored_statistics(&self, name: &str) -> Vec<&'static str> {
@@ -873,7 +870,7 @@ impl SessionContext {
             catalog_suggestions: true,
             caller: None,
             tenant: Default::default(),
-            micro_samples: Arc::new(micro_sample::MicroSampleCache::for_host(&global)),
+            filter_samples: Arc::default(),
             global,
             base_stage_mode: config.stage_execution_mode,
             config,
@@ -972,7 +969,6 @@ impl SessionContext {
 
     /// Uses explicit host inputs for subsequent operations on this session.
     pub fn with_global_context(mut self, global: Arc<goose_ir::GlobalContext>) -> Self {
-        self.micro_samples = Arc::new(micro_sample::MicroSampleCache::for_host(&global));
         self.global = global;
         self.clear_adhoc_sources();
         self
@@ -982,10 +978,111 @@ impl SessionContext {
         &self.global
     }
 
-    /// Predicates sampled for cardinality estimation by this session and its forks.
-    #[doc(hidden)]
-    pub fn micro_samples(&self) -> Vec<micro_sample::MicroSample> {
-        self.micro_samples.log()
+    /// Explicitly collects an offline selectivity sample for `filters` on `table` and caches it
+    /// under the source's current [`TableSource::statistics_version`].
+    ///
+    /// Planning never invokes this method; callers run it offline outside query planning.
+    pub fn collect_filter_sample(
+        &self,
+        table: &str,
+        filters: &[goose_ir::Expr],
+    ) -> Option<filter_sample::VersionedFilterSample> {
+        let _context = self.enter_context();
+        let source = self.resident_source(table)?;
+        self.filter_samples
+            .collect(&self.global, table, source.as_ref(), filters)
+    }
+
+    /// Collects offline filter samples for all filtered table scans in `sql` and stores them
+    /// under each table's current [`TableSource::statistics_version`].
+    pub fn collect_filter_samples_for_sql(
+        &self,
+        sql: &str,
+    ) -> exn::Result<Vec<filter_sample::VersionedFilterSample>, DataFrameError> {
+        let _context = self.enter_context();
+        let statement = self.query_logical_plan(sql)?;
+        let mut targets: Vec<(String, Vec<goose_ir::Expr>)> = Vec::new();
+        fn walk(plan: &LogicalPlan, out: &mut Vec<(String, Vec<goose_ir::Expr>)>) {
+            match plan {
+                LogicalPlan::TableScan(spec) if !spec.filters.is_empty() => {
+                    out.push((spec.table_name.clone(), spec.filters.clone()));
+                }
+                LogicalPlan::Filter { predicate, input } => {
+                    let (base, chained) =
+                        goose_ir::stats::cardinality::filter_chain(input, predicate);
+                    if let LogicalPlan::TableScan(spec) = base {
+                        let mut combined = spec.filters.clone();
+                        combined.extend(chained);
+                        out.push((spec.table_name.clone(), combined));
+                        return;
+                    }
+                    walk(base, out);
+                }
+                _ => {
+                    plan.any_direct_expr(&mut |expr| {
+                        match expr {
+                            goose_ir::Expr::ScalarSubquery(sub)
+                            | goose_ir::Expr::InSubquery { subquery: sub, .. }
+                            | goose_ir::Expr::Exists { subquery: sub, .. } => walk(sub, out),
+                            _ => {}
+                        }
+                        false
+                    });
+                    for child in plan.children() {
+                        walk(child, out);
+                    }
+                }
+            }
+        }
+        walk(&statement.plan, &mut targets);
+        let mut collected = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (table, filters) in targets {
+            let terms = goose_exec::filter_sample::normalize_sample_filters(&filters);
+            if terms.is_empty() {
+                continue;
+            }
+            let key = (
+                table.clone(),
+                goose_exec::filter_sample::sample_predicate_key(&terms),
+            );
+            if seen.insert(key)
+                && let Some(entry) = self.collect_filter_sample(&table, &terms)
+            {
+                collected.push(entry);
+            }
+        }
+        Ok(collected)
+    }
+
+    /// Inserts a precomputed offline filter sample bound to `table_version`.
+    pub fn insert_filter_sample(
+        &self,
+        table: impl Into<String>,
+        table_version: impl Into<String>,
+        filters: &[goose_ir::Expr],
+        sample: goose_exec::filter_sample::FilterSample,
+    ) -> Option<filter_sample::VersionedFilterSample> {
+        self.filter_samples
+            .insert(table.into(), table_version.into(), filters, sample)
+    }
+
+    /// Imports precomputed versioned filter samples (for example, exported from an offline job).
+    pub fn import_filter_samples(
+        &self,
+        entries: impl IntoIterator<Item = filter_sample::VersionedFilterSample>,
+    ) {
+        self.filter_samples.import(entries);
+    }
+
+    /// Returns a deterministic snapshot of all cached versioned filter samples.
+    pub fn cached_filter_samples(&self) -> Vec<filter_sample::VersionedFilterSample> {
+        self.filter_samples.snapshot()
+    }
+
+    /// Clears all cached filter samples from this session and its forks.
+    pub fn clear_filter_samples(&self) {
+        self.filter_samples.clear();
     }
 
     pub(crate) fn is_restricted_runtime(&self) -> bool {
@@ -1054,18 +1151,18 @@ impl SessionContext {
             spill_dir: self.spill_dir.clone(),
             remote_spill_uri: self.remote_spill_uri.clone(),
             optimizer: Self::optimizer_for(&self.config),
-            micro_samples: Arc::clone(&self.micro_samples),
+            filter_samples: Arc::clone(&self.filter_samples),
         };
         fork.flush_pending_tables();
         fork.inherited_tables.clone_from(&fork.catalog);
         fork
     }
 
-    /// Forks a planning session that cannot sample rows for filter estimates.
+    /// Forks a planning session that ignores cached offline filter samples.
     #[doc(hidden)]
     pub fn fork_for_inspection(&self) -> Self {
         let mut session = self.fork();
-        session.micro_samples = Arc::default();
+        session.filter_samples = Arc::default();
         session
     }
 

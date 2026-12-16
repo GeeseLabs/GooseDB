@@ -26,6 +26,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use exn::Exn;
 use goose_ir::ErrorCode;
@@ -722,6 +724,15 @@ pub trait TableSource: Send + Sync {
         &[]
     }
 
+    /// Opaque version identifier for cached offline statistics (such as a table snapshot ID or
+    /// resident file-set fingerprint). Must perform zero I/O.
+    ///
+    /// Changing the table's underlying data or snapshot changes this identifier so stale cached
+    /// filter samples are never reused. Returns `None` when the source has no stable version.
+    fn statistics_version(&self) -> Option<String> {
+        None
+    }
+
     /// Inclusive non-NULL integer bounds certified for the complete bound source.
     fn integer_bounds(&self, _column: &str) -> Option<(i128, i128)> {
         None
@@ -1033,6 +1044,8 @@ pub trait LocalScanPrefetcher: Send {
     fn discard(&mut self, handle: Box<dyn Any + Send>);
 }
 
+static NEXT_MEMORY_SOURCE_VERSION: AtomicU64 = AtomicU64::new(1);
+
 /// Pure in-memory [`TableSource`] usable directly by `goose-exec` without `goose-io`.
 pub struct MemoryTableSource {
     name: String,
@@ -1041,6 +1054,7 @@ pub struct MemoryTableSource {
     decoded_column_bytes: Vec<u64>,
     integer_bounds: Vec<OnceLock<Option<(i128, i128)>>>,
     distributed_scan: bool,
+    version_id: u64,
 }
 
 impl MemoryTableSource {
@@ -1063,6 +1077,7 @@ impl MemoryTableSource {
             batches: Arc::new(compacted),
             decoded_column_bytes,
             distributed_scan: false,
+            version_id: NEXT_MEMORY_SOURCE_VERSION.fetch_add(1, Ordering::Relaxed),
         }
     }
 
@@ -1200,6 +1215,10 @@ impl TableSource for MemoryTableSource {
     fn row_count_upper_bound(&self) -> Option<u64> {
         self.estimated_row_count()
             .map(goose_ir::stats::Estimate::costing_value)
+    }
+
+    fn statistics_version(&self) -> Option<String> {
+        Some(format!("memory:{}", self.version_id))
     }
 
     fn plan_morsels(

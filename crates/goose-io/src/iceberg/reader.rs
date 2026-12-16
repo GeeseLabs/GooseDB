@@ -2146,6 +2146,29 @@ impl TableSource for IcebergTableSource {
             .map_or(&[], |s| s.ignored.as_slice())
     }
 
+    fn statistics_version(&self) -> Option<String> {
+        let mut fp = crate::stats::StatsFingerprint::new("iceberg");
+        if let Some(uuid) = &self.table_uuid {
+            fp.u64(1);
+            fp.str(uuid);
+        } else {
+            fp.u64(0);
+        }
+        fp.str(&self.table_location);
+        fp.opt_i64(self.current_snapshot_id);
+        if let Some(allowed) = &self.allowed_keys {
+            let mut sorted: Vec<&str> = allowed.iter().map(String::as_str).collect();
+            sorted.sort_unstable();
+            fp.u64(sorted.len() as u64);
+            for key in sorted {
+                fp.str(key);
+            }
+        } else {
+            fp.u64(0);
+        }
+        Some(fp.finish("iceberg"))
+    }
+
     fn estimated_distinct_count(&self, name: &str) -> Option<u64> {
         self.distinct_estimate(name)
             .map(goose_ir::stats::Estimate::costing_value)

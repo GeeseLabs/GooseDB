@@ -28,10 +28,8 @@ use std::path::PathBuf;
 
 use goose_dataframe::SessionContext;
 use goose_dataframe::SqlOutput;
-use goose_dataframe::context::micro_sample::MICRO_SAMPLE_ENV;
 use goose_exec::ExecutionConfig;
 use goose_io::workspace::TrustPosture;
-use goose_ir::GlobalContext;
 use goose_ir::ScalarValue;
 use goose_test_utils::comparison::canonical_text;
 use serde_json::json;
@@ -94,15 +92,8 @@ const SYNTHETIC_QUERIES: [(&str, &str); 9] = [
     ),
 ];
 
-fn session(dir: &Path, tables: &[&str], sampling: bool) -> Res<SessionContext> {
-    let mut host = GlobalContext::builder_from_host();
-    host = if sampling {
-        host.env(MICRO_SAMPLE_ENV, "1")
-    } else {
-        host.unset_env(MICRO_SAMPLE_ENV)
-    };
-    let mut ctx =
-        SessionContext::with_config(ExecutionConfig::default()).with_global_context(host.build());
+fn session(dir: &Path, tables: &[&str]) -> Res<SessionContext> {
+    let mut ctx = SessionContext::with_config(ExecutionConfig::default());
     for table in tables {
         ctx.register_parquet_dir(*table, dir.join(format!("{table}.parquet")))?;
     }
@@ -153,14 +144,18 @@ fn plan_shape(ctx: &mut SessionContext, sql: &str) -> Res<String> {
 fn measure(dir: &Path, tables: &[&str], name: &str, sql: &str, reps: usize) -> Res<()> {
     let mut out = std::io::stdout().lock();
     for sampling in [false, true] {
-        let mut ctx = session(dir, tables, sampling)?;
+        let mut ctx = session(dir, tables)?;
+        let samples = if sampling {
+            ctx.collect_filter_samples_for_sql(sql)?
+        } else {
+            Vec::new()
+        };
         let start = fastant::Instant::now();
         let plan = ctx.query_logical_plan(sql)?;
         let estimated_rows =
             goose_ir::stats::cardinality::estimate_cardinality(&plan, Some(&ctx)).est_rows;
         let _ = ctx.physical_query_plan(&plan)?;
         let plan_ms = start.elapsed().as_secs_f64() * 1e3;
-        let samples = ctx.micro_samples();
         let sample_ms: f64 = samples.iter().map(|s| s.elapsed_nanos as f64 / 1e6).sum();
         let shape = plan_shape(&mut ctx, sql)?;
         let (_, summary) = ctx.assess_join_estimates(sql, true)?;
