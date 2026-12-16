@@ -1647,6 +1647,7 @@ name = "goose-ir"
 version = "0.1.0"
 dependencies = [
  "goose-common",
+ "goose-ir",
  "goose-types",
  "goose-value",
  "goose-variant",

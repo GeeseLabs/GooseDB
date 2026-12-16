@@ -16,6 +16,7 @@ use std::fmt::Write;
 
 use stacksafe::stacksafe;
 
+#[path = "profile.rs"]
 mod profile;
 
 use super::TreePrefix;

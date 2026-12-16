@@ -6,13 +6,13 @@
     "justification": "Data generator distribution: observed Zipf key counts over 100,000 generated orders must fall within six standard deviations of the expected counts."
   },
   {
-    "path": "crates/goose-ir/src/stats/cardinality/join_risk.rs",
+    "path": "crates/goose-ir/tests/unit/stats/join_risk.rs",
     "rule": "rust-epsilon-compare",
     "symbol": "uniform_domain_prior_is_the_mean_of_the_conditional_match_rates",
     "justification": "Join risk estimator: the closed-form risk statistic is checked against a reference mean summed in a different order; it feeds costing, not query results."
   },
   {
-    "path": "crates/goose-ir/src/stats/cardinality/join_risk.rs",
+    "path": "crates/goose-ir/tests/unit/stats/join_risk.rs",
     "rule": "rust-epsilon-compare",
     "symbol": "missing_domains_and_certificates_are_independent",
     "justification": "Join risk estimator: the closed-form risk statistic is checked against a reference mean summed in a different order; it feeds costing, not query results."
