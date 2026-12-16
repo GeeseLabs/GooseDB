@@ -1,0 +1,646 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::collections::BTreeMap;
+use std::io::Cursor;
+use std::io::Seek;
+use std::io::SeekFrom;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use goose_format::MAGIC;
+use goose_format::WriteOptions;
+use goose_format::catalog::SortKey;
+use goose_format::file::DATA_START_V3;
+use goose_format::file::DEFAULT_TAIL_READ_BYTES;
+use goose_format::file::FILE_HEADER_BYTES;
+use goose_format::file::FILE_TRAILER_BYTES;
+use goose_format::file::FILE_VERSION;
+use goose_format::file::FOOTER_CODEC_LZ4;
+use goose_format::file::FOOTER_CODEC_NONE;
+use goose_format::file::FileHeader;
+use goose_format::file::FileTrailer;
+use goose_format::file::GooseFileView;
+use goose_format::file::GooseV3Writer;
+use goose_format::file::MAX_FOOTER_BYTES;
+use goose_format::fsst::FsstTable;
+use goose_format::paged::PageDecodeScratch;
+use goose_format::paged::PageIndex;
+use goose_format::paged::V2PageDecompressor;
+use goose_format::paged::V2StripeDecomp;
+use goose_format::paged::decode_dict_vector;
+use goose_format::paged::decode_v2_page;
+use goose_ir::DataType;
+use goose_ir::ErrorCode;
+use goose_ir::Field;
+use goose_ir::ScalarValue;
+use goose_ir::Schema;
+use goose_vector::RowVector;
+use goose_vector::Vector;
+
+fn resign_trailer(buf: &mut [u8]) {
+    let start = buf.len() - FILE_TRAILER_BYTES;
+    let crc = crc32fast::hash(&buf[start..start + 44]);
+    buf[start + 44..start + 48].copy_from_slice(&crc.to_le_bytes());
+}
+
+fn sample_schema() -> Schema {
+    Schema::new(vec![
+        Field::new("flag", DataType::Boolean, true),
+        Field::new("i32_col", DataType::Int32, true),
+        Field::new("i64_col", DataType::Int64, false),
+        Field::new("f64_col", DataType::Float64, true),
+        Field::new("date_col", DataType::Date32, true),
+        Field::new("ts_col", DataType::TimestampMicros, true),
+        Field::new("dec_narrow", DataType::Decimal(10, 2), true),
+        Field::new("dec_wide", DataType::Decimal(28, 4), true),
+        Field::new("str_col", DataType::Utf8, true),
+        Field::new("bin_col", DataType::Binary, true),
+    ])
+}
+
+fn make_batch(schema: &Schema, start: i64, len: usize) -> RowVector {
+    let mut flags = Vec::with_capacity(len);
+    let mut i32s = Vec::with_capacity(len);
+    let mut i64s = Vec::with_capacity(len);
+    let mut f64s = Vec::with_capacity(len);
+    let mut dates = Vec::with_capacity(len);
+    let mut tss = Vec::with_capacity(len);
+    let mut dec_narrow = Vec::with_capacity(len);
+    let mut dec_wide = Vec::with_capacity(len);
+    let mut strs = Vec::with_capacity(len);
+    let mut bins = Vec::with_capacity(len);
+
+    for offset in 0..len {
+        let v = start + offset as i64;
+        let is_null = v % 7 == 0;
+        flags.push(if is_null {
+            ScalarValue::Null(DataType::Boolean)
+        } else {
+            ScalarValue::Boolean(v % 2 == 0)
+        });
+        i32s.push(if is_null {
+            ScalarValue::Null(DataType::Int32)
+        } else {
+            ScalarValue::Int32(v as i32)
+        });
+        i64s.push(ScalarValue::Int64(v * 10));
+        f64s.push(if is_null {
+            ScalarValue::Null(DataType::Float64)
+        } else {
+            ScalarValue::Float64(v as f64 * 0.25)
+        });
+        dates.push(if is_null {
+            ScalarValue::Null(DataType::Date32)
+        } else {
+            ScalarValue::Date32(19_000 + v as i32)
+        });
+        tss.push(if is_null {
+            ScalarValue::Null(DataType::TimestampMicros)
+        } else {
+            ScalarValue::TimestampMicros(1_700_000_000_000_000 + v * 1_000)
+        });
+        dec_narrow.push(if is_null {
+            ScalarValue::Null(DataType::Decimal(10, 2))
+        } else {
+            ScalarValue::Decimal128(i128::from(v) * 125, 10, 2)
+        });
+        dec_wide.push(if is_null {
+            ScalarValue::Null(DataType::Decimal(28, 4))
+        } else {
+            ScalarValue::Decimal128(i128::from(v) * 1_000_000_000_000_000_000i128 + 7, 28, 4)
+        });
+        strs.push(if is_null {
+            ScalarValue::Null(DataType::Utf8)
+        } else {
+            ScalarValue::Utf8(format!("row-{v:05}"))
+        });
+        bins.push(if is_null {
+            ScalarValue::Null(DataType::Binary)
+        } else {
+            ScalarValue::Binary(vec![(v & 0xff) as u8, ((v >> 8) & 0xff) as u8, 0xAB])
+        });
+    }
+
+    let cols = vec![
+        Arc::new(Vector::from_scalars(&DataType::Boolean, &flags).unwrap()),
+        Arc::new(Vector::from_scalars(&DataType::Int32, &i32s).unwrap()),
+        Arc::new(Vector::from_scalars(&DataType::Int64, &i64s).unwrap()),
+        Arc::new(Vector::from_scalars(&DataType::Float64, &f64s).unwrap()),
+        Arc::new(Vector::from_scalars(&DataType::Date32, &dates).unwrap()),
+        Arc::new(Vector::from_scalars(&DataType::TimestampMicros, &tss).unwrap()),
+        Arc::new(Vector::from_scalars(&DataType::Decimal(10, 2), &dec_narrow).unwrap()),
+        Arc::new(Vector::from_scalars(&DataType::Decimal(28, 4), &dec_wide).unwrap()),
+        Arc::new(Vector::from_scalars(&DataType::Utf8, &strs).unwrap()),
+        Arc::new(Vector::from_scalars(&DataType::Binary, &bins).unwrap()),
+    ];
+    RowVector::new(Arc::new(schema.clone()), cols).unwrap()
+}
+
+fn write_sample_v3(rows: usize, target_stripe_rows: usize) -> Vec<u8> {
+    let schema = sample_schema();
+    let opts = WriteOptions {
+        stripe_rows: Some(target_stripe_rows),
+        ..WriteOptions::default()
+    };
+    let sort_keys = vec![SortKey {
+        field_id: 2,
+        descending: false,
+        nulls_first: false,
+    }];
+    let mut metadata = BTreeMap::new();
+    metadata.insert("writer".into(), "fmt1-test".into());
+
+    let field_ids: Vec<i32> = (101..101 + schema.len() as i32).collect();
+    let mut writer =
+        GooseV3Writer::new(Cursor::new(Vec::new()), &schema, opts, sort_keys, metadata)
+            .unwrap()
+            .with_assigned_field_ids(&field_ids)
+            .unwrap();
+
+    if rows > 0 {
+        let mut written = 0usize;
+        while written < rows {
+            let chunk = (rows - written).min(53);
+            let batch = make_batch(&schema, written as i64, chunk);
+            writer.write_batch(&batch).unwrap();
+            written += chunk;
+        }
+    }
+
+    let (cursor, receipt) = writer.finish().unwrap();
+    let bytes = cursor.into_inner();
+    assert_eq!(receipt.rows, rows as u64);
+    assert_eq!(receipt.file_bytes, bytes.len() as u64);
+    bytes
+}
+
+#[test]
+fn empty_table_round_trip() {
+    let bytes = write_sample_v3(0, 64);
+    assert!(bytes.len() as u64 >= (FILE_HEADER_BYTES + FILE_TRAILER_BYTES) as u64);
+    assert_eq!(&bytes[0..8], MAGIC);
+
+    let header = FileHeader::decode(&bytes).unwrap();
+    assert_eq!(header, FileHeader::v3());
+
+    let view = GooseFileView::open_bytes(&bytes).unwrap();
+    assert_eq!(view.trailer.version, FILE_VERSION);
+    assert_eq!(view.trailer.footer_offset, DATA_START_V3);
+    assert_eq!(view.trailer.footer_codec, FOOTER_CODEC_NONE);
+    assert_eq!(view.total_rows, 0);
+    assert_eq!(view.num_stripes(), 0);
+    assert_eq!(
+        view.metadata.get("writer").map(String::as_str),
+        Some("fmt1-test")
+    );
+    assert_eq!(
+        view.assigned_field_ids().unwrap(),
+        Some((101..111).collect::<Vec<i32>>())
+    );
+    view.validate_all_stripes().unwrap();
+
+    // 1-GET open from tail must never call read_range when the whole file fits in tail.
+    let view_tail = GooseFileView::open_from_tail(bytes.len() as u64, &bytes, |_, _| {
+        panic!("1-GET open must not issue a second range read");
+    })
+    .unwrap();
+    assert_eq!(view_tail.total_rows, 0);
+}
+
+#[test]
+fn multi_stripe_all_types_round_trip_and_page_decode() {
+    let total_rows = 200;
+    let bytes = write_sample_v3(total_rows, 64);
+    let view = GooseFileView::open_bytes(&bytes).unwrap();
+    assert_eq!(view.total_rows, total_rows as u64);
+    assert!(
+        view.num_stripes() >= 3,
+        "expected multiple stripes, got {}",
+        view.num_stripes()
+    );
+    assert_eq!(view.sort_keys.len(), 1);
+    assert_eq!(view.sort_keys[0].field_id, 2);
+    view.validate_all_stripes().unwrap();
+
+    // Verify stripe 0 begins right at or after DATA_START_V3 (12), never wasting 160B v2 roots.
+    let s0 = view.stripe(0).unwrap();
+    let c0_meta = s0.column(0).unwrap().paged_meta().unwrap();
+    assert!(
+        c0_meta.data_offset >= DATA_START_V3 && c0_meta.data_offset < 160,
+        "expected v3 stripe 0 data near offset 12, got {}",
+        c0_meta.data_offset
+    );
+
+    // Decode all stripes & columns back via PageIndex + decode_v2_page and verify exact values.
+    let mut row_cursor = 0i64;
+    let mut scratch = PageDecodeScratch::default();
+    for s_idx in 0..view.num_stripes() {
+        let stripe = view.stripe(s_idx).unwrap();
+        let expected_batch = make_batch(&view.ir_schema, row_cursor, stripe.num_rows() as usize);
+        for (col_idx, field) in view.ir_schema.fields.iter().enumerate() {
+            let chunk = stripe.column(col_idx).unwrap();
+            let meta = chunk.paged_meta().unwrap();
+            let pi_span = meta.page_index;
+            let pi_slice = &bytes[pi_span.offset as usize
+                ..(pi_span.offset + u64::from(pi_span.compressed_len)) as usize];
+            let page_index = PageIndex::decode(pi_slice, meta.page_count, meta.data_len).unwrap();
+
+            let narrow_dec = meta.is_narrow_decimal(&field.data_type);
+            let dict = meta.dict.map(|span| {
+                let raw = &bytes
+                    [span.offset as usize..(span.offset + u64::from(span.compressed_len)) as usize];
+                decode_dict_vector(raw, &field.data_type, narrow_dec).unwrap()
+            });
+            let fsst = meta.fsst.map(|span| {
+                let raw = &bytes
+                    [span.offset as usize..(span.offset + u64::from(span.compressed_len)) as usize];
+                FsstTable::deserialize(raw).unwrap()
+            });
+            let zstd_dict = meta.zstd_dict.map(|span| {
+                &bytes
+                    [span.offset as usize..(span.offset + u64::from(span.compressed_len)) as usize]
+            });
+            let mut decomp = V2PageDecompressor::new(zstd_dict).unwrap();
+            let mut ctx = V2StripeDecomp::new();
+
+            let mut decoded_rows = 0usize;
+            for entry in &page_index.pages {
+                let page_start = (meta.data_offset + u64::from(entry.rel_offset)) as usize;
+                let page_end = page_start + entry.compressed_len as usize;
+                let raw = decomp
+                    .decompress(
+                        &bytes[page_start..page_end],
+                        entry.uncompressed_len as usize,
+                        entry.codec,
+                        &mut ctx,
+                    )
+                    .unwrap();
+                let vec = decode_v2_page(
+                    raw,
+                    entry,
+                    field,
+                    narrow_dec,
+                    dict.as_ref(),
+                    fsst.as_ref(),
+                    &mut scratch,
+                )
+                .unwrap();
+                for r in 0..vec.len() {
+                    let got = vec.get_scalar(r);
+                    let want = expected_batch.columns[col_idx].get_scalar(decoded_rows + r);
+                    assert_eq!(
+                        got,
+                        want,
+                        "mismatch at stripe={s_idx} col={} row={}",
+                        field.name,
+                        decoded_rows + r
+                    );
+                }
+                decoded_rows += vec.len();
+            }
+            assert_eq!(decoded_rows, stripe.num_rows() as usize);
+        }
+        row_cursor += stripe.num_rows() as i64;
+    }
+    assert_eq!(row_cursor, total_rows as i64);
+}
+
+#[test]
+fn open_from_tail_one_get_and_two_get_paths() {
+    let bytes = write_sample_v3(180, 64);
+    let file_len = bytes.len() as u64;
+
+    // 1-GET path: 64 KiB tail window covers the entire footer.
+    let tail_len = (file_len.min(DEFAULT_TAIL_READ_BYTES)) as usize;
+    let tail_64k = &bytes[bytes.len() - tail_len..];
+    let mut range_calls = 0usize;
+    let view1 = GooseFileView::open_from_tail(file_len, tail_64k, |_, _| {
+        range_calls += 1;
+        panic!("footer fits in 64 KiB tail; expected 0 range reads");
+    })
+    .unwrap();
+    assert_eq!(range_calls, 0);
+    assert_eq!(view1.total_rows, 180);
+
+    // 2-GET path: only the 56-byte trailer was pre-fetched.
+    let tail_56 = &bytes[bytes.len() - FILE_TRAILER_BYTES..];
+    let mut fetched_spans = Vec::new();
+    let view2 = GooseFileView::open_from_tail(file_len, tail_56, |offset, size| {
+        fetched_spans.push((offset, size));
+        Ok(Bytes::copy_from_slice(
+            &bytes[offset as usize..offset as usize + size],
+        ))
+    })
+    .unwrap();
+    assert_eq!(
+        fetched_spans,
+        vec![(
+            view2.trailer.footer_offset,
+            view2.trailer.footer_comp_len as usize
+        )]
+    );
+    assert_eq!(view2.total_rows, 180);
+
+    // Short read from read_range must fail with DataCorruption.
+    let err = GooseFileView::open_from_tail(file_len, tail_56, |offset, size| {
+        Ok(Bytes::copy_from_slice(
+            &bytes[offset as usize..offset as usize + size - 1],
+        ))
+    })
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::DataCorruption);
+}
+
+#[test]
+fn large_footer_uses_lz4_and_round_trips() {
+    let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+    let mut metadata = BTreeMap::new();
+    // Push uncompressed footer cleanly past 64 KiB with repetitive compressible metadata.
+    for i in 0..800 {
+        metadata.insert(
+            format!("meta_key_{i:04}"),
+            format!("compressible_metadata_value_for_fmt1_lz4_footer_test_{i:04}_padding_padding"),
+        );
+    }
+    let mut writer = GooseV3Writer::new(
+        Cursor::new(Vec::new()),
+        &schema,
+        WriteOptions::default(),
+        Vec::new(),
+        metadata,
+    )
+    .unwrap();
+    let batch = RowVector::new(
+        Arc::new(schema.clone()),
+        vec![Arc::new(
+            Vector::from_scalars(
+                &DataType::Int64,
+                &[
+                    ScalarValue::Int64(1),
+                    ScalarValue::Int64(2),
+                    ScalarValue::Int64(3),
+                    ScalarValue::Int64(4),
+                ],
+            )
+            .unwrap(),
+        )],
+    )
+    .unwrap();
+    writer.write_batch(&batch).unwrap();
+    let (cursor, receipt) = writer.finish().unwrap();
+    let bytes = cursor.into_inner();
+    assert!(receipt.footer_uncompressed_bytes > 64 * 1024);
+
+    let view = GooseFileView::open_bytes(&bytes).unwrap();
+    assert_eq!(view.trailer.footer_codec, FOOTER_CODEC_LZ4);
+    assert!(view.trailer.footer_comp_len < view.trailer.footer_uncomp_len);
+    assert_eq!(view.total_rows, 4);
+    assert_eq!(view.metadata.len(), 800);
+    view.validate_all_stripes().unwrap();
+
+    // Verify 2-GET open from 56-byte tail also decompresses LZ4 footer cleanly.
+    let tail_56 = &bytes[bytes.len() - FILE_TRAILER_BYTES..];
+    let view2 = GooseFileView::open_from_tail(bytes.len() as u64, tail_56, |offset, size| {
+        Ok(Bytes::copy_from_slice(
+            &bytes[offset as usize..offset as usize + size],
+        ))
+    })
+    .unwrap();
+    assert_eq!(view2.metadata.len(), 800);
+    assert_eq!(view2.total_rows, 4);
+}
+
+#[test]
+fn trailer_and_header_fail_closed_validation_matrix() {
+    let valid = write_sample_v3(32, 32);
+    let len = valid.len() as u64;
+
+    // 1. File too small (< 68 bytes).
+    assert_eq!(
+        FileTrailer::decode(&valid[valid.len() - FILE_TRAILER_BYTES..], 67)
+            .unwrap_err()
+            .code,
+        ErrorCode::DataCorruption
+    );
+    assert_eq!(
+        FileTrailer::decode(&valid[valid.len() - 55..], len)
+            .unwrap_err()
+            .code,
+        ErrorCode::DataCorruption
+    );
+
+    // 2. Bad trailer magic.
+    let mut bad_magic = valid.clone();
+    *bad_magic.last_mut().unwrap() ^= 0xFF;
+    assert_eq!(
+        GooseFileView::open_bytes(&bad_magic).unwrap_err().code,
+        ErrorCode::DataCorruption
+    );
+
+    // 3. Bad trailer CRC32 (flip a bit in [0..44] without re-signing).
+    let mut bad_crc = valid.clone();
+    let t_start = bad_crc.len() - FILE_TRAILER_BYTES;
+    bad_crc[t_start] ^= 0x01;
+    assert_eq!(
+        GooseFileView::open_bytes(&bad_crc).unwrap_err().code,
+        ErrorCode::DataCorruption
+    );
+
+    // 4. Unsupported version (v2 and v4) fail closed even with valid trailer CRC.
+    for bad_ver in [1u16, 2u16, 4u16] {
+        let mut buf = valid.clone();
+        buf[t_start + 22..t_start + 24].copy_from_slice(&bad_ver.to_le_bytes());
+        resign_trailer(&mut buf);
+        let err = FileTrailer::decode(&buf, len).unwrap_err();
+        assert_eq!(err.code, ErrorCode::DataCorruption);
+        assert!(
+            err.to_string().contains(&format!("version {bad_ver}")),
+            "expected version diagnostic for v{bad_ver}, got: {err}"
+        );
+    }
+
+    // 5. Non-zero reserved byte (21) and reserved2 (40..44) fail closed.
+    for (rel, val) in [(21usize, 1u8), (40usize, 1u8)] {
+        let mut buf = valid.clone();
+        buf[t_start + rel] = val;
+        resign_trailer(&mut buf);
+        assert_eq!(
+            FileTrailer::decode(&buf, len).unwrap_err().code,
+            ErrorCode::DataCorruption
+        );
+    }
+
+    // 6. Unknown incompat_features fails closed; unknown ro_compat_features is allowed on read.
+    let mut incompat = valid.clone();
+    incompat[t_start + 24..t_start + 32].copy_from_slice(&1u64.to_le_bytes());
+    resign_trailer(&mut incompat);
+    assert_eq!(
+        GooseFileView::open_bytes(&incompat).unwrap_err().code,
+        ErrorCode::DataCorruption
+    );
+
+    let mut ro_compat = valid.clone();
+    ro_compat[t_start + 32..t_start + 40].copy_from_slice(&(1u64 << 3).to_le_bytes());
+    resign_trailer(&mut ro_compat);
+    let ro_view = GooseFileView::open_bytes(&ro_compat).unwrap();
+    assert_eq!(ro_view.trailer.ro_compat_features, 1u64 << 3);
+
+    // 7. Invalid footer codec (2).
+    let mut bad_codec = valid.clone();
+    bad_codec[t_start + 20] = 2;
+    resign_trailer(&mut bad_codec);
+    assert_eq!(
+        FileTrailer::decode(&bad_codec, len).unwrap_err().code,
+        ErrorCode::DataCorruption
+    );
+
+    // 8. Footer offset < 12 or not ending at file_len - 56.
+    let mut bad_offset = valid.clone();
+    bad_offset[t_start..t_start + 8].copy_from_slice(&8u64.to_le_bytes());
+    resign_trailer(&mut bad_offset);
+    assert_eq!(
+        FileTrailer::decode(&bad_offset, len).unwrap_err().code,
+        ErrorCode::DataCorruption
+    );
+
+    // 9. Zip-bomb: footer_uncomp_len > MAX_FOOTER_BYTES rejected BEFORE read_range is called.
+    let mut zip_bomb = valid.clone();
+    zip_bomb[t_start + 20] = FOOTER_CODEC_LZ4;
+    zip_bomb[t_start + 12..t_start + 16]
+        .copy_from_slice(&((MAX_FOOTER_BYTES as u32) + 1).to_le_bytes());
+    resign_trailer(&mut zip_bomb);
+    let err = GooseFileView::open_from_tail(len, &zip_bomb[t_start..], |_, _| {
+        panic!("zip-bomb must be rejected before issuing read_range");
+    })
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::DataCorruption);
+
+    // 10. LZ4 compressed length exceeding max output bound for declared uncompressed length.
+    let mut huge_lz4 = valid.clone();
+    huge_lz4[t_start + 20] = FOOTER_CODEC_LZ4;
+    huge_lz4[t_start + 12..t_start + 16].copy_from_slice(&1u32.to_le_bytes());
+    resign_trailer(&mut huge_lz4);
+    assert_eq!(
+        FileTrailer::decode(&huge_lz4, len).unwrap_err().code,
+        ErrorCode::DataCorruption
+    );
+
+    // 11. Uncompressed codec with footer_comp_len != footer_uncomp_len.
+    let mut len_mismatch = valid.clone();
+    len_mismatch[t_start + 12..t_start + 16].copy_from_slice(&1u32.to_le_bytes());
+    resign_trailer(&mut len_mismatch);
+    assert_eq!(
+        FileTrailer::decode(&len_mismatch, len).unwrap_err().code,
+        ErrorCode::DataCorruption
+    );
+
+    // 12. Bad footer CRC32.
+    let mut bad_footer_crc = valid.clone();
+    bad_footer_crc[t_start + 16] ^= 0x01;
+    resign_trailer(&mut bad_footer_crc);
+    assert_eq!(
+        GooseFileView::open_bytes(&bad_footer_crc).unwrap_err().code,
+        ErrorCode::DataCorruption
+    );
+
+    // 13. Corrupted rkyv payload with valid footer_crc32 and trailer_crc32.
+    let orig_view = GooseFileView::open_bytes(&valid).unwrap();
+    let f_start = orig_view.trailer.footer_offset as usize;
+    let f_len = orig_view.trailer.footer_comp_len as usize;
+    let mut bad_rkyv = valid.clone();
+    bad_rkyv[f_start..f_start + f_len].fill(0xA5);
+    let new_fcrc = crc32fast::hash(&bad_rkyv[f_start..f_start + f_len]);
+    bad_rkyv[t_start + 16..t_start + 20].copy_from_slice(&new_fcrc.to_le_bytes());
+    resign_trailer(&mut bad_rkyv);
+    assert_eq!(
+        GooseFileView::open_bytes(&bad_rkyv).unwrap_err().code,
+        ErrorCode::DataCorruption
+    );
+
+    // 14. Corrupt front FileHeader rejected by both open_bytes and open_from_tail (tail_start ==
+    //     0).
+    let mut bad_hdr = valid.clone();
+    bad_hdr[8..10].copy_from_slice(&2u16.to_le_bytes()); // v2 header
+    assert_eq!(
+        GooseFileView::open_bytes(&bad_hdr).unwrap_err().code,
+        ErrorCode::DataCorruption
+    );
+    assert_eq!(
+        GooseFileView::open_from_tail(len, &bad_hdr, |_, _| unreachable!())
+            .unwrap_err()
+            .code,
+        ErrorCode::DataCorruption
+    );
+
+    let mut bad_hdr_flags = valid.clone();
+    bad_hdr_flags[10..12].copy_from_slice(&1u16.to_le_bytes());
+    assert_eq!(
+        FileHeader::decode(&bad_hdr_flags).unwrap_err().code,
+        ErrorCode::DataCorruption
+    );
+
+    // 15. GooseV3Writer requires output positioned at offset 0.
+    let mut cursor = Cursor::new(vec![0u8; 4]);
+    cursor.seek(SeekFrom::Start(4)).unwrap();
+    assert!(
+        GooseV3Writer::new(
+            cursor,
+            &sample_schema(),
+            WriteOptions::default(),
+            Vec::new(),
+            BTreeMap::new(),
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn truncation_and_bit_flip_fuzz_never_panics() {
+    let valid = write_sample_v3(64, 32);
+    let view = GooseFileView::open_bytes(&valid).unwrap();
+    let f_start = view.trailer.footer_offset as usize;
+    let t_start = valid.len() - FILE_TRAILER_BYTES;
+
+    // Every truncation length < full length must fail cleanly without panicking.
+    for trunc in 0..valid.len() {
+        let err = GooseFileView::open_bytes(&valid[..trunc]).unwrap_err();
+        assert_eq!(err.code, ErrorCode::DataCorruption, "trunc={trunc}");
+    }
+
+    // Flip every byte in header and trailer -> must reject cleanly.
+    for pos in (0..FILE_HEADER_BYTES).chain(t_start..valid.len()) {
+        let mut buf = valid.clone();
+        buf[pos] ^= 0x55;
+        let err = GooseFileView::open_bytes(&buf).unwrap_err();
+        assert_eq!(
+            err.code,
+            ErrorCode::DataCorruption,
+            "header/trailer flip pos={pos}"
+        );
+    }
+
+    // Flip footer bytes and re-sign CRCs -> rkyv validation + semantic checks must never panic.
+    let step = ((t_start - f_start) / 64).max(1);
+    for pos in (f_start..t_start).step_by(step) {
+        let mut buf = valid.clone();
+        buf[pos] ^= 0x80;
+        let fcrc = crc32fast::hash(&buf[f_start..t_start]);
+        buf[t_start + 16..t_start + 20].copy_from_slice(&fcrc.to_le_bytes());
+        resign_trailer(&mut buf);
+        if let Ok(v) = GooseFileView::open_bytes(&buf) {
+            let _ = v.validate_all_stripes();
+        }
+    }
+}
