@@ -44,7 +44,7 @@ use crate::planner::PhysicalPlan;
 use crate::planner::cardinality::plan_base_rows;
 use crate::planner::filter_lineage;
 
-pub(in crate::engine) fn decompose_pipeline<'plan>(
+pub fn decompose_pipeline<'plan>(
     plan: &'plan PhysicalPlan,
     ctx: &ExecutionContext<'_>,
     runtime_filters: Vec<RuntimeFilter>,
@@ -495,7 +495,7 @@ fn is_unfiltered_scan_side(mut plan: &PhysicalPlan) -> bool {
     }
 }
 
-pub(super) fn enclosing_join_may_filter(node: &PhysicalPlan) -> bool {
+pub fn enclosing_join_may_filter(node: &PhysicalPlan) -> bool {
     let PhysicalPlan::HashJoin {
         right,
         join_type,

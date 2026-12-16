@@ -34,11 +34,11 @@ use super::PARALLEL_ENCODE_MIN_CHUNK_ROWS;
 use super::PARALLEL_ENCODE_MIN_ROWS;
 use crate::memory_pool::MemoryReservation;
 
-pub(super) struct EncodedColumn {
-    pub(super) codes: Vector,
-    pub(super) code_type: DataType,
-    pub(super) labels: Vector,
-    pub(super) reservation: MemoryReservation,
+pub struct EncodedColumn {
+    pub codes: Vector,
+    pub code_type: DataType,
+    pub labels: Vector,
+    pub reservation: MemoryReservation,
 }
 
 pub(super) fn build_label_vector(
@@ -468,7 +468,7 @@ pub(super) fn encode_flat_utf8_parallel(
     finish_encoded_column(codes, code_type, labels, reservation)
 }
 
-pub(super) fn encode(
+pub fn encode(
     column: &Vector,
     max_labels: usize,
     allow_inline: bool,
@@ -477,7 +477,7 @@ pub(super) fn encode(
     encode_with_drivers(column, max_labels, allow_inline, pool, 1)
 }
 
-pub(super) fn encode_with_drivers(
+pub fn encode_with_drivers(
     column: &Vector,
     max_labels: usize,
     allow_inline: bool,

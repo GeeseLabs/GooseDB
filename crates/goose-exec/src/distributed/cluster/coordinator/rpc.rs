@@ -293,7 +293,7 @@ fn same_host_endpoints(sources: &[String], targets: &[String]) -> bool {
         .all(|addr| parse_canonical_ip(addr) == Some(first))
 }
 
-pub(super) fn resolve_wire_compression(
+pub fn resolve_wire_compression(
     policy: crate::ShuffleWireCompression,
     object_store: bool,
     worker_addrs: &[String],
@@ -324,7 +324,7 @@ const MAX_ADAPTIVE_BUCKETS: usize = 512;
 
 /// Virtual buckets of an exchange with `targets` consumers. Across several consumers the
 /// count is a multiple of `targets`, so every consumer owns the same number of buckets.
-fn shuffle_bucket_count(part: &Partitioning, targets: usize, virtual_buckets: usize) -> usize {
+pub fn shuffle_bucket_count(part: &Partitioning, targets: usize, virtual_buckets: usize) -> usize {
     if targets > 1 {
         virtual_buckets.max(targets).div_ceil(targets) * targets
     } else if matches!(part, Partitioning::Hash(_, n) if *n > 1) {
@@ -336,7 +336,7 @@ fn shuffle_bucket_count(part: &Partitioning, targets: usize, virtual_buckets: us
 
 /// Scale default virtual buckets for wide exchanges so AQE can split and coalesce
 /// work on both direct and object-store shuffles.
-pub(super) fn shuffle_bucket_count_for_mode(
+pub fn shuffle_bucket_count_for_mode(
     part: &Partitioning,
     targets: usize,
     virtual_buckets: usize,
@@ -509,7 +509,7 @@ pub(super) fn should_auto_offload_to_object_store(
 
 /// Returns the Tier-1 coalescing group count `G = ceil(sqrt(N))` when an object-store exchange
 /// benefits from two-tier segment coalescing (`N` producer segments -> `G` coalesced segments).
-pub(super) fn object_store_coalesce_groups(
+pub fn object_store_coalesce_groups(
     num_producers: usize,
     num_consumers: usize,
     total_bytes: u64,
@@ -565,7 +565,7 @@ pub(super) fn build_outgoing_exchange_with_store(
     out
 }
 
-pub(in super::super) fn run_workers<T: Send>(
+pub fn run_workers<T: Send>(
     first: &Mutex<Option<DistributedError>>,
     job: u64,
     addrs: &[String],
@@ -653,210 +653,5 @@ fn run_tasks<I: Send, T: Send>(
     match first.lock().clone() {
         Some(e) => Err(e),
         None => Ok(results.into_iter().flatten().collect()),
-    }
-}
-
-#[cfg(test)]
-mod wire_compression_tests {
-    use super::*;
-    use crate::ShuffleWireCompression;
-
-    #[test]
-    fn resolve_wire_compression_respects_policy_same_host_and_object_store() {
-        let loopback = vec!["127.0.0.1:9001".to_string(), "[::1]:9002".to_string()];
-        let same_lan_ip = vec!["10.0.1.5:9001".to_string(), "10.0.1.5:9002".to_string()];
-        let multi_lan_ip = vec!["10.0.1.5:9001".to_string(), "10.0.1.6:9002".to_string()];
-        let hostnames = vec!["worker-0:9001".to_string(), "worker-1:9002".to_string()];
-        let single_target = vec!["10.0.1.5:9001".to_string()];
-
-        // Auto disables loopback and same-host IP pairs, delegates cross-host to worker-side
-        // adaptive peer-link estimation, and always compresses object-store shuffle.
-        assert_eq!(
-            resolve_wire_compression(ShuffleWireCompression::Auto, false, &loopback, &loopback),
-            ShuffleWireCompression::Never
-        );
-        assert_eq!(
-            resolve_wire_compression(
-                ShuffleWireCompression::Auto,
-                false,
-                &same_lan_ip,
-                &same_lan_ip
-            ),
-            ShuffleWireCompression::Never
-        );
-        assert_eq!(
-            resolve_wire_compression(
-                ShuffleWireCompression::Auto,
-                false,
-                &multi_lan_ip,
-                &multi_lan_ip
-            ),
-            ShuffleWireCompression::Auto
-        );
-        assert_eq!(
-            resolve_wire_compression(ShuffleWireCompression::Auto, false, &hostnames, &hostnames),
-            ShuffleWireCompression::Auto
-        );
-        assert_eq!(
-            resolve_wire_compression(
-                ShuffleWireCompression::Auto,
-                false,
-                &multi_lan_ip,
-                &single_target
-            ),
-            ShuffleWireCompression::Never
-        );
-        assert_eq!(
-            resolve_wire_compression(
-                ShuffleWireCompression::Auto,
-                true,
-                &loopback,
-                &single_target
-            ),
-            ShuffleWireCompression::Always
-        );
-
-        // Always compresses multi-target TCP even on loopback.
-        assert_eq!(
-            resolve_wire_compression(ShuffleWireCompression::Always, false, &loopback, &loopback),
-            ShuffleWireCompression::Always
-        );
-        assert_eq!(
-            resolve_wire_compression(
-                ShuffleWireCompression::Always,
-                false,
-                &multi_lan_ip,
-                &single_target
-            ),
-            ShuffleWireCompression::Never
-        );
-        assert_eq!(
-            resolve_wire_compression(
-                ShuffleWireCompression::Always,
-                true,
-                &loopback,
-                &single_target
-            ),
-            ShuffleWireCompression::Always
-        );
-
-        // Never disables inter-worker TCP compression across hosts, while keeping object store
-        // compressed.
-        assert_eq!(
-            resolve_wire_compression(
-                ShuffleWireCompression::Never,
-                false,
-                &multi_lan_ip,
-                &multi_lan_ip
-            ),
-            ShuffleWireCompression::Never
-        );
-        assert_eq!(
-            resolve_wire_compression(ShuffleWireCompression::Never, false, &hostnames, &hostnames),
-            ShuffleWireCompression::Never
-        );
-        assert_eq!(
-            resolve_wire_compression(
-                ShuffleWireCompression::Never,
-                true,
-                &multi_lan_ip,
-                &multi_lan_ip
-            ),
-            ShuffleWireCompression::Always
-        );
-    }
-}
-
-#[cfg(test)]
-mod bucket_count_tests {
-    use super::*;
-
-    #[test]
-    fn shuffle_bucket_count_is_a_multiple_of_consumers() {
-        let hash = Partitioning::Hash(vec![], 64);
-        for (targets, want) in [
-            (1, 64),
-            (2, 64),
-            (4, 64),
-            (8, 64),
-            (16, 64),
-            (24, 72),
-            (32, 64),
-            (48, 96),
-            (63, 63 * 2),
-            (64, 64),
-            (100, 100),
-        ] {
-            assert_eq!(shuffle_bucket_count(&hash, targets, 64), want, "{targets}");
-        }
-        assert_eq!(
-            shuffle_bucket_count(&Partitioning::Hash(vec![], 1), 1, 64),
-            1
-        );
-        assert_eq!(shuffle_bucket_count(&Partitioning::Broadcast, 1, 64), 1);
-        assert_eq!(shuffle_bucket_count(&Partitioning::Broadcast, 0, 64), 1);
-        assert_eq!(shuffle_bucket_count(&Partitioning::Broadcast, 24, 64), 72);
-    }
-
-    #[test]
-    fn adaptive_buckets_scale_for_wide_clusters_and_respect_overrides() {
-        let hash = Partitioning::Hash(vec![], 64);
-        for object_store in [false, true] {
-            for (targets, buckets, want) in [
-                (4, 64, 64),
-                (8, 64, 64),
-                (16, 64, 64),
-                (17, 64, 68),
-                (32, 64, 128),
-                (64, 64, 256),
-                (128, 64, 512),
-                (256, 64, 512),
-                (32, 32, 32),
-                (64, 128, 128),
-            ] {
-                assert_eq!(
-                    shuffle_bucket_count_for_mode(&hash, targets, buckets, object_store),
-                    want,
-                    "object_store={object_store} targets={targets} buckets={buckets}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn object_store_coalesce_groups_scales_as_sqrt_n_with_cell_size_guard() {
-        // Below min_producers or consumer threshold -> disabled.
-        assert_eq!(
-            object_store_coalesce_groups(8, 8, 1 << 20, 16, 4 << 20),
-            None
-        );
-        assert_eq!(
-            object_store_coalesce_groups(16, 2, 1 << 20, 16, 4 << 20),
-            None
-        );
-        assert_eq!(
-            object_store_coalesce_groups(16, 16, 1 << 20, 0, 4 << 20),
-            None
-        );
-        // Standard wide clusters: 16 -> 4, 32 -> 6, 64 -> 8.
-        assert_eq!(
-            object_store_coalesce_groups(16, 16, 16 << 20, 16, 4 << 20),
-            Some(4)
-        );
-        assert_eq!(
-            object_store_coalesce_groups(32, 32, 64 << 20, 16, 4 << 20),
-            Some(6)
-        );
-        assert_eq!(
-            object_store_coalesce_groups(64, 64, 256 << 20, 16, 4 << 20),
-            Some(8)
-        );
-        // Large cells (> 4 MiB average per producer-consumer cell) skip coalescing to avoid
-        // doubling S3 bandwidth when range GETs are already large.
-        let huge_bytes = 16u64 * 16 * (8 << 20);
-        assert_eq!(
-            object_store_coalesce_groups(16, 16, huge_bytes, 16, 4 << 20),
-            None
-        );
     }
 }

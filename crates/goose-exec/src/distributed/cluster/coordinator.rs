@@ -13,8 +13,8 @@
 // limitations under the License.
 
 use std::borrow::Cow;
-mod local;
-mod rpc;
+pub(crate) mod local;
+pub(crate) mod rpc;
 
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
@@ -83,8 +83,6 @@ use crate::metrics::ExecutionProfile;
 use crate::metrics::ExecutionProfileNode;
 use crate::metrics::StageExecutionSummary;
 use crate::metrics::WorkerStageSample;
-#[cfg(test)]
-use crate::operators::exchange::partition_batch;
 use crate::planner::PhysicalPlan;
 
 pub(super) type WorkerSinkOutcomes = Vec<(usize, Vec<u8>)>;
@@ -435,7 +433,7 @@ fn constrain_custom_sink_stage<'a>(
 // Without a remote stage request, use the coordinator's execution budget
 // as a sizing hint. Each worker can decline words against its actual pool,
 // and the coordinator separately reserves the overlapping RPC responses.
-pub(super) fn filter_summary_budget(config: &ExecutionConfig) -> usize {
+pub fn filter_summary_budget(config: &ExecutionConfig) -> usize {
     config
         .remote_stage_memory_limit_bytes
         .or(config.memory_limit_bytes)
@@ -2034,12 +2032,3 @@ impl Coordinator {
         })
     }
 }
-
-#[cfg(test)]
-mod layout_property_execution;
-#[cfg(test)]
-mod layout_test_workers;
-#[cfg(test)]
-mod single_join_tests;
-#[cfg(test)]
-mod stage_layout_tests;

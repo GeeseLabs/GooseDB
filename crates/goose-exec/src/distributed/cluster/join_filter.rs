@@ -34,12 +34,12 @@ use crate::planner::properties::join_exprs_are_infallible;
 use crate::planner::properties::probe_columns;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum FilterKind {
+pub enum FilterKind {
     Equality,
     RangeBound(BinaryOp),
 }
 
-pub(super) fn all_slots(
+pub fn all_slots(
     probe: &PhysicalPlan,
     build: &PhysicalPlan,
     on: &[(Expr, Expr)],
@@ -99,7 +99,7 @@ fn compatible_bound_types(left_ty: &DataType, right_ty: &DataType) -> bool {
 /// Extracts top-level conjunctive residual inequalities `left_col <op> right_col`
 /// (`Lt`, `LtEq`, `Gt`, `GtEq`) over integer/date/timestamp columns when all join
 /// predicates are proven infallible.
-pub(super) fn residual_bounds(
+pub fn residual_bounds(
     left: &PhysicalPlan,
     right: &PhysicalPlan,
     on: &[(Expr, Expr)],
@@ -225,7 +225,7 @@ fn filtered_scan_rows(
 }
 
 /// A completed exchange can prune a grouped peer before its partial aggregate.
-pub(super) fn grouped_target(
+pub fn grouped_target(
     left: &mut PhysicalPlan,
     right: &mut PhysicalPlan,
     on: &[(Expr, Expr)],
@@ -511,7 +511,7 @@ pub(super) fn retain_selective_targets(
 
 /// The input which supplied the published values bounds their distinct count,
 /// even when joining a few probe rows produces many matching build keys.
-pub(super) fn key_source_exchange(plan: &PhysicalPlan, slot: usize) -> Option<u64> {
+pub fn key_source_exchange(plan: &PhysicalPlan, slot: usize) -> Option<u64> {
     let (source, _) =
         crate::planner::properties::filter_origin(plan, slot, LineageUse::ExchangeSource)?;
     match source {
@@ -520,11 +520,11 @@ pub(super) fn key_source_exchange(plan: &PhysicalPlan, slot: usize) -> Option<u6
     }
 }
 
-pub(super) struct ScanDomain {
+pub struct ScanDomain {
     min: i64,
     max: i64,
     mask: u64,
-    set: Option<goose_ir::ScanKeySet>,
+    pub set: Option<goose_ir::ScanKeySet>,
 }
 
 impl From<KeyRange> for ScanDomain {
@@ -546,7 +546,7 @@ const USELESS_BLOOM_KEY_FRACTION: f64 = 0.85;
 
 /// Estimated fraction of target rows a membership passes, and whether it is worth
 /// probing. `target_ndv` is the distinct count of the scanned column, when known.
-fn pass_rate(set: &goose_ir::ScanKeySet, target_ndv: Option<u64>) -> (f64, bool) {
+pub fn pass_rate(set: &goose_ir::ScanKeySet, target_ndv: Option<u64>) -> (f64, bool) {
     let ones: u64 = set.words.iter().map(|w| u64::from(w.count_ones())).sum();
     let bits = (set.words.len() as u64).saturating_mul(64).max(1);
     let span = set.max.abs_diff(set.base).saturating_add(1);
@@ -568,7 +568,7 @@ fn pass_rate(set: &goose_ir::ScanKeySet, target_ndv: Option<u64>) -> (f64, bool)
 }
 
 impl ScanDomain {
-    pub(super) fn attach_kind(
+    pub fn attach_kind(
         &self,
         spec: &mut TableScanSpec,
         slot: usize,
@@ -586,7 +586,7 @@ impl ScanDomain {
     /// Every published range remains conjunctive. A scan keeps at most one
     /// membership per column, the most selective on a collision, and the most
     /// selective ones within the exchange key and word limits.
-    pub(super) fn attach(
+    pub fn attach(
         &self,
         spec: &mut TableScanSpec,
         slot: usize,
@@ -627,7 +627,7 @@ impl ScanDomain {
     }
 }
 
-fn apply(spec: &mut TableScanSpec, slot: usize, min: i64, max: i64, mask: u64) {
+pub fn apply(spec: &mut TableScanSpec, slot: usize, min: i64, max: i64, mask: u64) {
     let field = spec.schema.field(slot);
     let column = col_ref(field);
     let val = |n| {
@@ -719,659 +719,4 @@ fn apply_range_bound(
         _ => return,
     };
     spec.filters.push(predicate);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn grouped_filter_uses_secondary_semijoin_key_only_through_safe_measures() {
-        use PhysicalPlan as P;
-        use goose_ir::Field;
-        use goose_ir::Schema;
-        use goose_ir::col;
-        use goose_vector::MemoryTableSource;
-        use goose_vector::RowVector;
-        use goose_vector::Vector;
-        let ints = |names: &[&str]| {
-            Schema::new(
-                names
-                    .iter()
-                    .map(|name| Field::new(*name, DataType::Int64, false))
-                    .collect(),
-            )
-        };
-        let raw = Schema::new(vec![
-            Field::new("a", DataType::Int64, false),
-            Field::new("b", DataType::Int64, false),
-            Field::new("m", DataType::Decimal(8, 2), false),
-        ]);
-        let cols = [
-            ScalarValue::Int64(1),
-            ScalarValue::Int64(2),
-            ScalarValue::Decimal128(3, 8, 2),
-        ]
-        .map(|v| Vector::new_constant(v, 128))
-        .to_vec();
-        let batch = RowVector::new(Arc::new(raw.clone()), cols).unwrap();
-        let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([(
-            "fact".to_owned(),
-            Arc::new(MemoryTableSource::new("fact", raw.clone(), vec![batch]))
-                as Arc<dyn TableSource>,
-        )]);
-        let exchange = |input: P| P::Exchange {
-            input: Box::new(input),
-            partitioning: Partitioning::Hash(vec![col("b")], 2),
-        };
-        let values = |names: &[&str]| {
-            Box::new(P::Values {
-                schema: ints(names),
-                rows: vec![vec![ScalarValue::Int64(1); names.len()]],
-            })
-        };
-        let mut left = exchange(P::HashJoin {
-            build_side: Default::default(),
-            left: values(&["u", "v"]),
-            right: values(&["id"]),
-            join_type: goose_ir::JoinType::LeftSemi,
-            on: vec![(col("v"), col("id"))],
-            null_equals_null: vec![],
-            filter: None,
-            schema: ints(&["u", "v"]),
-            output_projection: None,
-        });
-        let agg = goose_ir::sum(col_ref(raw.field(2)));
-        let schema = Schema::new(vec![
-            raw.field(0).clone(),
-            raw.field(1).clone(),
-            Field::new("total", agg.data_type(&raw).unwrap(), true),
-        ]);
-        let group = |input: P, mode| P::HashAgg {
-            default_key_positions: vec![],
-            default_groups: vec![],
-            input: Box::new(input),
-            group_exprs: vec![col("a"), col("b")],
-            aggr_exprs: vec![agg.clone()],
-            mode,
-            schema: schema.clone(),
-        };
-        let partial = group(
-            P::Scan {
-                spec: TableScanSpec::new("fact", raw.clone()),
-            },
-            crate::HashAggMode::Partial,
-        );
-        let final_group = group(exchange(partial), crate::HashAggMode::Final);
-        let projected = |precision| P::Project {
-            input: Box::new(final_group.clone()),
-            exprs: vec![
-                col("a"),
-                col("b"),
-                Expr::BinaryExpr {
-                    left: Box::new(col_ref(schema.field(2))),
-                    op: BinaryOp::Mul,
-                    right: Box::new(lit(ScalarValue::Decimal128(2, 1, 0))),
-                    data_type: DataType::Decimal(precision, 2),
-                },
-            ],
-            schema: Schema::new(vec![
-                raw.field(0).clone(),
-                raw.field(1).clone(),
-                Field::new("doubled", DataType::Decimal(precision, 2), true),
-            ]),
-        };
-        let keys = [(col("u"), col("a")), (col("v"), col("b"))];
-        let mut safe = projected(20);
-        let target = probe_columns(&mut safe, 1, true, true, &catalog);
-        assert_eq!(target.len(), 1);
-        assert_eq!((&*target[0].0.table_name, target[0].1), ("fact", 1));
-        assert!(probe_columns(&mut safe, 2, true, true, &catalog).is_empty());
-        assert!(probe_columns(&mut projected(4), 1, true, true, &catalog).is_empty());
-        let selected = grouped_target(&mut left, &mut safe, &keys, &[], &catalog).unwrap();
-        assert_eq!((selected.keys[0].slot, selected.targets[0].column), (1, 1));
-        assert!(selected.observed_limit.is_none());
-        let PhysicalPlan::Exchange { input, .. } = &mut left else {
-            unreachable!()
-        };
-        let PhysicalPlan::HashJoin { right, .. } = input.as_mut() else {
-            unreachable!()
-        };
-        let mut spec = TableScanSpec::new("dim", ints(&["id"]));
-        spec.filters
-            .push(binary(col("id"), BinaryOp::Gt, lit(ScalarValue::Int64(0))));
-        **right = PhysicalPlan::Exchange {
-            partitioning: Partitioning::Broadcast,
-            input: Box::new(PhysicalPlan::Scan { spec }),
-        };
-        let observed = grouped_target(&mut left, &mut safe, &keys, &[], &catalog).unwrap();
-        assert_eq!(observed.observed_limit, Some(16.));
-        assert_eq!(observed.keys[0].slot, 1);
-        assert!(grouped_target(&mut left, &mut safe, &keys, &[false, true], &catalog).is_none());
-        assert!(grouped_target(&mut left, &mut projected(4), &keys, &[], &catalog).is_none());
-    }
-
-    #[test]
-    fn membership_follows_projected_build_keys_to_their_completed_source() {
-        use goose_ir::Field;
-        use goose_ir::JoinType;
-        use goose_ir::Schema;
-        use goose_ir::col;
-        use goose_ir::lit;
-        let schema = |names: &[&str]| {
-            Schema::new(
-                names
-                    .iter()
-                    .map(|name| Field::new(*name, DataType::Int64, false))
-                    .collect(),
-            )
-        };
-        let source = |id, names: &[&str]| {
-            Box::new(PhysicalPlan::ExchangeSource {
-                exchange_id: id,
-                schema: schema(names),
-                estimated_base_rows: None,
-                has_filter_or_reduction: false,
-            })
-        };
-        let join = PhysicalPlan::HashJoin {
-            build_side: Default::default(),
-            left: source(10, &["probe_join", "probe_key"]),
-            right: source(20, &["build_key", "build_join"]),
-            join_type: JoinType::Inner,
-            on: vec![(col("probe_join"), col("build_join"))],
-            null_equals_null: vec![],
-            filter: None,
-            output_projection: Some((vec![1], vec![0])),
-            schema: schema(&["probe_key", "build_key"]),
-        };
-        let projected = PhysicalPlan::Project {
-            input: Box::new(PhysicalPlan::Filter {
-                input: Box::new(join),
-                predicate: lit(true),
-            }),
-            exprs: vec![
-                col("build_key").alias("published"),
-                col("probe_key"),
-                lit(42i64),
-            ],
-            schema: schema(&["published", "probe_key", "computed"]),
-        };
-        assert_eq!(key_source_exchange(&projected, 0), Some(20));
-        assert_eq!(key_source_exchange(&projected, 1), Some(10));
-        assert_eq!(key_source_exchange(&projected, 2), None);
-        let grouped = PhysicalPlan::HashAgg {
-            input: source(30, &["raw"]),
-            group_exprs: vec![col("raw")],
-            aggr_exprs: vec![goose_ir::count(col("raw"))],
-            default_groups: vec![],
-            default_key_positions: vec![],
-            mode: crate::HashAggMode::Final,
-            schema: schema(&["group", "count"]),
-        };
-        let ordered = PhysicalPlan::Sort {
-            input: Box::new(PhysicalPlan::Distinct {
-                input: Box::new(grouped),
-                partial: false,
-            }),
-            exprs: vec![],
-        };
-        assert_eq!(key_source_exchange(&ordered, 0), Some(30));
-        assert_eq!(key_source_exchange(&ordered, 1), None);
-    }
-
-    fn int_schema(names: &[&str]) -> goose_ir::Schema {
-        goose_ir::Schema::new(
-            names
-                .iter()
-                .map(|n| goose_ir::Field::new(*n, DataType::Int64, true))
-                .collect(),
-        )
-    }
-
-    /// A table that reports per-column distinct counts and no rows.
-    struct DistinctCounts {
-        inner: goose_vector::MemoryTableSource,
-        ndv: HashMap<&'static str, u64>,
-    }
-
-    impl TableSource for DistinctCounts {
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
-        fn name(&self) -> &str {
-            self.inner.name()
-        }
-        fn schema(&self) -> &goose_ir::Schema {
-            self.inner.schema()
-        }
-        fn estimated_size_bytes(&self) -> Option<u64> {
-            self.inner.estimated_size_bytes()
-        }
-        fn estimated_distinct_count(&self, column: &str) -> Option<u64> {
-            self.ndv.get(column).copied()
-        }
-        fn plan_morsels(
-            &self,
-            projection: Option<&[usize]>,
-            filters: &[Expr],
-            size: usize,
-        ) -> exn::Result<
-            (Vec<goose_vector::IoMorsel>, goose_vector::ScanPlanStats),
-            goose_vector::IoError,
-        > {
-            self.inner.plan_morsels(projection, filters, size)
-        }
-        fn read_morsel(
-            &self,
-            morsel: &goose_vector::IoMorsel,
-            size: usize,
-        ) -> exn::Result<Vec<goose_vector::RowVector>, goose_vector::IoError> {
-            self.inner.read_morsel(morsel, size)
-        }
-    }
-
-    fn catalog_with(
-        table: &str,
-        schema: &goose_ir::Schema,
-        ndv: &[(&'static str, u64)],
-    ) -> HashMap<String, Arc<dyn TableSource>> {
-        let source = DistinctCounts {
-            inner: goose_vector::MemoryTableSource::new(table, schema.clone(), vec![]),
-            ndv: ndv.iter().copied().collect(),
-        };
-        HashMap::from([(table.to_owned(), Arc::new(source) as Arc<dyn TableSource>)])
-    }
-
-    /// A Bloom summary of `keys` in a ring of `words`, as a shared producer Bloom.
-    fn bloom_domain(words: usize, keys: impl Iterator<Item = i64>) -> ScanDomain {
-        let mut range = KeyRange {
-            words: vec![0; words],
-            is_bloom: true,
-            ..Default::default()
-        };
-        keys.for_each(|k| range.insert(k, None));
-        let domain = ScanDomain::from(range);
-        assert!(domain.set.as_ref().is_some_and(|set| set.is_bloom));
-        domain
-    }
-
-    fn occupancy(set: &goose_ir::ScanKeySet) -> f64 {
-        let ones: u64 = set.words.iter().map(|w| u64::from(w.count_ones())).sum();
-        ones as f64 / (set.words.len() * 64) as f64
-    }
-
-    #[test]
-    fn colliding_memberships_keep_the_sparser_observed_domain_in_both_orders() {
-        let mut sparse = KeyRange {
-            words: vec![0; 4],
-            ..Default::default()
-        };
-        let mut dense = sparse.clone();
-        for k in [0, 127] {
-            sparse.insert(k, None);
-        }
-        for k in (0..128).step_by(3) {
-            dense.insert(k, None);
-        }
-        let domains = [ScanDomain::from(sparse), ScanDomain::from(dense)];
-        assert!(domains.iter().all(|d| d.set.is_some()));
-        let schema = int_schema(&["a", "b"]);
-        let none = HashMap::new();
-        for order in [[0, 1], [1, 0]] {
-            // Different columns keep one membership each.
-            let mut spec = TableScanSpec::new("t", schema.clone());
-            for i in order {
-                domains[i].attach(&mut spec, i, &none);
-            }
-            let mut slots: Vec<_> = spec.key_sets.iter().map(|set| set.slot).collect();
-            slots.sort_unstable();
-            assert_eq!(slots, [0, 1]);
-            assert!(spec.filters.iter().any(|f| f.to_string().contains("a")));
-            assert!(spec.filters.iter().any(|f| f.to_string().contains("b")));
-            // One column keeps the sparser membership.
-            let mut spec = TableScanSpec::new("t", schema.clone());
-            for i in order {
-                domains[i].attach(&mut spec, 1, &none);
-            }
-            assert_eq!(spec.key_sets.len(), 1);
-            assert_eq!(spec.key_sets[0].slot, 1);
-            assert_eq!(
-                spec.key_sets[0].words,
-                domains[0].set.as_ref().unwrap().words
-            );
-        }
-    }
-
-    #[test]
-    fn a_selective_bloom_survives_an_unselective_one_on_another_key() {
-        // A filtered dimension keeps 5% of a 2M-value part key, while its supplier
-        // key covers 90% of a 10K-value domain in a sparser ring.
-        let schema = int_schema(&["partkey", "suppkey"]);
-        let catalog = catalog_with(
-            "lineitem",
-            &schema,
-            &[("partkey", 2_000_000), ("suppkey", 10_000)],
-        );
-        let part = bloom_domain(1 << 14, (0..100_000).map(|i| i * 20 + 3));
-        let supp = bloom_domain(1 << 12, (0..9_000).map(|i| i + 1));
-        let (part_set, supp_set) = (part.set.as_ref().unwrap(), supp.set.as_ref().unwrap());
-        // Raw occupancy alone would prefer the unselective supplier membership.
-        assert!(occupancy(supp_set) < occupancy(part_set));
-        let (part_rate, part_useful) = pass_rate(part_set, Some(2_000_000));
-        let (supp_rate, supp_useful) = pass_rate(supp_set, Some(10_000));
-        assert!(part_useful && part_rate < 0.06, "{part_rate}");
-        assert!(!supp_useful && supp_rate > 0.85, "{supp_rate}");
-        for first_part in [true, false] {
-            let mut spec = TableScanSpec::new("lineitem", schema.clone());
-            let order = if first_part {
-                [(&part, 0), (&supp, 1)]
-            } else {
-                [(&supp, 1), (&part, 0)]
-            };
-            for (domain, slot) in order {
-                domain.attach(&mut spec, slot, &catalog);
-            }
-            assert_eq!(spec.key_sets.len(), 1);
-            assert_eq!(spec.key_sets[0].slot, 0);
-            assert_eq!(spec.key_sets[0].words, part_set.words);
-            // Both committed ranges still apply.
-            assert!(
-                spec.filters
-                    .iter()
-                    .any(|f| f.to_string().contains("partkey"))
-            );
-            assert!(
-                spec.filters
-                    .iter()
-                    .any(|f| f.to_string().contains("suppkey"))
-            );
-        }
-    }
-
-    #[test]
-    fn selective_blooms_on_two_columns_both_filter_the_scan() {
-        let schema = int_schema(&["a", "b"]);
-        let catalog = catalog_with("t", &schema, &[("a", 1_000_000), ("b", 1_000_000)]);
-        let a = bloom_domain(1 << 13, (0..20_000).map(|i| i * 50));
-        let b = bloom_domain(1 << 13, (0..20_000).map(|i| i * 50 + 25));
-        let mut spec = TableScanSpec::new("t", schema.clone());
-        a.attach(&mut spec, 0, &catalog);
-        b.attach(&mut spec, 1, &catalog);
-        assert_eq!(spec.key_sets.len(), 2);
-        let filters: Vec<_> = spec
-            .key_sets
-            .iter()
-            .map(|set| {
-                (
-                    set.slot,
-                    goose_vector::RuntimeFilter::from_exchange_keys(schema.field(set.slot), set),
-                )
-            })
-            .collect();
-        // Rows matching both keys, either key alone, or neither.
-        let rows: [(i64, i64); 4] = [(500, 525), (500, 7), (11, 525), (13, 17)];
-        let column = |pick: fn(&(i64, i64)) -> i64| {
-            goose_vector::Vector::from_scalars(
-                &DataType::Int64,
-                &rows
-                    .iter()
-                    .map(|r| ScalarValue::Int64(pick(r)))
-                    .collect::<Vec<_>>(),
-            )
-            .unwrap()
-        };
-        let columns = [column(|r| r.0), column(|r| r.1)];
-        let mut selection = None;
-        for (slot, rf) in &filters {
-            selection = Some(rf.eval_on_vector(&columns[*slot], selection.as_ref()));
-        }
-        let selection = selection.unwrap();
-        assert_eq!(selection.active_count(), 1);
-        assert!(selection.iter_selected().eq([0]));
-    }
-
-    #[test]
-    fn scan_memberships_keep_the_most_selective_within_the_key_limit() {
-        let names: Vec<String> = (0..=KeyRange::MAX_FILTER_KEYS)
-            .map(|i| format!("c{i}"))
-            .collect();
-        let schema = int_schema(&names.iter().map(String::as_str).collect::<Vec<_>>());
-        let none = HashMap::new();
-        let mut spec = TableScanSpec::new("t", schema);
-        // Column i keeps i + 1 of every 64 values; the last is the densest.
-        for slot in 0..=KeyRange::MAX_FILTER_KEYS {
-            let mut range = KeyRange {
-                words: vec![0; 16],
-                ..Default::default()
-            };
-            (0..1_024)
-                .filter(|k| k % 64 <= slot as i64)
-                .for_each(|k| range.insert(k, None));
-            ScanDomain::from(range).attach(&mut spec, slot, &none);
-        }
-        let mut slots: Vec<_> = spec.key_sets.iter().map(|set| set.slot).collect();
-        slots.sort_unstable();
-        assert_eq!(slots, (0..KeyRange::MAX_FILTER_KEYS).collect::<Vec<_>>());
-    }
-
-    #[test]
-    fn committed_domains_merge_exact_windows_and_hash_wide_keys_within_budget() {
-        let summarize = |keys: &[i64], admitted: bool| {
-            let mut range = KeyRange::default();
-            if admitted {
-                range.words = vec![0; 1 << 12];
-            }
-            for &x in keys {
-                range.insert(x, None);
-            }
-            range
-        };
-        let original = summarize(&[-65, -1, 0], true);
-        let mut merged = original.clone();
-        merged.merge(summarize(&[0, 64, 130], true), None);
-        let set = merged.into_scan_set(1).unwrap();
-        let decode = (set.base..=set.max)
-            .filter(|&n| {
-                let offset = (n - set.base) as usize;
-                set.words[offset / 64] & (1 << (offset % 64)) != 0
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(decode, [-65, -1, 0, 64, 130]);
-        let mut partial = original.clone();
-        partial.merge(summarize(&[5], false), None);
-        assert!(partial.into_scan_set(0).is_none());
-        let mut denied = original.clone();
-        denied.insert(i64::MAX, Some(&crate::MemoryPool::new(1024)));
-        assert!(denied.into_scan_set(0).is_none());
-        let mut wide = original;
-        wide.merge(summarize(&[i64::MIN, i64::MAX], true), None);
-        let set = wide.into_scan_set(0).unwrap();
-        let bits = goose_vector::BloomFilter::from_blocks(set.words);
-        for key in [i64::MIN, -65, -1, 0, i64::MAX] {
-            assert!(bits.might_contain_hash(goose_ir::hash::hash_u64(key as u64)));
-        }
-        assert!(!bits.might_contain_hash(goose_ir::hash::hash_u64(1)));
-    }
-
-    #[test]
-    fn all_slots_and_residual_bounds_extract_multi_key_and_cast_inequality() {
-        use goose_ir::Field;
-        use goose_ir::Schema;
-        use goose_ir::col;
-        let left_schema = Schema::new(vec![
-            Field::new("inv_item_sk", DataType::Int32, false),
-            Field::new("inv_date_sk", DataType::Int32, false),
-            Field::new("inv_qty", DataType::Int32, true),
-            Field::new("shared_col", DataType::Int32, false),
-        ]);
-        let right_schema = Schema::new(vec![
-            Field::new("cs_item_sk", DataType::Int32, false),
-            Field::new("d_date_sk", DataType::Int32, false),
-            Field::new("cs_qty", DataType::Int64, true),
-            Field::new("shared_col", DataType::Int32, false),
-        ]);
-        let left = PhysicalPlan::EmptyRelation {
-            produce_one_row: false,
-            schema: left_schema,
-        };
-        let right = PhysicalPlan::EmptyRelation {
-            produce_one_row: false,
-            schema: right_schema,
-        };
-        let on = vec![
-            (col("inv_item_sk"), col("cs_item_sk")),
-            (col("inv_date_sk"), col("d_date_sk")),
-        ];
-        assert_eq!(all_slots(&left, &right, &on, &[]), vec![(0, 0), (1, 1)]);
-
-        // `CAST(inv_qty AS Int64) < cs_qty` and flipped `cs_qty >= CAST(inv_qty AS Int64)`
-        let cast_inv = Expr::Cast {
-            expr: Box::new(col("inv_qty")),
-            data_type: DataType::Int64,
-        };
-        let filter = binary(
-            binary(cast_inv.clone(), BinaryOp::Lt, col("cs_qty")),
-            BinaryOp::And,
-            binary(col("cs_qty"), BinaryOp::GtEq, cast_inv.clone()),
-        );
-        assert_eq!(
-            residual_bounds(&left, &right, &on, Some(&filter)),
-            vec![(2, 2, BinaryOp::Lt), (2, 2, BinaryOp::LtEq)]
-        );
-
-        // Ambiguous column name present on both sides is skipped.
-        let ambiguous = binary(col("shared_col"), BinaryOp::Lt, col("cs_qty"));
-        assert!(residual_bounds(&left, &right, &on, Some(&ambiguous)).is_empty());
-
-        // Cross-side shadowing by a non-whitelisted type (Int16 on left shadows Int32 on right)
-        // must NOT misbind `x` to the right side.
-        let shadow_left = PhysicalPlan::EmptyRelation {
-            produce_one_row: false,
-            schema: Schema::new(vec![
-                Field::new("a", DataType::Int32, false),
-                Field::new("x", DataType::Int16, false),
-            ]),
-        };
-        let shadow_right = PhysicalPlan::EmptyRelation {
-            produce_one_row: false,
-            schema: Schema::new(vec![
-                Field::new("x", DataType::Int32, false),
-                Field::new("k", DataType::Int32, false),
-            ]),
-        };
-        let shadow_filter = binary(
-            col("a"),
-            BinaryOp::Lt,
-            Expr::Cast {
-                expr: Box::new(col("x")),
-                data_type: DataType::Int32,
-            },
-        );
-        assert!(residual_bounds(&shadow_left, &shadow_right, &[], Some(&shadow_filter)).is_empty());
-
-        // Duplicate column name on left shadowing a single right column must also be skipped.
-        let dup_left = PhysicalPlan::EmptyRelation {
-            produce_one_row: false,
-            schema: Schema::new(vec![
-                Field::new("a", DataType::Int32, false),
-                Field::new("x", DataType::Int32, false),
-                Field::new("x", DataType::Int32, false),
-            ]),
-        };
-        let dup_filter = binary(col("a"), BinaryOp::Lt, col("x"));
-        assert!(residual_bounds(&dup_left, &shadow_right, &[], Some(&dup_filter)).is_empty());
-
-        // Fallible residual filter (division) disables residual bound extraction.
-        let fallible = binary(
-            binary(cast_inv, BinaryOp::Lt, col("cs_qty")),
-            BinaryOp::And,
-            binary(
-                binary(lit(ScalarValue::Int64(10)), BinaryOp::Div, col("cs_qty")),
-                BinaryOp::Gt,
-                lit(ScalarValue::Int64(0)),
-            ),
-        );
-        assert!(residual_bounds(&left, &right, &on, Some(&fallible)).is_empty());
-    }
-
-    #[test]
-    fn range_bound_attachment_handles_empty_overflow_and_tautology() {
-        use goose_ir::Field;
-        use goose_ir::Schema;
-        let schema = Schema::new(vec![
-            Field::new("q32", DataType::Int32, true),
-            Field::new("q64", DataType::Int64, true),
-        ]);
-        let none = HashMap::new();
-        let domain_of = |vals: &[i64]| {
-            let mut r = KeyRange::default();
-            for &v in vals {
-                r.insert(v, None);
-            }
-            ScanDomain::from(r)
-        };
-
-        // Empty / all-NULL build -> lit(false).
-        let mut spec = TableScanSpec::new("inv", schema.clone());
-        domain_of(&[]).attach_kind(&mut spec, 0, FilterKind::RangeBound(BinaryOp::Lt), &none);
-        assert_eq!(spec.filters, vec![lit(false)]);
-
-        // Int32 probe `< max(100i64)` -> `q32 <= 99i32`.
-        let mut spec = TableScanSpec::new("inv", schema.clone());
-        domain_of(&[10, 100]).attach_kind(
-            &mut spec,
-            0,
-            FilterKind::RangeBound(BinaryOp::Lt),
-            &none,
-        );
-        assert_eq!(
-            spec.filters,
-            vec![binary(
-                col_ref(schema.field(0)),
-                BinaryOp::LtEq,
-                lit(ScalarValue::Int32(99))
-            )]
-        );
-
-        // Int32 probe `< i32::MIN` -> impossible -> lit(false).
-        let mut spec = TableScanSpec::new("inv", schema.clone());
-        domain_of(&[i64::from(i32::MIN)]).attach_kind(
-            &mut spec,
-            0,
-            FilterKind::RangeBound(BinaryOp::Lt),
-            &none,
-        );
-        assert_eq!(spec.filters, vec![lit(false)]);
-
-        // Int32 probe `< (i32::MAX as i64) + 1` -> tautology -> no filter added.
-        let mut spec = TableScanSpec::new("inv", schema.clone());
-        domain_of(&[i64::from(i32::MAX) + 1]).attach_kind(
-            &mut spec,
-            0,
-            FilterKind::RangeBound(BinaryOp::Lt),
-            &none,
-        );
-        assert!(spec.filters.is_empty());
-
-        // Int64 probe `> i64::MAX` -> impossible -> lit(false) without overflow.
-        let mut spec = TableScanSpec::new("inv", schema.clone());
-        domain_of(&[i64::MAX]).attach_kind(
-            &mut spec,
-            1,
-            FilterKind::RangeBound(BinaryOp::Gt),
-            &none,
-        );
-        assert_eq!(spec.filters, vec![lit(false)]);
-
-        // Int64 probe `>= i64::MIN` -> tautology -> no filter added.
-        let mut spec = TableScanSpec::new("inv", schema.clone());
-        domain_of(&[i64::MIN]).attach_kind(
-            &mut spec,
-            1,
-            FilterKind::RangeBound(BinaryOp::GtEq),
-            &none,
-        );
-        assert!(spec.filters.is_empty());
-    }
 }

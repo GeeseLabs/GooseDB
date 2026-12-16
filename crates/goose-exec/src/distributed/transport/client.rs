@@ -189,15 +189,15 @@ fn authenticate_stream(
 }
 
 #[derive(Clone, Default)]
-pub(super) struct ConnectionScope {
+pub struct ConnectionScope {
     credit: Option<u64>,
     lane: RpcLane,
     auth: Option<RpcAuthToken>,
 }
 
 impl ConnectionScope {
-    #[cfg(test)]
-    pub(super) fn current(credit: Option<u64>) -> Self {
+    #[cfg(feature = "test-utils")]
+    pub fn current(credit: Option<u64>) -> Self {
         Self::current_lane(credit, RpcLane::Control)
     }
 
@@ -218,7 +218,7 @@ impl ConnectionScope {
     }
 }
 
-pub(super) struct PooledStream {
+pub struct PooledStream {
     pub(super) stream: TcpStream,
     pub(super) timeouts: TimeoutCache,
 }
@@ -237,14 +237,14 @@ impl std::ops::DerefMut for PooledStream {
     }
 }
 
-pub(super) type IdleEntry<T> = (String, ConnectionScope, Instant, T);
+pub type IdleEntry<T> = (String, ConnectionScope, Instant, T);
 type IdleConnection = IdleEntry<PooledStream>;
 
 /// Idle keep-alive sockets retained for one peer in a small cluster.
-pub(super) const MAX_IDLE_PER_PEER: usize = 8;
+pub const MAX_IDLE_PER_PEER: usize = 8;
 /// Fallback total idle budget across peers and authentication scopes when `RLIMIT_NOFILE` is
 /// unavailable.
-pub(super) const MAX_IDLE_CONNECTIONS: usize = 256;
+pub const MAX_IDLE_CONNECTIONS: usize = 256;
 
 fn max_idle_connections() -> usize {
     goose_ir::GlobalContext::current()
@@ -252,9 +252,9 @@ fn max_idle_connections() -> usize {
         .map_or(MAX_IDLE_CONNECTIONS, |limit| (limit / 4).clamp(16, 1024))
 }
 /// An idle socket older than this is closed rather than reused.
-pub(super) const IDLE_CONNECTION_TTL: Duration = Duration::from_secs(30);
+pub const IDLE_CONNECTION_TTL: Duration = Duration::from_secs(30);
 
-pub(super) fn retain_idle<T>(
+pub fn retain_idle<T>(
     idle: &mut Vec<IdleEntry<T>>,
     addr: &str,
     scope: ConnectionScope,
@@ -317,7 +317,7 @@ pub(super) fn retain_idle<T>(
 pub(crate) type TunnelCreditHandler = Arc<dyn Fn(WireMessage) -> WireMessage + Send + Sync>;
 
 #[derive(Default)]
-pub(crate) struct ConnectionPool {
+pub struct ConnectionPool {
     idle: Mutex<Vec<IdleConnection>>,
     tunnels: RwLock<HashMap<String, Arc<super::tunnel::TunnelSession>>>,
     credit_handlers: RwLock<HashMap<u64, TunnelCreditHandler>>,
@@ -365,8 +365,8 @@ impl ConnectionPool {
             None => WireMessage::error(goose_ir::ErrorCode::Cancelled, "Scan budget is closed"),
         }
     }
-    #[cfg(test)]
-    pub(super) fn checkout(
+    #[cfg(feature = "test-utils")]
+    pub fn checkout(
         &self,
         addr: &str,
         scope: &ConnectionScope,
@@ -375,7 +375,7 @@ impl ConnectionPool {
     }
 
     /// Checks out a connection, connecting and authenticating a fresh one before `deadline`.
-    #[cfg(test)]
+    #[cfg(feature = "test-utils")]
     pub(super) fn checkout_before(
         &self,
         addr: &str,
@@ -452,7 +452,7 @@ impl ConnectionPool {
         Ok(PooledStream { stream, timeouts })
     }
 
-    pub(super) fn send_request(
+    pub fn send_request(
         &self,
         addr: &str,
         scope: &ConnectionScope,
@@ -486,7 +486,7 @@ impl ConnectionPool {
         })
     }
 
-    pub(super) fn release(&self, addr: &str, scope: ConnectionScope, stream: PooledStream) {
+    pub fn release(&self, addr: &str, scope: ConnectionScope, stream: PooledStream) {
         let now = Instant::now();
         retain_idle(&mut self.idle.lock(), addr, scope, now, stream);
     }
@@ -508,7 +508,7 @@ pub(super) fn prefix_worker_error(addr: &str, err: Exn<DistributedError>) -> Exn
     err.raise(DistributedError::new(code, msg))
 }
 
-pub(in super::super) fn unwrap_rpc_response(
+pub fn unwrap_rpc_response(
     addr: &str,
     resp: WireMessage,
 ) -> exn::Result<WireMessage, DistributedError> {
@@ -664,7 +664,7 @@ pub fn send_rpc_typed(addr: &str, msg: &WireMessage) -> exn::Result<WireMessage,
     send_rpc_typed_with_pool(addr, msg, None)
 }
 
-pub(in super::super) fn send_rpc_typed_in_pool(
+pub fn send_rpc_typed_in_pool(
     addr: &str,
     msg: &WireMessage,
     receive_pool: &Arc<crate::MemoryPool>,
@@ -707,7 +707,7 @@ fn send_rpc_typed_with_pool(
 }
 
 /// How long a caller waits for the reply to `msg` before the query deadline caps it.
-pub(super) fn reply_timeout(msg: &WireMessage) -> Duration {
+pub fn reply_timeout(msg: &WireMessage) -> Duration {
     match msg {
         WireMessage::RunStage { .. } | WireMessage::RunSinkStage { .. } => msg
             .stage_deadline()
@@ -723,13 +723,13 @@ pub(super) fn reply_timeout(msg: &WireMessage) -> Duration {
 }
 
 /// How long writing the request `msg` may take.
-pub(super) fn request_write_timeout(_msg: &WireMessage) -> Duration {
+pub fn request_write_timeout(_msg: &WireMessage) -> Duration {
     FRAME_TIMEOUT
 }
 
 /// The time left before `deadline`, capped by the query deadline. None left fails at once
 /// as a timeout rather than starting a wait that cannot finish.
-pub(super) fn remaining_before(
+pub fn remaining_before(
     deadline: Instant,
     context: &str,
 ) -> exn::Result<Duration, DistributedError> {
@@ -850,7 +850,7 @@ impl ShuffleChunkFetcher for DataLaneShuffleFetcher {
     }
 }
 
-pub(in super::super) fn send_scan_charge(
+pub fn send_scan_charge(
     endpoint: &ScanCreditEndpoint,
     msg: &WireMessage,
 ) -> exn::Result<u64, DistributedError> {
@@ -874,7 +874,7 @@ pub(in super::super) fn read_static_progress(
     )
 }
 
-pub(in super::super) fn send_result_stage(
+pub fn send_result_stage(
     addr: &str,
     msg: &WireMessage,
     output: &crate::engine::RootOutput,

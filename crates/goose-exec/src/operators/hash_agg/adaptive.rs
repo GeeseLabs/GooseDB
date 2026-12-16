@@ -606,7 +606,7 @@ impl DriverAggState {
         }
     }
 
-    pub(crate) fn has_groups(&self) -> bool {
+    pub fn has_groups(&self) -> bool {
         match self {
             Self::Global { has_rows, .. } => *has_rows,
             Self::Radix(s) => s.has_groups(),
@@ -614,7 +614,7 @@ impl DriverAggState {
         }
     }
 
-    pub(crate) fn for_each_batch(
+    pub fn for_each_batch(
         self,
         exec: &HashAggExec,
         schema: &Arc<Schema>,

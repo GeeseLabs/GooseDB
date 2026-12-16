@@ -108,7 +108,7 @@ impl<'a> FusedNotInPlan<'a> {
 
 // Equality membership survives an injective widening. Reverse/union propagation
 // still requires an identical physical type because those paths reuse a built filter.
-fn equality_column(expr: &Expr, schema: &Schema) -> Option<usize> {
+pub fn equality_column(expr: &Expr, schema: &Schema) -> Option<usize> {
     match expr {
         Expr::Alias { expr, .. } => equality_column(expr, schema),
         Expr::Cast { expr, data_type } => {
@@ -135,7 +135,7 @@ pub(crate) struct ResidualBoundSpec {
 }
 
 #[derive(Default)]
-pub(crate) struct JoinFilterSpec {
+pub struct JoinFilterSpec {
     pub(crate) grouped: bool,
     pub(crate) rev_idx: usize,
     pub(crate) keys: Vec<(usize, String)>,
@@ -224,15 +224,15 @@ fn collect_residual_bounds(
     }
 }
 
-pub(crate) struct GroupedColumns {
-    pub(crate) names: HashMap<String, String>,
+pub struct GroupedColumns {
+    pub names: HashMap<String, String>,
     // Maximum absolute coefficient and scale, indexed by aggregate output slot.
-    decimal_bounds: HashMap<usize, NumericBound>,
+    pub decimal_bounds: HashMap<usize, NumericBound>,
 }
 
 /// Route advisory membership on a group key to the same raw column. Filtering
 /// whole groups commutes with aggregation; filtering their measures does not.
-pub(crate) fn grouped_columns(
+pub fn grouped_columns(
     plan: &PhysicalPlan,
     catalog: &HashMap<String, Arc<dyn TableSource>>,
 ) -> Option<GroupedColumns> {
@@ -241,7 +241,7 @@ pub(crate) fn grouped_columns(
 
 /// A published equality domain may restrict a complete group only after proving
 /// that dropping every other group cannot suppress a projection or aggregate error.
-pub(crate) fn published_group_key(
+pub fn published_group_key(
     plan: &PhysicalPlan,
     slot: usize,
     catalog: &HashMap<String, Arc<dyn TableSource>>,
@@ -477,7 +477,7 @@ fn safe_group_project(exprs: &[Expr], schema: &Schema, bounds: Option<&GroupedCo
     exprs.iter().all(|e| safe_group_expr(e, schema, bounds))
 }
 
-fn safe_group_expr(e: &Expr, schema: &Schema, bounds: Option<&GroupedColumns>) -> bool {
+pub fn safe_group_expr(e: &Expr, schema: &Schema, bounds: Option<&GroupedColumns>) -> bool {
     let lookup = |i: usize| bounds.and_then(|g| g.decimal_bounds.get(&i).copied());
     e.is_infallible_with(
         Some(schema),
@@ -730,7 +730,7 @@ pub(crate) fn preceding_build_key<'a>(
 /// A sibling build consumes advisory filters in the scan's namespace or, for
 /// a grouped source, in the aggregate's own group-key namespace. Trace aliases
 /// above the group without pushing a restriction past a fallible expression.
-pub(crate) fn sibling_column(
+pub fn sibling_column(
     mut plan: &PhysicalPlan,
     mut slot: usize,
     catalog: &HashMap<String, Arc<dyn TableSource>>,
@@ -776,7 +776,7 @@ pub(crate) fn sibling_column(
 /// restricts. Follow the same probe spine the pipeline decomposes; an inner
 /// join's build column crosses to its equal, identically typed probe key.
 /// A grouped source accepts the filter in its own group-key namespace.
-pub(crate) fn membership_target_column(
+pub fn membership_target_column(
     mut plan: &PhysicalPlan,
     mut slot: usize,
     catalog: &HashMap<String, Arc<dyn TableSource>>,
@@ -869,7 +869,7 @@ pub(crate) fn origin(plan: &PhysicalPlan, slot: usize) -> Option<(&PhysicalPlan,
         .map(|(source, field)| (source, field.name.clone()))
 }
 
-fn destination(plan: &PhysicalPlan, slot: usize) -> Option<String> {
+pub fn destination(plan: &PhysicalPlan, slot: usize) -> Option<String> {
     filter_origin(plan, slot, LineageUse::Filter).map(|(_, field)| field.name.clone())
 }
 
@@ -891,295 +891,4 @@ pub(crate) fn union_filters(
             Some(rf)
         })
         .collect::<Vec<_>>()
-}
-
-#[cfg(test)]
-mod tests {
-    use goose_ir::Field;
-    use goose_ir::ScalarValue;
-    use goose_ir::TableScanSpec;
-    use goose_ir::col;
-    use goose_vector::RowVector;
-    use goose_vector::Vector;
-
-    use super::*;
-    #[test]
-    fn integer_group_sums_use_the_full_source_bound() {
-        for (input, out, rows) in [
-            (DataType::Int32, DataType::Int64, 1 << 32),
-            (DataType::Int64, DataType::Int64, 1),
-            (DataType::UInt32, DataType::UInt64, 1 + (1 << 32)),
-            (DataType::UInt64, DataType::UInt64, 1),
-        ] {
-            assert!(sum_bound(&input, &out, rows).is_some());
-            assert!(sum_bound(&input, &out, rows + 1).is_none());
-        }
-    }
-
-    #[test]
-    fn grouped_decimal_projections_preserve_intermediate_overflow() {
-        let ty = DataType::Decimal(38, 2);
-        let schema = Schema::new(vec![Field::new("quantity", ty.clone(), true)]);
-        let sum = goose_ir::col_typed(None, "quantity", ty.clone());
-        let half = Expr::Literal(ScalarValue::Decimal128(-5, 1, 1));
-        let times_half = sum * half;
-        let bound = sum_bound(&DataType::Decimal(15, 2), &ty, 6_000_000).unwrap();
-        let NumericBound::Decimal(max_abs, _) = bound else {
-            unreachable!()
-        };
-        let decimal_expr_bound =
-            |expr: &Expr, schema: &Schema, bounds: &HashMap<usize, NumericBound>| {
-                goose_ir::properties::expr_numeric_bound(expr, schema, true, &|i| {
-                    bounds.get(&i).copied()
-                })
-            };
-        let bounds = HashMap::from([(0, bound)]);
-        assert_eq!(
-            decimal_expr_bound(&times_half, &schema, &bounds),
-            Some(NumericBound::Decimal(max_abs * 5, 3))
-        );
-        assert!(decimal_expr_bound(&times_half, &schema, &HashMap::new()).is_none());
-
-        let almost_full = sum_bound(&ty, &ty, 1).unwrap();
-        assert!(sum_bound(&ty, &ty, 2).is_none());
-        let compare =
-            goose_ir::col_typed(None, "quantity", DataType::Decimal(38, 2)).gt(times_half.clone());
-        let groups = |bound| GroupedColumns {
-            names: HashMap::new(),
-            decimal_bounds: HashMap::from([(0, bound)]),
-        };
-        assert!(safe_group_expr(&compare, &schema, Some(&groups(bound))));
-        assert!(!safe_group_expr(
-            &compare,
-            &schema,
-            Some(&groups(almost_full))
-        ));
-        assert!(!safe_group_expr(&compare, &schema, None));
-        // A zero result is no guarantee: the inner product can overflow first.
-        let times_zero = times_half * Expr::Literal(ScalarValue::Decimal128(0, 1, 0));
-        assert!(
-            decimal_expr_bound(&times_zero, &schema, &HashMap::from([(0, almost_full)])).is_none()
-        );
-    }
-
-    #[test]
-    fn grouped_decimal_sum_uses_scan_bound_through_total_filters_and_projections() {
-        let ty = DataType::Decimal(15, 2);
-        let key = col("k");
-        let measure = goose_ir::col_typed(None, "q", ty.clone());
-        let schema = Schema::new(vec![
-            Field::new("k", DataType::Int32, true),
-            Field::new("q", ty.clone(), true),
-        ]);
-        let batch = RowVector::new(
-            Arc::new(schema.clone()),
-            vec![
-                Vector::new_constant(ScalarValue::Int32(1), 2),
-                Vector::new_constant(ScalarValue::Decimal128(77, 15, 2), 2),
-            ],
-        )
-        .unwrap();
-        let table: Arc<dyn TableSource> = Arc::new(goose_vector::MemoryTableSource::new(
-            "fact",
-            schema.clone(),
-            vec![batch],
-        ));
-        let catalog = HashMap::from([("fact".into(), table)]);
-        let scan = PhysicalPlan::Scan {
-            spec: TableScanSpec::new("fact", schema.clone()),
-        };
-        let filter = PhysicalPlan::Filter {
-            input: Box::new(scan.clone()),
-            predicate: goose_ir::is_not_null(key.clone()),
-        };
-        let project = |measure| PhysicalPlan::Project {
-            input: Box::new(filter.clone()),
-            schema: schema.clone(),
-            exprs: vec![key.clone(), measure],
-        };
-        let agg = |input| {
-            grouped_columns(
-                &PhysicalPlan::HashAgg {
-                    input: Box::new(input),
-                    mode: HashAggMode::Single,
-                    group_exprs: vec![key.clone()],
-                    aggr_exprs: vec![goose_ir::sum(measure.clone())],
-                    schema: Schema::new(vec![
-                        schema.field(0).clone(),
-                        Field::new("sum", DataType::Decimal(38, 2), true),
-                    ]),
-                    default_key_positions: vec![],
-                    default_groups: vec![],
-                },
-                &catalog,
-            )
-        };
-        let grouped = PhysicalPlan::HashAgg {
-            input: Box::new(project(measure.clone())),
-            mode: HashAggMode::Single,
-            group_exprs: vec![key.clone()],
-            aggr_exprs: vec![goose_ir::sum(measure.clone())],
-            schema: Schema::new(vec![
-                Field::new("bucket", DataType::Int32, true),
-                Field::new("total", DataType::Decimal(38, 2), true),
-            ]),
-            default_key_positions: vec![],
-            default_groups: vec![],
-        };
-        let mut renamed = PhysicalPlan::Project {
-            schema: Schema::new(vec![Field::new("alias", DataType::Int32, true)]),
-            input: Box::new(grouped.clone()),
-            exprs: vec![col("bucket").alias("alias")],
-        };
-        assert_eq!(
-            sibling_column(&renamed, 0, &catalog).as_deref(),
-            Some("bucket")
-        );
-        assert!(sibling_column(&grouped, 1, &catalog).is_none());
-        let published =
-            crate::planner::properties::probe_columns(&mut renamed, 0, true, false, &catalog);
-        assert_eq!(published.len(), 1);
-        assert_eq!((&*published[0].0.table_name, published[0].1), ("fact", 0));
-        assert!(
-            crate::planner::properties::probe_columns(&mut renamed, 0, true, true, &catalog)
-                .is_empty()
-        );
-
-        let proven = agg(project(measure.clone())).unwrap();
-        assert_eq!(
-            proven.decimal_bounds[&1],
-            sum_bound(&DataType::Decimal(15, 2), &DataType::Decimal(38, 2), 2).unwrap()
-        );
-        let invalid = goose_ir::cast(goose_ir::lit(ScalarValue::Utf8("invalid".into())), ty);
-        assert!(agg(project(invalid)).is_none());
-        let fanout = PhysicalPlan::HashJoin {
-            build_side: Default::default(),
-            left: Box::new(filter),
-            right: Box::new(scan),
-            join_type: JoinType::Inner,
-            on: vec![(key.clone(), key.clone())],
-            filter: None,
-            null_equals_null: vec![],
-            output_projection: Some((vec![0, 1], vec![])),
-            schema: schema.clone(),
-        };
-        let proven = agg(fanout).unwrap();
-        assert_eq!(
-            proven.decimal_bounds[&1],
-            sum_bound(&DataType::Decimal(15, 2), &DataType::Decimal(38, 2), 4).unwrap()
-        );
-    }
-
-    #[test]
-    fn membership_target_crosses_only_equal_inner_keys_to_the_probe_spine() {
-        let fact = Schema::new(vec![
-            Field::new("f_key", DataType::Int64, true),
-            Field::new("f_narrow", DataType::Int32, true),
-        ]);
-        let dim = Schema::new(vec![
-            Field::new("d_key", DataType::Int64, true),
-            Field::new("d_wide", DataType::Int64, true),
-        ]);
-        let scan = |name: &str, schema: &Schema| {
-            Box::new(PhysicalPlan::Scan {
-                spec: TableScanSpec::new(name, schema.clone()),
-            })
-        };
-        let mut both = fact.fields.clone();
-        both.extend(dim.fields.iter().cloned());
-        let join = |join_type, on: Vec<(Expr, Expr)>, filter| PhysicalPlan::HashJoin {
-            build_side: Default::default(),
-            left: scan("fact", &fact),
-            right: scan("dim", &dim),
-            null_equals_null: vec![false; on.len()],
-            on,
-            join_type,
-            filter,
-            output_projection: None,
-            schema: Schema::new(both.clone()),
-        };
-        let catalog = HashMap::new();
-        let target = |plan: &PhysicalPlan, slot| membership_target_column(plan, slot, &catalog);
-        let keyed = join(JoinType::Inner, vec![(col("f_key"), col("d_key"))], None);
-        // A build key maps to its probe peer; another build column has no peer.
-        assert_eq!(target(&keyed, 2).as_deref(), Some("f_key"));
-        assert_eq!(target(&keyed, 0).as_deref(), Some("f_key"));
-        assert!(target(&keyed, 3).is_none());
-        // Unequal key types, a preserved build side, or a fallible residual stop the walk.
-        let widened = join(
-            JoinType::Inner,
-            vec![(col("f_narrow"), col("d_wide"))],
-            None,
-        );
-        assert!(target(&widened, 3).is_none());
-        let full = join(JoinType::Full, vec![(col("f_key"), col("d_key"))], None);
-        assert!(target(&full, 0).is_none() && target(&full, 2).is_none());
-        let fallible = join(
-            JoinType::Inner,
-            vec![(col("f_key"), col("d_key"))],
-            Some(
-                goose_ir::col_typed(None, "f_key", DataType::Int64)
-                    .div(goose_ir::col_typed(None, "d_wide", DataType::Int64))
-                    .gt(goose_ir::lit(ScalarValue::Int64(0))),
-            ),
-        );
-        assert!(target(&fallible, 2).is_none());
-        let limited = PhysicalPlan::Limit {
-            input: Box::new(keyed),
-            skip: 0,
-            fetch: Some(1),
-        };
-        assert!(target(&limited, 2).is_none());
-    }
-
-    #[test]
-    fn union_routes_only_passthrough_keys_and_stops_at_membership_barriers() {
-        let schema = Schema::new(vec![Field::new("raw", DataType::Int32, true)]);
-        let scan = PhysicalPlan::Scan {
-            spec: TableScanSpec::new("t", schema.clone()),
-        };
-        let output = Schema::new(vec![Field::new("alias", DataType::Int32, true)]);
-        let project = |e| PhysicalPlan::Project {
-            input: Box::new(scan.clone()),
-            exprs: vec![e],
-            schema: output.clone(),
-        };
-        assert_eq!(
-            destination(&project(col("raw").alias("alias")), 0).as_deref(),
-            Some("raw")
-        );
-        assert!(destination(&project(goose_ir::cast(col("raw"), DataType::Int64)), 0).is_none());
-        assert_eq!(
-            equality_column(&goose_ir::cast(col("raw"), DataType::Int64), &schema),
-            Some(0)
-        );
-        for ty in [DataType::Int16, DataType::UInt64, DataType::Float64] {
-            assert_eq!(
-                equality_column(&goose_ir::cast(col("raw"), ty), &schema),
-                None
-            );
-        }
-        let join = |ty| PhysicalPlan::HashJoin {
-            build_side: Default::default(),
-            left: Box::new(scan.clone()),
-            right: Box::new(scan.clone()),
-            schema: schema.clone(),
-            on: vec![(col("raw"), col("raw"))],
-            join_type: ty,
-            filter: None,
-            null_equals_null: Vec::new(),
-            output_projection: Some((vec![0], vec![])),
-        };
-        assert_eq!(
-            destination(&join(JoinType::Left), 0).as_deref(),
-            Some("raw")
-        );
-        assert!(destination(&join(JoinType::Full), 0).is_none());
-        let limited = PhysicalPlan::Limit {
-            input: Box::new(scan),
-            skip: 0,
-            fetch: Some(2),
-        };
-        assert!(destination(&limited, 0).is_none());
-    }
 }

@@ -60,7 +60,7 @@ pub(in crate::engine) fn topn_state(
         .with_fallback(fallback)
 }
 
-pub(super) fn build_driver_sink<'a>(
+pub fn build_driver_sink<'a>(
     sink_kind: &PipelineSinkKind<'a>,
     driver_id: usize,
     effective_drivers: usize,
@@ -161,7 +161,7 @@ pub(super) fn build_driver_sink<'a>(
     }
 }
 
-pub(super) fn collect_global_sink_result(
+pub fn collect_global_sink_result(
     sink_kind: PipelineSinkKind,
     sinks: Vec<DriverSink>,
     ordered: bool,

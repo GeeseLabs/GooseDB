@@ -42,7 +42,7 @@ enum State {
     Keys(Box<(Lookup, MemoryReservation)>),
 }
 
-pub(crate) struct Membership {
+pub struct Membership {
     state: State,
     probe: usize,
     schema: Arc<Schema>,

@@ -13,17 +13,17 @@
 // limitations under the License.
 
 pub(crate) mod affinity;
-mod grouping;
+pub(crate) mod grouping;
 mod not_in;
-mod pipeline;
-mod pull;
-mod result_worker;
+pub(crate) mod pipeline;
+pub(crate) mod pull;
+pub(crate) mod result_worker;
 pub use pull::RootOutput;
 pub(crate) use pull::execute_to_output;
 mod semi;
-mod steps;
+pub(crate) mod steps;
 mod variant_projection;
-mod witness;
+pub(crate) mod witness;
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -412,31 +412,34 @@ pub(crate) fn flow_sampling_enabled() -> bool {
     !crate::pool::simulation_active() && crate::flow::resolve_config().is_some()
 }
 
-/// The start of a profiled interval. The clock is chosen before any timestamp is
-/// read: under a simulation runtime a profile reads and reports only virtual time,
-/// and the host clock is never consulted.
-#[derive(Clone, Copy)]
-pub(crate) enum ProfileStart {
-    Host(Instant),
-    Virtual(u64),
-}
-
-impl ProfileStart {
-    pub(crate) fn now() -> Self {
-        match virtual_now_ns() {
-            Some(start) => Self::Virtual(start),
-            None => Self::Host(Instant::now()),
-        }
+pub(crate) mod profile_time {
+    use super::*;
+    /// The start of a profiled interval. The clock is chosen before any timestamp is
+    /// read: under a simulation runtime a profile reads and reports only virtual time,
+    /// and the host clock is never consulted.
+    #[derive(Clone, Copy)]
+    pub enum ProfileStart {
+        Host(Instant),
+        Virtual(u64),
     }
 
-    pub(crate) fn elapsed_ns(self) -> u64 {
-        match self {
-            Self::Virtual(start) => virtual_now_ns().unwrap_or(start).saturating_sub(start),
-            Self::Host(start) => start.elapsed().as_nanos() as u64,
+    impl ProfileStart {
+        pub fn now() -> Self {
+            match virtual_now_ns() {
+                Some(start) => Self::Virtual(start),
+                None => Self::Host(Instant::now()),
+            }
+        }
+
+        pub fn elapsed_ns(self) -> u64 {
+            match self {
+                Self::Virtual(start) => virtual_now_ns().unwrap_or(start).saturating_sub(start),
+                Self::Host(start) => start.elapsed().as_nanos() as u64,
+            }
         }
     }
 }
-
+pub(crate) use profile_time::ProfileStart;
 fn virtual_now_ns() -> Option<u64> {
     goose_ir::runtime::simulation_installed()
         .then(goose_ir::GlobalContext::current)
@@ -1654,7 +1657,7 @@ fn execute_sink_node(
     ))
 }
 
-fn execute_node(
+pub(crate) fn execute_node(
     plan: &PhysicalPlan,
     ctx: &ExecutionContext<'_>,
     sink_summary: &mut Option<SinkCommitInfo>,

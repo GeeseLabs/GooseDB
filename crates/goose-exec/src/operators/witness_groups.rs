@@ -23,8 +23,8 @@ use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 
 pub struct Extrema {
-    pub(crate) minimum: AtomicI64,
-    pub(crate) maximum: AtomicI64,
+    pub minimum: AtomicI64,
+    pub maximum: AtomicI64,
 }
 
 impl Extrema {
@@ -35,7 +35,7 @@ impl Extrema {
         }
     }
 
-    pub(crate) fn observe(&self, minimum: i64, maximum: i64) {
+    pub fn observe(&self, minimum: i64, maximum: i64) {
         if minimum < self.minimum.load(Relaxed) {
             self.minimum.fetch_min(minimum, Relaxed);
         }
@@ -74,7 +74,7 @@ impl WitnessSlotValue for [Extrema; 2] {
     }
 }
 
-pub(crate) struct NotEqState(AtomicI64);
+pub struct NotEqState(AtomicI64);
 
 impl NotEqState {
     pub(crate) const EMPTY: i64 = i64::MIN;
@@ -85,7 +85,7 @@ impl NotEqState {
     }
 
     #[inline]
-    pub(crate) fn observe(&self, minimum: i64, maximum: i64) {
+    pub fn observe(&self, minimum: i64, maximum: i64) {
         debug_assert!(minimum > Self::EMPTY && maximum < Self::MULTIPLE);
         if minimum != maximum {
             if self.0.load(Relaxed) != Self::MULTIPLE {
@@ -115,7 +115,7 @@ impl NotEqState {
     }
 
     #[inline]
-    pub(crate) fn matches(&self, candidate: i64) -> bool {
+    pub fn matches(&self, candidate: i64) -> bool {
         let state = self.0.load(Relaxed);
         state != Self::EMPTY && (state == Self::MULTIPLE || candidate != state)
     }
@@ -204,7 +204,7 @@ impl DualWitnessValue for [NotEqState; 2] {
 /// Keys and extrema share one probe slot. Zero has a separate slot so every
 /// signed integer is representable without an occupancy flag on the hot path.
 pub struct WitnessGroups<V> {
-    pub(crate) slots: Vec<(i64, V)>,
+    pub slots: Vec<(i64, V)>,
     zero: Option<V>,
     count: usize,
 }
@@ -322,7 +322,7 @@ impl<V: WitnessSlotValue> WitnessGroups<V> {
     }
 }
 
-pub(crate) enum WitnessTable {
+pub enum WitnessTable {
     Single(WitnessGroups<Extrema>),
     Dual(WitnessGroups<[Extrema; 2]>),
     DualNotEq(WitnessGroups<[NotEqState; 2]>),
@@ -342,7 +342,7 @@ impl WitnessTable {
         }
     }
 
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         match self {
             Self::Single(g) => g.len(),
             Self::Dual(g) => g.len(),

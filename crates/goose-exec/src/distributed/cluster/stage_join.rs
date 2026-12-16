@@ -32,13 +32,13 @@ pub(super) fn scan_id(spec: &TableScanSpec) -> usize {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct FilterKeySpec {
+pub struct FilterKeySpec {
     pub slot: u32,
     pub want_membership: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct ScanTarget {
+pub struct ScanTarget {
     pub scan_id: usize,
     pub column: usize,
     pub producer_slot: u32,
@@ -114,7 +114,7 @@ fn collect_targets(
     (keys, targets)
 }
 
-pub(super) struct JoinEdge {
+pub struct JoinEdge {
     pub from_left: bool,
     pub keys: Vec<FilterKeySpec>,
     pub targets: Vec<ScanTarget>,
@@ -127,7 +127,7 @@ pub(super) struct JoinEdge {
 
 /// The conventional right-build route remains available if a conditional
 /// left publication is declined on the actual predecessor cardinality.
-pub(super) struct RightBuild {
+pub struct RightBuild {
     pub promote: bool,
     eq_slots: Vec<(usize, usize)>,
     bounds: Vec<(usize, usize, BinaryOp)>,
@@ -204,7 +204,7 @@ fn is_filtered_final_agg(mut plan: &P) -> bool {
     }
 }
 
-enum Producer {
+pub enum Producer {
     Left { preserved: bool },
     Right { promote: bool },
 }

@@ -77,7 +77,7 @@ pub(crate) type FinalGroupSink<'a> = &'a (
 
 /// Decodes a dictionary-encoded group key column (`UInt8`/`UInt16`/`UInt32` codes or NULL
 /// constant) back into a `Vector::Dictionary` backed by `labels`.
-pub(crate) fn decode_dict_column(
+pub fn decode_dict_column(
     column: &Vector,
     labels: &Vector,
 ) -> exn::Result<Vector, crate::ExecError> {

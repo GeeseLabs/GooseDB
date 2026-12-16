@@ -53,9 +53,7 @@ pub struct ChunkPayload {
 }
 
 impl ChunkPayload {
-    pub(in crate::distributed) fn from_owner(
-        owner: impl AsRef<[u8]> + Send + Sync + 'static,
-    ) -> Self {
+    pub(crate) fn from_owner(owner: impl AsRef<[u8]> + Send + Sync + 'static) -> Self {
         let len = owner.as_ref().len();
         Self {
             owner: Arc::new(owner),
@@ -1070,7 +1068,7 @@ impl WireMessage {
         }
     }
 
-    pub(in crate::distributed) fn stage_deadline(&self) -> goose_vector::QueryDeadline {
+    pub(crate) fn stage_deadline(&self) -> goose_vector::QueryDeadline {
         match self {
             Self::PreparePipelineStage { deadline, .. }
             | Self::RunStage { deadline, .. }
@@ -1080,7 +1078,7 @@ impl WireMessage {
     }
 
     /// The deadline of the query a stage belongs to, which outlives a recovery attempt's own.
-    pub(in crate::distributed) fn query_deadline(&self) -> goose_vector::QueryDeadline {
+    pub(crate) fn query_deadline(&self) -> goose_vector::QueryDeadline {
         match self {
             Self::RunStage { query_deadline, .. } => *query_deadline,
             _ => self.stage_deadline(),

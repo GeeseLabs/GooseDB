@@ -211,7 +211,7 @@ fn competing_partition_keys(keys: &[Expr], schema: &Schema) -> bool {
 
 /// Reduces each driver's output before the window input buffer takes ownership.
 #[derive(Clone)]
-pub(crate) struct RankPrefix {
+pub struct RankPrefix {
     keys: Arc<WindowKeys>,
     exprs: Arc<[WindowExpr]>,
     limit: usize,
@@ -240,7 +240,7 @@ impl RankPrefix {
     }
 }
 
-pub(crate) struct DriverRankPrefix {
+pub struct DriverRankPrefix {
     prefix: RankPrefix,
     cutoffs: Option<Box<rank_cutoffs::PartitionCutoffs>>,
 }

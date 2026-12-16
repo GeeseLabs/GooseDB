@@ -49,7 +49,7 @@ use crate::distributed::stage_sessions;
 
 /// Finds the cancellation flag and query deadline of an open job. They bound a shuffle
 /// transfer for the job from the moment its request identifies the job through its reply.
-pub(crate) type TransferScopes =
+pub type TransferScopes =
     Arc<dyn Fn(u64) -> Option<(Arc<AtomicBool>, goose_vector::QueryDeadline)> + Send + Sync>;
 
 pub(in super::super) struct BoundedQueue<T> {
@@ -351,8 +351,8 @@ fn return_idle_conn(
     });
 }
 
-#[cfg(test)]
-pub(crate) fn start_listener(
+#[cfg(feature = "test-utils")]
+pub fn start_listener(
     listener: TcpListener,
     shutdown: Arc<AtomicBool>,
     credit_server: bool,
@@ -361,7 +361,7 @@ pub(crate) fn start_listener(
     start_listener_with_auth(listener, shutdown, credit_server, None, respond)
 }
 
-pub(crate) fn start_listener_with_auth(
+pub fn start_listener_with_auth(
     listener: TcpListener,
     shutdown: Arc<AtomicBool>,
     credit_server: bool,
@@ -378,7 +378,7 @@ pub(crate) fn start_listener_with_auth(
     )
 }
 
-pub(crate) fn start_stage_listener(
+pub fn start_stage_listener(
     listener: TcpListener,
     shutdown: Arc<AtomicBool>,
     credit_server: bool,

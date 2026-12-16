@@ -14,11 +14,10 @@
 
 //! Binary wire protocol codecs and RPC message definitions for distributed execution.
 
-mod buf;
-mod plan_codec;
-#[cfg(test)]
-mod tests;
-mod wire;
+pub(crate) mod buf;
+pub(crate) mod plan_codec;
+
+pub(crate) mod wire;
 
 pub use buf::BufReader;
 pub use buf::BufWriter;

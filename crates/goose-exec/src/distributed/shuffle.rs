@@ -39,16 +39,17 @@ use crate::memory_pool::SharedSlabs;
 use crate::metrics::shuffle::ShuffleMetric as M;
 use crate::metrics::shuffle::{self};
 
+#[path = "shuffle_writer.rs"]
 mod writer;
 
-const COMMITTED_CHUNK_TARGET_BYTES: usize = 512 * 1024;
+pub const COMMITTED_CHUNK_TARGET_BYTES: usize = 512 * 1024;
 /// A membership above 128 KiB is one Bloom shared by every driver of a producer.
 /// Smaller ones stay per-driver exact rings that can still prune range gaps.
-pub(crate) const DIRECT_BLOOM_MIN_WORDS: usize = 16_384;
+pub const DIRECT_BLOOM_MIN_WORDS: usize = 16_384;
 /// A shared Bloom whose producer observed at most this many key values (apart
 /// from consecutive repeats) is rebuilt as an exact ring when their span fits,
 /// so a build that turns out tiny stays exact.
-pub(crate) const EXACT_REPLAY_KEYS: usize = 1_024;
+pub const EXACT_REPLAY_KEYS: usize = 1_024;
 // Wire input, inflated frames and mounted rows coexist during decoding.
 const DECODE_WINDOW_BYTES: usize = 5 * COMMITTED_CHUNK_TARGET_BYTES;
 
@@ -65,12 +66,12 @@ pub(super) fn decode_windows(limit: usize) -> usize {
 }
 
 #[derive(Default)]
-struct Chunk {
+pub struct Chunk {
     encoder: RowVectorChunkEncoder,
-    rows: usize,
+    pub rows: usize,
 }
 
-pub(crate) struct StreamingShuffle<'a> {
+pub struct StreamingShuffle<'a> {
     encoding: Vec<shuffle::PeerCounters>,
     codec_workspace: Option<RwLock<()>>,
     retain_local: Option<&'a RetainLocal<'a>>,
@@ -107,10 +108,10 @@ enum ScatterColSharing {
     SharedConst,
 }
 
-pub(crate) struct DriverShuffleWriter<'a> {
-    pending: Vec<RowVector>,
-    pending_rows: usize,
-    scatter_charge: MemoryReservation,
+pub struct DriverShuffleWriter<'a> {
+    pub pending: Vec<RowVector>,
+    pub pending_rows: usize,
+    pub scatter_charge: MemoryReservation,
     scatter_slabs: SharedSlabs,
     scatter_private: usize,
     scatter_col_decoded: Vec<usize>,
@@ -119,27 +120,28 @@ pub(crate) struct DriverShuffleWriter<'a> {
     observed_keys: Vec<Option<Vec<i64>>>,
     _key_charge: MemoryReservation,
     shuffle: &'a StreamingShuffle<'a>,
-    chunks: Vec<Chunk>,
+    pub chunks: Vec<Chunk>,
     hash_scratch: Option<Box<[u64; 2048]>>,
-    charge: MemoryReservation,
+    pub charge: MemoryReservation,
 }
 
-type RetainLocal<'a> =
+pub(crate) type RetainLocal<'a> =
     dyn Fn(u16, &AtomicU64, &RowVector) -> Result<bool, DistributedError> + Sync + 'a;
 
-type RetainFrame<'a> = dyn Fn(u16, u64, Arc<Vec<u8>>) -> Result<(), DistributedError> + Sync + 'a;
+pub(crate) type RetainFrame<'a> =
+    dyn Fn(u16, u64, Arc<Vec<u8>>) -> Result<(), DistributedError> + Sync + 'a;
 
-pub(super) struct ShuffleTransport<'a> {
-    pub(super) profile: Option<&'a shuffle::ShuffleRecorder>,
-    pub(super) retain_local: Option<&'a RetainLocal<'a>>,
-    pub(super) stage_limit: usize,
-    pub(super) pool: &'a Arc<MemoryPool>,
-    pub(super) retain: Option<&'a RetainFrame<'a>>,
-    pub(super) producer_worker_id: usize,
-    pub(super) shuffle_store: Option<&'a Arc<dyn goose_vector::ShuffleStore>>,
+pub struct ShuffleTransport<'a> {
+    pub(crate) profile: Option<&'a shuffle::ShuffleRecorder>,
+    pub(crate) retain_local: Option<&'a RetainLocal<'a>>,
+    pub(crate) stage_limit: usize,
+    pub(crate) pool: &'a Arc<MemoryPool>,
+    pub(crate) retain: Option<&'a RetainFrame<'a>>,
+    pub(crate) producer_worker_id: usize,
+    pub(crate) shuffle_store: Option<&'a Arc<dyn goose_vector::ShuffleStore>>,
 }
 
-pub(super) fn with_streaming_shuffle_with_transport<T>(
+pub fn with_streaming_shuffle_with_transport<T>(
     exchange: &OutgoingExchange,
     job: u64,
     cancelled: &AtomicBool,
@@ -391,13 +393,13 @@ impl StreamingShuffle<'_> {
 
     /// Committed hash buckets replay by row multiset. Keep order-dependent
     /// partitioners and pipelined exchanges on their single writer.
-    pub(crate) fn concurrent_writers(&self) -> bool {
+    pub fn concurrent_writers(&self) -> bool {
         self.needs_reproducible_output()
             && !self.exchange.stream_overlap
             && matches!(self.exchange.partitioning, Partitioning::Hash(..))
     }
 
-    pub(crate) fn writer_capacity(&self) -> usize {
+    pub fn writer_capacity(&self) -> usize {
         // Allow a chunk per bucket plus staging and encoding space. Actual
         // allocations are still subject to the shared pool's reservations.
         let keys = self.membership_words.iter().fold(0usize, |n, &words| {
@@ -441,7 +443,7 @@ impl StreamingShuffle<'_> {
         (self.retain)(bucket, seq, bytes)
     }
 
-    pub(crate) fn writer(&self) -> DriverShuffleWriter<'_> {
+    pub fn writer(&self) -> DriverShuffleWriter<'_> {
         let mut key_charge =
             MemoryReservation::new(Some(self.pool.clone()), "Shuffle key membership");
         let key_ranges: Vec<KeyRange> = self
@@ -492,6 +494,3 @@ impl Drop for StreamingShuffle<'_> {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

@@ -31,10 +31,6 @@ pub(crate) mod morsel;
 pub(crate) mod operators;
 pub mod planner;
 pub mod pool;
-#[cfg(test)]
-pub(crate) mod testing {
-    pub(crate) mod layout_gen;
-}
 mod spill_arbiter;
 pub(crate) mod spill_buffer;
 #[doc(hidden)]

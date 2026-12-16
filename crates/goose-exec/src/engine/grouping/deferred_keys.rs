@@ -39,7 +39,7 @@ use crate::operators::project::ProjectOp;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::SpillableBatchBuffer;
 
-pub(super) struct DeferredFdRecovery {
+pub struct DeferredFdRecovery {
     table: Arc<HashJoinTable>,
     anchor_reduced_idx: usize,
     /// For each original group position `0..orig_group_len`:
@@ -135,7 +135,7 @@ pub(super) fn through_single_int_probes<'a>(
     })
 }
 
-pub(super) fn try_defer_unique_join_group_keys(
+pub fn try_defer_unique_join_group_keys(
     steps: &mut Vec<StreamStep>,
     req: &GroupingRequest<'_, '_>,
     rank_slots: &[usize],

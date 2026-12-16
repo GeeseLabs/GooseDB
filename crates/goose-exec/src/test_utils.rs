@@ -43,10 +43,13 @@ impl SpillConsumer for parking_lot::Mutex<MemoryReservation> {
     }
 }
 
+mod ext_exec;
 pub mod ext {
     pub use super::config::ExecutionConfigTestExt;
     pub use super::expr_compile::CompiledProgramTestExt;
     pub use super::expr_compile::ExprCompilerTestExt;
+    pub use super::ext_exec::*;
+    pub use super::global::ExecGlobalContextTestExt;
     pub use super::memory_pool::MemoryPoolTestExt;
     pub use super::memory_pool::MemoryReservationTestExt;
     pub use super::metrics::CardinalityProfileTestExt;
@@ -772,3 +775,9 @@ pub mod spill_arbiter {
 pub mod spill_buffer {
     pub use crate::spill_buffer::*;
 }
+
+pub mod distributed;
+
+pub mod engine;
+
+pub mod planner;

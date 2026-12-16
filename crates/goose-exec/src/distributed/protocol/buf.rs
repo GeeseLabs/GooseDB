@@ -216,12 +216,12 @@ impl<'a> BufReader<'a> {
     /// much memory as the remaining encoded input (and never more than
     /// `MAX_PREALLOCATED_BYTES`), so a short payload cannot amplify into a large allocation.
     /// Decoding grows the vector as elements actually arrive.
-    pub(super) fn initial_capacity<T>(&self, len: usize) -> usize {
+    pub(crate) fn initial_capacity<T>(&self, len: usize) -> usize {
         const MAX_PREALLOCATED_BYTES: usize = 64 * 1024;
         len.min(self.remaining().min(MAX_PREALLOCATED_BYTES) / size_of::<T>().max(1))
     }
 
-    pub(super) fn read_opt<T>(
+    pub(crate) fn read_opt<T>(
         &mut self,
         decode: impl FnOnce(&mut Self) -> exn::Result<T, DistributedError>,
     ) -> exn::Result<Option<T>, DistributedError> {

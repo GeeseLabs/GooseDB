@@ -98,7 +98,7 @@ pub(crate) const REPLAY_HEADROOM_DIVISOR: usize = 10;
 
 /// Estimate a regular chained lookup, excluding optional parallel scratch.
 /// Direct and bitset lookups can be smaller. This only guides cache eviction.
-pub(crate) fn estimated_replay_join_bytes(rows: usize, row_width: usize) -> Option<usize> {
+pub fn estimated_replay_join_bytes(rows: usize, row_width: usize) -> Option<usize> {
     let slots = hash_bucket_count(rows).ok()?;
     let index = slots.checked_mul(size_of::<u32>())?;
     let entry = row_width.checked_add(size_of::<u64>() + size_of::<u32>())?;

@@ -990,7 +990,7 @@ const UNMANAGED_ALLOWLIST: &[(&str, usize, usize, usize)] = &[
         0,
     ),
     (
-        "crates/goose-exec/src/distributed/cluster/exchange_stream/committed.rs",
+        "crates/goose-exec/src/distributed/cluster/exchange_stream_committed.rs",
         1,
         0,
         1,
@@ -1086,7 +1086,7 @@ const UNMANAGED_ALLOWLIST: &[(&str, usize, usize, usize)] = &[
     ("crates/goose-exec/src/engine/result_worker.rs", 0, 0, 1),
     ("crates/goose-exec/src/engine/steps.rs", 6, 0, 0),
     ("crates/goose-exec/src/engine/witness.rs", 2, 0, 0),
-    ("crates/goose-exec/src/engine/witness/stacked.rs", 2, 0, 0),
+    ("crates/goose-exec/src/engine/witness_stacked.rs", 2, 0, 0),
     ("crates/goose-exec/src/flow.rs", 1, 0, 1),
     (
         "crates/goose-exec/src/operators/copartition_join.rs",

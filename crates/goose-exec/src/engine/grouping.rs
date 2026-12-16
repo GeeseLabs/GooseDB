@@ -22,18 +22,17 @@
 //! - [`extrema`] answers an ungrouped MIN/MAX from endpoints the scanned table proves.
 //! - [`semi_filter`] inserts a group-key semi-filter when it cannot hide an error.
 
-mod deferred_keys;
-pub(super) mod dictionary;
+pub(crate) mod deferred_keys;
+pub(crate) mod dictionary;
 mod execute;
-mod extrema;
-pub(super) mod partial;
+pub(crate) mod extrema;
+pub(crate) mod partial;
 mod ranges;
 mod semi_filter;
-pub(super) mod sink;
-mod standard;
-#[cfg(test)]
-mod tests;
-mod unique;
+pub(crate) mod sink;
+pub(crate) mod standard;
+
+pub(crate) mod unique;
 mod unique_bypass;
 
 use std::collections::HashSet;
@@ -61,18 +60,18 @@ use crate::operators::hash_agg::HashAggMode;
 use crate::planner::PhysicalPlan;
 use crate::spill_buffer::BatchStream;
 
-pub(super) struct GroupingRequest<'plan, 'a> {
-    pub(super) plan: Option<&'plan PhysicalPlan>,
-    pub(super) input: &'plan PhysicalPlan,
-    pub(super) group_exprs: Vec<Expr>,
-    pub(super) aggr_exprs: &'a [Expr],
-    pub(super) mode: HashAggMode,
-    pub(super) schema: &'a Schema,
-    pub(super) default_groups: &'a [Vec<ScalarValue>],
-    pub(super) default_key_positions: &'a [usize],
-    pub(super) operator: String,
-    pub(super) needed_output_cols: Option<&'a [bool]>,
-    pub(super) positional_input: Option<&'a Schema>,
+pub struct GroupingRequest<'plan, 'a> {
+    pub plan: Option<&'plan PhysicalPlan>,
+    pub input: &'plan PhysicalPlan,
+    pub group_exprs: Vec<Expr>,
+    pub aggr_exprs: &'a [Expr],
+    pub mode: HashAggMode,
+    pub schema: &'a Schema,
+    pub default_groups: &'a [Vec<ScalarValue>],
+    pub default_key_positions: &'a [usize],
+    pub operator: String,
+    pub needed_output_cols: Option<&'a [bool]>,
+    pub positional_input: Option<&'a Schema>,
 }
 
 pub(super) fn compute_step_needed_cols(

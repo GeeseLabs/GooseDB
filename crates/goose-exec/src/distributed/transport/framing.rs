@@ -36,18 +36,18 @@ use crate::distributed::DistributedError;
 use crate::distributed::protocol::WireMessage;
 
 /// RPC/stage threads and bulk transfer threads for a host with `cpus` threads.
-pub(in super::super) fn pool_sizes(cpus: usize) -> (usize, usize) {
+pub fn pool_sizes(cpus: usize) -> (usize, usize) {
     (cpus.saturating_mul(2).clamp(4, 32), cpus.clamp(4, 32))
 }
 
 /// Request threads of a scan-credit listener. Credit RPCs are small and short, so they do
 /// not grow with the shuffle transfer pool.
-pub(super) fn credit_pool_size(cpus: usize) -> usize {
+pub fn credit_pool_size(cpus: usize) -> usize {
     cpus.clamp(4, 16)
 }
 
-/// A shuffle transfer frame may wait behind spill I/O, so it gets [`TRANSFER_TIMEOUT`].
-pub(super) fn frame_timeout(tag: Option<u8>) -> Duration {
+/// A shuffle transfer frame may wait behind spill I/O, so it gets `TRANSFER_TIMEOUT`.
+pub fn frame_timeout(tag: Option<u8>) -> Duration {
     if tag.is_some_and(is_shuffle_transfer_tag) {
         TRANSFER_TIMEOUT
     } else {
@@ -90,8 +90,8 @@ fn is_transient_io(error: &io::Error) -> bool {
 /// such as an expired frame deadline or a reset connection. The failure is recorded as the
 /// `io::Error` cause of the transport error (see [`link_error`]). A peer's error reply,
 /// cancellation and permanent local errors carry no such cause.
-#[cfg(test)]
-pub(in super::super) fn is_transient_failure(error: &Exn<DistributedError>) -> bool {
+#[cfg(feature = "test-utils")]
+pub fn is_transient_failure(error: &Exn<DistributedError>) -> bool {
     fn has_transient_io(frame: &exn::Frame) -> bool {
         frame
             .error()
@@ -102,7 +102,7 @@ pub(in super::super) fn is_transient_failure(error: &Exn<DistributedError>) -> b
     error.code == goose_ir::ErrorCode::Transport && has_transient_io(error.frame())
 }
 
-pub(in super::super) fn host_cpus() -> usize {
+pub fn host_cpus() -> usize {
     goose_ir::GlobalContext::current().available_parallelism()
 }
 
@@ -115,7 +115,7 @@ pub(in super::super) fn rpc_timeout(max: Duration) -> exn::Result<Duration, Dist
 }
 
 /// The absolute deadline `max` from now, capped by the query deadline.
-pub(in super::super) fn deadline_after(max: Duration) -> exn::Result<Instant, DistributedError> {
+pub fn deadline_after(max: Duration) -> exn::Result<Instant, DistributedError> {
     Ok(Instant::now() + rpc_timeout(max)?)
 }
 
@@ -131,7 +131,7 @@ fn reported_error(context: &str, error: &io::Error) -> DistributedError {
 
 /// Converts a transport `io::Error` into a [`DistributedError`], keeping transient socket
 /// failures as the `io::Error` cause.
-pub(in super::super) fn link_error(context: &str, error: io::Error) -> Exn<DistributedError> {
+pub fn link_error(context: &str, error: io::Error) -> Exn<DistributedError> {
     let reported = reported_error(context, &error);
     if reported.code == goose_ir::ErrorCode::Transport && is_transient_io(&error) {
         Exn::new(error).raise(reported)
@@ -166,16 +166,16 @@ const TIMEOUT_CACHE_SLACK_MIN: Duration = Duration::from_millis(100);
 /// Per-socket cache of `SO_RCVTIMEO` / `SO_SNDTIMEO` to avoid redundant `setsockopt`
 /// syscalls on hot TCP loops while strictly preserving deadline and poll-interval semantics.
 #[derive(Default, Clone, Copy, Debug)]
-pub(in super::super) struct TimeoutCache {
+pub struct TimeoutCache {
     read: Option<Duration>,
     write: Option<Duration>,
-    #[cfg(test)]
-    pub(super) read_sets: usize,
-    #[cfg(test)]
-    pub(super) write_sets: usize,
+    #[cfg(feature = "test-utils")]
+    pub read_sets: usize,
+    #[cfg(feature = "test-utils")]
+    pub write_sets: usize,
 }
 
-pub(in super::super) enum PollHeader {
+pub enum PollHeader {
     Eof,
     Idle,
     Frame(FrameHeader),
@@ -195,7 +195,7 @@ impl TimeoutCache {
     fn set_read(&mut self, stream: &TcpStream, timeout: Duration) -> io::Result<()> {
         stream.set_read_timeout(Some(timeout))?;
         self.read = Some(timeout);
-        #[cfg(test)]
+        #[cfg(feature = "test-utils")]
         {
             self.read_sets += 1;
         }
@@ -206,18 +206,14 @@ impl TimeoutCache {
     fn set_write(&mut self, stream: &TcpStream, timeout: Duration) -> io::Result<()> {
         stream.set_write_timeout(Some(timeout))?;
         self.write = Some(timeout);
-        #[cfg(test)]
+        #[cfg(feature = "test-utils")]
         {
             self.write_sets += 1;
         }
         Ok(())
     }
 
-    pub(in super::super) fn ensure_read_timeout(
-        &mut self,
-        stream: &TcpStream,
-        desired: Duration,
-    ) -> io::Result<()> {
+    pub fn ensure_read_timeout(&mut self, stream: &TcpStream, desired: Duration) -> io::Result<()> {
         if self.read != Some(desired) {
             self.set_read(stream, desired)?;
         }
@@ -258,7 +254,7 @@ impl TimeoutCache {
     /// Like [`Self::read_exact_before`] for a transfer body that is being sent: besides the
     /// overall `deadline`, each wait for the next byte gets at most `idle`, so a peer that
     /// stops sending fails the read long before the transfer budget runs out.
-    pub(in super::super) fn read_exact_progressing(
+    pub fn read_exact_progressing(
         &mut self,
         stream: &mut TcpStream,
         mut buf: &mut [u8],
@@ -418,7 +414,7 @@ impl TimeoutCache {
         })
     }
 
-    pub(in super::super) fn read_header(
+    pub fn read_header(
         &mut self,
         stream: &mut TcpStream,
         max_bytes: usize,
@@ -463,7 +459,7 @@ impl TimeoutCache {
 
     /// Polls for the next frame using `poll_timeout` without a separate `MSG_PEEK` syscall,
     /// reading the 5-byte `(len, tag)` prefix directly when data is ready.
-    pub(in super::super) fn read_header_with_poll(
+    pub fn read_header_with_poll(
         &mut self,
         stream: &mut TcpStream,
         poll_timeout: Duration,
@@ -509,7 +505,7 @@ impl TimeoutCache {
         Ok(())
     }
 
-    pub(in super::super) fn read_body(
+    pub fn read_body(
         &mut self,
         stream: &mut TcpStream,
         header: FrameHeader,
@@ -517,7 +513,7 @@ impl TimeoutCache {
         self.read_body_in(stream, header, None)
     }
 
-    pub(in super::super) fn read_body_in(
+    pub fn read_body_in(
         &mut self,
         stream: &mut TcpStream,
         header: FrameHeader,
@@ -565,7 +561,7 @@ impl TimeoutCache {
         })
     }
 
-    pub(in super::super) fn read_frame_bounded(
+    pub fn read_frame_bounded(
         &mut self,
         stream: &mut TcpStream,
         max_bytes: usize,
@@ -735,7 +731,7 @@ impl TimeoutCache {
     }
 
     /// Writes `msg` within the frame timeout of its tag, capped by the query deadline.
-    pub(in super::super) fn write_frame(
+    pub fn write_frame(
         &mut self,
         stream: &mut TcpStream,
         msg: &WireMessage,
@@ -879,7 +875,7 @@ pub fn read_frame(stream: &mut TcpStream) -> exn::Result<WireMessage, Distribute
     read_frame_bounded(stream, MAX_FRAME_BYTES, FRAME_TIMEOUT)
 }
 
-pub(crate) fn read_frame_bounded(
+pub fn read_frame_bounded(
     stream: &mut TcpStream,
     max_bytes: usize,
     timeout: Duration,
@@ -888,21 +884,19 @@ pub(crate) fn read_frame_bounded(
 }
 
 #[derive(Clone, Copy)]
-pub(in super::super) struct FrameHeader {
-    pub(in super::super) len: usize,
-    pub(in super::super) tag: u8,
-    pub(in super::super) deadline: Instant,
+pub struct FrameHeader {
+    pub len: usize,
+    pub tag: u8,
+    pub deadline: Instant,
 }
 
 impl FrameHeader {
-    /// Sets the deadline of a shuffle transfer frame to [`TRANSFER_TIMEOUT`] from now, capped
+    /// Sets the deadline of a shuffle transfer frame to `TRANSFER_TIMEOUT` from now, capped
     /// by the query deadline, whatever budget read the header. That deadline bounds the rest
     /// of the request: queueing, admission, reading the body, handling and replying. Call it
     /// only where a shuffle transfer is expected; other frames keep their deadline.
-    #[cfg(test)]
-    pub(in super::super) fn with_transfer_deadline(
-        mut self,
-    ) -> exn::Result<Self, DistributedError> {
+    #[cfg(feature = "test-utils")]
+    pub fn with_transfer_deadline(mut self) -> exn::Result<Self, DistributedError> {
         if is_shuffle_transfer_tag(self.tag) {
             self.deadline = deadline_after(TRANSFER_TIMEOUT)?;
         }
@@ -921,7 +915,7 @@ impl AsRef<[u8]> for ReceivedFrame {
     }
 }
 
-pub(in super::super) fn connect(addr: &str) -> io::Result<TcpStream> {
+pub fn connect(addr: &str) -> io::Result<TcpStream> {
     connect_before(addr, Instant::now() + CONNECT_TIMEOUT)
 }
 
@@ -967,7 +961,7 @@ pub(in super::super) fn connect_before(addr: &str, deadline: Instant) -> io::Res
 /// Runs the blocking `op` on a helper thread and waits for it until `deadline`, waking every
 /// [`INTERRUPT_POLL`] under an [`InterruptScope`]. A caller that stops waiting abandons `op`,
 /// which finishes on its own and drops its result.
-pub(super) fn run_abandonable<T: Send + 'static>(
+pub fn run_abandonable<T: Send + 'static>(
     deadline: Instant,
     op: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
