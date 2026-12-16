@@ -229,113 +229,62 @@ impl IntLikeKind {
     }
 
     pub fn vector_from_i64(&self, vals: &[i64], nulls: Option<Bitmap>) -> Vector {
-        match *self {
-            Self::Int8 => {
-                let mut b = MutableBuffer::<i8>::with_capacity(vals.len());
-                b.resize(vals.len(), 0);
-                for (d, &v) in b.iter_mut().zip(vals.iter()) {
-                    *d = v as i8;
-                }
-                Vector::Flat(FlatVector::Int8 {
-                    values: b.freeze(),
-                    nulls,
-                })
+        #[inline(always)]
+        fn map_buf<T: Copy + Default + Send + Sync + 'static>(
+            vals: &[i64],
+            f: impl Fn(i64) -> T,
+        ) -> AlignedBuffer<T> {
+            let mut b = MutableBuffer::<T>::with_capacity(vals.len());
+            b.resize(vals.len(), T::default());
+            for (d, &v) in b.iter_mut().zip(vals.iter()) {
+                *d = f(v);
             }
-            Self::Int16 => {
-                let mut b = MutableBuffer::<i16>::with_capacity(vals.len());
-                b.resize(vals.len(), 0);
-                for (d, &v) in b.iter_mut().zip(vals.iter()) {
-                    *d = v as i16;
-                }
-                Vector::Flat(FlatVector::Int16 {
-                    values: b.freeze(),
-                    nulls,
-                })
-            }
-            Self::Int32 => {
-                let mut b = MutableBuffer::<i32>::with_capacity(vals.len());
-                b.resize(vals.len(), 0);
-                for (d, &v) in b.iter_mut().zip(vals.iter()) {
-                    *d = v as i32;
-                }
-                Vector::Flat(FlatVector::Int32 {
-                    values: b.freeze(),
-                    nulls,
-                })
-            }
-            Self::Date32 => {
-                let mut b = MutableBuffer::<i32>::with_capacity(vals.len());
-                b.resize(vals.len(), 0);
-                for (d, &v) in b.iter_mut().zip(vals.iter()) {
-                    *d = v as i32;
-                }
-                Vector::Flat(FlatVector::Date32 {
-                    values: b.freeze(),
-                    nulls,
-                })
-            }
-            Self::Int64 => Vector::Flat(FlatVector::Int64 {
+            b.freeze()
+        }
+        Vector::Flat(match *self {
+            Self::Int8 => FlatVector::Int8 {
+                values: map_buf(vals, |v| v as i8),
+                nulls,
+            },
+            Self::Int16 => FlatVector::Int16 {
+                values: map_buf(vals, |v| v as i16),
+                nulls,
+            },
+            Self::Int32 => FlatVector::Int32 {
+                values: map_buf(vals, |v| v as i32),
+                nulls,
+            },
+            Self::Date32 => FlatVector::Date32 {
+                values: map_buf(vals, |v| v as i32),
+                nulls,
+            },
+            Self::Int64 => FlatVector::Int64 {
                 values: AlignedBuffer::from_slice(vals),
                 nulls,
-            }),
-            Self::TimestampMicros => {
-                let mut b = MutableBuffer::<i64>::with_capacity(vals.len());
-                b.resize(vals.len(), 0);
-                for (d, &v) in b.iter_mut().zip(vals.iter()) {
-                    *d = nanos_to_micros(v);
-                }
-                Vector::Flat(FlatVector::TimestampMicros {
-                    values: b.freeze(),
-                    nulls,
-                })
-            }
-            Self::UInt8 => {
-                let mut b = MutableBuffer::<u8>::with_capacity(vals.len());
-                b.resize(vals.len(), 0);
-                for (d, &v) in b.iter_mut().zip(vals.iter()) {
-                    *d = v as u8;
-                }
-                Vector::Flat(FlatVector::UInt8 {
-                    values: b.freeze(),
-                    nulls,
-                })
-            }
-            Self::UInt16 => {
-                let mut b = MutableBuffer::<u16>::with_capacity(vals.len());
-                b.resize(vals.len(), 0);
-                for (d, &v) in b.iter_mut().zip(vals.iter()) {
-                    *d = v as u16;
-                }
-                Vector::Flat(FlatVector::UInt16 {
-                    values: b.freeze(),
-                    nulls,
-                })
-            }
-            Self::UInt32 => {
-                let mut b = MutableBuffer::<u32>::with_capacity(vals.len());
-                b.resize(vals.len(), 0);
-                for (d, &v) in b.iter_mut().zip(vals.iter()) {
-                    *d = v as u32;
-                }
-                Vector::Flat(FlatVector::UInt32 {
-                    values: b.freeze(),
-                    nulls,
-                })
-            }
-            Self::NarrowDecimal(precision, scale) => {
-                let mut b = MutableBuffer::<i128>::with_capacity(vals.len());
-                b.resize(vals.len(), 0);
-                for (d, &v) in b.iter_mut().zip(vals.iter()) {
-                    *d = i128::from(v);
-                }
-                Vector::Flat(FlatVector::Decimal128 {
-                    values: b.freeze(),
-                    precision,
-                    scale,
-                    nulls,
-                })
-            }
-        }
+            },
+            Self::TimestampMicros => FlatVector::TimestampMicros {
+                values: map_buf(vals, nanos_to_micros),
+                nulls,
+            },
+            Self::UInt8 => FlatVector::UInt8 {
+                values: map_buf(vals, |v| v as u8),
+                nulls,
+            },
+            Self::UInt16 => FlatVector::UInt16 {
+                values: map_buf(vals, |v| v as u16),
+                nulls,
+            },
+            Self::UInt32 => FlatVector::UInt32 {
+                values: map_buf(vals, |v| v as u32),
+                nulls,
+            },
+            Self::NarrowDecimal(precision, scale) => FlatVector::Decimal128 {
+                values: map_buf(vals, i128::from),
+                precision,
+                scale,
+                nulls,
+            },
+        })
     }
 }
 
@@ -657,23 +606,30 @@ pub fn write_paged_column(
             zone_maps,
         );
     }
+    fn write_widened_i64<T: Copy + Default + Send + Sync + 'static + Into<i64>>(
+        out: &mut (impl Seek + Write),
+        kind: IntLikeKind,
+        values: &AlignedBuffer<T>,
+        nulls: Option<&Bitmap>,
+        opts: WriteColOpts,
+    ) -> Result<PagedColumnWriteResult, IoError> {
+        let vals: Vec<i64> = values.as_slice().iter().map(|&v| v.into()).collect();
+        write_int_like_column(out, kind, &vals, nulls, opts)
+    }
+
     // Dispatch by flat storage family.
     let mut res = match &flat {
         FlatVector::Int8 { values, .. } => {
-            let vals: Vec<i64> = values.as_slice().iter().map(|&v| i64::from(v)).collect();
-            write_int_like_column(out, IntLikeKind::Int8, &vals, nulls.as_ref(), opts)
+            write_widened_i64(out, IntLikeKind::Int8, values, nulls.as_ref(), opts)
         }
         FlatVector::Int16 { values, .. } => {
-            let vals: Vec<i64> = values.as_slice().iter().map(|&v| i64::from(v)).collect();
-            write_int_like_column(out, IntLikeKind::Int16, &vals, nulls.as_ref(), opts)
+            write_widened_i64(out, IntLikeKind::Int16, values, nulls.as_ref(), opts)
         }
         FlatVector::Int32 { values, .. } => {
-            let vals: Vec<i64> = values.as_slice().iter().map(|&v| i64::from(v)).collect();
-            write_int_like_column(out, IntLikeKind::Int32, &vals, nulls.as_ref(), opts)
+            write_widened_i64(out, IntLikeKind::Int32, values, nulls.as_ref(), opts)
         }
         FlatVector::Date32 { values, .. } => {
-            let vals: Vec<i64> = values.as_slice().iter().map(|&v| i64::from(v)).collect();
-            write_int_like_column(out, IntLikeKind::Date32, &vals, nulls.as_ref(), opts)
+            write_widened_i64(out, IntLikeKind::Date32, values, nulls.as_ref(), opts)
         }
         FlatVector::Int64 { values, .. } => write_int_like_column(
             out,
@@ -707,16 +663,13 @@ pub fn write_paged_column(
             )
         }
         FlatVector::UInt8 { values, .. } => {
-            let vals: Vec<i64> = values.as_slice().iter().map(|&v| i64::from(v)).collect();
-            write_int_like_column(out, IntLikeKind::UInt8, &vals, nulls.as_ref(), opts)
+            write_widened_i64(out, IntLikeKind::UInt8, values, nulls.as_ref(), opts)
         }
         FlatVector::UInt16 { values, .. } => {
-            let vals: Vec<i64> = values.as_slice().iter().map(|&v| i64::from(v)).collect();
-            write_int_like_column(out, IntLikeKind::UInt16, &vals, nulls.as_ref(), opts)
+            write_widened_i64(out, IntLikeKind::UInt16, values, nulls.as_ref(), opts)
         }
         FlatVector::UInt32 { values, .. } => {
-            let vals: Vec<i64> = values.as_slice().iter().map(|&v| i64::from(v)).collect();
-            write_int_like_column(out, IntLikeKind::UInt32, &vals, nulls.as_ref(), opts)
+            write_widened_i64(out, IntLikeKind::UInt32, values, nulls.as_ref(), opts)
         }
         FlatVector::Decimal128 {
             values,
@@ -836,6 +789,67 @@ fn compute_logical_bytes(field: &Field, vector: &Arc<Vector>, nulls: &Option<Bit
         }
     }
     bytes as u64
+}
+
+fn page_ord_bounds<T: Copy + Ord>(
+    slice: &[T],
+    nulls: Option<&Bitmap>,
+    page_start: usize,
+    stripe_min: &mut Option<T>,
+    stripe_max: &mut Option<T>,
+) -> Option<(T, T)> {
+    let mut bounds: Option<(T, T)> = None;
+    for (i, &v) in slice.iter().enumerate() {
+        if nulls.is_none_or(|b| b.is_set(page_start + i)) {
+            bounds = Some(match bounds {
+                None => (v, v),
+                Some((lo, hi)) => (lo.min(v), hi.max(v)),
+            });
+        }
+    }
+    if let Some((pmin, pmax)) = bounds {
+        *stripe_min = Some(stripe_min.map_or(pmin, |m| m.min(pmin)));
+        *stripe_max = Some(stripe_max.map_or(pmax, |m| m.max(pmax)));
+    }
+    bounds
+}
+
+fn exact_distinct_from_bounds<T: PartialEq>(
+    non_null: u64,
+    stripe_min: Option<T>,
+    stripe_max: Option<T>,
+) -> Option<DistinctCount> {
+    if non_null == 0 {
+        Some(DistinctCount::Exact(0))
+    } else if stripe_min.is_some() && stripe_min == stripe_max {
+        Some(DistinctCount::Exact(1))
+    } else {
+        None
+    }
+}
+
+fn build_hll_for_slice<T: Copy>(
+    vals: &[T],
+    nulls: Option<&Bitmap>,
+    non_null: u64,
+    hash_val: impl Fn(T) -> u64,
+) -> Option<TableHll> {
+    if non_null == 0 {
+        return None;
+    }
+    let mut h = TableHll::new();
+    if let Some(bm) = nulls {
+        for (i, &v) in vals.iter().enumerate() {
+            if bm.is_set(i) {
+                h.add_u64(hash_val(v));
+            }
+        }
+    } else {
+        for &v in vals {
+            h.add_u64(hash_val(v));
+        }
+    }
+    Some(h)
 }
 
 fn write_int_like_column(
@@ -1052,27 +1066,15 @@ fn write_int_like_column(
     for page_start in (0..num_rows).step_by(page_rows) {
         let len = (num_rows - page_start).min(page_rows);
         let slice = &vals[page_start..page_start + len];
-        let mut pmin = i64::MAX;
-        let mut pmax = i64::MIN;
-        let mut any = false;
-        for (i, &v) in slice.iter().enumerate() {
-            if nulls.is_none_or(|b| b.is_set(page_start + i)) {
-                pmin = pmin.min(v);
-                pmax = pmax.max(v);
-                any = true;
-            }
-        }
-        let min_max = if any {
-            stripe_min = Some(stripe_min.map_or(pmin, |m| m.min(pmin)));
-            stripe_max = Some(stripe_max.map_or(pmax, |m| m.max(pmax)));
-            match kind {
+        let bounds = page_ord_bounds(slice, nulls, page_start, &mut stripe_min, &mut stripe_max);
+        let min_max = match bounds {
+            Some((pmin, pmax)) => match kind {
                 IntLikeKind::NarrowDecimal(..) => {
                     PageMinMax::I128(i128::from(pmin), i128::from(pmax))
                 }
                 _ => PageMinMax::I64(pmin, pmax),
-            }
-        } else {
-            PageMinMax::None
+            },
+            None => PageMinMax::None,
         };
 
         raw.clear();
@@ -1080,7 +1082,9 @@ fn write_int_like_column(
         let all_null = pnulls as usize == len;
         let (page_enc, page_codec) = if all_null {
             (PageEncoding::Constant, PageCodec::None)
-        } else if any && pmin == pmax {
+        } else if let Some((pmin, pmax)) = bounds
+            && pmin == pmax
+        {
             raw.extend_from_slice(&pmin.to_le_bytes());
             (PageEncoding::Constant, PageCodec::None)
         } else {
@@ -1114,35 +1118,14 @@ fn write_int_like_column(
     }
 
     let non_null = num_rows as u64 - sink.total_nulls;
-    let distinct_count = if let Some(dv) = dict_vals.as_ref() {
-        Some(DistinctCount::Exact(dv.len() as u64))
-    } else if non_null == 0 {
-        Some(DistinctCount::Exact(0))
-    } else if stripe_min.is_some() && stripe_min == stripe_max {
-        Some(DistinctCount::Exact(1))
+    let distinct_count = dict_vals
+        .as_ref()
+        .map(|dv| DistinctCount::Exact(dv.len() as u64))
+        .or_else(|| exact_distinct_from_bounds(non_null, stripe_min, stripe_max));
+    let hll = if let Some(dv) = dict_vals.as_ref().filter(|_| non_null > 0) {
+        build_hll_for_slice(dv, None, non_null, |v| v as u64)
     } else {
-        None
-    };
-    let hll = if non_null > 0 {
-        let mut h = TableHll::new();
-        if let Some(dv) = dict_vals.as_ref() {
-            for &v in dv {
-                h.add_u64(v as u64);
-            }
-        } else if let Some(bm) = nulls {
-            for (i, &v) in vals.iter().enumerate() {
-                if bm.is_set(i) {
-                    h.add_u64(v as u64);
-                }
-            }
-        } else {
-            for &v in vals {
-                h.add_u64(v as u64);
-            }
-        }
-        Some(h)
-    } else {
-        None
+        build_hll_for_slice(vals, nulls, non_null, |v| v as u64)
     };
     let page_dict_masks = dict_vals
         .as_ref()
@@ -1216,28 +1199,15 @@ fn write_wide_decimal_column(
     for page_start in (0..num_rows).step_by(page_rows) {
         let len = (num_rows - page_start).min(page_rows);
         let slice = &vals[page_start..page_start + len];
-        let mut pmin = i128::MAX;
-        let mut pmax = i128::MIN;
-        let mut any = false;
-        for (i, &v) in slice.iter().enumerate() {
-            if nulls.is_none_or(|b| b.is_set(page_start + i)) {
-                pmin = pmin.min(v);
-                pmax = pmax.max(v);
-                any = true;
-            }
-        }
-        let min_max = if any {
-            stripe_min = Some(stripe_min.map_or(pmin, |m| m.min(pmin)));
-            stripe_max = Some(stripe_max.map_or(pmax, |m| m.max(pmax)));
-            PageMinMax::I128(pmin, pmax)
-        } else {
-            PageMinMax::None
-        };
+        let bounds = page_ord_bounds(slice, nulls, page_start, &mut stripe_min, &mut stripe_max);
+        let min_max = bounds.map_or(PageMinMax::None, |(lo, hi)| PageMinMax::I128(lo, hi));
         raw.clear();
         let pnulls = encode_null_header(len, nulls, page_start, &mut raw);
         let (enc, codec) = if pnulls as usize == len {
             (PageEncoding::Constant, PageCodec::None)
-        } else if any && pmin == pmax {
+        } else if let Some((pmin, pmax)) = bounds
+            && pmin == pmax
+        {
             raw.extend_from_slice(&pmin.to_le_bytes());
             (PageEncoding::Constant, PageCodec::None)
         } else if split {
@@ -1253,26 +1223,10 @@ fn write_wide_decimal_column(
     }
     let summary = sink.finish(out)?;
     let non_null = vals.len() as u64 - summary.null_count;
-    let hll = if non_null > 0 {
-        let mut h = TableHll::new();
-        for (i, &v) in vals.iter().enumerate() {
-            if nulls.is_none_or(|b| b.is_set(i)) {
-                let lo = v as u64;
-                let hi = (v >> 64) as u64;
-                h.add_u64(lo ^ hi.rotate_left(29));
-            }
-        }
-        Some(h)
-    } else {
-        None
-    };
-    let distinct_count = if non_null == 0 {
-        Some(DistinctCount::Exact(0))
-    } else if stripe_min.is_some() && stripe_min == stripe_max {
-        Some(DistinctCount::Exact(1))
-    } else {
-        None
-    };
+    let hll = build_hll_for_slice(vals, nulls, non_null, |v| {
+        (v as u64) ^ ((v >> 64) as u64).rotate_left(29)
+    });
+    let distinct_count = exact_distinct_from_bounds(non_null, stripe_min, stripe_max);
     Ok(PagedColumnWriteResult {
         meta: summary.meta(PhysicalType::Int128),
         uncompressed_len: summary.uncompressed_len,
@@ -1317,40 +1271,28 @@ pub fn write_u64_column(
     for page_start in (0..num_rows).step_by(page_rows) {
         let len = (num_rows - page_start).min(page_rows);
         let slice = &vals[page_start..page_start + len];
-        let mut pmin = u64::MAX;
-        let mut pmax = u64::MIN;
-        let mut any = false;
-        for (i, &v) in slice.iter().enumerate() {
-            if nulls.is_none_or(|b| b.is_set(page_start + i)) {
-                pmin = pmin.min(v);
-                pmax = pmax.max(v);
-                any = true;
-            }
-        }
-        let min_max = if any {
-            stripe_min = Some(stripe_min.map_or(pmin, |m| m.min(pmin)));
-            stripe_max = Some(stripe_max.map_or(pmax, |m| m.max(pmax)));
-            PageMinMax::U64(pmin, pmax)
-        } else {
-            PageMinMax::None
-        };
+        let bounds = page_ord_bounds(slice, nulls, page_start, &mut stripe_min, &mut stripe_max);
+        let min_max = bounds.map_or(PageMinMax::None, |(lo, hi)| PageMinMax::U64(lo, hi));
         raw.clear();
         let pnulls = encode_null_header(len, nulls, page_start, &mut raw);
         let (enc, codec) = if pnulls as usize == len {
             (PageEncoding::Constant, PageCodec::None)
-        } else if any && pmin == pmax {
+        } else if let Some((pmin, pmax)) = bounds
+            && pmin == pmax
+        {
             raw.extend_from_slice(&pmin.to_le_bytes());
             (PageEncoding::Constant, PageCodec::None)
         } else if split {
             encode_byte_stream_split_body(slice.iter().map(|v| v.to_le_bytes()), &mut raw);
             (PageEncoding::ByteStreamSplit, page_codec)
-        } else if plain || bit_width_u64(pmax - pmin) == 64 {
+        } else if plain || bounds.is_none_or(|(pmin, pmax)| bit_width_u64(pmax - pmin) == 64) {
             for &v in slice {
                 raw.extend_from_slice(&v.to_le_bytes());
             }
             (PageEncoding::Plain, page_codec)
         } else {
             // FOR bitpack in unsigned domain.
+            let (pmin, pmax) = bounds.unwrap();
             let bw = bit_width_u64(pmax - pmin);
             raw.extend_from_slice(&pmin.to_le_bytes());
             raw.push(bw);
@@ -1372,24 +1314,8 @@ pub fn write_u64_column(
     }
     let summary = sink.finish(out)?;
     let non_null = vals.len() as u64 - summary.null_count;
-    let hll = if non_null > 0 {
-        let mut h = TableHll::new();
-        for (i, &v) in vals.iter().enumerate() {
-            if nulls.is_none_or(|b| b.is_set(i)) {
-                h.add_u64(v);
-            }
-        }
-        Some(h)
-    } else {
-        None
-    };
-    let distinct_count = if non_null == 0 {
-        Some(DistinctCount::Exact(0))
-    } else if stripe_min.is_some() && stripe_min == stripe_max {
-        Some(DistinctCount::Exact(1))
-    } else {
-        None
-    };
+    let hll = build_hll_for_slice(vals, nulls, non_null, |v| v);
+    let distinct_count = exact_distinct_from_bounds(non_null, stripe_min, stripe_max);
     Ok(PagedColumnWriteResult {
         meta: summary.meta(PhysicalType::UInt64),
         uncompressed_len: summary.uncompressed_len,
