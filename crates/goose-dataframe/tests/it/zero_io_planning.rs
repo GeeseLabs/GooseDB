@@ -699,18 +699,51 @@ fn memory_source_version_invalidation_clear_and_inspection_isolation() {
     ctx.register_memory("mem", schema.clone(), batches_v1);
     let sql = "SELECT id FROM mem WHERE a = 3 AND b = 3";
 
-    // Reject non-finite fractions on explicit insert.
-    let bad = goose_exec::filter_sample::FilterSample {
-        source_rows: 20_000,
-        surviving_rows: 20_000,
-        sampled_rows: 10_000,
-        sampled_bytes: 0,
-        matched_rows: 0,
-        fraction: f64::NAN,
-    };
-    assert!(
-        ctx.insert_filter_sample("mem", "v0", &[goose_ir::col("a").eq(goose_ir::lit(3))], bad)
+    // Reject out-of-range or non-finite fractions and empty versions on insert and import.
+    for bad_fraction in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.01, 1.01] {
+        let bad = goose_exec::filter_sample::FilterSample {
+            source_rows: 20_000,
+            surviving_rows: 20_000,
+            sampled_rows: 10_000,
+            sampled_bytes: 0,
+            matched_rows: 0,
+            fraction: bad_fraction,
+        };
+        assert!(
+            ctx.insert_filter_sample(
+                "mem",
+                "v0",
+                &[goose_ir::col("a").eq(goose_ir::lit(3))],
+                bad.clone()
+            )
             .is_none()
+        );
+        ctx.import_filter_samples([
+            goose_dataframe::context::filter_sample::VersionedFilterSample {
+                table: "mem".into(),
+                table_version: "v0".into(),
+                predicate: "a = 3".into(),
+                sample: bad,
+                elapsed_nanos: 0,
+            },
+        ]);
+        assert!(ctx.cached_filter_samples().is_empty());
+    }
+    assert!(
+        ctx.insert_filter_sample(
+            "mem",
+            "",
+            &[goose_ir::col("a").eq(goose_ir::lit(3))],
+            goose_exec::filter_sample::FilterSample {
+                source_rows: 20_000,
+                surviving_rows: 20_000,
+                sampled_rows: 10_000,
+                sampled_bytes: 0,
+                matched_rows: 100,
+                fraction: 0.01,
+            },
+        )
+        .is_none()
     );
 
     let collected = ctx.collect_filter_samples_for_sql(sql).unwrap();
@@ -743,4 +776,85 @@ fn memory_source_version_invalidation_clear_and_inspection_isolation() {
     assert_eq!(ctx.cached_filter_samples().len(), 1);
     ctx.clear_filter_samples();
     assert!(ctx.cached_filter_samples().is_empty());
+}
+
+struct UnversionedSource {
+    inner: goose_vector::MemoryTableSource,
+}
+
+impl TableSource for UnversionedSource {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn schema(&self) -> &Schema {
+        self.inner.schema()
+    }
+
+    fn estimated_size_bytes(&self) -> Option<u64> {
+        self.inner.estimated_size_bytes()
+    }
+
+    fn estimated_row_count(&self) -> Option<goose_ir::stats::Estimate<u64>> {
+        self.inner.estimated_row_count()
+    }
+
+    fn plan_morsels(
+        &self,
+        projection: Option<&[usize]>,
+        filters: &[goose_ir::Expr],
+        morsel_size: usize,
+    ) -> exn::Result<(Vec<goose_vector::IoMorsel>, goose_vector::ScanPlanStats), IoError> {
+        self.inner.plan_morsels(projection, filters, morsel_size)
+    }
+
+    fn read_morsel(
+        &self,
+        morsel: &goose_vector::IoMorsel,
+        batch_size: usize,
+    ) -> exn::Result<Vec<RowVector>, IoError> {
+        self.inner.read_morsel(morsel, batch_size)
+    }
+}
+
+#[test]
+fn unversioned_table_source_fails_closed_for_filter_samples() {
+    let (schema, batches) = correlated_batches(20_000, 10_000, 0);
+    let source = Arc::new(UnversionedSource {
+        inner: goose_vector::MemoryTableSource::new("stream", schema, batches),
+    });
+    assert!(source.statistics_version().is_none());
+
+    let mut ctx = SessionContext::new();
+    ctx.register_table("stream", source);
+    let sql = "SELECT id FROM stream WHERE a = 3 AND b = 3";
+
+    // Even if a sample is manually inserted under some version string, planning must
+    // fail closed because `statistics_version()` is `None`.
+    let inserted = ctx.insert_filter_sample(
+        "stream",
+        "v1",
+        &[
+            goose_ir::col_typed(None, "a", DataType::Int64).eq(goose_ir::lit(3_i64)),
+            goose_ir::col_typed(None, "b", DataType::Int64).eq(goose_ir::lit(3_i64)),
+        ],
+        goose_exec::filter_sample::FilterSample {
+            source_rows: 20_000,
+            surviving_rows: 20_000,
+            sampled_rows: 10_000,
+            sampled_bytes: 0,
+            matched_rows: 1_000,
+            fraction: 0.1,
+        },
+    );
+    assert!(inserted.is_some());
+    assert!(ctx.collect_filter_samples_for_sql(sql).unwrap().is_empty());
+
+    let plan = ctx.query_logical_plan(sql).unwrap();
+    let est = estimate_evidence(&plan, &ctx);
+    assert_ne!(est.output.source(), Provenance::SampledFilter);
 }

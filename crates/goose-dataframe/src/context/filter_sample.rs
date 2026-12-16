@@ -33,7 +33,7 @@ use goose_exec::filter_sample::sample_predicate_key;
 use goose_ir::Expr;
 use goose_ir::GlobalContext;
 use goose_vector::TableSource;
-use parking_lot::Mutex;
+use parking_lot::RwLock;
 
 /// One offline selectivity measurement bound to a specific table statistics version.
 #[derive(Debug, Clone, PartialEq)]
@@ -47,31 +47,39 @@ pub struct VersionedFilterSample {
 
 type SampleKey = (String, String);
 
+fn valid_fraction(fraction: f64) -> bool {
+    (0.0..=1.0).contains(&fraction)
+}
+
 #[derive(Default)]
 pub(crate) struct FilterSampleCache {
-    entries: Mutex<HashMap<SampleKey, VersionedFilterSample>>,
+    entries: RwLock<HashMap<SampleKey, VersionedFilterSample>>,
 }
 
 impl FilterSampleCache {
     /// Zero-I/O cache lookup used during optimization and physical planning.
     ///
-    /// Returns `Some(fraction)` only when an offline entry exists for `(table, predicate)`
-    /// and its `table_version` matches `current_version`.
+    /// Takes only a shared read lock so concurrent `plan`/`EXPLAIN` calls do not contend.
+    /// Returns `Some(fraction)` only when an offline entry exists for `(table, predicate)`,
+    /// its `table_version` matches `current_version`, and its fraction is within `[0.0, 1.0]`.
     pub(crate) fn lookup(
         &self,
         table: &str,
         current_version: &str,
         filters: &[Expr],
     ) -> Option<f64> {
+        if current_version.is_empty() {
+            return None;
+        }
         let terms = normalize_sample_filters(filters);
         if terms.is_empty() {
             return None;
         }
         let predicate = sample_predicate_key(&terms);
-        let entries = self.entries.lock();
+        let entries = self.entries.read();
         let entry = entries.get(&(table.to_owned(), predicate))?;
-        (entry.table_version == current_version && entry.sample.fraction.is_finite())
-            .then_some(entry.sample.fraction.clamp(0.0, 1.0))
+        (entry.table_version == current_version && valid_fraction(entry.sample.fraction))
+            .then_some(entry.sample.fraction)
     }
 
     /// Explicitly collects an offline selectivity sample from `source` and caches it under
@@ -84,6 +92,9 @@ impl FilterSampleCache {
         filters: &[Expr],
     ) -> Option<VersionedFilterSample> {
         let table_version = source.statistics_version()?;
+        if table_version.is_empty() {
+            return None;
+        }
         let terms = normalize_sample_filters(filters);
         if terms.is_empty() {
             return None;
@@ -91,6 +102,9 @@ impl FilterSampleCache {
         let predicate = sample_predicate_key(&terms);
         let start = global.now_unix_nanos();
         let sample = sample_filter_selectivity(source, &terms)?;
+        if !valid_fraction(sample.fraction) {
+            return None;
+        }
         let elapsed_nanos = u64::try_from(global.now_unix_nanos() - start).unwrap_or(0);
         let entry = VersionedFilterSample {
             table: table.to_owned(),
@@ -100,7 +114,7 @@ impl FilterSampleCache {
             elapsed_nanos,
         };
         self.entries
-            .lock()
+            .write()
             .insert((table.to_owned(), predicate), entry.clone());
         Some(entry)
     }
@@ -112,7 +126,7 @@ impl FilterSampleCache {
         filters: &[Expr],
         sample: FilterSample,
     ) -> Option<VersionedFilterSample> {
-        if !sample.fraction.is_finite() {
+        if table.is_empty() || table_version.is_empty() || !valid_fraction(sample.fraction) {
             return None;
         }
         let terms = normalize_sample_filters(filters);
@@ -128,27 +142,31 @@ impl FilterSampleCache {
             elapsed_nanos: 0,
         };
         self.entries
-            .lock()
+            .write()
             .insert((table, predicate), entry.clone());
         Some(entry)
     }
 
     pub(crate) fn import(&self, entries: impl IntoIterator<Item = VersionedFilterSample>) {
-        let mut map = self.entries.lock();
+        let mut map = self.entries.write();
         for entry in entries {
-            if entry.sample.fraction.is_finite() {
+            if !entry.table.is_empty()
+                && !entry.table_version.is_empty()
+                && !entry.predicate.is_empty()
+                && valid_fraction(entry.sample.fraction)
+            {
                 map.insert((entry.table.clone(), entry.predicate.clone()), entry);
             }
         }
     }
 
     pub(crate) fn snapshot(&self) -> Vec<VersionedFilterSample> {
-        let mut out: Vec<_> = self.entries.lock().values().cloned().collect();
+        let mut out: Vec<_> = self.entries.read().values().cloned().collect();
         out.sort_by(|a, b| (&a.table, &a.predicate).cmp(&(&b.table, &b.predicate)));
         out
     }
 
     pub(crate) fn clear(&self) {
-        self.entries.lock().clear();
+        self.entries.write().clear();
     }
 }

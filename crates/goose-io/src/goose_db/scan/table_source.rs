@@ -153,7 +153,10 @@ impl TableSource for GooseTableSource {
         }
         fp.u64(self.files.len() as u64);
         for f in &self.files {
+            fp.str(&f.location);
             fp.u64(f.data_end);
+            fp.u64(f.file.file_len);
+            fp.bytes(&f.file.trailer.encode());
             fp.u64(f.file.num_stripes() as u64);
             for s_idx in 0..f.file.num_stripes() {
                 if let Ok(sv) = f.file.stripe(s_idx) {
