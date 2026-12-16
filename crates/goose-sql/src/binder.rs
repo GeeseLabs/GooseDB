@@ -307,7 +307,7 @@ pub enum SqlStatement {
         location: String,
         format: SinkFormat,
         format_version: u8,
-        options: goose_ir::SinkOptions,
+        options: Box<goose_ir::SinkOptions>,
         or_replace: bool,
         if_not_exists: bool,
     },

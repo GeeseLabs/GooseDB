@@ -24,6 +24,7 @@ use crate::expr::Expr;
 use crate::expr::ScalarFunc;
 use crate::expr::UnaryOp;
 use crate::plan::AsofMatchOp;
+use crate::plan::JoinKind;
 use crate::plan::JoinType;
 use crate::plan::LogicalPlan;
 use crate::plan::ParquetEncoderProfile;
@@ -564,32 +565,25 @@ impl LogicalPlan {
                 .attr("groupBy", format!("[[{}]]", labels.list(group_exprs)))
                 .attr("aggr", format!("[[{}]]", labels.list(aggr_exprs))),
             Self::Join {
-                join_type,
-                on,
-                filter,
-                ..
-            } => ExplainNode::new("Join")
-                .attr("join_type", join_type)
-                .attr("on", keys(on))
-                .optional("filter", filter.as_ref().map(|e| labels.expr(e))),
-            Self::AsofJoin {
-                join_type,
-                on,
-                left_time,
-                right_time,
-                match_op,
-                ..
-            } => ExplainNode::new("AsofJoin")
-                .attr("join_type", format!("{join_type:?}"))
-                .attr("on", keys(on))
-                .attr(
-                    "match",
-                    format!(
-                        "{} {match_op} {}",
-                        labels.expr(left_time),
-                        labels.expr(right_time)
+                kind, on, filter, ..
+            } => match kind {
+                JoinKind::Regular(join_type) => ExplainNode::new("Join")
+                    .attr("join_type", join_type)
+                    .attr("on", keys(on))
+                    .optional("filter", filter.as_ref().map(|e| labels.expr(e))),
+                JoinKind::Asof(asof) => ExplainNode::new("AsofJoin")
+                    .attr("join_type", format!("{:?}", asof.join_type))
+                    .attr("on", keys(on))
+                    .attr(
+                        "match",
+                        format!(
+                            "{} {} {}",
+                            labels.expr(&asof.left_time),
+                            asof.match_op,
+                            labels.expr(&asof.right_time)
+                        ),
                     ),
-                ),
+            },
             Self::Sort { exprs, .. } => {
                 ExplainNode::new("Sort").attr("exprs", format!("[{}]", labels.sort(exprs)))
             }

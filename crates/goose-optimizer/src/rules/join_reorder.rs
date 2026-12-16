@@ -111,7 +111,7 @@ impl JoinReorder {
         if !matches!(
             root,
             LogicalPlan::Join {
-                join_type: JoinType::Inner | JoinType::Cross,
+                kind: goose_ir::JoinKind::Regular(JoinType::Inner | JoinType::Cross),
                 ..
             }
         ) {
@@ -391,7 +391,7 @@ fn estimated_leaf_layout(
         LogicalPlan::Join {
             left,
             right,
-            join_type,
+            kind: goose_ir::JoinKind::Regular(join_type),
             on,
             ..
         } => {
@@ -512,7 +512,7 @@ fn reorder(
             })
         }
         LogicalPlan::Join {
-            join_type: JoinType::Inner | JoinType::Cross,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner | JoinType::Cross),
             ..
         } => reorder_component(
             plan,
@@ -525,7 +525,7 @@ fn reorder(
         LogicalPlan::Join {
             left,
             right,
-            join_type,
+            kind: goose_ir::JoinKind::Regular(join_type),
             on,
             ..
         } if cx.pool.workers > 1 => {
@@ -676,7 +676,7 @@ impl<'a> JoinRegion<'a> {
                 LogicalPlan::Join {
                     left,
                     right,
-                    join_type: JoinType::Inner | JoinType::Cross,
+                    kind: goose_ir::JoinKind::Regular(JoinType::Inner | JoinType::Cross),
                     on,
                     filter,
                     ..
@@ -1064,7 +1064,7 @@ fn join_plan_cost(
             right,
             on,
             filter,
-            join_type: kind @ (JoinType::Inner | JoinType::Cross),
+            kind: goose_ir::JoinKind::Regular(kind @ (JoinType::Inner | JoinType::Cross)),
             ..
         } => {
             let ndvs = on
@@ -1148,7 +1148,7 @@ impl Bridge {
                     left,
                     right,
                     on,
-                    join_type: JoinType::Inner | JoinType::Cross,
+                    kind: goose_ir::JoinKind::Regular(JoinType::Inner | JoinType::Cross),
                     ..
                 } => {
                     let external = |e| {
@@ -1286,7 +1286,7 @@ fn abandon(
         } else {
             let result = match child {
                 LogicalPlan::Join {
-                    join_type: JoinType::Inner | JoinType::Cross,
+                    kind: goose_ir::JoinKind::Regular(JoinType::Inner | JoinType::Cross),
                     ..
                 } => reorder_component(child.take(), cx, cte_plans, cte_ests, &[], visited)?,
                 LogicalPlan::Filter { .. } | LogicalPlan::Project { .. } => {
@@ -2064,11 +2064,11 @@ fn join_inputs(
     let join = LogicalPlan::Join {
         left,
         right,
-        join_type: if on.is_empty() {
+        kind: goose_ir::JoinKind::Regular(if on.is_empty() {
             JoinType::Cross
         } else {
             JoinType::Inner
-        },
+        }),
         on,
         filter: None,
         schema,
@@ -2256,7 +2256,7 @@ fn retained_join(mut plan: &LogicalPlan) -> bool {
     matches!(
         plan,
         LogicalPlan::Join {
-            join_type: JoinType::Inner | JoinType::Cross,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner | JoinType::Cross),
             ..
         }
     )

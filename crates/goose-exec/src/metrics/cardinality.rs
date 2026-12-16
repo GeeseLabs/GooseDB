@@ -122,8 +122,10 @@ impl CardinalityProfile {
             L::Filter { .. } => K::Filter,
             L::Project { .. } => K::Project,
             L::Aggregate { .. } => K::HashAgg(ProfileHashAggMode::Single),
-            L::Join { .. } => K::HashJoin,
-            L::AsofJoin { .. } => K::AsofJoin,
+            L::Join { kind, .. } => match kind {
+                goose_ir::JoinKind::Regular(_) => K::HashJoin,
+                goose_ir::JoinKind::Asof(_) => K::AsofJoin,
+            },
             L::Sort { .. } => K::Sort,
             L::Limit {
                 input,
@@ -192,7 +194,12 @@ impl CardinalityProfile {
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join(" AND "),
-            L::Join { on, filter, .. } => on
+            L::Join {
+                kind: goose_ir::JoinKind::Regular(_),
+                on,
+                filter,
+                ..
+            } => on
                 .iter()
                 .map(|(l, r)| format!("{l} = {r}"))
                 .chain(filter.iter().map(ToString::to_string))

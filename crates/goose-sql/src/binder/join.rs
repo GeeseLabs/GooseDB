@@ -229,18 +229,21 @@ impl SqlBinder<'_> {
                 ));
             };
         Ok((
-            LogicalPlan::AsofJoin {
+            LogicalPlan::Join {
                 left: std::mem::take(left),
                 right: std::mem::take(right),
-                join_type: if kind == JoinType::Left {
-                    AsofJoinType::Left
-                } else {
-                    AsofJoinType::Inner
-                },
+                kind: goose_ir::JoinKind::asof(
+                    if kind == JoinType::Left {
+                        AsofJoinType::Left
+                    } else {
+                        AsofJoinType::Inner
+                    },
+                    left_time,
+                    right_time,
+                    match_op,
+                ),
                 on: std::mem::take(on),
-                left_time,
-                right_time,
-                match_op,
+                filter: None,
                 schema: schema.clone(),
             },
             scope,
@@ -517,7 +520,7 @@ impl SqlBinder<'_> {
         let plan = LogicalPlan::Join {
             left: Box::new(left_plan),
             right: Box::new(right_plan),
-            join_type,
+            kind: join_type.into(),
             on,
             filter,
             schema: out_schema,

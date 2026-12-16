@@ -136,7 +136,6 @@ impl SubqueryIdentity {
             | LogicalPlan::Window { schema, .. }
             | LogicalPlan::Project { schema, .. }
             | LogicalPlan::Join { schema, .. }
-            | LogicalPlan::AsofJoin { schema, .. }
             | LogicalPlan::SetOperation { schema, .. }
             | LogicalPlan::Union { schema, .. } => self.fields(&schema.fields),
             LogicalPlan::TableScan(spec) => self.fields(&spec.projected_schema().fields),
@@ -240,7 +239,10 @@ impl Rewrite {
             let original = node.schema();
             let result = match &mut node {
                 LogicalPlan::Join {
-                    join_type: JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full,
+                    kind:
+                        goose_ir::JoinKind::Regular(
+                            JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Full,
+                        ),
                     on,
                     filter,
                     ..
@@ -257,7 +259,7 @@ impl Rewrite {
                 LogicalPlan::Join {
                     left,
                     right,
-                    join_type,
+                    kind: goose_ir::JoinKind::Regular(join_type),
                     ..
                 } if matches!(
                     join_type,
@@ -804,7 +806,7 @@ impl Rewrite {
                         LogicalPlan::Join {
                             left: Box::new(evaluated),
                             right: Box::new(wrap_filter(left.clone(), vec![mask.clone()])),
-                            join_type: JoinType::LeftSemi,
+                            kind: goose_ir::JoinKind::Regular(JoinType::LeftSemi),
                             on: vec![],
                             filter: None,
                             schema,
@@ -890,7 +892,7 @@ impl Rewrite {
         let mut join = LogicalPlan::Join {
             left: Box::new(left),
             right: Box::new(right),
-            join_type: ty,
+            kind: goose_ir::JoinKind::Regular(ty),
             on: keys,
             filter: combine_conjunction(residual),
             schema: Schema::new(fields),

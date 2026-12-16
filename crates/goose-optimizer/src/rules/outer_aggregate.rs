@@ -57,7 +57,7 @@ pub(super) fn place(
     let LogicalPlan::Join {
         left,
         right,
-        join_type,
+        kind: goose_ir::JoinKind::Regular(join_type),
         on,
         filter: None,
         schema: joined,
@@ -285,7 +285,7 @@ pub(super) fn place(
     let join = LogicalPlan::Join {
         left,
         right,
-        join_type: *join_type,
+        kind: goose_ir::JoinKind::Regular(*join_type),
         on: on.clone(),
         filter: None,
         schema: Schema::new(joined_fields),

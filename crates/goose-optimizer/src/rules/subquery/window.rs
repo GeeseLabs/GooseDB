@@ -201,7 +201,7 @@ impl<'a> JoinBag<'a> {
     fn collect(&mut self, plan: &'a LogicalPlan) -> Option<()> {
         match plan {
             LogicalPlan::Join {
-                join_type: JoinType::Cross | JoinType::Inner,
+                kind: goose_ir::JoinKind::Regular(JoinType::Cross | JoinType::Inner),
                 left,
                 right,
                 on,
@@ -496,7 +496,7 @@ fn repeatable_input(plan: &LogicalPlan) -> bool {
         LogicalPlan::Join {
             left,
             right,
-            join_type: JoinType::Cross | JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(JoinType::Cross | JoinType::Inner),
             ..
         } => repeatable_input(left) && repeatable_input(right),
         _ => false,

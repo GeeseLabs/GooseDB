@@ -70,7 +70,7 @@ fn narrow_project_node(node: &mut LogicalPlan) -> bool {
     let LogicalPlan::Join {
         left,
         right,
-        join_type: JoinType::Inner,
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
         on,
         filter,
         schema: join_schema,
@@ -149,7 +149,7 @@ fn unwrap_passthrough_project(
     if matches!(
         plan,
         LogicalPlan::Join {
-            join_type: JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
             ..
         }
     ) {
@@ -163,7 +163,7 @@ fn unwrap_passthrough_project(
         && matches!(
             input.as_ref(),
             LogicalPlan::Join {
-                join_type: JoinType::Inner,
+                kind: goose_ir::JoinKind::Regular(JoinType::Inner),
                 ..
             }
         )
@@ -222,7 +222,7 @@ fn narrow_filter_disjunction(node: &mut LogicalPlan) -> bool {
     let LogicalPlan::Join {
         left,
         right,
-        join_type: JoinType::Inner,
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
         schema: join_schema,
         ..
     } = join_node
@@ -787,7 +787,7 @@ mod tests {
                     "r",
                     right_schema.clone(),
                 ))),
-                join_type: JoinType::Inner,
+                kind: goose_ir::JoinKind::Regular(JoinType::Inner),
                 on: vec![(col_ref(&lk), col_ref(&rk))],
                 filter: None,
                 schema: join_schema.clone(),
@@ -823,7 +823,7 @@ mod tests {
                     "r",
                     right_schema.clone(),
                 ))),
-                join_type: JoinType::Inner,
+                kind: goose_ir::JoinKind::Regular(JoinType::Inner),
                 on: vec![(col_ref(&lk), col_ref(&rk))],
                 filter: None,
                 schema: join_schema.clone(),
@@ -848,7 +848,7 @@ mod tests {
                     "r",
                     right_schema.clone(),
                 ))),
-                join_type: JoinType::Left,
+                kind: goose_ir::JoinKind::Regular(JoinType::Left),
                 on: vec![(col_ref(&lk), col_ref(&rk))],
                 filter: None,
                 schema: join_schema.clone(),
@@ -869,7 +869,7 @@ mod tests {
                 "r2",
                 Schema::new(vec![c.clone(), d.clone()]),
             ))),
-            join_type: JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
             on: vec![],
             filter: None,
             schema: right_schema.clone(),
@@ -889,7 +889,7 @@ mod tests {
             input: Box::new(LogicalPlan::Join {
                 left: Box::new(inner_join.clone()),
                 right: Box::new(LogicalPlan::TableScan(filtered_right)),
-                join_type: JoinType::Inner,
+                kind: goose_ir::JoinKind::Regular(JoinType::Inner),
                 on: vec![(col_ref(&rk), col_ref(&lk))],
                 filter: None,
                 schema: flipped_join_schema.clone(),
@@ -903,7 +903,7 @@ mod tests {
             input: Box::new(LogicalPlan::Join {
                 left: Box::new(inner_join),
                 right: Box::new(LogicalPlan::TableScan(TableScanSpec::new("l", left_schema))),
-                join_type: JoinType::Inner,
+                kind: goose_ir::JoinKind::Regular(JoinType::Inner),
                 on: vec![(col_ref(&rk), col_ref(&lk))],
                 filter: None,
                 schema: flipped_join_schema,
@@ -948,7 +948,7 @@ mod tests {
         let c_ca = LogicalPlan::Join {
             left: Box::new(c),
             right: Box::new(ca),
-            join_type: JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
             on: vec![(col_ref(&f_c_a), col_ref(&f_ca_k))],
             filter: None,
             schema: Schema::new(vec![
@@ -971,7 +971,7 @@ mod tests {
         let outer_join = LogicalPlan::Join {
             left: Box::new(cs),
             right: Box::new(c_ca),
-            join_type: JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
             on: vec![(col_ref(&f_cs_k), col_ref(&f_c_k))],
             filter: None,
             schema: join_schema.clone(),
@@ -1074,7 +1074,7 @@ mod tests {
             input: Box::new(LogicalPlan::Join {
                 left: left.clone(),
                 right: right.clone(),
-                join_type: JoinType::Left,
+                kind: goose_ir::JoinKind::Regular(JoinType::Left),
                 on: on.clone(),
                 filter: None,
                 schema: schema.clone(),
@@ -1149,7 +1149,7 @@ mod tests {
         let dup_join = LogicalPlan::Join {
             left: Box::new(dup_left),
             right: Box::new(dup_right),
-            join_type: JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
             on: vec![(col_ref(&dup_k1), col_ref(&dup_k2))],
             filter: None,
             schema: Schema::new(vec![dup_k1, dup_b.clone(), dup_k2, dup_a.clone()]),
@@ -1218,7 +1218,7 @@ mod tests {
             input: Box::new(LogicalPlan::Join {
                 left: Box::new(left_scan.clone()),
                 right: Box::new(right_plan),
-                join_type: JoinType::Inner,
+                kind: goose_ir::JoinKind::Regular(JoinType::Inner),
                 on: vec![(col_ref(&f_lk), col_ref(&f_rk))],
                 filter: None,
                 schema: Schema::new(vec![

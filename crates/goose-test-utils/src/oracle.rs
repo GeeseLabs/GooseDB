@@ -276,16 +276,19 @@ pub fn eval_oracle(
             }
             Ok(out)
         }
-        LogicalPlan::AsofJoin {
+        LogicalPlan::Join {
             left,
             right,
-            join_type,
+            kind: goose_ir::JoinKind::Asof(asof),
             on,
-            left_time,
-            right_time,
-            match_op,
             ..
         } => {
+            let goose_ir::AsofJoinSpec {
+                join_type,
+                left_time,
+                right_time,
+                match_op,
+            } = asof.as_ref();
             let ls = left.schema();
             let rs = right.schema();
             let left = eval_oracle(left, ctx)?;
@@ -338,7 +341,7 @@ pub fn eval_oracle(
         LogicalPlan::Join {
             left,
             right,
-            join_type,
+            kind: goose_ir::JoinKind::Regular(join_type),
             on,
             filter,
             ..

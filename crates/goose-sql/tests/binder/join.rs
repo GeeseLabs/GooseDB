@@ -56,11 +56,9 @@ fn names(expr: &Expr) -> String {
 
 fn first_join(sql: &str) -> LogicalPlan {
     let plan = bind(sql);
-    find_plan(&plan, &|p| {
-        matches!(p, LogicalPlan::Join { .. } | LogicalPlan::AsofJoin { .. })
-    })
-    .cloned()
-    .unwrap_or_else(|| panic!("{sql}: no join in {plan:?}"))
+    find_plan(&plan, &|p| matches!(p, LogicalPlan::Join { .. }))
+        .cloned()
+        .unwrap_or_else(|| panic!("{sql}: no join in {plan:?}"))
 }
 
 fn keys(on: &[(Expr, Expr)]) -> Vec<String> {
@@ -77,7 +75,7 @@ fn on_equalities_become_left_oriented_keys_and_the_rest_stays_residual() {
     );
 
     let LogicalPlan::Join {
-        join_type,
+        kind: goose_ir::JoinKind::Regular(join_type),
         on,
         filter,
         ..
@@ -109,7 +107,7 @@ fn join_types_set_output_columns_and_nullability() {
         let joined = first_join(&sql);
 
         let LogicalPlan::Join {
-            join_type: actual,
+            kind: goose_ir::JoinKind::Regular(actual),
             schema,
             on,
             ..
@@ -128,7 +126,12 @@ fn join_types_set_output_columns_and_nullability() {
     }
     let joined = first_join("SELECT * FROM t CROSS JOIN u");
 
-    let LogicalPlan::Join { join_type, on, .. } = &joined else {
+    let LogicalPlan::Join {
+        kind: goose_ir::JoinKind::Regular(join_type),
+        on,
+        ..
+    } = &joined
+    else {
         unreachable!()
     };
     assert_eq!((*join_type, on.len()), (JoinType::Cross, 0));
@@ -209,14 +212,24 @@ fn natural_joins_use_every_shared_visible_name() {
     assert_eq!(keys(on), ["a=a", "b=b"]);
     let joined = first_join("SELECT * FROM t NATURAL LEFT JOIN u");
 
-    let LogicalPlan::Join { join_type, on, .. } = &joined else {
+    let LogicalPlan::Join {
+        kind: goose_ir::JoinKind::Regular(join_type),
+        on,
+        ..
+    } = &joined
+    else {
         unreachable!()
     };
     assert_eq!((*join_type, keys(on)), (JoinType::Left, vec!["b=b".into()]));
     // No shared names turns an inner NATURAL join into a cross join.
     let joined = first_join("SELECT * FROM t NATURAL JOIN v");
 
-    let LogicalPlan::Join { join_type, on, .. } = &joined else {
+    let LogicalPlan::Join {
+        kind: goose_ir::JoinKind::Regular(join_type),
+        on,
+        ..
+    } = &joined
+    else {
         unreachable!()
     };
     assert_eq!((*join_type, on.len()), (JoinType::Cross, 0));
@@ -262,24 +275,21 @@ fn asof_joins_orient_the_time_inequality_from_left_to_right() {
     ] {
         let joined = first_join(sql);
 
-        let LogicalPlan::AsofJoin {
-            join_type: actual,
+        let LogicalPlan::Join {
+            kind: goose_ir::JoinKind::Asof(asof),
             on,
-            left_time,
-            right_time,
-            match_op: op,
             ..
         } = &joined
         else {
             panic!("{sql}: expected an ASOF join");
         };
         assert_eq!(
-            (*actual, *op, on.len()),
+            (asof.join_type, asof.match_op, on.len()),
             (join_type, match_op, equalities),
             "{sql}"
         );
-        assert_eq!(names(left_time), "c", "{sql}");
-        assert_eq!(names(right_time), "d", "{sql}");
+        assert_eq!(names(&asof.left_time), "c", "{sql}");
+        assert_eq!(names(&asof.right_time), "d", "{sql}");
     }
     for (sql, message) in [
         (

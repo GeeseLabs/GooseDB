@@ -437,7 +437,7 @@ fn plan_wide_join(edges: &[(usize, usize)], rows: impl Fn(usize) -> usize) -> us
                 LogicalPlan::Join {
                     left: Box::new(left),
                     right: Box::new(scan),
-                    join_type: JoinType::Inner,
+                    kind: goose_ir::JoinKind::Regular(JoinType::Inner),
                     on: vec![(col(format!("b{from}")), col(format!("a{to}")))],
                     filter: None,
                     schema: Schema::new(fields.clone()),

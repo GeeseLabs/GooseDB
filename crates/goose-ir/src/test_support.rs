@@ -233,7 +233,7 @@ fn bind_plan_in_place(plan: &mut LogicalPlan, outer: &mut Vec<Schema>) {
         LogicalPlan::Join {
             left,
             right,
-            join_type,
+            kind,
             on,
             filter,
             schema,
@@ -248,16 +248,30 @@ fn bind_plan_in_place(plan: &mut LogicalPlan, outer: &mut Vec<Schema>) {
             for (l, r) in on {
                 let lt = std::mem::replace(l, crate::lit(false));
                 let lt = bind_expr(lt, &ls, outer);
-                *l = bind_expr(lt, &combined, outer);
+                *l = if kind.is_asof() {
+                    lt
+                } else {
+                    bind_expr(lt, &combined, outer)
+                };
                 let rt = std::mem::replace(r, crate::lit(false));
                 let rt = bind_expr(rt, &rs, outer);
-                *r = bind_expr(rt, &combined, outer);
+                *r = if kind.is_asof() {
+                    rt
+                } else {
+                    bind_expr(rt, &combined, outer)
+                };
+            }
+            if let crate::JoinKind::Asof(asof) = kind {
+                let lt = std::mem::replace(&mut asof.left_time, crate::lit(false));
+                asof.left_time = bind_expr(lt, &ls, outer);
+                let rt = std::mem::replace(&mut asof.right_time, crate::lit(false));
+                asof.right_time = bind_expr(rt, &rs, outer);
             }
             if let Some(f) = filter {
                 let taken = std::mem::replace(f, crate::lit(false));
                 *f = bind_expr(taken, &combined, outer);
             }
-            let source_fields: &[Field] = match join_type {
+            let source_fields: &[Field] = match kind.schema_join_type() {
                 JoinType::LeftSemi
                 | JoinType::LeftAnti
                 | JoinType::LeftMark
@@ -266,34 +280,6 @@ fn bind_plan_in_place(plan: &mut LogicalPlan, outer: &mut Vec<Schema>) {
                 _ => &combined.fields,
             };
             copy_or_stamp_ids(schema, source_fields);
-        }
-        LogicalPlan::AsofJoin {
-            left,
-            right,
-            on,
-            left_time,
-            right_time,
-            schema,
-            ..
-        } => {
-            bind_plan_in_place(left, outer);
-            let ls = left.schema();
-            outer.push(ls.clone());
-            bind_plan_in_place(right, outer);
-            outer.pop();
-            let rs = right.schema();
-            let combined = ls.merge(&rs);
-            for (l, r) in on {
-                let lt = std::mem::replace(l, crate::lit(false));
-                *l = bind_expr(lt, &ls, outer);
-                let rt = std::mem::replace(r, crate::lit(false));
-                *r = bind_expr(rt, &rs, outer);
-            }
-            let lt = std::mem::replace(left_time, crate::lit(false));
-            *left_time = bind_expr(lt, &ls, outer);
-            let rt = std::mem::replace(right_time, crate::lit(false));
-            *right_time = bind_expr(rt, &rs, outer);
-            copy_or_stamp_ids(schema, &combined.fields);
         }
         LogicalPlan::Sort { input, exprs } => {
             bind_plan_in_place(input, outer);

@@ -124,7 +124,7 @@ impl FanoutEstimate {
             LogicalPlan::Join {
                 left,
                 right,
-                join_type,
+                kind: goose_ir::JoinKind::Regular(join_type),
                 on,
                 ..
             } => {
@@ -893,15 +893,10 @@ impl<'a> PlanSizer<'a> {
                 };
                 scaled(combined, bound.est_rows)
             }
-            LogicalPlan::AsofJoin {
+            LogicalPlan::Join {
                 left,
                 right,
-                schema,
-                ..
-            }
-            | LogicalPlan::Join {
-                left,
-                right,
+                kind,
                 schema,
                 ..
             } => {
@@ -910,9 +905,7 @@ impl<'a> PlanSizer<'a> {
                 let merged = rows::join_rows(p, l.cardinality(), r.cardinality(), |plan, e| {
                     self.ndv(plan, e)
                 });
-                let right = (matches!(p, LogicalPlan::AsofJoin { .. })
-                    || schema.len() > left.schema_ref().len())
-                .then_some(r);
+                let right = (kind.is_asof() || schema.len() > left.schema_ref().len()).then_some(r);
                 join_size(merged.est_rows, merged.base_rows, schema, l, right)
             }
             LogicalPlan::Values { .. } => {
@@ -1247,7 +1240,7 @@ mod tests {
         let join = LogicalPlan::Join {
             left: Box::new(fact_scan),
             right: Box::new(dim_scan),
-            join_type: JoinType::Inner,
+            kind: JoinType::Inner.into(),
             on: vec![(goose_ir::col("k"), goose_ir::col("k"))],
             filter: None,
             schema: out_schema,

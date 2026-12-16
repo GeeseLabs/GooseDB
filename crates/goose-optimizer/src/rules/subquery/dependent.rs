@@ -115,7 +115,9 @@ impl DependentJoin {
                 | LogicalPlan::Union { .. }
                 | LogicalPlan::Window { .. }
                 | LogicalPlan::Join {
-                    join_type: JoinType::Left | JoinType::Full | JoinType::Right,
+                    kind: goose_ir::JoinKind::Regular(
+                        JoinType::Left | JoinType::Full | JoinType::Right
+                    ),
                     ..
                 }
         ) || (aggregate && above_aggregate))
@@ -251,7 +253,7 @@ impl DependentJoin {
             return Ok(LogicalPlan::Join {
                 left: Box::new(plan),
                 right: Box::new(self.domain.clone()),
-                join_type: JoinType::Cross,
+                kind: goose_ir::JoinKind::Regular(JoinType::Cross),
                 on: vec![],
                 filter: None,
                 schema: self.extended(original),
@@ -320,7 +322,7 @@ impl DependentJoin {
             LogicalPlan::Join {
                 left,
                 right,
-                join_type,
+                kind: goose_ir::JoinKind::Regular(join_type),
                 on,
                 filter,
                 schema,
@@ -491,7 +493,7 @@ impl DependentJoin {
             right: Box::new(seen),
             on: vec![],
             filter: combine_conjunction(conditions),
-            join_type: JoinType::LeftAnti,
+            kind: goose_ir::JoinKind::Regular(JoinType::LeftAnti),
             schema: self.domain.schema(),
         };
         let defaults = LogicalPlan::Join {
@@ -499,7 +501,7 @@ impl DependentJoin {
             right: Box::new(absent),
             on: vec![],
             filter: None,
-            join_type: JoinType::Cross,
+            kind: goose_ir::JoinKind::Regular(JoinType::Cross),
             schema: schema.clone(),
         };
         LogicalPlan::Union {
@@ -545,7 +547,7 @@ impl DependentJoin {
         let joined = LogicalPlan::Join {
             left: Box::new(left),
             right: Box::new(right),
-            join_type: JoinType::Left,
+            kind: goose_ir::JoinKind::Regular(JoinType::Left),
             on: vec![],
             filter: combine_conjunction(keys),
             schema,

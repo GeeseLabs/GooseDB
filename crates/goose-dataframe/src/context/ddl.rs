@@ -79,11 +79,12 @@ impl SessionContext {
                 location,
                 format,
                 format_version,
-                mut options,
+                options,
                 or_replace,
                 if_not_exists,
                 ..
             } => {
+                let mut options = *options;
                 let msg = if temporary {
                     let mode = if or_replace {
                         goose_ir::SinkWriteMode::Overwrite

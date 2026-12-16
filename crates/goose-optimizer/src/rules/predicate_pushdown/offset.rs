@@ -392,7 +392,7 @@ fn exact_column_bound(
         Join {
             left,
             right,
-            join_type,
+            kind: goose_ir::JoinKind::Regular(join_type),
             ..
         } => {
             let (input, i) = join_source(*join_type, left, right, index)?;
@@ -686,7 +686,7 @@ mod tests {
             schema: right.schema(),
             left: Box::new(scan("l", &["k"])),
             right: Box::new(right),
-            join_type: JoinType::RightSemi,
+            kind: goose_ir::JoinKind::Regular(JoinType::RightSemi),
             on: vec![],
             filter: None,
         };

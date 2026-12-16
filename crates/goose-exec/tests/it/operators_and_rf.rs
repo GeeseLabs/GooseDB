@@ -147,7 +147,7 @@ fn test_exact_rf_semi_join_elision_and_edge_cases() {
         let join = LogicalPlan::Join {
             left: scan("fact", &fact_schema),
             right,
-            join_type,
+            kind: goose_ir::JoinKind::Regular(join_type),
             on: vec![(col("fk1"), col("dk"))],
             filter: None,
             schema: if join_type == JoinType::LeftSemi {
@@ -195,13 +195,13 @@ fn test_exact_rf_semi_join_elision_and_edge_cases() {
             left: Box::new(LogicalPlan::Join {
                 left: scan("fact", &fact_schema),
                 right: scan("dim2", &dim2_schema),
-                join_type: JoinType::Inner,
+                kind: goose_ir::JoinKind::Regular(JoinType::Inner),
                 on: vec![(col("fk2"), col("dk2"))],
                 filter: None,
                 schema: j1_schema,
             }),
             right: scan("dim_u", &dim_schema),
-            join_type: JoinType::Inner,
+            kind: goose_ir::JoinKind::Regular(JoinType::Inner),
             on: vec![(col("fk1"), col("dk"))],
             filter: None,
             schema: j2_schema,

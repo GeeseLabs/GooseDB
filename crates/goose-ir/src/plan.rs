@@ -770,6 +770,99 @@ impl AsofMatchOp {
     }
 }
 
+/// Timestamp matching clause for an as-of join.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AsofJoinSpec {
+    pub join_type: AsofJoinType,
+    pub left_time: Expr,
+    pub right_time: Expr,
+    pub match_op: AsofMatchOp,
+}
+
+/// Logical join semantics: standard relational join or as-of timestamp join.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum JoinKind {
+    /// Standard relational join (`Inner`, `Left`, `Right`, `Full`, `Cross`,
+    /// `Semi`/`Anti`/`Mark`/`Single`).
+    Regular(JoinType),
+    /// As-of join matching the single nearest qualifying right timestamp per left row.
+    Asof(Box<AsofJoinSpec>),
+}
+
+impl From<JoinType> for JoinKind {
+    fn from(join_type: JoinType) -> Self {
+        Self::Regular(join_type)
+    }
+}
+
+impl JoinKind {
+    pub fn asof(
+        join_type: AsofJoinType,
+        left_time: Expr,
+        right_time: Expr,
+        match_op: AsofMatchOp,
+    ) -> Self {
+        Self::Asof(Box::new(AsofJoinSpec {
+            join_type,
+            left_time,
+            right_time,
+            match_op,
+        }))
+    }
+
+    pub fn as_regular(&self) -> Option<JoinType> {
+        match self {
+            Self::Regular(join_type) => Some(*join_type),
+            Self::Asof(_) => None,
+        }
+    }
+
+    pub fn as_asof(&self) -> Option<&AsofJoinSpec> {
+        match self {
+            Self::Asof(spec) => Some(spec),
+            Self::Regular(_) => None,
+        }
+    }
+
+    pub fn is_asof(&self) -> bool {
+        matches!(self, Self::Asof(_))
+    }
+
+    /// Relational join type governing output column layout and null-padding.
+    pub fn schema_join_type(&self) -> JoinType {
+        match self {
+            Self::Regular(join_type) => *join_type,
+            Self::Asof(spec) => spec.join_type.into(),
+        }
+    }
+
+    pub fn time_exprs(&self) -> Option<(&Expr, &Expr)> {
+        self.as_asof()
+            .map(|spec| (&spec.left_time, &spec.right_time))
+    }
+
+    pub fn input_columns(
+        &self,
+        schemas: (&Schema, &Schema),
+        on: &[(Expr, Expr)],
+        filter: Option<&Expr>,
+        required: &HashSet<ColumnId>,
+    ) -> (HashSet<ColumnId>, HashSet<ColumnId>) {
+        match self {
+            Self::Regular(join_type) => {
+                join_type.input_columns(schemas, on, filter, None, required)
+            }
+            Self::Asof(spec) => JoinType::Inner.input_columns(
+                schemas,
+                on,
+                filter,
+                Some((&spec.left_time, &spec.right_time)),
+                required,
+            ),
+        }
+    }
+}
+
 /// Advisory membership from a completed exchange. An exact set is indexed from a
 /// word-aligned signed base; a Bloom set hashes every key into a power-of-two ring.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -894,19 +987,9 @@ pub enum LogicalPlan {
     Join {
         left: Box<LogicalPlan>,
         right: Box<LogicalPlan>,
-        join_type: JoinType,
+        kind: JoinKind,
         on: Vec<(Expr, Expr)>,
         filter: Option<Expr>,
-        schema: Schema,
-    },
-    AsofJoin {
-        left: Box<LogicalPlan>,
-        right: Box<LogicalPlan>,
-        join_type: AsofJoinType,
-        on: Vec<(Expr, Expr)>,
-        left_time: Expr,
-        right_time: Expr,
-        match_op: AsofMatchOp,
         schema: Schema,
     },
     Sort {
@@ -978,8 +1061,7 @@ impl_plan_traits! {
     Filter { input, predicate },
     Project { input, exprs, schema },
     Aggregate { default_groups, input, group_exprs, aggr_exprs, schema },
-    Join { left, right, join_type, on, filter, schema },
-    AsofJoin { left, right, join_type, on, left_time, right_time, match_op, schema },
+    Join { left, right, kind, on, filter, schema },
     Sort { input, exprs },
     Limit { input, skip, fetch },
     SetOperation { inputs, op, all, schema },
@@ -1116,7 +1198,7 @@ macro_rules! logical_inputs {
                     for cte in ctes { visit(&$($mutable)? cte.plan)?; }
                     visit(body)
                 }
-                Self::Join { left, right, .. } | Self::AsofJoin { left, right, .. } => {
+                Self::Join { left, right, .. } => {
                     visit(left)?;
                     visit(right)
                 }
@@ -1142,14 +1224,13 @@ macro_rules! logical_inputs {
                 Self::Filter { predicate, .. } => visit(predicate),
                 Self::Project { exprs, .. } => exprs.$iter().try_for_each(visit),
                 Self::Aggregate { group_exprs, aggr_exprs, .. } => group_exprs.$iter().chain(aggr_exprs).try_for_each(visit),
-                Self::Join { on, filter, .. } => {
+                Self::Join { kind, on, filter, .. } => {
                     for (left, right) in on { visit(left)?; visit(right)?; }
+                    if let JoinKind::Asof(asof) = kind {
+                        visit(&$($mutable)? asof.left_time)?;
+                        visit(&$($mutable)? asof.right_time)?;
+                    }
                     filter.$iter().try_for_each(visit)
-                }
-                Self::AsofJoin { on, left_time, right_time, .. } => {
-                    for (left, right) in on { visit(left)?; visit(right)?; }
-                    visit(left_time)?;
-                    visit(right_time)
                 }
                 Self::Sort { exprs, .. } =>
                     exprs.$iter().try_for_each(|key| visit(&$($mutable)? key.expr)),
@@ -1496,7 +1577,6 @@ impl LogicalPlan {
             | LogicalPlan::Project { schema, .. }
             | LogicalPlan::Aggregate { schema, .. }
             | LogicalPlan::Join { schema, .. }
-            | LogicalPlan::AsofJoin { schema, .. }
             | LogicalPlan::SetOperation { schema, .. }
             | LogicalPlan::Union { schema, .. }
             | LogicalPlan::Values { schema, .. } => Cow::Borrowed(schema),
@@ -1584,23 +1664,12 @@ impl LogicalPlan {
                 schema
             ),
             Self::Join {
-                join_type,
+                kind,
                 on,
                 filter,
                 schema,
                 ..
-            } => binary!(Join, join_type, on, filter, schema),
-            Self::AsofJoin {
-                join_type,
-                on,
-                left_time,
-                right_time,
-                match_op,
-                schema,
-                ..
-            } => binary!(
-                AsofJoin, join_type, on, left_time, right_time, match_op, schema
-            ),
+            } => binary!(Join, kind, on, filter, schema),
             Self::Sort { exprs, .. } => unary!(Sort, "Sort takes 1 child", exprs),
             Self::Limit { skip, fetch, .. } => unary!(Limit, "Limit takes 1 child", skip, fetch),
             Self::SetOperation {

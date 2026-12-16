@@ -20,7 +20,6 @@ use goose_ir::Field;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::SinkFormat;
-use goose_ir::SinkOptions;
 use goose_ir::SinkSpec;
 use goose_ir::SinkWriteMode;
 use goose_ir::TableScanSpec;
@@ -125,7 +124,7 @@ impl SqlBinder<'_> {
             location: spec.target_path,
             format: spec.format,
             format_version,
-            options: spec.options,
+            options: Box::new(spec.options),
             or_replace,
             if_not_exists,
         })
@@ -506,7 +505,7 @@ impl SqlBinder<'_> {
                     partition_by: Vec::new(),
                     format: SinkFormat::Memory,
                     format_version: 0,
-                    options: SinkOptions::default(),
+                    options: Box::default(),
                     or_replace,
                     if_not_exists,
                 });

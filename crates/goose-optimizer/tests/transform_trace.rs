@@ -71,7 +71,7 @@ fn positive_equivalence_and_pushdown_trace_snapshot() {
     let join = LogicalPlan::Join {
         left: Box::new(left),
         right: Box::new(right),
-        join_type: JoinType::Inner,
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
         on: vec![(o_cust.clone(), c_id.clone())],
         filter: None,
         schema: join_schema,
@@ -129,7 +129,7 @@ fn negative_guard_why_not_left_join_without_unique_key_snapshot() {
     let join = LogicalPlan::Join {
         left: Box::new(left),
         right: Box::new(right),
-        join_type: JoinType::Left,
+        kind: goose_ir::JoinKind::Regular(JoinType::Left),
         on: vec![(k.clone(), rk)],
         filter: None,
         schema: join_schema,
@@ -333,7 +333,7 @@ fn positive_cte_ref_ssa_self_join_equivalence_snapshot() {
     let join = LogicalPlan::Join {
         left: Box::new(c1),
         right: Box::new(c2),
-        join_type: JoinType::Inner,
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
         on: vec![(c1_k.clone(), c2_k)],
         filter: None,
         schema: c1_schema.merge(&c2_schema),
@@ -468,7 +468,7 @@ fn positive_same_name_distinct_column_ids_pushdown_and_pruning_snapshot() {
     let join = LogicalPlan::Join {
         left: Box::new(left.clone()),
         right: Box::new(right.clone()),
-        join_type: JoinType::Inner,
+        kind: goose_ir::JoinKind::Regular(JoinType::Inner),
         on: vec![(a_k.clone(), b_k)],
         filter: None,
         schema: left.schema().merge(&right.schema()),
@@ -529,7 +529,7 @@ fn negative_guard_same_name_distinct_column_ids_left_join_snapshot() {
     let join = LogicalPlan::Join {
         left: Box::new(left),
         right: Box::new(right),
-        join_type: JoinType::Left,
+        kind: goose_ir::JoinKind::Regular(JoinType::Left),
         on: vec![(a_k.clone(), b_k)],
         filter: None,
         schema: join_schema,
@@ -827,6 +827,148 @@ fn negative_guard_distinct_non_substitutable_float_and_zero_col_empty() {
     assert!(rendered.contains("RedundantElimination (unchanged) -- why-not:"));
     insta::assert_snapshot!(
         "negative_guard_distinct_non_substitutable_float_and_zero_col_empty",
+        rendered
+    );
+}
+
+#[test]
+fn positive_asof_join_left_predicate_pushdown_and_pruning() {
+    let left = bound_scan(
+        "quotes",
+        &[
+            (1, "sym", DataType::Int64, false),
+            (2, "ts", DataType::Int64, false),
+            (3, "id", DataType::Int64, false),
+            (4, "unused_l", DataType::Int64, false),
+        ],
+    );
+    let right = bound_scan(
+        "ticks",
+        &[
+            (5, "r_sym", DataType::Int64, false),
+            (6, "r_ts", DataType::Int64, false),
+            (7, "price", DataType::Int64, false),
+            (8, "unused_r", DataType::Int64, false),
+        ],
+    );
+    let ls = left.schema();
+    let rs = right.schema();
+    let join_schema = Schema::new(goose_ir::JoinType::Left.output_columns(
+        ls.fields.clone(),
+        rs.fields.clone(),
+        |f| f.nullable = true,
+    ));
+    let asof = LogicalPlan::Join {
+        left: Box::new(left),
+        right: Box::new(right),
+        kind: goose_ir::JoinKind::asof(
+            goose_ir::AsofJoinType::Left,
+            col_with_id(ColumnId(2), None, "ts", DataType::Int64),
+            col_with_id(ColumnId(6), None, "r_ts", DataType::Int64),
+            goose_ir::AsofMatchOp::GtEq,
+        ),
+        on: vec![(
+            col_with_id(ColumnId(1), None, "sym", DataType::Int64),
+            col_with_id(ColumnId(5), None, "r_sym", DataType::Int64),
+        )],
+        filter: None,
+        schema: join_schema.clone(),
+    };
+    let filtered = LogicalPlan::Filter {
+        input: Box::new(asof),
+        predicate: col_with_id(ColumnId(1), None, "sym", DataType::Int64).gt(lit(10_i64)),
+    };
+    let plan = LogicalPlan::Project {
+        input: Box::new(filtered),
+        exprs: vec![
+            col_with_id(ColumnId(3), None, "id", DataType::Int64),
+            col_with_id(ColumnId(7), None, "price", DataType::Int64),
+        ],
+        schema: Schema::new(vec![
+            join_schema.field(2).clone(),
+            join_schema.field(6).clone(),
+        ]),
+    };
+
+    let options = TraceOptions::default().with_facts(true).with_verify(true);
+    let result = Optimizer::new()
+        .optimize_with_trace_options(plan, None, &options)
+        .unwrap();
+    assert!(!result.has_verify_errors(), "unexpected verify failure");
+    let tree = result.plan.display_tree();
+    assert!(
+        tree.contains("AsofJoin (Left)"),
+        "ASOF join kind must be preserved:\n{tree}"
+    );
+    assert!(
+        !tree.contains("unused_l") && !tree.contains("unused_r"),
+        "unused columns must be pruned on both ASOF inputs:\n{tree}"
+    );
+    let rendered = result.render_trace(&options);
+    insta::assert_snapshot!(
+        "positive_asof_join_left_predicate_pushdown_and_pruning",
+        rendered
+    );
+}
+
+#[test]
+fn negative_guard_asof_join_blocks_right_filter_pushdown_and_reorder() {
+    let left = bound_scan(
+        "quotes",
+        &[
+            (1, "sym", DataType::Int64, false),
+            (2, "ts", DataType::Int64, false),
+        ],
+    );
+    let right = bound_scan(
+        "ticks",
+        &[
+            (3, "r_sym", DataType::Int64, false),
+            (4, "r_ts", DataType::Int64, false),
+            (5, "price", DataType::Int64, false),
+        ],
+    );
+    let join_schema = left.schema().merge(&right.schema());
+    let asof = LogicalPlan::Join {
+        left: Box::new(left),
+        right: Box::new(right),
+        kind: goose_ir::JoinKind::asof(
+            goose_ir::AsofJoinType::Inner,
+            col_with_id(ColumnId(2), None, "ts", DataType::Int64),
+            col_with_id(ColumnId(4), None, "r_ts", DataType::Int64),
+            goose_ir::AsofMatchOp::GtEq,
+        ),
+        on: vec![(
+            col_with_id(ColumnId(1), None, "sym", DataType::Int64),
+            col_with_id(ColumnId(3), None, "r_sym", DataType::Int64),
+        )],
+        filter: None,
+        schema: join_schema,
+    };
+    let plan = LogicalPlan::Filter {
+        input: Box::new(asof),
+        predicate: col_with_id(ColumnId(5), None, "price", DataType::Int64).gt(lit(100_i64)),
+    };
+
+    let options = TraceOptions::default()
+        .with_facts(true)
+        .with_verify(true)
+        .with_why_not("PredicatePushdown");
+    let result = Optimizer::new()
+        .optimize_with_trace_options(plan, None, &options)
+        .unwrap();
+    assert!(!result.has_verify_errors(), "unexpected verify failure");
+    // Right-side predicate MUST stay above the ASOF join so closest-timestamp selection is
+    // unchanged.
+    assert!(
+        matches!(result.plan, LogicalPlan::Filter { .. }),
+        "right-side filter must remain above AsofJoin:\n{}",
+        result.plan.display_tree()
+    );
+    let rendered = result.render_trace(&options);
+    assert!(rendered.contains("PredicatePushdown (unchanged) -- why-not:"));
+    insta::assert_snapshot!(
+        "negative_guard_asof_join_blocks_right_filter_pushdown_and_reorder",
         rendered
     );
 }
