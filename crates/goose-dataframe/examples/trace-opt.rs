@@ -19,8 +19,7 @@ use std::fs;
 use std::process::ExitCode;
 
 use goose_dataframe::SessionContext;
-use goose_io::workspace::WorkspaceParseMode;
-use goose_io::workspace::WorkspacePosture;
+use goose_io::workspace::TrustPosture;
 use goose_optimizer::Optimizer;
 use goose_optimizer::TraceOptions;
 
@@ -188,18 +187,20 @@ fn execute(cli: CliArgs) -> Result<bool, String> {
 
     let mut ctx = SessionContext::new();
     if let Some(sf) = &cli.tpch_sf {
-        ctx.apply_workspace_dsl(
-            &format!(r#"mount tpch sample "tpch" {{sf={sf}}}; use tpch"#),
-            WorkspaceParseMode::Interactive,
-            WorkspacePosture::TrustedHost,
+        ctx.apply_workspace_text(
+            &format!(
+                "[catalogs.tpch]\ntype = \"sample\"\ndataset = \"tpch\"\nsf = {sf}\n\n[defaults]\nuse = \"tpch\"\n"
+            ),
+            TrustPosture::TrustedHost,
         )
         .map_err(|e| format!("failed to mount TPC-H sample (sf={sf}): {e}"))?;
     }
     if let Some(sf) = &cli.tpcds_sf {
-        ctx.apply_workspace_dsl(
-            &format!(r#"mount tpcds sample "tpcds" {{sf={sf}}}; use tpcds"#),
-            WorkspaceParseMode::Interactive,
-            WorkspacePosture::TrustedHost,
+        ctx.apply_workspace_text(
+            &format!(
+                "[catalogs.tpcds]\ntype = \"sample\"\ndataset = \"tpcds\"\nsf = {sf}\n\n[defaults]\nuse = \"tpcds\"\n"
+            ),
+            TrustPosture::TrustedHost,
         )
         .map_err(|e| format!("failed to mount TPC-DS sample (sf={sf}): {e}"))?;
     }
