@@ -339,7 +339,16 @@ impl SessionContext {
                 }
                 options.explicit_location = true;
             }
-            partition_by = target.partition_by;
+            if spec.overwrite {
+                // Sample overwrite replaces the table schema and layout rather than inheriting
+                // the prior table's bound Iceberg spec or temporal column map.
+                options.iceberg_base_spec_id = None;
+                options.iceberg_base_table_uuid = None;
+                options.iceberg_temporal_columns.clear();
+                options.iceberg_partitions.clear();
+            } else {
+                partition_by = target.partition_by;
+            }
             (target.path, target.format)
         } else if let Some(location) = spec.location.as_deref().map(str::trim) {
             if let Some(inferred) = self.sample_file_format(location, spec.format.as_ref()) {
@@ -410,7 +419,8 @@ impl SessionContext {
         {
             sink.options.iceberg_catalog = provider
                 .iceberg_catalog_for_create(name, &sink.target_path, &sink.format, spec.overwrite)
-                .map_err(DataFrameError::from_sql)?;
+                .map_err(DataFrameError::from_sql)?
+                .map(Box::new);
         }
         Ok(sink)
     }

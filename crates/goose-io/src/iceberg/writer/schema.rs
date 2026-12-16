@@ -15,8 +15,13 @@
 //! Field ID resolution and the schema and partition spec evolution of overwrites.
 
 use goose_ir::DataType;
+use goose_ir::PartitionConfig;
+use goose_ir::PartitionTransform;
 use goose_ir::Schema;
+use goose_ir::SinkOptions;
+use goose_ir::plan::IcebergTemporalType;
 
+use super::prepare::validate_bound_table;
 use crate::credentials::StorageCredentials;
 use crate::error::IoError;
 use crate::iceberg::metadata::IcebergDataFormat;
@@ -30,56 +35,11 @@ use crate::iceberg::metadata::iceberg_schema_to_ir;
 use crate::iceberg::metadata::iceberg_type_to_ir;
 use crate::iceberg::metadata::ir_type_to_iceberg;
 use crate::iceberg::metadata::is_iceberg_table_dir;
+use crate::iceberg::metadata::reject_nested_fields;
 use crate::opendal_store::OpenDalObjectStore;
 use crate::opendal_store::is_remote_uri;
 use crate::opendal_store::local_path_from_location;
 use crate::sink::SinkWriteMode;
-
-/// Computes the Iceberg `PARQUET:field_id` list that staged Parquet files should embed
-/// before committing to `table_dir`.
-///
-/// - For a new table, assigns sequential IDs `1..=schema.len()`.
-/// - For `Append` to an existing table, reuses the active schema's field IDs by column name.
-/// - For `Overwrite` on an existing table, preserves matching `(name, type)` field IDs and assigns
-///   `last_column_id + 1, ...` for any new columns.
-fn resolve_field_ids_from_metadata(
-    meta: &IcebergTableMetadata,
-    schema: &Schema,
-    write_mode: SinkWriteMode,
-) -> exn::Result<Vec<i32>, IoError> {
-    let prev_schema = meta.current_schema()?;
-    match write_mode {
-        SinkWriteMode::Append => {
-            let mut ids = Vec::with_capacity(schema.len());
-            for f in &schema.fields {
-                let Some(prev) = prev_schema.fields.iter().find(|pf| pf.name == f.name) else {
-                    return Err(exn::Exn::new(IoError::data_corruption(format!(
-                        "Iceberg APPEND column '{}' not found in existing table schema",
-                        f.name
-                    ))));
-                };
-                ids.push(prev.id);
-            }
-            Ok(ids)
-        }
-        SinkWriteMode::Overwrite | SinkWriteMode::ErrorIfExists => {
-            let mut next_id = meta.last_column_id;
-            let mut ids = Vec::with_capacity(schema.len());
-            for f in &schema.fields {
-                ir_type_to_iceberg(&f.data_type)?;
-                if let Some(prev) = overwrite_reusable_field(prev_schema, &f.name, &f.data_type) {
-                    ids.push(prev.id);
-                } else {
-                    next_id = next_id
-                        .checked_add(1)
-                        .ok_or_else(|| IoError::overflow("Iceberg field ID overflow"))?;
-                    ids.push(next_id);
-                }
-            }
-            Ok(ids)
-        }
-    }
-}
 
 /// The current metadata of the table a write targets, or `None` for a new table.
 fn load_write_metadata(
@@ -109,42 +69,6 @@ fn load_write_metadata(
     Ok(find_latest_metadata_location_in_store(&store, location)?.map(|(_, _, meta)| meta))
 }
 
-fn field_ids_for_write(
-    meta: Option<&IcebergTableMetadata>,
-    schema: &Schema,
-    write_mode: SinkWriteMode,
-) -> exn::Result<Vec<i32>, IoError> {
-    match meta {
-        Some(meta) => resolve_field_ids_from_metadata(meta, schema, write_mode),
-        None => Ok((1..=schema.len() as i32).collect()),
-    }
-}
-
-#[cfg(test)]
-pub(super) fn resolve_iceberg_write_field_ids(
-    table_dir: &std::path::Path,
-    schema: &Schema,
-    write_mode: SinkWriteMode,
-) -> exn::Result<Vec<i32>, IoError> {
-    let meta = if is_iceberg_table_dir(table_dir) {
-        Some(IcebergTableMetadata::load_from_table_dir(table_dir)?)
-    } else {
-        None
-    };
-    field_ids_for_write(meta.as_ref(), schema, write_mode)
-}
-
-pub(crate) fn resolve_iceberg_write_field_ids_location(
-    location: &str,
-    schema: &Schema,
-    write_mode: SinkWriteMode,
-    credentials: &StorageCredentials,
-    catalog: Option<&goose_ir::plan::IcebergCatalogWrite>,
-) -> exn::Result<Vec<i32>, IoError> {
-    let meta = load_write_metadata(location, credentials, catalog)?;
-    field_ids_for_write(meta.as_ref(), schema, write_mode)
-}
-
 /// Resolves an existing Iceberg table's `write.format.default`, or `None` when the target
 /// does not exist yet.
 pub fn resolve_existing_iceberg_write_format(
@@ -157,25 +81,45 @@ pub fn resolve_existing_iceberg_write_format(
         .transpose()
 }
 
-/// Field IDs and data file format of the files a write stages for `location`. An explicit
-/// `requested` format wins; otherwise the table's `write.format.default` applies, and a new
-/// table writes Parquet.
+/// Resolve the exact schema staged files will commit. The execution types alone
+/// cannot distinguish time from long or timestamps with and without a time zone.
 pub(crate) fn resolve_iceberg_write_layout_location(
     location: &str,
     schema: &Schema,
     write_mode: SinkWriteMode,
     credentials: &StorageCredentials,
-    catalog: Option<&goose_ir::plan::IcebergCatalogWrite>,
     requested: Option<IcebergDataFormat>,
-) -> exn::Result<(Vec<i32>, IcebergDataFormat), IoError> {
-    let meta = load_write_metadata(location, credentials, catalog)?;
-    let ids = field_ids_for_write(meta.as_ref(), schema, write_mode)?;
+    options: &SinkOptions,
+) -> exn::Result<(IcebergSchema, IcebergDataFormat), IoError> {
+    let meta = load_write_metadata(location, credentials, options.iceberg_catalog.as_deref())?;
+    validate_bound_table(meta.as_ref(), options)?;
     let format = match (requested, &meta) {
         (Some(format), _) => format,
         (None, Some(meta)) => meta.write_data_format()?,
         (None, None) => IcebergDataFormat::Parquet,
     };
-    Ok((ids, format))
+    let resolved = match meta {
+        None => ir_schema_to_iceberg(schema, 0, options)?,
+        Some(meta)
+            if write_mode == SinkWriteMode::Append || options.iceberg_base_spec_id.is_some() =>
+        {
+            let current = meta.current_schema()?;
+            validate_inherited_schema(current, schema, options)?;
+            current.clone()
+        }
+        Some(mut meta) => evolve_overwrite_schema(&mut meta, schema, options, true)?,
+    };
+    Ok((resolved, format))
+}
+
+fn matches_logical_type(field: &IcebergField, options: &SinkOptions) -> bool {
+    let Some(ty) = field.primitive_type() else {
+        return false;
+    };
+    match options.iceberg_temporal_columns.get(&field.name) {
+        Some(declared) => declared.as_str() == ty,
+        None => ty != "time",
+    }
 }
 
 /// The current field an overwrite keeps: the same name with a primitive type that reads as
@@ -185,10 +129,11 @@ fn overwrite_reusable_field<'a>(
     prior: &'a IcebergSchema,
     name: &str,
     data_type: &DataType,
+    options: &SinkOptions,
 ) -> Option<&'a IcebergField> {
     prior.fields.iter().find(|field| {
         field.name == name
-            && field.primitive_type().is_some()
+            && matches_logical_type(field, options)
             && iceberg_type_to_ir(&field.field_type).is_ok_and(|ty| ty == *data_type)
     })
 }
@@ -196,6 +141,7 @@ fn overwrite_reusable_field<'a>(
 pub(super) fn evolve_overwrite_schema(
     updated: &mut IcebergTableMetadata,
     schema: &Schema,
+    options: &SinkOptions,
     reuse_matching: bool,
 ) -> exn::Result<IcebergSchema, IoError> {
     let prev_ice_schema = updated.current_schema()?.clone();
@@ -208,7 +154,7 @@ pub(super) fn evolve_overwrite_schema(
             && prev_ice_schema
                 .fields
                 .iter()
-                .all(|field| field.primitive_type().is_some())
+                .all(|field| matches_logical_type(field, options))
         {
             return Ok(prev_ice_schema);
         }
@@ -221,10 +167,17 @@ pub(super) fn evolve_overwrite_schema(
         .unwrap_or(0)
         .checked_add(1)
         .ok_or_else(|| IoError::overflow("Iceberg schema ID overflow"))?;
-    let mut new_ice_schema = ir_schema_to_iceberg(schema, next_schema_id)?;
+    let mut new_ice_schema = ir_schema_to_iceberg(schema, next_schema_id, options)?;
     for (field, ir_field) in new_ice_schema.fields.iter_mut().zip(&schema.fields) {
         let matched = reuse_matching
-            .then(|| overwrite_reusable_field(&prev_ice_schema, &field.name, &ir_field.data_type))
+            .then(|| {
+                overwrite_reusable_field(
+                    &prev_ice_schema,
+                    &field.name,
+                    &ir_field.data_type,
+                    options,
+                )
+            })
             .flatten();
         if let Some(prior) = matched {
             field.id = prior.id;
@@ -244,9 +197,9 @@ pub(super) fn evolve_overwrite_schema(
 
 pub(super) fn evolve_overwrite_partition_spec(
     updated: &mut IcebergTableMetadata,
-    schema: &Schema,
     active_schema: &IcebergSchema,
     partition_by: &[String],
+    partitions: &[PartitionConfig],
     reuse_matching: bool,
 ) -> exn::Result<PartitionSpec, IoError> {
     let next_spec_id = updated
@@ -257,19 +210,10 @@ pub(super) fn evolve_overwrite_partition_spec(
         .unwrap_or(-1)
         .checked_add(1)
         .ok_or_else(|| IoError::overflow("Iceberg partition spec ID overflow"))?;
-    let mut ps = build_identity_partition_spec(schema, partition_by, next_spec_id)?;
-    let mut last_partition_id = updated
-        .partition_specs
-        .iter()
-        .flat_map(|spec| &spec.fields)
-        .map(|field| field.field_id)
-        .max()
-        .unwrap_or(999);
+    let mut ps = build_partition_spec(active_schema, partition_by, partitions, next_spec_id)?;
+    let mut last_partition_id = updated.last_partition_id()?;
+    let mut used_field_ids = std::collections::HashSet::with_capacity(ps.fields.len());
     for field in &mut ps.fields {
-        let idx = schema
-            .index_of(&field.name)
-            .ok_or_else(|| IoError::internal("Unknown partition column"))?;
-        field.source_id = active_schema.fields[idx].id;
         let matched_fid = reuse_matching
             .then(|| {
                 updated
@@ -277,7 +221,9 @@ pub(super) fn evolve_overwrite_partition_spec(
                     .iter()
                     .flat_map(|spec| &spec.fields)
                     .find(|prior| {
-                        prior.source_id == field.source_id && prior.transform == field.transform
+                        prior.single_source_id() == field.source_id
+                            && prior.transform == field.transform
+                            && !used_field_ids.contains(&prior.field_id)
                     })
                     .map(|prior| prior.field_id)
             })
@@ -290,12 +236,15 @@ pub(super) fn evolve_overwrite_partition_spec(
                 .ok_or_else(|| IoError::overflow("Iceberg partition field ID overflow"))?;
             field.field_id = last_partition_id;
         }
+        used_field_ids.insert(field.field_id);
     }
     if reuse_matching
         && let Some(existing) = updated.partition_specs.iter().find(|spec| {
             spec.fields.len() == ps.fields.len()
                 && spec.fields.iter().zip(&ps.fields).all(|(a, b)| {
-                    a.source_id == b.source_id && a.transform == b.transform && a.name == b.name
+                    a.single_source_id() == b.source_id
+                        && a.transform == b.transform
+                        && a.name == b.name
                 })
         })
     {
@@ -310,6 +259,7 @@ pub(super) fn evolve_overwrite_partition_spec(
 pub(super) fn ir_schema_to_iceberg(
     schema: &Schema,
     schema_id: i32,
+    options: &SinkOptions,
 ) -> exn::Result<IcebergSchema, IoError> {
     let ice_fields: Vec<IcebergField> = schema
         .fields
@@ -321,7 +271,24 @@ pub(super) fn ir_schema_to_iceberg(
                 name: f.name.clone(),
                 required: !f.nullable,
                 field_type: serde_json::Value::String(
-                    ir_type_to_iceberg(&f.data_type)?.to_string(),
+                    if let Some(ty) = options.iceberg_temporal_columns.get(&f.name) {
+                        let expected = match ty {
+                            IcebergTemporalType::Time => DataType::Int64,
+                            IcebergTemporalType::Timestamp | IcebergTemporalType::Timestamptz => {
+                                DataType::TimestampMicros
+                            }
+                        };
+                        if f.data_type != expected {
+                            exn::bail!(IoError::invalid_sql(format!(
+                                "Iceberg {} column '{}' requires {expected}",
+                                ty.as_str(),
+                                f.name
+                            )));
+                        }
+                        ty.as_str().into()
+                    } else {
+                        ir_type_to_iceberg(&f.data_type)?
+                    },
                 ),
                 initial_default: None,
                 write_default: None,
@@ -335,35 +302,79 @@ pub(super) fn ir_schema_to_iceberg(
     })
 }
 
-pub(super) fn build_identity_partition_spec(
-    schema: &Schema,
+pub(super) fn build_partition_spec(
+    schema: &IcebergSchema,
     partition_by: &[String],
+    partitions: &[PartitionConfig],
     spec_id: i32,
 ) -> exn::Result<PartitionSpec, IoError> {
-    let mut fields = Vec::with_capacity(partition_by.len());
-    for (idx, col_name) in partition_by.iter().enumerate() {
-        let src_idx = schema.index_of(col_name).ok_or_else(|| {
-            IoError::data_corruption(format!(
-                "Iceberg partition column '{col_name}' not found in schema"
-            ))
-        })?;
+    if !partition_by.is_empty() && !partitions.is_empty() {
+        exn::bail!(IoError::invalid_sql(
+            "Conflicting Iceberg partition specifications"
+        ));
+    }
+    let mut fields = Vec::with_capacity(partition_by.len() + partitions.len());
+    let identity = partition_by
+        .iter()
+        .map(|name| (name, name, PartitionTransform::Identity));
+    let configured = partitions
+        .iter()
+        .map(|p| (&p.source_col, &p.partition_field_name, p.transform));
+    for (column, name, transform) in identity.chain(configured) {
+        let source = schema
+            .fields
+            .iter()
+            .find(|f| f.name == *column)
+            .ok_or_else(|| {
+                IoError::invalid_sql(format!(
+                    "Unknown Iceberg partition source column '{column}'"
+                ))
+            })?;
+        transform
+            .result_type(&iceberg_type_to_ir(&source.field_type)?)
+            .map_err(IoError::from)?;
+        if source.primitive_type() == Some("time")
+            && matches!(transform, PartitionTransform::Truncate(_))
+        {
+            exn::bail!(IoError::invalid_sql("Cannot truncate Iceberg TIME"));
+        }
+        let transform_str = transform.to_string();
+        if fields
+            .iter()
+            .any(|field: &PartitionField| field.name == *name)
+        {
+            exn::bail!(IoError::invalid_sql(format!(
+                "Duplicate partition field '{name}'"
+            )));
+        }
+        if fields.iter().any(|field: &PartitionField| {
+            field.source_id == Some(source.id) && field.transform == transform_str
+        }) {
+            exn::bail!(IoError::invalid_sql(format!(
+                "Duplicate partition transform '{transform_str}' on column '{column}'"
+            )));
+        }
         fields.push(PartitionField {
-            source_id: (src_idx + 1) as i32,
-            field_id: 1000 + idx as i32,
-            name: col_name.clone(),
-            transform: "identity".to_string(),
+            source_id: Some(source.id),
+            source_ids: None,
+            field_id: 1000 + fields.len() as i32,
+            name: name.clone(),
+            transform: transform_str,
         });
     }
     Ok(PartitionSpec { spec_id, fields })
 }
 
-pub(super) fn validate_append_schema(
-    existing: &Schema,
+pub(super) fn validate_inherited_schema(
+    current: &IcebergSchema,
     incoming: &Schema,
+    options: &SinkOptions,
 ) -> exn::Result<(), IoError> {
+    reject_nested_fields(&current.fields)?;
+    let (existing, _) = iceberg_schema_to_ir(current)?;
     if existing.len() != incoming.len() {
         return Err(exn::Exn::new(IoError::data_corruption(format!(
-            "Iceberg APPEND schema mismatch: table has {} columns, incoming has {}",
+            "Iceberg write schema mismatch: table has {} columns, incoming has {}",
             existing.len(),
             incoming.len()
         ))));
@@ -371,19 +382,38 @@ pub(super) fn validate_append_schema(
     for (ef, inf) in existing.fields.iter().zip(incoming.fields.iter()) {
         if ef.name != inf.name || ef.data_type != inf.data_type || (!ef.nullable && inf.nullable) {
             return Err(exn::Exn::new(IoError::internal(format!(
-                "Iceberg APPEND field {:?} does not match table field {:?}",
+                "Iceberg write field {:?} does not match table field {:?}",
                 inf, ef
             ))));
+        }
+    }
+    if options.iceberg_base_spec_id.is_some() {
+        // validate_bound_table already compared the complete temporal mapping.
+        return Ok(());
+    }
+    // A direct append can omit logical type hints. The table supplies them for
+    // staging, but an explicit hint must agree with the schema at commit too.
+    for (name, ty) in &options.iceberg_temporal_columns {
+        if !current
+            .fields
+            .iter()
+            .any(|field| field.name == *name && field.primitive_type() == Some(ty.as_str()))
+        {
+            exn::bail!(IoError::invalid_sql(format!(
+                "Iceberg write expected column '{name}' of type {}",
+                ty.as_str()
+            )));
         }
     }
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn iceberg_schema_for_write(
     schema: &Schema,
     field_ids: &[i32],
 ) -> exn::Result<IcebergSchema, IoError> {
-    let mut ice = ir_schema_to_iceberg(schema, 0)?;
+    let mut ice = ir_schema_to_iceberg(schema, 0, &SinkOptions::default())?;
     if ice.fields.len() != field_ids.len() {
         return Err(exn::Exn::new(IoError::internal(
             "Iceberg write field ID count does not match schema",

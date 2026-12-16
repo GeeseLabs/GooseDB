@@ -101,18 +101,7 @@ pub(super) fn serialize_iceberg_metadata_json(
     fields
         .entry("partition-statistics")
         .or_insert_with(|| serde_json::json!([]));
-    let latest_partition_id = metadata
-        .partition_specs
-        .iter()
-        .flat_map(|spec| &spec.fields)
-        .map(|field| field.field_id)
-        .max()
-        .unwrap_or(999);
-    let last_partition_id = fields
-        .get("last-partition-id")
-        .and_then(serde_json::Value::as_i64)
-        .unwrap_or(999)
-        .max(i64::from(latest_partition_id));
+    let last_partition_id = metadata.last_partition_id()?;
     fields.insert(
         "last-partition-id".into(),
         serde_json::json!(last_partition_id),

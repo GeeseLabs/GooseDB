@@ -371,25 +371,8 @@ impl ControlCatalog {
                 if current_stamp.is_some() && current_stamp == *metadata {
                     return Ok(None);
                 }
-                if goose_io::is_remote_uri(&r.location) {
-                    self.register_iceberg_location(
-                        &r.name,
-                        &r.location,
-                        *pinned,
-                        credentials.clone(),
-                    )
+                self.register_iceberg_location(&r.name, &r.location, *pinned, credentials.clone())
                     .map(Some)
-                } else {
-                    let path = goose_io::local_path_from_location(&r.location)
-                        .map_err(ControlError::from_io)?;
-                    self.register_iceberg_with_partitions(
-                        &r.name,
-                        &path,
-                        *pinned,
-                        r.partition_by.clone(),
-                    )
-                    .map(Some)
-                }
             }
         }
     }

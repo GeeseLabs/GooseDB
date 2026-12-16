@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod iceberg_partitions;
 #[path = "../common/sql_logic.rs"]
 mod sql_logic;
 
@@ -22,6 +23,12 @@ use goose_test_utils::fixtures::TestDir;
 use goose_test_utils::fixtures::TestWorkerCluster;
 use sql_logic::run_suite;
 use sql_logic::run_suites;
+
+#[test]
+fn iceberg_partition_transforms_round_trip_locally() {
+    let dir = TestDir::new("iceberg_transforms");
+    iceberg_partitions::check_transforms(dir.path().to_str().unwrap(), Default::default());
+}
 
 #[test]
 fn mark_and_having_queries_span_two_row_batches_in_four_modes() {

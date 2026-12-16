@@ -90,7 +90,7 @@ impl IcebergTableWriter {
         let table_uri = path_to_file_uri(table_dir)?;
         let catalog = options
             .iceberg_catalog
-            .as_ref()
+            .as_deref()
             .map(|target| {
                 crate::iceberg::directory_catalog::CatalogCommit::open(
                     target,
@@ -126,6 +126,7 @@ impl IcebergTableWriter {
         }
         if catalog.is_none()
             && existing_uri.is_none()
+            && options.iceberg_base_spec_id.is_none()
             && table_dir.exists()
             && !crate::sink::discover_parquet_files(table_dir)?.is_empty()
         {
@@ -151,12 +152,26 @@ impl IcebergTableWriter {
         ensure_directories(table_dir, Path::new("metadata"))?;
 
         let mut artifacts = CommitArtifacts::default();
+        let mut preflight = Vec::with_capacity(staged_files.len());
+        for sf in staged_files {
+            let footer_stats =
+                compute_data_file_stats(&sf.staged_path, schema, &state.active_schema)?;
+            validate_claimed_row_count(sf.rows_written, footer_stats.record_count)?;
+            super::snapshot::validate_staged_partition_map(
+                &sf.partition_values,
+                &state.active_schema,
+                state.active_part_spec.as_ref(),
+                Some(&footer_stats),
+            )?;
+            preflight.push((sf, footer_stats));
+        }
+
         let commit_id = new_run_id();
         let base_uri = state.metadata.location.clone();
-        let mut committed_files = Vec::with_capacity(staged_files.len());
-        let mut prepared = Vec::with_capacity(staged_files.len());
+        let mut committed_files = Vec::with_capacity(preflight.len());
+        let mut prepared = Vec::with_capacity(preflight.len());
 
-        for sf in staged_files {
+        for (sf, footer_stats) in preflight {
             let data_rel = format!(
                 "data/snap-{}-{commit_id}/{}",
                 state.next_snapshot_id, sf.relative_name
@@ -168,9 +183,6 @@ impl IcebergTableWriter {
                     IoError::internal(format!("Failed to create {}: {e}", parent.display()))
                 })?;
             }
-            let footer_stats =
-                compute_data_file_stats(&sf.staged_path, schema, &state.active_schema)?;
-            validate_claimed_row_count(sf.rows_written, footer_stats.record_count)?;
             move_file(&sf.staged_path, &dest_abs)?;
             artifacts.paths.push(dest_abs.clone());
             let file_len = local_file_len(&dest_abs)?;

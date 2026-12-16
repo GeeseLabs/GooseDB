@@ -41,6 +41,7 @@ use goose_file::GooseFileCache;
 use goose_file::IcebergGooseMorsel;
 use goose_ir::DataType;
 use goose_ir::Expr;
+use goose_ir::PartitionTransform as Transform;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_vector::RowVector;
@@ -55,7 +56,6 @@ use parquet::file::reader::Length;
 use parquet::file::reader::RowGroupReader;
 use parquet::file::reader::SerializedFileReader;
 use partition::PartitionPruner;
-use partition::Transform;
 use serde_json::Value;
 
 use crate::error::IoError;
@@ -180,6 +180,7 @@ pub struct IcebergTableSource {
     name: String,
     table_dir: PathBuf,
     table_location: String,
+    table_uuid: Option<Box<str>>,
     format_version: i32,
     current_snapshot_id: Option<i64>,
     snapshots: Vec<IcebergSnapshot>,
@@ -210,7 +211,30 @@ pub struct IcebergTableSource {
 
 impl IcebergTableSource {
     pub fn write_options(&self) -> exn::Result<goose_ir::SinkOptions, IoError> {
-        super::metadata::read_write_options(&self.properties)
+        self.writable_options()?.ok_or_else(|| {
+            IoError::invalid_sql("Cannot write the active Iceberg partition spec").into()
+        })
+    }
+
+    /// Registration can expose a readable table without offering an incompatible sink.
+    pub fn writable_options(&self) -> exn::Result<Option<goose_ir::SinkOptions>, IoError> {
+        let (Some(uuid), Some(spec)) = (
+            &self.table_uuid,
+            self.partition_specs.get(&self.default_spec_id),
+        ) else {
+            return Ok(None);
+        };
+        let Some(fields) = spec.write_fields(&self.ice_fields) else {
+            return Ok(None);
+        };
+        let mut options = super::metadata::read_write_options(&self.properties)?;
+        options.iceberg_temporal_columns = super::metadata::temporal_columns(&self.ice_fields);
+        options.iceberg_base_spec_id = Some(spec.spec_id);
+        options.iceberg_base_table_uuid = Some(uuid.clone());
+        if !self.plain_identity_spec(spec) {
+            options.iceberg_partitions = fields;
+        }
+        Ok(Some(options))
     }
 
     /// File format of new data files, from the table's `write.format.default`.
@@ -397,6 +421,7 @@ impl IcebergTableSource {
             name: name.to_owned(),
             table_dir: PathBuf::from(scan.table_dir),
             table_location: scan.table_location,
+            table_uuid: None,
             format_version: scan.format_version,
             current_snapshot_id: scan.current_snapshot_id,
             snapshots: Vec::new(),
@@ -780,6 +805,8 @@ impl IcebergTableSource {
             name,
             table_dir,
             table_location,
+            table_uuid: (!metadata.table_uuid.is_empty())
+                .then(|| metadata.table_uuid.into_boxed_str()),
             format_version: metadata.format_version,
             current_snapshot_id: metadata.current_snapshot_id,
             snapshots: metadata.snapshots,
@@ -948,17 +975,26 @@ impl IcebergTableSource {
             .collect()
     }
 
+    pub(super) fn iceberg_fields(&self) -> &[IcebergField] {
+        &self.ice_fields
+    }
+
+    fn plain_identity_spec(&self, spec: &PartitionSpec) -> bool {
+        spec.fields.iter().all(|field| {
+            field.transform.eq_ignore_ascii_case("identity")
+                && field
+                    .source(&self.ice_fields)
+                    .is_some_and(|f| f.name == field.name)
+        })
+    }
+
     /// Returns identity partition column names of the active partition spec (useful when
     /// registering an external Iceberg table for subsequent `INSERT INTO`).
     pub fn partition_columns(&self) -> Vec<String> {
         let Some(spec) = self.partition_specs.get(&self.default_spec_id) else {
             return Vec::new();
         };
-        if spec
-            .fields
-            .iter()
-            .all(|f| f.transform.eq_ignore_ascii_case("identity"))
-        {
+        if self.plain_identity_spec(spec) {
             spec.fields.iter().map(|f| f.name.clone()).collect()
         } else {
             Vec::new()
@@ -975,6 +1011,41 @@ impl IcebergTableSource {
             resolve_iceberg_location(&self.table_dir, Some(&self.table_location), raw_file_path);
         let footer = self.load_footer_cached(&resolved, None)?;
         Ok((footer.file_len, Arc::clone(&footer.metadata)))
+    }
+
+    /// Inspects Parquet field IDs and Iceberg temporal logical types from a data file footer.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn parquet_column_temporal_types(
+        &self,
+        raw_file_path: &str,
+    ) -> exn::Result<Vec<(i32, Option<goose_ir::plan::IcebergTemporalType>)>, IoError> {
+        use goose_ir::plan::IcebergTemporalType;
+        use parquet::basic::LogicalType;
+        use parquet::basic::TimeUnit;
+
+        let (_, footer) = self.load_cached_parquet_metadata(raw_file_path)?;
+        Ok(footer
+            .file_metadata()
+            .schema_descr()
+            .columns()
+            .iter()
+            .map(|column| {
+                let id = column.self_type().get_basic_info().id();
+                let temporal = match column.logical_type_ref() {
+                    Some(lt) if *lt == LogicalType::time(false, TimeUnit::MICROS) => {
+                        Some(IcebergTemporalType::Time)
+                    }
+                    Some(lt) if *lt == LogicalType::timestamp(true, TimeUnit::MICROS) => {
+                        Some(IcebergTemporalType::Timestamptz)
+                    }
+                    Some(lt) if *lt == LogicalType::timestamp(false, TimeUnit::MICROS) => {
+                        Some(IcebergTemporalType::Timestamp)
+                    }
+                    _ => None,
+                };
+                (id, temporal)
+            })
+            .collect())
     }
 
     /// Returns the split count (Parquet row groups or `.goose` stripes) of a manifest data file.
@@ -1225,7 +1296,9 @@ impl IcebergTableSource {
         let mut pruner = PartitionPruner::new(&self.schema);
         for (field, summary) in spec.fields.iter().zip(summaries) {
             if let (Some(&column), Some(transform)) = (
-                self.id_to_col_idx.get(&field.source_id),
+                field
+                    .single_source_id()
+                    .and_then(|id| self.id_to_col_idx.get(&id)),
                 Transform::parse(&field.transform),
             ) {
                 pruner.add_summary(column, transform, summary);
@@ -1365,7 +1438,9 @@ impl IcebergTableSource {
         let mut pruner = PartitionPruner::new(&self.schema);
         for field in &spec.fields {
             if let (Some(&column), Some(transform), Some(value)) = (
-                self.id_to_col_idx.get(&field.source_id),
+                field
+                    .single_source_id()
+                    .and_then(|id| self.id_to_col_idx.get(&id)),
                 Transform::parse(&field.transform),
                 file.partition.get(&field.name),
             ) {

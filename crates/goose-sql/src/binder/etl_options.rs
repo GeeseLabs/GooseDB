@@ -16,10 +16,13 @@ use std::collections::BTreeMap;
 
 use goose_ir::Field;
 use goose_ir::ParquetEncoderProfile;
+use goose_ir::PartitionConfig;
+use goose_ir::PartitionTransform;
 use goose_ir::Schema;
 use goose_ir::SinkFormat;
 use goose_ir::SinkOptions;
 use goose_ir::SinkWriteMode;
+use goose_ir::plan::IcebergTemporalType;
 
 use super::scope::IdentRef;
 use crate::SourceSpan;
@@ -29,6 +32,7 @@ use crate::syntax::ddl::ColumnOverride;
 use crate::syntax::ddl::ColumnSetting;
 use crate::syntax::ddl::OptionAtom;
 use crate::syntax::ddl::OptionValue;
+use crate::syntax::ddl::PartitionExpr;
 use crate::syntax::ddl::SqlOption;
 
 impl EtlOptionBuilder {
@@ -44,6 +48,7 @@ impl EtlOptionBuilder {
             write_mode,
             location: None,
             partition_by: vec![],
+            partition_span: None,
             options: SinkOptions::default(),
             unknown_options: BTreeMap::new(),
         }
@@ -104,22 +109,29 @@ impl EtlOptionBuilder {
     }
 }
 
-fn partition_identifier(value: OptionAtom) -> exn::Result<ast::Ident, SqlError> {
+fn partition_identifier(value: OptionAtom) -> exn::Result<PartitionExpr, SqlError> {
     match value {
-        OptionAtom::Identifier(id) => Ok(id),
-        OptionAtom::String(name) => Ok(ast::Ident::new(name)),
+        OptionAtom::Identifier(id) => Ok(id.into()),
+        OptionAtom::String(name, source) => Ok(ast::Ident {
+            span: Some(source.span),
+            ..ast::Ident::new(name)
+        }
+        .into()),
         OptionAtom::Number(_) => {
             Err(SqlError::invalid_sql("Expected a column name in PARTITION_BY").into())
         }
     }
 }
 
-pub(crate) fn resolve_partition_col<'s>(
+pub(super) fn resolve_partition_col(
     name: IdentRef<'_>,
-    fields: &'s [Field],
-) -> exn::Result<Option<&'s Field>, SqlError> {
-    let mut matches = fields.iter().filter(|field| name.matches(&field.name));
-    let matched = matches.next();
+    fields: &[Field],
+) -> exn::Result<Option<usize>, SqlError> {
+    let mut matches = fields
+        .iter()
+        .enumerate()
+        .filter(|(_, field)| name.matches(&field.name));
+    let matched = matches.next().map(|(index, _)| index);
     if matches.next().is_some() {
         exn::bail!(SqlError::ambiguous_column(format!(
             "Ambiguous PARTITION_BY column '{}'",
@@ -129,20 +141,30 @@ pub(crate) fn resolve_partition_col<'s>(
     Ok(matched)
 }
 
+pub(super) fn partition_source<'s>(
+    name: IdentRef<'_>,
+    schema: &'s Schema,
+    has_query: bool,
+) -> exn::Result<&'s Field, SqlError> {
+    let index = resolve_partition_col(name, &schema.fields)?.ok_or_else(|| {
+        let avail: Vec<&str> = schema.fields.iter().map(|f| f.name.as_str()).collect();
+        let source = if has_query { "query output" } else { "table" };
+        SqlError::invalid_sql(format!(
+            "PARTITION_BY column '{}' not found in {source} schema [{}]",
+            name.value,
+            avail.join(", ")
+        ))
+    })?;
+    Ok(&schema.fields[index])
+}
+
 pub(crate) fn normalize_partition_cols<'a>(
     raw: impl IntoIterator<Item = IdentRef<'a>>,
     schema: &Schema,
 ) -> exn::Result<Vec<String>, SqlError> {
     let mut out = Vec::new();
     for name in raw {
-        let matched = resolve_partition_col(name, &schema.fields)?.ok_or_else(|| {
-            let avail: Vec<&str> = schema.fields.iter().map(|f| f.name.as_str()).collect();
-            SqlError::invalid_sql(format!(
-                "PARTITION_BY column '{}' not found in query output schema [{}]",
-                name.value,
-                avail.join(", ")
-            ))
-        })?;
+        let matched = partition_source(name, schema, true)?;
         if !out.contains(&matched.name) {
             out.push(matched.name.clone());
         }
@@ -150,10 +172,102 @@ pub(crate) fn normalize_partition_cols<'a>(
     Ok(out)
 }
 
+impl EtlOptionBuilder {
+    pub(super) fn bind_partitions(
+        &mut self,
+        schema: &Schema,
+        has_query: bool,
+    ) -> exn::Result<Vec<String>, SqlError> {
+        let first_transform = self
+            .partition_by
+            .iter()
+            .find(|p| p.transform != PartitionTransform::Identity);
+        if self.format != SinkFormat::Iceberg
+            && let Some(part) = first_transform
+        {
+            exn::bail!(
+                SqlError::invalid_sql("Partition transforms require USING ICEBERG")
+                    .with_span(part.span)
+            );
+        }
+        let mut names = Vec::new();
+        for part in &self.partition_by {
+            let column = &part.column;
+            let source = partition_source(column.into(), schema, has_query).map_err(|e| {
+                if let Some(span) = column.span {
+                    SqlError::at_span(e, span)
+                } else {
+                    e
+                }
+            })?;
+            let name = &source.name;
+            let transform = part.transform;
+            if self.format == SinkFormat::Iceberg {
+                transform.result_type(&source.data_type).map_err(|e| {
+                    SqlError::invalid_sql(format!("{e} for column '{name}'")).with_span(part.span)
+                })?;
+            }
+            if first_transform.is_none() {
+                if !names.contains(name) {
+                    names.push(name.clone());
+                }
+                continue;
+            }
+            if self.options.iceberg_temporal_columns.get(name) == Some(&IcebergTemporalType::Time)
+                && matches!(transform, PartitionTransform::Truncate(_))
+            {
+                exn::bail!(
+                    SqlError::invalid_sql(format!("Cannot truncate TIME column '{name}'"))
+                        .with_span(part.span)
+                );
+            }
+            let partition_field_name = match transform {
+                PartitionTransform::Identity => name.clone(),
+                PartitionTransform::Bucket(n) => format!("{name}_bucket_{n}"),
+                PartitionTransform::Truncate(n) => format!("{name}_trunc_{n}"),
+                _ => format!("{name}_{transform}"),
+            };
+            if transform != PartitionTransform::Identity
+                && schema
+                    .fields
+                    .iter()
+                    .any(|field| field.name.eq_ignore_ascii_case(&partition_field_name))
+            {
+                exn::bail!(
+                    SqlError::invalid_sql(format!(
+                        "Generated Iceberg partition field '{partition_field_name}' conflicts with a schema column"
+                    ))
+                    .with_span(part.span)
+                );
+            }
+            let config = PartitionConfig {
+                source_col: name.clone(),
+                partition_field_name,
+                transform,
+            };
+            let partitions = &mut self.options.iceberg_partitions;
+            if partitions
+                .iter()
+                .any(|p| p.partition_field_name == config.partition_field_name)
+            {
+                exn::bail!(
+                    SqlError::invalid_sql(format!(
+                        "Duplicate Iceberg partition field '{}'",
+                        config.partition_field_name
+                    ))
+                    .with_span(part.span)
+                );
+            }
+            partitions.push(config);
+        }
+        Ok(names)
+    }
+}
+
 pub(crate) fn validate_goose_sink(
     format: &SinkFormat,
     target: &str,
-    partitions: &[ast::Ident],
+    partitions: &[PartitionExpr],
     _options: &SinkOptions,
 ) -> exn::Result<(), SqlError> {
     if *format == SinkFormat::Memory {
@@ -210,7 +324,8 @@ pub(crate) struct EtlOptionBuilder {
     pub(crate) format_explicit: bool,
     pub(crate) write_mode: SinkWriteMode,
     pub(crate) location: Option<String>,
-    pub(crate) partition_by: Vec<ast::Ident>,
+    pub(crate) partition_by: Vec<PartitionExpr>,
+    pub(crate) partition_span: Option<SourceSpan>,
     pub(crate) options: SinkOptions,
     unknown_options: BTreeMap<String, (String, SourceSpan)>,
 }
@@ -433,6 +548,9 @@ impl EtlOptionBuilder {
         if self.format_explicit {
             assigned.insert("format");
         }
+        if !self.partition_by.is_empty() {
+            assigned.insert("partition_by");
+        }
         for option in options {
             let key = option.key_text().into_owned();
             if option.member.is_none()
@@ -443,7 +561,15 @@ impl EtlOptionBuilder {
                     "Duplicate {statement} option '{}'",
                     key.to_ascii_lowercase()
                 ));
-                error.span = Some(option.span);
+                let span = if slot == "partition_by"
+                    && let Some(p_span) = self.partition_span
+                    && option.span.start < p_span.start
+                {
+                    p_span
+                } else {
+                    option.span
+                };
+                error.span = Some(span);
                 exn::bail!(error);
             }
             let binding = (|| {
@@ -458,25 +584,45 @@ impl EtlOptionBuilder {
                 }
                 if key.eq_ignore_ascii_case("partition_by") || key.eq_ignore_ascii_case("partition")
                 {
+                    let before = self.partition_by.len();
                     match option.value {
                         OptionValue::List(values) => {
                             for value in values {
                                 self.partition_by.push(partition_identifier(value)?);
                             }
                         }
-                        OptionValue::Scalar(OptionAtom::String(value)) => self.partition_by.extend(
-                            value
-                                .split(',')
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(ast::Ident::new),
-                        ),
+                        OptionValue::Scalar(OptionAtom::String(value, source)) => {
+                            let mut offset = 0;
+                            for part in value.split(',') {
+                                let name = part.trim();
+                                let pos = offset + part.len() - part.trim_start().len();
+                                offset += part.len() + 1;
+                                if !name.is_empty() {
+                                    self.partition_by.push(
+                                        ast::Ident {
+                                            span: Some(SourceSpan {
+                                                start: source.offset(pos),
+                                                end: source.offset(pos + name.len()),
+                                            }),
+                                            ..ast::Ident::new(name)
+                                        }
+                                        .into(),
+                                    );
+                                }
+                            }
+                        }
                         OptionValue::Scalar(value) => {
                             self.partition_by.push(partition_identifier(value)?)
                         }
                         OptionValue::Flag => {
                             exn::bail!(SqlError::invalid_sql("Expected partition columns"))
                         }
+                    }
+                    if self.partition_by.len() == before {
+                        exn::bail!(
+                            SqlError::invalid_sql("PARTITION BY requires at least one column")
+                                .with_span(option.span)
+                        );
                     }
                     return Ok(());
                 }
@@ -571,8 +717,8 @@ mod tests {
     #[test]
     fn goose_sinks_reject_partitions_and_other_formats_reject_goose_targets() {
         let options = SinkOptions::default();
-        let partition = [ast::Ident::new("p")];
-        let error = |format: SinkFormat, target: &str, partitions: &[ast::Ident]| {
+        let partition = [ast::Ident::new("p").into()];
+        let error = |format: SinkFormat, target: &str, partitions: &[PartitionExpr]| {
             let error = validate_goose_sink(&format, target, partitions, &options).unwrap_err();
             assert_eq!(error.code, ErrorCode::InvalidSql);
             error.message.clone()

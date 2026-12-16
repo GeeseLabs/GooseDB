@@ -103,7 +103,7 @@ impl Token<'_> {
         }
         if self.kind == Kind::EscapedString {
             let mut value = String::new();
-            escape_literal(self.text, |c| value.push(c)).expect("validated escape literal");
+            escape_literal(self.text, |_, c| value.push(c)).expect("validated escape literal");
             return value;
         }
         if self.kind == Kind::Identifier || self.kind == Kind::String {
@@ -174,20 +174,21 @@ fn ordinary(input: &str) -> IResult<&str, Kind> {
     .parse(input)
 }
 
-/// Returns the byte length of an E-prefixed string and emits decoded scalars.
+/// Returns the byte length of an E-prefixed string and emits decoded scalars
+/// with their byte offsets relative to the start of the literal's contents.
 /// Scanning and materialization share the same escape rules.
-fn escape_literal(input: &str, mut emit: impl FnMut(char)) -> Option<usize> {
+fn escape_literal(input: &str, mut emit: impl FnMut(usize, char)) -> Option<usize> {
     let mut chars = input.get(2..)?.char_indices().peekable();
     while let Some((pos, c)) = chars.next() {
         if c == '\'' {
             if chars.next_if(|&(_, c)| c == '\'').is_some() {
-                emit('\'');
+                emit(pos, '\'');
                 continue;
             }
             return Some(2 + pos + 1);
         }
         if c != '\\' {
-            emit(c);
+            emit(pos, c);
             continue;
         }
         let (_, esc) = chars.next()?;
@@ -228,7 +229,7 @@ fn escape_literal(input: &str, mut emit: impl FnMut(char)) -> Option<usize> {
         if decoded == '\0' {
             return None;
         }
-        emit(decoded);
+        emit(pos, decoded);
     }
     None
 }
@@ -306,7 +307,7 @@ pub(super) fn lex(sql: &str) -> exn::Result<Vec<Token<'_>>, SqlError> {
             (1 + n, Kind::NationalString)
         } else if input.starts_with("E'") || input.starts_with("e'") {
             (
-                escape_literal(input, |_| {})
+                escape_literal(input, |_, _| {})
                     .ok_or_else(|| fail("Invalid or unterminated escape string"))?,
                 Kind::EscapedString,
             )

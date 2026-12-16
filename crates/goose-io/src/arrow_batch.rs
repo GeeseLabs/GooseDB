@@ -29,6 +29,7 @@ use arrow_array::Int32Array;
 use arrow_array::Int64Array;
 use arrow_array::RecordBatch;
 use arrow_array::StringArray;
+use arrow_array::Time64MicrosecondArray;
 use arrow_array::TimestampMicrosecondArray;
 use arrow_array::UInt8Array;
 use arrow_array::UInt16Array;
@@ -164,8 +165,15 @@ pub(crate) fn to_record_batch(
     arrow_schema: &Arc<ArrowSchema>,
     batch: &RowVector,
 ) -> exn::Result<RecordBatch, IoError> {
+    if batch.columns.len() != arrow_schema.fields().len() {
+        exn::bail!(IoError::internal(format!(
+            "Arrow schema width {} does not match batch width {}",
+            arrow_schema.fields().len(),
+            batch.columns.len()
+        )));
+    }
     let mut arrays: Vec<ArrayRef> = Vec::with_capacity(batch.columns.len());
-    for col in &batch.columns {
+    for (col, field) in batch.columns.iter().zip(arrow_schema.fields()) {
         if col.data_type() == DataType::Null {
             arrays.push(Arc::new(arrow_array::NullArray::new(col.len())));
             continue;
@@ -183,6 +191,14 @@ pub(crate) fn to_record_batch(
             FlatVector::UInt16 { values, nulls } => primitive_array!(UInt16Array, values, nulls),
             FlatVector::UInt32 { values, nulls } => primitive_array!(UInt32Array, values, nulls),
             FlatVector::UInt64 { values, nulls } => primitive_array!(UInt64Array, values, nulls),
+            FlatVector::Int64 { values, nulls }
+                if matches!(
+                    field.data_type(),
+                    ArrowDataType::Time64(TimeUnit::Microsecond)
+                ) =>
+            {
+                primitive_array!(Time64MicrosecondArray, values, nulls)
+            }
             FlatVector::Int64 { values, nulls } => primitive_array!(Int64Array, values, nulls),
             FlatVector::Decimal128 {
                 values,
@@ -200,7 +216,16 @@ pub(crate) fn to_record_batch(
             FlatVector::Float64 { values, nulls } => primitive_array!(Float64Array, values, nulls),
             FlatVector::Date32 { values, nulls } => primitive_array!(Date32Array, values, nulls),
             FlatVector::TimestampMicros { values, nulls } => {
-                primitive_array!(TimestampMicrosecondArray, values, nulls)
+                let array = TimestampMicrosecondArray::new(
+                    shared_values(values),
+                    nulls_to_arrow(nulls.as_ref()),
+                );
+                Arc::new(match field.data_type() {
+                    ArrowDataType::Timestamp(TimeUnit::Microsecond, timezone) => {
+                        array.with_timezone_opt(timezone.clone())
+                    }
+                    _ => array,
+                })
             }
             FlatVector::Utf8 {
                 views,
@@ -280,6 +305,21 @@ pub(crate) fn to_record_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn record_batch_rejects_mismatched_schema_width() {
+        let batch = RowVector::empty(Arc::new(goose_ir::Schema::new(vec![goose_ir::Field::new(
+            "t",
+            DataType::Int64,
+            true,
+        )])));
+        for width in [0, 2] {
+            let fields = vec![ArrowField::new("t", ArrowDataType::Int64, true); width];
+            let schema = Arc::new(ArrowSchema::new(fields));
+            let err = to_record_batch(&schema, &batch).unwrap_err();
+            assert!(err.to_string().contains("does not match batch width 1"));
+        }
+    }
 
     #[test]
     fn arrow_owns_the_same_sliced_primitive_storage() {

@@ -1143,6 +1143,20 @@ mod parquet_files {
         }
     }
 
+    pub(super) fn write_clock_with_payload(path: &Path, micros: i64) {
+        let clock = leaf(Values::I64(vec![micros]));
+        let payload = leaf(Values::I64(vec![7]));
+        write_groups(
+            path,
+            "message m {
+                required int64 clock (TIME(MICROS,false)) = 3;
+                required group payload = 1 { required int64 n = 2; }
+            }",
+            props(false),
+            vec![vec![clock, payload]],
+        );
+    }
+
     const NESTED_SCHEMA: &str = "message m {
         required int32 id;
         optional group l (LIST) { repeated group list { optional int32 element; } }
@@ -3463,6 +3477,7 @@ mod iceberg_tables {
     //! partition evolution, every partition transform on boundary values, and full table
     //! lifecycles.
 
+    use std::collections::BTreeSet;
     use std::collections::HashMap;
     use std::path::Path;
     use std::path::PathBuf;
@@ -3475,6 +3490,8 @@ mod iceberg_tables {
     use goose_io::SinkWriteMode;
     use goose_io::TableSource;
     use goose_io::commit_sink;
+    use goose_io::iceberg::CompactionGroupPlan;
+    use goose_io::iceberg::DataCompactionPlan;
     use goose_io::iceberg::manifest::DataFileEntry;
     use goose_io::iceberg::manifest::ManifestEntry;
     use goose_io::iceberg::manifest::ManifestListEntry;
@@ -3632,7 +3649,8 @@ mod iceberg_tables {
             fields: fields
                 .iter()
                 .map(|&(source_id, field_id, name, transform)| PartitionField {
-                    source_id,
+                    source_id: Some(source_id),
+                    source_ids: None,
                     field_id,
                     name: name.into(),
                     transform: transform.into(),
@@ -4741,6 +4759,194 @@ mod iceberg_tables {
         }
     }
 
+    #[test]
+    fn multi_source_v3_partition_is_readable_without_pruning_or_writes() {
+        let mut fx = Fixture::new("multi-source");
+        let schema = ice_schema(
+            0,
+            vec![
+                ice_field(1, "x", false, "int"),
+                ice_field(2, "y", false, "int"),
+            ],
+        );
+        let multi: PartitionSpec = serde_json::from_value(serde_json::json!({
+            "spec-id":0, "fields":[
+                {"source-ids":[1,2], "field-id":1000, "name":"pair", "transform":"custom_pair"}
+            ]
+        }))
+        .unwrap();
+        let mut data = fx.data(
+            &[("x", DataType::Int32, 1), ("y", DataType::Int32, 2)],
+            &[vec![int(7), int(9)]],
+            1024,
+        );
+        data.partition.insert("pair".into(), None);
+        let manifest = fx.manifest(&schema, &multi, 3, 1, vec![(1, data)]);
+        let snapshot = fx.snapshot(3, 1, 1, 0, &[&manifest]);
+        fx.publish(3, vec![schema], vec![multi], vec![snapshot]);
+        let src = fx.open(None);
+        assert_eq!(src.try_data_files().unwrap()[0].partition["pair"], None);
+        let filter = col("x", DataType::Int32).eq(lit(int(7)));
+        assert_eq!(scan(&src, None, &[filter]), [vec![int(7), int(9)]]);
+        assert!(src.writable_options().unwrap().is_none());
+        for mode in [SinkWriteMode::Append, SinkWriteMode::Overwrite] {
+            let mut config = SinkConfig::new(&fx.dir);
+            config.format = SinkFormat::Iceberg;
+            config.write_mode = mode;
+            let error = commit_sink(&config, src.schema(), vec![]).unwrap_err();
+            assert!(
+                error.message.contains("unsupported Iceberg partition spec"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn compaction_rejects_a_historical_unknown_transform_with_a_writable_active_spec() {
+        let mut fx = Fixture::new("unknown-history");
+        let schema = ice_schema(0, vec![ice_field(1, "id", true, "int")]);
+        let historical = spec(0, &[(1, 1000, "old_part", "unknown[3]")]);
+        let active = spec(1, &[(1, 1001, "id_bucket", "bucket[8]")]);
+        let mut data = fx.data(&[("id", DataType::Int32, 1)], &[vec![int(7)]], 1024);
+        data.partition.insert("old_part".into(), None);
+        let manifest = fx.manifest(&schema, &historical, 2, 1, vec![(1, data)]);
+        let snapshot = fx.snapshot(2, 1, 1, 0, &[&manifest]);
+        fx.publish(2, vec![schema], vec![historical, active], vec![snapshot]);
+        let src = fx.open(None);
+        assert_eq!(src.write_options().unwrap().iceberg_base_spec_id, Some(1));
+        assert_eq!(scan(&src, None, &[]), [vec![int(7)]]);
+        let config = goose_io::DataCompactionConfig {
+            force_rewrite_all: true,
+            ..Default::default()
+        };
+        let error = goose_io::plan_data_compaction(&fx.dir, &config).unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("unsupported Iceberg partition spec 0"),
+            "{error}"
+        );
+        assert_eq!(current_version(&fx.dir), 1);
+    }
+
+    #[test]
+    fn forced_compaction_rejects_a_nested_payload_at_every_stage() {
+        let mut fx = Fixture::new("nested-compaction");
+        let clock = ice_field(3, "clock", true, "time");
+        let payload = IcebergField {
+            id: 1,
+            name: "payload".into(),
+            required: true,
+            field_type: serde_json::json!({
+                "type": "struct", "fields": [ice_field(2, "n", true, "long")]
+            }),
+            initial_default: None,
+            write_default: None,
+        };
+        let nested = ice_schema(0, vec![clock.clone(), payload]);
+        let layout = spec(0, &[(3, 1000, "clock_bucket", "bucket[8]")]);
+        let (path, uri) = fx.next_path("data", "parquet");
+        super::parquet_files::write_clock_with_payload(&path, 123);
+        let mut data = empty_entry(0, uri, 1, std::fs::metadata(path).unwrap().len() as i64);
+        data.partition
+            .insert("clock_bucket".into(), Some(int(bucket_long(123, 8))));
+        let manifest = fx.manifest(&nested, &layout, 2, 1, vec![(1, data)]);
+        let snapshot = fx.snapshot(2, 1, 1, 0, &[&manifest]);
+
+        // Stage a real output while the current schema omits the historical struct.
+        let flat = ice_schema(1, vec![clock]);
+        fx.publish(2, vec![nested, flat], vec![layout], vec![snapshot]);
+        let config = goose_io::DataCompactionConfig {
+            force_rewrite_all: true,
+            ..Default::default()
+        };
+        let mut plan = goose_io::plan_data_compaction(&fx.dir, &config).unwrap();
+        assert_eq!(plan.groups.len(), 1);
+        let staged = compaction_task(&plan, &plan.groups[0], &config);
+        let output = goose_io::execute_compaction_group(&staged).unwrap();
+        assert_eq!(output.rows_written, 1);
+
+        // Restore the struct and pin the plan to this version so commit reaches schema validation.
+        let mut metadata = IcebergTableMetadata::load_from_table_dir(&fx.dir).unwrap();
+        metadata.current_schema_id = 0;
+        publish_metadata(&fx.dir, &metadata);
+        plan.base_metadata_version = current_version(&fx.dir);
+        let task = compaction_task(&plan, &plan.groups[0], &config);
+        let artifacts = || {
+            ["data", "metadata"]
+                .into_iter()
+                .flat_map(|dir| std::fs::read_dir(fx.dir.join(dir)).unwrap())
+                .map(|entry| entry.unwrap().path())
+                .collect::<BTreeSet<_>>()
+        };
+        let before = artifacts();
+        for error in [
+            goose_io::plan_data_compaction(&fx.dir, &config).unwrap_err(),
+            goose_io::execute_compaction_group(&task).unwrap_err(),
+            goose_io::commit_data_compaction(&plan, vec![output]).unwrap_err(),
+        ] {
+            assert_eq!(error.code, goose_ir::ErrorCode::InvalidSql);
+            assert!(
+                error.message.contains("nested Iceberg column 'payload'"),
+                "{error}"
+            );
+        }
+        assert!(!task.staging_dir.exists());
+        assert!(!staged.staging_dir.exists());
+        assert_eq!(artifacts(), before);
+        let after = IcebergTableMetadata::load_from_table_dir(&fx.dir).unwrap();
+        assert_eq!(after.current_snapshot_id, Some(1));
+        assert_eq!(after.snapshots.len(), 1);
+        let payload = goose_ir::variant::parse_json(r#"{"n":7}"#).unwrap();
+        assert_eq!(
+            scan(&fx.open(None), None, &[]),
+            [vec![long(123), ScalarValue::Variant(payload)]]
+        );
+    }
+
+    #[test]
+    fn rewriting_promoted_truncate_partitions_keeps_negative_matches() {
+        let mut fx = Fixture::new("rewrite-promoted-truncate");
+        let original = ice_schema(0, vec![ice_field(1, "id", true, "int")]);
+        let promoted = ice_schema(1, vec![ice_field(1, "id", true, "long")]);
+        let layout = spec(0, &[(1, 1000, "part", "truncate[10]")]);
+        let mut old = fx.data(&[("id", DataType::Int32, 1)], &[vec![int(101)]], 1024);
+        old.partition.insert("part".into(), Some(int(100)));
+        let first = fx.manifest(&original, &layout, 2, 1, vec![(1, old)]);
+        let files = [(-7, -10), (201, 200)]
+            .into_iter()
+            .map(|(id, part)| {
+                let mut file = fx.data(&[("id", DataType::Int64, 1)], &[vec![long(id)]], 1024);
+                file.partition.insert("part".into(), Some(long(part)));
+                (2, file)
+            })
+            .collect();
+        let second = fx.manifest(&promoted, &layout, 2, 2, files);
+        let before = fx.snapshot(2, 1, 1, 0, &[&first]);
+        let after = fx.snapshot(2, 2, 2, 1, &[&first, &second]);
+        fx.publish(
+            2,
+            vec![original, promoted],
+            vec![layout],
+            vec![before, after],
+        );
+
+        let report = goose_io::rewrite_manifests(&fx.dir, 1 << 20).unwrap();
+        assert!(report.committed);
+        assert_eq!(report.manifests_after, 1);
+        let src = fx.open(None);
+        let filter = col("id", DataType::Int64).eq(lit(long(-7)));
+        assert_eq!(scan(&src, None, &[filter]), [vec![long(-7)]]);
+        let mut parts: Vec<_> = src
+            .try_data_files()
+            .unwrap()
+            .into_iter()
+            .map(|file| file.partition["part"].clone().unwrap())
+            .collect();
+        parts.sort();
+        assert_eq!(parts, [long(-10), long(100), long(200)]);
+    }
+
     /// Identity partitions on a promoted column: delete files written after the promotion record
     /// the partition in the wider type, and must still apply to older data files.
     #[test]
@@ -5082,6 +5288,29 @@ mod iceberg_tables {
         publish_metadata(dir, &meta);
     }
 
+    fn compaction_task(
+        plan: &DataCompactionPlan,
+        group: &CompactionGroupPlan,
+        cfg: &goose_io::DataCompactionConfig,
+    ) -> goose_io::CompactionGroupTask {
+        let run_id = goose_io::new_run_id();
+        goose_io::CompactionGroupTask {
+            table_dir: plan.table_dir.clone(),
+            table_location: None,
+            storage_credentials: Vec::new(),
+            base_snapshot_id: plan.base_snapshot_id,
+            group_id: group.group_id,
+            partition_spec_id: group.partition_spec_id,
+            input_file_paths: group.input_file_paths.clone(),
+            target_file_size_bytes: cfg.target_file_size_bytes,
+            sort_by: cfg.sort_by.clone(),
+            encoder: cfg.encoder.clone(),
+            staging_dir: staging_dir_for(&plan.table_dir, &run_id),
+            run_id,
+            worker_id: 0,
+        }
+    }
+
     fn compact_all(dir: &Path) {
         let cfg = goose_io::DataCompactionConfig {
             target_file_size_bytes: 1 << 20,
@@ -5093,24 +5322,9 @@ mod iceberg_tables {
         let outputs = plan
             .groups
             .iter()
-            .map(|g| {
-                let run_id = goose_io::new_run_id();
-                goose_io::execute_compaction_group(&goose_io::CompactionGroupTask {
-                    table_dir: dir.to_path_buf(),
-                    table_location: None,
-                    storage_credentials: Vec::new(),
-                    base_snapshot_id: plan.base_snapshot_id,
-                    group_id: g.group_id,
-                    partition_spec_id: g.partition_spec_id,
-                    input_file_paths: g.input_file_paths.clone(),
-                    target_file_size_bytes: cfg.target_file_size_bytes,
-                    sort_by: vec![],
-                    encoder: cfg.encoder.clone(),
-                    staging_dir: staging_dir_for(dir, &run_id),
-                    run_id,
-                    worker_id: 0,
-                })
-                .unwrap()
+            .map(|group| {
+                let task = compaction_task(&plan, group, &cfg);
+                goose_io::execute_compaction_group(&task).unwrap()
             })
             .collect();
         goose_io::commit_data_compaction(&plan, outputs).unwrap();

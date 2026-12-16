@@ -359,12 +359,12 @@ impl SessionContext {
                     credentials,
                 )?;
                 let mut options = source.write_options()?;
-                options.iceberg_catalog = Some(goose_ir::plan::IcebergCatalogWrite {
+                options.iceberg_catalog = Some(Box::new(goose_ir::plan::IcebergCatalogWrite {
                     warehouse: mount.source.clone(),
                     namespace: id.namespace,
                     name: id.name,
                     base: Some((head.commit_id, head.metadata_location)),
-                });
+                }));
                 Ok(SinkResolution::ExistingWritable(Box::new(
                     SinkTableTarget {
                         path: entry.location,

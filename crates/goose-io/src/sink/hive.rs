@@ -15,10 +15,13 @@
 use std::collections::HashMap;
 
 use goose_ir::DataType;
+use goose_ir::PartitionTransform;
 use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::parse_date32;
 
+use super::SinkConfig;
+use super::SinkFormat;
 use super::StagedDataFile;
 use crate::adaptive_encoder::ParquetEncodeReport;
 use crate::error::IoError;
@@ -167,20 +170,95 @@ pub(super) fn escape_hive_component(raw: &str) -> String {
     out
 }
 
+pub(super) struct PartitionColumn {
+    pub source: usize,
+    pub transform: PartitionTransform,
+    name: String,
+    data_type: DataType,
+}
+
+pub(super) fn partition_columns(
+    config: &SinkConfig,
+    schema: &Schema,
+) -> exn::Result<Vec<PartitionColumn>, IoError> {
+    if !config.iceberg_partitions.is_empty()
+        && (config.format != SinkFormat::Iceberg || !config.partition_by.is_empty())
+    {
+        exn::bail!(IoError::invalid_sql(
+            "Invalid Iceberg partition specification"
+        ));
+    }
+    let identity = config
+        .partition_by
+        .iter()
+        .map(|name| (name, name, PartitionTransform::Identity));
+    let configured = config
+        .iceberg_partitions
+        .iter()
+        .map(|p| (&p.source_col, &p.partition_field_name, p.transform));
+    identity
+        .chain(configured)
+        .map(|(column, name, transform)| {
+            let source = schema.index_of(column).ok_or_else(|| {
+                IoError::data_corruption(format!(
+                    "PARTITION BY column '{column}' not found in schema"
+                ))
+            })?;
+            let source_type = &schema.field(source).data_type;
+            let data_type = if config.format == SinkFormat::Iceberg {
+                transform.result_type(source_type).map_err(IoError::from)?
+            } else {
+                source_type.clone()
+            };
+            Ok(PartitionColumn {
+                source,
+                transform,
+                name: name.clone(),
+                data_type,
+            })
+        })
+        .collect()
+}
+
+const MAX_ICEBERG_PATH_COMPONENT_BYTES: usize = 200;
+
+fn bound_iceberg_component(encoded: String) -> String {
+    if encoded.len() <= MAX_ICEBERG_PATH_COMPONENT_BYTES {
+        return encoded;
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in encoded.bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let suffix = format!("_{hash:016x}");
+    let prefix_len = MAX_ICEBERG_PATH_COMPONENT_BYTES - suffix.len();
+    // `encoded` is ASCII (`escape_hive_component` emits only ASCII bytes), so byte slicing is UTF-8
+    // safe.
+    format!("{}{suffix}", &encoded[..prefix_len])
+}
+
 pub(super) fn format_hive_relative_path(
-    partition_by: &[String],
+    partition_by: &[PartitionColumn],
     key: &[Option<String>],
     filename: String,
+    bound_components: bool,
 ) -> (String, Vec<(String, Option<String>)>) {
     let mut partition_values = Vec::with_capacity(partition_by.len());
     let mut rel_parts = Vec::with_capacity(partition_by.len() + 1);
-    for (col_name, val_opt) in partition_by.iter().zip(key.iter()) {
+    for (column, val_opt) in partition_by.iter().zip(key.iter()) {
+        let col_name = &column.name;
         let encoded_val = match val_opt {
             Some(v) => escape_hive_partition_value(v),
             None => HIVE_DEFAULT_PARTITION.to_string(),
         };
         let encoded_name = escape_hive_component(col_name);
-        rel_parts.push(format!("{encoded_name}={encoded_val}"));
+        let segment = format!("{encoded_name}={encoded_val}");
+        rel_parts.push(if bound_components {
+            bound_iceberg_component(segment)
+        } else {
+            segment
+        });
         partition_values.push((col_name.clone(), val_opt.clone()));
     }
     rel_parts.push(filename);
@@ -188,7 +266,7 @@ pub(super) fn format_hive_relative_path(
 }
 
 pub(super) fn staged_files_to_iceberg(
-    schema: &Schema,
+    partitions: &[PartitionColumn],
     staged_files: Vec<StagedDataFile>,
     remote_mode: bool,
 ) -> exn::Result<(Vec<IcebergStagedFile>, Vec<ParquetEncodeReport>, u64, u64), IoError> {
@@ -199,13 +277,18 @@ pub(super) fn staged_files_to_iceberg(
 
     for sf in staged_files {
         let mut part_map = HashMap::with_capacity(sf.partition_values.len());
-        for (col_name, val_opt) in &sf.partition_values {
-            let col_idx = schema.index_of(col_name).ok_or_else(|| {
-                IoError::data_corruption(format!(
-                    "Partition column '{col_name}' not found in schema"
-                ))
-            })?;
-            let dt = &schema.field(col_idx).data_type;
+        if sf.partition_values.len() != partitions.len() {
+            exn::bail!(IoError::data_corruption(
+                "Incorrect staged Iceberg partition count"
+            ));
+        }
+        for ((col_name, val_opt), column) in sf.partition_values.iter().zip(partitions) {
+            if col_name != &column.name {
+                exn::bail!(IoError::data_corruption(
+                    "Incorrect staged Iceberg partition name"
+                ));
+            }
+            let dt = &column.data_type;
             let typed_val = match val_opt {
                 Some(raw) => Some(parse_partition_string_to_scalar(raw, dt)?),
                 None => None,

@@ -68,6 +68,7 @@ impl AvroCodec {
 #[derive(Debug, Clone)]
 pub(crate) struct AvroField {
     pub(crate) name: String,
+    pub(crate) field_id: Option<i32>,
     pub(crate) schema: AvroNode,
 }
 
@@ -293,6 +294,10 @@ fn parse_schema_node(
                             let schema = parse_schema_node(ftype, child_ns, named, depth + 1)?;
                             fields.push(AvroField {
                                 name: fname.to_owned(),
+                                field_id: fobj
+                                    .get("field-id")
+                                    .and_then(JsonValue::as_i64)
+                                    .and_then(|id| i32::try_from(id).ok()),
                                 schema,
                             });
                         }
@@ -1061,6 +1066,27 @@ impl<R: Read> AvroReader<R> {
 
     pub(crate) fn user_metadata(&self) -> &BTreeMap<String, Vec<u8>> {
         &self.user_metadata
+    }
+
+    pub(crate) fn record_fields(&self, path: &[&str]) -> Option<&[AvroField]> {
+        let mut node = &self.schema.root;
+        let mut path = path.iter();
+        loop {
+            match node {
+                AvroNode::Union(branches) => {
+                    node = branches
+                        .iter()
+                        .find(|b| matches!(b, AvroNode::Record { .. }))?;
+                }
+                AvroNode::Record { fields } => {
+                    let Some(name) = path.next() else {
+                        return Some(fields);
+                    };
+                    node = &fields.iter().find(|f| f.name == *name)?.schema;
+                }
+                _ => return None,
+            }
+        }
     }
 
     fn load_next_block(&mut self) -> exn::Result<bool, IoError> {

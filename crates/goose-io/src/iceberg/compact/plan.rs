@@ -25,6 +25,7 @@ use super::DataCompactionPlan;
 use super::TrackedManifestEntry;
 use super::canonical_partition_key;
 use super::partition_specs_map;
+use super::validate_output_specs;
 use crate::credentials::StorageCredentials;
 use crate::error::IoError;
 use crate::iceberg::metadata::iceberg_schema_to_ir;
@@ -79,7 +80,7 @@ fn plan_with_backend(
             table_location,
             base_snapshot_id: -1,
             base_metadata_version: loaded_table.prev_ver,
-            format_version: meta.format_version.max(2) as u8,
+            format_version: meta.format_version as u8,
             total_data_files_before: 0,
             total_delete_files_before: 0,
             total_data_bytes_before: 0,
@@ -97,12 +98,15 @@ fn plan_with_backend(
         }
     }
 
-    let mut loaded = backend.load_snapshot_entries(&meta.location, snapshot)?;
+    let mut loaded = backend.load_snapshot_entries(meta, snapshot)?;
     let partition_specs = partition_specs_map(meta);
     let total_data_files_before = loaded.data.len();
     let total_delete_files_before = loaded.deletes.len();
     let total_data_bytes_before = backend.data_file_bytes(&meta.location, &mut loaded.data)?;
     let target_bytes = config.target_file_size_bytes.max(1);
+
+    let mut all_spec_ids: Vec<i32> = loaded.data.iter().map(|d| d.spec_id).collect();
+    all_spec_ids.extend(loaded.deletes.iter().map(|d| d.spec_id));
 
     // Group live data files by `(partition_spec_id, canonical_partition_tuple)`.
     type PartitionKey = (i32, BTreeMap<String, Option<ScalarValue>>);
@@ -210,13 +214,16 @@ fn plan_with_backend(
         }
     }
 
+    if !groups.is_empty() {
+        validate_output_specs(meta, all_spec_ids)?;
+    }
     Ok(DataCompactionPlan {
         write_options,
         table_dir,
         table_location,
         base_snapshot_id: snapshot.snapshot_id,
         base_metadata_version: loaded_table.prev_ver,
-        format_version: meta.format_version.max(2) as u8,
+        format_version: meta.format_version as u8,
         total_data_files_before,
         total_delete_files_before,
         total_data_bytes_before,

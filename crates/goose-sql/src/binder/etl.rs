@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
+
 use goose_ir::DataType;
 use goose_ir::Expr;
 use goose_ir::Field;
@@ -23,6 +25,7 @@ use goose_ir::SinkSpec;
 use goose_ir::SinkWriteMode;
 use goose_ir::TableScanSpec;
 use goose_ir::cast;
+use goose_ir::plan::IcebergTemporalType;
 use syntax::CopySource;
 use syntax::CreateSource;
 use syntax::ParsedCopy;
@@ -36,6 +39,8 @@ use super::declared_name;
 use super::etl_options::EtlOptionBuilder;
 use super::etl_options::infer_copy_format_from_target;
 use super::etl_options::normalize_partition_cols;
+use super::etl_options::partition_source;
+use super::etl_options::resolve_partition_col;
 use super::etl_options::validate_goose_sink;
 use super::expr::alias_if_renamed;
 use super::expr::bind_data_type;
@@ -112,7 +117,8 @@ impl SqlBinder<'_> {
             )));
         }
         let format_version = options.options.format_version.unwrap_or(3);
-        let spec = self.resolve_create_table_sink(name.clone(), &schema, or_replace, options)?;
+        let spec =
+            self.resolve_create_table_sink(name.clone(), &schema, or_replace, options, false)?;
         Ok(SqlStatement::CreateTable {
             name,
             temporary: false,
@@ -133,15 +139,15 @@ impl SqlBinder<'_> {
         schema: &Schema,
         or_replace: bool,
         mut opts: EtlOptionBuilder,
+        has_query: bool,
     ) -> exn::Result<SinkSpec, SqlError> {
         opts.resolve_columns(schema)?;
+        let partition_by = opts.bind_partitions(schema, has_query)?;
         let target_path = self.resolve_ctas_path(&table_name, &mut opts, or_replace)?;
-        opts.options.iceberg_catalog = self.provider.iceberg_catalog_for_create(
-            &table_name,
-            &target_path,
-            &opts.format,
-            or_replace,
-        )?;
+        opts.options.iceberg_catalog = self
+            .provider
+            .iceberg_catalog_for_create(&table_name, &target_path, &opts.format, or_replace)?
+            .map(Box::new);
         if opts.format == SinkFormat::Goose
             && opts.options.goose_table.is_none()
             && (or_replace || opts.write_mode == SinkWriteMode::Overwrite)
@@ -156,8 +162,6 @@ impl SqlBinder<'_> {
             &opts.partition_by,
             &opts.options,
         )?;
-        let partition_by =
-            normalize_partition_cols(opts.partition_by.iter().map(IdentRef::from), schema)?;
         Ok(SinkSpec {
             target_path,
             table_name: Some(table_name),
@@ -359,10 +363,7 @@ impl SqlBinder<'_> {
             }
         };
         options.resolve_columns(&input.schema())?;
-        let partition_by = normalize_partition_cols(
-            options.partition_by.iter().map(IdentRef::from),
-            &input.schema(),
-        )?;
+        let partition_by = options.bind_partitions(&input.schema(), true)?;
 
         let plan = LogicalPlan::Sink {
             input: Box::new(input),
@@ -424,12 +425,13 @@ impl SqlBinder<'_> {
         create: ParsedCreate,
         explaining: bool,
     ) -> exn::Result<SqlStatement, SqlError> {
-        let declared = create.declared_schema()?;
         let ParsedCreate {
             temporary,
             table_name,
             source,
-            partition_columns: _,
+            partition_fields,
+            partition_span,
+            partition_columns,
             storage_span,
             options: raw_options,
             iceberg,
@@ -471,6 +473,8 @@ impl SqlBinder<'_> {
                 exn::bail!(err);
             }
         }
+        options.partition_by = partition_fields;
+        options.partition_span = partition_span;
         options.column_overrides = column_overrides;
         options.apply(raw_options, "CREATE TABLE")?;
         if temporary {
@@ -491,6 +495,7 @@ impl SqlBinder<'_> {
         {
             options.format = SinkFormat::Iceberg;
         }
+        let declared = bind_declared_schema(&source, &partition_columns, &mut options)?;
         options.finish_format_options("CREATE TABLE")?;
         let already_exists = self.provider.catalog_table_exists(&table_name)?;
         if temporary && if_not_exists && already_exists && !explaining {
@@ -544,6 +549,8 @@ impl SqlBinder<'_> {
         let input = self.bind_query(&query)?;
         let input = if let Some(schema) = declared {
             align_ctas_schema(input, &schema)?
+        } else if !partition_columns.is_empty() {
+            bind_inferred_partitions(input, &partition_columns, &mut options)?
         } else {
             input
         };
@@ -556,7 +563,7 @@ impl SqlBinder<'_> {
             spec.table_name = Some(table_name);
             spec
         } else {
-            self.resolve_create_table_sink(table_name, &input.schema(), or_replace, options)?
+            self.resolve_create_table_sink(table_name, &input.schema(), or_replace, options, true)?
         };
         let plan = LogicalPlan::Sink {
             input: Box::new(input),
@@ -691,33 +698,149 @@ fn align_insert_source(
     })
 }
 
-impl ParsedCreate {
-    pub(super) fn declared_schema(&self) -> exn::Result<Option<Schema>, SqlError> {
-        let columns = match &self.source {
-            CreateSource::Columns(c) => Some(c.as_slice()),
-            CreateSource::Query(_, c) => c.as_deref(),
-        };
-        let mut declared = columns.map(bind_column_defs).transpose()?.map(Schema::new);
-        let fields = bind_column_defs(&self.partition_columns)?;
-        if let Some(schema) = declared.as_mut() {
-            for (column, field) in self.partition_columns.iter().zip(fields) {
-                if super::etl_options::resolve_partition_col((&column.name).into(), &schema.fields)?
-                    .is_none()
-                {
-                    schema.fields.push(field);
-                }
-            }
+fn temporal_type(column: &ColumnDef) -> Option<IcebergTemporalType> {
+    match column.data_type.name.as_str() {
+        "TIME" => Some(IcebergTemporalType::Time),
+        "TIMESTAMPTZ" => Some(IcebergTemporalType::Timestamptz),
+        "TIMESTAMP" if column.data_type.time_zone == Some(true) => {
+            Some(IcebergTemporalType::Timestamptz)
         }
-        Ok(declared)
+        "TIMESTAMP" => Some(IcebergTemporalType::Timestamp),
+        _ => None,
     }
 }
 
-fn bind_column_defs(columns: &[ColumnDef]) -> exn::Result<Vec<Field>, SqlError> {
+fn bind_declared_schema(
+    source: &CreateSource,
+    partition_columns: &[ColumnDef],
+    options: &mut EtlOptionBuilder,
+) -> exn::Result<Option<Schema>, SqlError> {
+    let columns = match source {
+        CreateSource::Columns(cols) | CreateSource::Query(_, Some(cols)) => cols.as_slice(),
+        CreateSource::Query(_, None) => return Ok(None),
+    };
+    let mut fields = Vec::new();
+    let mut seen_partitions = std::collections::HashSet::new();
+    for (definitions, partition) in [(columns, false), (partition_columns, true)] {
+        let bound = bind_column_defs(definitions, &options.format, !partition)?;
+        for (column, field) in definitions.iter().zip(bound) {
+            let ty = temporal_type(column);
+            let temporal = &mut options.options.iceberg_temporal_columns;
+            let span = column.name.span.unwrap_or(column.data_type.span);
+            if partition
+                && let Some(index) = resolve_partition_col((&column.name).into(), &fields)
+                    .map_err(|e| SqlError::at_span(e, span))?
+            {
+                let existing = &mut fields[index];
+                if !seen_partitions.insert(existing.name.clone()) {
+                    exn::bail!(
+                        SqlError::invalid_sql(format!(
+                            "Duplicate partition column '{}'",
+                            existing.name
+                        ))
+                        .with_span(column.name.span)
+                    );
+                }
+                if existing.data_type != field.data_type
+                    || (options.format == SinkFormat::Iceberg
+                        && temporal.get(&existing.name).copied() != ty)
+                {
+                    exn::bail!(
+                        SqlError::invalid_sql(format!(
+                            "Conflicting type for partition column '{}'",
+                            existing.name
+                        ))
+                        .with_span(column.data_type.span)
+                    );
+                }
+                existing.nullable &= field.nullable;
+                continue;
+            }
+            if partition {
+                seen_partitions.insert(field.name.clone());
+            }
+            if options.format == SinkFormat::Iceberg
+                && let Some(ty) = ty
+            {
+                temporal.insert(field.name.clone(), ty);
+            }
+            fields.push(field);
+        }
+    }
+    Ok(Some(Schema::new(fields)))
+}
+
+/// Typed partitions constrain the query output without adding or reordering its fields.
+fn bind_inferred_partitions(
+    input: LogicalPlan,
+    columns: &[ColumnDef],
+    options: &mut EtlOptionBuilder,
+) -> exn::Result<LogicalPlan, SqlError> {
+    let mut schema = input.schema();
+    let bound = bind_column_defs(columns, &options.format, false)?;
+    let mut nullability = HashMap::new();
+    for (column, declared) in columns.iter().zip(bound) {
+        let source = partition_source((&column.name).into(), &schema, true)
+            .map_err(|e| SqlError::at_span(e, column.name.span.unwrap_or(column.data_type.span)))?;
+        // Quoted and unquoted declarations can resolve to the same output field.
+        if nullability
+            .insert(source.name.clone(), declared.nullable)
+            .is_some()
+        {
+            exn::bail!(
+                SqlError::invalid_sql(format!("Duplicate partition column '{}'", source.name))
+                    .with_span(column.name.span)
+            );
+        }
+        if source.data_type != declared.data_type {
+            exn::bail!(
+                SqlError::invalid_sql(format!(
+                    "Conflicting type for partition column '{}': query produces {}",
+                    source.name, source.data_type
+                ))
+                .with_span(column.data_type.span)
+            );
+        }
+        if options.format == SinkFormat::Iceberg
+            && let Some(ty) = temporal_type(column)
+        {
+            options
+                .options
+                .iceberg_temporal_columns
+                .insert(source.name.clone(), ty);
+        }
+    }
+    // Enforce NOT NULL in the sink's output schema without relaxing inferred constraints.
+    let mut changed = false;
+    for field in &mut schema.fields {
+        if field.nullable && nullability.get(&field.name) == Some(&false) {
+            field.nullable = false;
+            changed = true;
+        }
+    }
+    if changed {
+        align_ctas_schema(input, &schema)
+    } else {
+        Ok(input)
+    }
+}
+
+fn bind_column_defs(
+    columns: &[ColumnDef],
+    format: &SinkFormat,
+    reject_duplicates: bool,
+) -> exn::Result<Vec<Field>, SqlError> {
     let mut fields = Vec::with_capacity(columns.len());
     for col in columns {
         let field =
             bind_single_column_def(col).map_err(|e| SqlError::at_span(e, col.data_type.span))?;
-        if fields.iter().any(|other: &Field| other.name == field.name) {
+        if col.data_type.name == "TIME" && *format != SinkFormat::Iceberg {
+            exn::bail!(
+                SqlError::invalid_sql("TIME columns require USING ICEBERG")
+                    .with_span(col.data_type.span)
+            );
+        }
+        if reject_duplicates && fields.iter().any(|other: &Field| other.name == field.name) {
             exn::bail!(SqlError::invalid_sql(format!(
                 "Duplicate column name '{}' in CREATE TABLE",
                 field.name
@@ -729,7 +852,15 @@ fn bind_column_defs(columns: &[ColumnDef]) -> exn::Result<Vec<Field>, SqlError> 
 }
 
 fn bind_single_column_def(col: &ColumnDef) -> exn::Result<Field, SqlError> {
-    let dt = bind_data_type(&col.data_type)?;
+    let ty = &col.data_type;
+    let dt = if ty.name == "TIME"
+        && matches!(ty.precision, None | Some(6))
+        && ty.time_zone != Some(true)
+    {
+        DataType::Int64
+    } else {
+        bind_data_type(ty)?
+    };
     Ok(Field::new(declared_name(&col.name), dt, col.nullable))
 }
 

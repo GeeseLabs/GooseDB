@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use goose_ir::PartitionTransform;
+
 use super::*;
 use crate::syntax::ddl::ColumnOverride;
 use crate::syntax::ddl::ColumnSetting;
@@ -22,6 +24,7 @@ use crate::syntax::ddl::OptionValue;
 use crate::syntax::ddl::ParsedCopy;
 use crate::syntax::ddl::ParsedCopyFrom;
 use crate::syntax::ddl::ParsedCreate;
+use crate::syntax::ddl::PartitionExpr;
 use crate::syntax::ddl::SqlOption;
 use crate::syntax::sample::SampleArgument;
 
@@ -33,11 +36,15 @@ pub(super) fn string(i: Grammar<'_>) -> Parsed<'_, String> {
         .map(|t| t.value())
         .parse(i)
 }
+fn string_atom(i: Grammar<'_>) -> Parsed<'_, OptionAtom> {
+    token_if(Token::is_option_string, "Expected a quoted string")
+        .map(OptionAtom::string)
+        .parse(i)
+}
 fn atom(i: Grammar<'_>) -> Parsed<'_, OptionAtom> {
-    let text = string.map(OptionAtom::String);
     let num = number.map(|n| OptionAtom::Number(n.value()));
     let id = ident.map(OptionAtom::Identifier);
-    rule! {#text | #num | #id}.parse(i)
+    rule! {#string_atom | #num | #id}.parse(i)
 }
 fn value(i: Grammar<'_>) -> Parsed<'_, OptionValue> {
     let list = enclosed_list("(", ")", atom, true).map(OptionValue::List);
@@ -183,17 +190,84 @@ fn column(i: Grammar<'_>) -> Parsed<'_, Column> {
 enum StorageClause {
     Options(Vec<SqlOption>),
     Named(SqlOption),
-    Partition(SqlOption, Vec<Column>),
+    Partition(Vec<PartitionExpr>, Vec<Column>, SourceSpan),
 }
-fn partition_field(i: Grammar<'_>) -> Parsed<'_, (OptionAtom, Option<Column>)> {
-    let single = rule! {#atom ~ &("," | ")")}.map(|(atom, _)| (atom, None));
-    let typed = column.map(|def| (OptionAtom::Identifier(def.0.name.clone()), Some(def)));
-    rule! {#single | #typed}.parse(i)
+
+fn partition_transform(i: Grammar<'_>) -> Parsed<'_, PartitionExpr> {
+    let args = enclosed_list("(", ")", spanned(expr), false);
+    let (rest, ((name, args), span)) = spanned(rule! {#word ~ #args}).parse(i)?;
+    let error = |at, message| nom::Err::Failure(SyntaxError::at_span(at, message));
+    let (transform, column) = match name.text.to_ascii_lowercase().as_str() {
+        kind @ ("bucket" | "truncate") => {
+            let [param, column] = args.as_slice() else {
+                return Err(error(
+                    span,
+                    "bucket and truncate require two arguments (positive integer, column)",
+                ));
+            };
+            let width = match &param.0.kind {
+                ExprKind::Value(ValueWithSpan {
+                    value: Value::Number(n),
+                    ..
+                }) => n.parse::<i32>().ok(),
+                _ => None,
+            };
+            let Some(width) = width.filter(|n| *n > 0) else {
+                return Err(error(
+                    param.1,
+                    "Partition parameter must be a positive 32-bit integer",
+                ));
+            };
+            let transform = if kind == "bucket" {
+                PartitionTransform::Bucket(width as u32)
+            } else {
+                PartitionTransform::Truncate(width as u32)
+            };
+            (transform, column)
+        }
+        kind => {
+            let Some(transform) = PartitionTransform::parse(kind) else {
+                return Err(error(span, "Unknown Iceberg partition transform"));
+            };
+            let [column] = args.as_slice() else {
+                return Err(error(
+                    span,
+                    "Partition transform requires exactly one column argument",
+                ));
+            };
+            (transform, column)
+        }
+    };
+    let ExprKind::Identifier(id) = &column.0.kind else {
+        return Err(error(
+            column.1,
+            "Expected a column name in partition transform",
+        ));
+    };
+    Ok((
+        rest,
+        PartitionExpr {
+            column: id.clone(),
+            transform,
+            span: Some(span),
+        },
+    ))
+}
+
+fn partition_field(i: Grammar<'_>) -> Parsed<'_, (PartitionExpr, Option<Column>)> {
+    let transform = partition_transform.map(|field| (field, None));
+    let quoted = spanned(string).map(|(name, span)| Ident {
+        span: Some(span),
+        ..Ident::new(name)
+    });
+    let single = rule! {(#ident | #quoted) ~ &("," | ")")}.map(|(id, _)| (id.into(), None));
+    let typed = column.map(|def| (def.0.name.clone().into(), Some(def)));
+    rule! {#transform | #single | #typed}.parse(i)
 }
 fn clause(i: Grammar<'_>) -> Parsed<'_, StorageClause> {
     let opts = rule! {("OPTIONS" | "WITH" | "TBLPROPERTIES") ~ ^#options}
         .map(|(_, opts)| StorageClause::Options(opts));
-    let location = rule! {"LOCATION" ~ ^#string}.map(|(_, s)| ("location", OptionAtom::String(s)));
+    let location = rule! {"LOCATION" ~ ^#string_atom}.map(|(_, s)| ("location", s));
     let using = rule! {"USING" ~ ^#atom}.map(|(_, v)| ("format", v));
     let stored = rule! {"STORED" ~ ^"AS" ~ ^#atom}.map(|(_, _, v)| ("format", v));
     let named = spanned(rule! {#location | #using | #stored}).map(|((key, atom), span)| {
@@ -204,26 +278,31 @@ fn clause(i: Grammar<'_>) -> Parsed<'_, StorageClause> {
             span,
         })
     });
-    let fields = enclosed_list("(", ")", partition_field, true).map(|items| {
+    let fields = |i| {
+        let (rest, (items, span)) =
+            spanned(enclosed_list("(", ")", partition_field, true)).parse(i)?;
+        if items.is_empty() {
+            return Err(nom::Err::Failure(SyntaxError::at_span(
+                span,
+                "PARTITIONED BY requires at least one partition field",
+            )));
+        }
         let (values, types): (Vec<_>, Vec<_>) = items.into_iter().unzip();
-        (
-            OptionValue::List(values),
-            types.into_iter().flatten().collect(),
-        )
+        Ok((
+            rest,
+            StorageClause::Partition(values, types.into_iter().flatten().collect(), span),
+        ))
+    };
+    let single = spanned(atom).map(|(atom, span)| {
+        StorageClause::Named(SqlOption {
+            key: "partition_by".into(),
+            member: None,
+            value: OptionValue::Scalar(atom),
+            span,
+        })
     });
-    let single = atom.map(|v| (OptionValue::Scalar(v), Vec::new()));
-    let partition = spanned(rule! {("PARTITION" | "PARTITIONED") ~ ^"BY" ~ ^(#fields | #single)})
-        .map(|((_, _, (value, columns)), span)| {
-            StorageClause::Partition(
-                SqlOption {
-                    key: "partition_by".into(),
-                    member: None,
-                    value,
-                    span,
-                },
-                columns,
-            )
-        });
+    let partition = rule! {("PARTITION" | "PARTITIONED") ~ ^"BY" ~ ^(#fields | #single)}
+        .map(|(_, _, clause)| clause);
     rule! {#opts | #named | #partition}.parse(i)
 }
 
@@ -247,6 +326,8 @@ pub(super) fn create(i: Grammar<'_>) -> Parsed<'_, Statement> {
         rule! {^#name ~ #cols? ~ #clauses ~ #query?}.parse(i)?;
     let mut column_overrides = Vec::new();
     let mut partitions = Vec::new();
+    let mut partition_fields = None;
+    let mut partition_span = None;
     let mut options = Vec::new();
     let storage_span = (!clauses.is_empty()).then_some(span);
     let mut take_column = |(col, opts): Column| {
@@ -258,8 +339,14 @@ pub(super) fn create(i: Grammar<'_>) -> Parsed<'_, Statement> {
         match clause {
             StorageClause::Options(opts) => options.extend(opts),
             StorageClause::Named(opt) => options.push(opt),
-            StorageClause::Partition(opt, cols) => {
-                options.push(opt);
+            StorageClause::Partition(fields, cols, span) => {
+                if partition_fields.replace(fields).is_some() {
+                    return Err(nom::Err::Failure(SyntaxError::at_span(
+                        span,
+                        "Duplicate CREATE TABLE option 'partition_by'",
+                    )));
+                }
+                partition_span = Some(span);
                 partitions.extend(cols.into_iter().map(&mut take_column));
             }
         }
@@ -279,6 +366,8 @@ pub(super) fn create(i: Grammar<'_>) -> Parsed<'_, Statement> {
             temporary: temp.is_some(),
             table_name,
             source,
+            partition_fields: partition_fields.unwrap_or_default(),
+            partition_span,
             partition_columns: partitions,
             storage_span,
             options,

@@ -31,7 +31,6 @@ use crate::iceberg::manifest::LAST_UPDATED_SEQUENCE;
 use crate::iceberg::manifest::ROW_ID;
 use crate::iceberg::metadata::IcebergField;
 use crate::iceberg::metadata::PartitionSpec;
-use crate::iceberg::metadata::parse_iceberg_default_value;
 use crate::parquet_reader::extract_rg_col_stats_with_order;
 use crate::parquet_reader::map_parquet_type;
 use crate::stats::ColumnStats;
@@ -322,7 +321,8 @@ pub(super) fn absent_column_source(
             ps.fields
                 .iter()
                 .find(|pf| {
-                    pf.source_id == ice_field.id && pf.transform.eq_ignore_ascii_case("identity")
+                    pf.single_source_id() == Some(ice_field.id)
+                        && pf.transform.eq_ignore_ascii_case("identity")
                 })
                 .and_then(|pf| df.partition.get(&pf.name))
         })
@@ -339,7 +339,7 @@ pub(super) fn absent_column_source(
     if let Some(sv) = part_const {
         Ok(FileColumnSource::Constant(sv))
     } else if let Some(default_json) = &ice_field.initial_default {
-        let sv = parse_iceberg_default_value(default_json, &field.data_type)?;
+        let sv = ice_field.parse_default(default_json)?;
         Ok(FileColumnSource::Constant(sv))
     } else if !ice_field.required {
         Ok(FileColumnSource::Constant(ScalarValue::Null(

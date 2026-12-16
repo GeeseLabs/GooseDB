@@ -22,12 +22,14 @@ use goose_ir::SinkOptions;
 use super::IcebergTableWriter;
 use super::commit::validate_format_version;
 use super::prepare::new_empty_metadata;
+use super::prepare::upgrade_table_format;
+use super::prepare::validate_bound_table;
 use super::publish::current_timestamp_ms;
 use super::publish::load_existing_metadata_version;
 use super::publish::serialize_iceberg_metadata_json;
 use super::publish::write_metadata_and_hint;
 use super::publish::write_remote_metadata_and_hint;
-use super::schema::build_identity_partition_spec;
+use super::schema::build_partition_spec;
 use super::schema::evolve_overwrite_partition_spec;
 use super::schema::evolve_overwrite_schema;
 use super::schema::ir_schema_to_iceberg;
@@ -202,6 +204,7 @@ fn build_empty_table_metadata(
     existing: Option<(u64, String, IcebergTableMetadata)>,
     spec: EmptyTableBuildSpec<'_>,
 ) -> exn::Result<BuiltTableMetadata, IoError> {
+    validate_bound_table(existing.as_ref().map(|(_, _, meta)| meta), spec.options)?;
     if let Some((prev_ver, prev_uri, prev_meta)) = existing {
         if !spec.replace {
             return Err(exn::Exn::new(IoError::cas_conflict(format!(
@@ -213,37 +216,36 @@ fn build_empty_table_metadata(
         let next_ver = prev_ver
             .checked_add(1)
             .ok_or_else(|| IoError::overflow("Iceberg metadata version overflow"))?;
-        let eff_ver = spec
-            .format_version
-            .max(prev_meta.format_version.max(2) as u8);
         let mut updated = prev_meta;
         updated.set_write_options(spec.options);
         updated.apply_requested_data_format(spec.options)?;
-        updated.format_version = i32::from(eff_ver);
+        upgrade_table_format(&mut updated, spec.format_version);
         if spec.force_file_uri_location && !updated.location.starts_with("file://") {
             updated.location = spec.table_uri;
         }
-        let new_schema = evolve_overwrite_schema(&mut updated, spec.schema, false)?;
+        let new_schema = evolve_overwrite_schema(&mut updated, spec.schema, spec.options, false)?;
         let _ = evolve_overwrite_partition_spec(
             &mut updated,
-            spec.schema,
             &new_schema,
             spec.partition_by,
+            &spec.options.iceberg_partitions,
             false,
         )?;
         updated.current_snapshot_id = None;
         updated.last_updated_ms = spec.now_ms;
-        if eff_ver >= 3 && updated.next_row_id.is_none() {
-            updated.next_row_id = Some(0);
-        }
         Ok(BuiltTableMetadata {
             next_ver,
             metadata: updated,
             prior_log: Some((prev_ts, prev_uri)),
         })
     } else {
-        let ice_schema = ir_schema_to_iceberg(spec.schema, 0)?;
-        let part_spec = build_identity_partition_spec(spec.schema, spec.partition_by, 0)?;
+        let ice_schema = ir_schema_to_iceberg(spec.schema, 0, spec.options)?;
+        let part_spec = build_partition_spec(
+            &ice_schema,
+            spec.partition_by,
+            &spec.options.iceberg_partitions,
+            0,
+        )?;
         let mut metadata = new_empty_metadata(
             spec.format_version,
             spec.table_uri,

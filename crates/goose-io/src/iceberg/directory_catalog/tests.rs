@@ -347,7 +347,7 @@ async fn object_store_publishes_one_winner_per_generation() {
                 &schema,
                 &[],
                 &goose_ir::SinkOptions {
-                    iceberg_catalog: Some(target),
+                    iceberg_catalog: Some(Box::new(target)),
                     ..Default::default()
                 },
                 false,
@@ -357,7 +357,7 @@ async fn object_store_publishes_one_winner_per_generation() {
         create(open().bind_write(&created, &location, false).unwrap()).unwrap();
         let append = open().bind_write(&created, &location, true).unwrap();
         let options = goose_ir::SinkOptions {
-            iceberg_catalog: Some(append),
+            iceberg_catalog: Some(Box::new(append)),
             ..Default::default()
         };
         let commit = || {

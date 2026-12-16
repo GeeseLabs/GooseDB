@@ -509,12 +509,12 @@ mod tests {
             goose_ir::SinkFormat::Iceberg,
             goose_ir::SinkWriteMode::Append,
         );
-        spec.options.iceberg_catalog = Some(goose_ir::plan::IcebergCatalogWrite {
+        spec.options.iceberg_catalog = Some(Box::new(goose_ir::plan::IcebergCatalogWrite {
             warehouse: warehouse.into(),
             namespace: vec!["sales".into()],
             name: "events".into(),
             base: None,
-        });
+        }));
         assert_eq!(
             provider.try_sink_credentials_wire(&spec).unwrap(),
             vec![(table.into(), Vec::new(), None)]

@@ -154,9 +154,7 @@ impl super::EvolvedField {
                             )));
                         }
                         let default = child.initial_default.as_ref().unwrap_or(&Value::Null);
-                        let dt = crate::iceberg::metadata::iceberg_type_to_ir(&child.field_type)?;
-                        let v =
-                            crate::iceberg::metadata::parse_iceberg_default_value(default, &dt)?;
+                        let v = child.parse_default(default)?;
                         let value = match v
                             .cast_to(&goose_ir::DataType::Variant)
                             .map_err(IoError::from)?

@@ -45,6 +45,46 @@ use crate::sink::staging_dir_for;
 use crate::table_source::TableSource;
 
 #[test]
+fn legacy_v1_partition_spec_is_never_assumed_unpartitioned() {
+    for transform in ["identity", "unknown[3]"] {
+        let dir = tempfile::tempdir().unwrap();
+        let metadata = dir.path().join("metadata");
+        std::fs::create_dir(&metadata).unwrap();
+        let table = serde_json::json!({
+            "format-version": 1, "table-uuid": "legacy", "location": dir.path(),
+            "last-updated-ms": 1, "last-column-id": 1,
+            "schema": {"type":"struct", "fields":[
+                {"id":1, "name":"id", "type":"int", "required":false}
+            ]},
+            "partition-spec": [{"source-id":1, "name":"id", "transform":transform}]
+        });
+        std::fs::write(metadata.join("v1.metadata.json"), table.to_string()).unwrap();
+        let source = IcebergTableSource::open("legacy", dir.path(), None).unwrap();
+        let spec = &source.partition_specs[&0];
+        assert_eq!(spec.fields[0].field_id, 1000);
+        assert_eq!(spec.fields[0].transform, transform);
+        if transform == "identity" {
+            assert_eq!(source.partition_columns(), ["id"]);
+            assert_eq!(
+                source.write_options().unwrap().iceberg_base_spec_id,
+                Some(0)
+            );
+        } else {
+            assert!(source.writable_options().unwrap().is_none());
+            let mut config = SinkConfig::new(dir.path());
+            config.format = SinkFormat::Iceberg;
+            config.write_mode = SinkWriteMode::Overwrite;
+            let error = commit_sink(&config, source.schema(), Vec::new()).unwrap_err();
+            assert!(
+                error.message.contains("unsupported Iceberg partition spec"),
+                "{error}"
+            );
+            assert!(!metadata.join("v2.metadata.json").exists());
+        }
+    }
+}
+
+#[test]
 fn manifest_nan_counts_preserve_matching_files() {
     let dt = DataType::Float64;
     let schema = Schema::new(vec![Field::new("x", dt.clone(), false)]);
@@ -63,6 +103,117 @@ fn manifest_nan_counts_preserve_matching_files() {
         assert_eq!(parts.is_empty(), n == 0);
         assert_eq!(stats.pruned_files, usize::from(n == 0));
     }
+}
+
+#[test]
+fn day_int_and_date_manifests_share_bounds_and_delete_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema = Schema::new(vec![Field::new("d", DataType::Date32, false)]);
+    let batch = |days: &[i32]| {
+        let values: Vec<_> = days.iter().copied().map(ScalarValue::Date32).collect();
+        let column = Vector::from_scalars(&DataType::Date32, &values).unwrap();
+        RowVector::new(Arc::new(schema.clone()), vec![Arc::new(column)]).unwrap()
+    };
+    let part = PartitionConfig {
+        source_col: "d".into(),
+        partition_field_name: "d_day".into(),
+        transform: PartitionTransform::Day,
+    };
+    IcebergTableWriter::write_table(
+        dir.path(),
+        &schema,
+        &[batch(&[7, 7])],
+        Some(part.clone()),
+        1024,
+        &[(0, vec![0])],
+    )
+    .unwrap();
+    let open = || IcebergTableSource::open("days", dir.path(), None).unwrap();
+    // Only the old data manifest uses plain Avro int. The delete keeps its date annotation.
+    // Both have the same binary encoding, so padding the schema preserves the OCF length.
+    let original = open();
+    let path = crate::local_path_from_location(
+        &original.manifest_list[original.data_manifest_indices[0]].manifest_path,
+    )
+    .unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    let annotation = br#", "logicalType": "date""#;
+    let start = bytes
+        .windows(annotation.len())
+        .position(|w| w == annotation)
+        .unwrap();
+    bytes[start..start + annotation.len()].fill(b' ');
+    std::fs::write(path, bytes).unwrap();
+
+    let legacy = open();
+    let data = legacy
+        .load_manifest_cached(legacy.data_manifest_indices[0])
+        .unwrap();
+    let data = &data.data[0].0;
+    let deletes = legacy
+        .load_manifest_cached(legacy.delete_manifest_indices[0])
+        .unwrap();
+    let delete = &deletes.pos_deletes[0];
+    assert!(super::pos_delete_applies(delete, data));
+    assert_eq!(
+        super::deletes::partition_bucket_key(data.spec_id, &data.file.partition),
+        super::deletes::partition_bucket_key(delete.spec_id, &delete.file.partition)
+    );
+    let mut equality = delete.clone();
+    equality.file.content = 2;
+    equality.sequence_number += 1;
+    assert!(super::eq_delete_applies(
+        &equality,
+        data,
+        &legacy.partition_specs
+    ));
+
+    let mut config = SinkConfig::new(dir.path());
+    config.format = SinkFormat::Iceberg;
+    config.write_mode = SinkWriteMode::Append;
+    config.iceberg_partitions = vec![part];
+    let stage = staging_dir_for(dir.path(), &crate::new_run_id());
+    let mut writer = DriverSinkWriter::new(config.clone(), schema.clone(), stage, 0, 0).unwrap();
+    writer.write_batch(&batch(&[-2])).unwrap();
+    commit_sink(&config, &schema, vec![writer.finish().unwrap()]).unwrap();
+
+    let filter = |day| [col("d").eq(lit(ScalarValue::Date32(day)))];
+    let check_rows = |src: &IcebergTableSource| {
+        for day in [-2, 7] {
+            let (parts, stats) = src.plan_morsels(None, &filter(day), 1024).unwrap();
+            assert_eq!(stats.pruned_files, 1);
+            assert_eq!(parts.len(), 1);
+            let rows: Vec<_> = src
+                .read_morsel(&parts[0], 1024)
+                .unwrap()
+                .into_iter()
+                .map(|b| b.compact())
+                .flat_map(|b| (0..b.num_rows).map(move |i| b.get_row(i)))
+                .collect();
+            assert_eq!(rows, [vec![ScalarValue::Date32(day)]]);
+        }
+    };
+    let mixed = open();
+    assert!(
+        mixed
+            .try_data_files()
+            .unwrap()
+            .iter()
+            .all(|file| matches!(file.partition["d_day"], Some(ScalarValue::Date32(_))))
+    );
+    check_rows(&mixed);
+    let report = crate::iceberg::rewrite_manifests(dir.path(), 1 << 20).unwrap();
+    assert!(report.committed);
+    let rewritten = open();
+    assert_eq!(rewritten.data_manifest_indices.len(), 1);
+    let manifest = &rewritten.manifest_list[rewritten.data_manifest_indices[0]];
+    let summary = &manifest.partitions.as_ref().unwrap()[0];
+    assert_eq!(summary.lower_bound, Some((-2_i32).to_le_bytes().to_vec()));
+    assert_eq!(summary.upper_bound, Some(7_i32.to_le_bytes().to_vec()));
+    assert!(!rewritten.can_prune_manifest(manifest, &filter(-2)));
+    assert!(!rewritten.can_prune_manifest(manifest, &filter(7)));
+    assert!(rewritten.can_prune_manifest(manifest, &filter(8)));
+    check_rows(&rewritten);
 }
 
 #[test]
@@ -399,7 +550,8 @@ fn legacy_calendar_year_partition_bound_does_not_falsely_prune_manifest() {
         PartitionSpec {
             spec_id: 7,
             fields: vec![PartitionField {
-                source_id: 2,
+                source_id: Some(2),
+                source_ids: None,
                 field_id: 1000,
                 name: "dt_year".into(),
                 transform: "year".into(),
@@ -2008,6 +2160,33 @@ fn iceberg_planned_pruning_omits_incomplete_metadata_without_opening_data() {
     );
     assert_eq!(table.loaded_manifest_count(), 1);
     assert_eq!(table.parquet_footer_reads(), 0);
+}
+
+#[test]
+fn added_time_column_uses_its_iceberg_default() {
+    let dir = integer_snapshot();
+    let table = IcebergTableSource::open("t", dir.path(), None).unwrap();
+    let file = table.try_data_files().unwrap().remove(0);
+    let field = Field::new("clock", DataType::Int64, false);
+    let added: super::IcebergField = serde_json::from_value(serde_json::json!({
+        "id": 2, "name": "clock", "type": "time", "required": true,
+        "initial-default": "12:34:56.000000", "write-default": "00:00:00.000001"
+    }))
+    .unwrap();
+    let source = super::evolution::absent_column_source(&field, &added, &file, None).unwrap();
+    assert!(matches!(
+        source,
+        super::FileColumnSource::Constant(ScalarValue::Int64(45_296_000_000))
+    ));
+    assert_eq!(
+        added
+            .parse_default(added.write_default.as_ref().unwrap())
+            .unwrap(),
+        ScalarValue::Int64(1)
+    );
+    for invalid in ["24:00:00", "12:00:00.0000001", "12:00:60"] {
+        assert!(added.parse_default(&serde_json::json!(invalid)).is_err());
+    }
 }
 
 // Model a second live file in a rewritten manifest, before either statistics
