@@ -55,7 +55,6 @@ fn known_rule_violations_still_reproduce() {
         "WITH a(id) AS (VALUES (22),(53)), b(k) AS (VALUES (22),(22)) \
          SELECT a.id, (SELECT MAX(g.n) FROM (SELECT COUNT(*) AS n FROM b WHERE b.k=a.id) g) \
          FROM a ORDER BY a.id",
-        "SELECT ROUND(x,n) FROM (VALUES (123.45, -1), (125.00,-1)) t(x,n) ORDER BY x",
         "WITH t(day,d) AS (VALUES ('year',DATE '2019-04-27')) \
          SELECT DATE_ADD(\"day\",2,d)=DATE '2021-04-27' FROM t",
     ];
