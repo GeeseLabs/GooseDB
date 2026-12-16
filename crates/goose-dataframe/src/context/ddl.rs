@@ -352,7 +352,7 @@ impl SessionContext {
             .strip_prefix("sample.")
             .and_then(|name| name.split_once('.'))
             .is_some_and(|(dataset, table)| {
-                goose_io::sample::SampleDataset::ALL
+                goose_sample::SampleDataset::ALL
                     .iter()
                     .any(|ds| ds.as_str() == dataset)
                     && !table.is_empty()
@@ -360,7 +360,7 @@ impl SessionContext {
                         .bytes()
                         .all(|c| c.is_ascii_alphanumeric() || c == b'_')
             });
-        if goose_io::is_sample_uri(location)
+        if goose_sample::is_sample_uri(location)
             || (catalog_target && self.runtime.mounts().get("sample").is_none())
         {
             exn::bail!(DataFrameError::invalid_sql(

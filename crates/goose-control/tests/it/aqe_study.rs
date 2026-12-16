@@ -357,7 +357,7 @@ fn aqe_study() {
     if only.is_empty() || only == "tpch" {
         let tpch: Vec<_> = (1..=22)
             .map(|n| {
-                let sql = goose_io::sample::lookup_sample_query("tpch", n).unwrap();
+                let sql = goose_sample::lookup_sample_query("tpch", n).unwrap();
                 (format!("Q{n:02}"), sql.to_owned())
             })
             .collect();

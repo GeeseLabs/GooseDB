@@ -53,6 +53,7 @@ goose-function = { workspace = true }
 goose-iceberg-spec = { workspace = true }
 goose-ir = { workspace = true }
 goose-parquet = { workspace = true }
+goose-sample = { workspace = true }
 goose-vector = { workspace = true }
 http = { workspace = true }
 icu_normalizer = { workspace = true }

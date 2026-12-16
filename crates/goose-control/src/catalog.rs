@@ -339,8 +339,8 @@ impl TableRecord {
                     Registration::Goose { credentials },
                     default_paths(),
                 )
-            } else if any.is::<goose_io::SampleTableSource>()
-                || any.is::<goose_io::SampleMetadataSource>()
+            } else if any.is::<goose_sample::SampleTableSource>()
+                || any.is::<goose_sample::SampleMetadataSource>()
             {
                 (
                     TableKind::Sample,

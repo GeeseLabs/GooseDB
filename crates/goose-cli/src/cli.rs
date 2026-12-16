@@ -215,7 +215,7 @@ fn promote_sql_warehouse(args: &mut Vec<std::ffi::OsString>) {
 }
 
 fn is_warehouse_shorthand(arg: &str) -> bool {
-    if goose_io::is_sample_uri(arg) {
+    if goose_sample::is_sample_uri(arg) {
         return !arg.chars().any(char::is_whitespace);
     }
     let path = std::path::Path::new(arg);

@@ -381,7 +381,8 @@ fn version_for_source(
         return stamped_version("goose", &[]);
     }
 
-    if any.is::<goose_io::SampleTableSource>() || any.is::<goose_io::SampleMetadataSource>() {
+    if any.is::<goose_sample::SampleTableSource>() || any.is::<goose_sample::SampleMetadataSource>()
+    {
         let rows = source
             .estimated_row_count()
             .map(goose_ir::stats::Estimate::costing_value);

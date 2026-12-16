@@ -27,6 +27,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 
+use goose_sample::SampleDataset;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
@@ -47,7 +48,6 @@ pub use self::tooling::diff;
 pub use self::tooling::json_schema;
 pub use self::validate::LintWarning;
 pub use self::validate::TrustPosture;
-use crate::sample::SampleDataset;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

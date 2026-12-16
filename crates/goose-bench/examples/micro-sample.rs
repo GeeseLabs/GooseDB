@@ -220,7 +220,7 @@ fn generate(dir: &Path, fact_rows: u64, sf: &str) -> Res<()> {
         WorkspaceParseMode::Interactive,
         WorkspacePosture::TrustedHost,
     )?;
-    for table in goose_io::sample::sample_dataset_tables("tpch")? {
+    for table in goose_sample::sample_dataset_tables("tpch")? {
         let path = dir.join("tpch").join(format!("{table}.parquet"));
         ctx.execute_etl_sql(&format!(
             "COPY (SELECT * FROM gen.{table}) TO '{}'",
@@ -244,10 +244,10 @@ fn main() -> Res<()> {
                 }
                 return Ok(());
             }
-            let tables = goose_io::sample::sample_dataset_tables("tpch")?;
+            let tables = goose_sample::sample_dataset_tables("tpch")?;
             let queries: Vec<i32> = if picked.is_empty() { (1..=22).collect() } else { picked };
             for q in queries {
-                let sql = goose_io::sample::lookup_sample_query("tpch", q)?;
+                let sql = goose_sample::lookup_sample_query("tpch", q)?;
                 measure(&dir.join("tpch"), tables, &format!("q{q:02}"), sql, reps)?;
             }
             Ok(())

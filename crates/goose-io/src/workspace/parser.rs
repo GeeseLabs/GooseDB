@@ -506,7 +506,7 @@ pub(super) fn parse(
                 if p.base_dir.is_some()
                     && matches!(kind.as_str(), "goose" | "directory" | "iceberg")
                     && !crate::is_remote_uri(&uri)
-                    && !crate::is_sample_uri(&uri)
+                    && !goose_sample::is_sample_uri(&uri)
                     && !uri
                         .get(..7)
                         .is_some_and(|s| s.eq_ignore_ascii_case("file://"))

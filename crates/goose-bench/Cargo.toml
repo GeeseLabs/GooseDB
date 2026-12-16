@@ -35,6 +35,7 @@ goose-exec = { workspace = true }
 # Benchmarks model object-store latency with the simulated store.
 goose-io = { workspace = true, features = ["test-utils"] }
 goose-ir = { workspace = true }
+goose-sample = { workspace = true }
 goose-test-utils = { workspace = true }
 goose-vector = { workspace = true }
 parking_lot = { workspace = true }

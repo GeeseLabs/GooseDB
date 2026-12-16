@@ -1105,6 +1105,7 @@ impl PrefetchMorselTicket {
         self.hub.get_slot_chunks(self.slot_id)
     }
 
+    #[cfg(test)]
     pub(crate) fn try_get_chunks(&self) -> exn::Result<Option<Arc<Chunks>>, IoError> {
         self.touched.store(true, Ordering::Release);
         self.arm();

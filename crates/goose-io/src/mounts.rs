@@ -17,6 +17,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use goose_sample::SampleMountSpec;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -24,7 +25,6 @@ use crate::HttpUrlPolicy;
 use crate::IoError;
 use crate::LocationPolicy;
 use crate::iceberg::rest_client::IcebergRestClient;
-use crate::sample::SampleMountSpec;
 use crate::secrets::SecretRegistry;
 use crate::secrets::SecretType;
 
@@ -85,7 +85,7 @@ impl MountKind {
                     Self::EXPECTED
                 )));
             }
-            None if crate::is_sample_uri(source) => Self::Sample,
+            None if goose_sample::is_sample_uri(source) => Self::Sample,
             None if crate::goose_db::is_goose_location(source) => Self::Goose,
             None if source.starts_with("https://") || source.starts_with("http://") => {
                 Self::IcebergRest
@@ -205,7 +205,9 @@ impl MountSpec {
             exn::bail!(IoError::invalid_sql("Mount alias cannot be empty"));
         }
         let source = match sample {
-            Some(spec) if !crate::is_sample_uri(&source) || !options.is_empty() => spec.uri(),
+            Some(spec) if !goose_sample::is_sample_uri(&source) || !options.is_empty() => {
+                spec.uri()
+            }
             _ => source,
         };
         if warehouse.is_some() && kind != MountKind::IcebergRest {

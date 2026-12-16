@@ -53,6 +53,7 @@ pub use custom::encode_custom_stage_source_with_options;
 const STAGE_SCAN_FORMAT_VERSION: u8 = 1;
 const BUILTIN_STAGE_SCAN: u8 = 0;
 const CUSTOM_STAGE_SCAN: u8 = 1;
+const SAMPLE_STAGE_SCAN: u8 = goose_sample::SAMPLE_STAGE_SCAN_KIND;
 const STAGE_HEADER_LEN: usize = 3;
 
 fn stage_scan_header(kind: u8, http: crate::HttpUrlPolicy) -> [u8; STAGE_HEADER_LEN] {
@@ -548,8 +549,6 @@ pub(crate) enum IoStageScanPayload {
     Text(TextStageScan),
     Goose(crate::goose_db::GooseStageScan),
     Range(crate::range_source::RangeStageScan),
-    Sample(crate::sample::SampleStageScan),
-    SampleMetadata(crate::sample::SampleMetadataStageScan),
     // Custom driver descriptors use dedicated bounded binary tags only.
     #[serde(skip)]
     Custom(CustomStageScan),
@@ -688,6 +687,12 @@ pub(crate) fn decode_stage_source_with_registry(
     registry: Option<&FormatRegistry>,
     provider_credentials: &StorageCredentials,
 ) -> exn::Result<Arc<dyn TableSource>, IoError> {
+    if let Some((&[version, kind, _policy], body)) = payload.split_first_chunk::<STAGE_HEADER_LEN>()
+        && version == STAGE_SCAN_FORMAT_VERSION
+        && kind == SAMPLE_STAGE_SCAN
+    {
+        return goose_sample::decode_stage_source_body(name, body);
+    }
     let (decoded, footer_blobs, http) = decode_io_stage_scan(payload)?;
     let is_custom = matches!(decoded, IoStageScanPayload::Custom(_));
     let mut policy = provider_credentials.location_policy().clone();
@@ -705,12 +710,6 @@ pub(crate) fn decode_stage_source_with_registry(
             let src = crate::RangeTableSource::from_stage(name, scan)?;
             Ok(Arc::new(src))
         }
-        IoStageScanPayload::Sample(scan) => {
-            Ok(Arc::new(crate::SampleTableSource::from_stage(name, scan)?))
-        }
-        IoStageScanPayload::SampleMetadata(scan) => Ok(Arc::new(
-            crate::SampleMetadataSource::from_stage(name, scan),
-        )),
         IoStageScanPayload::Goose(scan) => {
             let src = crate::GooseTableSource::from_stage(name, schema, scan, creds)?;
             Ok(Arc::new(src))
