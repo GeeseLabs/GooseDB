@@ -17,6 +17,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use goose_ir::BinaryOp;
 use goose_ir::Field;
 use goose_ir::TableScanSpec;
+use goose_vector::BloomFilter;
 use goose_vector::MemoryTableSource;
 
 use super::super::*;
@@ -130,10 +131,10 @@ fn optional_membership_refuses_low_headroom_and_unselective_domains() {
     let mut charge = MemoryReservation::new(Some(pool.clone()), "filter");
     let mut occupied = MemoryReservation::new(Some(pool.clone()), "occupied");
     occupied.try_grow(8161).unwrap();
-    assert!(index.scan_filter(&scan, &ctx, &mut charge).is_none());
+    assert!(scan_filter_for_plan(&index, &scan, &ctx, &mut charge).is_none());
     assert_eq!(charge.bytes(), 0);
     occupied.shrink(1);
-    let filter = index.scan_filter(&scan, &ctx, &mut charge).unwrap();
+    let filter = scan_filter_for_plan(&index, &scan, &ctx, &mut charge).unwrap();
     assert!(filter.is_exact());
     assert_eq!(filter.allocated_bytes(), 8);
     assert_eq!(charge.bytes(), filter.allocated_bytes());
@@ -143,7 +144,7 @@ fn optional_membership_refuses_low_headroom_and_unselective_domains() {
     assert_eq!(pool.reserved_bytes(), 0);
     let mut charge = MemoryReservation::new(Some(pool), "filter");
     index.spec.witness_rows = 1;
-    assert!(index.scan_filter(&scan, &ctx, &mut charge).is_none());
+    assert!(scan_filter_for_plan(&index, &scan, &ctx, &mut charge).is_none());
     assert_eq!(charge.bytes(), 0);
 }
 

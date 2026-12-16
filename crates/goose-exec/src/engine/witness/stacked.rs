@@ -22,20 +22,11 @@ use super::CandidateIndex;
 use super::CandidateJoin;
 use super::FusedObserve;
 use super::NotEqState;
+use super::StackedFilterSpec;
+use super::scan_filter_for_plan;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 use crate::planner::WitnessSpec as Spec;
-
-pub(super) struct StackedFilterSpec {
-    /// Extrema slot 0 check (unfiltered side).
-    pub(super) val0: usize,
-    pub(super) cmp0: BinaryOp,
-    pub(super) semi0: bool,
-    /// Extrema slot 1 check (filtered side).
-    pub(super) val1: usize,
-    pub(super) cmp1: BinaryOp,
-    pub(super) semi1: bool,
-}
 
 struct WitnessScanInfo<'a> {
     spec: &'a goose_ir::TableScanSpec,
@@ -385,7 +376,8 @@ pub(super) fn build_stacked(
             stacked.fused_spec,
             Some(stacked.fused_observe),
             &batches,
-            ctx,
+            ctx.memory_pool.as_ref(),
+            &|| ctx.check_cancelled(),
             Arc::clone(&metrics),
         )?
     } else {
@@ -426,8 +418,7 @@ pub(super) fn build_stacked(
     let source = PipelineSource::replay(batches, stacked.inner_left.schema(), left_result.profile);
     let filter_start = Instant::now();
     let mut filter_charge = MemoryReservation::new(ctx.memory_pool.clone(), "RuntimeFilter");
-    let filters = index
-        .scan_filter(&stacked.fused_scan, ctx, &mut filter_charge)
+    let filters = scan_filter_for_plan(&index, &stacked.fused_scan, ctx, &mut filter_charge)
         .into_iter()
         .collect();
     metrics.add_wall_ns(filter_start.elapsed().as_nanos() as u64);
@@ -442,19 +433,19 @@ pub(super) fn build_stacked(
         "HashJoinExec ({}+{}, fused candidate extrema, rows={actual_rows}, keys={})",
         stacked.outer_join_type,
         stacked.inner_join_type,
-        index.groups.len()
+        index.len()
     );
     Ok((
         source,
-        Some(StreamStep::CandidateJoin(Box::new(CandidateJoin {
+        Some(StreamStep::CandidateJoin(Box::new(CandidateJoin::new(
             index,
-            semi: stacked.outer_join_type == JoinType::LeftSemi,
-            stacked: Some(stacked.stacked_filter),
-            output: stacked.output_schema,
-            projection: stacked.combined_projection,
+            stacked.outer_join_type == JoinType::LeftSemi,
+            Some(stacked.stacked_filter),
+            stacked.output_schema,
+            stacked.combined_projection,
             metrics,
-            witness: right_result.profile,
+            right_result.profile,
             name,
-        }))),
+        )))),
     ))
 }

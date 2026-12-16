@@ -22,7 +22,10 @@ pub mod project;
 pub mod sort;
 
 pub(crate) mod asof_join;
+pub(crate) mod not_in;
+pub(crate) mod semi_filter;
 pub(crate) mod subquery_join;
+pub(crate) mod witness;
 
 pub mod expand;
 pub mod unnest;

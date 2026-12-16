@@ -22,9 +22,9 @@ use goose_ir::BinaryOp;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryReservation;
 
-pub(super) struct Extrema {
-    pub(super) minimum: AtomicI64,
-    pub(super) maximum: AtomicI64,
+pub(crate) struct Extrema {
+    pub(crate) minimum: AtomicI64,
+    pub(crate) maximum: AtomicI64,
 }
 
 impl Extrema {
@@ -35,7 +35,7 @@ impl Extrema {
         }
     }
 
-    pub(super) fn observe(&self, minimum: i64, maximum: i64) {
+    pub(crate) fn observe(&self, minimum: i64, maximum: i64) {
         if minimum < self.minimum.load(Relaxed) {
             self.minimum.fetch_min(minimum, Relaxed);
         }
@@ -58,7 +58,7 @@ impl Extrema {
     }
 }
 
-pub(super) trait WitnessSlotValue {
+pub(crate) trait WitnessSlotValue {
     fn empty() -> Self;
 }
 
@@ -74,18 +74,18 @@ impl WitnessSlotValue for [Extrema; 2] {
     }
 }
 
-pub(super) struct NotEqState(AtomicI64);
+pub(crate) struct NotEqState(AtomicI64);
 
 impl NotEqState {
-    pub(super) const EMPTY: i64 = i64::MIN;
-    pub(super) const MULTIPLE: i64 = i64::MAX;
+    pub(crate) const EMPTY: i64 = i64::MIN;
+    pub(crate) const MULTIPLE: i64 = i64::MAX;
 
-    pub(super) fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         Self(AtomicI64::new(Self::EMPTY))
     }
 
     #[inline]
-    pub(super) fn observe(&self, minimum: i64, maximum: i64) {
+    pub(crate) fn observe(&self, minimum: i64, maximum: i64) {
         debug_assert!(minimum > Self::EMPTY && maximum < Self::MULTIPLE);
         if minimum != maximum {
             if self.0.load(Relaxed) != Self::MULTIPLE {
@@ -115,7 +115,7 @@ impl NotEqState {
     }
 
     #[inline]
-    pub(super) fn matches(&self, candidate: i64) -> bool {
+    pub(crate) fn matches(&self, candidate: i64) -> bool {
         let state = self.0.load(Relaxed);
         state != Self::EMPTY && (state == Self::MULTIPLE || candidate != state)
     }
@@ -203,8 +203,8 @@ impl DualWitnessValue for [NotEqState; 2] {
 
 /// Keys and extrema share one probe slot. Zero has a separate slot so every
 /// signed integer is representable without an occupancy flag on the hot path.
-pub(super) struct WitnessGroups<V> {
-    pub(super) slots: Vec<(i64, V)>,
+pub(crate) struct WitnessGroups<V> {
+    pub(crate) slots: Vec<(i64, V)>,
     zero: Option<V>,
     count: usize,
 }
@@ -239,7 +239,7 @@ impl<V: WitnessSlotValue> WitnessGroups<V> {
         pos
     }
 
-    pub(super) fn get(&self, key: &i64) -> Option<&V> {
+    pub(crate) fn get(&self, key: &i64) -> Option<&V> {
         if *key == 0 {
             return self.zero.as_ref();
         }
@@ -280,7 +280,7 @@ impl<V: WitnessSlotValue> WitnessGroups<V> {
         Ok(())
     }
 
-    pub(super) fn insert(
+    pub(crate) fn insert(
         &mut self,
         key: i64,
         budget: usize,
@@ -304,11 +304,11 @@ impl<V: WitnessSlotValue> WitnessGroups<V> {
         Ok(())
     }
 
-    pub(super) fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.count + usize::from(self.zero.is_some())
     }
 
-    pub(super) fn keys(&self) -> impl Iterator<Item = i64> + Clone + '_ {
+    pub(crate) fn keys(&self) -> impl Iterator<Item = i64> + Clone + '_ {
         self.slots
             .iter()
             .map(|s| s.0)
@@ -317,14 +317,14 @@ impl<V: WitnessSlotValue> WitnessGroups<V> {
     }
 }
 
-pub(super) enum WitnessTable {
+pub(crate) enum WitnessTable {
     Single(WitnessGroups<Extrema>),
     Dual(WitnessGroups<[Extrema; 2]>),
     DualNotEq(WitnessGroups<[NotEqState; 2]>),
 }
 
 impl WitnessTable {
-    pub(super) fn insert(
+    pub(crate) fn insert(
         &mut self,
         key: i64,
         budget: usize,
