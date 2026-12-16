@@ -303,6 +303,23 @@ pub(super) fn encode_table_function_uri(
             "goose_scan://iceberg_snapshot?uri={}&snapshot_id={snapshot_id}",
             encode_sql_scan_param(table)
         )),
+        TableFunctionSpec::IcebergDiff {
+            location,
+            from_snapshot_id,
+            to_snapshot_id,
+        } => {
+            let mut out = format!(
+                "goose_scan://iceberg_diff?uri={}",
+                encode_sql_scan_param(location)
+            );
+            if let Some(id) = from_snapshot_id {
+                write!(out, "&from_snapshot_id={id}").expect("writing to a string cannot fail");
+            }
+            if let Some(id) = to_snapshot_id {
+                write!(out, "&to_snapshot_id={id}").expect("writing to a string cannot fail");
+            }
+            Ok(out)
+        }
         TableFunctionSpec::File {
             format,
             location,
@@ -427,6 +444,8 @@ struct ScanUriOptions {
     uri: String,
     table: Option<String>,
     snapshot_id: Option<i64>,
+    from_snapshot_id: Option<i64>,
+    to_snapshot_id: Option<i64>,
     text_options: goose_io::TextScanOptions,
 }
 
@@ -438,6 +457,8 @@ fn parse_scan_uri_options(
     let mut uri: Option<String> = None;
     let mut table = None;
     let mut snapshot_id: Option<i64> = None;
+    let mut from_snapshot_id: Option<i64> = None;
+    let mut to_snapshot_id: Option<i64> = None;
     let mut text_options = goose_io::TextScanOptions::default();
 
     for pair in query.split('&') {
@@ -451,6 +472,20 @@ fn parse_scan_uri_options(
                 snapshot_id = Some(v.parse::<i64>().map_err(|e| {
                     goose_io::IoError::invalid_sql(format!(
                         "Invalid Iceberg snapshot_id '{v}': {e}"
+                    ))
+                })?);
+            }
+            "from_snapshot_id" if kind == "iceberg_diff" => {
+                from_snapshot_id = Some(v.parse::<i64>().map_err(|e| {
+                    goose_io::IoError::invalid_sql(format!(
+                        "Invalid Iceberg from_snapshot_id '{v}': {e}"
+                    ))
+                })?);
+            }
+            "to_snapshot_id" if kind == "iceberg_diff" => {
+                to_snapshot_id = Some(v.parse::<i64>().map_err(|e| {
+                    goose_io::IoError::invalid_sql(format!(
+                        "Invalid Iceberg to_snapshot_id '{v}': {e}"
                     ))
                 })?);
             }
@@ -516,6 +551,8 @@ fn parse_scan_uri_options(
         uri,
         table,
         snapshot_id,
+        from_snapshot_id,
+        to_snapshot_id,
         text_options,
     })
 }
@@ -575,6 +612,17 @@ impl SessionContext {
                     goose_io::IoError::invalid_sql("VERSION AS OF requires an Iceberg table")
                 })?;
             return Ok(Arc::new(source.at_snapshot(canonical_name, id)?));
+        }
+        if kind == "iceberg_diff" {
+            self.location_policy().check_read_path(&params.uri)?;
+            let credentials = self.credentials_for_location(&params.uri)?;
+            return Ok(Arc::new(goose_io::IcebergDiffTableSource::open_location(
+                canonical_name,
+                &params.uri,
+                params.from_snapshot_id,
+                params.to_snapshot_id,
+                credentials,
+            )?));
         }
         let credentials = self.credentials_for_location(&params.uri)?;
         let format = BuiltinFileFormat::named(kind).ok_or_else(|| {
