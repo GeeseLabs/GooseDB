@@ -385,7 +385,15 @@ impl StoredKeyCol {
             }
         }
     }
-    pub(in super::super) fn eq_stored(&self, gid: usize, other: &Self, o_gid: usize) -> bool {
+    #[inline]
+    fn eq_with<'a>(
+        &'a self,
+        gid: usize,
+        other: &'a Self,
+        o_gid: usize,
+        bytes_a: impl FnOnce(&'a StringView, &'a StringArena) -> &'a [u8],
+        bytes_b: impl FnOnce(&'a StringView, &'a StringArena) -> &'a [u8],
+    ) -> bool {
         match (self, other) {
             (Self::Fixed { values: a, .. }, Self::Fixed { values: b, .. }) => {
                 a.word(gid) == b.word(o_gid)
@@ -397,7 +405,6 @@ impl StoredKeyCol {
                     arena: aa,
                     nulls: na,
                     has_null: ha,
-                    ..
                 },
                 Self::Bytes {
                     views: vb,
@@ -413,7 +420,10 @@ impl StoredKeyCol {
                     return an == bn;
                 }
                 if *dt == DataType::Variant {
-                    return stored_variant(&va[gid], aa) == stored_variant(&vb[o_gid], ab);
+                    return VariantRef::from_bytes(bytes_a(&va[gid], aa))
+                        .expect("stored group key contains valid Variant bytes")
+                        == VariantRef::from_bytes(bytes_b(&vb[o_gid], ab))
+                            .expect("stored group key contains valid Variant bytes");
                 }
                 let sa = va[gid];
                 let sb = vb[o_gid];
@@ -423,13 +433,17 @@ impl StoredKeyCol {
                 if sa.is_inline() {
                     sa.eq_inline(&sb)
                 } else {
-                    let a = stored_view_bytes(&sa, aa);
-                    let b = stored_view_bytes(&sb, ab);
+                    let a = bytes_a(&va[gid], aa);
+                    let b = bytes_b(&vb[o_gid], ab);
                     a.as_ptr() == b.as_ptr() || a == b
                 }
             }
             _ => false,
         }
+    }
+
+    pub(in super::super) fn eq_stored(&self, gid: usize, other: &Self, o_gid: usize) -> bool {
+        self.eq_with(gid, other, o_gid, stored_view_bytes, stored_view_bytes)
     }
 
     /// Compares two stored keys after `prepare_emit()` has moved each side's string arena slabs
@@ -443,51 +457,13 @@ impl StoredKeyCol {
         o_gid: usize,
         other_bufs: &[StringBuffer],
     ) -> bool {
-        match (self, other) {
-            (Self::Fixed { values: a, .. }, Self::Fixed { values: b, .. }) => {
-                a.word(gid) == b.word(o_gid)
-            }
-            (
-                Self::Bytes {
-                    dt,
-                    views: va,
-                    nulls: na,
-                    has_null: ha,
-                    ..
-                },
-                Self::Bytes {
-                    views: vb,
-                    nulls: nb,
-                    has_null: hb,
-                    ..
-                },
-            ) => {
-                let an = *ha && na[gid] != 0;
-                let bn = *hb && nb[o_gid] != 0;
-                if an || bn {
-                    return an == bn;
-                }
-                if *dt == DataType::Variant {
-                    return VariantRef::from_bytes(va[gid].as_bytes(self_bufs))
-                        .expect("stored group key contains valid Variant bytes")
-                        == VariantRef::from_bytes(vb[o_gid].as_bytes(other_bufs))
-                            .expect("stored group key contains valid Variant bytes");
-                }
-                let sa = va[gid];
-                let sb = vb[o_gid];
-                if sa.len != sb.len || sa.prefix_bytes() != sb.prefix_bytes() {
-                    return false;
-                }
-                if sa.is_inline() {
-                    sa.eq_inline(&sb)
-                } else {
-                    let a = sa.as_bytes(self_bufs);
-                    let b = sb.as_bytes(other_bufs);
-                    a.as_ptr() == b.as_ptr() || a == b
-                }
-            }
-            _ => false,
-        }
+        self.eq_with(
+            gid,
+            other,
+            o_gid,
+            |v, _| v.as_bytes(self_bufs),
+            |v, _| v.as_bytes(other_bufs),
+        )
     }
 
     pub(super) fn push_from_stored(&mut self, other: &Self, o_gid: usize, base: u32) {
