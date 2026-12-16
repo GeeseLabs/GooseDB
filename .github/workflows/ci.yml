@@ -18,6 +18,7 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
 
 env:
   CARGO_INCREMENTAL: "0"
@@ -123,17 +124,14 @@ jobs:
           scripts/verify-wheel.sh "$RUNNER_TEMP"/wheels/*.whl
           GOOSE_NO_BUNDLE_LIB=1 uv build --sdist --out-dir "$RUNNER_TEMP/sdist" python
           python3 -I scripts/verify-python-package.py "$RUNNER_TEMP"/sdist/*.tar.gz
-      - if: ${{ needs.changes.outputs.code == 'true' }}
+      - name: Release benchmark smoke test
+        if: ${{ needs.changes.outputs.code == 'true' && github.event_name != 'pull_request' }}
         run: cargo x bench --quick
 
   python-install-gate:
     needs: changes
-    name: Python install gate on ${{ matrix.image }}
+    name: Python install gate (debian:12, ubuntu:22.04)
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        image: ["debian:12", "ubuntu:22.04"]
     steps:
       - if: ${{ needs.changes.outputs.code != 'true' }}
         run: echo "Documentation-only change, engine gate skipped"
@@ -163,28 +161,31 @@ jobs:
               GOOSE_LIB_PATH="$PWD/target/debug/libgoose_dataframe.so" uv build --wheel --out-dir /tmp/wheels python
               uvx --from auditwheel --with patchelf auditwheel repair --plat manylinux_2_28_x86_64 --only-plat -w dist /tmp/wheels/*.whl
             '
-      - name: Install and query in ${{ matrix.image }}
+      - name: Install and query in debian:12 and ubuntu:22.04
         if: ${{ needs.changes.outputs.code == 'true' }}
         shell: bash
         run: |
-          docker run --rm -v "$PWD/dist:/dist:ro" "${{ matrix.image }}" bash -euc '
-            if ! command -v python3 >/dev/null 2>&1 || ! python3 -m venv --help >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
-              apt-get update -qq
-              DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 python3-venv ca-certificates curl
-            fi
-            curl -LsSf https://astral.sh/uv/${{ env.UV_VERSION }}/install.sh | sh
-            export PATH="$HOME/.local/bin:$PATH"
-            uv venv --quiet /tmp/venv
-            uv pip install --quiet --no-deps --no-index --python /tmp/venv/bin/python /dist/*.whl
-            /tmp/venv/bin/python -c "import importlib.metadata as m, pygoose; print(\"pygoose\", m.version(\"pygoose\"), \"|\", pygoose.version()); print(pygoose.sql(\"select 42 as answer\").fetchall())"
-          '
+          for image in debian:12 ubuntu:22.04; do
+            echo "=== Testing wheel install in $image ==="
+            docker run --rm -v "$PWD/dist:/dist:ro" "$image" bash -euc '
+              if ! command -v python3 >/dev/null 2>&1 || ! python3 -m venv --help >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
+                apt-get update -qq
+                DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3 python3-venv ca-certificates curl
+              fi
+              curl -LsSf https://astral.sh/uv/${{ env.UV_VERSION }}/install.sh | sh
+              export PATH="$HOME/.local/bin:$PATH"
+              uv venv --quiet /tmp/venv
+              uv pip install --quiet --no-deps --no-index --python /tmp/venv/bin/python /dist/*.whl
+              /tmp/venv/bin/python -c "import importlib.metadata as m, pygoose; print(\"pygoose\", m.version(\"pygoose\"), \"|\", pygoose.version()); print(pygoose.sql(\"select 42 as answer\").fetchall())"
+            '
+          done
 
   test:
     needs: changes
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: [ubuntu-24.04]
         rust: ["1.98.0", stable]
     runs-on: ${{ matrix.os }}
     env:
@@ -196,7 +197,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: ${{ needs.changes.outputs.code == 'true' }}
       - name: Free disk for Rust test binaries
-        if: ${{ needs.changes.outputs.code == 'true' && runner.os == 'Linux' }}
+        if: ${{ needs.changes.outputs.code == 'true' }}
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
       - run: rustup toolchain install "${{ matrix.rust }}" --profile minimal
         if: ${{ needs.changes.outputs.code == 'true' }}
@@ -205,6 +206,34 @@ jobs:
       - name: Unit tests
         id: unit
         if: ${{ needs.changes.outputs.code == 'true' }}
+        run: cargo x test --layer unit
+      - name: Behavior tests
+        if: ${{ !cancelled() && steps.unit.outcome != 'skipped' }}
+        run: cargo x test --layer behavior
+      - name: Integration tests
+        if: ${{ !cancelled() && steps.unit.outcome != 'skipped' }}
+        run: cargo x test --layer integration
+      - name: Documentation tests
+        if: ${{ !cancelled() && steps.unit.outcome != 'skipped' }}
+        run: cargo test --workspace --doc
+
+  # macOS runs outside the required PR gate to avoid stalling merges on GitHub's
+  # 5-runner macOS concurrency pool. Pushes to main and manual dispatches run
+  # the full 4-layer suite on macOS.
+  test-macos:
+    needs: changes
+    if: ${{ github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' }}
+    name: test (macos-15, stable)
+    runs-on: macos-15
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      RUSTFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: Unit tests
+        id: unit
         run: cargo x test --layer unit
       - name: Behavior tests
         if: ${{ !cancelled() && steps.unit.outcome != 'skipped' }}
