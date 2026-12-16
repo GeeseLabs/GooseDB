@@ -524,7 +524,6 @@ fn all_keys_cannot_be_mixed_with_other_keys() {
         let (prefix, suffix) = marked.split_once('§').unwrap();
         let sql = format!("{prefix}{suffix}");
         let err = parse(&sql).unwrap_err();
-        assert_eq!(err.code, goose_ir::ErrorCode::InvalidSql, "{sql}");
         assert!(
             err.message
                 .contains(&format!("{message} cannot be combined with other")),
@@ -589,4 +588,41 @@ fn parser_diagnostics_render_snippets_and_keyword_suggestions() {
     // Non-alphabetic tokens must keep the exact statement-expected headline without a keyword hint.
     let dot_err = parse(".unknown").unwrap_err();
     assert_eq!(dot_err.message, "SQL parse error: Expected a SQL statement");
+}
+
+#[test]
+fn standalone_span_and_partition_transform_syntax_types() {
+    let sql = "SELECT '大阪'\nFROM t";
+    let start = sql.find("FROM").unwrap();
+    let span = SourceSpan {
+        start,
+        end: start + 4,
+    };
+    assert_eq!(
+        span.offset(2),
+        SourceSpan {
+            start: start + 2,
+            end: start + 6,
+        }
+    );
+    assert_eq!(span.line_column(sql), Some((2, 1)));
+    assert_eq!(SourceSpan { start: 0, end: 999 }.line_column(sql), None);
+
+    use goose_parser::ddl::PartitionTransform;
+    for (raw, expected) in [
+        ("identity", PartitionTransform::Identity),
+        ("YEAR", PartitionTransform::Year),
+        ("month", PartitionTransform::Month),
+        ("day", PartitionTransform::Day),
+        ("hour", PartitionTransform::Hour),
+        ("bucket[16]", PartitionTransform::Bucket(16)),
+        ("truncate[8]", PartitionTransform::Truncate(8)),
+    ] {
+        let parsed = PartitionTransform::parse(raw).unwrap();
+        assert_eq!(parsed, expected);
+        assert_eq!(parsed.to_string(), raw.to_ascii_lowercase());
+    }
+    assert_eq!(PartitionTransform::parse("bucket[0]"), None);
+    assert_eq!(PartitionTransform::parse("truncate[0]"), None);
+    assert_eq!(PartitionTransform::parse("unknown"), None);
 }

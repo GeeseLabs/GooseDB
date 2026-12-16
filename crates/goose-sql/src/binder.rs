@@ -480,6 +480,7 @@ impl<'a> SqlBinder<'a> {
                 options,
                 statement,
             } => {
+                let options: crate::ExplainOptions = options.into();
                 match statement.as_ref() {
                     Statement::Sample(call) if call.procedure.writes_tables() => exn::bail!(
                         SqlError::invalid_sql("EXPLAIN cannot be used with sample loads")

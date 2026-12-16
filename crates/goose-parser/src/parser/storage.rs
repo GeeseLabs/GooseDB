@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use goose_ir::PartitionTransform;
-
 use super::*;
 use crate::ddl::ColumnOverride;
 use crate::ddl::ColumnSetting;
@@ -25,6 +23,7 @@ use crate::ddl::ParsedCopy;
 use crate::ddl::ParsedCopyFrom;
 use crate::ddl::ParsedCreate;
 use crate::ddl::PartitionExpr;
+use crate::ddl::PartitionTransform;
 use crate::ddl::SqlOption;
 use crate::sample::SampleArgument;
 

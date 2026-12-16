@@ -1320,7 +1320,6 @@ name = "goose-parser"
 version = "0.1.0"
 dependencies = [
  "exn",
- "goose-ir",
  "nom",
  "nom-rule",
  "stacksafe",

@@ -18,10 +18,17 @@ pub use expr::*;
 pub use query::*;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ExplainFormat {
+    #[default]
+    Text,
+    Json,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExplainOptions {
     pub analyze: bool,
     pub verbose: bool,
-    pub format: crate::ExplainFormat,
+    pub format: ExplainFormat,
 }
 
 #[derive(Debug)]

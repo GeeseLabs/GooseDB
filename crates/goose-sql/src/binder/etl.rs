@@ -50,7 +50,9 @@ use crate::syntax::ast::ObjectName;
 use crate::syntax::ddl as syntax;
 use crate::syntax::ddl::OptionValue;
 
-fn copy_location((path, span): (String, crate::SourceSpan)) -> exn::Result<String, SqlError> {
+fn copy_location(
+    (path, span): (String, goose_parser::SourceSpan),
+) -> exn::Result<String, SqlError> {
     if path.trim().is_empty() {
         exn::bail!(SqlError::invalid_sql("COPY path cannot be empty").with_span(span));
     }
@@ -452,17 +454,18 @@ impl SqlBinder<'_> {
         let mut options = EtlOptionBuilder::new(format, iceberg, mode);
         if temporary {
             if let Some(column) = column_overrides.first() {
-                let mut err =
-                    SqlError::invalid_sql("TEMP tables do not support ENCODING/COMPRESSION");
-                err.span = Some(column.span);
-                exn::bail!(err);
+                exn::bail!(
+                    SqlError::invalid_sql("TEMP tables do not support ENCODING/COMPRESSION")
+                        .with_span(column.span)
+                );
             }
             if iceberg || storage_span.is_some() {
-                let mut err = SqlError::invalid_sql(
-                    "TEMP tables do not support storage or partition options",
+                exn::bail!(
+                    SqlError::invalid_sql(
+                        "TEMP tables do not support storage or partition options"
+                    )
+                    .with_span(storage_span)
                 );
-                err.span = storage_span;
-                exn::bail!(err);
             }
         }
         options.partition_by = partition_fields;

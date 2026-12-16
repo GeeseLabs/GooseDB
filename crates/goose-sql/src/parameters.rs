@@ -27,10 +27,14 @@ fn positional_index(token: Token<'_>, sql: &str) -> exn::Result<Option<usize>, S
         return Ok(None);
     };
     let index = digits.parse().map_err(|_| {
-        SqlError::invalid_sql("Positional parameter index is out of range").at(sql, token.span)
+        SqlError::invalid_sql("Positional parameter index is out of range")
+            .at(sql, crate::syntax::from_parser_span(token.span))
     })?;
     if index == 0 {
-        exn::bail!(SqlError::invalid_sql("Positional parameters start at $1").at(sql, token.span));
+        exn::bail!(
+            SqlError::invalid_sql("Positional parameters start at $1")
+                .at(sql, crate::syntax::from_parser_span(token.span))
+        );
     }
     Ok(Some(index))
 }

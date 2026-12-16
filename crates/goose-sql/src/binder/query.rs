@@ -81,7 +81,7 @@ impl OutputSite {
             None
         };
         Self {
-            span: source.span,
+            span: source.span.map(crate::syntax::from_parser_span),
             literal,
         }
     }
@@ -226,7 +226,7 @@ impl SqlBinder<'_> {
                     OutputSite::of(src, expr)
                 } else {
                     OutputSite {
-                        span: src.span,
+                        span: src.span.map(crate::syntax::from_parser_span),
                         literal: None,
                     }
                 }
@@ -239,7 +239,11 @@ impl SqlBinder<'_> {
                     .zip(values)
                     .map(|(row, source)| {
                         let cell = &source[column];
-                        TypeInput::expression(&row[column], cell.span, is_contextual_literal(cell))
+                        TypeInput::expression(
+                            &row[column],
+                            cell.span.map(crate::syntax::from_parser_span),
+                            is_contextual_literal(cell),
+                        )
                     })
                     .collect::<Vec<_>>();
                 common_type(&inputs, "VALUES").map_err(SqlError::from_function)
@@ -529,7 +533,7 @@ impl SqlBinder<'_> {
                         )
                     }
                     SelectItem::Wildcard(o) | SelectItem::QualifiedWildcard(_, o) => OutputSite {
-                        span: o.span,
+                        span: o.span.map(crate::syntax::from_parser_span),
                         literal: None,
                     },
                 };

@@ -23,9 +23,9 @@ use goose_ir::SinkFormat;
 use goose_ir::SinkOptions;
 use goose_ir::SinkWriteMode;
 use goose_ir::plan::IcebergTemporalType;
+use goose_parser::SourceSpan;
 
 use super::scope::IdentRef;
-use crate::SourceSpan;
 use crate::SqlError;
 use crate::syntax::ast;
 use crate::syntax::ddl::ColumnOverride;
@@ -34,6 +34,8 @@ use crate::syntax::ddl::OptionAtom;
 use crate::syntax::ddl::OptionValue;
 use crate::syntax::ddl::PartitionExpr;
 use crate::syntax::ddl::SqlOption;
+use crate::syntax::from_parser_partition_transform;
+use crate::syntax::from_parser_span;
 
 impl EtlOptionBuilder {
     pub(super) fn new(
@@ -63,10 +65,10 @@ impl EtlOptionBuilder {
         for entry in self.column_overrides.drain(..) {
             let value = entry.value.trim().to_ascii_lowercase();
             if entry.column.value.is_empty() || value.is_empty() {
-                let mut error =
-                    SqlError::invalid_sql("Column option name and value must be nonempty");
-                error.span = Some(entry.span);
-                exn::bail!(error);
+                exn::bail!(
+                    SqlError::invalid_sql("Column option name and value must be nonempty")
+                        .with_span(entry.span)
+                );
             }
             let name = IdentRef::from(&entry.column);
             let mut matches = schema
@@ -99,12 +101,13 @@ impl EtlOptionBuilder {
                 ColumnSetting::Compression => &mut opts.compression,
             };
             if slot.replace(value).is_some() {
-                let mut error = SqlError::invalid_sql(format!(
-                    "Duplicate column write option for '{}'",
-                    field.name
-                ));
-                error.span = Some(entry.span);
-                exn::bail!(error);
+                exn::bail!(
+                    SqlError::invalid_sql(format!(
+                        "Duplicate column write option for '{}'",
+                        field.name
+                    ))
+                    .with_span(entry.span)
+                );
             }
         }
         Ok(())
@@ -187,7 +190,7 @@ impl EtlOptionBuilder {
         let first_transform = self
             .partition_by
             .iter()
-            .find(|p| p.transform != PartitionTransform::Identity);
+            .find(|p| from_parser_partition_transform(p.transform) != PartitionTransform::Identity);
         if self.format != SinkFormat::Iceberg
             && let Some(part) = first_transform
         {
@@ -207,7 +210,7 @@ impl EtlOptionBuilder {
                 }
             })?;
             let name = &source.name;
-            let transform = part.transform;
+            let transform = from_parser_partition_transform(part.transform);
             if self.format == SinkFormat::Iceberg {
                 transform.result_type(&source.data_type).map_err(|e| {
                     SqlError::invalid_sql(format!("{e} for column '{name}'")).with_span(part.span)
@@ -529,9 +532,10 @@ impl EtlOptionBuilder {
                     .map(|(k, (value, _))| (k, value)),
             );
         } else if let Some((name, (_, span))) = self.unknown_options.first_key_value() {
-            let mut error = SqlError::invalid_sql(format!("Unsupported {context} option '{name}'"));
-            error.span = Some(*span);
-            exn::bail!(error);
+            exn::bail!(
+                SqlError::invalid_sql(format!("Unsupported {context} option '{name}'"))
+                    .with_span(*span)
+            );
         }
         self.options
             .validate_format_options(&self.format)
@@ -570,7 +574,7 @@ impl EtlOptionBuilder {
                 } else {
                     option.span
                 };
-                error.span = Some(span);
+                error.span = Some(from_parser_span(span));
                 exn::bail!(error);
             }
             let binding = (|| {
@@ -642,7 +646,8 @@ impl EtlOptionBuilder {
             })();
             binding.map_err(|e: exn::Exn<SqlError>| {
                 let mut diag = (*e).clone();
-                diag.span.get_or_insert(option.span);
+                diag.span
+                    .get_or_insert_with(|| from_parser_span(option.span));
                 e.raise(diag)
             })?;
         }

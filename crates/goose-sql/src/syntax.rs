@@ -20,6 +20,59 @@ pub(crate) use goose_parser::sample;
 
 use crate::SqlError;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExplainOptions {
+    pub analyze: bool,
+    pub verbose: bool,
+    pub format: goose_ir::display::ExplainFormat,
+}
+
+impl From<goose_parser::ExplainOptions> for ExplainOptions {
+    fn from(options: goose_parser::ExplainOptions) -> Self {
+        Self {
+            analyze: options.analyze,
+            verbose: options.verbose,
+            format: match options.format {
+                goose_parser::ExplainFormat::Text => goose_ir::display::ExplainFormat::Text,
+                goose_parser::ExplainFormat::Json => goose_ir::display::ExplainFormat::Json,
+            },
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn from_parser_span(span: goose_parser::SourceSpan) -> goose_ir::SourceSpan {
+    goose_ir::SourceSpan {
+        start: span.start,
+        end: span.end,
+    }
+}
+
+#[inline]
+pub(crate) fn to_parser_span(span: goose_ir::SourceSpan) -> goose_parser::SourceSpan {
+    goose_parser::SourceSpan {
+        start: span.start,
+        end: span.end,
+    }
+}
+
+#[inline]
+pub(crate) fn from_parser_partition_transform(
+    transform: goose_parser::ddl::PartitionTransform,
+) -> goose_ir::PartitionTransform {
+    match transform {
+        goose_parser::ddl::PartitionTransform::Identity => goose_ir::PartitionTransform::Identity,
+        goose_parser::ddl::PartitionTransform::Year => goose_ir::PartitionTransform::Year,
+        goose_parser::ddl::PartitionTransform::Month => goose_ir::PartitionTransform::Month,
+        goose_parser::ddl::PartitionTransform::Day => goose_ir::PartitionTransform::Day,
+        goose_parser::ddl::PartitionTransform::Hour => goose_ir::PartitionTransform::Hour,
+        goose_parser::ddl::PartitionTransform::Bucket(n) => goose_ir::PartitionTransform::Bucket(n),
+        goose_parser::ddl::PartitionTransform::Truncate(n) => {
+            goose_ir::PartitionTransform::Truncate(n)
+        }
+    }
+}
+
 pub(crate) fn quoted_location(name: &str) -> exn::Result<String, SqlError> {
     goose_parser::quoted_location(name).map_err(SqlError::from_parse)
 }
