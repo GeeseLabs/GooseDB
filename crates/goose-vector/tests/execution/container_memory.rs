@@ -1,0 +1,143 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+
+use goose_ir::GlobalContext;
+use goose_vector::*;
+
+fn isolated_budget(limit: usize) -> ContainerMemory {
+    let host = GlobalContext::isolated()
+        .cgroup_memory_limit_bytes(Some(limit * 2))
+        .build();
+    let _guard = host.enter();
+    ContainerMemory::current().unwrap()
+}
+
+#[test]
+fn workers_share_one_envelope_with_existing_io_and_restore_it_on_release() {
+    let host = GlobalContext::isolated()
+        .cgroup_memory_limit_bytes(Some(4096))
+        .build();
+    let _host = host.enter();
+    let io = ContainerMemory::current().unwrap();
+    let small = ContainerMemory::for_worker(3072).unwrap();
+    let large = ContainerMemory::for_worker(8192).unwrap();
+    let same = ContainerMemory::for_worker(4096).unwrap();
+    assert_eq!(io.limit(), 2048);
+    assert_eq!(large.limit(), 4096);
+    small.try_reserve(3072, "stage").unwrap();
+    drop(large);
+    io.try_reserve_spill_workspace(1024, "codec").unwrap();
+    assert!(same.try_reserve(1, "other stage").is_err());
+    io.release(1024);
+    drop(same);
+    assert!(io.try_reserve(1, "other").is_err());
+    small.release(3072);
+    drop(small);
+    assert!(io.try_reserve(2049, "after shutdown").is_err());
+}
+
+#[test]
+fn spill_workspace_can_make_progress_without_exceeding_the_total() {
+    let budget = isolated_budget(1 << 20);
+    let headroom = budget.limit() / 16;
+    budget
+        .try_reserve(budget.limit() - headroom, "operators and pages")
+        .unwrap();
+    assert!(budget.try_reserve(1, "tmpfs pages").is_err());
+    budget
+        .try_reserve_spill_workspace(headroom, "codec")
+        .unwrap();
+    assert!(
+        budget
+            .try_reserve_spill_workspace(1, "another writer")
+            .is_err()
+    );
+    budget.release(headroom);
+    budget.release(budget.limit() - headroom);
+    budget
+        .try_reserve_spill_workspace(budget.limit(), "large frame")
+        .unwrap();
+    budget.release(budget.limit());
+}
+
+#[test]
+fn independent_hosts_and_sibling_databases_have_distinct_ownership() {
+    let hosts: Vec<_> = (0..2)
+        .map(|_| {
+            GlobalContext::isolated()
+                .cgroup_memory_limit_bytes(Some(128))
+                .build()
+        })
+        .collect();
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for host in &hosts {
+            let barrier = &barrier;
+            scope.spawn(move || {
+                let left = ContainerMemory::fork_database_host(host);
+                let right = ContainerMemory::fork_database_host(host);
+                let _left = left.enter();
+                let budget = ContainerMemory::current().unwrap();
+                budget.try_reserve(64, "first database").unwrap();
+                barrier.wait();
+                let _right = right.enter();
+                assert!(
+                    ContainerMemory::current()
+                        .unwrap()
+                        .try_reserve(1, "sibling database")
+                        .is_err()
+                );
+                budget.release(64);
+            });
+        }
+    });
+}
+
+#[test]
+fn idle_buffers_have_a_bounded_allowance_separate_from_query_reservations() {
+    let budget = isolated_budget(1024);
+    let buffer = ContainerMemory::try_retain_buffer(Some(budget.clone()), 32).unwrap();
+    assert!(ContainerMemory::try_retain_buffer(Some(budget.clone()), 1).is_none());
+    budget.try_reserve(1024, "query").unwrap();
+    drop(buffer);
+    assert!(ContainerMemory::try_retain_buffer(Some(budget.clone()), 32).is_some());
+    budget.release(1024);
+}
+
+#[test]
+fn concurrent_reservations_share_the_envelope_until_released() {
+    let budget = isolated_budget(100);
+    let barrier = std::sync::Barrier::new(4);
+    let admitted = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let charge = budget.try_reserve(45, "query");
+                if charge.is_ok() {
+                    admitted.fetch_add(1, Ordering::Relaxed);
+                }
+                barrier.wait();
+                if charge.is_ok() {
+                    budget.release(45);
+                }
+            });
+        }
+    });
+    assert_eq!(admitted.load(Ordering::Relaxed), 2);
+    budget.try_reserve(100, "next query").unwrap();
+    budget.release(100);
+}

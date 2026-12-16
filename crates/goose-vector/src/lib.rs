@@ -188,6 +188,3 @@ pub use vector::VariantSlice;
 pub use vector::VariantVectorBuilder;
 pub use vector::Vector;
 pub use vector::VectorIdentity;
-
-#[cfg(test)]
-mod tests;

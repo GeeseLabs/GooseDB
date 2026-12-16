@@ -27,9 +27,15 @@ version.workspace = true
 [lints]
 workspace = true
 
+[features]
+test-utils = []
+
 # Columnar vector engine with no Arrow dependencies.
 [dependencies]
 exn = { workspace = true }
 goose-ir = { workspace = true }
 macroweave = { workspace = true }
 rkyv = { workspace = true }
+
+[dev-dependencies]
+goose-vector = { workspace = true, features = ["test-utils"] }
