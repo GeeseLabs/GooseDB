@@ -33,12 +33,12 @@ use goose_vector::Int32Type;
 use goose_vector::Int64Type;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
-use goose_vector::eval_abs as vec_eval_abs;
-use goose_vector::eval_binary as vec_eval_binary;
-use goose_vector::eval_unary_neg as vec_eval_unary_neg;
 
 use crate::cast::eval_cast;
 use crate::error::FunctionError;
+use crate::eval_abs as vec_eval_abs;
+use crate::eval_binary as vec_eval_binary;
+use crate::eval_unary_neg as vec_eval_unary_neg;
 use crate::vectorize::vectorize_1;
 use crate::vectorize::vectorize_1_fallible;
 use crate::vectorize::vectorize_2_fallible;
@@ -220,12 +220,10 @@ pub fn eval_bit_not(
         return Ok(Vector::new_null(arg.data_type(), arg.len()));
     }
     if matches!(arg, Vector::Constant(_)) {
-        let scalar =
-            goose_vector::kernels::eval_bit_not(arg).map_err(FunctionError::from_vector)?;
+        let scalar = crate::kernels::eval_bit_not(arg).map_err(FunctionError::from_vector)?;
         return mask_vector(&scalar, active);
     }
-    goose_vector::kernels::eval_bit_not(&mask_vector(arg, active)?)
-        .map_err(FunctionError::from_vector)
+    crate::kernels::eval_bit_not(&mask_vector(arg, active)?).map_err(FunctionError::from_vector)
 }
 
 fn coerce_to_decimal_input<'a>(
@@ -501,7 +499,7 @@ pub fn eval_round(
         let digits = if digits.data_type() == DataType::Int64 {
             digits
         } else {
-            goose_vector::cast_vector_with_active(&digits, valid.as_ref(), &DataType::Int64, false)
+            crate::cast_vector_with_active(&digits, valid.as_ref(), &DataType::Int64, false)
                 .map_err(FunctionError::from_vector)?
         };
         match digits {
@@ -565,7 +563,7 @@ pub fn eval_round(
     let result = Vector::Flat(integer!(
         Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64
     ));
-    let result = goose_vector::cast_vector(&result, &dt).map_err(FunctionError::from_vector)?;
+    let result = crate::cast_vector(&result, &dt).map_err(FunctionError::from_vector)?;
     Ok(if constant {
         Vector::new_constant(result.get_scalar(0), len)
     } else {

@@ -20,6 +20,9 @@
 
 use std::sync::Arc;
 
+use goose_function::eval_between_selection;
+use goose_function::eval_cmp_selection_with_active;
+use goose_function::select_boolean;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::Expr;
@@ -27,9 +30,6 @@ use goose_vector::MutableBitmap;
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
 use goose_vector::Vector;
-use goose_vector::eval_between_selection;
-use goose_vector::eval_cmp_selection_with_active;
-use goose_vector::select_boolean;
 use stacksafe::stacksafe;
 
 use crate::error::ExecError;
@@ -131,7 +131,7 @@ pub(crate) fn adjusted_decimal_product(
             _ => return None,
         };
         let factor = previous[1 - i].or_else(|| column(operands[1 - i]))?;
-        goose_vector::kernels::try_adjusted_decimal_product_selected(
+        goose_function::kernels::try_adjusted_decimal_product_selected(
             factor,
             input,
             literal,

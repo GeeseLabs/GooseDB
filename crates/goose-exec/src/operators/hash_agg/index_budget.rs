@@ -169,7 +169,7 @@ fn admit_selected<K: GroupKeyStore>(
                 }
                 let hash = match static_layout.as_ref() {
                     Some(layout) => layout.hash_input_row(columns, row),
-                    None => goose_vector::hash_key_row(columns, row),
+                    None => goose_function::hash_key_row(columns, row),
                 };
                 let part = (hash >> 48) as usize & mask;
                 let Some(table) = part.checked_sub(first).and_then(|i| tables.get(i)) else {

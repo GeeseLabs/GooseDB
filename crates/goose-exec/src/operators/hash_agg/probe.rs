@@ -301,7 +301,7 @@ impl GenericAggTable {
             }
         } else {
             for (i, key) in unique.iter().enumerate() {
-                goose_vector::hash_key_column(key, &mut hashes[..used], i, unique.len());
+                goose_function::hash_key_column(key, &mut hashes[..used], i, unique.len());
             }
         }
         for (i, hash) in hashes[..used].iter().enumerate() {

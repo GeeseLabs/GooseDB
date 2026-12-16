@@ -14,12 +14,12 @@
 
 use std::collections::BTreeSet;
 
+use goose_function::eval_between_selection;
+use goose_function::eval_cmp_selection_with_active;
+use goose_function::select_boolean;
 use goose_ir::hash::TableMap;
 use goose_vector::MutableBitmap;
-use goose_vector::eval_between_selection;
-use goose_vector::eval_cmp_selection_with_active;
 use goose_vector::eval_memory::EvalScratchGuard;
-use goose_vector::select_boolean;
 
 use super::dag::Block;
 use super::dag::NodeId;
@@ -215,7 +215,7 @@ fn compare(
             goose_function::cmp::eval_distinct(op, lhs, rhs, None)
                 .map_err(ExecError::from_function)?
         } else {
-            goose_vector::eval_comparison(lhs, op, rhs).map_err(ExecError::from_vector)?
+            goose_function::eval_comparison(lhs, op, rhs).map_err(ExecError::from_vector)?
         };
         return scalar_selection(
             matches!(scalar, Vector::Constant(c) if *c.value() == ScalarValue::Boolean(true)),
@@ -651,9 +651,9 @@ impl CompiledFilter {
                                 )
                             {
                                 if let Vector::Constant(c) = input.as_ref() {
-                                    let matched = c
-                                        .matches_between(lo, hi)
-                                        .map_err(ExecError::from_vector)?;
+                                    let matched =
+                                        goose_function::constant_matches_between(c, lo, hi)
+                                            .map_err(ExecError::from_vector)?;
                                     scalar_selection(matched, n, active)?
                                 } else {
                                     selection(bits, || {

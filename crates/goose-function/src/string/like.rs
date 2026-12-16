@@ -644,7 +644,7 @@ impl CompiledLikeMatcher {
             };
             let mut buffer = String::new();
             let text = if self.lowercase {
-                goose_vector::kernels::write_string_case(s, false, &mut buffer)
+                crate::kernels::write_string_case(s, false, &mut buffer)
                     .map_err(FunctionError::from_vector)?;
                 &buffer
             } else {
@@ -727,7 +727,7 @@ impl LiteralLikeMatcher<'_> {
         let mut text_buffer = String::new();
         match_text(input, active, |s| {
             if lowercase {
-                goose_vector::kernels::write_string_case(s, false, &mut text_buffer)
+                crate::kernels::write_string_case(s, false, &mut text_buffer)
                     .map_err(FunctionError::from_vector)?;
                 self.matches(&text_buffer)
             } else {

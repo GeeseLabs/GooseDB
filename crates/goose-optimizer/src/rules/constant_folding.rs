@@ -73,8 +73,10 @@ impl OptimizerRule for ConstantFolding {
 fn fold_bounded(reg: &FuncRegistry, node: &Expr) -> Option<ScalarValue> {
     fn small(value: &ScalarValue) -> bool {
         match value {
-            ScalarValue::Utf8(text) => text.len() <= goose_vector::MAX_STRING_BYTES,
-            ScalarValue::Variant(value) => value.as_bytes().len() <= goose_vector::MAX_STRING_BYTES,
+            ScalarValue::Utf8(text) => text.len() <= goose_function::MAX_STRING_BYTES,
+            ScalarValue::Variant(value) => {
+                value.as_bytes().len() <= goose_function::MAX_STRING_BYTES
+            }
             _ => true,
         }
     }
@@ -230,8 +232,8 @@ fn simplify(
             | Expr::TryCast { expr: inner, .. } => matches!(inner.as_ref(), Expr::Literal(_)),
             Expr::Try(inner) => !inner.any_expr(&mut |expr| {
                 matches!(expr, Expr::Literal(value)
-                    if matches!(value, ScalarValue::Utf8(text) if text.len() > goose_vector::MAX_STRING_BYTES)
-                    || matches!(value, ScalarValue::Variant(value) if value.as_bytes().len() > goose_vector::MAX_STRING_BYTES))
+                    if matches!(value, ScalarValue::Utf8(text) if text.len() > goose_function::MAX_STRING_BYTES)
+                    || matches!(value, ScalarValue::Variant(value) if value.as_bytes().len() > goose_function::MAX_STRING_BYTES))
             }),
             Expr::ScalarFunction { args, .. } => {
                 !args.is_empty() && args.iter().all(|a| matches!(a, Expr::Literal(_)))

@@ -18,18 +18,18 @@ use std::sync::Arc;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
 use goose_ir::ScalarValue;
+use goose_vector::bitmap::Bitmap;
+use goose_vector::bitmap::combine_nulls;
+use goose_vector::buffer::MutableBuffer;
+use goose_vector::error::VectorError;
+use goose_vector::vector::DictionaryVector;
+use goose_vector::vector::FlatVector;
+use goose_vector::vector::Vector;
 
-use crate::bitmap::Bitmap;
-use crate::bitmap::combine_nulls;
-use crate::buffer::MutableBuffer;
-use crate::error::VectorError;
 use crate::kernels::cast::cast_vector;
 use crate::kernels::cmp::FloatValues;
 use crate::kernels::cmp::eval_comparison;
 use crate::kernels::cmp::eval_logical;
-use crate::vector::DictionaryVector;
-use crate::vector::FlatVector;
-use crate::vector::Vector;
 
 pub(super) fn flatten_dictionary(input: &Vector) -> exn::Result<Cow<'_, Vector>, VectorError> {
     if matches!(input, Vector::Dictionary(_)) {
@@ -213,12 +213,12 @@ fn decimal_lanes(
     nulls: Option<&Bitmap>,
     limit: u128,
     op: impl Fn(i128, i128) -> Option<i128>,
-) -> Option<crate::AlignedBuffer<i128>> {
+) -> Option<goose_vector::AlignedBuffer<i128>> {
     fn fill(
         pairs: impl ExactSizeIterator<Item = (i128, i128)>,
         nulls: Option<&Bitmap>,
         checked: impl Fn(i128, i128) -> Option<i128>,
-    ) -> Option<crate::AlignedBuffer<i128>> {
+    ) -> Option<goose_vector::AlignedBuffer<i128>> {
         let mut out = MutableBuffer::zeroed(pairs.len());
         for (i, (dst, (a, b))) in out.iter_mut().zip(pairs).enumerate() {
             if nulls.is_none_or(|valid| valid.is_set(i)) {
@@ -380,7 +380,7 @@ fn try_narrow_encoded_products(
     limit: u128,
     adjust: impl Fn(i64) -> i64,
     checked_adjust: impl Fn(i128) -> Option<i128>,
-) -> Option<crate::AlignedBuffer<i128>> {
+) -> Option<goose_vector::AlignedBuffer<i128>> {
     let len = input.len();
     let max_abs = |entries: &[i64]| -> u128 {
         u128::from(
@@ -437,7 +437,7 @@ fn try_narrow_encoded_products(
         // Both flat operands use the dedicated single-pass loop.
         (NarrowSide::Rows(_), NarrowSide::Rows(_)) => return None,
         (NarrowSide::Rows(f), NarrowSide::Codes(codes, adjusted)) => {
-            crate::AlignedBuffer::from_fn(len, |i| {
+            goose_vector::AlignedBuffer::from_fn(len, |i| {
                 product(
                     track_magnitude(&mut f_bits, f[i]),
                     adjusted[codes[i] as usize],
@@ -445,10 +445,12 @@ fn try_narrow_encoded_products(
             })
         }
         (NarrowSide::Rows(f), &NarrowSide::Broadcast(a)) => {
-            crate::AlignedBuffer::from_fn(len, |i| product(track_magnitude(&mut f_bits, f[i]), a))
+            goose_vector::AlignedBuffer::from_fn(len, |i| {
+                product(track_magnitude(&mut f_bits, f[i]), a)
+            })
         }
         (NarrowSide::Codes(codes, factors), NarrowSide::Rows(x)) => {
-            crate::AlignedBuffer::from_fn(len, |i| {
+            goose_vector::AlignedBuffer::from_fn(len, |i| {
                 product(
                     factors[codes[i] as usize],
                     adjust(track_magnitude(&mut x_bits, x[i])),
@@ -456,23 +458,23 @@ fn try_narrow_encoded_products(
             })
         }
         (NarrowSide::Codes(f_codes, factors), NarrowSide::Codes(a_codes, adjusted)) => {
-            crate::AlignedBuffer::from_fn(len, |i| {
+            goose_vector::AlignedBuffer::from_fn(len, |i| {
                 product(factors[f_codes[i] as usize], adjusted[a_codes[i] as usize])
             })
         }
         (NarrowSide::Codes(codes, factors), &NarrowSide::Broadcast(a)) => {
-            crate::AlignedBuffer::from_fn(len, |i| product(factors[codes[i] as usize], a))
+            goose_vector::AlignedBuffer::from_fn(len, |i| product(factors[codes[i] as usize], a))
         }
         (&NarrowSide::Broadcast(f), NarrowSide::Rows(x)) => {
-            crate::AlignedBuffer::from_fn(len, |i| {
+            goose_vector::AlignedBuffer::from_fn(len, |i| {
                 product(f, adjust(track_magnitude(&mut x_bits, x[i])))
             })
         }
         (&NarrowSide::Broadcast(f), NarrowSide::Codes(codes, adjusted)) => {
-            crate::AlignedBuffer::from_fn(len, |i| product(f, adjusted[codes[i] as usize]))
+            goose_vector::AlignedBuffer::from_fn(len, |i| product(f, adjusted[codes[i] as usize]))
         }
         (&NarrowSide::Broadcast(f), &NarrowSide::Broadcast(a)) => {
-            crate::AlignedBuffer::new_filled(product(f, a), len)
+            goose_vector::AlignedBuffer::new_filled(product(f, a), len)
         }
     };
     let f_bound = match factor_side {
@@ -592,12 +594,12 @@ pub fn try_adjusted_decimal_product_selected(
         inner_limit: u128,
         limit: u128,
         adjust: impl Fn(i64) -> i64,
-    ) -> Option<crate::AlignedBuffer<i128>> {
+    ) -> Option<goose_vector::AlignedBuffer<i128>> {
         let mut f_lo = 0u64;
         let mut f_hi = 0u64;
         let mut x_lo = 0u64;
         let mut x_hi = 0u64;
-        let out = crate::AlignedBuffer::from_fn(input.len(), |i| {
+        let out = goose_vector::AlignedBuffer::from_fn(input.len(), |i| {
             let f = factor[i];
             let fh = (f >> 64) as i64;
             let fs = (fh >> 63) as u64;
@@ -655,7 +657,7 @@ pub fn try_adjusted_decimal_product_selected(
     };
     let values = match fast {
         Some(out) => out,
-        None => crate::AlignedBuffer::try_from_fn(len, |i| {
+        None => goose_vector::AlignedBuffer::try_from_fn(len, |i| {
             if active.is_some_and(|mask| !mask.is_set(i)) {
                 return Some(0);
             }
@@ -696,7 +698,7 @@ fn unscaled_arithmetic(
     let (left, sx) = align(*left, scales.0);
     let (right, sy) = align(*right, scales.1);
     let limit = 10u128.pow(precision.into());
-    let fast_add_sub = |is_add: bool| -> Option<crate::AlignedBuffer<i128>> {
+    let fast_add_sub = |is_add: bool| -> Option<goose_vector::AlignedBuffer<i128>> {
         // `decimal_magnitude_bound(s)` satisfies `|s[i]| <= bound` (equality holds for negative
         // values like `-(10^38 - 1)` whose complement + 1 equals `|x|`). Strict `< limit`
         // guarantees `|a[i] ± b[i]| <= bound(a) + bound(b) < limit` on every lane.
@@ -718,29 +720,29 @@ fn unscaled_arithmetic(
         let _phase = goose_ir::timeline::phase("decimal fast add/sub");
         Some(match (left, right, is_add) {
             (Coefficients::Decimal(a), Coefficients::Decimal(b), true) => {
-                crate::AlignedBuffer::from_fn(len, |i| a[i].wrapping_add(b[i]))
+                goose_vector::AlignedBuffer::from_fn(len, |i| a[i].wrapping_add(b[i]))
             }
             (Coefficients::Decimal(a), Coefficients::Decimal(b), false) => {
-                crate::AlignedBuffer::from_fn(len, |i| a[i].wrapping_sub(b[i]))
+                goose_vector::AlignedBuffer::from_fn(len, |i| a[i].wrapping_sub(b[i]))
             }
             (Coefficients::Decimal(a), Coefficients::Constant(b), true) => {
-                crate::AlignedBuffer::from_fn(len, |i| a[i].wrapping_add(b))
+                goose_vector::AlignedBuffer::from_fn(len, |i| a[i].wrapping_add(b))
             }
             (Coefficients::Decimal(a), Coefficients::Constant(b), false) => {
-                crate::AlignedBuffer::from_fn(len, |i| a[i].wrapping_sub(b))
+                goose_vector::AlignedBuffer::from_fn(len, |i| a[i].wrapping_sub(b))
             }
             (Coefficients::Constant(a), Coefficients::Decimal(b), true) => {
-                crate::AlignedBuffer::from_fn(len, |i| a.wrapping_add(b[i]))
+                goose_vector::AlignedBuffer::from_fn(len, |i| a.wrapping_add(b[i]))
             }
             (Coefficients::Constant(a), Coefficients::Decimal(b), false) => {
-                crate::AlignedBuffer::from_fn(len, |i| a.wrapping_sub(b[i]))
+                goose_vector::AlignedBuffer::from_fn(len, |i| a.wrapping_sub(b[i]))
             }
-            (_, _, true) => {
-                crate::AlignedBuffer::from_fn(len, |i| left.get(i).wrapping_add(right.get(i)))
-            }
-            (_, _, false) => {
-                crate::AlignedBuffer::from_fn(len, |i| left.get(i).wrapping_sub(right.get(i)))
-            }
+            (_, _, true) => goose_vector::AlignedBuffer::from_fn(len, |i| {
+                left.get(i).wrapping_add(right.get(i))
+            }),
+            (_, _, false) => goose_vector::AlignedBuffer::from_fn(len, |i| {
+                left.get(i).wrapping_sub(right.get(i))
+            }),
         })
     };
     let values = match op {
@@ -945,11 +947,15 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
                                 && y.abs() <= f64::from_bits(0x4630_0000_0000_0000); // 2^100
                         let out = if exact_pow2 {
                             let denom = d * y;
-                            crate::AlignedBuffer::from_fn(len, |i| (slice[i] as i64) as f64 / denom)
+                            goose_vector::AlignedBuffer::from_fn(len, |i| {
+                                (slice[i] as i64) as f64 / denom
+                            })
                         } else if *scale == 0 {
-                            crate::AlignedBuffer::from_fn(len, |i| (slice[i] as i64) as f64 / y)
+                            goose_vector::AlignedBuffer::from_fn(len, |i| {
+                                (slice[i] as i64) as f64 / y
+                            })
                         } else {
-                            crate::AlignedBuffer::from_fn(len, |i| {
+                            goose_vector::AlignedBuffer::from_fn(len, |i| {
                                 ((slice[i] as i64) as f64 / d) / y
                             })
                         };
@@ -962,11 +968,11 @@ pub fn eval_binary(lhs: &Vector, op: BinaryOp, rhs: &Vector) -> exn::Result<Vect
                 };
                 let slice = a.as_slice();
                 let out = match op {
-                    BinaryOp::Add => crate::AlignedBuffer::from_fn(len, |i| slice[i] + y),
-                    BinaryOp::Sub => crate::AlignedBuffer::from_fn(len, |i| slice[i] - y),
-                    BinaryOp::Mul => crate::AlignedBuffer::from_fn(len, |i| slice[i] * y),
-                    BinaryOp::Div => crate::AlignedBuffer::from_fn(len, |i| slice[i] / y),
-                    BinaryOp::Mod => crate::AlignedBuffer::from_fn(len, |i| slice[i] % y),
+                    BinaryOp::Add => goose_vector::AlignedBuffer::from_fn(len, |i| slice[i] + y),
+                    BinaryOp::Sub => goose_vector::AlignedBuffer::from_fn(len, |i| slice[i] - y),
+                    BinaryOp::Mul => goose_vector::AlignedBuffer::from_fn(len, |i| slice[i] * y),
+                    BinaryOp::Div => goose_vector::AlignedBuffer::from_fn(len, |i| slice[i] / y),
+                    BinaryOp::Mod => goose_vector::AlignedBuffer::from_fn(len, |i| slice[i] % y),
                     _ => unreachable!(),
                 };
                 return Ok(Vector::Flat(FlatVector::Float64 { values: out, nulls }));
@@ -1282,7 +1288,7 @@ fn eval_checked_int_slice<T: Copy + Default + Send + Sync + 'static>(
     nulls: Option<&Bitmap>,
     overflow_msg: &str,
     mut f: impl FnMut(T) -> Option<T>,
-) -> exn::Result<crate::buffer::AlignedBuffer<T>, VectorError> {
+) -> exn::Result<goose_vector::buffer::AlignedBuffer<T>, VectorError> {
     let mut out = MutableBuffer::with_capacity(values.len());
     for (i, &v) in values.iter().enumerate() {
         if nulls.is_none_or(|n| n.is_set(i)) {

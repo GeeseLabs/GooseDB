@@ -2943,7 +2943,7 @@ fn align_parquet_batch(
         let target = &hm.full_schema.field(physical).data_type;
         if compact.schema.field(pos).data_type != *target {
             compact.columns[pos] = Arc::new(
-                goose_vector::cast_vector(&compact.columns[pos], target)
+                goose_function::cast_vector(&compact.columns[pos], target)
                     .map_err(IoError::from_vector)?,
             );
         }

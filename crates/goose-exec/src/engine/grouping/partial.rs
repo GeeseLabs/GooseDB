@@ -586,7 +586,7 @@ pub(super) fn try_bypass_partial_for_shuffle(
                         hashes.resize(to_hash, 0);
                         for (idx, expr) in agg_exec.group_exprs.iter().enumerate() {
                             let col = crate::expr_eval::eval_expr(expr, &sample)?;
-                            goose_vector::hash_key_column(&col, &mut hashes, idx, num_keys);
+                            goose_function::hash_key_column(&col, &mut hashes, idx, num_keys);
                         }
                         for &h in &hashes {
                             let entry = counts.entry(h).or_insert(0);

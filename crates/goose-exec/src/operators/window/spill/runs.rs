@@ -526,7 +526,7 @@ impl<'a> WindowPartitionWriters<'a> {
                     &mut input_allocations(&slice),
                     |part, _| programs.eval_one(index, part),
                 )?;
-                goose_vector::hash_key_column(&vector, &mut hashes, index, keys.len());
+                goose_function::hash_key_column(&vector, &mut hashes, index, keys.len());
             }
             let first = hashes[0];
             let mut mixed = false;

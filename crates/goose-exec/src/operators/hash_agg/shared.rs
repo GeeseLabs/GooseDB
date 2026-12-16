@@ -167,7 +167,7 @@ mod tests {
             .collect::<Vec<_>>();
         let keys = Arc::new(Vector::from_scalars(&DataType::Int64, &data).unwrap());
         stage.hash_buf.resize(keys.len(), 0);
-        goose_vector::hash_vector(&keys, &mut stage.hash_buf, false);
+        goose_function::hash_vector(&keys, &mut stage.hash_buf, false);
         stage.scatter_batch(&[keys], &[], &[], data.len()).unwrap();
         charge.try_grow(stage.approx_memory_bytes()).unwrap();
         let phase_one = pool.reserved_bytes();

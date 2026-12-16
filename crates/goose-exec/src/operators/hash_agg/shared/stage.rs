@@ -261,7 +261,7 @@ pub(in crate::operators) fn fill_row_hashes(
         }
         hashes.resize(part.num_rows, 0);
         for (ki, kv) in key_vecs.iter().enumerate() {
-            goose_vector::hash_key_column(kv, &mut hashes, ki, key_vecs.len());
+            goose_function::hash_key_column(kv, &mut hashes, ki, key_vecs.len());
         }
     }
     hashes

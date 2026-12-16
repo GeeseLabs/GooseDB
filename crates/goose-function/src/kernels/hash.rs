@@ -21,10 +21,9 @@ use goose_ir::hash::hash_u64;
 use goose_ir::hash::hash_value;
 use goose_ir::types::canonical_f32_bits;
 use goose_ir::types::canonical_f64_bits;
-
-use crate::vector::FlatVector;
-use crate::vector::StringView;
-use crate::vector::Vector;
+use goose_vector::vector::FlatVector;
+use goose_vector::vector::StringView;
+use goose_vector::vector::Vector;
 
 // Give boolean keys a separate domain from integer keys.
 const BOOLEAN_HASH_DOMAIN: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -57,8 +56,8 @@ pub fn hash_key_column(vec: &Vector, hashes: &mut [u64], index: usize, width: us
 fn component<const PAIR: bool>(column: &Vector, row: usize) -> u64 {
     match column.decoded_row(row) {
         None => NULL_HASH,
-        Some(crate::DecodedRow::Constant(v)) => hash_scalar::<PAIR>(v),
-        Some(crate::DecodedRow::Flat(flat, i)) => match flat {
+        Some(goose_vector::DecodedRow::Constant(v)) => hash_scalar::<PAIR>(v),
+        Some(goose_vector::DecodedRow::Flat(flat, i)) => match flat {
             FlatVector::Utf8 { views, buffers, .. } => hash_bytes(views[i].as_bytes(buffers)),
             FlatVector::Binary { views, buffers, .. } => hash_bytes(views[i].0.as_bytes(buffers)),
             FlatVector::Variant { slices, arena, .. } => hash_value(slices[i].as_variant(arena)),
@@ -98,7 +97,7 @@ fn extend<const PAIR: bool>(first: u64, next: u64) -> u64 {
 
 fn fill_hashes<const PAIR: bool>(vec: &Vector, hashes: &mut [u64], combine: bool) {
     assert_eq!(vec.len(), hashes.len());
-    let mut scratch = crate::eval_memory::EvalScratchGuard::default();
+    let mut scratch = goose_vector::eval_memory::EvalScratchGuard::default();
     let flat = match vec {
         Vector::Flat(f) => f,
         Vector::Constant(c) => {
@@ -271,7 +270,7 @@ fn fill_hashes<const PAIR: bool>(vec: &Vector, hashes: &mut [u64], combine: bool
             hash_slice_items!(
                 views.as_slice(),
                 nulls,
-                |view: &crate::vector::BinaryView| { hash_bytes(view.0.as_bytes(buffers)) }
+                |view: &goose_vector::vector::BinaryView| { hash_bytes(view.0.as_bytes(buffers)) }
             );
         }
         FlatVector::Variant {
@@ -283,7 +282,7 @@ fn fill_hashes<const PAIR: bool>(vec: &Vector, hashes: &mut [u64], combine: bool
             hash_slice_items!(
                 slices.as_slice(),
                 nulls,
-                |s: &crate::vector::VariantSlice| { hash_value(s.as_variant(arena_bytes)) }
+                |s: &goose_vector::vector::VariantSlice| { hash_value(s.as_variant(arena_bytes)) }
             );
         }
     }
@@ -323,7 +322,7 @@ fn hash_scalar<const PAIR: bool>(v: &ScalarValue) -> u64 {
 fn fill_dict_flat_hashes<const PAIR: bool>(
     flat: &FlatVector,
     indices: &[u32],
-    dict_nulls: Option<&crate::bitmap::Bitmap>,
+    dict_nulls: Option<&goose_vector::bitmap::Bitmap>,
     hashes: &mut [u64],
     combine: bool,
 ) {
@@ -478,7 +477,7 @@ fn fill_dict_flat_hashes<const PAIR: bool>(
             hash_indexed!(
                 views.as_slice(),
                 nulls,
-                |view: &crate::vector::BinaryView| hash_bytes(view.0.as_bytes(buffers))
+                |view: &goose_vector::vector::BinaryView| hash_bytes(view.0.as_bytes(buffers))
             );
         }
         FlatVector::Variant {
@@ -490,7 +489,7 @@ fn fill_dict_flat_hashes<const PAIR: bool>(
             hash_indexed!(
                 slices.as_slice(),
                 nulls,
-                |s: &crate::vector::VariantSlice| hash_value(s.as_variant(arena_bytes))
+                |s: &goose_vector::vector::VariantSlice| hash_value(s.as_variant(arena_bytes))
             );
         }
     }
@@ -502,11 +501,11 @@ mod tests {
 
     use goose_ir::DataType;
     use goose_ir::ScalarValue;
+    use goose_vector::bitmap::Bitmap;
+    use goose_vector::buffer::AlignedBuffer;
+    use goose_vector::vector::DictionaryVector;
 
     use super::*;
-    use crate::bitmap::Bitmap;
-    use crate::buffer::AlignedBuffer;
-    use crate::vector::DictionaryVector;
 
     #[test]
     fn direct_dictionary_hash_matches_flat_across_nulls_and_combine() {
@@ -544,5 +543,22 @@ mod tests {
                 assert_eq!(h_dict, h_flat, "mismatch width={width} index={index}");
             }
         }
+    }
+
+    #[test]
+    fn vector_hashes_agree_for_equivalent_variant_keys() {
+        let keys = Vector::from_scalars(
+            &DataType::Variant,
+            &[
+                ScalarValue::Variant(goose_ir::variant::parse_json(r#"{"b":1,"a":2}"#).unwrap()),
+                ScalarValue::Variant(
+                    goose_ir::variant::parse_json(r#"{"a":2.0,"b":1.00}"#).unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+        let mut hashes = [0, u64::MAX];
+        hash_vector(&keys, &mut hashes, false);
+        assert_eq!(hashes[0], hashes[1]);
     }
 }

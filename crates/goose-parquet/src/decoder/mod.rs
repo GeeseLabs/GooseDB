@@ -541,11 +541,11 @@ pub fn eval_early_predicates(
             }
             EarlyPredicate::Cmp { op, lit } => {
                 let rhs = Vector::new_constant(lit.clone(), len);
-                goose_vector::eval_cmp_selection_with_active(vec, *op, &rhs, sel.as_ref())
+                goose_function::eval_cmp_selection_with_active(vec, *op, &rhs, sel.as_ref())
                     .map_err(IoError::from_vector)?
             }
             EarlyPredicate::Between { low, high } => {
-                goose_vector::eval_between_selection(vec, low, high, sel.as_ref())
+                goose_function::eval_between_selection(vec, low, high, sel.as_ref())
                     .map_err(IoError::from_vector)?
             }
             EarlyPredicate::InSet(vals) => {
@@ -557,7 +557,7 @@ pub fn eval_early_predicates(
                     let mut union_sel: Option<SelectivityVector> = None;
                     for sv in vals {
                         let rhs = Vector::new_constant(sv.clone(), len);
-                        let part = goose_vector::eval_cmp_selection_with_active(
+                        let part = goose_function::eval_cmp_selection_with_active(
                             vec,
                             BinaryOp::Eq,
                             &rhs,
@@ -683,12 +683,14 @@ fn decode_parquet_integer(vector: Vector, dt: &DataType) -> exn::Result<Vector, 
                 nulls,
             }
         }
-        (dt, flat @ FlatVector::Int32 { .. }) => goose_vector::cast_vector(&Vector::Flat(flat), dt)
-            .map_err(|_| {
-                IoError::data_corruption("Parquet narrow integer exceeds its declared width")
-            })?
-            .try_to_flat()
-            .map_err(crate::from_vector)?,
+        (dt, flat @ FlatVector::Int32 { .. }) => {
+            goose_function::cast_vector(&Vector::Flat(flat), dt)
+                .map_err(|_| {
+                    IoError::data_corruption("Parquet narrow integer exceeds its declared width")
+                })?
+                .try_to_flat()
+                .map_err(crate::from_vector)?
+        }
         _ => exn::bail!(IoError::data_corruption(
             "Unexpected Parquet integer storage vector"
         )),

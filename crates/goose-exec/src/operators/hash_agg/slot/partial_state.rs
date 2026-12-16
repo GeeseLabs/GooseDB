@@ -702,7 +702,7 @@ fn cast_if_needed(arg: Arc<Vector>, target: &DataType) -> exn::Result<Arc<Vector
         Ok(arg)
     } else {
         Ok(Arc::new(
-            goose_vector::cast_vector(&arg, target).map_err(ExecError::from_vector)?,
+            goose_function::cast_vector(&arg, target).map_err(ExecError::from_vector)?,
         ))
     }
 }
@@ -739,7 +739,7 @@ fn project_decimal_limbs_raw(
         Arc::clone(arg)
     } else {
         let target = DataType::Decimal(38, scale);
-        Arc::new(goose_vector::cast_vector(arg, &target).map_err(ExecError::from_vector)?)
+        Arc::new(goose_function::cast_vector(arg, &target).map_err(ExecError::from_vector)?)
     };
     let FlatVector::Decimal128 {
         values,

@@ -666,7 +666,7 @@ impl NumericAcc {
                     values.as_slice(),
                     (input_rows, max_rows),
                     rows,
-                    goose_vector::kernels::decimal_magnitude_bound,
+                    goose_function::kernels::decimal_magnitude_bound,
                     |v| v,
                 );
             }

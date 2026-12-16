@@ -142,7 +142,7 @@ pub(super) fn groups(
         let hash = if let Some(&h) = hashes.get(row as usize) {
             h
         } else {
-            goose_vector::hash_key_row(&key_vecs, row as usize)
+            goose_function::hash_key_row(&key_vecs, row as usize)
         };
         let head = heads.get(&hash).copied().unwrap_or(EMPTY);
         let mut current = head;

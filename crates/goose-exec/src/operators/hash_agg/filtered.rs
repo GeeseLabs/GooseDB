@@ -263,7 +263,7 @@ fn compact_value(
     let mut vector = eval_on_rows(expr, batch, &indices)?;
     if vector.data_type() != *target {
         vector =
-            Arc::new(goose_vector::cast_vector(&vector, target).map_err(ExecError::from_vector)?);
+            Arc::new(goose_function::cast_vector(&vector, target).map_err(ExecError::from_vector)?);
     }
     let mut offsets = vec![0; batch.num_rows];
     for (i, &r) in indices.iter().enumerate() {
@@ -442,7 +442,7 @@ fn eval_compiled_strict_selection(
             Err(err) => return Some(Err(err)),
         }
     };
-    let hits = goose_vector::select_boolean(&value, true, None)
+    let hits = goose_function::select_boolean(&value, true, None)
         .unwrap_or_else(|_| SelectivityVector::empty(value.len()));
     if selected.is_some() {
         let mut out = MutableBitmap::new_all_unset(batch.num_rows);

@@ -171,7 +171,7 @@ impl Program {
             let mut bytes = 0usize;
             self.visit_replacement(text, replacement, literal, |piece| {
                 bytes = bytes.saturating_add(piece.len());
-                if bytes > goose_vector::MAX_STRING_BYTES {
+                if bytes > crate::MAX_STRING_BYTES {
                     exn::bail!(crate::string::string_overflow());
                 }
                 Ok(())

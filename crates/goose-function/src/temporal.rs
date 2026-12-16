@@ -36,10 +36,10 @@ use goose_vector::TimestampMicrosType;
 use goose_vector::Utf8Type;
 use goose_vector::Vector;
 use goose_vector::VectorView;
-use goose_vector::eval_extract_year as vec_eval_extract_year;
 
 use crate::cast::eval_cast;
 use crate::error::FunctionError;
+use crate::eval_extract_year as vec_eval_extract_year;
 use crate::vectorize::vectorize_1;
 use crate::vectorize::vectorize_1_fallible;
 use crate::vectorize::vectorize_2_fallible;
