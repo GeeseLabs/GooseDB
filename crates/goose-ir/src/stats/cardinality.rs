@@ -29,10 +29,9 @@ use crate::stats::RowEstimate;
 use crate::stats::estimate_predicate_selectivity;
 pub const DEFAULT_BASE_ROWS: f64 = 10_000.0;
 
-mod join_risk;
-pub use join_risk::JoinEstimate;
-pub use join_risk::price_join_uncertainty;
-pub use join_risk::uncertain_join;
+pub use super::join_risk::JoinEstimate;
+pub use super::join_risk::price_join_uncertainty;
+pub use super::join_risk::uncertain_join;
 
 /// Marginal key domain through direct projections only. Derived expressions
 /// need their own statistics.

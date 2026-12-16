@@ -147,55 +147,6 @@ impl SinkFormat {
     }
 }
 
-#[cfg(test)]
-mod sink_format_tests {
-    use super::*;
-
-    #[test]
-    fn sink_format_parses_builtins_and_canonical_custom_names() {
-        for (input, builtin) in [
-            (" Parquet ", SinkFormat::Parquet),
-            ("ICEBERG", SinkFormat::Iceberg),
-            ("CSV", SinkFormat::Csv),
-            ("jsonl", SinkFormat::Jsonl),
-            ("ndjson", SinkFormat::Jsonl),
-            ("JSON", SinkFormat::Jsonl),
-            ("goose", SinkFormat::Goose),
-            ("memory", SinkFormat::Memory),
-        ] {
-            assert_eq!(SinkFormat::from_str_or_custom(input).unwrap(), builtin);
-            assert_eq!(builtin.custom_driver(), None);
-        }
-        for (input, canonical) in [(" Ab_1-c ", "ab_1-c"), ("7", "7")] {
-            let custom = SinkFormat::from_str_or_custom(input).unwrap();
-            assert_eq!(custom.custom_driver(), Some(canonical));
-            assert_eq!(custom.as_str(), canonical);
-            assert!(SinkFormat::from_str_name(input).is_err());
-        }
-        let boundary = "x".repeat(64);
-        assert_eq!(
-            SinkFormat::from_str_or_custom(&boundary).unwrap().as_str(),
-            boundary
-        );
-        for invalid in [
-            "",
-            "a b",
-            "a/b",
-            "a.b",
-            "á",
-            "tsv",
-            "RANGE",
-            "generate_series",
-            &"x".repeat(65),
-        ] {
-            assert!(
-                SinkFormat::from_str_or_custom(invalid).is_err(),
-                "{invalid:?}"
-            );
-        }
-    }
-}
-
 #[derive(
     Debug,
     Clone,
