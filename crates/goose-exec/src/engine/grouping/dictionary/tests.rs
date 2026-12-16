@@ -84,7 +84,7 @@ fn decoded_batches_share_labels_and_preserve_values_through_disk_spill() {
             group_slot: 0,
             code_type: encoded.code_type,
             description: String::new(),
-            labels: Arc::new(encoded.labels),
+            labels: encoded.labels,
             _reservation: encoded.reservation,
         }];
         let batch = |index: usize| {
@@ -95,8 +95,8 @@ fn decoded_batches_share_labels_and_preserve_values_through_disk_spill() {
             RowVector::new_with_rows(
                 id_schema.clone(),
                 vec![
-                    Arc::new(Vector::from_scalars(&DataType::UInt8, &ids).unwrap()),
-                    Arc::new(Vector::from_scalars(&DataType::Int64, &sums).unwrap()),
+                    Vector::from_scalars(&DataType::UInt8, &ids).unwrap(),
+                    Vector::from_scalars(&DataType::Int64, &sums).unwrap(),
                 ],
                 rows,
             )
@@ -364,11 +364,11 @@ fn incremental_label_builder_grows_above_initial_cap_and_bounds_tight_pools() {
             DataType::Utf8,
             true,
         )])),
-        vec![Arc::new(Vector::Dictionary(DictionaryVector {
+        vec![Vector::Dictionary(DictionaryVector {
             indices: goose_vector::AlignedBuffer::from_slice(&[0u32, 1u32]),
             values: Arc::new(enc.labels.to_flat()),
             nulls: None,
-        }))],
+        })],
     )
     .unwrap();
     let shared_charge =
@@ -439,15 +439,12 @@ fn drain_and_unify_rollup_input_handles_multi_dict_flat_tail_nulls_and_tight_poo
     let b1 = RowVector::new(
         Arc::clone(&schema_arc),
         vec![
-            Arc::new(Vector::Dictionary(DictionaryVector {
+            Vector::Dictionary(DictionaryVector {
                 indices: goose_vector::AlignedBuffer::from_slice(&[0u32, 1, 2, 99]),
                 values: dict_a_vals,
                 nulls: Some(Bitmap::from_bools(&[true, true, true, false])),
-            })),
-            Arc::new(
-                Vector::from_scalars(&DataType::Int64, &[1, 2, 3, 4].map(ScalarValue::Int64))
-                    .unwrap(),
-            ),
+            }),
+            Vector::from_scalars(&DataType::Int64, &[1, 2, 3, 4].map(ScalarValue::Int64)).unwrap(),
         ],
     )
     .unwrap();
@@ -467,14 +464,12 @@ fn drain_and_unify_rollup_input_handles_multi_dict_flat_tail_nulls_and_tight_poo
     let b2 = RowVector::new(
         Arc::clone(&schema_arc),
         vec![
-            Arc::new(Vector::Dictionary(DictionaryVector {
+            Vector::Dictionary(DictionaryVector {
                 indices: goose_vector::AlignedBuffer::from_slice(&[1u32, 0]),
                 values: dict_b_vals,
                 nulls: None,
-            })),
-            Arc::new(
-                Vector::from_scalars(&DataType::Int64, &[5, 6].map(ScalarValue::Int64)).unwrap(),
-            ),
+            }),
+            Vector::from_scalars(&DataType::Int64, &[5, 6].map(ScalarValue::Int64)).unwrap(),
         ],
     )
     .unwrap();
@@ -483,20 +478,16 @@ fn drain_and_unify_rollup_input_handles_multi_dict_flat_tail_nulls_and_tight_poo
     let b3 = RowVector::new(
         Arc::clone(&schema_arc),
         vec![
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Utf8,
-                    &[
-                        ScalarValue::Utf8("category_out_of_line_alpha".into()),
-                        ScalarValue::Null(DataType::Utf8),
-                        ScalarValue::Utf8("category_out_of_line_delta".into()),
-                    ],
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(&DataType::Int64, &[7, 8, 9].map(ScalarValue::Int64)).unwrap(),
-            ),
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    ScalarValue::Utf8("category_out_of_line_alpha".into()),
+                    ScalarValue::Null(DataType::Utf8),
+                    ScalarValue::Utf8("category_out_of_line_delta".into()),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(&DataType::Int64, &[7, 8, 9].map(ScalarValue::Int64)).unwrap(),
         ],
     )
     .unwrap();
@@ -528,7 +519,7 @@ fn drain_and_unify_rollup_input_handles_multi_dict_flat_tail_nulls_and_tight_poo
     let mut recovered = Vec::new();
     while let Some(batch) = stream.next_batch().unwrap() {
         assert_eq!(batch.column(0).data_type(), DataType::UInt8);
-        let decoded = decode_dict_column(batch.column(0).as_ref(), labels).unwrap();
+        let decoded = decode_dict_column(batch.column(0), labels).unwrap();
         for r in 0..batch.num_rows {
             recovered.push((decoded.get_scalar(r), batch.column(1).get_scalar(r)));
         }

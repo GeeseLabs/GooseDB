@@ -263,7 +263,7 @@ mod tests {
         let keys = (0..65536)
             .map(goose_ir::ScalarValue::Int64)
             .collect::<Vec<_>>();
-        let column = Arc::new(Vector::from_scalars(&DataType::Int64, &keys).unwrap());
+        let column = Vector::from_scalars(&DataType::Int64, &keys).unwrap();
         let input = RowVector::new(schema, vec![column]).unwrap();
         sink.ingest(&input, None).unwrap();
         for cancel in [true, false] {

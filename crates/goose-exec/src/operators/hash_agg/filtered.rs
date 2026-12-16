@@ -30,7 +30,7 @@ use crate::expr_eval::simple_predicate;
 
 pub(super) enum Argument {
     GlobalSum(Option<i128>),
-    Ordinary(Option<Arc<Vector>>),
+    Ordinary(Option<Vector>),
     Extended {
         selected: Option<SelectivityVector>,
         value: Value,
@@ -44,12 +44,9 @@ pub(super) enum Argument {
     },
 }
 pub(super) enum Value {
-    Column(Arc<Vector>),
+    Column(Vector),
     Literal(ScalarValue),
-    Compact {
-        vector: Arc<Vector>,
-        offsets: Vec<usize>,
-    },
+    Compact { vector: Vector, offsets: Vec<usize> },
 }
 
 impl Value {
@@ -262,8 +259,7 @@ fn compact_value(
     let indices: Vec<_> = selected.iter_selected().map(|r| r as u32).collect();
     let mut vector = eval_on_rows(expr, batch, &indices)?;
     if vector.data_type() != *target {
-        vector =
-            Arc::new(goose_function::cast_vector(&vector, target).map_err(ExecError::from_vector)?);
+        vector = goose_function::cast_vector(&vector, target).map_err(ExecError::from_vector)?;
     }
     let mut offsets = vec![0; batch.num_rows];
     for (i, &r) in indices.iter().enumerate() {
@@ -275,7 +271,7 @@ fn compact_value(
 /// Returns `true` if `expr` cannot fail on `batch.selection` because every fallible
 /// sub-expression has already succeeded and been cached on `batch.selection`.
 #[stacksafe::stacksafe]
-fn is_cached_infallible(expr: &Expr, batch: &RowVector, cache: &[(&Expr, Arc<Vector>)]) -> bool {
+fn is_cached_infallible(expr: &Expr, batch: &RowVector, cache: &[(&Expr, Vector)]) -> bool {
     if (expr.is_infallible() && crate::expr_compile::expr_decimal_inputs_in_contract(expr, batch))
         || cache.iter().any(|(key, _)| same_physical_expr(key, expr))
     {
@@ -458,7 +454,7 @@ fn eval_compiled_strict_selection(
 struct PredicateEvalCtx<'a, 'b> {
     batch: &'b RowVector,
     masks: &'b mut Vec<(&'a Expr, SelectivityVector)>,
-    cache: &'b mut Vec<(&'a Expr, Arc<Vector>)>,
+    cache: &'b mut Vec<(&'a Expr, Vector)>,
     specs: &'a [AggSpec],
     earlier: &'b [Argument],
 }
@@ -551,12 +547,12 @@ fn eval_cached_arg<'a>(
     e: &'a Expr,
     batch: &RowVector,
     active: Option<&SelectivityVector>,
-    cache: &mut Vec<(&'a Expr, Arc<Vector>)>,
+    cache: &mut Vec<(&'a Expr, Vector)>,
     specs: &'a [AggSpec],
     earlier: &[Argument],
-) -> exn::Result<Arc<Vector>, ExecError> {
+) -> exn::Result<Vector, ExecError> {
     if let Some((_, value)) = cache.iter().find(|(key, _)| same_physical_expr(key, e)) {
-        return Ok(Arc::clone(value));
+        return Ok(value.clone());
     }
     let same_mask = match (active, batch.selection.as_ref()) {
         (None, None) => true,
@@ -573,17 +569,17 @@ fn eval_cached_arg<'a>(
             if let (Some(previous), Argument::Ordinary(Some(v))) = (&spec.arg_expr, arg)
                 && crate::expr_eval::same_fixed_point_operand(previous, e)
             {
-                return Ok(Arc::clone(v));
+                return Ok(v.clone());
             }
         }
     }
     let value = crate::expr_eval::eval_expr_with_active(e, batch, batch.selection.as_ref())?;
-    let value = if matches!(value.as_ref(), Vector::Dictionary(_)) {
-        Arc::new(Vector::Flat(value.to_flat()))
+    let value = if matches!(&value, Vector::Dictionary(_)) {
+        Vector::Flat(value.to_flat())
     } else {
         value
     };
-    cache.push((e, Arc::clone(&value)));
+    cache.push((e, value.clone()));
     Ok(value)
 }
 
@@ -816,10 +812,10 @@ fn arguments_with_programs<'a>(
     allow_narrow_decimal: bool,
 ) -> exn::Result<Vec<Argument>, ExecError> {
     let segment_count = prepared.map_or(0, |p| p.compiled_ordinary_segments.len());
-    let mut segment_values: Vec<Option<Option<Vec<Arc<Vector>>>>> = vec![None; segment_count];
+    let mut segment_values: Vec<Option<Option<Vec<Vector>>>> = vec![None; segment_count];
     let mut subtotals = TableMap::default();
     let mut masks = Vec::new();
-    let mut cache: Vec<(&Expr, Arc<Vector>)> = Vec::new();
+    let mut cache: Vec<(&Expr, Vector)> = Vec::new();
     let mut build = |index: usize,
                      spec: &'a AggSpec,
                      earlier: &[Argument]|
@@ -943,7 +939,7 @@ fn arguments_with_programs<'a>(
                 .iter()
                 .find(|(key, _)| crate::expr_eval::same_fixed_point_operand(key, expr))
         {
-            return Ok(Argument::Ordinary(Some(Arc::clone(value))));
+            return Ok(Argument::Ordinary(Some(value.clone())));
         }
         if let Some((seg_idx, out_idx)) =
             prepared.and_then(|p| p.compiled_ordinary_slot.get(index).copied().flatten())
@@ -963,7 +959,7 @@ fn arguments_with_programs<'a>(
                 }
             };
             if let Some(values) = values {
-                return Ok(Argument::Ordinary(Some(Arc::clone(&values[out_idx]))));
+                return Ok(Argument::Ordinary(Some(values[out_idx].clone())));
             }
         }
         if let Some(result) = prepared
@@ -990,7 +986,7 @@ fn arguments_with_programs<'a>(
                 };
                 if *op == goose_ir::BinaryOp::Mul && matches!(data_type, DataType::Decimal(..)) {
                     let previous = |index: Option<usize>| match earlier.get(index?)? {
-                        Argument::Ordinary(Some(v)) => Some(v.as_ref()),
+                        Argument::Ordinary(Some(v)) => Some(v),
                         _ => None,
                     };
                     if let Some(v) = crate::expr_eval::adjusted_decimal_product(
@@ -1000,13 +996,13 @@ fn arguments_with_programs<'a>(
                         batch,
                         batch.selection.as_ref(),
                     ) {
-                        return Ok(Argument::Ordinary(Some(Arc::new(v))));
+                        return Ok(Argument::Ordinary(Some(v)));
                     }
                 }
                 let load = |index: Option<usize>, expr: &Expr| match index {
                     None => eval_expr(expr, batch),
                     Some(index) => match &earlier[index] {
-                        Argument::Ordinary(Some(v)) => Ok(Arc::clone(v)),
+                        Argument::Ordinary(Some(v)) => Ok(v.clone()),
                         _ => unreachable!("shared unfiltered arithmetic argument"),
                     },
                 };
@@ -1014,7 +1010,7 @@ fn arguments_with_programs<'a>(
                 let result = goose_function::FuncRegistry::get()
                     .eval_binary(*op, &l, &r, batch.selection.as_ref(), data_type)
                     .map_err(ExecError::from_function)?;
-                return Ok(Argument::Ordinary(Some(Arc::new(result))));
+                return Ok(Argument::Ordinary(Some(result)));
             }
             None => {}
         }
@@ -1042,7 +1038,7 @@ fn arguments_with_programs<'a>(
                         || (super::numeric::NumericAcc::new(spec).is_some()
                             && spec.input_type == *schema_dt)));
             if passthrough_ok {
-                return Ok(Argument::Ordinary(Some(Arc::clone(col_vec))));
+                return Ok(Argument::Ordinary(Some(col_vec.clone())));
             }
         }
         Ok(Argument::Ordinary(
@@ -1112,10 +1108,11 @@ fn update_decimal_pairs(
         else {
             continue;
         };
-        if !Arc::ptr_eq(a, b) {
+        let a_id = a.storage_identity();
+        if a_id.is_none() || a_id != b.storage_identity() {
             continue;
         }
-        let Vector::Flat(flat) = a.as_ref() else {
+        let Vector::Flat(flat) = a else {
             continue;
         };
         let Ok([TypedAccCol::Numeric(sum_col), TypedAccCol::Numeric(avg_col)]) =
@@ -1155,7 +1152,7 @@ fn update_global_value(
         && selected.is_none()
         && func != AggFunc::AnyValue
         && let Value::Column(column) = value
-        && let Vector::Flat(FlatVector::Boolean { values, nulls, len }) = column.as_ref()
+        && let Vector::Flat(FlatVector::Boolean { values, nulls, len }) = column
         && *len == n
     {
         if let Some(result) = reduce_bools(values, nulls.as_ref(), func == AggFunc::BoolAnd) {
@@ -1419,8 +1416,8 @@ impl<'a> Candidates<'a> {
     fn new(input: &ArgInput<'a>, batch: BatchRows<'a>, window: std::ops::Range<usize>) -> Self {
         let source = |value: &'a Value| match value {
             Value::Literal(_) => None,
-            Value::Column(v) => Some((v.as_ref(), None)),
-            Value::Compact { vector, offsets } => Some((vector.as_ref(), Some(offsets.as_slice()))),
+            Value::Column(v) => Some((v, None)),
+            Value::Compact { vector, offsets } => Some((vector, Some(offsets.as_slice()))),
         };
         let literal_null = |value: &Value| matches!(value, Value::Literal(v) if v.is_null());
         let order = source(input.order);
@@ -1584,7 +1581,7 @@ fn with_order_keys<R>(order: &Value, visit: impl FnOnce(&dyn RankKeys) -> R) -> 
 
     let base = match order {
         Value::Literal(value) => return constant_keys(value, visit),
-        Value::Column(vector) | Value::Compact { vector, .. } => vector.as_ref(),
+        Value::Column(vector) | Value::Compact { vector, .. } => vector,
     };
     let flat = match base {
         Vector::Flat(flat) => flat,
@@ -1683,7 +1680,7 @@ struct ArgInput<'a> {
     order: &'a Value,
     selected: Option<&'a SelectivityVector>,
     /// Accumulators with the same key rank the batch once together.
-    share: Option<(usize, bool)>,
+    share: Option<(goose_vector::VectorIdentity, bool)>,
 }
 
 impl<'a> ArgInput<'a> {
@@ -1705,7 +1702,7 @@ impl<'a> ArgInput<'a> {
         };
         let share = match order {
             Value::Column(order) if payload_valid && selected.is_none() => {
-                Some((Arc::as_ptr(order).addr(), min))
+                order.storage_identity().map(|id| (id, min))
             }
             _ => None,
         };
@@ -1722,10 +1719,10 @@ impl<'a> ArgInput<'a> {
 
     /// Orders the accumulators that share a ranking next to each other. Every
     /// other accumulator has a key of its own.
-    fn cluster_key(&self) -> (bool, usize, bool, usize) {
+    fn cluster_key(&self) -> (bool, Option<goose_vector::VectorIdentity>, bool, usize) {
         match self.share {
-            Some((key, min)) => (false, key, min, 0),
-            None => (true, 0, false, self.column),
+            Some((key, min)) => (false, Some(key), min, 0),
+            None => (true, None, false, self.column),
         }
     }
 
@@ -2064,8 +2061,8 @@ pub(super) fn update_with(
                             *count += n;
                         }
                     }
-                    (Some(g), _, _, col) => col.update_grouped(spec, g, rows, v.as_deref()),
-                    (None, _, _, col) => col.update_global(spec, n, rows, v.as_deref()),
+                    (Some(g), _, _, col) => col.update_grouped(spec, g, rows, v.as_ref()),
+                    (None, _, _, col) => col.update_global(spec, n, rows, v.as_ref()),
                 }
                 continue;
             }
@@ -2244,7 +2241,7 @@ mod tests {
         };
         assert_eq!(mask_id(&args[0]), mask_id(&args[2]));
         assert!(matches!((&args[1], &args[3]),
-            (Argument::Ordinary(Some(a)), Argument::Ordinary(Some(b))) if Arc::ptr_eq(a, b)));
+            (Argument::Ordinary(Some(a)), Argument::Ordinary(Some(b))) if a.storage_identity() == b.storage_identity()));
     }
 
     #[test]
@@ -2284,13 +2281,11 @@ mod tests {
         );
         let p = PreparedArguments::compile_with_schema(&specs, false, Some(&schema)).unwrap();
         assert!(p.fused_decimal_plan(&specs).is_some());
-        let batch = RowVector::new(
-            schema,
-            vec![Arc::new(Vector::new_constant(250i64.into(), 1))],
-        )
-        .unwrap();
+        let batch = RowVector::new(schema, vec![Vector::new_constant(250i64.into(), 1)]).unwrap();
         let args = arguments_for_execution(&specs, &batch, Some(&p), true).unwrap();
-        assert!(matches!(&args[0], Argument::Ordinary(Some(v)) if Arc::ptr_eq(v, batch.column(0))));
+        assert!(
+            matches!(&args[0], Argument::Ordinary(Some(v)) if v.storage_identity() == batch.column(0).storage_identity())
+        );
         let wide = arguments_for_execution(&specs, &batch, Some(&p), false).unwrap();
         assert!(matches!(&wide[0], Argument::Ordinary(Some(v)) if v.data_type() == dt));
 
@@ -2436,15 +2431,13 @@ mod tests {
         let batch = RowVector::new(
             schema.clone(),
             vec![
-                Arc::new(
-                    Vector::from_scalars(&DataType::Boolean, &[true.into(), false.into()]).unwrap(),
-                ),
-                Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                Vector::from_scalars(&DataType::Boolean, &[true.into(), false.into()]).unwrap(),
+                Vector::Flat(FlatVector::Decimal128 {
                     values: goose_vector::AlignedBuffer::from_slice(&[1i128, 1000i128]),
                     precision: 2,
                     scale: 0,
                     nulls: None,
-                })),
+                }),
             ],
         )
         .unwrap();
@@ -2508,13 +2501,13 @@ mod tests {
         let batch = RowVector::new(
             schema.clone(),
             vec![
-                Arc::new(Vector::from_scalars(&DataType::Int64, &[0i64.into()]).unwrap()),
-                Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                Vector::from_scalars(&DataType::Int64, &[0i64.into()]).unwrap(),
+                Vector::Flat(FlatVector::Decimal128 {
                     values: goose_vector::AlignedBuffer::from_slice(&[1000i128]),
                     precision: 2,
                     scale: 0,
                     nulls: None,
-                })),
+                }),
             ],
         )
         .unwrap();
@@ -2629,12 +2622,11 @@ mod tests {
                         }
                     })
                     .collect();
-                let payload = Value::Column(Arc::new(
-                    Vector::from_scalars(&DataType::Int64, &values).unwrap(),
-                ));
+                let payload =
+                    Value::Column(Vector::from_scalars(&DataType::Int64, &values).unwrap());
                 for min in [true, false] {
                     for order in [&flat, &dictionary, &constant] {
-                        let order_value = Value::Column(Arc::new(order.clone()));
+                        let order_value = Value::Column(order.clone());
                         with_order_keys(&order_value, |keys| {
                             check_ranking(
                                 keys,
@@ -2927,7 +2919,7 @@ mod tests {
             ScalarValue::Decimal128(375, 8, 2),
             ScalarValue::Null(dt.clone()),
         ];
-        let column = Arc::new(Vector::from_scalars(&dt, &values).unwrap());
+        let column = Vector::from_scalars(&dt, &values).unwrap();
         let batch = RowVector::new(schema, vec![column]).unwrap();
         let actual = arguments_for_execution(&specs, &batch, Some(&prepared), true).unwrap();
         let reference = arguments(&specs, &batch).unwrap();
@@ -3166,7 +3158,7 @@ mod tests {
             else {
                 panic!("expected shared arithmetic")
             };
-            assert!(Arc::ptr_eq(a, b));
+            assert_eq!(a.storage_identity(), b.storage_identity());
         }
         let specs = [
             arg(col("v")),
@@ -3190,7 +3182,7 @@ mod tests {
         else {
             panic!()
         };
-        assert!(Arc::ptr_eq(a, b));
+        assert_eq!(a.storage_identity(), b.storage_identity());
         let Argument::Filtered {
             value: Value::Compact { vector, .. },
             ..
@@ -3272,7 +3264,7 @@ mod mask_tests {
             update(&mut acc, 2, Some(&[2, 2]), &[2, 4], args);
             acc.emit_columns(0, 3, HashAggMode::Single).unwrap()
         };
-        let scalars = |cols: Vec<Arc<Vector>>| -> Vec<Vec<ScalarValue>> {
+        let scalars = |cols: Vec<Vector>| -> Vec<Vec<ScalarValue>> {
             cols.into_iter()
                 .map(|c| (0..c.len()).map(|i| c.get_scalar(i)).collect())
                 .collect()
@@ -3401,7 +3393,7 @@ mod mask_tests {
                     update(&mut acc, 7, (!global).then_some(&gids), &[], args);
                     acc.emit_columns(0, 3, HashAggMode::Single).unwrap()
                 };
-                let scalars = |cols: Vec<Arc<Vector>>| -> Vec<Vec<ScalarValue>> {
+                let scalars = |cols: Vec<Vector>| -> Vec<Vec<ScalarValue>> {
                     cols.into_iter()
                         .map(|c| (0..c.len()).map(|i| c.get_scalar(i)).collect())
                         .collect()

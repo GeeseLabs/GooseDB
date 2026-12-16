@@ -955,7 +955,7 @@ mod tests {
         let batch = |schema: Arc<Schema>, value: ScalarValue| {
             let column =
                 goose_vector::Vector::from_scalars(&schema.fields[0].data_type, &[value]).unwrap();
-            RowVector::new(schema, vec![Arc::new(column)]).unwrap()
+            RowVector::new(schema, vec![column]).unwrap()
         };
         let policy = ResultPolicy::ordered();
         let base = batch(schema("x", DataType::Int64, false), i(1));

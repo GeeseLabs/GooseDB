@@ -203,7 +203,7 @@ struct V2ColMeta {
     shared: Arc<SharedColMeta>,
     decomp: V2PageDecompressor,
     prefetched_data: Option<Bytes>,
-    narrow_dict: Option<Arc<Vector>>,
+    narrow_dict: Option<Vector>,
 }
 
 enum PayloadSlotData {
@@ -229,7 +229,7 @@ fn take_retained_slots(
         .collect()
 }
 
-type ActiveV2Page = (usize, Option<SelectivityVector>, Vec<Option<Arc<Vector>>>);
+type ActiveV2Page = (usize, Option<SelectivityVector>, Vec<Option<Vector>>);
 type MetaSlotSpec = (usize, u8, Option<BlockSpan>);
 type PlannedMetaFetch = (Vec<(u64, usize)>, Vec<MetaSlotSpec>);
 
@@ -306,10 +306,10 @@ pub(crate) fn open_goose_morsel_cursor(
             .aggs
             .iter()
             .map(|_| {
-                Arc::new(Vector::Flat(FlatVector::Int64 {
+                Vector::Flat(FlatVector::Int64 {
                     values: AlignedBuffer::from_slice(&[count]),
                     nulls: None,
-                }))
+                })
             })
             .collect();
         let batch = RowVector::new_with_rows(Arc::clone(&plan.partial_schema), cols, 1)
@@ -1055,15 +1055,15 @@ impl GooseMorselCursor {
         if decode_field.data_type == DataType::Int64
             && meta.narrow_dict.is_none()
             && let Some(Vector::Flat(FlatVector::Decimal128 { values, nulls, .. })) =
-                meta.shared.dict.as_deref()
+                meta.shared.dict.as_ref()
         {
             let i64s: Vec<i64> = values.as_slice().iter().map(|&v| v as i64).collect();
-            meta.narrow_dict = Some(Arc::new(Vector::Flat(FlatVector::Int64 {
+            meta.narrow_dict = Some(Vector::Flat(FlatVector::Int64 {
                 values: AlignedBuffer::from_slice(&i64s),
                 nulls: nulls.clone(),
-            })));
+            }));
         }
-        let payload_dict: Option<&Arc<Vector>> =
+        let payload_dict: Option<&Vector> =
             if decode_field.data_type == DataType::Int64 && meta.narrow_dict.is_some() {
                 meta.narrow_dict.as_ref()
             } else {
@@ -1645,7 +1645,7 @@ impl MorselBatchCursor for GooseMorselCursor {
                                                     "Invalid null in a nonnullable Goose column"
                                                 ));
                                             }
-                                            decoded_cols[col_idx] = Some(Arc::new(v));
+                                            decoded_cols[col_idx] = Some(v);
                                         }
                                         next_active.push((p_idx, Some(sel), decoded_cols));
                                     }
@@ -1960,7 +1960,7 @@ impl MorselBatchCursor for GooseMorselCursor {
                                 &mut pooled.1,
                             );
                             match res {
-                                Ok(v) => decoded_cols[col_idx] = Some(Arc::new(v)),
+                                Ok(v) => decoded_cols[col_idx] = Some(v),
                                 Err(err) => {
                                     self.morsel.source_ctx.scratch_pool.lock().push(pooled);
                                     return Err(err);
@@ -1978,9 +1978,9 @@ impl MorselBatchCursor for GooseMorselCursor {
                                 .map(|&i| {
                                     let col = decoded_cols[i].as_ref().expect("decoded column");
                                     if self.evaluated_col[i] {
-                                        Arc::new(col.take(active_rows))
+                                        col.take(active_rows)
                                     } else {
-                                        Arc::clone(col)
+                                        col.clone()
                                     }
                                 })
                                 .collect();
@@ -2002,9 +2002,7 @@ impl MorselBatchCursor for GooseMorselCursor {
                                 .morsel
                                 .projection
                                 .iter()
-                                .map(|&i| {
-                                    Arc::clone(decoded_cols[i].as_ref().expect("decoded column"))
-                                })
+                                .map(|&i| decoded_cols[i].as_ref().expect("decoded column").clone())
                                 .collect();
                             let res = RowVector::new_with_rows(
                                 Arc::clone(&self.morsel.output_schema),

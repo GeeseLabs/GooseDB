@@ -1460,7 +1460,7 @@ unsafe fn import_arrow_array_with_schema(
         // SAFETY: Child array buffers match the declared kind.
         let vec =
             unsafe { import_arrow_column(child, kind, start, num_rows, parent_valid.as_ref())? };
-        columns.push(Arc::new(vec));
+        columns.push(vec);
     }
     RowVector::new_with_rows(Arc::new(schema.clone()), columns, num_rows)
         .map_err(IoError::from_vector)

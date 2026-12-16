@@ -64,36 +64,36 @@ impl SplitMixRng {
     }
 }
 
-pub fn i32_col(buf: MutableBuffer<i32>) -> Arc<Vector> {
-    Arc::new(Vector::Flat(FlatVector::Int32 {
+pub fn i32_col(buf: MutableBuffer<i32>) -> Vector {
+    Vector::Flat(FlatVector::Int32 {
         values: buf.freeze(),
         nulls: None,
-    }))
+    })
 }
 
-pub fn i64_col(buf: MutableBuffer<i64>) -> Arc<Vector> {
-    Arc::new(Vector::Flat(FlatVector::Int64 {
+pub fn i64_col(buf: MutableBuffer<i64>) -> Vector {
+    Vector::Flat(FlatVector::Int64 {
         values: buf.freeze(),
         nulls: None,
-    }))
+    })
 }
 
-pub fn f64_col(buf: MutableBuffer<f64>) -> Arc<Vector> {
-    Arc::new(Vector::Flat(FlatVector::Float64 {
+pub fn f64_col(buf: MutableBuffer<f64>) -> Vector {
+    Vector::Flat(FlatVector::Float64 {
         values: buf.freeze(),
         nulls: None,
-    }))
+    })
 }
 
-pub fn date32_col(buf: MutableBuffer<i32>) -> Arc<Vector> {
-    Arc::new(Vector::Flat(FlatVector::Date32 {
+pub fn date32_col(buf: MutableBuffer<i32>) -> Vector {
+    Vector::Flat(FlatVector::Date32 {
         values: buf.freeze(),
         nulls: None,
-    }))
+    })
 }
 
-pub fn str_col(builder: StringViewBuilder) -> Arc<Vector> {
-    Arc::new(Vector::Flat(builder.finish()))
+pub fn str_col(builder: StringViewBuilder) -> Vector {
+    Vector::Flat(builder.finish())
 }
 
 pub fn row_batch(schema: &Schema, cols: &[Vec<ScalarValue>]) -> RowVector {
@@ -102,7 +102,7 @@ pub fn row_batch(schema: &Schema, cols: &[Vec<ScalarValue>]) -> RowVector {
         .fields
         .iter()
         .zip(cols)
-        .map(|(f, vals)| Arc::new(Vector::from_scalars(&f.data_type, vals).unwrap()))
+        .map(|(f, vals)| Vector::from_scalars(&f.data_type, vals).unwrap())
         .collect();
     RowVector::new(Arc::new(schema.clone()), vectors).unwrap()
 }

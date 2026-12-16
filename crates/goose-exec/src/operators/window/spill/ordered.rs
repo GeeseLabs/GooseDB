@@ -163,8 +163,8 @@ impl WindowStage<'_> {
         active: Option<&SelectivityVector>,
         memory: &mut MemoryReservation,
         seen: &mut TableSet<usize>,
-        eval: impl Fn(&RowVector, Option<&SelectivityVector>) -> exn::Result<Arc<Vector>, ExecError>,
-    ) -> exn::Result<Arc<Vector>, ExecError> {
+        eval: impl Fn(&RowVector, Option<&SelectivityVector>) -> exn::Result<Vector, ExecError>,
+    ) -> exn::Result<Vector, ExecError> {
         let initial = memory.bytes();
         let mut parts = Vec::new();
         let mut retained = seen.clone();
@@ -188,9 +188,9 @@ impl WindowStage<'_> {
             return Ok(parts.pop().unwrap());
         }
         memory.try_grow(concat_workspace_bytes(&parts))?;
-        let refs = parts.iter().map(AsRef::as_ref).collect::<Vec<_>>();
+        let refs = parts.iter().collect::<Vec<_>>();
         let joined =
-            Arc::new(Vector::concat(&parts[0].data_type(), &refs).map_err(ExecError::from_vector)?);
+            Vector::concat(&parts[0].data_type(), &refs).map_err(ExecError::from_vector)?;
         drop(parts);
         memory.try_resize(initial.saturating_add(vector_bytes(&joined, seen)))?;
         Ok(joined)
@@ -201,7 +201,7 @@ pub(super) struct KeyCursor<'a> {
     compiled: CompiledKeys,
     keys: &'a [SortExpr],
     input: SpillCursor<'a>,
-    values: Vec<Arc<Vector>>,
+    values: Vec<Vector>,
     memory: MemoryReservation,
 }
 
@@ -322,7 +322,7 @@ pub(super) struct ValueCursor<'a> {
     input: SpillCursor<'a>,
     expr: Option<(&'a Expr, &'a PreparedValue)>,
     filter: Option<(&'a Expr, &'a PreparedFilter)>,
-    values: Option<Arc<Vector>>,
+    values: Option<Vector>,
     selected: Option<SelectivityVector>,
     memory: MemoryReservation,
 }
@@ -504,10 +504,10 @@ impl<'a, 'out> OrderedWindow<'a, 'out> {
             if start < current {
                 let mut batch = payload.slice(local, current - start);
                 batch.columns.extend(results.into_iter().map(|values| {
-                    Arc::new(Vector::Flat(FlatVector::Int64 {
+                    Vector::Flat(FlatVector::Int64 {
                         values: values.freeze(),
                         nulls: None,
-                    }))
+                    })
                 }));
                 batch.schema = stage.schema.clone();
                 stage.metrics.add_rows_out(batch.num_rows as u64);
@@ -652,7 +652,7 @@ pub(super) fn emit_window_rows(
     {
         let vector = Vector::from_scalars(&field.data_type, &std::mem::take(values))
             .map_err(ExecError::from_vector)?;
-        batch.columns.push(Arc::new(vector));
+        batch.columns.push(vector);
     }
     batch.schema = stage.schema.clone();
     stage.metrics.add_rows_out(batch.num_rows as u64);

@@ -211,9 +211,9 @@ mod codec {
         let mut columns = Vec::new();
         for (i, (data_type, values)) in cases.iter().enumerate() {
             fields.push(Field::new(format!("c{i}"), data_type.clone(), true));
-            columns.push(Arc::new(Vector::from_scalars(data_type, values).unwrap()));
+            columns.push(Vector::from_scalars(data_type, values).unwrap());
             fields.push(Field::new(format!("n{i}"), data_type.clone(), true));
-            columns.push(Arc::new(Vector::new_null(data_type.clone(), values.len())));
+            columns.push(Vector::new_null(data_type.clone(), values.len()));
         }
         RowVector::new(Arc::new(Schema::new(fields)), columns).unwrap()
     }
@@ -260,16 +260,14 @@ mod codec {
 
     #[test]
     fn dictionary_and_constant_vectors_round_trip_with_null_slots() {
-        let values = Arc::new(
-            Vector::from_scalars(
-                &DataType::Utf8,
-                &[
-                    ScalarValue::Utf8("x".into()),
-                    ScalarValue::Utf8("a much longer dictionary entry value".into()),
-                ],
-            )
-            .unwrap(),
-        );
+        let values = Vector::from_scalars(
+            &DataType::Utf8,
+            &[
+                ScalarValue::Utf8("x".into()),
+                ScalarValue::Utf8("a much longer dictionary entry value".into()),
+            ],
+        )
+        .unwrap();
         let schema = Arc::new(Schema::new(vec![
             Field::new("d", DataType::Utf8, true),
             Field::new("k", DataType::Float64, true),
@@ -278,13 +276,13 @@ mod codec {
         let batch = RowVector::new(
             schema,
             vec![
-                Arc::new(Vector::Dictionary(DictionaryVector {
+                Vector::Dictionary(DictionaryVector {
                     indices: vec![1, 0, 1, 0].into(),
                     values: Arc::new(values.to_flat()),
                     nulls: Some(Bitmap::from_bools(&[true, false, true, true])),
-                })),
-                Arc::new(Vector::new_constant(ScalarValue::Float64(f64::NAN), 4)),
-                Arc::new(Vector::new_null(DataType::Int64, 4)),
+                }),
+                Vector::new_constant(ScalarValue::Float64(f64::NAN), 4),
+                Vector::new_null(DataType::Int64, 4),
             ],
         )
         .unwrap();
@@ -596,9 +594,7 @@ mod distributed {
             .fields
             .iter()
             .zip(&columns)
-            .map(|(field, values)| {
-                Arc::new(Vector::from_scalars(&field.data_type, values).unwrap())
-            })
+            .map(|(field, values)| Vector::from_scalars(&field.data_type, values).unwrap())
             .collect();
         let batch = RowVector::new_with_rows(Arc::new(schema.clone()), vectors, rows).unwrap();
         let batches = if rows == 0 { Vec::new() } else { vec![batch] };

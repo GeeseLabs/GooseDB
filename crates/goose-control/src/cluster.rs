@@ -1218,13 +1218,11 @@ mod tests {
                 .map(|n| Field::new(n, DataType::Int64, false))
                 .to_vec(),
         );
-        let col_vec = Arc::new(
-            Vector::from_scalars(
-                &DataType::Int64,
-                &(0..500).map(ScalarValue::Int64).collect::<Vec<_>>(),
-            )
-            .unwrap(),
-        );
+        let col_vec = Vector::from_scalars(
+            &DataType::Int64,
+            &(0..500).map(ScalarValue::Int64).collect::<Vec<_>>(),
+        )
+        .unwrap();
         let batch = RowVector::new(Arc::new(schema.clone()), vec![col_vec; 3]).unwrap();
         let source = goose_io::MemoryTableSource::new("t", schema.clone(), vec![batch]);
         let catalog = HashMap::from([("t".to_owned(), Arc::new(source) as Arc<dyn TableSource>)]);

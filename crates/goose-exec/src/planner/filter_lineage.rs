@@ -974,8 +974,8 @@ mod tests {
         let batch = RowVector::new(
             Arc::new(schema.clone()),
             vec![
-                Arc::new(Vector::new_constant(ScalarValue::Int32(1), 2)),
-                Arc::new(Vector::new_constant(ScalarValue::Decimal128(77, 15, 2), 2)),
+                Vector::new_constant(ScalarValue::Int32(1), 2),
+                Vector::new_constant(ScalarValue::Decimal128(77, 15, 2), 2),
             ],
         )
         .unwrap();

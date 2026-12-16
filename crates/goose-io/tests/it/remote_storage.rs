@@ -159,7 +159,7 @@ async fn remote_sink_commit_sweeps_only_uncommitted_run_objects() {
         let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
         let batch = RowVector::new(
             Arc::new(schema.clone()),
-            vec![Arc::new(Vector::new_constant(ScalarValue::Int64(10), 1))],
+            vec![Vector::new_constant(ScalarValue::Int64(10), 1)],
         )
         .unwrap();
         let credentials = s3_creds(addr);
@@ -269,9 +269,7 @@ async fn remote_overwrites_publish_staged_files_and_report_delete_errors() {
         let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
         let batch = RowVector::new(
             Arc::new(schema.clone()),
-            vec![Arc::new(
-                Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(10)]).unwrap(),
-            )],
+            vec![Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(10)]).unwrap()],
         )
         .unwrap();
         for (format, ext) in [
@@ -717,9 +715,7 @@ async fn assert_remote_publish_retention(check: PublishCheck) {
     let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
     let batch = RowVector::new(
         Arc::new(schema.clone()),
-        vec![Arc::new(
-            Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(7)]).unwrap(),
-        )],
+        vec![Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(7)]).unwrap()],
     )
     .unwrap();
     let staged_path = dir.path().join("rows.parquet");

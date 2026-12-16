@@ -767,7 +767,7 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
         let scalars: Vec<ScalarValue> = (1..=5).map(ScalarValue::Int64).collect();
         let col = Vector::from_scalars(&DataType::Int64, &scalars).unwrap();
-        let batch = RowVector::new(Arc::clone(&schema), vec![Arc::new(col)]).unwrap();
+        let batch = RowVector::new(Arc::clone(&schema), vec![col]).unwrap();
         let batch_bytes = batch.approx_memory_bytes();
         let compiled = compile_view(
             "job_7",

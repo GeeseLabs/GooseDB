@@ -301,10 +301,7 @@ mod tests {
             ..Default::default()
         };
         let writer = AdaptiveParquetWriter::new_in_memory(&schema, config, None).unwrap();
-        (
-            RowVector::new(schema, vec![Arc::new(vector)]).unwrap(),
-            writer,
-        )
+        (RowVector::new(schema, vec![vector]).unwrap(), writer)
     }
 
     #[test]

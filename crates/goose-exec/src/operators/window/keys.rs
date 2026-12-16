@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::Arc;
-
 use goose_vector::Bitmap;
 use goose_vector::FlatVector;
 use goose_vector::Vector;
@@ -122,10 +120,7 @@ pub(super) fn groups(
         );
     }
     const EMPTY: u32 = u32::MAX;
-    let key_vecs: Vec<Arc<Vector>> = keys
-        .iter()
-        .map(|key| Arc::new(Vector::Flat(key.clone())))
-        .collect();
+    let key_vecs: Vec<Vector> = keys.iter().map(|key| Vector::Flat(key.clone())).collect();
     let comparisons: Vec<_> = keys
         .iter()
         .map(|key| column_comparator(key, true, true))

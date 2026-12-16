@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::Arc;
-
 use exn::Result;
 use goose_ir::BinaryOp;
 use goose_ir::DataType;
@@ -741,7 +739,7 @@ fn decode_v2_page_inner(
     entry: &PageEntry,
     field: &Field,
     narrow_decimal_i64: bool,
-    dict: Option<&Arc<Vector>>,
+    dict: Option<&Vector>,
     fsst: Option<&FsstTable>,
     active_rows: Option<&[u32]>,
     scratch: &mut PageDecodeScratch,
@@ -911,7 +909,7 @@ pub fn decode_v2_page(
     entry: &PageEntry,
     field: &Field,
     narrow_decimal_i64: bool,
-    dict: Option<&Arc<Vector>>,
+    dict: Option<&Vector>,
     fsst: Option<&FsstTable>,
     scratch: &mut PageDecodeScratch,
 ) -> Result<Vector, IoError> {
@@ -934,7 +932,7 @@ pub fn decode_v2_page(
                 "Goose v2 Frame page schema/rows mismatch"
             ));
         }
-        return Ok(one.columns.remove(0).as_ref().clone());
+        return Ok(one.columns.remove(0));
     }
     decode_v2_page_inner(
         raw,
@@ -964,7 +962,7 @@ pub fn decode_v2_page_selected(
     entry: &PageEntry,
     field: &Field,
     narrow_decimal_i64: bool,
-    dict: Option<&Arc<Vector>>,
+    dict: Option<&Vector>,
     fsst: Option<&FsstTable>,
     active_rows: &[u32],
     scratch: &mut PageDecodeScratch,
@@ -1004,7 +1002,7 @@ pub fn eval_v2_page_predicates(
     entry: &PageEntry,
     field: &Field,
     narrow_decimal_i64: bool,
-    dict: Option<&Arc<Vector>>,
+    dict: Option<&Vector>,
     dict_match_mask: Option<&[bool]>,
     fsst: Option<&FsstTable>,
     preds: &[EarlyPredicate],

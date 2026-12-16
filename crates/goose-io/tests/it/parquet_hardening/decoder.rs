@@ -69,9 +69,9 @@ fn test_native_decoder_plain_dict_or_inset_and_streaming_writer() {
         let batch = RowVector::new(
             Arc::new(schema.clone()),
             vec![
-                Arc::new(Vector::from_scalars(&DataType::Int32, &ids).unwrap()),
-                Arc::new(Vector::from_scalars(&DataType::Utf8, &cities).unwrap()),
-                Arc::new(Vector::from_scalars(&DataType::Float64, &vals).unwrap()),
+                Vector::from_scalars(&DataType::Int32, &ids).unwrap(),
+                Vector::from_scalars(&DataType::Utf8, &cities).unwrap(),
+                Vector::from_scalars(&DataType::Float64, &vals).unwrap(),
             ],
         )
         .unwrap();
@@ -821,9 +821,7 @@ fn test_generality_audit_fixes_types_rf_density_date32_and_sparse_dict() {
         .collect();
     let batch = RowVector::new(
         Arc::new(schema.clone()),
-        vec![Arc::new(
-            Vector::from_scalars(&DataType::Utf8, &values).unwrap(),
-        )],
+        vec![Vector::from_scalars(&DataType::Utf8, &values).unwrap()],
     )
     .unwrap();
     let cfg = AdaptiveEncoderConfig {

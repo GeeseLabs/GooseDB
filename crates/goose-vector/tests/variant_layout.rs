@@ -60,7 +60,7 @@ fn variant_batch() -> RowVector {
         ],
     )
     .unwrap();
-    RowVector::new(schema, vec![Arc::new(column)]).unwrap()
+    RowVector::new(schema, vec![column]).unwrap()
 }
 
 #[test]

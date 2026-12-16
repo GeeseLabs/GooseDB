@@ -33,7 +33,7 @@ use serde_json::json;
 fn parquet(path: &Path, n: i64) {
     let schema = Schema::new(vec![Field::new("v", DataType::Int64, false)]);
     let values = Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(n)]).unwrap();
-    let batch = RowVector::new(Arc::new(schema.clone()), vec![Arc::new(values)]).unwrap();
+    let batch = RowVector::new(Arc::new(schema.clone()), vec![values]).unwrap();
     write_parquet_file(path, &schema, &[batch], 1024).unwrap();
 }
 #[test]

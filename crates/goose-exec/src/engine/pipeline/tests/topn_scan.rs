@@ -115,7 +115,7 @@ fn table(
             .enumerate()
             .map(|(c, field)| {
                 let values: Vec<_> = part.iter().map(|r| r[c].clone()).collect();
-                Arc::new(Vector::from_scalars(&field.data_type, &values).unwrap())
+                Vector::from_scalars(&field.data_type, &values).unwrap()
             })
             .collect();
         let batch = RowVector::new(Arc::new(schema.clone()), columns).unwrap();
@@ -527,9 +527,7 @@ fn topn_scan_schedule_checks_cancellation_every_256_splits() {
         .collect();
     let batch = RowVector::new(
         Arc::new(schema.clone()),
-        vec![Arc::new(
-            Vector::from_scalars(&DataType::Int64, &values).unwrap(),
-        )],
+        vec![Vector::from_scalars(&DataType::Int64, &values).unwrap()],
     )
     .unwrap();
     let dir = tempfile::tempdir().unwrap();

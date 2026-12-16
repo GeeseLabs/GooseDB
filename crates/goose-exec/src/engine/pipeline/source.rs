@@ -838,10 +838,10 @@ pub(super) fn build_pipeline_source<'plan>(
                 let mut cols = Vec::with_capacity(schema.len());
                 for (ci, f) in schema.fields.iter().enumerate() {
                     let scalars: Vec<_> = rows.iter().map(|r| r[ci].clone()).collect();
-                    cols.push(Arc::new(
+                    cols.push(
                         Vector::from_scalars(&f.data_type, &scalars)
                             .map_err(ExecError::from_vector)?,
-                    ));
+                    );
                 }
                 batches.push(
                     RowVector::new_with_rows(Arc::new(schema.clone()), cols, rows.len())

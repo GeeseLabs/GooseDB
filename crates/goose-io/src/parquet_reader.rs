@@ -2942,10 +2942,8 @@ fn align_parquet_batch(
     for (&physical, &pos) in &hm.phys_col_to_inner_pos {
         let target = &hm.full_schema.field(physical).data_type;
         if compact.schema.field(pos).data_type != *target {
-            compact.columns[pos] = Arc::new(
-                goose_function::cast_vector(&compact.columns[pos], target)
-                    .map_err(IoError::from_vector)?,
-            );
+            compact.columns[pos] = goose_function::cast_vector(&compact.columns[pos], target)
+                .map_err(IoError::from_vector)?;
         }
     }
     let mut selected = None;
@@ -2966,15 +2964,12 @@ fn align_parquet_batch(
     }
 
     let n = compact.num_rows;
-    let mut cols: Vec<Arc<Vector>> = Vec::with_capacity(hm.full_projection.len());
+    let mut cols: Vec<Vector> = Vec::with_capacity(hm.full_projection.len());
     for (out_idx, &col_idx) in hm.full_projection.iter().enumerate() {
         if col_idx < hm.physical_col_count {
             let vector = match hm.phys_col_to_inner_pos.get(&col_idx) {
-                Some(&pos) => Arc::clone(&compact.columns[pos]),
-                None => Arc::new(Vector::new_null(
-                    out_schema.field(out_idx).data_type.clone(),
-                    n,
-                )),
+                Some(&pos) => compact.columns[pos].clone(),
+                None => Vector::new_null(out_schema.field(out_idx).data_type.clone(), n),
             };
             cols.push(vector);
         } else {
@@ -2985,7 +2980,7 @@ fn align_parquet_batch(
                 .get(h_idx)
                 .cloned()
                 .unwrap_or_else(|| ScalarValue::Null(dt.clone()));
-            cols.push(Arc::new(Vector::Constant(ConstantVector::new(sv, n))));
+            cols.push(Vector::Constant(ConstantVector::new(sv, n)));
         }
     }
     Ok(Some(

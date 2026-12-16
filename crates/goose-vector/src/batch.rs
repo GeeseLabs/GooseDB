@@ -27,7 +27,7 @@ use crate::vector::Vector;
 #[derive(Clone, Debug)]
 pub struct RowVector {
     pub schema: Arc<Schema>,
-    pub columns: Vec<Arc<Vector>>,
+    pub columns: Vec<Vector>,
     pub num_rows: usize,
     pub selection: Option<SelectivityVector>,
 }
@@ -39,17 +39,14 @@ impl PartialEq for RowVector {
         }
         let a = self.compact();
         let b = other.compact();
-        a.columns
-            .iter()
-            .zip(b.columns.iter())
-            .all(|(ca, cb)| ca.as_ref() == cb.as_ref())
+        a.columns == b.columns
     }
 }
 
 impl Eq for RowVector {}
 
 impl RowVector {
-    pub fn new(schema: Arc<Schema>, columns: Vec<Arc<Vector>>) -> exn::Result<Self, VectorError> {
+    pub fn new(schema: Arc<Schema>, columns: Vec<Vector>) -> exn::Result<Self, VectorError> {
         if schema.len() != columns.len() {
             exn::bail!(VectorError::type_mismatch(format!(
                 "Schema column count ({}) != vector count ({})",
@@ -76,7 +73,7 @@ impl RowVector {
 
     pub fn new_with_rows(
         schema: Arc<Schema>,
-        columns: Vec<Arc<Vector>>,
+        columns: Vec<Vector>,
         num_rows: usize,
     ) -> exn::Result<Self, VectorError> {
         if schema.len() != columns.len() {
@@ -106,7 +103,7 @@ impl RowVector {
         let cols = schema
             .fields
             .iter()
-            .map(|f| Arc::new(Vector::new_null(f.data_type.clone(), 0)))
+            .map(|f| Vector::new_null(f.data_type.clone(), 0))
             .collect();
         Self {
             schema,
@@ -141,17 +138,13 @@ impl RowVector {
         }
     }
 
-    pub fn column(&self, idx: usize) -> &Arc<Vector> {
+    pub fn column(&self, idx: usize) -> &Vector {
         &self.columns[idx]
     }
 
     pub fn slice(&self, offset: usize, len: usize) -> Self {
         assert!(offset.saturating_add(len) <= self.num_rows);
-        let columns = self
-            .columns
-            .iter()
-            .map(|c| Arc::new(c.slice(offset, len)))
-            .collect();
+        let columns = self.columns.iter().map(|c| c.slice(offset, len)).collect();
         let selection = self.selection.as_ref().map(|s| s.slice(offset, len));
         Self {
             schema: Arc::clone(&self.schema),
@@ -188,7 +181,7 @@ impl RowVector {
         }
         for column in &mut self.columns {
             if let Some(packed) = column.repack_sparse_slabs_opt() {
-                *column = Arc::new(packed);
+                *column = packed;
             }
         }
         self
@@ -214,19 +207,13 @@ impl RowVector {
         let mut zeros = None;
         let mut values = Vec::with_capacity(columns.len());
         for &i in columns {
-            values.push(Arc::new(
-                self.column(i).gather_with_indices(rows, &mut zeros)?,
-            ));
+            values.push(self.column(i).gather_with_indices(rows, &mut zeros)?);
         }
         Self::new_with_rows(Arc::new(schema), values, rows.len())
     }
 
     fn gather(&self, indices: &[u32], take: fn(&Vector, &[u32]) -> Vector) -> Self {
-        let columns = self
-            .columns
-            .iter()
-            .map(|col| Arc::new(take(col, indices)))
-            .collect();
+        let columns = self.columns.iter().map(|col| take(col, indices)).collect();
         Self {
             schema: Arc::clone(&self.schema),
             columns,
@@ -274,12 +261,9 @@ impl RowVector {
         let mut columns = Vec::with_capacity(schema.len());
         let total_rows: usize = materialized.iter().map(|b| b.num_rows).sum();
         for (col_idx, field) in schema.fields.iter().enumerate() {
-            let col_vecs: Vec<&Vector> = materialized
-                .iter()
-                .map(|b| b.columns[col_idx].as_ref())
-                .collect();
+            let col_vecs: Vec<&Vector> = materialized.iter().map(|b| &b.columns[col_idx]).collect();
             let merged = Vector::concat(&field.data_type, &col_vecs)?;
-            columns.push(Arc::new(merged.repack_sparse_slabs()));
+            columns.push(merged.repack_sparse_slabs());
         }
         Self::new_with_rows(schema, columns, total_rows)
     }
@@ -296,14 +280,12 @@ impl RowVector {
     }
 
     /// Lower bound on heap bytes released by removing this row batch from a buffer.
-    /// Only uniquely owned column handles and backing allocations count. Multiple
-    /// slices of one slab can conservatively understate what the buffer will free.
+    /// Only uniquely owned backing allocations count. Multiple slices of one slab can
+    /// conservatively understate what the buffer will free.
     pub fn exclusive_bytes(&self) -> usize {
-        let mut bytes = size_of::<Self>() + self.columns.capacity() * size_of::<Arc<Vector>>();
+        let mut bytes = size_of::<Self>() + self.columns.capacity() * size_of::<Vector>();
         for column in &self.columns {
-            if Arc::strong_count(column) == 1 {
-                column.visit_backing::<true>(&mut |_, size| bytes = bytes.saturating_add(size));
-            }
+            column.visit_backing::<true>(&mut |_, size| bytes = bytes.saturating_add(size));
         }
         bytes
     }
@@ -329,8 +311,8 @@ impl RowVector {
 
     pub fn approx_memory_bytes(&self) -> usize {
         let mut seen = goose_ir::hash::TableSet::default();
-        let mut total = std::mem::size_of::<Self>()
-            + self.columns.capacity() * std::mem::size_of::<Arc<Vector>>();
+        let mut total =
+            std::mem::size_of::<Self>() + self.columns.capacity() * std::mem::size_of::<Vector>();
         self.visit_allocations(|id, bytes| {
             if seen.insert(id) {
                 total += bytes;
@@ -435,12 +417,7 @@ impl RowVector {
             .as_ref()
             .and_then(|s| s.bitmap())
             .map_or(0, |b| b.len().div_ceil(8));
-        sel_bytes
-            + self
-                .columns
-                .iter()
-                .map(|c| vector_logical_bytes(c))
-                .sum::<usize>()
+        sel_bytes + self.columns.iter().map(vector_logical_bytes).sum::<usize>()
     }
 }
 
@@ -459,8 +436,7 @@ mod decoded_size_tests {
             Field::new("a", DataType::Int64, false),
             Field::new("b", DataType::Int64, false),
         ]));
-        let column =
-            Arc::new(Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(7)]).unwrap());
+        let column = Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(7)]).unwrap();
         let narrow = RowVector::new(narrow, vec![column.clone()]).unwrap();
         let matching = RowVector::new(wide.clone(), vec![column.clone(), column]).unwrap();
         for batches in [vec![narrow.clone()], vec![matching, narrow]] {
@@ -481,7 +457,7 @@ mod decoded_size_tests {
             ],
         )
         .unwrap();
-        let batch = RowVector::new(schema, vec![Arc::new(column)]).unwrap();
+        let batch = RowVector::new(schema, vec![column]).unwrap();
         assert_eq!(batch.slice(1, 2).decoded_bytes(), 132);
         let selected = batch.with_selection(SelectivityVector::from_bitmap(Bitmap::from_bools(&[
             false, true, true,
@@ -560,13 +536,13 @@ mod decoded_size_tests {
             .unwrap()
             .to_flat(),
         );
-        let sparse_dict = Arc::new(Vector::Dictionary(crate::vector::DictionaryVector {
+        let sparse_dict = Vector::Dictionary(crate::vector::DictionaryVector {
             values: dict_vals,
             indices: crate::buffer::AlignedBuffer::from_slice(&[3u32, 17, 4095, 0]),
             nulls: None,
-        }));
+        });
         let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
-        let batch = RowVector::new(schema, vec![Arc::clone(&sparse_dict)]).unwrap();
+        let batch = RowVector::new(schema, vec![sparse_dict.clone()]).unwrap();
         assert_eq!(batch.logical_byte_size(), sparse_dict.decoded_bytes());
         assert!(batch.logical_byte_size() < 1024);
     }
@@ -584,15 +560,15 @@ mod decoded_size_tests {
         let full = RowVector::new(
             schema,
             vec![
-                Arc::new(Vector::Flat(FlatVector::Int64 {
+                Vector::Flat(FlatVector::Int64 {
                     values: ints,
                     nulls: Some(nulls.clone()),
-                })),
-                Arc::new(Vector::Flat(FlatVector::Boolean {
+                }),
+                Vector::Flat(FlatVector::Boolean {
                     values: bools,
                     nulls: Some(nulls),
                     len: n,
-                })),
+                }),
             ],
         )
         .unwrap();
@@ -634,13 +610,11 @@ mod decoded_size_tests {
         let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
         let full = RowVector::new(
             schema,
-            vec![Arc::new(Vector::Dictionary(
-                crate::vector::DictionaryVector {
-                    values: Arc::clone(&dict_vals),
-                    indices: crate::buffer::AlignedBuffer::from_slice(&indices),
-                    nulls: None,
-                },
-            ))],
+            vec![Vector::Dictionary(crate::vector::DictionaryVector {
+                values: Arc::clone(&dict_vals),
+                indices: crate::buffer::AlignedBuffer::from_slice(&indices),
+                nulls: None,
+            })],
         )
         .unwrap();
         assert_eq!(Arc::strong_count(&dict_vals), 2);
@@ -656,8 +630,8 @@ mod decoded_size_tests {
             .compact();
 
         assert_eq!(Arc::strong_count(&dict_vals), 1);
-        assert!(matches!(sliced.column(0).as_ref(), Vector::Flat(_)));
-        assert!(matches!(filtered.column(0).as_ref(), Vector::Flat(_)));
+        assert!(matches!(sliced.column(0), Vector::Flat(_)));
+        assert!(matches!(filtered.column(0), Vector::Flat(_)));
         let mut filtered_bytes = 0usize;
         filtered.visit_allocations(&mut |_, size| filtered_bytes += size);
         assert!(

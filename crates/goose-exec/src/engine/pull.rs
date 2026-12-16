@@ -1143,7 +1143,7 @@ mod tests {
                 .map(|v| ScalarValue::Int64(v as i64))
                 .collect();
             let column = Vector::from_scalars(&DataType::Int64, &values).unwrap();
-            RowVector::new_with_rows(Arc::clone(schema), vec![Arc::new(column)], ROWS).unwrap()
+            RowVector::new_with_rows(Arc::clone(schema), vec![column], ROWS).unwrap()
         }
 
         fn values(batch: &RowVector) -> Vec<i64> {
@@ -1521,8 +1521,7 @@ mod tests {
             let rows = 40_000;
             let values: Vec<_> = (0..rows).map(ScalarValue::Int64).collect();
             let column = Vector::from_scalars(&DataType::Int64, &values).unwrap();
-            let large =
-                RowVector::new_with_rows(schema, vec![Arc::new(column)], rows as usize).unwrap();
+            let large = RowVector::new_with_rows(schema, vec![column], rows as usize).unwrap();
             for expire in [false, true] {
                 let _deadline = QueryDeadline::after_ms(Some(1)).enter();
                 let cancelled = Arc::new(AtomicBool::new(false));

@@ -171,9 +171,7 @@ fn cancels_active_morsels_locally_and_clears_each_tcp_worker() {
         let schema = Schema::new(vec![Field::new("n", DataType::Int64, false)]);
         let batch = RowVector::new(
             Arc::new(schema.clone()),
-            vec![Arc::new(
-                Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(3)]).unwrap(),
-            )],
+            vec![Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(3)]).unwrap()],
         )
         .unwrap();
         let tenant = goose_ir::TenantTag::new("stage-test", 375).unwrap();
@@ -274,9 +272,7 @@ fn prepared_pipeline_reads_with_the_registered_job_limit() {
     let schema = Schema::new(vec![Field::new("k", DataType::Int64, false)]);
     let data = RowVector::new(
         Arc::new(schema.clone()),
-        vec![Arc::new(
-            Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(42)]).unwrap(),
-        )],
+        vec![Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(42)]).unwrap()],
     )
     .unwrap();
     let (started, _observed) = mpsc::channel();
@@ -401,9 +397,7 @@ fn coordinator_stage_failure_cancels_running_sibling_stages() {
     let schema = Schema::new(vec![Field::new("n", DataType::Int64, false)]);
     let batch = RowVector::new(
         Arc::new(schema.clone()),
-        vec![Arc::new(
-            Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(3)]).unwrap(),
-        )],
+        vec![Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(3)]).unwrap()],
     )
     .unwrap();
     let (started, sibling_started) = mpsc::channel();

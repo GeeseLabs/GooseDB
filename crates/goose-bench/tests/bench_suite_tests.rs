@@ -394,14 +394,14 @@ fn local_query_manifest_runs_goose_format_and_verifies_file_size() {
     let batch = RowVector::new(
         Arc::clone(&schema),
         vec![
-            Arc::new(Vector::Flat(FlatVector::Int64 {
+            Vector::Flat(FlatVector::Int64 {
                 values: AlignedBuffer::from_slice(&[1, 2, 3, 4]),
                 nulls: None,
-            })),
-            Arc::new(Vector::Flat(FlatVector::Int64 {
+            }),
+            Vector::Flat(FlatVector::Int64 {
                 values: AlignedBuffer::from_slice(&[10, 20, 30, 40]),
                 nulls: None,
-            })),
+            }),
         ],
     )
     .unwrap();

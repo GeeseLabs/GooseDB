@@ -50,7 +50,7 @@ fn register(
         .enumerate()
         .map(|(i, f)| {
             let values = rows.iter().map(|r| r[i].clone()).collect::<Vec<_>>();
-            Arc::new(Vector::from_scalars(&f.data_type, &values).unwrap())
+            Vector::from_scalars(&f.data_type, &values).unwrap()
         })
         .collect();
     let batch = RowVector::new_with_rows(Arc::new(schema.clone()), cols, rows.len()).unwrap();

@@ -1461,7 +1461,7 @@ mod worker_stripe_tests {
         // Stripe `s` holds `id = 8 * i + s`, so every zone map spans the same range.
         for s in 0..STRIPES {
             let ids: Vec<ScalarValue> = (0..4_096).map(|i| ScalarValue::Int64(8 * i + s)).collect();
-            let column = Arc::new(Vector::from_scalars(&DataType::Int64, &ids).unwrap());
+            let column = Vector::from_scalars(&DataType::Int64, &ids).unwrap();
             let batch = RowVector::new(Arc::new(schema.clone()), vec![column]).unwrap();
             GooseDb::append_batches(&path, "u", &schema, std::slice::from_ref(&batch)).unwrap();
         }
@@ -1585,8 +1585,8 @@ mod worker_stripe_tests {
         let batch = RowVector::new(
             Arc::new(schema.clone()),
             vec![
-                Arc::new(Vector::from_scalars(&DataType::Int64, &ids).unwrap()),
-                Arc::new(Vector::from_scalars(&DataType::Utf8, &notes).unwrap()),
+                Vector::from_scalars(&DataType::Int64, &ids).unwrap(),
+                Vector::from_scalars(&DataType::Utf8, &notes).unwrap(),
             ],
         )
         .unwrap();

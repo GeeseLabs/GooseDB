@@ -548,7 +548,7 @@ fn hive_schema_union_widens_before_filtering_hidden_columns() {
         let mut columns = Vec::new();
         let mut append = |name: &str, v: ScalarValue| {
             fields.push(Field::new(name, v.data_type(), false));
-            columns.push(Arc::new(Vector::new_constant(v, 1)));
+            columns.push(Vector::new_constant(v, 1));
         };
         if part == 1 {
             append("id", ScalarValue::Int32(7));
@@ -3364,13 +3364,13 @@ fn hive_filters_run_before_file_reads_with_no_output_columns() {
         std::fs::create_dir_all(&dir).unwrap();
         let rows = RowVector::new(
             schema.clone(),
-            vec![Arc::new(
+            vec![
                 Vector::from_scalars(
                     &DataType::Int64,
                     &[ScalarValue::Int64(50), ScalarValue::Int64(150)],
                 )
                 .unwrap(),
-            )],
+            ],
         )
         .unwrap();
         crate::write_parquet_file(&dir.join("part.parquet"), &schema, &[rows], 8).unwrap();
@@ -3529,7 +3529,7 @@ fn parquet_split_sort_bounds_report_exact_row_group_values() {
     let long = |i: i64| format!("{}{i:04}", "x".repeat(200));
     let s: Vec<_> = (0..rows).map(|i| ScalarValue::Utf8(long(i))).collect();
     let column = |data_type: &DataType, values: &[ScalarValue]| {
-        Arc::new(Vector::from_scalars(data_type, values).unwrap())
+        Vector::from_scalars(data_type, values).unwrap()
     };
     let batch = RowVector::new(
         Arc::new(schema.clone()),

@@ -340,9 +340,9 @@ impl PartitionPiece {
             .collect();
         for start in (0..self.part.num_rows).step_by(batch_size.max(1)) {
             let len = (self.part.num_rows - start).min(batch_size.max(1));
-            let mut cols: Vec<_> = keys.iter().map(|v| Arc::new(v.slice(start, len))).collect();
+            let mut cols: Vec<_> = keys.iter().map(|v| v.slice(start, len)).collect();
             if final_stage {
-                cols.extend(args.iter().flatten().map(|v| Arc::new(v.slice(start, len))));
+                cols.extend(args.iter().flatten().map(|v| v.slice(start, len)));
             } else {
                 let mut accs = ColumnarAccs::new(specs.clone());
                 for _ in 0..len {
@@ -611,14 +611,14 @@ impl DriverRadixStage {
     /// Lock-free column-wise scatter of one batch into this driver's local radix buffers.
     pub(in super::super) fn scatter_batch(
         &mut self,
-        key_vecs: &[Arc<Vector>],
-        arg_vecs: &[Option<Arc<Vector>>],
+        key_vecs: &[Vector],
+        arg_vecs: &[Option<Vector>],
         active_indices: &[usize],
         num_rows: usize,
     ) -> exn::Result<(), ExecError> {
         let dictionary_validity;
         let single_nulls = if self.single_null_route {
-            match key_vecs[0].as_ref() {
+            match &key_vecs[0] {
                 Vector::Flat(f) => f.nulls(),
                 Vector::Dictionary(d) if !d.values.may_have_nulls() => d.nulls.as_ref(),
                 key @ Vector::Dictionary(_) => {
@@ -631,7 +631,7 @@ impl DriverRadixStage {
             None
         };
         let single_const_null = self.single_null_route
-            && matches!(key_vecs[0].as_ref(), Vector::Constant(c) if c.value().is_null());
+            && matches!(&key_vecs[0], Vector::Constant(c) if c.value().is_null());
 
         let active_count = if active_indices.is_empty() {
             num_rows
@@ -682,7 +682,7 @@ impl DriverRadixStage {
 
         for (ki, kv) in key_vecs.iter().enumerate() {
             scatter_column(
-                kv.as_ref(),
+                kv,
                 &self.part_rows,
                 &mut self.parts,
                 self.key_slabs[ki].as_mut(),
@@ -692,7 +692,7 @@ impl DriverRadixStage {
         for (ai, av) in arg_vecs.iter().enumerate() {
             if let Some(vec) = av {
                 scatter_column(
-                    vec.as_ref(),
+                    vec,
                     &self.part_rows,
                     &mut self.parts,
                     self.arg_slabs[ai].as_mut(),

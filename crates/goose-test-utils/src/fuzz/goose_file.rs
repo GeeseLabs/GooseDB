@@ -283,9 +283,7 @@ pub(super) fn seed_batch(rows: usize) -> (Schema, RowVector) {
     ];
     let vectors = columns
         .iter()
-        .map(|(data_type, values)| {
-            Arc::new(Vector::from_scalars(data_type, values).expect("seed column"))
-        })
+        .map(|(data_type, values)| Vector::from_scalars(data_type, values).expect("seed column"))
         .collect();
     let batch = RowVector::new(Arc::new(schema.clone()), vectors).expect("seed batch");
     (schema, batch)

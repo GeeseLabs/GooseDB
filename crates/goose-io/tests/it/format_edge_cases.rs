@@ -453,8 +453,8 @@ mod parquet_files {
         let batch = RowVector::new(
             Arc::new(schema.clone()),
             vec![
-                Arc::new(Vector::from_scalars(&DataType::UInt64, &[]).unwrap()),
-                Arc::new(Vector::from_scalars(&DataType::Variant, &[]).unwrap()),
+                Vector::from_scalars(&DataType::UInt64, &[]).unwrap(),
+                Vector::from_scalars(&DataType::Variant, &[]).unwrap(),
             ],
         )
         .unwrap();
@@ -2386,7 +2386,7 @@ mod parquet_files {
             Arc::new(schema.clone()),
             columns
                 .iter()
-                .map(|(_, dt, values)| Arc::new(Vector::from_scalars(dt, values).unwrap()))
+                .map(|(_, dt, values)| Vector::from_scalars(dt, values).unwrap())
                 .collect(),
         )
         .unwrap();
@@ -3250,8 +3250,8 @@ mod text_files {
         }
     }
 
-    fn column(dt: &DataType, values: &[ScalarValue]) -> Arc<Vector> {
-        Arc::new(Vector::from_scalars(dt, values).unwrap())
+    fn column(dt: &DataType, values: &[ScalarValue]) -> Vector {
+        Vector::from_scalars(dt, values).unwrap()
     }
 
     fn sink(path: &Path, format: SinkFormat, batch: &RowVector) {
@@ -3564,7 +3564,7 @@ mod iceberg_tables {
             .enumerate()
             .map(|(i, field)| {
                 let values: Vec<ScalarValue> = rows.iter().map(|row| row[i].clone()).collect();
-                Arc::new(Vector::from_scalars(&field.data_type, &values).unwrap())
+                Vector::from_scalars(&field.data_type, &values).unwrap()
             })
             .collect();
         RowVector::new(Arc::clone(schema), columns).unwrap()

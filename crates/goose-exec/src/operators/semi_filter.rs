@@ -176,7 +176,7 @@ fn visit_batch_integers(batch: &RowVector, slot: usize, mut observe: impl FnMut(
         }
     }
     let column = batch.column(slot);
-    match column.as_ref() {
+    match column {
         Vector::Flat(FlatVector::Int64 { values, nulls }) => {
             visit_slice(
                 values.as_slice(),
@@ -430,7 +430,7 @@ mod tests {
             ),
         ] {
             let schema = Arc::new(Schema::new(vec![Field::new("k", dt.clone(), false)]));
-            let column = Arc::new(Vector::from_scalars(&dt, &keys).unwrap());
+            let column = Vector::from_scalars(&dt, &keys).unwrap();
             let batch = RowVector::new(schema, vec![column.clone()]).unwrap();
             let stream = BatchStream::from_references(vec![batch]);
             let rf = integer_filter(
@@ -482,7 +482,7 @@ mod tests {
                         scalars.push(ScalarValue::Int32(raw as i32));
                     }
                 }
-                let col = Arc::new(Vector::from_scalars(&dt, &scalars).unwrap());
+                let col = Vector::from_scalars(&dt, &scalars).unwrap();
                 let mut batch = RowVector::new(schema.clone(), vec![col]).unwrap();
                 if bi >= 2 {
                     let mask: Vec<bool> = (0..5000).map(|i| i % 3 == 0).collect();
@@ -574,10 +574,10 @@ mod tests {
                 vals.push(k);
                 present.push(k);
             }
-            let col = Arc::new(Vector::Flat(FlatVector::Int64 {
+            let col = Vector::Flat(FlatVector::Int64 {
                 values: goose_vector::AlignedBuffer::from_slice(&vals),
                 nulls: None,
-            }));
+            });
             batches.push(RowVector::new(schema.clone(), vec![col]).unwrap());
         }
         let stream = BatchStream::from_references(batches);

@@ -185,9 +185,8 @@ impl Table {
 
     /// `a` holds both signed extremes, `b` dates and `c` only NULL.
     fn rows(&self) -> RowVector {
-        let column = |dt: &DataType, values: Vec<ScalarValue>| {
-            Arc::new(Vector::from_scalars(dt, &values).unwrap())
-        };
+        let column =
+            |dt: &DataType, values: Vec<ScalarValue>| Vector::from_scalars(dt, &values).unwrap();
         let null = |dt: &DataType| ScalarValue::Null(dt.clone());
         RowVector::new_with_rows(
             Arc::new(self.schema.clone()),
@@ -710,9 +709,7 @@ fn grouping_extrema_answer_binary_columns() {
         .collect::<Vec<_>>();
     let rows = RowVector::new_with_rows(
         Arc::new(schema.clone()),
-        vec![Arc::new(
-            Vector::from_scalars(&DataType::Binary, &column).unwrap(),
-        )],
+        vec![Vector::from_scalars(&DataType::Binary, &column).unwrap()],
         3,
     )
     .unwrap();
@@ -767,8 +764,7 @@ fn grouping_extrema_read_parquet_footers_for_one_and_two_phase_aggregates() {
     {
         let vector = Vector::from_scalars(&DataType::Int64, &values.map(ScalarValue::Int64));
         let batch =
-            RowVector::new_with_rows(Arc::new(schema.clone()), vec![Arc::new(vector.unwrap())], 3)
-                .unwrap();
+            RowVector::new_with_rows(Arc::new(schema.clone()), vec![vector.unwrap()], 3).unwrap();
         let path = dir.path().join(format!("part-{file}.parquet"));
         goose_io::write_parquet_file(&path, &schema, &[batch], 2).unwrap();
         paths.push(path);

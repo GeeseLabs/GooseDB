@@ -707,8 +707,8 @@ fn region_batch(schema: &Schema, region: &str, ids: Range<i64>) -> RowVector {
     RowVector::new(
         Arc::new(schema.clone()),
         vec![
-            Arc::new(Vector::from_scalars(&DataType::Utf8, &regions).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Int64, &ids).unwrap()),
+            Vector::from_scalars(&DataType::Utf8, &regions).unwrap(),
+            Vector::from_scalars(&DataType::Int64, &ids).unwrap(),
         ],
     )
     .unwrap()

@@ -92,7 +92,7 @@ fn manifest_nan_counts_preserve_matching_files() {
         let dir = tempfile::tempdir().unwrap();
         let values = [1.0, 2.0, 1.0, last].map(ScalarValue::Float64);
         let column = Vector::from_scalars(&dt, &values).unwrap();
-        let batch = RowVector::new(Arc::new(schema.clone()), vec![Arc::new(column)]).unwrap();
+        let batch = RowVector::new(Arc::new(schema.clone()), vec![column]).unwrap();
         IcebergTableWriter::write_table(dir.path(), &schema, &[batch], None, 2, &[]).unwrap();
         let table = IcebergTableSource::open("t", dir.path(), None).unwrap();
         let files = table.try_data_files().unwrap();
@@ -112,7 +112,7 @@ fn day_int_and_date_manifests_share_bounds_and_delete_keys() {
     let batch = |days: &[i32]| {
         let values: Vec<_> = days.iter().copied().map(ScalarValue::Date32).collect();
         let column = Vector::from_scalars(&DataType::Date32, &values).unwrap();
-        RowVector::new(Arc::new(schema.clone()), vec![Arc::new(column)]).unwrap()
+        RowVector::new(Arc::new(schema.clone()), vec![column]).unwrap()
     };
     let part = PartitionConfig {
         source_col: "d".into(),
@@ -227,23 +227,19 @@ fn manifest_list_pruning_lazy_deletes_and_cached_footers() {
         RowVector::new(
             Arc::new(schema.clone()),
             vec![
-                Arc::new(
-                    Vector::from_scalars(
-                        &DataType::Int64,
-                        &ids.iter()
-                            .copied()
-                            .map(ScalarValue::Int64)
-                            .collect::<Vec<_>>(),
-                    )
-                    .unwrap(),
-                ),
-                Arc::new(
-                    Vector::from_scalars(
-                        &DataType::Utf8,
-                        &vec![ScalarValue::Utf8(region.to_owned()); ids.len()],
-                    )
-                    .unwrap(),
-                ),
+                Vector::from_scalars(
+                    &DataType::Int64,
+                    &ids.iter()
+                        .copied()
+                        .map(ScalarValue::Int64)
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap(),
+                Vector::from_scalars(
+                    &DataType::Utf8,
+                    &vec![ScalarValue::Utf8(region.to_owned()); ids.len()],
+                )
+                .unwrap(),
             ],
         )
         .unwrap()
@@ -519,11 +515,8 @@ fn legacy_calendar_year_partition_bound_does_not_falsely_prune_manifest() {
     let batch = RowVector::new(
         Arc::new(schema.clone()),
         vec![
-            Arc::new(Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(7)]).unwrap()),
-            Arc::new(
-                Vector::from_scalars(&DataType::Date32, &[ScalarValue::Date32(target_day)])
-                    .unwrap(),
-            ),
+            Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(7)]).unwrap(),
+            Vector::from_scalars(&DataType::Date32, &[ScalarValue::Date32(target_day)]).unwrap(),
         ],
     )
     .unwrap();
@@ -623,7 +616,7 @@ fn page_candidates_keep_physical_offsets_for_identity_and_reordered_files() {
                 .collect::<Vec<_>>(),
         )
         .unwrap();
-        let batch = RowVector::new(Arc::new(schema.clone()), vec![Arc::new(column)]).unwrap();
+        let batch = RowVector::new(Arc::new(schema.clone()), vec![column]).unwrap();
         IcebergTableWriter::write_table_v3(&dir, &schema, &[batch], None, 1024, &[(0, vec![25])])
             .unwrap();
         let extra = if reordered {
@@ -688,9 +681,7 @@ fn surviving_groups_bound_split_size_and_preserve_delete_positions() {
     let values: Vec<_> = (0..72).map(ScalarValue::Int64).collect();
     let batch = RowVector::new(
         Arc::new(schema.clone()),
-        vec![Arc::new(
-            Vector::from_scalars(&DataType::Int64, &values).unwrap(),
-        )],
+        vec![Vector::from_scalars(&DataType::Int64, &values).unwrap()],
     )
     .unwrap();
     IcebergTableWriter::write_table_v3(&dir, &schema, &[batch], None, 12, &[(0, vec![26])])
@@ -770,9 +761,9 @@ fn estimate_sources() -> (tempfile::TempDir, ParquetTableSource, IcebergTableSou
     let mut unique: Vec<_> = (0..2048).map(ScalarValue::Int64).collect();
     unique[1] = ScalarValue::Null(DataType::Int64);
     let columns = vec![
-        Arc::new(Vector::from_scalars(&DataType::Int64, &ids).unwrap()),
-        Arc::new(Vector::from_scalars(&DataType::Utf8, &payload).unwrap()),
-        Arc::new(Vector::from_scalars(&DataType::Int64, &unique).unwrap()),
+        Vector::from_scalars(&DataType::Int64, &ids).unwrap(),
+        Vector::from_scalars(&DataType::Utf8, &payload).unwrap(),
+        Vector::from_scalars(&DataType::Int64, &unique).unwrap(),
     ];
     let batch = RowVector::new(Arc::new(schema.clone()), columns).unwrap();
     IcebergTableWriter::write_table(dir.path(), &schema, &[batch], None, 1024, &[]).unwrap();
@@ -845,7 +836,7 @@ fn parquet_tail_preserves_unread_rows_bounds_and_deletes() {
         }
         let schema = Schema::new(fields);
         let values = (0..128).map(ScalarValue::Int64).collect::<Vec<_>>();
-        let ids = Arc::new(Vector::from_scalars(&DataType::Int64, &values).unwrap());
+        let ids = Vector::from_scalars(&DataType::Int64, &values).unwrap();
         let batch = RowVector::new(Arc::new(schema.clone()), vec![ids; schema.len()]).unwrap();
         IcebergTableWriter::write_table(
             dir.path(),
@@ -1194,7 +1185,7 @@ fn nested_leaf_sizes_require_complete_metrics_for_each_file_schema() {
     let schema = Schema::new(vec![Field::new("bytes", DataType::Binary, false)]);
     let values = [ScalarValue::Binary(vec![1, 2, 3])];
     let column = Vector::from_scalars(&DataType::Binary, &values).unwrap();
-    let batch = RowVector::new(Arc::new(schema.clone()), vec![Arc::new(column)]).unwrap();
+    let batch = RowVector::new(Arc::new(schema.clone()), vec![column]).unwrap();
     IcebergTableWriter::write_table(dir.path(), &schema, &[batch], None, 1024, &[]).unwrap();
     let mut metadata = crate::IcebergTableMetadata::load_from_table_dir(dir.path()).unwrap();
     let mut evolved = metadata.schemas[0].clone();
@@ -1386,8 +1377,8 @@ fn manifest_file_sizes_open_data_footers_without_size_probes() {
     let batch = RowVector::new(
         Arc::new(schema.clone()),
         vec![
-            Arc::new(Vector::from_scalars(&DataType::Int64, &ids).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Utf8, &regions).unwrap()),
+            Vector::from_scalars(&DataType::Int64, &ids).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &regions).unwrap(),
         ],
     )
     .unwrap();
@@ -1532,8 +1523,8 @@ fn staged_interleaved_iceberg_planning_overlaps_manifests_footers_and_reuses_tai
         RowVector::new(
             Arc::new(schema.clone()),
             vec![
-                Arc::new(Vector::from_scalars(&DataType::Int64, &ids).unwrap()),
-                Arc::new(Vector::from_scalars(&DataType::Utf8, &regions).unwrap()),
+                Vector::from_scalars(&DataType::Int64, &ids).unwrap(),
+                Vector::from_scalars(&DataType::Utf8, &regions).unwrap(),
             ],
         )
         .unwrap()
@@ -1696,9 +1687,7 @@ fn repeated_text_key_deletes_filter_parquet_and_goose_morsels() {
     let batch = |values: &[ScalarValue]| {
         RowVector::new(
             Arc::new(schema.clone()),
-            vec![Arc::new(
-                Vector::from_scalars(&DataType::Utf8, values).unwrap(),
-            )],
+            vec![Vector::from_scalars(&DataType::Utf8, values).unwrap()],
         )
         .unwrap()
     };
@@ -1781,7 +1770,7 @@ fn write_integers(values: &[i32], partition: Option<PartitionConfig>) -> tempfil
     let schema = Schema::new(vec![Field::new("x", DataType::Int32, true)]);
     let values: Vec<_> = values.iter().copied().map(ScalarValue::Int32).collect();
     let column = Vector::from_scalars(&DataType::Int32, &values).unwrap();
-    let batch = RowVector::new(Arc::new(schema.clone()), vec![Arc::new(column)]).unwrap();
+    let batch = RowVector::new(Arc::new(schema.clone()), vec![column]).unwrap();
     IcebergTableWriter::write_table(dir.path(), &schema, &[batch], partition, 1024, &[]).unwrap();
     dir
 }
@@ -2049,7 +2038,7 @@ fn append_preserves_unknown_delete_totals_for_inherited_mixed_manifest() {
     let schema = &table.schema;
     let mut writer = DriverSinkWriter::new(config.clone(), schema.clone(), stage, 0, 0).unwrap();
     let column = Vector::from_scalars(&DataType::Int32, &[ScalarValue::Int32(11)]).unwrap();
-    let batch = RowVector::new(Arc::new(schema.clone()), vec![Arc::new(column)]).unwrap();
+    let batch = RowVector::new(Arc::new(schema.clone()), vec![column]).unwrap();
     writer.write_batch(&batch).unwrap();
     commit_sink(&config, schema, vec![writer.finish().unwrap()]).unwrap();
 
@@ -2076,7 +2065,7 @@ fn snapshot_with_position_delete() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let schema = Schema::new(vec![Field::new("x", DataType::Int32, true)]);
     let column = Vector::from_scalars(&DataType::Int32, &[ScalarValue::Int32(7)]).unwrap();
-    let batch = RowVector::new(Arc::new(schema.clone()), vec![Arc::new(column)]).unwrap();
+    let batch = RowVector::new(Arc::new(schema.clone()), vec![column]).unwrap();
     IcebergTableWriter::write_table(dir.path(), &schema, &[batch], None, 1024, &[(0, vec![0])])
         .unwrap();
     dir

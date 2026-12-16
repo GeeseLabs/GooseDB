@@ -323,9 +323,9 @@ fn build_memory_table(idx: usize, spec: &TableSpec) -> (String, Schema, Arc<dyn 
         let batch = RowVector::new(
             Arc::new(schema.clone()),
             vec![
-                Arc::new(Vector::from_scalars(&key_ty, &k_vals).unwrap()),
-                Arc::new(Vector::from_scalars(&DataType::Int64, &g_vals).unwrap()),
-                Arc::new(Vector::from_scalars(&DataType::Int64, &v_vals).unwrap()),
+                Vector::from_scalars(&key_ty, &k_vals).unwrap(),
+                Vector::from_scalars(&DataType::Int64, &g_vals).unwrap(),
+                Vector::from_scalars(&DataType::Int64, &v_vals).unwrap(),
             ],
         )
         .unwrap();
@@ -1001,9 +1001,9 @@ fn composite_key_logical_reorder_matches_physical_colocation_and_parity() {
                 let batch = RowVector::new(
                     Arc::new(schema.clone()),
                     vec![
-                        Arc::new(Vector::from_scalars(&DataType::Int64, &k1).unwrap()),
-                        Arc::new(Vector::from_scalars(&DataType::Int64, &k2).unwrap()),
-                        Arc::new(Vector::from_scalars(&DataType::Int64, &v).unwrap()),
+                        Vector::from_scalars(&DataType::Int64, &k1).unwrap(),
+                        Vector::from_scalars(&DataType::Int64, &k2).unwrap(),
+                        Vector::from_scalars(&DataType::Int64, &v).unwrap(),
                     ],
                 )
                 .unwrap();
@@ -1141,9 +1141,9 @@ fn left_semi_anti_probe_distribution_and_multitable_reorder_parity() {
                 let batch = RowVector::new(
                     Arc::new(schema.clone()),
                     vec![
-                        Arc::new(Vector::from_scalars(&DataType::Int64, &k1).unwrap()),
-                        Arc::new(Vector::from_scalars(&DataType::Int64, &k2).unwrap()),
-                        Arc::new(Vector::from_scalars(&DataType::Int64, &v).unwrap()),
+                        Vector::from_scalars(&DataType::Int64, &k1).unwrap(),
+                        Vector::from_scalars(&DataType::Int64, &k2).unwrap(),
+                        Vector::from_scalars(&DataType::Int64, &v).unwrap(),
                     ],
                 )
                 .unwrap();

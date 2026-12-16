@@ -943,14 +943,14 @@ mod tests {
                 RowVector::new(
                     schema.clone(),
                     vec![
-                        Arc::new(Vector::Flat(FlatVector::Int64 {
+                        Vector::Flat(FlatVector::Int64 {
                             values: (start as i64..end as i64).collect::<Vec<_>>().into(),
                             nulls: None,
-                        })),
-                        Arc::new(Vector::Flat(FlatVector::Float64 {
+                        }),
+                        Vector::Flat(FlatVector::Float64 {
                             values: (start..end).map(value).collect::<Vec<_>>().into(),
                             nulls: None,
-                        })),
+                        }),
                     ],
                 )
                 .unwrap()

@@ -232,7 +232,7 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
         let data = RowVector::new(
             schema,
-            vec![Arc::new(Vector::new_constant(ScalarValue::Int64(3), 128))],
+            vec![Vector::new_constant(ScalarValue::Int64(3), 128)],
         )
         .unwrap();
         let bytes = goose_vector::encode_row_vector_chunk(&[data.slice(0, 0), data]);
@@ -262,11 +262,9 @@ mod tests {
                 MemoryPool::new(1 << 20),
             );
             let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
-            let batch = RowVector::new(
-                schema,
-                vec![Arc::new(Vector::new_constant(ScalarValue::Int64(7), 1))],
-            )
-            .unwrap();
+            let batch =
+                RowVector::new(schema, vec![Vector::new_constant(ScalarValue::Int64(7), 1)])
+                    .unwrap();
             let error = sink(batch).unwrap_err();
             assert_eq!(error.code, goose_ir::ErrorCode::DataCorruption);
             assert!(
@@ -304,7 +302,7 @@ mod tests {
             let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
             let batch = RowVector::new(
                 schema,
-                vec![Arc::new(Vector::new_constant(ScalarValue::Int64(7), 32))],
+                vec![Vector::new_constant(ScalarValue::Int64(7), 32)],
             )
             .unwrap();
             let send = sender(ResultChannel::Tcp(worker), flag, MemoryPool::new(1 << 20));

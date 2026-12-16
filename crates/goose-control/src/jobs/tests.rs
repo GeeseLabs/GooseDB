@@ -501,9 +501,7 @@ fn register_int_table(
         .map(|chunk| {
             RowVector::new(
                 Arc::new(schema.clone()),
-                vec![Arc::new(
-                    Vector::from_scalars(&DataType::Int64, chunk).unwrap(),
-                )],
+                vec![Vector::from_scalars(&DataType::Int64, chunk).unwrap()],
             )
             .unwrap()
         })
@@ -772,8 +770,7 @@ fn source_versions_resolve_without_holding_the_shared_job_lock() {
         &[goose_ir::ScalarValue::Int64(7)],
     )
     .unwrap();
-    let batch =
-        goose_vector::RowVector::new(Arc::new(schema.clone()), vec![Arc::new(column)]).unwrap();
+    let batch = goose_vector::RowVector::new(Arc::new(schema.clone()), vec![column]).unwrap();
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
     let control = ControlPlane::new(Default::default());

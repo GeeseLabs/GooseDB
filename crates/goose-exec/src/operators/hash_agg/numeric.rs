@@ -18,7 +18,6 @@ mod variance;
 mod wide_decimal;
 
 use std::ops::Range;
-use std::sync::Arc;
 
 use goose_ir::AggFunc;
 use goose_ir::DataType;
@@ -763,7 +762,7 @@ impl NumericAcc {
 
     pub(super) fn merge_partials(
         &mut self,
-        cols: &[Arc<Vector>],
+        cols: &[Vector],
         rows: impl Iterator<Item = (usize, usize)>,
     ) -> exn::Result<usize, ExecError> {
         enum FlatOrOwned<'a> {
@@ -779,7 +778,7 @@ impl NumericAcc {
             }
         }
         let flat = |i: usize| -> Result<FlatOrOwned<'_>, ExecError> {
-            match cols.get(i).map(Arc::as_ref) {
+            match cols.get(i) {
                 Some(Vector::Flat(f)) => Ok(FlatOrOwned::Borrowed(f)),
                 Some(Vector::Constant(c)) => {
                     Ok(FlatOrOwned::Owned(Vector::Constant(c.clone()).to_flat()))
@@ -809,7 +808,7 @@ impl NumericAcc {
         type Int64Col<'a> = PartialCol<'a, i64>;
         let dec128_col =
             |i: usize, err_msg: &'static str| -> exn::Result<Dec128Col<'_>, ExecError> {
-                match cols.get(i).map(Arc::as_ref) {
+                match cols.get(i) {
                     Some(Vector::Flat(FlatVector::Decimal128 { values, nulls, .. })) => {
                         Ok(Dec128Col::Flat {
                             values: values.as_slice(),
@@ -828,7 +827,7 @@ impl NumericAcc {
                 }
             };
         let int64_col = |i: usize, err_msg: &'static str| -> exn::Result<Int64Col<'_>, ExecError> {
-            match cols.get(i).map(Arc::as_ref) {
+            match cols.get(i) {
                 Some(Vector::Flat(FlatVector::Int64 { values, nulls })) => Ok(Int64Col::Flat {
                     values: values.as_slice(),
                     nulls: nulls.as_ref(),
@@ -1065,7 +1064,7 @@ impl NumericAcc {
         range: Range<usize>,
         spec: &AggSpec,
         mode: HashAggMode,
-    ) -> exn::Result<Vec<Arc<Vector>>, ExecError> {
+    ) -> exn::Result<Vec<Vector>, ExecError> {
         fn validity(valid: impl ExactSizeIterator<Item = bool>) -> Option<Bitmap> {
             let mut bits = MutableBitmap::with_capacity(valid.len());
             let mut all = true;
@@ -1076,36 +1075,33 @@ impl NumericAcc {
             (!all).then(|| bits.freeze())
         }
         let dec = |vals: &[i128], precision, scale, nulls| {
-            Arc::new(Vector::Flat(FlatVector::Decimal128 {
+            Vector::Flat(FlatVector::Decimal128 {
                 values: AlignedBuffer::from_slice(vals),
                 precision,
                 scale,
                 nulls,
-            }))
+            })
         };
         let doubles = |vals: &[f64], nulls| {
-            Arc::new(Vector::Flat(FlatVector::Float64 {
+            Vector::Flat(FlatVector::Float64 {
                 values: AlignedBuffer::from_slice(vals),
                 nulls,
-            }))
+            })
         };
         let count_col = |vals: &[u64]| {
             if let Some(&first) = vals.first()
                 && vals[1..].iter().all(|&n| n == first)
             {
-                return Arc::new(Vector::new_constant(
-                    ScalarValue::Int64(first as i64),
-                    vals.len(),
-                ));
+                return Vector::new_constant(ScalarValue::Int64(first as i64), vals.len());
             }
             let mut out = goose_vector::MutableBuffer::with_capacity(vals.len());
             for &n in vals {
                 out.push(n as i64);
             }
-            Arc::new(Vector::Flat(FlatVector::Int64 {
+            Vector::Flat(FlatVector::Int64 {
                 values: out.freeze(),
                 nulls: None,
-            }))
+            })
         };
         Ok(match self {
             Self::DecimalSum { sums, flags } => {
@@ -1159,28 +1155,25 @@ impl NumericAcc {
                     lows.push(lo);
                     any_high |= hi != 0;
                 }
-                let low = Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                let low = Vector::Flat(FlatVector::Decimal128 {
                     values: lows.freeze(),
                     precision: 38,
                     scale: *scale,
                     nulls: None,
-                }));
+                });
                 let high = if !any_high && !slice.is_empty() {
-                    Arc::new(Vector::new_constant(
-                        ScalarValue::Decimal128(0, 38, 0),
-                        slice.len(),
-                    ))
+                    Vector::new_constant(ScalarValue::Decimal128(0, 38, 0), slice.len())
                 } else {
                     let mut highs = goose_vector::MutableBuffer::with_capacity(slice.len());
                     for t in slice {
                         highs.push(t.parts().1);
                     }
-                    Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                    Vector::Flat(FlatVector::Decimal128 {
                         values: highs.freeze(),
                         precision: 38,
                         scale: 0,
                         nulls: None,
-                    }))
+                    })
                 };
                 let count = count_col(&counts[range]);
                 if *sum {
@@ -1239,22 +1232,22 @@ impl NumericAcc {
                     }
                 }
                 let high = if let Some(hi) = first_hi.filter(|_| same_hi) {
-                    Arc::new(Vector::new_constant(ScalarValue::Int64(hi), slice.len()))
+                    Vector::new_constant(ScalarValue::Int64(hi), slice.len())
                 } else {
                     let mut highs = goose_vector::MutableBuffer::with_capacity(slice.len());
                     for &sum in slice {
                         highs.push((sum >> 64) as i64);
                     }
-                    Arc::new(Vector::Flat(FlatVector::Int64 {
+                    Vector::Flat(FlatVector::Int64 {
                         values: highs.freeze(),
                         nulls: None,
-                    }))
+                    })
                 };
                 vec![
-                    Arc::new(Vector::Flat(FlatVector::Int64 {
+                    Vector::Flat(FlatVector::Int64 {
                         values: lows.freeze(),
                         nulls: None,
-                    })),
+                    }),
                     high,
                     count_col(&counts[range]),
                 ]
@@ -1297,10 +1290,10 @@ impl NumericAcc {
                 m2s,
             } if mode == HashAggMode::Partial => vec![
                 count_col(&counts[range.clone()]),
-                Arc::new(Vector::Flat(FlatVector::Int64 {
+                Vector::Flat(FlatVector::Int64 {
                     values: AlignedBuffer::from_slice(&origins[range.clone()]),
                     nulls: None,
-                })),
+                }),
                 doubles(&means[range.clone()], None),
                 doubles(&m2s[range], None),
             ],

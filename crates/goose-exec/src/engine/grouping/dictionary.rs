@@ -77,12 +77,12 @@ pub(in crate::engine) struct GroupDictionary {
     pub group_slot: usize,
     pub code_type: DataType,
     pub description: String,
-    labels: Arc<Vector>,
+    labels: Vector,
     _reservation: MemoryReservation,
 }
 
 impl GroupDictionary {
-    pub(crate) fn labels(&self) -> &Arc<Vector> {
+    pub(crate) fn labels(&self) -> &Vector {
         &self.labels
     }
 }
@@ -418,7 +418,7 @@ pub(super) fn prepare(
             ctx.config.num_drivers,
             candidates
                 .iter()
-                .map(|c| table.build_batch.columns[c.packed].as_ref()),
+                .map(|c| &table.build_batch.columns[c.packed]),
         ) {
             candidates
                 .iter()
@@ -469,7 +469,7 @@ pub(super) fn prepare(
                 continue;
             };
             let code_type = encoded.code_type;
-            table.build_batch.columns[cand.packed] = Arc::new(encoded.codes);
+            table.build_batch.columns[cand.packed] = encoded.codes;
             Arc::make_mut(&mut table.build_batch.schema).fields[cand.packed].data_type =
                 code_type.clone();
             Arc::make_mut(output_schema).fields[cand.join_slot].data_type = code_type.clone();
@@ -507,7 +507,7 @@ pub(super) fn prepare(
                     encoded.labels.len(),
                     cand.estimate,
                 ),
-                labels: Arc::new(encoded.labels),
+                labels: encoded.labels,
                 _reservation: encoded.reservation,
             });
         }

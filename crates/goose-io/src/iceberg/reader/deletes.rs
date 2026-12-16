@@ -367,7 +367,7 @@ impl BoundEqualityDelete {
 
     pub(super) fn filter(
         &self,
-        columns: &[Arc<Vector>],
+        columns: &[Vector],
         rows: usize,
         selection: &mut Option<SelectivityVector>,
     ) -> bool {

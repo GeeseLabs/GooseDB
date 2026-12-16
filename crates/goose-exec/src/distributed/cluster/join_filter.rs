@@ -752,7 +752,7 @@ mod tests {
             ScalarValue::Int64(2),
             ScalarValue::Decimal128(3, 8, 2),
         ]
-        .map(|v| Arc::new(Vector::new_constant(v, 128)))
+        .map(|v| Vector::new_constant(v, 128))
         .to_vec();
         let batch = RowVector::new(Arc::new(raw.clone()), cols).unwrap();
         let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([(

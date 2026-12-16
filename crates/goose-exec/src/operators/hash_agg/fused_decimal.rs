@@ -108,7 +108,7 @@ impl ColKey {
             (idx, narrow_scale)
         };
         let rows = batch.num_rows;
-        match batch.columns.get(idx)?.as_ref() {
+        match batch.columns.get(idx)? {
             Vector::Flat(FlatVector::Decimal128 {
                 values,
                 precision: p @ 1..=38,
@@ -1035,13 +1035,13 @@ mod tests {
     use crate::operators::hash_agg::HashAggMode;
     use crate::operators::hash_agg::filtered;
 
-    fn dec_vec(values: Vec<i128>, precision: u8, scale: i8, nulls: Option<Bitmap>) -> Arc<Vector> {
-        Arc::new(Vector::Flat(FlatVector::Decimal128 {
+    fn dec_vec(values: Vec<i128>, precision: u8, scale: i8, nulls: Option<Bitmap>) -> Vector {
+        Vector::Flat(FlatVector::Decimal128 {
             values: values.into(),
             precision,
             scale,
             nulls,
-        }))
+        })
     }
 
     fn q01_schema() -> Arc<Schema> {
@@ -1412,14 +1412,14 @@ mod tests {
 
     /// Encode `DECIMAL(15, 2)` coefficients. A dictionary gets an extra entry that
     /// no row references and that no fused bound admits.
-    fn encode(values: &[i128], enc: Enc) -> Arc<Vector> {
+    fn encode(values: &[i128], enc: Enc) -> Vector {
         let narrow = |v: &[i128]| -> Vec<i64> { v.iter().map(|&x| x as i64).collect() };
         match enc {
             Enc::Dense128 => dec_vec(values.to_vec(), 15, 2, None),
-            Enc::Dense64 => Arc::new(Vector::Flat(FlatVector::Int64 {
+            Enc::Dense64 => Vector::Flat(FlatVector::Int64 {
                 values: narrow(values).into(),
                 nulls: None,
-            })),
+            }),
             Enc::Dict128 | Enc::Dict64 => {
                 let mut entries = values.to_vec();
                 entries.sort_unstable();
@@ -1445,11 +1445,11 @@ mod tests {
                 };
                 // Entry 0 is the unreferenced one.
                 let codes: Vec<u32> = codes.into_iter().map(|c| c + 1).collect();
-                Arc::new(Vector::Dictionary(DictionaryVector {
+                Vector::Dictionary(DictionaryVector {
                     indices: codes.into(),
                     values: Arc::new(inner.to_flat()),
                     nulls: None,
-                }))
+                })
             }
         }
     }
@@ -1611,8 +1611,7 @@ mod tests {
                 .collect(),
         )
         .unwrap();
-        let broadcast =
-            |value: ScalarValue| Arc::new(Vector::Constant(ConstantVector::new(value, n)));
+        let broadcast = |value: ScalarValue| Vector::Constant(ConstantVector::new(value, n));
         let encoded = RowVector::new(
             schema.clone(),
             vec![
@@ -1635,7 +1634,7 @@ mod tests {
         let plan = FusedDecimalPlan::compile(&specs).unwrap();
         let n = 64usize;
         let [q, ep, d, t] = q01_columns(n);
-        let attempt = |cols: Vec<Arc<Vector>>| {
+        let attempt = |cols: Vec<Vector>| {
             let batch = RowVector::new(schema.clone(), cols).unwrap();
             let mut acc = ColumnarAccs::new(specs.clone());
             acc.push_group();
@@ -1678,22 +1677,22 @@ mod tests {
             ScalarValue::Decimal128(1 << 70, 38, 2),
         ] {
             let mut cols = base();
-            cols[3] = Arc::new(Vector::Constant(ConstantVector::new(value, n)));
+            cols[3] = Vector::Constant(ConstantVector::new(value, n));
             assert!(!attempt(cols));
         }
 
         // NULL dictionary rows and a 64-bit column whose field is not a narrow
         // decimal are not read.
         let mut cols = base();
-        let Vector::Dictionary(dict) = cols[2].as_ref() else {
+        let Vector::Dictionary(dict) = &cols[2] else {
             unreachable!()
         };
         let mut nulls = vec![true; n];
         nulls[3] = false;
-        cols[2] = Arc::new(Vector::Dictionary(DictionaryVector {
+        cols[2] = Vector::Dictionary(DictionaryVector {
             nulls: Some(Bitmap::from_bools(&nulls)),
             ..dict.clone()
-        }));
+        });
         assert!(!attempt(cols));
         let wide_schema = Arc::new(Schema::new(vec![
             Field::new("q", DataType::Decimal(15, 2), true),

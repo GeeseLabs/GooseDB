@@ -188,13 +188,9 @@ pub fn generate_or_load_blindspot_dataset(
     let dim_batch = RowVector::new_with_rows(
         Arc::new(dim_schema.clone()),
         vec![
-            Arc::new(
-                Vector::from_scalars(&DataType::Int64, &d_k).map_err(BenchError::from_vector)?,
-            ),
-            Arc::new(Vector::from_scalars(&DataType::Utf8, &d_g).map_err(BenchError::from_vector)?),
-            Arc::new(
-                Vector::from_scalars(&DataType::Float64, &d_w).map_err(BenchError::from_vector)?,
-            ),
+            Vector::from_scalars(&DataType::Int64, &d_k).map_err(BenchError::from_vector)?,
+            Vector::from_scalars(&DataType::Utf8, &d_g).map_err(BenchError::from_vector)?,
+            Vector::from_scalars(&DataType::Float64, &d_w).map_err(BenchError::from_vector)?,
         ],
         key_domain,
     )
@@ -228,15 +224,9 @@ pub fn generate_or_load_blindspot_dataset(
     let dup_batch = RowVector::new_with_rows(
         Arc::new(dup_schema.clone()),
         vec![
-            Arc::new(
-                Vector::from_scalars(&DataType::Int64, &dd_k).map_err(BenchError::from_vector)?,
-            ),
-            Arc::new(
-                Vector::from_scalars(&DataType::Utf8, &dd_t).map_err(BenchError::from_vector)?,
-            ),
-            Arc::new(
-                Vector::from_scalars(&DataType::Float64, &dd_v).map_err(BenchError::from_vector)?,
-            ),
+            Vector::from_scalars(&DataType::Int64, &dd_k).map_err(BenchError::from_vector)?,
+            Vector::from_scalars(&DataType::Utf8, &dd_t).map_err(BenchError::from_vector)?,
+            Vector::from_scalars(&DataType::Float64, &dd_v).map_err(BenchError::from_vector)?,
         ],
         dup_rows,
     )
@@ -276,17 +266,10 @@ pub fn generate_or_load_blindspot_dataset(
     let quotes_batch = RowVector::new_with_rows(
         Arc::new(quotes_schema.clone()),
         vec![
-            Arc::new(
-                Vector::from_scalars(&DataType::Int64, &q_sym).map_err(BenchError::from_vector)?,
-            ),
-            Arc::new(
-                Vector::from_scalars(&DataType::TimestampMicros, &q_ts)
-                    .map_err(BenchError::from_vector)?,
-            ),
-            Arc::new(
-                Vector::from_scalars(&DataType::Float64, &q_bid)
-                    .map_err(BenchError::from_vector)?,
-            ),
+            Vector::from_scalars(&DataType::Int64, &q_sym).map_err(BenchError::from_vector)?,
+            Vector::from_scalars(&DataType::TimestampMicros, &q_ts)
+                .map_err(BenchError::from_vector)?,
+            Vector::from_scalars(&DataType::Float64, &q_bid).map_err(BenchError::from_vector)?,
         ],
         quote_rows,
     )
@@ -313,16 +296,10 @@ pub fn generate_or_load_blindspot_dataset(
     let trades_batch = RowVector::new_with_rows(
         Arc::new(trades_schema.clone()),
         vec![
-            Arc::new(
-                Vector::from_scalars(&DataType::Int64, &t_sym).map_err(BenchError::from_vector)?,
-            ),
-            Arc::new(
-                Vector::from_scalars(&DataType::TimestampMicros, &t_ts)
-                    .map_err(BenchError::from_vector)?,
-            ),
-            Arc::new(
-                Vector::from_scalars(&DataType::Int64, &t_qty).map_err(BenchError::from_vector)?,
-            ),
+            Vector::from_scalars(&DataType::Int64, &t_sym).map_err(BenchError::from_vector)?,
+            Vector::from_scalars(&DataType::TimestampMicros, &t_ts)
+                .map_err(BenchError::from_vector)?,
+            Vector::from_scalars(&DataType::Int64, &t_qty).map_err(BenchError::from_vector)?,
         ],
         trade_rows,
     )
@@ -360,18 +337,12 @@ pub fn generate_or_load_blindspot_dataset(
     let win_batch = RowVector::new_with_rows(
         Arc::new(win_schema.clone()),
         vec![
-            Arc::new(
-                Vector::from_scalars(&DataType::Int64, &w_b).map_err(BenchError::from_vector)?,
-            ),
-            Arc::new(
-                Vector::from_scalars(&DataType::TimestampMicros, &w_s)
-                    .map_err(BenchError::from_vector)?,
-            ),
-            Arc::new(
-                Vector::from_scalars(&DataType::TimestampMicros, &w_e)
-                    .map_err(BenchError::from_vector)?,
-            ),
-            Arc::new(Vector::from_scalars(&DataType::Utf8, &w_l).map_err(BenchError::from_vector)?),
+            Vector::from_scalars(&DataType::Int64, &w_b).map_err(BenchError::from_vector)?,
+            Vector::from_scalars(&DataType::TimestampMicros, &w_s)
+                .map_err(BenchError::from_vector)?,
+            Vector::from_scalars(&DataType::TimestampMicros, &w_e)
+                .map_err(BenchError::from_vector)?,
+            Vector::from_scalars(&DataType::Utf8, &w_l).map_err(BenchError::from_vector)?,
         ],
         win_rows,
     )
@@ -504,62 +475,22 @@ pub fn generate_or_load_blindspot_dataset(
         let batch = RowVector::new_with_rows(
             Arc::new(events_schema.clone()),
             vec![
-                Arc::new(
-                    Vector::from_scalars(&DataType::Int64, &c_rid)
-                        .map_err(BenchError::from_vector)?,
-                ),
-                Arc::new(
-                    Vector::from_scalars(&DataType::Int64, &c_uni)
-                        .map_err(BenchError::from_vector)?,
-                ),
-                Arc::new(
-                    Vector::from_scalars(&DataType::Int64, &c_z08)
-                        .map_err(BenchError::from_vector)?,
-                ),
-                Arc::new(
-                    Vector::from_scalars(&DataType::Int64, &c_z12)
-                        .map_err(BenchError::from_vector)?,
-                ),
-                Arc::new(
-                    Vector::from_scalars(&DataType::Int64, &c_z15)
-                        .map_err(BenchError::from_vector)?,
-                ),
-                Arc::new(
-                    Vector::from_scalars(&DataType::Int64, &c_z20)
-                        .map_err(BenchError::from_vector)?,
-                ),
-                Arc::new(
-                    Vector::from_scalars(&DataType::Int64, &c_nul)
-                        .map_err(BenchError::from_vector)?,
-                ),
-                Arc::new(
-                    Vector::from_scalars(&DataType::Utf8, &c_str)
-                        .map_err(BenchError::from_vector)?,
-                ),
-                Arc::new(
-                    Vector::from_scalars(&DataType::TimestampMicros, &c_ts)
-                        .map_err(BenchError::from_vector)?,
-                ),
-                Arc::new(
-                    Vector::from_scalars(&DataType::Utf8, &c_tst)
-                        .map_err(BenchError::from_vector)?,
-                ),
-                Arc::new(
-                    Vector::from_scalars(&DataType::Float64, &c_amt)
-                        .map_err(BenchError::from_vector)?,
-                ),
-                Arc::new(
-                    Vector::from_scalars(&DataType::Int64, &c_scr)
-                        .map_err(BenchError::from_vector)?,
-                ),
-                Arc::new(
-                    Vector::from_scalars(&DataType::Utf8, &c_tag)
-                        .map_err(BenchError::from_vector)?,
-                ),
-                Arc::new(
-                    Vector::from_scalars(&DataType::Utf8, &c_jsn)
-                        .map_err(BenchError::from_vector)?,
-                ),
+                Vector::from_scalars(&DataType::Int64, &c_rid).map_err(BenchError::from_vector)?,
+                Vector::from_scalars(&DataType::Int64, &c_uni).map_err(BenchError::from_vector)?,
+                Vector::from_scalars(&DataType::Int64, &c_z08).map_err(BenchError::from_vector)?,
+                Vector::from_scalars(&DataType::Int64, &c_z12).map_err(BenchError::from_vector)?,
+                Vector::from_scalars(&DataType::Int64, &c_z15).map_err(BenchError::from_vector)?,
+                Vector::from_scalars(&DataType::Int64, &c_z20).map_err(BenchError::from_vector)?,
+                Vector::from_scalars(&DataType::Int64, &c_nul).map_err(BenchError::from_vector)?,
+                Vector::from_scalars(&DataType::Utf8, &c_str).map_err(BenchError::from_vector)?,
+                Vector::from_scalars(&DataType::TimestampMicros, &c_ts)
+                    .map_err(BenchError::from_vector)?,
+                Vector::from_scalars(&DataType::Utf8, &c_tst).map_err(BenchError::from_vector)?,
+                Vector::from_scalars(&DataType::Float64, &c_amt)
+                    .map_err(BenchError::from_vector)?,
+                Vector::from_scalars(&DataType::Int64, &c_scr).map_err(BenchError::from_vector)?,
+                Vector::from_scalars(&DataType::Utf8, &c_tag).map_err(BenchError::from_vector)?,
+                Vector::from_scalars(&DataType::Utf8, &c_jsn).map_err(BenchError::from_vector)?,
             ],
             take,
         )

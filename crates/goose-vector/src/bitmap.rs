@@ -303,6 +303,10 @@ impl Bitmap {
         Some(Self::from_raw_words(mb.freeze(), self.len))
     }
 
+    pub(crate) fn storage_parts(&self) -> (usize, usize) {
+        (self.words.as_ptr() as usize, self.bit_offset)
+    }
+
     pub fn from_raw_words(words: AlignedBuffer<u64>, len: usize) -> Self {
         Self {
             words,

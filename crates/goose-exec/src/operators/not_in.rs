@@ -70,7 +70,7 @@ impl Membership {
         } else {
             let column = batch.column(member_slot);
             let mut decode = MemoryReservation::new(memory_pool.clone(), "NOT IN build keys");
-            if !matches!(column.as_ref(), Vector::Flat(_)) {
+            if !matches!(column, Vector::Flat(_)) {
                 decode.try_grow(column.decoded_bytes())?;
             }
             let key = column.to_flat();
@@ -127,7 +127,7 @@ impl Membership {
                 let (index, _charge) = lookup.as_ref();
                 let n = batch.num_rows;
                 let column = batch.column(self.probe);
-                let decode = if matches!(column.as_ref(), Vector::Flat(_)) {
+                let decode = if matches!(column, Vector::Flat(_)) {
                     0
                 } else {
                     column.decoded_bytes()
@@ -173,10 +173,10 @@ impl Membership {
         }
         self.metrics.add_batches_out(1);
         self.metrics.add_rows_out(batch.active_rows() as u64);
-        batch.columns.push(Arc::new(Vector::new_constant(
+        batch.columns.push(Vector::new_constant(
             ScalarValue::Boolean(false),
             batch.num_rows,
-        )));
+        ));
         batch.schema = Arc::clone(&self.schema);
         Ok(Some(batch))
     }

@@ -41,7 +41,7 @@ pub(super) const WIDE_DECIMAL_RADIX: i128 = 10_000_000_000_000_000_000;
 pub(super) fn build_empty_pushed_agg_batch(
     plan: &GoosePushedAggPlan,
 ) -> Result<RowVector, IoError> {
-    let mut cols: Vec<Arc<Vector>> = Vec::with_capacity(plan.partial_schema.len());
+    let mut cols: Vec<Vector> = Vec::with_capacity(plan.partial_schema.len());
     for spec in &plan.aggs {
         append_agg_state_columns(&spec.state_kind, 0, None, &mut cols)?;
     }
@@ -53,50 +53,50 @@ fn append_agg_state_columns(
     state_kind: &ScanAggStateKind,
     non_null_count: u64,
     val_i128: Option<i128>,
-    cols: &mut Vec<Arc<Vector>>,
+    cols: &mut Vec<Vector>,
 ) -> Result<(), IoError> {
     match state_kind {
         ScanAggStateKind::CountI64 => {
-            cols.push(Arc::new(Vector::Flat(FlatVector::Int64 {
+            cols.push(Vector::Flat(FlatVector::Int64 {
                 values: AlignedBuffer::from_slice(&[non_null_count as i64]),
                 nulls: None,
-            })));
+            }));
         }
         ScanAggStateKind::SignedIntSum2 => {
             if non_null_count == 0 {
-                let null_i64 = Arc::new(Vector::new_null(DataType::Int64, 1));
-                cols.push(Arc::clone(&null_i64));
+                let null_i64 = Vector::new_null(DataType::Int64, 1);
+                cols.push(null_i64.clone());
                 cols.push(null_i64);
             } else {
                 let sum = val_i128.unwrap_or(0);
                 let lo = sum as i64;
                 let hi = (sum >> 64) as i64;
-                cols.push(Arc::new(Vector::Flat(FlatVector::Int64 {
+                cols.push(Vector::Flat(FlatVector::Int64 {
                     values: AlignedBuffer::from_slice(&[lo]),
                     nulls: None,
-                })));
-                cols.push(Arc::new(Vector::Flat(FlatVector::Int64 {
+                }));
+                cols.push(Vector::Flat(FlatVector::Int64 {
                     values: AlignedBuffer::from_slice(&[hi]),
                     nulls: None,
-                })));
+                }));
             }
         }
         ScanAggStateKind::DecimalSum1 { precision, scale } => {
             let dt = DataType::Decimal(*precision, *scale);
             if non_null_count == 0 {
-                cols.push(Arc::new(Vector::new_null(dt, 1)));
+                cols.push(Vector::new_null(dt, 1));
             } else {
                 let sum = val_i128.unwrap_or(0);
                 let limit = 10u128.pow(u32::from(*precision));
                 if sum.unsigned_abs() >= limit {
                     exn::bail!(IoError::overflow("Decimal SUM overflow"));
                 }
-                cols.push(Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                cols.push(Vector::Flat(FlatVector::Decimal128 {
                     values: AlignedBuffer::from_slice(&[sum]),
                     precision: *precision,
                     scale: *scale,
                     nulls: None,
-                })));
+                }));
             }
         }
         ScanAggStateKind::WideDecimalSum3 { scale } => {
@@ -110,26 +110,26 @@ fn append_agg_state_columns(
             } else {
                 (sum % WIDE_DECIMAL_RADIX, sum / WIDE_DECIMAL_RADIX)
             };
-            cols.push(Arc::new(Vector::Flat(FlatVector::Int64 {
+            cols.push(Vector::Flat(FlatVector::Int64 {
                 values: AlignedBuffer::from_slice(&[non_null_count as i64]),
                 nulls: None,
-            })));
-            cols.push(Arc::new(Vector::Flat(FlatVector::Decimal128 {
+            }));
+            cols.push(Vector::Flat(FlatVector::Decimal128 {
                 values: AlignedBuffer::from_slice(&[low]),
                 precision: 38,
                 scale: *scale,
                 nulls: None,
-            })));
-            cols.push(Arc::new(Vector::Flat(FlatVector::Decimal128 {
+            }));
+            cols.push(Vector::Flat(FlatVector::Decimal128 {
                 values: AlignedBuffer::from_slice(&[high]),
                 precision: 38,
                 scale: 0,
                 nulls: None,
-            })));
+            }));
         }
         ScanAggStateKind::MinMaxScalar { output_type } => {
             if non_null_count == 0 {
-                cols.push(Arc::new(Vector::new_null(output_type.clone(), 1)));
+                cols.push(Vector::new_null(output_type.clone(), 1));
             } else {
                 let v = val_i128.unwrap_or(0);
                 let scalar = match output_type {
@@ -146,9 +146,7 @@ fn append_agg_state_columns(
                     DataType::Decimal(p, s) => ScalarValue::Decimal128(v, *p, *s),
                     _ => exn::bail!(IoError::internal("Unsupported pushed extremum type")),
                 };
-                cols.push(Arc::new(Vector::Flat(
-                    Vector::new_constant(scalar, 1).to_flat(),
-                )));
+                cols.push(Vector::Flat(Vector::new_constant(scalar, 1).to_flat()));
             }
         }
     }
@@ -244,7 +242,7 @@ impl GooseMorselCursor {
                         &mut pooled.0,
                         &mut pooled.1,
                     )?;
-                    decoded_cols[col_idx] = Some(Arc::new(vec));
+                    decoded_cols[col_idx] = Some(vec);
                 }
             }
 
@@ -323,7 +321,7 @@ fn update_page_pushed_agg(
     sparse_indices: Option<&[u32]>,
     evaluated_col: &[bool],
     col_metas: &[Option<V2ColMeta>],
-    decoded_cols: &[Option<Arc<Vector>>],
+    decoded_cols: &[Option<Vector>],
     count: &mut u64,
     acc: &mut Option<i128>,
 ) -> Result<(), IoError> {
@@ -426,7 +424,7 @@ fn update_page_pushed_agg(
                     values,
                     nulls: None,
                 }),
-            ) = (sel, vec.as_ref())
+            ) = (sel, vec)
             {
                 let slice = &values.as_slice()[..p_rows];
                 if matches!(spec.op, ScanAggOp::SumCol { .. }) {
@@ -446,7 +444,7 @@ fn update_page_pushed_agg(
                 if let Vector::Flat(FlatVector::Int64 {
                     values,
                     nulls: None,
-                }) = vec.as_ref()
+                }) = vec
                     && matches!(spec.op, ScanAggOp::SumCol { .. })
                 {
                     let slice = values.as_slice();
@@ -523,7 +521,7 @@ fn update_page_pushed_agg(
                         values: r_vals,
                         nulls: None,
                     }),
-                ) = (lv.as_ref(), rv.as_ref())
+                ) = (lv, rv)
             {
                 if l_dense {
                     let ls = l_vals.as_slice();

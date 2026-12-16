@@ -174,9 +174,7 @@ mod custom_sink_tests {
         let values = (0..200).map(ScalarValue::Int64).collect::<Vec<_>>();
         let batch = RowVector::new(
             Arc::new(schema.clone()),
-            vec![Arc::new(
-                Vector::from_scalars(&DataType::Int64, &values).unwrap(),
-            )],
+            vec![Vector::from_scalars(&DataType::Int64, &values).unwrap()],
         )
         .unwrap();
         let table = MemoryTableSource::new("input", schema.clone(), vec![batch]);

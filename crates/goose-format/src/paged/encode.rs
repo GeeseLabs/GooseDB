@@ -557,7 +557,7 @@ pub struct WriteColOpts {
 pub fn write_paged_column(
     out: &mut (impl Seek + Write),
     field: &Field,
-    vector: &Arc<Vector>,
+    vector: &Vector,
     encoding_choice: EncodingChoice,
     codec_choice: CodecChoice,
     profile: EncoderProfile,
@@ -771,7 +771,7 @@ pub fn write_paged_column(
     Ok(res)
 }
 
-fn compute_logical_bytes(field: &Field, vector: &Arc<Vector>, nulls: &Option<Bitmap>) -> u64 {
+fn compute_logical_bytes(field: &Field, vector: &Vector, nulls: &Option<Bitmap>) -> u64 {
     let n = vector.len();
     let mut bytes = fixed_bytes(&field.data_type, n);
     let has_nulls = nulls.as_ref().is_some_and(|bm| bm.count_ones() < n);
@@ -1535,7 +1535,7 @@ fn write_bool_column(
 fn write_frame_paged_column(
     out: &mut (impl Seek + Write),
     field: &Field,
-    vector: &Arc<Vector>,
+    vector: &Vector,
     nulls: Option<&Bitmap>,
     logical_bytes: u64,
     codec_choice: CodecChoice,
@@ -1552,7 +1552,7 @@ fn write_frame_paged_column(
         let pnulls = nulls.map_or(0u32, |bm| {
             (0..len).filter(|&i| !bm.is_set(page_start + i)).count() as u32
         });
-        let sub_vec = Arc::new(vector.slice(page_start, len));
+        let sub_vec = vector.slice(page_start, len);
         let row =
             RowVector::new(col_schema.clone(), vec![sub_vec]).map_err(IoError::from_vector)?;
         raw.clear();

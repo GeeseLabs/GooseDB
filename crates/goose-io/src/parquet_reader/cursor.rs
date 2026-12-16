@@ -630,7 +630,7 @@ enum CursorPhase {
     GatherSingleWindow {
         active: Option<Vec<u32>>,
         cached: Vec<Option<CachedFilterCol>>,
-        built: Vec<Option<Arc<Vector>>>,
+        built: Vec<Option<Vector>>,
         pending_whole: Option<(
             usize,
             AsyncIoFutureSlot<exn::Result<ColumnChunkSlice, IoError>>,
@@ -1669,7 +1669,7 @@ impl MorselBatchCursor for ParquetMorselCursor {
                                 })?,
                                 dt,
                             )?;
-                            built[pos] = Some(Arc::new(v));
+                            built[pos] = Some(v);
                             continue;
                         }
                         let gathered = gather_payload_column_with_loader(
@@ -1685,7 +1685,7 @@ impl MorselBatchCursor for ParquetMorselCursor {
                         )?;
                         match gathered {
                             Some(v) => {
-                                built[pos] = Some(Arc::new(v));
+                                built[pos] = Some(v);
                             }
                             None => {
                                 if matches!(self.backend, CursorBackend::Object { .. })
@@ -1702,7 +1702,7 @@ impl MorselBatchCursor for ParquetMorselCursor {
                                     self.morsel.num_rows,
                                     active_ref,
                                 )?;
-                                built[pos] = Some(Arc::new(v));
+                                built[pos] = Some(v);
                             }
                         }
                     }
@@ -1723,7 +1723,7 @@ impl MorselBatchCursor for ParquetMorselCursor {
                         continue;
                     }
 
-                    let vectors: Vec<Arc<Vector>> = built
+                    let vectors: Vec<Vector> = built
                         .into_iter()
                         .map(|v| v.expect("built column"))
                         .collect();
@@ -1868,7 +1868,7 @@ impl MorselBatchCursor for ParquetMorselCursor {
                                 .map(|v| (start, v));
                             }
                             if let Some((from, v)) = block {
-                                vecs.push(Arc::new(v.slice(start - *from, end - start)));
+                                vecs.push(v.slice(start - *from, end - start));
                                 continue;
                             }
                             if matches!(self.backend, CursorBackend::Object { .. })
@@ -1892,7 +1892,7 @@ impl MorselBatchCursor for ParquetMorselCursor {
                                 per_page,
                                 page,
                             )? {
-                                vecs.push(Arc::new(vector));
+                                vecs.push(vector);
                                 continue;
                             }
                             if matches!(self.backend, CursorBackend::Object { .. })
@@ -1964,7 +1964,7 @@ impl MorselBatchCursor for ParquetMorselCursor {
                                 }
                             }
                         };
-                        vecs.push(Arc::new(vec));
+                        vecs.push(vec);
                     }
 
                     if let Some(missing_col) = need_fallback_whole {
@@ -2123,7 +2123,7 @@ impl MorselBatchCursor for ParquetMorselCursor {
                             }
                         }
 
-                        let mut decoded: Vec<Option<Arc<Vector>>> = vec![None; fb.slots.len()];
+                        let mut decoded: Vec<Option<Vector>> = vec![None; fb.slots.len()];
                         let mut all_filtered_out = false;
 
                         for (stage, &slot_idx) in self.stages.iter().zip(fb.stage_slot_idxs.iter())
@@ -2133,13 +2133,13 @@ impl MorselBatchCursor for ParquetMorselCursor {
                                 skip_column_records(&mut slot.reader, slot.pending_skip)?;
                                 slot.pending_skip = 0;
                             }
-                            let vec = Arc::new(decode_column_chunk(
+                            let vec = decode_column_chunk(
                                 &mut slot.reader,
                                 &slot.descr,
                                 &slot.dt,
                                 chunk,
                                 &mut fb.scratch,
-                            )?);
+                            )?;
                             let next_sel = eval_early_predicates(&stage.preds, &vec, sel.as_ref())?;
                             decoded[slot_idx] = Some(vec);
                             if next_sel.active_count() == 0 {
@@ -2175,7 +2175,7 @@ impl MorselBatchCursor for ParquetMorselCursor {
                                     chunk,
                                     &mut fb.scratch,
                                 )?;
-                                cols.push(Arc::new(vec));
+                                cols.push(vec);
                             }
                         }
 

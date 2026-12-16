@@ -338,7 +338,7 @@ impl ControlPlane {
                 )
                 .map_err(|e| ControlError::internal(e.to_string()))?;
                 response.batches = vec![
-                    goose_vector::RowVector::new(schema.clone(), vec![Arc::new(v)])
+                    goose_vector::RowVector::new(schema.clone(), vec![v])
                         .map_err(|e| ControlError::internal(e.to_string()))?,
                 ];
                 response.schema = (*schema).clone();

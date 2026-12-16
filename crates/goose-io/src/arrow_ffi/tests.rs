@@ -49,7 +49,7 @@ fn import_honors_struct_offset_validity_and_decimal_precision() {
         ],
     )
     .unwrap();
-    let batch = RowVector::new(schema, vec![Arc::new(vector)]).unwrap();
+    let batch = RowVector::new(schema, vec![vector]).unwrap();
     let (schema, mut array) = export_arrow_batch(&batch).unwrap();
     let bits = [0b0000_0010u8];
     let mut buffers = [bits.as_ptr().cast::<c_void>()];
@@ -73,7 +73,7 @@ fn import_honors_struct_offset_validity_and_decimal_precision() {
         scale: 0,
         nulls: None,
     });
-    let batch = RowVector::new(schema, vec![Arc::new(decimal)]).unwrap();
+    let batch = RowVector::new(schema, vec![decimal]).unwrap();
     let (schema, array) = export_arrow_batch(&batch).unwrap();
     // SAFETY: Both structs originate in the exporter and remain alive through import.
     let error = unsafe { import_arrow_batch(&schema, &array) }.unwrap_err();
@@ -97,8 +97,8 @@ fn arrow_stream_partitions_utf8_and_variant_at_the_offset_limit() {
     let batch = RowVector::new_with_rows(
         schema,
         vec![
-            Arc::new(Vector::from_scalars(&DataType::Utf8, &text).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Variant, &values).unwrap()),
+            Vector::from_scalars(&DataType::Utf8, &text).unwrap(),
+            Vector::from_scalars(&DataType::Variant, &values).unwrap(),
         ],
         3,
     )
@@ -164,117 +164,97 @@ fn arrow_c_stream_roundtrip_all_types_nulls_and_variant_extension() {
     let batch = RowVector::new_with_rows(
         Arc::new(schema.clone()),
         vec![
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Boolean,
-                    &[
-                        ScalarValue::Boolean(true),
-                        ScalarValue::Null(DataType::Boolean),
-                        ScalarValue::Boolean(false),
-                    ],
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int32,
-                    &[
-                        ScalarValue::Int32(-7),
-                        ScalarValue::Null(DataType::Int32),
-                        ScalarValue::Int32(42),
-                    ],
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int64,
-                    &[
-                        ScalarValue::Int64(1_000_000_000_000),
-                        ScalarValue::Int64(0),
-                        ScalarValue::Null(DataType::Int64),
-                    ],
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Float32,
-                    &[
-                        ScalarValue::Float32(1.5),
-                        ScalarValue::Null(DataType::Float32),
-                        ScalarValue::Float32(-2.25),
-                    ],
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Float64,
-                    &[
-                        ScalarValue::Float64(3.125),
-                        ScalarValue::Float64(-0.5),
-                        ScalarValue::Null(DataType::Float64),
-                    ],
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Date32,
-                    &[
-                        ScalarValue::Date32(20_000),
-                        ScalarValue::Null(DataType::Date32),
-                        ScalarValue::Date32(20_001),
-                    ],
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::TimestampMicros,
-                    &[
-                        ScalarValue::TimestampMicros(1_700_000_000_123_456),
-                        ScalarValue::Null(DataType::TimestampMicros),
-                        ScalarValue::TimestampMicros(0),
-                    ],
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Decimal(10, 2),
-                    &[
-                        ScalarValue::Decimal128(12345, 10, 2),
-                        ScalarValue::Null(DataType::Decimal(10, 2)),
-                        ScalarValue::Decimal128(-99, 10, 2),
-                    ],
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Utf8,
-                    &[
-                        ScalarValue::Utf8("short".into()),
-                        ScalarValue::Null(DataType::Utf8),
-                        ScalarValue::Utf8("a much longer out-of-line utf8 string".into()),
-                    ],
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Variant,
-                    &[
-                        ScalarValue::Variant(v0.clone()),
-                        ScalarValue::Null(DataType::Variant),
-                        ScalarValue::Variant(v2.clone()),
-                    ],
-                )
-                .unwrap(),
-            ),
-            Arc::new(Vector::new_null(DataType::Null, 3)),
+            Vector::from_scalars(
+                &DataType::Boolean,
+                &[
+                    ScalarValue::Boolean(true),
+                    ScalarValue::Null(DataType::Boolean),
+                    ScalarValue::Boolean(false),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Int32,
+                &[
+                    ScalarValue::Int32(-7),
+                    ScalarValue::Null(DataType::Int32),
+                    ScalarValue::Int32(42),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &[
+                    ScalarValue::Int64(1_000_000_000_000),
+                    ScalarValue::Int64(0),
+                    ScalarValue::Null(DataType::Int64),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Float32,
+                &[
+                    ScalarValue::Float32(1.5),
+                    ScalarValue::Null(DataType::Float32),
+                    ScalarValue::Float32(-2.25),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Float64,
+                &[
+                    ScalarValue::Float64(3.125),
+                    ScalarValue::Float64(-0.5),
+                    ScalarValue::Null(DataType::Float64),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Date32,
+                &[
+                    ScalarValue::Date32(20_000),
+                    ScalarValue::Null(DataType::Date32),
+                    ScalarValue::Date32(20_001),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::TimestampMicros,
+                &[
+                    ScalarValue::TimestampMicros(1_700_000_000_123_456),
+                    ScalarValue::Null(DataType::TimestampMicros),
+                    ScalarValue::TimestampMicros(0),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Decimal(10, 2),
+                &[
+                    ScalarValue::Decimal128(12345, 10, 2),
+                    ScalarValue::Null(DataType::Decimal(10, 2)),
+                    ScalarValue::Decimal128(-99, 10, 2),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    ScalarValue::Utf8("short".into()),
+                    ScalarValue::Null(DataType::Utf8),
+                    ScalarValue::Utf8("a much longer out-of-line utf8 string".into()),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Variant,
+                &[
+                    ScalarValue::Variant(v0.clone()),
+                    ScalarValue::Null(DataType::Variant),
+                    ScalarValue::Variant(v2.clone()),
+                ],
+            )
+            .unwrap(),
+            Vector::new_null(DataType::Null, 3),
         ],
         3,
     )
@@ -761,24 +741,20 @@ fn exported_descriptors_survive_moves_and_reimport() {
     let batch = RowVector::new(
         schema,
         vec![
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int64,
-                    &[ScalarValue::Int64(4), ScalarValue::Null(DataType::Int64)],
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Utf8,
-                    &[
-                        ScalarValue::Null(DataType::Utf8),
-                        ScalarValue::Utf8("ok".into()),
-                    ],
-                )
-                .unwrap(),
-            ),
-            Arc::new(Vector::new_null(DataType::Null, 2)),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &[ScalarValue::Int64(4), ScalarValue::Null(DataType::Int64)],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    ScalarValue::Null(DataType::Utf8),
+                    ScalarValue::Utf8("ok".into()),
+                ],
+            )
+            .unwrap(),
+            Vector::new_null(DataType::Null, 2),
         ],
     )
     .unwrap();

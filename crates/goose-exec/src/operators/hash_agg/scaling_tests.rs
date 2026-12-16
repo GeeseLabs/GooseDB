@@ -205,34 +205,21 @@ fn sparse_split_returns_only_nonempty_buckets_and_preserves_packed_keys() {
     ];
     let mut t = GenericAggTable::new(types.clone(), Arc::new(vec![]), 16);
     let cols = [
-        Arc::new(
-            Vector::from_scalars(&DataType::UInt8, &[0, 1, 2, 3].map(ScalarValue::UInt8)).unwrap(),
-        ),
-        Arc::new(
-            Vector::from_scalars(
-                &DataType::UInt16,
-                &[10, 20, 30, 40].map(ScalarValue::UInt16),
-            )
-            .unwrap(),
-        ),
-        Arc::new(
-            Vector::from_scalars(&DataType::UInt8, &[1, 1, 2, 2].map(ScalarValue::UInt8)).unwrap(),
-        ),
-        Arc::new(
-            Vector::from_scalars(
-                &DataType::Int32,
-                &[1999, 1999, 2000, 2000].map(ScalarValue::Int32),
-            )
-            .unwrap(),
-        ),
-        Arc::new(
-            Vector::from_scalars(&DataType::Int32, &[1, 2, 3, 4].map(ScalarValue::Int32)).unwrap(),
-        ),
+        Vector::from_scalars(&DataType::UInt8, &[0, 1, 2, 3].map(ScalarValue::UInt8)).unwrap(),
+        Vector::from_scalars(
+            &DataType::UInt16,
+            &[10, 20, 30, 40].map(ScalarValue::UInt16),
+        )
+        .unwrap(),
+        Vector::from_scalars(&DataType::UInt8, &[1, 1, 2, 2].map(ScalarValue::UInt8)).unwrap(),
+        Vector::from_scalars(
+            &DataType::Int32,
+            &[1999, 1999, 2000, 2000].map(ScalarValue::Int32),
+        )
+        .unwrap(),
+        Vector::from_scalars(&DataType::Int32, &[1, 2, 3, 4].map(ScalarValue::Int32)).unwrap(),
     ];
-    let resolved: Vec<_> = cols
-        .iter()
-        .map(|c| ResolvedKeyVec::from_vector(c.as_ref()))
-        .collect();
+    let resolved: Vec<_> = cols.iter().map(ResolvedKeyVec::from_vector).collect();
     let readers: Vec<_> = resolved.iter().map(ResolvedKeyVec::as_reader).collect();
     let packed = packed::Packed::batch(std::slice::from_ref(&t), &readers, 4, None).unwrap();
     // Force all 4 keys into 2 distinct buckets out of 256.
@@ -375,12 +362,12 @@ fn shared_utf8_slabs_adopt_zero_copy_while_transient_slabs_copy() {
             for b in 0..4usize {
                 let start = (b * 1_500 + d * 250) % 6_000;
                 let idxs: Vec<u32> = (0..1_500).map(|j| ((start + j) % 6_000) as u32).collect();
-                let s_col = Arc::new(dim_vec.take_shared(&idxs));
+                let s_col = dim_vec.take_shared(&idxs);
                 let i_vals: Vec<ScalarValue> = idxs
                     .iter()
                     .map(|&idx| ScalarValue::Int32((idx % 3) as i32))
                     .collect();
-                let i_col = Arc::new(Vector::from_scalars(&DataType::Int32, &i_vals).unwrap());
+                let i_col = Vector::from_scalars(&DataType::Int32, &i_vals).unwrap();
                 for r in 0..idxs.len() {
                     let mut key = vec![s_col.get_scalar(r)];
                     if keys.len() == 2 {
@@ -491,8 +478,8 @@ fn shared_utf8_slabs_adopt_zero_copy_while_transient_slabs_copy() {
                 Arc::downgrade(bytes)
             })
             .collect::<Vec<_>>();
-        let s_col = Arc::new(Vector::Flat(flat));
-        let i_col = Arc::new(Vector::new_constant(ScalarValue::Int32(0), 64));
+        let s_col = Vector::Flat(flat);
+        let i_col = Vector::new_constant(ScalarValue::Int32(0), 64);
         let batch = RowVector::new(schema.clone(), vec![s_col, i_col]).unwrap();
         agg.ingest_batch(&mut state, &batch).unwrap();
         drop(batch);
@@ -574,10 +561,10 @@ fn shared_partitioned_micro_scatter_matches_exact_counts_and_sums_across_key_kin
                     });
                     str_idxs.push((g % 5_500) as u32);
                 }
-                let c_i64 = Arc::new(Vector::from_scalars(&DataType::Int64, &i64s).unwrap());
-                let c_str = Arc::new(dim_str.take_shared(&str_idxs));
-                let c_yr = Arc::new(Vector::from_scalars(&DataType::Int64, &yrs).unwrap());
-                let c_v = Arc::new(Vector::from_scalars(&DataType::Int64, &vals).unwrap());
+                let c_i64 = Vector::from_scalars(&DataType::Int64, &i64s).unwrap();
+                let c_str = dim_str.take_shared(&str_idxs);
+                let c_yr = Vector::from_scalars(&DataType::Int64, &yrs).unwrap();
+                let c_v = Vector::from_scalars(&DataType::Int64, &vals).unwrap();
                 let batch = RowVector::new(
                     schema.clone(),
                     vec![c_i64.clone(), c_str.clone(), c_yr.clone(), c_v.clone()],
@@ -778,10 +765,7 @@ fn radix_utf8_groups_preserve_slabs_and_merge_dictionary_nulls() {
     let radix_parts = shared::compute_radix_partitions(4, 56, None);
 
     let const_batch = |rows: usize| {
-        let key_col = Arc::new(Vector::new_constant(
-            ScalarValue::Utf8(long_const.to_owned()),
-            rows,
-        ));
+        let key_col = Vector::new_constant(ScalarValue::Utf8(long_const.to_owned()), rows);
         RowVector::new(schema.clone(), vec![key_col]).unwrap()
     };
     let flat_batch = |rows: usize, tag: &str| {
@@ -808,7 +792,7 @@ fn radix_utf8_groups_preserve_slabs_and_merge_dictionary_nulls() {
             const_batch(3)
         };
         let third = flat_batch(2, "b");
-        let dictionary = Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
+        let dictionary = Vector::Dictionary(goose_vector::DictionaryVector {
             values: Arc::new(
                 Vector::from_scalars(
                     &DataType::Utf8,
@@ -822,13 +806,13 @@ fn radix_utf8_groups_preserve_slabs_and_merge_dictionary_nulls() {
             ),
             indices: vec![0, 1, 0].into(),
             nulls: Some(Bitmap::from_bools(&[false, true, true])),
-        }));
+        });
         let fourth = RowVector::new(schema.clone(), vec![dictionary]).unwrap();
         for b in [first, second, third, fourth] {
             stage.hash_buf.resize(b.num_rows, 0);
             goose_function::hash_vector(b.column(0), &mut stage.hash_buf, false);
             stage
-                .scatter_batch(&[Arc::clone(b.column(0))], &[], &[], b.num_rows)
+                .scatter_batch(&[b.column(0).clone()], &[], &[], b.num_rows)
                 .unwrap();
         }
         assert!(
@@ -914,21 +898,21 @@ fn compact_dictionary_groups_only_selected_codes_across_batches() {
             .to_flat(),
         );
         for period in [3, 5] {
-            let dense = Arc::new(Vector::Dictionary(DictionaryVector {
+            let dense = Vector::Dictionary(DictionaryVector {
                 values: dense_values.clone(),
                 indices: (0..64)
                     .map(|i| (i % period).min(2))
                     .collect::<Vec<_>>()
                     .into(),
                 nulls: None,
-            }));
+            });
             for i in 0..64 {
                 *counts.entry(dense.get_scalar(i)).or_insert(0i64) += 1;
             }
             let batch = RowVector::new(schema.clone(), vec![dense]).unwrap();
             agg.ingest_batch(&mut state, &batch).unwrap();
         }
-        let vec = Arc::new(Vector::Dictionary(DictionaryVector {
+        let vec = Vector::Dictionary(DictionaryVector {
             values: Arc::new(values.to_flat()),
             indices: AlignedBuffer::from_slice(
                 &(0..256).map(|i| (i % 3) as u32).collect::<Vec<_>>(),
@@ -936,7 +920,7 @@ fn compact_dictionary_groups_only_selected_codes_across_batches() {
             nulls: Some(Bitmap::from_bools(
                 &(0..256).map(|i| i % 7 != 0).collect::<Vec<_>>(),
             )),
-        }));
+        });
         let selected = (0..256).map(|i| i % 5 != 0).collect::<Vec<_>>();
         for (i, &keep) in selected.iter().enumerate() {
             if keep {
@@ -952,7 +936,7 @@ fn compact_dictionary_groups_only_selected_codes_across_batches() {
             let mut slice = batch.slice(start, 64);
             if start == 128 {
                 // A flat batch can reuse the same local hash scratch between dictionary slices.
-                slice.columns[0] = Arc::new(Vector::Flat(slice.columns[0].to_flat()));
+                slice.columns[0] = Vector::Flat(slice.columns[0].to_flat());
             }
             agg.ingest_batch(&mut state, &slice).unwrap();
         }
@@ -979,7 +963,7 @@ fn dictionary_pair_groups_use_observed_values_across_codebooks() {
         values.push(ScalarValue::Null(DataType::Utf8));
         values.rotate_left(offset);
         let keys = [1, 3].map(|stride| {
-            Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
+            Vector::Dictionary(goose_vector::DictionaryVector {
                 values: Arc::new(
                     Vector::from_scalars(&DataType::Utf8, &values)
                         .unwrap()
@@ -990,7 +974,7 @@ fn dictionary_pair_groups_use_observed_values_across_codebooks() {
                     .collect::<Vec<_>>()
                     .into(),
                 nulls: None,
-            }))
+            })
         });
         // The second batch sees new pairs in the same codebooks, the third only known pairs.
         let repeated: Vec<_> = (0..2048).step_by(15).collect();
@@ -1139,7 +1123,7 @@ fn staged_groups_survive_radix_partition_budget_miss_before_emission() {
         .map(|(v, _)| v)
         .collect::<Vec<_>>();
     assert_eq!(keys.len(), 4096);
-    let keys_vec = Arc::new(Vector::from_scalars(&DataType::Int64, &keys).unwrap());
+    let keys_vec = Vector::from_scalars(&DataType::Int64, &keys).unwrap();
     for (headroom, expect_spill) in [(4 << 20, false), (240 << 10, true)] {
         let pool = MemoryPool::new(4 << 20);
         let mut exec = HashAggExec::new(
@@ -1800,20 +1784,20 @@ fn sparse_hits_can_use_row_scratch_when_slot_credit_would_fill_the_pool() {
     // first 22 indices are active. Exact admission must not expand that backing.
     let physical = 1 << 20;
     let labels = Arc::new(batch.column(0).to_flat());
-    let dict = Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
+    let dict = Vector::Dictionary(goose_vector::DictionaryVector {
         indices: (0..physical)
             .map(|i| (i % 44) as u32)
             .collect::<Vec<_>>()
             .into(),
         values: labels,
         nulls: None,
-    }));
+    });
     let selected = (0..physical).map(|r| r < 22).collect::<Vec<_>>();
     let selection = goose_vector::SelectivityVector::from_bitmap(Bitmap::from_bools(&selected));
-    let flat = Arc::new(Vector::Flat(goose_vector::FlatVector::Int32 {
+    let flat = Vector::Flat(goose_vector::FlatVector::Int32 {
         values: vec![-44; physical].into(),
         nulls: None,
-    }));
+    });
     for column in [flat, dict] {
         let hits = RowVector::new(schema.clone(), vec![column])
             .unwrap()
@@ -2785,7 +2769,7 @@ fn released_probe_scratch_invalidates_the_dictionary_group_cache() {
             values: Arc::clone(&values),
             nulls: None,
         });
-        RowVector::new(schema.clone(), vec![Arc::new(keys)]).unwrap()
+        RowVector::new(schema.clone(), vec![keys]).unwrap()
     };
     let mut state = agg.new_driver_state();
     let mut driver = MemoryReservation::new(None, "driver");
@@ -2939,20 +2923,20 @@ fn raw_radix_narrow_decimal_flat_dict_constant_and_prepared_args_parity() {
             .collect();
         let v_col: Vec<i64> = (0..batch_rows).map(|i| ((i + b) % 19) as i64 - 5).collect();
 
-        let pk_vec = Arc::new(Vector::Flat(FlatVector::Int64 {
+        let pk_vec = Vector::Flat(FlatVector::Int64 {
             values: AlignedBuffer::from_slice(&pk),
             nulls: None,
-        }));
-        let sk_vec = Arc::new(Vector::Flat(FlatVector::Int64 {
+        });
+        let sk_vec = Vector::Flat(FlatVector::Int64 {
             values: AlignedBuffer::from_slice(&sk),
             nulls: None,
-        }));
-        let v_vec = Arc::new(Vector::Flat(FlatVector::Int64 {
+        });
+        let v_vec = Vector::Flat(FlatVector::Int64 {
             values: AlignedBuffer::from_slice(&v_col),
             nulls: None,
-        }));
+        });
 
-        let (narrow_qty, wide_qty): (Arc<Vector>, Arc<Vector>) = match b % 4 {
+        let (narrow_qty, wide_qty): (Vector, Vector) = match b % 4 {
             // 0: Flat Int64 with nulls and negative unscaled mantissas
             0 => {
                 let vals: Vec<i64> = (0..batch_rows)
@@ -2960,16 +2944,16 @@ fn raw_radix_narrow_decimal_flat_dict_constant_and_prepared_args_parity() {
                     .collect();
                 let valid =
                     Bitmap::from_bools(&(0..batch_rows).map(|i| i % 11 != 0).collect::<Vec<_>>());
-                let narrow = Arc::new(Vector::Flat(FlatVector::Int64 {
+                let narrow = Vector::Flat(FlatVector::Int64 {
                     values: AlignedBuffer::from_slice(&vals),
                     nulls: Some(valid.clone()),
-                }));
-                let wide = Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                });
+                let wide = Vector::Flat(FlatVector::Decimal128 {
                     values: AlignedBuffer::from_fn(batch_rows, |i| i128::from(vals[i])),
                     precision: 15,
                     scale: 2,
                     nulls: Some(valid),
-                }));
+                });
                 (narrow, wide)
             }
             // 1: Dictionary over Flat Int64
@@ -2980,15 +2964,15 @@ fn raw_radix_narrow_decimal_flat_dict_constant_and_prepared_args_parity() {
                     .collect();
                 let valid =
                     Bitmap::from_bools(&(0..batch_rows).map(|i| i % 13 != 0).collect::<Vec<_>>());
-                let narrow = Arc::new(Vector::Dictionary(DictionaryVector {
+                let narrow = Vector::Dictionary(DictionaryVector {
                     indices: AlignedBuffer::from_slice(&indices),
                     values: Arc::new(FlatVector::Int64 {
                         values: AlignedBuffer::from_slice(&dict_vals),
                         nulls: None,
                     }),
                     nulls: Some(valid.clone()),
-                }));
-                let wide = Arc::new(Vector::Dictionary(DictionaryVector {
+                });
+                let wide = Vector::Dictionary(DictionaryVector {
                     indices: AlignedBuffer::from_slice(&indices),
                     values: Arc::new(FlatVector::Decimal128 {
                         values: AlignedBuffer::from_fn(dict_vals.len(), |i| {
@@ -2999,39 +2983,25 @@ fn raw_radix_narrow_decimal_flat_dict_constant_and_prepared_args_parity() {
                         nulls: None,
                     }),
                     nulls: Some(valid),
-                }));
+                });
                 (narrow, wide)
             }
             // 2: Constant non-null Int64 mantissa (150 == 1.50; catches silent 10^2 cast scaling!)
             2 => (
-                Arc::new(Vector::new_constant(ScalarValue::Int64(150), batch_rows)),
-                Arc::new(Vector::new_constant(
-                    ScalarValue::Decimal128(150, 15, 2),
-                    batch_rows,
-                )),
+                Vector::new_constant(ScalarValue::Int64(150), batch_rows),
+                Vector::new_constant(ScalarValue::Decimal128(150, 15, 2), batch_rows),
             ),
             // 3: Constant Null(Int64)
             _ => (
-                Arc::new(Vector::new_constant(
-                    ScalarValue::Null(DataType::Int64),
-                    batch_rows,
-                )),
-                Arc::new(Vector::new_constant(
-                    ScalarValue::Null(DataType::Decimal(15, 2)),
-                    batch_rows,
-                )),
+                Vector::new_constant(ScalarValue::Null(DataType::Int64), batch_rows),
+                Vector::new_constant(ScalarValue::Null(DataType::Decimal(15, 2)), batch_rows),
             ),
         };
 
         narrow_batches.push(
             RowVector::new(
                 Arc::clone(&schema),
-                vec![
-                    Arc::clone(&pk_vec),
-                    Arc::clone(&sk_vec),
-                    narrow_qty,
-                    Arc::clone(&v_vec),
-                ],
+                vec![pk_vec.clone(), sk_vec.clone(), narrow_qty, v_vec.clone()],
             )
             .unwrap(),
         );
@@ -3118,7 +3088,7 @@ fn tight_pool_raw_radix_negative_nullable_i32_duplicates_do_not_oom_on_speculati
                 .collect::<Vec<_>>(),
         )
         .unwrap();
-        RowVector::new(Arc::clone(&schema), vec![Arc::new(v1), Arc::new(v2)]).unwrap()
+        RowVector::new(Arc::clone(&schema), vec![v1, v2]).unwrap()
     };
 
     // Build 2 drivers: first 2 batches of 4,096 unique negative/nullable keys (triggers fast

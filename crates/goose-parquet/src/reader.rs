@@ -440,11 +440,11 @@ impl<R: ChunkRangeReader + Length + Send + Sync + 'static> FlatGroup<'_, R> {
             }
         }
         let active = active.as_deref();
-        let mut columns = Vec::with_capacity(projection.len());
-        let mut positions = HashMap::with_capacity(projection.len());
+        let mut columns: Vec<Vector> = Vec::with_capacity(projection.len());
+        let mut positions: HashMap<usize, usize> = HashMap::with_capacity(projection.len());
         for &col in projection {
             if let Some(&prev) = positions.get(&col) {
-                columns.push(Arc::clone(&columns[prev]));
+                columns.push(columns[prev].clone());
                 continue;
             }
             let vector = match (cached.remove(&col), active) {
@@ -452,7 +452,7 @@ impl<R: ChunkRangeReader + Length + Send + Sync + 'static> FlatGroup<'_, R> {
                 _ => self.payload(col, active)?,
             };
             positions.insert(col, columns.len());
-            columns.push(Arc::new(vector));
+            columns.push(vector);
         }
         RowVector::new_with_rows(
             Arc::clone(output),

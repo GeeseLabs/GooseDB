@@ -137,15 +137,11 @@ impl WindowKeys {
         expr: &WindowExpr,
         index: usize,
         batch: &RowVector,
-    ) -> exn::Result<Arc<Vector>, ExecError> {
+    ) -> exn::Result<Vector, ExecError> {
         self.get(expr)[index].eval(Self::key_expr(expr, index), batch, batch.selection.as_ref())
     }
 
-    fn eval(
-        &self,
-        expr: &WindowExpr,
-        batch: &RowVector,
-    ) -> exn::Result<Vec<Arc<Vector>>, ExecError> {
+    fn eval(&self, expr: &WindowExpr, batch: &RowVector) -> exn::Result<Vec<Vector>, ExecError> {
         let count = expr.partition_by.len() + expr.order_by.len();
         (0..count)
             .map(|i| self.eval_value(expr, i, batch))
@@ -341,23 +337,27 @@ pub(crate) fn flatten_workspace_bytes(vec: &Vector) -> usize {
     }
 }
 
-pub(crate) fn concat_workspace_bytes(parts: &[Arc<Vector>]) -> usize {
+pub(crate) fn concat_workspace_bytes(parts: &[Vector]) -> usize {
     if parts.is_empty() {
         return 0;
     }
     let total_len: usize = parts.iter().map(|p| p.len()).sum();
     let ty = parts[0].data_type();
-    if let Vector::Constant(first) = parts[0].as_ref()
+    if let Vector::Constant(first) = &parts[0]
         && parts
             .iter()
-            .all(|p| matches!(p.as_ref(), Vector::Constant(c) if first.same_value(c)))
+            .all(|p| matches!(p, Vector::Constant(c) if first.same_value(c)))
     {
         return 0;
     }
-    if let Vector::Dictionary(first) = parts[0].as_ref()
-        && parts.iter().all(|p| matches!(p.as_ref(), Vector::Dictionary(d) if Arc::ptr_eq(&first.values, &d.values)))
+    if let Vector::Dictionary(first) = &parts[0]
+        && parts
+            .iter()
+            .all(|p| matches!(p, Vector::Dictionary(d) if Arc::ptr_eq(&first.values, &d.values)))
     {
-        return total_len.saturating_mul(size_of::<u32>()).saturating_add(total_len.div_ceil(8));
+        return total_len
+            .saturating_mul(size_of::<u32>())
+            .saturating_add(total_len.div_ceil(8));
     }
     let desc = super::sort::descriptor_bytes(&ty, total_len);
     let any_null = parts.iter().any(|p| p.may_have_nulls());
@@ -395,7 +395,7 @@ pub(crate) fn concat_workspace_bytes(parts: &[Arc<Vector>]) -> usize {
             + 4 * size_of::<goose_vector::StringBuffer>()
             + 4 * (size_of::<((usize, usize), u32)>() + 1);
         for part in parts {
-            let count = match part.as_ref() {
+            let count = match part {
                 Vector::Flat(
                     FlatVector::Utf8 { buffers, .. } | FlatVector::Binary { buffers, .. },
                 ) => buffers.len(),
@@ -405,13 +405,13 @@ pub(crate) fn concat_workspace_bytes(parts: &[Arc<Vector>]) -> usize {
                     }
                     _ => 0,
                 },
-                Vector::Constant(_) => usize::from(constant_payload_bytes(part.as_ref()) != 0),
+                Vector::Constant(_) => usize::from(constant_payload_bytes(part) != 0),
                 _ => 0,
             };
             remap = remap.saturating_add(count.saturating_mul(per_buffer));
         }
     }
-    let const_payload: usize = parts.iter().map(|p| peeled_constant_payload_bytes(p)).sum();
+    let const_payload: usize = parts.iter().map(peeled_constant_payload_bytes).sum();
     desc.saturating_add(nulls)
         .saturating_add(remap)
         .saturating_add(const_payload)
@@ -432,12 +432,12 @@ pub(super) fn slice_referenced_columns(
     let mut columns = Vec::with_capacity(batch.columns.len());
     for (idx, col) in batch.columns.iter().enumerate() {
         let used = referenced.get(idx).copied().unwrap_or(false);
-        columns.push(Arc::new(if used {
+        columns.push(if used {
             memory.try_grow(constant_payload_bytes(col))?;
             col.slice(start, len)
         } else {
             Vector::new_null(col.data_type(), len)
-        }));
+        });
     }
     Ok(RowVector {
         schema: batch.schema.clone(),
@@ -1049,12 +1049,11 @@ fn execute_charged(
                 .map(chunks, eval_workers, eval_chunk)
                 .into_iter()
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok(Vector::concat(
-                &parts[0].data_type(),
-                &parts.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+            Ok(
+                Vector::concat(&parts[0].data_type(), &parts.iter().collect::<Vec<_>>())
+                    .map_err(ExecError::from_vector)?
+                    .to_flat(),
             )
-            .map_err(ExecError::from_vector)?
-            .to_flat())
         };
     let eval_chunked_bounded = |e: &Expr,
                                 program: &PreparedValue,
@@ -1089,7 +1088,7 @@ fn execute_charged(
             reservation.try_grow(flatten_workspace_bytes(&val))?;
             val.try_to_flat_shared().map_err(ExecError::from_vector)?
         } else {
-            let mut parts: Vec<Arc<Vector>> = Vec::new();
+            let mut parts: Vec<Vector> = Vec::new();
             let mut start = 0usize;
             let mut step = if eval_workers <= 1 {
                 n.clamp(1, 8192)
@@ -1185,7 +1184,7 @@ fn execute_charged(
                 only.try_to_flat_shared().map_err(ExecError::from_vector)?
             } else {
                 reservation.try_grow(concat_workspace_bytes(&parts))?;
-                let refs: Vec<&Vector> = parts.iter().map(AsRef::as_ref).collect();
+                let refs: Vec<&Vector> = parts.iter().collect();
                 let joined =
                     Vector::concat(&parts[0].data_type(), &refs).map_err(ExecError::from_vector)?;
                 drop(parts);
@@ -1613,11 +1612,8 @@ fn execute_charged(
                 } else {
                     batch.take(kept)
                 };
-                out.columns.extend(
-                    columns
-                        .iter()
-                        .map(|v| Arc::new(v.slice(j * size, kept.len()))),
-                );
+                out.columns
+                    .extend(columns.iter().map(|v| v.slice(j * size, kept.len())));
                 out.schema = schema.clone();
                 let pre_rows = out.active_rows() as u64;
                 let filtered = match post_filter {
@@ -1992,10 +1988,7 @@ mod prefilter_tests {
         let schema = Arc::new(Schema::new(vec![Field::new("d", DataType::Int64, false)]));
         let batch = RowVector::new(
             schema,
-            vec![Arc::new(Vector::new_constant(
-                ScalarValue::Int64(0),
-                16_384,
-            ))],
+            vec![Vector::new_constant(ScalarValue::Int64(0), 16_384)],
         )
         .unwrap();
         assert_eq!(
@@ -2047,9 +2040,7 @@ mod prefilter_tests {
         let values = vec![ScalarValue::Utf8("abcd".to_owned()); 4_096];
         let batch = RowVector::new(
             schema,
-            vec![Arc::new(
-                Vector::from_scalars(&DataType::Utf8, &values).unwrap(),
-            )],
+            vec![Vector::from_scalars(&DataType::Utf8, &values).unwrap()],
         )
         .unwrap();
         let repeat = |n: i64| scalar_fn(ScalarFunc::Repeat, vec![col("s"), lit(n)]);
@@ -2154,11 +2145,9 @@ mod prefilter_tests {
         let mask = goose_vector::Bitmap::from_bools(&[true, false]);
         let parts: Vec<_> = (0..8)
             .map(|_| {
-                Arc::new(
-                    Vector::new_constant(ScalarValue::Utf8("x".repeat(1 << 20)), 2)
-                        .with_active_rows(Some(&mask))
-                        .unwrap(),
-                )
+                Vector::new_constant(ScalarValue::Utf8("x".repeat(1 << 20)), 2)
+                    .with_active_rows(Some(&mask))
+                    .unwrap()
             })
             .collect();
         // Distinct unmasked broadcasts still copy their payloads during concat;
@@ -2166,10 +2155,7 @@ mod prefilter_tests {
         // shared.
         let unmasked: Vec<_> = (0..8)
             .map(|i| {
-                Arc::new(Vector::new_constant(
-                    ScalarValue::Utf8(format!("{i}{}", "x".repeat(1 << 20))),
-                    2,
-                ))
+                Vector::new_constant(ScalarValue::Utf8(format!("{i}{}", "x".repeat(1 << 20))), 2)
             })
             .collect();
         assert!(concat_workspace_bytes(&unmasked) >= 8 << 20);
@@ -2210,8 +2196,8 @@ mod prefilter_tests {
             RowVector::new(
                 input.clone(),
                 vec![
-                    Arc::new(Vector::new_constant(s.into(), 16_384)),
-                    Arc::new(Vector::new_constant(ScalarValue::Int64(d), 16_384)),
+                    Vector::new_constant(s.into(), 16_384),
+                    Vector::new_constant(ScalarValue::Int64(d), 16_384),
                 ],
             )
             .unwrap()
@@ -2310,7 +2296,7 @@ mod prefilter_tests {
                     vec![
                         b.column(0).clone(),
                         b.column(1).clone(),
-                        Arc::new(Vector::new_constant(ScalarValue::Boolean(true), b.num_rows)),
+                        Vector::new_constant(ScalarValue::Boolean(true), b.num_rows),
                     ],
                 )
                 .unwrap()
@@ -2368,9 +2354,7 @@ mod prefilter_tests {
         let values = [0, 2, 1, 4, 3].map(ScalarValue::Int64);
         let batch = RowVector::new(
             schema.clone(),
-            vec![Arc::new(
-                Vector::from_scalars(&DataType::Int64, &values).unwrap(),
-            )],
+            vec![Vector::from_scalars(&DataType::Int64, &values).unwrap()],
         )
         .unwrap();
         let mut output = (*schema).clone();
@@ -2469,9 +2453,7 @@ mod prefilter_tests {
                 let selected: Vec<_> = (0..values.len()).map(|j| j != 0).collect();
                 RowVector::new(
                     schema.clone(),
-                    vec![Arc::new(
-                        Vector::from_scalars(&DataType::Utf8, &values).unwrap(),
-                    )],
+                    vec![Vector::from_scalars(&DataType::Utf8, &values).unwrap()],
                 )
                 .unwrap()
                 .with_selection(goose_vector::SelectivityVector::from_bitmap(
@@ -2557,9 +2539,9 @@ mod prefilter_tests {
                 RowVector::new(
                     schema.clone(),
                     vec![
-                        Arc::new(Vector::from_scalars(&DataType::Utf8, &ps).unwrap()),
-                        Arc::new(Vector::from_scalars(&DataType::Decimal(18, 2), &os).unwrap()),
-                        Arc::new(Vector::from_scalars(&DataType::Int32, &vals).unwrap()),
+                        Vector::from_scalars(&DataType::Utf8, &ps).unwrap(),
+                        Vector::from_scalars(&DataType::Decimal(18, 2), &os).unwrap(),
+                        Vector::from_scalars(&DataType::Int32, &vals).unwrap(),
                     ],
                 )
                 .unwrap(),
@@ -2747,9 +2729,9 @@ mod prefilter_tests {
         let batch = RowVector::new(
             Arc::clone(&win_schema),
             vec![
-                Arc::new(Vector::from_scalars(&DataType::Int64, &p_vals).unwrap()),
-                Arc::new(Vector::from_scalars(&DataType::Int64, &o_vals).unwrap()),
-                Arc::new(Vector::from_scalars(&DataType::Int64, &v_vals).unwrap()),
+                Vector::from_scalars(&DataType::Int64, &p_vals).unwrap(),
+                Vector::from_scalars(&DataType::Int64, &o_vals).unwrap(),
+                Vector::from_scalars(&DataType::Int64, &v_vals).unwrap(),
             ],
         )
         .unwrap();
@@ -2965,10 +2947,10 @@ mod prefilter_tests {
         let batch = RowVector::new(
             Arc::new(input_schema.clone()),
             vec![
-                Arc::new(Vector::from_scalars(&DataType::Int64, &p_vals).unwrap()),
-                Arc::new(Vector::from_scalars(&DataType::Int64, &o1_vals).unwrap()),
-                Arc::new(Vector::from_scalars(&DataType::Int64, &o2_vals).unwrap()),
-                Arc::new(Vector::from_scalars(&DataType::Float64, &amt_vals).unwrap()),
+                Vector::from_scalars(&DataType::Int64, &p_vals).unwrap(),
+                Vector::from_scalars(&DataType::Int64, &o1_vals).unwrap(),
+                Vector::from_scalars(&DataType::Int64, &o2_vals).unwrap(),
+                Vector::from_scalars(&DataType::Float64, &amt_vals).unwrap(),
             ],
         )
         .unwrap();
@@ -3106,9 +3088,7 @@ mod prefilter_tests {
         let data = vec![ScalarValue::Utf8("x".into()); 256];
         let batch = RowVector::new(
             input.clone(),
-            vec![Arc::new(
-                Vector::from_scalars(&DataType::Utf8, &data).unwrap(),
-            )],
+            vec![Vector::from_scalars(&DataType::Utf8, &data).unwrap()],
         )
         .unwrap();
         let repeat = scalar_fn(ScalarFunc::Repeat, vec![col("s"), lit(65536_i64)]);
@@ -3166,11 +3146,11 @@ mod prefilter_tests {
                 .to_flat(),
         );
         let codes: Vec<u32> = (0..n).map(|i| (i % 128) as u32).collect();
-        let s_col = Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
+        let s_col = Vector::Dictionary(goose_vector::DictionaryVector {
             indices: goose_vector::AlignedBuffer::from_slice(&codes),
             values: dict_vec,
             nulls: None,
-        }));
+        });
         let input_schema = Schema::new(vec![Field::new("s", DataType::Utf8, false)]);
         let batch = RowVector::new(Arc::new(input_schema.clone()), vec![s_col]).unwrap();
         let exprs = vec![WindowExpr {
@@ -3210,10 +3190,7 @@ mod prefilter_tests {
         // and therefore succeeds cleanly under a 32 MiB bounded pool.
         let const_batch = RowVector::new(
             Arc::new(input_schema.clone()),
-            vec![Arc::new(Vector::new_constant(
-                ScalarValue::Utf8("k".repeat(4096)),
-                n,
-            ))],
+            vec![Vector::new_constant(ScalarValue::Utf8("k".repeat(4096)), n)],
         )
         .unwrap();
         let const_exprs = vec![WindowExpr {
@@ -3258,13 +3235,11 @@ mod prefilter_tests {
         wide_codes.extend(1_u32..16_385);
         let wide_batch = RowVector::new(
             Arc::new(input_schema.clone()),
-            vec![Arc::new(Vector::Dictionary(
-                goose_vector::DictionaryVector {
-                    indices: goose_vector::AlignedBuffer::from_slice(&wide_codes),
-                    values: wide_dict_vec,
-                    nulls: None,
-                },
-            ))],
+            vec![Vector::Dictionary(goose_vector::DictionaryVector {
+                indices: goose_vector::AlignedBuffer::from_slice(&wide_codes),
+                values: wide_dict_vec,
+                nulls: None,
+            })],
         )
         .unwrap();
         let wide_exprs = vec![WindowExpr {
@@ -3309,7 +3284,7 @@ mod prefilter_tests {
             Arc::new(filt_schema.clone()),
             vec![
                 wide_batch.column(0).clone(),
-                Arc::new(Vector::from_scalars(&DataType::Boolean, &keep_vals).unwrap()),
+                Vector::from_scalars(&DataType::Boolean, &keep_vals).unwrap(),
             ],
         )
         .unwrap();
@@ -3354,7 +3329,7 @@ mod prefilter_tests {
             Arc::new(filt_schema.clone()),
             vec![
                 wide_batch.column(0).clone(),
-                Arc::new(Vector::from_scalars(&DataType::Boolean, &all_keep_vals).unwrap()),
+                Vector::from_scalars(&DataType::Boolean, &all_keep_vals).unwrap(),
             ],
         )
         .unwrap();
@@ -3387,8 +3362,8 @@ mod prefilter_tests {
         let wf_batch = RowVector::new(
             Arc::new(wf_schema.clone()),
             vec![
-                Arc::new(Vector::from_scalars(&DataType::Utf8, &wf_s).unwrap()),
-                Arc::new(Vector::from_scalars(&DataType::Int64, &wf_n).unwrap()),
+                Vector::from_scalars(&DataType::Utf8, &wf_s).unwrap(),
+                Vector::from_scalars(&DataType::Int64, &wf_n).unwrap(),
             ],
         )
         .unwrap();

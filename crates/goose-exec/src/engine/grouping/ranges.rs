@@ -87,7 +87,7 @@ pub(in crate::engine) struct Ownership<'a> {
 impl Ownership<'_> {
     pub(super) fn accepts(&self, batch: &RowVector) -> bool {
         let range = self.component.low..=self.component.high;
-        let ok = match batch.column(0).as_ref() {
+        let ok = match batch.column(0) {
             Vector::Flat(FlatVector::Int32 { values, nulls }) => {
                 nulls
                     .as_ref()

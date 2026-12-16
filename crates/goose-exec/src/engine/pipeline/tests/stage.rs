@@ -65,8 +65,8 @@ fn parallel_unmatched_right_collect_and_union_branch() {
             RowVector::new_with_rows(
                 Arc::new(build_schema.clone()),
                 vec![
-                    Arc::new(Vector::from_scalars(&DataType::Int64, &build_keys[s..e]).unwrap()),
-                    Arc::new(Vector::from_scalars(&DataType::Int64, &build_vals[s..e]).unwrap()),
+                    Vector::from_scalars(&DataType::Int64, &build_keys[s..e]).unwrap(),
+                    Vector::from_scalars(&DataType::Int64, &build_vals[s..e]).unwrap(),
                 ],
                 e - s,
             )
@@ -94,8 +94,8 @@ fn parallel_unmatched_right_collect_and_union_branch() {
             RowVector::new_with_rows(
                 Arc::new(probe_schema.clone()),
                 vec![
-                    Arc::new(Vector::from_scalars(&DataType::Int64, &pk).unwrap()),
-                    Arc::new(Vector::from_scalars(&DataType::Int64, &pv).unwrap()),
+                    Vector::from_scalars(&DataType::Int64, &pk).unwrap(),
+                    Vector::from_scalars(&DataType::Int64, &pv).unwrap(),
                 ],
                 500,
             )
@@ -209,8 +209,8 @@ fn parallel_unmatched_right_collect_and_union_branch() {
     let single_build_batch = RowVector::new_with_rows(
         Arc::new(build_schema.clone()),
         vec![
-            Arc::new(Vector::from_scalars(&DataType::Int64, &build_keys).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Int64, &build_vals).unwrap()),
+            Vector::from_scalars(&DataType::Int64, &build_keys).unwrap(),
+            Vector::from_scalars(&DataType::Int64, &build_vals).unwrap(),
         ],
         n_build,
     )

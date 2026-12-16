@@ -110,7 +110,7 @@ pub(crate) fn adjusted_decimal_product(
         let index = batch
             .schema
             .resolve_column(*id, qualifier.as_deref(), name)?;
-        Some(batch.columns[index].as_ref())
+        Some(&batch.columns[index])
     };
     let try_operand = |i: usize| {
         if previous[i].is_some() {
@@ -151,7 +151,7 @@ fn strip_alias(mut expr: &Expr) -> &Expr {
     expr
 }
 
-fn eval_trivial(expr: &Expr, batch: &RowVector) -> Option<exn::Result<Arc<Vector>, ExecError>> {
+fn eval_trivial(expr: &Expr, batch: &RowVector) -> Option<exn::Result<Vector, ExecError>> {
     match strip_alias(expr) {
         Expr::Column {
             id,
@@ -170,13 +170,13 @@ fn eval_trivial(expr: &Expr, batch: &RowVector) -> Option<exn::Result<Arc<Vector
                 &batch.schema.field(idx).data_type,
             ))
         }
-        Expr::Literal(sv) => Some(literal_vector(sv, batch.num_rows).map(Arc::new)),
+        Expr::Literal(sv) => Some(literal_vector(sv, batch.num_rows)),
         _ => None,
     }
 }
 
 /// Evaluates an expression directly into a `Vector` through [`ExprCompiler`].
-pub fn eval_expr(expr: &Expr, batch: &RowVector) -> exn::Result<Arc<Vector>, ExecError> {
+pub fn eval_expr(expr: &Expr, batch: &RowVector) -> exn::Result<Vector, ExecError> {
     eval_expr_with_active(expr, batch, batch.selection.as_ref())
 }
 
@@ -186,7 +186,7 @@ pub fn eval_expr_with_active(
     expr: &Expr,
     batch: &RowVector,
     active: Option<&SelectivityVector>,
-) -> exn::Result<Arc<Vector>, ExecError> {
+) -> exn::Result<Vector, ExecError> {
     if let Some(result) = eval_trivial(expr, batch) {
         return result;
     }
@@ -199,15 +199,14 @@ pub(crate) fn eval_on_rows(
     expr: &Expr,
     batch: &RowVector,
     rows: &[u32],
-) -> exn::Result<Arc<Vector>, ExecError> {
+) -> exn::Result<Vector, ExecError> {
     if rows.len() == batch.num_rows {
         return eval_expr(expr, batch);
     }
     match strip_alias(expr) {
-        Expr::Literal(sv) => literal_vector(sv, rows.len()).map(Arc::new),
+        Expr::Literal(sv) => literal_vector(sv, rows.len()),
         Expr::Column { .. } => eval_expr(expr, batch)?
             .gather_with_indices(rows, &mut None)
-            .map(Arc::new)
             .map_err(ExecError::from_vector),
         _ => {
             let program =
@@ -238,7 +237,7 @@ pub(crate) fn filter_with<'a>(
     mut expr: &'a Expr,
     batch: &RowVector,
     active: Option<&SelectivityVector>,
-    value: &mut impl FnMut(&'a Expr, Option<&SelectivityVector>) -> exn::Result<Arc<Vector>, ExecError>,
+    value: &mut impl FnMut(&'a Expr, Option<&SelectivityVector>) -> exn::Result<Vector, ExecError>,
 ) -> exn::Result<SelectivityVector, ExecError> {
     while let Expr::Alias { expr: inner, .. } = expr {
         expr = inner;
@@ -369,7 +368,7 @@ mod arithmetic_tests {
                     )
                 })
                 .collect::<Vec<_>>();
-            Arc::new(Vector::from_scalars(&dt, &values).unwrap())
+            Vector::from_scalars(&dt, &values).unwrap()
         };
         let batch = |inputs: &[Option<i128>], factors: &[Option<i128>]| {
             RowVector::new(
@@ -528,8 +527,8 @@ mod arithmetic_tests {
         let batch = RowVector::new(
             schema,
             vec![
-                Arc::new(Vector::new_constant(ScalarValue::Int64(1), 1)),
-                Arc::new(Vector::new_constant(ScalarValue::Int64(8), 1)),
+                Vector::new_constant(ScalarValue::Int64(1), 1),
+                Vector::new_constant(ScalarValue::Int64(8), 1),
             ],
         )
         .unwrap();
@@ -564,9 +563,9 @@ mod case_tests {
 
     use super::*;
 
-    fn membership(values: Vector, list: &[Expr], negated: bool) -> Arc<Vector> {
+    fn membership(values: Vector, list: &[Expr], negated: bool) -> Vector {
         let schema = Arc::new(Schema::new(vec![Field::new("v", values.data_type(), true)]));
-        let batch = RowVector::new(schema, vec![Arc::new(values)]).unwrap();
+        let batch = RowVector::new(schema, vec![values]).unwrap();
         let expr = Expr::InList {
             expr: Box::new(col("v")),
             list: list.to_vec(),
@@ -582,8 +581,7 @@ mod case_tests {
             Field::new("q.a.b", ty.clone(), false),
             Field::new("a.b", ty.clone(), false),
         ]));
-        let values =
-            |a: i64, b: i64| Arc::new(Vector::from_scalars(&ty, &[a.into(), b.into()]).unwrap());
+        let values = |a: i64, b: i64| Vector::from_scalars(&ty, &[a.into(), b.into()]).unwrap();
         let batch = RowVector::new(schema, vec![values(0, 2), values(9, 9)]).unwrap();
         let column = goose_ir::qualified_col("q", "a.b");
         let expr = Expr::Case {
@@ -653,9 +651,7 @@ mod case_tests {
         let vals = vec![0i64.into(), 1i64.into(), 2i64.into(), null.clone()];
         let batch = RowVector::new(
             schema,
-            vec![Arc::new(
-                Vector::from_scalars(&DataType::Int64, &vals).unwrap(),
-            )],
+            vec![Vector::from_scalars(&DataType::Int64, &vals).unwrap()],
         )
         .unwrap()
         .with_selection(SelectivityVector::from_bitmap(Bitmap::from_bools(&[
@@ -742,7 +738,7 @@ mod case_tests {
         let left = col("n").eq(lit(0i64));
         let quotient = goose_ir::binary(lit(8i64), BinaryOp::IntDiv, col("n")).eq(lit(4i64));
         let predicate = goose_ir::binary(left.clone(), BinaryOp::Or, quotient.clone());
-        let batch = RowVector::new(schema, vec![Arc::new(values)])
+        let batch = RowVector::new(schema, vec![values])
             .unwrap()
             .with_selection(active);
         assert_eq!(
@@ -787,7 +783,7 @@ mod case_tests {
         for bit in [true, true, false] {
             selected.push(bit);
         }
-        let batch = RowVector::new(schema, vec![Arc::new(values)])
+        let batch = RowVector::new(schema, vec![values])
             .unwrap()
             .with_selection(SelectivityVector::from_bitmap(selected.freeze()));
         let denominator = col("n");
@@ -835,7 +831,7 @@ mod case_tests {
             ],
         )
         .unwrap();
-        let batch = RowVector::new(schema, vec![Arc::new(values)]).unwrap();
+        let batch = RowVector::new(schema, vec![values]).unwrap();
         let expr = Expr::Try(Box::new(goose_ir::binary(
             lit(8i64),
             BinaryOp::IntDiv,
@@ -894,7 +890,7 @@ mod case_tests {
             }
             SelectivityVector::from_bitmap(bitmap.freeze())
         };
-        let batch = RowVector::new(schema, vec![Arc::new(values)])
+        let batch = RowVector::new(schema, vec![values])
             .unwrap()
             .with_selection(mask(&[1, 2]));
         let expr = Expr::Try(Box::new(goose_ir::binary(

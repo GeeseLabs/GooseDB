@@ -86,8 +86,8 @@ fn disk_spill_runtime_lz4_compression_crc32_and_raii_cleanup() {
     let batch = RowVector::new_with_rows(
         Arc::clone(&schema),
         vec![
-            Arc::new(Vector::from_scalars(&DataType::Int64, &ids).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Utf8, &payloads).unwrap()),
+            Vector::from_scalars(&DataType::Int64, &ids).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &payloads).unwrap(),
         ],
         n,
     )

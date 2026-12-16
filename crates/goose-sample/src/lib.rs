@@ -693,7 +693,7 @@ fn read_sample(
         let start = morsel.offset + offset as u64;
         let vectors = columns
             .iter()
-            .map(|&index| column(index, start, len).map(Arc::new))
+            .map(|&index| column(index, start, len))
             .collect::<Result<_, _>>()?;
         let batch =
             RowVector::new_with_rows(schema.clone(), vectors, len).map_err(IoError::from_vector)?;

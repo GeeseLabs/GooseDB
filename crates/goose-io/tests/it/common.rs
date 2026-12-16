@@ -69,11 +69,11 @@ pub fn sample_batch(
         .collect();
 
     let cols = vec![
-        Arc::new(Vector::from_scalars(&DataType::Int64, &ids).unwrap()),
-        Arc::new(Vector::from_scalars(&DataType::Float64, &prices).unwrap()),
-        Arc::new(Vector::from_scalars(&DataType::Utf8, &flags).unwrap()),
-        Arc::new(Vector::from_scalars(&DataType::Date32, &dates).unwrap()),
-        Arc::new(Vector::from_scalars(&DataType::Boolean, &actives).unwrap()),
+        Vector::from_scalars(&DataType::Int64, &ids).unwrap(),
+        Vector::from_scalars(&DataType::Float64, &prices).unwrap(),
+        Vector::from_scalars(&DataType::Utf8, &flags).unwrap(),
+        Vector::from_scalars(&DataType::Date32, &dates).unwrap(),
+        Vector::from_scalars(&DataType::Boolean, &actives).unwrap(),
     ];
     let batch = RowVector::new(Arc::new(schema.clone()), cols).unwrap();
     (schema, batch)

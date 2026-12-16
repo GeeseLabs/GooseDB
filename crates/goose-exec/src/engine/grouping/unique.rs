@@ -212,7 +212,7 @@ impl Candidate {
             ctx.check_cancelled()?;
             let col = batch.column(*key);
             if batch.selection.is_none() {
-                match col.as_ref() {
+                match col {
                     Vector::Flat(goose_vector::FlatVector::Int64 {
                         values: v,
                         nulls: None,
@@ -819,9 +819,7 @@ mod tests {
                 .collect::<Vec<_>>();
             RowVector::new(
                 schema.clone(),
-                vec![Arc::new(
-                    Vector::from_scalars(&DataType::Int64, &values).unwrap(),
-                )],
+                vec![Vector::from_scalars(&DataType::Int64, &values).unwrap()],
             )
             .unwrap()
         };
@@ -839,7 +837,7 @@ mod tests {
             indices: goose_vector::AlignedBuffer::from_slice(&[1, u32::MAX, 0]),
             nulls: Some(Bitmap::from_bools(&[true, false, true])),
         });
-        let live = RowVector::new(schema.clone(), vec![Arc::new(keys)])
+        let live = RowVector::new(schema.clone(), vec![keys])
             .unwrap()
             .with_selection(SelectivityVector::from_bitmap(Bitmap::from_bools(&[
                 true, true, false,
@@ -914,7 +912,7 @@ mod tests {
             ctx.memory_pool = Some(pool.clone());
             let col =
                 Vector::from_scalars(&DataType::Int64, &values.map(ScalarValue::Int64)).unwrap();
-            let batch = RowVector::new(schema.clone(), vec![Arc::new(col)]).unwrap();
+            let batch = RowVector::new(schema.clone(), vec![col]).unwrap();
             let stream = BatchStream::from_references(vec![batch]);
             assert_eq!(candidate.proven(&stream, &ctx).unwrap(), expected);
             assert_eq!(pool.reserved_bytes(), 0);
@@ -1470,12 +1468,7 @@ mod tests {
             .unwrap();
             let dim_batch = RowVector::new_with_rows(
                 Arc::new(dim_schema.clone()),
-                vec![
-                    Arc::new(sk_vec),
-                    Arc::new(id_vec),
-                    Arc::new(first_vec),
-                    Arc::new(email_vec),
-                ],
+                vec![sk_vec, id_vec, first_vec, email_vec],
                 num_dim,
             )
             .unwrap();

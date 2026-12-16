@@ -44,7 +44,7 @@ fn nullable(bencher: Bencher, func: AggFunc) {
         })
         .collect::<Vec<_>>();
     let column = Vector::from_scalars(&DataType::Boolean, &values).unwrap();
-    let batch = RowVector::new(schema.clone(), vec![Arc::new(column)]).unwrap();
+    let batch = RowVector::new(schema.clone(), vec![column]).unwrap();
     let expr = Expr::Aggregate {
         func,
         args: vec![col_typed(None, "v", DataType::Boolean)],
@@ -72,7 +72,7 @@ fn extrema(bencher: Bencher, func: AggFunc) {
                 }
             })
             .collect::<Vec<_>>();
-        Arc::new(Vector::from_scalars(&ty, &values).unwrap())
+        Vector::from_scalars(&ty, &values).unwrap()
     };
     let batch = RowVector::new(
         schema,

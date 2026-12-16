@@ -132,9 +132,9 @@ fn build_join_datasets(left_path: &Path, right_path: &Path) {
                 RowVector::new_with_rows(
                     Arc::clone(schema),
                     vec![
-                        Arc::new(Vector::from_scalars(&DataType::Int64, &ks).unwrap()),
-                        Arc::new(Vector::from_scalars(&DataType::Int64, &ids).unwrap()),
-                        Arc::new(Vector::from_scalars(&DataType::Utf8, &pads).unwrap()),
+                        Vector::from_scalars(&DataType::Int64, &ks).unwrap(),
+                        Vector::from_scalars(&DataType::Int64, &ids).unwrap(),
+                        Vector::from_scalars(&DataType::Utf8, &pads).unwrap(),
                     ],
                     len,
                 )
@@ -766,7 +766,7 @@ fn dictionary_group_counts_survive_radix_spill() {
                 .map(|i| ScalarValue::Int64(i / 64))
                 .collect::<Vec<_>>();
             let ordinals = Vector::from_scalars(&DataType::Int64, &ordinals).unwrap();
-            RowVector::new(schema.clone(), vec![Arc::new(column), Arc::new(ordinals)]).unwrap()
+            RowVector::new(schema.clone(), vec![column, ordinals]).unwrap()
         })
         .collect();
     let mut ctx = SessionContext::with_config(ExecutionConfig {
@@ -811,8 +811,7 @@ fn grouped_extrema_rank_under_a_small_pool_without_spill() {
         if batch_id == 31 {
             keys[1023] = ScalarValue::Int64(2);
         }
-        let cols =
-            [&keys, &values].map(|v| Arc::new(Vector::from_scalars(&DataType::Int64, v).unwrap()));
+        let cols = [&keys, &values].map(|v| Vector::from_scalars(&DataType::Int64, v).unwrap());
         writer
             .write_batch(&RowVector::new(schema.clone(), cols.to_vec()).unwrap())
             .unwrap();
@@ -926,7 +925,7 @@ fn complete_group_ranking_keeps_late_contributions_in_memory_and_on_disk() {
             let keys: Vec<_> = (0..1024)
                 .map(|row| ScalarValue::Int64((batch % 16) * 1024 + row))
                 .collect();
-            let column = Arc::new(Vector::from_scalars(&DataType::Int64, &keys).unwrap());
+            let column = Vector::from_scalars(&DataType::Int64, &keys).unwrap();
             RowVector::new_with_rows(schema.clone(), vec![column.clone(), column], keys.len())
                 .unwrap()
         })

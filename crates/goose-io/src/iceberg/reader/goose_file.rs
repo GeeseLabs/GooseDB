@@ -861,7 +861,7 @@ fn adapt_goose_batch(
     if sel.as_ref().is_some_and(|s| s.active_count() == 0) {
         return Ok(None);
     }
-    let mut columns: HashMap<usize, Arc<Vector>> = HashMap::new();
+    let mut columns: HashMap<usize, Vector> = HashMap::new();
 
     // 2. Scan and runtime filters on adapted columns.
     for (column, preds) in &plan.predicates {
@@ -891,7 +891,7 @@ fn adapt_goose_batch(
     for &column in &plan.projection {
         let vector = table_column(plan, batch, start, column, &mut columns)?;
         out.push(match &selected {
-            Some(indices) => Arc::new(vector.take(indices)),
+            Some(indices) => vector.take(indices),
             None => vector,
         });
     }
@@ -910,12 +910,12 @@ fn table_column(
     batch: &RowVector,
     start: u64,
     column: usize,
-    cache: &mut HashMap<usize, Arc<Vector>>,
-) -> exn::Result<Arc<Vector>, IoError> {
+    cache: &mut HashMap<usize, Vector>,
+) -> exn::Result<Vector, IoError> {
     if let Some(vector) = cache.get(&column) {
-        return Ok(Arc::clone(vector));
+        return Ok(vector.clone());
     }
-    let stored = |file_col_idx: usize| -> exn::Result<&Arc<Vector>, IoError> {
+    let stored = |file_col_idx: usize| -> exn::Result<&Vector, IoError> {
         plan.file_columns
             .iter()
             .position(|&c| c == file_col_idx)
@@ -925,12 +925,12 @@ fn table_column(
     let rows = batch.num_rows;
     let target = &plan.full_schema.field(column).data_type;
     let vector = match &plan.column_sources[column] {
-        FileColumnSource::Direct { file_col_idx } => Arc::clone(stored(*file_col_idx)?),
+        FileColumnSource::Direct { file_col_idx } => stored(*file_col_idx)?.clone(),
         FileColumnSource::Promoted { file_col_idx, .. } => {
-            Arc::new(promote_vector(stored(*file_col_idx)?, target)?)
+            promote_vector(stored(*file_col_idx)?, target)?
         }
         FileColumnSource::Constant(value) => {
-            Arc::new(Vector::Constant(ConstantVector::new(value.clone(), rows)))
+            Vector::Constant(ConstantVector::new(value.clone(), rows))
         }
         FileColumnSource::Lineage {
             file_col_idx,
@@ -958,7 +958,7 @@ fn table_column(
                     (None, None) => goose_ir::ScalarValue::Null(DataType::Int64),
                 });
             }
-            Arc::new(Vector::from_scalars(&DataType::Int64, &values).map_err(IoError::from_vector)?)
+            Vector::from_scalars(&DataType::Int64, &values).map_err(IoError::from_vector)?
         }
         FileColumnSource::Nested { .. } => {
             exn::bail!(IoError::internal(
@@ -966,6 +966,6 @@ fn table_column(
             ))
         }
     };
-    cache.insert(column, Arc::clone(&vector));
+    cache.insert(column, vector.clone());
     Ok(vector)
 }

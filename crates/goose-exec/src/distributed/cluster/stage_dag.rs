@@ -2351,20 +2351,16 @@ mod tests {
         let batch = RowVector::new(
             Arc::new(schema.clone()),
             vec![
-                Arc::new(
-                    Vector::from_scalars(
-                        &DataType::Int64,
-                        &(0..1_000).map(ScalarValue::Int64).collect::<Vec<_>>(),
-                    )
-                    .unwrap(),
-                ),
-                Arc::new(
-                    Vector::from_scalars(
-                        &DataType::Int64,
-                        &(0..1_000).map(ScalarValue::Int64).collect::<Vec<_>>(),
-                    )
-                    .unwrap(),
-                ),
+                Vector::from_scalars(
+                    &DataType::Int64,
+                    &(0..1_000).map(ScalarValue::Int64).collect::<Vec<_>>(),
+                )
+                .unwrap(),
+                Vector::from_scalars(
+                    &DataType::Int64,
+                    &(0..1_000).map(ScalarValue::Int64).collect::<Vec<_>>(),
+                )
+                .unwrap(),
             ],
         )
         .unwrap();

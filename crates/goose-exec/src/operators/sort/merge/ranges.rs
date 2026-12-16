@@ -381,9 +381,7 @@ mod tests {
                     for chunk in values.chunks(3) {
                         let v = Vector::from_scalars(&DataType::Int64, chunk).unwrap();
                         writer
-                            .write_batch(
-                                &RowVector::new(schema.clone(), vec![Arc::new(v)]).unwrap(),
-                            )
+                            .write_batch(&RowVector::new(schema.clone(), vec![v]).unwrap())
                             .unwrap();
                     }
                     writer.finish().unwrap()
@@ -426,10 +424,7 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Utf8, false)]));
         let batch = RowVector::new(
             schema.clone(),
-            vec![Arc::new(Vector::new_constant(
-                ScalarValue::Utf8("x".repeat(8192)),
-                1,
-            ))],
+            vec![Vector::new_constant(ScalarValue::Utf8("x".repeat(8192)), 1)],
         )
         .unwrap();
         let mut runs: Vec<Box<dyn SpillFileReader>> =
@@ -490,9 +485,7 @@ mod tests {
                 }
                 let cols = [keys, payload]
                     .into_iter()
-                    .map(|values| {
-                        Arc::new(Vector::from_scalars(&DataType::Int64, &values).unwrap())
-                    })
+                    .map(|values| Vector::from_scalars(&DataType::Int64, &values).unwrap())
                     .collect();
                 writer
                     .write_batch(&RowVector::new(schema.clone(), cols).unwrap())

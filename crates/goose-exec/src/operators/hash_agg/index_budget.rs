@@ -14,7 +14,6 @@
 
 //! Admit a slot replacement before any group in the input batch is accumulated.
 //! An upper bound skips the lookup pass whenever all incoming rows could fit.
-use std::sync::Arc;
 
 use goose_vector::RowVector;
 use goose_vector::SelectivityVector;
@@ -71,7 +70,7 @@ fn tables<K: GroupKeyStore>(state: &AdaptiveState<K>) -> &[AggHashTable<K>] {
 
 pub(super) fn admit(
     state: &mut DriverAggState,
-    columns: &[Arc<Vector>],
+    columns: &[Vector],
     batch: &RowVector,
     charge: Option<&mut MemoryReservation>,
 ) -> exn::Result<Option<SlotCredit>, ExecError> {
@@ -88,14 +87,14 @@ pub(super) fn admit(
 
 fn admit_table<K: GroupKeyStore>(
     state: &mut AdaptiveState<K>,
-    columns: &[Arc<Vector>],
+    columns: &[Vector],
     batch: &RowVector,
     charge: &mut MemoryReservation,
 ) -> exn::Result<Option<SlotCredit>, ExecError> {
     let tables = tables(state);
     let rows = batch.active_rows();
     let count = columns.iter().fold(1usize, |product, col| {
-        let domain = match col.as_ref() {
+        let domain = match col {
             Vector::Dictionary(d) => d.values.len() + usize::from(d.nulls.is_some()),
             Vector::Constant(_) => 1,
             Vector::Flat(_) => rows,
@@ -148,7 +147,7 @@ fn admit_table<K: GroupKeyStore>(
 // the stack also lets us free every temporary reservation before rehashing.
 fn admit_selected<K: GroupKeyStore>(
     tables: &mut [AggHashTable<K>],
-    columns: &[Arc<Vector>],
+    columns: &[Vector],
     selected: &SelectivityVector,
     upper: usize,
     retained: &mut MemoryReservation,

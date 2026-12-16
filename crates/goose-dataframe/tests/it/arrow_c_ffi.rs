@@ -106,117 +106,97 @@ fn arrow_c_ffi_session_joins_imported_stream_with_parquet_and_iceberg() {
     let all_types_batch = RowVector::new_with_rows(
         Arc::new(all_types_schema.clone()),
         vec![
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Boolean,
-                    &[
-                        ScalarValue::Boolean(true),
-                        ScalarValue::Null(DataType::Boolean),
-                        ScalarValue::Boolean(false),
-                    ],
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int32,
-                    &[
-                        ScalarValue::Int32(10),
-                        ScalarValue::Null(DataType::Int32),
-                        ScalarValue::Int32(-7),
-                    ],
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int64,
-                    &[
-                        ScalarValue::Int64(1),
-                        ScalarValue::Int64(2),
-                        ScalarValue::Int64(3),
-                    ],
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Float32,
-                    &[
-                        ScalarValue::Float32(1.5),
-                        ScalarValue::Null(DataType::Float32),
-                        ScalarValue::Float32(-2.25),
-                    ],
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Float64,
-                    &[
-                        ScalarValue::Float64(10.125),
-                        ScalarValue::Null(DataType::Float64),
-                        ScalarValue::Float64(42.5),
-                    ],
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Date32,
-                    &[
-                        ScalarValue::Date32(19723),
-                        ScalarValue::Null(DataType::Date32),
-                        ScalarValue::Date32(20000),
-                    ],
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::TimestampMicros,
-                    &[
-                        ScalarValue::TimestampMicros(1_700_000_000_000_000),
-                        ScalarValue::Null(DataType::TimestampMicros),
-                        ScalarValue::TimestampMicros(1_700_000_000_123_456),
-                    ],
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Decimal(10, 2),
-                    &[
-                        ScalarValue::Decimal128(12345, 10, 2),
-                        ScalarValue::Null(DataType::Decimal(10, 2)),
-                        ScalarValue::Decimal128(-99, 10, 2),
-                    ],
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Utf8,
-                    &[
-                        ScalarValue::Utf8("inline".into()),
-                        ScalarValue::Null(DataType::Utf8),
-                        ScalarValue::Utf8("out-of-line longer utf8 string payload".into()),
-                    ],
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Variant,
-                    &[
-                        ScalarValue::Variant(v0.clone()),
-                        ScalarValue::Null(DataType::Variant),
-                        ScalarValue::Variant(v2.clone()),
-                    ],
-                )
-                .unwrap(),
-            ),
-            Arc::new(Vector::new_null(DataType::Null, 3)),
+            Vector::from_scalars(
+                &DataType::Boolean,
+                &[
+                    ScalarValue::Boolean(true),
+                    ScalarValue::Null(DataType::Boolean),
+                    ScalarValue::Boolean(false),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Int32,
+                &[
+                    ScalarValue::Int32(10),
+                    ScalarValue::Null(DataType::Int32),
+                    ScalarValue::Int32(-7),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &[
+                    ScalarValue::Int64(1),
+                    ScalarValue::Int64(2),
+                    ScalarValue::Int64(3),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Float32,
+                &[
+                    ScalarValue::Float32(1.5),
+                    ScalarValue::Null(DataType::Float32),
+                    ScalarValue::Float32(-2.25),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Float64,
+                &[
+                    ScalarValue::Float64(10.125),
+                    ScalarValue::Null(DataType::Float64),
+                    ScalarValue::Float64(42.5),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Date32,
+                &[
+                    ScalarValue::Date32(19723),
+                    ScalarValue::Null(DataType::Date32),
+                    ScalarValue::Date32(20000),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::TimestampMicros,
+                &[
+                    ScalarValue::TimestampMicros(1_700_000_000_000_000),
+                    ScalarValue::Null(DataType::TimestampMicros),
+                    ScalarValue::TimestampMicros(1_700_000_000_123_456),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Decimal(10, 2),
+                &[
+                    ScalarValue::Decimal128(12345, 10, 2),
+                    ScalarValue::Null(DataType::Decimal(10, 2)),
+                    ScalarValue::Decimal128(-99, 10, 2),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &[
+                    ScalarValue::Utf8("inline".into()),
+                    ScalarValue::Null(DataType::Utf8),
+                    ScalarValue::Utf8("out-of-line longer utf8 string payload".into()),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Variant,
+                &[
+                    ScalarValue::Variant(v0.clone()),
+                    ScalarValue::Null(DataType::Variant),
+                    ScalarValue::Variant(v2.clone()),
+                ],
+            )
+            .unwrap(),
+            Vector::new_null(DataType::Null, 3),
         ],
         3,
     )
@@ -266,27 +246,21 @@ fn arrow_c_ffi_session_joins_imported_stream_with_parquet_and_iceberg() {
     let ext_batch = RowVector::new_with_rows(
         Arc::new(ext_schema.clone()),
         vec![
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int64,
-                    &[ScalarValue::Int64(1), ScalarValue::Int64(2)],
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int64,
-                    &[ScalarValue::Int64(2), ScalarValue::Int64(3)],
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Variant,
-                    &[ScalarValue::Variant(t1), ScalarValue::Variant(t2)],
-                )
-                .unwrap(),
-            ),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &[ScalarValue::Int64(1), ScalarValue::Int64(2)],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &[ScalarValue::Int64(2), ScalarValue::Int64(3)],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Variant,
+                &[ScalarValue::Variant(t1), ScalarValue::Variant(t2)],
+            )
+            .unwrap(),
         ],
         2,
     )
@@ -405,9 +379,7 @@ fn arrow_c_exports_native_integer_and_binary_columns() {
         .iter()
         .map(|(v, _)| {
             let dt = v.data_type();
-            Arc::new(
-                Vector::from_scalars(&dt, &[v.clone(), ScalarValue::Null(dt.clone())]).unwrap(),
-            )
+            Vector::from_scalars(&dt, &[v.clone(), ScalarValue::Null(dt.clone())]).unwrap()
         })
         .collect();
     let expected = RowVector::new(schema, columns).unwrap();

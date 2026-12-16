@@ -658,7 +658,7 @@ impl ArrowScan<'_> {
             offset += rv.num_rows;
             let columns = proj_indices
                 .iter()
-                .map(|index| Arc::clone(&rv.columns[position(*index)]))
+                .map(|index| rv.columns[position(*index)].clone())
                 .collect();
             let batch = RowVector::new_with_rows(Arc::clone(proj_schema), columns, rv.num_rows)
                 .map_err(IoError::from_vector)?;
@@ -698,7 +698,7 @@ fn record_batch_to_row_vector(
                 arrow_array_to_vector(arr, &field.data_type, true, uuid)?
             }
         };
-        cols.push(Arc::new(vec));
+        cols.push(vec);
     }
     RowVector::new_with_rows(Arc::clone(schema), cols, num_rows).map_err(IoError::from_vector)
 }

@@ -194,10 +194,10 @@ fn goose_cooperative_cursor_steals_ready_stripes_and_yields_sole_worker_on_two_p
         let vals: Vec<i64> = (0..512_i64).map(|r| stripe_i * 512 + r).collect();
         let batch = RowVector::new(
             Arc::new(s_schema.clone()),
-            vec![Arc::new(Vector::Flat(FlatVector::Int64 {
+            vec![Vector::Flat(FlatVector::Int64 {
                 values: AlignedBuffer::from_slice(&vals),
                 nulls: None,
-            }))],
+            })],
         )
         .unwrap();
         GooseDb::append_batches(&straggler_path, "t", &s_schema, &[batch]).unwrap();
@@ -287,11 +287,11 @@ fn goose_cooperative_cursor_steals_ready_stripes_and_yields_sole_worker_on_two_p
     let l_batch = RowVector::new(
         Arc::new(l_schema.clone()),
         vec![
-            Arc::new(Vector::Flat(FlatVector::Int64 {
+            Vector::Flat(FlatVector::Int64 {
                 values: AlignedBuffer::from_slice(&keys),
                 nulls: None,
-            })),
-            Arc::new(Vector::from_scalars(&DataType::Utf8, &payloads).unwrap()),
+            }),
+            Vector::from_scalars(&DataType::Utf8, &payloads).unwrap(),
         ],
     )
     .unwrap();
@@ -445,22 +445,22 @@ fn goose_gap_bridged_coalescing_adaptive_filter_feedback_and_limit_early_stop() 
                 }
             })
             .collect();
-        let mut cols: Vec<Arc<Vector>> = vec![
-            Arc::new(Vector::Flat(FlatVector::Int64 {
+        let mut cols: Vec<Vector> = vec![
+            Vector::Flat(FlatVector::Int64 {
                 values: AlignedBuffer::from_slice(&slow),
                 nulls: None,
-            })),
-            Arc::new(Vector::Flat(FlatVector::Int64 {
+            }),
+            Vector::Flat(FlatVector::Int64 {
                 values: AlignedBuffer::from_slice(&needle),
                 nulls: None,
-            })),
+            }),
         ];
         for c in 0..8_i64 {
             let pvals: Vec<i64> = (0..n as i64).map(|i| base + i * (c + 1)).collect();
-            cols.push(Arc::new(Vector::Flat(FlatVector::Int64 {
+            cols.push(Vector::Flat(FlatVector::Int64 {
                 values: AlignedBuffer::from_slice(&pvals),
                 nulls: None,
-            })));
+            }));
         }
         let batch = RowVector::new(Arc::new(schema.clone()), cols).unwrap();
         GooseDb::append_batches(&path, "t", &schema, &[batch]).unwrap();
@@ -604,27 +604,27 @@ fn goose_always_true_zero_io_pushed_agg_narrow_decimal_and_local_uring_parity() 
             .collect();
 
         let dec = |v: &[i128]| {
-            Arc::new(Vector::Flat(FlatVector::Decimal128 {
+            Vector::Flat(FlatVector::Decimal128 {
                 values: AlignedBuffer::from_slice(v),
                 precision: 15,
                 scale: 2,
                 nulls: None,
-            }))
+            })
         };
         let batch = RowVector::new(
             Arc::new(schema.clone()),
             vec![
-                Arc::new(Vector::from_scalars(&DataType::Utf8, &rf).unwrap()),
-                Arc::new(Vector::from_scalars(&DataType::Utf8, &ls).unwrap()),
+                Vector::from_scalars(&DataType::Utf8, &rf).unwrap(),
+                Vector::from_scalars(&DataType::Utf8, &ls).unwrap(),
                 dec(&qty),
                 dec(&ep),
                 dec(&disc),
                 dec(&tax),
-                Arc::new(Vector::Flat(FlatVector::Date32 {
+                Vector::Flat(FlatVector::Date32 {
                     values: AlignedBuffer::from_slice(&ship),
                     nulls: None,
-                })),
-                Arc::new(Vector::from_scalars(&DataType::Utf8, &ptype).unwrap()),
+                }),
+                Vector::from_scalars(&DataType::Utf8, &ptype).unwrap(),
             ],
         )
         .unwrap();
@@ -806,49 +806,49 @@ fn goose_high_cardinality_q20_narrow_decimal_radix_staging_parity() {
         let sk: Vec<i64> = (0..n)
             .map(|i| ((((s * n + i) % 24_000) * 11) % 9_973) as i64)
             .collect();
-        let qty_vec: Arc<Vector> = match s {
+        let qty_vec: Vector = match s {
             0 => {
                 let vals: Vec<i128> = (0..n).map(|i| ((i % 50) as i128 + 1) * 100 + 25).collect();
-                Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                Vector::Flat(FlatVector::Decimal128 {
                     values: AlignedBuffer::from_slice(&vals),
                     precision: 15,
                     scale: 2,
                     nulls: None,
-                }))
+                })
             }
             1 => {
                 let dict = [100_i128, 250, 500, 1_775];
                 let vals: Vec<i128> = (0..n).map(|i| dict[i % dict.len()]).collect();
-                Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                Vector::Flat(FlatVector::Decimal128 {
                     values: AlignedBuffer::from_slice(&vals),
                     precision: 15,
                     scale: 2,
                     nulls: None,
-                }))
+                })
             }
             2 => {
                 let vals = vec![150_i128; n];
-                Arc::new(Vector::Flat(FlatVector::Decimal128 {
+                Vector::Flat(FlatVector::Decimal128 {
                     values: AlignedBuffer::from_slice(&vals),
                     precision: 15,
                     scale: 2,
                     nulls: None,
-                }))
+                })
             }
-            _ => Arc::new(Vector::new_null(DataType::Decimal(15, 2), n)),
+            _ => Vector::new_null(DataType::Decimal(15, 2), n),
         };
 
         let batch = RowVector::new(
             Arc::new(schema.clone()),
             vec![
-                Arc::new(Vector::Flat(FlatVector::Int64 {
+                Vector::Flat(FlatVector::Int64 {
                     values: AlignedBuffer::from_slice(&pk),
                     nulls: None,
-                })),
-                Arc::new(Vector::Flat(FlatVector::Int64 {
+                }),
+                Vector::Flat(FlatVector::Int64 {
                     values: AlignedBuffer::from_slice(&sk),
                     nulls: None,
-                })),
+                }),
                 qty_vec,
             ],
         )

@@ -189,50 +189,42 @@ fn test_row_vector_compact_and_wire_roundtrip() {
         Field::new("score", DataType::Float64, true),
         Field::new("flag", DataType::Boolean, true),
     ]));
-    let c0 = Arc::new(
-        Vector::from_scalars(
-            &DataType::Int64,
-            &[
-                ScalarValue::Int64(1),
-                ScalarValue::Int64(2),
-                ScalarValue::Int64(3),
-            ],
-        )
-        .unwrap(),
-    );
-    let c1 = Arc::new(
-        Vector::from_scalars(
-            &DataType::Utf8,
-            &[
-                ScalarValue::Utf8("short".into()),
-                ScalarValue::Null(DataType::Utf8),
-                ScalarValue::Utf8("very_long_string_for_out_of_line_buffer".into()),
-            ],
-        )
-        .unwrap(),
-    );
-    let c2 = Arc::new(
-        Vector::from_scalars(
-            &DataType::Float64,
-            &[
-                ScalarValue::Float64(1.5),
-                ScalarValue::Float64(2.5),
-                ScalarValue::Float64(3.5),
-            ],
-        )
-        .unwrap(),
-    );
-    let c3 = Arc::new(
-        Vector::from_scalars(
-            &DataType::Boolean,
-            &[
-                ScalarValue::Boolean(true),
-                ScalarValue::Boolean(false),
-                ScalarValue::Null(DataType::Boolean),
-            ],
-        )
-        .unwrap(),
-    );
+    let c0 = Vector::from_scalars(
+        &DataType::Int64,
+        &[
+            ScalarValue::Int64(1),
+            ScalarValue::Int64(2),
+            ScalarValue::Int64(3),
+        ],
+    )
+    .unwrap();
+    let c1 = Vector::from_scalars(
+        &DataType::Utf8,
+        &[
+            ScalarValue::Utf8("short".into()),
+            ScalarValue::Null(DataType::Utf8),
+            ScalarValue::Utf8("very_long_string_for_out_of_line_buffer".into()),
+        ],
+    )
+    .unwrap();
+    let c2 = Vector::from_scalars(
+        &DataType::Float64,
+        &[
+            ScalarValue::Float64(1.5),
+            ScalarValue::Float64(2.5),
+            ScalarValue::Float64(3.5),
+        ],
+    )
+    .unwrap();
+    let c3 = Vector::from_scalars(
+        &DataType::Boolean,
+        &[
+            ScalarValue::Boolean(true),
+            ScalarValue::Boolean(false),
+            ScalarValue::Null(DataType::Boolean),
+        ],
+    )
+    .unwrap();
 
     let batch = RowVector::new(Arc::clone(&schema), vec![c0, c1, c2, c3])
         .unwrap()
@@ -329,7 +321,7 @@ fn test_concrete_vector_decimal_meta_and_macroweave_macros() {
 
     // Wire round-trip + corruption check for FlatVector::Variant.
     let v_schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Variant, true)]));
-    let v_batch = RowVector::new(v_schema, vec![Arc::new(v_vec.clone())]).unwrap();
+    let v_batch = RowVector::new(v_schema, vec![v_vec.clone()]).unwrap();
     let wire = encode_row_vector_chunk(std::slice::from_ref(&v_batch));
     let decoded = decode_row_vector_chunk(&wire).unwrap();
     assert_eq!(decoded[0], v_batch);
@@ -464,10 +456,10 @@ fn test_utf8_repacks_sparse_out_of_line_slabs_on_take_and_compact() {
 
     // 2. RowVector::compact on a sliced batch (selection = None) must also repack sparse slabs.
     let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
-    let batch = RowVector::new(schema, vec![Arc::new(Vector::Flat(flat.clone()))]).unwrap();
+    let batch = RowVector::new(schema, vec![Vector::Flat(flat.clone())]).unwrap();
     let sliced = batch.slice(10, 4);
     let compacted = sliced.compact();
-    let compacted_bytes: usize = match compacted.column(0).as_ref() {
+    let compacted_bytes: usize = match compacted.column(0) {
         Vector::Flat(FlatVector::Utf8 { buffers, .. }) => buffers.iter().map(|s| s.len()).sum(),
         _ => unreachable!(),
     };
@@ -501,9 +493,9 @@ fn test_utf8_null_repack_dict_and_decimal_meta() {
     }
     let all_null_flat = b.finish().with_validity(Some(Bitmap::new_all_unset(1_000)));
     let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, true)]));
-    let batch = RowVector::new(schema, vec![Arc::new(Vector::Flat(all_null_flat))]).unwrap();
+    let batch = RowVector::new(schema, vec![Vector::Flat(all_null_flat)]).unwrap();
     let compacted = batch.compact();
-    let col = compacted.column(0).as_ref();
+    let col = compacted.column(0);
     assert_eq!(col.len(), 1_000);
     for i in 0..1_000 {
         assert!(col.is_null(i));
@@ -541,7 +533,7 @@ fn test_utf8_null_repack_dict_and_decimal_meta() {
         nulls: None,
     });
     let dict_schema = Arc::new(Schema::new(vec![Field::new("d", DataType::Utf8, false)]));
-    let dict_batch = RowVector::new(dict_schema, vec![Arc::new(dict_vec)]).unwrap();
+    let dict_batch = RowVector::new(dict_schema, vec![dict_vec]).unwrap();
     let dict_compacted = dict_batch.compact();
     assert_eq!(dict_compacted.num_rows, 3);
     assert_eq!(
@@ -566,12 +558,48 @@ fn test_utf8_null_repack_dict_and_decimal_meta() {
         DataType::Decimal(38, 0),
         true,
     )]));
-    let dec_batch = RowVector::new(dec_schema, vec![Arc::new(null_dec)]).unwrap();
+    let dec_batch = RowVector::new(dec_schema, vec![null_dec]).unwrap();
     let encoded = encode_row_vector_chunk(std::slice::from_ref(&dec_batch));
     let decoded = decode_row_vector_chunk(&encoded).unwrap();
     assert_eq!(decoded.len(), 1);
     assert_eq!(
         decoded[0].schema.field(0).data_type,
         DataType::Decimal(38, 0)
+    );
+}
+
+#[test]
+fn vector_storage_identity_distinguishes_slices_nulls_and_constants() {
+    let base = AlignedBuffer::from_slice(&[10i64, 20, 30, 40]);
+    let v_a = Vector::Flat(FlatVector::Int64 {
+        values: base.slice(0, 2),
+        nulls: None,
+    });
+    let v_b = Vector::Flat(FlatVector::Int64 {
+        values: base.slice(2, 2),
+        nulls: None,
+    });
+    assert_eq!(v_a.storage_identity(), v_a.clone().storage_identity());
+    assert!(v_a.storage_identity().is_some());
+    assert_ne!(v_a.storage_identity(), v_b.storage_identity());
+    assert_ne!(v_a.storage_identity(), v_a.slice(0, 1).storage_identity());
+
+    let nulls_a = Bitmap::from_bools(&[true, false, true, true]);
+    let with_nulls_0 = Vector::Flat(FlatVector::Int64 {
+        values: base.slice(0, 2),
+        nulls: Some(nulls_a.slice(0, 2)),
+    });
+    let with_nulls_1 = Vector::Flat(FlatVector::Int64 {
+        values: base.slice(0, 2),
+        nulls: Some(nulls_a.slice(1, 2)),
+    });
+    assert_ne!(v_a.storage_identity(), with_nulls_0.storage_identity());
+    assert_ne!(
+        with_nulls_0.storage_identity(),
+        with_nulls_1.storage_identity()
+    );
+    assert_eq!(
+        Vector::new_constant(ScalarValue::Int64(7), 4).storage_identity(),
+        None
     );
 }

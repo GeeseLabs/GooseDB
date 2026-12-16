@@ -95,7 +95,7 @@ impl RollupDictCandidate {
             return;
         }
         self.rows_seen = self.rows_seen.saturating_add(active_rows);
-        let col = batch.column(self.child_slot).as_ref();
+        let col = batch.column(self.child_slot);
         match col {
             Vector::Dictionary(d) => {
                 self.saw_dict = true;
@@ -207,14 +207,14 @@ impl UnifiedRollupColumn {
         &self,
         col: &Vector,
         selection: Option<&goose_vector::SelectivityVector>,
-    ) -> exn::Result<Arc<Vector>, ExecError> {
+    ) -> exn::Result<Vector, ExecError> {
         let len = col.len();
         if let Vector::Constant(cv) = col {
             return match cv.value() {
-                ScalarValue::Null(_) => Ok(Arc::new(Vector::new_constant(
+                ScalarValue::Null(_) => Ok(Vector::new_constant(
                     ScalarValue::Null(self.code_type.clone()),
                     len,
-                ))),
+                )),
                 ScalarValue::Utf8(s) => {
                     let id = self.table.get(s.as_bytes()).ok_or_else(|| {
                         ExecError::internal("Unified rollup dictionary missing constant label")
@@ -225,7 +225,7 @@ impl UnifiedRollupColumn {
                         DataType::UInt32 => ScalarValue::UInt32(id),
                         _ => unreachable!("invalid unified dictionary code type"),
                     };
-                    Ok(Arc::new(Vector::new_constant(scalar, len)))
+                    Ok(Vector::new_constant(scalar, len))
                 }
                 _ => Err(exn::Exn::new(ExecError::internal(
                     "Unexpected constant type in unified rollup dictionary",
@@ -404,14 +404,14 @@ impl UnifiedRollupColumn {
             }),
             _ => unreachable!("invalid unified dictionary code type"),
         };
-        Ok(Arc::new(out_vec))
+        Ok(out_vec)
     }
 }
 
 pub(in crate::engine) struct UnifiedRollupInput {
     pub stream: BatchStream,
     pub schema: Schema,
-    pub decode_slots: Vec<Option<Arc<Vector>>>,
+    pub decode_slots: Vec<Option<Vector>>,
     pub reservations: Vec<MemoryReservation>,
 }
 
@@ -429,7 +429,7 @@ pub(in crate::engine) fn drain_and_unify_rollup_input(
     metrics: &Arc<OperatorMetrics>,
 ) -> exn::Result<UnifiedRollupInput, ExecError> {
     let mut rollup_input_schema = orig_child_schema.clone();
-    let mut decode_slots: Vec<Option<Arc<Vector>>> = vec![None; num_group_exprs];
+    let mut decode_slots: Vec<Option<Vector>> = vec![None; num_group_exprs];
     let mut candidates = Vec::new();
     for (child_slot, field) in orig_child_schema.fields.iter().enumerate() {
         if field.data_type != DataType::Utf8 {
@@ -547,10 +547,8 @@ pub(in crate::engine) fn drain_and_unify_rollup_input(
                 return Ok(None);
             };
             for col_map in unified.iter() {
-                let encoded = col_map.remap_column(
-                    batch.column(col_map.child_slot).as_ref(),
-                    batch.selection.as_ref(),
-                )?;
+                let encoded = col_map
+                    .remap_column(batch.column(col_map.child_slot), batch.selection.as_ref())?;
                 batch.columns[col_map.child_slot] = encoded;
             }
             batch.schema = Arc::clone(&remapped_schema);

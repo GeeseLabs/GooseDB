@@ -98,9 +98,7 @@ fn batch(schema: &Schema, cols: impl IntoIterator<Item = Vec<ScalarValue>>) -> R
     let vectors = cols
         .into_iter()
         .enumerate()
-        .map(|(i, values)| {
-            Arc::new(Vector::from_scalars(&schema.fields[i].data_type, &values).unwrap())
-        })
+        .map(|(i, values)| Vector::from_scalars(&schema.fields[i].data_type, &values).unwrap())
         .collect();
     RowVector::new(Arc::new(schema.clone()), vectors).unwrap()
 }

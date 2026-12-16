@@ -207,11 +207,7 @@ impl BatchRowBuilder {
     }
 
     fn finish(self) -> exn::Result<RowVector, ExecError> {
-        let vectors = self
-            .cols
-            .into_iter()
-            .map(|c| Arc::new(c.finish()))
-            .collect();
+        let vectors = self.cols.into_iter().map(|c| c.finish()).collect();
         RowVector::new_with_rows(self.schema, vectors, self.len).map_err(ExecError::from_vector)
     }
 }
@@ -976,7 +972,7 @@ impl LocalSortState {
             compact
                 .columns
                 .capacity()
-                .saturating_mul(std::mem::size_of::<Arc<Vector>>()),
+                .saturating_mul(std::mem::size_of::<Vector>()),
         );
         compact.visit_allocations(|id, bytes| {
             if !self.seen_allocs.contains(&id) && !new_alloc_ids.contains(&id) {
@@ -1212,7 +1208,7 @@ impl MergeCursor {
                     .iter()
                     .take(self.schema.len())
                     .cloned()
-                    .map(|c| Arc::new(Vector::Flat(c)))
+                    .map(Vector::Flat)
                     .collect();
                 Some(
                     RowVector::new_with_rows(self.schema.clone(), cols, count)
@@ -1476,10 +1472,10 @@ impl SpillFileReader for RankedReader {
     fn read_batch(&self, idx: usize) -> exn::Result<RowVector, goose_vector::IoError> {
         let mut batch = self.reader.read_batch(idx)?;
         batch.schema = self.schema.clone();
-        batch.columns.push(Arc::new(Vector::new_constant(
+        batch.columns.push(Vector::new_constant(
             ScalarValue::UInt64(self.rank as u64),
             batch.num_rows,
-        )));
+        ));
         Ok(batch)
     }
 }
@@ -1740,7 +1736,7 @@ mod merge_budget_tests {
                 schema.clone(),
                 columns
                     .into_iter()
-                    .map(|v| Arc::new(Vector::from_scalars(&v.data_type(), &vec![v; 384]).unwrap()))
+                    .map(|v| Vector::from_scalars(&v.data_type(), &vec![v; 384]).unwrap())
                     .collect(),
             )
             .unwrap()
@@ -1804,9 +1800,7 @@ mod merge_budget_tests {
         let values = vec![ScalarValue::Utf8("a".repeat(1024)); 1024];
         let batch = RowVector::new(
             schema,
-            vec![Arc::new(
-                Vector::from_scalars(&DataType::Utf8, &values).unwrap(),
-            )],
+            vec![Vector::from_scalars(&DataType::Utf8, &values).unwrap()],
         )
         .unwrap();
         let prefix = |n: i64| scalar_fn(ScalarFunc::Left, vec![col("s"), lit(n)]);
@@ -1902,7 +1896,7 @@ mod merge_budget_tests {
             );
             let value = Vector::new_constant(ScalarValue::Utf8(format!("item-{i}")), 8);
             state
-                .ingest(RowVector::new(schema.clone(), vec![Arc::new(value)]).unwrap())
+                .ingest(RowVector::new(schema.clone(), vec![value]).unwrap())
                 .unwrap();
             state.flush_buffered_to_disk_with(None, None).unwrap();
             assert_eq!(state.reservation.bytes(), 0);
@@ -1943,9 +1937,7 @@ mod merge_budget_tests {
                 values.map(|v| v.map_or(ScalarValue::Null(DataType::Int64), ScalarValue::Int64));
             let batch = RowVector::new(
                 schema.clone(),
-                vec![Arc::new(
-                    Vector::from_scalars(&DataType::Int64, &values).unwrap(),
-                )],
+                vec![Vector::from_scalars(&DataType::Int64, &values).unwrap()],
             )
             .unwrap();
             let key = crate::expr_eval::eval_expr(&keys[0].expr, &batch).unwrap();
@@ -2001,7 +1993,7 @@ mod merge_budget_tests {
                 .collect();
             let col = Vector::from_scalars(&DataType::Utf8, &input).unwrap();
             writer
-                .write_batch(&RowVector::new(schema.clone(), vec![Arc::new(col)]).unwrap())
+                .write_batch(&RowVector::new(schema.clone(), vec![col]).unwrap())
                 .unwrap();
             runs.push(writer.finish().unwrap());
         }
@@ -2065,7 +2057,7 @@ mod merge_budget_tests {
             let mut writer = runtime.create_spill_file("smallest").unwrap();
             let batch = RowVector::new(
                 schema.clone(),
-                vec![Arc::new(Vector::new_constant(ScalarValue::UInt64(i), 1))],
+                vec![Vector::new_constant(ScalarValue::UInt64(i), 1)],
             )
             .unwrap();
             for _ in 0..if i == 3 || i == 27 { 1 } else { 8 } {
@@ -2153,7 +2145,7 @@ mod merge_budget_tests {
             let column =
                 Vector::from_scalars(&DataType::Int64, &[goose_ir::ScalarValue::Int64(n)]).unwrap();
             state
-                .ingest(RowVector::new(schema.clone(), vec![Arc::new(column)]).unwrap())
+                .ingest(RowVector::new(schema.clone(), vec![column]).unwrap())
                 .unwrap();
         }
         assert_eq!(runtime.files_created(), 1);
@@ -2232,9 +2224,7 @@ mod merge_budget_tests {
             .collect::<Vec<_>>();
         let input = RowVector::new(
             schema.clone(),
-            vec![Arc::new(
-                Vector::from_scalars(&DataType::Int64, &values).unwrap(),
-            )],
+            vec![Vector::from_scalars(&DataType::Int64, &values).unwrap()],
         )
         .unwrap();
         assert!(input.approx_memory_bytes() > pool.limit_bytes());
@@ -2299,10 +2289,7 @@ mod merge_budget_tests {
             fn read_batch(&self, idx: usize) -> exn::Result<RowVector, goose_vector::IoError> {
                 self.1.fetch_add(1, Relaxed);
                 let key = goose_ir::ScalarValue::Int64(self.2 + 2 * idx as i64);
-                Ok(
-                    RowVector::new(self.0.clone(), vec![Arc::new(Vector::new_constant(key, 1))])
-                        .unwrap(),
-                )
+                Ok(RowVector::new(self.0.clone(), vec![Vector::new_constant(key, 1)]).unwrap())
             }
         }
         let pool = MemoryPool::new(64 * 1024);
@@ -2382,7 +2369,7 @@ mod merge_budget_tests {
                 .collect();
             let vector = Vector::from_scalars(&DataType::Int64, &values).unwrap();
             Box::new(TrackedRun(
-                RowVector::new(schema.clone(), vec![Arc::new(vector)]).unwrap(),
+                RowVector::new(schema.clone(), vec![vector]).unwrap(),
                 dropped,
             ))
         };

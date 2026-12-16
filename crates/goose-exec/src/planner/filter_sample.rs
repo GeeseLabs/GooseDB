@@ -187,8 +187,8 @@ mod tests {
                 let values: Vec<_> = (chunk * batch..(chunk + 1) * batch)
                     .map(|i| ScalarValue::Int64(i % 10))
                     .collect();
-                let column = Arc::new(Vector::from_scalars(&DataType::Int64, &values).unwrap());
-                RowVector::new(Arc::new(schema.clone()), vec![Arc::clone(&column), column]).unwrap()
+                let column = Vector::from_scalars(&DataType::Int64, &values).unwrap();
+                RowVector::new(Arc::new(schema.clone()), vec![column.clone(), column]).unwrap()
             })
             .collect();
         MemoryTableSource::new("t", schema, batches)

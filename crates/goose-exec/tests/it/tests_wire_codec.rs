@@ -107,35 +107,33 @@ fn wire_lz4_compression_and_codec_roundtrip() {
         });
     }
 
-    let dict_values = Arc::new(
-        Vector::from_scalars(
-            &DataType::Utf8,
-            &[
-                ScalarValue::Utf8("alpha".into()),
-                ScalarValue::Utf8("beta".into()),
-                ScalarValue::Utf8("gamma".into()),
-                ScalarValue::Utf8("delta".into()),
-            ],
-        )
-        .unwrap(),
-    );
+    let dict_values = Vector::from_scalars(
+        &DataType::Utf8,
+        &[
+            ScalarValue::Utf8("alpha".into()),
+            ScalarValue::Utf8("beta".into()),
+            ScalarValue::Utf8("gamma".into()),
+            ScalarValue::Utf8("delta".into()),
+        ],
+    )
+    .unwrap();
     let dict_indices: Vec<u32> = (0..n).map(|i| (i % 4) as u32).collect();
 
     let batch = RowVector::new_with_rows(
         Arc::clone(&schema),
         vec![
-            Arc::new(Vector::from_scalars(&DataType::Int64, &i64s).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Decimal(24, 2), &decs).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Utf8, &strs).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Variant, &vars).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Boolean, &bools).unwrap()),
-            Arc::new(Vector::new_constant(ScalarValue::Int64(42), n)),
-            Arc::new(Vector::Dictionary(DictionaryVector {
+            Vector::from_scalars(&DataType::Int64, &i64s).unwrap(),
+            Vector::from_scalars(&DataType::Decimal(24, 2), &decs).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &strs).unwrap(),
+            Vector::from_scalars(&DataType::Variant, &vars).unwrap(),
+            Vector::from_scalars(&DataType::Boolean, &bools).unwrap(),
+            Vector::new_constant(ScalarValue::Int64(42), n),
+            Vector::Dictionary(DictionaryVector {
                 indices: dict_indices.into(),
                 values: Arc::new(dict_values.to_flat()),
                 nulls: None,
-            })),
-            Arc::new(Vector::from_scalars(&DataType::Float64, &f64s).unwrap()),
+            }),
+            Vector::from_scalars(&DataType::Float64, &f64s).unwrap(),
         ],
         n,
     )

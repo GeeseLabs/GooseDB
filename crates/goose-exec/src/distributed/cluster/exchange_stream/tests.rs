@@ -153,7 +153,7 @@ mod replay_tests {
         let frame = |rows| {
             let batch = RowVector::new(
                 schema.clone(),
-                vec![Arc::new(Vector::new_constant(ScalarValue::Int64(1), rows))],
+                vec![Vector::new_constant(ScalarValue::Int64(1), rows)],
             )
             .unwrap();
             goose_vector::encode_row_vector_chunk(&[batch])
@@ -254,10 +254,7 @@ mod replay_tests {
         let frame = |val, rows| {
             let batch = RowVector::new(
                 schema.clone(),
-                vec![Arc::new(Vector::new_constant(
-                    ScalarValue::Int64(val),
-                    rows,
-                ))],
+                vec![Vector::new_constant(ScalarValue::Int64(val), rows)],
             )
             .unwrap();
             goose_vector::encode_row_vector_chunk(&[batch])
@@ -378,7 +375,7 @@ mod replay_tests {
         let frame = |val| {
             let batch = RowVector::new(
                 schema.clone(),
-                vec![Arc::new(Vector::new_constant(ScalarValue::Int64(val), 4))],
+                vec![Vector::new_constant(ScalarValue::Int64(val), 4)],
             )
             .unwrap();
             goose_vector::encode_row_vector_chunk(&[batch])
@@ -561,11 +558,8 @@ mod replay_tests {
         let store: Arc<dyn ShuffleStore> = barrier_store.clone();
 
         let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
-        let batch = RowVector::new(
-            schema,
-            vec![Arc::new(Vector::new_constant(ScalarValue::Int64(1), 2))],
-        )
-        .unwrap();
+        let batch =
+            RowVector::new(schema, vec![Vector::new_constant(ScalarValue::Int64(1), 2)]).unwrap();
         let encoded = goose_vector::encode_row_vector_chunk(&[batch]);
 
         let write_pool = MemoryPool::unbounded();
@@ -777,7 +771,7 @@ mod replay_tests {
         let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
         let batch = RowVector::new(
             schema.clone(),
-            vec![Arc::new(Vector::new_constant(ScalarValue::Int64(7), 8))],
+            vec![Vector::new_constant(ScalarValue::Int64(7), 8)],
         )
         .unwrap();
         let encoded = goose_vector::encode_row_vector_chunk(&[batch]);

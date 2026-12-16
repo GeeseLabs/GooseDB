@@ -47,7 +47,7 @@ fn build_sparse_int64_join(
     .unwrap();
     let batch = RowVector::new_with_rows(
         Arc::new(build_schema.clone()),
-        vec![Arc::new(key_vec), Arc::new(payload_col)],
+        vec![key_vec, payload_col],
         keys.len(),
     )
     .unwrap();

@@ -398,7 +398,7 @@ fn promoted_partition_values_use_the_current_manifest_and_summary_types() {
 
 fn stage_scalar(dir: &Path, schema: &Schema, value: ScalarValue) -> IcebergStagedFile {
     let column = Vector::from_scalars(&schema.field(0).data_type, &[value]).unwrap();
-    let batch = RowVector::new(Arc::new(schema.clone()), vec![Arc::new(column)]).unwrap();
+    let batch = RowVector::new(Arc::new(schema.clone()), vec![column]).unwrap();
     stage_batch(dir, "part.parquet", &[1], &batch)
 }
 
@@ -1146,10 +1146,8 @@ fn check_nested_column_writes(nested: serde_json::Value, last_id: i32, json: &st
     let batch = RowVector::new(
         Arc::new(schema.clone()),
         vec![
-            Arc::new(Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(7)]).unwrap()),
-            Arc::new(
-                Vector::from_scalars(&DataType::Variant, &[ScalarValue::Variant(payload)]).unwrap(),
-            ),
+            Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(7)]).unwrap(),
+            Vector::from_scalars(&DataType::Variant, &[ScalarValue::Variant(payload)]).unwrap(),
         ],
     )
     .unwrap();

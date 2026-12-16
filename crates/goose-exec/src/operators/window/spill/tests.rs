@@ -36,9 +36,7 @@ fn spill_gathers_mixed_and_uniform_strings_without_retaining_unselected_values()
     ];
     let source = RowVector::new(
         schema,
-        vec![Arc::new(
-            Vector::from_scalars(&DataType::Utf8, &values).unwrap(),
-        )],
+        vec![Vector::from_scalars(&DataType::Utf8, &values).unwrap()],
     )
     .unwrap();
     for (ids, expected, constant) in [
@@ -55,10 +53,7 @@ fn spill_gathers_mixed_and_uniform_strings_without_retaining_unselected_values()
         ),
     ] {
         let output = materialize_rows(&source, &ids).unwrap();
-        assert_eq!(
-            matches!(output.column(0).as_ref(), Vector::Constant(_)),
-            constant
-        );
+        assert_eq!(matches!(output.column(0), Vector::Constant(_)), constant);
         assert_eq!(
             (0..output.num_rows)
                 .map(|i| output.column(0).get_scalar(i))
@@ -149,7 +144,7 @@ fn batches() -> (Arc<Schema>, Vec<RowVector>) {
                             }
                         })
                         .collect();
-                    Arc::new(Vector::from_scalars(&schema.fields[i].data_type, &values).unwrap())
+                    Vector::from_scalars(&schema.fields[i].data_type, &values).unwrap()
                 })
                 .collect();
             RowVector::new(schema.clone(), columns).unwrap()
@@ -256,9 +251,7 @@ fn spilled_window_retries_expanding_arguments_during_validation_and_replay() {
         .collect::<Vec<_>>();
     let batch = RowVector::new(
         schema.clone(),
-        vec![Arc::new(
-            Vector::from_scalars(&DataType::Utf8, &values).unwrap(),
-        )],
+        vec![Vector::from_scalars(&DataType::Utf8, &values).unwrap()],
     )
     .unwrap();
     let arg = scalar_fn(
@@ -301,10 +294,7 @@ fn spilled_window_retries_expanding_arguments_during_validation_and_replay() {
         ])),
         vec![
             batch.column(0).clone(),
-            Arc::new(Vector::new_constant(
-                ScalarValue::Utf8("z".repeat(16 << 20)),
-                256,
-            )),
+            Vector::new_constant(ScalarValue::Utf8("z".repeat(16 << 20)), 256),
         ],
     )
     .unwrap();
@@ -351,9 +341,7 @@ fn partition_writer_releases_each_expanded_key_before_the_next() {
         .collect::<Vec<ScalarValue>>();
     let batch = RowVector::new(
         schema.clone(),
-        vec![Arc::new(
-            Vector::from_scalars(&DataType::Utf8, &values).unwrap(),
-        )],
+        vec![Vector::from_scalars(&DataType::Utf8, &values).unwrap()],
     )
     .unwrap();
     let keys =
@@ -451,14 +439,14 @@ fn guarded_partition_replay_releases_unrelated_spill_payloads() {
             RowVector::new(
                 input.clone(),
                 vec![
-                    Arc::new(Vector::Flat(FlatVector::Boolean {
+                    Vector::Flat(FlatVector::Boolean {
                         values: flags.freeze(),
                         nulls: None,
                         len: 32,
-                    })),
-                    Arc::new(Vector::Flat(payload.finish())),
-                    Arc::new(Vector::Flat(casts.finish())),
-                    Arc::new(Vector::new_constant(1_i64.into(), 32)),
+                    }),
+                    Vector::Flat(payload.finish()),
+                    Vector::Flat(casts.finish()),
+                    Vector::new_constant(1_i64.into(), 32),
                 ],
             )
             .unwrap()
@@ -536,11 +524,8 @@ fn guarded_partition_replay_releases_unrelated_spill_payloads() {
     for row in 0..32 {
         small_builder.append_str(&format!("{row:020}"));
     }
-    let small_batch = RowVector::new(
-        small_schema,
-        vec![Arc::new(Vector::Flat(small_builder.finish()))],
-    )
-    .unwrap();
+    let small_batch =
+        RowVector::new(small_schema, vec![Vector::Flat(small_builder.finish())]).unwrap();
     let materialized = super::runs::materialize_slice(&small_batch).unwrap();
     assert!(
         materialized.approx_memory_bytes() < 4096,
@@ -559,14 +544,9 @@ fn spill_checks_partition_keys_across_the_batch_crossing_the_cap() {
         RowVector::new(
             input.clone(),
             vec![
-                Arc::new(
-                    Vector::from_scalars(&DataType::Utf8, &vec![ScalarValue::Utf8(c.into()); 256])
-                        .unwrap(),
-                ),
-                Arc::new(
-                    Vector::from_scalars(&DataType::Int64, &vec![ScalarValue::Int64(d); 256])
-                        .unwrap(),
-                ),
+                Vector::from_scalars(&DataType::Utf8, &vec![ScalarValue::Utf8(c.into()); 256])
+                    .unwrap(),
+                Vector::from_scalars(&DataType::Int64, &vec![ScalarValue::Int64(d); 256]).unwrap(),
             ],
         )
         .unwrap()
@@ -652,8 +632,8 @@ fn parallel_partition_errors_follow_key_order_across_lanes() {
     let batch = RowVector::new(
         schema.clone(),
         vec![
-            Arc::new(Vector::from_scalars(&DataType::Utf8, &strings).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Int64, &divisors).unwrap()),
+            Vector::from_scalars(&DataType::Utf8, &strings).unwrap(),
+            Vector::from_scalars(&DataType::Int64, &divisors).unwrap(),
         ],
     )
     .unwrap();
@@ -763,9 +743,7 @@ fn window_partition_splits_decoded_batch_under_shared_pool_pressure() {
     let values: Vec<_> = (0..count).map(ScalarValue::Int64).collect();
     let batch = RowVector::new(
         schema.clone(),
-        vec![Arc::new(
-            Vector::from_scalars(&DataType::Int64, &values).unwrap(),
-        )],
+        vec![Vector::from_scalars(&DataType::Int64, &values).unwrap()],
     )
     .unwrap();
     let pool = MemoryPool::new(64 * 1024);
@@ -823,8 +801,8 @@ fn spilled_window_rechunks_an_oversized_upstream_batch() {
     let source = RowVector::new(
         input.clone(),
         vec![
-            Arc::new(Vector::new_constant(ScalarValue::Int64(0), count)),
-            Arc::new(Vector::from_scalars(&DataType::Int64, &orders).unwrap()),
+            Vector::new_constant(ScalarValue::Int64(0), count),
+            Vector::from_scalars(&DataType::Int64, &orders).unwrap(),
         ],
     )
     .unwrap();
@@ -886,11 +864,7 @@ fn spilled_window_reports_an_unrepresentable_row_as_memory_limit_exceeded() {
     )]));
     let pool = MemoryPool::new(192 * 1024);
     let value = ScalarValue::Utf8("x".repeat(pool.limit_bytes() + 1));
-    let source = RowVector::new(
-        input.clone(),
-        vec![Arc::new(Vector::new_constant(value, 1))],
-    )
-    .unwrap();
+    let source = RowVector::new(input.clone(), vec![Vector::new_constant(value, 1)]).unwrap();
     let mut rank = window(WindowFunc::RowNumber, vec![], None, None, DataType::Int64);
     rank.partition_by.clear();
     rank.order_by.clear();
@@ -925,9 +899,7 @@ fn spilled_window_flushes_expanding_offset_output_and_retries_current_row() {
     let values: Vec<_> = (0..count as i64).map(ScalarValue::Int64).collect();
     let source = RowVector::new(
         input.clone(),
-        vec![Arc::new(
-            Vector::from_scalars(&DataType::Int64, &values).unwrap(),
-        )],
+        vec![Vector::from_scalars(&DataType::Int64, &values).unwrap()],
     )
     .unwrap();
     let fallback = ScalarValue::Utf8("z".repeat(8192));
@@ -1017,8 +989,8 @@ fn check_spilled_range(
             RowVector::new(
                 input.clone(),
                 vec![
-                    Arc::new(Vector::from_scalars(&DataType::Int64, &ids).unwrap()),
-                    Arc::new(Vector::from_scalars(&ty, &keys).unwrap()),
+                    Vector::from_scalars(&DataType::Int64, &ids).unwrap(),
+                    Vector::from_scalars(&ty, &keys).unwrap(),
                 ],
             )
             .unwrap()
@@ -1499,13 +1471,13 @@ fn shared_dictionary_input_batches_deduplicate_label_slab_charge() {
         let batch = RowVector::new(
             Arc::clone(&input_schema),
             vec![
-                Arc::new(Vector::from_scalars(&DataType::Int64, &grps).unwrap()),
-                Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
+                Vector::from_scalars(&DataType::Int64, &grps).unwrap(),
+                Vector::Dictionary(goose_vector::DictionaryVector {
                     indices: goose_vector::AlignedBuffer::from_slice(&indices),
                     values: Arc::clone(&labels),
                     nulls: None,
-                })),
-                Arc::new(Vector::from_scalars(&DataType::Int64, &metrics).unwrap()),
+                }),
+                Vector::from_scalars(&DataType::Int64, &metrics).unwrap(),
             ],
         )
         .unwrap();
@@ -1614,13 +1586,13 @@ fn dropping_first_batch_or_compacting_prefix_keeps_shared_slab_charged() {
         RowVector::new(
             Arc::clone(&input_schema),
             vec![
-                Arc::new(Vector::from_scalars(&DataType::Int64, &grps).unwrap()),
-                Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
+                Vector::from_scalars(&DataType::Int64, &grps).unwrap(),
+                Vector::Dictionary(goose_vector::DictionaryVector {
                     indices: goose_vector::AlignedBuffer::from_slice(&indices),
                     values: Arc::clone(&labels),
                     nulls: None,
-                })),
-                Arc::new(Vector::from_scalars(&DataType::Int64, &metrics).unwrap()),
+                }),
+                Vector::from_scalars(&DataType::Int64, &metrics).unwrap(),
             ],
         )
         .unwrap()
@@ -1835,10 +1807,10 @@ fn fused_post_filter_matches_exact_rows_and_preserves_metrics_in_memory_and_spil
             RowVector::new(
                 input.clone(),
                 vec![
-                    Arc::new(Vector::from_scalars(&DataType::Int64, &p).unwrap()),
-                    Arc::new(Vector::from_scalars(&DataType::Int64, &o).unwrap()),
-                    Arc::new(Vector::from_scalars(&DataType::Int64, &a).unwrap()),
-                    Arc::new(Vector::from_scalars(&DataType::Int64, &b).unwrap()),
+                    Vector::from_scalars(&DataType::Int64, &p).unwrap(),
+                    Vector::from_scalars(&DataType::Int64, &o).unwrap(),
+                    Vector::from_scalars(&DataType::Int64, &a).unwrap(),
+                    Vector::from_scalars(&DataType::Int64, &b).unwrap(),
                 ],
             )
             .unwrap(),
@@ -1967,12 +1939,12 @@ fn bounded_pool_compact_rank_never_silently_drops_input_on_oom() {
     let batch = RowVector::new(
         Arc::clone(&input_schema),
         vec![
-            Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
+            Vector::Dictionary(goose_vector::DictionaryVector {
                 indices: goose_vector::AlignedBuffer::from_slice(&indices),
                 values: Arc::clone(&labels),
                 nulls: None,
-            })),
-            Arc::new(Vector::from_scalars(&DataType::Int64, &ord_vals).unwrap()),
+            }),
+            Vector::from_scalars(&DataType::Int64, &ord_vals).unwrap(),
         ],
     )
     .unwrap();

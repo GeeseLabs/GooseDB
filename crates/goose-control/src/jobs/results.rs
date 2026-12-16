@@ -757,7 +757,7 @@ impl SpillWriter {
     fn push(&mut self, mut out: RowVector) -> exn::Result<(), ControlError> {
         for col in &mut out.columns {
             if col.data_type() == DataType::Null {
-                *col = Arc::new(Vector::new_null(DataType::Utf8, out.num_rows));
+                *col = Vector::new_null(DataType::Utf8, out.num_rows);
             }
         }
         out.schema = self.schema.clone();
@@ -1026,7 +1026,7 @@ impl TableSource for MaterializedParquetTableSource {
 fn normalize_null_columns(batch: &mut RowVector, schema: Arc<Schema>) {
     for (i, f) in schema.fields.iter().enumerate() {
         if f.data_type == DataType::Null {
-            batch.columns[i] = Arc::new(Vector::new_null(DataType::Null, batch.num_rows));
+            batch.columns[i] = Vector::new_null(DataType::Null, batch.num_rows);
         }
     }
     batch.schema = schema;

@@ -1415,29 +1415,27 @@ mod tests {
         ]));
         let dim_batch = RowVector::new(
             dim_schema.clone(),
-            vec![Arc::new(
+            vec![
                 Vector::from_scalars(
                     &DataType::Int64,
                     &(0..16i64).map(ScalarValue::Int64).collect::<Vec<_>>(),
                 )
                 .unwrap(),
-            )],
+            ],
         )
         .unwrap();
         let fact_rows = (SMALL_LEAF_STAGE_MAX_ROWS as usize) + 1_024;
         let fact_batch = RowVector::new(
             fact_schema.clone(),
             vec![
-                Arc::new(
-                    Vector::from_scalars(
-                        &DataType::Int64,
-                        &(0..fact_rows as i64)
-                            .map(|i| ScalarValue::Int64(i % 32))
-                            .collect::<Vec<_>>(),
-                    )
-                    .unwrap(),
-                ),
-                Arc::new(Vector::new_constant(ScalarValue::Int64(1), fact_rows)),
+                Vector::from_scalars(
+                    &DataType::Int64,
+                    &(0..fact_rows as i64)
+                        .map(|i| ScalarValue::Int64(i % 32))
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap(),
+                Vector::new_constant(ScalarValue::Int64(1), fact_rows),
             ],
         )
         .unwrap();

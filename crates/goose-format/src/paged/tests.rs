@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::Arc;
-
 use goose_ir::BinaryOp;
 use goose_ir::Field;
 use goose_ir::ScalarValue;
@@ -268,7 +266,7 @@ fn byte_stream_split_pages_round_trip_every_lane_width() {
             values[1].clone(),
             values[0].clone(),
         ];
-        let vector = Arc::new(Vector::from_scalars(&ty, &scalars).unwrap());
+        let vector = Vector::from_scalars(&ty, &scalars).unwrap();
         let field = Field::new("v", ty.clone(), true);
         let mut out = std::io::Cursor::new(vec![0u8; 16]);
         out.set_position(16);
@@ -383,15 +381,13 @@ fn dict_mask_selection_matches_rows_for_every_code_width() {
         dict_lens.sort_unstable();
         dict_lens.dedup();
         for dict_len in dict_lens {
-            let dict = Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int64,
-                    &(0..dict_len as i64)
-                        .map(ScalarValue::Int64)
-                        .collect::<Vec<_>>(),
-                )
-                .unwrap(),
-            );
+            let dict = Vector::from_scalars(
+                &DataType::Int64,
+                &(0..dict_len as i64)
+                    .map(ScalarValue::Int64)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
             let mask: Vec<bool> = (0..dict_len).map(|_| next() % 3 == 0).collect();
             for num_rows in [V2_PAGE_ROWS, 1_000] {
                 let valid_codes = dict_len.min(span) as u64;
@@ -481,7 +477,7 @@ fn dict_mask_selection_matches_rows_for_every_code_width() {
     }
 
     // Constant code pages select every active valid row when code 0 matches, and none otherwise.
-    let dict = Arc::new(Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(7)]).unwrap());
+    let dict = Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(7)]).unwrap();
     let (entry, raw) = dict_bitpack_page(&[0; 100], 0, None);
     for (mask, expected) in [(vec![true], 100), (vec![false], 0)] {
         let (sel, _) = eval_v2_page_predicates(
@@ -713,7 +709,7 @@ fn write_auto_column(
     page_rows: usize,
     choice: EncodingChoice,
 ) -> (Vec<u8>, PagedColumnMeta) {
-    let vector = Arc::new(Vector::from_scalars(&field.data_type, scalars).unwrap());
+    let vector = Vector::from_scalars(&field.data_type, scalars).unwrap();
     let mut out = std::io::Cursor::new(vec![0u8; 16]);
     out.set_position(16);
     let written = write_paged_column(
@@ -995,7 +991,7 @@ fn wide_decimal_chunks_take_integer_encodings_when_values_fit_i64() {
         ("bounds", &bounds, PhysicalType::Int64),
     ];
     for (name, scalars, physical_type) in cases {
-        let vector = Arc::new(Vector::from_scalars(&ty, scalars).unwrap());
+        let vector = Vector::from_scalars(&ty, scalars).unwrap();
         let mut out = std::io::Cursor::new(vec![0u8; 16]);
         out.set_position(16);
         let written = write_paged_column(

@@ -804,7 +804,7 @@ mod local_catalog_tests {
     fn ints(values: &[i64]) -> RowVector {
         let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
         let scalars: Vec<ScalarValue> = values.iter().copied().map(ScalarValue::Int64).collect();
-        let column = Arc::new(Vector::from_scalars(&DataType::Int64, &scalars).unwrap());
+        let column = Vector::from_scalars(&DataType::Int64, &scalars).unwrap();
         RowVector::new(Arc::new(schema), vec![column]).unwrap()
     }
 

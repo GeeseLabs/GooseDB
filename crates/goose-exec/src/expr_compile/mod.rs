@@ -172,7 +172,7 @@ impl CompiledProgram {
         Ok(())
     }
 
-    pub fn eval(&self, batch: &RowVector) -> exn::Result<Vec<Arc<Vector>>, ExecError> {
+    pub fn eval(&self, batch: &RowVector) -> exn::Result<Vec<Vector>, ExecError> {
         self.eval_with_active(batch, batch.selection.as_ref())
     }
 
@@ -180,7 +180,7 @@ impl CompiledProgram {
         &self,
         batch: &RowVector,
         active: Option<&SelectivityVector>,
-    ) -> exn::Result<Vec<Arc<Vector>>, ExecError> {
+    ) -> exn::Result<Vec<Vector>, ExecError> {
         self.validate_batch(batch)?;
         self.block.eval(batch, active, false)
     }
@@ -189,7 +189,7 @@ impl CompiledProgram {
         &self,
         batch: &RowVector,
         active: Option<&SelectivityVector>,
-    ) -> exn::Result<Arc<Vector>, ExecError> {
+    ) -> exn::Result<Vector, ExecError> {
         self.check_single()?;
         self.validate_batch(batch)?;
         self.block.one(batch, active, false)
@@ -222,7 +222,7 @@ impl CompiledProgram {
     pub(crate) fn try_eval_trusted(
         &self,
         batch: &RowVector,
-    ) -> Option<exn::Result<Vec<Arc<Vector>>, ExecError>> {
+    ) -> Option<exn::Result<Vec<Vector>, ExecError>> {
         self.try_eval_trusted_with_active(batch, batch.selection.as_ref())
     }
 
@@ -230,7 +230,7 @@ impl CompiledProgram {
         &self,
         batch: &RowVector,
         active: Option<&SelectivityVector>,
-    ) -> Option<exn::Result<Vec<Arc<Vector>>, ExecError>> {
+    ) -> Option<exn::Result<Vec<Vector>, ExecError>> {
         if !self.matches_batch_schema(batch) {
             return None;
         }
@@ -241,7 +241,7 @@ impl CompiledProgram {
         &self,
         batch: &RowVector,
         active: Option<&SelectivityVector>,
-    ) -> exn::Result<Vec<Arc<Vector>>, ExecError> {
+    ) -> exn::Result<Vec<Vector>, ExecError> {
         self.block.eval(batch, active, false)
     }
 
@@ -249,7 +249,7 @@ impl CompiledProgram {
         &self,
         batch: &RowVector,
         active: Option<&SelectivityVector>,
-    ) -> Option<exn::Result<Arc<Vector>, ExecError>> {
+    ) -> Option<exn::Result<Vector, ExecError>> {
         if !self.matches_batch_schema(batch) {
             return None;
         }
@@ -263,7 +263,7 @@ impl CompiledProgram {
         &self,
         batch: &RowVector,
         active: Option<&SelectivityVector>,
-    ) -> Option<exn::Result<Arc<Vector>, ExecError>> {
+    ) -> Option<exn::Result<Vector, ExecError>> {
         if !self.matches_batch_schema(batch) {
             return None;
         }
@@ -277,7 +277,7 @@ impl CompiledProgram {
         &self,
         batch: &RowVector,
         rows: &[u32],
-    ) -> Option<exn::Result<Arc<Vector>, ExecError>> {
+    ) -> Option<exn::Result<Vector, ExecError>> {
         if !self.matches_batch_schema(batch) {
             return None;
         }
@@ -312,7 +312,7 @@ impl CompiledProgram {
         &self,
         batch: &RowVector,
         active: Option<&SelectivityVector>,
-    ) -> exn::Result<Arc<Vector>, ExecError> {
+    ) -> exn::Result<Vector, ExecError> {
         self.check_single()?;
         self.block.one(batch, active, false)
     }
@@ -330,7 +330,7 @@ impl CompiledProgram {
         &self,
         batch: &RowVector,
         rows: &[u32],
-    ) -> exn::Result<Arc<Vector>, ExecError> {
+    ) -> exn::Result<Vector, ExecError> {
         self.check_single()?;
         self.block.on_rows(
             eval::Frame {

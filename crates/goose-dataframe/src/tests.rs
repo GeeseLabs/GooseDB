@@ -76,7 +76,7 @@ fn a_single_sql_scan_outlives_its_first_aws_session() {
         .map(|n| ScalarValue::Int64((n * 65_537) % 131_072))
         .collect();
     let column = Vector::from_scalars(&DataType::Int64, &values).unwrap();
-    let row = RowVector::new(Arc::new(schema.clone()), vec![Arc::new(column)]).unwrap();
+    let row = RowVector::new(Arc::new(schema.clone()), vec![column]).unwrap();
     write_parquet_file(&tmp, &schema, &[row], 8192).unwrap();
     let store = Arc::new(RotatingStore::new(std::fs::read(&tmp).unwrap()));
     std::fs::remove_file(tmp).unwrap();
@@ -129,22 +129,18 @@ fn test_object_store_sql_join_agg_and_limit_cancellation() {
     let dim_batch = RowVector::new(
         Arc::new(dim_schema.clone()),
         vec![
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int64,
-                    &(1..=10i64).map(ScalarValue::Int64).collect::<Vec<_>>(),
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Utf8,
-                    &(1..=10usize)
-                        .map(|i| ScalarValue::Utf8(if i % 2 == 0 { "EAST" } else { "WEST" }.into()))
-                        .collect::<Vec<_>>(),
-                )
-                .unwrap(),
-            ),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &(1..=10i64).map(ScalarValue::Int64).collect::<Vec<_>>(),
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Utf8,
+                &(1..=10usize)
+                    .map(|i| ScalarValue::Utf8(if i % 2 == 0 { "EAST" } else { "WEST" }.into()))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
         ],
     )
     .unwrap();
@@ -170,9 +166,9 @@ fn test_object_store_sql_join_agg_and_limit_cancellation() {
             RowVector::new(
                 Arc::new(fact_schema.clone()),
                 vec![
-                    Arc::new(Vector::from_scalars(&DataType::Int64, &ids).unwrap()),
-                    Arc::new(Vector::from_scalars(&DataType::Int64, &dim_ids).unwrap()),
-                    Arc::new(Vector::from_scalars(&DataType::Int64, &amts).unwrap()),
+                    Vector::from_scalars(&DataType::Int64, &ids).unwrap(),
+                    Vector::from_scalars(&DataType::Int64, &dim_ids).unwrap(),
+                    Vector::from_scalars(&DataType::Int64, &amts).unwrap(),
                 ],
             )
             .unwrap(),
@@ -333,10 +329,10 @@ read_only=false"#,
     let batch = RowVector::new(
         Arc::new(schema.clone()),
         vec![
-            Arc::new(Vector::from_scalars(&DataType::Int64, &ids).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Int32, &yrs).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Utf8, &regs).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Int64, &revs).unwrap()),
+            Vector::from_scalars(&DataType::Int64, &ids).unwrap(),
+            Vector::from_scalars(&DataType::Int32, &yrs).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &regs).unwrap(),
+            Vector::from_scalars(&DataType::Int64, &revs).unwrap(),
         ],
     )
     .unwrap();
@@ -502,28 +498,24 @@ fn cloned_self_join_remaps_qualified_prebound_right_filter() {
     let batch = RowVector::new(
         Arc::new(schema.clone()),
         vec![
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int64,
-                    &[
-                        ScalarValue::Int64(1),
-                        ScalarValue::Int64(1),
-                        ScalarValue::Int64(1),
-                    ],
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Int64,
-                    &[
-                        ScalarValue::Int64(10),
-                        ScalarValue::Int64(20),
-                        ScalarValue::Int64(30),
-                    ],
-                )
-                .unwrap(),
-            ),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &[
+                    ScalarValue::Int64(1),
+                    ScalarValue::Int64(1),
+                    ScalarValue::Int64(1),
+                ],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Int64,
+                &[
+                    ScalarValue::Int64(10),
+                    ScalarValue::Int64(20),
+                    ScalarValue::Int64(30),
+                ],
+            )
+            .unwrap(),
         ],
     )
     .unwrap();

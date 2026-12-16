@@ -364,9 +364,7 @@ pub(crate) fn row_vector_from_columns(
         .iter()
         .zip(columns)
         .map(|(field, values)| {
-            Vector::from_scalars(&field.data_type, values)
-                .map(Arc::new)
-                .map_err(DataFrameError::from_vector)
+            Vector::from_scalars(&field.data_type, values).map_err(DataFrameError::from_vector)
         })
         .collect::<exn::Result<Vec<_>, _>>()?;
     RowVector::new_with_rows(Arc::new(schema.clone()), cols, num_rows)

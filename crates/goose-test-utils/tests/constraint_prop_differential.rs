@@ -73,7 +73,7 @@ fn context() -> Catalog {
         );
         let vectors = cols
             .iter()
-            .map(|(_, v)| Arc::new(Vector::from_scalars(&v[0].data_type(), v).unwrap()))
+            .map(|(_, v)| Vector::from_scalars(&v[0].data_type(), v).unwrap())
             .collect();
         let batch = RowVector::new(Arc::new(schema.clone()), vectors).unwrap();
         ctx.0.insert(

@@ -386,7 +386,7 @@ pub fn sink_summary_to_batch(summary: &SinkCommitInfo) -> exn::Result<RowVector,
         ),
     ]
     .into_iter()
-    .map(|(dt, sv)| Vector::from_scalars(&dt, &[sv]).map(Arc::new))
+    .map(|(dt, sv)| Vector::from_scalars(&dt, &[sv]))
     .collect::<Result<Vec<_>, _>>()
     .map_err(ExecError::from_vector)?;
     RowVector::new(schema, cols).map_err(ExecError::from_vector)
@@ -1051,7 +1051,7 @@ fn execute_cascading_rollup(
     let mut rollup_input_schema = input.schema();
     let mut kept_dicts = Vec::new();
     let mut unified_reservations = Vec::new();
-    let mut decode_slots: Vec<Option<Arc<Vector>>> = vec![None; group_exprs.len()];
+    let mut decode_slots: Vec<Option<Vector>> = vec![None; group_exprs.len()];
     let input = if !child_dicts.is_empty() {
         let orig_child_schema = input.schema();
         let n = group_exprs.len();
@@ -1078,7 +1078,7 @@ fn execute_cascading_rollup(
             if passthrough_ok {
                 let slot = rollup_slot.unwrap();
                 rollup_input_schema.fields[child_slot].data_type = dict.code_type.clone();
-                decode_slots[slot] = Some(Arc::clone(dict.labels()));
+                decode_slots[slot] = Some(dict.labels().clone());
                 dict.group_slot = slot;
                 kept_dicts.push(dict);
             } else {

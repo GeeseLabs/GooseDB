@@ -103,8 +103,8 @@ impl SetOperation<'_> {
                 let mut hashes = vec![0; dense.num_rows];
                 let width = dense.columns.len();
                 for (i, col) in dense.columns.iter_mut().enumerate() {
-                    if matches!(col.as_ref(), Vector::Dictionary(_)) {
-                        *col = Arc::new(Vector::Flat(col.to_flat()));
+                    if matches!(col, Vector::Dictionary(_)) {
+                        *col = Vector::Flat(col.to_flat());
                     }
                     goose_function::hash_key_column(col, &mut hashes, i, width);
                 }
@@ -287,7 +287,7 @@ mod tests {
         };
         let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int32, false)]));
         let values = (0..64).map(ScalarValue::Int32).collect::<Vec<_>>();
-        let column = Arc::new(Vector::from_scalars(&DataType::Int32, &values).unwrap());
+        let column = Vector::from_scalars(&DataType::Int32, &values).unwrap();
         let mut input = resources.collector(1);
         input
             .push(RowVector::new(schema.clone(), vec![column]).unwrap())
@@ -354,8 +354,8 @@ mod tests {
             RowVector::new(
                 schema,
                 vec![
-                    Arc::new(Vector::from_scalars(&DataType::Int32, &k).unwrap()),
-                    Arc::new(Vector::from_scalars(&ty, &v).unwrap()),
+                    Vector::from_scalars(&DataType::Int32, &k).unwrap(),
+                    Vector::from_scalars(&ty, &v).unwrap(),
                 ],
             )
             .unwrap()

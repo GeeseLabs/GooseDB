@@ -39,7 +39,7 @@ use crate::common::TestDir;
 fn batch(name: &str, data_type: DataType, values: &[ScalarValue]) -> RowVector {
     RowVector::new(
         Arc::new(Schema::new(vec![Field::new(name, data_type.clone(), true)])),
-        vec![Arc::new(Vector::from_scalars(&data_type, values).unwrap())],
+        vec![Vector::from_scalars(&data_type, values).unwrap()],
     )
     .unwrap()
 }

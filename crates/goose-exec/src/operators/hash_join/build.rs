@@ -57,7 +57,7 @@ use crate::operators::exchange::PreparedFilter;
 use crate::operators::exchange::PreparedValue;
 use crate::pool::MorselThreadPool;
 
-type BuildKeyStats = exn::Result<Option<(Option<Arc<Vector>>, i64, i64, usize)>, ExecError>;
+type BuildKeyStats = exn::Result<Option<(Option<Vector>, i64, i64, usize)>, ExecError>;
 
 fn partition_row_groups(
     lens: &[usize],
@@ -535,7 +535,7 @@ fn compact_batches_fast(batches: Vec<RowVector>, drivers: usize) -> Vec<RowVecto
 }
 
 fn should_use_column_parallel(
-    col_vecs: &[Vec<Arc<Vector>>],
+    col_vecs: &[Vec<Vector>],
     out_schema: &Schema,
     orig_cols: &[usize],
     num_batches: usize,
@@ -547,18 +547,12 @@ fn should_use_column_parallel(
         .all(|slot| supports_within_column_parallel(&out_schema.field(slot).data_type));
     workers > 1
         && (!all_within_parallel || num_batches < workers)
-        && orig_cols.iter().all(|&col| {
-            col_vecs[col]
-                .iter()
-                .all(|v| matches!(v.as_ref(), Vector::Flat(_)))
-        })
+        && orig_cols
+            .iter()
+            .all(|&col| col_vecs[col].iter().all(|v| matches!(v, Vector::Flat(_))))
 }
 
-fn estimate_column_concat_bytes(
-    dt: &DataType,
-    col_vecs: &[Arc<Vector>],
-    total_rows: usize,
-) -> usize {
+fn estimate_column_concat_bytes(dt: &DataType, col_vecs: &[Vector], total_rows: usize) -> usize {
     if total_rows == 0 || col_vecs.is_empty() {
         return 0;
     }
@@ -566,12 +560,12 @@ fn estimate_column_concat_bytes(
     crate::operators::window::concat_workspace_bytes(col_vecs)
 }
 
-fn shared_string_buffer_bytes<'a>(vecs: impl IntoIterator<Item = &'a Arc<Vector>>) -> usize {
+fn shared_string_buffer_bytes<'a>(vecs: impl IntoIterator<Item = &'a Vector>) -> usize {
     let mut seen = goose_ir::hash::TableSet::default();
     let mut total = 0usize;
     for vec in vecs {
         if let Vector::Flat(FlatVector::Utf8 { buffers, .. } | FlatVector::Binary { buffers, .. }) =
-            vec.as_ref()
+            vec
         {
             for buf in buffers.iter() {
                 buf.visit_allocation(&mut |id, bytes| {
@@ -585,7 +579,7 @@ fn shared_string_buffer_bytes<'a>(vecs: impl IntoIterator<Item = &'a Arc<Vector>
     total
 }
 
-fn deduplicated_vector_bytes<'a>(vecs: impl IntoIterator<Item = &'a Arc<Vector>>) -> usize {
+fn deduplicated_vector_bytes<'a>(vecs: impl IntoIterator<Item = &'a Vector>) -> usize {
     let mut seen = goose_ir::hash::TableSet::default();
     let mut total = 0usize;
     for vec in vecs {
@@ -599,7 +593,7 @@ fn deduplicated_vector_bytes<'a>(vecs: impl IntoIterator<Item = &'a Arc<Vector>>
 }
 
 fn concat_projected_columns_owned(
-    col_vecs: &mut [Vec<Arc<Vector>>],
+    col_vecs: &mut [Vec<Vector>],
     out_schema: Arc<Schema>,
     orig_cols: &[usize],
     num_batches: usize,
@@ -621,7 +615,7 @@ fn concat_projected_columns_owned(
         drivers,
     );
     let cols = if use_column_parallel {
-        let slots: Vec<Mutex<Vec<Arc<Vector>>>> = orig_cols
+        let slots: Vec<Mutex<Vec<Vector>>> = orig_cols
             .iter()
             .map(|&col| Mutex::new(std::mem::take(&mut col_vecs[col])))
             .collect();
@@ -629,8 +623,8 @@ fn concat_projected_columns_owned(
             .map(orig_cols.len(), workers, |slot| {
                 let dt = &out_schema.field(slot).data_type;
                 let inputs = std::mem::take(&mut *slots[slot].lock());
-                let refs: Vec<&Vector> = inputs.iter().map(Arc::as_ref).collect();
-                let out = concat_column_fast(dt, &refs, total_rows, 1).map(Arc::new);
+                let refs: Vec<&Vector> = inputs.iter().collect();
+                let out = concat_column_fast(dt, &refs, total_rows, 1);
                 drop(refs);
                 drop(inputs);
                 out
@@ -647,8 +641,8 @@ fn concat_projected_columns_owned(
         for (slot, &orig) in orig_cols.iter().enumerate() {
             let dt = &out_schema.field(slot).data_type;
             let inputs = std::mem::take(&mut col_vecs[orig]);
-            let refs: Vec<&Vector> = inputs.iter().map(Arc::as_ref).collect();
-            let out = concat_column_fast(dt, &refs, total_rows, col_drivers).map(Arc::new)?;
+            let refs: Vec<&Vector> = inputs.iter().collect();
+            let out = concat_column_fast(dt, &refs, total_rows, col_drivers)?;
             drop(refs);
             drop(inputs);
             cols.push(out);
@@ -697,7 +691,7 @@ fn transpose_needed_columns(
     num_cols: usize,
     kept_orig: &[usize],
     extra_key_cols: &[usize],
-) -> Vec<Vec<Arc<Vector>>> {
+) -> Vec<Vec<Vector>> {
     let num_batches = compacted.len();
     let mut needed = vec![false; num_cols];
     for &c in kept_orig {
@@ -706,7 +700,7 @@ fn transpose_needed_columns(
     for &c in extra_key_cols {
         needed[c] = true;
     }
-    let mut col_vecs: Vec<Vec<Arc<Vector>>> = (0..num_cols)
+    let mut col_vecs: Vec<Vec<Vector>> = (0..num_cols)
         .map(|c| {
             if needed[c] {
                 Vec::with_capacity(num_batches)
@@ -752,9 +746,9 @@ fn build_pruned_right_batch(
     } else if kept_orig.is_empty() {
         RowVector::new_with_rows(kept_schema, vec![], total_rows).map_err(ExecError::from_vector)?
     } else if num_batches == 1 {
-        let cols: Vec<Arc<Vector>> = kept_orig
+        let cols: Vec<Vector> = kept_orig
             .iter()
-            .map(|&ci| Arc::clone(&compacted[0].columns[ci]))
+            .map(|&ci| compacted[0].columns[ci].clone())
             .collect();
         RowVector::new_with_rows(kept_schema, cols, total_rows).map_err(ExecError::from_vector)?
     } else {
@@ -776,11 +770,16 @@ fn build_pruned_right_batch(
 // the bookkeeping. A sorted list has a known capacity before allocation.
 pub(super) fn retained_key_bytes(
     batch: &RowVector,
-    keys: &[Arc<Vector>],
+    keys: &[Vector],
 ) -> exn::Result<usize, ExecError> {
     let owned = || {
-        keys.iter()
-            .filter(|key| !batch.columns.iter().any(|col| Arc::ptr_eq(col, key)))
+        keys.iter().filter(|key| {
+            let id = key.storage_identity();
+            !batch
+                .columns
+                .iter()
+                .any(|col| id.is_some() && col.storage_identity() == id)
+        })
     };
     let mut count = 0usize;
     for key in owned() {
@@ -825,8 +824,8 @@ impl KeyMemory {
     fn eval(
         &self,
         batch: &RowVector,
-        f: impl FnOnce() -> exn::Result<Arc<Vector>, ExecError>,
-    ) -> exn::Result<Arc<Vector>, ExecError> {
+        f: impl FnOnce() -> exn::Result<Vector, ExecError>,
+    ) -> exn::Result<Vector, ExecError> {
         let scope = self
             .pool
             .as_ref()
@@ -978,7 +977,7 @@ fn try_build_existence_int_bitset(
         }
         let (mut lo, mut hi, mut cnt) = (i64::MAX, i64::MIN, 0usize);
         let chunk = IntKeyChunk::new(
-            IntKeySource::Vector(kv.as_ref()),
+            IntKeySource::Vector(&kv),
             b.selection.as_ref(),
             0..b.num_rows,
         );
@@ -1066,9 +1065,7 @@ fn try_build_existence_int_bitset(
 
     let chunks: Vec<_> = eval_keys
         .iter()
-        .map(|(kv, sel)| {
-            IntKeyChunk::new(IntKeySource::Vector(kv.as_ref()), sel.as_ref(), 0..kv.len())
-        })
+        .map(|(kv, sel)| IntKeyChunk::new(IntKeySource::Vector(kv), sel.as_ref(), 0..kv.len()))
         .collect();
     let Some(words) =
         fill_exact_bitset_chunks(&chunks, (min_k, max_k), false, false, parallel_fill, None)
@@ -1367,12 +1364,9 @@ impl HashJoinTable {
             && (build_key_exprs
                 .iter()
                 .any(|e| !matches!(e, Expr::Column { .. }))
-                || batches.iter().any(|batch| {
-                    batch
-                        .columns
-                        .iter()
-                        .any(|v| !matches!(v.as_ref(), Vector::Flat(_)))
-                }))
+                || batches
+                    .iter()
+                    .any(|batch| batch.columns.iter().any(|v| !matches!(v, Vector::Flat(_)))))
         {
             for batch in &batches {
                 batch.visit_allocations(|id, bytes| {
@@ -1422,7 +1416,7 @@ impl HashJoinTable {
         // Pre-evaluate only non-column key expressions (rare) before draining `compacted`
         // column-by-column. Bare-column keys either reuse `build_batch` or drain directly
         // from `col_vecs` without keeping the full `compacted` table alive.
-        let mut pre_eval_keys: Vec<Option<Arc<Vector>>> = vec![None; key_ordinals.len()];
+        let mut pre_eval_keys: Vec<Option<Vector>> = vec![None; key_ordinals.len()];
         let mut pre_eval_bytes = 0usize;
         if needs_keys && key_ordinals.iter().any(Option::is_none) {
             let _keys_phase = goose_ir::timeline::phase("evaluate build keys");
@@ -1479,8 +1473,8 @@ impl HashJoinTable {
                     let dt = parts[0].data_type();
                     let workspace = estimate_column_concat_bytes(&dt, &parts, n);
                     memory.charge.lock().try_grow(workspace)?;
-                    let refs: Vec<&Vector> = parts.iter().map(|v| v.as_ref()).collect();
-                    Arc::new(concat_column_fast(&dt, &refs, n, drivers)?)
+                    let refs: Vec<&Vector> = parts.iter().collect();
+                    concat_column_fast(&dt, &refs, n, drivers)?
                 };
                 drop(parts);
                 let mut charge = memory.charge.into_inner();
@@ -1528,16 +1522,16 @@ impl HashJoinTable {
             } else if kept_orig.is_empty() {
                 RowVector::new_with_rows(kept_schema, vec![], n).map_err(ExecError::from_vector)?
             } else {
-                let cols: Vec<Arc<Vector>> = kept_orig
+                let cols: Vec<Vector> = kept_orig
                     .iter()
-                    .map(|&ci| Arc::clone(&single.columns[ci]))
+                    .map(|&ci| single.columns[ci].clone())
                     .collect();
                 RowVector::new_with_rows(kept_schema, cols, n).map_err(ExecError::from_vector)?
             };
             let mut extra =
                 TableMap::with_capacity_and_hasher(extra_key_cols.len(), Default::default());
             for orig in extra_key_cols {
-                extra.insert(orig, Arc::clone(&single.columns[orig]));
+                extra.insert(orig, single.columns[orig].clone());
             }
             (build_batch, extra)
         } else {
@@ -1627,8 +1621,8 @@ impl HashJoinTable {
                 for orig in extra_key_cols {
                     let dt = &build_schema.field(orig).data_type;
                     let inputs = std::mem::take(&mut col_vecs[orig]);
-                    let refs: Vec<&Vector> = inputs.iter().map(Arc::as_ref).collect();
-                    let out = Arc::new(concat_column_fast(dt, &refs, n, key_drivers)?);
+                    let refs: Vec<&Vector> = inputs.iter().collect();
+                    let out = concat_column_fast(dt, &refs, n, key_drivers)?;
                     drop(refs);
                     drop(inputs);
                     extra.insert(orig, out);
@@ -1733,12 +1727,12 @@ impl HashJoinTable {
                 let orig = ord.expect("column key ordinal");
                 let slot = right_col_map.as_ref().map_or(orig, |map| map[orig]);
                 if let Some(col) = build_batch.columns.get(slot) {
-                    build_keys.push(Arc::clone(col));
+                    build_keys.push(col.clone());
                 } else {
                     let col = extra_key_map
                         .get(&orig)
                         .expect("pruned key column concatenated");
-                    build_keys.push(Arc::clone(col));
+                    build_keys.push(col.clone());
                 }
             }
         }
@@ -1974,7 +1968,7 @@ impl HashJoinTable {
             }
             let (mut lo, mut hi, mut cnt) = (i64::MAX, i64::MIN, 0usize);
             let chunk = IntKeyChunk::new(
-                IntKeySource::Vector(kv.as_ref()),
+                IntKeySource::Vector(&kv),
                 b.selection.as_ref(),
                 0..b.num_rows,
             );
@@ -2054,9 +2048,7 @@ impl HashJoinTable {
         }
         let chunks: Vec<_> = eval_keys
             .iter()
-            .map(|(kv, sel)| {
-                IntKeyChunk::new(IntKeySource::Vector(kv.as_ref()), sel.as_ref(), 0..kv.len())
-            })
+            .map(|(kv, sel)| IntKeyChunk::new(IntKeySource::Vector(kv), sel.as_ref(), 0..kv.len()))
             .collect();
         let Some(bitset) = fill_exact_bitset_chunks(
             &chunks,
@@ -2134,7 +2126,7 @@ impl HashJoinTable {
 
         let scan_bounds = |start: usize, end: usize| -> (i64, i64, usize) {
             let (mut min_b, mut max_b, mut cnt) = (i64::MAX, i64::MIN, 0usize);
-            let chunk = IntKeyChunk::new(IntKeySource::Vector(col.as_ref()), None, start..end);
+            let chunk = IntKeyChunk::new(IntKeySource::Vector(col), None, start..end);
             visit_int_chunk(&chunk, false, |v| {
                 min_b = min_b.min(v);
                 max_b = max_b.max(v);
@@ -2213,41 +2205,29 @@ mod tests {
 
     #[test]
     fn concat_budget_distinguishes_owned_broadcasts_and_shared_codes() {
-        let values = Arc::new(Vector::new_constant(
+        let values = Vector::new_constant(
             ScalarValue::Variant(goose_ir::VariantValue::string(&"v".repeat(1 << 20)).unwrap()),
             1,
-        ));
+        );
         // Identical constants share their Arc<ScalarValue> payload with 0 concat bytes,
         // while distinct constants materialize into a flat buffer (>= 1 MiB).
         for (a, b) in [
             (
                 values.clone(),
-                Arc::new(Vector::new_constant(
+                Vector::new_constant(
                     ScalarValue::Variant(
                         goose_ir::VariantValue::string(&"w".repeat(1 << 20)).unwrap(),
                     ),
                     1,
-                )),
+                ),
             ),
             (
-                Arc::new(Vector::new_constant(
-                    ScalarValue::Utf8("s".repeat(1 << 20)),
-                    1,
-                )),
-                Arc::new(Vector::new_constant(
-                    ScalarValue::Utf8("t".repeat(1 << 20)),
-                    1,
-                )),
+                Vector::new_constant(ScalarValue::Utf8("s".repeat(1 << 20)), 1),
+                Vector::new_constant(ScalarValue::Utf8("t".repeat(1 << 20)), 1),
             ),
             (
-                Arc::new(Vector::new_constant(
-                    ScalarValue::Binary(vec![0; 1 << 20]),
-                    1,
-                )),
-                Arc::new(Vector::new_constant(
-                    ScalarValue::Binary(vec![1; 1 << 20]),
-                    1,
-                )),
+                Vector::new_constant(ScalarValue::Binary(vec![0; 1 << 20]), 1),
+                Vector::new_constant(ScalarValue::Binary(vec![1; 1 << 20]), 1),
             ),
         ] {
             assert_eq!(
@@ -2257,11 +2237,11 @@ mod tests {
             let bytes = estimate_column_concat_bytes(&a.data_type(), &[a, b], 2);
             assert!(bytes >= 1 << 20);
         }
-        let dict = Arc::new(Vector::Dictionary(DictionaryVector {
+        let dict = Vector::Dictionary(DictionaryVector {
             values: Arc::new(values.to_flat()),
             indices: AlignedBuffer::new_filled(0, 4096),
             nulls: None,
-        }));
+        });
         let bytes = estimate_column_concat_bytes(&DataType::Variant, &[dict.clone(), dict], 8192);
         assert!((32768..=33792).contains(&bytes));
     }
@@ -2436,31 +2416,27 @@ mod tests {
             }
             let sks: Vec<i32> = (next_sk..next_sk + n as i32).collect();
             next_sk += n as i32;
-            let sk_vec = Arc::new(Vector::Flat(FlatVector::Int32 {
+            let sk_vec = Vector::Flat(FlatVector::Int32 {
                 values: AlignedBuffer::from_slice(&sks),
                 nulls: None,
-            }));
+            });
             let nn_vec = if i % 2 == 0 {
                 let idxs: Vec<u32> = (0..n).map(|r| ((r + i) % 3) as u32).collect();
-                Arc::new(Vector::Dictionary(DictionaryVector {
+                Vector::Dictionary(DictionaryVector {
                     values: Arc::clone(&nonnull_dict_vals),
                     indices: AlignedBuffer::from_slice(&idxs),
                     nulls: None,
-                }))
+                })
             } else {
                 let mut b = StringViewBuilder::with_capacity(n);
                 for r in 0..n {
                     b.append_str(&format!("country_long_val_{}_{}", i % 5, r % 7));
                 }
-                Arc::new(Vector::Flat(b.finish()))
+                Vector::Flat(b.finish())
             };
             row_batches.push(
-                RowVector::new_with_rows(
-                    Arc::clone(&schema),
-                    vec![sk_vec, Arc::new(utf8_col), nn_vec],
-                    n,
-                )
-                .expect("row batch"),
+                RowVector::new_with_rows(Arc::clone(&schema), vec![sk_vec, utf8_col, nn_vec], n)
+                    .expect("row batch"),
             );
         }
 
@@ -2471,14 +2447,11 @@ mod tests {
         assert_eq!(par_rows, ser_rows);
         assert_eq!(par_batch.columns.len(), ser_batch.columns.len());
         for col_idx in 0..par_batch.columns.len() {
-            assert_vectors_bit_identical(
-                par_batch.columns[col_idx].as_ref(),
-                ser_batch.columns[col_idx].as_ref(),
-            );
+            assert_vectors_bit_identical(&par_batch.columns[col_idx], &ser_batch.columns[col_idx]);
         }
         // Verify non-null column keeps `nulls == None` on both paths.
         assert!(matches!(
-            par_batch.columns[2].as_ref(),
+            &par_batch.columns[2],
             Vector::Flat(FlatVector::Utf8 { nulls: None, .. })
         ));
     }

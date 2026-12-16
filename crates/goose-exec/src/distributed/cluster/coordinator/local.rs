@@ -256,10 +256,10 @@ mod tests {
         ctx.parent_cancelled = Some(&parent);
         let batch = RowVector::new(
             Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)])),
-            vec![Arc::new(Vector::Flat(FlatVector::Int64 {
+            vec![Vector::Flat(FlatVector::Int64 {
                 values: AlignedBuffer::from_fn(64_000, |i| i as i64),
                 nulls: None,
-            }))],
+            })],
         )
         .unwrap();
         let workers = 256;

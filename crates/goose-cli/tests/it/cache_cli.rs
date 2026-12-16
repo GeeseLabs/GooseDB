@@ -37,7 +37,7 @@ async fn local_sql_reopens_warm_object_caches_with_clean_stdio() {
     let parquet = fixture.0.join("events.parquet");
     let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
     let rows: Vec<_> = (1..=1000).map(ScalarValue::Int64).collect();
-    let column = Arc::new(Vector::from_scalars(&DataType::Int64, &rows).unwrap());
+    let column = Vector::from_scalars(&DataType::Int64, &rows).unwrap();
     let batch = RowVector::new(schema.clone(), vec![column]).unwrap();
     goose_io::write_parquet_file(&parquet, &schema, &[batch], 256).unwrap();
     let payload = std::fs::read(parquet).unwrap();

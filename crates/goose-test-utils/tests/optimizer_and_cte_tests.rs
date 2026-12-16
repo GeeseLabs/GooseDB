@@ -182,10 +182,8 @@ fn scalar_cross_join_respects_the_aggregate_evaluation_domain() {
     let batch = RowVector::new(
         schema.clone(),
         vec![
-            Arc::new(Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(1)]).unwrap()),
-            Arc::new(
-                Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8("bad".into())]).unwrap(),
-            ),
+            Vector::from_scalars(&DataType::Int64, &[ScalarValue::Int64(1)]).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &[ScalarValue::Utf8("bad".into())]).unwrap(),
         ],
     )
     .unwrap();
@@ -330,7 +328,7 @@ fn eager_grouping_uses_parquet_key_domains() {
                         })
                     })
                     .collect::<Vec<_>>();
-                Arc::new(Vector::from_scalars(&DataType::Int32, &values).unwrap())
+                Vector::from_scalars(&DataType::Int32, &values).unwrap()
             })
             .collect();
         let batch = RowVector::new(Arc::new(schema.clone()), columns).unwrap();
@@ -815,7 +813,7 @@ fn nan_zone_map_and_zero_row_const_guards() {
     let empty_schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
     let empty_batch = RowVector::new(
         Arc::new(empty_schema.clone()),
-        vec![Arc::new(Vector::new_null(DataType::Int64, 0))],
+        vec![Vector::new_null(DataType::Int64, 0)],
     )
     .unwrap();
     ctx.register_memory("empty_tbl", empty_schema, vec![empty_batch]);
@@ -849,20 +847,16 @@ fn exact_coercion_validation_iterative_drop_and_oracle_case() {
     let batch = RowVector::new(
         Arc::new(schema.clone()),
         vec![
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Float64,
-                    &[ScalarValue::Float64(9_007_199_254_740_992.0)],
-                )
-                .unwrap(),
-            ),
-            Arc::new(
-                Vector::from_scalars(
-                    &DataType::Decimal(38, 0),
-                    &[ScalarValue::Decimal128(1_000_000_000_000_000_001, 38, 0)],
-                )
-                .unwrap(),
-            ),
+            Vector::from_scalars(
+                &DataType::Float64,
+                &[ScalarValue::Float64(9_007_199_254_740_992.0)],
+            )
+            .unwrap(),
+            Vector::from_scalars(
+                &DataType::Decimal(38, 0),
+                &[ScalarValue::Decimal128(1_000_000_000_000_000_001, 38, 0)],
+            )
+            .unwrap(),
         ],
     )
     .unwrap();
@@ -1151,8 +1145,8 @@ fn column_id_flip_join_agg_subquery_orderby_insert_dataframe() {
     let tgt_seed = RowVector::new(
         Arc::new(tgt_schema.clone()),
         vec![
-            Arc::new(Vector::new_null(DataType::Int32, 0)),
-            Arc::new(Vector::new_null(DataType::Int32, 0)),
+            Vector::new_null(DataType::Int32, 0),
+            Vector::new_null(DataType::Int32, 0),
         ],
     )
     .unwrap();
@@ -1269,13 +1263,13 @@ fn column_id_eq_union_flatten_join_reorder_cte_window_wire_and_pinned_iceberg() 
     let mk_batch = |n: i32| {
         RowVector::new(
             Arc::new(schema.clone()),
-            vec![Arc::new(
+            vec![
                 Vector::from_scalars(
                     &DataType::Int32,
                     &(0..n).map(ScalarValue::Int32).collect::<Vec<_>>(),
                 )
                 .unwrap(),
-            )],
+            ],
         )
         .unwrap()
     };
@@ -2790,7 +2784,7 @@ fn group_dictionary_decodes_labels_and_keeps_text_used_by_an_aggregate() {
     let mut tight = SessionContext::with_config(config).with_spill_dir(dir.path());
     let mut many_groups = fact_rows.clone();
     let buckets: Vec<_> = (0..4096).map(ScalarValue::Int32).collect();
-    many_groups.columns[1] = Arc::new(Vector::from_scalars(&DataType::Int32, &buckets).unwrap());
+    many_groups.columns[1] = Vector::from_scalars(&DataType::Int32, &buckets).unwrap();
     tight.register_memory(
         "f",
         fact.clone(),
@@ -3047,7 +3041,7 @@ fn multi_column_build_dictionaries_preserve_groups_and_spill() {
     let mut tight = SessionContext::with_config(config).with_spill_dir(dir.path());
     let mut many_groups = fact_rows.clone();
     let many_moy: Vec<_> = (0..n).map(|i| ScalarValue::Int32(i as i32)).collect();
-    many_groups.columns[3] = Arc::new(Vector::from_scalars(&DataType::Int32, &many_moy).unwrap());
+    many_groups.columns[3] = Vector::from_scalars(&DataType::Int32, &many_moy).unwrap();
     let mut expected_spilled = std::collections::BTreeMap::new();
     for i in 0..n {
         let cat = cats[(i % 64) % 4].map(str::to_owned);

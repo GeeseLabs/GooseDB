@@ -158,9 +158,7 @@ mod tests {
             Field::new("n", DataType::Int64, true),
             Field::new("d", DataType::Decimal(8, 2), false),
         ]));
-        let ints = |values: &[ScalarValue]| {
-            Arc::new(Vector::from_scalars(&DataType::Int64, values).unwrap())
-        };
+        let ints = |values: &[ScalarValue]| Vector::from_scalars(&DataType::Int64, values).unwrap();
         let batch = RowVector::new(
             schema.clone(),
             vec![
@@ -211,13 +209,13 @@ mod tests {
         let bad_batch = RowVector::new(
             dec_schema.clone(),
             vec![
-                Arc::new(Vector::Flat(goose_vector::FlatVector::Decimal128 {
+                Vector::Flat(goose_vector::FlatVector::Decimal128 {
                     values: goose_vector::AlignedBuffer::from_slice(&[1000i128]),
                     precision: 2,
                     scale: 0,
                     nulls: None,
-                })),
-                Arc::new(Vector::from_scalars(&DataType::Int64, &[1i64.into()]).unwrap()),
+                }),
+                Vector::from_scalars(&DataType::Int64, &[1i64.into()]).unwrap(),
             ],
         )
         .unwrap();

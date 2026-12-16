@@ -92,7 +92,7 @@ impl ColumnarAccs {
         &mut self,
         gids: &[u32],
         selected: &[usize],
-        columns: &[Arc<Vector>],
+        columns: &[Vector],
     ) -> exn::Result<(), ExecError> {
         enum FlatOrOwned<'a> {
             Borrowed(&'a FlatVector),
@@ -152,7 +152,7 @@ impl ColumnarAccs {
                 )
             });
             let flat = |i: usize| -> Result<FlatOrOwned<'_>, ExecError> {
-                match states.get(i).map(Arc::as_ref) {
+                match states.get(i) {
                     Some(Vector::Flat(f)) => Ok(FlatOrOwned::Borrowed(f)),
                     Some(Vector::Constant(c)) => {
                         Ok(FlatOrOwned::Owned(Vector::Constant(c.clone()).to_flat()))
@@ -163,7 +163,7 @@ impl ColumnarAccs {
             let int64_col = |i: usize,
                              err_msg: &'static str|
              -> exn::Result<Int64Col<'_>, ExecError> {
-                match states.get(i).map(Arc::as_ref) {
+                match states.get(i) {
                     Some(Vector::Flat(FlatVector::Int64 { values, nulls })) => Ok(Int64Col::Flat {
                         values: values.as_slice(),
                         nulls: nulls.as_ref(),
@@ -303,7 +303,7 @@ impl ColumnarAccs {
                     let f0 = flat(0)?;
                     match f0 {
                         FlatOrOwned::Borrowed(_) => {
-                            col.update_grouped(spec, gids, selected, Some(states[0].as_ref()));
+                            col.update_grouped(spec, gids, selected, Some(&states[0]));
                         }
                         FlatOrOwned::Owned(owned) => {
                             let v = Vector::Flat(owned);
@@ -341,7 +341,7 @@ impl ColumnarAccs {
         start: usize,
         len: usize,
         mode: HashAggMode,
-    ) -> exn::Result<Vec<Arc<Vector>>, ExecError> {
+    ) -> exn::Result<Vec<Vector>, ExecError> {
         let mut out = Vec::with_capacity(self.specs.len() * 2);
         for (col, spec) in self.cols.iter().zip(self.specs.iter()) {
             out.extend(col.emit_slice(start, len, spec, mode.clone())?);

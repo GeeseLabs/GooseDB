@@ -140,7 +140,7 @@ pub enum EarlyPredicate {
 pub enum CachedFilterCol {
     Dict {
         active_rows: Vec<u32>,
-        dict_vec: Arc<Vector>,
+        dict_vec: Vector,
         dict_ids: Vec<u32>,
     },
     RawFixedDict {
@@ -159,18 +159,18 @@ type FilteredColumn = Option<(Vec<u32>, Option<CachedFilterCol>)>;
 /// Keep compact string and decimal dictionaries when their buffers fit in the
 /// memory needed for the equivalent flat output.
 fn take_dictionary(
-    values: Arc<Vector>,
+    values: Vector,
     indices: impl std::ops::Deref<Target = [u32]> + Into<AlignedBuffer<u32>>,
     nulls: Option<Bitmap>,
 ) -> Vector {
-    let flat_width = match values.as_ref() {
+    let flat_width = match &values {
         Vector::Flat(FlatVector::Utf8 { .. }) => size_of::<goose_vector::StringView>(),
         Vector::Flat(FlatVector::Decimal128 { .. }) => size_of::<i128>(),
         _ => 0,
     };
     if flat_width > 0
         && values.len() < indices.len()
-        && let Vector::Flat(flat_vals) = values.as_ref()
+        && let Vector::Flat(flat_vals) = &values
     {
         let mut bytes = indices.len().saturating_mul(size_of::<u32>());
         values.visit_allocations(&mut |_, size| bytes = bytes.saturating_add(size));

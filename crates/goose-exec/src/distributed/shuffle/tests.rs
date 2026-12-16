@@ -214,10 +214,7 @@ fn a_scan_pushes_before_reading_its_next_morsel() {
     let schema = Schema::new(vec![Field::new("k", DataType::Int32, false)]);
     let batch = RowVector::new(
         Arc::new(schema.clone()),
-        vec![Arc::new(Vector::new_constant(
-            ScalarValue::Int32(1),
-            16_384,
-        ))],
+        vec![Vector::new_constant(ScalarValue::Int32(1), 16_384)],
     )
     .unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -289,9 +286,7 @@ fn streaming_partial_hashagg_pushes_before_reading_the_next_morsel() {
     let values = (0..ROWS as i64).map(ScalarValue::Int64).collect::<Vec<_>>();
     let batch = RowVector::new(
         Arc::new(schema.clone()),
-        vec![Arc::new(
-            Vector::from_scalars(&DataType::Int64, &values).unwrap(),
-        )],
+        vec![Vector::from_scalars(&DataType::Int64, &values).unwrap()],
     )
     .unwrap();
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -396,8 +391,8 @@ fn partial_passthrough_shuffle_preserves_reproducible_bucket_digests_across_atte
             RowVector::new(
                 Arc::clone(&schema),
                 vec![
-                    Arc::new(Vector::from_scalars(&DataType::Int64, &ks).unwrap()),
-                    Arc::new(Vector::from_scalars(&DataType::Decimal(10, 2), &vs).unwrap()),
+                    Vector::from_scalars(&DataType::Int64, &ks).unwrap(),
+                    Vector::from_scalars(&DataType::Decimal(10, 2), &vs).unwrap(),
                 ],
             )
             .unwrap()
@@ -537,7 +532,7 @@ fn sparse_string_views_flush_on_wire_bytes() {
     ];
     let strings = Vector::from_scalars(&DataType::Utf8, &data).unwrap();
     let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
-    let all = RowVector::new(schema, vec![Arc::new(strings)]).unwrap();
+    let all = RowVector::new(schema, vec![strings]).unwrap();
     let small = all.slice(1, 1);
     assert!(small.approx_memory_bytes() > 512 * 1024);
     let mut ex = OutgoingExchange::for_targets(
@@ -581,7 +576,7 @@ fn sparse_hash_inputs_batch_within_budget_and_live_push_is_immediate() {
     let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
     let parent = RowVector::new(
         schema,
-        vec![Arc::new(
+        vec![
             Vector::from_scalars(
                 &DataType::Utf8,
                 &[
@@ -590,7 +585,7 @@ fn sparse_hash_inputs_batch_within_budget_and_live_push_is_immediate() {
                 ],
             )
             .unwrap(),
-        )],
+        ],
     )
     .unwrap();
     let small = parent.slice(1, 1);
@@ -645,9 +640,7 @@ fn committed_scatter_forms_dense_decoded_batches_with_replayable_buckets() {
     let values: Vec<_> = (0..1024).map(ScalarValue::Int32).collect();
     let batch = RowVector::new(
         schema,
-        vec![Arc::new(
-            Vector::from_scalars(&DataType::Int32, &values).unwrap(),
-        )],
+        vec![Vector::from_scalars(&DataType::Int32, &values).unwrap()],
     )
     .unwrap();
     let mut exchange = OutgoingExchange::for_targets(
@@ -741,9 +734,7 @@ fn self_shard_uses_serialized_size_to_admit_zero_copy_replay() {
     let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
     let batch = RowVector::new(
         schema,
-        vec![Arc::new(
-            Vector::from_scalars(&DataType::Int64, &values).unwrap(),
-        )],
+        vec![Vector::from_scalars(&DataType::Int64, &values).unwrap()],
     )
     .unwrap();
     assert!(
@@ -810,7 +801,10 @@ fn self_shard_uses_serialized_size_to_admit_zero_copy_replay() {
     else {
         panic!("expected zero-copy local rows");
     };
-    assert!(Arc::ptr_eq(&local.columns[0], &batch.columns[0]));
+    assert_eq!(
+        local.columns[0].storage_identity(),
+        batch.columns[0].storage_identity()
+    );
     let remote_resp = store
         .fetch_chunks(crate::distributed::partition_store::FetchChunkRequest {
             job_id: 1,
@@ -837,7 +831,7 @@ fn repeated_small_local_hash_shards_share_a_replay_chunk() {
     let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int32, false)]));
     let batch = RowVector::new(
         schema,
-        vec![Arc::new(Vector::new_constant(ScalarValue::Int32(7), 64))],
+        vec![Vector::new_constant(ScalarValue::Int32(7), 64)],
     )
     .unwrap();
     let mut exchange = OutgoingExchange::for_targets(
@@ -895,7 +889,7 @@ fn repeated_small_local_hash_shards_share_a_replay_chunk() {
 #[test]
 fn broadcast_preserves_local_arcs_and_retains_one_shared_partition_for_remote_pull() {
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, false)]));
-    let col = Arc::new(Vector::new_constant(ScalarValue::Int32(3), 10));
+    let col = Vector::new_constant(ScalarValue::Int32(3), 10);
     let b = RowVector::new(schema, vec![col.clone()]).unwrap();
     let mut exchange = OutgoingExchange::for_targets(
         2,
@@ -920,7 +914,7 @@ fn broadcast_preserves_local_arcs_and_retains_one_shared_partition_for_remote_pu
             retain_local: Some(&|_, seq, local| {
                 locals.fetch_add(1, Ordering::Relaxed);
                 seq.fetch_add(1, Ordering::Relaxed);
-                assert!(Arc::ptr_eq(&local.columns[0], &col));
+                assert_eq!(local.columns[0].storage_identity(), col.storage_identity());
                 Ok(true)
             }),
             retain: Some(&|_, _, bytes| {
@@ -962,8 +956,8 @@ fn auto_wire_compression_compresses_remote_buckets_and_skips_local() {
     let batch = RowVector::new(
         schema,
         vec![
-            Arc::new(Vector::from_scalars(&DataType::Int64, &ks).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Utf8, &ss).unwrap()),
+            Vector::from_scalars(&DataType::Int64, &ks).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &ss).unwrap(),
         ],
     )
     .unwrap();
@@ -1087,15 +1081,15 @@ fn scatter_deduplicates_shared_dictionary_slabs_and_compacts_remote_frames() {
         // Only 32 distinct keys across all 16 batches so every bucket has high repetition.
         let indices: Vec<u32> = (0..256).map(|r| ((r + b) % 32) * 200).collect();
         let vals: Vec<i32> = (0..256).map(|r| (b * 256 + r) as i32).collect();
-        let k_col = Arc::new(Vector::Dictionary(goose_vector::DictionaryVector {
+        let k_col = Vector::Dictionary(goose_vector::DictionaryVector {
             indices: goose_vector::AlignedBuffer::from_slice(&indices),
             values: Arc::clone(&shared_dict),
             nulls: None,
-        }));
-        let v_col = Arc::new(Vector::Flat(goose_vector::FlatVector::Int32 {
+        });
+        let v_col = Vector::Flat(goose_vector::FlatVector::Int32 {
             values: goose_vector::AlignedBuffer::from_slice(&vals),
             nulls: None,
-        }));
+        });
         batches.push(RowVector::new(Arc::clone(&schema), vec![k_col, v_col]).unwrap());
     }
 
@@ -1151,7 +1145,7 @@ fn scatter_deduplicates_shared_dictionary_slabs_and_compacts_remote_frames() {
     for frame in &frames {
         for decoded in decode_row_vector_chunk(frame).unwrap() {
             total_rows += decoded.num_rows;
-            if let Vector::Dictionary(d) = decoded.column(0).as_ref() {
+            if let Vector::Dictionary(d) = decoded.column(0) {
                 saw_dict = true;
                 assert!(
                     d.values.len() <= 32,
@@ -1225,16 +1219,14 @@ fn large_filter_keys_share_one_bloom_across_concurrent_drivers() {
                         );
                         barrier.wait();
                         let column = |values: Vec<i64>| {
-                            Arc::new(
-                                Vector::from_scalars(
-                                    &DataType::Int64,
-                                    &values
-                                        .into_iter()
-                                        .map(ScalarValue::Int64)
-                                        .collect::<Vec<_>>(),
-                                )
-                                .unwrap(),
+                            Vector::from_scalars(
+                                &DataType::Int64,
+                                &values
+                                    .into_iter()
+                                    .map(ScalarValue::Int64)
+                                    .collect::<Vec<_>>(),
                             )
+                            .unwrap()
                         };
                         for chunk in (0..PER_DRIVER).collect::<Vec<_>>().chunks(4_096) {
                             let batch = RowVector::new(

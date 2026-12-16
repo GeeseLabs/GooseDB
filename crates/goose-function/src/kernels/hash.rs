@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::Arc;
-
 use goose_ir::ScalarValue;
 use goose_ir::hash::hash_bytes;
 use goose_ir::hash::hash_bytes_with_seed;
@@ -68,7 +66,7 @@ fn component<const PAIR: bool>(column: &Vector, row: usize) -> u64 {
 
 /// Hash one selected row with the same key encoding as `hash_key_column`.
 /// Dictionary indices and variable-width values are borrowed in place.
-pub fn hash_key_row(columns: &[Arc<Vector>], row: usize) -> u64 {
+pub fn hash_key_row(columns: &[Vector], row: usize) -> u64 {
     if let [a, b] = columns {
         return extend::<true>(component::<true>(a, row), component::<true>(b, row));
     }

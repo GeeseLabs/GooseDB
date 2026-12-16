@@ -78,8 +78,8 @@ fn subquery_join_residual_filter(bencher: Bencher) {
             RowVector::new(
                 left_schema.clone(),
                 vec![
-                    Arc::new(Vector::from_scalars(&DataType::Int64, &lk).unwrap()),
-                    Arc::new(Vector::from_scalars(&DataType::Int64, &l_code).unwrap()),
+                    Vector::from_scalars(&DataType::Int64, &lk).unwrap(),
+                    Vector::from_scalars(&DataType::Int64, &l_code).unwrap(),
                 ],
             )
             .unwrap(),
@@ -98,9 +98,9 @@ fn subquery_join_residual_filter(bencher: Bencher) {
     let right_batch = RowVector::new(
         right_schema.clone(),
         vec![
-            Arc::new(Vector::from_scalars(&DataType::Int64, &rk).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Utf8, &r_tag).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Int64, &r_code).unwrap()),
+            Vector::from_scalars(&DataType::Int64, &rk).unwrap(),
+            Vector::from_scalars(&DataType::Utf8, &r_tag).unwrap(),
+            Vector::from_scalars(&DataType::Int64, &r_code).unwrap(),
         ],
     )
     .unwrap();
@@ -217,8 +217,8 @@ fn unnest_outer_on_filter(bencher: Bencher) {
             RowVector::new(
                 in_schema.clone(),
                 vec![
-                    Arc::new(Vector::from_scalars(&DataType::Int64, &ids).unwrap()),
-                    Arc::new(Vector::from_scalars(&DataType::Variant, &arrs).unwrap()),
+                    Vector::from_scalars(&DataType::Int64, &ids).unwrap(),
+                    Vector::from_scalars(&DataType::Variant, &arrs).unwrap(),
                 ],
             )
             .unwrap(),
@@ -294,9 +294,9 @@ fn filter_project_compiled(bencher: Bencher) {
             RowVector::new(
                 in_schema.clone(),
                 vec![
-                    Arc::new(Vector::from_scalars(&DataType::Int64, &k).unwrap()),
-                    Arc::new(Vector::from_scalars(&DataType::Int64, &v).unwrap()),
-                    Arc::new(Vector::from_scalars(&DataType::Utf8, &tag).unwrap()),
+                    Vector::from_scalars(&DataType::Int64, &k).unwrap(),
+                    Vector::from_scalars(&DataType::Int64, &v).unwrap(),
+                    Vector::from_scalars(&DataType::Utf8, &tag).unwrap(),
                 ],
             )
             .unwrap(),

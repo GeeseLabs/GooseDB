@@ -1940,15 +1940,15 @@ impl<'a> TextOutput<'a> {
         let hive_values = &self.morsel.hive_values;
         let phys_len = self.morsel.physical_schema.len();
         let num_rows = self.buffered_rows;
-        let mut columns: Vec<Arc<Vector>> = Vec::with_capacity(proj_indices.len());
-        let mut built = vec![None::<Arc<Vector>>; builders.len()];
+        let mut columns: Vec<Vector> = Vec::with_capacity(proj_indices.len());
+        let mut built = vec![None::<Vector>; builders.len()];
         for (out_idx, &col_idx) in proj_indices.iter().enumerate() {
             let dt = &out_schema.fields[out_idx].data_type;
             if col_idx < phys_len {
                 let b_idx = phys_pos_map[&col_idx];
                 if built[b_idx].is_none() {
                     let values = builders[b_idx].take(dt, num_rows.min(4096));
-                    built[b_idx] = Some(Arc::new(values));
+                    built[b_idx] = Some(values);
                 }
                 columns.push(built[b_idx].as_ref().expect("batch column built").clone());
             } else {
@@ -1957,18 +1957,12 @@ impl<'a> TextOutput<'a> {
                     .get(h_idx)
                     .cloned()
                     .unwrap_or_else(|| ScalarValue::Null(dt.clone()));
-                columns.push(Arc::new(Vector::Constant(ConstantVector::new(
-                    sv, num_rows,
-                ))));
+                columns.push(Vector::Constant(ConstantVector::new(sv, num_rows)));
             }
         }
         for &(phys, leaf) in &self.extra_leaves {
             let dt = &out_schema.field(columns.len()).data_type;
-            columns.push(Arc::new(builders[phys_pos_map[&phys]].take_leaf(
-                leaf,
-                dt,
-                num_rows.min(4096),
-            )));
+            columns.push(builders[phys_pos_map[&phys]].take_leaf(leaf, dt, num_rows.min(4096)));
         }
         let batch = RowVector::new_with_rows(Arc::clone(out_schema), columns, num_rows)
             .map_err(IoError::from_vector)?;

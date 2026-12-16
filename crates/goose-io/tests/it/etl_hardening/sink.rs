@@ -54,9 +54,9 @@ fn test_sink_file_rolling_hive_partitions_append_and_error_cleanup() {
         RowVector::new(
             Arc::new(schema.clone()),
             vec![
-                Arc::new(Vector::from_scalars(&DataType::Int64, &ids).unwrap()),
-                Arc::new(Vector::from_scalars(&DataType::Int32, &years).unwrap()),
-                Arc::new(Vector::from_scalars(&DataType::Utf8, &payloads).unwrap()),
+                Vector::from_scalars(&DataType::Int64, &ids).unwrap(),
+                Vector::from_scalars(&DataType::Int32, &years).unwrap(),
+                Vector::from_scalars(&DataType::Utf8, &payloads).unwrap(),
             ],
         )
         .unwrap()

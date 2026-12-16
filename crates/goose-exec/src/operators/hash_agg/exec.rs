@@ -270,7 +270,7 @@ pub(super) fn should_use_radix_scatter_with_threshold(
 }
 
 enum IngestValues {
-    Final(Vec<Arc<Vector>>),
+    Final(Vec<Vector>),
     Raw {
         args: Vec<filtered::Argument>,
         /// Whether ARG_MIN / ARG_MAX may allocate their reserved ranking scratch.
@@ -376,7 +376,7 @@ impl HashAggExec {
     pub(super) fn eval_group_exprs(
         &self,
         batch: &RowVector,
-    ) -> exn::Result<Vec<Arc<Vector>>, ExecError> {
+    ) -> exn::Result<Vec<Vector>, ExecError> {
         if self.group_exprs.is_empty() {
             return Ok(Vec::new());
         }
@@ -409,7 +409,7 @@ impl HashAggExec {
 
     pub(super) fn check_payloads(
         &self,
-        columns: &[Arc<Vector>],
+        columns: &[Vector],
         batch: &RowVector,
         kind: &str,
     ) -> exn::Result<(), ExecError> {
@@ -464,9 +464,7 @@ impl HashAggExec {
                     .iter()
                     .map(|key| key[i].clone())
                     .collect::<Vec<_>>();
-                Ok(Arc::new(
-                    Vector::from_scalars(&f.data_type, &values).map_err(ExecError::from_vector)?,
-                ))
+                Vector::from_scalars(&f.data_type, &values).map_err(ExecError::from_vector)
             })
             .collect::<exn::Result<Vec<_>, ExecError>>()?;
         let keys = RowVector::new_with_rows(schema.clone(), cols, defaults.len())
@@ -538,7 +536,7 @@ impl HashAggExec {
             let value = AggSlot::new(spec).finalize(&spec.output_type)?;
             batch
                 .columns
-                .push(Arc::new(Vector::new_constant(value, selected.len())));
+                .push(Vector::new_constant(value, selected.len()));
         }
         batch.schema = self.output_schema.clone();
         if crate::flow::is_active() {
@@ -711,7 +709,7 @@ impl HashAggExec {
         let num_keys = self.group_exprs.len();
         let mut cols = Vec::with_capacity(self.output_schema.len());
         for col in src.columns.iter().take(num_keys) {
-            cols.push(Arc::clone(col));
+            cols.push(col.clone());
         }
         let mut pos = num_keys;
         for spec in self.agg_specs.iter() {
@@ -749,7 +747,7 @@ impl HashAggExec {
         &self,
         batch: &RowVector,
         output_schema: &Arc<Schema>,
-        decode_group: impl Fn(usize, Arc<Vector>) -> exn::Result<Arc<Vector>, ExecError>,
+        decode_group: impl Fn(usize, Vector) -> exn::Result<Vector, ExecError>,
     ) -> exn::Result<RowVector, ExecError> {
         let compact;
         let src = if batch.selection.is_some() {
@@ -1184,7 +1182,7 @@ impl HashAggExec {
     fn ingest_row(
         &self,
         adaptive: &mut AdaptiveState<super::table::RowKeyStore>,
-        key_vecs: &[Arc<Vector>],
+        key_vecs: &[Vector],
         active_indices: &[usize],
         num_rows: usize,
         values_in: &IngestValues,
@@ -1209,10 +1207,8 @@ impl HashAggExec {
             *rows_seen += active_n;
             return values_in.update_accs(&mut table.accs, gids_buf, active_indices);
         }
-        let resolved: Vec<ResolvedKeyVec<'_>> = key_vecs
-            .iter()
-            .map(|kv| ResolvedKeyVec::from_vector(kv.as_ref()))
-            .collect();
+        let resolved: Vec<ResolvedKeyVec<'_>> =
+            key_vecs.iter().map(ResolvedKeyVec::from_vector).collect();
         let readers: Vec<KeyColReader<'_>> =
             resolved.iter().map(ResolvedKeyVec::as_reader).collect();
         match adaptive {
@@ -1325,7 +1321,7 @@ impl HashAggExec {
     fn ingest_radix(
         &self,
         state: &mut DriverAggState,
-        key_vecs: &[Arc<Vector>],
+        key_vecs: &[Vector],
         active_indices: &[usize],
         num_rows: usize,
         values_in: IngestValues,
@@ -1334,7 +1330,7 @@ impl HashAggExec {
         let DriverAggState::Radix(stage) = state else {
             unreachable!()
         };
-        let arg_vecs: Vec<Option<Arc<Vector>>> = match values_in {
+        let arg_vecs: Vec<Option<Vector>> = match values_in {
             IngestValues::Final(partials) => partials.into_iter().map(Some).collect(),
             IngestValues::Raw { args, .. } => args
                 .into_iter()
@@ -1347,9 +1343,7 @@ impl HashAggExec {
                         order_keys,
                     } if order_keys.is_empty() => match value {
                         filtered::Value::Column(vector) => Some(vector),
-                        filtered::Value::Literal(v) => {
-                            Some(Arc::new(Vector::new_constant(v, num_rows)))
-                        }
+                        filtered::Value::Literal(v) => Some(Vector::new_constant(v, num_rows)),
                         filtered::Value::Compact { .. } => {
                             unreachable!("a compact argument requires a selection")
                         }
@@ -1726,7 +1720,7 @@ impl HashAggExec {
         &self,
         state: &mut DriverAggState,
         batch: &RowVector,
-        key_vecs: &[Arc<Vector>],
+        key_vecs: &[Vector],
         final_stage: bool,
         mut retained: Option<&mut MemoryReservation>,
         credit: Option<&mut MemoryReservation>,
@@ -1757,7 +1751,7 @@ impl HashAggExec {
             for (offset, len) in [(0, mid), (mid, batch.num_rows - mid)] {
                 let keys = key_vecs
                     .iter()
-                    .map(|v| Arc::new(v.slice(offset, len)))
+                    .map(|v| v.slice(offset, len))
                     .collect::<Vec<_>>();
                 self.ingest_admitted(
                     state,
@@ -1860,9 +1854,9 @@ impl HashAggExec {
             IngestValues::Final(
                 batch.columns[num_keys..]
                     .iter()
-                    .map(|v| match v.as_ref() {
-                        Vector::Flat(_) | Vector::Constant(_) => Arc::clone(v),
-                        _ => Arc::new(Vector::Flat(v.to_flat())),
+                    .map(|v| match v {
+                        Vector::Flat(_) | Vector::Constant(_) => v.clone(),
+                        _ => Vector::Flat(v.to_flat()),
                     })
                     .collect(),
             )
@@ -2128,7 +2122,10 @@ mod tests {
             &[&[1i64.into()], &[2i64.into()]],
         );
         let keys = agg.eval_group_exprs(&batch).unwrap();
-        assert!(Arc::ptr_eq(&keys[0], batch.column(1)));
+        assert_eq!(
+            keys[0].storage_identity(),
+            batch.column(1).storage_identity()
+        );
         assert!(agg.compiled_groups.get().unwrap().is_some());
         let args = filtered::arguments_for_execution(
             &agg.agg_specs,
@@ -2138,7 +2135,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            matches!(&args[0], filtered::Argument::Ordinary(Some(v)) if Arc::ptr_eq(v, batch.column(1)))
+            matches!(&args[0], filtered::Argument::Ordinary(Some(v)) if v.storage_identity() == batch.column(1).storage_identity())
         );
     }
 }

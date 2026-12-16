@@ -49,14 +49,14 @@ fn group_by_ten_dictionary_values(bencher: Bencher) {
     );
     let batch = RowVector::new(
         schema.clone(),
-        vec![Arc::new(Vector::Dictionary(DictionaryVector {
+        vec![Vector::Dictionary(DictionaryVector {
             indices: (0..ROWS)
                 .map(|i| (i % keys.len()) as u32)
                 .collect::<Vec<_>>()
                 .into(),
             values,
             nulls: None,
-        }))],
+        })],
     )
     .unwrap();
     let setup = || {

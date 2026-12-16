@@ -165,7 +165,7 @@ mod tests {
         let data = (0..256)
             .map(goose_ir::ScalarValue::Int64)
             .collect::<Vec<_>>();
-        let keys = Arc::new(Vector::from_scalars(&DataType::Int64, &data).unwrap());
+        let keys = Vector::from_scalars(&DataType::Int64, &data).unwrap();
         stage.hash_buf.resize(keys.len(), 0);
         goose_function::hash_vector(&keys, &mut stage.hash_buf, false);
         stage.scatter_batch(&[keys], &[], &[], data.len()).unwrap();

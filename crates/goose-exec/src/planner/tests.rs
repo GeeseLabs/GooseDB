@@ -588,9 +588,7 @@ fn runtime_filters_reach_broadcast_probes_and_equivalent_sibling_builds() {
         let data = (0..512).map(ScalarValue::Int64).collect::<Vec<_>>();
         let batch = RowVector::new(
             Arc::new(schema.clone()),
-            vec![Arc::new(
-                Vector::from_scalars(&DataType::Int64, &data).unwrap(),
-            )],
+            vec![Vector::from_scalars(&DataType::Int64, &data).unwrap()],
         )
         .unwrap();
         let path = dir.join(format!("{name}.parquet"));
@@ -660,8 +658,8 @@ fn runtime_filters_reach_broadcast_probes_and_equivalent_sibling_builds() {
     let order_batch = RowVector::new(
         Arc::new(order_schema.clone()),
         vec![
-            Arc::new(Vector::from_scalars(&DataType::Int64, &ids).unwrap()),
-            Arc::new(Vector::from_scalars(&DataType::Int64, &customers).unwrap()),
+            Vector::from_scalars(&DataType::Int64, &ids).unwrap(),
+            Vector::from_scalars(&DataType::Int64, &customers).unwrap(),
         ],
     )
     .unwrap();
@@ -740,8 +738,8 @@ fn runtime_filters_reach_broadcast_probes_and_equivalent_sibling_builds() {
         let batch = RowVector::new(
             Arc::new(schema.clone()),
             vec![
-                Arc::new(Vector::from_scalars(&DataType::Int64, &products).unwrap()),
-                Arc::new(Vector::from_scalars(&ty, &amounts).unwrap()),
+                Vector::from_scalars(&DataType::Int64, &products).unwrap(),
+                Vector::from_scalars(&ty, &amounts).unwrap(),
             ],
         )
         .unwrap();
@@ -836,9 +834,7 @@ fn runtime_filters_reach_broadcast_probes_and_equivalent_sibling_builds() {
             let values = (0..512).map(ScalarValue::Int32).collect::<Vec<_>>();
             let batch = RowVector::new(
                 Arc::new(raw.clone()),
-                vec![Arc::new(
-                    Vector::from_scalars(&DataType::Int32, &values).unwrap(),
-                )],
+                vec![Vector::from_scalars(&DataType::Int32, &values).unwrap()],
             )
             .unwrap();
             let path = dir.join("fk32.parquet");
@@ -1050,9 +1046,7 @@ fn runtime_filters_reach_broadcast_probes_and_equivalent_sibling_builds() {
             .collect::<Vec<_>>();
         let batch = RowVector::new(
             Arc::new(schema.clone()),
-            vec![Arc::new(
-                Vector::from_scalars(&DataType::Int64, &values).unwrap(),
-            )],
+            vec![Vector::from_scalars(&DataType::Int64, &values).unwrap()],
         )
         .unwrap();
         let path = dir.join(format!("{name}.parquet"));
@@ -1267,7 +1261,7 @@ fn window_preference_maps_aliases_and_assigns_explicit_default_owners_over_tcp()
                     .into_iter()
                     .map(ScalarValue::Int64)
                     .collect::<Vec<_>>();
-                Arc::new(Vector::from_scalars(&DataType::Int64, &vals).unwrap())
+                Vector::from_scalars(&DataType::Int64, &vals).unwrap()
             })
             .collect(),
     )
@@ -1517,10 +1511,10 @@ fn cold_broadcast_admission_uses_decoded_width_for_variable_projections() {
     assert!(cold.broadcast_bytes > 64 * 1024 * 1024);
     let batch = RowVector::new(
         Arc::new(spec.schema.clone()),
-        vec![Arc::new(goose_vector::Vector::new_constant(
+        vec![goose_vector::Vector::new_constant(
             ScalarValue::Utf8("hot".into()),
             10_000,
-        ))],
+        )],
     )
     .unwrap();
     let expected = batch.column(0).decoded_bytes() as u64;
@@ -3207,7 +3201,7 @@ fn small_preserved_semi_join_builds_the_preserved_rows() {
             .into_iter()
             .map(|values| {
                 let values: Vec<_> = values.into_iter().map(ScalarValue::Int64).collect();
-                Arc::new(Vector::from_scalars(&DataType::Int64, &values).unwrap())
+                Vector::from_scalars(&DataType::Int64, &values).unwrap()
             })
             .collect();
         RowVector::new(Arc::new(schema.clone()), columns).unwrap()
@@ -3321,46 +3315,38 @@ fn local_inner_join_flips_wide_right_subtree_onto_narrow_left_build() {
     let dim_schema = Schema::new(vec![Field::new("dk", DataType::Int64, false)]);
 
     let make_int_col = |n: usize| {
-        Arc::new(
-            Vector::from_scalars(
-                &DataType::Int64,
-                &(0..n as i64).map(ScalarValue::Int64).collect::<Vec<_>>(),
-            )
-            .unwrap(),
+        Vector::from_scalars(
+            &DataType::Int64,
+            &(0..n as i64).map(ScalarValue::Int64).collect::<Vec<_>>(),
         )
+        .unwrap()
     };
     let make_str_col = |n: usize| {
-        Arc::new(
-            Vector::from_scalars(
-                &DataType::Utf8,
-                &(0..n)
-                    .map(|i| ScalarValue::Utf8(format!("payload_value_{i:06}")))
-                    .collect::<Vec<_>>(),
-            )
-            .unwrap(),
+        Vector::from_scalars(
+            &DataType::Utf8,
+            &(0..n)
+                .map(|i| ScalarValue::Utf8(format!("payload_value_{i:06}")))
+                .collect::<Vec<_>>(),
         )
+        .unwrap()
     };
     let make_dec_col = |n: usize| {
-        Arc::new(
-            Vector::from_scalars(
-                &DataType::Decimal(19, 2),
-                &(0..n as i128)
-                    .map(|i| ScalarValue::Decimal128(i * 100, 19, 2))
-                    .collect::<Vec<_>>(),
-            )
-            .unwrap(),
+        Vector::from_scalars(
+            &DataType::Decimal(19, 2),
+            &(0..n as i128)
+                .map(|i| ScalarValue::Decimal128(i * 100, 19, 2))
+                .collect::<Vec<_>>(),
         )
+        .unwrap()
     };
     let make_date_col = |n: usize| {
-        Arc::new(
-            Vector::from_scalars(
-                &DataType::Date32,
-                &(0..n as i32)
-                    .map(|i| ScalarValue::Date32(10_000 + i))
-                    .collect::<Vec<_>>(),
-            )
-            .unwrap(),
+        Vector::from_scalars(
+            &DataType::Date32,
+            &(0..n as i32)
+                .map(|i| ScalarValue::Date32(10_000 + i))
+                .collect::<Vec<_>>(),
         )
+        .unwrap()
     };
 
     let n_left = 1_000usize;
@@ -3473,9 +3459,7 @@ fn memory_table(
         .fields
         .iter()
         .zip(columns)
-        .map(|(f, values)| {
-            Arc::new(goose_vector::Vector::from_scalars(&f.data_type, &values).unwrap())
-        })
+        .map(|(f, values)| goose_vector::Vector::from_scalars(&f.data_type, &values).unwrap())
         .collect();
     let batch = RowVector::new(Arc::new(schema.clone()), columns).unwrap();
     Arc::new(goose_io::MemoryTableSource::new(
@@ -4724,12 +4708,12 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
                 let batch = RowVector::new(
                     Arc::new(schema.clone()),
                     vec![
-                        Arc::new(Vector::from_scalars(&DataType::Int64, &k1).unwrap()),
-                        Arc::new(Vector::from_scalars(&DataType::Int64, &k2).unwrap()),
-                        Arc::new(Vector::from_scalars(&DataType::Int64, &k3).unwrap()),
-                        Arc::new(Vector::from_scalars(&DataType::Int64, &flag).unwrap()),
-                        Arc::new(Vector::from_scalars(&DataType::Boolean, &bflag).unwrap()),
-                        Arc::new(Vector::from_scalars(&DataType::Int64, &v).unwrap()),
+                        Vector::from_scalars(&DataType::Int64, &k1).unwrap(),
+                        Vector::from_scalars(&DataType::Int64, &k2).unwrap(),
+                        Vector::from_scalars(&DataType::Int64, &k3).unwrap(),
+                        Vector::from_scalars(&DataType::Int64, &flag).unwrap(),
+                        Vector::from_scalars(&DataType::Boolean, &bflag).unwrap(),
+                        Vector::from_scalars(&DataType::Int64, &v).unwrap(),
                     ],
                 )
                 .unwrap();

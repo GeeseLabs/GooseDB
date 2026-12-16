@@ -55,8 +55,8 @@ pub(super) fn projected_batch(
     projection: Option<&(Vec<usize>, Vec<usize>)>,
     left_width: usize,
     right_width: Option<usize>,
-    left: impl FnMut(usize) -> Arc<Vector>,
-    right: impl FnMut(usize) -> Arc<Vector>,
+    left: impl FnMut(usize) -> Vector,
+    right: impl FnMut(usize) -> Vector,
 ) -> exn::Result<RowVector, ExecError> {
     let mut columns = Vec::with_capacity(schema.len());
     match projection {
@@ -102,20 +102,20 @@ pub(super) fn assemble_join_batch(
         |i| {
             let c = &probe.columns[i];
             if spec.probe_is_identity {
-                Arc::clone(c)
+                c.clone()
             } else {
-                Arc::new(take_vector(c, probe_indices, share_slabs))
+                take_vector(c, probe_indices, share_slabs)
             }
         },
         |i| {
             let slot = right_map.map_or(i, |map| map[i]);
             let c = &build.columns[slot];
-            Arc::new(match &gather {
+            match &gather {
                 Some(g) => {
                     g.take_with_sharing(c, &spec.build_schema.field(slot).data_type, share_slabs)
                 }
                 None => take_vector(c, build_indices, share_slabs),
-            })
+            }
         },
     )
 }
@@ -222,14 +222,14 @@ impl HashJoinTable {
             .collect()
     }
 
-    pub(crate) fn gather_build_rows(&self, rows: &[u32], original_col: usize) -> Arc<Vector> {
+    pub(crate) fn gather_build_rows(&self, rows: &[u32], original_col: usize) -> Vector {
         let slot = self
             .right_col_map
             .as_deref()
             .map_or(original_col, |m| m[original_col]);
         let col = &self.build_batch.columns[slot];
         let share = rows.len() >= 128;
-        Arc::new(if rows.contains(&NULL_ROW_SENTINEL) {
+        if rows.contains(&NULL_ROW_SENTINEL) {
             NullableGather::new(rows).take_with_sharing(
                 col,
                 &self.build_batch.schema.field(slot).data_type,
@@ -237,7 +237,7 @@ impl HashJoinTable {
             )
         } else {
             take_vector(col, rows, share)
-        })
+        }
     }
 
     /// Gather bounded waves in build-row order, so a streaming sink can release
@@ -309,13 +309,8 @@ impl HashJoinTable {
             output_projection,
             if semi { 0 } else { probe_schema.len() },
             Some(self.build_batch.columns.len()),
-            |i| {
-                Arc::new(Vector::new_null(
-                    probe_schema.field(i).data_type.clone(),
-                    unmatched.len(),
-                ))
-            },
-            |i| Arc::new(self.build_batch.columns[map.map_or(i, |m| m[i])].take(&unmatched)),
+            |i| Vector::new_null(probe_schema.field(i).data_type.clone(), unmatched.len()),
+            |i| self.build_batch.columns[map.map_or(i, |m| m[i])].take(&unmatched),
         )?;
         self.metrics.add_rows_out(unmatched.len() as u64);
         Ok(Some(combined))

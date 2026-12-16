@@ -165,7 +165,7 @@ impl ArenaStringTable {
     pub(super) fn build_labels_vector(
         &self,
         reservation: &mut MemoryReservation,
-    ) -> Option<Arc<Vector>> {
+    ) -> Option<Vector> {
         let n = self.len();
         let views_bytes = n.checked_mul(size_of::<StringView>())?;
         let mut ool_bytes = 0usize;
@@ -198,11 +198,11 @@ impl ArenaStringTable {
         } else {
             Arc::new(vec![StringBuffer::from(payload)])
         };
-        let labels = Arc::new(Vector::Flat(FlatVector::Utf8 {
+        let labels = Vector::Flat(FlatVector::Utf8 {
             views: views.freeze(),
             buffers,
             nulls: None,
-        }));
+        });
         if reservation.pool().is_some() {
             let mut slabs = crate::memory_pool::SharedSlabs::default();
             labels.visit_allocations(&mut |id, size| {

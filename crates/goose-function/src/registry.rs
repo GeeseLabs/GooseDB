@@ -1582,7 +1582,7 @@ pub fn single_row_batch(
 ) -> exn::Result<RowVector, FunctionError> {
     let cols = values
         .into_iter()
-        .map(|sv| Arc::new(Vector::new_constant(sv, 1)))
+        .map(|sv| Vector::new_constant(sv, 1))
         .collect();
     RowVector::new_with_rows(Arc::new(Schema::new(fields)), cols, 1)
         .map_err(FunctionError::from_vector)

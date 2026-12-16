@@ -590,7 +590,7 @@ pub(crate) trait GroupKeyStore: Send + Sync + Sized {
     /// exchange-bucket low bits or radix-partition high bits still spread out.
     const MIX_SLOTS: bool = true;
     /// Verify a hash match while counting new groups before a slot replacement.
-    fn equals_input(&self, group: usize, columns: &[Arc<Vector>], row: usize) -> bool;
+    fn equals_input(&self, group: usize, columns: &[Vector], row: usize) -> bool;
     fn static_packed_layout(&self) -> Option<super::packed::Layout> {
         None
     }
@@ -628,6 +628,6 @@ pub(crate) trait GroupKeyStore: Send + Sync + Sized {
     fn push_from_stored(&mut self, other: &Self, o_gid: usize, ctx: &Self::MergeCtx);
     fn finish_merge(&mut self, before: usize, after: usize, other: &Self, ctx: Self::MergeCtx);
     fn prepare_emit(&mut self) -> Self::EmitBacking;
-    fn emit_keys(&self, start: usize, len: usize, backing: &Self::EmitBacking) -> Vec<Arc<Vector>>;
+    fn emit_keys(&self, start: usize, len: usize, backing: &Self::EmitBacking) -> Vec<Vector>;
     fn allocated_key_bytes(&self, slabs: &mut SharedSlabs) -> usize;
 }

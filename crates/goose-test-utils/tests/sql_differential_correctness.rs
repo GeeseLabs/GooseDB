@@ -293,7 +293,7 @@ fn native_type_batch() -> RowVector {
                     }
                 })
                 .collect::<Vec<_>>();
-            Arc::new(Vector::from_scalars(&field.data_type, &values).unwrap())
+            Vector::from_scalars(&field.data_type, &values).unwrap()
         })
         .collect::<Vec<_>>();
     RowVector::new(schema, columns).unwrap()
@@ -758,15 +758,13 @@ fn positional_set_operations_spill_and_preserve_multiplicities() {
                 .map(|i| (i % n) as i64)
                 .collect::<Vec<_>>();
             let cols = [16, 1].map(|div| {
-                Arc::new(
-                    Vector::from_scalars(
-                        &DataType::Int64,
-                        &ids.iter()
-                            .map(|i| ScalarValue::Int64(*i / div))
-                            .collect::<Vec<_>>(),
-                    )
-                    .unwrap(),
+                Vector::from_scalars(
+                    &DataType::Int64,
+                    &ids.iter()
+                        .map(|i| ScalarValue::Int64(*i / div))
+                        .collect::<Vec<_>>(),
                 )
+                .unwrap()
             });
             bs.push(RowVector::new(Arc::new(schema.clone()), cols.into()).unwrap());
         }
@@ -937,8 +935,7 @@ fn skew_spill_preserves_outer_matches_and_distinct_aggregates() {
             let vals = (begin..n.min(begin + 64))
                 .map(|i| ScalarValue::Int64(i % 4096))
                 .collect::<Vec<_>>();
-            let cols = [&keys, &vals]
-                .map(|xs| Arc::new(Vector::from_scalars(&DataType::Int64, xs).unwrap()));
+            let cols = [&keys, &vals].map(|xs| Vector::from_scalars(&DataType::Int64, xs).unwrap());
             batches.push(RowVector::new(Arc::new(schema.clone()), cols.into()).unwrap());
         }
         let table = Arc::new(MemoryTableSource::new(name, schema.clone(), batches));
