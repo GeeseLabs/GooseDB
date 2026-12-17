@@ -1108,9 +1108,11 @@ enum PartWriterInner {
 enum PartMemory {
     Parquet(ParquetMemory),
     Goose(GooseMemory),
+    Text(goose_vector::SinkMemoryReservation),
 }
 
 struct ActivePartWriter {
+    last_use: u64,
     writer: PartWriterInner,
     memory: Option<PartMemory>,
     relative_path: String,
@@ -1351,6 +1353,7 @@ pub struct DriverSinkWriter {
     driver_id: usize,
     partitions: Vec<hive::PartitionColumn>,
     time_indices: Vec<usize>,
+    last_use: u64,
     file_seq: usize,
     active_writers: HashMap<Vec<Option<String>>, ActivePartWriter>,
     completed_files: Vec<StagedDataFile>,
@@ -1535,6 +1538,7 @@ impl DriverSinkWriter {
             driver_id,
             partitions,
             time_indices,
+            last_use: 0,
             file_seq: 0,
             active_writers: HashMap::new(),
             completed_files: Vec::new(),
@@ -1689,6 +1693,8 @@ impl DriverSinkWriter {
             if should_roll {
                 self.close_active_writer(active)?;
             } else {
+                self.last_use += 1;
+                active.last_use = self.last_use;
                 self.active_writers.insert(key.clone(), active);
             }
             if consumed == batch.num_rows {
@@ -1711,7 +1717,7 @@ impl DriverSinkWriter {
         let mut consumed = batch.num_rows;
         let est_bytes = match (&mut active.writer, &mut active.memory) {
             (PartWriterInner::Parquet(w), Some(PartMemory::Parquet(memory))) => {
-                consumed = memory.write(w, batch, allow_roll)?;
+                consumed = memory.write(w, batch, allow_roll, &mut relieve)?;
                 w.estimated_bytes_written()
             }
             (PartWriterInner::Parquet(w), _) => {
@@ -1732,6 +1738,10 @@ impl DriverSinkWriter {
             }
             (PartWriterInner::GooseBytes(w), _) => {
                 w.write_batch(batch)?;
+                w.estimated_bytes_written()
+            }
+            (PartWriterInner::Text(w), Some(PartMemory::Text(resize))) => {
+                w.write_reserved(batch, resize, &mut relieve)?;
                 w.estimated_bytes_written()
             }
             (PartWriterInner::Text(w), _) => {
@@ -1758,27 +1768,37 @@ impl DriverSinkWriter {
         Ok((consumed, est_bytes, footer_pressure))
     }
 
-    /// Closes the open `.goose` part holding the largest charge, releasing its buffered stripe
-    /// and in-memory output. Returns `false` when no other `.goose` part is open.
+    /// The currently written part is outside the map and cannot evict itself.
     fn relieve_memory_pressure(&mut self) -> exn::Result<bool, IoError> {
-        let largest = self
+        let Some(key) = self
             .active_writers
             .iter()
-            .filter_map(|(key, active)| match &active.memory {
-                Some(PartMemory::Goose(memory)) => Some((memory.held, key)),
-                _ => None,
-            })
-            .max_by_key(|(held, _)| *held)
-            .map(|(_, key)| key.clone());
-        let Some(key) = largest else {
+            .min_by_key(|(_, part)| part.last_use)
+            .map(|(key, _)| key.clone())
+        else {
             return Ok(false);
         };
-        let active = self
-            .active_writers
-            .remove(&key)
-            .expect("largest part is open");
-        self.close_active_writer(active)?;
+        let part = self.active_writers.remove(&key).expect("open part");
+        self.close_active_writer(part)?;
         Ok(true)
+    }
+
+    fn with_eviction<T>(
+        &mut self,
+        mut reserve: impl FnMut(&goose_vector::SinkMemoryReservations) -> exn::Result<T, IoError>,
+    ) -> exn::Result<Option<T>, IoError> {
+        while let Some(make) = &self.memory_reservations {
+            match reserve(make) {
+                Err(err)
+                    if err.code == ErrorCode::MemoryLimitExceeded
+                        && self.relieve_memory_pressure()? =>
+                {
+                    continue;
+                }
+                result => return result.map(Some),
+            }
+        }
+        Ok(None)
     }
 
     fn reserve_part_memory(&mut self) -> exn::Result<Option<PartMemory>, IoError> {
@@ -1787,40 +1807,30 @@ impl DriverSinkWriter {
         }
         let is_goose =
             self.config.format == SinkFormat::Goose || self.iceberg_goose_field_ids().is_some();
-        if is_goose {
-            loop {
-                let make = self
-                    .memory_reservations
-                    .as_ref()
-                    .expect("checked memory_reservations");
-                match GooseMemory::new(make, &self.schema) {
-                    Ok(memory) => return Ok(Some(PartMemory::Goose(memory))),
-                    Err(err) if err.code == ErrorCode::MemoryLimitExceeded => {
-                        if !self.relieve_memory_pressure()? {
-                            return Err(err);
-                        }
-                    }
-                    Err(err) => return Err(err),
-                }
+        let text = self.config.is_text_format();
+        let schema = self.schema.clone();
+        self.with_eviction(|make| {
+            if is_goose {
+                return GooseMemory::new(make, &schema).map(PartMemory::Goose);
             }
-        }
-        if self.config.is_text_format() {
-            return Ok(None);
-        }
-        let make = self
-            .memory_reservations
-            .as_ref()
-            .expect("checked memory_reservations");
-        Ok(Some(PartMemory::Parquet(ParquetMemory::new(
-            make,
-            &self.schema,
-        )?)))
+            if text {
+                let mut resize = (make.create)();
+                resize(TextPartWriter::initial_bytes(&schema))?;
+                return Ok(PartMemory::Text(resize));
+            }
+            ParquetMemory::new(make, &schema).map(PartMemory::Parquet)
+        })
     }
 
     fn open_part_writer(
         &mut self,
         key: &[Option<String>],
     ) -> exn::Result<ActivePartWriter, IoError> {
+        // Bound file descriptors even when the query has no memory limit.
+        const MAX_OPEN_PARTS: usize = 32;
+        if self.active_writers.len() >= MAX_OPEN_PARTS {
+            self.relieve_memory_pressure()?;
+        }
         let memory = self.reserve_part_memory()?;
         let seq = self.file_seq;
         self.file_seq += 1;
@@ -1924,6 +1934,7 @@ impl DriverSinkWriter {
             parquet.set_iceberg_types(&ice.fields)?;
         }
         Ok(ActivePartWriter {
+            last_use: 0,
             writer,
             memory,
             relative_path,

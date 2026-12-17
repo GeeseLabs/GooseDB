@@ -733,12 +733,20 @@ impl<'a> PhysicalPlanner<'a> {
         // rows by the partition columns gives each value a single writer.
         let input_schema = input.schema();
         let part_exprs = (num_workers > 1
-            && !spec.partition_by.is_empty()
+            && (!spec.partition_by.is_empty() || !spec.options.iceberg_partitions.is_empty())
             && !spec.is_single_file_target()
             && !matches!(spec.format, SinkFormat::Memory | SinkFormat::Custom(_)))
         .then(|| {
+            // Route equal source tuples together. Non-injective transforms may still
+            // produce multiple files for the same transformed partition.
             spec.partition_by
                 .iter()
+                .chain(
+                    spec.options
+                        .iceberg_partitions
+                        .iter()
+                        .map(|p| &p.source_col),
+                )
                 .map(|name| Some(col_ref(input_schema.field(input_schema.index_of(name)?))))
                 .collect::<Option<Vec<_>>>()
         })

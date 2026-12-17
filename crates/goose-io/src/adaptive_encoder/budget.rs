@@ -61,6 +61,7 @@ impl ParquetMemory {
         writer: &mut AdaptiveParquetWriter,
         batch: &RowVector,
         allow_roll: bool,
+        relieve: &mut impl FnMut() -> exn::Result<bool, IoError>,
     ) -> exn::Result<usize, IoError> {
         writer.bounded_work_bytes = Some(self.target_work);
         let mut offset = 0;
@@ -96,6 +97,9 @@ impl ParquetMemory {
                 }
                 if pending > 0 {
                     self.flush(writer)?;
+                    continue;
+                }
+                if relieve()? {
                     continue;
                 }
                 if allow_roll && groups > 0 {
@@ -140,7 +144,11 @@ impl ParquetMemory {
                     output,
                 )
                 .saturating_add(self.group_work);
-            (self.resize)(held)?;
+            while let Err(err) = (self.resize)(held) {
+                if err.code != ErrorCode::MemoryLimitExceeded || !relieve()? {
+                    return Err(err);
+                }
+            }
             offset += rows;
             if allow_roll && self.should_roll(writer) {
                 break;
