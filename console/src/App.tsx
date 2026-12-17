@@ -2,11 +2,13 @@ import {
   Activity,
   LogOut,
   Menu,
+  Moon,
   PanelLeftClose,
   PanelLeftOpen,
   Search,
   Server,
   Settings,
+  Sun,
   Terminal,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -61,7 +63,7 @@ function readInitialPalette(): Palette {
   } catch {
     // Ignore.
   }
-  return "paper";
+  return "dark";
 }
 
 function readInitialRange(): TimeRangeKey {
@@ -447,8 +449,23 @@ export function App() {
           style={{ borderBottom: "1px solid var(--border-soft)" }}
         >
           <div className="flex min-w-0 items-center gap-2.5">
-            <div className="nb-mark" title="GooseDB">
-              G
+            <div
+              className="flex h-[28px] w-[28px] shrink-0 items-center justify-center rounded-[5px]"
+              style={{ background: "var(--recess)", border: "1px solid var(--border-soft)" }}
+              title="GooseDB"
+            >
+              <svg width="18" height="18" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+                <path
+                  d="M23.8 5.9 C25.9 6.6 28.2 7.3 30.3 8.1 C31.0 8.3 31.0 9.1 30.3 9.3 C28.6 9.8 26.4 9.8 24.0 9.7 C23.4 8.5 23.4 7.1 23.8 5.9 Z"
+                  fill="#FF5C00"
+                />
+                <path
+                  fillRule="evenodd"
+                  clipRule="evenodd"
+                  d="M24.2 6.0 C23.3 3.9 21.5 2.8 19.4 2.8 C16.8 2.8 15.2 4.7 15.4 7.2 C15.6 9.5 17.0 11.4 16.8 14.4 C16.6 17.8 13.8 20.0 9.6 20.4 C6.6 20.6 4.0 19.8 2.2 18.6 C1.6 18.2 1.2 18.8 1.6 19.6 C3.0 22.8 6.0 26.8 11.4 28.4 C16.8 30.0 22.8 29.2 26.0 25.8 C28.0 23.6 27.8 20.4 25.0 18.2 C22.2 16.2 20.8 14.2 21.2 12.0 C21.6 10.4 22.7 9.8 24.4 9.7 Z M19.3 6.0 a1.15 1.15 0 1 1 2.3 0 a1.15 1.15 0 1 1 -2.3 0 Z"
+                  fill="var(--ink)"
+                />
+              </svg>
             </div>
             {!sidebarCollapsed && (
               <div className="flex min-w-0 items-center gap-1.5">
@@ -585,39 +602,57 @@ export function App() {
           </div>
 
           <div className="flex items-center gap-2">
-            {cluster && !adminForbidden && (
-              <button
-                id="btn-engine-status"
-                className="soft-btn soft-btn-outlined !h-7 !px-2.5 !text-[11.5px]"
-                title="Inspect engine, memory/spill posture, and connected workers"
-                onClick={() => setPage("cluster")}
-              >
-                <span
-                  className="inline-block h-2 w-2 shrink-0 rounded-full"
-                  style={{
-                    background:
-                      workerCount > 0
-                        ? "var(--ok)"
-                        : healthy
-                          ? "var(--accent)"
-                          : "var(--warn)",
-                  }}
-                />
-                {workerCount > 0 ? (
-                  <span>
-                    Cluster · {cluster.autoscaler?.healthy_workers ?? workerCount}/{workerCount} workers
+            {cluster && !adminForbidden && (() => {
+              const activeQueries = jobs.filter((j) => {
+                const st = j.state.toUpperCase();
+                return st === "RUNNING" || st === "QUEUED";
+              }).length;
+              const vuLevel = activeQueries > 0 ? Math.min(10, 4 + activeQueries * 2) : healthy ? 2 : 0;
+              return (
+                <button
+                  id="btn-engine-status"
+                  className="studio-lcd"
+                  title="Inspect engine, memory/spill posture, and connected workers"
+                  onClick={() => setPage("cluster")}
+                >
+                  <span
+                    className={`studio-led ${activeQueries > 0 ? "hot" : healthy ? "ok" : "warn"}`}
+                  />
+                  {workerCount > 0 ? (
+                    <span>
+                      FLOCK · {cluster.autoscaler?.healthy_workers ?? workerCount}/{workerCount}W
+                    </span>
+                  ) : (
+                    <span>
+                      LOCAL
+                      {cluster.local_engine?.threads ? ` · ${cluster.local_engine.threads}T` : ""}
+                      {cluster.sandbox?.memory_limit_bytes
+                        ? ` · ${fmtBytes(cluster.sandbox.memory_limit_bytes)}`
+                        : ""}
+                    </span>
+                  )}
+                  <span className="studio-vu hidden sm:inline-grid" aria-hidden="true">
+                    {Array.from({ length: 10 }, (_, idx) => (
+                      <span
+                        key={idx}
+                        className={`studio-vu-seg ${
+                          idx < vuLevel ? (idx >= 8 ? "r" : idx >= 6 ? "a" : "g") : ""
+                        }`}
+                      />
+                    ))}
                   </span>
-                ) : (
-                  <span>
-                    Local Engine
-                    {cluster.local_engine?.threads ? ` · ${cluster.local_engine.threads}T` : ""}
-                    {cluster.sandbox?.memory_limit_bytes
-                      ? ` · ${fmtBytes(cluster.sandbox.memory_limit_bytes)}`
-                      : ""}
-                  </span>
-                )}
-              </button>
-            )}
+                </button>
+              );
+            })()}
+            <button
+              id="btn-toggle-theme"
+              className="icon-btn"
+              title={palette === "dark" ? "Switch to Editorial Light (Alabaster)" : "Switch to Studio Dark"}
+              aria-label="Toggle color theme"
+              onClick={() => setPalette((p) => (p === "dark" ? "paper" : "dark"))}
+            >
+              {palette === "dark" ? <Sun size={14} /> : <Moon size={14} />}
+            </button>
             {hasBearer && (
               <button id="btn-clear-auth" className="nb-btn nb-btn-sm" onClick={handleSignOut}>
                 <LogOut size={12} />

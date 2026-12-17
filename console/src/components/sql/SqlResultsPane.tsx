@@ -1,4 +1,5 @@
 import { ChevronDown, Cpu, Download, FileSpreadsheet, Play } from "lucide-react";
+import mascotStandby from "../../assets/mascot-builder-standby.webp";
 import { fmtBytes, fmtMs, fmtNum, SQL_SNIPPETS, statePillTone, type SqlSnippet } from "../../lib/format";
 import { buildLocalFileSelectSql, summarizeExecutionTelemetry } from "../../lib/localFiles";
 import type { JobRecord, LocalFilesResponse, ResultViewQuery, SandboxPosture } from "../../types";
@@ -208,6 +209,14 @@ export function SqlResultsPane({
 
   return (
     <div className="nb-card min-h-0 flex-1">
+      {running && (
+        <div className="studio-laser-seam" aria-hidden="true">
+          <div
+            className={`studio-laser-bar ${splitPct == null ? "indeterminate" : ""}`}
+            style={splitPct != null ? { width: `${Math.max(8, splitPct)}%` } : undefined}
+          />
+        </div>
+      )}
       {!hasVisibleResult && (
         <div
           className="flex h-[38px] shrink-0 items-center justify-between gap-3 px-3.5"
@@ -259,53 +268,104 @@ export function SqlResultsPane({
       <div className="min-h-0 flex-1 overflow-auto">
         {dockTab === "results" && (
           <div className="flex h-full flex-col">
-            {running && (
-              <div
-                className="mx-3 mt-3 flex flex-col gap-2 rounded px-3.5 py-2.5 text-[12px]"
-                style={{
-                  background: "var(--info-soft)",
-                  color: "var(--info-text)",
-                  border: "1px solid var(--info)",
-                }}
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2 font-bold">
-                    <span>{prog?.phase || activeJob?.state || "RUNNING"}</span>
-                    <span className="mono">{(elapsedMs / 1000).toFixed(1)}s</span>
-                    {prog && prog.total_stages > 0 && (
-                      <span className="mono">
-                        · Stage {prog.current_stage}/{prog.total_stages}
-                      </span>
-                    )}
-                    {prog && prog.active_workers > 0 && (
-                      <span className="mono">· {prog.active_workers} workers</span>
-                    )}
-                  </div>
-                  <div className="mono flex flex-wrap items-center gap-2 text-[11px]">
-                    {prog && prog.bytes_scanned > 0 && (
-                      <span>
-                        Scan {fmtBytes(prog.bytes_scanned)}
-                        {prog.estimated_scan_bytes > 0 ? ` / ~${fmtBytes(prog.estimated_scan_bytes)}` : ""}
-                      </span>
-                    )}
-                    {prog && prog.rows_scanned > 0 && <span>· {fmtNum(prog.rows_scanned)} rows</span>}
-                    {prog && prog.spilled_bytes > 0 && (
-                      <span className="pill warn">Spill {fmtBytes(prog.spilled_bytes)}</span>
-                    )}
-                  </div>
-                </div>
-                {splitPct != null && (
-                  <div className="flex items-center gap-2">
-                    <div className="bar-track flex-1" style={{ height: 6 }}>
-                      <div className="bar-seg" style={{ width: `${splitPct}%`, background: "var(--info)" }} />
+            {running && (() => {
+              const phaseLabel = (prog?.phase || activeJob?.state || "RUNNING").toUpperCase();
+              const spillActive = Boolean(prog && prog.spilled_bytes > 0);
+              const basePct = splitPct ?? Math.min(92, Math.round(18 + ((elapsedMs / 18) % 74)));
+              const tracks = [
+                { id: "TRK-01 · SCAN", pct: Math.min(100, basePct + 8), warn: false },
+                { id: "TRK-02 · PRUNE", pct: Math.min(100, basePct), warn: false },
+                {
+                  id: spillActive ? "TRK-03 · SPILL" : "TRK-03 · EXEC",
+                  pct: Math.max(10, basePct - 8),
+                  warn: spillActive,
+                },
+                { id: "TRK-04 · MERGE", pct: Math.max(6, basePct - 18), warn: false },
+              ];
+              return (
+                <>
+                  <div className="studio-daw-load" role="status" aria-live="polite">
+                    <div className="studio-daw-head">
+                      <div className="flex flex-wrap items-center gap-2.5">
+                        <span className="studio-led hot" />
+                        <span className="font-bold" style={{ color: "var(--accent)" }}>
+                          {phaseLabel}
+                        </span>
+                        <span style={{ color: "var(--ink)" }}>{(elapsedMs / 1000).toFixed(2)}s</span>
+                        {prog && prog.total_stages > 0 && (
+                          <span style={{ color: "var(--ink-3)" }}>
+                            STAGE {prog.current_stage}/{prog.total_stages}
+                          </span>
+                        )}
+                        {prog && prog.active_workers > 0 && (
+                          <span style={{ color: "var(--ink-3)" }}>{prog.active_workers}W</span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2.5 text-[11px]" style={{ color: "var(--ink-2)" }}>
+                        {prog && prog.bytes_scanned > 0 && (
+                          <span>
+                            SCAN {fmtBytes(prog.bytes_scanned)}
+                            {prog.estimated_scan_bytes > 0 ? ` / ~${fmtBytes(prog.estimated_scan_bytes)}` : ""}
+                          </span>
+                        )}
+                        {prog && prog.rows_scanned > 0 && <span>{fmtNum(prog.rows_scanned)} ROWS</span>}
+                        {spillActive && (
+                          <span className="pill warn !py-0 !text-[10.5px]">
+                            SPILL {fmtBytes(prog!.spilled_bytes)}
+                          </span>
+                        )}
+                        {splitPct != null && (
+                          <span>
+                            {prog?.splits_done}/{prog?.splits_total} ({splitPct}%)
+                          </span>
+                        )}
+                      </div>
                     </div>
-                    <span className="mono text-[10.5px] font-bold">
-                      {prog?.splits_done}/{prog?.splits_total} splits ({splitPct}%)
-                    </span>
+
+                    <div className="studio-daw-tracks">
+                      <div className="studio-playhead" aria-hidden="true" />
+                      {tracks.map((trk) => {
+                        const lit = Math.round((trk.pct / 100) * 20);
+                        return (
+                          <div key={trk.id} className="studio-daw-row">
+                            <span>{trk.id}</span>
+                            <div className="studio-daw-vu" aria-hidden="true">
+                              {Array.from({ length: 20 }, (_, i) => (
+                                <span
+                                  key={i}
+                                  className={`studio-daw-seg ${
+                                    i < lit
+                                      ? trk.warn && i >= 12
+                                        ? "warn"
+                                        : i >= 17
+                                          ? "hot"
+                                          : "on"
+                                      : ""
+                                  }`}
+                                />
+                              ))}
+                            </div>
+                            <span className="text-right" style={{ color: "var(--ink-3)" }}>
+                              {trk.pct}%
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
                   </div>
-                )}
-              </div>
-            )}
+
+                  <div className="studio-skel-list" aria-hidden="true">
+                    {[0, 1, 2].map((r) => (
+                      <div key={r} className="studio-skel-row">
+                        <div className="studio-skel-bar" style={{ width: `${72 - r * 10}%` }} />
+                        <div className="studio-skel-bar" style={{ width: `${56 + r * 8}%` }} />
+                        <div className="studio-skel-bar" style={{ width: `${64 - r * 6}%` }} />
+                      </div>
+                    ))}
+                  </div>
+                </>
+              );
+            })()}
 
             {failedStatement && displayJob && !running && (
               <div className="statement-fail-banner" role="alert">
@@ -410,7 +470,12 @@ export function SqlResultsPane({
               </div>
             ) : !runError && !running ? (
               <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
-                <div className="text-[13px] font-semibold" style={{ color: "var(--ink-2)" }}>
+                <img
+                  src={mascotStandby}
+                  alt="GooseDB Chief Systems Goose"
+                  className="studio-standby-mascot"
+                />
+                <div className="text-[13.5px] font-bold tracking-tight" style={{ color: "var(--ink)" }}>
                   Ready to run SQL
                 </div>
                 <div className="text-[12px]" style={{ color: "var(--ink-3)" }}>

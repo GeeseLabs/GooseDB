@@ -252,12 +252,15 @@ async fn console_html_includes_three_workspaces_without_external_assets() {
     let html_lower = html.to_ascii_lowercase();
     for css_token in [
         r#"data-palette="paper""#,
-        "#f5f6f7",
-        "#26272b",
-        "#18181b",
-        "#dcfce7",
+        "#faf9f6",
+        "#0e0f12",
+        "#ff5c00",
+        "#d95326",
+        "#e26234",
         r#"[data-palette=slate]"#,
         r#"[data-palette=dark]"#,
+        "studio-lcd",
+        "studio-playhead",
     ] {
         assert!(
             html_lower.contains(css_token),
