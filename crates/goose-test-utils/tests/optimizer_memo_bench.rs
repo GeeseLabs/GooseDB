@@ -339,3 +339,190 @@ fn benchmark_tpcds_99q_and_diamond_cte_20() {
         .unwrap();
     handle.join().unwrap();
 }
+
+fn empty_exec_catalog(
+    catalog: &BenchCatalog,
+) -> HashMap<String, std::sync::Arc<dyn goose_vector::TableSource>> {
+    catalog
+        .tables
+        .iter()
+        .map(|(name, t)| {
+            let src: std::sync::Arc<dyn goose_vector::TableSource> = std::sync::Arc::new(
+                goose_vector::MemoryTableSource::new(name.clone(), t.schema.clone(), Vec::new()),
+            );
+            (name.clone(), src)
+        })
+        .collect()
+}
+
+#[test]
+fn optimizer_memo_zero_copy_passthrough_to_physical_planner() {
+    let catalog = BenchCatalog::load_tpcds_sf1();
+    let exec_catalog = empty_exec_catalog(&catalog);
+    let sql = "
+        WITH ctr AS MATERIALIZED (
+            SELECT sr_customer_sk AS ctr_customer_sk,
+                   sr_store_sk AS ctr_store_sk,
+                   SUM(sr_return_amt) AS ctr_total_return
+            FROM store_returns
+            JOIN date_dim ON sr_returned_date_sk = d_date_sk
+            WHERE d_year = 2000
+            GROUP BY sr_customer_sk, sr_store_sk
+        )
+        SELECT c_customer_id
+        FROM ctr ctr1
+        JOIN store ON s_store_sk = ctr1.ctr_store_sk
+        JOIN customer ON ctr1.ctr_customer_sk = c_customer_sk
+        WHERE ctr1.ctr_total_return > (
+            SELECT AVG(ctr_total_return) * 1.2
+            FROM ctr ctr2
+            WHERE ctr1.ctr_store_sk = ctr2.ctr_store_sk
+        )
+        AND s_state = 'TN'
+        ORDER BY c_customer_id
+        LIMIT 100
+    ";
+    let SqlStatement::Query(logical) = sql_to_plan(sql, &catalog).unwrap() else {
+        panic!("expected query");
+    };
+
+    let cfg = goose_exec::ExecutionConfig::default()
+        .with_execution_mode(goose_exec::ExecutionMode::DistributedInProcess { num_workers: 4 });
+    let bcast = cfg.effective_broadcast_threshold_bytes(4);
+    let opt = Optimizer::for_worker_pool(4, bcast);
+
+    // Path 1: `optimize_with_stats_returning_memo` -> `PhysicalPlanner::plan_with_memo`
+    let (opt_plan, mut memo) = opt
+        .optimize_with_stats_returning_memo(logical.clone(), Some(&catalog))
+        .unwrap();
+    let before = memo.stats();
+    let planner = goose_exec::PhysicalPlanner::new_with_stats(&cfg, &exec_catalog, Some(&catalog));
+    let phys_warm = planner.plan_with_memo(&opt_plan, &mut memo, 4).unwrap();
+    let after = memo.stats();
+    assert!(
+        after.intern_hits > before.intern_hits,
+        "physical planner must hit optimizer-interned PlanIds: before={before:?} after={after:?}"
+    );
+    assert_eq!(
+        after.intern_misses, before.intern_misses,
+        "zero-copy memo passthrough should incur zero new intern misses: before={before:?} after={after:?}"
+    );
+    assert!(
+        after.prop_hits > before.prop_hits,
+        "physical planner should reuse cached LogicalProperties: before={before:?} after={after:?}"
+    );
+    phys_warm.verify_for_workers(4).unwrap();
+
+    // Path 2: `optimize_pre_routing` -> `finalize_for_topology` -> `take_memo()` (goose-control
+    // path)
+    let prepared = opt
+        .optimize_pre_routing(logical, Some(&catalog), false)
+        .unwrap();
+    let mut finalized = opt
+        .finalize_for_topology(prepared, 4, bcast, Some(&catalog))
+        .unwrap();
+    let mut ctrl_memo = finalized.take_memo();
+    let before_ctrl = ctrl_memo.stats();
+    let (phys_ctrl, _, _) = planner
+        .plan_optional_sink_with_memo_and_trace(
+            &finalized.plan,
+            None,
+            &mut ctrl_memo,
+            4,
+            false,
+            false,
+        )
+        .unwrap();
+    let after_ctrl = ctrl_memo.stats();
+    assert!(after_ctrl.intern_hits > before_ctrl.intern_hits);
+    assert_eq!(after_ctrl.intern_misses, before_ctrl.intern_misses);
+    assert_eq!(phys_ctrl.display_tree(), phys_warm.display_tree());
+}
+
+#[test]
+#[ignore = "manual end-to-end physical planner compile-time benchmark"]
+fn benchmark_physical_planner_tpcds_99q_warm_vs_cold_memo() {
+    let handle = std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            let catalog = BenchCatalog::load_tpcds_sf1();
+            let exec_catalog = empty_exec_catalog(&catalog);
+            let plans = load_tpcds_plans(&catalog);
+
+            for workers in [1usize, 4, 16] {
+                let mode = if workers == 1 {
+                    goose_exec::ExecutionMode::Local
+                } else {
+                    goose_exec::ExecutionMode::DistributedInProcess {
+                        num_workers: workers,
+                    }
+                };
+                let cfg = goose_exec::ExecutionConfig::default().with_execution_mode(mode);
+                let bcast = cfg.effective_broadcast_threshold_bytes(workers);
+                let opt = Optimizer::for_worker_pool(workers, bcast);
+                let planner =
+                    goose_exec::PhysicalPlanner::new_with_stats(&cfg, &exec_catalog, Some(&catalog));
+
+                // Pre-optimize once with warm memos, and benchmark both logical+physical cold vs warm.
+                let mut logical_ms = Vec::new();
+                let mut phys_cold_ms = Vec::new();
+                let mut phys_warm_ms = Vec::new();
+                let mut warm_intern_hits = 0usize;
+                let mut warm_intern_misses = 0usize;
+                let mut warm_prop_hits = 0usize;
+                let mut warm_prop_misses = 0usize;
+
+                for run in 0..4 {
+                    let t_log0 = Instant::now();
+                    let mut optimized = Vec::with_capacity(plans.len());
+                    for (_, plan) in &plans {
+                        let (opt_p, memo) = opt
+                            .optimize_with_stats_returning_memo(plan.clone(), Some(&catalog))
+                            .unwrap();
+                        optimized.push((opt_p, memo));
+                    }
+                    let log_elapsed = t_log0.elapsed().as_secs_f64() * 1000.0;
+
+                    let t_cold0 = Instant::now();
+                    for (opt_p, _) in &optimized {
+                        let mut cold_memo = goose_ir::memo::PlanMemo::new();
+                        let _ = planner.plan_with_memo(opt_p, &mut cold_memo, workers).unwrap();
+                    }
+                    let cold_elapsed = t_cold0.elapsed().as_secs_f64() * 1000.0;
+
+                    let t_warm0 = Instant::now();
+                    for (opt_p, memo) in &mut optimized {
+                        let b = memo.stats();
+                        let _ = planner.plan_with_memo(opt_p, memo, workers).unwrap();
+                        if run == 3 {
+                            let a = memo.stats();
+                            warm_intern_hits += a.intern_hits - b.intern_hits;
+                            warm_intern_misses += a.intern_misses - b.intern_misses;
+                            warm_prop_hits += a.prop_hits - b.prop_hits;
+                            warm_prop_misses += a.prop_misses - b.prop_misses;
+                        }
+                    }
+                    let warm_elapsed = t_warm0.elapsed().as_secs_f64() * 1000.0;
+
+                    if run > 0 {
+                        logical_ms.push(log_elapsed);
+                        phys_cold_ms.push(cold_elapsed);
+                        phys_warm_ms.push(warm_elapsed);
+                    }
+                }
+                logical_ms.sort_by(|a, b| a.total_cmp(b));
+                phys_cold_ms.sort_by(|a, b| a.total_cmp(b));
+                phys_warm_ms.sort_by(|a, b| a.total_cmp(b));
+                let l_med = logical_ms[1];
+                let c_med = phys_cold_ms[1];
+                let w_med = phys_warm_ms[1];
+                eprintln!(
+                    "TPC-DS 99q w={workers:>2}: logical={l_med:.2}ms | phys_cold={c_med:.2}ms | phys_warm={w_med:.2}ms ({:.1}% of logical, saved {:.1}%) | warm_delta: intern={warm_intern_hits}h/{warm_intern_misses}m prop={warm_prop_hits}h/{warm_prop_misses}m",
+                    (w_med / l_med) * 100.0,
+                    ((c_med - w_med) / c_med) * 100.0,
+                );
+            }
+        })
+        .unwrap();
+    handle.join().unwrap();
+}

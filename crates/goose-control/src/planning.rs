@@ -299,17 +299,24 @@ impl QueryPreview {
                     } => Some(spec.as_ref()),
                     _ => None,
                 };
-                let optimized = session
-                    .optimize_logical(goose_dataframe::context::StatementPlan::standalone(plan))
+                let (optimized, mut plan_memo) = session
+                    .optimize_logical_with_memo(
+                        goose_dataframe::context::StatementPlan::standalone(plan),
+                    )
                     .map_err(ControlError::from_dataframe)?;
                 let catalog = control.catalog_for_plan(session, &optimized, true)?;
                 let planner =
                     PhysicalPlanner::new_with_stats(session.config(), &catalog, Some(session));
-                let physical = match sink {
-                    Some(spec) => planner.plan_sink(&optimized, spec),
-                    None => planner.plan(&optimized),
-                }
-                .map_err(ControlError::from_exec)?;
+                let (physical, _, _) = planner
+                    .plan_optional_sink_with_memo_and_trace(
+                        &optimized,
+                        sink,
+                        &mut plan_memo,
+                        1,
+                        false,
+                        false,
+                    )
+                    .map_err(ControlError::from_exec)?;
                 let bytes = crate::cluster::estimate_logical_scan_bytes_with_stats(
                     &optimized,
                     &catalog,

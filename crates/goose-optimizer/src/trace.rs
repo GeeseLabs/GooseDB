@@ -31,6 +31,7 @@ use goose_ir::display::TreePrefix;
 use goose_ir::domain::DomainCut;
 use goose_ir::domain::ProvenDomain;
 use goose_ir::domain::ValueRange;
+use goose_ir::memo::PlanMemo;
 use goose_ir::properties::LogicalProperties;
 use stacksafe::stacksafe;
 
@@ -158,7 +159,6 @@ pub struct RuleTraceEntry {
 }
 
 /// Final optimized plan together with its structured pass trace and join-search diagnostics.
-#[derive(Debug, Clone)]
 pub struct OptimizationResult {
     pub plan: LogicalPlan,
     pub initial_plan_tree: String,
@@ -171,9 +171,57 @@ pub struct OptimizationResult {
     pub join_trace: String,
     pub join_subsets: Vec<PricedSubset>,
     pub(crate) join_scan_components: Vec<Vec<Option<String>>>,
+    pub(crate) memo: PlanMemo,
+}
+
+impl fmt::Debug for OptimizationResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OptimizationResult")
+            .field("plan", &self.plan)
+            .field("initial_plan_tree", &self.initial_plan_tree)
+            .field("initial_verify", &self.initial_verify)
+            .field("final_plan_tree", &self.final_plan_tree)
+            .field("final_verify", &self.final_verify)
+            .field("trace", &self.trace)
+            .field("join_trace", &self.join_trace)
+            .field("join_subsets", &self.join_subsets)
+            .field("memo_stats", &self.memo.stats())
+            .finish()
+    }
+}
+
+impl Clone for OptimizationResult {
+    fn clone(&self) -> Self {
+        Self {
+            plan: self.plan.clone(),
+            initial_plan_tree: self.initial_plan_tree.clone(),
+            initial_plan_tree_with_facts: self.initial_plan_tree_with_facts.clone(),
+            initial_verify: self.initial_verify.clone(),
+            final_plan_tree: self.final_plan_tree.clone(),
+            final_plan_tree_with_facts: self.final_plan_tree_with_facts.clone(),
+            final_verify: self.final_verify.clone(),
+            trace: self.trace.clone(),
+            join_trace: self.join_trace.clone(),
+            join_subsets: self.join_subsets.clone(),
+            join_scan_components: self.join_scan_components.clone(),
+            // Avoid cloning large per-query memo tables on trace clones.
+            memo: PlanMemo::new(),
+        }
+    }
 }
 
 impl OptimizationResult {
+    /// Take ownership of the optimizer's warm [`PlanMemo`] so downstream physical planning
+    /// reuses interned `PlanId`s and cached `LogicalProperties` without re-derivation.
+    pub fn take_memo(&mut self) -> PlanMemo {
+        std::mem::take(&mut self.memo)
+    }
+
+    /// Borrow the optimizer's warm [`PlanMemo`] mutably for in-place physical planning.
+    pub fn memo_mut(&mut self) -> &mut PlanMemo {
+        &mut self.memo
+    }
+
     pub fn take_join_search(&mut self) -> JoinTrace {
         JoinTrace {
             text: std::mem::take(&mut self.join_trace),

@@ -62,6 +62,7 @@ fn grouped_decimal_projections_preserve_intermediate_overflow() {
         goose_ir::col_typed(None, "quantity", DataType::Decimal(38, 2)).gt(times_half.clone());
     let groups = |bound| GroupedColumns {
         names: HashMap::new(),
+        targets: HashMap::new(),
         decimal_bounds: HashMap::from([(0, bound)]),
     };
     assert!(safe_group_expr(&compare, &schema, Some(&groups(bound))));
@@ -291,4 +292,53 @@ fn union_routes_only_passthrough_keys_and_stops_at_membership_barriers() {
         fetch: Some(2),
     };
     assert!(destination(&limited, 0).is_none());
+}
+
+#[test]
+fn grouped_columns_disambiguates_colliding_bare_names_by_column_id() {
+    let f_a = Field::new("k_a", DataType::Int32, false).with_id(goose_ir::ColumnId(101));
+    let f_b = Field::new("k_b", DataType::Int32, false).with_id(goose_ir::ColumnId(102));
+    let f_v = Field::new("v", DataType::Int32, false).with_id(goose_ir::ColumnId(103));
+    let scan_schema = Schema::new(vec![f_a.clone(), f_b.clone(), f_v.clone()]);
+    let batch = RowVector::new(
+        Arc::new(scan_schema.clone()),
+        vec![
+            Vector::new_constant(ScalarValue::Int32(1), 2),
+            Vector::new_constant(ScalarValue::Int32(2), 2),
+            Vector::new_constant(ScalarValue::Int32(10), 2),
+        ],
+    )
+    .unwrap();
+    let table: Arc<dyn TableSource> = Arc::new(goose_vector::MemoryTableSource::new(
+        "fact",
+        scan_schema.clone(),
+        vec![batch],
+    ));
+    let catalog = HashMap::from([("fact".into(), table)]);
+    let scan = PhysicalPlan::Scan {
+        spec: TableScanSpec::new("fact", scan_schema),
+    };
+
+    // Output schema gives BOTH group keys the colliding bare name "k" with distinct ColumnIds.
+    let out_k1 = Field::new("k", DataType::Int32, false).with_id(goose_ir::ColumnId(201));
+    let out_k2 = Field::new("k", DataType::Int32, false).with_id(goose_ir::ColumnId(202));
+    let out_cnt = Field::new("cnt", DataType::Int64, false).with_id(goose_ir::ColumnId(203));
+    let agg = PhysicalPlan::HashAgg {
+        input: Box::new(scan),
+        mode: HashAggMode::Single,
+        group_exprs: vec![goose_ir::col_ref(&f_a), goose_ir::col_ref(&f_b)],
+        aggr_exprs: vec![goose_ir::count(goose_ir::col_ref(&f_v))],
+        schema: Schema::new(vec![out_k1.clone(), out_k2.clone(), out_cnt]),
+        default_key_positions: vec![],
+        default_groups: vec![],
+    };
+
+    let groups = grouped_columns(&agg, &catalog).expect("bound group keys retain ColumnId lineage");
+    assert_eq!(groups.target_for_field(&out_k1), Some("k_a"));
+    assert_eq!(groups.target_for_field(&out_k2), Some("k_b"));
+    // Ambiguous bare name "k" is excluded from bare-name map so name-only filters cannot misroute.
+    assert!(!groups.names.contains_key("k"));
+    // `published_group_key` still resolves both slots accurately via ColumnId!
+    assert_eq!(published_group_key(&agg, 0, &catalog), Some(0));
+    assert_eq!(published_group_key(&agg, 1, &catalog), Some(1));
 }

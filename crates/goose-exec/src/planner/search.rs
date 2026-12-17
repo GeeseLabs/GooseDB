@@ -324,12 +324,7 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
         self.demand.as_ref()
     }
 
-    /// Optimize `logical` at the root under `req` and return the winning [`PhysWinner`].
-    pub fn optimize_root(
-        &mut self,
-        logical: &LogicalPlan,
-        req: &RequiredProps,
-    ) -> exn::Result<PhysWinner, ExecError> {
+    pub(super) fn prepare_root(&mut self, logical: &LogicalPlan) {
         if self.demand.is_none() {
             self.demand = Some(ColumnDemand::analyze(logical, self.memo));
         }
@@ -337,6 +332,15 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
         if self.next_synthetic_cte_id < min_next {
             self.next_synthetic_cte_id = min_next;
         }
+    }
+
+    /// Optimize `logical` at the root under `req` and return the winning [`PhysWinner`].
+    pub fn optimize_root(
+        &mut self,
+        logical: &LogicalPlan,
+        req: &RequiredProps,
+    ) -> exn::Result<PhysWinner, ExecError> {
+        self.prepare_root(logical);
         let winner = self
             .optimize(
                 logical,
@@ -868,7 +872,7 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
         let plan_workers = if req.local_only { 1 } else { self.workers };
         let (mut on, filter) = self.sizes.split_join_condition(condition, left, right);
         if let goose_ir::JoinKind::Asof(asof) = kind {
-            let raw = self.planner.plan_asof_join(
+            let (raw, cost) = self.planner.plan_asof_join(
                 left,
                 right,
                 asof,
@@ -881,7 +885,6 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
             )?;
             let cte_map = self.cte_envs.to_delivered_map(cte_env);
             let raw_del = derive_delivered(&raw, self.workers, &cte_map, Some(lprops));
-            let cost = self.estimate_plan_cost(&raw, logical);
             return self.finish_single_candidate(
                 "AsofJoin",
                 raw,
@@ -1409,7 +1412,7 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
             .ok_or_else(|| ExecError::internal("Empty window stage"))?;
         let in_schema = input.schema();
 
-        let (mut child_plan, mut child_cost) = if let Some(rollup_planned) = self
+        let (mut child_plan, mut child_cost) = if let Some((rollup_planned, rollup_cost)) = self
             .with_preference_benefit(None, |engine| {
                 engine.planner.try_plan_window_rollup_input(
                     input,
@@ -1421,8 +1424,7 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
                     cte_env,
                 )
             })? {
-            let cost = self.estimate_plan_cost(&rollup_planned, input);
-            (rollup_planned, cost)
+            (rollup_planned, rollup_cost)
         } else if self.workers > 1
             && let Some(limit_k) = partition_limit.filter(|&k| k > 0)
             && goose_ir::WindowExpr::prefix_function(window_exprs).is_some()
@@ -1734,48 +1736,6 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
         child_cost.saturating_add(extra)
     }
 
-    fn estimate_plan_cost(&mut self, plan: &PhysicalPlan, logical: &LogicalPlan) -> PhysicalCost {
-        let est = self.sizes.size(logical);
-        let broadcast_threshold = self
-            .planner
-            .config
-            .effective_broadcast_threshold_bytes(self.workers);
-        let mut exchange_bytes = 0u64;
-        let mut work_bytes = est.est_bytes;
-        let mut state_bytes = 0u64;
-        plan.visit(&mut |node| match node {
-            PhysicalPlan::Exchange { partitioning, .. } => match partitioning {
-                Partitioning::Broadcast => {
-                    exchange_bytes = exchange_bytes.saturating_add(
-                        est.broadcast_bytes
-                            .saturating_mul(self.workers.saturating_sub(1) as u64),
-                    );
-                }
-                Partitioning::Single => {
-                    exchange_bytes = exchange_bytes.saturating_add(est.est_bytes);
-                }
-                Partitioning::Hash(_, w) | Partitioning::RoundRobin(w) => {
-                    exchange_bytes =
-                        exchange_bytes.saturating_add(goose_ir::stats::repartition_exchange_cost(
-                            est.est_bytes,
-                            broadcast_threshold,
-                            (*w).max(1),
-                        ));
-                }
-            },
-            PhysicalPlan::HashJoin { .. }
-            | PhysicalPlan::AsofJoin { .. }
-            | PhysicalPlan::HashAgg { .. }
-            | PhysicalPlan::Sort { .. }
-            | PhysicalPlan::Window { .. } => {
-                state_bytes = state_bytes.saturating_add(est.est_bytes);
-                work_bytes = work_bytes.saturating_add(est.est_bytes);
-            }
-            _ => {}
-        });
-        PhysicalCost::new(exchange_bytes, work_bytes, state_bytes)
-    }
-
     fn free_cte_ids(&mut self, logical: &LogicalPlan, plan_id: PlanId) -> Arc<[u64]> {
         if let Some(cached) = self.free_ctes_cache.get(&plan_id) {
             return cached.clone();
@@ -1910,14 +1870,6 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
         self.in_greedy_fallback
     }
 
-    pub(super) fn estimate_plan_cost_for(
-        &mut self,
-        plan: &PhysicalPlan,
-        logical: &LogicalPlan,
-    ) -> PhysicalCost {
-        self.estimate_plan_cost(plan, logical)
-    }
-
     /// Optimize a child subtree under `RequiredProps::any(workers)` and return its full
     /// [`PhysWinner`].
     pub(super) fn optimize_any_winner(
@@ -1945,16 +1897,17 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
         result
     }
 
-    /// Plan a subtree with `workers = 1` (e.g., `OrderedProducer` for ASOF non-unique build).
+    /// Plan a subtree with `workers = 1` (e.g., `OrderedProducer` for ASOF non-unique build),
+    /// returning both the physical plan and its cumulative [`PhysicalCost`].
     pub(super) fn plan_single_worker_subtree(
         &mut self,
         logical: &LogicalPlan,
-    ) -> exn::Result<PhysicalPlan, ExecError> {
+    ) -> exn::Result<(PhysicalPlan, PhysicalCost), ExecError> {
         let mut sub = PhysicalSearchEngine::new(self.planner, self.memo, self.sizes, 1, false);
         sub.next_synthetic_cte_id = self.next_synthetic_cte_id;
         let winner = sub.optimize_root(logical, &RequiredProps::any(1))?;
         self.next_synthetic_cte_id = self.next_synthetic_cte_id.max(sub.next_synthetic_cte_id);
-        Ok((*winner.plan).clone())
+        Ok(((*winner.plan).clone(), winner.cost))
     }
 
     /// Plan a subtree with `workers = 1` while wrapping only the transitive outer CTE
@@ -1964,7 +1917,7 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
     pub(super) fn plan_single_worker_subtree_in_scope(
         &mut self,
         logical: &LogicalPlan,
-    ) -> exn::Result<PhysicalPlan, ExecError> {
+    ) -> exn::Result<(PhysicalPlan, PhysicalCost), ExecError> {
         let plan_id = self.memo.intern(logical);
         let free_ids = self.free_cte_ids(logical, plan_id);
         if free_ids.is_empty() {
@@ -2023,20 +1976,6 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
     /// Returns `true` when `cte_id` is currently bound as pre-broadcast in `cte_env`.
     pub(super) fn is_broadcast_cte(&self, cte_env: CteEnvId, cte_id: u64) -> bool {
         self.cte_envs.is_broadcast(cte_env, cte_id)
-    }
-
-    /// Plan a child subtree under `RequiredProps::any(workers)` inside the active search engine.
-    pub(super) fn plan_node_in_scope(
-        &mut self,
-        logical: &LogicalPlan,
-        scope: ScopeId,
-        cte_env: CteEnvId,
-    ) -> exn::Result<PhysicalPlan, ExecError> {
-        let any = RequiredProps::any(self.workers);
-        let winner = self
-            .optimize(logical, scope, &any, cte_env, PhysicalCost::MAX)?
-            .ok_or_else(|| ExecError::internal("Physical search produced no candidate"))?;
-        Ok((*winner.plan).clone())
     }
 
     pub(super) fn filter_cost_for(&mut self, logical: &LogicalPlan) -> PhysicalCost {
@@ -2174,20 +2113,6 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
                 });
             }
         }
-    }
-
-    /// Plan a child subtree with a soft hash preference hint.
-    pub(super) fn plan_soft_pref_in_scope(
-        &mut self,
-        logical: &LogicalPlan,
-        scope: ScopeId,
-        cte_env: CteEnvId,
-        preferred: &[Expr],
-    ) -> exn::Result<PhysicalPlan, ExecError> {
-        Ok((*self
-            .plan_soft_pref_winner(logical, scope, cte_env, preferred)?
-            .plan)
-            .clone())
     }
 
     /// Look up a cached multi-key grouped join input winner in `PlanMemo`-backed search state.

@@ -189,6 +189,7 @@ impl PhysicalPlanner<'_> {
     )]
     pub(super) fn plan_aggregate_with_window_prune(
         &self,
+        logical: &LogicalPlan,
         input: &LogicalPlan,
         group_exprs: &[Expr],
         grouping_sets: &[goose_ir::GroupingSet],
@@ -201,23 +202,31 @@ impl PhysicalPlanner<'_> {
         cte_env: search::CteEnvId,
         preferred: &[Expr],
         window_hint: Option<&RollupWindowHint>,
-    ) -> exn::Result<PhysicalPlan, ExecError> {
-        Ok(self
-            .plan_aggregate_costed(
-                input,
-                group_exprs,
-                grouping_sets,
-                aggr_exprs,
-                default_groups,
-                schema,
-                num_workers,
-                engine,
-                scope,
-                cte_env,
-                preferred,
-                window_hint,
-            )?
-            .0)
+    ) -> exn::Result<(PhysicalPlan, PhysicalCost), ExecError> {
+        let (plan, inp_cost, agg_exch) = self.plan_aggregate_costed(
+            input,
+            group_exprs,
+            grouping_sets,
+            aggr_exprs,
+            default_groups,
+            schema,
+            num_workers,
+            engine,
+            scope,
+            cte_env,
+            preferred,
+            window_hint,
+        )?;
+        let agg_est = engine.demanded_size(logical, scope);
+        let broadcast_threshold = self.config.effective_broadcast_threshold_bytes(num_workers);
+        let net = if num_workers > 1 && agg_exch > 0 {
+            goose_ir::stats::repartition_exchange_cost(agg_exch, broadcast_threshold, num_workers)
+        } else {
+            0
+        };
+        let cost =
+            inp_cost.saturating_add(PhysicalCost::new(net, agg_est.est_bytes, agg_est.est_bytes));
+        Ok((plan, cost))
     }
 
     #[expect(

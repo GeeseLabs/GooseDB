@@ -420,7 +420,7 @@ impl<'a> PhysicalPlanner<'a> {
                         )
                     }
                     goose_ir::JoinKind::Asof(asof) => {
-                        let plan = self.plan_asof_join(
+                        let (plan, cost) = self.plan_asof_join(
                             left,
                             right,
                             asof,
@@ -437,7 +437,6 @@ impl<'a> PhysicalPlanner<'a> {
                             &cte_map,
                             Some(&lprops),
                         );
-                        let cost = engine.estimate_plan_cost_for(&plan, logical);
                         Ok(search::PhysWinner {
                             plan: Arc::new(plan),
                             delivered,
@@ -605,14 +604,16 @@ impl<'a> PhysicalPlanner<'a> {
         .flatten();
         let mut inp = match &part_exprs {
             Some(keys) => {
-                let inp = engine.with_preference_benefit(None, |engine| {
-                    engine.plan_soft_pref_in_scope(
+                engine.prepare_root(input);
+                let winner = engine.with_preference_benefit(None, |engine| {
+                    engine.plan_soft_pref_winner(
                         input,
                         goose_ir::memo::ScopeId::EMPTY,
                         search::CteEnvId::EMPTY,
                         keys,
                     )
                 })?;
+                let inp = (*winner.plan).clone();
                 // A single stream, or a hash on any subset of the partition
                 // columns, already gives every partition value one writer.
                 let part = Partitioning::Hash(keys.clone(), num_workers);
@@ -778,7 +779,7 @@ impl PhysicalPlanner<'_> {
         engine: &mut search::PhysicalSearchEngine<'_, '_>,
         scope: goose_ir::memo::ScopeId,
         cte_env: search::CteEnvId,
-    ) -> exn::Result<Option<PhysicalPlan>, ExecError> {
+    ) -> exn::Result<Option<(PhysicalPlan, PhysicalCost)>, ExecError> {
         if num_workers <= 1 {
             return Ok(None);
         }
@@ -898,7 +899,8 @@ impl PhysicalPlanner<'_> {
             data_type: DataType::Int64,
         };
         let hint = aggregate::RollupWindowHint { local_win, limit };
-        let agg_plan = self.plan_aggregate_with_window_prune(
+        let (agg_plan, agg_cost) = self.plan_aggregate_with_window_prune(
+            cur,
             agg_input,
             group_exprs,
             grouping_sets,
@@ -912,15 +914,18 @@ impl PhysicalPlanner<'_> {
             &part_exprs,
             Some(&hint),
         )?;
-        let wrapped = match project_wrap {
-            Some((exprs, schema)) => PhysicalPlan::Project {
-                input: Box::new(agg_plan),
-                exprs: exprs.to_vec(),
-                schema: schema.clone(),
-            },
-            None => agg_plan,
+        let (wrapped, total_cost) = match project_wrap {
+            Some((exprs, schema)) => (
+                PhysicalPlan::Project {
+                    input: Box::new(agg_plan),
+                    exprs: exprs.to_vec(),
+                    schema: schema.clone(),
+                },
+                agg_cost.saturating_add(engine.project_cost_for(input)),
+            ),
+            None => (agg_plan, agg_cost),
         };
-        Ok(Some(wrapped))
+        Ok(Some((wrapped, total_cost)))
     }
 }
 
