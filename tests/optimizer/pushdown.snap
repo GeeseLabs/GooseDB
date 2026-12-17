@@ -33,6 +33,4 @@ TopNExec: fetch=1, [amount DESC NULLS LAST]
          └─ ValuesExec: 2 rows
 
 == Physical alternatives ==
-required distribution=Single order=[amount DESC NULLS LAST]
 ordered LIMIT (retained bytes): OrderedLimit=ineligible, ColumnarSort=ineligible, BoundedHeap=(exchange=0B work=0B state=320B) -> BoundedHeap
-delivered distribution=Single order=[slot 1 DESC NULLS LAST] global_keys=UniqueKeySet([[]]) local_keys=UniqueKeySet([]) lineage=[]

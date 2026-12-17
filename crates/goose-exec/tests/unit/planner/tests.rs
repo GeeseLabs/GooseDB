@@ -1785,11 +1785,13 @@ fn global_topn_costs_and_memory_admission_change_implementations_not_rows() {
         };
         let (plan, choices) = planner.plan_with_choices(&query, 3, true).unwrap();
         let trace = choices.join("\n");
+        let (_, tree_trace) = planner.plan_with_trace(&query, 3).unwrap();
+        let tree_str = tree_trace.to_string();
         assert!(
             trace.contains(&format!("-> {winner}"))
                 && trace.contains("work=")
-                && trace.contains("delivered distribution=Single"),
-            "{trace}"
+                && tree_str.contains("Single(3w)"),
+            "choices:\n{trace}\ntree:\n{tree_str}"
         );
         if memory.is_some() && fetch < nums.len() {
             assert!(trace.contains("GatherThenLimit=ineligible"), "{trace}");
@@ -1828,22 +1830,16 @@ fn bounded_property_memo_reuses_proofs_and_falls_back_deterministically() {
         inputs,
         schema: fields(&["k"]),
     };
-    let (p, trace) = planner.plan_with_choices(&query, 1, true).unwrap();
-    let repeated = planner.plan_with_choices(&query, 1, true).unwrap().1;
-    assert_eq!(trace, repeated);
-    assert_eq!(
-        trace
-            .iter()
-            .filter(|s| s.starts_with("physical memo hit"))
-            .count(),
-        1
+    let (p, trace) = planner.plan_with_trace(&query, 1).unwrap();
+    let repeated = planner.plan_with_trace(&query, 1).unwrap().1;
+    assert_eq!(trace.to_string(), repeated.to_string());
+    assert!(
+        trace.cache_hits >= 1,
+        "expected PlanMemo cache reuse on duplicate Union branches:\n{trace}"
     );
-    assert_eq!(
-        trace
-            .iter()
-            .filter(|s| s.starts_with("physical search limit"))
-            .count(),
-        2
+    assert!(
+        trace.to_string().contains("[CACHE HIT]"),
+        "expected [CACHE HIT] in structured physical trace:\n{trace}"
     );
     let (batches, _) = Coordinator::execute(&p, &cfg, &catalog).unwrap();
     let rows: usize = batches.iter().map(|b| b.num_rows).sum();

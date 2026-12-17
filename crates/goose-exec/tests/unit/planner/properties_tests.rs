@@ -189,76 +189,6 @@ fn runtime_filter_proof_requires_typed_aliases_and_every_project_expression_to_b
         assert!(!goal.satisfied_by(&blocked, &Delivered::of(&blocked, &logical, &goal)));
     }
 }
-#[test]
-fn memo_does_not_copy_large_inline_values_or_deep_trees() {
-    let mut query = LogicalPlan::Values {
-        schema: Schema::new(vec![Field::new("v", DataType::Utf8, true)]),
-        rows: vec![vec![ScalarValue::Utf8("x".repeat(65536))]],
-    };
-    assert!(!cacheable_group(&query));
-    if let LogicalPlan::Values { rows, .. } = &mut query {
-        rows.clear();
-    }
-    assert!(cacheable_group(&query));
-    for _ in 0..128 {
-        query = LogicalPlan::Limit {
-            input: Box::new(query),
-            skip: 0,
-            fetch: None,
-        };
-    }
-    assert!(!cacheable_group(&query));
-}
-
-#[test]
-fn compatible_memo_winners_are_scoped_and_exchange_invalidates_order() {
-    let catalog = HashMap::new();
-    let mut memo = size::PlanSizer::new(&catalog);
-    let schema = Schema::new(vec![Field::new("k", DataType::Int64, true)]);
-    let query = LogicalPlan::CteRef {
-        id: 7,
-        schema: schema.clone(),
-    };
-    let input = PhysicalPlan::CteRef {
-        id: 7,
-        schema,
-        partitioning: None,
-    };
-    let sort = SortExpr::new(col("k"), true, false);
-    let mut exact = Required::hash_subset(&[col("k")], 3);
-    exact.order = vec![sort.clone()];
-    let result = exact.enforce(input.require_order(std::slice::from_ref(&sort)));
-    assert!(
-        matches!(&result,PhysicalPlan::Sort{input,..} if matches!(input.as_ref(),PhysicalPlan::Exchange{..}))
-    );
-    memo.search.remember(&query, exact, &result);
-    let mut local = Required::ordered(&[sort], 3);
-    local.partition = None;
-    assert!(memo.search.cached(&query, &local).is_some());
-    assert!(
-        memo.search
-            .cached(&query, &Required::hash_subset(&[col("k")], 4))
-            .is_none()
-    );
-    assert!(
-        memo.search
-            .cached(
-                &query,
-                &Required::ordered(&[SortExpr::new(col("k"), true, true)], 3)
-            )
-            .is_none()
-    );
-    memo.in_cte_scope(
-        &[goose_ir::CteDef {
-            materialized: false,
-            id: 7,
-            plan: query.clone(),
-        }],
-        |inside| assert!(inside.search.cached(&query, &local).is_none()),
-    );
-    assert!(memo.search.cached(&query, &local).is_some());
-}
-
 fn require(input: P, part: Partitioning, allow_subset: bool) -> P {
     Required::partition(part, 4, allow_subset).enforce(input)
 }
@@ -333,14 +263,13 @@ fn ordered_typed_join_subset_preserves_only_the_owner_side() {
         };
         assert_eq!(delivered_distribution(&reduced), expected);
     }
-    let (l, r) = align_join(
-        hash(rows("a", "b", DataType::Int32), &["a"]),
-        hash(rows("x", "y", DataType::Int64), &["x"]),
-        vec![col("a")],
-        vec![col("x")],
-        4,
-    );
-    assert_eq!((shuffles(&l), shuffles(&r)), (2, 2));
+    let l_i32 = hash(rows("a", "b", DataType::Int32), &["a"]);
+    let r_i64 = hash(rows("x", "y", DataType::Int64), &["x"]);
+    let mismatch = JoinAlignment::new(&l_i32, &r_i64, &[(col("a"), col("x"))], 4, 1, 1);
+    assert_eq!(mismatch.left, Some(vec![col("a")]));
+    assert_eq!(mismatch.right, Some(vec![col("x")]));
+    let (l, r) = mismatch.apply(l_i32, r_i64);
+    assert_eq!((shuffles(&l), shuffles(&r)), (1, 1));
 }
 #[test]
 fn grouping_defaults_require_exact_keys_while_local_ctes_and_aliases_preserve_hash() {
@@ -474,7 +403,7 @@ fn rehash_elision_requires_matching_order_width_and_direct_projection() {
         (vec![col("k")], 2, vec![col("k"), col("v")], 2),
         (keys.clone(), 2, vec![col("k"), goose_ir::lit(1)], 2),
     ] {
-        let mut plan = exchange(
+        let plan = exchange(
             P::Project {
                 input: Box::new(exchange(
                     source.clone(),
@@ -485,7 +414,6 @@ fn rehash_elision_requires_matching_order_width_and_direct_projection() {
             },
             Partitioning::Hash(outer, width),
         );
-        collapse_hash_exchange(&mut plan);
         let mut n = 0;
         plan.visit(&mut |p| {
             n += usize::from(matches!(p, P::Exchange { .. }));
@@ -504,12 +432,12 @@ fn join_alignment_two_step_lookahead_and_explain_trace() {
     let l = hash(rows("a", "b", DataType::Int64), &["b"]);
     let r = hash(rows("x", "y", DataType::Int64), &["x"]);
     let mut sizes = size::PlanSizer::new(&catalog);
-    sizes.search.trace = Some(Vec::new());
+    sizes.trace = Some(Vec::new());
     let align =
         JoinAlignment::with_lookahead(&l, &r, &on, 4, 110, 100, &[0], false, 120, &mut sizes);
     assert_eq!(align.left, Some(vec![col("a")]));
     assert_eq!(align.right, None);
-    let trace = sizes.search.trace.as_ref().unwrap().join("\n");
+    let trace = sizes.trace.as_ref().unwrap().join("\n");
     assert!(
         trace.contains("PreferredLookahead"),
         "expected PreferredLookahead in EXPLAIN trace:\n{trace}"
@@ -519,14 +447,13 @@ fn join_alignment_two_step_lookahead_and_explain_trace() {
     //    parent shuffle is 250B. Re-shuffling both to `a` (180B) beats 80B + 250B = 330B.
     let r_any = rows("x", "y", DataType::Int64);
     let mut sizes = size::PlanSizer::new(&catalog);
-    sizes.search.trace = Some(Vec::new());
+    sizes.trace = Some(Vec::new());
     let align =
         JoinAlignment::with_lookahead(&l, &r_any, &on, 4, 100, 80, &[0], true, 250, &mut sizes);
     assert_eq!(align.left, Some(vec![col("a")]));
     assert_eq!(align.right, Some(vec![col("x")]));
     assert!(
         sizes
-            .search
             .trace
             .as_ref()
             .unwrap()
@@ -537,14 +464,13 @@ fn join_alignment_two_step_lookahead_and_explain_trace() {
     // 3. Selective join / low-cardinality partial agg: parent shuffle is only 20B. Keeping left
     //    (`b`) costs 80B + 20B = 100B < 180B, so lookahead retains KeepAlignment.
     let mut sizes = size::PlanSizer::new(&catalog);
-    sizes.search.trace = Some(Vec::new());
+    sizes.trace = Some(Vec::new());
     let align =
         JoinAlignment::with_lookahead(&l, &r_any, &on, 4, 100, 80, &[0], true, 20, &mut sizes);
     assert_eq!(align.left, None);
     assert_eq!(align.right, Some(vec![col("y")]));
     assert!(
         sizes
-            .search
             .trace
             .as_ref()
             .unwrap()

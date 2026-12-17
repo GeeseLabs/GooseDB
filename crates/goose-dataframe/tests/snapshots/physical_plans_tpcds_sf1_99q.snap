@@ -15866,45 +15866,42 @@ WHERE ss_sold_time_sk = time_dim.t_time_sk
 ORDER BY count(*)
 LIMIT 100
 ---- physical plan, workers=1
-SortExec: [COUNT(*) ASC NULLS LAST]
-└─ HashAggExec (Single): keys=[], aggs=[COUNT(*)]
-   └─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk], pruned_cols=(1+0), build=right
-      ├─ HashJoinExec (Inner): on=[ss_hdemo_sk = hd_demo_sk], pruned_cols=(1+0), build=right
-      │  ├─ HashJoinExec (Inner): on=[ss_sold_time_sk = t_time_sk], pruned_cols=(2+0), build=right
-      │  │  ├─ MorselScanExec: store_sales projection=[ss_sold_time_sk, ss_hdemo_sk, ss_store_sk]
-      │  │  └─ MorselScanExec: time_dim projection=[t_time_sk], filters=[(t_hour = 20), (t_minute >= 30)]
-      │  └─ MorselScanExec: household_demographics projection=[hd_demo_sk], filters=[(hd_dep_count = 7)]
-      └─ MorselScanExec: store projection=[s_store_sk], filters=[(s_store_name = 'ese')]
+HashAggExec (Single): keys=[], aggs=[COUNT(*)]
+└─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk], pruned_cols=(1+0), build=right
+   ├─ HashJoinExec (Inner): on=[ss_hdemo_sk = hd_demo_sk], pruned_cols=(1+0), build=right
+   │  ├─ HashJoinExec (Inner): on=[ss_sold_time_sk = t_time_sk], pruned_cols=(2+0), build=right
+   │  │  ├─ MorselScanExec: store_sales projection=[ss_sold_time_sk, ss_hdemo_sk, ss_store_sk]
+   │  │  └─ MorselScanExec: time_dim projection=[t_time_sk], filters=[(t_hour = 20), (t_minute >= 30)]
+   │  └─ MorselScanExec: household_demographics projection=[hd_demo_sk], filters=[(hd_dep_count = 7)]
+   └─ MorselScanExec: store projection=[s_store_sk], filters=[(s_store_name = 'ese')]
 ---- physical plan, workers=4
-SortExec: [COUNT(*) ASC NULLS LAST]
-└─ HashAggExec (Final): keys=[], aggs=[COUNT(*)]
-   └─ ShuffleExchangeExec: Single
-      └─ HashAggExec (Partial): keys=[], aggs=[COUNT(*)]
-         └─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk], pruned_cols=(1+0), build=right
-            ├─ HashJoinExec (Inner): on=[ss_hdemo_sk = hd_demo_sk], pruned_cols=(1+0), build=right
-            │  ├─ HashJoinExec (Inner): on=[ss_sold_time_sk = t_time_sk], pruned_cols=(2+0), build=right
-            │  │  ├─ MorselScanExec: store_sales projection=[ss_sold_time_sk, ss_hdemo_sk, ss_store_sk]
-            │  │  └─ ShuffleExchangeExec: Broadcast
-            │  │     └─ MorselScanExec: time_dim projection=[t_time_sk], filters=[(t_hour = 20), (t_minute >= 30)]
-            │  └─ ShuffleExchangeExec: Broadcast
-            │     └─ MorselScanExec: household_demographics projection=[hd_demo_sk], filters=[(hd_dep_count = 7)]
-            └─ ShuffleExchangeExec: Broadcast
-               └─ MorselScanExec: store projection=[s_store_sk], filters=[(s_store_name = 'ese')]
+HashAggExec (Final): keys=[], aggs=[COUNT(*)]
+└─ ShuffleExchangeExec: Single
+   └─ HashAggExec (Partial): keys=[], aggs=[COUNT(*)]
+      └─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk], pruned_cols=(1+0), build=right
+         ├─ HashJoinExec (Inner): on=[ss_hdemo_sk = hd_demo_sk], pruned_cols=(1+0), build=right
+         │  ├─ HashJoinExec (Inner): on=[ss_sold_time_sk = t_time_sk], pruned_cols=(2+0), build=right
+         │  │  ├─ MorselScanExec: store_sales projection=[ss_sold_time_sk, ss_hdemo_sk, ss_store_sk]
+         │  │  └─ ShuffleExchangeExec: Broadcast
+         │  │     └─ MorselScanExec: time_dim projection=[t_time_sk], filters=[(t_hour = 20), (t_minute >= 30)]
+         │  └─ ShuffleExchangeExec: Broadcast
+         │     └─ MorselScanExec: household_demographics projection=[hd_demo_sk], filters=[(hd_dep_count = 7)]
+         └─ ShuffleExchangeExec: Broadcast
+            └─ MorselScanExec: store projection=[s_store_sk], filters=[(s_store_name = 'ese')]
 ---- physical plan, workers=16
-SortExec: [COUNT(*) ASC NULLS LAST]
-└─ HashAggExec (Final): keys=[], aggs=[COUNT(*)]
-   └─ ShuffleExchangeExec: Single
-      └─ HashAggExec (Partial): keys=[], aggs=[COUNT(*)]
-         └─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk], pruned_cols=(1+0), build=right
-            ├─ HashJoinExec (Inner): on=[ss_hdemo_sk = hd_demo_sk], pruned_cols=(1+0), build=right
-            │  ├─ HashJoinExec (Inner): on=[ss_sold_time_sk = t_time_sk], pruned_cols=(2+0), build=right
-            │  │  ├─ MorselScanExec: store_sales projection=[ss_sold_time_sk, ss_hdemo_sk, ss_store_sk]
-            │  │  └─ ShuffleExchangeExec: Broadcast
-            │  │     └─ MorselScanExec: time_dim projection=[t_time_sk], filters=[(t_hour = 20), (t_minute >= 30)]
-            │  └─ ShuffleExchangeExec: Broadcast
-            │     └─ MorselScanExec: household_demographics projection=[hd_demo_sk], filters=[(hd_dep_count = 7)]
-            └─ ShuffleExchangeExec: Broadcast
-               └─ MorselScanExec: store projection=[s_store_sk], filters=[(s_store_name = 'ese')]
+HashAggExec (Final): keys=[], aggs=[COUNT(*)]
+└─ ShuffleExchangeExec: Single
+   └─ HashAggExec (Partial): keys=[], aggs=[COUNT(*)]
+      └─ HashJoinExec (Inner): on=[ss_store_sk = s_store_sk], pruned_cols=(1+0), build=right
+         ├─ HashJoinExec (Inner): on=[ss_hdemo_sk = hd_demo_sk], pruned_cols=(1+0), build=right
+         │  ├─ HashJoinExec (Inner): on=[ss_sold_time_sk = t_time_sk], pruned_cols=(2+0), build=right
+         │  │  ├─ MorselScanExec: store_sales projection=[ss_sold_time_sk, ss_hdemo_sk, ss_store_sk]
+         │  │  └─ ShuffleExchangeExec: Broadcast
+         │  │     └─ MorselScanExec: time_dim projection=[t_time_sk], filters=[(t_hour = 20), (t_minute >= 30)]
+         │  └─ ShuffleExchangeExec: Broadcast
+         │     └─ MorselScanExec: household_demographics projection=[hd_demo_sk], filters=[(hd_dep_count = 7)]
+         └─ ShuffleExchangeExec: Broadcast
+            └─ MorselScanExec: store projection=[s_store_sk], filters=[(s_store_name = 'ese')]
 
 == DS97
 WITH ssci AS

@@ -31,7 +31,3 @@ SortExec: [total DESC NULLS LAST]
             │     └─ ValuesExec: 3 rows
             └─ ProjectExec: [column1 AS id, column2 AS region]
                └─ ValuesExec: 2 rows
-
-== Physical alternatives ==
-required distribution=Single order=[total DESC NULLS LAST]
-delivered distribution=Single order=[slot 1 DESC NULLS LAST] global_keys=UniqueKeySet([[0]]) local_keys=UniqueKeySet([[0]]) lineage=[]

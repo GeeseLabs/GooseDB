@@ -33,6 +33,7 @@ pub use build_side::LeftBuild;
 pub use build_side::WitnessSpec;
 pub mod prop_model;
 pub(crate) mod properties;
+pub mod search;
 pub mod trace;
 pub use prop_model::CanonicalExpr;
 pub use prop_model::DeliveredDist;
@@ -47,6 +48,14 @@ pub use prop_model::RequiredProps;
 use properties::Delivered;
 use properties::Required;
 pub(crate) use properties::hash_partitioning;
+pub use search::CteBinding;
+pub use search::CteEnvId;
+pub use search::MAX_SEARCH_STATES;
+pub use search::PhysSearchKey;
+pub use search::PhysWinner;
+pub use search::PhysicalSearchEngine;
+pub use search::ReqPropsId;
+pub use search::SearchStats;
 pub use trace::CandidateStatus;
 pub use trace::PhysicalCandidateTrace;
 pub use trace::PhysicalPlannerTrace;
@@ -224,6 +233,59 @@ impl<'a> PhysicalPlanner<'a> {
         self.plan_optional_sink_with_choices(logical, None, target_workers, trace)
     }
 
+    /// Plan using a caller-supplied [`goose_ir::memo::PlanMemo`] so interned `PlanId`s
+    /// and cached `LogicalProperties` are reused with zero duplicate work.
+    pub fn plan_with_memo(
+        &self,
+        logical: &LogicalPlan,
+        memo: &mut goose_ir::memo::PlanMemo,
+        target_workers: usize,
+    ) -> exn::Result<PhysicalPlan, ExecError> {
+        Ok(self
+            .plan_optional_sink_with_memo_and_trace(
+                logical,
+                None,
+                memo,
+                target_workers,
+                false,
+                false,
+            )?
+            .0)
+    }
+
+    /// Plan the query and capture the structured, human-readable [`PhysicalPlannerTrace`].
+    pub fn plan_with_trace(
+        &self,
+        logical: &LogicalPlan,
+        target_workers: usize,
+    ) -> exn::Result<(PhysicalPlan, PhysicalPlannerTrace), ExecError> {
+        let mut memo = goose_ir::memo::PlanMemo::new();
+        self.plan_with_memo_and_trace(logical, &mut memo, target_workers)
+    }
+
+    /// Plan the query with a caller-supplied `PlanMemo` and return the [`PhysicalPlannerTrace`].
+    pub fn plan_with_memo_and_trace(
+        &self,
+        logical: &LogicalPlan,
+        memo: &mut goose_ir::memo::PlanMemo,
+        target_workers: usize,
+    ) -> exn::Result<(PhysicalPlan, PhysicalPlannerTrace), ExecError> {
+        let (plan, _, trace) = self.plan_optional_sink_with_memo_and_trace(
+            logical,
+            None,
+            memo,
+            target_workers,
+            false,
+            true,
+        )?;
+        Ok((
+            plan,
+            trace.unwrap_or_else(|| {
+                PhysicalPlannerTrace::new(self.config.planning_workers(target_workers))
+            }),
+        ))
+    }
+
     /// Plan a query or top-level sink statement and optionally retain the physical search trace.
     pub fn plan_optional_sink_with_choices(
         &self,
@@ -232,6 +294,29 @@ impl<'a> PhysicalPlanner<'a> {
         target_workers: usize,
         trace: bool,
     ) -> exn::Result<(PhysicalPlan, Vec<String>), ExecError> {
+        let mut memo = goose_ir::memo::PlanMemo::new();
+        let (phys, choices, _) = self.plan_optional_sink_with_memo_and_trace(
+            logical,
+            sink,
+            &mut memo,
+            target_workers,
+            trace,
+            false,
+        )?;
+        Ok((phys, choices))
+    }
+
+    /// Unified memoized physical planning entry point shared by `plan()`, `plan_with_memo()`,
+    /// `plan_with_trace()`, and `plan_optional_sink_with_choices()`.
+    pub fn plan_optional_sink_with_memo_and_trace(
+        &self,
+        logical: &LogicalPlan,
+        sink: Option<&goose_ir::SinkSpec>,
+        memo: &mut goose_ir::memo::PlanMemo,
+        target_workers: usize,
+        trace_choices: bool,
+        trace_tree: bool,
+    ) -> exn::Result<(PhysicalPlan, Vec<String>, Option<PhysicalPlannerTrace>), ExecError> {
         let subquery = logical.any_expr(&mut |expr| {
             matches!(
                 expr,
@@ -248,11 +333,17 @@ impl<'a> PhysicalPlanner<'a> {
         }
         let num_workers = self.config.planning_workers(target_workers);
         let mut sizes = size::PlanSizer::new_with_stats(self.catalog, self.stats);
-        sizes.search.trace = trace.then(Vec::new);
+        sizes.trace = trace_choices.then(Vec::new);
+        let mut engine =
+            search::PhysicalSearchEngine::new(self, memo, &mut sizes, num_workers, trace_tree);
         let mut phys = match sink {
-            Some(spec) => self.plan_sink_node(logical, spec, num_workers, &mut sizes)?,
-            None => self.plan_node(logical, num_workers, &mut sizes)?,
+            Some(spec) => self.plan_sink_node(logical, spec, num_workers, &mut engine)?,
+            None => {
+                let winner = engine.optimize_root(logical, &RequiredProps::any(num_workers))?;
+                (*winner.plan).clone()
+            }
         };
+        let tree_trace = engine.into_trace();
         let root_req = all_field_keys(&phys.schema());
         prune_join_outputs(&mut phys, &root_req, self.catalog);
         build_side::prepare(&mut phys, self.catalog);
@@ -263,287 +354,19 @@ impl<'a> PhysicalPlanner<'a> {
                 phys.display_tree()
             )))
         })?;
-        Ok((phys, sizes.search.trace.unwrap_or_default()))
+        Ok((phys, sizes.trace.unwrap_or_default(), tree_trace))
     }
 
-    fn plan_node(
+    pub(super) fn plan_with_preference_via_engine(
         &self,
         logical: &LogicalPlan,
         num_workers: usize,
-        sizes: &mut size::PlanSizer,
-    ) -> exn::Result<PhysicalPlan, ExecError> {
-        sizes.with_preference_benefit(None, |sizes| {
-            self.plan_with_preference(logical, num_workers, sizes, &[])
-        })
-    }
-
-    fn plan_with_preference(
-        &self,
-        logical: &LogicalPlan,
-        num_workers: usize,
-        sizes: &mut size::PlanSizer,
+        engine: &mut search::PhysicalSearchEngine<'_, '_>,
+        scope: goose_ir::memo::ScopeId,
+        cte_env: search::CteEnvId,
         preferred: &[Expr],
     ) -> exn::Result<PhysicalPlan, ExecError> {
         match logical {
-            LogicalPlan::TableScan(spec) => Ok(PhysicalPlan::Scan { spec: spec.clone() }),
-            LogicalPlan::Values { schema, rows } => {
-                if rows.is_empty() {
-                    Ok(PhysicalPlan::EmptyRelation {
-                        produce_one_row: false,
-                        schema: schema.clone(),
-                    })
-                } else if rows.len() == 1 && schema.is_empty() {
-                    Ok(PhysicalPlan::EmptyRelation {
-                        produce_one_row: true,
-                        schema: schema.clone(),
-                    })
-                } else {
-                    Ok(PhysicalPlan::Values {
-                        schema: schema.clone(),
-                        rows: rows.clone(),
-                    })
-                }
-            }
-            LogicalPlan::Unnest {
-                outer_on,
-                input,
-                exprs,
-                fields,
-            } => {
-                let input_schema = input.schema();
-                let preferred = remap_preference(preferred, &input_schema, |i| {
-                    Some(col_ref(input_schema.field(i)))
-                });
-                let input = self.plan_with_preference(input, num_workers, sizes, &preferred)?;
-                goose_ir::plan::validate_unnest(&input.schema(), exprs, fields, outer_on.as_ref())
-                    .map_err(ExecError::from)?;
-                Ok(PhysicalPlan::Unnest {
-                    outer_on: outer_on.clone(),
-                    input: Box::new(input),
-                    exprs: exprs.clone(),
-                    fields: fields.clone(),
-                })
-            }
-            LogicalPlan::Window {
-                input,
-                window_exprs,
-                partition_limit,
-                schema,
-            } => {
-                let first = window_exprs
-                    .first()
-                    .ok_or_else(|| ExecError::internal("Empty window stage"))?;
-                let mut child = sizes.with_preference_benefit(None, |sizes| {
-                    match self.try_plan_window_rollup_input(
-                        input,
-                        window_exprs,
-                        *partition_limit,
-                        num_workers,
-                        sizes,
-                    )? {
-                        Some(planned) => Ok(planned),
-                        None => self.plan_with_preference(
-                            input,
-                            num_workers,
-                            sizes,
-                            &first.partition_by,
-                        ),
-                    }
-                })?;
-                if num_workers > 1 {
-                    let partitioning = if first.partition_by.is_empty() {
-                        Partitioning::Single
-                    } else {
-                        Partitioning::Hash(first.partition_by.clone(), num_workers)
-                    };
-                    let req = Required::partition(partitioning, num_workers, true);
-                    if req.needs_exchange(&child) {
-                        child = push_local_window_prefix(child, window_exprs, *partition_limit)?;
-                    }
-                    child = req.enforce(child);
-                }
-                let child_schema = child.schema();
-                let orig_win_start = schema.len().saturating_sub(window_exprs.len());
-                let win_names: Vec<&str> = schema.fields[orig_win_start..]
-                    .iter()
-                    .map(|f| f.name.as_str())
-                    .collect();
-                let mut phys_schema = goose_ir::WindowExpr::stage_schema(
-                    window_exprs,
-                    &win_names,
-                    *partition_limit,
-                    &child_schema,
-                )
-                .map_err(ExecError::from)?;
-                let base_len = child_schema.len();
-                for (pf, orig_f) in phys_schema.fields[base_len..]
-                    .iter_mut()
-                    .zip(&schema.fields[orig_win_start..])
-                {
-                    pf.id = orig_f.id;
-                }
-                Ok(PhysicalPlan::Window {
-                    input: Box::new(child),
-                    window_exprs: window_exprs.clone(),
-                    partition_limit: *partition_limit,
-                    partial: false,
-                    schema: phys_schema,
-                })
-            }
-            // A shared definition read by the order-sensitive side must be evaluated
-            // once, in the same order for every reference. Keep its binding scope
-            // together instead of reading only one shard of a distributed CTE.
-            LogicalPlan::WithCtes { .. } if num_workers > 1 && uses_cte_as_asof_build(logical) => {
-                Ok(PhysicalPlan::Exchange {
-                    input: Box::new(PhysicalPlan::OrderedProducer {
-                        input: Box::new(self.plan_node(logical, 1, sizes)?),
-                    }),
-                    partitioning: Partitioning::Single,
-                })
-            }
-            LogicalPlan::WithCtes { ctes, body } => sizes.in_cte_scope(ctes, |sizes| {
-                let mut phys_ctes = Vec::with_capacity(ctes.len());
-                let broadcast_threshold =
-                    self.config.effective_broadcast_threshold_bytes(num_workers);
-                for (idx, cte) in ctes.iter().enumerate() {
-                    sizes.record_cte(cte.id, &cte.plan);
-                    let cte_schema = cte.plan.schema();
-                    let summary = if num_workers > 1 {
-                        let consumers: Vec<&LogicalPlan> = ctes[idx + 1..]
-                            .iter()
-                            .map(|c| &c.plan)
-                            .chain(std::iter::once(body.as_ref()))
-                            .collect();
-                        collect_cte_demands(
-                            cte.id,
-                            &consumers,
-                            sizes,
-                            broadcast_threshold,
-                            num_workers,
-                        )
-                    } else {
-                        CteDemandSummary::default()
-                    };
-                    let best_hash = if num_workers > 1 {
-                        choose_best_cte_hash_keys(
-                            &summary,
-                            &cte.plan,
-                            &cte_schema,
-                            sizes,
-                            broadcast_threshold,
-                            num_workers,
-                        )
-                    } else {
-                        None
-                    };
-                    let cte_pref: Vec<Expr> = best_hash
-                        .as_ref()
-                        .map(|(slots, _)| {
-                            slots
-                                .iter()
-                                .filter_map(|&slot| cte_schema.fields.get(slot).map(col_ref))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let mut plan = sizes.with_preference_benefit(None, |sizes| {
-                        self.plan_with_preference(&cte.plan, num_workers, sizes, &cte_pref)
-                    })?;
-                    if num_workers > 1 && summary.ref_count >= 2 {
-                        let cte_est = sizes.size(&cte.plan);
-                        let shared_bcast = summary
-                            .all_broadcast_right_builds
-                            .then(|| {
-                                goose_ir::stats::broadcast_exchange_cost(
-                                    cte_est.broadcast_bytes,
-                                    u64::MAX,
-                                    None,
-                                    broadcast_threshold,
-                                    num_workers,
-                                )
-                            })
-                            .flatten();
-                        if let Some(bcast_cost) = shared_bcast
-                            && summary.individual_broadcast_cost > bcast_cost
-                            && !matches!(
-                                plan,
-                                PhysicalPlan::Exchange {
-                                    partitioning: Partitioning::Broadcast,
-                                    ..
-                                }
-                            )
-                        {
-                            plan = PhysicalPlan::Exchange {
-                                input: Box::new(plan),
-                                partitioning: Partitioning::Broadcast,
-                            };
-                        } else if let Some((best_slots, best_saved)) = best_hash {
-                            let existing_saved = extract_hash_slots(&plan, &cte_schema)
-                                .map(|slots| {
-                                    cte_hash_saved_cost(
-                                        &slots,
-                                        &summary.hash_demands,
-                                        broadcast_threshold,
-                                        num_workers,
-                                    )
-                                })
-                                .unwrap_or(0);
-                            let pre_part_cost = goose_ir::stats::repartition_exchange_cost(
-                                cte_est.est_bytes,
-                                broadcast_threshold,
-                                num_workers,
-                            );
-                            if best_saved > existing_saved.saturating_add(pre_part_cost) {
-                                let keys: Vec<Expr> = best_slots
-                                    .iter()
-                                    .filter_map(|&slot| cte_schema.fields.get(slot).map(col_ref))
-                                    .collect();
-                                if !keys.is_empty() {
-                                    plan = PhysicalPlan::Exchange {
-                                        input: Box::new(plan),
-                                        partitioning: Partitioning::Hash(keys, num_workers),
-                                    };
-                                }
-                            }
-                        }
-                    }
-                    sizes.record_cte_partitioning(
-                        cte.id,
-                        plan.schema(),
-                        cte_delivered_partitioning(&plan),
-                    );
-                    phys_ctes.push(PhysicalCteDef { id: cte.id, plan });
-                }
-                let body = self.plan_with_preference(body, num_workers, sizes, preferred)?;
-                Ok(PhysicalPlan::WithCtes {
-                    ctes: phys_ctes,
-                    body: Box::new(body),
-                })
-            }),
-            LogicalPlan::CteRef { id, schema } => Ok(PhysicalPlan::CteRef {
-                id: *id,
-                schema: schema.clone(),
-                partitioning: sizes.cte_partitioning(*id, schema),
-            }),
-            LogicalPlan::Filter { input, predicate } => {
-                let inp = self.plan_with_preference(input, num_workers, sizes, preferred)?;
-                Ok(self.elide_exact_scan_filters(inp, predicate))
-            }
-            LogicalPlan::Project {
-                input,
-                exprs,
-                schema,
-            } => {
-                let mapped = remap_preference(preferred, schema, |i| {
-                    let expr = &exprs[i];
-                    matches!(expr, Expr::Column { .. }).then(|| expr.clone())
-                });
-                let inp = self.plan_with_preference(input, num_workers, sizes, &mapped)?;
-                Ok(PhysicalPlan::Project {
-                    input: Box::new(inp),
-                    exprs: exprs.clone(),
-                    schema: schema.clone(),
-                })
-            }
             LogicalPlan::Aggregate {
                 default_groups,
                 input,
@@ -559,7 +382,9 @@ impl<'a> PhysicalPlanner<'a> {
                 default_groups,
                 schema,
                 num_workers,
-                sizes,
+                engine,
+                scope,
+                cte_env,
                 preferred,
             ),
             LogicalPlan::Join {
@@ -569,7 +394,10 @@ impl<'a> PhysicalPlanner<'a> {
                 condition,
                 schema,
             } => {
-                let (mut on, filter) = sizes.split_join_condition(condition.as_ref(), left, right);
+                let (mut on, filter) =
+                    engine
+                        .sizer_mut()
+                        .split_join_condition(condition.as_ref(), left, right);
                 match kind {
                     goose_ir::JoinKind::Regular(join_type) => self.plan_join(
                         left,
@@ -579,7 +407,9 @@ impl<'a> PhysicalPlanner<'a> {
                         &filter,
                         schema,
                         num_workers,
-                        sizes,
+                        engine,
+                        scope,
+                        cte_env,
                         preferred,
                     ),
                     goose_ir::JoinKind::MarkIn(spec) => {
@@ -592,117 +422,84 @@ impl<'a> PhysicalPlanner<'a> {
                             &filter,
                             schema,
                             num_workers,
-                            sizes,
+                            engine,
+                            scope,
+                            cte_env,
                             preferred,
                         )
                     }
-                    goose_ir::JoinKind::Asof(asof) => {
-                        self.plan_asof_join(left, right, asof, &on, schema, num_workers, sizes)
-                    }
+                    goose_ir::JoinKind::Asof(asof) => self.plan_asof_join(
+                        left,
+                        right,
+                        asof,
+                        &on,
+                        schema,
+                        num_workers,
+                        engine,
+                        scope,
+                        cte_env,
+                    ),
                 }
             }
-            LogicalPlan::Sort { input, exprs } => {
-                let required = Required::ordered(exprs, num_workers);
-                if let Some(winner) = sizes.search.cached(logical, &required) {
-                    return Ok(winner);
-                }
-                let child = self.plan_node(input, num_workers, sizes)?;
-                let search = sizes.search.reserve(&required);
-                let result = required.enforce(child);
-                if search {
-                    sizes.search.remember(logical, required, &result);
-                }
-                Ok(result)
-            }
-            LogicalPlan::Limit { input, skip, fetch } => {
-                if let (
-                    Some(fetch),
-                    LogicalPlan::Sort {
-                        input: source,
-                        exprs,
-                    },
-                ) = (*fetch, input.as_ref())
-                {
-                    let bound = skip.saturating_add(fetch);
-                    let can_topn = bound > 0 || {
-                        let schema = source.schema_ref();
-                        exprs
-                            .iter()
-                            .all(|s| goose_function::expr_is_infallible(&s.expr, Some(&schema)))
-                    };
-                    if can_topn {
-                        let required = Required::ordered(exprs, num_workers);
-                        let topn = if let Some(winner) = sizes.search.cached(logical, &required) {
-                            winner
-                        } else {
-                            let child = self.plan_node(source, num_workers, sizes)?;
-                            let search = sizes.search.reserve(&required);
-                            let result = self.plan_ordered_limit(
-                                child,
-                                source,
-                                &required,
-                                bound,
-                                num_workers,
-                                sizes,
-                                search,
-                            );
-                            if search {
-                                sizes.search.remember(logical, required, &result);
-                            }
-                            result
-                        };
-                        if *skip == 0 {
-                            return Ok(topn);
-                        }
-                        if let PhysicalPlan::Limit {
-                            input,
-                            skip: 0,
-                            fetch: Some(prefix),
-                        } = topn
-                        {
-                            let remaining = prefix.saturating_sub(*skip);
-                            return Ok(PhysicalPlan::Limit {
-                                input,
-                                skip: *skip,
-                                fetch: Some(remaining.min(fetch)),
-                            });
-                        }
-                        return Ok(PhysicalPlan::Limit {
-                            input: Box::new(topn),
-                            skip: *skip,
-                            fetch: Some(fetch),
-                        });
-                    }
-                }
-                let mut inp = self.plan_node(input, num_workers, sizes)?;
-                if num_workers > 1 {
-                    let local_lim = PhysicalPlan::Limit {
-                        input: Box::new(inp),
-                        skip: 0,
-                        fetch: fetch.map(|f| skip.saturating_add(f)),
-                    };
-                    inp = Required::partition(Partitioning::Single, num_workers, false)
-                        .enforce(local_lim);
-                }
-                // An inner prefix also bounds the outer page. Pass the combined
-                // range directly to the sort so it can skip rows during merge.
-                if let PhysicalPlan::Limit {
+            LogicalPlan::Filter { input, predicate } => {
+                let inp = self.plan_with_preference_via_engine(
                     input,
-                    skip: 0,
-                    fetch: Some(prefix),
-                } = inp
-                {
-                    let remaining = prefix.saturating_sub(*skip);
-                    return Ok(PhysicalPlan::Limit {
-                        input,
-                        skip: *skip,
-                        fetch: Some(fetch.map_or(remaining, |n| remaining.min(n))),
-                    });
-                }
-                Ok(PhysicalPlan::Limit {
+                    num_workers,
+                    engine,
+                    scope,
+                    cte_env,
+                    preferred,
+                )?;
+                Ok(self.elide_exact_scan_filters(inp, predicate))
+            }
+            LogicalPlan::Project {
+                input,
+                exprs,
+                schema,
+            } => {
+                let mapped = remap_preference(preferred, schema, |i| {
+                    let expr = &exprs[i];
+                    matches!(expr, Expr::Column { .. }).then(|| expr.clone())
+                });
+                let inp = self.plan_with_preference_via_engine(
+                    input,
+                    num_workers,
+                    engine,
+                    scope,
+                    cte_env,
+                    &mapped,
+                )?;
+                Ok(PhysicalPlan::Project {
                     input: Box::new(inp),
-                    skip: *skip,
-                    fetch: *fetch,
+                    exprs: exprs.clone(),
+                    schema: schema.clone(),
+                })
+            }
+            LogicalPlan::Unnest {
+                outer_on,
+                input,
+                exprs,
+                fields,
+            } => {
+                let input_schema = input.schema();
+                let mapped = remap_preference(preferred, &input_schema, |i| {
+                    Some(col_ref(input_schema.field(i)))
+                });
+                let input = self.plan_with_preference_via_engine(
+                    input,
+                    num_workers,
+                    engine,
+                    scope,
+                    cte_env,
+                    &mapped,
+                )?;
+                goose_ir::plan::validate_unnest(&input.schema(), exprs, fields, outer_on.as_ref())
+                    .map_err(ExecError::from)?;
+                Ok(PhysicalPlan::Unnest {
+                    outer_on: outer_on.clone(),
+                    input: Box::new(input),
+                    exprs: exprs.clone(),
+                    fields: fields.clone(),
                 })
             }
             LogicalPlan::Union { inputs, schema } => {
@@ -710,7 +507,7 @@ impl<'a> PhysicalPlanner<'a> {
                     .iter()
                     .map(|i| {
                         if preferred.is_empty() {
-                            self.plan_node(i, num_workers, sizes)
+                            engine.plan_node_in_scope(i, scope, cte_env)
                         } else {
                             let child_schema = i.schema();
                             let mapped = remap_preference(preferred, schema, |slot| {
@@ -718,7 +515,14 @@ impl<'a> PhysicalPlanner<'a> {
                                 (field.data_type == schema.field(slot).data_type)
                                     .then(|| col_ref(field))
                             });
-                            self.plan_with_preference(i, num_workers, sizes, &mapped)
+                            self.plan_with_preference_via_engine(
+                                i,
+                                num_workers,
+                                engine,
+                                scope,
+                                cte_env,
+                                &mapped,
+                            )
                         }
                     })
                     .collect::<Result<_, _>>()?;
@@ -727,6 +531,7 @@ impl<'a> PhysicalPlanner<'a> {
                     schema: schema.clone(),
                 })
             }
+            _ => engine.plan_node_in_scope(logical, scope, cte_env),
         }
     }
 
@@ -735,7 +540,7 @@ impl<'a> PhysicalPlanner<'a> {
         input: &LogicalPlan,
         spec: &goose_ir::SinkSpec,
         num_workers: usize,
-        sizes: &mut size::PlanSizer,
+        engine: &mut search::PhysicalSearchEngine<'_, '_>,
     ) -> exn::Result<PhysicalPlan, ExecError> {
         // Each worker writes a file for every partition value it holds. Hashing
         // rows by the partition columns gives each value a single writer.
@@ -761,8 +566,13 @@ impl<'a> PhysicalPlanner<'a> {
         .flatten();
         let mut inp = match &part_exprs {
             Some(keys) => {
-                let inp = sizes.with_preference_benefit(None, |sizes| {
-                    self.plan_with_preference(input, num_workers, sizes, keys)
+                let inp = engine.with_preference_benefit(None, |engine| {
+                    engine.plan_soft_pref_in_scope(
+                        input,
+                        goose_ir::memo::ScopeId::EMPTY,
+                        search::CteEnvId::EMPTY,
+                        keys,
+                    )
                 })?;
                 // A single stream, or a hash on any subset of the partition
                 // columns, already gives every partition value one writer.
@@ -773,7 +583,10 @@ impl<'a> PhysicalPlanner<'a> {
                     Required::partition(part, num_workers, true).enforce(inp)
                 }
             }
-            None => self.plan_node(input, num_workers, sizes)?,
+            None => {
+                let winner = engine.optimize_root(input, &RequiredProps::any(num_workers))?;
+                (*winner.plan).clone()
+            }
         };
         if spec.is_single_file_target() {
             inp = wrap_single_exchange(inp, num_workers);
@@ -913,13 +726,19 @@ impl PhysicalPlanner<'_> {
     /// pass the remapped prefix window into `plan_aggregate_with_window_prune` so
     /// complete lower rollup levels prune in-place without a `SharedCte` or full
     /// `RollupOutput` materialization.
-    fn try_plan_window_rollup_input(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Window rollup input optimization carries window stage context and active memo search engine"
+    )]
+    pub(super) fn try_plan_window_rollup_input(
         &self,
         input: &LogicalPlan,
         window_exprs: &[goose_ir::WindowExpr],
         partition_limit: Option<usize>,
         num_workers: usize,
-        sizes: &mut size::PlanSizer,
+        engine: &mut search::PhysicalSearchEngine<'_, '_>,
+        scope: goose_ir::memo::ScopeId,
+        cte_env: search::CteEnvId,
     ) -> exn::Result<Option<PhysicalPlan>, ExecError> {
         if num_workers <= 1 {
             return Ok(None);
@@ -1048,7 +867,9 @@ impl PhysicalPlanner<'_> {
             default_groups,
             agg_schema,
             num_workers,
-            sizes,
+            engine,
+            scope,
+            cte_env,
             &part_exprs,
             Some(&hint),
         )?;

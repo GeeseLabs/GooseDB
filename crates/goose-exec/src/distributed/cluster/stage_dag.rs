@@ -663,7 +663,6 @@ impl StageDag {
             p => {
                 let mut exchanged = matches!(p, PhysicalPlan::Exchange { .. });
                 p.for_each_child_mut(|c| exchanged |= self.bind(c, scope));
-                crate::planner::properties::collapse_hash_exchange(p);
                 exchanged
             }
         }
