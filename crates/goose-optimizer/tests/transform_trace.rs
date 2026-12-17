@@ -1166,7 +1166,7 @@ fn positive_grouping_sets_pruning_and_invariant_key_pushdown() {
                 keys: vec![],
             },
         ],
-        aggr_exprs: vec![goose_ir::count_star().alias("cnt")],
+        aggr_exprs: vec![goose_ir::count_star()],
         default_groups: vec![vec![
             ScalarValue::Null(DataType::Int64),
             ScalarValue::Null(DataType::Int64),
@@ -1250,7 +1250,7 @@ fn negative_guard_grouping_sets_blocks_non_invariant_null_pushdown() {
                 keys: vec![],
             },
         ],
-        aggr_exprs: vec![goose_ir::count_star().alias("cnt")],
+        aggr_exprs: vec![goose_ir::count_star()],
         default_groups: vec![vec![
             ScalarValue::Null(DataType::Int64),
             ScalarValue::Null(DataType::Int64),
@@ -1624,7 +1624,7 @@ fn positive_single_pass_const_propagation_join_key_drop_and_group_elim() {
         input: Box::new(join),
         group_exprs: vec![k1.clone(), tag_l.clone()],
         grouping_sets: vec![],
-        aggr_exprs: vec![goose_ir::count_star().alias("cnt")],
+        aggr_exprs: vec![goose_ir::count_star()],
         default_groups: vec![],
         schema: agg_schema,
     };
@@ -1632,7 +1632,7 @@ fn positive_single_pass_const_propagation_join_key_drop_and_group_elim() {
         input: Box::new(agg),
         exprs: vec![
             k1,
-            (tag_l + lit(1_i64)).alias("next_tag"),
+            tag_l + lit(1_i64),
             col_with_id(ColumnId(6), None, "cnt", DataType::Int64),
         ],
         schema: Schema::new(vec![
@@ -1723,10 +1723,7 @@ fn negative_guard_fallible_outer_join_blocks_indirect_const_substitution() {
     let raw = col_with_id(ColumnId(5), None, "raw", DataType::Utf8);
     let right_fallible = LogicalPlan::Project {
         input: Box::new(right_scan),
-        exprs: vec![
-            rk.clone(),
-            goose_ir::cast(raw, DataType::Int64).alias("parsed"),
-        ],
+        exprs: vec![rk.clone(), goose_ir::cast(raw, DataType::Int64)],
         schema: Schema::new(vec![
             Field::new("rk", DataType::Int64, false).with_id(ColumnId(4)),
             Field::new("parsed", DataType::Int64, true).with_id(ColumnId(6)),
@@ -1799,8 +1796,7 @@ fn positive_canonicalize_unifies_or_chains_factors_disjunction_and_folds_bounded
         goose_ir::binary(a.clone(), BinaryOp::Add, lit(10i64)),
         BinaryOp::Sub,
         lit(3i64),
-    )
-    .alias("shifted");
+    );
     let plan = LogicalPlan::Project {
         input: Box::new(filtered),
         exprs: vec![shifted, b],
@@ -1853,14 +1849,12 @@ fn negative_guard_canonicalize_preserves_float_unbounded_arith_and_fallible_barr
         goose_ir::binary(f, BinaryOp::Add, lit(0.0f64)),
         BinaryOp::Add,
         lit(1.0f64),
-    )
-    .alias("f_out");
+    );
     let int_expr = goose_ir::binary(
         goose_ir::binary(a, BinaryOp::Add, lit(10i64)),
         BinaryOp::Sub,
         lit(5i64),
-    )
-    .alias("i_out");
+    );
     let plan = LogicalPlan::Project {
         input: Box::new(filtered),
         exprs: vec![float_expr, int_expr],

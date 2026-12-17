@@ -278,7 +278,7 @@ fn bounded_stats_apply_to_stacked_scan_filters_and_projected_cte_columns() {
     let projected_schema = Schema::new(vec![projected_key.clone()]);
     let project = LogicalPlan::Project {
         input: Box::new(scan()),
-        exprs: vec![col_ref(&key).alias("renamed")],
+        exprs: vec![col_ref(&key)],
         schema: projected_schema.clone(),
     };
     let stacked = filter(
@@ -442,7 +442,7 @@ fn leaf_estimates_follow_external_cte_definitions_and_nested_aliases() {
             "left",
             Schema::new(vec![raw.clone()]),
         ))),
-        exprs: vec![col_ref(&raw).alias("intermediate").alias("renamed")],
+        exprs: vec![col_ref(&raw)],
         schema: schema.clone(),
     };
     let leaf = LogicalPlan::distinct(LogicalPlan::CteRef { id: 1, schema });

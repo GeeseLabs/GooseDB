@@ -30,7 +30,6 @@ use goose_optimizer::test_utils::bindings::TEST_SLOT_FIELDS;
 use goose_optimizer::test_utils::cte::*;
 use goose_optimizer::test_utils::filter;
 use goose_optimizer::test_utils::predicate_pushdown::MAX_PROJECTED_PREDICATE_BYTES;
-use goose_optimizer::test_utils::project;
 use goose_optimizer::test_utils::scan;
 
 #[test]
@@ -84,11 +83,11 @@ fn site_domains_bound_interval_work_and_keep_late_equalities() {
 
 #[test]
 fn fallible_producers_require_direct_key_and_slot_agreement() {
-    let producer = project(
+    let producer = goose_optimizer::test_utils::project_named(
         scan("t", &["k", "s"]),
         vec![
-            col("k"),
-            goose_ir::cast(col("s"), DataType::Int8).alias("n"),
+            (col("k"), "k"),
+            (goose_ir::cast(col("s"), DataType::Int8), "n"),
         ],
     );
     let original = producer.schema();
@@ -414,7 +413,8 @@ fn materialized_diamonds_push_ranges_to_the_scan_in_one_pass() {
 
 #[test]
 fn asymmetric_diamonds_bound_consumer_predicates() {
-    let base = project(scan("t", &["k"]), vec![lit(" keep ").alias("s")]);
+    let base =
+        goose_optimizer::test_utils::project_named(scan("t", &["k"]), vec![(lit(" keep "), "s")]);
     let schema = base.schema();
     let reference = |id| LogicalPlan::CteRef {
         id,
@@ -429,9 +429,12 @@ fn asymmetric_diamonds_bound_consumer_predicates() {
         let inputs = [ScalarFunc::Ltrim, ScalarFunc::Rtrim]
             .into_iter()
             .map(|func| {
-                project(
+                goose_optimizer::test_utils::project_named(
                     reference(id - 1),
-                    vec![scalar_fn(func, vec![goose_ir::col_ref(schema.field(0))]).alias("s")],
+                    vec![(
+                        scalar_fn(func, vec![goose_ir::col_ref(schema.field(0))]),
+                        "s",
+                    )],
                 )
             })
             .collect();
@@ -463,10 +466,11 @@ fn asymmetric_diamonds_bound_consumer_predicates() {
 
 #[test]
 fn total_scan_expressions_allow_repeated_inlining() {
-    let text = project(scan("t", &["id"]), vec![lit(" abc ").alias("s")]);
+    let text =
+        goose_optimizer::test_utils::project_named(scan("t", &["id"]), vec![(lit(" abc "), "s")]);
     let trimmed = scalar_fn(ScalarFunc::Trim, vec![col("s")]);
     let expr = scalar_fn(ScalarFunc::Coalesce, vec![trimmed, lit("")]);
-    let plan = project(text, vec![expr.alias("v")]);
+    let plan = goose_optimizer::test_utils::project_named(text, vec![(expr, "v")]);
     let schema = plan.schema();
     let r = LogicalPlan::CteRef {
         id: 1,
@@ -706,9 +710,9 @@ fn wide_union_bounds_cumulative_predicate_copies() {
 fn projected_payload_is_charged_for_each_reference_before_substitution() {
     use goose_optimizer::test_utils::equivalence::Enforced;
     use goose_optimizer::test_utils::predicate_pushdown::TEST_SUBSTITUTED_BYTES;
-    let producer = project(
+    let producer = goose_optimizer::test_utils::project_named(
         scan("t", &["k"]),
-        vec![lit("x".repeat(1024 * 1024)).alias("s")],
+        vec![(lit("x".repeat(1024 * 1024)), "s")],
     );
     let schema = producer.schema();
     let s = goose_ir::col_ref(schema.field(0));
@@ -912,13 +916,16 @@ fn wide_cte_consumer_restrictions_stay_within_work_and_node_budgets() {
     // budget.
     let comp_cols: Vec<String> = (0..30).map(|i| format!("c{i}")).collect();
     let comp_refs: Vec<&str> = comp_cols.iter().map(String::as_str).collect();
-    let comp_proj = project(
+    let comp_proj = goose_optimizer::test_utils::project_named(
         goose_optimizer::test_utils::scan("comp", &comp_refs),
         comp_cols
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                scalar_fn(ScalarFunc::Coalesce, vec![col(c), lit(0i64)]).alias(format!("x{i}"))
+                (
+                    scalar_fn(ScalarFunc::Coalesce, vec![col(c), lit(0i64)]),
+                    format!("x{i}"),
+                )
             })
             .collect(),
     );
@@ -965,13 +972,16 @@ fn wide_cte_consumer_restrictions_stay_within_work_and_node_budgets() {
 
     // Single oversized OR predicate expanding past 128 nodes (119 -> 179) must not bypass the
     // 128-node CTE cap under PredicatePushdown's 256-node substitution limit.
-    let comp_or_proj = project(
+    let comp_or_proj = goose_optimizer::test_utils::project_named(
         goose_optimizer::test_utils::scan("comp_or", &comp_refs),
         comp_cols
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                scalar_fn(ScalarFunc::Coalesce, vec![col(c), lit(0i64)]).alias(format!("x{i}"))
+                (
+                    scalar_fn(ScalarFunc::Coalesce, vec![col(c), lit(0i64)]),
+                    format!("x{i}"),
+                )
             })
             .collect(),
     );
@@ -1007,13 +1017,16 @@ fn wide_cte_consumer_restrictions_stay_within_work_and_node_budgets() {
 
     // Grouped Aggregate wrapping the 30-column COALESCE projection also respects the 128-node
     // post-substitution CTE budget.
-    let agg_proj = project(
+    let agg_proj = goose_optimizer::test_utils::project_named(
         goose_optimizer::test_utils::scan("comp_agg", &comp_refs),
         comp_cols
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                scalar_fn(ScalarFunc::Coalesce, vec![col(c), lit(0i64)]).alias(format!("x{i}"))
+                (
+                    scalar_fn(ScalarFunc::Coalesce, vec![col(c), lit(0i64)]),
+                    format!("x{i}"),
+                )
             })
             .collect(),
     );
@@ -1057,13 +1070,16 @@ fn wide_cte_consumer_restrictions_stay_within_work_and_node_budgets() {
 
     // Invariant grouping-set Aggregate over COALESCE Project must not bypass the
     // post-substitution CTE budget.
-    let exp_proj = project(
+    let exp_proj = goose_optimizer::test_utils::project_named(
         goose_optimizer::test_utils::scan("comp_exp", &comp_refs),
         comp_cols
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                scalar_fn(ScalarFunc::Coalesce, vec![col(c), lit(0i64)]).alias(format!("x{i}"))
+                (
+                    scalar_fn(ScalarFunc::Coalesce, vec![col(c), lit(0i64)]),
+                    format!("x{i}"),
+                )
             })
             .collect(),
     );
@@ -1122,13 +1138,16 @@ fn wide_cte_consumer_restrictions_stay_within_work_and_node_budgets() {
     );
 
     // Join over COALESCE Project also enforces the post-substitution CTE budget.
-    let join_proj = project(
+    let join_proj = goose_optimizer::test_utils::project_named(
         goose_optimizer::test_utils::scan("comp_jl", &comp_refs),
         comp_cols
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                scalar_fn(ScalarFunc::Coalesce, vec![col(c), lit(0i64)]).alias(format!("x{i}"))
+                (
+                    scalar_fn(ScalarFunc::Coalesce, vec![col(c), lit(0i64)]),
+                    format!("x{i}"),
+                )
             })
             .collect(),
     );
@@ -1259,13 +1278,16 @@ fn wide_cte_consumer_restrictions_stay_within_work_and_node_budgets() {
 
     // Prunable grouping sets `[0: [0..30], 1: []]` over COALESCE Project enforces the
     // 128-node cap even after `gid = 0` prunes the second grouping set.
-    let prune_proj = project(
+    let prune_proj = goose_optimizer::test_utils::project_named(
         goose_optimizer::test_utils::scan("comp_prune", &comp_refs),
         comp_cols
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                scalar_fn(ScalarFunc::Coalesce, vec![col(c), lit(0i64)]).alias(format!("x{i}"))
+                (
+                    scalar_fn(ScalarFunc::Coalesce, vec![col(c), lit(0i64)]),
+                    format!("x{i}"),
+                )
             })
             .collect(),
     );
@@ -1391,15 +1413,17 @@ fn wide_cte_consumer_restrictions_stay_within_work_and_node_budgets() {
         ),
     ));
     let nested_scan_schema = nested_scan.schema();
-    let nested_proj = project(
+    let nested_proj = goose_optimizer::test_utils::project_named(
         LogicalPlan::CteRef {
             id: 2,
             schema: nested_scan_schema,
         },
         (0..30)
             .map(|i| {
-                goose_ir::try_cast(col(format!("s{i}")), goose_ir::DataType::Int64)
-                    .alias(format!("x{i}"))
+                (
+                    goose_ir::try_cast(col(format!("s{i}")), goose_ir::DataType::Int64),
+                    format!("x{i}"),
+                )
             })
             .collect(),
     );

@@ -608,7 +608,6 @@ impl Builder<'_, '_> {
     fn lower(&mut self, e: &Expr) -> exn::Result<NodeId, ExecError> {
         let reg = FuncRegistry::get();
         let (kind, inputs, op) = match e {
-            Expr::Alias { expr, .. } => return self.lower(expr),
             Expr::Column { .. } => {
                 let slot = self.slot(e).expect("validated column");
                 (Kind::Column(slot), vec![], Op::Column(slot))

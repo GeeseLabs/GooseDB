@@ -295,7 +295,7 @@ fn streaming_partial_hashagg_pushes_before_reading_the_next_morsel() {
             spec: TableScanSpec::new("t", schema.clone()),
         }),
         group_exprs: vec![col("k")],
-        aggr_exprs: vec![count_star().alias("cnt")],
+        aggr_exprs: vec![count_star()],
         default_groups: vec![],
         default_key_positions: vec![],
         mode: HashAggMode::Partial,

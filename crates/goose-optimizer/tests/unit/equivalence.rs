@@ -33,12 +33,12 @@ use goose_ir::properties::LogicalProperties;
 use goose_ir::split_conjunction;
 use goose_optimizer::OptimizerRule;
 use goose_optimizer::test_utils::bindings::slot;
-use goose_optimizer::test_utils::bindings::unalias;
 use goose_optimizer::test_utils::equivalence::*;
 use goose_optimizer::test_utils::filter;
 use goose_optimizer::test_utils::inner_join;
 use goose_optimizer::test_utils::predicate_pushdown::MAX_SUBSTITUTED_PREDICATE_NODES;
 use goose_optimizer::test_utils::project;
+use goose_optimizer::test_utils::project_named;
 use goose_optimizer::test_utils::scan;
 
 #[test]
@@ -54,7 +54,7 @@ fn union_pruning_checks_every_survivor_before_removing_inputs() {
             "s",
             Schema::new(vec![Field::new("v", DataType::Utf8, true)]),
         ))),
-        exprs: vec![goose_ir::cast(col("v"), DataType::Int64).alias("n")],
+        exprs: vec![goose_ir::cast(col("v"), DataType::Int64)],
         schema: schema.clone(),
     };
     for (last, can_prune) in [(fallible, false), (safe.clone(), true)] {
@@ -121,7 +121,7 @@ fn outer_join_batches_exclusions_and_indexes_the_scan_once() {
     const N: usize = 4096;
     let source = LogicalPlan::Project {
         input: Box::new(filter(scan("t", &["a", "k"]), exclusions(N))),
-        exprs: vec![col("a").alias("x"), col("k").alias("x")],
+        exprs: vec![col("a"), col("k")],
         schema: Schema::new(
             ["u", "v"]
                 .map(|q| Field::new("x", DataType::Int64, true).with_qualifier(q))
@@ -258,7 +258,7 @@ fn projected_conjunction_enforcement_reuses_both_proofs_at_each_level() {
     for _ in 0..DEPTH {
         left = LogicalPlan::Project {
             input: Box::new(left),
-            exprs: vec![both.clone().alias("c"), both.clone().alias("d")],
+            exprs: vec![both.clone(), both.clone()],
             schema: schema.clone(),
         };
     }
@@ -324,7 +324,7 @@ fn enforcement_reuses_large_predicates_and_cached_proofs_after_exhaustion() {
     );
 
     // Remapping a second copy of the literal would exceed the byte limit.
-    let projected = project(plan, vec![s.alias("renamed")]);
+    let projected = project_named(plan, vec![(s, "renamed")]);
     let renamed = col_ref(projected.schema_ref().field(0)).eq(lit("a".repeat(1024 * 1024)));
     let mut state = EnforcedState::new();
     assert_eq!(
@@ -374,9 +374,9 @@ fn projected_inequality_reaches_a_fixed_point() {
             Field::new("s", DataType::Utf8, true).with_id(goose_ir::next_column_id()),
         ]),
     ));
-    let q = project(
+    let q = project_named(
         t,
-        vec![goose_ir::try_cast(col("s"), DataType::Int64).alias("x")],
+        vec![(goose_ir::try_cast(col("s"), DataType::Int64), "x")],
     );
     let union = LogicalPlan::Union {
         inputs: vec![q.clone(), q.clone()],
@@ -452,7 +452,7 @@ fn inverted_date_bound_reaches_a_fixed_point() {
         goose_ir::ScalarFunc::DateAdd,
         vec![lit("day"), lit(1i64), d],
     );
-    let q = project(bounded, vec![x.alias("x"), b.clone()]);
+    let q = project_named(bounded, vec![(x, "x"), (b.clone(), "b")]);
     let plan = filter(q, col("x").lt(b));
     crate::assert_converges(&plan);
     let (inferred, changed) = EquivalencePropagation.optimize(plan).unwrap();
@@ -546,9 +546,9 @@ fn narrow_cte_reference_cannot_supply_a_missing_equivalent_slot() {
 #[test]
 fn projected_group_and_union_bounds_reach_matching_keys() {
     let arm = |n: i64| {
-        project(
+        project_named(
             filter(scan("t", &["x"]), col("x").gte(lit(n))),
-            vec![col("x").alias("a")],
+            vec![(col("x"), "a")],
         )
     };
     let schema = arm(1i64).schema();
@@ -771,7 +771,7 @@ fn substitutes_constant_dimension_column_and_drops_constant_group_and_join_keys(
             LogicalPlan::Project { exprs, .. }
                 if exprs
                     .iter()
-                    .any(|e| matches!(unalias(e), Expr::Literal(ScalarValue::Int32(2000)))) =>
+                    .any(|e| matches!(e, Expr::Literal(ScalarValue::Int32(2000)))) =>
             {
                 *saw_const_year = true;
             }
@@ -816,11 +816,11 @@ fn right_deep_left_semi_chain_stays_linear() {
     assert!(!changed);
 
     // Deep uninterrupted Filter chain over a large constant retains only boundary properties.
-    let mut deep_const = project(
+    let mut deep_const = project_named(
         scan("big", &["k"]),
         vec![
-            col("k"),
-            lit(ScalarValue::Utf8("x".repeat(64 << 10))).alias("blob"),
+            (col("k"), "k"),
+            (lit(ScalarValue::Utf8("x".repeat(64 << 10))), "blob"),
         ],
     );
     for i in 0..256_i64 {
@@ -970,7 +970,7 @@ fn right_deep_left_semi_chain_stays_linear() {
     ]);
     let expand = LogicalPlan::Aggregate {
         input: Box::new(exp_input),
-        group_exprs: vec![col("x").alias("k"), col("v")],
+        group_exprs: vec![col("x"), col("v")],
         grouping_sets: vec![
             goose_ir::GroupingSet {
                 id: 0,
@@ -1068,7 +1068,7 @@ fn right_deep_left_semi_chain_stays_linear() {
     // contradiction in EquivalencePropagation.
     let bad_expand = LogicalPlan::Aggregate {
         input: Box::new(LogicalPlan::one_row()),
-        group_exprs: vec![lit(ScalarValue::Float64(f64::NAN)).alias("k")],
+        group_exprs: vec![lit(ScalarValue::Float64(f64::NAN))],
         grouping_sets: vec![goose_ir::GroupingSet {
             id: 0,
             keys: vec![0],
@@ -1095,15 +1095,17 @@ fn right_deep_left_semi_chain_stays_linear() {
             Field::new("s", DataType::Utf8, false),
         ]),
     ));
-    let vr_proj = project(
+    let vr_proj = project_named(
         vr,
         vec![
-            col("c"),
-            Expr::Cast {
-                expr: Box::new(col("s")),
-                data_type: DataType::Int64,
-            }
-            .alias("n"),
+            (col("c"), "c"),
+            (
+                Expr::Cast {
+                    expr: Box::new(col("s")),
+                    data_type: DataType::Int64,
+                },
+                "n",
+            ),
         ],
     );
     let v_a2 = LogicalPlan::TableScan(TableScanSpec::new(
@@ -1157,9 +1159,8 @@ fn right_deep_left_semi_chain_stays_linear() {
             func: goose_ir::ScalarFunc::DateAdd,
             args: vec![lit("day"), lit(1i64), col("d")],
             data_type: DataType::Date32,
-        }
-        .alias("d1");
-        project(cte_ref, vec![plus_one])
+        };
+        project_named(cte_ref, vec![(plus_one, "d1")])
     };
     let dt_b1 = make_dt_branch();
     let dt_union_schema = dt_b1.schema();
@@ -1359,8 +1360,7 @@ fn right_deep_left_semi_chain_stays_linear() {
                 func: goose_ir::ScalarFunc::Trim,
                 args: vec![col("s")],
                 data_type: DataType::Utf8,
-            }
-            .alias("z"),
+            },
         ],
         schema: Schema::new(vec![
             Field::new("x", DataType::Int64, true),
@@ -1474,14 +1474,11 @@ fn right_deep_left_semi_chain_stays_linear() {
                 .gte(lit(ScalarValue::Date32(0)))
                 .and(col_ref(&dt_d).lt(lit(ScalarValue::Date32(3)))),
         )),
-        exprs: vec![
-            Expr::ScalarFunction {
-                func: goose_ir::ScalarFunc::DateAdd,
-                args: vec![lit("day"), lit(1i64), col_ref(&dt_d)],
-                data_type: DataType::Date32,
-            }
-            .alias("x"),
-        ],
+        exprs: vec![Expr::ScalarFunction {
+            func: goose_ir::ScalarFunc::DateAdd,
+            args: vec![lit("day"), lit(1i64), col_ref(&dt_d)],
+            data_type: DataType::Date32,
+        }],
         schema: Schema::new(vec![dt_x.clone()]),
     };
     let dt_r = LogicalPlan::TableScan(TableScanSpec::new(
@@ -1551,13 +1548,10 @@ fn right_deep_left_semi_chain_stays_linear() {
                 negated: false,
             },
         )),
-        exprs: vec![
-            Expr::Cast {
-                expr: Box::new(col_ref(&b32_field)),
-                data_type: DataType::Int64,
-            }
-            .alias("b64"),
-        ],
+        exprs: vec![Expr::Cast {
+            expr: Box::new(col_ref(&b32_field)),
+            data_type: DataType::Int64,
+        }],
         schema: Schema::new(vec![b64_field.clone()]),
     };
     let l_in2 = filter(l_scan.clone(), weaker_in(l_scan.schema_ref().field(0)));
@@ -1640,7 +1634,7 @@ fn right_deep_left_semi_chain_stays_linear() {
         };
         let proj_x = LogicalPlan::Project {
             input: Box::new(filtered_ref),
-            exprs: vec![date_add_expr.alias("x"), col_ref(&b_field)],
+            exprs: vec![date_add_expr, col_ref(&b_field)],
             schema: Schema::new(vec![x_field.clone(), b_field.clone()]),
         };
         let inner_with = LogicalPlan::WithCtes {
@@ -1748,7 +1742,7 @@ fn round24_exact_domain_convergence_and_complexity_regressions() {
     };
     let r_proj = LogicalPlan::Project {
         input: Box::new(filter(r_scan, cast_b32.clone().gt(lit(5i64)))),
-        exprs: vec![cast_b32.alias("v")],
+        exprs: vec![cast_b32],
         schema: Schema::new(vec![Field::new("v", DataType::Int64, true)]),
     };
     let l_filt = filter(l_scan, col_typed(None, "a", DataType::Int64).gt(lit(5i64)));
@@ -1875,7 +1869,7 @@ fn round24_exact_domain_convergence_and_complexity_regressions() {
         },
     );
     let dup_exprs: Vec<Expr> = (0..1000)
-        .map(|i| col_typed(None, "x", DataType::Int64).alias(format!("c{i}")))
+        .map(|_| col_typed(None, "x", DataType::Int64))
         .collect();
     let dup_fields: Vec<Field> = (0..1000)
         .map(|i| Field::new(format!("c{i}"), DataType::Int64, true))
@@ -1998,18 +1992,15 @@ fn round24_exact_domain_convergence_and_complexity_regressions() {
     );
     let r_cast = LogicalPlan::Project {
         input: Box::new(r_cast_src),
-        exprs: vec![
-            Expr::Cast {
-                expr: Box::new(col_typed(None, "b32", DataType::Int32)),
-                data_type: DataType::Int64,
-            }
-            .alias("b64"),
-        ],
+        exprs: vec![Expr::Cast {
+            expr: Box::new(col_typed(None, "b32", DataType::Int32)),
+            data_type: DataType::Int64,
+        }],
         schema: Schema::new(vec![Field::new("b64", DataType::Int64, true)]),
     };
     let r_reproj = LogicalPlan::Project {
         input: Box::new(r_cast),
-        exprs: vec![col_typed(None, "b64", DataType::Int64).alias("v")],
+        exprs: vec![col_typed(None, "b64", DataType::Int64)],
         schema: Schema::new(vec![Field::new("v", DataType::Int64, true)]),
     };
     let l_odd64 = filter(
@@ -2052,7 +2043,7 @@ fn round24_exact_domain_convergence_and_complexity_regressions() {
     let alias_proj = LogicalPlan::Project {
         input: Box::new(i32_not_in),
         exprs: (0..1000)
-            .map(|i| col_typed(None, "x32", DataType::Int32).alias(format!("a{i}")))
+            .map(|_| col_typed(None, "x32", DataType::Int32))
             .collect(),
         schema: Schema::new(
             (0..1000)
@@ -2063,12 +2054,9 @@ fn round24_exact_domain_convergence_and_complexity_regressions() {
     let widen_proj = LogicalPlan::Project {
         input: Box::new(alias_proj),
         exprs: (0..1000)
-            .map(|i| {
-                Expr::Cast {
-                    expr: Box::new(col_typed(None, format!("a{i}"), DataType::Int32)),
-                    data_type: DataType::Int64,
-                }
-                .alias(format!("w{i}"))
+            .map(|i| Expr::Cast {
+                expr: Box::new(col_typed(None, format!("a{i}"), DataType::Int32)),
+                data_type: DataType::Int64,
             })
             .collect(),
         schema: Schema::new(
@@ -2235,7 +2223,7 @@ fn round24_exact_domain_convergence_and_complexity_regressions() {
     let alt_aliases = LogicalPlan::Project {
         input: Box::new(alt_src),
         exprs: (0..100)
-            .map(|i| col_typed(None, "x", DataType::Int64).alias(format!("c{i}")))
+            .map(|_| col_typed(None, "x", DataType::Int64))
             .collect(),
         schema: Schema::new(
             (0..100)

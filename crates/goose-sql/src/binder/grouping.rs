@@ -25,6 +25,7 @@ use goose_ir::lit;
 use goose_ir::next_column_id;
 
 use super::SqlBinder;
+use super::expr::NamedExpr;
 use super::expr::SelectAliases;
 use super::expr::object_name_str;
 use super::scope::BindScope;
@@ -73,17 +74,10 @@ fn product(left: Sets, right: Sets) -> exn::Result<Sets, SqlError> {
     Ok(out)
 }
 
-fn unaliased(expr: &Expr) -> &Expr {
-    match expr {
-        Expr::Alias { expr, .. } => expr,
-        _ => expr,
-    }
-}
-
 struct SetBuilder<'a, 'b> {
     binder: &'a SqlBinder<'b>,
     scope: &'a BindScope,
-    projections: &'a [Expr],
+    projections: &'a [NamedExpr],
     aliases: &'a SelectAliases,
     exprs: Vec<Expr>,
     extended: bool,
@@ -210,7 +204,7 @@ impl SetBuilder<'_, '_> {
                 .ok_or_else(|| {
                     SqlError::invalid_sql("GROUP BY ordinal is outside the SELECT list")
                 })?;
-            unaliased(p).clone()
+            p.expr.clone()
         } else {
             self.binder
                 .bind_expr_with_aliases(e, self.scope, self.aliases)?
@@ -239,12 +233,12 @@ impl Grouping {
         group_by: &GroupByExpr,
         scope: &BindScope,
         input: &Schema,
-        projections: &[Expr],
+        projections: &[NamedExpr],
         aliases: &SelectAliases,
     ) -> exn::Result<Self, SqlError> {
         let GroupByExpr::Expressions(items) = group_by else {
             let mut exprs = Vec::new();
-            for expr in projections.iter().map(unaliased) {
+            for expr in projections.iter().map(|p| &p.expr) {
                 if !expr.contains_aggregate()
                     && !expr.contains_window()
                     && !expr.contains_grouping()

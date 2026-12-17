@@ -87,7 +87,6 @@ pub use expr::BinaryOp;
 pub use expr::Expr;
 pub use expr::ScalarFunc;
 pub use expr::UnaryOp;
-pub use expr::alias;
 pub use expr::avg;
 pub use expr::binary;
 pub use expr::cast;

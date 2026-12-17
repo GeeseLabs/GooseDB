@@ -45,7 +45,7 @@ fn row_count_projection_is_stable_and_drops_the_scan_payload() {
     let LogicalPlan::Project { input, exprs, .. } = &pruned else {
         panic!()
     };
-    assert_eq!(*exprs, vec![goose_ir::lit(true).alias("__const")]);
+    assert_eq!(*exprs, vec![goose_ir::lit(true)]);
     let LogicalPlan::TableScan(scan) = input.as_ref() else {
         panic!()
     };

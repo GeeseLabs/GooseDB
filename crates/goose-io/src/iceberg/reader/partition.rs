@@ -282,7 +282,6 @@ impl<'a> PartitionPruner<'a> {
             return true;
         }
         match filter {
-            Expr::Alias { expr, .. } => self.prunes_filter(expr, remaining - 1),
             Expr::BinaryExpr {
                 left,
                 op: BinaryOp::And,

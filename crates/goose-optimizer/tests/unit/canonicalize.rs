@@ -32,7 +32,6 @@ use goose_optimizer::test_utils::canonicalize::Canonicalize;
 use goose_optimizer::test_utils::canonicalize::canonicalize_expr;
 use goose_optimizer::test_utils::filter;
 use goose_optimizer::test_utils::join;
-use goose_optimizer::test_utils::project;
 use goose_optimizer::test_utils::scan;
 use goose_optimizer::verify::verify_canonical;
 
@@ -491,12 +490,12 @@ fn plan_canonicalization_and_verify_canonical_detect_every_violation() {
         BinaryOp::Sub,
         lit(5i64),
     );
-    let plan = project(bounded_filter, vec![expr.alias("v")]);
+    let plan = goose_optimizer::test_utils::project_named(bounded_filter, vec![(expr, "v")]);
     let out = canon_and_verify_plan(plan);
     let LogicalPlan::Project { exprs, .. } = &out else {
         panic!("expected Project");
     };
-    assert_eq!(exprs[0], binary(a2, BinaryOp::Add, lit(5i64)).alias("v"));
+    assert_eq!(exprs[0], binary(a2, BinaryOp::Add, lit(5i64)));
 }
 
 #[test]

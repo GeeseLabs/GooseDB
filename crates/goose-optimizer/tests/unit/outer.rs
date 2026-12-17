@@ -487,7 +487,7 @@ fn shared_display_names_bind_by_id_through_alias_and_residual() {
     ]);
     let projected = LogicalPlan::Project {
         input: Box::new(ab),
-        exprs: vec![bk.clone().alias("payload"), ak.clone().alias("key")],
+        exprs: vec![bk.clone(), ak.clone()],
         schema: renamed,
     };
     let inner = |filter| {

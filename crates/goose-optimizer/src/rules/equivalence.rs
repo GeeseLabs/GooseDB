@@ -57,7 +57,6 @@ use super::bindings::positional_key;
 use super::bindings::resolved_col_ref;
 use super::bindings::same_physical_expr;
 use super::bindings::slot;
-use super::bindings::unalias;
 use super::offset;
 use super::predicate_pushdown::MAX_PROJECTED_PREDICATE_BYTES;
 use super::predicate_pushdown::MAX_SUBSTITUTED_PREDICATE_NODES;
@@ -1088,7 +1087,7 @@ fn constraints(plan: &LogicalPlan, key: usize, bare_only: bool) -> Vec<Expr> {
             if bare_only && !bare_resolves(schema, key) {
                 return out;
             }
-            if let Some(expr) = exprs.get(key).map(unalias)
+            if let Some(expr) = exprs.get(key)
                 && let Some(target) = resolved_col_ref(schema, key)
             {
                 let target_field = schema.field(key);
@@ -1303,7 +1302,7 @@ pub(crate) fn derive_direct_consts(
                 if !is_substitutable_eq_type(&target.data_type) {
                     continue;
                 }
-                match unalias(expr) {
+                match expr {
                     Expr::Literal(val) if !val.is_null() && val.data_type() == target.data_type => {
                         out.insert(i, val.clone());
                     }
@@ -1616,11 +1615,7 @@ fn apply_constant_rewrites(
                     && res.data.data_type(in_schema).ok().as_ref() == Some(&field.data_type)
                 {
                     changed = true;
-                    *expr = if res.data.output_name() == field.name {
-                        res.data
-                    } else {
-                        res.data.alias(&field.name)
-                    };
+                    *expr = res.data;
                 } else {
                     *expr = orig;
                 }
@@ -1646,8 +1641,8 @@ fn apply_constant_rewrites(
                     .filter(|v| {
                         v.data_type() == schema.field(i).data_type
                             && (allow_ineq
-                                || matches!(unalias(g), Expr::Literal(lv) if lv == v)
-                                || resolved_slot(unalias(g), in_schema)
+                                || matches!(g, Expr::Literal(lv) if lv == v)
+                                || resolved_slot(g, in_schema)
                                     .is_some_and(|s| in_direct.get(s) == Some(v)))
                     });
                 if c.is_some() {
@@ -1669,11 +1664,7 @@ fn apply_constant_rewrites(
                     let orig_f = orig_schema.field(i);
                     if let Some(val) = c {
                         let e = lit(val);
-                        proj_exprs[i] = if e.output_name() == orig_f.name {
-                            e
-                        } else {
-                            e.alias(&orig_f.name)
-                        };
+                        proj_exprs[i] = e;
                     } else {
                         kept_groups.push(g);
                         kept_fields.push(orig_f.clone());
@@ -1969,8 +1960,7 @@ fn leading_column_slot(mut expr: &Expr, schema: &Schema) -> Option<usize> {
     loop {
         match expr {
             Expr::Column { .. } => return slot(expr, schema),
-            Expr::Alias { expr: inner, .. }
-            | Expr::UnaryExpr { expr: inner, .. }
+            Expr::UnaryExpr { expr: inner, .. }
             | Expr::IsNull(inner)
             | Expr::IsNotNull(inner)
             | Expr::InList { expr: inner, .. }
@@ -2039,12 +2029,7 @@ fn filter_matches_narrowed_join(
             input: inner,
             exprs,
             ..
-        } if exprs
-            .iter()
-            .all(|e| matches!(unalias(e), Expr::Column { .. })) =>
-        {
-            inner.as_ref()
-        }
+        } if exprs.iter().all(|e| matches!(e, Expr::Column { .. })) => inner.as_ref(),
         other => other,
     };
     let LogicalPlan::Join {
@@ -2066,7 +2051,7 @@ fn filter_matches_narrowed_join(
         {
             let child_schema = child.schema_ref();
             for (expr, field) in exprs.iter().zip(&proj_schema.fields) {
-                let inner = unalias(expr);
+                let inner = expr;
                 let id = field.column_id();
                 if id.is_bound()
                     && !matches!(inner, Expr::Column { .. })
@@ -2492,7 +2477,7 @@ fn check_enforced(
                 if !grouping_sets.is_empty() && !grouping_sets.iter().all(|s| s.keys.contains(&i)) {
                     return None;
                 }
-                group_exprs.get(i).map(unalias)
+                group_exprs.get(i)
             };
             match state.substitute(pred, replacement) {
                 Ok(mapped) => mapped_enforced(input, mapped, scope, state),
@@ -2504,7 +2489,7 @@ fn check_enforced(
             exprs,
             schema,
         } => {
-            let replacement = |c: &Expr| exprs.get(slot(c, schema)?).map(unalias);
+            let replacement = |c: &Expr| exprs.get(slot(c, schema)?);
             let direct = match state.substitute(pred, replacement) {
                 Ok(mapped) => mapped_enforced(input, mapped, scope, state),
                 Err(result) => result,
@@ -3166,8 +3151,7 @@ fn derive_enforced_state(
                 src.len() == out_schema.len()
                     && group_exprs.iter().zip(&out_schema.fields).enumerate().all(
                         |(i, (expr, of))| {
-                            slot(unalias(expr), src) == Some(i)
-                                && src.field(i).data_type == of.data_type
+                            slot(expr, src) == Some(i) && src.field(i).data_type == of.data_type
                         },
                     )
             }) =>
@@ -3187,7 +3171,7 @@ fn derive_enforced_state(
             let src_schema = child_schemas.first().map(Arc::as_ref);
             let mut mapped_src = Vec::with_capacity(exprs.len());
             for (idx, expr) in exprs.iter().enumerate() {
-                let inner = unalias(expr);
+                let inner = expr;
                 let out_field = out_schema.fields.get(idx);
                 let mapping = if matches!(inner, Expr::Column { .. })
                     && let Some(src) = src_schema.and_then(|s| slot(inner, s))
@@ -3200,7 +3184,7 @@ fn derive_enforced_state(
                     expr: cast_in,
                     data_type: cast_dt,
                 } = inner
-                    && let inner_col = unalias(cast_in)
+                    && let inner_col = &**cast_in
                     && matches!(inner_col, Expr::Column { .. })
                     && let Some(src) = src_schema.and_then(|s| slot(inner_col, s))
                     && let Some((sf, of)) =

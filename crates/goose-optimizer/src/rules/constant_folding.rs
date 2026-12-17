@@ -113,7 +113,7 @@ impl OptimizerRule for ConstantFolding {
                         &node,
                         LogicalPlan::Project { exprs, .. }
                             if exprs.iter().all(|e| matches!(
-                                super::bindings::unalias(e),
+                                e,
                                 Expr::Column { .. } | Expr::Literal(_)
                             ))
                     )
@@ -121,7 +121,7 @@ impl OptimizerRule for ConstantFolding {
                         &node,
                         LogicalPlan::Sort { exprs, .. }
                             if exprs.iter().all(|s| matches!(
-                                super::bindings::unalias(&s.expr),
+                                &s.expr,
                                 Expr::Column { .. } | Expr::Literal(_)
                             ))
                     );

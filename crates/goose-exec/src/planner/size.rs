@@ -1100,12 +1100,6 @@ impl<'a> IntBoundLookup<'a> {
             (Some((a, b)), Some((c, d))) => Some((a.max(c), b.min(d))),
             (a, b) => a.or(b),
         };
-        let peel_alias = |mut e: &'a Expr| {
-            while let Expr::Alias { expr, .. } = e {
-                e = expr;
-            }
-            e
-        };
         match plan {
             LogicalPlan::Values { rows, schema } => {
                 let ty = &schema.fields.get(slot)?.data_type;
@@ -1145,7 +1139,7 @@ impl<'a> IntBoundLookup<'a> {
                 let mut restriction: Option<(i128, i128)> = None;
                 let mut stack = vec![predicate];
                 while let Some(e) = stack.pop() {
-                    match peel_alias(e) {
+                    match e {
                         Expr::BinaryExpr {
                             left,
                             op: BinaryOp::And,
@@ -1170,7 +1164,7 @@ impl<'a> IntBoundLookup<'a> {
                 intersect(self.column_inner(input, slot, ctes), restriction)
             }
             LogicalPlan::Project { input, exprs, .. } => {
-                let expr = peel_alias(exprs.get(slot)?);
+                let expr = exprs.get(slot)?;
                 let input_schema = input.schema_ref();
                 if matches!(expr, Expr::Column { .. })
                     && let Some(i) =
@@ -1193,7 +1187,7 @@ impl<'a> IntBoundLookup<'a> {
                     return self.expr_bound(expr, input, ctes);
                 }
                 let Expr::Aggregate { func, args, .. } =
-                    peel_alias(aggr_exprs.get(slot - group_exprs.len())?)
+                    aggr_exprs.get(slot - group_exprs.len())?
                 else {
                     return None;
                 };

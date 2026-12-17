@@ -363,10 +363,6 @@ pub fn prepare_scalar_expr(expr: &Expr, schema: &Schema) -> exn::Result<Expr, Ex
             }
             Ok(Expr::Literal(value.clone()))
         }
-        Expr::Alias { expr, name } => Ok(Expr::Alias {
-            expr: Box::new(prepare_scalar_expr(expr, schema)?),
-            name: name.clone(),
-        }),
         Expr::Try(inner) => {
             // `prepare_scalar_expr` already rejects every non-scalar construct and UNNEST;
             // keep the checked inner tree intact without re-running `type_check_expr`.

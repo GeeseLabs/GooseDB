@@ -102,10 +102,6 @@ pub enum UntypedExpr {
         data_type: DataType,
     },
     Try(Box<UntypedExpr>),
-    Alias {
-        expr: Box<UntypedExpr>,
-        name: String,
-    },
     Aggregate {
         func: AggFunc,
         args: Vec<UntypedExpr>,
@@ -134,9 +130,6 @@ pub enum UntypedExpr {
         expr: Box<UntypedExpr>,
         list: Vec<UntypedExpr>,
         negated: bool,
-    },
-    Wildcard {
-        qualifier: Option<String>,
     },
 }
 
@@ -291,10 +284,6 @@ impl From<Expr> for UntypedExpr {
                 data_type: std::mem::replace(data_type, DataType::Null),
             },
             Expr::Try(expr) => UntypedExpr::Try(Box::new(UntypedExpr::from(expr.take()))),
-            Expr::Alias { expr, name } => UntypedExpr::Alias {
-                expr: Box::new(UntypedExpr::from(expr.take())),
-                name: std::mem::take(name),
-            },
             Expr::Aggregate {
                 func,
                 args,
@@ -368,9 +357,6 @@ impl From<Expr> for UntypedExpr {
                     .map(UntypedExpr::from)
                     .collect(),
                 negated: *negated,
-            },
-            Expr::Wildcard { qualifier } => UntypedExpr::Wildcard {
-                qualifier: qualifier.take(),
             },
         }
     }

@@ -59,7 +59,7 @@ fn project(expr: Expr) -> LogicalPlan {
     let field = Field::new("x", expr.get_type(), true);
     LogicalPlan::Project {
         input: Box::new(scan()),
-        exprs: vec![expr.alias("x")],
+        exprs: vec![expr],
         schema: Schema::new(vec![field]),
     }
 }

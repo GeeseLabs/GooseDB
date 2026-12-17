@@ -70,7 +70,6 @@ use super::bindings::same_physical_expr;
 use super::bindings::scan_schema;
 use super::bindings::slot;
 use super::bindings::total;
-use super::bindings::unalias;
 use crate::OptimizerRule;
 use crate::SUBTREE_CANONICALIZE;
 
@@ -238,13 +237,13 @@ fn canonicalize_plan_node_lazy(
         LogicalPlan::Project { exprs, .. }
             if exprs
                 .iter()
-                .all(|e| matches!(unalias(e), Expr::Column { .. } | Expr::Literal(_)))
+                .all(|e| matches!(e, Expr::Column { .. } | Expr::Literal(_)))
     ) || matches!(
         &node,
         LogicalPlan::Sort { exprs, .. }
             if exprs
                 .iter()
-                .all(|s| matches!(unalias(&s.expr), Expr::Column { .. } | Expr::Literal(_)))
+                .all(|s| matches!(&s.expr, Expr::Column { .. } | Expr::Literal(_)))
     );
 
     if !skip_exprs {
@@ -1315,7 +1314,6 @@ fn expr_definitely_not_null(expr: &Expr, schema: &Schema) -> bool {
     match expr {
         Expr::Literal(v) => !v.is_null(),
         Expr::Column { .. } => slot(expr, schema).is_some_and(|i| !schema.field(i).nullable),
-        Expr::Alias { expr, .. } => expr_definitely_not_null(expr, schema),
         _ => false,
     }
 }
@@ -1397,7 +1395,6 @@ pub(crate) fn is_reorder_safe(expr: &Expr, schema: &Schema) -> bool {
                     | Expr::WindowFunction(_)
                     | Expr::Aggregate { .. }
                     | Expr::Grouping(_)
-                    | Expr::Wildcard { .. }
                     | Expr::ScalarFunction {
                         func: ScalarFunc::Unnest,
                         ..
@@ -1435,12 +1432,10 @@ fn expr_kind_rank(e: &Expr) -> u8 {
         Expr::Aggregate { .. } => 13,
         Expr::WindowFunction(_) => 14,
         Expr::Grouping(_) => 15,
-        Expr::Alias { .. } => 16,
-        Expr::ScalarSubquery(_) => 17,
-        Expr::Exists { .. } => 18,
-        Expr::InSubquery { .. } => 19,
-        Expr::Wildcard { .. } => 20,
-        Expr::Literal(_) => 21,
+        Expr::ScalarSubquery(_) => 16,
+        Expr::Exists { .. } => 17,
+        Expr::InSubquery { .. } => 18,
+        Expr::Literal(_) => 19,
     }
 }
 
@@ -1677,11 +1672,7 @@ fn cmp_expr_by(a: &Expr, b: &Expr, slot_of: &impl Fn(&Expr) -> Option<usize>) ->
             .cmp(fb.name())
             .then_with(|| ta.cmp(tb))
             .then_with(|| cmp_expr_slices_by(aa, ab, slot_of)),
-        (Expr::Alias { expr: ea, name: na }, Expr::Alias { expr: eb, name: nb }) => {
-            na.cmp(nb).then_with(|| cmp_expr_by(ea, eb, slot_of))
-        }
         (Expr::Grouping(aa), Expr::Grouping(ab)) => cmp_expr_slices_by(aa, ab, slot_of),
-        (Expr::Wildcard { qualifier: qa }, Expr::Wildcard { qualifier: qb }) => qa.cmp(qb),
         _ => a.to_string().cmp(&b.to_string()),
     }
 }
@@ -1855,7 +1846,6 @@ fn check_expr_canonical_node(
         | Expr::Try(inner)
         | Expr::IsNull(inner)
         | Expr::IsNotNull(inner)
-        | Expr::Alias { expr: inner, .. }
         | Expr::InSubquery { expr: inner, .. } => {
             check_expr_canonical_node(inner, schema, index, None)
         }
@@ -1917,8 +1907,7 @@ fn check_expr_canonical_node(
         | Expr::OuterColumn { .. }
         | Expr::Literal(_)
         | Expr::ScalarSubquery(_)
-        | Expr::Exists { .. }
-        | Expr::Wildcard { .. } => None,
+        | Expr::Exists { .. } => None,
     }
 }
 

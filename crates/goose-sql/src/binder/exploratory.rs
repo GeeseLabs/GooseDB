@@ -66,7 +66,7 @@ impl DynamicPivot {
         };
         let input = LogicalPlan::Project {
             input: Box::new(input),
-            exprs: vec![self.on.clone().alias(&field.name)],
+            exprs: vec![self.on.clone()],
             schema: Schema::new(vec![field.clone()]),
         };
         let input = LogicalPlan::Sort {
@@ -109,7 +109,7 @@ impl DynamicPivot {
         aggregate_plan(
             self.input,
             self.groups,
-            vec![self.aggregate.alias("pivot_value")],
+            vec![(self.aggregate, "pivot_value".to_owned())],
         )
     }
 
@@ -156,7 +156,7 @@ impl DynamicPivot {
                     binary(*prior, BinaryOp::And, predicate)
                 })));
             }
-            outputs.push(expr.alias(name));
+            outputs.push((expr, name));
         }
         aggregate_plan(self.input, self.groups, outputs)
     }
@@ -165,19 +165,26 @@ impl DynamicPivot {
 fn aggregate_plan(
     input: LogicalPlan,
     groups: Vec<Expr>,
-    aggregates: Vec<Expr>,
+    aggregates: Vec<(Expr, String)>,
 ) -> exn::Result<LogicalPlan, SqlError> {
     let input_schema = input.schema();
     let mut fields = Vec::new();
-    for expr in groups.iter().chain(&aggregates) {
+    for expr in &groups {
         let field = expr.to_field(&input_schema).map_err(SqlError::from)?;
         fields.push(field.with_id(next_column_id()));
+    }
+    let mut aggr_exprs = Vec::with_capacity(aggregates.len());
+    for (expr, name) in aggregates {
+        let mut field = expr.to_field(&input_schema).map_err(SqlError::from)?;
+        field.name = name;
+        fields.push(field.with_id(next_column_id()));
+        aggr_exprs.push(expr);
     }
     Ok(LogicalPlan::Aggregate {
         input: Box::new(input),
         group_exprs: groups,
         grouping_sets: Vec::new(),
-        aggr_exprs: aggregates,
+        aggr_exprs,
         default_groups: vec![],
         schema: Schema::new(fields),
     })
@@ -451,8 +458,8 @@ impl SqlBinder<'_> {
         fields.extend([name.clone(), value.clone()]);
         let expanded = if expressions.len() == 1 {
             let (label, expr) = expressions.into_iter().next().expect("non-empty unpivot");
-            exprs.push(lit(label).alias(&name.name));
-            exprs.push(goose_function::check::coerce_to(expr, &ty).alias(&value.name));
+            exprs.push(lit(label));
+            exprs.push(goose_function::check::coerce_to(expr, &ty));
             LogicalPlan::Project {
                 input: Box::new(input),
                 exprs,
@@ -499,15 +506,13 @@ impl SqlBinder<'_> {
                 when_then: label_cases,
                 else_expr: Some(Box::new(lit(last_label))),
                 data_type: DataType::Utf8,
-            }
-            .alias(&name.name);
+            };
             let value_expr = Expr::Case {
                 operand: Some(Box::new(idx_col)),
                 when_then: value_cases,
                 else_expr: Some(Box::new(last_value)),
                 data_type: ty,
-            }
-            .alias(&value.name);
+            };
             exprs.push(name_expr);
             exprs.push(value_expr);
             LogicalPlan::Project {
@@ -540,17 +545,18 @@ fn validate_exploratory_key(expr: &Expr) -> exn::Result<(), SqlError> {
     Ok(())
 }
 
-fn summary_agg(func: AggFunc, args: Vec<Expr>, data_type: DataType, label: &str) -> Expr {
-    Expr::Aggregate {
-        func,
-        args,
-
-        order_by: Vec::new(),
-        distinct: false,
-        filter: None,
-        data_type,
-    }
-    .alias(label)
+fn summary_agg(func: AggFunc, args: Vec<Expr>, data_type: DataType, label: &str) -> (Expr, String) {
+    (
+        Expr::Aggregate {
+            func,
+            args,
+            order_by: Vec::new(),
+            distinct: false,
+            filter: None,
+            data_type,
+        },
+        label.to_owned(),
+    )
 }
 
 fn summarize(input: LogicalPlan) -> exn::Result<LogicalPlan, SqlError> {
@@ -660,11 +666,6 @@ fn summarize(input: LogicalPlan) -> exn::Result<LogicalPlan, SqlError> {
             }
         }));
         exprs.extend([count, percent]);
-        let exprs = exprs
-            .into_iter()
-            .zip(&schema.fields)
-            .map(|(e, f)| e.alias(&f.name))
-            .collect();
         inputs.push(LogicalPlan::Project {
             input: Box::new(LogicalPlan::CteRef {
                 id,

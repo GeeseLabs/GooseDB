@@ -190,7 +190,6 @@ pub fn fold_equalities(expr: Expr, schema: &Schema) -> Transformed<Expr> {
             && match &result.data {
                 Expr::Column { .. }
                 | Expr::Literal(_)
-                | Expr::Alias { .. }
                 | Expr::IsNull(_)
                 | Expr::IsNotNull(_)
                 | Expr::TryCast { .. }

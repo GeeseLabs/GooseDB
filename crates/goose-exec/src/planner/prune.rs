@@ -21,10 +21,7 @@ pub(super) fn inline_projection(expr: Expr, schema: &Schema, columns: &[Expr]) -
     goose_ir::transform_expr_up_opt(expr, &mut |node| {
         if matches!(node, Expr::Column { .. }) {
             let slot = goose_ir::properties::column_slot(&node, schema)?;
-            let replacement = match columns.get(slot)? {
-                Expr::Alias { expr, .. } => expr.as_ref(),
-                expr => expr,
-            };
+            let replacement = columns.get(slot)?;
             Some(goose_ir::Transformed::yes(replacement.clone()))
         } else {
             Some(goose_ir::Transformed::no(node))
@@ -284,15 +281,7 @@ pub fn restore_cte_layouts(plan: &mut PhysicalPlan, layouts: &HashMap<u64, Resto
                     remap_cte_partitioning(partitioning, &local, shared, Some(&slots));
                     let exprs = slots
                         .into_iter()
-                        .zip(&local.fields)
-                        .map(|(slot, field)| {
-                            let src = col_ref(shared.field(slot));
-                            if src.output_name() == field.name {
-                                src
-                            } else {
-                                src.alias(&field.name)
-                            }
-                        })
+                        .map(|slot| col_ref(shared.field(slot)))
                         .collect();
                     *plan = PhysicalPlan::Project {
                         input: Box::new(plan.take()),

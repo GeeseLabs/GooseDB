@@ -523,10 +523,7 @@ impl<'a> PhysicalPlanner<'a> {
                 schema,
             } => {
                 let mapped = remap_preference(preferred, schema, |i| {
-                    let expr = match &exprs[i] {
-                        Expr::Alias { expr, .. } => expr.as_ref(),
-                        other => other,
-                    };
+                    let expr = &exprs[i];
                     matches!(expr, Expr::Column { .. }).then(|| expr.clone())
                 });
                 let inp = self.plan_with_preference(input, num_workers, sizes, &mapped)?;
@@ -824,7 +821,6 @@ impl<'a> PhysicalPlanner<'a> {
             let mut ok = true;
             let normalized =
                 goose_ir::transform_expr_up_infallible(expr.clone(), &mut |node| match &node {
-                    Expr::Alias { expr, .. } => goose_ir::Transformed::yes((**expr).clone()),
                     Expr::Column {
                         id,
                         qualifier,
@@ -958,10 +954,7 @@ impl PhysicalPlanner<'_> {
                     }
                     let map_col = |e: &Expr| {
                         let slot = goose_ir::properties::column_slot(e, schema)?;
-                        let mapped = match exprs.get(slot)? {
-                            Expr::Alias { expr, .. } => expr.as_ref(),
-                            other => other,
-                        };
+                        let mapped = exprs.get(slot)?;
                         Some(mapped.clone())
                     };
                     let Some(next_part) = part_exprs
@@ -1144,10 +1137,7 @@ fn resolve_cte_key_slot(mut plan: &LogicalPlan, cte_id: u64, expr: &Expr) -> Opt
                 schema,
             } => {
                 let slot = goose_ir::properties::column_slot(&current, schema)?;
-                let mapped = match exprs.get(slot)? {
-                    Expr::Alias { expr, .. } => expr.as_ref(),
-                    other => other,
-                };
+                let mapped = exprs.get(slot)?;
                 if !matches!(mapped, Expr::Column { .. }) {
                     return None;
                 }

@@ -54,7 +54,6 @@ use goose_ir::stats::estimate_predicate_selectivity;
 
 use super::bindings::column_id;
 use super::bindings::substitute_by_id;
-use super::bindings::unalias;
 use crate::OptimizerRule;
 use crate::cardinality::CardinalityEstimate;
 
@@ -523,7 +522,7 @@ pub(crate) fn estimated_leaf_layout(
             let mut out_slots = Vec::with_capacity(in_slots.len());
             for in_slot in in_slots {
                 let out_pos = exprs.iter().enumerate().position(|(out_idx, expr)| {
-                    goose_ir::properties::column_slot(unalias(expr), &in_schema) == Some(in_slot)
+                    goose_ir::properties::column_slot(expr, &in_schema) == Some(in_slot)
                         && schema.field(out_idx).data_type == in_schema.field(in_slot).data_type
                 })?;
                 out_slots.push(out_pos);
@@ -925,7 +924,7 @@ fn trivial_project_map(
         if !id.is_bound() {
             return None;
         }
-        let in_idx = goose_ir::properties::column_slot(unalias(expr), input_schema)?;
+        let in_idx = goose_ir::properties::column_slot(expr, input_schema)?;
         let target = col_ref(input_schema.field(in_idx));
         if map.insert(id, target).is_some() {
             return None;
@@ -1558,7 +1557,7 @@ fn is_narrowing_identity_project(exprs: &[Expr], schema: &Schema, input_schema: 
     exprs.iter().zip(&schema.fields).all(|(expr, field)| {
         let id = field.column_id();
         id.is_bound()
-            && matches!(unalias(expr), Expr::Column { id: cid, .. } if *cid == id)
+            && matches!(expr, Expr::Column { id: cid, .. } if *cid == id)
             && input_schema.fields.iter().any(|f| f.id == Some(id))
     })
 }
@@ -1683,7 +1682,7 @@ fn same_join_structure_root(
         } if exprs.len() == schema.len()
             && exprs.iter().zip(&schema.fields).all(|(expr, field)| {
                 let id = field.column_id();
-                id.is_bound() && matches!(unalias(expr), Expr::Column { id: cid, .. } if *cid == id)
+                id.is_bound() && matches!(expr, Expr::Column { id: cid, .. } if *cid == id)
             }) =>
         {
             input.as_ref()
@@ -2027,15 +2026,10 @@ fn region_candidate(
             .fields
             .iter()
             .map(|f| {
-                let base = root_remap
+                root_remap
                     .get(&f.column_id())
                     .cloned()
-                    .unwrap_or_else(|| col_ref(f));
-                if base.output_name() == f.name {
-                    base
-                } else {
-                    base.alias(&f.name)
-                }
+                    .unwrap_or_else(|| col_ref(f))
             })
             .collect();
         LogicalPlan::Project {
@@ -2463,7 +2457,7 @@ impl PairPricing {
 }
 
 pub(crate) fn bare_column_id(expr: &Expr) -> Option<ColumnId> {
-    column_id(unalias(expr))
+    column_id(expr)
 }
 
 /// Returns `true` when `set` contains an alternative path between `pf.left_leaf` and

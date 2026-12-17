@@ -157,11 +157,7 @@ fn fragment(case: &Case, mut inputs: Vec<P>) -> P {
         },
         Operator::Project => P::Project {
             input,
-            exprs: schema
-                .fields
-                .iter()
-                .map(|f| col(&f.name).alias(format!("p{}", f.name)))
-                .collect(),
+            exprs: schema.fields.iter().map(|f| col(&f.name)).collect(),
             schema: Schema::new(
                 schema
                     .fields

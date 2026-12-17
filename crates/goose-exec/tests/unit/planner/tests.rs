@@ -1340,7 +1340,7 @@ fn window_preference_maps_aliases_and_assigns_explicit_default_owners_over_tcp()
                     let projected = fields(&["v", "bucket"]);
                     let proj = L::Project {
                         input: Box::new(agg),
-                        exprs: vec![col("v"), col("k").alias("bucket")],
+                        exprs: vec![col("v"), col("k")],
                         schema: projected.clone(),
                     };
                     let win = WindowExpr {
@@ -1690,7 +1690,7 @@ fn physical_order_requires_exposed_key_prefix_and_reestablishes_after_gather() {
     let sorted = base.clone().require_order(&keys);
     let mut project = PhysicalPlan::Project {
         input: Box::new(sorted.clone()),
-        exprs: vec![col("b"), col("a").alias("x")],
+        exprs: vec![col("b"), col("a")],
         schema: fields(&["b", "x"]),
     };
     assert!(project.ordered_on(&[key("x", true, false), key("b", false, true)]));
@@ -4662,7 +4662,7 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
             schema: base_schema.clone(),
         }),
         group_exprs: vec![col("b_k1"), col("b_k3")],
-        aggr_exprs: vec![goose_ir::sum(col("b_v")).alias("sum_v")],
+        aggr_exprs: vec![goose_ir::sum(col("b_v"))],
         grouping_sets: vec![],
         default_groups: vec![],
         schema: subset_agg_schema.clone(),
@@ -4762,7 +4762,7 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
             big_schema.clone(),
         ))),
         group_exprs: vec![col("p_k1"), col("p_k2"), col("p_flag")],
-        aggr_exprs: vec![goose_ir::sum(col("p_v")).alias("s")],
+        aggr_exprs: vec![goose_ir::sum(col("p_v"))],
         grouping_sets: vec![],
         default_groups: vec![],
         schema: agg_cte_schema.clone(),
@@ -4798,8 +4798,8 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
             schema: k1_pair_schema,
         }),
         exprs: vec![
-            goose_ir::col_typed(Some("t1".into()), "p_k2", DataType::Int64).alias("t1_k2"),
-            goose_ir::col_typed(Some("t1".into()), "s", DataType::Int64).alias("t1_s"),
+            goose_ir::col_typed(Some("t1".into()), "p_k2", DataType::Int64),
+            goose_ir::col_typed(Some("t1".into()), "s", DataType::Int64),
         ],
         schema: k1_pair_proj_schema.clone(),
     };
@@ -4813,7 +4813,7 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
             schema: agg_cte_schema.clone(),
         }),
         group_exprs: vec![col("p_k2")],
-        aggr_exprs: vec![goose_ir::sum(col("s")).alias("tot")],
+        aggr_exprs: vec![goose_ir::sum(col("s"))],
         grouping_sets: vec![],
         default_groups: vec![],
         schema: big_k2_schema.clone(),
@@ -5076,7 +5076,7 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
             big_schema.clone(),
         ))),
         group_exprs: vec![col("p_k1"), col("p_k2")],
-        aggr_exprs: vec![goose_ir::sum(col("p_v")).alias("p_sum")],
+        aggr_exprs: vec![goose_ir::sum(col("p_v"))],
         grouping_sets: vec![],
         default_groups: vec![],
         schema: hashed_probe_schema.clone(),
@@ -5164,7 +5164,7 @@ fn shared_cte_cost_weighted_prepartition_and_shared_broadcast_with_parity() {
                     schema: base_schema.clone(),
                 }),
                 group_exprs: vec![col("b_bool"), col("b_k3")],
-                aggr_exprs: vec![goose_ir::sum(col("b_v")).alias("sum_v")],
+                aggr_exprs: vec![goose_ir::sum(col("b_v"))],
                 grouping_sets: vec![],
                 default_groups: vec![],
                 schema: skew_agg_schema.clone(),

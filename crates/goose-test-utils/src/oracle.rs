@@ -1295,7 +1295,6 @@ fn eval_expr(
             Ok(row[idx].clone())
         }
         Expr::Literal(sv) => Ok(sv.clone()),
-        Expr::Alias { expr, .. } => eval_expr(ctx, expr, schema, row),
         // Integer, float-to-integer and text-to-number casts use the reference rules; all other
         // casts use `ScalarValue::cast_to`, which the engine shares.
         Expr::Cast { expr, data_type } => {

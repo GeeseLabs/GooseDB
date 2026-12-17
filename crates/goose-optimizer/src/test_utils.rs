@@ -106,7 +106,7 @@ pub fn project(input: LogicalPlan, exprs: Vec<Expr>) -> LogicalPlan {
             .iter()
             .map(|e| {
                 let mut f = e.to_field(&in_schema).unwrap();
-                if f.id.is_none() || matches!(e, Expr::Alias { .. }) {
+                if f.id.is_none() {
                     f = f.with_id(next_column_id());
                 }
                 f
@@ -117,6 +117,26 @@ pub fn project(input: LogicalPlan, exprs: Vec<Expr>) -> LogicalPlan {
         input: Box::new(input),
         exprs,
         schema,
+    }
+}
+
+pub fn project_named<S: Into<String>>(input: LogicalPlan, items: Vec<(Expr, S)>) -> LogicalPlan {
+    let in_schema = input.schema();
+    let mut exprs = Vec::with_capacity(items.len());
+    let mut fields = Vec::with_capacity(items.len());
+    for (expr, name) in items {
+        let bound = bind_expr(expr, &in_schema);
+        let f = bound
+            .to_named_field(&in_schema, name)
+            .unwrap()
+            .with_id(next_column_id());
+        exprs.push(bound);
+        fields.push(f);
+    }
+    LogicalPlan::Project {
+        input: Box::new(input),
+        exprs,
+        schema: Schema::new(fields),
     }
 }
 
@@ -226,7 +246,6 @@ pub mod bindings {
     pub use crate::rules::bindings::slot;
     pub use crate::rules::bindings::split_join_condition_infallible;
     pub use crate::rules::bindings::total;
-    pub use crate::rules::bindings::unalias;
 }
 
 pub mod canonicalize {

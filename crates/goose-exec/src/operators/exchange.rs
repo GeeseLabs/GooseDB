@@ -97,11 +97,7 @@ fn matcher_workspace(exprs: &[Expr]) -> usize {
 }
 
 fn is_passthrough_expr(expr: &Expr) -> bool {
-    match expr {
-        Expr::Column { .. } | Expr::Literal(_) => true,
-        Expr::Alias { expr, .. } => is_passthrough_expr(expr),
-        _ => false,
-    }
+    matches!(expr, Expr::Column { .. } | Expr::Literal(_))
 }
 
 /// Publish only admitted programs. A failed admission leaves the cache retryable.

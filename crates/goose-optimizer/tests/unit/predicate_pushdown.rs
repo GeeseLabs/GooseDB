@@ -73,9 +73,9 @@ fn missing_x(q: &str) -> Expr {
 fn mapped_and_stacked_filters_index_each_resolved_slot_once() {
     let input = qualified_x_scan();
     let schema = input.schema();
-    let projected = project(
+    let projected = goose_optimizer::test_utils::project_named(
         input,
-        vec![missing_x("l").alias("a"), missing_x("r").alias("b")],
+        vec![(missing_x("l"), "a"), (missing_x("r"), "b")],
     );
     let pred = col("a")
         .eq(lit(1i64))
@@ -235,7 +235,7 @@ fn total_functions_cross_unnest_join_and_project() {
     let trim = scalar_fn(ScalarFunc::Trim, vec![col("s")]);
     let text = scalar_fn(ScalarFunc::Coalesce, vec![trim, lit("")]);
     let year = scalar_fn(ScalarFunc::ExtractYear, vec![col("d")]);
-    let p = project(base, vec![text.alias("name"), year.alias("year")]);
+    let p = goose_optimizer::test_utils::project_named(base, vec![(text, "name"), (year, "year")]);
     let left = LogicalPlan::Unnest {
         input: Box::new(p),
         outer_on: None,
@@ -272,7 +272,7 @@ fn affine_inverse_checks_both_operations() {
     let bounded = filter(base.clone(), col("x").lte(lit(100i64)));
     let plan = |input, n: i64| {
         filter(
-            project(input, vec![(col("x") + lit(5i64)).alias("y")]),
+            goose_optimizer::test_utils::project_named(input, vec![(col("x") + lit(5i64), "y")]),
             col("y").gt(lit(n)),
         )
     };
@@ -303,11 +303,11 @@ fn pushdown_preserves_fallible_sibling_evaluation() {
         push(filter(unnest, col("x").eq(lit(1i64)))),
         LogicalPlan::Filter { .. }
     ));
-    let q = project(
+    let q = goose_optimizer::test_utils::project_named(
         filter(t, col("x").lte(lit(10i64))),
         vec![
-            (col("x") + lit(1i64)).alias("y"),
-            goose_ir::cast(col("s"), DataType::Int64).alias("n"),
+            (col("x") + lit(1i64), "y"),
+            (goose_ir::cast(col("s"), DataType::Int64), "n"),
         ],
     );
     let out = push(filter(q, col("y").gt(lit(1i64))));
@@ -454,11 +454,11 @@ fn cross_equality_invalidation_visits_each_filter_bucket_once() {
             Field::new("s", DataType::Utf8, false),
         ]),
     ));
-    let mut stack = project(
+    let mut stack = goose_optimizer::test_utils::project_named(
         base,
         vec![
-            col("x"),
-            goose_ir::cast(col("s"), DataType::Int64).alias("y"),
+            (col("x"), "x"),
+            (goose_ir::cast(col("s"), DataType::Int64), "y"),
         ],
     );
     for i in 0..100i64 {
@@ -534,9 +534,9 @@ fn repeated_projection_substitution_is_bounded() {
     let mut plan = scan("t", &["s"]);
     for _ in 0..20 {
         let s = col_ref(plan.schema_ref().field(0));
-        plan = project(
+        plan = goose_optimizer::test_utils::project_named(
             plan,
-            vec![scalar_fn(ScalarFunc::Coalesce, vec![s.clone(), s]).alias("s")],
+            vec![(scalar_fn(ScalarFunc::Coalesce, vec![s.clone(), s]), "s")],
         );
     }
     let direct = goose_optimizer::Optimizer::new()
@@ -583,9 +583,9 @@ fn projection_and_expand_use_output_slots() {
         schema: scan("t", names).schema(),
         rows: vec![vec![ScalarValue::Int64(a), ScalarValue::Int64(b)]],
     };
-    let proj = project(
+    let proj = goose_optimizer::test_utils::project_named(
         values(&["k", "a"], 0, 8),
-        vec![col("a").alias("k"), col("k").alias("original")],
+        vec![(col("a"), "k"), (col("k"), "original")],
     );
     let k = col_ref(proj.schema().field(0));
     let expand = LogicalPlan::Aggregate {
@@ -738,7 +738,10 @@ fn round4_guards_join_columns_single_join_budget_and_or_absorption() {
 
     // 3. Oversized conjunct does not starve an independent later conjunct's budget.
     let wide_t = scan("t", &["k", "p"]);
-    let proj = project(wide_t, vec![col("k").alias("id"), col("p").alias("pk")]);
+    let proj = goose_optimizer::test_utils::project_named(
+        wide_t,
+        vec![(col("k"), "id"), (col("p"), "pk")],
+    );
     let big_in = Expr::InList {
         expr: Box::new(col("id")),
         list: (0..300i64).map(lit).collect(),
@@ -766,9 +769,12 @@ fn round4_guards_join_columns_single_join_budget_and_or_absorption() {
         },
     );
     let distinct = LogicalPlan::distinct(big_filter);
-    let proj_d = project(
+    let proj_d = goose_optimizer::test_utils::project_named(
         distinct,
-        vec![scalar_fn(ScalarFunc::Coalesce, vec![col("b"), lit(0i64)]).alias("y")],
+        vec![(
+            scalar_fn(ScalarFunc::Coalesce, vec![col("b"), lit(0i64)]),
+            "y",
+        )],
     );
     let over_d = push(filter(proj_d, col("y").gt(lit(0i64))));
     assert!(matches!(over_d, LogicalPlan::Filter { .. }));
@@ -951,7 +957,7 @@ fn round4_guards_join_columns_single_join_budget_and_or_absorption() {
             Field::new("rn", DataType::Int64, false),
         ]),
     };
-    let win_proj = project(win, vec![col("b").alias("y")]);
+    let win_proj = goose_optimizer::test_utils::project_named(win, vec![(col("b"), "y")]);
     let win_out = push(filter(win_proj, col("y").gt(lit(0i64))));
     assert!(matches!(win_out, LogicalPlan::Filter { .. }));
 
@@ -981,7 +987,7 @@ fn repeated_boolean_projections_share_a_conjunction_budget() {
     for step in [s.clone().and(s.clone()), non_dedup] {
         let mut plan = LogicalPlan::TableScan(TableScanSpec::new("t", schema.clone()));
         for _ in 0..20 {
-            plan = project(plan, vec![step.clone().alias("s")]);
+            plan = goose_optimizer::test_utils::project_named(plan, vec![(step.clone(), "s")]);
         }
         let body = LogicalPlan::CteRef {
             id: 1,
@@ -1294,7 +1300,7 @@ fn rollup_eliminates_only_rejected_defaults_and_alternatives() {
             "tf",
             Schema::new(vec![Field::new("f", DataType::Float64, true)]),
         ))),
-        group_exprs: vec![lit(ScalarValue::Float64(f64::NAN)).alias("f")],
+        group_exprs: vec![lit(ScalarValue::Float64(f64::NAN))],
         grouping_sets: vec![
             goose_ir::GroupingSet {
                 id: 0,
@@ -1539,7 +1545,7 @@ fn window_pushdown_moves_only_infallible_partition_filters() {
         data_type: DataType::Int64,
     };
     let mut aliased = window.clone();
-    aliased.partition_by = vec![a.clone().alias("pk")];
+    aliased.partition_by = vec![a.clone()];
     let by_alias = LogicalPlan::Window {
         schema: WindowExpr::stage_schema(std::slice::from_ref(&aliased), None, &schema).unwrap(),
         input: Box::new(scan.clone()),
@@ -1553,7 +1559,7 @@ fn window_pushdown_moves_only_infallible_partition_filters() {
     let ts = Schema::new(vec![Field::new("ts", DataType::TimestampMicros, false)]);
     let key = goose_ir::cast(col("ts"), DataType::Date32);
     let mut by_date = window.clone();
-    by_date.partition_by = vec![key.clone().alias("day")];
+    by_date.partition_by = vec![key.clone()];
     let by_day = LogicalPlan::Window {
         schema: WindowExpr::stage_schema(std::slice::from_ref(&by_date), None, &ts).unwrap(),
         input: Box::new(LogicalPlan::TableScan(TableScanSpec::new("t", ts))),
@@ -1600,7 +1606,7 @@ fn project_pushdown_treats_try_as_recovering_its_inner_errors() {
     }));
     let project = LogicalPlan::Project {
         input: Box::new(scan),
-        exprs: vec![ratio.alias("ratio")],
+        exprs: vec![ratio],
         schema: Schema::new(vec![Field::new("ratio", DataType::Int64, true)]),
     };
     let filter = LogicalPlan::Filter {
@@ -1623,7 +1629,7 @@ fn project_pushdown_guards_duplicates_fallible_exprs_and_outer_columns() {
     // 1. Duplicate output field names must not be pushed down.
     let dup_proj = LogicalPlan::Project {
         input: Box::new(scan.clone()),
-        exprs: vec![col("a").alias("x"), col("b").alias("x")],
+        exprs: vec![col("a"), col("b")],
         schema: Schema::new(vec![
             Field::new("x", DataType::Int64, false),
             Field::new("x", DataType::Int64, false),
@@ -1646,8 +1652,7 @@ fn project_pushdown_guards_duplicates_fallible_exprs_and_outer_columns() {
                 op: BinaryOp::IntDiv,
                 right: Box::new(col("b")),
                 data_type: DataType::Int64,
-            }
-            .alias("ratio"),
+            },
         ],
         schema: Schema::new(vec![
             Field::new("b", DataType::Int64, false),
@@ -1664,7 +1669,7 @@ fn project_pushdown_guards_duplicates_fallible_exprs_and_outer_columns() {
     // 3. Clean column rename IS pushed below Project.
     let clean_proj = LogicalPlan::Project {
         input: Box::new(scan),
-        exprs: vec![col("a").alias("renamed_a")],
+        exprs: vec![col("a")],
         schema: Schema::new(vec![Field::new("renamed_a", DataType::Int64, false)]),
     };
     let clean_filter = LogicalPlan::Filter {
@@ -1840,13 +1845,10 @@ fn nested_window_expr_key_and_sort_chains_and_malformed_agg() {
     ));
     let bad_proj = LogicalPlan::Project {
         input: Box::new(bad_scan),
-        exprs: vec![
-            Expr::Cast {
-                expr: Box::new(col_typed(None, "s", DataType::Utf8)),
-                data_type: DataType::Int64,
-            }
-            .alias("r"),
-        ],
+        exprs: vec![Expr::Cast {
+            expr: Box::new(col_typed(None, "s", DataType::Utf8)),
+            data_type: DataType::Int64,
+        }],
         schema: Schema::new(vec![Field::new("r", DataType::Int64, true)]),
     };
     let expand_schema = Schema::new(vec![
@@ -1918,14 +1920,11 @@ fn nested_window_expr_key_and_sort_chains_and_malformed_agg() {
             "fl_sub",
             Schema::new(vec![Field::new("l", DataType::Int64, true)]),
         ))),
-        exprs: vec![
-            goose_ir::binary(
-                lit(1i64),
-                BinaryOp::Div,
-                col_typed(None, "l", DataType::Int64),
-            )
-            .alias("l"),
-        ],
+        exprs: vec![goose_ir::binary(
+            lit(1i64),
+            BinaryOp::Div,
+            col_typed(None, "l", DataType::Int64),
+        )],
         schema: Schema::new(vec![Field::new("l", DataType::Int64, true)]),
     };
     let expand_l_schema = Schema::new(vec![
@@ -2078,8 +2077,7 @@ fn nested_window_expr_key_and_sort_chains_and_malformed_agg() {
             Expr::Cast {
                 expr: Box::new(col_typed(None, "s", DataType::Utf8)),
                 data_type: DataType::Int64,
-            }
-            .alias("n"),
+            },
         ],
         schema: Schema::new(vec![
             Field::new("x", DataType::Int64, false).with_qualifier("l"),
@@ -2126,7 +2124,7 @@ fn nested_window_expr_key_and_sort_chains_and_malformed_agg() {
         let x_col = col_typed(None, "x", DataType::Int64);
         stacked_x = LogicalPlan::Project {
             input: Box::new(stacked_x),
-            exprs: vec![goose_ir::binary(x_col.clone(), BinaryOp::Add, x_col).alias("x")],
+            exprs: vec![goose_ir::binary(x_col.clone(), BinaryOp::Add, x_col)],
             schema: Schema::new(vec![Field::new("x", DataType::Int64, false)]),
         };
     }
@@ -2212,8 +2210,8 @@ fn nested_window_expr_key_and_sort_chains_and_malformed_agg() {
             plan: LogicalPlan::Project {
                 input: Box::new(prev),
                 exprs: vec![
-                    goose_ir::binary(xc.clone(), BinaryOp::Add, yc.clone()).alias("x"),
-                    goose_ir::binary(xc, BinaryOp::Sub, yc).alias("y"),
+                    goose_ir::binary(xc.clone(), BinaryOp::Add, yc.clone()),
+                    goose_ir::binary(xc, BinaryOp::Sub, yc),
                 ],
                 schema: xy_schema.clone(),
             },
@@ -2344,8 +2342,7 @@ fn nested_window_expr_key_and_sort_chains_and_malformed_agg() {
                 Expr::Cast {
                     expr: Box::new(col_typed(None, format!("s{i}"), DataType::Utf8)),
                     data_type: DataType::Int64,
-                }
-                .alias(format!("n{i}")),
+                },
             ],
             schema: Schema::new(vec![
                 Field::new(&name, DataType::Int64, false),
@@ -2522,8 +2519,8 @@ fn normalized_or_is_enforced_below_distinct_and_computed_projection() {
                 .to_vec(),
         }),
         exprs: vec![
-            col_typed(None, "a", DataType::Int64).alias("x"),
-            goose_ir::try_cast(col_typed(None, "c", DataType::Utf8), DataType::Int64).alias("x"),
+            col_typed(None, "a", DataType::Int64),
+            goose_ir::try_cast(col_typed(None, "c", DataType::Utf8), DataType::Int64),
         ],
         schema: Schema::new(vec![
             Field::new("x", DataType::Int64, false)
@@ -2588,8 +2585,8 @@ fn substituted_conjunction_is_enforced_across_both_join_inputs() {
             None,
         )),
         exprs: vec![
-            boolean("p").and(boolean("q")).alias("x"),
-            boolean("p").and(boolean("r")).alias("x"),
+            boolean("p").and(boolean("q")),
+            boolean("p").and(boolean("r")),
         ],
         schema: Schema::new(vec![
             Field::new("x", DataType::Boolean, false)
@@ -2630,7 +2627,7 @@ fn substituted_double_negation_is_enforced_on_the_second_pass() {
                 Field::new("c", DataType::Boolean, false),
             ]),
         ))),
-        exprs: vec![boolean("d").alias("x"), not(boolean("c")).alias("x")],
+        exprs: vec![boolean("d"), not(boolean("c"))],
         schema: Schema::new(vec![
             Field::new("x", DataType::Boolean, false)
                 .with_qualifier("l")
@@ -2674,8 +2671,8 @@ fn mixed_identity_or_extraction_converges_on_second_pass() {
             ],
         }),
         exprs: vec![
-            col_typed(None, "a", DataType::Int64).alias("x"),
-            col_typed(None, "c", DataType::Int64).alias("x"),
+            col_typed(None, "a", DataType::Int64),
+            col_typed(None, "c", DataType::Int64),
         ],
         schema: Schema::new(vec![
             Field::new("x", DataType::Int64, false)

@@ -131,7 +131,7 @@ fn scalar_subquery_preserves_direct_aggregate_output_after_adding_correlation_ke
         ]),
         aggr_exprs: vec![count],
     };
-    let scalar = Expr::ScalarSubquery(Box::new(sub)).alias("result");
+    let scalar = Expr::ScalarSubquery(Box::new(sub));
     let plan = LogicalPlan::Project {
         input: Box::new(outer.clone()),
         exprs: vec![scalar],

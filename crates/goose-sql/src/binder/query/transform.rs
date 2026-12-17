@@ -31,8 +31,8 @@ use goose_ir::transform_expr_up_infallible;
 use goose_ir::try_transform_expr_up;
 
 use crate::binder::SqlBinder;
+use crate::binder::expr::NamedExpr;
 use crate::binder::expr::SelectAliases;
-use crate::binder::expr::alias_if_renamed;
 use crate::binder::grouping::Grouping;
 use crate::binder::scope::BindScope;
 use crate::binder::scope::IdentRef;
@@ -48,7 +48,7 @@ impl SqlBinder<'_> {
         qualifier: Option<&[IdentRef<'_>]>,
         opts: &ast::WildcardAdditionalOptions,
         aliases: &mut SelectAliases,
-    ) -> exn::Result<Vec<Expr>, SqlError> {
+    ) -> exn::Result<Vec<NamedExpr>, SqlError> {
         let mut candidates: Vec<_> = scope
             .cols
             .iter()
@@ -184,7 +184,7 @@ impl SqlBinder<'_> {
             } else {
                 &col.orig_name
             };
-            expanded.push(alias_if_renamed(expr, output));
+            expanded.push(NamedExpr::new(expr, output));
         }
         if expanded.is_empty() && !excluded.is_empty() {
             exn::bail!(SqlError::invalid_sql("Wildcard excluded every column"));
@@ -213,10 +213,10 @@ impl SqlBinder<'_> {
         &mut self,
         plan: LogicalPlan,
         scope: &mut BindScope,
-        projections: &mut [Expr],
+        projections: &mut [NamedExpr],
         aliases: &mut SelectAliases,
     ) -> exn::Result<LogicalPlan, SqlError> {
-        if !projections.iter().any(Expr::contains_unnest) {
+        if !projections.iter().any(|p| p.expr.contains_unnest()) {
             return Ok(plan);
         }
         let mut arrays = Vec::new();
@@ -276,10 +276,8 @@ impl SqlBinder<'_> {
             })
             .map(|r| r.data)
         };
-        for expr in projections {
-            let label = expr.output_name();
-            let rewritten = lift(expr.take())?;
-            *expr = alias_if_renamed(rewritten, &label);
+        for item in projections {
+            item.expr = lift(item.expr.take())?;
         }
         for (_, alias) in aliases {
             *alias = lift(alias.take())?;
@@ -308,15 +306,20 @@ impl SqlBinder<'_> {
     pub(super) fn lift_windows(
         &mut self,
         mut plan: LogicalPlan,
-        exprs: Vec<Expr>,
+        exprs: Vec<NamedExpr>,
         qualify: Option<Expr>,
-    ) -> exn::Result<(LogicalPlan, Vec<Expr>), SqlError> {
+    ) -> exn::Result<(LogicalPlan, Vec<NamedExpr>), SqlError> {
         let mut stages: Vec<Vec<(ColumnId, WindowExpr)>> = Vec::new();
         let visible_len = exprs.len();
-        let mut projections = Vec::with_capacity(visible_len + usize::from(qualify.is_some()));
+        let mut projections = Vec::with_capacity(visible_len);
+        let mut qualify_pred = None;
         let input_schema = plan.schema();
-        for (idx, expr) in exprs.into_iter().chain(qualify).enumerate() {
-            let label = (idx < visible_len).then(|| expr.output_name());
+        for (idx, item) in exprs
+            .into_iter()
+            .chain(qualify.map(NamedExpr::unnamed))
+            .enumerate()
+        {
+            let NamedExpr { expr, name } = item;
             let result = try_transform_expr_up::<exn::Exn<SqlError>, _>(expr, &mut |mut node| {
                 let Expr::WindowFunction(w) = &mut node else {
                     return Ok(Transformed::no(node));
@@ -367,10 +370,11 @@ impl SqlBinder<'_> {
                 }
                 Ok(Transformed::yes(column))
             })?;
-            projections.push(match label {
-                Some(label) if result.transformed => alias_if_renamed(result.data, &label),
-                _ => result.data,
-            });
+            if idx < visible_len {
+                projections.push(NamedExpr::new(result.data, name));
+            } else {
+                qualify_pred = Some(result.data);
+            }
         }
         for stage in stages {
             let (win_ids, window_exprs): (Vec<ColumnId>, Vec<WindowExpr>) =
@@ -388,10 +392,10 @@ impl SqlBinder<'_> {
                 schema,
             };
         }
-        if projections.len() > visible_len {
+        if let Some(predicate) = qualify_pred {
             plan = LogicalPlan::Filter {
                 input: Box::new(plan),
-                predicate: projections.pop().unwrap(),
+                predicate,
             };
         }
         Ok((plan, projections))
@@ -401,15 +405,18 @@ impl SqlBinder<'_> {
 pub(super) fn build_aggregate_plan(
     mut plan: LogicalPlan,
     grouping: Grouping,
-    proj_exprs: Vec<Expr>,
+    proj_exprs: Vec<NamedExpr>,
     bound_having: Option<Expr>,
     bound_qualify: Option<Expr>,
     visible_len: usize,
-) -> exn::Result<(LogicalPlan, Vec<Expr>, Option<Expr>), SqlError> {
+) -> exn::Result<(LogicalPlan, Vec<NamedExpr>, Option<Expr>), SqlError> {
     let mut extracted_aggs: Vec<(ColumnId, Expr)> = Vec::new();
     let mut rewritten_projs = Vec::with_capacity(proj_exprs.len());
     for pe in proj_exprs {
-        rewritten_projs.push(extract_aggregates(pe, &mut extracted_aggs)?);
+        rewritten_projs.push(NamedExpr::new(
+            extract_aggregates(pe.expr, &mut extracted_aggs)?,
+            pe.name,
+        ));
     }
     let rewritten_having = bound_having
         .map(|h| extract_aggregates(h, &mut extracted_aggs))
@@ -469,13 +476,12 @@ pub(super) fn build_aggregate_plan(
 
     let mut final_projs = Vec::with_capacity(rewritten_projs.len());
     for (idx, rp) in rewritten_projs.into_iter().enumerate() {
-        let name = rp.output_name();
         let clause = if idx < visible_len {
             "SELECT"
         } else {
             "ORDER BY"
         };
-        final_projs.push(alias_if_renamed(resolve(rp, clause)?, &name));
+        final_projs.push(NamedExpr::new(resolve(rp.expr, clause)?, rp.name));
     }
 
     plan = LogicalPlan::Aggregate {

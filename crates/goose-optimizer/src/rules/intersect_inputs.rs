@@ -54,12 +54,8 @@ fn is_row_distinct_aggregate(plan: &LogicalPlan) -> bool {
         return false;
     }
     group_exprs.iter().enumerate().all(|(i, expr)| {
-        let inner = match expr {
-            Expr::Alias { expr, .. } => expr.as_ref(),
-            other => other,
-        };
         matches!(
-            inner,
+            expr,
             Expr::Column { id, name, qualifier, .. }
                 if input_schema.resolve_column(*id, qualifier.as_deref(), name) == Some(i)
         )

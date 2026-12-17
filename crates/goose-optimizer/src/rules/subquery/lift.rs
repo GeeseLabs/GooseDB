@@ -51,7 +51,6 @@ use super::is_subquery;
 use super::project;
 use super::restore;
 use super::split_correlation_predicates_in;
-use crate::rules::bindings::unalias;
 use crate::rules::bindings::wrap_filter;
 
 // Structural equality omits qualifiers, bound spellings and some literal
@@ -468,10 +467,7 @@ impl Rewrite {
     /// An aggregate reads its arguments only for rows its FILTER keeps, so a
     /// subquery in an argument is evaluated under that condition.
     fn aggregate_expr(&mut self, mut e: Expr, input: &mut LogicalPlan) -> Result<Expr, IrError> {
-        let mut target = &mut e;
-        while let Expr::Alias { expr, .. } = target {
-            target = expr.as_mut();
-        }
+        let target = &mut e;
         if let Expr::Aggregate {
             args,
             filter,
@@ -524,8 +520,9 @@ impl Rewrite {
     ) -> Result<Expr, IrError> {
         let mut schema = input.schema();
         let mut exprs: Vec<_> = schema.fields.iter().map(col_ref).collect();
-        let value = value.alias(self.fresh());
-        let field = value.to_field(&schema)?.with_id(next_column_id());
+        let field = value
+            .to_named_field(&schema, self.fresh())?
+            .with_id(next_column_id());
         let reference = col_ref(&field);
         schema.fields.push(field);
         exprs.push(value);
@@ -671,10 +668,16 @@ impl Rewrite {
                         goose_ir::binary(outer, *comparison, value),
                         &right.schema(),
                     )
-                    .map_err(|error| IrError::invalid_sql(error.to_string()))?
-                    .alias(self.fresh());
+                    .map_err(|error| IrError::invalid_sql(error.to_string()))?;
+                    let cmp_field = cmp
+                        .to_named_field(&right.schema(), self.fresh())?
+                        .with_id(next_column_id());
                     (
-                        project(right, vec![cmp])?,
+                        LogicalPlan::Project {
+                            input: Box::new(right),
+                            exprs: vec![cmp],
+                            schema: Schema::new(vec![cmp_field]),
+                        },
                         Kind::In,
                         *negated,
                         Some(lit(true)),
@@ -749,9 +752,7 @@ impl Rewrite {
                     "Invalid scalar subquery projection width",
                 ));
             };
-            if has_outer(unalias(expression))
-                || (guard.is_some() && !unalias(expression).is_infallible())
-            {
+            if has_outer(expression) || (guard.is_some() && !expression.is_infallible()) {
                 return self.attach_scalar_correlated_project(
                     left,
                     input,
@@ -960,7 +961,7 @@ impl Rewrite {
             let id = next_column_id();
             let out_field = Field::new(&name, f.data_type.clone(), f.nullable).with_id(id);
             names.replacements.insert(i, col_ref(&out_field));
-            proj_exprs.push(names.column(i)?.alias(name));
+            proj_exprs.push(names.column(i)?);
             proj_fields.push(out_field);
         }
         self.next += schema.len() - next;
@@ -987,7 +988,7 @@ impl Rewrite {
         let mut r_fields = right.schema().fields;
         let mut exprs: Vec<_> = r_fields.iter().map(col_ref).collect();
         let present_field = Field::new(&present, DataType::Boolean, false).with_id(present_id);
-        exprs.push(lit(true).alias(&present));
+        exprs.push(lit(true));
         r_fields.push(present_field.clone());
         *right = LogicalPlan::Project {
             input: Box::new(right.take()),

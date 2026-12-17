@@ -430,14 +430,7 @@ fn replace_cte_refs(
                     .fields
                     .iter()
                     .zip(&schema.fields)
-                    .map(|(src, dst)| {
-                        let col = goose_ir::col_ref(src);
-                        if col.output_name() == dst.name {
-                            col
-                        } else {
-                            col.alias(&dst.name)
-                        }
-                    })
+                    .map(|(src, _dst)| goose_ir::col_ref(src))
                     .collect();
                 return Ok(Transformed::yes(LogicalPlan::Project {
                     input: Box::new(replacement),
@@ -686,7 +679,7 @@ fn project_restrictions(restrictions: &[Expr], schema: &Schema, exprs: &[Expr]) 
         .iter()
         .filter_map(|p| {
             map_columns(p, |c| {
-                let e = super::bindings::unalias(exprs.get(index.unique_slot(c)?)?);
+                let e = exprs.get(index.unique_slot(c)?)?;
                 matches!(e, Expr::Column { .. }).then(|| e.clone())
             })
         })
@@ -855,7 +848,6 @@ impl OptimizerRule for SharedCteFilters {
             };
             *bytes = remaining;
             use super::bindings::slot;
-            use super::bindings::unalias;
             let add_parts = |a: usize, b: usize| {
                 if a > 0 && b > 0 {
                     a.saturating_add(1).saturating_add(b)
@@ -877,7 +869,7 @@ impl OptimizerRule for SharedCteFilters {
                         exprs,
                         schema,
                     } => {
-                        let replacement = |c: &Expr| exprs.get(slot(c, schema)?).map(unalias);
+                        let replacement = |c: &Expr| exprs.get(slot(c, schema)?);
                         let mut pushed = Vec::new();
                         let mut kept = 0usize;
                         for conj in split_conjunction(current.clone()) {
@@ -988,7 +980,7 @@ impl OptimizerRule for SharedCteFilters {
                             {
                                 return None;
                             }
-                            group_exprs.get(i).map(unalias)
+                            group_exprs.get(i)
                         };
                         let mut pushed = Vec::new();
                         let mut kept = 0usize;

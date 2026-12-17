@@ -41,14 +41,6 @@ pub(super) fn column_id(e: &Expr) -> Option<ColumnId> {
     }
 }
 
-pub fn unalias(e: &Expr) -> &Expr {
-    if let Expr::Alias { expr, .. } = e {
-        expr
-    } else {
-        e
-    }
-}
-
 pub(super) fn expr_has_subquery_or_outer(expr: &Expr) -> bool {
     expr.any_expr(&mut |node| {
         matches!(
@@ -289,7 +281,6 @@ fn canonical_expr(e: &Expr, s: &Schema) -> Option<Expr> {
     transform_expr_up_opt(e, &mut |mut e| match &mut e {
         Expr::Literal(v) if is_repr_sensitive(v) => None,
         Expr::ScalarFunction { func, .. } if !func.is_deterministic() => None,
-        Expr::Alias { expr, .. } => Some(Transformed::yes(expr.take())),
         _ => Some(Transformed::no(e)),
     })
     .map(|r| r.data)

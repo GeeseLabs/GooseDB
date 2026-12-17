@@ -1444,12 +1444,8 @@ impl LogicalPlan {
             .zip(&input_schema.fields)
             .enumerate()
             .all(|(i, ((expr, out_f), in_f))| {
-                let inner = match expr {
-                    Expr::Alias { expr, .. } => expr.as_ref(),
-                    other => other,
-                };
                 matches!(
-                    inner,
+                    expr,
                     Expr::Column { id, name, qualifier, .. }
                         if input_schema.resolve_column(*id, qualifier.as_deref(), name) == Some(i)
                 ) && out_f == in_f
@@ -1643,16 +1639,6 @@ pub fn validate_default_groups_with_sets(
     if defaults.is_empty() {
         return Ok(());
     }
-    if !output
-        .fields
-        .iter()
-        .zip(keys)
-        .all(|(field, key)| field.name == key.output_name())
-    {
-        return Err(IrError::invalid_plan(
-            "Default grouping key differs from aggregate output schema",
-        ));
-    }
     let mut seen = std::collections::HashSet::new();
     for row in defaults {
         if row.len() != key_count
@@ -1689,8 +1675,8 @@ pub fn validate_default_groups(
         || !output
             .fields
             .iter()
-            .zip(keys.iter().zip(&types))
-            .all(|(field, (key, dt))| field.name == key.output_name() && field.data_type == *dt)
+            .zip(&types)
+            .all(|(field, dt)| field.data_type == *dt)
     {
         return Err(IrError::invalid_plan(
             "Default grouping key differs from aggregate output schema",

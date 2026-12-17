@@ -143,7 +143,7 @@ fn grouped_decimal_sum_uses_scan_bound_through_total_filters_and_projections() {
     let mut renamed = PhysicalPlan::Project {
         schema: Schema::new(vec![Field::new("alias", DataType::Int32, true)]),
         input: Box::new(grouped.clone()),
-        exprs: vec![col("bucket").alias("alias")],
+        exprs: vec![col("bucket")],
     };
     assert_eq!(
         sibling_column(&renamed, 0, &catalog).as_deref(),
@@ -257,10 +257,7 @@ fn union_routes_only_passthrough_keys_and_stops_at_membership_barriers() {
         exprs: vec![e],
         schema: output.clone(),
     };
-    assert_eq!(
-        destination(&project(col("raw").alias("alias")), 0).as_deref(),
-        Some("raw")
-    );
+    assert_eq!(destination(&project(col("raw")), 0).as_deref(), Some("raw"));
     assert!(destination(&project(goose_ir::cast(col("raw"), DataType::Int64)), 0).is_none());
     assert_eq!(
         equality_column(&goose_ir::cast(col("raw"), DataType::Int64), &schema),

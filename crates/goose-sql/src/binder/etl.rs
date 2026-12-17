@@ -39,7 +39,6 @@ use super::etl_options::EtlOptionBuilder;
 use super::etl_options::normalize_partition_cols;
 use super::etl_options::partition_source;
 use super::etl_options::resolve_partition_col;
-use super::expr::alias_if_renamed;
 use super::expr::bind_data_type;
 use super::scan::custom_format_spec;
 use super::scope::IdentRef;
@@ -859,10 +858,9 @@ fn bind_single_column_def(col: &ColumnDef) -> exn::Result<Field, SqlError> {
 }
 
 fn align_expr_to_field(expr: Expr, src_type: &DataType, target: &Field) -> Expr {
-    let typed = if *src_type != target.data_type {
+    if *src_type != target.data_type {
         cast(expr, target.data_type.clone())
     } else {
         expr
-    };
-    alias_if_renamed(typed, &target.name)
+    }
 }

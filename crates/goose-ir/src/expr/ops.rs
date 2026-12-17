@@ -443,16 +443,6 @@ macro_rules! expr_arith_ops {
     };
 }
 
-impl Expr {
-    /// Wraps this expression with an output alias.
-    pub fn alias(self, name: impl Into<String>) -> Expr {
-        Expr::Alias {
-            expr: Box::new(self),
-            name: name.into(),
-        }
-    }
-}
-
 expr_bin_methods! {
     eq => Eq,
     neq => NotEq,
@@ -566,13 +556,6 @@ pub fn try_cast(expr: Expr, data_type: DataType) -> Expr {
     Expr::TryCast {
         expr: Box::new(expr),
         data_type,
-    }
-}
-
-pub fn alias(expr: Expr, name: impl Into<String>) -> Expr {
-    Expr::Alias {
-        expr: Box::new(expr),
-        name: name.into(),
     }
 }
 

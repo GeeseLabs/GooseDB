@@ -37,7 +37,6 @@ use goose_ir::split_conjunction;
 use goose_ir::transform_plan_down_infallible;
 
 use super::bindings::column_id;
-use super::bindings::unalias;
 use crate::OptimizerRule;
 use crate::SUBTREE_JOIN_REDUCTIONS;
 
@@ -252,7 +251,7 @@ fn pull_scalar_cross_above_aggregate(
                 filter: None,
                 args,
                 ..
-            } = unalias(a)
+            } = a
             else {
                 return None;
             };
@@ -316,11 +315,7 @@ fn pull_scalar_cross_above_aggregate(
         match placement {
             AggPlacement::Main => proj_exprs.push(col_ref(orig_field)),
             AggPlacement::LiftedScalar(expr) => {
-                proj_exprs.push(if expr.output_name() == orig_field.name {
-                    expr
-                } else {
-                    expr.alias(&orig_field.name)
-                });
+                proj_exprs.push(expr);
             }
         }
     }
@@ -396,7 +391,7 @@ pub(crate) fn reduce(input: &LogicalPlan, predicate: &Expr) -> Option<LogicalPla
                     if i < ls.len() {
                         col_ref(ls.field(i))
                     } else {
-                        lit(ScalarValue::Null(f.data_type.clone())).alias(&f.name)
+                        lit(ScalarValue::Null(f.data_type.clone()))
                     }
                 })
                 .collect();

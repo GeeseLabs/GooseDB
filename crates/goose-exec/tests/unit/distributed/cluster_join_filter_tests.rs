@@ -180,11 +180,7 @@ fn membership_follows_projected_build_keys_to_their_completed_source() {
             input: Box::new(join),
             predicate: lit(true),
         }),
-        exprs: vec![
-            col("build_key").alias("published"),
-            col("probe_key"),
-            lit(42i64),
-        ],
+        exprs: vec![col("build_key"), col("probe_key"), lit(42i64)],
         schema: schema(&["published", "probe_key", "computed"]),
     };
     assert_eq!(key_source_exchange(&projected, 0), Some(20));

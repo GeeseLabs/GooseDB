@@ -1017,7 +1017,6 @@ fn type_check_covers_try_windows_aggregates_subqueries_and_spans() {
             func: ScalarFunc::Unnest,
             args: vec![col("v")],
         },
-        UntypedExpr::Wildcard { qualifier: None },
     ] {
         assert_eq!(
             validate_try_operand(&forbidden).unwrap_err().code,
@@ -1040,7 +1039,7 @@ fn type_check_covers_try_windows_aggregates_subqueries_and_spans() {
     .unwrap();
     assert_eq!(ok_try.get_type(), DataType::Int64);
 
-    // Located span propagation, Grouping, OuterColumn, Alias, Wildcard, IsNull, IsNotNull
+    // Located span propagation, Grouping, OuterColumn, IsNull, IsNotNull
     let located_err = type_check(
         UntypedExpr::Located {
             span: SourceSpan { start: 10, end: 20 },
@@ -1067,25 +1066,6 @@ fn type_check_covers_try_windows_aggregates_subqueries_and_spans() {
     )
     .unwrap();
     assert_eq!(outer.get_type(), DataType::Int32);
-
-    let aliased = type_check(
-        UntypedExpr::Alias {
-            expr: Box::new(col("i32")),
-            name: "a".into(),
-        },
-        &s,
-    )
-    .unwrap();
-    assert_eq!(aliased.get_type(), DataType::Int32);
-
-    let wc = type_check(
-        UntypedExpr::Wildcard {
-            qualifier: Some("t".into()),
-        },
-        &s,
-    )
-    .unwrap();
-    assert!(matches!(wc, Expr::Wildcard { qualifier: Some(_) }));
 
     // Subqueries: ScalarSubquery (1 col ok, 2 cols err), Exists, InSubquery (coercion + 2-col err)
     let one_col_plan = LogicalPlan::TableScan(TableScanSpec::new(

@@ -437,7 +437,7 @@ fn alias_and_sibling_keep_distinct_values_by_column_id() {
     );
     let left = LogicalPlan::Project {
         input: Box::new(ad),
-        exprs: vec![col_ref(&a), col_ref(&d).alias("x")],
+        exprs: vec![col_ref(&a), col_ref(&d)],
         schema: Schema::new(vec![a.clone(), left_x]),
     };
     let root = join(

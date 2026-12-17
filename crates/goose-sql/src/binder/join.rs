@@ -458,11 +458,7 @@ impl SqlBinder<'_> {
                 data_type: field.data_type,
                 nullable: field.nullable,
             });
-            projections.push(if e.output_name() != name {
-                e.alias(&name)
-            } else {
-                e
-            });
+            projections.push(e);
         }
         for c in &scope.cols {
             projections.push(col_with_id(c.id, None, &c.ir_name, c.data_type.clone()));

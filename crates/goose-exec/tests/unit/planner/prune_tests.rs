@@ -27,11 +27,7 @@ fn scan_composes_existing_projection_in_output_order() {
     spec.projection = Some(vec![0, 2]);
     let mut input = PhysicalPlan::Scan { spec };
     let output = schema.project(&[2, 0]).unwrap();
-    assert!(absorb_project(
-        &mut input,
-        &[col("z"), col("x").alias("x")],
-        &output
-    ));
+    assert!(absorb_project(&mut input, &[col("z"), col("x")], &output));
     assert_eq!(input.schema(), output);
 }
 

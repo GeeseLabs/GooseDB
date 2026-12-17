@@ -131,16 +131,13 @@ impl AggSpec {
     }
 
     fn unwrap_aggregate(expr: &Expr) -> exn::Result<(&Expr, String), ExecError> {
-        let (inner, name) = match expr {
-            Expr::Alias { expr: inner, name } => (inner.as_ref(), name.clone()),
-            other => (other, other.output_name()),
-        };
+        let name = expr.output_name();
         let Expr::Aggregate {
             func,
             args,
             order_by,
             ..
-        } = inner
+        } = expr
         else {
             exn::bail!(ExecError::internal(format!(
                 "Expected Aggregate expr, got {expr}"
@@ -151,7 +148,7 @@ impl AggSpec {
                 "{func} requires a single WITHIN GROUP order key"
             )));
         }
-        Ok((inner, name))
+        Ok((expr, name))
     }
 
     pub fn from_expr(expr: &Expr, input_schema: &Schema) -> exn::Result<Self, ExecError> {

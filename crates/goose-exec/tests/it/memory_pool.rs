@@ -371,7 +371,7 @@ fn memory_pool_enforces_limit_and_releases_across_stateful_operators() {
             left: Box::new(scan()),
             right: Box::new(LogicalPlan::Project {
                 input: Box::new(scan()),
-                exprs: vec![col("k").alias("rk"), col("v").alias("rv")],
+                exprs: vec![col("k"), col("v")],
                 schema: Schema::new(vec![
                     Field::new("rk", DataType::Int64, false),
                     Field::new("rv", DataType::Int64, false),
@@ -847,7 +847,7 @@ fn physical_pull_stream_backpressures_project_filter_limit_and_cleans_up_on_drop
                     data_type: DataType::Boolean,
                 },
             }),
-            exprs: vec![col("range").alias("v")],
+            exprs: vec![col("range")],
             schema: Schema::new(vec![Field::new("v", DataType::Int64, false)]),
         }),
         skip: 5,
@@ -1239,7 +1239,7 @@ fn bounded_union_hashagg_streams_without_sealing_and_spills_under_tight_memory()
                 schema: input_schema.clone(),
             }),
             group_exprs: vec![col("k")],
-            aggr_exprs: vec![sum(col("v")).alias("total"), count_star().alias("cnt")],
+            aggr_exprs: vec![sum(col("v")), count_star()],
             default_groups: vec![],
             default_key_positions: vec![],
             mode: HashAggMode::Single,
@@ -1362,7 +1362,7 @@ fn bounded_union_hashagg_flushes_before_blocking_next_branch_under_tight_memory(
                 spec: TableScanSpec::new("second", schema.clone()),
             }),
             group_exprs: vec![col("range")],
-            aggr_exprs: vec![count_star().alias("cnt")],
+            aggr_exprs: vec![count_star()],
             default_groups: vec![],
             default_key_positions: vec![],
             mode: HashAggMode::Single,
@@ -1382,7 +1382,7 @@ fn bounded_union_hashagg_flushes_before_blocking_next_branch_under_tight_memory(
             schema,
         }),
         group_exprs: vec![col("range")],
-        aggr_exprs: vec![count_star().alias("cnt")],
+        aggr_exprs: vec![count_star()],
         default_groups: vec![],
         default_key_positions: vec![],
         mode: HashAggMode::Single,
@@ -2166,7 +2166,7 @@ fn streaming_partial_hashagg_flushes_under_tight_pool_and_merges_exactly() {
             spec: TableScanSpec::new(name, input_schema),
         }),
         group_exprs: vec![col("k")],
-        aggr_exprs: vec![sum(col("v")).alias("total"), count_star().alias("cnt")],
+        aggr_exprs: vec![sum(col("v")), count_star()],
         default_groups: vec![],
         default_key_positions: vec![],
         mode,
@@ -2284,7 +2284,7 @@ fn streaming_partial_hashagg_returns_count_zero_for_empty_global_input() {
     let catalog = HashMap::new();
     let ctx = ExecutionContext::local(&cfg, &catalog).with_memory_pool(Arc::clone(&pool));
     let count_schema = Schema::new(vec![Field::new("cnt", DataType::Int64, false)]);
-    let empty = global_partial_agg(vec![], vec![count_star().alias("cnt")], count_schema);
+    let empty = global_partial_agg(vec![], vec![count_star()], count_schema);
     let mut stream = execute_physical_plan_stream(&empty, &ctx).unwrap();
     assert_eq!(
         stream.next().unwrap().unwrap().get_row(0),
@@ -2310,8 +2310,7 @@ fn streaming_partial_hashagg_rejects_indivisible_state_and_releases_memory() {
         distinct: false,
         filter: None,
         data_type: DataType::Utf8,
-    }
-    .alias("combined");
+    };
     let large = global_partial_agg(
         vec![vec![ScalarValue::Utf8("y".repeat(12 * 1024))]],
         vec![string_agg],
@@ -2804,7 +2803,7 @@ fn centered_int_stddev_partial_spills_under_tight_pool_and_matches_exact() {
             spec: TableScanSpec::new("t", input.clone()),
         }),
         group_exprs: vec![col("k")],
-        aggr_exprs: vec![stddev_expr.alias("dev")],
+        aggr_exprs: vec![stddev_expr],
         default_groups: vec![],
         default_key_positions: vec![],
         mode: HashAggMode::Single,

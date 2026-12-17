@@ -162,7 +162,7 @@ fn align(
         .zip(types)
         .enumerate()
         .map(|(i, (field, ty))| {
-            let expr = if field.data_type == *ty {
+            if field.data_type == *ty {
                 col_ref(field)
             } else if let Some(value) = sites[i]
                 .literal
@@ -172,8 +172,7 @@ fn align(
                 Expr::Literal(value)
             } else {
                 goose_function::coerce_to(col_ref(field), ty)
-            };
-            expr.alias(&field.name)
+            }
         })
         .collect();
     let fields = schema

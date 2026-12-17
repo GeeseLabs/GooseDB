@@ -58,9 +58,7 @@ impl OptimizerRule for WindowTopNPushdown {
                         .iter()
                         .filter_map(|p| {
                             super::bindings::map_columns(p, |column| {
-                                let expr = super::bindings::unalias(
-                                    exprs.get(super::bindings::slot(column, schema)?)?,
-                                );
+                                let expr = exprs.get(super::bindings::slot(column, schema)?)?;
                                 matches!(expr, Expr::Column { .. }).then(|| expr.clone())
                             })
                         })

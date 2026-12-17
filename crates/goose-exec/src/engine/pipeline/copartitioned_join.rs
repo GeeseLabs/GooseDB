@@ -51,7 +51,6 @@ use crate::planner::filter_lineage;
 
 fn bare_column_index(expr: &Expr, schema: &Schema) -> Option<usize> {
     match expr {
-        Expr::Alias { expr, .. } => bare_column_index(expr, schema),
         Expr::Column {
             id,
             qualifier,

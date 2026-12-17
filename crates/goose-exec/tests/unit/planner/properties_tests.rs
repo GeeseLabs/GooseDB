@@ -162,7 +162,7 @@ fn runtime_filter_proof_requires_typed_aliases_and_every_project_expression_to_b
     let scan = PhysicalPlan::Scan { spec };
     let project = |other, ty| PhysicalPlan::Project {
         input: Box::new(scan.clone()),
-        exprs: vec![col("raw").alias("renamed"), other],
+        exprs: vec![col("raw"), other],
         schema: Schema::new(vec![
             Field::new("renamed", ty, true),
             Field::new("v", DataType::Int64, true),
@@ -352,7 +352,7 @@ fn grouping_defaults_require_exact_keys_while_local_ctes_and_aliases_preserve_ha
     };
     let q = P::Project {
         input: Box::new(p),
-        exprs: vec![col("a"), col("b").alias("z")],
+        exprs: vec![col("a"), col("b")],
         schema: rows("a", "z", DataType::Int64).schema(),
     };
     let part = Partitioning::Hash(vec![col("a"), col("z")], 4);

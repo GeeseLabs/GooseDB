@@ -211,11 +211,7 @@ pub(super) fn try_insert_group_semi_filter(
         schemas.push(next_schema);
     }
     // Verify every aggregate expression cannot fail on dropped groups.
-    for e in req.aggr_exprs {
-        let expr = match e {
-            Expr::Alias { expr, .. } => expr.as_ref(),
-            e => e,
-        };
+    for expr in req.aggr_exprs {
         let Expr::Aggregate {
             func,
             args,

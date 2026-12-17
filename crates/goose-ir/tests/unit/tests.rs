@@ -122,9 +122,9 @@ fn expression_identity_uses_bound_columns_and_ignores_cached_result_types() {
 #[test]
 fn test_expr_types_and_tree_rewrite() {
     let s = sample_schema();
-    let e = (col("price") * lit(2_i32)).alias("double_price");
+    let e = col("price") * lit(2_i32);
     assert_eq!(e.data_type(&s).unwrap(), DataType::Float64);
-    assert_eq!(e.output_name(), "double_price");
+    assert_eq!(e.output_name(), "(price * 2)");
 
     let mut refs = HashSet::new();
     e.referenced_columns(&mut refs);
@@ -140,10 +140,7 @@ fn test_expr_types_and_tree_rewrite() {
     })
     .unwrap();
     assert!(rewritten.transformed);
-    assert_eq!(
-        rewritten.data.to_string(),
-        "(unit_price * 2) AS double_price"
-    );
+    assert_eq!(rewritten.data.to_string(), "(unit_price * 2)");
 }
 
 #[test]

@@ -59,7 +59,6 @@ pub fn eval_expr_range_with(
             let idx = schema.resolve_column(*id, qualifier.as_deref(), name)?;
             column_range(idx)
         }
-        Expr::Alias { expr, .. } => eval_expr_range_with(expr, schema, column_range),
         Expr::Cast { expr, data_type } | Expr::TryCast { expr, data_type } => {
             // Only monotone casts with two successfully converted endpoints produce bounds.
             let inner = eval_expr_range_with(expr, schema, column_range)?;

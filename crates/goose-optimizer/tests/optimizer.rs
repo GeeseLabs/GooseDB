@@ -104,10 +104,7 @@ fn expand_prunes_uniformly_and_pushes_only_invariant_keys() {
     ]);
     let agg = LogicalPlan::Aggregate {
         input: Box::new(source),
-        group_exprs: vec![
-            col("o_custkey").alias("fixed"),
-            col("o_orderkey").alias("rolled"),
-        ],
+        group_exprs: vec![col("o_custkey"), col("o_orderkey")],
         grouping_sets: vec![
             goose_ir::GroupingSet {
                 id: 0,
@@ -118,7 +115,7 @@ fn expand_prunes_uniformly_and_pushes_only_invariant_keys() {
                 keys: vec![0],
             },
         ],
-        aggr_exprs: vec![goose_ir::sum(col("o_totalprice")).alias("price")],
+        aggr_exprs: vec![goose_ir::sum(col("o_totalprice"))],
         default_groups: vec![],
         schema,
     };
@@ -175,10 +172,7 @@ fn expand_prunes_uniformly_and_pushes_only_invariant_keys() {
                         Field::new("o_totalprice", DataType::Int64, false),
                     ]),
                 ))),
-                group_exprs: vec![
-                    col("o_custkey").alias("fixed"),
-                    col("o_orderkey").alias("rolled"),
-                ],
+                group_exprs: vec![col("o_custkey"), col("o_orderkey")],
                 grouping_sets: vec![
                     goose_ir::GroupingSet {
                         id: 0,
@@ -189,7 +183,7 @@ fn expand_prunes_uniformly_and_pushes_only_invariant_keys() {
                         keys: vec![0],
                     },
                 ],
-                aggr_exprs: vec![goose_ir::sum(col("o_totalprice")).alias("price")],
+                aggr_exprs: vec![goose_ir::sum(col("o_totalprice"))],
                 default_groups: vec![],
                 schema: Schema::new(vec![
                     Field::new("fixed", DataType::Int64, false),
@@ -592,12 +586,11 @@ fn common_subplans_defers_inner_joins_until_after_join_reorder() {
         )
     };
 
-    let sum_price = |alias: &str| goose_ir::sum(col("f_price")).alias(alias);
     let agg = |input: LogicalPlan, alias: &str| LogicalPlan::Aggregate {
         input: Box::new(input),
         group_exprs: vec![],
         grouping_sets: vec![],
-        aggr_exprs: vec![sum_price(alias)],
+        aggr_exprs: vec![goose_ir::sum(col("f_price"))],
         default_groups: vec![],
         schema: Schema::new(vec![Field::new(alias, DataType::Float64, true)]),
     };
@@ -652,7 +645,7 @@ fn common_subplans_defers_inner_joins_until_after_join_reorder() {
         input: Box::new(scan("fact", &fact_schema)),
         group_exprs: vec![col("f_store_sk")],
         grouping_sets: vec![],
-        aggr_exprs: vec![sum_price("s")],
+        aggr_exprs: vec![goose_ir::sum(col("f_price"))],
         default_groups: vec![],
         schema: Schema::new(vec![
             Field::new("f_store_sk", DataType::Int64, false),

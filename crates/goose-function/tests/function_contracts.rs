@@ -346,7 +346,6 @@ fn eval(expr: &Expr, schema: &Schema, batch: &[Vector], rows: usize) -> Eval {
             batch[index.expect("column")].clone()
         }
         Expr::Literal(value) => Vector::new_constant(value.clone(), rows),
-        Expr::Alias { expr, .. } => child(expr)?,
         Expr::Cast { expr, data_type } => r.eval_cast(&child(expr)?, None, data_type)?,
         Expr::TryCast { expr, data_type } => r.eval_try_cast(&child(expr)?, None, data_type)?,
         Expr::IsNull(expr) => goose_function::eval_is_null(&child(expr)?, false),

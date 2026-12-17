@@ -55,7 +55,6 @@ use super::bindings::map_columns;
 use super::bindings::push_child_filter;
 use super::bindings::resolved_col_ref;
 use super::bindings::slot;
-use super::bindings::unalias;
 use super::bindings::wrap_filter;
 use super::disjunction::fold_equalities;
 use super::disjunction::scan_bounds;
@@ -1065,7 +1064,7 @@ fn build_pushdown_map<'a>(
 ) -> Vec<Option<&'a Expr>> {
     let mut slots = vec![None; schema.len()];
     for (target, expr) in slots.iter_mut().zip(exprs) {
-        let inner = unalias(expr);
+        let inner = expr;
         if matches!(inner, Expr::Column { .. }) || expr_is_infallible(inner, Some(input)) {
             *target = Some(inner);
         }
@@ -1088,9 +1087,7 @@ fn node_bytes(e: &Expr) -> usize {
         | Expr::OuterColumn {
             name, qualifier, ..
         } => name.len() + qualifier.as_ref().map_or(0, String::len),
-        Expr::Alias { name, .. } => name.len(),
         Expr::WindowFunction(w) => w.output_name.len(),
-        Expr::Wildcard { qualifier } => qualifier.as_ref().map_or(0, String::len),
         _ => 0,
     };
     size_of::<Expr>() + payload
@@ -1412,8 +1409,7 @@ pub(crate) fn respects_value_equality(e: &Expr, schema: &Schema) -> bool {
     let safe = |e: &Expr| respects_value_equality(e, schema);
     match e {
         Expr::Column { .. } | Expr::Literal(_) => true,
-        Expr::Alias { expr, .. }
-        | Expr::IsNull(expr)
+        Expr::IsNull(expr)
         | Expr::IsNotNull(expr)
         | Expr::UnaryExpr {
             op: goose_ir::UnaryOp::Not,
@@ -1473,8 +1469,7 @@ pub(crate) fn expr_is_total_for_filter(expr: &Expr, schema: &Schema) -> bool {
         }
     };
     match expr {
-        Expr::Alias { expr, .. }
-        | Expr::IsNull(expr)
+        Expr::IsNull(expr)
         | Expr::IsNotNull(expr)
         | Expr::UnaryExpr {
             op: goose_ir::UnaryOp::Not,
@@ -1522,7 +1517,7 @@ pub(crate) fn expr_is_total_for_filter(expr: &Expr, schema: &Schema) -> bool {
             }
             let is_zero = |e: &Expr| {
                 matches!(
-                    unalias(e),
+                    e,
                     Expr::Literal(v)
                         if v.as_integer() == Some(0)
                             || matches!(v, ScalarValue::Float32(0.0) | ScalarValue::Float64(0.0))
@@ -1533,7 +1528,7 @@ pub(crate) fn expr_is_total_for_filter(expr: &Expr, schema: &Schema) -> bool {
                 op: BinaryOp::Div,
                 right,
                 ..
-            } = unalias(else_expr)
+            } = &**else_expr
             else {
                 return false;
             };
@@ -1543,17 +1538,16 @@ pub(crate) fn expr_is_total_for_filter(expr: &Expr, schema: &Schema) -> bool {
             {
                 return false;
             }
-            let Some(denom) = ExprKey::new(unalias(right), schema) else {
+            let Some(denom) = ExprKey::new(right, schema) else {
                 return false;
             };
-            let matches_denom =
-                |e: &Expr| ExprKey::new(unalias(e), schema).as_ref() == Some(&denom);
+            let matches_denom = |e: &Expr| ExprKey::new(e, schema).as_ref() == Some(&denom);
             if let Some(target) = operand.as_deref() {
                 matches_denom(target) && when_then.iter().any(|(w, _)| is_zero(w))
             } else {
                 when_then.iter().any(|(w, _)| {
                     matches!(
-                        unalias(w),
+                        w,
                         Expr::BinaryExpr {
                             left: wl,
                             op: BinaryOp::Eq,
@@ -1646,7 +1640,7 @@ pub(crate) fn unnest_arg_is_safe_array(expr: &Expr, schema: &Schema) -> bool {
             || matches!(v, ScalarValue::Variant(val)
             if matches!(val.as_ref(), VariantRef::JsonNull | VariantRef::Array(_)))
     };
-    match unalias(expr) {
+    match expr {
         Expr::ScalarFunction {
             func: goose_ir::ScalarFunc::MakeArray,
             args,
@@ -1681,7 +1675,7 @@ fn window_exprs_are_infallible(windows: &[WindowExpr], schema: &Schema) -> bool 
             .all(|e| {
                 // Every signed microsecond timestamp fits in an i32 count of days.
                 expr_is_infallible(e, Some(schema))
-                    || matches!(unalias(e),
+                    || matches!(e,
                         Expr::Cast {expr, data_type: DataType::Date32}
                         if expr.data_type(schema).ok() == Some(DataType::TimestampMicros)
                         && expr_is_infallible(expr, Some(schema)))
@@ -1705,7 +1699,7 @@ fn aggr_exprs_safe_for_pushdown(
             filter,
             order_by,
             ..
-        } = unalias(e)
+        } = e
         else {
             return false;
         };
@@ -1745,7 +1739,7 @@ pub(super) fn project_siblings_infallible(
     exprs.iter().all(|e| {
         expr_is_infallible(e, Some(schema))
             || expr_proven_numeric_bound(e, schema, props, false).is_some()
-            || offset::date_offset(unalias(e), schema, props).is_some()
+            || offset::date_offset(e, schema, props).is_some()
     })
 }
 
@@ -1784,7 +1778,7 @@ impl PartitionKeys {
     pub fn new(keys: &[Expr], schema: &Schema) -> Self {
         let mut result = Self::default();
         for raw in keys {
-            let e = unalias(raw);
+            let e = raw;
             if let Some(key) = column_id(e) {
                 if let Some(i) = slot(e, schema) {
                     let legacy = result.columns.entry(i).or_default();
@@ -1863,7 +1857,7 @@ pub(crate) fn partition_filter(
         cursor += 1;
         #[cfg(feature = "test-utils")]
         TEST_PARTITION_PROBES.set(TEST_PARTITION_PROBES.get() + 1);
-        let inner = unalias(&e);
+        let inner = &e;
         let matched = if let Some(key) = column_id(inner) {
             slot(inner, child_schema).is_some_and(|i| {
                 partitions.iter().all(|keys| {
@@ -1874,7 +1868,7 @@ pub(crate) fn partition_filter(
                 })
             })
         } else if !sizes.is_empty() && !matches!(inner, Expr::Literal(_)) {
-            let nodes = size - usize::from(matches!(e, Expr::Alias { .. }));
+            let nodes = size;
             let shape = (std::mem::discriminant(inner), nodes);
             partitions.iter().all(|keys| keys.shapes.contains(&shape)) && {
                 #[cfg(feature = "test-utils")]
@@ -3253,7 +3247,6 @@ enum InternKey {
     Column(usize, ColumnId),
     Binary(BinaryOp, DataType, u32, u32),
     Unary(goose_ir::UnaryOp, DataType, u32),
-    Alias(String, u32),
     Cast(DataType, u32),
     TryCast(DataType, u32),
     Try(u32),
@@ -3326,10 +3319,7 @@ impl Factoring<'_> {
                 K::Column(index.unique_slot(expr)?, column_id(expr)?)
             }
             Expr::OuterColumn { .. } if self.index.is_some() => return None,
-            Expr::Column { .. }
-            | Expr::OuterColumn { .. }
-            | Expr::Literal(_)
-            | Expr::Wildcard { .. } => {
+            Expr::Column { .. } | Expr::OuterColumn { .. } | Expr::Literal(_) => {
                 #[cfg(feature = "test-utils")]
                 TEST_FACTOR_EXPR_NODES.set(TEST_FACTOR_EXPR_NODES.get() + 3);
                 K::Leaf(ExprKey::unbound(expr)?)
@@ -3338,7 +3328,6 @@ impl Factoring<'_> {
                 K::Binary(*op, data_type.clone(), ids[0], ids[1])
             }
             Expr::UnaryExpr { op, data_type, .. } => K::Unary(*op, data_type.clone(), ids[0]),
-            Expr::Alias { name, .. } => K::Alias(name.clone(), ids[0]),
             Expr::Cast { data_type, .. } => K::Cast(data_type.clone(), ids[0]),
             Expr::TryCast { data_type, .. } => K::TryCast(data_type.clone(), ids[0]),
             Expr::Try(_) => K::Try(ids[0]),
@@ -3482,8 +3471,7 @@ impl Factoring<'_> {
         // subtree before calling it. An unproven operand retains its guards.
         let total = match &expr {
             Expr::Column { .. } | Expr::OuterColumn { .. } | Expr::Literal(_) => true,
-            Expr::Alias { .. }
-            | Expr::IsNull(_)
+            Expr::IsNull(_)
             | Expr::IsNotNull(_)
             | Expr::TryCast { .. }
             | Expr::UnaryExpr {

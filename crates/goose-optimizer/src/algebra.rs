@@ -48,7 +48,6 @@ use crate::FACT_INFALLIBLE;
 use crate::FACT_STRUCT_INFALLIBLE;
 use crate::rules::bindings::single_slot;
 use crate::rules::bindings::slot;
-use crate::rules::bindings::unalias;
 
 #[cfg(feature = "test-utils")]
 std::thread_local! {
@@ -1485,7 +1484,7 @@ fn filter_slot_restriction(
             let mut terms = Vec::new();
             let mut stack = vec![predicate];
             while let Some(e) = stack.pop() {
-                match unalias(e) {
+                match e {
                     Expr::BinaryExpr {
                         left,
                         op: BinaryOp::And,
@@ -1673,7 +1672,7 @@ fn exact_column_bound(
         }
         Project { input, exprs, .. } => {
             let expr = exprs.get(index)?;
-            if let Some(i) = slot(unalias(expr), &input.schema_ref()) {
+            if let Some(i) = slot(expr, &input.schema_ref()) {
                 child(input, i, cache)
             } else {
                 expr_bounds(expr, input, definitions, stats, cache)
@@ -1690,8 +1689,7 @@ fn exact_column_bound(
             if let Some(expr) = group_exprs.get(index) {
                 return expr_bounds(expr, input, definitions, stats, cache);
             }
-            let Expr::Aggregate { func, args, .. } =
-                unalias(aggr_exprs.get(index - group_exprs.len())?)
+            let Expr::Aggregate { func, args, .. } = aggr_exprs.get(index - group_exprs.len())?
             else {
                 return None;
             };

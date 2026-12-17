@@ -162,7 +162,7 @@ fn branch(mut p: &LogicalPlan) -> Option<Branch> {
         let schema = input.schema();
         outputs = outputs
             .iter()
-            .map(|&i| slot(super::bindings::unalias(exprs.get(i)?), &schema))
+            .map(|&i| slot(exprs.get(i)?, &schema))
             .collect::<Option<_>>()?;
         p = input;
     }
@@ -368,9 +368,9 @@ fn fuse(plan: &LogicalPlan) -> Option<LogicalPlan> {
                 .iter()
                 .zip(&labels[i].fields)
                 .enumerate()
-                .map(|(i, (src, dst))| {
+                .map(|(i, (src, _dst))| {
                     let e = col_ref(src);
-                    (slot(&e, &before) == Some(i)).then(|| e.alias(&dst.name))
+                    (slot(&e, &before) == Some(i)).then_some(e)
                 })
                 .collect::<Option<Vec<_>>>()?;
             nodes.push(LogicalPlan::Project {
@@ -490,9 +490,11 @@ fn fused(
                 when_then: vec![(pred.clone(), lit(true))],
                 else_expr: None,
                 data_type: DataType::Boolean,
-            }
-            .alias(&name);
-            let field = mask.to_field(&scan_schema).ok()?.with_id(mask_id);
+            };
+            let field = mask
+                .to_named_field(&scan_schema, &name)
+                .ok()?
+                .with_id(mask_id);
             mask_refs.push(col_ref(&field));
             fields.push(field);
             exprs.push(mask);
@@ -552,20 +554,21 @@ fn fused(
     if aggs.len() != fields.len() {
         return None;
     }
-    let exprs = arguments
-        .into_iter()
-        .enumerate()
-        .map(|(i, e)| e.alias(format!("__fused_arg_{i}")))
-        .collect::<Vec<_>>();
-    let arg_fields = exprs
+    let arg_fields = arguments
         .iter()
+        .enumerate()
         .zip(&arg_ids)
-        .map(|(e, &id)| Ok::<_, IrError>(e.to_field(&scan.schema())?.with_id(id)))
+        .map(|((i, e), &id)| {
+            Ok::<_, IrError>(
+                e.to_named_field(&scan.schema(), format!("__fused_arg_{i}"))?
+                    .with_id(id),
+            )
+        })
         .collect::<Result<Vec<_>, _>>()
         .ok()?;
     let projection = LogicalPlan::Project {
         input: Box::new(scan),
-        exprs,
+        exprs: arguments,
         schema: Schema::new(arg_fields),
     };
     let aggregate = LogicalPlan::Aggregate {

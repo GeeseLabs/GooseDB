@@ -28,6 +28,7 @@ use goose_ir::transform_expr_up_infallible;
 
 use super::transform::reject_unnest;
 use crate::binder::SqlBinder;
+use crate::binder::expr::NamedExpr;
 use crate::binder::expr::SelectAliases;
 use crate::binder::scope::BindScope;
 use crate::binder::scope::ScopeCol;
@@ -58,7 +59,7 @@ impl SqlBinder<'_> {
         projection_ast: &[SelectItem],
         (from_scope, from_schema): (&BindScope, &Schema),
         aliases: &SelectAliases,
-        proj_exprs: &mut Vec<Expr>,
+        proj_exprs: &mut Vec<NamedExpr>,
     ) -> exn::Result<OrderPlan, SqlError> {
         let visible_len = proj_exprs.len();
         let mut keys = Vec::new();
@@ -154,7 +155,7 @@ impl SqlBinder<'_> {
                 reject_unnest(&hidden, "ORDER BY")?;
                 let alias = self.next_unique_col("order");
                 let slot = proj_exprs.len();
-                proj_exprs.push(hidden.alias(alias));
+                proj_exprs.push(NamedExpr::new(hidden, alias));
                 keys.push((PlannedOrderKey::Slot(slot), asc, nulls_first));
             } else {
                 let ir = self.bind_expr(&oe.expr, &prospective_out_scope)?;
@@ -327,7 +328,7 @@ fn reads_enclosing_scope(expr: &Expr, depth: usize) -> bool {
 }
 
 fn build_prospective_scope(
-    proj_exprs: &[Expr],
+    proj_exprs: &[NamedExpr],
     from_scope: &BindScope,
     from_schema: &Schema,
     prospective_slot_by_id: &mut HashMap<ColumnId, usize>,
@@ -337,11 +338,8 @@ fn build_prospective_scope(
     for (idx, pe) in proj_exprs.iter().enumerate() {
         let temp_id = next_column_id();
         prospective_slot_by_id.insert(temp_id, idx);
-        let source_expr = match pe {
-            Expr::Alias { expr, .. } => expr.as_ref(),
-            expr => expr,
-        };
-        let label = pe.output_name();
+        let source_expr = &pe.expr;
+        let label = pe.name.clone();
         // A qualified ORDER BY name refers to an input column before a renamed output.
         let shadowed = |src: &ScopeCol| {
             from_scope.cols.iter().any(|c| {
@@ -374,8 +372,8 @@ fn build_prospective_scope(
             qualifier_suffixes,
             orig_name: label.clone(),
             ir_name: label,
-            data_type: pe.get_type(),
-            nullable: pe.nullable(from_schema),
+            data_type: pe.expr.get_type(),
+            nullable: pe.expr.nullable(from_schema),
         });
     }
     BindScope {

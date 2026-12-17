@@ -442,7 +442,6 @@ pub(crate) fn key_ndv(p: &PhysicalPlan, name: &str, catalog: &Catalog) -> Option
 
 pub(crate) fn bare(e: &Expr) -> Option<&str> {
     match e {
-        Expr::Alias { expr, .. } => bare(expr),
         Expr::Column { name, .. } => Some(name),
         _ => None,
     }

@@ -334,9 +334,9 @@ fn checked_col_ref(
     (resolve(&qualified) == Some(i)).then_some(qualified)
 }
 
-/// Bind through aliases only. Computed or ambiguous columns have no direct slot.
+/// Bind a direct column reference. Computed or ambiguous columns have no direct slot.
 pub fn direct_slot(expr: &Expr, schema: &Schema) -> Option<usize> {
-    column_slot(unalias(expr), schema)
+    column_slot(expr, schema)
 }
 
 // Amortize the index over repeated references in a wide projection. Small
@@ -367,7 +367,7 @@ pub fn projected_slots<'a>(
         if positions.get(wanted)?.is_none() {
             for (out, (expr, field)) in remaining.by_ref() {
                 if let Some(i) =
-                    resolve(unalias(expr)).filter(|&i| input.field(i).data_type == field.data_type)
+                    resolve(expr).filter(|&i| input.field(i).data_type == field.data_type)
                 {
                     positions[i].get_or_insert(out);
                     if i == wanted {
@@ -407,11 +407,8 @@ pub fn is_substitutable_eq_type(ty: &DataType) -> bool {
 
 /// Scalar result of an aggregate over exactly one row, when its typed expression
 /// preserves the aggregate's NULL and numeric semantics.
-pub fn singleton_aggregate_expr(mut agg: &Expr, schema: &Schema) -> Option<Expr> {
+pub fn singleton_aggregate_expr(agg: &Expr, schema: &Schema) -> Option<Expr> {
     use crate::AggFunc;
-    while let Expr::Alias { expr, .. } = agg {
-        agg = expr;
-    }
     let Expr::Aggregate {
         func,
         args,
@@ -481,7 +478,7 @@ fn resolved_constant<'a>(
     constants: &'a HashMap<usize, ScalarValue>,
     resolve: impl FnOnce(&Expr) -> Option<usize>,
 ) -> Option<&'a ScalarValue> {
-    let value = match unalias(expr) {
+    let value = match expr {
         Expr::Literal(v) => v,
         _ if constants.is_empty() => return None,
         other => {
@@ -494,13 +491,6 @@ fn resolved_constant<'a>(
         }
     };
     (!value.is_null() && is_substitutable_eq_type(&value.data_type())).then_some(value)
-}
-
-fn unalias(mut expr: &Expr) -> &Expr {
-    while let Expr::Alias { expr: inner, .. } = expr {
-        expr = inner;
-    }
-    expr
 }
 
 fn non_null_domain(dt: &DataType) -> ProvenDomain {
@@ -660,7 +650,7 @@ fn derive_expr_domain(
 ) -> (bool, Option<ProvenDomain>) {
     let derive = |e: &Expr| derive_expr_domain(e, schema, props, resolve);
     let unknown = (false, None);
-    match unalias(expr) {
+    match expr {
         e @ Expr::Column { .. } => resolve(e).map_or(unknown, |i| {
             (props.is_non_null(i), props.domain(i).cloned())
         }),
@@ -681,7 +671,7 @@ fn derive_expr_domain(
             } else {
                 data_type.clone()
             };
-            let domain = match (unalias(left), op, unalias(right)) {
+            let domain = match (left.as_ref(), op, right.as_ref()) {
                 (_, BinaryOp::Add, Expr::Literal(v)) => ld.zip(v.as_integer()),
                 (Expr::Literal(v), BinaryOp::Add, _) => rd.zip(v.as_integer()),
                 (_, BinaryOp::Sub, Expr::Literal(v)) => {
@@ -1064,9 +1054,9 @@ impl LogicalProperties {
         index: &SchemaSlotIndex<'_>,
     ) {
         let schema = index.schema();
-        let direct = |e: &Expr| index.unique_slot(unalias(e));
+        let direct = |e: &Expr| index.unique_slot(e);
         for term in crate::split_conjunction(predicate.clone()) {
-            let term = unalias(&term);
+            let term = &term;
             // Singleton comparisons also populate constants through record_domain.
             if let Some((i, d)) = ProvenDomain::from_predicate_with_index(term, index) {
                 self.tighten_domain(i, d);
@@ -1118,7 +1108,7 @@ impl LogicalProperties {
             if let Some(d) = domain.filter(|d| d.data_type() == &f.data_type) {
                 p.record_domain(i, d);
             }
-            let inner = unalias(expr);
+            let inner = expr;
             let direct_src = if matches!(inner, Expr::Column { .. }) {
                 resolve(inner)
             } else {
@@ -1493,7 +1483,7 @@ impl LogicalProperties {
                     let dt = &field.data_type;
                     let Expr::Aggregate {
                         func, args, filter, ..
-                    } = unalias(e)
+                    } = e
                     else {
                         continue;
                     };
@@ -1931,7 +1921,6 @@ fn bound_result_type(
 fn numeric_bound_type(expr: &Expr, schema: &Schema, decimal_types: bool) -> Option<DataType> {
     let child = |e| numeric_bound_type(e, schema, decimal_types);
     match expr {
-        Expr::Alias { expr, .. } => child(expr),
         Expr::Literal(v) => {
             literal_bound(v)?;
             Some(v.data_type())
@@ -2023,7 +2012,6 @@ fn expr_numeric_bound_inner(
         NumericBound::Integer(lo, hi) => Some((lo.checked_abs()?.max(hi.checked_abs()?), 0)),
     };
     match expr {
-        Expr::Alias { expr, .. } => child(expr),
         Expr::Literal(v) => Some((v.data_type(), literal_bound(v)?)),
         Expr::Column { .. } => {
             let slot = column_slot(expr, schema)?;

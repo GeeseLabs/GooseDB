@@ -183,7 +183,7 @@ fn projected_alias_uses_the_width_of_its_source_column() {
     let mut sizer = PlanSizer::new(&catalog);
     let plan = LogicalPlan::Project {
         input: Box::new(LogicalPlan::TableScan(TableScanSpec::new("t", schema))),
-        exprs: vec![col("narrow").alias("result")],
+        exprs: vec![col("narrow")],
         schema: Schema::new(vec![Field::new("result", DataType::Utf8, false)]),
     };
     assert_eq!(sizer.size(&plan).broadcast_bytes, bytes);
@@ -247,7 +247,7 @@ fn non_scan_filter_sizes_use_resolved_column_statistics() {
     ));
     let proj = LogicalPlan::Project {
         input: Box::new(scan),
-        exprs: vec![goose_ir::col_ref(&key).alias("k")],
+        exprs: vec![goose_ir::col_ref(&key)],
         schema: Schema::new(vec![projected.clone()]),
     };
     let filtered = LogicalPlan::Filter {

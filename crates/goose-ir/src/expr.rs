@@ -106,11 +106,6 @@ pub enum Expr {
         data_type: DataType,
     },
     Try(#[rkyv(omit_bounds)] Box<Expr>),
-    Alias {
-        #[rkyv(omit_bounds)]
-        expr: Box<Expr>,
-        name: String,
-    },
     Aggregate {
         func: AggFunc,
         #[rkyv(omit_bounds)]
@@ -154,9 +149,6 @@ pub enum Expr {
         #[rkyv(omit_bounds)]
         list: Vec<Expr>,
         negated: bool,
-    },
-    Wildcard {
-        qualifier: Option<String>,
     },
 }
 
@@ -223,13 +215,11 @@ macro_rules! impl_ir_clone {
             UnaryExpr { op, expr $(, $result_type)? },
             Cast { expr, data_type },
             TryCast { expr, data_type },
-            Alias { expr, name },
             Aggregate { func, args, order_by, distinct, filter $(, $result_type)? },
             ScalarFunction { func, args $(, $result_type)? },
             Case { operand, when_then, else_expr $(, $result_type)? },
             Between { expr, negated, low, high },
-            InList { expr, list, negated },
-            Wildcard { qualifier }
+            InList { expr, list, negated }
         }
     };
 }
@@ -300,13 +290,11 @@ impl_expr_identity! {
     UnaryExpr { op, expr } ignoring data_type,
     Cast { expr, data_type },
     TryCast { expr, data_type },
-    Alias { expr, name },
     Aggregate { order_by, func, filter, args, distinct } ignoring data_type,
     ScalarFunction { func, args } ignoring data_type,
     Case { operand, when_then, else_expr } ignoring data_type,
     Between { expr, negated, low, high },
-    InList { expr, list, negated },
-    Wildcard { qualifier }
+    InList { expr, list, negated }
 }
 
 impl Eq for Expr {}
@@ -390,8 +378,7 @@ impl Expr {
             | Expr::Between { .. }
             | Expr::InList { .. } => DataType::Boolean,
             Expr::Literal(v) => v.data_type(),
-            Expr::Alias { expr, .. } | Expr::Try(expr) => expr.get_type(),
-            Expr::Wildcard { .. } => DataType::Null,
+            Expr::Try(expr) => expr.get_type(),
         }
     }
 
@@ -450,8 +437,7 @@ impl Expr {
     pub fn is_deterministic_scalar(&self) -> bool {
         match self {
             Expr::Column { .. } | Expr::Literal(_) => true,
-            Expr::Alias { expr, .. }
-            | Expr::UnaryExpr { expr, .. }
+            Expr::UnaryExpr { expr, .. }
             | Expr::Cast { expr, .. }
             | Expr::TryCast { expr, .. }
             | Expr::Try(expr)
@@ -493,8 +479,7 @@ impl Expr {
             | Expr::ScalarSubquery(_)
             | Expr::Exists { .. }
             | Expr::InSubquery { .. }
-            | Expr::Aggregate { .. }
-            | Expr::Wildcard { .. } => false,
+            | Expr::Aggregate { .. } => false,
         }
     }
 
@@ -567,8 +552,7 @@ impl Expr {
                     Self::ScalarSubquery(_) | Self::Exists { .. } | Self::InSubquery { .. }
                 ) || (!outer_in_scope && matches!(node, Self::OuterColumn { .. }))
             }),
-            Self::Alias { expr, .. }
-            | Self::IsNull(expr)
+            Self::IsNull(expr)
             | Self::IsNotNull(expr)
             | Self::TryCast { expr, .. }
             | Self::UnaryExpr {
@@ -872,7 +856,7 @@ impl Expr {
                 let _ = expr.data_type(schema)?;
                 Ok(data_type.clone())
             }
-            Expr::Alias { expr, .. } | Expr::Try(expr) => expr.data_type(schema),
+            Expr::Try(expr) => expr.data_type(schema),
             Expr::Aggregate {
                 func,
                 args,
@@ -979,9 +963,6 @@ impl Expr {
                 }
                 Ok(out)
             }
-            Expr::Wildcard { .. } => Err(IrError::invalid_sql(
-                "Wildcard expression has no single data type",
-            )),
         }
     }
 
@@ -994,8 +975,7 @@ impl Expr {
             Expr::ScalarSubquery(_)
             | Expr::InSubquery { .. }
             | Expr::TryCast { .. }
-            | Expr::Try(_)
-            | Expr::Wildcard { .. } => true,
+            | Expr::Try(_) => true,
             Expr::Column {
                 id,
                 qualifier,
@@ -1013,7 +993,7 @@ impl Expr {
                 BinaryOp::IsDistinctFrom | BinaryOp::IsNotDistinctFrom => false,
                 _ => left.nullable(schema) || right.nullable(schema),
             },
-            Expr::UnaryExpr { expr, .. } | Expr::Alias { expr, .. } => expr.nullable(schema),
+            Expr::UnaryExpr { expr, .. } => expr.nullable(schema),
             Expr::Cast { expr, data_type } => {
                 expr.nullable(schema)
                     || (expr.get_type() == DataType::Variant && *data_type != DataType::Variant)
@@ -1063,7 +1043,7 @@ impl Expr {
     #[stacksafe]
     pub fn output_name(&self) -> String {
         match self {
-            Expr::Column { name, .. } | Expr::Alias { name, .. } => name.clone(),
+            Expr::Column { name, .. } => name.clone(),
             Expr::Literal(v) => format!("{v}"),
             Expr::Aggregate {
                 func,
@@ -1118,6 +1098,17 @@ impl Expr {
                 field = field.with_id_opt(schema.field(idx).id);
             }
         }
+        Ok(field)
+    }
+
+    /// Derive a [`Field`] from this expression with an explicit output column name.
+    pub fn to_named_field(
+        &self,
+        schema: &Schema,
+        name: impl Into<String>,
+    ) -> Result<Field, IrError> {
+        let mut field = self.to_field(schema)?;
+        field.name = name.into();
         Ok(field)
     }
 }
