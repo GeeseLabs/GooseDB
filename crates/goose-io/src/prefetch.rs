@@ -819,7 +819,12 @@ impl MorselPrefetchHub {
         let slots: Vec<RgSlot> = plans.iter().map(|p| RgSlot::new(p.morsel_count)).collect();
         let window_cap = opts.prefetch_morsels.clamp(1, MAX_SEMAPHORE_PERMITS);
         let io_cap = opts.io_concurrency.clamp(1, MAX_SEMAPHORE_PERMITS);
-        let max_bytes = opts.max_prefetch_bytes.max(1);
+        let mut opts = opts;
+        opts.max_prefetch_bytes = opts
+            .max_prefetch_bytes
+            .min(goose_vector::source::PrefetchLimit::current())
+            .max(1);
+        let max_bytes = opts.max_prefetch_bytes;
         let byte_unit = max_bytes.div_ceil(MAX_SEMAPHORE_PERMITS).max(1);
         let byte_cap = max_bytes
             .div_ceil(byte_unit)
