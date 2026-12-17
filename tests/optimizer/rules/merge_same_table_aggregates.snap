@@ -10,7 +10,7 @@ SELECT
 Project: [__subquery_0 AS active_cnt, __subquery_1 AS inactive_qty, __subquery_2 AS pos_avg]
 └─ Join (Cross): on=[]
    ├─ Values: 1 rows, schema=[]
-   └─ Aggregate: groupBy=[[]], aggr=[[COUNT(__fused_arg_0), SUM(__fused_arg_1), AVG(__fused_arg_2)]]
+   └─ Aggregate: groupBy=[[]], aggr=[[COUNT(__fused_arg_0) AS __subquery_0, SUM(__fused_arg_1) AS __subquery_1, AVG(__fused_arg_2) AS __subquery_2]]
       └─ Project: [CASE WHEN (flag = 1) THEN 1 END AS __fused_arg_0, CASE WHEN (flag = 0) THEN qty END AS __fused_arg_1, CASE WHEN (qty > 0) THEN qty END AS __fused_arg_2]
          └─ Filter: ((qty > 0) OR (flag IN (0, 1)))
             └─ TableScan: fact projection=[qty, flag], filters=[((qty > 0) OR (flag IN (0, 1)))]
@@ -22,7 +22,7 @@ FROM (SELECT COUNT(*) AS c1 FROM metrics WHERE flag = 1) a
 CROSS JOIN (SELECT SUM(val) AS s2 FROM metrics WHERE grp = 1) b
 CROSS JOIN (SELECT SUM(val) AS s3 FROM metrics WHERE flag = 1 AND val > 10) c
 ---- optimized
-Aggregate: groupBy=[[]], aggr=[[COUNT(__fused_arg_0), SUM(__fused_arg_1), SUM(__fused_arg_2)]]
+Aggregate: groupBy=[[]], aggr=[[COUNT(__fused_arg_0) AS c1, SUM(__fused_arg_1) AS s2, SUM(__fused_arg_2) AS s3]]
 └─ Project: [CASE WHEN (flag = 1) THEN 1 END AS __fused_arg_0, CASE WHEN (grp = 1) THEN val END AS __fused_arg_1, CASE WHEN ((flag = 1) AND (val > 10)) THEN val END AS __fused_arg_2]
    └─ Filter: (((flag = 1) OR (grp = 1)) OR ((flag = 1) AND (val > 10)))
       └─ TableScan: metrics projection=[grp, val, flag], filters=[(((flag = 1) OR (grp = 1)) OR ((flag = 1) AND (val > 10)))]
@@ -34,7 +34,7 @@ FROM (SELECT COUNT(DISTINCT grp) AS d_cnt FROM metrics WHERE flag = 1) a
 CROSS JOIN (SELECT MIN(val) AS lo FROM metrics WHERE grp = 1) b
 CROSS JOIN (SELECT MAX(val) AS hi FROM metrics WHERE grp = 2) c
 ---- optimized
-Aggregate: groupBy=[[]], aggr=[[COUNT(DISTINCT __fused_arg_0), MIN(__fused_arg_1), MAX(__fused_arg_2)]]
+Aggregate: groupBy=[[]], aggr=[[COUNT(DISTINCT __fused_arg_0) AS d_cnt, MIN(__fused_arg_1) AS lo, MAX(__fused_arg_2) AS hi]]
 └─ Project: [CASE WHEN (flag = 1) THEN grp END AS __fused_arg_0, CASE WHEN (grp = 1) THEN val END AS __fused_arg_1, CASE WHEN (grp = 2) THEN val END AS __fused_arg_2]
    └─ Filter: ((flag = 1) OR (grp IN (1, 2)))
       └─ TableScan: metrics projection=[grp, val, flag], filters=[((flag = 1) OR (grp IN (1, 2)))]

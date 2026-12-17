@@ -11,7 +11,7 @@ ORDER BY d.region NULLS LAST
 ---- optimized
 Sort: [region ASC NULLS LAST]
 └─ Project: [region, SUM(qty) AS total_qty]
-   └─ Aggregate: groupBy=[[region]], aggr=[[SUM(SUM(qty))]]
+   └─ Aggregate: groupBy=[[region]], aggr=[[SUM(SUM(qty)) AS SUM(qty)]]
       └─ Join (Inner): on=[id = k]
          ├─ TableScan: dim projection=[id, region]
          └─ Filter: (SUM(qty) > 5)
@@ -29,7 +29,7 @@ ORDER BY d.region NULLS LAST
 ---- optimized
 Sort: [region ASC NULLS LAST]
 └─ Project: [region, COUNT(*) AS row_cnt]
-   └─ Aggregate: groupBy=[[region]], aggr=[[SUM(COUNT(*))]]
+   └─ Aggregate: groupBy=[[region]], aggr=[[SUM(COUNT(*)) AS COUNT(*)]]
       └─ Join (Inner): on=[id = k]
          ├─ TableScan: dim projection=[id, region]
          └─ Filter: (COUNT(*) >= 2)
@@ -51,7 +51,7 @@ ORDER BY d.region NULLS LAST
 ---- optimized
 Sort: [region ASC NULLS LAST]
 └─ Project: [region, SUM(qty) AS total_qty]
-   └─ Aggregate: groupBy=[[region]], aggr=[[SUM(SUM(qty))]]
+   └─ Aggregate: groupBy=[[region]], aggr=[[SUM(SUM(qty)) AS SUM(qty)]]
       └─ Join (Inner): on=[id = k, tag = k2]
          ├─ TableScan: dim projection=[id, region, tag]
          └─ Filter: (SUM(qty) > 5)
