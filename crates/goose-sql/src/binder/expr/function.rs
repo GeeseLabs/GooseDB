@@ -115,6 +115,9 @@ impl SqlBinder<'_> {
                     "TRY requires one unmodified expression"
                 ));
             }
+            if matches!(args_list, [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)]) {
+                exn::bail!(SqlError::invalid_sql("TRY requires a scalar expression"));
+            }
             let mut args = self.lower_fn_args(args_list, scope, aliases)?;
             let expr = args.remove(0);
             goose_function::check::validate_try_operand(&expr).map_err(SqlError::from_function)?;

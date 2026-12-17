@@ -763,19 +763,35 @@ fn bind_typed_string(ts: &ast::TypedString) -> exn::Result<UntypedExpr, SqlError
 pub(in crate::binder) struct NamedExpr {
     pub(in crate::binder) expr: Expr,
     pub(in crate::binder) name: String,
+    pub(in crate::binder) aliased: bool,
 }
 
 impl NamedExpr {
-    pub(in crate::binder) fn new(expr: Expr, name: impl Into<String>) -> Self {
+    pub(in crate::binder) fn aliased(expr: Expr, name: impl Into<String>) -> Self {
         Self {
             expr,
             name: name.into(),
+            aliased: true,
+        }
+    }
+
+    pub(in crate::binder) fn with_name(expr: Expr, name: impl Into<String>) -> Self {
+        let name = name.into();
+        let aliased = expr.output_name() != name;
+        Self {
+            expr,
+            name,
+            aliased,
         }
     }
 
     pub(in crate::binder) fn unnamed(expr: Expr) -> Self {
         let name = expr.output_name();
-        Self { expr, name }
+        Self {
+            expr,
+            name,
+            aliased: false,
+        }
     }
 }
 

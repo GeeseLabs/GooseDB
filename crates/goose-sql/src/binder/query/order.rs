@@ -155,7 +155,7 @@ impl SqlBinder<'_> {
                 reject_unnest(&hidden, "ORDER BY")?;
                 let alias = self.next_unique_col("order");
                 let slot = proj_exprs.len();
-                proj_exprs.push(NamedExpr::new(hidden, alias));
+                proj_exprs.push(NamedExpr::aliased(hidden, alias));
                 keys.push((PlannedOrderKey::Slot(slot), asc, nulls_first));
             } else {
                 let ir = self.bind_expr(&oe.expr, &prospective_out_scope)?;

@@ -184,7 +184,7 @@ impl SqlBinder<'_> {
             } else {
                 &col.orig_name
             };
-            expanded.push(NamedExpr::new(expr, output));
+            expanded.push(NamedExpr::with_name(expr, output));
         }
         if expanded.is_empty() && !excluded.is_empty() {
             exn::bail!(SqlError::invalid_sql("Wildcard excluded every column"));
@@ -278,6 +278,7 @@ impl SqlBinder<'_> {
         };
         for item in projections {
             item.expr = lift(item.expr.take())?;
+            item.aliased |= item.expr.output_name() != item.name;
         }
         for (_, alias) in aliases {
             *alias = lift(alias.take())?;
@@ -319,7 +320,11 @@ impl SqlBinder<'_> {
             .chain(qualify.map(NamedExpr::unnamed))
             .enumerate()
         {
-            let NamedExpr { expr, name } = item;
+            let NamedExpr {
+                expr,
+                name,
+                aliased,
+            } = item;
             let result = try_transform_expr_up::<exn::Exn<SqlError>, _>(expr, &mut |mut node| {
                 let Expr::WindowFunction(w) = &mut node else {
                     return Ok(Transformed::no(node));
@@ -371,7 +376,13 @@ impl SqlBinder<'_> {
                 Ok(Transformed::yes(column))
             })?;
             if idx < visible_len {
-                projections.push(NamedExpr::new(result.data, name));
+                let is_aliased =
+                    aliased || (result.transformed && result.data.output_name() != name);
+                projections.push(NamedExpr {
+                    expr: result.data,
+                    name,
+                    aliased: is_aliased,
+                });
             } else {
                 qualify_pred = Some(result.data);
             }
@@ -413,10 +424,11 @@ pub(super) fn build_aggregate_plan(
     let mut extracted_aggs: Vec<(ColumnId, Expr)> = Vec::new();
     let mut rewritten_projs = Vec::with_capacity(proj_exprs.len());
     for pe in proj_exprs {
-        rewritten_projs.push(NamedExpr::new(
-            extract_aggregates(pe.expr, &mut extracted_aggs)?,
-            pe.name,
-        ));
+        rewritten_projs.push(NamedExpr {
+            expr: extract_aggregates(pe.expr, &mut extracted_aggs)?,
+            name: pe.name,
+            aliased: pe.aliased,
+        });
     }
     let rewritten_having = bound_having
         .map(|h| extract_aggregates(h, &mut extracted_aggs))
@@ -481,7 +493,13 @@ pub(super) fn build_aggregate_plan(
         } else {
             "ORDER BY"
         };
-        final_projs.push(NamedExpr::new(resolve(rp.expr, clause)?, rp.name));
+        let resolved = resolve(rp.expr, clause)?;
+        let is_aliased = rp.aliased || resolved.output_name() != rp.name;
+        final_projs.push(NamedExpr {
+            expr: resolved,
+            name: rp.name,
+            aliased: is_aliased,
+        });
     }
 
     plan = LogicalPlan::Aggregate {

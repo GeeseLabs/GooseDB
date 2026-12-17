@@ -401,10 +401,10 @@ impl SqlBinder<'_> {
                     .map_err(SqlError::from)
             })
             .collect::<Result<_, _>>()?;
-        let final_exprs: Vec<Expr> = final_projs.into_iter().map(|p| p.expr).collect();
-        assign_project_ids(&final_exprs, &mut final_fields);
+        assign_project_ids(&final_projs, &mut final_fields);
         let final_schema = Schema::new(final_fields);
-        let out_scope = build_output_scope(&final_schema, &final_exprs, &from_scope);
+        let out_scope = build_output_scope(&final_schema, &final_projs, &from_scope);
+        let final_exprs: Vec<Expr> = final_projs.into_iter().map(|p| p.expr).collect();
         plan = LogicalPlan::Project {
             input: Box::new(window_plan),
             exprs: final_exprs,
@@ -493,7 +493,7 @@ impl SqlBinder<'_> {
                         _ => None,
                     });
                     proj_exprs.push(match name {
-                        Some(n) => NamedExpr::new(expr, n),
+                        Some(n) => NamedExpr::with_name(expr, n),
                         None => NamedExpr::unnamed(expr),
                     });
                 }
@@ -501,7 +501,7 @@ impl SqlBinder<'_> {
                     let ir = self.bind_expr(expr, from_scope)?;
                     let name = declared_name(alias);
                     aliases.push((name.clone(), ir.clone()));
-                    proj_exprs.push(NamedExpr::new(ir, name));
+                    proj_exprs.push(NamedExpr::aliased(ir, name));
                 }
                 SelectItem::Wildcard(opts) => {
                     proj_exprs.extend(self.expand_wildcard(

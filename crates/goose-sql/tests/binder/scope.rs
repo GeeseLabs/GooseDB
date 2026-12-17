@@ -211,3 +211,55 @@ fn output_scope_keeps_qualifiers_of_passthrough_columns() {
     let err = bind_error("SELECT t.b, 1 AS one FROM t ORDER BY t.one");
     assert_eq!(err.code, ErrorCode::InvalidSql);
 }
+
+#[test]
+fn aliased_and_swapped_projections_get_fresh_ids_and_drop_qualifiers() {
+    // Duplicate aliases get distinct fresh ColumnIds.
+    let dup = bind("SELECT a AS x, b AS x FROM t");
+    let dup_schema = dup.schema();
+    assert_eq!(dup_schema.field(0).name, "x");
+    assert_eq!(dup_schema.field(1).name, "x");
+    assert_ne!(
+        dup_schema.field(0).column_id(),
+        dup_schema.field(1).column_id()
+    );
+
+    // Swapped aliases get fresh ColumnIds (never reusing scan IDs) and drop table qualifiers.
+    let swapped = bind("SELECT t.a AS b, t.b AS a FROM t");
+    let LogicalPlan::Project {
+        input,
+        exprs,
+        schema: swapped_schema,
+    } = &swapped
+    else {
+        panic!("expected Project, got {swapped:?}");
+    };
+    let scan_schema = input.schema();
+    assert_eq!(swapped_schema.field(0).name, "b");
+    assert_eq!(swapped_schema.field(1).name, "a");
+    assert_ne!(
+        swapped_schema.field(0).column_id(),
+        scan_schema.field(0).column_id()
+    );
+    assert_ne!(
+        swapped_schema.field(1).column_id(),
+        scan_schema.field(1).column_id()
+    );
+    assert_eq!(exprs[0], goose_ir::col_ref(scan_schema.field(0)));
+    assert_eq!(exprs[1], goose_ir::col_ref(scan_schema.field(1)));
+
+    // GROUP BY / HAVING / ORDER BY alias resolution stays lossless without Expr::Alias.
+    let grouped =
+        bind("SELECT a AS k, COUNT(*) AS cnt FROM t GROUP BY k HAVING cnt > 1 ORDER BY k");
+    assert_eq!(grouped.schema().field(0).name, "k");
+    assert_eq!(grouped.schema().field(1).name, "cnt");
+
+    // TRY(*) preserves its dedicated scalar-expression error message.
+    let err = bind_error("SELECT TRY(*)");
+    assert_eq!(err.code, ErrorCode::InvalidSql);
+    assert!(
+        err.message.contains("TRY requires a scalar expression"),
+        "{}",
+        err.message
+    );
+}
