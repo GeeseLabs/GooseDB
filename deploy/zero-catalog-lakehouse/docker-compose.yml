@@ -1,0 +1,172 @@
+# Copyright 2026 GooseDB Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# 5-Minute Zero-Catalog Composable Lakehouse:
+#   PostgreSQL 16 -> Postberg (CDC) -> GooseFlow (Dynamic Tables) -> GooseDB
+#
+# Zero Hive Metastore, zero Glue/Polaris/REST catalog, zero Kafka/Debezium, zero Flink.
+# Curated Iceberg v3 tables live on pure S3 / MinIO via GooseDB's `iceberg-s3` catalog.
+#
+# Local quickstart defaults (override via environment variables for custom builds/images):
+#   docker compose -f deploy/zero-catalog-lakehouse/docker-compose.yml up -d --build
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: "${PG_PASSWORD:-lakehouse-dev-pw}"
+      POSTGRES_DB: shop
+    command:
+      - "postgres"
+      - "-c"
+      - "wal_level=logical"
+      - "-c"
+      - "max_replication_slots=8"
+      - "-c"
+      - "max_wal_senders=8"
+    ports:
+      - "${LAKEHOUSE_PG_PORT:-127.0.0.1:5439}:5432"
+    volumes:
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d shop"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  minio:
+    image: "${MINIO_IMAGE:-minio/minio:RELEASE.2024-07-16T23-46-41Z}"
+    environment:
+      MINIO_ROOT_USER: "${MINIO_ROOT_USER:-minioadmin}"
+      MINIO_ROOT_PASSWORD: "${MINIO_ROOT_PASSWORD:-minioadmin}"
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - "mkdir -p /data/lakehouse && exec minio server /data --console-address :9001"
+    ports:
+      - "${LAKEHOUSE_MINIO_PORT:-127.0.0.1:9000}:9000"
+      - "${LAKEHOUSE_MINIO_CONSOLE_PORT:-127.0.0.1:9001}:9001"
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  postberg:
+    build:
+      context: "${POSTBERG_BUILD_CONTEXT:-https://github.com/GeeseLabs/postberg.git#main}"
+      dockerfile: Dockerfile
+    image: "${POSTBERG_IMAGE:-postberg:local}"
+    user: "0:0"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGPASSWORD: "${PG_PASSWORD:-lakehouse-dev-pw}"
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        mkdir -p /warehouse/raw /warehouse/spool /warehouse/catalog
+        ln -sfn /warehouse/raw/customers/table /warehouse/catalog/customers
+        ln -sfn /warehouse/raw/orders/table /warehouse/catalog/orders
+        postberg apply --config /etc/postberg/postberg.toml
+        exec postberg run --config /etc/postberg/postberg.toml
+    volumes:
+      - ./postberg/postberg.toml:/etc/postberg/postberg.toml:ro
+      - lakehouse-warehouse:/warehouse
+    ports:
+      - "${LAKEHOUSE_POSTBERG_METRICS_PORT:-127.0.0.1:9108}:9108"
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /warehouse/raw/orders/table/metadata/version-hint.text && test -f /warehouse/raw/customers/table/metadata/version-hint.text"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+      start_period: 3s
+
+  goose:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    image: "${GOOSE_IMAGE:-goose:local}"
+    user: "0:0"
+    depends_on:
+      minio:
+        condition: service_healthy
+      postberg:
+        condition: service_healthy
+    environment:
+      AWS_ACCESS_KEY_ID: "${MINIO_ROOT_USER:-minioadmin}"
+      AWS_SECRET_ACCESS_KEY: "${MINIO_ROOT_PASSWORD:-minioadmin}"
+      AWS_REGION: us-east-1
+      GOOSE_TOKEN: "${GOOSE_CLIENT_TOKEN:-goose-lakehouse-token}"
+    command:
+      - "serve"
+      - "--workspace"
+      - "/etc/goose/Goosefile"
+      - "--allow-local-paths"
+      - "--scratch-dir"
+      - "/scratch"
+      - "--http"
+      - "0.0.0.0:8080"
+    volumes:
+      - ./goose/Goosefile:/etc/goose/Goosefile:ro
+      - lakehouse-warehouse:/warehouse
+      - goose-scratch:/scratch
+    ports:
+      - "${LAKEHOUSE_GOOSE_PORT:-127.0.0.1:8080}:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/readyz"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  gooseflow:
+    build:
+      context: "${GOOSEFLOW_BUILD_CONTEXT:-https://github.com/GeeseLabs/gooseflow.git#main}"
+      dockerfile: Dockerfile
+    image: "${GOOSEFLOW_IMAGE:-gooseflow:local}"
+    user: "0:0"
+    depends_on:
+      goose:
+        condition: service_healthy
+      postberg:
+        condition: service_healthy
+    environment:
+      GOOSE_TOKEN: "${GOOSE_CLIENT_TOKEN:-goose-lakehouse-token}"
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        mkdir -p /warehouse/state
+        exec gooseflow flock control /etc/gooseflow/models.sql \
+          --warehouse /etc/gooseflow/warehouse.json \
+          --endpoint http://goose:8080 \
+          --token-env GOOSE_TOKEN \
+          --catalog-state /warehouse/state/catalog_state.json \
+          --poll-interval-ms 5000
+    volumes:
+      - ./gooseflow/models.sql:/etc/gooseflow/models.sql:ro
+      - ./gooseflow/warehouse.json:/etc/gooseflow/warehouse.json:ro
+      - lakehouse-warehouse:/warehouse
+
+volumes:
+  pg-data:
+  minio-data:
+  lakehouse-warehouse:
+  goose-scratch:

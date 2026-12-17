@@ -1,0 +1,38 @@
+# Copyright 2026 GooseDB Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Declarative Postberg CDC config: replicates PostgreSQL 16 directly into
+# zero-catalog Apache Iceberg v3 tables (no Kafka, no Debezium, no catalog server).
+
+[source]
+database = "shop"
+host = "postgres"
+namespace = "public"
+port = 5432
+publication = "postberg_pub"
+slot = "postberg_lakehouse"
+sslmode = "disable"
+tables = ["customers", "orders"]
+user = "postgres"
+
+[destination]
+directory = "/warehouse/raw"
+iceberg_version = 3
+kind = "local"
+
+[sync]
+flush_interval_ms = 500
+flush_max_events = 1000
+metrics_addr = "0.0.0.0:9108"
+spool_dir = "/warehouse/spool"
