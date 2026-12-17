@@ -28,6 +28,10 @@ use goose_ir::col_ref;
 use goose_ir::col_with_id;
 use goose_ir::combine_conjunction;
 use goose_ir::lit;
+use goose_ir::memo::PlanFeatures;
+use goose_ir::memo::PlanId;
+use goose_ir::memo::PlanMemo;
+use goose_ir::memo::ScopeId;
 use goose_ir::next_column_id;
 use goose_ir::split_conjunction;
 use goose_ir::transform_expr_up_opt;
@@ -50,6 +54,69 @@ impl OptimizerRule for MergeSameTableAggregates {
             None => Transformed::no(p),
         });
         Ok((r.data, r.transformed))
+    }
+    fn optimize_with_memo_id(
+        &self,
+        plan: LogicalPlan,
+        root_id: PlanId,
+        _stats: Option<&dyn goose_ir::StatisticsProvider>,
+        memo: &mut PlanMemo,
+    ) -> Result<(LogicalPlan, bool, Option<PlanId>), IrError> {
+        #[stacksafe::stacksafe]
+        fn walk(
+            plan: LogicalPlan,
+            id: PlanId,
+            memo: &mut PlanMemo,
+        ) -> (LogicalPlan, bool, Option<PlanId>) {
+            let features = memo.features_of(id);
+            if !features.contains(PlanFeatures::HAS_AGGREGATE)
+                || !features.contains(PlanFeatures::HAS_JOIN)
+                || memo.is_subtree_fixed(id, ScopeId::EMPTY, crate::SUBTREE_FUSE_AGGREGATES)
+            {
+                return (plan, false, Some(id));
+            }
+            if let Some(fused) = fuse(&plan) {
+                let mut cur = fused;
+                let cur_id = memo.intern(&cur);
+                let (next, _, next_id) = walk_children(cur, cur_id, memo);
+                cur = next;
+                return (cur, true, next_id);
+            }
+            let (out, changed, out_id) = walk_children(plan, id, memo);
+            if !changed {
+                memo.mark_subtree_fixed(id, ScopeId::EMPTY, crate::SUBTREE_FUSE_AGGREGATES);
+            }
+            (out, changed, out_id)
+        }
+        #[stacksafe::stacksafe]
+        fn walk_children(
+            mut plan: LogicalPlan,
+            id: PlanId,
+            memo: &mut PlanMemo,
+        ) -> (LogicalPlan, bool, Option<PlanId>) {
+            let cids: Vec<PlanId> = memo.child_ids_of(id).to_vec();
+            let mut changed = false;
+            let mut new_cids: Vec<PlanId> = Vec::with_capacity(cids.len());
+            let mut idx = 0usize;
+            let Ok(()) = plan.try_for_each_child_mut(|child| {
+                let cid = cids[idx];
+                idx += 1;
+                let (next, c_changed, next_cid) = walk(child.take(), cid, memo);
+                changed |= c_changed;
+                let resolved_cid = next_cid.unwrap_or_else(|| memo.intern(&next));
+                *child = next;
+                new_cids.push(resolved_cid);
+                Ok::<_, std::convert::Infallible>(())
+            });
+            let out_id = if changed {
+                Some(memo.intern_with_children(&plan, &new_cids))
+            } else {
+                Some(id)
+            };
+            (plan, changed, out_id)
+        }
+        let (out, changed, out_id) = walk(plan, root_id, memo);
+        Ok((out, changed, out_id))
     }
 }
 struct Branch {
@@ -75,7 +142,22 @@ fn plain(e: &Expr, schema: &Schema) -> Option<Expr> {
     .map(|v| v.data)
 }
 fn branch(mut p: &LogicalPlan) -> Option<Branch> {
-    let mut outputs: Vec<usize> = (0..p.schema().len()).collect();
+    let mut probe = p;
+    while let LogicalPlan::Project { input, .. } = probe {
+        probe = input;
+    }
+    if !matches!(
+        probe,
+        LogicalPlan::Aggregate {
+            group_exprs,
+            grouping_sets,
+            default_groups,
+            ..
+        } if group_exprs.is_empty() && grouping_sets.is_empty() && default_groups.is_empty()
+    ) {
+        return None;
+    }
+    let mut outputs: Vec<usize> = (0..p.schema_ref().len()).collect();
     while let LogicalPlan::Project { input, exprs, .. } = p {
         let schema = input.schema();
         outputs = outputs

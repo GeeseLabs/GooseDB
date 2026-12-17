@@ -333,7 +333,25 @@ pub fn canonical(p: &LogicalPlan) -> Option<LogicalPlan> {
     let input_schema = match p {
         TableScan(s) if s.limit.is_none() => scan_schema(s),
         Values { rows, .. } if rows.iter().flatten().any(is_repr_sensitive) => return None,
-        CteRef { .. } | Values { .. } => return Some(p.clone()),
+        CteRef { id, schema } => {
+            let mut schema = schema.clone();
+            for (i, f) in schema.fields.iter_mut().enumerate() {
+                f.id = Some(ColumnId((i + 1) as u32));
+                f.name.clear();
+            }
+            return Some(CteRef { id: *id, schema });
+        }
+        Values { schema, rows } => {
+            let mut schema = schema.clone();
+            for (i, f) in schema.fields.iter_mut().enumerate() {
+                f.id = Some(ColumnId((i + 1) as u32));
+                f.name.clear();
+            }
+            return Some(Values {
+                schema,
+                rows: rows.clone(),
+            });
+        }
         WithCtes { .. } => return None,
         Aggregate { default_groups, .. }
             if default_groups.iter().flatten().any(is_repr_sensitive) =>
@@ -418,11 +436,170 @@ pub fn total(e: &Expr, s: &Schema) -> bool {
     goose_function::expr_is_infallible(e, Some(s))
 }
 
+fn unique_bound_slot_all_bound(schema: &Schema, id: ColumnId) -> Result<Option<usize>, ()> {
+    let mut found = None;
+    for (i, f) in schema.fields.iter().enumerate() {
+        if f.id == Some(id) {
+            if found.is_some() {
+                return Err(());
+            }
+            found = Some(i);
+        }
+    }
+    Ok(found)
+}
+
+#[stacksafe::stacksafe]
+fn try_split_simple_bound_equi_join_rec(
+    cur: &Expr,
+    left_schema: &Schema,
+    right_schema: &Schema,
+    require_same_type: bool,
+    out: &mut Option<&mut Vec<(Expr, Expr)>>,
+) -> bool {
+    let Expr::BinaryExpr {
+        left,
+        op,
+        right,
+        data_type,
+    } = cur
+    else {
+        return false;
+    };
+    if !matches!(
+        data_type,
+        goose_ir::DataType::Boolean | goose_ir::DataType::Null
+    ) {
+        return false;
+    }
+    match op {
+        goose_ir::BinaryOp::And => {
+            try_split_simple_bound_equi_join_rec(
+                left,
+                left_schema,
+                right_schema,
+                require_same_type,
+                out,
+            ) && try_split_simple_bound_equi_join_rec(
+                right,
+                left_schema,
+                right_schema,
+                require_same_type,
+                out,
+            )
+        }
+        goose_ir::BinaryOp::Eq => {
+            let (Expr::Column { id: lid, .. }, Expr::Column { id: rid, .. }) =
+                (left.as_ref(), right.as_ref())
+            else {
+                return false;
+            };
+            if !lid.is_bound() || !rid.is_bound() {
+                return false;
+            }
+            let Ok(ll) = unique_bound_slot_all_bound(left_schema, *lid) else {
+                return false;
+            };
+            let Ok(lr) = unique_bound_slot_all_bound(right_schema, *lid) else {
+                return false;
+            };
+            let Ok(rl) = unique_bound_slot_all_bound(left_schema, *rid) else {
+                return false;
+            };
+            let Ok(rr) = unique_bound_slot_all_bound(right_schema, *rid) else {
+                return false;
+            };
+            let (li, ri, a, b) = match (ll, lr, rl, rr) {
+                (Some(li), None, None, Some(ri)) => (li, ri, left.as_ref(), right.as_ref()),
+                (None, Some(ri), Some(li), None) => (li, ri, right.as_ref(), left.as_ref()),
+                _ => return false,
+            };
+            let ta = &left_schema.fields[li].data_type;
+            let tb = &right_schema.fields[ri].data_type;
+            let type_ok = if require_same_type {
+                ta == tb
+            } else {
+                ta == tb || (ta.is_numeric() && tb.is_numeric())
+            };
+            if !type_ok {
+                return false;
+            }
+            if let Some(vec) = out.as_deref_mut() {
+                vec.push((a.clone(), b.clone()));
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn try_split_simple_bound_equi_join(
+    cond: &Expr,
+    left_schema: &Schema,
+    right_schema: &Schema,
+    require_same_type: bool,
+) -> Option<Vec<(Expr, Expr)>> {
+    if !left_schema
+        .fields
+        .iter()
+        .all(|f| f.id.is_some_and(ColumnId::is_bound))
+        || !right_schema
+            .fields
+            .iter()
+            .all(|f| f.id.is_some_and(ColumnId::is_bound))
+    {
+        return None;
+    }
+    let mut on = Vec::new();
+    let ok = try_split_simple_bound_equi_join_rec(
+        cond,
+        left_schema,
+        right_schema,
+        require_same_type,
+        &mut Some(&mut on),
+    );
+    ok.then_some(on)
+}
+
+pub(crate) fn is_simple_bound_equi_join_safe(
+    cond: &Expr,
+    left_schema: &Schema,
+    right_schema: &Schema,
+    require_same_type: bool,
+) -> bool {
+    if !left_schema
+        .fields
+        .iter()
+        .all(|f| f.id.is_some_and(ColumnId::is_bound))
+        || !right_schema
+            .fields
+            .iter()
+            .all(|f| f.id.is_some_and(ColumnId::is_bound))
+    {
+        return false;
+    }
+    try_split_simple_bound_equi_join_rec(
+        cond,
+        left_schema,
+        right_schema,
+        require_same_type,
+        &mut None,
+    )
+}
+
 pub fn split_join_condition_infallible(
     condition: Option<&Expr>,
     left_schema: &Schema,
     right_schema: &Schema,
 ) -> (Vec<(Expr, Expr)>, Option<Expr>) {
+    let Some(cond) = condition else {
+        return (Vec::new(), None);
+    };
+    if let Some(on) = try_split_simple_bound_equi_join(cond, left_schema, right_schema, false) {
+        return (on, None);
+    }
     let merged = left_schema.merge(right_schema);
-    goose_ir::split_join_condition_with(condition, left_schema, right_schema, |c| total(c, &merged))
+    goose_ir::split_join_condition_with(Some(cond), left_schema, right_schema, |c| {
+        total(c, &merged)
+    })
 }

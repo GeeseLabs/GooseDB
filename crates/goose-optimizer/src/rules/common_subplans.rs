@@ -442,34 +442,34 @@ fn optimize_common_subplans(
             let id = *id;
             let schema = p.schema();
             let source = definition.schema();
-            let shared = LogicalPlan::CteRef {
-                id,
-                schema: source.clone(),
-            };
             if !created.iter().any(|(existing, _)| *existing == id) {
                 created.push((id, (*definition).clone()));
             }
-            let same_fields = columns.iter().copied().eq(0..source.len())
-                && source == schema
-                && source
-                    .fields
-                    .iter()
-                    .zip(&schema.fields)
-                    .all(|(a, b)| a.qualifier == b.qualifier);
-            if same_fields {
+            let can_direct_ref = columns.iter().copied().eq(0..source.len())
+                && source.len() == schema.len()
+                && source.fields.iter().zip(&schema.fields).all(|(d, s)| {
+                    s.name == d.name && s.data_type == d.data_type && s.nullable == d.nullable
+                });
+            if can_direct_ref {
                 *pos = ends[index];
                 return Ok(Transformed::yes(super::bindings::wrap_filter(
-                    shared,
+                    LogicalPlan::CteRef { id, schema },
                     residual.clone(),
                 )));
+            }
+            let mut fresh_source = source.clone();
+            for f in &mut fresh_source.fields {
+                if f.column_id().is_bound() {
+                    f.id = Some(goose_ir::next_column_id());
+                }
             }
             let exprs = columns
                 .iter()
                 .zip(&schema.fields)
                 .map(|(&i, d)| {
-                    let f = source.field(i);
+                    let f = fresh_source.field(i);
                     let e = col_ref(f);
-                    (slot(&e, &source) == Some(i)).then(|| {
+                    (slot(&e, &fresh_source) == Some(i)).then(|| {
                         if e.output_name() == d.name {
                             e
                         } else {
@@ -482,7 +482,10 @@ fn optimize_common_subplans(
                 *pos = ends[index];
                 return Ok(Transformed::yes(super::bindings::wrap_filter(
                     LogicalPlan::Project {
-                        input: Box::new(shared),
+                        input: Box::new(LogicalPlan::CteRef {
+                            id,
+                            schema: fresh_source,
+                        }),
                         exprs,
                         schema,
                     },
@@ -600,9 +603,37 @@ fn optimize_common_subplans(
     } else {
         transform_plan_up(r.data, &mut |p| {
             Ok(match p {
-                LogicalPlan::CteRef { id, .. } => {
+                LogicalPlan::CteRef { id, ref schema } => {
                     if let Some(def) = single_defs.remove(&id) {
-                        Transformed::yes(def)
+                        let def_schema = def.schema();
+                        let exact = def_schema == *schema
+                            && def_schema
+                                .fields
+                                .iter()
+                                .zip(&schema.fields)
+                                .all(|(a, b)| a.qualifier == b.qualifier);
+                        if exact {
+                            Transformed::yes(def)
+                        } else {
+                            let exprs = def_schema
+                                .fields
+                                .iter()
+                                .zip(&schema.fields)
+                                .map(|(src, dst)| {
+                                    let e = col_ref(src);
+                                    if e.output_name() == dst.name {
+                                        e
+                                    } else {
+                                        e.alias(&dst.name)
+                                    }
+                                })
+                                .collect();
+                            Transformed::yes(LogicalPlan::Project {
+                                input: Box::new(def),
+                                exprs,
+                                schema: schema.clone(),
+                            })
+                        }
                     } else {
                         Transformed::no(p)
                     }

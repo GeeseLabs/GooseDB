@@ -28,6 +28,10 @@ use goose_ir::col_ref;
 use goose_ir::combine_conjunction;
 use goose_ir::is_not_null;
 use goose_ir::max;
+use goose_ir::memo::PlanFeatures;
+use goose_ir::memo::PlanId;
+use goose_ir::memo::PlanMemo;
+use goose_ir::memo::ScopeId;
 use goose_ir::min;
 use goose_ir::next_column_id;
 use goose_ir::split_conjunction;
@@ -36,6 +40,8 @@ use super::bindings::ExprKey;
 use super::bindings::resolved_col_ref;
 use super::bindings::unalias;
 use crate::OptimizerRule;
+use crate::SUBTREE_EXISTENTIAL_FALSE;
+use crate::SUBTREE_EXISTENTIAL_TRUE;
 use crate::cardinality::CardinalityEstimate;
 use crate::cardinality::estimate_cardinality_with_ctes;
 
@@ -438,11 +444,38 @@ impl DisjointInnerEquiJoin<'_> {
     }
 }
 
-fn dedup_unprojected_join_side(
+struct LazyCteCards<'a, 'm> {
+    stats: Option<&'a dyn StatisticsProvider>,
+    cte_defs: &'a HashMap<u64, &'a LogicalPlan>,
+    cte_order: &'a [(u64, &'a LogicalPlan, ScopeId)],
+    memo: &'m mut PlanMemo,
+    cache: HashMap<u64, CardinalityEstimate>,
+}
+
+impl<'a> LazyCteCards<'a, '_> {
+    fn ensure_all(&mut self) -> &HashMap<u64, CardinalityEstimate> {
+        if self.cache.len() < self.cte_defs.len() {
+            // Estimate enclosing CTEs in lexical definition order so every earlier CTE
+            // populates `memo.stats_cache` before any later CTE referencing it.
+            for &(cid, def_plan, scope) in self.cte_order {
+                if let std::collections::hash_map::Entry::Vacant(e) = self.cache.entry(cid) {
+                    let est = self
+                        .memo
+                        .row_estimate_with_ctes(def_plan, scope, self.stats, self.cte_defs)
+                        .cardinality();
+                    e.insert(est);
+                }
+            }
+        }
+        &self.cache
+    }
+}
+
+fn dedup_unprojected_join_side<'a>(
     p: &LogicalPlan,
     stats: Option<&dyn StatisticsProvider>,
-    cte_cards: &HashMap<u64, CardinalityEstimate>,
-    cte_defs: &HashMap<u64, &LogicalPlan>,
+    cte_cards: &mut LazyCteCards<'a, '_>,
+    cte_defs: &HashMap<u64, &'a LogicalPlan>,
 ) -> Option<LogicalPlan> {
     let LogicalPlan::Project {
         input,
@@ -483,8 +516,9 @@ fn dedup_unprojected_join_side(
         return None;
     }
     let cte_plan = |id| cte_defs.get(&id).copied();
-    let fact_est = estimate_cardinality_with_ctes(fact, stats, cte_cards, cte_plan).est_rows;
-    let dim_est = estimate_cardinality_with_ctes(dim, stats, cte_cards, cte_plan).est_rows;
+    let cards = cte_cards.ensure_all();
+    let fact_est = estimate_cardinality_with_ctes(fact, stats, cards, cte_plan).est_rows;
+    let dim_est = estimate_cardinality_with_ctes(dim, stats, cards, cte_plan).est_rows;
     let key_width: f64 = key_fields
         .iter()
         .map(|f| f.data_type.nominal_byte_width() as f64)
@@ -549,11 +583,11 @@ fn dedup_unprojected_join_side(
 /// set-equivalent to `LeftSemi(dim, fact)`. Converting it to `LeftSemi` eliminates join
 /// multiplicity fanout and lets the physical planner flip small `dim` onto the build side
 /// as `RightSemi` (preserving runtime filter pushdown and enabling early probe termination).
-fn semi_unprojected_join_side(
+fn semi_unprojected_join_side<'a>(
     p: &LogicalPlan,
     stats: Option<&dyn StatisticsProvider>,
-    cte_cards: &HashMap<u64, CardinalityEstimate>,
-    cte_defs: &HashMap<u64, &LogicalPlan>,
+    cte_cards: &mut LazyCteCards<'a, '_>,
+    cte_defs: &HashMap<u64, &'a LogicalPlan>,
 ) -> Option<LogicalPlan> {
     let LogicalPlan::Aggregate {
         input,
@@ -622,8 +656,9 @@ fn semi_unprojected_join_side(
     // `JoinReorder` can consider joining it early with `dim`.
     if matches!(dim, LogicalPlan::Join { .. }) {
         let cte_plan = |id| cte_defs.get(&id).copied();
-        let fact_est = estimate_cardinality_with_ctes(fact, stats, cte_cards, cte_plan).est_rows;
-        let dim_est = estimate_cardinality_with_ctes(dim, stats, cte_cards, cte_plan).est_rows;
+        let cards = cte_cards.ensure_all();
+        let fact_est = estimate_cardinality_with_ctes(fact, stats, cards, cte_plan).est_rows;
+        let dim_est = estimate_cardinality_with_ctes(dim, stats, cards, cte_plan).est_rows;
         if fact_est < dim_est {
             return None;
         }
@@ -678,6 +713,30 @@ impl OptimizerRule for ExistentialSelfJoin {
         plan: LogicalPlan,
         stats: Option<&dyn StatisticsProvider>,
     ) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
+        let mut memo = PlanMemo::new();
+        let root_id = memo.intern(&plan);
+        let (plan, changed, _) = self.optimize_with_memo_id(plan, root_id, stats, &mut memo)?;
+        Ok((plan, changed))
+    }
+
+    fn optimize_with_memo(
+        &self,
+        plan: LogicalPlan,
+        stats: Option<&dyn StatisticsProvider>,
+        memo: &mut PlanMemo,
+    ) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
+        let root_id = memo.intern(&plan);
+        let (plan, changed, _) = self.optimize_with_memo_id(plan, root_id, stats, memo)?;
+        Ok((plan, changed))
+    }
+
+    fn optimize_with_memo_id(
+        &self,
+        plan: LogicalPlan,
+        root_id: PlanId,
+        stats: Option<&dyn StatisticsProvider>,
+        memo: &mut PlanMemo,
+    ) -> Result<(LogicalPlan, bool, Option<PlanId>), goose_ir::IrError> {
         fn collect(p: &LogicalPlan, mode: bool, m: &mut HashMap<u64, bool>) {
             match p {
                 LogicalPlan::CteRef { id, .. } => {
@@ -691,102 +750,245 @@ impl OptimizerRule for ExistentialSelfJoin {
                     }
                 }
                 _ => {
-                    for (i, c) in p.children().iter().enumerate() {
+                    let mut i = 0usize;
+                    let Ok(()) = p.try_for_each_child(|c| {
                         collect(c, child_mode(p, mode, i), m);
-                    }
+                        i += 1;
+                        Ok::<_, std::convert::Infallible>(())
+                    });
                 }
             }
         }
         #[stacksafe::stacksafe]
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "Internal recursive walk threads PlanId, ScopeId, PlanMemo, and CTE maps"
+        )]
         fn walk<'a>(
             p: &'a LogicalPlan,
+            orig_id: PlanId,
+            scope: ScopeId,
             mode: bool,
             m: &HashMap<u64, bool>,
-            stats: Option<&dyn StatisticsProvider>,
-            cte_cards: &HashMap<u64, CardinalityEstimate>,
+            stats: Option<&'a dyn StatisticsProvider>,
+            precomputed_cards: &HashMap<u64, CardinalityEstimate>,
+            cte_order: &[(u64, &'a LogicalPlan, ScopeId)],
             cte_defs: &HashMap<u64, &'a LogicalPlan>,
+            memo: &mut PlanMemo,
         ) -> Result<Option<LogicalPlan>, goose_ir::IrError> {
+            let features = memo.features_of(orig_id);
+            if !features
+                .intersects(PlanFeatures::HAS_JOIN.union(PlanFeatures::HAS_SUBQUERY_OR_OUTER))
+            {
+                return Ok(None);
+            }
+            let tag = if mode {
+                SUBTREE_EXISTENTIAL_TRUE
+            } else {
+                SUBTREE_EXISTENTIAL_FALSE
+            };
+            if memo.is_stats_subtree_fixed(orig_id, scope, tag) {
+                memo.record_subtree_skip();
+                return Ok(None);
+            }
             if let Some(q) = direct(p) {
                 return Ok(Some(q));
             }
-            if let Some(q) = semi_unprojected_join_side(p, stats, cte_cards, cte_defs) {
-                return Ok(Some(q));
+            if matches!(p, LogicalPlan::Aggregate { .. }) {
+                let mut lazy = LazyCteCards {
+                    stats,
+                    cte_defs,
+                    cte_order,
+                    memo,
+                    cache: precomputed_cards.clone(),
+                };
+                if let Some(q) = semi_unprojected_join_side(p, stats, &mut lazy, cte_defs) {
+                    return Ok(Some(q));
+                }
             }
             if mode {
                 if let Some(q) = simplify(p) {
                     return Ok(Some(q));
                 }
-                if let Some(q) = dedup_unprojected_join_side(p, stats, cte_cards, cte_defs) {
-                    return Ok(Some(q));
+                if matches!(p, LogicalPlan::Project { .. }) {
+                    let mut lazy = LazyCteCards {
+                        stats,
+                        cte_defs,
+                        cte_order,
+                        memo,
+                        cache: precomputed_cards.clone(),
+                    };
+                    if let Some(q) = dedup_unprojected_join_side(p, stats, &mut lazy, cte_defs) {
+                        return Ok(Some(q));
+                    }
                 }
             }
             if let LogicalPlan::WithCtes { ctes, body } = p {
+                let orig_children: Vec<PlanId> = memo.child_ids_of(orig_id).to_vec();
                 let mut changed = false;
-                let mut new_ctes = Vec::with_capacity(ctes.len());
-                let mut scoped_cards = cte_cards.clone();
+                let mut new_cte_plans: Vec<Option<LogicalPlan>> = Vec::with_capacity(ctes.len());
+                let mut scoped_cards = precomputed_cards.clone();
+                let mut scoped_order = cte_order.to_vec();
                 let mut defs = cte_defs.clone();
-                for cte in ctes {
+                let mut cur_scope = scope;
+                for (idx, cte) in ctes.iter().enumerate() {
                     let cte_mode = m.get(&cte.id).copied().unwrap_or(false);
-                    let next_plan = if let Some(next) =
-                        walk(&cte.plan, cte_mode, m, stats, &scoped_cards, &defs)?
-                    {
+                    let def_scope = memo.mask_scope(cur_scope, cte.id);
+                    let def_id = orig_children[idx];
+                    let next_opt = walk(
+                        &cte.plan,
+                        def_id,
+                        def_scope,
+                        cte_mode,
+                        m,
+                        stats,
+                        &scoped_cards,
+                        &scoped_order,
+                        &defs,
+                        memo,
+                    )?;
+                    let final_def_id = if let Some(ref next) = next_opt {
                         changed = true;
-                        next
+                        let nid = memo.intern(next);
+                        // Ensure earlier CTEs are in `memo.stats_cache` in lexical order before
+                        // estimating `next`.
+                        let mut lazy = LazyCteCards {
+                            stats,
+                            cte_defs: &defs,
+                            cte_order: &scoped_order,
+                            memo,
+                            cache: scoped_cards.clone(),
+                        };
+                        let _ = lazy.ensure_all();
+                        let est = memo
+                            .row_estimate_with_ctes(next, def_scope, stats, &defs)
+                            .cardinality();
+                        scoped_cards.insert(cte.id, est);
+                        nid
                     } else {
-                        cte.plan.clone()
+                        scoped_cards.remove(&cte.id);
+                        def_id
                     };
-                    let est =
-                        estimate_cardinality_with_ctes(&next_plan, stats, &scoped_cards, |id| {
-                            defs.get(&id).copied()
-                        });
-                    scoped_cards.insert(cte.id, est);
+                    scoped_order.retain(|&(id, _, _)| id != cte.id);
+                    scoped_order.push((cte.id, &cte.plan, def_scope));
                     defs.insert(cte.id, &cte.plan);
-                    new_ctes.push(CteDef {
+                    cur_scope = memo.extend_scope(cur_scope, cte.id, final_def_id, def_scope);
+                    new_cte_plans.push(next_opt);
+                }
+                let body_id = orig_children[ctes.len()];
+                let next_body = walk(
+                    body,
+                    body_id,
+                    cur_scope,
+                    mode,
+                    m,
+                    stats,
+                    &scoped_cards,
+                    &scoped_order,
+                    &defs,
+                    memo,
+                )?;
+                changed |= next_body.is_some();
+                if !changed {
+                    memo.mark_stats_subtree_fixed(orig_id, scope, tag);
+                    return Ok(None);
+                }
+                let new_ctes = ctes
+                    .iter()
+                    .zip(new_cte_plans)
+                    .map(|(cte, next)| CteDef {
                         materialized: cte.materialized,
                         id: cte.id,
-                        plan: next_plan,
-                    });
-                }
-                let next_body = walk(body, mode, m, stats, &scoped_cards, &defs)?;
-                changed |= next_body.is_some();
-                return Ok(if changed {
-                    Some(LogicalPlan::WithCtes {
-                        ctes: new_ctes,
-                        body: Box::new(next_body.unwrap_or_else(|| (**body).clone())),
+                        plan: next.unwrap_or_else(|| cte.plan.clone()),
                     })
-                } else {
-                    None
-                });
+                    .collect();
+                return Ok(Some(LogicalPlan::WithCtes {
+                    ctes: new_ctes,
+                    body: Box::new(next_body.unwrap_or_else(|| (**body).clone())),
+                }));
             }
-            let children = p.children();
-            let mut replacements = Vec::new();
-            let mut changed = false;
-            for (i, c) in children.iter().enumerate() {
-                let next = walk(c, child_mode(p, mode, i), m, stats, cte_cards, cte_defs)?;
-                changed |= next.is_some();
-                replacements.push(next);
-            }
-            if changed {
-                Ok(Some(
-                    p.with_new_children(
-                        children
-                            .into_iter()
-                            .zip(replacements)
-                            .map(|(c, r)| r.unwrap_or_else(|| c.clone()))
-                            .collect(),
-                    )?,
-                ))
+            let mut child_buf = [orig_id; 2];
+            let mut child_vec: Vec<PlanId> = Vec::new();
+            let orig_slice = memo.child_ids_of(orig_id);
+            let num_children = orig_slice.len();
+            if num_children <= 2 {
+                child_buf[..num_children].copy_from_slice(orig_slice);
             } else {
+                child_vec.extend_from_slice(orig_slice);
+            }
+            let orig_ids: &[PlanId] = if num_children <= 2 {
+                &child_buf[..num_children]
+            } else {
+                &child_vec
+            };
+            let mut repl_buf: [Option<LogicalPlan>; 2] = [None, None];
+            let mut repl_vec: Vec<Option<LogicalPlan>> = Vec::new();
+            let mut changed = false;
+            let mut idx = 0usize;
+            p.try_for_each_child(|c| {
+                let next = walk(
+                    c,
+                    orig_ids[idx],
+                    scope,
+                    child_mode(p, mode, idx),
+                    m,
+                    stats,
+                    precomputed_cards,
+                    cte_order,
+                    cte_defs,
+                    memo,
+                )?;
+                changed |= next.is_some();
+                if num_children <= 2 {
+                    repl_buf[idx] = next;
+                } else {
+                    repl_vec.push(next);
+                }
+                idx += 1;
+                Ok::<_, goose_ir::IrError>(())
+            })?;
+            if changed {
+                let mut built = Vec::with_capacity(num_children);
+                let mut i = 0usize;
+                let Ok(()) = p.try_for_each_child(|c| {
+                    let r = if num_children <= 2 {
+                        repl_buf[i].take()
+                    } else {
+                        repl_vec[i].take()
+                    };
+                    built.push(r.unwrap_or_else(|| c.clone()));
+                    i += 1;
+                    Ok::<_, std::convert::Infallible>(())
+                });
+                Ok(Some(p.with_new_children(built)?))
+            } else {
+                memo.mark_stats_subtree_fixed(orig_id, scope, tag);
                 Ok(None)
             }
         }
         let mut m = HashMap::new();
-        collect(&plan, false, &mut m);
-        let cte_cards = HashMap::new();
+        if memo
+            .features_of(root_id)
+            .intersects(PlanFeatures::HAS_CTE.union(PlanFeatures::HAS_SUBQUERY_OR_OUTER))
+        {
+            collect(&plan, false, &mut m);
+        }
+        let precomputed_cards = HashMap::new();
         Ok(
-            match walk(&plan, false, &m, stats, &cte_cards, &HashMap::new())? {
-                Some(next) => (next, true),
-                None => (plan, false),
+            match walk(
+                &plan,
+                root_id,
+                ScopeId::EMPTY,
+                false,
+                &m,
+                stats,
+                &precomputed_cards,
+                &[],
+                &HashMap::new(),
+                memo,
+            )? {
+                Some(next) => (next, true, None),
+                None => (plan, false, Some(root_id)),
             },
         )
     }

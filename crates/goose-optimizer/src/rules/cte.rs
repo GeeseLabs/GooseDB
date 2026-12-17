@@ -29,6 +29,11 @@ use goose_ir::domain::DomainCut;
 use goose_ir::domain::ProvenDomain;
 use goose_ir::domain::ValueDomain;
 use goose_ir::domain::ValueRange;
+use goose_ir::memo::CteEnv;
+use goose_ir::memo::PlanFeatures;
+use goose_ir::memo::PlanId;
+use goose_ir::memo::PlanMemo;
+use goose_ir::memo::ScopeId;
 use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::SchemaSlotIndex;
 use goose_ir::properties::widen_domain;
@@ -695,8 +700,33 @@ impl OptimizerRule for SharedCteFilters {
         "SharedCteFilters"
     }
     fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
-        if !contains_cte(&plan) {
-            return Ok((plan, false));
+        let mut memo = PlanMemo::new();
+        let root_id = memo.intern(&plan);
+        let (plan, changed, _) = self.optimize_with_memo_id(plan, root_id, None, &mut memo)?;
+        Ok((plan, changed))
+    }
+    fn optimize_with_memo(
+        &self,
+        plan: LogicalPlan,
+        stats: Option<&dyn goose_ir::StatisticsProvider>,
+        memo: &mut PlanMemo,
+    ) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
+        let root_id = memo.intern(&plan);
+        let (plan, changed, _) = self.optimize_with_memo_id(plan, root_id, stats, memo)?;
+        Ok((plan, changed))
+    }
+    fn optimize_with_memo_id(
+        &self,
+        plan: LogicalPlan,
+        root_id: PlanId,
+        _stats: Option<&dyn goose_ir::StatisticsProvider>,
+        memo: &mut PlanMemo,
+    ) -> Result<(LogicalPlan, bool, Option<PlanId>), goose_ir::IrError> {
+        if !memo
+            .features_of(root_id)
+            .intersects(PlanFeatures::HAS_CTE.union(PlanFeatures::HAS_SUBQUERY_OR_OUTER))
+        {
+            return Ok((plan, false, Some(root_id)));
         }
 
         use goose_ir::combine_conjunction;
@@ -1153,10 +1183,10 @@ impl OptimizerRule for SharedCteFilters {
                 props: &LogicalProperties,
                 index: &SchemaSlotIndex<'_>,
             ) -> bool {
-                super::equivalence::enforced(plan, p, scope) != super::equivalence::Enforced::No
-                    || ProvenDomain::from_predicate_with_index(p, index).is_some_and(|(i, d)| {
-                        props.domain(i).is_some_and(|old| old.is_subset_of(&d))
-                    })
+                ProvenDomain::from_predicate_with_index(p, index)
+                    .is_some_and(|(i, d)| props.domain(i).is_some_and(|old| old.is_subset_of(&d)))
+                    || super::equivalence::enforced(plan, p, scope)
+                        != super::equivalence::Enforced::No
             }
             let existing = super::predicate_pushdown::existing_filter_nodes(plan);
             if existing >= MAX_CTE_PREDICATE_NODES {
@@ -1448,8 +1478,6 @@ impl OptimizerRule for SharedCteFilters {
 
         struct PushSharedOut {
             plan: Transformed<LogicalPlan>,
-            props: LogicalProperties,
-            safe: bool,
             uses: UseMap,
         }
         fn merge_uses(dst: &mut UseMap, mut src: UseMap) {
@@ -1472,140 +1500,257 @@ impl OptimizerRule for SharedCteFilters {
             }
         }
 
+        fn build_props_scope(
+            scope: ScopeId,
+            env: &CteEnv<'_>,
+            memo: &mut PlanMemo,
+            visible_ids: &[u64],
+        ) -> HashMap<u64, LogicalProperties> {
+            let mut out = HashMap::new();
+            for &cid in visible_ids {
+                if let Some((pid, sid)) = memo.resolve_cte(scope, cid)
+                    && let Some((def_plan, def_env)) = env.resolve(pid, sid)
+                {
+                    let mut p = (*memo.properties_with_env(def_plan, pid, sid, def_env)).clone();
+                    p.infallible |=
+                        crate::algebra::plan_is_infallible_memo(def_plan, pid, sid, def_env, memo);
+                    out.insert(cid, p);
+                }
+            }
+            out
+        }
+
         #[stacksafe::stacksafe]
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "Threads PlanId, ScopeId, CteEnv, and PlanMemo for lazy CTE property lookup"
+        )]
         fn push_shared(
             mut plan: LogicalPlan,
-            scope: &mut HashMap<u64, LogicalProperties>,
+            orig_id: PlanId,
+            scope: ScopeId,
+            env: &CteEnv<'_>,
+            visible_ids: &[u64],
             mut restrictions: Vec<Expr>,
             mut split_truncated: bool,
             mut fallible_above: bool,
+            memo: &mut PlanMemo,
         ) -> Result<PushSharedOut, goose_ir::IrError> {
+            let features = memo.features_of(orig_id);
+            if !features
+                .intersects(PlanFeatures::HAS_CTE.union(PlanFeatures::HAS_SUBQUERY_OR_OUTER))
+            {
+                return Ok(PushSharedOut {
+                    plan: Transformed::no(plan),
+                    uses: UseMap::new(),
+                });
+            }
+            let can_memo_skip = visible_ids.is_empty()
+                && restrictions.is_empty()
+                && !split_truncated
+                && !fallible_above
+                && matches!(&plan, LogicalPlan::WithCtes { .. });
+            if can_memo_skip
+                && memo.is_subtree_fixed(orig_id, ScopeId::EMPTY, crate::SUBTREE_SHARED_CTE_FILTERS)
+            {
+                return Ok(PushSharedOut {
+                    plan: Transformed::no(plan),
+                    uses: UseMap::new(),
+                });
+            }
             let mut sub_uses = UseMap::new();
-            visit_direct_subqueries(&plan, &mut |sub| {
-                collect(sub, vec![], false, false, &mut sub_uses);
-            });
+            if features.intersects(PlanFeatures::HAS_SUBQUERY_OR_OUTER) {
+                visit_direct_subqueries(&plan, &mut |sub| {
+                    collect(sub, vec![], false, false, &mut sub_uses);
+                });
+            }
 
             if let LogicalPlan::CteRef { id, schema } = &plan {
-                let props = scope
-                    .get(id)
-                    .unwrap_or(&LogicalProperties::default())
-                    .for_cte_consumer(schema);
                 sub_uses.entry(*id).or_default().push(Consumer {
-                    schema: props.schema.clone().expect("consumer schema"),
+                    schema: Arc::new(schema.clone()),
                     predicate: combine_conjunction(restrictions),
                     truncated: split_truncated || fallible_above,
                 });
-                let safe = props.infallible;
                 return Ok(PushSharedOut {
                     plan: Transformed::no(plan),
-                    props,
-                    safe,
                     uses: sub_uses,
                 });
             }
 
             if let LogicalPlan::WithCtes { ctes, body } = &mut plan {
-                let mut undo = Vec::with_capacity(ctes.len());
-                let res = (|| -> Result<_, goose_ir::IrError> {
-                    let mut changed = false;
-                    let mut safe = true;
-                    let mut per_cte_uses = Vec::with_capacity(ctes.len());
-                    for cte in ctes.iter_mut() {
-                        let prev = scope.remove(&cte.id);
-                        undo.push((cte.id, prev));
-                        let out = push_shared(cte.plan.take(), scope, vec![], false, false)?;
-                        cte.plan = out.plan.data;
-                        changed |= out.plan.transformed;
-                        safe &= out.safe;
-                        let mut props = out.props;
-                        props.infallible |= out.safe;
-                        scope.insert(cte.id, props);
-                        per_cte_uses.push(out.uses);
-                    }
-                    let body_out = push_shared(
-                        body.take(),
-                        scope,
-                        restrictions,
-                        split_truncated,
-                        fallible_above,
+                let orig_children: Vec<PlanId> = memo.child_ids_of(orig_id).to_vec();
+                let mut changed = false;
+                let mut per_cte_uses = Vec::with_capacity(ctes.len());
+                let mut def_meta: Vec<(u64, PlanId, ScopeId)> = Vec::with_capacity(ctes.len());
+                let mut cur_scope = scope;
+                let mut cur_visible = visible_ids.to_vec();
+                for (i, &c_orig) in orig_children.iter().enumerate().take(ctes.len()) {
+                    let (prev, rest) = ctes.split_at_mut(i);
+                    let cte = &mut rest[0];
+                    let def_scope = memo.mask_scope(cur_scope, cte.id);
+                    let prev_defs: Vec<_> = prev
+                        .iter()
+                        .zip(&def_meta)
+                        .map(|(d, &(cid, pid, sid))| (cid, pid, sid, &d.plan))
+                        .collect();
+                    let child_env = CteEnv::push_defs(env, prev_defs);
+                    let out = push_shared(
+                        cte.plan.take(),
+                        c_orig,
+                        def_scope,
+                        &child_env,
+                        &cur_visible,
+                        vec![],
+                        false,
+                        false,
+                        memo,
                     )?;
-                    **body = body_out.plan.data;
-                    changed |= body_out.plan.transformed;
-                    let mut uses = body_out.uses;
-                    for (cte, cte_uses) in ctes.iter_mut().zip(per_cte_uses).rev() {
-                        let producer_props = scope.get(&cte.id).cloned().unwrap_or_default();
-                        let producer_infallible = producer_props.infallible;
-                        let mut cte_changed = false;
-                        if let Some(list) = uses.remove(&cte.id)
-                            && ((!cte.materialized && list.len() >= 2) || producer_infallible)
-                            && let Some(pred) = restriction(
+                    let c_id = if out.plan.transformed {
+                        changed = true;
+                        memo.intern(&out.plan.data)
+                    } else {
+                        c_orig
+                    };
+                    cte.plan = out.plan.data;
+                    cur_scope = memo.extend_scope(cur_scope, cte.id, c_id, def_scope);
+                    if !cur_visible.contains(&cte.id) {
+                        cur_visible.push(cte.id);
+                    }
+                    def_meta.push((cte.id, c_id, def_scope));
+                    per_cte_uses.push(out.uses);
+                }
+                let all_defs: Vec<_> = ctes
+                    .iter()
+                    .zip(&def_meta)
+                    .map(|(d, &(cid, pid, sid))| (cid, pid, sid, &d.plan))
+                    .collect();
+                let body_env = CteEnv::push_defs(env, all_defs);
+                let body_orig = orig_children[ctes.len()];
+                let body_out = push_shared(
+                    body.take(),
+                    body_orig,
+                    cur_scope,
+                    &body_env,
+                    &cur_visible,
+                    restrictions,
+                    split_truncated,
+                    fallible_above,
+                    memo,
+                )?;
+                **body = body_out.plan.data;
+                changed |= body_out.plan.transformed;
+                let mut uses = body_out.uses;
+                for i in (0..ctes.len()).rev() {
+                    let cte_uses = std::mem::take(&mut per_cte_uses[i]);
+                    let (prev, rest) = ctes.split_at_mut(i);
+                    let cte = &mut rest[0];
+                    let (_, def_id, def_scope) = def_meta[i];
+                    let mut cte_changed = false;
+                    if let Some(list) = uses.remove(&cte.id)
+                        && !list.is_empty()
+                        && list.iter().all(|site| site.predicate.is_some())
+                    {
+                        let prev_defs: Vec<_> = prev
+                            .iter()
+                            .zip(&def_meta[..i])
+                            .map(|(d, &(cid, pid, sid))| (cid, pid, sid, &d.plan))
+                            .collect();
+                        let child_env = CteEnv::push_defs(env, prev_defs);
+                        let producer_safe = crate::algebra::plan_is_infallible_memo(
+                            &cte.plan, def_id, def_scope, &child_env, memo,
+                        );
+                        let producer_props =
+                            memo.properties_with_env(&cte.plan, def_id, def_scope, &child_env);
+                        let producer_infallible = producer_props.infallible || producer_safe;
+                        if (!cte.materialized && list.len() >= 2) || producer_infallible {
+                            let mut prop_scope = if memo.features_of(def_id).intersects(
+                                PlanFeatures::HAS_CTE.union(PlanFeatures::HAS_SUBQUERY_OR_OUTER),
+                            ) {
+                                build_props_scope(def_scope, &child_env, memo, &cur_visible)
+                            } else {
+                                HashMap::new()
+                            };
+                            if let Some(pred) = restriction(
                                 &cte.plan,
                                 list,
-                                scope,
+                                &mut prop_scope,
                                 &producer_props,
                                 producer_infallible,
-                            )
-                            && expr_is_infallible(&pred, Some(&cte.plan.schema_ref()))
-                        {
-                            let mut candidate = cte.plan.clone();
-                            if super::predicate_pushdown::push_implied(&mut candidate, pred)?
-                                && super::predicate_pushdown::existing_filter_nodes(&candidate)
-                                    <= MAX_CTE_PREDICATE_NODES
+                            ) && expr_is_infallible(&pred, Some(&cte.plan.schema_ref()))
                             {
-                                cte.plan = candidate;
-                                changed = true;
-                                cte_changed = true;
+                                let mut candidate = cte.plan.clone();
+                                if super::predicate_pushdown::push_implied(&mut candidate, pred)?
+                                    && super::predicate_pushdown::existing_filter_nodes(&candidate)
+                                        <= MAX_CTE_PREDICATE_NODES
+                                {
+                                    cte.plan = candidate;
+                                    changed = true;
+                                    cte_changed = true;
+                                }
                             }
                         }
-                        if cte_changed {
-                            collect(&cte.plan, vec![], false, false, &mut uses);
-                        } else {
-                            merge_uses(&mut uses, cte_uses);
-                        }
                     }
-                    let mut body_props = body_out.props;
-                    body_props.infallible &= safe;
-                    Ok((changed, body_props, safe && body_out.safe, uses))
-                })();
-                crate::algebra::restore_scope(scope, undo);
-                let (transformed, props, safe, mut uses) = res?;
+                    if cte_changed {
+                        collect(&cte.plan, vec![], false, false, &mut uses);
+                    } else {
+                        merge_uses(&mut uses, cte_uses);
+                    }
+                }
                 merge_uses(&mut uses, sub_uses);
+                if !changed && can_memo_skip {
+                    memo.mark_subtree_fixed(
+                        orig_id,
+                        ScopeId::EMPTY,
+                        crate::SUBTREE_SHARED_CTE_FILTERS,
+                    );
+                }
                 return Ok(PushSharedOut {
                     plan: Transformed {
                         data: plan,
-                        transformed,
+                        transformed: changed,
                     },
-                    props,
-                    safe,
                     uses,
                 });
             }
 
-            let mut filter_safe = None;
+            let mut child_buf = [orig_id; 2];
+            let mut child_vec: Vec<PlanId> = Vec::new();
+            let orig_slice = memo.child_ids_of(orig_id);
+            let num_children = orig_slice.len();
+            if num_children <= 2 {
+                child_buf[..num_children].copy_from_slice(orig_slice);
+            } else {
+                child_vec.extend_from_slice(orig_slice);
+            }
+            let orig_children: &[PlanId] = if num_children <= 2 {
+                &child_buf[..num_children]
+            } else {
+                &child_vec
+            };
             let (child_restrictions, child_split, child_fallible) = match &plan {
                 LogicalPlan::Filter { input, predicate } => {
-                    filter_safe = Some(filter_restrictions(
+                    filter_restrictions(
                         input,
                         predicate,
                         &mut restrictions,
                         &mut split_truncated,
                         &mut fallible_above,
-                    ));
+                    );
                     (restrictions, split_truncated, fallible_above)
                 }
-                LogicalPlan::Project {
-                    input,
-                    exprs,
-                    schema,
-                } => {
-                    let source = input.schema_ref();
-                    if !exprs.iter().all(|e| expr_is_infallible(e, Some(&source))) {
-                        (vec![], split_truncated || !restrictions.is_empty(), true)
+                LogicalPlan::Project { exprs, schema, .. } => {
+                    if fallible_above && restrictions.is_empty() {
+                        (vec![], split_truncated, true)
                     } else {
-                        let before_len = restrictions.len();
-                        let translated = project_restrictions(&restrictions, schema, exprs);
-                        let dropped = translated.len() < before_len;
-                        (translated, split_truncated || dropped, fallible_above)
+                        let source = memo.schema_of(orig_children[0]);
+                        if !exprs.iter().all(|e| expr_is_infallible(e, Some(&source))) {
+                            (vec![], split_truncated || !restrictions.is_empty(), true)
+                        } else {
+                            let before_len = restrictions.len();
+                            let translated = project_restrictions(&restrictions, schema, exprs);
+                            let dropped = translated.len() < before_len;
+                            (translated, split_truncated || dropped, fallible_above)
+                        }
                     }
                 }
                 LogicalPlan::Window { window_exprs, .. } => {
@@ -1629,31 +1774,45 @@ impl OptimizerRule for SharedCteFilters {
                 _ => (vec![], split_truncated, false),
             };
             let mut single_restrictions = Some(child_restrictions);
-            let mut child_props = Vec::new();
-            let mut children_safe = true;
             let mut uses = sub_uses;
+            let mut child_idx = 0usize;
             let children = goose_ir::map_plan_children(plan, |child| {
+                let cid = orig_children[child_idx];
+                child_idx += 1;
                 let r = single_restrictions.take().unwrap_or_default();
-                let out = push_shared(child, scope, r, child_split, child_fallible)?;
-                child_props.push(out.props);
-                children_safe &= out.safe;
+                let out = push_shared(
+                    child,
+                    cid,
+                    scope,
+                    env,
+                    visible_ids,
+                    r,
+                    child_split,
+                    child_fallible,
+                    memo,
+                )?;
                 merge_uses(&mut uses, out.uses);
                 Ok(out.plan)
             })?;
-            let safe = children_safe
-                && filter_safe
-                    .unwrap_or_else(|| crate::algebra::node_is_infallible(&children.data, scope));
-            let props = crate::algebra::derive_node_props(&children.data, scope, child_props);
             Ok(PushSharedOut {
                 plan: children,
-                props,
-                safe,
                 uses,
             })
         }
 
-        let mut root_scope = HashMap::new();
-        let next = push_shared(plan, &mut root_scope, vec![], false, false)?;
-        Ok((next.plan.data, next.plan.transformed))
+        let empty_env = CteEnv::empty();
+        let next = push_shared(
+            plan,
+            root_id,
+            ScopeId::EMPTY,
+            &empty_env,
+            &[],
+            vec![],
+            false,
+            false,
+            memo,
+        )?;
+        let out_id = (!next.plan.transformed).then_some(root_id);
+        Ok((next.plan.data, next.plan.transformed, out_id))
     }
 }

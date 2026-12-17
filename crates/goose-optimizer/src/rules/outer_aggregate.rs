@@ -65,39 +65,42 @@ pub(super) fn place(
     else {
         return None;
     };
-    let (on, None) = super::bindings::split_join_condition_infallible(
-        condition.as_ref(),
-        &left.schema_ref(),
-        &right.schema_ref(),
-    ) else {
-        return None;
-    };
-    if !grouping_sets.is_empty()
+    if !matches!(
+        join_type,
+        JoinType::Left | JoinType::Right | JoinType::Inner
+    ) || !grouping_sets.is_empty()
         || schema.len() != group_exprs.len() + aggr_exprs.len()
         || group_exprs.is_empty()
         || aggr_exprs.is_empty()
         || !default_groups.is_empty()
-        || on.is_empty()
+        || condition.is_none()
     {
+        return None;
+    }
+    let ls = left.schema_ref();
+    let rs = right.schema_ref();
+    if joined.len() != ls.len() + rs.len() {
+        return None;
+    }
+    let (on, None) = super::bindings::split_join_condition_infallible(condition.as_ref(), &ls, &rs)
+    else {
+        return None;
+    };
+    if on.is_empty() {
         return None;
     }
     let inner = *join_type == JoinType::Inner;
     let fact_right = match join_type {
         JoinType::Left => true,
         JoinType::Right => false,
-        JoinType::Inner => slot(unalias(&group_exprs[0]), joined)? < left.schema().len(),
+        JoinType::Inner => slot(unalias(&group_exprs[0]), joined)? < ls.len(),
         _ => return None,
     };
-    let (fact, dimension, offset) = if fact_right {
-        (right, left, left.schema().len())
+    let (fact, dimension, offset, fs, ds) = if fact_right {
+        (right, left, ls.len(), &rs, &ls)
     } else {
-        (left, right, 0)
+        (left, right, 0, &ls, &rs)
     };
-    let fs = fact.schema();
-    let ds = dimension.schema();
-    if joined.len() != fs.len() + ds.len() {
-        return None;
-    }
     let range = offset..offset + fs.len();
     for group in group_exprs {
         if !total(group, joined) {
@@ -111,9 +114,9 @@ pub(super) fn place(
     let mut dimension_keys = Vec::new();
     for (a, b) in &on {
         let (fk, dk) = if fact_right { (b, a) } else { (a, b) };
-        let k = slot(fk, &fs)?;
+        let k = slot(fk, fs)?;
         let ty = &fs.field(k).data_type;
-        let dim_slot = slot(dk, &ds)?;
+        let dim_slot = slot(dk, ds)?;
         dimension_keys.push(dim_slot);
         if ty != &ds.field(dim_slot).data_type
             || matches!(

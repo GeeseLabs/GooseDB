@@ -156,6 +156,17 @@ fn equality_terms<'a>(arm: &'a Expr, schema: &Schema) -> Option<(&'a Expr, &'a [
 }
 
 pub fn fold_equalities(expr: Expr, schema: &Schema) -> Transformed<Expr> {
+    if !expr.any_expr(&mut |e| {
+        matches!(
+            e,
+            Expr::BinaryExpr {
+                op: BinaryOp::Or,
+                ..
+            }
+        )
+    }) {
+        return Transformed::no(expr);
+    }
     #[stacksafe::stacksafe]
     fn visit(expr: Expr, schema: &Schema, parent_or: bool) -> (Transformed<Expr>, bool) {
         let is_or = matches!(

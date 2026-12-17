@@ -32,6 +32,7 @@
 //!   `Limit`, exact-schema identity `Project`, canonical `TableScan.filters`, and canonical `Join`
 //!   conditions)
 
+use std::cell::OnceCell;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -51,6 +52,8 @@ use goose_ir::Transformed;
 use goose_ir::UnaryOp;
 use goose_ir::binary;
 use goose_ir::lit;
+use goose_ir::memo::CteEnv;
+use goose_ir::memo::PlanId;
 use goose_ir::memo::PlanMemo;
 use goose_ir::memo::ScopeId;
 use goose_ir::properties::LogicalProperties;
@@ -67,6 +70,7 @@ use super::bindings::same_physical_expr;
 use super::bindings::scan_schema;
 use super::bindings::slot;
 use super::bindings::total;
+use super::bindings::unalias;
 use crate::OptimizerRule;
 use crate::SUBTREE_CANONICALIZE;
 
@@ -91,21 +95,306 @@ impl OptimizerRule for Canonicalize {
     fn optimize_with_memo(
         &self,
         plan: LogicalPlan,
-        _stats: Option<&dyn goose_ir::StatisticsProvider>,
+        stats: Option<&dyn goose_ir::StatisticsProvider>,
         memo: &mut PlanMemo,
     ) -> Result<(LogicalPlan, bool), IrError> {
-        let (res, _, _) = memo.rewrite_with_properties(
+        let root_id = memo.intern(&plan);
+        let (plan, changed, _) = self.optimize_with_memo_id(plan, root_id, stats, memo)?;
+        Ok((plan, changed))
+    }
+
+    fn optimize_with_memo_id(
+        &self,
+        plan: LogicalPlan,
+        root_id: PlanId,
+        _stats: Option<&dyn goose_ir::StatisticsProvider>,
+        memo: &mut PlanMemo,
+    ) -> Result<(LogicalPlan, bool, Option<PlanId>), IrError> {
+        let (res, out_id) = memo.rewrite_lazy_with_id_opt(
             plan,
+            root_id,
             ScopeId::EMPTY,
-            Some(SUBTREE_CANONICALIZE),
-            &mut |node, children, memo, scope| {
-                let child_refs: Vec<&LogicalProperties> =
-                    children.iter().map(Arc::as_ref).collect();
-                canonicalize_plan_node(node, &child_refs, Some(memo), scope)
+            Some((SUBTREE_CANONICALIZE, false)),
+            goose_ir::memo::PlanFeatures::EMPTY,
+            &mut |node, id, child_ids, memo, scope, env| {
+                canonicalize_plan_node_lazy(node, id, child_ids, memo, scope, env)
             },
         )?;
-        Ok((res.data, res.transformed))
+        Ok((res.data, res.transformed, Some(out_id)))
     }
+}
+
+/// Fast read-only check for whether an expression contains any nested integer
+/// linear arithmetic (`Add`/`Sub`/`Mul` with a literal right operand inside an
+/// outer `Add`/`Sub`/`Mul`), the only pattern in `Canonicalize` that reads
+/// `LogicalProperties` column bounds.
+fn expr_may_need_bounds(expr: &Expr) -> bool {
+    expr.any_expr(&mut |e| {
+        matches!(
+            e,
+            Expr::BinaryExpr {
+                op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul,
+                left,
+                right,
+                ..
+            } if matches!(right.as_ref(), Expr::Literal(_))
+                && matches!(
+                    left.as_ref(),
+                    Expr::BinaryExpr {
+                        op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul,
+                        ..
+                    }
+                )
+        )
+    })
+}
+
+fn plan_node_may_need_bounds(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Filter { predicate, .. } => expr_may_need_bounds(predicate),
+        LogicalPlan::Project { exprs, .. } => exprs.iter().any(expr_may_need_bounds),
+        LogicalPlan::Aggregate {
+            group_exprs,
+            aggr_exprs,
+            ..
+        } => {
+            group_exprs.iter().any(expr_may_need_bounds)
+                || aggr_exprs.iter().any(expr_may_need_bounds)
+        }
+        LogicalPlan::Window { window_exprs, .. } => window_exprs
+            .iter()
+            .any(|w| w.expressions().any(expr_may_need_bounds)),
+        LogicalPlan::Sort { exprs, .. } => exprs.iter().any(|s| expr_may_need_bounds(&s.expr)),
+        LogicalPlan::Unnest {
+            exprs, outer_on, ..
+        } => {
+            exprs.iter().any(expr_may_need_bounds)
+                || outer_on.as_ref().is_some_and(expr_may_need_bounds)
+        }
+        _ => false,
+    }
+}
+
+fn canonicalize_plan_node_lazy(
+    mut node: LogicalPlan,
+    node_id: PlanId,
+    child_ids: &[PlanId],
+    memo: &mut PlanMemo,
+    scope: ScopeId,
+    env: &CteEnv<'_>,
+) -> Result<(Transformed<LogicalPlan>, Option<PlanId>), IrError> {
+    let mut changed = false;
+
+    if let LogicalPlan::TableScan(spec) = &mut node {
+        if spec.filters.is_empty() {
+            return Ok((Transformed::no(node), Some(node_id)));
+        }
+        let owned_schema;
+        let schema: &Schema = if spec.schema.fields.iter().all(|f| f.qualifier.is_some()) {
+            &spec.schema
+        } else {
+            owned_schema = scan_schema(spec);
+            &owned_schema
+        };
+        let index_cell: OnceCell<SchemaSlotIndex<'_>> = OnceCell::new();
+        for filter in &mut spec.filters {
+            let res = canonicalize_expr_with_lazy_index(filter.take(), schema, &index_cell, None)?;
+            *filter = res.data;
+            changed |= res.transformed;
+        }
+        if canonicalize_scan_filters_lazy(&mut spec.filters, schema, &index_cell)? {
+            changed = true;
+        }
+        let out_id = if changed {
+            Some(memo.intern_with_children(&node, &[]))
+        } else {
+            Some(node_id)
+        };
+        return Ok((
+            Transformed {
+                data: node,
+                transformed: changed,
+            },
+            out_id,
+        ));
+    }
+
+    let skip_exprs = matches!(
+        &node,
+        LogicalPlan::Limit { .. }
+            | LogicalPlan::WithCtes { .. }
+            | LogicalPlan::CteRef { .. }
+            | LogicalPlan::Union { .. }
+            | LogicalPlan::Values { .. }
+    ) || matches!(
+        &node,
+        LogicalPlan::Join {
+            kind: JoinKind::Regular(_),
+            condition: None,
+            ..
+        }
+    ) || matches!(
+        &node,
+        LogicalPlan::Project { exprs, .. }
+            if exprs
+                .iter()
+                .all(|e| matches!(unalias(e), Expr::Column { .. } | Expr::Literal(_)))
+    ) || matches!(
+        &node,
+        LogicalPlan::Sort { exprs, .. }
+            if exprs
+                .iter()
+                .all(|s| matches!(unalias(&s.expr), Expr::Column { .. } | Expr::Literal(_)))
+    );
+
+    if !skip_exprs {
+        let lazy_props: Option<Arc<LogicalProperties>> =
+            if child_ids.len() == 1 && plan_node_may_need_bounds(&node) {
+                let child = node.children()[0];
+                Some(memo.properties_with_env(child, child_ids[0], scope, env))
+            } else {
+                None
+            };
+        let schema_arc: Option<Arc<Schema>>;
+        let schema_owned: Schema;
+        let schema: &Schema = match &node {
+            LogicalPlan::Join { .. } => {
+                let ls = memo.schema_of(child_ids[0]);
+                let rs = memo.schema_of(child_ids[1]);
+                let js = memo.schema_of(node_id);
+                if js.len() == ls.len() + rs.len()
+                    && js.fields[..ls.len()] == ls.fields
+                    && js.fields[ls.len()..] == rs.fields
+                {
+                    schema_arc = Some(js);
+                    schema_arc.as_deref().unwrap()
+                } else {
+                    schema_owned = ls.merge(&rs);
+                    &schema_owned
+                }
+            }
+            LogicalPlan::Filter { .. }
+            | LogicalPlan::Project { .. }
+            | LogicalPlan::Aggregate { .. }
+            | LogicalPlan::Window { .. }
+            | LogicalPlan::Sort { .. }
+            | LogicalPlan::Unnest { .. } => {
+                schema_arc = Some(memo.schema_of(child_ids[0]));
+                schema_arc.as_deref().unwrap()
+            }
+            _ => {
+                schema_owned = node.schema();
+                &schema_owned
+            }
+        };
+        let col_bounds = |col_slot: usize| -> Option<NumericBound> {
+            lazy_props.as_deref()?.domain(col_slot)?.to_numeric_bound()
+        };
+        let bounds_fn: Option<&dyn Fn(usize) -> Option<NumericBound>> = lazy_props
+            .as_ref()
+            .map(|_| &col_bounds as &dyn Fn(usize) -> Option<NumericBound>);
+        let index_cell: OnceCell<SchemaSlotIndex<'_>> = OnceCell::new();
+        let expr_res = transform_plan_exprs(node, &mut |expr| {
+            canonicalize_expr_with_lazy_index(expr, schema, &index_cell, bounds_fn)
+        })?;
+        node = expr_res.data;
+        changed |= expr_res.transformed;
+    }
+
+    let mut filter_child_id: Option<PlanId> = None;
+    match &mut node {
+        LogicalPlan::TableScan(_) => {}
+        LogicalPlan::Filter { input, predicate } => {
+            let mut cur_cid = child_ids[0];
+            if let LogicalPlan::Filter {
+                input: inner,
+                predicate: prior,
+            } = input.as_mut()
+            {
+                let inner_plan = inner.take();
+                let combined = prior.take().and(predicate.take());
+                let inner_id = memo.child_ids_of(cur_cid)[0];
+                let inner_props = memo.properties_with_env(&inner_plan, inner_id, scope, env);
+                let inner_schema = inner_props
+                    .schema
+                    .as_deref()
+                    .map(std::borrow::Cow::Borrowed)
+                    .unwrap_or_else(|| inner_plan.schema_ref());
+                let col_bounds = |col_slot: usize| -> Option<NumericBound> {
+                    inner_props.domain(col_slot)?.to_numeric_bound()
+                };
+                let index_cell: OnceCell<SchemaSlotIndex<'_>> = OnceCell::new();
+                let canon = canonicalize_expr_with_lazy_index(
+                    combined,
+                    &inner_schema,
+                    &index_cell,
+                    Some(&col_bounds),
+                )?;
+                **input = inner_plan;
+                *predicate = canon.data;
+                cur_cid = inner_id;
+                changed = true;
+            }
+            if matches!(predicate, Expr::Literal(ScalarValue::Boolean(true))) {
+                return Ok((Transformed::yes(input.take()), Some(cur_cid)));
+            }
+            let in_schema = memo.schema_of(cur_cid);
+            if matches!(
+                predicate,
+                Expr::Literal(ScalarValue::Boolean(false) | ScalarValue::Null(_))
+            ) || is_contradictory_filter_between(predicate, &in_schema)
+            {
+                let empty_plan = LogicalPlan::empty((*in_schema).clone());
+                let out_id = memo.intern_with_children(&empty_plan, &[]);
+                return Ok((Transformed::yes(empty_plan), Some(out_id)));
+            }
+            filter_child_id = Some(cur_cid);
+        }
+        LogicalPlan::Limit {
+            input,
+            skip: 0,
+            fetch: None,
+        } => {
+            return Ok((Transformed::yes(input.take()), Some(child_ids[0])));
+        }
+        LogicalPlan::Project {
+            input,
+            exprs,
+            schema,
+        } => {
+            if is_exact_identity_project(input, exprs, schema) {
+                return Ok((Transformed::yes(input.take()), Some(child_ids[0])));
+            }
+        }
+        LogicalPlan::Join {
+            kind: JoinKind::Regular(JoinType::Inner | JoinType::Cross),
+            condition,
+            ..
+        } if matches!(
+            condition.as_ref(),
+            Some(Expr::Literal(ScalarValue::Boolean(true)))
+        ) =>
+        {
+            *condition = None;
+            changed = true;
+        }
+        _ => {}
+    }
+
+    let out_id = if !changed {
+        Some(node_id)
+    } else if let Some(cid) = filter_child_id {
+        Some(memo.intern_with_children(&node, &[cid]))
+    } else {
+        Some(memo.intern_with_children(&node, child_ids))
+    };
+    Ok((
+        Transformed {
+            data: node,
+            transformed: changed,
+        },
+        out_id,
+    ))
 }
 
 /// Input schema against which a plan node's own expressions bind.
@@ -301,8 +590,30 @@ fn is_contradictory_filter_between(predicate: &Expr, schema: &Schema) -> bool {
 }
 
 fn canonicalize_scan_filters(filters: &mut Vec<Expr>, schema: &Schema) -> Result<bool, IrError> {
+    let index_cell = OnceCell::new();
+    canonicalize_scan_filters_lazy(filters, schema, &index_cell)
+}
+
+fn canonicalize_scan_filters_lazy<'a>(
+    filters: &mut Vec<Expr>,
+    schema: &'a Schema,
+    index_cell: &OnceCell<SchemaSlotIndex<'a>>,
+) -> Result<bool, IrError> {
+    let index_ref = SlotIndexRef::Lazy(index_cell);
     if filters.is_empty() {
         return Ok(false);
+    }
+    let needs_flatten = filters.iter().any(|f| {
+        matches!(
+            f,
+            Expr::BinaryExpr {
+                op: BinaryOp::And,
+                ..
+            } | Expr::Literal(ScalarValue::Boolean(true))
+        )
+    });
+    if !needs_flatten {
+        return Ok(canonicalize_conjunct_list_lazy(filters, schema, index_ref));
     }
     let original = filters.clone();
     let mut flat = Vec::with_capacity(filters.len());
@@ -313,8 +624,7 @@ fn canonicalize_scan_filters(filters: &mut Vec<Expr>, schema: &Schema) -> Result
             }
         }
     }
-    let index = SchemaSlotIndex::new(schema);
-    canonicalize_conjunct_list(&mut flat, schema, &index);
+    canonicalize_conjunct_list_lazy(&mut flat, schema, index_ref);
     *filters = flat;
     let changed = filters.len() != original.len()
         || filters
@@ -329,13 +639,19 @@ fn canonicalize_scan_filters(filters: &mut Vec<Expr>, schema: &Schema) -> Result
 /// When `col_bounds` is supplied, opposite-sign bounded integer linear
 /// arithmetic chains such as `(x + 10) - 3` can also merge when the inner
 /// arithmetic operation is proven not to overflow.
+#[derive(Clone, Copy)]
+enum SlotIndexRef<'a, 'b, 'c> {
+    Eager(&'b SchemaSlotIndex<'c>),
+    Lazy(&'b OnceCell<SchemaSlotIndex<'a>>),
+}
+
 pub(crate) fn canonicalize_expr(
     expr: Expr,
     schema: &Schema,
     col_bounds: Option<&dyn Fn(usize) -> Option<NumericBound>>,
 ) -> Result<Transformed<Expr>, IrError> {
-    let index = SchemaSlotIndex::new(schema);
-    canonicalize_expr_with_index(expr, schema, &index, col_bounds)
+    let index_cell = OnceCell::new();
+    canonicalize_expr_with_lazy_index(expr, schema, &index_cell, col_bounds)
 }
 
 pub(super) fn canonicalize_expr_with_index(
@@ -344,11 +660,29 @@ pub(super) fn canonicalize_expr_with_index(
     index: &SchemaSlotIndex<'_>,
     col_bounds: Option<&dyn Fn(usize) -> Option<NumericBound>>,
 ) -> Result<Transformed<Expr>, IrError> {
+    canonicalize_expr_with_ref(expr, schema, SlotIndexRef::Eager(index), col_bounds)
+}
+
+pub(super) fn canonicalize_expr_with_lazy_index<'a>(
+    expr: Expr,
+    schema: &'a Schema,
+    index_cell: &OnceCell<SchemaSlotIndex<'a>>,
+    col_bounds: Option<&dyn Fn(usize) -> Option<NumericBound>>,
+) -> Result<Transformed<Expr>, IrError> {
+    canonicalize_expr_with_ref(expr, schema, SlotIndexRef::Lazy(index_cell), col_bounds)
+}
+
+fn canonicalize_expr_with_ref<'a, 'b, 'c>(
+    expr: Expr,
+    schema: &'a Schema,
+    index_ref: SlotIndexRef<'a, 'b, 'c>,
+    col_bounds: Option<&dyn Fn(usize) -> Option<NumericBound>>,
+) -> Result<Transformed<Expr>, IrError> {
     let mut changed = false;
     let mut cur = expr;
 
     for _ in 0..4 {
-        let pass = canonicalize_expr_walk(cur, schema, index, col_bounds)?;
+        let pass = canonicalize_expr_walk(cur, schema, index_ref, col_bounds)?;
         cur = pass.data;
         changed |= pass.transformed;
 
@@ -384,12 +718,15 @@ fn contains_or(expr: &Expr) -> bool {
 }
 
 #[stacksafe::stacksafe]
-fn canonicalize_expr_walk(
+fn canonicalize_expr_walk<'a, 'b, 'c>(
     expr: Expr,
-    schema: &Schema,
-    index: &SchemaSlotIndex<'_>,
+    schema: &'a Schema,
+    index_ref: SlotIndexRef<'a, 'b, 'c>,
     col_bounds: Option<&dyn Fn(usize) -> Option<NumericBound>>,
 ) -> Result<Transformed<Expr>, IrError> {
+    if matches!(&expr, Expr::Column { .. } | Expr::Literal(_)) {
+        return Ok(Transformed::no(expr));
+    }
     // Handle an entire AND / OR chain in one flat O(K log K) pass rather than
     // re-flattening and re-sorting at every internal spine node.
     if let Expr::BinaryExpr {
@@ -404,11 +741,11 @@ fn canonicalize_expr_walk(
         let mut terms = Vec::with_capacity(raw_terms.len());
         let mut child_changed = false;
         for term in raw_terms {
-            let res = canonicalize_expr_walk(term, schema, index, col_bounds)?;
+            let res = canonicalize_expr_walk(term, schema, index_ref, col_bounds)?;
             child_changed |= res.transformed;
             flatten_logical_op(res.data, logical_op, &mut terms);
         }
-        let list_changed = canonicalize_conjunct_list(&mut terms, schema, index);
+        let list_changed = canonicalize_conjunct_list_lazy(&mut terms, schema, index_ref);
         let rebuilt = terms
             .into_iter()
             .reduce(|acc, rhs| binary(acc, logical_op, rhs))
@@ -420,7 +757,7 @@ fn canonicalize_expr_walk(
     }
 
     let mapped = goose_ir::try_map_expr_children(expr, |child| {
-        canonicalize_expr_walk(child, schema, index, col_bounds)
+        canonicalize_expr_walk(child, schema, index_ref, col_bounds)
     })?;
     let mut node = mapped.data;
     let mut node_changed = mapped.transformed;
@@ -432,7 +769,7 @@ fn canonicalize_expr_walk(
             right,
             data_type,
         } => {
-            if normalize_binary_orientation(left, op, right, schema, index) {
+            if normalize_binary_orientation(left, op, right, schema, index_ref) {
                 node_changed = true;
             }
             if matches!(*op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul)
@@ -497,12 +834,12 @@ fn is_same_numeric_type(left: &Expr, right: &Expr, schema: &Schema) -> bool {
     }
 }
 
-fn normalize_binary_orientation(
+fn normalize_binary_orientation<'a, 'b, 'c>(
     left: &mut Box<Expr>,
     op: &mut BinaryOp,
     right: &mut Box<Expr>,
-    schema: &Schema,
-    index: &SchemaSlotIndex<'_>,
+    schema: &'a Schema,
+    index_ref: SlotIndexRef<'a, 'b, 'c>,
 ) -> bool {
     if let Some(flipped) = flip_comparison(*op) {
         if matches!(left.as_ref(), Expr::Literal(_)) && !matches!(right.as_ref(), Expr::Literal(_))
@@ -525,7 +862,7 @@ fn normalize_binary_orientation(
             && !matches!(right.as_ref(), Expr::Literal(_))
             && is_reorder_safe(left, schema)
             && is_reorder_safe(right, schema)
-            && cmp_expr_with_index(left, right, index) == Ordering::Greater
+            && cmp_expr_lazy(left, right, schema, index_ref) == Ordering::Greater
         {
             std::mem::swap(left, right);
             return true;
@@ -753,6 +1090,59 @@ fn is_left_associative_chain(expr: &Expr, op: BinaryOp) -> bool {
     }
 }
 
+fn columns_match_schema_canonically(expr: &Expr, schema: &Schema) -> bool {
+    !expr.any_expr(&mut |e| {
+        if let Expr::Column {
+            id,
+            qualifier,
+            name,
+            ..
+        } = e
+        {
+            if !id.is_bound() {
+                return true;
+            }
+            let Some(i) = schema.index_of_id(*id) else {
+                return true;
+            };
+            let f = schema.field(i);
+            f.name != *name || f.qualifier != *qualifier
+        } else {
+            false
+        }
+    })
+}
+
+fn canonicalize_conjunct_list_lazy<'a, 'b, 'c>(
+    terms: &mut Vec<Expr>,
+    schema: &'a Schema,
+    index_ref: SlotIndexRef<'a, 'b, 'c>,
+) -> bool {
+    if terms.len() <= 1 {
+        return false;
+    }
+    // Zero-alloc fast path: if every term is reorder-safe, strictly increasing in canonical
+    // order, and uses canonical column identities (so equal positional `ExprKey` implies
+    // `Ordering::Equal`), the list is already sorted and duplicate-free.
+    let all_safe_strictly_sorted = terms.iter().all(|t| is_reorder_safe(t, schema))
+        && terms
+            .windows(2)
+            .all(|w| cmp_expr_lazy(&w[0], &w[1], schema, index_ref) == Ordering::Less)
+        && terms
+            .iter()
+            .all(|t| columns_match_schema_canonically(t, schema));
+    if all_safe_strictly_sorted {
+        return false;
+    }
+    match index_ref {
+        SlotIndexRef::Eager(index) => canonicalize_conjunct_list(terms, schema, index),
+        SlotIndexRef::Lazy(cell) => {
+            let index = cell.get_or_init(|| SchemaSlotIndex::new(schema));
+            canonicalize_conjunct_list(terms, schema, index)
+        }
+    }
+}
+
 fn canonicalize_conjunct_list(
     terms: &mut Vec<Expr>,
     schema: &Schema,
@@ -815,6 +1205,40 @@ fn compatible_cmp_types(a: &DataType, b: &DataType) -> bool {
 
 fn normalize_literal_in_list(list: &mut Vec<Expr>) -> bool {
     if list.is_empty() || !list.iter().all(|e| matches!(e, Expr::Literal(_))) {
+        return false;
+    }
+    // Zero-alloc fast path: already strictly ordered non-null literals with at most one
+    // trailing NULL literal.
+    let mut seen_null = false;
+    let mut prev_non_null: Option<&ScalarValue> = None;
+    let mut already_normalized = true;
+    for item in list.iter() {
+        let Expr::Literal(val) = item else {
+            unreachable!()
+        };
+        if val.is_null() {
+            if seen_null {
+                already_normalized = false;
+                break;
+            }
+            seen_null = true;
+        } else {
+            if seen_null {
+                already_normalized = false;
+                break;
+            }
+            if let Some(prev) = prev_non_null {
+                let ord = cmp_scalar_exact(prev, val);
+                if ord == Ordering::Greater || (prev.data_type() == val.data_type() && prev == val)
+                {
+                    already_normalized = false;
+                    break;
+                }
+            }
+            prev_non_null = Some(val);
+        }
+    }
+    if already_normalized {
         return false;
     }
     let original = list.clone();
@@ -1020,9 +1444,13 @@ fn expr_kind_rank(e: &Expr) -> u8 {
     }
 }
 
-fn cmp_expr_slices(a: &[Expr], b: &[Expr], index: &SchemaSlotIndex<'_>) -> Ordering {
+fn cmp_expr_slices_by(
+    a: &[Expr],
+    b: &[Expr],
+    slot_of: &impl Fn(&Expr) -> Option<usize>,
+) -> Ordering {
     for (x, y) in a.iter().zip(b.iter()) {
-        let ord = cmp_expr_with_index(x, y, index);
+        let ord = cmp_expr_by(x, y, slot_of);
         if ord != Ordering::Equal {
             return ord;
         }
@@ -1030,12 +1458,16 @@ fn cmp_expr_slices(a: &[Expr], b: &[Expr], index: &SchemaSlotIndex<'_>) -> Order
     a.len().cmp(&b.len())
 }
 
-fn cmp_opt_expr(a: Option<&Expr>, b: Option<&Expr>, index: &SchemaSlotIndex<'_>) -> Ordering {
+fn cmp_opt_expr_by(
+    a: Option<&Expr>,
+    b: Option<&Expr>,
+    slot_of: &impl Fn(&Expr) -> Option<usize>,
+) -> Ordering {
     match (a, b) {
         (None, None) => Ordering::Equal,
         (None, Some(_)) => Ordering::Less,
         (Some(_), None) => Ordering::Greater,
-        (Some(x), Some(y)) => cmp_expr_with_index(x, y, index),
+        (Some(x), Some(y)) => cmp_expr_by(x, y, slot_of),
     }
 }
 
@@ -1047,8 +1479,27 @@ pub(crate) fn cmp_expr_canonical(a: &Expr, b: &Expr, schema: &Schema) -> Orderin
     cmp_expr_with_index(a, b, &index)
 }
 
-#[stacksafe::stacksafe]
+fn cmp_expr_lazy<'a, 'b, 'c>(
+    a: &Expr,
+    b: &Expr,
+    schema: &'a Schema,
+    index_ref: SlotIndexRef<'a, 'b, 'c>,
+) -> Ordering {
+    match index_ref {
+        SlotIndexRef::Eager(index) => cmp_expr_by(a, b, &|e| index.unique_slot(e)),
+        SlotIndexRef::Lazy(cell) => cmp_expr_by(a, b, &|e| {
+            cell.get_or_init(|| SchemaSlotIndex::new(schema))
+                .unique_slot(e)
+        }),
+    }
+}
+
 fn cmp_expr_with_index(a: &Expr, b: &Expr, index: &SchemaSlotIndex<'_>) -> Ordering {
+    cmp_expr_by(a, b, &|e| index.unique_slot(e))
+}
+
+#[stacksafe::stacksafe]
+fn cmp_expr_by(a: &Expr, b: &Expr, slot_of: &impl Fn(&Expr) -> Option<usize>) -> Ordering {
     let ord = expr_kind_rank(a).cmp(&expr_kind_rank(b));
     if ord != Ordering::Equal {
         return ord;
@@ -1071,12 +1522,10 @@ fn cmp_expr_with_index(a: &Expr, b: &Expr, index: &SchemaSlotIndex<'_>) -> Order
             // Order by column identity `(name, qualifier, data_type)` before schema slot
             // so canonical expression order stays invariant across `JoinReorder` input swaps
             // and `ProjectionPruning` column drops, using slot only to break ties.
-            let sa = index.unique_slot(a);
-            let sb = index.unique_slot(b);
             na.cmp(nb)
                 .then_with(|| qa.cmp(qb))
                 .then_with(|| ta.cmp(tb))
-                .then_with(|| sa.cmp(&sb))
+                .then_with(|| slot_of(a).cmp(&slot_of(b)))
         }
         (
             Expr::OuterColumn {
@@ -1110,9 +1559,9 @@ fn cmp_expr_with_index(a: &Expr, b: &Expr, index: &SchemaSlotIndex<'_>) -> Order
                 right: rb,
                 data_type: tb,
             },
-        ) => cmp_expr_with_index(la, lb, index)
+        ) => cmp_expr_by(la, lb, slot_of)
             .then_with(|| binary_op_rank(*oa).cmp(&binary_op_rank(*ob)))
-            .then_with(|| cmp_expr_with_index(ra, rb, index))
+            .then_with(|| cmp_expr_by(ra, rb, slot_of))
             .then_with(|| ta.cmp(tb)),
         (
             Expr::UnaryExpr {
@@ -1127,11 +1576,11 @@ fn cmp_expr_with_index(a: &Expr, b: &Expr, index: &SchemaSlotIndex<'_>) -> Order
             },
         ) => unary_op_rank(*oa)
             .cmp(&unary_op_rank(*ob))
-            .then_with(|| cmp_expr_with_index(ea, eb, index))
+            .then_with(|| cmp_expr_by(ea, eb, slot_of))
             .then_with(|| ta.cmp(tb)),
         (Expr::IsNull(ea), Expr::IsNull(eb))
         | (Expr::IsNotNull(ea), Expr::IsNotNull(eb))
-        | (Expr::Try(ea), Expr::Try(eb)) => cmp_expr_with_index(ea, eb, index),
+        | (Expr::Try(ea), Expr::Try(eb)) => cmp_expr_by(ea, eb, slot_of),
         (
             Expr::Between {
                 expr: ea,
@@ -1147,9 +1596,9 @@ fn cmp_expr_with_index(a: &Expr, b: &Expr, index: &SchemaSlotIndex<'_>) -> Order
             },
         ) => na
             .cmp(nb)
-            .then_with(|| cmp_expr_with_index(ea, eb, index))
-            .then_with(|| cmp_expr_with_index(la, lb, index))
-            .then_with(|| cmp_expr_with_index(ha, hb, index)),
+            .then_with(|| cmp_expr_by(ea, eb, slot_of))
+            .then_with(|| cmp_expr_by(la, lb, slot_of))
+            .then_with(|| cmp_expr_by(ha, hb, slot_of)),
         (
             Expr::InList {
                 expr: ea,
@@ -1163,8 +1612,8 @@ fn cmp_expr_with_index(a: &Expr, b: &Expr, index: &SchemaSlotIndex<'_>) -> Order
             },
         ) => na
             .cmp(nb)
-            .then_with(|| cmp_expr_with_index(ea, eb, index))
-            .then_with(|| cmp_expr_slices(la, lb, index)),
+            .then_with(|| cmp_expr_by(ea, eb, slot_of))
+            .then_with(|| cmp_expr_slices_by(la, lb, slot_of)),
         (
             Expr::Cast {
                 expr: ea,
@@ -1184,7 +1633,7 @@ fn cmp_expr_with_index(a: &Expr, b: &Expr, index: &SchemaSlotIndex<'_>) -> Order
                 expr: eb,
                 data_type: tb,
             },
-        ) => ta.cmp(tb).then_with(|| cmp_expr_with_index(ea, eb, index)),
+        ) => ta.cmp(tb).then_with(|| cmp_expr_by(ea, eb, slot_of)),
         (
             Expr::Case {
                 operand: oa,
@@ -1200,18 +1649,18 @@ fn cmp_expr_with_index(a: &Expr, b: &Expr, index: &SchemaSlotIndex<'_>) -> Order
             },
         ) => ta
             .cmp(tb)
-            .then_with(|| cmp_opt_expr(oa.as_deref(), ob.as_deref(), index))
+            .then_with(|| cmp_opt_expr_by(oa.as_deref(), ob.as_deref(), slot_of))
             .then_with(|| {
                 for ((w1, t1), (w2, t2)) in wa.iter().zip(wb.iter()) {
-                    let ord = cmp_expr_with_index(w1, w2, index)
-                        .then_with(|| cmp_expr_with_index(t1, t2, index));
+                    let ord =
+                        cmp_expr_by(w1, w2, slot_of).then_with(|| cmp_expr_by(t1, t2, slot_of));
                     if ord != Ordering::Equal {
                         return ord;
                     }
                 }
                 wa.len().cmp(&wb.len())
             })
-            .then_with(|| cmp_opt_expr(ea.as_deref(), eb.as_deref(), index)),
+            .then_with(|| cmp_opt_expr_by(ea.as_deref(), eb.as_deref(), slot_of)),
         (
             Expr::ScalarFunction {
                 func: fa,
@@ -1227,11 +1676,11 @@ fn cmp_expr_with_index(a: &Expr, b: &Expr, index: &SchemaSlotIndex<'_>) -> Order
             .name()
             .cmp(fb.name())
             .then_with(|| ta.cmp(tb))
-            .then_with(|| cmp_expr_slices(aa, ab, index)),
+            .then_with(|| cmp_expr_slices_by(aa, ab, slot_of)),
         (Expr::Alias { expr: ea, name: na }, Expr::Alias { expr: eb, name: nb }) => {
-            na.cmp(nb).then_with(|| cmp_expr_with_index(ea, eb, index))
+            na.cmp(nb).then_with(|| cmp_expr_by(ea, eb, slot_of))
         }
-        (Expr::Grouping(aa), Expr::Grouping(ab)) => cmp_expr_slices(aa, ab, index),
+        (Expr::Grouping(aa), Expr::Grouping(ab)) => cmp_expr_slices_by(aa, ab, slot_of),
         (Expr::Wildcard { qualifier: qa }, Expr::Wildcard { qualifier: qb }) => qa.cmp(qb),
         _ => a.to_string().cmp(&b.to_string()),
     }

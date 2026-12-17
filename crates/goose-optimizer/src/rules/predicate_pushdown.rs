@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::collections::HashSet;
 
@@ -32,6 +34,12 @@ use goose_ir::WindowFunc;
 use goose_ir::col_ref;
 use goose_ir::combine_conjunction;
 use goose_ir::domain::ProvenDomain;
+use goose_ir::memo::CteEnv;
+use goose_ir::memo::FastMap;
+use goose_ir::memo::PlanFeatures;
+use goose_ir::memo::PlanId;
+use goose_ir::memo::PlanMemo;
+use goose_ir::memo::ScopeId;
 use goose_ir::plan::validate_default_groups_with_sets;
 use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::SchemaSlotIndex;
@@ -59,9 +67,14 @@ use crate::algebra::CteBlockAnalysis;
 use crate::algebra::SafeCtes;
 use crate::algebra::derive_node_props;
 use crate::algebra::join_exprs_safe;
+use crate::algebra::join_exprs_safe_with_output;
 use crate::algebra::node_is_infallible;
+use crate::algebra::node_is_infallible_with_schemas;
 use crate::algebra::node_is_structurally_infallible;
+use crate::algebra::node_is_structurally_infallible_with_schemas;
+use crate::algebra::plan_is_infallible_memo;
 use crate::algebra::plan_is_structurally_infallible;
+use crate::algebra::plan_is_structurally_infallible_memo;
 use crate::algebra::restore_scope;
 
 /// Pushes predicates down through `Project`, `Aggregate` (group keys only),
@@ -86,6 +99,7 @@ impl OptimizerRule for PredicatePushdown {
         let mut analysis = CteBlockAnalysis::analyze(&plan);
         let mut root_scope = HashMap::new();
         let mut structural_scope = HashMap::new();
+        let empty_env = CteEnv::empty();
         let out = push_in_scope(
             plan,
             &mut root_scope,
@@ -96,9 +110,52 @@ impl OptimizerRule for PredicatePushdown {
             false,
             None,
             stats,
+            None,
+            NodeMemoHint::None,
+            ScopeId::EMPTY,
+            &empty_env,
         )?;
         Ok((out.plan.data, out.plan.transformed))
     }
+
+    fn optimize_with_memo_id(
+        &self,
+        plan: LogicalPlan,
+        root_id: PlanId,
+        stats: Option<&dyn goose_ir::StatisticsProvider>,
+        memo: &mut PlanMemo,
+    ) -> Result<(LogicalPlan, bool, Option<PlanId>), IrError> {
+        let mut analysis = CteBlockAnalysis::analyze_with_memo(&plan, root_id, memo);
+        let mut root_scope = HashMap::new();
+        let mut structural_scope = HashMap::new();
+        let empty_env = CteEnv::empty();
+        let out = push_in_scope(
+            plan,
+            &mut root_scope,
+            &mut structural_scope,
+            &HashMap::new(),
+            &mut analysis,
+            true,
+            false,
+            None,
+            stats,
+            Some(memo),
+            NodeMemoHint::Exact(root_id),
+            ScopeId::EMPTY,
+            &empty_env,
+        )?;
+        Ok((out.plan.data, out.plan.transformed, out.out_id))
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+enum NodeMemoHint {
+    #[default]
+    None,
+    /// Exact `PlanId` of this node (untouched since interning).
+    Exact(PlanId),
+    /// Freshly-pushed `Filter { input, .. }` whose `input` has exact `PlanId`.
+    FilterInput(PlanId),
 }
 
 fn push_child_filter_tracked(
@@ -125,12 +182,13 @@ struct PushInScopeOut {
     safe: bool,
     struct_safe: bool,
     props: Option<LogicalProperties>,
+    out_id: Option<PlanId>,
 }
 
 #[stacksafe::stacksafe]
 #[expect(
     clippy::too_many_arguments,
-    reason = "Tracks mutable CTE scopes, O(N) block analysis, and predicate node budget"
+    reason = "Tracks mutable CTE scopes, O(N) block analysis, predicate node budget, and PlanMemo"
 )]
 fn push_in_scope(
     mut plan: LogicalPlan,
@@ -142,12 +200,61 @@ fn push_in_scope(
     need_props: bool,
     known_child_nodes: Option<usize>,
     stats: Option<&dyn goose_ir::StatisticsProvider>,
+    mut memo: Option<&mut PlanMemo>,
+    hint: NodeMemoHint,
+    scope_id: ScopeId,
+    env: &CteEnv<'_>,
 ) -> Result<PushInScopeOut, IrError> {
+    let orig_id = match hint {
+        NodeMemoHint::Exact(id) => Some(id),
+        _ => None,
+    };
+    let subtree_tag = if allow_inverse {
+        crate::SUBTREE_PREDICATE_PUSHDOWN_INV
+    } else {
+        crate::SUBTREE_PREDICATE_PUSHDOWN_NOINV
+    };
+    if known_child_nodes.is_none()
+        && let (Some(id), Some(m)) = (orig_id, memo.as_deref_mut())
+    {
+        let features = m.features_of(id);
+        let skip = !features.intersects(
+            PlanFeatures::HAS_FILTER
+                .union(PlanFeatures::HAS_JOIN_CONDITION)
+                .union(PlanFeatures::HAS_SUBQUERY_OR_OUTER),
+        ) || m.is_stats_subtree_fixed(id, scope_id, subtree_tag);
+        if skip {
+            let safe = plan_is_infallible_memo(&plan, id, scope_id, env, m);
+            let struct_safe = plan_is_structurally_infallible_memo(&plan, id, scope_id, env, m);
+            let props = need_props.then(|| {
+                let mut p = (*m.properties_with_env(&plan, id, scope_id, env)).clone();
+                if matches!(&plan, LogicalPlan::WithCtes { .. }) {
+                    p.infallible &= safe;
+                }
+                p
+            });
+            return Ok(PushInScopeOut {
+                plan: Transformed::no(plan),
+                safe,
+                struct_safe,
+                props,
+                out_id: Some(id),
+            });
+        }
+    }
     if let LogicalPlan::WithCtes { ctes, body } = &mut plan {
+        let orig_child_ids =
+            orig_id.and_then(|id| memo.as_deref().map(|m| m.child_ids_of(id).to_vec()));
         let with_ptr = ctes.as_ptr() as usize;
         let mut undo = Vec::with_capacity(ctes.len());
         let mut struct_undo = Vec::with_capacity(ctes.len());
-        type WithCtesOutcome = (bool, bool, bool, Option<LogicalProperties>);
+        type WithCtesOutcome = (
+            bool,
+            bool,
+            bool,
+            Option<LogicalProperties>,
+            Option<Vec<PlanId>>,
+        );
         let outcome = (|| -> Result<WithCtesOutcome, IrError> {
             // Re-evaluating an outer definition under a shadowed ID could
             // substitute a different producer into its bounds proof.
@@ -159,7 +266,13 @@ fn push_in_scope(
             let mut changed = false;
             let mut safe = true;
             let mut struct_safe_all = true;
-            for def in ctes.iter_mut() {
+            let mut cur_scope_id = scope_id;
+            let num_ctes = ctes.len();
+            let mut env_defs: Vec<(u64, PlanId, ScopeId, &LogicalPlan)> =
+                Vec::with_capacity(num_ctes);
+            let mut new_cids: Vec<PlanId> = Vec::with_capacity(num_ctes + 1);
+            let mut all_cids = memo.is_some();
+            for (i, def) in ctes.iter_mut().enumerate() {
                 let prev = scope.remove(&def.id);
                 undo.push((def.id, prev));
                 let sprev = structural_scope.remove(&def.id);
@@ -167,21 +280,55 @@ fn push_in_scope(
                 definitions.remove(&def.id);
                 let cte_inv = allow_inverse && !analysis.is_blocked(with_ptr, def.id);
                 analysis.forget_node(&def.plan);
-                let out = push_in_scope(
-                    def.plan.take(),
-                    scope,
-                    structural_scope,
-                    &definitions,
-                    analysis,
-                    cte_inv,
-                    true,
-                    None,
-                    stats,
-                )?;
+                let def_scope_id = memo
+                    .as_deref_mut()
+                    .map_or(ScopeId::EMPTY, |m| m.mask_scope(cur_scope_id, def.id));
+                let def_orig_id = orig_child_ids.as_ref().map(|ids| ids[i]);
+                let def_hint = def_orig_id.map_or(NodeMemoHint::None, NodeMemoHint::Exact);
+                let out = if env_defs.is_empty() {
+                    push_in_scope(
+                        def.plan.take(),
+                        scope,
+                        structural_scope,
+                        &definitions,
+                        analysis,
+                        cte_inv,
+                        true,
+                        None,
+                        stats,
+                        memo.as_deref_mut(),
+                        def_hint,
+                        def_scope_id,
+                        env,
+                    )?
+                } else {
+                    let def_env = CteEnv::push_defs(env, env_defs.clone());
+                    push_in_scope(
+                        def.plan.take(),
+                        scope,
+                        structural_scope,
+                        &definitions,
+                        analysis,
+                        cte_inv,
+                        true,
+                        None,
+                        stats,
+                        memo.as_deref_mut(),
+                        def_hint,
+                        def_scope_id,
+                        &def_env,
+                    )?
+                };
                 safe &= out.safe;
                 struct_safe_all &= out.struct_safe;
                 def.plan = out.plan.data;
                 changed |= out.plan.transformed;
+                if let Some(m) = memo.as_deref_mut() {
+                    let def_new_id = out.out_id.unwrap_or_else(|| m.intern(&def.plan));
+                    cur_scope_id = m.extend_scope(cur_scope_id, def.id, def_new_id, def_scope_id);
+                    env_defs.push((def.id, def_new_id, def_scope_id, &def.plan));
+                    new_cids.push(def_new_id);
+                }
                 definitions.insert(def.id, &def.plan);
                 let mut props = out.props.expect("producer facts");
                 props.infallible |= out.safe;
@@ -192,6 +339,13 @@ fn push_in_scope(
             }
             analysis.forget_with_ctes(with_ptr);
             analysis.forget_node(body.as_ref());
+            let body_orig_id = orig_child_ids.as_ref().map(|ids| ids[num_ctes]);
+            let body_hint = body_orig_id.map_or(NodeMemoHint::None, NodeMemoHint::Exact);
+            let body_env = if env_defs.is_empty() {
+                None
+            } else {
+                Some(CteEnv::push_defs(env, env_defs))
+            };
             let body_out = push_in_scope(
                 body.take(),
                 scope,
@@ -202,8 +356,17 @@ fn push_in_scope(
                 need_props,
                 known_child_nodes,
                 stats,
+                memo.as_deref_mut(),
+                body_hint,
+                cur_scope_id,
+                body_env.as_ref().unwrap_or(env),
             )?;
             **body = body_out.plan.data;
+            if let Some(bid) = body_out.out_id {
+                new_cids.push(bid);
+            } else {
+                all_cids = false;
+            }
             let total_safe = safe && body_out.safe;
             let total_struct_safe = struct_safe_all && body_out.struct_safe;
             let body_props = body_out.props.map(|mut p| {
@@ -215,11 +378,26 @@ fn push_in_scope(
                 total_safe,
                 total_struct_safe,
                 body_props,
+                all_cids.then_some(new_cids),
             ))
         })();
         restore_scope(scope, undo);
         restore_scope(structural_scope, struct_undo);
-        let (transformed, safe, struct_safe, props) = outcome?;
+        let (transformed, safe, struct_safe, props, new_cids) = outcome?;
+        let out_id = if !transformed {
+            if known_child_nodes.is_none()
+                && let (Some(id), Some(m)) = (orig_id, memo)
+            {
+                m.set_bool_fact(id, scope_id, crate::FACT_INFALLIBLE, safe);
+                m.set_bool_fact(id, scope_id, crate::FACT_STRUCT_INFALLIBLE, struct_safe);
+                m.mark_stats_subtree_fixed(id, scope_id, subtree_tag);
+            }
+            orig_id
+        } else if let (Some(cids), Some(m)) = (new_cids, memo) {
+            Some(m.intern_with_children(&plan, &cids))
+        } else {
+            None
+        };
         return Ok(PushInScopeOut {
             plan: Transformed {
                 data: plan,
@@ -228,9 +406,10 @@ fn push_in_scope(
             safe,
             struct_safe,
             props,
+            out_id,
         });
     }
-    let (mut result, mut child_known) = push_node(
+    let (mut result, mut child_known, child_hints) = push_node(
         plan,
         scope,
         structural_scope,
@@ -239,8 +418,17 @@ fn push_in_scope(
         allow_inverse,
         known_child_nodes,
         stats,
+        memo.as_deref_mut(),
+        hint,
+        scope_id,
+        env,
     )?;
     if matches!(&result.data, LogicalPlan::WithCtes { .. }) {
+        let next_hint = if !result.transformed {
+            hint
+        } else {
+            NodeMemoHint::None
+        };
         let mut inner = push_in_scope(
             result.data,
             scope,
@@ -251,6 +439,10 @@ fn push_in_scope(
             need_props,
             child_known,
             stats,
+            memo,
+            next_hint,
+            scope_id,
+            env,
         )?;
         inner.plan.transformed |= result.transformed;
         return Ok(inner);
@@ -259,6 +451,8 @@ fn push_in_scope(
         kind, left, right, ..
     } = &mut result.data
     {
+        let left_hint = child_hints.first().copied().unwrap_or(NodeMemoHint::None);
+        let right_hint = child_hints.get(1).copied().unwrap_or(NodeMemoHint::None);
         let (l_out, r_out) = match kind {
             goose_ir::JoinKind::Regular(JoinType::Left | JoinType::LeftAnti)
             | goose_ir::JoinKind::Asof(_) => {
@@ -273,6 +467,10 @@ fn push_in_scope(
                     need_props,
                     None,
                     stats,
+                    memo.as_deref_mut(),
+                    right_hint,
+                    scope_id,
+                    env,
                 )?;
                 analysis.forget_node(left.as_ref());
                 let l_out = push_in_scope(
@@ -285,6 +483,10 @@ fn push_in_scope(
                     need_props,
                     None,
                     stats,
+                    memo.as_deref_mut(),
+                    left_hint,
+                    scope_id,
+                    env,
                 )?;
                 (l_out, r_out)
             }
@@ -300,6 +502,10 @@ fn push_in_scope(
                     need_props,
                     None,
                     stats,
+                    memo.as_deref_mut(),
+                    left_hint,
+                    scope_id,
+                    env,
                 )?;
                 analysis.forget_node(right.as_ref());
                 let r_out = push_in_scope(
@@ -312,12 +518,31 @@ fn push_in_scope(
                     need_props,
                     None,
                     stats,
+                    memo.as_deref_mut(),
+                    right_hint,
+                    scope_id,
+                    env,
                 )?;
                 (l_out, r_out)
             }
             _ => {
-                let l_safe_pre = analysis.is_safe_plan(left, scope);
-                let r_safe_pre = analysis.is_safe_plan(right, scope);
+                let l_safe_pre = if !allow_inverse {
+                    false
+                } else if let (NodeMemoHint::Exact(lid), Some(m)) = (left_hint, memo.as_deref_mut())
+                {
+                    plan_is_infallible_memo(left, lid, scope_id, env, m)
+                } else {
+                    analysis.is_safe_plan(left, scope)
+                };
+                let r_safe_pre = if !allow_inverse {
+                    false
+                } else if let (NodeMemoHint::Exact(rid), Some(m)) =
+                    (right_hint, memo.as_deref_mut())
+                {
+                    plan_is_infallible_memo(right, rid, scope_id, env, m)
+                } else {
+                    analysis.is_safe_plan(right, scope)
+                };
                 analysis.forget_node(left.as_ref());
                 let l_out = push_in_scope(
                     left.take(),
@@ -329,6 +554,10 @@ fn push_in_scope(
                     need_props,
                     None,
                     stats,
+                    memo.as_deref_mut(),
+                    left_hint,
+                    scope_id,
+                    env,
                 )?;
                 analysis.forget_node(right.as_ref());
                 let r_out = push_in_scope(
@@ -341,6 +570,10 @@ fn push_in_scope(
                     need_props,
                     None,
                     stats,
+                    memo.as_deref_mut(),
+                    right_hint,
+                    scope_id,
+                    env,
                 )?;
                 (l_out, r_out)
             }
@@ -348,10 +581,24 @@ fn push_in_scope(
         **left = l_out.plan.data;
         **right = r_out.plan.data;
         result.transformed |= l_out.plan.transformed || r_out.plan.transformed;
-        let safe = l_out.safe && r_out.safe && node_is_infallible(&result.data, scope);
+        let child_schemas = match (l_out.out_id, r_out.out_id, memo.as_deref()) {
+            (Some(lid), Some(rid), Some(m)) => Some([m.schema_of(lid), m.schema_of(rid)]),
+            _ => None,
+        };
+        let safe = l_out.safe
+            && r_out.safe
+            && match &child_schemas {
+                Some(cs) => node_is_infallible_with_schemas(&result.data, scope, cs),
+                None => node_is_infallible(&result.data, scope),
+            };
         let struct_safe = l_out.struct_safe
             && r_out.struct_safe
-            && node_is_structurally_infallible(&result.data, structural_scope);
+            && match &child_schemas {
+                Some(cs) => {
+                    node_is_structurally_infallible_with_schemas(&result.data, structural_scope, cs)
+                }
+                None => node_is_structurally_infallible(&result.data, structural_scope),
+            };
         let props = need_props.then(|| {
             LogicalProperties::from_children(
                 &result.data,
@@ -361,11 +608,26 @@ fn push_in_scope(
                 ],
             )
         });
+        let out_id = if !result.transformed {
+            if known_child_nodes.is_none()
+                && let (Some(id), Some(m)) = (orig_id, memo)
+            {
+                m.set_bool_fact(id, scope_id, crate::FACT_INFALLIBLE, safe);
+                m.set_bool_fact(id, scope_id, crate::FACT_STRUCT_INFALLIBLE, struct_safe);
+                m.mark_stats_subtree_fixed(id, scope_id, subtree_tag);
+            }
+            orig_id
+        } else if let (Some(lid), Some(rid), Some(m)) = (l_out.out_id, r_out.out_id, memo) {
+            Some(m.intern_with_children(&result.data, &[lid, rid]))
+        } else {
+            None
+        };
         return Ok(PushInScopeOut {
             plan: result,
             safe,
             struct_safe,
             props,
+            out_id,
         });
     }
     for child in result.data.children() {
@@ -374,8 +636,16 @@ fn push_in_scope(
     let mut all_safe = true;
     let mut all_struct_safe = true;
     let mut child_props = Vec::new();
+    let mut child_idx = 0usize;
+    let mut new_cids: Vec<PlanId> = Vec::with_capacity(child_hints.len());
+    let mut all_cids = memo.is_some();
     let mut children = goose_ir::map_plan_children(result.data, |p| {
         let next_known = child_known.take();
+        let chint = child_hints
+            .get(child_idx)
+            .copied()
+            .unwrap_or(NodeMemoHint::None);
+        child_idx += 1;
         let out = push_in_scope(
             p,
             scope,
@@ -386,30 +656,128 @@ fn push_in_scope(
             need_props,
             next_known,
             stats,
+            memo.as_deref_mut(),
+            chint,
+            scope_id,
+            env,
         )?;
         all_safe &= out.safe;
         all_struct_safe &= out.struct_safe;
         if need_props {
             child_props.push(out.props.expect("child facts"));
         }
+        if let Some(cid) = out.out_id {
+            new_cids.push(cid);
+        } else {
+            all_cids = false;
+        }
         Ok(out.plan)
     })?;
     children.transformed |= result.transformed;
-    let safe = all_safe && node_is_infallible(&children.data, scope);
-    let struct_safe =
-        all_struct_safe && node_is_structurally_infallible(&children.data, structural_scope);
+    let child_schemas = (all_cids && !new_cids.is_empty())
+        .then(|| {
+            memo.as_deref().map(|m| {
+                new_cids
+                    .iter()
+                    .map(|&cid| m.schema_of(cid))
+                    .collect::<Vec<_>>()
+            })
+        })
+        .flatten();
+    let safe = all_safe
+        && match &child_schemas {
+            Some(cs) => node_is_infallible_with_schemas(&children.data, scope, cs),
+            None => node_is_infallible(&children.data, scope),
+        };
+    let struct_safe = all_struct_safe
+        && match &child_schemas {
+            Some(cs) => {
+                node_is_structurally_infallible_with_schemas(&children.data, structural_scope, cs)
+            }
+            None => node_is_structurally_infallible(&children.data, structural_scope),
+        };
     let props = need_props.then(|| derive_node_props(&children.data, scope, child_props));
+    let out_id = if !children.transformed {
+        if known_child_nodes.is_none()
+            && let (Some(id), Some(m)) = (orig_id, memo)
+        {
+            m.set_bool_fact(id, scope_id, crate::FACT_INFALLIBLE, safe);
+            m.set_bool_fact(id, scope_id, crate::FACT_STRUCT_INFALLIBLE, struct_safe);
+            m.mark_stats_subtree_fixed(id, scope_id, subtree_tag);
+        }
+        orig_id
+    } else if all_cids && let Some(m) = memo {
+        Some(m.intern_with_children(&children.data, &new_cids))
+    } else {
+        None
+    };
     Ok(PushInScopeOut {
         plan: children,
         safe,
         struct_safe,
         props,
+        out_id,
     })
 }
 
+/// Zero-allocation pre-check for `Join.condition` pushdown: returns `false` only when
+/// every conjunct is guaranteed not to be pushed to either side (e.g., pure two-sided
+/// equijoin keys `l.k = r.k` over bound schemas).
+fn condition_may_have_pushable_conjunct(
+    cond: &Expr,
+    ls: &Schema,
+    rs: &Schema,
+    push_left: bool,
+    push_right: bool,
+) -> bool {
+    if let Expr::BinaryExpr {
+        left,
+        op: BinaryOp::And,
+        right,
+        ..
+    } = cond
+    {
+        return condition_may_have_pushable_conjunct(left, ls, rs, push_left, push_right)
+            || condition_may_have_pushable_conjunct(right, ls, rs, push_left, push_right);
+    }
+    let mut saw_left = false;
+    let mut saw_right = false;
+    let mut ambiguous = false;
+    cond.any_expr(&mut |e| {
+        let Expr::Column { id, .. } = e else {
+            return false;
+        };
+        if !id.is_bound() {
+            ambiguous = true;
+            return true;
+        }
+        let in_l = ls.fields.iter().any(|f| f.id == Some(*id));
+        let in_r = rs.fields.iter().any(|f| f.id == Some(*id));
+        match (in_l, in_r) {
+            (true, false) => saw_left = true,
+            (false, true) => saw_right = true,
+            _ => {
+                ambiguous = true;
+                return true;
+            }
+        }
+        false
+    });
+    if ambiguous {
+        return true;
+    }
+    match (saw_left, saw_right) {
+        (true, false) => push_left,
+        (false, true) => push_right,
+        _ => false,
+    }
+}
+
+type PushdownStep = (Transformed<LogicalPlan>, Option<usize>, Vec<NodeMemoHint>);
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "Forwards CTE scopes, precomputed safety analysis, and predicate node budget"
+    reason = "Forwards CTE scopes, precomputed safety analysis, predicate node budget, and PlanMemo"
 )]
 fn push_node(
     mut node: LogicalPlan,
@@ -420,7 +788,27 @@ fn push_node(
     allow_inverse: bool,
     known_child_nodes: Option<usize>,
     stats: Option<&dyn goose_ir::StatisticsProvider>,
-) -> Result<(Transformed<LogicalPlan>, Option<usize>), IrError> {
+    mut memo: Option<&mut PlanMemo>,
+    hint: NodeMemoHint,
+    scope_id: ScopeId,
+    env: &CteEnv<'_>,
+) -> Result<PushdownStep, IrError> {
+    let orig_id = match hint {
+        NodeMemoHint::Exact(id) => Some(id),
+        _ => None,
+    };
+    let default_hints = |m: Option<&PlanMemo>| -> Vec<NodeMemoHint> {
+        match (hint, m) {
+            (NodeMemoHint::Exact(id), Some(m)) => m
+                .child_ids_of(id)
+                .iter()
+                .copied()
+                .map(NodeMemoHint::Exact)
+                .collect(),
+            (NodeMemoHint::FilterInput(iid), _) => vec![NodeMemoHint::Exact(iid)],
+            _ => Vec::new(),
+        }
+    };
     match &mut node {
         LogicalPlan::Join {
             left,
@@ -428,45 +816,82 @@ fn push_node(
             kind: goose_ir::JoinKind::Regular(join_type),
             condition,
             ..
-        } if condition.as_ref().is_some_and(|p| {
-            !expr_has_subquery_or_outer(p)
-                && if allow_inverse {
-                    expr_is_infallible(p, Some(&left.schema().merge(&right.schema())))
-                } else {
-                    p.is_infallible()
-                }
-        }) =>
-        {
+        } if condition.is_some() => {
             // ON controls matching. A one-sided predicate can discard rows only
             // on sides whose unmatched rows would already disappear.
             let (push_left, push_right) = match join_type {
                 JoinType::Inner | JoinType::LeftSemi => (true, true),
                 JoinType::Left | JoinType::LeftAnti => (false, true),
                 JoinType::Right => (true, false),
-                _ => return Ok((Transformed::no(node), None)),
+                _ => {
+                    let hints = default_hints(memo.as_deref());
+                    return Ok((Transformed::no(node), None, hints));
+                }
             };
+            let cids = orig_id.and_then(|id| memo.as_deref().map(|m| m.child_ids_of(id).to_vec()));
+            let ls_arc = cids
+                .as_ref()
+                .and_then(|ids| memo.as_deref().map(|m| m.schema_of(ids[0])));
+            let rs_arc = cids
+                .as_ref()
+                .and_then(|ids| memo.as_deref().map(|m| m.schema_of(ids[1])));
+            let ls = match &ls_arc {
+                Some(s) => std::borrow::Cow::Borrowed(s.as_ref()),
+                None => left.schema_ref(),
+            };
+            let rs = match &rs_arc {
+                Some(s) => std::borrow::Cow::Borrowed(s.as_ref()),
+                None => right.schema_ref(),
+            };
+            let p = condition.as_ref().unwrap();
+            if !condition_may_have_pushable_conjunct(p, &ls, &rs, push_left, push_right)
+                || expr_has_subquery_or_outer(p)
+                || !if allow_inverse {
+                    expr_is_infallible(p, Some(&ls.merge(&rs)))
+                } else {
+                    p.is_infallible()
+                }
+            {
+                drop((ls, rs));
+                let hints = default_hints(memo.as_deref());
+                return Ok((Transformed::no(node), None, hints));
+            }
             // An emptied input may also skip the other side's hash keys or input.
             // Preserve errors from both evaluation domains; on blocked outer-join
             // paths (`!allow_inverse`), stay within `main`'s structural eligibility
             // so newly pushed ON predicates cannot enter fallible outer targets.
-            let (ls, rs) = (left.schema_ref(), right.schema_ref());
             let eligible = if allow_inverse {
-                join_exprs_safe(&ls, &rs, condition.as_ref())
-                    && analysis.is_safe_plan(left, scope)
-                    && analysis.is_safe_plan(right, scope)
+                if let (Some(cids), Some(m)) = (&cids, memo.as_deref_mut()) {
+                    let lsafe = plan_is_infallible_memo(left, cids[0], scope_id, env, m);
+                    let rsafe = plan_is_infallible_memo(right, cids[1], scope_id, env, m);
+                    join_exprs_safe(&ls, &rs, condition.as_ref()) && lsafe && rsafe
+                } else {
+                    join_exprs_safe(&ls, &rs, condition.as_ref())
+                        && analysis.is_safe_plan(left, scope)
+                        && analysis.is_safe_plan(right, scope)
+                }
             } else {
                 let (on, _) =
                     goose_ir::split_join_condition_with(condition.as_ref(), &ls, &rs, |_| true);
-                on.iter().all(|(l, r)| {
+                let on_ok = on.iter().all(|(l, r)| {
                     l.is_infallible() && r.is_infallible() && l.get_type() == r.get_type()
-                }) && plan_is_structurally_infallible(left, structural_scope)
-                    && plan_is_structurally_infallible(right, structural_scope)
+                });
+                if !on_ok {
+                    false
+                } else if let (Some(cids), Some(m)) = (&cids, memo.as_deref_mut()) {
+                    plan_is_structurally_infallible_memo(left, cids[0], scope_id, env, m)
+                        && plan_is_structurally_infallible_memo(right, cids[1], scope_id, env, m)
+                } else {
+                    plan_is_structurally_infallible(left, structural_scope)
+                        && plan_is_structurally_infallible(right, structural_scope)
+                }
             };
-            drop((ls, rs));
             if !eligible {
-                return Ok((Transformed::no(node), None));
+                drop((ls, rs));
+                let hints = default_hints(memo.as_deref());
+                return Ok((Transformed::no(node), None, hints));
             }
-            let columns = JoinColumns::new(left, right, None);
+            let columns = JoinColumns::from_schemas(Cow::Borrowed(&ls), Cow::Borrowed(&rs), None);
             let mut legacy_keys = None;
             let (mut l, mut r, mut keep) = (vec![], vec![], vec![]);
             for c in split_conjunction(condition.take().unwrap()) {
@@ -481,19 +906,79 @@ fn push_node(
                     _ => keep.push(c),
                 }
             }
+            drop(columns);
+            drop((ls, rs));
             *condition = combine_conjunction(keep);
-            let changed = push_child_filter_tracked(left, l, analysis)
-                | push_child_filter_tracked(right, r, analysis);
+            let l_was_filter = matches!(left.as_ref(), LogicalPlan::Filter { .. });
+            let r_was_filter = matches!(right.as_ref(), LogicalPlan::Filter { .. });
+            let l_inner_id = cids.as_ref().and_then(|ids| {
+                l_was_filter
+                    .then(|| memo.as_deref().map(|m| m.child_ids_of(ids[0])[0]))
+                    .flatten()
+            });
+            let r_inner_id = cids.as_ref().and_then(|ids| {
+                r_was_filter
+                    .then(|| memo.as_deref().map(|m| m.child_ids_of(ids[1])[0]))
+                    .flatten()
+            });
+            let lc = push_child_filter_tracked(left, l, analysis);
+            let rc = push_child_filter_tracked(right, r, analysis);
+            let changed = lc | rc;
+            let child_hints = if let Some(ids) = cids {
+                let lh = if !lc {
+                    NodeMemoHint::Exact(ids[0])
+                } else if matches!(left.as_ref(), LogicalPlan::Filter { .. }) {
+                    NodeMemoHint::FilterInput(l_inner_id.unwrap_or(ids[0]))
+                } else {
+                    NodeMemoHint::None
+                };
+                let rh = if !rc {
+                    NodeMemoHint::Exact(ids[1])
+                } else if matches!(right.as_ref(), LogicalPlan::Filter { .. }) {
+                    NodeMemoHint::FilterInput(r_inner_id.unwrap_or(ids[1]))
+                } else {
+                    NodeMemoHint::None
+                };
+                vec![lh, rh]
+            } else {
+                Vec::new()
+            };
             Ok((
                 Transformed {
                     data: node,
                     transformed: changed,
                 },
                 None,
+                child_hints,
             ))
         }
         LogicalPlan::Filter { input, predicate } => {
-            let norm = normalize_predicate(predicate.take(), &input.schema_ref())?;
+            let input_id = match (hint, memo.as_deref()) {
+                (NodeMemoHint::Exact(id), Some(m)) => Some(m.child_ids_of(id)[0]),
+                (NodeMemoHint::FilterInput(iid), Some(_)) => Some(iid),
+                _ => None,
+            };
+            let mut saved_children: Vec<(usize, PlanId, Option<PlanId>)> = Vec::new();
+            if let (Some(iid), Some(m)) = (input_id, memo.as_deref_mut())
+                && !matches!(input.as_ref(), LogicalPlan::WithCtes { .. })
+            {
+                let gids: Vec<PlanId> = m.child_ids_of(iid).to_vec();
+                saved_children.reserve(gids.len());
+                for (child, gid) in input.children().into_iter().zip(gids) {
+                    let safe = plan_is_infallible_memo(child, gid, scope_id, env, m);
+                    analysis.set_node_safe(child, safe);
+                    let inner_gid = matches!(child, LogicalPlan::Filter { .. })
+                        .then(|| m.child_ids_of(gid).first().copied())
+                        .flatten();
+                    saved_children.push((child as *const LogicalPlan as usize, gid, inner_gid));
+                }
+            }
+            let input_schema_arc =
+                input_id.and_then(|iid| memo.as_deref().map(|m| m.schema_of(iid)));
+            let norm = match &input_schema_arc {
+                Some(s) => normalize_predicate(predicate.take(), s)?,
+                None => normalize_predicate(predicate.take(), &input.schema_ref())?,
+            };
             analysis.forget_node(input.as_ref());
             let (mut result, next_known) = push_filter_through(
                 input.take(),
@@ -505,10 +990,48 @@ fn push_node(
                 known_child_nodes,
                 stats,
             )?;
+            let pushed = result.transformed;
             result.transformed |= norm.transformed;
-            Ok((result, next_known))
+            let child_hints = if !pushed {
+                input_id
+                    .map(|iid| vec![NodeMemoHint::Exact(iid)])
+                    .unwrap_or_default()
+            } else if !saved_children.is_empty()
+                && !matches!(&result.data, LogicalPlan::Filter { .. })
+            {
+                result
+                    .data
+                    .children()
+                    .into_iter()
+                    .map(|c| {
+                        let ptr = c as *const LogicalPlan as usize;
+                        if let Some(&(_, gid, inner_gid)) =
+                            saved_children.iter().find(|&&(p, _, _)| p == ptr)
+                        {
+                            if !matches!(c, LogicalPlan::TableScan(_)) && analysis.has_node_safe(c)
+                            {
+                                NodeMemoHint::Exact(gid)
+                            } else if let LogicalPlan::Filter { input: cin, .. } = c
+                                && analysis.has_node_safe(cin)
+                            {
+                                NodeMemoHint::FilterInput(inner_gid.unwrap_or(gid))
+                            } else {
+                                NodeMemoHint::None
+                            }
+                        } else {
+                            NodeMemoHint::None
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            Ok((result, next_known, child_hints))
         }
-        _ => Ok((Transformed::no(node), None)),
+        _ => {
+            let hints = default_hints(memo.as_deref());
+            Ok((Transformed::no(node), None, hints))
+        }
     }
 }
 
@@ -517,6 +1040,18 @@ pub(crate) fn normalize_predicate(
     schema: &Schema,
 ) -> Result<Transformed<Expr>, IrError> {
     let folded = super::constant_folding::fold_expr(predicate, schema)?;
+    let has_or = folded.data.any_expr(&mut |e| {
+        matches!(
+            e,
+            Expr::BinaryExpr {
+                op: BinaryOp::Or,
+                ..
+            }
+        )
+    });
+    if !has_or {
+        return Ok(folded);
+    }
     let equalities = fold_equalities(folded.data, schema);
     let mut norm = factor_predicate(equalities.data, Some(schema));
     norm.transformed |= equalities.transformed || folded.transformed;
@@ -1234,9 +1769,10 @@ pub(crate) mod types {
     }
 
     pub struct JoinColumns<'a> {
-        pub(super) left_schema: Schema,
-        pub(super) right_schema: Schema,
-        pub(super) merged: Schema,
+        pub(super) left_schema: Cow<'a, Schema>,
+        pub(super) right_schema: Cow<'a, Schema>,
+        pub(super) merged: OnceCell<Schema>,
+        pub(super) fast_ids: Option<FastMap<ColumnId, usize>>,
         pub(super) output: Option<(&'a Schema, usize)>,
     }
 }
@@ -2071,10 +2607,18 @@ fn push_filter_through(
                 unreachable!("asof handled above");
             };
             // A WHERE restriction may remove a pair before its ON residual runs.
-            if !join_exprs_safe(&left.schema_ref(), &right.schema_ref(), condition.as_ref()) {
+            let ls = left.schema();
+            let rs = right.schema();
+            let out_opt =
+                matches!(join_type, JoinType::Inner | JoinType::Cross).then_some(schema as &Schema);
+            if !join_exprs_safe_with_output(&ls, &rs, out_opt, condition.as_ref()) {
                 return Ok((Transformed::no(wrap_filter(input, conjuncts)), None));
             }
-            let columns = JoinColumns::new(left, right, Some((schema, join_type)));
+            let columns = JoinColumns::from_schemas(
+                Cow::Owned(ls),
+                Cow::Owned(rs),
+                Some((schema, join_type)),
+            );
             let mut single_right_at_most_one = None;
             let mut push_left = Vec::new();
             let mut push_right = Vec::new();
@@ -2454,6 +2998,7 @@ fn push_implied_in(
     let mut analysis = CteBlockAnalysis::analyze(&filter);
     let mut root_scope = HashMap::new();
     let mut structural_scope = HashMap::new();
+    let empty_env = CteEnv::empty();
     let out = push_in_scope(
         filter,
         &mut root_scope,
@@ -2464,6 +3009,10 @@ fn push_implied_in(
         false,
         None,
         None,
+        None,
+        NodeMemoHint::None,
+        ScopeId::EMPTY,
+        &empty_env,
     )?;
     if out.plan.data == *child {
         return Ok(false);
@@ -2482,9 +3031,19 @@ impl<'a> JoinColumns<'a> {
         right: &LogicalPlan,
         output: Option<(&'a Schema, JoinType)>,
     ) -> Self {
-        let left_schema = left.schema();
-        let right_schema = right.schema();
-        let merged = left_schema.merge(&right_schema);
+        Self::from_schemas(
+            Cow::Owned(left.schema()),
+            Cow::Owned(right.schema()),
+            output,
+        )
+    }
+
+    pub fn from_schemas(
+        left_schema: Cow<'a, Schema>,
+        right_schema: Cow<'a, Schema>,
+        output: Option<(&'a Schema, JoinType)>,
+    ) -> Self {
+        let total_len = left_schema.len() + right_schema.len();
         let output = output.map(|(schema, kind)| {
             let width = match kind {
                 JoinType::LeftSemi
@@ -2493,34 +3052,109 @@ impl<'a> JoinColumns<'a> {
                 | JoinType::LeftMarkIn
                 | JoinType::Single => left_schema.len(),
                 JoinType::RightSemi => 0,
-                _ => merged.len(),
+                _ => total_len,
             };
             (schema, width)
         });
+        let fast_ids = (|| -> Option<FastMap<ColumnId, usize>> {
+            let mut map = FastMap::with_capacity_and_hasher(total_len, Default::default());
+            for (i, f) in left_schema.fields.iter().enumerate() {
+                let id = f.column_id();
+                if !id.is_bound() || map.insert(id, i).is_some() {
+                    return None;
+                }
+            }
+            let left_len = left_schema.len();
+            for (j, f) in right_schema.fields.iter().enumerate() {
+                let id = f.column_id();
+                if !id.is_bound() || map.insert(id, left_len + j).is_some() {
+                    return None;
+                }
+            }
+            if let Some((schema, width)) = output {
+                if schema.len() < width {
+                    return None;
+                }
+                let mut seen_out = goose_ir::memo::FastSet::with_capacity_and_hasher(
+                    schema.len(),
+                    Default::default(),
+                );
+                for (i, f) in schema.fields.iter().enumerate() {
+                    let id = f.column_id();
+                    if !id.is_bound() || !seen_out.insert(id) {
+                        return None;
+                    }
+                    if i < width {
+                        let expected = if i < left_len {
+                            &left_schema.fields[i]
+                        } else {
+                            &right_schema.fields[i - left_len]
+                        };
+                        if f.id != expected.id || f.data_type != expected.data_type {
+                            return None;
+                        }
+                    }
+                }
+            }
+            Some(map)
+        })();
         Self {
             left_schema,
             right_schema,
-            merged,
+            merged: OnceCell::new(),
+            fast_ids,
             output,
         }
     }
+
+    fn merged_schema(&self) -> &Schema {
+        self.merged
+            .get_or_init(|| self.left_schema.merge(&self.right_schema))
+    }
+
     pub fn side(&self, expr: &Expr) -> JoinSide {
         let left_len = self.left_schema.len();
         let mut saw_left = false;
         let mut saw_right = false;
         let mut unresolved = false;
         expr.any_expr(&mut |e| {
-            if !matches!(e, Expr::Column { .. }) {
+            let Expr::Column { id, .. } = e else {
                 return false;
+            };
+            if id.is_bound()
+                && let Some(fast) = &self.fast_ids
+            {
+                if let Some((_, width)) = self.output {
+                    #[cfg(feature = "test-utils")]
+                    TEST_JOIN_OUTPUT_LOOKUPS.with(|c| c.set(c.get() + 1));
+                    match fast.get(id).copied() {
+                        Some(i) if i < width => {
+                            if i < left_len {
+                                saw_left = true;
+                            } else {
+                                saw_right = true;
+                            }
+                        }
+                        _ => unresolved = true,
+                    }
+                } else {
+                    match fast.get(id).copied() {
+                        Some(i) if i < left_len => saw_left = true,
+                        Some(_) => saw_right = true,
+                        None => unresolved = true,
+                    }
+                }
+                return unresolved;
             }
-            let merged = slot(e, &self.merged);
+            let merged_schema = self.merged_schema();
+            let merged = slot(e, merged_schema);
             if let Some((schema, width)) = self.output {
                 #[cfg(feature = "test-utils")]
                 TEST_JOIN_OUTPUT_LOOKUPS.with(|c| c.set(c.get() + 1));
                 if slot(e, schema).is_none_or(|i| {
                     i >= width
                         || merged != Some(i)
-                        || schema.field(i).data_type != self.merged.field(i).data_type
+                        || schema.field(i).data_type != merged_schema.field(i).data_type
                 }) {
                     unresolved = true;
                     return true;

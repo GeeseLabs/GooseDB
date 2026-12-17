@@ -93,3 +93,95 @@ fn self_join_qualifiers_cannot_share_the_wrong_side() {
     };
     assert!(canonical(&p).is_some());
 }
+
+#[test]
+fn shares_repeated_aggregates_over_ssa_cte_refs() {
+    use goose_ir::AggFunc;
+    use goose_ir::CteDef;
+    use goose_ir::Expr;
+    use goose_ir::col_ref;
+    use goose_ir::next_column_id;
+    use goose_optimizer::verify::Phase;
+    use goose_optimizer::verify::verify_plan;
+
+    let def_schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, true).with_id(next_column_id()),
+        Field::new("v", DataType::Int64, true).with_id(next_column_id()),
+    ]);
+    let def_plan = LogicalPlan::TableScan(TableScanSpec::new("results", def_schema.clone()));
+
+    let mk_branch = || {
+        let ref_schema = Schema::new(vec![
+            Field::new("k", DataType::Int64, true).with_id(next_column_id()),
+            Field::new("v", DataType::Int64, true).with_id(next_column_id()),
+        ]);
+        let k = col_ref(ref_schema.field(0));
+        let v = col_ref(ref_schema.field(1));
+        let agg = Expr::Aggregate {
+            func: AggFunc::Sum,
+            args: vec![v],
+            distinct: false,
+            filter: None,
+            order_by: vec![],
+            data_type: DataType::Int64,
+        };
+        let out_schema = Schema::new(vec![
+            Field::new("k", DataType::Int64, true).with_id(next_column_id()),
+            Field::new("s", DataType::Int64, true).with_id(next_column_id()),
+        ]);
+        LogicalPlan::Aggregate {
+            input: Box::new(LogicalPlan::CteRef {
+                id: 1,
+                schema: ref_schema,
+            }),
+            group_exprs: vec![k],
+            grouping_sets: vec![],
+            aggr_exprs: vec![agg],
+            default_groups: vec![],
+            schema: out_schema,
+        }
+    };
+
+    let b1 = mk_branch();
+    let b2 = mk_branch();
+    let union_schema = b1.schema();
+    let plan = LogicalPlan::WithCtes {
+        ctes: vec![CteDef {
+            id: 1,
+            materialized: false,
+            plan: def_plan,
+        }],
+        body: Box::new(LogicalPlan::Union {
+            inputs: vec![b1, b2],
+            schema: union_schema,
+        }),
+    };
+
+    let (opt, changed) = CommonSubplans.optimize(plan).unwrap();
+    assert!(
+        changed,
+        "repeated aggregates over fresh-SSA CteRefs must be shared"
+    );
+    verify_plan(&opt, Phase::Optimized).expect("shared CTE plan must verify cleanly");
+    let LogicalPlan::WithCtes { ctes, body } = &opt else {
+        panic!("expected WithCtes, got {opt}");
+    };
+    assert_eq!(ctes.len(), 2, "expected shared aggregate CTE to be lifted");
+    let LogicalPlan::Union { inputs, .. } = body.as_ref() else {
+        panic!("expected Union body, got {body}");
+    };
+    let mut ref_ids = Vec::new();
+    for input in inputs {
+        match input {
+            LogicalPlan::CteRef { id, schema } => {
+                assert_ne!(*id, 1, "union branch should reference the lifted agg CTE");
+                ref_ids.push(schema.field(0).column_id());
+            }
+            other => panic!("expected direct CteRef without redundant Project, got {other}"),
+        }
+    }
+    assert_ne!(
+        ref_ids[0], ref_ids[1],
+        "each CteRef site must retain distinct SSA ColumnIds"
+    );
+}

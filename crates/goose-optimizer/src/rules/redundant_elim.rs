@@ -22,6 +22,7 @@ use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::col_ref;
+use goose_ir::memo::PlanId;
 use goose_ir::memo::PlanMemo;
 use goose_ir::memo::ScopeId;
 use goose_ir::properties::LogicalProperties;
@@ -272,31 +273,131 @@ fn schemas_type_compatible(a: &goose_ir::Schema, b: &goose_ir::Schema) -> bool {
             .all(|(fa, fb)| fa.data_type == fb.data_type && (!fa.nullable || fb.nullable))
 }
 
-// With at most one input row per group, its payload can be projected directly.
-// Restrict this to bare grouping columns and aggregates with exact singleton results.
-fn unique_group_projection(
-    facts: &goose_ir::properties::LogicalProperties,
+// Pre-check whether `unique_group_projection` can possibly eliminate this aggregate
+// before forcing a full subtree `LogicalProperties` derivation.
+fn unique_group_projection_candidates(
     schema: &Schema,
     groups: &[Expr],
     aggregates: &[Expr],
-) -> Option<Vec<Expr>> {
+) -> Option<(Vec<usize>, Vec<Expr>)> {
     let slots: Vec<_> = groups
         .iter()
         .map(|e| slot(e, schema))
         .collect::<Option<_>>()?;
     if slots.is_empty()
-        || !facts.unique_on(&slots)
         || slots
             .iter()
             .any(|&i| !is_substitutable_eq_type(&schema.field(i).data_type))
     {
         return None;
     }
-    let mut exprs = groups.to_vec();
+    let mut exprs = Vec::with_capacity(groups.len() + aggregates.len());
+    exprs.extend_from_slice(groups);
     for agg in aggregates {
         exprs.push(goose_ir::properties::singleton_aggregate_expr(agg, schema)?);
     }
-    Some(exprs)
+    Some((slots, exprs))
+}
+
+fn sort_may_be_covered_or_redundant(
+    input: &LogicalPlan,
+    input_features: goose_ir::memo::PlanFeatures,
+    input_schema: &Schema,
+    exprs: &[goose_ir::SortExpr],
+) -> bool {
+    // Check if `strip_covered_sort` could find an earlier `Sort` through `Project*`.
+    let mut cur = input;
+    while let LogicalPlan::Project { input: inner, .. } = cur {
+        cur = inner;
+    }
+    if matches!(cur, LogicalPlan::Sort { .. }) {
+        return true;
+    }
+    // `ordered_on` requires non-empty `exprs` where every sort key resolves as a bare column.
+    if exprs.is_empty()
+        || exprs
+            .iter()
+            .any(|e| goose_ir::properties::OrderKey::resolve(e, input_schema).is_none())
+    {
+        return false;
+    }
+    // If there is a `Sort`, `CTE`, or subquery anywhere below, `cp.ordering` may be non-empty.
+    if input_features.intersects(
+        goose_ir::memo::PlanFeatures::HAS_SORT
+            .union(goose_ir::memo::PlanFeatures::HAS_CTE)
+            .union(goose_ir::memo::PlanFeatures::HAS_SUBQUERY_OR_OUTER),
+    ) {
+        return true;
+    }
+    // Without a child `Sort` or CTE, `cp.ordering` is empty, so `ordered_on` holds iff EVERY
+    // sort key is proven constant in `cp.constants`. An `Aggregate` clears `ordering` and never
+    // proves constants on `Sum`/`Avg`/stddev/etc. aggregate outputs.
+    if let LogicalPlan::Aggregate {
+        group_exprs,
+        aggr_exprs,
+        grouping_sets,
+        default_groups,
+        ..
+    } = cur
+        && default_groups.is_empty()
+        && grouping_sets.is_empty()
+        && !group_exprs.is_empty()
+    {
+        let key_count = group_exprs.len();
+        let has_non_const_agg = |slot_idx: usize| -> bool {
+            let Some(agg_idx) = slot_idx.checked_sub(key_count) else {
+                return false;
+            };
+            let Some(agg) = aggr_exprs.get(agg_idx) else {
+                return false;
+            };
+            !matches!(
+                unalias(agg),
+                Expr::Aggregate {
+                    func: goose_ir::AggFunc::Count
+                        | goose_ir::AggFunc::Min
+                        | goose_ir::AggFunc::Max,
+                    ..
+                }
+            )
+        };
+        if std::ptr::eq(cur, input) {
+            if exprs
+                .iter()
+                .any(|k| slot(&k.expr, input_schema).is_some_and(has_non_const_agg))
+            {
+                return false;
+            }
+        } else if let LogicalPlan::Project {
+            input: proj_in,
+            exprs: proj_exprs,
+            ..
+        } = input
+            && std::ptr::eq(cur, proj_in.as_ref())
+        {
+            let agg_schema = cur.schema_ref();
+            if exprs.iter().any(|k| {
+                slot(&k.expr, input_schema).is_some_and(|i| {
+                    proj_exprs.get(i).is_some_and(|pe| {
+                        let inner = unalias(pe);
+                        match inner {
+                            Expr::Column { .. } => {
+                                slot(inner, &agg_schema).is_some_and(has_non_const_agg)
+                            }
+                            Expr::Literal(_) => false,
+                            _ => inner.any_expr(&mut |e| {
+                                matches!(e, Expr::Column { .. })
+                                    && slot(e, &agg_schema).is_some_and(has_non_const_agg)
+                            }),
+                        }
+                    })
+                })
+            }) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 // An aggregate with every input column in order implements row distinctness.
@@ -515,14 +616,28 @@ impl OptimizerRule for RedundantElimination {
     fn optimize_with_memo(
         &self,
         plan: LogicalPlan,
-        _stats: Option<&dyn goose_ir::StatisticsProvider>,
+        stats: Option<&dyn goose_ir::StatisticsProvider>,
         memo: &mut PlanMemo,
     ) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
-        let (res, _, _) = memo.rewrite_with_properties(
+        let root_id = memo.intern(&plan);
+        let (plan, changed, _) = self.optimize_with_memo_id(plan, root_id, stats, memo)?;
+        Ok((plan, changed))
+    }
+
+    fn optimize_with_memo_id(
+        &self,
+        plan: LogicalPlan,
+        root_id: PlanId,
+        _stats: Option<&dyn goose_ir::StatisticsProvider>,
+        memo: &mut PlanMemo,
+    ) -> Result<(LogicalPlan, bool, Option<PlanId>), goose_ir::IrError> {
+        let (res, out_id) = memo.rewrite_lazy_with_id_opt(
             plan,
+            root_id,
             ScopeId::EMPTY,
-            Some(SUBTREE_REDUNDANT_ELIM),
-            &mut |mut node, children, _memo, _scope| match &mut node {
+            Some((SUBTREE_REDUNDANT_ELIM, false)),
+            goose_ir::memo::PlanFeatures::EMPTY,
+            &mut |mut node, node_id, child_ids, memo, scope, env| match &mut node {
                 LogicalPlan::Filter { input, .. }
                 | LogicalPlan::Sort { input, .. }
                 | LogicalPlan::Limit { input, .. }
@@ -530,7 +645,9 @@ impl OptimizerRule for RedundantElimination {
                 | LogicalPlan::Unnest { input, .. }
                     if is_empty(input) =>
                 {
-                    Ok(Transformed::yes(empty(node.schema())))
+                    let e = empty((*memo.schema_of(node_id)).clone());
+                    let eid = memo.intern_with_children(&e, &[]);
+                    Ok((Transformed::yes(e), Some(eid)))
                 }
                 LogicalPlan::Aggregate {
                     input,
@@ -538,37 +655,66 @@ impl OptimizerRule for RedundantElimination {
                     default_groups,
                     ..
                 } if is_empty(input) && !group_exprs.is_empty() && default_groups.is_empty() => {
-                    Ok(Transformed::yes(empty(node.schema())))
+                    let e = empty((*memo.schema_of(node_id)).clone());
+                    let eid = memo.intern_with_children(&e, &[]);
+                    Ok((Transformed::yes(e), Some(eid)))
                 }
                 LogicalPlan::Project { input, exprs, .. }
-                    if is_empty(input) && exprs.iter().all(|e| total(e, &input.schema_ref())) =>
+                    if is_empty(input)
+                        && exprs
+                            .iter()
+                            .all(|e| total(e, &memo.schema_of(child_ids[0]))) =>
                 {
-                    Ok(Transformed::yes(empty(node.schema())))
+                    let e = empty((*memo.schema_of(node_id)).clone());
+                    let eid = memo.intern_with_children(&e, &[]);
+                    Ok((Transformed::yes(e), Some(eid)))
                 }
-                LogicalPlan::Join { .. } => Ok(match reduce_empty_join(&mut node, children) {
-                    Some(replacement) => Transformed::yes(replacement),
-                    None => Transformed::no(node),
-                }),
+                LogicalPlan::Join { left, right, .. } => {
+                    if !(is_empty(left) || is_empty(right)) {
+                        return Ok((Transformed::no(node), Some(node_id)));
+                    }
+                    let lp = memo.properties_with_env(left, child_ids[0], scope, env);
+                    let rp = memo.properties_with_env(right, child_ids[1], scope, env);
+                    Ok(match reduce_empty_join(&mut node, &[lp, rp]) {
+                        Some(replacement) => (Transformed::yes(replacement), None),
+                        None => (Transformed::no(node), Some(node_id)),
+                    })
+                }
                 LogicalPlan::Limit {
                     input,
                     skip: 0,
                     fetch,
-                } if children[0].infallible
-                    && fetch.is_none_or(|n| children[0].max_rows.is_some_and(|m| m <= n)) =>
-                {
-                    Ok(Transformed::yes(input.take()))
-                }
-                LogicalPlan::Sort { input, exprs }
-                    if children[0].ordered_on(exprs, &input.schema()) =>
-                {
-                    Ok(Transformed::yes(input.take()))
+                } => {
+                    let cp = memo.properties_with_env(input, child_ids[0], scope, env);
+                    if cp.infallible && fetch.is_none_or(|n| cp.max_rows.is_some_and(|m| m <= n)) {
+                        Ok((Transformed::yes(input.take()), Some(child_ids[0])))
+                    } else {
+                        Ok((Transformed::no(node), Some(node_id)))
+                    }
                 }
                 LogicalPlan::Sort { input, exprs } => {
-                    let changed = strip_covered_sort(input, &children[0], exprs);
-                    Ok(Transformed {
-                        data: node,
-                        transformed: changed,
-                    })
+                    let in_schema = memo.schema_of(child_ids[0]);
+                    if !sort_may_be_covered_or_redundant(
+                        input,
+                        memo.features_of(child_ids[0]),
+                        &in_schema,
+                        exprs,
+                    ) {
+                        return Ok((Transformed::no(node), Some(node_id)));
+                    }
+                    let cp = memo.properties_with_env(input, child_ids[0], scope, env);
+                    if cp.ordered_on(exprs, &in_schema) {
+                        return Ok((Transformed::yes(input.take()), Some(child_ids[0])));
+                    }
+                    let changed = strip_covered_sort(input, &cp, exprs);
+                    let oid = if changed { None } else { Some(node_id) };
+                    Ok((
+                        Transformed {
+                            data: node,
+                            transformed: changed,
+                        },
+                        oid,
+                    ))
                 }
                 LogicalPlan::Project {
                     input,
@@ -576,7 +722,8 @@ impl OptimizerRule for RedundantElimination {
                     schema,
                 } => {
                     let mut changed = false;
-                    let visible = input.schema();
+                    let mut cur_child_id = Some(child_ids[0]);
+                    let mut visible = memo.schema_of(child_ids[0]);
                     if let LogicalPlan::Project {
                         input: inner_input,
                         exprs: inner_exprs,
@@ -584,43 +731,70 @@ impl OptimizerRule for RedundantElimination {
                     } = input.as_mut()
                         && schemas_type_compatible(inner_schema, &visible)
                     {
-                        let base_schema = inner_input.schema();
+                        let inner_id = memo.child_ids_of(child_ids[0])[0];
+                        let base_schema = memo.schema_of(inner_id);
                         if let Some(merged) =
                             try_merge_projects(exprs, inner_exprs, &visible, &base_schema)
                         {
                             let new_in = inner_input.take();
                             **input = new_in;
                             *exprs = merged;
+                            visible = base_schema;
+                            cur_child_id = Some(inner_id);
                             changed = true;
                         }
                     }
-                    let mut input_schema = if changed { input.schema() } else { visible };
-                    if *schema != input_schema
-                        && rebase_project(input, &input_schema, exprs, schema)
-                    {
-                        input_schema = input.schema();
+                    let mut owned_input_schema: Option<Schema> = None;
+                    if *schema != *visible && rebase_project(input, &visible, exprs, schema) {
+                        owned_input_schema = Some(input.schema());
+                        cur_child_id = None;
                         changed = true;
                     }
-                    if exprs.len() == input_schema.len()
-                        && *schema == input_schema
+                    let final_schema = owned_input_schema.as_ref().unwrap_or(visible.as_ref());
+                    if exprs.len() == final_schema.len()
+                        && *schema == *final_schema
                         && exprs.iter().enumerate().all(|(i, e)| {
-                            qualifier_compatible(input_schema.field(i), schema.field(i), schema, i)
-                                && direct_slot(e, &input_schema) == Some(i)
+                            qualifier_compatible(final_schema.field(i), schema.field(i), schema, i)
+                                && direct_slot(e, final_schema) == Some(i)
                         })
                     {
-                        return Ok(Transformed::yes(input.take()));
+                        return Ok((Transformed::yes(input.take()), cur_child_id));
                     }
-                    Ok(Transformed {
-                        data: node,
-                        transformed: changed,
-                    })
+                    let oid = if !changed {
+                        Some(node_id)
+                    } else {
+                        cur_child_id.map(|cid| memo.intern_with_children(&node, &[cid]))
+                    };
+                    Ok((
+                        Transformed {
+                            data: node,
+                            transformed: changed,
+                        },
+                        oid,
+                    ))
                 }
-                LogicalPlan::Union { inputs, schema } => Ok(flatten_union(
-                    children,
-                    std::mem::take(inputs),
-                    false,
-                    std::mem::replace(schema, goose_ir::Schema::empty()),
-                )),
+                LogicalPlan::Union { inputs, schema } => {
+                    let may_flatten = inputs.len() <= 1
+                        || inputs
+                            .iter()
+                            .any(|p| matches!(p, LogicalPlan::Union { .. }) || p.is_empty_values());
+                    if !may_flatten {
+                        return Ok((Transformed::no(node), Some(node_id)));
+                    }
+                    let child_props: Vec<Arc<LogicalProperties>> = inputs
+                        .iter()
+                        .zip(child_ids)
+                        .map(|(p, &cid)| memo.properties_with_env(p, cid, scope, env))
+                        .collect();
+                    let res = flatten_union(
+                        &child_props,
+                        std::mem::take(inputs),
+                        false,
+                        std::mem::replace(schema, goose_ir::Schema::empty()),
+                    );
+                    let oid = (!res.transformed).then_some(node_id);
+                    Ok((res, oid))
+                }
                 LogicalPlan::Aggregate {
                     input,
                     group_exprs,
@@ -634,6 +808,7 @@ impl OptimizerRule for RedundantElimination {
                     && identity_group(input, group_exprs, schema)
                     && matches!(input.as_ref(), LogicalPlan::Union { .. }) =>
                 {
+                    let union_props = memo.properties_with_env(input, child_ids[0], scope, env);
                     let LogicalPlan::Union {
                         inputs,
                         schema: union_schema,
@@ -642,17 +817,21 @@ impl OptimizerRule for RedundantElimination {
                         unreachable!()
                     };
                     let result = flatten_union(
-                        children,
+                        &[union_props],
                         std::mem::take(inputs),
                         true,
                         std::mem::replace(union_schema, goose_ir::Schema::empty()),
                     );
                     let changed = result.transformed;
                     **input = result.data;
-                    Ok(Transformed {
-                        data: node,
-                        transformed: changed,
-                    })
+                    let oid = (!changed).then_some(node_id);
+                    Ok((
+                        Transformed {
+                            data: node,
+                            transformed: changed,
+                        },
+                        oid,
+                    ))
                 }
                 LogicalPlan::Aggregate {
                     input,
@@ -662,23 +841,30 @@ impl OptimizerRule for RedundantElimination {
                     default_groups,
                     schema,
                 } if default_groups.is_empty() && grouping_sets.is_empty() => {
-                    if let Some(exprs) = unique_group_projection(
-                        &children[0],
-                        &input.schema(),
-                        group_exprs,
-                        aggr_exprs,
-                    ) {
-                        return Ok(Transformed::yes(LogicalPlan::Project {
+                    if group_exprs.is_empty() {
+                        return Ok((Transformed::no(node), Some(node_id)));
+                    }
+                    let in_schema = memo.schema_of(child_ids[0]);
+                    let Some((slots, exprs)) =
+                        unique_group_projection_candidates(&in_schema, group_exprs, aggr_exprs)
+                    else {
+                        return Ok((Transformed::no(node), Some(node_id)));
+                    };
+                    let cp = memo.properties_with_env(input, child_ids[0], scope, env);
+                    if cp.unique_on(&slots) {
+                        let proj = LogicalPlan::Project {
                             input: Box::new(input.take()),
                             exprs,
                             schema: schema.clone(),
-                        }));
+                        };
+                        let pid = memo.intern_with_children(&proj, &[child_ids[0]]);
+                        return Ok((Transformed::yes(proj), Some(pid)));
                     }
-                    Ok(Transformed::no(node))
+                    Ok((Transformed::no(node), Some(node_id)))
                 }
-                _ => Ok(Transformed::no(node)),
+                _ => Ok((Transformed::no(node), Some(node_id))),
             },
         )?;
-        Ok((res.data, res.transformed))
+        Ok((res.data, res.transformed, Some(out_id)))
     }
 }

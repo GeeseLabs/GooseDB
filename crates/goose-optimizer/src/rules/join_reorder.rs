@@ -30,6 +30,8 @@ use goose_ir::Transformed;
 use goose_ir::col_ref;
 use goose_ir::combine_conjunction;
 use goose_ir::map_plan_children;
+use goose_ir::memo::PlanFeatures;
+use goose_ir::memo::PlanId;
 use goose_ir::memo::PlanMemo;
 use goose_ir::memo::ScopeId;
 use goose_ir::properties::NumericBound;
@@ -380,20 +382,23 @@ impl JoinReorder {
         trace: Option<&std::cell::RefCell<JoinTrace>>,
     ) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
         let mut memo = PlanMemo::new();
-        self.search_with_memo(plan, stats, trace, &mut memo)
+        let (plan, changed, _) = self.search_with_memo_id(plan, None, stats, trace, &mut memo)?;
+        Ok((plan, changed))
     }
 
-    pub(crate) fn search_with_memo(
+    pub(crate) fn search_with_memo_id(
         &self,
         plan: LogicalPlan,
+        root_id: Option<PlanId>,
         stats: Option<&dyn StatisticsProvider>,
         trace: Option<&std::cell::RefCell<JoinTrace>>,
         memo: &mut PlanMemo,
-    ) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
+    ) -> Result<(LogicalPlan, bool, Option<PlanId>), goose_ir::IrError> {
         let cached = stats.map(|source| PricingStats::new(source, &plan));
         let memo_cell = std::cell::RefCell::new(memo);
-        let result = reorder(
+        let (result, out_id) = reorder_with_id(
             plan,
+            root_id,
             Context {
                 stats: cached.as_ref().map(|s| s as &dyn StatisticsProvider),
                 pool: *self,
@@ -406,7 +411,7 @@ impl JoinReorder {
             &HashMap::new(),
             &[],
         )?;
-        Ok((result.data, result.transformed))
+        Ok((result.data, result.transformed, out_id))
     }
 }
 
@@ -619,19 +624,42 @@ pub(crate) fn estimated_leaf_layout(
 }
 
 pub(crate) fn reorder(
-    mut plan: LogicalPlan,
+    plan: LogicalPlan,
     cx: Context,
     cte_plans: &HashMap<u64, &LogicalPlan>,
     cte_ests: &HashMap<u64, RowEstimate>,
     desired: &[ColumnId],
 ) -> Result<Transformed<LogicalPlan>, goose_ir::IrError> {
+    Ok(reorder_with_id(plan, None, cx, cte_plans, cte_ests, desired)?.0)
+}
+
+fn reorder_with_id(
+    mut plan: LogicalPlan,
+    orig_id: Option<PlanId>,
+    cx: Context,
+    cte_plans: &HashMap<u64, &LogicalPlan>,
+    cte_ests: &HashMap<u64, RowEstimate>,
+    desired: &[ColumnId],
+) -> Result<(Transformed<LogicalPlan>, Option<PlanId>), goose_ir::IrError> {
+    if let (Some(id), Some(memo)) = (orig_id, cx.memo)
+        && !memo.borrow().features_of(id).intersects(
+            PlanFeatures::HAS_INNER_OR_CROSS_JOIN.union(PlanFeatures::HAS_SUBQUERY_OR_OUTER),
+        )
+    {
+        return Ok((Transformed::no(plan), Some(id)));
+    }
+    let orig_children: Option<Vec<PlanId>> =
+        orig_id.and_then(|id| cx.memo.map(|m| m.borrow().child_ids_of(id).to_vec()));
     match &mut plan {
         LogicalPlan::WithCtes { ctes, body } => {
             let mut changed = false;
             let mut scoped_plans = cte_plans.clone();
             let mut scoped_ests = cte_ests.clone();
             let mut cur_scope = cx.scope;
-            for cte in ctes {
+            let num_ctes = ctes.len();
+            let mut new_cids: Vec<PlanId> = Vec::with_capacity(num_ctes + 1);
+            let mut all_cids = cx.memo.is_some();
+            for (idx, cte) in ctes.iter_mut().enumerate() {
                 let def_scope = cx
                     .memo
                     .map_or(cur_scope, |m| m.borrow_mut().mask_scope(cur_scope, cte.id));
@@ -639,13 +667,24 @@ pub(crate) fn reorder(
                     scope: def_scope,
                     ..cx
                 };
-                let r = reorder(cte.plan.take(), def_cx, &scoped_plans, &scoped_ests, &[])?;
+                let def_orig_id = orig_children.as_ref().map(|ids| ids[idx]);
+                let (r, r_id) = reorder_with_id(
+                    cte.plan.take(),
+                    def_orig_id,
+                    def_cx,
+                    &scoped_plans,
+                    &scoped_ests,
+                    &[],
+                )?;
                 changed |= r.transformed;
                 let est = def_cx.estimate(&r.data, &scoped_plans, &scoped_ests);
                 if let Some(memo) = cx.memo {
                     let mut m = memo.borrow_mut();
-                    let def_id = m.intern(&r.data);
+                    let def_id = r_id.unwrap_or_else(|| m.intern(&r.data));
                     cur_scope = m.extend_scope(cur_scope, cte.id, def_id, def_scope);
+                    new_cids.push(def_id);
+                } else {
+                    all_cids = false;
                 }
                 scoped_ests.insert(cte.id, est);
                 cte.plan = r.data;
@@ -655,25 +694,54 @@ pub(crate) fn reorder(
                 scope: cur_scope,
                 ..cx
             };
-            let result = reorder(body.take(), body_cx, &scoped_plans, &scoped_ests, desired)?;
+            let body_orig_id = orig_children.as_ref().map(|ids| ids[num_ctes]);
+            let (result, body_id) = reorder_with_id(
+                body.take(),
+                body_orig_id,
+                body_cx,
+                &scoped_plans,
+                &scoped_ests,
+                desired,
+            )?;
             changed |= result.transformed;
             **body = result.data;
-            Ok(Transformed {
-                data: plan,
-                transformed: changed,
-            })
+            let out_id = if !changed {
+                orig_id
+            } else if all_cids && let Some(memo) = cx.memo {
+                let mut m = memo.borrow_mut();
+                let bid = body_id.unwrap_or_else(|| m.intern(body));
+                new_cids.push(bid);
+                Some(m.intern_with_children(&plan, &new_cids))
+            } else {
+                None
+            };
+            Ok((
+                Transformed {
+                    data: plan,
+                    transformed: changed,
+                },
+                out_id,
+            ))
         }
         LogicalPlan::Join {
             kind: goose_ir::JoinKind::Regular(JoinType::Inner | JoinType::Cross),
             ..
-        } => reorder_component(
-            plan,
-            cx,
-            cte_plans,
-            cte_ests,
-            desired,
-            &mut VisitedLeaves::new(),
-        ),
+        } => {
+            let res = reorder_component(
+                plan,
+                cx,
+                cte_plans,
+                cte_ests,
+                desired,
+                &mut VisitedLeaves::new(),
+            )?;
+            let out_id = if !res.transformed {
+                orig_id
+            } else {
+                cx.memo.map(|m| m.borrow_mut().intern(&res.data))
+            };
+            Ok((res, out_id))
+        }
         LogicalPlan::Join {
             left,
             right,
@@ -726,37 +794,118 @@ pub(crate) fn reorder(
             };
             drop(ls);
             drop(rs);
-            let lr = reorder(left.take(), cx, cte_plans, cte_ests, &l_desired)?;
-            let rr = reorder(right.take(), cx, cte_plans, cte_ests, &r_desired)?;
+            let l_orig = orig_children.as_ref().map(|ids| ids[0]);
+            let r_orig = orig_children.as_ref().map(|ids| ids[1]);
+            let (lr, lid) =
+                reorder_with_id(left.take(), l_orig, cx, cte_plans, cte_ests, &l_desired)?;
+            let (rr, rid) =
+                reorder_with_id(right.take(), r_orig, cx, cte_plans, cte_ests, &r_desired)?;
             **left = lr.data;
             **right = rr.data;
-            Ok(Transformed {
-                data: plan,
-                transformed: lr.transformed || rr.transformed,
-            })
+            let changed = lr.transformed || rr.transformed;
+            let out_id = if !changed {
+                orig_id
+            } else if let (Some(l), Some(r), Some(memo)) = (lid, rid, cx.memo) {
+                Some(memo.borrow_mut().intern_with_children(&plan, &[l, r]))
+            } else {
+                None
+            };
+            Ok((
+                Transformed {
+                    data: plan,
+                    transformed: changed,
+                },
+                out_id,
+            ))
         }
         LogicalPlan::Filter { input, .. } if cx.pool.workers > 1 && !desired.is_empty() => {
-            let r = reorder(input.take(), cx, cte_plans, cte_ests, desired)?;
+            let c_orig = orig_children.as_ref().map(|ids| ids[0]);
+            let (r, cid) = reorder_with_id(input.take(), c_orig, cx, cte_plans, cte_ests, desired)?;
             **input = r.data;
-            Ok(Transformed {
-                data: plan,
-                transformed: r.transformed,
-            })
+            let out_id = if !r.transformed {
+                orig_id
+            } else if let (Some(c), Some(memo)) = (cid, cx.memo) {
+                Some(memo.borrow_mut().intern_with_children(&plan, &[c]))
+            } else {
+                None
+            };
+            Ok((
+                Transformed {
+                    data: plan,
+                    transformed: r.transformed,
+                },
+                out_id,
+            ))
         }
         LogicalPlan::Project {
             input,
             exprs,
             schema,
         } if cx.pool.workers > 1 && !desired.is_empty() => {
+            let c_orig = orig_children.as_ref().map(|ids| ids[0]);
             let mapped = remap_desired_through_project(desired, exprs, schema, &input.schema_ref());
-            let r = reorder(input.take(), cx, cte_plans, cte_ests, &mapped)?;
+            let (r, cid) = reorder_with_id(input.take(), c_orig, cx, cte_plans, cte_ests, &mapped)?;
             **input = r.data;
-            Ok(Transformed {
-                data: plan,
-                transformed: r.transformed,
-            })
+            let out_id = if !r.transformed {
+                orig_id
+            } else if let (Some(c), Some(memo)) = (cid, cx.memo) {
+                Some(memo.borrow_mut().intern_with_children(&plan, &[c]))
+            } else {
+                None
+            };
+            Ok((
+                Transformed {
+                    data: plan,
+                    transformed: r.transformed,
+                },
+                out_id,
+            ))
         }
-        _ => map_plan_children(plan, |child| reorder(child, cx, cte_plans, cte_ests, &[])),
+        _ => {
+            let mut idx = 0usize;
+            let mut child_buf: [Option<PlanId>; 2] = [None; 2];
+            let mut child_vec: Vec<PlanId> = Vec::new();
+            let mut all_ids = cx.memo.is_some();
+            let res = map_plan_children(plan, |child| {
+                let c_orig = orig_children.as_ref().and_then(|ids| ids.get(idx).copied());
+                let (r, cid) = reorder_with_id(child, c_orig, cx, cte_plans, cte_ests, &[])?;
+                if let Some(id) = cid {
+                    if idx < 2 {
+                        child_buf[idx] = Some(id);
+                    } else {
+                        if idx == 2 {
+                            child_vec.extend(child_buf.into_iter().flatten());
+                        }
+                        child_vec.push(id);
+                    }
+                } else {
+                    all_ids = false;
+                }
+                idx += 1;
+                Ok(r)
+            })?;
+            let out_id = if !res.transformed {
+                orig_id
+            } else if all_ids && let Some(memo) = cx.memo {
+                let id = match idx {
+                    0 => memo.borrow_mut().intern_with_children(&res.data, &[]),
+                    1 => memo
+                        .borrow_mut()
+                        .intern_with_children(&res.data, &[child_buf[0].unwrap()]),
+                    2 => memo.borrow_mut().intern_with_children(
+                        &res.data,
+                        &[child_buf[0].unwrap(), child_buf[1].unwrap()],
+                    ),
+                    _ => memo
+                        .borrow_mut()
+                        .intern_with_children(&res.data, &child_vec),
+                };
+                Some(id)
+            } else {
+                None
+            };
+            Ok((res, out_id))
+        }
     }
 }
 
@@ -1386,10 +1535,155 @@ fn reorder_component(
             return abandon(orig_plan, cx, cte_plans, cte_ests, visited);
         }
     }
+    if same_join_structure_root(&best.plan, &orig_plan, visited) {
+        return abandon(orig_plan, cx, cte_plans, cte_ests, visited);
+    }
     Ok(Transformed {
         transformed: best.plan != orig_plan,
         data: best.plan,
     })
+}
+
+fn is_narrowing_identity_project(exprs: &[Expr], schema: &Schema, input_schema: &Schema) -> bool {
+    if exprs.len() != schema.len() || schema.len() >= input_schema.len() {
+        return false;
+    }
+    exprs.iter().zip(&schema.fields).all(|(expr, field)| {
+        let id = field.column_id();
+        id.is_bound()
+            && matches!(unalias(expr), Expr::Column { id: cid, .. } if *cid == id)
+            && input_schema.fields.iter().any(|f| f.id == Some(id))
+    })
+}
+
+fn collect_conjunct_refs<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    if let Expr::BinaryExpr {
+        left,
+        op: goose_ir::BinaryOp::And,
+        right,
+        ..
+    } = expr
+    {
+        collect_conjunct_refs(left, out);
+        collect_conjunct_refs(right, out);
+    } else {
+        out.push(expr);
+    }
+}
+
+fn same_conjunction(a: &Expr, b: &Expr) -> bool {
+    if a == b {
+        return true;
+    }
+    let mut ca = Vec::new();
+    let mut cb = Vec::new();
+    collect_conjunct_refs(a, &mut ca);
+    collect_conjunct_refs(b, &mut cb);
+    if ca.len() != cb.len() {
+        return false;
+    }
+    let mut used = vec![false; cb.len()];
+    for ea in ca {
+        let Some(pos) = cb
+            .iter()
+            .enumerate()
+            .position(|(i, eb)| !used[i] && ea == *eb)
+        else {
+            return false;
+        };
+        used[pos] = true;
+    }
+    true
+}
+
+fn same_conjunction_opt(a: Option<&Expr>, b: Option<&Expr>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(ea), Some(eb)) => same_conjunction(ea, eb),
+        _ => false,
+    }
+}
+
+#[stacksafe::stacksafe]
+fn same_join_structure(a: &LogicalPlan, mut b: &LogicalPlan, visited: &VisitedLeaves) -> bool {
+    while let LogicalPlan::Project {
+        input,
+        exprs,
+        schema,
+    } = b
+    {
+        if is_narrowing_identity_project(exprs, schema, &input.schema_ref()) {
+            b = input;
+        } else {
+            break;
+        }
+    }
+    match (a, b) {
+        (
+            LogicalPlan::Join {
+                left: al,
+                right: ar,
+                kind: ak,
+                condition: ac,
+                ..
+            },
+            LogicalPlan::Join {
+                left: bl,
+                right: br,
+                kind: bk,
+                condition: bc,
+                ..
+            },
+        ) => {
+            ak == bk
+                && same_conjunction_opt(ac.as_ref(), bc.as_ref())
+                && same_join_structure(al, bl, visited)
+                && same_join_structure(ar, br, visited)
+        }
+        (
+            LogicalPlan::Filter {
+                input: ai,
+                predicate: ap,
+            },
+            LogicalPlan::Filter {
+                input: bi,
+                predicate: bp,
+            },
+        ) => same_conjunction(ap, bp) && same_join_structure(ai, bi, visited),
+        _ => {
+            let expected = visited
+                .get(&std::ptr::from_ref(b))
+                .and_then(Option::as_ref)
+                .unwrap_or(b);
+            a == expected
+        }
+    }
+}
+
+fn same_join_structure_root(
+    candidate: &LogicalPlan,
+    original: &LogicalPlan,
+    visited: &VisitedLeaves,
+) -> bool {
+    // `region_candidate` wraps the reordered join tree in a single `Project` only when
+    // column order or aliases differ from `orig_schema`. Peel that root wrapper if it
+    // only projects bare columns with matching bound `ColumnId`s.
+    let cand_inner = match candidate {
+        LogicalPlan::Project {
+            input,
+            exprs,
+            schema,
+        } if exprs.len() == schema.len()
+            && exprs.iter().zip(&schema.fields).all(|(expr, field)| {
+                let id = field.column_id();
+                id.is_bound() && matches!(unalias(expr), Expr::Column { id: cid, .. } if *cid == id)
+            }) =>
+        {
+            input.as_ref()
+        }
+        other => other,
+    };
+    same_join_structure(cand_inner, original, visited)
 }
 
 fn region_candidate(

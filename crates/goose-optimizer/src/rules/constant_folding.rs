@@ -21,6 +21,7 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::UnaryOp;
+use goose_ir::memo::PlanId;
 use goose_ir::memo::PlanMemo;
 use goose_ir::transform_expr_up;
 use goose_ir::transform_plan_exprs;
@@ -70,33 +71,104 @@ impl OptimizerRule for ConstantFolding {
     fn optimize_with_memo(
         &self,
         plan: LogicalPlan,
-        _stats: Option<&dyn goose_ir::StatisticsProvider>,
+        stats: Option<&dyn goose_ir::StatisticsProvider>,
         memo: &mut PlanMemo,
     ) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
-        let (res, _) = memo.rewrite_bottom_up(
+        let root_id = memo.intern(&plan);
+        let (plan, changed, _) = self.optimize_with_memo_id(plan, root_id, stats, memo)?;
+        Ok((plan, changed))
+    }
+
+    fn optimize_with_memo_id(
+        &self,
+        plan: LogicalPlan,
+        root_id: PlanId,
+        _stats: Option<&dyn goose_ir::StatisticsProvider>,
+        memo: &mut PlanMemo,
+    ) -> Result<(LogicalPlan, bool, Option<PlanId>), goose_ir::IrError> {
+        let (res, out_id) = memo.rewrite_lazy_with_id_opt(
             plan,
-            SUBTREE_CONSTANT_FOLDING,
-            &mut |node, child_schemas, _| {
-                if matches!(
-                    node,
+            root_id,
+            goose_ir::memo::ScopeId::EMPTY,
+            Some((SUBTREE_CONSTANT_FOLDING, false)),
+            goose_ir::memo::PlanFeatures::EMPTY,
+            &mut |node, node_id, child_ids, memo, _scope, _env| {
+                let skip = matches!(
+                    &node,
                     LogicalPlan::Limit { .. }
                         | LogicalPlan::WithCtes { .. }
                         | LogicalPlan::CteRef { .. }
                         | LogicalPlan::Union { .. }
                         | LogicalPlan::Values { .. }
                 ) || matches!(&node, LogicalPlan::TableScan(spec) if spec.filters.is_empty())
-                {
-                    return Ok(Transformed::no(node));
+                    || matches!(
+                        &node,
+                        LogicalPlan::Join {
+                            kind: goose_ir::JoinKind::Regular(_),
+                            condition: None,
+                            ..
+                        }
+                    )
+                    || matches!(
+                        &node,
+                        LogicalPlan::Project { exprs, .. }
+                            if exprs.iter().all(|e| matches!(
+                                super::bindings::unalias(e),
+                                Expr::Column { .. } | Expr::Literal(_)
+                            ))
+                    )
+                    || matches!(
+                        &node,
+                        LogicalPlan::Sort { exprs, .. }
+                            if exprs.iter().all(|s| matches!(
+                                super::bindings::unalias(&s.expr),
+                                Expr::Column { .. } | Expr::Literal(_)
+                            ))
+                    );
+                if skip {
+                    return Ok((Transformed::no(node), Some(node_id)));
                 }
-                let schema: std::borrow::Cow<'_, Schema> = match child_schemas {
-                    [one] => std::borrow::Cow::Borrowed(one.as_ref()),
-                    [left, right] => std::borrow::Cow::Owned(left.merge(right)),
-                    _ => std::borrow::Cow::Owned(node.schema()),
+                let schema_arc: Option<std::sync::Arc<Schema>>;
+                let schema_owned: Schema;
+                let schema: &Schema = match &node {
+                    LogicalPlan::Join { .. } => {
+                        let ls = memo.schema_of(child_ids[0]);
+                        let rs = memo.schema_of(child_ids[1]);
+                        let js = memo.schema_of(node_id);
+                        if js.len() == ls.len() + rs.len()
+                            && js.fields[..ls.len()] == ls.fields
+                            && js.fields[ls.len()..] == rs.fields
+                        {
+                            schema_arc = Some(js);
+                            schema_arc.as_deref().unwrap()
+                        } else {
+                            schema_owned = ls.merge(&rs);
+                            &schema_owned
+                        }
+                    }
+                    LogicalPlan::TableScan(_) => {
+                        schema_arc = Some(memo.schema_of(node_id));
+                        schema_arc.as_deref().unwrap()
+                    }
+                    _ if child_ids.len() == 1 => {
+                        schema_arc = Some(memo.schema_of(child_ids[0]));
+                        schema_arc.as_deref().unwrap()
+                    }
+                    _ => {
+                        schema_owned = node.schema();
+                        &schema_owned
+                    }
                 };
-                transform_plan_exprs(node, &mut |expr| simplify(expr, &schema, true))
+                let res = transform_plan_exprs(node, &mut |expr| simplify(expr, schema, true))?;
+                let out_id = if res.transformed {
+                    Some(memo.intern_with_children(&res.data, child_ids))
+                } else {
+                    Some(node_id)
+                };
+                Ok((res, out_id))
             },
         )?;
-        Ok((res.data, res.transformed))
+        Ok((res.data, res.transformed, Some(out_id)))
     }
 }
 
