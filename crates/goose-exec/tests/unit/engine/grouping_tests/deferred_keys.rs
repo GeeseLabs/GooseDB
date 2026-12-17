@@ -117,7 +117,7 @@ fn q9_shaped_orders_join_skips_uniqueness_scans_in_defer_and_dictionary() {
     let catalog = HashMap::new();
     let config = ExecutionConfig::default();
     let ctx = ExecutionContext::local(&config, &catalog);
-    let dicts = crate::engine::grouping::dictionary::prepare(&mut steps_for_dict, &req, &ctx);
+    let dicts = crate::engine::grouping::dictionary::prepare(&mut steps_for_dict, None, &req, &ctx);
     assert!(dicts.is_empty());
     let strong = weak.upgrade().expect("step holds sole table ref");
     assert!(

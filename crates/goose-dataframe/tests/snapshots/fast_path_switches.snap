@@ -36,7 +36,7 @@ WHERE ps_partkey = p_partkey
 ORDER BY s_acctbal DESC, n_name, s_name, p_partkey
 LIMIT 100
 ---- fast paths, 1 driver
-join-direct-lookup
+join-direct-lookup,join-direct-probe
 == Q03
 SELECT l_orderkey,
     SUM(l_extendedprice * (1 - l_discount)) AS revenue,
@@ -51,7 +51,7 @@ GROUP BY l_orderkey, o_orderdate, o_shippriority
 ORDER BY revenue DESC, o_orderdate
 LIMIT 10
 ---- fast paths, 1 driver
-agg-deferred-keys,join-direct-lookup
+agg-deferred-keys,join-direct-lookup,join-direct-probe
 == Q04
 SELECT o_orderpriority, COUNT(*) AS order_count
 FROM orders
@@ -80,7 +80,7 @@ WHERE r_regionkey = n_regionkey
 GROUP BY n_name
 ORDER BY revenue DESC
 ---- fast paths, 1 driver
-join-direct-lookup,join-packed-keys
+join-direct-lookup,join-direct-probe,join-packed-keys
 == Q06
 SELECT SUM(l_extendedprice * l_discount) AS revenue
 FROM lineitem
@@ -111,7 +111,7 @@ FROM (
 GROUP BY supp_nation, cust_nation, l_year
 ORDER BY supp_nation, cust_nation, l_year
 ---- fast paths, 1 driver
-join-direct-lookup
+join-direct-lookup,join-direct-probe
 == Q08
 SELECT o_year,
     SUM(CASE WHEN supplier_nation = 'BRAZIL' THEN volume ELSE 0 END)
@@ -135,7 +135,7 @@ FROM (
 GROUP BY o_year
 ORDER BY o_year
 ---- fast paths, 1 driver
-join-direct-lookup
+join-direct-lookup,join-direct-probe
 == Q09
 SELECT nation, o_year, SUM(amount) AS sum_profit
 FROM (
@@ -152,7 +152,7 @@ FROM (
 GROUP BY nation, o_year
 ORDER BY nation, o_year DESC
 ---- fast paths, 1 driver
-join-direct-lookup,join-packed-keys
+join-direct-lookup,join-direct-probe,join-packed-keys
 == Q10
 SELECT c_custkey, c_name,
     SUM(l_extendedprice * (1 - l_discount)) AS revenue,
@@ -168,7 +168,7 @@ GROUP BY c_custkey, c_name, c_acctbal, n_name, c_address, c_phone, c_comment
 ORDER BY revenue DESC
 LIMIT 20
 ---- fast paths, 1 driver
-join-direct-lookup
+join-direct-lookup,join-direct-probe
 == Q11
 SELECT ps_partkey, SUM(ps_supplycost * ps_availqty) AS value
 FROM partsupp, supplier, nation
@@ -181,7 +181,7 @@ HAVING SUM(ps_supplycost * ps_availqty) > (
 )
 ORDER BY value DESC
 ---- fast paths, 1 driver
-join-direct-lookup
+join-direct-lookup,join-direct-probe
 == Q12
 SELECT l_shipmode,
     SUM(CASE WHEN o_orderpriority IN ('1-URGENT', '2-HIGH') THEN 1 ELSE 0 END)
@@ -220,7 +220,7 @@ WHERE l_partkey = p_partkey
     AND l_shipdate >= DATE '1995-09-01'
     AND l_shipdate < DATE '1995-09-01' + INTERVAL '1' MONTH
 ---- fast paths, 1 driver
-join-direct-lookup
+join-direct-lookup,join-direct-probe
 == Q15
 WITH revenue0 (supplier_no, total_revenue) AS (
     SELECT l_suppkey, SUM(l_extendedprice * (1 - l_discount))
@@ -235,7 +235,7 @@ WHERE s_suppkey = supplier_no
     AND total_revenue = (SELECT MAX(total_revenue) FROM revenue0)
 ORDER BY s_suppkey
 ---- fast paths, 1 driver
-join-direct-lookup,join-scalar-constant
+join-direct-lookup,join-direct-probe,join-scalar-constant
 == Q16
 SELECT p_brand, p_type, p_size, COUNT(DISTINCT ps_suppkey) AS supplier_cnt
 FROM partsupp, part
@@ -251,7 +251,7 @@ WHERE p_partkey = ps_partkey
 GROUP BY p_brand, p_type, p_size
 ORDER BY supplier_cnt DESC, p_brand, p_type, p_size
 ---- fast paths, 1 driver
-agg-group-dictionary,join-direct-lookup,join-not-in-fused
+agg-group-dictionary,join-direct-lookup,join-direct-probe,join-not-in-fused
 == Q17
 SELECT SUM(l_extendedprice) / 7.0 AS avg_yearly
 FROM lineitem, part
@@ -262,7 +262,7 @@ WHERE l_partkey = p_partkey
     FROM lineitem peer WHERE peer.l_partkey = p_partkey
   )
 ---- fast paths, 1 driver
-join-direct-lookup
+join-direct-lookup,join-direct-probe
 == Q18
 SELECT c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice, SUM(l_quantity) AS sum_qty
 FROM customer, orders, lineitem
@@ -275,7 +275,7 @@ GROUP BY c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice
 ORDER BY o_totalprice DESC, o_orderdate
 LIMIT 100
 ---- fast paths, 1 driver
-agg-deferred-keys,agg-having-fusion,join-direct-lookup
+agg-deferred-keys,agg-having-fusion,join-direct-lookup,join-direct-probe
 == Q19
 SELECT SUM(l_extendedprice * (1 - l_discount)) AS revenue
 FROM lineitem, part
@@ -295,7 +295,7 @@ WHERE (p_partkey = l_partkey AND p_brand = 'Brand#12'
        AND p_size BETWEEN 1 AND 15 AND l_shipmode IN ('AIR', 'AIR REG')
        AND l_shipinstruct = 'DELIVER IN PERSON')
 ---- fast paths, 1 driver
-agg-fused-decimal,join-direct-lookup
+agg-fused-decimal,join-direct-lookup,join-direct-probe
 == Q20
 SELECT s_name, s_address
 FROM supplier, nation
@@ -311,7 +311,7 @@ WHERE s_nationkey = n_nationkey
 )
 ORDER BY s_name
 ---- fast paths, 1 driver
-join-direct-lookup,join-existence-bitset,join-packed-keys
+join-direct-lookup,join-direct-probe,join-existence-bitset,join-packed-keys
 == Q21
 SELECT s_name, COUNT(*) AS numwait
 FROM supplier, lineitem AS delayed, orders, nation
@@ -335,7 +335,7 @@ GROUP BY s_name
 ORDER BY numwait DESC, s_name
 LIMIT 100
 ---- fast paths, 1 driver
-join-direct-lookup,join-witness,join-witness-stacked
+join-direct-lookup,join-direct-probe,join-witness,join-witness-stacked
 == Q22
 SELECT cntrycode, COUNT(*) AS numcust, SUM(c_acctbal) AS totacctbal
 FROM (

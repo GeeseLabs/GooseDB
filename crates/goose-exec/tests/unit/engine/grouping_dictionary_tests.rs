@@ -779,3 +779,117 @@ fn parallel_utf8_encode_matches_serial_across_widths_nulls_and_overflow() {
     let col_short = Vector::from_scalars(&DataType::Utf8, &short_scalars).unwrap();
     assert!(encode_with_drivers(&col_short, 256, true, None, 4).is_none());
 }
+
+#[test]
+fn dictionary_parallelism_keeps_dictionary_vectors_on_column_parallel_path() {
+    let dict_vals = Arc::new(
+        Vector::from_scalars(
+            &DataType::Utf8,
+            &[
+                ScalarValue::Utf8("alpha_label".into()),
+                ScalarValue::Utf8("beta_label".into()),
+            ],
+        )
+        .unwrap()
+        .to_flat(),
+    );
+    let dict_col = Vector::Dictionary(DictionaryVector {
+        indices: goose_vector::AlignedBuffer::from_slice(&[0u32, 1u32]),
+        values: dict_vals,
+        nulls: None,
+    });
+    assert!(!split_dictionary_rows(
+        PARALLEL_ENCODE_MIN_ROWS * 4,
+        4,
+        [&dict_col, &dict_col].into_iter(),
+    ));
+}
+
+#[test]
+fn pre_aggregated_probe_below_join_declines_oversized_build_dictionary() {
+    use std::collections::BTreeSet;
+
+    use goose_ir::Field;
+    use goose_ir::col_ref;
+    use goose_ir::next_column_id;
+
+    let field = |name: &str, dt: DataType| Field::new(name, dt, true).with_id(next_column_id());
+    let fk = field("fk", DataType::Int32);
+    let day = field("day", DataType::Int32);
+    let dk = field("dk", DataType::Int32);
+    let label = field("label", DataType::Utf8);
+
+    // 4,096 raw fact rows collapse to 32 distinct (fk, day) pairs before joining a 64-row
+    // dimension table. Raw fact rows (4,096) exceed 4 * 64, but the materialized pre-agg
+    // emits only 32 rows (< 4 * 64), so dictionary encoding must NOT fire.
+    let fact = PhysicalPlan::Values {
+        schema: Schema::new(vec![fk.clone(), day.clone()]),
+        rows: (0..4096)
+            .map(|r| vec![ScalarValue::Int32(r % 16), ScalarValue::Int32((r / 16) % 2)])
+            .collect(),
+    };
+    let pre_agg = PhysicalPlan::HashAgg {
+        default_key_positions: vec![],
+        default_groups: vec![],
+        input: Box::new(fact),
+        group_exprs: vec![col_ref(&fk), col_ref(&day)],
+        aggr_exprs: vec![],
+        mode: HashAggMode::Single,
+        schema: Schema::new(vec![fk.clone(), day.clone()]),
+    };
+    let dim = PhysicalPlan::Values {
+        schema: Schema::new(vec![dk.clone(), label.clone()]),
+        rows: (0..64)
+            .map(|k| {
+                vec![
+                    ScalarValue::Int32(k),
+                    ScalarValue::Utf8(format!("dimension_label_{:02}", k % 8)),
+                ]
+            })
+            .collect(),
+    };
+    let join = PhysicalPlan::HashJoin {
+        build_side: Default::default(),
+        left: Box::new(pre_agg),
+        right: Box::new(dim),
+        join_type: JoinType::Inner,
+        on: vec![(col_ref(&fk), col_ref(&dk))],
+        null_equals_null: vec![false],
+        filter: None,
+        schema: Schema::new(vec![fk.clone(), day.clone(), dk.clone(), label.clone()]),
+        output_projection: None,
+    };
+    let top_agg = PhysicalPlan::HashAgg {
+        default_key_positions: vec![],
+        default_groups: vec![],
+        input: Box::new(join),
+        group_exprs: vec![col_ref(&label), col_ref(&day)],
+        aggr_exprs: vec![],
+        mode: HashAggMode::Single,
+        schema: Schema::new(vec![label.clone(), day.clone()]),
+    };
+
+    let config = goose_exec::ExecutionConfig::default().with_num_drivers(2);
+    let catalog = Default::default();
+    let ctx = ExecutionContext::local(&config, &catalog);
+    let (batches, profile) = crate::engine::execute_physical_plan(&top_agg, &ctx).unwrap();
+    let tree = profile.format_tree();
+    assert!(
+        !tree.contains("dictionary group key=label"),
+        "expected materialized pre-agg (32 rows) to decline encoding 64-row build:\n{tree}"
+    );
+    let mut actual = BTreeSet::new();
+    for batch in &batches {
+        for i in batch.active_indices() {
+            let row = batch.get_row(i);
+            let (ScalarValue::Utf8(text), ScalarValue::Int32(d)) = (&row[0], &row[1]) else {
+                panic!("unexpected row {row:?}");
+            };
+            actual.insert((text.clone(), *d));
+        }
+    }
+    let expected: BTreeSet<_> = (0..16)
+        .flat_map(|k| (0..2).map(move |d| (format!("dimension_label_{:02}", k % 8), d)))
+        .collect();
+    assert_eq!(actual, expected);
+}
