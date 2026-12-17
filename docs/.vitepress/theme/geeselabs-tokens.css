@@ -1,43 +1,28 @@
 /* ============================================================================
-   GeeseLabs Design System — Canonical Tokens (v1.0, GeeseLabs/goose-design@669dce4)
-   Formula: 70% Swiss Grid · 20% Hardware Terminal · 10% Street Sticker Culture
-   Compatible with both VitePress (`html.dark`) and `[data-theme="dark"]`.
+   GeeseLabs Design System v1.0 — Benchmark Matrix Token Bridge
+   Extends docs/.vitepress/theme/brand.css (strict 2-font: Inter + JetBrains Mono)
+   without overriding shared --gl-* globals from brand.css.
    ============================================================================ */
 
 :root {
-  --gl-font-sans: "Space Grotesk", "Helvetica Neue", "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", sans-serif;
-  --gl-font-mono: "JetBrains Mono", "SFMono-Regular", ui-monospace, Menlo, Consolas, monospace;
-
-  /* Motion (Zero-bounce Swiss mechanical damping) */
-  --gl-ease-swiss: cubic-bezier(0.22, 1, 0.36, 1);
-
-  /* Strict 3-tier radii */
   --gl-radius-sm: 4px;
   --gl-radius-md: 6px;
   --gl-radius-pill: 9999px;
-
-  /* Brand signature (strictly reserved for logos, micro-dots, 2px laser accents) */
-  --gl-brand-orange: #FF5C00;
+  --gl-brand-orange: var(--gl-beak, #FF5C00);
 }
 
 /* Website / Docs Light — Warm Alabaster Swiss Grid */
 :root,
 html:not(.dark),
 [data-theme="light"] {
-  --gl-bg: #FAF9F6;
-  --gl-surface: #FFFFFF;
-  --gl-surface-subtle: #F2F0EA;
-  --gl-recess: #FFFFFF;
-  --gl-rule: #E3DFD6;
+  --gl-bg: var(--gl-canvas, #FAF9F6);
+  --gl-surface-subtle: var(--gl-surface-alt, #F2F0EA);
+  --gl-rule: var(--gl-hairline, #E4E1D9);
   --gl-rule-strong: #1B1A18;
 
-  --gl-ink-1: #141413;
-  --gl-ink-2: #504D47;
-  --gl-ink-3: #7A756D;
-
-  --gl-accent: #D95326;
+  --gl-ink-1: var(--gl-ink, #111318);
+  --gl-ink-3: var(--gl-ink-muted, #787D8A);
   --gl-accent-text: #BE4219;
-  --gl-accent-soft: rgba(217, 83, 38, 0.12);
 
   --gl-teal: #2E7D77;
   --gl-teal-soft: rgba(46, 125, 119, 0.12);
@@ -47,44 +32,32 @@ html:not(.dark),
   --gl-err-soft: rgba(184, 41, 61, 0.08);
 
   /* Low-glare 5-series mineral chart scale */
-  --gl-viz-1: #D95326;
+  --gl-viz-1: var(--gl-series-1, #D95326);
   --gl-viz-2: #5A6270;
-  --gl-viz-3: #2E7D77;
+  --gl-viz-3: var(--gl-series-2, #2E7D77);
   --gl-viz-4: #C28A2D;
   --gl-viz-5: #7F5C8E;
   --gl-viz-2-soft: rgba(90, 98, 112, 0.12);
-  --gl-viz-base: #DCD7CE;
-  --gl-viz-base-stroke: #B8B1A5;
 
   /* Embedded Oxide / TE hardware bay */
   --gl-oled-bg: #111316;
   --gl-oled-deck: #191C21;
-  --gl-oled-foot: #0C0E11;
   --gl-oled-rule: #272B33;
   --gl-oled-ink: #F2F3F5;
   --gl-oled-muted: #8E95A2;
-  --gl-led-ok: #38B87C;
-  --gl-led-warn: #D99B38;
-  --gl-led-err: #E86475;
 }
 
 /* Console / Studio Dark — Terminal × Audio Studio Chassis */
 html.dark,
 [data-theme="dark"] {
-  --gl-bg: #0E0F12;
-  --gl-surface: #14161A;
-  --gl-surface-subtle: #1A1D23;
-  --gl-recess: #090A0C;
-  --gl-rule: #232730;
-  --gl-rule-strong: #F0EFEA;
+  --gl-bg: var(--gl-canvas, #0E0F12);
+  --gl-surface-subtle: var(--gl-surface-alt, #1B1E25);
+  --gl-rule: var(--gl-hairline, #232732);
+  --gl-rule-strong: #F2F3F5;
 
-  --gl-ink-1: #F0EFEA;
-  --gl-ink-2: #A2A6B0;
-  --gl-ink-3: #686D78;
-
-  --gl-accent: #E26234;
+  --gl-ink-1: var(--gl-ink, #F2F3F5);
+  --gl-ink-3: var(--gl-ink-muted, #6E7685);
   --gl-accent-text: #EC7B52;
-  --gl-accent-soft: rgba(226, 98, 52, 0.14);
 
   --gl-teal: #49A89C;
   --gl-teal-soft: rgba(73, 168, 156, 0.14);
@@ -93,23 +66,17 @@ html.dark,
   --gl-err: #E86475;
   --gl-err-soft: rgba(232, 100, 117, 0.12);
 
-  /* Low-glare studio analyzer & oscilloscope scale */
-  --gl-viz-1: #E26234;
+  /* Low-glare studio analyzer scale */
+  --gl-viz-1: var(--gl-series-1, #E26234);
   --gl-viz-2: #9AA1AE;
-  --gl-viz-3: #49A89C;
+  --gl-viz-3: var(--gl-series-2, #49A89C);
   --gl-viz-4: #D99B38;
   --gl-viz-5: #AB86BC;
   --gl-viz-2-soft: rgba(154, 161, 174, 0.14);
-  --gl-viz-base: #262B35;
-  --gl-viz-base-stroke: #3C4454;
 
   --gl-oled-bg: #090A0C;
   --gl-oled-deck: #121418;
-  --gl-oled-foot: #060709;
   --gl-oled-rule: #22262E;
-  --gl-oled-ink: #F0EFEA;
+  --gl-oled-ink: #F2F3F5;
   --gl-oled-muted: #8E95A2;
-  --gl-led-ok: #49A89C;
-  --gl-led-warn: #D99B38;
-  --gl-led-err: #E86475;
 }
