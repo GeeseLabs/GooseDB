@@ -1,0 +1,187 @@
+// Copyright 2026 GooseDB Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::io::BufRead;
+use std::io::BufReader;
+use std::process::Command;
+use std::process::Stdio;
+use std::time::Duration;
+
+use serde_json::Value;
+use serde_json::json;
+
+struct ChildGuard(std::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn goose_ui_starts_loopback_discovers_files_and_runs_queries() {
+    let dir = tempfile::tempdir().unwrap();
+    let sales_csv = dir.path().join("sales.csv");
+    std::fs::write(&sales_csv, "region,amount\neast,100\nwest,250\neast,50\n").unwrap();
+
+    let mut child = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_goose"))
+            .args(["ui"])
+            .arg(dir.path())
+            .args(["--port", "0", "--no-open", "--memory-limit", "512MiB"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn goose ui"),
+    );
+
+    let stderr = child.0.stderr.take().expect("stderr piped");
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let reader_thread = std::thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            if let Some(rest) = line.trim().strip_prefix("URL        :") {
+                let _ = tx.send(rest.trim().to_owned());
+            }
+            line.clear();
+        }
+    });
+
+    let url = rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("timed out waiting for goose ui startup URL");
+    assert!(
+        url.starts_with("http://127.0.0.1:") && url.ends_with('/'),
+        "goose ui must bind strictly to 127.0.0.1 loopback, got: {url}"
+    );
+    let base = url.trim_end_matches('/');
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+
+        // 1. Embedded Web UI served on /
+        let html = client.get(&url).send().await.unwrap();
+        assert_eq!(html.status(), 200);
+        let html_body = html.text().await.unwrap();
+        assert!(html_body.contains("<!doctype html>") || html_body.contains("<!DOCTYPE html>"));
+
+        // 2. Local file discovery returns sales.csv
+        let files: Value = client
+            .get(format!("{base}/api/v1/local-files"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(files["enabled"], true);
+        let sales_entry = files["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["rel_path"] == "sales.csv")
+            .expect("sales.csv discovered");
+        let sales_path = sales_entry["path"].as_str().unwrap();
+
+        // 3. Cluster status reports local ui mode + 512M memory limit
+        let cluster: Value = client
+            .get(format!("{base}/api/v1/cluster"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cluster["mode"], "ui");
+        assert_eq!(cluster["workers"].as_array().unwrap().len(), 0);
+        assert_eq!(cluster["sandbox"]["memory_limit_bytes"], 512 * 1024 * 1024);
+
+        // 4. Execute SQL aggregation + verify plan & profile returned
+        let job: Value = client
+            .post(format!("{base}/api/v1/jobs"))
+            .json(&json!({
+                "sql": format!(
+                    "SELECT region, SUM(amount) AS total FROM '{}' GROUP BY region ORDER BY region",
+                    sales_path
+                ),
+                "wait_ms": 5000
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(job["state"], "SUCCEEDED", "query failed: {job}");
+        assert_eq!(job["total_rows"], 2);
+        assert!(job["physical_plan"].as_str().is_some_and(|p| !p.is_empty()));
+        assert!(job["profile"].is_object());
+
+        // 5. Execute DESCRIBE and SUMMARIZE on discovered file
+        let desc: Value = client
+            .post(format!("{base}/api/v1/jobs"))
+            .json(&json!({
+                "sql": format!("DESCRIBE '{}'", sales_path),
+                "wait_ms": 5000
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(desc["state"], "SUCCEEDED", "describe failed: {desc}");
+        assert_eq!(desc["total_rows"], 2);
+
+        let summ: Value = client
+            .post(format!("{base}/api/v1/jobs"))
+            .json(&json!({
+                "sql": format!("SUMMARIZE SELECT * FROM '{}'", sales_path),
+                "wait_ms": 5000
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(summ["state"], "SUCCEEDED", "summarize failed: {summ}");
+        assert_eq!(summ["total_rows"], 2);
+    });
+
+    drop(child);
+    let _ = reader_thread.join();
+}
+
+#[test]
+fn goose_ui_rejects_external_host_binding_flag() {
+    let out = Command::new(env!("CARGO_BIN_EXE_goose"))
+        .args(["ui", "--host", "0.0.0.0", "--no-open"])
+        .output()
+        .expect("run goose ui --host");
+    assert!(
+        !out.status.success(),
+        "goose ui must not expose a --host flag for 0.0.0.0 binding"
+    );
+}

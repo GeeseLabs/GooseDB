@@ -11,8 +11,9 @@ import {
 } from "lucide-react";
 import { useCallback, useMemo, useRef, useState } from "react";
 import { fmtBytes, fmtMs, fmtNum, fmtPrunedFiles, tokenizePlan, tokenizeSql } from "../lib/format";
+import { summarizeExecutionTelemetry } from "../lib/localFiles";
 import { extractExchangeId, heatStrokeColor, summarizeShuffle } from "../lib/shuffleHeatmap";
-import type { JobRecord, ProfileNodeDto, RboTraceDto } from "../types";
+import type { JobRecord, ProfileNodeDto, RboTraceDto, SandboxPosture } from "../types";
 import { ShuffleHeatmap } from "./ShuffleHeatmap";
 
 export function HighlightedSql({
@@ -447,8 +448,15 @@ export function FragmentAttemptsTable({ job, framed = false }: { job?: JobRecord
   );
 }
 
-function JobDiagnosticsStrip({ job }: { job?: JobRecord | null }) {
-  if (!job) return null;
+function JobDiagnosticsStrip({
+  job,
+  sandbox,
+}: {
+  job?: JobRecord | null;
+  sandbox?: SandboxPosture | null;
+}) {
+  const telemetry = summarizeExecutionTelemetry(job, sandbox);
+  if (!job || !telemetry) return null;
   const prog = job.progress;
   const queueMs =
     job.submitted_at_ms != null &&
@@ -457,23 +465,32 @@ function JobDiagnosticsStrip({ job }: { job?: JobRecord | null }) {
       ? job.started_at_ms - job.submitted_at_ms
       : null;
   const charged = prog?.charged_scan_bytes;
-  const spill = prog?.spilled_bytes ?? 0;
   const enc = job.encode_report;
-  const hasAny =
-    job.routing_mode ||
-    job.stage_execution_mode ||
-    queueMs != null ||
-    charged != null ||
-    spill > 0 ||
-    enc != null;
-  if (!hasAny) return null;
 
   return (
     <div
+      id="profile-memory-spill-strip"
       className="flex flex-wrap items-center gap-1.5 px-4 py-1.5 text-[11px]"
       style={{ background: "var(--surface-subtle)", borderBottom: "1px solid var(--border-faint)" }}
     >
-      {job.routing_mode && <span className="pill accent">Route: {job.routing_mode}</span>}
+      <span className="pill accent">
+        {telemetry.activeWorkers > 0
+          ? `Distributed · ${telemetry.activeWorkers} workers`
+          : `Engine: ${telemetry.routingLabel}`}
+      </span>
+      <span className="pill">Wall {fmtMs(telemetry.wallMs)}</span>
+      {telemetry.rowsScanned > 0 && <span className="pill">Scanned {fmtNum(telemetry.rowsScanned)} rows</span>}
+      {telemetry.bytesScanned > 0 && <span className="pill">Scan {fmtBytes(telemetry.bytesScanned)}</span>}
+      <span className="pill">
+        Mem Budget {telemetry.memoryLimitBytes != null ? fmtBytes(telemetry.memoryLimitBytes) : "Auto"}
+      </span>
+      {telemetry.isSpilled ? (
+        <span className="pill warn">
+          Spill {telemetry.spilledBytes > 0 ? fmtBytes(telemetry.spilledBytes) : "Result spilled"}
+        </span>
+      ) : (
+        <span className="pill ok">Spill 0 B (In-Memory)</span>
+      )}
       {job.stage_execution_mode && (
         <span className="pill info">Stage: {String(job.stage_execution_mode)}</span>
       )}
@@ -483,10 +500,6 @@ function JobDiagnosticsStrip({ job }: { job?: JobRecord | null }) {
           Charged {fmtBytes(charged)}
           {job.bytes_scanned > 0 ? ` (Out ${fmtBytes(job.bytes_scanned)})` : ""}
         </span>
-      )}
-      {spill > 0 && <span className="pill warn">Spill {fmtBytes(spill)}</span>}
-      {job.needed_workers != null && job.needed_workers > 0 && (
-        <span className="pill">Workers {job.needed_workers}</span>
       )}
       {enc && (
         <span className="pill">
@@ -507,12 +520,14 @@ export function ProfileDag({
   onSelect,
   unknownAttributionLabel,
   job,
+  sandbox,
   running = false,
 }: {
   profile: ProfileNodeDto | null | undefined;
   onSelect?: (node: ProfileNodeDto) => void;
   unknownAttributionLabel?: string;
   job?: JobRecord | null;
+  sandbox?: SandboxPosture | null;
   running?: boolean;
 }) {
   const [viewMode, setViewMode] = useState<"graph" | "flame" | "table" | "fragments" | "shuffle">("graph");
@@ -554,7 +569,7 @@ export function ProfileDag({
           : null;
       return (
         <div className="flex h-full min-h-[260px] flex-col overflow-hidden">
-          <JobDiagnosticsStrip job={job} />
+          <JobDiagnosticsStrip job={job} sandbox={sandbox} />
           <div className="flex flex-col gap-3 p-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
@@ -592,7 +607,7 @@ export function ProfileDag({
 
     return (
       <div className="flex h-full flex-col">
-        <JobDiagnosticsStrip job={job} />
+        <JobDiagnosticsStrip job={job} sandbox={sandbox} />
         <div className="p-8 text-center text-[12.5px]" style={{ color: "var(--ink-3)" }}>
           No execution profile recorded for this query. Run a query or <code>EXPLAIN ANALYZE</code> to inspect the White-Box Profile DAG.
         </div>
@@ -617,7 +632,7 @@ export function ProfileDag({
 
   return (
     <div className="flex h-full min-h-[320px] flex-col overflow-hidden">
-      <JobDiagnosticsStrip job={job} />
+      <JobDiagnosticsStrip job={job} sandbox={sandbox} />
 
       {/* Top Profile Summary & Mode Switcher */}
       <div

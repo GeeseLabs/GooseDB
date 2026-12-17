@@ -64,7 +64,8 @@ pub(super) fn manifest(control: &ControlPlane) -> HttpOut {
             "read_only": options.read_only, "dry_run": true,
             "endpoints": {
                 "query": "POST /api/v1/query", "jobs": "POST /api/v1/jobs",
-                "tables": "GET /api/v1/tables", "describe": "GET /api/v1/tables/{name}",
+                "tables": "GET /api/v1/tables", "local_files": "GET /api/v1/local-files",
+                "describe": "GET /api/v1/tables/{name}",
                 "sample": "GET /api/v1/tables/{name}/sample", "functions": "GET /api/v1/functions"
             },
             "limits": {

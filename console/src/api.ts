@@ -6,6 +6,7 @@ import type {
   JobColumnStatsResponse,
   JobRecord,
   JobsListResponse,
+  LocalFilesResponse,
   NotebookFileResponse,
   NotebookListResponse,
   ResultChunkResponse,
@@ -143,6 +144,9 @@ export const api = {
   },
   tables(signal?: AbortSignal): Promise<CatalogView> {
     return requestJson("/api/v1/tables", { signal });
+  },
+  localFiles(signal?: AbortSignal): Promise<LocalFilesResponse> {
+    return requestJson("/api/v1/local-files", { signal });
   },
   tableMaintenance(name: string, signal?: AbortSignal): Promise<TableMaintenanceReport> {
     return requestJson(`/api/v1/tables/${encodeURIComponent(name)}`, { signal });

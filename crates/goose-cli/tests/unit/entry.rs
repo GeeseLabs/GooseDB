@@ -71,6 +71,7 @@ fn clap_command_tree_exposes_the_supported_subcommands() {
             "inspect",
             "sql",
             "profile",
+            "ui",
             "serve",
             "worker",
             "job",

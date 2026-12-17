@@ -27,6 +27,7 @@ import {
 import { CommandPalette } from "./components/CommandPalette";
 import { RefreshControl } from "./components/RefreshControl";
 import { getConsoleCapabilities } from "./lib/posture";
+import { fmtBytes } from "./lib/format";
 import { readInitialPage, resolvePageId, WORKSPACE_META, WORKSPACE_ORDER } from "./lib/routing";
 import { ClusterPage } from "./pages/ClusterPage";
 import { JobsPage } from "./pages/JobsPage";
@@ -36,6 +37,7 @@ import type {
   ClusterResponse,
   HealthResponse,
   JobRecord,
+  LocalFilesResponse,
   PageId,
   Palette,
 } from "./types";
@@ -112,6 +114,7 @@ export function App() {
   const [readyz, setReadyz] = useState<HealthResponse | null>(null);
   const [cluster, setCluster] = useState<ClusterResponse | null>(null);
   const [catalog, setCatalog] = useState<CatalogView | null>(null);
+  const [localFiles, setLocalFiles] = useState<LocalFilesResponse | null>(null);
   const [jobs, setJobs] = useState<JobRecord[]>([]);
   const [jobsTotal, setJobsTotal] = useState(0);
   const [jobsNextCursor, setJobsNextCursor] = useState<string | null>(null);
@@ -211,10 +214,11 @@ export function App() {
       }
     };
 
-    const [hRes, rRes, tblRes, jobRes, cluRes] = await Promise.all([
+    const [hRes, rRes, tblRes, filesRes, jobRes, cluRes] = await Promise.all([
       safe(() => api.healthz(ctrl.signal)),
       safe(() => api.readyz(ctrl.signal)),
       safe(() => api.tables(ctrl.signal)),
+      safe(() => api.localFiles(ctrl.signal)),
       safe(() => api.jobs(200, ctrl.signal)),
       safe(() => api.cluster(ctrl.signal)),
     ]);
@@ -224,6 +228,7 @@ export function App() {
     if (hRes.ok) setHealthz(hRes.data);
     if (rRes.ok) setReadyz(rRes.data);
     if (tblRes.ok) setCatalog(tblRes.data);
+    if (filesRes.ok) setLocalFiles(filesRes.data);
     if (jobRes.ok) {
       setJobs(jobRes.data.jobs);
       setJobsTotal(jobRes.data.total_count);
@@ -580,6 +585,39 @@ export function App() {
           </div>
 
           <div className="flex items-center gap-2">
+            {cluster && !adminForbidden && (
+              <button
+                id="btn-engine-status"
+                className="soft-btn soft-btn-outlined !h-7 !px-2.5 !text-[11.5px]"
+                title="Inspect engine, memory/spill posture, and connected workers"
+                onClick={() => setPage("cluster")}
+              >
+                <span
+                  className="inline-block h-2 w-2 shrink-0 rounded-full"
+                  style={{
+                    background:
+                      workerCount > 0
+                        ? "var(--ok)"
+                        : healthy
+                          ? "var(--accent)"
+                          : "var(--warn)",
+                  }}
+                />
+                {workerCount > 0 ? (
+                  <span>
+                    Cluster · {cluster.autoscaler?.healthy_workers ?? workerCount}/{workerCount} workers
+                  </span>
+                ) : (
+                  <span>
+                    Local Engine
+                    {cluster.local_engine?.threads ? ` · ${cluster.local_engine.threads}T` : ""}
+                    {cluster.sandbox?.memory_limit_bytes
+                      ? ` · ${fmtBytes(cluster.sandbox.memory_limit_bytes)}`
+                      : ""}
+                  </span>
+                )}
+              </button>
+            )}
             {hasBearer && (
               <button id="btn-clear-auth" className="nb-btn nb-btn-sm" onClick={handleSignOut}>
                 <LogOut size={12} />
@@ -651,6 +689,8 @@ export function App() {
                     workspaceOpen={workspaceOpen}
                     onWorkspaceOpenChange={setWorkspaceOpen}
                     catalog={catalog}
+                    localFiles={localFiles}
+                    onRefreshLocalFiles={() => void refreshAll(true)}
                     jobs={jobs}
                     sandbox={cluster?.sandbox ?? null}
                     authEpoch={authEpoch}

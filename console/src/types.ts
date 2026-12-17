@@ -22,6 +22,28 @@ export interface SandboxPosture {
   notebooks_enabled: boolean;
 }
 
+export interface LocalEngineStatus {
+  threads: number;
+  local_files_root?: string | null;
+}
+
+export interface LocalDataFile {
+  name: string;
+  rel_path: string;
+  path: string;
+  kind: string;
+  size_bytes: number;
+  modified_ms?: number | null;
+}
+
+export interface LocalFilesResponse {
+  enabled: boolean;
+  root: string | null;
+  root_name: string | null;
+  files: LocalDataFile[];
+  truncated: boolean;
+}
+
 export interface SourceVersionDto {
   table: string;
   kind: string;
@@ -121,6 +143,7 @@ export interface ClusterResponse {
   autoscaler: AutoscalerMetrics;
   cache: CacheStatsResponse;
   sandbox: SandboxPosture;
+  local_engine?: LocalEngineStatus | null;
 }
 
 export interface ClusterReloadResponse {

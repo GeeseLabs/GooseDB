@@ -31,6 +31,7 @@ mod profile;
 mod repl;
 mod serve;
 mod sql;
+mod ui;
 mod worker;
 mod workspace;
 mod workspace_tools;
