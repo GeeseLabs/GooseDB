@@ -22,8 +22,8 @@ export type Palette = (typeof palettes)[number]['id']
 export const paletteKey = 'goose-docs-palette'
 export const defaultPalette: Palette = 'light'
 export const themeColors: Record<Palette, string> = {
-  dark: '#0B0F17',
-  light: '#F8FAFC',
+  dark: '#0E0F12',
+  light: '#FAF9F6',
 }
 
 export function isPalette(value: string | undefined): value is Palette {
