@@ -1423,8 +1423,9 @@ const streetStickers = computed(() => [
   border: 1px solid rgba(255, 255, 255, 0.12);
   background: rgba(255, 255, 255, 0.03);
   color: #A6ADBB;
-  font-family: var(--font-mono);
-  font-size: 11px;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
   cursor: pointer;
   transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
 }
@@ -1441,6 +1442,8 @@ const streetStickers = computed(() => [
 }
 
 .flock-chip-code {
+  font-family: var(--font-mono);
+  font-size: 11px;
   font-weight: 700;
   color: var(--beak, #FF5C00);
 }

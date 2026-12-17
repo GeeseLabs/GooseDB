@@ -36,9 +36,9 @@ html:not(.dark) {
   --gl-led-warn: #C98212;
   --gl-led-err: #C9352B;
 
-  /* Typography & Motion */
-  --gl-font-display: 'Space Grotesk', 'Inter', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans SC', -apple-system, BlinkMacSystemFont, sans-serif;
+  /* Typography & Motion — Strict 2-Font Discipline (Inter + JetBrains Mono) */
   --gl-font-sans: 'Inter', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans SC', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --gl-font-display: var(--gl-font-sans);
   --gl-font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   --gl-ease-swiss: cubic-bezier(0.22, 1, 0.36, 1);
 
@@ -118,15 +118,16 @@ html.dark {
 /* Core Typography Utilities */
 .font-display {
   font-family: var(--font-heading);
-  letter-spacing: -0.03em;
+  letter-spacing: -0.032em;
+  font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
   font-variant-numeric: tabular-nums;
 }
 
 .font-tech-label {
-  font-family: var(--font-mono);
+  font-family: var(--font-body);
   font-size: 0.72rem;
   font-weight: 600;
-  letter-spacing: 0.08em;
+  letter-spacing: 0.065em;
   text-transform: uppercase;
   color: var(--gl-ink-muted);
 }
