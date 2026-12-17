@@ -523,6 +523,7 @@ fn parse_encoding_spec(spec: &str) -> exn::Result<Encoding, IoError> {
 }
 
 enum AdaptiveTarget {
+    Remote(Option<crate::parquet_writer::Upload>),
     File {
         path: PathBuf,
         exclusive_create: bool,
@@ -531,6 +532,7 @@ enum AdaptiveTarget {
 }
 
 enum ActiveAdaptiveArrowWriter {
+    Remote(ArrowWriter<crate::parquet_writer::Upload>),
     File(ArrowWriter<AdmittedFile>),
     Memory(ArrowWriter<Vec<u8>>),
 }
@@ -538,6 +540,7 @@ enum ActiveAdaptiveArrowWriter {
 impl ActiveAdaptiveArrowWriter {
     fn write_record_batch(&mut self, rb: &arrow_array::RecordBatch) -> exn::Result<(), IoError> {
         match self {
+            Self::Remote(w) => w.write(rb),
             Self::File(w) => w.write(rb),
             Self::Memory(w) => w.write(rb),
         }
@@ -550,6 +553,7 @@ impl ActiveAdaptiveArrowWriter {
 
     fn bytes_written(&self) -> u64 {
         match self {
+            Self::Remote(w) => (w.bytes_written() + w.in_progress_size()) as u64,
             Self::File(w) => (w.bytes_written() + w.in_progress_size()) as u64,
             Self::Memory(w) => (w.bytes_written() + w.in_progress_size()) as u64,
         }
@@ -619,6 +623,52 @@ impl AdaptiveParquetWriter {
         config: AdaptiveEncoderConfig,
     ) -> exn::Result<Self, IoError> {
         Self::new_with_field_ids(path, schema, config, None)
+    }
+
+    pub(crate) fn new_remote(
+        upload: crate::parquet_writer::Upload,
+        schema: &Schema,
+        config: AdaptiveEncoderConfig,
+        field_ids: Option<&[i32]>,
+    ) -> exn::Result<Self, IoError> {
+        Self::with_target(
+            AdaptiveTarget::Remote(Some(upload)),
+            schema,
+            config,
+            field_ids,
+        )
+    }
+
+    pub(crate) fn finish_remote(
+        mut self,
+    ) -> exn::Result<
+        (
+            String,
+            ParquetFileWriteSummary,
+            parquet::file::metadata::ParquetMetaData,
+        ),
+        IoError,
+    > {
+        if self.failed {
+            exn::bail!(IoError::data_corruption(
+                "Cannot finish a failed Parquet upload"
+            ))
+        }
+        if self.writer.is_none() {
+            self.initialize_writer()?;
+        }
+        let Some(ActiveAdaptiveArrowWriter::Remote(mut writer)) = self.writer.take() else {
+            unreachable!("remote upload")
+        };
+        let metadata = writer
+            .finish()
+            .map_err(crate::parquet_writer::write_error)?;
+        let uri = crate::parquet_writer::ObjectWriter::complete(writer.inner_mut())?;
+        Ok((
+            uri,
+            self.build_summary(PathBuf::new(), writer.bytes_written() as u64),
+            metadata,
+        ))
     }
 
     /// Creates an in-memory adaptive Parquet writer that encodes directly into a `Vec<u8>` with
@@ -761,7 +811,7 @@ impl AdaptiveParquetWriter {
     pub fn path(&self) -> &Path {
         match &self.target {
             AdaptiveTarget::File { path, .. } => path.as_path(),
-            AdaptiveTarget::Memory => Path::new(""),
+            AdaptiveTarget::Memory | AdaptiveTarget::Remote(_) => Path::new(""),
         }
     }
 
@@ -813,10 +863,18 @@ impl AdaptiveParquetWriter {
     }
 
     fn open_writer(
-        &self,
+        &mut self,
         props: WriterProperties,
     ) -> exn::Result<ActiveAdaptiveArrowWriter, IoError> {
-        Ok(match &self.target {
+        Ok(match &mut self.target {
+            AdaptiveTarget::Remote(upload) => ActiveAdaptiveArrowWriter::Remote(
+                ArrowWriter::try_new(
+                    upload.take().expect("initialize once"),
+                    self.arrow_schema.clone(),
+                    Some(props),
+                )
+                .map_err(crate::parquet_writer::write_error)?,
+            ),
             AdaptiveTarget::File {
                 path,
                 exclusive_create,
@@ -828,7 +886,7 @@ impl AdaptiveParquetWriter {
                         IoError::internal(format!("Failed to create dir {}: {e}", parent.display()))
                     })?;
                 }
-                let file = AdmittedFile::create_with(path, *exclusive_create)
+                let file = AdmittedFile::create_with(&*path, *exclusive_create)
                     .map_err(|e| crate::local_access_error(path, e))?;
                 let w = ArrowWriter::try_new(file, Arc::clone(&self.arrow_schema), Some(props))
                     .map_err(|e| {

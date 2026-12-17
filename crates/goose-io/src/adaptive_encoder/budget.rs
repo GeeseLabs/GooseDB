@@ -128,6 +128,9 @@ impl ParquetMemory {
             }
             let (now_groups, now_pending, output) = state(writer);
             self.group_work = match &writer.writer {
+                Some(ActiveAdaptiveArrowWriter::Remote(w)) => {
+                    w.memory_size().saturating_add(w.in_progress_size())
+                }
                 Some(ActiveAdaptiveArrowWriter::File(w)) => {
                     w.memory_size().saturating_add(w.in_progress_size())
                 }
@@ -169,6 +172,7 @@ impl ParquetMemory {
 
     fn flush(&mut self, writer: &mut AdaptiveParquetWriter) -> exn::Result<(), IoError> {
         match writer.writer.as_mut().expect("pending group has a writer") {
+            ActiveAdaptiveArrowWriter::Remote(w) => w.flush(),
             ActiveAdaptiveArrowWriter::File(w) => w.flush(),
             ActiveAdaptiveArrowWriter::Memory(w) => w.flush(),
         }
@@ -193,6 +197,9 @@ impl ParquetMemory {
 fn state(writer: &AdaptiveParquetWriter) -> (usize, usize, usize) {
     match &writer.writer {
         None => (0, 0, 0),
+        Some(ActiveAdaptiveArrowWriter::Remote(w)) => {
+            (w.flushed_row_groups().len(), w.in_progress_rows(), 0)
+        }
         Some(ActiveAdaptiveArrowWriter::File(w)) => {
             (w.flushed_row_groups().len(), w.in_progress_rows(), 0)
         }

@@ -61,9 +61,13 @@ pub fn retry_after(headers: &http::HeaderMap) -> Option<Duration> {
     )
 }
 
+// Captured when opening a writer for a fresh staging key only.
+tokio::task_local! { pub(super) static STAGED_UPLOAD: (); }
+
 // One instance per logical operation; unrelated requests can use this object's quota
 // while OpenDAL sleeps. Its normal RetryLayer still decides whether each operation is replayable.
 pub(super) struct ScheduledTransport {
+    staged_upload: bool,
     shuffle_observer: Option<goose_vector::source::ShuffleRequestObserver>,
     inner: HttpTransporter,
     deadline: goose_vector::QueryDeadline,
@@ -96,6 +100,7 @@ impl ScheduledTransport {
     ) -> Self {
         Self {
             inner,
+            staged_upload: STAGED_UPLOAD.try_with(|_| ()).is_ok(),
             shuffle_observer: crate::shuffle_store::SHUFFLE_OBSERVER
                 .try_with(Clone::clone)
                 .ok(),
@@ -336,7 +341,16 @@ impl HttpTransport for ScheduledTransport {
                 (estimated > 0).then_some(estimated),
             )
         });
-        let retry_safe = is_head || is_get;
+        // Only a stable multipart part number or a query-owned staging key
+        // can replay its bytes. Never retry initiation, completion or publication.
+        let query = req.uri().query().unwrap_or_default();
+        let multipart = query.split('&').any(|p| p.starts_with("uploadId="))
+            && query.split('&').any(|p| p.starts_with("partNumber="));
+        let upload_part = self.upload.is_none()
+            && req.method() == http::Method::PUT
+            && !req.headers().contains_key("x-amz-copy-source")
+            && (multipart || self.staged_upload);
+        let retry_safe = is_head || is_get || upload_part;
         let timeout = if is_get {
             super::DEFAULT_IO_TIMEOUT
         } else {

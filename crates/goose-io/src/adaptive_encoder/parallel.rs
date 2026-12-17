@@ -121,6 +121,9 @@ impl ParallelGroups {
         rows_per_group: usize,
     ) -> exn::Result<Self, IoError> {
         let (file, factory) = match writer {
+            ActiveAdaptiveArrowWriter::Remote(_) => {
+                unreachable!("remote uploads serialize row groups")
+            }
             ActiveAdaptiveArrowWriter::File(w) => {
                 let (w, f) = w.into_serialized_writer().map_err(parquet_error)?;
                 (GroupFile::File(w), f)

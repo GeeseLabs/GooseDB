@@ -451,7 +451,32 @@ mod goose_memory_tests {
     }
 
     #[test]
-    fn partitioned_goose_sink_closes_the_largest_part_under_pool_pressure() {
+    fn text_and_parquet_release_idle_parts_before_exhausting_the_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        for format in [SinkFormat::Csv, SinkFormat::Parquet] {
+            let target = dir.path().join(format!("{format:?}"));
+            let mut config = SinkConfig::new(&target);
+            config.format = format;
+            config.partition_by = vec!["p".into()];
+            let (make, used) = pool(1 << 20, 1 << 20);
+            let stage = staging_dir_for(&target, &new_run_id());
+            let mut writer = DriverSinkWriter::new(config, schema(), stage, 0, 0).unwrap();
+            writer.set_memory_reservations(make);
+            for p in (0..20).chain([0]) {
+                writer
+                    .write_batch(&rows(p, p as u64 + 1).slice(0, 4096))
+                    .unwrap();
+                assert!((1..=1 << 20).contains(&used.load(Ordering::Acquire)));
+            }
+            let result = writer.finish().unwrap();
+            assert_eq!(result.rows_written, 21 * 4096);
+            assert!(result.staged_files.len() > 20);
+            assert_eq!(used.load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[test]
+    fn partitioned_goose_sink_evicts_idle_parts_under_pool_pressure() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("table");
         let schema = schema();

@@ -18,7 +18,6 @@ use std::sync::Arc;
 
 use fastant::Instant;
 use goose_ir::Schema;
-use goose_vector::SinkDriverWriter;
 use parking_lot::Mutex;
 
 use super::PipelineSinkKind;
@@ -257,38 +256,40 @@ pub fn collect_global_sink_result(
         PipelineSinkKind::TableSink {
             shared_writer,
             metrics,
+            runtime,
+            spec,
             ..
         } => {
+            let remote = runtime.upload_buffer_bytes(&spec).is_some();
             let t_fin = Instant::now();
-            let outcomes = if let Some(sw) = shared_writer {
+            let writers: Vec<_> = if let Some(sw) = shared_writer {
                 drop(sinks);
                 let mutex = Arc::try_unwrap(sw).map_err(|_| {
                     ExecError::internal(
                         "Internal error: shared single-file sink writer still referenced",
                     )
                 })?;
-                let writer = mutex.into_inner();
-                ctx.check_cancelled()?;
-                vec![writer.finish().map_err(ExecError::from_io)?]
+                vec![mutex.into_inner()]
             } else {
-                let writers: Vec<Box<dyn SinkDriverWriter>> = sinks
+                sinks
                     .into_iter()
                     .filter_map(|s| match s {
                         DriverSink::TableSink(w, _) => Some(w),
                         _ => None,
                     })
-                    .collect();
-                if writers.is_empty() {
-                    Vec::new()
-                } else {
-                    let slots: Vec<Mutex<Option<Box<dyn SinkDriverWriter>>>> =
-                        writers.into_iter().map(|w| Mutex::new(Some(w))).collect();
-                    run_driver_tasks(slots.len(), "Missing sink finish outcome", |d| {
-                        let w = slots[d].lock().take().expect("Missing sink writer");
-                        ctx.check_cancelled()?;
-                        w.finish().map_err(ExecError::from_io)
-                    })?
-                }
+                    .collect()
+            };
+            let slots: Vec<_> = writers.into_iter().map(|w| Mutex::new(Some(w))).collect();
+            let finish = |d: usize| {
+                let w = slots[d].lock().take().expect("Missing sink writer");
+                ctx.check_cancelled()?;
+                w.finish().map_err(ExecError::from_io)
+            };
+            let outcomes = match slots.len() {
+                0 => Vec::new(),
+                n if remote => crate::pool::credit::run(n, finish)?,
+                1 => vec![finish(0)?],
+                n => run_driver_tasks(n, "Missing sink finish outcome", finish)?,
             };
             metrics.add_wall_ns(t_fin.elapsed().as_nanos() as u64);
             Ok(GlobalSinkResult::SinkOutcomes(outcomes))

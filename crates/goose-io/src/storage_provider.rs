@@ -53,6 +53,10 @@ use crate::sink::staging_dir_for_location;
 use crate::sink::validate_sink_run_id;
 
 impl SinkDriverWriter for DriverSinkWriter {
+    fn set_io_wait(&mut self, wait: goose_vector::source::SinkIoWait) {
+        self.io_wait = Some(wait);
+    }
+
     fn set_memory_reservations(&mut self, reservations: goose_vector::SinkMemoryReservations) {
         DriverSinkWriter::set_memory_reservations(self, reservations);
     }
@@ -246,6 +250,10 @@ fn decode_driver_parts(
 }
 
 impl SinkRuntime for IoStorageProvider {
+    fn upload_buffer_bytes(&self, spec: &SinkSpec) -> Option<usize> {
+        crate::is_remote_uri(&spec.target_path).then_some(crate::parquet_writer::UPLOAD_BYTES)
+    }
+
     fn is_single_file_target(&self, spec: &SinkSpec) -> bool {
         if spec.format.custom_driver().is_some() {
             return self.sink_config(spec).is_single_file_target();

@@ -964,21 +964,34 @@ pub(super) fn feed_sink_with_bytes(
                 sink_m.add_batches_in(1);
                 // Deferred encoders keep both their inputs and compressed chunks alive on
                 // each producer. A finite query or container pool must use one encoder.
-                let task = if ctx
-                    .memory_pool
-                    .as_ref()
-                    .is_some_and(|pool| pool.is_bounded())
-                {
-                    shared
-                        .lock()
-                        .write_batch(&compacted)
-                        .map_err(ExecError::from_io)?;
-                    None
-                } else {
-                    shared
-                        .lock()
-                        .prepare_shared_batch(&compacted)
-                        .map_err(ExecError::from_io)?
+                let task = {
+                    // A sibling may be suspended mid-upload with the writer locked.
+                    // Return our CPU grant so that sibling can resume.
+                    let mut writer = if crate::pool::credit::in_continuation() {
+                        loop {
+                            if let Some(guard) = shared.try_lock() {
+                                break guard;
+                            }
+                            ctx.check_cancelled()?;
+                            crate::pool::credit::checkpoint(Some(
+                                crate::pool::DriverBlock::SinkIo(None),
+                            ))?;
+                        }
+                    } else {
+                        shared.lock()
+                    };
+                    if ctx
+                        .memory_pool
+                        .as_ref()
+                        .is_some_and(|pool| pool.is_bounded())
+                    {
+                        writer.write_batch(&compacted).map_err(ExecError::from_io)?;
+                        None
+                    } else {
+                        writer
+                            .prepare_shared_batch(&compacted)
+                            .map_err(ExecError::from_io)?
+                    }
                 };
                 if let Some(encode) = task {
                     encode().map_err(ExecError::from_io)?;

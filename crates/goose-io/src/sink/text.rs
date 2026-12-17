@@ -28,6 +28,7 @@ use crate::error::IoError;
 use crate::local_io::AdmittedFile;
 
 enum TextOutput {
+    Remote(crate::parquet_writer::Upload),
     File {
         writer: BufWriter<AdmittedFile>,
         path: PathBuf,
@@ -46,6 +47,22 @@ pub(super) struct TextPartWriter {
 }
 
 impl TextPartWriter {
+    pub(super) fn new_remote(
+        upload: crate::parquet_writer::Upload,
+        schema: &Schema,
+        format: SinkFormat,
+    ) -> exn::Result<Self, IoError> {
+        Self::with_output(schema, format, TextOutput::Remote(upload))
+    }
+
+    pub(super) fn finish_remote(self) -> exn::Result<(String, u64, u64), IoError> {
+        let TextOutput::Remote(mut upload) = self.output else {
+            unreachable!("remote text upload")
+        };
+        let uri = crate::parquet_writer::ObjectWriter::complete(&mut upload)?;
+        Ok((uri, self.rows_written, self.bytes_written))
+    }
+
     pub(super) fn new_file(
         path: &Path,
         schema: &Schema,
@@ -105,6 +122,9 @@ impl TextPartWriter {
     fn flush_line_buf(&mut self) -> exn::Result<(), IoError> {
         let len = self.line_buf.len() as u64;
         match &mut self.output {
+            TextOutput::Remote(upload) => upload
+                .write_all(&self.line_buf)
+                .map_err(crate::parquet_writer::upload_error)?,
             TextOutput::File { writer, path } => {
                 writer
                     .write_all(&self.line_buf)
@@ -232,7 +252,7 @@ impl TextPartWriter {
                     .map_err(|e| crate::local_access_error(path.as_ref(), e))?;
                 Ok((path, self.rows_written, self.bytes_written))
             }
-            TextOutput::Memory(_) => Err(exn::Exn::new(IoError::internal(
+            TextOutput::Remote(_) | TextOutput::Memory(_) => Err(exn::Exn::new(IoError::internal(
                 "Expected file-backed TextPartWriter",
             ))),
         }
@@ -244,9 +264,9 @@ impl TextPartWriter {
                 let len = buf.len() as u64;
                 Ok((buf, self.rows_written, len))
             }
-            TextOutput::File { .. } => Err(exn::Exn::new(IoError::internal(
-                "Expected memory-backed TextPartWriter",
-            ))),
+            TextOutput::Remote(_) | TextOutput::File { .. } => Err(exn::Exn::new(
+                IoError::internal("Expected memory-backed TextPartWriter"),
+            )),
         }
     }
 }

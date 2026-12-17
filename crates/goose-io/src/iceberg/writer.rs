@@ -56,6 +56,7 @@ pub(crate) use self::snapshot::compute_partition_summaries;
 pub use self::stats::ParquetFooterStats;
 pub(crate) use self::stats::compute_data_file_stats;
 pub(crate) use self::stats::compute_parquet_footer_stats_from_bytes;
+pub(crate) use self::stats::compute_parquet_footer_stats_from_metadata;
 pub(crate) use self::stats::goose_file_stats;
 pub(crate) use self::stats::validate_precomputed_footer_stats;
 use crate::error::IoError;

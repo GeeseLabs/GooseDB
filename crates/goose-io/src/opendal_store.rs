@@ -623,7 +623,11 @@ impl OpenDalObjectStore {
         // tenants never cross-contaminate latency histograms, and keep writes on the retry-only
         // operator so fast buffered multipart write() calls cannot cut a slower close() commit.
         let read_op = base.clone().layer(tail_cut).layer(Self::retry_layer());
-        let write_op = base.layer(Self::retry_layer());
+        let write_op = base.layer(
+            Self::retry_layer()
+                .with_max_times(6)
+                .with_max_delay(Duration::from_secs(15)),
+        );
         (read_op, write_op)
     }
 
@@ -1197,20 +1201,107 @@ impl OpenDalObjectStore {
         .await
     }
 
+    /// Publish a staged object without materializing it on the coordinator.
+    pub(crate) async fn publish_staged(
+        &self,
+        source: &str,
+        target: &str,
+        len: u64,
+        exclusive: bool,
+    ) -> exn::Result<(), IoError> {
+        self.credentials.location_policy().check_read_path(source)?;
+        self.credentials.lookup_location_now_async(source).await?;
+        let src = parse_location(source)?;
+        let dst = parse_location(target)?;
+        if src.base_uri != dst.base_uri {
+            exn::bail!(IoError::invalid_sql(
+                "Staged object belongs to a different store"
+            ))
+        }
+        if matches!(dst.scheme, ParsedScheme::S3 { .. }) {
+            return self
+                .run_write_op(
+                    target,
+                    0,
+                    || "Invalid copy target".into(),
+                    |op, parsed| async move {
+                        op.copy_with(&src.rel_key, &parsed.rel_key)
+                            .source_content_length_hint(len)
+                            .if_not_exists(exclusive)
+                            .concurrent(1)
+                            .await
+                            .map_err(|e| map_opendal_error(e, "publish staged object", target))?;
+                        Ok(())
+                    },
+                )
+                .await;
+        }
+        // Providers without conditional server-side copies stream through one
+        // bounded range at a time, retaining the destination precondition.
+        let _invalidate = InvalidateCacheLease::Object(target);
+        let chunk = crate::parquet_writer::PART_BYTES;
+        let mut writer = self.sink_writer(target, chunk, 1, exclusive).await?;
+        let result = async {
+            let mut pos = 0;
+            while pos < len {
+                let n = (len - pos).min(chunk as u64) as usize;
+                let bytes = self.get_range(source, pos, n).await?;
+                if bytes.len() != n {
+                    exn::bail!(IoError::data_corruption("Incomplete staging object"))
+                }
+                writer
+                    .write(bytes)
+                    .await
+                    .map_err(|e| map_opendal_error(e, "publish part", target))?;
+                pos += n as u64;
+            }
+            writer
+                .close()
+                .await
+                .map_err(|e| map_opendal_error(e, "publish staged object", target))?;
+            Ok(())
+        }
+        .await;
+        if result.is_err() {
+            let _ = writer.abort().await;
+        }
+        result
+    }
+
     pub(crate) async fn segment_writer(
         &self,
         key: &str,
         part_bytes: usize,
         concurrent: usize,
     ) -> exn::Result<opendal::Writer, IoError> {
+        self.sink_writer(key, part_bytes, concurrent, false).await
+    }
+
+    pub(crate) async fn staged_writer(
+        &self,
+        key: &str,
+        part_bytes: usize,
+        exclusive: bool,
+    ) -> exn::Result<opendal::Writer, IoError> {
+        transport::STAGED_UPLOAD
+            .scope((), self.sink_writer(key, part_bytes, 1, exclusive))
+            .await
+    }
+
+    async fn sink_writer(
+        &self,
+        key: &str,
+        part_bytes: usize,
+        concurrent: usize,
+        exclusive: bool,
+    ) -> exn::Result<opendal::Writer, IoError> {
         self.credentials.location_policy().check_write_path(key)?;
         let (op, parsed) = self
-            .open_dal_target_async(key, true, || {
-                "Cannot write shuffle to a query-bearing URL".into()
-            })
+            .open_dal_target_async(key, true, || "Cannot stream to a query-bearing URL".into())
             .await?;
         before_deadline(io_deadline(), async {
             op.writer_with(&parsed.rel_key)
+                .if_not_exists(exclusive)
                 .chunk(part_bytes)
                 .concurrent(concurrent.max(1))
                 .await

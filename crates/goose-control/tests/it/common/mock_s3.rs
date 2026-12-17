@@ -407,6 +407,23 @@ async fn handle_s3_conn(
                 }
                 return;
             }
+            let copy = headers.get("x-amz-copy-source");
+            let body = if let Some(source) = copy {
+                let key = goose_io::percent::decode_lossy(source.trim_start_matches('/'));
+                let data = key
+                    .split_once('/')
+                    .filter(|(b, _)| *b == bucket)
+                    .and_then(|(_, key)| state.objects.read().unwrap().get(key).cloned());
+                let Some(data) = data else {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                    continue;
+                };
+                data
+            } else {
+                body
+            };
             let if_none_match = headers
                 .get("if-none-match")
                 .is_some_and(|v| v.trim() == "*");
@@ -486,7 +503,17 @@ async fn handle_s3_conn(
                 .unwrap()
                 .entry(obj_key)
                 .or_insert(0) += 1;
-            let resp = format!("HTTP/1.1 200 OK\r\nETag: {etag}\r\nContent-Length: 0\r\n\r\n");
+            let xml = if copy.is_some() {
+                format!(
+                    "<CopyObjectResult><ETag>{etag}</ETag><LastModified>2026-01-01T00:00:00Z</LastModified></CopyObjectResult>"
+                )
+            } else {
+                String::new()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nETag: {etag}\r\nContent-Length: {}\r\n\r\n{xml}",
+                xml.len()
+            );
             if sock.write_all(resp.as_bytes()).await.is_err() {
                 return;
             }

@@ -239,6 +239,23 @@ pub(in crate::engine) fn run_decomposed_pipeline_in_stage(
     } else {
         ctx.config.num_drivers.max(1)
     };
+    // Leave half the pool for scans, row groups and the merge cursor.
+    let num_drivers = match (sink_kind.target(), &ctx.memory_pool) {
+        (
+            PipelineSinkKind::TableSink {
+                runtime,
+                spec,
+                shared_writer: None,
+                ..
+            },
+            Some(pool),
+        ) if pool.is_bounded() => runtime
+            .upload_buffer_bytes(spec)
+            .map_or(num_drivers, |bytes| {
+                num_drivers.min((pool.limit_bytes() / 2 / bytes.max(1)).max(1))
+            }),
+        _ => num_drivers,
+    };
     let has_limit = steps.iter().any(|s| matches!(s, StreamStep::Limit { .. }));
     // LIMIT/OFFSET consumes sorted batches in order even when its downstream
     // aggregate or join does not itself require ordered input.
