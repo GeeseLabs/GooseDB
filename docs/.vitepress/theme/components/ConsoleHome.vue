@@ -2,7 +2,6 @@
 import { withBase } from 'vitepress'
 import { computed, ref } from 'vue'
 import BenchmarkChart from './BenchmarkChart.vue'
-import BrandDrawing from './BrandDrawing.vue'
 import { latestRun } from '../benchHistory'
 
 const dataset = latestRun.data
@@ -442,6 +441,100 @@ async function copyExample() {
     if (active.value === index) copyStatus.value = isZh.value ? '请手动复制' : 'Select to copy'
   }
 }
+
+interface FlockMember {
+  id: 'w1' | 'w2' | 'chief' | 'w3' | 'w4'
+  code: string
+  role: string
+  metric: string
+  desc: string
+  src: string
+  alt: string
+  z: number
+  layerClass: string
+}
+
+const flockCrew = computed<FlockMember[]>(() => [
+  {
+    id: 'w1',
+    code: 'W-01',
+    role: isZh.value ? 'IO 通信工兵' : 'IO Comms',
+    metric: 'DIRECT TCP · ARROW IPC',
+    desc: isZh.value
+      ? '背压流控与零拷贝直连 Shuffle，把节点间数据传输压到极致。'
+      : 'Credit-based backpressure and zero-copy Direct TCP / object-store shuffle.',
+    src: withBase('/brand/workers/worker-01-comms.webp'),
+    alt: 'Worker 01 IO Comms Goose',
+    z: 1,
+    layerClass: 'flock-layer-w1',
+  },
+  {
+    id: 'w2',
+    code: 'W-02',
+    role: isZh.value ? '重载扫描工兵' : 'Parquet Scan',
+    metric: '1.03B ROWS/S · COLD S3',
+    desc: isZh.value
+      ? '谓词下推、行组裁剪与并行异步预取，冷读 Parquet 与 Iceberg 不减速。'
+      : 'Predicate pushdown, row-group pruning, and parallel async prefetch on cold NVMe & S3.',
+    src: withBase('/brand/workers/worker-02-ibeam.webp'),
+    alt: 'Worker 02 Heavy Lift Parquet Scan Goose',
+    z: 2,
+    layerClass: 'flock-layer-w2',
+  },
+  {
+    id: 'chief',
+    code: 'COORD',
+    role: isZh.value ? '首席系统架构鹅' : 'Chief Systems Goose',
+    metric: '121/121 VERIFIED · 0 OOM',
+    desc: isZh.value
+      ? '统一规划与有界调度，让单机进程与弹性集群跑同一条 SQL 计划。'
+      : 'Unified optimizer and bounded scheduler running the exact same SQL locally or across a flock.',
+    src: withBase('/brand/mascot-builder-vest.webp'),
+    alt: 'Chief Systems Goose with hard hat, reflective vest, coffee and clipboard',
+    z: 3,
+    layerClass: 'flock-layer-chief',
+  },
+  {
+    id: 'w3',
+    code: 'W-03',
+    role: isZh.value ? '向量执行工兵' : 'Vector Exec',
+    metric: 'SIMD · 1.83× GEOMEAN',
+    desc: isZh.value
+      ? '面向列存批处理的 Rust SIMD 向量化算子，跑满每一颗 CPU 核心。'
+      : 'Columnar vectorized Rust operators tuned to saturate every CPU core and cache line.',
+    src: withBase('/brand/workers/worker-03-rack.webp'),
+    alt: 'Worker 03 Server Rack Vector Exec Goose',
+    z: 2,
+    layerClass: 'flock-layer-w3',
+  },
+  {
+    id: 'w4',
+    code: 'W-04',
+    role: isZh.value ? '内存落盘卫士' : 'Spill Guard',
+    metric: 'LZ4 SPILL · HARD CAP',
+    desc: isZh.value
+      ? '硬性内存上限保护与自动 LZ4 磁盘落盘，512 MiB 下照样稳定跑完千万行 Join。'
+      : 'Strict memory cap enforcement with graceful LZ4 grace-hash spill — zero OOM surprises.',
+    src: withBase('/brand/workers/worker-04-guard.webp'),
+    alt: 'Worker 04 Spill Guard Goose',
+    z: 1,
+    layerClass: 'flock-layer-w4',
+  },
+])
+
+const activeWorkerId = ref<FlockMember['id']>('chief')
+const activeWorker = computed(
+  () => flockCrew.value.find((m) => m.id === activeWorkerId.value) ?? flockCrew.value[2],
+)
+
+const streetStickers = computed(() => [
+  { id: 'coffee', src: withBase('/brand/stickers/sticker-coffee.webp'), alt: 'Fuelled by Espresso & SQL sticker', tilt: '-3deg' },
+  { id: 'flex', src: withBase('/brand/stickers/sticker-flex.webp'), alt: 'Zero OOM Muscle Goose sticker', tilt: '2.5deg' },
+  { id: 'shipit', src: withBase('/brand/stickers/sticker-shipit.webp'), alt: 'Ship It Fast sticker', tilt: '-2deg' },
+  { id: 'debug', src: withBase('/brand/stickers/sticker-debug.webp'), alt: 'Debug Mode Goose sticker', tilt: '3deg' },
+  { id: 'keynote', src: withBase('/brand/stickers/sticker-keynote.webp'), alt: 'Keynote Release Goose sticker', tilt: '-2.5deg' },
+  { id: 'emblem', src: withBase('/brand/stickers/sticker-emblem.webp'), alt: 'GeeseLabs Emblem sticker', tilt: '2deg' },
+])
 </script>
 
 <template>
@@ -561,27 +654,111 @@ async function copyExample() {
         </div>
 
         <div class="hero-focal">
-          <BrandDrawing />
+          <div class="hero-studio-stage">
+            <span class="stage-crosshair stage-ch-tl" aria-hidden="true" />
+            <span class="stage-crosshair stage-ch-tr" aria-hidden="true" />
+            <span class="stage-crosshair stage-ch-bl" aria-hidden="true" />
+            <span class="stage-crosshair stage-ch-br" aria-hidden="true" />
+
+            <div class="stage-oled-bar">
+              <span class="stage-oled-left">
+                <span class="stage-led-ok" aria-hidden="true" />
+                <span>ENGINE · READY</span>
+              </span>
+              <span class="stage-oled-right">SF1000 · 0 SPILL</span>
+            </div>
+
+            <div class="stage-mascot-wrap">
+              <img
+                :src="withBase('/brand/mascot-builder-vest.webp')"
+                :alt="
+                  isZh
+                    ? 'GooseDB 首席系统架构鹅：戴安全帽、穿反光背心、端咖啡夹文件板'
+                    : 'GooseDB Chief Systems Goose — hard hat, reflective vest, coffee, and clipboard'
+                "
+                class="stage-mascot-img"
+                width="390"
+                height="760"
+                loading="eager"
+              />
+            </div>
+
+            <div class="stage-laser-rule" aria-hidden="true" />
+            <div class="stage-foot">
+              <span class="font-tech-label">ENG-00 · CHIEF SYSTEMS GOOSE</span>
+              <span class="stage-vu" aria-hidden="true">
+                <i class="on" /><i class="on" /><i class="on" /><i class="on" /><i class="on" />
+                <i class="on" /><i class="on" /><i class="peak" /><i /><i />
+              </span>
+            </div>
+          </div>
         </div>
       </div>
     </section>
 
-    <!-- Construction Notice Band -->
-    <section class="home-section construction-section" aria-label="Under Ultra-Fast Construction">
-      <figure class="construction-card">
-        <img
-          :src="withBase('/under-construction.jpg')"
-          :alt="
-            isZh
-              ? 'GooseDB 高速施工中：戴安全帽的鹅提醒当前处于实验阶段，暂勿用于生产环境'
-              : 'GooseDB is Building Fast — Under Ultra-Fast Construction, do not deploy to production yet'
-          "
-          class="construction-img"
-          width="1280"
-          height="720"
-          loading="eager"
-        />
-      </figure>
+    <!-- Band 1.5: Interactive 5-Layer z-index Muscle Construction Flock -->
+    <section class="home-section flock-crew-section" aria-labelledby="flock-crew-heading">
+      <div class="section-head">
+        <div>
+          <span class="section-kicker font-tech-label">
+            {{ isZh ? '// 施工鹅群 · 5 层独立 WORKER' : '// FLOCK CREW · BUILDING FAST' }}
+          </span>
+          <h2 id="flock-crew-heading">
+            {{ isZh ? '五只工兵鹅，一条 SQL 计划。' : 'Five specialists, one SQL plan.' }}
+          </h2>
+        </div>
+        <span class="flock-wip-pill font-tech-label">
+          <span class="flock-wip-led" aria-hidden="true" />
+          {{ isZh ? '高速迭代 · 暂勿用于生产' : 'WIP · NON-PRODUCTION' }}
+        </span>
+      </div>
+
+      <div class="flock-stage-shell">
+        <div class="flock-stage-grid bg-engineering-grid" aria-hidden="true" />
+        <div class="flock-stage-canvas" role="group" :aria-label="isZh ? 'GooseDB 5 层 Worker 鹅群阵容' : 'GooseDB 5-layer Worker Flock'">
+          <button
+            v-for="member in flockCrew"
+            :key="member.id"
+            type="button"
+            class="flock-layer"
+            :class="[member.layerClass, { 'is-active': activeWorkerId === member.id }]"
+            :style="{ '--layer-z': member.z }"
+            :aria-pressed="activeWorkerId === member.id"
+            @mouseenter="activeWorkerId = member.id"
+            @focus="activeWorkerId = member.id"
+            @click="activeWorkerId = member.id"
+          >
+            <img :src="member.src" :alt="member.alt" class="flock-layer-img" loading="eager" />
+            <span class="flock-layer-tag">{{ member.code }}</span>
+          </button>
+        </div>
+
+        <div class="flock-telemetry-bar">
+          <div class="flock-telemetry-chips" role="tablist" :aria-label="isZh ? '选择 Worker 节点' : 'Select worker role'">
+            <button
+              v-for="member in flockCrew"
+              :key="`chip-${member.id}`"
+              type="button"
+              role="tab"
+              class="flock-chip"
+              :class="{ 'is-active': activeWorkerId === member.id }"
+              :aria-selected="activeWorkerId === member.id"
+              @click="activeWorkerId = member.id"
+            >
+              <span class="flock-chip-code">{{ member.code }}</span>
+              <span class="flock-chip-role">{{ member.role }}</span>
+            </button>
+          </div>
+          <div class="flock-telemetry-readout">
+            <div class="flock-readout-head">
+              <span class="flock-readout-led" aria-hidden="true" />
+              <strong class="flock-readout-title">{{ activeWorker.code }} · {{ activeWorker.role }}</strong>
+              <span class="flock-readout-metric">{{ activeWorker.metric }}</span>
+            </div>
+            <p class="flock-readout-desc">{{ activeWorker.desc }}</p>
+          </div>
+        </div>
+      </div>
     </section>
 
     <!-- Band 2: Interactive Code Workbench -->
@@ -678,6 +855,35 @@ async function copyExample() {
       <div class="card continuum-card">
         <div class="scale-diagram">
           <svg viewBox="0 0 900 184" fill="none" aria-hidden="true">
+            <defs>
+              <symbol id="bd-goose-solid" viewBox="0 0 32 32">
+                <path
+                  d="M23.8 5.9 C25.9 6.6 28.2 7.3 30.3 8.1 C31.0 8.3 31.0 9.1 30.3 9.3 C28.6 9.8 26.4 9.8 24.0 9.7 C23.4 8.5 23.4 7.1 23.8 5.9 Z"
+                  fill="var(--beak)"
+                />
+                <path
+                  fill-rule="evenodd"
+                  clip-rule="evenodd"
+                  d="M24.2 6.0 C23.3 3.9 21.5 2.8 19.4 2.8 C16.8 2.8 15.2 4.7 15.4 7.2 C15.6 9.5 17.0 11.4 16.8 14.4 C16.6 17.8 13.8 20.0 9.6 20.4 C6.6 20.6 4.0 19.8 2.2 18.6 C1.6 18.2 1.2 18.8 1.6 19.6 C3.0 22.8 6.0 26.8 11.4 28.4 C16.8 30.0 22.8 29.2 26.0 25.8 C28.0 23.6 27.8 20.4 25.0 18.2 C22.2 16.2 20.8 14.2 21.2 12.0 C21.6 10.4 22.7 9.8 24.4 9.7 Z M19.3 6.0 a1.15 1.15 0 1 1 2.3 0 a1.15 1.15 0 1 1 -2.3 0 Z"
+                  fill="var(--ink)"
+                />
+              </symbol>
+              <symbol id="bd-goose-elastic" viewBox="0 0 32 32">
+                <path
+                  d="M23.8 5.9 C25.9 6.6 28.2 7.3 30.3 8.1 C31.0 8.3 31.0 9.1 30.3 9.3 C28.6 9.8 26.4 9.8 24.0 9.7 C23.4 8.5 23.4 7.1 23.8 5.9 Z"
+                  fill="var(--beak)"
+                  opacity=".85"
+                />
+                <path
+                  d="M24.2 6.0 C23.3 3.9 21.5 2.8 19.4 2.8 C16.8 2.8 15.2 4.7 15.4 7.2 C15.6 9.5 17.0 11.4 16.8 14.4 C16.6 17.8 13.8 20.0 9.6 20.4 C6.6 20.6 4.0 19.8 2.2 18.6 C1.6 18.2 1.2 18.8 1.6 19.6 C3.0 22.8 6.0 26.8 11.4 28.4 C16.8 30.0 22.8 29.2 26.0 25.8 C28.0 23.6 27.8 20.4 25.0 18.2 C22.2 16.2 20.8 14.2 21.2 12.0 C21.6 10.4 22.7 9.8 24.4 9.7 Z"
+                  fill="var(--accent-soft)"
+                  stroke="var(--accent)"
+                  stroke-width="0.95"
+                  stroke-dasharray="2.6 1.8"
+                />
+                <circle cx="20.45" cy="6.0" r="1.15" fill="var(--accent)" />
+              </symbol>
+            </defs>
             <g stroke="var(--accent)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M242 92H412 M488 92H654 M554 92l44-54h56 M554 92l44 54h56" />
               <circle cx="554" cy="92" r="4.5" fill="var(--accent)" />
@@ -845,6 +1051,26 @@ async function copyExample() {
       </div>
     </section>
 
+    <!-- Band 4.5: 10% Die-Cut Vinyl Sticker Strip -->
+    <section class="home-section sticker-strip-section" aria-label="GeeseLabs Vinyl Sticker Pack">
+      <div class="sticker-strip-bar">
+        <span class="font-tech-label sticker-strip-label">
+          {{ isZh ? '// GEESELABS 实验室贴纸 · 10% 街头冷幽默' : '// GEESELABS VINYL PACK · BUILT BY SYSTEMS ENGINEERS' }}
+        </span>
+        <div class="sticker-row">
+          <img
+            v-for="sticker in streetStickers"
+            :key="sticker.id"
+            :src="sticker.src"
+            :alt="sticker.alt"
+            class="vinyl-sticker"
+            :style="{ '--tilt': sticker.tilt }"
+            loading="lazy"
+          />
+        </div>
+      </div>
+    </section>
+
     <!-- Band 5: GeeseLabs Footer -->
     <footer class="geeselabs-footer" :aria-label="isZh ? '站点页脚' : 'Site footer'">
       <div class="geeselabs-org-panel">
@@ -893,23 +1119,481 @@ async function copyExample() {
 </template>
 
 <style scoped>
-.construction-section {
-  padding-top: 1.5rem;
-  padding-bottom: 0.5rem;
+.console-home {
+  overflow-x: clip;
 }
 
-.construction-card {
-  margin: 0 auto;
-  max-width: 960px;
-  border-radius: 16px;
+/* Hero Studio Stage (20% Hardware Studio + Chief Systems Goose) */
+.hero-studio-stage {
+  position: relative;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg, 10px);
+  background: var(--surface);
   overflow: hidden;
-  border: 1px solid rgba(245, 158, 11, 0.35);
-  box-shadow: 0 12px 32px rgba(11, 15, 23, 0.16);
+  display: flex;
+  flex-direction: column;
 }
 
-.construction-img {
+.stage-crosshair {
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  border-color: var(--border-strong);
+  opacity: 0.65;
+  pointer-events: none;
+  z-index: 2;
+}
+.stage-ch-tl { top: 44px; left: 10px; border-top: 1px solid; border-left: 1px solid; }
+.stage-ch-tr { top: 44px; right: 10px; border-top: 1px solid; border-right: 1px solid; }
+.stage-ch-bl { bottom: 42px; left: 10px; border-bottom: 1px solid; border-left: 1px solid; }
+.stage-ch-br { bottom: 42px; right: 10px; border-bottom: 1px solid; border-right: 1px solid; }
+
+.stage-oled-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 14px;
+  background: var(--gl-surface-recess, #14161B);
+  border-bottom: 1px solid var(--border);
+  color: #D8DCE5;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  font-variant-numeric: tabular-nums;
+}
+
+.stage-oled-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: #F2F3F5;
+}
+
+.stage-oled-right {
+  color: #8E95A5;
+}
+
+.stage-led-ok {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--gl-led-ok, #38D389);
+  box-shadow: 0 0 8px rgba(56, 211, 137, 0.7);
+}
+
+.stage-mascot-wrap {
+  position: relative;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding: 18px 20px 6px;
+  min-height: 310px;
+  background:
+    radial-gradient(ellipse 68% 60% at 50% 62%, var(--accent-soft), transparent 72%),
+    linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
+  background-size: 100% 100%, 24px 24px, 24px 24px;
+}
+
+.stage-mascot-img {
+  width: auto;
+  height: 296px;
+  max-width: 100%;
+  object-fit: contain;
   display: block;
+  filter: drop-shadow(0 14px 20px rgba(0, 0, 0, 0.22));
+  transition: transform 280ms var(--gl-ease-swiss, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.hero-studio-stage:hover .stage-mascot-img {
+  transform: translateY(-4px);
+}
+
+.stage-laser-rule {
+  height: 2px;
+  background: linear-gradient(90deg, transparent, var(--beak, #FF5C00) 24%, var(--beak, #FF5C00) 76%, transparent);
+  opacity: 0.9;
+}
+
+.stage-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 14px;
+  background: var(--surface-subtle);
+}
+
+.stage-vu {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.stage-vu i {
+  display: block;
+  width: 3px;
+  height: 10px;
+  border-radius: 1px;
+  background: var(--border-strong);
+  opacity: 0.45;
+}
+
+.stage-vu i.on {
+  background: var(--gl-series-2, #49A89C);
+  opacity: 0.92;
+}
+
+.stage-vu i.peak {
+  background: var(--beak, #FF5C00);
+  opacity: 1;
+}
+
+/* Band 1.5: Interactive 5-Layer z-index Muscle Construction Flock */
+.flock-crew-section {
+  padding-top: 2.25rem;
+}
+
+.flock-wip-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 11px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+
+.flock-wip-led {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--beak, #FF5C00);
+  box-shadow: 0 0 7px rgba(255, 92, 0, 0.65);
+}
+
+.flock-stage-shell {
+  position: relative;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg, 10px);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.flock-stage-grid {
+  position: absolute;
+  inset: 0 0 110px 0;
+  pointer-events: none;
+  opacity: 0.7;
+}
+
+.flock-stage-canvas {
+  position: relative;
+  height: 360px;
   width: 100%;
-  height: auto;
+  overflow: hidden;
+  border-bottom: 1px solid var(--border);
+}
+
+.flock-layer {
+  position: absolute;
+  bottom: 0;
+  left: 50%;
+  z-index: var(--layer-z, 1);
+  border: 0;
+  padding: 0;
+  background: transparent;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  transition: transform 260ms var(--gl-ease-swiss, cubic-bezier(0.22, 1, 0.36, 1)),
+    filter 220ms ease,
+    opacity 220ms ease;
+  outline: none;
+}
+
+.flock-layer-img {
+  display: block;
+  width: auto;
+  height: var(--layer-h, 290px);
+  max-width: none;
+  object-fit: contain;
+  filter: drop-shadow(0 12px 18px rgba(0, 0, 0, 0.24));
+  pointer-events: none;
+}
+
+.flock-layer-w1 {
+  --layer-h: 274px;
+  transform: translateX(-228%);
+}
+
+.flock-layer-w2 {
+  --layer-h: 294px;
+  transform: translateX(-138%);
+}
+
+.flock-layer-chief {
+  --layer-h: 322px;
+  transform: translateX(-50%);
+}
+
+.flock-layer-w3 {
+  --layer-h: 294px;
+  transform: translateX(38%);
+}
+
+.flock-layer-w4 {
+  --layer-h: 274px;
+  transform: translateX(132%);
+}
+
+.flock-layer:hover,
+.flock-layer:focus-visible,
+.flock-layer.is-active {
+  z-index: 6;
+}
+
+.flock-layer-w1.is-active,
+.flock-layer-w1:hover { transform: translateX(-228%) translateY(-10px) scale(1.03); }
+.flock-layer-w2.is-active,
+.flock-layer-w2:hover { transform: translateX(-138%) translateY(-10px) scale(1.03); }
+.flock-layer-chief.is-active,
+.flock-layer-chief:hover { transform: translateX(-50%) translateY(-10px) scale(1.03); }
+.flock-layer-w3.is-active,
+.flock-layer-w3:hover { transform: translateX(38%) translateY(-10px) scale(1.03); }
+.flock-layer-w4.is-active,
+.flock-layer-w4:hover { transform: translateX(132%) translateY(-10px) scale(1.03); }
+
+.flock-stage-canvas:hover .flock-layer:not(.is-active):not(:hover) {
+  opacity: 0.72;
+}
+
+.flock-layer-tag {
+  position: absolute;
+  bottom: 10px;
+  padding: 2px 7px;
+  border-radius: 3px;
+  background: rgba(14, 15, 18, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: #F2F3F5;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  opacity: 0;
+  transform: translateY(4px);
+  transition: opacity 180ms ease, transform 180ms ease;
+  pointer-events: none;
+}
+
+.flock-layer.is-active .flock-layer-tag,
+.flock-layer:hover .flock-layer-tag {
+  opacity: 1;
+  transform: translateY(0);
+  border-color: var(--beak, #FF5C00);
+}
+
+.flock-telemetry-bar {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+  gap: 16px;
+  align-items: center;
+  padding: 14px 18px;
+  background: var(--gl-surface-recess, #14161B);
+  color: #F2F3F5;
+}
+
+.flock-telemetry-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.flock-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.03);
+  color: #A6ADBB;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+
+.flock-chip:hover {
+  border-color: rgba(255, 255, 255, 0.28);
+  color: #F2F3F5;
+}
+
+.flock-chip.is-active {
+  border-color: var(--beak, #FF5C00);
+  background: rgba(255, 92, 0, 0.14);
+  color: #FFFFFF;
+}
+
+.flock-chip-code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--beak, #FF5C00);
+}
+
+.flock-telemetry-readout {
+  border-left: 1px solid rgba(255, 255, 255, 0.1);
+  padding-left: 16px;
+}
+
+.flock-readout-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.flock-readout-led {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--gl-led-ok, #38D389);
+  box-shadow: 0 0 7px rgba(56, 211, 137, 0.7);
+}
+
+.flock-readout-title {
+  font-family: var(--font-display);
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #FFFFFF;
+}
+
+.flock-readout-metric {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  color: #49A89C;
+}
+
+.flock-readout-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: #A6ADBB;
+}
+
+/* Band 4.5: 10% Die-Cut Vinyl Sticker Strip */
+.sticker-strip-section {
+  padding-top: 1rem;
+  padding-bottom: 1rem;
+}
+
+.sticker-strip-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 16px 20px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg, 10px);
+  background: var(--surface);
+}
+
+.sticker-strip-label {
+  flex-shrink: 0;
+}
+
+.sticker-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+}
+
+.vinyl-sticker {
+  height: 60px;
+  width: auto;
+  object-fit: contain;
+  transform: rotate(var(--tilt, 0deg));
+  filter: drop-shadow(0 4px 8px rgba(0, 0, 0, 0.18));
+  transition: transform 220ms var(--gl-ease-swiss, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.vinyl-sticker:hover {
+  transform: rotate(0deg) translateY(-4px) scale(1.08);
+}
+
+@media (max-width: 960px) {
+  .flock-stage-canvas {
+    height: 290px;
+  }
+  .flock-layer-w1 { --layer-h: 215px; transform: translateX(-200%); }
+  .flock-layer-w2 { --layer-h: 232px; transform: translateX(-124%); }
+  .flock-layer-chief { --layer-h: 256px; transform: translateX(-50%); }
+  .flock-layer-w3 { --layer-h: 232px; transform: translateX(24%); }
+  .flock-layer-w4 { --layer-h: 215px; transform: translateX(104%); }
+
+  .flock-layer-w1.is-active, .flock-layer-w1:hover { transform: translateX(-200%) translateY(-6px) scale(1.03); }
+  .flock-layer-w2.is-active, .flock-layer-w2:hover { transform: translateX(-124%) translateY(-6px) scale(1.03); }
+  .flock-layer-chief.is-active, .flock-layer-chief:hover { transform: translateX(-50%) translateY(-6px) scale(1.03); }
+  .flock-layer-w3.is-active, .flock-layer-w3:hover { transform: translateX(24%) translateY(-6px) scale(1.03); }
+  .flock-layer-w4.is-active, .flock-layer-w4:hover { transform: translateX(104%) translateY(-6px) scale(1.03); }
+
+  .flock-telemetry-bar {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .flock-telemetry-readout {
+    border-left: 0;
+    border-top: 1px solid rgba(255, 255, 255, 0.1);
+    padding-left: 0;
+    padding-top: 12px;
+  }
+}
+
+@media (max-width: 640px) {
+  .stage-mascot-wrap {
+    min-height: 250px;
+  }
+  .stage-mascot-img {
+    height: 238px;
+  }
+  .flock-stage-canvas {
+    height: 220px;
+  }
+  .flock-layer-w1 { --layer-h: 156px; transform: translateX(-178%); }
+  .flock-layer-w2 { --layer-h: 170px; transform: translateX(-114%); }
+  .flock-layer-chief { --layer-h: 192px; transform: translateX(-50%); }
+  .flock-layer-w3 { --layer-h: 170px; transform: translateX(14%); }
+  .flock-layer-w4 { --layer-h: 156px; transform: translateX(82%); }
+
+  .flock-layer-w1.is-active, .flock-layer-w1:hover { transform: translateX(-178%) translateY(-5px) scale(1.03); }
+  .flock-layer-w2.is-active, .flock-layer-w2:hover { transform: translateX(-114%) translateY(-5px) scale(1.03); }
+  .flock-layer-chief.is-active, .flock-layer-chief:hover { transform: translateX(-50%) translateY(-5px) scale(1.03); }
+  .flock-layer-w3.is-active, .flock-layer-w3:hover { transform: translateX(14%) translateY(-5px) scale(1.03); }
+  .flock-layer-w4.is-active, .flock-layer-w4:hover { transform: translateX(82%) translateY(-5px) scale(1.03); }
+
+  .vinyl-sticker {
+    height: 48px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .stage-mascot-img,
+  .flock-layer,
+  .vinyl-sticker {
+    transition: none;
+  }
 }
 </style>

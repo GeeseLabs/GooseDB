@@ -1,43 +1,112 @@
-/* GeeseLabs · GooseDB Brand Design System
- * Precision systems-engineering theme
+/* GeeseLabs Design System v1.0 · GooseDB Web & Docs
+ * 70% Swiss Engineering Grid · 20% Underground Hardware Studio · 10% Street Sticker & Mascot IP
+ * Canonical source: https://github.com/GeeseLabs/goose-design
  */
 
 :root,
-html.dark {
-  --bg-primary: #0B0F17;
-  --bg-elevated: #111827;
-  --border-subtle: #1E293B;
-  --text-primary: #F8FAFC;
-  --text-secondary: #94A3B8;
-  --text-muted: #64748B;
-  --beak: #FF5C00;
-  --beak-hover: #FF7224;
-  --beak-muted: rgba(255, 92, 0, 0.14);
-  --grid-line: rgba(100, 116, 139, 0.14);
+html:not(.dark) {
+  /* Editorial Light (Warm Alabaster) */
+  --gl-canvas: #FAF9F6;
+  --gl-surface: #FFFFFF;
+  --gl-surface-alt: #F2F0EA;
+  --gl-surface-recess: #14161B;
+  --gl-ink: #111318;
+  --gl-ink-2: #4A4E59;
+  --gl-ink-muted: #787D8A;
+  --gl-hairline: #E4E1D9;
+  --gl-hairline-strong: #C9C4B8;
 
-  --font-heading: 'Inter', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans SC', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-  --font-body: 'Inter', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans SC', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-  --brand-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  /* Safety Orange reserved strictly for logo beak, 2px laser seams & micro-LEDs */
+  --gl-beak: #FF5C00;
+  --gl-accent: #D95326;
+  --gl-accent-hover: #BF431A;
+  --gl-accent-soft: rgba(217, 83, 38, 0.11);
+  --gl-accent-ink: #FFFFFF;
+
+  /* Mineral Low-Glare Data Palette */
+  --gl-series-1: #D95326;
+  --gl-series-2: #2E7D77;
+  --gl-series-3: #3C6399;
+  --gl-series-4: #B88628;
+  --gl-series-5: #787D8A;
+
+  /* Hardware Studio LEDs */
+  --gl-led-ok: #1E9E5A;
+  --gl-led-run: #FF5C00;
+  --gl-led-warn: #C98212;
+  --gl-led-err: #C9352B;
+
+  /* Typography & Motion — Strict 2-Font Discipline (Inter + JetBrains Mono) */
+  --gl-font-sans: 'Inter', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans SC', 'Microsoft YaHei', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --gl-font-display: var(--gl-font-sans);
+  --gl-font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --gl-ease-swiss: cubic-bezier(0.22, 1, 0.36, 1);
+
+  /* Legacy & VitePress theme bridge */
+  --bg-primary: var(--gl-canvas);
+  --bg-elevated: var(--gl-surface);
+  --border-subtle: var(--gl-hairline);
+  --text-primary: var(--gl-ink);
+  --text-secondary: var(--gl-ink-2);
+  --text-muted: var(--gl-ink-muted);
+  --beak: var(--gl-beak);
+  --beak-hover: var(--gl-accent-hover);
+  --beak-muted: var(--gl-accent-soft);
+  --grid-line: rgba(17, 19, 24, 0.055);
+  --hero-glow: radial-gradient(ellipse 56% 62% at 78% 44%, rgba(217, 83, 38, 0.075), transparent 74%);
+
+  --font-heading: var(--gl-font-display);
+  --font-body: var(--gl-font-sans);
+  --brand-mono: var(--gl-font-mono);
 
   --radius-sm: 4px;
-  --radius-md: 8px;
-  --radius-lg: 12px;
+  --radius-md: 6px;
+  --radius-lg: 10px;
 }
 
-html:not(.dark) {
-  --bg-primary: #F8FAFC;
-  --bg-elevated: #FFFFFF;
-  --border-subtle: #E2E8F0;
-  --text-primary: #0B0F17;
-  --text-secondary: #475569;
-  --text-muted: #64748B;
-  --beak: #FF5C00;
-  --beak-hover: #E05200;
-  --beak-muted: rgba(255, 92, 0, 0.10);
-  --grid-line: rgba(15, 23, 42, 0.08);
+html.dark {
+  /* Studio Dark (Studio Charcoal) */
+  --gl-canvas: #0E0F12;
+  --gl-surface: #14161B;
+  --gl-surface-alt: #1B1E25;
+  --gl-surface-recess: #0A0B0E;
+  --gl-ink: #F2F3F5;
+  --gl-ink-2: #A6ADBB;
+  --gl-ink-muted: #6E7685;
+  --gl-hairline: #232732;
+  --gl-hairline-strong: #363C4C;
+
+  --gl-beak: #FF5C00;
+  --gl-accent: #E26234;
+  --gl-accent-hover: #F07346;
+  --gl-accent-soft: rgba(226, 98, 52, 0.14);
+  --gl-accent-ink: #0E0F12;
+
+  --gl-series-1: #E26234;
+  --gl-series-2: #49A89C;
+  --gl-series-3: #6C98D9;
+  --gl-series-4: #D4A143;
+  --gl-series-5: #8E95A5;
+
+  --gl-led-ok: #38D389;
+  --gl-led-run: #FF5C00;
+  --gl-led-warn: #E8A838;
+  --gl-led-err: #F05E54;
+
+  --bg-primary: var(--gl-canvas);
+  --bg-elevated: var(--gl-surface);
+  --border-subtle: var(--gl-hairline);
+  --text-primary: var(--gl-ink);
+  --text-secondary: var(--gl-ink-2);
+  --text-muted: var(--gl-ink-muted);
+  --beak: var(--gl-beak);
+  --beak-hover: var(--gl-accent-hover);
+  --beak-muted: var(--gl-accent-soft);
+  --grid-line: rgba(242, 243, 245, 0.048);
+  --hero-glow: radial-gradient(ellipse 56% 62% at 78% 44%, rgba(255, 92, 0, 0.085), transparent 74%);
 }
 
-/* 1px Engineering Grid Background */
+/* 1px Swiss Engineering Grid Background */
 .bg-engineering-grid {
   background-color: var(--bg-primary);
   background-image:
@@ -49,33 +118,35 @@ html:not(.dark) {
 /* Core Typography Utilities */
 .font-display {
   font-family: var(--font-heading);
-  letter-spacing: -0.025em;
+  letter-spacing: -0.032em;
   font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
+  font-variant-numeric: tabular-nums;
 }
 
 .font-tech-label {
-  font-family: var(--font-mono);
+  font-family: var(--font-body);
   font-size: 0.72rem;
-  letter-spacing: 0.07em;
+  font-weight: 600;
+  letter-spacing: 0.065em;
   text-transform: uppercase;
-  color: var(--ink-muted);
+  color: var(--gl-ink-muted);
 }
 
-/* Primary CTA Button */
+/* Primary CTA Button — Mineral Burnt Orange */
 .btn-goosedb-primary {
   display: inline-flex;
   align-items: center;
   gap: 0.5rem;
   padding: 0.625rem 1.25rem;
-  background-color: var(--accent);
-  color: var(--accent-ink);
+  background-color: var(--gl-accent);
+  color: var(--gl-accent-ink);
   font-family: var(--font-heading);
   font-weight: 600;
   border-radius: var(--radius-md);
   border: 1px solid transparent;
-  transition: background-color 150ms ease;
+  transition: background-color 150ms var(--gl-ease-swiss), transform 150ms var(--gl-ease-swiss);
 }
 
 .btn-goosedb-primary:hover {
-  background-color: var(--accent-hover);
+  background-color: var(--gl-accent-hover);
 }
