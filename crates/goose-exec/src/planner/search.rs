@@ -1397,15 +1397,42 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
             let cost = self.estimate_plan_cost(&rollup_planned, input);
             (rollup_planned, cost)
         } else if self.workers > 1
-            && partition_limit.is_some_and(|k| k > 0)
+            && let Some(limit_k) = partition_limit.filter(|&k| k > 0)
             && goose_ir::WindowExpr::prefix_function(window_exprs).is_some()
         {
             // Keep unpartitioned inputs unexchanged so `push_local_window_prefix` can place
-            // `WindowExec (Partial)` before the shuffle while still nudging naturally aligned
-            // inputs (e.g. Join/Aggregate) via soft preference.
-            let plan = self.plan_soft_pref_in_scope(input, scope, cte_env, &first.partition_by)?;
-            let cost = self.estimate_plan_cost(&plan, input);
-            (plan, cost)
+            // `WindowExec (Partial)` before the shuffle. Price the soft preference benefit
+            // using the post-partial-window top-K row estimate so upstream broadcast joins
+            // never trade a tiny broadcast + tiny partial-window shuffle for a full-table
+            // repartition.
+            let est = self.demanded_size(input, scope);
+            let est_parts: f64 = if first.partition_by.is_empty() {
+                1.0
+            } else {
+                let mut prod = 1.0f64;
+                let mut known = true;
+                for e in &first.partition_by {
+                    if let Some(ndv) = self.sizes.ndv(input, e) {
+                        prod = (prod * (ndv.max(1) as f64)).min(est.est_rows.max(1.0));
+                    } else {
+                        known = false;
+                        break;
+                    }
+                }
+                if known {
+                    prod
+                } else {
+                    est.est_rows.max(1.0).sqrt()
+                }
+            };
+            let kept_rows =
+                (est_parts * (limit_k as f64) * (self.workers as f64)).min(est.est_rows.max(1.0));
+            let partial_window_bytes =
+                ((est.est_bytes as f64) * (kept_rows / est.est_rows.max(1.0))).ceil() as u64;
+            let winner = self.with_preference_benefit(Some(partial_window_bytes), |engine| {
+                engine.plan_soft_pref_winner(input, scope, cte_env, &first.partition_by)
+            })?;
+            ((*winner.plan).clone(), winner.cost)
         } else {
             let part_req = if self.workers > 1 {
                 if first.partition_by.is_empty() {
