@@ -33,14 +33,16 @@ impl PhysicalPlanner<'_> {
         engine: &mut search::PhysicalSearchEngine<'_, '_>,
         scope: goose_ir::memo::ScopeId,
         cte_env: search::CteEnvId,
-    ) -> exn::Result<PhysicalPlan, ExecError> {
+    ) -> exn::Result<(PhysicalPlan, PhysicalCost), ExecError> {
         let goose_ir::AsofJoinSpec {
             join_type,
             left_time,
             right_time,
             match_op,
         } = asof;
-        let mut probe = engine.plan_node_in_scope(left, scope, cte_env)?;
+        let probe_w = engine.optimize_any_winner(left, scope, cte_env, workers <= 1)?;
+        let mut probe = (*probe_w.plan).clone();
+        let probe_cost = probe_w.cost;
         let build_schema = right.schema_ref();
         let (keys, has_wide_float_key) =
             coerce_join_keys(on, &probe.schema_ref(), &build_schema, None)?;
@@ -55,49 +57,77 @@ impl PhysicalPlanner<'_> {
         };
         // Ties make the original build order observable. Produce one ordered
         // stream before the exchange, unless the join keys and time rule out ties.
-        let mut build = if workers > 1 && !unique_build() {
-            PhysicalPlan::OrderedProducer {
-                input: Box::new(engine.plan_single_worker_subtree_in_scope(right)?),
-            }
+        let (mut build, build_cost) = if workers > 1 && !unique_build() {
+            let (inner, cost) = engine.plan_single_worker_subtree_in_scope(right)?;
+            (
+                PhysicalPlan::OrderedProducer {
+                    input: Box::new(inner),
+                },
+                cost,
+            )
         } else {
-            engine.plan_node_in_scope(right, scope, cte_env)?
+            let bw = engine.optimize_any_winner(right, scope, cte_env, workers <= 1)?;
+            ((*bw.plan).clone(), bw.cost)
         };
-        let sizes = engine.sizer_mut();
-        if workers > 1 {
-            let l_est = sizes.size(left);
-            let r_est = sizes.size(right);
+        let l_est = engine.demanded_size(left, scope);
+        let r_est = engine.demanded_size(right, scope);
+        let join_cost = if workers > 1 {
             let broadcast_threshold = self.config.effective_broadcast_threshold_bytes(workers);
             if r_est.broadcast_bytes <= broadcast_threshold
                 && (r_est.broadcast_bytes <= broadcast_threshold / 8
                     || l_est.est_bytes >= r_est.broadcast_bytes.saturating_mul(2))
             {
                 build = Required::partition(Partitioning::Broadcast, workers, false).enforce(build);
+                let bnet = r_est
+                    .broadcast_bytes
+                    .saturating_mul(workers.saturating_sub(1) as u64);
+                PhysicalCost::broadcast(bnet, r_est.broadcast_bytes, workers)
             } else if keys.is_empty() || has_wide_float_key {
                 probe = Required::partition(Partitioning::Single, workers, false).enforce(probe);
                 build = Required::partition(Partitioning::Single, workers, false).enforce(build);
+                PhysicalCost::new(
+                    l_est.est_bytes.saturating_add(r_est.est_bytes),
+                    r_est.est_bytes,
+                    r_est.est_bytes,
+                )
             } else {
-                (probe, build) = properties::JoinAlignment::new(
+                let alignment = properties::JoinAlignment::new(
                     &probe,
                     &build,
                     &keys,
                     workers,
                     l_est.est_bytes,
                     r_est.est_bytes,
-                )
-                .apply(probe, build);
+                );
+                let hash_bytes = alignment.shuffle_bytes(l_est.est_bytes, r_est.est_bytes);
+                let repart_net = goose_ir::stats::repartition_exchange_cost(
+                    hash_bytes,
+                    broadcast_threshold,
+                    workers,
+                );
+                (probe, build) = alignment.apply(probe, build);
+                PhysicalCost::repartition(repart_net, r_est.est_bytes)
             }
-        }
-        Ok(PhysicalPlan::AsofJoin {
-            left: Box::new(probe),
-            right: Box::new(build),
-            join_type: *join_type,
-            on: keys,
-            left_time: left_time.clone(),
-            right_time: right_time.clone(),
-            match_op: *match_op,
-            schema: schema.clone(),
-            output_projection: None,
-        })
+        } else {
+            PhysicalCost::new(0, r_est.est_bytes, r_est.est_bytes)
+        };
+        let total_cost = probe_cost
+            .saturating_add(build_cost)
+            .saturating_add(join_cost);
+        Ok((
+            PhysicalPlan::AsofJoin {
+                left: Box::new(probe),
+                right: Box::new(build),
+                join_type: *join_type,
+                on: keys,
+                left_time: left_time.clone(),
+                right_time: right_time.clone(),
+                match_op: *match_op,
+                schema: schema.clone(),
+                output_projection: None,
+            },
+            total_cost,
+        ))
     }
 
     /// Search for an implementation of a grouped, joined, or unioned input under this

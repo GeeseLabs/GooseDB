@@ -12,13 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Track passthrough columns by position. A join still checks every key and residual.
-//! Stop at operators that change row membership independently of the key.
+//! Track passthrough columns by [`ColumnId`] (with positional fallback for unbound schemas).
+//! A join still checks every key and residual. Stop at operators that change row membership
+//! independently of the key.
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use goose_ir::ColumnId;
 use goose_ir::DataType;
 use goose_ir::Expr;
+use goose_ir::Field;
 use goose_ir::JoinType;
 use goose_ir::Schema;
 use goose_ir::UnaryOp;
@@ -165,11 +168,82 @@ fn compatible_bound_types(probe_ty: &DataType, build_ty: &DataType) -> bool {
     )
 }
 
+/// Stable column identity for runtime-filter lineage tracking.
+///
+/// Uses [`ColumnId`] whenever the field is bound so renamed or colliding bare column names
+/// never alias, falling back to bare column name only for unbound schemas.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum LineageKey {
+    Column(ColumnId),
+    Name(String),
+}
+
+impl LineageKey {
+    pub fn from_field(field: &Field) -> Self {
+        if field.column_id().is_bound() {
+            Self::Column(field.column_id())
+        } else {
+            Self::Name(field.name.clone())
+        }
+    }
+}
+
+/// Active column-to-scan-target lineage map keyed primarily by [`ColumnId`] with positional
+/// fallback for unbound schemas.
+struct ColumnLineage {
+    by_key: HashMap<LineageKey, String>,
+    by_slot: Vec<Option<String>>,
+}
+
+impl ColumnLineage {
+    fn from_slots(schema: &Schema, slots: Vec<Option<String>>) -> Self {
+        let mut by_key = HashMap::new();
+        for (field, target) in schema.fields.iter().zip(&slots) {
+            if let Some(target) = target {
+                if field.column_id().is_bound() {
+                    by_key.insert(LineageKey::Column(field.column_id()), target.clone());
+                } else {
+                    let key = LineageKey::Name(field.name.clone());
+                    by_key.entry(key).or_insert_with(|| target.clone());
+                }
+            }
+        }
+        Self {
+            by_key,
+            by_slot: slots,
+        }
+    }
+
+    fn empty(len: usize) -> Self {
+        Self {
+            by_key: HashMap::new(),
+            by_slot: vec![None; len],
+        }
+    }
+
+    fn clear(&mut self) {
+        self.by_key.clear();
+        self.by_slot.fill(None);
+    }
+
+    fn get(&self, schema: &Schema, slot: usize) -> Option<&str> {
+        let field = schema.fields.get(slot)?;
+        if field.column_id().is_bound() {
+            self.by_key
+                .get(&LineageKey::Column(field.column_id()))
+                .map(String::as_str)
+                .or_else(|| self.by_slot.get(slot)?.as_deref())
+        } else {
+            self.by_slot.get(slot)?.as_deref()
+        }
+    }
+}
+
 fn collect_residual_bounds(
     expr: &Expr,
     left_schema: &Schema,
     right_schema: &Schema,
-    columns: &[Option<String>],
+    columns: &ColumnLineage,
     out: &mut Vec<ResidualBoundSpec>,
 ) {
     use goose_ir::BinaryOp;
@@ -204,7 +278,7 @@ fn collect_residual_bounds(
                     if !compatible_bound_types(l_ty, r_ty) {
                         return None;
                     }
-                    let scan_col = columns.get(l_idx)?.as_ref()?.clone();
+                    let scan_col = columns.get(left_schema, l_idx)?.to_owned();
                     Some(ResidualBoundSpec {
                         scan_col,
                         build_col_idx: r_idx,
@@ -224,9 +298,26 @@ fn collect_residual_bounds(
 }
 
 pub struct GroupedColumns {
+    /// Unambiguous output-name -> raw scan column name mapping for name-based runtime filters.
     pub names: HashMap<String, String>,
+    /// Stable [`LineageKey`] (`ColumnId`-first) -> raw scan column name mapping.
+    pub targets: HashMap<LineageKey, String>,
     // Maximum absolute coefficient and scale, indexed by aggregate output slot.
     pub decimal_bounds: HashMap<usize, NumericBound>,
+}
+
+impl GroupedColumns {
+    /// Resolve the raw scan column target for an aggregate output `field` using its
+    /// [`ColumnId`] when bound, falling back to unambiguous bare name only for unbound schemas.
+    pub fn target_for_field(&self, field: &Field) -> Option<&str> {
+        if let Some(target) = self.targets.get(&LineageKey::from_field(field)) {
+            return Some(target.as_str());
+        }
+        if self.targets.is_empty() {
+            return self.names.get(&field.name).map(String::as_str);
+        }
+        None
+    }
 }
 
 /// Route advisory membership on a group key to the same raw column. Filtering
@@ -257,8 +348,8 @@ pub fn published_group_key(
     let key = group_exprs.get(slot)?;
     let groups = grouped_layout(plan, HashAggMode::Single, catalog)?;
     groups
-        .names
-        .contains_key(&schema.fields.get(slot)?.name)
+        .target_for_field(schema.fields.get(slot)?)
+        .is_some()
         .then(|| column_index(key, &input.schema_ref()))?
 }
 
@@ -355,19 +446,28 @@ fn grouped_layout(
         }
     }
     let mut columns = HashMap::new();
+    let mut targets = HashMap::new();
     for (i, e) in group_exprs.iter().enumerate() {
         let slot = column_index(e, &raw)?;
-        if raw.field(slot).data_type != schema.field(i).data_type {
+        let out_field = schema.field(i);
+        if raw.field(slot).data_type != out_field.data_type {
             return None;
         }
-        if LineageUse::Filter.field(schema, i).is_some()
-            && let Some(name) = build_scan_column(input, slot)
-        {
-            columns.insert(schema.field(i).name.clone(), name);
+        let Some(name) = build_scan_column(input, slot) else {
+            continue;
+        };
+        if out_field.column_id().is_bound() {
+            targets.insert(LineageKey::Column(out_field.column_id()), name.clone());
+        } else if LineageUse::Filter.field(schema, i).is_some() {
+            targets.insert(LineageKey::Name(out_field.name.clone()), name.clone());
+        }
+        if LineageUse::Filter.field(schema, i).is_some() {
+            columns.insert(out_field.name.clone(), name);
         }
     }
-    (!columns.is_empty()).then_some(GroupedColumns {
+    (!targets.is_empty()).then_some(GroupedColumns {
         names: columns,
+        targets,
         decimal_bounds,
     })
 }
@@ -452,7 +552,7 @@ pub(crate) fn partial_group_targets<'a>(
         .fields
         .iter()
         .take(group_exprs.len())
-        .map(|f| spec.schema.index_of(groups.names.get(&f.name)?))
+        .map(|f| spec.schema.index_of(groups.target_for_field(f)?))
         .collect();
     for (depth, (input, exprs, output)) in projections.into_iter().rev().enumerate() {
         if !safe_group_project(exprs, &input, (depth == 0).then_some(&groups)) {
@@ -487,32 +587,41 @@ pub(crate) fn keys(
     nodes: &[&PhysicalPlan],
     grouped: Option<&GroupedColumns>,
 ) -> Vec<JoinFilterSpec> {
-    let mut columns: Vec<_> = source
-        .schema()
+    let source_schema = source.schema();
+    let initial_slots: Vec<_> = source_schema
         .fields
-        .into_iter()
+        .iter()
         .enumerate()
         .map(|(i, f)| match source {
             PhysicalPlan::Scan { .. } | PhysicalPlan::Union { .. } => destination(source, i),
             _ => grouped
-                .filter(|g| g.names.contains_key(&f.name))
-                .map(|_| f.name),
+                .filter(|g| g.target_for_field(f).is_some() && g.names.contains_key(&f.name))
+                .map(|_| f.name.clone()),
         })
         .collect();
+    let mut columns = ColumnLineage::from_slots(&source_schema, initial_slots);
     let mut joins = vec![];
     for (index, node) in nodes.iter().enumerate() {
         match node {
-            PhysicalPlan::Project { input, exprs, .. } => {
+            PhysicalPlan::Project {
+                input,
+                exprs,
+                schema: proj_schema,
+            } => {
                 let schema = input.schema();
                 let bounds = grouped.filter(|_| std::ptr::eq(input.as_ref(), source));
                 if !safe_group_project(exprs, &schema, bounds) {
-                    columns = vec![None; exprs.len()];
+                    columns = ColumnLineage::empty(exprs.len());
                     continue;
                 }
-                columns = exprs
+                let next_slots = exprs
                     .iter()
-                    .map(|e| equality_column(e, &schema).and_then(|i| columns.get(i)?.clone()))
+                    .map(|e| {
+                        equality_column(e, &schema)
+                            .and_then(|i| columns.get(&schema, i).map(str::to_owned))
+                    })
                     .collect();
+                columns = ColumnLineage::from_slots(proj_schema, next_slots);
             }
             PhysicalPlan::Filter { input, predicate } => {
                 // Fusing the mark does not authorize new scan-side pruning
@@ -524,7 +633,7 @@ pub(crate) fn keys(
                         grouped.filter(|_| std::ptr::eq(input.as_ref(), source)),
                     )
                 {
-                    columns = vec![None; node.schema().len()];
+                    columns = ColumnLineage::empty(node.schema().len());
                 }
             }
             PhysicalPlan::HashJoin {
@@ -552,9 +661,9 @@ pub(crate) fn keys(
                             continue;
                         }
                         if let Some(name) =
-                            equality_column(probe, &ls).and_then(|i| columns.get(i)?.as_ref())
+                            equality_column(probe, &ls).and_then(|slot| columns.get(&ls, slot))
                         {
-                            keys.push((i, name.clone()));
+                            keys.push((i, name.to_owned()));
                         }
                     }
                     if let Some(flt) = filter {
@@ -573,9 +682,9 @@ pub(crate) fn keys(
                     for (i, (probe, _)) in on.iter().enumerate() {
                         if let Some(slot) = column_index(probe, &ls)
                             && ls.field(slot).data_type.is_integer()
-                            && let Some(Some(name)) = columns.get(slot)
+                            && let Some(name) = columns.get(&ls, slot)
                         {
-                            build_only.push((i, name.clone()));
+                            build_only.push((i, name.to_owned()));
                         }
                     }
                 }
@@ -592,7 +701,7 @@ pub(crate) fn keys(
                             goose_ir::properties::is_substitutable_eq_type(&ls.field(i).data_type)
                         })
                         .collect();
-                columns = (0..schema.len())
+                let next_slots = (0..schema.len())
                     .map(|out| {
                         let (l, r) = join_input_slots(out, ls.len(), output_projection.as_ref());
                         let probe = l.or_else(|| {
@@ -601,18 +710,19 @@ pub(crate) fn keys(
                                 .then(|| peers.iter().find(|(_, b)| *b == build).map(|(l, _)| *l))
                                 .flatten()
                         })?;
-                        columns.get(probe)?.clone()
+                        columns.get(&ls, probe).map(str::to_owned)
                     })
                     .collect();
+                columns = ColumnLineage::from_slots(schema, next_slots);
                 if matches!(
                     join_type,
                     JoinType::Full | JoinType::Right | JoinType::RightSemi
                 ) || !join_exprs_are_infallible(on, filter.as_ref(), &ls, &rs)
                 {
-                    columns.fill(None);
+                    columns.clear();
                 }
             }
-            _ => columns = vec![None; node.schema().len()],
+            _ => columns = ColumnLineage::empty(node.schema().len()),
         }
     }
     joins
@@ -760,8 +870,10 @@ pub fn sibling_column(
             _ => {
                 let groups = grouped_columns(plan, catalog)?;
                 let schema = plan.schema_ref();
-                let name = &schema.fields.get(slot)?.name;
-                return groups.names.contains_key(name).then(|| name.clone());
+                let field = schema.fields.get(slot)?;
+                return (groups.target_for_field(field).is_some()
+                    && groups.names.contains_key(&field.name))
+                .then(|| field.name.clone());
             }
         }
     }
@@ -847,8 +959,10 @@ pub fn membership_target_column(
             _ => {
                 let groups = grouped_layout(plan, HashAggMode::Single, catalog)?;
                 let schema = plan.schema_ref();
-                let name = &schema.fields.get(slot)?.name;
-                return groups.names.contains_key(name).then(|| name.clone());
+                let field = schema.fields.get(slot)?;
+                return (groups.target_for_field(field).is_some()
+                    && groups.names.contains_key(&field.name))
+                .then(|| field.name.clone());
             }
         }
     }
@@ -876,7 +990,15 @@ pub(crate) fn union_filters(
     filters
         .iter()
         .filter_map(|rf| {
-            let i = schema.index_of(&rf.column_name)?;
+            let mut matching = schema
+                .fields
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.name == rf.column_name);
+            let (i, _) = matching.next()?;
+            if matching.next().is_some() {
+                return None;
+            }
             let field = input.schema().fields.get(i)?.clone();
             if field.data_type != schema.fields[i].data_type {
                 return None;

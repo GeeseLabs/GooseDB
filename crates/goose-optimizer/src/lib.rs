@@ -452,6 +452,17 @@ impl Optimizer {
         plan: LogicalPlan,
         stats: Option<&dyn StatisticsProvider>,
     ) -> Result<(LogicalPlan, MemoStats), IrError> {
+        let (plan, memo) = self.optimize_with_stats_returning_memo(plan, stats)?;
+        Ok((plan, memo.stats()))
+    }
+
+    /// Optimize `plan` and return the populated [`PlanMemo`] so downstream physical planning
+    /// can reuse interned `PlanId`s and cached `LogicalProperties` directly.
+    pub fn optimize_with_stats_returning_memo(
+        &self,
+        plan: LogicalPlan,
+        stats: Option<&dyn StatisticsProvider>,
+    ) -> Result<(LogicalPlan, PlanMemo), IrError> {
         let checks = RuleChecks::for_input_with_mode(&plan, self.verify_each);
         let mut memo = PlanMemo::new();
         let mut noop = |_: RuleEvent<'_>| -> bool { false };
@@ -467,7 +478,7 @@ impl Optimizer {
             &mut memo,
             &mut noop,
         )?;
-        Ok((plan, memo.stats()))
+        Ok((plan, memo))
     }
 
     pub fn optimize_with_trace(&self, plan: LogicalPlan) -> Result<OptimizationResult, IrError> {
@@ -564,6 +575,7 @@ impl Optimizer {
             join_trace: join_trace.text,
             join_subsets: join_trace.subsets,
             join_scan_components: join_trace.scan_components,
+            memo,
         })
     }
 
@@ -665,6 +677,7 @@ impl Optimizer {
             join_trace: join_trace.text,
             join_subsets: join_trace.subsets,
             join_scan_components: join_trace.scan_components,
+            memo,
         })
     }
 

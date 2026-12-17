@@ -1033,6 +1033,7 @@ impl ControlPlane {
                 )
                 .map_err(ControlError::from)?;
             let final_search = opt_res.take_join_search();
+            let mut plan_memo = opt_res.take_memo();
             // Capture the sink-wrapped optimized tree before splitting TEMP sinks.
             let temp_opt_tree = logical_tree
                 .is_some()
@@ -1138,13 +1139,15 @@ impl ControlPlane {
                     guard,
                 )
             });
-            let (phys_plan, choices) =
+            let (phys_plan, choices, _) =
                 PhysicalPlanner::new_with_stats(&exec_cfg, &catalog_snapshot, Some(guard))
-                    .plan_optional_sink_with_choices(
+                    .plan_optional_sink_with_memo_and_trace(
                         &opt_plan,
                         durable_sink.as_deref(),
+                        &mut plan_memo,
                         target_workers,
                         explain_mode.is_some(),
+                        false,
                     )
                     .map_err(ControlError::from_exec)?;
             self.configure_shuffle(&mut exec_cfg)?;

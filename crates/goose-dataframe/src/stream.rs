@@ -228,9 +228,11 @@ impl SessionContext {
             plan,
             sink: None,
         };
-        let result = query.optimization_trace()?;
+        let mut result = query.optimization_trace()?;
         let summary = if analyze {
-            let (physical, catalog) = self.plan_optimized(&result.plan, false)?;
+            let mut memo = result.take_memo();
+            let (physical, catalog) =
+                self.plan_optimized_with_sink_and_memo(&result.plan, None, &mut memo, false)?;
             let estimates = goose_exec::CardinalityProfile::new(&result.plan, self);
             let (_, profile) = self.with_statement_config(state.as_deref(), None, |config| {
                 self.execute_physical_with_catalog(config, &physical, catalog)
@@ -242,27 +244,18 @@ impl SessionContext {
         Ok((result.join_subsets, summary))
     }
 
-    pub(crate) fn plan_optimized(
-        &self,
-        opt: &LogicalPlan,
-        schema_only: bool,
-    ) -> exn::Result<(PhysicalPlan, SourceCatalog), DataFrameError> {
-        self.plan_optimized_with_sink(opt, None, schema_only)
-    }
-
-    pub(crate) fn plan_optimized_with_sink(
+    pub(crate) fn plan_optimized_with_sink_and_memo(
         &self,
         opt: &LogicalPlan,
         sink: Option<&SinkSpec>,
+        memo: &mut goose_ir::memo::PlanMemo,
         schema_only: bool,
     ) -> exn::Result<(PhysicalPlan, SourceCatalog), DataFrameError> {
         let catalog = self.catalog_for_plan_tables(&opt.referenced_tables(), schema_only)?;
         let planner = PhysicalPlanner::new_with_stats(self.config(), &catalog, Some(self));
-        let physical = match sink {
-            Some(spec) => planner.plan_sink(opt, spec),
-            None => planner.plan(opt),
-        }
-        .map_err(DataFrameError::from_exec)?;
+        let (physical, _, _) = planner
+            .plan_optional_sink_with_memo_and_trace(opt, sink, memo, 1, false, false)
+            .map_err(DataFrameError::from_exec)?;
         Ok((physical, catalog))
     }
 
@@ -306,18 +299,27 @@ impl PlannedQuery<'_> {
         verbose: bool,
         format: ExplainFormat,
     ) -> exn::Result<String, DataFrameError> {
-        let (opt, trace) = if verbose {
-            let result = self.optimization_trace()?;
+        let (opt, trace, mut memo) = if verbose {
+            let mut result = self.optimization_trace()?;
             let trace = result.format_trace();
-            (result.plan, Some(trace))
+            let memo = result.take_memo();
+            (result.plan, Some(trace), memo)
         } else {
-            (self.ctx.optimize_owned_plan(self.plan.clone())?, None)
+            let (opt, memo) = self.ctx.optimize_owned_plan_with_memo(self.plan.clone())?;
+            (opt, None, memo)
         };
         let tables = opt.referenced_tables();
         let catalog = self.ctx.catalog_for_plan_tables(&tables, true)?;
-        let (physical, choices) =
+        let (physical, choices, _) =
             PhysicalPlanner::new_with_stats(self.ctx.config(), &catalog, Some(self.ctx))
-                .plan_optional_sink_with_choices(&opt, self.sink.as_ref(), 1, true)
+                .plan_optional_sink_with_memo_and_trace(
+                    &opt,
+                    self.sink.as_ref(),
+                    &mut memo,
+                    1,
+                    true,
+                    false,
+                )
                 .map_err(DataFrameError::from_exec)?;
         let pruning = physical
             .scan_pruning(&catalog)
@@ -368,10 +370,13 @@ impl PlannedQuery<'_> {
             .as_ref()
             .map(|spec| (spec.clone(), self.plan.schema()));
         self.ctx.with_statement_config(state, sink_meta, |config| {
-            let logical = self.ctx.optimize_owned_plan(self.plan)?;
-            let (phys, catalog) =
-                self.ctx
-                    .plan_optimized_with_sink(&logical, self.sink.as_ref(), false)?;
+            let (logical, mut memo) = self.ctx.optimize_owned_plan_with_memo(self.plan)?;
+            let (phys, catalog) = self.ctx.plan_optimized_with_sink_and_memo(
+                &logical,
+                self.sink.as_ref(),
+                &mut memo,
+                false,
+            )?;
             self.ctx
                 .execute_physical_with_catalog(config, &phys, catalog)
         })
@@ -381,9 +386,11 @@ impl PlannedQuery<'_> {
     pub fn execute_stream(self) -> exn::Result<RecordBatchStream, DataFrameError> {
         let _context = self.ctx.enter_context();
         self.ctx.with_execution_config(None, |config| {
-            let opt = self.ctx.optimize_owned_plan(self.plan)?;
+            let (opt, mut memo) = self.ctx.optimize_owned_plan_with_memo(self.plan)?;
             let schema = opt.schema();
-            let (physical, catalog) = self.ctx.plan_optimized(&opt, false)?;
+            let (physical, catalog) = self
+                .ctx
+                .plan_optimized_with_sink_and_memo(&opt, None, &mut memo, false)?;
             self.ctx
                 .execute_physical_stream(config, physical, schema, catalog)
         })

@@ -363,7 +363,7 @@ impl ControlPlane {
             let effective_cat = control.catalog_for_plan(session, &opt_res.plan, true)?;
             let exec_cfg = session.config().clone().with_execution_mode(mode);
             let workers = exec_cfg.planning_workers(1);
-            let finalized = session
+            let mut finalized = session
                 .optimizer()
                 .finalize_for_topology(
                     opt_res,
@@ -372,14 +372,22 @@ impl ControlPlane {
                     Some(session),
                 )
                 .map_err(ControlError::from)?;
+            let mut plan_memo = finalized.take_memo();
             let routed = finalized.plan;
             let rbo_trace = rbo_trace_to_dtos(&finalized.trace);
             let format = explain.unwrap_or_default().format;
             let render =
                 |node: ExplainNode| node.render_redacted(format, goose_io::redact_uri_in_text);
-            let (phys, choices) =
+            let (phys, choices, _) =
                 PhysicalPlanner::new_with_stats(&exec_cfg, &effective_cat, Some(session))
-                    .plan_optional_sink_with_choices(&routed, sink.as_deref(), 1, true)
+                    .plan_optional_sink_with_memo_and_trace(
+                        &routed,
+                        sink.as_deref(),
+                        &mut plan_memo,
+                        1,
+                        true,
+                        false,
+                    )
                     .map_err(ControlError::from_exec)?;
             let pruning = phys
                 .scan_pruning(&effective_cat)

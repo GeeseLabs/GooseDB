@@ -1439,14 +1439,41 @@ impl SessionContext {
         Ok(res)
     }
 
+    /// Plans a bound query and returns both the optimized logical plan and its warm
+    /// [`goose_ir::memo::PlanMemo`] for zero-copy physical planning.
+    #[doc(hidden)]
+    pub fn optimize_logical_with_memo<'a>(
+        &self,
+        plan: impl Into<StatementPlan<&'a LogicalPlan>>,
+    ) -> exn::Result<(StatementPlan<LogicalPlan>, goose_ir::memo::PlanMemo), DataFrameError> {
+        let _context = self.enter_context();
+        let plan = plan.into();
+        let sink = plan.sink.clone();
+        let mut out_memo = goose_ir::memo::PlanMemo::new();
+        let mut res = self.transform_statement(plan, |plan, _| {
+            let (opt, memo) = self.optimize_owned_plan_with_memo(plan.clone())?;
+            out_memo = memo;
+            Ok(opt)
+        })?;
+        res.sink = sink;
+        Ok((res, out_memo))
+    }
+
     pub(crate) fn optimize_owned_plan(
         &self,
         plan: LogicalPlan,
     ) -> exn::Result<LogicalPlan, DataFrameError> {
+        self.optimize_owned_plan_with_memo(plan).map(|(p, _)| p)
+    }
+
+    pub(crate) fn optimize_owned_plan_with_memo(
+        &self,
+        plan: LogicalPlan,
+    ) -> exn::Result<(LogicalPlan, goose_ir::memo::PlanMemo), DataFrameError> {
         let _context = self.enter_context();
         self.prepare_statistics(&plan)?;
         self.optimizer()
-            .optimize_with_stats(plan, Some(self))
+            .optimize_with_stats_returning_memo(plan, Some(self))
             .map_err(|e| exn::Exn::new(DataFrameError::from(e)))
     }
 
@@ -1467,8 +1494,10 @@ impl SessionContext {
         let _context = self.enter_context();
         let plan = plan.into();
         self.transform_statement(plan, |plan, sink| {
-            let optimized = self.optimize_owned_plan(plan.clone())?;
-            Ok(self.plan_optimized_with_sink(&optimized, sink, true)?.0)
+            let (optimized, mut memo) = self.optimize_owned_plan_with_memo(plan.clone())?;
+            Ok(self
+                .plan_optimized_with_sink_and_memo(&optimized, sink, &mut memo, true)?
+                .0)
         })
     }
 
@@ -1871,19 +1900,19 @@ impl SessionContext {
             plan,
             sink: sink.clone(),
         };
-        let (logical, trace) = if verbose {
+        let (logical, trace, mut memo) = if verbose {
             let mut result = query.optimization_trace()?;
             let search = result.take_join_search();
-            (result.plan, search)
+            let memo = result.take_memo();
+            (result.plan, search, memo)
         } else {
-            (
-                self.optimize_owned_plan(query.plan.clone())?,
-                Default::default(),
-            )
+            let (opt, memo) = self.optimize_owned_plan_with_memo(query.plan.clone())?;
+            (opt, Default::default(), memo)
         };
         let plan = query.plan;
         let sink_meta = sink.as_ref().map(|spec| (spec.clone(), plan.schema()));
-        let (phys, catalog) = self.plan_optimized_with_sink(&logical, sink.as_ref(), false)?;
+        let (phys, catalog) =
+            self.plan_optimized_with_sink_and_memo(&logical, sink.as_ref(), &mut memo, false)?;
         let estimates =
             goose_exec::CardinalityProfile::new_with_sink(&logical, sink.is_some(), self);
         let pruning = phys
