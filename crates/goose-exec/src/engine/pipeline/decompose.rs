@@ -50,7 +50,7 @@ pub fn decompose_pipeline<'plan>(
     ctx: &ExecutionContext<'_>,
     runtime_filters: Vec<RuntimeFilter>,
 ) -> exn::Result<(PipelineSource<'plan>, Vec<StreamStep>), ExecError> {
-    decompose_for_sink(plan, ctx, runtime_filters, None)
+    decompose_for_sink(plan, ctx, runtime_filters, None, false)
 }
 
 pub(super) fn decompose_for_sink<'plan>(
@@ -58,6 +58,7 @@ pub(super) fn decompose_for_sink<'plan>(
     ctx: &ExecutionContext<'_>,
     mut runtime_filters: Vec<RuntimeFilter>,
     rank: Option<Rank<'_>>,
+    table_sink: bool,
 ) -> exn::Result<(PipelineSource<'plan>, Vec<StreamStep>), ExecError> {
     let mut plan = plan;
     let mut rev_nodes: Vec<&PhysicalPlan> = Vec::new();
@@ -476,6 +477,22 @@ pub(super) fn decompose_for_sink<'plan>(
         if let Some(step) = step {
             steps.insert(0, step);
         }
+        return Ok((source, steps));
+    }
+    // A table sink consumes the sort exactly once, including through projections.
+    if table_sink && matches!(plan, PhysicalPlan::Sort { .. }) && runtime_filters.is_empty() {
+        let root = crate::engine::RootBatches::open(plan, ctx, &mut None)?;
+        let profile = root.profile;
+        let source = PipelineSource::Materialized {
+            batches: root.rows,
+            schema: plan.schema(),
+            metrics: root.sort_metrics.expect("sort metrics"),
+            preserved_metrics: None,
+            profile_kind: profile.kind,
+            rf_meta: profile.rf_meta,
+            name: profile.operator,
+            children_profiles: profile.children,
+        };
         return Ok((source, steps));
     }
     let source = build_pipeline_source(

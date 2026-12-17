@@ -543,6 +543,8 @@ pub(in crate::engine) fn run_decomposed_pipeline_in_stage(
             sinks
         }
         DriverSourcePlan::Materialized(batches, schema) => {
+            let sort_sink = matches!(sink_kind, PipelineSinkKind::TableSink { .. })
+                && matches!(source_profile.kind, crate::engine::Kind::Sort);
             let count = num_drivers.min(batches.num_batches()).max(1);
             let ranges = if ordered
                 && !has_limit
@@ -565,21 +567,31 @@ pub(in crate::engine) fn run_decomposed_pipeline_in_stage(
                 |state| {
                     let read = Instant::now();
                     let Some((mut batch, _charge)) = ranges[state.cursor]
-                        .next_charged_batch_checking(None, "Pipeline replay", &|| {
-                            ctx.check_cancelled()
-                        })?
+                        .next_charged_batch_checking(
+                            if sort_sink {
+                                ctx.memory_pool.clone()
+                            } else {
+                                None
+                            },
+                            "Pipeline replay",
+                            &|| ctx.check_cancelled(),
+                        )?
                     else {
                         return Ok(false);
                     };
-                    source_metrics.add_wall_ns(read.elapsed().as_nanos() as u64);
+                    if !sort_sink {
+                        source_metrics.add_wall_ns(read.elapsed().as_nanos() as u64);
+                    }
                     if batch.columns.len() == schema.len()
                         && batch.schema.as_ref() != schema.as_ref()
                     {
                         batch.schema = Arc::clone(&schema);
                     }
-                    source_metrics.add_morsels(1);
-                    source_metrics.add_rows_out(batch.active_rows() as u64);
-                    source_metrics.add_batches_out(1);
+                    if !sort_sink {
+                        source_metrics.add_morsels(1);
+                        source_metrics.add_rows_out(batch.active_rows() as u64);
+                        source_metrics.add_batches_out(1);
+                    }
                     apply_steps_and_feed(
                         batch,
                         &steps,

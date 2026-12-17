@@ -211,11 +211,18 @@ pub fn run_pipeline_with_filters(
         }),
         _ => None,
     };
-    let (source, steps) = decompose_for_sink(plan, ctx, filters, rank)?;
+    let (source, steps) = decompose_for_sink(
+        plan,
+        ctx,
+        filters,
+        rank,
+        matches!(sink_kind, PipelineSinkKind::TableSink { .. }),
+    )?;
     let ordered = plan.produces_ordered_rows()
         && matches!(
             sink_kind,
             PipelineSinkKind::Collect
+                | PipelineSinkKind::TableSink { .. }
                 | PipelineSinkKind::Branch { .. }
                 | PipelineSinkKind::Pull(_)
                 | PipelineSinkKind::WindowInput(..)

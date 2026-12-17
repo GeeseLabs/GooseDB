@@ -62,6 +62,24 @@ impl SpillFileReader for RangeReader {
         self.end.0 + usize::from(self.end.1 > 0) - self.start.0
     }
 
+    fn read_working_bytes(&self, idx: usize) -> Option<usize> {
+        self.source.read_working_bytes(self.start.0 + idx)
+    }
+
+    fn batch_rows(&self, idx: usize) -> Option<usize> {
+        let absolute = self.start.0 + idx;
+        let end = if absolute == self.end.0 {
+            self.end.1
+        } else {
+            self.source.batch_rows(absolute)?
+        };
+        end.checked_sub(if absolute == self.start.0 {
+            self.start.1
+        } else {
+            0
+        })
+    }
+
     fn decoded_batch_bytes(&self, idx: usize) -> Option<usize> {
         self.source.decoded_batch_bytes(self.start.0 + idx)
     }
