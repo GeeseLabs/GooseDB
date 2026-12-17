@@ -63,6 +63,8 @@ pub(crate) fn memory_limit(limit: Option<usize>) -> String {
     limit.map_or_else(|| "unlimited".to_owned(), |n| bytes(n as u64))
 }
 
+pub const DEFAULT_AGENT_MAX_ROWS: usize = 50;
+
 #[derive(Clone)]
 pub struct RenderOptions {
     pub(crate) no_sql: bool,
@@ -70,6 +72,8 @@ pub struct RenderOptions {
     pub(crate) evidence_out: Option<std::path::PathBuf>,
     pub(crate) profile_export: Option<std::path::PathBuf>,
     pub format: OutputFormat,
+    pub agent_mode: bool,
+    pub agent_table: bool,
     pub(crate) max_rows: usize,
     pub max_width: usize,
     pub headers: bool,
@@ -113,6 +117,8 @@ impl RenderOptions {
             profile_export: None,
             no_sql: false,
             format,
+            agent_mode: false,
+            agent_table: false,
             max_rows: 0,
             max_width: 0,
             headers: true,
@@ -922,6 +928,139 @@ pub struct QueryOutput {
 pub(crate) const AGENT_MAX_VALUE_CHARS: usize = 512;
 pub(crate) const AGENT_MAX_PAYLOAD_BYTES: usize = 256 * 1024;
 
+fn agent_type_label(data_type: &str) -> &str {
+    match data_type {
+        "UTF8" => "VARCHAR",
+        other => other,
+    }
+}
+
+fn clip_agent_cell_text(text: &str) -> (std::borrow::Cow<'_, str>, bool) {
+    let total = text.chars().count();
+    if total > AGENT_MAX_VALUE_CHARS {
+        let prefix: String = text.chars().take(AGENT_MAX_VALUE_CHARS).collect();
+        (
+            std::borrow::Cow::Owned(format!("{prefix}...[truncated, {total} chars]")),
+            true,
+        )
+    } else {
+        (std::borrow::Cow::Borrowed(text), false)
+    }
+}
+
+/// Renders compact typed-header Markdown tables without Unicode borders or padding, plus an
+/// explicit machine-readable truncation footer when rows or cells are truncated.
+pub fn render_agent_markdown(
+    out: &mut dyn Write,
+    schema: &Schema,
+    batches: &[RowVector],
+    options: &RenderOptions,
+) -> io::Result<(usize, usize)> {
+    let total: usize = batches.iter().map(RowVector::active_rows).sum();
+    if schema.fields.is_empty() {
+        return Ok((0, total));
+    }
+    let limit = if options.max_rows == 0 {
+        usize::MAX
+    } else {
+        options.max_rows
+    };
+    if options.headers {
+        for field in &schema.fields {
+            let data_type = goose_control::catalog::format_data_type(&field.data_type);
+            let label = format!("{}:{}", field.name, agent_type_label(&data_type));
+            write!(out, "| {} ", display_text(&label, true))?;
+        }
+        out.write_all(b"|\n")?;
+        for _ in &schema.fields {
+            out.write_all(b"| --- ")?;
+        }
+        out.write_all(b"|\n")?;
+    }
+    let null = options.human_null();
+    let mut scratch = String::new();
+    let mut shown = 0usize;
+    let mut any_cell_clipped = false;
+    'batches: for batch in batches {
+        for row in rows(batch) {
+            if shown >= limit {
+                break 'batches;
+            }
+            for col in &batch.columns {
+                let raw = cell_text(cell(col, row), &mut scratch, null);
+                let (bounded, clipped_cell) = clip_agent_cell_text(raw);
+                any_cell_clipped |= clipped_cell;
+                write!(out, "| {} ", display_text(&bounded, true))?;
+            }
+            out.write_all(b"|\n")?;
+            shown += 1;
+        }
+    }
+    if shown < total {
+        let more_rows = total - shown;
+        let cell_note = if any_cell_clipped {
+            " cells_clipped=true"
+        } else {
+            ""
+        };
+        writeln!(
+            out,
+            "[truncated: shown={shown} total={total} more_rows={more_rows}{cell_note}; pass --max-rows 0 or add LIMIT/OFFSET to inspect more]"
+        )?;
+    } else if any_cell_clipped {
+        writeln!(
+            out,
+            "[truncated: cell values clipped at {AGENT_MAX_VALUE_CHARS} chars; use --format jsonl or --evidence-out for full values]"
+        )?;
+    }
+    Ok((shown, total))
+}
+
+fn sum_profile_scanned_rows(node: &ProfileNodeDto) -> u64 {
+    if node.children.is_empty() {
+        node.metrics.rows_out
+    } else {
+        node.children.iter().map(sum_profile_scanned_rows).sum()
+    }
+}
+
+fn sum_profile_spilled_bytes(node: &ProfileNodeDto) -> u64 {
+    node.metrics.spilled_bytes
+        + node
+            .children
+            .iter()
+            .map(sum_profile_spilled_bytes)
+            .sum::<u64>()
+}
+
+fn write_agent_cost_summary(
+    res: &QueryOutput,
+    shown_rows: usize,
+    total_rows: usize,
+    err: &mut dyn Write,
+) -> io::Result<()> {
+    let scanned_rows = res
+        .profile
+        .as_ref()
+        .map_or(total_rows as u64, sum_profile_scanned_rows);
+    let spilled_bytes = res.profile.as_ref().map_or(0, sum_profile_spilled_bytes);
+    write!(err, "[goose] elapsed={:.1}ms ", res.wall_ms)?;
+    if shown_rows < total_rows {
+        write!(err, "rows={shown_rows}/{total_rows}")?;
+    } else {
+        write!(err, "rows={total_rows}")?;
+    }
+    write!(
+        err,
+        " scanned_rows={scanned_rows} scanned_bytes={}",
+        bytes(res.bytes_scanned)
+    )?;
+    if spilled_bytes > 0 {
+        write!(err, " spilled_bytes={}", bytes(spilled_bytes))?;
+    }
+    writeln!(err)
+}
+
 pub(crate) fn truncate_agent_value(value: serde_json::Value) -> (serde_json::Value, bool) {
     match value {
         serde_json::Value::String(s) => {
@@ -1043,6 +1182,11 @@ pub fn render_sql_output(
         && options.format != OutputFormat::Agent
     {
         writeln!(out, "{explain_txt}")?;
+        if options.agent_mode {
+            out.flush()?;
+            write_agent_cost_summary(res, res.total_rows, res.total_rows, err)?;
+            err.flush()?;
+        }
         return Ok(());
     }
 
@@ -1056,68 +1200,90 @@ pub fn render_sql_output(
         &res.batches
     };
     let format = options.format;
-    match format {
-        OutputFormat::Box | OutputFormat::Table | OutputFormat::Markdown | OutputFormat::Line => {
-            let result = HumanRows::from_batches(batches, options.max_rows);
-            let columns: Vec<_> = res
-                .schema
-                .fields
-                .iter()
-                .map(|field| {
-                    let data_type = goose_control::catalog::format_data_type(&field.data_type);
-                    OutputColumn::new(&field.name, &data_type)
-                })
-                .collect();
-            render_human(out, &columns, &result, options, Some(res.wall_ms))?;
-        }
-        OutputFormat::Csv | OutputFormat::Tsv => {
-            print_delimited(out, &res.schema, batches, options)?
-        }
-        OutputFormat::Jsonl => print_jsonl(out, &res.schema, batches)?,
-        OutputFormat::Agent => {
-            let limit = if options.max_rows == 0 {
-                100
-            } else {
-                options.max_rows
-            };
-            let (_, raw_rows, count, mut truncated) =
-                goose_control::batches_to_json_rows(&res.schema, batches, limit);
-            let (rows, payload_truncated) = bound_agent_rows(raw_rows, AGENT_MAX_PAYLOAD_BYTES);
-            truncated |= payload_truncated;
-            let mut envelope = res.metadata(count, rows.len(), truncated);
-            envelope["rows"] = rows.into();
-            if options.drafts.is_some() && !res.schema.fields.is_empty() {
-                envelope["summary"]["scratch_id"] = json!(res.query_id);
+    let (shown_rows, total_rows) = if options.agent_table {
+        render_agent_markdown(out, &res.schema, batches, options)?
+    } else {
+        match format {
+            OutputFormat::Box
+            | OutputFormat::Table
+            | OutputFormat::Markdown
+            | OutputFormat::Line => {
+                let result = HumanRows::from_batches(batches, options.max_rows);
+                let columns: Vec<_> = res
+                    .schema
+                    .fields
+                    .iter()
+                    .map(|field| {
+                        let data_type = goose_control::catalog::format_data_type(&field.data_type);
+                        OutputColumn::new(&field.name, &data_type)
+                    })
+                    .collect();
+                render_human(out, &columns, &result, options, Some(res.wall_ms))?;
+                (result.shown(), result.total)
             }
-            if let Some(text) = &res.explain_text {
-                envelope["explain"] = json!(text);
+            OutputFormat::Csv | OutputFormat::Tsv => {
+                print_delimited(out, &res.schema, batches, options)?;
+                let count = batches.iter().map(RowVector::active_rows).sum();
+                (count, count)
             }
-            serde_json::to_writer(&mut *out, &envelope)?;
-            writeln!(out)?;
-        }
-        OutputFormat::Json => {
-            let (cols, rows, total_rows, _) =
-                goose_control::batches_to_json_rows(&res.schema, batches, usize::MAX);
-            let encode_report = res
-                .sink_summary
-                .as_ref()
-                .and_then(|s| s.aggregated_encode_report(res.wall_ms));
-            let mut response = json!({
-                "query_id": res.query_id,
-                "routing_mode": res.routing_mode,
-                "wall_ms": res.wall_ms,
-                "total_rows": total_rows,
-                "columns": cols,
-                "rows": rows,
-                "sink_summary": res.sink_summary,
-                "encode_report": encode_report,
-                "profile": if show_profile { serde_json::to_value(&res.profile).ok() } else { None },
-            });
-            if let Some(id) = crate::profile::capture_id() {
-                response["capture_id"] = id.into();
+            OutputFormat::Jsonl => {
+                print_jsonl(out, &res.schema, batches)?;
+                let count = batches.iter().map(RowVector::active_rows).sum();
+                (count, count)
             }
-            writeln!(out, "{}", serde_json::to_string_pretty(&response)?)?;
+            OutputFormat::Agent => {
+                let limit = if options.max_rows == 0 {
+                    100
+                } else {
+                    options.max_rows
+                };
+                let (_, raw_rows, count, mut truncated) =
+                    goose_control::batches_to_json_rows(&res.schema, batches, limit);
+                let (rows, payload_truncated) = bound_agent_rows(raw_rows, AGENT_MAX_PAYLOAD_BYTES);
+                truncated |= payload_truncated;
+                let returned = rows.len();
+                let mut envelope = res.metadata(count, returned, truncated);
+                envelope["rows"] = rows.into();
+                if options.drafts.is_some() && !res.schema.fields.is_empty() {
+                    envelope["summary"]["scratch_id"] = json!(res.query_id);
+                }
+                if let Some(text) = &res.explain_text {
+                    envelope["explain"] = json!(text);
+                }
+                serde_json::to_writer(&mut *out, &envelope)?;
+                writeln!(out)?;
+                (returned, count)
+            }
+            OutputFormat::Json => {
+                let (cols, rows, total_rows, _) =
+                    goose_control::batches_to_json_rows(&res.schema, batches, usize::MAX);
+                let encode_report = res
+                    .sink_summary
+                    .as_ref()
+                    .and_then(|s| s.aggregated_encode_report(res.wall_ms));
+                let mut response = json!({
+                    "query_id": res.query_id,
+                    "routing_mode": res.routing_mode,
+                    "wall_ms": res.wall_ms,
+                    "total_rows": total_rows,
+                    "columns": cols,
+                    "rows": rows,
+                    "sink_summary": res.sink_summary,
+                    "encode_report": encode_report,
+                    "profile": if show_profile { serde_json::to_value(&res.profile).ok() } else { None },
+                });
+                if let Some(id) = crate::profile::capture_id() {
+                    response["capture_id"] = id.into();
+                }
+                writeln!(out, "{}", serde_json::to_string_pretty(&response)?)?;
+                (total_rows, total_rows)
+            }
         }
+    };
+
+    if options.agent_mode {
+        out.flush()?;
+        write_agent_cost_summary(res, shown_rows, total_rows, err)?;
     }
 
     // With no default catalog SHOW TABLES returns table kinds. A mounted default

@@ -219,7 +219,43 @@ pub(super) fn resolve_path(value: &str) -> PathBuf {
     PathBuf::from(value)
 }
 
+fn single_quoted_path_literal(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    let inner = trimmed.strip_prefix('\'')?.strip_suffix('\'')?;
+    if inner.is_empty() {
+        return None;
+    }
+    let mut chars = inner.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\'' {
+            chars.next_if_eq(&'\'')?;
+        }
+    }
+    Some(trimmed.to_owned())
+}
+
+fn is_local_data_file(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.contains(['"', '\'']) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let has_data_ext = [
+        ".parquet", ".csv", ".tsv", ".json", ".jsonl", ".ndjson", ".goose",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext));
+    has_data_ext && std::path::Path::new(trimmed).is_file()
+}
+
 pub(crate) fn quote_table(value: &str) -> exn::Result<String, CliError> {
+    if let Some(literal) = single_quoted_path_literal(value) {
+        return Ok(literal);
+    }
+    if is_local_data_file(value) {
+        let escaped = value.trim().replace('\'', "''");
+        return Ok(format!("'{escaped}'"));
+    }
     let invalid =
         || CliError::invalid_arg("Expected a table name with nonempty identifier segments");
     let mut parts = Vec::new();

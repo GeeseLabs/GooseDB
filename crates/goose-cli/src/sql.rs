@@ -165,6 +165,15 @@ pub(crate) async fn run(args: SqlArgs) -> exn::Result<(), CliError> {
     }
     let mut mode =
         repl::ReplSettings::new(settings.format, args.explain, args.profile, interactive);
+    mode.render.agent_mode = settings.agent_mode;
+    mode.render.agent_table = settings.agent_table;
+    if let Some(max_rows) = settings.max_rows {
+        mode.render.max_rows = max_rows;
+    } else if settings.agent_table
+        || (settings.agent_mode && settings.format != crate::cli::OutputFormat::Agent)
+    {
+        mode.render.max_rows = crate::output::DEFAULT_AGENT_MAX_ROWS;
+    }
     if let Some(path) = &args.export {
         crate::profile::export::validate_html_path(path).map_err(CliError::invalid_arg)?;
     }

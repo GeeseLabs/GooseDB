@@ -35,6 +35,7 @@ fn command(home: &Path) -> Command {
         .env_remove("GOOSE_ENDPOINT")
         .env_remove("GOOSE_TOKEN")
         .env_remove("GOOSE_WAREHOUSE");
+    crate::common::clear_agent_env(&mut cmd);
     cmd
 }
 

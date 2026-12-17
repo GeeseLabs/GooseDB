@@ -26,6 +26,7 @@ fn goose() -> Command {
         .env_remove("GOOSE_WAREHOUSE")
         .env_remove("GOOSE_SERVER_CONFIG")
         .env_remove("GOOSE_ALLOW_LOCAL_PATHS");
+    crate::common::clear_agent_env(&mut cmd);
     cmd
 }
 

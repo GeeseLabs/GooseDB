@@ -21,6 +21,24 @@ use std::process::Command;
 use std::process::Stdio;
 use std::time::Duration;
 
+pub fn clear_agent_env(cmd: &mut Command) {
+    cmd.env_remove("GOOSE_AGENT_MODE");
+    for var in [
+        "AI_AGENT",
+        "CLAUDECODE",
+        "CLAUDE_CODE",
+        "CODEX_CI",
+        "CODEX_SANDBOX",
+        "CURSOR_AGENT",
+        "ANTIGRAVITY_AGENT",
+        "WINDSURF_AGENT",
+        "OPENCODE",
+        "AIDER",
+    ] {
+        cmd.env_remove(var);
+    }
+}
+
 pub struct CliFixture(pub PathBuf);
 impl CliFixture {
     pub fn new() -> Self {
