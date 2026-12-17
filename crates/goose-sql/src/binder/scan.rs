@@ -218,7 +218,10 @@ impl SqlBinder<'_> {
         for expr in array_exprs {
             let expr = self.bind_expr(expr, &scope)?;
             reject_unnest(&expr, "UNNEST arguments")?;
-            if expr.contains_aggregate() || expr.contains_window() || expr.contains_grouping() {
+            if self.contains_aggregate(&expr)
+                || self.contains_window(&expr)
+                || self.contains_grouping(&expr)
+            {
                 exn::bail!(SqlError::invalid_sql(
                     "UNNEST arguments cannot use aggregate, window or grouping functions"
                 ));
@@ -261,9 +264,9 @@ impl SqlBinder<'_> {
         if let Some(on) = &predicate {
             reject_unnest(on, "JOIN ON")?;
             if !matches!(on.get_type(), DataType::Boolean | DataType::Null)
-                || on.contains_window()
-                || on.contains_grouping()
-                || on.contains_aggregate()
+                || self.contains_window(on)
+                || self.contains_grouping(on)
+                || self.contains_aggregate(on)
             {
                 exn::bail!(SqlError::invalid_sql(
                     "UNNEST join condition requires a scalar boolean"
@@ -439,7 +442,6 @@ impl SqlBinder<'_> {
             order_by: Vec::new(),
             filter: None,
             frame: None,
-            output_name: ordinal.name.clone(),
             data_type: DataType::Int64,
         };
         let numbered = LogicalPlan::Window {

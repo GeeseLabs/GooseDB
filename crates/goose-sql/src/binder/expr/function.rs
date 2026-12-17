@@ -121,6 +121,9 @@ impl SqlBinder<'_> {
             let mut args = self.lower_fn_args(args_list, scope, aliases)?;
             let expr = args.remove(0);
             goose_function::check::validate_try_operand(&expr).map_err(SqlError::from_function)?;
+            if self.specials.borrow().untyped_contains_special(&expr) {
+                exn::bail!(SqlError::invalid_sql("TRY requires a scalar expression"));
+            }
             return Ok(UntypedExpr::Try(Box::new(expr)));
         }
 
@@ -130,9 +133,22 @@ impl SqlBinder<'_> {
                     "GROUPING requires 1 through 63 unmodified arguments"
                 ));
             }
-            return Ok(UntypedExpr::Grouping(
-                self.lower_fn_args(args_list, scope, aliases)?,
-            ));
+            let untyped_args = self.lower_fn_args(args_list, scope, aliases)?;
+            let schema = self.schema_with_specials(&scope.schema());
+            let mut typed = Vec::with_capacity(untyped_args.len());
+            for arg in untyped_args {
+                typed.push(
+                    goose_function::type_check(arg, &schema).map_err(SqlError::from_function)?,
+                );
+            }
+            let display = super::SelectSpecials::grouping_display_name(&typed);
+            let id = goose_ir::next_column_id();
+            self.specials.borrow_mut().groupings.insert(id, typed);
+            return Ok(UntypedExpr::Column {
+                id,
+                qualifier: None,
+                name: display,
+            });
         }
         if count_if {
             return self.lower_count_if(func, (args_list, distinct), (scope, aliases));
@@ -143,6 +159,7 @@ impl SqlBinder<'_> {
                 &fname,
                 (args_list, distinct),
                 over,
+                None,
                 (scope, aliases),
             );
         }
@@ -176,7 +193,8 @@ impl SqlBinder<'_> {
             exn::bail!(SqlError::invalid_sql("COUNT_IF does not accept DISTINCT"));
         }
         let predicate = Self::locate_operand(self.lower_expr(arg, scope, aliases)?, arg);
-        let checked = goose_function::type_check(predicate.clone(), &scope.schema())
+        let schema = self.schema_with_specials(&scope.schema());
+        let checked = goose_function::type_check(predicate.clone(), &schema)
             .map_err(SqlError::from_function)?;
         let found = checked.get_type();
         if !matches!(found, DataType::Boolean | DataType::Null) {
@@ -187,40 +205,37 @@ impl SqlBinder<'_> {
                 .with_span(arg.span)
             );
         }
+        if self.specials.borrow().untyped_contains_special(&predicate) {
+            exn::bail!(SqlError::invalid_sql(
+                "FILTER expects a Boolean predicate without aggregate, window, or GROUPING functions"
+            ));
+        }
         let star = [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)];
-        let mut count = match &func.over {
-            Some(over) => {
-                self.lower_window_function(func, "COUNT", (&star, false), over, (scope, aliases))?
-            }
-            None => self.lower_aggregate_function(
+        if let Some(over) = &func.over {
+            return self.lower_window_function(
                 func,
                 "COUNT",
-                AggFunc::Count,
                 (&star, false),
+                over,
+                Some((predicate, checked.is_infallible())),
                 (scope, aliases),
-            )?,
+            );
+        }
+        let mut count = self.lower_aggregate_function(
+            func,
+            "COUNT",
+            AggFunc::Count,
+            (&star, false),
+            (scope, aliases),
+        )?;
+        let UntypedExpr::Aggregate { filter, .. } = &mut count else {
+            unreachable!("COUNT lowers to an aggregate");
         };
-        let filter = match &mut count {
-            UntypedExpr::Aggregate { filter, .. } => filter,
-            UntypedExpr::WindowFunction(window) => &mut window.filter,
-            _ => unreachable!("COUNT lowers to an aggregate or a window function"),
-        };
-        *filter = Some(Box::new(match filter.take() {
-            None => predicate,
-            // Keep simple predicates eligible for the ordinary conjunction fast path.
-            Some(narrowed) if checked.is_infallible() => UntypedExpr::BinaryExpr {
-                left: narrowed,
-                op: BinaryOp::And,
-                right: Box::new(predicate),
-            },
-            // FILTER accepts only TRUE. AND would still evaluate its right side
-            // on NULL, including arguments that can fail on the excluded rows.
-            Some(narrowed) => UntypedExpr::Case {
-                operand: None,
-                when_then: vec![(*narrowed, predicate)],
-                else_expr: Some(Box::new(UntypedExpr::Literal(ScalarValue::Boolean(false)))),
-            },
-        }));
+        *filter = Some(Box::new(combine_count_if_filter(
+            filter.take(),
+            predicate,
+            checked.is_infallible(),
+        )));
         Ok(count)
     }
 
@@ -230,6 +245,7 @@ impl SqlBinder<'_> {
         fname: &str,
         (args_list, distinct): (&[FunctionArg], bool),
         over: &ast::WindowType,
+        extra_filter: Option<(UntypedExpr, bool)>,
         (scope, aliases): (&BindScope, &SelectAliases),
     ) -> exn::Result<UntypedExpr, SqlError> {
         if distinct {
@@ -277,11 +293,16 @@ impl SqlBinder<'_> {
             .as_ref()
             .map(|frame| bind_window_frame(self, frame))
             .transpose()?;
-        let filter = func
+        let mut filter = func
             .filter
             .as_ref()
             .map(|p| self.lower_expr(p, scope, aliases).map(Box::new))
             .transpose()?;
+        if let Some((predicate, infallible)) = extra_filter {
+            filter = Some(Box::new(combine_count_if_filter(
+                filter, predicate, infallible,
+            )));
+        }
         let w = UntypedWindowExpr {
             func: kind,
             args,
@@ -289,19 +310,42 @@ impl SqlBinder<'_> {
             order_by,
             frame,
             filter,
-            output_name: func.window_name.clone(),
         };
-        if w.args
-            .iter()
-            .chain(&w.partition_by)
-            .chain(w.order_by.iter().map(|s| &s.expr))
-            .any(untyped_contains_window)
         {
-            exn::bail!(SqlError::invalid_sql(
-                "Nested window functions are not supported"
-            ));
+            let specials = self.specials.borrow();
+            if w.args
+                .iter()
+                .chain(&w.partition_by)
+                .chain(w.order_by.iter().map(|s| &s.expr))
+                .any(|e| specials.untyped_contains_window(e))
+            {
+                exn::bail!(SqlError::invalid_sql(
+                    "Nested window functions are not supported"
+                ));
+            }
+            if w.filter
+                .as_deref()
+                .is_some_and(|e| specials.untyped_contains_special(e))
+            {
+                exn::bail!(SqlError::invalid_sql(
+                    "FILTER expects a Boolean predicate without aggregate, window, or GROUPING functions"
+                ));
+            }
         }
-        Ok(UntypedExpr::WindowFunction(Box::new(w)))
+        let schema = self.schema_with_specials(&scope.schema());
+        let typed =
+            goose_function::type_check_window(w, &schema).map_err(SqlError::from_function)?;
+        let wid = goose_ir::next_column_id();
+        let display = func.window_name.clone();
+        self.specials
+            .borrow_mut()
+            .windows
+            .insert(wid, (display.clone(), typed));
+        Ok(UntypedExpr::Column {
+            id: wid,
+            qualifier: None,
+            name: display,
+        })
     }
 
     fn lower_aggregate_function(
@@ -374,6 +418,25 @@ impl SqlBinder<'_> {
                     asc: !matches!(key.options.sort, Some(ast::OrderBySort::Desc)),
                     nulls_first: key.options.nulls_first.unwrap_or(false),
                 });
+            }
+        }
+        {
+            let specials = self.specials.borrow();
+            if order_by
+                .iter()
+                .any(|s| specials.untyped_contains_special(&s.expr))
+            {
+                exn::bail!(SqlError::invalid_sql(
+                    "Aggregate ORDER BY cannot contain aggregates or windows"
+                ));
+            }
+            if filter
+                .as_deref()
+                .is_some_and(|e| specials.untyped_contains_special(e))
+            {
+                exn::bail!(SqlError::invalid_sql(
+                    "FILTER expects a Boolean predicate without aggregate, window, or GROUPING functions"
+                ));
             }
         }
         Ok(UntypedExpr::Aggregate {
@@ -717,8 +780,27 @@ fn suggest_sql_function(name: &str) -> Option<&'static str> {
     crate::binder::scope::suggest_name(name, scalar.chain(EXTRA_SQL_FUNCTIONS.iter().copied()))
 }
 
-fn untyped_contains_window(expr: &UntypedExpr) -> bool {
-    expr.any_expr(&mut |e| matches!(e, UntypedExpr::WindowFunction(_)))
+fn combine_count_if_filter(
+    existing: Option<Box<UntypedExpr>>,
+    predicate: UntypedExpr,
+    infallible: bool,
+) -> UntypedExpr {
+    match existing {
+        None => predicate,
+        // Keep simple predicates eligible for the ordinary conjunction fast path.
+        Some(narrowed) if infallible => UntypedExpr::BinaryExpr {
+            left: narrowed,
+            op: BinaryOp::And,
+            right: Box::new(predicate),
+        },
+        // FILTER accepts only TRUE. AND would still evaluate its right side
+        // on NULL, including arguments that can fail on the excluded rows.
+        Some(narrowed) => UntypedExpr::Case {
+            operand: None,
+            when_then: vec![(*narrowed, predicate)],
+            else_expr: Some(Box::new(UntypedExpr::Literal(ScalarValue::Boolean(false)))),
+        },
+    }
 }
 
 fn bind_window_frame(

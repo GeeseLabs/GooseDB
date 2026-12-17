@@ -325,6 +325,7 @@ pub enum SqlStatement {
 pub struct SqlBinder<'a> {
     provider: &'a dyn SchemaProvider,
     named_windows: std::collections::HashMap<String, crate::syntax::ast::WindowSpec>,
+    specials: std::cell::RefCell<expr::SelectSpecials>,
     ctes: Vec<query::CteScope>,
     alias_counter: std::rc::Rc<std::cell::Cell<usize>>,
     outer_scopes: Vec<BindScope>,
@@ -339,6 +340,7 @@ impl<'a> SqlBinder<'a> {
         Self {
             provider,
             named_windows: Default::default(),
+            specials: Default::default(),
             ctes: Vec::new(),
             alias_counter: std::rc::Rc::new(std::cell::Cell::new(0)),
             outer_scopes: Vec::new(),
@@ -353,6 +355,7 @@ impl<'a> SqlBinder<'a> {
         Self {
             provider: self.provider,
             named_windows: Default::default(),
+            specials: Default::default(),
             ctes: self.ctes.clone(),
             alias_counter: std::rc::Rc::clone(&self.alias_counter),
             outer_scopes: self.outer_scopes.clone(),

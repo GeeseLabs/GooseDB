@@ -395,8 +395,12 @@ pub fn execute(
             ));
         }
         let eval_schema = Arc::new(Schema::new(eval_fields));
+        let win_names: Vec<String> = (0..spec.window_exprs.len())
+            .map(|i| format!("__rollup_rank_prefix_{i}"))
+            .collect();
         let win_out_schema = goose_ir::WindowExpr::stage_schema(
             &spec.window_exprs,
+            &win_names,
             Some(spec.partition_limit),
             &eval_schema,
         )

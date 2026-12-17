@@ -64,8 +64,7 @@ fn try_merge_projects(
                 Expr::ScalarSubquery(_)
                 | Expr::Exists { .. }
                 | Expr::InSubquery { .. }
-                | Expr::OuterColumn { .. }
-                | Expr::WindowFunction(_) => {
+                | Expr::OuterColumn { .. } => {
                     ok = false;
                     return true;
                 }

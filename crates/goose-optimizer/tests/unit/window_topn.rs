@@ -80,10 +80,9 @@ fn narrowing_rank_cast_needs_a_proven_bound() {
             order_by: vec![],
             frame: None,
             filter: None,
-            output_name: "r".into(),
             data_type: DataType::Int64,
         }];
-        let schema = WindowExpr::stage_schema(&window_exprs, None, &input.schema())
+        let schema = WindowExpr::stage_schema(&window_exprs, &["r"], None, &input.schema())
             .unwrap()
             .with_global_ids();
         let rank_col = col_ref(schema.field(1));

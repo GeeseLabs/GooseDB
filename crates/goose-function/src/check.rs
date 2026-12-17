@@ -100,8 +100,6 @@ pub fn validate_try_operand(expr: &UntypedExpr) -> exn::Result<(), FunctionError
         matches!(
             node,
             UntypedExpr::Aggregate { .. }
-                | UntypedExpr::WindowFunction(_)
-                | UntypedExpr::Grouping(_)
                 | UntypedExpr::ScalarFunction {
                     func: ScalarFunc::Unnest,
                     ..
@@ -118,6 +116,83 @@ pub fn validate_try_operand(expr: &UntypedExpr) -> exn::Result<(), FunctionError
     Ok(())
 }
 
+/// Type-checks a phase-1 [`goose_ir::UntypedWindowExpr`] against `schema`, returning a fully-typed
+/// [`WindowExpr`] with explicit casts and resolved `data_type`.
+pub fn type_check_window(
+    mut w: goose_ir::UntypedWindowExpr,
+    schema: &Schema,
+) -> exn::Result<WindowExpr, FunctionError> {
+    let reg = FuncRegistry::get();
+    let mut args = Vec::with_capacity(w.args.len());
+    for a in std::mem::take(&mut w.args) {
+        args.push(type_check(a, schema)?);
+    }
+    if w.func == goose_ir::WindowFunc::Avg {
+        widen_integer_average(&mut args);
+    }
+    let mut partition_by = Vec::with_capacity(w.partition_by.len());
+    for p in std::mem::take(&mut w.partition_by) {
+        partition_by.push(type_check(p, schema)?);
+    }
+    let mut order_by = Vec::with_capacity(w.order_by.len());
+    for s in std::mem::take(&mut w.order_by) {
+        order_by.push(SortExpr::new(
+            type_check(s.expr, schema)?,
+            s.asc,
+            s.nulls_first,
+        ));
+    }
+    if let Some(frame) = w.frame {
+        frame
+            .validate_order(&order_by, schema)
+            .map_err(FunctionError::from_ir)?;
+    }
+    if w.func.is_offset() {
+        if let Some(offset) = args.get_mut(1) {
+            *offset = coerce_to(offset.clone(), &DataType::Int64);
+            if matches!(reg.eval_constant_expr(offset), Some(ScalarValue::Int64(n)) if n < 0) {
+                exn::bail!(FunctionError::invalid_sql(
+                    "Window offset must be non-negative"
+                ));
+            }
+        }
+        if args.len() == 3 {
+            let dt = common_super_type(
+                [args[0].get_type(), args[2].get_type()],
+                "window value and default",
+            )?;
+            args[0] = coerce_to(args[0].clone(), &dt);
+            args[2] = coerce_to(args[2].clone(), &dt);
+        }
+    }
+    let filter = w
+        .filter
+        .take()
+        .map(|expr| {
+            if w.func.aggregate().is_none() {
+                exn::bail!(FunctionError::invalid_sql(
+                    "FILTER is only supported on aggregate window functions"
+                ));
+            }
+            check_aggregate_filter(*expr, schema)
+        })
+        .transpose()?;
+    let arg_types: Vec<DataType> = args.iter().map(Expr::get_type).collect();
+    let desc = reg.window(w.func).ok_or_else(|| {
+        FunctionError::invalid_sql(format!("Unsupported window function {:?}", w.func))
+    })?;
+    let data_type = desc.resolve_return_type(&arg_types)?;
+    Ok(WindowExpr {
+        func: w.func,
+        args,
+        partition_by,
+        order_by,
+        frame: w.frame,
+        filter,
+        data_type,
+    })
+}
+
 /// Type-checks a phase-1 [`UntypedExpr`] against `schema`, returning a fully-typed [`Expr`]
 /// with explicit [`Expr::Cast`] nodes and O(1) infallible [`Expr::get_type`].
 #[stacksafe]
@@ -132,85 +207,6 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
             diagnostic.span = Some(*span);
             err.raise(diagnostic)
         }),
-        UntypedExpr::Grouping(args) => {
-            let mut typed = Vec::with_capacity(args.len());
-            for a in std::mem::take(args) {
-                typed.push(type_check(a, schema)?);
-            }
-            Ok(Expr::Grouping(typed))
-        }
-        UntypedExpr::WindowFunction(w) => {
-            let mut args = Vec::with_capacity(w.args.len());
-            for a in std::mem::take(&mut w.args) {
-                args.push(type_check(a, schema)?);
-            }
-            if w.func == goose_ir::WindowFunc::Avg {
-                widen_integer_average(&mut args);
-            }
-            let mut partition_by = Vec::with_capacity(w.partition_by.len());
-            for p in std::mem::take(&mut w.partition_by) {
-                partition_by.push(type_check(p, schema)?);
-            }
-            let mut order_by = Vec::with_capacity(w.order_by.len());
-            for s in std::mem::take(&mut w.order_by) {
-                order_by.push(SortExpr::new(
-                    type_check(s.expr, schema)?,
-                    s.asc,
-                    s.nulls_first,
-                ));
-            }
-            if let Some(frame) = w.frame {
-                frame
-                    .validate_order(&order_by, schema)
-                    .map_err(FunctionError::from_ir)?;
-            }
-            if w.func.is_offset() {
-                if let Some(offset) = args.get_mut(1) {
-                    *offset = coerce_to(offset.clone(), &DataType::Int64);
-                    if matches!(reg.eval_constant_expr(offset), Some(ScalarValue::Int64(n)) if n < 0)
-                    {
-                        exn::bail!(FunctionError::invalid_sql(
-                            "Window offset must be non-negative"
-                        ));
-                    }
-                }
-                if args.len() == 3 {
-                    let dt = common_super_type(
-                        [args[0].get_type(), args[2].get_type()],
-                        "window value and default",
-                    )?;
-                    args[0] = coerce_to(args[0].clone(), &dt);
-                    args[2] = coerce_to(args[2].clone(), &dt);
-                }
-            }
-            let filter = w
-                .filter
-                .take()
-                .map(|expr| {
-                    if w.func.aggregate().is_none() {
-                        exn::bail!(FunctionError::invalid_sql(
-                            "FILTER is only supported on aggregate window functions"
-                        ));
-                    }
-                    check_aggregate_filter(*expr, schema)
-                })
-                .transpose()?;
-            let arg_types: Vec<DataType> = args.iter().map(Expr::get_type).collect();
-            let desc = reg.window(w.func).ok_or_else(|| {
-                FunctionError::invalid_sql(format!("Unsupported window function {:?}", w.func))
-            })?;
-            let data_type = desc.resolve_return_type(&arg_types)?;
-            Ok(Expr::WindowFunction(Box::new(WindowExpr {
-                func: w.func,
-                args,
-                partition_by,
-                order_by,
-                frame: w.frame,
-                filter,
-                output_name: std::mem::take(&mut w.output_name),
-                data_type,
-            })))
-        }
         UntypedExpr::OuterColumn {
             id,
             qualifier,
@@ -469,10 +465,7 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
                 .into_iter()
                 .map(|s| {
                     let expr = type_check(s.expr, schema)?;
-                    if expr.contains_aggregate()
-                        || expr.contains_window()
-                        || expr.contains_grouping()
-                    {
+                    if expr.contains_aggregate() {
                         exn::bail!(FunctionError::invalid_sql(
                             "Aggregate ORDER BY cannot contain aggregates or windows"
                         ));
@@ -645,11 +638,7 @@ fn check_aggregate_filter(
     schema: &Schema,
 ) -> exn::Result<Box<Expr>, FunctionError> {
     let expr = type_check(expr, schema)?;
-    if !matches!(expr.get_type(), DataType::Boolean | DataType::Null)
-        || expr.contains_aggregate()
-        || expr.contains_window()
-        || expr.contains_grouping()
-    {
+    if !matches!(expr.get_type(), DataType::Boolean | DataType::Null) || expr.contains_aggregate() {
         exn::bail!(FunctionError::invalid_sql(
             "FILTER expects a Boolean predicate without aggregate, window, or GROUPING functions"
         ));

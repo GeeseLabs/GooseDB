@@ -136,12 +136,12 @@ fn fragment(case: &Case, mut inputs: Vec<P>) -> P {
                 args: vec![],
                 frame: None,
                 filter: None,
-                output_name: "rn".into(),
                 data_type: DataType::Int64,
             };
             P::Window {
                 input,
-                schema: WindowExpr::stage_schema(std::slice::from_ref(&w), None, schema).unwrap(),
+                schema: WindowExpr::stage_schema(std::slice::from_ref(&w), &["rn"], None, schema)
+                    .unwrap(),
                 window_exprs: vec![w],
                 partition_limit: None,
                 partial: false,

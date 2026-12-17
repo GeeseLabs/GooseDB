@@ -147,7 +147,6 @@ fn total_on_schema(expr: &Expr, schema: &Schema) -> bool {
             .is_none(),
         Expr::OuterColumn { .. }
         | Expr::Aggregate { .. }
-        | Expr::WindowFunction(_)
         | Expr::ScalarSubquery(_)
         | Expr::InSubquery { .. }
         | Expr::Exists { .. } => true,
@@ -178,7 +177,6 @@ fn only_uses_schema(expr: &Expr, schema: &Schema) -> bool {
         }
         Expr::OuterColumn { .. }
         | Expr::Aggregate { .. }
-        | Expr::WindowFunction(_)
         | Expr::ScalarSubquery(_)
         | Expr::InSubquery { .. }
         | Expr::Exists { .. } => true,

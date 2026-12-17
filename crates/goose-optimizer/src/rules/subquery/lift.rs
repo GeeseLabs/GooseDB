@@ -401,8 +401,16 @@ impl Rewrite {
                     }
                     let base_len = base.schema().len();
                     let orig_win_start = original.len().saturating_sub(window_exprs.len());
-                    let mut schema =
-                        WindowExpr::stage_schema(window_exprs, *partition_limit, &base.schema())?;
+                    let win_names: Vec<&str> = original.fields[orig_win_start..]
+                        .iter()
+                        .map(|f| f.name.as_str())
+                        .collect();
+                    let mut schema = WindowExpr::stage_schema(
+                        window_exprs,
+                        &win_names,
+                        *partition_limit,
+                        &base.schema(),
+                    )?;
                     for (field, orig_f) in schema
                         .fields
                         .get_mut(base_len..)

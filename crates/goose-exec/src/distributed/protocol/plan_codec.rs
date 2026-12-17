@@ -148,8 +148,6 @@ pub(super) fn validate_expr(expr: &Expr, depth: usize) -> exn::Result<(), Distri
     let next = depth + 1;
     match expr {
         Expr::OuterColumn { .. }
-        | Expr::Grouping(_)
-        | Expr::WindowFunction(_)
         | Expr::ScalarSubquery(_)
         | Expr::InSubquery { .. }
         | Expr::Exists { .. } => {
@@ -786,8 +784,16 @@ pub(super) fn validate_physical_plan(
                 ));
             }
             validate_schema(schema)?;
+            let in_schema = input.schema();
+            let out_names: Vec<&str> = schema
+                .fields
+                .get(in_schema.len()..)
+                .unwrap_or(&[])
+                .iter()
+                .map(|f| f.name.as_str())
+                .collect();
             let expected =
-                WindowExpr::stage_schema(window_exprs, *partition_limit, &input.schema())
+                WindowExpr::stage_schema(window_exprs, &out_names, *partition_limit, &in_schema)
                     .map_err(|e| DistributedError::data_corruption(e.to_string()))?;
             if schema.len() != expected.len()
                 || schema

@@ -1236,7 +1236,6 @@ impl FuncRegistry {
                             | Expr::InSubquery { .. }
                             | Expr::Exists { .. }
                             | Expr::Aggregate { .. }
-                            | Expr::WindowFunction(_)
                     )
                 }) {
                     return Ok(None);

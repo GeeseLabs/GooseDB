@@ -330,18 +330,17 @@ fn window_shards_keep_selected_deferred_payloads_aligned() {
             order_by: vec![SortExpr::new(key_col.clone(), false, true)],
             frame: None,
             filter: None,
-            output_name: "rn".into(),
             data_type: DataType::Int64,
         };
         let sum = WindowExpr {
             func: WindowFunc::Sum,
             args: vec![key_col.clone()],
-            output_name: "total".into(),
             ..rank.clone()
         };
         let windows = [rank, sum];
         for limit in [Some(3), None] {
-            let schema = WindowExpr::stage_schema(&windows, limit, &b.schema).unwrap();
+            let schema =
+                WindowExpr::stage_schema(&windows, &["rn", "total"], limit, &b.schema).unwrap();
             let out = op_window::execute_batches(
                 &batches,
                 &b.schema,

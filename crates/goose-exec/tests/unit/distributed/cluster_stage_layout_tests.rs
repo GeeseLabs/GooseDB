@@ -42,7 +42,6 @@ fn window_distinct_and_set_require_colocated_rows() {
             order_by: vec![],
             frame: None,
             filter: None,
-            output_name: "rn".into(),
             data_type: DataType::Int64,
         }],
         schema: schema.clone(),
@@ -159,7 +158,6 @@ fn partial_window_and_prefix_colocated_rollup_validate_soundly() {
         order_by: vec![SortExpr::new(col("v"), false, false)],
         frame: None,
         filter: None,
-        output_name: "rk".into(),
         data_type: DataType::Int64,
     };
     let mut partial_win = P::Window {
@@ -322,7 +320,6 @@ fn partial_window_and_prefix_colocated_rollup_validate_soundly() {
                     order_by: vec![SortExpr::new(col("v"), false, false)],
                     frame: None,
                     filter: None,
-                    output_name: "rk".into(),
                     data_type: DataType::Int64,
                 }],
                 partition_limit: 5,

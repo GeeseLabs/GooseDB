@@ -61,10 +61,15 @@ fn scalar_aggregate(mut plan: &LogicalPlan) -> Option<(&LogicalPlan, Expr)> {
 }
 
 impl Rewrite {
-    fn append_window(&mut self, input: &mut LogicalPlan, mut window: WindowExpr) -> Option<Expr> {
-        window.output_name = self.fresh();
-        let mut schema =
-            WindowExpr::stage_schema(std::slice::from_ref(&window), None, &input.schema()).ok()?;
+    fn append_window(&mut self, input: &mut LogicalPlan, window: WindowExpr) -> Option<Expr> {
+        let name = self.fresh();
+        let mut schema = WindowExpr::stage_schema(
+            std::slice::from_ref(&window),
+            &[&name],
+            None,
+            &input.schema(),
+        )
+        .ok()?;
         let field = schema.fields.last_mut()?;
         field.id = Some(next_column_id());
         let value = col_ref(field);
@@ -253,7 +258,6 @@ fn row_window(
         order_by: Vec::new(),
         frame: None,
         filter: None,
-        output_name: String::new(),
     }
 }
 

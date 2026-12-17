@@ -1087,7 +1087,6 @@ fn node_bytes(e: &Expr) -> usize {
         | Expr::OuterColumn {
             name, qualifier, ..
         } => name.len() + qualifier.as_ref().map_or(0, String::len),
-        Expr::WindowFunction(w) => w.output_name.len(),
         _ => 0,
     };
     size_of::<Expr>() + payload
@@ -3256,7 +3255,6 @@ enum InternKey {
     InList(bool, Vec<u32>),
     Case(DataType, bool, bool, Vec<u32>),
     Scalar(goose_ir::ScalarFunc, DataType, Vec<u32>),
-    Grouping(Vec<u32>),
     Aggregate(AggFunc, DataType, bool, bool, Vec<(bool, bool)>, Vec<u32>),
 }
 
@@ -3349,7 +3347,6 @@ impl Factoring<'_> {
             Expr::ScalarFunction {
                 func, data_type, ..
             } => K::Scalar(*func, data_type.clone(), ids),
-            Expr::Grouping(_) => K::Grouping(ids),
             Expr::Aggregate {
                 func,
                 data_type,
@@ -3366,10 +3363,7 @@ impl Factoring<'_> {
                 ids,
             ),
             // Never clone opaque plans or use their SQL equality as physical identity.
-            Expr::WindowFunction(_)
-            | Expr::ScalarSubquery(_)
-            | Expr::Exists { .. }
-            | Expr::InSubquery { .. } => return None,
+            Expr::ScalarSubquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => return None,
         };
         self.intern(key)
     }

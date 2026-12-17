@@ -1951,7 +1951,7 @@ fn branch_matches_pred(pred: &Expr, schema: &Schema, branch: &Schema) -> bool {
         Expr::Column { .. } => slot(e, schema).is_none_or(|i| {
             slot(e, branch) != Some(i) || schema.field(i).data_type != branch.field(i).data_type
         }),
-        Expr::OuterColumn { .. } | Expr::WindowFunction(_) => true,
+        Expr::OuterColumn { .. } => true,
         _ => false,
     })
 }

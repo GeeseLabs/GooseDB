@@ -185,7 +185,6 @@ pub(super) fn operation(case: &Case, inputs: Vec<P>, distributed: bool) -> P {
                 order_by,
                 frame: None,
                 filter: None,
-                output_name: "rank".into(),
                 data_type: DataType::Int64,
             };
             P::Window {

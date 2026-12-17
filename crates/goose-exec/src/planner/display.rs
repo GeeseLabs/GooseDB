@@ -232,11 +232,20 @@ impl PhysicalPlan {
                 window_exprs,
                 partition_limit,
                 partial,
+                schema,
                 ..
             } => {
+                let out_offset = schema.len().saturating_sub(window_exprs.len());
                 let exprs = window_exprs
                     .iter()
-                    .map(|w| format!("{w} AS {}", w.output_name))
+                    .enumerate()
+                    .map(|(i, w)| {
+                        let name = schema
+                            .fields
+                            .get(out_offset + i)
+                            .map_or("", |f| f.name.as_str());
+                        format!("{w} AS {name}")
+                    })
                     .collect::<Vec<_>>()
                     .join(", ");
                 ExplainNode::new("WindowExec")

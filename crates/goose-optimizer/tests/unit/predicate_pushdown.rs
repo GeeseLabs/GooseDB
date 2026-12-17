@@ -947,7 +947,6 @@ fn round4_guards_join_columns_single_join_budget_and_or_absorption() {
             order_by: vec![],
             frame: None,
             filter: None,
-            output_name: "rn".to_owned(),
             data_type: DataType::Int64,
         }],
         partition_limit: None,
@@ -1541,13 +1540,13 @@ fn window_pushdown_moves_only_infallible_partition_filters() {
         order_by: vec![],
         frame: None,
         filter: None,
-        output_name: "rn".into(),
         data_type: DataType::Int64,
     };
     let mut aliased = window.clone();
     aliased.partition_by = vec![a.clone()];
     let by_alias = LogicalPlan::Window {
-        schema: WindowExpr::stage_schema(std::slice::from_ref(&aliased), None, &schema).unwrap(),
+        schema: WindowExpr::stage_schema(std::slice::from_ref(&aliased), &["rn"], None, &schema)
+            .unwrap(),
         input: Box::new(scan.clone()),
         window_exprs: vec![aliased],
         partition_limit: None,
@@ -1561,7 +1560,8 @@ fn window_pushdown_moves_only_infallible_partition_filters() {
     let mut by_date = window.clone();
     by_date.partition_by = vec![key.clone()];
     let by_day = LogicalPlan::Window {
-        schema: WindowExpr::stage_schema(std::slice::from_ref(&by_date), None, &ts).unwrap(),
+        schema: WindowExpr::stage_schema(std::slice::from_ref(&by_date), &["rn"], None, &ts)
+            .unwrap(),
         input: Box::new(LogicalPlan::TableScan(TableScanSpec::new("t", ts))),
         window_exprs: vec![by_date],
         partition_limit: None,
@@ -1571,7 +1571,7 @@ fn window_pushdown_moves_only_infallible_partition_filters() {
         matches!(&out, LogicalPlan::Window { input, .. } if matches!(input.as_ref(), LogicalPlan::Filter { .. }))
     );
     let window_schema =
-        WindowExpr::stage_schema(std::slice::from_ref(&window), None, &schema).unwrap();
+        WindowExpr::stage_schema(std::slice::from_ref(&window), &["rn"], None, &schema).unwrap();
     let ratio = binary(lit(1i64), BinaryOp::Div, a.clone()).gt(lit(1.0f64));
     let plan = LogicalPlan::Filter {
         input: Box::new(LogicalPlan::Window {
@@ -1699,7 +1699,6 @@ fn nested_window_non_partition_filters_skip_eager_child_property_walk() {
                 order_by: vec![],
                 frame: None,
                 filter: None,
-                output_name: rn_name.clone(),
                 data_type: DataType::Int64,
             }],
             partition_limit: None,
@@ -1739,7 +1738,6 @@ fn nested_window_expr_key_and_sort_chains_and_malformed_agg() {
                 order_by: vec![],
                 frame: None,
                 filter: None,
-                output_name: rn_name.clone(),
                 data_type: DataType::Int64,
             }],
             partition_limit: None,

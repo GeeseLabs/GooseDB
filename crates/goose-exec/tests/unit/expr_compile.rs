@@ -2846,7 +2846,6 @@ fn validation_reaches_nested_inputs_even_with_proofs() {
             nullable: true,
             depth: 1,
         },
-        Expr::Grouping(vec![col("n")]),
         abs(vec![]),
         abs(vec![col("n"), col("n")]),
         abs(vec![count_star()]),

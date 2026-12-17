@@ -1165,13 +1165,17 @@ fn aggregate_window_reuses_hash_but_default_rows_need_the_full_key() {
         order_by: vec![],
         frame: None,
         filter: None,
-        output_name: "seed_rn".into(),
         data_type: DataType::Int64,
     };
     let input = L::Project {
         input: Box::new(L::Window {
-            schema: WindowExpr::stage_schema(std::slice::from_ref(&seed_win), None, &schema)
-                .unwrap(),
+            schema: WindowExpr::stage_schema(
+                std::slice::from_ref(&seed_win),
+                &["seed_rn"],
+                None,
+                &schema,
+            )
+            .unwrap(),
             window_exprs: vec![seed_win],
             input: Box::new(L::Values {
                 schema: schema.clone(),
@@ -1205,11 +1209,11 @@ fn aggregate_window_reuses_hash_but_default_rows_need_the_full_key() {
             order_by: vec![],
             frame: None,
             filter: None,
-            output_name: "rn".into(),
             data_type: DataType::Int64,
         };
         let window = bind_test_plan(L::Window {
-            schema: WindowExpr::stage_schema(std::slice::from_ref(&win), None, &schema).unwrap(),
+            schema: WindowExpr::stage_schema(std::slice::from_ref(&win), &["rn"], None, &schema)
+                .unwrap(),
             window_exprs: vec![win],
             input: Box::new(agg),
             partition_limit: None,
@@ -1350,13 +1354,13 @@ fn window_preference_maps_aliases_and_assigns_explicit_default_owners_over_tcp()
                         order_by: vec![],
                         frame: None,
                         filter: None,
-                        output_name: "rank".into(),
                         data_type: DataType::Int64,
                     };
                     let logical = bind_test_plan(L::Window {
                         input: Box::new(proj),
                         schema: WindowExpr::stage_schema(
                             std::slice::from_ref(&win),
+                            &["rank"],
                             None,
                             &projected,
                         )
@@ -2836,12 +2840,15 @@ fn window_partition_limit_pushes_partial_prefix_before_exchange() {
         order_by: vec![goose_ir::SortExpr::new(col("score"), false, false)],
         frame: None,
         filter: None,
-        output_name: "rk".into(),
         data_type: DataType::Int64,
     };
-    let out_schema =
-        goose_ir::WindowExpr::stage_schema(std::slice::from_ref(&rank_expr), Some(10), &schema)
-            .unwrap();
+    let out_schema = goose_ir::WindowExpr::stage_schema(
+        std::slice::from_ref(&rank_expr),
+        &["rk"],
+        Some(10),
+        &schema,
+    )
+    .unwrap();
     let scan = L::TableScan(TableScanSpec::new("t", schema.clone()));
 
     // Positive: bounded ranking window over unpartitioned input pushes WindowExec (Partial).
@@ -2890,11 +2897,12 @@ fn window_partition_limit_pushes_partial_prefix_before_exchange() {
         order_by: vec![goose_ir::SortExpr::new(col("score"), false, false)],
         frame: None,
         filter: None,
-        output_name: "running_sum".into(),
         data_type: DataType::Int64,
     };
     let mixed_exprs = vec![rank_expr, sum_win];
-    let mixed_schema = goose_ir::WindowExpr::stage_schema(&mixed_exprs, Some(10), &schema).unwrap();
+    let mixed_schema =
+        goose_ir::WindowExpr::stage_schema(&mixed_exprs, &["rk", "running_sum"], Some(10), &schema)
+            .unwrap();
     let mixed = L::Window {
         input: Box::new(scan),
         window_exprs: mixed_exprs,
@@ -3020,7 +3028,6 @@ fn distributed_prefix_rollup_splits_lower_rollup_from_upper_final_merge() {
             order_by: vec![SortExpr::new(col("total"), false, false)],
             frame: None,
             filter: None,
-            output_name: "rk".into(),
             data_type: DataType::Int64,
         }],
         partition_limit: Some(5),
@@ -3077,7 +3084,6 @@ fn distributed_prefix_rollup_splits_lower_rollup_from_upper_final_merge() {
             order_by: vec![SortExpr::new(col("total"), false, false)],
             frame: None,
             filter: None,
-            output_name: "rk".into(),
             data_type: DataType::Int64,
         }],
         partition_limit: Some(5),
