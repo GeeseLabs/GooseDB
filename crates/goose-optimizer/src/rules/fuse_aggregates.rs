@@ -134,9 +134,7 @@ fn plain(e: &Expr, schema: &Schema) -> Option<Expr> {
         | Expr::Exists { .. }
         | Expr::ScalarSubquery(_)
         | Expr::InSubquery { .. }
-        | Expr::Aggregate { .. }
-        | Expr::WindowFunction(_)
-        | Expr::Grouping(_) => None,
+        | Expr::Aggregate { .. } => None,
         _ => Some(Transformed::no(e)),
     })
     .map(|v| v.data)

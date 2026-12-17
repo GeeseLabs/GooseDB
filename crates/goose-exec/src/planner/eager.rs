@@ -183,7 +183,7 @@ fn total_argument(
         } => fact_schema
             .resolve_column(*id, qualifier.as_deref(), name)
             .is_none(),
-        Expr::OuterColumn { .. } | Expr::Aggregate { .. } | Expr::WindowFunction(_) => true,
+        Expr::OuterColumn { .. } | Expr::Aggregate { .. } => true,
         _ => false,
     });
     !unavailable

@@ -467,8 +467,10 @@ fn shape(plan: &P) -> Check {
                 if let Some(filter) = &w.filter {
                     resolve("Window filter", filter, &input)?;
                 }
-                let field = w.field(&input).map_err(invalid("Window expression"))?;
                 let slot = input.len() + i;
+                let field = w
+                    .field(&schema.field(slot).name, &input)
+                    .map_err(invalid("Window expression"))?;
                 same_type(
                     "Window output",
                     slot,

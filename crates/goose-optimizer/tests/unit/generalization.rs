@@ -293,12 +293,15 @@ fn shared_windows_and_sets_bind_self_join_columns_by_position() {
             order_by: vec![SortExpr::new(col("k"), true, false)],
             frame: None,
             filter: None,
-            output_name: "rank".into(),
             data_type: DataType::Int64,
         };
-        let schema =
-            WindowExpr::stage_schema(std::slice::from_ref(&win), None, &projection.schema())
-                .unwrap();
+        let schema = WindowExpr::stage_schema(
+            std::slice::from_ref(&win),
+            &["rank"],
+            None,
+            &projection.schema(),
+        )
+        .unwrap();
         let w = LogicalPlan::Window {
             input: Box::new(projection),
             window_exprs: vec![win],
@@ -492,7 +495,6 @@ fn bounded_multiwindow_accepts_rank_aliases_and_rejects_future_frames() {
         order_by: vec![SortExpr::new(col("k"), true, true)],
         frame: None,
         filter: None,
-        output_name: "s".into(),
         data_type: DataType::Int64,
     };
     for (func, future, expected) in [
@@ -513,11 +515,10 @@ fn bounded_multiwindow_accepts_rank_aliases_and_rejects_future_frames() {
             WindowExpr {
                 func: WindowFunc::DenseRank,
                 args: vec![],
-                output_name: "r".into(),
                 ..w.clone()
             },
         ];
-        let schema = WindowExpr::stage_schema(&windows, None, &base.schema()).unwrap();
+        let schema = WindowExpr::stage_schema(&windows, &["s", "r"], None, &base.schema()).unwrap();
         let window = goose_ir::test_support::bind_test_plan(LogicalPlan::Window {
             input: Box::new(base.clone()),
             window_exprs: windows,

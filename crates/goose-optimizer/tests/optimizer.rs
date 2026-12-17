@@ -432,12 +432,12 @@ fn test_join_reorder_seeds_by_estimated_rows_not_raw_base_rows() {
         order_by: vec![],
         frame: None,
         filter: None,
-        output_name: "rownum".into(),
         data_type: DataType::Int64,
     };
     let windowed = LogicalPlan::Window {
         schema: goose_ir::WindowExpr::stage_schema(
             std::slice::from_ref(&window),
+            &["rownum"],
             None,
             &j2.schema(),
         )

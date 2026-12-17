@@ -346,15 +346,15 @@ impl SqlBinder<'_> {
                 let bound = self.bind_expr(expr, &combined_scope)?;
                 reject_unnest(&bound, "JOIN ON")?;
                 require_boolean(&bound, "JOIN ON")?;
-                if bound.contains_aggregate() {
+                if self.contains_aggregate(&bound) {
                     exn::bail!(SqlError::invalid_sql(
                         "Aggregate functions are not allowed in JOIN ON"
                     ));
                 }
-                if bound.contains_grouping() {
+                if self.contains_grouping(&bound) {
                     exn::bail!(SqlError::invalid_sql("GROUPING is not allowed in JOIN ON"));
                 }
-                if bound.contains_window() {
+                if self.contains_window(&bound) {
                     exn::bail!(SqlError::invalid_sql(
                         "Window functions are not allowed in JOIN ON"
                     ));

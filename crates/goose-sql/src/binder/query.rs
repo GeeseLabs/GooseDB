@@ -210,6 +210,11 @@ impl SqlBinder<'_> {
             let mut exprs = Vec::with_capacity(row.len());
             for cell in row {
                 let expr = self.bind_expr(cell, &scope)?;
+                if self.contains_window(&expr) || self.contains_grouping(&expr) {
+                    exn::bail!(SqlError::invalid_sql(
+                        "VALUES cannot contain GROUPING or window functions"
+                    ));
+                }
                 literals &= matches!(expr, Expr::Literal(_));
                 exprs.push(expr);
             }
@@ -313,8 +318,12 @@ impl SqlBinder<'_> {
         let source = self.bind_select_from(&select.from)?;
         let windows = super::expr::function::resolve_named_windows(&select.named_window)?;
         let previous = std::mem::replace(&mut self.named_windows, windows);
+        let previous_specials = self
+            .specials
+            .replace(super::expr::SelectSpecials::default());
         let bound = self.bind_select_clauses_with_order(select, order_by, distinct, source, sites);
         self.named_windows = previous;
+        self.specials.replace(previous_specials);
         bound
     }
 
@@ -363,13 +372,23 @@ impl SqlBinder<'_> {
             .map(|q| self.bind_expr_with_aliases(q, &from_scope, &aliases))
             .transpose()?;
 
-        validate_select_clauses(&grouping, &proj_exprs, &bound_having, &bound_qualify)?;
+        validate_select_clauses(
+            &grouping,
+            &proj_exprs,
+            &bound_having,
+            &bound_qualify,
+            &self.specials.borrow(),
+        )?;
 
         let has_agg = grouping.sets.is_some()
             || !grouping.exprs.is_empty()
-            || proj_exprs.iter().any(|p| p.expr.contains_aggregate())
-            || bound_having.as_ref().is_some_and(Expr::contains_aggregate)
-            || bound_qualify.as_ref().is_some_and(Expr::contains_aggregate);
+            || proj_exprs.iter().any(|p| self.contains_aggregate(&p.expr))
+            || bound_having
+                .as_ref()
+                .is_some_and(|e| self.contains_aggregate(e))
+            || bound_qualify
+                .as_ref()
+                .is_some_and(|e| self.contains_aggregate(e));
 
         let (projections, qualify) = if has_agg {
             let (next_plan, projs, qualify) = build_aggregate_plan(
@@ -379,6 +398,7 @@ impl SqlBinder<'_> {
                 bound_having,
                 bound_qualify,
                 order.visible_len,
+                &mut self.specials.borrow_mut(),
             )?;
             plan = next_plan;
             (projs, qualify)
@@ -552,15 +572,15 @@ impl SqlBinder<'_> {
         let pred = self.bind_expr_with_aliases(selection, from_scope, aliases)?;
         reject_unnest(&pred, "WHERE")?;
         require_boolean(&pred, "WHERE")?;
-        if pred.contains_aggregate() {
+        if self.contains_aggregate(&pred) {
             exn::bail!(SqlError::invalid_sql(
                 "Aggregate functions are not allowed in WHERE"
             ));
         }
-        if pred.contains_grouping() {
+        if self.contains_grouping(&pred) {
             exn::bail!(SqlError::invalid_sql("GROUPING is not allowed in WHERE"));
         }
-        if pred.contains_window() {
+        if self.contains_window(&pred) {
             exn::bail!(SqlError::invalid_sql(
                 "Window functions are not allowed in WHERE"
             ));
@@ -596,18 +616,23 @@ fn validate_select_clauses(
     proj_exprs: &[NamedExpr],
     bound_having: &Option<Expr>,
     bound_qualify: &Option<Expr>,
+    specials: &super::expr::SelectSpecials,
 ) -> exn::Result<(), SqlError> {
     if let Some(predicate) = bound_having {
-        reject_unnest(predicate, "HAVING")?;
+        if specials.contains_unnest(predicate) {
+            exn::bail!(SqlError::invalid_sql("UNNEST is not allowed in HAVING"));
+        }
         require_boolean(predicate, "HAVING")?;
-        if predicate.contains_window() {
+        if specials.contains_window(predicate) {
             exn::bail!(SqlError::invalid_sql(
                 "Window functions are not allowed in HAVING"
             ));
         }
     }
     if let Some(predicate) = bound_qualify {
-        reject_unnest(predicate, "QUALIFY")?;
+        if specials.contains_unnest(predicate) {
+            exn::bail!(SqlError::invalid_sql("UNNEST is not allowed in QUALIFY"));
+        }
         require_boolean(predicate, "QUALIFY")?;
     }
     for expr in proj_exprs
@@ -618,39 +643,59 @@ fn validate_select_clauses(
     {
         // FILTER and ORDER BY evaluate per input row, like the arguments.
         let mut inputs = Vec::new();
+        fn collect_agg_inputs<'a>(root: &'a Expr, inputs: &mut Vec<&'a Expr>) {
+            root.any_expr(&mut |e| {
+                if let Expr::Aggregate {
+                    args,
+                    order_by,
+                    filter,
+                    ..
+                } = e
+                {
+                    inputs.extend(args.iter().chain(filter.as_deref()));
+                    inputs.extend(order_by.iter().map(|s| &s.expr));
+                }
+                false
+            });
+        }
+        collect_agg_inputs(expr, &mut inputs);
         expr.any_expr(&mut |e| {
-            if let Expr::Aggregate {
-                args,
-                order_by,
-                filter,
-                ..
-            } = e
+            if let Expr::Column { id, .. } = e
+                && let Some((_, w)) = specials.windows.get(id)
             {
-                inputs.extend(args.iter().chain(filter.as_deref()));
-                inputs.extend(order_by.iter().map(|s| &s.expr));
+                for we in w.expressions() {
+                    collect_agg_inputs(we, &mut inputs);
+                }
             }
             false
         });
-        if inputs.iter().any(|a| a.contains_aggregate()) {
+        if inputs.iter().any(|a| specials.contains_aggregate(a)) {
             exn::bail!(SqlError::invalid_sql(
                 "Aggregate functions cannot be nested"
             ));
         }
         if inputs
             .iter()
-            .any(|a| a.contains_grouping() || a.contains_window())
+            .any(|a| specials.contains_grouping(a) || specials.contains_window(a))
         {
             exn::bail!(SqlError::invalid_sql(
                 "Aggregate arguments cannot contain GROUPING or window functions"
             ));
         }
         if expr.any_expr(&mut |e| {
-            matches!(e, Expr::WindowFunction(w)
-                if w.expressions().any(Expr::contains_window))
+            matches!(
+                e,
+                Expr::Column { id, .. }
+                    if specials
+                        .windows
+                        .get(id)
+                        .is_some_and(|(_, w)| w.expressions().any(|we| specials.contains_window(we)))
+            )
         }) {
             exn::bail!(SqlError::invalid_sql("Window functions cannot be nested"));
         }
-        if expr.contains_grouping() && grouping.exprs.is_empty() && grouping.sets.is_none() {
+        if specials.contains_grouping(expr) && grouping.exprs.is_empty() && grouping.sets.is_none()
+        {
             exn::bail!(SqlError::invalid_sql("GROUPING requires GROUP BY"));
         }
     }

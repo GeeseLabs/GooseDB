@@ -40,6 +40,7 @@ pub use aggr::WindowDescriptor;
 pub use check::coerce_to;
 pub use check::type_check;
 pub use check::type_check_expr;
+pub use check::type_check_window;
 pub use error::FunctionError;
 pub use kernels::MAX_STRING_BYTES;
 pub use kernels::cast_vector;

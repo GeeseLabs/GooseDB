@@ -275,7 +275,7 @@ impl SqlBinder<'_> {
                 "PIVOT USING must be an aggregate function"
             ));
         }
-        validate_exploratory_key(&on)?;
+        validate_exploratory_key(&on, &self.specials.borrow())?;
         let groups = if let Some(groups) = groups {
             groups
                 .iter()
@@ -291,7 +291,7 @@ impl SqlBinder<'_> {
                 .collect()
         };
         for key in &groups {
-            validate_exploratory_key(key)?;
+            validate_exploratory_key(key, &self.specials.borrow())?;
         }
         Ok(DynamicPivot {
             input,
@@ -310,7 +310,7 @@ impl SqlBinder<'_> {
             .iter()
             .map(|value| {
                 let expr = self.bind_expr(&value.expr, &BindScope::default())?;
-                validate_exploratory_key(&expr)?;
+                validate_exploratory_key(&expr, &self.specials.borrow())?;
                 let mut references = HashSet::new();
                 expr.referenced_column_ids(&mut references);
                 if !references.is_empty()
@@ -435,7 +435,7 @@ impl SqlBinder<'_> {
         let mut expressions = Vec::with_capacity(columns.len());
         for item in columns {
             let expr = self.bind_expr(&item.expr, scope)?;
-            validate_exploratory_key(&expr)?;
+            validate_exploratory_key(&expr, &self.specials.borrow())?;
             expr.referenced_column_ids(&mut removed);
             ty = DataType::super_type(&ty, &expr.get_type()).unwrap_or(DataType::Utf8);
             let label = item
@@ -532,11 +532,14 @@ impl SqlBinder<'_> {
     }
 }
 
-fn validate_exploratory_key(expr: &Expr) -> exn::Result<(), SqlError> {
-    if expr.contains_window()
-        || expr.contains_aggregate()
-        || expr.contains_grouping()
-        || expr.contains_unnest()
+fn validate_exploratory_key(
+    expr: &Expr,
+    specials: &super::expr::SelectSpecials,
+) -> exn::Result<(), SqlError> {
+    if specials.contains_window(expr)
+        || specials.contains_aggregate(expr)
+        || specials.contains_grouping(expr)
+        || specials.contains_unnest(expr)
     {
         exn::bail!(SqlError::invalid_sql(
             "Expected a scalar exploratory expression"

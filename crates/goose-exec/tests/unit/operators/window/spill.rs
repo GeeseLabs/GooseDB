@@ -205,9 +205,17 @@ mod spill_tests {
             order_by: vec![SortExpr::new(col("ord"), true, true)],
             frame,
             filter: filter.map(Box::new),
-            output_name: format!("{func:?}"),
             data_type: kind,
         }
+    }
+
+    fn stage_schema(windows: &[WindowExpr], limit: Option<usize>, input: &Schema) -> Schema {
+        let names: Vec<String> = windows
+            .iter()
+            .enumerate()
+            .map(|(i, w)| format!("{:?}_{i}", w.func))
+            .collect();
+        WindowExpr::stage_schema(windows, &names, limit, input).unwrap()
     }
 
     fn rows(batches: &[RowVector]) -> Vec<Vec<ScalarValue>> {
@@ -232,7 +240,7 @@ mod spill_tests {
                     DataType::Float64,
                 )
             });
-        let schema = Arc::new(WindowExpr::stage_schema(&exprs, None, &input).unwrap());
+        let schema = Arc::new(stage_schema(&exprs, None, &input));
         let config = ExecutionConfig {
             batch_size: 96,
             num_drivers: 1,
@@ -428,7 +436,7 @@ mod spill_tests {
         for expr in &mut exprs {
             expr.order_by = vec![SortExpr::new(col("ord"), false, false)];
         }
-        let schema = Arc::new(WindowExpr::stage_schema(&exprs, None, &input).unwrap());
+        let schema = Arc::new(stage_schema(&exprs, None, &input));
         let config = ExecutionConfig::default();
         let pool = MemoryPool::new(512 * 1024);
         let stage = WindowStage {
@@ -506,7 +514,7 @@ mod spill_tests {
             data_type: DataType::Int64,
         }];
         let exprs = [expr];
-        let schema = Arc::new(WindowExpr::stage_schema(&exprs, None, &input).unwrap());
+        let schema = Arc::new(stage_schema(&exprs, None, &input));
         let config = ExecutionConfig {
             batch_size: 32,
             num_drivers: 1,
@@ -629,7 +637,7 @@ mod spill_tests {
                 expr.partition_by = keys;
                 expr.order_by.clear();
                 let exprs = [expr];
-                let schema = Arc::new(WindowExpr::stage_schema(&exprs, None, &input).unwrap());
+                let schema = Arc::new(stage_schema(&exprs, None, &input));
                 let expected =
                     execute_batches(&batches, &input, &exprs, None, &schema, &config).unwrap_err();
                 assert_eq!(expected.code, code);
@@ -726,7 +734,7 @@ mod spill_tests {
             None,
             DataType::Int64,
         )];
-        let schema = Arc::new(WindowExpr::stage_schema(&exprs, None, &input).unwrap());
+        let schema = Arc::new(stage_schema(&exprs, None, &input));
         let config = ExecutionConfig {
             batch_size: batch.num_rows,
             num_drivers: 4,
@@ -863,7 +871,7 @@ mod spill_tests {
             None,
             DataType::Int64,
         )];
-        let schema = Arc::new(WindowExpr::stage_schema(&exprs, None, &input).unwrap());
+        let schema = Arc::new(stage_schema(&exprs, None, &input));
         let config = ExecutionConfig {
             batch_size: 8192,
             ..Default::default()
@@ -914,7 +922,7 @@ mod spill_tests {
         rank.partition_by.clear();
         rank.order_by.clear();
         let exprs = [rank];
-        let schema = Arc::new(WindowExpr::stage_schema(&exprs, None, &input).unwrap());
+        let schema = Arc::new(stage_schema(&exprs, None, &input));
         let dir = std::env::temp_dir().join(goose_io::new_run_id());
         let runtime = Arc::new(goose_io::DiskSpillRuntime::new(&dir));
         let result = execute_stream(
@@ -961,7 +969,7 @@ mod spill_tests {
         rank.partition_by.clear();
         rank.order_by.clear();
         let exprs = [lead, rank];
-        let schema = Arc::new(WindowExpr::stage_schema(&exprs, None, &input).unwrap());
+        let schema = Arc::new(stage_schema(&exprs, None, &input));
         let pool = MemoryPool::new(192 * 1024);
         let mut competing = MemoryReservation::new(Some(pool.clone()), "CompetingOperator");
         competing.try_grow(72 * 1024).unwrap();
@@ -1058,7 +1066,7 @@ mod spill_tests {
             expr.order_by[0].nulls_first = nulls_first;
             expr
         });
-        let schema = Arc::new(WindowExpr::stage_schema(&exprs, None, &input).unwrap());
+        let schema = Arc::new(stage_schema(&exprs, None, &input));
         let metrics = OperatorMetrics::new_arc();
         let pool = MemoryPool::new(192 * 1024);
         let config = ExecutionConfig {
@@ -1263,7 +1271,7 @@ mod spill_tests {
                 DataType::Float64,
             ),
         ];
-        let schema = Arc::new(WindowExpr::stage_schema(&exprs, None, &input).unwrap());
+        let schema = Arc::new(stage_schema(&exprs, None, &input));
         let config = ExecutionConfig {
             batch_size: 96,
             num_drivers: 1,
@@ -1342,7 +1350,7 @@ mod spill_tests {
         let runtime = Arc::new(goose_io::DiskSpillRuntime::new(&dir));
         let execute = |exprs: &[WindowExpr], limit| {
             let bound = bind_window_exprs(exprs, &input);
-            let schema = Arc::new(WindowExpr::stage_schema(&bound, limit, &input).unwrap());
+            let schema = Arc::new(stage_schema(&bound, limit, &input));
             execute_stream(
                 BatchStream::from_references(source.clone()),
                 input.clone(),
@@ -1360,7 +1368,7 @@ mod spill_tests {
         };
         let limit = Some(2);
         let bound_ranking = bind_window_exprs(&ranking, &input);
-        let schema = WindowExpr::stage_schema(&bound_ranking, limit, &input).unwrap();
+        let schema = stage_schema(&bound_ranking, limit, &input);
         let expected =
             execute_batches(&source, &input, &bound_ranking, limit, &schema, &config).unwrap();
         let actual = execute(&ranking, limit).unwrap().into_batches().unwrap();
@@ -1386,7 +1394,7 @@ mod spill_tests {
                 expr.partition_by.clear();
             }
             let bound_exprs = bind_window_exprs(&expressions, &input);
-            let schema = WindowExpr::stage_schema(&bound_exprs, limit, &input).unwrap();
+            let schema = stage_schema(&bound_exprs, limit, &input);
             let expected =
                 execute_batches(&source, &input, &bound_exprs, limit, &schema, &config).unwrap();
             let actual = execute(&expressions, limit)
@@ -1543,12 +1551,11 @@ mod spill_tests {
                 frame: None,
                 filter: None,
                 data_type: DataType::Int64,
-                output_name: "rk".into(),
             }],
             &input_schema,
         );
         let limit = Some(10);
-        let out_schema = Arc::new(WindowExpr::stage_schema(&exprs, limit, &input_schema).unwrap());
+        let out_schema = Arc::new(stage_schema(&exprs, limit, &input_schema));
         let config = ExecutionConfig::default().with_num_drivers(2);
         let actual = execute_stream(
             stream,
@@ -1692,12 +1699,10 @@ mod spill_tests {
                 frame: None,
                 filter: None,
                 data_type: DataType::Int64,
-                output_name: "rk".into(),
             }],
             &input_schema,
         );
-        let out_schema =
-            Arc::new(WindowExpr::stage_schema(&exprs, Some(4), &input_schema).unwrap());
+        let out_schema = Arc::new(stage_schema(&exprs, Some(4), &input_schema));
         let config = ExecutionConfig::default().with_num_drivers(2);
         let check = || Ok(());
         let stage = WindowStage {
@@ -1824,13 +1829,12 @@ mod spill_tests {
                 DataType::Int64,
             ),
         ];
-        exprs[0].output_name = "max_a".to_string();
-        exprs[1].output_name = "max_b".to_string();
         for e in &mut exprs {
             e.partition_by = vec![col("p")];
             e.order_by = vec![SortExpr::new(col("o"), false, false)];
         }
-        let schema = Arc::new(WindowExpr::stage_schema(&exprs, None, &input).unwrap());
+        let schema =
+            Arc::new(WindowExpr::stage_schema(&exprs, &["max_a", "max_b"], None, &input).unwrap());
         let w0 = schema.field(4).name.clone();
         let w1 = schema.field(5).name.clone();
         let pred = goose_ir::binary(col(&w0), BinaryOp::Gt, col(&w1));
@@ -2006,9 +2010,8 @@ mod spill_tests {
             frame: None,
             filter: None,
             data_type: DataType::Int64,
-            output_name: "rk".into(),
         }];
-        let out_schema = Arc::new(WindowExpr::stage_schema(&exprs, None, &input_schema).unwrap());
+        let out_schema = Arc::new(stage_schema(&exprs, None, &input_schema));
         let config = ExecutionConfig::default().with_num_drivers(2);
 
         let collect_rows = |stream: BatchStream| -> Vec<(String, i64, i64)> {

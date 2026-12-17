@@ -45,7 +45,6 @@ pub struct UntypedWindowExpr {
     pub order_by: Vec<UntypedSortExpr>,
     pub frame: Option<WindowFrame>,
     pub filter: Option<Box<UntypedExpr>>,
-    pub output_name: String,
 }
 
 /// Phase-1 untyped expression AST lowered by `SqlBinder` and `DataFrame` builders,
@@ -57,8 +56,6 @@ pub enum UntypedExpr {
         expr: Box<Self>,
         span: crate::SourceSpan,
     },
-    Grouping(Vec<UntypedExpr>),
-    WindowFunction(Box<UntypedWindowExpr>),
     OuterColumn {
         id: ColumnId,
         qualifier: Option<String>,
@@ -189,7 +186,6 @@ impl From<WindowExpr> for UntypedWindowExpr {
             order_by: w.order_by.into_iter().map(UntypedSortExpr::from).collect(),
             frame: w.frame,
             filter: w.filter.map(|f| Box::new(UntypedExpr::from(*f))),
-            output_name: w.output_name,
         }
     }
 }
@@ -198,28 +194,6 @@ impl From<Expr> for UntypedExpr {
     #[stacksafe]
     fn from(mut expr: Expr) -> Self {
         match &mut expr {
-            Expr::Grouping(args) => UntypedExpr::Grouping(
-                std::mem::take(args)
-                    .into_iter()
-                    .map(UntypedExpr::from)
-                    .collect(),
-            ),
-            Expr::WindowFunction(w) => {
-                let w = std::mem::replace(
-                    w.as_mut(),
-                    WindowExpr {
-                        func: WindowFunc::RowNumber,
-                        args: Vec::new(),
-                        partition_by: Vec::new(),
-                        order_by: Vec::new(),
-                        frame: None,
-                        filter: None,
-                        output_name: String::new(),
-                        data_type: DataType::Null,
-                    },
-                );
-                UntypedExpr::WindowFunction(Box::new(UntypedWindowExpr::from(w)))
-            }
             Expr::OuterColumn {
                 id,
                 qualifier,

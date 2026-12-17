@@ -14,6 +14,7 @@
 
 use goose_function::overload;
 use goose_function::type_check;
+use goose_function::type_check_window;
 use goose_ir::AggFunc;
 use goose_ir::BinaryOp;
 use goose_ir::ColumnId;
@@ -88,16 +89,15 @@ fn aggregate(func: AggFunc, args: Vec<UntypedExpr>) -> UntypedExpr {
     }
 }
 
-fn window(func: WindowFunc, args: Vec<UntypedExpr>) -> UntypedExpr {
-    UntypedExpr::WindowFunction(Box::new(UntypedWindowExpr {
+fn window(func: WindowFunc, args: Vec<UntypedExpr>) -> UntypedWindowExpr {
+    UntypedWindowExpr {
         func,
         args,
         partition_by: Vec::new(),
         order_by: Vec::new(),
         frame: None,
         filter: None,
-        output_name: "w".into(),
-    }))
+    }
 }
 
 fn check(expr: UntypedExpr) -> Result<Expr, ErrorCode> {
@@ -517,28 +517,6 @@ fn aggregates_windows_and_functions_validate_arguments() {
                 vec![col("s"), lit(ScalarValue::Float64(0.0325))],
             ),
             Ok(DataType::Int64),
-        ),
-        (
-            window(WindowFunc::RowNumber, vec![col("i64")]),
-            Err(ErrorCode::InvalidSql),
-        ),
-        (
-            window(
-                WindowFunc::Lag,
-                vec![col("i64"), lit(ScalarValue::Int64(-1))],
-            ),
-            Err(ErrorCode::InvalidSql),
-        ),
-        (
-            window(
-                WindowFunc::Lag,
-                vec![col("i32"), lit(ScalarValue::Int64(1)), col("i64")],
-            ),
-            Ok(DataType::Int64),
-        ),
-        (
-            window(WindowFunc::Sum, vec![col("s")]),
-            Err(ErrorCode::TypeMismatch),
         ),
         (
             UntypedExpr::ScalarFunction {
@@ -1012,7 +990,6 @@ fn type_check_covers_try_windows_aggregates_subqueries_and_spans() {
             distinct: false,
             filter: None,
         },
-        UntypedExpr::Grouping(vec![col("i32")]),
         UntypedExpr::ScalarFunction {
             func: ScalarFunc::Unnest,
             args: vec![col("v")],
@@ -1039,7 +1016,7 @@ fn type_check_covers_try_windows_aggregates_subqueries_and_spans() {
     .unwrap();
     assert_eq!(ok_try.get_type(), DataType::Int64);
 
-    // Located span propagation, Grouping, OuterColumn, IsNull, IsNotNull
+    // Located span propagation, OuterColumn, IsNull, IsNotNull
     let located_err = type_check(
         UntypedExpr::Located {
             span: SourceSpan { start: 10, end: 20 },
@@ -1049,9 +1026,6 @@ fn type_check_covers_try_windows_aggregates_subqueries_and_spans() {
     )
     .unwrap_err();
     assert_eq!(located_err.span, Some(SourceSpan { start: 10, end: 20 }));
-
-    let grp = type_check(UntypedExpr::Grouping(vec![col("i32"), col("i64")]), &s).unwrap();
-    assert!(matches!(grp, Expr::Grouping(ref args) if args.len() == 2));
 
     let outer = type_check(
         UntypedExpr::OuterColumn {
@@ -1278,38 +1252,68 @@ fn type_check_covers_try_windows_aggregates_subqueries_and_spans() {
         );
     }
 
-    // Window checks: non-aggregate FILTER rejected, negative LAG offset rejected, LAG default
-    // widened
-    let bad_win_filter = type_check(
-        UntypedExpr::WindowFunction(Box::new(UntypedWindowExpr {
+    // Window checks: arity/type/non-aggregate FILTER rejected, negative LAG offset rejected,
+    // LAG default widened
+    for (w, expected) in [
+        (
+            window(WindowFunc::RowNumber, vec![col("i64")]),
+            Err(ErrorCode::InvalidSql),
+        ),
+        (
+            window(
+                WindowFunc::Lag,
+                vec![col("i64"), lit(ScalarValue::Int64(-1))],
+            ),
+            Err(ErrorCode::InvalidSql),
+        ),
+        (
+            window(
+                WindowFunc::Lag,
+                vec![col("i32"), lit(ScalarValue::Int64(1)), col("i64")],
+            ),
+            Ok(DataType::Int64),
+        ),
+        (
+            window(WindowFunc::Sum, vec![col("s")]),
+            Err(ErrorCode::TypeMismatch),
+        ),
+    ] {
+        assert_eq!(
+            type_check_window(w, &s)
+                .map(|win| win.get_type())
+                .map_err(|e| e.code),
+            expected
+        );
+    }
+
+    let bad_win_filter = type_check_window(
+        UntypedWindowExpr {
             func: WindowFunc::RowNumber,
             args: vec![],
             partition_by: vec![],
             order_by: vec![],
             frame: None,
             filter: Some(Box::new(UntypedExpr::Literal(ScalarValue::Boolean(true)))),
-            output_name: "rn".into(),
-        })),
+        },
         &s,
     );
     assert_eq!(bad_win_filter.unwrap_err().code, ErrorCode::InvalidSql);
 
-    let bad_lag_offset = type_check(
-        UntypedExpr::WindowFunction(Box::new(UntypedWindowExpr {
+    let bad_lag_offset = type_check_window(
+        UntypedWindowExpr {
             func: WindowFunc::Lag,
             args: vec![col("i32"), UntypedExpr::Literal(ScalarValue::Int64(-1))],
             partition_by: vec![],
             order_by: vec![],
             frame: None,
             filter: None,
-            output_name: "l".into(),
-        })),
+        },
         &s,
     );
     assert_eq!(bad_lag_offset.unwrap_err().code, ErrorCode::InvalidSql);
 
-    let ok_lag_default = type_check(
-        UntypedExpr::WindowFunction(Box::new(UntypedWindowExpr {
+    let ok_lag_default = type_check_window(
+        UntypedWindowExpr {
             func: WindowFunc::Lag,
             args: vec![
                 col("i32"),
@@ -1324,8 +1328,7 @@ fn type_check_covers_try_windows_aggregates_subqueries_and_spans() {
             }],
             frame: None,
             filter: None,
-            output_name: "l".into(),
-        })),
+        },
         &s,
     )
     .unwrap();

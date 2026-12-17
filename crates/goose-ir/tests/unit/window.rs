@@ -26,7 +26,6 @@ mod tests {
             partition_by: vec![],
             frame: None,
             filter: None,
-            output_name: "rn".into(),
             data_type: DataType::Int64,
         };
         let prefix = |func, args, frame| {

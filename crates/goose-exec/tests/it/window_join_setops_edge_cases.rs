@@ -309,26 +309,32 @@ fn window_expr(
     frame: Option<WindowFrame>,
     name: &str,
     data_type: DataType,
-) -> WindowExpr {
-    WindowExpr {
-        func,
-        args,
-        partition_by: partition,
-        order_by: order,
-        frame,
-        filter: None,
-        output_name: name.into(),
-        data_type,
-    }
+) -> (String, WindowExpr) {
+    (
+        name.into(),
+        WindowExpr {
+            func,
+            args,
+            partition_by: partition,
+            order_by: order,
+            frame,
+            filter: None,
+            data_type,
+        },
+    )
 }
 
-fn window(input: Box<LogicalPlan>, input_schema: &Schema, exprs: Vec<WindowExpr>) -> LogicalPlan {
+fn window(
+    input: Box<LogicalPlan>,
+    input_schema: &Schema,
+    named_exprs: Vec<(String, WindowExpr)>,
+) -> LogicalPlan {
     let mut fields = input_schema.fields().to_vec();
-    fields.extend(
-        exprs
-            .iter()
-            .map(|w| Field::new(w.output_name.clone(), w.data_type.clone(), true)),
-    );
+    let mut exprs = Vec::with_capacity(named_exprs.len());
+    for (name, w) in named_exprs {
+        fields.push(Field::new(name, w.data_type.clone(), true));
+        exprs.push(w);
+    }
     LogicalPlan::Window {
         input,
         window_exprs: exprs,
@@ -911,7 +917,7 @@ fn windowed_aggregates_honor_filter_clauses_in_every_frame_shape() {
                 "w",
                 dt.clone(),
             );
-            expr.filter = Some(Box::new(keep.clone()));
+            expr.1.filter = Some(Box::new(keep.clone()));
             let plan = window(scan("t", &schema), &schema, vec![expr]);
             let expected: Vec<Row> = rows
                 .iter()
@@ -1775,7 +1781,6 @@ fn combine_set_plans(
                         order_by: vec![],
                         frame: None,
                         filter: None,
-                        output_name: "__setop_rn".into(),
                         data_type: DataType::Int64,
                     }],
                     partition_limit: None,

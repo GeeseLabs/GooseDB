@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 
 use goose_ir::ColumnId;
@@ -23,7 +24,6 @@ use goose_ir::ScalarFunc;
 use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::WindowExpr;
-use goose_ir::WindowFunc;
 use goose_ir::col_ref;
 use goose_ir::col_with_id;
 use goose_ir::next_column_id;
@@ -33,6 +33,7 @@ use goose_ir::try_transform_expr_up;
 use crate::binder::SqlBinder;
 use crate::binder::expr::NamedExpr;
 use crate::binder::expr::SelectAliases;
+use crate::binder::expr::SelectSpecials;
 use crate::binder::grouping::Grouping;
 use crate::binder::scope::BindScope;
 use crate::binder::scope::IdentRef;
@@ -216,38 +217,51 @@ impl SqlBinder<'_> {
         projections: &mut [NamedExpr],
         aliases: &mut SelectAliases,
     ) -> exn::Result<LogicalPlan, SqlError> {
-        if !projections.iter().any(|p| p.expr.contains_unnest()) {
+        if !projections
+            .iter()
+            .any(|p| self.specials.borrow().contains_unnest(&p.expr))
+        {
             return Ok(plan);
         }
         let mut arrays = Vec::new();
         let mut fields = Vec::new();
         let schema = plan.schema();
         let mut lift = |expr: Expr| {
-            if expr.any_expr(&mut |e| match e {
-                Expr::Aggregate {
-                    args,
-                    filter,
-                    order_by,
-                    ..
-                } => args
-                    .iter()
-                    .chain(order_by.iter().map(|s| &s.expr))
-                    .chain(filter.as_deref())
-                    .any(Expr::contains_unnest),
-                Expr::WindowFunction(w) => w.expressions().any(Expr::contains_unnest),
-                Expr::ScalarFunction {
-                    func: ScalarFunc::Unnest,
-                    args,
-                    ..
-                } => args.iter().any(|arg| {
-                    arg.contains_unnest()
-                        || arg.contains_aggregate()
-                        || arg.contains_grouping()
-                        || arg.contains_window()
-                }),
-                Expr::Grouping(args) => args.iter().any(Expr::contains_unnest),
-                _ => false,
-            }) {
+            let has_illegal_unnest = {
+                let specials = self.specials.borrow();
+                expr.any_expr(&mut |e| match e {
+                    Expr::Aggregate {
+                        args,
+                        filter,
+                        order_by,
+                        ..
+                    } => args
+                        .iter()
+                        .chain(order_by.iter().map(|s| &s.expr))
+                        .chain(filter.as_deref())
+                        .any(|a| specials.contains_unnest(a)),
+                    Expr::Column { id, .. } => {
+                        specials.windows.get(id).is_some_and(|(_, w)| {
+                            w.expressions().any(|we| specials.contains_unnest(we))
+                        }) || specials
+                            .groupings
+                            .get(id)
+                            .is_some_and(|args| args.iter().any(|a| specials.contains_unnest(a)))
+                    }
+                    Expr::ScalarFunction {
+                        func: ScalarFunc::Unnest,
+                        args,
+                        ..
+                    } => args.iter().any(|arg| {
+                        specials.contains_unnest(arg)
+                            || specials.contains_aggregate(arg)
+                            || specials.contains_grouping(arg)
+                            || specials.contains_window(arg)
+                    }),
+                    _ => false,
+                })
+            };
+            if has_illegal_unnest {
                 exn::bail!(SqlError::invalid_sql(
                     "UNNEST cannot nest with UNNEST, aggregate, grouping, or window functions"
                 ));
@@ -310,7 +324,9 @@ impl SqlBinder<'_> {
         exprs: Vec<NamedExpr>,
         qualify: Option<Expr>,
     ) -> exn::Result<(LogicalPlan, Vec<NamedExpr>), SqlError> {
-        let mut stages: Vec<Vec<(ColumnId, WindowExpr)>> = Vec::new();
+        let mut pending_windows = std::mem::take(&mut self.specials.borrow_mut().windows);
+        let mut stages: Vec<Vec<(ColumnId, String, WindowExpr)>> = Vec::new();
+        let mut lifted: HashMap<ColumnId, Expr> = HashMap::new();
         let visible_len = exprs.len();
         let mut projections = Vec::with_capacity(visible_len);
         let mut qualify_pred = None;
@@ -325,54 +341,51 @@ impl SqlBinder<'_> {
                 name,
                 aliased,
             } = item;
-            let result = try_transform_expr_up::<exn::Exn<SqlError>, _>(expr, &mut |mut node| {
-                let Expr::WindowFunction(w) = &mut node else {
+            let result = try_transform_expr_up::<exn::Exn<SqlError>, _>(expr, &mut |node| {
+                let Expr::Column { id, .. } = &node else {
+                    return Ok(Transformed::no(node));
+                };
+                if let Some(existing_col) = lifted.get(id) {
+                    return Ok(Transformed::yes(existing_col.clone()));
+                }
+                let Some((_, w)) = pending_windows.remove(id) else {
                     return Ok(Transformed::no(node));
                 };
                 let stage_idx = stages.iter().position(|stage| {
-                    stage[0].1.partition_by == w.partition_by && stage[0].1.order_by == w.order_by
+                    stage[0].2.partition_by == w.partition_by && stage[0].2.order_by == w.order_by
                 });
-                if let Some((id, existing)) = stage_idx.and_then(|i| {
-                    stages[i].iter().find(|(_, other)| {
-                        other.func == w.func
-                            && other.args == w.args
-                            && other.frame == w.frame
-                            && other.filter == w.filter
-                    })
-                }) {
-                    return Ok(Transformed::yes(col_with_id(
-                        *id,
+                let column = if let Some((existing_id, existing_name, existing)) = stage_idx
+                    .and_then(|i| {
+                        stages[i].iter().find(|(_, _, other)| {
+                            other.func == w.func
+                                && other.args == w.args
+                                && other.frame == w.frame
+                                && other.filter == w.filter
+                        })
+                    }) {
+                    col_with_id(
+                        *existing_id,
                         None,
-                        &existing.output_name,
+                        existing_name,
                         existing.data_type.clone(),
-                    )));
-                }
-                loop {
-                    w.output_name = self.next_unique_col("window");
-                    if input_schema.index_of(&w.output_name).is_none() {
-                        break;
-                    }
-                }
-                let w = std::mem::replace(
-                    w.as_mut(),
-                    WindowExpr {
-                        func: WindowFunc::RowNumber,
-                        args: Vec::new(),
-                        partition_by: Vec::new(),
-                        order_by: Vec::new(),
-                        frame: None,
-                        filter: None,
-                        output_name: String::new(),
-                        data_type: DataType::Null,
-                    },
-                );
-                let win_id = next_column_id();
-                let column = col_with_id(win_id, None, &w.output_name, w.data_type.clone());
-                if let Some(i) = stage_idx {
-                    stages[i].push((win_id, w));
+                    )
                 } else {
-                    stages.push(vec![(win_id, w)]);
-                }
+                    let win_name = loop {
+                        let candidate = self.next_unique_col("window");
+                        if input_schema.index_of(&candidate).is_none() {
+                            break candidate;
+                        }
+                    };
+                    let win_id = next_column_id();
+                    let col = col_with_id(win_id, None, &win_name, w.data_type.clone());
+                    if let Some(i) = stage_idx {
+                        stages[i].push((win_id, win_name, w));
+                    } else {
+                        stages.push(vec![(win_id, win_name, w)]);
+                    }
+                    col
+                };
+                lifted.insert(*id, column.clone());
                 Ok(Transformed::yes(column))
             })?;
             if idx < visible_len {
@@ -388,11 +401,18 @@ impl SqlBinder<'_> {
             }
         }
         for stage in stages {
-            let (win_ids, window_exprs): (Vec<ColumnId>, Vec<WindowExpr>) =
-                stage.into_iter().unzip();
+            let mut win_ids = Vec::with_capacity(stage.len());
+            let mut win_names = Vec::with_capacity(stage.len());
+            let mut window_exprs = Vec::with_capacity(stage.len());
+            for (id, name, w) in stage {
+                win_ids.push(id);
+                win_names.push(name);
+                window_exprs.push(w);
+            }
             let base_len = plan.schema().len();
-            let mut schema = WindowExpr::stage_schema(&window_exprs, None, &plan.schema())
-                .map_err(SqlError::from)?;
+            let mut schema =
+                WindowExpr::stage_schema(&window_exprs, &win_names, None, &plan.schema())
+                    .map_err(SqlError::from)?;
             for (field, win_id) in schema.fields[base_len..].iter_mut().zip(win_ids) {
                 field.id = Some(win_id);
             }
@@ -420,21 +440,28 @@ pub(super) fn build_aggregate_plan(
     bound_having: Option<Expr>,
     bound_qualify: Option<Expr>,
     visible_len: usize,
+    specials: &mut SelectSpecials,
 ) -> exn::Result<(LogicalPlan, Vec<NamedExpr>, Option<Expr>), SqlError> {
     let mut extracted_aggs: Vec<(ColumnId, Expr)> = Vec::new();
+    let mut agg_extracted_windows: HashSet<ColumnId> = HashSet::new();
     let mut rewritten_projs = Vec::with_capacity(proj_exprs.len());
     for pe in proj_exprs {
         rewritten_projs.push(NamedExpr {
-            expr: extract_aggregates(pe.expr, &mut extracted_aggs)?,
+            expr: extract_aggregates(
+                pe.expr,
+                &mut extracted_aggs,
+                specials,
+                &mut agg_extracted_windows,
+            )?,
             name: pe.name,
             aliased: pe.aliased,
         });
     }
     let rewritten_having = bound_having
-        .map(|h| extract_aggregates(h, &mut extracted_aggs))
+        .map(|h| extract_aggregates(h, &mut extracted_aggs, specials, &mut agg_extracted_windows))
         .transpose()?;
     let rewritten_qualify = bound_qualify
-        .map(|q| extract_aggregates(q, &mut extracted_aggs))
+        .map(|q| extract_aggregates(q, &mut extracted_aggs, specials, &mut agg_extracted_windows))
         .transpose()?;
 
     let aggr_exprs: Vec<Expr> = extracted_aggs.iter().map(|(_, e)| e.clone()).collect();
@@ -476,9 +503,10 @@ pub(super) fn build_aggregate_plan(
         agg_fields.push(f);
     }
     let agg_schema = Schema::new(agg_fields);
-    let resolve = |expr, clause| -> exn::Result<Expr, SqlError> {
-        let resolved = grouping.resolve(expr, &group_ids)?;
-        require_grouped(&resolved, &input_schema, &agg_schema, clause)?;
+    let mut resolved_windows: HashSet<ColumnId> = HashSet::new();
+    let mut resolve = |expr, clause| -> exn::Result<Expr, SqlError> {
+        let resolved = grouping.resolve(expr, &group_ids, specials, &mut resolved_windows)?;
+        require_grouped(&resolved, &input_schema, &agg_schema, clause, specials)?;
         Ok(resolved)
     };
     let having = rewritten_having.map(|h| resolve(h, "HAVING")).transpose()?;
@@ -575,14 +603,15 @@ pub(in crate::binder) fn require_boolean(expr: &Expr, clause: &str) -> exn::Resu
 
 /// After aggregation a clause may read only grouping keys and aggregate results,
 /// including through correlated references from nested subqueries.
-fn require_grouped(
-    expr: &Expr,
+fn find_ungrouped(
+    root: &Expr,
     input: &Schema,
     schema: &Schema,
-    clause: &str,
-) -> exn::Result<(), SqlError> {
+    specials: &SelectSpecials,
+) -> Option<String> {
     let mut ungrouped = None;
-    expr.any_expr(&mut |e| match e {
+    root.any_expr(&mut |e| match e {
+        Expr::Column { id, .. } if specials.windows.contains_key(id) => false,
         Expr::Column {
             id,
             qualifier,
@@ -603,6 +632,32 @@ fn require_grouped(
         }
         _ => false,
     });
+    ungrouped
+}
+
+fn require_grouped(
+    expr: &Expr,
+    input: &Schema,
+    schema: &Schema,
+    clause: &str,
+    specials: &SelectSpecials,
+) -> exn::Result<(), SqlError> {
+    let mut ungrouped = find_ungrouped(expr, input, schema, specials);
+    if ungrouped.is_none() && !specials.windows.is_empty() {
+        expr.any_expr(&mut |e| {
+            if let Expr::Column { id, .. } = e
+                && let Some((_, w)) = specials.windows.get(id)
+            {
+                for we in w.expressions() {
+                    if let Some(name) = find_ungrouped(we, input, schema, specials) {
+                        ungrouped = Some(name);
+                        return true;
+                    }
+                }
+            }
+            false
+        });
+    }
     if let Some(name) = ungrouped {
         exn::bail!(SqlError::invalid_sql(format!(
             "Column \"{name}\" in {clause} must appear in GROUP BY or be used in an aggregate function"
@@ -681,6 +736,8 @@ fn expr_ungrouped_outer(expr: &Expr, input: &Schema, grouped: &Schema) -> Option
 fn extract_aggregates(
     expr: Expr,
     out_aggs: &mut Vec<(ColumnId, Expr)>,
+    specials: &mut SelectSpecials,
+    extracted_windows: &mut HashSet<ColumnId>,
 ) -> exn::Result<Expr, SqlError> {
     let res = transform_expr_up_infallible(expr, &mut |node| match node {
         agg @ Expr::Aggregate { .. } => {
@@ -697,6 +754,29 @@ fn extract_aggregates(
             let dt = agg.get_type();
             out_aggs.push((agg_id, agg));
             Transformed::yes(col_with_id(agg_id, None, base_name, dt))
+        }
+        Expr::Column { id, .. } if extracted_windows.insert(id) => {
+            if let Some((name, mut w)) = specials.windows.remove(&id) {
+                for arg in &mut w.args {
+                    *arg = extract_aggregates(arg.take(), out_aggs, specials, extracted_windows)
+                        .expect("extract_aggregates is infallible");
+                }
+                for p in &mut w.partition_by {
+                    *p = extract_aggregates(p.take(), out_aggs, specials, extracted_windows)
+                        .expect("extract_aggregates is infallible");
+                }
+                for s in &mut w.order_by {
+                    s.expr =
+                        extract_aggregates(s.expr.take(), out_aggs, specials, extracted_windows)
+                            .expect("extract_aggregates is infallible");
+                }
+                if let Some(f) = &mut w.filter {
+                    **f = extract_aggregates(f.take(), out_aggs, specials, extracted_windows)
+                        .expect("extract_aggregates is infallible");
+                }
+                specials.windows.insert(id, (name, w));
+            }
+            Transformed::no(node)
         }
         other => Transformed::no(other),
     });

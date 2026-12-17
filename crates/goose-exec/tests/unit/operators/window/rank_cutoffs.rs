@@ -81,7 +81,6 @@ fn previous_batches_keep_ties_new_partitions_nulls_and_selected_rows() {
         order_by: vec![SortExpr::new(col("score"), false, true)],
         frame: None,
         filter: None,
-        output_name: "rk".into(),
         data_type: DataType::Int64,
     };
     let pool = MemoryPool::new(1 << 20);
@@ -185,7 +184,6 @@ fn dictionary_and_constant_partition_columns_filter_rows_identically_to_flat() {
         order_by: vec![SortExpr::new(col("score"), false, true)],
         frame: None,
         filter: None,
-        output_name: "rk".into(),
         data_type: DataType::Int64,
     };
     let pool = MemoryPool::new(1 << 20);

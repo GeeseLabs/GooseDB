@@ -210,7 +210,6 @@ pub struct WindowExpr {
     pub order_by: Vec<SortExpr>,
     pub frame: Option<WindowFrame>,
     pub filter: Option<Box<Expr>>,
-    pub output_name: String,
     pub data_type: DataType,
 }
 
@@ -222,7 +221,6 @@ impl PartialEq for WindowExpr {
             && self.order_by == other.order_by
             && self.frame == other.frame
             && self.filter == other.filter
-            && self.output_name == other.output_name
     }
 }
 
@@ -236,7 +234,6 @@ impl Hash for WindowExpr {
         self.order_by.hash(state);
         self.frame.hash(state);
         self.filter.hash(state);
-        self.output_name.hash(state);
     }
 }
 
@@ -315,31 +312,39 @@ impl WindowExpr {
     }
     pub fn stage_schema(
         windows: &[Self],
+        names: &[impl AsRef<str>],
         limit: Option<usize>,
         input: &Schema,
     ) -> Result<Schema, IrError> {
         let first = windows
             .first()
             .ok_or_else(|| IrError::invalid_plan("Empty window stage"))?;
+        if windows.len() != names.len() {
+            return Err(IrError::invalid_plan(format!(
+                "Window stage name count mismatch: {} windows, {} names",
+                windows.len(),
+                names.len()
+            )));
+        }
         if limit.is_some() && !Self::supports_prefix(windows) {
             return Err(IrError::invalid_plan(
                 "Partitioned Top-N requires ranking and prefix frames",
             ));
         }
         let mut schema = input.clone();
-        for w in windows {
+        for (w, name) in windows.iter().zip(names) {
+            let name = name.as_ref();
             if w.partition_by != first.partition_by || w.order_by != first.order_by {
                 return Err(IrError::invalid_plan(
                     "Window stage requires identical partition and sort keys",
                 ));
             }
-            if schema.index_of(&w.output_name).is_some() {
+            if schema.index_of(name).is_some() {
                 return Err(IrError::invalid_plan(format!(
-                    "Duplicate window output {}",
-                    w.output_name
+                    "Duplicate window output {name}"
                 )));
             }
-            schema.fields.push(w.field(input)?);
+            schema.fields.push(w.field(name, input)?);
         }
         Ok(schema)
     }
@@ -357,7 +362,7 @@ impl WindowExpr {
             .chain(self.order_by.iter_mut().map(|s| &mut s.expr))
             .chain(self.filter.as_deref_mut())
     }
-    pub fn field(&self, schema: &Schema) -> Result<Field, IrError> {
+    pub fn field(&self, name: impl Into<String>, schema: &Schema) -> Result<Field, IrError> {
         if let Some(frame) = self.frame {
             frame.validate_order(&self.order_by, schema)?;
         }
@@ -390,7 +395,7 @@ impl WindowExpr {
             for arg in self.args.iter().skip(1) {
                 arg.data_type(schema)?;
             }
-            return Ok(Field::new(&self.output_name, dt, true));
+            return Ok(Field::new(name, dt, true));
         }
         let arg = match self.args.as_slice() {
             [] if self.func.aggregate().is_none() || self.func == WindowFunc::Count => None,
@@ -426,7 +431,7 @@ impl WindowExpr {
             }
         };
         Ok(Field::new(
-            &self.output_name,
+            name,
             dt,
             self.func.aggregate().is_some() && self.func != WindowFunc::Count,
         ))
