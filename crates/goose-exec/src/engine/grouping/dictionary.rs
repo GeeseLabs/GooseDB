@@ -57,17 +57,26 @@ pub const PACKED_INLINE_STR_MAX: u32 = 3;
 pub fn split_dictionary_rows<'a>(
     rows: usize,
     drivers: usize,
-    mut columns: impl ExactSizeIterator<Item = &'a Vector>,
+    columns: impl ExactSizeIterator<Item = &'a Vector>,
 ) -> bool {
     if drivers <= 1 || rows < PARALLEL_ENCODE_MIN_ROWS {
         return false;
     }
     let workers = drivers.min(columns.len());
-    workers <= 1
-        || rows / workers >= PARALLEL_ENCODE_MIN_ROWS
-        || !columns.any(|column| {
-            matches!(column, Vector::Flat(goose_vector::FlatVector::Utf8 { buffers, .. }) if !buffers.is_empty())
-        })
+    let mut any_flat_utf8 = false;
+    let mut any_out_of_line = false;
+    for column in columns {
+        if let Vector::Flat(goose_vector::FlatVector::Utf8 { buffers, .. }) = column {
+            any_flat_utf8 = true;
+            if !buffers.is_empty() {
+                any_out_of_line = true;
+            }
+        }
+    }
+    if !any_flat_utf8 {
+        return false;
+    }
+    workers <= 1 || rows / workers >= PARALLEL_ENCODE_MIN_ROWS || !any_out_of_line
 }
 
 pub struct GroupDictionary {
@@ -185,11 +194,14 @@ fn payload_route<'a>(
 }
 
 /// Estimate uses of the payload at its originating hash probe, before later joins.
+/// Returns `(estimate, inline_estimate)`, where `inline_estimate` additionally
+/// tightens inner-join selectivity via column NDV so inline (`<= 12B`) string
+/// keys only encode when genuine probe reuse clears the higher inline threshold.
 fn probe_rows(
     mut plan: &PhysicalPlan,
     mut slot: usize,
     ctx: &ExecutionContext<'_>,
-) -> Option<usize> {
+) -> Option<(usize, usize)> {
     loop {
         match plan {
             PhysicalPlan::Project { input, exprs, .. } => {
@@ -218,8 +230,15 @@ fn probe_rows(
                 let (probe, build) =
                     join_input_slots(slot, left.schema_ref().len(), output_projection.as_ref());
                 if build.is_some() {
-                    return crate::planner::cardinality::estimated_filter_rows(left, ctx.catalog)
-                        .map(|n| n as usize);
+                    let filter_est =
+                        crate::planner::cardinality::estimated_filter_rows(left, ctx.catalog)?;
+                    let refined = crate::planner::cardinality::fact_rows(left, ctx.catalog)
+                        .map(|base| {
+                            base as f64
+                                * crate::planner::cardinality::selectivity(left, ctx.catalog, None)
+                        })
+                        .map_or(filter_est, |sel_est| filter_est.min(sel_est));
+                    return Some((filter_est.max(0.0) as usize, refined.max(0.0) as usize));
                 }
                 slot = probe?;
                 plan = left;
@@ -229,8 +248,28 @@ fn probe_rows(
     }
 }
 
+/// Whether every step prior to the candidate join is non-expanding, so a
+/// materialized pipeline source's row count is a hard upper bound on probe rows.
+fn prefix_is_non_expanding(prefix_before_join: &[StreamStep]) -> bool {
+    prefix_before_join.iter().all(|step| match step {
+        StreamStep::Filter { .. }
+        | StreamStep::Project { .. }
+        | StreamStep::Limit { .. }
+        | StreamStep::NotIn(_)
+        | StreamStep::ElidedJoinProject { .. } => true,
+        StreamStep::HashJoinProbe { table, .. } => {
+            matches!(
+                table.join_type,
+                JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMarkIn
+            ) || table.unique_integer_key_col().is_some()
+        }
+        _ => false,
+    })
+}
+
 pub fn prepare(
     steps: &mut [StreamStep],
+    materialized_source_rows: Option<usize>,
     req: &GroupingRequest<'_, '_>,
     ctx: &ExecutionContext<'_>,
 ) -> Vec<GroupDictionary> {
@@ -266,6 +305,7 @@ pub fn prepare(
     let mut encoded_groups = HashSet::new();
     for step_idx in 0..steps.len() {
         let (prefix, suffix) = steps.split_at_mut(step_idx + 1);
+        let (prefix_before_join, join_step) = prefix.split_at_mut(step_idx);
         let Some(StreamStep::HashJoinProbe {
             table,
             residual_filter: None,
@@ -273,7 +313,7 @@ pub fn prepare(
             output_schema,
             output_projection,
             ..
-        }) = prefix.last_mut()
+        }) = join_step.first_mut()
         else {
             continue;
         };
@@ -296,6 +336,7 @@ pub fn prepare(
             estimate: usize,
         }
         let mut verified_unique = false;
+        let mut prefix_non_expanding: Option<bool> = None;
         let mut candidates = Vec::new();
         let mut planned_groups = HashSet::new();
         let mut planned_packed = HashSet::new();
@@ -341,9 +382,18 @@ pub fn prepare(
             {
                 continue;
             }
-            let Some(estimate) = probe_rows(req.input, input_slot, ctx) else {
+            let Some((mut estimate, mut inline_estimate)) = probe_rows(req.input, input_slot, ctx)
+            else {
                 continue;
             };
+            if let Some(source_rows) = materialized_source_rows
+                && source_rows < estimate
+                && *prefix_non_expanding
+                    .get_or_insert_with(|| prefix_is_non_expanding(prefix_before_join))
+            {
+                estimate = source_rows;
+                inline_estimate = inline_estimate.min(source_rows);
+            }
             if build_rows == 0 || build_rows > estimate / MIN_PROBE_ROWS_PER_BUILD_ROW {
                 continue;
             }
@@ -362,7 +412,7 @@ pub fn prepare(
             let max_labels = (estimate / probe_label_div)
                 .min(build_cap)
                 .min(u32::MAX as usize);
-            let allow_inline = build_rows <= estimate / MIN_INLINE_PROBE_ROWS_PER_BUILD_ROW;
+            let allow_inline = build_rows <= inline_estimate / MIN_INLINE_PROBE_ROWS_PER_BUILD_ROW;
             let packed = if output_projection.is_some() {
                 table.right_col_map.as_ref().map_or(right, |m| m[right])
             } else {

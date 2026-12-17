@@ -382,12 +382,21 @@ pub(super) fn execute_grouping_filtered_inner<'plan>(
             None => {
                 let mut input = req.input.schema();
                 let mut output = req.schema.clone();
+                let materialized_source_rows = match &source {
+                    PipelineSource::Materialized { batches, .. } => Some(batches.num_rows()),
+                    _ => None,
+                };
                 dictionaries = ctx
                     .config
                     .fast_paths
                     .attempt(FastPath::AggGroupDictionary, || {
-                        Some(super::dictionary::prepare(&mut steps, &req, ctx))
-                            .filter(|encoded| !encoded.is_empty())
+                        Some(super::dictionary::prepare(
+                            &mut steps,
+                            materialized_source_rows,
+                            &req,
+                            ctx,
+                        ))
+                        .filter(|encoded| !encoded.is_empty())
                     })
                     .unwrap_or_default();
                 let mut groups = req.group_exprs;

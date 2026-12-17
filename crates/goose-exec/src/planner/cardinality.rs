@@ -229,7 +229,7 @@ pub fn filter_rows(p: &PhysicalPlan, catalog: &Catalog, ctes: &HashMap<u64, f64>
             Some(*fetch),
         ),
         HashAgg {
-            mode: HashAggMode::Final,
+            mode: HashAggMode::Final | HashAggMode::Single,
             group_exprs,
             input,
             ..
@@ -275,7 +275,7 @@ pub fn filter_rows(p: &PhysicalPlan, catalog: &Catalog, ctes: &HashMap<u64, f64>
     Some(factor * rows)
 }
 
-pub(super) fn selectivity(
+pub(crate) fn selectivity(
     p: &PhysicalPlan,
     catalog: &Catalog,
     stats: Option<&dyn StatisticsProvider>,
@@ -339,7 +339,7 @@ pub(crate) fn plan_base_rows(plan: &PhysicalPlan, catalog: &Catalog) -> Option<u
     base_rows(plan, catalog, false)
 }
 
-pub(super) fn fact_rows(plan: &PhysicalPlan, catalog: &Catalog) -> Option<u64> {
+pub(crate) fn fact_rows(plan: &PhysicalPlan, catalog: &Catalog) -> Option<u64> {
     base_rows(plan, catalog, true)
 }
 
