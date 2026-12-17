@@ -115,6 +115,9 @@ impl SqlBinder<'_> {
                     "TRY requires one unmodified expression"
                 ));
             }
+            if matches!(args_list, [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)]) {
+                exn::bail!(SqlError::invalid_sql("TRY requires a scalar expression"));
+            }
             let mut args = self.lower_fn_args(args_list, scope, aliases)?;
             let expr = args.remove(0);
             goose_function::check::validate_try_operand(&expr).map_err(SqlError::from_function)?;
@@ -245,23 +248,17 @@ impl SqlBinder<'_> {
         };
         let kind = window_func_kind(fname)
             .ok_or_else(|| SqlError::invalid_sql(format!("Unsupported window function {fname}")))?;
-        let mut args = self.lower_fn_args(args_list, scope, aliases)?;
-        if !kind.is_value() {
-            ensure_arity_untyped(fname, &args, usize::from(kind.aggregate().is_some()))?;
-        }
-        if args
-            .iter()
-            .any(|arg| matches!(arg, UntypedExpr::Wildcard { .. }) && kind != WindowFunc::Count)
+        let args = if kind == WindowFunc::Count
+            && matches!(args_list, [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)])
         {
-            exn::bail!(SqlError::invalid_sql(
-                "Only COUNT(*) accepts a wildcard argument"
-            ));
-        }
-        if kind == WindowFunc::Count
-            && matches!(args.as_slice(), [UntypedExpr::Wildcard { qualifier: None }])
-        {
-            args.clear();
-        }
+            Vec::new()
+        } else {
+            let args = self.lower_fn_args(args_list, scope, aliases)?;
+            if !kind.is_value() {
+                ensure_arity_untyped(fname, &args, usize::from(kind.aggregate().is_some()))?;
+            }
+            args
+        };
         let partition_by = spec
             .partition_by
             .iter()
@@ -318,21 +315,14 @@ impl SqlBinder<'_> {
         if kind == AggFunc::Count && args_list.is_empty() {
             exn::bail!(SqlError::invalid_sql("COUNT expects one argument or *"));
         }
-        let mut args = self.lower_fn_args(args_list, scope, aliases)?;
-        if kind == AggFunc::Count
+        let mut args = if kind == AggFunc::Count
             && !distinct
-            && matches!(args.as_slice(), [UntypedExpr::Wildcard { qualifier: None }])
+            && matches!(args_list, [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)])
         {
-            args.clear();
-        }
-        if args
-            .iter()
-            .any(|expr| matches!(expr, UntypedExpr::Wildcard { .. }))
-        {
-            exn::bail!(SqlError::invalid_sql(
-                "Only COUNT(*) accepts a wildcard argument"
-            ));
-        }
+            Vec::new()
+        } else {
+            self.lower_fn_args(args_list, scope, aliases)?
+        };
         let mut order_by = Vec::new();
         if matches!(fname, "PERCENTILE_CONT" | "PERCENTILE_DISC" | "MODE") {
             let [sort] = func.within_group.as_slice() else {
@@ -557,7 +547,9 @@ impl SqlBinder<'_> {
                     out.push(self.lower_expr(e, scope, aliases)?);
                 }
                 FunctionArg::Unnamed(FunctionArgExpr::Wildcard) => {
-                    out.push(UntypedExpr::Wildcard { qualifier: None });
+                    exn::bail!(SqlError::invalid_sql(
+                        "Only COUNT(*) accepts a wildcard argument"
+                    ));
                 }
                 _ => {
                     exn::bail!(SqlError::invalid_sql("Unsupported function argument"));

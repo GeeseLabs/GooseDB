@@ -24,7 +24,6 @@ use goose_ir::col_ref;
 use goose_ir::sum;
 
 use super::bindings::slot;
-use super::bindings::unalias;
 
 /// Resolve positional output lineage through projections containing only column reads.
 fn columns(mut p: &LogicalPlan) -> Option<(&LogicalPlan, Vec<usize>)> {
@@ -35,7 +34,7 @@ fn columns(mut p: &LogicalPlan) -> Option<(&LogicalPlan, Vec<usize>)> {
                 let schema = input.schema();
                 let mapped = exprs
                     .iter()
-                    .map(|e| slot(unalias(e), &schema))
+                    .map(|e| slot(e, &schema))
                     .collect::<Option<Vec<_>>>()?;
                 for c in &mut cols {
                     *c = *mapped.get(*c)?;
@@ -92,7 +91,7 @@ fn equijoin(plan: &LogicalPlan, kind: JoinType) -> Option<Equijoin<'_>> {
 }
 
 fn plain_aggregate(e: &Expr) -> Option<(AggFunc, &[Expr])> {
-    match unalias(e) {
+    match e {
         Expr::Aggregate {
             func,
             args,
@@ -203,7 +202,7 @@ fn reuse(p: &LogicalPlan) -> Option<LogicalPlan> {
         }
         let group_cols = keys
             .iter()
-            .map(|k| Some(source_cols[slot(unalias(k), &source_schema)?]))
+            .map(|k| Some(source_cols[slot(k, &source_schema)?]))
             .collect::<Option<Vec<_>>>()?;
         let mut raw = Vec::new();
         for (a, b) in &on {
@@ -247,7 +246,7 @@ fn reuse(p: &LogicalPlan) -> Option<LogicalPlan> {
         let groups = group_exprs
             .iter()
             .map(|e| {
-                let i = mapped(unalias(e))?.checked_sub(dim_start)?;
+                let i = mapped(e)?.checked_sub(dim_start)?;
                 let read = col_ref(dim.fields.get(i)?);
                 (slot(&read, &joined) == Some(i)).then_some(read)
             })

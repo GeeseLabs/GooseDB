@@ -24,7 +24,6 @@ use goose_ir::col;
 use goose_ir::col_ref;
 use goose_ir::lit;
 use goose_optimizer::OptimizerRule;
-use goose_optimizer::test_utils::bindings::unalias;
 use goose_optimizer::test_utils::join_reductions::*;
 #[test]
 fn anti_requires_a_null_rejecting_key_and_restores_the_original_schema() {
@@ -63,10 +62,11 @@ fn anti_requires_a_null_rejecting_key_and_restores_the_original_schema() {
             ..
         }
     ));
-    assert!(exprs[1..].iter().all(|v| matches!(
-        unalias(v),
-        Expr::Literal(ScalarValue::Null(DataType::Int64))
-    )));
+    assert!(
+        exprs[1..]
+            .iter()
+            .all(|v| matches!(v, Expr::Literal(ScalarValue::Null(DataType::Int64))))
+    );
 }
 
 #[test]

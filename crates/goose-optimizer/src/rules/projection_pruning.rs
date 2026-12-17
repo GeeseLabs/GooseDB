@@ -330,7 +330,7 @@ fn keeps_aggregate(
 /// Whether an unused aggregate reads an input expression that can fail. The
 /// interpreter evaluates those inputs for every row the aggregate consumes.
 fn aggregate_inputs_may_fail(agg: &Expr, input: &Schema) -> bool {
-    match super::bindings::unalias(agg) {
+    match agg {
         Expr::Aggregate {
             args,
             filter,
@@ -951,7 +951,7 @@ fn prune_inner(
             // A constant carries cardinality without keeping payloads alive under COUNT(*).
             let (final_exprs, final_schema, proj_changed) =
                 if kept_exprs.is_empty() && !exprs.is_empty() {
-                    let constant = vec![goose_ir::lit(true).alias("__const")];
+                    let constant = vec![goose_ir::lit(true)];
                     let already_const = *exprs == constant
                         && schema.len() == 1
                         && schema.field(0).name == "__const"

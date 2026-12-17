@@ -383,7 +383,7 @@ impl Agg {
         }
     }
 
-    fn expr(&self, schema: &Schema, name: &str) -> Expr {
+    fn expr(&self, schema: &Schema, _name: &str) -> Expr {
         let mut args: Vec<Expr> = self.arg.iter().map(|a| c(schema, a)).collect();
         args.extend(self.constant.clone().map(lit));
         args.extend(self.separator.map(|sep| lit(ScalarValue::Utf8(sep.into()))));
@@ -399,9 +399,7 @@ impl Agg {
             filter: self.filter.map(|f| Box::new(c(schema, f))),
             data_type: DataType::Null,
         };
-        goose_function::type_check_expr(aggregate, schema)
-            .unwrap()
-            .alias(name)
+        goose_function::type_check_expr(aggregate, schema).unwrap()
     }
 
     /// Evaluates the aggregate over the rows of one group, one row at a time.
@@ -688,12 +686,7 @@ impl Query {
                 keys,
             });
         }
-        let group_exprs: Vec<Expr> = self
-            .keys
-            .iter()
-            .enumerate()
-            .map(|(k, key)| c(&self.schema, key).alias(format!("g{k}")))
-            .collect();
+        let group_exprs: Vec<Expr> = self.keys.iter().map(|key| c(&self.schema, key)).collect();
         self.aggregate(scan, &self.schema, group_exprs, grouping_sets, defaults)
     }
 
@@ -713,7 +706,8 @@ impl Query {
             .collect();
         let mut fields: Vec<Field> = group_exprs
             .iter()
-            .map(|e| Field::new(e.output_name(), e.get_type(), true))
+            .enumerate()
+            .map(|(k, e)| Field::new(format!("g{k}"), e.get_type(), true))
             .collect();
         if !grouping_sets.is_empty() {
             fields.push(Field::new("set_id", DataType::Int64, false));
@@ -721,7 +715,8 @@ impl Query {
         fields.extend(
             aggr_exprs
                 .iter()
-                .map(|e| Field::new(e.output_name(), e.get_type(), true)),
+                .enumerate()
+                .map(|(n, e)| Field::new(format!("a{n}"), e.get_type(), true)),
         );
         LogicalPlan::Aggregate {
             default_groups,

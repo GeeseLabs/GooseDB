@@ -144,15 +144,8 @@ pub fn adjusted_decimal_product(
     try_operand(0).or_else(|| try_operand(1))
 }
 
-fn strip_alias(mut expr: &Expr) -> &Expr {
-    while let Expr::Alias { expr: inner, .. } = expr {
-        expr = inner;
-    }
-    expr
-}
-
 fn eval_trivial(expr: &Expr, batch: &RowVector) -> Option<exn::Result<Vector, ExecError>> {
-    match strip_alias(expr) {
+    match expr {
         Expr::Column {
             id,
             qualifier,
@@ -203,7 +196,7 @@ pub(crate) fn eval_on_rows(
     if rows.len() == batch.num_rows {
         return eval_expr(expr, batch);
     }
-    match strip_alias(expr) {
+    match expr {
         Expr::Literal(sv) => literal_vector(sv, rows.len()),
         Expr::Column { .. } => eval_expr(expr, batch)?
             .gather_with_indices(rows, &mut None)
@@ -234,14 +227,11 @@ pub fn eval_filter_with_active(
 
 #[stacksafe]
 pub(crate) fn filter_with<'a>(
-    mut expr: &'a Expr,
+    expr: &'a Expr,
     batch: &RowVector,
     active: Option<&SelectivityVector>,
     value: &mut impl FnMut(&'a Expr, Option<&SelectivityVector>) -> exn::Result<Vector, ExecError>,
 ) -> exn::Result<SelectivityVector, ExecError> {
-    while let Expr::Alias { expr: inner, .. } = expr {
-        expr = inner;
-    }
     let n = batch.num_rows;
     if n == 0 {
         return Ok(SelectivityVector::all(0));

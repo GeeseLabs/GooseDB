@@ -184,11 +184,7 @@ impl PhysicalPlanner<'_> {
                 &positions,
             );
         }
-        let requires_single_phase = aggr_exprs.iter().any(|aggregate| {
-            let expression = match aggregate {
-                Expr::Alias { expr, .. } => expr.as_ref(),
-                expression => expression,
-            };
+        let requires_single_phase = aggr_exprs.iter().any(|expression| {
             matches!(expression, Expr::Aggregate { func, distinct, .. }
                 if *distinct || func.is_holistic())
         });
@@ -393,15 +389,7 @@ fn lower_grouping_sets_to_expand(
         }
     }
     let expanded_group_exprs: Vec<Expr> = (0..=group_exprs.len())
-        .map(|i| {
-            let c = col_ref(expand_schema.field(i));
-            let target_name = &agg_schema.field(i).name;
-            if &expand_schema.field(i).name == target_name {
-                c
-            } else {
-                c.alias(target_name)
-            }
-        })
+        .map(|i| col_ref(expand_schema.field(i)))
         .collect();
     let expanded = PhysicalPlan::Expand {
         input: Box::new(child),
@@ -417,10 +405,7 @@ fn distinct_count_key(aggregates: &[Expr]) -> Option<&Expr> {
     let [aggregate] = aggregates else {
         return None;
     };
-    let agg = match aggregate {
-        Expr::Alias { expr, .. } => expr.as_ref(),
-        other => other,
-    };
+    let agg = aggregate;
     let Expr::Aggregate {
         func: AggFunc::Count,
         args,
@@ -596,11 +581,7 @@ fn analyze_distributed_distinct(
     let mut non_distinct: Vec<NonDistinctAggSpec> = Vec::new();
     let mut items: Vec<DistinctAggItem> = Vec::with_capacity(aggr_exprs.len());
 
-    for (i, agg_expr) in aggr_exprs.iter().enumerate() {
-        let inner = match agg_expr {
-            Expr::Alias { expr, .. } => expr.as_ref(),
-            other => other,
-        };
+    for (i, inner) in aggr_exprs.iter().enumerate() {
         let Expr::Aggregate {
             func,
             args,

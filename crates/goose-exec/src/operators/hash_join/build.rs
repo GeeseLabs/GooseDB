@@ -1389,11 +1389,7 @@ impl HashJoinTable {
             compact_batches_fast(batches, drivers)
         };
 
-        let key_ordinal = |key: &Expr| {
-            let expr = match key {
-                Expr::Alias { expr, .. } => expr.as_ref(),
-                other => other,
-            };
+        let key_ordinal = |expr: &Expr| {
             if let Expr::Column {
                 id,
                 qualifier,

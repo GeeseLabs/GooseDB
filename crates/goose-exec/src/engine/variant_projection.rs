@@ -61,8 +61,7 @@ fn record(expr: &Expr, schema: &Schema, uses: &mut [Uses]) -> bool {
         Expr::ScalarSubquery(_)
         | Expr::Exists { .. }
         | Expr::InSubquery { .. }
-        | Expr::OuterColumn { .. }
-        | Expr::Wildcard { .. } => false,
+        | Expr::OuterColumn { .. } => false,
         _ => !expr.any_child(|child| !record(child, schema, uses)),
     }
 }

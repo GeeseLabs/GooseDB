@@ -110,7 +110,7 @@ macro_rules! expr_children {
                     visit(right)
                 }
                 $(Self::$located { expr, .. } |)? Self::UnaryExpr { expr, .. } | Self::Cast { expr, .. }
-                | Self::TryCast { expr, .. } | Self::Try(expr) | Self::Alias { expr, .. }
+                | Self::TryCast { expr, .. } | Self::Try(expr)
                 | Self::InSubquery { expr, .. } | Self::IsNull(expr) | Self::IsNotNull(expr) => visit(expr),
                 Self::Case { operand, when_then, else_expr, .. } => {
                     if let Some(e) = operand { visit(e)?; }
@@ -128,7 +128,7 @@ macro_rules! expr_children {
                     list.$iter().try_for_each(visit)
                 }
                 Self::Column { .. } | Self::OuterColumn { .. } | Self::ScalarSubquery(_)
-                | Self::Exists { .. } | Self::Wildcard { .. } | Self::Literal(_) => Ok(()),
+                | Self::Exists { .. } | Self::Literal(_) => Ok(()),
             }
         }
     };
@@ -145,7 +145,6 @@ macro_rules! impl_expr_walk {
                     Self::Literal(_)
                         | Self::Column { .. }
                         | Self::OuterColumn { .. }
-                        | Self::Wildcard { .. }
                 )
             }
             $crate::expr::expr_children!(try_for_each_child, iter, as_deref $(; $located)?);

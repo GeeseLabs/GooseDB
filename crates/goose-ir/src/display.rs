@@ -257,7 +257,6 @@ impl Expr {
                 write!(f, "TRY_CAST({} AS {data_type})", labels.expr(expr))
             }
             Expr::Try(expr) => write!(f, "TRY({})", labels.expr(expr)),
-            Expr::Alias { expr, name } => write!(f, "{} AS {name}", labels.expr(expr)),
             Expr::Aggregate {
                 func,
                 args,
@@ -342,10 +341,6 @@ impl Expr {
                 let items = labels.list(list);
                 write!(f, "({}{not_s} IN ({items}))", labels.expr(expr))
             }
-            Expr::Wildcard { qualifier } => match qualifier {
-                Some(q) => write!(f, "{q}.*"),
-                None => write!(f, "*"),
-            },
         }
     }
 }
@@ -554,13 +549,28 @@ impl LogicalPlan {
             Self::Filter { predicate, .. } => {
                 ExplainNode::new("Filter").attr("predicate", labels.expr(predicate))
             }
-            Self::Project { exprs, .. } => {
-                ExplainNode::new("Project").attr("exprs", format!("[{}]", labels.list(exprs)))
+            Self::Project { exprs, schema, .. } => {
+                let items = exprs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| {
+                        let rendered = labels.expr(e).to_string();
+                        match schema.fields.get(i) {
+                            Some(field) if field.name != e.output_name() => {
+                                format!("{rendered} AS {}", field.name)
+                            }
+                            _ => rendered,
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                ExplainNode::new("Project").attr("exprs", format!("[{items}]"))
             }
             Self::Aggregate {
                 group_exprs,
                 grouping_sets,
                 aggr_exprs,
+                schema,
                 ..
             } => {
                 let sets = (!grouping_sets.is_empty()).then(|| {
@@ -579,10 +589,27 @@ impl LogicalPlan {
                         .join(", ");
                     format!("[{rendered}]")
                 });
+                let fmt_named = |exprs: &[Expr], offset: usize| {
+                    exprs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, e)| {
+                            let rendered = labels.expr(e).to_string();
+                            match schema.fields.get(offset + i) {
+                                Some(field) if field.name != e.output_name() => {
+                                    format!("{rendered} AS {}", field.name)
+                                }
+                                _ => rendered,
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let agg_offset = group_exprs.len() + usize::from(!grouping_sets.is_empty());
                 ExplainNode::new("Aggregate")
-                    .attr("groupBy", format!("[[{}]]", labels.list(group_exprs)))
+                    .attr("groupBy", format!("[[{}]]", fmt_named(group_exprs, 0)))
                     .optional("groupingSets", sets)
-                    .attr("aggr", format!("[[{}]]", labels.list(aggr_exprs)))
+                    .attr("aggr", format!("[[{}]]", fmt_named(aggr_exprs, agg_offset)))
             }
             Self::Join {
                 left,

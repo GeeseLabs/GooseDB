@@ -20,12 +20,13 @@ use goose_optimizer::test_utils::count_nodes;
 use goose_optimizer::test_utils::filter;
 use goose_optimizer::test_utils::join;
 use goose_optimizer::test_utils::project;
+use goose_optimizer::test_utils::project_named;
 use goose_optimizer::test_utils::scan;
 
 fn scalar(p: LogicalPlan, name: &str) -> LogicalPlan {
     let agg = count_star();
     let schema = Schema::new(vec![agg.to_field(&p.schema()).unwrap()]);
-    project(
+    project_named(
         LogicalPlan::Aggregate {
             input: Box::new(p),
             group_exprs: vec![],
@@ -34,18 +35,18 @@ fn scalar(p: LogicalPlan, name: &str) -> LogicalPlan {
             default_groups: vec![],
             schema,
         },
-        vec![col(agg.output_name()).alias(name)],
+        vec![(col(agg.output_name()), name)],
     )
 }
 #[test]
 fn existential_inequalities_preserve_composite_domains_and_observable_pairs() {
     let input = filter(scan("sales", &["k", "n", "v"]), is_not_null(col("v")));
     let side = |prefix: &str| {
-        project(
+        project_named(
             input.clone(),
             ["k", "n", "v"]
                 .iter()
-                .map(|n| col(*n).alias(format!("{prefix}{n}")))
+                .map(|n| (col(*n), format!("{prefix}{n}")))
                 .collect(),
         )
     };
@@ -275,8 +276,8 @@ fn aggregate_fusion_factors_common_conjuncts_and_preserves_partial_overlap() {
 fn shared_windows_and_sets_bind_self_join_columns_by_position() {
     let make = |l: &str, r: &str, wrong: bool| {
         let base = scan("items", &["id"]);
-        let a = project(base.clone(), vec![col("id").alias(format!("{l}.id"))]);
-        let b = project(base, vec![col("id").alias(format!("{r}.id"))]);
+        let a = project_named(base.clone(), vec![(col("id"), format!("{l}.id"))]);
+        let b = project_named(base, vec![(col("id"), format!("{r}.id"))]);
         let inner = join(
             a,
             b,
@@ -284,7 +285,7 @@ fn shared_windows_and_sets_bind_self_join_columns_by_position() {
             vec![(qualified_col(l, "id"), qualified_col(r, "id"))],
             Some(qualified_col(if wrong { r } else { l }, "id").gt(lit(0i64))),
         );
-        let projection = project(inner, vec![qualified_col(l, "id").alias("k")]);
+        let projection = project_named(inner, vec![(qualified_col(l, "id"), "k")]);
         let win = WindowExpr {
             func: WindowFunc::Rank,
             args: vec![],
@@ -365,9 +366,9 @@ fn anti_moves_through_computed_projection_to_owning_input_and_stabilizes() {
         vec![(col("a"), col("d"))],
         None,
     );
-    let p = project(
+    let p = project_named(
         inner,
-        vec![col("a").alias("k"), col("d").gt(lit(1i64)).alias("flag")],
+        vec![(col("a"), "k"), (col("d").gt(lit(1i64)), "flag")],
     );
     let tree = join(
         p,
@@ -443,10 +444,7 @@ fn shared_cte_filters_translate_alias_project_and_stacked_restrictions() {
         schema: cte_plan.schema().with_qualifier("q"),
     };
     let consumer = |n| {
-        let p = project(
-            cte_ref.clone(),
-            vec![qualified_col("q", "v").alias("renamed")],
-        );
+        let p = project_named(cte_ref.clone(), vec![(qualified_col("q", "v"), "renamed")]);
         filter(
             filter(p, col("renamed").lt(lit(9i64))),
             unary(UnaryOp::Not, col("renamed").eq(lit(n))),
@@ -526,7 +524,7 @@ fn bounded_multiwindow_accepts_rank_aliases_and_rejects_future_frames() {
             partition_limit: None,
             schema,
         });
-        let p = project(window, vec![col("r").alias("alias"), col("s")]);
+        let p = project_named(window, vec![(col("r"), "alias"), (col("s"), "s")]);
         for predicate in [
             Expr::Between {
                 expr: Box::new(col("alias")),

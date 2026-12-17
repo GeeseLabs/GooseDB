@@ -35,7 +35,6 @@ use goose_ir::sum;
 use super::bindings::map_columns;
 use super::bindings::slot;
 use super::bindings::total;
-use super::bindings::unalias;
 
 /// Group the fact input by its join keys. Outer joins still merge states after
 /// null extension. Inner joins can project them when each dimension group and
@@ -93,7 +92,7 @@ pub(super) fn place(
     let fact_right = match join_type {
         JoinType::Left => true,
         JoinType::Right => false,
-        JoinType::Inner => slot(unalias(&group_exprs[0]), joined)? < ls.len(),
+        JoinType::Inner => slot(&group_exprs[0], joined)? < ls.len(),
         _ => return None,
     };
     let (fact, dimension, offset, fs, ds) = if fact_right {
@@ -134,7 +133,7 @@ pub(super) fn place(
         let dim_offset = if fact_right { 0 } else { fs.len() };
         let group_slots: Vec<_> = group_exprs
             .iter()
-            .filter_map(|e| slot(unalias(e), joined)?.checked_sub(dim_offset))
+            .filter_map(|e| slot(e, joined)?.checked_sub(dim_offset))
             .collect();
         let dim = LogicalProperties::derive(dimension);
         if !dim.unique_on(&dimension_keys) || !dim.unique_on(&group_slots) {
@@ -199,7 +198,7 @@ pub(super) fn place(
             distinct: false,
             order_by,
             ..
-        } = unalias(agg)
+        } = agg
         else {
             return None;
         };

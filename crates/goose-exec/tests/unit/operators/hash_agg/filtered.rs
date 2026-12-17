@@ -242,8 +242,7 @@ mod tests {
         let aliased_pred = col("g").and(
             col("p")
                 .and(binary(lit(8i64), BinaryOp::IntDiv, col("d")).gt(lit(0i64)))
-                .or(col("q"))
-                .alias("rhs"),
+                .or(col("q")),
         );
         let mut aliased_spec = AggSpec::from_expr(&goose_ir::count_star(), &schema).unwrap();
         aliased_spec.filter_expr = Some(aliased_pred);

@@ -131,7 +131,6 @@ impl OptimizerRule for EagerDistinctPushdown {
 fn bare(expr: &Expr) -> Option<&str> {
     match expr {
         Expr::Column { name, .. } => Some(name.as_str()),
-        Expr::Alias { expr, .. } => bare(expr),
         _ => None,
     }
 }
@@ -563,10 +562,7 @@ fn cheaper_distinct(
 fn inline_projection(expr: &Expr, schema: &Schema, exprs: &[Expr]) -> Option<Expr> {
     super::bindings::map_columns(expr, |col_expr| {
         let idx = column_slot(col_expr, schema)?;
-        Some(match exprs.get(idx)? {
-            Expr::Alias { expr, .. } => expr.as_ref().clone(),
-            other => other.clone(),
-        })
+        Some(exprs.get(idx)?.clone())
     })
 }
 
@@ -808,16 +804,9 @@ fn push_distinct_below_join(
     let exprs: Vec<Expr> = output_slots
         .into_iter()
         .zip(&output_groups)
-        .map(|(slot, field)| {
-            let expr = match slot {
-                OutputSlot::FactKey(idx) => col_ref(&dedup_schema.fields[idx]),
-                OutputSlot::Expr(e) => e,
-            };
-            if expr.output_name() == field.name {
-                expr
-            } else {
-                expr.alias(&field.name)
-            }
+        .map(|(slot, _field)| match slot {
+            OutputSlot::FactKey(idx) => col_ref(&dedup_schema.fields[idx]),
+            OutputSlot::Expr(e) => e,
         })
         .collect();
     let mut fields = Vec::with_capacity(exprs.len());

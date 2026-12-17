@@ -199,10 +199,7 @@ fn using_coerces_key_types_and_merges_the_output_column() {
     ) else {
         panic!("{plan:?}");
     };
-    let merged = match &exprs[0] {
-        Expr::Alias { expr, .. } => expr.as_ref(),
-        other => other,
-    };
+    let merged = &exprs[0];
     assert!(
         matches!(
             merged,

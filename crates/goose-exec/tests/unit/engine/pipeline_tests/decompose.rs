@@ -1087,18 +1087,10 @@ fn preserved_membership_crosses_flipped_inner_join_into_grouped_probe() {
         Field::new("half_qty", half_ty.clone(), true),
     ]);
     let probe = PhysicalPlan::Project {
-        exprs: vec![
-            col("p_partkey").alias("sq6"),
-            col("p_suppkey").alias("sq7"),
-            col("half_qty"),
-        ],
+        exprs: vec![col("p_partkey"), col("p_suppkey"), col("half_qty")],
         schema: renamed.clone(),
         input: Box::new(PhysicalPlan::Project {
-            exprs: vec![
-                col("g_partkey").alias("p_partkey"),
-                col("g_suppkey").alias("p_suppkey"),
-                half.alias("half_qty"),
-            ],
+            exprs: vec![col("g_partkey"), col("g_suppkey"), half],
             schema: scaled,
             input: Box::new(PhysicalPlan::HashAgg {
                 input: scan("lineitem", &lineitem),
@@ -1129,7 +1121,7 @@ fn preserved_membership_crosses_flipped_inner_join_into_grouped_probe() {
     let mut joined = renamed.fields.clone();
     joined.extend(partsupp.fields.iter().cloned());
     let excess = PhysicalPlan::Project {
-        exprs: vec![col("ps_suppkey").alias("sq9")],
+        exprs: vec![col("ps_suppkey")],
         schema: Schema::new(vec![field("sq9", &DataType::Int64)]),
         input: Box::new(PhysicalPlan::HashJoin {
             build_side: Default::default(),

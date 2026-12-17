@@ -125,12 +125,7 @@ fn bind_consumers(
                 if goose_ir::properties::column_slot(&direct, &cte.schema).is_some() {
                     direct
                 } else {
-                    let src = goose_ir::col_ref(cte.schema.field(i));
-                    if src.output_name() == f.name {
-                        src
-                    } else {
-                        src.alias(&f.name)
-                    }
+                    goose_ir::col_ref(cte.schema.field(i))
                 }
             })
             .collect();

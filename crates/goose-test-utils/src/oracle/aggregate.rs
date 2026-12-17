@@ -27,14 +27,10 @@ use crate::TestUtilError;
 
 pub(super) fn eval_oracle_agg(
     ctx: &SessionContext,
-    mut expr: &Expr,
+    expr: &Expr,
     schema: &Schema,
     rows: &[Vec<ScalarValue>],
 ) -> exn::Result<ScalarValue, TestUtilError> {
-    // PIVOT names its filtered aggregates directly in the aggregate list.
-    while let Expr::Alias { expr: inner, .. } = expr {
-        expr = inner;
-    }
     let Expr::Aggregate {
         func,
         args,

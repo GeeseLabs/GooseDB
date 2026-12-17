@@ -38,7 +38,7 @@ FROM dim d
 ORDER BY d.id NULLS LAST
 ---- optimized
 Sort: [id ASC NULLS LAST]
-└─ Project: [id, CASE WHEN CASE WHEN (__subquery_6 IS NULL) THEN false AS __subquery_2 ELSE __subquery_5 END THEN CASE WHEN (__subquery_6 IS NULL) THEN 0 ELSE __subquery_3 END ELSE NULL END AS big_cnt]
+└─ Project: [id, CASE WHEN CASE WHEN (__subquery_6 IS NULL) THEN false ELSE __subquery_5 END THEN CASE WHEN (__subquery_6 IS NULL) THEN 0 ELSE __subquery_3 END ELSE NULL END AS big_cnt]
    └─ Join (Left): on=[id = __subquery_4]
       ├─ TableScan: dim projection=[id]
       └─ Project: [COUNT(*) AS __subquery_3, __subquery_0 AS __subquery_4, (COUNT(*) >= 2) AS __subquery_5, true AS __subquery_6]
@@ -125,15 +125,15 @@ Sort: [id ASC NULLS LAST]
       │     │     │  └─ Join (Cross): on=[]
       │     │     │     ├─ Project: [id, val, val AS __subquery_0]
       │     │     │     │  └─ TableScan: metrics projection=[id, val]
-      │     │     │     └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*), COUNT(val), MIN(val)]]
+      │     │     │     └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS __subquery_1, COUNT(val) AS __subquery_2, MIN(val) AS __subquery_3]]
       │     │     │        └─ Project: [val]
       │     │     │           └─ Filter: (grp = 1)
       │     │     │              └─ TableScan: metrics projection=[grp, val], filters=[(grp = 1)]
-      │     │     └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*), COUNT(val), MAX(val)]]
+      │     │     └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS __subquery_5, COUNT(val) AS __subquery_6, MAX(val) AS __subquery_7]]
       │     │        └─ TableScan: empty_tbl projection=[val]
-      │     └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*), COUNT(val), MAX(val)]]
+      │     └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS __subquery_9, COUNT(val) AS __subquery_10, MAX(val) AS __subquery_11]]
       │        └─ TableScan: null_only projection=[val]
-      └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*), COUNT(val), MIN(val)]]
+      └─ Aggregate: groupBy=[[]], aggr=[[COUNT(*) AS __subquery_13, COUNT(val) AS __subquery_14, MIN(val) AS __subquery_15]]
          └─ Project: [val]
             └─ Filter: (grp = 2)
                └─ TableScan: metrics projection=[grp, val], filters=[(grp = 2)]
@@ -229,7 +229,7 @@ WithCtes
             ├─ CteRef 1
             └─ Project: [__outer_state_0 AS __subquery_4, __subquery_1 AS __subquery_5, true AS __subquery_6]
                └─ Join (Inner): on=[k = __subquery_1]
-                  ├─ Aggregate: groupBy=[[k]], aggr=[[MAX(qty)]]
+                  ├─ Aggregate: groupBy=[[k]], aggr=[[MAX(qty) AS __outer_state_0]]
                   │  └─ TableScan: fact projection=[k, qty]
                   └─ Aggregate: groupBy=[[__subquery_1]], aggr=[[]]
                      └─ Project: [grp AS __subquery_1]

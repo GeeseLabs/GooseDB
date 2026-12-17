@@ -23,7 +23,6 @@ use goose_ir::StatisticsProvider;
 use goose_ir::col_ref;
 
 use super::bindings::column_id;
-use super::bindings::unalias;
 use crate::cardinality::estimate_cardinality;
 
 fn inner_first(
@@ -183,7 +182,7 @@ fn push(
             schema,
         } => {
             let keys = translate(schema, &|i| {
-                let src = unalias(exprs.get(i)?);
+                let src = exprs.get(i)?;
                 matches!(src, Expr::Column { .. }).then(|| src.clone())
             })?;
             if let Some(pushed) = push(input, build, &keys, ty, stats) {
@@ -193,9 +192,7 @@ fn push(
             // avoids expression computation and widens the probe payload (fighting
             // `FinalProjectionPruning`).
             let pure_columns = exprs.len() <= input.schema_ref().len()
-                && exprs
-                    .iter()
-                    .all(|e| matches!(unalias(e), Expr::Column { .. }));
+                && exprs.iter().all(|e| matches!(e, Expr::Column { .. }));
             if pure_columns {
                 return None;
             }

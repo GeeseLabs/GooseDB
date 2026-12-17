@@ -272,10 +272,9 @@ impl SpillRun {
         let program = PreparedValue::new(stage.pool.as_ref());
         if ops > 1 {
             match key {
-                Expr::Alias { expr, .. }
-                | Expr::IsNull(expr)
-                | Expr::IsNotNull(expr)
-                | Expr::TryCast { expr, .. } => return self.validate_key(stage, expr),
+                Expr::IsNull(expr) | Expr::IsNotNull(expr) | Expr::TryCast { expr, .. } => {
+                    return self.validate_key(stage, expr);
+                }
                 Expr::Cast { expr, .. } | Expr::UnaryExpr { expr, .. } => {
                     self.validate_key(stage, expr)?;
                 }

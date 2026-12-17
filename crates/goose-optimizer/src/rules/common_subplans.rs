@@ -466,16 +466,10 @@ fn optimize_common_subplans(
             let exprs = columns
                 .iter()
                 .zip(&schema.fields)
-                .map(|(&i, d)| {
+                .map(|(&i, _d)| {
                     let f = fresh_source.field(i);
                     let e = col_ref(f);
-                    (slot(&e, &fresh_source) == Some(i)).then(|| {
-                        if e.output_name() == d.name {
-                            e
-                        } else {
-                            e.alias(&d.name)
-                        }
-                    })
+                    (slot(&e, &fresh_source) == Some(i)).then_some(e)
                 })
                 .collect::<Option<Vec<_>>>();
             if let Some(exprs) = exprs {
@@ -619,14 +613,7 @@ fn optimize_common_subplans(
                                 .fields
                                 .iter()
                                 .zip(&schema.fields)
-                                .map(|(src, dst)| {
-                                    let e = col_ref(src);
-                                    if e.output_name() == dst.name {
-                                        e
-                                    } else {
-                                        e.alias(&dst.name)
-                                    }
-                                })
+                                .map(|(src, _dst)| col_ref(src))
                                 .collect();
                             Transformed::yes(LogicalPlan::Project {
                                 input: Box::new(def),

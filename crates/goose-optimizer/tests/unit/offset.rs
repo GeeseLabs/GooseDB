@@ -38,7 +38,6 @@ use goose_optimizer::test_utils::algebra::filter_bounds_test_counters as filter_
 use goose_optimizer::test_utils::algebra::reset_bounds_test_counters as reset_test_counters;
 use goose_optimizer::test_utils::filter;
 use goose_optimizer::test_utils::join;
-use goose_optimizer::test_utils::project;
 use goose_optimizer::test_utils::scan;
 
 fn values(lo: i64, hi: i64) -> LogicalPlan {
@@ -90,7 +89,8 @@ fn follows_only_the_requested_non_null_join_values() {
     let scan = LogicalPlan::TableScan(spec);
     assert_eq!(range(&scan, 0), None);
     let restricted = filter(scan, col("x").gte(lit(-3i64)).and(col("x").lte(lit(8i64))));
-    let projected = project(restricted, vec![(col("x") + lit(1i64)).alias("y")]);
+    let projected =
+        goose_optimizer::test_utils::project_named(restricted, vec![(col("x") + lit(1i64), "y")]);
     assert_eq!(range(&projected, 0), Some((-2, 9)));
 }
 

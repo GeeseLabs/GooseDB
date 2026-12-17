@@ -258,7 +258,7 @@ impl Rewrite {
         let present = Field::new(self.fresh(), DataType::Boolean, false).with_id(next_column_id());
         let mut fields = plan.schema().fields;
         let mut exprs: Vec<_> = fields.iter().map(col_ref).collect();
-        exprs.push(lit(true).alias(&present.name));
+        exprs.push(lit(true));
         fields.push(present.clone());
         (
             LogicalPlan::Project {
@@ -316,7 +316,7 @@ impl Rewrite {
                             .enumerate()
                             .all(|(i, ((expr, out_f), in_f))| {
                                 matches!(
-                                    crate::rules::bindings::unalias(expr),
+                                    expr,
                                     Expr::Column { id, name, qualifier, .. }
                                         if visible.resolve_column(*id, qualifier.as_deref(), name) == Some(i)
                                 ) && out_f == in_f
@@ -342,8 +342,10 @@ impl Rewrite {
                                 correlation_key(predicate).ok_or_else(|| {
                                     IrError::invalid_plan("Expected a binding key below DISTINCT")
                                 })?;
-                            let key = inner.alias(self.fresh());
-                            let field = key.to_field(&child_schema)?.with_id(next_column_id());
+                            let key = inner;
+                            let field = key
+                                .to_named_field(&child_schema, self.fresh())?
+                                .with_id(next_column_id());
                             *predicate = goose_ir::binary(outer, op, col_ref(&field));
                             fields.push(field);
                             exprs.push(key);
@@ -592,16 +594,20 @@ impl Rewrite {
         let mut rename = InnerColumns::new(&child_schema);
         let mut fields = std::mem::take(&mut schema.fields);
         for i in rename.required(&child.predicates)? {
-            let e = rename.column(i)?.alias(self.fresh());
-            let f = e.to_field(&child_schema)?.with_id(next_column_id());
+            let e = rename.column(i)?;
+            let f = e
+                .to_named_field(&child_schema, self.fresh())?
+                .with_id(next_column_id());
             rename.replacements.insert(i, col_ref(&f));
             fields.push(f);
             exprs.push(e);
         }
         if let Some(guard) = child.valid.take() {
             let key = self.fresh();
-            let e = guard.alias(&key);
-            let f = e.to_field(&child_schema)?.with_id(next_column_id());
+            let e = guard;
+            let f = e
+                .to_named_field(&child_schema, &key)?
+                .with_id(next_column_id());
             child.valid = Some(col_ref(&f));
             fields.push(f);
             exprs.push(e);
@@ -651,9 +657,9 @@ impl Rewrite {
                 IrError::invalid_sql("Correlated aggregate requires equality correlation keys")
             })?;
             let key = self.fresh();
-            let expr = inner.alias(&key);
+            let expr = inner;
             let f = expr
-                .to_field(&child.plan.schema())?
+                .to_named_field(&child.plan.schema(), &key)?
                 .with_id(next_column_id());
             let key_ref = col_ref(&f);
             fields.insert(group_exprs.len(), f);
@@ -667,7 +673,7 @@ impl Rewrite {
                 .collect();
             for (a, default) in aggr_exprs.iter().zip(&mut defaults[group_exprs.len()..]) {
                 if matches!(
-                    crate::rules::bindings::unalias(a),
+                    a,
                     Expr::Aggregate {
                         func: AggFunc::Count | AggFunc::ApproxCountDistinct,
                         ..
@@ -710,9 +716,9 @@ impl Rewrite {
                     column
                 }
                 None => {
-                    let expr = columns.column(i)?.alias(self.fresh());
+                    let expr = columns.column(i)?;
                     let field = expr
-                        .to_field(columns.source.schema())?
+                        .to_named_field(columns.source.schema(), self.fresh())?
                         .with_id(next_column_id());
                     let column = col_ref(&field);
                     aliases.push((expr, field));

@@ -927,8 +927,7 @@ pub fn count_fallible_ops(expr: &goose_ir::Expr, schema: &Schema) -> usize {
         return 0;
     }
     let count = match expr {
-        goose_ir::Expr::Alias { expr, .. }
-        | goose_ir::Expr::IsNull(expr)
+        goose_ir::Expr::IsNull(expr)
         | goose_ir::Expr::IsNotNull(expr)
         | goose_ir::Expr::TryCast { expr, .. } => count_fallible_ops(expr, schema),
         goose_ir::Expr::Cast { expr, data_type } => {

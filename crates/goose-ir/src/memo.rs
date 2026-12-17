@@ -635,9 +635,6 @@ pub fn physical_expr_eq(a: &Expr, b: &Expr) -> bool {
         (Try(ea), Try(eb)) | (IsNull(ea), IsNull(eb)) | (IsNotNull(ea), IsNotNull(eb)) => {
             physical_expr_eq(ea, eb)
         }
-        (Alias { expr: ea, name: na }, Alias { expr: eb, name: nb }) => {
-            na == nb && physical_expr_eq(ea, eb)
-        }
         (
             Aggregate {
                 func: fa,
@@ -752,7 +749,6 @@ pub fn physical_expr_eq(a: &Expr, b: &Expr) -> bool {
                 && la.len() == lb.len()
                 && la.iter().zip(lb).all(|(x, y)| physical_expr_eq(x, y))
         }
-        (Wildcard { qualifier: qa }, Wildcard { qualifier: qb }) => qa == qb,
         (Grouping(ga), Grouping(gb)) => {
             ga.len() == gb.len() && ga.iter().zip(gb).all(|(x, y)| physical_expr_eq(x, y))
         }
@@ -851,10 +847,6 @@ fn physical_expr_hash<H: Hasher>(e: &Expr, state: &mut H) {
             physical_expr_hash(expr, state);
         }
         Try(expr) | IsNull(expr) | IsNotNull(expr) => physical_expr_hash(expr, state),
-        Alias { expr, name } => {
-            name.hash(state);
-            physical_expr_hash(expr, state);
-        }
         Aggregate {
             func,
             args,
@@ -941,7 +933,6 @@ fn physical_expr_hash<H: Hasher>(e: &Expr, state: &mut H) {
                 physical_expr_hash(item, state);
             }
         }
-        Wildcard { qualifier } => qualifier.hash(state),
         Grouping(exprs) => {
             exprs.len().hash(state);
             for item in exprs {

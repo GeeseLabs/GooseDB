@@ -106,8 +106,19 @@ impl PhysicalPlan {
             Self::Filter { predicate, .. } => {
                 ExplainNode::new("FilterExec").attr("predicate", predicate)
             }
-            Self::Project { exprs, .. } => {
-                ExplainNode::new("ProjectExec").attr("exprs", format!("[{}]", join_display(exprs)))
+            Self::Project { exprs, schema, .. } => {
+                let items = exprs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| match schema.fields.get(i) {
+                        Some(field) if field.name != e.output_name() => {
+                            format!("{e} AS {}", field.name)
+                        }
+                        _ => e.to_string(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                ExplainNode::new("ProjectExec").attr("exprs", format!("[{items}]"))
             }
             Self::HashAgg {
                 group_exprs,

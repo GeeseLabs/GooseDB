@@ -138,12 +138,9 @@ pub fn distinct_tuple_bound(plan: &LogicalPlan, stats: &dyn StatisticsProvider) 
 
 fn expression_origin<'a>(
     p: &'a LogicalPlan,
-    mut expr: &Expr,
+    expr: &Expr,
     ctes: &HashMap<u64, &'a LogicalPlan>,
 ) -> Option<ColumnOrigin<'a>> {
-    while let Expr::Alias { expr: inner, .. } = expr {
-        expr = inner;
-    }
     let Expr::Column {
         id,
         qualifier,

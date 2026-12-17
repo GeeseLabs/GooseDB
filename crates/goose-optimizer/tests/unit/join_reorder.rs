@@ -541,7 +541,7 @@ fn reorders_three_way_join_through_trivial_using_projects_with_fk_ndv() {
     let j1 = inner_join(fact, dim_a, vec![(col_ref(&fact_key), col_ref(&a_key))]);
     let using_proj = LogicalPlan::Project {
         input: Box::new(j1),
-        exprs: vec![col_ref(&fact_key).alias("k")],
+        exprs: vec![col_ref(&fact_key)],
         schema: Schema::new(vec![using_key.clone()]),
     };
     let j2 = inner_join(
@@ -1025,16 +1025,16 @@ fn repeated_projected_operands_visit_each_slot_once() {
     use goose_ir::lit;
     use goose_optimizer::test_utils::bound_field;
     use goose_optimizer::test_utils::bound_scan;
-    use goose_optimizer::test_utils::project;
 
     let x = bound_field("x", DataType::Int8);
     let mut plan = bound_scan("t", &[&x], vec![]);
     const DEPTH: usize = 30;
     for level in 1..=DEPTH {
         let input = col_ref(plan.schema_ref().field(0));
-        plan = project(
+        let name = format!("x{level}");
+        plan = goose_optimizer::test_utils::project_named(
             plan,
-            vec![(input.clone() * input).alias(format!("x{level}"))],
+            vec![(input.clone() * input, name.as_str())],
         );
     }
     let ctes = HashMap::new();
@@ -1159,7 +1159,7 @@ fn only_the_root_join_can_defer_a_fallible_residual() {
         );
         let projected = LogicalPlan::Project {
             input: Box::new(ab.clone()),
-            exprs: vec![col_ref(&b).alias("y"), col_ref(&a).alias("x")],
+            exprs: vec![col_ref(&b), col_ref(&a)],
             schema: Schema::new(vec![y.clone(), x.clone()]),
         };
         let predicate = if lower {
@@ -1620,7 +1620,6 @@ fn unrelated_product_savings_cannot_pay_for_a_delayed_bridge() {
     use goose_optimizer::test_utils::MockStats;
     use goose_optimizer::test_utils::inner_join;
     use goose_optimizer::test_utils::join;
-    use goose_optimizer::test_utils::project;
     use goose_optimizer::test_utils::scan;
 
     let predicate = col("ax").lt(col("ct"));
@@ -1648,7 +1647,7 @@ fn unrelated_product_savings_cannot_pay_for_a_delayed_bridge() {
         let mut baseline = None;
         for d in [
             scan("d", &["d"]),
-            project(scan("d", &["ak"]), vec![col("ak").alias("d")]),
+            goose_optimizer::test_utils::project_named(scan("d", &["ak"]), vec![(col("ak"), "d")]),
         ] {
             let mut on = vec![(col("ak"), col("ka")), (col("ck"), col("kc"))];
             if connected {
@@ -1841,7 +1840,6 @@ fn opaque_bridge_keeps_the_optimized_projected_input() {
     use goose_optimizer::test_utils::filter;
     use goose_optimizer::test_utils::inner_join;
     use goose_optimizer::test_utils::join;
-    use goose_optimizer::test_utils::project;
     use goose_optimizer::test_utils::scan;
 
     let stats = MockStats::rows([
@@ -1862,9 +1860,9 @@ fn opaque_bridge_keeps_the_optimized_projected_input() {
     let q = scan("q", &["qk", "qx"]);
     let r = scan("r", &["rid"]);
     let on = vec![(col("pid"), col("rid"))];
-    let x = project(
+    let x = goose_optimizer::test_utils::project_named(
         inner_join(cross(p.clone(), q), r.clone(), on.clone()),
-        vec![col("qk"), col("qx"), lit(1_i64).alias("dummy")],
+        vec![(col("qk"), "qk"), (col("qx"), "qx"), (lit(1_i64), "dummy")],
     );
     let c = scan("c", &["ct"]);
     let h = |input| filter(cross(input, c.clone()), col("qx").lt(col("ct")));
@@ -1999,7 +1997,6 @@ fn rejected_products_visit_each_projected_input_once() {
     use goose_ir::lit;
     use goose_optimizer::test_utils::inner_join;
     use goose_optimizer::test_utils::join;
-    use goose_optimizer::test_utils::project;
     use goose_optimizer::test_utils::scan;
 
     struct Visits(AtomicUsize);
@@ -2035,7 +2032,10 @@ fn rejected_products_visit_each_projected_input_once() {
                 scan(&format!("b{i}"), &["bk"]),
                 vec![(col("ak"), col("bk"))],
             );
-            plan = cross(ab, project(plan, vec![lit(1_i64).alias("dummy")]));
+            plan = cross(
+                ab,
+                goose_optimizer::test_utils::project_named(plan, vec![(lit(1_i64), "dummy")]),
+            );
         }
         let stats = Visits(AtomicUsize::new(0));
         let trace = RefCell::new(JoinTrace::default());

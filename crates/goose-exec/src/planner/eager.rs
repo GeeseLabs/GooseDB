@@ -29,6 +29,7 @@ fn expand(
     input: &PhysicalPlan,
     groups: &[Expr],
     args: &[Expr],
+    agg_schema: &Schema,
     catalog: &HashMap<String, Arc<dyn TableSource>>,
     stats: Option<&dyn goose_ir::StatisticsProvider>,
 ) -> exn::Result<Option<PhysicalPlan>, ExecError> {
@@ -122,7 +123,13 @@ fn expand(
     }
     let names = groups
         .iter()
-        .map(Expr::output_name)
+        .enumerate()
+        .map(|(i, e)| {
+            agg_schema
+                .fields
+                .get(i)
+                .map_or_else(|| e.output_name(), |f| f.name.clone())
+        })
         .chain(states.iter().map(|f| f.name.clone()))
         .collect::<Vec<_>>();
     let mut schema =
@@ -779,16 +786,9 @@ pub fn join(
     let mut exprs: Vec<Expr> = output_slots
         .into_iter()
         .zip(&output_groups)
-        .map(|(slot, field)| {
-            let expr = match slot {
-                OutputSlot::FactKey(idx) => col_ref(&base_schema.fields[idx]),
-                OutputSlot::Expr(e) => e,
-            };
-            if expr.output_name() == field.name {
-                expr
-            } else {
-                expr.alias(&field.name)
-            }
+        .map(|(slot, _field)| match slot {
+            OutputSlot::FactKey(idx) => col_ref(&base_schema.fields[idx]),
+            OutputSlot::Expr(e) => e,
         })
         .collect();
     let mut fields = Vec::with_capacity(exprs.len() + states.len());
@@ -878,7 +878,7 @@ pub fn plan(
     {
         return Ok(None);
     }
-    let stream = match expand(input, groups, args, catalog, stats)? {
+    let stream = match expand(input, groups, args, schema, catalog, stats)? {
         Some(p) => Some(p),
         None => join(
             input,

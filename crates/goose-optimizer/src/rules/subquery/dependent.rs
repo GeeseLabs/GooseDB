@@ -37,7 +37,6 @@ use super::conditional;
 use super::has_parent_reference;
 use crate::rules::bindings::resolved_col_ref;
 use crate::rules::bindings::same_physical_expr;
-use crate::rules::bindings::unalias;
 
 pub struct DependentJoin {
     domain: LogicalPlan,
@@ -151,9 +150,10 @@ impl DependentJoin {
                 continue;
             };
             let expr = resolved_col_ref(&outer_schema, slot)
-                .ok_or_else(|| IrError::invalid_plan("Ambiguous dependent join binding"))?
-                .alias(rewrite.fresh());
-            let field = expr.to_field(&outer_schema)?.with_id(next_column_id());
+                .ok_or_else(|| IrError::invalid_plan("Ambiguous dependent join binding"))?;
+            let field = expr
+                .to_named_field(&outer_schema, rewrite.fresh())?
+                .with_id(next_column_id());
             exprs.push(expr);
             bindings.push((reference, field));
         }
@@ -329,7 +329,7 @@ impl DependentJoin {
                     right_key.name = rewrite.fresh();
                     let l = col_ref(&left_key);
                     let r = col_ref(&right_key);
-                    right_exprs.push(l.clone().alias(&right_key.name));
+                    right_exprs.push(l.clone());
                     aliases.insert(left_key.column_id(), r.clone());
                     conditions.push(binary(l.clone(), BinaryOp::IsNotDistinctFrom, r.clone()));
                     output.push(match join_type {
@@ -430,7 +430,7 @@ impl DependentJoin {
                         .iter()
                         .map(|a| {
                             matches!(
-                                unalias(a),
+                                a,
                                 Expr::Aggregate {
                                     func: AggFunc::Count | AggFunc::ApproxCountDistinct,
                                     ..
@@ -467,7 +467,7 @@ impl DependentJoin {
         for f in self.fields() {
             let mut right = f.clone().with_id(next_column_id());
             right.name = rewrite.fresh();
-            exprs.push(col_ref(&f).alias(&right.name));
+            exprs.push(col_ref(&f));
             conditions.push(binary(
                 col_ref(&f),
                 BinaryOp::IsNotDistinctFrom,
@@ -514,7 +514,7 @@ impl DependentJoin {
         for field in self.fields() {
             let mut fresh = field.clone().with_id(next_column_id());
             fresh.name = rewrite.fresh();
-            left_exprs.push(col_ref(&field).alias(&fresh.name));
+            left_exprs.push(col_ref(&field));
             keys.push(binary(
                 col_ref(&field),
                 BinaryOp::IsNotDistinctFrom,

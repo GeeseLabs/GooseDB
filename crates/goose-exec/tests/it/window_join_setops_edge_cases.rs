@@ -981,7 +981,7 @@ fn qualify_combines_with_grouping_having_and_multiple_window_specs() {
             default_groups: vec![],
             input: scan("t", &schema),
             group_exprs: vec![c(&schema, "g")],
-            aggr_exprs: vec![goose_ir::sum(c(&schema, "v")).alias("total")],
+            aggr_exprs: vec![goose_ir::sum(c(&schema, "v"))],
             schema: agg_schema.clone(),
         }),
         // HAVING total > 40
@@ -1642,14 +1642,11 @@ fn check_spilled_joins(
                 Field::new("rows", DataType::Int64, false),
                 Field::new("lv", DataType::Int64, true),
             ];
-            let mut aggr_exprs = vec![
-                goose_ir::count_star().alias("rows"),
-                goose_ir::sum(c(&ls, "lv")).alias("lv"),
-            ];
+            let mut aggr_exprs = vec![goose_ir::count_star(), goose_ir::sum(c(&ls, "lv"))];
             let mut expected = vec![i(rows), if rows == 0 { ni() } else { i(lv) }];
             if !left_only {
                 fields.push(Field::new("rw", DataType::Int64, true));
-                aggr_exprs.push(goose_ir::sum(c(&rs, "rw")).alias("rw"));
+                aggr_exprs.push(goose_ir::sum(c(&rs, "rw")));
                 expected.push(if rw_rows == 0 { ni() } else { i(rw) });
             }
             let plan = LogicalPlan::Aggregate {
@@ -1992,13 +1989,11 @@ fn set_operations_over_coerced_numeric_and_decimal_branches() {
             Expr::Cast {
                 expr: Box::new(c(&narrow, "n")),
                 data_type: DataType::Int64,
-            }
-            .alias("n"),
+            },
             Expr::Cast {
                 expr: Box::new(c(&narrow, "d")),
                 data_type: DataType::Decimal(12, 3),
-            }
-            .alias("d"),
+            },
         ],
         schema: wide.clone(),
     };

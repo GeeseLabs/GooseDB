@@ -21,6 +21,7 @@ use goose_ir::Field;
 use goose_ir::Schema;
 use goose_ir::next_column_id;
 
+use super::expr::NamedExpr;
 use crate::error::SqlError;
 use crate::syntax::ast;
 
@@ -283,11 +284,12 @@ pub(super) fn name_distance(left: &str, right: &str) -> Option<usize> {
 }
 
 /// Stamps unique [`ColumnId`]s onto a projection's output fields, preserving input IDs on
-/// non-duplicated bare column pass-throughs so identity projections remain recognizable.
-pub(super) fn assign_project_ids(exprs: &[Expr], fields: &mut [Field]) {
+/// non-duplicated unaliased bare column pass-throughs so identity projections remain recognizable.
+pub(super) fn assign_project_ids(projs: &[NamedExpr], fields: &mut [Field]) {
     let mut seen = HashSet::new();
-    for (expr, field) in exprs.iter().zip(fields.iter_mut()) {
-        if let Expr::Column { id, .. } = expr
+    for (proj, field) in projs.iter().zip(fields.iter_mut()) {
+        if !proj.aliased
+            && let Expr::Column { id, .. } = &proj.expr
             && id.is_bound()
             && seen.insert(*id)
         {
@@ -302,14 +304,17 @@ pub(super) fn assign_project_ids(exprs: &[Expr], fields: &mut [Field]) {
 
 pub(super) fn build_output_scope(
     out_schema: &Schema,
-    out_exprs: &[Expr],
+    out_projs: &[NamedExpr],
     from_scope: &BindScope,
 ) -> BindScope {
     let mut cols = Vec::with_capacity(out_schema.len());
     for (idx, field) in out_schema.fields.iter().enumerate() {
         let mut qualifier_parts = Vec::new();
         let mut qualifier_suffixes = false;
-        if let Some(Expr::Column { id, name, .. }) = out_exprs.get(idx) {
+        if let Some(proj) = out_projs.get(idx)
+            && !proj.aliased
+            && let Expr::Column { id, name, .. } = &proj.expr
+        {
             let src = if id.is_bound() {
                 from_scope.cols.iter().find(|c| c.id == *id)
             } else {

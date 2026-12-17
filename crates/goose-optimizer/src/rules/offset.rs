@@ -25,7 +25,6 @@ use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::expr_proven_numeric_bound;
 
 use super::bindings::slot;
-use super::bindings::unalias;
 use super::predicate_pushdown::JoinColumns;
 use super::predicate_pushdown::JoinSide;
 use crate::algebra::BoundsCache;
@@ -81,7 +80,7 @@ pub(in crate::rules) fn may_invert(predicate: &Expr, schema: &Schema, exprs: &[E
         return false;
     };
     let dt = &schema.field(i).data_type;
-    let Some(expr) = exprs.get(i).map(unalias) else {
+    let Some(expr) = exprs.get(i) else {
         return false;
     };
     match expr {
@@ -132,7 +131,7 @@ pub(in crate::rules) fn inverse(
     };
     let i = slot(output, schema)?;
     let dt = &schema.field(i).data_type;
-    let expr = unalias(exprs.get(i)?);
+    let expr = exprs.get(i)?;
     let source = input.schema_ref();
     let (column, delta) = match expr {
         Expr::BinaryExpr {

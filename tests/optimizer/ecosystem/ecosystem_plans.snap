@@ -525,7 +525,7 @@ SortExec: [id ASC NULLS LAST]
       │     ├─ MorselScanExec: changes projection=[id, k]
       │     └─ MorselScanExec: accounts projection=[*]
       └─ ProjectExec
-         └─ HashAggExec (Single): keys=[k AS __subquery_0], aggs=[MAX(v)]
+         └─ HashAggExec (Single): keys=[k], aggs=[MAX(v)]
             └─ MorselScanExec: prior projection=[k, v]
 
 === scalar_metric w=4 ===
@@ -540,9 +540,9 @@ SortExec: [id ASC NULLS LAST]
          │        └─ MorselScanExec: accounts projection=[*]
          └─ ShuffleExchangeExec: Broadcast
             └─ ProjectExec
-               └─ HashAggExec (Final): keys=[__subquery_0], aggs=[MAX(v)]
-                  └─ ShuffleExchangeExec: Hash([__subquery_0], 4)
-                     └─ HashAggExec (Partial): keys=[k AS __subquery_0], aggs=[MAX(v)]
+               └─ HashAggExec (Final): keys=[k], aggs=[MAX(v)]
+                  └─ ShuffleExchangeExec: Hash([k], 4)
+                     └─ HashAggExec (Partial): keys=[k], aggs=[MAX(v)]
                         └─ MorselScanExec: prior projection=[k, v]
 
 === nested_fields w=1 ===
@@ -598,7 +598,7 @@ SortExec: [id ASC NULLS LAST]
 
 === pivot w=1 ===
 SortExec: [entity_id ASC NULLS LAST]
-└─ HashAggExec (Single): keys=[entity_id], aggs=[SUM(amount) FILTER (WHERE (channel = 'web')) AS web, SUM(amount) FILTER (WHERE (channel = 'mobile')) AS mobile]
+└─ HashAggExec (Single): keys=[entity_id], aggs=[SUM(amount) FILTER (WHERE (channel = 'web')), SUM(amount) FILTER (WHERE (channel = 'mobile'))]
    └─ ProjectExec
       └─ FilterExec
          └─ MorselScanExec: web projection=[entity_id, amount, channel], filters=[(entity_id < 4)]
@@ -606,9 +606,9 @@ SortExec: [entity_id ASC NULLS LAST]
 === pivot w=4 ===
 SortExec: [entity_id ASC NULLS LAST]
 └─ ShuffleExchangeExec: Single
-   └─ HashAggExec (Final): keys=[entity_id], aggs=[SUM(amount) FILTER (WHERE (channel = 'web')) AS web, SUM(amount) FILTER (WHERE (channel = 'mobile')) AS mobile]
+   └─ HashAggExec (Final): keys=[entity_id], aggs=[SUM(amount) FILTER (WHERE (channel = 'web')), SUM(amount) FILTER (WHERE (channel = 'mobile'))]
       └─ ShuffleExchangeExec: Hash([entity_id], 4)
-         └─ HashAggExec (Partial): keys=[entity_id], aggs=[SUM(amount) FILTER (WHERE (channel = 'web')) AS web, SUM(amount) FILTER (WHERE (channel = 'mobile')) AS mobile]
+         └─ HashAggExec (Partial): keys=[entity_id], aggs=[SUM(amount) FILTER (WHERE (channel = 'web')), SUM(amount) FILTER (WHERE (channel = 'mobile'))]
             └─ ProjectExec
                └─ FilterExec
                   └─ MorselScanExec: web projection=[entity_id, amount, channel], filters=[(entity_id < 4)]

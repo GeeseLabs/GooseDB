@@ -639,11 +639,7 @@ impl HashAggExec {
         if self.output_schema.len() != num_keys + self.agg_specs.len() {
             return false;
         }
-        for (i, g) in self.group_exprs.iter().enumerate() {
-            let mut expr = g;
-            while let Expr::Alias { expr: inner, .. } = expr {
-                expr = inner;
-            }
+        for (i, expr) in self.group_exprs.iter().enumerate() {
             let Expr::Column {
                 id,
                 qualifier,

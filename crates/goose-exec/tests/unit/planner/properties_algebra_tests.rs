@@ -142,8 +142,8 @@ proptest! {
         prop_assert!(delivered_distribution(&filtered).satisfies(&schema,&part,false));
         let projected_schema = Schema::new(schema.fields.iter().rev().enumerate()
             .map(|(i,f)|Field::new(format!("p{i}"),f.data_type.clone(),f.nullable)).collect());
-        let project = P::Project{exprs:schema.fields.iter().rev().enumerate()
-            .map(|(i,f)|col(&f.name).alias(format!("p{i}"))).collect(),input:Box::new(filtered),schema:projected_schema.clone()};
+        let project = P::Project{exprs:schema.fields.iter().rev()
+            .map(|f| col(&f.name)).collect(),input:Box::new(filtered),schema:projected_schema.clone()};
         let indices:Vec<_>=keys.iter().map(|k|schema.len()-1-k).collect();
         let exprs = columns(&projected_schema,&indices);
         prop_assert!(delivered_distribution(&project).satisfies(&projected_schema,
@@ -423,7 +423,7 @@ fn build_multi_table_case(
                 let f = s.field(i);
                 alias_seq += 1;
                 let new_name = format!("p{alias_seq}");
-                exprs.push(col(&f.name).alias(&new_name));
+                exprs.push(col(&f.name));
                 fields.push(Field::new(new_name, f.data_type.clone(), true));
             }
             combined = LogicalPlan::Project {

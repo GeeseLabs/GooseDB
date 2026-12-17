@@ -12,14 +12,12 @@ Filter: (a = 5)
 == Optimization Passes ==
 [main iter 0] PredicatePushdown (APPLIED) [verify: ok]
 Aggregate: groupBy=[[a, b]], groupingSets=[(0: [0, 1]), (1: [0])], aggr=[[COUNT(*) AS cnt]]
-│ facts: fallible
 └─ Filter: (a = 5)
    │ facts: const={a=5}, not_null=[a]
    └─ TableScan: t projection=[*], filters=[(a = 5)]
 
 == Final Logical Plan == [verify: ok]
 Aggregate: groupBy=[[a, b]], groupingSets=[(0: [0, 1]), (1: [0])], aggr=[[COUNT(*) AS cnt]]
-│ facts: fallible
 └─ Filter: (a = 5)
    │ facts: const={a=5}, not_null=[a]
    └─ TableScan: t projection=[*], filters=[(a = 5)]

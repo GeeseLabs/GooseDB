@@ -616,9 +616,7 @@ fn aliased_null_conjunction_short_circuits_consistently() {
         ],
     )
     .unwrap();
-    let pred = col("p")
-        .and(binary(lit(8_i64), BinaryOp::IntDiv, col("d")).gt(lit(0_i64)))
-        .alias("a");
+    let pred = col("p").and(binary(lit(8_i64), BinaryOp::IntDiv, col("d")).gt(lit(0_i64)));
     let expected = goose_exec::test_utils::expr_eval::eval_filter(&pred, &batch).unwrap();
     assert!(expected.is_empty_selection());
     let actual = goose_exec::test_utils::operators::exchange::PreparedFilter::default()

@@ -187,7 +187,6 @@ pub fn estimate_predicate_selectivity(expr: &Expr) -> f64 {
     match expr {
         Expr::Literal(ScalarValue::Boolean(true)) => 1.0,
         Expr::Literal(ScalarValue::Boolean(false)) | Expr::Literal(ScalarValue::Null(_)) => 0.0001,
-        Expr::Alias { expr, .. } => estimate_predicate_selectivity(expr),
         Expr::IsNull(_) => 0.05,
         Expr::IsNotNull(_) => 0.95,
         Expr::Between { negated, .. } => {

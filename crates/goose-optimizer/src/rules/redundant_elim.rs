@@ -32,7 +32,6 @@ use goose_ir::transform_expr_up_opt;
 
 use super::bindings::slot;
 use super::bindings::total;
-use super::bindings::unalias;
 use crate::OptimizerRule;
 use crate::SUBTREE_REDUNDANT_ELIM;
 
@@ -40,7 +39,7 @@ use crate::SUBTREE_REDUNDANT_ELIM;
 pub struct RedundantElimination;
 
 fn is_trivial_copy(e: &Expr) -> bool {
-    matches!(unalias(e), Expr::Column { .. } | Expr::Literal(_))
+    matches!(e, Expr::Column { .. } | Expr::Literal(_))
 }
 
 /// Safely fuse `Project(outer_exprs, Project(inner_exprs, base))` into `Project(merged, base)`.
@@ -88,7 +87,7 @@ fn try_merge_projects(
     }
 
     for (i, inner_e) in inner_exprs.iter().enumerate() {
-        let body = unalias(inner_e);
+        let body = inner_e;
         let count = ref_counts[i];
         if is_trivial_copy(body) {
             continue;
@@ -102,11 +101,10 @@ fn try_merge_projects(
 
     let mut merged = Vec::with_capacity(outer_exprs.len());
     for oe in outer_exprs {
-        let orig_name = oe.output_name();
         let rewritten = transform_expr_up_opt(oe.clone(), &mut |e| {
             if matches!(e, Expr::Column { .. }) {
                 let idx = slot(&e, inner_schema)?;
-                Some(Transformed::yes(unalias(&inner_exprs[idx]).clone()))
+                Some(Transformed::yes(inner_exprs[idx].clone()))
             } else {
                 Some(Transformed::no(e))
             }
@@ -117,11 +115,7 @@ fn try_merge_projects(
         if oe.data_type(inner_schema).ok() != rewritten.data_type(base_schema).ok() {
             return None;
         }
-        merged.push(if rewritten.output_name() != orig_name {
-            rewritten.alias(orig_name)
-        } else {
-            rewritten
-        });
+        merged.push(rewritten);
     }
     Some(merged)
 }
@@ -352,7 +346,7 @@ fn sort_may_be_covered_or_redundant(
                 return false;
             };
             !matches!(
-                unalias(agg),
+                agg,
                 Expr::Aggregate {
                     func: goose_ir::AggFunc::Count
                         | goose_ir::AggFunc::Min
@@ -379,7 +373,7 @@ fn sort_may_be_covered_or_redundant(
             if exprs.iter().any(|k| {
                 slot(&k.expr, input_schema).is_some_and(|i| {
                     proj_exprs.get(i).is_some_and(|pe| {
-                        let inner = unalias(pe);
+                        let inner = pe;
                         match inner {
                             Expr::Column { .. } => {
                                 slot(inner, &agg_schema).is_some_and(has_non_const_agg)

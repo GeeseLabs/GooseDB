@@ -250,7 +250,7 @@ fn hash_agg_low_and_high_ndv_match_exactly_across_four_drivers_under_tight_memor
         let plan = PhysicalPlan::HashAgg {
             input: Box::new(scan),
             group_exprs: vec![col("k")],
-            aggr_exprs: vec![sum(col("v")).alias("total"), count_star().alias("cnt")],
+            aggr_exprs: vec![sum(col("v")), count_star()],
             default_groups: vec![],
             default_key_positions: vec![],
             mode: HashAggMode::Single,

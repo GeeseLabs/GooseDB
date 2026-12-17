@@ -124,9 +124,9 @@ fn mixed_bound_and_unbound_schema_is_not_rebased() {
 
 #[test]
 fn empty_union_inputs_are_retained_around_a_fallible_survivor() {
-    let survivor = goose_optimizer::test_utils::project(
+    let survivor = goose_optimizer::test_utils::project_named(
         goose_optimizer::test_utils::scan("t", &["k"]),
-        vec![goose_ir::cast(goose_ir::col("k"), DataType::Int8).alias("n")],
+        vec![(goose_ir::cast(goose_ir::col("k"), DataType::Int8), "n")],
     );
     for count in [0, 1, 256] {
         let schema = survivor.schema();
@@ -218,8 +218,7 @@ fn merges_safe_adjacent_projects_and_guards_fallible_or_duplicated_exprs() {
                 col_with_id(a_id, None, "a", DataType::Float64),
                 BinaryOp::Add,
                 lit(1.0f64),
-            )
-            .alias("x"),
+            ),
             col_with_id(b_id, None, "b", DataType::Float64),
         ],
         schema: Schema::new(vec![
@@ -230,14 +229,11 @@ fn merges_safe_adjacent_projects_and_guards_fallible_or_duplicated_exprs() {
     let outer_y = next_column_id();
     let outer = LogicalPlan::Project {
         input: Box::new(inner),
-        exprs: vec![
-            goose_ir::binary(
-                col_with_id(inner_x, None, "x", DataType::Float64),
-                BinaryOp::Mul,
-                lit(2.0f64),
-            )
-            .alias("y"),
-        ],
+        exprs: vec![goose_ir::binary(
+            col_with_id(inner_x, None, "x", DataType::Float64),
+            BinaryOp::Mul,
+            lit(2.0f64),
+        )],
         schema: Schema::new(vec![
             Field::new("y", DataType::Float64, true).with_id(outer_y),
         ]),
@@ -258,19 +254,16 @@ fn merges_safe_adjacent_projects_and_guards_fallible_or_duplicated_exprs() {
     let div_id = next_column_id();
     let fallible_inner = LogicalPlan::Project {
         input: Box::new(int_scan),
-        exprs: vec![
-            goose_ir::binary(
-                lit(10i64),
-                BinaryOp::Div,
-                col_with_id(i_id, None, "i", DataType::Int64),
-            )
-            .alias("q"),
-        ],
+        exprs: vec![goose_ir::binary(
+            lit(10i64),
+            BinaryOp::Div,
+            col_with_id(i_id, None, "i", DataType::Int64),
+        )],
         schema: Schema::new(vec![Field::new("q", DataType::Int64, true).with_id(div_id)]),
     };
     let fallible_outer = LogicalPlan::Project {
         input: Box::new(fallible_inner),
-        exprs: vec![lit(1i64).alias("c")],
+        exprs: vec![lit(1i64)],
         schema: Schema::new(vec![
             Field::new("c", DataType::Int64, false).with_id(next_column_id()),
         ]),

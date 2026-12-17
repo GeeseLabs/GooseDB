@@ -110,7 +110,6 @@ impl<'a> FusedNotInPlan<'a> {
 // still requires an identical physical type because those paths reuse a built filter.
 pub fn equality_column(expr: &Expr, schema: &Schema) -> Option<usize> {
     match expr {
-        Expr::Alias { expr, .. } => equality_column(expr, schema),
         Expr::Cast { expr, data_type } => {
             let source = expr.data_type(schema).ok()?;
             if source.is_integer()
@@ -312,11 +311,7 @@ fn grouped_layout(
     let raw = input.schema();
     let rows = input_row_bound(input, catalog);
     let mut decimal_bounds = HashMap::new();
-    for (index, e) in aggr_exprs.iter().enumerate() {
-        let expr = match e {
-            Expr::Alias { expr, .. } => expr.as_ref(),
-            e => e,
-        };
+    for (index, expr) in aggr_exprs.iter().enumerate() {
         let Expr::Aggregate {
             func,
             args,

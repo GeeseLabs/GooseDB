@@ -52,10 +52,9 @@ pub fn strict(e: &Expr, s: &dyn Fn(&Expr) -> bool) -> bool {
                 _ => false,
             }
         }
-        Expr::TryCast { expr, .. }
-        | Expr::Cast { expr, .. }
-        | Expr::Alias { expr, .. }
-        | Expr::UnaryExpr { expr, .. } => strict(expr, s),
+        Expr::TryCast { expr, .. } | Expr::Cast { expr, .. } | Expr::UnaryExpr { expr, .. } => {
+            strict(expr, s)
+        }
         Expr::BinaryExpr {
             left, op, right, ..
         } if op.is_arithmetic() || op.is_comparison() => strict(left, s) || strict(right, s),

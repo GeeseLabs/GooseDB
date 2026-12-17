@@ -105,7 +105,7 @@ impl Rewrite {
             let alias = Field::new(self.fresh(), DataType::Int64, false).with_id(next_column_id());
             let seen = LogicalPlan::Project {
                 input: Box::new(pairs.clone()),
-                exprs: vec![col_ref(&id).alias(&alias.name)],
+                exprs: vec![col_ref(&id)],
                 schema: Schema::new(vec![alias.clone()]),
             };
             let retained = side.schema();

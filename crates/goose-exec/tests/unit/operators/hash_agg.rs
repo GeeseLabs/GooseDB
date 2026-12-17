@@ -1489,8 +1489,8 @@ impl ArgQuery {
             ))),
             group_exprs: vec![col("uid")],
             aggr_exprs: vec![
-                arg(AggFunc::ArgMax, col("region"), col("eid"), DataType::Utf8).alias("region"),
-                arg(AggFunc::ArgMax, col("cents"), col("eid"), DataType::Int64).alias("cents"),
+                arg(AggFunc::ArgMax, col("region"), col("eid"), DataType::Utf8),
+                arg(AggFunc::ArgMax, col("cents"), col("eid"), DataType::Int64),
             ],
             schema: inner_schema,
         };

@@ -330,13 +330,6 @@ fn column_name(qualifier: Option<&str>, name: &str, id: crate::ColumnId) -> Stri
     }
 }
 
-fn unalias(mut expr: &Expr) -> &Expr {
-    while let Expr::Alias { expr: inner, .. } = expr {
-        expr = inner;
-    }
-    expr
-}
-
 fn qualified_scan_schema(spec: &crate::TableScanSpec) -> Schema {
     let mut schema = spec.schema.clone();
     for field in &mut schema.fields {
@@ -490,7 +483,7 @@ impl<'a> Verifier<'a> {
                 let grouped = !group_exprs.is_empty()
                     && default_groups.is_empty()
                     && grouping_sets.iter().all(|s| !s.keys.is_empty());
-                let nullable = |e: &Expr| match unalias(e) {
+                let nullable = |e: &Expr| match e {
                     Expr::Aggregate {
                         func: AggFunc::Sum | AggFunc::Min | AggFunc::Max | AggFunc::Avg,
                         args,
@@ -829,7 +822,6 @@ impl<'a> Verifier<'a> {
             Expr::InSubquery { .. } => "IN subquery",
             Expr::OuterColumn { .. } => "outer column reference",
             Expr::Grouping(_) => "GROUPING",
-            Expr::Wildcard { .. } => "wildcard",
             Expr::WindowFunction(_) => "window function expression",
             _ => return None,
         })

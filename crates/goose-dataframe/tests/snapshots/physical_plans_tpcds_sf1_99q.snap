@@ -41,7 +41,7 @@ WithCtesExec
             ├─ HashJoinExec (Inner): on=[ctr_store_sk = __subquery_3], filter=(CAST(ctr_total_return AS Float64) > CASE WHEN (__subquery_4 IS NULL) THEN NULL ELSE __subquery_2 END), pruned_cols=(2+0), build=right
             │  ├─ CteRefExec 1
             │  └─ ProjectExec
-            │     └─ HashAggExec (Single): keys=[ctr_store_sk AS __subquery_0], aggs=[AVG(ctr_total_return)]
+            │     └─ HashAggExec (Single): keys=[ctr_store_sk], aggs=[AVG(ctr_total_return)]
             │        └─ ProjectExec
             │           └─ CteRefExec 1
             └─ MorselScanExec: store projection=[s_store_sk], filters=[(s_state = 'TN')]
@@ -68,23 +68,24 @@ WithCtesExec
                │        ├─ CteRefExec 1
                │        └─ ShuffleExchangeExec: Broadcast
                │           └─ ProjectExec
-               │              └─ HashAggExec (Final): keys=[__subquery_0], aggs=[AVG(ctr_total_return)]
-               │                 └─ ShuffleExchangeExec: Hash([__subquery_0], 4)
-               │                    └─ HashAggExec (Partial): keys=[ctr_store_sk AS __subquery_0], aggs=[AVG(ctr_total_return)]
+               │              └─ HashAggExec (Final): keys=[ctr_store_sk], aggs=[AVG(ctr_total_return)]
+               │                 └─ ShuffleExchangeExec: Hash([ctr_store_sk], 4)
+               │                    └─ HashAggExec (Partial): keys=[ctr_store_sk], aggs=[AVG(ctr_total_return)]
                │                       └─ CteRefExec 1
                └─ ShuffleExchangeExec: Broadcast
                   └─ MorselScanExec: store projection=[s_store_sk], filters=[(s_state = 'TN')]
 ---- physical plan, workers=16
 WithCtesExec
 ├─ SharedCteExec 1:
-│  └─ ProjectExec
-│     └─ HashAggExec (Final): keys=[sr_customer_sk, sr_store_sk], aggs=[SUM(sr_return_amt)]
-│        └─ ShuffleExchangeExec: Hash([sr_customer_sk, sr_store_sk], 16)
-│           └─ HashAggExec (Partial): keys=[sr_customer_sk, sr_store_sk], aggs=[SUM(sr_return_amt)]
-│              └─ HashJoinExec (Inner): on=[sr_returned_date_sk = d_date_sk], pruned_cols=(3+0), build=right
-│                 ├─ MorselScanExec: store_returns projection=[sr_returned_date_sk, sr_customer_sk, sr_store_sk, sr_return_amt]
-│                 └─ ShuffleExchangeExec: Broadcast
-│                    └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_year = 2000)]
+│  └─ ShuffleExchangeExec: Hash([ctr_store_sk], 16)
+│     └─ ProjectExec
+│        └─ HashAggExec (Final): keys=[sr_customer_sk, sr_store_sk], aggs=[SUM(sr_return_amt)]
+│           └─ ShuffleExchangeExec: Hash([sr_customer_sk, sr_store_sk], 16)
+│              └─ HashAggExec (Partial): keys=[sr_customer_sk, sr_store_sk], aggs=[SUM(sr_return_amt)]
+│                 └─ HashJoinExec (Inner): on=[sr_returned_date_sk = d_date_sk], pruned_cols=(3+0), build=right
+│                    ├─ MorselScanExec: store_returns projection=[sr_returned_date_sk, sr_customer_sk, sr_store_sk, sr_return_amt]
+│                    └─ ShuffleExchangeExec: Broadcast
+│                       └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_year = 2000)]
 └─ Body:
    └─ TopNExec: fetch=100, [c_customer_id ASC NULLS LAST]
       └─ ShuffleExchangeExec: Single
@@ -93,13 +94,11 @@ WithCtesExec
             │  ├─ MorselScanExec: customer projection=[c_customer_sk, c_customer_id]
             │  └─ ShuffleExchangeExec: Broadcast
             │     └─ HashJoinExec (Inner): on=[ctr_store_sk = __subquery_3], filter=(CAST(ctr_total_return AS Float64) > CASE WHEN (__subquery_4 IS NULL) THEN NULL ELSE __subquery_2 END), pruned_cols=(2+0), build=right
-            │        ├─ ShuffleExchangeExec: Hash([ctr_store_sk], 16)
-            │        │  └─ CteRefExec 1
+            │        ├─ CteRefExec 1
             │        └─ ProjectExec
-            │           └─ HashAggExec (Final): keys=[__subquery_0], aggs=[AVG(ctr_total_return)]
-            │              └─ ShuffleExchangeExec: Hash([__subquery_0], 16)
-            │                 └─ HashAggExec (Partial): keys=[ctr_store_sk AS __subquery_0], aggs=[AVG(ctr_total_return)]
-            │                    └─ CteRefExec 1
+            │           └─ HashAggExec (Single): keys=[ctr_store_sk], aggs=[AVG(ctr_total_return)]
+            │              └─ ProjectExec
+            │                 └─ CteRefExec 1
             └─ ShuffleExchangeExec: Broadcast
                └─ MorselScanExec: store projection=[s_store_sk], filters=[(s_state = 'TN')]
 
@@ -1005,7 +1004,7 @@ TopNExec: fetch=100, [cnt ASC NULLS FIRST, state ASC NULLS FIRST]
                      │              └─ HashAggExec (Single): keys=[d_month_seq], aggs=[]
                      │                 └─ MorselScanExec: date_dim projection=[d_month_seq], filters=[(d_moy = 1), (d_year = 2001)]
                      └─ ProjectExec
-                        └─ HashAggExec (Single): keys=[i_category AS __subquery_1], aggs=[AVG(i_current_price)]
+                        └─ HashAggExec (Single): keys=[i_category], aggs=[AVG(i_current_price)]
                            └─ MorselScanExec: item projection=[i_current_price, i_category]
 ---- physical plan, workers=4
 TopNExec: fetch=100, [cnt ASC NULLS FIRST, state ASC NULLS FIRST]
@@ -1041,9 +1040,9 @@ TopNExec: fetch=100, [cnt ASC NULLS FIRST, state ASC NULLS FIRST]
                                  │                                   └─ MorselScanExec: date_dim projection=[d_month_seq], filters=[(d_moy = 1), (d_year = 2001)]
                                  └─ ShuffleExchangeExec: Broadcast
                                     └─ ProjectExec
-                                       └─ HashAggExec (Final): keys=[__subquery_1], aggs=[AVG(i_current_price)]
-                                          └─ ShuffleExchangeExec: Hash([__subquery_1], 4)
-                                             └─ HashAggExec (Partial): keys=[i_category AS __subquery_1], aggs=[AVG(i_current_price)]
+                                       └─ HashAggExec (Final): keys=[i_category], aggs=[AVG(i_current_price)]
+                                          └─ ShuffleExchangeExec: Hash([i_category], 4)
+                                             └─ HashAggExec (Partial): keys=[i_category], aggs=[AVG(i_current_price)]
                                                 └─ MorselScanExec: item projection=[i_current_price, i_category]
 ---- physical plan, workers=16
 TopNExec: fetch=100, [cnt ASC NULLS FIRST, state ASC NULLS FIRST]
@@ -1080,9 +1079,9 @@ TopNExec: fetch=100, [cnt ASC NULLS FIRST, state ASC NULLS FIRST]
                                  │                                   └─ MorselScanExec: date_dim projection=[d_month_seq], filters=[(d_moy = 1), (d_year = 2001)]
                                  └─ ShuffleExchangeExec: Broadcast
                                     └─ ProjectExec
-                                       └─ HashAggExec (Final): keys=[__subquery_1], aggs=[AVG(i_current_price)]
-                                          └─ ShuffleExchangeExec: Hash([__subquery_1], 16)
-                                             └─ HashAggExec (Partial): keys=[i_category AS __subquery_1], aggs=[AVG(i_current_price)]
+                                       └─ HashAggExec (Final): keys=[i_category], aggs=[AVG(i_current_price)]
+                                          └─ ShuffleExchangeExec: Hash([i_category], 16)
+                                             └─ HashAggExec (Partial): keys=[i_category], aggs=[AVG(i_current_price)]
                                                 └─ MorselScanExec: item projection=[i_current_price, i_category]
 
 == DS07
@@ -5940,7 +5939,7 @@ WithCtesExec
             │     ├─ MorselScanExec: customer projection=[c_customer_sk, c_customer_id, c_current_addr_sk, c_salutation, c_first_name, c_last_name, c_preferred_cust_flag, c_birth_day, c_birth_month, c_birth_year, c_birth_country, c_login, c_email_address, c_last_review_date_sk]
             │     └─ MorselScanExec: customer_address projection=[ca_address_sk], filters=[(ca_state = 'GA')]
             └─ ProjectExec
-               └─ HashAggExec (Single): keys=[ctr_state AS __subquery_0], aggs=[AVG(ctr_total_return)]
+               └─ HashAggExec (Single): keys=[ctr_state], aggs=[AVG(ctr_total_return)]
                   └─ ProjectExec
                      └─ CteRefExec 1
 ---- physical plan, workers=4
@@ -5971,9 +5970,9 @@ WithCtesExec
                │           └─ ShuffleExchangeExec: Broadcast
                │              └─ MorselScanExec: customer_address projection=[ca_address_sk], filters=[(ca_state = 'GA')]
                └─ ProjectExec
-                  └─ HashAggExec (Final): keys=[__subquery_0], aggs=[AVG(ctr_total_return)]
-                     └─ ShuffleExchangeExec: Hash([__subquery_0], 4)
-                        └─ HashAggExec (Partial): keys=[ctr_state AS __subquery_0], aggs=[AVG(ctr_total_return)]
+                  └─ HashAggExec (Final): keys=[ctr_state], aggs=[AVG(ctr_total_return)]
+                     └─ ShuffleExchangeExec: Hash([ctr_state], 4)
+                        └─ HashAggExec (Partial): keys=[ctr_state], aggs=[AVG(ctr_total_return)]
                            └─ CteRefExec 1
 ---- physical plan, workers=16
 WithCtesExec
@@ -6004,9 +6003,9 @@ WithCtesExec
                │           └─ ShuffleExchangeExec: Broadcast
                │              └─ MorselScanExec: customer_address projection=[ca_address_sk], filters=[(ca_state = 'GA')]
                └─ ProjectExec
-                  └─ HashAggExec (Final): keys=[__subquery_0], aggs=[AVG(ctr_total_return)]
-                     └─ ShuffleExchangeExec: Hash([__subquery_0], 16)
-                        └─ HashAggExec (Partial): keys=[ctr_state AS __subquery_0], aggs=[AVG(ctr_total_return)]
+                  └─ HashAggExec (Final): keys=[ctr_state], aggs=[AVG(ctr_total_return)]
+                     └─ ShuffleExchangeExec: Hash([ctr_state], 16)
+                        └─ HashAggExec (Partial): keys=[ctr_state], aggs=[AVG(ctr_total_return)]
                            └─ CteRefExec 1
 
 == DS31
@@ -6275,7 +6274,7 @@ LimitExec: skip=0, fetch=100
          │  └─ ProjectExec
          │     └─ HashJoinExec (Inner): on=[__subquery_3 = i_item_sk], pruned_cols=(1+1), build=right
          │        ├─ ProjectExec
-         │        │  └─ HashAggExec (Single): keys=[cs_item_sk AS __subquery_0], aggs=[AVG(cs_ext_discount_amt)]
+         │        │  └─ HashAggExec (Single): keys=[cs_item_sk], aggs=[AVG(cs_ext_discount_amt)]
          │        │     └─ HashJoinExec (Inner): on=[cs_sold_date_sk = d_date_sk], pruned_cols=(2+0), build=right
          │        │        ├─ MorselScanExec: catalog_sales projection=[cs_sold_date_sk, cs_item_sk, cs_ext_discount_amt]
          │        │        └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_date BETWEEN DATE '2000-01-27' AND DATE '2000-04-26')]
@@ -6294,9 +6293,9 @@ LimitExec: skip=0, fetch=100
                │     └─ ProjectExec
                │        └─ HashJoinExec (Inner): on=[__subquery_3 = i_item_sk], pruned_cols=(1+1), build=right
                │           ├─ ProjectExec
-               │           │  └─ HashAggExec (Final): keys=[__subquery_0], aggs=[AVG(cs_ext_discount_amt)]
-               │           │     └─ ShuffleExchangeExec: Hash([__subquery_0], 4)
-               │           │        └─ HashAggExec (Partial): keys=[cs_item_sk AS __subquery_0], aggs=[AVG(cs_ext_discount_amt)]
+               │           │  └─ HashAggExec (Final): keys=[cs_item_sk], aggs=[AVG(cs_ext_discount_amt)]
+               │           │     └─ ShuffleExchangeExec: Hash([cs_item_sk], 4)
+               │           │        └─ HashAggExec (Partial): keys=[cs_item_sk], aggs=[AVG(cs_ext_discount_amt)]
                │           │           └─ HashJoinExec (Inner): on=[cs_sold_date_sk = d_date_sk], pruned_cols=(2+0), build=right
                │           │              ├─ MorselScanExec: catalog_sales projection=[cs_sold_date_sk, cs_item_sk, cs_ext_discount_amt]
                │           │              └─ ShuffleExchangeExec: Broadcast
@@ -6318,9 +6317,9 @@ LimitExec: skip=0, fetch=100
                │     └─ ProjectExec
                │        └─ HashJoinExec (Inner): on=[__subquery_3 = i_item_sk], pruned_cols=(1+1), build=right
                │           ├─ ProjectExec
-               │           │  └─ HashAggExec (Final): keys=[__subquery_0], aggs=[AVG(cs_ext_discount_amt)]
-               │           │     └─ ShuffleExchangeExec: Hash([__subquery_0], 16)
-               │           │        └─ HashAggExec (Partial): keys=[cs_item_sk AS __subquery_0], aggs=[AVG(cs_ext_discount_amt)]
+               │           │  └─ HashAggExec (Final): keys=[cs_item_sk], aggs=[AVG(cs_ext_discount_amt)]
+               │           │     └─ ShuffleExchangeExec: Hash([cs_item_sk], 16)
+               │           │        └─ HashAggExec (Partial): keys=[cs_item_sk], aggs=[AVG(cs_ext_discount_amt)]
                │           │           └─ HashJoinExec (Inner): on=[cs_sold_date_sk = d_date_sk], pruned_cols=(2+0), build=right
                │           │              ├─ MorselScanExec: catalog_sales projection=[cs_sold_date_sk, cs_item_sk, cs_ext_discount_amt]
                │           │              └─ ShuffleExchangeExec: Broadcast
@@ -7561,7 +7560,7 @@ WithCtesExec
                └─ HashJoinExec (Left): on=[i_manufact = __subquery_3], pruned_cols=(1+2), build=right
                   ├─ CteRefExec 1
                   └─ ProjectExec
-                     └─ HashAggExec (Single): keys=[i_manufact AS __subquery_0], aggs=[COUNT(*)]
+                     └─ HashAggExec (Single): keys=[i_manufact], aggs=[COUNT(*)]
                         └─ FilterExec
                            └─ MorselScanExec: item projection=[i_category, i_manufact, i_size, i_color, i_units], filters=[(i_category >= 'Men'), (i_category <= 'Women'), ((((((i_category = 'Women') AND ((((((i_color IN ('brown', 'honeydew')) AND (i_units IN ('Bunch', 'Ton'))) OR ((i_color IN ('cyan', 'papaya')) AND (i_units IN ('Cup', 'Dram')))) AND (i_size IN ('N/A', 'small'))) OR (((i_color IN ('khaki', 'powder')) AND (i_size IN ('extra large', 'medium'))) AND (i_units IN ('Ounce', 'Oz')))) OR (((i_color IN ('midnight', 'snow')) AND (i_size IN ('extra large', 'medium'))) AND (i_units IN ('Gross', 'Pallet'))))) OR ((((i_category = 'Men') AND (i_color IN ('cornflower', 'light'))) AND (i_size IN ('extra large', 'medium'))) AND (i_units IN ('Box', 'Pound')))) OR ((((i_category = 'Men') AND (i_color IN ('deep', 'floral'))) AND (i_size IN ('large', 'petite'))) AND (i_units IN ('Dozen', 'N/A')))) OR ((((i_category = 'Men') AND (i_color IN ('forest', 'ghost'))) AND (i_size IN ('extra large', 'medium'))) AND (i_units IN ('Bundle', 'Lb')))) OR ((((i_category = 'Men') AND (i_color IN ('frosted', 'orange'))) AND (i_size IN ('large', 'petite'))) AND (i_units IN ('Each', 'Tbl'))))]
 ---- physical plan, workers=4
@@ -7580,9 +7579,9 @@ WithCtesExec
                            ├─ CteRefExec 1
                            └─ ShuffleExchangeExec: Broadcast
                               └─ ProjectExec
-                                 └─ HashAggExec (Final): keys=[__subquery_0], aggs=[COUNT(*)]
-                                    └─ ShuffleExchangeExec: Hash([__subquery_0], 4)
-                                       └─ HashAggExec (Partial): keys=[i_manufact AS __subquery_0], aggs=[COUNT(*)]
+                                 └─ HashAggExec (Final): keys=[i_manufact], aggs=[COUNT(*)]
+                                    └─ ShuffleExchangeExec: Hash([i_manufact], 4)
+                                       └─ HashAggExec (Partial): keys=[i_manufact], aggs=[COUNT(*)]
                                           └─ FilterExec
                                              └─ MorselScanExec: item projection=[i_category, i_manufact, i_size, i_color, i_units], filters=[(i_category >= 'Men'), (i_category <= 'Women'), ((((((i_category = 'Women') AND ((((((i_color IN ('brown', 'honeydew')) AND (i_units IN ('Bunch', 'Ton'))) OR ((i_color IN ('cyan', 'papaya')) AND (i_units IN ('Cup', 'Dram')))) AND (i_size IN ('N/A', 'small'))) OR (((i_color IN ('khaki', 'powder')) AND (i_size IN ('extra large', 'medium'))) AND (i_units IN ('Ounce', 'Oz')))) OR (((i_color IN ('midnight', 'snow')) AND (i_size IN ('extra large', 'medium'))) AND (i_units IN ('Gross', 'Pallet'))))) OR ((((i_category = 'Men') AND (i_color IN ('cornflower', 'light'))) AND (i_size IN ('extra large', 'medium'))) AND (i_units IN ('Box', 'Pound')))) OR ((((i_category = 'Men') AND (i_color IN ('deep', 'floral'))) AND (i_size IN ('large', 'petite'))) AND (i_units IN ('Dozen', 'N/A')))) OR ((((i_category = 'Men') AND (i_color IN ('forest', 'ghost'))) AND (i_size IN ('extra large', 'medium'))) AND (i_units IN ('Bundle', 'Lb')))) OR ((((i_category = 'Men') AND (i_color IN ('frosted', 'orange'))) AND (i_size IN ('large', 'petite'))) AND (i_units IN ('Each', 'Tbl'))))]
 ---- physical plan, workers=16
@@ -7601,9 +7600,9 @@ WithCtesExec
                            ├─ CteRefExec 1
                            └─ ShuffleExchangeExec: Broadcast
                               └─ ProjectExec
-                                 └─ HashAggExec (Final): keys=[__subquery_0], aggs=[COUNT(*)]
-                                    └─ ShuffleExchangeExec: Hash([__subquery_0], 16)
-                                       └─ HashAggExec (Partial): keys=[i_manufact AS __subquery_0], aggs=[COUNT(*)]
+                                 └─ HashAggExec (Final): keys=[i_manufact], aggs=[COUNT(*)]
+                                    └─ ShuffleExchangeExec: Hash([i_manufact], 16)
+                                       └─ HashAggExec (Partial): keys=[i_manufact], aggs=[COUNT(*)]
                                           └─ FilterExec
                                              └─ MorselScanExec: item projection=[i_category, i_manufact, i_size, i_color, i_units], filters=[(i_category >= 'Men'), (i_category <= 'Women'), ((((((i_category = 'Women') AND ((((((i_color IN ('brown', 'honeydew')) AND (i_units IN ('Bunch', 'Ton'))) OR ((i_color IN ('cyan', 'papaya')) AND (i_units IN ('Cup', 'Dram')))) AND (i_size IN ('N/A', 'small'))) OR (((i_color IN ('khaki', 'powder')) AND (i_size IN ('extra large', 'medium'))) AND (i_units IN ('Ounce', 'Oz')))) OR (((i_color IN ('midnight', 'snow')) AND (i_size IN ('extra large', 'medium'))) AND (i_units IN ('Gross', 'Pallet'))))) OR ((((i_category = 'Men') AND (i_color IN ('cornflower', 'light'))) AND (i_size IN ('extra large', 'medium'))) AND (i_units IN ('Box', 'Pound')))) OR ((((i_category = 'Men') AND (i_color IN ('deep', 'floral'))) AND (i_size IN ('large', 'petite'))) AND (i_units IN ('Dozen', 'N/A')))) OR ((((i_category = 'Men') AND (i_color IN ('forest', 'ghost'))) AND (i_size IN ('extra large', 'medium'))) AND (i_units IN ('Bundle', 'Lb')))) OR ((((i_category = 'Men') AND (i_color IN ('frosted', 'orange'))) AND (i_size IN ('large', 'petite'))) AND (i_units IN ('Each', 'Tbl'))))]
 
@@ -14206,7 +14205,7 @@ WithCtesExec
             │     ├─ MorselScanExec: customer projection=[c_customer_sk, c_customer_id, c_current_addr_sk, c_salutation, c_first_name, c_last_name]
             │     └─ MorselScanExec: customer_address projection=[ca_address_sk, ca_street_number, ca_street_name, ca_street_type, ca_suite_number, ca_city, ca_county, ca_zip, ca_country, ca_gmt_offset, ca_location_type], filters=[(ca_state = 'GA')]
             └─ ProjectExec
-               └─ HashAggExec (Single): keys=[ctr_state AS __subquery_0], aggs=[AVG(ctr_total_return)]
+               └─ HashAggExec (Single): keys=[ctr_state], aggs=[AVG(ctr_total_return)]
                   └─ ProjectExec
                      └─ CteRefExec 1
 ---- physical plan, workers=4
@@ -14239,9 +14238,9 @@ WithCtesExec
                │           └─ ShuffleExchangeExec: Hash([ca_address_sk], 4)
                │              └─ MorselScanExec: customer_address projection=[ca_address_sk, ca_street_number, ca_street_name, ca_street_type, ca_suite_number, ca_city, ca_county, ca_zip, ca_country, ca_gmt_offset, ca_location_type], filters=[(ca_state = 'GA')]
                └─ ProjectExec
-                  └─ HashAggExec (Final): keys=[__subquery_0], aggs=[AVG(ctr_total_return)]
-                     └─ ShuffleExchangeExec: Hash([__subquery_0], 4)
-                        └─ HashAggExec (Partial): keys=[ctr_state AS __subquery_0], aggs=[AVG(ctr_total_return)]
+                  └─ HashAggExec (Final): keys=[ctr_state], aggs=[AVG(ctr_total_return)]
+                     └─ ShuffleExchangeExec: Hash([ctr_state], 4)
+                        └─ HashAggExec (Partial): keys=[ctr_state], aggs=[AVG(ctr_total_return)]
                            └─ CteRefExec 1
 ---- physical plan, workers=16
 WithCtesExec
@@ -14273,9 +14272,9 @@ WithCtesExec
                │           └─ ShuffleExchangeExec: Hash([ca_address_sk], 16)
                │              └─ MorselScanExec: customer_address projection=[ca_address_sk, ca_street_number, ca_street_name, ca_street_type, ca_suite_number, ca_city, ca_county, ca_zip, ca_country, ca_gmt_offset, ca_location_type], filters=[(ca_state = 'GA')]
                └─ ProjectExec
-                  └─ HashAggExec (Final): keys=[__subquery_0], aggs=[AVG(ctr_total_return)]
-                     └─ ShuffleExchangeExec: Hash([__subquery_0], 16)
-                        └─ HashAggExec (Partial): keys=[ctr_state AS __subquery_0], aggs=[AVG(ctr_total_return)]
+                  └─ HashAggExec (Final): keys=[ctr_state], aggs=[AVG(ctr_total_return)]
+                     └─ ShuffleExchangeExec: Hash([ctr_state], 16)
+                        └─ HashAggExec (Partial): keys=[ctr_state], aggs=[AVG(ctr_total_return)]
                            └─ CteRefExec 1
 
 == DS82
@@ -15491,7 +15490,7 @@ TopNExec: fetch=100, [Excess Discount Amount ASC NULLS LAST]
          │  └─ ProjectExec
          │     └─ HashJoinExec (Inner): on=[__subquery_3 = i_item_sk], pruned_cols=(1+1), build=right
          │        ├─ ProjectExec
-         │        │  └─ HashAggExec (Single): keys=[ws_item_sk AS __subquery_0], aggs=[AVG(ws_ext_discount_amt)]
+         │        │  └─ HashAggExec (Single): keys=[ws_item_sk], aggs=[AVG(ws_ext_discount_amt)]
          │        │     └─ HashJoinExec (Inner): on=[ws_sold_date_sk = d_date_sk], pruned_cols=(2+0), build=right
          │        │        ├─ MorselScanExec: web_sales projection=[ws_sold_date_sk, ws_item_sk, ws_ext_discount_amt]
          │        │        └─ MorselScanExec: date_dim projection=[d_date_sk], filters=[(d_date BETWEEN DATE '2000-01-27' AND DATE '2000-04-26')]
@@ -15510,9 +15509,9 @@ TopNExec: fetch=100, [Excess Discount Amount ASC NULLS LAST]
                │     └─ ProjectExec
                │        └─ HashJoinExec (Inner): on=[__subquery_3 = i_item_sk], pruned_cols=(1+1), build=right
                │           ├─ ProjectExec
-               │           │  └─ HashAggExec (Final): keys=[__subquery_0], aggs=[AVG(ws_ext_discount_amt)]
-               │           │     └─ ShuffleExchangeExec: Hash([__subquery_0], 4)
-               │           │        └─ HashAggExec (Partial): keys=[ws_item_sk AS __subquery_0], aggs=[AVG(ws_ext_discount_amt)]
+               │           │  └─ HashAggExec (Final): keys=[ws_item_sk], aggs=[AVG(ws_ext_discount_amt)]
+               │           │     └─ ShuffleExchangeExec: Hash([ws_item_sk], 4)
+               │           │        └─ HashAggExec (Partial): keys=[ws_item_sk], aggs=[AVG(ws_ext_discount_amt)]
                │           │           └─ HashJoinExec (Inner): on=[ws_sold_date_sk = d_date_sk], pruned_cols=(2+0), build=right
                │           │              ├─ MorselScanExec: web_sales projection=[ws_sold_date_sk, ws_item_sk, ws_ext_discount_amt]
                │           │              └─ ShuffleExchangeExec: Broadcast
@@ -15534,9 +15533,9 @@ TopNExec: fetch=100, [Excess Discount Amount ASC NULLS LAST]
                │     └─ ProjectExec
                │        └─ HashJoinExec (Inner): on=[__subquery_3 = i_item_sk], pruned_cols=(1+1), build=right
                │           ├─ ProjectExec
-               │           │  └─ HashAggExec (Final): keys=[__subquery_0], aggs=[AVG(ws_ext_discount_amt)]
-               │           │     └─ ShuffleExchangeExec: Hash([__subquery_0], 16)
-               │           │        └─ HashAggExec (Partial): keys=[ws_item_sk AS __subquery_0], aggs=[AVG(ws_ext_discount_amt)]
+               │           │  └─ HashAggExec (Final): keys=[ws_item_sk], aggs=[AVG(ws_ext_discount_amt)]
+               │           │     └─ ShuffleExchangeExec: Hash([ws_item_sk], 16)
+               │           │        └─ HashAggExec (Partial): keys=[ws_item_sk], aggs=[AVG(ws_ext_discount_amt)]
                │           │           └─ HashJoinExec (Inner): on=[ws_sold_date_sk = d_date_sk], pruned_cols=(2+0), build=right
                │           │              ├─ MorselScanExec: web_sales projection=[ws_sold_date_sk, ws_item_sk, ws_ext_discount_amt]
                │           │              └─ ShuffleExchangeExec: Broadcast

@@ -703,7 +703,6 @@ impl ProvenDomain {
             Some((i, &schema.field(i).data_type))
         };
         match term {
-            Expr::Alias { expr, .. } => Self::predicate(expr, schema, negate, resolve),
             Expr::UnaryExpr {
                 op: UnaryOp::Not,
                 expr,

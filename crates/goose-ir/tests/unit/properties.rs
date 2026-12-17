@@ -291,7 +291,7 @@ mod tests {
             };
             let shifted = LogicalPlan::Project {
                 input: Box::new(prev.clone()),
-                exprs: vec![(col("x") + lit(1_i64 << k)).alias("x")],
+                exprs: vec![col("x") + lit(1_i64 << k)],
                 schema: schema.clone(),
             };
             ctes.push(goose_ir::CteDef {
@@ -400,7 +400,7 @@ mod tests {
             input: Box::new(input),
             exprs: vec![
                 col("x"),
-                col("x").alias("y"),
+                col("x"),
                 lit(3_i64),
                 shift,
                 col("big") + lit(5_i64),
@@ -448,7 +448,7 @@ mod tests {
                 grouping_sets: vec![],
                 default_groups: vec![],
                 aggr_exprs: vec![
-                    goose_ir::count_star().alias("n"),
+                    goose_ir::count_star(),
                     goose_ir::min(col("x")),
                     goose_ir::max(col("x")),
                 ],
@@ -519,7 +519,7 @@ mod tests {
         let name = Schema::new(vec![Field::new("v", DataType::Int64, true)]);
         let copy = LogicalPlan::Project {
             input: Box::new(sort.clone()),
-            exprs: vec![col("k").alias("v")],
+            exprs: vec![col("k")],
             schema: name.clone(),
         };
         let p = LogicalProperties::derive(&copy);
@@ -528,11 +528,7 @@ mod tests {
         assert!(!p.ordered_on(&[SortExpr::new(col("v"), false, false)], &name));
         let duplicate = LogicalPlan::Project {
             input: Box::new(sort.clone()),
-            exprs: vec![
-                lit(3_i64),
-                col("k").alias("first"),
-                col("k").alias("second"),
-            ],
+            exprs: vec![lit(3_i64), col("k"), col("k")],
             schema: Schema::new(
                 ["literal", "first", "second"]
                     .map(|name| Field::new(name, DataType::Int64, true))
@@ -936,7 +932,7 @@ mod tests {
             exprs: vec![
                 col_ref(base_schema.field(0)),
                 col_ref(base_schema.field(0)).add(lit(1i64)),
-                col_ref(base_schema.field(0)).alias("x_copy"),
+                col_ref(base_schema.field(0)),
                 col_ref(base_schema.field(1)),
                 cast(col_ref(base_schema.field(1)), DataType::Utf8),
                 scalar_fn(
@@ -967,7 +963,7 @@ mod tests {
             input: Box::new(scan),
             exprs: vec![
                 col_ref(base_schema.field(0)),
-                col_ref(base_schema.field(0)).add(lit(1i64)).alias("k1"),
+                col_ref(base_schema.field(0)).add(lit(1i64)),
                 col_ref(base_schema.field(1)),
             ],
             schema: proj_schema.clone(),
@@ -977,7 +973,7 @@ mod tests {
             input: Box::new(proj),
             group_exprs: vec![col_ref(proj_schema.field(0)), col_ref(proj_schema.field(1))],
             grouping_sets: Vec::new(),
-            aggr_exprs: vec![count_star().alias("cnt")],
+            aggr_exprs: vec![count_star()],
             default_groups: Vec::new(),
             schema: agg_schema,
         };
@@ -1016,15 +1012,11 @@ mod tests {
             input: Box::new(r_filtered),
             exprs: vec![
                 col_ref(r_base_schema.field(0)),
-                lit(42i64).alias("r_const"),
+                lit(42i64),
                 col_ref(r_base_schema.field(1)),
-                col_ref(r_base_schema.field(1))
-                    .add(lit(10i64))
-                    .alias("r_nn_val"),
+                col_ref(r_base_schema.field(1)).add(lit(10i64)),
                 col_ref(r_base_schema.field(2)),
-                col_ref(r_base_schema.field(2))
-                    .add(lit(20i64))
-                    .alias("r_null_val"),
+                col_ref(r_base_schema.field(2)).add(lit(20i64)),
             ],
             schema: r_proj_schema.clone(),
         };
@@ -1063,7 +1055,7 @@ mod tests {
             ))),
             group_exprs: vec![col_ref(r_base_schema.field(0))],
             grouping_sets: Vec::new(),
-            aggr_exprs: vec![count_star().alias("cnt")],
+            aggr_exprs: vec![count_star()],
             default_groups: Vec::new(),
             schema: r_agg_schema.clone(),
         };
@@ -1164,7 +1156,7 @@ mod tests {
                         "t1",
                         integers(&["k"]),
                     ))),
-                    exprs: vec![col("k"), col("k").add(lit(5i64)).alias("v")],
+                    exprs: vec![col("k"), col("k").add(lit(5i64))],
                     schema: schema.clone(),
                 },
                 LogicalPlan::empty(schema.clone()),

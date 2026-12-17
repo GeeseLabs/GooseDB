@@ -177,10 +177,9 @@ pub(super) fn validate_expr(expr: &Expr, depth: usize) -> exn::Result<(), Distri
             validate_expr(expr, next)?;
             validate_datatype(data_type)
         }
-        Expr::Try(inner)
-        | Expr::Alias { expr: inner, .. }
-        | Expr::IsNull(inner)
-        | Expr::IsNotNull(inner) => validate_expr(inner, next),
+        Expr::Try(inner) | Expr::IsNull(inner) | Expr::IsNotNull(inner) => {
+            validate_expr(inner, next)
+        }
         Expr::Aggregate {
             func,
             args,
@@ -250,7 +249,6 @@ pub(super) fn validate_expr(expr: &Expr, depth: usize) -> exn::Result<(), Distri
             }
             Ok(())
         }
-        Expr::Wildcard { .. } => Ok(()),
     }
 }
 

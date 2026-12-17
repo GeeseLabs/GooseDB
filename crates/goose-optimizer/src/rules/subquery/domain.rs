@@ -36,7 +36,6 @@ use super::Pulled;
 use super::Rewrite;
 use super::correlation_key;
 use super::has_outer;
-use crate::rules::bindings::unalias;
 use crate::rules::bindings::wrap_filter;
 use crate::rules::cte::visit_direct_subqueries;
 
@@ -85,7 +84,7 @@ fn reads_rows_fallibly(plan: &LogicalPlan) -> bool {
         } = plan
         {
             let own = group_exprs.iter().any(fallible)
-                || aggr_exprs.iter().any(|agg| match unalias(agg) {
+                || aggr_exprs.iter().any(|agg| match agg {
                     Expr::Aggregate {
                         args,
                         filter,
@@ -248,13 +247,14 @@ impl Rewrite {
         }
         self.share_outer(outer);
         let active = wrap_filter(outer.clone(), vec![guard.clone()]);
-        let alias = guard.clone().alias(self.fresh());
-        let field = alias.to_field(&active.schema())?.with_id(next_column_id());
+        let field = guard
+            .to_named_field(&active.schema(), self.fresh())?
+            .with_id(next_column_id());
         let flag = col_ref(&field);
         let permission = LogicalPlan::Limit {
             input: Box::new(LogicalPlan::Project {
                 input: Box::new(active),
-                exprs: vec![alias],
+                exprs: vec![guard.clone()],
                 schema: Schema::new(vec![field]),
             }),
             skip: 0,
@@ -371,9 +371,10 @@ impl Rewrite {
             }
             let alias = self.fresh();
             let expr = crate::rules::bindings::resolved_col_ref(&schema, index)
-                .ok_or_else(|| IrError::invalid_plan("Ambiguous correlated binding"))?
-                .alias(&alias);
-            let field = expr.to_field(&schema)?.with_id(next_column_id());
+                .ok_or_else(|| IrError::invalid_plan("Ambiguous correlated binding"))?;
+            let field = expr
+                .to_named_field(&schema, &alias)?
+                .with_id(next_column_id());
             let reference = col_ref(&field);
             replacements.insert(index, reference.clone());
             keys.push(binary(binding, BinaryOp::IsNotDistinctFrom, reference));

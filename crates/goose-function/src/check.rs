@@ -109,7 +109,6 @@ pub fn validate_try_operand(expr: &UntypedExpr) -> exn::Result<(), FunctionError
                 | UntypedExpr::ScalarSubquery(_)
                 | UntypedExpr::InSubquery { .. }
                 | UntypedExpr::Exists { .. }
-                | UntypedExpr::Wildcard { .. }
         )
     }) {
         exn::bail!(FunctionError::invalid_sql(
@@ -280,7 +279,7 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
                     .with_id(goose_ir::next_column_id());
                 plan = goose_ir::LogicalPlan::Project {
                     input: Box::new(plan),
-                    exprs: vec![value.take().alias(name)],
+                    exprs: vec![value.take()],
                     schema: Schema::new(vec![output]),
                 };
             }
@@ -382,13 +381,6 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
         UntypedExpr::Try(expr) => {
             validate_try_operand(expr)?;
             Ok(Expr::Try(Box::new(type_check(expr.take(), schema)?)))
-        }
-        UntypedExpr::Alias { expr, name } => {
-            let inner = type_check(expr.take(), schema)?;
-            Ok(Expr::Alias {
-                expr: Box::new(inner),
-                name: std::mem::take(name),
-            })
         }
         UntypedExpr::Aggregate {
             order_by,
@@ -585,9 +577,6 @@ pub fn type_check(mut expr: UntypedExpr, schema: &Schema) -> exn::Result<Expr, F
             }
             check_in_list(lhs, items, *negated, &sites)
         }
-        UntypedExpr::Wildcard { qualifier } => Ok(Expr::Wildcard {
-            qualifier: qualifier.take(),
-        }),
     }
 }
 

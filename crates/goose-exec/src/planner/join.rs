@@ -721,7 +721,6 @@ fn extract_null_join_keys(
             } => schema
                 .resolve_column(*id, qualifier.as_deref(), name)
                 .is_some(),
-            Expr::Alias { expr, .. } => column_side(expr, schema),
             Expr::Cast { expr, data_type }
                 if matches!(
                     (expr.get_type(), data_type),

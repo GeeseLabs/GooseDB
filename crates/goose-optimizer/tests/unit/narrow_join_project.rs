@@ -74,13 +74,7 @@ fn pushes_infallible_narrowing_expr_and_skips_fallible_or_widening() {
 
     // 1. Inner join with 4 Decimal128 cols (64B) collapsed to 1 Decimal128 (16B) on right.
     let plan = LogicalPlan::Project {
-        exprs: vec![
-            col_ref(&lk),
-            Expr::Alias {
-                expr: Box::new(amount.clone()),
-                name: "amount".to_string(),
-            },
-        ],
+        exprs: vec![col_ref(&lk), amount.clone()],
         input: Box::new(LogicalPlan::Join {
             left: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
                 "l",
@@ -397,14 +391,7 @@ fn pushes_infallible_disjuncts_through_inner_joins_and_guards_fallible_outer_and
     let renamed_field = Field::new("renamed_zip", DataType::Utf8, true).with_id(next_column_id());
     let renamed_plan = LogicalPlan::Filter {
         input: Box::new(LogicalPlan::Project {
-            exprs: vec![
-                col_ref(&f_cs_p),
-                Expr::Alias {
-                    expr: Box::new(col_ref(&f_ca_zip)),
-                    name: "renamed_zip".into(),
-                },
-                col_ref(&f_ca_state),
-            ],
+            exprs: vec![col_ref(&f_cs_p), col_ref(&f_ca_zip), col_ref(&f_ca_state)],
             input: Box::new(outer_join),
             schema: Schema::new(vec![f_cs_p, renamed_field, f_ca_state]),
         }),

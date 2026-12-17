@@ -36,8 +36,8 @@ pub(super) use transform::require_boolean;
 use super::BoundSelect;
 use super::SqlBinder;
 use super::declared_name;
+use super::expr::NamedExpr;
 use super::expr::SelectAliases;
-use super::expr::alias_if_renamed;
 use super::grouping::Grouping;
 use super::join::is_lateral;
 use super::scope::BindScope;
@@ -67,12 +67,7 @@ struct OutputSite {
 impl OutputSite {
     fn of(source: &SqlExpr, bound: &Expr) -> Self {
         let literal = if is_contextual_literal(source) {
-            let value = if let Expr::Alias { expr, .. } = bound {
-                expr.as_ref()
-            } else {
-                bound
-            };
-            if let Expr::Literal(v) = value {
+            if let Expr::Literal(v) = bound {
                 Some(v.clone())
             } else {
                 None
@@ -289,9 +284,7 @@ impl SqlBinder<'_> {
                 let exprs = row
                     .into_iter()
                     .zip(&schema.fields)
-                    .map(|(expr, field)| {
-                        goose_function::coerce_to(expr, &field.data_type).alias(&field.name)
-                    })
+                    .map(|(expr, field)| goose_function::coerce_to(expr, &field.data_type))
                     .collect();
                 LogicalPlan::Project {
                     input: Box::new(LogicalPlan::one_row()),
@@ -374,7 +367,7 @@ impl SqlBinder<'_> {
 
         let has_agg = grouping.sets.is_some()
             || !grouping.exprs.is_empty()
-            || proj_exprs.iter().any(Expr::contains_aggregate)
+            || proj_exprs.iter().any(|p| p.expr.contains_aggregate())
             || bound_having.as_ref().is_some_and(Expr::contains_aggregate)
             || bound_qualify.as_ref().is_some_and(Expr::contains_aggregate);
 
@@ -402,14 +395,19 @@ impl SqlBinder<'_> {
         let window_schema = window_plan.schema();
         let mut final_fields: Vec<Field> = final_projs
             .iter()
-            .map(|e| e.to_field(&window_schema).map_err(SqlError::from))
+            .map(|p| {
+                p.expr
+                    .to_named_field(&window_schema, &p.name)
+                    .map_err(SqlError::from)
+            })
             .collect::<Result<_, _>>()?;
         assign_project_ids(&final_projs, &mut final_fields);
         let final_schema = Schema::new(final_fields);
         let out_scope = build_output_scope(&final_schema, &final_projs, &from_scope);
+        let final_exprs: Vec<Expr> = final_projs.into_iter().map(|p| p.expr).collect();
         plan = LogicalPlan::Project {
             input: Box::new(window_plan),
-            exprs: final_projs,
+            exprs: final_exprs,
             schema: final_schema,
         };
         if distinct {
@@ -457,7 +455,7 @@ impl SqlBinder<'_> {
         projection: &[SelectItem],
         from_scope: &BindScope,
         mut sites: OutputSites<'_>,
-    ) -> exn::Result<(Vec<Expr>, SelectAliases), SqlError> {
+    ) -> exn::Result<(Vec<NamedExpr>, SelectAliases), SqlError> {
         let mut proj_exprs = Vec::new();
         let mut aliases = SelectAliases::new();
         if projection.is_empty() {
@@ -495,15 +493,15 @@ impl SqlBinder<'_> {
                         _ => None,
                     });
                     proj_exprs.push(match name {
-                        Some(n) => alias_if_renamed(expr, n),
-                        None => expr,
+                        Some(n) => NamedExpr::with_name(expr, n),
+                        None => NamedExpr::unnamed(expr),
                     });
                 }
                 SelectItem::ExprWithAlias { expr, alias } => {
                     let ir = self.bind_expr(expr, from_scope)?;
                     let name = declared_name(alias);
                     aliases.push((name.clone(), ir.clone()));
-                    proj_exprs.push(ir.alias(name));
+                    proj_exprs.push(NamedExpr::aliased(ir, name));
                 }
                 SelectItem::Wildcard(opts) => {
                     proj_exprs.extend(self.expand_wildcard(
@@ -527,9 +525,10 @@ impl SqlBinder<'_> {
                     SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
                         OutputSite::of(
                             e,
-                            proj_exprs
+                            &proj_exprs
                                 .last()
-                                .expect("one output per explicit expression"),
+                                .expect("one output per explicit expression")
+                                .expr,
                         )
                     }
                     SelectItem::Wildcard(o) | SelectItem::QualifiedWildcard(_, o) => OutputSite {
@@ -594,7 +593,7 @@ fn validate_select_shape(select: &Select) -> exn::Result<bool, SqlError> {
 
 fn validate_select_clauses(
     grouping: &Grouping,
-    proj_exprs: &[Expr],
+    proj_exprs: &[NamedExpr],
     bound_having: &Option<Expr>,
     bound_qualify: &Option<Expr>,
 ) -> exn::Result<(), SqlError> {
@@ -611,7 +610,12 @@ fn validate_select_clauses(
         reject_unnest(predicate, "QUALIFY")?;
         require_boolean(predicate, "QUALIFY")?;
     }
-    for expr in proj_exprs.iter().chain(bound_having).chain(bound_qualify) {
+    for expr in proj_exprs
+        .iter()
+        .map(|p| &p.expr)
+        .chain(bound_having)
+        .chain(bound_qualify)
+    {
         // FILTER and ORDER BY evaluate per input row, like the arguments.
         let mut inputs = Vec::new();
         expr.any_expr(&mut |e| {

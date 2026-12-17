@@ -1226,7 +1226,6 @@ impl FuncRegistry {
         let n = batch.num_rows;
         let result = match expr {
             Expr::Literal(v) => Vector::new_constant(v.clone(), n),
-            Expr::Alias { expr, .. } => return self.eval_const_vec_result(expr, batch),
             Expr::Try(expr) => {
                 if expr.any_expr(&mut |node| {
                     matches!(

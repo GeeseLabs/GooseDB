@@ -37,7 +37,6 @@ use super::super::bindings::resolved_col_ref;
 use super::super::bindings::same_in_schema;
 use super::super::bindings::slot;
 use super::super::bindings::total;
-use super::super::bindings::unalias;
 use super::Rewrite;
 
 // Translate the scalar's projection chain into one expression over its aggregate row.
@@ -53,9 +52,7 @@ fn scalar_aggregate(mut plan: &LogicalPlan) -> Option<(&LogicalPlan, Expr)> {
         schema,
     } = plan
     {
-        value = map_columns(&value, |c| {
-            Some(unalias(exprs.get(slot(c, schema)?)?).clone())
-        })?;
+        value = map_columns(&value, |c| Some(exprs.get(slot(c, schema)?)?.clone()))?;
         plan = input;
     }
     matches!(plan, LogicalPlan::Aggregate { group_exprs, grouping_sets, default_groups, .. }
@@ -111,7 +108,7 @@ impl Rewrite {
             filter: None,
             order_by,
             data_type,
-        } = unalias(agg)
+        } = agg
         else {
             return None;
         };
@@ -147,7 +144,7 @@ impl Rewrite {
         })?;
         let idx = grouped
             .iter()
-            .position(|a| same_in_schema(unalias(a), unalias(&translated), &group_source))?;
+            .position(|a| same_in_schema(a, &translated, &group_source))?;
         let func = match func {
             AggFunc::Sum
                 if data_type.is_integer()
@@ -175,7 +172,7 @@ impl Rewrite {
 }
 
 fn strict_scalar(expr: &Expr, schema: &goose_ir::Schema) -> bool {
-    match unalias(expr) {
+    match expr {
         e @ Expr::Column { .. } => slot(e, schema) == Some(0),
         Expr::Cast { expr, .. } => strict_scalar(expr, schema),
         Expr::BinaryExpr {
@@ -286,7 +283,7 @@ impl Rewrite {
             order_by,
             filter,
             data_type,
-        } = unalias(agg)
+        } = agg
         else {
             return None;
         };

@@ -38,7 +38,6 @@ use goose_ir::split_conjunction;
 
 use super::bindings::ExprKey;
 use super::bindings::resolved_col_ref;
-use super::bindings::unalias;
 use crate::OptimizerRule;
 use crate::SUBTREE_EXISTENTIAL_FALSE;
 use crate::SUBTREE_EXISTENTIAL_TRUE;
@@ -93,8 +92,7 @@ fn lineage(p: &LogicalPlan, e: &Expr) -> Option<(LogicalPlan, ExprKey)> {
             exprs,
             schema,
         } => {
-            let translated =
-                map_columns(e, |c| Some(unalias(exprs.get(slot(c, schema)?)?).clone()))?;
+            let translated = map_columns(e, |c| Some(exprs.get(slot(c, schema)?)?.clone()))?;
             lineage(input, &translated)
         }
         other => {
@@ -503,10 +501,10 @@ fn dedup_unprojected_join_side<'a>(
     let mut seen = HashSet::new();
     for (l, r) in &eq.on {
         let fk = if fact_is_left { l } else { r };
-        let Expr::Column { .. } = unalias(fk) else {
+        let Expr::Column { .. } = fk else {
             return None;
         };
-        let slot = super::bindings::slot(unalias(fk), fact_schema)?;
+        let slot = super::bindings::slot(fk, fact_schema)?;
         let field = fact_schema.field(slot);
         if seen.insert(field.column_id()) {
             key_fields.push(field.clone());
@@ -634,7 +632,7 @@ fn semi_unprojected_join_side<'a>(
             if agg_refs.contains(&field.column_id()) {
                 proj_exprs[idx].referenced_ids_in(eq.schema, &mut refs);
                 kept.push(idx);
-            } else if !matches!(unalias(&proj_exprs[idx]), Expr::Column { .. }) {
+            } else if !matches!(&proj_exprs[idx], Expr::Column { .. }) {
                 // Do not drop an unused projection expression that may fail at runtime.
                 return None;
             }

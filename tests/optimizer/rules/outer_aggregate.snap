@@ -10,10 +10,10 @@ ORDER BY d.id NULLS LAST
 ---- optimized
 Sort: [id ASC NULLS LAST]
 └─ Project: [id, COUNT(*) AS all_rows, COUNT(amt) AS non_null_amt, SUM(amt) AS total_amt]
-   └─ Aggregate: groupBy=[[id]], aggr=[[SUM(COALESCE(__outer_state_0, 1)), SUM(COALESCE(__outer_state_1, 0)), SUM(__outer_state_2)]]
+   └─ Aggregate: groupBy=[[id]], aggr=[[SUM(COALESCE(__outer_state_0, 1)) AS COUNT(*), SUM(COALESCE(__outer_state_1, 0)) AS COUNT(amt), SUM(__outer_state_2) AS SUM(amt)]]
       └─ Join (Left): on=[id = k]
          ├─ TableScan: dim projection=[id]
-         └─ Aggregate: groupBy=[[k]], aggr=[[COUNT(*), COUNT(amt), SUM(amt)]]
+         └─ Aggregate: groupBy=[[k]], aggr=[[COUNT(*) AS __outer_state_0, COUNT(amt) AS __outer_state_1, SUM(amt) AS __outer_state_2]]
             └─ TableScan: fact projection=[k, amt]
 
 
@@ -26,9 +26,9 @@ ORDER BY d.id NULLS LAST
 ---- optimized
 Sort: [id ASC NULLS LAST]
 └─ Project: [id, COUNT(amt) AS non_null_amt, SUM(amt) AS total_amt]
-   └─ Aggregate: groupBy=[[id]], aggr=[[SUM(COALESCE(__outer_state_0, 0)), SUM(__outer_state_1)]]
+   └─ Aggregate: groupBy=[[id]], aggr=[[SUM(COALESCE(__outer_state_0, 0)) AS COUNT(amt), SUM(__outer_state_1) AS SUM(amt)]]
       └─ Join (Right): on=[k = id]
-         ├─ Aggregate: groupBy=[[k]], aggr=[[COUNT(amt), SUM(amt)]]
+         ├─ Aggregate: groupBy=[[k]], aggr=[[COUNT(amt) AS __outer_state_0, SUM(amt) AS __outer_state_1]]
          │  └─ TableScan: fact projection=[k, amt]
          └─ TableScan: dim projection=[id]
 
@@ -43,7 +43,7 @@ ORDER BY u.id NULLS LAST
 Sort: [id ASC NULLS LAST]
 └─ Project: [id, __outer_state_0 AS row_cnt, __outer_state_1 AS total_amt, __outer_state_2 AS min_qty, __outer_state_3 AS max_qty]
    └─ Join (Inner): on=[k = id]
-      ├─ Aggregate: groupBy=[[k]], aggr=[[COUNT(*), SUM(amt), MIN(qty), MAX(qty)]]
+      ├─ Aggregate: groupBy=[[k]], aggr=[[COUNT(*) AS __outer_state_0, SUM(amt) AS __outer_state_1, MIN(qty) AS __outer_state_2, MAX(qty) AS __outer_state_3]]
       │  └─ TableScan: fact projection=[k, qty, amt]
       └─ Aggregate: groupBy=[[id]], aggr=[[]]
          └─ TableScan: dim projection=[id]
@@ -58,10 +58,10 @@ ORDER BY d.region NULLS LAST
 ---- optimized
 Sort: [region ASC NULLS LAST]
 └─ Project: [region, COUNT(*) AS all_rows, SUM(amt) AS total_amt]
-   └─ Aggregate: groupBy=[[region]], aggr=[[SUM(COALESCE(__outer_state_0, 1)), SUM(__outer_state_1)]]
+   └─ Aggregate: groupBy=[[region]], aggr=[[SUM(COALESCE(__outer_state_0, 1)) AS COUNT(*), SUM(__outer_state_1) AS SUM(amt)]]
       └─ Join (Left): on=[id = k]
          ├─ TableScan: dim projection=[id, region]
-         └─ Aggregate: groupBy=[[k]], aggr=[[COUNT(*), SUM(amt)]]
+         └─ Aggregate: groupBy=[[k]], aggr=[[COUNT(*) AS __outer_state_0, SUM(amt) AS __outer_state_1]]
             └─ TableScan: fact projection=[k, amt]
 
 

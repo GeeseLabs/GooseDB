@@ -60,7 +60,6 @@ pub fn all_slots(
 fn unwrap_bound_col<'a>(e: &Expr, schema: &'a goose_ir::Schema) -> Option<(usize, &'a DataType)> {
     fn unwrap_col(expr: &Expr, schema: &goose_ir::Schema) -> Option<usize> {
         match expr {
-            Expr::Alias { expr, .. } => unwrap_col(expr, schema),
             Expr::Cast { expr, data_type } => {
                 let source = expr.data_type(schema).ok()?;
                 if source.is_integer()

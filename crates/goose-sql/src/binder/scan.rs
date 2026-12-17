@@ -1369,10 +1369,8 @@ pub(super) fn rename_table_columns(
         if let Some(alias) = names.get(i) {
             f.name = declared_name(&alias.name);
             f.id = Some(next_column_id());
-            exprs.push(expr.alias(&f.name));
-        } else {
-            exprs.push(expr);
         }
+        exprs.push(expr);
     }
     Ok(LogicalPlan::Project {
         input: Box::new(plan),

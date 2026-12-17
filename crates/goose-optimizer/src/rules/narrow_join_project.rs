@@ -169,7 +169,7 @@ fn unwrap_passthrough_project(
     {
         let in_schema = input.schema();
         let all_passthrough = exprs.iter().zip(&schema.fields).all(|(e, out_f)| {
-            let (inner, _) = unwrap_alias(e);
+            let inner = e;
             let Expr::Column {
                 id,
                 qualifier,
@@ -297,13 +297,7 @@ fn narrow_filter_disjunction(node: &mut LogicalPlan) -> bool {
             let name = format!("__narrow_or_{}", id.0);
             let field = Field::new(name.clone(), DataType::Boolean, out_field.nullable).with_id(id);
             let flag_col = col_ref(&field);
-            pushed.push((
-                field,
-                Expr::Alias {
-                    expr: Box::new(pred),
-                    name,
-                },
-            ));
+            pushed.push((field, pred));
             (Some(flag_col), Vec::new())
         };
 
@@ -442,8 +436,7 @@ fn collect_right_only_slots(
         | Expr::Exists { .. }
         | Expr::InSubquery { .. } => false,
         Expr::Literal(_) => true,
-        Expr::Alias { expr, .. }
-        | Expr::UnaryExpr { expr, .. }
+        Expr::UnaryExpr { expr, .. }
         | Expr::IsNull(expr)
         | Expr::IsNotNull(expr)
         | Expr::Cast { expr, .. }
@@ -513,18 +506,11 @@ fn collect_referenced_right_slots(expr: &Expr, right_schema: &Schema, out: &mut 
     });
 }
 
-fn unwrap_alias(expr: &Expr) -> (&Expr, Option<&str>) {
-    match expr {
-        Expr::Alias { expr, name } => (expr.as_ref(), Some(name.as_str())),
-        other => (other, None),
-    }
-}
-
 struct Candidate {
     inner: Expr,
     out_field: Field,
     right_slots: HashSet<usize>,
-    proj_indices: Vec<(usize, Option<String>)>,
+    proj_indices: Vec<usize>,
 }
 
 #[stacksafe]
@@ -543,7 +529,7 @@ fn try_narrow_side(
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut by_expr = HashMap::<_, usize>::new();
     for (proj_idx, expr) in exprs.iter().enumerate() {
-        let (inner, alias_name) = unwrap_alias(expr);
+        let inner = expr;
         let is_non_trivial = !matches!(inner, Expr::Column { .. } | Expr::Literal(_));
         let mut right_slots = HashSet::new();
         let target_only = is_non_trivial
@@ -567,16 +553,14 @@ fn try_narrow_side(
         if let Some(out_field) = out_field {
             let key = super::bindings::ExprKey::new(inner, target_schema)?;
             if let Some(&i) = by_expr.get(&key) {
-                candidates[i]
-                    .proj_indices
-                    .push((proj_idx, alias_name.map(str::to_string)));
+                candidates[i].proj_indices.push(proj_idx);
             } else {
                 by_expr.insert(key, candidates.len());
                 candidates.push(Candidate {
                     inner: inner.clone(),
                     out_field,
                     right_slots,
-                    proj_indices: vec![(proj_idx, alias_name.map(str::to_string))],
+                    proj_indices: vec![proj_idx],
                 });
             }
         } else {
@@ -667,24 +651,14 @@ fn try_narrow_side(
         let id = next_column_id();
         let name = format!("__narrow_{}", id.0);
         let field = Field::new(
-            name.clone(),
+            name,
             cand.out_field.data_type.clone(),
             cand.out_field.nullable,
         )
         .with_id(id);
-        new_target_exprs.push(Expr::Alias {
-            expr: Box::new(cand.inner.clone()),
-            name,
-        });
-        for &(proj_idx, ref alias_name) in &cand.proj_indices {
-            let col = col_ref(&field);
-            new_outer_exprs[proj_idx] = match alias_name {
-                Some(alias) => Expr::Alias {
-                    expr: Box::new(col),
-                    name: alias.clone(),
-                },
-                None => col,
-            };
+        new_target_exprs.push(cand.inner.clone());
+        for &proj_idx in &cand.proj_indices {
+            new_outer_exprs[proj_idx] = col_ref(&field);
         }
         new_target_fields.push(field);
     }
