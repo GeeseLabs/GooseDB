@@ -492,3 +492,294 @@ fn plan_with_memo_reuses_caller_memo_and_never_stacks_hash_exchanges() {
     });
     assert!(!stacked, "found stacked Exchange:\n{}", plan.display_tree());
 }
+
+#[test]
+fn distributed_values_and_broadcast_join_require_single_gather_before_sort() {
+    let (f_x, _) = bound_field("x", DataType::Int64);
+    let (f_v, _) = bound_field("v", DataType::Int64);
+    let outer_schema = Schema::new(vec![f_x.clone()]);
+    let inner_schema = Schema::new(vec![f_v.clone()]);
+
+    // Bare Values / EmptyRelation in a multi-worker plan must deliver Any (not Single),
+    // matching StageDag and properties::delivered_distribution.
+    let phys_values = PhysicalPlan::Values {
+        schema: outer_schema.clone(),
+        rows: vec![vec![ScalarValue::Int64(9)], vec![ScalarValue::Int64(1)]],
+    };
+    assert_eq!(
+        derive_delivered(&phys_values, 4, &Default::default(), None).dist,
+        DeliveredDist::Any
+    );
+    let phys_empty = PhysicalPlan::EmptyRelation {
+        produce_one_row: true,
+        schema: Schema::empty(),
+    };
+    assert_eq!(
+        derive_delivered(&phys_empty, 4, &Default::default(), None).dist,
+        DeliveredDist::Any
+    );
+
+    // Rollup HashAgg over a hash-exchanged input must not claim preserved Hash distribution.
+    let hashed_vals = PhysicalPlan::Exchange {
+        input: Box::new(phys_values.clone()),
+        partitioning: goose_ir::Partitioning::Hash(vec![col_ref(&f_x)], 4),
+    };
+    let rollup_agg = PhysicalPlan::HashAgg {
+        input: Box::new(hashed_vals),
+        group_exprs: vec![col_ref(&f_x)],
+        aggr_exprs: vec![],
+        default_groups: vec![],
+        default_key_positions: vec![],
+        mode: goose_exec::HashAggMode::Rollup,
+        schema: outer_schema.clone(),
+    };
+    assert_eq!(
+        derive_delivered(&rollup_agg, 4, &Default::default(), None).dist,
+        DeliveredDist::Any
+    );
+
+    let cfg_1w = ExecutionConfig::default();
+    let cfg_4w = ExecutionConfig::default()
+        .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 4 });
+    let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::new();
+    let planner_1w = PhysicalPlanner::new(&cfg_1w, &catalog);
+    let planner_4w = PhysicalPlanner::new(&cfg_4w, &catalog);
+
+    // Correlated subquery shape (aggregates.slt:200):
+    // Values(9, 1) LEFT JOIN Aggregate(GROUP BY v, COUNT(v) FROM Values(1, 1, 2)) ORDER BY x ASC.
+    let (f_cnt, _) = bound_field("cnt", DataType::Int64);
+    let agg_schema = Schema::new(vec![f_v.clone(), f_cnt]);
+    let inner_agg = LogicalPlan::Aggregate {
+        default_groups: vec![],
+        input: Box::new(LogicalPlan::Values {
+            schema: inner_schema.clone(),
+            rows: vec![
+                vec![ScalarValue::Int64(1)],
+                vec![ScalarValue::Int64(1)],
+                vec![ScalarValue::Int64(2)],
+            ],
+        }),
+        group_exprs: vec![col_ref(&f_v)],
+        grouping_sets: vec![],
+        aggr_exprs: vec![goose_ir::count(col_ref(&f_v))],
+        schema: agg_schema.clone(),
+    };
+    let join_schema = outer_schema.merge(&agg_schema);
+    for asc in [true, false] {
+        let logical = bind_test_plan(LogicalPlan::Sort {
+            input: Box::new(LogicalPlan::Join {
+                left: Box::new(LogicalPlan::Values {
+                    schema: outer_schema.clone(),
+                    rows: vec![
+                        vec![ScalarValue::Int64(9)],
+                        vec![ScalarValue::Int64(1)],
+                        vec![ScalarValue::Int64(2)],
+                    ],
+                }),
+                right: Box::new(inner_agg.clone()),
+                kind: goose_ir::JoinKind::Regular(goose_ir::JoinType::Left),
+                condition: Some(binary(col_ref(&f_x), BinaryOp::Eq, col_ref(&f_v))),
+                schema: join_schema.clone(),
+            }),
+            exprs: vec![SortExpr::new(col_ref(&f_x), asc, false)],
+        });
+        let plan_1w = planner_1w.plan_for_workers(&logical, 1).unwrap();
+        let plan_4w = planner_4w.plan_for_workers(&logical, 4).unwrap();
+        let tree = plan_4w.display_tree();
+        assert!(
+            tree.contains("SortExec") && tree.contains("ShuffleExchangeExec: Single"),
+            "distributed Sort over Values LeftJoin must gather to Single before SortExec:\n{tree}"
+        );
+        plan_4w.verify_for_workers(4).unwrap();
+        let (b1, _) = Coordinator::execute(&plan_1w, &cfg_1w, &catalog).unwrap();
+        let (b4, _) = Coordinator::execute(&plan_4w, &cfg_4w, &catalog).unwrap();
+        // Exact row-order parity (un-resorted!).
+        assert_eq!(collect_rows(&b4), collect_rows(&b1));
+    }
+}
+
+#[test]
+fn distributed_ordering_parity_across_union_partitioned_window_agg_and_cte() {
+    let (t_schema, t_src) = mem_table(
+        "t",
+        &["k", "v"],
+        vec![vec![2, 1, 2, 1, 3, 3], vec![30, 20, 10, 40, 5, 15]],
+    );
+    let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([("t".into(), t_src)]);
+    let cfg_1w = ExecutionConfig::default();
+    let cfg_4w = ExecutionConfig::default()
+        .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 4 });
+    let planner_1w = PhysicalPlanner::new(&cfg_1w, &catalog);
+    let planner_4w = PhysicalPlanner::new(&cfg_4w, &catalog);
+
+    let f_k = t_schema.field(0).clone();
+    let f_v = t_schema.field(1).clone();
+
+    let assert_exact_order_parity =
+        |label: &str, logical: LogicalPlan, expect_sort: bool, expect_single: bool| {
+            let p1 = planner_1w.plan_for_workers(&logical, 1).unwrap();
+            let p4 = planner_4w.plan_for_workers(&logical, 4).unwrap();
+            let tree = p4.display_tree();
+            assert_eq!(
+                tree.contains("SortExec"),
+                expect_sort,
+                "{label}: unexpected SortExec presence:\n{tree}"
+            );
+            if expect_single {
+                assert!(
+                    tree.contains("ShuffleExchangeExec: Single"),
+                    "{label}: expected Single gather in 4w plan:\n{tree}"
+                );
+            }
+            p4.verify_for_workers(4).unwrap();
+            let (b1, _) = Coordinator::execute(&p1, &cfg_1w, &catalog).unwrap();
+            let (b4, _) = Coordinator::execute(&p4, &cfg_4w, &catalog).unwrap();
+            assert_eq!(
+                collect_rows(&b4),
+                collect_rows(&b1),
+                "{label}: 1w vs 4w exact row-order mismatch"
+            );
+        };
+
+    // 1. Partitioned Window (PARTITION BY k ORDER BY v) does NOT deliver global order on v: outer
+    //    Sort(v ASC, k ASC) MUST keep Single gather + SortExec.
+    let (f_rn, _) = bound_field("rn", DataType::Int64);
+    let win_schema = Schema::new(vec![f_k.clone(), f_v.clone(), f_rn.clone()]);
+    let partitioned_win_sort = bind_test_plan(LogicalPlan::Sort {
+        input: Box::new(LogicalPlan::Window {
+            input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
+                "t",
+                t_schema.clone(),
+            ))),
+            window_exprs: vec![WindowExpr {
+                func: WindowFunc::RowNumber,
+                args: vec![],
+                partition_by: vec![col_ref(&f_k)],
+                order_by: vec![SortExpr::new(col_ref(&f_v), true, false)],
+                frame: None,
+                filter: None,
+                data_type: DataType::Int64,
+            }],
+            partition_limit: None,
+            schema: win_schema,
+        }),
+        exprs: vec![
+            SortExpr::new(col_ref(&f_v), true, false),
+            SortExpr::new(col_ref(&f_k), true, false),
+        ],
+    });
+    assert_exact_order_parity("partitioned_window_sort", partitioned_win_sort, true, true);
+
+    // 2. Union(Scan, Values) -> Sort(v ASC, k ASC): must gather Single + SortExec.
+    let (u_k, _) = bound_field("k", DataType::Int64);
+    let (u_v, _) = bound_field("v", DataType::Int64);
+    let u_schema = Schema::new(vec![u_k.clone(), u_v.clone()]);
+    let union_vals_sort = bind_test_plan(LogicalPlan::Sort {
+        input: Box::new(LogicalPlan::Union {
+            inputs: vec![
+                LogicalPlan::TableScan(TableScanSpec::new("t", t_schema.clone())),
+                LogicalPlan::Values {
+                    schema: u_schema.clone(),
+                    rows: vec![
+                        vec![ScalarValue::Int64(99), ScalarValue::Int64(1)],
+                        vec![ScalarValue::Int64(0), ScalarValue::Int64(100)],
+                    ],
+                },
+            ],
+            schema: u_schema,
+        }),
+        exprs: vec![
+            SortExpr::new(col_ref(&u_v), true, false),
+            SortExpr::new(col_ref(&u_k), true, false),
+        ],
+    });
+    assert_exact_order_parity("union_scan_values_sort", union_vals_sort, true, true);
+
+    // 3. HashAgg(GROUP BY k, SUM(v)) -> Sort(k DESC): hash-partitioned agg must gather Single +
+    //    SortExec.
+    let (f_sum, _) = bound_field("s", DataType::Int64);
+    let agg_schema = Schema::new(vec![f_k.clone(), f_sum]);
+    let agg_sort = bind_test_plan(LogicalPlan::Sort {
+        input: Box::new(LogicalPlan::Aggregate {
+            default_groups: vec![],
+            input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
+                "t",
+                t_schema.clone(),
+            ))),
+            group_exprs: vec![col_ref(&f_k)],
+            grouping_sets: vec![],
+            aggr_exprs: vec![goose_ir::sum(col_ref(&f_v))],
+            schema: agg_schema,
+        }),
+        exprs: vec![SortExpr::new(col_ref(&f_k), false, false)],
+    });
+    assert_exact_order_parity("hash_agg_sort", agg_sort, true, true);
+
+    // 4. WithCtes: unordered Scan CTE -> CteRef -> Sort(v ASC, k ASC) keeps Single + SortExec;
+    //    ordered CTE (Sort(v ASC, k ASC)) -> CteRef -> outer Sort(v ASC) elides redundant outer
+    //    SortExec.
+    let unordered_cte_sort = bind_test_plan(LogicalPlan::WithCtes {
+        ctes: vec![goose_ir::CteDef {
+            id: 101,
+            plan: LogicalPlan::TableScan(TableScanSpec::new("t", t_schema.clone())),
+            materialized: true,
+        }],
+        body: Box::new(LogicalPlan::Sort {
+            input: Box::new(LogicalPlan::CteRef {
+                id: 101,
+                schema: t_schema.clone(),
+            }),
+            exprs: vec![
+                SortExpr::new(col_ref(&f_v), true, false),
+                SortExpr::new(col_ref(&f_k), true, false),
+            ],
+        }),
+    });
+    assert_exact_order_parity("unordered_cte_sort", unordered_cte_sort, true, true);
+
+    let ordered_cte_sort = bind_test_plan(LogicalPlan::WithCtes {
+        ctes: vec![goose_ir::CteDef {
+            id: 102,
+            plan: LogicalPlan::Sort {
+                input: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
+                    "t",
+                    t_schema.clone(),
+                ))),
+                exprs: vec![
+                    SortExpr::new(col_ref(&f_v), true, false),
+                    SortExpr::new(col_ref(&f_k), true, false),
+                ],
+            },
+            materialized: true,
+        }],
+        body: Box::new(LogicalPlan::Sort {
+            input: Box::new(LogicalPlan::CteRef {
+                id: 102,
+                schema: t_schema,
+            }),
+            exprs: vec![SortExpr::new(col_ref(&f_v), true, false)],
+        }),
+    });
+    // Materialized CteRefExec can scan batches across parallel drivers/workers, so outer Sort
+    // MUST NOT elide SortExec across a materialized CteRef boundary (2 SortExecs total).
+    let p1 = planner_1w.plan_for_workers(&ordered_cte_sort, 1).unwrap();
+    let p4 = planner_4w.plan_for_workers(&ordered_cte_sort, 4).unwrap();
+    assert_eq!(
+        p4.display_tree().matches("SortExec").count(),
+        2,
+        "materialized CteRef must not elide outer SortExec:\n{}",
+        p4.display_tree()
+    );
+    assert_eq!(
+        p4.display_tree()
+            .matches("ShuffleExchangeExec: Single")
+            .count(),
+        2,
+        "materialized CteRef must re-gather to Single before outer SortExec:\n{}",
+        p4.display_tree()
+    );
+    p4.verify_for_workers(4).unwrap();
+    let (b1, _) = Coordinator::execute(&p1, &cfg_1w, &catalog).unwrap();
+    let (b4, _) = Coordinator::execute(&p4, &cfg_4w, &catalog).unwrap();
+    assert_eq!(collect_rows(&b4), collect_rows(&b1));
+}

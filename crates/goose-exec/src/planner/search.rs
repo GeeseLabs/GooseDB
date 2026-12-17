@@ -489,7 +489,7 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
                         rows: rows.clone(),
                     }
                 };
-                let raw_del = DeliveredProps::single(self.workers);
+                let raw_del = DeliveredProps::any(self.workers);
                 let self_cost = self.leaf_work_cost(logical);
                 self.finish_single_candidate(
                     "Values",
@@ -1495,13 +1495,29 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
 
                 let def_lprops = self.memo.properties(&cte.plan, active_scope);
                 let cte_map = self.cte_envs.to_delivered_map(active_env);
-                let delivered = derive_delivered(&plan, self.workers, &cte_map, Some(&def_lprops));
+                let def_delivered =
+                    derive_delivered(&plan, self.workers, &cte_map, Some(&def_lprops));
                 let def_schema = Arc::new(plan.schema());
+                let runtime_part = super::cte_delivered_partitioning(&plan);
                 self.sizes.record_cte_partitioning(
                     cte.id,
                     (*def_schema).clone(),
-                    super::cte_delivered_partitioning(&plan),
+                    runtime_part.clone(),
                 );
+                // Materialized CteRefExec only preserves runtime Hash/Broadcast partitioning
+                // (never Single or cross-driver/worker row order).
+                let delivered = DeliveredProps {
+                    workers: self.workers,
+                    dist: match (&runtime_part, def_delivered.dist) {
+                        (
+                            Some(_),
+                            dist @ (DeliveredDist::Hash { .. } | DeliveredDist::Broadcast),
+                        ) => dist,
+                        _ => DeliveredDist::Any,
+                    },
+                    order: Vec::new(),
+                    local_only: self.workers == 1,
+                };
                 total_cost = total_cost.saturating_add(def_winner.cost);
                 active_scope =
                     self.memo

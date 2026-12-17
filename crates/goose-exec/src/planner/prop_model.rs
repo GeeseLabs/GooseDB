@@ -1242,8 +1242,9 @@ fn derive_delivered_core(
     use PhysicalPlan as P;
     let schema = plan.schema_ref();
     match plan {
-        P::Scan { .. } | P::ExchangeSource { .. } => DeliveredProps::any(workers),
-        P::Values { .. } | P::EmptyRelation { .. } => DeliveredProps::single(workers),
+        P::Scan { .. } | P::ExchangeSource { .. } | P::Values { .. } | P::EmptyRelation { .. } => {
+            DeliveredProps::any(workers)
+        }
         P::OrderedProducer { .. } => {
             let child = children
                 .first()
@@ -1355,7 +1356,10 @@ fn derive_delivered_core(
             }
         }
         P::HashAgg {
-            input, group_exprs, ..
+            input,
+            group_exprs,
+            mode,
+            ..
         } => {
             let child = children
                 .first()
@@ -1363,6 +1367,13 @@ fn derive_delivered_core(
                 .unwrap_or_else(|| DeliveredProps::any(workers));
             let dist = if matches!(child.dist, DeliveredDist::Single) {
                 DeliveredDist::Single
+            } else if matches!(
+                mode,
+                crate::planner::HashAggMode::RollupPartial(_)
+                    | crate::planner::HashAggMode::RollupPrunedPartial(_)
+                    | crate::planner::HashAggMode::Rollup
+            ) {
+                DeliveredDist::Any
             } else {
                 // Remap input hash distribution through group key expressions.
                 remap_delivered_project(
