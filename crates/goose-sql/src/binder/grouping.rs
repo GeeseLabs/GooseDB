@@ -209,10 +209,13 @@ impl SetBuilder<'_, '_> {
             self.binder
                 .bind_expr_with_aliases(e, self.scope, self.aliases)?
         };
-        if expr.contains_unnest() {
+        if self.binder.specials.borrow().contains_unnest(&expr) {
             exn::bail!(SqlError::invalid_sql("UNNEST is not allowed in GROUP BY"));
         }
-        if expr.contains_grouping() || expr.contains_aggregate() || expr.contains_window() {
+        if self.binder.contains_grouping(&expr)
+            || self.binder.contains_aggregate(&expr)
+            || self.binder.contains_window(&expr)
+        {
             exn::bail!(SqlError::invalid_sql(
                 "GROUP BY cannot contain GROUPING, aggregate or window functions"
             ));
@@ -239,9 +242,9 @@ impl Grouping {
         let GroupByExpr::Expressions(items) = group_by else {
             let mut exprs = Vec::new();
             for expr in projections.iter().map(|p| &p.expr) {
-                if !expr.contains_aggregate()
-                    && !expr.contains_window()
-                    && !expr.contains_grouping()
+                if !binder.contains_aggregate(expr)
+                    && !binder.contains_window(expr)
+                    && !binder.contains_grouping(expr)
                     && !exprs.contains(expr)
                 {
                     exprs.push(expr.clone());
@@ -368,9 +371,36 @@ impl Grouping {
         &self,
         expr: Expr,
         group_ids: &[ColumnId],
+        specials: &mut super::expr::SelectSpecials,
+        resolved_windows: &mut std::collections::HashSet<ColumnId>,
     ) -> exn::Result<Expr, SqlError> {
-        if let Expr::Grouping(args) = &expr {
-            return self.mask(args, group_ids);
+        if let Expr::Column { id, .. } = &expr {
+            if let Some(args) = specials.groupings.get(id).cloned() {
+                return self.mask(&args, group_ids);
+            }
+            if resolved_windows.insert(*id)
+                && let Some((name, mut w)) = specials.windows.remove(id)
+            {
+                let res = (|| -> exn::Result<(), SqlError> {
+                    for arg in &mut w.args {
+                        *arg = self.resolve(arg.take(), group_ids, specials, resolved_windows)?;
+                    }
+                    for p in &mut w.partition_by {
+                        *p = self.resolve(p.take(), group_ids, specials, resolved_windows)?;
+                    }
+                    for s in &mut w.order_by {
+                        s.expr =
+                            self.resolve(s.expr.take(), group_ids, specials, resolved_windows)?;
+                    }
+                    if let Some(f) = &mut w.filter {
+                        **f = self.resolve(f.take(), group_ids, specials, resolved_windows)?;
+                    }
+                    Ok(())
+                })();
+                specials.windows.insert(*id, (name, w));
+                res?;
+                return Ok(expr);
+            }
         }
         if let Some(i) = self.exprs.iter().position(|g| g == &expr) {
             let gid = group_ids.get(i).copied().unwrap_or(ColumnId::UNBOUND);
@@ -383,7 +413,12 @@ impl Grouping {
         }
         Ok(
             goose_ir::try_map_expr_children::<exn::Exn<SqlError>, _>(expr, |child| {
-                Ok(Transformed::yes(self.resolve(child, group_ids)?))
+                Ok(Transformed::yes(self.resolve(
+                    child,
+                    group_ids,
+                    specials,
+                    resolved_windows,
+                )?))
             })?
             .data,
         )

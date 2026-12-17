@@ -181,8 +181,6 @@ impl Expr {
                     .map(|q| format!("{q}."))
                     .unwrap_or_default()
             ),
-            Expr::Grouping(args) => write!(f, "GROUPING({})", labels.list(args)),
-            Expr::WindowFunction(w) => f.write_str(&w.output_name),
             Expr::ScalarSubquery(p) => write!(
                 f,
                 "scalar({})",
@@ -675,15 +673,21 @@ impl LogicalPlan {
             Self::Window {
                 window_exprs,
                 partition_limit,
+                schema,
                 ..
             } => {
+                let out_offset = schema.len().saturating_sub(window_exprs.len());
                 let exprs = window_exprs
                     .iter()
-                    .map(|w| {
+                    .enumerate()
+                    .map(|(i, w)| {
+                        let name = schema
+                            .fields
+                            .get(out_offset + i)
+                            .map_or("", |f| f.name.as_str());
                         format!(
-                            "{} AS {}",
-                            fmt::from_fn(|f| w.fmt_with_labels(f, labels)),
-                            w.output_name
+                            "{} AS {name}",
+                            fmt::from_fn(|f| w.fmt_with_labels(f, labels))
                         )
                     })
                     .collect::<Vec<_>>()

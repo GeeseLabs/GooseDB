@@ -526,7 +526,14 @@ impl<'a> Verifier<'a> {
                 for (i, window) in window_exprs.iter().enumerate() {
                     self.window(window, &input, i)?;
                 }
-                match WindowExpr::stage_schema(window_exprs, *partition_limit, &input) {
+                let out_names: Vec<&str> = schema
+                    .fields
+                    .get(input.len()..)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|f| f.name.as_str())
+                    .collect();
+                match WindowExpr::stage_schema(window_exprs, &out_names, *partition_limit, &input) {
                     Ok(derived) => self.same_schema(schema, &derived),
                     Err(e) => self.invalid(e),
                 }
@@ -796,7 +803,7 @@ impl<'a> Verifier<'a> {
                 v.boolean(filter)?;
             }
             if window.data_type != DataType::Null {
-                let derived = match window.field(input) {
+                let derived = match window.field("", input) {
                     Ok(field) => field.data_type,
                     Err(e) => return v.invalid(e),
                 };
@@ -821,8 +828,6 @@ impl<'a> Verifier<'a> {
             Expr::Exists { .. } => "EXISTS subquery",
             Expr::InSubquery { .. } => "IN subquery",
             Expr::OuterColumn { .. } => "outer column reference",
-            Expr::Grouping(_) => "GROUPING",
-            Expr::WindowFunction(_) => "window function expression",
             _ => return None,
         })
     }

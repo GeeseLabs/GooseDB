@@ -16,13 +16,20 @@ pub(super) mod function;
 mod interval;
 mod resolve;
 
+use std::collections::HashMap;
+
 use goose_ir::BinaryOp;
+use goose_ir::ColumnId;
 use goose_ir::DataType;
 use goose_ir::Expr;
+use goose_ir::Field;
 use goose_ir::ScalarFunc;
 use goose_ir::ScalarValue;
+use goose_ir::Schema;
 use goose_ir::UnaryOp;
 use goose_ir::UntypedExpr;
+use goose_ir::WindowExpr;
+use goose_ir::WindowFunc;
 use goose_ir::parse_date32;
 use stacksafe::stacksafe;
 
@@ -42,7 +49,141 @@ use crate::syntax::ast::Value;
 // An entry without an expression marks a duplicate explicit alias.
 pub(super) type SelectAliases = Vec<(String, Expr)>;
 
+/// Binder-local table holding `GROUPING(...)` and `OVER (...)` expressions for the
+/// current `SELECT` frame. During binding they are represented by synthetic
+/// `Expr::Column` placeholders with fresh `ColumnId`s and lowered away before
+/// `bind_select_clauses_with_order` finishes, keeping `goose_ir::Expr` free of
+/// binder-only variants.
+#[derive(Default)]
+pub(in crate::binder) struct SelectSpecials {
+    pub(in crate::binder) groupings: HashMap<ColumnId, Vec<Expr>>,
+    pub(in crate::binder) windows: HashMap<ColumnId, (String, WindowExpr)>,
+}
+
+impl SelectSpecials {
+    pub(in crate::binder) fn grouping_display_name(args: &[Expr]) -> String {
+        format!(
+            "GROUPING({})",
+            args.iter()
+                .map(Expr::output_name)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    }
+
+    pub(in crate::binder) fn append_fields(&self, schema: &mut Schema) {
+        for (&id, args) in &self.groupings {
+            schema.fields.push(
+                Field::new(Self::grouping_display_name(args), DataType::Int64, false).with_id(id),
+            );
+        }
+        for (&id, (name, w)) in &self.windows {
+            let nullable = !w.func.is_rank() && w.func != WindowFunc::Count;
+            schema
+                .fields
+                .push(Field::new(name.clone(), w.data_type.clone(), nullable).with_id(id));
+        }
+    }
+
+    pub(in crate::binder) fn untyped_contains_window(&self, expr: &UntypedExpr) -> bool {
+        if self.windows.is_empty() {
+            return false;
+        }
+        expr.any_expr(
+            &mut |e| matches!(e, UntypedExpr::Column { id, .. } if self.windows.contains_key(id)),
+        )
+    }
+
+    pub(in crate::binder) fn untyped_contains_special(&self, expr: &UntypedExpr) -> bool {
+        if self.groupings.is_empty() && self.windows.is_empty() {
+            return false;
+        }
+        expr.any_expr(&mut |e| {
+            matches!(
+                e,
+                UntypedExpr::Column { id, .. }
+                    if self.groupings.contains_key(id) || self.windows.contains_key(id)
+            )
+        })
+    }
+
+    pub(in crate::binder) fn contains_window(&self, expr: &Expr) -> bool {
+        if self.windows.is_empty() {
+            return false;
+        }
+        expr.any_expr(
+            &mut |e| matches!(e, Expr::Column { id, .. } if self.windows.contains_key(id)),
+        )
+    }
+
+    pub(in crate::binder) fn contains_grouping(&self, expr: &Expr) -> bool {
+        if self.groupings.is_empty() {
+            return false;
+        }
+        expr.any_expr(&mut |e| match e {
+            Expr::Column { id, .. } if self.groupings.contains_key(id) => true,
+            Expr::Column { id, .. } => self
+                .windows
+                .get(id)
+                .is_some_and(|(_, w)| w.expressions().any(|we| self.contains_grouping(we))),
+            _ => false,
+        })
+    }
+
+    pub(in crate::binder) fn contains_aggregate(&self, expr: &Expr) -> bool {
+        expr.any_expr(&mut |e| match e {
+            Expr::Aggregate { .. } => true,
+            Expr::Column { id, .. } => self
+                .windows
+                .get(id)
+                .is_some_and(|(_, w)| w.expressions().any(Expr::contains_aggregate)),
+            _ => false,
+        })
+    }
+
+    pub(in crate::binder) fn contains_unnest(&self, expr: &Expr) -> bool {
+        expr.any_expr(&mut |e| match e {
+            Expr::ScalarFunction {
+                func: ScalarFunc::Unnest,
+                ..
+            } => true,
+            Expr::Column { id, .. } => {
+                self.groupings
+                    .get(id)
+                    .is_some_and(|args| args.iter().any(Expr::contains_unnest))
+                    || self
+                        .windows
+                        .get(id)
+                        .is_some_and(|(_, w)| w.expressions().any(Expr::contains_unnest))
+            }
+            _ => false,
+        })
+    }
+}
+
 impl SqlBinder<'_> {
+    pub(in crate::binder) fn schema_with_specials(&self, base: &Schema) -> Schema {
+        let specials = self.specials.borrow();
+        if specials.groupings.is_empty() && specials.windows.is_empty() {
+            return base.clone();
+        }
+        let mut schema = base.clone();
+        specials.append_fields(&mut schema);
+        schema
+    }
+
+    pub(in crate::binder) fn contains_window(&self, expr: &Expr) -> bool {
+        self.specials.borrow().contains_window(expr)
+    }
+
+    pub(in crate::binder) fn contains_grouping(&self, expr: &Expr) -> bool {
+        self.specials.borrow().contains_grouping(expr)
+    }
+
+    pub(in crate::binder) fn contains_aggregate(&self, expr: &Expr) -> bool {
+        self.specials.borrow().contains_aggregate(expr)
+    }
+
     /// Two-phase SQL expression binding: lowers SQL AST into [`UntypedExpr`], then runs
     /// `goose_function::type_check` to resolve types, insert explicit casts, and stamp O(1)
     /// `Expr::get_type()`.
@@ -61,7 +202,7 @@ impl SqlBinder<'_> {
         aliases: &SelectAliases,
     ) -> exn::Result<Expr, SqlError> {
         let untyped = self.lower_expr(expr, scope, aliases)?;
-        let schema = scope.schema();
+        let schema = self.schema_with_specials(&scope.schema());
         goose_function::type_check(untyped, &schema).map_err(SqlError::from_function)
     }
 

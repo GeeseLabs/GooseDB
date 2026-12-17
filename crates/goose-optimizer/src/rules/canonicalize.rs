@@ -1392,9 +1392,7 @@ pub(crate) fn is_reorder_safe(expr: &Expr, schema: &Schema) -> bool {
                     | Expr::Exists { .. }
                     | Expr::InSubquery { .. }
                     | Expr::OuterColumn { .. }
-                    | Expr::WindowFunction(_)
                     | Expr::Aggregate { .. }
-                    | Expr::Grouping(_)
                     | Expr::ScalarFunction {
                         func: ScalarFunc::Unnest,
                         ..
@@ -1430,12 +1428,10 @@ fn expr_kind_rank(e: &Expr) -> u8 {
         Expr::Case { .. } => 11,
         Expr::ScalarFunction { .. } => 12,
         Expr::Aggregate { .. } => 13,
-        Expr::WindowFunction(_) => 14,
-        Expr::Grouping(_) => 15,
-        Expr::ScalarSubquery(_) => 16,
-        Expr::Exists { .. } => 17,
-        Expr::InSubquery { .. } => 18,
-        Expr::Literal(_) => 19,
+        Expr::ScalarSubquery(_) => 14,
+        Expr::Exists { .. } => 15,
+        Expr::InSubquery { .. } => 16,
+        Expr::Literal(_) => 17,
     }
 }
 
@@ -1672,7 +1668,6 @@ fn cmp_expr_by(a: &Expr, b: &Expr, slot_of: &impl Fn(&Expr) -> Option<usize>) ->
             .cmp(fb.name())
             .then_with(|| ta.cmp(tb))
             .then_with(|| cmp_expr_slices_by(aa, ab, slot_of)),
-        (Expr::Grouping(aa), Expr::Grouping(ab)) => cmp_expr_slices_by(aa, ab, slot_of),
         _ => a.to_string().cmp(&b.to_string()),
     }
 }
@@ -1868,7 +1863,7 @@ fn check_expr_canonical_node(
                     .as_deref()
                     .and_then(|e| check_expr_canonical_node(e, schema, index, None))
             }),
-        Expr::ScalarFunction { args, .. } | Expr::Grouping(args) => args
+        Expr::ScalarFunction { args, .. } => args
             .iter()
             .find_map(|arg| check_expr_canonical_node(arg, schema, index, None)),
         Expr::Aggregate {
@@ -1886,20 +1881,6 @@ fn check_expr_canonical_node(
             })
             .or_else(|| {
                 order_by
-                    .iter()
-                    .find_map(|s| check_expr_canonical_node(&s.expr, schema, index, None))
-            }),
-        Expr::WindowFunction(w) => w
-            .args
-            .iter()
-            .find_map(|arg| check_expr_canonical_node(arg, schema, index, None))
-            .or_else(|| {
-                w.partition_by
-                    .iter()
-                    .find_map(|p| check_expr_canonical_node(p, schema, index, None))
-            })
-            .or_else(|| {
-                w.order_by
                     .iter()
                     .find_map(|s| check_expr_canonical_node(&s.expr, schema, index, None))
             }),

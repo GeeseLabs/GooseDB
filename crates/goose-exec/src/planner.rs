@@ -31,10 +31,27 @@ pub(crate) mod eager;
 pub use build_side::BuildSide;
 pub use build_side::LeftBuild;
 pub use build_side::WitnessSpec;
+pub mod prop_model;
 pub(crate) mod properties;
+pub mod trace;
+pub use prop_model::CanonicalExpr;
+pub use prop_model::DeliveredDist;
+pub use prop_model::DeliveredProps;
+pub use prop_model::DistributionReq;
+pub use prop_model::EnforceAction;
+pub use prop_model::OrderKeyProp;
+pub use prop_model::OrderReq;
+pub use prop_model::PhysicalCost;
+pub use prop_model::PropKey;
+pub use prop_model::RequiredProps;
 use properties::Delivered;
 use properties::Required;
 pub(crate) use properties::hash_partitioning;
+pub use trace::CandidateStatus;
+pub use trace::PhysicalCandidateTrace;
+pub use trace::PhysicalPlannerTrace;
+pub use trace::PhysicalTraceNode;
+pub use trace::PhysicalTraceOptions;
 pub(crate) mod cardinality;
 pub(crate) mod filter_lineage;
 pub(crate) mod size;
@@ -215,30 +232,19 @@ impl<'a> PhysicalPlanner<'a> {
         target_workers: usize,
         trace: bool,
     ) -> exn::Result<(PhysicalPlan, Vec<String>), ExecError> {
-        let mut grouping = false;
-        let mut window = false;
-        let subquery = logical.any_expr(&mut |expr| match expr {
-            Expr::OuterColumn { .. }
-            | Expr::Exists { .. }
-            | Expr::InSubquery { .. }
-            | Expr::ScalarSubquery(_) => true,
-            _ => {
-                grouping |= matches!(expr, Expr::Grouping(_));
-                window |= matches!(expr, Expr::WindowFunction(_));
-                false
-            }
+        let subquery = logical.any_expr(&mut |expr| {
+            matches!(
+                expr,
+                Expr::OuterColumn { .. }
+                    | Expr::Exists { .. }
+                    | Expr::InSubquery { .. }
+                    | Expr::ScalarSubquery(_)
+            )
         });
-        let error = if subquery {
-            Some("Subqueries must be decorrelated before physical planning")
-        } else if grouping {
-            Some("GROUPING must be lowered before planning")
-        } else if window {
-            Some("Window functions must be lifted before physical planning")
-        } else {
-            None
-        };
-        if let Some(message) = error {
-            return Err(exn::Exn::new(ExecError::internal(message)));
+        if subquery {
+            return Err(exn::Exn::new(ExecError::internal(
+                "Subqueries must be decorrelated before physical planning",
+            )));
         }
         let num_workers = self.config.planning_workers(target_workers);
         let mut sizes = size::PlanSizer::new_with_stats(self.catalog, self.stats);
@@ -357,14 +363,19 @@ impl<'a> PhysicalPlanner<'a> {
                     child = req.enforce(child);
                 }
                 let child_schema = child.schema();
+                let orig_win_start = schema.len().saturating_sub(window_exprs.len());
+                let win_names: Vec<&str> = schema.fields[orig_win_start..]
+                    .iter()
+                    .map(|f| f.name.as_str())
+                    .collect();
                 let mut phys_schema = goose_ir::WindowExpr::stage_schema(
                     window_exprs,
+                    &win_names,
                     *partition_limit,
                     &child_schema,
                 )
                 .map_err(ExecError::from)?;
                 let base_len = child_schema.len();
-                let orig_win_start = schema.len().saturating_sub(window_exprs.len());
                 for (pf, orig_f) in phys_schema.fields[base_len..]
                     .iter_mut()
                     .zip(&schema.fields[orig_win_start..])
@@ -1026,7 +1037,6 @@ impl PhysicalPlanner<'_> {
             order_by: order_exprs,
             frame: None,
             filter: None,
-            output_name: "__rollup_rank_prefix".into(),
             data_type: DataType::Int64,
         };
         let hint = aggregate::RollupWindowHint { local_win, limit };
@@ -1098,12 +1108,16 @@ fn push_local_window_prefix(
         order_by: first.order_by.clone(),
         frame: None,
         filter: None,
-        output_name: "__local_window_rank".into(),
         data_type: DataType::Int64,
     };
     let local_exprs = vec![local_win];
-    let win_schema = goose_ir::WindowExpr::stage_schema(&local_exprs, Some(limit), &local_schema)
-        .map_err(ExecError::from)?;
+    let win_schema = goose_ir::WindowExpr::stage_schema(
+        &local_exprs,
+        &["__local_window_rank"],
+        Some(limit),
+        &local_schema,
+    )
+    .map_err(ExecError::from)?;
     let passthrough = local_schema.fields.iter().map(col_ref).collect();
     let local_window = PhysicalPlan::Window {
         input: Box::new(child),

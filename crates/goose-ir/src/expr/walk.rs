@@ -97,11 +97,7 @@ macro_rules! expr_children {
             mut visit: impl FnMut(&'a $($mutable)? Self) -> Result<(), E>,
         ) -> Result<(), E> {
             match self {
-                Self::Grouping(args) | Self::ScalarFunction { args, .. } =>
-                    args.$iter().try_for_each(visit),
-                Self::WindowFunction(w) => w.args.$iter().chain(&$($mutable)? w.partition_by)
-                    .chain(w.order_by.$iter().map(|s| &$($mutable)? s.expr))
-                    .chain(w.filter.$deref()).try_for_each(visit),
+                Self::ScalarFunction { args, .. } => args.$iter().try_for_each(visit),
                 Self::Aggregate { args, filter, order_by, .. } => args.$iter()
                     .chain(order_by.$iter().map(|s| &$($mutable)? s.expr))
                     .chain(filter.$deref()).try_for_each(visit),
@@ -236,10 +232,6 @@ impl Expr {
         self.any_expr(&mut |e| matches!(e, Self::Aggregate { .. }))
     }
 
-    pub fn contains_grouping(&self) -> bool {
-        self.any_expr(&mut |e| matches!(e, Self::Grouping(_)))
-    }
-
     pub fn contains_unnest(&self) -> bool {
         self.any_expr(&mut |expr| {
             matches!(
@@ -250,9 +242,5 @@ impl Expr {
                 }
             )
         })
-    }
-
-    pub fn contains_window(&self) -> bool {
-        self.any_expr(&mut |e| matches!(e, Self::WindowFunction(_)))
     }
 }

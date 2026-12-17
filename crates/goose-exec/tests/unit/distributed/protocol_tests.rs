@@ -1583,7 +1583,6 @@ fn partial_window_decode_rejects_unordered_or_filtered_ranking() {
                 order_by,
                 frame: None,
                 filter,
-                output_name: "rn".into(),
                 data_type: DataType::Int64,
             }],
             partition_limit: Some(5),
@@ -1670,7 +1669,6 @@ fn pruned_partial_rollup_roundtrips_and_rejects_invalid_specs() {
         order_by: vec![SortExpr::new(goose_ir::col("total"), false, false)],
         frame: None,
         filter: None,
-        output_name: "rk".into(),
         data_type: DataType::Int64,
     };
     let agg_expr = Expr::Aggregate {
@@ -2084,7 +2082,6 @@ fn numeric_range_window_roundtrip() {
             ),
         }),
         filter: None,
-        output_name: "n".into(),
         data_type: DataType::Int64,
     };
     let plan = PhysicalPlan::Window {

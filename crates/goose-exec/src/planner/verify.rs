@@ -18,6 +18,17 @@
 use std::fmt;
 
 use super::PhysicalPlan as P;
+use super::prop_model::CteDeliveredMap;
+use super::prop_model::DeliveredDist;
+use super::prop_model::DeliveredProps;
+use super::prop_model::DistributionReq;
+use super::prop_model::OrderKeyProp;
+use super::prop_model::OrderReq;
+use super::prop_model::PropKey;
+use super::prop_model::derive_delivered;
+use super::prop_model::derive_delivered_from_children;
+use super::prop_model::order_satisfies;
+use super::prop_model::remap_delivered_by_position;
 use super::properties::Distribution;
 use super::properties::JoinAlignment;
 use super::properties::distribution_from_children;
@@ -84,6 +95,19 @@ pub enum VerifyErrorKind {
     CteCycle {
         id: u64,
     },
+    /// A `CteRef` declares a partitioning contract that contradicts its enclosing
+    /// `PhysicalCteDef`'s actual delivered distribution.
+    CteContractMismatch {
+        id: u64,
+        declared: String,
+        delivered: String,
+    },
+    /// An operator or root query requires an output ordering not delivered by its input.
+    OrderingUnsatisfied {
+        operator: &'static str,
+        required: String,
+        delivered: String,
+    },
 }
 
 impl fmt::Display for VerifyErrorKind {
@@ -128,6 +152,22 @@ impl fmt::Display for VerifyErrorKind {
             }
             Self::DanglingCteRef { id } => write!(f, "CTE {id} has no enclosing definition"),
             Self::CteCycle { id } => write!(f, "CTE {id} depends on itself"),
+            Self::CteContractMismatch {
+                id,
+                declared,
+                delivered,
+            } => write!(
+                f,
+                "CTE {id} declares partitioning {declared}, but definition delivers {delivered}"
+            ),
+            Self::OrderingUnsatisfied {
+                operator,
+                required,
+                delivered,
+            } => write!(
+                f,
+                "{operator} requires ordering [{required}], input delivers [{delivered}]"
+            ),
         }
     }
 }
@@ -192,7 +232,10 @@ fn invalid(context: &'static str) -> impl Fn(goose_ir::IrError) -> VerifyErrorKi
 }
 
 /// Every column reference binds to the input the way compiled expressions bind it.
+/// When every field in `schema` carries a bound `ColumnId`, a bound column reference
+/// whose `ColumnId` is absent from `schema` is rejected without falling back to bare name.
 fn resolve(context: &'static str, expr: &Expr, schema: &Schema) -> Check {
+    let all_fields_bound = !schema.is_empty() && schema.fields.iter().all(|f| f.id.is_some());
     let mut missing = None;
     expr.any_expr(&mut |e| match e {
         Expr::Column {
@@ -200,16 +243,27 @@ fn resolve(context: &'static str, expr: &Expr, schema: &Schema) -> Check {
             qualifier,
             name,
             ..
-        } if schema
-            .resolve_column(*id, qualifier.as_deref(), name)
-            .is_none() =>
-        {
-            missing = Some(
-                qualifier
+        } => {
+            let strict_id_missing = id.is_bound()
+                && all_fields_bound
+                && !schema.fields.iter().any(|f| f.id == Some(*id));
+            if strict_id_missing
+                || schema
+                    .resolve_column(*id, qualifier.as_deref(), name)
+                    .is_none()
+            {
+                let base = qualifier
                     .as_ref()
-                    .map_or_else(|| name.clone(), |qualifier| format!("{qualifier}.{name}")),
-            );
-            true
+                    .map_or_else(|| name.clone(), |qualifier| format!("{qualifier}.{name}"));
+                missing = Some(if strict_id_missing {
+                    format!("{base}{id}")
+                } else {
+                    base
+                });
+                true
+            } else {
+                false
+            }
         }
         _ => false,
     });
@@ -467,8 +521,10 @@ fn shape(plan: &P) -> Check {
                 if let Some(filter) = &w.filter {
                     resolve("Window filter", filter, &input)?;
                 }
-                let field = w.field(&input).map_err(invalid("Window expression"))?;
                 let slot = input.len() + i;
+                let field = w
+                    .field(&schema.field(slot).name, &input)
+                    .map_err(invalid("Window expression"))?;
                 same_type(
                     "Window output",
                     slot,
@@ -575,6 +631,14 @@ struct Definition {
     path: String,
     schema: Schema,
     uses: Vec<usize>,
+    delivered: Option<DeliveredProps>,
+}
+
+struct PendingCteCheck {
+    def_idx: usize,
+    ref_path: String,
+    ref_schema: Schema,
+    declared: Partitioning,
 }
 
 struct Verifier {
@@ -584,33 +648,99 @@ struct Verifier {
     scope: HashMap<u64, usize>,
     definitions: Vec<Definition>,
     evaluating: Vec<usize>,
+    pending_cte_checks: Vec<PendingCteCheck>,
 }
 
 impl Verifier {
-    fn child(&mut self, plan: &P, parent: &str, i: usize) -> Result<Distribution, VerifyError> {
+    fn child(
+        &mut self,
+        plan: &P,
+        parent: &str,
+        i: usize,
+    ) -> Result<(Distribution, DeliveredProps), VerifyError> {
         self.node(plan, &format!("{parent}/{i}:{}", operator_name(plan)))
     }
 
+    fn cte_env(&self) -> CteDeliveredMap {
+        let mut map = CteDeliveredMap::new();
+        for (&id, &idx) in &self.scope {
+            if let Some(def) = self.definitions.get(idx)
+                && let Some(del) = &def.delivered
+            {
+                map.insert(id, (def.schema.clone(), del.clone()));
+            }
+        }
+        map
+    }
+
+    fn check_cte_contract(
+        &self,
+        def: &Definition,
+        ref_schema: &Schema,
+        declared: &Partitioning,
+    ) -> Check {
+        let Some(def_delivered) = &def.delivered else {
+            return Ok(());
+        };
+        let remapped = remap_delivered_by_position(def_delivered, &def.schema, ref_schema, None);
+        let ok = match declared {
+            Partitioning::Broadcast => matches!(remapped.dist, DeliveredDist::Broadcast),
+            Partitioning::Single => matches!(remapped.dist, DeliveredDist::Single),
+            Partitioning::RoundRobin(w) => {
+                matches!(remapped.dist, DeliveredDist::RoundRobin(dw) if dw == *w)
+            }
+            Partitioning::Hash(keys, w) => {
+                let prop_keys = keys
+                    .iter()
+                    .map(|e| PropKey::from_expr(e, ref_schema))
+                    .collect();
+                let req = DistributionReq::HashExact {
+                    keys: prop_keys,
+                    workers: *w,
+                };
+                remapped
+                    .dist
+                    .satisfies(&req, self.workers, ref_schema, None)
+            }
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(VerifyErrorKind::CteContractMismatch {
+                id: def.id,
+                declared: declared.to_string(),
+                delivered: remapped.dist.format_with_schema(ref_schema),
+            })
+        }
+    }
+
     #[stacksafe::stacksafe]
-    fn node(&mut self, plan: &P, path: &str) -> Result<Distribution, VerifyError> {
+    fn node(
+        &mut self,
+        plan: &P,
+        path: &str,
+    ) -> Result<(Distribution, DeliveredProps), VerifyError> {
         let fail = |kind| VerifyError {
             path: path.to_owned(),
             kind,
         };
         shape(plan).map_err(fail)?;
         let mut children = Vec::new();
+        let mut child_props = Vec::new();
         match plan {
             // Bind like the stage compiler: every name in the list is visible to each
             // definition, except that a definition sees an outer namesake instead of itself.
             P::WithCtes { ctes, body } => {
                 let outer = self.scope.clone();
                 let start = self.definitions.len();
+                let pending_start = self.pending_cte_checks.len();
                 for (i, cte) in ctes.iter().enumerate() {
                     self.definitions.push(Definition {
                         id: cte.id,
                         path: format!("{path}/{i}:{}", operator_name(&cte.plan)),
                         schema: cte.plan.schema(),
                         uses: Vec::new(),
+                        delivered: None,
                     });
                     self.scope.insert(cte.id, start + i);
                 }
@@ -619,12 +749,30 @@ impl Verifier {
                         self.scope.insert(cte.id, namesake);
                     }
                     self.evaluating.push(start + i);
-                    let layout = self.child(&cte.plan, path, i);
+                    let res = self.child(&cte.plan, path, i);
                     self.evaluating.pop();
                     self.scope.insert(cte.id, start + i);
-                    children.push(layout?);
+                    let (layout, delivered) = res?;
+                    self.definitions[start + i].delivered = Some(delivered.clone());
+                    children.push(layout);
+                    child_props.push(delivered);
                 }
-                children.push(self.child(body, path, ctes.len())?);
+                let (body_layout, body_props) = self.child(body, path, ctes.len())?;
+                children.push(body_layout);
+                child_props.push(body_props);
+                // Validate any forward CTE references resolved during this WithCtes block.
+                let pending: Vec<_> = self.pending_cte_checks.drain(pending_start..).collect();
+                for chk in pending {
+                    self.check_cte_contract(
+                        &self.definitions[chk.def_idx],
+                        &chk.ref_schema,
+                        &chk.declared,
+                    )
+                    .map_err(|kind| VerifyError {
+                        path: chk.ref_path,
+                        kind,
+                    })?;
+                }
                 self.scope = outer;
             }
             P::OrderedProducer { input } => {
@@ -638,10 +786,20 @@ impl Verifier {
                 self.local += 1;
                 let checked = self.child(input, path, 0);
                 self.local -= 1;
-                checked?;
-                return Ok(Distribution::Single);
+                let (_, inner_props) = checked?;
+                let delivered = DeliveredProps {
+                    workers: self.workers.max(1),
+                    dist: DeliveredDist::Single,
+                    order: inner_props.order,
+                    local_only: true,
+                };
+                return Ok((Distribution::Single, delivered));
             }
-            P::CteRef { id, schema, .. } => {
+            P::CteRef {
+                id,
+                schema,
+                partitioning,
+            } => {
                 let Some(&definition) = self.scope.get(id) else {
                     return Err(fail(VerifyErrorKind::DanglingCteRef { id: *id }));
                 };
@@ -650,19 +808,42 @@ impl Verifier {
                 }
                 same_layout("CTE column", &self.definitions[definition].schema, schema)
                     .map_err(fail)?;
+                if self.workers > 1
+                    && self.local == 0
+                    && let Some(declared) = partitioning
+                {
+                    if self.definitions[definition].delivered.is_some() {
+                        self.check_cte_contract(&self.definitions[definition], schema, declared)
+                            .map_err(fail)?;
+                    } else {
+                        self.pending_cte_checks.push(PendingCteCheck {
+                            def_idx: definition,
+                            ref_path: path.to_owned(),
+                            ref_schema: schema.clone(),
+                            declared: declared.clone(),
+                        });
+                    }
+                }
             }
             plan => {
                 let mut inputs = Vec::new();
                 plan.for_each_child(|c| inputs.push(c));
                 for (i, input) in inputs.into_iter().enumerate() {
-                    children.push(self.child(input, path, i)?);
+                    let (layout, delivered) = self.child(input, path, i)?;
+                    children.push(layout);
+                    child_props.push(delivered);
                 }
             }
         }
+        let cte_env = self.cte_env();
+        let effective_workers = if self.local > 0 { 1 } else { self.workers };
+        let delivered =
+            derive_delivered_from_children(plan, &child_props, effective_workers, &cte_env, None);
         if self.workers <= 1 || self.local > 0 {
-            return Ok(Distribution::Single);
+            return Ok((Distribution::Single, delivered));
         }
-        self.layout(plan, &children).map_err(fail)
+        let dist = self.layout(plan, &children).map_err(fail)?;
+        Ok((dist, delivered))
     }
 
     /// Mirror the distributed stage check: each operator must accept the
@@ -745,6 +926,19 @@ impl Verifier {
         };
         let (l, r) = (&children[0], &children[1]);
         let replicated = Distribution::Broadcast;
+        if *l == replicated && *r == replicated {
+            return Err(VerifyErrorKind::ReplicatedInput { operator: "Join" });
+        }
+        if *r == replicated && !broadcast_right {
+            return Err(VerifyErrorKind::ReplicatedInput {
+                operator: "Join right input",
+            });
+        }
+        if *l == replicated && !broadcast_left {
+            return Err(VerifyErrorKind::ReplicatedInput {
+                operator: "Join left input",
+            });
+        }
         if (*r == replicated && *l != replicated && broadcast_right)
             || (*l == replicated && *r != replicated && broadcast_left)
             || (*l == Distribution::Single && *r == Distribution::Single)
@@ -850,15 +1044,26 @@ impl PhysicalPlan {
 
     /// [`Self::verify`] for a plan built for `workers` workers.
     pub fn verify_for_workers(&self, workers: usize) -> Result<(), VerifyError> {
+        self.verify_for_workers_with_order(workers, &[])
+    }
+
+    /// [`Self::verify_for_workers`] plus root ordering closure verification against
+    /// `required_order` (using [`DeliveredProps`] derived across operators and CTEs).
+    pub fn verify_for_workers_with_order(
+        &self,
+        workers: usize,
+        required_order: &[SortExpr],
+    ) -> Result<(), VerifyError> {
         let mut verifier = Verifier {
             workers,
             local: 0,
             scope: HashMap::new(),
             definitions: Vec::new(),
             evaluating: Vec::new(),
+            pending_cte_checks: Vec::new(),
         };
         let path = operator_name(self);
-        let layout = verifier.node(self, path)?;
+        let (layout, delivered) = verifier.node(self, path)?;
         if workers > 1 && layout == Distribution::Broadcast {
             return Err(VerifyError {
                 path: path.to_owned(),
@@ -867,6 +1072,39 @@ impl PhysicalPlan {
                 },
             });
         }
+        if !required_order.is_empty() {
+            let schema = self.schema_ref();
+            let req_keys: Vec<OrderKeyProp> = required_order
+                .iter()
+                .map(|e| OrderKeyProp::from_sort_expr(e, &schema))
+                .collect();
+            let order_req = OrderReq::Prefix(req_keys);
+            if !order_satisfies(&delivered.order, &order_req, &schema, None) {
+                let del_str = if delivered.order.is_empty() {
+                    "unordered".to_owned()
+                } else {
+                    delivered
+                        .order
+                        .iter()
+                        .map(|k| k.format_with_schema(&schema))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                return Err(VerifyError {
+                    path: path.to_owned(),
+                    kind: VerifyErrorKind::OrderingUnsatisfied {
+                        operator: "Plan output",
+                        required: order_req.format_with_schema(&schema),
+                        delivered: del_str,
+                    },
+                });
+            }
+        }
         verifier.acyclic()
+    }
+
+    /// Derive bottom-up [`DeliveredProps`] for this plan under `workers` workers.
+    pub fn delivered_props(&self, workers: usize) -> DeliveredProps {
+        derive_delivered(self, workers, &CteDeliveredMap::new(), None)
     }
 }

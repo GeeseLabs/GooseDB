@@ -434,3 +434,127 @@ fn cte_references_need_an_acyclic_enclosing_definition() {
     );
     assert_eq!(shadowing.verify(), Ok(()));
 }
+
+#[test]
+fn verify_v2_checks_cte_contract_ordering_broadcast_and_strict_column_id() {
+    use goose_exec::planner::BuildSide;
+    use goose_ir::JoinType;
+    use goose_ir::SortExpr;
+    use goose_ir::col_ref;
+    use goose_ir::next_column_id;
+
+    // 1. CteRef declaring Hash(k, 4) when enclosing PhysicalCteDef delivers Any ->
+    //    CteContractMismatch.
+    let bad_cte = PhysicalPlan::WithCtes {
+        ctes: vec![PhysicalCteDef {
+            id: 1,
+            plan: scan("t", &["k"]),
+        }],
+        body: Box::new(PhysicalPlan::CteRef {
+            id: 1,
+            schema: Schema::new(vec![Field::new("k", DataType::Int64, false)]),
+            partitioning: Some(Partitioning::Hash(vec![col("k")], 4)),
+        }),
+    };
+    assert!(
+        matches!(
+            bad_cte.verify_for_workers(4),
+            Err(VerifyError {
+                kind: VerifyErrorKind::CteContractMismatch { id: 1, .. },
+                ..
+            })
+        ),
+        "{:?}",
+        bad_cte.verify_for_workers(4)
+    );
+
+    // Matching CteRef contract passes.
+    let good_cte = PhysicalPlan::WithCtes {
+        ctes: vec![PhysicalCteDef {
+            id: 1,
+            plan: PhysicalPlan::Exchange {
+                input: Box::new(scan("t", &["k"])),
+                partitioning: Partitioning::Hash(vec![col("k")], 4),
+            },
+        }],
+        body: Box::new(PhysicalPlan::CteRef {
+            id: 1,
+            schema: Schema::new(vec![Field::new("k", DataType::Int64, false)]),
+            partitioning: Some(Partitioning::Hash(vec![col("k")], 4)),
+        }),
+    };
+    assert_eq!(good_cte.verify_for_workers(4), Ok(()));
+
+    // 2. Ordering closure check on root.
+    let unordered = scan("t", &["k"]);
+    let req_order = vec![SortExpr::new(col("k"), true, false)];
+    assert!(matches!(
+        unordered.verify_for_workers_with_order(1, &req_order),
+        Err(VerifyError {
+            kind: VerifyErrorKind::OrderingUnsatisfied { .. },
+            ..
+        })
+    ));
+    let sorted = PhysicalPlan::Sort {
+        input: Box::new(unordered),
+        exprs: req_order.clone(),
+    };
+    assert_eq!(sorted.verify_for_workers_with_order(1, &req_order), Ok(()));
+
+    // 3. Broadcast on illegal join side (Right join with Broadcast right) -> ReplicatedInput.
+    let l = scan("l", &["k"]);
+    let r = PhysicalPlan::Exchange {
+        input: Box::new(scan("r", &["k"])),
+        partitioning: Partitioning::Broadcast,
+    };
+    let bad_bcast_join = PhysicalPlan::HashJoin {
+        build_side: BuildSide::Right,
+        schema: l.schema().merge(&r.schema()),
+        left: Box::new(l),
+        right: Box::new(r),
+        join_type: JoinType::Right,
+        on: vec![(col("k"), col("k"))],
+        null_equals_null: vec![],
+        filter: None,
+        output_projection: None,
+    };
+    assert!(
+        matches!(
+            bad_bcast_join.verify_for_workers(4),
+            Err(VerifyError {
+                kind: VerifyErrorKind::ReplicatedInput { .. },
+                ..
+            })
+        ),
+        "{:?}",
+        bad_bcast_join.verify_for_workers(4)
+    );
+
+    // 4. Strict ColumnId binding rejects a wrong bound ColumnId even when bare name matches.
+    let id_in = next_column_id();
+    let id_wrong = next_column_id();
+    let bound_schema = Schema::new(vec![Field::new("k", DataType::Int64, false).with_id(id_in)]);
+    let wrong_col = col_ref(&Field::new("k", DataType::Int64, false).with_id(id_wrong));
+    let bad_id_filter = PhysicalPlan::Filter {
+        input: Box::new(PhysicalPlan::Scan {
+            spec: TableScanSpec::new("t", bound_schema),
+        }),
+        predicate: Expr::BinaryExpr {
+            left: Box::new(wrong_col),
+            op: goose_ir::BinaryOp::Eq,
+            right: Box::new(Expr::Literal(ScalarValue::Int64(1))),
+            data_type: DataType::Boolean,
+        },
+    };
+    assert!(
+        matches!(
+            bad_id_filter.verify(),
+            Err(VerifyError {
+                kind: VerifyErrorKind::UnresolvedColumn { .. },
+                ..
+            })
+        ),
+        "{:?}",
+        bad_id_filter.verify()
+    );
+}

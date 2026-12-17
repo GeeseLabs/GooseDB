@@ -490,7 +490,6 @@ fn physical_sort_expr_hash<H: Hasher>(s: &SortExpr, state: &mut H) {
 
 fn physical_window_expr_eq(a: &WindowExpr, b: &WindowExpr) -> bool {
     a.func == b.func
-        && a.output_name == b.output_name
         && a.data_type == b.data_type
         && match (&a.frame, &b.frame) {
             (Some(fa), Some(fb)) => physical_window_frame_eq(fa, fb),
@@ -521,7 +520,6 @@ fn physical_window_expr_eq(a: &WindowExpr, b: &WindowExpr) -> bool {
 
 fn physical_window_expr_hash<H: Hasher>(w: &WindowExpr, state: &mut H) {
     w.func.hash(state);
-    w.output_name.hash(state);
     w.data_type.hash(state);
     if let Some(frame) = &w.frame {
         1u8.hash(state);
@@ -749,10 +747,6 @@ pub fn physical_expr_eq(a: &Expr, b: &Expr) -> bool {
                 && la.len() == lb.len()
                 && la.iter().zip(lb).all(|(x, y)| physical_expr_eq(x, y))
         }
-        (Grouping(ga), Grouping(gb)) => {
-            ga.len() == gb.len() && ga.iter().zip(gb).all(|(x, y)| physical_expr_eq(x, y))
-        }
-        (WindowFunction(wa), WindowFunction(wb)) => physical_window_expr_eq(wa, wb),
         (ScalarSubquery(pa), ScalarSubquery(pb)) => physical_plan_eq_deep(pa, pb),
         (
             Exists {
@@ -783,7 +777,7 @@ pub fn physical_expr_eq(a: &Expr, b: &Expr) -> bool {
 }
 
 #[stacksafe]
-fn physical_expr_hash<H: Hasher>(e: &Expr, state: &mut H) {
+pub fn physical_expr_hash<H: Hasher>(e: &Expr, state: &mut H) {
     use Expr::*;
     std::mem::discriminant(e).hash(state);
     match e {
@@ -933,13 +927,6 @@ fn physical_expr_hash<H: Hasher>(e: &Expr, state: &mut H) {
                 physical_expr_hash(item, state);
             }
         }
-        Grouping(exprs) => {
-            exprs.len().hash(state);
-            for item in exprs {
-                physical_expr_hash(item, state);
-            }
-        }
-        WindowFunction(w) => physical_window_expr_hash(w, state),
         ScalarSubquery(sub) => physical_plan_hash_deep(sub, state),
         Exists { subquery, negated } => {
             negated.hash(state);

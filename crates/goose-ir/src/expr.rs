@@ -48,9 +48,6 @@ use crate::types::TemporalUnit;
     ))
 )]
 pub enum Expr {
-    /// Binder-only grouping indicator, lowered to a set-specific mask.
-    Grouping(#[rkyv(with = crate::rkyv_ext::UnserializableLogical)] Vec<Expr>),
-    WindowFunction(#[rkyv(with = crate::rkyv_ext::UnserializableLogical)] Box<crate::WindowExpr>),
     /// Resolved lexical reference. Depth one denotes the immediately enclosing query.
     OuterColumn {
         id: ColumnId,
@@ -205,7 +202,7 @@ macro_rules! impl_ir_clone {
     ($ty:ident $(, $result_type:ident)? $(; $located:ident)?) => {
         $crate::expr::impl_node_clone! {
             $ty;
-            Grouping, WindowFunction, ScalarSubquery, Literal, Try, IsNull, IsNotNull;
+            ScalarSubquery, Literal, Try, IsNull, IsNotNull;
             $($located { expr, span },)?
             OuterColumn { id, qualifier, name, data_type, nullable, depth },
             Exists { subquery, negated },
@@ -283,7 +280,7 @@ macro_rules! impl_expr_identity {
 }
 
 impl_expr_identity! {
-    Grouping, WindowFunction, ScalarSubquery, Try, IsNull, IsNotNull;
+    ScalarSubquery, Try, IsNull, IsNotNull;
     Exists { subquery, negated },
     InSubquery { expr, subquery, negated, comparison },
     BinaryExpr { left, op, right } ignoring data_type,
@@ -354,8 +351,6 @@ impl Expr {
     #[stacksafe]
     pub fn get_type(&self) -> DataType {
         match self {
-            Expr::Grouping(_) => DataType::Int64,
-            Expr::WindowFunction(w) => w.get_type(),
             Expr::OuterColumn { data_type, .. }
             | Expr::Column { data_type, .. }
             | Expr::BinaryExpr { data_type, .. }
@@ -473,9 +468,7 @@ impl Expr {
             Expr::ScalarFunction { func, args, .. } => {
                 func.is_deterministic() && args.iter().all(Expr::is_deterministic_scalar)
             }
-            Expr::Grouping(_)
-            | Expr::WindowFunction(_)
-            | Expr::OuterColumn { .. }
+            Expr::OuterColumn { .. }
             | Expr::ScalarSubquery(_)
             | Expr::Exists { .. }
             | Expr::InSubquery { .. }
@@ -773,8 +766,6 @@ impl Expr {
     #[stacksafe]
     pub fn data_type(&self, schema: &Schema) -> Result<DataType, IrError> {
         match self {
-            Expr::Grouping(_) => Ok(DataType::Int64),
-            Expr::WindowFunction(w) => Ok(w.field(schema)?.data_type),
             Expr::OuterColumn { data_type, .. } => Ok(data_type.clone()),
             Expr::ScalarSubquery(plan) => match plan.schema().fields.as_slice() {
                 [field] => Ok(field.data_type.clone()),
@@ -969,8 +960,7 @@ impl Expr {
     #[stacksafe]
     pub fn nullable(&self, schema: &Schema) -> bool {
         match self {
-            Expr::WindowFunction(w) => !w.func.is_rank() && w.func != crate::WindowFunc::Count,
-            Expr::Grouping(_) | Expr::Exists { .. } | Expr::IsNull(_) | Expr::IsNotNull(_) => false,
+            Expr::Exists { .. } | Expr::IsNull(_) | Expr::IsNotNull(_) => false,
             Expr::OuterColumn { nullable, .. } => *nullable,
             Expr::ScalarSubquery(_)
             | Expr::InSubquery { .. }

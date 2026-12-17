@@ -300,7 +300,6 @@ fn combine_set_operation(
             order_by: Vec::new(),
             frame: None,
             filter: None,
-            output_name: rn_name.clone(),
             data_type: DataType::Int64,
         };
         let win = LogicalPlan::Window {

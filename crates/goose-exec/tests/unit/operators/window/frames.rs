@@ -216,7 +216,6 @@ fn float_sum_to_unbounded_following_is_linear_and_exact() {
             end: Bound::UnboundedFollowing,
         }),
         filter: None,
-        output_name: "s".into(),
         data_type: DataType::Float64,
     }];
     let config = goose_exec::config::ExecutionConfig::default().with_num_drivers(2);

@@ -132,8 +132,7 @@ pub(super) fn map_columns(e: &Expr, mut map: impl FnMut(&Expr) -> Option<Expr>) 
         Expr::OuterColumn { .. }
         | Expr::Exists { .. }
         | Expr::InSubquery { .. }
-        | Expr::ScalarSubquery(_)
-        | Expr::WindowFunction(_) => None,
+        | Expr::ScalarSubquery(_) => None,
         _ => Some(Transformed::no(e)),
     })
     .map(|r| r.data)
@@ -398,11 +397,6 @@ pub fn canonical(p: &LogicalPlan) -> Option<LogicalPlan> {
             canonical_expr(&e, &input_schema).map(Transformed::yes)
         })?
         .data;
-    }
-    if let Window { window_exprs, .. } = &mut key {
-        for (i, w) in window_exprs.iter_mut().enumerate() {
-            w.output_name = i.to_string();
-        }
     }
     if let TableScan(s) = &mut key {
         for (i, f) in s.schema.fields.iter_mut().enumerate() {

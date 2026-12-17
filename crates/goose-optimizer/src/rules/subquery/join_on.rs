@@ -47,7 +47,6 @@ impl Rewrite {
                 order_by: vec![],
                 frame: None,
                 filter: None,
-                output_name: field.name.clone(),
                 data_type: DataType::Int64,
             }],
             partition_limit: None,

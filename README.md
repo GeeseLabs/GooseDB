@@ -14,16 +14,17 @@
 <p align="center">
   <a href="https://github.com/GeeseLabs/GooseDB/actions/workflows/ci.yml"><img src="https://github.com/GeeseLabs/GooseDB/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI on main"></a>
   <a href="https://pypi.org/project/pygoose/"><img src="https://img.shields.io/pypi/v/pygoose?color=ff5c00" alt="pygoose on PyPI"></a>
-  <a href="#build-from-source"><img src="https://img.shields.io/badge/Rust-1.98%2B-334155" alt="Rust 1.98 or newer"></a>
+  <a href="#build-from-source--ecosystem"><img src="https://img.shields.io/badge/Rust-1.98%2B-334155" alt="Rust 1.98 or newer"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/GeeseLabs/GooseDB" alt="Apache License 2.0"></a>
 </p>
 
 <p align="center">
   <a href="https://goosedb.org/guide/quickstart">Quickstart</a> ·
+  <a href="deploy/demos/README.md">30s Demos</a> ·
+  <a href="deploy/zero-catalog-lakehouse/README.md">5-Min Lakehouse</a> ·
   <a href="https://goosedb.org/reference/">SQL Reference</a> ·
   <a href="https://goosedb.org/reference/stability">v1.0 Stability</a> ·
   <a href="https://goosedb.org/benchmarks/">Benchmarks</a> ·
-  <a href="https://goosedb.org/benchmarks/flow?query=q9">Query Replay</a> ·
   <a href="https://goosedb.org/blog/">Blog</a> ·
   <a href="https://goosedb.org/zh/">中文文档</a>
 </p>
@@ -36,11 +37,32 @@
 > **Under Ultra-Fast Construction — Not Production-Ready Yet**
 > GooseDB is evolving at an extremely fast pace. APIs, configuration schemas, storage formats, and cluster protocols may change without notice, and edge-case bugs are still being actively ironed out. Please use GooseDB for evaluation, benchmarking, and experimentation only — **do not deploy it to production workloads yet**.
 
-GooseDB is an open-source analytical SQL engine written in Rust. Query Parquet, Apache Iceberg, JSONL, and CSV inside a Python, C, or Rust process — or scale the exact same SQL and execution operators across an elastic cluster over TCP or object storage.
+GooseDB is an open-source analytical SQL engine written in Rust. Query Parquet, Apache Iceberg, JSONL, and CSV from a single binary or embedded inside Python, C, or Rust — then scale the exact same SQL across an elastic cluster or a zero-catalog S3 lakehouse.
 
-## Quick Start
+## 30-Second Local Experience
 
-Install `pygoose` (Python 3.10+, zero third-party Python dependencies) and query the built-in sample datasets with no server or downloads:
+### Single Binary CLI & Embedded Console
+
+Install `goose` from a [GitHub Release](https://github.com/GeeseLabs/GooseDB/releases) or build locally (`cargo build --locked --release -p goose-cli`), then query Parquet, CSV, JSONL, and Apache Iceberg with zero server setup:
+
+```sh
+# Query local Parquet, CSV, and Apache Iceberg directly
+goose "COPY (SELECT * FROM sample.tpch.orders) TO './orders.parquet' (FORMAT PARQUET)"
+goose "SELECT o_orderstatus, COUNT(*) FROM read_parquet('./orders.parquet') GROUP BY 1"
+goose "CREATE TABLE orders_iceberg USING ICEBERG LOCATION './ice' AS SELECT * FROM './orders.parquet'"
+goose "SELECT COUNT(*) FROM iceberg_scan('./ice')"
+
+# Human REPL, scriptable JSONL, and compact Agent Mode output
+goose sql                                                   # interactive terminal REPL
+goose sql --format agent "SELECT * FROM sample.market.trades LIMIT 5"
+printf 'SELECT 42 AS n;\n' | goose sql --format jsonl --timing
+goose inspect ./orders.parquet                              # schema & file stats
+
+# Launch the built-in zero-install Web Console (SQL, Jobs, Cluster)
+goose serve --http 127.0.0.1:8080
+```
+
+Or embed directly in Python (zero third-party Python dependencies, zero-copy Arrow export to PyArrow / Polars):
 
 ```sh
 python -m pip install pygoose
@@ -49,7 +71,6 @@ python -m pip install pygoose
 ```python
 import pygoose
 
-# Query built-in sample data in-process
 pygoose.sql("""
     SELECT side, COUNT(*) AS trades
     FROM sample.market.trades
@@ -57,18 +78,12 @@ pygoose.sql("""
     ORDER BY side
 """).show()
 
-# Query local Parquet or pass zero-copy Arrow streams to PyArrow / Polars
 result = pygoose.sql("SELECT * FROM read_parquet('events/*.parquet') LIMIT 10")
 # reader = pyarrow.RecordBatchReader.from_stream(result)
 # frame  = polars.from_arrow(result)
 ```
 
-| side | trades |
-| --- | ---: |
-| buy | 1,221 |
-| sell | 1,279 |
-
-Or try the live read-only serverless endpoint with zero setup:
+Or try the live read-only serverless endpoint with zero installation:
 
 ```sh
 curl -sS -X POST -H "Content-Type: application/json" \
@@ -76,14 +91,65 @@ curl -sS -X POST -H "Content-Type: application/json" \
   https://play.goosedb.org/api/v1/jobs
 ```
 
+### Two 30-Second Local Showcase Demos
+
+Run both self-contained demos locally against a single `goose` binary — zero external data downloads, automatic cleanup on exit ([full demo guide](deploy/demos/README.md)):
+
+| Demo | Command | What It Proves Locally |
+| --- | --- | --- |
+| **A. 512 MiB Hard-Limit Spill ETL** | `bash deploy/demos/spill-512m-etl.sh` | Joins **8M orders × 6M customers** (14M input rows), aggregates and sorts 6M output rows to Parquet under `--memory-limit 512M` with automatic grace-hash spill (`~19 s`, **0 OOM**). |
+| **B. Same SQL: Local -> 2-Worker Cluster** | `bash deploy/demos/local-to-cluster.sh` | Runs a 2M-row analytical query in-process (`routing=LocalScaleUp`), launches 1 coordinator + 2 local `goose worker`s, runs the **exact same SQL** (`routing=DistributedCluster`), verifies byte-for-byte identical CSV results, and tears down cleanly (`~3 s`). |
+
+## 5-Minute Zero-Catalog Composable Lakehouse
+
+Go from a live transactional database to continuously refreshed Apache Iceberg v3 analytics on **pure S3 / MinIO** — with **zero Hive Metastore, zero Glue/Polaris/REST catalog, zero Kafka/Debezium, and zero Flink**:
+
+```text
++---------------+   Logical WAL   +--------------+   Apache Iceberg v3   +---------------+
+| PostgreSQL 16 | --------------> |   Postberg   | --------------------> |   GooseFlow   |
+|  (OLTP shop)  |  zero Kafka     |  (CDC sync)  |  zero catalog server  | Dynamic Tables|
++---------------+                 +--------------+                       +-------+-------+
+                                         |                                       |
+                                         | live Iceberg v3                       | /api/v1/jobs
+                                         | data + DVs                            | (VERSION AS OF
+                                         v                                       |  + CHECK gates)
+                                  +----------------------------------------------+
+                                  |                   GooseDB                    |
+                                  |  SQL Engine + Embedded Web Console (:8080)   |
+                                  +----------------------+-----------------------+
+                                                         |
+                                                         | iceberg-s3 (S3 conditional writes)
+                                                         v
+                                                +-----------------+
+                                                |  MinIO / Pure S3|
+                                                | s3://lakehouse  |
+                                                +-----------------+
+```
+
+Clone this repository and launch the full stack with Docker Compose ([step-by-step walkthrough](deploy/zero-catalog-lakehouse/README.md)):
+
+```sh
+docker compose -f deploy/zero-catalog-lakehouse/docker-compose.yml up -d --build
+bash deploy/zero-catalog-lakehouse/scripts/query-lakehouse.sh
+bash deploy/zero-catalog-lakehouse/scripts/simulate-oltp.sh
+bash deploy/zero-catalog-lakehouse/scripts/query-lakehouse.sh
+docker compose -f deploy/zero-catalog-lakehouse/docker-compose.yml down -v
+```
+
+Verified highlights:
+
+- **PostgreSQL 16 -> [Postberg](https://github.com/GeeseLabs/postberg)**: Streams live `INSERT`, `UPDATE`, and `DELETE` transactions straight into Apache Iceberg v3 data files and deletion vectors with sub-second flush.
+- **[GooseFlow](https://github.com/GeeseLabs/gooseflow) Dynamic Tables**: Inspects live Iceberg snapshot metadata directly, pins `VERSION AS OF <snapshot_id>` cuts, enforces `CHECK` / `ASSERT` quality gates before publication, and refreshes in tens of milliseconds on `goose serve`.
+- **GooseDB `iceberg-s3` on MinIO**: Reads live Postberg tables and publishes curated Apache Iceberg v3 tables straight to `s3://lakehouse/curated` via S3 conditional writes with `FOR VERSION AS OF` time travel.
+
 ## Benchmarks
 
 All results below are 100% cold-cache (`posix_fadvise(DONTNEED)` + `mincore()`), verified row for row on AWS Graviton4 (`i8g`) instances.
 
 | Workload | Setup | GooseDB | Highlights |
 | --- | --- | ---: | --- |
-| **SF100 (100 GB, 121 queries)** | `1 × i8g.4xlarge` (16 cores, local NVMe) | **93.8 s** | 1.67× faster vs DuckDB 2.0.1 (156.4 s), 0 spill ([Part 1](https://goosedb.org/blog/2026/single-node-performance)) |
-| **SF1000 (1 TB, 121 queries)** | `1 × i8g.8xlarge` (32 cores, local NVMe) | **449.8 s** | 1.83× faster vs DuckDB 2.0.1 (825.1 s), 117/121 wins, TPC-H 22/22 sweep, 62–71% lower peak RSS ([Part 2](https://goosedb.org/blog/2026/scaling-to-one-terabyte)) |
+| **SF100 (100 GB, 121 queries)** | `1 × i8g.4xlarge` (16 cores, local NVMe) | **93.8 s** | 121/121 verified, 0 spill ([Part 1](https://goosedb.org/blog/2026/single-node-performance)) |
+| **SF1000 (1 TB, 121 queries)** | `1 × i8g.8xlarge` (32 cores, local NVMe) | **449.8 s** | 121/121 verified, TPC-H 22/22 complete, bounded peak RSS ([Part 2](https://goosedb.org/blog/2026/scaling-to-one-terabyte)) |
 | **SF1000 (1 TB, TPC-H 22)** | `16 × i8g.2xlarge` (128 cores, cold S3 Standard) | **246.0 s** | 4 min 06 s, 0 spill, Q01 5.85 s (1.03B rows/s), ~$0.21 Spot compute ([Part 2](https://goosedb.org/blog/2026/scaling-to-one-terabyte)) |
 
 Explore per-query charts and reproduction harnesses at [goosedb.org/benchmarks](https://goosedb.org/benchmarks/).
@@ -91,32 +157,12 @@ Explore per-query charts and reproduction harnesses at [goosedb.org/benchmarks](
 ## Why GooseDB
 
 - **One engine, zero client sizing.** Write SQL once. Clients connect to an embedded session or a logical Flock (`--endpoint`, `--flock`, `pygoose.connect(...)`) without passing cluster shapes or node counts.
-- **Open formats & lakehouse tables.** Read and write Parquet, Apache Iceberg (v2/v3), JSONL, and CSV on local NVMe or object storage (`s3://`, `gs://`, `az://`).
+- **Open formats & zero-catalog Iceberg.** Read and write Parquet, Apache Iceberg (v2/v3), JSONL, and CSV on local NVMe or object storage (`s3://`, `gs://`, `az://`), including catalog-free `iceberg-s3` tables backed by S3 conditional writes.
 - **Elastic, topology-aware execution.** One lightweight zero-external-database coordinator manages an elastic worker pool with credit-based backpressure and automatic Direct TCP or object-storage shuffle.
-- **Hard resource & security boundaries.** Enforce per-query memory limits, scan budgets, deadlines, disk spill to `--scratch-dir`, `Goosefile` scoped credentials (`internal = true` operator secrets), and RBAC/OIDC auth.
+- **Hard resource & security boundaries.** Enforce per-query memory limits, scan budgets, deadlines, deterministic disk spill to `--scratch-dir`, `Goosefile` scoped credentials (`internal = true` operator secrets), and RBAC/OIDC auth.
 - **Built-in Console & offline profiling.** `goose serve` embeds an air-gapped 3-workspace Web Console (`SQL`, `Jobs`, `Cluster`), and `goose profile` exports self-contained HTML operator timelines and sampled CPU stacks.
 
 See the [v1.0 Stability & Interface Contracts](docs/reference/stability.md) for Tier 1 SemVer guarantees across CLI, HTTP `/api/v1/*`, `Goosefile`, C11 ABI, and `pygoose`.
-
-## CLI & Embedded Console
-
-Run `goose sql` for an interactive REPL, pass SQL inline or over stdin for scripts, or launch the embedded Web Console with `goose serve`:
-
-```sh
-# Query local Parquet, JSONL, CSV, and Iceberg directly
-goose "COPY (SELECT * FROM sample.tpch.orders) TO './orders.parquet' (FORMAT PARQUET)"
-goose "SELECT o_orderstatus, COUNT(*) FROM read_parquet('./orders.parquet') GROUP BY 1"
-goose "CREATE TABLE orders_iceberg USING ICEBERG LOCATION './ice' AS SELECT * FROM './orders.parquet'"
-goose "SELECT COUNT(*) FROM iceberg_scan('./ice')"
-
-# Script-friendly output (rows on stdout, elapsed time on stderr)
-printf 'SELECT 42 AS n;\n' | goose sql --format jsonl --timing
-
-# Start the HTTP API and embedded Web Console
-goose serve --http 127.0.0.1:8080
-```
-
-Unquoted names (`FROM orders`) resolve catalog tables; single-quoted paths (`'./orders.parquet'`) or `read_*()` / `iceberg_scan()` scan files explicitly.
 
 ## From Single Goose to a Flock
 
@@ -157,7 +203,6 @@ with pygoose.Flock("analytics", threads=4, memory_limit="4GiB"):
 ## Workspaces (`Goosefile`) & Open Tables
 
 Declare mounts, Iceberg warehouses, and mount-scoped credentials in `./Goosefile` (loaded automatically):
-
 
 ```toml
 [defaults]

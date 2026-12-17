@@ -100,5 +100,7 @@ pub(crate) mod size {
     #[path = "size_tests.rs"]
     mod tests;
 }
+#[path = "prop_model_tests.rs"]
+mod prop_model_tests;
 #[path = "tests.rs"]
 mod tests;

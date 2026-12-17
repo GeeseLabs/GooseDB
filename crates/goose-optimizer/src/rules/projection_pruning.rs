@@ -995,21 +995,26 @@ fn prune_inner(
         } => {
             let before = window_exprs.len();
             let base_len = old_schema.len().saturating_sub(window_exprs.len());
-            let old_win_ids: Vec<Option<goose_ir::ColumnId>> = (0..window_exprs.len())
-                .map(|idx| old_schema.fields.get(base_len + idx).and_then(|f| f.id))
+            let old_win_meta: Vec<(String, Option<goose_ir::ColumnId>)> = (0..window_exprs.len())
+                .map(|idx| {
+                    old_schema
+                        .fields
+                        .get(base_len + idx)
+                        .map_or_else(|| (String::new(), None), |f| (f.name.clone(), f.id))
+                })
                 .collect();
             let keep_flags =
                 window_keep_flags(window_exprs, *partition_limit, old_schema, required);
             let mut kept_windows = Vec::with_capacity(window_exprs.len());
-            let mut kept_win_ids = Vec::with_capacity(window_exprs.len());
-            for ((w, id), keep) in std::mem::take(window_exprs)
+            let mut kept_win_meta = Vec::with_capacity(window_exprs.len());
+            for ((w, meta), keep) in std::mem::take(window_exprs)
                 .into_iter()
-                .zip(old_win_ids)
+                .zip(old_win_meta)
                 .zip(keep_flags)
             {
                 if keep {
                     kept_windows.push(w);
-                    kept_win_ids.push(id);
+                    kept_win_meta.push(meta);
                 }
             }
             let cid = child_ids.as_ref().and_then(|ids| ids.first().copied());
@@ -1038,8 +1043,8 @@ fn prune_inner(
             };
             let fields = kept_windows
                 .iter()
-                .zip(kept_win_ids)
-                .map(|(w, id)| Ok(w.field(&new_schema)?.with_id_opt(id)))
+                .zip(kept_win_meta)
+                .map(|(w, (name, id))| Ok(w.field(name, &new_schema)?.with_id_opt(id)))
                 .collect::<Result<Vec<_>, IrError>>()?;
             new_schema.fields.extend(fields);
             let changed =

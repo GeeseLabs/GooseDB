@@ -113,9 +113,9 @@ impl SqlBinder<'_> {
             if matches!(&oe.expr.kind, ExprKind::Identifier(_))
                 && let Some(bound) =
                     self.bind_order_output(&oe.expr, (&prospective_out_scope, from_scope))?
-                && !bound.contains_aggregate()
-                && !bound.contains_window()
-                && !bound.contains_grouping()
+                && !self.contains_aggregate(&bound)
+                && !self.contains_window(&bound)
+                && !self.contains_grouping(&bound)
             {
                 keys.push((PlannedOrderKey::OutExpr(bound), asc, nulls_first));
                 continue;
@@ -140,10 +140,10 @@ impl SqlBinder<'_> {
             // 4. General expression over visible SELECT outputs (including aliases)
             if let Some(bound) =
                 self.bind_order_output(&oe.expr, (&prospective_out_scope, from_scope))?
-                && !bound.contains_aggregate()
-                && !bound.contains_window()
-                && !bound.contains_grouping()
-                && !bound.contains_unnest()
+                && !self.contains_aggregate(&bound)
+                && !self.contains_window(&bound)
+                && !self.contains_grouping(&bound)
+                && !self.specials.borrow().contains_unnest(&bound)
             {
                 keys.push((PlannedOrderKey::OutExpr(bound), asc, nulls_first));
                 continue;
@@ -159,7 +159,7 @@ impl SqlBinder<'_> {
                 keys.push((PlannedOrderKey::Slot(slot), asc, nulls_first));
             } else {
                 let ir = self.bind_expr(&oe.expr, &prospective_out_scope)?;
-                check_order_expr(ir)?;
+                check_order_expr(ir, &self.specials.borrow())?;
                 exn::bail!(SqlError::invalid_sql(
                     "Could not resolve ORDER BY expression"
                 ));
@@ -208,7 +208,11 @@ impl SqlBinder<'_> {
                     .data
                 }
             };
-            sort_exprs.push(SortExpr::new(check_order_expr(ir)?, asc, nulls_first));
+            sort_exprs.push(SortExpr::new(
+                check_order_expr(ir, &self.specials.borrow())?,
+                asc,
+                nulls_first,
+            ));
         }
         plan = LogicalPlan::Sort {
             input: Box::new(plan),
@@ -276,7 +280,11 @@ impl SqlBinder<'_> {
             } else {
                 self.bind_expr(&oe.expr, out_scope)?
             };
-            sort_exprs.push(SortExpr::new(check_order_expr(ir)?, asc, nulls_first));
+            sort_exprs.push(SortExpr::new(
+                check_order_expr(ir, &self.specials.borrow())?,
+                asc,
+                nulls_first,
+            ));
         }
 
         Ok(LogicalPlan::Sort {
@@ -421,14 +429,19 @@ fn order_all_options(order: &ast::OrderBy) -> Option<(bool, bool)> {
     }
 }
 
-fn check_order_expr(expr: Expr) -> exn::Result<Expr, SqlError> {
-    reject_unnest(&expr, "ORDER BY")?;
-    if expr.contains_grouping() {
+fn check_order_expr(
+    expr: Expr,
+    specials: &crate::binder::expr::SelectSpecials,
+) -> exn::Result<Expr, SqlError> {
+    if specials.contains_unnest(&expr) {
+        exn::bail!(SqlError::invalid_sql("UNNEST is not allowed in ORDER BY"));
+    }
+    if specials.contains_grouping(&expr) {
         exn::bail!(SqlError::invalid_sql(
             "ORDER BY GROUPING requires a grouped SELECT expression"
         ));
     }
-    if expr.contains_window() {
+    if specials.contains_window(&expr) {
         exn::bail!(SqlError::invalid_sql(
             "ORDER BY window function must be included in the SELECT at this query level"
         ));

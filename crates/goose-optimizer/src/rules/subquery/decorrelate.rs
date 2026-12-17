@@ -505,6 +505,7 @@ impl Rewrite {
         if fetch == Some(0) || skip >= i64::MAX as usize {
             return Ok(LogicalPlan::empty(schema));
         }
+        let rank_name = self.fresh();
         let window = goose_ir::WindowExpr {
             func: goose_ir::WindowFunc::RowNumber,
             args: Vec::new(),
@@ -512,14 +513,14 @@ impl Rewrite {
             order_by,
             frame: None,
             filter: None,
-            output_name: self.fresh(),
             data_type: DataType::Int64,
         };
         let top = fetch
             .and_then(|n| skip.checked_add(n))
             .filter(|n| *n <= i64::MAX as usize);
         let window_exprs = vec![window];
-        let mut ranked_schema = goose_ir::WindowExpr::stage_schema(&window_exprs, top, &schema)?;
+        let mut ranked_schema =
+            goose_ir::WindowExpr::stage_schema(&window_exprs, &[&rank_name], top, &schema)?;
         let rank = ranked_schema.fields.last_mut().expect("rank output");
         rank.id = Some(next_column_id());
         let rank = col_ref(rank);

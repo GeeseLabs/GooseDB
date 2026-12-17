@@ -89,7 +89,6 @@ fn independent_window_keys_use_driver_pool_and_report_errors_in_key_order() {
         ],
         filter: None,
         frame: None,
-        output_name: "rn".into(),
         data_type: DataType::Int64,
     };
     let calls = std::sync::atomic::AtomicUsize::new(0);
@@ -136,7 +135,6 @@ fn bounded_window_keys_evaluate_sequentially_and_admit_incrementally() {
         ],
         filter: None,
         frame: None,
-        output_name: "rn".into(),
         data_type: DataType::Int64,
     };
     let mem = MemoryPool::new(8 << 20);
@@ -180,7 +178,6 @@ fn bounded_window_keys_evaluate_sequentially_and_admit_incrementally() {
         ],
         filter: None,
         frame: None,
-        output_name: "rn".into(),
         data_type: DataType::Int64,
     };
     let oom_programs = WindowKeys::default();
@@ -289,10 +286,9 @@ fn compound_window_keys_and_filters_preserve_bounded_error_order() {
         order_by: vec![SortExpr::new(key, true, false)],
         filter: None,
         frame: None,
-        output_name: "rn".into(),
         data_type: DataType::Int64,
     }];
-    let schema = WindowExpr::stage_schema(&exprs, None, &input).unwrap();
+    let schema = WindowExpr::stage_schema(&exprs, &["rn"], None, &input).unwrap();
     let config = ExecutionConfig {
         num_drivers: 2,
         ..Default::default()
@@ -342,7 +338,7 @@ fn compound_window_keys_and_filters_preserve_bounded_error_order() {
         ))),
         ..exprs[0].clone()
     }];
-    let count_schema = WindowExpr::stage_schema(&count, None, &input).unwrap();
+    let count_schema = WindowExpr::stage_schema(&count, &["rn"], None, &input).unwrap();
     for cfg in [&single_config, &config] {
         for pool in [None, Some(MemoryPool::new(64 << 20))] {
             let err =
@@ -384,10 +380,9 @@ fn compound_window_keys_and_filters_preserve_bounded_error_order() {
         order_by: vec![],
         filter: Some(Box::new(col("keep"))),
         frame: None,
-        output_name: "cnt".into(),
         data_type: DataType::Int64,
     }];
-    let filt_schema = WindowExpr::stage_schema(&filt_exprs, None, &filt_input).unwrap();
+    let filt_schema = WindowExpr::stage_schema(&filt_exprs, &["cnt"], None, &filt_input).unwrap();
     let filt_unbounded = execute_batches(
         &filt_batches,
         &filt_input,
@@ -440,7 +435,6 @@ fn computed_window_masks_division_before_ordered_sum() {
         )],
         filter: Some(Box::new(binary(col("x"), BinaryOp::NotEq, lit(0_i64)))),
         frame: None,
-        output_name: "s".into(),
         data_type: DataType::Int64,
     };
     let partition = eval_expr(&expr.partition_by[0], &batch).unwrap();
@@ -505,7 +499,6 @@ fn bounded_rank_evaluates_only_selected_rows_and_charges_candidates() {
         )],
         frame: None,
         filter: None,
-        output_name: "rn".into(),
         data_type: DataType::Int64,
     }];
     let batches: Vec<_> = (0..2)
@@ -640,7 +633,6 @@ fn streaming_bounded_rank_prefilter_matches_exact_window_with_ties_and_nulls() {
                 SortExpr::new(goose_ir::col_ref(&p_field), !asc, !nulls_first),
             ],
             frame: None,
-            output_name: "rk".into(),
             data_type: DataType::Int64,
             filter: None,
         };
@@ -802,22 +794,18 @@ fn window_partition_groups_handles_single_int_nulls_and_multi_key_without_global
         ],
     )
     .unwrap();
-    let make_win = |func: WindowFunc,
-                    args: Vec<Expr>,
-                    frame: Option<WindowFrame>,
-                    out_name: &str| WindowExpr {
+    let make_win = |func: WindowFunc, args: Vec<Expr>, frame: Option<WindowFrame>| WindowExpr {
         func,
         args,
         partition_by: vec![col("p")],
         order_by: vec![SortExpr::new(col("o"), true, true)],
         frame,
-        output_name: out_name.to_string(),
         data_type: DataType::Int64,
         filter: None,
     };
     let exprs = vec![
-        make_win(WindowFunc::Rank, vec![], None, "rk"),
-        make_win(WindowFunc::DenseRank, vec![], None, "drk"),
+        make_win(WindowFunc::Rank, vec![], None),
+        make_win(WindowFunc::DenseRank, vec![], None),
         make_win(
             WindowFunc::Sum,
             vec![col("v")],
@@ -826,7 +814,6 @@ fn window_partition_groups_handles_single_int_nulls_and_multi_key_without_global
                 start: Bound::UnboundedPreceding,
                 end: Bound::CurrentRow,
             }),
-            "range_sum",
         ),
         make_win(
             WindowFunc::Sum,
@@ -836,10 +823,17 @@ fn window_partition_groups_handles_single_int_nulls_and_multi_key_without_global
                 start: Bound::UnboundedPreceding,
                 end: Bound::CurrentRow,
             }),
-            "rows_sum",
         ),
     ];
-    let out_schema = Arc::new(WindowExpr::stage_schema(&exprs, None, &win_schema).unwrap());
+    let out_schema = Arc::new(
+        WindowExpr::stage_schema(
+            &exprs,
+            &["rk", "drk", "range_sum", "rows_sum"],
+            None,
+            &win_schema,
+        )
+        .unwrap(),
+    );
     let cfg = ExecutionConfig::default().with_num_drivers(4);
     let out = execute_batches(&[batch], &win_schema, &exprs, None, &out_schema, &cfg).unwrap();
     type WinRow = (Option<i64>, Option<i64>, i64, i64, i64, i64, i64);
@@ -1042,7 +1036,6 @@ fn skewed_giant_partition_window_matches_single_threaded_reference() {
             order_by: ord.clone(),
             frame: None,
             filter: None,
-            output_name: "rn".to_string(),
             data_type: DataType::Int64,
         },
         WindowExpr {
@@ -1052,7 +1045,6 @@ fn skewed_giant_partition_window_matches_single_threaded_reference() {
             order_by: ord.clone(),
             frame: None,
             filter: None,
-            output_name: "rk".to_string(),
             data_type: DataType::Int64,
         },
         WindowExpr {
@@ -1066,7 +1058,6 @@ fn skewed_giant_partition_window_matches_single_threaded_reference() {
                 end: Bound::CurrentRow,
             }),
             filter: None,
-            output_name: "rsum".to_string(),
             data_type: DataType::Float64,
         },
     ];
@@ -1168,9 +1159,8 @@ fn bounded_window_checks_cancellation_before_retrying_values_and_filters() {
             order_by: vec![],
             frame: None,
             data_type: DataType::Int64,
-            output_name: "cnt".into(),
         }];
-        let schema = WindowExpr::stage_schema(&exprs, None, &input).unwrap();
+        let schema = WindowExpr::stage_schema(&exprs, &["cnt"], None, &input).unwrap();
         let pool = MemoryPool::new(8 << 20);
         let cancelled = AtomicBool::new(false);
         let err = execute_batches_with_cancel(
@@ -1228,7 +1218,6 @@ fn bounded_window_charges_each_chunk_incrementally_before_concat() {
         frame: None,
         filter: None,
         data_type: DataType::Int64,
-        output_name: "rn".to_owned(),
     }];
     let out_schema = Schema::new(vec![
         Field::new("s", DataType::Utf8, false),
@@ -1268,7 +1257,6 @@ fn bounded_window_charges_each_chunk_incrementally_before_concat() {
         frame: None,
         filter: None,
         data_type: DataType::Int64,
-        output_name: "rn".to_owned(),
     }];
     let const_pool = MemoryPool::new(32 << 20);
     let const_out = execute_batches_with_pool(
@@ -1320,7 +1308,6 @@ fn bounded_window_charges_each_chunk_incrementally_before_concat() {
         frame: None,
         filter: None,
         data_type: DataType::Int64,
-        output_name: "rn".to_owned(),
     }];
     let wide_pool = MemoryPool::new(32 << 20);
     let wide_out = execute_batches_with_pool(
@@ -1366,7 +1353,6 @@ fn bounded_window_charges_each_chunk_incrementally_before_concat() {
         frame: None,
         filter: Some(Box::new(col("keep"))),
         data_type: DataType::Int64,
-        output_name: "cnt".to_owned(),
     }];
     let filt_out_schema = Schema::new(vec![
         Field::new("s", DataType::Utf8, false),
@@ -1447,7 +1433,6 @@ fn bounded_window_charges_each_chunk_incrementally_before_concat() {
         frame: None,
         filter: Some(Box::new(wf_pred)),
         data_type: DataType::Int64,
-        output_name: "cnt".to_owned(),
     }];
     let wf_out_schema = Schema::new(vec![
         Field::new("s", DataType::Utf8, false),
