@@ -16,6 +16,8 @@
 mod domain;
 #[path = "unit/expr.rs"]
 mod expr;
+#[path = "unit/memo.rs"]
+mod memo;
 #[path = "unit/plan.rs"]
 mod plan;
 #[path = "unit/properties.rs"]

@@ -12,15 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
-
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::SortExpr;
 use goose_ir::Transformed;
 use goose_ir::col_ref;
 use goose_ir::map_plan_children;
-use goose_ir::properties::LogicalProperties;
+use goose_ir::memo::PlanMemo;
+use goose_ir::memo::ScopeId;
 use goose_ir::properties::direct_slot;
 
 use super::bindings::map_columns;
@@ -35,43 +34,76 @@ impl OptimizerRule for LimitPushdown {
     }
 
     fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
-        let res = push_in_scope(plan, &CteScope::new())?;
+        let mut memo = PlanMemo::new();
+        self.optimize_with_memo(plan, None, &mut memo)
+    }
+
+    fn optimize_with_memo(
+        &self,
+        plan: LogicalPlan,
+        _stats: Option<&dyn goose_ir::StatisticsProvider>,
+        memo: &mut PlanMemo,
+    ) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
+        if !has_fetch_limit(&plan) {
+            return Ok((plan, false));
+        }
+        let res = push_in_scope(plan, memo, ScopeId::EMPTY)?;
         Ok((res.data, res.transformed))
     }
 }
 
-type CteScope = HashMap<u64, LogicalProperties>;
+#[stacksafe::stacksafe]
+fn has_fetch_limit(plan: &LogicalPlan) -> bool {
+    if matches!(plan, LogicalPlan::Limit { fetch: Some(_), .. }) {
+        return true;
+    }
+    let mut found = false;
+    let Ok(()) = plan.try_for_each_child(|child| {
+        if !found && has_fetch_limit(child) {
+            found = true;
+        }
+        Ok::<_, std::convert::Infallible>(())
+    });
+    found
+}
 
 #[stacksafe::stacksafe]
 fn push_in_scope(
     mut plan: LogicalPlan,
-    scope: &CteScope,
+    memo: &mut PlanMemo,
+    scope: ScopeId,
 ) -> Result<Transformed<LogicalPlan>, goose_ir::IrError> {
     if let LogicalPlan::WithCtes { ctes, body } = &mut plan {
-        let mut scoped = scope.clone();
+        let mut cur_scope = scope;
         let mut changed = false;
         for def in ctes {
-            scoped.remove(&def.id);
-            let result = push_in_scope(def.plan.take(), &scoped)?;
+            let def_scope = memo.mask_scope(cur_scope, def.id);
+            let result = push_in_scope(def.plan.take(), memo, def_scope)?;
             changed |= result.transformed;
             def.plan = result.data;
-            scoped.insert(def.id, LogicalProperties::in_scope(&def.plan, &scoped));
+            let def_id = memo.intern(&def.plan);
+            let _ = memo.properties_for_id(&def.plan, def_id, def_scope);
+            cur_scope = memo.extend_scope(cur_scope, def.id, def_id, def_scope);
         }
-        let result = push_in_scope(body.take(), &scoped)?;
+        let result = push_in_scope(body.take(), memo, cur_scope)?;
         **body = result.data;
         return Ok(Transformed {
             data: plan,
             transformed: changed || result.transformed,
         });
     }
-    let children = map_plan_children(plan, |child| push_in_scope(child, scope))?;
-    let mut result = push_node(children.data, scope);
+    let children = map_plan_children(plan, |child| push_in_scope(child, memo, scope))?;
+    let mut result = push_node(children.data, memo, scope);
     result.transformed |= children.transformed;
     Ok(result)
 }
 
 #[stacksafe::stacksafe]
-fn push_node(mut node: LogicalPlan, scope: &CteScope) -> Transformed<LogicalPlan> {
+fn push_node(
+    mut node: LogicalPlan,
+    memo: &mut PlanMemo,
+    scope: ScopeId,
+) -> Transformed<LogicalPlan> {
     let changed = match &mut node {
         LogicalPlan::Limit {
             input,
@@ -115,7 +147,7 @@ fn push_node(mut node: LogicalPlan, scope: &CteScope) -> Transformed<LogicalPlan
                             return Transformed::no(node);
                         }
                     }
-                    let pushed = push_order(source, exprs, bound, scope);
+                    let pushed = push_order(source, exprs, bound, memo, scope);
                     if crossed_project {
                         *child = LogicalPlan::Limit {
                             input: Box::new(LogicalPlan::Sort {
@@ -133,7 +165,9 @@ fn push_node(mut node: LogicalPlan, scope: &CteScope) -> Transformed<LogicalPlan
                         pushed
                     }
                 }
-                LogicalPlan::Union { inputs, .. } => bound_branches(inputs, bound, None, scope),
+                LogicalPlan::Union { inputs, .. } => {
+                    bound_branches(inputs, bound, None, memo, scope)
+                }
                 _ => false,
             }
         }
@@ -173,7 +207,8 @@ fn push_order(
     mut child: &mut LogicalPlan,
     keys: &[SortExpr],
     fetch: usize,
-    scope: &CteScope,
+    memo: &mut PlanMemo,
+    scope: ScopeId,
 ) -> bool {
     let mut keys = std::borrow::Cow::Borrowed(keys);
     loop {
@@ -204,7 +239,7 @@ fn push_order(
                 else {
                     return false;
                 };
-                return bound_branches(inputs, fetch, Some(orders), scope);
+                return bound_branches(inputs, fetch, Some(orders), memo, scope);
             }
             _ => return false,
         };
@@ -219,13 +254,15 @@ fn bound_branches(
     inputs: &mut [LogicalPlan],
     fetch: usize,
     orders: Option<Vec<Vec<SortExpr>>>,
-    scope: &CteScope,
+    memo: &mut PlanMemo,
+    scope: ScopeId,
 ) -> bool {
     let mut changed = false;
     let mut orders = orders.into_iter().flatten();
     for branch in inputs {
         let order = orders.next();
-        if LogicalProperties::in_scope(branch, scope)
+        if memo
+            .properties(branch, scope)
             .max_rows
             .is_some_and(|n| n <= fetch)
         {
@@ -245,7 +282,7 @@ fn bound_branches(
             },
         };
         // The subtree was already visited. Only the new bound needs pushing.
-        *branch = push_node(bounded, scope).data;
+        *branch = push_node(bounded, memo, scope).data;
         changed = true;
     }
     changed

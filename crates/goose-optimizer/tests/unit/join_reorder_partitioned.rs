@@ -1247,6 +1247,8 @@ fn leaf_hints_and_root_target_drive_left_semi_anti_colocation_in_join_reorder() 
         pool: rule_no_bcast,
         admission: false,
         trace: None,
+        memo: None,
+        scope: goose_ir::memo::ScopeId::EMPTY,
     };
     assert_eq!(
         estimated_leaf_layout(&left_leaf, cx_dist, &HashMap::new(), &HashMap::new()),

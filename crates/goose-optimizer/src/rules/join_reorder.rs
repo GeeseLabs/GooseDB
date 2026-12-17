@@ -30,6 +30,8 @@ use goose_ir::Transformed;
 use goose_ir::col_ref;
 use goose_ir::combine_conjunction;
 use goose_ir::map_plan_children;
+use goose_ir::memo::PlanMemo;
+use goose_ir::memo::ScopeId;
 use goose_ir::properties::NumericBound;
 use goose_ir::properties::expr_numeric_bound;
 use goose_ir::properties::expr_supports_numeric_bound;
@@ -69,6 +71,8 @@ pub(crate) mod types {
         pub pool: JoinReorder,
         pub admission: bool,
         pub trace: Option<&'a std::cell::RefCell<JoinTrace>>,
+        pub memo: Option<&'a std::cell::RefCell<&'a mut PlanMemo>>,
+        pub scope: ScopeId,
     }
 
     #[derive(Clone)]
@@ -156,6 +160,20 @@ impl Context<'_> {
             write(&mut trace.borrow_mut().text);
         }
     }
+
+    fn estimate<'a>(
+        self,
+        plan: &'a LogicalPlan,
+        cte_plans: &HashMap<u64, &'a LogicalPlan>,
+        cte_ests: &HashMap<u64, RowEstimate>,
+    ) -> RowEstimate {
+        if let Some(memo) = self.memo {
+            memo.borrow_mut()
+                .row_estimate_with_ctes(plan, self.scope, self.stats, cte_plans)
+        } else {
+            estimate_with_evidence(plan, self.stats, cte_ests, |id| cte_plans.get(&id).copied())
+        }
+    }
 }
 
 impl JoinReorder {
@@ -203,6 +221,8 @@ impl JoinReorder {
                 pool: Self::LOCAL,
                 admission: true,
                 trace,
+                memo: None,
+                scope: ScopeId::EMPTY,
             },
             &HashMap::new(),
             &HashMap::new(),
@@ -352,13 +372,26 @@ impl StatisticsProvider for PricingStats<'_> {
 impl JoinReorder {
     pub(crate) const NAME: &'static str = "JoinReorder";
 
+    #[cfg(feature = "test-utils")]
     pub(crate) fn search(
         &self,
         plan: LogicalPlan,
         stats: Option<&dyn StatisticsProvider>,
         trace: Option<&std::cell::RefCell<JoinTrace>>,
     ) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
+        let mut memo = PlanMemo::new();
+        self.search_with_memo(plan, stats, trace, &mut memo)
+    }
+
+    pub(crate) fn search_with_memo(
+        &self,
+        plan: LogicalPlan,
+        stats: Option<&dyn StatisticsProvider>,
+        trace: Option<&std::cell::RefCell<JoinTrace>>,
+        memo: &mut PlanMemo,
+    ) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
         let cached = stats.map(|source| PricingStats::new(source, &plan));
+        let memo_cell = std::cell::RefCell::new(memo);
         let result = reorder(
             plan,
             Context {
@@ -366,6 +399,8 @@ impl JoinReorder {
                 pool: *self,
                 admission: false,
                 trace,
+                memo: Some(&memo_cell),
+                scope: ScopeId::EMPTY,
             },
             &HashMap::new(),
             &HashMap::new(),
@@ -403,7 +438,7 @@ fn estimated_plan_bytes(
     cte_plans: &HashMap<u64, &LogicalPlan>,
     cte_ests: &HashMap<u64, RowEstimate>,
 ) -> u64 {
-    let est = estimate_with_evidence(plan, cx.stats, cte_ests, |id| cte_plans.get(&id).copied());
+    let est = cx.estimate(plan, cte_plans, cte_ests);
     (est.cardinality().est_rows * plan.schema_ref().nominal_row_bytes() as f64).ceil() as u64
 }
 
@@ -590,23 +625,37 @@ pub(crate) fn reorder(
     cte_ests: &HashMap<u64, RowEstimate>,
     desired: &[ColumnId],
 ) -> Result<Transformed<LogicalPlan>, goose_ir::IrError> {
-    let stats = cx.stats;
     match &mut plan {
         LogicalPlan::WithCtes { ctes, body } => {
             let mut changed = false;
             let mut scoped_plans = cte_plans.clone();
             let mut scoped_ests = cte_ests.clone();
+            let mut cur_scope = cx.scope;
             for cte in ctes {
-                let r = reorder(cte.plan.take(), cx, &scoped_plans, &scoped_ests, &[])?;
+                let def_scope = cx
+                    .memo
+                    .map_or(cur_scope, |m| m.borrow_mut().mask_scope(cur_scope, cte.id));
+                let def_cx = Context {
+                    scope: def_scope,
+                    ..cx
+                };
+                let r = reorder(cte.plan.take(), def_cx, &scoped_plans, &scoped_ests, &[])?;
                 changed |= r.transformed;
-                let est = estimate_with_evidence(&r.data, stats, &scoped_ests, |id| {
-                    scoped_plans.get(&id).copied()
-                });
+                let est = def_cx.estimate(&r.data, &scoped_plans, &scoped_ests);
+                if let Some(memo) = cx.memo {
+                    let mut m = memo.borrow_mut();
+                    let def_id = m.intern(&r.data);
+                    cur_scope = m.extend_scope(cur_scope, cte.id, def_id, def_scope);
+                }
                 scoped_ests.insert(cte.id, est);
                 cte.plan = r.data;
                 scoped_plans.insert(cte.id, &cte.plan);
             }
-            let result = reorder(body.take(), cx, &scoped_plans, &scoped_ests, desired)?;
+            let body_cx = Context {
+                scope: cur_scope,
+                ..cx
+            };
+            let result = reorder(body.take(), body_cx, &scoped_plans, &scoped_ests, desired)?;
             changed |= result.transformed;
             **body = result.data;
             Ok(Transformed {
@@ -1623,7 +1672,7 @@ fn region_candidate(
             .collect::<Vec<_>>();
         let plan = tree.build(&mut available, &edges, &mut filters).0;
         let rows = if disconnected {
-            estimate_with_evidence(&plan, cx.stats, cte_ests, |id| cte_plans.get(&id).copied())
+            cx.estimate(&plan, cte_plans, cte_ests)
                 .cardinality()
                 .est_rows
         } else {
@@ -1715,7 +1764,7 @@ fn search_connected(
     let stats = cx.stats;
     let sources: Vec<_> = leaves
         .iter()
-        .map(|leaf| estimate_with_evidence(leaf, stats, cte_ests, |id| cte_plans.get(&id).copied()))
+        .map(|leaf| cx.estimate(leaf, cte_plans, cte_ests))
         .collect();
     let ests: Vec<_> = sources.iter().map(|e| e.cardinality()).collect();
     let path = match leaves.len() {

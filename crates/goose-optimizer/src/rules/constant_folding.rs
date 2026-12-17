@@ -21,12 +21,14 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::UnaryOp;
+use goose_ir::memo::PlanMemo;
 use goose_ir::transform_expr_up;
 use goose_ir::transform_plan_exprs;
 use goose_ir::transform_plan_up;
 
 use super::bindings::total;
 use crate::OptimizerRule;
+use crate::SUBTREE_CONSTANT_FOLDING;
 
 /// Evaluates constant expressions via 1-row `FuncRegistry` evaluation and simplifies
 /// boolean/arithmetic algebraic identities.
@@ -62,6 +64,38 @@ impl OptimizerRule for ConstantFolding {
             let expr_res = transform_plan_exprs(node, &mut |expr| simplify(expr, &schema, true))?;
             Ok(expr_res)
         })?;
+        Ok((res.data, res.transformed))
+    }
+
+    fn optimize_with_memo(
+        &self,
+        plan: LogicalPlan,
+        _stats: Option<&dyn goose_ir::StatisticsProvider>,
+        memo: &mut PlanMemo,
+    ) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
+        let (res, _) = memo.rewrite_bottom_up(
+            plan,
+            SUBTREE_CONSTANT_FOLDING,
+            &mut |node, child_schemas, _| {
+                if matches!(
+                    node,
+                    LogicalPlan::Limit { .. }
+                        | LogicalPlan::WithCtes { .. }
+                        | LogicalPlan::CteRef { .. }
+                        | LogicalPlan::Union { .. }
+                        | LogicalPlan::Values { .. }
+                ) || matches!(&node, LogicalPlan::TableScan(spec) if spec.filters.is_empty())
+                {
+                    return Ok(Transformed::no(node));
+                }
+                let schema: std::borrow::Cow<'_, Schema> = match child_schemas {
+                    [one] => std::borrow::Cow::Borrowed(one.as_ref()),
+                    [left, right] => std::borrow::Cow::Owned(left.merge(right)),
+                    _ => std::borrow::Cow::Owned(node.schema()),
+                };
+                transform_plan_exprs(node, &mut |expr| simplify(expr, &schema, true))
+            },
+        )?;
         Ok((res.data, res.transformed))
     }
 }

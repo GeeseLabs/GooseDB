@@ -184,8 +184,9 @@ pub fn assert_converges_bound(plan: &LogicalPlan) {
     let opt = crate::Optimizer::new();
     let mut changed = [false; 8];
     let checks = crate::verify::RuleChecks::for_input(plan);
-    let (_, rounds, _) = opt
-        .normalize_with_checks(plan.clone(), &checks, None, &mut |event| {
+    let mut memo = goose_ir::memo::PlanMemo::new();
+    let (_, _, rounds, _) = opt
+        .normalize_with_checks(plan.clone(), &checks, None, &mut memo, &mut |event| {
             if event.stage == crate::OptimizerStage::Main
                 && let Some(flag) = changed.get_mut(event.iteration)
             {

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use goose_ir::ColumnId;
 use goose_ir::Expr;
@@ -21,16 +22,18 @@ use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::col_ref;
+use goose_ir::memo::PlanMemo;
+use goose_ir::memo::ScopeId;
 use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::direct_slot;
 use goose_ir::properties::is_substitutable_eq_type;
-use goose_ir::properties::rewrite_with_properties;
 use goose_ir::transform_expr_up_opt;
 
 use super::bindings::slot;
 use super::bindings::total;
 use super::bindings::unalias;
 use crate::OptimizerRule;
+use crate::SUBTREE_REDUNDANT_ELIM;
 
 /// Eliminate identity projections, merge safe adjacent projections, and flatten redundant unions.
 pub struct RedundantElimination;
@@ -346,7 +349,7 @@ fn align(input: &mut LogicalPlan, schema: &Schema) -> Option<LogicalPlan> {
 
 fn reduce_empty_join(
     plan: &mut LogicalPlan,
-    children: &[LogicalProperties],
+    children: &[Arc<LogicalProperties>],
 ) -> Option<LogicalPlan> {
     use JoinType::*;
     let LogicalPlan::Join {
@@ -395,7 +398,7 @@ pub(crate) mod test_counters {
 use test_counters::*;
 
 fn flatten_union(
-    children: &[LogicalProperties],
+    children: &[Arc<LogicalProperties>],
     inputs: Vec<LogicalPlan>,
     outer_distinct: bool,
     schema: goose_ir::Schema,
@@ -465,7 +468,11 @@ fn flatten_union(
 
 // A later sort supersedes an earlier sort through cardinality-preserving
 // column copies. Stop at LIMIT, windows and other order-sensitive consumers.
-fn strip_covered_sort(input: &mut LogicalPlan, keys: &[goose_ir::SortExpr]) -> bool {
+fn strip_covered_sort(
+    input: &mut LogicalPlan,
+    input_props: &LogicalProperties,
+    keys: &[goose_ir::SortExpr],
+) -> bool {
     let mut candidate = &*input;
     loop {
         candidate = match candidate {
@@ -474,7 +481,7 @@ fn strip_covered_sort(input: &mut LogicalPlan, keys: &[goose_ir::SortExpr]) -> b
             _ => return false,
         };
     }
-    if !goose_ir::properties::LogicalProperties::derive(input).ordered_on(keys, &input.schema()) {
+    if !input_props.ordered_on(keys, &input.schema_ref()) {
         return false;
     }
     #[stacksafe::stacksafe]
@@ -501,157 +508,177 @@ impl OptimizerRule for RedundantElimination {
     }
 
     fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
-        let res = rewrite_with_properties(plan, &mut |mut node, children| match &mut node {
-            LogicalPlan::Filter { input, .. }
-            | LogicalPlan::Sort { input, .. }
-            | LogicalPlan::Limit { input, .. }
-            | LogicalPlan::Window { input, .. }
-            | LogicalPlan::Unnest { input, .. }
-                if is_empty(input) =>
-            {
-                Ok(Transformed::yes(empty(node.schema())))
-            }
-            LogicalPlan::Aggregate {
-                input,
-                group_exprs,
-                default_groups,
-                ..
-            } if is_empty(input) && !group_exprs.is_empty() && default_groups.is_empty() => {
-                Ok(Transformed::yes(empty(node.schema())))
-            }
-            LogicalPlan::Project { input, exprs, .. }
-                if is_empty(input) && exprs.iter().all(|e| total(e, &input.schema_ref())) =>
-            {
-                Ok(Transformed::yes(empty(node.schema())))
-            }
-            LogicalPlan::Join { .. } => Ok(match reduce_empty_join(&mut node, children) {
-                Some(replacement) => Transformed::yes(replacement),
-                None => Transformed::no(node),
-            }),
-            LogicalPlan::Limit {
-                input,
-                skip: 0,
-                fetch,
-            } if children[0].infallible
-                && fetch.is_none_or(|n| children[0].max_rows.is_some_and(|m| m <= n)) =>
-            {
-                Ok(Transformed::yes(input.take()))
-            }
-            LogicalPlan::Sort { input, exprs }
-                if children[0].ordered_on(exprs, &input.schema()) =>
-            {
-                Ok(Transformed::yes(input.take()))
-            }
-            LogicalPlan::Sort { input, exprs } => {
-                let changed = strip_covered_sort(input, exprs);
-                Ok(Transformed {
-                    data: node,
-                    transformed: changed,
-                })
-            }
-            LogicalPlan::Project {
-                input,
-                exprs,
-                schema,
-            } => {
-                let mut changed = false;
-                let visible = input.schema();
-                if let LogicalPlan::Project {
-                    input: inner_input,
-                    exprs: inner_exprs,
-                    schema: inner_schema,
-                } = input.as_mut()
-                    && schemas_type_compatible(inner_schema, &visible)
+        let mut memo = PlanMemo::new();
+        self.optimize_with_memo(plan, None, &mut memo)
+    }
+
+    fn optimize_with_memo(
+        &self,
+        plan: LogicalPlan,
+        _stats: Option<&dyn goose_ir::StatisticsProvider>,
+        memo: &mut PlanMemo,
+    ) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
+        let (res, _, _) = memo.rewrite_with_properties(
+            plan,
+            ScopeId::EMPTY,
+            Some(SUBTREE_REDUNDANT_ELIM),
+            &mut |mut node, children, _memo, _scope| match &mut node {
+                LogicalPlan::Filter { input, .. }
+                | LogicalPlan::Sort { input, .. }
+                | LogicalPlan::Limit { input, .. }
+                | LogicalPlan::Window { input, .. }
+                | LogicalPlan::Unnest { input, .. }
+                    if is_empty(input) =>
                 {
-                    let base_schema = inner_input.schema();
-                    if let Some(merged) =
-                        try_merge_projects(exprs, inner_exprs, &visible, &base_schema)
+                    Ok(Transformed::yes(empty(node.schema())))
+                }
+                LogicalPlan::Aggregate {
+                    input,
+                    group_exprs,
+                    default_groups,
+                    ..
+                } if is_empty(input) && !group_exprs.is_empty() && default_groups.is_empty() => {
+                    Ok(Transformed::yes(empty(node.schema())))
+                }
+                LogicalPlan::Project { input, exprs, .. }
+                    if is_empty(input) && exprs.iter().all(|e| total(e, &input.schema_ref())) =>
+                {
+                    Ok(Transformed::yes(empty(node.schema())))
+                }
+                LogicalPlan::Join { .. } => Ok(match reduce_empty_join(&mut node, children) {
+                    Some(replacement) => Transformed::yes(replacement),
+                    None => Transformed::no(node),
+                }),
+                LogicalPlan::Limit {
+                    input,
+                    skip: 0,
+                    fetch,
+                } if children[0].infallible
+                    && fetch.is_none_or(|n| children[0].max_rows.is_some_and(|m| m <= n)) =>
+                {
+                    Ok(Transformed::yes(input.take()))
+                }
+                LogicalPlan::Sort { input, exprs }
+                    if children[0].ordered_on(exprs, &input.schema()) =>
+                {
+                    Ok(Transformed::yes(input.take()))
+                }
+                LogicalPlan::Sort { input, exprs } => {
+                    let changed = strip_covered_sort(input, &children[0], exprs);
+                    Ok(Transformed {
+                        data: node,
+                        transformed: changed,
+                    })
+                }
+                LogicalPlan::Project {
+                    input,
+                    exprs,
+                    schema,
+                } => {
+                    let mut changed = false;
+                    let visible = input.schema();
+                    if let LogicalPlan::Project {
+                        input: inner_input,
+                        exprs: inner_exprs,
+                        schema: inner_schema,
+                    } = input.as_mut()
+                        && schemas_type_compatible(inner_schema, &visible)
                     {
-                        let new_in = inner_input.take();
-                        **input = new_in;
-                        *exprs = merged;
+                        let base_schema = inner_input.schema();
+                        if let Some(merged) =
+                            try_merge_projects(exprs, inner_exprs, &visible, &base_schema)
+                        {
+                            let new_in = inner_input.take();
+                            **input = new_in;
+                            *exprs = merged;
+                            changed = true;
+                        }
+                    }
+                    let mut input_schema = if changed { input.schema() } else { visible };
+                    if *schema != input_schema
+                        && rebase_project(input, &input_schema, exprs, schema)
+                    {
+                        input_schema = input.schema();
                         changed = true;
                     }
-                }
-                let mut input_schema = if changed { input.schema() } else { visible };
-                if *schema != input_schema && rebase_project(input, &input_schema, exprs, schema) {
-                    input_schema = input.schema();
-                    changed = true;
-                }
-                if exprs.len() == input_schema.len()
-                    && *schema == input_schema
-                    && exprs.iter().enumerate().all(|(i, e)| {
-                        qualifier_compatible(input_schema.field(i), schema.field(i), schema, i)
-                            && direct_slot(e, &input_schema) == Some(i)
+                    if exprs.len() == input_schema.len()
+                        && *schema == input_schema
+                        && exprs.iter().enumerate().all(|(i, e)| {
+                            qualifier_compatible(input_schema.field(i), schema.field(i), schema, i)
+                                && direct_slot(e, &input_schema) == Some(i)
+                        })
+                    {
+                        return Ok(Transformed::yes(input.take()));
+                    }
+                    Ok(Transformed {
+                        data: node,
+                        transformed: changed,
                     })
-                {
-                    return Ok(Transformed::yes(input.take()));
                 }
-                Ok(Transformed {
-                    data: node,
-                    transformed: changed,
-                })
-            }
-            LogicalPlan::Union { inputs, schema } => Ok(flatten_union(
-                children,
-                std::mem::take(inputs),
-                false,
-                std::mem::replace(schema, goose_ir::Schema::empty()),
-            )),
-            LogicalPlan::Aggregate {
-                input,
-                group_exprs,
-                grouping_sets,
-                aggr_exprs,
-                default_groups,
-                schema,
-            } if aggr_exprs.is_empty()
-                && grouping_sets.is_empty()
-                && default_groups.is_empty()
-                && identity_group(input, group_exprs, schema)
-                && matches!(input.as_ref(), LogicalPlan::Union { .. }) =>
-            {
-                let LogicalPlan::Union {
-                    inputs,
-                    schema: union_schema,
-                } = input.as_mut()
-                else {
-                    unreachable!()
-                };
-                let result = flatten_union(
+                LogicalPlan::Union { inputs, schema } => Ok(flatten_union(
                     children,
                     std::mem::take(inputs),
-                    true,
-                    std::mem::replace(union_schema, goose_ir::Schema::empty()),
-                );
-                let changed = result.transformed;
-                **input = result.data;
-                Ok(Transformed {
-                    data: node,
-                    transformed: changed,
-                })
-            }
-            LogicalPlan::Aggregate {
-                input,
-                group_exprs,
-                grouping_sets,
-                aggr_exprs,
-                default_groups,
-                schema,
-            } if default_groups.is_empty() && grouping_sets.is_empty() => {
-                if let Some(exprs) =
-                    unique_group_projection(&children[0], &input.schema(), group_exprs, aggr_exprs)
+                    false,
+                    std::mem::replace(schema, goose_ir::Schema::empty()),
+                )),
+                LogicalPlan::Aggregate {
+                    input,
+                    group_exprs,
+                    grouping_sets,
+                    aggr_exprs,
+                    default_groups,
+                    schema,
+                } if aggr_exprs.is_empty()
+                    && grouping_sets.is_empty()
+                    && default_groups.is_empty()
+                    && identity_group(input, group_exprs, schema)
+                    && matches!(input.as_ref(), LogicalPlan::Union { .. }) =>
                 {
-                    return Ok(Transformed::yes(LogicalPlan::Project {
-                        input: Box::new(input.take()),
-                        exprs,
-                        schema: schema.clone(),
-                    }));
+                    let LogicalPlan::Union {
+                        inputs,
+                        schema: union_schema,
+                    } = input.as_mut()
+                    else {
+                        unreachable!()
+                    };
+                    let result = flatten_union(
+                        children,
+                        std::mem::take(inputs),
+                        true,
+                        std::mem::replace(union_schema, goose_ir::Schema::empty()),
+                    );
+                    let changed = result.transformed;
+                    **input = result.data;
+                    Ok(Transformed {
+                        data: node,
+                        transformed: changed,
+                    })
                 }
-                Ok(Transformed::no(node))
-            }
-            _ => Ok(Transformed::no(node)),
-        })?;
+                LogicalPlan::Aggregate {
+                    input,
+                    group_exprs,
+                    grouping_sets,
+                    aggr_exprs,
+                    default_groups,
+                    schema,
+                } if default_groups.is_empty() && grouping_sets.is_empty() => {
+                    if let Some(exprs) = unique_group_projection(
+                        &children[0],
+                        &input.schema(),
+                        group_exprs,
+                        aggr_exprs,
+                    ) {
+                        return Ok(Transformed::yes(LogicalPlan::Project {
+                            input: Box::new(input.take()),
+                            exprs,
+                            schema: schema.clone(),
+                        }));
+                    }
+                    Ok(Transformed::no(node))
+                }
+                _ => Ok(Transformed::no(node)),
+            },
+        )?;
         Ok((res.data, res.transformed))
     }
 }

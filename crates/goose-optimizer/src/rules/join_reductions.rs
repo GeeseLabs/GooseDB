@@ -13,7 +13,6 @@
 // limitations under the License.
 
 //! Rewrites that rely on which rows can satisfy an equality join.
-use std::collections::HashMap;
 use std::collections::HashSet;
 
 use goose_ir::AggFunc;
@@ -28,10 +27,12 @@ use goose_ir::Transformed;
 use goose_ir::col_ref;
 use goose_ir::combine_conjunction;
 use goose_ir::lit;
+use goose_ir::map_plan_children;
+use goose_ir::memo::PlanMemo;
+use goose_ir::memo::ScopeId;
 use goose_ir::properties::direct_slot;
 use goose_ir::split_conjunction;
 use goose_ir::transform_plan_down_infallible;
-use goose_ir::transform_plan_up;
 
 use super::bindings::column_id;
 use super::bindings::unalias;
@@ -51,25 +52,18 @@ impl OptimizerRule for JoinReductions {
         plan: LogicalPlan,
         stats: Option<&dyn goose_ir::StatisticsProvider>,
     ) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
-        let mut cte_plans = HashMap::new();
-        collect_cte_defs(&plan, &mut cte_plans);
-        let res = transform_plan_up(plan, &mut |p| {
-            if let LogicalPlan::Filter { input, predicate } = &p
-                && let Some(q) = reduce(input, predicate)
-            {
-                return Ok(Transformed::yes(q));
-            }
-            if let Some(q) = pull_scalar_cross_above_aggregate(&p, &cte_plans) {
-                return Ok(Transformed::yes(q));
-            }
-            if let Some(q) = super::membership::place(&p, stats) {
-                return Ok(Transformed::yes(q));
-            }
-            if let Some(q) = super::outer_aggregate::place(&p, stats) {
-                return Ok(Transformed::yes(q));
-            }
-            Ok(Transformed::no(p))
-        })?;
+        let mut memo = PlanMemo::new();
+        self.optimize_with_memo(plan, stats, &mut memo)
+    }
+
+    fn optimize_with_memo(
+        &self,
+        plan: LogicalPlan,
+        stats: Option<&dyn goose_ir::StatisticsProvider>,
+        memo: &mut PlanMemo,
+    ) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
+        let track_ctes = contains_cross_join_aggregate(&plan);
+        let res = reduce_in_scope(plan, stats, memo, ScopeId::EMPTY, track_ctes)?;
         // Visit newly strengthened inner joins before their children so their
         // keys can reject the next null extension in the same traversal.
         let outer = transform_plan_down_infallible(res.data, &mut super::outer::rewrite);
@@ -77,18 +71,95 @@ impl OptimizerRule for JoinReductions {
     }
 }
 
-fn collect_cte_defs(plan: &LogicalPlan, out: &mut HashMap<u64, LogicalPlan>) {
-    if let LogicalPlan::WithCtes { ctes, body } = plan {
-        for cte in ctes {
-            collect_cte_defs(&cte.plan, out);
-            out.insert(cte.id, cte.plan.clone());
+#[stacksafe::stacksafe]
+fn contains_cross_join_aggregate(plan: &LogicalPlan) -> bool {
+    if is_cross_join_aggregate(plan) {
+        return true;
+    }
+    let mut found = false;
+    let Ok(()) = plan.try_for_each_child(|child| {
+        if !found && contains_cross_join_aggregate(child) {
+            found = true;
         }
-        collect_cte_defs(body, out);
-        return;
+        Ok::<_, std::convert::Infallible>(())
+    });
+    found
+}
+
+#[stacksafe::stacksafe]
+fn reduce_in_scope(
+    mut plan: LogicalPlan,
+    stats: Option<&dyn goose_ir::StatisticsProvider>,
+    memo: &mut PlanMemo,
+    scope: ScopeId,
+    track_ctes: bool,
+) -> Result<Transformed<LogicalPlan>, goose_ir::IrError> {
+    if track_ctes && let LogicalPlan::WithCtes { ctes, body } = &mut plan {
+        let mut changed = false;
+        let mut cur_scope = scope;
+        for cte in ctes.iter_mut() {
+            let def_scope = memo.mask_scope(cur_scope, cte.id);
+            let out = reduce_in_scope(cte.plan.take(), stats, memo, def_scope, track_ctes)?;
+            changed |= out.transformed;
+            cte.plan = out.data;
+            let def_id = memo.intern(&cte.plan);
+            let _ = memo.properties_for_id(&cte.plan, def_id, def_scope);
+            cur_scope = memo.extend_scope(cur_scope, cte.id, def_id, def_scope);
+        }
+        let body_out = reduce_in_scope(body.take(), stats, memo, cur_scope, track_ctes)?;
+        **body = body_out.data;
+        return Ok(Transformed {
+            data: plan,
+            transformed: changed || body_out.transformed,
+        });
     }
-    for child in plan.children() {
-        collect_cte_defs(child, out);
+    let children = map_plan_children(plan, |child| {
+        reduce_in_scope(child, stats, memo, scope, track_ctes)
+    })?;
+    let p = children.data;
+    if let LogicalPlan::Filter { input, predicate } = &p
+        && let Some(q) = reduce(input, predicate)
+    {
+        return Ok(Transformed::yes(q));
     }
+    if is_cross_join_aggregate(&p)
+        && let Some(q) = pull_scalar_cross_above_aggregate(&p, memo, scope)
+    {
+        return Ok(Transformed::yes(q));
+    }
+    if let Some(q) = super::membership::place(&p, stats) {
+        return Ok(Transformed::yes(q));
+    }
+    if let Some(q) = super::outer_aggregate::place(&p, stats) {
+        return Ok(Transformed::yes(q));
+    }
+    Ok(Transformed {
+        data: p,
+        transformed: children.transformed,
+    })
+}
+
+fn is_cross_join_aggregate(plan: &LogicalPlan) -> bool {
+    matches!(
+        plan,
+        LogicalPlan::Aggregate {
+            input,
+            group_exprs,
+            grouping_sets,
+            default_groups,
+            ..
+        } if !group_exprs.is_empty()
+            && grouping_sets.is_empty()
+            && default_groups.is_empty()
+            && matches!(
+                input.as_ref(),
+                LogicalPlan::Join {
+                    kind: goose_ir::JoinKind::Regular(JoinType::Cross),
+                    condition: None,
+                    ..
+                }
+            )
+    )
 }
 
 /// Pull a cross join with an at-most-one-row scalar relation above a grouped `Aggregate`.
@@ -100,7 +171,8 @@ fn collect_cte_defs(plan: &LogicalPlan, out: &mut HashMap<u64, LogicalPlan>) {
 /// dimension joins directly to eager partial aggregation.
 fn pull_scalar_cross_above_aggregate(
     plan: &LogicalPlan,
-    ctes: &HashMap<u64, LogicalPlan>,
+    memo: &mut PlanMemo,
+    scope: ScopeId,
 ) -> Option<LogicalPlan> {
     let LogicalPlan::Aggregate {
         default_groups,
@@ -126,9 +198,9 @@ fn pull_scalar_cross_above_aggregate(
     else {
         return None;
     };
-    let left_props = goose_ir::properties::LogicalProperties::with_ctes(left, ctes);
+    let left_props = memo.properties(left, scope);
+    let right_props = memo.properties(right, scope);
     let left_one = left_props.max_rows.is_some_and(|n| n <= 1);
-    let right_props = goose_ir::properties::LogicalProperties::with_ctes(right, ctes);
     let right_one = right_props.max_rows.is_some_and(|n| n <= 1);
     if left_one == right_one {
         return None;
@@ -209,6 +281,11 @@ fn pull_scalar_cross_above_aggregate(
         }
     }
 
+    let main_infallible = if right_one {
+        left_props.infallible
+    } else {
+        right_props.infallible
+    };
     if (if right_one {
         right_props.min_rows
     } else {
@@ -216,7 +293,7 @@ fn pull_scalar_cross_above_aggregate(
     }) == 0
         && !(group_exprs.iter().all(Expr::is_infallible)
             && main_aggrs.iter().all(Expr::is_infallible)
-            && goose_ir::properties::evaluation_is_infallible(main, ctes))
+            && main_infallible)
     {
         return None;
     }

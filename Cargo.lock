@@ -1755,6 +1755,7 @@ name = "goose-test-utils"
 version = "0.1.0"
 dependencies = [
  "exn",
+ "fastant",
  "goose-dataframe",
  "goose-exec",
  "goose-function",

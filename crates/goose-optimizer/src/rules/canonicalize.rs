@@ -34,6 +34,7 @@
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use goose_function::FuncRegistry;
 use goose_ir::BinaryOp;
@@ -50,6 +51,8 @@ use goose_ir::Transformed;
 use goose_ir::UnaryOp;
 use goose_ir::binary;
 use goose_ir::lit;
+use goose_ir::memo::PlanMemo;
+use goose_ir::memo::ScopeId;
 use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::NumericBound;
 use goose_ir::properties::SchemaSlotIndex;
@@ -65,6 +68,7 @@ use super::bindings::scan_schema;
 use super::bindings::slot;
 use super::bindings::total;
 use crate::OptimizerRule;
+use crate::SUBTREE_CANONICALIZE;
 
 /// Canonicalizes scalar expressions and logical plan shapes into a deterministic
 /// normal form while strictly preserving error, overflow, float, and three-valued
@@ -78,8 +82,28 @@ impl OptimizerRule for Canonicalize {
 
     fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), IrError> {
         let res = rewrite_with_properties(plan, &mut |node, children| {
-            canonicalize_plan_node(node, children)
+            let child_refs: Vec<&LogicalProperties> = children.iter().collect();
+            canonicalize_plan_node(node, &child_refs, None, ScopeId::EMPTY)
         })?;
+        Ok((res.data, res.transformed))
+    }
+
+    fn optimize_with_memo(
+        &self,
+        plan: LogicalPlan,
+        _stats: Option<&dyn goose_ir::StatisticsProvider>,
+        memo: &mut PlanMemo,
+    ) -> Result<(LogicalPlan, bool), IrError> {
+        let (res, _, _) = memo.rewrite_with_properties(
+            plan,
+            ScopeId::EMPTY,
+            Some(SUBTREE_CANONICALIZE),
+            &mut |node, children, memo, scope| {
+                let child_refs: Vec<&LogicalProperties> =
+                    children.iter().map(Arc::as_ref).collect();
+                canonicalize_plan_node(node, &child_refs, Some(memo), scope)
+            },
+        )?;
         Ok((res.data, res.transformed))
     }
 }
@@ -99,9 +123,44 @@ pub(crate) fn node_expr_schema(plan: &LogicalPlan) -> Schema {
     }
 }
 
+fn node_expr_schema_cow<'c>(
+    plan: &LogicalPlan,
+    children: &'c [&LogicalProperties],
+) -> std::borrow::Cow<'c, Schema> {
+    match plan {
+        LogicalPlan::TableScan(spec) => std::borrow::Cow::Owned(scan_schema(spec)),
+        LogicalPlan::Join { left, right, .. } => {
+            let ls = children
+                .first()
+                .and_then(|p| p.schema.as_deref())
+                .map(std::borrow::Cow::Borrowed)
+                .unwrap_or_else(|| std::borrow::Cow::Owned(left.schema()));
+            let rs = children
+                .get(1)
+                .and_then(|p| p.schema.as_deref())
+                .map(std::borrow::Cow::Borrowed)
+                .unwrap_or_else(|| std::borrow::Cow::Owned(right.schema()));
+            std::borrow::Cow::Owned(ls.merge(&rs))
+        }
+        LogicalPlan::Filter { input, .. }
+        | LogicalPlan::Project { input, .. }
+        | LogicalPlan::Aggregate { input, .. }
+        | LogicalPlan::Window { input, .. }
+        | LogicalPlan::Sort { input, .. }
+        | LogicalPlan::Unnest { input, .. } => children
+            .first()
+            .and_then(|p| p.schema.as_deref())
+            .map(std::borrow::Cow::Borrowed)
+            .unwrap_or_else(|| std::borrow::Cow::Owned(input.schema())),
+        _ => std::borrow::Cow::Owned(plan.schema()),
+    }
+}
+
 fn canonicalize_plan_node(
     mut node: LogicalPlan,
-    children: &[LogicalProperties],
+    children: &[&LogicalProperties],
+    memo: Option<&mut PlanMemo>,
+    scope: ScopeId,
 ) -> Result<Transformed<LogicalPlan>, IrError> {
     let mut changed = false;
 
@@ -113,8 +172,8 @@ fn canonicalize_plan_node(
             | LogicalPlan::Union { .. }
             | LogicalPlan::Values { .. }
     ) {
-        let schema = node_expr_schema(&node);
-        let child_props = (children.len() == 1).then(|| &children[0]);
+        let schema = node_expr_schema_cow(&node, children);
+        let child_props = (children.len() == 1).then(|| children[0]);
         let col_bounds = |col_slot: usize| -> Option<NumericBound> {
             child_props?.domain(col_slot)?.to_numeric_bound()
         };
@@ -142,8 +201,15 @@ fn canonicalize_plan_node(
             {
                 let inner_plan = inner.take();
                 let combined = prior.take().and(predicate.take());
-                let inner_schema = inner_plan.schema();
-                let inner_props = LogicalProperties::derive(&inner_plan);
+                let inner_props = match memo {
+                    Some(memo) => memo.properties(&inner_plan, scope),
+                    None => Arc::new(LogicalProperties::derive(&inner_plan)),
+                };
+                let inner_schema = inner_props
+                    .schema
+                    .as_deref()
+                    .map(std::borrow::Cow::Borrowed)
+                    .unwrap_or_else(|| inner_plan.schema_ref());
                 let col_bounds = |col_slot: usize| -> Option<NumericBound> {
                     inner_props.domain(col_slot)?.to_numeric_bound()
                 };

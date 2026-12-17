@@ -44,6 +44,7 @@ pub use goose_common::task_path;
 pub use goose_common::tenant;
 pub use goose_common::timeline;
 pub use goose_common::wfq;
+pub mod memo;
 mod partition;
 pub use partition::PartitionConfig;
 pub use partition::PartitionTransform;

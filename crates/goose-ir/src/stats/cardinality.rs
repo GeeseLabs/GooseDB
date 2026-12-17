@@ -624,7 +624,7 @@ pub fn join_rows_with_split(
         _ => unreachable!("join row estimate requires a join"),
     }
 }
-type CteEstimates<'a> = HashMap<u64, (RowEstimate, Option<&'a LogicalPlan>)>;
+pub(crate) type CteEstimates<'a> = HashMap<u64, (RowEstimate, Option<&'a LogicalPlan>)>;
 
 fn cte_definitions<'a>(ctes: &CteEstimates<'a>) -> HashMap<u64, &'a LogicalPlan> {
     ctes.iter()
@@ -689,6 +689,15 @@ pub fn profile_cardinalities<'a>(
         rows,
         tree: std::marker::PhantomData,
     }
+}
+
+pub(crate) fn estimate_node_with<'a>(
+    plan: &'a LogicalPlan,
+    stats: Option<&dyn StatisticsProvider>,
+    ctes: &CteEstimates<'a>,
+    assess: &mut impl FnMut(&'a LogicalPlan, &CteEstimates<'a>) -> RowEstimate,
+) -> RowEstimate {
+    estimate_node(plan, stats, ctes, assess)
 }
 
 fn estimate_node<'a>(
