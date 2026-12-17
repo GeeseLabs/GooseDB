@@ -877,14 +877,23 @@ fn physical_plan_eq_deep(a: &LogicalPlan, b: &LogicalPlan) -> bool {
         (CteRef { id: ia, schema: sa }, CteRef { id: ib, schema: sb }) => {
             ia == ib && physical_schema_eq(sa, sb)
         }
-        (WithCtes { ctes: ca, body: ba }, WithCtes { ctes: cb, body: bb }) => {
+        (
+            WithCtes {
+                ctes: ca,
+                body: body_a,
+            },
+            WithCtes {
+                ctes: cb,
+                body: body_b,
+            },
+        ) => {
             ca.len() == cb.len()
                 && ca.iter().zip(cb).all(|(x, y)| {
                     x.id == y.id
                         && x.materialized == y.materialized
                         && physical_plan_eq_deep(&x.plan, &y.plan)
                 })
-                && physical_plan_eq_deep(ba, bb)
+                && physical_plan_eq_deep(body_a, body_b)
         }
         (
             Filter {
