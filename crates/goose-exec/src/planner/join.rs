@@ -57,7 +57,7 @@ impl PhysicalPlanner<'_> {
         // stream before the exchange, unless the join keys and time rule out ties.
         let mut build = if workers > 1 && !unique_build() {
             PhysicalPlan::OrderedProducer {
-                input: Box::new(engine.plan_single_worker_subtree(right)?),
+                input: Box::new(engine.plan_single_worker_subtree_in_scope(right)?),
             }
         } else {
             engine.plan_node_in_scope(right, scope, cte_env)?
@@ -117,10 +117,7 @@ impl PhysicalPlanner<'_> {
         scope: goose_ir::memo::ScopeId,
         cte_env: search::CteEnvId,
     ) -> exn::Result<(PhysicalPlan, PhysicalCost), ExecError> {
-        if let LogicalPlan::CteRef { id, .. } = logical
-            && workers > 1
-            && engine.is_broadcast_cte(cte_env, *id)
-        {
+        if workers > 1 && is_broadcast_cte_subtree(logical, engine, cte_env) {
             return engine.with_preference_benefit(None, |engine| {
                 let w = engine.plan_broadcast_join_winner(logical, scope, cte_env)?;
                 Ok(((*w.plan).clone(), w.cost))
@@ -409,11 +406,9 @@ impl PhysicalPlanner<'_> {
             } else {
                 !has_int64_float_logical || logical_float_hash.is_some()
             };
-        let right_already_broadcast = !matches!(eff_join_type, JoinType::Right | JoinType::Full)
-            && matches!(
-                right,
-                LogicalPlan::CteRef { id, .. } if engine.is_broadcast_cte(cte_env, *id)
-            );
+        let right_already_broadcast =
+            !crate::operators::hash_join::emits_build_after_probe(eff_join_type)
+                && is_broadcast_cte_subtree(right, engine, cte_env);
         let forced =
             if right_already_broadcast || (eff_join_type == JoinType::LeftMarkIn && !can_hash) {
                 Some(size::Strategy::BroadcastRight)
@@ -1058,6 +1053,22 @@ impl PhysicalPlanner<'_> {
 }
 
 type JoinKeyExtraction = (Vec<(Expr, Expr)>, Option<Expr>, Vec<bool>);
+
+fn is_broadcast_cte_subtree(
+    mut plan: &LogicalPlan,
+    engine: &search::PhysicalSearchEngine<'_, '_>,
+    cte_env: search::CteEnvId,
+) -> bool {
+    loop {
+        match plan {
+            LogicalPlan::CteRef { id, .. } => return engine.is_broadcast_cte(cte_env, *id),
+            LogicalPlan::Filter { input, .. } | LogicalPlan::Project { input, .. } => {
+                plan = input;
+            }
+            _ => return false,
+        }
+    }
+}
 
 fn extract_null_join_keys(
     original: &[(Expr, Expr)],

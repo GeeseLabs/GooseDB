@@ -276,6 +276,7 @@ impl PhysicalPlanner<'_> {
         })?;
         let inp_cost = inp_w.cost;
         let mut inp = (*inp_w.plan).clone();
+        let rollup_cte_id = engine.alloc_synthetic_cte_id();
         let sizes = engine.sizer_mut();
         let partial_exch_est = if num_workers > 1 {
             sizes.partial_agg_exchange_bytes(input, group_exprs, aggr_exprs, num_workers)
@@ -455,6 +456,7 @@ impl PhysicalPlanner<'_> {
                                 default_groups,
                                 schema,
                                 num_workers,
+                                rollup_cte_id,
                                 sizes,
                             ) {
                                 RollupSplit::Split(split_plan) => {
@@ -472,6 +474,7 @@ impl PhysicalPlanner<'_> {
                         default_groups,
                         schema,
                         num_workers,
+                        rollup_cte_id,
                         sizes,
                     ) {
                         RollupSplit::Split(split_plan) => {
@@ -1616,6 +1619,10 @@ fn try_build_pruned_distributed_rollup(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Split distributed rollup needs logical/physical inputs, worker count, fresh CTE id, and sizer"
+)]
 fn try_split_distributed_rollup(
     stream: PhysicalPlan,
     logical_input: &LogicalPlan,
@@ -1623,6 +1630,7 @@ fn try_split_distributed_rollup(
     default_groups: &[Vec<ScalarValue>],
     schema: &Schema,
     num_workers: usize,
+    cte_id: u64,
     sizes: &size::PlanSizer,
 ) -> RollupSplit {
     let Some((p, split_at, positions)) = choose_rollup_split_prefix(
@@ -1663,7 +1671,6 @@ fn try_split_distributed_rollup(
     let upper_sets = projections.split_off(split_at);
     let lower_sets = projections;
     let cte_schema = partial_level0.schema();
-    let cte_id = 0u64;
     let cte_ref_lower = PhysicalPlan::CteRef {
         id: cte_id,
         schema: cte_schema.clone(),

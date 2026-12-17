@@ -386,6 +386,10 @@ fn align_single_join_inputs(
     match plan {
         P::OrderedProducer { .. } => Readers::Single,
         P::ExchangeSource { exchange_id, .. } => Readers::source(*exchange_id, singles, replicas),
+        P::CteRef {
+            partitioning: Some(part),
+            ..
+        } => Readers::partition(part),
         P::Exchange {
             partitioning,
             input,

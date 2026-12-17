@@ -1015,3 +1015,712 @@ fn aggregate_recognizes_equivalence_colocation_for_single_phase_zero_shuffle() {
     rows_4w.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
     assert_eq!(rows_4w, rows_1w);
 }
+
+#[test]
+fn cte_coordinate_search_pre_partitions_unfiltered_shared_hash_consumers_and_traces() {
+    let n = 600i64;
+    let (base_schema, base_src) = mem_table(
+        "base",
+        &["k", "v"],
+        vec![(0..n).map(|i| i % 150).collect(), (0..n).collect()],
+    );
+    let (a_schema, a_src) = mem_table(
+        "a",
+        &["ak", "av"],
+        vec![(0..150).collect(), (0..150).collect()],
+    );
+    let (b_schema, b_src) = mem_table(
+        "b",
+        &["bk", "bv"],
+        vec![(0..150).collect(), (0..150).collect()],
+    );
+    let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([
+        ("base".into(), base_src),
+        ("a".into(), a_src),
+        ("b".into(), b_src),
+    ]);
+
+    let c_schema1 = Schema::new(vec![
+        Field::new("k", DataType::Int64, false).with_id(next_column_id()),
+        Field::new("v", DataType::Int64, false).with_id(next_column_id()),
+    ]);
+    let c_schema2 = Schema::new(vec![
+        Field::new("k", DataType::Int64, false).with_id(next_column_id()),
+        Field::new("v", DataType::Int64, false).with_id(next_column_id()),
+    ]);
+    let a_k = a_schema.field(0).clone();
+    let b_k = b_schema.field(0).clone();
+    let j1_schema = c_schema1.merge(&a_schema);
+    let j2_schema = c_schema2.merge(&b_schema);
+    let out_schema = Schema::new(vec![
+        bound_field("k", DataType::Int64).0,
+        bound_field("v", DataType::Int64).0,
+    ]);
+
+    let j1 = LogicalPlan::Project {
+        input: Box::new(LogicalPlan::Join {
+            left: Box::new(LogicalPlan::CteRef {
+                id: 1,
+                schema: c_schema1.clone(),
+            }),
+            right: Box::new(LogicalPlan::TableScan(TableScanSpec::new("a", a_schema))),
+            kind: goose_ir::JoinKind::Regular(goose_ir::JoinType::Inner),
+            condition: Some(binary(
+                col_ref(c_schema1.field(0)),
+                BinaryOp::Eq,
+                col_ref(&a_k),
+            )),
+            schema: j1_schema,
+        }),
+        exprs: vec![col_ref(c_schema1.field(0)), col_ref(c_schema1.field(1))],
+        schema: out_schema.clone(),
+    };
+    let j2 = LogicalPlan::Project {
+        input: Box::new(LogicalPlan::Join {
+            left: Box::new(LogicalPlan::CteRef {
+                id: 1,
+                schema: c_schema2.clone(),
+            }),
+            right: Box::new(LogicalPlan::TableScan(TableScanSpec::new("b", b_schema))),
+            kind: goose_ir::JoinKind::Regular(goose_ir::JoinType::Inner),
+            condition: Some(binary(
+                col_ref(c_schema2.field(0)),
+                BinaryOp::Eq,
+                col_ref(&b_k),
+            )),
+            schema: j2_schema,
+        }),
+        exprs: vec![col_ref(c_schema2.field(0)), col_ref(c_schema2.field(1))],
+        schema: out_schema.clone(),
+    };
+
+    let logical = bind_test_plan(LogicalPlan::WithCtes {
+        ctes: vec![goose_ir::CteDef {
+            id: 1,
+            plan: LogicalPlan::TableScan(TableScanSpec::new("base", base_schema)),
+            materialized: true,
+        }],
+        body: Box::new(LogicalPlan::Union {
+            inputs: vec![j1, j2],
+            schema: out_schema,
+        }),
+    });
+
+    let cfg_1w = ExecutionConfig::default();
+    let mut cfg_4w = ExecutionConfig::default()
+        .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 4 });
+    cfg_4w.broadcast_threshold_bytes = 0;
+
+    let plan_1w = PhysicalPlanner::new(&cfg_1w, &catalog)
+        .plan_for_workers(&logical, 1)
+        .unwrap();
+    let (plan_4w, trace_4w) = PhysicalPlanner::new(&cfg_4w, &catalog)
+        .plan_with_trace(&logical, 4)
+        .unwrap();
+    let tree = plan_4w.display_tree();
+    let trace_text = trace_4w.to_string();
+    assert!(
+        trace_text.contains("Cte#1(Natural)") && trace_text.contains("Cte#1(Hash(k))"),
+        "expected both Natural and Hash(k) CTE candidates in trace:\n{trace_text}"
+    );
+    let PhysicalPlan::WithCtes { ctes, .. } = &plan_4w else {
+        panic!("expected WithCtes:\n{tree}");
+    };
+    assert!(
+        matches!(
+            ctes[0].plan,
+            PhysicalPlan::Exchange {
+                partitioning: goose_ir::Partitioning::Hash(_, 4),
+                ..
+            }
+        ),
+        "expected CTE 1 pre-partitioned by Hash(k, 4):\n{tree}"
+    );
+    plan_4w.verify_for_workers(4).unwrap();
+
+    let mut rows_1w = collect_rows(&Coordinator::execute(&plan_1w, &cfg_1w, &catalog).unwrap().0);
+    let mut rows_4w = collect_rows(&Coordinator::execute(&plan_4w, &cfg_4w, &catalog).unwrap().0);
+    rows_1w.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+    rows_4w.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+    assert_eq!(rows_4w, rows_1w);
+}
+
+#[test]
+fn cte_coordinate_search_prefers_materialize_then_shuffle_for_selective_consumers() {
+    let n = 800i64;
+    let (base_schema, base_src) = mem_table(
+        "base",
+        &["k", "flag", "v"],
+        vec![
+            (0..n).map(|i| i % 200).collect(),
+            (0..n).map(|i| i % 40).collect(),
+            (0..n).collect(),
+        ],
+    );
+    let (a_schema, a_src) = mem_table("a", &["ak"], vec![(0..200).collect()]);
+    let (b_schema, b_src) = mem_table("b", &["bk"], vec![(0..200).collect()]);
+    let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([
+        ("base".into(), base_src),
+        ("a".into(), a_src),
+        ("b".into(), b_src),
+    ]);
+
+    let c_schema1 = Schema::new(vec![
+        Field::new("k", DataType::Int64, false).with_id(next_column_id()),
+        Field::new("flag", DataType::Int64, false).with_id(next_column_id()),
+        Field::new("v", DataType::Int64, false).with_id(next_column_id()),
+    ]);
+    let c_schema2 = Schema::new(vec![
+        Field::new("k", DataType::Int64, false).with_id(next_column_id()),
+        Field::new("flag", DataType::Int64, false).with_id(next_column_id()),
+        Field::new("v", DataType::Int64, false).with_id(next_column_id()),
+    ]);
+    let a_k = a_schema.field(0).clone();
+    let b_k = b_schema.field(0).clone();
+    let j1_schema = c_schema1.merge(&a_schema);
+    let j2_schema = c_schema2.merge(&b_schema);
+    let out_schema = Schema::new(vec![
+        bound_field("k", DataType::Int64).0,
+        bound_field("v", DataType::Int64).0,
+    ]);
+
+    let j1 = LogicalPlan::Project {
+        input: Box::new(LogicalPlan::Join {
+            left: Box::new(LogicalPlan::Filter {
+                input: Box::new(LogicalPlan::CteRef {
+                    id: 1,
+                    schema: c_schema1.clone(),
+                }),
+                predicate: binary(
+                    col_ref(c_schema1.field(1)),
+                    BinaryOp::Eq,
+                    goose_ir::lit(goose_ir::ScalarValue::Int64(1)),
+                ),
+            }),
+            right: Box::new(LogicalPlan::TableScan(TableScanSpec::new("a", a_schema))),
+            kind: goose_ir::JoinKind::Regular(goose_ir::JoinType::Inner),
+            condition: Some(binary(
+                col_ref(c_schema1.field(0)),
+                BinaryOp::Eq,
+                col_ref(&a_k),
+            )),
+            schema: j1_schema,
+        }),
+        exprs: vec![col_ref(c_schema1.field(0)), col_ref(c_schema1.field(2))],
+        schema: out_schema.clone(),
+    };
+    let j2 = LogicalPlan::Project {
+        input: Box::new(LogicalPlan::Join {
+            left: Box::new(LogicalPlan::Filter {
+                input: Box::new(LogicalPlan::CteRef {
+                    id: 1,
+                    schema: c_schema2.clone(),
+                }),
+                predicate: binary(
+                    col_ref(c_schema2.field(1)),
+                    BinaryOp::Eq,
+                    goose_ir::lit(goose_ir::ScalarValue::Int64(2)),
+                ),
+            }),
+            right: Box::new(LogicalPlan::TableScan(TableScanSpec::new("b", b_schema))),
+            kind: goose_ir::JoinKind::Regular(goose_ir::JoinType::Inner),
+            condition: Some(binary(
+                col_ref(c_schema2.field(0)),
+                BinaryOp::Eq,
+                col_ref(&b_k),
+            )),
+            schema: j2_schema,
+        }),
+        exprs: vec![col_ref(c_schema2.field(0)), col_ref(c_schema2.field(2))],
+        schema: out_schema.clone(),
+    };
+
+    let logical = bind_test_plan(LogicalPlan::WithCtes {
+        ctes: vec![goose_ir::CteDef {
+            id: 1,
+            plan: LogicalPlan::TableScan(TableScanSpec::new("base", base_schema)),
+            materialized: true,
+        }],
+        body: Box::new(LogicalPlan::Union {
+            inputs: vec![j1, j2],
+            schema: out_schema,
+        }),
+    });
+
+    let cfg_1w = ExecutionConfig::default();
+    let mut cfg_4w = ExecutionConfig::default()
+        .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 4 });
+    cfg_4w.broadcast_threshold_bytes = 0;
+
+    let plan_1w = PhysicalPlanner::new(&cfg_1w, &catalog)
+        .plan_for_workers(&logical, 1)
+        .unwrap();
+    let plan_4w = PhysicalPlanner::new(&cfg_4w, &catalog)
+        .plan_for_workers(&logical, 4)
+        .unwrap();
+    let tree = plan_4w.display_tree();
+    let PhysicalPlan::WithCtes { ctes, .. } = &plan_4w else {
+        panic!("expected WithCtes:\n{tree}");
+    };
+    assert!(
+        !matches!(ctes[0].plan, PhysicalPlan::Exchange { .. }),
+        "selective consumers should prefer materialize-then-filter-then-shuffle (Natural) over pre-partitioning full CTE:\n{tree}"
+    );
+    plan_4w.verify_for_workers(4).unwrap();
+
+    let mut rows_1w = collect_rows(&Coordinator::execute(&plan_1w, &cfg_1w, &catalog).unwrap().0);
+    let mut rows_4w = collect_rows(&Coordinator::execute(&plan_4w, &cfg_4w, &catalog).unwrap().0);
+    rows_1w.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+    rows_4w.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+    assert_eq!(rows_4w, rows_1w);
+}
+
+#[test]
+fn cte_coordinate_search_shares_broadcast_through_project_and_guards_non_broadcast_consumer() {
+    let (dim_schema, dim_src) = mem_table(
+        "dim",
+        &["dk", "dv"],
+        vec![(0..20).collect(), (0..20).collect()],
+    );
+    let (f1_schema, f1_src) = mem_table(
+        "f1",
+        &["k1", "v1"],
+        vec![(0..400).map(|i| i % 20).collect(), (0..400).collect()],
+    );
+    let (f2_schema, f2_src) = mem_table(
+        "f2",
+        &["k2", "v2"],
+        vec![(0..400).map(|i| i % 20).collect(), (0..400).collect()],
+    );
+    let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([
+        ("dim".into(), dim_src),
+        ("f1".into(), f1_src),
+        ("f2".into(), f2_src),
+    ]);
+
+    // Case 1: Three consumers are Project(CteRef 1) on join right builds -> shared Broadcast CTE
+    // strictly beats 3 individual post-Project broadcasts (even when Project drops 1 of 2 cols).
+    let c1_schema = Schema::new(vec![
+        bound_field("dk", DataType::Int64).0,
+        bound_field("dv", DataType::Int64).0,
+    ]);
+    let c2_schema = Schema::new(vec![
+        bound_field("dk", DataType::Int64).0,
+        bound_field("dv", DataType::Int64).0,
+    ]);
+    let c3_schema = Schema::new(vec![
+        bound_field("dk", DataType::Int64).0,
+        bound_field("dv", DataType::Int64).0,
+    ]);
+    let p1_schema = Schema::new(vec![bound_field("pk1", DataType::Int64).0]);
+    let p2_schema = Schema::new(vec![bound_field("pk2", DataType::Int64).0]);
+    let p3_schema = Schema::new(vec![bound_field("pk3", DataType::Int64).0]);
+    let p1 = LogicalPlan::Project {
+        input: Box::new(LogicalPlan::CteRef {
+            id: 1,
+            schema: c1_schema.clone(),
+        }),
+        exprs: vec![col_ref(c1_schema.field(0))],
+        schema: p1_schema.clone(),
+    };
+    let p2 = LogicalPlan::Project {
+        input: Box::new(LogicalPlan::CteRef {
+            id: 1,
+            schema: c2_schema.clone(),
+        }),
+        exprs: vec![col_ref(c2_schema.field(0))],
+        schema: p2_schema.clone(),
+    };
+    let p3 = LogicalPlan::Project {
+        input: Box::new(LogicalPlan::CteRef {
+            id: 1,
+            schema: c3_schema.clone(),
+        }),
+        exprs: vec![col_ref(c3_schema.field(0))],
+        schema: p3_schema.clone(),
+    };
+    let out_schema = Schema::new(vec![
+        bound_field("k", DataType::Int64).0,
+        bound_field("v", DataType::Int64).0,
+    ]);
+    let j1_schema = f1_schema.merge(&p1_schema);
+    let j2_schema = f2_schema.merge(&p2_schema);
+    let j3_schema = f1_schema.merge(&p3_schema);
+
+    let bcast_logical = bind_test_plan(LogicalPlan::WithCtes {
+        ctes: vec![goose_ir::CteDef {
+            id: 1,
+            plan: LogicalPlan::TableScan(TableScanSpec::new("dim", dim_schema.clone())),
+            materialized: true,
+        }],
+        body: Box::new(LogicalPlan::Union {
+            inputs: vec![
+                LogicalPlan::Project {
+                    input: Box::new(LogicalPlan::Join {
+                        left: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
+                            "f1",
+                            f1_schema.clone(),
+                        ))),
+                        right: Box::new(p1),
+                        kind: goose_ir::JoinKind::Regular(goose_ir::JoinType::Inner),
+                        condition: Some(binary(
+                            col_ref(f1_schema.field(0)),
+                            BinaryOp::Eq,
+                            col_ref(p1_schema.field(0)),
+                        )),
+                        schema: j1_schema,
+                    }),
+                    exprs: vec![col_ref(f1_schema.field(0)), col_ref(f1_schema.field(1))],
+                    schema: out_schema.clone(),
+                },
+                LogicalPlan::Project {
+                    input: Box::new(LogicalPlan::Join {
+                        left: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
+                            "f2",
+                            f2_schema.clone(),
+                        ))),
+                        right: Box::new(p2),
+                        kind: goose_ir::JoinKind::Regular(goose_ir::JoinType::Inner),
+                        condition: Some(binary(
+                            col_ref(f2_schema.field(0)),
+                            BinaryOp::Eq,
+                            col_ref(p2_schema.field(0)),
+                        )),
+                        schema: j2_schema,
+                    }),
+                    exprs: vec![col_ref(f2_schema.field(0)), col_ref(f2_schema.field(1))],
+                    schema: out_schema.clone(),
+                },
+                LogicalPlan::Project {
+                    input: Box::new(LogicalPlan::Join {
+                        left: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
+                            "f1",
+                            f1_schema.clone(),
+                        ))),
+                        right: Box::new(p3),
+                        kind: goose_ir::JoinKind::Regular(goose_ir::JoinType::Inner),
+                        condition: Some(binary(
+                            col_ref(f1_schema.field(0)),
+                            BinaryOp::Eq,
+                            col_ref(p3_schema.field(0)),
+                        )),
+                        schema: j3_schema,
+                    }),
+                    exprs: vec![col_ref(f1_schema.field(0)), col_ref(f1_schema.field(1))],
+                    schema: out_schema.clone(),
+                },
+            ],
+            schema: out_schema.clone(),
+        }),
+    });
+
+    let cfg_1w = ExecutionConfig::default();
+    let cfg_4w = ExecutionConfig::default()
+        .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 4 });
+    let plan_1w = PhysicalPlanner::new(&cfg_1w, &catalog)
+        .plan_for_workers(&bcast_logical, 1)
+        .unwrap();
+    let plan_4w = PhysicalPlanner::new(&cfg_4w, &catalog)
+        .plan_for_workers(&bcast_logical, 4)
+        .unwrap();
+    let tree = plan_4w.display_tree();
+    let PhysicalPlan::WithCtes { ctes, body } = &plan_4w else {
+        panic!("expected WithCtes:\n{tree}");
+    };
+    assert!(
+        matches!(
+            ctes[0].plan,
+            PhysicalPlan::Exchange {
+                partitioning: goose_ir::Partitioning::Broadcast,
+                ..
+            }
+        ),
+        "expected shared Broadcast CTE reused through ProjectExec:\n{tree}"
+    );
+    assert_eq!(
+        body.display_tree().matches("Broadcast").count(),
+        0,
+        "consumers should reuse pre-broadcast CTE with zero extra Broadcast exchanges:\n{tree}"
+    );
+    plan_4w.verify_for_workers(4).unwrap();
+
+    let mut rows_1w = collect_rows(&Coordinator::execute(&plan_1w, &cfg_1w, &catalog).unwrap().0);
+    let mut rows_4w = collect_rows(&Coordinator::execute(&plan_4w, &cfg_4w, &catalog).unwrap().0);
+    rows_1w.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+    rows_4w.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+    assert_eq!(rows_4w, rows_1w);
+
+    // Case 2: Self-join (one probe ref, one build ref) MUST NOT pre-broadcast the CTE.
+    let s1 = Schema::new(vec![
+        bound_field("sk1", DataType::Int64).0,
+        bound_field("sv1", DataType::Int64).0,
+    ]);
+    let s2 = Schema::new(vec![
+        bound_field("sk2", DataType::Int64).0,
+        bound_field("sv2", DataType::Int64).0,
+    ]);
+    let sj_schema = s1.merge(&s2);
+    let mixed_logical = bind_test_plan(LogicalPlan::WithCtes {
+        ctes: vec![goose_ir::CteDef {
+            id: 1,
+            plan: LogicalPlan::TableScan(TableScanSpec::new("dim", dim_schema)),
+            materialized: true,
+        }],
+        body: Box::new(LogicalPlan::Join {
+            left: Box::new(LogicalPlan::CteRef {
+                id: 1,
+                schema: s1.clone(),
+            }),
+            right: Box::new(LogicalPlan::CteRef {
+                id: 1,
+                schema: s2.clone(),
+            }),
+            kind: goose_ir::JoinKind::Regular(goose_ir::JoinType::Inner),
+            condition: Some(binary(
+                col_ref(s1.field(0)),
+                BinaryOp::Eq,
+                col_ref(s2.field(0)),
+            )),
+            schema: sj_schema,
+        }),
+    });
+    let m1 = PhysicalPlanner::new(&cfg_1w, &catalog)
+        .plan_for_workers(&mixed_logical, 1)
+        .unwrap();
+    let m4 = PhysicalPlanner::new(&cfg_4w, &catalog)
+        .plan_for_workers(&mixed_logical, 4)
+        .unwrap();
+    let m4_tree = m4.display_tree();
+    let PhysicalPlan::WithCtes { ctes, .. } = &m4 else {
+        panic!("expected WithCtes:\n{m4_tree}");
+    };
+    assert!(
+        !matches!(
+            ctes[0].plan,
+            PhysicalPlan::Exchange {
+                partitioning: goose_ir::Partitioning::Broadcast,
+                ..
+            }
+        ),
+        "mixed probe+build CTE must never be pre-broadcast:\n{m4_tree}"
+    );
+    m4.verify_for_workers(4).unwrap();
+
+    let mut mr1 = collect_rows(&Coordinator::execute(&m1, &cfg_1w, &catalog).unwrap().0);
+    let mut mr4 = collect_rows(&Coordinator::execute(&m4, &cfg_4w, &catalog).unwrap().0);
+    mr1.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+    mr4.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+    assert_eq!(mr4, mr1);
+}
+
+#[test]
+fn asof_cte_isolation_keeps_sibling_cte_and_outer_query_distributed() {
+    // `quotes` has duplicate (sym, ts) ties so ASOF build is non-unique and requires
+    // `OrderedProducer`. `trades` is a sibling CTE used in a regular distributed join.
+    // Fine-grained isolation must keep the outer `WithCtes` and sibling CTE distributed.
+    let (quotes_schema, quotes_src) = mem_table(
+        "quotes",
+        &["q_sym", "q_ts", "px"],
+        vec![
+            vec![1, 1, 1, 2, 2],
+            vec![10, 10, 20, 10, 15],
+            vec![100, 105, 110, 200, 210],
+        ],
+    );
+    let (trades_schema, trades_src) = mem_table(
+        "trades",
+        &["t_sym", "t_ts", "qty"],
+        vec![vec![1, 1, 2, 2], vec![12, 25, 11, 20], vec![5, 10, 3, 7]],
+    );
+    let (extra_schema, extra_src) = mem_table(
+        "extra",
+        &["e_sym", "tag"],
+        vec![vec![1, 2], vec![1000, 2000]],
+    );
+    let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([
+        ("quotes".into(), quotes_src),
+        ("trades".into(), trades_src),
+        ("extra".into(), extra_src),
+    ]);
+
+    let q_ref_schema = Schema::new(vec![
+        bound_field("rq_sym", DataType::Int64).0,
+        bound_field("rq_ts", DataType::Int64).0,
+        bound_field("rpx", DataType::Int64).0,
+    ]);
+    let t_ref_schema = Schema::new(vec![
+        bound_field("rt_sym", DataType::Int64).0,
+        bound_field("rt_ts", DataType::Int64).0,
+        bound_field("rqty", DataType::Int64).0,
+    ]);
+    let left_join_schema = t_ref_schema.merge(&extra_schema);
+    let asof_schema = left_join_schema.merge(&q_ref_schema);
+
+    let probe = LogicalPlan::Join {
+        left: Box::new(LogicalPlan::CteRef {
+            id: 2,
+            schema: t_ref_schema.clone(),
+        }),
+        right: Box::new(LogicalPlan::TableScan(TableScanSpec::new(
+            "extra",
+            extra_schema.clone(),
+        ))),
+        kind: goose_ir::JoinKind::Regular(goose_ir::JoinType::Inner),
+        condition: Some(binary(
+            col_ref(t_ref_schema.field(0)),
+            BinaryOp::Eq,
+            col_ref(extra_schema.field(0)),
+        )),
+        schema: left_join_schema,
+    };
+
+    let logical = bind_test_plan(LogicalPlan::WithCtes {
+        ctes: vec![
+            goose_ir::CteDef {
+                id: 1,
+                plan: LogicalPlan::TableScan(TableScanSpec::new("quotes", quotes_schema)),
+                materialized: true,
+            },
+            goose_ir::CteDef {
+                id: 2,
+                plan: LogicalPlan::TableScan(TableScanSpec::new("trades", trades_schema)),
+                materialized: true,
+            },
+        ],
+        body: Box::new(LogicalPlan::Join {
+            left: Box::new(probe),
+            right: Box::new(LogicalPlan::CteRef {
+                id: 1,
+                schema: q_ref_schema.clone(),
+            }),
+            kind: goose_ir::JoinKind::Asof(Box::new(goose_ir::AsofJoinSpec {
+                join_type: goose_ir::AsofJoinType::Inner,
+                left_time: col_ref(t_ref_schema.field(1)),
+                right_time: col_ref(q_ref_schema.field(1)),
+                match_op: goose_ir::AsofMatchOp::GtEq,
+            })),
+            condition: Some(binary(
+                col_ref(t_ref_schema.field(0)),
+                BinaryOp::Eq,
+                col_ref(q_ref_schema.field(0)),
+            )),
+            schema: asof_schema,
+        }),
+    });
+
+    let cfg_1w = ExecutionConfig::default();
+    let cfg_4w = ExecutionConfig::default()
+        .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 4 });
+    let plan_1w = PhysicalPlanner::new(&cfg_1w, &catalog)
+        .plan_for_workers(&logical, 1)
+        .unwrap();
+    let plan_4w = PhysicalPlanner::new(&cfg_4w, &catalog)
+        .plan_for_workers(&logical, 4)
+        .unwrap();
+    let tree = plan_4w.display_tree();
+    assert!(
+        matches!(plan_4w, PhysicalPlan::WithCtes { .. }),
+        "outer WithCtes must remain distributed instead of whole-block OrderedProducer:\n{tree}"
+    );
+    assert!(
+        tree.contains("OrderedProducerExec") && tree.contains("AsofJoinExec"),
+        "expected fine-grained OrderedProducer on ASOF right build:\n{tree}"
+    );
+    plan_4w.verify_for_workers(4).unwrap();
+
+    let mut rows_1w = collect_rows(&Coordinator::execute(&plan_1w, &cfg_1w, &catalog).unwrap().0);
+    let mut rows_4w = collect_rows(&Coordinator::execute(&plan_4w, &cfg_4w, &catalog).unwrap().0);
+    rows_1w.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+    rows_4w.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+    assert_eq!(rows_4w, rows_1w);
+}
+
+#[test]
+fn synthetic_rollup_cte_id_does_not_collide_with_outer_cte_zero() {
+    let n = 300i64;
+    let (t_schema, t_src) = mem_table(
+        "sales",
+        &["k1", "k2", "k3", "v"],
+        vec![
+            (0..n).map(|i| i % 50).collect(),
+            (0..n).map(|i| i % 10).collect(),
+            (0..n).map(|i| i % 5).collect(),
+            (0..n).collect(),
+        ],
+    );
+    let catalog: HashMap<String, Arc<dyn TableSource>> = HashMap::from([("sales".into(), t_src)]);
+
+    let c_schema = Schema::new(vec![
+        bound_field("k1", DataType::Int64).0,
+        bound_field("k2", DataType::Int64).0,
+        bound_field("k3", DataType::Int64).0,
+        bound_field("v", DataType::Int64).0,
+    ]);
+    let (f_sum, _) = bound_field("sum_v", DataType::Int64);
+    let mut f_gid = bound_field("__grouping_id", DataType::Int64).0;
+    f_gid.nullable = false;
+    let agg_schema = Schema::new(vec![
+        c_schema.field(0).clone(),
+        c_schema.field(1).clone(),
+        c_schema.field(2).clone(),
+        f_gid,
+        f_sum,
+    ]);
+
+    let logical = bind_test_plan(LogicalPlan::WithCtes {
+        ctes: vec![goose_ir::CteDef {
+            id: 0,
+            plan: LogicalPlan::TableScan(TableScanSpec::new("sales", t_schema)),
+            materialized: true,
+        }],
+        body: Box::new(LogicalPlan::Aggregate {
+            default_groups: vec![],
+            input: Box::new(LogicalPlan::CteRef {
+                id: 0,
+                schema: c_schema.clone(),
+            }),
+            group_exprs: vec![
+                col_ref(c_schema.field(0)),
+                col_ref(c_schema.field(1)),
+                col_ref(c_schema.field(2)),
+            ],
+            grouping_sets: vec![
+                goose_ir::GroupingSet {
+                    id: 0,
+                    keys: vec![0, 1, 2],
+                },
+                goose_ir::GroupingSet {
+                    id: 1,
+                    keys: vec![0, 1],
+                },
+                goose_ir::GroupingSet {
+                    id: 2,
+                    keys: vec![0],
+                },
+                goose_ir::GroupingSet {
+                    id: 3,
+                    keys: vec![],
+                },
+            ],
+            aggr_exprs: vec![goose_ir::sum(col_ref(c_schema.field(3)))],
+            schema: agg_schema,
+        }),
+    });
+
+    let cfg_1w = ExecutionConfig::default();
+    let cfg_4w = ExecutionConfig::default()
+        .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 4 });
+    let plan_1w = PhysicalPlanner::new(&cfg_1w, &catalog)
+        .plan_for_workers(&logical, 1)
+        .unwrap();
+    let plan_4w = PhysicalPlanner::new(&cfg_4w, &catalog)
+        .plan_for_workers(&logical, 4)
+        .unwrap();
+    plan_4w.verify_for_workers(4).unwrap();
+
+    let mut rows_1w = collect_rows(&Coordinator::execute(&plan_1w, &cfg_1w, &catalog).unwrap().0);
+    let mut rows_4w = collect_rows(&Coordinator::execute(&plan_4w, &cfg_4w, &catalog).unwrap().0);
+    rows_1w.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+    rows_4w.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+    assert_eq!(rows_4w, rows_1w);
+}
