@@ -624,8 +624,13 @@ impl<'a> PlanSizer<'a> {
         cardinality::CatalogStatsOverlay::new(self.catalog, self.stats)
     }
 
+    fn cte_plan_refs(&self) -> HashMap<u64, &LogicalPlan> {
+        self.cte_plans.iter().map(|(&id, p)| (id, p)).collect()
+    }
+
     pub(super) fn ndv(&self, p: &LogicalPlan, e: &Expr) -> Option<u64> {
-        rows::key_ndv_expr_with_ctes(p, e, &self.overlay(), &HashMap::new())
+        let ctes = self.cte_plan_refs();
+        rows::key_ndv_expr_with_ctes(p, e, &self.overlay(), &ctes)
     }
 
     pub(super) fn preferred_key_domain(
@@ -635,20 +640,20 @@ impl<'a> PlanSizer<'a> {
         dt: &DataType,
     ) -> Option<u64> {
         let overlay = self.overlay();
-        let estimate =
-            goose_ir::stats::cardinality::key_domain(p, e, &HashMap::new(), |table, col| {
-                overlay.distinct_estimate(table, col).or_else(|| {
-                    if *dt == DataType::Boolean {
-                        return None;
-                    }
-                    let rows = overlay.table_stats(table)?.num_rows?.costing_value();
-                    let fallback = (rows as f64).sqrt().floor() as u64;
-                    (fallback > 0).then_some(goose_ir::stats::Estimate::Upper {
-                        limit: fallback,
-                        source: goose_ir::stats::Provenance::Unspecified,
-                    })
+        let ctes = self.cte_plan_refs();
+        let estimate = goose_ir::stats::cardinality::key_domain(p, e, &ctes, |table, col| {
+            overlay.distinct_estimate(table, col).or_else(|| {
+                if *dt == DataType::Boolean {
+                    return None;
+                }
+                let rows = overlay.table_stats(table)?.num_rows?.costing_value();
+                let fallback = (rows as f64).sqrt().floor() as u64;
+                (fallback > 0).then_some(goose_ir::stats::Estimate::Upper {
+                    limit: fallback,
+                    source: goose_ir::stats::Provenance::Unspecified,
                 })
-            })?;
+            })
+        })?;
         let mut domain = estimate.costing_value();
         if *dt == DataType::Boolean {
             domain = domain.min(3);
@@ -906,16 +911,12 @@ impl<'a> PlanSizer<'a> {
                     return self.scan(s, &filters);
                 }
                 let c = self.size(node);
-                let sel = rows::resolved_filter_selectivity(
-                    node,
-                    &filters,
-                    &self.overlay(),
-                    &HashMap::new(),
-                )
-                .map_or_else(
-                    || goose_ir::stats::default_filter_selectivity(&filters),
-                    |(sel, _)| sel,
-                );
+                let ctes = self.cte_plan_refs();
+                let sel = rows::resolved_filter_selectivity(node, &filters, &self.overlay(), &ctes)
+                    .map_or_else(
+                        || goose_ir::stats::default_filter_selectivity(&filters),
+                        |(sel, _)| sel,
+                    );
                 scaled(c, c.est_rows * sel)
             }
             LogicalPlan::Project {

@@ -36,7 +36,6 @@ use goose_ir::memo::ScopeId;
 use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::direct_slot;
 
-use super::PhysicalCteDef;
 use super::PhysicalPlan;
 use super::PhysicalPlanner;
 use super::demand::ColumnDemand;
@@ -99,6 +98,7 @@ impl CteEnvId {
 pub struct CteBinding {
     pub schema: Arc<Schema>,
     pub delivered: DeliveredProps,
+    pub runtime_partitioning: Option<Partitioning>,
     pub inlined: bool,
 }
 
@@ -212,6 +212,20 @@ impl CteEnvInterner {
             .any(|(id, b)| *id == cte_id && matches!(b.delivered.dist, DeliveredDist::Broadcast))
     }
 
+    fn cte_partitioning(
+        &self,
+        env: CteEnvId,
+        cte_id: u64,
+        consumer_schema: &Schema,
+    ) -> Option<Partitioning> {
+        let binding = self.envs[env.0 as usize]
+            .iter()
+            .find(|(id, _)| *id == cte_id)
+            .map(|(_, b)| b)?;
+        let part = binding.runtime_partitioning.as_ref()?;
+        remap_cte_partitioning_for_consumer(&binding.schema, part, consumer_schema)
+    }
+
     fn to_delivered_map(&self, env: CteEnvId) -> CteDeliveredMap {
         let entries = &self.envs[env.0 as usize];
         let mut map = CteDeliveredMap::with_capacity(entries.len());
@@ -239,6 +253,8 @@ pub struct PhysicalSearchEngine<'a, 'b> {
     soft_pref_winners: HashMap<PhysSearchKey, PhysWinner>,
     failed_bounds: HashMap<PhysSearchKey, PhysicalCost>,
     free_ctes_cache: HashMap<PlanId, Arc<[u64]>>,
+    active_cte_defs: Vec<(u64, LogicalPlan)>,
+    next_synthetic_cte_id: u64,
     explained_joins: HashSet<(PlanId, ScopeId)>,
     demand: Option<ColumnDemand>,
     trace: Option<PhysicalPlannerTrace>,
@@ -278,6 +294,8 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
             soft_pref_winners: HashMap::new(),
             failed_bounds: HashMap::new(),
             free_ctes_cache: HashMap::new(),
+            active_cte_defs: Vec::new(),
+            next_synthetic_cte_id: 0,
             explained_joins: HashSet::new(),
             demand: None,
             trace: enable_trace.then(|| PhysicalPlannerTrace::new(workers)),
@@ -314,6 +332,10 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
     ) -> exn::Result<PhysWinner, ExecError> {
         if self.demand.is_none() {
             self.demand = Some(ColumnDemand::analyze(logical, self.memo));
+        }
+        let min_next = max_cte_id_in_plan(logical).map_or(0, |m| m.saturating_add(1));
+        if self.next_synthetic_cte_id < min_next {
+            self.next_synthetic_cte_id = min_next;
         }
         let winner = self
             .optimize(
@@ -533,10 +555,14 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
             }
             LogicalPlan::CteRef { id, schema: r_sch } => {
                 let cte_map = self.cte_envs.to_delivered_map(cte_env);
+                let partitioning = self
+                    .cte_envs
+                    .cte_partitioning(cte_env, *id, r_sch)
+                    .or_else(|| self.sizes.cte_partitioning(*id, r_sch));
                 let raw = PhysicalPlan::CteRef {
                     id: *id,
                     schema: r_sch.clone(),
-                    partitioning: self.sizes.cte_partitioning(*id, r_sch),
+                    partitioning,
                 };
                 let raw_del = derive_delivered(&raw, self.workers, &cte_map, Some(lprops));
                 let self_cost = self.leaf_work_cost(logical);
@@ -582,7 +608,8 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
 
                 // Native pushdown path: only keep when child delivers `req` without inserting a
                 // root `Exchange` below `Filter` (shuffling unfiltered rows is strictly dominated).
-                if !self.in_greedy_fallback
+                // Also run when `candidates` is empty (e.g. `Broadcast` CTE below `Filter`).
+                if (!self.in_greedy_fallback || candidates.is_empty())
                     && !req.is_any()
                     && let Some(child) = self.optimize(input, scope, req, cte_env, bound)?
                     && !matches!(*child.plan, PhysicalPlan::Exchange { .. })
@@ -641,7 +668,7 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
                     }
                 }
 
-                if !self.in_greedy_fallback
+                if (!self.in_greedy_fallback || candidates.is_empty())
                     && mapped_req != any_req
                     && let Some(child) = self.optimize(input, scope, &mapped_req, cte_env, bound)?
                 {
@@ -720,7 +747,7 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
                 lprops,
                 upper_bound,
             ),
-            LogicalPlan::WithCtes { ctes, body } => self.search_with_ctes(
+            LogicalPlan::WithCtes { ctes, body } => self.search_with_ctes_unified(
                 logical,
                 ctes,
                 body,
@@ -1519,260 +1546,9 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "WithCtes bridges existing CTE planning with PlanMemo ScopeId and CteEnvId propagation"
-    )]
-    #[stacksafe::stacksafe]
-    fn search_with_ctes(
-        &mut self,
-        logical: &LogicalPlan,
-        ctes: &[goose_ir::CteDef],
-        body: &LogicalPlan,
-        schema: &Schema,
-        scope: ScopeId,
-        req: &RequiredProps,
-        cte_env: CteEnvId,
-        lprops: &LogicalProperties,
-        upper_bound: PhysicalCost,
-    ) -> exn::Result<Option<PhysWinner>, ExecError> {
-        if self.workers > 1 && super::uses_cte_as_asof_build(logical) {
-            let inner = self.plan_single_worker_subtree(logical)?;
-            let raw = PhysicalPlan::Exchange {
-                input: Box::new(PhysicalPlan::OrderedProducer {
-                    input: Box::new(inner),
-                }),
-                partitioning: Partitioning::Single,
-            };
-            let cte_map = self.cte_envs.to_delivered_map(cte_env);
-            let raw_del = derive_delivered(&raw, self.workers, &cte_map, Some(lprops));
-            let cost = self.estimate_plan_cost(&raw, logical);
-            return self.finish_single_candidate(
-                "WithCtes(OrderedProducer)",
-                raw,
-                raw_del,
-                cost,
-                logical,
-                schema,
-                req,
-                lprops,
-                upper_bound,
-            );
-        }
-
-        let mut active_scope = scope;
-        let mut active_env = cte_env;
-        let mut phys_ctes = Vec::with_capacity(ctes.len());
-        let mut total_cost = PhysicalCost::ZERO;
-        let broadcast_threshold = self
-            .planner
-            .config
-            .effective_broadcast_threshold_bytes(self.workers);
-
-        // Save/restore PlanSizer CTE tables cleanly around this lexical WithCtes block.
-        let previous_sizer_ctes = self.sizes.save_cte_entries(ctes);
-        let result = (|| -> exn::Result<Option<PhysWinner>, ExecError> {
-            for (idx, cte) in ctes.iter().enumerate() {
-                self.sizes.record_cte(cte.id, &cte.plan);
-                let cte_schema = cte.plan.schema();
-                let summary = if self.workers > 1 {
-                    let consumers: Vec<&LogicalPlan> = ctes[idx + 1..]
-                        .iter()
-                        .map(|c| &c.plan)
-                        .chain(std::iter::once(body))
-                        .collect();
-                    super::collect_cte_demands(
-                        cte.id,
-                        &consumers,
-                        self.sizes,
-                        broadcast_threshold,
-                        self.workers,
-                    )
-                } else {
-                    super::CteDemandSummary::default()
-                };
-                let best_hash = if self.workers > 1 {
-                    super::choose_best_cte_hash_keys(
-                        &summary,
-                        &cte.plan,
-                        &cte_schema,
-                        self.sizes,
-                        broadcast_threshold,
-                        self.workers,
-                    )
-                } else {
-                    None
-                };
-                let cte_req = best_hash
-                    .as_ref()
-                    .and_then(|(slots, _)| {
-                        let keys: Vec<PropKey> = slots
-                            .iter()
-                            .filter_map(|&slot| {
-                                cte_schema
-                                    .fields
-                                    .get(slot)
-                                    .map(|f| PropKey::from_expr(&col_ref(f), &cte_schema))
-                            })
-                            .collect();
-                        (!keys.is_empty()).then(|| {
-                            RequiredProps::hash_subset(keys, self.workers)
-                                .with_local_only(req.local_only)
-                        })
-                    })
-                    .unwrap_or_else(|| {
-                        RequiredProps::any(self.workers).with_local_only(req.local_only)
-                    });
-
-                let def_plan_id = self.memo.intern(&cte.plan);
-                let def_winner = self
-                    .optimize(
-                        &cte.plan,
-                        active_scope,
-                        &RequiredProps::any(self.workers).with_local_only(req.local_only),
-                        active_env,
-                        PhysicalCost::MAX,
-                    )?
-                    .ok_or_else(|| ExecError::internal("CTE definition planning failed"))?;
-
-                // If a hash preference was identified, also try planning with that preference
-                // (preserving existing CTE pre-partitioning behavior until PHY-6d replaces it).
-                let mut plan = if !cte_req.is_any() {
-                    let pref_exprs = req_to_preferred_exprs(&cte_req, &cte_schema);
-                    self.plan_soft_pref_in_scope(&cte.plan, active_scope, active_env, &pref_exprs)?
-                } else {
-                    (*def_winner.plan).clone()
-                };
-
-                if self.workers > 1 && summary.ref_count >= 2 {
-                    let cte_est = self.sizes.size(&cte.plan);
-                    let shared_bcast = summary
-                        .all_broadcast_right_builds
-                        .then(|| {
-                            goose_ir::stats::broadcast_exchange_cost(
-                                cte_est.broadcast_bytes,
-                                u64::MAX,
-                                None,
-                                broadcast_threshold,
-                                self.workers,
-                            )
-                        })
-                        .flatten();
-                    if let Some(bcast_cost) = shared_bcast
-                        && summary.individual_broadcast_cost > bcast_cost
-                        && !matches!(
-                            plan,
-                            PhysicalPlan::Exchange {
-                                partitioning: Partitioning::Broadcast,
-                                ..
-                            }
-                        )
-                    {
-                        plan = PhysicalPlan::Exchange {
-                            input: Box::new(plan),
-                            partitioning: Partitioning::Broadcast,
-                        };
-                    } else if let Some((best_slots, best_saved)) = best_hash {
-                        let existing_saved = super::extract_hash_slots(&plan, &cte_schema)
-                            .map(|slots| {
-                                super::cte_hash_saved_cost(
-                                    &slots,
-                                    &summary.hash_demands,
-                                    broadcast_threshold,
-                                    self.workers,
-                                )
-                            })
-                            .unwrap_or(0);
-                        let pre_part_cost = goose_ir::stats::repartition_exchange_cost(
-                            cte_est.est_bytes,
-                            broadcast_threshold,
-                            self.workers,
-                        );
-                        if best_saved > existing_saved.saturating_add(pre_part_cost) {
-                            let keys: Vec<Expr> = best_slots
-                                .iter()
-                                .filter_map(|&slot| cte_schema.fields.get(slot).map(col_ref))
-                                .collect();
-                            if !keys.is_empty() {
-                                plan = super::properties::exchange(
-                                    plan,
-                                    Partitioning::Hash(keys, self.workers),
-                                );
-                            }
-                        }
-                    }
-                }
-
-                let def_lprops = self.memo.properties(&cte.plan, active_scope);
-                let cte_map = self.cte_envs.to_delivered_map(active_env);
-                let def_delivered =
-                    derive_delivered(&plan, self.workers, &cte_map, Some(&def_lprops));
-                let def_schema = Arc::new(plan.schema());
-                let runtime_part = super::cte_delivered_partitioning(&plan);
-                self.sizes.record_cte_partitioning(
-                    cte.id,
-                    (*def_schema).clone(),
-                    runtime_part.clone(),
-                );
-                // Materialized CteRefExec only preserves runtime Hash/Broadcast partitioning
-                // (never Single or cross-driver/worker row order).
-                let delivered = DeliveredProps {
-                    workers: self.workers,
-                    dist: match (&runtime_part, def_delivered.dist) {
-                        (
-                            Some(_),
-                            dist @ (DeliveredDist::Hash { .. } | DeliveredDist::Broadcast),
-                        ) => dist,
-                        _ => DeliveredDist::Any,
-                    },
-                    order: Vec::new(),
-                    local_only: self.workers == 1,
-                };
-                total_cost = total_cost.saturating_add(def_winner.cost);
-                active_scope =
-                    self.memo
-                        .extend_scope(active_scope, cte.id, def_plan_id, active_scope);
-                active_env = self.cte_envs.extend(
-                    active_env,
-                    cte.id,
-                    CteBinding {
-                        schema: def_schema,
-                        delivered,
-                        inlined: false,
-                    },
-                );
-                phys_ctes.push(PhysicalCteDef { id: cte.id, plan });
-            }
-
-            let Some(body_winner) =
-                self.optimize(body, active_scope, req, active_env, upper_bound)?
-            else {
-                return Ok(None);
-            };
-            let raw = PhysicalPlan::WithCtes {
-                ctes: phys_ctes,
-                body: Box::new((*body_winner.plan).clone()),
-            };
-            let cost = total_cost.saturating_add(body_winner.cost);
-            self.finish_single_candidate(
-                "WithCtes",
-                raw,
-                body_winner.delivered,
-                cost,
-                logical,
-                schema,
-                req,
-                lprops,
-                upper_bound,
-            )
-        })();
-        self.sizes.restore_cte_entries(previous_sizer_ctes);
-        result
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
         reason = "Enforces required properties on a single candidate and records its trace entry"
     )]
-    fn finish_single_candidate(
+    pub(super) fn finish_single_candidate(
         &mut self,
         strategy: &str,
         raw: PhysicalPlan,
@@ -2019,6 +1795,69 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
         self.sizes
     }
 
+    pub(super) fn planner_ref(&self) -> &'a PhysicalPlanner<'a> {
+        self.planner
+    }
+
+    pub(super) fn workers(&self) -> usize {
+        self.workers
+    }
+
+    pub(super) fn intern_plan(&mut self, logical: &LogicalPlan) -> PlanId {
+        self.memo.intern(logical)
+    }
+
+    pub(super) fn extend_scope(
+        &mut self,
+        base: ScopeId,
+        cte_id: u64,
+        def_plan_id: PlanId,
+        def_scope: ScopeId,
+    ) -> ScopeId {
+        self.memo.extend_scope(base, cte_id, def_plan_id, def_scope)
+    }
+
+    pub(super) fn extend_cte_env(
+        &mut self,
+        base: CteEnvId,
+        cte_id: u64,
+        binding: CteBinding,
+    ) -> CteEnvId {
+        self.cte_envs.extend(base, cte_id, binding)
+    }
+
+    pub(super) fn active_cte_defs_len(&self) -> usize {
+        self.active_cte_defs.len()
+    }
+
+    pub(super) fn push_active_cte_def(&mut self, id: u64, plan: LogicalPlan) {
+        self.active_cte_defs.push((id, plan));
+    }
+
+    pub(super) fn truncate_active_cte_defs(&mut self, len: usize) {
+        self.active_cte_defs.truncate(len);
+    }
+
+    pub(super) fn take_trace(&mut self) -> Option<PhysicalPlannerTrace> {
+        self.trace.take()
+    }
+
+    pub(super) fn restore_trace(&mut self, trace: Option<PhysicalPlannerTrace>) {
+        self.trace = trace;
+    }
+
+    pub(super) fn trace_mut(&mut self) -> Option<&mut PhysicalPlannerTrace> {
+        self.trace.as_mut()
+    }
+
+    /// Allocate a fresh synthetic `cte_id` guaranteed not to collide with any existing
+    /// logical or synthetic CTE definition in the query.
+    pub(super) fn alloc_synthetic_cte_id(&mut self) -> u64 {
+        let id = self.next_synthetic_cte_id;
+        self.next_synthetic_cte_id = self.next_synthetic_cte_id.saturating_add(1);
+        id
+    }
+
     /// Estimate `logical`'s size, applying [`ColumnDemand`]-pruned row width on joins when
     /// available so downstream broadcasts and shuffles price true post-pruning bytes.
     pub(super) fn demanded_size(
@@ -2112,8 +1951,73 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
         logical: &LogicalPlan,
     ) -> exn::Result<PhysicalPlan, ExecError> {
         let mut sub = PhysicalSearchEngine::new(self.planner, self.memo, self.sizes, 1, false);
+        sub.next_synthetic_cte_id = self.next_synthetic_cte_id;
         let winner = sub.optimize_root(logical, &RequiredProps::any(1))?;
+        self.next_synthetic_cte_id = self.next_synthetic_cte_id.max(sub.next_synthetic_cte_id);
         Ok((*winner.plan).clone())
+    }
+
+    /// Plan a subtree with `workers = 1` while wrapping only the transitive outer CTE
+    /// definitions referenced by `logical` into a self-contained local `WithCtes` with
+    /// fresh synthetic IDs so `OrderedProducer` never forces sibling CTEs or the outer
+    /// query onto a single worker.
+    pub(super) fn plan_single_worker_subtree_in_scope(
+        &mut self,
+        logical: &LogicalPlan,
+    ) -> exn::Result<PhysicalPlan, ExecError> {
+        let plan_id = self.memo.intern(logical);
+        let free_ids = self.free_cte_ids(logical, plan_id);
+        if free_ids.is_empty() {
+            return self.plan_single_worker_subtree(logical);
+        }
+
+        // Compute transitive closure of needed lexical CTE stack indices.
+        let mut needed_positions: Vec<usize> = Vec::new();
+        let mut worklist: Vec<(u64, usize)> = free_ids
+            .iter()
+            .map(|&id| (id, self.active_cte_defs.len()))
+            .collect();
+        while let Some((target_id, limit)) = worklist.pop() {
+            if let Some(pos) = self.active_cte_defs[..limit]
+                .iter()
+                .rposition(|(id, _)| *id == target_id)
+                && !needed_positions.contains(&pos)
+            {
+                needed_positions.push(pos);
+                let mut nested_free = Vec::new();
+                let mut bound = HashSet::new();
+                collect_free_ctes(&self.active_cte_defs[pos].1, &mut bound, &mut nested_free);
+                for nested_id in nested_free {
+                    worklist.push((nested_id, pos));
+                }
+            }
+        }
+        if needed_positions.is_empty() {
+            return self.plan_single_worker_subtree(logical);
+        }
+        needed_positions.sort_unstable();
+
+        // Assign fresh synthetic IDs to each captured definition so nested local execution
+        // cannot collide with outer CTE definitions in `CteResults` or `verify.rs`.
+        let mut id_map: HashMap<u64, u64> = HashMap::with_capacity(needed_positions.len());
+        let mut local_ctes = Vec::with_capacity(needed_positions.len());
+        for pos in needed_positions {
+            let (orig_id, orig_plan) = self.active_cte_defs[pos].clone();
+            let rewritten_plan = remap_logical_cte_ids(&orig_plan, &id_map);
+            let fresh_id = self.alloc_synthetic_cte_id();
+            id_map.insert(orig_id, fresh_id);
+            local_ctes.push(goose_ir::CteDef {
+                id: fresh_id,
+                plan: rewritten_plan,
+                materialized: true,
+            });
+        }
+        let rewritten_body = remap_logical_cte_ids(logical, &id_map);
+        let wrapped = LogicalPlan::WithCtes {
+            ctes: local_ctes,
+            body: Box::new(rewritten_body),
+        };
+        self.plan_single_worker_subtree(&wrapped)
     }
 
     /// Returns `true` when `cte_id` is currently bound as pre-broadcast in `cte_env`.
@@ -2361,6 +2265,106 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
                 },
             );
         }
+    }
+}
+
+#[stacksafe::stacksafe]
+fn max_cte_id_in_plan(plan: &LogicalPlan) -> Option<u64> {
+    let mut best = None;
+    let _ = plan.try_visit(&mut |node| -> Result<(), std::convert::Infallible> {
+        match node {
+            LogicalPlan::CteRef { id, .. } => {
+                best = Some(best.map_or(*id, |prev: u64| prev.max(*id)));
+            }
+            LogicalPlan::WithCtes { ctes, .. } => {
+                for cte in ctes {
+                    best = Some(best.map_or(cte.id, |prev: u64| prev.max(cte.id)));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    });
+    best
+}
+
+#[stacksafe::stacksafe]
+fn remap_logical_cte_ids(plan: &LogicalPlan, map: &HashMap<u64, u64>) -> LogicalPlan {
+    if map.is_empty() {
+        return plan.clone();
+    }
+    match plan {
+        LogicalPlan::CteRef { id, schema } => LogicalPlan::CteRef {
+            id: map.get(id).copied().unwrap_or(*id),
+            schema: schema.clone(),
+        },
+        LogicalPlan::WithCtes { ctes, body } => {
+            let mut active = map.clone();
+            let mut new_ctes = Vec::with_capacity(ctes.len());
+            for cte in ctes {
+                new_ctes.push(goose_ir::CteDef {
+                    id: cte.id,
+                    plan: remap_logical_cte_ids(&cte.plan, &active),
+                    materialized: cte.materialized,
+                });
+                active.remove(&cte.id);
+            }
+            LogicalPlan::WithCtes {
+                ctes: new_ctes,
+                body: Box::new(remap_logical_cte_ids(body, &active)),
+            }
+        }
+        other => {
+            let new_children: Vec<LogicalPlan> = other
+                .children()
+                .into_iter()
+                .map(|child| remap_logical_cte_ids(child, map))
+                .collect();
+            other
+                .clone()
+                .with_new_children(new_children)
+                .expect("child count unchanged")
+        }
+    }
+}
+
+fn remap_cte_partitioning_for_consumer(
+    producer_schema: &Schema,
+    part: &Partitioning,
+    consumer_schema: &Schema,
+) -> Option<Partitioning> {
+    match part {
+        Partitioning::Hash(keys, n) => {
+            if producer_schema == consumer_schema {
+                return Some(Partitioning::Hash(keys.clone(), *n));
+            }
+            let slots = goose_ir::properties::cte_replay_slots(producer_schema, consumer_schema);
+            let mut producer_to_consumer = vec![None; producer_schema.len()];
+            for (consumer_idx, src) in slots.into_iter().enumerate() {
+                if let Some(producer_idx) = src {
+                    producer_to_consumer[producer_idx] = Some(consumer_idx);
+                }
+            }
+            let remapped: Option<Vec<Expr>> = keys
+                .iter()
+                .map(|key| {
+                    goose_ir::transform_expr_up_opt(key.clone(), &mut |e| {
+                        if matches!(e, Expr::Column { .. }) {
+                            let p_slot = goose_ir::properties::column_slot(&e, producer_schema)?;
+                            let c_slot = producer_to_consumer.get(p_slot).copied().flatten()?;
+                            Some(goose_ir::Transformed::yes(col_ref(
+                                consumer_schema.field(c_slot),
+                            )))
+                        } else {
+                            Some(goose_ir::Transformed::no(e))
+                        }
+                    })
+                    .map(|t| t.data)
+                })
+                .collect();
+            remapped.map(|keys| Partitioning::Hash(keys, *n))
+        }
+        other => Some(other.clone()),
     }
 }
 
