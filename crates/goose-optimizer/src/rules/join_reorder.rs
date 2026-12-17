@@ -1536,7 +1536,14 @@ fn reorder_component(
         }
     }
     if same_join_structure_root(&best.plan, &orig_plan, visited) {
-        return abandon(orig_plan, cx, cte_plans, cte_ests, visited);
+        if !visited.values().any(Option::is_some) {
+            return Ok(Transformed::no(orig_plan));
+        }
+        let grafted = graft_optimized_leaves(&orig_plan, visited)?;
+        return Ok(Transformed {
+            transformed: grafted != orig_plan,
+            data: grafted,
+        });
     }
     Ok(Transformed {
         transformed: best.plan != orig_plan,
