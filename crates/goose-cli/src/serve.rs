@@ -353,7 +353,7 @@ pub fn resolve_serve_config(
     })
 }
 
-async fn drain_coordinator(control: &ControlPlane, drain_timeout: Duration) {
+pub(crate) async fn drain_coordinator(control: &ControlPlane, drain_timeout: Duration) {
     control.begin_drain();
     let deadline = tokio::time::Instant::now() + drain_timeout;
     while tokio::time::Instant::now() < deadline {

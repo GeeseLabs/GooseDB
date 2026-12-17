@@ -154,11 +154,12 @@ fn try_open_browser(url: &str) -> bool {
     }
 
     #[cfg(any(unix, target_os = "windows"))]
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .is_ok()
+    Command::spawn(
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    )
+    .is_ok()
 }
 
 fn format_memory_label(bytes: Option<usize>) -> String {
@@ -260,28 +261,22 @@ pub async fn run(args: UiArgs) -> exn::Result<(), CliError> {
 
     let (shutdown, guard) = async_shutdown::new();
     let watch = guard.watch();
-    let mut server_task = tokio::spawn(async move { http_server.serve(watch).await });
+    let server_fut = http_server.serve(watch);
+    tokio::pin!(server_fut);
 
     let result = tokio::select! {
-        res = &mut server_task => {
+        res = &mut server_fut => {
             shutdown.request_shutdown();
             res
         }
         _ = wait_for_shutdown_signal() => {
             eprintln!("Shutting down GooseDB local workbench...");
-            control.begin_drain();
-            let _ = tokio::time::timeout(UI_DRAIN_TIMEOUT, async {
-                while control.cluster.active_queries() > 0 {
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
-            }).await;
+            crate::serve::drain_coordinator(&control, UI_DRAIN_TIMEOUT).await;
             shutdown.request_shutdown();
-            server_task.await
+            server_fut.await
         }
     };
 
-    result
-        .map_err(|e| CliError::internal(format!("HTTP server task failed: {e}")))?
-        .map_err(CliError::from_control)?;
+    result.map_err(CliError::from_control)?;
     Ok(())
 }
