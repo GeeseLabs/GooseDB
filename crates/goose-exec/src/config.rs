@@ -441,6 +441,8 @@ pub struct ExecutionConfig {
     pub build_commit: Option<String>,
     /// Diagnostic physical planning overrides.
     pub plan_overrides: PlanOverrides,
+    /// Empirically calibrated fixed-point operator cost weights used by physical planning.
+    pub cost_profile: crate::planner::CostProfile,
     /// Diagnostic only: specialized execution paths to replace with their generic equivalents
     /// when measuring what each one is worth. Applies to operators this configuration runs;
     /// TCP workers use their own configuration. Leave at the default otherwise.
@@ -537,12 +539,19 @@ impl Default for ExecutionConfig {
             distributed_worker_cores: None,
             build_commit: None,
             plan_overrides: PlanOverrides::default(),
+            cost_profile: crate::planner::CostProfile::default(),
             fast_paths: FastPathSwitches::default(),
         }
     }
 }
 
 impl ExecutionConfig {
+    /// Override the empirically calibrated physical [`CostProfile`](crate::planner::CostProfile).
+    pub fn with_cost_profile(mut self, cost_profile: crate::planner::CostProfile) -> Self {
+        self.cost_profile = cost_profile;
+        self
+    }
+
     pub(crate) fn aggregate_partitions(&self) -> usize {
         // Exchange partition counts are independent of local accumulator tables.
         let cap = self.hash_partitions.max(1);

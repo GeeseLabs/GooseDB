@@ -13,9 +13,11 @@
 // limitations under the License.
 
 pub(crate) mod aggregate;
+pub mod cost_profile;
 mod cte;
 pub mod demand;
 mod display;
+pub use cost_profile::CostProfile;
 pub use demand::ColumnDemand;
 mod join;
 mod order;

@@ -210,13 +210,14 @@ impl PhysicalSearchEngine<'_, '_> {
                     if allow_broadcast_cte
                         && profile.ref_count >= 2
                         && profile.all_broadcast_right_builds
-                        && let Some(bcast_net) = goose_ir::stats::broadcast_exchange_cost(
-                            cte_est.broadcast_bytes,
-                            u64::MAX,
-                            None,
-                            broadcast_threshold,
-                            self.workers(),
-                        )
+                        && let Some(bcast_net) =
+                            self.planner_ref().config.cost_profile.broadcast_net(
+                                cte_est.broadcast_bytes,
+                                u64::MAX,
+                                None,
+                                broadcast_threshold,
+                                self.workers(),
+                            )
                     {
                         let bcast_plan = if matches!(
                             natural_plan,
@@ -241,10 +242,17 @@ impl PhysicalSearchEngine<'_, '_> {
                         ) {
                             def_winner.cost
                         } else {
-                            def_winner.cost.saturating_add(PhysicalCost::broadcast(
-                                bcast_net,
+                            let b_work = super::cost_profile::CostProfile::scale_milli(
                                 cte_est.broadcast_bytes,
-                                self.workers(),
+                                self.planner_ref()
+                                    .config
+                                    .cost_profile
+                                    .hash_build_per_byte_milli,
+                            );
+                            def_winner.cost.saturating_add(PhysicalCost::new(
+                                bcast_net,
+                                b_work,
+                                cte_est.broadcast_bytes,
                             ))
                         };
                         let bcast_del = derive_delivered(
@@ -313,11 +321,12 @@ impl PhysicalSearchEngine<'_, '_> {
                         {
                             (soft_plan, soft_winner.cost, soft_binding)
                         } else {
-                            let pre_part_net = goose_ir::stats::repartition_exchange_cost(
-                                cte_est.est_bytes,
-                                broadcast_threshold,
-                                self.workers(),
-                            );
+                            let pre_part_net =
+                                self.planner_ref().config.cost_profile.repartition_net(
+                                    cte_est.est_bytes,
+                                    broadcast_threshold,
+                                    self.workers(),
+                                );
                             let exchanged = properties::exchange(
                                 natural_plan.clone(),
                                 Partitioning::Hash(keys.clone(), self.workers()),

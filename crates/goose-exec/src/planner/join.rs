@@ -71,6 +71,8 @@ impl PhysicalPlanner<'_> {
         };
         let l_est = engine.demanded_size(left, scope);
         let r_est = engine.demanded_size(right, scope);
+        let profile = self.config.cost_profile;
+        let mem_limit = self.config.memory_limit_bytes;
         let join_cost = if workers > 1 {
             let broadcast_threshold = self.config.effective_broadcast_threshold_bytes(workers);
             if r_est.broadcast_bytes <= broadcast_threshold
@@ -78,17 +80,31 @@ impl PhysicalPlanner<'_> {
                     || l_est.est_bytes >= r_est.broadcast_bytes.saturating_mul(2))
             {
                 build = Required::partition(Partitioning::Broadcast, workers, false).enforce(build);
-                let bnet = r_est
-                    .broadcast_bytes
-                    .saturating_mul(workers.saturating_sub(1) as u64);
-                PhysicalCost::broadcast(bnet, r_est.broadcast_bytes, workers)
+                let bnet = CostProfile::scale_milli(
+                    r_est
+                        .broadcast_bytes
+                        .saturating_mul(workers.saturating_sub(1) as u64),
+                    profile.broadcast_wire_per_byte_milli,
+                );
+                profile.hash_join_broadcast_cost(
+                    bnet,
+                    r_est.broadcast_bytes,
+                    l_est.est_bytes,
+                    workers,
+                    mem_limit,
+                )
             } else if keys.is_empty() || has_wide_float_key {
                 probe = Required::partition(Partitioning::Single, workers, false).enforce(probe);
                 build = Required::partition(Partitioning::Single, workers, false).enforce(build);
-                PhysicalCost::new(
+                let single_net = CostProfile::scale_milli(
                     l_est.est_bytes.saturating_add(r_est.est_bytes),
+                    profile.hash_exchange_per_byte_milli,
+                );
+                profile.hash_join_repartition_cost(
+                    single_net,
                     r_est.est_bytes,
-                    r_est.est_bytes,
+                    l_est.est_bytes,
+                    mem_limit,
                 )
             } else {
                 let alignment = properties::JoinAlignment::new(
@@ -100,16 +116,17 @@ impl PhysicalPlanner<'_> {
                     r_est.est_bytes,
                 );
                 let hash_bytes = alignment.shuffle_bytes(l_est.est_bytes, r_est.est_bytes);
-                let repart_net = goose_ir::stats::repartition_exchange_cost(
-                    hash_bytes,
-                    broadcast_threshold,
-                    workers,
-                );
+                let repart_net = profile.repartition_net(hash_bytes, broadcast_threshold, workers);
                 (probe, build) = alignment.apply(probe, build);
-                PhysicalCost::repartition(repart_net, r_est.est_bytes)
+                profile.hash_join_repartition_cost(
+                    repart_net,
+                    r_est.est_bytes,
+                    l_est.est_bytes,
+                    mem_limit,
+                )
             }
         } else {
-            PhysicalCost::new(0, r_est.est_bytes, r_est.est_bytes)
+            profile.hash_join_repartition_cost(0, r_est.est_bytes, l_est.est_bytes, mem_limit)
         };
         let total_cost = probe_cost
             .saturating_add(build_cost)
@@ -347,8 +364,14 @@ impl PhysicalPlanner<'_> {
                         Some(num_workers),
                     )
                 {
-                    let cost =
-                        child_cost.saturating_add(PhysicalCost::repartition(0, l_est.est_bytes));
+                    let cost = child_cost.saturating_add(
+                        self.config.cost_profile.hash_join_repartition_cost(
+                            0,
+                            l_est.est_bytes,
+                            r_est.est_bytes,
+                            self.config.memory_limit_bytes,
+                        ),
+                    );
                     return Ok(vec![make_candidate(
                         flipped,
                         cost,
@@ -369,7 +392,13 @@ impl PhysicalPlanner<'_> {
                 schema: schema.clone(),
                 output_projection: None,
             };
-            let cost = child_cost.saturating_add(PhysicalCost::repartition(0, r_est.est_bytes));
+            let cost =
+                child_cost.saturating_add(self.config.cost_profile.hash_join_repartition_cost(
+                    0,
+                    r_est.est_bytes,
+                    l_est.est_bytes,
+                    self.config.memory_limit_bytes,
+                ));
             return Ok(vec![make_candidate(
                 raw,
                 cost,
@@ -603,7 +632,7 @@ impl PhysicalPlanner<'_> {
                     )
                 };
                 let hash_bytes = alignment.shuffle_bytes(lbytes, rbytes);
-                let repart_net = goose_ir::stats::repartition_exchange_cost(
+                let repart_net = self.config.cost_profile.repartition_net(
                     hash_bytes,
                     broadcast_threshold,
                     num_workers,
@@ -655,7 +684,7 @@ impl PhysicalPlanner<'_> {
                             )
                             || should_flip_semi_join(jt, &flt, l_est, r_est))
                             != self.config.plan_overrides.flip_join_build;
-                let (plan, build_bytes, label) = if flip_co_partitioned
+                let (plan, build_bytes, probe_bytes, label) = if flip_co_partitioned
                     && let Some(flipped) = flip_join(
                         &p_left,
                         &p_right,
@@ -667,7 +696,12 @@ impl PhysicalPlanner<'_> {
                         None,
                         None,
                     ) {
-                    (flipped, lbytes, format!("{strategy_label}(Flipped)"))
+                    (
+                        flipped,
+                        lbytes,
+                        rbytes,
+                        format!("{strategy_label}(Flipped)"),
+                    )
                 } else {
                     let raw = PhysicalPlan::HashJoin {
                         build_side: Default::default(),
@@ -680,11 +714,16 @@ impl PhysicalPlanner<'_> {
                         schema: schema.clone(),
                         output_projection: None,
                     };
-                    (raw, rbytes, strategy_label.to_owned())
+                    (raw, rbytes, lbytes, strategy_label.to_owned())
                 };
-                let total = l_cost
-                    .saturating_add(r_cost)
-                    .saturating_add(PhysicalCost::repartition(repart_net, build_bytes));
+                let total = l_cost.saturating_add(r_cost).saturating_add(
+                    self.config.cost_profile.hash_join_repartition_cost(
+                        repart_net,
+                        build_bytes,
+                        probe_bytes,
+                        self.config.memory_limit_bytes,
+                    ),
+                );
                 Ok(Some((make_candidate(plan, total, label, None), repart_net)))
             };
 
@@ -704,8 +743,10 @@ impl PhysicalPlanner<'_> {
             }
         }
 
+        let profile = self.config.cost_profile;
+        let mem_limit = self.config.memory_limit_bytes;
         let broadcast_cost_fn = |build: u64, probe: u64| {
-            goose_ir::stats::broadcast_exchange_cost(
+            profile.broadcast_net(
                 build,
                 probe,
                 best_repart_net,
@@ -768,9 +809,21 @@ impl PhysicalPlanner<'_> {
                     .enforce(p_right_raw)
             };
             let bcast_extra = if right_already_broadcast {
-                PhysicalCost::ZERO
+                profile.hash_join_broadcast_cost(
+                    0,
+                    r_est.broadcast_bytes,
+                    lbytes,
+                    num_workers,
+                    mem_limit,
+                )
             } else {
-                PhysicalCost::broadcast(bnet, r_est.broadcast_bytes, num_workers)
+                profile.hash_join_broadcast_cost(
+                    bnet,
+                    r_est.broadcast_bytes,
+                    lbytes,
+                    num_workers,
+                    mem_limit,
+                )
             };
 
             let lw = engine.optimize_any_winner(left, scope, cte_env, false)?;
@@ -871,7 +924,13 @@ impl PhysicalPlanner<'_> {
                 Some(num_workers),
             ) {
                 broadcast_left_viable = true;
-                let bcast_extra = PhysicalCost::broadcast(bnet, l_est.broadcast_bytes, num_workers);
+                let bcast_extra = profile.hash_join_broadcast_cost(
+                    bnet,
+                    l_est.broadcast_bytes,
+                    rbytes,
+                    num_workers,
+                    mem_limit,
+                );
                 let cost = lw.cost.saturating_add(rw.cost).saturating_add(bcast_extra);
                 candidates.push(make_candidate(
                     flipped,
@@ -958,11 +1017,13 @@ impl PhysicalPlanner<'_> {
                 schema: schema.clone(),
                 output_projection: None,
             };
-            let single_net = lbytes.saturating_add(rbytes);
-            let cost = lw
-                .cost
-                .saturating_add(rw.cost)
-                .saturating_add(PhysicalCost::new(single_net, rbytes, rbytes));
+            let single_net = CostProfile::scale_milli(
+                lbytes.saturating_add(rbytes),
+                profile.hash_exchange_per_byte_milli,
+            );
+            let cost = lw.cost.saturating_add(rw.cost).saturating_add(
+                profile.hash_join_repartition_cost(single_net, rbytes, lbytes, mem_limit),
+            );
             candidates.push(make_candidate(
                 raw,
                 cost,
@@ -1061,7 +1122,7 @@ impl PhysicalPlanner<'_> {
                             .sizer_mut()
                             .preference_benefit()
                             .map_or(out_bytes, |b| b.min(out_bytes));
-                        PhysicalCost::exchange(goose_ir::stats::repartition_exchange_cost(
+                        PhysicalCost::exchange(self.config.cost_profile.repartition_net(
                             parent_b,
                             broadcast_threshold,
                             num_workers,

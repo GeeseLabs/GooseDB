@@ -50,25 +50,25 @@ impl PhysicalPlanner<'_> {
         lprops: &goose_ir::properties::LogicalProperties,
     ) -> exn::Result<Vec<search::OperatorCandidate>, ExecError> {
         let cte_map = engine.cte_delivered_map(cte_env);
+        let input_est = engine.demanded_size(input, scope);
         let agg_est = engine.demanded_size(logical, scope);
+        let profile = self.config.cost_profile;
+        let mem_limit = self.config.memory_limit_bytes;
         let broadcast_threshold = self.config.effective_broadcast_threshold_bytes(num_workers);
         let build_cand =
             |plan: PhysicalPlan, inp_cost: PhysicalCost, agg_exch: u64, suffix: Option<&str>| {
                 let delivered =
                     prop_model::derive_delivered(&plan, num_workers, &cte_map, Some(lprops));
                 let net = if num_workers > 1 && agg_exch > 0 {
-                    goose_ir::stats::repartition_exchange_cost(
-                        agg_exch,
-                        broadcast_threshold,
-                        num_workers,
-                    )
+                    profile.repartition_net(agg_exch, broadcast_threshold, num_workers)
                 } else {
                     0
                 };
-                let cost = inp_cost.saturating_add(PhysicalCost::new(
+                let cost = inp_cost.saturating_add(profile.hash_agg_cost(
                     net,
+                    input_est.est_bytes,
                     agg_est.est_bytes,
-                    agg_est.est_bytes,
+                    mem_limit,
                 ));
                 let (base_label, note) = classify_agg_strategy(&plan);
                 let strategy = match suffix {
@@ -167,15 +167,21 @@ impl PhysicalPlanner<'_> {
         )?;
         let cte_map = engine.cte_delivered_map(cte_env);
         let delivered = prop_model::derive_delivered(&plan, num_workers, &cte_map, Some(lprops));
+        let input_est = engine.demanded_size(input, scope);
         let agg_est = engine.demanded_size(logical, scope);
+        let profile = self.config.cost_profile;
         let broadcast_threshold = self.config.effective_broadcast_threshold_bytes(num_workers);
         let net = if num_workers > 1 && agg_exch > 0 {
-            goose_ir::stats::repartition_exchange_cost(agg_exch, broadcast_threshold, num_workers)
+            profile.repartition_net(agg_exch, broadcast_threshold, num_workers)
         } else {
             0
         };
-        let cost =
-            inp_cost.saturating_add(PhysicalCost::new(net, agg_est.est_bytes, agg_est.est_bytes));
+        let cost = inp_cost.saturating_add(profile.hash_agg_cost(
+            net,
+            input_est.est_bytes,
+            agg_est.est_bytes,
+            self.config.memory_limit_bytes,
+        ));
         Ok(search::PhysWinner {
             plan: Arc::new(plan),
             delivered,
@@ -217,15 +223,21 @@ impl PhysicalPlanner<'_> {
             preferred,
             window_hint,
         )?;
+        let input_est = engine.demanded_size(input, scope);
         let agg_est = engine.demanded_size(logical, scope);
+        let profile = self.config.cost_profile;
         let broadcast_threshold = self.config.effective_broadcast_threshold_bytes(num_workers);
         let net = if num_workers > 1 && agg_exch > 0 {
-            goose_ir::stats::repartition_exchange_cost(agg_exch, broadcast_threshold, num_workers)
+            profile.repartition_net(agg_exch, broadcast_threshold, num_workers)
         } else {
             0
         };
-        let cost =
-            inp_cost.saturating_add(PhysicalCost::new(net, agg_est.est_bytes, agg_est.est_bytes));
+        let cost = inp_cost.saturating_add(profile.hash_agg_cost(
+            net,
+            input_est.est_bytes,
+            agg_est.est_bytes,
+            self.config.memory_limit_bytes,
+        ));
         Ok((plan, cost))
     }
 
