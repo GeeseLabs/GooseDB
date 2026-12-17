@@ -524,7 +524,11 @@ impl TimeoutCache {
             .cloned()
             .unwrap_or_else(|| crate::ExecGlobalContext::current().receive_pool());
         let mut charge = crate::MemoryReservation::new(Some(pool), "TCP receive");
-        if let Err(error) = charge.try_resize(len) {
+        // A pull reply is charged before the shuffle reader can arbitrate
+        // its wire and decode buffers. Reclaim downstream runs here too,
+        // while the body is still on the socket and outside the stream lock.
+        let admission = admit_receive(&mut charge, len, tag, receive_pool, deadline);
+        if let Err(error) = admission {
             // Small control messages must still run when data has filled the pool.
             if len <= MAX_SPLIT_FRAME_BYTES && !is_bulk_tag(tag) {
                 let mut scratch = [0; MAX_SPLIT_FRAME_BYTES];
@@ -820,6 +824,28 @@ pub(super) fn is_bulk_tag(tag: u8) -> bool {
 /// Other frames keep the deadline their caller chose.
 pub(super) fn is_shuffle_transfer_tag(tag: u8) -> bool {
     is_bulk_tag(tag) && tag != WireMessage::RESULT_BATCH_TAG
+}
+
+pub(super) fn admit_receive(
+    charge: &mut crate::MemoryReservation,
+    len: usize,
+    tag: u8,
+    receive_pool: Option<&Arc<crate::MemoryPool>>,
+    deadline: Instant,
+) -> exn::Result<(), crate::error::ExecError> {
+    if let Some(pool) = receive_pool.filter(|_| is_shuffle_transfer_tag(tag)) {
+        pool.spill_arbiter.retry(
+            || charge.try_resize(len),
+            || {
+                time_remaining(deadline).map_err(|e| {
+                    crate::error::ExecError::cancelled(format!("Shuffle receive interrupted: {e}"))
+                })?;
+                Ok(())
+            },
+        )
+    } else {
+        charge.try_resize(len)
+    }
 }
 
 #[derive(Clone, Copy)]

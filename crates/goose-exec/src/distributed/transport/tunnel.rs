@@ -343,7 +343,8 @@ impl TunnelSession {
             {
                 let mut res =
                     crate::MemoryReservation::new(Some(Arc::clone(pool)), "Tunnel RPC reply");
-                res.try_grow(raw.len())
+                let tag = raw.first().copied().unwrap_or(0);
+                super::framing::admit_receive(&mut res, raw.len(), tag, receive_pool, deadline)
                     .map_err(DistributedError::from_exec)?;
                 Some(res)
             } else {

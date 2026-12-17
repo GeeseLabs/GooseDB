@@ -3059,27 +3059,17 @@ fn merge_minimum_workspace_pre_reserves_before_reading_run() {
     assert_eq!(pool.reserved_bytes(), 0);
 }
 
-#[test]
-fn wide_ordered_copy_spills_and_preserves_global_order() {
-    use std::io::BufRead;
-
-    use goose_ir::SinkFormat;
-    use goose_ir::SinkSpec;
-    use goose_ir::SinkWriteMode;
-    use goose_vector::SpillRuntime;
-
-    let dir = crate::common::TestDir::new("wide_ordered_copy");
-    let target = dir.join("sorted.csv");
+fn wide_sort_input(chunks: i64, width: usize) -> (Schema, Vec<RowVector>, String) {
     let schema = Schema::new(vec![
         Field::new("k", DataType::Int64, false),
         Field::new("v", DataType::Utf8, false),
     ]);
-    let payload = "x".repeat(4096);
-    let batches = (0..24)
+    let payload = "x".repeat(width);
+    let batches = (0..chunks)
         .map(|chunk| {
             let keys = (0..1024)
                 .rev()
-                .map(|row| ScalarValue::Int64(row * 24 + chunk))
+                .map(|row| ScalarValue::Int64(row * chunks + chunk))
                 .collect();
             make_batch(
                 &schema,
@@ -3087,6 +3077,32 @@ fn wide_ordered_copy_spills_and_preserves_global_order() {
             )
         })
         .collect();
+    (schema, batches, payload)
+}
+
+fn assert_ordered_csv(target: &std::path::Path, rows: u64, payload: &str) {
+    use std::io::BufRead;
+    let mut lines = std::io::BufReader::new(std::fs::File::open(target).unwrap()).lines();
+    assert_eq!(lines.next().unwrap().unwrap(), "k,v");
+    for k in 0..rows {
+        let line = lines.next().unwrap().unwrap();
+        let (key, value) = line.split_once(',').unwrap();
+        assert_eq!(key, k.to_string());
+        assert_eq!(value, payload);
+    }
+    assert!(lines.next().is_none());
+}
+
+#[test]
+fn wide_ordered_copy_spills_and_preserves_global_order() {
+    use goose_ir::SinkFormat;
+    use goose_ir::SinkSpec;
+    use goose_ir::SinkWriteMode;
+    use goose_vector::SpillRuntime;
+
+    let dir = crate::common::TestDir::new("wide_ordered_copy");
+    let target = dir.join("sorted.csv");
+    let (schema, batches, payload) = wide_sort_input(24, 4096);
     let catalog = memory_catalog("input", &schema, batches);
     let plan = PhysicalPlan::Sink {
         input: Box::new(PhysicalPlan::Sort {
@@ -3116,13 +3132,74 @@ fn wide_ordered_copy_spills_and_preserves_global_order() {
     assert!(spill.files_created() > 0);
     assert_eq!(pool.reserved_bytes(), 0);
     assert!(pool.peak_bytes() <= limit);
-    let mut lines = std::io::BufReader::new(std::fs::File::open(target).unwrap()).lines();
-    assert_eq!(lines.next().unwrap().unwrap(), "k,v");
-    for k in 0..summary.rows_written {
-        let line = lines.next().unwrap().unwrap();
-        let (key, value) = line.split_once(',').unwrap();
-        assert_eq!(key, k.to_string());
-        assert_eq!(value, payload);
-    }
-    assert!(lines.next().is_none());
+    assert_ordered_csv(&target, summary.rows_written, &payload);
+}
+
+#[test]
+fn distributed_sort_releases_runs_for_shuffle_decode() {
+    use goose_ir::SinkFormat;
+    use goose_ir::SinkSpec;
+    use goose_ir::SinkWriteMode;
+
+    let dir = crate::common::TestDir::new("exchange_sort");
+    let (schema, batches, payload) = wide_sort_input(32, 2048);
+    let catalog = memory_catalog("input", &schema, batches);
+    let plan = goose_ir::test_support::bind_test_plan(LogicalPlan::Sort {
+        input: Box::new(LogicalPlan::TableScan(TableScanSpec::new("input", schema))),
+        exprs: vec![SortExpr::new(col("k"), true, false)],
+    });
+    let limit = 128 << 20;
+    let config = ExecutionConfig::default()
+        .with_num_drivers(2)
+        .with_morsel_size(1024)
+        .with_memory_limit_bytes(Some(limit));
+    let worker = || {
+        WorkerNode::start_with_storage(
+            "127.0.0.1:0",
+            config.clone(),
+            goose_io::io_storage_provider_with_spill_dir(Some(dir.join("spill"))),
+        )
+        .unwrap()
+    };
+    let mut w1 = worker();
+    let mut w2 = worker();
+    let config = config.with_execution_mode(ExecutionMode::DistributedTcp {
+        worker_addrs: vec![w1.addr(), w2.addr()],
+    });
+    let target = dir.join("ordered.csv");
+    let physical = PhysicalPlanner::new(&config, &catalog)
+        .plan_sink(
+            &plan,
+            &SinkSpec::new(
+                target.to_string_lossy(),
+                SinkFormat::Csv,
+                SinkWriteMode::Overwrite,
+            ),
+        )
+        .unwrap();
+    assert!(physical.display_tree().contains("ShuffleExchangeExec"));
+    let result = Coordinator::execute_with_sink_runtime(
+        &physical,
+        &config,
+        &catalog,
+        goose_io::io_sink_runtime(),
+    );
+    w1.stop();
+    w2.stop();
+    let (_, profile) = result.unwrap();
+    assert!(profile.spilled_bytes > 0);
+    assert!(
+        profile
+            .stage_telemetry
+            .iter()
+            .any(|s| s.worker_samples.len() == 2)
+    );
+    assert!(
+        profile
+            .stage_telemetry
+            .iter()
+            .flat_map(|s| &s.worker_samples)
+            .all(|w| w.peak_memory_bytes <= limit as u64)
+    );
+    assert_ordered_csv(&target, 32 * 1024, &payload);
 }
