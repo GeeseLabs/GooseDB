@@ -23,7 +23,8 @@ use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::col_ref;
-use goose_ir::properties::LogicalProperties;
+use goose_ir::memo::PlanMemo;
+use goose_ir::memo::ScopeId;
 use goose_ir::properties::SchemaSlotIndex;
 
 use super::cte::Replay;
@@ -39,7 +40,17 @@ impl OptimizerRule for ProjectionPruning {
     }
 
     fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), IrError> {
-        prune_output(plan, false)
+        let mut memo = PlanMemo::new();
+        prune_output(plan, false, &mut memo)
+    }
+
+    fn optimize_with_memo(
+        &self,
+        plan: LogicalPlan,
+        _stats: Option<&dyn goose_ir::StatisticsProvider>,
+        memo: &mut PlanMemo,
+    ) -> Result<(LogicalPlan, bool), IrError> {
+        prune_output(plan, false, memo)
     }
 }
 
@@ -53,11 +64,25 @@ impl OptimizerRule for FinalProjectionPruning {
     }
 
     fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), IrError> {
-        prune_output(plan, true)
+        let mut memo = PlanMemo::new();
+        prune_output(plan, true, &mut memo)
+    }
+
+    fn optimize_with_memo(
+        &self,
+        plan: LogicalPlan,
+        _stats: Option<&dyn goose_ir::StatisticsProvider>,
+        memo: &mut PlanMemo,
+    ) -> Result<(LogicalPlan, bool), IrError> {
+        prune_output(plan, true, memo)
     }
 }
 
-fn prune_output(plan: LogicalPlan, join_payloads: bool) -> Result<(LogicalPlan, bool), IrError> {
+fn prune_output(
+    plan: LogicalPlan,
+    join_payloads: bool,
+    memo: &mut PlanMemo,
+) -> Result<(LogicalPlan, bool), IrError> {
     let required = plan
         .schema_ref()
         .fields
@@ -65,13 +90,45 @@ fn prune_output(plan: LogicalPlan, join_payloads: bool) -> Result<(LogicalPlan, 
         .map(Field::column_id)
         .filter(|id| id.is_bound())
         .collect();
-    prune_node(plan, &required, join_payloads)
+    prune_node_with_memo(plan, &required, join_payloads, memo)
 }
 
+#[cfg(feature = "test-utils")]
 pub(crate) fn prune_node(
     plan: LogicalPlan,
     required: &HashSet<ColumnId>,
     join_payloads: bool,
+) -> Result<(LogicalPlan, bool), IrError> {
+    let mut memo = PlanMemo::new();
+    prune_node_with_memo(plan, required, join_payloads, &mut memo)
+}
+
+#[stacksafe::stacksafe]
+fn contains_left_or_right_join(plan: &LogicalPlan) -> bool {
+    if matches!(
+        plan,
+        LogicalPlan::Join {
+            kind: goose_ir::JoinKind::Regular(JoinType::Left | JoinType::Right),
+            ..
+        }
+    ) {
+        return true;
+    }
+    let mut found = false;
+    let Ok(()) = plan.try_for_each_child(|child| {
+        if !found && contains_left_or_right_join(child) {
+            found = true;
+        }
+        Ok::<_, std::convert::Infallible>(())
+    });
+    found
+}
+
+fn prune_node_with_memo(
+    plan: LogicalPlan,
+    required: &HashSet<ColumnId>,
+    join_payloads: bool,
+    memo: &mut PlanMemo,
 ) -> Result<(LogicalPlan, bool), IrError> {
     let mut uses = CteUses::default();
     if super::cte::contains_cte(&plan) {
@@ -83,9 +140,10 @@ pub(crate) fn prune_node(
         join_payloads,
         uses: uses.slots,
         projections: HashMap::new(),
-        facts: HashMap::new(),
+        scope: ScopeId::EMPTY,
+        track_cte_facts: contains_left_or_right_join(&plan),
     };
-    prune(plan, required, &state)
+    prune(plan, required, &state, memo)
 }
 
 pub(crate) mod types {
@@ -153,7 +211,8 @@ struct PruneState {
     join_payloads: bool,
     uses: HashMap<u64, HashSet<usize>>,
     projections: HashMap<u64, Vec<usize>>,
-    facts: HashMap<u64, LogicalProperties>,
+    scope: ScopeId,
+    track_cte_facts: bool,
 }
 
 fn window_keep_flags(
@@ -517,8 +576,9 @@ fn prune_join_input(
     plan: LogicalPlan,
     required: &HashSet<ColumnId>,
     uses: &PruneState,
+    memo: &mut PlanMemo,
 ) -> Result<(LogicalPlan, bool), IrError> {
-    let (plan, changed) = prune(plan, required, uses)?;
+    let (plan, changed) = prune(plan, required, uses, memo)?;
     if uses.join_payloads
         && matches!(
             plan,
@@ -554,12 +614,13 @@ fn prune(
     mut plan: LogicalPlan,
     required: &HashSet<ColumnId>,
     uses: &PruneState,
+    memo: &mut PlanMemo,
 ) -> Result<(LogicalPlan, bool), IrError> {
     #[cfg(feature = "test-utils")]
     TEST_PRUNE_VISITS.with(|c| c.set(c.get() + 1));
     if let Some((_, keys)) = passthrough_input(&plan, required) {
         let result = goose_ir::map_plan_children(plan, |p| {
-            let (data, transformed) = prune(p, &keys, uses)?;
+            let (data, transformed) = prune(p, &keys, uses, memo)?;
             Ok(goose_ir::Transformed { data, transformed })
         })?;
         return Ok((result.data, result.transformed));
@@ -629,7 +690,7 @@ fn prune(
                 };
 
             let child_req = required_for(input, HashSet::new(), &final_exprs);
-            let (new_input, child_changed) = prune(input.take(), &child_req, uses)?;
+            let (new_input, child_changed) = prune(input.take(), &child_req, uses, memo)?;
             **input = new_input;
             *exprs = final_exprs;
             *schema = final_schema;
@@ -665,7 +726,7 @@ fn prune(
                 required.clone(),
                 kept_windows.iter().flat_map(|w| w.expressions()),
             );
-            let (new_input, child_changed) = prune(input.take(), &child_req, uses)?;
+            let (new_input, child_changed) = prune(input.take(), &child_req, uses, memo)?;
             if kept_windows.is_empty() {
                 return Ok((new_input, true));
             }
@@ -725,7 +786,7 @@ fn prune(
                 HashSet::new(),
                 group_exprs.iter().chain(aggr_exprs.iter()),
             );
-            let (new_input, input_changed) = prune(input.take(), &child_req, uses)?;
+            let (new_input, input_changed) = prune(input.take(), &child_req, uses, memo)?;
             **input = new_input;
             Ok((plan, changed || input_changed))
         }
@@ -742,8 +803,8 @@ fn prune(
                 required,
             );
             if let goose_ir::JoinKind::Asof(asof) = kind {
-                let (new_left, lc) = prune(left.take(), &left_req, uses)?;
-                let (new_right, rc) = prune(right.take(), &right_req, uses)?;
+                let (new_left, lc) = prune(left.take(), &left_req, uses, memo)?;
+                let (new_right, rc) = prune(right.take(), &right_req, uses, memo)?;
                 let new_schema = Schema::new(JoinType::from(asof.join_type).output_columns(
                     new_left.schema().fields,
                     new_right.schema().fields,
@@ -759,8 +820,8 @@ fn prune(
                 unreachable!("asof handled above");
             };
 
-            let (new_left, lc) = prune_join_input(left.take(), &left_req, uses)?;
-            let (new_right, rc) = prune_join_input(right.take(), &right_req, uses)?;
+            let (new_left, lc) = prune_join_input(left.take(), &left_req, uses, memo)?;
+            let (new_right, rc) = prune_join_input(right.take(), &right_req, uses, memo)?;
             let ls = new_left.schema();
             let rs = new_right.schema();
             if matches!(join_type, JoinType::Left | JoinType::Right) {
@@ -791,11 +852,11 @@ fn prune(
                             })
                             .collect::<Option<Vec<_>>>();
                         if keys.is_some_and(|k| {
-                            let facts = LogicalProperties::in_scope(nullable, &uses.facts);
+                            let facts = memo.properties(nullable, uses.scope);
                             facts.infallible && facts.unique_on(&k)
                         }) {
                             let preserved = if preserve_left { new_left } else { new_right };
-                            return Ok((prune(preserved, required, uses)?.0, true));
+                            return Ok((prune(preserved, required, uses, memo)?.0, true));
                         }
                     }
                 }
@@ -828,11 +889,17 @@ fn prune(
             let mut local = uses.clone();
             let mut changed = false;
             for cte in ctes.iter_mut() {
-                local.facts.remove(&cte.id);
+                let outer_scope = local.scope;
+                let def_scope = if local.track_cte_facts {
+                    memo.mask_scope(outer_scope, cte.id)
+                } else {
+                    outer_scope
+                };
+                local.scope = def_scope;
                 local.projections.remove(&cte.id);
                 let original = cte.plan.schema();
                 let wanted = producer_keys(&original, local.uses.get(&cte.id));
-                let (mut child, child_changed) = prune(cte.plan.take(), &wanted, &local)?;
+                let (mut child, child_changed) = prune(cte.plan.take(), &wanted, &local, memo)?;
                 changed |= child_changed;
                 let schema = child.schema();
                 let keep = required_indices(&schema, &wanted);
@@ -847,9 +914,13 @@ fn prune(
                     };
                     changed = true;
                 }
-                local
-                    .facts
-                    .insert(cte.id, LogicalProperties::in_scope(&child, &local.facts));
+                if local.track_cte_facts {
+                    let def_id = memo.intern(&child);
+                    let _ = memo.properties_for_id(&child, def_id, def_scope);
+                    local.scope = memo.extend_scope(outer_scope, cte.id, def_id, def_scope);
+                } else {
+                    local.scope = outer_scope;
+                }
                 let output = child.schema_ref();
                 if output.len() < original.len() {
                     count_fields(output.len());
@@ -865,7 +936,7 @@ fn prune(
                 }
                 cte.plan = child;
             }
-            let (new_body, body_changed) = prune(body.take(), required, &local)?;
+            let (new_body, body_changed) = prune(body.take(), required, &local, memo)?;
             changed |= body_changed;
             **body = new_body;
             Ok((plan, changed))
@@ -887,13 +958,13 @@ fn prune(
                         .map(Field::column_id)
                         .filter(|id| id.is_bound())
                         .collect();
-                    branches.push(prune(projected, &wanted, uses)?.0);
+                    branches.push(prune(projected, &wanted, uses, memo)?.0);
                 }
                 *inputs = branches;
                 *schema = schema.project(&keep)?;
                 return Ok((plan, true));
             }
-            let (new_inputs, any_changed) = prune_set_inputs(std::mem::take(inputs), uses)?;
+            let (new_inputs, any_changed) = prune_set_inputs(std::mem::take(inputs), uses, memo)?;
             *inputs = new_inputs;
             Ok((plan, any_changed))
         }
@@ -906,6 +977,7 @@ fn prune(
 fn prune_set_inputs(
     inputs: Vec<LogicalPlan>,
     uses: &PruneState,
+    memo: &mut PlanMemo,
 ) -> Result<(Vec<LogicalPlan>, bool), IrError> {
     let mut changed = false;
     let mut children = Vec::with_capacity(inputs.len());
@@ -917,7 +989,7 @@ fn prune_set_inputs(
             .map(Field::column_id)
             .filter(|id| id.is_bound())
             .collect();
-        let (child, pruned) = prune(input, &required, uses)?;
+        let (child, pruned) = prune(input, &required, uses, memo)?;
         changed |= pruned;
         children.push(child);
     }
