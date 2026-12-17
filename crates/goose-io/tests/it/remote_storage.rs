@@ -972,6 +972,15 @@ async fn commit_custom_single_file_rejects_unowned_s3_staging_uri_without_deleti
 }
 
 fn csv_upload(addr: SocketAddr, rows: usize, width: usize) -> goose_io::sink::DriverSinkOutcome {
+    try_csv_upload(addr, rows, width, None).unwrap()
+}
+
+fn try_csv_upload(
+    addr: SocketAddr,
+    rows: usize,
+    width: usize,
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> exn::Result<goose_io::sink::DriverSinkOutcome, goose_io::IoError> {
     use goose_io::sink::DriverSinkWriter;
     use goose_io::sink::SinkConfig;
     use goose_io::sink::SinkFormat;
@@ -1001,6 +1010,7 @@ fn csv_upload(addr: SocketAddr, rows: usize, width: usize) -> goose_io::sink::Dr
     .unwrap();
     let stage = staging_dir_for_location(&location, "upload");
     let mut writer = DriverSinkWriter::new(config, schema, stage, 0, 0).unwrap();
+    writer.set_cancelled(cancel);
     writer.set_io_wait(|signal, observed| {
         let (tx, rx) = std::sync::mpsc::channel();
         if signal.subscribe(Arc::new(Ready(tx)), observed) {
@@ -1009,8 +1019,60 @@ fn csv_upload(addr: SocketAddr, rows: usize, width: usize) -> goose_io::sink::Dr
         }
         Ok(())
     });
-    writer.write_batch(&batch).unwrap();
-    writer.finish().unwrap()
+    writer.write_batch(&batch)?;
+    writer.finish()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupted_sink_aborts_multipart_and_wakes_driver() {
+    use std::time::Duration;
+    for deadline in [None, Some(3000)] {
+        let dir = TestDir::new("interrupted_sink");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stats = Arc::new(s1::Stats::new());
+        let config = s1::Config {
+            bucket: BUCKET.into(),
+            root: dir.path().to_owned(),
+            min_part_size: s1::DEFAULT_MIN_PART_SIZE,
+            faults: s1::ReadFaults {
+                write_bytes_per_second: 64 << 10,
+                ..Default::default()
+            },
+        };
+        let server = tokio::spawn(s1::serve(config, listener, stats.clone()));
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel = flag.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            let _scope = goose_vector::QueryDeadline::after_ms(deadline).enter();
+            try_csv_upload(addr, 2304, 8192, Some(cancel)).expect_err("interrupted upload")
+        });
+        if deadline.is_none() {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while stats.snapshot(None)["by_request_type"]["multipart_init"]["requests"] != 1 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+        let error = tokio::time::timeout(Duration::from_secs(8), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(error.code, goose_ir::ErrorCode::Cancelled, "{error:?}");
+        let counters = &stats.snapshot(None)["by_request_type"];
+        assert_eq!(counters["multipart_abort"]["requests"], 1, "{counters}");
+        assert_eq!(counters["multipart_complete"]["requests"], 0);
+        assert!(
+            std::fs::read_dir(dir.join("output"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        server.abort();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

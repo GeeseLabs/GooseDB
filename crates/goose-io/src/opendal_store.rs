@@ -1263,7 +1263,7 @@ impl OpenDalObjectStore {
         }
         .await;
         if result.is_err() {
-            let _ = writer.abort().await;
+            crate::parquet_writer::abort_upload(writer).await;
         }
         result
     }
@@ -1282,9 +1282,10 @@ impl OpenDalObjectStore {
         key: &str,
         part_bytes: usize,
         exclusive: bool,
+        cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> exn::Result<opendal::Writer, IoError> {
         transport::STAGED_UPLOAD
-            .scope((), self.sink_writer(key, part_bytes, 1, exclusive))
+            .scope(cancelled, self.sink_writer(key, part_bytes, 1, exclusive))
             .await
     }
 

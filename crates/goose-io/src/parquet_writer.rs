@@ -72,12 +72,21 @@ pub(crate) type Upload = BufWriter<ObjectWriter>;
 /// fails, the scheduler can retire this driver before it polls the result.
 struct InFlight(Option<opendal::Writer>);
 
+// The transport captured the query deadline at open time. Give DELETE
+// its own bounded cleanup window even after that deadline has expired.
+pub(crate) async fn abort_upload(mut writer: opendal::Writer) {
+    let deadline = goose_vector::QueryDeadline::after_ms(Some(15_000));
+    let abort = crate::shuffle_store::ABORT_DEADLINE.scope(deadline, writer.abort());
+    let _ = crate::object_store::before_deadline(deadline, async {
+        Ok(crate::object_store::scope_io(deadline, abort).await)
+    })
+    .await;
+}
+
 impl Drop for InFlight {
     fn drop(&mut self) {
-        if let Some(mut writer) = self.0.take() {
-            drop(crate::object_store::spawn_io(async move {
-                let _ = writer.abort().await;
-            }));
+        if let Some(writer) = self.0.take() {
+            drop(crate::object_store::spawn_io(abort_upload(writer)));
         }
     }
 }
@@ -87,13 +96,15 @@ impl ObjectWriter {
         store: Arc<crate::OpenDalObjectStore>,
         key: String,
         exclusive: bool,
+        cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
         wait: Option<goose_vector::source::SinkIoWait>,
         reservation: Option<goose_vector::SinkMemoryReservation>,
     ) -> exn::Result<Upload, IoError> {
         let st = store.clone();
         let uri = key.clone();
         let writer = wait_for_upload(wait, async move {
-            st.staged_writer(&uri, PART_BYTES, exclusive).await
+            st.staged_writer(&uri, PART_BYTES, exclusive, cancelled)
+                .await
         })?;
         Ok(Self::buffered(store, key, writer, wait, reservation))
     }
@@ -150,7 +161,18 @@ impl ObjectWriter {
             Ok((pending, result))
         })?;
         self.writer = pending.0.take();
+        // BufWriter retries buffered bytes on drop. A failed part must
+        // never be submitted again by that implicit flush.
+        if result.is_err() {
+            self.abort();
+        }
         result
+    }
+
+    fn abort(&mut self) {
+        if let Some(writer) = self.writer.take() {
+            crate::object_store::run_cleanup_io(abort_upload(writer));
+        }
     }
 }
 
@@ -197,9 +219,7 @@ impl Write for ObjectWriter {
 
 impl Drop for ObjectWriter {
     fn drop(&mut self) {
-        if let Some(mut writer) = self.writer.take() {
-            let _ = crate::object_store::run_cleanup_io(async move { writer.abort().await });
-        }
+        self.abort();
     }
 }
 

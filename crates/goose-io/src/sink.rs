@@ -1576,6 +1576,7 @@ impl DriverSinkWriter {
 
     /// Streams a `RowVector` (compacted or with an active selection vector) into staged file(s).
     pub fn write_batch(&mut self, batch: &RowVector) -> exn::Result<(), IoError> {
+        self.check_cancelled()?;
         let compact = batch.compact();
         if compact.num_rows == 0 {
             return Ok(());
@@ -2022,6 +2023,7 @@ impl DriverSinkWriter {
             self.remote_store.clone().expect("remote part"),
             uri,
             exclusive,
+            self.cancelled.clone(),
             self.io_wait,
             reservation,
         )
@@ -2076,6 +2078,7 @@ impl DriverSinkWriter {
     }
 
     fn close_active_writer(&mut self, active: ActivePartWriter) -> exn::Result<(), IoError> {
+        self.check_cancelled()?;
         if let PartWriterInner::Custom(w) = active.writer {
             return self.close_custom_part(w, active.relative_path, active.partition_values);
         }

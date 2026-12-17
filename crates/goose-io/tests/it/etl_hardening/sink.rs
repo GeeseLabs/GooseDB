@@ -418,6 +418,16 @@ fn partition_writers_evict_and_reopen_without_losing_rows() {
         let outcome = writer.finish().unwrap();
         assert_eq!(outcome.rows_written, 1001);
         assert_eq!(outcome.staged_files.len(), 1001);
+        let names: std::collections::HashSet<_> = outcome
+            .staged_files
+            .iter()
+            .map(|file| {
+                std::path::Path::new(&file.relative_path)
+                    .file_name()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(names.len(), 1001);
         assert!(
             outcome
                 .staged_files
