@@ -214,7 +214,7 @@ fn independent_stages_overlap_and_preserve_branch_order() {
             &mut plan,
             4,
             &super::stage_layout::Layouts::new(None, 0),
-            &|inner, id, _| {
+            &|inner, id, _, _| {
                 let PhysicalPlan::EmptyRelation {
                     produce_one_row, ..
                 } = inner
@@ -274,7 +274,7 @@ fn concurrent_cte_consumers_observe_one_initialization_and_the_same_error() {
             &mut plan,
             4,
             &super::stage_layout::Layouts::new(None, 0),
-            &|_, _, _| {
+            &|_, _, _, _| {
                 count.fetch_add(1, Ordering::Relaxed);
                 if fail {
                     Err(DistributedError::internal("CTE producer failed"))

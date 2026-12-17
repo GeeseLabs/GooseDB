@@ -39,6 +39,8 @@ use crate::operators::subquery_join;
 enum State {
     Empty,
     ContainsNull,
+    /// Globally non-empty build with no NULL keys, while this worker's local partition is empty.
+    NonEmptyNoKeys,
     Keys(Box<(Lookup, MemoryReservation)>),
 }
 
@@ -65,8 +67,39 @@ impl Membership {
         metrics: Arc<OperatorMetrics>,
         fast_paths: &crate::FastPathSwitches,
         right_profile: ExecutionProfileNode,
+        global_facts: Option<subquery_join::MembershipFacts>,
     ) -> exn::Result<Self, ExecError> {
-        let state = if batch.num_rows == 0 {
+        let state = if let Some(facts) = global_facts {
+            if facts.right_is_empty {
+                State::Empty
+            } else if facts.right_has_null {
+                State::ContainsNull
+            } else if batch.num_rows == 0 {
+                State::NonEmptyNoKeys
+            } else {
+                let column = batch.column(member_slot);
+                let mut decode = MemoryReservation::new(memory_pool.clone(), "NOT IN build keys");
+                if !matches!(column, Vector::Flat(_)) {
+                    decode.try_grow(column.decoded_bytes())?;
+                }
+                let key = column.to_flat();
+                if key.nulls().is_some_and(|valid| !valid.all_set())
+                    || key.data_type() == DataType::Null
+                {
+                    State::ContainsNull
+                } else {
+                    let (index, charge) = subquery_join::reserved_lookup(
+                        vec![key],
+                        batch.num_rows,
+                        num_drivers,
+                        memory_pool,
+                        Some(&mut decode),
+                        fast_paths,
+                    )?;
+                    State::Keys(Box::new((index, charge)))
+                }
+            }
+        } else if batch.num_rows == 0 {
             State::Empty
         } else {
             let column = batch.column(member_slot);
@@ -125,6 +158,23 @@ impl Membership {
         let keep = match &self.state {
             State::Empty => true, // Even a NULL needle is absent from the empty set.
             State::ContainsNull => false, // A match is FALSE and every other answer UNKNOWN.
+            State::NonEmptyNoKeys => {
+                // Another partition holds non-NULL keys: NULL probes are UNKNOWN, non-NULL probes
+                // survive.
+                let n = batch.num_rows;
+                let column = batch.column(self.probe);
+                let mut mask = MutableBitmap::with_capacity(n);
+                for row in 0..n {
+                    mask.push(
+                        batch.selection.as_ref().is_none_or(|s| s.is_selected(row))
+                            && !column.is_null(row),
+                    );
+                }
+                let sel = SelectivityVector::from_bitmap(mask.freeze());
+                let keep = !sel.is_empty_selection();
+                batch = batch.with_selection(sel);
+                keep
+            }
             State::Keys(lookup) => {
                 let (index, _charge) = lookup.as_ref();
                 let n = batch.num_rows;

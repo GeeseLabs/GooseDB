@@ -1,5 +1,6 @@
 ---
 source: crates/goose-dataframe/tests/behavior/distributed_plan_golden.rs
+assertion_line: 1214
 ---
 === A01_star_8_tables ===
   w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,Join+Scan(dim_address)), Inner(k=1,b=R,Join+Scan(dim_customer)), Inner(k=1,b=R,Join+Scan(dim_channel)), Inner(k=1,b=R,Join+Scan(dim_promo)), Inner(k=1,b=R,Join+Scan(dim_store)), Inner(k=1,b=R,Join+Scan(dim_item)), Inner(k=1,b=R,Scan(fact_store)+Scan(dim_date))] aggs=[S]
@@ -78,9 +79,9 @@ source: crates/goose-dataframe/tests/behavior/distributed_plan_golden.rs
   w=64 ex=1(H:1,B:0,S:0,RR:0) aggs=[F,P] win=[G:Lim]
 === A16_mixed_outer_semi_anti ===
   w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[LMarkIn(k=1,b=R,Join+Scan(fact_web)), LSemi(k=1,b=R,Join+Scan(dim_customer)), Left(k=2,b=R,Join+Scan(fact_returns)), Inner(k=1,b=R,Scan(fact_store)+Scan(dim_date))] aggs=[S]
-  w=4  ex=6(H:3,B:3,S:0,RR:0) joins=[LMarkIn(k=1,b=R,Join+B:fact_web), LSemi(k=1,b=R,Join+B:dim_customer), Left(k=2,b=R,H(2):Join+H(2):fact_returns), Inner(k=1,b=R,Scan(fact_store)+B:dim_date)] aggs=[F,P]
-  w=16 ex=6(H:3,B:3,S:0,RR:0) joins=[LMarkIn(k=1,b=R,Join+B:fact_web), LSemi(k=1,b=R,Join+B:dim_customer), Left(k=2,b=R,H(2):Join+H(2):fact_returns), Inner(k=1,b=R,Scan(fact_store)+B:dim_date)] aggs=[F,P]
-  w=64 ex=6(H:4,B:2,S:0,RR:0) joins=[LMarkIn(k=1,b=R,Join+B:fact_web), LSemi(k=1,b=R,H(1):Join+H(1):dim_customer), Left(k=2,b=R,H(2):Join+H(2):fact_returns), Inner(k=1,b=R,Scan(fact_store)+B:dim_date)] aggs=[S]
+  w=4  ex=6(H:4,B:2,S:0,RR:0) joins=[LMarkIn(k=1,b=R,Join+H(1):fact_web), LSemi(k=1,b=R,Join+B:dim_customer), Left(k=2,b=R,H(1):Join+H(1):fact_returns), Inner(k=1,b=R,Scan(fact_store)+B:dim_date)] aggs=[F,P]
+  w=16 ex=6(H:4,B:2,S:0,RR:0) joins=[LMarkIn(k=1,b=R,Join+H(1):fact_web), LSemi(k=1,b=R,Join+B:dim_customer), Left(k=2,b=R,H(1):Join+H(1):fact_returns), Inner(k=1,b=R,Scan(fact_store)+B:dim_date)] aggs=[F,P]
+  w=64 ex=8(H:7,B:1,S:0,RR:0) joins=[LMarkIn(k=1,b=R,H(1):Join+H(1):fact_web), LSemi(k=1,b=R,H(1):Join+H(1):dim_customer), Left(k=2,b=R,H(2):Join+H(2):fact_returns), Inner(k=1,b=R,Scan(fact_store)+B:dim_date)] aggs=[F,P]
 === A17_cross_side_or_disjunction ===
   w=1  ex=0(H:0,B:0,S:0,RR:0) joins=[Inner(k=1,b=R,Join+Join), Inner(k=1,b=R,Scan(fact_store)+Scan(dim_date)), Inner(k=1,b=R,Scan(dim_customer)+Scan(dim_address))] aggs=[S]
   w=4  ex=6(H:5,B:1,S:0,RR:0) joins=[Inner(k=1,b=R,H(1):Join+H(1):Join), Inner(k=1,b=R,Scan(fact_store)+B:dim_date), Inner(k=1,b=R,H(1):dim_customer+H(1):dim_address)] aggs=[F,P]

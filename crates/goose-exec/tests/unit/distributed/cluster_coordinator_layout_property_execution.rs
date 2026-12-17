@@ -94,7 +94,11 @@ fn observed(
     layouts: &Layouts,
     mut plan: P,
 ) -> (Distribution, Vec<(usize, Row)>) {
-    let exchange = |child: &P, id, part| local.dispatch(child, Some((id, part)), None).map(|_| ());
+    let exchange = |child: &P, id, part, track_null_key| {
+        local
+            .dispatch(child, Some((id, part, track_null_key)), None)
+            .map(|_| ())
+    };
     local
         .state
         .resolve(&mut plan, local.workers, layouts, &exchange)
@@ -107,7 +111,7 @@ fn observed(
     crate::planner::build_side::prepare(&mut plan, local.state.catalog);
     let capture = SHARED_EXCHANGE | local.state.next_exchange.fetch_add(1, Ordering::Relaxed);
     local
-        .dispatch(&plan, Some((capture, Partitioning::Single)), None)
+        .dispatch(&plan, Some((capture, Partitioning::Single, false)), None)
         .unwrap();
     let mut inboxes = local.inboxes.lock();
     let mut output = Vec::new();

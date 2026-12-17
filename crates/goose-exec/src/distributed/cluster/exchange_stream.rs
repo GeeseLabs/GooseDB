@@ -392,6 +392,7 @@ pub struct CompletedExchange {
     pub per_bucket_rows: Vec<u64>,
     pub per_bucket_bytes: Vec<u64>,
     pub broadcast_buckets: Vec<u16>,
+    pub membership_facts: Option<crate::operators::subquery_join::MembershipFacts>,
 }
 
 impl CompletedExchange {
@@ -421,6 +422,12 @@ impl CompletedExchange {
         let is_broadcast = matches!(part, Partitioning::Broadcast);
         let is_hash = matches!(part, Partitioning::Hash(_, _));
         let broadcast_buckets = if is_broadcast { vec![0] } else { Vec::new() };
+        let membership_facts =
+            out.track_null_key
+                .then(|| crate::operators::subquery_join::MembershipFacts {
+                    right_is_empty: total_rows == 0,
+                    right_has_null: stats.iter().any(|st| st.has_null_key),
+                });
         Self {
             replayable: !out.stream_overlap && stats.iter().all(|st| st.output.is_some()),
             committed,
@@ -434,6 +441,7 @@ impl CompletedExchange {
             per_bucket_rows,
             per_bucket_bytes,
             broadcast_buckets,
+            membership_facts,
         }
     }
 }
@@ -460,6 +468,7 @@ pub struct StageExchanges<'a> {
     pub(super) stage_telemetry: Mutex<Vec<StageExecutionSummary>>,
     pub(super) exchange_profiles: Mutex<HashMap<u64, ExecutionProfileNode>>,
     pub completed_exchanges: Mutex<HashMap<u64, CompletedExchange>>,
+    pub membership_facts: Mutex<HashMap<u64, crate::operators::subquery_join::MembershipFacts>>,
     pub(super) object_store_exchanges: Mutex<HashSet<u64>>,
     pub(super) auto_shuffle_spec: Option<ObjectStoreShuffleSpec>,
     pub(super) shuffle_used: Arc<AtomicBool>,
@@ -513,6 +522,7 @@ impl<'a> StageExchanges<'a> {
             stage_telemetry: Mutex::default(),
             exchange_profiles: Mutex::default(),
             completed_exchanges: Mutex::default(),
+            membership_facts: Mutex::default(),
             object_store_exchanges: Mutex::default(),
             auto_shuffle_spec: None,
             shuffle_used: Arc::new(AtomicBool::new(false)),
@@ -591,7 +601,7 @@ impl<'a> StageExchanges<'a> {
         plan: &mut PhysicalPlan,
         workers: usize,
         layouts: &super::stage_layout::Layouts,
-        run: &(impl Fn(&PhysicalPlan, u64, Partitioning) -> Result<(), DistributedError> + Sync),
+        run: &(impl Fn(&PhysicalPlan, u64, Partitioning, bool) -> Result<(), DistributedError> + Sync),
     ) -> Result<(), DistributedError> {
         super::stage_dag::StageDag::resolve(plan, workers, self, layouts, run)
     }

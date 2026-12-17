@@ -136,6 +136,7 @@ fn stub_exchange(is_broadcast: bool, is_single: bool, rows: u64, bytes: u64) -> 
         per_bucket_rows: Vec::new(),
         per_bucket_bytes: Vec::new(),
         broadcast_buckets: vec![0],
+        membership_facts: None,
     }
 }
 
@@ -780,6 +781,7 @@ fn completed_scale_exchange(is_broadcast: bool) -> CompletedExchange {
         } else {
             Vec::new()
         },
+        membership_facts: None,
     }
 }
 
@@ -922,6 +924,7 @@ fn hash_exchange_with_buckets(
         per_bucket_rows,
         per_bucket_bytes,
         broadcast_buckets: Vec::new(),
+        membership_facts: None,
     }
 }
 

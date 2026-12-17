@@ -1165,6 +1165,7 @@ impl Coordinator {
         eid: u64,
         part: Partitioning,
         filter_keys: &[(u32, bool)],
+        track_null_key: bool,
         pipeline: Option<super::stage_dag::PipelineEdge>,
         env: &TcpExecEnv<'_>,
     ) -> Result<Vec<(u32, KeyRange)>, DistributedError> {
@@ -1180,6 +1181,7 @@ impl Coordinator {
             false,
             object_store_override,
         );
+        out.track_null_key = track_null_key;
         if out.object_store.is_some() {
             env.stages.shuffle_used.store(true, Ordering::Release);
             env.stages.record_object_store_exchange(eid);
@@ -1611,6 +1613,7 @@ impl Coordinator {
                 producer.exchange,
                 producer.partition,
                 &[],
+                false,
                 None,
                 &live,
             )?;

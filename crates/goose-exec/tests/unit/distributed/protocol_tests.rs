@@ -1013,6 +1013,7 @@ fn exchange_membership_keeps_its_admitted_width_through_both_wire_hops() {
             rows: 3,
             bytes: 24,
             digest: 0,
+            has_null_key: false,
             output: None,
         }];
         let msg = WireMessage::StageResult {
@@ -1237,6 +1238,7 @@ fn empty_membership_range_ignores_a_forged_ring_capacity() {
             rows: 0,
             bytes: 0,
             digest: 0,
+            has_null_key: false,
             output: None,
         }],
         partition_table: None,
@@ -1437,6 +1439,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
             rows: 2,
             bytes: 32,
             digest: 0,
+            has_null_key: false,
             output: None,
         }],
         partition_table: None,
@@ -1480,6 +1483,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
                 rows: 1,
                 bytes: 8,
                 digest: 0,
+                has_null_key: false,
                 output: None,
             }])
             .encode()
@@ -1496,6 +1500,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
                 rows: 1,
                 bytes: 8,
                 digest: 0,
+                has_null_key: false,
                 output: None,
             }])
             .encode()
@@ -1514,6 +1519,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
                 rows: 1,
                 bytes: 8,
                 digest: 0,
+                has_null_key: false,
                 output: None,
             }])
             .encode()
@@ -1531,6 +1537,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
                     rows: 1,
                     bytes: 8,
                     digest: 0,
+                    has_null_key: false,
                     output: None,
                 },
                 BucketStat {
@@ -1539,6 +1546,7 @@ fn multi_key_exchange_filter_roundtrips_and_enforces_total_capacity() {
                     rows: 1,
                     bytes: 8,
                     digest: 0,
+                    has_null_key: false,
                     output: None,
                 },
             ])
@@ -1836,6 +1844,7 @@ fn explicit_bloom_memberships_round_trip_untruncated_with_several_scan_sets() {
             rows: keys.len() as u64,
             bytes: 8,
             digest: 0,
+            has_null_key: false,
             output: None,
         }],
         partition_table: None,
@@ -2164,6 +2173,156 @@ fn deep_expr_and_plan_respect_wire_depth_limit() {
         decode_expr(&mut BufReader::new(&deep_w.buf))
             .unwrap_err()
             .code,
+        goose_ir::ErrorCode::DataCorruption
+    );
+}
+
+#[test]
+fn membership_facts_and_null_key_bucket_stat_round_trip_and_validate() {
+    use goose_exec::distributed::protocol::IncomingExchangeSpec;
+    use goose_exec::distributed::protocol::OutgoingExchange;
+    use goose_ir::Partitioning;
+    use goose_ir::Schema;
+
+    use crate::operators::subquery_join::MembershipFacts;
+
+    for facts in [
+        MembershipFacts {
+            right_is_empty: true,
+            right_has_null: false,
+        },
+        MembershipFacts {
+            right_is_empty: false,
+            right_has_null: true,
+        },
+        MembershipFacts {
+            right_is_empty: false,
+            right_has_null: false,
+        },
+    ] {
+        let mut out = OutgoingExchange::for_targets(
+            7,
+            Partitioning::Hash(vec![], 4),
+            vec!["127.0.0.1:1".into()],
+            4,
+            None,
+            goose_exec::ShuffleWireCompression::Auto,
+        );
+        out.track_null_key = true;
+        let msg = WireMessage::RunStage {
+            stream_results: false,
+            job_id: 1,
+            stage_id: 2,
+            worker_id: 0,
+            num_workers: 4,
+            plan: PhysicalPlan::EmptyRelation {
+                produce_one_row: false,
+                schema: Schema::empty(),
+            },
+            stage_scans: vec![],
+            outgoing: Some(out),
+            incoming_shuffle: None,
+            incoming_object_store_exchanges: vec![],
+            incoming_exchanges: vec![IncomingExchangeSpec {
+                exchange_id: 9,
+                total_buckets: 4,
+                is_broadcast: false,
+                assigned_buckets: vec![0],
+                skew_slices: vec![],
+                committed: vec![],
+                producer_addrs: vec![],
+                pull_directory: None,
+                pipelined: false,
+                membership_facts: Some(facts),
+            }],
+            split_policy: None,
+            memory_limit_bytes: None,
+            deadline: goose_vector::QueryDeadline::after_ms(None),
+            query_deadline: goose_vector::QueryDeadline::after_ms(None),
+            tenant: goose_ir::TenantTag::current(),
+            max_scan_bytes: None,
+        };
+        let WireMessage::RunStage {
+            outgoing,
+            incoming_exchanges,
+            ..
+        } = WireMessage::decode(&msg.encode()).unwrap()
+        else {
+            unreachable!()
+        };
+        assert!(outgoing.unwrap().track_null_key);
+        assert_eq!(incoming_exchanges[0].membership_facts, Some(facts));
+    }
+
+    // Empty build cannot also report a NULL key.
+    let bad_run = WireMessage::RunStage {
+        stream_results: false,
+        job_id: 1,
+        stage_id: 2,
+        worker_id: 0,
+        num_workers: 4,
+        plan: PhysicalPlan::EmptyRelation {
+            produce_one_row: false,
+            schema: Schema::empty(),
+        },
+        stage_scans: vec![],
+        outgoing: None,
+        incoming_shuffle: None,
+        incoming_object_store_exchanges: vec![],
+        incoming_exchanges: vec![IncomingExchangeSpec {
+            exchange_id: 9,
+            total_buckets: 4,
+            is_broadcast: false,
+            assigned_buckets: vec![0],
+            skew_slices: vec![],
+            committed: vec![],
+            producer_addrs: vec![],
+            pull_directory: None,
+            pipelined: false,
+            membership_facts: Some(MembershipFacts {
+                right_is_empty: true,
+                right_has_null: true,
+            }),
+        }],
+        split_policy: None,
+        memory_limit_bytes: None,
+        deadline: goose_vector::QueryDeadline::after_ms(None),
+        query_deadline: goose_vector::QueryDeadline::after_ms(None),
+        tenant: goose_ir::TenantTag::current(),
+        max_scan_bytes: None,
+    };
+    assert_eq!(
+        WireMessage::decode(&bad_run.encode()).unwrap_err().code,
+        goose_ir::ErrorCode::DataCorruption
+    );
+
+    // Empty bucket cannot report has_null_key = true.
+    let bad_result = WireMessage::StageResult {
+        task_path: None,
+        progress: Default::default(),
+        batches_bytes: vec![],
+        profile: goose_exec::ExecutionProfileNode {
+            kind: goose_exec::ProfileOperatorKind::Other,
+            operator: "Empty".into(),
+            rf_meta: Default::default(),
+            metrics: Default::default(),
+            children: vec![],
+        },
+        peak_memory_bytes: 0,
+        effective_memory_limit_bytes: None,
+        bucket_stats: vec![BucketStat {
+            key_ranges: vec![],
+            bucket_id: 0,
+            rows: 0,
+            bytes: 0,
+            digest: 0,
+            has_null_key: true,
+            output: None,
+        }],
+        partition_table: None,
+    };
+    assert_eq!(
+        WireMessage::decode(&bad_result.encode()).unwrap_err().code,
         goose_ir::ErrorCode::DataCorruption
     );
 }

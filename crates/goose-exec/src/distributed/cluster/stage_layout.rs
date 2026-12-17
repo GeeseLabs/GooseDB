@@ -77,7 +77,7 @@ impl Layouts {
                 found
             });
             let live = if follows { pipeline.take() } else { None };
-            Coordinator::run_and_record_exchange(input, id, partition, &[], live, env)?;
+            Coordinator::run_and_record_exchange(input, id, partition, &[], false, live, env)?;
             Ok(())
         })
     }
@@ -375,5 +375,11 @@ pub fn verify_plan_layouts(
     let state = StageExchanges::with_workers(catalog, None, workers);
     let mut layouts = Layouts::new(None, 0);
     layouts.reject = true;
-    super::stage_dag::StageDag::resolve(&mut cloned, workers, &state, &layouts, &|_, _, _| Ok(()))
+    super::stage_dag::StageDag::resolve(
+        &mut cloned,
+        workers,
+        &state,
+        &layouts,
+        &|_, _, _, _| Ok(()),
+    )
 }

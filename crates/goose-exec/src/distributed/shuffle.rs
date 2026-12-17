@@ -270,6 +270,15 @@ pub fn with_streaming_shuffle_with_transport<T>(
     };
 
     let (result, _finish_wait) = {
+        let seen_null_key = exchange
+            .track_null_key
+            .then(|| Arc::new(AtomicBool::new(false)));
+        let mut partitioning =
+            crate::operators::exchange::CompiledPartitioning::new(&exchange.partitioning)
+                .with_pool(Some(transport.pool));
+        if let Some(flag) = &seen_null_key {
+            partitioning = partitioning.with_null_key_tracker(Arc::clone(flag));
+        }
         let shuffle = StreamingShuffle {
             encoding: transport
                 .profile
@@ -308,10 +317,7 @@ pub fn with_streaming_shuffle_with_transport<T>(
             cancelled,
             failed: &failed,
             error: &error,
-            partitioning: crate::operators::exchange::CompiledPartitioning::new(
-                &exchange.partitioning,
-            )
-            .with_pool(Some(transport.pool)),
+            partitioning,
             round_robin: 0.into(),
             bucket_digest: (0..num_buckets).map(|_| AtomicU64::new(0)).collect(),
             bucket_rows,
@@ -333,9 +339,17 @@ pub fn with_streaming_shuffle_with_transport<T>(
                     digest: shuffle.bucket_digest[b].load(Ordering::Relaxed),
                     rows,
                     bytes,
+                    has_null_key: false,
                 })
             })
             .collect();
+        if seen_null_key
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+            && let Some(stat) = stats.iter_mut().find(|s| s.rows > 0)
+        {
+            stat.has_null_key = true;
+        }
         if let Some(stat) = stats
             .first_mut()
             .filter(|_| !exchange.filter_keys.is_empty())

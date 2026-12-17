@@ -185,7 +185,7 @@ fn exposed_single_after_graph_compilation_is_examined_and_repaired() {
         layouts
             .check_fragment(&mut plan, 4, local.state, &mut |p, id, part| {
                 repairs += 1;
-                local.dispatch(p, Some((id, part)), None)?;
+                local.dispatch(p, Some((id, part, false)), None)?;
                 Ok(())
             })
             .unwrap();

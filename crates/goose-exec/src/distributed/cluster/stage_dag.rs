@@ -47,6 +47,7 @@ pub struct StageSpec {
     pub exchange: u64,
     pub inputs: Inputs,
     pub key_slots: Vec<FilterKeySpec>,
+    pub track_null_key: bool,
     pub observed_limit: Option<f64>,
     pub promote_from: Option<usize>,
     pub on_decline: Option<Alternate>,
@@ -58,6 +59,7 @@ impl StageSpec {
             && self.exchange & SHARED_EXCHANGE == 0
             && self.promote_from.is_none()
             && self.key_slots.is_empty()
+            && !self.track_null_key
             && self.observed_limit.is_none()
             && self.on_decline.is_none()
     }
@@ -686,6 +688,7 @@ impl StageDag {
             return Ok((graph, inputs));
         }
         graph.cut(plan, &mut inputs, false, &build)?;
+        graph.mark_membership_null_tracking(plan);
         if !graph.local_ctes.is_empty() {
             // Keep a DML root in charge of its one-time commit.
             let body = match plan {
@@ -1017,6 +1020,7 @@ impl StageDag {
             exchange,
             inputs,
             key_slots,
+            track_null_key: false,
             observed_limit,
             promote_from,
             on_decline: None,
@@ -1025,12 +1029,49 @@ impl StageDag {
         Ok(stage)
     }
 
+    /// Marks every hash-partitioned producer stage that feeds the right side of an
+    /// uncorrelated single-key `LeftMarkIn` join so producers track NULL membership keys
+    /// and finish before any consumer stage runs.
+    fn mark_membership_null_tracking(&mut self, root: &PhysicalPlan) {
+        let mut tracked_exchanges = Vec::new();
+        let mut collect = |plan: &PhysicalPlan| {
+            plan.visit(&mut |node| {
+                if let PhysicalPlan::HashJoin {
+                    join_type: goose_ir::JoinType::LeftMarkIn,
+                    on,
+                    filter,
+                    null_equals_null,
+                    right,
+                    ..
+                } = node
+                    && on.len() == 1
+                    && crate::planner::is_unfiltered_membership(filter.as_ref())
+                    && null_equals_null.iter().all(|&flag| !flag)
+                    && let PhysicalPlan::ExchangeSource { exchange_id, .. } = right.as_ref()
+                {
+                    tracked_exchanges.push(*exchange_id);
+                }
+            });
+        };
+        collect(root);
+        for stage in &self.stages {
+            collect(&stage.plan);
+        }
+        for stage in &mut self.stages {
+            if matches!(stage.partitioning, Partitioning::Hash(..))
+                && tracked_exchanges.contains(&stage.exchange)
+            {
+                stage.track_null_key = true;
+            }
+        }
+    }
+
     pub(super) fn resolve(
         plan: &mut PhysicalPlan,
         workers: usize,
         state: &StageExchanges<'_>,
         layouts: &super::stage_layout::Layouts,
-        run: &(impl Fn(&PhysicalPlan, u64, Partitioning) -> Result<(), DistributedError> + Sync),
+        run: &(impl Fn(&PhysicalPlan, u64, Partitioning, bool) -> Result<(), DistributedError> + Sync),
     ) -> Result<(), DistributedError> {
         state.check_aborted()?;
         let (graph, _) = Self::compile(
@@ -1050,15 +1091,22 @@ impl StageDag {
             &|mut stage, _| {
                 crate::planner::build_side::prepare(&mut stage.plan, state.catalog);
                 layouts.check_fragment(&mut stage.plan, workers, state, &mut |p, id, part| {
-                    run(p, id, part)
+                    run(p, id, part, false)
                 })?;
                 layouts.publish(stage.exchange, &stage.partitioning, &stage.plan);
-                run(&stage.plan, stage.exchange, stage.partitioning)?;
+                run(
+                    &stage.plan,
+                    stage.exchange,
+                    stage.partitioning,
+                    stage.track_null_key,
+                )?;
                 Ok(Output::Materialized)
             },
             &|| {},
         )?;
-        layouts.check_fragment(plan, workers, state, &mut |p, id, part| run(p, id, part))?;
+        layouts.check_fragment(plan, workers, state, &mut |p, id, part| {
+            run(p, id, part, false)
+        })?;
         Ok(())
     }
 
@@ -1442,6 +1490,7 @@ impl StageDag {
                     stage.exchange,
                     stage.partitioning,
                     &filter_keys,
+                    stage.track_null_key,
                     pipeline,
                     env,
                 )?;

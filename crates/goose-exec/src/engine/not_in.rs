@@ -48,6 +48,12 @@ impl<'a> Spec<'a> {
         let start = Instant::now();
         let (batch, _batch_charge) =
             collect_subquery_build(stream, Arc::new(self.right.schema()), &metrics, ctx)?;
+        let global_facts = match self.right {
+            PhysicalPlan::ExchangeSource { exchange_id, .. } => {
+                ctx.exchange_membership_facts.get(exchange_id).copied()
+            }
+            _ => None,
+        };
         let membership = Membership::build_from_batch(
             &batch,
             self.member,
@@ -58,6 +64,7 @@ impl<'a> Spec<'a> {
             Arc::clone(&metrics),
             &ctx.config.fast_paths,
             right_profile,
+            global_facts,
         )?;
         metrics.add_wall_ns(start.elapsed().as_nanos() as u64);
         Ok(membership)
