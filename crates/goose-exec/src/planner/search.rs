@@ -1034,49 +1034,49 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
                 .iter()
                 .all(|s| goose_function::expr_is_infallible(&s.expr, Some(schema)));
 
-        let (raw, raw_del, base_cost, strategy, note) = if single_ok
-            && (already_ordered_by_stream || single_row_infallible)
-        {
-            let note = if already_ordered_by_stream {
-                "elided SortExec (child already satisfies OrderReq)"
-            } else {
-                "elided SortExec (max_rows <= 1 with infallible keys)"
-            };
-            (
-                (*child.plan).clone(),
-                child.delivered.clone(),
-                child.cost,
-                "Sort(Elided)",
-                Some(note.to_owned()),
-            )
-        } else {
-            // Enforce Single (if distributed) + SortExec.
-            let mut plan = (*child.plan).clone();
-            let mut cost = child.cost;
-            if self.workers > 1 && !matches!(child.delivered.dist, DeliveredDist::Single) {
-                let est = self.sizes.size(input);
-                cost = cost.saturating_add(PhysicalCost::exchange(est.est_bytes));
-                plan = super::properties::exchange(plan, Partitioning::Single);
-            }
-            let sort_est = self.sizes.size(input);
-            cost =
-                cost.saturating_add(PhysicalCost::new(0, sort_est.est_bytes, sort_est.est_bytes));
-            plan = PhysicalPlan::Sort {
-                input: Box::new(plan),
-                exprs: exprs.to_vec(),
-            };
-            let del = DeliveredProps {
-                workers: self.workers,
-                dist: if self.workers > 1 {
-                    DeliveredDist::Single
+        let (raw, raw_del, base_cost, strategy, note) =
+            if single_ok && (already_ordered_by_stream || single_row_infallible) {
+                let note = if already_ordered_by_stream {
+                    "elided SortExec (child already satisfies OrderReq)"
                 } else {
-                    child.delivered.dist.clone()
-                },
-                order: sort_order,
-                local_only: child.delivered.local_only,
+                    "elided SortExec (max_rows <= 1 with infallible keys)"
+                };
+                (
+                    (*child.plan).clone(),
+                    child.delivered.clone(),
+                    child.cost,
+                    "Sort(Elided)",
+                    Some(note.to_owned()),
+                )
+            } else {
+                // Enforce Single (if distributed) + SortExec.
+                let mut plan = (*child.plan).clone();
+                let mut cost = child.cost;
+                let profile = self.planner.config.cost_profile;
+                let mem_limit = self.planner.config.memory_limit_bytes;
+                if self.workers > 1 && !matches!(child.delivered.dist, DeliveredDist::Single) {
+                    let est = self.sizes.size(input);
+                    cost = cost.saturating_add(profile.exchange_cost(est.est_bytes));
+                    plan = super::properties::exchange(plan, Partitioning::Single);
+                }
+                let sort_est = self.sizes.size(input);
+                cost = cost.saturating_add(profile.sort_cost(sort_est.est_bytes, mem_limit));
+                plan = PhysicalPlan::Sort {
+                    input: Box::new(plan),
+                    exprs: exprs.to_vec(),
+                };
+                let del = DeliveredProps {
+                    workers: self.workers,
+                    dist: if self.workers > 1 {
+                        DeliveredDist::Single
+                    } else {
+                        child.delivered.dist.clone()
+                    },
+                    order: sort_order,
+                    local_only: child.delivered.local_only,
+                };
+                (plan, del, cost, "SortExec", None)
             };
-            (plan, del, cost, "SortExec", None)
-        };
 
         let mut candidates = Vec::new();
         if let Some((winner, action)) =
@@ -1223,9 +1223,12 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
             &cte_map,
             Some(lprops),
         );
-        let cost = child
-            .cost
-            .saturating_add(PhysicalCost::exchange(extra_exchange));
+        let cost = child.cost.saturating_add(
+            self.planner
+                .config
+                .cost_profile
+                .exchange_cost(extra_exchange),
+        );
         self.finish_single_candidate(
             "Limit",
             raw,
@@ -1496,7 +1499,12 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
                 child_plan =
                     super::push_local_window_prefix(child_plan, window_exprs, partition_limit)?;
                 let est = self.sizes.size(input);
-                child_cost = child_cost.saturating_add(PhysicalCost::exchange(est.est_bytes));
+                child_cost = child_cost.saturating_add(
+                    self.planner
+                        .config
+                        .cost_profile
+                        .exchange_cost(est.est_bytes),
+                );
             }
             child_plan = legacy_req.enforce(child_plan);
         }
@@ -1531,8 +1539,12 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
         let cte_map = self.cte_envs.to_delivered_map(cte_env);
         let raw_del = derive_delivered(&raw, self.workers, &cte_map, Some(lprops));
         let win_est = self.sizes.size(logical);
-        let total_cost =
-            child_cost.saturating_add(PhysicalCost::new(0, win_est.est_bytes, win_est.est_bytes));
+        let total_cost = child_cost.saturating_add(
+            self.planner
+                .config
+                .cost_profile
+                .window_cost(win_est.est_bytes, self.planner.config.memory_limit_bytes),
+        );
         self.finish_single_candidate(
             "WindowExec",
             raw,
@@ -1659,6 +1671,8 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
 
     fn enforcer_cost(&mut self, action: &EnforceAction, logical: &LogicalPlan) -> PhysicalCost {
         let est = self.demanded_size(logical, ScopeId::EMPTY);
+        let profile = self.planner.config.cost_profile;
+        let mem_limit = self.planner.config.memory_limit_bytes;
         let broadcast_threshold = self
             .planner
             .config
@@ -1667,48 +1681,47 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
             EnforceAction::None | EnforceAction::Rejected(_) => PhysicalCost::ZERO,
             EnforceAction::Exchange(part) => match part {
                 Partitioning::Broadcast => {
-                    let net = est
-                        .broadcast_bytes
-                        .saturating_mul(self.workers.saturating_sub(1) as u64);
+                    let net = super::cost_profile::CostProfile::scale_milli(
+                        est.broadcast_bytes
+                            .saturating_mul(self.workers.saturating_sub(1) as u64),
+                        profile.broadcast_wire_per_byte_milli,
+                    );
                     PhysicalCost::new(net, est.broadcast_bytes, est.broadcast_bytes)
                 }
-                Partitioning::Single => PhysicalCost::exchange(est.est_bytes),
+                Partitioning::Single => profile.exchange_cost(est.est_bytes),
                 Partitioning::Hash(_, w) | Partitioning::RoundRobin(w) => {
-                    let net = goose_ir::stats::repartition_exchange_cost(
-                        est.est_bytes,
-                        broadcast_threshold,
-                        (*w).max(1),
-                    );
+                    let net =
+                        profile.repartition_net(est.est_bytes, broadcast_threshold, (*w).max(1));
                     PhysicalCost::exchange(net)
                 }
             },
-            EnforceAction::Sort(_) => PhysicalCost::new(0, est.est_bytes, est.est_bytes),
+            EnforceAction::Sort(_) => profile.sort_cost(est.est_bytes, mem_limit),
             EnforceAction::ExchangeThenSort { partitioning, .. } => {
                 let ex =
                     self.enforcer_cost(&EnforceAction::Exchange(partitioning.clone()), logical);
-                ex.saturating_add(PhysicalCost::new(0, est.est_bytes, est.est_bytes))
+                ex.saturating_add(profile.sort_cost(est.est_bytes, mem_limit))
             }
         }
     }
 
     fn scan_cost(&mut self, logical: &LogicalPlan) -> PhysicalCost {
         let est = self.sizes.size(logical);
-        PhysicalCost::new(0, est.est_bytes, 0)
+        self.planner.config.cost_profile.scan_cost(est.est_bytes)
     }
 
     fn leaf_work_cost(&mut self, logical: &LogicalPlan) -> PhysicalCost {
         let est = self.sizes.size(logical);
-        PhysicalCost::new(0, est.est_bytes, 0)
+        self.planner.config.cost_profile.scan_cost(est.est_bytes)
     }
 
     fn filter_cost(&mut self, logical: &LogicalPlan) -> PhysicalCost {
         let est = self.sizes.size(logical);
-        PhysicalCost::new(0, est.est_bytes / 4, 0)
+        self.planner.config.cost_profile.filter_cost(est.est_bytes)
     }
 
     fn project_cost(&mut self, logical: &LogicalPlan) -> PhysicalCost {
         let est = self.sizes.size(logical);
-        PhysicalCost::new(0, est.est_bytes / 4, 0)
+        self.planner.config.cost_profile.project_cost(est.est_bytes)
     }
 
     fn estimate_ordered_limit_cost(
@@ -1719,6 +1732,8 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
         fetch: usize,
     ) -> PhysicalCost {
         let est = self.sizes.size(source);
+        let profile = self.planner.config.cost_profile;
+        let mem_limit = self.planner.config.memory_limit_bytes;
         let mut extra = PhysicalCost::ZERO;
         if matches!(plan, PhysicalPlan::Limit { .. }) && !plan_contains_sort_or_exchange(plan) {
             return child_cost;
@@ -1726,13 +1741,19 @@ impl<'a, 'b> PhysicalSearchEngine<'a, 'b> {
         if plan_contains_exchange(plan) {
             let partial_rows = (fetch.saturating_mul(self.workers) as f64).min(est.est_rows);
             let moved = (est.est_bytes as f64 * partial_rows / est.est_rows.max(1.0)).ceil() as u64;
-            extra = extra.saturating_add(PhysicalCost::exchange(moved));
+            extra = extra.saturating_add(profile.exchange_cost(moved));
         }
-        extra = extra.saturating_add(PhysicalCost::new(
-            0,
-            est.est_bytes,
-            est.est_bytes.min(64 * 1024 * 1024),
-        ));
+        let state_bytes = est.est_bytes.min(64 * 1024 * 1024);
+        let op_cost = if matches!(plan, PhysicalPlan::TopN { .. })
+            || matches!(
+                plan,
+                PhysicalPlan::Limit { input, .. } if matches!(**input, PhysicalPlan::TopN { .. })
+            ) {
+            profile.topn_cost(est.est_bytes, state_bytes, mem_limit)
+        } else {
+            profile.sort_cost(est.est_bytes, mem_limit)
+        };
+        extra = extra.saturating_add(op_cost);
         child_cost.saturating_add(extra)
     }
 
