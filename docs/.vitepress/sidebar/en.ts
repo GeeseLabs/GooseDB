@@ -169,7 +169,7 @@ export const sidebarEn: DefaultTheme.Sidebar = {
     {
       text: 'Benchmarks',
       items: [
-        { text: 'SF100 results (121 queries)', link: '/benchmarks/' },
+        { text: 'Matrix (SF1000 & SF100)', link: '/benchmarks/' },
         { text: 'Execution flow (Q9 & Q1)', link: '/benchmarks/flow' },
         { text: 'Reproduce', link: '/benchmarks/reproduce' },
       ],

@@ -1,0 +1,82 @@
+/* ============================================================================
+   GeeseLabs Design System v1.0 — Benchmark Matrix Token Bridge
+   Extends docs/.vitepress/theme/brand.css (strict 2-font: Inter + JetBrains Mono)
+   without overriding shared --gl-* globals from brand.css.
+   ============================================================================ */
+
+:root {
+  --gl-radius-sm: 4px;
+  --gl-radius-md: 6px;
+  --gl-radius-pill: 9999px;
+  --gl-brand-orange: var(--gl-beak, #FF5C00);
+}
+
+/* Website / Docs Light — Warm Alabaster Swiss Grid */
+:root,
+html:not(.dark),
+[data-theme="light"] {
+  --gl-bg: var(--gl-canvas, #FAF9F6);
+  --gl-surface-subtle: var(--gl-surface-alt, #F2F0EA);
+  --gl-rule: var(--gl-hairline, #E4E1D9);
+  --gl-rule-strong: #1B1A18;
+
+  --gl-ink-1: var(--gl-ink, #111318);
+  --gl-ink-3: var(--gl-ink-muted, #787D8A);
+  --gl-accent-text: #BE4219;
+
+  --gl-teal: #2E7D77;
+  --gl-teal-soft: rgba(46, 125, 119, 0.12);
+  --gl-amber: #B97E1F;
+  --gl-amber-soft: rgba(185, 126, 31, 0.12);
+  --gl-err: #B8293D;
+  --gl-err-soft: rgba(184, 41, 61, 0.08);
+
+  /* Low-glare 5-series mineral chart scale */
+  --gl-viz-1: var(--gl-series-1, #D95326);
+  --gl-viz-2: #5A6270;
+  --gl-viz-3: var(--gl-series-2, #2E7D77);
+  --gl-viz-4: #C28A2D;
+  --gl-viz-5: #7F5C8E;
+  --gl-viz-2-soft: rgba(90, 98, 112, 0.12);
+
+  /* Embedded Oxide / TE hardware bay */
+  --gl-oled-bg: #111316;
+  --gl-oled-deck: #191C21;
+  --gl-oled-rule: #272B33;
+  --gl-oled-ink: #F2F3F5;
+  --gl-oled-muted: #8E95A2;
+}
+
+/* Console / Studio Dark — Terminal × Audio Studio Chassis */
+html.dark,
+[data-theme="dark"] {
+  --gl-bg: var(--gl-canvas, #0E0F12);
+  --gl-surface-subtle: var(--gl-surface-alt, #1B1E25);
+  --gl-rule: var(--gl-hairline, #232732);
+  --gl-rule-strong: #F2F3F5;
+
+  --gl-ink-1: var(--gl-ink, #F2F3F5);
+  --gl-ink-3: var(--gl-ink-muted, #6E7685);
+  --gl-accent-text: #EC7B52;
+
+  --gl-teal: #49A89C;
+  --gl-teal-soft: rgba(73, 168, 156, 0.14);
+  --gl-amber: #D99B38;
+  --gl-amber-soft: rgba(217, 155, 56, 0.14);
+  --gl-err: #E86475;
+  --gl-err-soft: rgba(232, 100, 117, 0.12);
+
+  /* Low-glare studio analyzer scale */
+  --gl-viz-1: var(--gl-series-1, #E26234);
+  --gl-viz-2: #9AA1AE;
+  --gl-viz-3: var(--gl-series-2, #49A89C);
+  --gl-viz-4: #D99B38;
+  --gl-viz-5: #AB86BC;
+  --gl-viz-2-soft: rgba(154, 161, 174, 0.14);
+
+  --gl-oled-bg: #090A0C;
+  --gl-oled-deck: #121418;
+  --gl-oled-rule: #22262E;
+  --gl-oled-ink: #F2F3F5;
+  --gl-oled-muted: #8E95A2;
+}

@@ -107,7 +107,7 @@ export const sidebarZh: DefaultTheme.Sidebar = {
     {
       text: '基准测试',
       items: [
-        { text: 'SF100 完整结果（121 条）', link: '/zh/benchmarks/' },
+        { text: '基准矩阵（SF1000 & SF100）', link: '/zh/benchmarks/' },
         { text: '执行数据流回放（Q9 / Q1）', link: '/zh/benchmarks/flow' },
         { text: '复现指南', link: '/zh/benchmarks/reproduce' },
       ],
