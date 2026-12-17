@@ -13,7 +13,9 @@
 // limitations under the License.
 
 pub(crate) mod aggregate;
+pub mod demand;
 mod display;
+pub use demand::ColumnDemand;
 mod join;
 mod order;
 mod physical;
@@ -357,7 +359,7 @@ impl<'a> PhysicalPlanner<'a> {
         Ok((phys, sizes.trace.unwrap_or_default(), tree_trace))
     }
 
-    pub(super) fn plan_with_preference_via_engine(
+    pub(super) fn plan_with_preference_winner(
         &self,
         logical: &LogicalPlan,
         num_workers: usize,
@@ -365,7 +367,9 @@ impl<'a> PhysicalPlanner<'a> {
         scope: goose_ir::memo::ScopeId,
         cte_env: search::CteEnvId,
         preferred: &[Expr],
-    ) -> exn::Result<PhysicalPlan, ExecError> {
+    ) -> exn::Result<search::PhysWinner, ExecError> {
+        let lprops = engine.memo_properties(logical, scope);
+        let cte_map = engine.cte_delivered_map(cte_env);
         match logical {
             LogicalPlan::Aggregate {
                 default_groups,
@@ -374,7 +378,8 @@ impl<'a> PhysicalPlanner<'a> {
                 grouping_sets,
                 aggr_exprs,
                 schema,
-            } => self.plan_aggregate(
+            } => self.plan_aggregate_winner(
+                logical,
                 input,
                 group_exprs,
                 grouping_sets,
@@ -386,6 +391,7 @@ impl<'a> PhysicalPlanner<'a> {
                 scope,
                 cte_env,
                 preferred,
+                &lprops,
             ),
             LogicalPlan::Join {
                 left,
@@ -399,7 +405,8 @@ impl<'a> PhysicalPlanner<'a> {
                         .sizer_mut()
                         .split_join_condition(condition.as_ref(), left, right);
                 match kind {
-                    goose_ir::JoinKind::Regular(join_type) => self.plan_join(
+                    goose_ir::JoinKind::Regular(join_type) => self.plan_join_winner(
+                        logical,
                         left,
                         right,
                         *join_type,
@@ -414,7 +421,8 @@ impl<'a> PhysicalPlanner<'a> {
                     ),
                     goose_ir::JoinKind::MarkIn(spec) => {
                         on.push((spec.left_expr.clone(), spec.right_expr.clone()));
-                        self.plan_join(
+                        self.plan_join_winner(
+                            logical,
                             left,
                             right,
                             JoinType::LeftMarkIn,
@@ -428,29 +436,49 @@ impl<'a> PhysicalPlanner<'a> {
                             preferred,
                         )
                     }
-                    goose_ir::JoinKind::Asof(asof) => self.plan_asof_join(
-                        left,
-                        right,
-                        asof,
-                        &on,
-                        schema,
-                        num_workers,
-                        engine,
-                        scope,
-                        cte_env,
-                    ),
+                    goose_ir::JoinKind::Asof(asof) => {
+                        let plan = self.plan_asof_join(
+                            left,
+                            right,
+                            asof,
+                            &on,
+                            schema,
+                            num_workers,
+                            engine,
+                            scope,
+                            cte_env,
+                        )?;
+                        let delivered = prop_model::derive_delivered(
+                            &plan,
+                            num_workers,
+                            &cte_map,
+                            Some(&lprops),
+                        );
+                        let cost = engine.estimate_plan_cost_for(&plan, logical);
+                        Ok(search::PhysWinner {
+                            plan: Arc::new(plan),
+                            delivered,
+                            cost,
+                        })
+                    }
                 }
             }
             LogicalPlan::Filter { input, predicate } => {
-                let inp = self.plan_with_preference_via_engine(
-                    input,
+                let child = engine.plan_soft_pref_winner(input, scope, cte_env, preferred)?;
+                let filtered = self.elide_exact_scan_filters((*child.plan).clone(), predicate);
+                let delivered = prop_model::derive_delivered_from_children(
+                    &filtered,
+                    &[child.delivered],
                     num_workers,
-                    engine,
-                    scope,
-                    cte_env,
-                    preferred,
-                )?;
-                Ok(self.elide_exact_scan_filters(inp, predicate))
+                    &cte_map,
+                    Some(&lprops),
+                );
+                let cost = child.cost.saturating_add(engine.filter_cost_for(logical));
+                Ok(search::PhysWinner {
+                    plan: Arc::new(filtered),
+                    delivered,
+                    cost,
+                })
             }
             LogicalPlan::Project {
                 input,
@@ -461,18 +489,24 @@ impl<'a> PhysicalPlanner<'a> {
                     let expr = &exprs[i];
                     matches!(expr, Expr::Column { .. }).then(|| expr.clone())
                 });
-                let inp = self.plan_with_preference_via_engine(
-                    input,
-                    num_workers,
-                    engine,
-                    scope,
-                    cte_env,
-                    &mapped,
-                )?;
-                Ok(PhysicalPlan::Project {
-                    input: Box::new(inp),
+                let child = engine.plan_soft_pref_winner(input, scope, cte_env, &mapped)?;
+                let projected = PhysicalPlan::Project {
+                    input: Box::new((*child.plan).clone()),
                     exprs: exprs.clone(),
                     schema: schema.clone(),
+                };
+                let delivered = prop_model::derive_delivered_from_children(
+                    &projected,
+                    &[child.delivered],
+                    num_workers,
+                    &cte_map,
+                    Some(&lprops),
+                );
+                let cost = child.cost.saturating_add(engine.project_cost_for(logical));
+                Ok(search::PhysWinner {
+                    plan: Arc::new(projected),
+                    delivered,
+                    cost,
                 })
             }
             LogicalPlan::Unnest {
@@ -485,53 +519,75 @@ impl<'a> PhysicalPlanner<'a> {
                 let mapped = remap_preference(preferred, &input_schema, |i| {
                     Some(col_ref(input_schema.field(i)))
                 });
-                let input = self.plan_with_preference_via_engine(
-                    input,
-                    num_workers,
-                    engine,
-                    scope,
-                    cte_env,
-                    &mapped,
-                )?;
-                goose_ir::plan::validate_unnest(&input.schema(), exprs, fields, outer_on.as_ref())
-                    .map_err(ExecError::from)?;
-                Ok(PhysicalPlan::Unnest {
+                let child = engine.plan_soft_pref_winner(input, scope, cte_env, &mapped)?;
+                let inp_plan = (*child.plan).clone();
+                goose_ir::plan::validate_unnest(
+                    &inp_plan.schema(),
+                    exprs,
+                    fields,
+                    outer_on.as_ref(),
+                )
+                .map_err(ExecError::from)?;
+                let plan = PhysicalPlan::Unnest {
                     outer_on: outer_on.clone(),
-                    input: Box::new(input),
+                    input: Box::new(inp_plan),
                     exprs: exprs.clone(),
                     fields: fields.clone(),
+                };
+                let delivered = prop_model::derive_delivered_from_children(
+                    &plan,
+                    &[child.delivered],
+                    num_workers,
+                    &cte_map,
+                    Some(&lprops),
+                );
+                let cost = child
+                    .cost
+                    .saturating_add(engine.leaf_work_cost_for(logical));
+                Ok(search::PhysWinner {
+                    plan: Arc::new(plan),
+                    delivered,
+                    cost,
                 })
             }
             LogicalPlan::Union { inputs, schema } => {
-                let phys_inputs: Vec<PhysicalPlan> = inputs
-                    .iter()
-                    .map(|i| {
-                        if preferred.is_empty() {
-                            engine.plan_node_in_scope(i, scope, cte_env)
-                        } else {
-                            let child_schema = i.schema();
-                            let mapped = remap_preference(preferred, schema, |slot| {
-                                let field = child_schema.fields.get(slot)?;
-                                (field.data_type == schema.field(slot).data_type)
-                                    .then(|| col_ref(field))
-                            });
-                            self.plan_with_preference_via_engine(
-                                i,
-                                num_workers,
-                                engine,
-                                scope,
-                                cte_env,
-                                &mapped,
-                            )
-                        }
-                    })
-                    .collect::<Result<_, _>>()?;
-                Ok(PhysicalPlan::Union {
+                let mut phys_inputs = Vec::with_capacity(inputs.len());
+                let mut child_dels = Vec::with_capacity(inputs.len());
+                let mut total_cost = PhysicalCost::ZERO;
+                for i in inputs {
+                    let w = if preferred.is_empty() {
+                        engine.optimize_any_winner(i, scope, cte_env, num_workers <= 1)?
+                    } else {
+                        let child_schema = i.schema();
+                        let mapped = remap_preference(preferred, schema, |slot| {
+                            let field = child_schema.fields.get(slot)?;
+                            (field.data_type == schema.field(slot).data_type)
+                                .then(|| col_ref(field))
+                        });
+                        engine.plan_soft_pref_winner(i, scope, cte_env, &mapped)?
+                    };
+                    total_cost = total_cost.saturating_add(w.cost);
+                    child_dels.push(w.delivered);
+                    phys_inputs.push((*w.plan).clone());
+                }
+                let plan = PhysicalPlan::Union {
                     inputs: phys_inputs,
                     schema: schema.clone(),
+                };
+                let delivered = prop_model::derive_delivered_from_children(
+                    &plan,
+                    &child_dels,
+                    num_workers,
+                    &cte_map,
+                    Some(&lprops),
+                );
+                Ok(search::PhysWinner {
+                    plan: Arc::new(plan),
+                    delivered,
+                    cost: total_cost,
                 })
             }
-            _ => engine.plan_node_in_scope(logical, scope, cte_env),
+            _ => engine.optimize_any_winner(logical, scope, cte_env, num_workers <= 1),
         }
     }
 

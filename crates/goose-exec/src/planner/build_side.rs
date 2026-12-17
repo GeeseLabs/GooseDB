@@ -40,6 +40,31 @@ pub fn prepare(plan: &mut PhysicalPlan, catalog: &HashMap<String, Arc<dyn TableS
     select(plan, catalog, &HashMap::new());
 }
 
+/// Select the [`BuildSide`] (`Right`, `Left(Witness)`, or `Left(Membership)`) for a single
+/// [`PhysicalPlan::HashJoin`] node during physical search candidate construction.
+pub fn select_for_hash_join(
+    plan: &mut PhysicalPlan,
+    catalog: &HashMap<String, Arc<dyn TableSource>>,
+    ctes: &HashMap<u64, f64>,
+) {
+    let PhysicalPlan::HashJoin {
+        left,
+        join_type: JoinType::LeftSemi | JoinType::LeftAnti,
+        ..
+    } = plan
+    else {
+        return;
+    };
+    let selected = cardinality::filter_rows(left, catalog, ctes).and_then(|preserved| {
+        WitnessSpec::plan(plan, catalog, Some(preserved))
+            .map(LeftBuild::Witness)
+            .or_else(|| membership(plan, catalog, preserved))
+    });
+    if let PhysicalPlan::HashJoin { build_side, .. } = plan {
+        *build_side = selected.map_or(BuildSide::Right, BuildSide::Left);
+    }
+}
+
 #[stacksafe::stacksafe]
 pub fn select(
     plan: &mut PhysicalPlan,
@@ -64,22 +89,7 @@ pub fn select(
         return;
     }
     plan.for_each_child_mut(|child| select(child, catalog, ctes));
-    let PhysicalPlan::HashJoin {
-        left,
-        join_type: JoinType::LeftSemi | JoinType::LeftAnti,
-        ..
-    } = plan
-    else {
-        return;
-    };
-    let selected = cardinality::filter_rows(left, catalog, ctes).and_then(|preserved| {
-        WitnessSpec::plan(plan, catalog, Some(preserved))
-            .map(LeftBuild::Witness)
-            .or_else(|| membership(plan, catalog, preserved))
-    });
-    if let PhysicalPlan::HashJoin { build_side, .. } = plan {
-        *build_side = selected.map_or(BuildSide::Right, BuildSide::Left);
-    }
+    select_for_hash_join(plan, catalog, ctes);
 }
 
 #[derive(Debug, Clone, Copy)]
