@@ -11,6 +11,10 @@ import BenchmarkTable from '../.vitepress/theme/components/BenchmarkTable.vue'
 
 # SF100 Benchmarks
 
+::: tip New: Interactive Cloud Benchmark Matrix (SF1000 / `m8gd.8xlarge`)
+Explore multi-machine cold Parquet results — including **1 TB SF1000 on AWS `m8gd.8xlarge` (`1.57×` faster than DuckDB 2.0.1, 110/121 wins, DS78 DuckDB OOM / GooseDB `15.3s` 0 spill)** — in the interactive [Cloud Benchmark Matrix](./matrix.md).
+:::
+
 Single-machine comparison across **all 121 TPC-H (22) and TPC-DS (99) queries at scale factor 100** on local Zstandard Parquet files, measured on **2026-12-10** on AWS `i8g.4xlarge` (Graviton4, 16 physical cores, 128 GiB RAM, AWS Nitro Gen3 local NVMe) between GooseDB (`3ed2aecf`, default `GOOSE_LOCAL_IO=auto`) and DuckDB `2.0.1`.
 
 Every full 121-query run on this hardware against the same DuckDB baseline is kept. The History chart plots each run in GooseDB commit order; select a run to load its summary and per-query table below. The latest run is shown by default, and the written sections on this page describe it. Earlier x86-64 runs (`a80c653d` through `259eb758` on Intel Xeon Platinum 8369B) are archived under `docs/.vitepress/data/sf100-history/archive-ecs-xeon-8369b/` so the active chart stays strictly apples-to-apples on identical hardware.

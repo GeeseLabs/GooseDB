@@ -12,6 +12,10 @@ import BenchmarkTable from '../../.vitepress/theme/components/BenchmarkTable.vue
 
 # SF100 基准测试
 
+::: tip 全新上线：交互式云上性能基准矩阵（SF1000 / `m8gd.8xlarge`）
+立即前往 [云上性能基准矩阵](./matrix.md) 切换机型与规模，实时查看 **AWS `m8gd.8xlarge` SF1000（1 TB）121 题冷读对比（整体快 DuckDB 2.0.1 `1.57×`、赢 110/121 题、DS78 DuckDB OOM / GooseDB `15.3s` 0 落盘）**、121 题加速比天际线与逐题筛选排序。
+:::
+
 单机环境下对比 **TPC-H（22 条）与 TPC-DS（99 条）共 121 条 SF100 查询**，数据为本地 Zstandard 压缩 Parquet 文件；测试日期 **2026-12-10**，主机为 AWS `i8g.4xlarge`（Graviton4，16 物理核、128 GiB 内存、AWS Nitro Gen3 本地 NVMe），对比对象为 GooseDB（`3ed2aecf`，零环境变量覆盖、默认 `GOOSE_LOCAL_IO=auto`）与 DuckDB `2.0.1`。
 
 同一硬件上针对相同 DuckDB 基线的每次完整 121 条运行都会保留。历史图表按 GooseDB 提交顺序展示各次运行；选择一次运行，下方的汇总与逐条表格会切换到该次结果。默认显示最新一次运行，本页文字部分也以最新一次为准。此前在 Intel Xeon Platinum 8369B 主机上测得的 5 组早期运行（`a80c653d` 至 `259eb758`）已归档至 `docs/.vitepress/data/sf100-history/archive-ecs-xeon-8369b/`，以确保当前历史曲线严格同硬件可比。
