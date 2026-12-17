@@ -97,6 +97,7 @@ fn empty_stage(exchange: u64) -> StageSpec {
         pipeline_source: None,
         pipeline: None,
         key_slots: Vec::new(),
+        track_null_key: false,
         observed_limit: None,
         promote_from: None,
         on_decline: None,
@@ -254,6 +255,7 @@ fn stage_dag_enforces_heavy_cap_allows_lightweight_overlap_and_never_deadlocks()
         pipeline_source: None,
         pipeline: None,
         key_slots: Vec::new(),
+        track_null_key: false,
         observed_limit: None,
         promote_from: None,
         on_decline: None,
@@ -662,4 +664,18 @@ fn estimate_plan_memory_tracks_stateful_ops_broadcast_builds_and_confidence() {
         bcast_est.stateful_bytes_per_worker,
         hash_est.stateful_bytes_per_worker * 4
     );
+}
+
+#[test]
+fn track_null_key_disables_stage_pipelining() {
+    let mut normal = empty_stage(1);
+    normal.partitioning = Partitioning::Hash(vec![], 4);
+    let mut tracked = empty_stage(2);
+    tracked.partitioning = Partitioning::Hash(vec![], 4);
+    tracked.track_null_key = true;
+    let dag = StageDag {
+        stages: vec![normal, tracked],
+        ..Default::default()
+    };
+    assert_eq!(dag.pipeline_candidates(), vec![true, false]);
 }

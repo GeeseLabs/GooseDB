@@ -134,6 +134,336 @@ fn nullable_not_in_observes_empty_and_null_members_across_workers() {
 }
 
 #[test]
+fn partitioned_vs_broadcast_not_in_parity_across_two_and_four_workers() {
+    use goose_exec::FastPath;
+    use goose_exec::FastPathSet;
+    use goose_exec::FastPathSwitches;
+    use goose_exec::PhysicalPlan;
+    use goose_exec::config::JoinDistribution;
+    use goose_ir::JoinType;
+    use goose_ir::Partitioning;
+
+    let dir = TestDir::new("partitioned_not_in_parity");
+    let int_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("k", DataType::Int64, true),
+    ]));
+    let write_int_files = |prefix: &str, rows: &[(i64, Option<i64>)]| {
+        let mut paths = Vec::new();
+        for (chunk_idx, chunk) in rows.chunks(4).enumerate() {
+            let ids: Vec<_> = chunk
+                .iter()
+                .map(|(id, _)| ScalarValue::Int64(*id))
+                .collect();
+            let ks: Vec<_> = chunk
+                .iter()
+                .map(|(_, k)| k.map_or(ScalarValue::Null(DataType::Int64), ScalarValue::Int64))
+                .collect();
+            let batch = RowVector::new(
+                int_schema.clone(),
+                vec![
+                    Vector::from_scalars(&DataType::Int64, &ids).unwrap(),
+                    Vector::from_scalars(&DataType::Int64, &ks).unwrap(),
+                ],
+            )
+            .unwrap();
+            let path = dir.join(format!("{prefix}-{chunk_idx}.parquet"));
+            write_parquet_file(&path, &int_schema, &[batch], 4).unwrap();
+            paths.push(path);
+        }
+        paths
+    };
+
+    // Probe spans keys that hash to all 4 partitions plus explicit NULL probes.
+    let probe_rows: Vec<(i64, Option<i64>)> = (0..32)
+        .map(|i| {
+            let key = match i % 8 {
+                0 => None,
+                1 => Some(7),
+                2 => Some(11),
+                3 => Some(100 + i),
+                _ => Some(i),
+            };
+            (i, key)
+        })
+        .collect();
+    // Build table has multiple files:
+    // - id < 0: globally empty
+    // - id = 0: single non-NULL key (7), leaving other worker partitions locally empty
+    // - id IN (0, 1): key 7 plus a single NULL placed in a separate file/partition
+    // - id = 1: only NULL
+    // - id >= 2: 200 non-NULL keys spanning all partitions (with duplicates for HAVING tests)
+    let mut build_rows: Vec<(i64, Option<i64>)> = vec![(0, Some(7)), (1, None)];
+    for i in 2..202 {
+        build_rows.push((i, Some((i - 2) % 64)));
+    }
+    let probe_paths = write_int_files("probe", &probe_rows);
+    let build_paths = write_int_files("build", &build_rows);
+
+    // Also test Utf8 and Float64 (-0.0 vs +0.0) membership keys.
+    let mixed_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("s", DataType::Utf8, true),
+        Field::new("f", DataType::Float64, true),
+    ]));
+    let write_mixed = |name: &str, rows: &[(i64, Option<&str>, Option<f64>)]| {
+        let ids: Vec<_> = rows.iter().map(|r| ScalarValue::Int64(r.0)).collect();
+        let ss: Vec<_> = rows
+            .iter()
+            .map(|r| {
+                r.1.map_or(ScalarValue::Null(DataType::Utf8), |v| {
+                    ScalarValue::Utf8(v.into())
+                })
+            })
+            .collect();
+        let fs: Vec<_> = rows
+            .iter()
+            .map(|r| {
+                r.2.map_or(ScalarValue::Null(DataType::Float64), ScalarValue::Float64)
+            })
+            .collect();
+        let batch = RowVector::new(
+            mixed_schema.clone(),
+            vec![
+                Vector::from_scalars(&DataType::Int64, &ids).unwrap(),
+                Vector::from_scalars(&DataType::Utf8, &ss).unwrap(),
+                Vector::from_scalars(&DataType::Float64, &fs).unwrap(),
+            ],
+        )
+        .unwrap();
+        let path = dir.join(format!("{name}.parquet"));
+        write_parquet_file(&path, &mixed_schema, &[batch], 4).unwrap();
+        vec![path]
+    };
+    let mixed_probe = write_mixed(
+        "mixed_probe",
+        &[
+            (0, Some("alpha"), Some(-0.0)),
+            (1, Some("beta"), Some(1.5)),
+            (2, None, None),
+            (3, Some("gamma"), Some(2.5)),
+        ],
+    );
+    let mixed_build = write_mixed(
+        "mixed_build",
+        &[
+            (0, Some("alpha"), Some(0.0)),
+            (1, None, None),
+            (2, Some("delta"), Some(3.5)),
+        ],
+    );
+
+    let base_config = ExecutionConfig::default().with_num_drivers(1);
+    let workers =
+        TestWorkerCluster::with_storage(4, &base_config, &goose_io::io_storage_provider());
+
+    let register = |cfg: ExecutionConfig| {
+        let mut ctx = SessionContext::with_config(cfg);
+        ctx.register_parquet("p", probe_paths.clone()).unwrap();
+        ctx.register_parquet("b", build_paths.clone()).unwrap();
+        ctx.register_parquet("mp", mixed_probe.clone()).unwrap();
+        ctx.register_parquet("mb", mixed_build.clone()).unwrap();
+        ctx
+    };
+    let local = register(base_config.clone());
+
+    let queries = [
+        // Globally empty build: NULL probe must yield NOT IN = TRUE and survive WHERE.
+        "SELECT id, k NOT IN (SELECT k FROM b WHERE id < 0) AS m FROM p ORDER BY id",
+        "SELECT id FROM p WHERE k NOT IN (SELECT k FROM b WHERE id < 0) ORDER BY id",
+        // Globally non-empty build with only 1 key (7) -> some partitions are locally empty;
+        // NULL probes on locally empty partitions must still yield UNKNOWN, not TRUE.
+        "SELECT id, k NOT IN (SELECT k FROM b WHERE id = 0) AS m FROM p ORDER BY id",
+        "SELECT id FROM p WHERE k NOT IN (SELECT k FROM b WHERE id = 0) ORDER BY id",
+        // Single NULL in another partition plus matching key 7:
+        // matching 7 -> FALSE, nonmatching -> UNKNOWN, NULL probe -> UNKNOWN.
+        "SELECT id, k NOT IN (SELECT k FROM b WHERE id IN (0, 1)) AS m FROM p ORDER BY id",
+        "SELECT id FROM p WHERE k NOT IN (SELECT k FROM b WHERE id IN (0, 1)) ORDER BY id",
+        // Only NULL in build: every probe is UNKNOWN.
+        "SELECT id, k NOT IN (SELECT k FROM b WHERE id = 1) AS m FROM p ORDER BY id",
+        "SELECT id FROM p WHERE k NOT IN (SELECT k FROM b WHERE id = 1) ORDER BY id",
+        // Multi-partition non-NULL build.
+        "SELECT id, k NOT IN (SELECT k FROM b WHERE id >= 2) AS m FROM p ORDER BY id",
+        "SELECT id FROM p WHERE k NOT IN (SELECT k FROM b WHERE id >= 2) ORDER BY id",
+        // Post-exchange HAVING filter on right side that eliminates all rows (globally empty
+        // after HAVING even though pre-HAVING had rows and NULLs).
+        "SELECT id, k NOT IN (SELECT k FROM b GROUP BY k HAVING COUNT(*) > 100) AS m FROM p ORDER BY id",
+        "SELECT id FROM p WHERE k NOT IN (SELECT k FROM b GROUP BY k HAVING COUNT(*) > 100) ORDER BY id",
+        // Post-exchange HAVING filter that retains non-NULL groups and drops the NULL group.
+        "SELECT id, k NOT IN (SELECT k FROM b GROUP BY k HAVING COUNT(*) >= 3) AS m FROM p ORDER BY id",
+        "SELECT id FROM p WHERE k NOT IN (SELECT k FROM b GROUP BY k HAVING COUNT(*) >= 3) ORDER BY id",
+        // Utf8 and Float64 (-0.0 == +0.0) with and without NULL in build.
+        "SELECT id, s NOT IN (SELECT s FROM mb WHERE id = 0) AS m FROM mp ORDER BY id",
+        "SELECT id, s NOT IN (SELECT s FROM mb) AS m FROM mp ORDER BY id",
+        "SELECT id, f NOT IN (SELECT f FROM mb WHERE id = 0) AS m FROM mp ORDER BY id",
+        "SELECT id, f NOT IN (SELECT f FROM mb) AS m FROM mp ORDER BY id",
+    ];
+
+    for sql in queries {
+        let expected = collect_formatted(&local, sql);
+        let logical = local.query_logical_plan(sql).unwrap();
+
+        for worker_count in [2usize, 4usize] {
+            for (strategy, expect_hash) in [
+                (JoinDistribution::BroadcastSmaller, false),
+                (JoinDistribution::Repartition, true),
+            ] {
+                for disable_fast_paths in [false, true] {
+                    let mut cfg = base_config.clone();
+                    cfg.plan_overrides.join_distribution = strategy;
+                    cfg.execution_mode = ExecutionMode::DistributedTcp {
+                        worker_addrs: workers.addresses()[..worker_count].to_vec(),
+                    };
+                    if disable_fast_paths {
+                        cfg.fast_paths = FastPathSwitches::disabling(
+                            FastPathSet::default()
+                                .with(FastPath::JoinInMembershipIndex)
+                                .with(FastPath::JoinNotInFused),
+                        );
+                    }
+                    let ctx = register(cfg);
+                    let plan = ctx.physical_query_plan(&logical).unwrap();
+                    let mut saw_mark_in = 0;
+                    plan.visit(&mut |node| {
+                        if let PhysicalPlan::HashJoin {
+                            join_type: JoinType::LeftMarkIn,
+                            right,
+                            ..
+                        } = node
+                        {
+                            saw_mark_in += 1;
+                            if expect_hash {
+                                assert!(
+                                    matches!(
+                                        right.as_ref(),
+                                        PhysicalPlan::Exchange {
+                                            partitioning: Partitioning::Hash(keys, n),
+                                            ..
+                                        } if keys.len() == 1 && *n == worker_count
+                                    ),
+                                    "expected {worker_count}-worker Hash exchange on right for `{sql}`, got {right:?}"
+                                );
+                            } else {
+                                assert!(
+                                    matches!(
+                                        right.as_ref(),
+                                        PhysicalPlan::Exchange {
+                                            partitioning: Partitioning::Broadcast,
+                                            ..
+                                        }
+                                    ),
+                                    "expected Broadcast exchange on right for `{sql}`, got {right:?}"
+                                );
+                            }
+                        }
+                    });
+                    assert_eq!(saw_mark_in, 1, "expected 1 LeftMarkIn in `{sql}`");
+                    goose_exec::distributed::verify_plan_layouts(
+                        &plan,
+                        worker_count,
+                        ctx.catalog(),
+                    )
+                    .unwrap_or_else(|e| {
+                        panic!("layout verification failed for {worker_count}w {strategy:?} `{sql}`: {e}")
+                    });
+                    let actual = collect_formatted(&ctx, sql);
+                    assert_eq!(
+                        actual, expected,
+                        "mismatch for {worker_count}w {strategy:?} fast_paths_off={disable_fast_paths} `{sql}`"
+                    );
+                }
+            }
+        }
+
+        // Also verify in-process multi-worker LocalStages execution for Repartition.
+        let mut inproc_cfg = base_config.clone();
+        inproc_cfg.plan_overrides.join_distribution = JoinDistribution::Repartition;
+        inproc_cfg.execution_mode = ExecutionMode::DistributedInProcess { num_workers: 4 };
+        let inproc = register(inproc_cfg);
+        assert_eq!(
+            collect_formatted(&inproc, sql),
+            expected,
+            "in-process 4w Repartition mismatch for `{sql}`"
+        );
+    }
+}
+
+#[test]
+fn partitioned_not_in_reduces_per_worker_build_memory_on_four_workers() {
+    use goose_exec::config::JoinDistribution;
+
+    let dir = TestDir::new("partitioned_not_in_memory");
+    let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, true)]));
+    let write_files = |prefix: &str, total: usize, step: i64| {
+        let per_file = total / 4;
+        (0..4)
+            .map(|f| {
+                let start = f * per_file;
+                let vals: Vec<_> = (start..start + per_file)
+                    .map(|i| ScalarValue::Int64((i as i64) * step))
+                    .collect();
+                let batch = RowVector::new(
+                    schema.clone(),
+                    vec![Vector::from_scalars(&DataType::Int64, &vals).unwrap()],
+                )
+                .unwrap();
+                let path = dir.join(format!("{prefix}-{f}.parquet"));
+                write_parquet_file(&path, &schema, &[batch], 16_384).unwrap();
+                path
+            })
+            .collect::<Vec<_>>()
+    };
+    let probe_paths = write_files("probe", 16_000, 1);
+    let build_paths = write_files("build", 160_000, 2);
+
+    let base = ExecutionConfig::default().with_num_drivers(1);
+    let workers = TestWorkerCluster::with_storage(4, &base, &goose_io::io_storage_provider());
+
+    let run = |strategy: JoinDistribution, sql: &str| {
+        let mut cfg = base.clone();
+        cfg.aqe_enabled = false;
+        cfg.plan_overrides.join_distribution = strategy;
+        cfg.execution_mode = ExecutionMode::DistributedTcp {
+            worker_addrs: workers.addresses()[..4].to_vec(),
+        };
+        let mut ctx = SessionContext::with_config(cfg);
+        ctx.register_parquet("p", probe_paths.clone()).unwrap();
+        ctx.register_parquet("b", build_paths.clone()).unwrap();
+        let (batches, profile) = ctx
+            .fixture_query(sql)
+            .unwrap()
+            .collect_with_profile()
+            .unwrap();
+        let join_peak = profile
+            .stage_telemetry
+            .iter()
+            .flat_map(|s| s.worker_samples.iter().map(|w| w.peak_memory_bytes))
+            .max()
+            .unwrap_or(0);
+        (batches, join_peak)
+    };
+
+    for sql in [
+        "SELECT COUNT(*) FROM p WHERE k NOT IN (SELECT k FROM b)",
+        "SELECT COUNT(CASE WHEN k NOT IN (SELECT k FROM b) THEN 1 END) FROM p",
+    ] {
+        let (bcast_batches, bcast_peak) = run(JoinDistribution::BroadcastSmaller, sql);
+        let (part_batches, part_peak) = run(JoinDistribution::Repartition, sql);
+        let extract = |batches: &[RowVector]| {
+            batches
+                .iter()
+                .map(|b| b.column(0).get_scalar(0))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(extract(&part_batches), extract(&bcast_batches), "{sql}");
+        assert!(
+            part_peak < bcast_peak,
+            "expected partitioned peak memory ({part_peak}) < broadcast peak memory ({bcast_peak}) for `{sql}`"
+        );
+    }
+}
+
+#[test]
 fn correlated_membership_partitions_by_domain_and_keeps_null_members() {
     use ScalarValue::Boolean;
     use ScalarValue::Null;

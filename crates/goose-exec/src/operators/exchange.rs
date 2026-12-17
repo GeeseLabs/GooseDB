@@ -379,6 +379,7 @@ impl PreparedFilter {
 pub struct CompiledPartitioning<'a> {
     partitioning: &'a Partitioning,
     pool: Option<Arc<MemoryPool>>,
+    null_key_tracker: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub keys: Vec<PreparedValue>,
 }
 
@@ -387,6 +388,7 @@ impl<'a> CompiledPartitioning<'a> {
         Self {
             partitioning,
             pool: None,
+            null_key_tracker: None,
             keys: match partitioning {
                 Partitioning::Hash(exprs, _) => {
                     exprs.iter().map(|_| PreparedValue::default()).collect()
@@ -402,6 +404,21 @@ impl<'a> CompiledPartitioning<'a> {
             key.0.set_pool(pool);
         }
         self
+    }
+
+    /// Attaches an atomic flag set to `true` if any active row evaluates to NULL on hash key 0.
+    pub fn with_null_key_tracker(mut self, flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.null_key_tracker = Some(flag);
+        self
+    }
+
+    fn record_null_key(&self, key: &Vector, selection: Option<&goose_vector::SelectivityVector>) {
+        if let Some(flag) = &self.null_key_tracker
+            && !flag.load(Ordering::Relaxed)
+            && vector_has_null_active(key, selection)
+        {
+            flag.store(true, Ordering::Release);
+        }
     }
 
     pub fn partition_batch_compiled(
@@ -508,6 +525,13 @@ pub fn scatter(
             return Ok(());
         }
         Partitioning::Hash(exprs, _) if num_partitions <= 1 || exprs.is_empty() => {
+            if let Some(first) = exprs.first()
+                && let Some((program, _)) = compiled
+                && program.null_key_tracker.is_some()
+            {
+                let key = program.keys[0].eval(first, &batch, batch.selection.as_ref())?;
+                program.record_null_key(&key, batch.selection.as_ref());
+            }
             return emit(0, batch.into_compact());
         }
         Partitioning::Hash(exprs, _) => exprs,
@@ -582,6 +606,11 @@ pub fn scatter(
             } else {
                 &column
             };
+            if idx == 0
+                && let Some(c) = compiled
+            {
+                c.record_null_key(column, None);
+            }
             goose_function::hash_key_column(column, &mut hashes, idx, exprs.len());
         }
         Ok((workspace, selected, hashes))
@@ -683,6 +712,9 @@ fn prepare_bounded(
         .enumerate()
         .map(|(i, expr)| compiled.keys[i].eval(expr, batch, batch.selection.as_ref()))
         .collect::<exn::Result<Vec<_>, _>>()?;
+    if let Some(first) = keys.first() {
+        compiled.record_null_key(first, batch.selection.as_ref());
+    }
     charge.absorb_eval_scope(scope, goose_vector::eval_memory::held_bytes())?;
     let gather_capacity = if batch.active_rows() == batch.num_rows
         && keys.iter().all(|v| matches!(v, Vector::Constant(_)))
@@ -735,4 +767,37 @@ fn scatter_bounded(
         }
     }
     Ok(())
+}
+
+/// Returns `true` if `vec` contains any NULL value among its active rows.
+pub(crate) fn vector_has_null_active(
+    vec: &Vector,
+    selection: Option<&goose_vector::SelectivityVector>,
+) -> bool {
+    let active = selection.map_or(vec.len(), goose_vector::SelectivityVector::active_count);
+    if active == 0 {
+        return false;
+    }
+    if vec.data_type() == goose_ir::DataType::Null {
+        return true;
+    }
+    match vec {
+        Vector::Constant(c) => c.value().is_null(),
+        Vector::Flat(f) => match f.nulls() {
+            None => false,
+            Some(valid) => match selection {
+                None => !valid.all_set(),
+                Some(sel) => sel.iter_selected().any(|row| !valid.is_set(row)),
+            },
+        },
+        Vector::Dictionary(d) => {
+            if d.nulls.is_none() && d.values.nulls().is_none() {
+                return false;
+            }
+            match selection {
+                None => (0..vec.len()).any(|row| vec.is_null(row)),
+                Some(sel) => sel.iter_selected().any(|row| vec.is_null(row)),
+            }
+        }
+    }
 }

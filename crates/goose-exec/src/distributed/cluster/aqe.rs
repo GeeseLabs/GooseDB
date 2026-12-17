@@ -422,6 +422,7 @@ impl IncomingExchangeSpec {
             producer_addrs: Vec::new(),
             pull_directory: None,
             pipelined: false,
+            membership_facts: None,
         }
     }
 }
@@ -795,9 +796,13 @@ pub fn attach_committed_runs(
 ) {
     let mut wanted = Vec::new();
     for spec in per_worker_specs.iter_mut().flatten() {
-        let Some(exchange) = completed.get(&spec.exchange_id).filter(|e| e.replayable) else {
+        let Some(exchange) = completed.get(&spec.exchange_id) else {
             continue;
         };
+        spec.membership_facts = exchange.membership_facts;
+        if !exchange.replayable {
+            continue;
+        }
         spec.producer_addrs = producer_addrs.to_vec();
         spec.pull_directory = exchange
             .pull_directory

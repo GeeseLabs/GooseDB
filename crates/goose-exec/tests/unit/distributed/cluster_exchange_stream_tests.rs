@@ -63,6 +63,7 @@ mod manifest_tests {
             ],
             pull_directory: None,
             pipelined: false,
+            membership_facts: None,
         };
         for _ in 0..2 {
             assert_eq!(
@@ -104,6 +105,7 @@ mod manifest_tests {
                 .collect(),
             pull_directory: None,
             pipelined: false,
+            membership_facts: None,
         };
         let canonical: std::collections::BTreeSet<_> = committed_chunks_rotated(&spec, 0)
             .map(|(r, seq)| (r.fragment, seq))
@@ -300,6 +302,7 @@ mod replay_tests {
             producer_addrs: vec!["w0".into(), "w1".into()],
             pull_directory: None,
             pipelined: false,
+            membership_facts: None,
         };
         let chunks = committed_chunks_for_store(&spec, 0, &segments);
         let stream = CommittedStream {

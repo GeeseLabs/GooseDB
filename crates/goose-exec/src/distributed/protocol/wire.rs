@@ -107,6 +107,7 @@ pub struct BucketStat {
     pub rows: u64,
     pub bytes: u64,
     pub digest: u64,
+    pub has_null_key: bool,
     pub output: Option<ChunkRun>,
 }
 
@@ -432,6 +433,8 @@ pub struct IncomingExchangeSpec {
     pub pull_directory: Option<Arc<[u8]>>,
     /// True when pulling from a concurrently executing producer stage (pipelined-over-pull).
     pub pipelined: bool,
+    /// Globally reduced empty/NULL facts for hash-partitioned uncorrelated `LeftMarkIn` builds.
+    pub membership_facts: Option<crate::operators::subquery_join::MembershipFacts>,
 }
 
 #[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -439,6 +442,8 @@ pub struct OutgoingExchange {
     /// Columns to summarize during shuffle: `(column_slot, membership_words)`.
     /// `membership_words == 0` tracks only `min`/`max`/presence for range bounds.
     pub filter_keys: Vec<(u32, u32)>,
+    /// True when producers must track whether any active row has a NULL hash key 0.
+    pub track_null_key: bool,
     pub attempt: Option<u64>,
     pub local_target_idx: Option<usize>,
     pub exchange_id: u64,
@@ -488,6 +493,7 @@ impl OutgoingExchange {
             };
         Self {
             filter_keys: Vec::new(),
+            track_null_key: false,
             attempt: None,
             local_target_idx: None,
             exchange_id,
@@ -837,6 +843,14 @@ fn validate_incoming_exchanges(
                 "Invalid zero skew slice stride"
             ));
         }
+        if let Some(facts) = spec.membership_facts
+            && facts.right_is_empty
+            && facts.right_has_null
+        {
+            exn::bail!(DistributedError::data_corruption(
+                "Invalid membership facts: empty build cannot contain NULL"
+            ));
+        }
     }
     Ok(())
 }
@@ -897,6 +911,11 @@ fn validate_bucket_stats(stats: &[BucketStat]) -> exn::Result<(), DistributedErr
     // Each producer summarizes its stage once across all virtual buckets.
     let mut have_summary = false;
     for stat in stats {
+        if stat.has_null_key && stat.rows == 0 {
+            exn::bail!(DistributedError::data_corruption(
+                "Invalid bucket stats: empty bucket cannot contain NULL key"
+            ));
+        }
         if stat.key_ranges.len() > KeyRange::MAX_FILTER_KEYS
             || (!stat.key_ranges.is_empty() && have_summary)
         {

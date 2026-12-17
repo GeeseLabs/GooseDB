@@ -211,6 +211,12 @@ impl PhysicalPlanner<'_> {
                 logical_extracted
                     .as_ref()
                     .map_or(on, |(keys, _, _)| keys.as_slice()),
+                logical_extracted
+                    .as_ref()
+                    .map_or(filter.as_ref(), |(_, rem, _)| rem.as_ref()),
+                logical_extracted
+                    .as_ref()
+                    .map_or(&[], |(_, _, flags)| flags.as_slice()),
             );
             let l_est = sizes.size(left);
             let r_est = sizes.size(right);
@@ -363,7 +369,8 @@ impl PhysicalPlanner<'_> {
             let r_est = sizes.size(right);
             let lbytes = l_est.est_bytes;
             let rbytes = r_est.est_bytes;
-            let exchange_keys = distribution_keys(join_type, &on);
+            let exchange_keys =
+                distribution_keys(join_type, &on, filter.as_ref(), null_equals_null);
             let float_hash = has_int64_float_key
                 .then(|| {
                     float_hash_keys(
@@ -574,6 +581,29 @@ impl PhysicalPlanner<'_> {
                 let compact_groups =
                     join_type == JoinType::Inner && no_residual && filtered_group_keys(left, &on);
                 (p_left, p_right) = alignment.apply(p_left, p_right);
+                if can_partition_uncorrelated_mark_in(
+                    join_type,
+                    &on,
+                    filter.as_ref(),
+                    null_equals_null,
+                ) {
+                    // Uncorrelated partitioned LeftMarkIn derives global (empty, has_null) facts
+                    // from its direct hash-partitioned right exchange, so no post-exchange filter
+                    // or projection may sit between that exchange and the join.
+                    let direct_hash_exchange = matches!(
+                        &p_right,
+                        PhysicalPlan::Exchange {
+                            partitioning: Partitioning::Hash(keys, n),
+                            ..
+                        } if keys.len() == 1 && *n == num_workers && keys[0] == on[0].1
+                    );
+                    if !direct_hash_exchange {
+                        p_right = PhysicalPlan::Exchange {
+                            input: Box::new(p_right),
+                            partitioning: Partitioning::Hash(vec![on[0].1.clone()], num_workers),
+                        };
+                    }
+                }
                 if let Some((keys, exact)) = float_hash {
                     // The inputs are hashed on the Float64 keys, which the join must expose.
                     on = keys;
@@ -743,11 +773,46 @@ fn extract_null_join_keys(
     ))
 }
 
-/// The final IN key tests membership. Rows with different values, including NULL,
-/// must still meet on the same worker when they belong to the same outer binding.
-pub(super) fn distribution_keys(join_type: JoinType, on: &[(Expr, Expr)]) -> &[(Expr, Expr)] {
+/// Returns whether an uncorrelated single-key `LeftMarkIn` join can hash-partition both
+/// inputs on the membership key and reduce global `(right_is_empty, right_has_null)` facts
+/// across the right build stage.
+/// Returns whether `filter` imposes no residual restriction on membership candidates.
+#[inline]
+pub(crate) fn is_unfiltered_membership(filter: Option<&Expr>) -> bool {
+    matches!(
+        filter,
+        None | Some(Expr::Literal(goose_ir::ScalarValue::Boolean(true)))
+    )
+}
+
+pub(crate) fn can_partition_uncorrelated_mark_in(
+    join_type: JoinType,
+    on: &[(Expr, Expr)],
+    filter: Option<&Expr>,
+    null_equals_null: &[bool],
+) -> bool {
+    join_type == JoinType::LeftMarkIn
+        && on.len() == 1
+        && is_unfiltered_membership(filter)
+        && null_equals_null.iter().all(|&flag| !flag)
+}
+
+/// The final IN key tests membership. Correlated membership partitions by its outer
+/// correlation domain so all values in the same binding meet on one worker; an
+/// uncorrelated single-key membership without a residual filter can partition on the
+/// membership key itself and share globally reduced empty/NULL facts across workers.
+pub(crate) fn distribution_keys<'a>(
+    join_type: JoinType,
+    on: &'a [(Expr, Expr)],
+    filter: Option<&Expr>,
+    null_equals_null: &[bool],
+) -> &'a [(Expr, Expr)] {
     if join_type == JoinType::LeftMarkIn {
-        on.split_last().map_or(&[], |(_, domain)| domain)
+        if can_partition_uncorrelated_mark_in(join_type, on, filter, null_equals_null) {
+            on
+        } else {
+            on.split_last().map_or(&[], |(_, domain)| domain)
+        }
     } else {
         on
     }

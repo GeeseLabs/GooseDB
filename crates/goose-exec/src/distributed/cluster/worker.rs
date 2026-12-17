@@ -1525,6 +1525,12 @@ fn execute_worker_stage(
     ctx.spill_runtime = env.stage_spill.clone();
     ctx.worker_shard = Some((worker_id, num_workers));
     ctx.virtual_bucket_assignments = env.virtual_bucket_assignments.clone();
+    ctx.exchange_membership_facts = Arc::new(
+        incoming_exchanges
+            .iter()
+            .filter_map(|s| s.membership_facts.map(|f| (s.exchange_id, f)))
+            .collect(),
+    );
     if let [a, b] = incoming_exchanges.as_slice()
         && !a.is_broadcast
         && !b.is_broadcast

@@ -66,7 +66,7 @@ fn window_distinct_and_set_require_colocated_rows() {
         let layouts = Layouts::new(None, 0);
         let catalog = HashMap::new();
         let state = StageExchanges::new(&catalog, None);
-        let mut run = |_: &P, _: u64, _: Partitioning| panic!("unexpected dispatch");
+        let mut run = |_: &P, _: u64, _: Partitioning, _: bool| panic!("unexpected dispatch");
         layouts.publish(1, &Partitioning::RoundRobin(4), &source);
         let error = layouts
             .check_fragment(&mut plan, 4, &state, &mut run)
@@ -105,7 +105,8 @@ fn missing_probe_exchange_needs_the_build_key_position() {
     layouts.publish(2, &part, &source(2));
     let catalog = HashMap::new();
     let state = StageExchanges::new(&catalog, None);
-    let mut run = |_: &P, _: u64, _: Partitioning| panic!("debug validation must not dispatch");
+    let mut run =
+        |_: &P, _: u64, _: Partitioning, _: bool| panic!("debug validation must not dispatch");
     let error = layouts
         .check_fragment(&mut join, 4, &state, &mut run)
         .unwrap_err();
@@ -147,7 +148,7 @@ fn partial_window_and_prefix_colocated_rollup_validate_soundly() {
     let layouts = Layouts::new(None, 0);
     let catalog = HashMap::new();
     let state = StageExchanges::new(&catalog, None);
-    let mut run = |_: &P, _: u64, _: Partitioning| panic!("unexpected dispatch");
+    let mut run = |_: &P, _: u64, _: Partitioning, _: bool| panic!("unexpected dispatch");
 
     // 1. Pre-exchange partial Window passes over unpartitioned RoundRobin input.
     layouts.publish(1, &Partitioning::RoundRobin(4), &source);
@@ -347,4 +348,63 @@ fn partial_window_and_prefix_colocated_rollup_validate_soundly() {
         .check_fragment(&mut pruned_rollup, 4, &state, &mut run)
         .unwrap_err();
     assert!(err.message.starts_with("Rollup"), "{}", err.message);
+}
+
+#[test]
+fn layout_repair_on_partitioned_left_mark_in_tracks_null_key() {
+    use goose_ir::DataType;
+    use goose_ir::Expr;
+    use goose_ir::Field;
+    use goose_ir::JoinType;
+    use goose_ir::Schema;
+
+    let col = |name: &str| Expr::Column {
+        id: goose_ir::ColumnId::default(),
+        qualifier: None,
+        name: name.to_string(),
+        data_type: DataType::Int64,
+    };
+    let schema = Schema::new(vec![Field::new("k", DataType::Int64, true)]);
+    let mark_schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, true),
+        Field::new("__mark", DataType::Boolean, true),
+    ]);
+    let source = |exchange_id| P::ExchangeSource {
+        exchange_id,
+        schema: schema.clone(),
+        has_filter_or_reduction: false,
+        estimated_base_rows: None,
+    };
+    let mut join = P::HashJoin {
+        left: Box::new(source(1)),
+        right: Box::new(source(2)),
+        join_type: JoinType::LeftMarkIn,
+        on: vec![(col("k"), col("k"))],
+        null_equals_null: vec![],
+        filter: None,
+        schema: mark_schema,
+        build_side: crate::planner::BuildSide::Right,
+        output_projection: None,
+    };
+    let catalog = HashMap::new();
+    let state = StageExchanges::new(&catalog, None);
+    let mut layouts = Layouts::new(None, 0);
+    layouts.reject = false;
+    // Planned for 4 workers, now executing on 2 workers -> triggers LayoutRepair on both sides.
+    let old_part = Partitioning::Hash(vec![col("k")], 4);
+    layouts.publish(1, &old_part, &source(1));
+    layouts.publish(2, &old_part, &source(2));
+    let mut repairs = Vec::new();
+    layouts
+        .check_fragment(&mut join, 2, &state, &mut |_, _, part, track_null_key| {
+            repairs.push((part, track_null_key));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(repairs.len(), 2);
+    assert!(!repairs[0].1, "left probe repair must not track null key");
+    assert!(
+        repairs[1].1 && matches!(repairs[1].0, Partitioning::Hash(_, 2)),
+        "right build repair on uncorrelated LeftMarkIn must track null key"
+    );
 }

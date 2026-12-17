@@ -187,6 +187,15 @@ impl Candidates<'_> {
     }
 }
 
+/// Globally reduced facts for an uncorrelated hash-partitioned `LeftMarkIn` build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+pub struct MembershipFacts {
+    /// True only if every build partition across all workers was empty.
+    pub right_is_empty: bool,
+    /// True if any build partition across any worker observed a NULL membership key.
+    pub right_has_null: bool,
+}
+
 pub struct SubqueryJoin<'a> {
     right: &'a RowVector,
     kind: JoinType,
@@ -199,6 +208,7 @@ pub struct SubqueryJoin<'a> {
     domain_len: usize,
     pub domain: Lookup,
     pub membership: Option<Membership>,
+    global_facts: Option<MembershipFacts>,
     residual: Option<ResidualProjection<'a>>,
     fast_paths: FastPathSwitches,
     _charges: Vec<MemoryReservation>,
@@ -326,6 +336,7 @@ impl<'a> SubqueryJoin<'a> {
         batch_size: usize,
         memory: Option<Arc<MemoryPool>>,
         fast_paths: &FastPathSwitches,
+        global_facts: Option<MembershipFacts>,
     ) -> exn::Result<Self, ExecError> {
         let pool = MorselThreadPool::global();
         let drivers = drivers.max(1);
@@ -383,11 +394,13 @@ impl<'a> SubqueryJoin<'a> {
             Ok::<_, exn::Exn<ExecError>>(index)
         };
         let residual = residual
+            .filter(|predicate| !crate::planner::is_unfiltered_membership(Some(predicate)))
             .map(|predicate| ResidualProjection::new(predicate, left, &right.schema))
             .transpose()?;
         // An infallible residual can only affect matching or NULL members. Fallible
         // residuals must also see nonmatching members in the correlated domain.
         let membership = if kind == JoinType::LeftMarkIn
+            && !global_facts.is_some_and(|f| f.right_is_empty)
             && residual
                 .as_ref()
                 .is_none_or(|projection| !projection.fallible)
@@ -396,7 +409,9 @@ impl<'a> SubqueryJoin<'a> {
             let mut null_rows_charge =
                 MemoryReservation::new(memory.clone(), "SubqueryJoinNullRows");
             let mut nulls = Vec::new();
-            if let Some(valid) = build[domain_len].nulls() {
+            if global_facts.is_none()
+                && let Some(valid) = build[domain_len].nulls()
+            {
                 let count = right.num_rows - valid.count_ones();
                 null_rows_charge.try_grow(count * size_of::<u32>())?;
                 nulls.reserve_exact(count);
@@ -436,6 +451,7 @@ impl<'a> SubqueryJoin<'a> {
             domain_len,
             domain,
             membership,
+            global_facts,
             residual,
             fast_paths: fast_paths.clone(),
             _charges: charges,
@@ -468,6 +484,27 @@ impl<'a> SubqueryJoin<'a> {
                 }
                 let mut columns = b.columns.clone();
                 columns.push(Vector::new_constant(scalar.clone(), b.num_rows));
+                out.push(RowVector {
+                    schema: self.schema.clone(),
+                    columns,
+                    num_rows: b.num_rows,
+                    selection: b.selection.clone(),
+                });
+            }
+            return Ok(out);
+        }
+        if self.kind == JoinType::LeftMarkIn && self.global_facts.is_some_and(|f| f.right_is_empty)
+        {
+            let mut out = Vec::with_capacity(left.len());
+            for b in left {
+                if b.num_rows == 0 {
+                    continue;
+                }
+                let mut columns = b.columns.clone();
+                columns.push(Vector::new_constant(
+                    goose_ir::ScalarValue::Boolean(false),
+                    b.num_rows,
+                ));
                 out.push(RowVector {
                     schema: self.schema.clone(),
                     columns,
@@ -547,7 +584,27 @@ impl<'a> SubqueryJoin<'a> {
                     }
                     JoinType::LeftMarkIn => {
                         let probe = &keys[domain_len];
-                        if probe.is_null(row) {
+                        if let Some(facts) = self.global_facts {
+                            if facts.right_is_empty {
+                                (false, true)
+                            } else if probe.is_null(row) {
+                                (false, false)
+                            } else if let Some((set, _, _)) = &members {
+                                if candidates.any(set, row, None)? {
+                                    (true, true)
+                                } else {
+                                    (false, !facts.right_has_null)
+                                }
+                            } else {
+                                let member = &self.build[domain_len];
+                                let mut matched = false;
+                                candidates.visit_qualifying(&domain, row, None, |r| {
+                                    matched = equal_value(probe, row, member, r as usize);
+                                    !matched
+                                })?;
+                                (matched, matched || !facts.right_has_null)
+                            }
+                        } else if probe.is_null(row) {
                             (false, !candidates.any(&domain, row, None)?)
                         } else if let Some((set, null_domains, null_rows)) = &members {
                             if candidates.any(set, row, None)? {
@@ -642,6 +699,7 @@ pub fn execute(
         batch_size,
         None,
         &FastPathSwitches::default(),
+        None,
     )?
     .probe(&left)
 }

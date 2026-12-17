@@ -90,6 +90,7 @@ fn join_reclaim_uses_sealed_build_bucket_share() {
         }],
         pull_directory: None,
         pipelined: false,
+        membership_facts: None,
     }];
     let expected = |n| crate::operators::hash_join::estimated_replay_join_bytes(n, 8).unwrap();
     assert_eq!(join_working_set(&join(false), &inputs), expected(300));

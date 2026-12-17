@@ -70,16 +70,29 @@ impl Layouts {
         pipeline: &mut Option<PipelineEdge>,
         env: &TcpExecEnv<'_>,
     ) -> Result<Distribution, DistributedError> {
-        self.check_fragment(plan, env.worker_addrs.len(), env.stages, &mut |input, id, partition| {
-            let follows = pipeline.as_ref().is_some_and(|edge| {
-                let mut found = false;
-                input.visit(&mut |p| found |= matches!(p, P::ExchangeSource { exchange_id, .. } if *exchange_id == edge.exchange));
-                found
-            });
-            let live = if follows { pipeline.take() } else { None };
-            Coordinator::run_and_record_exchange(input, id, partition, &[], live, env)?;
-            Ok(())
-        })
+        self.check_fragment(
+            plan,
+            env.worker_addrs.len(),
+            env.stages,
+            &mut |input, id, partition, track_null_key| {
+                let follows = pipeline.as_ref().is_some_and(|edge| {
+                    let mut found = false;
+                    input.visit(&mut |p| found |= matches!(p, P::ExchangeSource { exchange_id, .. } if *exchange_id == edge.exchange));
+                    found
+                });
+                let live = if follows { pipeline.take() } else { None };
+                Coordinator::run_and_record_exchange(
+                    input,
+                    id,
+                    partition,
+                    &[],
+                    track_null_key,
+                    live,
+                    env,
+                )?;
+                Ok(())
+            },
+        )
     }
 
     pub fn check_fragment(
@@ -87,42 +100,43 @@ impl Layouts {
         plan: &mut P,
         workers: usize,
         state: &StageExchanges<'_>,
-        run: &mut impl FnMut(&P, u64, Partitioning) -> Result<(), DistributedError>,
+        run: &mut impl FnMut(&P, u64, Partitioning, bool) -> Result<(), DistributedError>,
     ) -> Result<Distribution, DistributedError> {
         if workers == 1 || FragmentSources::inspect(plan, state).single {
             return Ok(Distribution::Single);
         }
-        let mut repair = |input: &mut P, partition: Partitioning, operator, replicated| {
-            if self.reject {
-                return Err(DistributedError::internal(format!(
-                    "{operator} requires an additional distributed exchange {partition:?}"
-                )));
-            }
-            let id = state.next_exchange.fetch_add(1, Ordering::Relaxed);
-            if let Some(observer) = &self.observer {
-                (observer.emit)(
-                    &observer.job,
-                    self.execution,
-                    crate::config::DispatchEvent::LayoutRepair {
-                        exchange: id,
-                        operator,
-                        required: &partition,
-                    },
-                );
-            }
-            if matches!(partition, Partitioning::Single) {
-                state.single.lock().insert(id);
-            }
-            // Reading a replicated source on every worker would duplicate its
-            // rows during the corrective shuffle. One reader has the full input.
-            if replicated {
-                state.single_reader_outputs.lock().insert(id);
-            }
-            run(input, id, partition.clone())?;
-            *input = state.source(id, input);
-            self.publish(id, &partition, input);
-            Ok(())
-        };
+        let mut repair =
+            |input: &mut P, partition: Partitioning, operator, replicated, track_null_key| {
+                if self.reject {
+                    return Err(DistributedError::internal(format!(
+                        "{operator} requires an additional distributed exchange {partition:?}"
+                    )));
+                }
+                let id = state.next_exchange.fetch_add(1, Ordering::Relaxed);
+                if let Some(observer) = &self.observer {
+                    (observer.emit)(
+                        &observer.job,
+                        self.execution,
+                        crate::config::DispatchEvent::LayoutRepair {
+                            exchange: id,
+                            operator,
+                            required: &partition,
+                        },
+                    );
+                }
+                if matches!(partition, Partitioning::Single) {
+                    state.single.lock().insert(id);
+                }
+                // Reading a replicated source on every worker would duplicate its
+                // rows during the corrective shuffle. One reader has the full input.
+                if replicated {
+                    state.single_reader_outputs.lock().insert(id);
+                }
+                run(input, id, partition.clone(), track_null_key)?;
+                *input = state.source(id, input);
+                self.publish(id, &partition, input);
+                Ok(())
+            };
         let layout = self.walk(plan, workers, &mut repair)?;
         if layout == Distribution::Broadcast {
             repair(
@@ -130,6 +144,7 @@ impl Layouts {
                 Partitioning::RoundRobin(workers),
                 "Replicated fragment output",
                 true,
+                false,
             )?;
             return Ok(Distribution::Any);
         }
@@ -145,6 +160,7 @@ impl Layouts {
             &mut P,
             Partitioning,
             &'static str,
+            bool,
             bool,
         ) -> Result<(), DistributedError>,
     ) -> Result<Distribution, DistributedError> {
@@ -210,6 +226,7 @@ impl Layouts {
                     req_part,
                     "RollupPrunedPartial",
                     in_dist == Distribution::Broadcast,
+                    false,
                 )?;
             }
             return Ok(Distribution::Any);
@@ -226,12 +243,14 @@ impl Layouts {
                            idx: usize,
                            input: &mut P,
                            part: Partitioning,
-                           operator| {
+                           operator,
+                           track_null_key| {
             repair(
                 input,
                 part.clone(),
                 operator,
                 children[idx] == Distribution::Broadcast,
+                track_null_key,
             )?;
             children[idx] = Distribution::from_partition(&part, &input.schema_ref());
             Ok::<_, DistributedError>(())
@@ -240,7 +259,7 @@ impl Layouts {
         if let Some((part, subset, operator)) = unary {
             let input = plan.unary_input_mut().expect("unary partition requirement");
             if !children[0].colocates(&input.schema_ref(), &part, subset) {
-                enforce(&mut children, 0, input, part, operator)?;
+                enforce(&mut children, 0, input, part, operator, false)?;
             }
         } else {
             match &mut *plan {
@@ -256,6 +275,7 @@ impl Layouts {
                                 input,
                                 Partitioning::RoundRobin(workers),
                                 "Union branch",
+                                false,
                             )?;
                         }
                     }
@@ -265,22 +285,37 @@ impl Layouts {
                         crate::planner::properties::set_partitions(inputs, &children, workers);
                     for (i, (input, part)) in inputs.iter_mut().zip(requirements).enumerate() {
                         if !children[i].satisfies(&input.schema_ref(), &part, false) {
-                            enforce(&mut children, i, input, part, "Set operation")?;
+                            enforce(&mut children, i, input, part, "Set operation", false)?;
                         }
                     }
                 }
                 P::HashJoin { .. } | P::AsofJoin { .. } => {
-                    let (left, right, on, broadcast_right, broadcast_left) = match plan {
+                    let (
+                        left,
+                        right,
+                        join_keys,
+                        broadcast_right,
+                        broadcast_left,
+                        exact_key_types,
+                        partitioned_mark_in,
+                    ) = match plan {
                         P::HashJoin {
                             left,
                             right,
                             on,
                             join_type,
+                            filter,
+                            null_equals_null,
                             ..
                         } => (
                             left,
                             right,
-                            on,
+                            crate::planner::distribution_keys(
+                                *join_type,
+                                on,
+                                filter.as_ref(),
+                                null_equals_null,
+                            ),
                             !emits_build_after_probe(*join_type),
                             matches!(
                                 join_type,
@@ -289,10 +324,17 @@ impl Layouts {
                                     | JoinType::Cross
                                     | JoinType::RightSemi
                             ),
+                            *join_type == JoinType::LeftMarkIn,
+                            crate::planner::can_partition_uncorrelated_mark_in(
+                                *join_type,
+                                on,
+                                filter.as_ref(),
+                                null_equals_null,
+                            ),
                         ),
                         P::AsofJoin {
                             left, right, on, ..
-                        } => (left, right, on, true, false),
+                        } => (left, right, on.as_slice(), true, false, false, false),
                         _ => unreachable!(),
                     };
                     let l = &children[0];
@@ -307,17 +349,21 @@ impl Layouts {
                         // Integer widths hash equal values to the same word. Decimal hashes
                         // normalize their scale before mixing. Other unequal types gather.
                         let compatible_types = |a: &goose_ir::DataType, b: &goose_ir::DataType| {
-                            a == b
-                                || a.is_integer() && b.is_integer()
-                                || matches!(
-                                    (a, b),
-                                    (
-                                        goose_ir::DataType::Decimal(..),
-                                        goose_ir::DataType::Decimal(..)
+                            if exact_key_types {
+                                a == b
+                            } else {
+                                a == b
+                                    || a.is_integer() && b.is_integer()
+                                    || matches!(
+                                        (a, b),
+                                        (
+                                            goose_ir::DataType::Decimal(..),
+                                            goose_ir::DataType::Decimal(..)
+                                        )
                                     )
-                                )
+                            }
                         };
-                        let compatible = on.iter().all(|(a, b)| {
+                        let compatible = join_keys.iter().all(|(a, b)| {
                             a.data_type(&left.schema_ref())
                                 .ok()
                                 .zip(b.data_type(&right.schema_ref()).ok())
@@ -326,7 +372,7 @@ impl Layouts {
                         let alignment = JoinAlignment::from_layouts(
                             (left, l.clone()),
                             (right, r.clone()),
-                            if compatible { on } else { &[] },
+                            if compatible { join_keys } else { &[] },
                             workers,
                             true,
                             compatible_types,
@@ -342,7 +388,10 @@ impl Layouts {
                                 } else {
                                     Partitioning::Hash(keys, workers)
                                 };
-                                enforce(&mut children, idx, input, part, "Join")?;
+                                let track_null_key = idx == 1
+                                    && partitioned_mark_in
+                                    && matches!(part, Partitioning::Hash(..));
+                                enforce(&mut children, idx, input, part, "Join", track_null_key)?;
                             }
                         }
                     }
@@ -354,6 +403,7 @@ impl Layouts {
                         p.unary_input_mut().unwrap(),
                         Partitioning::RoundRobin(workers),
                         "Replicated operator input",
+                        false,
                     )?;
                 }
                 _ => {}
@@ -375,5 +425,11 @@ pub fn verify_plan_layouts(
     let state = StageExchanges::with_workers(catalog, None, workers);
     let mut layouts = Layouts::new(None, 0);
     layouts.reject = true;
-    super::stage_dag::StageDag::resolve(&mut cloned, workers, &state, &layouts, &|_, _, _| Ok(()))
+    super::stage_dag::StageDag::resolve(
+        &mut cloned,
+        workers,
+        &state,
+        &layouts,
+        &|_, _, _, _| Ok(()),
+    )
 }

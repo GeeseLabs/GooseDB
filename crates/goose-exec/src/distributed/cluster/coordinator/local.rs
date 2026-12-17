@@ -41,12 +41,17 @@ impl LocalStages<'_> {
             Some(rt) => constrain_custom_sink_stage(plan, rt.as_ref(), self.workers).into_owned(),
             None => plan.clone(),
         };
-        self.state
-            .resolve(&mut plan, self.workers, layouts, &|child, eid, part| {
-                let (_, profile, _) = self.dispatch(child, Some((eid, part)), None)?;
+        self.state.resolve(
+            &mut plan,
+            self.workers,
+            layouts,
+            &|child, eid, part, track_null_key| {
+                let (_, profile, _) =
+                    self.dispatch(child, Some((eid, part, track_null_key)), None)?;
                 self.state.record_exchange_profile(eid, profile);
                 Ok(())
-            })?;
+            },
+        )?;
         crate::planner::build_side::prepare(&mut plan, self.state.catalog);
         let Some(runtime) = sink else {
             let (rows, profile, _) = self.dispatch(&plan, None, None)?;
@@ -61,14 +66,14 @@ impl LocalStages<'_> {
     pub fn dispatch(
         &self,
         plan: &PhysicalPlan,
-        outgoing: Option<(u64, Partitioning)>,
+        outgoing: Option<(u64, Partitioning, bool)>,
         sink: Option<(&Arc<dyn SinkRuntime>, &str)>,
     ) -> Result<StageRows<Vec<u8>>, DistributedError> {
         let single_sink = matches!((plan,sink),(PhysicalPlan::Sink{spec,..},Some((rt,_))) if rt.is_single_file_target(spec));
         let sources = FragmentSources::inspect(plan, self.state);
         let single_reader = outgoing
             .as_ref()
-            .is_some_and(|(id, _)| self.state.single_reader_outputs.lock().contains(id));
+            .is_some_and(|(id, _, _)| self.state.single_reader_outputs.lock().contains(id));
         let n = if single_sink || single_reader || sources.single {
             1
         } else {
@@ -92,13 +97,31 @@ impl LocalStages<'_> {
                 split_policy.all_loopback = true;
             }
         }
-        let exchange = outgoing.as_ref().map(|(eid, part)| {
-            (
-                *eid,
-                part,
-                CompiledPartitioning::new(part).with_pool(Some(&self.state.coordinator_pool)),
-            )
+        let seen_null_key = outgoing
+            .as_ref()
+            .filter(|(_, _, track)| *track)
+            .map(|_| Arc::new(AtomicBool::new(false)));
+        let emitted_rows = std::sync::atomic::AtomicU64::new(0);
+        let exchange = outgoing.as_ref().map(|(eid, part, _)| {
+            let mut compiled =
+                CompiledPartitioning::new(part).with_pool(Some(&self.state.coordinator_pool));
+            if let Some(flag) = &seen_null_key {
+                compiled = compiled.with_null_key_tracker(Arc::clone(flag));
+            }
+            (*eid, part, compiled)
         });
+        let exchange_membership_facts: Arc<
+            HashMap<u64, crate::operators::subquery_join::MembershipFacts>,
+        > = {
+            let guard = self.state.membership_facts.lock();
+            Arc::new(
+                sources
+                    .exchanges
+                    .iter()
+                    .filter_map(|eid| guard.get(eid).copied().map(|f| (*eid, f)))
+                    .collect(),
+            )
+        };
         let run = |wid: usize| -> exn::Result<_, ExecError> {
             let started = Instant::now();
             let mut cfg = cfg.clone();
@@ -116,6 +139,7 @@ impl LocalStages<'_> {
                 &self.inboxes,
                 wid,
             ));
+            ctx.exchange_membership_facts = Arc::clone(&exchange_membership_facts);
             if let Some((rt, id)) = sink {
                 ctx.sink_runtime = Some(rt.clone());
                 ctx.staged_sink_run_id = Some(id.to_owned());
@@ -136,6 +160,10 @@ impl LocalStages<'_> {
                 profile.peak_memory_bytes,
             );
             if let Some((eid, part, compiled)) = &exchange {
+                if seen_null_key.is_some() {
+                    let rows: u64 = batches.iter().map(|b| b.active_rows() as u64).sum();
+                    emitted_rows.fetch_add(rows, Ordering::Relaxed);
+                }
                 if eid & SHARED_EXCHANGE != 0
                     && matches!(part, Partitioning::RoundRobin(_))
                     && n == self.workers
@@ -181,6 +209,17 @@ impl LocalStages<'_> {
             }
             outcomes.extend(out);
             profiles.merge(profile, sample);
+        }
+        if let Some((eid, _, true)) = &outgoing
+            && let Some(flag) = &seen_null_key
+        {
+            self.state.membership_facts.lock().insert(
+                *eid,
+                crate::operators::subquery_join::MembershipFacts {
+                    right_is_empty: emitted_rows.load(Ordering::Acquire) == 0,
+                    right_has_null: flag.load(Ordering::Acquire),
+                },
+            );
         }
         Ok((
             batches.into_batches(),

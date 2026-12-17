@@ -250,6 +250,9 @@ pub struct ExecutionContext<'a> {
     /// Streaming exchange pull provider allowing morsel drivers to consume shuffle batches
     /// incrementally with `O(num_drivers)` memory.
     pub exchange_stream_override: Option<ExchangeStreamOverride>,
+    /// Globally reduced empty/NULL facts for hash-partitioned uncorrelated `LeftMarkIn` exchanges.
+    pub exchange_membership_facts:
+        Arc<HashMap<u64, crate::operators::subquery_join::MembershipFacts>>,
     /// When `Some(run_id)`, `PhysicalPlan::Sink` writes staged shards under this shared run ID
     /// and stores opaque driver outcomes in `staged_sink_outcomes` instead of committing locally.
     pub(crate) staged_sink_run_id: Option<String>,
@@ -312,6 +315,7 @@ impl<'a> ExecutionContext<'a> {
             stage_split_policy: None,
             exchange_override: None,
             exchange_stream_override: None,
+            exchange_membership_facts: Arc::default(),
             staged_sink_run_id: None,
             staged_sink_outcomes: None,
             flow_registry: None,
@@ -735,6 +739,7 @@ fn execute_subquery_join(
         right,
         join_type,
         on,
+        null_equals_null,
         filter,
         schema,
         ..
@@ -787,6 +792,19 @@ fn execute_subquery_join(
             },
         ));
     }
+    let global_facts = crate::planner::can_partition_uncorrelated_mark_in(
+        *join_type,
+        on,
+        filter.as_ref(),
+        null_equals_null,
+    )
+    .then(|| match right.as_ref() {
+        PhysicalPlan::ExchangeSource { exchange_id, .. } => {
+            ctx.exchange_membership_facts.get(exchange_id).copied()
+        }
+        _ => None,
+    })
+    .flatten();
     let join = subquery_join::SubqueryJoin::build(
         &left.schema(),
         &build,
@@ -798,6 +816,7 @@ fn execute_subquery_join(
         ctx.config.batch_size,
         ctx.memory_pool.clone(),
         &ctx.config.fast_paths,
+        global_facts,
     )?;
     let mut output = SpillableBatchBuffer::new(
         ctx.memory_pool.clone(),
