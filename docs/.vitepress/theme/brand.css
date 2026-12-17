@@ -53,6 +53,7 @@ html:not(.dark) {
   --beak-hover: var(--gl-accent-hover);
   --beak-muted: var(--gl-accent-soft);
   --grid-line: rgba(17, 19, 24, 0.055);
+  --hero-fade: #F7F7F2;
   --hero-glow: radial-gradient(ellipse 56% 62% at 78% 44%, rgba(217, 83, 38, 0.075), transparent 74%);
 
   --font-heading: var(--gl-font-display);
@@ -103,6 +104,7 @@ html.dark {
   --beak-hover: var(--gl-accent-hover);
   --beak-muted: var(--gl-accent-soft);
   --grid-line: rgba(242, 243, 245, 0.048);
+  --hero-fade: #0C0D0F;
   --hero-glow: radial-gradient(ellipse 56% 62% at 78% 44%, rgba(255, 92, 0, 0.085), transparent 74%);
 }
 
