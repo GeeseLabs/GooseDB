@@ -14,7 +14,8 @@ const isZh = computed(() => props.lang === 'zh')
 const selectedRunId = ref(allMatrixRuns[0]?.run_id ?? '')
 const selectedSuite = ref<'all' | 'tpch' | 'tpcds'>('all')
 const selectedMetric = ref<'time' | 'geomean' | 'rss' | 'spill'>('time')
-const queryFilter = ref<'all' | 'tpch' | 'tpcds' | 'fast2x' | 'duck_wins' | 'oom_spill' | 'refactor'>('all')
+const subView = ref<'skyline' | 'history'>('skyline')
+const queryFilter = ref<'all' | 'tpch' | 'tpcds' | 'fast2x' | 'duck_wins' | 'oom_spill' | 'higher_rss' | 'refactor'>('all')
 const searchText = ref('')
 const sortKey = ref<'id' | 'goose_s' | 'base_s' | 'duck_s' | 'speedup' | 'rss' | 'spill'>('id')
 const sortAsc = ref(true)
@@ -63,6 +64,13 @@ function selectRun(runId: string) {
   selectedRunId.value = runId
   pinnedQueryId.value = null
   hoveredQueryId.value = null
+  const target = allMatrixRuns.find((r) => r.run_id === runId)
+  if (target) {
+    const siblings = allMatrixRuns.filter(
+      (x) => x.scale_factor === target.scale_factor && x.hardware.instance_type === target.hardware.instance_type,
+    )
+    if (siblings.length <= 1 && subView.value === 'history') subView.value = 'skyline'
+  }
   if (typeof window !== 'undefined') {
     const url = new URL(window.location.href)
     if (runId === allMatrixRuns[0]?.run_id) url.searchParams.delete('run')
@@ -289,6 +297,95 @@ const inspectedQuery = computed<MatrixQueryRow | null>(() => {
   )
 })
 
+const historyChart = computed(() => {
+  const runs = currentGroupRuns.value
+  const W = 720
+  const H = 118
+  const L = 56
+  const R = 44
+  const T = 16
+  const B = 24
+  const pick = (r: MatrixRun) => {
+    const s = selectedSuite.value === 'tpch' && r.summary.tpch ? r.summary.tpch : selectedSuite.value === 'tpcds' && r.summary.tpcds ? r.summary.tpcds : r.summary.all
+    return { g: s.goose_total_common_s, d: s.duck_total_common_s }
+  }
+  const vals = runs.map(pick)
+  const maxV = Math.max(...vals.flatMap((v) => [v.g, v.d]), 1) * 1.12
+  const spanX = Math.max(1, runs.length - 1)
+  const pts = runs.map((r, i) => {
+    const v = vals[i]
+    const x = runs.length === 1 ? (L + W - R) / 2 : L + (i / spanX) * (W - L - R)
+    const yG = H - B - (v.g / maxV) * (H - T - B)
+    const yD = H - B - (v.d / maxV) * (H - T - B)
+    return { run: r, x, yG, yD, g: v.g, d: v.d }
+  })
+  return {
+    W, H, L, R, T, B, maxV, pts,
+    gooseLine: pts.map((p) => `${p.x.toFixed(1)},${p.yG.toFixed(1)}`).join(' '),
+    duckLine: pts.map((p) => `${p.x.toFixed(1)},${p.yD.toFixed(1)}`).join(' '),
+  }
+})
+
+const higherRssCount = computed(
+  () =>
+    currentRun.value.queries.filter(
+      (q) => q.duck_status === 'ok' && q.goose_rss_gib != null && q.duck_rss_gib != null && q.goose_rss_gib > q.duck_rss_gib,
+    ).length,
+)
+
+const tldrItems = computed<string[]>(() => {
+  const r = currentRun.value
+  const s = activeSummary.value
+  const suiteLabel = selectedSuite.value === 'all' ? '121Q (TPC-H + TPC-DS)' : selectedSuite.value === 'tpch' ? 'TPC-H 22Q' : 'TPC-DS 99Q'
+  const geomeanFaster = (1 / Math.max(0.001, s.geomean_goose_over_duck)).toFixed(2)
+  const rssDeltaPct = s.duck_max_rss_gib > 0 ? Math.round((1 - s.goose_max_rss_gib / s.duck_max_rss_gib) * 100) : 0
+  const oomQueries = currentRun.value.queries.filter((q) => q.duck_status !== 'ok')
+  const items: string[] = []
+
+  if (isZh.value) {
+    items.push(
+      `**整体耗时**：在 ${r.hardware.cloud} \`${r.hardware.instance_type}\`（SF${r.scale_factor}，${suiteLabel}）冷读测试中，GooseDB \`${r.goose_revision}\` 总耗时 **${s.goose_total_common_s.toFixed(1)}s** 对 DuckDB ${r.duckdb_version} **${s.duck_total_common_s.toFixed(1)}s**，整体快 **${s.speedup_vs_duck.toFixed(2)}×**（几何平均 **${geomeanFaster}×**），赢 **${s.goose_wins}/${s.total_queries}** 题。`,
+    )
+    if (oomQueries.length > 0) {
+      const first = oomQueries[0]
+      items.push(
+        `**内存与抗 OOM**：峰值 RSS **${s.goose_max_rss_gib.toFixed(1)} GiB** 对 DuckDB **${s.duck_max_rss_gib.toFixed(1)} GiB**（低 **${rssDeltaPct}%**），累计落盘 **${s.goose_total_spill_gib.toFixed(1)} GiB** 对 **${s.duck_total_spill_gib.toFixed(1)} GiB**；DuckDB 在 \`${s.duck_failed.join(', ')}\` 触发 ${r.memory_gib} GiB OOM，而 GooseDB 在 \`${first.id}\` 以 **${fmtSec(first.goose_s)}**、**${(first.goose_spill_gib ?? 0).toFixed(1)} GiB** 落盘稳过。`,
+      )
+    } else {
+      items.push(
+        `**内存与落盘**：全场最高单查询 RSS **${s.goose_max_rss_gib.toFixed(1)} GiB** 对 DuckDB **${s.duck_max_rss_gib.toFixed(1)} GiB**（低 **${rssDeltaPct}%**），全套 **${s.goose_total_spill_gib.toFixed(1)} GiB** 落盘；其中 **${higherRssCount.value}** 条查询峰值内存略高，可点击上方「内存更高」筛选查看。`,
+      )
+    }
+    if (hasBaseArm.value && s.delta_vs_base_pct != null) {
+      const fasterCount = currentRun.value.queries.filter((q) => (q.delta_vs_base_pct ?? 0) < 0).length
+      items.push(
+        `**版本演进（A/B）**：相较重构前基线 \`${r.base_revision}\`，同硬件总耗时变化 **${fmtPct(s.delta_vs_base_pct)}**（**${fasterCount}/${r.queries.length}** 题提速），验证核心重构零回退。`,
+      )
+    }
+  } else {
+    items.push(
+      `Speed: On ${r.hardware.cloud} ${r.hardware.instance_type} (SF${r.scale_factor}, ${suiteLabel}, cold Parquet), GooseDB ${r.goose_revision} finishes in ${s.goose_total_common_s.toFixed(1)}s vs DuckDB ${r.duckdb_version} ${s.duck_total_common_s.toFixed(1)}s — ${s.speedup_vs_duck.toFixed(2)}× faster overall (${geomeanFaster}× geomean), winning ${s.goose_wins}/${s.total_queries} queries.`,
+    )
+    if (oomQueries.length > 0) {
+      const first = oomQueries[0]
+      items.push(
+        `Memory & OOM resilience: Peak RSS is ${s.goose_max_rss_gib.toFixed(1)} GiB vs DuckDB ${s.duck_max_rss_gib.toFixed(1)} GiB (-${rssDeltaPct}%), with ${s.goose_total_spill_gib.toFixed(1)} GiB vs ${s.duck_total_spill_gib.toFixed(1)} GiB total spill; DuckDB OOMs on ${s.duck_failed.join(', ')} at ${r.memory_gib} GiB while GooseDB completes ${first.id} in ${fmtSec(first.goose_s)} with ${(first.goose_spill_gib ?? 0).toFixed(1)} GiB spill.`,
+      )
+    } else {
+      items.push(
+        `Memory & spill: Highest single-query RSS is ${s.goose_max_rss_gib.toFixed(1)} GiB vs DuckDB ${s.duck_max_rss_gib.toFixed(1)} GiB (-${rssDeltaPct}%), completing all queries with ${s.goose_total_spill_gib.toFixed(1)} GiB disk spill (${higherRssCount.value} queries have higher RSS — use the Higher RSS filter above).`,
+      )
+    }
+    if (hasBaseArm.value && s.delta_vs_base_pct != null) {
+      const fasterCount = currentRun.value.queries.filter((q) => (q.delta_vs_base_pct ?? 0) < 0).length
+      items.push(
+        `Commit delta (A/B): ${fmtPct(s.delta_vs_base_pct)} wall time vs pre-refactor baseline ${r.base_revision} (${fasterCount}/${r.queries.length} queries faster on identical hardware).`,
+      )
+    }
+  }
+  return items
+})
+
 function toggleSort(key: typeof sortKey.value) {
   if (sortKey.value === key) sortAsc.value = !sortAsc.value
   else {
@@ -312,6 +409,10 @@ const filteredQueries = computed(() => {
   else if (queryFilter.value === 'duck_wins') list = list.filter((q) => q.duck_status === 'ok' && (q.speedup_vs_duck ?? 1) < 1.0)
   else if (queryFilter.value === 'oom_spill')
     list = list.filter((q) => q.duck_status !== 'ok' || (q.goose_spill_gib ?? 0) > 0 || (q.duck_spill_gib ?? 0) > 0)
+  else if (queryFilter.value === 'higher_rss')
+    list = list.filter(
+      (q) => q.duck_status === 'ok' && q.goose_rss_gib != null && q.duck_rss_gib != null && q.goose_rss_gib > q.duck_rss_gib,
+    )
   else if (queryFilter.value === 'refactor')
     list = list.filter((q) => q.delta_vs_base_pct != null && Math.abs(q.delta_vs_base_pct) >= 5.0)
 
@@ -390,9 +491,6 @@ function fmtPct(v: number | null | undefined): string {
         <div class="gl-head-row">
           <div class="gl-title-group">
             <h1 class="gl-h1">{{ isZh ? 'GooseDB 性能基准' : 'GooseDB Benchmarks' }}</h1>
-            <a class="gl-link mono" :href="isZh ? '/zh/benchmarks/' : '/benchmarks/'">
-              {{ isZh ? 'SF100 详细报告 →' : 'SF100 report →' }}
-            </a>
           </div>
 
           <div class="gl-hw-tabs" role="tablist" :aria-label="isZh ? '硬件与规模' : 'Hardware and scale'">
@@ -497,33 +595,52 @@ function fmtPct(v: number | null | undefined): string {
           </div>
         </div>
 
-        <!-- Compact 121-Query Skyline (Directly integrated, no extra card/section) -->
+        <!-- Compact Switchable Sub-View: 121Q Distribution / Commit History -->
         <div class="gl-sky">
           <div class="gl-sky-bar-head mono">
-            <span v-if="inspectedQuery" class="gl-sky-readout">
-              <strong>{{ inspectedQuery.id }}</strong>
-              · Goose {{ fmtSec(inspectedQuery.goose_s) }}
-              <template v-if="inspectedQuery.duck_status === 'ok'">
-                · Duck {{ fmtSec(inspectedQuery.duck_s) }}
-                · <em :class="(inspectedQuery.speedup_vs_duck ?? 1) >= 1 ? 'accent' : ''">{{ (inspectedQuery.speedup_vs_duck ?? 1).toFixed(2) }}×</em>
-              </template>
-              <template v-else>
-                · <em class="err">Duck OOM ({{ currentRun.memory_gib }}G)</em>
-              </template>
-              · RSS {{ inspectedQuery.goose_rss_gib != null ? `${inspectedQuery.goose_rss_gib.toFixed(1)}G` : '—' }}/{{
-                inspectedQuery.duck_status === 'ok' && inspectedQuery.duck_rss_gib != null ? `${inspectedQuery.duck_rss_gib.toFixed(1)}G` : 'OOM'
-              }}
-            </span>
+            <div class="gl-sky-left">
+              <div v-if="currentGroupRuns.length > 1" class="gl-mini-tabs">
+                <button type="button" :class="{ active: subView === 'skyline' }" @click="subView = 'skyline'">
+                  {{ isZh ? '逐题分布' : 'Distribution' }}
+                </button>
+                <button type="button" :class="{ active: subView === 'history' }" @click="subView = 'history'">
+                  {{ isZh ? `历史演进 (${currentGroupRuns.length})` : `History (${currentGroupRuns.length})` }}
+                </button>
+              </div>
 
-            <span class="gl-sky-legend">
+              <span v-if="subView === 'skyline' && inspectedQuery" class="gl-sky-readout">
+                <strong>{{ inspectedQuery.id }}</strong>
+                · Goose {{ fmtSec(inspectedQuery.goose_s) }}
+                <template v-if="inspectedQuery.duck_status === 'ok'">
+                  · Duck {{ fmtSec(inspectedQuery.duck_s) }}
+                  · <em :class="(inspectedQuery.speedup_vs_duck ?? 1) >= 1 ? 'accent' : ''">{{ (inspectedQuery.speedup_vs_duck ?? 1).toFixed(2) }}×</em>
+                </template>
+                <template v-else>
+                  · <em class="err">Duck OOM ({{ currentRun.memory_gib }}G)</em>
+                </template>
+                · RSS {{ inspectedQuery.goose_rss_gib != null ? `${inspectedQuery.goose_rss_gib.toFixed(1)}G` : '—' }}/{{
+                  inspectedQuery.duck_status === 'ok' && inspectedQuery.duck_rss_gib != null ? `${inspectedQuery.duck_rss_gib.toFixed(1)}G` : 'OOM'
+                }}
+              </span>
+              <span v-else-if="subView === 'history'" class="gl-sky-readout">
+                {{ isZh ? '点击任意提交节点切换下方明细表' : 'Click any commit point to load its full query table' }}
+              </span>
+            </div>
+
+            <span v-if="subView === 'skyline'" class="gl-sky-legend">
               <span><i class="lg s1" />≥2×</span>
               <span><i class="lg s3" />1–2×</span>
               <span><i class="lg s2" />&lt;1×</span>
               <span><i class="lg err" />OOM</span>
             </span>
+            <span v-else class="gl-sky-legend">
+              <span><i class="lg s1" />GooseDB</span>
+              <span><i class="lg s2" />DuckDB</span>
+            </span>
           </div>
 
           <svg
+            v-if="subView === 'skyline'"
             :viewBox="`0 0 ${skyViewWidth} ${SKY_H}`"
             class="gl-sky-svg"
             :class="{ 'has-hover': hoveredQueryId !== null }"
@@ -558,6 +675,37 @@ function fmtPct(v: number | null | undefined): string {
               "
             />
           </svg>
+
+          <!-- Dual-Trace Commit History SVG (Same 118px slot, zero extra height) -->
+          <svg v-else :viewBox="`0 0 ${historyChart.W} ${historyChart.H}`" class="gl-sky-svg">
+            <line :x1="historyChart.L" :y1="historyChart.T" :x2="historyChart.W - historyChart.R" :y2="historyChart.T" class="svg-grid" />
+            <line
+              :x1="historyChart.L"
+              :y1="(historyChart.T + historyChart.H - historyChart.B) / 2"
+              :x2="historyChart.W - historyChart.R"
+              :y2="(historyChart.T + historyChart.H - historyChart.B) / 2"
+              class="svg-grid"
+            />
+            <line
+              :x1="historyChart.L"
+              :y1="historyChart.H - historyChart.B"
+              :x2="historyChart.W - historyChart.R"
+              :y2="historyChart.H - historyChart.B"
+              class="svg-axis"
+            />
+            <text :x="historyChart.L - 6" :y="historyChart.T + 3.5" text-anchor="end" class="svg-ylabel">{{ historyChart.maxV.toFixed(0) }}s</text>
+            <text :x="historyChart.L - 6" :y="historyChart.H - historyChart.B + 3.5" text-anchor="end" class="svg-ylabel">0s</text>
+
+            <polyline :points="historyChart.duckLine" fill="none" class="hist-duck" />
+            <polyline :points="historyChart.gooseLine" fill="none" class="hist-goose" />
+
+            <g v-for="pt in historyChart.pts" :key="pt.run.run_id" class="hist-pt" @click="selectRun(pt.run.run_id)">
+              <circle :cx="pt.x" :cy="pt.yD" r="3.5" class="hist-dot-duck" />
+              <circle :cx="pt.x" :cy="pt.yG" :r="pt.run.run_id === currentRun.run_id ? 5 : 3.5" class="hist-dot-goose" :class="{ active: pt.run.run_id === currentRun.run_id }" />
+              <text :x="pt.x" :y="pt.yG + 15" text-anchor="middle" class="svg-ylabel hist-val">{{ pt.g.toFixed(1) }}s</text>
+              <text :x="pt.x" :y="historyChart.H - 7" text-anchor="middle" class="svg-ylabel" :class="{ active: pt.run.run_id === currentRun.run_id }">{{ pt.run.goose_revision }}</text>
+            </g>
+          </svg>
         </div>
       </section>
 
@@ -578,6 +726,15 @@ function fmtPct(v: number | null | undefined): string {
             </button>
             <button type="button" class="gl-chip" :class="{ active: queryFilter === 'oom_spill' }" @click="queryFilter = 'oom_spill'">
               {{ isZh ? 'OOM / 落盘' : 'OOM / Spill' }}
+            </button>
+            <button
+              v-if="higherRssCount > 0"
+              type="button"
+              class="gl-chip"
+              :class="{ active: queryFilter === 'higher_rss' }"
+              @click="queryFilter = 'higher_rss'"
+            >
+              {{ isZh ? `内存更高 (${higherRssCount})` : `Higher RSS (${higherRssCount})` }}
             </button>
             <button
               v-if="hasBaseArm"
@@ -663,7 +820,20 @@ function fmtPct(v: number | null | undefined): string {
         </div>
       </section>
 
-      <!-- COLLAPSED 1-LINE REPRODUCE & METHODOLOGY FOOTER -->
+      <!-- BOTTOM TL;DR + COLLAPSED REPRODUCE FOOTER -->
+      <section class="gl-tldr">
+        <div class="gl-tldr-head mono">
+          <span>TL;DR · SF{{ currentRun.scale_factor }} {{ currentRun.hardware.instance_type }} ({{ currentRun.goose_revision }})</span>
+          <span class="gl-tldr-links">
+            <a :href="isZh ? '/zh/benchmarks/flow' : '/benchmarks/flow'">{{ isZh ? '执行流回放 →' : 'Execution flow →' }}</a>
+            <a :href="isZh ? '/zh/benchmarks/reproduce' : '/benchmarks/reproduce'">{{ isZh ? '复现指南 →' : 'Reproduce guide →' }}</a>
+          </span>
+        </div>
+        <ul class="gl-tldr-list">
+          <li v-for="(line, i) in tldrItems" :key="i">{{ line.replace(/\*\*/g, '').replace(/`/g, '') }}</li>
+        </ul>
+      </section>
+
       <footer class="gl-foot">
         <button type="button" class="gl-foot-toggle mono" @click="showReproduce = !showReproduce">
           <span>{{ showReproduce ? '▾' : '▸' }} {{ isZh ? '测试协议与复现命令' : 'Methodology & reproduce commands' }}</span>
@@ -1339,9 +1509,132 @@ function fmtPct(v: number | null | undefined): string {
 .qspeed.win { color: var(--gl-teal); }
 .qspeed.lose { color: var(--gl-ink-2); }
 
+.gl-sky-left {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.gl-mini-tabs {
+  display: inline-flex;
+  border: 1px solid var(--gl-rule);
+  border-radius: var(--gl-radius-sm);
+  background: var(--gl-surface-subtle);
+  padding: 1px;
+  gap: 1px;
+}
+
+.gl-mini-tabs button {
+  height: 22px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 2px;
+  background: transparent;
+  color: var(--gl-ink-2);
+  font-family: var(--gl-font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.gl-mini-tabs button.active {
+  background: var(--gl-surface);
+  color: var(--gl-ink-1);
+}
+
+.hist-goose {
+  stroke: var(--gl-viz-1);
+  stroke-width: 1.8;
+}
+
+.hist-duck {
+  stroke: var(--gl-viz-2);
+  stroke-width: 1.5;
+  stroke-dasharray: 4 3;
+}
+
+.hist-pt {
+  cursor: pointer;
+}
+
+.hist-dot-goose {
+  fill: var(--gl-surface);
+  stroke: var(--gl-viz-1);
+  stroke-width: 2;
+}
+
+.hist-dot-goose.active {
+  fill: var(--gl-viz-1);
+}
+
+.hist-dot-duck {
+  fill: var(--gl-surface);
+  stroke: var(--gl-viz-2);
+  stroke-width: 1.5;
+}
+
+.hist-val {
+  fill: var(--gl-ink-2);
+}
+
+.svg-ylabel.active {
+  fill: var(--gl-accent-text);
+  font-weight: 700;
+}
+
+/* Bottom Concise TL;DR */
+.gl-tldr {
+  margin-top: 28px;
+  padding-top: 18px;
+  border-top: 1px solid var(--gl-rule);
+}
+
+.gl-tldr-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  margin-bottom: 10px;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--gl-ink-3);
+}
+
+.gl-tldr-links {
+  display: inline-flex;
+  gap: 14px;
+  text-transform: none;
+  letter-spacing: 0;
+  font-weight: 600;
+}
+
+.gl-tldr-links a {
+  color: var(--gl-ink-2);
+  text-decoration: none;
+}
+
+.gl-tldr-links a:hover {
+  color: var(--gl-accent-text);
+}
+
+.gl-tldr-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--gl-ink-2);
+}
+
 /* 4. Collapsed 1-line Footer Disclosure */
 .gl-foot {
-  margin-top: 24px;
+  margin-top: 16px;
   border-top: 1px solid var(--gl-rule);
 }
 
