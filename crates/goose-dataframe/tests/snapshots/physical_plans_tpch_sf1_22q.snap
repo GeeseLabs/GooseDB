@@ -1208,7 +1208,7 @@ SortExec: [s_name ASC NULLS LAST]
    │  └─ HashJoinExec (Inner): on=[__subquery_6 = ps_partkey, __subquery_7 = ps_suppkey], filter=(CAST(ps_availqty AS Decimal(10,0)) > CASE WHEN (__subquery_8 IS NULL) THEN NULL ELSE __subquery_5 END), pruned_cols=(0+1), build=right
    │     ├─ ProjectExec
    │     │  └─ ProjectExec
-   │     │     └─ HashAggExec (Single): keys=[l_partkey AS __subquery_1, l_suppkey AS __subquery_2], aggs=[SUM(l_quantity)]
+   │     │     └─ HashAggExec (Single): keys=[l_partkey, l_suppkey], aggs=[SUM(l_quantity)]
    │     │        └─ MorselScanExec: lineitem projection=[l_partkey, l_suppkey, l_quantity], filters=[(l_shipdate >= DATE '1994-01-01'), (l_shipdate < DATE '1995-01-01')]
    │     └─ HashJoinExec (LeftSemi): on=[ps_partkey = __subquery_0], build=right
    │        ├─ MorselScanExec: partsupp projection=[ps_partkey, ps_suppkey, ps_availqty]
@@ -1225,9 +1225,9 @@ SortExec: [s_name ASC NULLS LAST]
       │  └─ HashJoinExec (Inner): on=[__subquery_6 = ps_partkey, __subquery_7 = ps_suppkey], filter=(CAST(ps_availqty AS Decimal(10,0)) > CASE WHEN (__subquery_8 IS NULL) THEN NULL ELSE __subquery_5 END), pruned_cols=(0+1), build=right
       │     ├─ ProjectExec
       │     │  └─ ProjectExec
-      │     │     └─ HashAggExec (Final): keys=[__subquery_1, __subquery_2], aggs=[SUM(l_quantity)]
-      │     │        └─ ShuffleExchangeExec: Hash([__subquery_2], 4)
-      │     │           └─ HashAggExec (Partial): keys=[l_partkey AS __subquery_1, l_suppkey AS __subquery_2], aggs=[SUM(l_quantity)]
+      │     │     └─ HashAggExec (Final): keys=[l_partkey, l_suppkey], aggs=[SUM(l_quantity)]
+      │     │        └─ ShuffleExchangeExec: Hash([l_suppkey], 4)
+      │     │           └─ HashAggExec (Partial): keys=[l_partkey, l_suppkey], aggs=[SUM(l_quantity)]
       │     │              └─ MorselScanExec: lineitem projection=[l_partkey, l_suppkey, l_quantity], filters=[(l_shipdate >= DATE '1994-01-01'), (l_shipdate < DATE '1995-01-01')]
       │     └─ ShuffleExchangeExec: Hash([ps_suppkey], 4)
       │        └─ HashJoinExec (LeftSemi): on=[ps_partkey = __subquery_0], build=right
@@ -1248,9 +1248,9 @@ SortExec: [s_name ASC NULLS LAST]
       │  └─ HashJoinExec (Inner): on=[__subquery_6 = ps_partkey, __subquery_7 = ps_suppkey], filter=(CAST(ps_availqty AS Decimal(10,0)) > CASE WHEN (__subquery_8 IS NULL) THEN NULL ELSE __subquery_5 END), pruned_cols=(0+1), build=right
       │     ├─ ProjectExec
       │     │  └─ ProjectExec
-      │     │     └─ HashAggExec (Final): keys=[__subquery_1, __subquery_2], aggs=[SUM(l_quantity)]
-      │     │        └─ ShuffleExchangeExec: Hash([__subquery_2], 16)
-      │     │           └─ HashAggExec (Partial): keys=[l_partkey AS __subquery_1, l_suppkey AS __subquery_2], aggs=[SUM(l_quantity)]
+      │     │     └─ HashAggExec (Final): keys=[l_partkey, l_suppkey], aggs=[SUM(l_quantity)]
+      │     │        └─ ShuffleExchangeExec: Hash([l_suppkey], 16)
+      │     │           └─ HashAggExec (Partial): keys=[l_partkey, l_suppkey], aggs=[SUM(l_quantity)]
       │     │              └─ MorselScanExec: lineitem projection=[l_partkey, l_suppkey, l_quantity], filters=[(l_shipdate >= DATE '1994-01-01'), (l_shipdate < DATE '1995-01-01')]
       │     └─ ShuffleExchangeExec: Hash([ps_suppkey], 16)
       │        └─ HashJoinExec (LeftSemi): on=[ps_partkey = __subquery_0], build=right
