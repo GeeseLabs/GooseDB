@@ -783,3 +783,235 @@ fn distributed_ordering_parity_across_union_partitioned_window_agg_and_cte() {
     let (b4, _) = Coordinator::execute(&p4, &cfg_4w, &catalog).unwrap();
     assert_eq!(collect_rows(&b4), collect_rows(&b1));
 }
+
+#[test]
+fn column_demand_prunes_wide_join_widths_and_merges_multi_ref_ctes() {
+    let (l_k, _) = bound_field("lk", DataType::Int64);
+    let (l_pad1, _) = bound_field("l_pad1", DataType::Utf8);
+    let (l_pad2, _) = bound_field("l_pad2", DataType::Utf8);
+    let (r_k, _) = bound_field("rk", DataType::Int64);
+    let (r_v, _) = bound_field("rv", DataType::Int64);
+    let (r_pad, _) = bound_field("r_pad", DataType::Utf8);
+    let l_schema = Schema::new(vec![l_k.clone(), l_pad1, l_pad2]);
+    let r_schema = Schema::new(vec![r_k.clone(), r_v.clone(), r_pad]);
+    let j_schema = l_schema.merge(&r_schema);
+
+    // Project keeps only (lk, rv) out of 6 wide join columns.
+    let join_node = LogicalPlan::Join {
+        left: Box::new(LogicalPlan::TableScan(TableScanSpec::new("l", l_schema))),
+        right: Box::new(LogicalPlan::TableScan(TableScanSpec::new("r", r_schema))),
+        kind: goose_ir::JoinKind::Regular(goose_ir::JoinType::Inner),
+        condition: Some(binary(col_ref(&l_k), BinaryOp::Eq, col_ref(&r_k))),
+        schema: j_schema.clone(),
+    };
+    let (out_k, _) = bound_field("ok", DataType::Int64);
+    let (out_v, _) = bound_field("ov", DataType::Int64);
+    let proj = LogicalPlan::Project {
+        input: Box::new(join_node.clone()),
+        exprs: vec![col_ref(&l_k), col_ref(&r_v)],
+        schema: Schema::new(vec![out_k, out_v]),
+    };
+
+    let mut memo = PlanMemo::new();
+    let demand = goose_exec::planner::ColumnDemand::analyze(&proj, &mut memo);
+    let join_id = memo.intern(&join_node);
+    let full_bytes = j_schema.nominal_row_bytes();
+    let demanded_bytes = demand
+        .demanded_row_bytes(join_id, goose_ir::memo::ScopeId::EMPTY, &j_schema)
+        .unwrap();
+    assert!(
+        demanded_bytes < full_bytes,
+        "expected pruned join width ({demanded_bytes}B) < full width ({full_bytes}B)"
+    );
+    assert_eq!(demanded_bytes, 16);
+    assert_eq!(
+        demand.join_output_projection(&join_node, join_id, goose_ir::memo::ScopeId::EMPTY),
+        Some((vec![0], vec![1]))
+    );
+
+    // Multi-consumer CTE: ref1 demands slot 0, ref2 demands slot 2 -> CTE def keeps {0, 2}, drops
+    // 1.
+    let (c0, _) = bound_field("c0", DataType::Int64);
+    let (c1, _) = bound_field("c1", DataType::Utf8);
+    let (c2, _) = bound_field("c2", DataType::Int64);
+    let cte_schema = Schema::new(vec![c0.clone(), c1.clone(), c2.clone()]);
+    let cte_scan = LogicalPlan::TableScan(TableScanSpec::new("base", cte_schema.clone()));
+    let (u0, _) = bound_field("u0", DataType::Int64);
+    let u_schema = Schema::new(vec![u0]);
+    let ref1 = LogicalPlan::Project {
+        input: Box::new(LogicalPlan::CteRef {
+            id: 42,
+            schema: cte_schema.clone(),
+        }),
+        exprs: vec![col_ref(&c0)],
+        schema: u_schema.clone(),
+    };
+    let ref2 = LogicalPlan::Project {
+        input: Box::new(LogicalPlan::CteRef {
+            id: 42,
+            schema: cte_schema.clone(),
+        }),
+        exprs: vec![col_ref(&c2)],
+        schema: u_schema.clone(),
+    };
+    let with_ctes = LogicalPlan::WithCtes {
+        ctes: vec![goose_ir::CteDef {
+            id: 42,
+            plan: cte_scan.clone(),
+            materialized: true,
+        }],
+        body: Box::new(LogicalPlan::Union {
+            inputs: vec![ref1, ref2],
+            schema: u_schema,
+        }),
+    };
+    let mut cte_memo = PlanMemo::new();
+    let cte_demand = goose_exec::planner::ColumnDemand::analyze(&with_ctes, &mut cte_memo);
+    let cte_def_id = cte_memo.intern(&cte_scan);
+    assert_eq!(
+        cte_demand.demanded_slots(cte_def_id, goose_ir::memo::ScopeId::EMPTY),
+        Some(&[true, false, true][..])
+    );
+}
+
+#[test]
+fn joint_join_search_traces_candidates_and_elides_post_join_agg_shuffle() {
+    let n = 500i64;
+    let (f_schema, f_src) = mem_table(
+        "fact",
+        &["k", "v"],
+        vec![(0..n).map(|i| i % 200).collect(), (0..n).collect()],
+    );
+    let (d_schema, d_src) = mem_table(
+        "dim",
+        &["dk", "dv"],
+        vec![(0..200).collect(), (0..200).map(|i| i * 3).collect()],
+    );
+    let catalog: HashMap<String, Arc<dyn TableSource>> =
+        HashMap::from([("fact".into(), f_src), ("dim".into(), d_src)]);
+
+    let f_k = f_schema.field(0).clone();
+    let f_v = f_schema.field(1).clone();
+    let d_k = d_schema.field(0).clone();
+    let j_schema = f_schema.merge(&d_schema);
+    let (f_sum, _) = bound_field("sum_v", DataType::Int64);
+    let agg_schema = Schema::new(vec![f_k.clone(), f_sum]);
+
+    let logical = bind_test_plan(LogicalPlan::Aggregate {
+        default_groups: vec![],
+        input: Box::new(LogicalPlan::Join {
+            left: Box::new(LogicalPlan::TableScan(TableScanSpec::new("fact", f_schema))),
+            right: Box::new(LogicalPlan::TableScan(TableScanSpec::new("dim", d_schema))),
+            kind: goose_ir::JoinKind::Regular(goose_ir::JoinType::Inner),
+            condition: Some(binary(col_ref(&f_k), BinaryOp::Eq, col_ref(&d_k))),
+            schema: j_schema,
+        }),
+        group_exprs: vec![col_ref(&f_k)],
+        grouping_sets: vec![],
+        aggr_exprs: vec![goose_ir::sum(col_ref(&f_v))],
+        schema: agg_schema,
+    });
+
+    let cfg_1w = ExecutionConfig::default();
+    let mut cfg_4w = ExecutionConfig::default()
+        .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 4 });
+    cfg_4w.broadcast_threshold_bytes = 64 * 1024;
+
+    let planner_1w = PhysicalPlanner::new(&cfg_1w, &catalog);
+    let planner_4w = PhysicalPlanner::new(&cfg_4w, &catalog);
+    let plan_1w = planner_1w.plan_for_workers(&logical, 1).unwrap();
+    let (plan_4w, trace_4w) = planner_4w.plan_with_trace(&logical, 4).unwrap();
+    let trace_text = trace_4w.to_string();
+    assert!(
+        trace_text.contains("HashJoin(BroadcastRight)")
+            || trace_text.contains("HashJoin(Repartition)"),
+        "expected joint join candidates in PhysicalPlannerTrace:\n{trace_text}"
+    );
+    assert!(
+        trace_text.contains("HashAgg("),
+        "expected Aggregate strategy label in PhysicalPlannerTrace:\n{trace_text}"
+    );
+    plan_4w.verify_for_workers(4).unwrap();
+
+    let mut rows_1w = collect_rows(&Coordinator::execute(&plan_1w, &cfg_1w, &catalog).unwrap().0);
+    let mut rows_4w = collect_rows(&Coordinator::execute(&plan_4w, &cfg_4w, &catalog).unwrap().0);
+    rows_1w.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+    rows_4w.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+    assert_eq!(rows_4w, rows_1w);
+}
+
+#[test]
+fn aggregate_recognizes_equivalence_colocation_for_single_phase_zero_shuffle() {
+    // Fact table grouped by (a, b) after Filter(a = b): join partitions by `a`, then
+    // Aggregate(GROUP BY b, SUM(v)) recognizes `a = b` via LogicalProperties equivalences
+    // and executes single-phase with zero post-join shuffle.
+    let n = 400i64;
+    let (t_schema, t_src) = mem_table(
+        "t",
+        &["a", "b", "v"],
+        vec![
+            (0..n).map(|i| i % 80).collect(),
+            (0..n).map(|i| i % 80).collect(),
+            (0..n).collect(),
+        ],
+    );
+    let (r_schema, r_src) = mem_table("r", &["rk"], vec![(0..400).map(|i| i % 80).collect()]);
+    let catalog: HashMap<String, Arc<dyn TableSource>> =
+        HashMap::from([("t".into(), t_src), ("r".into(), r_src)]);
+
+    let f_a = t_schema.field(0).clone();
+    let f_b = t_schema.field(1).clone();
+    let f_v = t_schema.field(2).clone();
+    let f_rk = r_schema.field(0).clone();
+    let j_schema = t_schema.merge(&r_schema);
+    let (f_sum, _) = bound_field("sum_v", DataType::Int64);
+    let agg_schema = Schema::new(vec![f_b.clone(), f_sum]);
+
+    let logical = bind_test_plan(LogicalPlan::Aggregate {
+        default_groups: vec![],
+        input: Box::new(LogicalPlan::Filter {
+            input: Box::new(LogicalPlan::Join {
+                left: Box::new(LogicalPlan::TableScan(TableScanSpec::new("t", t_schema))),
+                right: Box::new(LogicalPlan::TableScan(TableScanSpec::new("r", r_schema))),
+                kind: goose_ir::JoinKind::Regular(goose_ir::JoinType::Inner),
+                condition: Some(binary(col_ref(&f_a), BinaryOp::Eq, col_ref(&f_rk))),
+                schema: j_schema,
+            }),
+            predicate: binary(col_ref(&f_a), BinaryOp::Eq, col_ref(&f_b)),
+        }),
+        group_exprs: vec![col_ref(&f_b)],
+        grouping_sets: vec![],
+        aggr_exprs: vec![goose_ir::sum(col_ref(&f_v))],
+        schema: agg_schema,
+    });
+
+    let cfg_1w = ExecutionConfig::default();
+    let mut cfg_4w = ExecutionConfig::default()
+        .with_execution_mode(ExecutionMode::DistributedInProcess { num_workers: 4 });
+    // Force hash repartition so join delivers Hash([a], 4), not Broadcast.
+    cfg_4w.broadcast_threshold_bytes = 0;
+
+    let plan_1w = PhysicalPlanner::new(&cfg_1w, &catalog)
+        .plan_for_workers(&logical, 1)
+        .unwrap();
+    let plan_4w = PhysicalPlanner::new(&cfg_4w, &catalog)
+        .plan_for_workers(&logical, 4)
+        .unwrap();
+    let tree = plan_4w.display_tree();
+    assert!(
+        tree.contains("HashAggExec (Single)"),
+        "expected HashAggExec (Single) via `a = b` equivalence colocation:\n{tree}"
+    );
+    assert_eq!(
+        tree.matches("ShuffleExchangeExec: Hash").count(),
+        2,
+        "only the 2 join inputs should shuffle (0 post-join agg shuffle):\n{tree}"
+    );
+    plan_4w.verify_for_workers(4).unwrap();
+
+    let mut rows_1w = collect_rows(&Coordinator::execute(&plan_1w, &cfg_1w, &catalog).unwrap().0);
+    let mut rows_4w = collect_rows(&Coordinator::execute(&plan_4w, &cfg_4w, &catalog).unwrap().0);
+    rows_1w.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+    rows_4w.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+    assert_eq!(rows_4w, rows_1w);
+}

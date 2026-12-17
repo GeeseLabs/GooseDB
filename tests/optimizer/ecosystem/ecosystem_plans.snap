@@ -666,16 +666,14 @@ TopNExec: fetch=4, [k ASC NULLS LAST]
    └─ ProjectExec
       └─ FilterExec
          └─ WindowExec: [ROW_NUMBER() OVER (PARTITION BY k ORDER BY id DESC NULLS LAST) AS __col_0_window], partition_limit=1
-            └─ ShuffleExchangeExec: Hash([k], 4)
-               └─ ProjectExec
-                  └─ WindowExec (Partial): [ROW_NUMBER() OVER (PARTITION BY k ORDER BY id DESC NULLS LAST) AS __local_window_rank], partition_limit=1
-                     └─ ProjectExec
-                        └─ HashJoinExec (Left): on=[k = k], pruned_cols=(2+1), build=right
-                           ├─ ProjectExec
-                           │  └─ MorselScanExec: events projection=[id, account], filters=[(account BETWEEN 4 AND 9)]
-                           └─ ShuffleExchangeExec: Broadcast
-                              └─ FilterExec
-                                 └─ MorselScanExec: accounts projection=[*], filters=[(k BETWEEN 4 AND 9)]
+            └─ ProjectExec
+               └─ HashJoinExec (Left): on=[k = k], pruned_cols=(2+1), build=right
+                  ├─ ShuffleExchangeExec: Hash([k], 4)
+                  │  └─ ProjectExec
+                  │     └─ MorselScanExec: events projection=[id, account], filters=[(account BETWEEN 4 AND 9)]
+                  └─ ShuffleExchangeExec: Hash([k], 4)
+                     └─ FilterExec
+                        └─ MorselScanExec: accounts projection=[*], filters=[(k BETWEEN 4 AND 9)]
 
 === partitions w=1 ===
 SortExec: [id ASC NULLS LAST]
@@ -848,15 +846,14 @@ ProjectExec
 
 === EXCEPT w=4 ===
 ProjectExec
-└─ HashAggExec (Final): keys=[k, v], aggs=[]
-   └─ ShuffleExchangeExec: Hash([k, v], 4)
-      └─ HashAggExec (Partial): keys=[k, v], aggs=[]
-         └─ HashJoinExec (LeftAnti): on=[k IS NOT DISTINCT FROM k, v IS NOT DISTINCT FROM v], build=right
-            ├─ FilterExec
-            │  └─ MorselScanExec: changes projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
-            └─ ShuffleExchangeExec: Broadcast
-               └─ FilterExec
-                  └─ MorselScanExec: prior projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
+└─ HashAggExec (Single): keys=[k, v], aggs=[]
+   └─ HashJoinExec (LeftAnti): on=[k IS NOT DISTINCT FROM k, v IS NOT DISTINCT FROM v], build=right
+      ├─ ShuffleExchangeExec: Hash([k, v], 4)
+      │  └─ FilterExec
+      │     └─ MorselScanExec: changes projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
+      └─ ShuffleExchangeExec: Hash([k, v], 4)
+         └─ FilterExec
+            └─ MorselScanExec: prior projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
 
 === EXCEPT tuples w=1 ===
 HashAggExec (Single): keys=[k, v], aggs=[]
@@ -867,15 +864,14 @@ HashAggExec (Single): keys=[k, v], aggs=[]
       └─ MorselScanExec: prior projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
 
 === EXCEPT tuples w=4 ===
-HashAggExec (Final): keys=[k, v], aggs=[]
-└─ ShuffleExchangeExec: Hash([k, v], 4)
-   └─ HashAggExec (Partial): keys=[k, v], aggs=[]
-      └─ HashJoinExec (LeftAnti): on=[k IS NOT DISTINCT FROM k, v IS NOT DISTINCT FROM v], build=right
-         ├─ FilterExec
-         │  └─ MorselScanExec: changes projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
-         └─ ShuffleExchangeExec: Broadcast
-            └─ FilterExec
-               └─ MorselScanExec: prior projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
+HashAggExec (Single): keys=[k, v], aggs=[]
+└─ HashJoinExec (LeftAnti): on=[k IS NOT DISTINCT FROM k, v IS NOT DISTINCT FROM v], build=right
+   ├─ ShuffleExchangeExec: Hash([k, v], 4)
+   │  └─ FilterExec
+   │     └─ MorselScanExec: changes projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
+   └─ ShuffleExchangeExec: Hash([k, v], 4)
+      └─ FilterExec
+         └─ MorselScanExec: prior projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
 
 === EXCEPT ALL w=1 ===
 ProjectExec
@@ -932,15 +928,14 @@ ProjectExec
 
 === INTERSECT w=4 ===
 ProjectExec
-└─ HashAggExec (Final): keys=[k, v], aggs=[]
-   └─ ShuffleExchangeExec: Hash([k, v], 4)
-      └─ HashAggExec (Partial): keys=[k, v], aggs=[]
-         └─ HashJoinExec (LeftSemi): on=[k IS NOT DISTINCT FROM k, v IS NOT DISTINCT FROM v], build=right
-            ├─ FilterExec
-            │  └─ MorselScanExec: changes projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
-            └─ ShuffleExchangeExec: Broadcast
-               └─ FilterExec
-                  └─ MorselScanExec: prior projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
+└─ HashAggExec (Single): keys=[k, v], aggs=[]
+   └─ HashJoinExec (LeftSemi): on=[k IS NOT DISTINCT FROM k, v IS NOT DISTINCT FROM v], build=right
+      ├─ ShuffleExchangeExec: Hash([k, v], 4)
+      │  └─ FilterExec
+      │     └─ MorselScanExec: changes projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
+      └─ ShuffleExchangeExec: Hash([k, v], 4)
+         └─ FilterExec
+            └─ MorselScanExec: prior projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
 
 === INTERSECT tuples w=1 ===
 HashAggExec (Single): keys=[k, v], aggs=[]
@@ -951,15 +946,14 @@ HashAggExec (Single): keys=[k, v], aggs=[]
       └─ MorselScanExec: prior projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
 
 === INTERSECT tuples w=4 ===
-HashAggExec (Final): keys=[k, v], aggs=[]
-└─ ShuffleExchangeExec: Hash([k, v], 4)
-   └─ HashAggExec (Partial): keys=[k, v], aggs=[]
-      └─ HashJoinExec (LeftSemi): on=[k IS NOT DISTINCT FROM k, v IS NOT DISTINCT FROM v], build=right
-         ├─ FilterExec
-         │  └─ MorselScanExec: changes projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
-         └─ ShuffleExchangeExec: Broadcast
-            └─ FilterExec
-               └─ MorselScanExec: prior projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
+HashAggExec (Single): keys=[k, v], aggs=[]
+└─ HashJoinExec (LeftSemi): on=[k IS NOT DISTINCT FROM k, v IS NOT DISTINCT FROM v], build=right
+   ├─ ShuffleExchangeExec: Hash([k, v], 4)
+   │  └─ FilterExec
+   │     └─ MorselScanExec: changes projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
+   └─ ShuffleExchangeExec: Hash([k, v], 4)
+      └─ FilterExec
+         └─ MorselScanExec: prior projection=[k, v], filters=[((k <= 4) OR (k IS NULL))]
 
 === INTERSECT ALL w=1 ===
 ProjectExec

@@ -422,43 +422,25 @@ impl<'a> PlanSizer<'a> {
             trace: None,
         }
     }
+    /// Scale a [`PlanSizeEstimate`] to reflect [`super::demand::ColumnDemand`]-pruned output width.
+    pub(super) fn scale_by_demanded_width(
+        mut est: PlanSizeEstimate,
+        demanded_bytes: usize,
+        full_bytes: usize,
+    ) -> PlanSizeEstimate {
+        if full_bytes > 0 && demanded_bytes < full_bytes {
+            let ratio = demanded_bytes.max(1) as f64 / full_bytes as f64;
+            est.est_bytes = ((est.est_bytes as f64) * ratio).ceil() as u64;
+            est.broadcast_bytes = ((est.broadcast_bytes as f64) * ratio).ceil() as u64;
+        }
+        est
+    }
+
     pub(super) fn preference_benefit(&self) -> Option<u64> {
         self.parent_exchange_benefit
     }
     pub(super) fn swap_preference_benefit(&mut self, benefit: Option<u64>) -> Option<u64> {
         std::mem::replace(&mut self.parent_exchange_benefit, benefit)
-    }
-    /// Estimated join output bytes matching `PlanSizer::size` for `LogicalPlan::Join`
-    /// without allocating a temporary logical node.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Mirrors LogicalPlan::Join fields alongside precomputed side estimates"
-    )]
-    pub(super) fn join_output_bytes(
-        &self,
-        left: &LogicalPlan,
-        right: &LogicalPlan,
-        l_est: PlanSizeEstimate,
-        r_est: PlanSizeEstimate,
-        join_type: JoinType,
-        on: &[(Expr, Expr)],
-        filter: Option<&Expr>,
-        schema: &Schema,
-    ) -> u64 {
-        let keys: Vec<_> = on
-            .iter()
-            .map(|(lk, rk)| (self.ndv(left, lk), self.ndv(right, rk)))
-            .collect();
-        let merged = goose_ir::stats::estimate_join_cardinality_with_ndvs(
-            l_est.cardinality(),
-            r_est.cardinality(),
-            join_type,
-            on.len(),
-            &keys,
-            filter,
-        );
-        let right_side = (schema.len() > left.schema_ref().len()).then_some(r_est);
-        join_size(merged.est_rows, merged.base_rows, schema, l_est, right_side).est_bytes
     }
     /// Estimated exchange bytes an aggregate incurs if its input is not already
     /// co-located with its grouping keys, accounting for 2-phase partial shrinkage.
