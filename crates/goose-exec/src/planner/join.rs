@@ -30,7 +30,9 @@ impl PhysicalPlanner<'_> {
         on: &[(Expr, Expr)],
         schema: &Schema,
         workers: usize,
-        sizes: &mut size::PlanSizer,
+        engine: &mut search::PhysicalSearchEngine<'_, '_>,
+        scope: goose_ir::memo::ScopeId,
+        cte_env: search::CteEnvId,
     ) -> exn::Result<PhysicalPlan, ExecError> {
         let goose_ir::AsofJoinSpec {
             join_type,
@@ -38,7 +40,7 @@ impl PhysicalPlanner<'_> {
             right_time,
             match_op,
         } = asof;
-        let mut probe = self.plan_node(left, workers, sizes)?;
+        let mut probe = engine.plan_node_in_scope(left, scope, cte_env)?;
         let build_schema = right.schema_ref();
         let (keys, has_wide_float_key) =
             coerce_join_keys(on, &probe.schema_ref(), &build_schema, None)?;
@@ -55,11 +57,12 @@ impl PhysicalPlanner<'_> {
         // stream before the exchange, unless the join keys and time rule out ties.
         let mut build = if workers > 1 && !unique_build() {
             PhysicalPlan::OrderedProducer {
-                input: Box::new(self.plan_node(right, 1, sizes)?),
+                input: Box::new(engine.plan_single_worker_subtree(right)?),
             }
         } else {
-            self.plan_node(right, workers, sizes)?
+            engine.plan_node_in_scope(right, scope, cte_env)?
         };
+        let sizes = engine.sizer_mut();
         if workers > 1 {
             let l_est = sizes.size(left);
             let r_est = sizes.size(right);
@@ -104,56 +107,78 @@ impl PhysicalPlanner<'_> {
     /// via bounded search. `Join` and `Union` inputs forward the preference linearly once
     /// so multi-hop `Join -> Join`, `Join -> Union -> Join/Agg`, and `BroadcastJoin` chains
     /// avoid redundant shuffles without exponential re-planning.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Join input planning carries logical node, required keys, benefit, workers, and active memo search engine"
+    )]
     fn plan_join_input(
         &self,
         logical: &LogicalPlan,
         required: &[Expr],
         benefit: Option<u64>,
         workers: usize,
-        sizes: &mut size::PlanSizer,
+        engine: &mut search::PhysicalSearchEngine<'_, '_>,
+        scope: goose_ir::memo::ScopeId,
+        cte_env: search::CteEnvId,
     ) -> exn::Result<PhysicalPlan, ExecError> {
+        if let LogicalPlan::CteRef { id, .. } = logical
+            && workers > 1
+            && engine.is_broadcast_cte(cte_env, *id)
+        {
+            return engine.with_preference_benefit(None, |engine| {
+                engine.plan_broadcast_join_input(logical, scope, cte_env)
+            });
+        }
         if required.is_empty() || workers <= 1 {
-            return sizes
-                .with_preference_benefit(None, |sizes| self.plan_node(logical, workers, sizes));
+            return engine.with_preference_benefit(None, |engine| {
+                engine.plan_node_in_scope(logical, scope, cte_env)
+            });
         }
         let mut base = logical;
         while let LogicalPlan::Project { input, .. } | LogicalPlan::Filter { input, .. } = base {
             base = input;
+        }
+        if matches!(base, LogicalPlan::Union { .. }) {
+            return engine.with_preference_benefit(benefit, |engine| {
+                engine.plan_soft_pref_in_scope(logical, scope, cte_env, required)
+            });
         }
         if matches!(
             base,
             LogicalPlan::Join {
                 kind: goose_ir::JoinKind::Regular(_) | goose_ir::JoinKind::MarkIn(_),
                 ..
-            } | LogicalPlan::Union { .. }
+            }
         ) {
-            return sizes.with_preference_benefit(benefit, |sizes| {
-                self.plan_with_preference(logical, workers, sizes, required)
+            return engine.with_preference_benefit(benefit, |engine| {
+                engine.plan_soft_pref_in_scope(logical, scope, cte_env, required)
             });
         }
         if !matches!(base, LogicalPlan::Aggregate {group_exprs, grouping_sets, default_groups, ..}
                 if group_exprs.len() > 1 && grouping_sets.is_empty() && default_groups.is_empty())
         {
-            return sizes
-                .with_preference_benefit(None, |sizes| self.plan_node(logical, workers, sizes));
+            return engine.with_preference_benefit(None, |engine| {
+                engine.plan_node_in_scope(logical, scope, cte_env)
+            });
         }
         let mut goal = Required::hash_subset(required, workers);
-        if let Some(winner) = sizes.search.cached(logical, &goal) {
+        if let Some(winner) = engine.cached_join_input(logical, scope, cte_env, required) {
             return Ok(winner);
         }
-        let natural =
-            sizes.with_preference_benefit(None, |sizes| self.plan_node(logical, workers, sizes))?;
-        if !goal.needs_exchange(&natural) || !sizes.search.reserve(&goal) {
+        let natural = engine.with_preference_benefit(None, |engine| {
+            engine.plan_node_in_scope(logical, scope, cte_env)
+        })?;
+        if !goal.needs_exchange(&natural) {
             return Ok(natural);
         }
         goal.keys = Delivered::of(&natural, logical, &goal).keys;
-        let alternative = sizes.with_preference_benefit(benefit, |sizes| {
-            self.plan_with_preference(logical, workers, sizes, required)
+        let alternative = engine.with_preference_benefit(benefit, |engine| {
+            engine.plan_soft_pref_in_scope(logical, scope, cte_env, required)
         })?;
-        let bytes = sizes.size(logical).est_bytes;
+        let bytes = engine.sizer_mut().size(logical).est_bytes;
         let provided =
             goal.satisfied_by(&alternative, &Delivered::of(&alternative, logical, &goal));
-        let choice = sizes.choose_cost(
+        let choice = engine.sizer_mut().choose_cost(
             "grouped join input (additional exchange bytes)",
             &[
                 (
@@ -171,7 +196,7 @@ impl PhysicalPlanner<'_> {
         } else {
             natural
         };
-        sizes.search.remember(logical, goal, &winner);
+        engine.remember_join_input(logical, scope, cte_env, required, &winner);
         Ok(winner)
     }
 
@@ -188,7 +213,9 @@ impl PhysicalPlanner<'_> {
         filter: &Option<Expr>,
         schema: &Schema,
         num_workers: usize,
-        sizes: &mut size::PlanSizer,
+        engine: &mut search::PhysicalSearchEngine<'_, '_>,
+        scope: goose_ir::memo::ScopeId,
+        cte_env: search::CteEnvId,
         preferred: &[Expr],
     ) -> exn::Result<PhysicalPlan, ExecError> {
         let same_key_types = |keys: &[(Expr, Expr)], ls: &Schema, rs: &Schema| {
@@ -197,8 +224,9 @@ impl PhysicalPlanner<'_> {
                     .is_ok_and(|t| r.data_type(rs).ok() == Some(t))
             })
         };
-        let parent_benefit = sizes.preference_benefit();
+        let parent_benefit = engine.sizer_mut().preference_benefit();
         let (left_pref, left_benefit, right_pref, right_benefit) = if num_workers > 1 {
+            let sizes = engine.sizer_mut();
             let l_logical_schema = left.schema();
             let r_logical_schema = right.schema();
             let logical_extracted = filter.as_ref().and_then(|expr| {
@@ -339,10 +367,25 @@ impl PhysicalPlanner<'_> {
         } else {
             (Vec::new(), None, Vec::new(), None)
         };
-        let mut p_left =
-            self.plan_join_input(left, &left_pref, left_benefit, num_workers, sizes)?;
-        let mut p_right =
-            self.plan_join_input(right, &right_pref, right_benefit, num_workers, sizes)?;
+        let mut p_left = self.plan_join_input(
+            left,
+            &left_pref,
+            left_benefit,
+            num_workers,
+            engine,
+            scope,
+            cte_env,
+        )?;
+        let mut p_right = self.plan_join_input(
+            right,
+            &right_pref,
+            right_benefit,
+            num_workers,
+            engine,
+            scope,
+            cte_env,
+        )?;
+        let sizes = engine.sizer_mut();
         let l_schema = p_left.schema();
         let r_schema = p_right.schema();
         let extracted = filter.as_ref().and_then(|expr| {

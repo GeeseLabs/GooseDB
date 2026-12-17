@@ -39,7 +39,9 @@ impl PhysicalPlanner<'_> {
         default_groups: &[Vec<ScalarValue>],
         schema: &Schema,
         num_workers: usize,
-        sizes: &mut size::PlanSizer,
+        engine: &mut search::PhysicalSearchEngine<'_, '_>,
+        scope: goose_ir::memo::ScopeId,
+        cte_env: search::CteEnvId,
         preferred: &[Expr],
     ) -> exn::Result<PhysicalPlan, ExecError> {
         self.plan_aggregate_with_window_prune(
@@ -50,7 +52,9 @@ impl PhysicalPlanner<'_> {
             default_groups,
             schema,
             num_workers,
-            sizes,
+            engine,
+            scope,
+            cte_env,
             preferred,
             None,
         )
@@ -69,12 +73,19 @@ impl PhysicalPlanner<'_> {
         default_groups: &[Vec<ScalarValue>],
         schema: &Schema,
         num_workers: usize,
-        sizes: &mut size::PlanSizer,
+        engine: &mut search::PhysicalSearchEngine<'_, '_>,
+        scope: goose_ir::memo::ScopeId,
+        cte_env: search::CteEnvId,
         preferred: &[Expr],
         window_hint: Option<&RollupWindowHint>,
     ) -> exn::Result<PhysicalPlan, ExecError> {
-        let mut positions =
-            sizes.preferred_positions(preferred, group_exprs, input, schema, num_workers);
+        let mut positions = engine.sizer_mut().preferred_positions(
+            preferred,
+            group_exprs,
+            input,
+            schema,
+            num_workers,
+        );
         let child_pref: Vec<Expr> = if num_workers > 1
             && grouping_sets.is_empty()
             && default_groups.is_empty()
@@ -89,13 +100,19 @@ impl PhysicalPlanner<'_> {
             Vec::new()
         };
         let agg_benefit = if !child_pref.is_empty() {
-            Some(sizes.partial_agg_exchange_bytes(input, group_exprs, aggr_exprs, num_workers))
+            Some(engine.sizer_mut().partial_agg_exchange_bytes(
+                input,
+                group_exprs,
+                aggr_exprs,
+                num_workers,
+            ))
         } else {
             None
         };
-        let mut inp = sizes.with_preference_benefit(agg_benefit, |sizes| {
-            self.plan_with_preference(input, num_workers, sizes, &child_pref)
+        let mut inp = engine.with_preference_benefit(agg_benefit, |engine| {
+            engine.plan_soft_pref_in_scope(input, scope, cte_env, &child_pref)
         })?;
+        let sizes = engine.sizer_mut();
         goose_ir::plan::validate_default_groups_with_sets(
             default_groups,
             group_exprs,

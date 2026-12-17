@@ -409,6 +409,10 @@ impl RequiredProps {
         self
     }
 
+    pub fn is_any(&self) -> bool {
+        matches!(self.dist, DistributionReq::Any) && self.order.is_any()
+    }
+
     pub fn with_local_only(mut self, local_only: bool) -> Self {
         self.local_only = local_only;
         if local_only {
@@ -1331,7 +1335,7 @@ fn derive_delivered_core(
             // global order matching `order_by`.
             let order = if !*partial
                 && (workers == 1 || matches!(child.dist, DeliveredDist::Single))
-                && window_exprs.len() == 1
+                && !window_exprs.is_empty()
                 && window_exprs[0].partition_by.is_empty()
                 && !window_exprs[0].order_by.is_empty()
             {

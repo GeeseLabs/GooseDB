@@ -21,39 +21,6 @@ use goose_ir::properties::direct_slot;
 
 use super::*;
 
-/// Drop a duplicate layout boundary while keeping the outer boundary available
-/// for a join's key publication. Only direct projections can move across it.
-pub fn collapse_hash_exchange(plan: &mut P) {
-    let P::Exchange {
-        input,
-        partitioning: part @ Partitioning::Hash(_, _),
-    } = plan
-    else {
-        return;
-    };
-    let mut source = &**input;
-    while let P::Project { input, exprs, .. } = source {
-        let schema = input.schema_ref();
-        if !exprs.iter().all(|e| direct_slot(e, &schema).is_some()) {
-            return;
-        }
-        source = input;
-    }
-    if !matches!(source, P::Exchange { partitioning: Partitioning::Hash(keys, _), .. } if keys.iter().all(|e| direct_slot(e,&source.schema_ref()).is_some()))
-        || !delivered_distribution(input).satisfies(&input.schema_ref(), part, false)
-    {
-        return;
-    }
-    let mut source = &mut **input;
-    while let P::Project { input, .. } = source {
-        source = input;
-    }
-    let P::Exchange { input: raw, .. } = source.take() else {
-        unreachable!()
-    };
-    *source = *raw;
-}
-
 pub(crate) fn join_input_slots(
     slot: usize,
     left_width: usize,
@@ -869,7 +836,44 @@ pub(crate) fn input_layout_requirement(
     }
 }
 
-pub fn exchange(input: P, partitioning: Partitioning) -> P {
+/// Construct one [`PhysicalPlan::Exchange`], preventing redundant stacked hash exchanges
+/// across direct-column projections at plan construction time.
+pub fn exchange(mut input: P, partitioning: Partitioning) -> P {
+    if matches!(partitioning, Partitioning::Hash(_, _)) {
+        let mut source = &input;
+        let mut direct_chain = true;
+        while let P::Project {
+            input: inner,
+            exprs,
+            ..
+        } = source
+        {
+            let schema = inner.schema_ref();
+            if !exprs.iter().all(|e| direct_slot(e, &schema).is_some()) {
+                direct_chain = false;
+                break;
+            }
+            source = inner;
+        }
+        if direct_chain
+            && matches!(
+                source,
+                P::Exchange {
+                    partitioning: Partitioning::Hash(keys, _),
+                    ..
+                } if keys.iter().all(|e| direct_slot(e, &source.schema_ref()).is_some())
+            )
+            && delivered_distribution(&input).satisfies(&input.schema_ref(), &partitioning, false)
+        {
+            let mut slot = &mut input;
+            while let P::Project { input: inner, .. } = slot {
+                slot = inner;
+            }
+            if let P::Exchange { input: raw, .. } = slot.take() {
+                *slot = *raw;
+            }
+        }
+    }
     P::Exchange {
         input: Box::new(input),
         partitioning,
@@ -1360,42 +1364,6 @@ pub struct Delivered {
 }
 
 impl Delivered {
-    pub(super) fn describe(&self) -> String {
-        let dist = match &self.distribution {
-            Distribution::Any => "Any".to_owned(),
-            Distribution::Broadcast => "Broadcast".to_owned(),
-            Distribution::Single => "Single".to_owned(),
-            Distribution::Hash(keys, n) => format!(
-                "Hash([{}],{n})",
-                keys.iter()
-                    .filter_map(|class| class.first())
-                    .map(|(key, ty)| format!("{key} {ty}"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        };
-        let order = self.order.as_ref().map_or_else(
-            || "unordered".to_owned(),
-            |keys| {
-                format!(
-                    "[{}]",
-                    keys.iter()
-                        .map(|k| format!(
-                            "slot {} {} NULLS {}",
-                            k.slot,
-                            if k.ascending { "ASC" } else { "DESC" },
-                            if k.nulls_first { "FIRST" } else { "LAST" }
-                        ))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            },
-        );
-        format!(
-            "distribution={dist} order={order} global_keys={:?} local_keys={:?} lineage={:?}",
-            self.keys.global, self.keys.local, self.keys.lineage
-        )
-    }
     pub fn of(plan: &PhysicalPlan, logical: &LogicalPlan, request: &Required) -> Self {
         let workers = request.workers;
         let distribution = if workers == 1 {
@@ -1590,118 +1558,4 @@ impl Required {
             plan.require_order(&self.order)
         }
     }
-    pub(super) fn describe(&self) -> String {
-        format!(
-            "distribution={}{} order=[{}]",
-            self.partition
-                .as_ref()
-                .map_or_else(|| "Any".into(), |p| p.to_string()),
-            if self.subset {
-                " (subset accepted)"
-            } else {
-                ""
-            },
-            join_display(&self.order)
-        )
-    }
-}
-
-pub(super) struct Winner {
-    pub(super) required: Required,
-    pub(super) delivered: Delivered,
-    pub(super) plan: PhysicalPlan,
-}
-
-#[derive(Default)]
-pub struct Search {
-    // Structural equality retains bound column IDs. Each query owns a fresh memo.
-    pub(super) groups: HashMap<LogicalPlan, Vec<Winner>>,
-    pub trace: Option<Vec<String>>,
-    reservations: usize,
-}
-
-impl Search {
-    pub fn cached(&mut self, logical: &LogicalPlan, required: &Required) -> Option<PhysicalPlan> {
-        if self.groups.is_empty() || !cacheable_group(logical) {
-            return None;
-        }
-        let variants = self.groups.get(logical)?;
-        let winner = variants
-            .iter()
-            .find(|w| &w.required == required)
-            .or_else(|| {
-                variants
-                    .iter()
-                    .find(|w| required.satisfied_by(&w.plan, &w.delivered))
-            })?;
-        if let Some(trace) = &mut self.trace {
-            trace.push(format!("physical memo hit {}", required.describe()));
-        }
-        Some(winner.plan.clone())
-    }
-
-    pub(super) fn reserve(&mut self, required: &Required) -> bool {
-        if self.reservations >= 16 {
-            if let Some(trace) = &mut self.trace {
-                trace.push(format!(
-                    "physical search limit, natural fallback {}",
-                    required.describe()
-                ));
-            }
-            return false;
-        }
-        self.reservations += 1;
-        if let Some(trace) = &mut self.trace {
-            trace.push(format!("required {}", required.describe()));
-        }
-        true
-    }
-
-    pub fn remember(&mut self, logical: &LogicalPlan, required: Required, plan: &PhysicalPlan) {
-        let cacheable = cacheable_group(logical);
-        if !cacheable && self.trace.is_none() {
-            return;
-        }
-        let delivered = Delivered::of(plan, logical, &required);
-        if let Some(trace) = &mut self.trace {
-            trace.push(format!("delivered {}", delivered.describe()));
-        }
-        // Computed order keys and unknown hash provenance cannot be reused by proof.
-        if cacheable && required.satisfied_by(plan, &delivered) {
-            self.groups
-                .entry(logical.clone())
-                .or_default()
-                .push(Winner {
-                    required,
-                    delivered,
-                    plan: plan.clone(),
-                });
-        }
-    }
-}
-
-/// A memo key is structural. Avoid copying a deeply nested group or an inline
-/// dataset into a second logical and physical tree just to remember a winner.
-pub fn cacheable_group(plan: &LogicalPlan) -> bool {
-    let mut stack = vec![plan];
-    let mut nodes = 0;
-    let mut inline_bytes = 0usize;
-    while let Some(node) = stack.pop() {
-        nodes += 1;
-        if nodes > 128 {
-            return false;
-        }
-        if let LogicalPlan::Values { rows, .. } = node {
-            for row in rows {
-                inline_bytes = inline_bytes.saturating_add(std::mem::size_of_val(row));
-                inline_bytes =
-                    inline_bytes.saturating_add(crate::operators::sort::scalar_slice_bytes(row));
-                if inline_bytes > 64 * 1024 {
-                    return false;
-                }
-            }
-        }
-        stack.extend(node.children());
-    }
-    true
 }

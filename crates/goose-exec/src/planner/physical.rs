@@ -348,6 +348,17 @@ impl PhysicalPlan {
                 ))
             }
             Self::Filter { input, .. } | Self::Limit { input, .. } => input.delivered_ordering(),
+            Self::Window {
+                window_exprs,
+                partial: false,
+                schema,
+                ..
+            } if !window_exprs.is_empty()
+                && window_exprs[0].partition_by.is_empty()
+                && !window_exprs[0].order_by.is_empty() =>
+            {
+                Some(OrderKey::prefix(&window_exprs[0].order_by, schema))
+            }
             // Receiving an exchange can interleave sorted producers.
             _ => None,
         }
@@ -394,34 +405,37 @@ impl PhysicalPlan {
 
     pub fn schema_ref(&self) -> std::borrow::Cow<'_, Schema> {
         use std::borrow::Cow;
-        match self {
-            PhysicalPlan::WithCtes { body, .. } => body.schema_ref(),
-            PhysicalPlan::CteRef { schema, .. } => Cow::Borrowed(schema),
-            PhysicalPlan::Unnest { input, fields, .. } => {
-                let mut schema = input.schema();
-                schema.fields.extend(fields.iter().cloned());
-                Cow::Owned(schema)
+        let mut cur = self;
+        loop {
+            match cur {
+                PhysicalPlan::WithCtes { body, .. } => cur = body,
+                PhysicalPlan::CteRef { schema, .. } => return Cow::Borrowed(schema),
+                PhysicalPlan::Unnest { input, fields, .. } => {
+                    let mut schema = input.schema();
+                    schema.fields.extend(fields.iter().cloned());
+                    return Cow::Owned(schema);
+                }
+                PhysicalPlan::Scan { spec } => return Cow::Owned(spec.projected_schema()),
+                PhysicalPlan::Values { schema, .. }
+                | PhysicalPlan::EmptyRelation { schema, .. }
+                | PhysicalPlan::Project { schema, .. }
+                | PhysicalPlan::HashAgg { schema, .. }
+                | PhysicalPlan::HashJoin { schema, .. }
+                | PhysicalPlan::AsofJoin { schema, .. }
+                | PhysicalPlan::Expand { schema, .. }
+                | PhysicalPlan::Window { schema, .. }
+                | PhysicalPlan::SetOperation { schema, .. }
+                | PhysicalPlan::Union { schema, .. }
+                | PhysicalPlan::ExchangeSource { schema, .. } => return Cow::Borrowed(schema),
+                PhysicalPlan::Filter { input, .. }
+                | PhysicalPlan::Sort { input, .. }
+                | PhysicalPlan::TopN { input, .. }
+                | PhysicalPlan::Limit { input, .. }
+                | PhysicalPlan::Distinct { input, .. }
+                | PhysicalPlan::OrderedProducer { input }
+                | PhysicalPlan::Exchange { input, .. } => cur = input,
+                PhysicalPlan::Sink { .. } => return Cow::Owned(SinkSpec::output_schema()),
             }
-            PhysicalPlan::Scan { spec } => Cow::Owned(spec.projected_schema()),
-            PhysicalPlan::Values { schema, .. }
-            | PhysicalPlan::EmptyRelation { schema, .. }
-            | PhysicalPlan::Project { schema, .. }
-            | PhysicalPlan::HashAgg { schema, .. }
-            | PhysicalPlan::HashJoin { schema, .. }
-            | PhysicalPlan::AsofJoin { schema, .. }
-            | PhysicalPlan::Expand { schema, .. }
-            | PhysicalPlan::Window { schema, .. }
-            | PhysicalPlan::SetOperation { schema, .. }
-            | PhysicalPlan::Union { schema, .. }
-            | PhysicalPlan::ExchangeSource { schema, .. } => Cow::Borrowed(schema),
-            PhysicalPlan::Filter { input, .. }
-            | PhysicalPlan::Sort { input, .. }
-            | PhysicalPlan::TopN { input, .. }
-            | PhysicalPlan::Limit { input, .. }
-            | PhysicalPlan::Distinct { input, .. }
-            | PhysicalPlan::OrderedProducer { input }
-            | PhysicalPlan::Exchange { input, .. } => input.schema_ref(),
-            PhysicalPlan::Sink { .. } => Cow::Owned(SinkSpec::output_schema()),
         }
     }
 

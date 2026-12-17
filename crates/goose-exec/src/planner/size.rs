@@ -318,8 +318,15 @@ pub struct PlanSizer<'a> {
     cte_plans: HashMap<u64, LogicalPlan>,
     cte_partitionings: HashMap<u64, (Schema, Option<Partitioning>)>,
     parent_exchange_benefit: Option<u64>,
-    pub search: properties::Search,
+    pub trace: Option<Vec<String>>,
 }
+
+pub(super) type SavedCteEntries = Vec<(
+    u64,
+    Option<PlanSizeEstimate>,
+    Option<LogicalPlan>,
+    Option<(Schema, Option<Partitioning>)>,
+)>;
 
 fn estimate(rows: f64, base: f64, bytes: f64) -> PlanSizeEstimate {
     PlanSizeEstimate {
@@ -412,24 +419,14 @@ impl<'a> PlanSizer<'a> {
             cte_plans: HashMap::new(),
             cte_partitionings: HashMap::new(),
             parent_exchange_benefit: None,
-            search: properties::Search::default(),
+            trace: None,
         }
-    }
-    /// Scope the estimated parent exchange bytes saved when a child subtree
-    /// satisfies the active `preferred` distribution. Restores the previous
-    /// value on return so nested operators stay isolated.
-    pub(super) fn with_preference_benefit<T>(
-        &mut self,
-        benefit: Option<u64>,
-        plan: impl FnOnce(&mut Self) -> T,
-    ) -> T {
-        let prev = std::mem::replace(&mut self.parent_exchange_benefit, benefit);
-        let result = plan(self);
-        self.parent_exchange_benefit = prev;
-        result
     }
     pub(super) fn preference_benefit(&self) -> Option<u64> {
         self.parent_exchange_benefit
+    }
+    pub(super) fn swap_preference_benefit(&mut self, benefit: Option<u64>) -> Option<u64> {
+        std::mem::replace(&mut self.parent_exchange_benefit, benefit)
     }
     /// Estimated join output bytes matching `PlanSizer::size` for `LogicalPlan::Join`
     /// without allocating a temporary logical node.
@@ -783,16 +780,8 @@ impl<'a> PlanSizer<'a> {
         size
     }
 
-    /// CTE IDs are lexically scoped. A physical winner can depend on the
-    /// materialized definition's partitioning even with identical reference IR.
-    pub fn in_cte_scope<T>(
-        &mut self,
-        defs: &[goose_ir::CteDef],
-        plan: impl FnOnce(&mut Self) -> T,
-    ) -> T {
-        let outer = std::mem::take(&mut self.search.groups);
-        let previous: Vec<_> = defs
-            .iter()
+    pub(super) fn save_cte_entries(&mut self, defs: &[goose_ir::CteDef]) -> SavedCteEntries {
+        defs.iter()
             .map(|d| {
                 (
                     d.id,
@@ -801,9 +790,10 @@ impl<'a> PlanSizer<'a> {
                     self.cte_partitionings.remove(&d.id),
                 )
             })
-            .collect();
-        let result = plan(self);
-        self.search.groups = outer;
+            .collect()
+    }
+
+    pub(super) fn restore_cte_entries(&mut self, previous: SavedCteEntries) {
         for (id, estimate, cte_plan, partition) in previous.into_iter().rev() {
             self.ctes.remove(&id);
             self.cte_plans.remove(&id);
@@ -818,6 +808,17 @@ impl<'a> PlanSizer<'a> {
                 self.cte_partitionings.insert(id, p);
             }
         }
+    }
+
+    /// CTE IDs are lexically scoped.
+    pub fn in_cte_scope<T>(
+        &mut self,
+        defs: &[goose_ir::CteDef],
+        plan: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let previous = self.save_cte_entries(defs);
+        let result = plan(self);
+        self.restore_cte_entries(previous);
         result
     }
 
@@ -831,7 +832,7 @@ impl<'a> PlanSizer<'a> {
             .filter_map(|&(s, c)| Some((s, c?)))
             .min_by_key(|&(_, c)| c)?
             .0;
-        if let Some(trace) = &mut self.search.trace {
+        if let Some(trace) = &mut self.trace {
             let costs = candidates
                 .iter()
                 .map(|(s, c)| match c {
