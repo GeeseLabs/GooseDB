@@ -1,9 +1,12 @@
 <!--
   Copyright 2026 GooseDB Developers
   Licensed under the Apache License, Version 2.0
+  Design System: GeeseLabs Design System v1.0 (GeeseLabs/goose-design@669dce4)
+  70% Swiss Engineering Grid · 20% Hardware Terminal · 10% Brand Restraint
 -->
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
+import '../geeselabs-tokens.css'
 import { allMatrixRuns, triggerPolicy, type MatrixQueryRow, type MatrixRun, type MatrixSuiteSummary } from '../matrixData'
 
 const props = withDefaults(defineProps<{ lang?: 'en' | 'zh' }>(), { lang: 'en' })
@@ -12,13 +15,15 @@ const isZh = computed(() => props.lang === 'zh')
 const selectedRunId = ref(allMatrixRuns[0]?.run_id ?? '')
 const selectedSuite = ref<'all' | 'tpch' | 'tpcds'>('all')
 const selectedMetric = ref<'time' | 'geomean' | 'rss' | 'spill'>('time')
+const chartStyle = ref<'outline' | 'matte'>('outline')
 const queryFilter = ref<'all' | 'tpch' | 'tpcds' | 'fast2x' | 'duck_wins' | 'oom_spill' | 'refactor'>('all')
 const searchText = ref('')
 const sortKey = ref<'id' | 'goose_s' | 'base_s' | 'duck_s' | 'speedup' | 'rss' | 'spill'>('id')
 const sortAsc = ref(true)
 const hoveredQueryId = ref<string | null>(null)
 const pinnedQueryId = ref<string | null>(null)
-const showMethodology = ref(false)
+const activeBayTab = ref<'diff' | 'import' | 'cold'>('diff')
+const copiedBay = ref(false)
 
 const currentRun = computed<MatrixRun>(
   () => allMatrixRuns.find((r) => r.run_id === selectedRunId.value) ?? allMatrixRuns[0],
@@ -33,7 +38,6 @@ const activeSummary = computed<MatrixSuiteSummary>(() => {
   return s.all
 })
 
-// Machine/Scale groups for ClickBench-style quick switching
 const scaleGroups = computed(() => {
   const seen = new Map<string, MatrixRun[]>()
   for (const r of allMatrixRuns) {
@@ -75,7 +79,8 @@ onMounted(() => {
   }
 })
 
-// Leaderboard bars (ClickBench-style horizontal bar race)
+type SeriesTone = 's1' | 's2' | 's3' | 's4'
+
 interface EngineBar {
   id: string
   name: string
@@ -83,6 +88,7 @@ interface EngineBar {
   value: number
   display: string
   badge: string
+  tone: SeriesTone
   isPrimary: boolean
   hasOom?: boolean
   oomList?: string[]
@@ -104,6 +110,7 @@ const leaderboardBars = computed<EngineBar[]>(() => {
       value: s.goose_total_common_s,
       display: `${s.goose_total_common_s.toFixed(1)} s`,
       badge: `${s.speedup_vs_duck.toFixed(2)}× ${isZh.value ? '更快' : 'faster'}`,
+      tone: 's1',
       isPrimary: true,
     })
     if (hasBaseArm.value && s.base_total_s != null) {
@@ -115,6 +122,7 @@ const leaderboardBars = computed<EngineBar[]>(() => {
         value: s.base_total_s,
         display: `${s.base_total_s.toFixed(1)} s`,
         badge: `${delta > 0 ? '+' : ''}${delta.toFixed(2)}% ${isZh.value ? '新/旧' : 'new/old'}`,
+        tone: 's3',
         isPrimary: false,
       })
     }
@@ -132,6 +140,7 @@ const leaderboardBars = computed<EngineBar[]>(() => {
       value: s.duck_total_common_s,
       display: `${s.duck_total_common_s.toFixed(1)} s`,
       badge: `${(s.duck_total_common_s / Math.max(0.001, s.goose_total_common_s)).toFixed(2)}×`,
+      tone: 's2',
       isPrimary: false,
       hasOom: s.duck_failed.length > 0,
       oomList: s.duck_failed,
@@ -145,6 +154,7 @@ const leaderboardBars = computed<EngineBar[]>(() => {
       value: gRatio,
       display: `${gRatio.toFixed(3)}×`,
       badge: `${(1 / Math.max(0.001, gRatio)).toFixed(2)}× ${isZh.value ? '更快' : 'faster'}`,
+      tone: 's1',
       isPrimary: true,
     })
     raw.push({
@@ -154,6 +164,7 @@ const leaderboardBars = computed<EngineBar[]>(() => {
       value: 1.0,
       display: '1.000×',
       badge: '1.00×',
+      tone: 's2',
       isPrimary: false,
       hasOom: s.duck_failed.length > 0,
       oomList: s.duck_failed,
@@ -167,6 +178,7 @@ const leaderboardBars = computed<EngineBar[]>(() => {
       value: s.goose_max_rss_gib,
       display: `${s.goose_max_rss_gib.toFixed(1)} GiB`,
       badge: `${savedPct >= 0 ? '-' : '+'}${Math.abs(savedPct).toFixed(0)}% RAM`,
+      tone: 's1',
       isPrimary: true,
     })
     raw.push({
@@ -178,11 +190,12 @@ const leaderboardBars = computed<EngineBar[]>(() => {
             ? `在 ${s.duck_failed.join(', ')} 撞上 ${r.memory_gib} GiB 触发 OOM`
             : `Hit ${r.memory_gib} GiB OOM on ${s.duck_failed.join(', ')}`
           : isZh.value
-            ? `全场最高单查询峰值内存`
+            ? '全场最高单查询峰值内存'
             : 'Highest single-query peak RSS',
       value: s.duck_max_rss_gib,
       display: `${s.duck_max_rss_gib.toFixed(1)} GiB`,
       badge: s.duck_failed.length > 0 ? 'OOM' : '1.00×',
+      tone: 's2',
       isPrimary: false,
       hasOom: s.duck_failed.length > 0,
       oomList: s.duck_failed,
@@ -192,10 +205,11 @@ const leaderboardBars = computed<EngineBar[]>(() => {
     raw.push({
       id: 'goose',
       name: `GooseDB ${r.goose_revision}`,
-      sub: isZh.value ? '全套累计磁盘落盘量' : 'Total disk spill across suite',
+      sub: isZh.value ? '全套累计磁盘落盘量（有界溢出保护）' : 'Total disk spill across suite (bounded resilience)',
       value: s.goose_total_spill_gib,
       display: `${s.goose_total_spill_gib.toFixed(1)} GiB`,
-      badge: s.duck_total_spill_gib > 0 ? `-${spillSaved.toFixed(0)}% spill` : '0 GiB',
+      badge: s.goose_total_spill_gib <= 0 ? '0 B CLEAN' : s.duck_total_spill_gib > 0 ? `-${spillSaved.toFixed(0)}% spill` : '0 GiB',
+      tone: s.goose_total_spill_gib > 0 ? 's4' : 's3',
       isPrimary: true,
     })
     raw.push({
@@ -205,6 +219,7 @@ const leaderboardBars = computed<EngineBar[]>(() => {
       value: s.duck_total_spill_gib,
       display: `${s.duck_total_spill_gib.toFixed(1)} GiB`,
       badge: s.duck_failed.length > 0 ? `+ ${s.duck_failed.join(', ')} OOM` : `${s.duck_total_spill_gib.toFixed(1)} GiB`,
+      tone: 's2',
       isPrimary: false,
       hasOom: s.duck_failed.length > 0,
       oomList: s.duck_failed,
@@ -218,27 +233,52 @@ const leaderboardBars = computed<EngineBar[]>(() => {
   }))
 })
 
-// Skyline chart: all queries in current suite
+// Native SVG Skyline geometry with Y-axis hairlines (log2 scale)
 const skylineQueries = computed(() => {
   const qs = currentRun.value.queries
   if (selectedSuite.value === 'all') return qs
   return qs.filter((q) => q.suite === selectedSuite.value)
 })
 
-// Log2 scale mapping: -1 (0.5x) .. +4.5 (~22x+), clamped nicely
-const SKY_H = 156
-const SKY_BASE_Y = 114
+const SKY_LEFT = 40
+const SKY_RIGHT = 12
+const SKY_STEP = 8.4
+const SKY_H = 186
+const SKY_BASE_Y = 132
+const SKY_TOP_PAD = 18
+const SKY_POS_LOG_MAX = 5.4 // ~42x
+const SKY_NEG_LOG_MAX = 1.5 // ~0.35x
+
+const skyViewWidth = computed(() => Math.max(SKY_LEFT + skylineQueries.value.length * SKY_STEP + SKY_RIGHT, 340))
+
+function logY(ratio: number): number {
+  const l = Math.log2(ratio)
+  if (l >= 0) {
+    return SKY_BASE_Y - (l / SKY_POS_LOG_MAX) * (SKY_BASE_Y - SKY_TOP_PAD)
+  }
+  return SKY_BASE_Y + (-l / SKY_NEG_LOG_MAX) * (SKY_H - SKY_BASE_Y - 14)
+}
+
+const skyGridLevels = [
+  { label: '16×', y: logY(16) },
+  { label: '4×', y: logY(4) },
+  { label: '2×', y: logY(2) },
+  { label: '1×', y: SKY_BASE_Y, axis: true },
+  { label: '0.5×', y: logY(0.5) },
+]
+
 function skylineBarGeom(q: MatrixQueryRow) {
   if (q.duck_status !== 'ok') {
-    return { y: 12, h: SKY_BASE_Y - 12, cls: 'bar-oom' }
+    return { y: SKY_TOP_PAD, h: SKY_BASE_Y - SKY_TOP_PAD, cls: 'bar-oom' }
   }
   const sp = q.speedup_vs_duck ?? 1.0
-  const log2 = Math.log2(Math.max(0.4, Math.min(48, sp)))
+  const clamped = Math.max(0.38, Math.min(44, sp))
+  const log2 = Math.log2(clamped)
   if (log2 >= 0) {
-    const h = Math.max(3, (log2 / 5.5) * (SKY_BASE_Y - 14))
+    const h = Math.max(3.5, (log2 / SKY_POS_LOG_MAX) * (SKY_BASE_Y - SKY_TOP_PAD))
     return { y: SKY_BASE_Y - h, h, cls: sp >= 2.0 ? 'bar-fast' : 'bar-win' }
   }
-  const h = Math.max(3, (-log2 / 1.4) * (SKY_H - SKY_BASE_Y - 12))
+  const h = Math.max(3.5, (-log2 / SKY_NEG_LOG_MAX) * (SKY_H - SKY_BASE_Y - 14))
   return { y: SKY_BASE_Y, h, cls: 'bar-duck' }
 }
 
@@ -247,7 +287,6 @@ const inspectedQuery = computed<MatrixQueryRow | null>(() => {
   if (targetId) {
     return skylineQueries.value.find((q) => q.id === targetId) ?? null
   }
-  // Default highlight: biggest GooseDB win or DuckDB OOM query
   return (
     skylineQueries.value.find((q) => q.duck_status !== 'ok') ??
     skylineQueries.value.reduce<MatrixQueryRow | null>(
@@ -264,6 +303,11 @@ function toggleSort(key: typeof sortKey.value) {
     sortKey.value = key
     sortAsc.value = key === 'id'
   }
+}
+
+function sortArrow(key: typeof sortKey.value): string {
+  if (sortKey.value !== key) return ''
+  return sortAsc.value ? ' ▲' : ' ▼'
 }
 
 const filteredQueries = computed(() => {
@@ -314,6 +358,38 @@ const filteredQueries = computed(() => {
   return list
 })
 
+const bayCommands = computed(() => {
+  const r = currentRun.value
+  return {
+    diff: `# Check if HEAD touched perf-relevant crates
+python3 scripts/bench/m8gd_matrix_archive.py \\
+  --check-diff --exit-code`,
+    import: `# Import a completed cloud cold A/B run
+python3 scripts/bench/m8gd_matrix_archive.py \\
+  --import-ab SF${r.scale_factor}-tpch.json SF${r.scale_factor}-tpcds.json \\
+  --run-id sf${r.scale_factor}-${r.hardware.instance_type.replace('.', '')}-<sha> \\
+  --date YYYY-MM-DD`,
+    cold: `# Run cold-cache paired parity (${r.threads}T / ${r.memory_gib} GiB)
+python3 scripts/bench/paired_cold.py \\
+  --scale ${r.scale_factor} --threads ${r.threads} \\
+  --memory-gib ${r.memory_gib} --verify-mincore`,
+  }
+})
+
+const activeBayText = computed(() => bayCommands.value[activeBayTab.value])
+
+async function copyBayCommand() {
+  try {
+    await navigator.clipboard.writeText(activeBayText.value)
+    copiedBay.value = true
+    window.setTimeout(() => {
+      copiedBay.value = false
+    }, 1600)
+  } catch {
+    copiedBay.value = false
+  }
+}
+
 function fmtSec(v: number | null | undefined): string {
   if (v == null) return '—'
   return v >= 10 ? `${v.toFixed(2)}s` : `${v.toFixed(3)}s`
@@ -326,190 +402,222 @@ function fmtPct(v: number | null | undefined): string {
 </script>
 
 <template>
-  <div class="gm-page">
-    <!-- Hero Strip with GooseDB Engineering Grid -->
-    <header class="gm-hero bg-engineering-grid">
-      <div class="gm-container">
-        <div class="gm-hero-top">
-          <div class="gm-eyebrow">
-            <span class="gm-dot" />
-            <span>{{ isZh ? '云上冷读基准矩阵 · PARQUET ZSTD · 逐行结果校验' : 'CLOUD BENCHMARK MATRIX · COLD PARQUET · EXACT PARITY' }}</span>
+  <div class="gl-bm-page" :class="{ 'is-matte': chartStyle === 'matte' }">
+    <!-- 00 // SWISS ARCHITECTURAL HERO -->
+    <header class="gl-bm-hero">
+      <div class="gl-bm-container">
+        <div class="gl-bm-topbar">
+          <div class="gl-bm-brand">
+            <svg width="20" height="20" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+              <path
+                d="M23.8 5.9 C25.9 6.6 28.2 7.3 30.3 8.1 C31.0 8.3 31.0 9.1 30.3 9.3 C28.6 9.8 26.4 9.8 24.0 9.7 C23.4 8.5 23.4 7.1 23.8 5.9 Z"
+                fill="var(--gl-brand-orange)"
+              />
+              <path
+                fill-rule="evenodd"
+                clip-rule="evenodd"
+                d="M24.2 6.0 C23.3 3.9 21.5 2.8 19.4 2.8 C16.8 2.8 15.2 4.7 15.4 7.2 C15.6 9.5 17.0 11.4 16.8 14.4 C16.6 17.8 13.8 20.0 9.6 20.4 C6.6 20.6 4.0 19.8 2.2 18.6 C1.6 18.2 1.2 18.8 1.6 19.6 C3.0 22.8 6.0 26.8 11.4 28.4 C16.8 30.0 22.8 29.2 26.0 25.8 C28.0 23.6 27.8 20.4 25.0 18.2 C22.2 16.2 20.8 14.2 21.2 12.0 C21.6 10.4 22.7 9.8 24.4 9.7 Z M19.3 6.0 a1.15 1.15 0 1 1 2.3 0 a1.15 1.15 0 1 1 -2.3 0 Z"
+                fill="currentColor"
+              />
+            </svg>
+            <span class="gl-bm-unit">
+              <span class="gl-led ok" />
+              UNIT BM-01 // {{ isZh ? '云上冷读基准矩阵 · MINCORE=0' : 'COLD PARQUET MATRIX · MINCORE=0' }}
+            </span>
           </div>
-          <a class="gm-back-link" :href="isZh ? '/zh/benchmarks/' : '/benchmarks/'">
-            {{ isZh ? '← 返回 SF100 详细报告' : '← SF100 narrative report' }}
+          <a class="gl-pill-btn" :href="isZh ? '/zh/benchmarks/' : '/benchmarks/'">
+            {{ isZh ? '← SF100 详细报告' : '← SF100 Narrative' }}
           </a>
         </div>
 
-        <h1 class="gm-title font-display">
-          {{ isZh ? 'GooseDB 性能基准矩阵' : 'GooseDB Benchmark Matrix' }}
-        </h1>
-        <p class="gm-lead">
-          {{
-            isZh
-              ? '严格同硬件冷启动（drop_caches + mincore==0）、逐题结果对拍、可追溯 Git SHA 与内存/落盘全指标。切换机型与数据规模，实时探索全部 121 条 TPC-H 与 TPC-DS 查询。'
-              : 'Apples-to-apples cold-cache Parquet runs (drop_caches + mincore==0) with row-exact parity, peak RSS, and spill accounting across all 121 TPC-H & TPC-DS queries.'
-          }}
-        </p>
+        <div class="gl-bm-hero-grid">
+          <div class="gl-bm-hero-copy">
+            <h1 class="gl-bm-h1">
+              {{ isZh ? 'GooseDB 性能基准矩阵' : 'GooseDB Benchmark Matrix' }}
+            </h1>
+            <p class="gl-bm-lead">
+              {{
+                isZh
+                  ? '严格同硬件冷启动（drop_caches + mincore==0）、逐行结果校验、可追溯 Git SHA 与内存/落盘全指标。切换硬件档位与查询套件，实时检视全部 121 条 TPC-H 与 TPC-DS 查询。'
+                  : 'Apples-to-apples cold-cache Parquet runs (drop_caches + mincore==0) with row-exact parity, peak RSS, and bounded disk spill accounting across all 121 TPC-H & TPC-DS queries.'
+              }}
+            </p>
+          </div>
+          <!-- 10% Brand Restraint: Two tactile technical stamps in Hero only -->
+          <div class="gl-bm-hero-stamps" aria-hidden="true">
+            <span class="gl-stamp accent">MINCORE == 0</span>
+            <span class="gl-stamp">
+              {{ activeSummary.goose_total_spill_gib <= 0 ? '0 B SPILL' : `PARITY ${activeSummary.total_queries}/${activeSummary.total_queries}` }}
+            </span>
+          </div>
+        </div>
 
-        <!-- ClickBench-style Machine & Scale Selector Cards -->
-        <div class="gm-machine-strip" role="tablist" :aria-label="isZh ? '选择硬件与规模' : 'Select hardware and scale'">
+        <!-- Swiss Hairline Machine & Scale Selector Strip (Zero Nested Cards) -->
+        <div class="gl-bm-hw-strip" role="tablist" :aria-label="isZh ? '选择硬件与规模' : 'Select hardware and scale'">
           <button
             v-for="grp in scaleGroups"
             :key="grp.groupLabel"
             type="button"
             role="tab"
-            class="gm-machine-card"
-            :class="{ active: currentRun.scale_factor === grp.latest.scale_factor && currentRun.hardware.instance_type === grp.latest.hardware.instance_type }"
-            :aria-selected="currentRun.scale_factor === grp.latest.scale_factor && currentRun.hardware.instance_type === grp.latest.hardware.instance_type"
+            class="gl-bm-hw-cell"
+            :class="{
+              active:
+                currentRun.scale_factor === grp.latest.scale_factor &&
+                currentRun.hardware.instance_type === grp.latest.hardware.instance_type,
+            }"
+            :aria-selected="
+              currentRun.scale_factor === grp.latest.scale_factor &&
+              currentRun.hardware.instance_type === grp.latest.hardware.instance_type
+            "
             @click="selectRun(grp.latest.run_id)"
           >
-            <div class="gm-mc-head">
-              <span class="gm-mc-scale">SF{{ grp.latest.scale_factor }}</span>
-              <span class="gm-mc-speedup">{{ grp.latest.summary.all.speedup_vs_duck.toFixed(2) }}×</span>
+            <div class="gl-hw-top">
+              <span class="gl-hw-scale">SF{{ grp.latest.scale_factor }}</span>
+              <span class="gl-hw-ratio mono">{{ grp.latest.summary.all.speedup_vs_duck.toFixed(2) }}×</span>
             </div>
-            <div class="gm-mc-hw">{{ grp.latest.hardware.cloud }} {{ grp.latest.hardware.instance_type }}</div>
-            <div class="gm-mc-spec">
-              {{ grp.latest.hardware.vcpus }}c {{ grp.latest.hardware.cpu.split(' ')[0] }} · {{ grp.latest.hardware.ram_gib }} GiB · {{ grp.runs.length }} {{ isZh ? '次归档' : grp.runs.length === 1 ? 'run' : 'runs' }}
+            <div class="gl-hw-name">{{ grp.latest.hardware.cloud }} {{ grp.latest.hardware.instance_type }}</div>
+            <div class="gl-hw-spec mono">
+              {{ grp.latest.hardware.vcpus }}c {{ grp.latest.hardware.cpu.split(' ')[0] }} · {{ grp.latest.hardware.ram_gib }} GiB ·
+              {{ grp.runs.length }} {{ isZh ? '次归档' : grp.runs.length === 1 ? 'run' : 'runs' }}
             </div>
           </button>
 
-          <div class="gm-machine-card gm-machine-slot" aria-disabled="true">
-            <div class="gm-mc-head">
-              <span class="gm-mc-scale gm-mc-scale-muted">SF100 · DAILY</span>
-              <span class="gm-mc-tag">{{ isZh ? '按需触发' : 'DIFF-GATED' }}</span>
+          <div class="gl-bm-hw-cell is-slot" aria-disabled="true">
+            <div class="gl-hw-top">
+              <span class="gl-hw-scale muted">SF100 · DAILY</span>
+              <span class="gl-hw-tag mono">{{ isZh ? '按需触发' : 'DIFF-GATED' }}</span>
             </div>
-            <div class="gm-mc-hw">AWS m8gd.4xlarge</div>
-            <div class="gm-mc-spec">
-              {{ isZh ? '16c · 64 GiB · 仅性能相关 crate 改动时自动归档' : '16c · 64 GiB · Runs only on perf-crate diffs' }}
+            <div class="gl-hw-name">AWS m8gd.4xlarge</div>
+            <div class="gl-hw-spec mono">
+              {{ isZh ? '16c · 64 GiB · 仅性能 crate 改动触发' : '16c · 64 GiB · Runs only on perf-crate diffs' }}
             </div>
           </div>
         </div>
       </div>
     </header>
 
-    <main class="gm-container gm-main">
-      <!-- Active Run Metadata Ribbon + History Picker -->
-      <section class="gm-ribbon">
-        <div class="gm-ribbon-left">
-          <span class="gm-pill gm-pill-accent">SF{{ currentRun.scale_factor }}</span>
-          <span class="gm-pill">{{ currentRun.hardware.cloud }} {{ currentRun.hardware.instance_type }}</span>
-          <span class="gm-pill">{{ currentRun.threads }}T / {{ currentRun.memory_gib }} GiB cap</span>
-          <a
-            class="gm-pill gm-pill-link"
-            :href="`https://github.com/GeeseLabs/GooseDB/commit/${currentRun.goose_commit}`"
-            target="_blank"
-            rel="noopener"
-          >
-            GooseDB @ {{ currentRun.goose_revision }} ↗
-          </a>
-          <span class="gm-pill">DuckDB {{ currentRun.duckdb_version }}</span>
-          <span class="gm-pill">{{ currentRun.date }}</span>
+    <main class="gl-bm-container gl-bm-main">
+      <!-- ACTIVE RUN METADATA & 4-COLUMN SWISS KPI STRIP -->
+      <section class="gl-bm-section gl-bm-meta-sec">
+        <div class="gl-bm-meta-bar">
+          <div class="gl-bm-meta-pills">
+            <span class="gl-badge accent">SF{{ currentRun.scale_factor }}</span>
+            <span class="gl-badge">{{ currentRun.hardware.cloud }} {{ currentRun.hardware.instance_type }}</span>
+            <span class="gl-badge">{{ currentRun.threads }}T · {{ currentRun.memory_gib }} GiB CAP</span>
+            <a
+              class="gl-badge link"
+              :href="`https://github.com/GeeseLabs/GooseDB/commit/${currentRun.goose_commit}`"
+              target="_blank"
+              rel="noopener"
+            >
+              GooseDB @ {{ currentRun.goose_revision }} ↗
+            </a>
+            <span class="gl-badge">DuckDB {{ currentRun.duckdb_version }}</span>
+            <span class="gl-badge">{{ currentRun.date }}</span>
+          </div>
+
+          <div v-if="currentGroupRuns.length > 1" class="gl-bm-run-picker">
+            <span class="gl-silkscreen">{{ isZh ? '归档版本' : 'ARCHIVE' }}</span>
+            <div class="gl-seg">
+              <button
+                v-for="r in currentGroupRuns"
+                :key="r.run_id"
+                type="button"
+                :class="{ active: r.run_id === currentRun.run_id }"
+                @click="selectRun(r.run_id)"
+              >
+                {{ r.goose_revision }} · {{ r.date.slice(5) }}
+              </button>
+            </div>
+          </div>
         </div>
 
-        <div v-if="currentGroupRuns.length > 1" class="gm-ribbon-runs">
-          <span class="gm-ribbon-label">{{ isZh ? '历史版本：' : 'Run:' }}</span>
-          <button
-            v-for="r in currentGroupRuns"
-            :key="r.run_id"
-            type="button"
-            class="gm-run-chip"
-            :class="{ active: r.run_id === currentRun.run_id }"
-            @click="selectRun(r.run_id)"
-          >
-            {{ r.goose_revision }} · {{ r.date.slice(5) }}
-          </button>
-        </div>
-      </section>
+        <div class="gl-kpi-strip">
+          <div class="gl-kpi-cell">
+            <div class="gl-kpi-label">{{ isZh ? '整体加速比 vs DuckDB' : 'OVERALL SPEEDUP VS DUCKDB' }}</div>
+            <div class="gl-kpi-val accent mono">{{ activeSummary.speedup_vs_duck.toFixed(2) }}×</div>
+            <div class="gl-kpi-sub mono">
+              {{ activeSummary.goose_total_common_s.toFixed(1) }}s vs {{ activeSummary.duck_total_common_s.toFixed(1) }}s ·
+              {{ isZh ? '几何平均' : 'geomean' }} {{ (1 / Math.max(0.001, activeSummary.geomean_goose_over_duck)).toFixed(2) }}×
+            </div>
+          </div>
 
-      <!-- 4 High-Contrast KPI Cards -->
-      <section class="gm-kpis">
-        <article class="gm-kpi gm-kpi-accent">
-          <div class="gm-kpi-label">{{ isZh ? '整体加速比 vs DuckDB' : 'OVERALL SPEEDUP VS DUCKDB' }}</div>
-          <div class="gm-kpi-val">{{ activeSummary.speedup_vs_duck.toFixed(2) }}×</div>
-          <div class="gm-kpi-sub">
-            {{ activeSummary.goose_total_common_s.toFixed(1) }}s vs {{ activeSummary.duck_total_common_s.toFixed(1) }}s
-            · {{ isZh ? '几何平均' : 'geomean' }} {{ (1 / Math.max(0.001, activeSummary.geomean_goose_over_duck)).toFixed(2) }}×
+          <div class="gl-kpi-cell">
+            <div class="gl-kpi-label">{{ isZh ? '胜场与完成率' : 'QUERY WINS & RELIABILITY' }}</div>
+            <div class="gl-kpi-val mono">
+              {{ activeSummary.goose_wins }}<span class="gl-kpi-unit">/{{ activeSummary.total_queries }}</span>
+            </div>
+            <div class="gl-kpi-sub mono">
+              <span v-if="activeSummary.duck_failed.length > 0" class="gl-badge err">
+                <span class="gl-led err" />DuckDB OOM: {{ activeSummary.duck_failed.join(', ') }}
+              </span>
+              <span v-else class="gl-text-teal">
+                {{ isZh ? `GooseDB 胜 ${activeSummary.goose_wins} · DuckDB 胜 ${activeSummary.duck_wins}` : `GooseDB ${activeSummary.goose_wins} · DuckDB ${activeSummary.duck_wins}` }}
+              </span>
+            </div>
           </div>
-        </article>
 
-        <article class="gm-kpi">
-          <div class="gm-kpi-label">{{ isZh ? '胜场与完成率' : 'QUERY WINS & RELIABILITY' }}</div>
-          <div class="gm-kpi-val">
-            {{ activeSummary.goose_wins }}<span class="gm-kpi-denom">/{{ activeSummary.total_queries }}</span>
+          <div class="gl-kpi-cell">
+            <div class="gl-kpi-label">{{ isZh ? '全场峰值内存 (PEAK RSS)' : 'PEAK MEMORY (RSS)' }}</div>
+            <div class="gl-kpi-val mono">
+              {{ activeSummary.goose_max_rss_gib.toFixed(1) }}<span class="gl-kpi-unit"> GiB</span>
+            </div>
+            <div class="gl-kpi-sub mono">
+              vs DuckDB {{ activeSummary.duck_max_rss_gib.toFixed(1) }} GiB
+              <span v-if="activeSummary.duck_max_rss_gib > 0" class="gl-text-teal">
+                (-{{ ((1 - activeSummary.goose_max_rss_gib / activeSummary.duck_max_rss_gib) * 100).toFixed(0) }}%)
+              </span>
+            </div>
           </div>
-          <div class="gm-kpi-sub">
-            <span v-if="activeSummary.duck_failed.length > 0" class="gm-badge-oom">
-              DuckDB OOM: {{ activeSummary.duck_failed.join(', ') }}
-            </span>
-            <span v-else>
-              {{ isZh ? `GooseDB 胜 ${activeSummary.goose_wins} · DuckDB 胜 ${activeSummary.duck_wins}` : `GooseDB ${activeSummary.goose_wins} · DuckDB ${activeSummary.duck_wins}` }}
-            </span>
-          </div>
-        </article>
 
-        <article class="gm-kpi">
-          <div class="gm-kpi-label">{{ isZh ? '全场峰值内存 (Peak RSS)' : 'PEAK MEMORY (RSS)' }}</div>
-          <div class="gm-kpi-val">
-            {{ activeSummary.goose_max_rss_gib.toFixed(1) }}<span class="gm-kpi-unit"> GiB</span>
-          </div>
-          <div class="gm-kpi-sub">
-            vs DuckDB {{ activeSummary.duck_max_rss_gib.toFixed(1) }} GiB
-            <span v-if="activeSummary.duck_max_rss_gib > 0" class="gm-delta-good">
-              (-{{ ((1 - activeSummary.goose_max_rss_gib / activeSummary.duck_max_rss_gib) * 100).toFixed(0) }}%)
-            </span>
-          </div>
-        </article>
-
-        <article class="gm-kpi">
-          <div class="gm-kpi-label">
-            {{
-              hasBaseArm && activeSummary.delta_vs_base_pct != null
-                ? isZh
-                  ? '落盘量 & 重构前后 A/B'
-                  : 'SPILL & REFACTOR A/B'
-                : isZh
-                  ? '全套磁盘落盘量 (Spill)'
-                  : 'TOTAL DISK SPILL'
-            }}
-          </div>
-          <div class="gm-kpi-val">
-            {{ activeSummary.goose_total_spill_gib.toFixed(1) }}<span class="gm-kpi-unit"> GiB</span>
-          </div>
-          <div class="gm-kpi-sub">
-            vs DuckDB {{ activeSummary.duck_total_spill_gib.toFixed(1) }} GiB
-            <template v-if="hasBaseArm && activeSummary.delta_vs_base_pct != null">
-              · <span class="gm-delta-good">{{ fmtPct(activeSummary.delta_vs_base_pct) }} vs {{ currentRun.base_revision }}</span>
-            </template>
-          </div>
-        </article>
-      </section>
-
-      <!-- ClickBench-Style Interactive Scoreboard Bar Race -->
-      <section class="gm-panel">
-        <div class="gm-panel-head">
-          <div>
-            <h2 class="gm-h2">{{ isZh ? '引擎对比排行榜' : 'Engine Leaderboard' }}</h2>
-            <p class="gm-panel-sub">
+          <div class="gl-kpi-cell">
+            <div class="gl-kpi-label">
               {{
-                isZh
-                  ? '按套件与指标即时切换，直观对比总耗时、几何平均、峰值内存与磁盘落盘。'
-                  : 'Switch suite and metric live — compare wall time, geomean ratio, peak RSS, and disk spill.'
+                hasBaseArm && activeSummary.delta_vs_base_pct != null
+                  ? isZh
+                    ? '磁盘落盘 & 重构 A/B'
+                    : 'DISK SPILL & REFACTOR A/B'
+                  : isZh
+                    ? '全套磁盘落盘量 (SPILL)'
+                    : 'TOTAL DISK SPILL'
               }}
-            </p>
+            </div>
+            <div class="gl-kpi-val mono">
+              {{ activeSummary.goose_total_spill_gib.toFixed(1) }}<span class="gl-kpi-unit"> GiB</span>
+            </div>
+            <div class="gl-kpi-sub mono">
+              <span class="gl-led" :class="activeSummary.goose_total_spill_gib > 0 ? 'warn' : 'ok'" />
+              vs {{ activeSummary.duck_total_spill_gib.toFixed(1) }} GiB
+              <template v-if="hasBaseArm && activeSummary.delta_vs_base_pct != null">
+                · <span class="gl-text-teal">{{ fmtPct(activeSummary.delta_vs_base_pct) }} vs {{ currentRun.base_revision }}</span>
+              </template>
+            </div>
           </div>
-          <div class="gm-controls">
-            <div class="gm-seg" role="group" :aria-label="isZh ? '查询套件' : 'Suite'">
-              <button type="button" :class="{ active: selectedSuite === 'all' }" @click="selectedSuite = 'all'">
+        </div>
+      </section>
+
+      <!-- 01 // ENGINE LEADERBOARD (LOW-GLARE MINERAL TINTED-OUTLINE BARS) -->
+      <section class="gl-bm-section">
+        <div class="gl-sec-head">
+          <div>
+            <div class="gl-sec-eyebrow">01 // {{ isZh ? '引擎对比排行榜' : 'ENGINE LEADERBOARD' }}</div>
+            <h2 class="gl-h2">{{ isZh ? '同硬件冷启动多维对比' : 'Cold-Cache Multi-Metric Comparison' }}</h2>
+          </div>
+
+          <div class="gl-sec-controls">
+            <div class="gl-tabs" role="tablist" :aria-label="isZh ? '查询套件' : 'Suite'">
+              <button type="button" role="tab" :class="{ active: selectedSuite === 'all' }" @click="selectedSuite = 'all'">
                 {{ isZh ? '全部 121Q' : 'All 121Q' }}
               </button>
-              <button type="button" :class="{ active: selectedSuite === 'tpch' }" @click="selectedSuite = 'tpch'">
+              <button type="button" role="tab" :class="{ active: selectedSuite === 'tpch' }" @click="selectedSuite = 'tpch'">
                 TPC-H 22Q
               </button>
-              <button type="button" :class="{ active: selectedSuite === 'tpcds' }" @click="selectedSuite = 'tpcds'">
+              <button type="button" role="tab" :class="{ active: selectedSuite === 'tpcds' }" @click="selectedSuite = 'tpcds'">
                 TPC-DS 99Q
               </button>
             </div>
-            <div class="gm-seg" role="group" :aria-label="isZh ? '指标' : 'Metric'">
+
+            <div class="gl-seg" role="group" :aria-label="isZh ? '指标' : 'Metric'">
               <button type="button" :class="{ active: selectedMetric === 'time' }" @click="selectedMetric = 'time'">
                 {{ isZh ? '总耗时' : 'Wall Time' }}
               </button>
@@ -523,182 +631,228 @@ function fmtPct(v: number | null | undefined): string {
                 Spill
               </button>
             </div>
+
+            <div class="gl-seg" role="group" :aria-label="isZh ? '图表填充风格' : 'Chart fill style'">
+              <button type="button" :class="{ active: chartStyle === 'outline' }" @click="chartStyle = 'outline'">
+                {{ isZh ? '半透描边' : 'Tinted Outline' }}
+              </button>
+              <button type="button" :class="{ active: chartStyle === 'matte' }" @click="chartStyle = 'matte'">
+                {{ isZh ? '哑光矿物' : 'Matte Mineral' }}
+              </button>
+            </div>
           </div>
         </div>
 
-        <div class="gm-bars">
-          <div v-for="bar in leaderboardBars" :key="bar.id" class="gm-bar-row">
-            <div class="gm-bar-meta">
-              <div class="gm-bar-name">
-                <span :class="{ 'gm-name-primary': bar.isPrimary }">{{ bar.name }}</span>
-                <span v-if="bar.hasOom" class="gm-badge-oom">OOM: {{ bar.oomList?.join(', ') }}</span>
+        <div class="gl-lb-list">
+          <div v-for="bar in leaderboardBars" :key="bar.id" class="gl-lb-row">
+            <div class="gl-lb-meta">
+              <div class="gl-lb-name mono">
+                <span :class="{ primary: bar.isPrimary }">{{ bar.name }}</span>
+                <span v-if="bar.hasOom" class="gl-badge err">OOM: {{ bar.oomList?.join(', ') }}</span>
               </div>
-              <div class="gm-bar-sub">{{ bar.sub }}</div>
+              <div class="gl-lb-sub">{{ bar.sub }}</div>
             </div>
-            <div class="gm-bar-track">
-              <div
-                class="gm-bar-fill"
-                :class="{ primary: bar.isPrimary, peer: !bar.isPrimary }"
-                :style="{ width: `${bar.pct}%` }"
-              />
+
+            <div class="gl-lb-track">
+              <div class="gl-lb-bar" :class="`tone-${bar.tone}`" :style="{ width: `${bar.pct}%` }" />
             </div>
-            <div class="gm-bar-val">
-              <span class="gm-val-num">{{ bar.display }}</span>
-              <span class="gm-val-badge" :class="{ good: bar.isPrimary, oom: bar.hasOom }">{{ bar.badge }}</span>
+
+            <div class="gl-lb-val mono">
+              <span class="gl-lb-num">{{ bar.display }}</span>
+              <span class="gl-badge" :class="bar.hasOom ? 'err' : bar.isPrimary ? 'accent' : ''">{{ bar.badge }}</span>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- GooseDB Signature 121-Query Speedup Skyline -->
-      <section class="gm-panel">
-        <div class="gm-panel-head">
+      <!-- 02 // 121-QUERY SPEEDUP SKYLINE + RECESSED OLED QUERY INSPECTOR -->
+      <section class="gl-bm-section">
+        <div class="gl-sec-head">
           <div>
-            <h2 class="gm-h2">{{ isZh ? '121 题加速比天际线（悬停或点击查明细）' : '121-Query Speedup Skyline (Hover or Click)' }}</h2>
-            <p class="gm-panel-sub">
-              {{
-                isZh
-                  ? '对数坐标柱状图：橙色向上表示 GooseDB 更快（越高达 42.8×），深灰向下表示 DuckDB 更快，红色标记 DuckDB OOM。'
-                  : 'Log-scale per-query DuckDB / GooseDB ratio: orange bars above 1.0× are GooseDB wins (up to 42.8×), slate bars below are DuckDB wins, crimson marks DuckDB OOM.'
-              }}
-            </p>
+            <div class="gl-sec-eyebrow">02 // {{ isZh ? '逐题加速比频谱' : '121-QUERY SPEEDUP SPECTRUM' }}</div>
+            <h2 class="gl-h2">{{ isZh ? '对数坐标加速比天际线（悬停或点击定位）' : 'Log-Scale Speedup Skyline (Hover or Click)' }}</h2>
           </div>
-          <div v-if="inspectedQuery" class="gm-inspector">
-            <span class="gm-ins-id">{{ inspectedQuery.id }}</span>
-            <span class="gm-ins-item">GooseDB <strong>{{ fmtSec(inspectedQuery.goose_s) }}</strong></span>
-            <span v-if="hasBaseArm && inspectedQuery.base_s != null" class="gm-ins-item">
-              {{ currentRun.base_revision }} <strong>{{ fmtSec(inspectedQuery.base_s) }}</strong>
-              ({{ fmtPct(inspectedQuery.delta_vs_base_pct) }})
+          <div class="gl-sky-legend mono">
+            <span><i class="gl-lg lg-s1" />{{ isZh ? 'GooseDB ≥2×' : 'GooseDB ≥2×' }}</span>
+            <span><i class="gl-lg lg-s3" />{{ isZh ? 'GooseDB 1–2×' : 'GooseDB 1–2×' }}</span>
+            <span><i class="gl-lg lg-s2" />{{ isZh ? 'DuckDB 更快' : 'DuckDB faster' }}</span>
+            <span><i class="gl-lg lg-err" />{{ isZh ? 'DuckDB OOM / GooseDB 稳过' : 'DuckDB OOM / GooseDB OK' }}</span>
+          </div>
+        </div>
+
+        <!-- 20% Hardware Studio: Compact OLED Telemetry Readout Strip -->
+        <div v-if="inspectedQuery" class="gl-oled-strip mono">
+          <div class="gl-oled-ch">
+            <span class="gl-led" :class="inspectedQuery.duck_status !== 'ok' ? 'err' : 'ok'" />
+            <span>CH-02 // {{ inspectedQuery.id }}</span>
+            <span class="gl-oled-suite">{{ inspectedQuery.suite.toUpperCase() }}</span>
+          </div>
+          <div class="gl-oled-metrics">
+            <span>
+              <em>GOOSE</em>
+              <strong>{{ fmtSec(inspectedQuery.goose_s) }}</strong>
             </span>
-            <span class="gm-ins-item">
-              DuckDB
+            <span v-if="hasBaseArm && inspectedQuery.base_s != null">
+              <em>{{ currentRun.base_revision }}</em>
+              <strong>{{ fmtSec(inspectedQuery.base_s) }} ({{ fmtPct(inspectedQuery.delta_vs_base_pct) }})</strong>
+            </span>
+            <span>
+              <em>DUCK</em>
               <strong v-if="inspectedQuery.duck_status === 'ok'">{{ fmtSec(inspectedQuery.duck_s) }}</strong>
-              <strong v-else class="gm-text-oom">OOM</strong>
+              <strong v-else class="is-err">OOM ({{ currentRun.memory_gib }}G)</strong>
             </span>
-            <span class="gm-ins-item">
-              <strong v-if="inspectedQuery.duck_status !== 'ok'" class="gm-text-oom">GooseDB only</strong>
-              <strong v-else :class="(inspectedQuery.speedup_vs_duck ?? 1) >= 1 ? 'gm-delta-good' : ''">
+            <span>
+              <em>RATIO</em>
+              <strong v-if="inspectedQuery.duck_status !== 'ok'" class="is-err">GOOSE ONLY</strong>
+              <strong v-else :class="(inspectedQuery.speedup_vs_duck ?? 1) >= 1 ? 'is-accent' : ''">
                 {{ (inspectedQuery.speedup_vs_duck ?? 1).toFixed(2) }}×
               </strong>
             </span>
-            <span class="gm-ins-item">
-              RSS {{ inspectedQuery.goose_rss_gib ?? '—' }}G / {{ inspectedQuery.duck_rss_gib ?? 'OOM' }}G
+            <span>
+              <em>RSS</em>
+              <strong>
+                {{ inspectedQuery.goose_rss_gib != null ? `${inspectedQuery.goose_rss_gib.toFixed(1)}G` : '—' }} /
+                {{ inspectedQuery.duck_status === 'ok' && inspectedQuery.duck_rss_gib != null ? `${inspectedQuery.duck_rss_gib.toFixed(1)}G` : 'OOM' }}
+              </strong>
+            </span>
+            <span>
+              <em>SPILL</em>
+              <strong>
+                {{ inspectedQuery.goose_spill_gib != null ? `${inspectedQuery.goose_spill_gib.toFixed(1)}G` : '0.0G' }} /
+                {{ inspectedQuery.duck_status === 'ok' && inspectedQuery.duck_spill_gib != null ? `${inspectedQuery.duck_spill_gib.toFixed(1)}G` : '—' }}
+              </strong>
             </span>
           </div>
         </div>
 
-        <div class="gm-skyline-wrap">
+        <!-- Native Low-Glare SVG Spectrum -->
+        <div class="gl-sky-frame">
           <svg
-            :viewBox="`0 0 ${Math.max(skylineQueries.length * 8 + 20, 240)} ${SKY_H}`"
-            class="gm-skyline-svg"
+            :viewBox="`0 0 ${skyViewWidth} ${SKY_H}`"
+            class="gl-sky-svg"
+            :class="{ 'has-hover': hoveredQueryId !== null }"
             preserveAspectRatio="none"
             @mouseleave="hoveredQueryId = null"
           >
-            <!-- Reference gridlines: 1x, 2x, 8x -->
-            <line x1="0" :y1="SKY_BASE_Y" :x2="skylineQueries.length * 8 + 20" :y2="SKY_BASE_Y" class="sky-axis" />
-            <line x1="0" :y1="SKY_BASE_Y - 18" :x2="skylineQueries.length * 8 + 20" :y2="SKY_BASE_Y - 18" class="sky-grid" />
-            <line x1="0" :y1="SKY_BASE_Y - 54" :x2="skylineQueries.length * 8 + 20" :y2="SKY_BASE_Y - 54" class="sky-grid" />
+            <!-- Horizontal 1px hairlines + right-aligned Y-axis monospace labels -->
+            <g v-for="lvl in skyGridLevels" :key="lvl.label">
+              <line
+                :x1="SKY_LEFT"
+                :y1="lvl.y"
+                :x2="skyViewWidth - SKY_RIGHT"
+                :y2="lvl.y"
+                :class="lvl.axis ? 'gl-svg-axis' : 'gl-svg-grid'"
+              />
+              <text :x="SKY_LEFT - 6" :y="lvl.y + 3.5" text-anchor="end" class="gl-svg-ylabel">
+                {{ lvl.label }}
+              </text>
+            </g>
 
+            <!-- Bars: default tinted-outline, hover dims siblings -->
             <g v-for="(q, idx) in skylineQueries" :key="q.id">
               <rect
-                :x="10 + idx * 8"
+                :x="SKY_LEFT + 4 + idx * SKY_STEP"
                 :y="skylineBarGeom(q).y"
                 width="6"
                 :height="skylineBarGeom(q).h"
                 rx="1.5"
-                class="sky-bar"
+                class="gl-sky-bar"
                 :class="[skylineBarGeom(q).cls, { active: inspectedQuery?.id === q.id }]"
                 @mouseenter="hoveredQueryId = q.id"
-                @click="pinnedQueryId = pinnedQueryId === q.id ? null : q.id; searchText = pinnedQueryId ? q.id : ''"
+                @click="
+                  pinnedQueryId = pinnedQueryId === q.id ? null : q.id;
+                  searchText = pinnedQueryId ? q.id : ''
+                "
               />
             </g>
           </svg>
-          <div class="gm-skyline-legend">
-            <span><i class="lg-dot lg-fast" /> {{ isZh ? 'GooseDB ≥2× 更快' : 'GooseDB ≥2× faster' }}</span>
-            <span><i class="lg-dot lg-win" /> {{ isZh ? 'GooseDB 1–2× 更快' : 'GooseDB 1–2× faster' }}</span>
-            <span><i class="lg-dot lg-duck" /> {{ isZh ? 'DuckDB 更快' : 'DuckDB faster' }}</span>
-            <span><i class="lg-dot lg-oom" /> {{ isZh ? 'DuckDB OOM / GooseDB 稳过' : 'DuckDB OOM / GooseDB OK' }}</span>
-          </div>
         </div>
       </section>
 
-      <!-- Full ClickBench-Style Interactive 121-Query Explorer Table -->
-      <section class="gm-panel">
-        <div class="gm-panel-head">
+      <!-- 03 // FULL 121-QUERY SWISS ARCHITECTURAL MATRIX TABLE -->
+      <section class="gl-bm-section">
+        <div class="gl-sec-head">
           <div>
-            <h2 class="gm-h2">
-              {{ isZh ? `逐题明细矩阵（${filteredQueries.length} / ${currentRun.queries.length}）` : `Per-Query Matrix (${filteredQueries.length} / ${currentRun.queries.length})` }}
+            <div class="gl-sec-eyebrow">03 // {{ isZh ? '逐题数据矩阵' : 'PER-QUERY DATA MATRIX' }}</div>
+            <h2 class="gl-h2">
+              {{
+                isZh
+                  ? `全量查询明细（${filteredQueries.length} / ${currentRun.queries.length}）`
+                  : `All Queries (${filteredQueries.length} / ${currentRun.queries.length})`
+              }}
             </h2>
-            <p class="gm-panel-sub">
-              {{ isZh ? '支持按查询名搜索、筛选高亮子集、点击表头排序。' : 'Search by query ID, filter interesting slices, or click any column header to sort.' }}
-            </p>
           </div>
-          <div class="gm-table-tools">
+
+          <div class="gl-table-search-wrap">
             <input
               v-model="searchText"
               type="search"
-              class="gm-search"
-              :placeholder="isZh ? '搜索 Q21, DS72, DS78...' : 'Filter Q21, DS72, DS78...'"
+              class="gl-input mono"
+              :placeholder="isZh ? '筛选 Q21, DS72, DS78...' : 'Filter Q21, DS72, DS78...'"
             />
           </div>
         </div>
 
-        <div class="gm-filter-chips">
-          <button type="button" class="gm-chip" :class="{ active: queryFilter === 'all' }" @click="queryFilter = 'all'">
+        <div class="gl-filter-row">
+          <button type="button" class="gl-pill-btn" :class="{ solid: queryFilter === 'all' }" @click="queryFilter = 'all'">
             {{ isZh ? '全部' : 'All' }} ({{ currentRun.queries.length }})
           </button>
-          <button type="button" class="gm-chip" :class="{ active: queryFilter === 'tpch' }" @click="queryFilter = 'tpch'">
+          <button type="button" class="gl-pill-btn" :class="{ solid: queryFilter === 'tpch' }" @click="queryFilter = 'tpch'">
             TPC-H
           </button>
-          <button type="button" class="gm-chip" :class="{ active: queryFilter === 'tpcds' }" @click="queryFilter = 'tpcds'">
+          <button type="button" class="gl-pill-btn" :class="{ solid: queryFilter === 'tpcds' }" @click="queryFilter = 'tpcds'">
             TPC-DS
           </button>
-          <button type="button" class="gm-chip" :class="{ active: queryFilter === 'fast2x' }" @click="queryFilter = 'fast2x'">
+          <button type="button" class="gl-pill-btn" :class="{ solid: queryFilter === 'fast2x' }" @click="queryFilter = 'fast2x'">
             {{ isZh ? '≥2× 更快' : '≥2× Faster' }}
           </button>
-          <button type="button" class="gm-chip" :class="{ active: queryFilter === 'duck_wins' }" @click="queryFilter = 'duck_wins'">
+          <button type="button" class="gl-pill-btn" :class="{ solid: queryFilter === 'duck_wins' }" @click="queryFilter = 'duck_wins'">
             {{ isZh ? 'DuckDB 更快' : 'DuckDB Wins' }}
           </button>
-          <button type="button" class="gm-chip" :class="{ active: queryFilter === 'oom_spill' }" @click="queryFilter = 'oom_spill'">
+          <button type="button" class="gl-pill-btn" :class="{ solid: queryFilter === 'oom_spill' }" @click="queryFilter = 'oom_spill'">
             {{ isZh ? '含 OOM / 落盘' : 'OOM / Spill' }}
           </button>
           <button
             v-if="hasBaseArm"
             type="button"
-            class="gm-chip"
-            :class="{ active: queryFilter === 'refactor' }"
+            class="gl-pill-btn"
+            :class="{ solid: queryFilter === 'refactor' }"
             @click="queryFilter = 'refactor'"
           >
             {{ isZh ? '重构变动 ≥5%' : 'Refactor Δ ≥5%' }}
           </button>
         </div>
 
-        <div class="gm-table-scroll">
-          <table class="gm-table">
+        <div class="gl-table-scroll">
+          <table class="gl-table mono">
             <thead>
               <tr>
-                <th class="sortable" @click="toggleSort('id')">{{ isZh ? '查询' : 'Query' }}</th>
-                <th class="num sortable" @click="toggleSort('goose_s')">GooseDB ({{ currentRun.goose_revision }})</th>
-                <th v-if="hasBaseArm" class="num sortable" @click="toggleSort('base_s')">
-                  {{ currentRun.base_revision }} (A/B)
+                <th class="sortable" @click="toggleSort('id')">{{ isZh ? '查询' : 'QUERY' }}{{ sortArrow('id') }}</th>
+                <th class="num sortable" @click="toggleSort('goose_s')">
+                  GOOSEDB ({{ currentRun.goose_revision }}){{ sortArrow('goose_s') }}
                 </th>
-                <th class="num sortable" @click="toggleSort('duck_s')">DuckDB {{ currentRun.duckdb_version }}</th>
-                <th class="num sortable" @click="toggleSort('speedup')">{{ isZh ? '加速比' : 'Speedup' }}</th>
-                <th class="num sortable" @click="toggleSort('rss')">Peak RSS (G / D)</th>
-                <th class="num sortable" @click="toggleSort('spill')">Spill (G / D)</th>
+                <th v-if="hasBaseArm" class="num sortable" @click="toggleSort('base_s')">
+                  {{ currentRun.base_revision }} (A/B){{ sortArrow('base_s') }}
+                </th>
+                <th class="num sortable" @click="toggleSort('duck_s')">
+                  DUCKDB {{ currentRun.duckdb_version }}{{ sortArrow('duck_s') }}
+                </th>
+                <th class="num sortable" @click="toggleSort('speedup')">{{ isZh ? '加速比' : 'SPEEDUP' }}{{ sortArrow('speedup') }}</th>
+                <th class="num sortable" @click="toggleSort('rss')">PEAK RSS (G / D){{ sortArrow('rss') }}</th>
+                <th class="num sortable" @click="toggleSort('spill')">SPILL (G / D){{ sortArrow('spill') }}</th>
               </tr>
             </thead>
             <tbody>
               <tr
                 v-for="q in filteredQueries"
                 :key="q.id"
-                :class="{ 'row-oom': q.duck_status !== 'ok', 'row-highlight': pinnedQueryId === q.id }"
+                :class="{ 'row-oom': q.duck_status !== 'ok', 'row-pin': pinnedQueryId === q.id }"
               >
                 <td class="col-id">
                   <span class="qid">{{ q.id }}</span>
                   <span class="qsuite">{{ q.suite.toUpperCase() }}</span>
                 </td>
-                <td class="num col-goose">{{ fmtSec(q.goose_s) }}</td>
+                <td class="num col-strong">{{ fmtSec(q.goose_s) }}</td>
                 <td v-if="hasBaseArm" class="num">
                   <span>{{ fmtSec(q.base_s) }}</span>
                   <span
@@ -711,10 +865,10 @@ function fmtPct(v: number | null | undefined): string {
                 </td>
                 <td class="num">
                   <span v-if="q.duck_status === 'ok'">{{ fmtSec(q.duck_s) }}</span>
-                  <span v-else class="gm-badge-oom">OOM ({{ currentRun.memory_gib }}G)</span>
+                  <span v-else class="gl-badge err">OOM ({{ currentRun.memory_gib }}G)</span>
                 </td>
                 <td class="num">
-                  <span v-if="q.duck_status !== 'ok'" class="gm-badge-oom">∞ (Goose OK)</span>
+                  <span v-if="q.duck_status !== 'ok'" class="gl-badge err">∞ · GOOSE OK</span>
                   <span
                     v-else
                     class="qspeed"
@@ -724,12 +878,13 @@ function fmtPct(v: number | null | undefined): string {
                   </span>
                 </td>
                 <td class="num col-muted">
-                  {{ q.goose_rss_gib != null ? q.goose_rss_gib.toFixed(1) : '—' }}G
-                  /
+                  {{ q.goose_rss_gib != null ? q.goose_rss_gib.toFixed(1) : '—' }}G /
                   {{ q.duck_status === 'ok' && q.duck_rss_gib != null ? `${q.duck_rss_gib.toFixed(1)}G` : 'OOM' }}
                 </td>
                 <td class="num col-muted">
-                  {{ q.goose_spill_gib != null ? q.goose_spill_gib.toFixed(1) : '0.0' }}G
+                  <span :class="(q.goose_spill_gib ?? 0) > 0 ? 'gl-text-amber' : ''">
+                    {{ q.goose_spill_gib != null ? q.goose_spill_gib.toFixed(1) : '0.0' }}G
+                  </span>
                   /
                   {{ q.duck_status === 'ok' && q.duck_spill_gib != null ? `${q.duck_spill_gib.toFixed(1)}G` : '—' }}
                 </td>
@@ -739,38 +894,76 @@ function fmtPct(v: number | null | undefined): string {
         </div>
       </section>
 
-      <!-- Methodology & Conditional Daily Matrix Archival Policy -->
-      <section class="gm-panel gm-method">
-        <button type="button" class="gm-method-toggle" @click="showMethodology = !showMethodology">
-          <span>{{ isZh ? '测试口径、硬件规格与按需每日 m8gd 归档策略' : 'Methodology, Hardware Spec & Conditional Daily m8gd Archive Policy' }}</span>
-          <span class="gm-chevron">{{ showMethodology ? '−' : '+' }}</span>
-        </button>
+      <!-- 04 // METHODOLOGY & RECESSED OLED REPRODUCE BAY (20% HARDWARE LAYER) -->
+      <section class="gl-bm-section">
+        <div class="gl-sec-head">
+          <div>
+            <div class="gl-sec-eyebrow">04 // {{ isZh ? '测试口径与复现终端' : 'METHODOLOGY & REPRODUCE BAY' }}</div>
+            <h2 class="gl-h2">{{ isZh ? '硬件规范、冷启动协议与按需归档策略' : 'Hardware Protocol & Conditional m8gd Archive' }}</h2>
+          </div>
+        </div>
 
-        <div v-if="showMethodology" class="gm-method-body">
-          <div class="gm-method-grid">
-            <div>
-              <h3>{{ isZh ? '当前选中运行的硬件与协议' : 'Selected Run Hardware & Protocol' }}</h3>
-              <ul>
-                <li><strong>{{ isZh ? '实例规格' : 'Instance' }}:</strong> {{ currentRun.hardware.cloud }} <code>{{ currentRun.hardware.instance_type }}</code> ({{ currentRun.hardware.vcpus }} vCPU {{ currentRun.hardware.cpu }}, {{ currentRun.hardware.ram_gib }} GiB RAM, {{ currentRun.hardware.storage }})</li>
-                <li><strong>{{ isZh ? '资源上限' : 'Limits' }}:</strong> <code>--threads {{ currentRun.threads }} --memory-gib {{ currentRun.memory_gib }}</code></li>
-                <li><strong>{{ isZh ? '冷读协议' : 'Cold-cache protocol' }}:</strong> {{ currentRun.cold_cache_protocol }}</li>
-                <li><strong>{{ isZh ? '引擎版本' : 'Engines' }}:</strong> GooseDB <code>{{ currentRun.goose_commit }}</code> vs DuckDB <code>{{ currentRun.duckdb_version }}</code></li>
-              </ul>
+        <div class="gl-method-split">
+          <!-- Left: 1px Swiss Specification Table -->
+          <div class="gl-spec-col">
+            <table class="gl-spec-tbl">
+              <tbody>
+                <tr>
+                  <th>{{ isZh ? '实例规格' : 'Instance' }}</th>
+                  <td class="mono">
+                    {{ currentRun.hardware.cloud }} {{ currentRun.hardware.instance_type }} · {{ currentRun.hardware.vcpus }} vCPU
+                    {{ currentRun.hardware.cpu }} · {{ currentRun.hardware.ram_gib }} GiB · {{ currentRun.hardware.storage }}
+                  </td>
+                </tr>
+                <tr>
+                  <th>{{ isZh ? '资源上限' : 'Limits' }}</th>
+                  <td class="mono">--threads {{ currentRun.threads }} --memory-gib {{ currentRun.memory_gib }}</td>
+                </tr>
+                <tr>
+                  <th>{{ isZh ? '冷读协议' : 'Cold Protocol' }}</th>
+                  <td>{{ currentRun.cold_cache_protocol }}</td>
+                </tr>
+                <tr>
+                  <th>{{ isZh ? '引擎版本' : 'Engines' }}</th>
+                  <td class="mono">GooseDB {{ currentRun.goose_commit.slice(0, 12) }} vs DuckDB {{ currentRun.duckdb_version }}</td>
+                </tr>
+                <tr>
+                  <th>{{ isZh ? '按需每日档位' : 'Daily Policy' }}</th>
+                  <td class="mono">
+                    <div v-for="t in triggerPolicy.tiers" :key="t.id">
+                      <strong>{{ t.id }}</strong> · {{ t.instance_type }} (SF{{ t.scale_factor }}, {{ t.cadence }})
+                    </div>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <!-- Right: Canonical Oxide / TE Recessed OLED Hardware Bay (hw-bay) -->
+          <div class="hw-bay">
+            <div class="hw-bay-head">
+              <span class="hw-bay-title">
+                <span class="gl-led ok" />
+                CH-03 // REPRODUCE &amp; ARCHIVE BAY
+              </span>
+              <div class="hw-bay-tabs">
+                <button type="button" :class="{ active: activeBayTab === 'diff' }" @click="activeBayTab = 'diff'">DIFF GATE</button>
+                <button type="button" :class="{ active: activeBayTab === 'import' }" @click="activeBayTab = 'import'">ARCHIVE</button>
+                <button type="button" :class="{ active: activeBayTab === 'cold' }" @click="activeBayTab = 'cold'">COLD RUN</button>
+              </div>
             </div>
-            <div>
-              <h3>{{ isZh ? '按需每日 m8gd 归档触发策略（零空跑开销）' : 'Conditional Daily m8gd Trigger Policy (Zero No-Op Spend)' }}</h3>
-              <ul>
-                <li v-for="t in triggerPolicy.tiers" :key="t.id">
-                  <code>{{ t.id }}</code> — <strong>{{ t.instance_type }}</strong> (SF{{ t.scale_factor }}, {{ t.cadence }})
-                </li>
-              </ul>
-              <pre class="gm-code"><code># Check if HEAD touched perf-relevant crates since last archive:
-python3 scripts/bench/m8gd_matrix_archive.py --check-diff --exit-code
 
-# Archive a completed cloud run directly into this page:
-python3 scripts/bench/m8gd_matrix_archive.py \
-  --import-ab SF1000-tpch.json SF1000-tpcds.json \
-  --run-id sf1000-m8gd8xl-&lt;sha&gt; --date YYYY-MM-DD</code></pre>
+            <pre class="hw-bay-body"><code>{{ activeBayText }}</code></pre>
+
+            <div class="hw-bay-foot">
+              <div class="hw-bay-telemetry">
+                <span>CAP <strong>{{ currentRun.memory_gib }} GiB</strong></span>
+                <span>MINCORE <strong>0 B</strong></span>
+                <span>POLICY <strong>DIFF-GATED</strong></span>
+              </div>
+              <button type="button" class="hw-copy-btn" @click="copyBayCommand">
+                {{ copiedBay ? (isZh ? '已复制 ✓' : 'COPIED ✓') : isZh ? '复制命令' : 'COPY CMD' }}
+              </button>
             </div>
           </div>
         </div>
@@ -780,780 +973,1256 @@ python3 scripts/bench/m8gd_matrix_archive.py \
 </template>
 
 <style scoped>
-.gm-page {
+/* ============================================================================
+   GeeseLabs Design System v1.0 — Benchmark Matrix Page
+   70% Swiss Engineering Grid · 20% Hardware Terminal · 10% Brand Restraint
+   Zero ad-hoc hex colors · Zero nested cards · ≥ 12px readable floor
+   ============================================================================ */
+
+.gl-bm-page {
   min-height: 100vh;
-  background: var(--bg);
-  color: var(--ink);
-  padding-bottom: 4rem;
+  background: var(--gl-bg);
+  color: var(--gl-ink-1);
+  font-family: var(--gl-font-sans);
+  font-size: 15px;
+  line-height: 1.6;
+  padding-bottom: 72px;
+  -webkit-font-smoothing: antialiased;
 }
 
-.gm-container {
-  max-width: 1240px;
+.mono {
+  font-family: var(--gl-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.gl-bm-container {
+  max-width: 1180px;
   margin: 0 auto;
-  padding: 0 1.5rem;
+  padding: 0 28px;
 }
 
-.gm-hero {
-  border-bottom: 1px solid var(--border);
-  padding: 2.5rem 0 2rem;
-}
-
-.gm-hero-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 1rem;
-  flex-wrap: wrap;
-  margin-bottom: 0.9rem;
-}
-
-.gm-eyebrow {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.5rem;
-  font-family: var(--font-mono);
-  font-size: 0.72rem;
-  font-weight: 600;
-  letter-spacing: 0.08em;
-  color: var(--beak);
-  text-transform: uppercase;
-}
-
-.gm-dot {
+/* Micro-LED & Badges */
+.gl-led {
   width: 7px;
   height: 7px;
-  border-radius: 999px;
-  background: var(--beak);
-  box-shadow: 0 0 10px var(--beak);
-}
-
-.gm-back-link {
-  font-family: var(--font-mono);
-  font-size: 0.78rem;
-  color: var(--ink-2);
-  text-decoration: none;
-}
-
-.gm-back-link:hover {
-  color: var(--beak);
-}
-
-.gm-title {
-  margin: 0 0 0.6rem;
-  font-size: clamp(1.9rem, 3.4vw, 2.75rem);
-  font-weight: 800;
-  line-height: 1.12;
-  color: var(--ink);
-}
-
-.gm-lead {
-  margin: 0 0 1.5rem;
-  max-width: 760px;
-  font-size: 0.98rem;
-  line-height: 1.6;
-  color: var(--ink-2);
-}
-
-.gm-machine-strip {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
-  gap: 0.85rem;
-}
-
-.gm-machine-card {
-  text-align: left;
-  padding: 0.95rem 1.05rem;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  cursor: pointer;
-  transition: border-color 140ms ease, transform 140ms ease, background-color 140ms ease;
-}
-
-.gm-machine-card:hover:not(.gm-machine-slot) {
-  border-color: var(--beak);
-  transform: translateY(-1px);
-}
-
-.gm-machine-card.active {
-  border-color: var(--beak);
-  box-shadow: inset 0 0 0 1px var(--beak);
-  background: linear-gradient(135deg, var(--beak-muted), var(--surface) 60%);
-}
-
-.gm-machine-slot {
-  opacity: 0.68;
-  border-style: dashed;
-  cursor: default;
-}
-
-.gm-mc-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  margin-bottom: 0.35rem;
-}
-
-.gm-mc-scale {
-  font-family: var(--font-mono);
-  font-size: 0.72rem;
-  font-weight: 700;
-  padding: 0.14rem 0.45rem;
-  border-radius: 4px;
-  background: var(--beak-muted);
-  color: var(--beak);
-}
-
-.gm-mc-scale-muted {
-  background: var(--surface-subtle, rgba(148, 163, 184, 0.14));
-  color: var(--ink-2);
-}
-
-.gm-mc-speedup {
-  font-family: var(--font-mono);
-  font-size: 1.05rem;
-  font-weight: 800;
-  color: var(--ink);
-}
-
-.gm-mc-tag {
-  font-family: var(--font-mono);
-  font-size: 0.68rem;
-  color: var(--ink-2);
-}
-
-.gm-mc-hw {
-  font-weight: 700;
-  font-size: 0.95rem;
-  color: var(--ink);
-  margin-bottom: 0.2rem;
-}
-
-.gm-mc-spec {
-  font-family: var(--font-mono);
-  font-size: 0.73rem;
-  color: var(--ink-2);
-}
-
-.gm-main {
-  padding-top: 1.4rem;
-  display: flex;
-  flex-direction: column;
-  gap: 1.25rem;
-}
-
-.gm-ribbon {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.75rem;
-}
-
-.gm-ribbon-left,
-.gm-ribbon-runs {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.45rem;
-}
-
-.gm-ribbon-label {
-  font-family: var(--font-mono);
-  font-size: 0.75rem;
-  color: var(--ink-2);
-}
-
-.gm-pill {
-  font-family: var(--font-mono);
-  font-size: 0.74rem;
-  padding: 0.22rem 0.55rem;
-  border: 1px solid var(--border);
-  border-radius: 5px;
-  background: var(--surface);
-  color: var(--ink-2);
-  text-decoration: none;
-}
-
-.gm-pill-accent {
-  border-color: var(--beak);
-  color: var(--beak);
-  font-weight: 700;
-}
-
-.gm-pill-link:hover {
-  border-color: var(--beak);
-  color: var(--beak);
-}
-
-.gm-run-chip {
-  font-family: var(--font-mono);
-  font-size: 0.73rem;
-  padding: 0.22rem 0.55rem;
-  border: 1px solid var(--border);
-  border-radius: 5px;
-  background: var(--surface);
-  color: var(--ink-2);
-  cursor: pointer;
-}
-
-.gm-run-chip.active {
-  background: var(--beak);
-  border-color: var(--beak);
-  color: #0b0f17;
-  font-weight: 700;
-}
-
-.gm-kpis {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 0.9rem;
-}
-
-.gm-kpi {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  padding: 1rem 1.15rem;
-}
-
-.gm-kpi-accent {
-  border-color: var(--beak);
-  background: linear-gradient(160deg, var(--beak-muted), var(--surface) 58%);
-}
-
-.gm-kpi-label {
-  font-family: var(--font-mono);
-  font-size: 0.69rem;
-  font-weight: 600;
-  letter-spacing: 0.06em;
-  color: var(--ink-2);
-  text-transform: uppercase;
-  margin-bottom: 0.45rem;
-}
-
-.gm-kpi-val {
-  font-family: var(--font-mono);
-  font-size: 1.95rem;
-  font-weight: 800;
-  line-height: 1.1;
-  color: var(--ink);
-  margin-bottom: 0.35rem;
-}
-
-.gm-kpi-denom,
-.gm-kpi-unit {
-  font-size: 1rem;
-  font-weight: 600;
-  color: var(--ink-2);
-}
-
-.gm-kpi-sub {
-  font-family: var(--font-mono);
-  font-size: 0.75rem;
-  color: var(--ink-2);
-}
-
-.gm-delta-good {
-  color: var(--ok, #22c55e);
-  font-weight: 700;
-}
-
-.gm-text-oom {
-  color: var(--err, #ef4444);
-}
-
-.gm-badge-oom {
+  border-radius: var(--gl-radius-pill);
   display: inline-block;
-  font-family: var(--font-mono);
-  font-size: 0.7rem;
-  font-weight: 700;
-  padding: 0.1rem 0.42rem;
-  border-radius: 4px;
-  background: rgba(239, 68, 68, 0.14);
-  color: var(--err, #f87171);
-  border: 1px solid rgba(239, 68, 68, 0.35);
+  flex-shrink: 0;
 }
 
-.gm-panel {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  padding: 1.2rem 1.3rem;
+.gl-led.ok {
+  background: var(--gl-led-ok);
+  box-shadow: 0 0 6px var(--gl-led-ok);
 }
 
-.gm-panel-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 1rem;
-  flex-wrap: wrap;
-  margin-bottom: 1rem;
+.gl-led.warn {
+  background: var(--gl-led-warn);
+  box-shadow: 0 0 6px var(--gl-led-warn);
 }
 
-.gm-h2 {
-  margin: 0 0 0.25rem;
-  font-size: 1.12rem;
-  font-weight: 700;
-  color: var(--ink);
-  border: 0;
-  padding: 0;
+.gl-led.err {
+  background: var(--gl-err);
 }
 
-.gm-panel-sub {
-  margin: 0;
-  font-size: 0.84rem;
-  color: var(--ink-2);
-}
-
-.gm-controls {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.5rem;
-}
-
-.gm-seg {
+.gl-badge {
   display: inline-flex;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  overflow: hidden;
-  background: var(--bg);
-}
-
-.gm-seg button {
-  border: 0;
-  background: transparent;
-  color: var(--ink-2);
-  font-family: var(--font-mono);
-  font-size: 0.75rem;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: var(--gl-radius-sm);
+  font-family: var(--gl-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
   font-weight: 600;
-  padding: 0.38rem 0.7rem;
-  cursor: pointer;
-}
-
-.gm-seg button.active {
-  background: var(--beak);
-  color: #0b0f17;
-}
-
-.gm-bars {
-  display: flex;
-  flex-direction: column;
-  gap: 0.85rem;
-}
-
-.gm-bar-row {
-  display: grid;
-  grid-template-columns: minmax(190px, 240px) 1fr minmax(140px, 185px);
-  align-items: center;
-  gap: 1rem;
-}
-
-.gm-bar-name {
-  display: flex;
-  align-items: center;
-  gap: 0.45rem;
-  flex-wrap: wrap;
-  font-family: var(--font-mono);
-  font-size: 0.86rem;
-  font-weight: 700;
-}
-
-.gm-name-primary {
-  color: var(--beak);
-}
-
-.gm-bar-sub {
-  font-size: 0.74rem;
-  color: var(--ink-2);
-  margin-top: 0.12rem;
-}
-
-.gm-bar-track {
-  height: 22px;
-  border-radius: 5px;
-  background: var(--bg);
-  border: 1px solid var(--border);
-  overflow: hidden;
-  padding: 2px;
-}
-
-.gm-bar-fill {
-  height: 100%;
-  border-radius: 3px;
-  transition: width 220ms ease;
-}
-
-.gm-bar-fill.primary {
-  background: linear-gradient(90deg, #ff5c00, #ff8533);
-}
-
-.gm-bar-fill.peer {
-  background: var(--chart-peer, #64748b);
-}
-
-.gm-bar-val {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 0.5rem;
-  font-family: var(--font-mono);
-}
-
-.gm-val-num {
-  font-size: 0.92rem;
-  font-weight: 700;
-}
-
-.gm-val-badge {
-  font-size: 0.72rem;
-  padding: 0.14rem 0.42rem;
-  border-radius: 4px;
-  border: 1px solid var(--border);
-  color: var(--ink-2);
-}
-
-.gm-val-badge.good {
-  border-color: var(--beak);
-  background: var(--beak-muted);
-  color: var(--beak);
-  font-weight: 700;
-}
-
-.gm-val-badge.oom {
-  border-color: rgba(239, 68, 68, 0.4);
-  color: var(--err, #f87171);
-}
-
-/* Skyline */
-.gm-inspector {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.65rem;
-  padding: 0.42rem 0.75rem;
-  border-radius: 6px;
-  border: 1px solid var(--border);
-  background: var(--bg);
-  font-family: var(--font-mono);
-  font-size: 0.76rem;
-}
-
-.gm-ins-id {
-  font-weight: 800;
-  color: var(--beak);
-}
-
-.gm-skyline-wrap {
-  width: 100%;
-}
-
-.gm-skyline-svg {
-  width: 100%;
-  height: 162px;
-  display: block;
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-}
-
-.sky-axis {
-  stroke: var(--border-strong, #64748b);
-  stroke-width: 1;
-}
-
-.sky-grid {
-  stroke: var(--grid-line);
-  stroke-dasharray: 3 3;
-}
-
-.sky-bar {
-  cursor: pointer;
-  opacity: 0.86;
-  transition: opacity 100ms ease;
-}
-
-.sky-bar:hover,
-.sky-bar.active {
-  opacity: 1;
-  stroke: var(--ink);
-  stroke-width: 0.8;
-}
-
-.bar-fast {
-  fill: #ff5c00;
-}
-
-.bar-win {
-  fill: #f97316;
-}
-
-.bar-duck {
-  fill: #64748b;
-}
-
-.bar-oom {
-  fill: #ef4444;
-}
-
-.gm-skyline-legend {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 1rem;
-  margin-top: 0.55rem;
-  font-family: var(--font-mono);
-  font-size: 0.73rem;
-  color: var(--ink-2);
-}
-
-.lg-dot {
-  display: inline-block;
-  width: 9px;
-  height: 9px;
-  border-radius: 2px;
-  margin-right: 0.35rem;
-  vertical-align: -1px;
-}
-
-.lg-fast { background: #ff5c00; }
-.lg-win { background: #f97316; }
-.lg-duck { background: #64748b; }
-.lg-oom { background: #ef4444; }
-
-/* Table */
-.gm-search {
-  font-family: var(--font-mono);
-  font-size: 0.8rem;
-  padding: 0.42rem 0.75rem;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--bg);
-  color: var(--ink);
-  min-width: 210px;
-}
-
-.gm-search:focus {
-  outline: none;
-  border-color: var(--beak);
-}
-
-.gm-filter-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.45rem;
-  margin-bottom: 0.9rem;
-}
-
-.gm-chip {
-  font-family: var(--font-mono);
-  font-size: 0.74rem;
-  padding: 0.25rem 0.62rem;
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  background: var(--bg);
-  color: var(--ink-2);
-  cursor: pointer;
-}
-
-.gm-chip.active {
-  background: var(--beak-muted);
-  border-color: var(--beak);
-  color: var(--beak);
-  font-weight: 700;
-}
-
-.gm-table-scroll {
-  overflow-x: auto;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-}
-
-.gm-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-family: var(--font-mono);
-  font-size: 0.8rem;
-  margin: 0;
-}
-
-.gm-table th,
-.gm-table td {
-  padding: 0.5rem 0.75rem;
-  border-bottom: 1px solid var(--border);
+  background: var(--gl-surface-subtle);
+  color: var(--gl-ink-2);
+  text-decoration: none;
   white-space: nowrap;
 }
 
-.gm-table thead th {
-  background: var(--bg);
-  color: var(--ink-2);
-  font-size: 0.72rem;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  text-align: left;
+.gl-badge.accent {
+  background: var(--gl-accent-soft);
+  color: var(--gl-accent-text);
 }
 
-.gm-table th.num,
-.gm-table td.num {
+.gl-badge.err {
+  background: var(--gl-err-soft);
+  color: var(--gl-err);
+}
+
+.gl-badge.link {
+  border: 1px solid var(--gl-rule);
+  background: transparent;
+  color: var(--gl-ink-1);
+  transition: border-color 120ms var(--gl-ease-swiss), color 120ms var(--gl-ease-swiss);
+}
+
+.gl-badge.link:hover {
+  border-color: var(--gl-accent);
+  color: var(--gl-accent-text);
+}
+
+/* Swiss Pill Buttons */
+.gl-pill-btn {
+  height: 32px;
+  padding: 0 13px;
+  border-radius: var(--gl-radius-pill);
+  border: 1px solid var(--gl-rule);
+  background: transparent;
+  color: var(--gl-ink-1);
+  font-family: var(--gl-font-sans);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  text-decoration: none;
+  white-space: nowrap;
+  transition: border-color 120ms var(--gl-ease-swiss), background-color 120ms var(--gl-ease-swiss), color 120ms var(--gl-ease-swiss);
+}
+
+.gl-pill-btn:hover {
+  border-color: var(--gl-ink-1);
+}
+
+.gl-pill-btn.solid {
+  background: var(--gl-ink-1);
+  border-color: var(--gl-ink-1);
+  color: var(--gl-bg);
+}
+
+.gl-pill-btn:focus-visible,
+.gl-bm-hw-cell:focus-visible,
+.gl-tabs button:focus-visible,
+.gl-seg button:focus-visible,
+.hw-bay-tabs button:focus-visible,
+.hw-copy-btn:focus-visible {
+  outline: 2px solid var(--gl-accent);
+  outline-offset: 2px;
+}
+
+/* ============================================================================
+   HERO (00)
+   ============================================================================ */
+.gl-bm-hero {
+  border-bottom: 1px solid var(--gl-rule);
+  padding: 28px 0 0;
+}
+
+.gl-bm-topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 20px;
+  border-bottom: 1px solid var(--gl-rule);
+}
+
+.gl-bm-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--gl-ink-1);
+}
+
+.gl-bm-unit {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding-left: 10px;
+  border-left: 1px solid var(--gl-rule);
+  font-family: var(--gl-font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--gl-ink-2);
+}
+
+.gl-bm-hero-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 24px;
+  padding: 32px 0 28px;
+}
+
+.gl-bm-h1 {
+  margin: 0 0 12px;
+  font-size: clamp(32px, 5vw, 54px);
+  font-weight: 700;
+  letter-spacing: -0.04em;
+  line-height: 1.04;
+  color: var(--gl-ink-1);
+}
+
+.gl-bm-lead {
+  margin: 0;
+  max-width: 720px;
+  font-size: 15.5px;
+  line-height: 1.62;
+  color: var(--gl-ink-2);
+}
+
+.gl-bm-hero-stamps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+  padding-bottom: 4px;
+}
+
+.gl-stamp {
+  display: inline-block;
+  font-family: var(--gl-font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  padding: 4px 10px;
+  border: 2px solid var(--gl-ink-1);
+  background: var(--gl-surface);
+  color: var(--gl-ink-1);
+  box-shadow: 2px 2px 0 var(--gl-ink-1);
+  transform: rotate(-2.5deg);
+}
+
+.gl-stamp.accent {
+  background: var(--gl-accent);
+  color: var(--gl-oled-ink);
+  border-color: var(--gl-ink-1);
+  transform: rotate(2deg);
+}
+
+/* Hardware & Scale Hairline Strip */
+.gl-bm-hw-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  border-top: 1px solid var(--gl-rule);
+}
+
+.gl-bm-hw-cell {
+  position: relative;
+  text-align: left;
+  padding: 16px 20px 18px;
+  background: transparent;
+  border: 0;
+  border-right: 1px solid var(--gl-rule);
+  color: var(--gl-ink-1);
+  cursor: pointer;
+  transition: background-color 120ms var(--gl-ease-swiss);
+}
+
+.gl-bm-hw-cell:last-child {
+  border-right: 0;
+}
+
+.gl-bm-hw-cell:hover:not(.is-slot) {
+  background: var(--gl-surface-subtle);
+}
+
+.gl-bm-hw-cell.active {
+  background: var(--gl-surface);
+}
+
+/* 2px Brand Orange laser accent strictly on active hardware seam */
+.gl-bm-hw-cell.active::before {
+  content: '';
+  position: absolute;
+  top: -1px;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: var(--gl-brand-orange);
+}
+
+.gl-bm-hw-cell.is-slot {
+  opacity: 0.65;
+  cursor: default;
+}
+
+.gl-hw-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 6px;
+}
+
+.gl-hw-scale {
+  font-family: var(--gl-font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--gl-accent-text);
+  letter-spacing: 0.04em;
+}
+
+.gl-hw-scale.muted {
+  color: var(--gl-ink-3);
+}
+
+.gl-hw-ratio {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--gl-ink-1);
+}
+
+.gl-hw-tag {
+  font-size: 11px;
+  color: var(--gl-ink-3);
+  letter-spacing: 0.06em;
+}
+
+.gl-hw-name {
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  margin-bottom: 2px;
+}
+
+.gl-hw-spec {
+  font-size: 12px;
+  color: var(--gl-ink-2);
+}
+
+/* ============================================================================
+   MAIN SECTIONS (1px Architectural Horizontal Dividers — Zero Nested Cards)
+   ============================================================================ */
+.gl-bm-main {
+  display: flex;
+  flex-direction: column;
+}
+
+.gl-bm-section {
+  padding: 36px 0;
+  border-bottom: 1px solid var(--gl-rule);
+}
+
+.gl-bm-section:last-child {
+  border-bottom: 0;
+}
+
+.gl-bm-meta-sec {
+  padding-top: 24px;
+}
+
+.gl-bm-meta-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 20px;
+}
+
+.gl-bm-meta-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.gl-bm-run-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.gl-silkscreen {
+  font-family: var(--gl-font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--gl-ink-3);
+}
+
+/* 4-Column Swiss Metric Strip */
+.gl-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  border-top: 1px solid var(--gl-rule);
+  border-bottom: 1px solid var(--gl-rule);
+}
+
+.gl-kpi-cell {
+  padding: 20px 20px 18px;
+  border-right: 1px solid var(--gl-rule);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.gl-kpi-cell:first-child {
+  padding-left: 0;
+}
+
+.gl-kpi-cell:last-child {
+  border-right: 0;
+  padding-right: 0;
+}
+
+.gl-kpi-label {
+  font-family: var(--gl-font-mono);
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--gl-ink-3);
+}
+
+.gl-kpi-val {
+  font-size: 30px;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  line-height: 1.08;
+  color: var(--gl-ink-1);
+}
+
+.gl-kpi-val.accent {
+  color: var(--gl-accent-text);
+}
+
+.gl-kpi-unit {
+  font-size: 16px;
+  font-weight: 500;
+  color: var(--gl-ink-2);
+}
+
+.gl-kpi-sub {
+  font-size: 12.5px;
+  color: var(--gl-ink-2);
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.gl-text-teal {
+  color: var(--gl-teal);
+  font-weight: 600;
+}
+
+.gl-text-amber {
+  color: var(--gl-amber);
+  font-weight: 600;
+}
+
+/* Section Headers & Controls */
+.gl-sec-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-end;
+  gap: 16px;
+  margin-bottom: 22px;
+}
+
+.gl-sec-eyebrow {
+  font-family: var(--gl-font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--gl-accent-text);
+  margin-bottom: 4px;
+}
+
+.gl-h2 {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  font-size: clamp(20px, 2.4vw, 26px);
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  line-height: 1.18;
+  color: var(--gl-ink-1);
+}
+
+.gl-sec-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+
+/* Underline Tabs (Primary View Switch — 2px bottom accent rule) */
+.gl-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 16px;
+  border-bottom: 1px solid var(--gl-rule);
+}
+
+.gl-tabs button {
+  position: relative;
+  border: 0;
+  background: transparent;
+  padding: 6px 2px 8px;
+  font-family: var(--gl-font-mono);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--gl-ink-2);
+  cursor: pointer;
+  transition: color 120ms var(--gl-ease-swiss);
+}
+
+.gl-tabs button:hover {
+  color: var(--gl-ink-1);
+}
+
+.gl-tabs button.active {
+  color: var(--gl-ink-1);
+  font-weight: 700;
+}
+
+.gl-tabs button.active::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  background: var(--gl-accent);
+}
+
+/* Segmented Control (Swiss Mini) */
+.gl-seg {
+  display: inline-flex;
+  background: var(--gl-surface-subtle);
+  border: 1px solid var(--gl-rule);
+  border-radius: var(--gl-radius-sm);
+  padding: 2px;
+  gap: 2px;
+}
+
+.gl-seg button {
+  height: 28px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--gl-ink-2);
+  font-family: var(--gl-font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 120ms var(--gl-ease-swiss), color 120ms var(--gl-ease-swiss);
+}
+
+.gl-seg button:hover {
+  color: var(--gl-ink-1);
+}
+
+.gl-seg button.active {
+  background: var(--gl-surface);
+  color: var(--gl-ink-1);
+  box-shadow: inset 0 0 0 1px var(--gl-rule);
+}
+
+/* ============================================================================
+   01 // LEADERBOARD BARS (TINTED OUTLINE DEFAULT / MATTE MINERAL TOGGLE)
+   ============================================================================ */
+.gl-lb-list {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--gl-rule);
+}
+
+.gl-lb-row {
+  display: grid;
+  grid-template-columns: minmax(210px, 260px) minmax(0, 1fr) minmax(165px, 210px);
+  align-items: center;
+  gap: 18px;
+  padding: 14px 0;
+  border-bottom: 1px solid var(--gl-rule);
+}
+
+.gl-lb-name {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--gl-ink-1);
+}
+
+.gl-lb-name .primary {
+  color: var(--gl-accent-text);
+}
+
+.gl-lb-sub {
+  font-size: 12.5px;
+  color: var(--gl-ink-2);
+  margin-top: 2px;
+}
+
+.gl-lb-track {
+  height: 28px;
+  display: flex;
+  align-items: center;
+  background: var(--gl-surface-subtle);
+  border-radius: var(--gl-radius-sm);
+  padding: 3px;
+}
+
+.gl-lb-bar {
+  height: 100%;
+  border-radius: 3px;
+  transition: width 480ms var(--gl-ease-swiss);
+}
+
+/* Default: Low-glare Tinted Outline (12-14% soft fill + 1.5px mineral stroke) */
+.gl-lb-bar.tone-s1 {
+  background: var(--gl-accent-soft);
+  border: 1.5px solid var(--gl-viz-1);
+}
+
+.gl-lb-bar.tone-s2 {
+  background: var(--gl-viz-2-soft);
+  border: 1.5px solid var(--gl-viz-2);
+}
+
+.gl-lb-bar.tone-s3 {
+  background: var(--gl-teal-soft);
+  border: 1.5px solid var(--gl-viz-3);
+}
+
+.gl-lb-bar.tone-s4 {
+  background: var(--gl-amber-soft);
+  border: 1.5px solid var(--gl-viz-4);
+}
+
+/* Alternate: Matte Mineral */
+.is-matte .gl-lb-bar.tone-s1 {
+  background: var(--gl-viz-1);
+  opacity: 0.86;
+}
+
+.is-matte .gl-lb-bar.tone-s2 {
+  background: var(--gl-viz-2);
+  opacity: 0.72;
+}
+
+.is-matte .gl-lb-bar.tone-s3 {
+  background: var(--gl-viz-3);
+  opacity: 0.84;
+}
+
+.is-matte .gl-lb-bar.tone-s4 {
+  background: var(--gl-viz-4);
+  opacity: 0.86;
+}
+
+.gl-lb-val {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.gl-lb-num {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--gl-ink-1);
+}
+
+/* ============================================================================
+   02 // SPEEDUP SKYLINE + COMPACT OLED TELEMETRY STRIP
+   ============================================================================ */
+.gl-sky-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  font-size: 12px;
+  color: var(--gl-ink-2);
+}
+
+.gl-lg {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  margin-right: 6px;
+  vertical-align: -1px;
+}
+
+.gl-lg.lg-s1 {
+  background: var(--gl-accent-soft);
+  border: 1.5px solid var(--gl-viz-1);
+}
+
+.gl-lg.lg-s3 {
+  background: var(--gl-teal-soft);
+  border: 1.5px solid var(--gl-viz-3);
+}
+
+.gl-lg.lg-s2 {
+  background: var(--gl-viz-2-soft);
+  border: 1.5px solid var(--gl-viz-2);
+}
+
+.gl-lg.lg-err {
+  background: var(--gl-err-soft);
+  border: 1.5px solid var(--gl-err);
+}
+
+.is-matte .gl-lg.lg-s1 { background: var(--gl-viz-1); }
+.is-matte .gl-lg.lg-s3 { background: var(--gl-viz-3); }
+.is-matte .gl-lg.lg-s2 { background: var(--gl-viz-2); }
+.is-matte .gl-lg.lg-err { background: var(--gl-err); }
+
+/* Recessed OLED Strip (20% Hardware Layer) */
+.gl-oled-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 20px;
+  padding: 10px 14px;
+  background: var(--gl-oled-bg);
+  color: var(--gl-oled-ink);
+  border: 1px solid var(--gl-oled-rule);
+  border-radius: var(--gl-radius-md);
+  margin-bottom: 14px;
+  font-size: 12px;
+}
+
+.gl-oled-ch {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.gl-oled-suite {
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: var(--gl-oled-deck);
+  border: 1px solid var(--gl-oled-rule);
+  color: var(--gl-oled-muted);
+  font-size: 11px;
+}
+
+.gl-oled-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+}
+
+.gl-oled-metrics em {
+  font-style: normal;
+  color: var(--gl-oled-muted);
+  margin-right: 5px;
+  font-size: 11px;
+  letter-spacing: 0.05em;
+}
+
+.gl-oled-metrics strong {
+  font-weight: 700;
+  color: var(--gl-oled-ink);
+}
+
+.gl-oled-metrics strong.is-accent {
+  color: var(--gl-viz-1);
+}
+
+.gl-oled-metrics strong.is-err {
+  color: var(--gl-led-err);
+}
+
+.gl-sky-frame {
+  width: 100%;
+  background: var(--gl-surface);
+  border-top: 1px solid var(--gl-rule);
+  border-bottom: 1px solid var(--gl-rule);
+  padding: 8px 0;
+}
+
+.gl-sky-svg {
+  width: 100%;
+  height: 186px;
+  display: block;
+}
+
+.gl-svg-axis {
+  stroke: var(--gl-rule-strong);
+  stroke-width: 1;
+}
+
+.gl-svg-grid {
+  stroke: var(--gl-rule);
+  stroke-width: 1;
+}
+
+.gl-svg-ylabel {
+  fill: var(--gl-ink-3);
+  font-family: var(--gl-font-mono);
+  font-size: 10.5px;
+}
+
+.gl-sky-bar {
+  cursor: pointer;
+  stroke-width: 1.2;
+  transition: opacity 100ms var(--gl-ease-swiss), stroke-width 100ms var(--gl-ease-swiss);
+}
+
+.gl-sky-svg.has-hover .gl-sky-bar {
+  opacity: 0.36;
+}
+
+.gl-sky-svg.has-hover .gl-sky-bar.active,
+.gl-sky-bar:hover {
+  opacity: 1 !important;
+  stroke-width: 1.8;
+}
+
+/* Default Tinted Outline fills */
+.bar-fast {
+  fill: var(--gl-accent-soft);
+  stroke: var(--gl-viz-1);
+}
+
+.bar-win {
+  fill: var(--gl-teal-soft);
+  stroke: var(--gl-viz-3);
+}
+
+.bar-duck {
+  fill: var(--gl-viz-2-soft);
+  stroke: var(--gl-viz-2);
+}
+
+.bar-oom {
+  fill: var(--gl-err-soft);
+  stroke: var(--gl-err);
+}
+
+/* Matte Mineral fills */
+.is-matte .bar-fast {
+  fill: var(--gl-viz-1);
+  stroke: var(--gl-viz-1);
+  fill-opacity: 0.84;
+}
+
+.is-matte .bar-win {
+  fill: var(--gl-viz-3);
+  stroke: var(--gl-viz-3);
+  fill-opacity: 0.8;
+}
+
+.is-matte .bar-duck {
+  fill: var(--gl-viz-2);
+  stroke: var(--gl-viz-2);
+  fill-opacity: 0.68;
+}
+
+.is-matte .bar-oom {
+  fill: var(--gl-err);
+  stroke: var(--gl-err);
+  fill-opacity: 0.82;
+}
+
+/* ============================================================================
+   03 // SWISS ARCHITECTURAL MATRIX TABLE
+   ============================================================================ */
+.gl-input {
+  height: 32px;
+  min-width: 220px;
+  padding: 0 11px;
+  border: 1px solid var(--gl-rule);
+  border-radius: var(--gl-radius-sm);
+  background: var(--gl-surface-subtle);
+  color: var(--gl-ink-1);
+  font-size: 12.5px;
+  transition: border-color 120ms var(--gl-ease-swiss), background-color 120ms var(--gl-ease-swiss);
+}
+
+.gl-input:focus {
+  outline: none;
+  border-color: var(--gl-ink-1);
+  background: var(--gl-surface);
+}
+
+.gl-filter-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 18px;
+}
+
+.gl-table-scroll {
+  overflow-x: auto;
+  max-width: 100%;
+}
+
+.gl-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+  margin: 0;
+}
+
+.gl-table thead th {
+  position: sticky;
+  top: 0;
+  background: var(--gl-bg);
+  color: var(--gl-ink-2);
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  text-align: left;
+  padding: 10px 12px;
+  border-bottom: 1.5px solid var(--gl-rule-strong);
+  white-space: nowrap;
+}
+
+.gl-table td {
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--gl-rule);
+  color: var(--gl-ink-2);
+  white-space: nowrap;
+}
+
+.gl-table th.num,
+.gl-table td.num {
   text-align: right;
 }
 
-.gm-table th.sortable {
+.gl-table th.sortable {
   cursor: pointer;
   user-select: none;
+  transition: color 120ms var(--gl-ease-swiss);
 }
 
-.gm-table th.sortable:hover {
-  color: var(--beak);
+.gl-table th.sortable:hover {
+  color: var(--gl-accent-text);
 }
 
-.gm-table tbody tr:hover {
-  background: var(--beak-muted);
+.gl-table tbody tr {
+  transition: background-color 90ms var(--gl-ease-swiss);
 }
 
-.gm-table tbody tr.row-oom {
-  background: rgba(239, 68, 68, 0.07);
+.gl-table tbody tr:hover {
+  background: var(--gl-surface-subtle);
 }
 
-.gm-table tbody tr.row-highlight {
-  outline: 1px solid var(--beak);
+.gl-table tbody tr.row-oom {
+  background: var(--gl-err-soft);
+}
+
+.gl-table tbody tr.row-oom td:first-child {
+  box-shadow: inset 2px 0 0 var(--gl-err);
+}
+
+.gl-table tbody tr.row-pin td:first-child {
+  box-shadow: inset 2px 0 0 var(--gl-accent);
 }
 
 .col-id {
   display: flex;
   align-items: center;
-  gap: 0.45rem;
+  gap: 8px;
 }
 
 .qid {
   font-weight: 700;
-  color: var(--ink);
+  color: var(--gl-ink-1);
 }
 
 .qsuite {
-  font-size: 0.65rem;
-  padding: 0.08rem 0.34rem;
+  font-size: 11px;
+  padding: 1px 6px;
   border-radius: 3px;
-  background: var(--bg);
-  border: 1px solid var(--border);
-  color: var(--ink-2);
+  background: var(--gl-surface-subtle);
+  color: var(--gl-ink-3);
+  letter-spacing: 0.04em;
 }
 
-.col-goose {
+.col-strong {
   font-weight: 700;
-  color: var(--ink);
+  color: var(--gl-ink-1);
 }
 
 .col-muted {
-  color: var(--ink-2);
+  color: var(--gl-ink-2);
 }
 
 .qdelta {
-  margin-left: 0.35rem;
-  font-size: 0.72rem;
-  color: var(--ink-2);
+  margin-left: 6px;
+  font-size: 12px;
+  color: var(--gl-ink-3);
 }
 
 .qdelta.good {
-  color: var(--ok, #22c55e);
-  font-weight: 700;
+  color: var(--gl-teal);
+  font-weight: 600;
 }
 
 .qdelta.warn {
-  color: var(--warn, #f59e0b);
-  font-weight: 700;
+  color: var(--gl-amber);
+  font-weight: 600;
 }
 
 .qspeed {
   font-weight: 700;
-  padding: 0.1rem 0.4rem;
-  border-radius: 4px;
+  padding: 2px 7px;
+  border-radius: var(--gl-radius-sm);
 }
 
 .qspeed.fast {
-  background: var(--beak-muted);
-  color: var(--beak);
+  background: var(--gl-accent-soft);
+  color: var(--gl-accent-text);
 }
 
 .qspeed.win {
-  color: var(--ok, #22c55e);
+  color: var(--gl-teal);
 }
 
 .qspeed.lose {
-  color: var(--ink-2);
+  color: var(--gl-ink-2);
 }
 
-/* Methodology */
-.gm-method {
-  padding: 0;
-  overflow: hidden;
+/* ============================================================================
+   04 // METHODOLOGY & RECESSED OLED HARDWARE BAY (hw-bay)
+   ============================================================================ */
+.gl-method-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
+  gap: 28px;
+  align-items: start;
 }
 
-.gm-method-toggle {
+.gl-spec-tbl {
   width: 100%;
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 1rem 1.3rem;
-  border: 0;
-  background: transparent;
-  color: var(--ink);
-  font-weight: 700;
-  font-size: 0.95rem;
-  cursor: pointer;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.gl-spec-tbl th,
+.gl-spec-tbl td {
+  padding: 10px 12px 10px 0;
+  border-bottom: 1px solid var(--gl-rule);
+  vertical-align: top;
   text-align: left;
 }
 
-.gm-chevron {
-  font-family: var(--font-mono);
-  font-size: 1.2rem;
-  color: var(--beak);
+.gl-spec-tbl tr:first-child th,
+.gl-spec-tbl tr:first-child td {
+  border-top: 1px solid var(--gl-rule);
 }
 
-.gm-method-body {
-  padding: 0 1.3rem 1.3rem;
-  border-top: 1px solid var(--border);
+.gl-spec-tbl th {
+  width: 128px;
+  font-family: var(--gl-font-mono);
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--gl-ink-3);
 }
 
-.gm-method-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
-  gap: 1.4rem;
-  padding-top: 1rem;
-  font-size: 0.85rem;
-  color: var(--ink-2);
+.gl-spec-tbl td {
+  color: var(--gl-ink-2);
+  line-height: 1.55;
 }
 
-.gm-method-grid h3 {
-  margin: 0 0 0.5rem;
-  font-size: 0.92rem;
-  color: var(--ink);
+/* Canonical Oxide / TE Recessed OLED Terminal Bay */
+.hw-bay {
+  background: var(--gl-oled-bg);
+  color: var(--gl-oled-ink);
+  border: 1px solid var(--gl-oled-rule);
+  border-radius: var(--gl-radius-md);
+  overflow: hidden;
+  font-family: var(--gl-font-mono);
+  font-variant-numeric: tabular-nums;
 }
 
-.gm-method-grid ul {
-  margin: 0 0 0.75rem;
-  padding-left: 1.1rem;
-  line-height: 1.65;
+.hw-bay-head {
+  padding: 8px 14px;
+  background: var(--gl-oled-deck);
+  border-bottom: 1px solid var(--gl-oled-rule);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
 }
 
-.gm-code {
+.hw-bay-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: var(--gl-oled-muted);
+}
+
+.hw-bay-tabs {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.hw-bay-tabs button {
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--gl-oled-rule);
+  border-radius: 3px;
+  background: transparent;
+  color: var(--gl-oled-muted);
+  font-family: var(--gl-font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+  transition: border-color 120ms var(--gl-ease-swiss), color 120ms var(--gl-ease-swiss), background-color 120ms var(--gl-ease-swiss);
+}
+
+.hw-bay-tabs button:hover {
+  color: var(--gl-oled-ink);
+}
+
+.hw-bay-tabs button.active {
+  background: var(--gl-accent);
+  border-color: var(--gl-accent);
+  color: var(--gl-oled-ink);
+}
+
+.hw-bay-body {
   margin: 0;
-  padding: 0.75rem 0.9rem;
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  font-family: var(--font-mono);
-  font-size: 0.75rem;
+  padding: 16px;
+  font-family: var(--gl-font-mono);
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--gl-oled-ink);
   overflow-x: auto;
-  color: var(--ink);
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
-@media (max-width: 720px) {
-  .gm-bar-row {
-    grid-template-columns: 1fr;
-    gap: 0.35rem;
+.hw-bay-foot {
+  padding: 9px 14px;
+  background: var(--gl-oled-foot);
+  border-top: 1px solid var(--gl-oled-rule);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.hw-bay-telemetry {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  font-size: 11.5px;
+  color: var(--gl-oled-muted);
+}
+
+.hw-bay-telemetry strong {
+  color: var(--gl-oled-ink);
+  margin-left: 4px;
+}
+
+.hw-copy-btn {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 3px;
+  border: 1px solid var(--gl-oled-rule);
+  background: var(--gl-oled-deck);
+  color: var(--gl-oled-ink);
+  font-family: var(--gl-font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  cursor: pointer;
+  transition: border-color 120ms var(--gl-ease-swiss);
+}
+
+.hw-copy-btn:hover {
+  border-color: var(--gl-accent);
+}
+
+/* ============================================================================
+   RESPONSIVE & REDUCED MOTION
+   ============================================================================ */
+@media (max-width: 960px) {
+  .gl-kpi-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .gm-bar-val {
+  .gl-kpi-cell:nth-child(2n) {
+    border-right: 0;
+    padding-right: 0;
+  }
+  .gl-kpi-cell:nth-child(odd) {
+    padding-left: 0;
+  }
+  .gl-kpi-cell:nth-child(n + 3) {
+    border-top: 1px solid var(--gl-rule);
+  }
+  .gl-method-split {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 760px) {
+  .gl-bm-container {
+    padding: 0 16px;
+  }
+  .gl-bm-hero-grid {
+    grid-template-columns: 1fr;
+    gap: 16px;
+  }
+  .gl-bm-hw-cell {
+    border-right: 0;
+    border-bottom: 1px solid var(--gl-rule);
+  }
+  .gl-bm-hw-cell:last-child {
+    border-bottom: 0;
+  }
+  .gl-lb-row {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+  .gl-lb-val {
     justify-content: flex-start;
+  }
+  .gl-input {
+    width: 100%;
+    min-width: 0;
+  }
+}
+
+@media (max-width: 520px) {
+  .gl-bm-hero-stamps {
+    display: none;
+  }
+  .gl-kpi-strip {
+    grid-template-columns: 1fr;
+  }
+  .gl-kpi-cell {
+    border-right: 0;
+    padding: 14px 0;
+  }
+  .gl-kpi-cell + .gl-kpi-cell {
+    border-top: 1px solid var(--gl-rule);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .gl-lb-bar,
+  .gl-sky-bar,
+  .gl-pill-btn,
+  .gl-bm-hw-cell,
+  .gl-seg button,
+  .gl-tabs button,
+  .gl-table tbody tr {
+    transition-duration: 0.01ms !important;
   }
 }
 </style>
