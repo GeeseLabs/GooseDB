@@ -39,6 +39,9 @@ const visiblePosts = computed(() => {
   return props.posts.filter((p) => p.tags.includes(activeTag.value!))
 })
 
+const featuredPost = computed(() => (!activeTag.value && visiblePosts.value.length > 0 ? visiblePosts.value[0] : null))
+const archivePosts = computed(() => (featuredPost.value ? visiblePosts.value.slice(1) : visiblePosts.value))
+
 function tagLabel(id: string): string {
   const info = ALLOWED_TAGS[id]
   return info ? (isZh.value ? info.zh : info.en) : id
@@ -111,32 +114,71 @@ const tagsPageHref = computed(() => withBase(isZh.value ? '/zh/blog/tags' : '/bl
       {{ isZh ? '暂无符合条件的文章。' : 'No posts match the selected tag.' }}
     </div>
 
-    <ol v-else class="blog-cards">
-      <li v-for="post in visiblePosts" :key="post.url" class="card blog-card">
-        <div class="blog-card-meta">
-          <time :datetime="post.date" class="blog-date">{{ post.date }}</time>
-          <template v-if="post.readingTime">
-            <span class="blog-meta-sep" aria-hidden="true">·</span>
-            <span class="blog-reading-time">{{ post.readingTime }}</span>
+    <template v-else>
+      <article v-if="featuredPost" class="blog-featured-card">
+        <div class="blog-featured-meta">
+          <span class="blog-featured-kicker">{{ isZh ? '精选长文' : 'FEATURED' }}</span>
+          <span aria-hidden="true">·</span>
+          <time :datetime="featuredPost.date" class="blog-date">{{ featuredPost.date }}</time>
+          <template v-if="featuredPost.readingTime">
+            <span aria-hidden="true">·</span>
+            <span>{{ featuredPost.readingTime }}</span>
           </template>
-          <template v-if="!post.hideAuthor && post.author.length">
-            <span class="blog-meta-sep" aria-hidden="true">·</span>
-            <span class="blog-authors">{{ authorNames(post.author) }}</span>
+          <template v-if="!featuredPost.hideAuthor && featuredPost.author.length">
+            <span aria-hidden="true">·</span>
+            <span>{{ authorNames(featuredPost.author) }}</span>
           </template>
-          <a v-if="post.translation" :href="withBase(post.translation)" class="blog-card-translation">
+          <a
+            v-if="featuredPost.translation"
+            :href="withBase(featuredPost.translation)"
+            class="blog-card-translation"
+          >
             {{ isZh ? 'EN' : '中文' }}
           </a>
         </div>
-        <h2 class="blog-card-title">
-          <a :href="withBase(post.url)">{{ post.title }}</a>
+        <h2 class="blog-featured-title">
+          <a :href="withBase(featuredPost.url)">{{ featuredPost.title }}</a>
         </h2>
-        <p class="blog-card-summary">{{ post.summary }}</p>
-        <div v-if="post.tags.length" class="blog-tags">
-          <a v-for="tag in post.tags" :key="tag" :href="tagHref(tag)" class="blog-tag-chip">
-            #{{ tagLabel(tag) }}
+        <p class="blog-featured-summary">{{ featuredPost.summary }}</p>
+        <div class="blog-featured-foot">
+          <a :href="withBase(featuredPost.url)" class="inline-link">
+            {{ isZh ? '阅读全文 →' : 'Read engineering post →' }}
           </a>
+          <div v-if="featuredPost.tags.length" class="blog-tags">
+            <a
+              v-for="tag in featuredPost.tags"
+              :key="tag"
+              :href="tagHref(tag)"
+              class="blog-tag-chip"
+            >
+              #{{ tagLabel(tag) }}
+            </a>
+          </div>
         </div>
-      </li>
-    </ol>
+      </article>
+
+      <ol v-if="archivePosts.length" class="blog-archive-list">
+        <li v-for="post in archivePosts" :key="post.url" class="blog-archive-row">
+          <div class="blog-archive-date-col">
+            <time :datetime="post.date" class="blog-date">{{ post.date }}</time>
+            <span v-if="post.readingTime" class="blog-reading-sub">{{ post.readingTime }}</span>
+          </div>
+          <div class="blog-archive-main">
+            <h2 class="blog-archive-title">
+              <a :href="withBase(post.url)">{{ post.title }}</a>
+              <a v-if="post.translation" :href="withBase(post.translation)" class="blog-card-translation">
+                {{ isZh ? 'EN' : '中文' }}
+              </a>
+            </h2>
+            <p class="blog-archive-summary">{{ post.summary }}</p>
+          </div>
+          <div v-if="post.tags.length" class="blog-archive-tags">
+            <a v-for="tag in post.tags.slice(0, 2)" :key="tag" :href="tagHref(tag)" class="blog-tag-chip">
+              {{ tagLabel(tag) }}
+            </a>
+          </div>
+        </li>
+      </ol>
+    </template>
   </div>
 </template>
