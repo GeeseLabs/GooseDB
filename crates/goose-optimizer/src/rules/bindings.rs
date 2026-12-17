@@ -288,6 +288,7 @@ fn canonical_expr(e: &Expr, s: &Schema) -> Option<Expr> {
     let e = positional_key(e, s, 0)?;
     transform_expr_up_opt(e, &mut |mut e| match &mut e {
         Expr::Literal(v) if is_repr_sensitive(v) => None,
+        Expr::ScalarFunction { func, .. } if !func.is_deterministic() => None,
         Expr::Alias { expr, .. } => Some(Transformed::yes(expr.take())),
         _ => Some(Transformed::no(e)),
     })
