@@ -920,22 +920,26 @@ impl Optimizer {
                 return Ok((plan, current_id, next_iter, true));
             }
             if pre_narrow_changed {
-                let (next, probe_changed, _, halted) = self.apply_rules(
-                    plan,
-                    &mut current_id,
-                    NARROW_FOLLOWUP_PROBE,
-                    OptimizerStage::Main,
-                    (next_iter, checks),
-                    stats,
-                    memo,
-                    observe,
-                )?;
-                plan = next;
-                next_iter += 1;
-                if halted {
-                    return Ok((plan, current_id, next_iter, true));
+                let mut need_main = self.skipped_rule.is_some();
+                if !need_main {
+                    let (next, probe_changed, _, halted) = self.apply_rules(
+                        plan,
+                        &mut current_id,
+                        NARROW_FOLLOWUP_PROBE,
+                        OptimizerStage::Main,
+                        (next_iter, checks),
+                        stats,
+                        memo,
+                        observe,
+                    )?;
+                    plan = next;
+                    next_iter += 1;
+                    if halted {
+                        return Ok((plan, current_id, next_iter, true));
+                    }
+                    need_main = probe_changed;
                 }
-                if probe_changed {
+                if need_main {
                     let (next, _, iter_after, halted) = self.run_main_fixpoint(
                         plan,
                         &mut current_id,
@@ -1181,7 +1185,8 @@ impl Optimizer {
                     return Ok((plan, true));
                 }
                 let layout_structural = cte_changed || narrow_changed || eager_changed;
-                let mut need_post_main = layout_structural;
+                let mut need_post_main =
+                    layout_structural || (narrow_prune_changed && self.skipped_rule.is_some());
                 let mut probe_changed = false;
                 if !need_post_main && narrow_prune_changed {
                     let (next, changed, _, halted) = self.apply_rules(

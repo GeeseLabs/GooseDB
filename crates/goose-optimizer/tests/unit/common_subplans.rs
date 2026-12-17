@@ -185,3 +185,79 @@ fn shares_repeated_aggregates_over_ssa_cte_refs() {
         "each CteRef site must retain distinct SSA ColumnIds"
     );
 }
+
+#[test]
+fn skips_non_deterministic_scalar_functions_over_cte_refs() {
+    use goose_ir::AggFunc;
+    use goose_ir::CteDef;
+    use goose_ir::Expr;
+    use goose_ir::ScalarFunc;
+    use goose_ir::col_ref;
+    use goose_ir::next_column_id;
+
+    let t_k = next_column_id();
+    let t_v = next_column_id();
+    let base_schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, false).with_id(t_k),
+        Field::new("v", DataType::Int64, false).with_id(t_v),
+    ]);
+    let def_plan = LogicalPlan::TableScan(TableScanSpec::new("t", base_schema));
+
+    let mk_branch = || {
+        let rk = next_column_id();
+        let rv = next_column_id();
+        let ref_schema = Schema::new(vec![
+            Field::new("k", DataType::Int64, false).with_id(rk),
+            Field::new("v", DataType::Int64, false).with_id(rv),
+        ]);
+        let volatile_arg = Expr::ScalarFunction {
+            func: ScalarFunc::SamplePriority,
+            args: vec![col_ref(ref_schema.field(1))],
+            data_type: DataType::Int64,
+        };
+        let agg_expr = Expr::Aggregate {
+            func: AggFunc::Sum,
+            args: vec![volatile_arg],
+            distinct: false,
+            filter: None,
+            order_by: vec![],
+            data_type: DataType::Int64,
+        };
+        let out_schema = Schema::new(vec![
+            Field::new("k", DataType::Int64, false).with_id(next_column_id()),
+            Field::new("s", DataType::Int64, true).with_id(next_column_id()),
+        ]);
+        LogicalPlan::Aggregate {
+            input: Box::new(LogicalPlan::CteRef {
+                id: 1,
+                schema: ref_schema.clone(),
+            }),
+            group_exprs: vec![col_ref(ref_schema.field(0))],
+            grouping_sets: vec![],
+            aggr_exprs: vec![agg_expr],
+            default_groups: vec![],
+            schema: out_schema,
+        }
+    };
+
+    let b1 = mk_branch();
+    let b2 = mk_branch();
+    let union_schema = b1.schema();
+    let plan = LogicalPlan::WithCtes {
+        ctes: vec![CteDef {
+            id: 1,
+            materialized: false,
+            plan: def_plan,
+        }],
+        body: Box::new(LogicalPlan::Union {
+            inputs: vec![b1, b2],
+            schema: union_schema,
+        }),
+    };
+
+    let (_, changed) = CommonSubplans.optimize(plan).unwrap();
+    assert!(
+        !changed,
+        "repeated aggregates containing non-deterministic scalar functions must not be shared"
+    );
+}
