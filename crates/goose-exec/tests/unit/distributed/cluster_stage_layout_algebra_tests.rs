@@ -215,11 +215,11 @@ proptest! {
         }).collect();
         let mut plan=fragment(&case,inputs);
         let mut repairs=vec![];
-        layouts.check_fragment(&mut plan,case.workers,&state,&mut |_,_,p|{repairs.push(p); Ok(())}).unwrap();
+        layouts.check_fragment(&mut plan,case.workers,&state,&mut |_,_,p,_|{repairs.push(p); Ok(())}).unwrap();
         if case.workers==1 {prop_assert!(repairs.is_empty());}
         let first=plan.display_tree();
         layouts.reject=true;
-        layouts.check_fragment(&mut plan,case.workers,&state,&mut |_,_,_| panic!("repeated repair")).unwrap();
+        layouts.check_fragment(&mut plan,case.workers,&state,&mut |_,_,_,_| panic!("repeated repair")).unwrap();
         prop_assert_eq!(first,plan.display_tree());
     }
 
@@ -239,7 +239,7 @@ proptest! {
         register(&layouts,&state,1001,schema,&right,case.workers);
         let mut union=P::Union {inputs:vec![source(1000,schema),source(1001,schema)],schema:schema.clone()};
         let mut repaired=Vec::new();
-        let actual=layouts.check_fragment(&mut union,case.workers,&state,&mut |p,id,part|{
+        let actual=layouts.check_fragment(&mut union,case.workers,&state,&mut |p,id,part,_|{
             let P::ExchangeSource{exchange_id,..}=p else {panic!("expected branch repair")};
             repaired.push((*exchange_id,id,part)); Ok(())
         }).unwrap();
@@ -276,7 +276,7 @@ proptest! {
                 register(&layouts,&state,1000,left,&matching,case.workers);
                 register(&layouts,&state,1001,right,&matching,case.workers);
                 let p=join(source(1000,left),source(1001,right),&keys,kind,false);
-                let check=|mut p:P| layouts.check_fragment(&mut p,case.workers,&state,&mut |_,_,_|panic!("debug dispatched"));
+                let check=|mut p:P| layouts.check_fragment(&mut p,case.workers,&state,&mut |_,_,_,_|panic!("debug dispatched"));
                 prop_assert!(check(p.clone()).is_ok());
                 if keys.len()>1 && case.workers>1 {
                     let mut wrong=positions.clone();

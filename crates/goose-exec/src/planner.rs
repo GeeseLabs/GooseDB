@@ -19,6 +19,8 @@ mod order;
 mod physical;
 pub(crate) mod prune;
 pub use display::ScanPruning;
+pub(crate) use join::can_partition_uncorrelated_mark_in;
+pub(crate) use join::distribution_keys;
 pub(crate) use join::is_unfiltered_membership;
 pub(crate) use join::swap_build_side;
 pub use physical::PhysicalCteDef;

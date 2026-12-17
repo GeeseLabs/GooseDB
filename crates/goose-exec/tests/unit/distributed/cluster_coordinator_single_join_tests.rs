@@ -175,7 +175,7 @@ fn exposed_single_after_graph_compilation_is_examined_and_repaired() {
         };
         // Start at the prepared fragment, after the compiler's gather pass.
         let err = layouts
-            .check_fragment(&mut plan, 4, local.state, &mut |_, _, _| {
+            .check_fragment(&mut plan, 4, local.state, &mut |_, _, _, _| {
                 panic!("debug dispatched")
             })
             .unwrap_err();
@@ -183,11 +183,16 @@ fn exposed_single_after_graph_compilation_is_examined_and_repaired() {
         layouts.reject = false;
         let mut repairs = 0;
         layouts
-            .check_fragment(&mut plan, 4, local.state, &mut |p, id, part| {
-                repairs += 1;
-                local.dispatch(p, Some((id, part, false)), None)?;
-                Ok(())
-            })
+            .check_fragment(
+                &mut plan,
+                4,
+                local.state,
+                &mut |p, id, part, track_null_key| {
+                    repairs += 1;
+                    local.dispatch(p, Some((id, part, track_null_key)), None)?;
+                    Ok(())
+                },
+            )
             .unwrap();
         assert!(repairs > 0);
         assert_eq!(

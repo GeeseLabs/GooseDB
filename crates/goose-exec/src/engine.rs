@@ -739,6 +739,7 @@ fn execute_subquery_join(
         right,
         join_type,
         on,
+        null_equals_null,
         filter,
         schema,
         ..
@@ -791,9 +792,12 @@ fn execute_subquery_join(
             },
         ));
     }
-    let global_facts = (*join_type == JoinType::LeftMarkIn
-        && on.len() == 1
-        && crate::planner::is_unfiltered_membership(filter.as_ref()))
+    let global_facts = crate::planner::can_partition_uncorrelated_mark_in(
+        *join_type,
+        on,
+        filter.as_ref(),
+        null_equals_null,
+    )
     .then(|| match right.as_ref() {
         PhysicalPlan::ExchangeSource { exchange_id, .. } => {
             ctx.exchange_membership_facts.get(exchange_id).copied()

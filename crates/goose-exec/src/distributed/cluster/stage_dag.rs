@@ -1037,16 +1037,19 @@ impl StageDag {
         let mut collect = |plan: &PhysicalPlan| {
             plan.visit(&mut |node| {
                 if let PhysicalPlan::HashJoin {
-                    join_type: goose_ir::JoinType::LeftMarkIn,
+                    join_type,
                     on,
                     filter,
                     null_equals_null,
                     right,
                     ..
                 } = node
-                    && on.len() == 1
-                    && crate::planner::is_unfiltered_membership(filter.as_ref())
-                    && null_equals_null.iter().all(|&flag| !flag)
+                    && crate::planner::can_partition_uncorrelated_mark_in(
+                        *join_type,
+                        on,
+                        filter.as_ref(),
+                        null_equals_null,
+                    )
                     && let PhysicalPlan::ExchangeSource { exchange_id, .. } = right.as_ref()
                 {
                     tracked_exchanges.push(*exchange_id);
@@ -1090,9 +1093,12 @@ impl StageDag {
             &|_, _| true,
             &|mut stage, _| {
                 crate::planner::build_side::prepare(&mut stage.plan, state.catalog);
-                layouts.check_fragment(&mut stage.plan, workers, state, &mut |p, id, part| {
-                    run(p, id, part, false)
-                })?;
+                layouts.check_fragment(
+                    &mut stage.plan,
+                    workers,
+                    state,
+                    &mut |p, id, part, track_null_key| run(p, id, part, track_null_key),
+                )?;
                 layouts.publish(stage.exchange, &stage.partitioning, &stage.plan);
                 run(
                     &stage.plan,
@@ -1104,8 +1110,8 @@ impl StageDag {
             },
             &|| {},
         )?;
-        layouts.check_fragment(plan, workers, state, &mut |p, id, part| {
-            run(p, id, part, false)
+        layouts.check_fragment(plan, workers, state, &mut |p, id, part, track_null_key| {
+            run(p, id, part, track_null_key)
         })?;
         Ok(())
     }

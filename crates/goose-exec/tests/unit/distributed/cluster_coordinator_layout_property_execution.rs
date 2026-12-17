@@ -104,7 +104,7 @@ fn observed(
         .resolve(&mut plan, local.workers, layouts, &exchange)
         .unwrap();
     let delivered = layouts
-        .check_fragment(&mut plan, local.workers, local.state, &mut |_, _, _| {
+        .check_fragment(&mut plan, local.workers, local.state, &mut |_, _, _, _| {
             panic!("resolved fragment still needs repair")
         })
         .unwrap();

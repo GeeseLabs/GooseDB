@@ -785,7 +785,7 @@ pub(crate) fn is_unfiltered_membership(filter: Option<&Expr>) -> bool {
     )
 }
 
-pub(super) fn can_partition_uncorrelated_mark_in(
+pub(crate) fn can_partition_uncorrelated_mark_in(
     join_type: JoinType,
     on: &[(Expr, Expr)],
     filter: Option<&Expr>,
@@ -801,7 +801,7 @@ pub(super) fn can_partition_uncorrelated_mark_in(
 /// correlation domain so all values in the same binding meet on one worker; an
 /// uncorrelated single-key membership without a residual filter can partition on the
 /// membership key itself and share globally reduced empty/NULL facts across workers.
-pub(super) fn distribution_keys<'a>(
+pub(crate) fn distribution_keys<'a>(
     join_type: JoinType,
     on: &'a [(Expr, Expr)],
     filter: Option<&Expr>,

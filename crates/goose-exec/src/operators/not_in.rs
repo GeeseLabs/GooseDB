@@ -69,14 +69,12 @@ impl Membership {
         right_profile: ExecutionProfileNode,
         global_facts: Option<subquery_join::MembershipFacts>,
     ) -> exn::Result<Self, ExecError> {
-        let state = if let Some(facts) = global_facts {
-            if facts.right_is_empty {
-                State::Empty
-            } else if facts.right_has_null {
-                State::ContainsNull
-            } else if batch.num_rows == 0 {
-                State::NonEmptyNoKeys
-            } else {
+        let state = match global_facts {
+            Some(facts) if facts.right_is_empty => State::Empty,
+            Some(facts) if facts.right_has_null => State::ContainsNull,
+            Some(_) if batch.num_rows == 0 => State::NonEmptyNoKeys,
+            None if batch.num_rows == 0 => State::Empty,
+            _ => {
                 let column = batch.column(member_slot);
                 let mut decode = MemoryReservation::new(memory_pool.clone(), "NOT IN build keys");
                 if !matches!(column, Vector::Flat(_)) {
@@ -98,30 +96,6 @@ impl Membership {
                     )?;
                     State::Keys(Box::new((index, charge)))
                 }
-            }
-        } else if batch.num_rows == 0 {
-            State::Empty
-        } else {
-            let column = batch.column(member_slot);
-            let mut decode = MemoryReservation::new(memory_pool.clone(), "NOT IN build keys");
-            if !matches!(column, Vector::Flat(_)) {
-                decode.try_grow(column.decoded_bytes())?;
-            }
-            let key = column.to_flat();
-            if key.nulls().is_some_and(|valid| !valid.all_set())
-                || key.data_type() == DataType::Null
-            {
-                State::ContainsNull
-            } else {
-                let (index, charge) = subquery_join::reserved_lookup(
-                    vec![key],
-                    batch.num_rows,
-                    num_drivers,
-                    memory_pool,
-                    Some(&mut decode),
-                    fast_paths,
-                )?;
-                State::Keys(Box::new((index, charge)))
             }
         };
         Ok(Self {
