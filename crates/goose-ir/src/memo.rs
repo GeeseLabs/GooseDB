@@ -783,7 +783,7 @@ pub fn physical_expr_eq(a: &Expr, b: &Expr) -> bool {
 }
 
 #[stacksafe]
-fn physical_expr_hash<H: Hasher>(e: &Expr, state: &mut H) {
+pub fn physical_expr_hash<H: Hasher>(e: &Expr, state: &mut H) {
     use Expr::*;
     std::mem::discriminant(e).hash(state);
     match e {

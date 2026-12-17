@@ -289,6 +289,26 @@ impl Cost {
             ..Self::default()
         }
     }
+    pub(super) const fn from_components(
+        exchange_bytes: u64,
+        work_bytes: u64,
+        state_bytes: u64,
+    ) -> Self {
+        Self {
+            exchange_bytes,
+            work_bytes,
+            state_bytes,
+        }
+    }
+    pub(super) const fn exchange_bytes(self) -> u64 {
+        self.exchange_bytes
+    }
+    pub(super) const fn work_bytes(self) -> u64 {
+        self.work_bytes
+    }
+    pub(super) const fn state_bytes(self) -> u64 {
+        self.state_bytes
+    }
 }
 
 pub struct PlanSizer<'a> {
