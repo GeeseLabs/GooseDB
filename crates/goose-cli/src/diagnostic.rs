@@ -20,13 +20,24 @@ use annotate_snippets::Level;
 use annotate_snippets::Renderer;
 use annotate_snippets::Snippet;
 use goose_control::error::SqlLocation;
+use goose_ir::ErrorCode;
 use goose_ir::SourceSpan;
+use serde_json::json;
 
 /// Kept relative to the submitted statement until the CLI knows its script origin.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SqlDiagnostic {
     pub message: String,
     pub location: SqlLocation,
+}
+
+/// 1-based line/column coordinates and clean single-line diagnostic title preserved for
+/// structured agent error output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SourceLocation {
+    pub line: usize,
+    pub column: usize,
+    pub raw_message: String,
 }
 
 /// Legacy coordinator messages include statement-relative coordinates. The snippet
@@ -57,6 +68,26 @@ pub(crate) fn remote_title(message: &str) -> &str {
 }
 
 impl SqlDiagnostic {
+    pub fn source_location(&self, source: &str, statement: Range<usize>) -> Option<SourceLocation> {
+        let text = source.get(statement.clone())?;
+        text.get(self.location.primary.clone())?;
+        let offset = statement.start;
+        let start = offset.checked_add(self.location.primary.start)?;
+        let end = offset.checked_add(self.location.primary.end)?;
+        source.get(start..end)?;
+        let (line, column) = SourceSpan { start, end }.line_column(source)?;
+        let raw_message = if self.message == "SQL parse error: Expected a SQL statement" {
+            "Expected a SQL statement or a command beginning with '.'".to_owned()
+        } else {
+            self.message.clone()
+        };
+        Some(SourceLocation {
+            line,
+            column,
+            raw_message,
+        })
+    }
+
     pub fn render(&self, source: &str, statement: Range<usize>, name: &str) -> Option<String> {
         let text = source.get(statement.clone())?;
         let range = |span: &Range<usize>| {
@@ -105,4 +136,114 @@ impl SqlDiagnostic {
         let excerpt = Renderer::plain().render(&[Group::with_level(Level::ERROR).element(snippet)]);
         Some(format!("{title}\n{excerpt}"))
     }
+}
+
+fn classify_agent_error(
+    code: ErrorCode,
+    message: &str,
+    has_location: bool,
+) -> (&'static str, Option<&'static str>) {
+    match code {
+        ErrorCode::InvalidSql => {
+            if message.starts_with("SQL parse error")
+                || message.starts_with("Expected a SQL statement")
+            {
+                let hint = if has_location {
+                    "Check SQL syntax near the reported line and column."
+                } else {
+                    "Check SQL syntax and statement structure."
+                };
+                ("sql_syntax_error", Some(hint))
+            } else if message.contains("Column '") && message.contains("not found") {
+                (
+                    "column_not_found",
+                    Some(
+                        "Run DESCRIBE <source> or check the available columns listed in the message to verify column names.",
+                    ),
+                )
+            } else {
+                (
+                    code.as_str(),
+                    Some("Verify the SQL statement, arguments, and referenced identifiers."),
+                )
+            }
+        }
+        ErrorCode::TableNotFound => {
+            if message.contains("No such file or directory")
+                || message.contains("Cannot access '")
+                || message.contains("Object not found")
+            {
+                (
+                    "file_not_found",
+                    Some(
+                        "Verify the file path exists, is readable, and is wrapped in single quotes (e.g. SELECT * FROM 'path/to/file.parquet').",
+                    ),
+                )
+            } else {
+                (
+                    "table_not_found",
+                    Some(
+                        "Run SHOW TABLES to list available tables, or quote a local file path like 'data.parquet'.",
+                    ),
+                )
+            }
+        }
+        ErrorCode::MemoryLimitExceeded => (
+            "memory_limit_exceeded",
+            Some(
+                "Increase --memory-limit, pass --scratch-dir <DIR> to enable external disk spill, or narrow the query with WHERE/LIMIT.",
+            ),
+        ),
+        ErrorCode::AmbiguousColumn => (
+            "ambiguous_column",
+            Some("Qualify the column name with its table or alias (e.g. t.col)."),
+        ),
+        ErrorCode::TypeMismatch => (
+            "type_mismatch",
+            Some(
+                "Use explicit CAST(expr AS <type>) to align operand types, or run DESCRIBE on the input.",
+            ),
+        ),
+        ErrorCode::DivisionByZero => (
+            "division_by_zero",
+            Some("Guard the divisor with NULLIF(divisor, 0) or a CASE expression."),
+        ),
+        ErrorCode::Overflow => (
+            "overflow",
+            Some("Cast intermediate values to a wider numeric type (such as BIGINT or DOUBLE)."),
+        ),
+        ErrorCode::AuthRequired | ErrorCode::AccessDenied => (
+            code.as_str(),
+            Some(
+                "Verify credentials (--token / --token-file / GOOSE_TOKEN) and permissions for the target resource.",
+            ),
+        ),
+        ErrorCode::Timeout => (
+            "timeout",
+            Some("Narrow the scan with predicates or LIMIT, or increase the query timeout."),
+        ),
+        ErrorCode::Transport => (
+            "transport",
+            Some("Verify the coordinator endpoint is reachable and healthy."),
+        ),
+        _ => (code.as_str(), None),
+    }
+}
+
+/// Formats a CLI error as a single-line structured JSON object for coding agents.
+pub fn format_agent_error(err: &crate::error::CliError) -> String {
+    let (line, column, raw_message) = err.agent_location();
+    let redacted = goose_io::redact_uri_in_text(raw_message);
+    let clean_message = redacted.lines().next().unwrap_or(&redacted).trim();
+    let (code, hint) = classify_agent_error(err.code, clean_message, line.is_some());
+    json!({
+        "error": {
+            "code": code,
+            "message": clean_message,
+            "line": line,
+            "column": column,
+            "hint": hint,
+        }
+    })
+    .to_string()
 }

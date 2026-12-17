@@ -269,7 +269,7 @@ pub(crate) fn run_tty(
                     Err(error) if error.is_interrupted() => {
                         Destination::Stdout.message(format_args!("\n"))?;
                     }
-                    Err(error) => crate::output::stderr_line(format_args!("error: {error}"))?,
+                    Err(error) => report_repl_error(&error, session.settings.render.agent_mode)?,
                 }
             }
             Err(ReadlineError::Interrupted) => {
@@ -338,7 +338,7 @@ pub fn run(
                     if error.is_interrupted() {
                         return Err(error);
                     }
-                    record_error(&mut first_error, error)?;
+                    record_error(&mut first_error, error, session.settings.render.agent_mode)?;
                 }
             }
             Ok(false)
@@ -346,21 +346,39 @@ pub fn run(
         match result {
             Ok(true) => break,
             Ok(false) => {}
-            Err(error) => record_error(&mut first_error, error)?,
+            Err(error) => {
+                record_error(&mut first_error, error, session.settings.render.agent_mode)?
+            }
         }
         if eof {
             break;
         }
     }
     if let Err(error) = out.flush() {
-        record_error(&mut first_error, output_error(error).into())?;
+        record_error(
+            &mut first_error,
+            output_error(error).into(),
+            session.settings.render.agent_mode,
+        )?;
     }
     first_error.map_or(Ok(()), Err)
+}
+
+fn report_repl_error(error: &CliError, agent_mode: bool) -> exn::Result<(), CliError> {
+    if agent_mode {
+        crate::output::stderr_line(format_args!(
+            "{}",
+            crate::diagnostic::format_agent_error(error)
+        ))
+    } else {
+        crate::output::stderr_line(format_args!("error: {error}"))
+    }
 }
 
 fn record_error(
     first: &mut Option<exn::Exn<CliError>>,
     error: exn::Exn<CliError>,
+    agent_mode: bool,
 ) -> exn::Result<(), CliError> {
     if error.is_output_error() || error.is_interrupted() {
         // A reader that stops early ends the script but does not hide an earlier failure.
@@ -371,7 +389,7 @@ fn record_error(
         }
         return Err(error);
     }
-    crate::output::stderr_line(format_args!("error: {error}"))?;
+    report_repl_error(&error, agent_mode)?;
     first.get_or_insert_with(|| {
         let mut reported = (*error).clone();
         reported.reported = true;
@@ -470,6 +488,7 @@ impl Session {
                 out.flush().map_err(output_error)?;
             }
             let elapsed = execute(sql, &mode, out)?;
+            out.flush().map_err(output_error)?;
             mode.report_time(elapsed)
         };
         if let Some(file) = file {
@@ -536,7 +555,7 @@ impl Session {
                         return Err(error);
                     }
                     if let Some(previous) = first.replace(error) {
-                        crate::output::stderr_line(format_args!("error: {previous}"))?;
+                        report_repl_error(&previous, self.settings.render.agent_mode)?;
                     }
                 }
             }
@@ -567,9 +586,17 @@ impl Session {
                 self.execute(&format!("{sql} {table}"), None, output, execute)?;
             }
             ".mode" if value.is_empty() => {
-                output.message(format_args!("{}\n", self.settings.render.format.name()))?
+                let name = if self.settings.render.agent_table {
+                    "agent-markdown".to_owned()
+                } else {
+                    self.settings.render.format.name()
+                };
+                output.message(format_args!("{name}\n"))?;
             }
-            ".mode" => self.settings.render.format = OutputFormat::parse(value)?,
+            ".mode" => {
+                self.settings.render.format = OutputFormat::parse(value)?;
+                self.settings.render.agent_table = false;
+            }
             ".maxrows" if value.is_empty() => {
                 output.message(format_args!("{}\n", self.settings.render.max_rows))?
             }
@@ -597,7 +624,10 @@ impl Session {
                 let raw = raw.trim_start();
                 let value = commands::unquote(raw.strip_prefix('=').unwrap_or(raw).trim());
                 match key.trim() {
-                    "format" => self.settings.render.format = OutputFormat::parse(value)?,
+                    "format" => {
+                        self.settings.render.format = OutputFormat::parse(value)?;
+                        self.settings.render.agent_table = false;
+                    }
                     "timing" => toggle(value, &mut self.settings.timer, output)?,
                     "color" => {
                         toggle(value, &mut self.settings.editor.color, output)?;

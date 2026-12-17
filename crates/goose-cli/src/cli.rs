@@ -33,6 +33,8 @@ use crate::error::CliError;
     after_help = r#"Examples:
   goose sql
   goose "SELECT 1"
+  goose -c "SELECT * FROM 'data.parquet' LIMIT 10"
+  goose --agent -c "SELECT * FROM 'data.parquet'"
   goose --flock dev "SELECT 1"
   goose sql data.goose
   goose serve --http 127.0.0.1:8080"#
@@ -78,10 +80,10 @@ where
         return Cli::try_parse_from(raw);
     }
 
-    // Accept connection flags before an explicit sql subcommand.
+    // Accept connection and mode flags before an explicit sql subcommand.
     let mut index = 1;
     while let Some(arg) = raw.get(index).and_then(|arg| arg.to_str()) {
-        if arg == "--no-config" {
+        if matches!(arg, "--no-config" | "--agent" | "--no-agent") {
             index += 1;
         } else if matches!(
             arg,
@@ -93,6 +95,7 @@ where
                 | "--flock"
                 | "--input"
                 | "--coordinator-id"
+                | "--max-rows"
         ) {
             index += 2;
         } else if [
@@ -104,6 +107,7 @@ where
             "--flock=",
             "--input=",
             "--coordinator-id=",
+            "--max-rows=",
         ]
         .iter()
         .any(|flag| arg.starts_with(flag))
@@ -156,6 +160,7 @@ fn promote_sql_warehouse(args: &mut Vec<std::ffi::OsString>) {
         "--token",
         "--token-file",
         "--format",
+        "--max-rows",
         "--threads",
         "--memory-limit",
         "--scratch-dir",
@@ -684,12 +689,96 @@ pub struct SqlOptions {
     /// Output format (defaults to box in an interactive terminal and table otherwise)
     #[arg(help_heading = "Execution & Output", long, value_enum)]
     pub format: Option<OutputFormat>,
+    /// Enable agent mode: compact typed-header Markdown, truncation footer, structured JSON
+    /// errors, and stderr execution cost summary (env: GOOSE_AGENT_MODE)
+    #[arg(help_heading = "Execution & Output", long, conflicts_with = "no_agent")]
+    pub agent: bool,
+    /// Disable agent mode even when coding-agent environment variables are set
+    #[arg(help_heading = "Execution & Output", long, conflicts_with = "agent")]
+    pub no_agent: bool,
+    /// Maximum rows to display (0 for unlimited; defaults to 50 in agent mode, 40 in interactive
+    /// REPL)
+    #[arg(help_heading = "Execution & Output", long, value_name = "N")]
+    pub max_rows: Option<usize>,
     /// Write one elapsed time per completed query to stderr.
     #[arg(long, help_heading = "Execution & Output")]
     pub timing: bool,
     /// Suppress elapsed time even when enabled in configuration.
     #[arg(long, conflicts_with = "timing", help_heading = "Execution & Output")]
     pub no_timing: bool,
+}
+
+/// Environment variables set by common coding agents that activate agent mode automatically
+/// in non-interactive CLI invocations unless explicitly overridden.
+pub const AGENT_ENV_VARS: &[&str] = &[
+    "AI_AGENT",
+    "CLAUDECODE",
+    "CLAUDE_CODE",
+    "CODEX_CI",
+    "CODEX_SANDBOX",
+    "CURSOR_AGENT",
+    "ANTIGRAVITY_AGENT",
+    "WINDSURF_AGENT",
+    "OPENCODE",
+    "AIDER",
+];
+
+fn is_falsy_env(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "off" | "no"
+    )
+}
+
+/// Returns the first active coding-agent environment variable name, if any.
+pub fn detect_agent_env() -> Option<&'static str> {
+    let ctx = goose_ir::GlobalContext::current();
+    AGENT_ENV_VARS.iter().copied().find(|&key| {
+        ctx.non_empty_env(key)
+            .is_some_and(|value| !is_falsy_env(&value))
+    })
+}
+
+/// Resolves whether agent mode is enabled and describes the winning configuration source.
+pub fn resolve_agent_mode(
+    agent: bool,
+    no_agent: bool,
+    interactive: bool,
+) -> exn::Result<(bool, String), CliError> {
+    if no_agent {
+        return Ok((false, "command line".to_owned()));
+    }
+    if agent {
+        return Ok((true, "command line".to_owned()));
+    }
+    if let Some(raw) = crate::config::non_empty_env("GOOSE_AGENT_MODE") {
+        return match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Ok((true, "environment".to_owned())),
+            "0" | "false" | "no" | "off" => Ok((false, "environment".to_owned())),
+            _ => exn::bail!(CliError::invalid_arg(
+                "GOOSE_AGENT_MODE expects true, false, 1 or 0"
+            )),
+        };
+    }
+    if !interactive && let Some(var) = detect_agent_env() {
+        return Ok((true, format!("environment ({var})")));
+    }
+    Ok((false, "default".to_owned()))
+}
+
+/// Best-effort check for whether top-level error reporting should emit structured JSON.
+pub(crate) fn effective_agent_mode(command: &Command) -> bool {
+    use std::io::IsTerminal;
+
+    let Command::Sql(args) = command else {
+        return false;
+    };
+    let has_script = args.command.is_some() || args.sql.is_some() || args.file.is_some();
+    let interactive =
+        !has_script && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    resolve_agent_mode(args.options.agent, args.options.no_agent, interactive)
+        .map(|(enabled, _)| enabled)
+        .unwrap_or(args.options.agent)
 }
 
 #[derive(Args)]

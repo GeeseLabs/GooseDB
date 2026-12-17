@@ -28,6 +28,7 @@ pub struct CliError {
     pub code: ErrorCode,
     pub message: String,
     sql: Option<Box<crate::diagnostic::SqlDiagnostic>>,
+    source_location: Option<Box<crate::diagnostic::SourceLocation>>,
     pub detail: Option<Box<ErrorDetailDto>>,
     pub reported: bool,
     interrupted: bool,
@@ -40,11 +41,19 @@ impl CliError {
             code,
             message: message.into(),
             sql: None,
+            source_location: None,
             detail: None,
             reported: false,
             interrupted: false,
             output_kind: None,
         }
+    }
+
+    pub(crate) fn agent_location(&self) -> (Option<usize>, Option<usize>, &str) {
+        if let Some(loc) = self.source_location.as_deref() {
+            return (Some(loc.line), Some(loc.column), &loc.raw_message);
+        }
+        (None, None, crate::diagnostic::remote_title(&self.message))
     }
 
     pub fn with_detail(mut self, detail: ErrorDetailDto) -> Self {
@@ -152,15 +161,16 @@ impl CliError {
         statement: std::ops::Range<usize>,
         name: &str,
     ) -> Exn<Self> {
-        let Some(message) = err
-            .sql
-            .as_ref()
-            .and_then(|d| d.render(source, statement, name))
-        else {
+        let Some(diag) = err.sql.as_ref() else {
+            return err;
+        };
+        let location = diag.source_location(source, statement.clone());
+        let Some(message) = diag.render(source, statement, name) else {
             return err;
         };
         let mut result = (*err).clone();
         result.message = message;
+        result.source_location = location.map(Box::new);
         result.sql = None;
         err.raise(result)
     }

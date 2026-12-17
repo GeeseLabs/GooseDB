@@ -166,6 +166,7 @@ pub fn main() {
     if matches!(cli.command, Command::Serve(_) | Command::Worker(_)) {
         raise_file_limit();
     }
+    let agent_mode = cli::effective_agent_mode(&cli.command);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -194,13 +195,17 @@ pub fn main() {
             Err(e) if e.is_interrupted() => 130,
             Err(e) if e.reported => 1,
             Err(e) => {
-                let show_trace = goose_ir::GlobalContext::current()
-                    .env_var("GOOSE_ERROR_TRACE")
-                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-                if show_trace {
-                    eprintln!("{}", e.format_trace());
+                if agent_mode {
+                    eprintln!("{}", crate::diagnostic::format_agent_error(&e));
                 } else {
-                    eprintln!("error: {e}");
+                    let show_trace = goose_ir::GlobalContext::current()
+                        .env_var("GOOSE_ERROR_TRACE")
+                        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+                    if show_trace {
+                        eprintln!("{}", e.format_trace());
+                    } else {
+                        eprintln!("error: {e}");
+                    }
                 }
                 1
             }

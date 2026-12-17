@@ -50,6 +50,9 @@ pub struct ClientSettings {
     pub warehouse: Option<String>,
     pub workspace: Option<String>,
     pub format: OutputFormat,
+    pub agent_mode: bool,
+    pub agent_table: bool,
+    pub max_rows: Option<usize>,
     pub threads: usize,
     pub memory_limit: Option<usize>,
     pub scratch: Option<PathBuf>,
@@ -186,18 +189,27 @@ impl ClientSettings {
                 .or(selected_token)
         };
 
-        let format = if let Some(format) = opts.format {
-            format
-        } else if let Some(f) = non_empty_env("GOOSE_FORMAT") {
-            OutputFormat::parse(&f)?
+        let (agent_mode, agent_mode_source) =
+            crate::cli::resolve_agent_mode(opts.agent, opts.no_agent, interactive)?;
+        let env_format = non_empty_env("GOOSE_FORMAT");
+        let (format, agent_table) = if let Some(format) = opts.format {
+            (format, false)
+        } else if let Some(f) = env_format.as_deref() {
+            (OutputFormat::parse(f)?, false)
+        } else if agent_mode {
+            (OutputFormat::Markdown, true)
         } else if interactive {
-            file.repl
-                .format
-                .or(file.client.format)
-                .unwrap_or(OutputFormat::Box)
+            (
+                file.repl
+                    .format
+                    .or(file.client.format)
+                    .unwrap_or(OutputFormat::Box),
+                false,
+            )
         } else {
-            file.client.format.unwrap_or(OutputFormat::Table)
+            (file.client.format.unwrap_or(OutputFormat::Table), false)
         };
+        let max_rows = opts.max_rows;
         let timing = if opts.timing || opts.no_timing {
             opts.timing
         } else {
@@ -296,15 +308,42 @@ impl ClientSettings {
             } else {
                 "client"
             };
+            add("agent_mode", agent_mode.to_string(), &agent_mode_source);
+            let (format_name, format_origin) = if agent_table {
+                ("agent-markdown".to_owned(), "agent mode")
+            } else {
+                (
+                    format.name(),
+                    source(
+                        opts.format.is_some(),
+                        "GOOSE_FORMAT",
+                        format_section,
+                        "format",
+                    ),
+                )
+            };
+            add("format", format_name, format_origin);
+            let effective_max_rows = max_rows.unwrap_or(if agent_table {
+                crate::output::DEFAULT_AGENT_MAX_ROWS
+            } else if interactive {
+                40
+            } else {
+                0
+            });
             add(
-                "format",
-                format.name(),
-                source(
-                    opts.format.is_some(),
-                    "GOOSE_FORMAT",
-                    format_section,
-                    "format",
-                ),
+                "max_rows",
+                if effective_max_rows == 0 {
+                    "unlimited".to_owned()
+                } else {
+                    effective_max_rows.to_string()
+                },
+                if max_rows.is_some() {
+                    "command line"
+                } else if agent_table {
+                    "agent mode"
+                } else {
+                    "default"
+                },
             );
             add(
                 "output.timing",
@@ -444,6 +483,9 @@ impl ClientSettings {
             warehouse,
             workspace,
             format,
+            agent_mode,
+            agent_table,
+            max_rows,
             threads,
             memory_limit,
             scratch,
