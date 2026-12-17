@@ -114,8 +114,8 @@ pub fn build_driver_sink<'a>(
             ))
         }
 
-        PipelineSinkKind::Sort(schema, programs, sort_metrics) => Ok(DriverSink::Sort(
-            LocalSortState::with_programs(
+        PipelineSinkKind::Sort(schema, programs, sort_metrics) => {
+            let state = LocalSortState::with_programs(
                 Arc::clone(schema),
                 Arc::clone(programs),
                 ctx.config.batch_size,
@@ -123,8 +123,24 @@ pub fn build_driver_sink<'a>(
                 ctx.spill_runtime.clone(),
                 Arc::clone(sort_metrics),
             )
-            .with_cancellation(ctx.shared_cancelled.clone()),
-        )),
+            .with_cancellation(ctx.shared_cancelled.clone());
+            // An upstream source (shuffle pull or spill replay) may need to
+            // reserve wire or decode space before the next batch reaches
+            // ingest. Register buffered runs so arbitration can flush them.
+            if ctx.spill_runtime.is_some()
+                && let Some(pool) = ctx.memory_pool.as_ref().filter(|p| p.is_bounded())
+            {
+                let state = Arc::new(Mutex::new(state));
+                let registration = pool.spill_arbiter.register(&state);
+                Ok(DriverSink::SpillableSort(
+                    registration,
+                    state,
+                    sort_metrics.clone(),
+                ))
+            } else {
+                Ok(DriverSink::Sort(state))
+            }
+        }
         PipelineSinkKind::SetInput(c, op) => Ok(DriverSink::SetInput(
             c.collector(effective_drivers),
             op.clone(),
@@ -234,8 +250,20 @@ pub fn collect_global_sink_result(
         PipelineSinkKind::Sort(_, _, _) => {
             let mut states = Vec::with_capacity(sinks.len());
             for s in sinks {
-                if let DriverSink::Sort(st) = s {
-                    states.push(st);
+                match s {
+                    DriverSink::Sort(st) => states.push(st),
+                    DriverSink::SpillableSort(registration, state, _) => {
+                        // Detach and wait for outstanding evictions before merging.
+                        drop(registration);
+                        let st = Arc::into_inner(state)
+                            .ok_or_else(|| {
+                                ExecError::internal("Sort driver still referenced after detach")
+                            })?
+                            .into_inner();
+                        st.check_spill_error()?;
+                        states.push(st);
+                    }
+                    _ => unreachable!("sort drivers have a dedicated sink"),
                 }
             }
             Ok(GlobalSinkResult::SortStates(states))

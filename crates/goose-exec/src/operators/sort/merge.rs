@@ -29,6 +29,7 @@ use goose_vector::SpillFileReader;
 use goose_vector::SpillFileWriter;
 use goose_vector::SpillRuntime;
 use goose_vector::Vector;
+use parking_lot::Mutex;
 
 use super::super::ordering::comparator;
 use super::super::ordering::sql_cmp_f32;
@@ -43,6 +44,8 @@ use crate::memory_pool::MemoryReservation;
 use crate::memory_pool::estimate_batches_bytes;
 use crate::metrics::OperatorMetrics;
 use crate::pool::MorselThreadPool;
+use crate::spill_arbiter::SpillConsumer;
+use crate::spill_arbiter::SpillWork;
 use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::SpillableBatchBuffer;
 use crate::spill_buffer::spill_decode_scratch;
@@ -518,6 +521,8 @@ pub struct LocalSortState {
     schema: Arc<Schema>,
     spill_batch_size: usize,
     pub buffered: Vec<RowVector>,
+    // Operator metrics are shared, but arbitration charges only this driver.
+    written_bytes: u64,
     seen_allocs: goose_ir::hash::TableSet<usize>,
     pub spilled_runs: Vec<Box<dyn SpillFileReader>>,
     pub deferred: Option<Box<dyn SpillFileWriter>>,
@@ -527,7 +532,38 @@ pub struct LocalSortState {
     spill_runtime: Option<Arc<dyn SpillRuntime>>,
     /// The query's cancellation flag, checked between spilled slices of one input.
     cancelled: Option<Arc<AtomicBool>>,
+    /// Terminal error left by a failed arbiter-triggered eviction after taking `buffered`.
+    spill_error: Option<ExecError>,
     pub(crate) metrics: Arc<OperatorMetrics>,
+}
+
+impl SpillConsumer for Mutex<LocalSortState> {
+    fn reclaimable_bytes(&self) -> usize {
+        let state = self.lock();
+        if state.spill_error.is_none() && !state.buffered.is_empty() {
+            state.reservation.releasable_charge()
+        } else {
+            0
+        }
+    }
+
+    fn spill(&self, work: &mut SpillWork) -> exn::Result<usize, ExecError> {
+        let mut state = self.lock();
+        state.check_spill_error()?;
+        if state.buffered.is_empty() {
+            return Ok(0);
+        }
+        (work.cancellation())()?;
+        let before = state.written_bytes;
+        let released = state.reservation.releasable_charge();
+        let cancelled = state.cancelled.clone();
+        if let Err(err) = state.flush_buffered_to_disk_with(cancelled.as_deref(), None) {
+            state.spill_error = Some((*err).clone());
+            return Err(err);
+        }
+        work.record(state.written_bytes - before, 0, 0)?;
+        Ok(released)
+    }
 }
 
 impl LocalSortState {
@@ -563,6 +599,7 @@ impl LocalSortState {
             compiled,
             spill_batch_size,
             buffered: Vec::new(),
+            written_bytes: 0,
             seen_allocs: goose_ir::hash::TableSet::default(),
             spilled_runs: Vec::new(),
             deferred: None,
@@ -571,8 +608,16 @@ impl LocalSortState {
             memory_pool,
             spill_runtime,
             cancelled: None,
+            spill_error: None,
             metrics,
         }
+    }
+
+    pub(crate) fn check_spill_error(&self) -> exn::Result<(), ExecError> {
+        if let Some(err) = &self.spill_error {
+            return Err(exn::Exn::new(err.clone()));
+        }
+        Ok(())
     }
 
     /// Stops spilling a large input between slices once `cancelled` is set.
@@ -757,8 +802,9 @@ impl LocalSortState {
                     }
                     Err(err) => return Err(err),
                 };
-            self.metrics
-                .add_spilled_bytes(writer.write_batch(&slice).map_err(ExecError::from_io)?);
+            let bytes = writer.write_batch(&slice).map_err(ExecError::from_io)?;
+            self.written_bytes += bytes;
+            self.metrics.add_spilled_bytes(bytes);
             start += len;
             chunk = if allow_split {
                 len.saturating_mul(2).min(self.spill_batch_size)
@@ -960,8 +1006,9 @@ impl LocalSortState {
                     slice = batch.slice(offset, rows);
                     &slice
                 };
-                self.metrics
-                    .add_spilled_bytes(writer.write_batch(frame).map_err(ExecError::from_io)?);
+                let bytes = writer.write_batch(frame).map_err(ExecError::from_io)?;
+                self.written_bytes += bytes;
+                self.metrics.add_spilled_bytes(bytes);
                 offset += rows;
                 rows = (rows * 2).min(batch.num_rows - offset);
             }
@@ -982,6 +1029,7 @@ impl LocalSortState {
         cancelled: Option<&AtomicBool>,
         parent_cancelled: Option<&AtomicBool>,
     ) -> exn::Result<(), ExecError> {
+        self.check_spill_error()?;
         let compact = batch.compact();
         if compact.num_rows == 0 {
             return Ok(());

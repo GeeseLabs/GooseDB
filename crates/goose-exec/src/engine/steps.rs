@@ -232,6 +232,11 @@ pub enum DriverSink<'a> {
     HashAggStreamingPartial(Box<DriverPartialAgg<'a>>),
     TopN(LocalTopNState, Arc<OperatorMetrics>),
     Sort(LocalSortState),
+    SpillableSort(
+        crate::spill_arbiter::SpillRegistration,
+        Arc<Mutex<LocalSortState>>,
+        Arc<OperatorMetrics>,
+    ),
     SetInput(SpillableBatchBuffer, Option<Arc<ProjectOp>>),
     GraceBuild(Arc<crate::operators::hash_join::spill::GraceBuildCollector>),
     GracePartition(Arc<crate::operators::hash_join::spill::GracePartitionWriters>),
@@ -842,6 +847,7 @@ pub(super) fn feed_sink_with_bytes(
             | DriverSink::WindowInput(_, m, _) => Some(m.profile_id()),
             DriverSink::HashAggStreamingPartial(agg) => Some(agg.exec.metrics.profile_id()),
             DriverSink::Sort(sort) => Some(sort.metrics.profile_id()),
+            DriverSink::SpillableSort(_, _, metrics) => Some(metrics.profile_id()),
             DriverSink::Witness(index) => Some(index.metrics.profile_id()),
             _ => None,
         },
@@ -855,7 +861,7 @@ pub(super) fn feed_sink_with_bytes(
             DriverSink::HashAgg(_) => "AggregateDispatch",
             DriverSink::HashAggStreamingPartial(_) => "HashAggregate",
             DriverSink::TopN(..) => "TopN",
-            DriverSink::Sort(_) => "Sort",
+            DriverSink::Sort(_) | DriverSink::SpillableSort(..) => "Sort",
             DriverSink::SetInput(..) => "SetInput",
             DriverSink::GraceBuild(_) => "HashJoinBuild",
             DriverSink::GracePartition(_) => "GracePartition",
@@ -871,6 +877,7 @@ pub(super) fn feed_sink_with_bytes(
             | DriverSink::WindowInput(_, m, _) => Some(m),
             DriverSink::HashAggStreamingPartial(agg) => Some(&agg.exec.metrics),
             DriverSink::Sort(sort) => Some(&sort.metrics),
+            DriverSink::SpillableSort(_, _, metrics) => Some(metrics),
             DriverSink::Witness(index) => Some(&index.metrics),
             _ => None,
         };
@@ -930,9 +937,8 @@ pub(super) fn feed_sink_with_bytes(
                 ctx.parent_cancelled,
             )?;
         }
-        DriverSink::Sort(st) => {
-            st.ingest(batch)?;
-        }
+        DriverSink::Sort(st) => st.ingest(batch)?,
+        DriverSink::SpillableSort(_, state, _) => state.lock().ingest(batch)?,
         DriverSink::SetInput(c, op) => {
             let batch = match op {
                 Some(op) => op.process(batch)?,
