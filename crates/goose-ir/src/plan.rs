@@ -1961,7 +1961,15 @@ impl LogicalPlan {
         match self {
             LogicalPlan::WithCtes { body, .. } => body.schema_ref(),
             LogicalPlan::CteRef { schema, .. } => Cow::Borrowed(schema),
-            LogicalPlan::TableScan(spec) => Cow::Owned(spec.projected_schema()),
+            LogicalPlan::TableScan(spec) => {
+                if spec.projection.is_none()
+                    && spec.schema.fields.iter().all(|f| f.qualifier.is_some())
+                {
+                    Cow::Borrowed(&spec.schema)
+                } else {
+                    Cow::Owned(spec.projected_schema())
+                }
+            }
             LogicalPlan::Filter { input, .. }
             | LogicalPlan::Sort { input, .. }
             | LogicalPlan::Limit { input, .. } => input.schema_ref(),

@@ -20,11 +20,14 @@ use goose_ir::Schema;
 use goose_ir::Transformed;
 use goose_ir::domain::ProvenDomain;
 use goose_ir::lit;
+use goose_ir::memo::PlanId;
+use goose_ir::memo::PlanMemo;
 use goose_ir::properties::MAX_DOMAIN_RANGES;
 use goose_ir::transform_plan_up;
 
 use super::bindings::resolved_col_ref;
 use crate::OptimizerRule;
+use crate::SUBTREE_FILTER_MERGE;
 
 /// Only a complete filter can discard UNKNOWN. Leave subexpressions, including the
 /// operands of NOT and OR, intact even when their TRUE sets are empty.
@@ -72,43 +75,125 @@ impl OptimizerRule for FilterMerge {
     }
 
     fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
-        let res = transform_plan_up(plan, &mut |mut node| match &mut node {
-            LogicalPlan::Filter { input, predicate } => {
-                let mut changed = false;
-                if !matches!(predicate, Expr::Literal(_))
-                    && let LogicalPlan::Filter {
-                        input: inner,
-                        predicate: prior,
-                    } = input.as_mut()
-                {
-                    *predicate = prior.take().and(predicate.take());
-                    **input = inner.take();
-                    changed = true;
-                }
-                if let Some(reduced) = simplify(predicate, &input.schema_ref()) {
-                    *predicate = reduced;
-                    changed = true;
-                }
-                if matches!(
-                    predicate,
-                    goose_ir::Expr::Literal(ScalarValue::Boolean(true))
-                ) {
-                    return Ok(Transformed::yes(input.take()));
-                }
-                if matches!(
-                    predicate,
-                    goose_ir::Expr::Literal(ScalarValue::Boolean(false) | ScalarValue::Null(_))
-                ) {
-                    let schema = input.schema();
-                    return Ok(Transformed::yes(LogicalPlan::empty(schema)));
-                }
-                Ok(Transformed {
-                    data: node,
-                    transformed: changed,
-                })
-            }
-            _ => Ok(Transformed::no(node)),
-        })?;
+        let res = transform_plan_up(plan, &mut merge_filter_node)?;
         Ok((res.data, res.transformed))
+    }
+
+    fn optimize_with_memo(
+        &self,
+        plan: LogicalPlan,
+        stats: Option<&dyn goose_ir::StatisticsProvider>,
+        memo: &mut PlanMemo,
+    ) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
+        let root_id = memo.intern(&plan);
+        let (plan, changed, _) = self.optimize_with_memo_id(plan, root_id, stats, memo)?;
+        Ok((plan, changed))
+    }
+
+    fn optimize_with_memo_id(
+        &self,
+        plan: LogicalPlan,
+        root_id: PlanId,
+        _stats: Option<&dyn goose_ir::StatisticsProvider>,
+        memo: &mut PlanMemo,
+    ) -> Result<(LogicalPlan, bool, Option<PlanId>), goose_ir::IrError> {
+        let (res, out_id) = memo.rewrite_lazy_with_id_opt(
+            plan,
+            root_id,
+            goose_ir::memo::ScopeId::EMPTY,
+            Some((SUBTREE_FILTER_MERGE, false)),
+            goose_ir::memo::PlanFeatures::HAS_FILTER
+                .union(goose_ir::memo::PlanFeatures::HAS_SUBQUERY_OR_OUTER),
+            &mut |mut node, node_id, child_ids, memo, _scope, _env| match &mut node {
+                LogicalPlan::Filter { input, predicate } => {
+                    let mut changed = false;
+                    let mut cur_cid = child_ids[0];
+                    if !matches!(predicate, Expr::Literal(_))
+                        && let LogicalPlan::Filter {
+                            input: inner,
+                            predicate: prior,
+                        } = input.as_mut()
+                    {
+                        *predicate = prior.take().and(predicate.take());
+                        **input = inner.take();
+                        cur_cid = memo.child_ids_of(cur_cid)[0];
+                        changed = true;
+                    }
+                    let in_schema = memo.schema_of(cur_cid);
+                    if let Some(reduced) = simplify(predicate, &in_schema) {
+                        *predicate = reduced;
+                        changed = true;
+                    }
+                    if matches!(
+                        predicate,
+                        goose_ir::Expr::Literal(ScalarValue::Boolean(true))
+                    ) {
+                        return Ok((Transformed::yes(input.take()), Some(cur_cid)));
+                    }
+                    if matches!(
+                        predicate,
+                        goose_ir::Expr::Literal(ScalarValue::Boolean(false) | ScalarValue::Null(_))
+                    ) {
+                        let empty_plan = LogicalPlan::empty((*in_schema).clone());
+                        let out_id = memo.intern_with_children(&empty_plan, &[]);
+                        return Ok((Transformed::yes(empty_plan), Some(out_id)));
+                    }
+                    let out_id = if changed {
+                        Some(memo.intern_with_children(&node, &[cur_cid]))
+                    } else {
+                        Some(node_id)
+                    };
+                    Ok((
+                        Transformed {
+                            data: node,
+                            transformed: changed,
+                        },
+                        out_id,
+                    ))
+                }
+                _ => Ok((Transformed::no(node), Some(node_id))),
+            },
+        )?;
+        Ok((res.data, res.transformed, Some(out_id)))
+    }
+}
+
+fn merge_filter_node(mut node: LogicalPlan) -> Result<Transformed<LogicalPlan>, goose_ir::IrError> {
+    match &mut node {
+        LogicalPlan::Filter { input, predicate } => {
+            let mut changed = false;
+            if !matches!(predicate, Expr::Literal(_))
+                && let LogicalPlan::Filter {
+                    input: inner,
+                    predicate: prior,
+                } = input.as_mut()
+            {
+                *predicate = prior.take().and(predicate.take());
+                **input = inner.take();
+                changed = true;
+            }
+            if let Some(reduced) = simplify(predicate, &input.schema_ref()) {
+                *predicate = reduced;
+                changed = true;
+            }
+            if matches!(
+                predicate,
+                goose_ir::Expr::Literal(ScalarValue::Boolean(true))
+            ) {
+                return Ok(Transformed::yes(input.take()));
+            }
+            if matches!(
+                predicate,
+                goose_ir::Expr::Literal(ScalarValue::Boolean(false) | ScalarValue::Null(_))
+            ) {
+                let schema = input.schema();
+                return Ok(Transformed::yes(LogicalPlan::empty(schema)));
+            }
+            Ok(Transformed {
+                data: node,
+                transformed: changed,
+            })
+        }
+        _ => Ok(Transformed::no(node)),
     }
 }

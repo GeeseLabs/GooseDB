@@ -20,6 +20,7 @@ mod fd;
 #[path = "properties_multiplicity.rs"]
 mod multiplicity;
 
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -101,13 +102,18 @@ pub fn column_slot(e: &Expr, schema: &Schema) -> Option<usize> {
     (!ambiguous).then_some(i)
 }
 
+struct NameIndex<'a> {
+    by_name: crate::memo::FastMap<&'a str, IndexedSlot>,
+    by_qualified: crate::memo::FastMap<(&'a str, &'a str), IndexedSlot>,
+}
+
 /// Index the first match used by evaluation and whether it is unique enough
 /// for a rewrite. A duplicate bound ID must never fall back to a name lookup.
 pub struct SchemaSlotIndex<'a> {
     schema: &'a Schema,
-    by_id: HashMap<crate::ColumnId, IndexedSlot>,
-    by_name: HashMap<&'a str, IndexedSlot>,
-    by_qualified: HashMap<(&'a str, &'a str), IndexedSlot>,
+    by_id: crate::memo::FastMap<crate::ColumnId, IndexedSlot>,
+    all_bound: bool,
+    names: OnceCell<NameIndex<'a>>,
 }
 
 #[derive(Clone, Copy)]
@@ -120,36 +126,59 @@ impl<'a> SchemaSlotIndex<'a> {
     pub fn new(schema: &'a Schema) -> Self {
         #[cfg(any(feature = "test-utils", debug_assertions))]
         TEST_SLOT_FIELDS.set(TEST_SLOT_FIELDS.get() + schema.len());
-        let mut by_id = HashMap::new();
-        let mut by_name = HashMap::with_capacity(schema.len());
-        let mut by_qualified = HashMap::new();
+        let mut by_id =
+            crate::memo::FastMap::with_capacity_and_hasher(schema.len(), Default::default());
+        let mut all_bound = true;
         for (first, field) in schema.fields.iter().enumerate() {
-            let slot = IndexedSlot {
-                first,
-                unique: true,
-            };
-            let duplicate = |s: &mut IndexedSlot| s.unique = false;
-            if field.column_id().is_bound() {
+            let id = field.column_id();
+            if id.is_bound() {
+                let slot = IndexedSlot {
+                    first,
+                    unique: true,
+                };
                 by_id
-                    .entry(field.column_id())
-                    .and_modify(duplicate)
+                    .entry(id)
+                    .and_modify(|s: &mut IndexedSlot| s.unique = false)
                     .or_insert(slot);
-            }
-            let name = field.name.as_str();
-            by_name.entry(name).and_modify(duplicate).or_insert(slot);
-            if let Some(q) = field.qualifier.as_deref() {
-                by_qualified
-                    .entry((q, name))
-                    .and_modify(duplicate)
-                    .or_insert(slot);
+            } else {
+                all_bound = false;
             }
         }
         Self {
             schema,
             by_id,
-            by_name,
-            by_qualified,
+            all_bound,
+            names: OnceCell::new(),
         }
+    }
+
+    fn name_index(&self) -> &NameIndex<'a> {
+        self.names.get_or_init(|| {
+            let mut by_name = crate::memo::FastMap::with_capacity_and_hasher(
+                self.schema.len(),
+                Default::default(),
+            );
+            let mut by_qualified = crate::memo::FastMap::default();
+            for (first, field) in self.schema.fields.iter().enumerate() {
+                let slot = IndexedSlot {
+                    first,
+                    unique: true,
+                };
+                let duplicate = |s: &mut IndexedSlot| s.unique = false;
+                let name = field.name.as_str();
+                by_name.entry(name).and_modify(duplicate).or_insert(slot);
+                if let Some(q) = field.qualifier.as_deref() {
+                    by_qualified
+                        .entry((q, name))
+                        .and_modify(duplicate)
+                        .or_insert(slot);
+                }
+            }
+            NameIndex {
+                by_name,
+                by_qualified,
+            }
+        })
     }
 
     pub fn schema(&self) -> &'a Schema {
@@ -168,17 +197,21 @@ impl<'a> SchemaSlotIndex<'a> {
     ) -> Option<IndexedSlot> {
         #[cfg(any(feature = "test-utils", debug_assertions))]
         TEST_SLOT_FIELDS.set(TEST_SLOT_FIELDS.get() + 1);
-        if id.is_bound()
-            && let Some(slot) = self.by_id.get(&id)
-        {
-            return Some(*slot);
+        if id.is_bound() {
+            if let Some(slot) = self.by_id.get(&id) {
+                return Some(*slot);
+            }
+            if self.all_bound {
+                return None;
+            }
         }
+        let names = self.name_index();
         let slot = if let Some(q) = qualifier {
             // Evaluation also accepts a literal dotted field name. Probe it
             // here so index construction never hashes every possible split.
             let dotted = [q, name].join(".");
-            let qualified = self.by_qualified.get(&(q, name));
-            let literal = self.by_name.get(dotted.as_str());
+            let qualified = names.by_qualified.get(&(q, name));
+            let literal = names.by_name.get(dotted.as_str());
             match (qualified, literal) {
                 (Some(a), Some(b)) => IndexedSlot {
                     first: a.first.min(b.first),
@@ -187,7 +220,7 @@ impl<'a> SchemaSlotIndex<'a> {
                 _ => *qualified.or(literal)?,
             }
         } else {
-            *self.by_name.get(name)?
+            *names.by_name.get(name)?
         };
         (!id.is_bound() || self.schema.field(slot.first).id.is_none()).then_some(slot)
     }
@@ -1324,6 +1357,21 @@ impl LogicalProperties {
         Self::from_children_with_schemas(plan, children, &refs)
     }
 
+    /// Derive one node using precomputed child schemas and a precomputed output `Arc<Schema>`,
+    /// avoiding any redundant `plan.schema()` / `TableScanSpec::projected_schema()` allocation.
+    pub fn from_children_with_output_schema(
+        plan: &LogicalPlan,
+        children: Vec<Self>,
+        input_schemas: &[&Schema],
+        out_schema: Arc<Schema>,
+    ) -> Self {
+        let safe = children.iter().all(|p| p.infallible) && node_is_infallible(plan, input_schemas);
+        let mut facts = Self::from_inputs(plan, children.into_iter(), input_schemas);
+        facts.schema = Some(out_schema);
+        facts.infallible = safe;
+        facts
+    }
+
     /// Derive one node using precomputed child schemas so pass-through nodes (`Sort`, `Filter`,
     /// `Distinct`) never recursively walk down to a leaf to recompute `input.schema()`.
     pub fn from_children_with_schemas(
@@ -1331,16 +1379,12 @@ impl LogicalProperties {
         children: Vec<Self>,
         input_schemas: &[&Schema],
     ) -> Self {
-        let safe = children.iter().all(|p| p.infallible) && node_is_infallible(plan, input_schemas);
         let schema = output_schema(
             plan,
             children.last().and_then(|p| p.schema.as_ref()),
             input_schemas.first().copied(),
         );
-        let mut facts = Self::from_inputs(plan, children.into_iter(), input_schemas);
-        facts.schema = Some(schema);
-        facts.infallible = safe;
-        facts
+        Self::from_children_with_output_schema(plan, children, input_schemas, schema)
     }
 
     fn from_inputs<'a>(
@@ -1751,6 +1795,9 @@ fn node_is_infallible(plan: &LogicalPlan, input_schemas: &[&Schema]) -> bool {
             kind: crate::JoinKind::Regular(crate::JoinType::Inner | crate::JoinType::Cross),
             ..
         } => {
+            if condition.is_none() {
+                return true;
+            }
             let ls = match input_schemas.first().copied() {
                 Some(s) => std::borrow::Cow::Borrowed(s),
                 None => left.schema_ref(),
@@ -1775,17 +1822,24 @@ fn node_is_infallible(plan: &LogicalPlan, input_schemas: &[&Schema]) -> bool {
             default_groups,
             schema,
         } => {
-            default_groups.is_empty()
-                && crate::plan::validate_default_groups_with_sets(
-                    default_groups,
-                    group_exprs,
-                    grouping_sets,
-                    &input.schema_ref(),
-                    schema,
-                )
-                .is_ok()
-                && group_exprs.iter().all(Expr::is_infallible)
-                && aggr_exprs.iter().all(|e| e == &crate::count_star())
+            if !default_groups.is_empty()
+                || !aggr_exprs.iter().all(|e| e == &crate::count_star())
+                || !group_exprs.iter().all(Expr::is_infallible)
+            {
+                return false;
+            }
+            let source = match input_schemas.first().copied() {
+                Some(s) => std::borrow::Cow::Borrowed(s),
+                None => input.schema_ref(),
+            };
+            crate::plan::validate_default_groups_with_sets(
+                default_groups,
+                group_exprs,
+                grouping_sets,
+                &source,
+                schema,
+            )
+            .is_ok()
         }
         _ => false,
     }
@@ -2083,7 +2137,8 @@ pub mod test_utils {
     }
 
     pub fn index_sizes(index: &SchemaSlotIndex<'_>) -> (usize, usize) {
-        (index.by_name.len(), index.by_qualified.len())
+        let names = index.name_index();
+        (names.by_name.len(), names.by_qualified.len())
     }
 
     pub fn project(

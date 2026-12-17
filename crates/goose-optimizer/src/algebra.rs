@@ -31,6 +31,11 @@ use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::StatisticsProvider;
 use goose_ir::domain::ProvenDomain;
+use goose_ir::memo::CteEnv;
+use goose_ir::memo::PlanFeatures;
+use goose_ir::memo::PlanId;
+use goose_ir::memo::PlanMemo;
+use goose_ir::memo::ScopeId;
 use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::NumericBound;
 use goose_ir::properties::SchemaSlotIndex;
@@ -39,6 +44,8 @@ use goose_ir::properties::cte_replay_slots;
 use goose_ir::properties::expr_numeric_bound;
 use goose_ir::stats::cardinality::estimate_with_evidence;
 
+use crate::FACT_INFALLIBLE;
+use crate::FACT_STRUCT_INFALLIBLE;
 use crate::rules::bindings::single_slot;
 use crate::rules::bindings::slot;
 use crate::rules::bindings::unalias;
@@ -208,12 +215,31 @@ pub(crate) fn safe_replay(producer: &Schema, consumer: &Schema) -> bool {
             .all(Option::is_some)
 }
 
-pub(crate) fn join_exprs_safe(left: &Schema, right: &Schema, condition: Option<&Expr>) -> bool {
+pub(crate) fn join_exprs_safe_with_output(
+    left: &Schema,
+    right: &Schema,
+    output_schema: Option<&Schema>,
+    condition: Option<&Expr>,
+) -> bool {
     let Some(cond) = condition else {
         return true;
     };
-    let merged = left.merge(right);
-    if !expr_is_infallible(cond, Some(&merged)) {
+    if crate::rules::bindings::is_simple_bound_equi_join_safe(cond, left, right, false) {
+        return true;
+    }
+    let matches_output = output_schema.is_some_and(|s| {
+        s.len() == left.len() + right.len()
+            && s.fields[..left.len()] == left.fields
+            && s.fields[left.len()..] == right.fields
+    });
+    let owned_merged;
+    let merged: &Schema = if matches_output {
+        output_schema.expect("checked above")
+    } else {
+        owned_merged = left.merge(right);
+        &owned_merged
+    };
+    if !expr_is_infallible(cond, Some(merged)) {
         return false;
     }
     let (on, _) = goose_ir::split_join_condition_with(Some(cond), left, right, |_| true);
@@ -229,9 +255,26 @@ pub(crate) fn join_exprs_safe(left: &Schema, right: &Schema, condition: Option<&
         })
 }
 
+pub(crate) fn join_exprs_safe(left: &Schema, right: &Schema, condition: Option<&Expr>) -> bool {
+    join_exprs_safe_with_output(left, right, None, condition)
+}
+
+fn child_schema_ref<'a>(
+    child_schemas: Option<&'a [&'a Schema]>,
+    idx: usize,
+    child: &'a LogicalPlan,
+) -> std::borrow::Cow<'a, Schema> {
+    if let Some(s) = child_schemas.and_then(|arr| arr.get(idx).copied()) {
+        std::borrow::Cow::Borrowed(s)
+    } else {
+        child.schema_ref()
+    }
+}
+
 fn node_infallible_inner(
     plan: &LogicalPlan,
     structural: bool,
+    child_schemas: Option<&[&Schema]>,
     cte_ok: impl Fn(u64, &Schema) -> bool,
 ) -> bool {
     let expr_ok = |e: &Expr, schema: &Schema| {
@@ -246,34 +289,50 @@ fn node_infallible_inner(
         LogicalPlan::Values { .. } | LogicalPlan::Limit { .. } => true,
         LogicalPlan::WithCtes { .. } => structural,
         LogicalPlan::Union { .. } => !structural,
-        LogicalPlan::Filter { input, predicate } => expr_ok(predicate, &input.schema_ref()),
+        LogicalPlan::Filter { input, predicate } => {
+            if structural {
+                predicate.is_infallible()
+            } else {
+                let source = child_schema_ref(child_schemas, 0, input);
+                expr_is_infallible(predicate, Some(&source))
+            }
+        }
         LogicalPlan::Project { input, exprs, .. } => {
-            let source = input.schema_ref();
-            exprs.iter().all(|e| expr_ok(e, &source))
+            if structural {
+                exprs.iter().all(Expr::is_infallible)
+            } else {
+                let source = child_schema_ref(child_schemas, 0, input);
+                exprs.iter().all(|e| expr_is_infallible(e, Some(&source)))
+            }
         }
         LogicalPlan::Sort { exprs, .. } => exprs.iter().all(|s| s.expr.is_infallible()),
         LogicalPlan::Join {
             left,
             right,
             condition,
+            schema,
             kind: goose_ir::JoinKind::Regular(JoinType::Inner | JoinType::Cross),
             ..
         } => {
-            let ls = left.schema_ref();
-            let rs = right.schema_ref();
+            let Some(c) = condition.as_ref() else {
+                return true;
+            };
+            if structural && !c.is_infallible() {
+                return false;
+            }
+            let ls = child_schema_ref(child_schemas, 0, left);
+            let rs = child_schema_ref(child_schemas, 1, right);
             if structural {
-                condition.as_ref().is_none_or(|c| {
-                    c.is_infallible()
-                        && goose_ir::split_join_condition_with(Some(c), &ls, &rs, |_| true)
-                            .0
-                            .iter()
-                            .all(|(a, b)| {
-                                a.data_type(&ls)
-                                    .is_ok_and(|ty| b.data_type(&rs).ok().as_ref() == Some(&ty))
-                            })
-                })
+                crate::rules::bindings::is_simple_bound_equi_join_safe(c, &ls, &rs, true)
+                    || goose_ir::split_join_condition_with(Some(c), &ls, &rs, |_| true)
+                        .0
+                        .iter()
+                        .all(|(a, b)| {
+                            a.data_type(&ls)
+                                .is_ok_and(|ty| b.data_type(&rs).ok().as_ref() == Some(&ty))
+                        })
             } else {
-                join_exprs_safe(&ls, &rs, condition.as_ref())
+                join_exprs_safe_with_output(&ls, &rs, Some(schema), Some(c))
             }
         }
         LogicalPlan::Aggregate {
@@ -284,18 +343,27 @@ fn node_infallible_inner(
             default_groups,
             schema,
         } => {
-            let source = input.schema_ref();
-            default_groups.is_empty()
-                && goose_ir::plan::validate_default_groups_with_sets(
-                    default_groups,
-                    group_exprs,
-                    grouping_sets,
-                    &source,
-                    schema,
-                )
-                .is_ok()
-                && aggr_exprs.iter().all(|e| e == &goose_ir::count_star())
-                && group_exprs.iter().all(|e| expr_ok(e, &source))
+            if !default_groups.is_empty()
+                || !aggr_exprs.iter().all(|e| e == &goose_ir::count_star())
+            {
+                return false;
+            }
+            if structural && !group_exprs.iter().all(Expr::is_infallible) {
+                return false;
+            }
+            let source = child_schema_ref(child_schemas, 0, input);
+            goose_ir::plan::validate_default_groups_with_sets(
+                default_groups,
+                group_exprs,
+                grouping_sets,
+                &source,
+                schema,
+            )
+            .is_ok()
+                && (structural
+                    || group_exprs
+                        .iter()
+                        .all(|e| expr_is_infallible(e, Some(&source))))
         }
         LogicalPlan::Window {
             input,
@@ -303,15 +371,27 @@ fn node_infallible_inner(
             partition_limit: None,
             ..
         } => {
-            let source = input.schema_ref();
-            window_exprs.iter().all(|w| {
+            if !window_exprs.iter().all(|w| {
                 w.func.is_rank()
                     && w.args.is_empty()
                     && w.filter.is_none()
                     && w.frame.is_none()
                     && w.order_by.is_empty()
-                    && w.partition_by.iter().all(|e| expr_ok(e, &source))
-            })
+            }) {
+                return false;
+            }
+            if structural {
+                window_exprs
+                    .iter()
+                    .all(|w| w.partition_by.iter().all(Expr::is_infallible))
+            } else {
+                let source = child_schema_ref(child_schemas, 0, input);
+                window_exprs.iter().all(|w| {
+                    w.partition_by
+                        .iter()
+                        .all(|e| expr_is_infallible(e, Some(&source)))
+                })
+            }
         }
         LogicalPlan::CteRef { id, schema } => cte_ok(*id, schema),
         _ => false,
@@ -319,21 +399,257 @@ fn node_infallible_inner(
 }
 
 pub(crate) fn node_is_infallible(plan: &LogicalPlan, scope: &Scope) -> bool {
-    node_infallible_inner(plan, false, |id, schema| {
+    node_infallible_inner(plan, false, None, |id, schema| {
         scope.get(&id).is_some_and(|p| {
             p.infallible && p.schema.as_deref().is_some_and(|s| safe_replay(s, schema))
         })
     })
 }
 
+pub(crate) fn node_is_infallible_with_schemas(
+    plan: &LogicalPlan,
+    scope: &Scope,
+    child_schemas: &[Arc<Schema>],
+) -> bool {
+    let cte_ok = |id, schema: &Schema| {
+        scope.get(&id).is_some_and(|p| {
+            p.infallible && p.schema.as_deref().is_some_and(|s| safe_replay(s, schema))
+        })
+    };
+    match child_schemas {
+        [] => node_infallible_inner(plan, false, Some(&[]), cte_ok),
+        [s0] => node_infallible_inner(plan, false, Some(&[s0.as_ref()]), cte_ok),
+        [s0, s1] => node_infallible_inner(plan, false, Some(&[s0.as_ref(), s1.as_ref()]), cte_ok),
+        _ => {
+            let refs: Vec<&Schema> = child_schemas.iter().map(Arc::as_ref).collect();
+            node_infallible_inner(plan, false, Some(&refs), cte_ok)
+        }
+    }
+}
+
 pub(crate) fn node_is_structurally_infallible(plan: &LogicalPlan, cte_safe: &SafeCtes) -> bool {
-    node_infallible_inner(plan, true, |id, schema| {
+    node_infallible_inner(plan, true, None, |id, schema| {
         cte_safe.get(&id).is_some_and(|p| safe_replay(p, schema))
     })
 }
 
+pub(crate) fn node_is_structurally_infallible_with_schemas(
+    plan: &LogicalPlan,
+    cte_safe: &SafeCtes,
+    child_schemas: &[Arc<Schema>],
+) -> bool {
+    let cte_ok = |id, schema: &Schema| cte_safe.get(&id).is_some_and(|p| safe_replay(p, schema));
+    match child_schemas {
+        [] => node_infallible_inner(plan, true, Some(&[]), cte_ok),
+        [s0] => node_infallible_inner(plan, true, Some(&[s0.as_ref()]), cte_ok),
+        [s0, s1] => node_infallible_inner(plan, true, Some(&[s0.as_ref(), s1.as_ref()]), cte_ok),
+        _ => {
+            let refs: Vec<&Schema> = child_schemas.iter().map(Arc::as_ref).collect();
+            node_infallible_inner(plan, true, Some(&refs), cte_ok)
+        }
+    }
+}
+
+fn node_infallible_with_memo_children(
+    plan: &LogicalPlan,
+    id: PlanId,
+    structural: bool,
+    memo: &PlanMemo,
+) -> bool {
+    let needs_schemas = match plan {
+        LogicalPlan::Join { condition, .. } => condition.is_some(),
+        LogicalPlan::Filter { .. } | LogicalPlan::Project { .. } => !structural,
+        LogicalPlan::Aggregate { .. } | LogicalPlan::Window { .. } => true,
+        _ => false,
+    };
+    if !needs_schemas {
+        return node_infallible_inner(plan, structural, None, |_, _| false);
+    }
+    let child_ids = memo.child_ids_of(id);
+    match child_ids {
+        [c0] => {
+            let s0 = memo.schema_of(*c0);
+            node_infallible_inner(plan, structural, Some(&[s0.as_ref()]), |_, _| false)
+        }
+        [c0, c1] => {
+            let s0 = memo.schema_of(*c0);
+            let s1 = memo.schema_of(*c1);
+            node_infallible_inner(
+                plan,
+                structural,
+                Some(&[s0.as_ref(), s1.as_ref()]),
+                |_, _| false,
+            )
+        }
+        _ => {
+            let arcs: Vec<Arc<Schema>> = child_ids.iter().map(|&cid| memo.schema_of(cid)).collect();
+            let refs: Vec<&Schema> = arcs.iter().map(Arc::as_ref).collect();
+            node_infallible_inner(plan, structural, Some(&refs), |_, _| false)
+        }
+    }
+}
+
+/// Memoized semantic infallibility check cached in [`PlanMemo`] across all optimizer passes.
+#[stacksafe::stacksafe]
+pub(crate) fn plan_is_infallible_memo(
+    plan: &LogicalPlan,
+    id: PlanId,
+    scope: ScopeId,
+    env: &CteEnv<'_>,
+    memo: &mut PlanMemo,
+) -> bool {
+    if let Some(cached) = memo.get_bool_fact(id, scope, FACT_INFALLIBLE) {
+        return cached;
+    }
+    let result = match plan {
+        LogicalPlan::WithCtes { ctes, body } => {
+            let child_ids: Vec<PlanId> = memo.child_ids_of(id).to_vec();
+            let mut cur_scope = scope;
+            let mut safe = true;
+            let mut def_meta: Vec<(u64, PlanId, ScopeId)> = Vec::with_capacity(ctes.len());
+            for (i, def) in ctes.iter().enumerate() {
+                let def_scope = memo.mask_scope(cur_scope, def.id);
+                let def_id = child_ids[i];
+                let prev_defs: Vec<_> = ctes[..i]
+                    .iter()
+                    .zip(&def_meta)
+                    .map(|(d, &(cid, pid, sid))| (cid, pid, sid, &d.plan))
+                    .collect();
+                let child_env = CteEnv::push_defs(env, prev_defs);
+                let def_safe =
+                    plan_is_infallible_memo(&def.plan, def_id, def_scope, &child_env, memo);
+                safe &= def_safe;
+                cur_scope = memo.extend_scope(cur_scope, def.id, def_id, def_scope);
+                def_meta.push((def.id, def_id, def_scope));
+            }
+            let all_defs: Vec<_> = ctes
+                .iter()
+                .zip(&def_meta)
+                .map(|(d, &(cid, pid, sid))| (cid, pid, sid, &d.plan))
+                .collect();
+            let body_env = CteEnv::push_defs(env, all_defs);
+            let body_id = child_ids[ctes.len()];
+            safe && plan_is_infallible_memo(body, body_id, cur_scope, &body_env, memo)
+        }
+        LogicalPlan::CteRef { id: cte_id, schema } => {
+            if let Some((def_plan_id, def_scope)) = memo.resolve_cte(scope, *cte_id) {
+                let producer_safe = if let Some(cached) =
+                    memo.get_bool_fact(def_plan_id, def_scope, FACT_INFALLIBLE)
+                {
+                    cached
+                } else if let Some((def_plan, def_env)) = env.resolve(def_plan_id, def_scope) {
+                    plan_is_infallible_memo(def_plan, def_plan_id, def_scope, def_env, memo)
+                } else {
+                    false
+                };
+                producer_safe && safe_replay(&memo.schema_of(def_plan_id), schema)
+            } else {
+                false
+            }
+        }
+        _ => {
+            let mut node_ok = node_infallible_with_memo_children(plan, id, false, memo);
+            if node_ok {
+                let child_ids: Vec<PlanId> = memo.child_ids_of(id).to_vec();
+                for (child, &cid) in plan.children().into_iter().zip(&child_ids) {
+                    if !plan_is_infallible_memo(child, cid, scope, env, memo) {
+                        node_ok = false;
+                        break;
+                    }
+                }
+            }
+            node_ok
+        }
+    };
+    memo.set_bool_fact(id, scope, FACT_INFALLIBLE, result);
+    result
+}
+
+/// Memoized structural infallibility check cached in [`PlanMemo`] across all optimizer passes.
+#[stacksafe::stacksafe]
+pub(crate) fn plan_is_structurally_infallible_memo(
+    plan: &LogicalPlan,
+    id: PlanId,
+    scope: ScopeId,
+    env: &CteEnv<'_>,
+    memo: &mut PlanMemo,
+) -> bool {
+    if let Some(cached) = memo.get_bool_fact(id, scope, FACT_STRUCT_INFALLIBLE) {
+        return cached;
+    }
+    let result = match plan {
+        LogicalPlan::WithCtes { ctes, body } => {
+            let child_ids: Vec<PlanId> = memo.child_ids_of(id).to_vec();
+            let mut cur_scope = scope;
+            let mut safe = true;
+            let mut def_meta: Vec<(u64, PlanId, ScopeId)> = Vec::with_capacity(ctes.len());
+            for (i, def) in ctes.iter().enumerate() {
+                let def_scope = memo.mask_scope(cur_scope, def.id);
+                let def_id = child_ids[i];
+                let prev_defs: Vec<_> = ctes[..i]
+                    .iter()
+                    .zip(&def_meta)
+                    .map(|(d, &(cid, pid, sid))| (cid, pid, sid, &d.plan))
+                    .collect();
+                let child_env = CteEnv::push_defs(env, prev_defs);
+                let def_safe = plan_is_structurally_infallible_memo(
+                    &def.plan, def_id, def_scope, &child_env, memo,
+                );
+                safe &= def_safe;
+                cur_scope = memo.extend_scope(cur_scope, def.id, def_id, def_scope);
+                def_meta.push((def.id, def_id, def_scope));
+            }
+            let all_defs: Vec<_> = ctes
+                .iter()
+                .zip(&def_meta)
+                .map(|(d, &(cid, pid, sid))| (cid, pid, sid, &d.plan))
+                .collect();
+            let body_env = CteEnv::push_defs(env, all_defs);
+            let body_id = child_ids[ctes.len()];
+            safe && plan_is_structurally_infallible_memo(body, body_id, cur_scope, &body_env, memo)
+        }
+        LogicalPlan::CteRef { id: cte_id, schema } => {
+            if let Some((def_plan_id, def_scope)) = memo.resolve_cte(scope, *cte_id) {
+                let producer_safe = if let Some(cached) =
+                    memo.get_bool_fact(def_plan_id, def_scope, FACT_STRUCT_INFALLIBLE)
+                {
+                    cached
+                } else if let Some((def_plan, def_env)) = env.resolve(def_plan_id, def_scope) {
+                    plan_is_structurally_infallible_memo(
+                        def_plan,
+                        def_plan_id,
+                        def_scope,
+                        def_env,
+                        memo,
+                    )
+                } else {
+                    false
+                };
+                producer_safe && safe_replay(&memo.schema_of(def_plan_id), schema)
+            } else {
+                false
+            }
+        }
+        _ => {
+            let mut node_ok = node_infallible_with_memo_children(plan, id, true, memo);
+            if node_ok {
+                let child_ids: Vec<PlanId> = memo.child_ids_of(id).to_vec();
+                for (child, &cid) in plan.children().into_iter().zip(&child_ids) {
+                    if !plan_is_structurally_infallible_memo(child, cid, scope, env, memo) {
+                        node_ok = false;
+                        break;
+                    }
+                }
+            }
+            node_ok
+        }
+    };
+    memo.set_bool_fact(id, scope, FACT_STRUCT_INFALLIBLE, result);
+    result
+}
+
 fn node_is_infallible_bool(plan: &LogicalPlan, cte_safe: &SafeCtes) -> bool {
-    node_infallible_inner(plan, false, |id, schema| {
+    node_infallible_inner(plan, false, None, |id, schema| {
         cte_safe.get(&id).is_some_and(|p| safe_replay(p, schema))
     })
 }
@@ -389,17 +705,31 @@ pub(crate) fn derive_node_props(
     LogicalProperties::from_children(plan, child_props)
 }
 
-pub(crate) fn derive_node_props_with_schemas(
+pub(crate) fn derive_node_props_with_output_schema(
     plan: &LogicalPlan,
     scope: &Scope,
     child_props: Vec<LogicalProperties>,
     child_schemas: &[Arc<Schema>],
+    out_schema: Option<Arc<Schema>>,
 ) -> LogicalProperties {
     if matches!(plan, LogicalPlan::CteRef { .. }) {
         return derive_node_props(plan, scope, child_props);
     }
-    let refs: Vec<&Schema> = child_schemas.iter().map(Arc::as_ref).collect();
-    LogicalProperties::from_children_with_schemas(plan, child_props, &refs)
+    let call = |refs: &[&Schema]| match out_schema {
+        Some(schema) => {
+            LogicalProperties::from_children_with_output_schema(plan, child_props, refs, schema)
+        }
+        None => LogicalProperties::from_children_with_schemas(plan, child_props, refs),
+    };
+    match child_schemas {
+        [] => call(&[]),
+        [s0] => call(&[s0.as_ref()]),
+        [s0, s1] => call(&[s0.as_ref(), s1.as_ref()]),
+        _ => {
+            let refs: Vec<&Schema> = child_schemas.iter().map(Arc::as_ref).collect();
+            call(&refs)
+        }
+    }
 }
 
 /// Two-pass O(N) analysis precomputing which CTE definitions in each `WithCtes`
@@ -670,6 +1000,281 @@ impl CteBlockAnalysis {
         }
     }
 
+    /// Lightweight memo-backed analysis: skips `pass1_safe` completely (infallibility comes from
+    /// `PlanMemo::bool_facts`) and skips `pass2_mark` entirely when the plan contains no CTEs.
+    pub fn analyze_with_memo(root: &LogicalPlan, root_id: PlanId, memo: &mut PlanMemo) -> Self {
+        let features = memo.features_of(root_id);
+        if !features.intersects(PlanFeatures::HAS_CTE.union(PlanFeatures::HAS_SUBQUERY_OR_OUTER)) {
+            return Self {
+                blocked_by_with: HashMap::new(),
+                node_safe: HashMap::new(),
+                cross_eq_cache: HashMap::new(),
+                bounds: BoundsCache::default(),
+                schema_lens: HashMap::new(),
+            };
+        }
+        #[stacksafe::stacksafe]
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "Memoized CTE-blocking pass threads scope, CteEnv, and PlanMemo"
+        )]
+        fn pass2_mark_memo(
+            plan: &LogicalPlan,
+            id: PlanId,
+            scope: ScopeId,
+            env: &CteEnv<'_>,
+            in_subquery: bool,
+            blocked: bool,
+            owner_of: &mut HashMap<u64, usize>,
+            blocked_by_with: &mut HashMap<usize, HashSet<u64>>,
+            subquery_ctes: &mut Vec<usize>,
+            memo: &mut PlanMemo,
+        ) {
+            let features = memo.features_of(id);
+            if !features
+                .intersects(PlanFeatures::HAS_CTE.union(PlanFeatures::HAS_SUBQUERY_OR_OUTER))
+            {
+                return;
+            }
+            let child_ids: Vec<PlanId> = memo.child_ids_of(id).to_vec();
+            if let LogicalPlan::WithCtes { ctes, body } = plan {
+                let with_ptr = ctes.as_ptr() as usize;
+                if in_subquery {
+                    subquery_ctes.push(with_ptr);
+                }
+                blocked_by_with.entry(with_ptr).or_default();
+                let mut undo = Vec::with_capacity(ctes.len());
+                let mut cur_scope = scope;
+                let mut def_meta = Vec::with_capacity(ctes.len());
+                for (i, def) in ctes.iter().enumerate() {
+                    let prev = owner_of.insert(def.id, with_ptr);
+                    undo.push((def.id, prev));
+                    let def_scope = memo.mask_scope(cur_scope, def.id);
+                    let def_id = child_ids[i];
+                    cur_scope = memo.extend_scope(cur_scope, def.id, def_id, def_scope);
+                    def_meta.push((def.id, def_id, def_scope));
+                }
+                let all_defs: Vec<_> = ctes
+                    .iter()
+                    .zip(&def_meta)
+                    .map(|(d, &(cid, pid, sid))| (cid, pid, sid, &d.plan))
+                    .collect();
+                let body_env = CteEnv::push_defs(env, all_defs);
+                let body_id = child_ids[ctes.len()];
+                pass2_mark_memo(
+                    body,
+                    body_id,
+                    cur_scope,
+                    &body_env,
+                    in_subquery,
+                    blocked,
+                    owner_of,
+                    blocked_by_with,
+                    subquery_ctes,
+                    memo,
+                );
+                for ((i, def), (cid, prev)) in ctes.iter().enumerate().zip(undo).rev() {
+                    match prev {
+                        Some(owner) => {
+                            owner_of.insert(cid, owner);
+                        }
+                        None => {
+                            owner_of.remove(&cid);
+                        }
+                    }
+                    let def_blocked = blocked
+                        || blocked_by_with
+                            .get(&with_ptr)
+                            .is_some_and(|s| s.contains(&def.id));
+                    let (_, def_id, def_scope) = def_meta[i];
+                    let prev_defs: Vec<_> = ctes[..i]
+                        .iter()
+                        .zip(&def_meta[..i])
+                        .map(|(d, &(id0, pid0, sid0))| (id0, pid0, sid0, &d.plan))
+                        .collect();
+                    let child_env = CteEnv::push_defs(env, prev_defs);
+                    pass2_mark_memo(
+                        &def.plan,
+                        def_id,
+                        def_scope,
+                        &child_env,
+                        in_subquery,
+                        def_blocked,
+                        owner_of,
+                        blocked_by_with,
+                        subquery_ctes,
+                        memo,
+                    );
+                }
+                return;
+            }
+            if features.intersects(PlanFeatures::HAS_SUBQUERY_OR_OUTER) {
+                crate::rules::cte::visit_direct_subqueries(plan, &mut |sub| {
+                    let sub_id = memo.intern(sub);
+                    pass2_mark_memo(
+                        sub,
+                        sub_id,
+                        scope,
+                        env,
+                        true,
+                        blocked,
+                        owner_of,
+                        blocked_by_with,
+                        subquery_ctes,
+                        memo,
+                    );
+                });
+            }
+            if let LogicalPlan::CteRef { id: cte_id, .. } = plan {
+                if blocked
+                    && let Some(&owner) = owner_of.get(cte_id)
+                    && let Some(set) = blocked_by_with.get_mut(&owner)
+                {
+                    set.insert(*cte_id);
+                }
+                return;
+            }
+            match plan {
+                LogicalPlan::Join {
+                    kind:
+                        goose_ir::JoinKind::Regular(JoinType::Left | JoinType::LeftAnti)
+                        | goose_ir::JoinKind::Asof(_),
+                    left,
+                    right,
+                    ..
+                } => {
+                    let right_safe = plan_is_infallible_memo(right, child_ids[1], scope, env, memo);
+                    pass2_mark_memo(
+                        right,
+                        child_ids[1],
+                        scope,
+                        env,
+                        in_subquery,
+                        blocked,
+                        owner_of,
+                        blocked_by_with,
+                        subquery_ctes,
+                        memo,
+                    );
+                    pass2_mark_memo(
+                        left,
+                        child_ids[0],
+                        scope,
+                        env,
+                        in_subquery,
+                        blocked || !right_safe,
+                        owner_of,
+                        blocked_by_with,
+                        subquery_ctes,
+                        memo,
+                    );
+                }
+                LogicalPlan::Join {
+                    kind: goose_ir::JoinKind::Regular(JoinType::Right),
+                    left,
+                    right,
+                    ..
+                } => {
+                    let left_safe = plan_is_infallible_memo(left, child_ids[0], scope, env, memo);
+                    pass2_mark_memo(
+                        left,
+                        child_ids[0],
+                        scope,
+                        env,
+                        in_subquery,
+                        blocked,
+                        owner_of,
+                        blocked_by_with,
+                        subquery_ctes,
+                        memo,
+                    );
+                    pass2_mark_memo(
+                        right,
+                        child_ids[1],
+                        scope,
+                        env,
+                        in_subquery,
+                        blocked || !left_safe,
+                        owner_of,
+                        blocked_by_with,
+                        subquery_ctes,
+                        memo,
+                    );
+                }
+                LogicalPlan::Join { left, right, .. } => {
+                    let left_safe = plan_is_infallible_memo(left, child_ids[0], scope, env, memo);
+                    let right_safe = plan_is_infallible_memo(right, child_ids[1], scope, env, memo);
+                    pass2_mark_memo(
+                        left,
+                        child_ids[0],
+                        scope,
+                        env,
+                        in_subquery,
+                        blocked || !right_safe,
+                        owner_of,
+                        blocked_by_with,
+                        subquery_ctes,
+                        memo,
+                    );
+                    pass2_mark_memo(
+                        right,
+                        child_ids[1],
+                        scope,
+                        env,
+                        in_subquery,
+                        blocked || !left_safe,
+                        owner_of,
+                        blocked_by_with,
+                        subquery_ctes,
+                        memo,
+                    );
+                }
+                _ => {
+                    for (child, &cid) in plan.children().into_iter().zip(&child_ids) {
+                        pass2_mark_memo(
+                            child,
+                            cid,
+                            scope,
+                            env,
+                            in_subquery,
+                            blocked,
+                            owner_of,
+                            blocked_by_with,
+                            subquery_ctes,
+                            memo,
+                        );
+                    }
+                }
+            }
+        }
+        let mut owner_of = HashMap::new();
+        let mut blocked_by_with = HashMap::new();
+        let mut subquery_ctes = Vec::new();
+        let empty_env = CteEnv::empty();
+        pass2_mark_memo(
+            root,
+            root_id,
+            ScopeId::EMPTY,
+            &empty_env,
+            false,
+            false,
+            &mut owner_of,
+            &mut blocked_by_with,
+            &mut subquery_ctes,
+            memo,
+        );
+        for with_ptr in subquery_ctes {
+            blocked_by_with.remove(&with_ptr);
+        }
+        Self {
+            blocked_by_with,
+            node_safe: HashMap::new(),
+            cross_eq_cache: HashMap::new(),
+            bounds: BoundsCache::default(),
+            schema_lens: HashMap::new(),
+        }
+    }
+
     pub(crate) fn is_blocked(&self, with_ptr: usize, cte_id: u64) -> bool {
         self.blocked_by_with
             .get(&with_ptr)
@@ -736,6 +1341,11 @@ impl CteBlockAnalysis {
     pub(crate) fn set_node_safe(&mut self, plan: &LogicalPlan, safe: bool) {
         self.node_safe
             .insert(plan as *const LogicalPlan as usize, safe);
+    }
+
+    pub(crate) fn has_node_safe(&self, plan: &LogicalPlan) -> bool {
+        self.node_safe
+            .contains_key(&(plan as *const LogicalPlan as usize))
     }
 
     #[stacksafe::stacksafe]

@@ -36,6 +36,11 @@ use goose_ir::domain::ProvenDomain;
 use goose_ir::domain::ValueDomain;
 use goose_ir::domain::ValueRange;
 use goose_ir::lit;
+use goose_ir::memo::CteEnv;
+use goose_ir::memo::PlanFeatures;
+use goose_ir::memo::PlanId;
+use goose_ir::memo::PlanMemo;
+use goose_ir::memo::ScopeId;
 use goose_ir::properties::LogicalProperties;
 use goose_ir::properties::MAX_DOMAIN_RANGES;
 use goose_ir::properties::SchemaSlotIndex;
@@ -63,10 +68,11 @@ use super::predicate_pushdown::substitute_columns;
 use crate::OptimizerRule;
 use crate::algebra::CteBlockAnalysis;
 use crate::algebra::Scope;
-use crate::algebra::derive_node_props_with_schemas;
+use crate::algebra::derive_node_props_with_output_schema;
 use crate::algebra::join_exprs_safe;
-use crate::algebra::node_is_infallible;
+use crate::algebra::node_is_infallible_with_schemas;
 use crate::algebra::plan_is_infallible_in_scope_mut;
+use crate::algebra::plan_is_infallible_memo;
 use crate::algebra::restore_scope;
 
 #[cfg(feature = "test-utils")]
@@ -115,26 +121,122 @@ fn bound(e: &Expr, s: &goose_ir::Schema) -> Option<Expr> {
     map_columns(e, |c| resolved_col_ref(s, resolved_slot(c, s)?))
 }
 
-fn child_slot_in_root(child_schema: &Schema, i: usize, root: &Schema) -> Option<(usize, Expr)> {
-    let field = child_schema.fields.get(i)?;
-    let col = if field.id.is_some() {
-        goose_ir::col_ref(field)
-    } else {
-        goose_ir::col_typed(
-            field.qualifier.clone(),
-            &field.name,
-            field.data_type.clone(),
-        )
-    };
-    let output = resolved_slot(&col, root)?;
-    Some((output, resolved_col_ref(root, output)?))
+fn resolved_slot_in(e: &Expr, index: &SchemaSlotIndex<'_>) -> Option<usize> {
+    let i = index.unique_slot(e)?;
+    let f = index.schema().fields.get(i)?;
+    index.resolved_col_ref(i)?;
+    let fid = f.column_id();
+    (fid.is_bound() && Some(fid) == column_id(e)).then_some(i)
 }
 
-fn bound_in_root(e: &Expr, child_schema: &Schema, root: &Schema) -> Option<Expr> {
+fn child_slot_in_root_indexed(
+    child_schema: &Schema,
+    i: usize,
+    root_index: &SchemaSlotIndex<'_>,
+) -> Option<(usize, Expr)> {
+    let field = child_schema.fields.get(i)?;
+    let fid = field.column_id();
+    if !fid.is_bound() {
+        return None;
+    }
+    let col = goose_ir::col_ref(field);
+    let output = root_index.unique_slot(&col)?;
+    let rf = root_index.schema().fields.get(output)?;
+    if rf.column_id() != fid {
+        return None;
+    }
+    let resolved = root_index.resolved_col_ref(output)?;
+    Some((output, resolved))
+}
+
+fn bound_in_root_from_schema(
+    e: &Expr,
+    child_schema: &Schema,
+    root_index: &SchemaSlotIndex<'_>,
+) -> Option<Expr> {
     map_columns(e, |c| {
-        let i = resolved_slot(c, child_schema)?;
-        Some(child_slot_in_root(child_schema, i, root)?.1)
+        let id = column_id(c)?;
+        if !id.is_bound() {
+            return None;
+        }
+        let mut found = None;
+        for (idx, f) in child_schema.fields.iter().enumerate() {
+            if f.column_id() == id {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(idx);
+            }
+        }
+        let i = found?;
+        Some(child_slot_in_root_indexed(child_schema, i, root_index)?.1)
     })
+}
+
+fn for_each_conjunct_ref(e: &Expr, f: &mut impl FnMut(&Expr) -> bool) -> bool {
+    match e {
+        Expr::BinaryExpr {
+            left,
+            op: BinaryOp::And,
+            right,
+            ..
+        } => for_each_conjunct_ref(left, f) && for_each_conjunct_ref(right, f),
+        other => f(other),
+    }
+}
+
+fn bound_in_root_indexed(
+    e: &Expr,
+    child_index: &SchemaSlotIndex<'_>,
+    root_index: &SchemaSlotIndex<'_>,
+) -> Option<Expr> {
+    let child_schema = child_index.schema();
+    map_columns(e, |c| {
+        let i = resolved_slot_in(c, child_index)?;
+        Some(child_slot_in_root_indexed(child_schema, i, root_index)?.1)
+    })
+}
+
+fn constrained_column_in(e: &Expr, index: &SchemaSlotIndex<'_>) -> Option<usize> {
+    let key = |e| resolved_slot_in(e, index);
+    match e {
+        Expr::BinaryExpr {
+            left, op, right, ..
+        } if op.is_comparison() && literal(right) => key(left),
+        Expr::BinaryExpr {
+            left, op, right, ..
+        } if op.is_comparison() && literal(left) => key(right),
+        Expr::Between {
+            expr, low, high, ..
+        } if literal(low) && literal(high) => key(expr),
+        Expr::InList { expr, list, .. } if list.iter().all(literal) => key(expr),
+        Expr::IsNotNull(e) => key(e),
+        _ => None,
+    }
+}
+
+fn predicate_may_have_col_edge(e: &Expr) -> bool {
+    match e {
+        Expr::BinaryExpr {
+            left,
+            op: BinaryOp::And,
+            right,
+            ..
+        } => predicate_may_have_col_edge(left) || predicate_may_have_col_edge(right),
+        Expr::BinaryExpr {
+            op: BinaryOp::Or, ..
+        } => true,
+        Expr::BinaryExpr {
+            left,
+            op: BinaryOp::Eq | BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq,
+            right,
+            ..
+        } => {
+            !matches!(left.as_ref(), Expr::Literal(_))
+                && !matches!(right.as_ref(), Expr::Literal(_))
+        }
+        _ => false,
+    }
 }
 fn literal(e: &Expr) -> bool {
     matches!(e, Expr::Literal(_))
@@ -257,10 +359,17 @@ fn restrictions(
     vec![]
 }
 
-fn transfer(p: &Expr, edge: BinaryOp, schema: &Schema, source: usize, dest: usize) -> Option<Expr> {
+fn transfer_indexed(
+    p: &Expr,
+    edge: BinaryOp,
+    root_index: &SchemaSlotIndex<'_>,
+    source: usize,
+    dest: usize,
+) -> Option<Expr> {
     use BinaryOp::*;
+    let schema = root_index.schema();
     let (from, to) = (schema.field(source), schema.field(dest));
-    let target = resolved_col_ref(schema, dest)?;
+    let target = root_index.resolved_col_ref(dest)?;
     if edge == Eq {
         let pred = rename_constraint(p.clone(), &target);
         if from.data_type == to.data_type {
@@ -283,13 +392,13 @@ fn transfer(p: &Expr, edge: BinaryOp, schema: &Schema, source: usize, dest: usiz
         ..
     } = p
     {
-        let c = resolved_col_ref(schema, source)?;
+        let c = root_index.resolved_col_ref(source)?;
         let endpoint = if matches!(edge, Lt | LtEq) {
             c.lte(*high.clone())
         } else {
             c.gte(*low.clone())
         };
-        return transfer(&endpoint, edge, schema, source, dest);
+        return transfer_indexed(&endpoint, edge, root_index, source, dest);
     }
     if from.data_type != to.data_type {
         return None;
@@ -453,11 +562,18 @@ impl VariantFacts {
     }
 }
 
-fn derive_variant_facts(plan: &LogicalPlan, mut child_facts: Vec<VariantFacts>) -> VariantFacts {
+fn derive_variant_facts(
+    plan: &LogicalPlan,
+    mut child_facts: Vec<VariantFacts>,
+    child_schemas: &[Arc<Schema>],
+) -> VariantFacts {
     match plan {
         LogicalPlan::Filter { input, predicate } => {
             let mut out = child_facts.pop().unwrap_or_default();
-            let schema = input.schema_ref();
+            let schema = match child_schemas.first() {
+                Some(s) => Cow::Borrowed(s.as_ref()),
+                None => input.schema_ref(),
+            };
             if schema
                 .fields
                 .iter()
@@ -477,8 +593,22 @@ fn derive_variant_facts(plan: &LogicalPlan, mut child_facts: Vec<VariantFacts>) 
             let mut kids = child_facts.into_iter();
             let mut out = kids.next().unwrap_or_default();
             let right_facts = kids.next().unwrap_or_default();
-            let left_schema = left.schema_ref();
-            let right_schema = right.schema_ref();
+            let left_schema = match child_schemas.first() {
+                Some(s) => Cow::Borrowed(s.as_ref()),
+                None => left.schema_ref(),
+            };
+            let right_schema = match child_schemas.get(1) {
+                Some(s) => Cow::Borrowed(s.as_ref()),
+                None => right.schema_ref(),
+            };
+            let has_variant = left_schema
+                .fields
+                .iter()
+                .chain(&right_schema.fields)
+                .any(|f| f.data_type == DataType::Variant);
+            if out.is_empty() && right_facts.is_empty() && !has_variant {
+                return VariantFacts::default();
+            }
             let lw = left_schema.len();
             merge_shifted(
                 &mut out.eq_literals,
@@ -496,11 +626,6 @@ fn derive_variant_facts(plan: &LogicalPlan, mut child_facts: Vec<VariantFacts>) 
                 lw,
                 |(a, b), d| (a + d, b + d),
             );
-            let has_variant = left_schema
-                .fields
-                .iter()
-                .chain(&right_schema.fields)
-                .any(|f| f.data_type == DataType::Variant);
             if has_variant && let Some(cond) = condition {
                 out.record_predicate(cond, &left_schema.merge(&right_schema));
             }
@@ -522,6 +647,7 @@ struct BoundaryInfo<'a> {
 
 struct Facts<'a> {
     allow_ineq: bool,
+    has_strict_edge: bool,
     // Each edge describes the target relative to the source.
     neighbors: BTreeMap<usize, Vec<(usize, BinaryOp)>>,
     predicates: Vec<(usize, Expr)>,
@@ -535,6 +661,7 @@ impl<'a> Facts<'a> {
     fn new(allow_ineq: bool) -> Self {
         Self {
             allow_ineq,
+            has_strict_edge: false,
             neighbors: BTreeMap::new(),
             predicates: Vec::new(),
             seen: HashSet::new(),
@@ -542,7 +669,7 @@ impl<'a> Facts<'a> {
             boundaries: HashMap::new(),
         }
     }
-    fn edge(&mut self, schema: &Schema, l: &Expr, op: BinaryOp, r: &Expr) {
+    fn edge(&mut self, root_index: &SchemaSlotIndex<'_>, l: &Expr, op: BinaryOp, r: &Expr) {
         use BinaryOp::*;
         if !self.allow_ineq && op != Eq {
             return;
@@ -570,13 +697,16 @@ impl<'a> Facts<'a> {
                     && expr.get_type().is_integer()
                     && expr.get_type().widens_to(data_type) =>
             {
-                resolved_slot(expr, schema)
+                resolved_slot_in(expr, root_index)
             }
-            _ => resolved_slot(e, schema),
+            _ => resolved_slot_in(e, root_index),
         };
         if let (Some(l), Some(r)) = (key(l), key(r))
             && (l != r || matches!(op, Lt | Gt))
         {
+            if matches!(op, Lt | Gt) {
+                self.has_strict_edge = true;
+            }
             self.neighbors
                 .entry(l)
                 .or_default()
@@ -588,7 +718,7 @@ impl<'a> Facts<'a> {
     // strongly connected component of the `{Eq, Lt, LtEq}` subgraph (O(V + E) Tarjan SCC).
     fn strict_cycle(&self) -> bool {
         use BinaryOp::*;
-        if self.neighbors.is_empty() {
+        if !self.has_strict_edge || self.neighbors.is_empty() {
             return false;
         }
         let n = self.neighbors.len();
@@ -675,19 +805,29 @@ impl<'a> Facts<'a> {
         false
     }
 
-    fn record(&mut self, schema: &Schema, p: &Expr) {
-        for e in split_conjunction(p.clone()) {
-            if let Expr::BinaryExpr {
-                left, op, right, ..
-            } = &e
-            {
-                self.edge(schema, left, *op, right);
-            }
-            if let Some(i) = constrained_column(&e, schema)
-                && ExprKey::new(&e, schema).is_some_and(|k| self.seen.insert(k))
-            {
-                self.predicates.push((i, e));
-            }
+    #[stacksafe::stacksafe]
+    fn record(&mut self, root_index: &SchemaSlotIndex<'_>, p: &Expr) {
+        if let Expr::BinaryExpr {
+            left,
+            op: BinaryOp::And,
+            right,
+            ..
+        } = p
+        {
+            self.record(root_index, left);
+            self.record(root_index, right);
+            return;
+        }
+        if let Expr::BinaryExpr {
+            left, op, right, ..
+        } = p
+        {
+            self.edge(root_index, left, *op, right);
+        }
+        if let Some(i) = constrained_column_in(p, root_index)
+            && ExprKey::with_index(p, root_index).is_some_and(|k| self.seen.insert(k))
+        {
+            self.predicates.push((i, p.clone()));
         }
     }
     #[stacksafe::stacksafe]
@@ -695,36 +835,53 @@ impl<'a> Facts<'a> {
         &mut self,
         p: &'a LogicalPlan,
         scope: &mut Scope,
-        root: &Schema,
+        root_index: &SchemaSlotIndex<'_>,
         joins_safe: bool,
         view: PropView<'a>,
     ) {
+        let root = root_index.schema();
         match p {
             LogicalPlan::Filter { input, predicate } => {
-                let in_schema = input.schema_ref();
+                let child_view = view.child(0);
+                let in_schema = match child_view.schema() {
+                    Some(s) => Cow::Borrowed(s),
+                    None => input.schema_ref(),
+                };
+                let same_as_root = std::ptr::eq(in_schema.as_ref(), root);
                 let mut saw_fallible = false;
-                for c in split_conjunction(predicate.clone()) {
-                    if !super::predicate_pushdown::expr_is_total_for_filter(&c, &in_schema) {
+                for_each_conjunct_ref(predicate, &mut |c| {
+                    if !super::predicate_pushdown::expr_is_total_for_filter(c, &in_schema) {
                         saw_fallible = true;
-                        break;
+                        return false;
                     }
-                    if let Some(pred) = bound_in_root(&c, &in_schema, root) {
-                        self.record(root, &pred);
+                    let pred = if same_as_root {
+                        bound_in_root_indexed(c, root_index, root_index)
+                    } else {
+                        bound_in_root_from_schema(c, &in_schema, root_index)
+                    };
+                    if let Some(pred) = pred {
+                        self.record(root_index, &pred);
                     }
                     if self.allow_ineq {
-                        for box_pred in super::disjunction::scan_bounds(&c, &in_schema) {
-                            if let Some(pred) = bound_in_root(&box_pred, &in_schema, root) {
-                                self.record(root, &pred);
+                        for box_pred in super::disjunction::scan_bounds(c, &in_schema) {
+                            let pred = if same_as_root {
+                                bound_in_root_indexed(&box_pred, root_index, root_index)
+                            } else {
+                                bound_in_root_from_schema(&box_pred, &in_schema, root_index)
+                            };
+                            if let Some(pred) = pred {
+                                self.record(root_index, &pred);
                             }
                         }
                     }
-                }
+                    true
+                });
                 // A total filter can still read proven domains at a projection boundary.
                 if !saw_fallible
                     && (joins_safe
                         || (!in_region(input) && expr_is_infallible(predicate, Some(&in_schema))))
                 {
-                    self.collect(input, scope, root, joins_safe, view.child(0));
+                    self.collect(input, scope, root_index, joins_safe, child_view);
                 }
             }
             LogicalPlan::Join {
@@ -732,16 +889,41 @@ impl<'a> Facts<'a> {
                 right,
                 kind: goose_ir::JoinKind::Regular(JoinType::Inner | JoinType::Cross),
                 condition,
+                schema,
                 ..
             } if joins_safe => {
-                if let Some(p) = condition
-                    && let Some(pred) =
-                        bound_in_root(p, &left.schema().merge(&right.schema()), root)
-                {
-                    self.record(root, &pred);
+                let left_view = view.child(0);
+                let right_view = view.child(1);
+                if let Some(cond) = condition {
+                    let ls = match left_view.schema() {
+                        Some(s) => Cow::Borrowed(s),
+                        None => left.schema_ref(),
+                    };
+                    let rs = match right_view.schema() {
+                        Some(s) => Cow::Borrowed(s),
+                        None => right.schema_ref(),
+                    };
+                    let owned_merged;
+                    let join_schema: &Schema = if schema.len() == ls.len() + rs.len()
+                        && schema.fields[..ls.len()] == ls.fields
+                        && schema.fields[ls.len()..] == rs.fields
+                    {
+                        schema
+                    } else {
+                        owned_merged = ls.merge(&rs);
+                        &owned_merged
+                    };
+                    let pred = if std::ptr::eq(join_schema, root) {
+                        bound_in_root_indexed(cond, root_index, root_index)
+                    } else {
+                        bound_in_root_from_schema(cond, join_schema, root_index)
+                    };
+                    if let Some(pred) = pred {
+                        self.record(root_index, &pred);
+                    }
                 }
-                self.collect(left, scope, root, true, view.child(0));
-                self.collect(right, scope, root, true, view.child(1));
+                self.collect(left, scope, root_index, true, left_view);
+                self.collect(right, scope, root_index, true, right_view);
             }
             LogicalPlan::Union { .. }
             | LogicalPlan::Sort { .. }
@@ -763,7 +945,7 @@ impl<'a> Facts<'a> {
                         &owned
                     }
                 };
-                let root_col = |i: usize| child_slot_in_root(&schema, i, root);
+                let root_col = |i: usize| child_slot_in_root_indexed(&schema, i, root_index);
                 for i in 0..schema.len() {
                     if let Some((output, _)) = root_col(i) {
                         self.boundaries.insert(
@@ -783,7 +965,7 @@ impl<'a> Facts<'a> {
                         }
                         if self.allow_ineq {
                             for pred in restrictions(props, i, root, output) {
-                                self.record(root, &pred);
+                                self.record(root_index, &pred);
                             }
                         }
                     }
@@ -794,7 +976,7 @@ impl<'a> Facts<'a> {
                             if let (Some((_, a)), Some((_, b))) =
                                 (root_col(pair[0]), root_col(pair[1]))
                             {
-                                self.edge(root, &a, BinaryOp::Eq, &b);
+                                self.edge(root_index, &a, BinaryOp::Eq, &b);
                             }
                         }
                     }
@@ -803,7 +985,7 @@ impl<'a> Facts<'a> {
                             if let Ok(slot_idx) = usize::try_from(*slot_idx + vf.lit_shift)
                                 && let Some((_, col)) = root_col(slot_idx)
                             {
-                                self.record(root, &col.eq(lit_expr.clone()));
+                                self.record(root_index, &col.eq(lit_expr.clone()));
                             }
                         }
                         for &(a, b) in &vf.eq_cols {
@@ -812,7 +994,7 @@ impl<'a> Facts<'a> {
                                 usize::try_from(b + vf.col_shift),
                             ) && let (Some((_, fa)), Some((_, fb))) = (root_col(a), root_col(b))
                             {
-                                self.edge(root, &fa, BinaryOp::Eq, &fb);
+                                self.edge(root_index, &fa, BinaryOp::Eq, &fb);
                             }
                         }
                     }
@@ -3121,6 +3303,8 @@ struct PropagateFlags {
     defer: bool,
     keep_cache: bool,
     allow_ineq: bool,
+    need_region_facts: bool,
+    need_props: bool,
 }
 
 struct RewriteCtx<'a> {
@@ -3181,6 +3365,10 @@ fn derive_post_rewrite_enforced(
 }
 
 #[stacksafe::stacksafe]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Threads CTE scopes, region flags, PropArena, and optional PlanMemo"
+)]
 fn propagate(
     mut plan: LogicalPlan,
     scope: &mut Scope,
@@ -3188,13 +3376,112 @@ fn propagate(
     flags: PropagateFlags,
     analysis: &CteBlockAnalysis,
     arena: &mut PropArena,
+    mut memo: Option<&mut PlanMemo>,
+    orig_id: Option<PlanId>,
+    scope_id: ScopeId,
+    env: &CteEnv<'_>,
     rewrite: &mut impl FnMut(
         LogicalPlan,
         RewriteCtx<'_>,
     ) -> Result<Transformed<LogicalPlan>, goose_ir::IrError>,
 ) -> Result<PropagateOut, goose_ir::IrError> {
+    if flags.allow_ineq
+        && !flags.defer
+        && !flags.keep_cache
+        && !flags.need_region_facts
+        && let (Some(id), Some(m)) = (orig_id, memo.as_deref_mut())
+        && m.is_subtree_fixed(id, scope_id, crate::SUBTREE_EQUIV_INV)
+        && let Some(safe) = m.get_bool_fact(id, scope_id, crate::FACT_EQUIV_SAFE_INV)
+    {
+        let (props, schema) = if flags.need_props {
+            let mut props = (*m.properties_with_env(&plan, id, scope_id, env)).clone();
+            if matches!(&plan, LogicalPlan::WithCtes { .. }) {
+                props.infallible &= safe;
+            }
+            let schema = props.schema.clone().unwrap_or_else(|| m.schema_of(id));
+            (props, schema)
+        } else {
+            (LogicalProperties::default(), m.schema_of(id))
+        };
+        return Ok(PropagateOut {
+            plan: Transformed::no(plan),
+            safe,
+            props,
+            schema,
+            cache_id: None,
+            variant_facts: VariantFacts::default(),
+            cte_scope: None,
+            enforced: EnforcedFacts::default(),
+            direct_consts: DirectConsts::new(),
+        });
+    }
+    if let LogicalPlan::TableScan(spec) = &plan {
+        let self_needs_region = flags.need_region_facts || flags.keep_cache;
+        let self_needs_props = flags.need_props || flags.keep_cache;
+        let safe = spec.filters.is_empty() || node_is_infallible_with_schemas(&plan, scope, &[]);
+        let (node_props, node_schema) = if !self_needs_props {
+            let schema = orig_id
+                .and_then(|id| memo.as_deref().map(|m| m.schema_of(id)))
+                .unwrap_or_else(|| Arc::new(plan.schema()));
+            (LogicalProperties::default(), schema)
+        } else {
+            let props = if let (Some(id), Some(m)) = (orig_id, memo.as_deref_mut())
+                && let Some(cached) = m.cached_properties(id, scope_id)
+            {
+                (*cached).clone()
+            } else {
+                let out_schema = orig_id.and_then(|id| memo.as_deref().map(|m| m.schema_of(id)));
+                let derived =
+                    derive_node_props_with_output_schema(&plan, scope, Vec::new(), &[], out_schema);
+                if let (Some(id), Some(m)) = (orig_id, memo.as_deref_mut())
+                    && !m.features_of(id).intersects(
+                        PlanFeatures::HAS_CTE.union(PlanFeatures::HAS_SUBQUERY_OR_OUTER),
+                    )
+                {
+                    m.cache_properties_if_absent(id, scope_id, &derived);
+                }
+                derived
+            };
+            let schema = props.schema.clone().expect("derived schema");
+            (props, schema)
+        };
+        let enforced = if self_needs_region && !spec.filters.is_empty() {
+            derive_enforced_state(&plan, Vec::new(), &[], &node_schema, false)
+        } else {
+            EnforcedFacts::default()
+        };
+        let direct_consts = if !flags.allow_ineq && !spec.filters.is_empty() {
+            derive_direct_if_needed(&plan, Vec::new(), false)
+        } else {
+            DirectConsts::new()
+        };
+        let variant_facts = if self_needs_region && !spec.filters.is_empty() {
+            derive_variant_facts(&plan, Vec::new(), &[])
+        } else {
+            VariantFacts::default()
+        };
+        if flags.allow_ineq
+            && let (Some(id), Some(m)) = (orig_id, memo)
+        {
+            m.set_bool_fact(id, scope_id, crate::FACT_EQUIV_SAFE_INV, safe);
+            m.mark_subtree_fixed(id, scope_id, crate::SUBTREE_EQUIV_INV);
+        }
+        return Ok(PropagateOut {
+            plan: Transformed::no(plan),
+            safe,
+            props: node_props,
+            schema: node_schema,
+            cache_id: None,
+            variant_facts,
+            cte_scope: None,
+            enforced,
+            direct_consts,
+        });
+    }
     let mark = arena.entries.len();
     if let LogicalPlan::WithCtes { ctes, body } = &mut plan {
+        let orig_child_ids =
+            orig_id.and_then(|id| memo.as_deref().map(|m| m.child_ids_of(id).to_vec()));
         let with_ptr = ctes.as_ptr() as usize;
         let layer_map = Rc::new(std::cell::RefCell::new(ScopeLog::with_capacity(ctes.len())));
         let mut step = 0usize;
@@ -3202,6 +3489,10 @@ fn propagate(
         let outcome = (|| -> Result<_, goose_ir::IrError> {
             let mut changed = false;
             let mut safe = true;
+            let num_ctes = ctes.len();
+            let mut cur_scope_id = scope_id;
+            let mut env_defs: Vec<(u64, PlanId, ScopeId, &LogicalPlan)> =
+                Vec::with_capacity(num_ctes);
             for (idx, def) in ctes.iter_mut().enumerate() {
                 let prev = scope.remove(&def.id);
                 undo.push((def.id, prev));
@@ -3222,22 +3513,61 @@ fn propagate(
                     }))
                 };
                 let cte_ineq = flags.allow_ineq && !analysis.is_blocked(with_ptr, def.id);
-                let out = propagate(
-                    def.plan.take(),
-                    scope,
-                    cur_layer.as_ref(),
-                    PropagateFlags {
-                        defer: false,
-                        keep_cache: false,
-                        allow_ineq: cte_ineq,
-                    },
-                    analysis,
-                    arena,
-                    rewrite,
-                )?;
+                let def_scope_id = memo
+                    .as_deref_mut()
+                    .map_or(ScopeId::EMPTY, |m| m.mask_scope(cur_scope_id, def.id));
+                let def_orig_id = orig_child_ids.as_ref().map(|ids| ids[idx]);
+                let def_flags = PropagateFlags {
+                    defer: false,
+                    keep_cache: false,
+                    allow_ineq: cte_ineq,
+                    need_region_facts: false,
+                    need_props: true,
+                };
+                let out = if env_defs.is_empty() {
+                    propagate(
+                        def.plan.take(),
+                        scope,
+                        cur_layer.as_ref(),
+                        def_flags,
+                        analysis,
+                        arena,
+                        memo.as_deref_mut(),
+                        def_orig_id,
+                        def_scope_id,
+                        env,
+                        rewrite,
+                    )?
+                } else {
+                    let def_env = CteEnv::push_defs(env, env_defs.clone());
+                    propagate(
+                        def.plan.take(),
+                        scope,
+                        cur_layer.as_ref(),
+                        def_flags,
+                        analysis,
+                        arena,
+                        memo.as_deref_mut(),
+                        def_orig_id,
+                        def_scope_id,
+                        &def_env,
+                        rewrite,
+                    )?
+                };
                 safe &= out.safe;
                 def.plan = out.plan.data;
                 changed |= out.plan.transformed;
+                if let Some(m) = memo.as_deref_mut() {
+                    let def_new_id = if !out.plan.transformed
+                        && let Some(id0) = def_orig_id
+                    {
+                        id0
+                    } else {
+                        m.intern(&def.plan)
+                    };
+                    cur_scope_id = m.extend_scope(cur_scope_id, def.id, def_new_id, def_scope_id);
+                    env_defs.push((def.id, def_new_id, def_scope_id, &def.plan));
+                }
                 let mut def_props = out.props;
                 def_props.infallible |= out.safe;
                 layer_map
@@ -3252,8 +3582,14 @@ fn propagate(
                 parent: scope_layer.map(Rc::clone),
                 map: Rc::clone(&layer_map),
                 limit: step,
-                def_count: ctes.len(),
+                def_count: num_ctes,
             });
+            let body_orig_id = orig_child_ids.as_ref().map(|ids| ids[num_ctes]);
+            let body_env = if env_defs.is_empty() {
+                None
+            } else {
+                Some(CteEnv::push_defs(env, env_defs))
+            };
             let body_out = propagate(
                 body.take(),
                 scope,
@@ -3262,15 +3598,22 @@ fn propagate(
                     defer: false,
                     keep_cache: false,
                     allow_ineq: flags.allow_ineq,
+                    need_region_facts: flags.need_region_facts || flags.keep_cache,
+                    need_props: flags.need_props || flags.keep_cache,
                 },
                 analysis,
                 arena,
+                memo.as_deref_mut(),
+                body_orig_id,
+                cur_scope_id,
+                body_env.as_ref().unwrap_or(env),
                 rewrite,
             )?;
             **body = body_out.plan.data;
             let mut body_props = body_out.props;
             body_props.infallible &= safe;
-            let cte_scope = Some(Rc::clone(&layer));
+            let cte_scope =
+                (flags.need_region_facts || flags.keep_cache).then(|| Rc::clone(&layer));
             let body_schema = body_out.schema;
             let body_enforced = body_out.enforced;
             arena.truncate(mark);
@@ -3297,6 +3640,13 @@ fn propagate(
         restore_scope(scope, undo);
         let (transformed, safe, props, schema, cache_id, cte_scope, enforced, direct_consts) =
             outcome?;
+        if !transformed
+            && flags.allow_ineq
+            && let (Some(id), Some(m)) = (orig_id, memo)
+        {
+            m.set_bool_fact(id, scope_id, crate::FACT_EQUIV_SAFE_INV, safe);
+            m.mark_subtree_fixed(id, scope_id, crate::SUBTREE_EQUIV_INV);
+        }
         return Ok(PropagateOut {
             plan: Transformed {
                 data: plan,
@@ -3339,10 +3689,16 @@ fn propagate(
     if let Some(order) = non_inner_order
         && let LogicalPlan::Join { left, right, .. } = &mut plan
     {
+        let orig_child_ids =
+            orig_id.and_then(|id| memo.as_deref().map(|m| m.child_ids_of(id).to_vec()));
+        let left_orig = orig_child_ids.as_ref().map(|ids| ids[0]);
+        let right_orig = orig_child_ids.as_ref().map(|ids| ids[1]);
         let child_flags = |allow_ineq| PropagateFlags {
             defer: false,
             keep_cache: false,
             allow_ineq,
+            need_region_facts: false,
+            need_props: true,
         };
         let (l_out, r_out, run_rewrite) = match order {
             NonInnerJoinOrder::RightFirst => {
@@ -3353,6 +3709,10 @@ fn propagate(
                     child_flags(flags.allow_ineq),
                     analysis,
                     arena,
+                    memo.as_deref_mut(),
+                    right_orig,
+                    scope_id,
+                    env,
                     rewrite,
                 )?;
                 let l_out = propagate(
@@ -3362,6 +3722,10 @@ fn propagate(
                     child_flags(flags.allow_ineq && r_out.safe),
                     analysis,
                     arena,
+                    memo.as_deref_mut(),
+                    left_orig,
+                    scope_id,
+                    env,
                     rewrite,
                 )?;
                 (l_out, r_out, true)
@@ -3374,6 +3738,10 @@ fn propagate(
                     child_flags(flags.allow_ineq),
                     analysis,
                     arena,
+                    memo.as_deref_mut(),
+                    left_orig,
+                    scope_id,
+                    env,
                     rewrite,
                 )?;
                 let r_out = propagate(
@@ -3383,13 +3751,29 @@ fn propagate(
                     child_flags(flags.allow_ineq && l_out.safe),
                     analysis,
                     arena,
+                    memo.as_deref_mut(),
+                    right_orig,
+                    scope_id,
+                    env,
                     rewrite,
                 )?;
                 (l_out, r_out, true)
             }
             NonInnerJoinOrder::FullPreCheck => {
-                let l_safe_pre = analysis.is_box_safe(left);
-                let r_safe_pre = analysis.is_box_safe(right);
+                let l_safe_pre = if !flags.allow_ineq {
+                    false
+                } else if let (Some(lid), Some(m)) = (left_orig, memo.as_deref_mut()) {
+                    plan_is_infallible_memo(left, lid, scope_id, env, m)
+                } else {
+                    analysis.is_box_safe(left)
+                };
+                let r_safe_pre = if !flags.allow_ineq {
+                    false
+                } else if let (Some(rid), Some(m)) = (right_orig, memo.as_deref_mut()) {
+                    plan_is_infallible_memo(right, rid, scope_id, env, m)
+                } else {
+                    analysis.is_box_safe(right)
+                };
                 let l_out = propagate(
                     left.take(),
                     scope,
@@ -3397,6 +3781,10 @@ fn propagate(
                     child_flags(flags.allow_ineq && r_safe_pre),
                     analysis,
                     arena,
+                    memo.as_deref_mut(),
+                    left_orig,
+                    scope_id,
+                    env,
                     rewrite,
                 )?;
                 let r_out = propagate(
@@ -3406,6 +3794,10 @@ fn propagate(
                     child_flags(flags.allow_ineq && l_safe_pre),
                     analysis,
                     arena,
+                    memo.as_deref_mut(),
+                    right_orig,
+                    scope_id,
+                    env,
                     rewrite,
                 )?;
                 (l_out, r_out, false)
@@ -3413,7 +3805,13 @@ fn propagate(
         };
         **left = l_out.plan.data;
         **right = r_out.plan.data;
-        let safe = l_out.safe && r_out.safe && node_is_infallible(&plan, scope);
+        let safe = l_out.safe
+            && r_out.safe
+            && node_is_infallible_with_schemas(
+                &plan,
+                scope,
+                &[Arc::clone(&l_out.schema), Arc::clone(&r_out.schema)],
+            );
         let mut child_props = vec![l_out.props, r_out.props];
         let mut result = if run_rewrite {
             rewrite(
@@ -3441,19 +3839,65 @@ fn propagate(
         ) {
             result.transformed = true;
         }
-        let props = LogicalProperties::from_children_with_schemas(
-            &result.data,
-            child_props,
-            &[&l_out.schema, &r_out.schema],
-        );
-        let schema = props.schema.clone().expect("derived schema");
+        result.transformed |= l_out.plan.transformed || r_out.plan.transformed;
+        let (props, schema) = if !flags.need_props && !flags.keep_cache {
+            let schema = if !result.transformed
+                && let (Some(id), Some(m)) = (orig_id, memo.as_deref())
+            {
+                m.schema_of(id)
+            } else {
+                Arc::new(result.data.schema())
+            };
+            (LogicalProperties::default(), schema)
+        } else {
+            let props = if !result.transformed
+                && let (Some(id), Some(m)) = (orig_id, memo.as_deref_mut())
+                && let Some(cached) = m.cached_properties(id, scope_id)
+            {
+                (*cached).clone()
+            } else {
+                let out_schema = (!result.transformed)
+                    .then(|| orig_id.and_then(|id| memo.as_deref().map(|m| m.schema_of(id))))
+                    .flatten();
+                let derived = match out_schema {
+                    Some(s) => LogicalProperties::from_children_with_output_schema(
+                        &result.data,
+                        child_props,
+                        &[&l_out.schema, &r_out.schema],
+                        s,
+                    ),
+                    None => LogicalProperties::from_children_with_schemas(
+                        &result.data,
+                        child_props,
+                        &[&l_out.schema, &r_out.schema],
+                    ),
+                };
+                if !result.transformed
+                    && let (Some(id), Some(m)) = (orig_id, memo.as_deref_mut())
+                    && !m.features_of(id).intersects(
+                        PlanFeatures::HAS_CTE.union(PlanFeatures::HAS_SUBQUERY_OR_OUTER),
+                    )
+                {
+                    m.cache_properties_if_absent(id, scope_id, &derived);
+                }
+                derived
+            };
+            let schema = props.schema.clone().expect("derived schema");
+            (props, schema)
+        };
         let direct_consts = derive_direct_if_needed(
             &result.data,
             vec![l_out.direct_consts, r_out.direct_consts],
             flags.allow_ineq,
         );
-        result.transformed |= l_out.plan.transformed || r_out.plan.transformed;
         arena.truncate(mark);
+        if !result.transformed
+            && flags.allow_ineq
+            && let (Some(id), Some(m)) = (orig_id, memo)
+        {
+            m.set_bool_fact(id, scope_id, crate::FACT_EQUIV_SAFE_INV, safe);
+            m.mark_subtree_fixed(id, scope_id, crate::SUBTREE_EQUIV_INV);
+        }
         return Ok(PropagateOut {
             plan: result,
             safe,
@@ -3469,6 +3913,49 @@ fn propagate(
     // Collect facts once per connected region, not once for every join prefix.
     let region = in_region(&plan);
     let child_keep_cache = region;
+    let self_needs_region = flags.need_region_facts || flags.keep_cache;
+    let child_need_region = region
+        || (self_needs_region
+            && matches!(
+                &plan,
+                LogicalPlan::Project { .. }
+                    | LogicalPlan::Sort { .. }
+                    | LogicalPlan::Limit { .. }
+                    | LogicalPlan::Window { .. }
+                    | LogicalPlan::Aggregate { .. }
+                    | LogicalPlan::Union { .. }
+                    | LogicalPlan::WithCtes { .. }
+            ));
+    let self_needs_props = flags.need_props || flags.keep_cache;
+    let child_need_props = region
+        || self_needs_props
+        || matches!(
+            &plan,
+            LogicalPlan::Union { .. } | LogicalPlan::Project { .. } | LogicalPlan::Aggregate { .. }
+        );
+    let mut orig_child_buf: [Option<PlanId>; 2] = [None; 2];
+    let mut orig_child_vec: Vec<PlanId> = Vec::new();
+    let orig_child_len = if let (Some(id), Some(m)) = (orig_id, memo.as_deref()) {
+        let slice = m.child_ids_of(id);
+        if slice.len() <= 2 {
+            for (dst, &src) in orig_child_buf.iter_mut().zip(slice) {
+                *dst = Some(src);
+            }
+        } else {
+            orig_child_vec.extend_from_slice(slice);
+        }
+        slice.len()
+    } else {
+        0
+    };
+    let is_union = matches!(&plan, LogicalPlan::Union { .. });
+    let collect_region_children = self_needs_region || is_union;
+    let collect_direct_children = !flags.allow_ineq
+        || is_union
+        || matches!(
+            &plan,
+            LogicalPlan::Project { .. } | LogicalPlan::Aggregate { .. }
+        );
     let mut inputs = Vec::new();
     let mut child_props = Vec::new();
     let mut child_schemas = Vec::new();
@@ -3477,7 +3964,18 @@ fn propagate(
     let mut child_scopes = Vec::new();
     let mut child_enforced = Vec::new();
     let mut child_directs = Vec::new();
+    let mut child_idx = 0usize;
     let mut children = goose_ir::map_plan_children(plan, |p| {
+        let cid = if child_idx < orig_child_len {
+            if orig_child_len <= 2 {
+                orig_child_buf[child_idx]
+            } else {
+                Some(orig_child_vec[child_idx])
+            }
+        } else {
+            None
+        };
+        child_idx += 1;
         let out = propagate(
             p,
             scope,
@@ -3486,34 +3984,48 @@ fn propagate(
                 defer: region,
                 keep_cache: child_keep_cache,
                 allow_ineq: flags.allow_ineq,
+                need_region_facts: child_need_region,
+                need_props: child_need_props,
             },
             analysis,
             arena,
+            memo.as_deref_mut(),
+            cid,
+            scope_id,
+            env,
             rewrite,
         )?;
         inputs.push(out.safe);
         child_props.push(out.props);
         child_schemas.push(out.schema);
         child_ids.push(out.cache_id);
-        child_variants.push(out.variant_facts);
-        child_scopes.push(out.cte_scope);
-        child_enforced.push(out.enforced);
-        child_directs.push(out.direct_consts);
+        if collect_region_children {
+            child_variants.push(out.variant_facts);
+            child_scopes.push(out.cte_scope);
+            child_enforced.push(out.enforced);
+        }
+        if collect_direct_children {
+            child_directs.push(out.direct_consts);
+        }
         Ok(out.plan)
     })?;
-    let forwarded_scope = match &children.data {
-        LogicalPlan::Project { .. }
-        | LogicalPlan::Sort { .. }
-        | LogicalPlan::Limit { .. }
-        | LogicalPlan::Window { .. }
-        | LogicalPlan::Aggregate { .. }
-        | LogicalPlan::Filter { .. } => {
-            child_scopes.first().and_then(|s| s.as_ref().map(Rc::clone))
+    let forwarded_scope = if self_needs_region {
+        match &children.data {
+            LogicalPlan::Project { .. }
+            | LogicalPlan::Sort { .. }
+            | LogicalPlan::Limit { .. }
+            | LogicalPlan::Window { .. }
+            | LogicalPlan::Aggregate { .. }
+            | LogicalPlan::Filter { .. } => {
+                child_scopes.first().and_then(|s| s.as_ref().map(Rc::clone))
+            }
+            _ => None,
         }
-        _ => None,
+    } else {
+        None
     };
     let safe = inputs.iter().all(|&s| s)
-        && (node_is_infallible(&children.data, scope)
+        && (node_is_infallible_with_schemas(&children.data, scope, &child_schemas)
             || (flags.allow_ineq
                 && matches!(
                     &children.data,
@@ -3538,17 +4050,49 @@ fn propagate(
         {
             children.transformed = true;
         }
-        let node_props =
-            derive_node_props_with_schemas(&children.data, scope, child_props, &child_schemas);
+        let node_props = if !children.transformed
+            && let (Some(id), Some(m)) = (orig_id, memo.as_deref_mut())
+            && let Some(cached) = m.cached_properties(id, scope_id)
+        {
+            (*cached).clone()
+        } else {
+            let out_schema = (!children.transformed)
+                .then(|| orig_id.and_then(|id| memo.as_deref().map(|m| m.schema_of(id))))
+                .flatten();
+            let derived = derive_node_props_with_output_schema(
+                &children.data,
+                scope,
+                child_props,
+                &child_schemas,
+                out_schema,
+            );
+            if !children.transformed
+                && let (Some(id), Some(m)) = (orig_id, memo.as_deref_mut())
+                && !m
+                    .features_of(id)
+                    .intersects(PlanFeatures::HAS_CTE.union(PlanFeatures::HAS_SUBQUERY_OR_OUTER))
+            {
+                m.cache_properties_if_absent(id, scope_id, &derived);
+            }
+            derived
+        };
         let node_schema = node_props.schema.clone().expect("derived schema");
-        let enforced = derive_enforced_state(
-            &children.data,
-            child_enforced,
-            &child_schemas,
-            &node_schema,
-            true,
-        );
-        let variant_facts = derive_variant_facts(&children.data, child_variants);
+        let enforced = if self_needs_region {
+            derive_enforced_state(
+                &children.data,
+                child_enforced,
+                &child_schemas,
+                &node_schema,
+                true,
+            )
+        } else {
+            EnforcedFacts::default()
+        };
+        let variant_facts = if self_needs_region {
+            derive_variant_facts(&children.data, child_variants, &child_schemas)
+        } else {
+            VariantFacts::default()
+        };
         let direct_consts =
             derive_direct_if_needed(&children.data, child_directs, flags.allow_ineq);
         let id = arena.push(None, child_ids);
@@ -3601,13 +4145,17 @@ fn propagate(
                 if res.transformed {
                     next_props.push(derive_rewritten_props(&res.data, cprop, cschema, scope));
                     next_ids.push(None);
-                    next_enforced.push(derive_enforced_state(
-                        &res.data,
-                        vec![cenforced],
-                        std::slice::from_ref(cschema),
-                        cschema,
-                        true,
-                    ));
+                    next_enforced.push(if self_needs_region {
+                        derive_enforced_state(
+                            &res.data,
+                            vec![cenforced],
+                            std::slice::from_ref(cschema),
+                            cschema,
+                            true,
+                        )
+                    } else {
+                        EnforcedFacts::default()
+                    });
                     next_directs.push(derive_direct_if_needed(
                         &res.data,
                         vec![cdirect],
@@ -3639,19 +4187,55 @@ fn propagate(
             ) {
                 result.transformed = true;
             }
-            let updated_props =
-                derive_node_props_with_schemas(&result.data, scope, next_props, &child_schemas);
+            let updated_props = if !result.transformed
+                && let (Some(id), Some(m)) = (orig_id, memo.as_deref_mut())
+                && let Some(cached) = m.cached_properties(id, scope_id)
+            {
+                (*cached).clone()
+            } else {
+                let out_schema = (!result.transformed)
+                    .then(|| orig_id.and_then(|id| memo.as_deref().map(|m| m.schema_of(id))))
+                    .flatten();
+                let derived = derive_node_props_with_output_schema(
+                    &result.data,
+                    scope,
+                    next_props,
+                    &child_schemas,
+                    out_schema,
+                );
+                if !result.transformed
+                    && let (Some(id), Some(m)) = (orig_id, memo.as_deref_mut())
+                    && !m.features_of(id).intersects(
+                        PlanFeatures::HAS_CTE.union(PlanFeatures::HAS_SUBQUERY_OR_OUTER),
+                    )
+                {
+                    m.cache_properties_if_absent(id, scope_id, &derived);
+                }
+                derived
+            };
             let node_schema = updated_props.schema.clone().expect("derived schema");
             arena.truncate(mark);
-            let enforced = derive_enforced_state(
-                &result.data,
-                next_enforced,
-                &child_schemas,
-                &node_schema,
-                false,
-            );
+            let enforced = if self_needs_region {
+                derive_enforced_state(
+                    &result.data,
+                    next_enforced,
+                    &child_schemas,
+                    &node_schema,
+                    false,
+                )
+            } else {
+                EnforcedFacts::default()
+            };
             let direct_consts =
                 derive_direct_if_needed(&result.data, next_directs, flags.allow_ineq);
+            if !result.transformed
+                && flags.allow_ineq
+                && !flags.defer
+                && let (Some(id), Some(m)) = (orig_id, memo)
+            {
+                m.set_bool_fact(id, scope_id, crate::FACT_EQUIV_SAFE_INV, false);
+                m.mark_subtree_fixed(id, scope_id, crate::SUBTREE_EQUIV_INV);
+            }
             return Ok(PropagateOut {
                 plan: result,
                 safe: false,
@@ -3664,8 +4248,32 @@ fn propagate(
                 direct_consts,
             });
         }
-        let updated_props =
-            derive_node_props_with_schemas(&result.data, scope, next_props, &child_schemas);
+        let updated_props = if !result.transformed
+            && let (Some(id), Some(m)) = (orig_id, memo.as_deref_mut())
+            && let Some(cached) = m.cached_properties(id, scope_id)
+        {
+            (*cached).clone()
+        } else {
+            let out_schema = (!result.transformed)
+                .then(|| orig_id.and_then(|id| memo.as_deref().map(|m| m.schema_of(id))))
+                .flatten();
+            let derived = derive_node_props_with_output_schema(
+                &result.data,
+                scope,
+                next_props,
+                &child_schemas,
+                out_schema,
+            );
+            if !result.transformed
+                && let (Some(id), Some(m)) = (orig_id, memo.as_deref_mut())
+                && !m
+                    .features_of(id)
+                    .intersects(PlanFeatures::HAS_CTE.union(PlanFeatures::HAS_SUBQUERY_OR_OUTER))
+            {
+                m.cache_properties_if_absent(id, scope_id, &derived);
+            }
+            derived
+        };
         let node_schema = updated_props.schema.clone().expect("derived schema");
         let node_id = arena.push(None, next_ids);
         let mut filter = rewrite(
@@ -3689,20 +4297,32 @@ fn propagate(
         };
         filter.transformed |= result.transformed;
         arena.truncate(mark);
-        let final_enforced = derive_post_rewrite_enforced(
-            &filter.data,
-            filter_transformed,
-            next_enforced,
-            &child_schemas,
-            &node_schema,
-            false,
-        );
+        let final_enforced = if self_needs_region {
+            derive_post_rewrite_enforced(
+                &filter.data,
+                filter_transformed,
+                next_enforced,
+                &child_schemas,
+                &node_schema,
+                false,
+            )
+        } else {
+            EnforcedFacts::default()
+        };
         let direct_consts = derive_post_rewrite_direct(
             &filter.data,
             filter_transformed,
             next_directs,
             flags.allow_ineq,
         );
+        if !filter.transformed
+            && flags.allow_ineq
+            && !flags.defer
+            && let (Some(id), Some(m)) = (orig_id, memo)
+        {
+            m.set_bool_fact(id, scope_id, crate::FACT_EQUIV_SAFE_INV, false);
+            m.mark_subtree_fixed(id, scope_id, crate::SUBTREE_EQUIV_INV);
+        }
         return Ok(PropagateOut {
             plan: filter,
             safe: false,
@@ -3724,10 +4344,38 @@ fn propagate(
                 child_props[1].constants.clone(),
             )
         });
-        let node_props =
-            derive_node_props_with_schemas(&children.data, scope, child_props, &child_schemas);
+        let node_props = if !children.transformed
+            && let (Some(id), Some(m)) = (orig_id, memo.as_deref_mut())
+            && let Some(cached) = m.cached_properties(id, scope_id)
+        {
+            (*cached).clone()
+        } else {
+            let out_schema = (!children.transformed)
+                .then(|| orig_id.and_then(|id| memo.as_deref().map(|m| m.schema_of(id))))
+                .flatten();
+            let derived = derive_node_props_with_output_schema(
+                &children.data,
+                scope,
+                child_props,
+                &child_schemas,
+                out_schema,
+            );
+            if !children.transformed
+                && let (Some(id), Some(m)) = (orig_id, memo.as_deref_mut())
+                && !m
+                    .features_of(id)
+                    .intersects(PlanFeatures::HAS_CTE.union(PlanFeatures::HAS_SUBQUERY_OR_OUTER))
+            {
+                m.cache_properties_if_absent(id, scope_id, &derived);
+            }
+            derived
+        };
         let node_schema = node_props.schema.clone().expect("derived schema");
-        let variant_facts = derive_variant_facts(&children.data, child_variants);
+        let variant_facts = if self_needs_region {
+            derive_variant_facts(&children.data, child_variants, &child_schemas)
+        } else {
+            VariantFacts::default()
+        };
         let node_id = arena.push(None, child_ids);
         let mut result = rewrite(
             children.data,
@@ -3758,15 +4406,25 @@ fn propagate(
                 result.transformed = true;
             }
         }
-        let final_props = if rewrite_transformed {
+        let final_props = if !self_needs_props {
+            LogicalProperties::default()
+        } else if rewrite_transformed {
             derive_rewritten_props(&result.data, node_props, &node_schema, scope)
         } else {
             node_props
         };
-        let final_variants = if rewrite_transformed {
-            derive_variant_facts(&result.data, vec![variant_facts])
+        let final_variants = if self_needs_region {
+            if rewrite_transformed {
+                derive_variant_facts(
+                    &result.data,
+                    vec![variant_facts],
+                    std::slice::from_ref(&node_schema),
+                )
+            } else {
+                variant_facts
+            }
         } else {
-            variant_facts
+            VariantFacts::default()
         };
         let keep_id = if flags.keep_cache && !result.transformed {
             Some(node_id)
@@ -3777,14 +4435,18 @@ fn propagate(
         let defer_flush = keep_id.is_some();
         // Truncate arena BEFORE deriving enforced state so any boundary `Rc<ExactDomainMap>`
         // drops back to refcount 1 and updates in-place in O(1).
-        let final_enforced = derive_post_rewrite_enforced(
-            &result.data,
-            rewrite_transformed,
-            child_enforced,
-            &child_schemas,
-            &node_schema,
-            defer_flush,
-        );
+        let final_enforced = if self_needs_region {
+            derive_post_rewrite_enforced(
+                &result.data,
+                rewrite_transformed,
+                child_enforced,
+                &child_schemas,
+                &node_schema,
+                defer_flush,
+            )
+        } else {
+            EnforcedFacts::default()
+        };
         let direct_consts = derive_post_rewrite_direct(
             &result.data,
             rewrite_transformed,
@@ -3792,6 +4454,14 @@ fn propagate(
             flags.allow_ineq,
         );
         result.transformed |= children.transformed;
+        if !result.transformed
+            && flags.allow_ineq
+            && !flags.defer
+            && let (Some(id), Some(m)) = (orig_id, memo)
+        {
+            m.set_bool_fact(id, scope_id, crate::FACT_EQUIV_SAFE_INV, safe);
+            m.mark_subtree_fixed(id, scope_id, crate::SUBTREE_EQUIV_INV);
+        }
         return Ok(PropagateOut {
             plan: result,
             safe,
@@ -3843,19 +4513,54 @@ fn propagate(
             c.cte_scope,
         )
     } else {
-        let node_props =
-            derive_node_props_with_schemas(&children.data, scope, child_props, &child_schemas);
-        let node_schema = node_props.schema.clone().expect("derived schema");
-        let enforced = derive_enforced_state(
-            &children.data,
-            child_enforced,
-            &child_schemas,
-            &node_schema,
-            false,
-        );
+        let (node_props, node_schema) = if !self_needs_props {
+            let schema = if !children.transformed
+                && let (Some(id), Some(m)) = (orig_id, memo.as_deref())
+            {
+                m.schema_of(id)
+            } else {
+                Arc::new(children.data.schema())
+            };
+            (LogicalProperties::default(), schema)
+        } else {
+            let node_props = if !children.transformed
+                && let (Some(id), Some(m)) = (orig_id, memo.as_deref_mut())
+                && let Some(cached) = m.cached_properties(id, scope_id)
+            {
+                (*cached).clone()
+            } else {
+                let out_schema = (!children.transformed)
+                    .then(|| orig_id.and_then(|id| memo.as_deref().map(|m| m.schema_of(id))))
+                    .flatten();
+                derive_node_props_with_output_schema(
+                    &children.data,
+                    scope,
+                    child_props,
+                    &child_schemas,
+                    out_schema,
+                )
+            };
+            let node_schema = node_props.schema.clone().expect("derived schema");
+            (node_props, node_schema)
+        };
+        let enforced = if self_needs_region {
+            derive_enforced_state(
+                &children.data,
+                child_enforced,
+                &child_schemas,
+                &node_schema,
+                false,
+            )
+        } else {
+            EnforcedFacts::default()
+        };
         let direct_consts =
             derive_direct_if_needed(&children.data, child_directs, flags.allow_ineq);
-        let variant_facts = derive_variant_facts(&children.data, child_variants);
+        let variant_facts = if self_needs_region {
+            derive_variant_facts(&children.data, child_variants, &child_schemas)
+        } else {
+            VariantFacts::default()
+        };
         (
             children,
             safe,
@@ -3877,6 +4582,20 @@ fn propagate(
             Vec::new(),
         )
     });
+    if !final_plan.transformed
+        && flags.allow_ineq
+        && let (Some(id), Some(m)) = (orig_id, memo)
+    {
+        if self_needs_props
+            && !m
+                .features_of(id)
+                .intersects(PlanFeatures::HAS_CTE.union(PlanFeatures::HAS_SUBQUERY_OR_OUTER))
+        {
+            m.cache_properties_if_absent(id, scope_id, &node_props);
+        }
+        m.set_bool_fact(id, scope_id, crate::FACT_EQUIV_SAFE_INV, final_safe);
+        m.mark_subtree_fixed(id, scope_id, crate::SUBTREE_EQUIV_INV);
+    }
     Ok(PropagateOut {
         plan: final_plan,
         safe: final_safe,
@@ -3890,492 +4609,500 @@ fn propagate(
     })
 }
 
+fn rewrite_equivalence_node(
+    mut p: LogicalPlan,
+    ctx: RewriteCtx<'_>,
+) -> Result<Transformed<LogicalPlan>, goose_ir::IrError> {
+    let scope = ctx.scope;
+    let safe = ctx.safe;
+    let allow_ineq = ctx.allow_ineq;
+    let inputs = ctx.inputs;
+    let key_bounds = match &mut p {
+        LogicalPlan::Join {
+            kind: goose_ir::JoinKind::Regular(JoinType::Right),
+            left,
+            right,
+            condition,
+            ..
+        } => Some((left, right, condition, true)),
+        LogicalPlan::Join {
+            kind:
+                goose_ir::JoinKind::Regular(JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti),
+            left,
+            right,
+            condition,
+            ..
+        } => Some((left, right, condition, false)),
+        LogicalPlan::Join {
+            left,
+            right,
+            kind: goose_ir::JoinKind::Asof(asof),
+            condition,
+            ..
+        } if expr_is_infallible(&asof.left_time, Some(&left.schema_ref()))
+            && expr_is_infallible(&asof.right_time, Some(&right.schema_ref())) =>
+        {
+            Some((left, right, condition, false))
+        }
+        _ => None,
+    };
+    if let Some((left, right, condition, reverse)) = key_bounds {
+        let [left_props, right_props] = ctx.child_props else {
+            unreachable!("join requires two child property entries");
+        };
+        let transformed = if reverse {
+            propagate_key_bounds(
+                (right, right_props),
+                (left, left_props),
+                condition.as_ref(),
+                true,
+                scope,
+                inputs[0],
+            )?
+        } else {
+            propagate_key_bounds(
+                (left, left_props),
+                (right, right_props),
+                condition.as_ref(),
+                false,
+                scope,
+                inputs[1],
+            )?
+        };
+        return Ok(Transformed {
+            data: p,
+            transformed,
+        });
+    }
+    if !in_region(&p) {
+        return Ok(Transformed::no(p));
+    }
+    let props = ctx.props.expect("in-region node properties");
+    if let LogicalPlan::Filter { input, predicate } = &p
+        && matches!(input.as_ref(), LogicalPlan::TableScan(_))
+        && !props.is_contradictory()
+        && !predicate_may_have_col_edge(predicate)
+    {
+        return Ok(Transformed::no(p));
+    }
+    let schema = props
+        .schema
+        .as_deref()
+        .map(Cow::Borrowed)
+        .unwrap_or_else(|| Cow::Owned(p.schema()));
+    let root_index = SchemaSlotIndex::new(&schema);
+    let mut facts = Facts::new(allow_ineq);
+    facts.collect(
+        &p,
+        scope,
+        &root_index,
+        safe || inputs.first() == Some(&true),
+        ctx.view,
+    );
+    // A fallible contradiction must still run. Stop the entire region so
+    // no tighter bound can circulate through the cycle next round.
+    if props.is_contradictory() || facts.strict_cycle() {
+        return Ok(if allow_ineq && (props.infallible || safe) {
+            Transformed::yes(LogicalPlan::empty(schema.into_owned()))
+        } else {
+            Transformed::no(p)
+        });
+    }
+    if facts.neighbors.is_empty() || facts.predicates.is_empty() {
+        return Ok(Transformed::no(p));
+    }
+    let input_safe = match &p {
+        LogicalPlan::Filter { .. } => safe || inputs.first().copied().unwrap_or(false),
+        _ => safe || props.infallible,
+    };
+    if !input_safe {
+        return Ok(Transformed::no(p));
+    }
+    // Compare with the restrictions before crossing edges. The join's output
+    // properties already include equalities that may still need pushing to scans.
+    #[derive(Eq, PartialEq)]
+    enum BoundRank {
+        Other,
+        Upper(DataType, DomainCut),
+        Lower(DataType, DomainCut),
+        Equality,
+    }
+    impl Ord for BoundRank {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            let disc = |r: &Self| match r {
+                Self::Other => 0u8,
+                Self::Upper(..) => 1,
+                Self::Lower(..) => 2,
+                Self::Equality => 3,
+            };
+            match (self, other) {
+                (Self::Upper(t1, c1), Self::Upper(t2, c2)) => {
+                    t1.cmp(t2).then_with(|| c2.cmp_cut(c1))
+                }
+                (Self::Lower(t1, c1), Self::Lower(t2, c2)) => {
+                    t1.cmp(t2).then_with(|| c1.cmp_cut(c2))
+                }
+                _ => disc(self).cmp(&disc(other)),
+            }
+        }
+    }
+    impl PartialOrd for BoundRank {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    struct QueueItem {
+        rank: BoundRank,
+        seq: usize,
+        source: usize,
+        pred: Expr,
+        eq_only: bool,
+    }
+    impl Eq for QueueItem {}
+    impl PartialEq for QueueItem {
+        fn eq(&self, other: &Self) -> bool {
+            self.rank == other.rank && self.seq == other.seq
+        }
+    }
+    impl Ord for QueueItem {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            self.rank
+                .cmp(&other.rank)
+                .then_with(|| other.seq.cmp(&self.seq))
+        }
+    }
+    impl PartialOrd for QueueItem {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    let is_ineq_transferable = |e: &Expr, field: &Field| -> bool {
+        if let Some((op, _)) = literal_comparison(e, &field.data_type) {
+            return matches!(
+                op,
+                BinaryOp::Eq | BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq
+            );
+        }
+        matches!(
+            e,
+            Expr::Between {
+                low,
+                high,
+                negated: false,
+                ..
+            } if low.get_type() == field.data_type && high.get_type() == field.data_type
+        )
+    };
+    let bound_endpoint = |e: &Expr, field: &Field| -> Option<(bool /* is_lower */, DomainCut)> {
+        let (op, Expr::Literal(v)) = literal_comparison(e, &field.data_type)? else {
+            return None;
+        };
+        if v.is_null()
+            || matches!(v, ScalarValue::Float32(x) if x.is_nan())
+            || matches!(v, ScalarValue::Float64(x) if x.is_nan())
+        {
+            return None;
+        }
+        match op {
+            BinaryOp::Gt => Some((true, DomainCut::After(v.clone()))),
+            BinaryOp::GtEq => Some((true, DomainCut::Before(v.clone()))),
+            BinaryOp::Lt => Some((false, DomainCut::Before(v.clone()))),
+            BinaryOp::LtEq => Some((false, DomainCut::After(v.clone()))),
+            _ => None,
+        }
+    };
+    let bound_rank = |e: &Expr, field: &Field| -> BoundRank {
+        if !is_ineq_transferable(e, field) {
+            return BoundRank::Other;
+        }
+        if matches!(
+            e,
+            Expr::BinaryExpr {
+                op: BinaryOp::Eq,
+                ..
+            }
+        ) {
+            return BoundRank::Equality;
+        }
+        match bound_endpoint(e, field) {
+            Some((true, cut)) => BoundRank::Lower(field.data_type.clone(), cut),
+            Some((false, cut)) => BoundRank::Upper(field.data_type.clone(), cut),
+            None => BoundRank::Other,
+        }
+    };
+
+    let mut known = facts.domains;
+    let mut queued_ineq = HashMap::<usize, ProvenDomain>::new();
+    let mut dispatched_ineq = HashMap::<usize, ProvenDomain>::new();
+    let mut queue = std::collections::BinaryHeap::with_capacity(facts.predicates.len());
+    let mut next_seq = 0usize;
+    let mut push_item = |queue: &mut std::collections::BinaryHeap<QueueItem>,
+                         rank: BoundRank,
+                         source: usize,
+                         pred: Expr,
+                         eq_only: bool| {
+        let seq = next_seq;
+        next_seq += 1;
+        queue.push(QueueItem {
+            rank,
+            seq,
+            source,
+            pred,
+            eq_only,
+        });
+    };
+    for (i, pred) in facts.predicates {
+        let field = schema.field(i);
+        if let Some((_, d)) = ProvenDomain::from_predicate_with_index(&pred, &root_index) {
+            let d = compact(d);
+            known
+                .entry(i)
+                .and_modify(|a| tighten_known(a, &d))
+                .or_insert_with(|| d.clone());
+            if expr_is_infallible(&pred, Some(&schema)) && is_ineq_transferable(&pred, field) {
+                queued_ineq
+                    .entry(i)
+                    .and_modify(|a| *a = compact(a.intersect(&d)))
+                    .or_insert(d);
+            }
+        }
+        // Split BETWEEN endpoints independently so mixed-type bounds (e.g. Int64 low,
+        // Float64 high) still prioritize each eligible endpoint in the heap while
+        // restricting any residual BETWEEN to `Eq` edges only.
+        if let Expr::Between {
+            low,
+            high,
+            negated: false,
+            ..
+        } = &pred
+            && expr_is_infallible(&pred, Some(&schema))
+        {
+            let Some(column) = root_index.resolved_col_ref(i) else {
+                continue;
+            };
+            let mut both_split = true;
+            for (bound_expr, is_low) in [(low.as_ref(), true), (high.as_ref(), false)] {
+                let endpoint = if is_low {
+                    column.clone().gte(bound_expr.clone())
+                } else {
+                    column.clone().lte(bound_expr.clone())
+                };
+                if bound_endpoint(&endpoint, field).is_some() {
+                    if let Some((_, ed)) =
+                        ProvenDomain::from_predicate_with_index(&endpoint, &root_index)
+                    {
+                        let ed = compact(ed);
+                        queued_ineq
+                            .entry(i)
+                            .and_modify(|a| *a = compact(a.intersect(&ed)))
+                            .or_insert(ed);
+                    }
+                    let rank = bound_rank(&endpoint, field);
+                    push_item(&mut queue, rank, i, endpoint, false);
+                } else {
+                    both_split = false;
+                }
+            }
+            if !both_split {
+                push_item(&mut queue, BoundRank::Other, i, pred, true);
+            }
+            continue;
+        }
+        let rank = bound_rank(&pred, field);
+        push_item(&mut queue, rank, i, pred, false);
+    }
+
+    let mut best_lower = HashMap::<usize, (usize, DomainCut, Expr)>::new();
+    let mut best_upper = HashMap::<usize, (usize, DomainCut, Expr)>::new();
+    let mut other_inferred = Vec::<(usize, usize, Expr)>::new();
+    let mut inferred_seq = 0usize;
+
+    while let Some(QueueItem {
+        source,
+        pred: predicate,
+        eq_only,
+        ..
+    }) = queue.pop()
+    {
+        if !expr_is_infallible(&predicate, Some(&schema)) {
+            continue;
+        }
+        let field = schema.field(source);
+        if is_ineq_transferable(&predicate, field)
+            && let Some((_, d)) = ProvenDomain::from_predicate_with_index(&predicate, &root_index)
+        {
+            if dispatched_ineq
+                .get(&source)
+                .is_some_and(|old| old.is_subset_of(&d))
+            {
+                continue;
+            }
+            let d = compact(d);
+            dispatched_ineq
+                .entry(source)
+                .and_modify(|a| *a = compact(a.intersect(&d)))
+                .or_insert(d);
+        }
+        for &(i, edge) in facts.neighbors.get(&source).into_iter().flatten() {
+            if eq_only && edge != BinaryOp::Eq {
+                continue;
+            }
+            let dest = schema.field(i);
+            let Some(rewrite) = transfer_indexed(&predicate, edge, &root_index, source, i) else {
+                continue;
+            };
+            if let Some((_, d)) = ProvenDomain::from_predicate_with_index(&rewrite, &root_index) {
+                if queued_ineq.get(&i).is_some_and(|old| old.is_subset_of(&d)) {
+                    continue;
+                }
+                // Each literal visits a column once per comparison direction and
+                // strictness.
+                if !ExprKey::with_index(&rewrite, &root_index).is_some_and(|k| facts.seen.insert(k))
+                {
+                    continue;
+                }
+                if is_ineq_transferable(&rewrite, dest) {
+                    let queued = compact(d.clone());
+                    queued_ineq
+                        .entry(i)
+                        .and_modify(|a| *a = compact(a.intersect(&queued)))
+                        .or_insert(queued);
+                }
+                let rank = bound_rank(&rewrite, dest);
+                let is_between = matches!(rewrite, Expr::Between { negated: false, .. });
+                push_item(&mut queue, rank, i, rewrite.clone(), is_between);
+                if known.get(&i).is_some_and(|old| old.is_subset_of(&d)) {
+                    continue;
+                }
+                let d = compact(d);
+                known
+                    .entry(i)
+                    .and_modify(|a| tighten_known(a, &d))
+                    .or_insert(d);
+            } else if dest.data_type == DataType::Variant {
+                if !ExprKey::with_index(&rewrite, &root_index).is_some_and(|k| facts.seen.insert(k))
+                {
+                    continue;
+                }
+                let is_between = matches!(rewrite, Expr::Between { negated: false, .. });
+                push_item(&mut queue, BoundRank::Other, i, rewrite.clone(), is_between);
+            } else {
+                continue;
+            }
+            let seq = inferred_seq;
+            inferred_seq += 1;
+            if let Some((is_lower, cut)) = bound_endpoint(&rewrite, dest) {
+                let (map, better) = if is_lower {
+                    (&mut best_lower, std::cmp::Ordering::Greater)
+                } else {
+                    (&mut best_upper, std::cmp::Ordering::Less)
+                };
+                match map.entry(i) {
+                    std::collections::hash_map::Entry::Occupied(mut e)
+                        if cut.cmp_cut(&e.get().1) == better =>
+                    {
+                        *e.get_mut() = (seq, cut, rewrite);
+                    }
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        v.insert((seq, cut, rewrite));
+                    }
+                    _ => {}
+                }
+            } else {
+                other_inferred.push((seq, i, rewrite));
+            }
+        }
+    }
+    let mut col_first_seq = HashMap::<usize, usize>::new();
+    let mut candidates =
+        Vec::with_capacity(other_inferred.len() + best_lower.len() + best_upper.len());
+    let mut record_cand = |seq: usize, kind: u8, i: usize, pred: Expr| {
+        col_first_seq
+            .entry(i)
+            .and_modify(|m| *m = (*m).min(seq))
+            .or_insert(seq);
+        candidates.push((seq, kind, i, pred));
+    };
+    for (seq, i, pred) in other_inferred {
+        record_cand(seq, 0, i, pred);
+    }
+    for (i, (seq, _, pred)) in best_lower {
+        record_cand(seq, 1, i, pred);
+    }
+    for (i, (seq, _, pred)) in best_upper {
+        record_cand(seq, 2, i, pred);
+    }
+    candidates.sort_by_key(|(seq, kind, i, _)| (col_first_seq[i], *kind, *seq));
+    let mut implies_memo =
+        HashMap::<(usize, ProvenDomain, Option<ProvenDomain>), Option<bool>>::new();
+    let mut inferred = Vec::with_capacity(candidates.len());
+    for (_, _, i, rewrite) in candidates {
+        if !facts.boundaries.get(&i).is_some_and(|b| {
+            if let Some((_, d)) = ProvenDomain::from_predicate_with_index(&rewrite, &root_index) {
+                // Consult `ExactDomainMap` for both single-interval and multi-range
+                // candidates, memoizing by shared `ExactSlotDomain` identity so aliases
+                // never repeat expensive discrete exclusion scans.
+                let exact_implied = b.exact.and_then(|m| {
+                    let Some(entry) = m.slot_entry(b.slot) else {
+                        return Some(false);
+                    };
+                    if Rc::strong_count(entry) > 1 {
+                        let key = (
+                            Rc::as_ptr(entry) as usize,
+                            d.clone(),
+                            b.props_domain.cloned(),
+                        );
+                        *implies_memo
+                            .entry(key)
+                            .or_insert_with(|| entry.implies(&d, b.props_domain))
+                    } else {
+                        entry.implies(&d, b.props_domain)
+                    }
+                });
+                // A fragmented exact cache cannot disprove enforcement
+                // through casts. Skip this optional inference on overflow.
+                if b.exact.is_some() && exact_implied != Some(false) {
+                    return true;
+                }
+                let is_not_opaque = if d.ranges().len() <= 1 {
+                    b.opaque_single == Some(false)
+                } else {
+                    b.opaque_multi == Some(false)
+                };
+                if is_not_opaque {
+                    return false;
+                }
+            }
+            EnforcedState::new().prove(
+                b.plan,
+                &rewrite,
+                scope,
+                &[],
+                b.cached_scope.as_deref(),
+                ctx.scope_layer,
+            ) != Enforced::No
+        }) {
+            inferred.push(rewrite);
+        }
+    }
+    match combine_conjunction(inferred) {
+        Some(predicate) => Ok(Transformed::yes(LogicalPlan::Filter {
+            input: Box::new(p),
+            predicate,
+        })),
+        None => Ok(Transformed::no(p)),
+    }
+}
+
 impl OptimizerRule for EquivalencePropagation {
     fn name(&self) -> &'static str {
         "EquivalencePropagation"
     }
     fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), goose_ir::IrError> {
-        fn rewrite(
-            mut p: LogicalPlan,
-            ctx: RewriteCtx<'_>,
-        ) -> Result<Transformed<LogicalPlan>, goose_ir::IrError> {
-            let scope = ctx.scope;
-            let safe = ctx.safe;
-            let allow_ineq = ctx.allow_ineq;
-            let inputs = ctx.inputs;
-            let key_bounds = match &mut p {
-                LogicalPlan::Join {
-                    kind: goose_ir::JoinKind::Regular(JoinType::Right),
-                    left,
-                    right,
-                    condition,
-                    ..
-                } => Some((left, right, condition, true)),
-                LogicalPlan::Join {
-                    kind:
-                        goose_ir::JoinKind::Regular(
-                            JoinType::Left | JoinType::LeftSemi | JoinType::LeftAnti,
-                        ),
-                    left,
-                    right,
-                    condition,
-                    ..
-                } => Some((left, right, condition, false)),
-                LogicalPlan::Join {
-                    left,
-                    right,
-                    kind: goose_ir::JoinKind::Asof(asof),
-                    condition,
-                    ..
-                } if expr_is_infallible(&asof.left_time, Some(&left.schema_ref()))
-                    && expr_is_infallible(&asof.right_time, Some(&right.schema_ref())) =>
-                {
-                    Some((left, right, condition, false))
-                }
-                _ => None,
-            };
-            if let Some((left, right, condition, reverse)) = key_bounds {
-                let [left_props, right_props] = ctx.child_props else {
-                    unreachable!("join requires two child property entries");
-                };
-                let transformed = if reverse {
-                    propagate_key_bounds(
-                        (right, right_props),
-                        (left, left_props),
-                        condition.as_ref(),
-                        true,
-                        scope,
-                        inputs[0],
-                    )?
-                } else {
-                    propagate_key_bounds(
-                        (left, left_props),
-                        (right, right_props),
-                        condition.as_ref(),
-                        false,
-                        scope,
-                        inputs[1],
-                    )?
-                };
-                return Ok(Transformed {
-                    data: p,
-                    transformed,
-                });
-            }
-            if !in_region(&p) {
-                return Ok(Transformed::no(p));
-            }
-            let props = ctx.props.expect("in-region node properties");
-            let schema = p.schema();
-            let mut facts = Facts::new(allow_ineq);
-            facts.collect(
-                &p,
-                scope,
-                &schema,
-                safe || inputs.first() == Some(&true),
-                ctx.view,
-            );
-            // A fallible contradiction must still run. Stop the entire region so
-            // no tighter bound can circulate through the cycle next round.
-            if props.is_contradictory() || facts.strict_cycle() {
-                return Ok(if allow_ineq && (props.infallible || safe) {
-                    Transformed::yes(LogicalPlan::empty(p.schema()))
-                } else {
-                    Transformed::no(p)
-                });
-            }
-            if facts.neighbors.is_empty() || facts.predicates.is_empty() {
-                return Ok(Transformed::no(p));
-            }
-            let input_safe = match &p {
-                LogicalPlan::Filter { .. } => safe || inputs.first().copied().unwrap_or(false),
-                _ => safe || props.infallible,
-            };
-            if !input_safe {
-                return Ok(Transformed::no(p));
-            }
-            // Compare with the restrictions before crossing edges. The join's output
-            // properties already include equalities that may still need pushing to scans.
-            #[derive(Eq, PartialEq)]
-            enum BoundRank {
-                Other,
-                Upper(DataType, DomainCut),
-                Lower(DataType, DomainCut),
-                Equality,
-            }
-            impl Ord for BoundRank {
-                fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-                    let disc = |r: &Self| match r {
-                        Self::Other => 0u8,
-                        Self::Upper(..) => 1,
-                        Self::Lower(..) => 2,
-                        Self::Equality => 3,
-                    };
-                    match (self, other) {
-                        (Self::Upper(t1, c1), Self::Upper(t2, c2)) => {
-                            t1.cmp(t2).then_with(|| c2.cmp_cut(c1))
-                        }
-                        (Self::Lower(t1, c1), Self::Lower(t2, c2)) => {
-                            t1.cmp(t2).then_with(|| c1.cmp_cut(c2))
-                        }
-                        _ => disc(self).cmp(&disc(other)),
-                    }
-                }
-            }
-            impl PartialOrd for BoundRank {
-                fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-                    Some(self.cmp(other))
-                }
-            }
-            struct QueueItem {
-                rank: BoundRank,
-                seq: usize,
-                source: usize,
-                pred: Expr,
-                eq_only: bool,
-            }
-            impl Eq for QueueItem {}
-            impl PartialEq for QueueItem {
-                fn eq(&self, other: &Self) -> bool {
-                    self.rank == other.rank && self.seq == other.seq
-                }
-            }
-            impl Ord for QueueItem {
-                fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-                    self.rank
-                        .cmp(&other.rank)
-                        .then_with(|| other.seq.cmp(&self.seq))
-                }
-            }
-            impl PartialOrd for QueueItem {
-                fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-                    Some(self.cmp(other))
-                }
-            }
-            let is_ineq_transferable = |e: &Expr, field: &Field| -> bool {
-                if let Some((op, _)) = literal_comparison(e, &field.data_type) {
-                    return matches!(
-                        op,
-                        BinaryOp::Eq
-                            | BinaryOp::Lt
-                            | BinaryOp::LtEq
-                            | BinaryOp::Gt
-                            | BinaryOp::GtEq
-                    );
-                }
-                matches!(
-                    e,
-                    Expr::Between {
-                        low,
-                        high,
-                        negated: false,
-                        ..
-                    } if low.get_type() == field.data_type && high.get_type() == field.data_type
-                )
-            };
-            let bound_endpoint =
-                |e: &Expr, field: &Field| -> Option<(bool /* is_lower */, DomainCut)> {
-                    let (op, Expr::Literal(v)) = literal_comparison(e, &field.data_type)? else {
-                        return None;
-                    };
-                    if v.is_null()
-                        || matches!(v, ScalarValue::Float32(x) if x.is_nan())
-                        || matches!(v, ScalarValue::Float64(x) if x.is_nan())
-                    {
-                        return None;
-                    }
-                    match op {
-                        BinaryOp::Gt => Some((true, DomainCut::After(v.clone()))),
-                        BinaryOp::GtEq => Some((true, DomainCut::Before(v.clone()))),
-                        BinaryOp::Lt => Some((false, DomainCut::Before(v.clone()))),
-                        BinaryOp::LtEq => Some((false, DomainCut::After(v.clone()))),
-                        _ => None,
-                    }
-                };
-            let bound_rank = |e: &Expr, field: &Field| -> BoundRank {
-                if !is_ineq_transferable(e, field) {
-                    return BoundRank::Other;
-                }
-                if matches!(
-                    e,
-                    Expr::BinaryExpr {
-                        op: BinaryOp::Eq,
-                        ..
-                    }
-                ) {
-                    return BoundRank::Equality;
-                }
-                match bound_endpoint(e, field) {
-                    Some((true, cut)) => BoundRank::Lower(field.data_type.clone(), cut),
-                    Some((false, cut)) => BoundRank::Upper(field.data_type.clone(), cut),
-                    None => BoundRank::Other,
-                }
-            };
-
-            let mut known = facts.domains;
-            let mut queued_ineq = HashMap::<usize, ProvenDomain>::new();
-            let mut dispatched_ineq = HashMap::<usize, ProvenDomain>::new();
-            let mut queue = std::collections::BinaryHeap::with_capacity(facts.predicates.len());
-            let mut next_seq = 0usize;
-            let mut push_item = |queue: &mut std::collections::BinaryHeap<QueueItem>,
-                                 rank: BoundRank,
-                                 source: usize,
-                                 pred: Expr,
-                                 eq_only: bool| {
-                let seq = next_seq;
-                next_seq += 1;
-                queue.push(QueueItem {
-                    rank,
-                    seq,
-                    source,
-                    pred,
-                    eq_only,
-                });
-            };
-            for (i, pred) in facts.predicates {
-                let field = schema.field(i);
-                if let Some((_, d)) = ProvenDomain::from_predicate(&pred, &schema) {
-                    let d = compact(d);
-                    known
-                        .entry(i)
-                        .and_modify(|a| tighten_known(a, &d))
-                        .or_insert_with(|| d.clone());
-                    if expr_is_infallible(&pred, Some(&schema))
-                        && is_ineq_transferable(&pred, field)
-                    {
-                        queued_ineq
-                            .entry(i)
-                            .and_modify(|a| *a = compact(a.intersect(&d)))
-                            .or_insert(d);
-                    }
-                }
-                // Split BETWEEN endpoints independently so mixed-type bounds (e.g. Int64 low,
-                // Float64 high) still prioritize each eligible endpoint in the heap while
-                // restricting any residual BETWEEN to `Eq` edges only.
-                if let Expr::Between {
-                    low,
-                    high,
-                    negated: false,
-                    ..
-                } = &pred
-                    && expr_is_infallible(&pred, Some(&schema))
-                {
-                    let Some(column) = resolved_col_ref(&schema, i) else {
-                        continue;
-                    };
-                    let mut both_split = true;
-                    for (bound_expr, is_low) in [(low.as_ref(), true), (high.as_ref(), false)] {
-                        let endpoint = if is_low {
-                            column.clone().gte(bound_expr.clone())
-                        } else {
-                            column.clone().lte(bound_expr.clone())
-                        };
-                        if bound_endpoint(&endpoint, field).is_some() {
-                            if let Some((_, ed)) = ProvenDomain::from_predicate(&endpoint, &schema)
-                            {
-                                let ed = compact(ed);
-                                queued_ineq
-                                    .entry(i)
-                                    .and_modify(|a| *a = compact(a.intersect(&ed)))
-                                    .or_insert(ed);
-                            }
-                            let rank = bound_rank(&endpoint, field);
-                            push_item(&mut queue, rank, i, endpoint, false);
-                        } else {
-                            both_split = false;
-                        }
-                    }
-                    if !both_split {
-                        push_item(&mut queue, BoundRank::Other, i, pred, true);
-                    }
-                    continue;
-                }
-                let rank = bound_rank(&pred, field);
-                push_item(&mut queue, rank, i, pred, false);
-            }
-
-            let mut best_lower = HashMap::<usize, (usize, DomainCut, Expr)>::new();
-            let mut best_upper = HashMap::<usize, (usize, DomainCut, Expr)>::new();
-            let mut other_inferred = Vec::<(usize, usize, Expr)>::new();
-            let mut inferred_seq = 0usize;
-
-            while let Some(QueueItem {
-                source,
-                pred: predicate,
-                eq_only,
-                ..
-            }) = queue.pop()
-            {
-                if !expr_is_infallible(&predicate, Some(&schema)) {
-                    continue;
-                }
-                let field = schema.field(source);
-                if is_ineq_transferable(&predicate, field)
-                    && let Some((_, d)) = ProvenDomain::from_predicate(&predicate, &schema)
-                {
-                    if dispatched_ineq
-                        .get(&source)
-                        .is_some_and(|old| old.is_subset_of(&d))
-                    {
-                        continue;
-                    }
-                    let d = compact(d);
-                    dispatched_ineq
-                        .entry(source)
-                        .and_modify(|a| *a = compact(a.intersect(&d)))
-                        .or_insert(d);
-                }
-                for &(i, edge) in facts.neighbors.get(&source).into_iter().flatten() {
-                    if eq_only && edge != BinaryOp::Eq {
-                        continue;
-                    }
-                    let dest = schema.field(i);
-                    let Some(rewrite) = transfer(&predicate, edge, &schema, source, i) else {
-                        continue;
-                    };
-                    if let Some((_, d)) = ProvenDomain::from_predicate(&rewrite, &schema) {
-                        if queued_ineq.get(&i).is_some_and(|old| old.is_subset_of(&d)) {
-                            continue;
-                        }
-                        // Each literal visits a column once per comparison direction and
-                        // strictness.
-                        if !ExprKey::new(&rewrite, &schema).is_some_and(|k| facts.seen.insert(k)) {
-                            continue;
-                        }
-                        if is_ineq_transferable(&rewrite, dest) {
-                            let queued = compact(d.clone());
-                            queued_ineq
-                                .entry(i)
-                                .and_modify(|a| *a = compact(a.intersect(&queued)))
-                                .or_insert(queued);
-                        }
-                        let rank = bound_rank(&rewrite, dest);
-                        let is_between = matches!(rewrite, Expr::Between { negated: false, .. });
-                        push_item(&mut queue, rank, i, rewrite.clone(), is_between);
-                        if known.get(&i).is_some_and(|old| old.is_subset_of(&d)) {
-                            continue;
-                        }
-                        let d = compact(d);
-                        known
-                            .entry(i)
-                            .and_modify(|a| tighten_known(a, &d))
-                            .or_insert(d);
-                    } else if dest.data_type == DataType::Variant {
-                        if !ExprKey::new(&rewrite, &schema).is_some_and(|k| facts.seen.insert(k)) {
-                            continue;
-                        }
-                        let is_between = matches!(rewrite, Expr::Between { negated: false, .. });
-                        push_item(&mut queue, BoundRank::Other, i, rewrite.clone(), is_between);
-                    } else {
-                        continue;
-                    }
-                    let seq = inferred_seq;
-                    inferred_seq += 1;
-                    if let Some((is_lower, cut)) = bound_endpoint(&rewrite, dest) {
-                        let (map, better) = if is_lower {
-                            (&mut best_lower, std::cmp::Ordering::Greater)
-                        } else {
-                            (&mut best_upper, std::cmp::Ordering::Less)
-                        };
-                        match map.entry(i) {
-                            std::collections::hash_map::Entry::Occupied(mut e)
-                                if cut.cmp_cut(&e.get().1) == better =>
-                            {
-                                *e.get_mut() = (seq, cut, rewrite);
-                            }
-                            std::collections::hash_map::Entry::Vacant(v) => {
-                                v.insert((seq, cut, rewrite));
-                            }
-                            _ => {}
-                        }
-                    } else {
-                        other_inferred.push((seq, i, rewrite));
-                    }
-                }
-            }
-            let mut col_first_seq = HashMap::<usize, usize>::new();
-            let mut candidates =
-                Vec::with_capacity(other_inferred.len() + best_lower.len() + best_upper.len());
-            let mut record_cand = |seq: usize, kind: u8, i: usize, pred: Expr| {
-                col_first_seq
-                    .entry(i)
-                    .and_modify(|m| *m = (*m).min(seq))
-                    .or_insert(seq);
-                candidates.push((seq, kind, i, pred));
-            };
-            for (seq, i, pred) in other_inferred {
-                record_cand(seq, 0, i, pred);
-            }
-            for (i, (seq, _, pred)) in best_lower {
-                record_cand(seq, 1, i, pred);
-            }
-            for (i, (seq, _, pred)) in best_upper {
-                record_cand(seq, 2, i, pred);
-            }
-            candidates.sort_by_key(|(seq, kind, i, _)| (col_first_seq[i], *kind, *seq));
-            let mut implies_memo =
-                HashMap::<(usize, ProvenDomain, Option<ProvenDomain>), Option<bool>>::new();
-            let mut inferred = Vec::with_capacity(candidates.len());
-            for (_, _, i, rewrite) in candidates {
-                if !facts.boundaries.get(&i).is_some_and(|b| {
-                    if let Some((_, d)) = ProvenDomain::from_predicate(&rewrite, &schema) {
-                        // Consult `ExactDomainMap` for both single-interval and multi-range
-                        // candidates, memoizing by shared `ExactSlotDomain` identity so aliases
-                        // never repeat expensive discrete exclusion scans.
-                        let exact_implied = b.exact.and_then(|m| {
-                            let Some(entry) = m.slot_entry(b.slot) else {
-                                return Some(false);
-                            };
-                            if Rc::strong_count(entry) > 1 {
-                                let key = (
-                                    Rc::as_ptr(entry) as usize,
-                                    d.clone(),
-                                    b.props_domain.cloned(),
-                                );
-                                *implies_memo
-                                    .entry(key)
-                                    .or_insert_with(|| entry.implies(&d, b.props_domain))
-                            } else {
-                                entry.implies(&d, b.props_domain)
-                            }
-                        });
-                        // A fragmented exact cache cannot disprove enforcement
-                        // through casts. Skip this optional inference on overflow.
-                        if b.exact.is_some() && exact_implied != Some(false) {
-                            return true;
-                        }
-                        let is_not_opaque = if d.ranges().len() <= 1 {
-                            b.opaque_single == Some(false)
-                        } else {
-                            b.opaque_multi == Some(false)
-                        };
-                        if is_not_opaque {
-                            return false;
-                        }
-                    }
-                    EnforcedState::new().prove(
-                        b.plan,
-                        &rewrite,
-                        scope,
-                        &[],
-                        b.cached_scope.as_deref(),
-                        ctx.scope_layer,
-                    ) != Enforced::No
-                }) {
-                    inferred.push(rewrite);
-                }
-            }
-            match combine_conjunction(inferred) {
-                Some(predicate) => Ok(Transformed::yes(LogicalPlan::Filter {
-                    input: Box::new(p),
-                    predicate,
-                })),
-                None => Ok(Transformed::no(p)),
-            }
-        }
         let analysis = CteBlockAnalysis::analyze(&plan);
         let mut arena = PropArena::default();
         let mut root_scope = Scope::new();
+        let empty_env = CteEnv::empty();
         let out = propagate(
             plan,
             &mut root_scope,
@@ -4384,11 +5111,51 @@ impl OptimizerRule for EquivalencePropagation {
                 defer: false,
                 keep_cache: false,
                 allow_ineq: true,
+                need_region_facts: true,
+                need_props: false,
             },
             &analysis,
             &mut arena,
-            &mut rewrite,
+            None,
+            None,
+            ScopeId::EMPTY,
+            &empty_env,
+            &mut rewrite_equivalence_node,
         )?;
         Ok((out.plan.data, out.plan.transformed))
+    }
+
+    fn optimize_with_memo_id(
+        &self,
+        plan: LogicalPlan,
+        root_id: PlanId,
+        _stats: Option<&dyn goose_ir::StatisticsProvider>,
+        memo: &mut PlanMemo,
+    ) -> Result<(LogicalPlan, bool, Option<PlanId>), goose_ir::IrError> {
+        let analysis = CteBlockAnalysis::analyze_with_memo(&plan, root_id, memo);
+        let mut arena = PropArena::default();
+        let mut root_scope = Scope::new();
+        let empty_env = CteEnv::empty();
+        let out = propagate(
+            plan,
+            &mut root_scope,
+            None,
+            PropagateFlags {
+                defer: false,
+                keep_cache: false,
+                allow_ineq: true,
+                need_region_facts: false,
+                need_props: false,
+            },
+            &analysis,
+            &mut arena,
+            Some(memo),
+            Some(root_id),
+            ScopeId::EMPTY,
+            &empty_env,
+            &mut rewrite_equivalence_node,
+        )?;
+        let out_id = (!out.plan.transformed).then_some(root_id);
+        Ok((out.plan.data, out.plan.transformed, out_id))
     }
 }

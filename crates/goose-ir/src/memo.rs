@@ -93,12 +93,177 @@ pub struct MemoStats {
     pub subtree_skips: usize,
 }
 
-/// Fast deterministic 64-bit hasher for local per-query interning.
+/// Fast deterministic 64-bit hasher for local per-query interning and slot indexing.
 #[derive(Default)]
-struct FastHasher(u64);
+pub struct FastHasher(u64);
 
-type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
-type FastSet<T> = HashSet<T, BuildHasherDefault<FastHasher>>;
+pub type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+pub type FastSet<T> = HashSet<T, BuildHasherDefault<FastHasher>>;
+
+/// Compact bottom-up operator feature bitmask cached per interned [`PlanId`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlanFeatures(u32);
+
+impl PlanFeatures {
+    pub const EMPTY: Self = Self(0);
+    pub const HAS_CTE: Self = Self(1 << 0);
+    pub const HAS_SUBQUERY_OR_OUTER: Self = Self(1 << 1);
+    pub const HAS_WINDOW: Self = Self(1 << 2);
+    pub const HAS_JOIN: Self = Self(1 << 3);
+    pub const HAS_NON_INNER_JOIN: Self = Self(1 << 4);
+    pub const HAS_CROSS_JOIN: Self = Self(1 << 5);
+    pub const HAS_AGGREGATE: Self = Self(1 << 6);
+    pub const HAS_FILTER: Self = Self(1 << 7);
+    pub const HAS_LIMIT: Self = Self(1 << 8);
+    pub const HAS_SORT: Self = Self(1 << 9);
+    pub const HAS_UNION: Self = Self(1 << 10);
+    pub const HAS_PROJECT: Self = Self(1 << 11);
+    pub const HAS_EMPTY_VALUES: Self = Self(1 << 12);
+    pub const HAS_JOIN_CONDITION: Self = Self(1 << 13);
+    pub const HAS_TABLE_SCAN_FILTER: Self = Self(1 << 14);
+    pub const HAS_UNNEST: Self = Self(1 << 15);
+    pub const HAS_INNER_OR_CROSS_JOIN: Self = Self(1 << 16);
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    #[inline]
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    fn compute_shallow(plan: &LogicalPlan) -> Self {
+        let mut bits = 0u32;
+        let check_subquery = |e: &Expr| {
+            e.any_expr(&mut |node| {
+                matches!(
+                    node,
+                    Expr::ScalarSubquery(_)
+                        | Expr::Exists { .. }
+                        | Expr::InSubquery { .. }
+                        | Expr::OuterColumn { .. }
+                )
+            })
+        };
+        match plan {
+            LogicalPlan::TableScan(spec) => {
+                if !spec.filters.is_empty() {
+                    bits |= Self::HAS_TABLE_SCAN_FILTER.0;
+                    if spec.filters.iter().any(check_subquery) {
+                        bits |= Self::HAS_SUBQUERY_OR_OUTER.0;
+                    }
+                }
+            }
+            LogicalPlan::Filter { predicate, .. } => {
+                bits |= Self::HAS_FILTER.0;
+                if check_subquery(predicate) {
+                    bits |= Self::HAS_SUBQUERY_OR_OUTER.0;
+                }
+            }
+            LogicalPlan::Project { exprs, .. } => {
+                bits |= Self::HAS_PROJECT.0;
+                if exprs.iter().any(check_subquery) {
+                    bits |= Self::HAS_SUBQUERY_OR_OUTER.0;
+                }
+            }
+            LogicalPlan::Aggregate {
+                group_exprs,
+                aggr_exprs,
+                ..
+            } => {
+                bits |= Self::HAS_AGGREGATE.0;
+                if group_exprs.iter().any(check_subquery) || aggr_exprs.iter().any(check_subquery) {
+                    bits |= Self::HAS_SUBQUERY_OR_OUTER.0;
+                }
+            }
+            LogicalPlan::Join {
+                kind, condition, ..
+            } => {
+                bits |= Self::HAS_JOIN.0;
+                match kind {
+                    JoinKind::Regular(crate::JoinType::Inner) => {
+                        bits |= Self::HAS_INNER_OR_CROSS_JOIN.0;
+                    }
+                    JoinKind::Regular(crate::JoinType::Cross) => {
+                        bits |= Self::HAS_CROSS_JOIN.0 | Self::HAS_INNER_OR_CROSS_JOIN.0;
+                    }
+                    JoinKind::Regular(_) => {
+                        bits |= Self::HAS_NON_INNER_JOIN.0;
+                    }
+                    JoinKind::Asof(spec) => {
+                        bits |= Self::HAS_NON_INNER_JOIN.0;
+                        if check_subquery(&spec.left_time) || check_subquery(&spec.right_time) {
+                            bits |= Self::HAS_SUBQUERY_OR_OUTER.0;
+                        }
+                    }
+                    JoinKind::MarkIn(spec) => {
+                        bits |= Self::HAS_NON_INNER_JOIN.0;
+                        if check_subquery(&spec.left_expr) || check_subquery(&spec.right_expr) {
+                            bits |= Self::HAS_SUBQUERY_OR_OUTER.0;
+                        }
+                    }
+                }
+                if let Some(cond) = condition {
+                    bits |= Self::HAS_JOIN_CONDITION.0;
+                    if check_subquery(cond) {
+                        bits |= Self::HAS_SUBQUERY_OR_OUTER.0;
+                    }
+                }
+            }
+            LogicalPlan::Sort { exprs, .. } => {
+                bits |= Self::HAS_SORT.0;
+                if exprs.iter().any(|s| check_subquery(&s.expr)) {
+                    bits |= Self::HAS_SUBQUERY_OR_OUTER.0;
+                }
+            }
+            LogicalPlan::Limit { .. } => {
+                bits |= Self::HAS_LIMIT.0;
+            }
+            LogicalPlan::Window { window_exprs, .. } => {
+                bits |= Self::HAS_WINDOW.0;
+                if window_exprs
+                    .iter()
+                    .any(|w| w.expressions().any(check_subquery))
+                {
+                    bits |= Self::HAS_SUBQUERY_OR_OUTER.0;
+                }
+            }
+            LogicalPlan::Union { .. } => {
+                bits |= Self::HAS_UNION.0;
+            }
+            LogicalPlan::Values { rows, .. } => {
+                if rows.is_empty() {
+                    bits |= Self::HAS_EMPTY_VALUES.0;
+                }
+            }
+            LogicalPlan::WithCtes { .. } | LogicalPlan::CteRef { .. } => {
+                bits |= Self::HAS_CTE.0;
+            }
+            LogicalPlan::Unnest {
+                exprs, outer_on, ..
+            } => {
+                bits |= Self::HAS_UNNEST.0;
+                if exprs.iter().any(check_subquery) || outer_on.as_ref().is_some_and(check_subquery)
+                {
+                    bits |= Self::HAS_SUBQUERY_OR_OUTER.0;
+                }
+            }
+        }
+        Self(bits)
+    }
+}
 
 impl FastHasher {
     const K: u64 = 0x517c_c1b7_2722_0a95;
@@ -217,18 +382,30 @@ fn physical_scalar_hash<H: Hasher>(v: &ScalarValue, state: &mut H) {
 
 fn physical_field_eq(a: &Field, b: &Field) -> bool {
     a.id == b.id
-        && a.qualifier == b.qualifier
-        && a.name == b.name
-        && a.data_type == b.data_type
         && a.nullable == b.nullable
+        && a.name == b.name
+        && a.qualifier == b.qualifier
+        && a.data_type == b.data_type
 }
 
+#[inline]
 fn physical_field_hash<H: Hasher>(f: &Field, state: &mut H) {
-    f.id.hash(state);
-    f.qualifier.hash(state);
-    f.name.hash(state);
-    f.data_type.hash(state);
-    f.nullable.hash(state);
+    if let Some(id) = f.id
+        && id.is_bound()
+    {
+        let packed = (u64::from(id.0) << 32)
+            | ((u64::from(f.nullable)) << 31)
+            | ((f.name.len() as u64 & 0x7fff) << 16)
+            | (f.qualifier.as_ref().map_or(0u64, |q| (q.len() as u64) + 1) & 0xffff);
+        state.write_u64(packed);
+        std::mem::discriminant(&f.data_type).hash(state);
+    } else {
+        f.id.hash(state);
+        f.qualifier.hash(state);
+        f.name.hash(state);
+        f.data_type.hash(state);
+        f.nullable.hash(state);
+    }
 }
 
 fn physical_schema_eq(a: &Schema, b: &Schema) -> bool {
@@ -620,10 +797,18 @@ fn physical_expr_hash<H: Hasher>(e: &Expr, state: &mut H) {
             name,
             data_type,
         } => {
-            id.hash(state);
-            qualifier.hash(state);
-            name.hash(state);
-            data_type.hash(state);
+            if id.is_bound() {
+                let packed = (u64::from(id.0) << 32)
+                    | ((name.len() as u64 & 0xffff) << 16)
+                    | (qualifier.as_ref().map_or(0u64, |q| (q.len() as u64) + 1) & 0xffff);
+                state.write_u64(packed);
+                std::mem::discriminant(data_type).hash(state);
+            } else {
+                id.hash(state);
+                qualifier.hash(state);
+                name.hash(state);
+                data_type.hash(state);
+            }
         }
         OuterColumn {
             id,
@@ -1187,17 +1372,40 @@ fn hash_shallow_op<H: Hasher>(plan: &LogicalPlan, state: &mut H) {
     }
 }
 
+struct TableScanSnapshot {
+    table_name: String,
+    schema: Arc<Schema>,
+    projection: Option<Vec<usize>>,
+    filters: Vec<Expr>,
+    limit: Option<usize>,
+    key_sets: Vec<crate::ScanKeySet>,
+}
+
+impl TableScanSnapshot {
+    fn matches_spec(&self, b: &TableScanSpec) -> bool {
+        self.table_name == b.table_name
+            && self.projection == b.projection
+            && self.limit == b.limit
+            && self.key_sets == b.key_sets
+            && physical_schema_eq(&self.schema, &b.schema)
+            && self.filters.len() == b.filters.len()
+            && self
+                .filters
+                .iter()
+                .zip(&b.filters)
+                .all(|(x, y)| physical_expr_eq(x, y))
+    }
+}
+
 /// Shallow operator snapshot storing ONLY the node's own metadata (never child subtrees).
 /// Allocated strictly on intern miss so cache hits perform zero heap allocations.
 enum PlanOpSnapshot {
-    TableScan(TableScanSpec),
+    TableScan(TableScanSnapshot),
     Values {
-        schema: Schema,
         rows: Vec<Vec<ScalarValue>>,
     },
     CteRef {
         id: u64,
-        schema: Schema,
     },
     WithCtes {
         cte_meta: Vec<(u64, bool)>,
@@ -1207,19 +1415,16 @@ enum PlanOpSnapshot {
     },
     Project {
         exprs: Vec<Expr>,
-        schema: Schema,
     },
     Aggregate {
         default_groups: Vec<Vec<ScalarValue>>,
         group_exprs: Vec<Expr>,
         grouping_sets: Vec<GroupingSet>,
         aggr_exprs: Vec<Expr>,
-        schema: Schema,
     },
     Join {
         kind: JoinKind,
         condition: Option<Expr>,
-        schema: Schema,
     },
     Sort {
         exprs: Vec<SortExpr>,
@@ -1228,13 +1433,10 @@ enum PlanOpSnapshot {
         skip: usize,
         fetch: Option<usize>,
     },
-    Union {
-        schema: Schema,
-    },
+    Union,
     Window {
         window_exprs: Vec<WindowExpr>,
         partition_limit: Option<usize>,
-        schema: Schema,
     },
     Unnest {
         outer_on: Option<Expr>,
@@ -1244,51 +1446,45 @@ enum PlanOpSnapshot {
 }
 
 impl PlanOpSnapshot {
-    fn from_plan(plan: &LogicalPlan) -> Self {
+    fn from_plan(plan: &LogicalPlan, base_schema: Option<Arc<Schema>>) -> Self {
         use LogicalPlan::*;
         match plan {
-            TableScan(spec) => Self::TableScan(spec.clone()),
-            Values { schema, rows } => Self::Values {
-                schema: schema.clone(),
-                rows: rows.clone(),
-            },
-            CteRef { id, schema } => Self::CteRef {
-                id: *id,
-                schema: schema.clone(),
-            },
+            TableScan(spec) => Self::TableScan(TableScanSnapshot {
+                table_name: spec.table_name.clone(),
+                schema: base_schema.unwrap_or_else(|| Arc::new(spec.schema.clone())),
+                projection: spec.projection.clone(),
+                filters: spec.filters.clone(),
+                limit: spec.limit,
+                key_sets: spec.key_sets.clone(),
+            }),
+            Values { rows, .. } => Self::Values { rows: rows.clone() },
+            CteRef { id, .. } => Self::CteRef { id: *id },
             WithCtes { ctes, .. } => Self::WithCtes {
                 cte_meta: ctes.iter().map(|c| (c.id, c.materialized)).collect(),
             },
             Filter { predicate, .. } => Self::Filter {
                 predicate: predicate.clone(),
             },
-            Project { exprs, schema, .. } => Self::Project {
+            Project { exprs, .. } => Self::Project {
                 exprs: exprs.clone(),
-                schema: schema.clone(),
             },
             Aggregate {
                 default_groups,
                 group_exprs,
                 grouping_sets,
                 aggr_exprs,
-                schema,
                 ..
             } => Self::Aggregate {
                 default_groups: default_groups.clone(),
                 group_exprs: group_exprs.clone(),
                 grouping_sets: grouping_sets.clone(),
                 aggr_exprs: aggr_exprs.clone(),
-                schema: schema.clone(),
             },
             Join {
-                kind,
-                condition,
-                schema,
-                ..
+                kind, condition, ..
             } => Self::Join {
                 kind: kind.clone(),
                 condition: condition.clone(),
-                schema: schema.clone(),
             },
             Sort { exprs, .. } => Self::Sort {
                 exprs: exprs.clone(),
@@ -1297,18 +1493,14 @@ impl PlanOpSnapshot {
                 skip: *skip,
                 fetch: *fetch,
             },
-            Union { schema, .. } => Self::Union {
-                schema: schema.clone(),
-            },
+            Union { .. } => Self::Union,
             Window {
                 window_exprs,
                 partition_limit,
-                schema,
                 ..
             } => Self::Window {
                 window_exprs: window_exprs.clone(),
                 partition_limit: *partition_limit,
-                schema: schema.clone(),
             },
             Unnest {
                 outer_on,
@@ -1323,22 +1515,19 @@ impl PlanOpSnapshot {
         }
     }
 
-    fn matches_physical(&self, plan: &LogicalPlan) -> bool {
+    fn matches_physical(&self, entry_schema: &Schema, plan: &LogicalPlan) -> bool {
         use LogicalPlan as P;
         match (self, plan) {
-            (Self::TableScan(a), P::TableScan(b)) => physical_scan_eq(a, b),
+            (Self::TableScan(a), P::TableScan(b)) => a.matches_spec(b),
             (
-                Self::Values {
-                    schema: sa,
-                    rows: ra,
-                },
+                Self::Values { rows: ra },
                 P::Values {
                     schema: sb,
                     rows: rb,
                 },
-            ) => physical_schema_eq(sa, sb) && physical_rows_eq(ra, rb),
-            (Self::CteRef { id: ia, schema: sa }, P::CteRef { id: ib, schema: sb }) => {
-                ia == ib && physical_schema_eq(sa, sb)
+            ) => physical_schema_eq(entry_schema, sb) && physical_rows_eq(ra, rb),
+            (Self::CteRef { id: ia }, P::CteRef { id: ib, schema: sb }) => {
+                ia == ib && physical_schema_eq(entry_schema, sb)
             }
             (Self::WithCtes { cte_meta }, P::WithCtes { ctes, .. }) => {
                 cte_meta.len() == ctes.len()
@@ -1351,17 +1540,14 @@ impl PlanOpSnapshot {
                 physical_expr_eq(a, b)
             }
             (
-                Self::Project {
-                    exprs: ea,
-                    schema: sa,
-                },
+                Self::Project { exprs: ea },
                 P::Project {
                     exprs: eb,
                     schema: sb,
                     ..
                 },
             ) => {
-                physical_schema_eq(sa, sb)
+                physical_schema_eq(entry_schema, sb)
                     && ea.len() == eb.len()
                     && ea.iter().zip(eb).all(|(x, y)| physical_expr_eq(x, y))
             }
@@ -1371,7 +1557,6 @@ impl PlanOpSnapshot {
                     group_exprs: ga,
                     grouping_sets: gsa,
                     aggr_exprs: aa,
-                    schema: sa,
                 },
                 P::Aggregate {
                     default_groups: db,
@@ -1383,7 +1568,7 @@ impl PlanOpSnapshot {
                 },
             ) => {
                 gsa == gsb
-                    && physical_schema_eq(sa, sb)
+                    && physical_schema_eq(entry_schema, sb)
                     && physical_rows_eq(da, db)
                     && ga.len() == gb.len()
                     && ga.iter().zip(gb).all(|(x, y)| physical_expr_eq(x, y))
@@ -1394,7 +1579,6 @@ impl PlanOpSnapshot {
                 Self::Join {
                     kind: ka,
                     condition: ca,
-                    schema: sa,
                 },
                 P::Join {
                     kind: kb,
@@ -1404,7 +1588,7 @@ impl PlanOpSnapshot {
                 },
             ) => {
                 physical_join_kind_eq(ka, kb)
-                    && physical_schema_eq(sa, sb)
+                    && physical_schema_eq(entry_schema, sb)
                     && match (ca, cb) {
                         (Some(x), Some(y)) => physical_expr_eq(x, y),
                         (None, None) => true,
@@ -1425,12 +1609,11 @@ impl PlanOpSnapshot {
                     ..
                 },
             ) => sa == sb && fa == fb,
-            (Self::Union { schema: sa }, P::Union { schema: sb, .. }) => physical_schema_eq(sa, sb),
+            (Self::Union, P::Union { schema: sb, .. }) => physical_schema_eq(entry_schema, sb),
             (
                 Self::Window {
                     window_exprs: wa,
                     partition_limit: pla,
-                    schema: sa,
                 },
                 P::Window {
                     window_exprs: wb,
@@ -1440,7 +1623,7 @@ impl PlanOpSnapshot {
                 },
             ) => {
                 pla == plb
-                    && physical_schema_eq(sa, sb)
+                    && physical_schema_eq(entry_schema, sb)
                     && wa.len() == wb.len()
                     && wa
                         .iter()
@@ -1533,6 +1716,7 @@ struct InternEntry {
     op: PlanOpSnapshot,
     children: SmallChildren,
     schema: Arc<Schema>,
+    features: PlanFeatures,
 }
 
 type ScopeBinding = Option<(PlanId, ScopeId)>;
@@ -1545,10 +1729,51 @@ struct ScopeNode {
     binding: ScopeBinding,
 }
 
+/// Borrowed lexical stack of enclosing CTE definitions enabling true lazy property derivation
+/// across `CteRef` boundaries without eagerly deriving properties for unused CTE definitions.
+#[derive(Default)]
+pub struct CteEnv<'a> {
+    parent: Option<&'a CteEnv<'a>>,
+    defs: Vec<(u64, PlanId, ScopeId, &'a LogicalPlan)>,
+}
+
+impl<'a> CteEnv<'a> {
+    pub const fn empty() -> Self {
+        Self {
+            parent: None,
+            defs: Vec::new(),
+        }
+    }
+
+    pub fn push_defs(
+        parent: &'a CteEnv<'a>,
+        defs: Vec<(u64, PlanId, ScopeId, &'a LogicalPlan)>,
+    ) -> Self {
+        Self {
+            parent: Some(parent),
+            defs,
+        }
+    }
+
+    pub fn resolve(
+        &self,
+        plan_id: PlanId,
+        scope: ScopeId,
+    ) -> Option<(&'a LogicalPlan, &CteEnv<'a>)> {
+        for &(_, pid, sid, plan) in self.defs.iter().rev() {
+            if pid == plan_id && sid == scope {
+                return Some((plan, self));
+            }
+        }
+        self.parent?.resolve(plan_id, scope)
+    }
+}
+
 /// Per-optimization subtree interner and scoped property / statistics memo.
 pub struct PlanMemo {
     entries: Vec<InternEntry>,
     buckets: FastMap<u64, BucketEntry>,
+    base_schemas: FastMap<u64, Vec<Arc<Schema>>>,
     scopes: Vec<ScopeNode>,
     scope_edges: FastMap<ScopeEdgeKey, ScopeId>,
     /// Proven logical properties keyed by `(PlanId, ScopeId)` — never reads `StatisticsProvider`.
@@ -1559,8 +1784,14 @@ pub struct PlanMemo {
     /// Rules proven to be a no-op (`changed == false`) on a root `PlanId` in this optimization
     /// pass.
     fixed_rules: FastSet<(PlanId, u16)>,
-    /// Context-local bottom-up subtrees proven fixed for a given pass tag (`u8`).
+    /// Context-local bottom-up subtrees proven fixed for a given pure pass tag (`u8`).
     fixed_subtrees: FastSet<(PlanId, ScopeId, u8)>,
+    /// Subtrees proven fixed for a statistics-dependent pass tag (`u8`), cleared when statistics
+    /// or topology change.
+    stats_fixed_subtrees: FastSet<(PlanId, ScopeId, u8)>,
+    /// Cached per-subtree boolean facts (e.g. semantic/structural infallibility) keyed by
+    /// `(PlanId, ScopeId, fact_tag)`.
+    bool_facts: FastMap<(PlanId, ScopeId, u8), bool>,
     counters: MemoStats,
 }
 
@@ -1575,6 +1806,7 @@ impl PlanMemo {
         Self {
             entries: Vec::new(),
             buckets: FastMap::default(),
+            base_schemas: FastMap::default(),
             scopes: vec![ScopeNode {
                 parent: ScopeId::EMPTY,
                 cte_id: 0,
@@ -1585,6 +1817,8 @@ impl PlanMemo {
             stats_cache: FastMap::default(),
             fixed_rules: FastSet::default(),
             fixed_subtrees: FastSet::default(),
+            stats_fixed_subtrees: FastSet::default(),
+            bool_facts: FastMap::default(),
             counters: MemoStats::default(),
         }
     }
@@ -1730,19 +1964,30 @@ impl PlanMemo {
         if let Some(bucket) = self.buckets.get(&hash) {
             for &id in bucket.as_slice() {
                 let entry = &self.entries[id.0 as usize];
-                if entry.children.as_slice() == child_ids && entry.op.matches_physical(plan) {
+                if entry.children.as_slice() == child_ids
+                    && entry.op.matches_physical(&entry.schema, plan)
+                {
                     self.counters.intern_hits += 1;
                     return id;
                 }
             }
         }
         self.counters.intern_misses += 1;
-        let schema = self.derive_schema_from_children(plan, child_ids);
+        let base_schema = match plan {
+            LogicalPlan::TableScan(spec) => Some(self.intern_base_schema(&spec.schema)),
+            _ => None,
+        };
+        let schema = self.derive_schema_from_children(plan, child_ids, base_schema.as_ref());
+        let mut features = PlanFeatures::compute_shallow(plan);
+        for &cid in child_ids {
+            features = features.union(self.entries[cid.0 as usize].features);
+        }
         let id = PlanId(self.entries.len() as u32);
         self.entries.push(InternEntry {
-            op: PlanOpSnapshot::from_plan(plan),
+            op: PlanOpSnapshot::from_plan(plan, base_schema),
             children: SmallChildren::from_slice(child_ids),
             schema,
+            features,
         });
         self.buckets
             .entry(hash)
@@ -1751,7 +1996,43 @@ impl PlanMemo {
         id
     }
 
-    fn derive_schema_from_children(&self, plan: &LogicalPlan, child_ids: &[PlanId]) -> Arc<Schema> {
+    /// Return the precomputed operator feature bitmask for an interned [`PlanId`] in O(1).
+    #[inline]
+    pub fn features_of(&self, id: PlanId) -> PlanFeatures {
+        self.entries[id.0 as usize].features
+    }
+
+    /// Return the interned child [`PlanId`] slice for an interned [`PlanId`] in O(1).
+    #[inline]
+    pub fn child_ids_of(&self, id: PlanId) -> &[PlanId] {
+        self.entries[id.0 as usize].children.as_slice()
+    }
+
+    fn intern_base_schema(&mut self, schema: &Schema) -> Arc<Schema> {
+        let mut hasher = FastHasher::default();
+        physical_schema_hash(schema, &mut hasher);
+        let hash = hasher.finish();
+        if let Some(list) = self.base_schemas.get(&hash) {
+            for existing in list {
+                if physical_schema_eq(existing, schema) {
+                    return Arc::clone(existing);
+                }
+            }
+        }
+        let arc = Arc::new(schema.clone());
+        self.base_schemas
+            .entry(hash)
+            .or_default()
+            .push(Arc::clone(&arc));
+        arc
+    }
+
+    fn derive_schema_from_children(
+        &self,
+        plan: &LogicalPlan,
+        child_ids: &[PlanId],
+        base_schema: Option<&Arc<Schema>>,
+    ) -> Arc<Schema> {
         match plan {
             LogicalPlan::Filter { .. }
             | LogicalPlan::Sort { .. }
@@ -1769,13 +2050,39 @@ impl PlanMemo {
                     Arc::new(plan.schema())
                 }
             }
-            LogicalPlan::TableScan(spec) => Arc::new(spec.projected_schema()),
+            LogicalPlan::TableScan(spec) => {
+                if spec.projection.is_none()
+                    && let Some(base) = base_schema
+                {
+                    Arc::clone(base)
+                } else {
+                    Arc::new(spec.projected_schema())
+                }
+            }
+            LogicalPlan::Project { schema, .. } | LogicalPlan::Union { schema, .. } => {
+                if let Some(&cid) = child_ids.first()
+                    && physical_schema_eq(schema, &self.entries[cid.0 as usize].schema)
+                {
+                    Arc::clone(&self.entries[cid.0 as usize].schema)
+                } else {
+                    Arc::new(schema.clone())
+                }
+            }
+            LogicalPlan::Join { kind, schema, .. } => {
+                if matches!(
+                    kind,
+                    JoinKind::Regular(crate::JoinType::LeftSemi | crate::JoinType::LeftAnti)
+                ) && let Some(&cid) = child_ids.first()
+                    && physical_schema_eq(schema, &self.entries[cid.0 as usize].schema)
+                {
+                    Arc::clone(&self.entries[cid.0 as usize].schema)
+                } else {
+                    Arc::new(schema.clone())
+                }
+            }
             LogicalPlan::CteRef { schema, .. }
             | LogicalPlan::Window { schema, .. }
-            | LogicalPlan::Project { schema, .. }
             | LogicalPlan::Aggregate { schema, .. }
-            | LogicalPlan::Join { schema, .. }
-            | LogicalPlan::Union { schema, .. }
             | LogicalPlan::Values { schema, .. } => Arc::new(schema.clone()),
         }
     }
@@ -1805,6 +2112,45 @@ impl PlanMemo {
         id: PlanId,
         scope: ScopeId,
     ) -> Arc<LogicalProperties> {
+        self.properties_with_env(plan, id, scope, &CteEnv::empty())
+    }
+
+    /// Populate cached [`LogicalProperties`] for `(id, scope)` if not already cached.
+    pub fn cache_properties_if_absent(
+        &mut self,
+        id: PlanId,
+        scope: ScopeId,
+        props: &LogicalProperties,
+    ) {
+        self.props
+            .entry((id, scope))
+            .or_insert_with(|| Arc::new(props.clone()));
+    }
+
+    /// Return cached [`LogicalProperties`] for `(id, scope)` if already derived, without
+    /// triggering recursive derivation on a miss.
+    pub fn cached_properties(
+        &mut self,
+        id: PlanId,
+        scope: ScopeId,
+    ) -> Option<Arc<LogicalProperties>> {
+        if let Some(cached) = self.props.get(&(id, scope)) {
+            self.counters.prop_hits += 1;
+            return Some(Arc::clone(cached));
+        }
+        None
+    }
+
+    /// Return proven [`LogicalProperties`] for an already-interned `(plan, id)` under `scope`,
+    /// lazily deriving any uncached enclosing CTE definition via `env` on demand.
+    #[stacksafe]
+    pub fn properties_with_env(
+        &mut self,
+        plan: &LogicalPlan,
+        id: PlanId,
+        scope: ScopeId,
+        env: &CteEnv<'_>,
+    ) -> Arc<LogicalProperties> {
         if let Some(cached) = self.props.get(&(id, scope)) {
             self.counters.prop_hits += 1;
             return Arc::clone(cached);
@@ -1812,10 +2158,16 @@ impl PlanMemo {
         self.counters.prop_misses += 1;
         let derived = match plan {
             LogicalPlan::CteRef { id: cte_id, schema } => {
-                if let Some((def_plan_id, def_scope)) = self.resolve_cte(scope, *cte_id)
-                    && let Some(producer) = self.props.get(&(def_plan_id, def_scope))
-                {
-                    Arc::new(producer.for_cte_consumer(schema))
+                if let Some((def_plan_id, def_scope)) = self.resolve_cte(scope, *cte_id) {
+                    if let Some(producer) = self.props.get(&(def_plan_id, def_scope)) {
+                        Arc::new(producer.for_cte_consumer(schema))
+                    } else if let Some((def_plan, def_env)) = env.resolve(def_plan_id, def_scope) {
+                        let producer =
+                            self.properties_with_env(def_plan, def_plan_id, def_scope, def_env);
+                        Arc::new(producer.for_cte_consumer(schema))
+                    } else {
+                        Arc::new(LogicalProperties::default().for_cte_consumer(schema))
+                    }
                 } else {
                     Arc::new(LogicalProperties::default().for_cte_consumer(schema))
                 }
@@ -1827,12 +2179,12 @@ impl PlanMemo {
                 let mut safe = true;
                 for (cte, &def_id) in ctes.iter().zip(child_slice) {
                     let def_scope = self.mask_scope(cur_scope, cte.id);
-                    let def_props = self.properties_for_id(&cte.plan, def_id, def_scope);
+                    let def_props = self.properties_with_env(&cte.plan, def_id, def_scope, env);
                     safe &= def_props.infallible;
                     cur_scope = self.extend_scope(cur_scope, cte.id, def_id, def_scope);
                 }
                 let body_id = *child_slice.last().expect("WithCtes body child");
-                let body_props = self.properties_for_id(body, body_id, cur_scope);
+                let body_props = self.properties_with_env(body, body_id, cur_scope, env);
                 if body_props.infallible == (body_props.infallible && safe) {
                     body_props
                 } else {
@@ -1850,16 +2202,18 @@ impl PlanMemo {
                 let Ok(()) = plan.try_for_each_child(|child| {
                     let cid = child_slice[idx];
                     idx += 1;
-                    let cp = self.properties_for_id(child, cid, scope);
+                    let cp = self.properties_with_env(child, cid, scope, env);
                     child_schemas.push(self.schema_of(cid));
                     child_props.push((*cp).clone());
                     Ok::<_, std::convert::Infallible>(())
                 });
                 let schema_refs: Vec<&Schema> = child_schemas.iter().map(Arc::as_ref).collect();
-                Arc::new(LogicalProperties::from_children_with_schemas(
+                let out_schema = self.schema_of(id);
+                Arc::new(LogicalProperties::from_children_with_output_schema(
                     plan,
                     child_props,
                     &schema_refs,
+                    out_schema,
                 ))
             }
         };
@@ -1976,6 +2330,56 @@ impl PlanMemo {
     }
 
     #[inline]
+    pub fn is_stats_subtree_fixed(&self, id: PlanId, scope: ScopeId, pass_tag: u8) -> bool {
+        self.stats_fixed_subtrees.contains(&(id, scope, pass_tag))
+    }
+
+    #[inline]
+    pub fn mark_stats_subtree_fixed(&mut self, id: PlanId, scope: ScopeId, pass_tag: u8) {
+        self.stats_fixed_subtrees.insert((id, scope, pass_tag));
+    }
+
+    #[inline]
+    fn is_subtree_fixed_kind(
+        &self,
+        id: PlanId,
+        scope: ScopeId,
+        pass_tag: u8,
+        stats_dep: bool,
+    ) -> bool {
+        if stats_dep {
+            self.is_stats_subtree_fixed(id, scope, pass_tag)
+        } else {
+            self.is_subtree_fixed(id, scope, pass_tag)
+        }
+    }
+
+    #[inline]
+    fn mark_subtree_fixed_kind(
+        &mut self,
+        id: PlanId,
+        scope: ScopeId,
+        pass_tag: u8,
+        stats_dep: bool,
+    ) {
+        if stats_dep {
+            self.mark_stats_subtree_fixed(id, scope, pass_tag);
+        } else {
+            self.mark_subtree_fixed(id, scope, pass_tag);
+        }
+    }
+
+    #[inline]
+    pub fn get_bool_fact(&self, id: PlanId, scope: ScopeId, tag: u8) -> Option<bool> {
+        self.bool_facts.get(&(id, scope, tag)).copied()
+    }
+
+    #[inline]
+    pub fn set_bool_fact(&mut self, id: PlanId, scope: ScopeId, tag: u8, val: bool) {
+        self.bool_facts.insert((id, scope, tag), val);
+    }
+
+    #[inline]
     pub fn record_subtree_skip(&mut self) {
         self.counters.subtree_skips += 1;
     }
@@ -1985,6 +2389,7 @@ impl PlanMemo {
     pub fn clear_stats_and_rule_fixpoints(&mut self) {
         self.stats_cache.clear();
         self.fixed_rules.clear();
+        self.stats_fixed_subtrees.clear();
     }
 
     /// Context-free bottom-up plan rewrite backed by [`PlanMemo`] without deriving
@@ -2002,10 +2407,9 @@ impl PlanMemo {
             &mut PlanMemo,
         ) -> Result<Transformed<LogicalPlan>, IrError>,
     {
-        let mut ptrs = FastMap::default();
-        let root_id = self.intern_tree_ptrs(&plan, &mut ptrs);
+        let root_id = self.intern(&plan);
         let (changed, out_id, _) =
-            self.rewrite_bottom_up_mut(&mut plan, root_id, pass_tag, &ptrs, rewrite)?;
+            self.rewrite_bottom_up_mut(&mut plan, root_id, pass_tag, rewrite)?;
         Ok((
             Transformed {
                 data: plan,
@@ -2021,7 +2425,6 @@ impl PlanMemo {
         node: &mut LogicalPlan,
         orig_id: PlanId,
         pass_tag: u8,
-        ptrs: &FastMap<usize, PlanId>,
         rewrite: &mut F,
     ) -> Result<(bool, PlanId, bool), IrError>
     where
@@ -2036,27 +2439,40 @@ impl PlanMemo {
             return Ok((false, orig_id, true));
         }
 
+        let orig_children = self.entries[orig_id.0 as usize].children.clone();
+        let orig_slice = orig_children.as_slice();
         let mut any_child_changed = false;
         let mut all_children_fixed = true;
-        let mut child_ids = Vec::new();
-        let mut child_schemas = Vec::new();
+        let mut child_buf = [PlanId(0); 2];
+        let mut child_vec: Vec<PlanId> = Vec::new();
+        let mut child_schemas: Vec<Arc<Schema>> = Vec::with_capacity(orig_slice.len());
+        let mut idx = 0usize;
         node.try_for_each_child_mut(|child| {
-            let cptr = std::ptr::from_ref(child) as usize;
-            let c_orig = ptrs
-                .get(&cptr)
-                .copied()
-                .unwrap_or_else(|| self.intern(child));
+            let c_orig = orig_slice[idx];
             let (c_changed, c_id, c_fixed) =
-                self.rewrite_bottom_up_mut(child, c_orig, pass_tag, ptrs, rewrite)?;
+                self.rewrite_bottom_up_mut(child, c_orig, pass_tag, rewrite)?;
             any_child_changed |= c_changed;
             all_children_fixed &= c_fixed;
             child_schemas.push(self.schema_of(c_id));
-            child_ids.push(c_id);
+            if idx < 2 {
+                child_buf[idx] = c_id;
+            } else {
+                if idx == 2 {
+                    child_vec.extend_from_slice(&child_buf);
+                }
+                child_vec.push(c_id);
+            }
+            idx += 1;
             Ok::<_, IrError>(())
         })?;
+        let child_ids: &[PlanId] = if idx <= 2 {
+            &child_buf[..idx]
+        } else {
+            &child_vec
+        };
 
         let pre_id = if any_child_changed {
-            self.intern_with_children(node, &child_ids)
+            self.intern_with_children(node, child_ids)
         } else {
             orig_id
         };
@@ -2076,6 +2492,218 @@ impl PlanMemo {
         } else {
             let out_id = self.intern(node);
             let out_fixed = self.is_subtree_fixed(out_id, ScopeId::EMPTY, pass_tag);
+            Ok((true, out_id, out_fixed))
+        }
+    }
+
+    /// Scoped bottom-up plan rewrite with optional O(1) subtree feature pruning and optional
+    /// caller-supplied output [`PlanId`] to avoid re-interning unchanged child subtrees on rewrite.
+    ///
+    /// When `required_features` is non-empty, any subtree whose cached [`PlanFeatures`] does not
+    /// intersect `required_features` is skipped immediately in O(1).
+    pub fn rewrite_lazy_with_id_opt<F>(
+        &mut self,
+        mut plan: LogicalPlan,
+        root_id: PlanId,
+        scope: ScopeId,
+        pass_tag: Option<(u8, bool)>,
+        required_features: PlanFeatures,
+        rewrite: &mut F,
+    ) -> Result<(Transformed<LogicalPlan>, PlanId), IrError>
+    where
+        F: FnMut(
+            LogicalPlan,
+            PlanId,
+            &[PlanId],
+            &mut PlanMemo,
+            ScopeId,
+            &CteEnv<'_>,
+        ) -> Result<(Transformed<LogicalPlan>, Option<PlanId>), IrError>,
+    {
+        let empty_env = CteEnv::empty();
+        let (changed, out_id, _) = self.rewrite_lazy_mut(
+            &mut plan,
+            root_id,
+            scope,
+            &empty_env,
+            pass_tag,
+            required_features,
+            rewrite,
+        )?;
+        Ok((
+            Transformed {
+                data: plan,
+                transformed: changed,
+            },
+            out_id,
+        ))
+    }
+
+    #[stacksafe]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Internal recursive memo driver threads PlanId, ScopeId, CteEnv, pass tag, and feature mask"
+    )]
+    fn rewrite_lazy_mut<F>(
+        &mut self,
+        node: &mut LogicalPlan,
+        orig_id: PlanId,
+        scope: ScopeId,
+        env: &CteEnv<'_>,
+        pass_tag: Option<(u8, bool)>,
+        required_features: PlanFeatures,
+        rewrite: &mut F,
+    ) -> Result<(bool, PlanId, bool), IrError>
+    where
+        F: FnMut(
+            LogicalPlan,
+            PlanId,
+            &[PlanId],
+            &mut PlanMemo,
+            ScopeId,
+            &CteEnv<'_>,
+        ) -> Result<(Transformed<LogicalPlan>, Option<PlanId>), IrError>,
+    {
+        if !required_features.is_empty()
+            && !self.entries[orig_id.0 as usize]
+                .features
+                .intersects(required_features)
+        {
+            return Ok((false, orig_id, true));
+        }
+        if let Some((tag, stats_dep)) = pass_tag
+            && self.is_subtree_fixed_kind(orig_id, scope, tag, stats_dep)
+        {
+            self.record_subtree_skip();
+            return Ok((false, orig_id, true));
+        }
+
+        let orig_children = self.entries[orig_id.0 as usize].children.clone();
+        let orig_slice = orig_children.as_slice();
+        let mut any_child_changed = false;
+        let mut all_children_fixed = true;
+        let mut child_buf = [PlanId(0); 2];
+        let mut child_vec: Vec<PlanId> = Vec::new();
+        let mut idx = 0usize;
+        if let LogicalPlan::WithCtes { ctes, body } = node {
+            let mut cur_scope = scope;
+            child_vec.reserve(ctes.len() + 1);
+            let mut def_meta: Vec<(u64, PlanId, ScopeId)> = Vec::with_capacity(ctes.len());
+            for (i, &c_orig) in orig_slice.iter().enumerate().take(ctes.len()) {
+                let (prev, rest) = ctes.split_at_mut(i);
+                let cte = &mut rest[0];
+                let def_scope = self.mask_scope(cur_scope, cte.id);
+                let (c_changed, c_id, c_fixed) = if prev.is_empty() {
+                    self.rewrite_lazy_mut(
+                        &mut cte.plan,
+                        c_orig,
+                        def_scope,
+                        env,
+                        pass_tag,
+                        required_features,
+                        rewrite,
+                    )?
+                } else {
+                    let prev_defs: Vec<_> = prev
+                        .iter()
+                        .zip(&def_meta)
+                        .map(|(d, &(id, pid, sid))| (id, pid, sid, &d.plan))
+                        .collect();
+                    let child_env = CteEnv::push_defs(env, prev_defs);
+                    self.rewrite_lazy_mut(
+                        &mut cte.plan,
+                        c_orig,
+                        def_scope,
+                        &child_env,
+                        pass_tag,
+                        required_features,
+                        rewrite,
+                    )?
+                };
+                any_child_changed |= c_changed;
+                all_children_fixed &= c_fixed;
+                cur_scope = self.extend_scope(cur_scope, cte.id, c_id, def_scope);
+                def_meta.push((cte.id, c_id, def_scope));
+                child_vec.push(c_id);
+            }
+            let all_defs: Vec<_> = ctes
+                .iter()
+                .zip(&def_meta)
+                .map(|(d, &(id, pid, sid))| (id, pid, sid, &d.plan))
+                .collect();
+            let body_env = CteEnv::push_defs(env, all_defs);
+            let b_orig = orig_slice[ctes.len()];
+            let (b_changed, b_id, b_fixed) = self.rewrite_lazy_mut(
+                body.as_mut(),
+                b_orig,
+                cur_scope,
+                &body_env,
+                pass_tag,
+                required_features,
+                rewrite,
+            )?;
+            any_child_changed |= b_changed;
+            all_children_fixed &= b_fixed;
+            child_vec.push(b_id);
+            idx = child_vec.len();
+        } else {
+            node.try_for_each_child_mut(|child| {
+                let c_orig = orig_slice[idx];
+                let (c_changed, c_id, c_fixed) = self.rewrite_lazy_mut(
+                    child,
+                    c_orig,
+                    scope,
+                    env,
+                    pass_tag,
+                    required_features,
+                    rewrite,
+                )?;
+                any_child_changed |= c_changed;
+                all_children_fixed &= c_fixed;
+                if idx < 2 {
+                    child_buf[idx] = c_id;
+                } else {
+                    if idx == 2 {
+                        child_vec.extend_from_slice(&child_buf);
+                    }
+                    child_vec.push(c_id);
+                }
+                idx += 1;
+                Ok::<_, IrError>(())
+            })?;
+        }
+        let child_ids: &[PlanId] = if !child_vec.is_empty() {
+            &child_vec
+        } else {
+            &child_buf[..idx]
+        };
+
+        let pre_id = if any_child_changed {
+            self.intern_with_children(node, child_ids)
+        } else {
+            orig_id
+        };
+        if any_child_changed
+            && let Some((tag, stats_dep)) = pass_tag
+            && self.is_subtree_fixed_kind(pre_id, scope, tag, stats_dep)
+        {
+            self.record_subtree_skip();
+            return Ok((true, pre_id, true));
+        }
+
+        let taken = node.take();
+        let (res, known_id) = rewrite(taken, pre_id, child_ids, self, scope, env)?;
+        *node = res.data;
+        if !res.transformed {
+            if all_children_fixed && let Some((tag, stats_dep)) = pass_tag {
+                self.mark_subtree_fixed_kind(pre_id, scope, tag, stats_dep);
+            }
+            Ok((any_child_changed, pre_id, all_children_fixed))
+        } else {
+            let out_id = known_id.unwrap_or_else(|| self.intern(node));
+            let out_fixed = pass_tag.is_some_and(|(tag, stats_dep)| {
+                self.is_subtree_fixed_kind(out_id, scope, tag, stats_dep)
+            });
             Ok((true, out_id, out_fixed))
         }
     }

@@ -23,6 +23,8 @@ use goose_ir::JoinType;
 use goose_ir::LogicalPlan;
 use goose_ir::Schema;
 use goose_ir::col_ref;
+use goose_ir::memo::PlanFeatures;
+use goose_ir::memo::PlanId;
 use goose_ir::memo::PlanMemo;
 use goose_ir::memo::ScopeId;
 use goose_ir::properties::SchemaSlotIndex;
@@ -41,7 +43,8 @@ impl OptimizerRule for ProjectionPruning {
 
     fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), IrError> {
         let mut memo = PlanMemo::new();
-        prune_output(plan, false, &mut memo)
+        let (plan, changed, _) = prune_output(plan, false, None, &mut memo)?;
+        Ok((plan, changed))
     }
 
     fn optimize_with_memo(
@@ -50,7 +53,18 @@ impl OptimizerRule for ProjectionPruning {
         _stats: Option<&dyn goose_ir::StatisticsProvider>,
         memo: &mut PlanMemo,
     ) -> Result<(LogicalPlan, bool), IrError> {
-        prune_output(plan, false, memo)
+        let (plan, changed, _) = prune_output(plan, false, None, memo)?;
+        Ok((plan, changed))
+    }
+
+    fn optimize_with_memo_id(
+        &self,
+        plan: LogicalPlan,
+        root_id: PlanId,
+        _stats: Option<&dyn goose_ir::StatisticsProvider>,
+        memo: &mut PlanMemo,
+    ) -> Result<(LogicalPlan, bool, Option<PlanId>), IrError> {
+        prune_output(plan, false, Some(root_id), memo)
     }
 }
 
@@ -65,7 +79,8 @@ impl OptimizerRule for FinalProjectionPruning {
 
     fn optimize(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool), IrError> {
         let mut memo = PlanMemo::new();
-        prune_output(plan, true, &mut memo)
+        let (plan, changed, _) = prune_output(plan, true, None, &mut memo)?;
+        Ok((plan, changed))
     }
 
     fn optimize_with_memo(
@@ -74,23 +89,43 @@ impl OptimizerRule for FinalProjectionPruning {
         _stats: Option<&dyn goose_ir::StatisticsProvider>,
         memo: &mut PlanMemo,
     ) -> Result<(LogicalPlan, bool), IrError> {
-        prune_output(plan, true, memo)
+        let (plan, changed, _) = prune_output(plan, true, None, memo)?;
+        Ok((plan, changed))
+    }
+
+    fn optimize_with_memo_id(
+        &self,
+        plan: LogicalPlan,
+        root_id: PlanId,
+        _stats: Option<&dyn goose_ir::StatisticsProvider>,
+        memo: &mut PlanMemo,
+    ) -> Result<(LogicalPlan, bool, Option<PlanId>), IrError> {
+        prune_output(plan, true, Some(root_id), memo)
     }
 }
 
 fn prune_output(
     plan: LogicalPlan,
     join_payloads: bool,
+    root_id: Option<PlanId>,
     memo: &mut PlanMemo,
-) -> Result<(LogicalPlan, bool), IrError> {
-    let required = plan
-        .schema_ref()
-        .fields
-        .iter()
-        .map(Field::column_id)
-        .filter(|id| id.is_bound())
-        .collect();
-    prune_node_with_memo(plan, &required, join_payloads, memo)
+) -> Result<(LogicalPlan, bool, Option<PlanId>), IrError> {
+    let required = if let Some(id) = root_id {
+        memo.schema_of(id)
+            .fields
+            .iter()
+            .map(Field::column_id)
+            .filter(|id| id.is_bound())
+            .collect()
+    } else {
+        plan.schema_ref()
+            .fields
+            .iter()
+            .map(Field::column_id)
+            .filter(|id| id.is_bound())
+            .collect()
+    };
+    prune_node_with_memo(plan, &required, join_payloads, root_id, memo)
 }
 
 #[cfg(feature = "test-utils")]
@@ -100,7 +135,8 @@ pub(crate) fn prune_node(
     join_payloads: bool,
 ) -> Result<(LogicalPlan, bool), IrError> {
     let mut memo = PlanMemo::new();
-    prune_node_with_memo(plan, required, join_payloads, &mut memo)
+    let (plan, changed, _) = prune_node_with_memo(plan, required, join_payloads, None, &mut memo)?;
+    Ok((plan, changed))
 }
 
 #[stacksafe::stacksafe]
@@ -128,22 +164,38 @@ fn prune_node_with_memo(
     plan: LogicalPlan,
     required: &HashSet<ColumnId>,
     join_payloads: bool,
+    root_id: Option<PlanId>,
     memo: &mut PlanMemo,
-) -> Result<(LogicalPlan, bool), IrError> {
+) -> Result<(LogicalPlan, bool, Option<PlanId>), IrError> {
+    let features = root_id.map(|id| memo.features_of(id));
+    let has_cte = features.map_or_else(
+        || super::cte::contains_cte(&plan),
+        |f| f.intersects(PlanFeatures::HAS_CTE.union(PlanFeatures::HAS_SUBQUERY_OR_OUTER)),
+    );
     let mut uses = CteUses::default();
-    if super::cte::contains_cte(&plan) {
+    if has_cte {
         // Read-only walk records consumer requirements across all shared CTE references
         // without cloning or rebuilding the plan tree.
-        collect_cte_uses(&plan, required, &mut uses)?;
+        collect_cte_uses_memo(&plan, required, &mut uses, root_id, Some(memo))?;
     }
+    let track_cte_facts = match features {
+        Some(f)
+            if !f.intersects(
+                PlanFeatures::HAS_NON_INNER_JOIN.union(PlanFeatures::HAS_SUBQUERY_OR_OUTER),
+            ) =>
+        {
+            false
+        }
+        _ => contains_left_or_right_join(&plan),
+    };
     let state = PruneState {
         join_payloads,
         uses: uses.slots,
         projections: HashMap::new(),
         scope: ScopeId::EMPTY,
-        track_cte_facts: contains_left_or_right_join(&plan),
+        track_cte_facts,
     };
-    prune(plan, required, &state, memo)
+    prune_with_id(plan, required, &state, root_id, memo)
 }
 
 pub(crate) mod types {
@@ -314,6 +366,7 @@ fn add_required_keys<'a>(
     keys: &mut HashSet<ColumnId>,
     expressions: impl IntoIterator<Item = &'a Expr>,
 ) {
+    let mut all_bound: Option<bool> = None;
     let mut index = None;
     for expr in expressions {
         expr.any_expr(&mut |node| {
@@ -324,13 +377,23 @@ fn add_required_keys<'a>(
                     name,
                     ..
                 } => {
-                    let index = index.get_or_insert_with(|| slot_index(schema));
-                    count_fields(1);
-                    let resolved = index
-                        .resolve_column(*id, qualifier.as_deref(), name)
-                        .map_or(*id, |i| schema.field(i).column_id());
-                    if resolved.is_bound() {
-                        keys.insert(resolved);
+                    if id.is_bound()
+                        && *all_bound.get_or_insert_with(|| {
+                            count_fields(schema.len());
+                            schema.fields.iter().all(|f| f.column_id().is_bound())
+                        })
+                    {
+                        count_fields(1);
+                        keys.insert(*id);
+                    } else {
+                        let index = index.get_or_insert_with(|| slot_index(schema));
+                        count_fields(1);
+                        let resolved = index
+                            .resolve_column(*id, qualifier.as_deref(), name)
+                            .map_or(*id, |i| schema.field(i).column_id());
+                        if resolved.is_bound() {
+                            keys.insert(resolved);
+                        }
                     }
                 }
                 Expr::ScalarSubquery(p)
@@ -425,18 +488,115 @@ fn passthrough_input<'a>(
     }
 }
 
-#[stacksafe::stacksafe]
+/// Fast path for `JoinKind::input_columns` that avoids `ls.merge(rs)` whenever all
+/// column references in `condition` already carry bound `ColumnId`s (the common case).
+fn join_input_columns(
+    kind: &goose_ir::JoinKind,
+    (ls, rs): (&Schema, &Schema),
+    condition: Option<&Expr>,
+    required: &HashSet<ColumnId>,
+) -> (HashSet<ColumnId>, HashSet<ColumnId>) {
+    let all_bound_cols = |expr: &Expr| {
+        !expr.any_expr(&mut |node| match node {
+            Expr::Column { id, .. } => !id.is_bound(),
+            Expr::OuterColumn { .. }
+            | Expr::ScalarSubquery(_)
+            | Expr::Exists { .. }
+            | Expr::InSubquery { .. } => true,
+            _ => false,
+        })
+    };
+    let fast_ok = condition.is_none_or(all_bound_cols)
+        && match kind {
+            goose_ir::JoinKind::Regular(_) => true,
+            goose_ir::JoinKind::Asof(spec) => {
+                all_bound_cols(&spec.left_time) && all_bound_cols(&spec.right_time)
+            }
+            goose_ir::JoinKind::MarkIn(spec) => {
+                all_bound_cols(&spec.left_expr) && all_bound_cols(&spec.right_expr)
+            }
+        };
+    if !fast_ok {
+        return kind.input_columns((ls, rs), condition, required);
+    }
+    let mut join_req = required.clone();
+    if matches!(kind, goose_ir::JoinKind::Regular(JoinType::Single))
+        && let Some(f) = rs.fields.first()
+    {
+        let id = f.column_id();
+        if id.is_bound() {
+            join_req.insert(id);
+        }
+    }
+    let mut collect_ids = |expr: &Expr| {
+        expr.any_expr(&mut |node| {
+            if let Expr::Column { id, .. } = node
+                && id.is_bound()
+            {
+                join_req.insert(*id);
+            }
+            false
+        });
+    };
+    match kind {
+        goose_ir::JoinKind::Regular(_) => {}
+        goose_ir::JoinKind::Asof(spec) => {
+            collect_ids(&spec.left_time);
+            collect_ids(&spec.right_time);
+        }
+        goose_ir::JoinKind::MarkIn(spec) => {
+            collect_ids(&spec.left_expr);
+            collect_ids(&spec.right_expr);
+        }
+    }
+    if let Some(cond) = condition {
+        collect_ids(cond);
+    }
+    let available = |schema: &Schema| {
+        schema
+            .fields
+            .iter()
+            .map(Field::column_id)
+            .filter(|id| id.is_bound() && join_req.contains(id))
+            .collect()
+    };
+    (available(ls), available(rs))
+}
+
+#[cfg(feature = "test-utils")]
 pub(crate) fn collect_cte_uses<'a>(
     plan: &'a LogicalPlan,
     required: &HashSet<ColumnId>,
     found: &mut CteUses<'a>,
 ) -> Result<(), IrError> {
+    collect_cte_uses_memo(plan, required, found, None, None)
+}
+
+#[stacksafe::stacksafe]
+fn collect_cte_uses_memo<'a>(
+    plan: &'a LogicalPlan,
+    required: &HashSet<ColumnId>,
+    found: &mut CteUses<'a>,
+    orig_id: Option<PlanId>,
+    memo: Option<&PlanMemo>,
+) -> Result<(), IrError> {
+    if let (Some(id), Some(m)) = (orig_id, memo)
+        && !m
+            .features_of(id)
+            .intersects(PlanFeatures::HAS_CTE.union(PlanFeatures::HAS_SUBQUERY_OR_OUTER))
+    {
+        return Ok(());
+    }
+    let child_ids = orig_id.and_then(|id| memo.map(|m| m.child_ids_of(id)));
     #[cfg(feature = "test-utils")]
     TEST_CTE_USE_VISITS.with(|c| c.set(c.get() + 1));
     if let Some((input, keys)) = passthrough_input(plan, required) {
-        return collect_cte_uses(input, &keys, found);
+        let cid = child_ids.and_then(|ids| ids.first().copied());
+        return collect_cte_uses_memo(input, &keys, found, cid, memo);
     }
-    let mut collect = |input: &'a LogicalPlan, required| collect_cte_uses(input, &required, found);
+    let mut collect = |input: &'a LogicalPlan, required, cid: Option<PlanId>| {
+        collect_cte_uses_memo(input, &required, found, cid, memo)
+    };
     match plan {
         LogicalPlan::Project {
             input,
@@ -450,7 +610,8 @@ pub(crate) fn collect_cte_uses<'a>(
                 .zip(&schema.fields)
                 .filter(|(expr, field)| keeps_projection(expr, field, required, &input_schema))
                 .map(|(expr, _)| expr);
-            collect(input, required_for(input, HashSet::new(), kept))
+            let cid = child_ids.and_then(|ids| ids.first().copied());
+            collect(input, required_for(input, HashSet::new(), kept), cid)
         }
         LogicalPlan::Window {
             input,
@@ -464,7 +625,8 @@ pub(crate) fn collect_cte_uses<'a>(
                 .zip(flags)
                 .filter(|(_, keep)| *keep)
                 .flat_map(|(w, _)| w.expressions());
-            collect(input, required_for(input, required.clone(), exprs))
+            let cid = child_ids.and_then(|ids| ids.first().copied());
+            collect(input, required_for(input, required.clone(), exprs), cid)
         }
         LogicalPlan::Aggregate {
             input,
@@ -481,9 +643,11 @@ pub(crate) fn collect_cte_uses<'a>(
                 .zip(schema.fields.iter().skip(key_count))
                 .filter(|(agg, f)| keeps_aggregate(agg, f, required, &input_schema))
                 .map(|(e, _)| e);
+            let cid = child_ids.and_then(|ids| ids.first().copied());
             collect(
                 input,
                 required_for(input, HashSet::new(), group_exprs.iter().chain(kept)),
+                cid,
             )
         }
         LogicalPlan::Join {
@@ -493,13 +657,22 @@ pub(crate) fn collect_cte_uses<'a>(
             condition,
             ..
         } => {
-            let (left_req, right_req) = kind.input_columns(
-                (&left.schema_ref(), &right.schema_ref()),
-                condition.as_ref(),
-                required,
-            );
-            collect_cte_uses(left, &left_req, found)?;
-            collect_cte_uses(right, &right_req, found)
+            let lid = child_ids.and_then(|ids| ids.first().copied());
+            let rid = child_ids.and_then(|ids| ids.get(1).copied());
+            let ls_arc = lid.and_then(|id| memo.map(|m| m.schema_of(id)));
+            let rs_arc = rid.and_then(|id| memo.map(|m| m.schema_of(id)));
+            let ls_ref = match &ls_arc {
+                Some(s) => std::borrow::Cow::Borrowed(s.as_ref()),
+                None => left.schema_ref(),
+            };
+            let rs_ref = match &rs_arc {
+                Some(s) => std::borrow::Cow::Borrowed(s.as_ref()),
+                None => right.schema_ref(),
+            };
+            let (left_req, right_req) =
+                join_input_columns(kind, (&ls_ref, &rs_ref), condition.as_ref(), required);
+            collect_cte_uses_memo(left, &left_req, found, lid, memo)?;
+            collect_cte_uses_memo(right, &right_req, found, rid, memo)
         }
         LogicalPlan::CteRef { id, schema } => {
             found.consumers.entry(*id).or_default().push(schema);
@@ -511,8 +684,9 @@ pub(crate) fn collect_cte_uses<'a>(
             Ok(())
         }
         LogicalPlan::WithCtes { ctes, body } => {
-            collect_cte_uses(body, required, found)?;
-            for cte in ctes.iter().rev() {
+            let body_id = child_ids.and_then(|ids| ids.get(ctes.len()).copied());
+            collect_cte_uses_memo(body, required, found, body_id, memo)?;
+            for (idx, cte) in ctes.iter().enumerate().rev() {
                 // Resolve the carrier once, after combining every use, so
                 // dependencies see the same demand as the pruning pass.
                 let schema = cte.plan.schema_ref();
@@ -539,13 +713,14 @@ pub(crate) fn collect_cte_uses<'a>(
                         wanted = producer_keys(&schema, None);
                     }
                 }
-                collect_cte_uses(&cte.plan, &wanted, found)?;
+                let cte_id = child_ids.and_then(|ids| ids.get(idx).copied());
+                collect_cte_uses_memo(&cte.plan, &wanted, found, cte_id, memo)?;
             }
             Ok(())
         }
         LogicalPlan::Union { inputs, schema } => {
             let keep = narrow_union_indices(inputs, schema, required);
-            for branch in inputs {
+            for (idx, branch) in inputs.iter().enumerate() {
                 let s = branch.schema_ref();
                 count_fields(keep.as_ref().map_or(s.len(), Vec::len));
                 let req: HashSet<ColumnId> = match &keep {
@@ -561,7 +736,8 @@ pub(crate) fn collect_cte_uses<'a>(
                         .filter(|id| id.is_bound())
                         .collect(),
                 };
-                collect_cte_uses(branch, &req, found)?;
+                let bid = child_ids.and_then(|ids| ids.get(idx).copied());
+                collect_cte_uses_memo(branch, &req, found, bid, memo)?;
             }
             Ok(())
         }
@@ -576,9 +752,10 @@ fn prune_join_input(
     plan: LogicalPlan,
     required: &HashSet<ColumnId>,
     uses: &PruneState,
+    orig_id: Option<PlanId>,
     memo: &mut PlanMemo,
-) -> Result<(LogicalPlan, bool), IrError> {
-    let (plan, changed) = prune(plan, required, uses, memo)?;
+) -> Result<(LogicalPlan, bool, Option<PlanId>), IrError> {
+    let (plan, changed, inner_id) = prune_with_id(plan, required, uses, orig_id, memo)?;
     if uses.join_payloads
         && matches!(
             plan,
@@ -589,46 +766,121 @@ fn prune_join_input(
                 | LogicalPlan::Filter { .. }
         )
     {
-        let schema = plan.schema();
+        let schema_arc = inner_id.map(|id| memo.schema_of(id));
+        let schema = match &schema_arc {
+            Some(s) => std::borrow::Cow::Borrowed(s.as_ref()),
+            None => plan.schema_ref(),
+        };
         let width = schema.len();
         let keep = required_indices(&schema, required);
         if !keep.is_empty()
             && keep.len() < width
             && let Some(exprs) = projection_refs(&schema, &keep)
         {
-            return Ok((
-                LogicalPlan::Project {
-                    input: Box::new(plan),
-                    exprs,
-                    schema: schema.project(&keep)?,
-                },
-                true,
-            ));
+            let proj_schema = schema.project(&keep)?;
+            drop(schema);
+            let proj = LogicalPlan::Project {
+                input: Box::new(plan),
+                exprs,
+                schema: proj_schema,
+            };
+            let out_id = inner_id.map(|cid| memo.intern_with_children(&proj, &[cid]));
+            return Ok((proj, true, out_id));
         }
     }
-    Ok((plan, changed))
+    Ok((plan, changed, inner_id))
 }
 
 #[stacksafe::stacksafe]
-fn prune(
+fn prune_with_id(
+    plan: LogicalPlan,
+    required: &HashSet<ColumnId>,
+    uses: &PruneState,
+    orig_id: Option<PlanId>,
+    memo: &mut PlanMemo,
+) -> Result<(LogicalPlan, bool, Option<PlanId>), IrError> {
+    let skip_tag = if uses.join_payloads {
+        crate::SUBTREE_PRUNE_ALL_PAYLOAD
+    } else {
+        crate::SUBTREE_PRUNE_ALL_NORMAL
+    };
+    let can_memo_all = orig_id.is_some_and(|id| {
+        !memo.features_of(id).intersects(
+            PlanFeatures::HAS_CTE
+                .union(PlanFeatures::HAS_SUBQUERY_OR_OUTER)
+                .union(PlanFeatures::HAS_NON_INNER_JOIN),
+        ) && {
+            let s = memo.schema_of(id);
+            !s.fields.is_empty()
+                && s.fields.iter().all(|f| {
+                    f.id.is_some_and(|cid| cid.is_bound() && required.contains(&cid))
+                })
+        }
+    });
+    if can_memo_all
+        && let Some(id) = orig_id
+        && memo.is_subtree_fixed(id, ScopeId::EMPTY, skip_tag)
+    {
+        return Ok((plan, false, Some(id)));
+    }
+    let (out, changed, out_id) = prune_inner(plan, required, uses, orig_id, memo)?;
+    if !changed
+        && can_memo_all
+        && let Some(id) = orig_id
+    {
+        memo.mark_subtree_fixed(id, ScopeId::EMPTY, skip_tag);
+    }
+    Ok((out, changed, out_id))
+}
+
+#[stacksafe::stacksafe]
+fn prune_inner(
     mut plan: LogicalPlan,
     required: &HashSet<ColumnId>,
     uses: &PruneState,
+    orig_id: Option<PlanId>,
     memo: &mut PlanMemo,
-) -> Result<(LogicalPlan, bool), IrError> {
+) -> Result<(LogicalPlan, bool, Option<PlanId>), IrError> {
     #[cfg(feature = "test-utils")]
     TEST_PRUNE_VISITS.with(|c| c.set(c.get() + 1));
+    let child_ids = orig_id.map(|id| memo.child_ids_of(id).to_vec());
     if let Some((_, keys)) = passthrough_input(&plan, required) {
+        let mut idx = 0usize;
+        let mut new_cids: Vec<PlanId> = Vec::with_capacity(child_ids.as_ref().map_or(0, Vec::len));
+        let mut all_ids = orig_id.is_some();
         let result = goose_ir::map_plan_children(plan, |p| {
-            let (data, transformed) = prune(p, &keys, uses, memo)?;
+            let cid = child_ids.as_ref().and_then(|ids| ids.get(idx).copied());
+            idx += 1;
+            let (data, transformed, next_cid) = prune_with_id(p, &keys, uses, cid, memo)?;
+            if let Some(id) = next_cid {
+                new_cids.push(id);
+            } else {
+                all_ids = false;
+            }
             Ok(goose_ir::Transformed { data, transformed })
         })?;
-        return Ok((result.data, result.transformed));
+        let out_id = if !result.transformed {
+            orig_id
+        } else if all_ids {
+            Some(memo.intern_with_children(&result.data, &new_cids))
+        } else {
+            None
+        };
+        return Ok((result.data, result.transformed, out_id));
     }
     match &mut plan {
         LogicalPlan::TableScan(spec) => {
-            let mut needed = required.clone();
-            add_required_keys(&spec.schema, &mut needed, &spec.filters);
+            let owned_needed;
+            let needed = if spec.filters.is_empty() {
+                required
+            } else {
+                owned_needed = {
+                    let mut n = required.clone();
+                    add_required_keys(&spec.schema, &mut n, &spec.filters);
+                    n
+                };
+                &owned_needed
+            };
             // Scan filters bind against the full schema. A hidden filter column
             // must stay hidden or its ID could capture a parent's name fallback.
             if let Some(indices) = &mut spec.projection {
@@ -641,29 +893,59 @@ fn prune(
                         .is_none_or(|f| needed.contains(&f.column_id()))
                 });
                 let changed = indices.len() != before;
-                return Ok((plan, changed));
+                let out_id = if changed {
+                    orig_id.map(|_| memo.intern_with_children(&plan, &[]))
+                } else {
+                    orig_id
+                };
+                return Ok((plan, changed, out_id));
             }
-            let indices = required_indices(&spec.schema, &needed);
+            let indices = required_indices(&spec.schema, needed);
             let changed = indices.len() < spec.schema.len();
             spec.projection = changed.then_some(indices);
-            Ok((plan, changed))
+            let out_id = if changed {
+                orig_id.map(|_| memo.intern_with_children(&plan, &[]))
+            } else {
+                orig_id
+            };
+            Ok((plan, changed, out_id))
         }
         LogicalPlan::Project {
             input,
             exprs,
             schema,
         } => {
-            let mut kept_exprs = Vec::new();
-            let mut kept_fields = Vec::new();
-            let mut dropped = false;
-            let input_schema = input.schema_ref();
+            let cid = child_ids.as_ref().and_then(|ids| ids.first().copied());
+            let in_schema_arc = cid.map(|id| memo.schema_of(id));
+            let input_schema = match &in_schema_arc {
+                Some(s) => std::borrow::Cow::Borrowed(s.as_ref()),
+                None => input.schema_ref(),
+            };
             count_fields(schema.len());
+            let any_dropped = exprs
+                .iter()
+                .zip(schema.fields.iter())
+                .any(|(expr, field)| !keeps_projection(expr, field, required, &input_schema));
+            if !any_dropped {
+                let mut child_req = HashSet::new();
+                add_required_keys(&input_schema, &mut child_req, exprs.iter());
+                drop(input_schema);
+                let (new_input, child_changed, next_cid) =
+                    prune_with_id(input.take(), &child_req, uses, cid, memo)?;
+                **input = new_input;
+                let out_id = if !child_changed {
+                    orig_id
+                } else {
+                    next_cid.map(|ncid| memo.intern_with_children(&plan, &[ncid]))
+                };
+                return Ok((plan, child_changed, out_id));
+            }
+            let mut kept_exprs = Vec::with_capacity(exprs.len());
+            let mut kept_fields = Vec::with_capacity(schema.len());
             for (expr, field) in exprs.iter().zip(schema.fields.iter()) {
                 if keeps_projection(expr, field, required, &input_schema) {
                     kept_exprs.push(expr.clone());
                     kept_fields.push(field.clone());
-                } else {
-                    dropped = true;
                 }
             }
             // A constant carries cardinality without keeping payloads alive under COUNT(*).
@@ -686,15 +968,24 @@ fn prune(
                         (constant, fields, true)
                     }
                 } else {
-                    (kept_exprs, Schema::new(kept_fields), dropped)
+                    (kept_exprs, Schema::new(kept_fields), true)
                 };
 
-            let child_req = required_for(input, HashSet::new(), &final_exprs);
-            let (new_input, child_changed) = prune(input.take(), &child_req, uses, memo)?;
+            let mut child_req = HashSet::new();
+            add_required_keys(&input_schema, &mut child_req, &final_exprs);
+            drop(input_schema);
+            let (new_input, child_changed, next_cid) =
+                prune_with_id(input.take(), &child_req, uses, cid, memo)?;
             **input = new_input;
             *exprs = final_exprs;
             *schema = final_schema;
-            Ok((plan, proj_changed || child_changed))
+            let changed = proj_changed || child_changed;
+            let out_id = if !changed {
+                orig_id
+            } else {
+                next_cid.map(|ncid| memo.intern_with_children(&plan, &[ncid]))
+            };
+            Ok((plan, changed, out_id))
         }
         LogicalPlan::Window {
             input,
@@ -721,16 +1012,30 @@ fn prune(
                     kept_win_ids.push(id);
                 }
             }
-            let child_req = required_for(
-                input,
-                required.clone(),
-                kept_windows.iter().flat_map(|w| w.expressions()),
-            );
-            let (new_input, child_changed) = prune(input.take(), &child_req, uses, memo)?;
-            if kept_windows.is_empty() {
-                return Ok((new_input, true));
+            let cid = child_ids.as_ref().and_then(|ids| ids.first().copied());
+            let in_schema_arc = cid.map(|id| memo.schema_of(id));
+            let mut child_req = required.clone();
+            match &in_schema_arc {
+                Some(s) => add_required_keys(
+                    s,
+                    &mut child_req,
+                    kept_windows.iter().flat_map(|w| w.expressions()),
+                ),
+                None => add_required_keys(
+                    &input.schema_ref(),
+                    &mut child_req,
+                    kept_windows.iter().flat_map(|w| w.expressions()),
+                ),
             }
-            let mut new_schema = new_input.schema();
+            let (new_input, child_changed, next_cid) =
+                prune_with_id(input.take(), &child_req, uses, cid, memo)?;
+            if kept_windows.is_empty() {
+                return Ok((new_input, true, next_cid));
+            }
+            let mut new_schema = match next_cid {
+                Some(ncid) => (*memo.schema_of(ncid)).clone(),
+                None => new_input.schema(),
+            };
             let fields = kept_windows
                 .iter()
                 .zip(kept_win_ids)
@@ -742,7 +1047,12 @@ fn prune(
             **input = new_input;
             *window_exprs = kept_windows;
             *old_schema = new_schema;
-            Ok((plan, changed))
+            let out_id = if !changed {
+                orig_id
+            } else {
+                next_cid.map(|ncid| memo.intern_with_children(&plan, &[ncid]))
+            };
+            Ok((plan, changed, out_id))
         }
         LogicalPlan::Aggregate {
             input,
@@ -762,9 +1072,14 @@ fn prune(
             let carrier_already = aggr_exprs.as_slice() == [goose_ir::count_star()]
                 && group_exprs.is_empty()
                 && grouping_sets.is_empty();
+            let cid = child_ids.as_ref().and_then(|ids| ids.first().copied());
+            let in_schema_arc = cid.map(|id| memo.schema_of(id));
+            let input_schema = match &in_schema_arc {
+                Some(s) => std::borrow::Cow::Borrowed(s.as_ref()),
+                None => input.schema_ref(),
+            };
             let fields = schema.fields.split_off(key_count);
             let mut kept = Vec::new();
-            let input_schema = input.schema_ref();
             for (agg, f) in std::mem::take(aggr_exprs).into_iter().zip(fields) {
                 if keeps_aggregate(&agg, &f, required, &input_schema) {
                     kept.push(agg);
@@ -775,20 +1090,29 @@ fn prune(
             if group_exprs.is_empty() && grouping_sets.is_empty() && kept.is_empty() {
                 // Keep a well-typed, one-row carrier even on empty input.
                 let count = goose_ir::count_star();
-                let f = count.to_field(&input.schema_ref())?;
+                let f = count.to_field(&input_schema)?;
                 changed = !carrier_already;
                 schema.fields.push(f);
                 kept.push(count);
             }
             *aggr_exprs = kept;
-            let child_req = required_for(
-                input,
-                HashSet::new(),
+            let mut child_req = HashSet::new();
+            add_required_keys(
+                &input_schema,
+                &mut child_req,
                 group_exprs.iter().chain(aggr_exprs.iter()),
             );
-            let (new_input, input_changed) = prune(input.take(), &child_req, uses, memo)?;
+            drop(input_schema);
+            let (new_input, input_changed, next_cid) =
+                prune_with_id(input.take(), &child_req, uses, cid, memo)?;
             **input = new_input;
-            Ok((plan, changed || input_changed))
+            let any_changed = changed || input_changed;
+            let out_id = if !any_changed {
+                orig_id
+            } else {
+                next_cid.map(|ncid| memo.intern_with_children(&plan, &[ncid]))
+            };
+            Ok((plan, any_changed, out_id))
         }
         LogicalPlan::Join {
             left,
@@ -797,14 +1121,26 @@ fn prune(
             condition,
             schema,
         } => {
-            let (left_req, right_req) = kind.input_columns(
-                (&left.schema_ref(), &right.schema_ref()),
-                condition.as_ref(),
-                required,
-            );
+            let lid = child_ids.as_ref().and_then(|ids| ids.first().copied());
+            let rid = child_ids.as_ref().and_then(|ids| ids.get(1).copied());
+            let ls_arc = lid.map(|id| memo.schema_of(id));
+            let rs_arc = rid.map(|id| memo.schema_of(id));
+            let (left_req, right_req) = {
+                let ls_ref = match &ls_arc {
+                    Some(s) => std::borrow::Cow::Borrowed(s.as_ref()),
+                    None => left.schema_ref(),
+                };
+                let rs_ref = match &rs_arc {
+                    Some(s) => std::borrow::Cow::Borrowed(s.as_ref()),
+                    None => right.schema_ref(),
+                };
+                join_input_columns(kind, (&ls_ref, &rs_ref), condition.as_ref(), required)
+            };
             if let goose_ir::JoinKind::Asof(asof) = kind {
-                let (new_left, lc) = prune(left.take(), &left_req, uses, memo)?;
-                let (new_right, rc) = prune(right.take(), &right_req, uses, memo)?;
+                let (new_left, lc, next_lid) =
+                    prune_with_id(left.take(), &left_req, uses, lid, memo)?;
+                let (new_right, rc, next_rid) =
+                    prune_with_id(right.take(), &right_req, uses, rid, memo)?;
                 let new_schema = Schema::new(JoinType::from(asof.join_type).output_columns(
                     new_left.schema().fields,
                     new_right.schema().fields,
@@ -814,31 +1150,66 @@ fn prune(
                 **left = new_left;
                 **right = new_right;
                 *schema = new_schema;
-                return Ok((plan, lc || rc || schema_changed));
+                let any_changed = lc || rc || schema_changed;
+                let out_id = if !any_changed {
+                    orig_id
+                } else if let (Some(nl), Some(nr)) = (next_lid, next_rid) {
+                    Some(memo.intern_with_children(&plan, &[nl, nr]))
+                } else {
+                    None
+                };
+                return Ok((plan, any_changed, out_id));
             }
             let Some(join_type) = kind.non_asof_join_type() else {
                 unreachable!("asof handled above");
             };
 
-            let (new_left, lc) = prune_join_input(left.take(), &left_req, uses, memo)?;
-            let (new_right, rc) = prune_join_input(right.take(), &right_req, uses, memo)?;
-            let ls = new_left.schema();
-            let rs = new_right.schema();
+            let (new_left, lc, next_lid) =
+                prune_join_input(left.take(), &left_req, uses, lid, memo)?;
+            let (new_right, rc, next_rid) =
+                prune_join_input(right.take(), &right_req, uses, rid, memo)?;
+            if !lc
+                && !rc
+                && orig_id.is_some()
+                && !matches!(join_type, JoinType::Left | JoinType::Right)
+            {
+                **left = new_left;
+                **right = new_right;
+                return Ok((plan, false, orig_id));
+            }
             if matches!(join_type, JoinType::Left | JoinType::Right) {
-                let (on, filter) =
-                    super::bindings::split_join_condition_infallible(condition.as_ref(), &ls, &rs);
-                if filter.as_ref().is_none_or(Expr::is_infallible) {
-                    let preserve_left = join_type == JoinType::Left;
-                    let (kept, other, nullable) = if preserve_left {
-                        (&ls, &rs, &new_right)
-                    } else {
-                        (&rs, &ls, &new_left)
-                    };
-                    let kept_index = slot_index(kept);
-                    let other_index = slot_index(other);
-                    if required.iter().all(|&k| {
-                        kept_index.first_by_id(k).is_some() && other_index.first_by_id(k).is_none()
-                    }) {
+                let ls_arc = next_lid.map(|nl| memo.schema_of(nl));
+                let rs_arc = next_rid.map(|nr| memo.schema_of(nr));
+                let ls_ref = match &ls_arc {
+                    Some(s) => std::borrow::Cow::Borrowed(s.as_ref()),
+                    None => new_left.schema_ref(),
+                };
+                let rs_ref = match &rs_arc {
+                    Some(s) => std::borrow::Cow::Borrowed(s.as_ref()),
+                    None => new_right.schema_ref(),
+                };
+                let preserve_left = join_type == JoinType::Left;
+                let (kept, other, nullable, null_id): (
+                    &Schema,
+                    &Schema,
+                    &LogicalPlan,
+                    Option<PlanId>,
+                ) = if preserve_left {
+                    (&ls_ref, &rs_ref, &new_right, next_rid)
+                } else {
+                    (&rs_ref, &ls_ref, &new_left, next_lid)
+                };
+                let kept_index = slot_index(kept);
+                let other_index = slot_index(other);
+                if required.iter().all(|&k| {
+                    kept_index.first_by_id(k).is_some() && other_index.first_by_id(k).is_none()
+                }) {
+                    let (on, filter) = super::bindings::split_join_condition_infallible(
+                        condition.as_ref(),
+                        &ls_ref,
+                        &rs_ref,
+                    );
+                    if filter.as_ref().is_none_or(Expr::is_infallible) {
                         let keys = on
                             .iter()
                             .map(|(l, r)| {
@@ -852,15 +1223,40 @@ fn prune(
                             })
                             .collect::<Option<Vec<_>>>();
                         if keys.is_some_and(|k| {
-                            let facts = memo.properties(nullable, uses.scope);
+                            let facts = if let Some(nid) = null_id {
+                                memo.properties_for_id(nullable, nid, uses.scope)
+                            } else {
+                                memo.properties(nullable, uses.scope)
+                            };
                             facts.infallible && facts.unique_on(&k)
                         }) {
-                            let preserved = if preserve_left { new_left } else { new_right };
-                            return Ok((prune(preserved, required, uses, memo)?.0, true));
+                            drop(ls_ref);
+                            drop(rs_ref);
+                            let (preserved, pres_id) = if preserve_left {
+                                (new_left, next_lid)
+                            } else {
+                                (new_right, next_rid)
+                            };
+                            let (pruned, _, out_id) =
+                                prune_with_id(preserved, required, uses, pres_id, memo)?;
+                            return Ok((pruned, true, out_id));
                         }
                     }
                 }
             }
+            if !lc && !rc && orig_id.is_some() {
+                **left = new_left;
+                **right = new_right;
+                return Ok((plan, false, orig_id));
+            }
+            let ls = match next_lid {
+                Some(nl) => (*memo.schema_of(nl)).clone(),
+                None => new_left.schema(),
+            };
+            let rs = match next_rid {
+                Some(nr) => (*memo.schema_of(nr)).clone(),
+                None => new_right.schema(),
+            };
             let mut fields = join_type.output_columns(ls.fields, rs.fields, |f| f.nullable = true);
             if join_type.appends_subquery_value() {
                 fields.push(
@@ -876,19 +1272,31 @@ fn prune(
             **left = new_left;
             **right = new_right;
             *schema = new_schema;
-            Ok((plan, lc || rc || schema_changed))
+            let any_changed = lc || rc || schema_changed;
+            let out_id = if !any_changed {
+                orig_id
+            } else if let (Some(nl), Some(nr)) = (next_lid, next_rid) {
+                Some(memo.intern_with_children(&plan, &[nl, nr]))
+            } else {
+                None
+            };
+            Ok((plan, any_changed, out_id))
         }
         LogicalPlan::CteRef { id, schema } => {
             if let Some(indices) = uses.projections.get(id) {
                 *schema = schema.project(indices)?;
-                return Ok((plan, true));
+                let out_id = orig_id.map(|_| memo.intern_with_children(&plan, &[]));
+                return Ok((plan, true, out_id));
             }
-            Ok((plan, false))
+            Ok((plan, false, orig_id))
         }
         LogicalPlan::WithCtes { ctes, body } => {
             let mut local = uses.clone();
             let mut changed = false;
-            for cte in ctes.iter_mut() {
+            let num_ctes = ctes.len();
+            let mut new_cids: Vec<PlanId> = Vec::with_capacity(num_ctes + 1);
+            let mut all_ids = orig_id.is_some();
+            for (idx, cte) in ctes.iter_mut().enumerate() {
                 let outer_scope = local.scope;
                 let def_scope = if local.track_cte_facts {
                     memo.mask_scope(outer_scope, cte.id)
@@ -897,11 +1305,19 @@ fn prune(
                 };
                 local.scope = def_scope;
                 local.projections.remove(&cte.id);
-                let original = cte.plan.schema();
+                let def_orig = child_ids.as_ref().and_then(|ids| ids.get(idx).copied());
+                let original = match def_orig {
+                    Some(id) => (*memo.schema_of(id)).clone(),
+                    None => cte.plan.schema(),
+                };
                 let wanted = producer_keys(&original, local.uses.get(&cte.id));
-                let (mut child, child_changed) = prune(cte.plan.take(), &wanted, &local, memo)?;
+                let (mut child, child_changed, mut child_id) =
+                    prune_with_id(cte.plan.take(), &wanted, &local, def_orig, memo)?;
                 changed |= child_changed;
-                let schema = child.schema();
+                let schema = match child_id {
+                    Some(id) => (*memo.schema_of(id)).clone(),
+                    None => child.schema(),
+                };
                 let keep = required_indices(&schema, &wanted);
                 if !keep.is_empty()
                     && keep.len() < schema.len()
@@ -912,16 +1328,27 @@ fn prune(
                         exprs,
                         schema: schema.project(&keep)?,
                     };
+                    child_id = child_id.map(|cid| memo.intern_with_children(&child, &[cid]));
                     changed = true;
                 }
                 if local.track_cte_facts {
-                    let def_id = memo.intern(&child);
+                    let def_id = child_id.unwrap_or_else(|| memo.intern(&child));
+                    child_id = Some(def_id);
                     let _ = memo.properties_for_id(&child, def_id, def_scope);
                     local.scope = memo.extend_scope(outer_scope, cte.id, def_id, def_scope);
                 } else {
                     local.scope = outer_scope;
                 }
-                let output = child.schema_ref();
+                if let Some(cid) = child_id {
+                    new_cids.push(cid);
+                } else {
+                    all_ids = false;
+                }
+                let output_arc = child_id.map(|id| memo.schema_of(id));
+                let output = match &output_arc {
+                    Some(s) => std::borrow::Cow::Borrowed(s.as_ref()),
+                    None => child.schema_ref(),
+                };
                 if output.len() < original.len() {
                     count_fields(output.len());
                     let retained = output
@@ -936,16 +1363,39 @@ fn prune(
                 }
                 cte.plan = child;
             }
-            let (new_body, body_changed) = prune(body.take(), required, &local, memo)?;
+            let body_orig = child_ids
+                .as_ref()
+                .and_then(|ids| ids.get(num_ctes).copied());
+            let (new_body, body_changed, body_id) =
+                prune_with_id(body.take(), required, &local, body_orig, memo)?;
             changed |= body_changed;
             **body = new_body;
-            Ok((plan, changed))
+            if let Some(bid) = body_id {
+                new_cids.push(bid);
+            } else {
+                all_ids = false;
+            }
+            let out_id = if !changed {
+                orig_id
+            } else if all_ids {
+                Some(memo.intern_with_children(&plan, &new_cids))
+            } else {
+                None
+            };
+            Ok((plan, changed, out_id))
         }
         LogicalPlan::Union { inputs, schema } => {
             if let Some(keep) = narrow_union_indices(inputs, schema, required) {
                 let mut branches = Vec::new();
-                for branch in std::mem::take(inputs) {
-                    let fields = branch.schema().project(&keep)?;
+                let mut new_cids = Vec::with_capacity(inputs.len());
+                let mut all_ids = orig_id.is_some();
+                for (idx, branch) in std::mem::take(inputs).into_iter().enumerate() {
+                    let bid = child_ids.as_ref().and_then(|ids| ids.get(idx).copied());
+                    let bschema = match bid {
+                        Some(id) => (*memo.schema_of(id)).clone(),
+                        None => branch.schema(),
+                    };
+                    let fields = bschema.project(&keep)?;
                     count_fields(2 * fields.len());
                     let projected = LogicalPlan::Project {
                         input: Box::new(branch),
@@ -958,40 +1408,79 @@ fn prune(
                         .map(Field::column_id)
                         .filter(|id| id.is_bound())
                         .collect();
-                    branches.push(prune(projected, &wanted, uses, memo)?.0);
+                    let proj_id = bid.map(|id| memo.intern_with_children(&projected, &[id]));
+                    let (pruned_b, _, out_bid) =
+                        prune_with_id(projected, &wanted, uses, proj_id, memo)?;
+                    if let Some(id) = out_bid {
+                        new_cids.push(id);
+                    } else {
+                        all_ids = false;
+                    }
+                    branches.push(pruned_b);
                 }
                 *inputs = branches;
                 *schema = schema.project(&keep)?;
-                return Ok((plan, true));
+                let out_id = if all_ids {
+                    Some(memo.intern_with_children(&plan, &new_cids))
+                } else {
+                    None
+                };
+                return Ok((plan, true, out_id));
             }
-            let (new_inputs, any_changed) = prune_set_inputs(std::mem::take(inputs), uses, memo)?;
+            let (new_inputs, any_changed, new_cids) =
+                prune_set_inputs(std::mem::take(inputs), uses, child_ids.as_deref(), memo)?;
             *inputs = new_inputs;
-            Ok((plan, any_changed))
+            let out_id = if !any_changed {
+                orig_id
+            } else {
+                new_cids.map(|cids| memo.intern_with_children(&plan, &cids))
+            };
+            Ok((plan, any_changed, out_id))
         }
-        _ => Ok((plan, false)),
+        _ => Ok((plan, false, orig_id)),
     }
 }
+
+type PrunedSetInputs = (Vec<LogicalPlan>, bool, Option<Vec<PlanId>>);
 
 // Set inputs are combined by position. Each branch may have different field names.
 #[stacksafe::stacksafe]
 fn prune_set_inputs(
     inputs: Vec<LogicalPlan>,
     uses: &PruneState,
+    child_ids: Option<&[PlanId]>,
     memo: &mut PlanMemo,
-) -> Result<(Vec<LogicalPlan>, bool), IrError> {
+) -> Result<PrunedSetInputs, IrError> {
     let mut changed = false;
     let mut children = Vec::with_capacity(inputs.len());
-    for input in inputs {
-        let required = input
-            .schema_ref()
-            .fields
-            .iter()
-            .map(Field::column_id)
-            .filter(|id| id.is_bound())
-            .collect();
-        let (child, pruned) = prune(input, &required, uses, memo)?;
+    let mut new_cids = Vec::with_capacity(inputs.len());
+    let mut all_ids = child_ids.is_some();
+    for (idx, input) in inputs.into_iter().enumerate() {
+        let bid = child_ids.and_then(|ids| ids.get(idx).copied());
+        let required = match bid {
+            Some(id) => memo
+                .schema_of(id)
+                .fields
+                .iter()
+                .map(Field::column_id)
+                .filter(|id| id.is_bound())
+                .collect(),
+            None => input
+                .schema_ref()
+                .fields
+                .iter()
+                .map(Field::column_id)
+                .filter(|id| id.is_bound())
+                .collect(),
+        };
+        let (child, pruned, next_bid) = prune_with_id(input, &required, uses, bid, memo)?;
         changed |= pruned;
+        if let Some(id) = next_bid {
+            new_cids.push(id);
+        } else {
+            all_ids = false;
+        }
         children.push(child);
     }
-    Ok((children, changed))
+    Ok((children, changed, all_ids.then_some(new_cids)))
 }
