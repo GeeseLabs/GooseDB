@@ -37,6 +37,7 @@ use crate::error::CliError;
   goose --agent -c "SELECT * FROM 'data.parquet'"
   goose --flock dev "SELECT 1"
   goose sql data.goose
+  goose ui
   goose serve --http 127.0.0.1:8080"#
 )]
 pub struct Cli {
@@ -46,6 +47,7 @@ pub struct Cli {
 
 const KNOWN_SUBCOMMANDS: &[&str] = &[
     "sql",
+    "ui",
     "serve",
     "worker",
     "profile",
@@ -267,6 +269,8 @@ pub enum Command {
     Sql(Box<SqlArgs>),
     /// Profile a single local query with a timeline and CPU samples
     Profile(crate::profile::Args),
+    /// Open a zero-install local Web workbench on 127.0.0.1
+    Ui(Box<UiArgs>),
     /// Serve SQL over HTTP with an embedded console
     #[command(after_help = CONFIG_ORDER)]
     Serve(Box<ServeArgs>),
@@ -849,6 +853,31 @@ pub struct SqlArgs {
     /// Positional SQL statement to execute non-interactively (alternative to -c/--command)
     #[arg(value_name = "SQL", conflicts_with = "command")]
     pub sql: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct UiArgs {
+    /// Local directory or data file to mount in the workbench (defaults to current directory)
+    #[arg(value_name = "PATH")]
+    pub path: Option<PathBuf>,
+    /// Loopback TCP port on 127.0.0.1 (defaults to 8080, falling back to a free port)
+    #[arg(long, value_name = "PORT")]
+    pub port: Option<u16>,
+    /// Do not automatically open the browser after startup
+    #[arg(long)]
+    pub no_open: bool,
+    /// Maximum memory budget for query execution (e.g. 2GiB, 512MiB)
+    #[arg(long, value_name = "SIZE")]
+    pub memory_limit: Option<ByteSize>,
+    /// Execution threads for the local engine
+    #[arg(long, value_name = "N")]
+    pub threads: Option<usize>,
+    /// Optional local scratch directory for disk spill
+    #[arg(long, value_name = "DIR")]
+    pub scratch_dir: Option<PathBuf>,
+    /// Start the local workbench in read-only mode
+    #[arg(long)]
+    pub read_only: bool,
 }
 
 #[derive(Args)]

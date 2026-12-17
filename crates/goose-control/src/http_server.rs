@@ -34,6 +34,9 @@ use std::time::Duration;
 
 use asyncband::semaphore::Semaphore;
 use asyncband::shutdown::ShutdownWatch;
+pub use discovery::LocalDataFile;
+pub use discovery::LocalFilesResponse;
+pub use discovery::scan_local_data_files;
 use fastant::Instant;
 use goose_exec::distributed::protocol::WireMessage;
 use goose_exec::distributed::transport;
@@ -76,11 +79,19 @@ const WORKER_PREFIX: &str = "/api/v1/internal/worker/";
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
 #[derive(Serialize)]
+struct LocalEngineStatus {
+    threads: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_files_root: Option<String>,
+}
+
+#[derive(Serialize)]
 struct ClusterResponse {
     #[serde(flatten)]
     cluster: crate::ClusterSnapshot,
     cache: serde_json::Value,
     sandbox: SandboxPosture,
+    local_engine: LocalEngineStatus,
 }
 
 #[derive(Serialize)]
@@ -613,6 +624,7 @@ async fn route_authorized_request(
             return response.with_header("Vary", "Accept");
         }
         ("GET", "/index.html") => return HttpOut::html(200, CONSOLE_HTML),
+        ("GET", "/favicon.ico") => return HttpOut::empty(204),
         ("GET", "/metrics") => return HttpOut::text(200, control.prometheus_metrics()),
         ("GET", "/healthz") => {
             return HttpOut::json(
@@ -725,14 +737,24 @@ async fn route_authorized_request(
                 Err(error) => HttpOut::error(&error),
             }
         }
-        ("GET", "/api/v1/cluster") => HttpOut::json(
-            200,
-            &ClusterResponse {
-                cluster: control.cluster.snapshot(&control.mode),
-                cache: control.cache_stats(),
-                sandbox: SandboxPosture::from_control(control),
-            },
-        ),
+        ("GET", "/api/v1/cluster") => {
+            let threads = control.catalog.read_session().config().num_drivers;
+            HttpOut::json(
+                200,
+                &ClusterResponse {
+                    cluster: control.cluster.snapshot(&control.mode),
+                    cache: control.cache_stats(),
+                    sandbox: SandboxPosture::from_control(control),
+                    local_engine: LocalEngineStatus {
+                        threads,
+                        local_files_root: control
+                            .local_files_root
+                            .as_ref()
+                            .map(|p| p.display().to_string()),
+                    },
+                },
+            )
+        }
         ("POST", "/api/v1/internal/worker/register") => {
             let parsed: RegisterWorkerRequest = match parse_json(&req.body) {
                 Ok(v) => v,

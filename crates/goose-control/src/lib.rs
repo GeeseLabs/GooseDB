@@ -158,6 +158,9 @@ pub use http_client::http_post_json;
 pub use http_client::http_request;
 pub use http_client::http_request_with_timeout;
 pub use http_server::HttpControlServer;
+pub use http_server::LocalDataFile;
+pub use http_server::LocalFilesResponse;
+pub use http_server::scan_local_data_files;
 pub use pool::PoolConfig;
 pub use pool::PoolGuard;
 pub use provisioner::ManualProvisioner;
@@ -210,6 +213,8 @@ pub struct ControlPlaneConfig {
     /// Optional explicit local spill directory (`<scratch_dir>/spill`) enabling external operator
     /// spill (`Sort`, `HashAgg`, `HashJoin`). `None` by default (100% zero-disk).
     pub spill_dir: Option<PathBuf>,
+    /// Optional local directory exposed to the workbench file browser (`GET /api/v1/local-files`).
+    pub local_files_root: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for ControlPlaneConfig {
@@ -255,6 +260,7 @@ impl Default for ControlPlaneConfig {
             shuffle_credentials: None,
             state_credentials: None,
             spill_dir: None,
+            local_files_root: None,
         }
     }
 }
@@ -387,6 +393,7 @@ pub struct ControlPlane {
     pub warehouse_dir: Option<PathBuf>,
     pub warehouse_location: Option<String>,
     pub spill_dir: Option<PathBuf>,
+    pub local_files_root: Option<PathBuf>,
     pub default_storage_credentials: goose_io::credentials::StorageCredentials,
     shuffle_credentials: Option<goose_io::credentials::StorageCredentials>,
     state_credentials: Option<goose_io::credentials::StorageCredentials>,
@@ -466,6 +473,7 @@ impl ControlPlane {
                 .allowed_local_roots
                 .iter()
                 .chain(&cfg.warehouse_dir)
+                .chain(&cfg.local_files_root)
                 .filter_map(|path| path.canonicalize().ok())
                 .collect();
             goose_io::LocationPolicy::confined(roots)
@@ -510,6 +518,7 @@ impl ControlPlane {
             warehouse_dir: cfg.warehouse_dir,
             warehouse_location: cfg.warehouse_location,
             spill_dir: cfg.spill_dir,
+            local_files_root: cfg.local_files_root,
             default_storage_credentials: cfg.default_storage_credentials,
             shuffle_credentials: cfg.shuffle_credentials,
             state_credentials: cfg.state_credentials,

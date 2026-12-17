@@ -272,8 +272,45 @@ export function ClusterPage({
               <tbody>
                 {workers.length === 0 ? (
                   <tr>
-                    <td colSpan={8} className="py-7 text-center" style={{ color: "var(--ink-3)" }}>
-                      Running in local coordinator mode (no remote workers attached).
+                    <td colSpan={8} className="px-4 py-5">
+                      <div
+                        id="local-engine-status-card"
+                        className="flex flex-col gap-2 rounded p-3.5"
+                        style={{
+                          background: "var(--surface-subtle)",
+                          border: "1px solid var(--border-soft)",
+                        }}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <span className="pill ok">Local Engine Active</span>
+                            <span className="text-[12.5px] font-bold" style={{ color: "var(--ink)" }}>
+                              In-process analytical execution
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {cluster?.local_engine?.threads != null && (
+                              <span className="pill">{fmtNum(cluster.local_engine.threads)} threads</span>
+                            )}
+                            <span className="pill">
+                              Mem {sb?.memory_limit_bytes != null ? fmtBytes(sb.memory_limit_bytes) : "Auto"}
+                            </span>
+                            <span className="pill">
+                              {sb?.scratch_enabled ? "Disk Spill Enabled" : "In-Memory"}
+                            </span>
+                          </div>
+                        </div>
+                        {cluster?.local_engine?.local_files_root && (
+                          <div className="mono text-[11.5px]" style={{ color: "var(--ink-2)" }}>
+                            Mounted directory: {cluster.local_engine.local_files_root}
+                          </div>
+                        )}
+                        <div className="text-[11.5px]" style={{ color: "var(--ink-3)" }}>
+                          No remote workers attached. Queries execute directly on the local engine and scale out
+                          automatically whenever workers join via{" "}
+                          <code className="mono">goose worker --join {origin}</code>.
+                        </div>
+                      </div>
                     </td>
                   </tr>
                 ) : (

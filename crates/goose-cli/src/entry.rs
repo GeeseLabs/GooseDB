@@ -25,6 +25,7 @@ use crate::job;
 use crate::profile;
 use crate::serve;
 use crate::sql;
+use crate::ui;
 use crate::worker;
 use crate::workspace_tools;
 
@@ -163,7 +164,10 @@ pub fn main() {
         return;
     }
     #[cfg(unix)]
-    if matches!(cli.command, Command::Serve(_) | Command::Worker(_)) {
+    if matches!(
+        cli.command,
+        Command::Serve(_) | Command::Ui(_) | Command::Worker(_)
+    ) {
         raise_file_limit();
     }
     let agent_mode = cli::effective_agent_mode(&cli.command);
@@ -180,6 +184,7 @@ pub fn main() {
             Command::Job(args) => job::run(args).await,
             Command::Flock(cmd) => flock::handle_command(cmd).await,
             Command::Sql(args) => sql::run(*args).await,
+            Command::Ui(args) => ui::run(*args).await,
             Command::Serve(args) => serve::run(*args).await,
             Command::Worker(args) => worker::run(args).await,
             Command::Config(ConfigCommand::Show(opts)) => config::client::ClientSettings::resolve(

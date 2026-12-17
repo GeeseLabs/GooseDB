@@ -115,7 +115,7 @@ export function useSqlNotebook({
   }, []);
 
   useEffect(() => {
-    if (sandbox?.notebooks_enabled !== false) void refreshServerNotebooks();
+    if (sandbox?.notebooks_enabled === true) void refreshServerNotebooks();
   }, [authEpoch, sandbox?.notebooks_enabled, refreshServerNotebooks]);
 
   const extraCells = tabExtraCells[activeTabId] ?? [];

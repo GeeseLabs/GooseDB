@@ -40,6 +40,7 @@ import type {
   CatalogView,
   FieldDto,
   JobRecord,
+  LocalFilesResponse,
   ResultViewQuery,
   SandboxPosture,
   SqlLocation,
@@ -67,6 +68,8 @@ interface SqlStudioPageProps {
   workspaceOpen: boolean;
   onWorkspaceOpenChange: (open: boolean) => void;
   catalog: CatalogView | null;
+  localFiles?: LocalFilesResponse | null;
+  onRefreshLocalFiles?: () => void;
   jobs: JobRecord[];
   sandbox: SandboxPosture | null;
   authEpoch: number;
@@ -93,6 +96,8 @@ export function SqlStudioPage({
   workspaceOpen,
   onWorkspaceOpenChange,
   catalog,
+  localFiles,
+  onRefreshLocalFiles,
   jobs,
   sandbox,
   authEpoch,
@@ -873,6 +878,8 @@ export function SqlStudioPage({
           filter={explorerFilter}
           onFilterChange={setExplorerFilter}
           catalogGroups={catalogGroups}
+          localFiles={localFiles}
+          onRefreshLocalFiles={onRefreshLocalFiles}
           collapsedNs={collapsedNs}
           onToggleNs={(ns) => setCollapsedNs((prev) => ({ ...prev, [ns]: !prev[ns] }))}
           expandedTables={expandedTables}
@@ -1140,6 +1147,12 @@ export function SqlStudioPage({
               onJumpToLine={(line) => editorRef.current?.jumpToLine(line)}
               onRunAllStatements={() => void executeQuery("run", undefined, true)}
               onApplyQuickTemplate={(tpl, runNow) => applySnippet(tpl, runNow)}
+              localFiles={localFiles}
+              sandbox={sandbox}
+              onLoadAndRunSql={(nextSql) => {
+                onSqlChange(nextSql);
+                void executeQuery("run", nextSql);
+              }}
               modKey={modKey}
               onToast={onToast}
             />
