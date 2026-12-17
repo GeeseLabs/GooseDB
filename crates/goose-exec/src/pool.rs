@@ -264,6 +264,7 @@ impl DriverTicket {
 #[derive(Clone)]
 pub enum DriverBlock {
     ScanIo(Option<DriverTicket>),
+    SinkIo(Option<DriverTicket>),
     ExchangeInput(Option<DriverTicket>),
     OutputCredit(Option<DriverTicket>),
 }
@@ -272,13 +273,16 @@ impl DriverBlock {
     fn state(&self) -> &'static str {
         match self {
             Self::ScanIo(_) => "scan IO",
+            Self::SinkIo(_) => "sink IO",
             Self::ExchangeInput(_) => "exchange input",
             Self::OutputCredit(_) => "output credit",
         }
     }
     fn ticket(&self) -> Option<&DriverTicket> {
         match self {
-            Self::ScanIo(t) | Self::ExchangeInput(t) | Self::OutputCredit(t) => t.as_ref(),
+            Self::SinkIo(t) | Self::ScanIo(t) | Self::ExchangeInput(t) | Self::OutputCredit(t) => {
+                t.as_ref()
+            }
         }
     }
     fn timeout(&self) -> Duration {
@@ -297,7 +301,7 @@ impl DriverBlock {
         match self {
             Self::ScanIo(_) => Wait::ScanIo,
             Self::ExchangeInput(_) => Wait::Input,
-            Self::OutputCredit(_) => Wait::Credit,
+            Self::SinkIo(_) | Self::OutputCredit(_) => Wait::Credit,
         }
     }
     fn sampled_wait(&self) -> Option<goose_ir::task_path::Interval> {

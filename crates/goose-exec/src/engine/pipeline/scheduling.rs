@@ -141,11 +141,13 @@ pub fn schedule_sink_drivers<'a, S: Send>(
             },
         );
     }
-    if matches!(
-        sink_kind,
-        PipelineSinkKind::Stream(_)
-            | PipelineSinkKind::HashAggStreamingPartial(_, PartialSink::Shuffle(_))
-    ) {
+    if matches!(sink_kind, PipelineSinkKind::TableSink { runtime, spec, .. } if runtime.upload_buffer_bytes(spec).is_some())
+        || matches!(
+            sink_kind,
+            PipelineSinkKind::Stream(_)
+                | PipelineSinkKind::HashAggStreamingPartial(_, PartialSink::Shuffle(_))
+        )
+    {
         return crate::pool::credit::run(count, |d| {
             let mut state = init(d)?;
             while more(&mut state)? {

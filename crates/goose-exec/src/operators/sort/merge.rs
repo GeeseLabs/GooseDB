@@ -47,6 +47,8 @@ use crate::spill_buffer::BatchStream;
 use crate::spill_buffer::SpillableBatchBuffer;
 use crate::spill_buffer::spill_decode_scratch;
 
+const FRAME_BYTES: usize = 2 << 20;
+
 pub const MAX_SORT_MERGE_FAN_IN: usize = 128;
 
 fn max_sort_merge_fan_in() -> usize {
@@ -727,7 +729,7 @@ impl LocalSortState {
         let max_bytes = self
             .memory_pool
             .as_ref()
-            .map_or(usize::MAX, |p| p.limit_bytes() / 8);
+            .map_or(FRAME_BYTES, |p| FRAME_BYTES.min(p.limit_bytes() / 8));
         let mut start = start_row;
         let mut chunk = if allow_split {
             self.spill_batch_size
@@ -942,8 +944,27 @@ impl LocalSortState {
             .map_err(ExecError::from_io)?;
         for batch in batches {
             check_sort_cancelled(cancelled, parent_cancelled)?;
-            self.metrics
-                .add_spilled_bytes(writer.write_batch(&batch?).map_err(ExecError::from_io)?);
+            let batch = batch?;
+            let mut offset = 0;
+            let mut rows = batch.num_rows;
+            while offset < batch.num_rows {
+                check_sort_cancelled(cancelled, parent_cancelled)?;
+                while rows > 1 && batch.decoded_bytes_in_range(offset..offset + rows) > FRAME_BYTES
+                {
+                    rows = rows.div_ceil(2);
+                }
+                let slice;
+                let frame = if rows == batch.num_rows {
+                    &batch
+                } else {
+                    slice = batch.slice(offset, rows);
+                    &slice
+                };
+                self.metrics
+                    .add_spilled_bytes(writer.write_batch(frame).map_err(ExecError::from_io)?);
+                offset += rows;
+                rows = (rows * 2).min(batch.num_rows - offset);
+            }
         }
         self.spilled_runs
             .push(writer.finish().map_err(ExecError::from_io)?);
@@ -1060,6 +1081,7 @@ impl LocalSortState {
 
 /// Configuration for finalizing streamed [`LocalSortState`]s (in-memory parallel sort or external
 /// k-way merge sort).
+#[derive(Clone)]
 pub struct FinishSortParams<'a> {
     pub schema: Arc<Schema>,
     pub sort_exprs: &'a [SortExpr],
@@ -1255,7 +1277,12 @@ impl MergeCursor {
                 self.charge.try_resize(self.live)?;
                 return Ok(Some(batch));
             }
-            if builder.len == self.batch_size || self.visited == self.fetch {
+            if builder.len == self.batch_size
+                || self.visited == self.fetch
+                || (builder.len > 0
+                    && self.variable_width
+                    && builder.allocated_bytes() >= FRAME_BYTES)
+            {
                 break;
             }
         }
@@ -1586,10 +1613,61 @@ fn merge_passes(
 
 pub fn finish_kway_merge(
     mut runs: Vec<Box<dyn SpillFileReader>>,
+    compiled: Arc<SortPrograms>,
+    params: FinishSortParams<'_>,
+    t0: Instant,
+    output: SortOutput,
+) -> exn::Result<BatchStream, ExecError> {
+    // Size cursors from real frames, including decompression scratch. Leave
+    // half the available pool for key evaluation, output and downstream writers.
+    let mut fan = merge_layout(
+        &params.schema,
+        params.batch_size,
+        params.memory_pool.as_ref(),
+    )
+    .1
+    .min(runs.len().max(2));
+    if let Some(pool) = &params.memory_pool {
+        let largest = runs
+            .iter()
+            .flat_map(|run| {
+                (0..run.num_batches()).filter_map(|i| {
+                    run.read_working_bytes(i)
+                        .or_else(|| run.decoded_batch_bytes(i))
+                })
+            })
+            .max()
+            .unwrap_or(0);
+        fan = fan.min((pool.available_bytes() / 2 / largest.max(1)).max(2));
+    }
+    if fan == 2 || params.spill_runtime.is_none() || params.memory_pool.is_none() {
+        return merge_attempt(runs, compiled, params, t0, output, fan);
+    }
+    // Keep handles, not decoded frames, until the output is ready. Never
+    // restart a pull cursor once a consumer may have observed a row.
+    let original: Vec<_> = runs.drain(..).map(ranges::RangeReader::full).collect();
+    loop {
+        let attempt = original
+            .iter()
+            .cloned()
+            .map(|r| Box::new(r) as Box<dyn SpillFileReader>)
+            .collect();
+        match merge_attempt(attempt, compiled.clone(), params.clone(), t0, output, fan) {
+            Err(err) if err.code == ErrorCode::MemoryLimitExceeded && fan > 2 => {
+                fan = (fan / 2).max(2)
+            }
+            result => return result,
+        }
+    }
+}
+
+fn merge_attempt(
+    mut runs: Vec<Box<dyn SpillFileReader>>,
     mut compiled: Arc<SortPrograms>,
     params: FinishSortParams<'_>,
     t0: Instant,
     output: SortOutput,
+    max_fan: usize,
 ) -> exn::Result<BatchStream, ExecError> {
     let FinishSortParams {
         schema,
@@ -1607,6 +1685,7 @@ pub fn finish_kway_merge(
     let skip = skip.saturating_sub(discarded);
     let fetch = fetch.map(|n| n.saturating_sub(discarded));
     let (mut spill_bs, mut fan_in) = merge_layout(&schema, batch_size, memory_pool.as_ref());
+    fan_in = fan_in.min(max_fan);
     if runs.len() > fan_in {
         let rt = spill_runtime.as_deref().ok_or_else(|| {
             ExecError::internal("Multi-pass external sort merge requires SpillRuntime")
@@ -1627,6 +1706,7 @@ pub fn finish_kway_merge(
         compiled = SortPrograms::new(Arc::new(merge_keys));
         // The ordinal occupies cursor and builder space throughout every pass.
         (spill_bs, fan_in) = merge_layout(&intermediate, batch_size, memory_pool.as_ref());
+        fan_in = fan_in.min(max_fan);
         let intermediate = Arc::new(intermediate);
         runs = runs
             .into_iter()

@@ -1108,9 +1108,11 @@ enum PartWriterInner {
 enum PartMemory {
     Parquet(ParquetMemory),
     Goose(GooseMemory),
+    Text(goose_vector::SinkMemoryReservation),
 }
 
 struct ActivePartWriter {
+    last_use: u64,
     writer: PartWriterInner,
     memory: Option<PartMemory>,
     relative_path: String,
@@ -1333,6 +1335,7 @@ impl GooseMemory {
 /// automatic file rolling at `config.max_file_size_bytes` and Hive `PARTITION BY` subdirs
 /// while preserving partition columns inside the Parquet files for full stats/pruning.
 pub struct DriverSinkWriter {
+    pub(crate) io_wait: Option<goose_vector::source::SinkIoWait>,
     config: SinkConfig,
     schema: Schema,
     custom_driver: Option<Arc<dyn crate::FormatDriver>>,
@@ -1351,6 +1354,7 @@ pub struct DriverSinkWriter {
     driver_id: usize,
     partitions: Vec<hive::PartitionColumn>,
     time_indices: Vec<usize>,
+    last_use: u64,
     file_seq: usize,
     active_writers: HashMap<Vec<Option<String>>, ActivePartWriter>,
     completed_files: Vec<StagedDataFile>,
@@ -1527,6 +1531,7 @@ impl DriverSinkWriter {
             iceberg_data_format,
             remote_store,
             remote_uploaded_uris: Vec::new(),
+            io_wait: None,
             memory_reservations: None,
             cancelled: None,
             staging_dir,
@@ -1535,6 +1540,7 @@ impl DriverSinkWriter {
             driver_id,
             partitions,
             time_indices,
+            last_use: 0,
             file_seq: 0,
             active_writers: HashMap::new(),
             completed_files: Vec::new(),
@@ -1570,6 +1576,7 @@ impl DriverSinkWriter {
 
     /// Streams a `RowVector` (compacted or with an active selection vector) into staged file(s).
     pub fn write_batch(&mut self, batch: &RowVector) -> exn::Result<(), IoError> {
+        self.check_cancelled()?;
         let compact = batch.compact();
         if compact.num_rows == 0 {
             return Ok(());
@@ -1621,6 +1628,7 @@ impl DriverSinkWriter {
         batch: &RowVector,
     ) -> exn::Result<Option<goose_vector::SinkEncodeTask>, IoError> {
         if self.memory_reservations.is_some()
+            || self.remote_store.is_some()
             || self.custom_driver.is_some()
             || !self.config.is_single_parquet_file()
         {
@@ -1689,6 +1697,8 @@ impl DriverSinkWriter {
             if should_roll {
                 self.close_active_writer(active)?;
             } else {
+                self.last_use += 1;
+                active.last_use = self.last_use;
                 self.active_writers.insert(key.clone(), active);
             }
             if consumed == batch.num_rows {
@@ -1711,7 +1721,7 @@ impl DriverSinkWriter {
         let mut consumed = batch.num_rows;
         let est_bytes = match (&mut active.writer, &mut active.memory) {
             (PartWriterInner::Parquet(w), Some(PartMemory::Parquet(memory))) => {
-                consumed = memory.write(w, batch, allow_roll)?;
+                consumed = memory.write(w, batch, allow_roll, &mut relieve)?;
                 w.estimated_bytes_written()
             }
             (PartWriterInner::Parquet(w), _) => {
@@ -1732,6 +1742,10 @@ impl DriverSinkWriter {
             }
             (PartWriterInner::GooseBytes(w), _) => {
                 w.write_batch(batch)?;
+                w.estimated_bytes_written()
+            }
+            (PartWriterInner::Text(w), Some(PartMemory::Text(resize))) => {
+                w.write_reserved(batch, resize, &mut relieve)?;
                 w.estimated_bytes_written()
             }
             (PartWriterInner::Text(w), _) => {
@@ -1758,27 +1772,37 @@ impl DriverSinkWriter {
         Ok((consumed, est_bytes, footer_pressure))
     }
 
-    /// Closes the open `.goose` part holding the largest charge, releasing its buffered stripe
-    /// and in-memory output. Returns `false` when no other `.goose` part is open.
+    /// The currently written part is outside the map and cannot evict itself.
     fn relieve_memory_pressure(&mut self) -> exn::Result<bool, IoError> {
-        let largest = self
+        let Some(key) = self
             .active_writers
             .iter()
-            .filter_map(|(key, active)| match &active.memory {
-                Some(PartMemory::Goose(memory)) => Some((memory.held, key)),
-                _ => None,
-            })
-            .max_by_key(|(held, _)| *held)
-            .map(|(_, key)| key.clone());
-        let Some(key) = largest else {
+            .min_by_key(|(_, part)| part.last_use)
+            .map(|(key, _)| key.clone())
+        else {
             return Ok(false);
         };
-        let active = self
-            .active_writers
-            .remove(&key)
-            .expect("largest part is open");
-        self.close_active_writer(active)?;
+        let part = self.active_writers.remove(&key).expect("open part");
+        self.close_active_writer(part)?;
         Ok(true)
+    }
+
+    fn with_eviction<T>(
+        &mut self,
+        mut reserve: impl FnMut(&goose_vector::SinkMemoryReservations) -> exn::Result<T, IoError>,
+    ) -> exn::Result<Option<T>, IoError> {
+        while let Some(make) = &self.memory_reservations {
+            match reserve(make) {
+                Err(err)
+                    if err.code == ErrorCode::MemoryLimitExceeded
+                        && self.relieve_memory_pressure()? =>
+                {
+                    continue;
+                }
+                result => return result.map(Some),
+            }
+        }
+        Ok(None)
     }
 
     fn reserve_part_memory(&mut self) -> exn::Result<Option<PartMemory>, IoError> {
@@ -1787,40 +1811,35 @@ impl DriverSinkWriter {
         }
         let is_goose =
             self.config.format == SinkFormat::Goose || self.iceberg_goose_field_ids().is_some();
-        if is_goose {
-            loop {
-                let make = self
-                    .memory_reservations
-                    .as_ref()
-                    .expect("checked memory_reservations");
-                match GooseMemory::new(make, &self.schema) {
-                    Ok(memory) => return Ok(Some(PartMemory::Goose(memory))),
-                    Err(err) if err.code == ErrorCode::MemoryLimitExceeded => {
-                        if !self.relieve_memory_pressure()? {
-                            return Err(err);
-                        }
-                    }
-                    Err(err) => return Err(err),
-                }
+        let text = self.config.is_text_format();
+        let schema = self.schema.clone();
+        self.with_eviction(|make| {
+            if is_goose {
+                return GooseMemory::new(make, &schema).map(PartMemory::Goose);
             }
-        }
-        if self.config.is_text_format() {
-            return Ok(None);
-        }
-        let make = self
-            .memory_reservations
-            .as_ref()
-            .expect("checked memory_reservations");
-        Ok(Some(PartMemory::Parquet(ParquetMemory::new(
-            make,
-            &self.schema,
-        )?)))
+            if text {
+                let mut resize = (make.create)();
+                resize(TextPartWriter::initial_bytes(&schema))?;
+                return Ok(PartMemory::Text(resize));
+            }
+            ParquetMemory::new(make, &schema).map(PartMemory::Parquet)
+        })
     }
 
     fn open_part_writer(
         &mut self,
         key: &[Option<String>],
     ) -> exn::Result<ActivePartWriter, IoError> {
+        // Bound file descriptors even when the query has no memory limit.
+        const MAX_OPEN_PARTS: usize = 32;
+        let max_parts = match (&self.remote_store, &self.memory_reservations) {
+            (Some(_), Some(make)) => (make.target_work_bytes / crate::parquet_writer::UPLOAD_BYTES)
+                .clamp(1, MAX_OPEN_PARTS),
+            _ => MAX_OPEN_PARTS,
+        };
+        if self.active_writers.len() >= max_parts {
+            self.relieve_memory_pressure()?;
+        }
         let memory = self.reserve_part_memory()?;
         let seq = self.file_seq;
         self.file_seq += 1;
@@ -1872,17 +1891,22 @@ impl DriverSinkWriter {
                     &self.config.goose_write_options(),
                     ids,
                 )?)
-            } else if self.config.is_text_format() {
-                PartWriterInner::Text(TextPartWriter::new_in_memory(
-                    &self.schema,
-                    self.config.format,
-                )?)
             } else {
-                PartWriterInner::Parquet(Box::new(AdaptiveParquetWriter::new_in_memory(
-                    &self.schema,
-                    self.config.encoder.clone(),
-                    self.iceberg_field_ids.as_deref(),
-                )?))
+                let upload = self.open_upload(&relative_path)?;
+                if self.config.is_text_format() {
+                    PartWriterInner::Text(TextPartWriter::new_remote(
+                        upload,
+                        &self.schema,
+                        self.config.format,
+                    )?)
+                } else {
+                    PartWriterInner::Parquet(Box::new(AdaptiveParquetWriter::new_remote(
+                        upload,
+                        &self.schema,
+                        self.config.encoder.clone(),
+                        self.iceberg_field_ids.as_deref(),
+                    )?))
+                }
             }
         } else {
             let staged_path = self.prepare_local_part(Path::new(&relative_path))?;
@@ -1924,6 +1948,7 @@ impl DriverSinkWriter {
             parquet.set_iceberg_types(&ice.fields)?;
         }
         Ok(ActivePartWriter {
+            last_use: 0,
             writer,
             memory,
             relative_path,
@@ -1955,7 +1980,7 @@ impl DriverSinkWriter {
         Ok(self.staging_dir.join(relative))
     }
 
-    fn upload_part(&mut self, relative_path: &str, data: Vec<u8>) -> exn::Result<String, IoError> {
+    fn upload_destination(&self, relative_path: &str) -> exn::Result<(String, bool), IoError> {
         let target = crate::canonicalize_remote_uri(&self.config.target_location())?;
         let trimmed = target.trim_end_matches('/');
         let uri = if self.single_file_target {
@@ -1976,11 +2001,37 @@ impl DriverSinkWriter {
             .location_policy()
             .check_write_path(&uri)?;
         self.check_cancelled()?;
-        let store = self.remote_store.as_ref().expect("remote part");
         let exclusive = self.custom_driver.is_some()
             || self.single_file_target
             || (self.config.format != SinkFormat::Iceberg
                 && self.config.write_mode == SinkWriteMode::Append);
+        Ok((uri, exclusive))
+    }
+
+    fn open_upload(
+        &mut self,
+        relative_path: &str,
+    ) -> exn::Result<crate::parquet_writer::Upload, IoError> {
+        let (uri, exclusive) = self.upload_destination(relative_path)?;
+        // One buffered part, one in flight and the encoder's output buffer.
+        let reservation = self.with_eviction(|make| {
+            let mut charge = (make.create)();
+            charge(crate::parquet_writer::UPLOAD_BYTES)?;
+            Ok(charge)
+        })?;
+        crate::parquet_writer::ObjectWriter::open(
+            self.remote_store.clone().expect("remote part"),
+            uri,
+            exclusive,
+            self.cancelled.clone(),
+            self.io_wait,
+            reservation,
+        )
+    }
+
+    fn upload_part(&mut self, relative_path: &str, data: Vec<u8>) -> exn::Result<String, IoError> {
+        let (uri, exclusive) = self.upload_destination(relative_path)?;
+        let store = self.remote_store.as_ref().expect("remote part");
         let st = Arc::clone(store);
         let uri_c = uri.clone();
         if exclusive {
@@ -2027,6 +2078,7 @@ impl DriverSinkWriter {
     }
 
     fn close_active_writer(&mut self, active: ActivePartWriter) -> exn::Result<(), IoError> {
+        self.check_cancelled()?;
         if let PartWriterInner::Custom(w) = active.writer {
             return self.close_custom_part(w, active.relative_path, active.partition_values);
         }
@@ -2038,24 +2090,38 @@ impl DriverSinkWriter {
             remote_uri,
             iceberg_footer_stats,
         ) = if self.remote_store.is_some() {
-            let (data, rows_written, encode_report, stats) = match active.writer {
+            let (uri, data_len, rows_written, encode_report, stats) = match active.writer {
                 PartWriterInner::Parquet(w) => {
-                    let (data, summary) = w.finish_to_vec()?;
+                    let (uri, summary, metadata) = w.finish_remote()?;
+                    self.remote_uploaded_uris.push(uri.clone());
                     let ice_stats = match &self.iceberg_write_schema {
                         Some(ice_schema) => Some(
-                            crate::iceberg::writer::compute_parquet_footer_stats_from_bytes(
-                                &data,
+                            crate::iceberg::writer::compute_parquet_footer_stats_from_metadata(
+                                &metadata,
                                 &self.schema,
                                 ice_schema,
                             )?,
                         ),
                         None => None,
                     };
-                    (data, summary.rows_written, summary.encode_report, ice_stats)
+                    (
+                        uri,
+                        summary.bytes_written,
+                        summary.rows_written,
+                        summary.encode_report,
+                        ice_stats,
+                    )
                 }
                 PartWriterInner::Text(w) => {
-                    let (data, rows, bytes) = w.finish_to_vec()?;
-                    (data, rows, empty_text_encode_report(rows, bytes), None)
+                    let (uri, rows, bytes) = w.finish_remote()?;
+                    self.remote_uploaded_uris.push(uri.clone());
+                    (
+                        uri,
+                        bytes,
+                        rows,
+                        empty_text_encode_report(rows, bytes),
+                        None,
+                    )
                 }
                 PartWriterInner::GooseBytes(w) => {
                     let (cursor, rows, bytes, columns) = w.finish_with_columns()?;
@@ -2072,7 +2138,8 @@ impl DriverSinkWriter {
                         None => None,
                     };
                     (
-                        cursor.into_inner(),
+                        self.upload_part(&active.relative_path, cursor.into_inner())?,
+                        bytes,
                         rows,
                         empty_text_encode_report(rows, bytes),
                         ice_stats,
@@ -2083,8 +2150,7 @@ impl DriverSinkWriter {
                     exn::bail!(IoError::internal("Expected an in-memory Goose fragment"));
                 }
             };
-            let data_len = data.len() as u64;
-            let uri = self.upload_part(&active.relative_path, data)?;
+
             (
                 rows_written,
                 data_len,

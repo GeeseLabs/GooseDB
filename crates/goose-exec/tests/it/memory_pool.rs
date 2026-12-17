@@ -3058,3 +3058,71 @@ fn merge_minimum_workspace_pre_reserves_before_reading_run() {
     );
     assert_eq!(pool.reserved_bytes(), 0);
 }
+
+#[test]
+fn wide_ordered_copy_spills_and_preserves_global_order() {
+    use std::io::BufRead;
+
+    use goose_ir::SinkFormat;
+    use goose_ir::SinkSpec;
+    use goose_ir::SinkWriteMode;
+    use goose_vector::SpillRuntime;
+
+    let dir = crate::common::TestDir::new("wide_ordered_copy");
+    let target = dir.join("sorted.csv");
+    let schema = Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("v", DataType::Utf8, false),
+    ]);
+    let payload = "x".repeat(4096);
+    let batches = (0..24)
+        .map(|chunk| {
+            let keys = (0..1024)
+                .rev()
+                .map(|row| ScalarValue::Int64(row * 24 + chunk))
+                .collect();
+            make_batch(
+                &schema,
+                vec![keys, vec![ScalarValue::Utf8(payload.clone()); 1024]],
+            )
+        })
+        .collect();
+    let catalog = memory_catalog("input", &schema, batches);
+    let plan = PhysicalPlan::Sink {
+        input: Box::new(PhysicalPlan::Sort {
+            input: Box::new(PhysicalPlan::Scan {
+                spec: TableScanSpec::new("input", schema),
+            }),
+            exprs: vec![SortExpr::new(col("k"), true, false)],
+        }),
+        spec: SinkSpec::new(
+            target.to_string_lossy(),
+            SinkFormat::Csv,
+            SinkWriteMode::Overwrite,
+        ),
+    };
+    let limit = 256 << 20;
+    let pool = MemoryPool::new(limit);
+    let config = ExecutionConfig::default()
+        .with_num_drivers(2)
+        .with_memory_limit_bytes(Some(limit));
+    let spill = Arc::new(goose_io::DiskSpillRuntime::new(dir.path()));
+    let ctx = ExecutionContext::local(&config, &catalog)
+        .with_memory_pool(pool.clone())
+        .with_spill_runtime(spill.clone())
+        .with_sink_runtime(goose_io::io_sink_runtime());
+    let (summary, _) = execute_sink_plan(&plan, &ctx).unwrap();
+    assert_eq!(summary.rows_written, 24 * 1024);
+    assert!(spill.files_created() > 0);
+    assert_eq!(pool.reserved_bytes(), 0);
+    assert!(pool.peak_bytes() <= limit);
+    let mut lines = std::io::BufReader::new(std::fs::File::open(target).unwrap()).lines();
+    assert_eq!(lines.next().unwrap().unwrap(), "k,v");
+    for k in 0..summary.rows_written {
+        let line = lines.next().unwrap().unwrap();
+        let (key, value) = line.split_once(',').unwrap();
+        assert_eq!(key, k.to_string());
+        assert_eq!(value, payload);
+    }
+    assert!(lines.next().is_none());
+}

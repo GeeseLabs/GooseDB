@@ -47,41 +47,160 @@ pub(crate) fn storage_error(error: &parquet::errors::ParquetError) -> Option<IoE
     None
 }
 
-fn write_error(error: parquet::errors::ParquetError) -> IoError {
+pub(crate) fn write_error(error: parquet::errors::ParquetError) -> IoError {
     storage_error(&error)
         .unwrap_or_else(|| IoError::internal(format!("Parquet write failed: {error}")))
 }
 
-const PART_BYTES: usize = 8 << 20;
+pub(crate) const PART_BYTES: usize = 8 << 20;
+const OUTPUT_BUFFER: usize = 64 << 10;
+/// One part retained for a possible single PUT, one being assembled, and the encoder buffer.
+pub(crate) const UPLOAD_BYTES: usize = 2 * PART_BYTES + OUTPUT_BUFFER;
 
 /// Keep at most one part in flight. Dropping an unfinished attempt aborts multipart uploads.
-struct ObjectWriter {
+pub(crate) struct ObjectWriter {
+    wait: Option<goose_vector::source::SinkIoWait>,
+    _reservation: Option<goose_vector::SinkMemoryReservation>,
     store: Arc<crate::OpenDalObjectStore>,
     key: String,
     writer: Option<opendal::Writer>,
 }
 
+pub(crate) type Upload = BufWriter<ObjectWriter>;
+
+/// During suspension the upload belongs to the async task. If a sibling
+/// fails, the scheduler can retire this driver before it polls the result.
+struct InFlight(Option<opendal::Writer>);
+
+// The transport captured the query deadline at open time. Give DELETE
+// its own bounded cleanup window even after that deadline has expired.
+pub(crate) async fn abort_upload(mut writer: opendal::Writer) {
+    let deadline = goose_vector::QueryDeadline::after_ms(Some(15_000));
+    let abort = crate::shuffle_store::ABORT_DEADLINE.scope(deadline, writer.abort());
+    let _ = crate::object_store::before_deadline(deadline, async {
+        Ok(crate::object_store::scope_io(deadline, abort).await)
+    })
+    .await;
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if let Some(writer) = self.0.take() {
+            drop(crate::object_store::spawn_io(abort_upload(writer)));
+        }
+    }
+}
+
 impl ObjectWriter {
+    pub(crate) fn open(
+        store: Arc<crate::OpenDalObjectStore>,
+        key: String,
+        exclusive: bool,
+        cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
+        wait: Option<goose_vector::source::SinkIoWait>,
+        reservation: Option<goose_vector::SinkMemoryReservation>,
+    ) -> exn::Result<Upload, IoError> {
+        let st = store.clone();
+        let uri = key.clone();
+        let writer = wait_for_upload(wait, async move {
+            st.staged_writer(&uri, PART_BYTES, exclusive, cancelled)
+                .await
+        })?;
+        Ok(Self::buffered(store, key, writer, wait, reservation))
+    }
+
+    fn buffered(
+        store: Arc<crate::OpenDalObjectStore>,
+        key: String,
+        writer: opendal::Writer,
+        wait: Option<goose_vector::source::SinkIoWait>,
+        reservation: Option<goose_vector::SinkMemoryReservation>,
+    ) -> Upload {
+        BufWriter::with_capacity(
+            OUTPUT_BUFFER,
+            Self {
+                store,
+                key,
+                writer: Some(writer),
+                wait,
+                _reservation: reservation,
+            },
+        )
+    }
+
+    pub(crate) fn complete(upload: &mut Upload) -> exn::Result<String, IoError> {
+        upload.flush().map_err(upload_error)?;
+        let inner = upload.get_mut();
+        inner.send(None)?;
+        inner.writer.take();
+        Ok(inner.key.clone())
+    }
+
     fn send(&mut self, data: Option<Vec<u8>>) -> exn::Result<(), IoError> {
-        let mut writer = self.writer.take().expect("open upload");
+        let writer = self
+            .writer
+            .take()
+            .ok_or_else(|| IoError::transport("Upload already stopped"))?;
         let store = self.store.clone();
         let key = self.key.clone();
-        let (writer, result) = crate::run_io(async move {
-            let result = async {
-                let _permit = store
-                    .admit_segment_part(&key, data.as_ref().map_or(0, Vec::len))
-                    .await?;
-                match data {
-                    Some(bytes) => writer.write(bytes).await,
-                    None => writer.close().await.map(|_| ()),
-                }
-                .map_err(|e| crate::opendal_store::map_opendal_error(e, "write result", &key))
-            }
-            .await;
-            (writer, result)
-        });
-        self.writer = Some(writer);
+        let mut pending = InFlight(Some(writer));
+        let (mut pending, result) = wait_for_upload(self.wait, async move {
+            let writer = pending.0.as_mut().expect("active upload");
+            let result =
+                crate::object_store::before_deadline(crate::object_store::io_deadline(), async {
+                    let _permit = store
+                        .admit_segment_part(&key, data.as_ref().map_or(0, Vec::len))
+                        .await?;
+                    match data {
+                        Some(bytes) => writer.write(bytes).await,
+                        None => writer.close().await.map(|_| ()),
+                    }
+                    .map_err(|e| crate::opendal_store::map_opendal_error(e, "write result", &key))
+                })
+                .await;
+            Ok((pending, result))
+        })?;
+        self.writer = pending.0.take();
+        // BufWriter retries buffered bytes on drop. A failed part must
+        // never be submitted again by that implicit flush.
+        if result.is_err() {
+            self.abort();
+        }
         result
+    }
+
+    fn abort(&mut self) {
+        if let Some(writer) = self.writer.take() {
+            crate::object_store::run_cleanup_io(abort_upload(writer));
+        }
+    }
+}
+
+pub(crate) fn upload_error(error: std::io::Error) -> IoError {
+    error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<IoError>())
+        .cloned()
+        .unwrap_or_else(|| IoError::transport(error.to_string()))
+}
+
+// One result slot per writer. A suspended driver retains no compute grant.
+// Dropping the slot on retirement cancels the future.
+fn wait_for_upload<T: Send + 'static>(
+    wait: Option<goose_vector::source::SinkIoWait>,
+    future: impl Future<Output = exn::Result<T, IoError>> + Send + 'static,
+) -> exn::Result<T, IoError> {
+    use crate::io_channel::AsyncIoFutureSlot;
+    use crate::io_channel::PollAsyncSlot;
+    let Some(wait) = wait else {
+        return crate::run_io(future);
+    };
+    let slot = AsyncIoFutureSlot::spawn(future);
+    loop {
+        match slot.poll() {
+            PollAsyncSlot::Ready(result) => return result,
+            PollAsyncSlot::Pending { signal, observed } => wait(signal, observed)?,
+        }
     }
 }
 
@@ -100,9 +219,7 @@ impl Write for ObjectWriter {
 
 impl Drop for ObjectWriter {
     fn drop(&mut self) {
-        if let Some(mut writer) = self.writer.take() {
-            let _ = crate::object_store::run_cleanup_io(async move { writer.abort().await });
-        }
+        self.abort();
     }
 }
 
@@ -139,20 +256,12 @@ impl StreamingParquetWriter {
             .set_max_row_group_row_count(Some(max_row_group_size.max(1)))
             .set_statistics_enabled(EnabledStatistics::Chunk)
             .build();
-        let upload = crate::run_io(async move {
-            let writer = store.segment_writer(&key, PART_BYTES, 1).await?;
-            Ok::<_, exn::Exn<IoError>>(ObjectWriter {
-                store,
-                key,
-                writer: Some(writer),
-            })
-        })?;
-        let writer = ArrowWriter::try_new(
-            BufWriter::with_capacity(64 << 10, upload),
-            arrow_schema.clone(),
-            Some(props),
-        )
-        .map_err(write_error)?;
+        let st = store.clone();
+        let uri = key.clone();
+        let writer = crate::run_io(async move { st.segment_writer(&uri, PART_BYTES, 1).await })?;
+        let upload = ObjectWriter::buffered(store, key, writer, None, None);
+        let writer =
+            ArrowWriter::try_new(upload, arrow_schema.clone(), Some(props)).map_err(write_error)?;
         Ok(Self {
             arrow_schema,
             writer: StreamingTarget::Remote(writer),
@@ -220,11 +329,7 @@ impl StreamingParquetWriter {
         match self.writer {
             StreamingTarget::Remote(w) => {
                 let mut upload = w.into_inner().map_err(write_error)?;
-                upload
-                    .flush()
-                    .map_err(|e| IoError::internal(e.to_string()))?;
-                upload.get_mut().send(None)?;
-                upload.get_mut().writer.take();
+                ObjectWriter::complete(&mut upload)?;
                 Ok(())
             }
             StreamingTarget::File(w) => {

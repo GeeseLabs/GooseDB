@@ -316,9 +316,18 @@ async fn remote_overwrites_publish_staged_files_and_report_delete_errors() {
                     .any(|key| key.contains(".goose-staged-"))
             );
             let outcome = stage(&format!("commit-{ext}"));
+            let staged = outcome.staged_files[0]
+                .remote_uri
+                .as_ref()
+                .unwrap()
+                .strip_prefix(&format!("s3://{BUCKET}/"))
+                .unwrap();
+            let expected = state.objects.read().unwrap()[staged].clone();
+            state.clear_get_log();
             let summary = commit_sink(&config, &schema, vec![outcome]).unwrap();
             assert_eq!(summary.rows_written, 1);
-            assert_ne!(state.objects.read().unwrap()[&key], b"prior object");
+            assert_eq!(state.objects.read().unwrap()[&key], expected);
+            assert!(state.recorded_gets().is_empty());
             assert!(
                 !state
                     .objects
@@ -960,4 +969,191 @@ async fn commit_custom_single_file_rejects_unowned_s3_staging_uri_without_deleti
     assert!(state.objects.read().unwrap().contains_key(sibling_key));
     shutdown.request_shutdown();
     handle.await.unwrap();
+}
+
+fn csv_upload(addr: SocketAddr, rows: usize, width: usize) -> goose_io::sink::DriverSinkOutcome {
+    try_csv_upload(addr, rows, width, None).unwrap()
+}
+
+fn try_csv_upload(
+    addr: SocketAddr,
+    rows: usize,
+    width: usize,
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> exn::Result<goose_io::sink::DriverSinkOutcome, goose_io::IoError> {
+    use goose_io::sink::DriverSinkWriter;
+    use goose_io::sink::SinkConfig;
+    use goose_io::sink::SinkFormat;
+    use goose_io::sink::staging_dir_for_location;
+    use goose_vector::SinkDriverWriter;
+
+    struct Ready(std::sync::mpsc::Sender<()>);
+    impl goose_vector::IoSignalWaker for Ready {
+        fn wake(&self) {
+            let _ = self.0.send(());
+        }
+    }
+    let location = format!("s3://{BUCKET}/output");
+    let config = SinkConfig {
+        format: SinkFormat::Csv,
+        credentials: s3_creds(addr),
+        ..SinkConfig::new(&location)
+    };
+    let schema = Schema::new(vec![Field::new("v", DataType::Utf8, false)]);
+    let batch = RowVector::new(
+        Arc::new(schema.clone()),
+        vec![Vector::new_constant(
+            ScalarValue::Utf8("x".repeat(width)),
+            rows,
+        )],
+    )
+    .unwrap();
+    let stage = staging_dir_for_location(&location, "upload");
+    let mut writer = DriverSinkWriter::new(config, schema, stage, 0, 0).unwrap();
+    writer.set_cancelled(cancel);
+    writer.set_io_wait(|signal, observed| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if signal.subscribe(Arc::new(Ready(tx)), observed) {
+            rx.recv_timeout(std::time::Duration::from_secs(10))
+                .expect("upload must wake its driver");
+        }
+        Ok(())
+    });
+    writer.write_batch(&batch)?;
+    writer.finish()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupted_sink_aborts_multipart_and_wakes_driver() {
+    use std::time::Duration;
+    for deadline in [None, Some(3000)] {
+        let dir = TestDir::new("interrupted_sink");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stats = Arc::new(s1::Stats::new());
+        let config = s1::Config {
+            bucket: BUCKET.into(),
+            root: dir.path().to_owned(),
+            min_part_size: s1::DEFAULT_MIN_PART_SIZE,
+            faults: s1::ReadFaults {
+                write_bytes_per_second: 64 << 10,
+                ..Default::default()
+            },
+        };
+        let server = tokio::spawn(s1::serve(config, listener, stats.clone()));
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel = flag.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            let _scope = goose_vector::QueryDeadline::after_ms(deadline).enter();
+            try_csv_upload(addr, 2304, 8192, Some(cancel)).expect_err("interrupted upload")
+        });
+        if deadline.is_none() {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while stats.snapshot(None)["by_request_type"]["multipart_init"]["requests"] != 1 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+        let error = tokio::time::timeout(Duration::from_secs(8), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(error.code, goose_ir::ErrorCode::Cancelled, "{error:?}");
+        let counters = &stats.snapshot(None)["by_request_type"];
+        assert_eq!(counters["multipart_abort"]["requests"], 1, "{counters}");
+        assert_eq!(counters["multipart_complete"]["requests"], 0);
+        assert!(
+            std::fs::read_dir(dir.join("output"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        server.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn throttled_sink_streams_multiple_parts_and_wakes_driver() {
+    let dir = TestDir::new("multipart_sink");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stats = Arc::new(s1::Stats::new());
+    let config = s1::Config {
+        bucket: BUCKET.into(),
+        root: dir.path().to_owned(),
+        min_part_size: s1::DEFAULT_MIN_PART_SIZE,
+        faults: s1::ReadFaults {
+            write_bytes_per_second: 20 << 20,
+            ..Default::default()
+        },
+    };
+    let server = tokio::spawn(s1::serve(config, listener, stats.clone()));
+    let outcome = tokio::task::spawn_blocking(move || csv_upload(addr, 2304, 8192))
+        .await
+        .unwrap();
+    assert_eq!(outcome.bytes_written, 2 + 2304 * 8193);
+    let counters = &stats.snapshot(None)["by_request_type"];
+    assert_eq!(counters["multipart_complete"]["requests"], 1);
+    assert_eq!(counters["upload_part"]["requests"], 3);
+    let path = dir
+        .join("output")
+        .join(&outcome.staged_files[0].relative_path);
+    assert_eq!(
+        std::fs::metadata(path).unwrap().len(),
+        outcome.bytes_written
+    );
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn staged_put_replays_identical_bytes_after_slow_down() {
+    use tokio::io::AsyncReadExt;
+    use tokio::io::AsyncWriteExt;
+    use tokio::io::BufReader;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut first = None;
+        for attempt in 0..=4 {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(socket);
+            let (headers, len) = read_http_headers(&mut reader).await.unwrap();
+            let mut data = vec![0; len];
+            reader.read_exact(&mut data).await.unwrap();
+            assert_eq!(data, b"v\nxxx\n");
+            let line = String::from_utf8(headers)
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap()
+                .to_owned();
+            assert!(line.starts_with("PUT "));
+            assert_eq!(&line, first.get_or_insert(line.clone()));
+            let (status, body) = if attempt < 4 {
+                (
+                    "503 Service Unavailable",
+                    "<Error><Code>SlowDown</Code></Error>",
+                )
+            } else {
+                ("200 OK", "")
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\nRetry-After: 0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            reader
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+    let out = tokio::task::spawn_blocking(move || csv_upload(addr, 1, 3))
+        .await
+        .unwrap();
+    assert_eq!(out.rows_written, 1);
+    server.await.unwrap();
 }

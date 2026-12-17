@@ -530,6 +530,11 @@ pub fn build_scan_source(
     cutoff: Option<&Arc<TopNCutoff>>,
     ctx: &ExecutionContext<'_>,
 ) -> exn::Result<PipelineSource<'static>, ExecError> {
+    let _prefetch = ctx
+        .memory_pool
+        .as_ref()
+        .filter(|p| p.is_bounded())
+        .map(|p| goose_vector::source::PrefetchLimit::enter(p.limit_bytes() / 8));
     for set in &spec.key_sets {
         let filter = RuntimeFilter::from_exchange_keys(spec.schema.field(set.slot), set);
         // Local join IDs start at one. Zero marks a completed exchange in scan feedback.

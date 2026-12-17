@@ -1552,6 +1552,20 @@ fn configure_sink_writer(
     ctx: &ExecutionContext<'_>,
 ) {
     writer.set_cancelled(ctx.shared_cancelled.clone());
+    writer.set_io_wait(|signal, observed| {
+        let block = crate::pool::DriverBlock::SinkIo(Some(crate::pool::DriverTicket::from_io(
+            signal, observed,
+        )));
+        if crate::pool::credit::in_continuation() {
+            crate::pool::credit::checkpoint(Some(block)).map_err(|e| {
+                let error = goose_vector::IoError::new(e.code, e.message.clone());
+                e.raise(error)
+            })
+        } else {
+            block.wait_local();
+            Ok(())
+        }
+    });
     if let Some(pool) = ctx.memory_pool.as_ref().filter(|p| p.is_bounded()) {
         let pool = pool.clone();
         let target_work_bytes = (pool.limit_bytes() / ctx.config.num_drivers.max(1) / 4)

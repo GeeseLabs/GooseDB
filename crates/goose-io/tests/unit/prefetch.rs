@@ -269,12 +269,13 @@ fn byte_budget_caps_wide_row_groups_without_deadlocking_oversized_slot() {
             ..Default::default()
         },
     ];
+    let _query_limit = goose_vector::source::PrefetchLimit::enter(12_000);
     let hub = MorselPrefetchHub::start(
         store,
         ObjectStoreScanOptions {
             io_concurrency: 16,
             prefetch_morsels: 16,
-            max_prefetch_bytes: 12_000,
+            max_prefetch_bytes: 1 << 30,
             ..Default::default()
         },
         wide_plans,

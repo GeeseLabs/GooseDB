@@ -1347,8 +1347,13 @@ pub struct SinkMemoryReservations {
 /// Resizes an absolute byte reservation. Dropping the callback releases its charge.
 pub type SinkMemoryReservation = Box<dyn FnMut(usize) -> exn::Result<(), IoError> + Send>;
 
+/// Yield a driver until the pending upload changes its observed generation.
+pub type SinkIoWait = fn(Arc<dyn IoWakeSignal>, u64) -> exn::Result<(), IoError>;
+
 /// Streaming per-driver sink writer handle injected into `goose-exec` by a [`SinkRuntime`].
 pub trait SinkDriverWriter: Send {
+    fn set_io_wait(&mut self, _wait: SinkIoWait) {}
+
     fn set_memory_reservations(&mut self, _reservations: SinkMemoryReservations) {}
 
     /// Accepts a batch in arrival order. Expensive deferred encoding runs on the calling
@@ -1580,6 +1585,11 @@ pub trait ShuffleStore: Send + Sync {
 
 /// Pluggable sink execution and atomic commit runtime injected into `goose-exec`.
 pub trait SinkRuntime: Send + Sync {
+    /// Per-writer buffer size for remote uploads that support cooperative waits.
+    fn upload_buffer_bytes(&self, _spec: &SinkSpec) -> Option<usize> {
+        None
+    }
+
     fn is_single_file_target(&self, spec: &SinkSpec) -> bool {
         spec.is_single_file_target()
     }
@@ -1798,4 +1808,29 @@ pub trait WorkerStorageProvider: SinkRuntime {
     }
 
     fn execute_compaction_task_json(&self, task_json: &[u8]) -> exn::Result<Vec<u8>, IoError>;
+}
+
+thread_local! {
+    static PREFETCH_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+/// Scoped cap inherited by prefetch hubs built during synchronous scan planning.
+pub struct PrefetchLimit(usize, std::marker::PhantomData<std::rc::Rc<()>>);
+
+impl PrefetchLimit {
+    pub fn enter(bytes: usize) -> Self {
+        Self(
+            PREFETCH_LIMIT.replace(bytes.min(Self::current())),
+            std::marker::PhantomData,
+        )
+    }
+    pub fn current() -> usize {
+        PREFETCH_LIMIT.get()
+    }
+}
+
+impl Drop for PrefetchLimit {
+    fn drop(&mut self) {
+        PREFETCH_LIMIT.set(self.0);
+    }
 }

@@ -61,9 +61,14 @@ pub fn retry_after(headers: &http::HeaderMap) -> Option<Duration> {
     )
 }
 
+// Captured when opening a writer for a fresh staging key only.
+tokio::task_local! { pub(super) static STAGED_UPLOAD: Option<Arc<AtomicBool>>; }
+
 // One instance per logical operation; unrelated requests can use this object's quota
 // while OpenDAL sleeps. Its normal RetryLayer still decides whether each operation is replayable.
 pub(super) struct ScheduledTransport {
+    staged_upload: bool,
+    staged_cancel: Option<Arc<AtomicBool>>,
     shuffle_observer: Option<goose_vector::source::ShuffleRequestObserver>,
     inner: HttpTransporter,
     deadline: goose_vector::QueryDeadline,
@@ -96,6 +101,8 @@ impl ScheduledTransport {
     ) -> Self {
         Self {
             inner,
+            staged_cancel: STAGED_UPLOAD.try_with(Clone::clone).ok().flatten(),
+            staged_upload: STAGED_UPLOAD.try_with(|_| ()).is_ok(),
             shuffle_observer: crate::shuffle_store::SHUFFLE_OBSERVER
                 .try_with(Clone::clone)
                 .ok(),
@@ -170,6 +177,7 @@ impl ScheduledTransport {
 pub type Interrupted = Pin<Box<dyn Future<Output = opendal::Error> + Send + Sync>>;
 
 fn interruption(
+    message: &'static str,
     cancel: Option<Arc<AtomicBool>>,
     deadline: goose_vector::QueryDeadline,
 ) -> Option<Interrupted> {
@@ -183,14 +191,8 @@ fn interruption(
                 return std::future::pending().await;
             };
             crate::object_store::wait_for_cancellation(&flag).await;
-            opendal::Error::new(
-                opendal::ErrorKind::Unexpected,
-                "Object shuffle job cancelled",
-            )
-            .set_source(crate::IoError::new(
-                goose_ir::ErrorCode::Cancelled,
-                "Object shuffle job cancelled",
-            ))
+            opendal::Error::new(opendal::ErrorKind::Unexpected, message)
+                .set_source(crate::IoError::new(goose_ir::ErrorCode::Cancelled, message))
         };
         if let Some(ms) = remaining {
             if ms == 0 {
@@ -289,11 +291,17 @@ impl HttpTransport for ScheduledTransport {
         } else {
             &self.wait
         };
+        let cancel_message = if self.staged_upload {
+            "Sink writer cancelled"
+        } else {
+            "Object shuffle job cancelled"
+        };
         let mut stop = interruption(
+            cancel_message,
             if cleanup.is_some() {
                 None
             } else {
-                self.upload.clone()
+                self.upload.clone().or_else(|| self.staged_cancel.clone())
             },
             deadline,
         );
@@ -304,7 +312,7 @@ impl HttpTransport for ScheduledTransport {
         };
         // Once multipart initiation is dispatched, obtain its upload ID before reporting
         // cancellation so the writer can abort it. The normal transfer timeout still applies.
-        if self.upload.is_some()
+        if (self.upload.is_some() || self.staged_upload)
             && req.method() == http::Method::POST
             && req
                 .uri()
@@ -312,6 +320,7 @@ impl HttpTransport for ScheduledTransport {
                 .is_some_and(|q| q.split('&').any(|v| matches!(v, "uploads" | "uploads=")))
         {
             stop = interruption(
+                cancel_message,
                 None,
                 goose_vector::QueryDeadline::after_ms(Some(
                     super::DEFAULT_OP_TIMEOUT.as_millis() as u64
@@ -336,7 +345,16 @@ impl HttpTransport for ScheduledTransport {
                 (estimated > 0).then_some(estimated),
             )
         });
-        let retry_safe = is_head || is_get;
+        // Only a stable multipart part number or a query-owned staging key
+        // can replay its bytes. Never retry initiation, completion or publication.
+        let query = req.uri().query().unwrap_or_default();
+        let multipart = query.split('&').any(|p| p.starts_with("uploadId="))
+            && query.split('&').any(|p| p.starts_with("partNumber="));
+        let upload_part = self.upload.is_none()
+            && req.method() == http::Method::PUT
+            && !req.headers().contains_key("x-amz-copy-source")
+            && (multipart || self.staged_upload);
+        let retry_safe = is_head || is_get || upload_part;
         let timeout = if is_get {
             super::DEFAULT_IO_TIMEOUT
         } else {

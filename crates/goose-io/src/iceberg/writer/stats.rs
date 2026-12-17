@@ -123,7 +123,7 @@ pub(crate) fn compute_parquet_footer_stats_from_bytes(
     compute_parquet_footer_stats_from_metadata(reader.metadata(), schema, ice_schema)
 }
 
-fn compute_parquet_footer_stats_from_metadata(
+pub(crate) fn compute_parquet_footer_stats_from_metadata(
     meta: &parquet::file::metadata::ParquetMetaData,
     schema: &Schema,
     ice_schema: &IcebergSchema,

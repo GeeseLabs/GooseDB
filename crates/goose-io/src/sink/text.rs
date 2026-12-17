@@ -28,6 +28,7 @@ use crate::error::IoError;
 use crate::local_io::AdmittedFile;
 
 enum TextOutput {
+    Remote(crate::parquet_writer::Upload),
     File {
         writer: BufWriter<AdmittedFile>,
         path: PathBuf,
@@ -40,11 +41,28 @@ pub(super) struct TextPartWriter {
     schema: Schema,
     output: TextOutput,
     line_buf: Vec<u8>,
+    held: usize,
     rows_written: u64,
     bytes_written: u64,
 }
 
 impl TextPartWriter {
+    pub(super) fn new_remote(
+        upload: crate::parquet_writer::Upload,
+        schema: &Schema,
+        format: SinkFormat,
+    ) -> exn::Result<Self, IoError> {
+        Self::with_output(schema, format, TextOutput::Remote(upload))
+    }
+
+    pub(super) fn finish_remote(self) -> exn::Result<(String, u64, u64), IoError> {
+        let TextOutput::Remote(mut upload) = self.output else {
+            unreachable!("remote text upload")
+        };
+        let uri = crate::parquet_writer::ObjectWriter::complete(&mut upload)?;
+        Ok((uri, self.rows_written, self.bytes_written))
+    }
+
     pub(super) fn new_file(
         path: &Path,
         schema: &Schema,
@@ -78,6 +96,7 @@ impl TextPartWriter {
             format,
             schema: schema.clone(),
             output,
+            held: 0,
             line_buf: Vec::with_capacity(4096),
             rows_written: 0,
             bytes_written: 0,
@@ -103,6 +122,9 @@ impl TextPartWriter {
     fn flush_line_buf(&mut self) -> exn::Result<(), IoError> {
         let len = self.line_buf.len() as u64;
         match &mut self.output {
+            TextOutput::Remote(upload) => upload
+                .write_all(&self.line_buf)
+                .map_err(crate::parquet_writer::upload_error)?,
             TextOutput::File { writer, path } => {
                 writer
                     .write_all(&self.line_buf)
@@ -116,7 +138,57 @@ impl TextPartWriter {
         Ok(())
     }
 
+    pub(super) fn initial_bytes(schema: &Schema) -> usize {
+        (64 << 10)
+            + 4096.max(
+                schema
+                    .fields
+                    .iter()
+                    .map(|field| field.name.len() * 6 + 4)
+                    .sum::<usize>(),
+            )
+    }
+
+    pub(super) fn write_reserved(
+        &mut self,
+        batch: &RowVector,
+        resize: &mut goose_vector::SinkMemoryReservation,
+        relieve: &mut impl FnMut() -> exn::Result<bool, IoError>,
+    ) -> exn::Result<(), IoError> {
+        // Retain the largest line buffer. Escaped control bytes can expand sixfold.
+        let fixed = Self::initial_bytes(&self.schema);
+        let mut held = self.held;
+        self.write_lines(batch, |row| {
+            let bytes = fixed
+                .saturating_add(
+                    batch
+                        .decoded_bytes_in_range(row..row + 1)
+                        .saturating_mul(12),
+                )
+                .saturating_add(batch.columns.len().saturating_mul(64));
+            if bytes > held {
+                while let Err(err) = resize(bytes) {
+                    if err.code != goose_ir::ErrorCode::MemoryLimitExceeded || !relieve()? {
+                        return Err(err);
+                    }
+                }
+                held = bytes;
+            }
+            Ok(())
+        })?;
+        self.held = held;
+        Ok(())
+    }
+
     pub(super) fn write_batch(&mut self, batch: &RowVector) -> exn::Result<(), IoError> {
+        self.write_lines(batch, |_| Ok(()))
+    }
+
+    fn write_lines(
+        &mut self,
+        batch: &RowVector,
+        mut reserve: impl FnMut(usize) -> exn::Result<(), IoError>,
+    ) -> exn::Result<(), IoError> {
         for (column, field) in batch.columns.iter().zip(&self.schema.fields) {
             if !field.nullable
                 && column
@@ -130,6 +202,7 @@ impl TextPartWriter {
             }
         }
         for row in 0..batch.num_rows {
+            reserve(row)?;
             self.line_buf.clear();
             match self.format {
                 SinkFormat::Jsonl => {
@@ -179,7 +252,7 @@ impl TextPartWriter {
                     .map_err(|e| crate::local_access_error(path.as_ref(), e))?;
                 Ok((path, self.rows_written, self.bytes_written))
             }
-            TextOutput::Memory(_) => Err(exn::Exn::new(IoError::internal(
+            TextOutput::Remote(_) | TextOutput::Memory(_) => Err(exn::Exn::new(IoError::internal(
                 "Expected file-backed TextPartWriter",
             ))),
         }
@@ -191,9 +264,9 @@ impl TextPartWriter {
                 let len = buf.len() as u64;
                 Ok((buf, self.rows_written, len))
             }
-            TextOutput::File { .. } => Err(exn::Exn::new(IoError::internal(
-                "Expected memory-backed TextPartWriter",
-            ))),
+            TextOutput::Remote(_) | TextOutput::File { .. } => Err(exn::Exn::new(
+                IoError::internal("Expected memory-backed TextPartWriter"),
+            )),
         }
     }
 }

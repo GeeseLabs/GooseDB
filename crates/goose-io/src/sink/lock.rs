@@ -408,15 +408,12 @@ pub(super) fn publish_remote_single_file(
     }
     let st = store.clone();
     let uri_c = uri.to_owned();
-    let bytes = crate::run_io(async move { st.read_all(&uri_c).await })?;
-    let len = bytes.len() as u64;
-    let st = store.clone();
     let target_c = target.to_owned();
-    if mode == SinkWriteMode::ErrorIfExists {
-        crate::run_io(async move { st.write_if_not_exists(&target_c, bytes).await })?;
-    } else {
-        crate::run_io(async move { st.write_all(&target_c, bytes).await })?;
-    }
+    let len = file.bytes_written;
+    crate::run_io(async move {
+        st.publish_staged(&uri_c, &target_c, len, mode == SinkWriteMode::ErrorIfExists)
+            .await
+    })?;
     let st = store.clone();
     let uri_c = uri.to_owned();
     if let Err(error) =

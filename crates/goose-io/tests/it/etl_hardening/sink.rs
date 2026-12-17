@@ -395,3 +395,44 @@ fn test_iceberg_v2_partition_bounds_pruning_and_pos_deletes() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn partition_writers_evict_and_reopen_without_losing_rows() {
+    let dir = TestDir::new("partition_eviction");
+    let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+    let values: Vec<_> = (0..1000).map(ScalarValue::Int64).collect();
+    let batch = RowVector::new(
+        Arc::new(schema.clone()),
+        vec![Vector::from_scalars(&DataType::Int64, &values).unwrap()],
+    )
+    .unwrap();
+    for format in [SinkFormat::Csv, SinkFormat::Parquet] {
+        let target = dir.join(format!("{format:?}"));
+        let stage = staging_dir_for(&target, &new_run_id());
+        let mut config = SinkConfig::new(&target);
+        config.partition_by = vec!["id".into()];
+        config.format = format;
+        let mut writer = DriverSinkWriter::new(config, schema.clone(), &stage, 0, 0).unwrap();
+        writer.write_batch(&batch).unwrap();
+        writer.write_batch(&batch.slice(0, 1)).unwrap();
+        let outcome = writer.finish().unwrap();
+        assert_eq!(outcome.rows_written, 1001);
+        assert_eq!(outcome.staged_files.len(), 1001);
+        let names: std::collections::HashSet<_> = outcome
+            .staged_files
+            .iter()
+            .map(|file| {
+                std::path::Path::new(&file.relative_path)
+                    .file_name()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(names.len(), 1001);
+        assert!(
+            outcome
+                .staged_files
+                .iter()
+                .all(|f| f.rows_written == 1 && f.staged_path.is_file())
+        );
+    }
+}
