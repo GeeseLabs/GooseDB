@@ -484,24 +484,25 @@ const streetStickers = computed(() => [
   <div class="v2-home">
     <!-- Band 1: Iconic Chiaroscuro Angular Chief Systems Goose Hero -->
     <section class="v2-hero" aria-labelledby="home-heading">
-      <div class="v2-hero-photo" aria-hidden="true">
-        <img
-          :src="withBase('/brand/hero-chiaroscuro-light.webp')"
-          class="v2-hero-img light-only"
-          width="1344"
-          height="756"
-          alt=""
-        />
-        <img
-          :src="withBase('/brand/hero-chiaroscuro-dark.webp')"
-          class="v2-hero-img v2-hero-img-dark dark-only"
-          width="1024"
-          height="1024"
-          alt=""
-        />
-      </div>
+      <div class="v2-hero-main">
+        <div class="v2-hero-photo" aria-hidden="true">
+          <img
+            :src="withBase('/brand/hero-chiaroscuro-light.webp')"
+            class="v2-hero-img light-only"
+            width="1344"
+            height="756"
+            alt=""
+          />
+          <img
+            :src="withBase('/brand/hero-chiaroscuro-dark.webp')"
+            class="v2-hero-img v2-hero-img-dark dark-only"
+            width="1024"
+            height="1024"
+            alt=""
+          />
+        </div>
 
-      <div class="v2-hero-stage">
+        <div class="v2-hero-stage">
         <div class="v2-hero-copy">
           <span class="v2-kicker">
             <span class="v2-kicker-dot" aria-hidden="true" />
@@ -549,6 +550,7 @@ const streetStickers = computed(() => [
               <span class="v2-pip-state">{{ pipCopied ? (isZh ? '已复制' : 'Copied') : (isZh ? '复制' : 'Copy') }}</span>
             </button>
           </div>
+        </div>
         </div>
       </div>
 
@@ -907,12 +909,14 @@ const streetStickers = computed(() => [
   overflow: hidden;
 }
 
+.v2-hero-main {
+  position: relative;
+  overflow: hidden;
+}
+
 .v2-hero-photo {
   position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  bottom: 88px;
+  inset: 0;
   max-width: 1320px;
   margin: 0 auto;
   z-index: 0;
@@ -931,12 +935,16 @@ const streetStickers = computed(() => [
   object-fit: contain;
   object-position: right bottom;
   display: block;
+  -webkit-mask-image: linear-gradient(90deg, transparent 0%, #000 18%, #000 94%, transparent 100%);
+  mask-image: linear-gradient(90deg, transparent 0%, #000 18%, #000 94%, transparent 100%);
 }
 
 .v2-hero-img-dark {
   object-fit: contain;
   object-position: right bottom;
   background: #0C0D0F;
+  -webkit-mask-image: linear-gradient(90deg, transparent 0%, #000 10%, #000 94%, transparent 100%);
+  mask-image: linear-gradient(90deg, transparent 0%, #000 10%, #000 94%, transparent 100%);
 }
 
 .v2-hero-photo::after {
@@ -1935,65 +1943,50 @@ const streetStickers = computed(() => [
   color: var(--ink);
 }
 
-/* Responsive */
+/* Responsive: Unfolded Foldables & Tablets (720px–960px) keep 2-col side-by-side Hero */
 @media (max-width: 960px) {
-  .v2-hero-photo {
-    position: relative;
-    inset: auto;
-    max-width: none;
-    margin: 0;
-    height: 268px;
-    width: 100%;
+  .v2-hero-stage {
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+    min-height: clamp(340px, 50vh, 440px);
   }
-  .v2-hero-img.light-only {
-    left: 50%;
-    right: auto;
-    top: 0;
-    bottom: 0;
-    width: auto;
-    max-width: none;
-    max-height: none;
-    height: 100%;
-    object-fit: initial;
-    transform: translateX(-73%);
+  .v2-hero-copy {
+    padding: 26px 0 30px;
   }
-  .v2-hero-img-dark {
-    left: 0;
-    right: 0;
-    width: 100%;
-    height: 100%;
-    max-height: none;
-    object-fit: contain;
-    object-position: center bottom;
+  .v2-hero-h1 {
+    margin: 12px 0 12px;
+    font-size: clamp(36px, 5.2vw, 54px);
+  }
+  .v2-hero-sub {
+    margin: 0 0 20px;
+    font-size: 15.5px;
+    max-width: 36ch;
+  }
+  .v2-hero-note {
+    margin-top: 14px;
+  }
+  .v2-hero-img {
+    right: clamp(-14px, 1vw, 18px);
+    max-height: 410px;
   }
   .v2-hero-photo::after {
     background: linear-gradient(
-      0deg,
+      90deg,
       var(--hero-fade) 0%,
-      color-mix(in srgb, var(--hero-fade) 72%, transparent) 16%,
-      transparent 40%
+      color-mix(in srgb, var(--hero-fade) 96%, transparent) 46%,
+      color-mix(in srgb, var(--hero-fade) 20%, transparent) 62%,
+      transparent 74%
     );
   }
-  .v2-hero-stage {
-    grid-template-columns: minmax(0, 1fr);
-    min-height: 0;
+  .v2-pillar {
+    padding: 14px 16px;
   }
-  .v2-hero-copy {
-    padding: 16px 0 28px;
-    max-width: 100%;
-  }
-  .v2-pillars-grid,
+  .v2-pillar:first-child { padding-left: 0; }
+  .v2-pillar:last-child { padding-right: 0; }
   .v2-arch-body,
   .v2-bench-body,
   .flock-telemetry-bar {
     grid-template-columns: minmax(0, 1fr);
   }
-  .v2-pillar {
-    border-right: 0;
-    border-bottom: 1px solid var(--border);
-    padding: 14px 0;
-  }
-  .v2-pillar:last-child { border-bottom: 0; }
   .v2-arch-diagram,
   .v2-bench-story {
     border-right: 0;
@@ -2024,6 +2017,71 @@ const streetStickers = computed(() => [
   .flock-layer-chief.is-active, .flock-layer-chief:hover { transform: translateX(-50%) translateY(-6px) scale(1.03); }
   .flock-layer-w3.is-active, .flock-layer-w3:hover { transform: translateX(22%) translateY(-6px) scale(1.03); }
   .flock-layer-w4.is-active, .flock-layer-w4:hover { transform: translateX(100%) translateY(-6px) scale(1.03); }
+}
+
+/* Portrait Phones & Folded Outer Screens (<= 719px): centered portrait stacked Hero */
+@media (max-width: 719px) {
+  .v2-hero-photo {
+    position: relative;
+    inset: auto;
+    max-width: none;
+    margin: 0;
+    height: 242px;
+    width: 100%;
+  }
+  .v2-hero-img.light-only {
+    left: 50%;
+    right: auto;
+    top: 0;
+    bottom: 0;
+    width: auto;
+    max-width: none;
+    max-height: none;
+    height: 100%;
+    object-fit: initial;
+    transform: translateX(-73%);
+    -webkit-mask-image: linear-gradient(90deg, transparent 0%, #000 10%, #000 90%, transparent 100%);
+    mask-image: linear-gradient(90deg, transparent 0%, #000 10%, #000 90%, transparent 100%);
+  }
+  .v2-hero-img-dark {
+    left: 0;
+    right: 0;
+    width: 100%;
+    height: 100%;
+    max-height: none;
+    object-fit: contain;
+    object-position: center bottom;
+    -webkit-mask-image: none;
+    mask-image: none;
+  }
+  .v2-hero-photo::after {
+    background: linear-gradient(
+      0deg,
+      var(--hero-fade) 0%,
+      color-mix(in srgb, var(--hero-fade) 72%, transparent) 16%,
+      transparent 40%
+    );
+  }
+  .v2-hero-stage {
+    grid-template-columns: minmax(0, 1fr);
+    min-height: 0;
+  }
+  .v2-hero-copy {
+    padding: 12px 0 26px;
+    max-width: 100%;
+  }
+  .v2-hero-sub {
+    max-width: 44ch;
+  }
+  .v2-pillars-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .v2-pillar {
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+    padding: 14px 0;
+  }
+  .v2-pillar:last-child { border-bottom: 0; }
 }
 
 @media (max-width: 640px) {
