@@ -1497,13 +1497,14 @@ dialog#auth-dialog::backdrop {
   position: relative;
   padding-inline: 8px 29px;
 }
-.result-grid :is(thead th:not(.row-num-col), td)[data-pinned] {
+.result-grid thead th[data-pinned], .result-grid td[data-pinned] {
   position: sticky;
   left: 64px;
   z-index: 1;
   background: var(--surface-subtle);
   border-right-color: var(--border);
 }
+.result-grid thead th:is(.row-num-col, [data-pinned]) { z-index: 2; }
 .result-grid td[data-pinned][data-selected] {
   background: linear-gradient(var(--accent-soft), var(--accent-soft)), var(--surface);
 }
