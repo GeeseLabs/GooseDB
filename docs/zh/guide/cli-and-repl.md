@@ -32,7 +32,7 @@ goose workspace check                  # CI 离线校验 Goosefile
 
 ### 远程后台作业（`--detach` 与 `goose job`）
 
-连接远程 Coordinator 时，`goose sql --detach` 会在服务端接收语句后立即向 `stdout` 输出数值型作业 ID 并退出，随后可在任意终端通过 `goose job` 追踪状态或拉取结果：
+连接远程 Coordinator 时，`goose sql --detach` 会在服务端接收语句后立即向 `stdout` 输出作业引用并退出，随后可在任意终端通过 `goose job` 追踪状态或拉取结果：
 
 ```sh
 export GOOSE_ENDPOINT=http://127.0.0.1:8080
@@ -41,6 +41,15 @@ export GOOSE_TOKEN=goose-dev-token
 job_id=$(goose sql --detach "CALL tpch(6)")
 goose job wait "$job_id"
 goose job result "$job_id" --format jsonl
+```
+
+通过命名连接或 Flock 提交时，`--detach` 输出 `<connection>:<job_id>`，后续命令无需再传连接参数。`@last` 指最近一次提交，`--tag` 为提交命名。用 `goose job sql` 在 Coordinator 上二次查询保留结果，或用 `job('<ref>')` 读取本地缓存的 `.goose` 副本并与本地数据关联：
+
+```sh
+goose sql --flock analytics --detach --tag daily "SELECT region, sum(amount) AS total FROM sales GROUP BY 1"
+goose job wait @daily
+goose job sql @daily "SELECT count(*) FROM prior"
+goose sql -c "SELECT * FROM job('@daily') JOIN targets USING (region)"
 ```
 
 ## 管道输入、输出格式与退出码

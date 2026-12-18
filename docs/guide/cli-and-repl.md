@@ -88,6 +88,15 @@ goose job wait "$id"
 goose job result "$id" --format jsonl > result.jsonl
 ```
 
+Through a named connection or Flock, `--detach` prints `<connection>:<job_id>`, so later commands need no connection flags. `@last` names the latest submission and `--tag` gives one a name. Query the retained result on the coordinator with `goose job sql`, or join it with local data through `job('<ref>')`, which reads a cached `.goose` copy:
+
+```sh
+goose sql --flock analytics --detach --tag daily "SELECT region, sum(amount) AS total FROM sales GROUP BY 1"
+goose job wait @daily
+goose job sql @daily "SELECT count(*) FROM prior"
+goose sql -c "SELECT * FROM job('@daily') JOIN targets USING (region)"
+```
+
 ## Resource Flags, `--cache-dir` Scopes & Config Files
 
 Pass `--threads`, `--memory-limit`, `--scratch-dir`, and `--cache-dir` on any local command. When `--cache-dir <DIR>` (or `--scratch-dir`) is enabled, GooseDB isolates cache files inside `<DIR>/<scope>` — defaulting to `<DIR>/sql` for `goose sql`, `<DIR>/coordinator` for `goose serve`, and `<DIR>/workers/<blake3>` for `goose worker` — so co-located processes never contend on cache locks.

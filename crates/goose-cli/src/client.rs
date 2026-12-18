@@ -434,6 +434,18 @@ impl Remote {
         inputs: &std::collections::BTreeMap<String, String>,
         coordinator_id: Option<&str>,
     ) -> exn::Result<JobRef, CliError> {
+        self.submit_detached(sql, inputs, coordinator_id)
+            .await
+            .map(|(reference, _)| reference)
+    }
+
+    /// Submits without waiting and also returns the durable state ID when the server reports one.
+    pub(crate) async fn submit_detached(
+        &self,
+        sql: &str,
+        inputs: &std::collections::BTreeMap<String, String>,
+        coordinator_id: Option<&str>,
+    ) -> exn::Result<(JobRef, Option<String>), CliError> {
         let mut body = json!({"sql": sql, "workspace": self.workspace, "wait_ms": 0});
         if !inputs.is_empty() {
             body["inputs"] = json!(inputs);
@@ -441,7 +453,7 @@ impl Remote {
         let record = self
             .call_on(Method::POST, "/api/v1/jobs", Some(&body), coordinator_id)
             .await?;
-        Ok(JobRef {
+        let reference = JobRef {
             id: record["job_id"]
                 .as_str()
                 .filter(|id| goose_control::jobs::is_valid_job_id(id))
@@ -451,7 +463,44 @@ impl Remote {
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
-        })
+        };
+        let state = record["state_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        Ok((reference, state))
+    }
+
+    /// Waits for a job and reads its whole retained result, refusing streams over `max_bytes`.
+    pub(crate) async fn download(
+        &self,
+        reference: &JobRef,
+        max_bytes: u64,
+    ) -> exn::Result<(Value, goose_ir::Schema, Vec<goose_vector::RowVector>), CliError> {
+        let record = self.wait(reference, false).await?;
+        let coordinator = reference
+            .coordinator
+            .as_deref()
+            .or_else(|| record["coordinator_id"].as_str().filter(|s| !s.is_empty()));
+        let mut response = self.fetch_results(reference, None, coordinator).await?;
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| CliError::transport(e.without_url().to_string()))?
+        {
+            if body.len() as u64 + chunk.len() as u64 > max_bytes {
+                exn::bail!(CliError::invalid_arg(format!(
+                    "Job result exceeds the local cache budget of {max_bytes} bytes. Aggregate or add LIMIT on the coordinator, or raise --cache-disk."
+                )));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        // The body is already bounded by the cache budget; decode it in place.
+        let (schema, batches) =
+            goose_io::arrow_ipc::decode_batches_from_arrow_ipc(io::Cursor::new(body))
+                .map_err(CliError::from_io)?;
+        Ok((record, schema, batches))
     }
 
     pub(crate) async fn query_timed_with_inputs(

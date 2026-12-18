@@ -368,6 +368,8 @@ pub(super) fn anchor(
         if let Value::String(s) = value
             && !s.trim().is_empty()
             && !(uri && s.contains("://"))
+            // `job:<ref>` names a retained job result that the CLI resolves, not a path.
+            && !(uri && s.starts_with("job:"))
             && Path::new(s).is_relative()
         {
             // Check relative parent traversal before joining onto a canonicalized directory

@@ -600,6 +600,9 @@ pub struct JobArgs {
     /// Include full query plans and execution profiles in job JSON output
     #[arg(short = 'v', long, global = true, help_heading = "Output")]
     pub verbose: bool,
+    /// Select the most recent detached job recorded with `goose sql --detach --tag NAME`
+    #[arg(long, global = true, value_name = "NAME", help_heading = "Connection")]
+    pub tag: Option<String>,
     #[command(subcommand)]
     pub operation: JobCommand,
 }
@@ -612,10 +615,10 @@ impl std::fmt::Debug for JobArgs {
     }
 }
 
-fn parse_job_id(id: &str) -> Result<String, &'static str> {
-    goose_control::jobs::is_valid_job_id(id)
-        .then(|| id.to_owned())
-        .ok_or("Expected a valid job ID")
+fn parse_job_reference(raw: &str) -> Result<String, String> {
+    crate::job_ref::JobSpec::parse(raw)
+        .map(|_| raw.trim().to_owned())
+        .map_err(|_| "Expected a job ID, <connection>:<job_id>, @last or @<tag>".to_owned())
 }
 
 #[derive(Debug, Subcommand)]
@@ -624,30 +627,35 @@ pub enum JobCommand {
     Ls,
     /// Print job metadata as JSON
     Show {
-        #[arg(value_parser = parse_job_id)]
-        id: String,
+        /// Job ID, <connection>:<job_id>, @last or @<tag>
+        #[arg(value_parser = parse_job_reference, value_name = "REF")]
+        reference: Option<String>,
     },
     /// Wait until the job finishes and print its status
     Wait {
-        #[arg(value_parser = parse_job_id)]
-        id: String,
+        /// Job ID, <connection>:<job_id>, @last or @<tag>
+        #[arg(value_parser = parse_job_reference, value_name = "REF")]
+        reference: Option<String>,
     },
     /// Request cancellation of a job
     Cancel {
-        #[arg(value_parser = parse_job_id)]
-        id: String,
+        /// Job ID, <connection>:<job_id>, @last or @<tag>
+        #[arg(value_parser = parse_job_reference, value_name = "REF")]
+        reference: Option<String>,
     },
     /// Wait for the result and write it in the selected format
     Result {
-        #[arg(value_parser = parse_job_id)]
-        id: String,
+        /// Job ID, <connection>:<job_id>, @last or @<tag>
+        #[arg(value_parser = parse_job_reference, value_name = "REF")]
+        reference: Option<String>,
         #[arg(long, value_enum)]
         format: Option<OutputFormat>,
     },
     /// Fetch a bounded page of a retained job result
     Preview {
-        #[arg(value_parser = parse_job_id)]
-        id: String,
+        /// Job ID, <connection>:<job_id>, @last or @<tag>
+        #[arg(value_parser = parse_job_reference, value_name = "REF")]
+        reference: Option<String>,
         /// Maximum rows to return (default 10)
         #[arg(long, default_value_t = 10)]
         limit: usize,
@@ -656,6 +664,28 @@ pub enum JobCommand {
         offset: usize,
         #[arg(long, value_enum)]
         format: Option<OutputFormat>,
+    },
+    /// Query a retained result on its coordinator, read as the table `prior`
+    Sql {
+        /// Job ID, <connection>:<job_id>, @last or @<tag>
+        #[arg(value_parser = parse_job_reference, value_name = "REF", required = true)]
+        reference: Option<String>,
+        /// Read-only SQL over the retained result
+        #[arg(value_name = "SQL", allow_hyphen_values = true)]
+        sql: String,
+        /// Table name bound to the retained result
+        #[arg(long, default_value = "prior", value_name = "NAME")]
+        alias: String,
+        #[arg(long, value_enum)]
+        format: Option<OutputFormat>,
+    },
+    /// Download a retained result into the local cache and print its path as JSON
+    Fetch {
+        /// Job ID, <connection>:<job_id>, @last or @<tag>
+        #[arg(value_parser = parse_job_reference, value_name = "REF")]
+        reference: Option<String>,
+        #[command(flatten)]
+        cache: ObjectCacheArgs,
     },
 }
 
@@ -791,6 +821,9 @@ pub struct SqlArgs {
     /// and exit.
     #[arg(long, conflicts_with_all=["explain", "profile", "export", "timing"])]
     pub detach: bool,
+    /// Remember a detached job under this name for `@NAME` and `goose job --tag NAME`
+    #[arg(long, requires = "detach", value_name = "NAME")]
+    pub tag: Option<String>,
     /// Bind a local file, scratch ID or retained remote job as a table (repeatable)
     #[arg(
         long = "input",

@@ -91,8 +91,9 @@ goose sql [WAREHOUSE] [SQL] [OPTIONS]
 | `--no-workspace` | — | — | `false` | Disable automatic local `Goosefile` discovery. |
 | `--command <SQL>` | `-c`, `<SQL>` | — | Interactive REPL | Execute SQL string and exit. |
 | `--file <FILE>` | `-f` | — | none | Execute SQL statements from `FILE` (`-f -` reads `stdin`). |
-| `--detach` | — | — | `false` | Submit a remote job and print its job ID (or `{job_id, coordinator_id}` with `--format json`) without waiting. |
-| `--input <ALIAS=FILE_OR_ID>` | — | — | none | Bind a file, local draft ID or remote job ID as a relation (repeatable). |
+| `--detach` | — | — | `false` | Submit a remote job and print its reference without waiting: `<connection>:<job_id>` through a named connection or Flock, otherwise the job ID. `--format json` prints `{job_id, coordinator_id, ref}`. |
+| `--tag <NAME>` | — | — | none | With `--detach`, remember the job as `@<NAME>`. |
+| `--input <ALIAS=FILE_OR_ID>` | — | — | none | Bind a file, local draft ID, remote job ID or job reference as a relation (repeatable). |
 | `--param <NAME=VALUE>` | — | — | none | Bind a named scalar across SQL statements (repeatable). |
 | `--coordinator-id <ID>` | — | — | none | Pin remote SQL submission and `--input` references to a specific coordinator instance (HTTP 409 on mismatch). |
 | `--format <FMT>` | — | — | `box` (TTY) / `table` | `box`, `table`, `markdown`, `agent`, `json`, `jsonl` (`ndjson`), `csv`, `tsv`, or `line`. |
@@ -193,11 +194,13 @@ goose profile export ./capture-dir --out report.html [--no-sql]
 | --- | --- | --- |
 | `goose config show` | Global config/connection flags + `goose sql` option overrides | Prints effective client settings and their resolved sources without reading token contents. |
 | `goose job ls` | `--endpoint`/`--connection`, `--token*`, `--verbose` | Prints compact caller job records from `/api/v1/jobs` as JSON (pass `-v`/`--verbose` for full query plans and profiles). |
-| `goose job show <ID>` | `<ID>` (`u64`), `--coordinator-id`, `--verbose`, auth flags | Prints the compact JSON job record and progress counters for `<ID>` (pass `-v`/`--verbose` for full plans and profiles). |
-| `goose job wait <ID>` | `<ID>` (`u64`), `--coordinator-id`, `--verbose`, auth flags | Long-polls until `<ID>` finishes and prints the compact job summary; exits non-zero if `FAILED` or `CANCELLED`. |
-| `goose job cancel <ID>` | `<ID>` (`u64`), `--coordinator-id`, `--verbose`, auth flags | Sends `DELETE /api/v1/jobs/<ID>` and prints the updated JSON record. |
-| `goose job result <ID>` | `--format <FMT>`, `--coordinator-id`, auth flags | Streams and formats results for a `SUCCEEDED` job (`box`, `csv`, `jsonl`, etc.). |
-| `goose job preview <ID>` | `--limit <N>`, `--offset <N>`, `--format <FMT>`, `--coordinator-id` | Fetches a bounded page of a retained job result without downloading the full table (`--format json` includes `offset`, `limit`, `returned_rows`, `total_job_rows`, and `has_more`). |
+| `goose job show <REF>` | `<REF>` or `--tag`, `--coordinator-id`, `--verbose`, auth flags | Prints the compact JSON job record and progress counters (pass `-v`/`--verbose` for full plans and profiles). |
+| `goose job wait <REF>` | `<REF>` or `--tag`, `--coordinator-id`, `--verbose`, auth flags | Long-polls until the job finishes and prints the compact job summary; exits non-zero if `FAILED` or `CANCELLED`. |
+| `goose job cancel <REF>` | `<REF>` or `--tag`, `--coordinator-id`, `--verbose`, auth flags | Sends `DELETE /api/v1/jobs/<ID>` and prints the updated JSON record. |
+| `goose job result <REF>` | `<REF>` or `--tag`, `--format <FMT>`, `--coordinator-id`, auth flags | Streams and formats results for a `SUCCEEDED` job (`box`, `csv`, `jsonl`, etc.). |
+| `goose job preview <REF>` | `--limit <N>`, `--offset <N>`, `--format <FMT>`, `--coordinator-id` | Fetches a bounded page of a retained job result without downloading the full table (`--format json` includes `offset`, `limit`, `returned_rows`, `total_job_rows`, and `has_more`). |
+| `goose job sql <REF> <SQL>` | `--alias <NAME>` (default `prior`), `--format <FMT>`, `--coordinator-id` | Runs a read query on the job's coordinator with the retained result bound as `prior`. |
+| `goose job fetch <REF>` | `--cache-dir`, `--cache-disk`, `--coordinator-id` | Downloads the retained result into `<cache_dir>/jobs/<state_id>/<job_id>.goose` and prints `{job_id, ref, path, cached}`. Results larger than `--cache-disk` are refused. |
 | `goose flock profiles` | `--profile`, `--threads`, `--memory-limit`, `--min-workers`, `--max-workers`, `--json`/`--format json` | Lists recommended physical Flock profiles and checks local host capacity without starting compute. |
 | `goose flock up <NAME>` | `--profile`, `--threads`, `--memory-limit`, `--min-workers`, `--max-workers`, `--idle-secs <S>`, `-w <FILE>`, `--json`/`--format json` | Starts a detached shared local Flock in the background (state under `$GOOSE_FLOCK_DIR` or `$XDG_CACHE_HOME/goose/flocks`, auto-exits on idle unless `--idle-secs 0`) that any CLI, Goosefile, or `pygoose.connect(flock=...)` session can join. |
 | `goose flock ls` | `--json`/`--format json` | Lists running shared local Flocks. |
@@ -209,6 +212,28 @@ goose profile export ./capture-dir --out report.html [--no-sql]
 | `goose workspace save [FILE]` | `-w SOURCE`, `--profile NAME`, `-c DECLARATIONS` | Export to a new file (default `Goosefile.toml`). |
 | `goose workspace diff OLD NEW` | `--profile NAME` | Lists changed resources. |
 | `goose workspace schema` | — | Prints JSON Schema. |
+
+### Job references and the local result cache
+
+Every `goose job` command that targets one job accepts a reference instead of a job ID:
+
+| Reference | Meaning |
+| --- | --- |
+| `job_…` | A job ID on the selected connection. |
+| `<connection>:<job_id>` | A job submitted through a named connection or Flock. The command connects there without `--connection`. |
+| `@last` | The most recent `goose sql --detach` submission on this machine. |
+| `@<tag>` or `--tag <tag>` | The most recent submission recorded with `--tag <tag>`. |
+
+`goose sql --detach` appends `{job_id, compute, tag, coordinator_id, state_id}` to `recent_jobs.jsonl` next to the Flock registry (`$GOOSE_FLOCK_DIR/../recent_jobs.jsonl`, default `~/.cache/goose/recent_jobs.jsonl`). The history keeps the latest 1,000 submissions and never stores SQL or credentials.
+
+Non-interactive local SQL (`-c`, `-f` or positional SQL) reads a retained result through the `job('<ref>')` table function, a `--input ALIAS=<ref>` binding or a Goosefile table with `uri = "job:<ref>"`. The client stores each result once as a read-only `.goose` file under `<cache_dir>/jobs/<state_id>/<job_id>.goose` (falling back to the coordinator ID on servers that do not report a state ID) and evicts least recently used files beyond `--cache-disk`. A cached result stays readable after the coordinator stops or its results expire.
+
+```sh
+goose sql --flock analytics --detach --tag daily "SELECT region, sum(amount) AS total FROM sales GROUP BY 1"
+goose job wait @daily
+goose job sql @daily "SELECT count(*) FROM prior"
+goose sql -c "SELECT * FROM job('@daily') JOIN targets USING (region)"
+```
 
 ## `goose.toml` Configuration & Precedence
 

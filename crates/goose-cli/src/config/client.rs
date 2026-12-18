@@ -58,6 +58,8 @@ pub struct ClientSettings {
     pub scratch: Option<PathBuf>,
     pub cache: goose_io::CacheSettings,
     pub connection_label: String,
+    /// Named connection or Flock selected for remote execution, if any.
+    pub connection: Option<String>,
     pub editor: crate::repl::EditorSettings,
     pub timing: bool,
     endpoint: Option<String>,
@@ -491,6 +493,7 @@ impl ClientSettings {
             scratch,
             cache,
             connection_label,
+            connection: named.as_ref().map(|name| name.value.clone()),
             editor,
             timing,
             endpoint: endpoint.map(|v| v.value),

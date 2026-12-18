@@ -54,6 +54,16 @@ pub mod entry {
 pub mod error {
     pub use crate::error::CliError;
 }
+pub mod job_ref {
+    pub use crate::job_ref::JobSpec;
+    pub use crate::job_ref::RecentJob;
+    pub use crate::job_ref::ResultCache;
+    pub use crate::job_ref::job_function_calls;
+    pub use crate::job_ref::load;
+    pub use crate::job_ref::record;
+    pub use crate::job_ref::resolve;
+    pub use crate::job_ref::tag_name;
+}
 pub mod flock {
     pub use crate::flock::LocalWorkers;
     pub mod profile {
