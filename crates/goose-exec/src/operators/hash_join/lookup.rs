@@ -42,9 +42,17 @@ use crate::pool::MorselThreadPool;
 /// Default upper cap on direct-mapped integer bucket table bytes when query memory is unbounded.
 pub const DEFAULT_MAX_DIRECT_BYTES: usize = 256 * 1024 * 1024;
 
+pub(crate) struct IntBitsetView<'a> {
+    pub(crate) min: i64,
+    pub(crate) span: u64,
+    pub(crate) words: &'a Arc<Vec<u64>>,
+    pub(crate) null_matches: bool,
+}
+
 pub enum Storage {
     All,
     Empty,
+    NullOnly,
     Direct {
         min: i64,
         max: i64,
@@ -55,6 +63,7 @@ pub enum Storage {
         max: i64,
         dt: DataType,
         words: Arc<Vec<u64>>,
+        null_matches: bool,
     },
     DomainU64 {
         values: Vec<u64>,
@@ -73,7 +82,11 @@ impl Storage {
             Self::DomainU64 { values, .. } => hash_u64(values[row]) as usize & (slots - 1),
             Self::DomainU128 { values, .. } => hash_wide(values[row]) as usize & (slots - 1),
             Self::Generic(hashes) => hashes[row] as usize & (slots - 1),
-            Self::All | Self::Empty | Self::Direct { .. } | Self::IntBitset { .. } => {
+            Self::All
+            | Self::Empty
+            | Self::NullOnly
+            | Self::Direct { .. }
+            | Self::IntBitset { .. } => {
                 unreachable!()
             }
         }
@@ -420,6 +433,25 @@ impl Lookup {
             });
         }
         let workers = MorselThreadPool::effective_workers(rows, 8, drivers);
+        // When a build key column contains zero NULLs, `IS NOT DISTINCT FROM` can never
+        // match a NULL probe key and has identical join semantics to `=`, unlocking integer
+        // bitset, direct, and packed lookup fast paths.
+        let effective_null_eq: Vec<bool> = if null_equals_null.iter().any(|&flag| flag) {
+            null_equals_null
+                .iter()
+                .enumerate()
+                .map(|(i, &flag)| {
+                    flag && keys[i].nulls().is_some_and(|bits| bits.count_ones() < rows)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let null_equals_null = if effective_null_eq.iter().any(|&flag| flag) {
+            effective_null_eq.as_slice()
+        } else {
+            &[]
+        };
         let all_int = !null_equals_null.iter().any(|&flag| flag)
             && keys.iter().all(|v| width(&v.data_type()).is_some());
         let valid = validity(&keys, null_equals_null);
@@ -489,6 +521,7 @@ impl Lookup {
                         keys[0].data_type(),
                         Arc::new(words),
                         rows,
+                        false,
                     ));
                 }
             }
@@ -720,6 +753,7 @@ impl Lookup {
                                 )
                         })
                 }
+                Storage::NullOnly => len == 1,
                 Storage::All | Storage::Empty => false,
             }
     }
@@ -733,7 +767,7 @@ impl Lookup {
             return false;
         }
         let safe = match &self.storage {
-            Storage::Empty | Storage::IntBitset { .. } => true,
+            Storage::Empty | Storage::NullOnly | Storage::IntBitset { .. } => true,
             Storage::All | Storage::Generic(_) => false,
             Storage::Direct { .. } | Storage::DomainU64 { .. } | Storage::DomainU128 { .. } => {
                 self.probe_types_compatible(probe_types.len(), |i| probe_types[i].clone())
@@ -755,27 +789,47 @@ impl Lookup {
         self.null_equals_null.get(idx) == Some(&true)
     }
 
+    pub(crate) fn rows(&self) -> usize {
+        self.rows
+    }
+
     pub(crate) fn from_int_bitset(
         min: i64,
         max: i64,
         dt: DataType,
         words: Arc<Vec<u64>>,
         rows: usize,
+        null_matches: bool,
     ) -> Self {
         Self {
             keys: Vec::new(),
             key_types: vec![dt.clone()],
-            null_equals_null: Vec::new(),
+            null_equals_null: if null_matches { vec![true] } else { Vec::new() },
             storage: Storage::IntBitset {
                 min,
                 max,
                 dt,
                 words,
+                null_matches,
             },
             buckets: Vec::new(),
             next: Vec::new(),
             rows,
             matchable_rows: 0,
+            unique_single_int: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn null_only_existence(dt: DataType, rows: usize) -> Self {
+        Self {
+            keys: Vec::new(),
+            key_types: vec![dt],
+            null_equals_null: vec![true],
+            storage: Storage::NullOnly,
+            buckets: Vec::new(),
+            next: Vec::new(),
+            rows,
+            matchable_rows: rows,
             unique_single_int: OnceLock::new(),
         }
     }
@@ -798,6 +852,10 @@ impl Lookup {
         matches!(self.storage, Storage::Empty)
     }
 
+    pub fn is_null_only(&self) -> bool {
+        matches!(self.storage, Storage::NullOnly)
+    }
+
     pub fn int_bitset_info(&self) -> Option<(i64, u64, &[u64], DataType)> {
         match &self.storage {
             Storage::IntBitset {
@@ -805,7 +863,36 @@ impl Lookup {
                 max,
                 dt,
                 words,
+                ..
             } => Some((*min, min.abs_diff(*max), words.as_slice(), dt.clone())),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn int_bitset_null_matches(&self) -> bool {
+        matches!(
+            self.storage,
+            Storage::IntBitset {
+                null_matches: true,
+                ..
+            }
+        )
+    }
+
+    pub(crate) fn int_bitset_words(&self) -> Option<IntBitsetView<'_>> {
+        match &self.storage {
+            Storage::IntBitset {
+                min,
+                max,
+                words,
+                null_matches,
+                ..
+            } => Some(IntBitsetView {
+                min: *min,
+                span: min.abs_diff(*max),
+                words,
+                null_matches: *null_matches,
+            }),
             _ => None,
         }
     }
@@ -817,6 +904,7 @@ impl Lookup {
                 max,
                 dt,
                 words,
+                null_matches: false,
             } => Some((*min, *max, dt, words)),
             _ => None,
         }
@@ -952,7 +1040,7 @@ impl Lookup {
             key.visit_allocations(&mut visit);
         }
         let storage_bytes = match &self.storage {
-            Storage::All | Storage::Empty | Storage::Direct { .. } => 0,
+            Storage::All | Storage::Empty | Storage::NullOnly | Storage::Direct { .. } => 0,
             Storage::IntBitset { words, .. } => {
                 words.capacity().saturating_mul(std::mem::size_of::<u64>())
             }
@@ -1000,7 +1088,7 @@ impl Lookup {
             compatible = true;
         } else if compatible {
             match &self.storage {
-                Storage::All | Storage::Empty => {}
+                Storage::All | Storage::Empty | Storage::NullOnly => {}
                 Storage::Direct { .. }
                 | Storage::IntBitset { .. }
                 | Storage::DomainU64 {
@@ -1061,6 +1149,37 @@ impl Probe<'_> {
         if matches!(index.storage, Storage::Empty) {
             return;
         }
+        if matches!(index.storage, Storage::NullOnly) {
+            if self.keys[0].is_null(row) {
+                let _ = visit(0);
+            }
+            return;
+        }
+        if let Storage::IntBitset {
+            min,
+            max,
+            words,
+            null_matches,
+            ..
+        } = &index.storage
+        {
+            if self.keys[0].is_null(row) {
+                if *null_matches {
+                    let _ = visit(0);
+                }
+                return;
+            }
+            if self.valid.as_ref().is_some_and(|v| !v.is_set(row)) {
+                return;
+            }
+            let offset = self.narrow[row].wrapping_sub(*min as u64);
+            if offset <= min.abs_diff(*max)
+                && (words[(offset >> 6) as usize] & (1u64 << (offset & 63))) != 0
+            {
+                let _ = visit(0);
+            }
+            return;
+        }
         if self.valid.as_ref().is_some_and(|v| !v.is_set(row)) {
             return;
         }
@@ -1110,17 +1229,8 @@ impl Probe<'_> {
                 }
             }};
         }
-        if let Storage::IntBitset {
-            min, max, words, ..
-        } = &index.storage
-        {
-            let offset = self.narrow[row].wrapping_sub(*min as u64);
-            if offset <= min.abs_diff(*max)
-                && (words[(offset >> 6) as usize] & (1u64 << (offset & 63))) != 0
-            {
-                let _ = visit(0);
-            }
-            return;
+        if let Storage::IntBitset { .. } = &index.storage {
+            unreachable!("handled before generic lookup")
         }
         let mask = index.buckets.len() - 1;
         match &index.storage {
@@ -1149,7 +1259,9 @@ impl Probe<'_> {
                 let h = self.narrow[row];
                 chain!(h as usize & mask, |br: usize| hashes[br] == h && equal(br));
             }
-            Storage::All | Storage::Empty | Storage::IntBitset { .. } => unreachable!(),
+            Storage::All | Storage::Empty | Storage::NullOnly | Storage::IntBitset { .. } => {
+                unreachable!()
+            }
         }
     }
     pub fn contains(&self, row: usize) -> bool {
