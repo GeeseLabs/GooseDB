@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod common;
+mod cross_join_fanout;
 mod distributed_and_exchange;
 mod eager;
 mod filter_sample;

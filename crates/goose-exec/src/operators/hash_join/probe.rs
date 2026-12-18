@@ -695,11 +695,6 @@ impl HashJoinTable {
         Ok(out)
     }
 
-    #[inline]
-    fn probe_now() -> Instant {
-        Instant::now()
-    }
-
     pub fn probe_with_scratch(
         &self,
         probe_batch: &RowVector,
@@ -707,7 +702,7 @@ impl HashJoinTable {
         scratch: &mut JoinProbeScratch,
         emit_batch: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
     ) -> exn::Result<(), ExecError> {
-        let t0 = Self::probe_now();
+        let t0 = Instant::now();
         let active_in = probe_batch.active_rows();
         self.metrics.add_rows_in(active_in as u64);
         self.metrics.add_batches_in(1);
@@ -1204,7 +1199,7 @@ impl HashJoinTable {
         pair_range: std::ops::Range<usize>,
         emit_batch: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
     ) -> exn::Result<(), ExecError> {
-        let t0 = Self::probe_now();
+        let t0 = Instant::now();
         debug_assert!(compact_probe.selection.is_none());
         self.probe_cross_pairs(compact_probe, spec, pair_range, t0, emit_batch)
     }
@@ -1222,14 +1217,8 @@ impl HashJoinTable {
             self.metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
             return Ok(());
         }
-        if let Some(total_pairs) = probe_rows.checked_mul(bn) {
-            return self.probe_cross_pairs(compact_probe, spec, 0..total_pairs, t0, emit_batch);
-        }
-        // Fallback when `probe_rows * bn` overflows `usize`.
-        let mut emitter = ProbeEmitter::new(self, compact_probe, spec, emit_batch);
-        self.probe_cross_unbounded(compact_probe, spec, &mut emitter)?;
-        emitter.finish_wall(t0);
-        Ok(())
+        // Both counts are below `u32::MAX`, so their product fits in a 64-bit `usize`.
+        self.probe_cross_pairs(compact_probe, spec, 0..probe_rows * bn, t0, emit_batch)
     }
 
     fn probe_cross_pairs(
@@ -1343,86 +1332,6 @@ impl HashJoinTable {
             emitter.flush(&mut out_p, &mut out_b, false)?;
         }
         emitter.finish_wall(t0);
-        Ok(())
-    }
-
-    fn probe_cross_unbounded<F: FnMut(RowVector) -> exn::Result<(), ExecError>>(
-        &self,
-        compact_probe: &RowVector,
-        spec: &ProbeSpec<'_>,
-        emitter: &mut ProbeEmitter<'_, F>,
-    ) -> exn::Result<(), ExecError> {
-        let chunk_limit = spec.batch_size.max(1);
-        let probe_rows = compact_probe.num_rows;
-        let bn = self.build_batch.num_rows;
-        let mut out_p = Vec::with_capacity(chunk_limit);
-        let mut out_b = Vec::with_capacity(chunk_limit);
-        if let Some(flt) = spec.residual_filter {
-            let (candidate_schema, inputs) =
-                residual_inputs(flt, &compact_probe.schema, &self.build_batch.schema);
-            let candidate_schema = Arc::new(candidate_schema);
-            let cand_assemble = AssembleSpec {
-                probe_is_identity: false,
-                build_schema: &self.build_batch.schema,
-                output_schema: &candidate_schema,
-                left_only: false,
-                can_have_null_build: false,
-                output_projection: Some(&inputs),
-                right_col_map: None,
-            };
-            let mut cand_p = Vec::with_capacity(chunk_limit);
-            let mut cand_b = Vec::with_capacity(chunk_limit);
-            let mut eval_candidates = |cp: &mut Vec<u32>,
-                                       cb: &mut Vec<u32>,
-                                       out_p: &mut Vec<u32>,
-                                       out_b: &mut Vec<u32>|
-             -> exn::Result<(), ExecError> {
-                if cp.is_empty() {
-                    return Ok(());
-                }
-                let cand_batch =
-                    assemble_join_batch(compact_probe, &self.build_batch, cp, cb, &cand_assemble)?;
-                let (sel, _filter_charge) = self.eval_residual(flt, &cand_batch)?;
-                for i in sel.iter_selected() {
-                    out_p.push(cp[i]);
-                    out_b.push(cb[i]);
-                    if out_p.len() >= chunk_limit {
-                        emitter.flush(out_p, out_b, false)?;
-                    }
-                }
-                cp.clear();
-                cb.clear();
-                Ok(())
-            };
-            for pr in 0..probe_rows as u32 {
-                let mut b = 0;
-                while b < bn {
-                    let step = (bn - b).min(chunk_limit - cand_p.len());
-                    cand_p.resize(cand_p.len() + step, pr);
-                    cand_b.extend(b as u32..(b + step) as u32);
-                    b += step;
-                    if cand_p.len() >= chunk_limit {
-                        eval_candidates(&mut cand_p, &mut cand_b, &mut out_p, &mut out_b)?;
-                    }
-                }
-            }
-            eval_candidates(&mut cand_p, &mut cand_b, &mut out_p, &mut out_b)?;
-            emitter.flush(&mut out_p, &mut out_b, false)?;
-        } else {
-            for pr in 0..probe_rows as u32 {
-                let mut b = 0;
-                while b < bn {
-                    let step = (bn - b).min(chunk_limit - out_p.len());
-                    out_p.resize(out_p.len() + step, pr);
-                    out_b.extend(b as u32..(b + step) as u32);
-                    b += step;
-                    if out_p.len() >= chunk_limit {
-                        emitter.flush(&mut out_p, &mut out_b, false)?;
-                    }
-                }
-            }
-            emitter.flush(&mut out_p, &mut out_b, false)?;
-        }
         Ok(())
     }
 

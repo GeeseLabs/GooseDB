@@ -34,6 +34,7 @@ use super::PipelineSinkKind;
 use super::scheduling::SinkDriverState;
 use super::scheduling::schedule_sink_drivers;
 use super::sink::build_driver_sink;
+use crate::config::FastPath;
 use crate::engine::ExecutionContext;
 use crate::engine::grouping::partial::PartialSink;
 use crate::engine::steps::DriverSink;
@@ -124,6 +125,7 @@ impl<'a, 'b, 'ctx> CrossJoinFanout<'a, 'b, 'ctx> {
         ctx: &'b ExecutionContext<'ctx>,
     ) -> Option<Self> {
         if num_drivers <= 1
+            || !ctx.config.fast_paths.enabled(FastPath::JoinCrossFanout)
             || source_drivers >= num_drivers
             || ordered
             || sink_kind.branch_ordered()
@@ -237,6 +239,7 @@ impl<'a, 'b, 'ctx> CrossJoinFanout<'a, 'b, 'ctx> {
             return Ok(false);
         };
 
+        self.ctx.config.fast_paths.record(FastPath::JoinCrossFanout);
         table.metrics.add_rows_in(active_in as u64);
         table.metrics.add_batches_in(1);
 
