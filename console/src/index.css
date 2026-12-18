@@ -2545,3 +2545,70 @@ dialog#auth-dialog::backdrop {
     animation: none !important;
   }
 }
+
+/* The shared icon button sets display outside the utilities layer. */
+@media (min-width: 64rem) {
+  .mobile-nav-trigger { display: none; }
+}
+
+.ops-heading, .ops-facts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 20px;
+}
+.ops-heading { justify-content: space-between; }
+.ops-heading h2 { font-size: 19px; font-weight: 700; letter-spacing: -.025em; }
+.ops-heading p, .ops-note, .ops-facts, .ops-summary span {
+  color: var(--ink-3);
+  font-size: 12px;
+}
+.ops-heading p { margin-top: 4px; }
+.ops-facts { overflow-wrap: anywhere; }
+.ops-facts b { color: var(--ink); margin-left: 4px; }
+.ops-summary {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  border: 1px solid var(--border);
+  background: var(--surface);
+  border-radius: var(--radius-lg);
+}
+.ops-summary > div { padding: 14px 18px; border-left: 1px solid var(--border-soft); }
+.ops-summary > div:first-child { border-left: 0; }
+.ops-summary strong { display: block; font-size: 21px; font-variant-numeric: tabular-nums; }
+.ops-settings summary, #page-cluster h3 { font-weight: 650; font-size: 13px; }
+.ops-settings summary { padding: 12px 16px; cursor: pointer; }
+.ops-settings .ops-facts { padding: 0 16px 14px; }
+#page-jobs .job-query { width: 100%; max-width: 0; min-width: 200px; }
+.job-query button { cursor: pointer; }
+.job-query .mono { color: var(--ink); }
+.job-query .ops-note { font-size: 11px; }
+#page-jobs .tab-btn { height: 38px; white-space: nowrap; }
+#page-jobs .nb-card, #page-cluster .nb-card { overflow-wrap: anywhere; }
+@container page (max-width: 760px) {
+  .nb-page-inner { padding: 12px; gap: 12px; }
+  .ops-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ops-summary > div:nth-child(odd) { border-left: none; }
+  .ops-summary > div:nth-child(n+3) { border-top: 1px solid var(--border-soft); }
+  #page-jobs .job-query { min-width: 160px; }
+}
+#page-jobs input[type="search"] { width: min(250px, 100%); }
+.job-list td, .worker-list td { white-space: nowrap; }
+.job-list .job-query { white-space: normal; }
+@media (max-width: 40rem) {
+  #btn-engine-status { display: none; }
+}
+@container page (max-width: 700px) {
+  .job-list th:nth-child(3), .job-list td:nth-child(3),
+  .job-list th:nth-child(5), .job-list td:nth-child(5) { display: none; }
+  .job-list th, .job-list td { padding-inline: 8px; }
+  #page-jobs .job-query { min-width: 130px; }
+  .worker-list th:nth-child(3), .worker-list td:nth-child(3),
+  .worker-list th:nth-child(4), .worker-list td:nth-child(4),
+  .worker-list th:nth-child(6), .worker-list td:nth-child(6),
+  .worker-list th:nth-child(7), .worker-list td:nth-child(7) { display: none; }
+}
+@container page (max-width: 470px) {
+  .job-list th:nth-child(4), .job-list td:nth-child(4) { display: none; }
+  #page-jobs .tab-btn { padding-inline: 5px; font-size: 11px; height: 32px; }
+}
