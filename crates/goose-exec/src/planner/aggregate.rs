@@ -661,13 +661,13 @@ fn lower_grouping_sets_to_expand(
     Ok((expanded, expanded_group_exprs))
 }
 
-// The inner grouping retains the NULL pair, so a group containing only NULL
-// still reaches the outer COUNT with the correct result of zero.
 /// Estimated distinct keys from which an ungrouped `COUNT(DISTINCT x)` is
 /// planned as a grouping on `x` followed by a count. Below it, the per-driver
 /// sets merge faster than a second aggregation pass.
 const UNGROUPED_PAIR_COUNT_MIN_KEYS: f64 = 65_536.0;
 
+// The inner grouping retains the NULL pair, so a group containing only NULL
+// still reaches the outer COUNT with the correct result of zero.
 fn distinct_count_key(aggregates: &[Expr]) -> Option<&Expr> {
     let [aggregate] = aggregates else {
         return None;

@@ -64,12 +64,19 @@ fn ungrouped_count_distinct_matches_distinct_sets() {
     let empty = format!(
         "SELECT COUNT(DISTINCT value) FROM generate_series(1, {ROWS}) t(value) WHERE value < 0"
     );
+    // (query, expected count, whether the estimate selects the grouped plan)
     let cases = [
-        (nullable.as_str(), expected_nullable),
-        (empty.as_str(), 0),
+        (nullable.as_str(), expected_nullable, true),
+        (empty.as_str(), 0, true),
         (
             "SELECT COUNT(DISTINCT value) FROM generate_series(1, 300000) t(value)",
             ROWS,
+            true,
+        ),
+        (
+            "SELECT COUNT(DISTINCT value) FROM generate_series(1, 1000) t(value)",
+            1000,
+            false,
         ),
     ];
     for drivers in [1, 4] {
@@ -79,26 +86,25 @@ fn ungrouped_count_distinct_matches_distinct_sets() {
         let generic = rewritten
             .clone()
             .with_disabled_fast_paths(FastPathSet::default().with(FastPath::AggPairCount));
-        for (sql, expected) in cases {
+        for (sql, expected, rewritten_plan) in cases {
             for config in [&rewritten, &generic] {
+                let before = config.fast_paths.selections();
                 assert_eq!(
                     count(config, sql),
                     ScalarValue::Int64(expected),
                     "drivers={drivers} sql={sql}"
                 );
+                let selected = config
+                    .fast_paths
+                    .selections()
+                    .since(&before)
+                    .contains(FastPath::AggPairCount);
+                assert_eq!(
+                    selected,
+                    rewritten_plan && std::ptr::eq(config, &rewritten),
+                    "drivers={drivers} sql={sql}"
+                );
             }
         }
-        let selections = rewritten.fast_paths.selections();
-        assert!(
-            selections.count(FastPath::AggPairCount) > 0,
-            "the grouped plan was not selected with {drivers} drivers"
-        );
-        assert_eq!(
-            generic
-                .fast_paths
-                .selections()
-                .count(FastPath::AggPairCount),
-            0
-        );
     }
 }
