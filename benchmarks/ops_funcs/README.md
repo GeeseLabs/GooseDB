@@ -30,6 +30,8 @@ The receipt is written to `benchmarks/ops_funcs/results/latest.json`
 | `--threads N` | Execution threads (default: all CPUs) |
 | `--warmup N` / `--runs N` | Unmeasured and measured runs per case (default: 1 and 3) |
 | `--out PATH` | Receipt path |
+| `--git-sha SHA` | Revision the binary was built from (default: `HEAD` of this checkout) |
+| `--allow-busy` | Measure even when the host is already loaded (see below) |
 | `--list` | Print the selected cases and exit |
 | `--validate RECEIPT` | Check an existing receipt against the schema and exit |
 
@@ -48,7 +50,9 @@ python3 -m unittest benchmarks/ops_funcs/test_ops_funcs.py
 ## What is measured
 
 Each case runs in a fresh `goose sql` process: `--warmup` unmeasured runs,
-then `--runs` measured runs.
+then `--runs` measured runs. The runner refuses to start when the 1-minute
+load average already exceeds a quarter of the CPUs, because numbers taken on
+a busy host are not comparable; `--allow-busy` overrides this for smoke runs.
 
 | Field | Meaning |
 | --- | --- |

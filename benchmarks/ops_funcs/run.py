@@ -60,6 +60,10 @@ from schema import build_receipt, compute_throughput, validate_receipt  # noqa: 
 
 DEFAULT_OUT = HERE / "results" / "latest.json"
 
+# Refuse to measure when the 1-minute load average already exceeds this
+# fraction of the CPUs: numbers taken on a busy host are not comparable.
+MAX_IDLE_LOAD_FRACTION = 0.25
+
 
 class CaseError(Exception):
     """A run that did not produce the pinned answer."""
@@ -96,6 +100,13 @@ def git_sha() -> str:
 
 def hardware() -> str:
     return f"{os.cpu_count() or 1} vCPU {platform.machine()} {platform.system()}"
+
+
+def host_load() -> float | None:
+    try:
+        return os.getloadavg()[0]
+    except (AttributeError, OSError):
+        return None
 
 
 def values_match(actual: Any, expected: Any, approx: float | None) -> bool:
@@ -262,7 +273,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--warmup", type=int, default=1, help="unmeasured runs per case (default: 1)")
     parser.add_argument("--runs", type=int, default=3, help="measured runs per case (default: 3)")
     parser.add_argument("--timeout", type=float, default=300.0, help="seconds before a single run is abandoned")
-    parser.add_argument("--git-sha", default=None, help="revision recorded in the receipt (default: git HEAD)")
+    parser.add_argument("--git-sha", default=None, help="revision the binary was built from (default: git HEAD of this checkout)")
+    parser.add_argument("--allow-busy", action="store_true", help="measure even when the host is already loaded")
     parser.add_argument("--list", action="store_true", help="list the selected cases and exit")
     parser.add_argument("--validate", type=Path, metavar="RECEIPT", help="validate an existing receipt and exit")
     args = parser.parse_args(argv)
@@ -294,6 +306,18 @@ def main(argv: list[str] | None = None) -> int:
     if not (Path(goose).is_file() or shutil.which(goose)):
         print(f"error: goose binary not found at {goose}; build it with `cargo build --release -p goose-cli` or pass --goose", file=sys.stderr)
         return 2
+
+    load = host_load()
+    cpus = os.cpu_count() or 1
+    if load is not None:
+        print(f"host load average {load:.2f} on {cpus} CPUs")
+        if load > MAX_IDLE_LOAD_FRACTION * cpus and not args.allow_busy:
+            print(
+                f"error: load average {load:.2f} exceeds {MAX_IDLE_LOAD_FRACTION:.0%} of {cpus} CPUs; "
+                "wait for an idle host or pass --allow-busy",
+                file=sys.stderr,
+            )
+            return 2
 
     records = []
     for idx, case in enumerate(cases, 1):
