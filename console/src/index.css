@@ -2592,7 +2592,7 @@ dialog#auth-dialog::backdrop {
   .ops-summary > div:nth-child(n+3) { border-top: 1px solid var(--border-soft); }
   #page-jobs .job-query { min-width: 160px; }
 }
-#page-jobs input[type="search"] { width: min(250px, 100%); }
+#page-jobs input[type="search"] { width: 250px; max-width: 100%; }
 .job-list td, .worker-list td { white-space: nowrap; }
 .job-list .job-query { white-space: normal; }
 @media (max-width: 40rem) {
