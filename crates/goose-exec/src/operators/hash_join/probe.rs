@@ -476,7 +476,7 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
 /// A direct table emits at most one pair per active probe row. Resolve the
 /// physical width, validity and selection outside the inner lookup loop.
 #[inline(always)]
-fn probe_bitset_slice<const ANTI: bool, T: Copy + Into<i64>>(
+fn probe_bitset_slice<const ANTI: bool, const NULL_MATCHES: bool, T: Copy + Into<i64>>(
     values: &[T],
     sel: Option<&SelectivityVector>,
     valid: Option<&Bitmap>,
@@ -498,7 +498,12 @@ fn probe_bitset_slice<const ANTI: bool, T: Copy + Into<i64>>(
     match (sel, valid) {
         (Some(rows), Some(valid)) => {
             for row in rows.iter_selected() {
-                emit(row, valid.is_set(row) && contains(values[row]));
+                let hit = if valid.is_set(row) {
+                    contains(values[row])
+                } else {
+                    NULL_MATCHES
+                };
+                emit(row, hit);
             }
         }
         (Some(rows), None) => {
@@ -508,7 +513,12 @@ fn probe_bitset_slice<const ANTI: bool, T: Copy + Into<i64>>(
         }
         (None, Some(valid)) => {
             for (row, &value) in values.iter().enumerate() {
-                emit(row, valid.is_set(row) && contains(value));
+                let hit = if valid.is_set(row) {
+                    contains(value)
+                } else {
+                    NULL_MATCHES
+                };
+                emit(row, hit);
             }
         }
         (None, None) => {
@@ -861,6 +871,7 @@ impl HashJoinTable {
                     min,
                     span,
                     words,
+                    index.int_bitset_null_matches(),
                     scratch,
                     &mut emitter,
                     t0,
@@ -941,6 +952,7 @@ impl HashJoinTable {
         min: i64,
         span: u64,
         words: &[u64],
+        null_matches: bool,
         scratch: &mut JoinProbeScratch,
         emitter: &mut ProbeEmitter<'_, F>,
         t0: Instant,
@@ -950,9 +962,9 @@ impl HashJoinTable {
         let out_b = &mut scratch.out_build_indices;
         macro_rules! probe_as {
             ($values:expr, $valid:expr) => {
-                match self.join_type {
-                    JoinType::LeftAnti => {
-                        probe_bitset_slice::<true, _>(
+                match (self.join_type, null_matches) {
+                    (JoinType::LeftAnti, false) => {
+                        probe_bitset_slice::<true, false, _>(
                             $values,
                             sel,
                             $valid,
@@ -962,8 +974,30 @@ impl HashJoinTable {
                             out_b,
                         );
                     }
-                    _ => {
-                        probe_bitset_slice::<false, _>(
+                    (JoinType::LeftAnti, true) => {
+                        probe_bitset_slice::<true, true, _>(
+                            $values,
+                            sel,
+                            $valid,
+                            (min, span),
+                            words,
+                            out_p,
+                            out_b,
+                        );
+                    }
+                    (_, false) => {
+                        probe_bitset_slice::<false, false, _>(
+                            $values,
+                            sel,
+                            $valid,
+                            (min, span),
+                            words,
+                            out_p,
+                            out_b,
+                        );
+                    }
+                    (_, true) => {
+                        probe_bitset_slice::<false, true, _>(
                             $values,
                             sel,
                             $valid,

@@ -111,6 +111,8 @@ fast_paths! {
     JoinScalarConstant => "join-scalar-constant",
     /// `IN` mark join keeps a second lookup over full keys and NULL rows.
     JoinInMembershipIndex => "join-in-membership-index",
+    /// Distinct aggregate over a null-safe semi/anti join deduplicated inside the probe.
+    JoinSetOpDedup => "join-set-op-dedup",
     /// Keyless cross join under-parallelized by its source tiled across idle drivers.
     JoinCrossFanout => "join-cross-fanout",
 }

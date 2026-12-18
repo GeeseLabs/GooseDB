@@ -328,19 +328,28 @@ impl PhysicalPlanner<'_> {
         if multi_phase
             && grouping_sets.is_empty()
             && default_groups.is_empty()
-            && !group_exprs.is_empty()
             && let Some(key) = distinct_count_key(aggr_exprs)
         {
             // The compact grouped set needs a single table locally. Pair
             // materialization pays for itself when it reduces network rows
             // or the estimated working set requires spillable deduplication.
-            if (num_workers > 1
-                || self
-                    .config
-                    .memory_limit_bytes
-                    .is_some_and(|limit| sizes.size(input).est_bytes >= (limit / 2) as u64))
-                && self.config.fast_paths.select(FastPath::AggPairCount)
-            {
+            // Without groups, every driver's set merges into one on a single
+            // thread, so many distinct keys are deduplicated by the parallel,
+            // spillable hash aggregate instead.
+            let pays_off = if group_exprs.is_empty() {
+                num_workers == 1
+                    && sizes
+                        .ndv(input, key)
+                        .map_or(sizes.size(input).est_rows, |n| n as f64)
+                        >= UNGROUPED_PAIR_COUNT_MIN_KEYS
+            } else {
+                num_workers > 1
+                    || self
+                        .config
+                        .memory_limit_bytes
+                        .is_some_and(|limit| sizes.size(input).est_bytes >= (limit / 2) as u64)
+            };
+            if pays_off && self.config.fast_paths.select(FastPath::AggPairCount) {
                 return Ok((
                     plan_pair_count(inp, group_exprs, key, schema, num_workers, &positions)?,
                     inp_cost,
@@ -651,6 +660,11 @@ fn lower_grouping_sets_to_expand(
     };
     Ok((expanded, expanded_group_exprs))
 }
+
+/// Estimated distinct keys from which an ungrouped `COUNT(DISTINCT x)` is
+/// planned as a grouping on `x` followed by a count. Below it, the per-driver
+/// sets merge faster than a second aggregation pass.
+const UNGROUPED_PAIR_COUNT_MIN_KEYS: f64 = 65_536.0;
 
 // The inner grouping retains the NULL pair, so a group containing only NULL
 // still reaches the outer COUNT with the correct result of zero.

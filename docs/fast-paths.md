@@ -32,7 +32,7 @@ A selection point lists every line that consults the switch. Paths are grouped b
 
 | Id | Selection point | Selected when | Generic path when off | TPC-H / TPC-DS |
 | --- | --- | --- | --- | --- |
-| `agg-pair-count` | `crates/goose-exec/src/planner/aggregate.rs:134` | A grouped query has one `COUNT(DISTINCT x)`, and the plan is distributed or the input is at least half the memory limit. | A single aggregate with a per-group distinct set. | TPC-H Q16 under a memory limit or distributed. TPC-DS Q16, Q94, Q95 (distributed). |
+| `agg-pair-count` | `crates/goose-exec/src/planner/aggregate.rs:352` | A query has one `COUNT(DISTINCT x)`. With groups, the plan is distributed or the input is at least half the memory limit. Without groups, the plan is local and `x` has an estimated 65,536 or more distinct values. | A single aggregate with a distinct set per group, or one set per driver merged on one thread. | TPC-H Q16 under a memory limit or distributed. TPC-DS Q16, Q94, Q95 (distributed). |
 | `agg-distributed-distinct` | `crates/goose-exec/src/planner/aggregate.rs:176` | A distributed aggregate has DISTINCT arguments that can be split across an exchange. | A single-phase aggregate after gathering the input. | Distributed only. TPC-DS Q16, Q94, Q95. |
 | `agg-eager` | `crates/goose-exec/src/planner/aggregate.rs:196` | Decomposable aggregates over an inner-join tree are cheaper to pre-aggregate below the joins. | Aggregate above the joins. | SF5 Parquet: TPC-H Q10; 25 TPC-DS queries (including DS04, DS11, DS22, DS67). |
 
@@ -93,6 +93,7 @@ The generic join builds a `HashJoinTable` with hashed keys (`Storage::Generic`) 
 | `join-not-in-fused` | `crates/goose-exec/src/engine/pipeline/decompose.rs:114`<br>`crates/goose-exec/src/engine/steps.rs:264` | `NOT IN` over an uncorrelated single-key subquery. | A mark join followed by a filter. | Observed: TPC-H Q16. SF5 Parquet: TPC-H Q16. |
 | `join-scalar-constant` | `crates/goose-exec/src/engine.rs:760`<br>`crates/goose-exec/src/operators/subquery_join.rs:454` | An uncorrelated fixed-width scalar subquery. | The per-row subquery join loop. | Observed: TPC-H Q15, Q22. SF5 Parquet: TPC-H Q15, Q22; 6 TPC-DS queries. |
 | `join-in-membership-index` | `crates/goose-exec/src/operators/subquery_join.rs:394` | An `IN` mark join without a fallible residual. | Per-row equality over the subquery domain. | SF5 Parquet: TPC-DS DS45. |
+| `join-set-op-dedup` | `crates/goose-exec/src/engine/set_op_dedup.rs:351,465` | `INTERSECT` or `EXCEPT` (without `ALL`): a key-only distinct aggregate over a null-safe semi or anti join without a residual. | A semi or anti join followed by a hash aggregate. | Expected: TPC-DS DS08, DS14, DS38 (`INTERSECT`) and DS87 (`EXCEPT`); not yet measured. |
 | `join-cross-fanout` | `crates/goose-exec/src/engine/pipeline/cross_fanout.rs:128,242` | A keyless cross join whose pipeline source started fewer drivers than are available, with at least 65,536 projected probe-by-build pairs, and an unordered sink. | Probe on the source driver only. | Not yet measured. |
 
 ## Paths without a switch
