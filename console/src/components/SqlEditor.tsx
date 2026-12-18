@@ -1,6 +1,7 @@
 import { autocompletion, closeCompletion, type Completion, type CompletionContext } from "@codemirror/autocomplete";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
-import { PostgreSQL, sql } from "@codemirror/lang-sql";
+import { quoteIdent } from "../lib/format";
+import { PostgreSQL, schemaCompletionSource, sql } from "@codemirror/lang-sql";
 import { bracketMatching, HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { Compartment, EditorState } from "@codemirror/state";
 import {
@@ -96,6 +97,26 @@ function buildSqlSchema(catalog: CatalogView | null): Record<string, string[]> {
 }
 
 function buildSqlExtensions(catalog: CatalogView | null) {
+  const seenTables = new Set<string>();
+  const tableOptions: Completion[] = [];
+  for (const t of catalog?.tables ?? []) {
+    const shortName = t.name.split(".").pop() ?? t.name;
+    const fq = t.namespace && !t.name.includes(".") ? `${t.namespace}.${t.name}` : t.name;
+    const label = t.namespace && t.namespace !== "main" && t.namespace !== "default" ? fq : shortName;
+    const key = label.toLowerCase();
+    if (seenTables.has(key)) continue;
+    seenTables.add(key);
+    const isSample = t.kind === "sample" || label.startsWith("sample.");
+    tableOptions.push({
+      label,
+      apply: quoteIdent(label),
+      detail: t.kind.toLowerCase(),
+      type: "class",
+      boost: isSample ? 70 : 95,
+    });
+  }
+
+  const schemaSource = schemaCompletionSource({ dialect: PostgreSQL, schema: buildSqlSchema(catalog) });
   const catalogSource = PostgreSQL.language.data.of({
     autocomplete: (context: CompletionContext) => {
       if (!catalog || catalog.tables.length === 0) return null;
@@ -107,23 +128,6 @@ function buildSqlExtensions(catalog: CatalogView | null) {
       const afterTableKw = /\b(?:from|join)\s+$/i.test(beforeCursor);
 
       if (afterTableKw) {
-        const seenTables = new Set<string>();
-        const tableOptions: Completion[] = [];
-        for (const t of catalog.tables) {
-          const shortName = t.name.split(".").pop() ?? t.name;
-          const fq = t.namespace && !t.name.includes(".") ? `${t.namespace}.${t.name}` : t.name;
-          const label = t.namespace && t.namespace !== "main" && t.namespace !== "default" ? fq : shortName;
-          const key = label.toLowerCase();
-          if (seenTables.has(key)) continue;
-          seenTables.add(key);
-          const isSample = t.kind === "sample" || label.startsWith("sample.");
-          tableOptions.push({
-            label,
-            detail: t.kind.toLowerCase(),
-            type: "class",
-            boost: isSample ? 70 : 95,
-          });
-        }
         return tableOptions.length
           ? { from: word?.from ?? context.pos, options: tableOptions, validFor: /^[\w$]*$/ }
           : null;
@@ -180,11 +184,18 @@ function buildSqlExtensions(catalog: CatalogView | null) {
 
   return [
     catalogSource,
-    sql({
-      dialect: PostgreSQL,
-      upperCaseKeywords: true,
-      schema: buildSqlSchema(catalog),
+    // Prefer the catalog entry with storage details over a second bare table name.
+    PostgreSQL.language.data.of({
+      autocomplete: async (context: CompletionContext) => {
+        const result = await schemaSource(context);
+        if (!result || !/\b(?:from|join)\s+$/i.test(context.state.sliceDoc(0, result.from))) return result;
+        return {
+          ...result,
+          options: result.options.filter((option) => !seenTables.has(option.label.toLowerCase())),
+        };
+      },
     }),
+    sql({ dialect: PostgreSQL, upperCaseKeywords: true }),
   ];
 }
 

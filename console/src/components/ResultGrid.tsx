@@ -170,7 +170,16 @@ export function ResultGrid({
   const [showColumns, setShowColumns] = useState(false);
   const [inspectFilter, setInspectFilter] = useState("");
   const [inspectSort, setInspectSort] = useState<{ index: number; descending: boolean } | null>(null);
-  const [cell, setCell] = useState<{ index: number; name: string; text: string } | null>(null);
+  const [cell, setCell] = useState<{ index: number; column: number; name: string; text: string } | null>(null);
+
+  async function copyCell(text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast("Cell copied");
+    } catch {
+      toast("Copy unavailable");
+    }
+  }
 
   const syncHScroll = (el: HTMLDivElement) => {
     const maxLeft = Math.max(0, el.scrollWidth - el.clientWidth);
@@ -884,10 +893,10 @@ export function ResultGrid({
                         <td
                           key={i}
                           className={isNumericCell ? "numeric" : ""}
-                          onClick={() => setCell({ index, name: job.schema[i].name, text: f.text })}
-                          onDoubleClick={() =>
-                            navigator.clipboard.writeText(f.text).catch(() => toast("Copy unavailable"))
-                          }
+                          data-selected={(cell?.index === index && cell.column === i) || undefined}
+                          title="Click to inspect · Double-click to copy"
+                          onClick={() => setCell({ index, column: i, name: job.schema[i].name, text: f.text })}
+                          onDoubleClick={() => void copyCell(f.text)}
                         >
                           {f.text}
                         </td>
@@ -924,7 +933,8 @@ export function ResultGrid({
           <strong>
             {cell.name} · row {fmtNum(cell.index + 1)}
           </strong>
-          <button onClick={() => setCell(null)}>Close</button>
+          <button type="button" onClick={() => void copyCell(cell.text)}>Copy value</button>
+          <button type="button" onClick={() => setCell(null)}>Close</button>
           <pre>{cell.text}</pre>
         </aside>
       )}

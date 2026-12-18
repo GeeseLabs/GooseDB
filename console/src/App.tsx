@@ -474,15 +474,6 @@ export function App() {
               </div>
             )}
           </div>
-          {!sidebarCollapsed && (
-            <button
-              className="icon-btn hidden lg:inline-grid"
-              title="Collapse sidebar"
-              onClick={() => setSidebarCollapsed(true)}
-            >
-              <PanelLeftClose size={15} />
-            </button>
-          )}
         </div>
 
         <div className="px-2.5 pt-3 pb-1">
@@ -546,10 +537,19 @@ export function App() {
         </nav>
 
         <div
-          className="flex items-center justify-between gap-2 px-3 py-2.5 text-[11.5px]"
+          className="relative flex shrink-0 items-center gap-2 px-3 py-2.5 text-[11.5px]"
           style={{ borderTop: "1px solid var(--border-soft)", color: "var(--ink-3)" }}
         >
-          <div className="flex min-w-0 items-center gap-2">
+          <button
+            className="icon-btn shrink-0"
+            title={sidebarCollapsed ? "Expand navigation" : "Collapse navigation"}
+            aria-label={sidebarCollapsed ? "Expand navigation" : "Collapse navigation"}
+            aria-expanded={!sidebarCollapsed}
+            onClick={() => setSidebarCollapsed((v) => !v)}
+          >
+            {sidebarCollapsed ? <PanelLeftOpen size={15} /> : <PanelLeftClose size={15} />}
+          </button>
+          <div className={sidebarCollapsed ? "absolute bottom-2 left-9 flex" : "flex min-w-0 items-center gap-2"}>
             <span
               className="inline-block h-2 w-2 shrink-0 rounded-full"
               style={{
@@ -562,17 +562,6 @@ export function App() {
               </span>
             )}
           </div>
-          {sidebarCollapsed && (
-            <button
-              className="icon-btn rail-tip"
-              title="Expand navigation"
-              aria-label="Expand navigation"
-              data-tip="Expand navigation"
-              onClick={() => setSidebarCollapsed(false)}
-            >
-              <PanelLeftOpen size={14} />
-            </button>
-          )}
         </div>
       </aside>
 
