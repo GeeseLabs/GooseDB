@@ -944,6 +944,7 @@ fn try_build_existence_int_bitset(
     build_schema: &Arc<Schema>,
     build_key_expr: &Expr,
     join_type: JoinType,
+    null_eq: bool,
     drivers: usize,
     max_direct_bytes: usize,
     input_bytes: usize,
@@ -1028,16 +1029,22 @@ fn try_build_existence_int_bitset(
 
     let empty_batch = RowVector::empty(Arc::new(Schema::empty()));
     let placeholder_res = MemoryReservation::new(None, "Placeholder");
+    let null_matches = null_eq && valid_cnt < total_active;
     if valid_cnt == 0 {
         if flow_build_bytes != 0 {
             metrics.add_bytes_in(flow_build_bytes);
         }
         metrics.add_rows_in(total_active as u64);
         metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
+        let index = if null_matches {
+            Lookup::null_only_existence(key_dt, total_active)
+        } else {
+            Lookup::empty_existence(total_active)
+        };
         return Ok(Some(HashJoinTable {
             build_batch: empty_batch,
             right_col_map: None,
-            index: Some(Lookup::empty_existence(total_active)),
+            index: Some(index),
             probe_programs: Default::default(),
             probe_pool: memory_pool.clone(),
             residual: PreparedFilter::new(memory_pool.as_ref()),
@@ -1092,6 +1099,7 @@ fn try_build_existence_int_bitset(
             key_dt,
             Arc::new(words),
             total_active,
+            null_matches,
         )),
         probe_programs: Default::default(),
         probe_pool: memory_pool.clone(),
@@ -1305,13 +1313,13 @@ impl HashJoinTable {
         if matches!(join_type, JoinType::LeftSemi | JoinType::LeftAnti)
             && right_output_indices == Some(&[])
             && build_key_exprs.len() == 1
-            && !null_equals_null.first().copied().unwrap_or(false)
             && fast_paths.enabled(FastPath::JoinExistenceBitset)
             && let Some(table) = optional_build(try_build_existence_int_bitset(
                 &batches,
                 &build_schema,
                 &build_key_exprs[0],
                 join_type,
+                null_equals_null.first().copied().unwrap_or(false),
                 drivers,
                 max_direct_bytes,
                 input_bytes,

@@ -830,6 +830,7 @@ function fmtPct(v: number | null | undefined): string {
         <div class="gl-tldr-head mono">
           <span>TL;DR · SF{{ currentRun.scale_factor }} {{ currentRun.hardware.instance_type }} ({{ currentRun.goose_revision }})</span>
           <span class="gl-tldr-links">
+            <a :href="isZh ? '/zh/benchmarks/operators' : '/benchmarks/operators'">{{ isZh ? '算子与函数 →' : 'Operators & functions →' }}</a>
             <a :href="isZh ? '/zh/benchmarks/flow' : '/benchmarks/flow'">{{ isZh ? '执行流回放 →' : 'Execution flow →' }}</a>
             <a :href="isZh ? '/zh/benchmarks/reproduce' : '/benchmarks/reproduce'">{{ isZh ? '复现指南 →' : 'Reproduce guide →' }}</a>
           </span>

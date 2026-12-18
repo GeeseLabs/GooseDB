@@ -464,6 +464,7 @@ fn steps_are_probe_safe(steps: &[StreamStep]) -> bool {
         }
         StreamStep::UniqueGroup { .. }
         | StreamStep::PartialPassthrough { .. }
+        | StreamStep::SetOpDedup(_)
         | StreamStep::RowNumbers { .. }
         | StreamStep::Limit { .. } => false,
     })

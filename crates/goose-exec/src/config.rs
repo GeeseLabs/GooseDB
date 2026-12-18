@@ -111,6 +111,8 @@ fast_paths! {
     JoinScalarConstant => "join-scalar-constant",
     /// `IN` mark join keeps a second lookup over full keys and NULL rows.
     JoinInMembershipIndex => "join-in-membership-index",
+    /// Distinct aggregate over a null-safe semi/anti join deduplicated inside the probe.
+    JoinSetOpDedup => "join-set-op-dedup",
     /// Running SUM, COUNT or AVG over one ordering key computed as a prefix scan, over
     /// already ordered input batches or radix-sorted packed keys.
     WindowPrefixScan => "window-prefix-scan",
