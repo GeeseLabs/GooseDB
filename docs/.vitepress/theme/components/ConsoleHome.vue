@@ -33,35 +33,35 @@ const heroPillars = computed(() =>
     ? [
         {
           num: '01',
-          title: '进程内、CLI 与 Web Console',
-          desc: '嵌入 Python、Rust 或 C11，或用 goose ui 一键打开零外链本地工作台。',
+          title: '进程内与工作台',
+          desc: '嵌入 Python、Rust、C11，或用 goose ui 启动本地控制台。',
         },
         {
           num: '02',
-          title: 'Zero-Catalog Iceberg v3',
-          desc: '直接基于 S3 条件写读写 Parquet 与 Iceberg，无需 Hive Metastore 或目录服务。',
+          title: '零目录 Iceberg v3',
+          desc: 'S3 条件写直连对象存储，无需目录服务。',
         },
         {
           num: '03',
-          title: '有界内存与无状态扩展',
-          desc: '单机严格内存上限 + 自动 LZ4 落盘，同一条 SQL 无缝扩展到可缩零集群。',
+          title: '有界内存与弹性扩展',
+          desc: '硬内存上限自动 LZ4 落盘，无缝扩至无状态集群。',
         },
       ]
     : [
         {
           num: '01',
-          title: 'In-Process, CLI & Web Console',
-          desc: 'Embed in Python, Rust, or C11 — or inspect local Parquet & Iceberg immediately with goose ui.',
+          title: 'Embedded & Local UI',
+          desc: 'Python, Rust, C11, or zero-setup goose ui.',
         },
         {
           num: '02',
-          title: 'Zero-Catalog Iceberg v3',
-          desc: 'Read and publish Parquet and Apache Iceberg straight on S3 conditional writes, no metastore needed.',
+          title: 'Zero-Catalog Iceberg',
+          desc: 'Direct S3 conditional writes. No metastore.',
         },
         {
           num: '03',
-          title: 'Bounded Elastic Scale-Out',
-          desc: 'Hard memory caps with automatic LZ4 spill on one host; identical SQL across stateless workers.',
+          title: 'Bounded & Elastic',
+          desc: 'Hard memory caps with LZ4 spill, or scale out.',
         },
       ],
 )
@@ -85,123 +85,121 @@ interface ArchTopology {
 const archTopologies = computed<ArchTopology[]>(() => [
   {
     key: 'local',
-    num: isZh.value ? '拓扑 01' : 'TOPOLOGY 01',
-    tabTitle: isZh.value ? '进程内与内置工作台' : 'In-Process & Embedded Console',
+    num: isZh.value ? '拓扑 01' : '01',
+    tabTitle: isZh.value ? '进程内与工作台' : 'In-Process & UI',
     tabShort: isZh.value ? '单机嵌入' : 'In-Process',
     nodes: [
       {
         k: isZh.value ? '客户端' : 'CLIENT',
         v: 'CLI / Python / C11',
-        s: isZh.value ? 'Arrow C Stream 零拷贝' : 'Zero-copy Arrow C Stream',
+        s: isZh.value ? 'Arrow 零拷贝' : 'Arrow C Stream',
       },
       {
         k: isZh.value ? '引擎' : 'ENGINE',
         v: isZh.value ? 'GooseDB 进程内引擎' : 'GooseDB In-Process',
-        s: isZh.value ? 'Rust 向量化 + goose ui' : 'Vectorized Rust + goose ui',
+        s: isZh.value ? 'Rust 向量化 + goose ui' : 'Rust SIMD + goose ui',
         core: true,
       },
       {
         k: isZh.value ? '开放格式' : 'OPEN DATA',
         v: 'Parquet / Iceberg',
-        s: isZh.value ? '本地 NVMe 或 S3 / GCS' : 'Local NVMe or S3 / GCS',
+        s: isZh.value ? '本地 NVMe 或 S3' : 'Local NVMe or S3',
       },
     ],
     specs: [
       [isZh.value ? '部署形态' : 'FOOTPRINT', isZh.value ? '单静态二进制' : '1 static binary'],
       [isZh.value ? '内存上限' : 'MEMORY CAP', '--memory-limit 512M'],
-      [isZh.value ? '本地控制台' : 'WORKBENCH', 'goose ui (air-gapped)'],
+      [isZh.value ? '控制台' : 'WORKBENCH', 'goose ui (air-gapped)'],
     ],
     file: 'local_embedded.py',
     code: `import pygoose
 
-# Query local Parquet directly, or launch goose ui ./warehouse
 res = pygoose.sql("""
   SELECT o_orderstatus, COUNT(*) AS n
   FROM read_parquet('./orders/*.parquet')
   GROUP BY 1 ORDER BY 1
 """)
 res.show()`,
-    foot: isZh.value ? '零依赖安装 · 与 PyArrow / Polars 零拷贝互通' : 'Zero server setup · PyArrow & Polars zero-copy',
+    foot: isZh.value ? 'PyArrow / Polars 零拷贝互通' : 'PyArrow & Polars zero-copy',
     guideLink: isZh.value ? '/zh/guide/quickstart' : '/guide/quickstart',
-    guideLabel: isZh.value ? '快速上手 →' : 'Open Quickstart →',
+    guideLabel: isZh.value ? '快速上手 →' : 'Quickstart →',
   },
   {
     key: 'lakehouse',
-    num: isZh.value ? '拓扑 02' : 'TOPOLOGY 02',
-    tabTitle: isZh.value ? '零目录 Iceberg v3 湖仓' : 'Zero-Catalog Iceberg v3 Lakehouse',
-    tabShort: isZh.value ? 'Iceberg 湖仓' : 'Iceberg v3',
+    num: isZh.value ? '拓扑 02' : '02',
+    tabTitle: isZh.value ? '零目录 Iceberg v3' : 'Zero-Catalog Iceberg',
+    tabShort: isZh.value ? 'Iceberg' : 'Iceberg v3',
     nodes: [
       {
         k: 'OLTP WAL',
         v: 'PostgreSQL + Postberg',
-        s: isZh.value ? '亚秒级 Iceberg v3 同步' : 'Sub-second Iceberg v3 DVs',
+        s: isZh.value ? '亚秒级 CDC 同步' : 'Sub-second CDC',
       },
       {
         k: isZh.value ? '湖仓分析' : 'ANALYTICS',
         v: 'GooseDB + GooseFlow',
-        s: isZh.value ? '动态表 + CHECK 质量闸门' : 'Dynamic Tables + CHECK gates',
+        s: isZh.value ? '动态表 + CHECK 闸门' : 'Dynamic Tables + CHECK',
         core: true,
       },
       {
-        k: isZh.value ? '纯对象存储' : 'STORAGE',
+        k: isZh.value ? '对象存储' : 'STORAGE',
         v: 'Pure S3 / MinIO',
-        s: isZh.value ? 'S3 条件写 · 零目录服务' : 'S3 conditional writes (0 catalog)',
+        s: isZh.value ? 'S3 条件写 · 零目录' : 'S3 conditional writes',
       },
     ],
     specs: [
-      [isZh.value ? '目录服务' : 'CATALOG SERVER', isZh.value ? '无需部署' : 'None required'],
+      [isZh.value ? '目录服务' : 'CATALOG', isZh.value ? '无需部署' : 'None required'],
       [isZh.value ? '时间旅行' : 'TIME TRAVEL', 'FOR VERSION AS OF'],
-      [isZh.value ? 'CDC 延迟' : 'CDC LATENCY', isZh.value ? '亚秒级落盘' : 'Sub-second flush'],
+      [isZh.value ? 'CDC 延迟' : 'CDC LATENCY', isZh.value ? '亚秒级' : 'Sub-second'],
     ],
     file: 'lakehouse_iceberg.sql',
-    code: `-- Zero Hive Metastore, zero Kafka, zero Flink
+    code: `-- Zero Metastore, zero Kafka, zero Flink
 CREATE TABLE curated.revenue
 USING ICEBERG LOCATION 's3://lakehouse/curated'
 AS SELECT day, SUM(amount) AS rev
 FROM iceberg_scan('s3://lakehouse/orders')
 GROUP BY 1;`,
-    foot: isZh.value ? '仓库内置 5 分钟 Docker Compose 完整湖仓演示' : '5-minute Docker Compose stack included in repo',
+    foot: isZh.value ? '内置 5 分钟 Docker 湖仓演示' : '5-min Docker Compose in repo',
     guideLink: isZh.value ? '/zh/guide/data-sources' : '/guide/data-sources',
-    guideLabel: isZh.value ? '数据源与 Iceberg →' : 'Iceberg & Storage →',
+    guideLabel: isZh.value ? '数据源 →' : 'Data Sources →',
   },
   {
     key: 'cluster',
-    num: isZh.value ? '拓扑 03' : 'TOPOLOGY 03',
-    tabTitle: isZh.value ? '无状态弹性集群（Flock）' : 'Stateless Elastic Flock',
+    num: isZh.value ? '拓扑 03' : '03',
+    tabTitle: isZh.value ? '无状态弹性集群' : 'Stateless Flock',
     tabShort: isZh.value ? '弹性集群' : 'Elastic Flock',
     nodes: [
       {
         k: isZh.value ? '调度层' : 'DISPATCH',
-        v: isZh.value ? '无外部库协调节点' : 'Stateless Coordinator',
-        s: isZh.value ? '零外置元数据库' : 'Zero external metadata DB',
+        v: isZh.value ? '无状态协调节点' : 'Stateless Coordinator',
+        s: isZh.value ? '零外置元数据库' : 'Zero metadata DB',
       },
       {
         k: isZh.value ? '执行层' : 'EXECUTION',
         v: isZh.value ? '16 × 弹性 Worker' : '16 × Elastic Workers',
-        s: isZh.value ? '直连 TCP + 信用流控' : 'Direct TCP + Credit Flow',
+        s: isZh.value ? '直连 TCP + 流控' : 'Direct TCP + flow control',
         core: true,
       },
       {
-        k: isZh.value ? '冷读实测' : 'RESULT',
+        k: isZh.value ? '实测' : 'RESULT',
         v: '1.03B rows/s Cold S3',
-        s: isZh.value ? '约 $0.21 Spot 算力 / TB' : '~$0.21 Spot compute / TB',
+        s: isZh.value ? '约 $0.21 Spot / TB' : '~$0.21 Spot / TB',
       },
     ],
     specs: [
       ['SHUFFLE', 'Direct TCP / S3'],
-      [isZh.value ? '弹性伸缩' : 'SCALE-TO-ZERO', isZh.value ? '无状态节点池' : 'Stateless worker pool'],
-      [isZh.value ? '客户端改造' : 'CLIENT CHANGE', isZh.value ? 'SQL 零改写' : 'Zero SQL rewrite'],
+      [isZh.value ? '伸缩模式' : 'SCALING', isZh.value ? '无状态可缩零' : 'Scale-to-zero'],
+      [isZh.value ? 'SQL 改写' : 'REWRITE', isZh.value ? '零改写' : 'Zero SQL change'],
     ],
     file: 'cluster_flock.sh',
-    code: `# Exact same SQL — dispatched to an elastic flock
+    code: `# Same SQL, dispatched to an elastic flock
 export GOOSE_ENDPOINT=https://flock.internal:8080
 goose sql "CALL tpch(6)"
 
-# Attach stateless workers dynamically
 goose worker --join http://coordinator:8080`,
-    foot: isZh.value ? '16 × i8g.2xlarge 冷读 S3 1 TB TPC-H 22 题仅 246.0 s' : '246.0 s TPC-H SF1000 across 16 × i8g.2xlarge on cold S3',
+    foot: isZh.value ? '16 × i8g.2xlarge · 冷 S3 1 TB 仅 246.0 s' : '16 × i8g.2xlarge · 246.0 s cold S3',
     guideLink: isZh.value ? '/zh/guide/local-to-cluster' : '/guide/local-to-cluster',
-    guideLabel: isZh.value ? '本地到集群指南 →' : 'Local to Cluster →',
+    guideLabel: isZh.value ? '本地到集群 →' : 'Cluster Guide →',
   },
 ])
 
@@ -259,20 +257,20 @@ const benchScales = computed<BenchScale[]>(() => [
     num: `${sf100Total} s`,
     badge: isZh.value ? `${allSummary.goose_wins}/${allSummary.count} 胜 · 0 落盘` : `${allSummary.goose_wins}/${allSummary.count} WINS · 0 SPILL`,
     copy: isZh.value
-      ? `单机 16 核冷读 100 GB Parquet 全量 121 题（TPC-H + ClickBench + TPC-DS）——几何平均提速 ${sf100Geomean}×，峰值内存仅为基线 ${sf100Rss}×，全程零落盘。`
-      : `All ${allSummary.count} cold-cache Parquet queries across TPC-H, ClickBench, and TPC-DS on 16 cores — ${sf100Geomean}× geomean speedup at ${sf100Rss}× peak RSS with zero disk spill.`,
+      ? `16 核冷读 100 GB 全量 121 题，快 ${sf100Geomean}×，峰值内存仅 ${sf100Rss}×。`
+      : `121 cold Parquet queries on 16 cores — ${sf100Geomean}× faster at ${sf100Rss}× peak RSS.`,
     facts: [
-      [isZh.value ? '测试机型' : 'HARDWARE', '1 × i8g.4xlarge (16 vCPU)'],
-      [isZh.value ? '内存与落盘' : 'MEMORY', isZh.value ? `${sf100Rss}× 峰值内存 · 0 落盘` : `${sf100Rss}× peak RSS · 0 spill`],
+      [isZh.value ? '机型' : 'HARDWARE', '1 × i8g.4xlarge (16 vCPU)'],
+      [isZh.value ? '内存' : 'MEMORY', isZh.value ? `${sf100Rss}× 峰值 · 0 落盘` : `${sf100Rss}× RSS · 0 spill`],
     ],
-    visTitle: isZh.value ? '100 GB 冷缓存总耗时与内存对比（越低越好）' : '100 GB COLD-CACHE WALL TIME & RSS (LOWER IS BETTER)',
+    visTitle: isZh.value ? '耗时与内存（越低越好）' : 'WALL TIME & RSS (LOWER IS BETTER)',
     legend: [
       ['var(--gl-accent)', 'GooseDB'],
-      ['#9DA4B4', isZh.value ? '单机基线' : 'Single-Node Baseline'],
+      ['#9DA4B4', isZh.value ? '基线' : 'Baseline'],
     ],
     rows: [
       {
-        name: isZh.value ? '121 题冷读总耗时' : 'All 121 Cold Queries (Total)',
+        name: isZh.value ? '121 题冷读总耗时' : '121 Cold Queries',
         gooseText: `${sf100Total} s`,
         peerText: `${sf100Peer} s`,
         goosePct: sf100Pct,
@@ -280,7 +278,7 @@ const benchScales = computed<BenchScale[]>(() => [
         tone: 'goose',
       },
       {
-        name: isZh.value ? '峰值内存占用（几何平均）' : 'Peak Memory Footprint (Geomean)',
+        name: isZh.value ? '峰值内存（几何平均）' : 'Peak RSS (Geomean)',
         gooseText: `${sf100Rss}×`,
         peerText: '1.00×',
         goosePct: Math.round(allSummary.rss_geomean_ratio * 100),
@@ -288,7 +286,7 @@ const benchScales = computed<BenchScale[]>(() => [
         tone: 'teal',
       },
       {
-        name: isZh.value ? '硬内存上限压测（512 MiB · 1400 万行 Join）' : 'Hard-Cap Stress (512 MiB · 14M-row Join)',
+        name: isZh.value ? '512 MiB 上限 · 1400 万行 Join' : '512 MiB Cap · 14M Join',
         gooseText: isZh.value ? '~19 s · 0 OOM' : '~19 s · 0 OOM',
         goosePct: 32,
         tone: 'teal',
@@ -300,22 +298,22 @@ const benchScales = computed<BenchScale[]>(() => [
     label: isZh.value ? '1 TB · 单机' : '1 TB · Single Node',
     labelShort: isZh.value ? '1TB 单机' : '1 TB · 1N',
     num: '449.8 s',
-    badge: isZh.value ? '1.83× 几何平均' : '1.83× GEOMEAN',
+    badge: isZh.value ? '1.83× 提速' : '1.83× GEOMEAN',
     copy: isZh.value
-      ? '单台 32 核 NVMe 主机冷读 1 TB 全量 121 题，赢下 117/121 题且峰值内存比基线低 62–71%，TPC-H 22/22 全部无 OOM 跑完。'
-      : 'Full 1 TB analytical suite on one 32-core NVMe host — winning 117 of 121 queries while keeping peak memory 62–71% lower than baseline.',
+      ? '单机冷读 1 TB 赢 117/121 题，峰值内存低 62–71%，全程零 OOM。'
+      : '117/121 wins on 1 TB cold NVMe, 62–71% lower peak RSS, zero OOM.',
     facts: [
-      [isZh.value ? '测试机型' : 'HARDWARE', '1 × i8g.8xlarge (32 vCPU)'],
-      [isZh.value ? '峰值内存' : 'PEAK RSS', isZh.value ? '较基线低 62–71%' : '62–71% lower vs baseline'],
+      [isZh.value ? '机型' : 'HARDWARE', '1 × i8g.8xlarge (32 vCPU)'],
+      [isZh.value ? '内存' : 'PEAK RSS', isZh.value ? '低 62–71%' : '62–71% lower'],
     ],
-    visTitle: isZh.value ? '1 TB 单机冷读 NVMe 实测（越低越好）' : '1 TB SINGLE-NODE COLD NVME (LOWER IS BETTER)',
+    visTitle: isZh.value ? '1 TB 单机冷读（越低越好）' : '1 TB COLD NVME (LOWER IS BETTER)',
     legend: [
       ['var(--gl-accent)', 'GooseDB'],
-      ['#9DA4B4', isZh.value ? '单机基线' : 'Single-Node Baseline'],
+      ['#9DA4B4', isZh.value ? '基线' : 'Baseline'],
     ],
     rows: [
       {
-        name: isZh.value ? '121 题 1 TB 冷读总耗时' : '121-Query 1 TB Cold Total',
+        name: isZh.value ? '121 题 · 1 TB 冷读' : '121 Queries · 1 TB',
         gooseText: '449.8 s',
         peerText: '823.1 s',
         goosePct: 55,
@@ -323,7 +321,7 @@ const benchScales = computed<BenchScale[]>(() => [
         tone: 'goose',
       },
       {
-        name: isZh.value ? '峰值内存占用（相对基线）' : 'Peak Memory Footprint (Relative)',
+        name: isZh.value ? '峰值内存' : 'Peak RSS',
         gooseText: '0.35×',
         peerText: '1.00×',
         goosePct: 35,
@@ -331,8 +329,8 @@ const benchScales = computed<BenchScale[]>(() => [
         tone: 'teal',
       },
       {
-        name: isZh.value ? '逐行结果校验通过率' : 'Row-for-Row Verification',
-        gooseText: '121 / 121 exact',
+        name: isZh.value ? '逐行结果校验' : 'Exact Verification',
+        gooseText: '121 / 121',
         goosePct: 100,
         tone: 'teal',
       },
@@ -345,35 +343,35 @@ const benchScales = computed<BenchScale[]>(() => [
     num: '246.0 s',
     badge: '1.03B ROWS/S',
     copy: isZh.value
-      ? '同一条 SQL 无需改写，扩展到 16 台无状态 Spot 节点直读冷 S3 Standard：TPC-H 22 题 4 分 06 秒跑完，0 落盘，总算力成本约 $0.21。'
-      : 'The exact same SQL scaled across 16 stateless Spot workers reading 1 TB straight from cold S3 Standard — 4 min 06 s total, zero spill, ~$0.21 compute.',
+      ? '16 台 Spot 节点直读冷 S3，0 落盘，总算力约 $0.21。'
+      : 'Same SQL on 16 Spot workers reading cold S3 — 0 spill, ~$0.21 compute.',
     facts: [
-      [isZh.value ? '集群规模' : 'CLUSTER', '16 × i8g.2xlarge (128 vCPU)'],
-      [isZh.value ? '估算算力成本' : 'EST. COMPUTE', isZh.value ? '约 $0.21 AWS Spot · 冷 S3' : '~$0.21 AWS Spot · Cold S3'],
+      [isZh.value ? '集群' : 'CLUSTER', '16 × i8g.2xlarge (128 vCPU)'],
+      [isZh.value ? '算力成本' : 'COMPUTE', isZh.value ? '约 $0.21 Spot · 冷 S3' : '~$0.21 Spot · Cold S3'],
     ],
-    visTitle: isZh.value ? '1 TB 冷 S3 16 节点扩展亮点' : '1 TB COLD S3 SCALE-OUT HIGHLIGHTS',
+    visTitle: isZh.value ? '1 TB 冷 S3 扩展实测' : '1 TB COLD S3 SCALE-OUT',
     legend: [
-      ['var(--gl-series-2)', isZh.value ? '16 节点弹性集群' : '16-Node Elastic Flock'],
-      ['var(--gl-accent)', isZh.value ? '单机 NVMe 参考' : '1-Node NVMe Reference'],
+      ['var(--gl-series-2)', isZh.value ? '16 节点' : '16-Node Flock'],
+      ['var(--gl-accent)', isZh.value ? '单机参考' : '1-Node NVMe'],
     ],
     rows: [
       {
-        name: isZh.value ? 'TPC-H SF1000 全套 22 题' : 'TPC-H SF1000 All 22 Queries',
-        gooseText: isZh.value ? '246.0 s（冷 S3）' : '246.0 s (Cold S3)',
-        peerText: isZh.value ? '449.8 s（单机 NVMe）' : '449.8 s (1-Node NVMe)',
+        name: isZh.value ? 'TPC-H SF1000（22 题）' : 'TPC-H SF1000 (22Q)',
+        gooseText: isZh.value ? '246.0 s（冷 S3）' : '246.0 s (S3)',
+        peerText: isZh.value ? '449.8 s（单机）' : '449.8 s (1N)',
         goosePct: 55,
         peerPct: 100,
         tone: 'teal',
       },
       {
-        name: isZh.value ? 'Q01 全表扫描（60 亿行 lineitem）' : 'Q01 Full Scan (6B lineitem rows)',
-        gooseText: '5.85 s · 1.03B rows/s',
+        name: isZh.value ? 'Q01 扫描（60 亿行）' : 'Q01 Scan (6B rows)',
+        gooseText: '5.85 s · 1.03B/s',
         goosePct: 88,
         tone: 'teal',
       },
       {
-        name: isZh.value ? '跨阶段直连 Shuffle 与落盘' : 'Inter-Stage Shuffle & Spill',
-        gooseText: isZh.value ? 'Direct TCP · 0 落盘' : 'Direct TCP · 0 spill',
+        name: 'Direct TCP Shuffle',
+        gooseText: isZh.value ? '0 落盘' : '0 spill',
         goosePct: 72,
         tone: 'goose',
       },
@@ -406,8 +404,8 @@ const flockCrew = computed<FlockMember[]>(() => [
     role: isZh.value ? 'IO 通信工兵' : 'IO Comms',
     metric: 'DIRECT TCP · ARROW IPC',
     desc: isZh.value
-      ? '背压流控与零拷贝直连 Shuffle，把节点间数据传输压到极致。'
-      : 'Credit-based backpressure and zero-copy Direct TCP / object-store shuffle between stages.',
+      ? '零拷贝 Direct TCP 与背压流控 Shuffle。'
+      : 'Zero-copy Direct TCP & credit-based shuffle.',
     src: withBase('/brand/workers/worker-01-comms.webp'),
     alt: 'Worker 01 IO Comms Goose',
     z: 1,
@@ -419,8 +417,8 @@ const flockCrew = computed<FlockMember[]>(() => [
     role: isZh.value ? '重载扫描工兵' : 'Parquet Scan',
     metric: '1.03B ROWS/S · COLD S3',
     desc: isZh.value
-      ? '谓词下推、行组裁剪与并行异步预取，冷读 Parquet 与 Iceberg 不减速。'
-      : 'Predicate pushdown, row-group pruning, and parallel async prefetch on cold NVMe & S3.',
+      ? '谓词下推、行组裁剪与并行异步预取。'
+      : 'Row-group pruning and async prefetch on NVMe & S3.',
     src: withBase('/brand/workers/worker-02-ibeam.webp'),
     alt: 'Worker 02 Heavy Lift Parquet Scan Goose',
     z: 2,
@@ -432,8 +430,8 @@ const flockCrew = computed<FlockMember[]>(() => [
     role: isZh.value ? '首席系统架构鹅' : 'Chief Systems Goose',
     metric: '121/121 VERIFIED · 0 OOM',
     desc: isZh.value
-      ? '统一规划与有界调度，让单机进程与弹性集群跑同一条 SQL 计划。'
-      : 'Unified optimizer and bounded scheduler running the exact same SQL locally or across a flock.',
+      ? '统一优化器与有界调度，单机集群同计划。'
+      : 'One optimizer & bounded scheduler, laptop to flock.',
     src: withBase('/brand/mascot-builder-vest.webp'),
     alt: 'Chief Systems Goose with hard hat, reflective vest, coffee and clipboard',
     z: 3,
@@ -445,8 +443,8 @@ const flockCrew = computed<FlockMember[]>(() => [
     role: isZh.value ? '向量执行工兵' : 'Vector Exec',
     metric: 'SIMD · 1.83× GEOMEAN',
     desc: isZh.value
-      ? '面向列存批处理的 Rust SIMD 向量化算子，跑满每一颗 CPU 核心。'
-      : 'Columnar vectorized Rust operators tuned to saturate every CPU core and L2/L3 cache line.',
+      ? '列存 Rust SIMD 算子，跑满每颗核心。'
+      : 'Columnar Rust SIMD operators built to saturate every core.',
     src: withBase('/brand/workers/worker-03-rack.webp'),
     alt: 'Worker 03 Server Rack Vector Exec Goose',
     z: 2,
@@ -458,8 +456,8 @@ const flockCrew = computed<FlockMember[]>(() => [
     role: isZh.value ? '内存落盘卫士' : 'Spill Guard',
     metric: 'LZ4 SPILL · HARD CAP',
     desc: isZh.value
-      ? '硬性内存上限保护与自动 LZ4 磁盘落盘，512 MiB 下照样稳定跑完千万行 Join。'
-      : 'Strict memory cap enforcement with automatic LZ4 grace-hash spill — zero OOM surprises.',
+      ? '硬内存上限 + 自动 LZ4 落盘，全程零 OOM。'
+      : 'Hard memory caps with automatic LZ4 spill — zero OOM.',
     src: withBase('/brand/workers/worker-04-guard.webp'),
     alt: 'Worker 04 Spill Guard Goose',
     z: 1,
@@ -507,7 +505,7 @@ const streetStickers = computed(() => [
         <div class="v2-hero-copy">
           <span class="v2-kicker">
             <span class="v2-kicker-dot" aria-hidden="true" />
-            {{ isZh ? '开源 RUST 分析型 SQL 引擎' : 'OPEN-SOURCE RUST SQL ENGINE' }}
+            {{ isZh ? '开源 RUST SQL 引擎' : 'RUST ANALYTICAL SQL ENGINE' }}
           </span>
           <h1 id="home-heading" class="v2-hero-h1">
             <template v-if="isZh">
@@ -520,8 +518,8 @@ const streetStickers = computed(() => [
           <p class="v2-hero-sub">
             {{
               isZh
-                ? '在笔记本进程内原地查询 Parquet 与 Apache Iceberg，或把同一条 SQL 无缝分发到无状态弹性集群——有界内存，无需目录服务。'
-                : 'Query Parquet and Apache Iceberg in-process on a laptop, or dispatch the exact same SQL across stateless workers — bounded memory, zero catalog server required.'
+                ? '单机进程内直查 Parquet 与 Iceberg，同一条 SQL 无缝扩至无状态集群。'
+                : 'Query Parquet & Iceberg in-process, or run the same SQL on stateless workers.'
             }}
           </p>
           <div class="v2-hero-actions">
@@ -543,7 +541,6 @@ const streetStickers = computed(() => [
             </a>
           </div>
           <div class="v2-hero-note">
-            <span class="v2-hero-note-label">{{ isZh ? '零依赖 Python 与静态 CLI' : 'Zero-dep Python & static CLI' }}</span>
             <button type="button" class="v2-pip-pill" @click="copyPip" :title="isZh ? '点击复制' : 'Click to copy'">
               <span class="v2-pip-cmd">
                 <span class="v2-pip-prompt" aria-hidden="true">$</span>
@@ -573,13 +570,13 @@ const streetStickers = computed(() => [
       <div class="v2-wrap">
         <div class="v2-band-head">
           <div>
-            <span class="v2-kicker">{{ isZh ? '01 · 架构演进' : '01 · ARCHITECTURE CONTINUUM' }}</span>
+            <span class="v2-kicker">{{ isZh ? '01 · 架构' : '01 · ARCHITECTURE' }}</span>
             <h2 id="arch-heading" class="v2-band-h2">
-              {{ isZh ? '同一条 SQL 计划，三种运行拓扑。' : 'One SQL plan, three execution topologies.' }}
+              {{ isZh ? '同一条 SQL，三种拓扑。' : 'One SQL plan, three topologies.' }}
             </h2>
           </div>
           <a :href="withBase(isZh ? '/zh/architecture/' : '/architecture/')" class="v2-band-link">
-            {{ isZh ? '阅读系统架构 →' : 'Architecture & trade-offs →' }}
+            {{ isZh ? '系统架构 →' : 'Architecture →' }}
           </a>
         </div>
 
@@ -651,10 +648,10 @@ const streetStickers = computed(() => [
           </div>
           <div class="v2-head-links">
             <a :href="withBase(isZh ? '/zh/benchmarks/' : '/benchmarks/')" class="v2-band-link">
-              {{ isZh ? '完整 121 题矩阵 →' : 'Full 121-query matrix →' }}
+              {{ isZh ? '121 题矩阵 →' : '121-query matrix →' }}
             </a>
             <a :href="withBase(isZh ? '/zh/benchmarks/reproduce' : '/benchmarks/reproduce')" class="v2-band-link v2-band-link-muted">
-              {{ isZh ? '复现协议 →' : 'Reproduce →' }}
+              {{ isZh ? '复现 →' : 'Reproduce →' }}
             </a>
           </div>
         </div>
@@ -676,7 +673,7 @@ const streetStickers = computed(() => [
                 <span class="v2-bench-tab-short">{{ scale.labelShort }}</span>
               </button>
             </div>
-            <span class="v2-bench-method">COLD CACHE · POSIX_FADVISE(DONTNEED) · ROW-VERIFIED</span>
+            <span class="v2-bench-method">COLD CACHE · ROW-VERIFIED</span>
           </div>
 
           <div class="v2-bench-body">
@@ -731,15 +728,15 @@ const streetStickers = computed(() => [
         <div class="v2-band-head">
           <div>
             <span class="v2-kicker">
-              {{ isZh ? '03 · 施工鹅群 · 5 层独立 WORKER' : '03 · EXECUTION CREW · FROM ONE GOOSE TO A FLOCK' }}
+              {{ isZh ? '03 · 执行鹅群' : '03 · EXECUTION CREW' }}
             </span>
             <h2 id="flock-crew-heading" class="v2-band-h2">
-              {{ isZh ? '五只工兵鹅，撑起每一段分布式执行。' : 'Five specialists behind every distributed stage.' }}
+              {{ isZh ? '五只工兵鹅，撑起分布式执行。' : 'Five specialists per stage.' }}
             </h2>
           </div>
           <span class="v2-wip-pill">
             <span class="v2-wip-led" aria-hidden="true" />
-            {{ isZh ? '高速迭代 · 暂勿用于生产' : 'UNDER ULTRA-FAST CONSTRUCTION · NON-PROD' }}
+            {{ isZh ? '施工中 · 暂勿用于生产' : 'UNDER CONSTRUCTION · NON-PROD' }}
           </span>
         </div>
 
@@ -801,7 +798,7 @@ const streetStickers = computed(() => [
       <div class="v2-wrap">
         <div class="v2-sticker-bar">
           <span class="v2-kicker v2-kicker-muted">
-            {{ isZh ? 'GEESELABS 实验室贴纸 · BUILT BY SYSTEMS ENGINEERS' : 'GEESELABS VINYL PACK · BUILT BY SYSTEMS ENGINEERS' }}
+            {{ isZh ? 'GEESELABS 实验室贴纸' : 'GEESELABS VINYL PACK' }}
           </span>
           <div class="v2-sticker-row">
             <img
@@ -823,8 +820,8 @@ const streetStickers = computed(() => [
             <p class="v2-footer-tagline">
               {{
                 isZh
-                  ? '由 GeeseLabs 构建的开源 Rust 分析型 SQL 引擎 · Apache-2.0 许可。'
-                  : 'Open-source Rust analytical SQL engine by GeeseLabs · Apache-2.0 licensed.'
+                  ? '开源 Rust 分析型 SQL 引擎 · Apache-2.0。'
+                  : 'Rust analytical SQL engine · Apache-2.0.'
               }}
             </p>
             <div class="v2-footer-rss">
@@ -2090,9 +2087,6 @@ const streetStickers = computed(() => [
     gap: 6px;
     flex-direction: column;
     align-items: stretch;
-  }
-  .v2-hero-note-label {
-    display: none;
   }
   .v2-pip-pill {
     width: 100%;
