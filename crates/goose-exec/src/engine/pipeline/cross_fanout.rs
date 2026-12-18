@@ -94,9 +94,7 @@ fn sink_supports_cross_fanout(sink_kind: &PipelineSinkKind<'_>) -> bool {
     sink_kind.supports_parallel_unmatched()
         || matches!(
             sink_kind.target(),
-            PipelineSinkKind::Pull(_)
-                | PipelineSinkKind::GracePull(_)
-                | PipelineSinkKind::TableSink { .. }
+            PipelineSinkKind::Pull(_) | PipelineSinkKind::TableSink { .. }
         )
 }
 
