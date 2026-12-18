@@ -95,6 +95,12 @@ The generic join builds a `HashJoinTable` with hashed keys (`Storage::Generic`) 
 | `join-in-membership-index` | `crates/goose-exec/src/operators/subquery_join.rs:394` | An `IN` mark join without a fallible residual. | Per-row equality over the subquery domain. | SF5 Parquet: TPC-DS DS45. |
 | `join-set-op-dedup` | `crates/goose-exec/src/engine/set_op_dedup.rs:351,465` | `INTERSECT` or `EXCEPT` (without `ALL`): a key-only distinct aggregate over a null-safe semi or anti join without a residual. | A semi or anti join followed by a hash aggregate. | Expected: TPC-DS DS08, DS14, DS38 (`INTERSECT`) and DS87 (`EXCEPT`); not yet measured. |
 
+### Windows
+
+| Id | Selection point | Selected when | Generic path when off | TPC-H / TPC-DS |
+| --- | --- | --- | --- | --- |
+| `window-prefix-scan` | `crates/goose-exec/src/operators/window.rs:927,1564` | Unbounded `SUM`, `COUNT` or `AVG` windows ending at the current row over one or two fixed-width ordering keys. Input batches that are already ordered and non-overlapping skip the sort. | Sort row indices, materialize peer ranges and evaluate each frame. | Not yet measured. |
+
 ## Paths without a switch
 
 | Path | Selection point | Reason |
