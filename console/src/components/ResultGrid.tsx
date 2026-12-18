@@ -1,3 +1,5 @@
+import { WidthHandle } from "./WidthHandle";
+import { useGridSelection } from "./useGridSelection";
 import {
   AlertTriangle,
   ArrowDown,
@@ -5,6 +7,7 @@ import {
   ArrowUpDown,
   BarChart2,
   Filter,
+  Pin,
   Loader2,
   RotateCcw,
   X,
@@ -158,6 +161,7 @@ export function ResultGrid({
   const filterSeqRef = useRef(1);
 
   const [top, setTop] = useState(0);
+  const [viewport, setViewport] = useState(0);
   const [height, setHeight] = useState(400);
   const [headerHeight, setHeaderHeight] = useState(ROW_HEIGHT);
   const [hScroll, setHScroll] = useState({ canLeft: false, canRight: false, overflows: false });
@@ -170,12 +174,28 @@ export function ResultGrid({
   const [showColumns, setShowColumns] = useState(false);
   const [inspectFilter, setInspectFilter] = useState("");
   const [inspectSort, setInspectSort] = useState<{ index: number; descending: boolean } | null>(null);
-  const [cell, setCell] = useState<{ index: number; column: number; name: string; text: string } | null>(null);
+  const [filterOpen, setFilterOpen] = useState(false);
+  const filterToggle = useRef<HTMLButtonElement>(null);
+  const [pin, setPin] = useState<number | null>(null);
+  const [widths, setWidths] = useState<Record<number, number>>({});
+  const order = job.schema.map((_, i) => i);
+  if (pin !== null && pin < order.length) order.unshift(...order.splice(pin, 1));
+  const headerWidth = (col: FieldDto) => 84 + col.name.length * 7 + (stackedHeaders ? 0 : col.data_type.length * 6);
+  const columnWidths = job.schema.map((col, i) =>
+    widths[i] ?? Math.min(320, Math.max(128, headerWidth(col))));
+  // Keep the remaining columns reachable even after the pane narrows.
+  if (pin !== null && columnWidths[pin] && viewport) {
+    columnWidths[pin] = Math.min(columnWidths[pin], Math.max(92, viewport - 164));
+  }
+  const closeFilter = () => {
+    setFilterOpen(false);
+    filterToggle.current?.focus();
+  };
 
   async function copyCell(text: string) {
     try {
       await navigator.clipboard.writeText(text);
-      toast("Cell copied");
+      toast("Copied");
     } catch {
       toast("Copy unavailable");
     }
@@ -215,7 +235,9 @@ export function ResultGrid({
     setInspect(null);
     setInspectFilter("");
     setInspectSort(null);
-    setCell(null);
+    setPin(null);
+    setWidths({});
+    setFilterOpen(false);
     setTop(0);
     setPage(null);
     if (host.current) host.current.scrollTop = 0;
@@ -263,6 +285,7 @@ export function ResultGrid({
     const el = host.current;
     if (!el) return;
     const measure = () => {
+      setViewport(el.clientWidth);
       setHeight(el.clientHeight || 400);
       const th = theadRef.current?.offsetHeight;
       if (th && th > 0) setHeaderHeight(th);
@@ -435,6 +458,11 @@ export function ResultGrid({
     return rows;
   }, [clientFallback, fallbackRows, page, inspect, inspectFilter, inspectSort]);
 
+  const { select, keyDown, bounds, selectedText, setRange } = useGridSelection(host, sample, job.schema, order, copyCell);
+  useEffect(() => setRange(null), [viewKey, inspectFilter, inspectSort, page, setRange]);
+  const single = bounds && bounds.left === bounds.right && bounds.top === bounds.bottom;
+  const rowPositions = useMemo(() => new Map(sample.map((entry, pos) => [entry.index, pos])), [sample]);
+
   const shown = useMemo(() => {
     if (inspect !== null) return sample;
     if (clientFallback && fallbackRows !== null) {
@@ -470,7 +498,7 @@ export function ResultGrid({
       );
       return;
     }
-    setCell(null);
+    setRange(null);
     setViewErrorState(null);
     resetScrollTop();
     setServerSort((prev) => {
@@ -495,16 +523,17 @@ export function ResultGrid({
       value: unary ? "" : draftValue,
     };
     setActiveFilters((prev) => [...prev, next]);
+    closeFilter();
     setDraftValue("");
     setViewErrorState(null);
-    setCell(null);
+    setRange(null);
     resetScrollTop();
   };
 
   const handleRemoveFilter = (id: string) => {
     setActiveFilters((prev) => prev.filter((f) => f.id !== id));
     setViewErrorState(null);
-    setCell(null);
+    setRange(null);
     resetScrollTop();
   };
 
@@ -514,7 +543,7 @@ export function ResultGrid({
     setViewTotal(null);
     setViewErrorState(null);
     setClientFallback(false);
-    setCell(null);
+    setRange(null);
     resetScrollTop();
   };
 
@@ -575,6 +604,30 @@ export function ResultGrid({
           </span>
         </div>
         <div className="result-summary-right">
+          {hScroll.overflows && (
+            <div className="result-hscroll-cue" data-testid="result-hscroll-cue">
+              <button
+                type="button"
+                className="result-hscroll-btn" title={hScroll.canRight ? "Scroll horizontally" : "Back to first column"}
+                onClick={() => {
+                  const el = host.current;
+                  if (!el) return;
+                  const step = Math.max(180, Math.round(el.clientWidth * 0.65));
+                  const delta = hScroll.canRight ? step : -el.scrollLeft;
+                  el.scrollBy({ left: delta, behavior: "smooth" });
+                }}
+              >
+                {fmtNum(job.schema.length)} cols {hScroll.canRight ? "→" : "←"}
+              </button>
+            </div>
+          )}
+          {inspect === null && sourceTotal > 0 && job.schema.length > 0 && (
+            <button type="button" ref={filterToggle} aria-expanded={filterOpen}
+              className={`soft-btn result-inspect-btn${filterOpen || isFiltered ? " result-btn-active" : ""}`}
+              onClick={() => setFilterOpen(!filterOpen)}>
+              <Filter size={12} /> Filter{isFiltered ? " (" + activeFilters.length + ")" : ""}
+            </button>
+          )}
           {sourceTotal > 0 && job.schema.length > 0 && (
             <button
               className={`soft-btn result-inspect-btn${showColumns ? " result-btn-active" : ""}`}
@@ -590,10 +643,11 @@ export function ResultGrid({
               className={`soft-btn result-inspect-btn${inspect !== null ? " result-btn-active" : ""}`}
               onClick={() => {
                 const nextInspect = inspect === null ? offset : null;
+                setFilterOpen(false);
                 setInspect(nextInspect);
                 setInspectFilter("");
                 setInspectSort(null);
-                setCell(null);
+                setRange(null);
                 if (host.current) {
                   host.current.scrollTop =
                     nextInspect !== null
@@ -611,61 +665,55 @@ export function ResultGrid({
         </div>
       </div>
 
-      {inspect === null && sourceTotal > 0 && job.schema.length > 0 && (
-        <div className="result-filter-bar" aria-label="Full-result filter and sort bar">
-          <form className="result-filter-form" onSubmit={handleApplyFilter}>
-            <span className="result-filter-label" aria-hidden="true">
-              <Filter size={12} />
-              Filter
-            </span>
-            <select
-              className="result-filter-select"
-              aria-label="Filter column"
-              value={draftCol}
-              onChange={(e) => setDraftCol(Number(e.target.value))}
-            >
-              {job.schema.map((col, idx) => (
-                <option key={idx} value={idx}>
-                  {col.name}
-                </option>
-              ))}
-            </select>
-            <select
-              className="result-filter-op"
-              aria-label="Filter operator"
-              value={draftOp}
-              onChange={(e) => setDraftOp(e.target.value as ResultFilterOp)}
-            >
-              {FILTER_OPS.map((op) => (
-                <option key={op.value} value={op.value}>
-                  {op.label}
-                </option>
-              ))}
-            </select>
-            <input
-              ref={valueInputRef}
-              className="result-filter-input"
-              aria-label="Filter value"
-              placeholder={unaryDraft ? "No value needed" : "Value…"}
-              disabled={unaryDraft}
-              value={unaryDraft ? "" : draftValue}
-              onChange={(e) => setDraftValue(e.target.value)}
-            />
-            <button type="submit" className="soft-btn soft-btn-outlined result-filter-apply">
-              Apply
-            </button>
-            {hasServerView && (
-              <button
-                type="button"
-                className="soft-btn result-filter-clear"
-                aria-label="Clear filters and sort"
-                onClick={handleClearView}
+      {inspect === null && (filterOpen || hasServerView) && (
+        <div className="result-filter-bar" aria-label={scopeTag + " filters"}>
+          {filterOpen && (
+            <form className="result-filter-form" onSubmit={handleApplyFilter}
+              onKeyDown={(e) => { if (e.key === "Escape") closeFilter(); }}>
+              <span className="result-filter-label" aria-hidden="true">
+                <Filter size={12} />
+                {scopeTag}
+              </span>
+              <select
+                className="result-filter-select"
+                autoFocus
+                aria-label="Filter column"
+                value={draftCol}
+                onChange={(e) => setDraftCol(Number(e.target.value))}
               >
-                <RotateCcw size={11} />
-                Clear
+                {job.schema.map((col, idx) => (
+                  <option key={idx} value={idx}>
+                    {col.name}
+                  </option>
+                ))}
+              </select>
+              <select
+                className="result-filter-op"
+                aria-label="Filter operator"
+                value={draftOp}
+                onChange={(e) => setDraftOp(e.target.value as ResultFilterOp)}
+              >
+                {FILTER_OPS.map((op) => (
+                  <option key={op.value} value={op.value}>
+                    {op.label}
+                  </option>
+                ))}
+              </select>
+              <input
+                ref={valueInputRef}
+                className="result-filter-input"
+                aria-label="Filter value"
+                placeholder={unaryDraft ? "No value needed" : "Value…"}
+                disabled={unaryDraft}
+                value={unaryDraft ? "" : draftValue}
+                onChange={(e) => setDraftValue(e.target.value)}
+              />
+              <button type="submit" className="soft-btn soft-btn-outlined result-filter-apply">
+                Apply
               </button>
-            )}
-          </form>
+              <button type="button" className="soft-btn" aria-label="Close filter" onClick={closeFilter}><X size={14} /></button>
+            </form>
+          )}
 
           {(activeFilters.length > 0 || serverSort !== null) && (
             <div className="result-filter-pills" role="list" aria-label="Active sort and filters">
@@ -716,6 +764,16 @@ export function ResultGrid({
                   </Fragment>
                 );
               })}
+              <span className="result-filter-label">{scopeTag}</span>
+              <button
+                type="button"
+                className="soft-btn result-filter-clear"
+                aria-label="Clear filters and sort"
+                onClick={handleClearView}
+              >
+                <RotateCcw size={11} />
+                Clear
+              </button>
             </div>
           )}
         </div>
@@ -723,6 +781,7 @@ export function ResultGrid({
 
       {inspect !== null && (
         <div className="result-tools">
+          <span>Current sample</span>
           <input
             className="nb-input"
             style={{ maxWidth: 260, height: 26, fontSize: 12 }}
@@ -758,24 +817,6 @@ export function ResultGrid({
           </button>
         </div>
       )}
-      {hScroll.overflows && (
-        <div className="result-hscroll-cue" data-testid="result-hscroll-cue">
-          <span className="result-hscroll-count">{fmtNum(job.schema.length)} columns</span>
-          <button
-            type="button"
-            className="result-hscroll-btn"
-            onClick={() => {
-              const el = host.current;
-              if (!el) return;
-              const step = Math.max(180, Math.round(el.clientWidth * 0.65));
-              const delta = hScroll.canRight ? step : -el.scrollLeft;
-              el.scrollBy({ left: delta, behavior: "smooth" });
-            }}
-          >
-            {hScroll.canRight ? "Scroll horizontally →" : "← Back to first column"}
-          </button>
-        </div>
-      )}
       <div className="result-body">
         <div className="result-scroll-wrap">
           <div
@@ -783,18 +824,25 @@ export function ResultGrid({
             ref={host}
             tabIndex={0}
             aria-label="Result rows"
+            onKeyDown={keyDown}
+            style={{ scrollPaddingTop: headerHeight, scrollPaddingLeft: 64 + (pin === null ? 0 : columnWidths[pin] ?? 0) }}
             onScroll={(e) => {
               setTop(e.currentTarget.scrollTop);
               syncHScroll(e.currentTarget);
             }}
           >
-            <table
+            <table style={{ width: columnWidths.reduce((sum, width) => sum + width, 64) }}
               className={`result-grid${stackedHeaders ? " result-grid-stacked" : ""}${loading && hasServerView ? " result-grid-loading" : ""}`}
             >
+              <colgroup>
+                <col style={{ width: 64 }} />
+                {order.map((i) => <col key={i} style={{ width: columnWidths[i] }} />)}
+              </colgroup>
               <thead ref={theadRef}>
                 <tr>
                   <th className="row-num-col">#</th>
-                  {job.schema.map((col, i) => {
+                  {order.map((i) => {
+                    const col = job.schema[i];
                     const meta = colMeta[i];
                     const activeDir =
                       inspect !== null
@@ -826,6 +874,7 @@ export function ResultGrid({
                       <th
                         key={i}
                         aria-sort={ariaSort}
+                        data-pinned={pin === i || undefined}
                         className={`${meta.numeric ? "numeric" : ""}${activeDir ? " col-sorted" : ""}`}
                         title={`${col.name} (${col.data_type}) — click to sort ${inspect === null ? "full result" : "inspected rows"}`}
                       >
@@ -859,6 +908,20 @@ export function ResultGrid({
                             </span>
                           )}
                         </button>
+                        <button className="grid-pin" aria-pressed={pin === i}
+                          title={(pin === i ? "Unpin " : "Pin ") + col.name}
+                          onClick={() => {
+                            setPin(pin === i ? null : i);
+                            setRange(null);
+                            if (host.current) host.current.scrollLeft = 0;
+                          }}><Pin size={12} /></button>
+                        <WidthHandle label={"Resize " + col.name} width={columnWidths[i]} min={92} max={640}
+                          onChange={(w) => setWidths((prev) => ({ ...prev, [i]: w }))}
+                          onReset={() => {
+                            const chars = sample.reduce((n, r) => Math.max(n, formatCell(r.row[i], col.data_type).text.length), 0);
+                            const header = headerWidth(col);
+                            setWidths((prev) => ({ ...prev, [i]: Math.min(640, Math.max(100, header, 26 + chars * 8)) }));
+                          }} />
                       </th>
                     );
                   })}
@@ -885,7 +948,9 @@ export function ResultGrid({
                     <th scope="row" className="row-num-col">
                       {fmtNum(index + 1)}
                     </th>
-                    {row.map((value, i) => {
+                    {order.map((i, x) => {
+                      const value = row[i];
+                      const y = rowPositions.get(index)!;
                       const meta = colMeta[i];
                       const f = formatCell(value, job.schema[i]?.data_type);
                       const isNumericCell = meta?.numeric || f.kind === "num";
@@ -893,9 +958,19 @@ export function ResultGrid({
                         <td
                           key={i}
                           className={isNumericCell ? "numeric" : ""}
-                          data-selected={(cell?.index === index && cell.column === i) || undefined}
-                          title="Click to inspect · Double-click to copy"
-                          onClick={() => setCell({ index, column: i, name: job.schema[i].name, text: f.text })}
+                          data-column={i}
+                          data-pinned={pin === i || undefined}
+                          data-selected={bounds && bounds.left <= x && x <= bounds.right && bounds.top <= y && y <= bounds.bottom || undefined}
+                          title="Drag to select · Shift + arrows to extend · Double-click to copy"
+                          onMouseDown={(e) => {
+                            if (e.button !== 0) return;
+                            e.preventDefault();
+                            host.current?.focus({ preventScroll: true });
+                            select({ index, column: i }, e.shiftKey);
+                          }}
+                          onMouseEnter={(e) => {
+                            if (e.buttons === 1 && document.activeElement === host.current) select({ index, column: i }, true);
+                          }}
                           onDoubleClick={() => void copyCell(f.text)}
                         >
                           {f.text}
@@ -928,14 +1003,15 @@ export function ResultGrid({
           />
         )}
       </div>
-      {cell && (
+      {bounds && (
         <aside className="cell-value">
           <strong>
-            {cell.name} · row {fmtNum(cell.index + 1)}
+            {single ? job.schema[order[bounds.left]].name + " · row " + fmtNum(sample[bounds.top].index + 1)
+              : (bounds.bottom - bounds.top + 1) + " rows × " + (bounds.right - bounds.left + 1) + " columns"}
           </strong>
-          <button type="button" onClick={() => void copyCell(cell.text)}>Copy value</button>
-          <button type="button" onClick={() => setCell(null)}>Close</button>
-          <pre>{cell.text}</pre>
+          <button type="button" onClick={() => void copyCell(selectedText())}>{single ? "Copy value" : "Copy TSV"}</button>
+          <button type="button" onClick={() => setRange(null)}>Close</button>
+          {single && <pre>{selectedText()}</pre>}
         </aside>
       )}
     </div>

@@ -927,6 +927,7 @@ dialog#auth-dialog::backdrop {
 .result-workspace { display: flex; flex-direction: column; min-height: 0; flex: 1; }
 .result-workspace.result-stale .result-scroll { opacity: 0.72; }
 .result-summary, .result-tools, .cell-value {
+  flex-wrap: wrap;
   display: flex;
   align-items: center;
   gap: 12px;
@@ -937,7 +938,8 @@ dialog#auth-dialog::backdrop {
 .result-summary {
   justify-content: space-between;
   min-height: 36px;
-  padding: 0 12px;
+  gap: 4px 10px;
+  padding: 4px 12px;
   background: var(--surface-subtle);
   border-bottom: 1px solid var(--border-soft);
 }
@@ -946,13 +948,12 @@ dialog#auth-dialog::backdrop {
   align-items: center;
   gap: 10px;
   min-width: 0;
-  height: 36px;
 }
 .result-summary-right {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  flex-shrink: 0;
+  flex-wrap: wrap;
 }
 .result-summary-main { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 2px; }
 .result-run-origin { color: var(--ink); font-weight: 550; }
@@ -1368,24 +1369,7 @@ dialog#auth-dialog::backdrop {
     transparent 100%
   );
 }
-.result-hscroll-cue {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 4px 10px;
-  background: var(--surface-subtle);
-  border-bottom: 1px solid var(--border-faint);
-  font-size: 11px;
-  color: var(--ink-3);
-  flex-shrink: 0;
-}
-.result-hscroll-count {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  font-size: 10.5px;
-  color: var(--ink-3);
-}
+.result-hscroll-cue { display: flex; }
 .result-hscroll-btn {
   font-size: 11px;
   font-weight: 600;
@@ -1400,6 +1384,8 @@ dialog#auth-dialog::backdrop {
   text-underline-offset: 2px;
 }
 .result-grid {
+  table-layout: fixed;
+  user-select: none;
   border-spacing: 0;
   border-collapse: separate;
   width: max-content;
@@ -1412,7 +1398,6 @@ dialog#auth-dialog::backdrop {
   padding: 3px 12px;
   border-bottom: 1px solid var(--border-faint);
   border-right: 1px solid var(--border-faint);
-  max-width: 32em;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1495,6 +1480,52 @@ dialog#auth-dialog::backdrop {
   font: 400 10.5px var(--font-mono);
   color: var(--ink-muted);
 }
+.width-handle {
+  position: absolute;
+  inset: 0 0 0 auto;
+  width: 7px;
+  cursor: col-resize;
+  touch-action: none;
+  z-index: 1;
+}
+.width-handle:is(:hover, :focus-visible, :active) {
+  background: var(--accent-soft);
+  box-shadow: inset -2px 0 var(--accent);
+}
+#sql-sidebar mark { color: var(--accent); background: var(--accent-soft); }
+.result-grid thead th:not(.row-num-col) {
+  position: relative;
+  padding-inline: 8px 29px;
+}
+.result-grid :is(thead th:not(.row-num-col), td)[data-pinned] {
+  position: sticky;
+  left: 64px;
+  z-index: 1;
+  background: var(--surface-subtle);
+  border-right-color: var(--border);
+}
+.result-grid td[data-pinned][data-selected] {
+  background: linear-gradient(var(--accent-soft), var(--accent-soft)), var(--surface);
+}
+.grid-pin {
+  position: absolute;
+  top: 50%;
+  right: 7px;
+  transform: translateY(-50%);
+  padding: 4px;
+  color: var(--ink-muted);
+  cursor: pointer;
+}
+.grid-pin:is(:hover, :focus-visible, [aria-pressed=true]) { color: var(--accent); }
+.col-head, .col-head-top, .col-name {
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.col-head:not(.col-head-stacked) .col-type-icon { display: none; }
+.col-head .col-name { flex-shrink: 0; max-width: calc(100% - 20px); }
+.col-head small { overflow: hidden; text-overflow: ellipsis; }
 .result-grid tbody tr:hover { background: var(--surface-hover); }
 .result-tools { flex-wrap: wrap; border-bottom: 1px solid var(--border-faint); }
 .cell-value { flex-wrap: wrap; border-top: 1px solid var(--border-soft); }
@@ -2199,7 +2230,10 @@ dialog#auth-dialog::backdrop {
   border: 1px solid var(--border-soft);
   color: var(--ink);
 }
+.result-filter-pill :is(.result-pill-col, strong) { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .result-filter-pill {
+  max-width: 100%;
+  min-width: 0;
   display: inline-flex;
   align-items: center;
   gap: 5px;

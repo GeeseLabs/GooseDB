@@ -1,3 +1,4 @@
+import { completionTables } from "../lib/sql";
 import { autocompletion, closeCompletion, type Completion, type CompletionContext } from "@codemirror/autocomplete";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
 import { quoteIdent } from "../lib/format";
@@ -121,10 +122,12 @@ function buildSqlExtensions(catalog: CatalogView | null) {
     autocomplete: (context: CompletionContext) => {
       if (!catalog || catalog.tables.length === 0) return null;
       const word = context.matchBefore(/[\w$]+/);
-      if (!word && !context.explicit) return null;
+
 
       const docText = context.state.doc.toString();
       const beforeCursor = docText.slice(0, word?.from ?? context.pos);
+      const qualifier = beforeCursor.match(/([\w$]+)\.$/)?.[1];
+      if (!word && !qualifier && !context.explicit) return null;
       const afterTableKw = /\b(?:from|join)\s+$/i.test(beforeCursor);
 
       if (afterTableKw) {
@@ -133,9 +136,7 @@ function buildSqlExtensions(catalog: CatalogView | null) {
           : null;
       }
 
-      const referenced = new Set(
-        Array.from(docText.matchAll(/\b(?:from|join)\s+"?([\w.]+)"?/gi), (m) => m[1].toLowerCase()),
-      );
+      const referenced = completionTables(docText, context.pos, qualifier);
       const matchedTables = catalog.tables.filter((t) => {
         const nameLower = t.name.toLowerCase();
         const shortLower = (t.name.split(".").pop() ?? t.name).toLowerCase();
@@ -149,18 +150,19 @@ function buildSqlExtensions(catalog: CatalogView | null) {
       if (matchedTables.length > 0) {
         for (const t of matchedTables) {
           for (const f of t.schema_fields) {
-            const key = f.name.toLowerCase();
+            const source = t.namespace && !t.name.includes(".") ? `${t.namespace}.${t.name}` : t.name;
+            const key = `${source}|${f.name}`.toLowerCase();
             if (seen.has(key)) continue;
             seen.add(key);
             options.push({
               label: f.name,
-              detail: f.data_type.toLowerCase(),
+              detail: `${f.data_type.toLowerCase()} · ${source}`,
               type: "property",
               boost: 95,
             });
           }
         }
-      } else {
+      } else if (!qualifier) {
         for (const t of catalog.tables) {
           const shortTable = t.name.split(".").pop() ?? t.name;
           const isSample = t.kind === "sample" || t.namespace?.startsWith("sample");
