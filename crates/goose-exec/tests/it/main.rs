@@ -27,5 +27,6 @@ mod rows;
 mod scale_components;
 mod set_op_dedup;
 mod tests_wire_codec;
+mod ungrouped_count_distinct;
 mod window_join_setops_edge_cases;
 mod work_lease_and_dag;
