@@ -368,6 +368,9 @@ pub(super) fn decompose_for_sink<'plan>(
         };
         let mut tail_joins = built_joins.split_off(spill_idx + 1);
         drop(built_joins);
+        // The grace step re-executes the spilled join's whole probe subtree, so release
+        // fused set operations built for nodes inside it before that subtree runs.
+        rev_set_ops[..=spill_idx].fill_with(|| None);
         // A small dimension can still filter the probe before it reaches disk.
         // Reuse the same build at probe time so its filter and joined rows refer
         // to the same evaluation, even for a one-shot build input.

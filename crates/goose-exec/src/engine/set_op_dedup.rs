@@ -47,6 +47,7 @@ use super::pipeline::join_build::build_one_join;
 use crate::ProfileHashAggMode as AggProfile;
 use crate::ProfileOperatorKind as Kind;
 use crate::ProfileRuntimeFilterMeta as RfMeta;
+use crate::config::FastPath;
 use crate::error::ExecError;
 use crate::memory_pool::MemoryPool;
 use crate::memory_pool::MemoryReservation;
@@ -61,7 +62,6 @@ use crate::planner::PhysicalPlan;
 use crate::planner::cardinality::plan_base_rows;
 
 const OVERFLOW_SHARDS: usize = 256;
-const UNKNOWN_LEFT_OVERFLOW_FLOOR_BYTES: usize = 256 * 1024 * 1024;
 
 fn is_exact_setop_type(dt: &DataType) -> bool {
     matches!(
@@ -233,19 +233,21 @@ impl<'a> MatchedPlan<'a> {
             return None;
         }
 
-        if *join_type == JoinType::LeftAnti {
+        if *join_type == JoinType::LeftAnti && key_slots.len() != 1 {
+            return None;
+        }
+        if key_slots.len() == 1 {
+            // A single integer build key becomes an existence bitset whose layout follows the
+            // build key type; the fused probe reads the left key as the same integer domain.
             let l_dt = &left_schema.field(key_slots[0]).data_type;
-            if key_slots.len() != 1 || !is_existence_int_type(l_dt) {
-                return None;
-            }
-            let right_schema = right.schema();
-            let r_dt = on[0].1.data_type(&right_schema).ok()?;
-            let compatible = r_dt == *l_dt
-                || matches!(
-                    (l_dt, &r_dt),
-                    (DataType::Int32, DataType::Int64) | (DataType::Int64, DataType::Int32)
-                );
-            if !compatible {
+            let r_dt = on[0].1.data_type(&right.schema()).ok()?;
+            let int_key = is_existence_int_type(l_dt)
+                && (r_dt == *l_dt
+                    || matches!(
+                        (l_dt, &r_dt),
+                        (DataType::Int32, DataType::Int64) | (DataType::Int64, DataType::Int32)
+                    ));
+            if !int_key && (*join_type == JoinType::LeftAnti || is_existence_int_type(&r_dt)) {
                 return None;
             }
         }
@@ -260,17 +262,16 @@ impl<'a> MatchedPlan<'a> {
             let right_est = plan_base_rows(right, ctx.catalog).map(|rows| {
                 (rows as usize).saturating_mul(right_schema.nominal_row_bytes().max(8))
             });
-            if right_est.is_some_and(|bytes| bytes > avail / 2) {
+            // Without an estimate the build may spill, which would run it twice.
+            if right_est.is_none_or(|bytes| bytes > avail / 2) {
                 return None;
             }
-            if *join_type == JoinType::LeftAnti {
-                let left_overflow_est = plan_base_rows(left, ctx.catalog)
-                    .map_or(UNKNOWN_LEFT_OVERFLOW_FLOOR_BYTES, |rows| {
-                        (rows as usize).saturating_mul(16)
-                    });
-                if left_overflow_est > avail / 4 {
-                    return None;
-                }
+            // The anti overflow set cannot spill, so it must fit every distinct left key.
+            if *join_type == JoinType::LeftAnti
+                && plan_base_rows(left, ctx.catalog)
+                    .is_none_or(|rows| (rows as usize).saturating_mul(16) > avail / 4)
+            {
+                return None;
             }
         }
 
@@ -295,24 +296,15 @@ impl<'a> MatchedPlan<'a> {
 
 enum State {
     Empty,
-    SemiNullOnly {
-        key_slot: usize,
-        null_claimed: AtomicBool,
-    },
-    SemiBitset {
-        key_slot: usize,
-        min: i64,
-        span: u64,
-        words: Vec<AtomicU64>,
-        null_unemitted: AtomicBool,
-        _reservation: MemoryReservation,
-    },
-    AntiBitset {
+    /// Exact integer domain of the build keys. A semi join claims a set bit by clearing it; an
+    /// anti join claims a clear bit by setting it and sends keys outside the domain to
+    /// `overflow`.
+    Bitset {
         key_slot: usize,
         min: i64,
         span: u64,
         words: Vec<AtomicU64>,
-        null_seen: AtomicBool,
+        null_pending: AtomicBool,
         overflow: OnceLock<ShardedI64Set>,
         _reservation: MemoryReservation,
     },
@@ -325,7 +317,7 @@ enum State {
     AntiLookupInt {
         table: Arc<HashJoinTable>,
         key_slot: usize,
-        null_seen: AtomicBool,
+        null_pending: AtomicBool,
         overflow: ShardedI64Set,
     },
 }
@@ -347,6 +339,9 @@ impl SetOpDedup {
         plan: &'a PhysicalPlan,
         ctx: &ExecutionContext<'_>,
     ) -> exn::Result<Option<(&'a PhysicalPlan, Self)>, ExecError> {
+        if !ctx.config.fast_paths.enabled(FastPath::JoinSetOpDedup) {
+            return Ok(None);
+        }
         let Some(matched) = MatchedPlan::match_plan(plan, ctx) else {
             return Ok(None);
         };
@@ -372,92 +367,80 @@ impl SetOpDedup {
         let agg_metrics = OperatorMetrics::new_arc();
         ctx.register_flow_plan(matched.agg_plan, &agg_metrics);
 
-        let state = match matched.join_type {
-            JoinType::LeftSemi => match table.index.as_ref() {
-                None => State::Empty,
-                Some(index) if index.is_empty_storage() => State::Empty,
-                Some(index) if index.is_null_only() => State::SemiNullOnly {
-                    key_slot: matched.key_slots[0],
-                    null_claimed: AtomicBool::new(false),
-                },
-                Some(index) => {
-                    if let Some(view) = index.int_bitset_words() {
-                        let min = view.min;
-                        let span = view.span;
-                        let null_matches = view.null_matches;
-                        let bytes = view.words.len().saturating_mul(std::mem::size_of::<u64>());
-                        let raw = Arc::clone(view.words);
-                        drop(table);
-                        let mut reservation =
-                            MemoryReservation::new(ctx.memory_pool.clone(), "SetOpDedupBitset");
-                        reservation.try_grow(bytes)?;
-                        let words: Vec<AtomicU64> = match Arc::try_unwrap(raw) {
-                            Ok(vec) => vec.into_iter().map(AtomicU64::new).collect(),
-                            Err(arc) => arc.iter().map(|&w| AtomicU64::new(w)).collect(),
-                        };
-                        State::SemiBitset {
-                            key_slot: matched.key_slots[0],
-                            min,
-                            span,
-                            words,
-                            null_unemitted: AtomicBool::new(null_matches),
-                            _reservation: reservation,
-                        }
-                    } else {
-                        let word_count = index.rows().div_ceil(64);
-                        let bytes = word_count.saturating_mul(std::mem::size_of::<u64>());
-                        let mut reservation =
-                            MemoryReservation::new(ctx.memory_pool.clone(), "SetOpDedupClaimed");
-                        reservation.try_grow(bytes)?;
-                        let claimed_build = (0..word_count).map(|_| AtomicU64::new(0)).collect();
-                        State::SemiLookup {
-                            table,
-                            key_slots: matched.key_slots,
-                            claimed_build,
-                            _reservation: reservation,
-                        }
-                    }
-                }
-            },
-            JoinType::LeftAnti => {
-                let key_slot = matched.key_slots[0];
-                if let Some(index) = table.index.as_ref()
-                    && let Some(view) = index.int_bitset_words()
-                {
-                    let min = view.min;
-                    let span = view.span;
-                    let null_matches = view.null_matches;
-                    let bytes = view.words.len().saturating_mul(std::mem::size_of::<u64>());
-                    let raw = Arc::clone(view.words);
-                    drop(table);
-                    let mut reservation =
-                        MemoryReservation::new(ctx.memory_pool.clone(), "SetOpDedupBitset");
-                    reservation.try_grow(bytes)?;
-                    let words: Vec<AtomicU64> = match Arc::try_unwrap(raw) {
-                        Ok(vec) => vec.into_iter().map(AtomicU64::new).collect(),
-                        Err(arc) => arc.iter().map(|&w| AtomicU64::new(w)).collect(),
-                    };
-                    State::AntiBitset {
-                        key_slot,
-                        min,
-                        span,
-                        words,
-                        null_seen: AtomicBool::new(null_matches),
-                        overflow: OnceLock::new(),
-                        _reservation: reservation,
-                    }
-                } else {
-                    State::AntiLookupInt {
-                        table,
-                        key_slot,
-                        null_seen: AtomicBool::new(false),
-                        overflow: ShardedI64Set::new(ctx.memory_pool.clone()),
-                    }
+        let key_slot = matched.key_slots[0];
+        let index = table.index.as_ref();
+        let state = if index.is_none_or(|index| index.is_empty_storage()) {
+            if matched.join_type == JoinType::LeftSemi {
+                State::Empty
+            } else {
+                // Nothing to subtract: dedup every left key through an empty domain.
+                State::Bitset {
+                    key_slot,
+                    min: 0,
+                    span: 0,
+                    words: vec![AtomicU64::new(0)],
+                    null_pending: AtomicBool::new(true),
+                    overflow: OnceLock::new(),
+                    _reservation: MemoryReservation::new(None, "SetOpDedupBitset"),
                 }
             }
-            _ => unreachable!(),
+        } else if let Some(index) = index
+            && (index.is_null_only() || index.int_bitset_words().is_some())
+        {
+            // A NULL row survives a semi join only when the build holds NULL, and an anti
+            // join only when it does not.
+            let (min, span, words, null_matches) = match index.int_bitset_words() {
+                Some(view) => (
+                    view.min,
+                    view.span,
+                    Some(Arc::clone(view.words)),
+                    view.null_matches,
+                ),
+                None => (0, 0, None, true),
+            };
+            drop(table);
+            let words: Vec<AtomicU64> = match words.map(Arc::try_unwrap) {
+                Some(Ok(vec)) => vec.into_iter().map(AtomicU64::new).collect(),
+                Some(Err(arc)) => arc.iter().map(|&w| AtomicU64::new(w)).collect(),
+                None => vec![AtomicU64::new(0)],
+            };
+            let mut reservation =
+                MemoryReservation::new(ctx.memory_pool.clone(), "SetOpDedupBitset");
+            reservation.try_grow(words.len().saturating_mul(std::mem::size_of::<u64>()))?;
+            State::Bitset {
+                key_slot,
+                min,
+                span,
+                words,
+                null_pending: AtomicBool::new(
+                    null_matches == (matched.join_type == JoinType::LeftSemi),
+                ),
+                overflow: OnceLock::new(),
+                _reservation: reservation,
+            }
+        } else if matched.join_type == JoinType::LeftSemi {
+            let word_count = index.map_or(0, |index| index.rows()).div_ceil(64);
+            let mut reservation =
+                MemoryReservation::new(ctx.memory_pool.clone(), "SetOpDedupClaimed");
+            reservation.try_grow(word_count.saturating_mul(std::mem::size_of::<u64>()))?;
+            State::SemiLookup {
+                table,
+                key_slots: matched.key_slots,
+                claimed_build: (0..word_count).map(|_| AtomicU64::new(0)).collect(),
+                _reservation: reservation,
+            }
+        } else {
+            // The flags stay null-safe only when the build key column holds a NULL.
+            let build_has_null = index.is_some_and(|index| index.is_null_safe_key(0));
+            State::AntiLookupInt {
+                table,
+                key_slot,
+                null_pending: AtomicBool::new(!build_has_null),
+                overflow: ShardedI64Set::new(ctx.memory_pool.clone()),
+            }
         };
 
+        ctx.config.fast_paths.record(FastPath::JoinSetOpDedup);
         Ok(Some((
             matched.left,
             Self {
@@ -489,87 +472,29 @@ impl SetOpDedup {
         let mut out_bits = MutableBitmap::new_all_unset(batch.num_rows);
         let kept = match &self.state {
             State::Empty => 0,
-            State::SemiNullOnly {
-                key_slot,
-                null_claimed,
-            } => {
-                if null_claimed.load(Ordering::Relaxed) {
-                    0
-                } else {
-                    let col = &batch.columns[*key_slot];
-                    let found = match batch.selection.as_ref() {
-                        Some(sel) => sel.iter_selected().find(|&r| col.is_null(r)),
-                        None => (0..batch.num_rows).find(|&r| col.is_null(r)),
-                    };
-                    if let Some(row) = found
-                        && !null_claimed.swap(true, Ordering::Relaxed)
-                    {
-                        out_bits.set(row);
-                        1
-                    } else {
-                        0
-                    }
-                }
-            }
-            State::SemiBitset {
+            State::Bitset {
                 key_slot,
                 min,
                 span,
                 words,
-                null_unemitted,
-                ..
-            } => {
-                let col = &batch.columns[*key_slot];
-                let owned;
-                let flat = match col {
-                    Vector::Flat(f) => f,
-                    other => {
-                        owned = other.to_flat();
-                        &owned
-                    }
-                };
-                probe_semi_bitset_dedup(
-                    flat,
-                    batch.selection.as_ref(),
-                    *min,
-                    *span,
-                    words,
-                    null_unemitted,
-                    &mut out_bits,
-                )
-            }
-            State::AntiBitset {
-                key_slot,
-                min,
-                span,
-                words,
-                null_seen,
+                null_pending,
                 overflow,
                 ..
             } => {
-                let col = &batch.columns[*key_slot];
-                let owned;
-                let flat = match col {
-                    Vector::Flat(f) => f,
-                    other => {
-                        owned = other.to_flat();
-                        &owned
-                    }
+                let (min, span) = (*min, *span);
+                let mut candidates = Vec::new();
+                let mut kept = if self.join_type == JoinType::LeftSemi {
+                    scan_int_keys(&batch, *key_slot, null_pending, &mut out_bits, |_, v| {
+                        claim_semi_bit(v, min, span, words)
+                    })
+                } else {
+                    scan_int_keys(&batch, *key_slot, null_pending, &mut out_bits, |row, v| {
+                        claim_anti_bit(row, v, min, span, words, &mut candidates)
+                    })
                 };
-                let mut overflow_candidates = Vec::new();
-                let mut kept = probe_anti_bitset_dedup(
-                    flat,
-                    batch.selection.as_ref(),
-                    *min,
-                    *span,
-                    words,
-                    null_seen,
-                    &mut out_bits,
-                    &mut overflow_candidates,
-                );
-                if !overflow_candidates.is_empty() {
+                if !candidates.is_empty() {
                     let set = overflow.get_or_init(|| ShardedI64Set::new(self.pool.clone()));
-                    kept += set.insert_batch(&overflow_candidates, &mut out_bits)?;
+                    kept += set.insert_batch(&candidates, &mut out_bits)?;
                 }
                 kept
             }
@@ -589,13 +514,13 @@ impl SetOpDedup {
             State::AntiLookupInt {
                 table,
                 key_slot,
-                null_seen,
+                null_pending,
                 overflow,
             } => probe_anti_lookup_int_dedup(
                 table,
                 &batch,
                 *key_slot,
-                null_seen,
+                null_pending,
                 overflow,
                 scratch,
                 &mut out_bits,
@@ -654,6 +579,74 @@ impl SetOpDedup {
     }
 }
 
+/// Visits the active rows of the integer key column `key_slot`. A NULL key keeps its row only
+/// while `null_pending` is set, so at most one NULL row survives across all drivers; `claim`
+/// decides every other row from its row index and key.
+fn scan_int_keys(
+    batch: &RowVector,
+    key_slot: usize,
+    null_pending: &AtomicBool,
+    out_bits: &mut MutableBitmap,
+    mut claim: impl FnMut(usize, i64) -> bool,
+) -> usize {
+    fn scan<T: Copy + Into<i64>>(
+        values: &[T],
+        valid: Option<&Bitmap>,
+        sel: Option<&SelectivityVector>,
+        null_pending: &AtomicBool,
+        out_bits: &mut MutableBitmap,
+        claim: &mut impl FnMut(usize, i64) -> bool,
+    ) -> usize {
+        let mut kept = 0usize;
+        let mut visit = |row: usize| {
+            let keep = if valid.is_none_or(|valid| valid.is_set(row)) {
+                claim(row, values[row].into())
+            } else {
+                null_pending.load(Ordering::Relaxed) && null_pending.swap(false, Ordering::Relaxed)
+            };
+            if keep {
+                out_bits.set(row);
+                kept += 1;
+            }
+        };
+        match sel {
+            Some(rows) => rows.iter_selected().for_each(&mut visit),
+            None => (0..values.len()).for_each(&mut visit),
+        }
+        kept
+    }
+    let owned;
+    let flat = match &batch.columns[key_slot] {
+        Vector::Flat(flat) => flat,
+        other => {
+            owned = other.to_flat();
+            &owned
+        }
+    };
+    let sel = batch.selection.as_ref();
+    match flat {
+        FlatVector::Int32 { values, nulls } | FlatVector::Date32 { values, nulls } => scan(
+            values.as_slice(),
+            nulls.as_ref(),
+            sel,
+            null_pending,
+            out_bits,
+            &mut claim,
+        ),
+        FlatVector::Int64 { values, nulls } | FlatVector::TimestampMicros { values, nulls } => {
+            scan(
+                values.as_slice(),
+                nulls.as_ref(),
+                sel,
+                null_pending,
+                out_bits,
+                &mut claim,
+            )
+        }
+        _ => unreachable!("match_plan admits only integer keys for the bitset domain"),
+    }
+}
+
 #[inline(always)]
 fn claim_semi_bit(v: i64, min: i64, span: u64, words: &[AtomicU64]) -> bool {
     let offset = (v as u64).wrapping_sub(min as u64);
@@ -664,101 +657,6 @@ fn claim_semi_bit(v: i64, min: i64, span: u64, words: &[AtomicU64]) -> bool {
     let mask = 1u64 << (offset & 63);
     (word.load(Ordering::Relaxed) & mask) != 0
         && (word.fetch_and(!mask, Ordering::Relaxed) & mask) != 0
-}
-
-fn scan_semi_bitset<T: Copy + Into<i64>>(
-    values: &[T],
-    valid: Option<&Bitmap>,
-    sel: Option<&SelectivityVector>,
-    (min, span): (i64, u64),
-    words: &[AtomicU64],
-    null_unemitted: &AtomicBool,
-    out_bits: &mut MutableBitmap,
-) -> usize {
-    let mut kept = 0usize;
-    match (sel, valid) {
-        (None, None) => {
-            for (row, &val) in values.iter().enumerate() {
-                if claim_semi_bit(val.into(), min, span, words) {
-                    out_bits.set(row);
-                    kept += 1;
-                }
-            }
-        }
-        (Some(rows), None) => {
-            for row in rows.iter_selected() {
-                if claim_semi_bit(values[row].into(), min, span, words) {
-                    out_bits.set(row);
-                    kept += 1;
-                }
-            }
-        }
-        (None, Some(valid)) => {
-            for (row, &val) in values.iter().enumerate() {
-                let emit = if valid.is_set(row) {
-                    claim_semi_bit(val.into(), min, span, words)
-                } else {
-                    null_unemitted.load(Ordering::Relaxed)
-                        && null_unemitted.swap(false, Ordering::Relaxed)
-                };
-                if emit {
-                    out_bits.set(row);
-                    kept += 1;
-                }
-            }
-        }
-        (Some(rows), Some(valid)) => {
-            for row in rows.iter_selected() {
-                let emit = if valid.is_set(row) {
-                    claim_semi_bit(values[row].into(), min, span, words)
-                } else {
-                    null_unemitted.load(Ordering::Relaxed)
-                        && null_unemitted.swap(false, Ordering::Relaxed)
-                };
-                if emit {
-                    out_bits.set(row);
-                    kept += 1;
-                }
-            }
-        }
-    }
-    kept
-}
-
-fn probe_semi_bitset_dedup(
-    flat: &FlatVector,
-    sel: Option<&SelectivityVector>,
-    min: i64,
-    span: u64,
-    words: &[AtomicU64],
-    null_unemitted: &AtomicBool,
-    out_bits: &mut MutableBitmap,
-) -> usize {
-    match flat {
-        FlatVector::Int32 { values, nulls } | FlatVector::Date32 { values, nulls } => {
-            scan_semi_bitset(
-                values.as_slice(),
-                nulls.as_ref(),
-                sel,
-                (min, span),
-                words,
-                null_unemitted,
-                out_bits,
-            )
-        }
-        FlatVector::Int64 { values, nulls } | FlatVector::TimestampMicros { values, nulls } => {
-            scan_semi_bitset(
-                values.as_slice(),
-                nulls.as_ref(),
-                sel,
-                (min, span),
-                words,
-                null_unemitted,
-                out_bits,
-            )
-        }
-        _ => unreachable!("verified existence integer key type"),
-    }
 }
 
 #[inline(always)]
@@ -779,114 +677,6 @@ fn claim_anti_bit(
     } else {
         overflow.push((row as u32, v));
         false
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Hot vectorized loop avoids struct indirection across integer widths"
-)]
-fn scan_anti_bitset<T: Copy + Into<i64>>(
-    values: &[T],
-    valid: Option<&Bitmap>,
-    sel: Option<&SelectivityVector>,
-    min: i64,
-    span: u64,
-    words: &[AtomicU64],
-    null_seen: &AtomicBool,
-    out_bits: &mut MutableBitmap,
-    overflow: &mut Vec<(u32, i64)>,
-) -> usize {
-    let mut kept = 0usize;
-    match (sel, valid) {
-        (None, None) => {
-            for (row, &val) in values.iter().enumerate() {
-                if claim_anti_bit(row, val.into(), min, span, words, overflow) {
-                    out_bits.set(row);
-                    kept += 1;
-                }
-            }
-        }
-        (Some(rows), None) => {
-            for row in rows.iter_selected() {
-                if claim_anti_bit(row, values[row].into(), min, span, words, overflow) {
-                    out_bits.set(row);
-                    kept += 1;
-                }
-            }
-        }
-        (None, Some(valid)) => {
-            for (row, &val) in values.iter().enumerate() {
-                let emit = if valid.is_set(row) {
-                    claim_anti_bit(row, val.into(), min, span, words, overflow)
-                } else {
-                    !null_seen.load(Ordering::Relaxed) && !null_seen.swap(true, Ordering::Relaxed)
-                };
-                if emit {
-                    out_bits.set(row);
-                    kept += 1;
-                }
-            }
-        }
-        (Some(rows), Some(valid)) => {
-            for row in rows.iter_selected() {
-                let emit = if valid.is_set(row) {
-                    claim_anti_bit(row, values[row].into(), min, span, words, overflow)
-                } else {
-                    !null_seen.load(Ordering::Relaxed) && !null_seen.swap(true, Ordering::Relaxed)
-                };
-                if emit {
-                    out_bits.set(row);
-                    kept += 1;
-                }
-            }
-        }
-    }
-    kept
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Dispatches flat integer vector into scan_anti_bitset"
-)]
-fn probe_anti_bitset_dedup(
-    flat: &FlatVector,
-    sel: Option<&SelectivityVector>,
-    min: i64,
-    span: u64,
-    words: &[AtomicU64],
-    null_seen: &AtomicBool,
-    out_bits: &mut MutableBitmap,
-    overflow: &mut Vec<(u32, i64)>,
-) -> usize {
-    match flat {
-        FlatVector::Int32 { values, nulls } | FlatVector::Date32 { values, nulls } => {
-            scan_anti_bitset(
-                values.as_slice(),
-                nulls.as_ref(),
-                sel,
-                min,
-                span,
-                words,
-                null_seen,
-                out_bits,
-                overflow,
-            )
-        }
-        FlatVector::Int64 { values, nulls } | FlatVector::TimestampMicros { values, nulls } => {
-            scan_anti_bitset(
-                values.as_slice(),
-                nulls.as_ref(),
-                sel,
-                min,
-                span,
-                words,
-                null_seen,
-                out_bits,
-                overflow,
-            )
-        }
-        _ => unreachable!("verified existence integer key type"),
     }
 }
 
@@ -989,7 +779,7 @@ fn probe_anti_lookup_int_dedup(
     table: &HashJoinTable,
     batch: &RowVector,
     key_slot: usize,
-    null_seen: &AtomicBool,
+    null_pending: &AtomicBool,
     overflow: &ShardedI64Set,
     scratch: &mut JoinProbeScratch,
     out_bits: &mut MutableBitmap,
@@ -1002,98 +792,36 @@ fn probe_anti_lookup_int_dedup(
             (&mut scratch.probe_hashes, &mut scratch.packed_wide),
         )
     });
-    let mut kept = 0usize;
-    let mut candidates = Vec::new();
-    let sel = batch.selection.as_ref();
-
     let packed_u64 = table.index.as_ref().and_then(|index| {
         let (build_vals, buckets, links) = index.hashed_u64_info()?;
         let (probe_vals, valid) = probe.as_ref()?.hashed_u64_slices()?;
         Some((build_vals, buckets, links, probe_vals, valid))
     });
-
-    macro_rules! scan_int {
-        ($values:expr, $nulls:expr) => {{
-            let valid = $nulls.as_ref();
-            if let Some((build_vals, buckets, links, probe_vals, probe_valid)) = packed_u64 {
-                let mask = buckets.len() - 1;
-                let mut visit_row = |row: usize| {
-                    if valid.is_some_and(|v| !v.is_set(row)) {
-                        if !null_seen.load(Ordering::Relaxed)
-                            && !null_seen.swap(true, Ordering::Relaxed)
-                        {
-                            out_bits.set(row);
-                            kept += 1;
-                        }
-                        return;
-                    }
-                    if probe_valid.is_none_or(|v| v.is_set(row)) {
-                        let key = probe_vals[row];
-                        let mut hit = buckets[hash_u64(key) as usize & mask];
-                        while hit != EMPTY_BUCKET {
-                            let i = hit as usize;
-                            if build_vals[i] == key {
-                                return;
-                            }
-                            hit = links[i];
-                        }
-                    }
-                    candidates.push((row as u32, i64::from($values[row])));
-                };
-                match sel {
-                    Some(rows) => {
-                        for row in rows.iter_selected() {
-                            visit_row(row);
-                        }
-                    }
-                    None => {
-                        for row in 0..batch.num_rows {
-                            visit_row(row);
-                        }
-                    }
-                }
-            } else {
-                let mut visit_row = |row: usize| {
-                    if probe.as_ref().is_some_and(|p| p.contains(row)) {
-                        return;
-                    }
-                    if valid.is_some_and(|v| !v.is_set(row)) {
-                        if !null_seen.load(Ordering::Relaxed)
-                            && !null_seen.swap(true, Ordering::Relaxed)
-                        {
-                            out_bits.set(row);
-                            kept += 1;
-                        }
-                    } else {
-                        candidates.push((row as u32, i64::from($values[row])));
-                    }
-                };
-                match sel {
-                    Some(rows) => {
-                        for row in rows.iter_selected() {
-                            visit_row(row);
-                        }
-                    }
-                    None => {
-                        for row in 0..batch.num_rows {
-                            visit_row(row);
-                        }
-                    }
-                }
+    let matched = |row: usize| match packed_u64 {
+        Some((build_vals, buckets, links, probe_vals, probe_valid)) => {
+            if probe_valid.is_some_and(|valid| !valid.is_set(row)) {
+                return false;
             }
-        }};
-    }
-
-    match &flat {
-        FlatVector::Int32 { values, nulls } | FlatVector::Date32 { values, nulls } => {
-            scan_int!(values.as_slice(), nulls);
+            let key = probe_vals[row];
+            let mut hit = buckets[hash_u64(key) as usize & (buckets.len() - 1)];
+            while hit != EMPTY_BUCKET {
+                if build_vals[hit as usize] == key {
+                    return true;
+                }
+                hit = links[hit as usize];
+            }
+            false
         }
-        FlatVector::Int64 { values, nulls } | FlatVector::TimestampMicros { values, nulls } => {
-            scan_int!(values.as_slice(), nulls);
+        None => probe.as_ref().is_some_and(|probe| probe.contains(row)),
+    };
+    // Unmatched keys are deduplicated in the shared overflow set below.
+    let mut candidates = Vec::new();
+    let mut kept = scan_int_keys(batch, key_slot, null_pending, out_bits, |row, v| {
+        if !matched(row) {
+            candidates.push((row as u32, v));
         }
-        _ => unreachable!("verified existence integer key type"),
-    }
-
+        false
+    });
     if !candidates.is_empty() {
         kept += overflow.insert_batch(&candidates, out_bits)?;
     }

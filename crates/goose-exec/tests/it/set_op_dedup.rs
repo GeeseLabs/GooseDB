@@ -17,6 +17,8 @@ use std::sync::Arc;
 use goose_dataframe::Database;
 use goose_dataframe::SessionContext;
 use goose_exec::ExecutionConfig;
+use goose_exec::FastPath;
+use goose_exec::FastPathSet;
 use goose_exec::OperatorMetrics;
 use goose_exec::test_utils::ext::OperatorMetricsTestExt;
 use goose_exec::test_utils::operators::hash_join::HashJoinTable;
@@ -55,20 +57,28 @@ fn query_rows(db: &Arc<Database>, sql: &str) -> Vec<Vec<ScalarValue>> {
     rows
 }
 
-fn make_db(num_drivers: usize, batch_size: usize) -> Arc<Database> {
+fn make_db(num_drivers: usize, batch_size: usize, fused: bool) -> Arc<Database> {
+    let disabled = if fused {
+        FastPathSet::default()
+    } else {
+        FastPathSet::default().with(FastPath::JoinSetOpDedup)
+    };
     let cfg = ExecutionConfig::default()
         .with_num_drivers(num_drivers)
-        .with_batch_size(batch_size);
+        .with_batch_size(batch_size)
+        .with_disabled_fast_paths(disabled);
     Database::from_context(SessionContext::with_config(cfg))
 }
 
+/// Checks the fused path on one and four drivers, and the generic semi/anti join plus hash
+/// aggregate it replaces.
 fn assert_sql_eq(sql: &str, expected: &[Vec<ScalarValue>]) {
-    for (drivers, batch_size) in [(1, 8), (4, 64)] {
-        let db = make_db(drivers, batch_size);
+    for (drivers, batch_size, fused) in [(1, 8, true), (4, 64, true), (4, 64, false)] {
+        let db = make_db(drivers, batch_size, fused);
         let actual = query_rows(&db, sql);
         assert_eq!(
             actual, expected,
-            "mismatch for drivers={drivers} batch_size={batch_size} sql={sql}"
+            "mismatch for drivers={drivers} batch_size={batch_size} fused={fused} sql={sql}"
         );
     }
 }
@@ -327,7 +337,7 @@ fn set_op_profile_uses_fused_dedup_step() {
         node.operator.contains(needle) || node.children.iter().any(|c| has_operator(c, needle))
     }
 
-    let db = make_db(4, 64);
+    let db = make_db(4, 64, true);
     for (sql, join_label) in [
         (
             "SELECT COUNT(*) FROM (
