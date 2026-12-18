@@ -302,22 +302,22 @@ fn cross_join_parallel_fanout_matches_single_driver_across_sinks_and_boundaries(
     };
 
     // 1. Cascading 3-way keyless cross joins from a single-morsel source (70 x 70 x 70).
-    let (sa, ba) = make_col("a", 1..71);
-    let (sb, bb) = make_col("b", 1..71);
-    let (sc, bc) = make_col("c", 1..71);
+    let (sa, batch_a) = make_col("a", 1..71);
+    let (sb, batch_b) = make_col("b", 1..71);
+    let (sc, batch_c) = make_col("c", 1..71);
     let mut catalog: std::collections::HashMap<String, Arc<dyn TableSource>> =
         std::collections::HashMap::new();
     catalog.insert(
         "ta".into(),
-        Arc::new(MemoryTableSource::new("ta", sa.clone(), vec![ba])),
+        Arc::new(MemoryTableSource::new("ta", sa.clone(), vec![batch_a])),
     );
     catalog.insert(
         "tb".into(),
-        Arc::new(MemoryTableSource::new("tb", sb.clone(), vec![bb])),
+        Arc::new(MemoryTableSource::new("tb", sb.clone(), vec![batch_b])),
     );
     catalog.insert(
         "tc".into(),
-        Arc::new(MemoryTableSource::new("tc", sc.clone(), vec![bc])),
+        Arc::new(MemoryTableSource::new("tc", sc.clone(), vec![batch_c])),
     );
 
     let ab_schema = sa.merge(&sb);

@@ -56,11 +56,11 @@ fn cross_join_fanout_matches_single_driver() {
             "{t}, t4 AS (
                 SELECT a.i ai, b.i bi, c.i ci, d.i di, a.i * b.i * c.i * d.i abcd,
                        b.i * c.i * d.i bcd, a.i * c.i * d.i acd, a.i * b.i * c.i abc,
-                       a.i * b.i * d.i abd
+                       a.i * b.i * d.i a_b_d
                 FROM t a, t b, t c, t d
                 WHERE a.i < b.i AND b.i < c.i AND c.i < d.i)
              SELECT ai, bi, ci, di, e.i FROM t4, t e
-             WHERE di < e.i AND e.i * (abcd - bcd - acd - abd - abc) = abcd"
+             WHERE di < e.i AND e.i * (abcd - bcd - acd - a_b_d - abc) = abcd"
         ),
         // Terminal cross join into an aggregate and into the result.
         format!("{t} SELECT COUNT(*), SUM(a.i * b.i) FROM t a, t b, t c WHERE a.i <> c.i"),
