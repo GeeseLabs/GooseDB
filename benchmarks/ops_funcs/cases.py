@@ -28,7 +28,9 @@ for an estimating aggregate.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 FLOAT_RELATIVE_TOLERANCE = 1e-9
@@ -624,4 +626,16 @@ FUNCTIONS: tuple[Case, ...] = (
     ),
 )
 
+
+def _registry_cases():
+    for line in Path(__file__).with_name("registry.tsv").read_text(encoding="utf-8").splitlines():
+        kind, family, key, category, sql, rows, pin = line.split("\t")
+        prefix = "op" if kind == "operator" else f"fn-{family}"
+        yield Case(f"{prefix}-registry-{key.lower()}", kind, category,
+                   f"{family} {key}, {int(rows):,} rows", sql, int(rows), [[json.loads(pin)]])
+
+
+REGISTRY_CASES = tuple(_registry_cases())
+OPERATORS += tuple(c for c in REGISTRY_CASES if c.kind == "operator")
+FUNCTIONS += tuple(c for c in REGISTRY_CASES if c.kind == "function")
 ALL_CASES: tuple[Case, ...] = OPERATORS + FUNCTIONS

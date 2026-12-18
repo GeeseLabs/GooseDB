@@ -47,6 +47,39 @@ Run the unit tests (catalog, result checks and schema) with:
 python3 -m unittest benchmarks/ops_funcs/test_ops_funcs.py
 ```
 
+## Registry coverage
+
+The suite includes 47 larger workloads and 114 registry probes. Together they
+exercise SQL for the default scalar, aggregate, window, binary and unary
+entries in `crates/goose-function/src/registry.rs`. This measures whole SQL
+queries, including input generation and result reduction. The optimizer may
+rewrite an expression. Coverage does not imply that every overload, physical
+kernel or execution path ran.
+
+Run only the probes with `python3 benchmarks/ops_funcs/run.py --filter registry`.
+Each reads 100,000 integers. Every decimal digit occurs 10,000 times, so
+sums can be checked against a single ten-row cycle. Sampling uses a fixed
+seed and checks cardinality. The two standard deviation cases use integer
+and floating inputs to select different implementations.
+
+Edit `registry.rs` to add probes. The generated table is checked in so running
+the suite with a prebuilt CLI does not require a compiler. Its columns are
+kind, family, entry, category, SQL, input rows and expected JSON scalar.
+From the repository root, regenerate and check it with:
+
+```bash
+cd benchmarks/ops_funcs
+mkdir -p results
+rustc --edition 2024 registry.rs -o results/catalog
+results/catalog > registry.tsv
+rustc --edition 2024 --test registry.rs -o results/catalog-tests
+results/catalog-tests
+```
+
+The tests compare the table byte for byte and check registry names against
+probes and existing case IDs. If the registration macros change, update the
+source scanner in the test as well.
+
 ## What is measured
 
 Each case runs in a fresh `goose sql` process: `--warmup` unmeasured runs,
