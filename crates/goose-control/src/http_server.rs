@@ -401,10 +401,13 @@ pub(crate) async fn route_request(
         || req.path.starts_with("/api/v1/jobs/")
         || req.path == "/api/v1/cluster/autoscaler";
     let response = route_with_cors(req, local, &control.request_snapshot()).await;
-    if needs_affinity {
-        response.with_header("X-Goose-Coordinator-Id", &control.jobs.coordinator_id)
-    } else {
-        response
+    if !needs_affinity {
+        return response;
+    }
+    let response = response.with_header("X-Goose-Coordinator-Id", &control.jobs.coordinator_id);
+    match control.jobs.state_id() {
+        Some(state) => response.with_header("X-Goose-State-Id", state),
+        None => response,
     }
 }
 
@@ -457,7 +460,7 @@ async fn route_with_cors(
         response
             .with_header("Access-Control-Allow-Origin", origin)
             .with_header("Vary", "Origin")
-            .with_header("Access-Control-Expose-Headers", "X-Goose-Coordinator-Id, ETag")
+            .with_header("Access-Control-Expose-Headers", "X-Goose-Coordinator-Id, X-Goose-State-Id, ETag")
             .with_header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
             .with_header(
                 "Access-Control-Allow-Headers",

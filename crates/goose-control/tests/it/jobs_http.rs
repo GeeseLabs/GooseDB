@@ -1577,6 +1577,271 @@ async fn slow_state_requests_do_not_serialize_unrelated_jobs() {
     task.await.unwrap();
 }
 
+fn durable_plane(addr: std::net::SocketAddr, lease_check: Duration) -> ControlPlane {
+    let root = format!("s3://{JOB_BUCKET}/state");
+    ControlPlane::new(Default::default())
+        .with_job_store(
+            Arc::new(MemoryJobStore::new(8)),
+            JobOptions {
+                job_store_tier: JobStoreTier::ObjectStore,
+                state_credentials: Some(s3_credentials(addr, &root)),
+                state_uri: Some(root),
+                lease_check_interval: lease_check,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+}
+
+fn lease(data: &mock_s3::MockS3Server) -> Value {
+    serde_json::from_slice(&data.objects.read().unwrap()["state/lease.json"]).unwrap()
+}
+
+async fn scoped(
+    url: &str,
+    method: &str,
+    path: &str,
+    scope: &str,
+    body: Option<Value>,
+) -> (u16, Value) {
+    let body = body.map(|b| serde_json::to_vec(&b).unwrap());
+    let r = http_request(
+        method,
+        &format!("{url}{path}"),
+        body.as_deref(),
+        &[
+            ("X-Goose-Coordinator-Id", scope),
+            ("Accept", "application/json"),
+        ],
+    )
+    .await
+    .unwrap();
+    (r.status, serde_json::from_slice(&r.body).unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn state_root_lease_advances_epochs_and_scopes_references() {
+    let data = Arc::new(mock_s3::MockS3Server::default());
+    let (addr, shutdown, task) = mock_s3::start(data.clone(), JOB_BUCKET, None).await;
+    let first = durable_server(addr).await;
+    let created = lease(&data);
+    assert_eq!(created["epoch"], 1);
+    let state = created["state_id"].as_str().unwrap().to_owned();
+    let (_, job) = call(
+        &first.url(),
+        "POST",
+        "/api/v1/jobs",
+        Some(json!({"sql":"SELECT 42 AS n","wait_ms":5000})),
+    )
+    .await;
+    let old = job["job_id"].as_str().unwrap().to_owned();
+    assert_eq!(job["state"], "SUCCEEDED");
+    assert_eq!(job["state_id"], state.as_str());
+    // Epoch 1, sequence 0: the value is 1 << 40 in the usual 26-digit form.
+    assert_eq!(old, format!("job_{:0>26}", "100000000"));
+    let listed = http_request(
+        "GET",
+        &format!("{}/api/v1/jobs", first.url()),
+        None,
+        &[("Accept", "application/json")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(listed.headers["x-goose-state-id"], state);
+    first.stop().await;
+
+    let second = durable_server(addr).await;
+    let restarted = lease(&data);
+    assert_eq!(restarted["epoch"], 2);
+    assert_eq!(restarted["state_id"], state.as_str());
+    assert_ne!(restarted["holder"], created["holder"]);
+    // The state ID stays a valid scope after the coordinator that issued the job is gone.
+    let (status, recovered) = scoped(
+        &second.url(),
+        "GET",
+        &format!("/api/v1/jobs/{old}"),
+        &state,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(recovered["state"], "SUCCEEDED");
+    let (status, derived) = scoped(
+        &second.url(),
+        "POST",
+        "/api/v1/jobs",
+        &state,
+        Some(json!({"sql":"SELECT n + 1 AS n FROM prior","inputs":{"prior":old},"wait_ms":5000})),
+    )
+    .await;
+    assert_eq!(status, 200, "{derived}");
+    assert_eq!(derived["state"], "SUCCEEDED");
+    let new = derived["job_id"].as_str().unwrap();
+    assert!(new > old.as_str(), "{new} must sort after {old}");
+    assert_eq!(
+        scoped(
+            &second.url(),
+            "POST",
+            "/api/v1/jobs",
+            "other-state",
+            Some(json!({"sql":"SELECT 1 FROM prior","inputs":{"prior":old}}))
+        )
+        .await
+        .0,
+        409
+    );
+    second.stop().await;
+    shutdown.request_shutdown();
+    task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn earlier_epoch_unfinished_jobs_fail_on_first_read() {
+    let data = Arc::new(mock_s3::MockS3Server::default());
+    let (addr, shutdown, task) = mock_s3::start(data.clone(), JOB_BUCKET, None).await;
+    let first = durable_server(addr).await;
+    let (_, job) = call(
+        &first.url(),
+        "POST",
+        "/api/v1/jobs",
+        Some(json!({"sql":"SELECT 1","idempotency_key":"stale","wait_ms":5000})),
+    )
+    .await;
+    let id = job["job_id"].as_str().unwrap().to_owned();
+    first.stop().await;
+
+    let second = durable_server(addr).await;
+    let listed = http_request(
+        "GET",
+        &format!("{}/api/v1/jobs", second.url()),
+        None,
+        &[("Accept", "application/json")],
+    )
+    .await
+    .unwrap();
+    // Attribute the stale record to the live coordinator: only the epoch in the
+    // job ID can show that an earlier coordinator left it unfinished.
+    let path = format!("state/jobs/{id}.json");
+    let mut running: Value = serde_json::from_slice(&data.objects.read().unwrap()[&path]).unwrap();
+    running["state"] = json!("RUNNING");
+    running["finished_at_ms"] = Value::Null;
+    running["result_uri"] = Value::Null;
+    running["coordinator_id"] = json!(listed.headers["x-goose-coordinator-id"]);
+    data.insert(&path, serde_json::to_vec(&running).unwrap());
+    let (status, failed) = call(&second.url(), "GET", &format!("/api/v1/jobs/{id}"), None).await;
+    assert_eq!(status, 200);
+    assert_eq!(failed["state"], "FAILED");
+    assert_eq!(failed["error_code"], "transport");
+    let saved: Value = serde_json::from_slice(&data.objects.read().unwrap()[&path]).unwrap();
+    assert_eq!(saved["state"], "FAILED");
+    second.stop().await;
+    shutdown.request_shutdown();
+    task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replaced_coordinator_stops_state_writes() {
+    let data = Arc::new(mock_s3::MockS3Server::default());
+    let (addr, shutdown, task) = mock_s3::start(data.clone(), JOB_BUCKET, None).await;
+    // A long poll interval leaves detection to the check before each write.
+    let old = durable_plane(addr, Duration::from_secs(3600));
+    let old_jobs = old.jobs.clone();
+    let old = TestHttpServer::start(old).await;
+    let new = durable_server(addr).await;
+    assert_eq!(lease(&data)["epoch"], 2);
+    let puts = data.count_puts_with_prefix("state/");
+    let (status, _) = call(
+        &old.url(),
+        "POST",
+        "/api/v1/jobs",
+        Some(json!({"sql":"SELECT 1","idempotency_key":"fenced","wait_ms":5000})),
+    )
+    .await;
+    assert_eq!(status, 409);
+    assert_eq!(data.count_puts_with_prefix("state/"), puts);
+    tokio::time::timeout(Duration::from_secs(5), old_jobs.lease_lost())
+        .await
+        .expect("replaced coordinator did not report the lost lease");
+    // Once lost, submissions are refused before any work starts.
+    assert_eq!(
+        call(
+            &old.url(),
+            "POST",
+            "/api/v1/jobs",
+            Some(json!({"sql":"SELECT 2"}))
+        )
+        .await
+        .0,
+        409
+    );
+    let (status, job) = call(
+        &new.url(),
+        "POST",
+        "/api/v1/jobs",
+        Some(json!({"sql":"SELECT 1","idempotency_key":"fenced","wait_ms":5000})),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(job["state"], "SUCCEEDED");
+    old.stop().await;
+    new.stop().await;
+    shutdown.request_shutdown();
+    task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_coordinator_notices_replacement() {
+    let data = Arc::new(mock_s3::MockS3Server::default());
+    let (addr, shutdown, task) = mock_s3::start(data.clone(), JOB_BUCKET, None).await;
+    let old = durable_plane(addr, Duration::from_millis(20));
+    let old_jobs = old.jobs.clone();
+    let new = durable_server(addr).await;
+    tokio::time::timeout(Duration::from_secs(5), old_jobs.lease_lost())
+        .await
+        .expect("idle coordinator did not notice its replacement");
+    drop(old);
+    new.stop().await;
+    shutdown.request_shutdown();
+    task.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lease_start_retries_races_and_refuses_exhausted_epochs() {
+    let data = Arc::new(mock_s3::MockS3Server::default());
+    let (addr, shutdown, task) = mock_s3::start(data.clone(), JOB_BUCKET, None).await;
+    // Another coordinator creates the lease between our read and conditional create.
+    let competing = json!({"state_id":"s-race","epoch":5,"holder":"other","updated_at_ms":0});
+    *data.cas_inject_once.write().unwrap() = Some((
+        "state/lease.json".into(),
+        serde_json::to_vec(&competing).unwrap(),
+    ));
+    let plane = durable_plane(addr, Duration::from_secs(3600));
+    assert_eq!(plane.jobs.state_id(), Some("s-race"));
+    assert_eq!(lease(&data)["epoch"], 6);
+    drop(plane);
+
+    let last =
+        json!({"state_id":"s-race","epoch":(1u64 << 24) - 1,"holder":"other","updated_at_ms":0});
+    data.insert("state/lease.json", serde_json::to_vec(&last).unwrap());
+    let root = format!("s3://{JOB_BUCKET}/state");
+    let refused = ControlPlane::new(Default::default()).with_job_store(
+        Arc::new(MemoryJobStore::new(8)),
+        JobOptions {
+            job_store_tier: JobStoreTier::ObjectStore,
+            state_credentials: Some(s3_credentials(addr, &root)),
+            state_uri: Some(root),
+            ..Default::default()
+        },
+    );
+    let Err(error) = refused else {
+        panic!("an exhausted lease must refuse to start");
+    };
+    assert!(error.to_string().contains("no successor"), "{error}");
+    assert_eq!(lease(&data), last);
+    shutdown.request_shutdown();
+    task.await.unwrap();
+}
+
 #[tokio::test]
 async fn sql_cannot_access_internal_storage_or_write_to_read_only_prefixes() {
     let dir = tempfile::tempdir().unwrap();

@@ -58,7 +58,7 @@ Separate client and worker connection limits protect worker registration and tun
 
 When client authentication is enabled, `/api/v1/*` and `/metrics` require `Authorization: Bearer <token>` (`401` with `WWW-Authenticate: Bearer`, or `403` on missing scope). Internal worker routes use separate cluster credentials. Overriding `X-Goose-Tenant` (`1..=128` ASCII `[A-Za-z0-9-_.:@/]`) requires `cluster:admin` (`403` otherwise); unauthenticated loopback or `--insecure-no-auth` coordinators honor `X-Goose-Tenant` directly.
 
-For access to a specific job or a submission with `inputs`, send the original `X-Goose-Coordinator-Id` header. A mismatched coordinator returns HTTP 409 before looking up those IDs. A submission can bind previously materialized results with `"inputs":{"prior":"job_01ARZ3NDEKTSV4RRFFQ69G5FAV"}`. Job ownership, availability, row limits and byte limits apply.
+For access to a specific job or a submission with `inputs`, send the original `X-Goose-Coordinator-Id` header. With an object-store job tier, the `X-Goose-State-Id` value from any earlier response is also accepted there and survives coordinator restarts. A mismatched scope returns HTTP 409 before looking up those IDs. A submission can bind previously materialized results with `"inputs":{"prior":"job_01ARZ3NDEKTSV4RRFFQ69G5FAV"}`. Job ownership, availability, row limits and byte limits apply.
 
 A job's `progress.pool_wait_ms` includes time waiting for capacity across attempts. Its `provisioning_ms` counts only the intervals in `PROVISIONING`. The CLI and Python use these job endpoints without requiring access to cluster metrics.
 

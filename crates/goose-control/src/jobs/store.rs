@@ -189,6 +189,7 @@ pub(super) struct ObjectStoreJobStore {
     pub coordinator_id: String,
     pub hot: Arc<dyn JobStore>,
     pub remote: Arc<OpenDalObjectStore>,
+    pub lease: Arc<super::lease::StateLease>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -235,6 +236,7 @@ impl ObjectStoreJobStore {
     }
 
     fn persist(&self, job: &JobRecord) -> exn::Result<(), ControlError> {
+        self.lease.ensure_held()?;
         let path = self.job_path(&job.job_id);
         let bytes = serde_json::to_vec(job).map_err(|e| ControlError::internal(e.to_string()))?;
         let store = self.remote.clone();
@@ -251,6 +253,8 @@ impl ObjectStoreJobStore {
 
     fn interrupted(&self, mut job: JobRecord) -> JobRecord {
         job.result_uri = None;
+        job.state_id
+            .get_or_insert_with(|| self.lease.state_id().to_owned());
         job.finish(
             JobState::Failed,
             Some((
@@ -264,6 +268,15 @@ impl ObjectStoreJobStore {
         job
     }
 
+    /// Unfinished records belong to this coordinator only when it issued them;
+    /// anything an earlier epoch left unfinished can no longer complete.
+    fn issued_here(&self, job: &JobRecord) -> bool {
+        match super::job_epoch(&job.job_id) {
+            Some(epoch) => self.lease.issued(epoch),
+            None => job.coordinator_id == self.coordinator_id,
+        }
+    }
+
     fn load(&self, id: &str, missing: impl FnOnce() -> Option<JobRecord>) -> Option<JobRecord> {
         if let Some(job) = self.hot.get(id) {
             return Some(job);
@@ -275,7 +288,7 @@ impl ObjectStoreJobStore {
             Ok(Some(job)) if job.job_id != id => return None,
             Ok(Some(job)) if job.state.terminal() => job,
             // Our initial PUT may be visible before the claim or hot insertion.
-            Ok(Some(job)) if job.coordinator_id == self.coordinator_id => return self.hot.get(id),
+            Ok(Some(job)) if self.issued_here(&job) => return self.hot.get(id),
             Ok(Some(job)) => self.interrupted(job),
             Ok(None) => self.interrupted(missing()?),
             Err(e) => {
@@ -352,6 +365,7 @@ impl JobStore for ObjectStoreJobStore {
                 // and hash so a retry cannot execute the same SQL a second time.
                 let mut job = JobRecord::new(entry.job_id.clone(), &super::JobRequest::default());
                 job.coordinator_id = self.coordinator_id.clone();
+                job.state_id = Some(self.lease.state_id().to_owned());
                 job.tenant_id = tenant.into();
                 job.owner_subject = subject.into();
                 job.idempotency_key = Some(key.into());
