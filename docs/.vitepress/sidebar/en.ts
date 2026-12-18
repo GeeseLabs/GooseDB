@@ -170,6 +170,7 @@ export const sidebarEn: DefaultTheme.Sidebar = {
       text: 'Benchmarks',
       items: [
         { text: 'Matrix (SF1000 & SF100)', link: '/benchmarks/' },
+        { text: 'Operators & functions', link: '/benchmarks/operators' },
         { text: 'Execution flow (Q9 & Q1)', link: '/benchmarks/flow' },
         { text: 'Reproduce', link: '/benchmarks/reproduce' },
       ],
