@@ -23,7 +23,7 @@ import { normalizeDate, normalizeList } from './blog'
 
 export const SITE = 'https://goosedb.org'
 const REPO = 'https://github.com/GeeseLabs/GooseDB'
-const OG_IMAGE = `${SITE}/og-image-1200x630.png`
+const OG_IMAGE = `${SITE}/og-image-1200x630.png?v=2`
 
 /** `zh/blog/2026/x.md` -> `/zh/blog/2026/x`, `zh/index.md` -> `/zh/` (cleanUrls). */
 export function pagePath(relativePath: string): string {
