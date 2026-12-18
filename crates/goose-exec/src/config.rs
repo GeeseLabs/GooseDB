@@ -113,6 +113,9 @@ fast_paths! {
     JoinInMembershipIndex => "join-in-membership-index",
     /// Distinct aggregate over a null-safe semi/anti join deduplicated inside the probe.
     JoinSetOpDedup => "join-set-op-dedup",
+    /// Running SUM, COUNT or AVG over one ordering key computed as a prefix scan, over
+    /// already ordered input batches or radix-sorted packed keys.
+    WindowPrefixScan => "window-prefix-scan",
     /// Keyless cross join under-parallelized by its source tiled across idle drivers.
     JoinCrossFanout => "join-cross-fanout",
 }

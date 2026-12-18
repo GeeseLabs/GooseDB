@@ -26,6 +26,7 @@ use crate::operators::hash_agg::WideDecimal;
 
 pub enum Output {
     Int(MutableBuffer<i64>),
+    UInt(MutableBuffer<u64>),
     Double(MutableBuffer<f64>),
     Decimal(MutableBuffer<i128>, u8, i8),
     Winners(Vec<u32>),
@@ -33,9 +34,10 @@ pub enum Output {
     Null(usize),
 }
 pub struct Column {
-    values: Output,
-    valid: MutableBitmap,
-    has_null: bool,
+    pub(super) values: Output,
+    valid: Option<MutableBitmap>,
+    len: usize,
+    capacity: usize,
     value_memory: MemoryReservation,
 }
 impl Column {
@@ -52,24 +54,61 @@ impl Column {
                 _ if func.is_offset() && expr.args.len() == 3 => {
                     Output::Values(Box::new(ColumnBuilder::with_capacity(dt, rows)))
                 }
-                _ if func.is_value() => Output::Winners(vec![]),
-                _ if matches!(func, WindowFunc::Min | WindowFunc::Max) => Output::Winners(vec![]),
-                DataType::Int64 => Output::Int(MutableBuffer::new()),
-                DataType::UInt64 => {
-                    Output::Values(Box::new(ColumnBuilder::with_capacity(dt, rows)))
+                _ if func.is_value() => Output::Winners(Vec::with_capacity(rows)),
+                _ if matches!(func, WindowFunc::Min | WindowFunc::Max) => {
+                    Output::Winners(Vec::with_capacity(rows))
                 }
-                DataType::Float64 => Output::Double(MutableBuffer::new()),
-                DataType::Decimal(p, s) => Output::Decimal(MutableBuffer::new(), *p, *s),
+                DataType::Int64 => Output::Int(MutableBuffer::with_capacity(rows)),
+                DataType::UInt64 => Output::UInt(MutableBuffer::with_capacity(rows)),
+                DataType::Float64 => Output::Double(MutableBuffer::with_capacity(rows)),
+                DataType::Decimal(p, s) => {
+                    Output::Decimal(MutableBuffer::with_capacity(rows), *p, *s)
+                }
                 _ => unreachable!("unexpected window result type {dt:?}"),
             },
-            valid: MutableBitmap::new(),
-            has_null: false,
+            valid: None,
+            len: 0,
+            capacity: rows,
             value_memory: MemoryReservation::new(pool, "WindowExecValues"),
         }
     }
+    fn ensure_valid_bitmap(&mut self) -> &mut MutableBitmap {
+        let len = self.len;
+        let capacity = self.capacity.max(len);
+        self.valid.get_or_insert_with(|| {
+            let mut bm = MutableBitmap::with_capacity(capacity);
+            if len > 0 {
+                bm.append_range(None, len);
+            }
+            bm
+        })
+    }
     fn present(&mut self, v: bool) {
-        self.has_null |= !v;
-        self.valid.push(v);
+        if let Some(bm) = &mut self.valid {
+            bm.push(v);
+        } else if !v {
+            self.ensure_valid_bitmap().push(false);
+        }
+        self.len += 1;
+    }
+    pub(super) fn append_validity_chunks(
+        &mut self,
+        chunks: &[Option<goose_vector::Bitmap>],
+        chunk_lens: &[usize],
+    ) {
+        let total: usize = chunk_lens.iter().sum();
+        let any_null = chunks.iter().any(Option::is_some);
+        if self.valid.is_none() && !any_null {
+            self.len += total;
+            return;
+        }
+        let bm = self.ensure_valid_bitmap();
+        for (chunk, &len) in chunks.iter().zip(chunk_lens) {
+            if len > 0 {
+                bm.append_range(chunk.as_ref(), len);
+            }
+        }
+        self.len += total;
     }
     pub(super) fn integer(&mut self, v: i64, valid: bool) {
         if let Output::Int(b) = &mut self.values {
@@ -83,9 +122,11 @@ impl Column {
         let valid = !v.is_null();
         match (&mut self.values, v) {
             (Output::Int(b), ScalarValue::Int64(x)) => b.push(x),
+            (Output::UInt(b), ScalarValue::UInt64(x)) => b.push(x),
             (Output::Double(b), ScalarValue::Float64(x)) => b.push(x),
             (Output::Decimal(b, ..), ScalarValue::Decimal128(x, ..)) => b.push(x),
             (Output::Int(b), ScalarValue::Null(_)) => b.push(0),
+            (Output::UInt(b), ScalarValue::Null(_)) => b.push(0),
             (Output::Double(b), ScalarValue::Null(_)) => b.push(0.0),
             (Output::Decimal(b, ..), ScalarValue::Null(_)) => b.push(0),
             (Output::Null(n), ScalarValue::Null(_)) => *n += 1,
@@ -126,9 +167,13 @@ impl Column {
         input: Option<&FlatVector>,
     ) -> exn::Result<(Vector, MemoryReservation), ExecError> {
         let memory = self.value_memory;
-        let n = self.has_null.then(|| self.valid.freeze());
+        let n = self.valid.map(MutableBitmap::freeze);
         let flat = match self.values {
             Output::Int(b) => FlatVector::Int64 {
+                values: b.freeze(),
+                nulls: n,
+            },
+            Output::UInt(b) => FlatVector::UInt64 {
                 values: b.freeze(),
                 nulls: n,
             },
