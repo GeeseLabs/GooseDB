@@ -111,6 +111,8 @@ fast_paths! {
     JoinScalarConstant => "join-scalar-constant",
     /// `IN` mark join keeps a second lookup over full keys and NULL rows.
     JoinInMembershipIndex => "join-in-membership-index",
+    /// Distinct aggregate over a null-safe semi/anti join deduplicated inside the probe.
+    JoinSetOpDedup => "join-set-op-dedup",
 }
 
 const FAST_PATH_COUNT: usize = FastPath::ALL.len();

@@ -164,6 +164,7 @@ pub enum StreamStep {
         right_profile: ExecutionProfileNode,
     },
     NotIn(Box<super::not_in::Membership>),
+    SetOpDedup(Box<super::set_op_dedup::SetOpDedup>),
     CandidateJoin(Box<super::witness::CandidateJoin>),
     ElidedJoinProject {
         _filter_charge: MemoryReservation,
@@ -198,6 +199,7 @@ impl StreamStep {
             Self::Project { op, .. } => ("Project", &op.metrics),
             Self::HashJoinProbe { table, .. } => ("HashJoinProbe", &table.metrics),
             Self::NotIn(join) => ("NotIn", &join.metrics),
+            Self::SetOpDedup(op) => ("SetOpDedup", &op.join_metrics),
             Self::CandidateJoin(join) => ("CandidateJoin", &join.metrics),
             Self::ElidedJoinProject { metrics, .. } => ("ElidedJoinProject", metrics),
             Self::RowNumbers { metrics, .. } => ("RowNumbers", metrics),
@@ -726,6 +728,28 @@ pub(super) fn apply_steps_and_feed_with_bytes(
                 }
                 return Ok(());
             }
+            StreamStep::SetOpDedup(op) => {
+                ctx.check_cancelled()?;
+                let (cur_slice, rest_scratches) = join_scratches[idx..].split_at_mut(1);
+                let Some(out) = op.process_batch(batch, &mut cur_slice[0])? else {
+                    return Ok(());
+                };
+                let out_bytes = track_flow_bytes.then(|| {
+                    let b = out.decoded_bytes() as u64;
+                    op.join_metrics.add_output_bytes(b);
+                    op.agg_metrics.add_output_bytes(b);
+                    b
+                });
+                goose_ir::timeline::output(|| (out.active_rows(), None));
+                return apply_steps_and_feed_with_bytes(
+                    out,
+                    out_bytes,
+                    &steps[idx + 1..],
+                    rest_scratches,
+                    sink,
+                    ctx,
+                );
+            }
             StreamStep::CandidateJoin(join) => {
                 let mut mask =
                     MemoryReservation::new(ctx.memory_pool.clone(), "Candidate join selection");
@@ -1108,6 +1132,7 @@ pub(super) fn step_profile_node(
         },
         StreamStep::CandidateJoin(join) => join.profile(child),
         StreamStep::NotIn(join) => join.profile(child),
+        StreamStep::SetOpDedup(op) => op.profile(child),
         StreamStep::ElidedJoinProject {
             metrics,
             name,

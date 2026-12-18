@@ -21,6 +21,7 @@ pub(crate) mod result_worker;
 pub use pull::RootOutput;
 pub(crate) use pull::execute_to_output;
 mod semi;
+mod set_op_dedup;
 pub(crate) mod steps;
 mod variant_projection;
 pub(crate) mod witness;
@@ -1874,22 +1875,39 @@ fn execute_node_stream(
             aggr_exprs,
             mode,
             schema,
-        } => execute_grouping(
-            GroupingRequest {
-                plan: Some(plan),
-                input,
-                group_exprs: group_exprs.clone(),
-                aggr_exprs,
-                mode: mode.clone(),
-                schema,
-                default_groups,
-                default_key_positions,
-                operator: format!("HashAggExec ({mode:?})"),
-                needed_output_cols: None,
-                positional_input: None,
-            },
-            ctx,
-        ),
+        } => {
+            if let Some((left_plan, fused)) = set_op_dedup::SetOpDedup::try_build(plan, ctx)? {
+                let (source, mut steps) = pipeline::decompose_pipeline(left_plan, ctx, vec![])?;
+                steps.push(StreamStep::SetOpDedup(Box::new(fused)));
+                let pipe_res = pipeline::run_decomposed_pipeline(
+                    source,
+                    steps,
+                    false,
+                    PipelineSinkKind::Collect,
+                    ctx,
+                )?;
+                let GlobalSinkResult::Batches(batches) = pipe_res.sink_result else {
+                    unreachable!()
+                };
+                return Ok((batches, pipe_res.profile));
+            }
+            execute_grouping(
+                GroupingRequest {
+                    plan: Some(plan),
+                    input,
+                    group_exprs: group_exprs.clone(),
+                    aggr_exprs,
+                    mode: mode.clone(),
+                    schema,
+                    default_groups,
+                    default_key_positions,
+                    operator: format!("HashAggExec ({mode:?})"),
+                    needed_output_cols: None,
+                    positional_input: None,
+                },
+                ctx,
+            )
+        }
         PhysicalPlan::TopN {
             input,
             exprs,

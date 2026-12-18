@@ -62,6 +62,7 @@ pub(super) fn decompose_for_sink<'plan>(
 ) -> exn::Result<(PipelineSource<'plan>, Vec<StreamStep>), ExecError> {
     let mut plan = plan;
     let mut rev_nodes: Vec<&PhysicalPlan> = Vec::new();
+    let mut rev_set_ops: Vec<Option<Box<crate::engine::set_op_dedup::SetOpDedup>>> = Vec::new();
     let mut preserved_build = None;
     let mut crossed_mark = false;
     let mut copartitioned_plan = None;
@@ -127,7 +128,18 @@ pub(super) fn decompose_for_sink<'plan>(
             // Keep the subquery mark on its original side of materialization.
             crossed_mark = true;
             rev_nodes.push(plan);
+            rev_set_ops.push(None);
             plan = spec.left;
+            continue;
+        }
+        if runtime_filters.is_empty()
+            && !crossed_mark
+            && let Some((left_plan, fused)) =
+                crate::engine::set_op_dedup::SetOpDedup::try_build(plan, ctx)?
+        {
+            rev_nodes.push(plan);
+            rev_set_ops.push(Some(Box::new(fused)));
+            plan = left_plan;
             continue;
         }
         match plan {
@@ -135,6 +147,7 @@ pub(super) fn decompose_for_sink<'plan>(
                 if crate::engine::steps::streams_row_numbers(plan) =>
             {
                 rev_nodes.push(plan);
+                rev_set_ops.push(None);
                 plan = input;
             }
             PhysicalPlan::Filter { input, .. }
@@ -143,6 +156,7 @@ pub(super) fn decompose_for_sink<'plan>(
             | PhysicalPlan::Project { input, .. }
             | PhysicalPlan::Limit { input, .. } => {
                 rev_nodes.push(plan);
+                rev_set_ops.push(None);
                 plan = input;
             }
             PhysicalPlan::HashJoin {
@@ -165,6 +179,7 @@ pub(super) fn decompose_for_sink<'plan>(
                     break;
                 }
                 rev_nodes.push(plan);
+                rev_set_ops.push(None);
                 plan = left;
             }
             _ => break,
@@ -172,6 +187,7 @@ pub(super) fn decompose_for_sink<'plan>(
     }
 
     rev_nodes.reverse();
+    rev_set_ops.reverse();
     let has_join = rev_nodes
         .iter()
         .any(|node| matches!(node, PhysicalPlan::HashJoin { .. }));
@@ -352,6 +368,9 @@ pub(super) fn decompose_for_sink<'plan>(
         };
         let mut tail_joins = built_joins.split_off(spill_idx + 1);
         drop(built_joins);
+        // The grace step re-executes the spilled join's whole probe subtree, so release
+        // fused set operations built for nodes inside it before that subtree runs.
+        rev_set_ops[..=spill_idx].fill_with(|| None);
         // A small dimension can still filter the probe before it reaches disk.
         // Reuse the same build at probe time so its filter and joined rows refer
         // to the same evaluation, even for a one-shot build input.
@@ -388,7 +407,15 @@ pub(super) fn decompose_for_sink<'plan>(
             ctx,
         )?;
         let mut tail_steps = Vec::new();
-        for (node, retained) in rev_nodes[spill_idx + 1..].iter().zip(tail_joins) {
+        for (offset, (node, retained)) in rev_nodes[spill_idx + 1..]
+            .iter()
+            .zip(tail_joins)
+            .enumerate()
+        {
+            if let Some(fused) = rev_set_ops[spill_idx + 1 + offset].take() {
+                tail_steps.push(StreamStep::SetOpDedup(fused));
+                continue;
+            }
             if retained.is_none()
                 && matches!(node, PhysicalPlan::HashJoin { .. })
                 && matches!(source, PipelineSource::Grace { .. })
@@ -418,6 +445,10 @@ pub(super) fn decompose_for_sink<'plan>(
 
     let mut steps = Vec::with_capacity(rev_nodes.len());
     for (rev_idx, node) in rev_nodes.into_iter().enumerate() {
+        if let Some(fused) = rev_set_ops[rev_idx].take() {
+            steps.push(StreamStep::SetOpDedup(fused));
+            continue;
+        }
         if try_push_simple_step(&mut steps, node, ctx)? {
             continue;
         }
