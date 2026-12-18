@@ -207,7 +207,7 @@ html.dark {
 }
 
 .dark .light-only,
-html:not(.dark) .dark-only { display: none; }
+html:not(.dark) .dark-only { display: none !important; }
 
 .brand-name {
   color: var(--ink);
@@ -282,7 +282,75 @@ html:not(.dark) .dark-only { display: none; }
 .palette-btn:focus-visible { z-index: 1; outline-offset: -3px; }
 
 .palette-desktop { margin-inline-start: 12px; }
-.palette-mobile { margin-top: 20px; }
+.palette-mobile {
+  margin-top: 16px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  width: 100%;
+}
+
+.palette-mobile .palette-btn {
+  min-height: 40px;
+  font-size: 13px;
+  text-align: center;
+}
+
+/* Hide empty sticky LocalNav ("Return to top") on the homepage */
+.Layout.is-home-page .VPLocalNav {
+  display: none !important;
+}
+
+/* Mobile Nav Drawer (.VPNavScreen) structured layout */
+.VPNavScreen .container {
+  max-width: 100%;
+  padding-bottom: 36px;
+}
+
+.VPNavScreenMenuLink,
+.VPNavScreenMenuGroup .button {
+  min-height: 48px;
+  font-size: 15.5px;
+}
+
+.VPNavScreen .VPNavScreenTranslations {
+  height: 44px;
+  margin-top: 18px;
+  padding: 0 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.VPNavScreen .VPNavScreenTranslations.open {
+  height: auto;
+  padding-bottom: 10px;
+}
+
+.VPNavScreen .VPNavScreenTranslations .title {
+  width: 100%;
+  height: 44px;
+  justify-content: flex-start;
+  font-size: 14px;
+}
+
+.VPNavScreen .VPNavScreenTranslations .icon.chevron {
+  margin-left: auto;
+}
+
+.VPNavScreenSocialLinks {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+  justify-content: flex-start !important;
+}
+
+.VPNavScreenSocialLinks .VPSocialLink {
+  width: 40px;
+  height: 40px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
 
 .VPSwitchAppearance,
 .VPNavBarAppearance,
@@ -2060,8 +2128,28 @@ html.dark {
 }
 
 @media (max-width: 767px) {
+  :root {
+    --topbar-h: 54px;
+  }
+  .VPNavBar .wrapper {
+    padding-inline: 16px;
+  }
+  .VPNavBar .brand-title {
+    gap: 7px;
+  }
+  .VPNavBar .brand-title img {
+    width: 24px;
+    height: 24px;
+  }
+  .VPNavBar .brand-name {
+    font-size: 18.5px;
+  }
+  .VPNavBar .brand-wip-badge {
+    padding: 2px 6px;
+    font-size: 10px;
+  }
   .palette-desktop { display: none; }
-  .VPNavBar .DocSearch-Button { width: 38px; height: 34px; }
+  .VPNavBar .DocSearch-Button { width: 38px; height: 36px; }
   body .VPLocalSearchBox .shell { max-width: calc(100vw - 20px); height: auto; margin: 12px auto; }
   .workbench-bar { padding-inline: 8px; }
   .wb-pre { padding: 14px 12px; font-size: 12.5px; }
@@ -2071,6 +2159,11 @@ html.dark {
   .pillar-card, .home-kpi-tile { padding: 18px 20px; }
   .vp-doc div[class*="language-"] { margin-inline: 0; }
   .vp-doc .vp-code-group .tabs { margin-inline: 0; }
+  .vp-doc table {
+    display: block;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
 }
 
 @media (max-width: 559px) {
@@ -3395,8 +3488,51 @@ html.dark .blog-widget {
 }
 
 @media (max-width: 768px) {
-  .blog-featured-card { padding: 20px; }
-  .blog-archive-row { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .blog-list-shell {
+    max-width: 100%;
+    min-width: 0;
+    overflow-x: clip;
+  }
+  .blog-toolbar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+    max-width: 100%;
+    min-width: 0;
+  }
+  .blog-filter-pills {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    gap: 6px;
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    padding-bottom: 2px;
+  }
+  .blog-filter-pills::-webkit-scrollbar {
+    display: none;
+  }
+  .blog-filter-pills .filter-pill {
+    flex-shrink: 0;
+    min-height: 34px;
+    padding: 5px 12px;
+    white-space: nowrap;
+  }
+  .blog-toolbar-links {
+    justify-content: flex-start;
+  }
+  .blog-featured-card {
+    padding: 18px;
+    margin-bottom: 20px;
+  }
+  .blog-featured-meta {
+    gap: 5px 6px;
+    font-size: 11px;
+  }
+  .blog-archive-row { grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 16px 0; }
+  .blog-archive-date-col { flex-direction: row; align-items: center; gap: 8px; }
   .blog-archive-tags { justify-content: flex-start; }
 }
 

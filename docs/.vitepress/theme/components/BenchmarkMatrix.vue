@@ -639,6 +639,7 @@ function fmtPct(v: number | null | undefined): string {
             </span>
           </div>
 
+          <div class="gl-sky-scroll">
           <svg
             v-if="subView === 'skyline'"
             :viewBox="`0 0 ${skyViewWidth} ${SKY_H}`"
@@ -706,6 +707,7 @@ function fmtPct(v: number | null | undefined): string {
               <text :x="pt.x" :y="historyChart.H - 7" text-anchor="middle" class="svg-ylabel" :class="{ active: pt.run.run_id === currentRun.run_id }">{{ pt.run.goose_revision }}</text>
             </g>
           </svg>
+          </div>
         </div>
       </section>
 
@@ -755,6 +757,9 @@ function fmtPct(v: number | null | undefined): string {
           />
         </div>
 
+        <div class="gl-table-swipe-hint mono" aria-hidden="true">
+          {{ isZh ? '← 左右滑动查看 DuckDB、加速比、内存与落盘 →' : '← Swipe for DuckDB, Speedup, RSS & Spill →' }}
+        </div>
         <div class="gl-table-scroll">
           <table class="gl-table mono">
             <thead>
@@ -1776,12 +1781,107 @@ function fmtPct(v: number | null | undefined): string {
   outline-offset: 2px;
 }
 
+.gl-sky-scroll {
+  width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.gl-table-swipe-hint {
+  display: none;
+  margin-bottom: 6px;
+  font-size: 11px;
+  color: var(--gl-ink-3);
+}
+
 /* Responsive & Reduced Motion */
 @media (max-width: 760px) {
+  .gl-bm { padding: 16px 0 48px; }
   .gl-bm-wrap { padding: 0 16px; }
-  .gl-bar-row { grid-template-columns: 1fr; gap: 6px; }
+  .gl-head-row { gap: 10px; }
+  .gl-hw-tabs {
+    display: flex;
+    width: 100%;
+    overflow-x: auto;
+    flex-wrap: nowrap;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+  .gl-hw-tabs::-webkit-scrollbar { display: none; }
+  .gl-hw-tab {
+    flex: 1 0 auto;
+    justify-content: center;
+    height: 36px;
+    white-space: nowrap;
+  }
+  .gl-toolbar { gap: 10px; }
+  .gl-tabs {
+    width: 100%;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .gl-tabs button {
+    flex: 1;
+    text-align: center;
+    padding: 8px 4px;
+  }
+  .gl-seg {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    width: 100%;
+  }
+  .gl-seg button {
+    height: 34px;
+    padding: 0 4px;
+    font-size: 11.5px;
+    text-align: center;
+  }
+  .gl-bar-row { grid-template-columns: 1fr; gap: 6px; padding: 10px 0; }
   .gl-bar-val { justify-content: flex-start; }
-  .gl-search { width: 100%; }
+  .gl-sky-svg { min-width: 620px; }
+  .gl-matrix-bar { gap: 10px; }
+  .gl-chips {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    width: 100%;
+    padding-bottom: 2px;
+  }
+  .gl-chips::-webkit-scrollbar { display: none; }
+  .gl-chip {
+    flex-shrink: 0;
+    height: 34px;
+    padding: 0 12px;
+    white-space: nowrap;
+  }
+  .gl-search {
+    width: 100%;
+    height: 38px;
+    font-size: 13px;
+  }
+  .gl-table-swipe-hint { display: block; }
+  .gl-table-scroll {
+    -webkit-overflow-scrolling: touch;
+    border-top: 1px solid var(--gl-rule);
+  }
+  .gl-table th:first-child,
+  .gl-table td:first-child {
+    position: sticky;
+    left: 0;
+    z-index: 2;
+    background: var(--gl-bg);
+    box-shadow: 4px 0 8px -4px rgba(0, 0, 0, 0.14);
+  }
+  .gl-table thead th:first-child {
+    z-index: 4;
+  }
+  .gl-table tbody tr.row-oom td:first-child {
+    background: color-mix(in srgb, var(--gl-err) 11%, var(--gl-bg));
+  }
+  .gl-table tbody tr:hover td:first-child {
+    background: var(--gl-surface-subtle);
+  }
   .gl-foot-body { grid-template-columns: 1fr; }
 }
 

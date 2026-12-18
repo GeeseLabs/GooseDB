@@ -19,6 +19,7 @@ provide(dataSymbol, {
   theme: computed(() => ({ ...theme.value, i18nRouting: !!frontmatter.value.hasTranslation })),
 })
 
+const isHomePage = computed(() => /^\/(zh\/)?(index\.html)?$/.test(route.path))
 const isBlogPost = computed(() => /^\/(zh\/)?blog\/2/.test(route.path))
 const blogLang = computed(() =>
   lang.value === 'zh-CN' || route.path.startsWith('/zh/') ? 'zh' : 'en',
@@ -27,7 +28,7 @@ const blogLang = computed(() =>
 
 <template>
   <DefaultTheme.Layout
-    :class="{ 'is-blog-post': isBlogPost }"
+    :class="{ 'is-blog-post': isBlogPost, 'is-home-page': isHomePage }"
     :data-blog-post="isBlogPost ? 'true' : undefined"
     :data-blog-lang="isBlogPost ? blogLang : undefined"
   >

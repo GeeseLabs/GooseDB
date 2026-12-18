@@ -72,6 +72,7 @@ interface ArchTopology {
   key: ArchKey
   num: string
   tabTitle: string
+  tabShort: string
   nodes: { k: string; v: string; s: string; core?: boolean }[]
   specs: [string, string][]
   file: string
@@ -86,6 +87,7 @@ const archTopologies = computed<ArchTopology[]>(() => [
     key: 'local',
     num: isZh.value ? '拓扑 01' : 'TOPOLOGY 01',
     tabTitle: isZh.value ? '进程内与内置工作台' : 'In-Process & Embedded Console',
+    tabShort: isZh.value ? '单机嵌入' : 'In-Process',
     nodes: [
       {
         k: isZh.value ? '客户端' : 'CLIENT',
@@ -127,6 +129,7 @@ res.show()`,
     key: 'lakehouse',
     num: isZh.value ? '拓扑 02' : 'TOPOLOGY 02',
     tabTitle: isZh.value ? '零目录 Iceberg v3 湖仓' : 'Zero-Catalog Iceberg v3 Lakehouse',
+    tabShort: isZh.value ? 'Iceberg 湖仓' : 'Iceberg v3',
     nodes: [
       {
         k: 'OLTP WAL',
@@ -165,6 +168,7 @@ GROUP BY 1;`,
     key: 'cluster',
     num: isZh.value ? '拓扑 03' : 'TOPOLOGY 03',
     tabTitle: isZh.value ? '无状态弹性集群（Flock）' : 'Stateless Elastic Flock',
+    tabShort: isZh.value ? '弹性集群' : 'Elastic Flock',
     nodes: [
       {
         k: isZh.value ? '调度层' : 'DISPATCH',
@@ -231,6 +235,7 @@ interface BenchBarRow {
 interface BenchScale {
   key: BenchScaleKey
   label: string
+  labelShort: string
   num: string
   badge: string
   copy: string
@@ -250,6 +255,7 @@ const benchScales = computed<BenchScale[]>(() => [
   {
     key: 'sf100',
     label: isZh.value ? '100 GB · 单机' : '100 GB · Single Node',
+    labelShort: isZh.value ? '100G 单机' : '100 GB · 1N',
     num: `${sf100Total} s`,
     badge: isZh.value ? `${allSummary.goose_wins}/${allSummary.count} 胜 · 0 落盘` : `${allSummary.goose_wins}/${allSummary.count} WINS · 0 SPILL`,
     copy: isZh.value
@@ -292,6 +298,7 @@ const benchScales = computed<BenchScale[]>(() => [
   {
     key: 'sf1000',
     label: isZh.value ? '1 TB · 单机' : '1 TB · Single Node',
+    labelShort: isZh.value ? '1TB 单机' : '1 TB · 1N',
     num: '449.8 s',
     badge: isZh.value ? '1.83× 几何平均' : '1.83× GEOMEAN',
     copy: isZh.value
@@ -334,6 +341,7 @@ const benchScales = computed<BenchScale[]>(() => [
   {
     key: 's3_16',
     label: isZh.value ? '1 TB · 16 节点冷 S3' : '1 TB · 16-Node Cold S3',
+    labelShort: isZh.value ? '1TB 16节点' : '1 TB · 16N S3',
     num: '246.0 s',
     badge: '1.03B ROWS/S',
     copy: isZh.value
@@ -535,9 +543,12 @@ const streetStickers = computed(() => [
             </a>
           </div>
           <div class="v2-hero-note">
-            <span>{{ isZh ? '零依赖 Python 与静态 CLI' : 'Zero-dep Python & static CLI' }}</span>
+            <span class="v2-hero-note-label">{{ isZh ? '零依赖 Python 与静态 CLI' : 'Zero-dep Python & static CLI' }}</span>
             <button type="button" class="v2-pip-pill" @click="copyPip" :title="isZh ? '点击复制' : 'Click to copy'">
-              <code>pip install pygoose</code>
+              <span class="v2-pip-cmd">
+                <span class="v2-pip-prompt" aria-hidden="true">$</span>
+                <code>pip install pygoose</code>
+              </span>
               <span class="v2-pip-state">{{ pipCopied ? (isZh ? '已复制' : 'Copied') : (isZh ? '复制' : 'Copy') }}</span>
             </button>
           </div>
@@ -585,7 +596,8 @@ const streetStickers = computed(() => [
               @click="activeArchKey = topo.key; archCopied = false"
             >
               <span class="v2-arch-num">{{ topo.num }}</span>
-              <span class="v2-arch-title">{{ topo.tabTitle }}</span>
+              <span class="v2-arch-title v2-arch-title-full">{{ topo.tabTitle }}</span>
+              <span class="v2-arch-title v2-arch-title-short">{{ topo.tabShort }}</span>
             </button>
           </div>
 
@@ -660,7 +672,8 @@ const streetStickers = computed(() => [
                 :aria-selected="activeBenchKey === scale.key"
                 @click="activeBenchKey = scale.key"
               >
-                {{ scale.label }}
+                <span class="v2-bench-tab-full">{{ scale.label }}</span>
+                <span class="v2-bench-tab-short">{{ scale.labelShort }}</span>
               </button>
             </div>
             <span class="v2-bench-method">COLD CACHE · POSIX_FADVISE(DONTNEED) · ROW-VERIFIED</span>
@@ -731,12 +744,12 @@ const streetStickers = computed(() => [
         </div>
 
         <div class="flock-stage-shell">
-          <div class="flock-stage-grid bg-engineering-grid" aria-hidden="true" />
           <div
             class="flock-stage-canvas"
             role="group"
             :aria-label="isZh ? 'GooseDB 5 层 Worker 鹅群阵容' : 'GooseDB 5-layer Worker Flock'"
           >
+            <div class="flock-stage-grid bg-engineering-grid" aria-hidden="true" />
             <button
               v-for="member in flockCrew"
               :key="member.id"
@@ -749,7 +762,7 @@ const streetStickers = computed(() => [
               @focus="activeWorkerId = member.id"
               @click="activeWorkerId = member.id"
             >
-              <img :src="member.src" :alt="member.alt" class="flock-layer-img" loading="lazy" />
+              <img :src="member.src" :alt="member.alt" class="flock-layer-img" decoding="async" />
               <span class="flock-layer-tag">{{ member.code }}</span>
             </button>
           </div>
@@ -798,7 +811,7 @@ const streetStickers = computed(() => [
               :alt="sticker.alt"
               class="v2-vinyl-sticker"
               :style="{ '--tilt': sticker.tilt }"
-              loading="lazy"
+              decoding="async"
             />
           </div>
         </div>
@@ -899,7 +912,12 @@ const streetStickers = computed(() => [
 
 .v2-hero-photo {
   position: absolute;
-  inset: 0 0 88px 0;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 88px;
+  max-width: 1320px;
+  margin: 0 auto;
   z-index: 0;
   pointer-events: none;
   overflow: hidden;
@@ -907,12 +925,14 @@ const streetStickers = computed(() => [
 
 .v2-hero-img {
   position: absolute;
-  right: 0;
+  right: clamp(0px, 2.5vw, 36px);
   bottom: 0;
-  width: 100%;
+  width: auto;
   height: 100%;
-  object-fit: cover;
-  object-position: 78% 18%;
+  max-height: 520px;
+  max-width: none;
+  object-fit: contain;
+  object-position: right bottom;
   display: block;
 }
 
@@ -929,9 +949,9 @@ const streetStickers = computed(() => [
   background: linear-gradient(
     90deg,
     var(--hero-fade) 0%,
-    color-mix(in srgb, var(--hero-fade) 94%, transparent) 38%,
-    color-mix(in srgb, var(--hero-fade) 22%, transparent) 58%,
-    transparent 74%
+    color-mix(in srgb, var(--hero-fade) 94%, transparent) 40%,
+    color-mix(in srgb, var(--hero-fade) 18%, transparent) 56%,
+    transparent 68%
   );
 }
 
@@ -1030,8 +1050,8 @@ const streetStickers = computed(() => [
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 4px 10px;
-  border-radius: 4px;
+  padding: 5px 11px;
+  border-radius: 5px;
   border: 1px solid var(--border);
   background: var(--surface);
   color: var(--ink);
@@ -1041,6 +1061,21 @@ const streetStickers = computed(() => [
 
 .v2-pip-pill:hover {
   border-color: var(--accent);
+}
+
+.v2-pip-cmd {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.v2-pip-prompt {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--brand-text);
+  user-select: none;
 }
 
 .v2-pip-pill code {
@@ -1053,9 +1088,10 @@ const streetStickers = computed(() => [
 
 .v2-pip-state {
   font-family: var(--font-sans);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
   color: var(--brand-text);
+  flex-shrink: 0;
 }
 
 /* Calm 3-Pillar Architectural Strip */
@@ -1205,6 +1241,11 @@ const streetStickers = computed(() => [
   display: block;
   font-size: 14px;
   font-weight: 600;
+}
+
+.v2-arch-title-short,
+.v2-bench-tab-short {
+  display: none;
 }
 
 .v2-arch-body {
@@ -1620,9 +1661,10 @@ const streetStickers = computed(() => [
 
 .flock-stage-grid {
   position: absolute;
-  inset: 0 0 110px 0;
+  inset: 0;
+  z-index: 0;
   pointer-events: none;
-  opacity: 0.7;
+  opacity: 0.72;
 }
 
 .flock-stage-canvas {
@@ -1843,6 +1885,12 @@ const streetStickers = computed(() => [
   gap: 28px;
 }
 
+.v2-footer-brand img {
+  height: 28px;
+  width: auto;
+  display: block;
+}
+
 .v2-footer-tagline {
   margin: 12px 0 12px;
   font-size: 13px;
@@ -1895,21 +1943,49 @@ const streetStickers = computed(() => [
   .v2-hero-photo {
     position: relative;
     inset: auto;
-    height: 280px;
+    max-width: none;
+    margin: 0;
+    height: 268px;
     width: 100%;
   }
+  .v2-hero-img.light-only {
+    left: 50%;
+    right: auto;
+    top: 0;
+    bottom: 0;
+    width: auto;
+    max-width: none;
+    max-height: none;
+    height: 100%;
+    object-fit: initial;
+    transform: translateX(-73%);
+  }
+  .v2-hero-img-dark {
+    left: 0;
+    right: 0;
+    width: 100%;
+    height: 100%;
+    max-height: none;
+    object-fit: contain;
+    object-position: center bottom;
+  }
   .v2-hero-photo::after {
-    background: linear-gradient(0deg, var(--hero-fade) 0%, transparent 38%);
+    background: linear-gradient(
+      0deg,
+      var(--hero-fade) 0%,
+      color-mix(in srgb, var(--hero-fade) 72%, transparent) 16%,
+      transparent 40%
+    );
   }
   .v2-hero-stage {
     grid-template-columns: minmax(0, 1fr);
     min-height: 0;
   }
   .v2-hero-copy {
-    padding: 24px 0 32px;
+    padding: 16px 0 28px;
+    max-width: 100%;
   }
   .v2-pillars-grid,
-  .v2-arch-tabs,
   .v2-arch-body,
   .v2-bench-body,
   .flock-telemetry-bar {
@@ -1921,10 +1997,6 @@ const streetStickers = computed(() => [
     padding: 14px 0;
   }
   .v2-pillar:last-child { border-bottom: 0; }
-  .v2-arch-tab {
-    border-right: 0;
-    border-bottom: 1px solid var(--border);
-  }
   .v2-arch-diagram,
   .v2-bench-story {
     border-right: 0;
@@ -1939,34 +2011,407 @@ const streetStickers = computed(() => [
   .v2-footer-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .flock-stage-canvas { height: 280px; }
-  .flock-layer-w1 { --layer-h: 210px; transform: translateX(-200%); }
-  .flock-layer-w2 { --layer-h: 226px; transform: translateX(-124%); }
-  .flock-layer-chief { --layer-h: 248px; transform: translateX(-50%); }
-  .flock-layer-w3 { --layer-h: 226px; transform: translateX(24%); }
-  .flock-layer-w4 { --layer-h: 210px; transform: translateX(104%); }
-  .flock-layer-w1.is-active, .flock-layer-w1:hover { transform: translateX(-200%) translateY(-6px) scale(1.03); }
-  .flock-layer-w2.is-active, .flock-layer-w2:hover { transform: translateX(-124%) translateY(-6px) scale(1.03); }
+  .v2-footer-brand {
+    grid-column: 1 / -1;
+    padding-bottom: 18px;
+    border-bottom: 1px solid var(--border);
+  }
+  .flock-stage-canvas { height: 268px; }
+  .flock-layer-w1 { --layer-h: 204px; transform: translateX(-196%); }
+  .flock-layer-w2 { --layer-h: 220px; transform: translateX(-122%); }
+  .flock-layer-chief { --layer-h: 242px; transform: translateX(-50%); }
+  .flock-layer-w3 { --layer-h: 220px; transform: translateX(22%); }
+  .flock-layer-w4 { --layer-h: 204px; transform: translateX(100%); }
+  .flock-layer-w1.is-active, .flock-layer-w1:hover { transform: translateX(-196%) translateY(-6px) scale(1.03); }
+  .flock-layer-w2.is-active, .flock-layer-w2:hover { transform: translateX(-122%) translateY(-6px) scale(1.03); }
   .flock-layer-chief.is-active, .flock-layer-chief:hover { transform: translateX(-50%) translateY(-6px) scale(1.03); }
-  .flock-layer-w3.is-active, .flock-layer-w3:hover { transform: translateX(24%) translateY(-6px) scale(1.03); }
-  .flock-layer-w4.is-active, .flock-layer-w4:hover { transform: translateX(104%) translateY(-6px) scale(1.03); }
+  .flock-layer-w3.is-active, .flock-layer-w3:hover { transform: translateX(22%) translateY(-6px) scale(1.03); }
+  .flock-layer-w4.is-active, .flock-layer-w4:hover { transform: translateX(100%) translateY(-6px) scale(1.03); }
 }
 
 @media (max-width: 640px) {
-  .v2-hero-photo { height: 240px; }
-  .flock-stage-canvas { height: 215px; }
-  .flock-layer-w1 { --layer-h: 152px; transform: translateX(-176%); }
-  .flock-layer-w2 { --layer-h: 166px; transform: translateX(-112%); }
-  .flock-layer-chief { --layer-h: 186px; transform: translateX(-50%); }
-  .flock-layer-w3 { --layer-h: 166px; transform: translateX(12%); }
-  .flock-layer-w4 { --layer-h: 152px; transform: translateX(80%); }
-  .flock-layer-w1.is-active, .flock-layer-w1:hover { transform: translateX(-176%) translateY(-5px) scale(1.03); }
-  .flock-layer-w2.is-active, .flock-layer-w2:hover { transform: translateX(-112%) translateY(-5px) scale(1.03); }
+  .v2-wrap {
+    padding: 0 16px;
+  }
+  .v2-band {
+    padding: 44px 0;
+  }
+  .v2-band-head {
+    gap: 10px;
+    margin-bottom: 18px;
+  }
+  .v2-band-h2 {
+    font-size: clamp(23px, 6.6vw, 28px);
+    line-height: 1.15;
+  }
+  .v2-head-links {
+    gap: 14px;
+  }
+  .v2-kicker {
+    font-size: 12px;
+    letter-spacing: 0.06em;
+  }
+
+  /* Mobile Hero: centered chiaroscuro portrait + crisp full-width CTA ergonomics */
+  .v2-hero-photo {
+    height: 214px;
+  }
+  .v2-hero-stage {
+    padding: 0 16px;
+  }
+  .v2-hero-copy {
+    padding: 6px 0 24px;
+  }
+  .v2-hero-h1 {
+    margin: 10px 0 12px;
+    font-size: clamp(36px, 10.2vw, 46px);
+    line-height: 1.04;
+  }
+  .v2-hero-sub {
+    margin: 0 0 20px;
+    font-size: 15px;
+    line-height: 1.56;
+  }
+  .v2-hero-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .v2-btn-lg,
+  .v2-btn-outline {
+    width: 100%;
+    min-height: 46px;
+    justify-content: center;
+    padding: 10px 14px;
+    font-size: 14.5px;
+  }
+  .v2-hero-note {
+    margin-top: 12px;
+    gap: 6px;
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .v2-hero-note-label {
+    display: none;
+  }
+  .v2-pip-pill {
+    width: 100%;
+    min-height: 42px;
+    justify-content: space-between;
+    padding: 8px 12px;
+    border-radius: var(--radius-md);
+  }
+  .v2-pip-pill code {
+    font-size: 12.5px;
+  }
+  .v2-pip-state {
+    font-size: 12px;
+    padding: 2px 8px;
+    border-radius: 4px;
+    background: var(--accent-soft);
+  }
+  .v2-pillars-grid {
+    padding: 0 16px;
+  }
+  .v2-pillar {
+    padding: 14px 0;
+  }
+  .v2-pillar-title {
+    font-size: 14px;
+  }
+  .v2-pillar-title span {
+    font-size: 12px;
+  }
+  .v2-pillar-desc {
+    font-size: 13px;
+  }
+
+  /* Band 2: 1-row 3-segment tabs + vertical pipeline flow + key-value specs */
+  .v2-arch-tabs {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .v2-arch-tab {
+    padding: 10px 8px;
+    text-align: center;
+    border-right: 1px solid var(--border);
+    border-bottom: 2px solid transparent;
+    min-height: 52px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    align-items: center;
+  }
+  .v2-arch-tab:last-child {
+    border-right: 0;
+  }
+  .v2-arch-num {
+    font-size: 10px;
+    margin-bottom: 2px;
+  }
+  .v2-arch-title-full {
+    display: none;
+  }
+  .v2-arch-title-short {
+    display: block;
+    font-size: 12.5px;
+    line-height: 1.2;
+  }
+  .v2-arch-diagram {
+    padding: 16px;
+    gap: 14px;
+  }
+  .v2-arch-nodes {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
+  }
+  .v2-arch-node {
+    flex: none;
+    width: 100%;
+    padding: 12px 14px;
+  }
+  .v2-arch-node-k {
+    font-size: 11px;
+  }
+  .v2-arch-node-v {
+    font-size: 14px;
+  }
+  .v2-arch-node-s {
+    font-size: 12px;
+  }
+  .v2-arch-arrow {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: 18px;
+    font-size: 14px;
+    transform: rotate(90deg);
+  }
+  .v2-arch-specs {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+    padding-top: 8px;
+  }
+  .v2-arch-specs > div {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 7px 0;
+    border-bottom: 1px dashed var(--border);
+  }
+  .v2-arch-specs > div:last-child {
+    border-bottom: 0;
+    padding-bottom: 0;
+  }
+  .v2-arch-spec-k {
+    font-size: 11.5px;
+    flex-shrink: 0;
+  }
+  .v2-arch-spec-v {
+    margin-top: 0;
+    font-size: 12px;
+    text-align: right;
+  }
+  .v2-arch-code {
+    padding: 16px;
+    gap: 12px;
+  }
+  .v2-code-copy {
+    min-height: 30px;
+    padding: 4px 10px;
+    font-size: 12px;
+  }
+  .v2-arch-pre {
+    font-size: 12px;
+    line-height: 1.6;
+  }
+  .v2-arch-code-foot {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+  }
+
+  /* Band 3: 1-row 3-column benchmark scale tabs + readable facts */
+  .v2-bench-bar {
+    padding: 10px 12px;
+    gap: 8px;
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .v2-bench-tabs {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 4px;
+    width: 100%;
+  }
+  .v2-bench-tab {
+    padding: 8px 4px;
+    font-size: 12px;
+    text-align: center;
+    min-height: 36px;
+    white-space: nowrap;
+  }
+  .v2-bench-tab-full {
+    display: none;
+  }
+  .v2-bench-tab-short {
+    display: inline;
+  }
+  .v2-bench-method {
+    font-size: 10.5px;
+    text-align: center;
+    line-height: 1.35;
+  }
+  .v2-bench-story {
+    padding: 20px 16px;
+    gap: 16px;
+  }
+  .v2-bench-big {
+    font-size: 38px;
+  }
+  .v2-bench-copy {
+    font-size: 14px;
+    margin-top: 10px;
+  }
+  .v2-bench-facts {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+    padding-top: 10px;
+  }
+  .v2-bench-facts > div {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 7px 0;
+    border-bottom: 1px dashed var(--border);
+  }
+  .v2-bench-facts > div:last-child {
+    border-bottom: 0;
+    padding-bottom: 0;
+  }
+  .v2-bench-fact-k {
+    font-size: 11.5px;
+    flex-shrink: 0;
+  }
+  .v2-bench-fact-v {
+    margin-top: 0;
+    font-size: 12px;
+    text-align: right;
+  }
+  .v2-bench-vis {
+    padding: 18px 16px 20px;
+    gap: 16px;
+  }
+  .v2-vis-head {
+    font-size: 12px;
+  }
+  .v2-bv-top {
+    font-size: 13px;
+    gap: 4px 8px;
+  }
+
+  /* Band 4: Execution Crew — zero overlap, swipeable dark telemetry chips */
+  .v2-wip-pill {
+    font-size: 11px;
+    white-space: normal;
+    line-height: 1.35;
+  }
+  .flock-stage-canvas {
+    height: 206px;
+  }
+  .flock-layer-w1 { --layer-h: 146px; transform: translateX(-166%); }
+  .flock-layer-w2 { --layer-h: 160px; transform: translateX(-106%); }
+  .flock-layer-chief { --layer-h: 180px; transform: translateX(-50%); }
+  .flock-layer-w3 { --layer-h: 160px; transform: translateX(6%); }
+  .flock-layer-w4 { --layer-h: 146px; transform: translateX(68%); }
+  .flock-layer-w1.is-active, .flock-layer-w1:hover { transform: translateX(-166%) translateY(-5px) scale(1.03); }
+  .flock-layer-w2.is-active, .flock-layer-w2:hover { transform: translateX(-106%) translateY(-5px) scale(1.03); }
   .flock-layer-chief.is-active, .flock-layer-chief:hover { transform: translateX(-50%) translateY(-5px) scale(1.03); }
-  .flock-layer-w3.is-active, .flock-layer-w3:hover { transform: translateX(12%) translateY(-5px) scale(1.03); }
-  .flock-layer-w4.is-active, .flock-layer-w4:hover { transform: translateX(80%) translateY(-5px) scale(1.03); }
-  .v2-vinyl-sticker { height: 46px; }
-  .v2-footer-grid { grid-template-columns: minmax(0, 1fr); }
+  .flock-layer-w3.is-active, .flock-layer-w3:hover { transform: translateX(6%) translateY(-5px) scale(1.03); }
+  .flock-layer-w4.is-active, .flock-layer-w4:hover { transform: translateX(68%) translateY(-5px) scale(1.03); }
+  .flock-telemetry-bar {
+    padding: 14px;
+    gap: 12px;
+  }
+  .flock-telemetry-chips {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    gap: 8px;
+    padding-bottom: 2px;
+  }
+  .flock-telemetry-chips::-webkit-scrollbar {
+    display: none;
+  }
+  .flock-chip {
+    flex-shrink: 0;
+    min-height: 36px;
+    padding: 6px 11px;
+    font-size: 12.5px;
+    white-space: nowrap;
+  }
+  .flock-chip-code {
+    font-size: 11.5px;
+  }
+  .flock-readout-head {
+    gap: 6px 8px;
+  }
+  .flock-readout-metric {
+    margin-left: 0;
+    width: 100%;
+    padding-left: 14px;
+    font-size: 11.5px;
+  }
+  .flock-readout-desc {
+    font-size: 13px;
+  }
+
+  /* Band 5: Sticker strip + compact 2-column footer */
+  .v2-footer {
+    padding: 32px 0 44px;
+  }
+  .v2-sticker-bar {
+    padding: 14px 16px;
+    justify-content: center;
+    text-align: center;
+    margin-bottom: 28px;
+    gap: 12px;
+  }
+  .v2-sticker-row {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    justify-items: center;
+    gap: 12px 16px;
+    width: 100%;
+  }
+  .v2-vinyl-sticker {
+    height: 46px;
+  }
+  .v2-footer-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 20px 16px;
+  }
+  .v2-footer-col a {
+    padding: 4px 0;
+    margin-bottom: 2px;
+    font-size: 14px;
+  }
+}
+
+@media (max-width: 385px) {
+  .flock-layer-w1 { --layer-h: 138px; transform: translateX(-158%); }
+  .flock-layer-w2 { --layer-h: 152px; transform: translateX(-102%); }
+  .flock-layer-chief { --layer-h: 172px; transform: translateX(-50%); }
+  .flock-layer-w3 { --layer-h: 152px; transform: translateX(2%); }
+  .flock-layer-w4 { --layer-h: 138px; transform: translateX(62%); }
+  .flock-layer-w1.is-active, .flock-layer-w1:hover { transform: translateX(-158%) translateY(-5px) scale(1.03); }
+  .flock-layer-w2.is-active, .flock-layer-w2:hover { transform: translateX(-102%) translateY(-5px) scale(1.03); }
+  .flock-layer-chief.is-active, .flock-layer-chief:hover { transform: translateX(-50%) translateY(-5px) scale(1.03); }
+  .flock-layer-w3.is-active, .flock-layer-w3:hover { transform: translateX(2%) translateY(-5px) scale(1.03); }
+  .flock-layer-w4.is-active, .flock-layer-w4:hover { transform: translateX(62%) translateY(-5px) scale(1.03); }
 }
 
 @media (prefers-reduced-motion: reduce) {
