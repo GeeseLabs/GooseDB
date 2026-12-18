@@ -46,6 +46,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -115,7 +116,7 @@ def values_match(actual: Any, expected: Any, approx: float | None) -> bool:
     if isinstance(expected, (int, float)) and isinstance(actual, (int, float)):
         if approx is not None:
             return abs(actual - expected) <= approx * abs(expected)
-        if isinstance(expected, int) and isinstance(actual, int):
+        if isinstance(expected, int):
             return actual == expected
         if not (math.isfinite(actual) and math.isfinite(expected)):
             return actual == expected
@@ -145,7 +146,7 @@ def _wait(proc: subprocess.Popen, timeout: float) -> tuple[int, float, float, fl
                 break
             if time.monotonic() > deadline:
                 proc.kill()
-                os.wait4(proc.pid, 0)
+                proc.wait()
                 raise CaseError(f"timed out after {timeout:.0f}s")
             time.sleep(0.002)
         wall = time.monotonic() - start
@@ -178,20 +179,16 @@ def run_once(goose: str, case: Case, threads: int, timeout: float) -> dict[str, 
         "-c",
         case.sql,
     ]
-    with open(os.devnull, "rb") as stdin:
+    # Keep wait4's per-child accounting without blocking a noisy child on a full pipe.
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         proc = subprocess.Popen(
-            cmd,
-            stdin=stdin,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            cwd=HERE,
+            cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=err, cwd=HERE
         )
-        # Results are one or two scalars, so pipes cannot fill before exit.
         code, wall_s, cpu_s, rss_mib = _wait(proc, timeout)
-        stdout = proc.stdout.read().decode("utf-8", "replace")
-        stderr = proc.stderr.read().decode("utf-8", "replace")
-        proc.stdout.close()
-        proc.stderr.close()
+        out.seek(0)
+        err.seek(0)
+        stdout = out.read().decode("utf-8", "replace")
+        stderr = err.read(1600).decode("utf-8", "replace")
     if code != 0:
         raise CaseError(f"exit code {code}: {stderr.strip()[:400]}")
     try:

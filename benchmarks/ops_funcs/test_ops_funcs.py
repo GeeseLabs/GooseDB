@@ -21,13 +21,14 @@ from __future__ import annotations
 
 import copy
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from cases import ALL_CASES, FUNCTIONS, OPERATORS  # noqa: E402
-from run import CaseError, check_result, parse_args, select_cases, values_match  # noqa: E402
+from run import CaseError, check_result, parse_args, run_once, select_cases, values_match  # noqa: E402
 from schema import CASE_KEYS, build_receipt, compute_throughput, validate_receipt  # noqa: E402
 
 CATEGORIES = {
@@ -101,6 +102,21 @@ class CatalogTest(unittest.TestCase):
 
 
 class ResultCheckTest(unittest.TestCase):
+    def test_integer_pin_stays_exact_for_float_output(self):
+        pin = 5000000050000000
+        self.assertTrue(values_match(float(pin), pin, None))
+        self.assertFalse(values_match(float(pin + 1), pin, None))
+
+    @unittest.skipIf(sys.platform == "win32", "requires a POSIX executable")
+    def test_large_diagnostic_preserves_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "goose"
+            exe.write_text("#!/bin/sh\necho diagnostic >&2\nhead -c 2097152 /dev/zero >&2\nexit 7\n")
+            exe.chmod(0o700)
+            with self.assertRaisesRegex(CaseError, "exit code 7: diagnostic"):
+                run_once(str(exe), ALL_CASES[0], 1, 2)
+
+
     def test_exact_integers(self):
         self.assertTrue(values_match(10, 10, None))
         self.assertFalse(values_match(11, 10, None))
