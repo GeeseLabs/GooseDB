@@ -338,7 +338,9 @@ impl PhysicalPlanner<'_> {
             // spillable hash aggregate instead.
             let pays_off = if group_exprs.is_empty() {
                 num_workers == 1
-                    && sizes.ndv(input, key).map_or(sizes.size(input).est_rows, |n| n as f64)
+                    && sizes
+                        .ndv(input, key)
+                        .map_or(sizes.size(input).est_rows, |n| n as f64)
                         >= UNGROUPED_PAIR_COUNT_MIN_KEYS
             } else {
                 num_workers > 1

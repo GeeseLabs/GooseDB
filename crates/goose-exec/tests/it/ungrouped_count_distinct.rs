@@ -94,7 +94,10 @@ fn ungrouped_count_distinct_matches_distinct_sets() {
             "the grouped plan was not selected with {drivers} drivers"
         );
         assert_eq!(
-            generic.fast_paths.selections().count(FastPath::AggPairCount),
+            generic
+                .fast_paths
+                .selections()
+                .count(FastPath::AggPairCount),
             0
         );
     }
