@@ -1023,7 +1023,13 @@ pub(super) fn try_execute_ordered_batches(
         }
     }
     let descriptors = m.saturating_mul(256 + schema.len() * 16);
-    reservation.try_grow(output_bytes.saturating_add(descriptors))?;
+    // Without room for the outputs, leave the stage to the generic path and its spill handling.
+    if reservation
+        .try_grow(output_bytes.saturating_add(descriptors))
+        .is_err()
+    {
+        return Ok(None);
+    }
 
     let mut prefix_before = vec![vec![ExactAcc::default(); num_specs]; m];
     let mut running = vec![ExactAcc::default(); num_specs];
