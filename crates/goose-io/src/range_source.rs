@@ -27,7 +27,9 @@ use goose_ir::ScalarValue;
 use goose_ir::Schema;
 use goose_ir::types::TemporalUnit;
 use goose_vector::CustomMorsel;
+use goose_vector::FlatVector;
 use goose_vector::IoMorsel;
+use goose_vector::MutableBuffer;
 use goose_vector::RowVector;
 use goose_vector::ScanPlanStats;
 use goose_vector::TableSource;
@@ -172,6 +174,104 @@ impl RangeTableSource {
 fn calendar_at(start: i64, unit: TemporalUnit, step: i64, index: u64) -> Option<i128> {
     let span = i64::try_from(i128::from(step) * i128::from(index)).ok()?;
     date_add(unit, span, i128::from(start)).ok()
+}
+
+/// Fills `len` rows for a fixed-width range directly into a typed `i64` buffer.
+///
+/// The range row count is validated up front in [`count`], so every emitted value
+/// lies between `start` and `stop` and therefore fits in `i64`. The affine
+/// recurrence below is a single `start + step * i` chain that the compiler can
+/// vectorize without per-row overflow checks or intermediate `ScalarValue`s.
+fn build_fixed_column(
+    is_timestamp: bool,
+    spec_start: i64,
+    width: i128,
+    start: u64,
+    len: usize,
+) -> Result<Vector, IoError> {
+    let mut buf = MutableBuffer::<i64>::with_capacity(len);
+    if len > 0 {
+        let base = i128::from(spec_start) + i128::from(start) * width;
+        if let Ok(step) = i64::try_from(width) {
+            let first =
+                i64::try_from(base).map_err(|_| IoError::overflow("Range value overflow"))?;
+            // `wrapping_add` keeps the recurrence panic-free on the final, unused
+            // increment past the last written row (e.g. the row after `i64::MAX`).
+            // Every value that is actually written lies inside the validated range,
+            // so the wrapping arithmetic reproduces it exactly.
+            let mut value = first;
+            for slot in &mut buf.spare_capacity_mut()[..len] {
+                slot.write(value);
+                value = value.wrapping_add(step);
+            }
+            // SAFETY: every slot in `0..len` was written exactly once above.
+            unsafe { buf.set_len(len) };
+        } else {
+            // Temporal interval widths can exceed `i64` for 1- or 2-row ranges.
+            for i in 0..len {
+                let raw = base + i128::from(i as u64) * width;
+                let value =
+                    i64::try_from(raw).map_err(|_| IoError::overflow("Range value overflow"))?;
+                buf.push(value);
+            }
+        }
+    }
+    let values = buf.freeze();
+    Ok(if is_timestamp {
+        Vector::Flat(FlatVector::TimestampMicros {
+            values,
+            nulls: None,
+        })
+    } else {
+        Vector::Flat(FlatVector::Int64 {
+            values,
+            nulls: None,
+        })
+    })
+}
+
+fn build_calendar_column(
+    is_timestamp: bool,
+    spec_start: i64,
+    unit: TemporalUnit,
+    width: i64,
+    start: u64,
+    len: usize,
+) -> Result<Vector, IoError> {
+    let values = (start..start + len as u64)
+        .map(|row| {
+            let raw = calendar_at(spec_start, unit, width, row)
+                .ok_or_else(|| IoError::overflow("Range timestamp overflow"))?;
+            let value =
+                i64::try_from(raw).map_err(|_| IoError::overflow("Range value overflow"))?;
+            Ok(if is_timestamp {
+                ScalarValue::TimestampMicros(value)
+            } else {
+                ScalarValue::Int64(value)
+            })
+        })
+        .collect::<Result<Vec<_>, IoError>>()?;
+    let data_type = if is_timestamp {
+        DataType::TimestampMicros
+    } else {
+        DataType::Int64
+    };
+    Vector::from_scalars(&data_type, &values).map_err(IoError::from_vector)
+}
+
+fn build_column(
+    is_timestamp: bool,
+    spec_start: i64,
+    step: Step,
+    start: u64,
+    len: usize,
+) -> Result<Vector, IoError> {
+    match step {
+        Step::Fixed(width) => build_fixed_column(is_timestamp, spec_start, width, start, len),
+        Step::Calendar(unit, width) => {
+            build_calendar_column(is_timestamp, spec_start, unit, width, start, len)
+        }
+    }
 }
 
 fn count(spec: &RangeStageScan, step: Step) -> Result<u64, IoError> {
@@ -348,13 +448,13 @@ impl TableSource for RangeTableSource {
             let len = size.min(morsel.len - offset);
             let columns = if morsel.project_value {
                 let start = morsel.offset + offset as u64;
-                let values = (start..start + len as u64)
-                    .map(|row| self.value(row))
-                    .collect::<Result<Vec<_>, _>>()?;
-                vec![
-                    Vector::from_scalars(&schema.field(0).data_type, &values)
-                        .map_err(IoError::from_vector)?,
-                ]
+                vec![build_column(
+                    self.spec.unit.is_some(),
+                    self.spec.start,
+                    self.step,
+                    start,
+                    len,
+                )?]
             } else {
                 Vec::new()
             };
@@ -380,22 +480,6 @@ struct RangeMorselCursor {
     emitted: usize,
 }
 
-impl RangeMorselCursor {
-    fn value(&self, index: u64) -> Result<ScalarValue, IoError> {
-        let raw = match self.step {
-            Step::Fixed(width) => i128::from(self.spec_start) + i128::from(index) * width,
-            Step::Calendar(unit, width) => calendar_at(self.spec_start, unit, width, index)
-                .ok_or_else(|| IoError::overflow("Range timestamp overflow"))?,
-        };
-        let value = i64::try_from(raw).map_err(|_| IoError::overflow("Range value overflow"))?;
-        Ok(if self.is_timestamp {
-            ScalarValue::TimestampMicros(value)
-        } else {
-            ScalarValue::Int64(value)
-        })
-    }
-}
-
 impl goose_vector::MorselBatchCursor for RangeMorselCursor {
     fn poll_next_batch(&mut self) -> Result<goose_vector::MorselPoll, IoError> {
         if self.emitted >= self.total_len {
@@ -404,13 +488,13 @@ impl goose_vector::MorselBatchCursor for RangeMorselCursor {
         let len = self.batch_size.min(self.total_len - self.emitted);
         let columns = if self.project_value {
             let start = self.base_offset + self.emitted as u64;
-            let values = (start..start + len as u64)
-                .map(|row| self.value(row))
-                .collect::<Result<Vec<_>, _>>()?;
-            vec![
-                Vector::from_scalars(&self.schema.field(0).data_type, &values)
-                    .map_err(IoError::from_vector)?,
-            ]
+            vec![build_column(
+                self.is_timestamp,
+                self.spec_start,
+                self.step,
+                start,
+                len,
+            )?]
         } else {
             Vec::new()
         };

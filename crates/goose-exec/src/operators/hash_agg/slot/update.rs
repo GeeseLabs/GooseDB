@@ -65,6 +65,29 @@ fn for_each_global<S: Copy>(
     }
 }
 
+/// Sums a dense `i64` slice into `i128` using four independent accumulator
+/// lanes so the widening adds pipeline instead of serializing through a single
+/// 128-bit carry chain. Every partial sum of a batch of `i64` values fits in
+/// `i128`, so plain wrapping addition is exact and matches the per-row order
+/// only in the sense that all inputs are summed before the finalize overflow
+/// check.
+#[inline]
+fn sum_i64_slice(s: &[i64]) -> i128 {
+    let mut lanes = [0i128; 4];
+    let (chunks, remainder) = s.as_chunks::<4>();
+    for c in chunks {
+        lanes[0] += i128::from(c[0]);
+        lanes[1] += i128::from(c[1]);
+        lanes[2] += i128::from(c[2]);
+        lanes[3] += i128::from(c[3]);
+    }
+    let mut total = lanes[0] + lanes[1] + lanes[2] + lanes[3];
+    for &v in remainder {
+        total += i128::from(v);
+    }
+    total
+}
+
 /// At most u32::MAX signed 32-bit values fit in an i64 subtotal. Dense
 /// slices can therefore use a vector widening reduction before merging into i128.
 pub fn update_narrow_sum<T: Copy + Into<i32>>(
@@ -233,8 +256,7 @@ impl TypedAccCol {
             {
                 let s = values.as_slice();
                 if !s.is_empty() {
-                    sums[0] =
-                        sums[0].saturating_add(s.iter().map(|&v| i128::from(v)).sum::<i128>());
+                    sums[0] = sums[0].saturating_add(sum_i64_slice(s));
                     has_val[0] = 1;
                 }
             }

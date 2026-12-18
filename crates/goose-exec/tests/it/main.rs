@@ -17,6 +17,7 @@ mod cross_join_fanout;
 mod distributed_and_exchange;
 mod eager;
 mod filter_sample;
+mod generate_series_sum;
 mod hash_agg_edge_cases;
 mod heterogeneous_workers;
 mod memory_pool;
