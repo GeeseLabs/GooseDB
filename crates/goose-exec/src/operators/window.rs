@@ -14,6 +14,7 @@
 
 pub mod frames;
 pub mod keys;
+pub mod ordered_prefix;
 pub mod rank_cutoffs;
 pub mod spill;
 pub mod unordered;
@@ -757,11 +758,66 @@ pub(super) struct WindowOutput {
 
 fn uses_values_output(dt: &goose_ir::DataType, expr: &WindowExpr) -> bool {
     use goose_ir::DataType;
-    !matches!(dt, DataType::Null)
-        && ((expr.func.is_offset() && expr.args.len() == 3)
-            || (!expr.func.is_value()
-                && !matches!(expr.func, WindowFunc::Min | WindowFunc::Max)
-                && matches!(dt, DataType::UInt64)))
+    !matches!(dt, DataType::Null) && expr.func.is_offset() && expr.args.len() == 3
+}
+
+fn apply_post_filter(
+    result: Vec<RowVector>,
+    post_filter: Option<&FilterOp>,
+    workers: usize,
+    check_cancelled: &(impl Fn() -> exn::Result<(), ExecError> + Sync),
+) -> exn::Result<WindowOutput, ExecError> {
+    let pre_filter_rows: u64 = result.iter().map(|b| b.active_rows() as u64).sum();
+    let pre_filter_batches = result.len() as u64;
+    let batches = if let Some(filter) = post_filter {
+        if workers > 1 && result.len() >= 2 && pre_filter_rows >= 32_768 {
+            let eff = MorselThreadPool::effective_workers(pre_filter_rows as usize, 16, workers)
+                .min(result.len());
+            let num_chunks = eff.saturating_mul(4).min(result.len()).max(1);
+            let chunk_size = result.len().div_ceil(num_chunks);
+            let mut chunks: Vec<parking_lot::Mutex<Vec<RowVector>>> = Vec::with_capacity(num_chunks);
+            let mut iter = result.into_iter();
+            loop {
+                let piece: Vec<RowVector> = iter.by_ref().take(chunk_size).collect();
+                if piece.is_empty() {
+                    break;
+                }
+                chunks.push(parking_lot::Mutex::new(piece));
+            }
+            let filtered = MorselThreadPool::global().map(chunks.len(), eff, |ci| {
+                let piece = std::mem::take(&mut *chunks[ci].lock());
+                let mut out = Vec::with_capacity(piece.len());
+                for batch in piece {
+                    check_cancelled()?;
+                    if let Some(f) = filter.process(batch)? {
+                        out.push(f);
+                    }
+                }
+                Ok::<Vec<RowVector>, exn::Exn<ExecError>>(out)
+            });
+            let mut kept = Vec::new();
+            for chunk in filtered {
+                kept.extend(chunk?);
+            }
+            kept
+        } else {
+            let mut kept = Vec::with_capacity(result.len());
+            for b in result {
+                check_cancelled()?;
+                if let Some(f) = filter.process(b)? {
+                    kept.push(f);
+                }
+            }
+            kept
+        }
+    } else {
+        result
+    };
+    Ok(WindowOutput {
+        batches,
+        pre_filter_rows,
+        pre_filter_batches,
+    })
 }
 
 #[expect(
@@ -848,72 +904,34 @@ fn execute_charged(
             "Window stage exceeds the row index limit"
         ));
     }
-    if limit.is_none() && exprs.len() == 1 {
+    if limit.is_none() {
         let src = prefiltered
             .as_deref()
             .or(dense.as_deref())
             .unwrap_or(input_batches.as_slice());
-        if let Some(result) = unordered::decimal_window(
+        if exprs.len() == 1
+            && let Some(result) = unordered::decimal_window(
+                src,
+                input,
+                first,
+                schema,
+                workers,
+                reservation,
+                check_cancelled,
+            )?
+        {
+            return apply_post_filter(result, post_filter, workers, check_cancelled);
+        }
+        if let Some(result) = ordered_prefix::try_execute_ordered_batches(
             src,
             input,
-            first,
+            exprs,
             schema,
             workers,
             reservation,
             check_cancelled,
         )? {
-            let pre_filter_rows: u64 = result.iter().map(|b| b.active_rows() as u64).sum();
-            let pre_filter_batches = result.len() as u64;
-            let batches = if let Some(filter) = post_filter {
-                if workers > 1 && result.len() >= 2 && pre_filter_rows >= 32_768 {
-                    let eff =
-                        MorselThreadPool::effective_workers(pre_filter_rows as usize, 16, workers)
-                            .min(result.len());
-                    let num_chunks = eff.saturating_mul(4).min(result.len()).max(1);
-                    let chunk_size = result.len().div_ceil(num_chunks);
-                    let mut chunks: Vec<parking_lot::Mutex<Vec<RowVector>>> =
-                        Vec::with_capacity(num_chunks);
-                    let mut iter = result.into_iter();
-                    loop {
-                        let piece: Vec<RowVector> = iter.by_ref().take(chunk_size).collect();
-                        if piece.is_empty() {
-                            break;
-                        }
-                        chunks.push(parking_lot::Mutex::new(piece));
-                    }
-                    let filtered = MorselThreadPool::global().map(chunks.len(), eff, |ci| {
-                        let piece = std::mem::take(&mut *chunks[ci].lock());
-                        let mut out = Vec::with_capacity(piece.len());
-                        for batch in piece {
-                            check_cancelled()?;
-                            if let Some(f) = filter.process(batch)? {
-                                out.push(f);
-                            }
-                        }
-                        Ok::<Vec<RowVector>, exn::Exn<ExecError>>(out)
-                    });
-                    let mut kept = Vec::new();
-                    for chunk in filtered {
-                        kept.extend(chunk?);
-                    }
-                    kept
-                } else {
-                    let mut kept = Vec::with_capacity(result.len());
-                    for b in result {
-                        if let Some(f) = filter.process(b)? {
-                            kept.push(f);
-                        }
-                    }
-                    kept
-                }
-            } else {
-                result
-            };
-            return Ok(WindowOutput {
-                batches,
-                pre_filter_rows,
-                pre_filter_batches,
-            });
+            return apply_post_filter(result, post_filter, workers, check_cancelled);
         }
     }
     let output_width = schema.fields[input.len()..]
@@ -1537,6 +1555,16 @@ fn execute_charged(
     });
     let schema = Arc::new(schema.clone());
     let packed = PackedOrder::try_new(&ordering, &first.order_by);
+    let prefix_specs: Option<Vec<ordered_prefix::PrefixSpec>> = limit
+        .is_none()
+        .then(|| {
+            prepared
+                .iter()
+                .zip(fields)
+                .map(|(w, f)| ordered_prefix::PrefixSpec::from_prepared(w, &f.data_type))
+                .collect::<Option<Vec<_>>>()
+        })
+        .flatten();
     let process_shard = |i: usize, shard_workers: usize| -> exn::Result<_, ExecError> {
         let rows: Vec<u32> = if keys.is_empty() {
             (0..n as u32).collect()
@@ -1551,12 +1579,15 @@ fn execute_charged(
             return Ok((Vec::new(), output_charge, 0u64, 0u64));
         }
         let (mut rows, offsets) = keys::groups(rows, &hashes, &keys);
+        let init_cap = if limit.is_some() {
+            rows.len().min(4096)
+        } else {
+            rows.len()
+        };
         let mut cols = fields
             .iter()
             .zip(&prepared)
-            .map(|(f, w)| {
-                frames::Column::new(&f.data_type, w.expr, memory_pool.clone(), rows.len())
-            })
+            .map(|(f, w)| frames::Column::new(&f.data_type, w.expr, memory_pool.clone(), init_cap))
             .collect::<Vec<_>>();
         let mut bounded_survivors = limit
             .is_some()
@@ -1567,6 +1598,68 @@ fn execute_charged(
         for span in offsets.windows(2) {
             check_cancelled()?;
             let group = &mut rows[span[0]..span[1]];
+            if group.len() >= 512
+                && !first.order_by.is_empty()
+                && let (Some(specs), Some(order)) = (prefix_specs.as_deref(), packed.as_ref())
+            {
+                let scratch_factor = if shard_workers > 1 { 2 } else { 1 };
+                match order {
+                    PackedOrder::One(c0) => {
+                        let bytes = group
+                            .len()
+                            .saturating_mul(size_of::<(u64, u32)>())
+                            .saturating_mul(scratch_factor);
+                        if packed_scratch.try_resize(bytes).is_ok() {
+                            let (buf, min_key, max_key, is_sorted, rows_asc) =
+                                ordered_prefix::build_packed_one(group, c0, shard_workers);
+                            let sorted = ordered_prefix::radix_sort_packed(
+                                buf,
+                                min_key,
+                                max_key,
+                                is_sorted,
+                                rows_asc,
+                                shard_workers,
+                            );
+                            ordered_prefix::compute_packed_prefix(
+                                &sorted,
+                                &prepared,
+                                specs,
+                                &mut cols,
+                                shard_workers,
+                                check_cancelled,
+                            )?;
+                            ordered_prefix::scatter_packed_rows(&sorted, group, shard_workers);
+                            continue;
+                        }
+                    }
+                    PackedOrder::Two(c0, c1) => {
+                        let bytes = group
+                            .len()
+                            .saturating_mul(size_of::<((u64, u64), u32)>())
+                            .saturating_mul(scratch_factor);
+                        if packed_scratch.try_resize(bytes).is_ok() {
+                            let mut buf = Vec::with_capacity(group.len());
+                            for &r in group.iter() {
+                                let ru = r as usize;
+                                buf.push(((c0.key(ru), c1.key(ru)), r));
+                            }
+                            super::ordering::sort_row_indices(&mut buf, shard_workers, |a, b| {
+                                a.cmp(b)
+                            });
+                            ordered_prefix::compute_packed_prefix(
+                                &buf,
+                                &prepared,
+                                specs,
+                                &mut cols,
+                                shard_workers,
+                                check_cancelled,
+                            )?;
+                            ordered_prefix::scatter_packed_rows(&buf, group, shard_workers);
+                            continue;
+                        }
+                    }
+                }
+            }
             let len = order_partition(
                 group,
                 first,
@@ -1608,16 +1701,22 @@ fn execute_charged(
             .collect::<exn::Result<Vec<_>, ExecError>>()?;
         let size = config.batch_size.max(1);
         let num_chunks = survivors.len().div_ceil(size);
+        let identity_order = deferred.is_none()
+            && survivors.len() == n
+            && ordered_prefix::is_identity_order(&survivors);
         let chunk_results = pool
             .map(num_chunks, shard_workers, |j| {
-                let kept = &survivors[j * size..((j + 1) * size).min(survivors.len())];
+                let start = j * size;
+                let kept = &survivors[start..(start + size).min(survivors.len())];
                 let mut out = if let Some(source) = &deferred {
                     source.gather(kept)?
+                } else if identity_order {
+                    batch.slice(start, kept.len())
                 } else {
                     batch.take(kept)
                 };
                 out.columns
-                    .extend(columns.iter().map(|v| v.slice(j * size, kept.len())));
+                    .extend(columns.iter().map(|v| v.slice(start, kept.len())));
                 out.schema = schema.clone();
                 let pre_rows = out.active_rows() as u64;
                 let filtered = match post_filter {
@@ -1714,6 +1813,10 @@ impl<'a> PackedCol<'a> {
         if v.nulls().is_some() {
             return None;
         }
+        Self::from_flat_values(v, asc)
+    }
+
+    pub(super) fn from_flat_values(v: &'a FlatVector, asc: bool) -> Option<Self> {
         Some(match v {
             FlatVector::Int8 { values, .. } => Self::Int8(values.as_slice(), asc),
             FlatVector::Int16 { values, .. } => Self::Int16(values.as_slice(), asc),
@@ -1868,9 +1971,25 @@ fn order_partition(
                     .saturating_mul(size_of::<(u64, u32)>())
                     .saturating_mul(scratch_factor);
                 if packed_scratch.try_resize(bytes).is_ok() {
-                    let mut buf = Vec::with_capacity(rows.len());
-                    for &r in rows.iter() {
-                        buf.push((c0.key(r as usize), r));
+                    let (buf, min_key, max_key, is_sorted, rows_asc) =
+                        ordered_prefix::build_packed_one(rows, c0, workers);
+                    if limit.is_none() {
+                        let sorted = ordered_prefix::radix_sort_packed(
+                            buf, min_key, max_key, is_sorted, rows_asc, workers,
+                        );
+                        peers.clear();
+                        let mut pos = 0;
+                        while pos < sorted.len() {
+                            let start = pos;
+                            let key = sorted[start].0;
+                            pos += 1;
+                            while pos < sorted.len() && sorted[pos].0 == key {
+                                pos += 1;
+                            }
+                            peers.push(start..pos);
+                        }
+                        ordered_prefix::scatter_packed_rows(&sorted, rows, workers);
+                        return sorted.len();
                     }
                     return order_partition_packed(rows, buf, bound_func, limit, peers, workers);
                 }
