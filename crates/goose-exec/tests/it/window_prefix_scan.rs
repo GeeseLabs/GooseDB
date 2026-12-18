@@ -108,18 +108,51 @@ fn cases() -> Vec<String> {
     sql
 }
 
+/// Shuffled keys over at least the parallel radix threshold. `s` puts 257 small
+/// keys in one radix bucket whose minimum and maximum share their low byte.
+fn shuffled_cases() -> Vec<String> {
+    let t = "SELECT value AS v,
+                    (value * 7919) % 40009 AS u,
+                    CASE WHEN (value * 7919) % 40009 <= 256 THEN (value * 7919) % 40009
+                         ELSE 100258 + (value * 7919) % 19743 END AS s,
+                    (value * 7919) % 40009 - 20000 AS x
+             FROM generate_series(1, 40008) t(value)";
+    [
+        "SUM(x) OVER (ORDER BY u)",
+        "SUM(x) OVER (ORDER BY u DESC)",
+        "SUM(x) OVER (ORDER BY s)",
+        "COUNT(*) OVER (ORDER BY s DESC)",
+        "AVG(x) OVER (ORDER BY s ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)",
+        "ROW_NUMBER() OVER (ORDER BY u)",
+        "RANK() OVER (ORDER BY s)",
+        "MIN(x) OVER (ORDER BY s)",
+    ]
+    .iter()
+    .map(|w| format!("SELECT v, {w} AS w FROM ({t}) ORDER BY v"))
+    .collect()
+}
+
 #[test]
 fn prefix_scan_matches_generic_frames() {
-    for (drivers, batch_size) in [(1, 1024), (4, 64)] {
+    check(&cases(), &[(1, 1024), (4, 64)]);
+}
+
+#[test]
+fn parallel_radix_sort_matches_comparison_sort() {
+    check(&shuffled_cases(), &[(4, 1024), (8, 4096)]);
+}
+
+fn check(queries: &[String], configs: &[(usize, usize)]) {
+    for &(drivers, batch_size) in configs {
         let prefix = ExecutionConfig::default()
             .with_num_drivers(drivers)
             .with_batch_size(batch_size);
         let generic = prefix
             .clone()
             .with_disabled_fast_paths(FastPathSet::default().with(FastPath::WindowPrefixScan));
-        for sql in cases() {
-            let expected = run(&generic, &sql);
-            let actual = run(&prefix, &sql);
+        for sql in queries {
+            let expected = run(&generic, sql);
+            let actual = run(&prefix, sql);
             match (&expected, &actual) {
                 (Ok(e), Ok(a)) => {
                     assert_eq!(e.len(), a.len(), "row count, drivers={drivers}: {sql}");

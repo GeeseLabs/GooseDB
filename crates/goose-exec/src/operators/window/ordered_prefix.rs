@@ -1307,24 +1307,26 @@ fn lsd_sort_bucket(bucket: &mut [(u64, u32)], top_shift: u32) {
     if n <= 1 {
         return;
     }
-    let mut bmin = bucket[0].0;
-    let mut bmax = bmin;
-    let mut prev = bmin;
+    // A byte needs a pass only when some keys differ in it; the bucket's minimum and
+    // maximum can agree in a byte that keys between them do not share.
+    let mut all_and = bucket[0].0;
+    let mut all_or = all_and;
+    let mut prev = all_and;
     let mut sorted = true;
     for &(k, _) in &bucket[1..] {
-        bmin = bmin.min(k);
-        bmax = bmax.max(k);
+        all_and &= k;
+        all_or |= k;
         sorted &= prev <= k;
         prev = k;
     }
-    if sorted || bmin == bmax {
+    let diff = all_and ^ all_or;
+    if sorted || diff == 0 {
         return;
     }
     if n <= 256 {
         bucket.sort_unstable();
         return;
     }
-    let diff = bmin ^ bmax;
     let mut passes = [0u32; 8];
     let mut num_passes = 0usize;
     let mut shift = 0u32;

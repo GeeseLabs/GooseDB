@@ -657,6 +657,7 @@ pub fn prefilter_with_keys(
                         &mut peers,
                         1,
                         &mut no_scratch,
+                        false,
                     );
                     kept.extend_from_slice(&group[..count]);
                 }
@@ -1560,16 +1561,17 @@ fn execute_charged(
     });
     let schema = Arc::new(schema.clone());
     let packed = PackedOrder::try_new(&ordering, &first.order_by);
+    let prefix_specs_enabled = config.fast_paths.enabled(FastPath::WindowPrefixScan);
     let prefix_specs: Option<Vec<ordered_prefix::PrefixSpec>> = (limit.is_none()
-        && config.fast_paths.enabled(FastPath::WindowPrefixScan))
-    .then(|| {
-        prepared
-            .iter()
-            .zip(fields)
-            .map(|(w, f)| ordered_prefix::PrefixSpec::from_prepared(w, &f.data_type))
-            .collect::<Option<Vec<_>>>()
-    })
-    .flatten();
+        && prefix_specs_enabled)
+        .then(|| {
+            prepared
+                .iter()
+                .zip(fields)
+                .map(|(w, f)| ordered_prefix::PrefixSpec::from_prepared(w, &f.data_type))
+                .collect::<Option<Vec<_>>>()
+        })
+        .flatten();
     let process_shard = |i: usize, shard_workers: usize| -> exn::Result<_, ExecError> {
         let rows: Vec<u32> = if keys.is_empty() {
             (0..n as u32).collect()
@@ -1607,7 +1609,6 @@ fn execute_charged(
                 && !first.order_by.is_empty()
                 && let (Some(specs), Some(order)) = (prefix_specs.as_deref(), packed.as_ref())
             {
-                config.fast_paths.record(FastPath::WindowPrefixScan);
                 let scratch_factor = if shard_workers > 1 { 2 } else { 1 };
                 match order {
                     PackedOrder::One(c0) => {
@@ -1616,6 +1617,7 @@ fn execute_charged(
                             .saturating_mul(size_of::<(u64, u32)>())
                             .saturating_mul(scratch_factor);
                         if packed_scratch.try_resize(bytes).is_ok() {
+                            config.fast_paths.record(FastPath::WindowPrefixScan);
                             let (buf, min_key, max_key, is_sorted, rows_asc) =
                                 ordered_prefix::build_packed_one(group, c0, shard_workers);
                             let sorted = ordered_prefix::radix_sort_packed(
@@ -1644,6 +1646,7 @@ fn execute_charged(
                             .saturating_mul(size_of::<((u64, u64), u32)>())
                             .saturating_mul(scratch_factor);
                         if packed_scratch.try_resize(bytes).is_ok() {
+                            config.fast_paths.record(FastPath::WindowPrefixScan);
                             let mut buf = Vec::with_capacity(group.len());
                             for &r in group.iter() {
                                 let ru = r as usize;
@@ -1676,6 +1679,7 @@ fn execute_charged(
                 &mut peers,
                 shard_workers,
                 &mut packed_scratch,
+                prefix_specs_enabled,
             );
             let kept = &group[..len];
             for (w, col) in prepared.iter().zip(&mut cols) {
@@ -1959,6 +1963,7 @@ fn order_partition(
     peers: &mut Vec<std::ops::Range<usize>>,
     workers: usize,
     packed_scratch: &mut MemoryReservation,
+    radix_sort: bool,
 ) -> usize {
     let tiny_bounded_topk = limit.is_some_and(|k| {
         matches!(bound_func, Some(WindowFunc::RowNumber | WindowFunc::Rank))
@@ -1980,7 +1985,7 @@ fn order_partition(
                 if packed_scratch.try_resize(bytes).is_ok() {
                     let (buf, min_key, max_key, is_sorted, rows_asc) =
                         ordered_prefix::build_packed_one(rows, c0, workers);
-                    if limit.is_none() {
+                    if radix_sort && limit.is_none() {
                         let sorted = ordered_prefix::radix_sort_packed(
                             buf, min_key, max_key, is_sorted, rows_asc, workers,
                         );
