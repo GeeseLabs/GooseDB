@@ -17,6 +17,7 @@ use std::sync::atomic::Ordering;
 
 use fastant::Instant;
 use goose_ir::Expr;
+use goose_ir::GlobalContext;
 use goose_ir::JoinType;
 use goose_ir::Schema;
 use goose_vector::Bitmap;
@@ -462,7 +463,10 @@ impl<'a, F: FnMut(RowVector) -> exn::Result<(), ExecError>> ProbeEmitter<'a, F> 
 
     #[inline]
     fn finish_wall(&self, t0: Instant) {
-        let total_ns = t0.elapsed().as_nanos() as u64;
+        self.finish_wall_ns(t0.elapsed().as_nanos() as u64);
+    }
+
+    fn finish_wall_ns(&self, total_ns: u64) {
         self.table
             .metrics
             .add_wall_ns(total_ns.saturating_sub(self.downstream_ns));
@@ -1199,9 +1203,13 @@ impl HashJoinTable {
         pair_range: std::ops::Range<usize>,
         emit_batch: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
     ) -> exn::Result<(), ExecError> {
-        let t0 = Instant::now();
         debug_assert!(compact_probe.selection.is_none());
-        self.probe_cross_pairs(compact_probe, spec, pair_range, t0, emit_batch)
+        let start_ns = GlobalContext::current().monotonic_ns();
+        self.probe_cross_pairs(compact_probe, spec, pair_range, emit_batch, || {
+            GlobalContext::current()
+                .monotonic_ns()
+                .saturating_sub(start_ns)
+        })
     }
 
     fn probe_cross(
@@ -1218,7 +1226,9 @@ impl HashJoinTable {
             return Ok(());
         }
         // Both counts are below `u32::MAX`, so their product fits in a 64-bit `usize`.
-        self.probe_cross_pairs(compact_probe, spec, 0..probe_rows * bn, t0, emit_batch)
+        self.probe_cross_pairs(compact_probe, spec, 0..probe_rows * bn, emit_batch, || {
+            t0.elapsed().as_nanos() as u64
+        })
     }
 
     fn probe_cross_pairs(
@@ -1226,8 +1236,8 @@ impl HashJoinTable {
         compact_probe: &RowVector,
         spec: &ProbeSpec<'_>,
         pair_range: std::ops::Range<usize>,
-        t0: Instant,
         emit_batch: impl FnMut(RowVector) -> exn::Result<(), ExecError>,
+        elapsed_ns: impl Fn() -> u64,
     ) -> exn::Result<(), ExecError> {
         let chunk_limit = spec.batch_size.max(1);
         let probe_rows = compact_probe.num_rows;
@@ -1236,7 +1246,7 @@ impl HashJoinTable {
         let start = pair_range.start.min(max_pairs);
         let end = pair_range.end.min(max_pairs);
         if probe_rows == 0 || bn == 0 || start >= end {
-            self.metrics.add_wall_ns(t0.elapsed().as_nanos() as u64);
+            self.metrics.add_wall_ns(elapsed_ns());
             return Ok(());
         }
         let range_len = end - start;
@@ -1331,7 +1341,7 @@ impl HashJoinTable {
             }
             emitter.flush(&mut out_p, &mut out_b, false)?;
         }
-        emitter.finish_wall(t0);
+        emitter.finish_wall_ns(elapsed_ns());
         Ok(())
     }
 
