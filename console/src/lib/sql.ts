@@ -493,3 +493,17 @@ export function parseByteSizeInput(raw: string): number | null {
   };
   return Math.round(n * (mult[unit] ?? 1));
 }
+
+// Restrict catalog hints to simple table references in the current statement.
+export function completionTables(doc: string, cursor: number, qualifier?: string): Set<string> {
+  const span = splitSqlStatements(doc).find(({ from, to }) => from <= cursor && cursor <= to);
+  const sql = (span?.sql ?? "").replace(/--[^\n]*|\/\*[\s\S]*?\*\/|'(?:''|[^'])*'/g, " ");
+  const sources = new Set<string>();
+  const ref = /\b(?:from|join)\s+((?:"[^"]+"|[\w$]+)(?:\.(?:"[^"]+"|[\w$]+))*)(?:\s+(?:as\s+)?((?!(?:join|inner|left|right|full|cross|on|where|order|group|limit|having|union)\b)[\w$]+))?/gi;
+  for (const match of sql.matchAll(ref)) {
+    const table = match[1].replaceAll('"', "").toLowerCase();
+    const alias = match[2]?.toLowerCase() ?? table.split(".").pop();
+    if (!qualifier || alias === qualifier.toLowerCase()) sources.add(table);
+  }
+  return sources;
+}

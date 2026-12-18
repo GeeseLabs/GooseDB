@@ -15,7 +15,8 @@ import {
   Trash2,
   Upload,
 } from "lucide-react";
-import { useRef, useState } from "react";
+import { WidthHandle } from "../WidthHandle";
+import { useEffect, useRef, useState } from "react";
 import { fmtBytes, fmtNum, quoteIdent, statePillTone } from "../../lib/format";
 import {
   buildLocalFileDescribeSql,
@@ -132,6 +133,26 @@ export function CatalogSidebar({
   const effectiveTab: ExplorerTab = visibleTabs.includes(tab) ? tab : "catalog";
   const needle = filter.trim().toLowerCase();
 
+  const [width, setWidth] = useState(() => {
+    try {
+      const saved = Number(localStorage.getItem("console.catalog.width"));
+      if (saved >= 212 && saved <= 560) return saved;
+    } catch { /* Storage is optional. */ }
+    return 272;
+  });
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      try { localStorage.setItem("console.catalog.width", String(width)); } catch { /* Private browsing. */ }
+    }, 120);
+    return () => clearTimeout(timer);
+  }, [width]);
+
+  const [overrides, setOverrides] = useState<Record<string, boolean>>({});
+  useEffect(() => setOverrides({}), [needle]);
+  const matches = (name: string) => !!needle && name.toLowerCase().includes(needle);
+  const toggleSearch = (key: string, expanded: boolean) =>
+    setOverrides((prev) => ({ ...prev, [key]: !expanded }));
+
   const filteredLocalFiles = (localFiles?.files ?? []).filter(
     (f) =>
       !needle ||
@@ -157,7 +178,9 @@ export function CatalogSidebar({
   );
 
   return (
-    <aside id="sql-sidebar" className="nb-card h-full w-[272px] shrink-0">
+    <aside id="sql-sidebar" className="nb-card relative h-full shrink-0" style={{ width, maxWidth: "55%" }}>
+      <WidthHandle label="Resize catalog" width={width} min={212} max={560}
+        onChange={setWidth} onReset={() => setWidth(272)} />
       <div
         className="flex items-center gap-0.5 px-2 pt-1.5"
         style={{ borderBottom: "1px solid var(--border-soft)", background: "var(--surface-subtle)" }}
@@ -425,7 +448,7 @@ export function CatalogSidebar({
                                   className="rounded px-1.5 py-0.5 text-[10px] font-semibold"
                                   style={{
                                     background: "var(--accent)",
-                                    color: "var(--accent-fg)",
+                                    color: "var(--accent-ink)",
                                   }}
                                   title={`Run SELECT * FROM '${file.rel_path}' LIMIT 100`}
                                   onClick={(e) => {
@@ -486,13 +509,13 @@ export function CatalogSidebar({
               ) : null
             ) : (
               catalogGroups.map((grp) => {
-                const collapsed = !!collapsedNs[grp.ns];
+                const collapsed = needle ? overrides["ns:" + grp.ns] === false : !!collapsedNs[grp.ns];
                 return (
                   <div key={grp.ns}>
                     <button
                       className="flex w-full items-center gap-1.5 rounded px-2 py-1 text-left text-[12px] font-bold"
                       style={{ color: "var(--ink)" }}
-                      onClick={() => onToggleNs(grp.ns)}
+                      onClick={() => needle ? toggleSearch("ns:" + grp.ns, !collapsed) : onToggleNs(grp.ns)}
                     >
                       {collapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
                       <span className="truncate">{grp.ns}</span>
@@ -507,7 +530,9 @@ export function CatalogSidebar({
                             item.fields.length > 0 ||
                             Boolean(item.location) ||
                             item.paths.length > 0;
-                          const isExp = !!expandedTables[item.fq];
+                          const isExp = needle
+                            ? overrides["table:" + item.fq] ?? (expandedTables[item.fq] || item.fields.some((f) => matches(f.name)))
+                            : !!expandedTables[item.fq];
                           const isInspected = inspectedTableFq === item.fq;
                           const storage = storageBadgeForUri(item.location ?? item.paths[0]);
                           const previewSql = `SELECT *\nFROM ${quoteIdent(item.fq)}\nLIMIT 100;`;
@@ -526,7 +551,8 @@ export function CatalogSidebar({
                                     aria-expanded={isExp}
                                     onClick={(e) => {
                                       e.stopPropagation();
-                                      onToggleTable(item.fq);
+                                      if (needle) toggleSearch("table:" + item.fq, isExp);
+                                      else onToggleTable(item.fq);
                                     }}
                                   >
                                     {isExp ? (
@@ -654,7 +680,7 @@ export function CatalogSidebar({
                                       title={`Click to insert ${quoteIdent(f.name)} at cursor`}
                                       onClick={() => onInsertAtCursor(quoteIdent(f.name), f.name)}
                                     >
-                                      <span className="truncate">{f.name}</span>
+                                      <span className="truncate">{matches(f.name) ? <mark>{f.name}</mark> : f.name}</span>
                                       <span className="shrink-0 text-[10px]" style={{ color: "var(--syn-fn)" }}>
                                         {f.data_type}
                                       </span>
